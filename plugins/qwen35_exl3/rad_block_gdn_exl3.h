@@ -81,6 +81,7 @@ struct GdnEXL3 {
     Exl3DenseWeight wt_in{}, wt_z{}, wt_out{};
     Exl3DenseWeight wt_ab{};   /* fused layers: a | b | padding, a trellis weight in the qkv / z group */
     Exl3Aq aq_in{};   /* AQ: the norm for qkv / z (and ssm_ab); h still written when plain a / b read it */
+    Exl3Aq aq_out{};  /* AQ: post-norm output projection (pre=none, enables xb decode and shared AQ path) */
     rad_weight w_a = 0, w_b = 0;   /* the plain gate and beta projections */
 
     rad_op op_norm = 0, op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
@@ -283,7 +284,8 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         }
     }
 
-    op_out = decl_exl3_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
+    RAD_ARCH_TRY(aq_out.declare(b, g.max_tok, v_dim, "none", 0.0, 0.0, g.act_dtype, {&wt_out}, w.aq, w.o, 0, 0, 0));
+    op_out = decl_exl3_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h, &aq_out, 0);
 
     if (g.world > 1)
         op_ar = rw(b, RAD_OP(b, "all_reduce",
@@ -388,7 +390,8 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defe
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
     }
 
-    issue_exl3_proj(c, op_out, T, wt_out, w.o, w.h);
+    const Exl3Aq* aqo = aq_out.issue(c, T);
+    issue_exl3_proj(c, op_out, T, wt_out, w.o, w.h, aqo);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }

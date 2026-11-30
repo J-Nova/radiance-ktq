@@ -532,21 +532,22 @@ void test_aq() {
         return std::string();
     };
     /* the sites (every trunk weight mad, so every layer's gate_up is served by AQ): 4 layers' gate_up norms, 3 GDN and 1
-     * attention norms, layer 3's gate mul, 4 silu_mul (down) */
-    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
+     * attention norms, layer 3's gate mul, 4 silu_mul (down), and 3 GDN out_proj (pre=none) */
+    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0, n_none = 0;
     for (const auto& op : b.ops) {
         if (op.op != EXL3I_OP_ACTQ) continue;
         ++n_site;
         const std::string pre = pstr(op, "pre");
         const long long pl = pint(op, "planes", 0);
-        assert(op.w.size() == (size_t)(pre == "rmsnorm" ? 5 : 4));
+        assert(op.w.size() == (size_t)(EXL3I_AQ_MAX_PLANES + (pre == "rmsnorm" ? 1 : 0)));
         if (pre == "rmsnorm") { ++n_rms; assert(pl == 2 || pl == 3); assert(pint(op, "K", 0) == 5120); }
         else if (pre == "silu_mul") { ++n_silu; assert(pl == 1 && pint(op, "K", 0) == 17408); }
         else if (pre == "mul") { ++n_mul; assert(pl == 1 && pint(op, "K", 0) == 6144); }
+        else if (pre == "none") { ++n_none; assert(pl == 1 && pint(op, "K", 0) == 6144); }
         else assert(0);
-        for (size_t i = (size_t)pl; i < 4; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
+        for (size_t i = (size_t)pl; i < EXL3I_AQ_MAX_PLANES; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
     }
-    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_site == 13);
+    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_none == 3 && n_site == 16);
     /* the consumers' planes */
     int n_aq = 0, n_plain = 0;
     for (const auto& op : b.ops) {
@@ -561,9 +562,9 @@ void test_aq() {
         else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == 2);
         else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == 2);
         else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2);
-        else assert(p0 == 0 && np == 1);   /* down, o */
+        else assert(p0 == 0 && np == 1);   /* down, o, ssm_out */
     }
-    assert(n_aq == 3 * 2 + 4 + 4 + 4 && n_plain == 3);   /* ssm_out x 3 stay plain (the head is bf16: not an exl3i op) */
+    assert(n_aq == 21 && n_plain == 0);   /* all 21 trunk exl3i weights on AQ (the head is bf16) */
     int n_aqbuf = 0;
     for (const auto& bf : b.bufs)
         if (bf.name == "aq") {
@@ -610,8 +611,8 @@ void test_aq() {
         RadCtx c{};
         run(1024, c);
         int wa = 0;
-        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 13);
-        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 18);   /* the 21 trunk weights; the head is bf16 */
+        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 16);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 21);   /* all 21 trunk weights; the head is bf16 */
         assert(count(c, "silu_mul", nullptr) == 0 && count(c, "mul", nullptr) == 0);
         const int n_norm = count(c, "rmsnorm", nullptr);
         RadCtx c16{};
@@ -619,7 +620,7 @@ void test_aq() {
         assert(n_norm == count(c16, "rmsnorm", nullptr) - 8);   /* the 8 norm sites are AQ's producers */
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
-        printf("  -> OK (1024 rows: 12 exl3i_actq in place of 7 norms, 4 silu_mul, 1 mul; 18 of 21 exl3i_dense on aq; lint "
+        printf("  -> OK (1024 rows: 16 exl3i_actq in place of 8 norms, 4 silu_mul, 1 mul, 3 ssm_out; 21 of 21 exl3i_dense on aq; lint "
                "clean)\n");
     }
     {
@@ -669,7 +670,7 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 1 && n4(c, EXL3I_OP_ACTQ) == 13 &&
+            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 1 && n4(c, EXL3I_OP_ACTQ) == 16 &&
                                   is_res(b4, c, "") == 7);
             else           assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 8 && n4(c, EXL3I_OP_ACTQ) == 0);
             assert(report_lint(lint_step(b4, { &c })) == 0);
@@ -694,7 +695,7 @@ void test_aq() {
         }
         /* layer 1's gate_up is an AQ site now (mad, after a residual add): one more site, so one more op in each class (the
          * xb form without res from declare, the xb and plain forms with res from declare_res) */
-        assert(n_xb == 13 && n_xb_res == 8 && n_res == 8);
+        assert(n_xb == 16 && n_xb_res == 8 && n_res == 8);
         auto n5 = [&](const RadCtx& c, const char* opn) {
             int n = 0;
             for (const auto& is : c.issues) { const auto* d = b5.op_of(is.op); n += d && d->op == opn; }
@@ -712,7 +713,7 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 1 && n5(c, EXL3I_OP_ACTQ) == 13 &&
+            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 1 && n5(c, EXL3I_OP_ACTQ) == 16 &&
                                is_res(b5, c, "xb") == 7 && n5(c, "sigmoid") == 1 && n5(c, "act_mul") == 0 &&
                                n5(c, "mul") == 0);
             else        assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 8 && n5(c, EXL3I_OP_ACTQ) == 0 &&

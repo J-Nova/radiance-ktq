@@ -85,10 +85,11 @@ struct MtpHeadEXL3 {
     int64_t      off_e  = 0, off_h = 0;   /* the two halves' column offsets inside `c` */
     rad_weight   w_pre_h = 0, w_pre_e = 0, w_norm = 0, w_ffn_norm = 0;
     Exl3DenseWeight w_fc{};
+    Exl3Aq aq_fc{};   /* AQ: post-concat fc projection (pre=none, enables xb decode) */
     AttnGatedEXL3 attn{};
     struct {   /* the head's leg: routed, the plugin's per-layer norm + the routed block; dense, MlpEXL3 whole */
         Leg leg;
-        rad_op op_norm = 0, op_addnorm = 0, op_add = 0;
+        rad_op op_norm = 0;
     } ffn{};
     rad_op op_gather = 0, op_dsel = 0, op_dback = 0, op_pre_h = 0, op_pre_e = 0;
     rad_op op_fc = 0, op_norm = 0, op_lm = 0;
@@ -176,7 +177,9 @@ inline int MtpHeadEXL3<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geo
                       RAD_WEIGHTS(w_pre_e)),
                    {w.e}, {w.c});
 
-    op_fc = decl_exl3_proj(b, rows, g.n_embd, 2 * g.n_embd, g.dtype, w_fc, w.c, w.x);
+    RAD_ARCH_TRY(aq_fc.declare(b, rows, 2 * g.n_embd, "none", 0.0, 0.0, g.act_dtype, {&w_fc},
+                               w.attn.aq, w.c, 0, 0, 0));
+    op_fc = decl_exl3_proj(b, rows, g.n_embd, 2 * g.n_embd, g.dtype, w_fc, w.c, w.x, &aq_fc, 0);
     if (!op_fc) return RAD_E_INVAL;
 
     /* the head's attention: a trunk full-attention layer at the virtual index, its KV bound
@@ -212,12 +215,7 @@ inline int MtpHeadEXL3<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geo
                                         RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(w_ffn_norm)),
                           {w.x}, {w.h});
-        ffn.op_addnorm = decl_addnorm(b, g, g.wadd, w_ffn_norm, w.x, w.h);
-        ffn.op_add = rw(b, RAD_OP(b, "add",
-                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
-                                      RAD_STR("dtype", g.dtype)),
-                           RAD_NOWEIGHTS),
-                         {w.x, w.h}, {w.x});
+        if (!ffn.op_norm) return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn.leg.declare(b, nm, g, l, w.mlp, src.mlp, /*fold*/ false, /*add_out*/ true));
     }
 
@@ -258,7 +256,8 @@ inline void MtpHeadEXL3<Dense>::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_pre_h, brows(w.hout, T), RAD_W(w_pre_h), bcol(w.c, off_h, g.n_embd, T));
     RAD_ISSUE(c, op_pre_e, brows(w.e, T),    RAD_W(w_pre_e), bcol(w.c, off_e, g.n_embd, T));
 
-    issue_exl3_proj(c, op_fc, T, w_fc, w.c, w.x);
+    const Exl3Aq* aqfc = aq_fc.issue(c, T);
+    issue_exl3_proj(c, op_fc, T, w_fc, w.c, w.x, aqfc);
 
     /* a history pass with no drafting rows (every prefill chunk but a prompt's last) needs only
      * the head's K and V; this build's attention exposes no store-only, so the full step runs
@@ -278,9 +277,7 @@ inline void MtpHeadEXL3<Dense>::step(RadCtx* c, const RadBatch* batch) const {
         /* the dense leg over the draft rows: its own norm, no parked delta in (pend) or out (defer) */
         ffn.leg.step_rows(c, L, /*pend*/ false, /*defer*/ false);
     } else {   /* the routed leg over the draft rows: the plain norm path (the head's x is absolute) */
-        const Exl3Aq no_aq{};
-        issue_in_norm(c, L, /*pend*/ false, ffn.op_add, ffn.op_addnorm, ffn.op_norm,
-                      no_aq, w.x, w.h, w_ffn_norm);
+        RAD_ISSUE_N(c, ffn.op_norm, L, brows(w.x, L), RAD_W(w_ffn_norm), brows(w.h, L));
         ffn.leg.step_rows(c, L);
     }
 

@@ -879,16 +879,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name  = nm.f("aq");
     m.aq.rows  = g.max_tok;
 #if QWEN35_EXL3_MOE
-    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { q_dim, 1 } });
+    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { q_dim, 1 } });
 #else
-    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
 #endif
     m.aq.name_xb  = nm.f("aq_xb");   /* the decode band's (mad, form xb) */
     m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_ISSUE_ROWS);
 #if QWEN35_EXL3_MOE
-    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { q_dim, 1 } });
+    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { q_dim, 1 } });
 #else
-    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { 2 * g.n_embd, 1 }, { gc.v_dim(), 1 }, { g.n_ff, 1 }, { q_dim, 1 } });
 #endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
@@ -1067,6 +1067,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn; mw.aq = &m.aq;
 #endif
 
+    m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
+
     m.layers.resize((size_t)m.n_main);
 #if QWEN35_EXL3_MOE
     m.norms.resize((size_t)m.n_main);
@@ -1137,7 +1139,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         {
             const bool fold = false;   /* ext_in: the plugin's norm owns the fold */
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, /*add_out*/ true));
+            bool tap = false;
+            for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)l;
+            const bool add_out = !(m.defer_add && !tap);
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, add_out));
         }
 #else
         MlpEXL3::Src ms{};
@@ -1160,7 +1165,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              RAD_WEIGHTS(m.w_out_norm)),
                          {m.b_x}, {m.b_h});
     m.op_final_addnorm = decl_addnorm(b, g, final_wadd, m.w_out_norm, m.b_x, m.b_h);
-    m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
     if (m.defer_add)   /* the last block's add, when the final norm is not served fused */
         m.op_final_add = rw(b, RAD_OP(b, "add",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -1450,7 +1454,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                           no_aq, m.b_x, m.b_h, mn.w);
             l.moe.step(c, batch);
         }
-        pend = false;
+        pend = m.defer_add && !tap;
 #else
         l.mlp.step(c, batch, m.defer_add, m.defer_add && !tap);
         pend = m.defer_add && !tap;
