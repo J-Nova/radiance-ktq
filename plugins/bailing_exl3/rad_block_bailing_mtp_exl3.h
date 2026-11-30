@@ -39,7 +39,6 @@ struct BailingMtpExl3 {
     rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
     rad_weight en = 0, hn = 0, norm = 0;
     Exl3DenseWeight wt_eh{};
-    Exl3Aq aq_eh{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
     rad_op op_norm = 0, op_head = 0;
@@ -101,9 +100,8 @@ struct BailingMtpExl3 {
         if (w.tok_m == 0) op_embed_ar = GlmTp::reduce(b, g, embedding, true);
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
-        RAD_ARCH_TRY(aq_eh.declare(b, g.max_tok, 2 * E, "none", 0.0, 0.0, g.act_dtype, { &wt_eh },
-                                   w.aq, concat, 0, 0, 0));
-        op_eh = decl_exl3_proj(b, g.max_tok, E, 2 * E, g.dtype, wt_eh, concat, x, &aq_eh, 0);
+        /* Single-consumer eh_proj has no fusable pre-op: skip Exl3Aq so decode stays 1-launch DOT. */
+        op_eh = decl_exl3_proj(b, g.max_tok, E, 2 * E, g.dtype, wt_eh, concat, x);
         return op_prev && op_embed && op_en && op_hn && op_eh &&
                (g.world == 1 || w.tok_m > 0 || op_embed_ar)
                    ? RAD_OK
@@ -171,8 +169,7 @@ struct BailingMtpExl3 {
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * width, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, width, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, width, width, T));
-        const Exl3Aq* aqe = aq_eh.issue(c, T);
-        issue_exl3_proj(c, op_eh, T, wt_eh, concat, x, aqe);
+        issue_exl3_proj(c, op_eh, T, wt_eh, concat, x);
     }
 
     void step_join(RadCtx* c, const RadBatch* batch, rad_buf y) const {

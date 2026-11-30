@@ -481,9 +481,10 @@ void test_refusals() {
 
 void test_aq_5planes_and_mtp() {
     reg_ling_exl3i(42, true, true);
-    /* Also make mtp.eh_proj EXL3I a8g128 to exercise BailingMtpExl3::aq_eh. */
+    /* Also make mtp.eh_proj EXL3I a8g128; copy names safely before rebuilding V3_ALL pointers. */
     V3_ALL_NAMES.push_back("mtp.eh_proj.weight");
-    V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 0, 2560, 5120, 0 });
+    V3_ALL.push_back({ nullptr, 64, EXL3I_CB_MAD, 0, 2560, 5120, 0 });
+    for (size_t i = 0; i < V3_ALL.size(); ++i) V3_ALL[i].name = V3_ALL_NAMES[i].c_str();
     V3_WEIGHTS = V3_ALL.data();
     N_V3 = (int)V3_ALL.size();
 
@@ -511,8 +512,8 @@ void test_aq_5planes_and_mtp() {
         if (pre == "rmsnorm" && planes == 5) ++kda_5plane;
         if (pre == "none" && planes == 1 && K == 5120) ++eh_none;
     }
-    /* 35 KDA layers pack q, k, v, forget, gate into 5 planes; MTP eh_proj gets 1-plane AQ. */
-    assert(kda_5plane == 35 && eh_none == 1);
+    /* 35 KDA layers pack q, k, v, forget, gate into 5 planes; single-consumer pre=none eh_proj skips AQ. */
+    assert(kda_5plane == 35 && eh_none == 0);
 
     /* R16 output.weight must never attach to AQ (aq_planes == 0). */
     for (const auto& op : b.ops) {
