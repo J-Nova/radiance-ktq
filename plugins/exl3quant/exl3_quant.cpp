@@ -68,9 +68,12 @@
 #include "exl3_src.h"
 #include "exl3i_encoding.h"
 
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -390,8 +393,10 @@ const RadQuantOption kOptionsI[] = {
 };
 
 bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
+    if (n > 0 && !o) { *why = "null option array"; return false; }
     for (int i = 0; i < n; ++i) {
         const char* k = o[i].key;
+        if (!k) { *why = "null option key"; return false; }
         const bool str = o[i].kind == RAD_P_STR && o[i].sval;
         if (!std::strcmp(k, "src") && str) out->src = o[i].sval;
         else if (!std::strcmp(k, "codebook") && str) {
@@ -455,14 +460,21 @@ int read_stamp(exl3::Source* s, std::shared_ptr<const exl3::Json>* hold, const e
     return 1;
 }
 
-/* A stamp number: a JSON number, or a string holding one (any base strtoull reads). */
+/* A stamp number: a JSON integer in uint64 range, or a non-negative string strtoull reads. */
 bool stamp_num(const exl3::Json* j, unsigned long long* v) {
     if (!j) return false;
-    if (j->kind == exl3::Json::Num) { *v = (unsigned long long)j->num; return true; }
-    if (j->kind != exl3::Json::Str) return false;
+    if (j->kind == exl3::Json::Num) {
+        if (!(j->num >= 0.0 && j->num < 18446744073709551616.0)) return false;
+        const unsigned long long u = (unsigned long long)j->num;
+        if ((double)u != j->num) return false;
+        *v = u;
+        return true;
+    }
+    if (j->kind != exl3::Json::Str || j->str.empty() || j->str[0] == '-') return false;
     char* e = nullptr;
+    errno = 0;
     *v = std::strtoull(j->str.c_str(), &e, 0);
-    return e && !*e && !j->str.empty();
+    return errno == 0 && e && !*e;
 }
 
 /* The level's own record of its codebook (stamp.json, the last run's args.codebook): true when it
@@ -500,7 +512,8 @@ bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
         const exl3::Json* m = args->get("mad");
         unsigned long long a = EXL3I_MAD_A, b = EXL3I_MAD_B;
         bool ok = true;
-        if (t) ok = t->kind == exl3::Json::Str && t->str == want;
+        if (have == "hash" && !t) ok = false;
+        if (ok && t) ok = t->kind == exl3::Json::Str && t->str == want;
         if (ok && m) ok = m->kind == exl3::Json::Obj && stamp_num(m->get("a"), &a) &&
                           stamp_num(m->get("b"), &b);
         if (ok && args->get("mad_a")) ok = stamp_num(args->get("mad_a"), &a);
@@ -595,12 +608,10 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
                ": not 16 K for a rate in 1/8 steps up to 8";
         return RAD_E_FORMAT;
     }
-    if (t->shape[0] * 16 != k || t->shape[1] * 16 != n) {
+    if (k % 16 != 0 || n % 16 != 0 || t->shape[0] != k / 16 || t->shape[1] != n / 16) {
         *why = base + ".trellis is [" + std::to_string(t->shape[0]) + ", " +
-               std::to_string(t->shape[1]) + ", " + std::to_string(m) + "]: tiles of a [" +
-               std::to_string(t->shape[0] * 16) + ", " + std::to_string(t->shape[1] * 16) +
-               "] weight; this part is k=" + std::to_string(k) + " in, n=" + std::to_string(n) +
-               " out";
+               std::to_string(t->shape[1]) + ", " + std::to_string(m) +
+               "]: does not match k=" + std::to_string(k) + " in, n=" + std::to_string(n) + " out";
         return RAD_E_SHAPE;
     }
     return (int)m;
@@ -695,12 +706,14 @@ int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding*
 
 int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int64_t row0,
                int64_t rows, void* const* planes) {
+    try {
     Name nm;
     OptsI op;
     exl3::Source* s = nullptr;
     char prefix[160];
     int m = -1;
     std::string why;
+    if (!w) return RAD_E_INVAL;
     if (row0 != 0 || rows != w->rows) {
         say(w->name, "this quantiser takes a weight whole (row_block 0)");
         return RAD_E_STATE;
@@ -708,6 +721,9 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
     if (st != RAD_OK) return st;
     const int n_part = nm.part[1] ? 2 : 1;
+    if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
+        !planes[EXL3I_PLANE_SVH] || (n_part == 2 && !planes[EXL3I_PLANE_SUH1]))
+        return RAD_E_INVAL;
     const int64_t k = w->cols, n = w->rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
     uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
     uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
@@ -720,7 +736,7 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         const int bf = s->find(base + ".bias", &b, &why);
         if (bf != 0) {
             say(w->name, bf < 0 ? why : base + " has a .bias; the EXL3 linears have none");
-            return RAD_E_UNSUPPORTED;
+            return bf < 0 ? RAD_E_IO : RAD_E_UNSUPPORTED;
         }
         void* suh = planes[i == 0 ? EXL3I_PLANE_SUH : EXL3I_PLANE_SUH1];
         const int fs = fetch(s, base + ".suh", "F16", {k}, suh, &why);
@@ -729,21 +745,30 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         if (gs != RAD_OK) { say(w->name, why); return gs; }
         /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words ->
          * table row tn, k order */
-        const int64_t kt = k / 16, nt = n / 16;
-        const uint64_t need_bytes = (uint64_t)kt * (uint64_t)nt * (uint64_t)tw * 4ull;
+        const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)(n / 16), utw = (uint64_t)tw;
+        if (nt > 0 && kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw)) {
+            say(w->name, base + ".trellis: byte size overflows");
+            return RAD_E_SHAPE;
+        }
+        const uint64_t need_bytes = kt * nt * utw * 4ull;
         if (t.bytes() != need_bytes) {
             say(w->name, base + ".trellis: safetensors byte length " + std::to_string(t.bytes()) +
                              " does not match expected " + std::to_string(need_bytes) + " bytes");
             return RAD_E_FORMAT;
         }
+        if (need_bytes / 4 > std::numeric_limits<size_t>::max() / sizeof(uint32_t))
+            return RAD_E_NOMEM;
         std::vector<uint32_t> tr((size_t)(need_bytes / 4));
         if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
-        for (int64_t tn = 0; tn < nt; ++tn)
-            for (int64_t tk = 0; tk < kt; ++tk)
-                std::memcpy(rec + (i * nt + tn) * rw + tk * tw, tr.data() + (tk * nt + tn) * tw,
-                            (size_t)tw * 4);
+        for (int64_t tn = 0; tn < n / 16; ++tn)
+            for (int64_t tk = 0; tk < k / 16; ++tk)
+                std::memcpy(rec + (i * (n / 16) + tn) * rw + tk * tw,
+                            tr.data() + (tk * (n / 16) + tn) * tw, (size_t)tw * 4);
     }
     return RAD_OK;   /* codes: one zero bit a row, already zeroed */
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    }
 }
 
 /* exl3i_decode_rows' status (0, -2 shape, -3 memory) as a RadStatus. */
@@ -758,11 +783,15 @@ int decode_status(int rc) {
 
 int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
              int64_t row0, int64_t rows, float* out) {
+    try {
     int m = 0, cb = 0, stacked = 0, r16 = 0;
     int64_t r = 0, c = 0;
     const int st = exl3i_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
     if (st != RAD_OK) return st;
     if (w && (w->rows != r || w->cols != c)) return RAD_E_SHAPE;
+    if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
+        !planes[EXL3I_PLANE_SVH] || (stacked && !planes[EXL3I_PLANE_SUH1]))
+        return RAD_E_INVAL;
     Exl3iView v;
     std::memset(&v, 0, sizeof v);
     v.rows = r; v.cols = c; v.m = m; v.cb = cb;
@@ -776,13 +805,15 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
      * Iterate stored 128-row blocks b = 0..r/128-1 so every needed block is decoded once
      * (8x fewer decodes on full matrix, up to 128x fewer on narrow bands) and scatter each
      * overlapping 16-row stripe [stripe * e8 + b * 16, +16) into out. */
-    if (row0 < 0 || rows < 0 || row0 + rows > r) return RAD_E_SHAPE;
+    if (c % 128 != 0 || row0 < 0 || rows < 0 || rows > r || row0 > r - rows) return RAD_E_SHAPE;
     if (rows == 0) return RAD_OK;
     if (!out) return RAD_E_INVAL;
+    if ((uint64_t)c > (uint64_t)std::numeric_limits<size_t>::max() / ((size_t)128 * sizeof(float)))
+        return RAD_E_NOMEM;
     const int64_t e8 = r / 8;
     const int64_t n_blk = r / 128;
     const int64_t row_end = row0 + rows;
-    std::vector<float> blk((size_t)128 * c);
+    std::vector<float> blk((size_t)128 * (size_t)c);
     for (int64_t b = 0; b < n_blk; ++b) {
         bool need = false;
         for (int64_t stripe = 0; stripe < 8; ++stripe) {
@@ -806,6 +837,9 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
         }
     }
     return RAD_OK;
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    }
 }
 
 const RadQuantizerInfo kQuant[] = {{

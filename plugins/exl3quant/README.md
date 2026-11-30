@@ -21,6 +21,7 @@ Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mad [rate=2.5]`.
 | `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which; any other name is refused. |
 | `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
 | `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
+| `strict_stamp` | `0` (default) or `1`: refuse a source directory that has no `stamp.json`. |
 
 `codebook` is checked against the level's `stamp.json` when there is one: its last run's `args.codebook` must name
 the same codebook (`mad`, or `hash` with the exl3i constants, = mad). Any other value has no codebook served

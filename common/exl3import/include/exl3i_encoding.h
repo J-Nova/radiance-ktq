@@ -47,6 +47,7 @@
 #include "../common/exl3i_decode.h"
 #endif
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,6 +71,7 @@ static inline int exl3i_encoding_make(int m, int cb, int stacked, int64_t rows, 
     char t[RAD_ENC_STR], r[16];
     const char* cbn = exl3i_codebook_name(cb);
     if (!out || !cbn || !exl3i_rate_ok(m) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16) return RAD_E_INVAL;
+    if (cols / 16 > INT64_MAX / (m / 2)) return RAD_E_INVAL;
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, EXL3I_SCHEME);
     snprintf(t, sizeof t, "%s/h128/k%.5s", cbn, exl3i_rate_str(m, r));   /* rates are at most 5 characters */
@@ -122,6 +124,8 @@ static inline int exl3i_encoding_read_r16(const RadEncoding* e, int* m, int* cb,
     mm = exl3i_rate_parse(k + 7);
     s = e->n_planes == 5;
     cl = e->plane[EXL3I_PLANE_CODES].block[1];
+    if (e->plane[EXL3I_PLANE_RECORD].extent[0] <= 0 || e->plane[EXL3I_PLANE_RECORD].extent[0] > INT64_MAX / 16)
+        return RAD_E_FORMAT;
     r = e->plane[EXL3I_PLANE_RECORD].extent[0] * 16;
     if (c < 0 || mm < 0 || (o ? exl3i_encoding_make_r16(mm, c, s, r, cl, &want) : exl3i_encoding_make(mm, c, s, r, cl, &want)) != RAD_OK ||
         !rad_enc_equal(e, &want))

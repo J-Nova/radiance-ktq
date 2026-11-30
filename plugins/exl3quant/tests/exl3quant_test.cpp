@@ -6,6 +6,7 @@
 #include "exl3_decode.h"
 #include "exl3i_encoding.h"
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <dlfcn.h>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -916,6 +918,57 @@ void test_exl3i_ling() {
         }
         check(lut_bad == 0, "exl3i: uint16_t[65536] mad LUT matches formula bit-for-bit across all 65536 states");
     }
+    /* Hardening: null planes, missing suh.1, signed row0+rows overflow, and concurrent quant/decode. */
+    {
+        Opts ol = base(DIRL);
+        ol.s("codebook", "mad");
+        RadEncoding e_stacked;
+        check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &e_stacked) == RAD_OK,
+              "exl3i hardening: stacked encoding");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e_stacked, "blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &pl) == RAD_OK,
+              "exl3i hardening: stacked quantize");
+        std::vector<float> out(256 * 128, 0.0f);
+        RadQuantWeight qw{};
+        qw.name = "blk.2.ffn_gate_up_exps.0.weight";
+        qw.rows = 256;
+        qw.cols = 128;
+        qw.rank = 2;
+        check(QI->decode(&e_stacked, &qw, nullptr, 0, 128, out.data()) == RAD_E_INVAL,
+              "exl3i hardening: decode rejects null planes");
+        const void* bad_suh1[5] = { pl[0].data(), pl[1].data(), pl[2].data(), pl[3].data(), nullptr };
+        check(QI->decode(&e_stacked, &qw, bad_suh1, 0, 128, out.data()) == RAD_E_INVAL,
+              "exl3i hardening: stacked decode rejects missing suh.1");
+        const void* good_pl[5] = { pl[0].data(), pl[1].data(), pl[2].data(), pl[3].data(), pl[4].data() };
+        check(QI->decode(&e_stacked, &qw, good_pl, INT64_MAX, 1, out.data()) == RAD_E_SHAPE,
+              "exl3i hardening: decode rejects signed row0+rows overflow");
+        check(QI->decode(&e_stacked, &qw, good_pl, 0, 256, out.data()) == RAD_OK,
+              "exl3i hardening: stacked decode succeeds");
+
+        std::vector<std::thread> threads;
+        int bad_mt = 0;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&]() {
+                for (int iter = 0; iter < 8; ++iter) {
+                    RadEncoding et;
+                    std::vector<std::vector<char>> plt;
+                    std::vector<float> out_t(256 * 128, 0.0f);
+                    if (enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &et) != RAD_OK ||
+                        quant_i(et, "blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &plt) != RAD_OK) {
+                        __atomic_fetch_add(&bad_mt, 1, __ATOMIC_RELAXED);
+                        return;
+                    }
+                    const void* p5[5] = { plt[0].data(), plt[1].data(), plt[2].data(), plt[3].data(), plt[4].data() };
+                    if (QI->decode(&et, &qw, p5, 0, 256, out_t.data()) != RAD_OK || out_t != out) {
+                        __atomic_fetch_add(&bad_mt, 1, __ATOMIC_RELAXED);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        check(bad_mt == 0, "exl3i hardening: 4-thread concurrent quantize + decode matches reference");
+    }
 }
 
 }  // namespace
@@ -925,10 +978,11 @@ int main(int argc, char** argv) {
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
     auto ver = (uint32_t (*)())dlsym(h, "rad_plugin_abi_version");
+    auto lay = dlsym(h, "rad_plugin_abi_layout");
     auto inf = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
     auto nq = (int (*)())dlsym(h, "rad_quant_count");
     auto at = (const RadQuantizerInfo* (*)(int))dlsym(h, "rad_quant_at");
-    check(ver && inf && nq && at, "the plugin's ABI entry points");
+    check(ver && lay && inf && nq && at, "the plugin's ABI entry points");
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "exl3quant"), "it is the quant plugin");
@@ -948,6 +1002,7 @@ int main(int argc, char** argv) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());
+        std::remove((*d + "/R16.npy").c_str());
         ::rmdir(d->c_str());
     }
     std::fprintf(stderr, "%s: %d failure(s)\n", FAILS ? "FAIL" : "ok", FAILS);

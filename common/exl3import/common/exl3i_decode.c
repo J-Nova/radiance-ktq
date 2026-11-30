@@ -3,9 +3,13 @@
 #include "exl3_decode.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 int exl3i_mask(int n) {
     int m = 0, i;
@@ -28,25 +32,34 @@ int exl3i_codebook_q(uint32_t state, int cb) {
 static uint16_t g_mad_lut[65536];
 static int g_pos_tr[256];
 static int g_pos_tc[256];
+
+static void exl3i_build_luts(void) {
+    const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
+    uint32_t s;
+    int p;
+    for (s = 0; s < 65536u; ++s) {
+        const int q = (int)exl3i_mad_sum(s) - 126;
+        g_mad_lut[s] = exl3_half_from_double((double)((float)q * s4));
+    }
+    for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &g_pos_tr[p], &g_pos_tc[p]);
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+static pthread_once_t g_lut_once = PTHREAD_ONCE_INIT;
+static void exl3i_init_luts(void) { (void)pthread_once(&g_lut_once, exl3i_build_luts); }
+#else
 static volatile int g_lut_ready = 0;
 static volatile unsigned char g_lut_lock = 0;
-
 static void exl3i_init_luts(void) {
     if (__atomic_load_n(&g_lut_ready, __ATOMIC_ACQUIRE)) return;
     while (__atomic_test_and_set(&g_lut_lock, __ATOMIC_ACQUIRE)) {}
     if (!__atomic_load_n(&g_lut_ready, __ATOMIC_RELAXED)) {
-        const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
-        uint32_t s;
-        int p;
-        for (s = 0; s < 65536u; ++s) {
-            const int q = (int)exl3i_mad_sum(s) - 126;
-            g_mad_lut[s] = exl3_half_from_double((double)((float)q * s4));
-        }
-        for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &g_pos_tr[p], &g_pos_tc[p]);
+        exl3i_build_luts();
         __atomic_store_n(&g_lut_ready, 1, __ATOMIC_RELEASE);
     }
     __atomic_clear(&g_lut_lock, __ATOMIC_RELEASE);
 }
+#endif
 
 uint16_t exl3i_codebook_value(uint32_t state, int cb) {
     /* mad: fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding (exl3hashm's __float2half_rn).
@@ -91,10 +104,11 @@ int exl3i_decode_what_rows(const Exl3iView* v, int64_t row0, int64_t n, float* o
     int p;
     int64_t tn, tk, rw;
     if (!v || !v->record || !out || !exl3i_rate_ok(v->m) || !exl3i_codebook_name(v->cb)) return -1;
-    if (v->rows <= 0 || v->cols <= 0 || v->rows % 16 || v->cols % 16 || row0 < 0 || n < 0 || row0 + n > v->rows)
+    if (v->rows <= 0 || v->cols <= 0 || v->rows % 16 || v->cols % 16 || row0 < 0 || n < 0 ||
+        n > v->rows || row0 > v->rows - n)
         return -2;
     exl3i_init_luts();
-    rw = v->cols / 16 * (v->m / 2);
+    rw = (v->cols / 16) * (v->m / 2);
     for (tn = row0 / 16; tn * 16 < row0 + n; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
             exl3i_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, 0);
@@ -139,10 +153,11 @@ int exl3i_decode_rows(const Exl3iView* v, int64_t row0, int64_t n, float* out) {
     int rc = 0;
     if (!v || !v->record || !v->suh || !v->svh || !out) return -1;
     if (v->rows <= 0 || v->cols <= 0 || v->rows % 128 || v->cols % 128 || (v->suh1 && v->rows % 256) || row0 < 0 ||
-        n < 0 || row0 + n > v->rows)
+        n < 0 || n > v->rows || row0 > v->rows - n)
         return -2;
     if (n == 0) return 0;
-    blk = (float*)malloc((size_t)(128 * v->cols) * sizeof *blk);
+    if ((uint64_t)v->cols > (uint64_t)SIZE_MAX / ((size_t)128 * sizeof *blk)) return -3;
+    blk = (float*)malloc((size_t)128 * (size_t)v->cols * sizeof *blk);
     if (!blk) return -3;
     for (b0 = row0 / 128 * 128; b0 < row0 + n && !rc; b0 += 128) {
         const int64_t lo = b0 > row0 ? b0 : row0, hi = b0 + 128 < row0 + n ? b0 + 128 : row0 + n;

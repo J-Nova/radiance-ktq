@@ -92,12 +92,16 @@ private:
     std::mutex stamp_mu_;
     bool stamp_valid_ = false;
     int stamp_state_ = 0;   /* 0 absent, 1 present */
+    uint64_t stamp_dev_ = 0;
+    uint64_t stamp_ino_ = 0;
     int64_t stamp_mtime_ns_ = 0;
     int64_t stamp_size_ = -1;
     std::shared_ptr<const Json> stamp_json_;
 
     std::mutex perm_mu_;
     std::string perm_path_;
+    uint64_t perm_dev_ = 0;
+    uint64_t perm_ino_ = 0;
     int64_t perm_mtime_ns_ = 0;
     int64_t perm_size_ = -1;
     std::shared_ptr<const std::vector<int64_t>> perm_vec_;
