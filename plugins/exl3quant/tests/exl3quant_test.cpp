@@ -740,6 +740,22 @@ void test_exl3i_r16() {
     check(ok, "exl3i r16: decode hook row exl3i_r16_row(s) = stored row s, every s");
     check(QI->decode(&e, &w, cp.data(), 100, 40, part.data()) == RAD_OK &&
           !std::memcmp(part.data(), &logical[(size_t)100 * K], part.size() * 4), "exl3i r16: a row range of the decode hook");
+    /* Block-major r16 decode edge cases: empty range, single boundary rows, and unaligned multi-stripe slices. */
+    check(QI->decode(&e, &w, cp.data(), 0, 0, nullptr) == RAD_OK, "exl3i r16: zero-row decode succeeds");
+    const int64_t e8 = N / 8;
+    const struct { int64_t r0; int64_t nr; } slices[] = {
+        {0, 1}, {e8 - 1, 1}, {e8, 1}, {N - 1, 1},
+        {13, 97}, {e8 - 7, 35}, {N - 25, 25},
+    };
+    bool slices_ok = true;
+    for (const auto& sl : slices) {
+        std::vector<float> sub((size_t)sl.nr * K);
+        if (QI->decode(&e, &w, cp.data(), sl.r0, sl.nr, sub.data()) != RAD_OK ||
+            std::memcmp(sub.data(), &logical[(size_t)sl.r0 * K], sub.size() * 4) != 0)
+            slices_ok = false;
+    }
+    check(slices_ok, "exl3i r16: single-row and multi-stripe partial slices match full decode bit-for-bit");
+    check(QI->decode(&e, &w, cp.data(), N, 1, part.data()) == RAD_E_SHAPE, "exl3i r16: out-of-range slice refused");
     /* the stamp's head_perm unwritten: refused, not trusted (the old path warned and read the r16 claim as agreed) */
     std::remove((DIRR + "/R16.npy").c_str());
     check(enc_i("output.weight", N, K, o, &e) == RAD_E_DTYPE, "exl3i r16: an unreadable head_perm is refused, not trusted");

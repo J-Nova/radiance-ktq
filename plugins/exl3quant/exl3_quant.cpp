@@ -738,20 +738,37 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     v.suh1 = stacked ? static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH1]) : nullptr;
     if (!r16) return decode_status(exl3i_decode_rows(&v, row0, rows, out));
     /* Logical (vocabulary) row lv is stored row
-     * s = (lv % (r / 8)) / 16 * 128 + lv / (r / 8) * 16 + lv % 16: decode each needed 128-row
-     * stored block once (the output rotation spans it) and take its rows. */
+     * s = (lv % e8) / 16 * 128 + (lv / e8) * 16 + (lv % 16) with e8 = r / 8.
+     * Iterate stored 128-row blocks b = 0..r/128-1 so every needed block is decoded once
+     * (8x fewer decodes on full matrix, up to 128x fewer on narrow bands) and scatter each
+     * overlapping 16-row stripe [stripe * e8 + b * 16, +16) into out. */
     if (row0 < 0 || rows < 0 || row0 + rows > r) return RAD_E_SHAPE;
+    if (rows == 0) return RAD_OK;
+    const int64_t e8 = r / 8;
+    const int64_t n_blk = r / 128;
+    const int64_t row_end = row0 + rows;
     std::vector<float> blk((size_t)128 * c);
-    int64_t have = -1;
-    for (int64_t i = 0; i < rows; ++i) {
-        const int64_t lv = row0 + i, e8 = r / 8;
-        const int64_t s = (lv % e8) / 16 * 128 + lv / e8 * 16 + lv % 16, b = s / 128;
-        if (b != have) {
-            const int rc = decode_status(exl3i_decode_rows(&v, b * 128, 128, blk.data()));
-            if (rc != RAD_OK) return rc;
-            have = b;
+    for (int64_t b = 0; b < n_blk; ++b) {
+        bool need = false;
+        for (int64_t stripe = 0; stripe < 8; ++stripe) {
+            const int64_t lo = stripe * e8 + b * 16;
+            if (lo < row_end && lo + 16 > row0) { need = true; break; }
         }
-        std::memcpy(out + i * c, blk.data() + (s - b * 128) * c, (size_t)c * sizeof(float));
+        if (!need) continue;
+        const int rc = decode_status(exl3i_decode_rows(&v, b * 128, 128, blk.data()));
+        if (rc != RAD_OK) return rc;
+        for (int64_t stripe = 0; stripe < 8; ++stripe) {
+            const int64_t lo = stripe * e8 + b * 16;
+            const int64_t hi = lo + 16;
+            const int64_t c_lo = lo > row0 ? lo : row0;
+            const int64_t c_hi = hi < row_end ? hi : row_end;
+            if (c_lo >= c_hi) continue;
+            const int64_t src_off = stripe * 16 + (c_lo - lo);
+            const int64_t dst_off = c_lo - row0;
+            const int64_t cnt = c_hi - c_lo;
+            std::memcpy(out + dst_off * c, blk.data() + src_off * c,
+                        (size_t)(cnt * c) * sizeof(float));
+        }
     }
     return RAD_OK;
 }
