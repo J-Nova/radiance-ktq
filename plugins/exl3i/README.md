@@ -1,12 +1,12 @@
 # exl3i -- EXL3-V3 linears and token embeddings on RDNA4 (gfx12)
 
+Output plugin: `kernels/exl3i.so` (Plugin ABI 46, interface version 6, `common/exl3import/include/exl3i_abi.h`).
+
 One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
-to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 46, interface version 6
-(`include/exl3i_abi.h`). Device code is gfx12: gfx1201, gfx1200 or gfx12-generic (one object for both chips; the
-loader takes an exact-chip object first). Every measured number here is gfx1201's. The host parts build and test
-without a GPU.
+to 8 bits a weight), decoded on the GPU in the GEMM itself. Device code targets gfx12 (`gfx1201`, `gfx1200`, or
+`gfx12-generic`; the loader prefers an exact-chip object first). Host code and host unit tests build and run without a GPU.
 
 ## What it serves
 
@@ -25,7 +25,7 @@ Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the line
 codebook name is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
 read), so a container that names one fails at load.
 
-Per-weight activation modes come from the container's `exl3.act.<weight>` key (`include/exl3_act.h`): `f16`, `a8t`,
+Per-weight activation modes come from the container's `exl3.act.<weight>` key (`common/exl3import/include/exl3_act.h`): `f16`, `a8t`,
 `a8g<N>` (N a multiple of 128). A value the parser does not know is refused, never read as f16.
 
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
@@ -68,13 +68,13 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
   expert. Declared and stepped under the test fakes at TP1 and TP2 (`arch_test`); TP4 is the same split (32 of 128 a
   rank) and has not been run. An architecture that slices every expert
   (qwen4exp's parity split) is refused for exl3i experts until the two-width / `_mod4` forms exist.
-- **Architecture.** `arch/common/rad_block_moe_q.h` (the MoeQ block) reads an expert in the `exl3i` scheme as format 15
+- **Architecture.** `common/exl3_arch/rad_block_moe_q_exl3.h` (the shared `MoeQEXL3` block) reads an expert in the `exl3i` scheme as format 15
   (`Config::expert_exl3i`) and declares / issues these ops (`declare_exl3i`, `issue_exl3i`): two parity tables a plane,
   `h_rot = 1`, `a_rot = 0`, each projection at its own rate (the `dtype` slot), the block's `swiglu_limit` as the op's
-  `limit`. The op names and the schema are the core-EXL3 family's, so the stock and the exl3i kernel libraries load
-  together; the rows are apart by their constraints (codebook `mad`, `a_rot` = 0) and the rows refuse a `dtype` value
-  they do not decode, by name. Any plugin on that block with bf16 activations takes it; `tests/arch_test` runs the HYV3
-  bf16 plugin (dense layer + routed layer with a shared expert) with exl3i experts at one and two ranks.
+  `limit`. The op names and the schema match the core-EXL3 family's, so the stock and the exl3i kernel libraries load
+  together; the rows are separated by their constraints (codebook `mad`, `a_rot` = 0) and refuse a `dtype` value they do
+  not decode, by name. Both `qwen35moe_exl3` and `bailing_exl3` build on `MoeQEXL3`; `gemma4_exl3` issues the same ops
+  directly in `Gemma4Moe`.
 
 ### The codebook hook
 
@@ -127,32 +127,23 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
 
 ## Test
 
-- Host (no device): `ctest --test-dir build-exl3i -L host` -- `exl3i_plan_test`, `exl3i_plan_tab_test`,
-  `exl3i_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers stubbed),
-  `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mad),
+- Host (no device): `ctest --test-dir build-exl3i -L host --output-on-failure` -- `exl3i_plan_test`, `exl3i_plan_tab_test`,
+  `exl3i_slot_test`, `exl3i_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers
+  stubbed), `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mad),
   `exl3i_moe_host_test` (the routed-expert reference against the oracle's whole-weight decode in double; table forms,
-  classes, the `h_rot` pair, the zero rule; the limit; the refusals), `exl3i_moe_schema_test` (in-tree: the shared
-  moe schemas against the stock exl3's, as the loader compares them).
-- Device (a gfx12 card): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `exl3i_twopass` (and
-  `exl3i_twopass_nofuse`, the A8 path's two passes), `exl3i_ks`, `exl3i_r16`, `exl3i_aq`, `exl3i_rerank`,
+  classes, the `h_rot` pair, the zero rule; the limit; the refusals), and `exl3i_moe_schema_test` (built automatically
+  when the installed SDK prefix provides `ref-headers/exl3_abi.h`).
+- Device (a gfx12 card): `ctest --test-dir build-exl3i -L gpu --output-on-failure` -- `exl3i_gpu_test`, `exl3i_twopass`
+  (and `exl3i_twopass_nofuse`, the A8 path's two passes), `exl3i_ks`, `exl3i_r16`, `exl3i_aq`, `exl3i_rerank`,
   `embed_exl3i_gpu_test`, `exl3i_moe` (the routed-expert rows against the host reference on synthetic experts:
   K 2 .. 6, 2.5, 4.125, 0.5, 7.625; 1 .. 64 experts; top_k 1 / 2 / 8; 1 .. 700 tokens; empty experts, protected rows,
-  dropped slots; the bit-exact invariants; the refusals) (the executables `test_twopass`, `test_ks`, `test_r16`,
-  `test_aq`, `test_rerank`, `test_moe`).
-- Timing: `bench_twopass EXL3I.so --rate 4 --codebook mad --modes f16,a8,a8x,phases` (a driver, not a test).
-- Timing of the routed rows beside the dense row: `test_moe EXL3I.so --bench` (a driver, not a test).
+  dropped slots; the bit-exact invariants; the refusals).
+- Timing: `bench_twopass <path/to/exl3i.so> --rate 4 --codebook mad --modes f16,a8,a8x,phases` (a driver, not a test).
+- Timing of the routed rows beside the dense row: `test_moe <path/to/exl3i.so> --bench` (a driver, not a test).
 
-In radiance's tree the library builds with the engine when its GPU targets name a gfx12 target and installs as
-`kernels/exl3i.so`; the tests above are part of the suite (`ctest -R 'exl3i|embed_exl3i'`), the host ones in the fast
-tier, the device ones under `-L gpu`. `ctest -L oot` rebuilds the library out of tree as above and compares its device
-code with the tree's.
+`cmake --install build-exl3i` installs the kernel plugin as `${RAD_PLUGIN_INSTALL_HOME}/kernels/exl3i.so`.
 
 The path a launch takes follows from its shape and act mode alone. The device tests and the bench compare each fast
 form with the form it replaces through test pins (`exl3i_pin.h`, `exl3i_test_pin`, reached by `dlsym`): the A8
 threshold and chunk, the decode form's K split, the mad GEMV, the one-row DOT form, the two-pass prefill form, the
 residual rmsnorm's split and the fused A8 GEMM. A served engine never sets them.
-
-## Numbers
-
-The full records (kernel tables, the decode and prefill measurements, the A8 design) are not in this tree: they are in
-rad-exl3-mix under `docs/plugins/exl3i/` (PERF.md, TWOPASS.md; A4.md for the W4A4 path).

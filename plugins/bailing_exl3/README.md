@@ -1,6 +1,8 @@
 # bailing_exl3
 
-Out-of-tree Radiance architecture plugin (`bailing_exl3.so`, Plugin ABI 46) for Ling-3.0 and LingSante (`bailinghybrid`) EXL3-V3 containers.
+Output plugin: `architectures/bailing_exl3.so` (Plugin ABI 46, registers `(bailinghybrid, exl3)`).
+
+Out-of-tree Radiance architecture plugin for Ling-3.0 and LingSante (`bailinghybrid`) EXL3-V3 containers.
 
 ## Architecture
 

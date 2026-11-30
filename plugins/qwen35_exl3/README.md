@@ -1,5 +1,7 @@
 # qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense and routed architectures with EXL3-V3 weights
 
+Output plugins: `architectures/qwen35_exl3.so` (`(qwen35, exl3)`) and `architectures/qwen35moe_exl3.so` (`(qwen35moe, exl3)`), Plugin ABI 46.
+
 One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
@@ -18,7 +20,7 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.
 - **The head**: `output.weight` as an exl3i head in R16 row order (the rows of the head are stored permuted), and the
   drafter's candidates rescored against it by `exl3i_rerank` (on one rank only).
-- **The drafter**: DFlash (`rad_block_dflash1_exl3.h`) or DFlash2 (`arch/common/rad_block_dflash2.h`) when the
+- **The drafter**: DFlash (`rad_block_dflash1_exl3.h`) or DFlash2 (Radiance SDK `rad_block_dflash2.h`) when the
   container carries a `draft.` block, fed by the trunk's taps. DFlash2 logits are rescored against the trunk's head,
   or against the recipe's `dflash.rerank_head`.
 - **The decode step**: small ops fused where a kernel serves them (`exl3_fuse.h`: `addnorm`, `gdn`, `qk`, `gate`). The A8
@@ -50,9 +52,8 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
   linears, `embed_exl3i`, the R16 head). The dense MLP is not served.
 - **The routed experts**: the checkpoint's experts arrive as exl3i records (any rate in 1/8
   steps, codebook mad; `plugins/exl3quant` writes them as
-  `blk.<L>.ffn_{gate_up,down}_exps.<E>.weight`) and the MoE block
-  (`rad_block_moe_q_exl3.h`, `MoeQEXL3`: this branch's `arch/common/rad_block_moe_q.h` carried
-  whole and renamed, the plugin's own way) runs them through `moe_exl3_gate_up` /
+  `blk.<L>.ffn_{gate_up,down}_exps.<E>.weight`) and the shared MoE block
+  (`common/exl3_arch/rad_block_moe_q_exl3.h`, `MoeQEXL3`) runs them through `moe_exl3_gate_up` /
   `moe_exl3_down` (the interface of `common/exl3import/include/exl3i_moe_abi.h`): the stock op
   names and schema, the format's rate in the `dtype` slot, `codebook` mad, `a_rot` = 0.
 - **The shared expert**: the block's own dense arm over plain bf16 weights (the block's bf16
@@ -76,25 +77,25 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 ## Files
 
 - `qwen35_exl3.cpp`: the architecture: the names map, the declaration of the graph, the step's ops.
-- `exl3_dense_op.h`: the per-linear op (the encoding check, the act modes, the shared row buffers for AQ).
-- `exl3_fuse.h`: the step fusions and their switch.
-- `rad_block_*_exl3.h`: the attention, GDN and MLP blocks.
 - `qwen35moe_exl3.cpp`: the routed translation unit of the same source (the ids and the
   `QWEN35_EXL3_MOE` define; the body is `qwen35_exl3.cpp`).
-- `rad_block_moe_q_exl3.h`: this branch's MoE block carried as `MoeQEXL3` (renamed, so the
-  standalone build never mixes it with the installed core's MoeQ). Keep it in step with
-  `arch/common/rad_block_moe_q.h` on this branch.
 - `qwen35_exl3.h`: the plugin's C ABI entry declarations.
+- `rad_block_attn_gated_exl3.h`, `rad_block_gdn_exl3.h`, `rad_block_dflash1_exl3.h`: Qwen3.5 attention, GDN, and DFlash1 blocks.
+- Shared helpers in `common/exl3_arch/`: `exl3_dense_op.h`, `exl3_fuse.h`, `rad_block_mlp_exl3.h`, and `rad_block_moe_q_exl3.h` (`MoeQEXL3`).
 
 ## Build and test
 
-```
-cmake -S . -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
+```bash
+cmake -S . -B build-qwen35 -G Ninja \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
+  -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
+  -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build-qwen35 -j
-ctest --test-dir build-qwen35 -R qwen35_exl3_test --output-on-failure
+ctest --test-dir build-qwen35 -L host --output-on-failure
 ```
 
-The test (`tests/qwen35_exl3_test.cpp`) is host-only: it declares the architecture on fake containers (a mixed
+The host suite runs `qwen35_exl3_test` and `qwen35_exl3_claim_test` (`dlopen(RTLD_NOW)` ABI check for both `.so`
+plugins). `tests/qwen35_exl3_test.cpp` declares the architecture on fake containers (a mixed
 container whose weights answer exl3i encodings) and checks the refusals (an unknown act value, a shared-input group
 given two act modes, a 256-row ssm_ab) and the tensor-parallel split: the exl3i planes declared at the rank's extents
 (TP2, row and column shards), the whole container at TP2 / TP4 (sharded trunk, whole R16 head with the whole-vocab
@@ -107,8 +108,3 @@ routed container -- the two builds' mutual refusals, plain bf16 experts, a codeb
 read refuses, an uneven expert-parallel split, a shared width that does not divide over the
 ranks, the full 64-layer declaration (64 routed expert pairs, 48 GDN, 16 full attention) and
 the step (the plugin's norm leg, the routed ops, the shared gate).
-
-## Numbers
-
-The step-pass measurements (what was fused, the decode step by family) are in rad-exl3-mix under
-`docs/plugins/qwen35_exl3/PERF.md`.

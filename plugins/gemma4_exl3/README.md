@@ -1,5 +1,7 @@
 # gemma4_exl3 -- Gemma 4 (26B-A4B MoE and dense) with EXL3-V3 trunk linears
 
+Output plugin: `architectures/gemma4_exl3.so` (Plugin ABI 46, registers `(gemma4, exl3)`).
+
 One codebook for the exl3i weights: **mad**.
 
 The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
@@ -70,32 +72,28 @@ container the way `plugins/exl3quant/README.md`'s Gemma 4 rows map its names (`s
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
 
-## The copy
+## Upstream reference
 
-`gemma4_exl3.cpp` is a copy of `arch/gemma4_bf16/gemma4_bf16.cpp`. A plugin compiles against the
-installed `abi/` headers alone and cannot include the engine's sources: the copy is the one way the
-trunk serves EXL3. The file's header names the location; the difference against the stock file is
-the G4Linear branch, the junction path, the token table (`G4TokTable`, `G4EmbedScale`) and the
-registration --
-
-```
-diff -u arch/gemma4_bf16/gemma4_bf16.cpp plugins/gemma4_exl3/gemma4_exl3.cpp
-```
-
-is the porting surface: a fix that lands in the stock file is ported here (the diff then shows it
-beside the hunks this plugin owns), and nothing else of the copy should differ from the stock
-file.
+`gemma4_exl3.cpp` derives from Radiance's `arch/gemma4_bf16/gemma4_bf16.cpp`. Because an out-of-tree plugin compiles
+against the installed ABI 46 headers alone and cannot include engine sources, `gemma4_exl3.cpp` carries the Gemma 4
+graph beside its EXL3 additions (`G4Linear`, `G4TokTable`, `G4EmbedScale`, `Gemma4Moe`, AQ overlap, EXL3 weight
+prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `exl3i` refusal). When fixes land in upstream
+`gemma4_bf16.cpp`, port them into `plugins/gemma4_exl3/gemma4_exl3.cpp`.
 
 ## Build and test
 
-```
-cmake -S . -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF
+```bash
+cmake -S . -B build-gemma4-exl3 -G Ninja \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
+  -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
+  -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build-gemma4-exl3 -j
-ctest --test-dir build-gemma4-exl3 --output-on-failure
+ctest --test-dir build-gemma4-exl3 -L host --output-on-failure
 ```
 
-The test (`tests/gemma4_exl3_test.cpp`) is host-only: it declares the architecture on fake
-containers -- an EXL3-V3 container, where the fakes of `tests/arch_fakes.h` answer exl3i encodings
+The host suite runs `gemma4_exl3_test`, `gemma4_exl3_embed_test`, and `gemma4_exl3_claim_test` (`dlopen(RTLD_NOW)` ABI
+verification). `tests/gemma4_exl3_test.cpp` declares the architecture on fake
+containers -- an EXL3-V3 container, where the fakes of `common/tests/arch_fakes.h` answer exl3i encodings
 for the weights the container carries -- and checks the declared graph without a card: every trunk
 linear an `exl3i_dense` op fed by the junctions, each rank's shares at tp 2 and 4, a KV head no
 rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 row, the act modes,
