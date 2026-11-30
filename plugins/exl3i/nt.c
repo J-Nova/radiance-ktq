@@ -529,6 +529,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     }
     if (h && h->data) {
         if (pre == EXL3I_AQ_PRE_NONE || h->dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (h->data == x->data && !exl3i_aq_res(a->p, a->n_p)) return RAD_E_INVAL;
         if (flat_width(h) < K || h->shape[0] < T) return RAD_E_SHAPE;
         if (!rad_ptr_aligned(h->data, 8) || (h->stride[0] * 2) % 8) return RAD_E_ALIGN;
         q.h = h->data;

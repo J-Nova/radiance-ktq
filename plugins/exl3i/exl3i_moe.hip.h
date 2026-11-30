@@ -100,12 +100,9 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
     }
   }
 }
+#endif
 
-// ----------------------------------------------------------------------------- the input rotation of a unit's rows
-// rows [rc, rc + nrows) of expert planes w into the region xr[row][mat * cols + k]: one wave a (row, matrix, 128-feature
-// block) task, a batch of NB with every load of the batch first. gate_up (MATS 2) gathers token sorted[row] / top_k and
-// rotates with suh (matrix 0) and suh.1 (matrix 1); down (MATS 1) reads sorted row `row` of h. A dropped row is zeros.
-// rotate128_math is the dense linear's (exl3r4d_common.hip.h): every device path's bits are the same function's.
+/* The input rotation of a unit's rows (shared by exl3i_moe_prep_kernel and decode GEMM TUs). */
 template <int MATS>
 static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Planes& w, int rc, int nrows, int wave,
                                                   int nwaves, int lane) {
@@ -141,7 +138,8 @@ static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Pl
   }
 }
 
-// The prefill form's rotation: one workgroup a unit, before the GEMM (stream-ordered).
+#ifdef EXL3I_MOE_SHARED_IMPL
+/* The prefill form's rotation: one workgroup a unit, before the GEMM (stream-ordered). */
 template <int MATS>
 __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
   const Exl3r4dGemm& p = q.q.g;

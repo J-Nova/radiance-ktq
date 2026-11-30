@@ -27,9 +27,19 @@ struct Exl3iSlotTable {
         std::atomic<unsigned*> p{nullptr};
     };
 
+    struct Saved {
+        uintptr_t tag;
+        int dev;
+        void* s;
+        const void* k;
+        int slot;
+        unsigned* p;
+    };
+
     std::mutex mu_;
     std::atomic<uint64_t> gen_{0};
     Ent tab_[kTabSize];
+    Saved keep_[kMaxEntries]{};   /* guarded by mu_; avoids a large stack frame in freed() */
     int n_ = 0;
     uint64_t used_mask_[kMaxDevs]{};
 
@@ -101,7 +111,9 @@ struct Exl3iSlotTable {
         return ptr;
     }
 
-    /* Drop every entry whose key falls inside [base, base + bytes) and recycle its slot. */
+    /* Drop every entry whose key falls inside [base, base + bytes) and recycle its slot.
+     * Contract: rad_plugin_freed() runs only after all GPU streams using [base, base + bytes)
+     * have synchronized, so recycled counter blocks are idle and reset to zero. */
     void freed(const void* base, int64_t bytes) {
         if (!base || bytes <= 0) return;
         const uintptr_t lo = (uintptr_t)base;
@@ -109,15 +121,6 @@ struct Exl3iSlotTable {
         if (hi < lo) return;
 
         std::lock_guard<std::mutex> g(mu_);
-        struct Saved {
-            uintptr_t tag;
-            int dev;
-            void* s;
-            const void* k;
-            int slot;
-            unsigned* p;
-        };
-        Saved keep[kMaxEntries];
         int n_keep = 0;
         bool dropped = false;
 
@@ -131,7 +134,7 @@ struct Exl3iSlotTable {
                 continue;
             }
             if (n_keep < kMaxEntries) {
-                keep[n_keep++] = {
+                keep_[n_keep++] = {
                     t,
                     tab_[i].dev.load(std::memory_order_relaxed),
                     tab_[i].s.load(std::memory_order_relaxed),
@@ -143,22 +146,23 @@ struct Exl3iSlotTable {
         }
         if (!dropped) return;
 
-        /* Odd generation forces concurrent readers onto the mutex path during rebuild. */
-        gen_.fetch_add(1u, std::memory_order_release);
+        /* Odd generation + release fence prevent tab_ mutations from reordering before gen_ becomes odd. */
+        gen_.fetch_add(1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
         for (int i = 0; i < kTabSize; ++i) tab_[i].tag.store(0u, std::memory_order_relaxed);
         for (int d = 0; d < kMaxDevs; ++d) used_mask_[d] = 0u;
         n_ = 0;
 
         for (int m = 0; m < n_keep; ++m) {
-            int j = (int)(keep[m].tag & (kTabSize - 1));
+            int j = (int)(keep_[m].tag & (kTabSize - 1));
             while (tab_[j].tag.load(std::memory_order_relaxed) != 0u) j = (j + 1) & (kTabSize - 1);
-            tab_[j].dev.store(keep[m].dev, std::memory_order_relaxed);
-            tab_[j].s.store(keep[m].s, std::memory_order_relaxed);
-            tab_[j].k.store(keep[m].k, std::memory_order_relaxed);
-            tab_[j].slot.store(keep[m].slot, std::memory_order_relaxed);
-            tab_[j].p.store(keep[m].p, std::memory_order_relaxed);
-            tab_[j].tag.store(keep[m].tag, std::memory_order_release);
-            used_mask_[keep[m].dev] |= (uint64_t(1) << keep[m].slot);
+            tab_[j].dev.store(keep_[m].dev, std::memory_order_relaxed);
+            tab_[j].s.store(keep_[m].s, std::memory_order_relaxed);
+            tab_[j].k.store(keep_[m].k, std::memory_order_relaxed);
+            tab_[j].slot.store(keep_[m].slot, std::memory_order_relaxed);
+            tab_[j].p.store(keep_[m].p, std::memory_order_relaxed);
+            tab_[j].tag.store(keep_[m].tag, std::memory_order_release);
+            used_mask_[keep_[m].dev] |= (uint64_t(1) << keep_[m].slot);
             ++n_;
         }
         gen_.fetch_add(1u, std::memory_order_release);

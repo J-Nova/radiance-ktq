@@ -20,7 +20,7 @@
  * EXL3I_AQ_XB_MAX_ROWS rows reads its planes there (aq_plane / aq_planes as above); the A8 threshold's rule is the
  * int8 form's. The values are the int8 form's, so the output is the same as without aq.
  *
- * AQ (version 3). `exl3i_actq` quantises one activation x [M, K] for up to four consumers, each with its own input scale
+ * AQ (version 6). `exl3i_actq` quantises one activation x [M, K] for up to six consumers, each with its own input scale
  * vector s_i: per row the consumers' int8 planes as the A8 path's own quantiser makes them (x scaled by s_i, rotated,
  * one f32 scale a (row, 128 inputs), a8g128), packed per row as [planes][K] int8 then [planes][K / 128] f32
  * (exl3i_aq_row_bytes). A dense op given aq (and aq_plane = p, aq_planes = n of the actq that wrote it) reads its planes
@@ -29,14 +29,15 @@
  * (EXL3I_AQ_MIN_ROWS, the dense op's own EXL3I_A8_MIN_ROWS) with it is refused: a producer that wrote planes
  * instead of `a` (`pre` below) has left `a` stale, so the caller issues AQ only from that many rows.
  *
- * exl3i_actq parameters: M (rows), K, planes (1..4), pre (optional, "none"), eps / wadd (f64, pre rmsnorm); operands: x
- * (f16 | bf16 [M, K]; [M, 2K] for silu_mul), s0 (weight, f16 [K]), s1 .. s3 (weights, optional: planes > 1), out (u8
- * [M, exl3i_aq_row_bytes(K, planes)]), x2 (optional, bf16 [M, K]: mul's second factor), g (optional weight, f32 | bf16
- * [K]: rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
+ * exl3i_actq parameters: M (rows), K, planes (1..6), pre (optional, "none"), eps / wadd (f64, pre rmsnorm); operands: x
+ * (f16 | bf16 [M, K]; [M, 2K] for silu_mul / gelu_mul), s0 (weight, f16 [K]), s1 .. s5 (weights, optional: planes > 1),
+ * out (u8 [M, exl3i_aq_row_bytes(K, planes)]), x2 (optional, bf16 [M, K]: mul / sigmoid_mul second factor), g (optional
+ * weight, f32 | bf16 [K]: rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
  * `pre` folds the producer into the quantiser, the value quantised being radiance's unfused op's bf16 output byte for
  * byte (libr4d r4d_model_bf16.hip, its arithmetic copied): "rmsnorm" bf16(x rsqrt(mean(x^2) + eps)
  * (g + wadd)), the sum of squares in rmsnorm_kernel's kR4dSumLanes partition and wave order; "silu_mul" bf16(silu(x[:,
- * :K]) x[:, K:]); "mul" bf16(x x2). x is bf16 for every pre but "none".
+ * :K]) x[:, K:]); "gelu_mul" bf16(gelu_tanh(x[:, :K]) x[:, K:]); "mul" bf16(x x2); "sigmoid_mul" bf16(x bf16(sigmoid(x2))).
+ * x is bf16 for every pre but "none".
  *
  * Residual (version 5, pre "rmsnorm" only): param res = 1 and operands res (bf16 [M, K]) and xo (out, bf16 [M, K]): the
  * row first becomes bf16(x + res), which is written to xo and is what the norm takes -- libr4d's add_rmsnorm (x = x + a,

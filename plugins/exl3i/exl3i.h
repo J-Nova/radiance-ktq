@@ -7,8 +7,8 @@
 
 #include "exl3i_abi.h"
 
-#if EXL3I_IFACE_VERSION != 5
-#error "exl3i is written against EXL3I_IFACE_VERSION 5 (include/exl3i_abi.h: aq, exl3i_actq, codebook mad, actq's res)"
+#if EXL3I_IFACE_VERSION != 6
+#error "exl3i is written against EXL3I_IFACE_VERSION 6 (include/exl3i_abi.h: 6-plane exl3i_actq, gelu_mul/sigmoid_mul, codebook mad)"
 #endif
 #if EXL3I_DECODE_API_VERSION != 4 || EXL3I_ENCODING_VERSION != 4
 #error "exl3i is written against EXL3I_DECODE_API_VERSION 4 and EXL3I_ENCODING_VERSION 4"

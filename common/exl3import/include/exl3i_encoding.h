@@ -1,6 +1,6 @@
 /* exl3i_encoding.h -- EXL3-V3's weight encoding, "exl3i": the EXL3 trellis at any rate K = m / 16 (m even, 2..128: the
  * fractional rates, 1/8 steps, sub-1 K), in its one codebook, mad. A transform that names any other codebook is
- * refused. Header-only; owner Q.
+ * refused. Header-only C.
  *
  * Why not a TILED plane of the trellis: the plain `exl3` encoding keeps one K-bit symbol a weight in a uK plane, which
  * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,

@@ -1,8 +1,10 @@
 /* exl3i_slot_test.cpp -- host unit test for Exl3iSlotTable keying and rad_plugin_freed recycling. */
 #include "exl3i_slot_table.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdint>
 #include <set>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -26,7 +28,7 @@ void test_key_isolation_and_recycling() {
     const void* y0 = reinterpret_cast<const void*>(0x100000);
     const void* y1 = reinterpret_cast<const void*>(0x104000);
 
-    /* Same stream, distinct outputs must receive distinct counter blocks (a8d concurrency fix). */
+    /* Concurrent launches on one stream write distinct outputs and need distinct counter blocks. */
     unsigned* p0 = tab.lookup_or_alloc(0, s0, y0, 16, get_base);
     unsigned* p1 = tab.lookup_or_alloc(0, s0, y1, 16, get_base);
     unsigned* p0_again = tab.lookup_or_alloc(0, s0, y0, 16, get_base);
@@ -66,10 +68,57 @@ void test_key_isolation_and_recycling() {
     check(d0 != nullptr && d1 != nullptr, "independent devices allocate cleanly");
 }
 
+void test_concurrent_lookup_and_freed() {
+    Exl3iSlotTable<64, 2048, 1024> tab;
+    std::vector<unsigned> pool(64 * 16, 0u);
+    auto get_base = [&]() -> unsigned* { return pool.data(); };
+
+    void* s0 = reinterpret_cast<void*>(0x3000);
+    const uintptr_t pinned_base = 0x40000000ull;
+    const uintptr_t churn_base  = 0x50000000ull;
+
+    std::vector<unsigned*> pinned(8, nullptr);
+    for (int i = 0; i < 8; ++i) {
+        const void* k = reinterpret_cast<const void*>(pinned_base + (uintptr_t)i * 4096u);
+        pinned[(size_t)i] = tab.lookup_or_alloc(0, s0, k, 16, get_base);
+        check(pinned[(size_t)i] != nullptr, "pinned slot allocates");
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> bad{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t]() {
+            int it = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                const int idx = (t + it++) & 7;
+                const void* k = reinterpret_cast<const void*>(pinned_base + (uintptr_t)idx * 4096u);
+                unsigned* got = tab.lookup_or_alloc(0, s0, k, 16, get_base);
+                if (got != pinned[(size_t)idx]) bad.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    for (int round = 0; round < 64; ++round) {
+        const uintptr_t base = churn_base + (uintptr_t)round * 0x100000ull;
+        for (int i = 0; i < 16; ++i) {
+            const void* k = reinterpret_cast<const void*>(base + (uintptr_t)i * 4096u);
+            unsigned* p = tab.lookup_or_alloc(0, s0, k, 16, get_base);
+            if (!p) bad.fetch_add(1, std::memory_order_relaxed);
+        }
+        tab.freed(reinterpret_cast<const void*>(base), 16 * 4096);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& th : readers) th.join();
+    check(bad.load() == 0, "concurrent lock-free lookups stay consistent across freed() rebuilds");
+}
+
 }  /* namespace */
 
 int main() {
     test_key_isolation_and_recycling();
+    test_concurrent_lookup_and_freed();
     std::fprintf(stderr, "%s: %d failure(s)\n", FAILS ? "FAIL" : "ok", FAILS);
     return FAILS ? 1 : 0;
 }
