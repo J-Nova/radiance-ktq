@@ -552,10 +552,10 @@ void test_shape_probe_and_multi_instance() {
 
     auto dc0 = rad_fake::kit(b0, { 1 }, {});
     auto dc1 = rad_fake::kit(b1, { 1 }, {});
-    RadCtx r0{}; r0.b = &b0; r0.rank = 0; r0.world = 1; r0.slot_base = 0; r0.batch = dc0.get();
-    RadCtx r1{}; r1.b = &b1; r1.rank = 0; r1.world = 1; r1.slot_base = 1; r1.batch = dc1.get();
-    bailing_exl3::step(&r0, dc0.get());
-    bailing_exl3::step(&r1, dc1.get());
+    RadCtx r0{}; r0.b = &b0; r0.rank = 0; r0.world = 1; r0.slot_base = 0; r0.batch = &dc0->b;
+    RadCtx r1{}; r1.b = &b1; r1.rank = 0; r1.world = 1; r1.slot_base = 1; r1.batch = &dc1->b;
+    bailing_exl3::step(&r0, &dc0->b);
+    bailing_exl3::step(&r1, &dc1->b);
     assert(r0.step_fail.empty() && r1.step_fail.empty());
     assert(report_lint(lint_step(b0, { &r0 })) == 0);
     assert(report_lint(lint_step(b1, { &r1 })) == 0);

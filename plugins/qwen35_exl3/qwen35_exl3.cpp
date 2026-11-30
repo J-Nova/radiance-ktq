@@ -91,6 +91,7 @@ struct MoeNorm {
 
 /* The MTP head with the trunk's own feed-forward (rad_block_mtp_exl3.h), and the build's name at the front of the
  * refusals both builds share (a literal, so each build's message is one string). */
+#undef QWEN35_EXL3_TAG
 #if QWEN35_EXL3_MOE
 using MtpHead = MtpBlockEXL3;
 #define QWEN35_EXL3_TAG "qwen35moe_exl3"
