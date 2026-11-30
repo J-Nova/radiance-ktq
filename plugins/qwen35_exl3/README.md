@@ -84,7 +84,7 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 - `rad_block_moe_q_exl3.h`: this branch's MoE block carried as `MoeQEXL3` (renamed, so the
   standalone build never mixes it with the installed core's MoeQ). Keep it in step with
   `arch/common/rad_block_moe_q.h` on this branch.
-- `qwen35_exl3.h`: the plugin's declarations and static structures. `RADIANCE_VERSION`: the radiance version it targets (2.2.0).
+- `qwen35_exl3.h`: the plugin's C ABI entry declarations.
 
 ## Build and test
 

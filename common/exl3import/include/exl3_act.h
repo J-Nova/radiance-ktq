@@ -1,5 +1,5 @@
 /* exl3_act.h -- the per-weight activation mode of the dense EXL3 linear: how a weight's GEMM input is fed to the
- * kernel. Header-only C; owner Q.
+ * kernel. Header-only C.
  *
  * It is a property of the deployment, not of the stored bytes, so it lives in the container's metadata (one key a
  * weight), never in the weight's encoding: a mix changes it without touching a weight, and one stored weight serves

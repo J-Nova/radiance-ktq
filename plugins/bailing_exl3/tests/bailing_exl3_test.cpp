@@ -466,6 +466,99 @@ void test_refusals() {
         assert(bailing_exl3::declare(&b, m, &ctx) == RAD_E_DTYPE);
     }
     FORCE_BETA_EXL3I = 0;
+
+    /* Invalid exl3.act.* value must be refused with RAD_E_FORMAT. */
+    {
+        MetaBuild mb_bad;
+        mb_bad.kv("exl3.act.blk.0.attn_q.weight", "bogus_act");
+        RadModelMeta* m_bad = mb_bad.finish(42, false, false);
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+        assert(bailing_exl3::declare(&b, m_bad, &ctx) == RAD_E_FORMAT);
+    }
+}
+
+void test_aq_5planes_and_mtp() {
+    reg_ling_exl3i(42, true, true);
+    /* Also make mtp.eh_proj EXL3I a8g128 to exercise BailingMtpExl3::aq_eh. */
+    V3_ALL_NAMES.push_back("mtp.eh_proj.weight");
+    V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 0, 2560, 5120, 0 });
+    V3_WEIGHTS = V3_ALL.data();
+    N_V3 = (int)V3_ALL.size();
+
+    MetaBuild mb;
+    for (const auto& nm : V3_ALL_NAMES) mb.kv("exl3.act." + nm, "a8g128");
+    RadModelMeta* m = mb.finish(42, true, false);
+
+    RadBuilder b{};
+    undeclare_decomp(b);
+    RadBuildCtx ctx = make_ctx(0, 1, 128, 3);
+    assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+    int kda_5plane = 0, eh_none = 0;
+    for (const auto& op : b.ops) {
+        if (op.op != EXL3I_OP_ACTQ) continue;
+        std::string pre, form;
+        long long planes = 0, K = 0;
+        for (const auto& pr : op.p) {
+            if (pr.key == "pre") pre = pr.sval;
+            if (pr.key == "form") form = pr.sval;
+            if (pr.key == "planes") planes = pr.ival;
+            if (pr.key == "K") K = pr.ival;
+        }
+        if (form == "xb") continue;
+        if (pre == "rmsnorm" && planes == 5) ++kda_5plane;
+        if (pre == "none" && planes == 1 && K == 5120) ++eh_none;
+    }
+    /* 35 KDA layers pack q, k, v, forget, gate into 5 planes; MTP eh_proj gets 1-plane AQ. */
+    assert(kda_5plane == 35 && eh_none == 1);
+
+    /* R16 output.weight must never attach to AQ (aq_planes == 0). */
+    for (const auto& op : b.ops) {
+        if (op.op != "exl3i_dense") continue;
+        if (b.weights[op.w[0] - 1].name == "output.weight.record") {
+            for (const auto& pr : op.p) assert(pr.key != "aq_planes" || pr.ival == 0);
+        }
+    }
+
+    auto pf = rad_fake::kit(b, {}, { 64 }, 64);
+    auto dc = rad_fake::kit(b, { 1 }, {});
+    auto his = rad_fake::history_pass(b, *dc);
+    auto r2 = rad_fake::round_pass(b, 1, 2);
+    auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                  { pf.get(), dc.get(), his.get(), r2.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+}
+
+void test_shape_probe_and_multi_instance() {
+    MetaBuild mb0, mb1;
+    RadModelMeta* m0 = mb0.finish(42, true, false);
+    RadModelMeta* m1 = mb1.finish(42, false, false);
+    reg_ling_exl3i(42, true, true);
+
+    RadBuilder b0{}, b1{}, bp{};
+    undeclare_decomp(b0); undeclare_decomp(b1); undeclare_decomp(bp);
+    RadBuildCtx c0 = make_ctx(0, 1, 128, 3);
+    RadBuildCtx c1 = make_ctx(0, 1, 128, 0); c1.slot_base = 1;
+    RadBuildCtx cp = make_ctx(0, 1, 128, 0); cp.shape_probe = 1;
+
+    assert(bailing_exl3::declare(&b0, m0, &c0) == RAD_OK);
+    assert(bailing_exl3::declare(&b1, m1, &c1) == RAD_OK);
+    /* shape_probe on slot 0 must not overwrite live g_model[0].have_mtp == true. */
+    assert(bailing_exl3::declare(&bp, m1, &cp) == RAD_OK);
+    assert(bailing_exl3::g_model[0].have_mtp == true);
+    assert(bailing_exl3::g_model[1].have_mtp == false);
+
+    auto dc0 = rad_fake::kit(b0, { 1 }, {});
+    auto dc1 = rad_fake::kit(b1, { 1 }, {});
+    RadCtx r0{}; r0.b = &b0; r0.rank = 0; r0.world = 1; r0.slot_base = 0; r0.batch = dc0.get();
+    RadCtx r1{}; r1.b = &b1; r1.rank = 0; r1.world = 1; r1.slot_base = 1; r1.batch = dc1.get();
+    bailing_exl3::step(&r0, dc0.get());
+    bailing_exl3::step(&r1, dc1.get());
+    assert(r0.step_fail.empty() && r1.step_fail.empty());
+    assert(report_lint(lint_step(b0, { &r0 })) == 0);
+    assert(report_lint(lint_step(b1, { &r1 })) == 0);
 }
 
 }  /* namespace */
@@ -475,6 +568,8 @@ int main() {
     test_decomp_prefill_conditional();
     test_vl_handling();
     test_refusals();
+    test_aq_5planes_and_mtp();
+    test_shape_probe_and_multi_instance();
     assert(radtest::failures().load() == 0);
     printf("bailing_exl3_test: all checks passed\n");
     return 0;

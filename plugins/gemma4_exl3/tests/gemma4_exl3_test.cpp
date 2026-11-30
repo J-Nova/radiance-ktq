@@ -1940,6 +1940,30 @@ void test_aq_sites_in_dense_and_moe() {
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
 }
 
+void test_shape_probe_preserves_live_slot() {
+    printf("[TEST] probe reports shape_probe_ok=1 and shape_probe declare does not clobber live g_model[0]...\n");
+    fill_container(0, 12, 40);
+    RadModelMeta meta = base_meta();
+    RadArchProbe p{};
+    assert(gemma4_exl3::probe(&meta, &p) == RAD_OK);
+    assert(p.shape_probe_ok == 1);
+
+    RadBuilder b0{};
+    RadBuildCtx c0 = build_ctx();
+    assert(gemma4_exl3::declare(&b0, &meta, &c0) == RAD_OK);
+
+    /* Run shape_probe with E4B metadata against slot 0; g_model[0] must remain the 31B model. */
+    fill_e4b(40);
+    RadModelMeta em = e4b_meta();
+    RadBuilder bp{};
+    RadBuildCtx cp = build_ctx();
+    cp.shape_probe = 1;
+    assert(gemma4_exl3::declare(&bp, &em, &cp) == RAD_OK);
+    assert(gemma4_exl3::g_model[0].g.n_embd == k31.embd);
+    run_step(b0, decode_batch(), 70);
+    printf("  -> OK\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -1969,6 +1993,7 @@ int main() {
     test_an_encoder_pass_steps_the_tower_and_the_trunk_scatters_the_media_rows();
     test_the_e_series_image_placeholders_wire_under_a_media_container();
     test_aq_sites_in_dense_and_moe();
+    test_shape_probe_preserves_live_slot();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

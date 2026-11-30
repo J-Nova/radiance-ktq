@@ -2786,6 +2786,24 @@ void test_moe_dflash1() {
     printf("  -> OK (35B-A3B-like MoE + DFlash v1: probe, qrow & kv_rep=2, mxfp4/i8/u2, embed_exl3i, R16 refusal, lint clean)\n");
 }
 
+void test_shape_probe_preserves_live_slot() {
+    printf("[TEST] probe reports shape_probe_ok=1 and shape_probe declare does not clobber live g_model[0]...\n");
+    RadModelMeta m4 = make_qwen35_meta(4);
+    RadModelMeta m8 = make_qwen35_meta(8);
+    RadArchProbe p{};
+    assert(qwen35_exl3::probe(&m4, &p) == RAD_OK);
+    assert(p.shape_probe_ok == 1);
+
+    RadBuilder b0{}, bp{};
+    RadBuildCtx c0 = make_ctx(0, 1, 128, 262144);
+    RadBuildCtx cp = make_ctx(0, 1, 128, 262144);
+    cp.shape_probe = 1;
+    assert(qwen35_exl3::declare(&b0, &m4, &c0) == RAD_OK);
+    assert(qwen35_exl3::declare(&bp, &m8, &cp) == RAD_OK);
+    assert(qwen35_exl3::g_model[0].n_main == 4);
+    printf("  -> OK\n");
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
@@ -2809,6 +2827,7 @@ int main() {
     test_two_engines_in_one_process();
     test_moe_dflash2_tp4();
     test_moe_dflash1();
+    test_shape_probe_preserves_live_slot();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

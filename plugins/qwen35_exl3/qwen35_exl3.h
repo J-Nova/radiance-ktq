@@ -1,5 +1,5 @@
-/* qwen35_exl3.h -- declarations and static structures for qwen35_exl3 architecture plugin.
- * EXL3 weights dequantized on-the-fly per rank scratch -> BF16 GEMM.
+/* qwen35_exl3.h -- C ABI entry declarations for the qwen35_exl3 architecture plugin.
+ * EXL3-V3 weights execute via exl3i_dense and moe_exl3_* kernels.
  */
 #ifndef QWEN35_EXL3_H
 #define QWEN35_EXL3_H
