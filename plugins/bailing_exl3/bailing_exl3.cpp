@@ -855,7 +855,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
-    Exl3ActScope act_scope(meta);
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
+    Exl3ActScope act_scope(meta, "bailing_exl3");
     m.nm = Names(ctx->scope);
     auto& g = m.g;
     auto& s = m.s;
@@ -1357,9 +1361,7 @@ static void draft_pass(RadCtx* c, const Model& m, const RadBatch* batch) {
     if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
     m.mtp.step_join(c, batch, m.b_h);
     const int64_t L = BailingMtpExl3::head_rows(batch);
-    const Exl3Aq no_aq{};
-    issue_in_norm(c, L, /*pend*/ false, d.moe_norm.op_add, d.moe_norm.op_addnorm,
-                  d.moe_norm.op_norm, no_aq, m.mtp.x, m.b_h, d.moe_norm.w);
+    RAD_ISSUE_N(c, d.moe_norm.op_norm, L, brows(m.mtp.x, L), RAD_W(d.moe_norm.w), brows(m.b_h, L));
     d.moe.step_rows(c, L);
     m.mtp.step_head(c, batch);
 }
@@ -1367,7 +1369,10 @@ static void draft_pass(RadCtx* c, const Model& m, const RadBatch* batch) {
 static void step(RadCtx* c, const RadBatch* batch) {
     if (!c || !batch) return;
     const int slot = rad_slot(c);
-    if (slot < 0 || slot >= MAX_SLOTS) return;
+    if (slot < 0 || slot >= MAX_SLOTS) {
+        rad_step_fail(c, "bailing_exl3: slot out of range");
+        return;
+    }
     const Model& m = g_model[slot];
     const int64_t T = batch->n_tok, E = m.g.n_embd;
 

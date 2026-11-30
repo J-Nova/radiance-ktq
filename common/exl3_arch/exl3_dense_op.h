@@ -135,12 +135,13 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;
         if (exl3i_encoding_read_r16(&enc, &m, &cb, &stacked, &er, &ec, &r16) != RAD_OK) {
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight with an encoding exl3i does not serve "
-                                 "(mad, any rate in 1/8 steps): refused at load\n", name);
+            std::fprintf(stderr, "radiance: %s: '%s' is an exl3i weight with an encoding exl3i does not serve "
+                                 "(mad, any rate in 1/8 steps): refused at load\n", exl3_log_tag(), name);
             return RAD_E_FORMAT;
         }
         if (r16 && spanned) {
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an R16 weight and does not take a row span\n", name);
+            std::fprintf(stderr, "radiance: %s: '%s' is an R16 weight and does not take a row span\n",
+                         exl3_log_tag(), name);
             return RAD_E_UNSUPPORTED;
         }
         out->r16 = r16;
@@ -153,10 +154,10 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         const int64_t erw = spanned ? span_total : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
         const int64_t ecw = (shard == RAD_SHARD_COL) ? cols * world : cols;
         if (er != erw || ec != ecw) {
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld] "
+            std::fprintf(stderr, "radiance: %s: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld] "
                                  "at %d rank(s): the record splits by row (and the scales follow it) only along the "
-                                 "shard, and an R16 weight serves whole\n", name, (long long)er, (long long)ec,
-                         (long long)rows, (long long)cols, world);
+                                 "shard, and an R16 weight serves whole\n", exl3_log_tag(), name, (long long)er,
+                         (long long)ec, (long long)rows, (long long)cols, world);
             return RAD_E_SHAPE;
         }
         out->is_exl3 = true;
@@ -169,16 +170,21 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
 
         /* exl3i_dense takes K and N in whole 128-feature blocks (the rank's extents at tp > 1) */
         if ((rows % 128 != 0) || (cols % 128 != 0)) {
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' is an exl3i weight of [%lld, %lld] on this rank: "
-                                 "exl3i_dense takes rows and columns in multiples of 128\n", name, (long long)rows,
-                         (long long)cols);
+            std::fprintf(stderr, "radiance: %s: '%s' is an exl3i weight of [%lld, %lld] on this rank: "
+                                 "exl3i_dense takes rows and columns in multiples of 128\n", exl3_log_tag(), name,
+                         (long long)rows, (long long)cols);
             return RAD_E_SHAPE;
         }
         if (spanned && ((span_lo % 16 != 0) || (span_hi % 16 != 0))) {
-            std::fprintf(stderr, "radiance: qwen35_exl3: '%s' span [%lld, %lld) must align to 16-row blocks\n",
-                         name, (long long)span_lo, (long long)span_hi);
+            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) must align to 16-row blocks\n",
+                         exl3_log_tag(), name, (long long)span_lo, (long long)span_hi);
             return RAD_E_SHAPE;
         }
+
+        auto fmt_plane = [&](char* dst, size_t cap, const char* suf) -> bool {
+            const int n = std::snprintf(dst, cap, "%s.%s", name, suf);
+            return n > 0 && (size_t)n < cap;
+        };
 
         /* The record table: one row a 16 weight rows, (cols / 16) m / 2 words. `source` names the logical
          * weight these planes are a view OF -- the builder answers the weight's encoding from it (looking up
@@ -202,7 +208,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             }
         }
         char wname[256];
-        snprintf(wname, sizeof wname, "%s.record", name);
+        if (!fmt_plane(wname, sizeof wname, "record")) return RAD_E_INVAL;
         out->w_codes = rad_decl_weight(b, wname, &dc);
 
         /* 2. suh [1, K] */
@@ -217,7 +223,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         /* suh runs along K: a column-sharded weight's rank owns its K slice of it, a row-sharded one reads it whole */
         dsuh.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
         dsuh.group = grp;
-        snprintf(wname, sizeof wname, "%s.suh", name);
+        if (!fmt_plane(wname, sizeof wname, "suh")) return RAD_E_INVAL;
         out->w_suh = rad_decl_weight(b, wname, &dsuh);
 
         /* 3. svh [N, 1] */
@@ -236,7 +242,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             dsvh.n_row_parts = n_parts;
             for (int i = 0; i < n_parts; ++i) dsvh.row_parts[i] = parts[i];
         }
-        snprintf(wname, sizeof wname, "%s.svh", name);
+        if (!fmt_plane(wname, sizeof wname, "svh")) return RAD_E_INVAL;
         out->w_svh = rad_decl_weight(b, wname, &dsvh);
 
         /* 4. optional suh1 [1, K] if stacked */
@@ -251,9 +257,12 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             dsuh1.access = RAD_ACCESS_PER_TOKEN;
             dsuh1.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
             dsuh1.group = grp;
-            snprintf(wname, sizeof wname, "%s.suh1", name);
+            if (!fmt_plane(wname, sizeof wname, "suh1")) return RAD_E_INVAL;
             out->w_suh1 = rad_decl_weight(b, wname, &dsuh1);
         }
+
+        if (!out->w_codes || !out->w_suh || !out->w_svh || (stacked && !out->w_suh1))
+            return RAD_E_INVAL;
 
         if (spanned && world > 1) {
             if (rad_weight_shard_span(b, out->w_codes, span_lo / 16, span_hi / 16) != RAD_OK) return RAD_E_SHAPE;
@@ -268,6 +277,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             out->w_bf16 = rad::arch::decl_w(b, name, RAD_BF16, {rows, cols},
                                             RAD_ACCESS_PER_TOKEN, shard, grp);
         }
+        if (!out->w_bf16) return RAD_E_INVAL;
         if (spanned && world > 1) {
             if (rad_weight_shard_span(b, out->w_bf16, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
         }
@@ -500,6 +510,7 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
             RAD_INT("aq_planes", aq ? site->planes : 0)
         };
         rad_op op = rad_decl_op(b, kExl3iDenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
+        if (!op) return 0;
         /* with aq the rows `a` names are the site's input (Exl3Aq::rows): read for its row count only */
         if (aq && site->aq_xb) return rad::arch::rw(b, op, { in_act, site->aq, site->aq_xb, site->x }, { out_act });
         if (aq) return rad::arch::rw(b, op, { in_act, site->aq, site->x }, { out_act });
@@ -512,6 +523,7 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
             RAD_STR("dtype", default_dtype)
         };
         rad_op op = rad_decl_op(b, "gemm_nt", params, 4, &wt.w_bf16, 1);
+        if (!op) return 0;
         return rad::arch::rw(b, op, { in_act }, { out_act });
     }
 }

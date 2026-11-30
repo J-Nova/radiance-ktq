@@ -436,6 +436,7 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
  * is refused by name. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->shape_probe_ok = 1;
     const int kind = dflash_kind(meta);
     if (kind == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
@@ -502,9 +503,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
-    Model& m = g_model[rad_build_slot(ctx)];
+    static thread_local Model probe_model;
+    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
-    Exl3ActScope act_scope(meta);   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
+    Exl3ActScope act_scope(meta, QWEN35_EXL3_TAG);   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
     Geom&  g  = m.g;
@@ -1353,8 +1359,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 static void step(RadCtx* c, const RadBatch* batch) {
     if (!c || !batch) return;
     const int rank = rad_rank(c);
-    if (rank < 0 || rank >= MAX_RANKS) return;
-    const Model& m = g_model[rad_slot(c)];
+    const int slot = rad_slot(c);
+    if (rank < 0 || rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS) {
+        rad_step_fail(c, QWEN35_EXL3_TAG ": rank or slot out of range");
+        return;
+    }
+    const Model& m = g_model[slot];
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {

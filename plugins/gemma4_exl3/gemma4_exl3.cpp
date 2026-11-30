@@ -3179,9 +3179,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
-    Model& m = g_model[rad_build_slot(ctx)];
+    static thread_local Model probe_model;
+    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
-    rad::exl3::Exl3ActScope act_scope(meta);   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
+    rad::exl3::Exl3ActScope act_scope(meta, "gemma4_exl3");   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
 
@@ -4188,7 +4193,13 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
-    Model& m = g_model[rad_slot(c)];
+    if (!c || !batch) return;
+    const int slot = rad_slot(c);
+    if (slot < 0 || slot >= MAX_SLOTS) {
+        rad_step_fail(c, "gemma4_exl3: slot out of range");
+        return;
+    }
+    Model& m = g_model[slot];
 
     /* An encoder pass runs only its encoder. */
     if (batch->enc) {
@@ -4340,6 +4351,7 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
  * trained at, fixed. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->shape_probe_ok = 1;
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;
