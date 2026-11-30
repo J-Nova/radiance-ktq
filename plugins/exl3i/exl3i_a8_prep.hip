@@ -143,7 +143,7 @@ static __device__ __forceinline__ void aq_planes(const Exl3iAqArgs& a, v2u x, in
   }
 }
 
-// none / silu_mul / mul: one wave a (row, 128-feature block), the block read once for every consumer.
+// none / silu_mul / gelu_mul / mul / sigmoid_mul: one wave a (row, 128-feature block), read once for every consumer.
 template <int PRE>
 __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
   const int lane = (int)threadIdx.x % WAVE32;
@@ -158,16 +158,28 @@ __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
   if constexpr (PRE == EXL3I_AQ_PRE_NONE) {
     x = *(const v2u*)(xr + c);
   } else {
+    constexpr bool kStacked = (PRE == EXL3I_AQ_PRE_SILU_MUL || PRE == EXL3I_AQ_PRE_GELU_MUL);
     const v2u g = *(const v2u*)(xr + c);
-    const v2u u = PRE == EXL3I_AQ_PRE_SILU_MUL ? *(const v2u*)(xr + a.K + c)
-                                               : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
+    const v2u u = kStacked ? *(const v2u*)(xr + a.K + c)
+                           : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
     unsigned short hv[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const float gf = aq_bf2f((unsigned short)(g[j >> 1] >> (16 * (j & 1))));
       const float uf = aq_bf2f((unsigned short)(u[j >> 1] >> (16 * (j & 1))));
-      // silu_mul_kernel: (g / (1 + expf(-g))) * u; binary_kernel (mul): u * v
-      hv[j] = PRE == EXL3I_AQ_PRE_SILU_MUL ? aq_f2bf((gf / (1.0f + expf(-gf))) * uf) : aq_f2bf(gf * uf);
+      if constexpr (PRE == EXL3I_AQ_PRE_SILU_MUL) {
+        hv[j] = aq_f2bf((gf / (1.0f + expf(-gf))) * uf);
+      } else if constexpr (PRE == EXL3I_AQ_PRE_GELU_MUL) {
+        /* Matches libr4d gelu_mul_quant_i8: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u. */
+        const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
+        hv[j] = aq_f2bf(av * uf);
+      } else if constexpr (PRE == EXL3I_AQ_PRE_SIGMOID_MUL) {
+        /* Matches libr4d r4d_fused_quant.hip: round sigmoid(x2) to bf16 before multiplying by x. */
+        const unsigned short sb = aq_f2bf(1.0f / (1.0f + expf(-uf)));
+        hv[j] = aq_f2bf(gf * aq_bf2f(sb));
+      } else {
+        hv[j] = aq_f2bf(gf * uf);
+      }
     }
     x = aq_pack4(hv);
     if (a.h) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
@@ -325,7 +337,7 @@ static unsigned* exl3i_aq_rctr_for(void* stream, const void* key) {
 }
 
 extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
-  if (!a || a->M < 1 || a->K < 128 || a->K % 128 || a->planes < 1 || a->planes > 4) return RAD_E_SHAPE;
+  if (!a || a->M < 1 || a->K < 128 || a->K % 128 || a->planes < 1 || a->planes > EXL3I_AQ_MAX_PLANES) return RAD_E_SHAPE;
   for (int i = 0; i < a->planes; i++)
     if (!a->s[i]) return RAD_E_INVAL;
   if (a->form != EXL3I_AQ_FORM_I8 && a->form != EXL3I_AQ_FORM_XB) return RAD_E_INVAL;
@@ -333,7 +345,8 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
       a->out_ld % (a->form == EXL3I_AQ_FORM_XB ? 256 : 4))
     return RAD_E_SHAPE;
   if (a->pre != EXL3I_AQ_PRE_NONE && !a->x_bf16) return RAD_E_DTYPE;
-  if ((a->pre == EXL3I_AQ_PRE_RMSNORM && !a->g) || (a->pre == EXL3I_AQ_PRE_MUL && !a->x2)) return RAD_E_INVAL;
+  const bool need_x2 = (a->pre == EXL3I_AQ_PRE_MUL || a->pre == EXL3I_AQ_PRE_SIGMOID_MUL);
+  if ((a->pre == EXL3I_AQ_PRE_RMSNORM && !a->g) || (need_x2 && !a->x2)) return RAD_E_INVAL;
   if (a->res && (a->pre != EXL3I_AQ_PRE_RMSNORM || !a->xo)) return RAD_E_INVAL;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
@@ -345,7 +358,9 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
   switch (a->pre) {
     case EXL3I_AQ_PRE_NONE: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE>; break;
     case EXL3I_AQ_PRE_SILU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL>; break;
+    case EXL3I_AQ_PRE_GELU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL>; break;
     case EXL3I_AQ_PRE_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL>; break;
+    case EXL3I_AQ_PRE_SIGMOID_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL>; break;
     case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
       fn = (const void*)exl3i_aq_rmsnorm_kernel;
       grid = dim3((unsigned)a->M, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);

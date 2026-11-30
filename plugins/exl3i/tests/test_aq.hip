@@ -117,12 +117,12 @@ static int test_pre(const char* r4d) {
                 RadParam p[6] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("pre", pre),
                                   f64p("eps", 1e-6), f64p("wadd", 1.0) };
                 RadTensor t[EXL3I_AQ_N_OPD]{};
-                t[0] = tensor(x, RAD_BF16, T, w);
-                for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
-                t[5] = tensor(out, RAD_U8, T, rb);
-                t[6] = tensor(!std::strcmp(pre, "mul") ? dx2 : nullptr, RAD_BF16, T, K);
-                t[7] = tensor(!std::strcmp(pre, "rmsnorm") ? dg : nullptr, RAD_F32, 1, K);
-                t[8] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
+                t[EXL3I_AQ_X] = tensor(x, RAD_BF16, T, w);
+                for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                t[EXL3I_AQ_OUT] = tensor(out, RAD_U8, T, rb);
+                t[EXL3I_AQ_X2] = tensor(!std::strcmp(pre, "mul") ? dx2 : nullptr, RAD_BF16, T, K);
+                t[EXL3I_AQ_G] = tensor(!std::strcmp(pre, "rmsnorm") ? dg : nullptr, RAD_F32, 1, K);
+                t[EXL3I_AQ_H] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
                 RadArgs a{};
                 a.p = p; a.n_p = 6; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
                 return RQ->launch(&a, nullptr);
@@ -217,14 +217,14 @@ static int test_res(const char* r4d) {
                                           RAD_STR("pre", fused ? "rmsnorm" : "none"), f64p("eps", 1e-6), f64p("wadd", 1.0),
                                           RAD_STR("form", form == EXL3I_AQ_FORM_XB ? "xb" : "int8"), RAD_INT("res", 1) };
                         RadTensor t[EXL3I_AQ_N_OPD]{};
-                        t[0] = tensor(fused ? x1 : dy, RAD_BF16, T, K);
-                        for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
-                        t[5] = tensor(out, RAD_U8, T, rb);
+                        t[EXL3I_AQ_X] = tensor(fused ? x1 : dy, RAD_BF16, T, K);
+                        for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                        t[EXL3I_AQ_OUT] = tensor(out, RAD_U8, T, rb);
                         if (fused) {
-                            t[7] = tensor(dg, RAD_F32, 1, K);
-                            t[8] = tensor(c.h == 1 ? dh : c.h == 2 ? r1 : nullptr, RAD_BF16, T, K);
-                            t[9] = tensor(r1, RAD_BF16, T, K);
-                            t[10] = tensor(x1, RAD_BF16, T, K);
+                            t[EXL3I_AQ_G] = tensor(dg, RAD_F32, 1, K);
+                            t[EXL3I_AQ_H] = tensor(c.h == 1 ? dh : c.h == 2 ? r1 : nullptr, RAD_BF16, T, K);
+                            t[EXL3I_AQ_RES] = tensor(r1, RAD_BF16, T, K);
+                            t[EXL3I_AQ_XO] = tensor(x1, RAD_BF16, T, K);
                         }
                         RadArgs a{};
                         a.p = p; a.n_p = fused ? 8 : 7; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
@@ -308,9 +308,9 @@ static int test_xb() {
                 {   // exl3i_actq form xb against the reference
                     RadParam pq[4] = { RAD_INT("M", 8), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("form", "xb") };
                     RadTensor t[EXL3I_AQ_N_OPD]{};
-                    t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
-                    for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
-                    t[5] = tensor(daq, RAD_U8, T, ld);
+                    t[EXL3I_AQ_X] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                    for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    t[EXL3I_AQ_OUT] = tensor(daq, RAD_U8, T, ld);
                     RadArgs a{};
                     a.p = pq; a.n_p = 4; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
                     if (RQ->launch(&a, nullptr) != RAD_OK) { std::printf("actq xb launch failed\n"); ++FAILS; }
@@ -443,9 +443,9 @@ int main(int argc, char** argv) {
                 {
                     RadParam pq[3] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", np) };
                     RadTensor t[EXL3I_AQ_N_OPD]{};
-                    t[0] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
-                    for (int i = 0; i < np; ++i) t[1 + i] = tensor(ds[i], RAD_F16, 1, K);
-                    t[5] = tensor(daq, RAD_U8, T, ld);
+                    t[EXL3I_AQ_X] = tensor(dx, xbf ? RAD_BF16 : RAD_F16, T, K);
+                    for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    t[EXL3I_AQ_OUT] = tensor(daq, RAD_U8, T, ld);
                     RadArgs a{};
                     a.p = pq; a.n_p = 3; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
                     if (RQ->launch(&a, nullptr) != RAD_OK) { std::printf("actq launch failed\n"); ++FAILS; }

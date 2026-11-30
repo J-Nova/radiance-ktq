@@ -25,6 +25,7 @@ struct BailingMtpExl3 {
         int tok_m = 0, tok_cb = 0, tok_r16 = 0;
         const Exl3DenseWeight* head = nullptr;
         int64_t head_vocab = 0;
+        Exl3AqBuf* aq = nullptr;
     };
 
     static constexpr int kDepth = 3;
@@ -35,12 +36,13 @@ struct BailingMtpExl3 {
     Names nm{ "mtp" };
     Geom g{};
     Wire w{};
-    rad_buf x = 0, hidden = 0, embedding = 0, concat = 0, out = 0;
+    rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
     rad_weight en = 0, hn = 0, norm = 0;
     Exl3DenseWeight wt_eh{};
+    Exl3Aq aq_eh{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
-    rad_op op_norm = 0, op_copy = 0, op_head = 0;
+    rad_op op_norm = 0, op_head = 0;
     MediaRows mrows{};
 
     int declare_inputs(RadBuilder* b, const Geom& geom, const Wire& wire, bool media) {
@@ -54,7 +56,6 @@ struct BailingMtpExl3 {
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { g.max_tok, E });
         concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, 2 * E });
-        out = decl_b(b, nm.f("final"), RAD_BF16, { g.max_tok, E });
         const char* pre = prefix;
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -68,7 +69,7 @@ struct BailingMtpExl3 {
         RAD_ARCH_TRY(map_copy(b, nm.f("eh_proj.weight"), nm.ckpt("%s.eh_proj.weight", pre)));
         RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("eh_proj.weight"), E, 2 * E, RAD_SHARD_NONE,
                                       grp_layer(layer), 0, nullptr, &wt_eh, g.world));
-        if (!x || !hidden || !embedding || !concat || !out || !en || !hn || !norm)
+        if (!x || !hidden || !embedding || !concat || !en || !hn || !norm)
             return RAD_E_INVAL;
         op_prev = rw(b,
                      RAD_OP(b, "gather_rows",
@@ -100,7 +101,9 @@ struct BailingMtpExl3 {
         if (w.tok_m == 0) op_embed_ar = GlmTp::reduce(b, g, embedding, true);
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
-        op_eh = decl_exl3_proj(b, g.max_tok, E, 2 * E, g.dtype, wt_eh, concat, x);
+        RAD_ARCH_TRY(aq_eh.declare(b, g.max_tok, 2 * E, "none", 0.0, 0.0, g.act_dtype, { &wt_eh },
+                                   w.aq, concat, 0, 0, 0));
+        op_eh = decl_exl3_proj(b, g.max_tok, E, 2 * E, g.dtype, wt_eh, concat, x, &aq_eh, 0);
         return op_prev && op_embed && op_en && op_hn && op_eh &&
                (g.world == 1 || w.tok_m > 0 || op_embed_ar)
                    ? RAD_OK
@@ -125,8 +128,9 @@ struct BailingMtpExl3 {
     }
 
     int declare_head(RadBuilder* b) {
-        op_norm = rmsnorm(b, norm, x, out);
-        op_copy = cast(b, out, hidden);
+        /* Write norm output directly into hidden (persistent for next draft round) without op_copy.
+         * Keep op_head without Exl3Aq because lm_head may use r16 row order (nt.c refuses r16 + aq past T > 8). */
+        op_norm = rmsnorm(b, norm, x, hidden);
         if (w.head->is_exl3) {
             op_head = decl_exl3_proj(b, g.max_logit_rows, w.head_vocab, width, g.dtype, *w.head,
                                      hidden, w.logits);
@@ -139,7 +143,7 @@ struct BailingMtpExl3 {
                                 RAD_WEIGHTS(w.head->w_bf16)),
                          { hidden }, { w.logits });
         }
-        if (!op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        if (!op_norm || !op_head) return RAD_E_INVAL;
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
@@ -167,7 +171,8 @@ struct BailingMtpExl3 {
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * width, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, width, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, width, width, T));
-        issue_exl3_proj(c, op_eh, T, wt_eh, concat, x);
+        const Exl3Aq* aqe = aq_eh.issue(c, T);
+        issue_exl3_proj(c, op_eh, T, wt_eh, concat, x, aqe);
     }
 
     void step_join(RadCtx* c, const RadBatch* batch, rad_buf y) const {
@@ -182,8 +187,7 @@ struct BailingMtpExl3 {
 
     void step_head(RadCtx* c, const RadBatch* batch) const {
         const int64_t L = head_rows(batch);
-        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(out, L));
-        RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
+        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
         issue_exl3_proj(c, op_head, L, *w.head, hidden, w.logits);
     }
 

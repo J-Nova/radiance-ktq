@@ -236,9 +236,10 @@ struct LingKdaExl3 {
                      { w.x }, { w.h });
         op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
-        /* Pack q/k/v/f into the 4-plane AQ site and also write w.h for g_proj and BF16 b_proj. */
+        /* Pack q/k/v/f/g into the 5-plane AQ site (v6) and also write w.h for BF16 b_proj. */
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                   { &wt_q, &wt_k, &wt_v, &wt_forget }, w.aq, w.x, 0, w_norm, w.h));
+                                   { &wt_q, &wt_k, &wt_v, &wt_forget, &wt_gate }, w.aq, w.x, 0,
+                                   w_norm, w.h));
         if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
 
         op_q = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_q, w.h, w.q, &aq_in, 0);
@@ -246,7 +247,8 @@ struct LingKdaExl3 {
         op_v = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_v, w.h, w.v, &aq_in, 2);
         op_forget = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_forget, w.h,
                                    w.core.a, &aq_in, 3);
-        op_gate = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_gate, w.h, w.core.gate);
+        op_gate = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_gate, w.h, w.core.gate,
+                                 &aq_in, 4);
         op_beta = rw(b,
                      RAD_OP(b, "gemm_nt",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", heads),
@@ -312,7 +314,7 @@ struct LingKdaExl3 {
         issue_exl3_proj(c, op_k, T, wt_k, w.h, w.k, aqi);
         issue_exl3_proj(c, op_v, T, wt_v, w.h, w.v, aqi);
         issue_exl3_proj(c, op_forget, T, wt_forget, w.h, w.core.a, aqi);
-        issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.core.gate);
+        issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi);
         RAD_ISSUE_N(c, op_beta, T, brows(w.h, T), RAD_W(w_beta), brows(w.core.beta, T));
         RAD_ISSUE_N(c, op_pack_q, T, brows(w.q, T), bcol(w.core.qkv, 0, width, T));
         RAD_ISSUE_N(c, op_pack_k, T, brows(w.k, T), bcol(w.core.qkv, width, width, T));
@@ -1023,10 +1025,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.aq.name     = nm.f("aq");
     m.aq.rows     = T;
-    m.aq.width    = exl3_aq_row_width({ { E, 4 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
+    m.aq.width    = exl3_aq_row_width({ { E, 5 }, { 2 * E, 1 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, EXL3I_AQ_XB_ISSUE_ROWS);
-    m.aq.width_xb = exl3_aq_xb_row_width({ { E, 4 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
+    m.aq.width_xb = exl3_aq_xb_row_width({ { E, 5 }, { 2 * E, 1 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
 
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
 
@@ -1294,6 +1296,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.tok_r16 = m.tok_r16;
         tw.head = &m.wt_head;
         tw.head_vocab = head_vocab;
+        tw.aq = &m.aq;
         RAD_ARCH_TRY(mt.declare_inputs(b, g, tw, m.media));
 
         Layer& d = m.draft;
@@ -1316,13 +1319,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            RAD_STR("dtype", g.dtype)),
                                 RAD_WEIGHTS(dmn.w)),
                          { mt.x }, { m.b_h });
-        dmn.op_addnorm = decl_addnorm(b, g, g.wadd, dmn.w, mt.x, m.b_h);
-        dmn.op_add = rw(b,
-                        RAD_OP(b, "add",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                          RAD_STR("dtype", g.dtype)),
-                               RAD_NOWEIGHTS),
-                        { mt.x, m.b_h }, { mt.x });
 
         auto dmow = mow;
         dmow.x = mt.x;

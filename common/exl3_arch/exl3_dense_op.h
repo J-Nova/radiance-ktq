@@ -305,7 +305,8 @@ inline Exl3TestPins& exl3_test_pins() {
 }
 
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
-    return w.is_exl3i && w.codebook == EXL3I_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
+    /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c:294); never attach Exl3Aq to them. */
+    return w.is_exl3i && !w.r16 && w.codebook == EXL3I_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool exl3_aq_enabled() { return !exl3_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
@@ -452,11 +453,14 @@ struct Exl3Aq {
         const rad_op o = xb ? (add ? op_xb_res : op_xb) : (add ? op_res : op);
         const rad_buf out = xb ? aq_xb : aq;
         if (add)
-            RAD_ISSUE_N(c, o, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(out, T),
-                        RAD_NONE, RAD_W(g), h ? brows(h, T) : RAD_NONE, brows(res, T), brows(x, T));
+            RAD_ISSUE_N(c, o, T, brows(x, T),
+                        RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
+                        brows(out, T), RAD_NONE, RAD_W(g), h ? brows(h, T) : RAD_NONE, brows(res, T), brows(x, T));
         else
-            RAD_ISSUE_N(c, o, T, brows(x, T), RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), brows(out, T),
-                        x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE, h ? brows(h, T) : RAD_NONE);
+            RAD_ISSUE_N(c, o, T, brows(x, T),
+                        RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
+                        brows(out, T), x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE,
+                        h ? brows(h, T) : RAD_NONE);
         return this;
     }
 };

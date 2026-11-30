@@ -496,7 +496,9 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     if (pre != EXL3I_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
     const int64_t xw = flat_width(x), T = x->shape[0];
-    if (xw < (pre == EXL3I_AQ_PRE_SILU_MUL ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
+    const int stacked_pre = (pre == EXL3I_AQ_PRE_SILU_MUL || pre == EXL3I_AQ_PRE_GELU_MUL);
+    const int x2_pre = (pre == EXL3I_AQ_PRE_MUL || pre == EXL3I_AQ_PRE_SIGMOID_MUL);
+    if (xw < (stacked_pre ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
         o->stride[0] < rowb || o->stride[0] % (form == EXL3I_AQ_FORM_XB ? 256 : 4) ||
         (form == EXL3I_AQ_FORM_XB && T > EXL3I_AQ_XB_MAX_ROWS))
         return RAD_E_SHAPE;
@@ -510,7 +512,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
         if (!rad_ptr_aligned(v->data, 8)) return RAD_E_ALIGN;
         q.s[i] = v->data;
     }
-    if (pre == EXL3I_AQ_PRE_MUL) {
+    if (x2_pre) {
         if (!x2 || !x2->data || x2->dtype != RAD_BF16) return RAD_E_INVAL;
         if (flat_width(x2) < K || x2->shape[0] < T) return RAD_E_SHAPE;
         if (!rad_ptr_aligned(x2->data, 8) || (x2->stride[0] * 2) % 8) return RAD_E_ALIGN;
@@ -624,11 +626,13 @@ int exl3i_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     out->idx_const = -1;
     if (operand == EXL3I_AQ_X) {
         out->dtype = pre ? RAD_BF16 : RAD_F16; out->rank = 2; out->shape[0] = M;
-        out->shape[1] = pre == EXL3I_AQ_PRE_SILU_MUL ? 2 * K : K; out->fill = RAD_FILL_NORMAL;
+        out->shape[1] = (pre == EXL3I_AQ_PRE_SILU_MUL || pre == EXL3I_AQ_PRE_GELU_MUL) ? 2 * K : K;
+        out->fill = RAD_FILL_NORMAL;
     }
     else if (operand == EXL3I_AQ_X2 || operand == EXL3I_AQ_H) {   /* absent unless the pre stage reads / writes it */
+        const int need_x2 = (pre == EXL3I_AQ_PRE_MUL || pre == EXL3I_AQ_PRE_SIGMOID_MUL);
         out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = M; out->shape[1] = K; out->fill = RAD_FILL_NORMAL;
-        if ((operand == EXL3I_AQ_X2 && pre != EXL3I_AQ_PRE_MUL) || (operand == EXL3I_AQ_H && !pre)) out->flags = RAD_OPD_F_ABSENT;
+        if ((operand == EXL3I_AQ_X2 && !need_x2) || (operand == EXL3I_AQ_H && !pre)) out->flags = RAD_OPD_F_ABSENT;
     }
     else if (operand == EXL3I_AQ_RES || operand == EXL3I_AQ_XO) {   /* version 5: with res = 1 only */
         out->dtype = RAD_BF16; out->rank = 2; out->shape[0] = M; out->shape[1] = K; out->fill = RAD_FILL_NORMAL;

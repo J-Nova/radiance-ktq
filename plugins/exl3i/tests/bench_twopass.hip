@@ -257,10 +257,10 @@ int main(int argc, char** argv) {
                 {
                     RadParam pq[4] = { RAD_INT("M", M), RAD_INT("K", s.K), RAD_INT("planes", np), RAD_STR("form", "xb") };
                     RadTensor t[EXL3I_AQ_N_OPD]{};
-                    t[0] = tensor(x, RAD_BF16, M, s.K);
-                    t[1] = tensor(d.suh, RAD_F16, 1, s.K);
-                    t[2] = tensor(s.stacked ? d.suh1 : d.suh, RAD_F16, 1, s.K);
-                    t[5] = tensor(aqb, RAD_U8, M, ld);
+                    t[EXL3I_AQ_X] = tensor(x, RAD_BF16, M, s.K);
+                    t[EXL3I_AQ_S0] = tensor(d.suh, RAD_F16, 1, s.K);
+                    t[EXL3I_AQ_S0 + 1] = tensor(s.stacked ? d.suh1 : d.suh, RAD_F16, 1, s.K);
+                    t[EXL3I_AQ_OUT] = tensor(aqb, RAD_U8, M, ld);
                     RadArgs a{};
                     a.p = pq; a.n_p = 4; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
                     if (RQ->launch(&a, nullptr) != RAD_OK) std::fprintf(stderr, "actq xb failed\n");

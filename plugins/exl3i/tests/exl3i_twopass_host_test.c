@@ -775,11 +775,11 @@ static void test_aq(void) {
         bad += ra->launch(&a, 0) == RAD_OK; ++n;
         free(aq); free_ops(&o);
     }
-    {   /* exl3i_actq: 3 planes of K 5120 over 2048 bf16 rows */
-        const int64_t T = 2048, K = 5120, rb = exl3i_aq_row_bytes(K, 3);
+    {   /* exl3i_actq: up to 6 planes of K 5120 over 2048 bf16 rows (EXL3I_IFACE_VERSION 6) */
+        const int64_t T = 2048, K = 5120, rb = exl3i_aq_row_bytes(K, 3), rb6 = exl3i_aq_row_bytes(K, 6);
         void* x = amalloc((size_t)(T * K * 2));
-        void* sv[3] = { amalloc((size_t)K * 2), amalloc((size_t)K * 2), amalloc((size_t)K * 2) };
-        void* out = amalloc((size_t)(T * rb));
+        void* sv[6];
+        void* out = amalloc((size_t)(T * rb6));
         RadTensor t[EXL3I_AQ_N_OPD];
         RadParam pq[7] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3), RAD_STR("pre", "none"),
                            { "eps", RAD_P_F64, 0, 0, 0, 1e-6 }, { "wadd", RAD_P_F64, 0, 0, 0, 1.0 }, RAD_INT("res", 1) };
@@ -788,67 +788,94 @@ static void test_aq(void) {
         void* gu = amalloc((size_t)(T * 2 * K * 2));
         RadArgs a;
         int i;
+        for (i = 0; i < 6; ++i) sv[i] = amalloc((size_t)K * 2);
         memset(t, 0, sizeof t);
-        t[0].data = x; t[0].dtype = RAD_BF16; t[0].rank = 2; t[0].shape[0] = T; t[0].shape[1] = K; t[0].stride[0] = K; t[0].stride[1] = 1;
+        t[EXL3I_AQ_X].data = x; t[EXL3I_AQ_X].dtype = RAD_BF16; t[EXL3I_AQ_X].rank = 2;
+        t[EXL3I_AQ_X].shape[0] = T; t[EXL3I_AQ_X].shape[1] = K; t[EXL3I_AQ_X].stride[0] = K; t[EXL3I_AQ_X].stride[1] = 1;
         for (i = 0; i < 3; ++i) {
-            t[1 + i].data = sv[i]; t[1 + i].dtype = RAD_F16; t[1 + i].rank = 2; t[1 + i].shape[0] = 1; t[1 + i].shape[1] = K;
-            t[1 + i].stride[0] = K; t[1 + i].stride[1] = 1;
+            t[EXL3I_AQ_S0 + i].data = sv[i]; t[EXL3I_AQ_S0 + i].dtype = RAD_F16; t[EXL3I_AQ_S0 + i].rank = 2;
+            t[EXL3I_AQ_S0 + i].shape[0] = 1; t[EXL3I_AQ_S0 + i].shape[1] = K;
+            t[EXL3I_AQ_S0 + i].stride[0] = K; t[EXL3I_AQ_S0 + i].stride[1] = 1;
         }
-        t[5].data = out; t[5].dtype = RAD_U8; t[5].rank = 2; t[5].shape[0] = T; t[5].shape[1] = rb; t[5].stride[0] = rb; t[5].stride[1] = 1;
+        t[EXL3I_AQ_OUT].data = out; t[EXL3I_AQ_OUT].dtype = RAD_U8; t[EXL3I_AQ_OUT].rank = 2;
+        t[EXL3I_AQ_OUT].shape[0] = T; t[EXL3I_AQ_OUT].shape[1] = rb; t[EXL3I_AQ_OUT].stride[0] = rb; t[EXL3I_AQ_OUT].stride[1] = 1;
         memset(&a, 0, sizeof a);
         a.p = pq; a.n_p = 3; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
         n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.planes != 3 || last_aq.out_ld != rb || last_aq.M != T ||
                last_aq.K != K || last_aq.s[2] != sv[2] || !last_aq.x_bf16; ++n;
-        t[3].data = 0;   /* a missing third scale vector: refused */
+        t[EXL3I_AQ_S0 + 2].data = 0;   /* a missing third scale vector: refused */
         bad += rq->launch(&a, 0) == RAD_OK; ++n;
-        t[3].data = sv[2]; t[5].stride[0] = rb - 4;   /* rows too short: refused */
+        t[EXL3I_AQ_S0 + 2].data = sv[2]; t[EXL3I_AQ_OUT].stride[0] = rb - 4;   /* rows too short: refused */
         bad += rq->launch(&a, 0) == RAD_OK; ++n;
-        t[5].stride[0] = rb;
+        t[EXL3I_AQ_OUT].stride[0] = rb;
+        /* version 6: 6 consumer planes (s0..s5) through */
+        for (i = 3; i < 6; ++i) {
+            t[EXL3I_AQ_S0 + i].data = sv[i]; t[EXL3I_AQ_S0 + i].dtype = RAD_F16; t[EXL3I_AQ_S0 + i].rank = 2;
+            t[EXL3I_AQ_S0 + i].shape[0] = 1; t[EXL3I_AQ_S0 + i].shape[1] = K;
+            t[EXL3I_AQ_S0 + i].stride[0] = K; t[EXL3I_AQ_S0 + i].stride[1] = 1;
+        }
+        pq[2] = (RadParam)RAD_INT("planes", 6);
+        t[EXL3I_AQ_OUT].shape[1] = rb6; t[EXL3I_AQ_OUT].stride[0] = rb6;
+        n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.planes != 6 || last_aq.s[5] != sv[5]; ++n;
+        pq[2] = (RadParam)RAD_INT("planes", 3);
+        t[EXL3I_AQ_OUT].shape[1] = rb; t[EXL3I_AQ_OUT].stride[0] = rb;
         /* pre rmsnorm: the gain (f32), eps, wadd and h through; without g refused; an f16 x refused */
         a.n_t = EXL3I_AQ_N_OPD;
         pq[3] = (RadParam)RAD_STR("pre", "rmsnorm"); a.n_p = 6;
-        t[7].data = gain; t[7].dtype = RAD_F32; t[7].rank = 1; t[7].shape[0] = K; t[7].stride[0] = 1;
-        t[8] = t[0]; t[8].data = hb;
+        t[EXL3I_AQ_G].data = gain; t[EXL3I_AQ_G].dtype = RAD_F32; t[EXL3I_AQ_G].rank = 1;
+        t[EXL3I_AQ_G].shape[0] = K; t[EXL3I_AQ_G].stride[0] = 1;
+        t[EXL3I_AQ_H] = t[EXL3I_AQ_X]; t[EXL3I_AQ_H].data = hb;
         n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_RMSNORM || last_aq.g != gain ||
                !last_aq.g_f32 || last_aq.h != hb || last_aq.eps != 1e-6f || last_aq.wadd != 1.0f || last_aq.h_pitch != K; ++n;
-        t[7].data = 0;
+        t[EXL3I_AQ_G].data = 0;
         bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
-        t[7].data = gain; t[0].dtype = RAD_F16;
+        t[EXL3I_AQ_G].data = gain; t[EXL3I_AQ_X].dtype = RAD_F16;
         bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
-        t[0].dtype = RAD_BF16;
-        /* pre silu_mul: x [M, 2K] wanted; [M, K] refused */
+        t[EXL3I_AQ_X].dtype = RAD_BF16;
+        /* pre silu_mul and gelu_mul: x [M, 2K] wanted; [M, K] refused */
         pq[3] = (RadParam)RAD_STR("pre", "silu_mul");
         bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
-        t[0].data = gu; t[0].shape[1] = 2 * K; t[0].stride[0] = 2 * K; n_aq = 0;
+        pq[3] = (RadParam)RAD_STR("pre", "gelu_mul");
+        bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
+        t[EXL3I_AQ_X].data = gu; t[EXL3I_AQ_X].shape[1] = 2 * K; t[EXL3I_AQ_X].stride[0] = 2 * K;
+        pq[3] = (RadParam)RAD_STR("pre", "silu_mul"); n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_SILU_MUL || last_aq.x_pitch != 2 * K; ++n;
-        /* pre mul: x2 wanted */
-        t[0].data = x; t[0].shape[1] = K; t[0].stride[0] = K;
+        pq[3] = (RadParam)RAD_STR("pre", "gelu_mul"); n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_GELU_MUL || last_aq.x_pitch != 2 * K; ++n;
+        /* pre mul and sigmoid_mul: x2 wanted */
+        t[EXL3I_AQ_X].data = x; t[EXL3I_AQ_X].shape[1] = K; t[EXL3I_AQ_X].stride[0] = K;
         pq[3] = (RadParam)RAD_STR("pre", "mul");
         bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
-        t[6] = t[0]; t[6].data = hb; t[8].data = 0; n_aq = 0;
+        pq[3] = (RadParam)RAD_STR("pre", "sigmoid_mul");
+        bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
+        t[EXL3I_AQ_X2] = t[EXL3I_AQ_X]; t[EXL3I_AQ_X2].data = hb; t[EXL3I_AQ_H].data = 0;
+        pq[3] = (RadParam)RAD_STR("pre", "mul"); n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.x2 != hb || last_aq.h != 0; ++n;
+        pq[3] = (RadParam)RAD_STR("pre", "sigmoid_mul"); n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != EXL3I_AQ_PRE_SIGMOID_MUL || last_aq.x2 != hb; ++n;
         /* an unknown pre: refused at the schema */
         pq[3] = (RadParam)RAD_STR("pre", "gelu");
         bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
         /* pre none with h: refused (nothing to store) */
-        pq[3] = (RadParam)RAD_STR("pre", "none"); t[8].data = hb;
+        pq[3] = (RadParam)RAD_STR("pre", "none"); t[EXL3I_AQ_H].data = hb;
         bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
         /* version 5, res = 1: pre rmsnorm with res and xo through (xo may be x, the residual stream in place; h may be
          * res); without xo, or at another pre, refused */
-        pq[3] = (RadParam)RAD_STR("pre", "rmsnorm"); a.n_p = 7; t[6].data = 0;
-        t[9] = t[0]; t[9].data = hb; t[10] = t[0];
+        pq[3] = (RadParam)RAD_STR("pre", "rmsnorm"); a.n_p = 7; t[EXL3I_AQ_X2].data = 0;
+        t[EXL3I_AQ_RES] = t[EXL3I_AQ_X]; t[EXL3I_AQ_RES].data = hb; t[EXL3I_AQ_XO] = t[EXL3I_AQ_X];
         n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != hb || last_aq.xo != x || last_aq.h != hb ||
                last_aq.res_pitch != K || last_aq.xo_pitch != K || last_aq.pre != EXL3I_AQ_PRE_RMSNORM; ++n;
-        t[10].data = 0;
+        t[EXL3I_AQ_XO].data = 0;
         bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
-        t[10] = t[0]; pq[3] = (RadParam)RAD_STR("pre", "none"); t[8].data = 0;
+        t[EXL3I_AQ_XO] = t[EXL3I_AQ_X]; pq[3] = (RadParam)RAD_STR("pre", "none"); t[EXL3I_AQ_H].data = 0;
         bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
         a.n_p = 6; n_aq = 0;   /* res absent: res / xo not read */
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != 0 || last_aq.xo != 0; ++n;
-        free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 3; ++i) free(sv[i]);
+        free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 6; ++i) free(sv[i]);
     }
     {   /* layout: a suh plane through exl3i_actq's hook is stored as exl3i_dense stores it; g (operand 7) as it is */
         const int64_t N = 1024, K = 5120;

@@ -42,7 +42,7 @@ typedef struct Exl3iA8Args {
  * (x [M, 2K], gate first), mul (x x x2); its bf16 value also to h when h is set. */
 typedef struct Exl3iAqArgs {
     const void*  x;          /* [M][x_pitch] f16 | bf16 (bf16 for every pre but none) */
-    const void*  s[4];       /* f16 [K] each, planes of them */
+    const void*  s[6];       /* f16 [K] each, up to EXL3I_AQ_MAX_PLANES (6) planes */
     uint8_t*     out;
     const void*  x2;         /* pre mul: bf16 [M][x2_pitch] */
     const void*  g;          /* pre rmsnorm: the gain, f32 (g_f32) | bf16 [K] */

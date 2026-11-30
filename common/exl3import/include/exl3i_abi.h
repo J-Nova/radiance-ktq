@@ -60,7 +60,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 5
+#define EXL3I_IFACE_VERSION 6
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
@@ -69,12 +69,13 @@ extern "C" {
 /* operand positions; a launch from before version 3 carries the first EXL3I_N_OPD_MIN */
 enum { EXL3I_OPD_A = 0, EXL3I_OPD_RECORD = 1, EXL3I_OPD_SUH = 2, EXL3I_OPD_SVH = 3, EXL3I_OPD_SUH1 = 4,
        EXL3I_OPD_Y = 5, EXL3I_OPD_AQ = 6, EXL3I_N_OPD = 7, EXL3I_N_OPD_MIN = 6 };
-/* exl3i_actq's operands */
-enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 5, EXL3I_AQ_X2 = 6, EXL3I_AQ_G = 7, EXL3I_AQ_H = 8,
-       EXL3I_AQ_RES = 9, EXL3I_AQ_XO = 10,   /* version 5: the residual add (param res = 1) */
-       EXL3I_AQ_N_OPD = 11, EXL3I_AQ_N_OPD_MIN = 6, EXL3I_AQ_MAX_PLANES = 4 };
-/* exl3i_actq's producer stage (`pre`) */
-enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3 };
+/* exl3i_actq's operands (version 6: up to 6 consumer planes s0..s5) */
+enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 7, EXL3I_AQ_X2 = 8, EXL3I_AQ_G = 9, EXL3I_AQ_H = 10,
+       EXL3I_AQ_RES = 11, EXL3I_AQ_XO = 12,   /* version 5: the residual add (param res = 1) */
+       EXL3I_AQ_N_OPD = 13, EXL3I_AQ_N_OPD_MIN = 8, EXL3I_AQ_MAX_PLANES = 6 };
+/* exl3i_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul) */
+enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3,
+       EXL3I_AQ_PRE_GELU_MUL = 4, EXL3I_AQ_PRE_SIGMOID_MUL = 5 };
 /* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h EXL3I_A8_MIN_ROWS) */
 #define EXL3I_AQ_MIN_ROWS 512
 
@@ -135,6 +136,8 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
         { "s1",  RAD_OPD_WEIGHT, 1 },
         { "s2",  RAD_OPD_WEIGHT, 1 },
         { "s3",  RAD_OPD_WEIGHT, 1 },
+        { "s4",  RAD_OPD_WEIGHT, 1 },
+        { "s5",  RAD_OPD_WEIGHT, 1 },
         { "out", RAD_OPD_OUT,    0 },
         { "x2",  RAD_OPD_IN,     1 },
         { "g",   RAD_OPD_WEIGHT, 1 },
@@ -149,11 +152,11 @@ static inline const RadOpSchema* exl3i_schema_at(int i) {
           "with aq (version 3) the A8 path reads the producer-quantised planes. "
           "include/exl3i_abi.h." },
         { EXL3I_OP_ACTQ, p_aq, (int)(sizeof p_aq / sizeof p_aq[0]), aq_opd, EXL3I_AQ_N_OPD,
-          "EXL3-V3's activation quantiser for the A8 path, one x for up to four consumers: per row and consumer i, x scaled "
+          "EXL3-V3's activation quantiser for the A8 path, one x for up to six consumers: per row and consumer i, x scaled "
           "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
           "row as [planes][K] int8 then [planes][K / 128] f32 (form xb, version 4: the mad GEMV's broadcast form); `pre` "
-          "folds the producer (rmsnorm, silu_mul, mul) in; with res (version 5) rmsnorm's residual add x = x + res too. "
-          "include/exl3i_abi.h." },
+          "folds the producer (rmsnorm, silu_mul, mul, gelu_mul, sigmoid_mul) in; with res (version 5) rmsnorm's residual "
+          "add x = x + res too. include/exl3i_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
 }
@@ -164,6 +167,8 @@ static inline int exl3i_aq_pre_parse(const char* s) {
     if (!strcmp(s, "rmsnorm")) return EXL3I_AQ_PRE_RMSNORM;
     if (!strcmp(s, "silu_mul")) return EXL3I_AQ_PRE_SILU_MUL;
     if (!strcmp(s, "mul")) return EXL3I_AQ_PRE_MUL;
+    if (!strcmp(s, "gelu_mul")) return EXL3I_AQ_PRE_GELU_MUL;
+    if (!strcmp(s, "sigmoid_mul")) return EXL3I_AQ_PRE_SIGMOID_MUL;
     return -1;
 }
 

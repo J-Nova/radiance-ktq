@@ -77,7 +77,7 @@ static const RadConstraint c_a8[] = {
 };
 #define N_A8 (int)(sizeof c_a8 / sizeof c_a8[0])
 
-/* exl3i_actq: K in 128s, 1 .. 4 planes */
+/* exl3i_actq: K in 128s, 1 .. EXL3I_AQ_MAX_PLANES planes */
 static const RadConstraint c_aq[] = {
     RAD_CGE("M", 1),
     RAD_CDIV("K", 128),
