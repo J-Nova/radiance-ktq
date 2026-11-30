@@ -20,7 +20,7 @@ import sys
 PRE = "model.language_model.layers"
 LING_PRE = "model.layers"
 
-# exl3i stems -> level projection names (plugin/exl3quant/exl3_quant.cpp).
+# exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
 EXL3_STEMS = {
     "attn_qg":     ["self_attn.q_proj"],
     "attn_k":      ["self_attn.k_proj"],

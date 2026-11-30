@@ -24,6 +24,7 @@ mkdir -p "$HOME_OUT"/{kernels,architectures,quantizers}
 echo "=== 1. Full OOT monorepo configure & build ==="
 cmake -S "$SRC" -B "$FULL_B" -G Ninja \
   -DCMAKE_PREFIX_PATH="$PREFIX" \
+  -DCMAKE_INSTALL_PREFIX="$WORK/install" \
   -DRAD_PLUGIN_INSTALL_HOME="$HOME_OUT" \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   "${EXTRA_ARGS[@]}"
@@ -33,7 +34,22 @@ echo "=== 2. Host unit and claim tests ==="
 ctest --test-dir "$FULL_B" -L host --output-on-failure -j"$JOBS"
 
 echo "=== 3. Install plugins into clean overlay RADIANCE_HOME ==="
-cmake --install "$FULL_B" --prefix "$WORK/install"
+cmake --install "$FULL_B"
+for rel in \
+  quantizers/exl3quant.so \
+  architectures/qwen35_exl3.so \
+  architectures/qwen35moe_exl3.so \
+  architectures/gemma4_exl3.so \
+  architectures/bailing_exl3.so; do
+  if [ ! -f "$HOME_OUT/$rel" ]; then
+    echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
+    exit 1
+  fi
+done
+if [ -f "$FULL_B/radiance_home/kernels/exl3i.so" ] && [ ! -f "$HOME_OUT/kernels/exl3i.so" ]; then
+  echo "ERROR: exl3i.so was built but missing from $HOME_OUT/kernels/exl3i.so" >&2
+  exit 1
+fi
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
 cp -a "$PREFIX/share/radiance/quantizers/libquant.so" "$HOME_OUT/quantizers/" 2>/dev/null || true
 
@@ -45,7 +61,12 @@ fi
 if [ -x "$PREFIX/bin/rad-schemas" ]; then
   echo "=== 5. Verify schema registration with rad-schemas ==="
   RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-schemas" > "$WORK/schemas.txt"
-  grep -E 'exl3i_|moe_exl3_|embed_exl3i|embed_tq' "$WORK/schemas.txt" | head -n 30
+  grep -E 'exl3i_|moe_exl3_|embed_exl3i|embed_tq' "$WORK/schemas.txt" > "$WORK/exl3_schemas.txt" || true
+  if [ ! -s "$WORK/exl3_schemas.txt" ]; then
+    echo "ERROR: no EXL3 schemas registered by rad-schemas" >&2
+    exit 1
+  fi
+  head -n 30 "$WORK/exl3_schemas.txt"
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="

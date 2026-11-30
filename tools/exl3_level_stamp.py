@@ -2,10 +2,10 @@
 """exl3_level_stamp.py -- write an exllamav3 level's stamp.json so exl3quant's codebook check bites.
 
 exllamav3's output level carries no stamp.json: the exl3i reader takes codebook=mad from the recipe and
-cannot tell a level of another codebook from noise (plugin/exl3quant/exl3_quant.cpp:269-303, stamp_agrees
+cannot tell a level of another codebook from noise (plugins/exl3quant/exl3_quant.cpp, stamp_agrees
 returns true when the directory has no stamp). This writes the smallest stamp the reader accepts for
 exl3i's mad, the ourq form -- the last run's args must name codebook "mad" and the constants exl3i's
-(plugin/exl3import/common/exl3i_decode.h:31-33: EXL3I_MAD_A 0xD0474B, EXL3I_MAD_B 0x2545F491) -- so a
+(common/exl3import/common/exl3i_decode.h: EXL3I_MAD_A 0xD0474B, EXL3I_MAD_B 0x2545F491) -- so a
 level stamped otherwise is refused with the stamp's own numbers instead of read. Standard library only,
 CPU only; run it with `python3 -I`.
 """
