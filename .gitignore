@@ -1,0 +1,9 @@
+build/
+build-*/
+*.o
+*.so
+*.co
+*.scan.s
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,48 @@
+# ling-31-air-vl-exl3.recipe -- LingSante-3.1-air-VL (text-only serving) over an exllamav3
+# EXL3-V3 output level <level>.
+#
+#   data/exl3_level_stamp.py <level>        # once, before converting
+#   data/exl3_recipe_check.py \
+#       --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3.recipe \
+#       --set quantization_config.quant_method=exl3 \
+#       -o ling-31-air-vl-exl3.rad
+#
+# This text-only recipe omits v.* vision rows, so bailing_exl3 serves text only without loading
+# vision encoder tensors (confirmed text-only scope until linear_proj.* is mapped). For the
+# variant that copies v.* vision weights, see ling-31-air-vl-exl3-v.recipe.
+# Note: EXL3I MoE ABI v4 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
+# against the BF16 reference on layers 35..41.
+
+# -- EXL3-V3 trunk and routed experts (from <level>)
+blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
+blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
+blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
+blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
+blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
+blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         exl3i  src=<level> codebook=mad
+blk.*.ffn_down.weight            exl3i  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
+output.weight                    exl3i  src=<level> codebook=mad
+
+# -- Plain BF16 / F32 weights from the checkpoint
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.attn_beta.weight           cast   dtype=bf16
+blk.*.ssm_conv.weight            cast   dtype=bf16
+blk.*.ssm_a                      cast   dtype=f32
+blk.*.ssm_dt_bias                cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_kv_a.weight           cast   dtype=bf16
+blk.*.attn_kv_a_norm.weight      cast   dtype=f32
+blk.*.attn_kv_b.weight           cast   dtype=bf16
+blk.*.attn_head_gate.weight      cast   dtype=bf16
+blk.*.glm_router.weight          cast   dtype=f32
+blk.*.glm_router.correction      cast   dtype=f32
+blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
+blk.*.ffn_down_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32

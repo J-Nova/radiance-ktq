@@ -1,0 +1,99 @@
+# radiance-exl3-oot -- standalone out-of-tree EXL3-V3 plugins for Radiance (plugin ABI 46).
+#
+# Builds against an installed Radiance v2.4.x SDK prefix without access to the engine source tree:
+#
+#   cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-install
+#   cmake --build build -j
+#   ctest --test-dir build -L host --output-on-failure
+#
+# Individual plugins can be toggled with -DEXL3_BUILD_<NAME>=ON|OFF.
+
+cmake_minimum_required(VERSION 3.24)
+project(radiance_exl3_oot LANGUAGES C CXX)
+
+set(EXL3_OOT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND CMAKE_MODULE_PATH "${EXL3_OOT_ROOT}/cmake")
+
+find_package(radiance 46 REQUIRED)
+include(Exl3OotHelpers)
+exl3_require_abi46()
+rad_plugin_defaults()
+
+option(EXL3_BUILD_TESTS   "Build host and device unit tests" ON)
+option(EXL3_BUILD_KERNELS "Build exl3i gfx12 kernel plugin" ON)
+option(EXL3_BUILD_QUANT   "Build exl3quant quantiser importer plugin" ON)
+option(EXL3_BUILD_QWEN35  "Build qwen35_exl3 and qwen35moe_exl3 plugins" ON)
+option(EXL3_BUILD_GEMMA4  "Build gemma4_exl3 plugin" ON)
+option(EXL3_BUILD_BAILING "Build bailing_exl3 plugin" ON)
+
+if(EXL3_BUILD_TESTS)
+  enable_testing()
+endif()
+
+# Enable HIP at root scope when the installed Radiance SDK has HIP and gfx12 targets.
+set(EXL3_OOT_HIP OFF)
+if(EXL3_BUILD_KERNELS AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
+  rad_plugin_gpu_targets(EXL3_OOT_GFX12_TARGETS "^gfx12")
+  if(EXL3_OOT_GFX12_TARGETS)
+    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+      set(CMAKE_HIP_ARCHITECTURES "${EXL3_OOT_GFX12_TARGETS}")
+    endif()
+    enable_language(HIP)
+    rad_hip_rule_fixes()
+    set(EXL3_OOT_HIP ON)
+  endif()
+endif()
+
+# ---------------------------------------------------------------- shared OOT layers (no .so)
+# 1. Shared EXL3-V3 wire format, schemas and C99 reference decoder.
+add_library(exl3_import_headers INTERFACE)
+target_include_directories(exl3_import_headers INTERFACE
+  ${EXL3_OOT_ROOT}/common/exl3import/include
+  ${EXL3_OOT_ROOT}/common/exl3import/common
+)
+target_link_libraries(exl3_import_headers INTERFACE radiance::abi)
+
+# Bit-exact C99 decoder objects: -ffp-contract=off is required everywhere (plugins and tests)
+# so FMA contraction never shifts the Hadamard decode off the reference oracle.
+add_library(exl3_import_c OBJECT
+  ${EXL3_OOT_ROOT}/common/exl3import/common/exl3_decode.c
+  ${EXL3_OOT_ROOT}/common/exl3import/common/exl3i_decode.c
+)
+set_target_properties(exl3_import_c PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+)
+target_compile_options(exl3_import_c PRIVATE -ffp-contract=off -Wall -Wextra)
+target_link_libraries(exl3_import_c PUBLIC exl3_import_headers)
+
+# 2. Shared EXL3 architecture helpers (single source for qwen35_exl3, gemma4_exl3, bailing_exl3).
+add_library(exl3_arch_common INTERFACE)
+target_include_directories(exl3_arch_common INTERFACE
+  ${EXL3_OOT_ROOT}/common/exl3_arch
+)
+target_link_libraries(exl3_arch_common INTERFACE exl3_import_headers)
+
+# 3. Standalone OOT host test headers (rad_test.h, arch_fakes.h).
+add_library(exl3_test_headers INTERFACE)
+target_include_directories(exl3_test_headers INTERFACE
+  ${EXL3_OOT_ROOT}/common/tests
+)
+target_link_libraries(exl3_test_headers INTERFACE radiance::abi)
+
+# ---------------------------------------------------------------- plugins
+if(EXL3_BUILD_KERNELS)
+  add_subdirectory(plugins/exl3i)
+endif()
+if(EXL3_BUILD_QUANT)
+  add_subdirectory(plugins/exl3quant)
+endif()
+if(EXL3_BUILD_QWEN35)
+  add_subdirectory(plugins/qwen35_exl3)
+endif()
+if(EXL3_BUILD_GEMMA4)
+  add_subdirectory(plugins/gemma4_exl3)
+endif()
+if(EXL3_BUILD_BAILING)
+  add_subdirectory(plugins/bailing_exl3)
+endif()
