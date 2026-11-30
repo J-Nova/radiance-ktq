@@ -1840,6 +1840,106 @@ void test_the_e_series_image_placeholders_wire_under_a_media_container() {
     printf("  -> OK (the pad row, its buffer, the fill/mul/scatter trio, the trunk scatter)\n");
 }
 
+/* Verify Exl3Aq sites on a8g128 dense and routed containers: shared aq_qkv (3 planes sliding,
+ * 2 planes global k_eq_v), aq_gu (2 planes), and aq_down (pre=gelu_mul, 1 plane). Checks both
+ * prefill (T >= 64), decode (T == 1 xb), and TP2 overlap slices (falling back cleanly to BF16
+ * row slices without aq). */
+void test_aq_sites_in_dense_and_moe() {
+    printf("[TEST] a8g128 dense and routed containers wire Exl3Aq sites (aq_qkv, aq_gu, gelu_mul aq_down)...\n");
+    {   /* Dense 31B geometry (12 layers: 10 sliding, 2 global k_eq_v) */
+        fill_container(0, 12, 40);
+        std::vector<std::string> akeys;
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        for (const auto& w : g_v3) akeys.push_back("exl3.act." + w.name);
+        for (const auto& k : akeys) { keys.push_back(k.c_str()); vals.push_back("a8g128"); }
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+
+        /* 12 layers x 3 sites (aq_qkv, aq_gu, aq_down), each with int8 + xb op = 72 exl3i_actq */
+        assert(count_op(b, EXL3I_OP_ACTQ) == 72);
+        int gelu_sites = 0, p3 = 0, p2 = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != EXL3I_OP_ACTQ || param_s(op, "form") == "xb") continue;
+            if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
+            else if (param_i(op, "planes") == 3) ++p3;
+            else if (param_i(op, "planes") == 2) ++p2;
+        }
+        /* 10 sliding aq_qkv (3 planes), 2 global aq_qkv + 12 aq_gu (2 planes), 12 gelu_mul aq_down */
+        assert(p3 == 10 && p2 == 14 && gelu_sites == 12);
+
+        /* Prefill T=64 and decode T=1 (xb): every site issues exl3i_actq and skips standalone gelu_mul */
+        for (int T : { 1, 64 }) {
+            RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
+            batch.n_tok = T;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+            gemma4_exl3::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_aq = 0, n_gelu = 0;
+            for (const std::string& o : issued_ops(b, c)) {
+                n_aq += o == EXL3I_OP_ACTQ;
+                n_gelu += o == "gelu_mul";
+            }
+            assert(n_aq == 36 && n_gelu == 0);
+        }
+
+        /* TP2 prefill overlap (T=2048): row slices fall back cleanly without AQ */
+        RadBuilder btp;
+        RadBuildCtx ctp = build_ctx(0, 2);
+        ctp.max_tok = 4096;
+        assert(gemma4_exl3::declare(&btp, &meta, &ctp) == RAD_OK);
+        const int32_t out[1] = { 2047 };
+        RadBatch ov{};
+        ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 2048; ov.n_seq = 1; ov.max_q_len = 2048;
+        ov.max_ctx_len = 2048; ov.n_out = 1; ov.out_ids = out;
+        RadCtx c; c.b = &btp; c.rank = 0; c.world = 2; c.batch = &ov;
+        gemma4_exl3::step(&c, &ov);
+        assert(c.step_fail.empty() && report_lint(lint_step(btp, { &c })) == 0);
+    }
+
+    {   /* Routed 26B-A4B geometry: G4Junction is off, so aq_qkv and aq_gu fold rmsnorm directly */
+        fill_moe_container(40, 42, 26);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        std::vector<std::string> akeys;
+        for (const auto& w : g_v3) {
+            if (w.name.find("_exps.") == std::string::npos)
+                akeys.push_back("exl3.act." + w.name);
+        }
+        for (const auto& k : akeys) { mm.keys.push_back(k.c_str()); mm.vals.push_back("a8g128"); }
+        mm.m.n_kv = (int)mm.keys.size();
+        mm.m.kv_key = mm.keys.data();
+        mm.m.kv_val = mm.vals.data();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+
+        int norm_sites = 0, gelu_sites = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != EXL3I_OP_ACTQ || param_s(op, "form") == "xb") continue;
+            if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
+            if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
+        }
+        assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
+
+        for (int T : { 1, 64 }) {
+            RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
+            batch.n_tok = T;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+            gemma4_exl3::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_aq = 0, n_gelu = 0;
+            for (const std::string& o : issued_ops(b, c)) {
+                n_aq += o == EXL3I_OP_ACTQ;
+                n_gelu += o == "gelu_mul";
+            }
+            assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+        }
+    }
+    printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -1868,6 +1968,7 @@ int main() {
     test_the_media_graph_declares_on_the_dense_and_routed_arms();
     test_an_encoder_pass_steps_the_tower_and_the_trunk_scatters_the_media_rows();
     test_the_e_series_image_placeholders_wire_under_a_media_container();
+    test_aq_sites_in_dense_and_moe();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

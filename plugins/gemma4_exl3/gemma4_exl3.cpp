@@ -176,11 +176,17 @@ struct G4Linear {
                  int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
                  rad_buf a, rad_buf y,
                  std::initializer_list<int64_t> row_parts = {},
-                 const G4Linear* in_from = nullptr);
-    void step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const;
+                 const G4Linear* in_from = nullptr,
+                 bool defer_exl3_proj = false);
+    /* Declare the deferred EXL3 projection op once a shared Exl3Aq site exists. */
+    int  finalize_exl3_proj(RadBuilder* b, const Geom& g, rad_buf a, rad_buf y,
+                            const rad::exl3::Exl3Aq* site = nullptr, int aq_plane = 0);
+    void step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
+              const rad::exl3::Exl3Aq* aq = nullptr) const;
     /* the GEMM alone, for a caller that wrote the int8 pair itself (a fused norm + quantiser); an
      * a4 linear's decode band reads the bf16 input row instead, which that caller then wrote */
-    void gemm(RadCtx* c, rad_buf y, int64_t T) const;
+    void gemm(RadCtx* c, rad_buf y, int64_t T,
+              const rad::exl3::Exl3Aq* aq = nullptr) const;
     /* The same two over rows [r0, r0 + n) of the step: a slice of the prefill overlap. The
      * quantiser and the GEMM are a row at a time above their bands, so a slice's rows are the
      * whole step's (see "the prefill overlap" below). */
@@ -218,7 +224,8 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
                             int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
                             rad_buf a, rad_buf y,
                             std::initializer_list<int64_t> row_parts,
-                            const G4Linear* in_from) {
+                            const G4Linear* in_from,
+                            bool defer_exl3_proj) {
     N = n_out; K = n_in; in = a;
     if (N <= 0 || K <= 0) return RAD_E_INVAL;
     const char* wn = nm.f("%s.weight", base);
@@ -240,8 +247,9 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
          * not an even share */
         RAD_ARCH_TRY(rad::exl3::decl_exl3_weight(b, wn, N, K, whole_rows ? RAD_SHARD_NONE : shard, grp, np,
                                                    np ? parts : nullptr, &xw, g.world));
-        op = rad::exl3::decl_exl3_proj(b, g.max_tok, N, K, g.dtype, xw, a, y);
         exl3 = true;
+        if (defer_exl3_proj) return RAD_OK;
+        op = rad::exl3::decl_exl3_proj(b, g.max_tok, N, K, g.dtype, xw, a, y);
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -378,9 +386,17 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
     return RAD_E_DTYPE;
 }
 
-inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
+inline int G4Linear::finalize_exl3_proj(RadBuilder* b, const Geom& g, rad_buf a, rad_buf y,
+                                        const rad::exl3::Exl3Aq* site, int aq_plane) {
+    if (!exl3) return RAD_OK;
+    op = rad::exl3::decl_exl3_proj(b, g.max_tok, N, K, g.dtype, xw, a, y, site, aq_plane);
+    return op ? RAD_OK : RAD_E_INVAL;
+}
+
+inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
+                           const rad::exl3::Exl3Aq* aq) const {
     if (exl3) {
-        rad::exl3::issue_exl3_proj(c, op, T, xw, a, y);
+        rad::exl3::issue_exl3_proj(c, op, T, xw, a, y, aq);
     } else if (quant) {
         /* Quantise the bf16 activation into the int8 pair, then run the GEMM. quant_act_i8 takes
          * x, q, scale, asum; `asum` (the per-group row sums asymmetric grids subtract) is absent on
@@ -402,9 +418,10 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
         RAD_ISSUE(c, op, brows(a, T), RAD_W(w), brows(y, T));
 }
 
-inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
+inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T,
+                           const rad::exl3::Exl3Aq* aq) const {
     if (exl3) {   /* the norm output is `in`: a junction or the block's own norm wrote it */
-        rad::exl3::issue_exl3_proj(c, op, T, xw, in, y);
+        rad::exl3::issue_exl3_proj(c, op, T, xw, in, y, aq);
         return;
     }
     if (a4 && T <= a4_split) {
@@ -461,7 +478,11 @@ inline void G4Linear::gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n) con
 struct Gemma4Attn {
     /* `qkv` is the fused projection's row, [max_tok, q | k | v], declared by the first layer of its
      * class that has one (the model's slot passed to declare). */
-    struct Wire { rad_buf x = 0, h = 0, q = 0, k = 0, v = 0, attn = 0, qkv = 0; };
+    struct Wire {
+        rad_buf x = 0, h = 0, q = 0, k = 0, v = 0, attn = 0, qkv = 0;
+        rad::exl3::Exl3AqBuf* aq = nullptr;
+        bool aq_norm_pre = false;   /* true when G4Junction is off: fold rmsnorm into aq_qkv */
+    };
 
     Wire      w{};
     Geom      g{};
@@ -476,6 +497,7 @@ struct Gemma4Attn {
 
     rad_weight w_norm = 0, w_qn = 0, w_kn = 0, w_post = 0;   /* the norms (always bf16) */
     G4Linear   ln_q{}, ln_k{}, ln_v{}, ln_o{};              /* the GEMM weights (bf16 or w4a8) */
+    rad::exl3::Exl3Aq aq_qkv{};                             /* shared EXL3-V3 A8/xb quantiser for q/k/v */
     /* q, k and v as one linear, where the container holds them so (blk.N.attn_qkv): one GEMM a
      * layer instead of three. q, k and v are then column slices of `w.qkv`. */
     G4Linear   ln_qkv{};
@@ -627,15 +649,34 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                         RAD_SHARD_ROW, grp_layer(l), w.h, w.qkv, {qd, kvd}));
     } else {
         RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), { q_src },
-                                  qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
+                                  qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q,
+                                  {}, nullptr, true));
         const G4Linear* qin = &ln_q;   /* k and v read q's int8 pair */
         /* a KV head on every rank: this rank's k and v rows are the whole weight */
         ln_k.whole_rows = ln_v.whole_rows = cls.kv_rep && kvd == cls.n_head_kv_all * cls.head_dim;
         RAD_ARCH_TRY(ln_k.declare(b, nm, g, nm.f("blk.%d.attn_k", l), { k_src },
-                                  kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin));
+                                  kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k,
+                                  {}, qin, true));
         if (cls.has_v)
             RAD_ARCH_TRY(ln_v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), { v_src },
-                                      kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin));
+                                      kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v,
+                                      {}, qin, true));
+        if (w.aq && ln_q.exl3 && ln_k.exl3 && (!cls.has_v || ln_v.exl3)) {
+            const char* pre_op = w.aq_norm_pre ? "rmsnorm" : "none";
+            const rad_buf x_in = w.aq_norm_pre ? w.x : w.h;
+            const rad_weight gn = w.aq_norm_pre ? w_norm : 0;
+            if (cls.has_v)
+                RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, pre_op, g.eps, g.wadd, g.act_dtype,
+                                            { &ln_q.xw, &ln_k.xw, &ln_v.xw }, w.aq, x_in, 0, gn, 0));
+            else
+                RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, pre_op, g.eps, g.wadd, g.act_dtype,
+                                            { &ln_q.xw, &ln_k.xw }, w.aq, x_in, 0, gn, 0));
+        }
+        const rad::exl3::Exl3Aq* site = aq_qkv.op ? &aq_qkv : nullptr;
+        RAD_ARCH_TRY(ln_q.finalize_exl3_proj(b, g, w.h, w.q, site, 0));
+        RAD_ARCH_TRY(ln_k.finalize_exl3_proj(b, g, w.h, w.k, site, 1));
+        if (cls.has_v)
+            RAD_ARCH_TRY(ln_v.finalize_exl3_proj(b, g, w.h, w.v, site, 2));
     }
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
@@ -898,7 +939,16 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l),
                               { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
-                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
+                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q,
+                              {}, nullptr, true));
+    if (w.aq && ln_q.exl3) {
+        const char* pre_op = w.aq_norm_pre ? "rmsnorm" : "none";
+        const rad_buf x_in = w.aq_norm_pre ? w.x : w.h;
+        const rad_weight gn = w.aq_norm_pre ? w_norm : 0;
+        RAD_ARCH_TRY(aq_qkv.declare(b, g.max_tok, g.n_embd, pre_op, g.eps, g.wadd, g.act_dtype,
+                                    { &ln_q.xw }, w.aq, x_in, 0, gn, 0));
+    }
+    RAD_ARCH_TRY(ln_q.finalize_exl3_proj(b, g, w.h, w.q, aq_qkv.op ? &aq_qkv : nullptr, 0));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h));
@@ -988,24 +1038,39 @@ void Gemma4Attn::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool ta
     const int64_t T = batch->n_tok;
 
     if (shared) {
-        if (entry_done) ln_q.gemm(c, w.q, T);
-        else {
+        if (entry_done) {
+            const rad::exl3::Exl3Aq* aqi = aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr;
+            ln_q.gemm(c, w.q, T, aqi);
+        } else if (aq_qkv.g != 0) {
+            const rad::exl3::Exl3Aq* aqi = aq_qkv.issue(c, T);
+            if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            ln_q.step(c, w.h, w.q, T, aqi);
+        } else {
             RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-            ln_q.step(c, w.h, w.q, T);
+            const rad::exl3::Exl3Aq* aqi = aq_qkv.issue(c, T);
+            ln_q.step(c, w.h, w.q, T, aqi);
         }
     } else if (fused) {
         if (!entry_done) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
         if (entry_done) ln_qkv.gemm(c, w.qkv, T);
         else            ln_qkv.step(c, w.h, w.qkv, T);
     } else if (entry_done) {
-        ln_q.gemm(c, w.q, T);
-        ln_k.gemm(c, w.k, T);
-        if (cls.has_v) ln_v.gemm(c, w.v, T);
+        const rad::exl3::Exl3Aq* aqi = aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr;
+        ln_q.gemm(c, w.q, T, aqi);
+        ln_k.gemm(c, w.k, T, aqi);
+        if (cls.has_v) ln_v.gemm(c, w.v, T, aqi);
     } else {
-        RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-        ln_q.step(c, w.h, w.q, T);
-        ln_k.step(c, w.h, w.k, T);
-        if (cls.has_v) ln_v.step(c, w.h, w.v, T);
+        const rad::exl3::Exl3Aq* aqi = nullptr;
+        if (aq_qkv.g != 0) {
+            aqi = aq_qkv.issue(c, T);
+            if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+        } else {
+            RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            aqi = aq_qkv.issue(c, T);
+        }
+        ln_q.step(c, w.h, w.q, T, aqi);
+        ln_k.step(c, w.h, w.k, T, aqi);
+        if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi);
     }
     prefetch_beside(c, op_pfd, pfd_w, prefetch_height(batch));
     attend(c, batch);
@@ -1208,13 +1273,18 @@ void Gemma4Attn::attend_rows(RadCtx* c, const RadBatch* batch, int64_t r0, int64
 
 /* ---- the feed-forward: GELU (not SwiGLU), with a second norm on the down-projection output. */
 struct Gemma4Mlp {
-    struct Wire { rad_buf x = 0, h = 0, gu = 0, ffn = 0; };
+    struct Wire {
+        rad_buf x = 0, h = 0, gu = 0, ffn = 0;
+        rad::exl3::Exl3AqBuf* aq = nullptr;
+        bool aq_norm_pre = false;   /* true when G4Junction is off: fold rmsnorm into aq_gu */
+    };
 
     Wire  w{};
     Geom  g{};              /* g.n_ff is this layer's width (double-wide layers are wider) */
     int   layer = 0;
     rad_weight w_norm = 0, w_post = 0;   /* the norms (always bf16) */
     G4Linear   ln_gu{}, ln_down{};      /* the GEMM weights (bf16 or w4a8) */
+    rad::exl3::Exl3Aq aq_gu{}, aq_down{};   /* EXL3-V3 A8/xb quantisers for gate_up and down */
     rad_op op_norm = 0, op_act = 0, op_post = 0, op_ar = 0, op_add = 0;
     /* gelu_mul and down's quantiser as one, where it resolves (libr4d `gelu_mul_quant_i8`, or its
      * `_i8g` twin before a down_proj on quant_act_i8g's grid); not in an a4 down_proj's decode
@@ -1275,10 +1345,24 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) },
                                2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
-                               { g.n_ff, g.n_ff }));
+                               { g.n_ff, g.n_ff }, nullptr, true));
+    if (w.aq && ln_gu.exl3) {
+        const char* pre_op = w.aq_norm_pre ? "rmsnorm" : "none";
+        const rad_buf x_in = w.aq_norm_pre ? w.x : w.h;
+        const rad_weight gn = w.aq_norm_pre ? w_norm : 0;
+        RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, pre_op, g.eps, g.wadd, g.act_dtype,
+                                   { &ln_gu.xw }, w.aq, x_in, 0, gn, 0));
+    }
+    RAD_ARCH_TRY(ln_gu.finalize_exl3_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
+
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
-                                 g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.h));
+                                 g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.h,
+                                 {}, nullptr, true));
+    if (w.aq && ln_down.exl3)
+        RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
+                                     { &ln_down.xw }, w.aq, w.gu, 0, 0, 0));
+    RAD_ARCH_TRY(ln_down.finalize_exl3_proj(b, g, w.ffn, w.h, aq_down.op ? &aq_down : nullptr, 0));
 
     op_norm = rw(b, RAD_OP(b, "rmsnorm",
                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -1322,12 +1406,21 @@ void Gemma4Mlp::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tai
                      bool ar_fused) const {
     const int64_t T = batch->n_tok;
     if (entry_done) {
-        ln_gu.gemm(c, w.gu, T);
+        const rad::exl3::Exl3Aq* aqi = aq_gu.g == 0 ? aq_gu.issue(c, T) : nullptr;
+        ln_gu.gemm(c, w.gu, T, aqi);
+    } else if (aq_gu.g != 0) {
+        const rad::exl3::Exl3Aq* aqi = aq_gu.issue(c, T);
+        if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+        ln_gu.step(c, w.h, w.gu, T, aqi);
     } else {
-        RAD_ISSUE(c, op_norm,  brows(w.x, T),   RAD_W(w_norm),  brows(w.h, T));
-        ln_gu.step(c, w.h, w.gu, T);
+        RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+        const rad::exl3::Exl3Aq* aqi = aq_gu.issue(c, T);
+        ln_gu.step(c, w.h, w.gu, T, aqi);
     }
-    if (op_gq && T > gq_lo) {
+    const rad::exl3::Exl3Aq* aqd = aq_down.issue(c, T);
+    if (aqd) {
+        ln_down.step(c, w.ffn, w.h, T, aqd);
+    } else if (op_gq && T > gq_lo) {
         RAD_ISSUE_N(c, op_gq, T, brows(w.gu, T), brows(ln_down.q8, T), brows(ln_down.s8, T), RAD_NONE);
         ln_down.gemm(c, w.h, T);
     } else {
@@ -2227,6 +2320,7 @@ struct Gemma4Moe {
         rad_buf x = 0, h = 0, gu = 0, ffn = 0, ff2 = 0;
         rad_buf rn = 0, hx = 0, logit = 0, ids = 0, ew = 0, es = 0;
         rad_buf sorted = 0, eoff = 0, ecnt = 0, x3h = 0, edn = 0;
+        rad::exl3::Exl3AqBuf* aq = nullptr;
     };
 
     Wire    w{};
@@ -2237,6 +2331,7 @@ struct Gemma4Moe {
     rad_weight w_norm = 0, w_post = 0, w_post1 = 0, w_post2 = 0;
     rad_weight w_rscale = 0, w_enorm = 0, w_router = 0, w_escale = 0;
     G4Linear   ln_gu{}, ln_down{};   /* the dense arm */
+    rad::exl3::Exl3Aq aq_gu{}, aq_down{};   /* EXL3-V3 A8/xb quantisers for the dense arm */
     rad_op op_norm = 0, op_act = 0, op_ar = 0, op_post1 = 0, op_post2 = 0, op_sum = 0, op_post = 0,
            op_add = 0;
     rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_expert_scale = 0,
@@ -2484,14 +2579,24 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
     RAD_ARCH_TRY(ln_gu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l),
                                { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, ll),
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, ll) },
-                               2 * g.n_ff, E, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu, { g.n_ff, g.n_ff }));
+                               2 * g.n_ff, E, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
+                               { g.n_ff, g.n_ff }, nullptr, true));
+    if (w.aq && ln_gu.exl3)
+        RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "rmsnorm", g.eps, g.wadd, g.act_dtype,
+                                   { &ln_gu.xw }, w.aq, w.x, 0, w_norm, 0));
+    RAD_ARCH_TRY(ln_gu.finalize_exl3_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
     op_act = rw(b, RAD_OP(b, "gelu_mul",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff), RAD_STR("dtype", g.dtype)),
                           RAD_NOWEIGHTS),
                 {w.gu}, {w.ffn});
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, ll) },
-                                 E, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.ff2));
+                                 E, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.ff2,
+                                 {}, nullptr, true));
+    if (w.aq && ln_down.exl3)
+        RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "gelu_mul", 0.0, 0.0, g.act_dtype,
+                                     { &ln_down.xw }, w.aq, w.gu, 0, 0, 0));
+    RAD_ARCH_TRY(ln_down.finalize_exl3_proj(b, g, w.ffn, w.ff2, aq_down.op ? &aq_down : nullptr, 0));
 
     /* ---- the routed arm into rows [T, 2T) of ff2. */
     op_rnorm = rmsnorm(P, w_rscale, 1.0 / std::sqrt((double)E), w.x, w.rn);
@@ -2654,10 +2759,12 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
 
 void Gemma4Moe::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok, E = g.n_embd;
-    RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    ln_gu.step(c, w.h, w.gu, T);
-    RAD_ISSUE(c, op_act, brows(w.gu, T), brows(w.ffn, T));
-    ln_down.step(c, w.ffn, w.ff2, T);
+    const rad::exl3::Exl3Aq* aqi = aq_gu.issue(c, T);
+    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    ln_gu.step(c, w.h, w.gu, T, aqi);
+    const rad::exl3::Exl3Aq* aqd = aq_down.issue(c, T);
+    if (!aqd) RAD_ISSUE(c, op_act, brows(w.gu, T), brows(w.ffn, T));
+    ln_down.step(c, w.ffn, w.ff2, T, aqd);
     routed(c, T);
     /* One reduction for both arms' partials: down_proj is column-sharded and the experts are whole
      * on their rank, so both are partial sums over ranks. */
@@ -2804,6 +2911,7 @@ struct Model {
     SliceTrim       trim[2]{};
     int             n_trim = 0;
     bool            slice_attn = false;
+    rad::exl3::Exl3AqBuf aq{};   /* shared AQ / xb scratch buffers for a8g128 EXL3-V3 sites */
 };
 
 static Model g_model[MAX_SLOTS];
@@ -3471,10 +3579,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- shared EXL3-V3 AQ buffers (allocated lazily only if an a8g128 site turns on). */
+    {
+        const int64_t ff_max = wide_mlp ? n_ff_wide : g.n_ff;
+        m.aq.name     = nm.f("exl3_aq");
+        m.aq.rows     = g.max_tok;
+        m.aq.width    = rad::exl3::exl3_aq_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
+        m.aq.name_xb  = nm.f("exl3_aq_xb");
+        m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_MAX_ROWS);
+        m.aq.width_xb = rad::exl3::exl3_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
+    }
+    if (m.moe) moew.aq = &m.aq;
+
     /* ---- the layers. */
-    Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns;
-    Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting;
-    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn;
+    const bool aq_norm_pre = m.moe || !rad_op_declared(b, "rmsnorm_quant_i8g");
+    Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.aq = &m.aq; sw.aq_norm_pre = aq_norm_pre;
+    Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.aq = &m.aq; gw.aq_norm_pre = aq_norm_pre;
+    Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.aq_norm_pre = aq_norm_pre;
 
     /* Tree verification for a DFlash2 drafter (RadBuildCtx::draft_tree, which the engine sets
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
