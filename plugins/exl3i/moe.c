@@ -60,9 +60,10 @@ static int table(const RadTensor* t, int p, int64_t N, int64_t K, int m, int64_t
     }
     if (t->stride[0] != 0 && t->stride[0] < numel) return RAD_E_STRIDE;
     *s0 = t->stride[0] * (rec ? 4 : 2);
+    const size_t align = rec ? 4 : (p == EXL3I_MP_SVH ? 16 : 8);
     if (t->stride[0] != 0) {   /* the stacked form's entries: the alignment the kernels read at */
-        if (!rad_ptr_aligned(t->data, rec ? 4 : 8) || *s0 % (rec ? 4 : 8)) return RAD_E_ALIGN;
-    } else if (!rad_ptr_aligned(t->data, 8)) {
+        if (!rad_ptr_aligned(t->data, align) || *s0 % (int64_t)align) return RAD_E_ALIGN;
+    } else if (!rad_ptr_aligned(t->data, p == EXL3I_MP_SVH ? 16 : 8)) {
         return RAD_E_ALIGN;
     }
     return RAD_OK;

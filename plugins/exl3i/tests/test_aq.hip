@@ -43,6 +43,102 @@ static RadTensor tensor(void* d, uint32_t dt, int64_t r0, int64_t r1) {
 }
 static void* dput(const void* h, size_t n) { void* d; HIPCHECK(hipMalloc(&d, n)); HIPCHECK(hipMemcpy(d, h, n, hipMemcpyHostToDevice)); return d; }
 
+static __device__ __forceinline__ float ref_bf2f(uint16_t u) {
+    uint32_t v = (uint32_t)u << 16;
+    return __uint_as_float(v);
+}
+static __device__ __forceinline__ uint16_t ref_f2bf(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+__global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint16_t* x2, uint16_t* y,
+                                         int T, int K) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= T * K) return;
+    const int row = idx / K, col = idx % K;
+    if (mode == 0) {   // gelu_mul: x [T, 2K] -> y [T, K]
+        const float gf = ref_bf2f(x[(size_t)row * (2 * K) + col]);
+        const float uf = ref_bf2f(x[(size_t)row * (2 * K) + K + col]);
+        const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
+        y[idx] = ref_f2bf(av * uf);
+    } else {           // sigmoid_mul: x [T, K], x2 [T, K] -> y [T, K]
+        const float gf = ref_bf2f(x[idx]);
+        const float uf = ref_bf2f(x2[idx]);
+        const uint16_t sb = ref_f2bf(1.0f / (1.0f + expf(-uf)));
+        y[idx] = ref_f2bf(gf * ref_bf2f(sb));
+    }
+}
+
+// Standalone GPU parity for ABI v6 pre-ops (gelu_mul, sigmoid_mul) across i8 and xb forms, no libr4d.so needed.
+static int test_pre_v6() {
+    struct Case { const char* pre; int mode; int K, planes; bool hout; };
+    const Case cases[] = {
+        { "gelu_mul",    0, 2560, 1, false },
+        { "gelu_mul",    0, 2560, 2, true  },
+        { "sigmoid_mul", 1, 2560, 1, false },
+        { "sigmoid_mul", 1, 2560, 5, true  },
+    };
+    int n = 0;
+    for (const Case& c : cases)
+        for (int T : { 1, 3, 8, 512 })
+            for (int form : { EXL3I_AQ_FORM_I8, EXL3I_AQ_FORM_XB }) {
+                if (T > 8 && form == EXL3I_AQ_FORM_XB) continue;
+                const int K = c.K, np = c.planes, xw = c.mode == 0 ? 2 * K : K;
+                const int64_t rb = form == EXL3I_AQ_FORM_XB ? exl3i_aq_xb_row_bytes(K, np) : exl3i_aq_row_bytes(K, np);
+                std::vector<uint16_t> xh((size_t)T * xw), x2h((size_t)T * K);
+                for (auto& q : xh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
+                for (auto& q : x2h) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
+                std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
+                for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+                void *dx = dput(xh.data(), xh.size() * 2), *dx2 = dput(x2h.data(), x2h.size() * 2);
+                std::vector<void*> ds(np);
+                for (int i = 0; i < np; ++i) ds[i] = dput(sv[i].data(), (size_t)K * 2);
+                void *dy, *dh, *dq0, *dq1;
+                HIPCHECK(hipMalloc(&dy, (size_t)T * K * 2));
+                HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
+                HIPCHECK(hipMalloc(&dq0, (size_t)T * rb));
+                HIPCHECK(hipMalloc(&dq1, (size_t)T * rb));
+                HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
+                hipLaunchKernelGGL(ref_pre_v6_kernel, dim3((unsigned)((T * K + 255) / 256)), dim3(256), 0, nullptr,
+                                   c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K);
+                auto actq = [&](const char* pre, void* x, int w, void* out, bool hout) {
+                    RadParam p[5] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
+                                      RAD_STR("pre", pre), RAD_STR("form", form == EXL3I_AQ_FORM_XB ? "xb" : "i8") };
+                    RadTensor t[EXL3I_AQ_N_OPD]{};
+                    t[EXL3I_AQ_X] = tensor(x, RAD_BF16, T, w);
+                    for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
+                    t[EXL3I_AQ_OUT] = tensor(out, RAD_U8, T, rb);
+                    t[EXL3I_AQ_X2] = tensor(!std::strcmp(pre, "sigmoid_mul") ? dx2 : nullptr, RAD_BF16, T, K);
+                    t[EXL3I_AQ_H] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
+                    RadArgs a{};
+                    a.p = p; a.n_p = 5; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+                    return RQ->launch(&a, nullptr);
+                };
+                const int r0 = actq("none", dy, K, dq0, false), r1 = actq(c.pre, dx, xw, dq1, c.hout);
+                HIPCHECK(hipDeviceSynchronize());
+                std::vector<uint8_t> q0((size_t)T * rb), q1((size_t)T * rb);
+                std::vector<uint16_t> y((size_t)T * K), hh((size_t)T * K);
+                HIPCHECK(hipMemcpy(q0.data(), dq0, q0.size(), hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(q1.data(), dq1, q1.size(), hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(y.data(), dy, y.size() * 2, hipMemcpyDeviceToHost));
+                HIPCHECK(hipMemcpy(hh.data(), dh, hh.size() * 2, hipMemcpyDeviceToHost));
+                long dq = 0, dhv = 0;
+                for (size_t i = 0; i < q0.size(); ++i) dq += q0[i] != q1[i];
+                if (c.hout) for (size_t i = 0; i < y.size(); ++i) dhv += y[i] != hh[i];
+                else for (size_t i = 0; i < hh.size(); ++i) dhv += hh[i] != 0xA5A5;
+                const bool bad = r0 != RAD_OK || r1 != RAD_OK || dq || dhv;
+                std::printf("pre_v6 %-11s %-2s K %4d T %3d planes %d h %d: %ld/%zu bytes differ, h %ld%s\n",
+                            c.pre, form == EXL3I_AQ_FORM_XB ? "xb" : "i8", K, T, np, (int)c.hout,
+                            dq, q0.size(), dhv, bad ? "  FAIL" : "");
+                FAILS += bad; ++n;
+                HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dx2)); HIPCHECK(hipFree(dy));
+                HIPCHECK(hipFree(dh)); HIPCHECK(hipFree(dq0)); HIPCHECK(hipFree(dq1));
+                for (void* d : ds) HIPCHECK(hipFree(d));
+            }
+    return n;
+}
+
 // ---- the producer stages against libr4d's unfused rows
 static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
 
@@ -264,7 +360,8 @@ static int test_xb() {
     test_pin(EXL3I_PIN_MAD_GEMV_T, 8);   // without aq too, the GEMV at every row count (by itself it stops at 1 / 2)
     struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
     const Case cases[] = { { "gate_up", 34816, 5120, true, 1, 3 }, { "gdn_qkv", 10240, 5120, false, 0, 2 },
-                           { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 } };
+                           { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 },
+                           { "kda_5p", 4096, 2560, false, 4, 5 }, { "kda_6p", 4096, 2560, true, 4, 6 } };
     int n = 0;
     for (const Case& c : cases)
         for (int T : { 1, 3, 8 })
@@ -396,7 +493,8 @@ int main(int argc, char** argv) {
     std::printf("exl3i %s -- test_aq\n", inf()->version);
     struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
     const Case cases[] = { { "gate_up", 34816, 5120, true, 1, 3 }, { "gdn_qkv", 10240, 5120, false, 0, 2 },
-                           { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 } };
+                           { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 },
+                           { "kda_5p", 4096, 2560, false, 4, 5 }, { "kda_6p", 4096, 2560, true, 4, 6 } };
     int n = 0;
     for (const Case& c : cases)
         for (int T : { 512, 600, 2048 })
@@ -503,6 +601,7 @@ int main(int argc, char** argv) {
                 for (void* d : ds) HIPCHECK(hipFree(d));
             }
     n += test_xb();
+    n += test_pre_v6();
     n += test_pre(argc > 2 ? argv[2] : nullptr);
     n += test_res(argc > 2 ? argv[2] : nullptr);
     std::printf("%d checks\n%s (%d failures)\n", n, FAILS ? "TEST_AQ FAIL" : "TEST_AQ PASS", FAILS);

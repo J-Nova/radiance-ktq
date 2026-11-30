@@ -489,8 +489,8 @@ __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
 #endif
 
 // ============================================================================= T2: the two-pass prefill form
-// T2_MT = 2, T2_NPW = 4 (BM = 64, BN = 256, 4 epilogue slots = 64 KiB LDS): halves acc (128 -> 64 VGPRs)
-// and af (16 -> 8 VGPRs) to keep gfx1201 peak VGPRs well below 240 with 0 spills and <= 64 KiB LDS.
+// T2_MT = 2, T2_NPW = 4 (BM = 64, BN = 256, 4 epilogue slots = 32 KiB LDS): halves acc (128 -> 64 VGPRs)
+// and af (16 -> 8 VGPRs) to keep gfx1201 peak VGPRs well below 240 with 0 spills and 3 WGs/WGP (96 KiB <= 128 KiB).
 #ifndef EXL3R4D_T2
 #define EXL3R4D_T2 1
 #endif
@@ -616,7 +616,7 @@ exl3i_gemm_t2_kernel(Exl3iGemm q) {
   for (int t = 0; t < MT; t++) {
     const int row = m0 + 16 * (wm * MT + t) + nl;
     epilogue_block<NPW, 1, false, false, EXL3R4D_NT_EPIC>(p, w, acc[t], wn % 2, 0, lane, col0 / 128 + wn / 2, row, row < M, true,
-                                                lds + (wm * 2 + wn / 2) * 4096, nullptr, q.r16);
+                                                lds + (wm * 2 + wn / 2) * 2048, nullptr, q.r16);
   }
 }
 #endif
@@ -655,7 +655,7 @@ extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, void* str
 extern "C" int exl3i_t2_gemm_go(const Exl3iGemm* q, unsigned grid, void* stream) {
   Exl3iGemm arg = *q;
   void* qargs[] = {&arg};
-  return hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<EXL3I_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)65536,
+  return hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<EXL3I_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)32768,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 #else

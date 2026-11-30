@@ -98,7 +98,7 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
     if (t == 0) c.val[mi * c.val_pitch + r] = -INFINITY;
     return;
   }
-  const int W = c.m >> 1, TW = W + 1;
+  const int W = c.m >> 1, TW = W | 1;
   const int64_t K = c.K, nt = c.N / 16;
   // LDS: xr f16 [K] | words u32 [64 TW] | part f32 [128]
   uint16_t* xr = (uint16_t*)lds_raw;
@@ -232,7 +232,7 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   if (c->M == 0) return RAD_OK;
   if (c->M > 65535) return RAD_E_SHAPE;
   const hipStream_t st = (hipStream_t)stream;
-  const int TW = c->m / 2 + 1;
+  const int TW = (c->m / 2) | 1;
   const size_t lds = (size_t)((c->K * 2 + 15) / 16) * 16 + (size_t)64 * TW * 4 + 128 * 4;
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);

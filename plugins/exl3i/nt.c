@@ -88,7 +88,7 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
         const int64_t want = i == 2 ? g->N : g->K;
         if (v[i]->dtype != RAD_F16) return RAD_E_DTYPE;
         if (rad_tensor_numel(v[i]) != want) return RAD_E_SHAPE;
-        if (!rad_ptr_aligned(v[i]->data, 2)) return RAD_E_ALIGN;
+        if (!rad_ptr_aligned(v[i]->data, i == 2 ? 16 : 8)) return RAD_E_ALIGN;
     }
     return RAD_OK;
 }
@@ -560,7 +560,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     return exl3i_aq_actq(&q, s);
 }
 
-/* exl3i_actq's weights: s0 .. s3 are exl3i weights' suh / suh.1 planes, which exl3i_dense stores as "exl3i.f16.vec" (a
+/* exl3i_actq's weights: s0 .. s5 are exl3i weights' suh / suh.1 planes, which exl3i_dense stores as "exl3i.f16.vec" (a
  * copy, 256-B aligned: exl3i_nt_layout); a weight is stored once, so this row asks for the same form. The rmsnorm gain g
  * is read as it is (the rmsnorm row reads it so too). */
 static int aq_check(int operand, const RadParam* p, int n_p, const RadEncoding* enc, const int* sel,

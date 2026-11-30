@@ -70,8 +70,8 @@ struct Exl3iSlotTable {
                     tab_[j].s.load(std::memory_order_relaxed) == stream &&
                     tab_[j].k.load(std::memory_order_relaxed) == key) {
                     unsigned* p = tab_[j].p.load(std::memory_order_relaxed);
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    if (gen_.load(std::memory_order_relaxed) == g0) return p;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (gen_.load(std::memory_order_acquire) == g0) return p;
                     break;
                 }
                 j = (j + 1) & (kTabSize - 1);
@@ -146,9 +146,9 @@ struct Exl3iSlotTable {
         }
         if (!dropped) return;
 
-        /* Odd generation + release fence prevent tab_ mutations from reordering before gen_ becomes odd. */
-        gen_.fetch_add(1u, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
+        /* Odd generation + seq_cst fence keep subsequent tab_ mutations ordered after gen_ becomes odd. */
+        gen_.fetch_add(1u, std::memory_order_acq_rel);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         for (int i = 0; i < kTabSize; ++i) tab_[i].tag.store(0u, std::memory_order_relaxed);
         for (int d = 0; d < kMaxDevs; ++d) used_mask_[d] = 0u;
         n_ = 0;
