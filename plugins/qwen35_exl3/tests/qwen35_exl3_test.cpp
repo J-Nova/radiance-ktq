@@ -532,8 +532,8 @@ void test_aq() {
         return std::string();
     };
     /* the sites (every trunk weight mad, so every layer's gate_up is served by AQ): 4 layers' gate_up norms, 3 GDN and 1
-     * attention norms, layer 3's gate mul, 4 silu_mul (down), and 3 GDN out_proj (pre=none) */
-    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0, n_none = 0;
+     * attention norms, layer 3's gate mul, and 4 silu_mul (down); single-consumer pre=none ssm_out skips AQ. */
+    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
     for (const auto& op : b.ops) {
         if (op.op != EXL3I_OP_ACTQ) continue;
         ++n_site;
@@ -543,11 +543,10 @@ void test_aq() {
         if (pre == "rmsnorm") { ++n_rms; assert(pl == 2 || pl == 3); assert(pint(op, "K", 0) == 5120); }
         else if (pre == "silu_mul") { ++n_silu; assert(pl == 1 && pint(op, "K", 0) == 17408); }
         else if (pre == "mul") { ++n_mul; assert(pl == 1 && pint(op, "K", 0) == 6144); }
-        else if (pre == "none") { ++n_none; assert(pl == 1 && pint(op, "K", 0) == 6144); }
         else assert(0);
         for (size_t i = (size_t)pl; i < EXL3I_AQ_MAX_PLANES; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
     }
-    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_none == 3 && n_site == 16);
+    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_site == 13);
     /* the consumers' planes */
     int n_aq = 0, n_plain = 0;
     for (const auto& op : b.ops) {
@@ -562,9 +561,9 @@ void test_aq() {
         else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == 2);
         else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == 2);
         else if (w.find("gate_up") != std::string::npos) assert(p0 == 0 && np == 2);
-        else assert(p0 == 0 && np == 1);   /* down, o, ssm_out */
+        else assert(p0 == 0 && np == 1);   /* down, o */
     }
-    assert(n_aq == 21 && n_plain == 0);   /* all 21 trunk exl3i weights on AQ (the head is bf16) */
+    assert(n_aq == 18 && n_plain == 3);   /* 18 trunk exl3i weights on AQ; 3 GDN ssm_out stay plain */
     int n_aqbuf = 0;
     for (const auto& bf : b.bufs)
         if (bf.name == "aq") {
@@ -611,8 +610,8 @@ void test_aq() {
         RadCtx c{};
         run(1024, c);
         int wa = 0;
-        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 16);
-        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 21);   /* all 21 trunk weights; the head is bf16 */
+        assert(count(c, EXL3I_OP_ACTQ, nullptr) == 13);
+        assert(count(c, qwen35_exl3::kExl3iDenseOp, &wa) == 21 && wa == 18);   /* 18 trunk weights on AQ; 3 ssm_out plain */
         assert(count(c, "silu_mul", nullptr) == 0 && count(c, "mul", nullptr) == 0);
         const int n_norm = count(c, "rmsnorm", nullptr);
         RadCtx c16{};
@@ -620,7 +619,7 @@ void test_aq() {
         assert(n_norm == count(c16, "rmsnorm", nullptr) - 8);   /* the 8 norm sites are AQ's producers */
         const auto lint = lint_step(b, { &c });
         assert(report_lint(lint) == 0);
-        printf("  -> OK (1024 rows: 16 exl3i_actq in place of 8 norms, 4 silu_mul, 1 mul, 3 ssm_out; 21 of 21 exl3i_dense on aq; lint "
+        printf("  -> OK (1024 rows: 13 exl3i_actq in place of 8 norms, 4 silu_mul, 1 mul; 18 of 21 exl3i_dense on aq; lint "
                "clean)\n");
     }
     {
@@ -670,7 +669,7 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 1 && n4(c, EXL3I_OP_ACTQ) == 16 &&
+            if (T == 1024) assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 1 && n4(c, EXL3I_OP_ACTQ) == 13 &&
                                   is_res(b4, c, "") == 7);
             else           assert(n4(c, "add") == 0 && n4(c, "add_rmsnorm") == 8 && n4(c, EXL3I_OP_ACTQ) == 0);
             assert(report_lint(lint_step(b4, { &c })) == 0);
@@ -695,7 +694,7 @@ void test_aq() {
         }
         /* layer 1's gate_up is an AQ site now (mad, after a residual add): one more site, so one more op in each class (the
          * xb form without res from declare, the xb and plain forms with res from declare_res) */
-        assert(n_xb == 16 && n_xb_res == 8 && n_res == 8);
+        assert(n_xb == 13 && n_xb_res == 8 && n_res == 8);
         auto n5 = [&](const RadCtx& c, const char* opn) {
             int n = 0;
             for (const auto& is : c.issues) { const auto* d = b5.op_of(is.op); n += d && d->op == opn; }
@@ -713,7 +712,7 @@ void test_aq() {
             batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
             batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
             qwen35_exl3::step(&c, &batch);
-            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 1 && n5(c, EXL3I_OP_ACTQ) == 16 &&
+            if (T == 1) assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 1 && n5(c, EXL3I_OP_ACTQ) == 13 &&
                                is_res(b5, c, "xb") == 7 && n5(c, "sigmoid") == 1 && n5(c, "act_mul") == 0 &&
                                n5(c, "mul") == 0);
             else        assert(n5(c, "add") == 0 && n5(c, "add_rmsnorm") == 8 && n5(c, EXL3I_OP_ACTQ) == 0 &&
@@ -849,9 +848,7 @@ void test_fuse() {
  * both asserted (the review's ask on this case). The capture never hides a sanitizer report: the
  * ctor names the capture file on fd 2 before the redirect, and text() copies a capture with a
  * sanitizer marker back to the real fd 2, so ctest still sees a report the window swallowed; the
- * dtor does the same for a window nobody read. AbStderr is this tree's own name: r2.2.0/keptn-moe
- * has a twin (struct CapErr in the same file there, keptn-moe's qwen35_exl3_test.cpp) and the two
- * components meet in the exl3-2.2.0 release, so each keeps its own name. */
+ * dtor does the same for a window nobody read. */
 struct AbStderr {
     int         saved_fd = -1, cap_fd = -1;
     std::string path;
@@ -2055,7 +2052,7 @@ void test_moe_mtp() {
     }
 }
 
-/* The vision tower on the routed build (593's ab92eb2e): the stock tower beside the experts, the
+/* The vision tower on the routed build: the stock tower beside the experts, the
  * dense build's media path. Declared when the container carries the tower's rows and the
  * deployment asked for media; text-only otherwise. An encoder pass runs the tower through the
  * routed step. */

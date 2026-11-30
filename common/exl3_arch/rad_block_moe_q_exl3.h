@@ -420,9 +420,6 @@ struct MoeQEXL3 {
     Geom   g{};
     Config c{};
     Wire   w{};
-    /* RadBatch::vl_mask for the pass step() is issuing (mutable: a step assigns it before pass(),
-     * the unmasked select runs when it is null). */
-    mutable const int32_t* vl_mask_ = nullptr;
     int    layer = 0;
 
     /* Local expert e's number in the checkpoint (Config::expert_ids). */
@@ -608,11 +605,6 @@ struct MoeQEXL3 {
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
     void step(RadCtx* c, const RadBatch* batch) const;
-    /* A checkpoint inside the step (RadBatch::ckpt_cut): its token on the card, for the routed
-     * GEMMs' `split` operand, while step() issues a step that is one pass; null otherwise. Each
-     * expert's rows before the checkpoint are then a run of their own, as a step ending there
-     * gives them (moe_gemm_iqr's packed map), so they take the same paths. */
-    mutable const int32_t* split_tok = nullptr;
     /* Opt-in: work the caller issues inside the block, behind the first pass's routed gate_up and
      * the shared arm's gate_up, so a recorded pass can overlap it with those GEMMs
      * (Ctx::haz_mark). It must touch nothing the block reads or writes. Without it (every other
@@ -624,11 +616,13 @@ struct MoeQEXL3 {
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
-    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr) const;
+    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
+                   const int32_t* vl_mask = nullptr, const int32_t* split_tok = nullptr) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr) const;
+              const Beside* beside = nullptr, const int32_t* vl_mask = nullptr,
+              const int32_t* split_tok = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -1839,6 +1833,7 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                          RAD_WEIGHTS(w_sgate)),
                      {w.h.x}, {w.sgate});
         }
+        if ((!c.shared_ungated && !w_sgate) || !op_sgate) return RAD_E_INVAL;
     }
 
     if (separate_fp32_combine) {
@@ -1901,10 +1896,8 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * Undeclared or unresolved, the separate ops serve. */
     if (c.sigmoid_router && c.router_fuse) {
         if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
-            static bool told = false;
-            if (!told) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
-                                   "selection and the sort stay separate launches");
-            told = true;
+            if (l == 0) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
+                                    "selection and the sort stay separate launches");
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeQEXL3Exl3SortRows
                                        ? c.rows : kMoeQEXL3Exl3SortRows / c.top_k;
@@ -1956,12 +1949,17 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (g.world > 1 && !c.no_reduce && ar_overlap > 0)
         op_ar_ov = decl_all_reduce_overlap(b, g, w.h.x, ar_overlap);
 
-    if (add_out)
+    if (add_out) {
         op_add = rw(b, RAD_OP(b, "add",
                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                    RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {w.x, w.h.x}, {w.x});
+        if (!op_add) return RAD_E_INVAL;
+    }
+    if (g.world > 1 && !c.no_reduce &&
+        (separate_fp32_combine ? (!op_moe_ar || !op_shared_ar) : !op_ar))
+        return RAD_E_INVAL;
 
     /* The layer as the prefetch sees it, indexed by model expert number (what the router ranks). */
     if (!c.sigmoid_router && !c.ext_router && !act_bf16() && c.n_expert_all > 0 && n_reg > 0) {
@@ -2040,7 +2038,7 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
             run.reserve((size_t)ne);
             for (int q = 0; q < 2; ++q)
                 for (int64_t e = q; e < ne; e += 2) {
-                    const long long ge = (long long)(c.expert_base + e);
+                    const long long ge = (long long)gid(e);
                     /* the weight the planes are views OF answers the encoding; the view's own name carries the role */
                     const std::string weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
                     const rad_weight h =
@@ -2053,6 +2051,7 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
         }
     }
     b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, F});
+    if (!b_xih) return RAD_E_INVAL;
     /* the weights in each op's table-operand order: class 0's tables, then class 1's */
     std::vector<rad_weight> tab;
     const auto tables = [&](bool gate_up) {
@@ -2138,7 +2137,8 @@ inline void MoeQEXL3::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside) const {
+                           const Beside* beside, const int32_t* vl_mask,
+                           const int32_t* split_tok) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2182,8 +2182,8 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
                     sigmoid_scatter_gate ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     scatter_inv ? brows(w.inv, rows * k) : RAD_NONE);
     } else if (c.sigmoid_router) {
-        if (glm_router.masked() && vl_mask_)
-            glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask_ + r0, RAD_I32, rows));
+        if (glm_router.masked() && vl_mask)
+            glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask + r0, RAD_I32, rows));
         else
             glm_router.step(c_, r0, rows, r0);
     } else if (c.ext_router) {
@@ -2456,7 +2456,7 @@ inline void MoeQEXL3::calib_experts_pass(RadCtx* c_, int64_t slots) const {
 }
 
 inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch) const {
-    vl_mask_ = batch->vl_mask;
+    const int32_t* const vl_mask = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
     if (cut && T > c.rows) {
@@ -2466,27 +2466,26 @@ inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch) const {
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, nullptr, vl_mask, nullptr);
         }
         route_report(c_);
         return;
     }
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
-    split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T);
-    split_tok = nullptr;
+    const int32_t* const split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
+    step_rows(c_, T, nullptr, vl_mask, split_tok);
 }
 
 inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) const {
-    vl_mask_ = batch->vl_mask;
-    step_rows(c_, batch->n_tok, &beside);
+    step_rows(c_, batch->n_tok, &beside, batch->vl_mask, nullptr);
 }
 
-inline void MoeQEXL3::step_rows(RadCtx* c_, int64_t T, const Beside* beside) const {
+inline void MoeQEXL3::step_rows(RadCtx* c_, int64_t T, const Beside* beside,
+                                const int32_t* vl_mask, const int32_t* split_tok) const {
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside);
+        pass(c_, T, r0, n, true, beside, vl_mask, split_tok);
     }
     route_report(c_);
 }

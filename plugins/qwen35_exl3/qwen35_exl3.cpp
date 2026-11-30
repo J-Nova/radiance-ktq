@@ -574,8 +574,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (mc.n_expert < 2 || mc.n_expert % 2) {
             fprintf(stderr, "qwen35moe_exl3: num_experts %lld; the routed ops take an even "
-                            "count, the two parity tables of a class each (the block's "
-                            "declare_exl3i, rad_block_moe_q.h:2138-2142)\n",
+                            "count, the two parity tables of a class each (rad_block_moe_q_exl3.h)\n",
                     (long long)mc.n_expert);
             return RAD_E_INVAL;
         }
@@ -585,7 +584,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)g.n_embd, (long long)g.n_ff_all);
             return RAD_E_INVAL;
         }
-        if (mc.n_ff_shared % 128 != 0) {
+        if (mc.n_ff_shared < 0 || mc.n_ff_shared % 128 != 0) {
             fprintf(stderr, "qwen35moe_exl3: shared_expert_intermediate_size %lld is not a "
                             "whole number of 128s; the shared expert's rows read it so\n",
                     (long long)mc.n_ff_shared);
@@ -1135,6 +1134,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_STR("dtype", g.dtype)),
                              RAD_NOWEIGHTS),
                           {m.b_x, m.b_h}, {m.b_x});
+            if (!mn.w || !mn.op_norm || !mn.op_add) return RAD_E_INVAL;
         }
         MoeQEXL3::Src ms{};
         ms.cfg    = m.moecfg;
@@ -1198,6 +1198,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
                              RAD_WEIGHTS(m.wt_head.w_bf16)),
                          {m.b_hout}, {m.b_logits});
+    if (!m.op_final_norm || !m.op_gather || !m.op_logits || (m.defer_add && !m.op_final_add))
+        return RAD_E_INVAL;
 
     /* The DFlash / DFlash2 drafter at absolute layers n_main.. of its own KV group (n_taps > 0 only when the container
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
@@ -1376,12 +1378,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A drafter pass runs only the drafter: positive the query pass (the whole block), negative the context pass
      * (the committed tokens' taps into the drafter's K and V). */
     if (batch->draft_pass != 0) {
-        /* the cos / sin rows past the committed end first: a drafter pass runs at positions the
-         * trunk step never wrote (the MTP head's round k sits at head_i + k - 1) and a stale row
-         * would silently cost acceptance; a row depends only on its position, so re-filling is
-         * idempotent (the stock, qwen35_fp8.cpp:1781-1787) */
-        if (m.op_rope_cs && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
-            RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
         if (m.have_df) {
             if (batch->draft_pass > 0) m.df.step(c, batch);
             else                       m.df.context(c, batch);
@@ -1392,6 +1388,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else                       m.df1.context(c, batch);
             return;
         }
+        /* the cos / sin rows past the committed end first: the MTP head's round k sits at
+         * head_i + k - 1 and a stale row would silently cost acceptance; re-filling is idempotent. */
+        if (m.op_rope_cs && m.have_mtp && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
+            RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
         if (!m.have_mtp) {
             rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has "
                              "neither an `mtp.` block nor a `draft.` one, or declare ran at max_spec 0");

@@ -16,6 +16,9 @@ uint32_t             rad_plugin_abi_version(void);
 const RadPluginInfo* rad_plugin_info(void);
 const char*          rad_arch_id(void);
 const char*          rad_arch_quant(void);
+int                  rad_arch_serves_imports(void);
+int                  rad_arch_multi_instance(void);
+int                  rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 int                  rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
 void                 rad_arch_step(RadCtx* c, const RadBatch* batch);
 
