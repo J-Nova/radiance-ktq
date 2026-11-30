@@ -339,9 +339,10 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype,
 
 struct OptsI {
     std::string src;
-    int m = -1;    /* rate=: m / 16, or -1 (the source's) */
-    int cb = -1;   /* codebook=, required */
-    int r16 = 0;   /* rows=r16: rows stored in R16 order (the head; exl3i_encoding.h, /r16) */
+    int m = -1;            /* rate=: m / 16, or -1 (the source's) */
+    int cb = -1;           /* codebook=, required */
+    int r16 = 0;           /* rows=r16: rows stored in R16 order (the head; exl3i_encoding.h, /r16) */
+    int strict_stamp = 0;  /* strict_stamp=1: refuse levels without stamp.json (off by default) */
 };
 
 const char kNameI[] = "exl3i";
@@ -358,6 +359,8 @@ const RadQuantOption kOptionsI[] = {
      "natural (default) | r16: the rows were quantized in R16 order (ourq --head-perm R16.npy, "
      "the head; checked against src/stamp.json and the permutation file when readable) and "
      "stay so; the kernel un-permutes its output"},
+    {"strict_stamp", RAD_P_STR, nullptr,
+     "0 (default) | 1: refuse a source directory that has no stamp.json"},
 };
 
 bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
@@ -385,9 +388,16 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
                 *why = std::string("rows=") + o[i].sval + " is not natural or r16";
                 return false;
             }
+        } else if (!std::strcmp(k, "strict_stamp") && str) {
+            if (!std::strcmp(o[i].sval, "1")) out->strict_stamp = 1;
+            else if (!std::strcmp(o[i].sval, "0")) out->strict_stamp = 0;
+            else {
+                *why = std::string("strict_stamp=") + o[i].sval + " is not 0 or 1";
+                return false;
+            }
         } else {
             *why = std::string("option '") + k +
-                   "' is not one this quantiser takes (src, codebook, rate, rows)";
+                   "' is not one this quantiser takes (src, codebook, rate, rows, strict_stamp)";
             return false;
         }
     }
@@ -399,15 +409,20 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
     return true;
 }
 
-/* The last run's args of the level's stamp.json (ourq.py: a list of runs). 1 with `j` holding the
- * file and *args that object (null when the run has none); 0 when the directory has no stamp
- * (exllamav3 / turboderp levels); -1 with `why` when the file is not a stamp list. */
-int read_stamp(const std::string& dir, exl3::Json* j, const exl3::Json** args, std::string* why) {
-    std::string text, err;
-    if (!exl3::read_file(dir + "/stamp.json", &text, &err)) return 0;
-    if (!exl3::parse_json(text.data(), text.data() + text.size(), j, &err) ||
-        j->kind != exl3::Json::Arr || j->arr.empty()) {
-        *why = dir + "/stamp.json: not ourq's stamp list" + (err.empty() ? "" : " (" + err + ")");
+/* The last run's args of the level's stamp.json (ourq.py: a list of runs), read through Source's
+ * stat-validated cache. 1 with `hold` keeping the parsed JSON alive and *args that object; 0 when
+ * the directory has no stamp; -1 with `why` when the file is not a stamp list. */
+int read_stamp(exl3::Source* s, std::shared_ptr<const exl3::Json>* hold, const exl3::Json** args,
+               std::string* why) {
+    std::string err;
+    const int st = s->read_stamp_cached(hold, &err);
+    if (st <= 0) {
+        if (st < 0) *why = err;
+        return st;
+    }
+    const exl3::Json* j = hold->get();
+    if (!j || j->kind != exl3::Json::Arr || j->arr.empty()) {
+        *why = s->dir() + "/stamp.json: not ourq's stamp list";
         return -1;
     }
     *args = j->arr.back().get("args");
@@ -425,12 +440,21 @@ bool stamp_num(const exl3::Json* j, unsigned long long* v) {
 }
 
 /* The level's own record of its codebook (stamp.json, the last run's args.codebook): true when it
- * agrees with cb or the directory has no stamp; false with `why` otherwise. */
-bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
-    exl3::Json j;
+ * agrees with cb or the directory has no stamp (unless strict_stamp is set); false with `why`
+ * otherwise. */
+bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
+    std::shared_ptr<const exl3::Json> hold;
     const exl3::Json* args = nullptr;
-    const int st = read_stamp(dir, &j, &args, why);
-    if (st <= 0) return st == 0;
+    const int st = read_stamp(s, &hold, &args, why);
+    if (st < 0) return false;
+    if (st == 0) {
+        if (strict_stamp) {
+            *why = s->dir() + " has no stamp.json (strict_stamp=1 refuses unstamped levels)";
+            return false;
+        }
+        return true;
+    }
+    const std::string& dir = s->dir();
     const exl3::Json* c = args ? args->get("codebook") : nullptr;
     const std::string have = c && c->kind == exl3::Json::Str ? c->str : std::string();
     if (have.empty()) {
@@ -469,47 +493,16 @@ bool stamp_agrees(const std::string& dir, int cb, std::string* why) {
     return true;
 }
 
-/* A C-order .npy vector of int64 or int32 values, read as int64. */
-bool read_npy_i64(const std::string& path, std::vector<int64_t>* v, std::string* why) {
-    std::string t, err;
-    if (!exl3::read_file(path, &t, &err)) { *why = path + ": " + err; return false; }
-    if (t.size() < 12 || t.compare(0, 6, "\x93NUMPY") != 0) {
-        *why = path + ": not a .npy file";
-        return false;
-    }
-    const auto byte = [&t](size_t i) { return (size_t)(unsigned char)t[i]; };
-    const bool v1 = byte(6) == 1;
-    const size_t hl = v1 ? byte(8) | byte(9) << 8
-                         : byte(8) | byte(9) << 8 | byte(10) << 16 | byte(11) << 24;
-    const size_t off = (v1 ? 10 : 12) + hl;
-    if (off > t.size()) { *why = path + ": a truncated .npy header"; return false; }
-    const std::string h = t.substr(0, off);
-    const bool i8 = h.find("'<i8'") != std::string::npos;
-    const bool i4 = h.find("'<i4'") != std::string::npos;
-    if ((!i8 && !i4) || h.find("'fortran_order': False") == std::string::npos) {
-        *why = path + ": not a C-order int64 / int32 vector";
-        return false;
-    }
-    const size_t es = i8 ? 8 : 4, n = (t.size() - off) / es;
-    v->resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        int64_t x = 0;
-        if (i8) std::memcpy(&x, t.data() + off + i * 8, 8);
-        else { int32_t y; std::memcpy(&y, t.data() + off + i * 4, 4); x = y; }
-        (*v)[i] = x;
-    }
-    return true;
-}
-
 /* The level's record of a row permutation (ourq.py --head-perm: stamp.json's last run,
  * args.head_perm, the .npy path; stored row j = natural row perm[j]) against rows=: r16 wants one
- * whose file, when readable, is exactly the R16 closed form (exl3i_r16_row) for `rows` rows;
- * natural wants none. True when they agree (or the directory has no stamp and rows=natural). */
-bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why) {
-    exl3::Json j;
+ * whose file, when readable directly or beside stamp.json (<src_dir>/<basename>), is exactly the
+ * R16 closed form (exl3i_r16_row) for `rows` rows; natural wants none. */
+bool perm_agrees(exl3::Source* s, int r16, int64_t rows, std::string* why) {
+    std::shared_ptr<const exl3::Json> hold;
     const exl3::Json* args = nullptr;
-    const int st = read_stamp(dir, &j, &args, why);
+    const int st = read_stamp(s, &hold, &args, why);
     if (st < 0) return false;
+    const std::string& dir = s->dir();
     if (st == 0) {
         if (r16) {
             *why = dir + " has no stamp.json: rows=r16 wants ourq's record of the head "
@@ -529,22 +522,31 @@ bool perm_agrees(const std::string& dir, int r16, int64_t rows, std::string* why
         return true;
     }
     if (!has) { *why = "rows=r16, but " + dir + "/stamp.json records no head_perm"; return false; }
-    std::vector<int64_t> p;
+    std::shared_ptr<const std::vector<int64_t>> p;
     std::string e2;
-    if (!read_npy_i64(hp->str, &p, &e2)) {
-        *why = hp->str + " (the stamp's head_perm) unreadable here (" + e2 + "): rows=r16 cannot be verified";
-        return false;
+    std::string resolved = hp->str;
+    if (!s->read_npy_i64_cached(resolved, &p, &e2)) {
+        const size_t slash = hp->str.find_last_of('/');
+        const std::string base = slash == std::string::npos ? hp->str : hp->str.substr(slash + 1);
+        const std::string rel = dir + "/" + base;
+        std::string e3;
+        if (base.empty() || rel == resolved || !s->read_npy_i64_cached(rel, &p, &e3)) {
+            *why = hp->str + " (the stamp's head_perm) unreadable here (" + e2 +
+                   "): rows=r16 cannot be verified";
+            return false;
+        }
+        resolved = rel;
     }
-    if ((int64_t)p.size() != rows) {
-        *why = hp->str + " has " + std::to_string(p.size()) + " rows; the weight " +
+    if ((int64_t)p->size() != rows) {
+        *why = resolved + " has " + std::to_string(p->size()) + " rows; the weight " +
                std::to_string(rows);
         return false;
     }
-    for (int64_t s = 0; s < rows; ++s)
-        if (p[s] != exl3i_r16_row(s, rows)) {
-            *why = hp->str + " is not the R16 order (stored row " + std::to_string(s) +
-                   " = natural row " + std::to_string(p[s]) + ", R16 says " +
-                   std::to_string(exl3i_r16_row(s, rows)) + ")";
+    for (int64_t row = 0; row < rows; ++row)
+        if ((*p)[(size_t)row] != exl3i_r16_row(row, rows)) {
+            *why = resolved + " is not the R16 order (stored row " + std::to_string(row) +
+                   " = natural row " + std::to_string((*p)[(size_t)row]) + ", R16 says " +
+                   std::to_string(exl3i_r16_row(row, rows)) + ")";
             return false;
         }
     return true;
@@ -638,12 +640,12 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     }
     *s = exl3::Source::open(op->src, &why);
     if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
-    if (!stamp_agrees(op->src, op->cb, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    if (!stamp_agrees(*s, op->cb, op->strict_stamp, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     if (op->r16 && (nm->stacked || w->rows % 128)) {
         say(w->name, "rows=r16: rows in 128s, not stacked");
         return RAD_E_SHAPE;
     }
-    if (!perm_agrees(op->src, op->r16, w->rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
+    if (!perm_agrees(*s, op->r16, w->rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     int st = prefix_for(w->name, nm, *s, prefix, np);
     if (st != RAD_OK) return st;
     if ((st = resolve_i(w, *nm, *op, *s, prefix, m, &why)) != RAD_OK) {

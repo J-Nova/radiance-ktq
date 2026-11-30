@@ -27,7 +27,8 @@ struct Json {
     double num = 0;
     std::string str;
     std::vector<Json> arr;
-    std::deque<std::pair<std::string, Json>> obj;   /* a deque: vector's element checks need a complete pair<string, Json> (clang) */
+    std::deque<std::pair<std::string, Json>> obj;
+    std::unordered_map<std::string, size_t> obj_idx;   /* O(1) lookup into obj */
     const Json* get(const char* key) const;   /* an object's member, or null */
 };
 /* Parse [p, end). False with `why` on malformed text or nesting deeper than 64. */
@@ -44,25 +45,62 @@ struct Tensor {
 
 class Source {
 public:
-    /* The directory's Source, opened once per process and kept: false with `why` when it is not an EXL3
+    /* The directory's Source, opened once per process and kept: null with `why` when it is not an EXL3
      * checkpoint this reader understands. */
     static Source* open(const std::string& dir, std::string* why);
 
+    const std::string& dir() const { return dir_; }
     int64_t n_layers() const { return n_layers_; }   /* text_config.num_hidden_layers */
 
-    /* Look a tensor up: 1 found, 0 absent, -1 error (`why`). */
+    /* Look a tensor up: 1 found, 0 absent, -1 error (`why`). Lock-free across already-loaded shards. */
     int find(const std::string& name, Tensor* out, std::string* why);
-    /* Read its bytes into dst (t.bytes() of them). */
+    /* Read its bytes into dst (t.bytes() of them) via a bounded thread-safe FD pool. */
     bool read(const Tensor& t, void* dst, std::string* why) const;
 
+    /* Stat-validated cached stamp.json access: 1 found (out_json populated), 0 absent, -1 error (`why`). */
+    int read_stamp_cached(std::shared_ptr<const Json>* out_json, std::string* why);
+
+    /* Stat-validated cached .npy int64 vector read (head_perm.npy). */
+    bool read_npy_i64_cached(const std::string& path, std::shared_ptr<const std::vector<int64_t>>* out,
+                             std::string* why);
+
 private:
-    bool load_shard(const std::string& file, std::string* why);   /* with mu_ held */
+    struct ShardState {
+        std::once_flag once;
+        bool ok = false;
+        std::string err;
+        std::unordered_map<std::string, Tensor> tensors;
+    };
+
+    struct OpenFile {
+        std::string path;
+        int fd = -1;
+        ~OpenFile();
+    };
+
+    static bool load_shard_into(const std::string& file, ShardState* st);
+    std::shared_ptr<OpenFile> acquire_fd(const std::string& file, std::string* why) const;
 
     std::string dir_;
     int64_t n_layers_ = -1;
-    std::mutex mu_;
-    std::unordered_map<std::string, std::string> where_;   /* tensor name -> shard file */
-    std::unordered_map<std::string, std::unordered_map<std::string, Tensor>> shards_;
+    std::unordered_map<std::string, std::string> where_;   /* immutable after open(): tensor -> shard */
+    std::unordered_map<std::string, std::unique_ptr<ShardState>> shards_;   /* immutable keys after open() */
+
+    mutable std::mutex fd_mu_;
+    mutable std::deque<std::shared_ptr<OpenFile>> fd_lru_;
+
+    std::mutex stamp_mu_;
+    bool stamp_valid_ = false;
+    int stamp_state_ = 0;   /* 0 absent, 1 present */
+    int64_t stamp_mtime_ns_ = 0;
+    int64_t stamp_size_ = -1;
+    std::shared_ptr<const Json> stamp_json_;
+
+    std::mutex perm_mu_;
+    std::string perm_path_;
+    int64_t perm_mtime_ns_ = 0;
+    int64_t perm_size_ = -1;
+    std::shared_ptr<const std::vector<int64_t>> perm_vec_;
 };
 
 /* A whole file's bytes, for config.json and the index. */

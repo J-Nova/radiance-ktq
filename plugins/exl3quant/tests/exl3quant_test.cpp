@@ -892,6 +892,29 @@ void test_exl3i_ling() {
     check(enc_i("blk.0.attn_q.weight", 100, 128, o, &e) == RAD_E_SHAPE, "exl3i ling: <128 shape refused");
     check(enc_i("blk.3.attn_q.weight", 128, 128, o, &e) == RAD_E_NOTFOUND, "exl3i ling: past-mtp layer refused");
     check(enc_i("blk.1.ffn_down_exps.1.weight", 128, 256, o, &e) == RAD_E_NOTFOUND, "exl3i ling: missing tensor E_NOTFOUND");
+    /* Test strict_stamp=1 on an unstamped level and 65536-state mad LUT bit-identity. */
+    {
+        Opts os = base(DIRI);
+        os.s("codebook", "mad").s("strict_stamp", "1");
+        RadEncoding es;
+        check(enc_i("blk.0.ffn_down.weight", 128, 256, os, &es) == RAD_E_DTYPE,
+              "exl3i: strict_stamp=1 refuses an unstamped source");
+        Opts obad = base(DIRI);
+        obad.s("codebook", "mad").s("strict_stamp", "2");
+        check(enc_i("blk.0.ffn_down.weight", 128, 256, obad, &es) == RAD_E_INVAL,
+              "exl3i: strict_stamp=2 is refused");
+        Opts ol = base(DIRL);
+        ol.s("codebook", "mad").s("strict_stamp", "1");
+        check(enc_i("blk.0.attn_q.weight", 128, 128, ol, &es) == RAD_OK,
+              "exl3i: strict_stamp=1 accepts a stamped source");
+        const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
+        int lut_bad = 0;
+        for (uint32_t s = 0; s < 65536u; ++s) {
+            const uint16_t want = exl3_half_from_double((double)((float)exl3i_codebook_q(s, EXL3I_CB_MAD) * s4));
+            if (exl3i_codebook_value(s, EXL3I_CB_MAD) != want) ++lut_bad;
+        }
+        check(lut_bad == 0, "exl3i: uint16_t[65536] mad LUT matches formula bit-for-bit across all 65536 states");
+    }
 }
 
 }  // namespace

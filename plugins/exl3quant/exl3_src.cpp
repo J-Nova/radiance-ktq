@@ -15,13 +15,25 @@ namespace exl3 {
 /* ================================================================== JSON */
 
 const Json* Json::get(const char* key) const {
-    if (kind != Obj) return nullptr;
+    if (kind != Obj || !key) return nullptr;
+    auto it = obj_idx.find(key);
+    if (it != obj_idx.end() && it->second < obj.size()) return &obj[it->second].second;
     for (const auto& kv : obj)
         if (kv.first == key) return &kv.second;
     return nullptr;
 }
 
 namespace {
+
+constexpr size_t kMaxOpenFds = 16;
+
+int64_t stat_mtime_ns(const struct stat& st) {
+#if defined(__APPLE__)
+    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+}
 
 struct Parser {
     const char* p;
@@ -116,7 +128,9 @@ struct Parser {
                 ws();
                 if (p >= end || *p++ != ':') return fail("expected ':'");
                 if (!value(&kv.second, depth + 1)) return false;
+                const size_t idx = v->obj.size();
                 v->obj.push_back(std::move(kv));
+                v->obj_idx.emplace(v->obj.back().first, idx);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -164,6 +178,37 @@ bool as_int(const Json* j, int64_t* out) {
     return true;
 }
 
+bool parse_npy_i64(const std::string& path, std::vector<int64_t>* v, std::string* why) {
+    std::string t, err;
+    if (!read_file(path, &t, &err)) { *why = path + ": " + err; return false; }
+    if (t.size() < 12 || t.compare(0, 6, "\x93NUMPY") != 0) {
+        *why = path + ": not a .npy file";
+        return false;
+    }
+    const auto byte = [&t](size_t i) { return (size_t)(unsigned char)t[i]; };
+    const bool v1 = byte(6) == 1;
+    const size_t hl = v1 ? byte(8) | byte(9) << 8
+                         : byte(8) | byte(9) << 8 | byte(10) << 16 | byte(11) << 24;
+    const size_t off = (v1 ? 10 : 12) + hl;
+    if (off > t.size()) { *why = path + ": a truncated .npy header"; return false; }
+    const std::string h = t.substr(0, off);
+    const bool i8 = h.find("'<i8'") != std::string::npos;
+    const bool i4 = h.find("'<i4'") != std::string::npos;
+    if ((!i8 && !i4) || h.find("'fortran_order': False") == std::string::npos) {
+        *why = path + ": not a C-order int64 / int32 vector";
+        return false;
+    }
+    const size_t es = i8 ? 8 : 4, n = (t.size() - off) / es;
+    v->resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        int64_t x = 0;
+        if (i8) std::memcpy(&x, t.data() + off + i * 8, 8);
+        else { int32_t y; std::memcpy(&y, t.data() + off + i * 4, 4); x = y; }
+        (*v)[i] = x;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool parse_json(const char* p, const char* end, Json* out, std::string* why) {
@@ -181,9 +226,12 @@ bool read_file(const std::string& path, std::string* out, std::string* why) {
         if (why) *why = path + ": " + std::strerror(errno);
         return false;
     }
+    out->clear();
+    struct stat st {};
+    if (::fstat(::fileno(f), &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(1ull << 30))
+        out->reserve((size_t)st.st_size);
     char buf[1 << 16];
     size_t n;
-    out->clear();
     while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out->append(buf, n);
     const bool ok = !std::ferror(f);
     std::fclose(f);
@@ -194,6 +242,10 @@ bool read_file(const std::string& path, std::string* out, std::string* why) {
 static bool exists(const std::string& path) {
     struct stat st {};
     return ::stat(path.c_str(), &st) == 0;
+}
+
+Source::OpenFile::~OpenFile() {
+    if (fd >= 0) ::close(fd);
 }
 
 /* ================================================================== the checkpoint */
@@ -247,6 +299,7 @@ Source* Source::open(const std::string& dir, std::string* why) {
             if (why) *why = index + " has no weight_map";
             return nullptr;
         }
+        s->where_.reserve(wm->obj.size());
         for (const auto& kv : wm->obj) {
             if (kv.second.kind != Json::Str || kv.second.str.find('/') != std::string::npos) {
                 if (why)
@@ -254,13 +307,22 @@ Source* Source::open(const std::string& dir, std::string* why) {
                            "'] is not a file in the directory";
                 return nullptr;
             }
-            s->where_[kv.first] = dir + "/" + kv.second.str;
+            const std::string shard_path = dir + "/" + kv.second.str;
+            s->where_[kv.first] = shard_path;
+            if (!s->shards_.count(shard_path))
+                s->shards_.emplace(shard_path, std::make_unique<ShardState>());
         }
     } else if (exists(dir + "/model.safetensors")) {
-        std::lock_guard<std::mutex> sl(s->mu_);
-        if (!s->load_shard(dir + "/model.safetensors", why)) return nullptr;
-        for (const auto& kv : s->shards_[dir + "/model.safetensors"])
-            s->where_[kv.first] = kv.second.file;
+        const std::string single = dir + "/model.safetensors";
+        auto st = std::make_unique<ShardState>();
+        std::call_once(st->once, [&]() { st->ok = load_shard_into(single, st.get()); });
+        if (!st->ok) {
+            if (why) *why = st->err;
+            return nullptr;
+        }
+        s->where_.reserve(st->tensors.size());
+        for (const auto& kv : st->tensors) s->where_[kv.first] = kv.second.file;
+        s->shards_.emplace(single, std::move(st));
     } else {
         if (why)
             *why = "src=" + dir + " has neither model.safetensors.index.json nor model.safetensors";
@@ -271,22 +333,20 @@ Source* Source::open(const std::string& dir, std::string* why) {
     return raw;
 }
 
-bool Source::load_shard(const std::string& file, std::string* why) {
-    if (shards_.count(file)) return true;
+bool Source::load_shard_into(const std::string& file, ShardState* dst) {
     FILE* f = std::fopen(file.c_str(), "rb");
     uint8_t len8[8];
     if (!f || std::fread(len8, 1, 8, f) != 8) {
         if (f) std::fclose(f);
-        if (why) *why = file + ": cannot read a safetensors header";
+        dst->err = file + ": cannot read a safetensors header";
         return false;
     }
     uint64_t n = 0;
     for (int i = 7; i >= 0; --i) n = n << 8 | len8[i];
     struct stat st {};
-    if (::stat(file.c_str(), &st) != 0 || n > (uint64_t)st.st_size - 8 || n > (1ull << 30)) {
+    if (::fstat(::fileno(f), &st) != 0 || n > (uint64_t)st.st_size - 8 || n > (1ull << 30)) {
         std::fclose(f);
-        if (why)
-            *why = file + ": a safetensors header length of " + std::to_string(n) +
+        dst->err = file + ": a safetensors header length of " + std::to_string(n) +
                    " bytes does not fit";
         return false;
     }
@@ -294,12 +354,13 @@ bool Source::load_shard(const std::string& file, std::string* why) {
     const bool got = std::fread(&head[0], 1, (size_t)n, f) == (size_t)n;
     std::fclose(f);
     Json h;
-    if (!got || !parse_json(head.data(), head.data() + head.size(), &h, why) ||
+    std::string jerr;
+    if (!got || !parse_json(head.data(), head.data() + head.size(), &h, &jerr) ||
         h.kind != Json::Obj) {
-        if (why) *why = file + ": " + (got ? *why : std::string("short read"));
+        dst->err = file + ": " + (got ? jerr : std::string("short read"));
         return false;
     }
-    auto& tensors = shards_[file];
+    dst->tensors.reserve(h.obj.size());
     for (const auto& kv : h.obj) {
         if (kv.first == "__metadata__") continue;
         const Json* dt = kv.second.get("dtype");
@@ -311,15 +372,15 @@ bool Source::load_shard(const std::string& file, std::string* why) {
         if (!dt || dt->kind != Json::Str || !sh || sh->kind != Json::Arr || !off ||
             off->kind != Json::Arr || off->arr.size() != 2 || !as_int(&off->arr[0], &b) ||
             !as_int(&off->arr[1], &e) || b < 0 || e < b) {
-            shards_.erase(file);
-            if (why) *why = file + ": header entry '" + kv.first + "' is malformed";
+            dst->tensors.clear();
+            dst->err = file + ": header entry '" + kv.first + "' is malformed";
             return false;
         }
         for (const Json& d : sh->arr) {
             int64_t v = 0;
             if (!as_int(&d, &v) || v < 0) {
-                shards_.erase(file);
-                if (why) *why = file + ": '" + kv.first + "' has a malformed shape";
+                dst->tensors.clear();
+                dst->err = file + ": '" + kv.first + "' has a malformed shape";
                 return false;
             }
             t.shape.push_back(v);
@@ -328,23 +389,28 @@ bool Source::load_shard(const std::string& file, std::string* why) {
         t.begin = 8 + n + (uint64_t)b;
         t.end = 8 + n + (uint64_t)e;
         if (t.end > (uint64_t)st.st_size) {
-            shards_.erase(file);
-            if (why) *why = file + ": '" + kv.first + "' runs past the end of the file";
+            dst->tensors.clear();
+            dst->err = file + ": '" + kv.first + "' runs past the end of the file";
             return false;
         }
-        tensors[kv.first] = std::move(t);
+        dst->tensors[kv.first] = std::move(t);
     }
     return true;
 }
 
 int Source::find(const std::string& name, Tensor* out, std::string* why) {
-    std::lock_guard<std::mutex> lk(mu_);
     auto w = where_.find(name);
     if (w == where_.end()) return 0;
-    if (!load_shard(w->second, why)) return -1;
-    auto& tensors = shards_[w->second];
-    auto t = tensors.find(name);
-    if (t == tensors.end()) {
+    auto sit = shards_.find(w->second);
+    if (sit == shards_.end()) return 0;
+    ShardState* st = sit->second.get();
+    std::call_once(st->once, [&]() { st->ok = load_shard_into(w->second, st); });
+    if (!st->ok) {
+        if (why) *why = st->err;
+        return -1;
+    }
+    auto t = st->tensors.find(name);
+    if (t == st->tensors.end()) {
         if (why)
             *why = "the index puts '" + name + "' in " + w->second +
                    ", whose header does not have it";
@@ -354,23 +420,119 @@ int Source::find(const std::string& name, Tensor* out, std::string* why) {
     return 1;
 }
 
-bool Source::read(const Tensor& t, void* dst, std::string* why) const {
-    const int fd = ::open(t.file.c_str(), O_RDONLY | O_CLOEXEC);
-    uint64_t done = 0;
-    if (fd < 0) {
-        if (why) *why = t.file + ": " + std::strerror(errno);
-        return false;
+std::shared_ptr<Source::OpenFile> Source::acquire_fd(const std::string& file, std::string* why) const {
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        for (auto it = fd_lru_.begin(); it != fd_lru_.end(); ++it) {
+            if ((*it)->path == file) {
+                auto found = *it;
+                fd_lru_.erase(it);
+                fd_lru_.push_front(found);
+                return found;
+            }
+        }
     }
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (why) *why = file + ": " + std::strerror(errno);
+        return nullptr;
+    }
+    auto of = std::make_shared<OpenFile>();
+    of->path = file;
+    of->fd = fd;
+    std::lock_guard<std::mutex> lk(fd_mu_);
+    for (auto it = fd_lru_.begin(); it != fd_lru_.end(); ++it) {
+        if ((*it)->path == file) {
+            auto found = *it;
+            fd_lru_.erase(it);
+            fd_lru_.push_front(found);
+            return found;   /* of closes its duplicate fd on scope exit */
+        }
+    }
+    fd_lru_.push_front(of);
+    while (fd_lru_.size() > kMaxOpenFds) fd_lru_.pop_back();
+    return of;
+}
+
+bool Source::read(const Tensor& t, void* dst, std::string* why) const {
+    auto of = acquire_fd(t.file, why);
+    if (!of) return false;
+    uint64_t done = 0;
     while (done < t.bytes()) {
         const ssize_t r =
-            ::pread(fd, (char*)dst + done, (size_t)(t.bytes() - done), (off_t)(t.begin + done));
+            ::pread(of->fd, (char*)dst + done, (size_t)(t.bytes() - done), (off_t)(t.begin + done));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         done += (uint64_t)r;
     }
-    ::close(fd);
     if (done != t.bytes() && why) *why = t.file + ": short read";
     return done == t.bytes();
+}
+
+int Source::read_stamp_cached(std::shared_ptr<const Json>* out_json, std::string* why) {
+    const std::string path = dir_ + "/stamp.json";
+    struct stat st {};
+    const bool present = ::stat(path.c_str(), &st) == 0;
+    const int64_t mtime = present ? stat_mtime_ns(st) : 0;
+    const int64_t sz = present ? (int64_t)st.st_size : -1;
+
+    std::lock_guard<std::mutex> lk(stamp_mu_);
+    if (stamp_valid_) {
+        if (!present && stamp_state_ == 0) {
+            out_json->reset();
+            return 0;
+        }
+        if (present && stamp_state_ == 1 && stamp_mtime_ns_ == mtime && stamp_size_ == sz) {
+            *out_json = stamp_json_;
+            return 1;
+        }
+    }
+    if (!present) {
+        stamp_valid_ = true;
+        stamp_state_ = 0;
+        stamp_json_.reset();
+        out_json->reset();
+        return 0;
+    }
+    std::string text;
+    auto parsed = std::make_shared<Json>();
+    if (!read_file(path, &text, why) ||
+        !parse_json(text.data(), text.data() + text.size(), parsed.get(), why)) {
+        if (why) *why = path + ": " + *why;
+        return -1;
+    }
+    stamp_valid_ = true;
+    stamp_state_ = 1;
+    stamp_mtime_ns_ = mtime;
+    stamp_size_ = sz;
+    stamp_json_ = parsed;
+    *out_json = parsed;
+    return 1;
+}
+
+bool Source::read_npy_i64_cached(const std::string& path,
+                                 std::shared_ptr<const std::vector<int64_t>>* out,
+                                 std::string* why) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (why) *why = path + ": " + std::strerror(errno);
+        return false;
+    }
+    const int64_t mtime = stat_mtime_ns(st);
+    const int64_t sz = (int64_t)st.st_size;
+    std::lock_guard<std::mutex> lk(perm_mu_);
+    if (perm_vec_ && perm_path_ == path && perm_mtime_ns_ == mtime && perm_size_ == sz) {
+        *out = perm_vec_;
+        return true;
+    }
+    auto vec = std::make_shared<std::vector<int64_t>>();
+    if (!parse_npy_i64(path, vec.get(), why)) return false;
+    perm_path_ = path;
+    perm_mtime_ns_ = mtime;
+    perm_size_ = sz;
+    perm_vec_ = vec;
+    *out = vec;
+    return true;
 }
 
 }  // namespace exl3

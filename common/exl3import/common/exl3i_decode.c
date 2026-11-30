@@ -25,18 +25,48 @@ int exl3i_codebook_q(uint32_t state, int cb) {
     return 0;
 }
 
+static uint16_t g_mad_lut[65536];
+static int g_pos_tr[256];
+static int g_pos_tc[256];
+static volatile int g_lut_ready = 0;
+static volatile unsigned char g_lut_lock = 0;
+
+static void exl3i_init_luts(void) {
+    if (__atomic_load_n(&g_lut_ready, __ATOMIC_ACQUIRE)) return;
+    while (__atomic_test_and_set(&g_lut_lock, __ATOMIC_ACQUIRE)) {}
+    if (!__atomic_load_n(&g_lut_ready, __ATOMIC_RELAXED)) {
+        const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
+        uint32_t s;
+        int p;
+        for (s = 0; s < 65536u; ++s) {
+            const int q = (int)exl3i_mad_sum(s) - 126;
+            g_mad_lut[s] = exl3_half_from_double((double)((float)q * s4));
+        }
+        for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &g_pos_tr[p], &g_pos_tc[p]);
+        __atomic_store_n(&g_lut_ready, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&g_lut_lock, __ATOMIC_RELEASE);
+}
+
 uint16_t exl3i_codebook_value(uint32_t state, int cb) {
-    /* mad: fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding (exl3hashm's __float2half_rn) */
-    float s4;
+    /* mad: fp16(q 4 K_INV): q 4 K_INV is exact in f32, one rounding (exl3hashm's __float2half_rn).
+     * 16-bit states use the bit-exact uint16_t[65536] LUT; wider states fall back to the formula. */
     if (cb != EXL3I_CB_MAD) return 0;
-    s4 = 4.0f * exl3_half_to_float(0x1EEE);
-    return exl3_half_from_double((double)((float)exl3i_codebook_q(state, cb) * s4));
+    if (state < 65536u) {
+        exl3i_init_luts();
+        return g_mad_lut[state];
+    }
+    {
+        const float s4 = 4.0f * exl3_half_to_float(0x1EEE);
+        return exl3_half_from_double((double)((float)exl3i_codebook_q(state, cb) * s4));
+    }
 }
 
 int exl3i_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256], uint16_t* states) {
     const int ka = m / 16, mask = exl3i_mask(m % 16), nw = m / 2, R = 32 * nw;
     int i, S = 0;
     if (!words || !values || !exl3i_rate_ok(m) || !exl3i_codebook_name(cb)) return -1;
+    if (cb == EXL3I_CB_MAD) exl3i_init_luts();
     for (i = 0; i < 256; ++i) {
         const int d = ka + ((mask >> (i & 15)) & 1);
         int start, wi, o;
@@ -50,27 +80,28 @@ int exl3i_decode_tile(const uint32_t* words, int m, int cb, uint16_t values[256]
         w2 = ((uint64_t)words[wi] << 32) | (uint64_t)words[(wi + 1) % nw];
         st = (uint32_t)((w2 >> (48 - o)) & 0xFFFFu);
         if (states) states[i] = (uint16_t)st;
-        values[i] = exl3i_codebook_value(d ? st : (st ^ salt16(i)), cb);
+        values[i] = cb == EXL3I_CB_MAD ? g_mad_lut[d ? st : (st ^ salt16(i))]
+                                       : exl3i_codebook_value(d ? st : (st ^ salt16(i)), cb);
     }
     return 0;
 }
 
 int exl3i_decode_what_rows(const Exl3iView* v, int64_t row0, int64_t n, float* out) {
     uint16_t val[256];
-    int tr[256], tc[256], p;
+    int p;
     int64_t tn, tk, rw;
     if (!v || !v->record || !out || !exl3i_rate_ok(v->m) || !exl3i_codebook_name(v->cb)) return -1;
     if (v->rows <= 0 || v->cols <= 0 || v->rows % 16 || v->cols % 16 || row0 < 0 || n < 0 || row0 + n > v->rows)
         return -2;
+    exl3i_init_luts();
     rw = v->cols / 16 * (v->m / 2);
-    for (p = 0; p < 256; ++p) exl3_pos_to_tile(p, &tr[p], &tc[p]);
     for (tn = row0 / 16; tn * 16 < row0 + n; ++tn)
         for (tk = 0; tk < v->cols / 16; ++tk) {
             exl3i_decode_tile(v->record + tn * rw + tk * (v->m / 2), v->m, v->cb, val, 0);
             for (p = 0; p < 256; ++p) {   /* position p decodes W_hat[k = 16 tk + r][n = 16 tn + c] */
-                const int64_t i = tn * 16 + tc[p];
+                const int64_t i = tn * 16 + g_pos_tc[p];
                 if (i < row0 || i >= row0 + n) continue;
-                out[(i - row0) * v->cols + tk * 16 + tr[p]] = exl3_half_to_float(val[p]);
+                out[(i - row0) * v->cols + tk * 16 + g_pos_tr[p]] = exl3_half_to_float(val[p]);
             }
         }
     return 0;
