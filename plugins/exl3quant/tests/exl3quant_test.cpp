@@ -923,15 +923,15 @@ void test_exl3i_ling() {
         Opts ol = base(DIRL);
         ol.s("codebook", "mad");
         RadEncoding e_stacked;
-        check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &e_stacked) == RAD_OK,
+        check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 512, 128, ol, &e_stacked) == RAD_OK,
               "exl3i hardening: stacked encoding");
         std::vector<std::vector<char>> pl;
-        check(quant_i(e_stacked, "blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &pl) == RAD_OK,
+        check(quant_i(e_stacked, "blk.2.ffn_gate_up_exps.0.weight", 512, 128, ol, &pl) == RAD_OK,
               "exl3i hardening: stacked quantize");
-        std::vector<float> out(256 * 128, 0.0f);
+        std::vector<float> out(512 * 128, 0.0f);
         RadQuantWeight qw{};
         qw.name = "blk.2.ffn_gate_up_exps.0.weight";
-        qw.rows = 256;
+        qw.rows = 512;
         qw.cols = 128;
         qw.rank = 2;
         check(QI->decode(&e_stacked, &qw, nullptr, 0, 128, out.data()) == RAD_E_INVAL,
@@ -942,7 +942,7 @@ void test_exl3i_ling() {
         const void* good_pl[5] = { pl[0].data(), pl[1].data(), pl[2].data(), pl[3].data(), pl[4].data() };
         check(QI->decode(&e_stacked, &qw, good_pl, INT64_MAX, 1, out.data()) == RAD_E_SHAPE,
               "exl3i hardening: decode rejects signed row0+rows overflow");
-        check(QI->decode(&e_stacked, &qw, good_pl, 0, 256, out.data()) == RAD_OK,
+        check(QI->decode(&e_stacked, &qw, good_pl, 0, 512, out.data()) == RAD_OK,
               "exl3i hardening: stacked decode succeeds");
 
         std::vector<std::thread> threads;
@@ -952,14 +952,14 @@ void test_exl3i_ling() {
                 for (int iter = 0; iter < 8; ++iter) {
                     RadEncoding et;
                     std::vector<std::vector<char>> plt;
-                    std::vector<float> out_t(256 * 128, 0.0f);
-                    if (enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &et) != RAD_OK ||
-                        quant_i(et, "blk.2.ffn_gate_up_exps.0.weight", 256, 128, ol, &plt) != RAD_OK) {
+                    std::vector<float> out_t(512 * 128, 0.0f);
+                    if (enc_i("blk.2.ffn_gate_up_exps.0.weight", 512, 128, ol, &et) != RAD_OK ||
+                        quant_i(et, "blk.2.ffn_gate_up_exps.0.weight", 512, 128, ol, &plt) != RAD_OK) {
                         __atomic_fetch_add(&bad_mt, 1, __ATOMIC_RELAXED);
                         return;
                     }
                     const void* p5[5] = { plt[0].data(), plt[1].data(), plt[2].data(), plt[3].data(), plt[4].data() };
-                    if (QI->decode(&et, &qw, p5, 0, 256, out_t.data()) != RAD_OK || out_t != out) {
+                    if (QI->decode(&et, &qw, p5, 0, 512, out_t.data()) != RAD_OK || out_t != out) {
                         __atomic_fetch_add(&bad_mt, 1, __ATOMIC_RELAXED);
                         return;
                     }

@@ -497,23 +497,27 @@ void test_aq_5planes_and_mtp() {
     RadBuildCtx ctx = make_ctx(0, 1, 512, 3);
     assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
 
-    int kda_5plane = 0, eh_none = 0;
+    int kda_5plane = 0, kda_5plane_res = 0, eh_none = 0;
     for (const auto& op : b.ops) {
         if (op.op != EXL3I_OP_ACTQ) continue;
         std::string pre, form;
-        long long planes = 0, K = 0;
+        long long planes = 0, K = 0, res = 0;
         for (const auto& pr : op.p) {
             if (pr.key == "pre") pre = pr.sval;
             if (pr.key == "form") form = pr.sval;
             if (pr.key == "planes") planes = pr.ival;
             if (pr.key == "K") K = pr.ival;
+            if (pr.key == "res") res = pr.ival;
         }
         if (form == "xb") continue;
-        if (pre == "rmsnorm" && planes == 5) ++kda_5plane;
+        if (pre == "rmsnorm" && planes == 5) {
+            if (res == 0) ++kda_5plane;
+            else          ++kda_5plane_res;
+        }
         if (pre == "none" && planes == 1 && K == 5120) ++eh_none;
     }
-    /* 35 KDA layers pack q, k, v, forget, gate into 5 planes; single-consumer pre=none eh_proj skips AQ. */
-    assert(kda_5plane == 35 && eh_none == 0);
+    /* 35 KDA layers pack q, k, v, forget, gate into 5 planes (base + res=1); single-consumer pre=none eh_proj skips AQ. */
+    assert(kda_5plane == 35 && kda_5plane_res == 35 && eh_none == 0);
 
     /* R16 output.weight must never attach to AQ (aq_planes == 0). */
     for (const auto& op : b.ops) {

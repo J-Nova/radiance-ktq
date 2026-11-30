@@ -1848,18 +1848,22 @@ void test_moe_exl3i_tp2() {
             const RecOp* o = b.op_of(i.op);
             names.push_back(o ? o->op : std::string("?"));
         }
+        auto is_res_fold = [&](size_t idx) {
+            return names[idx] == "add" || names[idx] == "add_rmsnorm" || names[idx] == EXL3I_OP_ACTQ;
+        };
         int n_issue_gu = 0, n_fixed_order = 0;
         for (size_t i = 0; i < names.size(); ++i) {
             if (names[i] == "moe_exl3_gate_up") ++n_issue_gu;
             if (names[i] != "moe_gather") continue;
-            size_t j = i + 1, k = j;
+            size_t j = i + 1;
             for (; j < names.size() && names[j] != "all_reduce"; ++j)
-                assert(names[j] != "add");   /* the collective before the residual add */
-            for (; k < names.size() && names[k] != "add"; ++k) {}
+                assert(!is_res_fold(j));   /* the collective before the residual add/fold */
+            size_t k = j + 1;
+            for (; k < names.size() && !is_res_fold(k); ++k) {}
             if (j < names.size() && k < names.size()) ++n_fixed_order;
         }
         assert(n_issue_gu == NL);
-        assert(n_fixed_order == NL);   /* one gather -> all_reduce -> add chain a layer */
+        assert(n_fixed_order == NL);   /* one gather -> all_reduce -> residual add/fold chain a layer */
         printf("  -> OK (rank %d: the run's experts in the tables at the single-rank shapes, "
                "the router model-wide, the shared arm sliced over complementary spans, "
                "%d collectives)\n", rnk, n_fixed_order);

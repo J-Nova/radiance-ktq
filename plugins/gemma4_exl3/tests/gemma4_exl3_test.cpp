@@ -150,11 +150,12 @@ void test_container_declares_exl3i_ops() {
     assert(count_op(b, "exl3i_dense") == 70);
     assert(count_op(b, "gemm_nt") == 0);
     assert(count_op(b, "exl3_dense") == 0);
-    /* nothing quantises an activation for an exl3 linear: they read bf16. The residual junctions fuse
-     * the norms: the entry, then attention -> feed-forward in 12 layers and feed-forward -> attention in 11,
-     * each writing the bf16 norm row (out_bf16) the next block's linears read. */
+    /* nothing quantises an activation for an exl3 linear: they read bf16. EXL3 layer 0 skips the
+     * entry junction (no prior residual; folds rmsnorm directly), leaving attention -> feed-forward
+     * in 12 layers and feed-forward -> attention in 11 (23 junctions total), each writing the bf16
+     * norm row (out_bf16) the next block's linears read. */
     assert(count_prefix(b, "quant_act") == 0);
-    assert(count_op(b, "rmsnorm_quant_i8g") == 24);
+    assert(count_op(b, "rmsnorm_quant_i8g") == 23);
     assert(count_op(b, "rmsnorm_quant_i8") == 0);
     assert(count_prefix(b, "ar_rmsnorm_quant") == 0);
     assert(count_prefix(b, "gelu_mul_quant") == 0);
@@ -397,10 +398,10 @@ void test_step_issues_the_exl3_ops() {
             add   += o == "add";
             scale += o == "scale";
         }
-        assert(junc == 24);
+        assert(junc == 23);
         assert(add == 1 && scale == 1);   /* the last layer closes on its own: one add, one scalar */
     }
-    printf("  -> OK (prefill and decode steps, 24 junctions)\n");
+    printf("  -> OK (prefill and decode steps, 23 junctions)\n");
 }
 
 void test_mixed_container() {
