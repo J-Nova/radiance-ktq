@@ -2008,8 +2008,8 @@ void test_aq_sites_in_dense_and_moe() {
 
     {   /* output.weight encoded as exl3i must be refused cleanly at declare time. */
         fill_container(0, 12, 40);
-        g_v3.push_back({ "output.weight", 64, EXL3I_CB_MAD, 0, k31.vocab, k31.embd });
         RadModelMeta meta = base_meta();
+        g_v3.push_back({ "output.weight", 64, EXL3I_CB_MAD, 0, meta.n_vocab, k31.embd });
         RadBuilder b;
         RadBuildCtx ctx = build_ctx();
         assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_E_UNSUPPORTED);
