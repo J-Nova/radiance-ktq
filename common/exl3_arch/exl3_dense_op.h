@@ -354,7 +354,7 @@ struct Exl3Aq {
     rad_weight s[EXL3I_AQ_MAX_PLANES] = {};
     int     planes = 0;
     int64_t min_rows = 0;
-    int64_t max_tok = 0, K = 0;   /* declare's, for declare_res */
+    int64_t max_tok = 0, K = 0, x_width = 0;   /* declare's, for declare_res / issue_rows */
     double  eps = 0, wadd = 0;
 
     /* The plane consumer i's weight starts at (its aq_plane). */
@@ -399,7 +399,9 @@ struct Exl3Aq {
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = exl3_aq_min_rows();
-        this->max_tok = max_tok; this->K = K; this->eps = eps; this->wadd = wadd;
+        const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0;
+        this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
+        this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad (a consumer of another
          * codebook at decode reads the producer's bf16 value, which the site would not write) */
         bool all_mad = true;
@@ -471,6 +473,19 @@ struct Exl3Aq {
                         RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
                         brows(out, T), x2 ? brows(x2, T) : RAD_NONE, g ? RAD_W(g) : RAD_NONE,
                         h ? brows(h, T) : RAD_NONE);
+        return this;
+    }
+
+    /* Issues the fused producer over rows [r0, r0 + n) of x into rows [0, n) of aq (for prefill
+     * overlap slices executed sequentially on lane 0; never in the xb decode band). */
+    const Exl3Aq* issue_rows(RadCtx* c, int64_t r0, int64_t n) const {
+        using rad::arch::brows;
+        using rad::arch::brow_slice;
+        if (!op || n < min_rows) return nullptr;
+        RAD_ISSUE_N(c, op, n, brow_slice(x, r0, n, x_width),
+                    RAD_W(s[0]), RAD_W(s[1]), RAD_W(s[2]), RAD_W(s[3]), RAD_W(s[4]), RAD_W(s[5]),
+                    brows(aq, n), x2 ? brow_slice(x2, r0, n, K) : RAD_NONE,
+                    g ? RAD_W(g) : RAD_NONE, h ? brow_slice(h, r0, n, K) : RAD_NONE);
         return this;
     }
 };
