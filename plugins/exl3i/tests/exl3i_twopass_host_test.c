@@ -70,6 +70,8 @@ static Exl3iAqArgs last_aq;
 int exl3i_aq_actq(const Exl3iAqArgs* a, void* s) { (void)s; ++n_aq; last_aq = *a; return RAD_OK; }
 /* FUSE: one launch on the device; here its two passes' records (the dispatch checks count both) */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* s) { int rc = exl3i_a8_wdec8(a, s); return rc == RAD_OK ? exl3i_a8_gemm(a, s) : rc; }
+void exl3i_nt_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
+void exl3i_a8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 
 #ifndef EXL3I_NO_LIBR4D
 void exl3i_test_frag_src(int64_t rt, int64_t ks, int64_t lane, int64_t t, int64_t j, int64_t* row, int64_t* k);

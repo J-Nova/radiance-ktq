@@ -23,6 +23,8 @@
 #include "embed_exl3i.h"
 #include "embed_tq.h"
 #include "exl3i_moe.h"
+#include "exl3i_dev.h"
+#include "exl3i_a8_dev.h"
 #include "rad_abi_layout.h"
 
 #include <string.h>
@@ -316,13 +318,16 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }
 
-/* Concurrent (the engine may start the row's dispatch before the one before it finishes): the dense rows and the
- * two device MoE rows, whose kernels pass the same audit -- the units kernel writes its scratch and zeroes the y
- * rows no run owns (exl3i_moe.hip.h:49-83), the decode and prefill rotations write the scratch's rotated rows
- * (:94-149), and the GEMM's epilogue writes only its y block (exl3r4d_common.hip.h:370-547); no atomics, no
- * __device__ state, nothing kept between launches (moe.c's head: "a prep kernel and the GEMM, no counters").
- * NOT concurrent: the embedding gathers (rows 4-7, the file's head note) and the host reference rows -- their
- * ordering is structural and the references are host code. */
+/* Release per-(device, stream, output) counter slots whose output address falls in [base, base + bytes). */
+void rad_plugin_freed(const void* base, int64_t bytes) {
+    exl3i_nt_freed(base, bytes);
+    exl3i_a8_freed(base, bytes);
+}
+
+/* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
+ * exl3i_actq, and the two device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival counters
+ * are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels keep no
+ * __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
     const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* the embed rows' end: exl3i_moe_gate_up, then _down */
     return i >= 0 && (i < EXL3I_N_DENSE_ROWS || i == moe0 || i == moe0 + 1);

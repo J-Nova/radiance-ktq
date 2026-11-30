@@ -71,6 +71,7 @@ int exl3i_a8_gemm(const Exl3iA8Args* a, void* stream);
  * RAD_E_UNSUPPORTED: not applicable (another codebook, see exl3i_a8_prep.hip) or pinned off by a test -- run the two
  * passes. */
 int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream);
+void exl3i_a8_freed(const void* base, int64_t bytes);
 
 #ifdef __cplusplus
 }  /* extern "C" */

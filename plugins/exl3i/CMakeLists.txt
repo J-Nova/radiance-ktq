@@ -36,6 +36,11 @@ if(EXL3_BUILD_TESTS)
   add_test(NAME exl3i_plan_tab_test COMMAND exl3i_plan_tab_test)
   set_tests_properties(exl3i_plan_tab_test PROPERTIES LABELS "host;unit;fast")
 
+  add_executable(exl3i_slot_test tests/exl3i_slot_test.cpp)
+  target_include_directories(exl3i_slot_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME exl3i_slot_test COMMAND exl3i_slot_test)
+  set_tests_properties(exl3i_slot_test PROPERTIES LABELS "host;unit;fast")
+
   add_executable(exl3i_twopass_host_test
     tests/exl3i_twopass_host_test.c
     tests/exl3i_twopass_ref.c

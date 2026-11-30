@@ -38,6 +38,7 @@ int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* stream);
 #define EXL3I_MAD_ROW_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device side too */
 static inline int64_t exl3i_mad_row_bytes(int64_t K) { return EXL3I_MAD_ROW_BYTES(K); }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* stream);
+void exl3i_nt_freed(const void* base, int64_t bytes);
 
 #ifdef __cplusplus
 }  /* extern "C" */

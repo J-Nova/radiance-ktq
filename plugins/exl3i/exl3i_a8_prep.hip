@@ -306,25 +306,22 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   }
 }
 
+#include "exl3i_slot_table.h"
+
 // The decode band's residual arrival counters (version 5): EXL3I_AQ_XB_MAX_ROWS a (device, stream, xo), zero from module
 // load, reset by each row's last workgroup. Keyed by xo too: the engine may run two launches at once only where their
 // operands do not overlap (rad_kernel_concurrent), so two such launches write two xo.
 #define EXL3I_AQ_RCTR_SLOTS 64
 static __device__ unsigned exl3i_aq_rctr[EXL3I_AQ_RCTR_SLOTS * EXL3I_AQ_XB_MAX_ROWS];
+static Exl3iSlotTable<EXL3I_AQ_RCTR_SLOTS, 2048, 1024> g_aq_rctr_tab;
 static unsigned* exl3i_aq_rctr_for(void* stream, const void* key) {
-  static std::mutex mu;
-  static struct { int dev; void* s; const void* k; unsigned* p; } tab[1024];
-  static int n = 0, used[64];
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
-  std::lock_guard<std::mutex> g(mu);
-  for (int i = 0; i < n; i++)
-    if (tab[i].dev == dev && tab[i].s == stream && tab[i].k == key) return tab[i].p;
-  if (n == 1024 || used[dev] == EXL3I_AQ_RCTR_SLOTS) return nullptr;
-  void* base = nullptr;
-  if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_aq_rctr)) != hipSuccess || !base) return nullptr;
-  tab[n] = {dev, stream, key, (unsigned*)base + (size_t)used[dev]++ * EXL3I_AQ_XB_MAX_ROWS};
-  return tab[n++].p;
+  return g_aq_rctr_tab.lookup_or_alloc(dev, stream, key, EXL3I_AQ_XB_MAX_ROWS, []() -> unsigned* {
+    void* base = nullptr;
+    if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_aq_rctr)) != hipSuccess || !base) return nullptr;
+    return (unsigned*)base;
+  });
 }
 
 extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
@@ -501,25 +498,26 @@ void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
   }
 }
 
-// The fused GEMM's counters: a block of EXL3I_A8D_CTL a (device, stream), zero from module load (KS's scheme,
-// exl3i_nt.hip.h).
-#define EXL3I_A8D_SLOTS 16
+// The fused GEMM's counters: a block of EXL3I_A8D_CTL a (device, stream, output), zero from module load.
+// Keyed by output too: exl3i_gemm_nt_a8 is marked rad_kernel_concurrent() == 1, so two non-overlapping launches
+// on one stream write two outputs and must never share a counter block.
+#define EXL3I_A8D_SLOTS 64
 #define EXL3I_A8D_CTL (3 * 4096)
 static __device__ unsigned exl3i_a8d_ctl[EXL3I_A8D_SLOTS * EXL3I_A8D_CTL];
-static unsigned* exl3i_a8d_ctl_for(void* stream) {
-  static std::mutex mu;
-  static struct { int dev; void* s; unsigned* p; } tab[64];
-  static int n = 0, used[64];
+static Exl3iSlotTable<EXL3I_A8D_SLOTS, 2048, 1024> g_a8d_ctl_tab;
+static unsigned* exl3i_a8d_ctl_for(void* stream, const void* key) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
-  std::lock_guard<std::mutex> g(mu);
-  for (int i = 0; i < n; i++)
-    if (tab[i].dev == dev && tab[i].s == stream) return tab[i].p;
-  if (n == 64 || used[dev] == EXL3I_A8D_SLOTS) return nullptr;
-  void* base = nullptr;
-  if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_a8d_ctl)) != hipSuccess || !base) return nullptr;
-  tab[n] = {dev, stream, (unsigned*)base + (size_t)used[dev]++ * EXL3I_A8D_CTL};
-  return tab[n++].p;
+  return g_a8d_ctl_tab.lookup_or_alloc(dev, stream, key, EXL3I_A8D_CTL, []() -> unsigned* {
+    void* base = nullptr;
+    if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_a8d_ctl)) != hipSuccess || !base) return nullptr;
+    return (unsigned*)base;
+  });
+}
+
+extern "C" void exl3i_a8_freed(const void* base, int64_t bytes) {
+  g_aq_rctr_tab.freed(base, bytes);
+  g_a8d_ctl_tab.freed(base, bytes);
 }
 
 template <class R>
@@ -570,7 +568,7 @@ extern "C" int exl3i_a8_gemmd(const Exl3iA8Args* a, void* stream) {
   // a long K at four activation tiles or fewer: each block decodes two or more long strips before its K loop and too
   // few other blocks hide it (down at M 512: x1.05 fused; from M 768 x0.92)
   if (a->K > 8192 && a->M <= 4 * (int)exl3i_8a8::kPBM) return RAD_E_UNSUPPORTED;
-  unsigned* const ctl = exl3i_a8d_ctl_for(stream);
+  unsigned* const ctl = exl3i_a8d_ctl_for(stream, a->y);
   if (!ctl) return RAD_E_UNSUPPORTED;
   return gemmd_cb<EXL3I_DEV_CB_MAD>(a, ctl, stream);
 }
