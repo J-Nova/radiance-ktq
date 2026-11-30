@@ -916,6 +916,11 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                RAD_NOWEIGHTS),
               {w.x, w.h}, {w.x});
+    const bool have_attn = op_attn || op_attn_row;
+    const bool have_kv = op_qnr_kv || op_kv;
+    if (!op_norm || !op_vn || !op_qn || !op_kn || !op_rq || !op_rk || !have_attn || !have_kv ||
+        !op_post || !op_add || (g.world > 1 && !op_ar))
+        return RAD_E_INVAL;
     return RAD_OK;
 }
 
@@ -1014,7 +1019,9 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                RAD_NOWEIGHTS),
               {w.x, w.h}, {w.x});
-    return (op_norm && op_qn && op_rq && op_attn && op_post && op_add) ? RAD_OK : RAD_E_INVAL;
+    return (op_norm && op_qn && op_rq && op_attn && op_post && op_add && (g.world == 1 || op_ar))
+               ? RAD_OK
+               : RAD_E_INVAL;
 }
 
 /* ---- Prefetch beside the reductions (prefetch_beside, rad_arch.h). The all-reduce in front of
@@ -1256,7 +1263,7 @@ void Gemma4Attn::attend_rows(RadCtx* c, const RadBatch* batch, int64_t r0, int64
     const RadOperand K = row ? bcol_at(w.qkv, r0, qkvd, qd, kvd, n) : brow_slice(w.k, r0, n, kvd);
     const RadOperand V = row && cls.has_v ? bcol_at(w.qkv, r0, qkvd, qd + kvd, kvd, n)
                                           : brow_slice(w.v, r0, n, kvd);
-    RAD_ISSUE_N(c, op_qnr_kv, n, Q, K, V, praw(batch->positions + r0, RAD_I32, n), RAD_W(w_qn),
+    RAD_ISSUE_N(c, op_qnr_kv, n, Q, K, V, praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n), RAD_W(w_qn),
                 RAD_W(w_kn), praw(slot ? slot + r0 : nullptr, RAD_I32, n), kv_cache(kv, layer));
     rad_op a_op = op_attn;
     RadOperand a_q = brow_slice(w.q, r0, n, qd);
@@ -1399,6 +1406,8 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                RAD_NOWEIGHTS),
               {w.x, w.h}, {w.x});
+    if (!op_norm || !op_act || !op_post || !op_add || (g.world > 1 && !op_ar))
+        return RAD_E_INVAL;
     return RAD_OK;
 }
 
@@ -1617,11 +1626,19 @@ int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* ste
     if (known && rad_enc_is(&te, "affine") && rad_enc_find(&te, "table") >= 0 &&
         rad_enc_fwht(&te) == 128) {
         const int ic = rad_enc_find(&te, "codes");
+        const RadEncPlane* sp = rad_enc_plane(&te, "scale");
         bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
         if (bits < 1 || bits > 8) {
             fprintf(stderr, "radiance: gemma4_exl3: %s is table-quantised with %d-bit codes; "
                             "embed_tq takes 1 to 8 bits: refused at load\n", stem, bits);
             return RAD_E_DTYPE;
+        }
+        if (width % 128 != 0 || !sp || sp->dtype != RAD_BF16 || sp->block[0] != 1 || sp->block[1] != 128) {
+            fprintf(stderr, "radiance: gemma4_exl3: %s is table-quantised without a bf16 [1, 128] "
+                            "scale plane or 128-aligned width (%lld): refused at load\n",
+                    stem, (long long)width);
+            bits = 0;
+            return RAD_E_FORMAT;
         }
     } else if (known && rad_enc_is(&te, EXL3I_SCHEME)) {
         int st = 0;
@@ -1966,7 +1983,9 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
                     RAD_NOWEIGHTS),
                   {b_e}, {b_c});
-    if (!op_hsrc || !op_hcopy || !op_embed || !op_ecopy) return RAD_E_INVAL;
+    if (!op_hsrc || !op_hcopy || !op_embed || !op_ecopy ||
+        (g.world > 1 && !tok.quantised() && !op_embed_ar))
+        return RAD_E_INVAL;
 
     /* pre_projection: the joined row to the head's width. Replicated, like the stream it reads
      * and writes. */
@@ -2110,6 +2129,14 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
      * merges the ranks' candidates. Declared at its codes' dtype (bf16 as shipped, or int8 / block
      * fp8 where a recipe makes it so), selecting the matching logits_gemm kernel. It is a round's
      * largest read, and quantising it only affects proposals, which the trunk verifies. */
+    {
+        RadEncoding lm_enc{};
+        if (weight_enc(b, nm.f("mtp.output.weight"), &lm_enc) && rad_enc_is(&lm_enc, EXL3I_SCHEME)) {
+            fprintf(stderr, "radiance: gemma4_exl3: mtp.output.weight is exl3i; logits_gemm does not "
+                            "serve exl3i weights (keep mtp.output.weight in bf16 or int8/fp8)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     w_lm = decl_w(b, nm.f("mtp.output.weight"), weight_codes_dtype(b, nm.f("mtp.output.weight"), RAD_BF16),
                   {g.n_vocab, n}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_layer((int)(base + n_l)));
     op_norm = norm(w_norm, b_x, b_hd);
@@ -2675,7 +2702,9 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         rad_op_reads(b, op_gather, rd, 3);
         rad_op_writes(b, op_gather, wr, 1);
     }
-    if (!op_enorm || !op_scatter || (!op_expert_scale && !(op_escale && op_emul))) return RAD_E_INVAL;
+    if (!op_norm || !op_act || !op_rnorm || !op_router || !op_topk || !op_enorm || !op_scatter ||
+        (!op_expert_scale && !(op_escale && op_emul)))
+        return RAD_E_INVAL;
 
     /* ---- the join. Both arms' partial sums are in ff2, so one all-reduce carries them; each arm is
      * normed apart, since a post-norm of a sum is not the sum of the post-norms. */
@@ -2701,8 +2730,9 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
     const int64_t E = g.n_embd, K = mo.top_k, NL = mo.n_local, NE = mo.n_expert;
     for (int64_t r0 = 0; r0 < T; r0 += mo.rows) {
         const int64_t n = (T - r0 < mo.rows) ? (T - r0) : mo.rows;
-        int32_t* const counts = rad_route_counts(c, layer, NL);
-        const RadOperand ecnt = counts ? praw(counts, RAD_I32, NL) : brows(w.ecnt, NL);
+        /* Bind the persistent ecnt buffer, never rad_route_counts raw memory: a raw-pointer
+         * operand does not survive step-tape replay on decode, leaving route counts zeroed. */
+        const RadOperand ecnt = brows(w.ecnt, NL);
         RAD_ISSUE_N(c, op_rnorm, n, brow_slice(w.x, r0, n, E), RAD_W(w_rscale), brow_slice(w.rn, r0, n, E));
         /* The router, its top-k and the sort in one, two or three launches (see declare). */
         const bool rfused = op_router_fused && n <= router_fused_rows;
@@ -2747,7 +2777,7 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
             RadRouting rt{};
             rt.expert_ids    = ids;
             rt.expert_w      = nullptr;   /* bf16 weights; the field is const float* */
-            rt.expert_count  = counts ? counts : (const int32_t*)rad_buf_ptr(c, w.ecnt);
+            rt.expert_count  = (const int32_t*)rad_buf_ptr(c, w.ecnt);
             rt.sorted_tok    = (const int32_t*)rad_buf_ptr(c, w.sorted);
             rt.expert_offset = (const int32_t*)rad_buf_ptr(c, w.eoff);
             rt.top_k         = K;
@@ -3419,8 +3449,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * block fp8 where a recipe (`--quant output.weight=...`) makes it so, selecting the matching
      * logits_gemm kernel. It is the trunk's largest single read at decode (n_vocab x n_embd per
      * rank). */
+    {
+        RadEncoding lm_enc{};
+        if (weight_enc(b, nm.f("output.weight"), &lm_enc) && rad_enc_is(&lm_enc, EXL3I_SCHEME)) {
+            fprintf(stderr, "radiance: gemma4_exl3: output.weight is exl3i; logits_gemm does not "
+                            "serve exl3i weights (keep output.weight in bf16 or int8/fp8)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     m.w_lm  = decl_w(b, nm.f("output.weight"), weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                      {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    if (!m.w_out || !m.w_lm) return RAD_E_INVAL;
 
     /* The embedding is scaled by sqrt(n_embd) at the lookup, not in the table (as in llama.cpp's
      * build_inp_embd and HF's ScaledWordEmbedding), so the plain table stays tied to the head.
@@ -3461,13 +3500,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
     }
     if (!m.op_embed) return RAD_E_INVAL;
-    if (g.world > 1)
+    if (g.world > 1) {
         m.op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
                                RAD_PARAMS(RAD_INT("world_size", g.world),
                                           RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
                                           RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
                                RAD_NOWEIGHTS),
                           {m.b_x}, {m.b_x});
+        if (!m.op_embed_ar) return RAD_E_INVAL;
+    }
     /* Media rows (an image's or an audio clip's) overwrite their placeholders' embeddings after
      * the lookup and before its all-reduce (RadBatch::mm_embd: rank 0 holds the rows, every other
      * rank zeros). The reference scales token embeddings by sqrt(n_embd) and scatters the media
@@ -3475,12 +3516,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (((Gemma4Vision::present(meta) || Gemma4UnifiedVision::present(meta)) &&
          ctx->max_enc_patches > 0) ||
         ((Gemma4Audio::present(meta) || Gemma4UnifiedAudio::present(meta)) &&
-         ctx->max_audio_frames > 0))
+         ctx->max_audio_frames > 0)) {
         m.op_mm = rw(b, RAD_OP(b, "scatter_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                           RAD_STR("dtype", "bf16")),
                                RAD_NOWEIGHTS),
                      {m.b_x}, {m.b_x});
+        if (!m.op_mm) return RAD_E_INVAL;
+    }
 
     /* ---- per-layer embeddings (transformers' get_per_layer_inputs / project_per_layer_inputs):
      *   tok = embed_tokens_per_layer[id] * sqrt(n_ple)                      (bf16, sqrt(256) = 16)
@@ -3651,6 +3694,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_STR("dtype", g.dtype)),
                             RAD_WEIGHTS(lay.w_scalar)),
                            {mw.x}, {mw.x});
+        if (!lay.w_scalar || !lay.op_scale) return RAD_E_INVAL;
 
         /* The per-layer embedding branch (transformers' Gemma4TextDecoderLayer, after the
          * feed-forward's residual add): gate n_embd -> n_ple, gelu_tanh times this layer's slice of
@@ -3695,12 +3739,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * trunk, `dflash_src` would look born at its end and free to share with what every layer
          * writes: the drafts would fail while the reply stays fluent. */
         for (int t = 0; t < m.n_taps; ++t)
-            if (m.tap_layer[t] == (int)l && !lay.op_tap)
+            if (m.tap_layer[t] == (int)l && !lay.op_tap) {
                 lay.op_tap = rw(b, RAD_OP(b, "cast",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                                RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
                                     RAD_NOWEIGHTS),
                                 {m.b_x}, {m.b_dfsrc});
+                if (!lay.op_tap) return RAD_E_INVAL;
+            }
     }
 
     /* ---- the junctions, declared once every layer exists (j_ma reads the next layer's gain).
@@ -3889,6 +3935,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
                       RAD_NOWEIGHTS),
                      {m.b_logits}, {m.b_logits});
+    if (!m.op_final || !m.op_gather || !m.op_logits || !m.op_cap) return RAD_E_INVAL;
 
     /* ---- the assistant head, when the container carries one (`rad-convert --draft-model`) and
      * the deployment speculates; otherwise its ~0.5 GB of weights stay off the card. */
@@ -3988,10 +4035,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (long long)first_shared, (long long)g.n_layer);
     }
     {
-        int64_t n_fused = 0, n_row = 0, n_dec = 0, dec_hi = 0;
+        int64_t n_fused = 0, n_row = 0, n_dec = 0, dec_hi = 0, n_exl3_q = 0;
         for (const Layer& lay : m.layers) {
-            n_fused += lay.attn.fused ? 1 : 0;
-            n_row   += lay.attn.op_attn_row ? 1 : 0;
+            n_fused  += lay.attn.fused ? 1 : 0;
+            n_row    += lay.attn.op_attn_row ? 1 : 0;
+            n_exl3_q += lay.attn.ln_q.exl3 ? 1 : 0;
             if (lay.attn.op_attn_dec) { ++n_dec; dec_hi = lay.attn.dec_hi; }
         }
         if (n_fused)
@@ -4000,6 +4048,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "sequence on %lld, and copies it out above that or one row",
                      (long long)n_fused, (long long)m.layers.size(), (long long)n_row,
                      (long long)dec_hi, (long long)n_dec);
+        else if (n_exl3_q)
+            rad_note(b, "q, k and v as separate linears (%lld of %lld EXL3-V3 layers share input "
+                        "quantisation through exl3i_actq where active)",
+                     (long long)n_exl3_q, (long long)m.layers.size());
         else
             rad_note(b, "q, k and v as three linears (a container converted before attn_qkv, or "
                         "bf16 weights): convert with a recipe naming blk.*.attn_qkv.weight for one");
@@ -4121,7 +4173,8 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             /* the trim is `tail`'s extent, slice B's rows: a launch reads its ranged parameter
              * as the band's upper bound, not as bn */
             RAD_ISSUE_N(c, m.trim[i].op, bn, praw(kvb ? kvb->seqused : nullptr, RAD_I32, 1),
-                        praw(batch->positions + b0, RAD_I32, bn), brows(m.trim[i].used, 1));
+                        praw(batch->positions ? batch->positions + b0 : nullptr, RAD_I32, bn),
+                        brows(m.trim[i].used, 1));
         }
         for (size_t li = 0; li < L; ++li) {
             const Layer& y = m.layers[li];
@@ -4353,7 +4406,8 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
-    if (has_assistant(meta)) {
+    const bool is_moe = meta->n_expert > 0 || meta_text_geti(meta, "num_experts", 0) > 0;
+    if (has_assistant(meta) && !is_moe) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;
     }

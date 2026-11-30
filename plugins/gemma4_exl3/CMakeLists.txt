@@ -20,7 +20,6 @@ if(EXL3_BUILD_TESTS)
   if(TARGET exl3_embed_host)
     add_executable(gemma4_exl3_embed_test
       tests/gemma4_exl3_embed_test.cpp
-      $<TARGET_OBJECTS:exl3_embed_host>
       $<TARGET_OBJECTS:exl3_import_c>
     )
     target_include_directories(gemma4_exl3_embed_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
