@@ -894,6 +894,7 @@ void test_exl3i_ling() {
     check(enc_i("blk.1.ffn_down_exps.1.weight", 128, 256, o, &e) == RAD_E_NOTFOUND, "exl3i ling: missing tensor E_NOTFOUND");
     /* Test strict_stamp=1 on an unstamped level and 65536-state mad LUT bit-identity. */
     {
+        std::remove((DIRI + "/stamp.json").c_str());
         Opts os = base(DIRI);
         os.s("codebook", "mad").s("strict_stamp", "1");
         RadEncoding es;

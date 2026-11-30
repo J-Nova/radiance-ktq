@@ -293,7 +293,19 @@ int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size
 
 int64_t row_block(const RadParam*, int, const RadQuantWeight*) { return 0; }
 
-/* One tensor, checked for dtype and shape, read into dst. */
+/* Byte width of safetensors dtypes consumed by fetch(). */
+uint64_t dtype_elem_bytes(const char* dtype) {
+    if (!std::strcmp(dtype, "F16") || !std::strcmp(dtype, "BF16") || !std::strcmp(dtype, "I16") ||
+        !std::strcmp(dtype, "U16"))
+        return 2;
+    if (!std::strcmp(dtype, "F32") || !std::strcmp(dtype, "I32") || !std::strcmp(dtype, "U32"))
+        return 4;
+    if (!std::strcmp(dtype, "I8") || !std::strcmp(dtype, "U8"))
+        return 1;
+    return 0;
+}
+
+/* One tensor, checked for dtype, shape, and exact byte length, read into dst. */
 int fetch(exl3::Source* s, const std::string& name, const char* dtype,
           const std::vector<int64_t>& shape, void* dst, std::string* why) {
     exl3::Tensor t;
@@ -307,6 +319,20 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype,
         *why = name + " is " + t.dtype + " [" + got + "]; the weight needs " + dtype + " [" +
                want + "]";
         return RAD_E_SHAPE;
+    }
+    uint64_t need = dtype_elem_bytes(dtype);
+    if (need == 0) { *why = name + ": unsupported dtype " + std::string(dtype); return RAD_E_DTYPE; }
+    for (int64_t d : shape) {
+        if (d < 0 || (d > 0 && need > UINT64_MAX / (uint64_t)d)) {
+            *why = name + ": shape overflows byte length";
+            return RAD_E_SHAPE;
+        }
+        need *= (uint64_t)d;
+    }
+    if (t.bytes() != need) {
+        *why = name + ": safetensors byte length " + std::to_string(t.bytes()) +
+               " does not match shape (" + std::to_string(need) + " bytes)";
+        return RAD_E_FORMAT;
     }
     return s->read(t, dst, why) ? RAD_OK : RAD_E_IO;
 }
@@ -703,9 +729,15 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         if (gs != RAD_OK) { say(w->name, why); return gs; }
         /* exllamav3's [k/16][n/16][m] int16 = tile (tk, tn) at (tk nt + tn) m / 2 words ->
          * table row tn, k order */
-        std::vector<uint32_t> tr((size_t)(t.bytes() / 4));
-        if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
         const int64_t kt = k / 16, nt = n / 16;
+        const uint64_t need_bytes = (uint64_t)kt * (uint64_t)nt * (uint64_t)tw * 4ull;
+        if (t.bytes() != need_bytes) {
+            say(w->name, base + ".trellis: safetensors byte length " + std::to_string(t.bytes()) +
+                             " does not match expected " + std::to_string(need_bytes) + " bytes");
+            return RAD_E_FORMAT;
+        }
+        std::vector<uint32_t> tr((size_t)(need_bytes / 4));
+        if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
         for (int64_t tn = 0; tn < nt; ++tn)
             for (int64_t tk = 0; tk < kt; ++tk)
                 std::memcpy(rec + (i * nt + tn) * rw + tk * tw, tr.data() + (tk * nt + tn) * tw,
@@ -746,6 +778,7 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
      * overlapping 16-row stripe [stripe * e8 + b * 16, +16) into out. */
     if (row0 < 0 || rows < 0 || row0 + rows > r) return RAD_E_SHAPE;
     if (rows == 0) return RAD_OK;
+    if (!out) return RAD_E_INVAL;
     const int64_t e8 = r / 8;
     const int64_t n_blk = r / 128;
     const int64_t row_end = row0 + rows;

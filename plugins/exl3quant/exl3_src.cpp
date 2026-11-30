@@ -440,17 +440,23 @@ std::shared_ptr<Source::OpenFile> Source::acquire_fd(const std::string& file, st
     auto of = std::make_shared<OpenFile>();
     of->path = file;
     of->fd = fd;
-    std::lock_guard<std::mutex> lk(fd_mu_);
-    for (auto it = fd_lru_.begin(); it != fd_lru_.end(); ++it) {
-        if ((*it)->path == file) {
-            auto found = *it;
-            fd_lru_.erase(it);
-            fd_lru_.push_front(found);
-            return found;   /* of closes its duplicate fd on scope exit */
+    std::vector<std::shared_ptr<OpenFile>> evicted;
+    {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        for (auto it = fd_lru_.begin(); it != fd_lru_.end(); ++it) {
+            if ((*it)->path == file) {
+                auto found = *it;
+                fd_lru_.erase(it);
+                fd_lru_.push_front(found);
+                return found;   /* of closes its duplicate fd on scope exit */
+            }
+        }
+        fd_lru_.push_front(of);
+        while (fd_lru_.size() > kMaxOpenFds) {
+            evicted.push_back(std::move(fd_lru_.back()));
+            fd_lru_.pop_back();
         }
     }
-    fd_lru_.push_front(of);
-    while (fd_lru_.size() > kMaxOpenFds) fd_lru_.pop_back();
     return of;
 }
 
@@ -458,14 +464,17 @@ bool Source::read(const Tensor& t, void* dst, std::string* why) const {
     auto of = acquire_fd(t.file, why);
     if (!of) return false;
     uint64_t done = 0;
+    int read_err = 0;
     while (done < t.bytes()) {
         const ssize_t r =
             ::pread(of->fd, (char*)dst + done, (size_t)(t.bytes() - done), (off_t)(t.begin + done));
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
+        if (r < 0) { read_err = errno; break; }
+        if (r == 0) break;
         done += (uint64_t)r;
     }
-    if (done != t.bytes() && why) *why = t.file + ": short read";
+    if (done != t.bytes() && why)
+        *why = t.file + ": " + (read_err ? std::string(std::strerror(read_err)) : std::string("short read"));
     return done == t.bytes();
 }
 
