@@ -264,10 +264,12 @@ void test_overlap_slices_write_the_bf16_row() {
     ctx.max_tok = 4096;   /* past two slices of the overlap */
     assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
     const int64_t T = 2048;
+    std::vector<int32_t> pos((size_t)T);
+    for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
     const int32_t out[1] = { (int32_t)(T - 1) };
     RadBatch batch{};
     batch.phase = RAD_PHASE_PREFILL; batch.n_tok = T; batch.n_seq = 1; batch.max_q_len = T;
-    batch.max_ctx_len = T; batch.n_out = 1; batch.out_ids = out;
+    batch.max_ctx_len = T; batch.positions = pos.data(); batch.n_out = 1; batch.out_ids = out;
     RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &batch;
     gemma4_exl3::step(&c, &batch);
     int slices = 0, without = 0;
@@ -1859,17 +1861,22 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
 
-        /* 12 layers x 3 sites (aq_qkv, aq_gu, aq_down), each with int8 + xb op = 72 exl3i_actq */
-        assert(count_op(b, EXL3I_OP_ACTQ) == 72);
-        int gelu_sites = 0, p3 = 0, p2 = 0;
+        /* 12 layers x 2 sites (aq_qkv + gelu_mul aq_down; single-consumer pre=none aq_gu is off),
+         * each with int8 + xb op = 48 exl3i_actq. Layer 0 skips m.j0 and folds rmsnorm into aq_qkv. */
+        assert(count_op(b, EXL3I_OP_ACTQ) == 48);
+        assert(gemma4_exl3::g_model[0].j0.op == 0);
+        int gelu_sites = 0, norm_sites = 0, p3 = 0, p2 = 0;
         for (const auto& op : b.ops) {
             if (op.op != EXL3I_OP_ACTQ || param_s(op, "form") == "xb") continue;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
-            else if (param_i(op, "planes") == 3) ++p3;
-            else if (param_i(op, "planes") == 2) ++p2;
+            else {
+                if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
+                if (param_i(op, "planes") == 3) ++p3;
+                else if (param_i(op, "planes") == 2) ++p2;
+            }
         }
-        /* 10 sliding aq_qkv (3 planes), 2 global aq_qkv + 12 aq_gu (2 planes), 12 gelu_mul aq_down */
-        assert(p3 == 10 && p2 == 14 && gelu_sites == 12);
+        /* 10 sliding aq_qkv (3 planes, layer 0 pre=rmsnorm), 2 global aq_qkv (2 planes), 12 gelu_mul */
+        assert(norm_sites == 1 && p3 == 10 && p2 == 2 && gelu_sites == 12);
 
         /* Decode T=1 (xb) and prefill T=512 (EXL3I_AQ_MIN_ROWS): every site issues exl3i_actq;
          * mid-band T=64 falls back to standalone gelu_mul with zero AQ dispatches. */
@@ -1885,21 +1892,52 @@ void test_aq_sites_in_dense_and_moe() {
                 n_gelu += o == "gelu_mul";
             }
             if (T == 64) assert(n_aq == 0 && n_gelu == 12);
-            else         assert(n_aq == 36 && n_gelu == 0);
+            else         assert(n_aq == 24 && n_gelu == 0);
         }
 
-        /* TP2 prefill overlap (T=2048): row slices fall back cleanly without AQ */
+        /* TP2 prefill overlap (T=2048): row slices issue EXL3 AQ per slice and declare prefetch on w_codes */
         RadBuilder btp;
         RadBuildCtx ctp = build_ctx(0, 2);
         ctp.max_tok = 4096;
         assert(gemma4_exl3::declare(&btp, &meta, &ctp) == RAD_OK);
+        assert(count_op(btp, "prefetch") == 36);
+        int pf_exl3 = 0;
+        for (const auto& op : btp.ops) {
+            if (op.op != "prefetch") continue;
+            if (btp.weights[op.w[0] - 1].name.find(".record") != std::string::npos) ++pf_exl3;
+        }
+        assert(pf_exl3 == 35);   /* 12 gate_up + 11 next q + 12 down (last layer prefetches output.weight) */
+        std::vector<int32_t> ov_pos(2048);
+        for (int i = 0; i < 2048; ++i) ov_pos[(size_t)i] = i;
         const int32_t out[1] = { 2047 };
         RadBatch ov{};
         ov.phase = RAD_PHASE_PREFILL; ov.n_tok = 2048; ov.n_seq = 1; ov.max_q_len = 2048;
-        ov.max_ctx_len = 2048; ov.n_out = 1; ov.out_ids = out;
+        ov.max_ctx_len = 2048; ov.positions = ov_pos.data(); ov.n_out = 1; ov.out_ids = out;
         RadCtx c; c.b = &btp; c.rank = 0; c.world = 2; c.batch = &ov;
         gemma4_exl3::step(&c, &ov);
         assert(c.step_fail.empty() && report_lint(lint_step(btp, { &c })) == 0);
+        int ov_aq = 0, ov_dense_aq = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = btp.op_of(is.op);
+            if (!o) continue;
+            if (o->op == EXL3I_OP_ACTQ) ++ov_aq;
+            if (o->op == "exl3i_dense" && is.opd.size() == 7) ++ov_dense_aq;
+        }
+        assert(ov_aq == 48 && ov_dense_aq == 92);   /* 2 slices x (24 actq, 10*3 + 2*2 + 12 = 46 AQ consumers) */
+
+        /* Mixed act modes in layer 0 (q=a8g128, k/v=f16) keep aq_qkv off cleanly on that layer. */
+        {
+            std::vector<const char*> mk(std::begin(k_keys), std::end(k_keys));
+            std::vector<const char*> mv(std::begin(k_vals), std::end(k_vals));
+            mk.push_back("exl3.act.blk.0.attn_q.weight");
+            mv.push_back("a8g128");
+            RadModelMeta mmeta = make_meta(mk, mv);
+            RadBuilder bm;
+            RadBuildCtx cm = build_ctx();
+            cm.max_tok = 512;
+            assert(gemma4_exl3::declare(&bm, &mmeta, &cm) == RAD_OK);
+            assert(count_op(bm, EXL3I_OP_ACTQ) == 0);
+        }
     }
 
     {   /* Routed 26B-A4B geometry: G4Junction is off, so aq_qkv and aq_gu fold rmsnorm directly */
@@ -1927,20 +1965,54 @@ void test_aq_sites_in_dense_and_moe() {
         }
         assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
 
+        int32_t fake_counts[kMoeExperts] = {};
         for (int T : { 1, 64, 512 }) {
             RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+            c.route_counts_ptr = fake_counts;
             gemma4_exl3::step(&c, &batch);
             assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
-            int n_aq = 0, n_gelu = 0;
-            for (const std::string& o : issued_ops(b, c)) {
-                n_aq += o == EXL3I_OP_ACTQ;
-                n_gelu += o == "gelu_mul";
+            int n_aq = 0, n_gelu = 0, n_ecnt_buf = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_aq += o->op == EXL3I_OP_ACTQ;
+                n_gelu += o->op == "gelu_mul";
+                if (o->op == "router_gemm_topk_scatter") {
+                    assert(is.opd.size() > 8 && is.opd[8].kind == RAD_OPK_BUF);
+                    ++n_ecnt_buf;
+                } else if (o->op == "router_topk_scatter") {
+                    assert(is.opd.size() > 5 && is.opd[5].kind == RAD_OPK_BUF);
+                    ++n_ecnt_buf;
+                } else if (o->op == "moe_scatter") {
+                    assert(is.opd.size() > 3 && is.opd[3].kind == RAD_OPK_BUF);
+                    ++n_ecnt_buf;
+                }
             }
+            assert(n_ecnt_buf == kMoeLayers);
             if (T == 64) assert(n_aq == 0 && n_gelu == kMoeLayers);
             else         assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
         }
+
+        /* probe() must not advertise assistant draft_depth on routed MoE checkpoints. */
+        mm.keys.push_back("draft.architectures");
+        mm.vals.push_back("Gemma4AssistantForCausalLM");
+        mm.m.n_kv = (int)mm.keys.size();
+        mm.m.kv_key = mm.keys.data();
+        mm.m.kv_val = mm.vals.data();
+        RadArchProbe mp{};
+        assert(gemma4_exl3::probe(&mm.m, &mp) == RAD_OK);
+        assert(mp.draft_depth == 0);
+    }
+
+    {   /* output.weight encoded as exl3i must be refused cleanly at declare time. */
+        fill_container(0, 12, 40);
+        g_v3.push_back({ "output.weight", 64, EXL3I_CB_MAD, 0, k31.vocab, k31.embd });
+        RadModelMeta meta = base_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_E_UNSUPPORTED);
     }
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
 }

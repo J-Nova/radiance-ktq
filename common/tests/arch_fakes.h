@@ -197,6 +197,7 @@ struct RadCtx {
     bool                  stage_on = false;
     int                   stage_last = -1;
     std::vector<StageRec> stages;
+    int32_t*              route_counts_ptr = nullptr;   /* optional non-null fake for rad_route_counts */
     std::vector<SnapRec>  snaps;     /* rad_ckpt_snap calls */
     /* kv_stage_next: after which issue index the next layer's copy was handed over. */
     std::vector<StageRec> stages_next;
@@ -660,10 +661,10 @@ extern "C" int rad_route_table(RadBuilder* b, rad_buf table) {
     b->route_table = table;
     return RAD_OK;
 }
-/* No card-side histogram here, so a router writes and reports its own buffer. */
+/* Optional card-side histogram fake; defaults to nullptr unless a test sets route_counts_ptr. */
 extern "C" int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert) {
-    (void)c; (void)layer; (void)n_expert;
-    return nullptr;
+    (void)layer; (void)n_expert;
+    return c ? c->route_counts_ptr : nullptr;
 }
 /* No prefetch here: the three calls are no-ops, as in a core without one. */
 extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_buf h, int64_t r0,
