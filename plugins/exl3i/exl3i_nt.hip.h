@@ -738,7 +738,9 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
       (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    if (exl3i_nt_prep_go(&p, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
+    unsigned nb = (unsigned)((tasks + 7) / 8);
+    if (nb >= 253u && nb <= 255u) nb = 256u;
+    if (exl3i_nt_prep_go(&p, nb, stream) != RAD_OK)
       return RAD_E_DEVICE;
     const void* df = wdec_fn<R>();
     int nc = (int)(T2_CHUNK_BYTES / ((long long)K * 2)) / T2_BN * T2_BN;
@@ -766,7 +768,9 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    if (exl3i_nt_prep_go(&p, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
+    unsigned nb = (unsigned)((tasks + 7) / 8);
+    if (nb >= 253u && nb <= 255u) nb = 256u;
+    if (exl3i_nt_prep_go(&p, nb, stream) != RAD_OK)
       return RAD_E_DEVICE;
   }
   dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg), ks ? (unsigned)qa->ksn : 1u);

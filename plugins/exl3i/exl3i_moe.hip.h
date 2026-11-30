@@ -60,7 +60,6 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
     for (int c = 0; c < p.y_cols; c += 128) *(v2u*)(yr + c + 4 * l) = (v2u)(0u);
     return;
   }
-  __shared__ int s_sum[256];
   const int C = (ne + 255) / 256;
   int sum = 0;
   for (int i = 0; i < C; i++) {
@@ -70,10 +69,21 @@ __global__ void __launch_bounds__(256) exl3i_moe_units_kernel(Exl3iMoe q) {
       if (len > 0) sum += (len + rw - 1) / rw;
     }
   }
-  s_sum[tid] = sum;
+  const int lane = tid % WAVE32;
+  const int wave = tid / WAVE32;
+  int inc = sum;
+#pragma unroll
+  for (int off = 1; off < WAVE32; off <<= 1) {
+    const int prev = __shfl_up(inc, off, WAVE32);
+    if (lane >= off) inc += prev;
+  }
+  __shared__ int s_wave[8];
+  if (lane == WAVE32 - 1) s_wave[wave] = inc;
   __syncthreads();
-  int base = 0;
-  for (int t = 0; t < 256; t++) base += t < tid ? s_sum[t] : 0;
+  int wbase = 0;
+#pragma unroll
+  for (int w = 0; w < 8; w++) wbase += w < wave ? s_wave[w] : 0;
+  int base = wbase + inc - sum;
   if (tid == 255) q.units[0] = min(base + sum, q.max_units);
   for (int i = 0; i < C; i++) {
     const int e = tid * C + i;

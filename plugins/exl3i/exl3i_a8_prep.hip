@@ -208,6 +208,7 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int row = (int)blockIdx.x;
+  if (row >= a.M) return;   /* padded grid avoids the gfx1201 wave cliff at 253..255 workgroups */
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float ss = 0.0f;
@@ -363,7 +364,10 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
     case EXL3I_AQ_PRE_SIGMOID_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL>; break;
     case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
       fn = (const void*)exl3i_aq_rmsnorm_kernel;
-      grid = dim3((unsigned)a->M, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
+      {
+        const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
+        grid = dim3(gx, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
+      }
       if (a->res && grid.y > 1) {   // no counters (or the test pin EXL3I_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (exl3i_pins[EXL3I_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = exl3i_aq_rctr_for(stream, a->xo))) grid.y = 1;
       }
