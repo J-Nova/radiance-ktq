@@ -8,7 +8,7 @@
  *
  * The head's feed-forward is the trunk's own kind, so there are two heads, one a build:
  * MtpBlockEXL3 (qwen35moe_exl3) runs the routed leg -- the per-layer norm + MoeQEXL3 (the block's
- * own copy, rad_block_moe_q_exl3.h), add_out true, the head's own experts under the #28 split --
+ * own copy, rad_block_moe_q_exl3.h), add_out true, the head's own experts under the expert-parallel split --
  * and MtpDenseEXL3 (qwen35_exl3) runs MlpEXL3 at
  * the trunk's width over the trunk's gate_up / ffn buffers, dead by draft time. One template, not
  * a macro: the test mirror includes both builds into one translation unit, where this header is
@@ -74,7 +74,7 @@ struct MtpHeadEXL3 {
         const char* pre_norm_embedding = nullptr;   /* mtp.pre_fc_norm_embedding.weight */
         const char* ffn_norm            = nullptr;   /* mtp.layers.0.post_attention_layernorm.weight */
         AttnGatedEXL3::Src attn{};
-        typename Leg::Src  mlp{};     /* routed: cfg = the head's split over its own experts (the #28 rule); dense: the
+        typename Leg::Src  mlp{};     /* routed: cfg = the head's expert-parallel split over its own experts; dense: the
                                        * head's gate / up / down (its norm is ffn_norm above) */
     };
 

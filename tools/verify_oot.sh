@@ -49,7 +49,7 @@ if [ -x "$PREFIX/bin/rad-schemas" ]; then
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
-for p in QUANT QWEN35 GEMMA4 BAILING; do
+for p in KERNELS QUANT QWEN35 GEMMA4 BAILING; do
   PB="$WORK/only-$p"
   rm -rf "$PB"
   cmake -S "$SRC" -B "$PB" -G Ninja \

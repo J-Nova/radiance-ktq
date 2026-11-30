@@ -71,7 +71,7 @@ the weight's, a `rate=` that disagrees with the trellis, a stacked weight whose 
 ## build
 
 ```
-cmake -S plugin/exl3quant -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-install
+cmake -S . -B build-exl3quant -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-install -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build -j4 && ctest --test-dir build --output-on-failure
 ```
 

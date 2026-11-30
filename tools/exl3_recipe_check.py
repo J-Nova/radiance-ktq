@@ -326,7 +326,7 @@ def ckpt_globs(pattern, ling=False, mtp_layer=None):
 
 
 def parse_args(argv):
-    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugin", "exl3quant",
+    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "exl3quant",
                           "recipes", "ornith-15-35b-a3b-exl3-k4.recipe")
     arch = "auto"
     pos = []

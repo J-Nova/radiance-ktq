@@ -20,6 +20,7 @@ exl3_require_abi46()
 rad_plugin_defaults()
 
 option(EXL3_BUILD_TESTS   "Build host and device unit tests" ON)
+option(EXL3_BUILD_HIP     "Build HIP device kernels when ROCm gfx12 is available" ON)
 option(EXL3_BUILD_KERNELS "Build exl3i gfx12 kernel plugin" ON)
 option(EXL3_BUILD_QUANT   "Build exl3quant quantiser importer plugin" ON)
 option(EXL3_BUILD_QWEN35  "Build qwen35_exl3 and qwen35moe_exl3 plugins" ON)
@@ -32,7 +33,7 @@ endif()
 
 # Enable HIP at root scope when the installed Radiance SDK has HIP and gfx12 targets.
 set(EXL3_OOT_HIP OFF)
-if(EXL3_BUILD_KERNELS AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
+if(EXL3_BUILD_KERNELS AND EXL3_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
   rad_plugin_gpu_targets(EXL3_OOT_GFX12_TARGETS "^gfx12")
   if(EXL3_OOT_GFX12_TARGETS)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)

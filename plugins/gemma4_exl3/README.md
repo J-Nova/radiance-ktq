@@ -5,10 +5,10 @@ One codebook for the exl3i weights: **mad**.
 The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
 linears are EXL3-V3 trellis weights (plugin `exl3i`). Radiance at plugin ABI 46. It declares
 the model's graph and does not run kernels itself: a container's EXL3-V3 trunk linear is the
-`exl3i_dense` op through `plugin/qwen35_exl3/exl3_dense_op.h`, and everything else is
+`exl3i_dense` op through `common/exl3_arch/exl3_dense_op.h`, and everything else is
 `gemma4_bf16`'s path. It registers as `(gemma4, exl3)`; a checkpoint with experts
 (Gemma 4 26B-A4B) takes the routed branch (below). `rad-convert` packs a Gemma 4 checkpoint into the
-container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`self_attn.q_proj`,
+container the way `plugins/exl3quant/README.md`'s Gemma 4 rows map its names (`self_attn.q_proj`,
 `self_attn.o_proj`).
 
 ## What it serves
@@ -65,7 +65,7 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
   two global KV heads, so it serves at TP 1 and 2.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
-  above; a step's decode rows chain as there, the EXL3 linears keeping the barrier (plugin/exl3i has
+  above; a step's decode rows chain as there, the EXL3 linears keeping the barrier (plugins/exl3i has
   no chained forms). A DFlash drafter's taps read the rows the junctions leave whole.
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
@@ -79,7 +79,7 @@ the G4Linear branch, the junction path, the token table (`G4TokTable`, `G4EmbedS
 registration --
 
 ```
-diff -u arch/gemma4_bf16/gemma4_bf16.cpp plugin/gemma4_exl3/gemma4_exl3.cpp
+diff -u arch/gemma4_bf16/gemma4_bf16.cpp plugins/gemma4_exl3/gemma4_exl3.cpp
 ```
 
 is the porting surface: a fix that lands in the stock file is ported here (the diff then shows it
@@ -89,7 +89,7 @@ file.
 ## Build and test
 
 ```
-cmake -S plugin/gemma4_exl3 -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46>
+cmake -S . -B build-gemma4-exl3 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build-gemma4-exl3 -j
 ctest --test-dir build-gemma4-exl3 --output-on-failure
 ```
@@ -118,7 +118,7 @@ refused.
 
 The second test (`tests/gemma4_exl3_embed_test.cpp`) runs the token-table path in numbers: a tq
 table (4 and 5 bits) and an exl3i one (natural and R16 rows) are gathered by their host rows
-(`plugin/exl3i`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
+(`plugins/exl3i`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
 the same `mult` over the table the gather decodes, in every bit, for one token and a short batch
 with a padding id; the same at E4B's per-layer width (10752, scale 16) for 4, 5 and 8 bits. A last
 case gathers from a table that holds inf and NaN and checks that a rank past 0 writes +0 over its

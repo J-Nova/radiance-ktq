@@ -8,12 +8,12 @@
 //      == the h_rot = 0 pair's y, and h_rot = 1's h == down's step 1 of h_rot = 0's h; rows no expert owns (protected,
 //      past the live count, dropped in a run) are zero and every other row is written.
 //   C  refusals.
-//   D  the M axis (#35): the same token's rows at M = 1 and inside M = 2 -- the reference's per-row
+/*   D  the M axis: the same token's rows at M = 1 and inside M = 2 -- the reference's per-row */
 //      order is fixed, so the routed-expert pair is pass-invariant; bit-identical expected.
 //   E  the clip of the gated product (`limit`): one case a rate, each run without the key and with a limit, both
 //      against the same double oracle; the limit clips the gate above and the up side on both sides before the
 //      activation, as `swiglu_clamped` does.
-//   F  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes and each
+/*   F  the four MoE families' op shapes: the n_expert / top_k extremes and each */
 //      family's limit and activation (Gemma 4 26B-A4B runs gelu_tanh; the others silu), against the same double oracle
 //      (the 1/64 bound).
 //   G  glu: explicit "silu" is bit-identical to absent `glu`; "gelu_tanh" moves h and y and preserves the h_rot pair.
@@ -164,7 +164,7 @@ static void test_refusals() {
     { HostOp q = o; q.t[EXL3I_DN_H].shape[0] = c.rt.T - 1; if (run(q, EXL3I_MOE_DOWN) != RAD_E_SHAPE) fail("C: down h rows -> SHAPE"); }
 }
 
-// D  the M axis of the host reference (#35's task 2, the routed MoE half): one row's value must not
+/* D  the M axis of the host reference (routed MoE): one row's value must not */
 //    depend on how many other rows share the pass. The same experts, the same token-0 input row and
 //    the same token-0 picks run a) as the pass's only token (M = 1) and b) inside a two-token pass
 //    whose second token picks the same expert once and its slot is placed FIRST in that expert's run
@@ -310,7 +310,7 @@ static void test_limit(int m, const char* glu = nullptr) {
                 m, glu ? glu : "silu", gmax, lim, nclip, eh1, mh1);
 }
 
-// F  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes
+/* F  the four MoE families' op shapes: the n_expert / top_k extremes */
 //    (256 / 8 Ornith, 128 / 8 Gemma 4 26B, 512 / 16 Hy4-flash, 512 / 8 Ling) and each family's limit and glu.
 //    W is an expert width the rows admit; D stays 256: the op's K is any multiple of 128, and the family's
 //    hidden (3072 Hy4, 2816 Gemma) is the block's K, not a different op shape. Ling runs once with its limit

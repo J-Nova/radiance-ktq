@@ -1039,7 +1039,7 @@ static void test_row_flags(void) {
         if (!strcmp(name, "exl3i_moe_down")) d = i;
     }
     check(u == 8 && d == 9, "the device MoE rows sit at table indices 8 and 9");
-    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d), "the device MoE rows are concurrent (#26)");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d), "the device MoE rows are concurrent");
     check(!rad_kernel_concurrent(10) && !rad_kernel_concurrent(11), "the host MoE references stay ordered");
     printf("N row flags: %d checks\n", CHECKS - n0);
 }

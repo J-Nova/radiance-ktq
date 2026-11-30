@@ -26,7 +26,7 @@
 # The --set key makes the container's descriptor `exl3`, which selects qwen35moe_exl3: without it the
 # convert is refused, the container would be (unquantised) and no plugin claims that for this architecture.
 #
-# What each exl3i line reads, per container weight, through the rule of PR #9 / #19 / #32: the trunk arm
+# What each exl3i line reads, per container weight: the trunk arm
 # (plugin/exl3quant/exl3_quant.cpp:77-92, kDense), the expert arms, the layer prefixes
 # model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for :152-186: the twin at layer
 # = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis (:385-403) and the suh / svh

@@ -3,7 +3,7 @@
 One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
-to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 46, interface version 5
+to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 46, interface version 6
 (`include/exl3i_abi.h`). Device code is gfx12: gfx1201, gfx1200 or gfx12-generic (one object for both chips; the
 loader takes an exact-chip object first). Every measured number here is gfx1201's. The host parts build and test
 without a GPU.
@@ -16,7 +16,7 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 |-----|-----|--------------|
 | `exl3i_gemm_nt` | f16 / bf16 | the f16 WMMA kernel. Below 512 rows it is the whole linear; from 512 rows a two-pass prefill (T2: the decoded plane once per launch). |
 | `exl3i_gemm_nt_a8` | `a8t`, `a8g128`, `a8g256`, `a8g512`, `a8g1024` | the A8 path from 512 real rows: rows rotated and quantised to int8 once (actq), the trellis decoded once per column chunk into an int8 plane (wdec8), then radiance's i8a8 GEMM. Below 512 rows it falls back to the f16 row. mad at `a8g128` with 1 to 8 rows takes the byte-sum GEMV (`exl3i_mad.hip.h`). |
-| `exl3i_actq` | (producer side) | the A8 quantiser for up to four consumers of one x (AQ, interface version 5): optional pre stage (rmsnorm, silu_mul, mul), residual add, packed rows. |
+| `exl3i_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 6): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
 | `exl3i_rerank` | (head) | logit rerank against an exl3i head for the drafter's candidates (up to 256 a row). |
 | `embed_exl3i_gather` / `ref_embed_exl3i` | (token table) | the token embedding gathered from an exl3i trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
@@ -35,7 +35,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `exl3quant` / `exl3import` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`common/exl3import/include/exl3i_moe_abi.h` (interface version 6): radiance-exl3's two ops (routing by `sorted_tok` /
+`common/exl3import/include/exl3i_moe_abi.h` (interface version 5): radiance-exl3's two ops (routing by `sorted_tok` /
 `expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
 (exl3/include/exl3_abi.h) -- the `dtype` slot carries the format's rate (exl3i_rate_parse; a stock value is refused),
 `codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry.
@@ -95,7 +95,7 @@ A new codebook `X` implements:
    `v8h decode(const unsigned (&w)[2][NW])` returning the lane's WMMA A fragment of fp16 values -- for the existing
    `RateInt` / `RateFrac` that is one more arm of `exl3i_fin16<CB>` / `exl3i_hash4<CB>` (the state extraction, the lane
    plans and the fractional rates are codebook-free).
-3. One translation unit `exl3i_moe_X.hip` (three lines, as `exl3i_moe_mad.hip`) exporting `exl3i_launch_moe_X`, one more
+3. Split translation units `exl3i_moe_X_{int,frac}.hip` (as `exl3i_moe_mad_{int,frac}.hip`) exporting `exl3i_launch_moe_X`, one more
    case in `moe.c`'s `op_launch`, and `X` in the rows' `RAD_CIN("codebook", ...)` (`rows.c`).
 
 `tests/exl3i_gpu_test.hip` section A checks a policy's decode against the oracle bit for bit at every rate; `test_moe`
@@ -105,12 +105,12 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 
 - `rows.c`: the rows, their constraints (codebook, act, K and N in 128s), and the shape hook.
 - `nt.c`: the host side of `exl3i_gemm_nt` and `_a8`: operands, dispatch, the scratch arenas, the record's layout hooks.
-- `exl3i_nt.hip.h`, `exl3i_nt_mad.hip`: the f16 kernel (mad). `exl3i_rate.hip.h`: the decode
+- `exl3i_nt.hip.h`, `exl3i_nt_mad_int.hip`, `exl3i_nt_mad_frac.hip`: the f16 kernel (mad). `exl3i_rate.hip.h`: the decode
   policies (integer and fractional rates, the lane plans in `exl3i_plan*.h`).
 - `exl3i_a8*.hip`, `exl3i_8a8.hip.h`, `exl3i_a8.h`, `exl3i_a8_dev.h`: the A8 path. `exl3i_mad.hip.h`: the mad GEMV.
 - `exl3i_rerank.hip`, `rerank.c`, `rerank_ref.c`: the rerank row and its host reference.
 - `embed_exl3i.*`, `embed_tq.*`: the two token-embedding gathers.
-- `moe.c`, `moe_ref.c`, `exl3i_moe.hip.h`, `exl3i_moe_mad.hip`, `exl3i_moe_dev.h`, `exl3i_moe.h`: the routed-expert rows
+- `moe.c`, `moe_ref.c`, `exl3i_moe.hip.h`, `exl3i_moe_mad_int.hip`, `exl3i_moe_mad_frac.hip`, `exl3i_moe_dev.h`, `exl3i_moe.h`: the routed-expert rows
   (host side and layout hooks, host reference, kernels; the imported parts are named in the root NOTICE).
 - The oracle (every decoder is checked against it) is `common/exl3import/common/exl3i_decode.c`; the record's encoding is
   `common/exl3import/include/exl3i_encoding.h` (transform `<codebook>/h128/k<rate>`, `/r16` for the head's row order).
@@ -118,7 +118,7 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 ## Build
 
 ```
-cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46>
+cmake -S . -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DEXL3_BUILD_QUANT=OFF -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build-exl3i -j
 ```
 

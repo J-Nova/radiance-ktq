@@ -49,11 +49,11 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 - **The trunk**: the dense build's trunk as above (gated attention, GDN, the `exl3i_dense`
   linears, `embed_exl3i`, the R16 head). The dense MLP is not served.
 - **The routed experts**: the checkpoint's experts arrive as exl3i records (any rate in 1/8
-  steps, codebook mad; `plugin/exl3quant` writes them as
+  steps, codebook mad; `plugins/exl3quant` writes them as
   `blk.<L>.ffn_{gate_up,down}_exps.<E>.weight`) and the MoE block
   (`rad_block_moe_q_exl3.h`, `MoeQEXL3`: this branch's `arch/common/rad_block_moe_q.h` carried
   whole and renamed, the plugin's own way) runs them through `moe_exl3_gate_up` /
-  `moe_exl3_down` (the interface of `plugin/exl3import/include/exl3i_moe_abi.h`): the stock op
+  `moe_exl3_down` (the interface of `common/exl3import/include/exl3i_moe_abi.h`): the stock op
   names and schema, the format's rate in the `dtype` slot, `codebook` mad, `a_rot` = 0.
 - **The shared expert**: the block's own dense arm over plain bf16 weights (the block's bf16
   rails: every linear of this build is an exl3i expert or a plain bf16 weight, so the geometry
@@ -89,7 +89,7 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 ## Build and test
 
 ```
-cmake -S plugin/qwen35_exl3 -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46>
+cmake -S . -B build-qwen35 -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
 cmake --build build-qwen35 -j
 ctest --test-dir build-qwen35 -R qwen35_exl3_test --output-on-failure
 ```

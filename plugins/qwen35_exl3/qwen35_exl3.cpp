@@ -1238,9 +1238,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * qwen35_fp8.cpp:1355), and after the trunk's tail ops -- a drafter before them shares a trunk
      * buffer with one of the head's, correct output and zero acceptance -- plus the serial
      * drafter row for the engine. The virtual layer's naming is the recipe's: everything with a
-     * trunk shape at the index n_main (the container rows blk.<n_main>.*, the #32/#33 contract),
+     * trunk shape at the index n_main (the container rows blk.<n_main>.*),
      * the head's own trees under mtp.*. Its feed-forward is the trunk's kind: in the routed build
-     * its experts on the #28 split over the same moecfg, in the dense build an MlpEXL3 at the
+     * its experts use the same expert-parallel split over moecfg, in the dense build an MlpEXL3 at the
      * trunk's width. */
     {
         const int64_t nextn = meta_int2(meta, "qwen35.nextn_predict_layers",
@@ -1284,7 +1284,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.attn.k_norm = nm.ckpt("mtp.layers.0.self_attn.k_norm.weight");
             ts.attn.o      = nm.ckpt("mtp.layers.0.self_attn.o_proj.weight");
 #if QWEN35_EXL3_MOE
-            ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the #28 split, the width at the model's */
+            ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the expert-parallel split, the width at the model's */
             ts.mlp.router = nm.ckpt("mtp.layers.0.mlp.gate.weight");
             RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
             if (m.moecfg.n_ff_shared > 0) {

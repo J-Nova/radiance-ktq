@@ -179,7 +179,7 @@ static void reg_all_exl3i(const RadModelMeta& m, bool with_head = true, bool wit
         V3_ALL_NAMES.push_back(nm);
         V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, stacked, rows, cols });
     };
-    /* the MTP head's rows ride the virtual layer = n_layers (the recipe's #32/#33 naming): a
+    /* the MTP head's rows ride the virtual layer = n_layers (the recipe's naming): a
      * full-attention layer's entries at that index and its own feed-forward at the model's width
      * (head_ff > 0 drives the refusal test's mismatched head) */
     const int last = (int)m.n_layers - 1 + (with_mtp_head ? 1 : 0);
@@ -1870,7 +1870,7 @@ void test_moe_exl3i_tp2() {
 }
 
 /* The MTP head on the routed build (rad_block_mtp_exl3.h, MtpBlockEXL3): declared at the virtual layer
- * = n_layers when the container carries the head and the deployment speculates, its experts on the #28
+ * = n_layers when the container carries the head and the deployment speculates, its experts on the expert-parallel
  * split over the trunk's moecfg, the serial drafter at the deployment's depth, and the history pass's
  * tape gather -> embed -> the pre-norms -> fc -> the head's layer -> mtp.norm -> the lm. */
 void test_moe_mtp() {
@@ -1956,7 +1956,7 @@ void test_moe_mtp() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
         printf("  -> OK (two MTP layers refused by name)\n");
     }
-    {   /* at tp 2 the head's experts split like the trunk's (the #28 rule over its own, four a
+    {   /* at tp 2 the head's experts split like the trunk's (expert-parallel over its own, four a
          * rank) and its replicated rows stay whole: the world-1 declare gives the reference */
         RadModelMeta m1 = make_qwen35moe_meta();
         reg_all_exl3i(m1, true, true);
