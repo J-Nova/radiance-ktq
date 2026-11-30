@@ -5,7 +5,7 @@ One codebook: **mad**.
 The quantiser the `qwen35_exl3` architecture's recipes call for EXL3-V3 weights. It does not quantise: it IMPORTS.
 The EXL3-V3 quantizer (rad-exl3-mix `quantize/ourq.py`) writes a level: one directory of fractional-rate trellises in
 exllamav3's layout, plus ourq's `stamp.json`. This plugin reads a level from `src=DIR` into the `exl3i` encoding
-(`../exl3import/include/exl3i_encoding.h`), bit for bit. What it adds over the source is the container: the name
+(`common/exl3import/include/exl3i_encoding.h`), bit for bit. What it adds over the source is the container: the name
 map, the rate, the planes, the stacked gate_up's suh.1, the R16 row order of the head, and the decode hook the oracle
 (and rad-kbench) uses.
 

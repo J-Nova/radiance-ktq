@@ -56,7 +56,7 @@ constexpr long long EMBED_EXL3I_DEDUP_M = 64;
 struct Lds {
     unsigned words[64 * (EXL3I_M_MAX / 2 + 1)];   /* 8 strips x 8 tiles, m / 2 + 1 words apart (an odd stride: the 8
                                                      * lanes of a row read 8 tiles in 8 different banks) */
-    float    lut[1024];                 /* the codebook's value by byte sum S */
+    float    lut[256];                  /* mad byte sum S in [0, 252] */
     float    R[32][129];                /* a pass's 32 rows after the k rotation and suh (padded) */
     int      red;
 };
@@ -78,7 +78,7 @@ __device__ __forceinline__ long long first_of(const int32_t* tok, long long m, i
 
 template <int CB>
 __device__ __forceinline__ void fill_lut(Lds& L, int t) {
-    for (int i = t; i < 1021; i += 256) L.lut[i] = cb_value_s<CB>((unsigned)i);
+    if (t <= 252) L.lut[t] = cb_value_s<CB>((unsigned)t);
 }
 
 /* Columns [128 g, 128 g + 128) of stored row n into xr (the token's output row), exactly exl3i_decode_rows' values: the
@@ -185,8 +185,8 @@ __global__ __launch_bounds__(256) void embed_exl3i_cols(EmbedExl3iCall c) {
     chunk<CB>(c, L, embed_exl3i_row(id, c.n_vocab, c.r16), g, xr, t);
 }
 
-/* Large batches (prefill): a workgroup a token, its row's 128-column chunks in turn; a token whose id occurs earlier in
- * the batch returns at once (embed_exl3i_copy writes its row). */
+/* Large batches (prefill): gridDim.y workgroups split a token's 128-column chunks to keep CUs busy at
+ * M = 64..255; a token whose id occurs earlier in the batch returns at once (embed_exl3i_copy writes its row). */
 template <int CB>
 __global__ __launch_bounds__(256) void embed_exl3i_rows(EmbedExl3iCall c) {
     __shared__ Lds L;
@@ -195,13 +195,14 @@ __global__ __launch_bounds__(256) void embed_exl3i_rows(EmbedExl3iCall c) {
     unsigned short* xr = c.x + mi * c.x_pitch;
     const long long id = c.tokens[mi];
     if (id < 0 || id >= c.n_vocab) {
-        for (long long k = t; k < c.n_embd; k += 256) xr[k] = 0;
+        if (blockIdx.y == 0)
+            for (long long k = t; k < c.n_embd; k += 256) xr[k] = 0;
         return;
     }
     if (mi > 0 && first_of(c.tokens, mi, t, 256, &L.red) != mi) return;
     fill_lut<CB>(L, t);
     const long long n = embed_exl3i_row(id, c.n_vocab, c.r16);
-    for (int g = 0; g < (int)(c.n_embd / 128); ++g) chunk<CB>(c, L, n, g, xr, t);
+    for (int g = (int)blockIdx.y; g < (int)(c.n_embd / 128); g += (int)gridDim.y) chunk<CB>(c, L, n, g, xr, t);
 }
 
 /* A repeated token's row (an id seen earlier in the batch): copied from its first occurrence after embed_exl3i_rows. */
@@ -233,12 +234,16 @@ extern "C" int embed_exl3i_device_launch(const RadArgs* a, RadStream stream) {
         default: return RAD_E_INVAL;
         }
     } else {
-        const dim3 grid((unsigned)c.M);
+        unsigned splits = 1u;
+        const int ng = (int)(c.n_embd / 128);
+        while (c.M * (long long)splits < 256LL && ng >= (int)(splits * 2u)) splits <<= 1;
+        const dim3 grid_rows((unsigned)c.M, splits);
+        const dim3 grid_copy((unsigned)c.M);
         switch (c.cb) {
-        case EXL3I_CB_MAD:    hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MAD>, grid, dim3(256), 0, st, c); break;
+        case EXL3I_CB_MAD:    hipLaunchKernelGGL(embed_exl3i_rows<EXL3I_CB_MAD>, grid_rows, dim3(256), 0, st, c); break;
         default: return RAD_E_INVAL;
         }
-        hipLaunchKernelGGL(embed_exl3i_copy, grid, dim3(256), 0, st, c);
+        hipLaunchKernelGGL(embed_exl3i_copy, grid_copy, dim3(256), 0, st, c);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

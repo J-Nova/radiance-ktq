@@ -35,7 +35,7 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `exl3quant` / `exl3import` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`../exl3import/include/exl3i_moe_abi.h` (interface version 5): radiance-exl3's two ops (routing by `sorted_tok` /
+`common/exl3import/include/exl3i_moe_abi.h` (interface version 6): radiance-exl3's two ops (routing by `sorted_tok` /
 `expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
 (exl3/include/exl3_abi.h) -- the `dtype` slot carries the format's rate (exl3i_rate_parse; a stock value is refused),
 `codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry.
@@ -80,7 +80,7 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
 
 Everything above sits on ONE decode on each side; nothing else in the MoE files names a codebook:
 
-- **Host:** `exl3i_decode_what_rows()` (`../exl3import/common/exl3i_decode.h`), which `moe_ref.c` calls once an expert.
+- **Host:** `exl3i_decode_what_rows()` (`common/exl3import/common/exl3i_decode.h`), which `moe_ref.c` calls once an expert.
   Its codebook is `exl3i_codebook_value(state, cb)`.
 - **Device:** the rate policy `R` of `exl3i_rate.hip.h`, a template parameter of every kernel in `exl3i_moe.hip.h` (used
   in exactly one line, `plan.decode(w)` in `moe_pass`). The mad-only shortcuts of the dense decode form (DQ: grid indices
@@ -112,8 +112,8 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 - `embed_exl3i.*`, `embed_tq.*`: the two token-embedding gathers.
 - `moe.c`, `moe_ref.c`, `exl3i_moe.hip.h`, `exl3i_moe_mad.hip`, `exl3i_moe_dev.h`, `exl3i_moe.h`: the routed-expert rows
   (host side and layout hooks, host reference, kernels; the imported parts are named in the root NOTICE).
-- The oracle (every decoder is checked against it) is `../exl3import/common/exl3i_decode.c`; the record's encoding is
-  `../exl3import/include/exl3i_encoding.h` (transform `<codebook>/h128/k<rate>`, `/r16` for the head's row order).
+- The oracle (every decoder is checked against it) is `common/exl3import/common/exl3i_decode.c`; the record's encoding is
+  `common/exl3import/include/exl3i_encoding.h` (transform `<codebook>/h128/k<rate>`, `/r16` for the head's row order).
 
 ## Build
 
