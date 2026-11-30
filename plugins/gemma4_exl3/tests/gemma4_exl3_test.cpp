@@ -1856,6 +1856,7 @@ void test_aq_sites_in_dense_and_moe() {
         RadModelMeta meta = make_meta(keys, vals);
         RadBuilder b;
         RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 512;
         assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
 
         /* 12 layers x 3 sites (aq_qkv, aq_gu, aq_down), each with int8 + xb op = 72 exl3i_actq */
@@ -1870,8 +1871,9 @@ void test_aq_sites_in_dense_and_moe() {
         /* 10 sliding aq_qkv (3 planes), 2 global aq_qkv + 12 aq_gu (2 planes), 12 gelu_mul aq_down */
         assert(p3 == 10 && p2 == 14 && gelu_sites == 12);
 
-        /* Prefill T=64 and decode T=1 (xb): every site issues exl3i_actq and skips standalone gelu_mul */
-        for (int T : { 1, 64 }) {
+        /* Decode T=1 (xb) and prefill T=512 (EXL3I_AQ_MIN_ROWS): every site issues exl3i_actq;
+         * mid-band T=64 falls back to standalone gelu_mul with zero AQ dispatches. */
+        for (int T : { 1, 64, 512 }) {
             RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
@@ -1882,7 +1884,8 @@ void test_aq_sites_in_dense_and_moe() {
                 n_aq += o == EXL3I_OP_ACTQ;
                 n_gelu += o == "gelu_mul";
             }
-            assert(n_aq == 36 && n_gelu == 0);
+            if (T == 64) assert(n_aq == 0 && n_gelu == 12);
+            else         assert(n_aq == 36 && n_gelu == 0);
         }
 
         /* TP2 prefill overlap (T=2048): row slices fall back cleanly without AQ */
@@ -1913,6 +1916,7 @@ void test_aq_sites_in_dense_and_moe() {
         mm.m.kv_val = mm.vals.data();
         RadBuilder b;
         RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 512;
         assert(declare_moe(b, mm, ctx) == RAD_OK);
 
         int norm_sites = 0, gelu_sites = 0;
@@ -1923,7 +1927,7 @@ void test_aq_sites_in_dense_and_moe() {
         }
         assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
 
-        for (int T : { 1, 64 }) {
+        for (int T : { 1, 64, 512 }) {
             RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
@@ -1934,7 +1938,8 @@ void test_aq_sites_in_dense_and_moe() {
                 n_aq += o == EXL3I_OP_ACTQ;
                 n_gelu += o == "gelu_mul";
             }
-            assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+            if (T == 64) assert(n_aq == 0 && n_gelu == kMoeLayers);
+            else         assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
         }
     }
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");

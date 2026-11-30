@@ -3176,11 +3176,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    const int slot = rad_build_slot(ctx);
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
 
     static thread_local Model probe_model;
-    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
     struct ProbeReset {
         Model* pm;
@@ -3366,7 +3367,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         moew.es     = decl_b(b, nm.f("moe_es"),     RAD_BF16, {T, K});
         moew.sorted = decl_b(b, nm.f("moe_sorted"), RAD_I32,  {P * K});
         moew.eoff   = decl_b(b, nm.f("moe_eoff"),   RAD_I32,  {mo.n_local + 1});
-        moew.ecnt   = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,  {mo.n_local});
+        moew.ecnt   = decl_b(b, nm.f("moe_ecnt"),   RAD_I32,  {mo.n_local}, RAD_BUF_PERSIST);
         moew.x3h    = decl_b(b, nm.f("moe_exl3_h"), RAD_F16,  {P * K, mo.n_ffe});
         moew.edn    = decl_b(b, nm.f("moe_edn"),    RAD_BF16, {P * K, E});
         if (!moew.ff2 || !moew.rn || !moew.hx || !moew.logit || !moew.ids || !moew.ew || !moew.es ||
@@ -3591,7 +3592,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.aq.rows     = g.max_tok;
         m.aq.width    = rad::exl3::exl3_aq_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
         m.aq.name_xb  = nm.f("exl3_aq_xb");
-        m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_MAX_ROWS);
+        m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_ISSUE_ROWS);
         m.aq.width_xb = rad::exl3::exl3_aq_xb_row_width({ { g.n_embd, 3 }, { ff_max, 1 } });
     }
     if (m.moe) moew.aq = &m.aq;

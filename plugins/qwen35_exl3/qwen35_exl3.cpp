@@ -500,11 +500,12 @@ static int mtp_ffn_width_ok(RadBuilder* b, const Geom& g, int l, const MlpEXL3::
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    const int slot = rad_build_slot(ctx);
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
 
     static thread_local Model probe_model;
-    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
     struct ProbeReset {
         Model* pm;
@@ -648,8 +649,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!layer_types) layer_types = meta_text_gets(meta, "text_config.layer_types", nullptr);
     RAD_ARCH_TRY(check_layer_schedule("qwen35", layer_types, g.n_layer, interval, {"full_attention"}));
 
-    /* Trunk layers: the 64 text layers. The vision tower and the DFlash2 drafter are declared beside them (below,
-     * each only when the container carries it and the deployment asks for it); the MTP head is not served. */
+    /* Trunk layers: the text layers. The vision tower and optional DFlash / DFlash2 / MTP drafters
+     * are declared beside them below when the container carries them and the deployment asks for them. */
     m.n_main = g.n_layer;
 
     /* Norm eps and GEMM additions */
@@ -1448,15 +1449,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
 #if QWEN35_EXL3_MOE
-        /* the routed layer: the plugin's norm leg first, then the block over the normed h.
-         * The leg's pend is m.defer_add, not the step loop's flag (which is always false in this
-         * build): the trunk above was issued with defer = m.defer_add, so with the fuse on its
-         * o / out projection delta sits parked in b_h (the block's tail add skips when `defer`)
-         * and the loop's flag cannot say so -- the trunk's step takes pend by value. This leg is
-         * where that parked delta must fold: add_rmsnorm when the fuse serves it, a plain add
-         * then the rmsnorm otherwise (issue_in_norm's pend branch). The block then owns its own
-         * delta's add (add_out, op_add after the gather), so x is absolute leaving the layer and
-         * the loop's pend goes dark -- the next block's norm reads x directly. */
+        /* The routed layer: fold any pending residual add from the attention/GDN block into the
+         * plugin's norm leg, then run the routed experts and shared arm. Untapped layers defer the
+         * MoE residual add into the next block's add_rmsnorm or exl3i_actq(res=1) when defer_add is
+         * active; tapped layers finish x in place so op_tap reads the completed residual stream. */
         {
             const MoeNorm& mn = m.norms[(size_t)li];
             const Exl3Aq no_aq{};   /* the routed build's norm has no AQ site */

@@ -493,7 +493,7 @@ void test_aq_5planes_and_mtp() {
 
     RadBuilder b{};
     undeclare_decomp(b);
-    RadBuildCtx ctx = make_ctx(0, 1, 128, 3);
+    RadBuildCtx ctx = make_ctx(0, 1, 512, 3);
     assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
 
     int kda_5plane = 0, eh_none = 0;
@@ -522,7 +522,7 @@ void test_aq_5planes_and_mtp() {
         }
     }
 
-    auto pf = rad_fake::kit(b, {}, { 64 }, 64);
+    auto pf = rad_fake::kit(b, {}, { 512 }, 512);
     auto dc = rad_fake::kit(b, { 1 }, {});
     auto his = rad_fake::history_pass(b, *dc);
     auto r2 = rad_fake::round_pass(b, 1, 2);

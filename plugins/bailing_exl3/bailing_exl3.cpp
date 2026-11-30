@@ -599,7 +599,7 @@ struct LingMlaExl3 {
                                                     RAD_INT("slots", slots),
                                                     RAD_STR("dtype", "bf16")),
                                          RAD_WEIGHTS(kv_b));
-            if (resolved(op_expand_rows) && resolved(op_expand_paged))
+            if (resolved(op_expand_rows) && resolved(op_expand_paged)) {
                 op_attn_partial_causal = RAD_OP(b, "attn_partial",
                                                 RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
                                                            RAD_INT("heads", heads),
@@ -642,6 +642,7 @@ struct LingMlaExl3 {
                                                       RAD_INT("in_dim", 256),
                                                       RAD_STR("dtype", "bf16")),
                                            RAD_NOWEIGHTS);
+            }
             prefill_decomp =
                 resolved(op_expand_rows) && resolved(op_expand_paged) &&
                 resolved(op_q_nope_copy) && resolved(op_q_pack) &&
@@ -848,12 +849,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
+        return RAD_E_INVAL;
+    const int slot = rad_build_slot(ctx);
+    if (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS))
         return RAD_E_INVAL;
     const int world = ctx->world_size ? ctx->world_size : 1;
     static thread_local Model probe_model;
-    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
     struct ProbeReset {
         Model* pm;
@@ -1273,6 +1276,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          { m.b_hout }, { m.b_logits });
     }
     if (!m.op_embed || !m.op_final_norm || !m.op_gather || !m.op_logits ||
+        (mtp && m.op_final_addnorm && !m.op_final_copy) ||
         (world > 1 && !m.tok_bits && !m.tok_m && !m.op_embed_ar))
         return RAD_E_INVAL;
 
