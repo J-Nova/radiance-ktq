@@ -33,7 +33,6 @@ struct BailingMtpExl3 {
     const char* prefix = "model.layers.42";
     int         layer = 42;
     const char* norm_src = "final_layernorm.weight";
-    Names nm{ "mtp" };
     Geom g{};
     Wire w{};
     rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
@@ -44,20 +43,20 @@ struct BailingMtpExl3 {
     rad_op op_norm = 0, op_head = 0;
     MediaRows mrows{};
 
-    int declare_inputs(RadBuilder* b, const Geom& geom, const Wire& wire, bool media) {
+    int declare_inputs(RadBuilder* b, Names& nm, const Geom& geom, const Wire& wire, bool media) {
         g = geom;
         w = wire;
         if (!b || !w.final_hidden || !w.logits || !w.token || !w.head || w.head_vocab <= 0 ||
             g.max_spec < 1)
             return RAD_E_INVAL;
         const int64_t E = width;
-        x = decl_b(b, nm.f("x"), RAD_BF16, { g.max_tok, E });
-        hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
-        embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { g.max_tok, E });
-        concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, 2 * E });
+        x = decl_b(b, nm.f("mtp.x"), RAD_BF16, { g.max_tok, E });
+        hidden = decl_b(b, nm.f("mtp.hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
+        embedding = decl_b(b, nm.f("mtp.embedding"), RAD_BF16, { g.max_tok, E });
+        concat = decl_b(b, nm.f("mtp.concat"), RAD_BF16, { g.max_tok, 2 * E });
         const char* pre = prefix;
         auto gain = [&](const char* n, const char* src) {
-            const char* name = nm.f("%s", n);
+            const char* name = nm.f("mtp.%s", n);
             if (map_copy(b, name, nm.ckpt("%s.%s", pre, src)) < 0) return (rad_weight)0;
             return decl_w(b, name, RAD_F32, { E }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                           grp_layer(layer));
@@ -65,8 +64,8 @@ struct BailingMtpExl3 {
         en = gain("enorm.weight", "enorm.weight");
         hn = gain("hnorm.weight", "hnorm.weight");
         norm = gain("output_norm.weight", norm_src);
-        RAD_ARCH_TRY(map_copy(b, nm.f("eh_proj.weight"), nm.ckpt("%s.eh_proj.weight", pre)));
-        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("eh_proj.weight"), E, 2 * E, RAD_SHARD_NONE,
+        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.eh_proj.weight"), nm.ckpt("%s.eh_proj.weight", pre)));
+        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("mtp.eh_proj.weight"), E, 2 * E, RAD_SHARD_NONE,
                                       grp_layer(layer), 0, nullptr, &wt_eh, g.world));
         if (!x || !hidden || !embedding || !concat || !en || !hn || !norm)
             return RAD_E_INVAL;

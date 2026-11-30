@@ -560,6 +560,18 @@ void test_shape_probe_and_multi_instance() {
     assert(r0.step_fail.empty() && r1.step_fail.empty());
     assert(report_lint(lint_step(b0, { &r0 })) == 0);
     assert(report_lint(lint_step(b1, { &r1 })) == 0);
+
+    /* Non-empty ctx->scope must prefix MTP buffers and weights alongside trunk names. */
+    RadBuilder bs{};
+    undeclare_decomp(bs);
+    RadBuildCtx cs = make_ctx(0, 1, 128, 3);
+    cs.shape_probe = 1;
+    cs.scope = "s1";
+    assert(bailing_exl3::declare(&bs, m0, &cs) == RAD_OK);
+    bool has_scoped_mtp_x = false, has_scoped_eh = false;
+    for (const auto& bf : bs.bufs) if (bf.name == "s1.mtp.x") has_scoped_mtp_x = true;
+    for (const auto& wt : bs.weights) if (wt.name == "s1.mtp.eh_proj.weight") has_scoped_eh = true;
+    assert(has_scoped_mtp_x && has_scoped_eh);
 }
 
 }  /* namespace */
