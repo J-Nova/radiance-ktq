@@ -34,7 +34,9 @@
 static_assert(8 % EXL3I_MAD_PF == 0, "EXL3I_MAD_PF divides a block's 8 k steps");
 
 template <class R, int NPW, int TT, bool KS>
-__global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
+__global__ void __launch_bounds__(256)
+__attribute__((amdgpu_waves_per_eu((TT >= 4 || R::NW == 3) ? 6 : 8, (TT >= 4 || R::NW == 3) ? 6 : 8)))
+exl3i_mad_gemv_kernel(Exl3iGemm q) {
   static_assert(R::CBV == EXL3I_DEV_CB_MAD, "the byte-sum GEMV is mad's");
   constexpr int NW = R::NW, WV = 8 / NPW, PF = EXL3I_MAD_PF;
 #ifdef EXL3I_MAD_PFX
@@ -67,17 +69,14 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
 
   // ---- the weight's plan and its first load stages (they do not wait for the rows)
   const R plan(lane, q.m);
-  unsigned wvo[2][NW];
-#pragma unroll
-  for (int r = 0; r < 2; r++)
-#pragma unroll
-    for (int x = 0; x < NW; x++) wvo[r][x] = 4u * (unsigned)plan.woff[r][x];
   const int nt0 = cb * 8 + wave * NPW;
   const size_t tile0 = (size_t)kb0 * 8 * ntiles + nt0;
   const __amdgpu_buffer_rsrc_t wrs = __builtin_amdgcn_make_buffer_rsrc((void*)w.codes, (short)0, 0x7fffffff, 0x31004000);
   const __amdgpu_buffer_rsrc_t xrs = __builtin_amdgcn_make_buffer_rsrc((void*)reg, (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)(tile0 * WORDS * 4), kbytes = (unsigned)ntiles * WORDS * 4, jbytes = WORDS * 4;
-  [[maybe_unused]] const unsigned bwm = wvo[0][0], bw0 = wvo[0][1], bwp = wvo[1][NW - 1];
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
   constexpr int kAux = EXL3R4D_NT ? 1 : 0;
   const int kps = (kb1 - kb0) * 8;
   auto loadw = [&](int ks, unsigned (&W)[NPW][2][NW]) {
@@ -94,7 +93,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
         for (int r = 0; r < 2; r++)
 #pragma unroll
           for (int x = 0; x < NW; x++)
-            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * jbytes, so, kAux);
+            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
       }
     }
   };
@@ -221,6 +220,7 @@ __global__ void __launch_bounds__(256) exl3i_mad_gemv_kernel(Exl3iGemm q) {
 // The rows quantised once, before the GEMV when no producer wrote them (AQ form xb): one wave a (matrix,
 // row, 128-feature block), exl3i_a8_actq's arithmetic, into the scratch laid out as AQ's form xb rows
 // (row t at xr + t mats RB, matrix i's plane at i RB), which the GEMV then reads as q.xq.
+#ifdef EXL3I_NT_SHARED_IMPL
 __global__ void __launch_bounds__(256) exl3i_mad_rows_kernel(Exl3iGemm q) {
   const Exl3r4dGemm& p = q.g;
   const Planes w = planes_of(p, 0);
@@ -253,6 +253,16 @@ __global__ void __launch_bounds__(256) exl3i_mad_rows_kernel(Exl3iGemm q) {
   if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
 }
 
+extern "C" int exl3i_mad_rows_go(const Exl3iGemm* q, unsigned blocks, void* stream) {
+  Exl3iGemm arg = *q;
+  void* pargs[] = {&arg};
+  return hipLaunchKernel((const void*)exl3i_mad_rows_kernel, dim3(blocks), dim3(256), pargs, 0,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+#else
+extern "C" int exl3i_mad_rows_go(const Exl3iGemm* q, unsigned blocks, void* stream);
+#endif
+
 
 template <class R, int TT>
 static const void* mad_fn(int npw, bool ks) {
@@ -276,17 +286,13 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
                  : TT == 4 ? mad_fn<R, 4>(npw, ks) : mad_fn<R, 8>(npw, ks);
   if (!fn) return RAD_E_SHAPE;
   if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
-    {
-      const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
-      const long long tasks = (long long)mats * T * nkb;
-      void* pargs[] = {&q};
-      if (hipLaunchKernel((const void*)exl3i_mad_rows_kernel, dim3((unsigned)((tasks + 7) / 8)), dim3(256), pargs, 0,
-                          (hipStream_t)stream) != hipSuccess)
-        return RAD_E_DEVICE;
-      q.xq = (const unsigned char*)a->xr;
-      q.xq_ld = (int64_t)mats * EXL3I_MAD_ROW_BYTES(a->cls[0].cols);
-      q.xq_plane = 0;
-    }
+    const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
+    const long long tasks = (long long)mats * T * nkb;
+    if (exl3i_mad_rows_go(&q, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
+      return RAD_E_DEVICE;
+    q.xq = (const unsigned char*)a->xr;
+    q.xq_ld = (int64_t)mats * EXL3I_MAD_ROW_BYTES(a->cls[0].cols);
+    q.xq_plane = 0;
   }
   void* qargs[] = {&q};
   dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
@@ -294,12 +300,11 @@ static int exl3i_mad_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   return hipLaunchKernel(fn, grid, block, qargs, (size_t)16384, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-// Every rate of mad: integer K through Plan<BITS>, the rest through the plan table (exl3i_launch_cb's split).
-static int exl3i_mad_launch(const Exl3iGemm* a, int npw, void* stream) {
+static int exl3i_mad_launch_int(const Exl3iGemm* a, int npw, void* stream) {
   constexpr int CB = EXL3I_DEV_CB_MAD;
   const int m = a->m;
-  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
-  if (m % 16 == 0) switch (m / 16) {
+  if (m < 16 || m > 128 || m % 16) return RAD_E_DTYPE;
+  switch (m / 16) {
     case 1: return exl3i_mad_launch_t<RateInt<1, CB>>(a, npw, stream);
     case 2: return exl3i_mad_launch_t<RateInt<2, CB>>(a, npw, stream);
     case 3: return exl3i_mad_launch_t<RateInt<3, CB>>(a, npw, stream);
@@ -309,6 +314,12 @@ static int exl3i_mad_launch(const Exl3iGemm* a, int npw, void* stream) {
     case 7: return exl3i_mad_launch_t<RateInt<7, CB>>(a, npw, stream);
     default: return exl3i_mad_launch_t<RateInt<8, CB>>(a, npw, stream);
   }
+}
+
+static int exl3i_mad_launch_frac(const Exl3iGemm* a, int npw, void* stream) {
+  constexpr int CB = EXL3I_DEV_CB_MAD;
+  const int m = a->m;
+  if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return exl3i_mad_launch_t<RateFrac<CB, 1>>(a, npw, stream);
   if (m < 80) return exl3i_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);
   return exl3i_mad_launch_t<RateFrac<CB, 2>>(a, npw, stream);

@@ -127,8 +127,10 @@ if(EXL3_OOT_HIP)
       $<TARGET_OBJECTS:exl3_embed_host>
       $<TARGET_OBJECTS:exl3_import_c>
     HIP_SOURCES
-      exl3i_nt_mad.hip
-      exl3i_moe_mad.hip
+      exl3i_nt_mad_int.hip
+      exl3i_nt_mad_frac.hip
+      exl3i_moe_mad_int.hip
+      exl3i_moe_mad_frac.hip
       exl3i_a8_prep.hip
       exl3i_a8_gemm.hip
       exl3i_rerank.hip

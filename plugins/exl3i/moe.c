@@ -17,12 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* EXL3I_MOE_FORM=decode|prefill (tests, benches): force a form whatever the pass's tokens (default: exl3i_moe_rw) */
-static int form_rw(int64_t T, int64_t top_k) {
+/* EXL3I_MOE_FORM=decode|prefill (tests, benches): force a form whatever the pass's tokens (default: exl3i_moe_rw_for) */
+static int form_rw(int64_t T, int64_t top_k, int gate_up) {
     const char* f = getenv("EXL3I_MOE_FORM");
     if (f && !strcmp(f, "decode")) return 16;
-    if (f && !strcmp(f, "prefill")) return 16 * EXL3I_MOE_MT;
-    return exl3i_moe_rw(T, top_k);
+    if (f && !strcmp(f, "prefill")) return 16 * (gate_up ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT);
+    return exl3i_moe_rw_for(T, top_k, gate_up);
 }
 
 static int64_t region_bytes(const Exl3iMoeGeom* g, int64_t T) {
@@ -31,8 +31,10 @@ static int64_t region_bytes(const Exl3iMoeGeom* g, int64_t T) {
 }
 static int64_t scratch_bytes(const Exl3iMoeGeom* g, int64_t T) {
     /* either form's unit table (the form is the launch's: its T) */
-    const int64_t u16 = exl3i_moe_unit_bytes(T, g->n_expert, 16), u64 = exl3i_moe_unit_bytes(T, g->n_expert, 16 * EXL3I_MOE_MT);
-    return (u16 > u64 ? u16 : u64) + region_bytes(g, T);
+    const int pre_mt = g->op == EXL3I_MOE_GATE_UP ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT;
+    const int64_t u16 = exl3i_moe_unit_bytes(T, g->n_expert, 16);
+    const int64_t upre = exl3i_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
+    return (u16 > upre ? u16 : upre) + region_bytes(g, T);
 }
 static int64_t op_scratch(const RadArgs* a, int op) {
     Exl3iMoeGeom g;
@@ -126,7 +128,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         k->rows = (int32_t)g.N;
         k->cols = (int32_t)g.K;
     }
-    const int rw = form_rw(T, g.top_k);
+    const int rw = form_rw(T, g.top_k, gate_up);
     const int64_t ub = exl3i_moe_unit_bytes(T, g.n_expert, rw), need = ub + region_bytes(&g, T);
     if (!a->scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
     if (!rad_ptr_aligned(a->scratch, 256)) return RAD_E_ALIGN;

@@ -21,11 +21,17 @@ static inline int64_t exl3i_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t 
     return ((EXL3I_MOE_UNIT_HEAD + 4 * exl3i_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
 }
 /* rows a unit: the decode form (one 16-row tile a workgroup, rows rotated in the workgroup) up to EXL3I_MOE_DEC_TOK
- * tokens a pass -- a run is at most the pass's tokens --, the prefill form (EXL3I_MOE_MT tiles, a prep dispatch) past it */
+ * tokens a pass -- a run is at most the pass's tokens --, the prefill form past it. gate_up uses EXL3I_MOE_GU_MT = 2
+ * tiles to stay inside the gfx1201 VGPR budget with 0 spills and <= 64 KiB LDS; down keeps EXL3I_MOE_MT = 4. */
 #define EXL3I_MOE_DEC_TOK 16
 #define EXL3I_MOE_MT 4
+#define EXL3I_MOE_GU_MT 2
+static inline int exl3i_moe_rw_for(int64_t T, int64_t top_k, int gate_up) {
+    if ((T + top_k - 1) / top_k <= EXL3I_MOE_DEC_TOK) return 16;
+    return 16 * (gate_up ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT);
+}
 static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
-    return (T + top_k - 1) / top_k <= EXL3I_MOE_DEC_TOK ? 16 : 16 * EXL3I_MOE_MT;
+    return exl3i_moe_rw_for(T, top_k, 0);
 }
 
 typedef struct Exl3iMoe {

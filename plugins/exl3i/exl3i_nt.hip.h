@@ -140,11 +140,6 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   // The seam (above): this workgroup's half of the region, and its scale vector.
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= width / 2) ? 1 : 0;
   const R plan(lane, m);
-  unsigned wvo[2][NW];
-#pragma unroll
-  for (int r = 0; r < 2; r++)
-#pragma unroll
-    for (int x = 0; x < NW; x++) wvo[r][x] = 4u * (unsigned)plan.woff[r][x];
 
   // The record: one [N, K] matrix (no mat offset -- the stacked form's `mat * ksteps * ntiles * WORDS`
   // is 0 here).
@@ -233,7 +228,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t ars =
       __builtin_amdgcn_make_buffer_rsrc((void*)abase, (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const unsigned bso = (unsigned)(tile0 * WORDS * 4);
-  [[maybe_unused]] const unsigned bwm = wvo[0][0], bw0 = wvo[0][1], bwp = wvo[1][NW - 1];
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
   constexpr bool kBuf = EXL3R4D_BUF && (NW == 2 || EXL3I_NW3_BUF) && (R::K4 || EXL3R4D_NT_KX_BUF);
   constexpr int kAux = EXL3R4D_NT ? 1 : 0;
 
@@ -251,29 +248,29 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
         } else {                                                                     \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
           _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
-            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * WORDS * 4, so_, kAux); \
+            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
         }                                                                            \
       }                                                                              \
       _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
-        union { v2u w[2]; v8h f; } x_;                                               \
-        x_.w[0] = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);      \
-        x_.w[1] = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
-        A_[t] = x_.f;                                                                \
+        const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);      \
+        const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
+        const v4u x4_ = {x0_[0], x0_[1], x1_[0], x1_[1]};                            \
+        A_[t] = __builtin_bit_cast(v8h, x4_);                                        \
       }                                                                              \
     } else {                                                                         \
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
         const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                                 \
         _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
         _Pragma("unroll") for (int x = 0; x < NW; x++)                               \
-          W_[j][r][x] = EXL3R4D_NT ? __builtin_nontemporal_load((gu32)(tb_ + wvo[r][x])) \
-                                   : *(gu32)(tb_ + wvo[r][x]);                        \
+          W_[j][r][x] = EXL3R4D_NT ? __builtin_nontemporal_load((gu32)(tb_ + 4u * (unsigned)plan.woff[r][x])) \
+                                   : *(gu32)(tb_ + 4u * (unsigned)plan.woff[r][x]);  \
       }                                                                              \
       _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
-        union { v2u w[2]; v8h f; } x_;                                               \
         const unsigned char* ap_ = (const unsigned char*)abase + avo[t] + (unsigned)(ks) * 32u; \
-        x_.w[0] = *(const v2u*)ap_;                                                  \
-        x_.w[1] = *(const v2u*)(ap_ + 16u);                                          \
-        A_[t] = x_.f;                                                                \
+        const v2u x0_ = *(const v2u*)ap_;                                            \
+        const v2u x1_ = *(const v2u*)(ap_ + 16u);                                    \
+        const v4u x4_ = {x0_[0], x0_[1], x1_[0], x1_[1]};                            \
+        A_[t] = __builtin_bit_cast(v8h, x4_);                                        \
       }                                                                              \
     }                                                                                \
   } while (0)
@@ -330,12 +327,12 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
         } else if constexpr (kBuf) {                                                 \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
           _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
-            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, wvo[r][x] + j * WORDS * 4, so_, kAux); \
+            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
         } else {                                                                     \
           const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                               \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                              \
           _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
-            W_[j][r][x] = *(gu32)(tb_ + wvo[r][x]);                                  \
+            W_[j][r][x] = *(gu32)(tb_ + 4u * (unsigned)plan.woff[r][x]);             \
         }                                                                            \
       }                                                                              \
     } while (0)
@@ -452,7 +449,13 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 // fastest, to share a column block's weights): 2k prefill 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
-__global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_nt_kernel(Exl3iGemm q) {
+__global__ void __launch_bounds__(EXL3R4D_NT_LB)
+#if EXL3R4D_NT_WPE > 0
+EXL3R4D_NT_WPE_ATTR
+#else
+__attribute__((amdgpu_waves_per_eu((MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8, (MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8)))
+#endif
+exl3i_gemm_nt_kernel(Exl3iGemm q) {
   EXL3R4D_KARG_PREFETCH();
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.g;
@@ -466,6 +469,7 @@ __global__ void __launch_bounds__(EXL3R4D_NT_LB) EXL3R4D_NT_WPE_ATTR exl3i_gemm_
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
 // (rotate128_math's DPP stages need every lane), the region [T][2K] as the GEMM reads it (half 1 only with suh.1).
 // Templated on the codebook only so the codebook's kernels are distinct (the body does not read it).
+#ifdef EXL3I_NT_SHARED_IMPL
 template <int CB>
 __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
   const Planes w = planes_of(p, 0);
@@ -482,25 +486,15 @@ __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
   *(v2u*)((_Float16*)p.xr + (size_t)row * p.xr_pitch + (size_t)mat * w.cols + bk * 128 + 4 * lane) =
       rotate128_math(bx, bs, p.x_bf16 == 0, lane);
 }
+#endif
 
 // ============================================================================= T2: the two-pass prefill form
-// Pass 1 (wdec): every 16 x 16 tile of a column chunk of the weight decoded ONCE into its WMMA fragment order,
-// [ksteps][chunk tiles][32 lanes] v8h (the fragment's bits), in the op's scratch. Pass 2 (t2 GEMM): a workgroup is
-// 128 rows x 256 columns, 8 waves (2 along M x 4 along N), each 64 rows x 64 columns (MT 4 x NPW 4 WMMA tiles):
-// the rotated activation rows (the prep kernel's region) staged through LDS in fragment order (one 16-B read a
-// fragment), the decoded weight fragments read straight from global a chunk (KC steps) ahead into registers, one
-// barrier a chunk; row blocks grouped (GROUP) so the workgroups in flight share a column block's weight in L2.
-// Per output: one WMMA a 16 k in ascending order from zero, the same fragments as nt_pass; the epilogue is
-// epilogue_block with nt_pass's EPIC sum order, so the output is BYTE-IDENTICAL to nt_pass (checked: ntbench
-// out-hash at 600..2048 rows, every K, gate_up/down/GDN/head shapes; KLD scores byte-identical at TP1 and TP2, and on a 64k-token
-// document). Below EXL3R4D_T2_MIN rows nt_pass is faster (the whole weight's decode is a fixed
-// cost; crossover ~450-512 rows). EXL3R4D_T2_OFF=1 (env) forces nt_pass.
-// gfx1201: gate_up 2048x34816x5120 k4 8.08 -> 6.74 ms, down 4.33 -> 3.65, head 248320 rows 65.9 -> 48.1; the GEMM core
-// alone ~130-137 TFLOPS (85% of the card's sustained f16 WMMA peak, 158). Standalone core: kldtool/bench/tlgemm.hip.
+// T2_MT = 2, T2_NPW = 4 (BM = 64, BN = 256, 4 epilogue slots = 64 KiB LDS): halves acc (128 -> 64 VGPRs)
+// and af (16 -> 8 VGPRs) to keep gfx1201 peak VGPRs well below 240 with 0 spills and <= 64 KiB LDS.
 #ifndef EXL3R4D_T2
 #define EXL3R4D_T2 1
 #endif
-#define T2_MT 4
+#define T2_MT 2
 #define T2_NPW 4
 #define T2_WM 2
 #define T2_WN 4
@@ -532,8 +526,10 @@ __global__ void __launch_bounds__(256) exl3i_wdec_kernel(Exl3iGemm q) {
   ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.decode(wd);
 }
 
-template <int CB>   // as exl3i_nt_prep_kernel: one instance a translation unit
-__global__ void __launch_bounds__(256) exl3i_gemm_t2_kernel(Exl3iGemm q) {
+#ifdef EXL3I_NT_SHARED_IMPL
+template <int CB>   // as exl3i_nt_prep_kernel: one instance in the shared TU
+__global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6)))
+exl3i_gemm_t2_kernel(Exl3iGemm q) {
   const Exl3r4dGemm& p = q.g;
   extern __shared__ float lds[];
   const Planes w = planes_of(p, 0);
@@ -623,21 +619,19 @@ __global__ void __launch_bounds__(256) exl3i_gemm_t2_kernel(Exl3iGemm q) {
                                                 lds + (wm * 2 + wn / 2) * 4096, nullptr, q.r16);
   }
 }
+#endif
 template <class R>
 static const void* wdec_fn() { return (const void*)exl3i_wdec_kernel<R>; }
 #endif
 
 #include "exl3i_slot_table.h"
 
-// KS's arrival counters: a block of EXL3I_KCTR_N a (device, stream, output), zero from module load, each launch's last
-// arrivers reset theirs -- so launches in one stream writing one output reuse a block, and two launches that may run at
-// once never share one: the engine overlaps launches only where their operands do not overlap (rad_kernel_concurrent),
-// so two such launches write two outputs.
 #define EXL3I_KCTR_SLOTS 64
 #define EXL3I_KCTR_N 4096
+#ifdef EXL3I_NT_SHARED_IMPL
 static __device__ unsigned exl3i_kctr[EXL3I_KCTR_SLOTS * EXL3I_KCTR_N];
 static Exl3iSlotTable<EXL3I_KCTR_SLOTS, 2048, 1024> g_kctr_tab;
-static unsigned* exl3i_kctr_for(void* stream, const void* key) {
+extern "C" unsigned* exl3i_kctr_for_shared(void* stream, const void* key) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
   return g_kctr_tab.lookup_or_alloc(dev, stream, key, EXL3I_KCTR_N, []() -> unsigned* {
@@ -651,6 +645,32 @@ extern "C" void exl3i_nt_freed(const void* base, int64_t bytes) {
   g_kctr_tab.freed(base, bytes);
 }
 
+extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, void* stream) {
+  Exl3r4dGemm arg = *p;
+  void* args[] = {&arg};
+  return hipLaunchKernel((const void*)exl3i_nt_prep_kernel<EXL3I_DEV_CB_MAD>, dim3(blocks), dim3(256), args, 0,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int exl3i_t2_gemm_go(const Exl3iGemm* q, unsigned grid, void* stream) {
+  Exl3iGemm arg = *q;
+  void* qargs[] = {&arg};
+  return hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<EXL3I_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)65536,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+}
+#else
+extern "C" unsigned* exl3i_kctr_for_shared(void* stream, const void* key);
+extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, void* stream);
+extern "C" int exl3i_t2_gemm_go(const Exl3iGemm* q, unsigned grid, void* stream);
+#endif
+static inline unsigned* exl3i_kctr_for(void* stream, const void* key) {
+  return exl3i_kctr_for_shared(stream, key);
+}
+
+#ifndef EXL3I_NT_ALL_NPW
+#define EXL3I_NT_ALL_NPW 0
+#endif
+
 template <class R>
 static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
@@ -661,18 +681,20 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false) {
     return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, true>
               : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, false, true>;
   }
-  if (ks) switch (npw) {
-    case 1: return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true>;
-    case 2: return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true>;
-    case 4: return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, true>;
-    default: return nullptr;
+  if (ks) {
+    if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true>;
+#if EXL3I_NT_ALL_NPW
+    if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true>;
+    if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, true>;
+#endif
+    return nullptr;
   }
-  switch (npw) {
-    case 1: return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1>;
-    case 2: return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1>;
-    case 4: return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1>;
-    default: return nullptr;
-  }
+  if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1>;
+#if EXL3I_NT_ALL_NPW
+  if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1>;
+  if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1>;
+#endif
+  return nullptr;
 }
 
 // The dense linear over one weight at rate policy R (any M, MT tiles past 16 rows, T2 from
@@ -716,8 +738,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
       (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    if (hipLaunchKernel((const void*)exl3i_nt_prep_kernel<R::CBV>, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
-                        (hipStream_t)stream) != hipSuccess)
+    if (exl3i_nt_prep_go(&p, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
       return RAD_E_DEVICE;
     const void* df = wdec_fn<R>();
     int nc = (int)(T2_CHUNK_BYTES / ((long long)K * 2)) / T2_BN * T2_BN;
@@ -731,8 +752,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
       if (hipLaunchKernel(df, dim3((unsigned)((tiles + 7) / 8)), dim3(256), qargs, 0, (hipStream_t)stream) != hipSuccess)
         return RAD_E_DEVICE;
       const unsigned grid = (unsigned)(((a->T + T2_BM - 1) / T2_BM) * (ncols / T2_BN));
-      if (hipLaunchKernel((const void*)exl3i_gemm_t2_kernel<R::CBV>, dim3(grid), dim3(256), qargs, (size_t)65536,
-                          (hipStream_t)stream) != hipSuccess)
+      if (exl3i_t2_gemm_go(&q, grid, stream) != RAD_OK)
         return RAD_E_DEVICE;
     }
     return RAD_OK;
@@ -746,8 +766,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    if (hipLaunchKernel((const void*)exl3i_nt_prep_kernel<R::CBV>, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0,
-                        (hipStream_t)stream) != hipSuccess)
+    if (exl3i_nt_prep_go(&p, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
       return RAD_E_DEVICE;
   }
   dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg), ks ? (unsigned)qa->ksn : 1u);
@@ -758,12 +777,11 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
 }
 #endif  // EXL3R4D_NCLS == 2 && !EXL3R4D_GD4
 
-// Every rate of codebook CB: integer K through Plan<BITS>, the rest through the plan table.
 template <int CB>
-static int exl3i_launch_cb(const Exl3iGemm* a, int npw, void* stream) {
+static int exl3i_launch_cb_int(const Exl3iGemm* a, int npw, void* stream) {
   const int m = a->m;
-  if (m < 2 || m > 128 || m % 2) return RAD_E_DTYPE;
-  if (m % 16 == 0) switch (m / 16) {
+  if (m < 16 || m > 128 || m % 16) return RAD_E_DTYPE;
+  switch (m / 16) {
     case 1: return exl3i_launch_t<RateInt<1, CB>>(a, npw, stream);
     case 2: return exl3i_launch_t<RateInt<2, CB>>(a, npw, stream);
     case 3: return exl3i_launch_t<RateInt<3, CB>>(a, npw, stream);
@@ -773,6 +791,12 @@ static int exl3i_launch_cb(const Exl3iGemm* a, int npw, void* stream) {
     case 7: return exl3i_launch_t<RateInt<7, CB>>(a, npw, stream);
     default: return exl3i_launch_t<RateInt<8, CB>>(a, npw, stream);
   }
+}
+
+template <int CB>
+static int exl3i_launch_cb_frac(const Exl3iGemm* a, int npw, void* stream) {
+  const int m = a->m;
+  if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return exl3i_launch_t<RateFrac<CB, 1>>(a, npw, stream);
   if (m < 80) return exl3i_launch_t<RateFrac<CB, 0>>(a, npw, stream);
   return exl3i_launch_t<RateFrac<CB, 2>>(a, npw, stream);

@@ -134,15 +134,15 @@ struct RateInt {
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
     static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
     // element order of the fragment: run 0 -> u[0], u[2]; run 1 -> u[1], u[3]
-    union { unsigned u[4]; v8h f; } x;
+    v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
       exl3i_hash_run<BITS, NW, CB>(w[r], shift[r], h);
-      x.u[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
-      x.u[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
+      xu[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
+      xu[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
     }
-    return x.f;
+    return __builtin_bit_cast(v8h, xu);
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
     unsigned p[4];
@@ -263,15 +263,15 @@ struct RateFrac {
   template <bool Q = false>
   __device__ __forceinline__ v8h decode(const unsigned (&w)[2][NW]) const {
     static_assert(!Q || CB == EXL3I_DEV_CB_MAD, "DQ is mad's");
-    union { unsigned u[4]; v8h f; } x;
+    v4u xu;
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       unsigned h[4];
       hashes(w[r], r, h);
-      x.u[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
-      x.u[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
+      xu[r] = exl3i_fin16x<CB, Q>(h[0], h[1]);
+      xu[2 + r] = exl3i_fin16x<CB, Q>(h[2], h[3]);
     }
-    return x.f;
+    return __builtin_bit_cast(v8h, xu);
   }
   __device__ __forceinline__ void decode8(const unsigned (&w)[2][NW], unsigned (&d)[2]) const {
     unsigned p[4];

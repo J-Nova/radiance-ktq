@@ -26,11 +26,13 @@
 #define EXL3_BLOCK 16
 
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+typedef _Float16 v4h __attribute__((ext_vector_type(4)));
 typedef _Float16 v2h __attribute__((ext_vector_type(2)));
 typedef float v8f __attribute__((ext_vector_type(8)));
 typedef float v4f __attribute__((ext_vector_type(4)));
 typedef unsigned v4u __attribute__((ext_vector_type(4)));
 typedef unsigned v2u __attribute__((ext_vector_type(2)));
+typedef unsigned long long v2ull __attribute__((ext_vector_type(2)));
 
 // Cache-policy hints (EXL3R4D_STH_XR / _H / _Y) of the routed ops' row stores, per buffer: XR the prep's rotated rows
 // (dead after the GEMM), H gate_up's h (read by down), Y down's y (read by the gather). Each is the th field's code
@@ -155,10 +157,10 @@ static __device__ __forceinline__ v2u rotate128_math(v2u xr, v2u sr, bool x_f16,
     for (int q = 0; q < 4; q++) v[q] = fmaf(v[q], sgn, x16_f(v[q]));
   }
   constexpr float RS = 0.08838834764831845f;
-  union { _Float16 h[4]; v2u u; } o;
+  v4h oh;
 #pragma unroll
-  for (int q = 0; q < 4; q++) o.h[q] = (_Float16)(v[q] * RS);
-  return o.u;
+  for (int q = 0; q < 4; q++) oh[q] = (_Float16)(v[q] * RS);
+  return __builtin_bit_cast(v2u, oh);
 }
 
 // ----------------------------------------------------------------------------- trellis decode
@@ -194,10 +196,8 @@ struct Plan {
 };
 
 static __device__ __forceinline__ v8h frag_lds(const _Float16* p) {  // fragA from LDS (halfs 0..3 and 8..11)
-  union { unsigned long long w[2]; v8h f; } x;
-  x.w[0] = *(const unsigned long long*)p;
-  x.w[1] = *(const unsigned long long*)(p + 8);
-  return x.f;
+  const v2ull x = {*(const unsigned long long*)p, *(const unsigned long long*)(p + 8)};
+  return __builtin_bit_cast(v8h, x);
 }
 
 static __device__ __forceinline__ v8f mma(v8h wf, v8h af, v8f c) {
@@ -462,7 +462,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           load_h8(w.svh + n0, sg);
           load_h8(w.svh + width + n0, su);
         }
-        union { _Float16 hv[8]; v4u u; } out;
+        v8h out_hv;
 #pragma unroll
         for (int e = 0; e < 8; e++) {
           float gv = (g[e] * RS) * sg[e], uv = (u[e] * RS) * su[e];
@@ -475,12 +475,13 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
           /* Keep version 1's silu bits; gelu_tanh matches libref's act_gelu_tanh and libr4d's encoder. */
           const float av = p.glu ? 0.5f * gv * (1.0f + tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv)))
                                  : gv * (1.0f / (1.0f + expf(-gv)));
-          out.hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
+          out_hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
         }
+        const v4u out_u = __builtin_bit_cast(v4u, out_hv);
         if (p.h_rot)  // v3 EPI 1: staged, rotated below with down's suh before it is stored
-          *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out.u;
+          *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
         else
-          st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out.u);
+          st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
         float r[8], sv[8];
         if constexpr (EPIC && OPW % 2 == 0) {  // each pair of the wave's tiles from one pass (even o computes, odd o reuses)
@@ -513,10 +514,10 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         }
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
         if (p.y_dt == 2) {  // the dense GEMM's f16 y
-          union { _Float16 hv[8]; v4u u; } oh;
+          v8h oh_hv;
 #pragma unroll
-          for (int e = 0; e < 8; e++) oh.hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
-          *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = oh.u;
+          for (int e = 0; e < 8; e++) oh_hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
+          *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
         } else if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
           v4f o0, o1;
 #pragma unroll
