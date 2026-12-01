@@ -13,6 +13,13 @@ Published EXL3-V3 `.rad` quantizations ready for this plugin pack:
 | **Gemma 4 31B** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
 | **Gemma 4 12B** | [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
 | **Nemotron 3.5 Bolt E4B** | [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
+| **Gemma 4 26B-A4B** | soon | `gemma4_exl3.so`, `exl3i.so` |
+| **Ornith 1.5 35B-A3B** | soon | `qwen35moe_exl3.so`, `exl3i.so` |
+| **Ornith 1.5 9B** | soon | `qwen35_exl3.so`, `exl3i.so` |
+| **Ling 3.0 Flash Sante** | soon | `bailing_exl3.so`, `exl3i.so` |
+| **LingSante 3.1 Air VL** | soon | `bailing_exl3.so`, `exl3i.so` |
+| **Nemotron 3.5 Bolt 74B-A9B** | soon | `nemotronh_exl3.so`, `exl3i.so` |
+| **Ripple 65B Preview** | soon | planned (`exl3i.so`) |
 
 ## Quick Start
 
