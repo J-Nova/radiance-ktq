@@ -1066,11 +1066,18 @@ struct Dfly {
                                     {}, {}, { cidx });
                     HY4_NEED(st.op_csab, "iota (period)");
                 }
-                st.op_couple = mk(b, "mtp_couple_propose",
-                                  { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
-                                    RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
-                                    RAD_F64("q_temp", q_temp) },
-                                  {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                if (q_temp == 1.0) {
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth) },
+                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                } else {
+                    st.op_couple = mk(b, "mtp_couple_propose",
+                                      { RAD_RANGE("M", 1, S), RAD_INT("n_vocab", s.n_vocab),
+                                        RAD_INT("round", k + 1), RAD_INT("max_rounds", depth),
+                                        RAD_F64("q_temp", q_temp) },
+                                      {}, { cidx, cval, couple_draws }, { cidx, couple_state });
+                }
                 HY4_NEED(st.op_couple, "mtp_couple_propose");
             }
             st.op_tok = decl_copy(b, S, 1, RAD_I32, cidx, tokens);
