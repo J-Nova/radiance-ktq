@@ -19,9 +19,9 @@ Out-of-tree Radiance architecture plugin for Nemotron-H (`nemotron_h_omni` / `ne
 
 Three `keptn` Nemotron 74B-A9B repositories exist on Hugging Face:
 
-1. `keptn/nemotron-3.5-bolt-74b-a9b-iq8r` — `.rad` v1.1 (`i8` `fwht128` `g128` experts, IQ8R trunk, `i8` DFlash2, BF16 LiLiCorr; built from `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16` + `24GB-LiLiCorr`).
-2. `keptn/nemotron-3.5-bolt-74b-a9b-w4a8` — `.rad` v1.1 (`w4nl` `g64` experts, `i8` `g128` trunk, `i8` DFlash2, BF16 LiLiCorr; built from `BF16` + `24GB-LiLiCorr`).
-3. `keptn/nemotron-3.5-bolt-74b-iq2-nvidia` — `.rad` v1.0 (legacy ModelOpt `IQ2_XXS`/`Q8_0`/`NVFP4` + BF16 LiLiCorr; built from `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` + `24GB-LiLiCorr`).
+1. `keptn/nemotron-3.5-bolt-74b-a9b-iq8r`: `.rad` v1.1 (`i8` `fwht128` `g128` experts, IQ8R trunk, `i8` DFlash2, BF16 LiLiCorr; built from `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16` + `24GB-LiLiCorr`).
+2. `keptn/nemotron-3.5-bolt-74b-a9b-w4a8`: `.rad` v1.1 (`w4nl` `g64` experts, `i8` `g128` trunk, `i8` DFlash2, BF16 LiLiCorr; built from `BF16` + `24GB-LiLiCorr`).
+3. `keptn/nemotron-3.5-bolt-74b-iq2-nvidia`: `.rad` v1.0 (legacy ModelOpt `IQ2_XXS`/`Q8_0`/`NVFP4` + BF16 LiLiCorr; built from `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB` + `24GB-LiLiCorr`).
 
 Coverage rules:
 
