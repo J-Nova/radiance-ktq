@@ -1,8 +1,8 @@
 # nemotron-3.5-bolt-74b-a9b-exl3.recipe -- NVIDIA Nemotron-3.5-Bolt-74B-A9B (nemotron_h_omni /
 # nemotron_h_puzzle) over an EXL3-V3 output level <level>.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py \
+#   tools/exl3_level_stamp.py <level>        # once, before converting
+#   tools/exl3_recipe_check.py \
 #       --recipe plugins/exl3quant/recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> [--draft-model <lilicorr-checkpoint>] \
 #       --recipe plugins/exl3quant/recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe \

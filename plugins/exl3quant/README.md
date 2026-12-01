@@ -4,7 +4,7 @@ Output plugin: `quantizers/exl3quant.so` (Plugin ABI 46).
 
 One codebook: **mad**.
 
-The quantiser called by EXL3-V3 recipes for `qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, and `bailing_exl3`. It
+The quantiser called by EXL3-V3 recipes for `qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, and `nemotronh_exl3`. It
 does not quantise: it IMPORTS. An EXL3-V3 quantiser writes a level directory of fractional-rate trellises in
 exllamav3's layout, plus an optional `stamp.json`. This plugin reads a level from `src=DIR` into the `exl3i` encoding
 (`common/exl3import/include/exl3i_encoding.h`), bit for bit. What it adds over the source is the container: the name
@@ -94,7 +94,8 @@ the weight's, a `rate=` that disagrees with the trellis, a stacked weight whose 
 cmake -S . -B build-exl3quant -G Ninja \
   -DCMAKE_PREFIX_PATH=/path/to/radiance-install \
   -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QWEN35=OFF \
-  -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
+  -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF \
+  -DEXL3_BUILD_NEMOTRONH=OFF
 cmake --build build-exl3quant -j
 ctest --test-dir build-exl3quant -L host --output-on-failure
 ```
