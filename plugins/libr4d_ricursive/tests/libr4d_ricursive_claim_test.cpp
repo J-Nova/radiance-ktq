@@ -62,7 +62,8 @@ void claims(const std::string& so) {
     }
     check(con_fn != nullptr && con_fn(0) == 1 && con_fn(5) == 1 && con_fn(6) == 0,
           "rad_kernel_concurrent");
-    check(chn_fn != nullptr && chn_fn(0) == 0, "rad_kernel_chain == 0");
+    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(5) == 2 && chn_fn(6) == 0,
+          "rad_kernel_chain == 2");
     check(col_fn != nullptr && col_fn(0) == 0, "rad_kernel_collective == 0");
     dlclose(h);
 }

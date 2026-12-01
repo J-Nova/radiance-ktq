@@ -1005,6 +1005,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     if (dflash_kind(meta) == 2) {
         int64_t bs = 0;
         RAD_ARCH_TRY(read_dflash_trained_block(meta, &bs));

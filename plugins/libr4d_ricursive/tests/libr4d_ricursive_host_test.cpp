@@ -218,9 +218,11 @@ TEST(kernel_rows_and_constraints_are_valid) {
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
         CHECK(k->launch != nullptr);
         CHECK_EQ(rad_kernel_concurrent(i), 1);
-        CHECK_EQ(rad_kernel_chain(i), 0);
+        CHECK_EQ(rad_kernel_chain(i), 2);
         CHECK_EQ(rad_kernel_collective(i), 0);
     }
+    CHECK_EQ(rad_kernel_chain(-1), 0);
+    CHECK_EQ(rad_kernel_chain(rad_kernel_count()), 0);
 
     const RadKernelInfo* abf = find_kernel("attn_window_h128_gqa10_bf16kv");
     const RadKernelInfo* ai8 = find_kernel("attn_window_h128_gqa10_i8kv");

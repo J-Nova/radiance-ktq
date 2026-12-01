@@ -210,6 +210,11 @@ void test_bf16_declare_and_step() {
     FORCE_TOK_EXL3I = 0;
     MetaBuild mb;
     RadModelMeta* m = mb.build(5, 256, 20, 2, 512, 512);
+    {
+        RadArchProbe pr{};
+        assert(ricursive_exl3::probe(m, &pr) == RAD_OK);
+        assert(pr.shape_probe_ok == 1 && pr.chain_pays == RAD_CHAIN_ALWAYS);
+    }
 
     for (uint32_t kv_dt : { RAD_BF16, RAD_I8 }) {
         RadBuilder b{};
@@ -440,6 +445,7 @@ void test_dflash2_ricursive() {
     {
         RadArchProbe pr{};
         assert(ricursive_exl3::probe(mb.refresh(), &pr) == RAD_OK);
+        assert(pr.shape_probe_ok == 1 && pr.chain_pays == RAD_CHAIN_ALWAYS);
         assert(pr.draft_depth == 15 && pr.draft_depth_fixed == 1);
 
         mb.set("draft.dflash_config.block_size", "1");

@@ -12,6 +12,7 @@
 #include "r4d_plugin.h"
 #include "r4d_common.h"
 #include "r4d_launch.h"
+#include "r4d_chain.h"
 
 namespace {
 
@@ -29,7 +30,7 @@ __device__ __forceinline__ uint16_t bf16_rtne_quiet(float f) {
     return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-__global__ __launch_bounds__(kValresThreads) void valres_lerp_kernel(
+__device__ __forceinline__ void valres_lerp_body(
     const uint16_t* __restrict__ vr, long long vr_ld,
     const uint16_t* __restrict__ nm, long long nm_ld,
     const void*     __restrict__ lam, uint32_t lam_dt,
@@ -50,7 +51,7 @@ __global__ __launch_bounds__(kValresThreads) void valres_lerp_kernel(
     }
 }
 
-__global__ __launch_bounds__(kValresThreads) void valres_lerp_vec8_kernel(
+__device__ __forceinline__ void valres_lerp_vec8_body(
     const uint16_t* __restrict__ vr, long long vr_ld,
     const uint16_t* __restrict__ nm, long long nm_ld,
     const void*     __restrict__ lam, uint32_t lam_dt,
@@ -78,6 +79,50 @@ __global__ __launch_bounds__(kValresThreads) void valres_lerp_vec8_kernel(
         }
         o_row[i] = vo;
     }
+}
+
+__global__ __launch_bounds__(kValresThreads) void valres_lerp_kernel(
+    const uint16_t* __restrict__ vr, long long vr_ld,
+    const uint16_t* __restrict__ nm, long long nm_ld,
+    const void*     __restrict__ lam, uint32_t lam_dt,
+    uint16_t*       __restrict__ out, long long o_ld,
+    uint32_t hidden)
+{
+    valres_lerp_body(vr, vr_ld, nm, nm_ld, lam, lam_dt, out, o_ld, hidden);
+}
+
+__global__ __launch_bounds__(kValresThreads) void r4dchain_valres_lerp(
+    const uint16_t* __restrict__ vr, long long vr_ld,
+    const uint16_t* __restrict__ nm, long long nm_ld,
+    const void*     __restrict__ lam, uint32_t lam_dt,
+    uint16_t*       __restrict__ out, long long o_ld,
+    uint32_t hidden)
+{
+    r4d_chain_wait();
+    valres_lerp_body(vr, vr_ld, nm, nm_ld, lam, lam_dt, out, o_ld, hidden);
+    r4d_chain_done();
+}
+
+__global__ __launch_bounds__(kValresThreads) void valres_lerp_vec8_kernel(
+    const uint16_t* __restrict__ vr, long long vr_ld,
+    const uint16_t* __restrict__ nm, long long nm_ld,
+    const void*     __restrict__ lam, uint32_t lam_dt,
+    uint16_t*       __restrict__ out, long long o_ld,
+    uint32_t hidden8)
+{
+    valres_lerp_vec8_body(vr, vr_ld, nm, nm_ld, lam, lam_dt, out, o_ld, hidden8);
+}
+
+__global__ __launch_bounds__(kValresThreads) void r4dchain_valres_lerp_vec8(
+    const uint16_t* __restrict__ vr, long long vr_ld,
+    const uint16_t* __restrict__ nm, long long nm_ld,
+    const void*     __restrict__ lam, uint32_t lam_dt,
+    uint16_t*       __restrict__ out, long long o_ld,
+    uint32_t hidden8)
+{
+    r4d_chain_wait();
+    valres_lerp_vec8_body(vr, vr_ld, nm, nm_ld, lam, lam_dt, out, o_ld, hidden8);
+    r4d_chain_done();
 }
 
 }  /* namespace */
@@ -114,26 +159,47 @@ extern "C" int r4d_rad_valres_lerp(const RadArgs* a, RadStream s) {
     if (M_o > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
     if (M_o == 0) return RAD_OK;
 
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M_o <= 64;
     const bool vec8 = (hidden % 8 == 0) &&
                       r4d_aligned(vr->data, 16) && r4d_aligned(nm->data, 16) &&
                       r4d_aligned(out->data, 16) &&
                       (vr_ld % 8 == 0) && (nm_ld % 8 == 0) && (o_ld % 8 == 0);
     if (vec8) {
-        R4D_KLAUNCH(valres_lerp_vec8_kernel,
-                    dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
-                    (const uint16_t*)vr->data, vr_ld,
-                    (const uint16_t*)nm->data, nm_ld,
-                    lam->data, lam->dtype,
-                    (uint16_t*)out->data, o_ld,
-                    (uint32_t)(hidden / 8));
+        if (chain) {
+            R4D_KLAUNCH(r4dchain_valres_lerp_vec8,
+                        dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
+                        (const uint16_t*)vr->data, vr_ld,
+                        (const uint16_t*)nm->data, nm_ld,
+                        lam->data, lam->dtype,
+                        (uint16_t*)out->data, o_ld,
+                        (uint32_t)(hidden / 8));
+        } else {
+            R4D_KLAUNCH(valres_lerp_vec8_kernel,
+                        dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
+                        (const uint16_t*)vr->data, vr_ld,
+                        (const uint16_t*)nm->data, nm_ld,
+                        lam->data, lam->dtype,
+                        (uint16_t*)out->data, o_ld,
+                        (uint32_t)(hidden / 8));
+        }
     } else {
-        R4D_KLAUNCH(valres_lerp_kernel,
-                    dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
-                    (const uint16_t*)vr->data, vr_ld,
-                    (const uint16_t*)nm->data, nm_ld,
-                    lam->data, lam->dtype,
-                    (uint16_t*)out->data, o_ld,
-                    (uint32_t)hidden);
+        if (chain) {
+            R4D_KLAUNCH(r4dchain_valres_lerp,
+                        dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
+                        (const uint16_t*)vr->data, vr_ld,
+                        (const uint16_t*)nm->data, nm_ld,
+                        lam->data, lam->dtype,
+                        (uint16_t*)out->data, o_ld,
+                        (uint32_t)hidden);
+        } else {
+            R4D_KLAUNCH(valres_lerp_kernel,
+                        dim3((uint32_t)M_o), dim3(kValresThreads), (hipStream_t)s,
+                        (const uint16_t*)vr->data, vr_ld,
+                        (const uint16_t*)nm->data, nm_ld,
+                        lam->data, lam->dtype,
+                        (uint16_t*)out->data, o_ld,
+                        (uint32_t)hidden);
+        }
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }

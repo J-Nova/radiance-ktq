@@ -239,8 +239,8 @@ extern "C" int rad_kernel_concurrent(int i) {
     return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
 }
 
-extern "C" int rad_kernel_chain(int) {
-    return 0;
+extern "C" int rad_kernel_chain(int i) {
+    return (i >= 0 && i < rad_kernel_count()) ? 2 : 0;
 }
 
 extern "C" int rad_kernel_collective(int) {

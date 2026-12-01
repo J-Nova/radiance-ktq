@@ -21,9 +21,22 @@ __global__ __launch_bounds__(DFC_THREADS) void r4d_dflash_conv_kernel(
                                       blockmask, blockIdx.y, hv);
 }
 
+template <int TAPS, int GROUP>
+__global__ __launch_bounds__(DFC_THREADS) void r4dchain_dflash_conv(
+    const r4d_u16* __restrict__ x, const r4d_u16* __restrict__ delta,
+    const r4d_u16* __restrict__ base, r4d_u16* __restrict__ out,
+    int H, int dpitch, int NG, int vpr, int blockmask)
+{
+    r4d_chain_wait();
+    const int hv = blockIdx.x * DFC_THREADS + threadIdx.x;
+    r4d_dflash_conv_body<TAPS, GROUP>(x, delta, base, out, H, dpitch, NG, vpr,
+                                      blockmask, blockIdx.y, hv);
+    r4d_chain_done();
+}
+
 static int dflash_conv_t4_launch(const void* x, const void* delta, const void* base, void* out,
                                  int T, int H, int dpitch, int NG, int taps, int group,
-                                 int block_size, void* stream)
+                                 int block_size, void* stream, bool chain)
 {
     if (taps != 4 || group != 16) return -1;
     if (H <= 0 || H % (group * DFC_VEC) || NG != H / group) return -1;
@@ -32,10 +45,17 @@ static int dflash_conv_t4_launch(const void* x, const void* delta, const void* b
 
     const int vpr = H / DFC_VEC;
     dim3 grid((vpr + DFC_THREADS - 1) / DFC_THREADS, T), blk(DFC_THREADS);
-    hipLaunchKernelGGL((r4d_dflash_conv_kernel<4, 16>),
-                       grid, blk, 0, (hipStream_t)stream,
-                       (const r4d_u16*)x, (const r4d_u16*)delta, (const r4d_u16*)base,
-                       (r4d_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+    if (chain) {
+        hipLaunchKernelGGL((r4dchain_dflash_conv<4, 16>),
+                           grid, blk, 0, (hipStream_t)stream,
+                           (const r4d_u16*)x, (const r4d_u16*)delta, (const r4d_u16*)base,
+                           (r4d_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+    } else {
+        hipLaunchKernelGGL((r4d_dflash_conv_kernel<4, 16>),
+                           grid, blk, 0, (hipStream_t)stream,
+                           (const r4d_u16*)x, (const r4d_u16*)delta, (const r4d_u16*)base,
+                           (r4d_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+    }
     return (int)hipGetLastError();
 }
 
@@ -84,6 +104,7 @@ extern "C" int r4d_rad_dflash_conv_t4(const RadArgs* a, RadStream s) {
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(bs->data, 16) || !r4d_aligned(o->data, 16))
         return R4D_NO(RAD_E_ALIGN);
 
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
     return R4D_RAW(dflash_conv_t4_launch(x->data, d->data, bs->data, o->data, (int)T,
-                                         (int)H, (int)dpitch, NG, taps, group, bsz, s));
+                                         (int)H, (int)dpitch, NG, taps, group, bsz, s, chain));
 }
