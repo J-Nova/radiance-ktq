@@ -39,15 +39,21 @@ EXL3_STEMS = {
 EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output")
 
 EXL3_STEMS_LING = {
-    "attn_qkv":    ["attention.qkv_proj"],
-    "attn_q":      ["attention.q_proj"],
-    "attn_q_a":    ["attention.q_a_proj"],
-    "attn_q_b":    ["attention.q_b_proj"],
-    "attn_forget": ["attention.f_proj"],
-    "attn_gate":   ["attention.g_proj"],
-    "attn_output": ["attention.o_proj", "attention.dense"],
-    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
-    "ffn_down":    ["mlp.down_proj"],
+    "attn_qkvfg":        ["attention.qkvfg_proj", "attention.qkv_proj",
+                          "attention.f_proj", "attention.g_proj"],
+    "attn_qkv":          ["attention.qkv_proj"],
+    "attn_fg":           ["attention.f_proj", "attention.g_proj"],
+    "attn_q":            ["attention.q_proj"],
+    "attn_q_a":          ["attention.q_a_proj"],
+    "attn_q_b":          ["attention.q_b_proj"],
+    "attn_forget":       ["attention.f_proj"],
+    "attn_gate":         ["attention.g_proj"],
+    "attn_output":       ["attention.o_proj", "attention.dense"],
+    "ffn_gate_up":       ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_down":          ["mlp.down_proj"],
+    "ffn_gate_up_shexp": ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj",
+                          "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"],
+    "ffn_down_shexp":    ["mlp.shared_experts.down_proj", "mlp.shared_expert.down_proj"],
 }
 
 EXL3_STEMS_NEMOTRONH = {
@@ -558,6 +564,10 @@ def main(argv):
             for ln in level_names:
                 if ln.endswith(".attention.g_proj.trellis"):
                     skip_head_gate.add(ln[:-len(".trellis")] + ".weight")
+                elif ln.endswith(".attention.qkvfg_proj.trellis"):
+                    skip_head_gate.add(
+                        ln[:-len("attention.qkvfg_proj.trellis")] + "attention.g_proj.weight"
+                    )
         for g in globs:
             # Each * in a tensor glob stands for one dotted segment (layer or expert index),
             # never crossing '.' (so layers.*.norm.weight does not match layers.*.mixer.norm.weight).

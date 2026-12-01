@@ -1781,7 +1781,9 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * block). Probing it as the view (reads_x, not probed_i8) makes the SwiGLU producer write
          * the bf16 plane below; with no adapter the probe stays the int8 one. */
         sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
-        if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
+        Geom sh_dn_g = g;
+        if (!w.sff.cq() && !w.sff.cs()) sh_dn_g.w_bf16 = true;
+        if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, sh_dn_g, down_base, { shared_down }));
         RadEncoding sh_dn_enc{}, sh_gu_enc{};
         sh_dn_exl3 = weight_enc(b, down_wn, &sh_dn_enc) && rad_enc_is(&sh_dn_enc, EXL3I_SCHEME);
         if (sh_dn_exl3) sh_down.reads_x = true;   /* exl3i_dense reads BF16 sff.x, never q8/fp8 */
@@ -1820,7 +1822,9 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                       wt_sh_gu, w.h.x, w.sgu);
             if (!op_sh_gu) return RAD_E_INVAL;
         } else {
-            RAD_ARCH_TRY(sh_gate_up.declare(b, nm, g, gu_base,
+            Geom sh_gu_g = g;
+            if (!w.h.cq() && !w.h.cs()) sh_gu_g.w_bf16 = true;
+            RAD_ARCH_TRY(sh_gate_up.declare(b, nm, sh_gu_g, gu_base,
                                             2 * c.n_ff_shared, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
                                             { shared_gate, shared_up },
                                             w.h, w.sgu, c.rows,
@@ -1853,7 +1857,7 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                       wt_sh_dn, w.sff.x, w.sout);
             if (!op_sh_dn) return RAD_E_INVAL;
         } else {
-            RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
+            RAD_ARCH_TRY(sh_down.declare(b, nm, sh_dn_g, down_base,
                                          g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
                                          { shared_down },
                                          w.sff, w.sout, c.rows, {},

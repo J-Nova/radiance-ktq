@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <climits>
 #include <algorithm>
 #include <initializer_list>
 #include <rad_abi.h>
@@ -113,6 +115,8 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                                  int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0) {
     if (!b || !name || !out || world < 1 || span_total < 0 ||
         n_parts < 0 || n_parts > RAD_MAX_ROW_PARTS || (n_parts > 0 && !parts))
+        return RAD_E_INVAL;
+    if (n_parts > 0 && span_total > INT64_MAX / n_parts)
         return RAD_E_INVAL;
     const bool spanned = span_total > 0;
     if (spanned) {

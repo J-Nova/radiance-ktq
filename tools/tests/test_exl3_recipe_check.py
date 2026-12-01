@@ -534,6 +534,133 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res_l.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
 
+    def test_ling_exl3_shared_experts_and_kda_fusion(self):
+        base_recipe = RECIPES_DIR / "ling-30-flash-sante-exl3.recipe"
+
+        # 1. Replace shared experts cast rules with exl3i and fuse KDA with attn_qkv + attn_fg.
+        fg_lines = []
+        for line in base_recipe.read_text(encoding="utf-8").splitlines():
+            if line.startswith("blk.*.attn_forget.weight "):
+                fg_lines.append("blk.*.attn_fg.weight             exl3i  src=<level> codebook=mad")
+            elif line.startswith("blk.*.attn_gate.weight "):
+                continue
+            elif line.startswith("blk.*.ffn_gate_up_shexp.weight "):
+                fg_lines.append("blk.*.ffn_gate_up_shexp.weight   exl3i  src=<level> codebook=mad")
+            elif line.startswith("blk.*.ffn_down_shexp.weight "):
+                fg_lines.append("blk.*.ffn_down_shexp.weight      exl3i  src=<level> codebook=mad")
+            else:
+                fg_lines.append(line)
+
+        fg_level_bases = [
+            "model.layers.0.attention.qkv_proj",
+            "model.layers.0.attention.f_proj",
+            "model.layers.0.attention.g_proj",
+            "model.layers.0.attention.o_proj",
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.down_proj",
+            "model.layers.1.attention.q_proj",
+            "model.layers.1.attention.dense",
+            "model.layers.1.mlp.shared_experts.gate_proj",
+            "model.layers.1.mlp.shared_experts.up_proj",
+            "model.layers.1.mlp.shared_experts.down_proj",
+            "model.layers.1.mlp.experts.0.gate_proj",
+            "model.layers.1.mlp.experts.0.up_proj",
+            "model.layers.1.mlp.experts.0.down_proj",
+            "model.layers.2.eh_proj",
+            "lm_head",
+        ]
+        fg_level = [t for b in fg_level_bases for t in _roles(b)]
+        ling_ckpt = [
+            "model.word_embeddings.weight",
+            "model.norm.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.attention.b_proj.weight",
+            "model.layers.0.attention.q_conv1d.weight",
+            "model.layers.0.attention.k_conv1d.weight",
+            "model.layers.0.attention.v_conv1d.weight",
+            "model.layers.0.attention.A_log",
+            "model.layers.0.attention.dt_bias",
+            "model.layers.0.attention.o_norm.weight",
+            "model.layers.1.attention.kv_a_proj_with_mqa.weight",
+            "model.layers.1.attention.kv_a_layernorm.weight",
+            "model.layers.1.attention.kv_b_proj.weight",
+            "model.layers.1.attention.g_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.gate.expert_bias",
+            "model.layers.2.enorm.weight",
+            "model.layers.2.hnorm.weight",
+            "model.layers.2.final_layernorm.weight",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            fg_recipe = Path(tmp) / "ling-fg-shexp.recipe"
+            fg_recipe.write_text("\n".join(fg_lines) + "\n", encoding="utf-8")
+            lvl, ckpt = _write_pair(tmp, fg_level, ling_ckpt)
+            res_fg = _run_cli("--recipe", str(fg_recipe), lvl, ckpt)
+        self.assertEqual(res_fg.returncode, 0, res_fg.stderr + res_fg.stdout)
+        self.assertIn("layout:     ling (mtp layer 2)\n", res_fg.stdout)
+        self.assertIn("blk.*.attn_fg.weight              exl3i  ->   6 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->   6 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("blk.*.ffn_down_shexp.weight       exl3i  ->   3 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res_fg.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_fg.stdout)
+
+        # 2. Test 3-way attn_qkvfg (both direct qkvfg_proj and split qkv_proj+f_proj+g_proj),
+        #    singular shared_expert fallback, and KDA g_proj skipping in attn_head_gate.
+        qkvfg_lines = []
+        for line in fg_lines:
+            if line.startswith("blk.*.attn_qkv.weight "):
+                qkvfg_lines.append("blk.*.attn_qkvfg.weight          exl3i  src=<level> codebook=mad")
+            elif line.startswith("blk.*.attn_fg.weight "):
+                continue
+            else:
+                qkvfg_lines.append(line)
+
+        direct_bases = [
+            "model.layers.0.attention.qkvfg_proj",
+            "model.layers.0.attention.o_proj",
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.down_proj",
+            "model.layers.1.attention.q_proj",
+            "model.layers.1.attention.dense",
+            "model.layers.1.mlp.shared_expert.gate_proj",
+            "model.layers.1.mlp.shared_expert.up_proj",
+            "model.layers.1.mlp.shared_expert.down_proj",
+            "model.layers.1.mlp.experts.0.gate_proj",
+            "model.layers.1.mlp.experts.0.up_proj",
+            "model.layers.1.mlp.experts.0.down_proj",
+            "model.layers.2.eh_proj",
+            "lm_head",
+        ]
+        direct_level = [t for b in direct_bases for t in _roles(b)]
+        ckpt_with_kda_g = ling_ckpt + ["model.layers.0.attention.g_proj.weight"]
+        with tempfile.TemporaryDirectory() as tmp:
+            qkvfg_recipe = Path(tmp) / "ling-qkvfg.recipe"
+            qkvfg_recipe.write_text("\n".join(qkvfg_lines) + "\n", encoding="utf-8")
+            d1 = Path(tmp) / "direct"
+            d1.mkdir()
+            lvl1, ckpt1 = _write_pair(d1, direct_level, ckpt_with_kda_g)
+            res_direct = _run_cli("--recipe", str(qkvfg_recipe), lvl1, ckpt1)
+
+            d2 = Path(tmp) / "split"
+            d2.mkdir()
+            lvl2, ckpt2 = _write_pair(d2, fg_level, ling_ckpt)
+            res_split = _run_cli("--recipe", str(qkvfg_recipe), lvl2, ckpt2)
+
+        self.assertEqual(res_direct.returncode, 0, res_direct.stderr + res_direct.stdout)
+        self.assertIn("blk.*.attn_qkvfg.weight           exl3i  ->   3 tensor(s) from the level", res_direct.stdout)
+        self.assertIn("blk.*.attn_head_gate.weight       cast   ->   1 tensor(s) from the checkpoint", res_direct.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->   6 tensor(s) from the level", res_direct.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res_direct.stdout)
+        self.assertIn("nothing takes 1 of the checkpoint's tensors:\n  model.layers.0.attention.g_proj.weight", res_direct.stdout)
+
+        self.assertEqual(res_split.returncode, 0, res_split.stderr + res_split.stdout)
+        self.assertIn("blk.*.attn_qkvfg.weight           exl3i  ->   9 tensor(s) from the level", res_split.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res_split.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_split.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
