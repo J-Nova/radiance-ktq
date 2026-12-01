@@ -190,7 +190,11 @@ struct Plan {
       const int de = (e3 - 1) >> 5;              // word holding that bit
       shift[r] = (unsigned)(32 * (de + 1) - e3);
 #pragma unroll
-      for (int x = 0; x < NW; x++) woff[r][x] = (de - (NW - 1) + x + WORDS) % WORDS;
+      for (int x = 0; x < NW; x++) {
+        /* Wrap in VGPR math without an SGPR select, avoiding VALU-to-SALU wait hazards. */
+        const int d = de - (NW - 1) + x;
+        woff[r][x] = d + ((d >> 31) & WORDS);
+      }
     }
   }
 };
