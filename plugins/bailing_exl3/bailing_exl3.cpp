@@ -1117,6 +1117,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     *out = RadArchProbe{};
     if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = BailingMtpExl3::kDepth;
     out->shape_probe_ok = 1;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 

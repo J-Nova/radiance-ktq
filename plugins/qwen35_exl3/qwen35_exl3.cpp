@@ -438,6 +438,7 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     const int kind = dflash_kind(meta);
     if (kind == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");

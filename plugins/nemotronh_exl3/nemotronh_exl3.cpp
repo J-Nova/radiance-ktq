@@ -958,6 +958,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "LiLiCorr")) {
         const long long bs = rad_meta_geti(

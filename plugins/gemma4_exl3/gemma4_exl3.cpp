@@ -4466,9 +4466,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * DFlash2 one too (rad_block_dflash2.h). */
     (void)gemma4::dflash_probe(meta, out);
     (void)gemma4::dflash2_probe(meta, out);
-    /* Chained launches as gemma4_bf16: the EXL3 trunk linears (plugin/exl3i) have no chained forms and
-     * keep the barrier, but every other decode row (norms, junctions, attention, the head) chains,
-     * and the core runs a chainable row chained only where its chained form exists. */
+    /* Chained launches as gemma4_bf16: exl3i emits r4dchain forms at decode/verify heights, so
+     * trunk linears, actq, MoE experts, norms, junctions, attention, and the head all chain. */
     out->chain_pays = RAD_CHAIN_ALWAYS;
     /* The tower's pooling window, so a pass size the core picks itself is whole windows. */
     if (Gemma4Vision::present(meta)) {
