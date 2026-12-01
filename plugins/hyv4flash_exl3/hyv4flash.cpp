@@ -1653,17 +1653,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * The sparse latent group can stream (--kv-resident): the attention declares the streamed store
  * and the resolve (hyv4flash_attn.h).
  *
- * No draft depth: DFly2 serves 1 to 5 (hyv4flash_dfly.h), but what a draft pass costs against a
- * verify row is not measured (kernels/dfly2.md §9, R-2), so `--num-speculative-tokens auto` keeps
- * speculation off and a deployment asks for the depth it wants.
- *
- * With DFly2 in the container the depth is fixed in the sense the core reads it for
- * `--draft-suffix`: the block is the verify window (block = max_spec + 1), so a suffix chain is
- * cut to num-speculative-tokens rather than widening the window past the block, which DFly2 would
- * decline (kernels/dfly2.md §8.4). With no depth stated, `auto` and rad-convert are unaffected. */
+ * DFly2 default depth: DFly2 was trained at 5 proposals and serves 1 to 5 (hyv4flash_dfly.h).
+ * Report draft_depth = 5 and draft_depth_fixed = 1 when the container holds DFly2 layers so
+ * `--num-speculative-tokens auto` enables DFly2 at depth 5 and rad-convert declares DFly2 weights
+ * at max_spec = 5. Explicit `--num-speculative-tokens N` still overrides it. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
-    out->draft_depth_fixed = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
+    const int has_dfly = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
+    out->draft_depth = has_dfly ? 5 : 0;
+    out->draft_depth_fixed = has_dfly;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->kv_stream_ok = 1;
     /* The gated streams are projected after every block's write (HcProject). */
