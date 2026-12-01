@@ -16,7 +16,8 @@
 # Kept BF16 / F32 from the checkpoint:
 # - KDA b_proj (attn_beta), q/k/v conv1d, A_log, dt_bias, o_norm.
 # - MLA kv_a_proj_with_mqa, kv_a_layernorm, kv_b_proj, and 32-row g_proj (attn_head_gate).
-# - Shared experts, sigmoid router weight and expert_bias, RMSNorms, and token embeddings.
+# - Shared experts (BF16 default below; per-recipe exl3i src=<level> codebook=mad is also supported),
+#   sigmoid router weight and expert_bias, RMSNorms, and token embeddings.
 # Note: EXL3I MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
@@ -53,6 +54,7 @@ blk.*.attn_kv_b.weight           cast   dtype=bf16
 blk.*.attn_head_gate.weight      cast   dtype=bf16
 blk.*.glm_router.weight          cast   dtype=f32
 blk.*.glm_router.correction      cast   dtype=f32
+# Set ffn_gate_up_shexp / ffn_down_shexp to exl3i src=<level> codebook=mad to quantize shared experts.
 blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
 blk.*.ffn_down_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16

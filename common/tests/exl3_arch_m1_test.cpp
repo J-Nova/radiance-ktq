@@ -88,6 +88,103 @@ static void test_decl_exl3_weight_span_col() {
     std::printf("  -> OK\n");
 }
 
+static void test_decl_exl3_weight_span_row_parts() {
+    std::printf("[TEST] Checking decl_exl3_weight_span RAD_SHARD_ROW with n_parts and BF16 fallback...\n");
+    RadEncoding enc_gu{}, enc_odd{};
+    assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 1536, 2560, &enc_gu) == RAD_OK);
+    assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 1520, 2560, &enc_odd) == RAD_OK);
+
+    auto make_builder = [&](bool with_exl3) {
+        RadBuilder b{};
+        if (with_exl3) {
+            b.encs.push_back({ "blk.2.ffn_gate_up_shexp.weight", enc_gu });
+            b.encs.push_back({ "blk.3.ffn_gate_up_shexp.weight", enc_odd });
+        }
+        return b;
+    };
+
+    /* TP4 uneven 768-per-part split on stacked exl3i: rank 0 [0, 256), rank 3 [640, 768) */
+    {
+        RadBuilder b = make_builder(true);
+        rad::exl3::Exl3DenseWeight w{};
+        const int64_t parts[2] = { 256, 256 };
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts,
+                                                &w, 4, 0, 256, 768) == RAD_OK);
+        assert(w.is_exl3i && w.w_suh1 != 0);
+        const RecWeight& rc = b.weights[w.w_codes - 1];
+        const RecWeight& rv = b.weights[w.w_svh - 1];
+        const RecWeight& rs = b.weights[w.w_suh - 1];
+        const RecWeight& rs1 = b.weights[w.w_suh1 - 1];
+        assert(rc.d.shard == RAD_SHARD_ROW && rc.d.n_row_parts == 2 && rc.n_part_spans == 2);
+        assert(rc.part_lo[0] == 0 && rc.part_hi[0] == 16 && rc.part_total[0] == 48);
+        assert(rc.part_lo[1] == 0 && rc.part_hi[1] == 16 && rc.part_total[1] == 48);
+        assert(rv.d.shard == RAD_SHARD_ROW && rv.d.n_row_parts == 2 && rv.n_part_spans == 2);
+        assert(rv.part_lo[0] == 0 && rv.part_hi[0] == 256 && rv.part_total[0] == 768);
+        assert(rv.part_lo[1] == 0 && rv.part_hi[1] == 256 && rv.part_total[1] == 768);
+        assert(rs.d.shard == RAD_SHARD_NONE && rs.n_part_spans == 0);
+        assert(rs1.d.shard == RAD_SHARD_NONE && rs1.n_part_spans == 0);
+    }
+    {
+        RadBuilder b = make_builder(true);
+        rad::exl3::Exl3DenseWeight w{};
+        const int64_t parts[2] = { 128, 128 };
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 256, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts,
+                                                &w, 4, 640, 768, 768) == RAD_OK);
+        const RecWeight& rc = b.weights[w.w_codes - 1];
+        const RecWeight& rv = b.weights[w.w_svh - 1];
+        assert(rc.n_part_spans == 2);
+        assert(rc.part_lo[0] == 40 && rc.part_hi[0] == 48 && rc.part_total[0] == 48);
+        assert(rc.part_lo[1] == 40 && rc.part_hi[1] == 48 && rc.part_total[1] == 48);
+        assert(rv.n_part_spans == 2);
+        assert(rv.part_lo[0] == 640 && rv.part_hi[0] == 768 && rv.part_total[0] == 768);
+        assert(rv.part_lo[1] == 640 && rv.part_hi[1] == 768 && rv.part_total[1] == 768);
+    }
+    {   /* BF16 fallback with n_parts = 2 records part spans on w_bf16 */
+        RadBuilder b = make_builder(false);
+        rad::exl3::Exl3DenseWeight w{};
+        const int64_t parts[2] = { 128, 128 };
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 256, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts,
+                                                &w, 4, 640, 768, 768) == RAD_OK);
+        assert(!w.is_exl3 && w.w_bf16 != 0);
+        const RecWeight& rb = b.weights[w.w_bf16 - 1];
+        assert(rb.d.shard == RAD_SHARD_ROW && rb.d.n_row_parts == 2 && rb.n_part_spans == 2);
+        assert(rb.part_lo[0] == 640 && rb.part_hi[0] == 768 && rb.part_total[0] == 768);
+        assert(rb.part_lo[1] == 640 && rb.part_hi[1] == 768 && rb.part_total[1] == 768);
+    }
+    {   /* refusals: RAD_SHARD_COL + n_parts, mismatched parts, unaligned lo/total, n_parts > MAX */
+        RadBuilder b = make_builder(true);
+        rad::exl3::Exl3DenseWeight w{};
+        const int64_t parts_256[2] = { 256, 256 };
+        const int64_t parts_bad[2] = { 256, 128 };
+        int64_t parts_many[RAD_MAX_ROW_PARTS + 1] = {};
+        for (int i = 0; i <= RAD_MAX_ROW_PARTS; ++i) parts_many[i] = 128;
+
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_COL, rad::arch::grp_layer(2), 2, parts_256,
+                                                &w, 4, 0, 256, 768) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 384, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts_bad,
+                                                &w, 4, 0, 256, 768) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 256, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts_256,
+                                                &w, 4, 0, 256, 768) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts_256,
+                                                &w, 4, 8, 264, 768) == RAD_E_SHAPE);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.3.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(3), 2, parts_256,
+                                                &w, 4, 0, 256, 760) == RAD_E_SHAPE);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2),
+                                                RAD_MAX_ROW_PARTS + 1, parts_many,
+                                                &w, 4, 0, 128, 768) == RAD_E_INVAL);
+    }
+    std::printf("  -> OK\n");
+}
+
 static void test_moe_exl3i_ungated() {
     std::printf("[TEST] Checking MoeQEXL3 ungated relu2 (moe_exl3_up + moe_exl3_down)...\n");
     using rad::arch::Geom;
@@ -213,6 +310,7 @@ static void test_moe_exl3i_ungated() {
 
 int main() {
     test_decl_exl3_weight_span_col();
+    test_decl_exl3_weight_span_row_parts();
     test_moe_exl3i_ungated();
     std::printf("PASS\n");
     return 0;

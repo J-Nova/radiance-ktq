@@ -54,6 +54,8 @@
  *   blk.<L>.attn_forget.weight->  attention.f_proj
  *   blk.<L>.attn_gate.weight  ->  attention.g_proj            (KDA 4096-row gate; MLA 32-row g_proj stays bf16)
  *   blk.<L>.attn_output.weight->  attention.o_proj | attention.dense
+ *   blk.<L>.ffn_gate_up_shexp.weight -> mlp.shared_experts.{gate,up}_proj (or mlp.shared_expert.{gate,up}_proj)
+ *   blk.<L>.ffn_down_shexp.weight    -> shared_experts.down_proj | mlp.shared_experts.down_proj | mlp.shared_expert.down_proj
  *   mtp.eh_proj.weight        ->  model.layers.<n_layers>.eh_proj
  *   Nemotron-H (nemotronh_exl3, under language_model.backbone.layers.<L>.mixer):
  *   blk.<L>.ssm_in_z.weight   ->  in_proj_z   (or in_proj[0..Wa))
@@ -140,8 +142,11 @@ const DenseRule kDense[] = {
     { "ffn_down", { "mlp.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "ffn_latent_in", { "fc1_latent_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },        /* nemotronh latent moe */
     { "ffn_latent_out", { "fc2_latent_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "ffn_gate_up_shexp", { "mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj" }, true,
+      { "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", nullptr }, 0 },
     { "ffn_up_shexp", { "shared_experts.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
-    { "ffn_down_shexp", { "shared_experts.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "ffn_down_shexp", { "shared_experts.down_proj", nullptr }, false,
+      { "mlp.shared_experts.down_proj", "mlp.shared_expert.down_proj", nullptr }, 0 },
     { "ssm_qkv", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "ssm_inz", { "linear_attn.in_proj_qkv", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },      /* legacy: qkv only */
     { "ssm_z", { "linear_attn.in_proj_z", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
@@ -343,6 +348,18 @@ int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size
             if (has_trellis(std::string(pr) + "." + pt)) {
                 std::snprintf(prefix, n, "%s", pr);
                 nm->part[0] = pt;
+                return RAD_OK;
+            }
+            if (err) return err;
+        }
+    }
+    if (nm->stacked && nm->alt[0] && nm->alt[1]) {
+        for (const char* pr : prefs) {
+            if (!pr) continue;
+            if (has_trellis(std::string(pr) + "." + nm->alt[0])) {
+                std::snprintf(prefix, n, "%s", pr);
+                nm->part[0] = nm->alt[0];
+                nm->part[1] = nm->alt[1];
                 return RAD_OK;
             }
             if (err) return err;

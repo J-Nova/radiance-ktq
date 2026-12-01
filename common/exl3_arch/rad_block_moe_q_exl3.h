@@ -62,6 +62,7 @@
 /* EXL3-V3 experts (exl3i records; plugin/exl3i's moe_exl3_gate_up / moe_exl3_down): the encoding, the op schemas and
  * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
 #include "exl3i_moe_abi.h"
+#include "exl3_dense_op.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -190,6 +191,8 @@ struct MoeQEXL3 {
          * The arm runs behind the routed stages on the same queue (see pass()), filling compute
          * units a routed GEMM's tail leaves idle. */
         int64_t shared_lo = 0, shared_hi = 0;
+        /* Unsharded shared intermediate width per part when shared_lo/shared_hi span a slice. */
+        int64_t n_ff_shared_all = 0;
         int     norm_topk    = 1;   /* renormalise the kept routing weights to sum to one */
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
@@ -449,7 +452,10 @@ struct MoeQEXL3 {
      * routed down GEMM instead of behind it (pass()); hi 0, the default, keeps it behind on
      * every step. */
     int64_t    sh_down_first_lo = 0, sh_down_first_hi = 0;
-    LinearQ    sh_gate_up{}, sh_down{};
+    LinearQ         sh_gate_up{}, sh_down{};
+    Exl3DenseWeight wt_sh_gu{}, wt_sh_dn{};
+    rad_op          op_sh_gu = 0, op_sh_dn = 0;
+    bool            sh_gu_exl3 = false, sh_dn_exl3 = false;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
      * the gather reads it (Wire::inv). */
@@ -1757,6 +1763,9 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         /* Probe the down projection first: what it reads (codes, or the bf16 plane for a plain
          * weight) decides what the gate writes. */
         const char* down_base = nm.f("blk.%d.ffn_down_shexp", l);
+        const char* down_wn   = nm.f("%s.weight", down_base);
+        const char* gu_base   = nm.f("blk.%d.ffn_gate_up_shexp", l);
+        const char* gu_wn     = nm.f("%s.weight", gu_base);
         const char* shared_down = src.shared_mlp_down
                                       ? src.shared_mlp_down
                                       : nm.ckpt("%s.down_proj.weight", src.shared);
@@ -1773,6 +1782,9 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * the bf16 plane below; with no adapter the probe stays the int8 one. */
         sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
         if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, g, down_base, { shared_down }));
+        RadEncoding sh_dn_enc{}, sh_gu_enc{};
+        sh_dn_exl3 = weight_enc(b, down_wn, &sh_dn_enc) && rad_enc_is(&sh_dn_enc, EXL3I_SCHEME);
+        if (sh_dn_exl3) sh_down.reads_x = true;   /* exl3i_dense reads BF16 sff.x, never q8/fp8 */
         /* The code pair the gate writes, E4M3 or int8 (ActQ::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
         if (w.sff.cq()) {
@@ -1788,17 +1800,38 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sout));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
         sgate_concurrent = true;
+        if (!sh_gate_up.mapped) {
+            RAD_ARCH_TRY(map_linear(b, gu_wn, { shared_gate, shared_up }));
+            sh_gate_up.mapped = true;
+        }
+        sh_gu_exl3 = weight_enc(b, gu_wn, &sh_gu_enc) && rad_enc_is(&sh_gu_enc, EXL3I_SCHEME);
+        const int64_t sh_lo  = c.shared_hi > 0 ? c.shared_lo : 0;
+        const int64_t sh_hi  = c.shared_hi > 0 ? c.shared_hi : 0;
+        const int64_t sh_tot = c.shared_hi > 0 ? (c.n_ff_shared_all > 0 ? c.n_ff_shared_all : 0) : 0;
+        if ((sh_gu_exl3 || sh_dn_exl3) && sh_hi > 0 && sh_tot <= 0) return RAD_E_INVAL;
         /* gate/up rows and down columns of this rank's slice (even, or Config's uneven split); the
          * gate/up row parts stay, as a property of the stacked checkpoint tensor. */
-        RAD_ARCH_TRY(sh_gate_up.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up_shexp", l),
-                                        2 * c.n_ff_shared, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
-                                        { shared_gate, shared_up },
-                                        w.h, w.sgu, c.rows,
-                                        { c.n_ff_shared, c.n_ff_shared },
-                                        c.shared_lo, c.shared_hi));
+        if (sh_gu_exl3) {
+            const int64_t sh_parts[2] = { c.n_ff_shared, c.n_ff_shared };
+            RAD_ARCH_TRY(decl_exl3_weight_span(b, gu_wn, 2 * c.n_ff_shared, g.n_embd,
+                                               RAD_SHARD_ROW, grp_layer(l), 2, sh_parts, &wt_sh_gu,
+                                               g.world, sh_lo, sh_hi, sh_tot));
+            op_sh_gu = decl_exl3_proj(b, c.rows, 2 * c.n_ff_shared, g.n_embd, g.dtype,
+                                      wt_sh_gu, w.h.x, w.sgu);
+            if (!op_sh_gu) return RAD_E_INVAL;
+        } else {
+            RAD_ARCH_TRY(sh_gate_up.declare(b, nm, g, gu_base,
+                                            2 * c.n_ff_shared, g.n_embd, RAD_SHARD_ROW, grp_layer(l),
+                                            { shared_gate, shared_up },
+                                            w.h, w.sgu, c.rows,
+                                            { c.n_ff_shared, c.n_ff_shared },
+                                            c.shared_lo, c.shared_hi));
+        }
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
+        Geom sh_g = g;
+        if (sh_dn_exl3 || (!w.sff.cq() && !w.sff.cs())) sh_g.w_bf16 = true;
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
-        RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
+        RAD_ARCH_TRY(gq_sh.declare(b, sh_g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
                                    c.rows, sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8),
                                    false, sh_limit, c.swiglu_step != 0));
         /* An IQR gate_up between the rotated int8 trunk's fed pairs folds SwiGLU and the rotating
@@ -1812,11 +1845,20 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 gq_sh.want_x ? std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8, w.sff.x }
                              : std::initializer_list<rad_buf>{ w.sff.q8, w.sff.s8 },
                 &sh_gated_rows);
-        RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
-                                     g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
-                                     { shared_down },
-                                     w.sff, w.sout, c.rows, {},
-                                     c.shared_lo, c.shared_hi));
+        if (sh_dn_exl3) {
+            RAD_ARCH_TRY(decl_exl3_weight_span(b, down_wn, g.n_embd, c.n_ff_shared,
+                                               RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_sh_dn,
+                                               g.world, sh_lo, sh_hi, sh_tot));
+            op_sh_dn = decl_exl3_proj(b, c.rows, g.n_embd, c.n_ff_shared, g.dtype,
+                                      wt_sh_dn, w.sff.x, w.sout);
+            if (!op_sh_dn) return RAD_E_INVAL;
+        } else {
+            RAD_ARCH_TRY(sh_down.declare(b, nm, g, down_base,
+                                         g.n_embd, c.n_ff_shared, RAD_SHARD_COL, grp_layer(l),
+                                         { shared_down },
+                                         w.sff, w.sout, c.rows, {},
+                                         c.shared_lo, c.shared_hi));
+        }
         /* The shared gate, replicated like the router so every rank computes the same gate. One
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
@@ -2151,6 +2193,8 @@ inline void MoeQEXL3::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
                     brow_slice(w.sff.cs(), r0, rows, c.n_ff_shared / RAD_SCALE_GROUP),
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
+    else if (sh_gu_exl3)
+        issue_exl3_proj_rows(c_, op_sh_gu, rows, r0, wt_sh_gu, w.h.x, g.n_embd, w.sgu, 2 * c.n_ff_shared);
     else
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
 }
@@ -2317,8 +2361,14 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
      * delays that GEMM's launch (+0.38% a step), hence the lower bound. The arm's buffers are
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
+    auto issue_sh_dn = [&]() {
+        if (sh_dn_exl3)
+            issue_exl3_proj_rows(c_, op_sh_dn, rows, r0, wt_sh_dn, w.sff.x, c.n_ff_shared, w.sout, g.n_embd);
+        else
+            sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    };
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
-    if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (sh_dn_first) issue_sh_dn();
     if (c.expert_exl3i)
         issue_exl3i(c_, op_dn, EXL3I_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
     else if (act_bf16())
@@ -2360,7 +2410,7 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first) issue_sh_dn();
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {

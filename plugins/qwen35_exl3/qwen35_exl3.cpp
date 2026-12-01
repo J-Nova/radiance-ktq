@@ -599,6 +599,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)mc.n_ff_shared, (long long)world);
             return RAD_E_INVAL;
         }
+        mc.n_ff_shared_all = mc.n_ff_shared;
         if (world > 1) {
             mc.shared_lo = rnk * (mc.n_ff_shared / world);
             mc.shared_hi = mc.shared_lo + mc.n_ff_shared / world;

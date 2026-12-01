@@ -111,12 +111,23 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                                  int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
                                  Exl3DenseWeight* out, int world = 1,
                                  int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0) {
-    if (!b || !name || !out || world < 1 || span_total < 0) return RAD_E_INVAL;
+    if (!b || !name || !out || world < 1 || span_total < 0 ||
+        n_parts < 0 || n_parts > RAD_MAX_ROW_PARTS || (n_parts > 0 && !parts))
+        return RAD_E_INVAL;
     const bool spanned = span_total > 0;
     if (spanned) {
-        if ((shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL) || n_parts > 0 ||
-            span_lo < 0 || span_lo >= span_hi || span_hi > span_total ||
-            span_hi - span_lo != (shard == RAD_SHARD_ROW ? rows : cols)) {
+        if (shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL) return RAD_E_INVAL;
+        if (shard == RAD_SHARD_COL && n_parts > 0) return RAD_E_INVAL;
+        if (span_lo < 0 || span_lo >= span_hi || span_hi > span_total) return RAD_E_INVAL;
+        const int64_t span_w = span_hi - span_lo;
+        if (shard == RAD_SHARD_ROW && n_parts > 0) {
+            int64_t sum = 0;
+            for (int i = 0; i < n_parts; ++i) {
+                if (parts[i] != span_w) return RAD_E_INVAL;
+                sum += parts[i];
+            }
+            if (sum != rows) return RAD_E_INVAL;
+        } else if (span_w != (shard == RAD_SHARD_ROW ? rows : cols)) {
             return RAD_E_INVAL;
         }
     }
@@ -126,6 +137,21 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
     int64_t logical_shape[RAD_MAX_RANK] = {0};
     uint32_t rank = 0;
     int stacked = 0;
+
+    auto apply_row_span = [&](rad_weight hw, int64_t div) -> int {
+        if (n_parts >= 2) {
+            int64_t lo[RAD_MAX_ROW_PARTS], hi[RAD_MAX_ROW_PARTS], tot[RAD_MAX_ROW_PARTS];
+            for (int i = 0; i < n_parts; ++i) {
+                lo[i]  = span_lo / div;
+                hi[i]  = span_hi / div;
+                tot[i] = span_total / div;
+            }
+            return rad_weight_shard_span_parts(b, hw, lo, hi, tot, n_parts) == RAD_OK
+                       ? RAD_OK : RAD_E_SHAPE;
+        }
+        return rad_weight_shard_span(b, hw, span_lo / div, span_hi / div) == RAD_OK
+                   ? RAD_OK : RAD_E_SHAPE;
+    };
 
     /* The encoding is the container entry's: at convert time the recipe decides it, at load time
      * it is the entry itself. Querying the checkpoint's source name would answer bf16 (the
@@ -152,7 +178,8 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             out->replicated = true;
         }
         const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
-                                ? span_total : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
+                                ? (n_parts > 0 ? span_total * n_parts : span_total)
+                                : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
         const int64_t ecw = (spanned && shard == RAD_SHARD_COL)
                                 ? span_total : ((shard == RAD_SHARD_COL) ? cols * world : cols);
         if (er != erw || ec != ecw) {
@@ -177,9 +204,10 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                          (long long)rows, (long long)cols);
             return RAD_E_SHAPE;
         }
-        if (spanned && shard == RAD_SHARD_ROW && ((span_lo % 16 != 0) || (span_hi % 16 != 0))) {
-            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) must align to 16-row blocks\n",
-                         exl3_log_tag(), name, (long long)span_lo, (long long)span_hi);
+        if (spanned && shard == RAD_SHARD_ROW &&
+            ((span_lo % 16 != 0) || (span_hi % 16 != 0) || (n_parts >= 2 && span_total % 16 != 0))) {
+            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) / %lld must align to 16-row blocks\n",
+                         exl3_log_tag(), name, (long long)span_lo, (long long)span_hi, (long long)span_total);
             return RAD_E_SHAPE;
         }
         if (spanned && shard == RAD_SHARD_COL &&
@@ -274,8 +302,8 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
 
         if (spanned && world > 1) {
             if (shard == RAD_SHARD_ROW) {
-                if (rad_weight_shard_span(b, out->w_codes, span_lo / 16, span_hi / 16) != RAD_OK) return RAD_E_SHAPE;
-                if (rad_weight_shard_span(b, out->w_svh, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+                RAD_ARCH_TRY(apply_row_span(out->w_codes, 16));
+                RAD_ARCH_TRY(apply_row_span(out->w_svh, 1));
             } else {
                 if (rad_weight_shard_span(b, out->w_codes, exl3i_row_words(span_lo, m),
                                           exl3i_row_words(span_hi, m)) != RAD_OK)
@@ -297,7 +325,11 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         }
         if (!out->w_bf16) return RAD_E_INVAL;
         if (spanned && world > 1) {
-            if (rad_weight_shard_span(b, out->w_bf16, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+            if (shard == RAD_SHARD_ROW && n_parts >= 2) {
+                RAD_ARCH_TRY(apply_row_span(out->w_bf16, 1));
+            } else if (rad_weight_shard_span(b, out->w_bf16, span_lo, span_hi) != RAD_OK) {
+                return RAD_E_SHAPE;
+            }
         }
     }
     return RAD_OK;
@@ -582,6 +614,27 @@ inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
         }
     } else {
         RAD_ISSUE_N(c, op, T, rad::arch::brows(in_act, T), RAD_W(wt.w_bf16), rad::arch::brows(out_act, T));
+    }
+}
+
+/* Helper to issue projection over a row slice [r0, r0 + rows) for multi-pass blocks. */
+inline void issue_exl3_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
+                                 const Exl3DenseWeight& wt, rad_buf in_act, int64_t in_w,
+                                 rad_buf out_act, int64_t out_w) {
+    using rad::arch::brow_slice;
+    if (wt.is_exl3) {
+        if (wt.w_suh1) {
+            RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),
+                        brow_slice(out_act, r0, rows, out_w));
+        } else {
+            RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
+                        RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_NONE,
+                        brow_slice(out_act, r0, rows, out_w));
+        }
+    } else {
+        RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
+                    RAD_W(wt.w_bf16), brow_slice(out_act, r0, rows, out_w));
     }
 }
 

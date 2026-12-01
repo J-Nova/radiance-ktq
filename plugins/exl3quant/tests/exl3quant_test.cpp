@@ -802,6 +802,7 @@ void test_exl3i_moe_gemma4() {
 }
 
 std::string DIRL;
+std::vector<char> TRL_SH_GATE, TRL_SH_UP, TRL_SH_DOWN;
 
 void build_fixture_ling() {
     st_all.clear(); st_off = 0;
@@ -822,7 +823,7 @@ void build_fixture_ling() {
     proj_i("model.layers.0.mlp.gate_proj", 128, 256, 48, 38);                  /* K3 */
     proj_i("model.layers.0.mlp.up_proj", 128, 256, 48, 39);
     proj_i("model.layers.0.mlp.down_proj", 256, 128, 48, 40);
-    /* layer 1: Ling MLA + MoE */
+    /* layer 1: Ling MLA + MoE + shared_experts (K6) */
     proj_i("model.layers.1.attention.q_a_proj", 128, 128, 64, 41);
     proj_i("model.layers.1.attention.q_b_proj", 128, 128, 64, 42);
     proj_i("model.layers.1.attention.q_proj", 128, 128, 64, 43);
@@ -830,6 +831,9 @@ void build_fixture_ling() {
     proj_i("model.layers.1.mlp.experts.0.gate_proj", 128, 256, 36, 45);        /* K2.25 */
     proj_i("model.layers.1.mlp.experts.0.up_proj", 128, 256, 36, 46);
     proj_i("model.layers.1.mlp.experts.0.down_proj", 256, 128, 36, 47);
+    TRL_SH_GATE = proj_i("model.layers.1.mlp.shared_experts.gate_proj", 128, 256, 96, 54); /* K6 */
+    TRL_SH_UP   = proj_i("model.layers.1.mlp.shared_experts.up_proj",   128, 256, 96, 55);
+    TRL_SH_DOWN = proj_i("model.layers.1.mlp.shared_experts.down_proj", 256, 128, 96, 56);
     /* layer 2: Ling MTP at num_hidden_layers */
     proj_i("model.layers.2.eh_proj", 256, 128, 64, 48);
     proj_i("model.layers.2.attention.q_proj", 128, 128, 64, 49);
@@ -891,8 +895,80 @@ void test_exl3i_ling() {
     check(enc_i("blk.1.attn_head_gate.weight", 32, 128, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: mla attn_head_gate never quantized");
     check(enc_i("blk.1.attn_kv_a.weight", 512, 128, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: mla kv_a stays bf16");
     check(enc_i("blk.1.attn_kv_b.weight", 256, 512, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: mla kv_b stays bf16");
-    check(enc_i("blk.1.ffn_gate_up_shexp.weight", 1536, 2560, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: shared_experts stay bf16");
+    check(enc_i("blk.0.ffn_gate_up_shexp.weight", 512, 128, o, &e) == RAD_E_NOTFOUND, "exl3i ling: absent shared_experts returns E_NOTFOUND");
     check(enc_i("blk.1.glm_router.weight", 512, 2560, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: router stays f32");
+    /* Shared experts EXL3 (Ling mlp.shared_experts.* at K6) */
+    {
+        int cb = 0;
+        int64_t rr = 0, cc = 0;
+        check(enc_i("blk.1.ffn_gate_up_shexp.weight", 512, 128, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &rr, &cc) == RAD_OK &&
+              m == 96 && cb == EXL3I_CB_MAD && stk == 1 && rr == 512 && cc == 128,
+              "exl3i ling: shared_experts gate_up encodes (stacked K6)");
+        std::vector<std::vector<char>> pgu;
+        check(quant_i(e, "blk.1.ffn_gate_up_shexp.weight", 512, 128, o, &pgu) == RAD_OK &&
+              pgu.size() == 5 && pgu[EXL3I_PLANE_SUH1].size() == 256,
+              "exl3i ling: shared_experts gate_up imports with suh + suh.1");
+        const auto sg = what_from_source(TRL_SH_GATE, 128, 256, 96, EXL3I_CB_MAD);
+        const auto su = what_from_source(TRL_SH_UP, 128, 256, 96, EXL3I_CB_MAD);
+        Exl3iView vg{};
+        vg.rows = 512; vg.cols = 128; vg.m = 96; vg.cb = EXL3I_CB_MAD;
+        vg.record = reinterpret_cast<const uint32_t*>(pgu[EXL3I_PLANE_RECORD].data());
+        vg.suh = reinterpret_cast<const uint16_t*>(pgu[EXL3I_PLANE_SUH].data());
+        vg.svh = reinterpret_cast<const uint16_t*>(pgu[EXL3I_PLANE_SVH].data());
+        vg.suh1 = reinterpret_cast<const uint16_t*>(pgu[EXL3I_PLANE_SUH1].data());
+        std::vector<float> got_gu((size_t)512 * 128);
+        check(exl3i_decode_what_rows(&vg, 0, 512, got_gu.data()) == 0 &&
+              std::vector<float>(got_gu.begin(), got_gu.begin() + 256 * 128) == sg &&
+              std::vector<float>(got_gu.begin() + 256 * 128, got_gu.end()) == su,
+              "exl3i ling: shared_experts gate_up W_hat = gate then up rows");
+        std::vector<const void*> cp_gu;
+        for (auto& p : pgu) cp_gu.push_back(p.data());
+        RadQuantWeight w_gu = weight("blk.1.ffn_gate_up_shexp.weight", 512, 128);
+        std::vector<float> dec_gu((size_t)512 * 128), ref_gu((size_t)512 * 128);
+        check(QI->decode(&e, &w_gu, cp_gu.data(), 0, 512, dec_gu.data()) == RAD_OK &&
+              exl3i_decode_rows(&vg, 0, 512, ref_gu.data()) == 0 && dec_gu == ref_gu,
+              "exl3i ling: shared_experts gate_up decode hook matches oracle bit-for-bit");
+
+        check(enc_i("blk.1.ffn_down_shexp.weight", 128, 256, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &rr, &cc) == RAD_OK &&
+              m == 96 && cb == EXL3I_CB_MAD && !stk && rr == 128 && cc == 256,
+              "exl3i ling: shared_experts down encodes (plain K6)");
+        std::vector<std::vector<char>> pdn;
+        check(quant_i(e, "blk.1.ffn_down_shexp.weight", 128, 256, o, &pdn) == RAD_OK,
+              "exl3i ling: shared_experts down imports");
+        Exl3iView vd{};
+        vd.rows = 128; vd.cols = 256; vd.m = 96; vd.cb = EXL3I_CB_MAD;
+        vd.record = reinterpret_cast<const uint32_t*>(pdn[EXL3I_PLANE_RECORD].data());
+        vd.suh = reinterpret_cast<const uint16_t*>(pdn[EXL3I_PLANE_SUH].data());
+        vd.svh = reinterpret_cast<const uint16_t*>(pdn[EXL3I_PLANE_SVH].data());
+        std::vector<float> got_dn((size_t)128 * 256);
+        check(exl3i_decode_what_rows(&vd, 0, 128, got_dn.data()) == 0 &&
+              got_dn == what_from_source(TRL_SH_DOWN, 256, 128, 96, EXL3I_CB_MAD),
+              "exl3i ling: shared_experts down W_hat = source tiles");
+        std::vector<const void*> cp_dn;
+        for (auto& p : pdn) cp_dn.push_back(p.data());
+        RadQuantWeight w_dn = weight("blk.1.ffn_down_shexp.weight", 128, 256);
+        std::vector<float> dec_dn((size_t)128 * 256), ref_dn((size_t)128 * 256);
+        check(QI->decode(&e, &w_dn, cp_dn.data(), 0, 128, dec_dn.data()) == RAD_OK &&
+              exl3i_decode_rows(&vd, 0, 128, ref_dn.data()) == 0 && dec_dn == ref_dn,
+              "exl3i ling: shared_experts down decode hook matches oracle bit-for-bit");
+    }
+    /* Singular mlp.shared_expert.* fallback (Qwen3.5 layout in DIRMOE) */
+    {
+        Opts om = base(DIRMOE);
+        om.s("codebook", "mad");
+        RadEncoding e_sg{}, e_sd{};
+        int ms = 0, stks = 0;
+        check(enc_i("blk.0.ffn_gate_up_shexp.weight", 256, 256, om, &e_sg) == RAD_OK &&
+              exl3i_encoding_read(&e_sg, &ms, nullptr, &stks, nullptr, nullptr) == RAD_OK &&
+              ms == 64 && stks == 1,
+              "exl3i moe: singular mlp.shared_expert gate_up fallback encodes");
+        check(enc_i("blk.0.ffn_down_shexp.weight", 256, 128, om, &e_sd) == RAD_OK &&
+              exl3i_encoding_read(&e_sd, &ms, nullptr, &stks, nullptr, nullptr) == RAD_OK &&
+              ms == 64 && !stks,
+              "exl3i moe: singular mlp.shared_expert down fallback encodes");
+    }
     check(enc_i("v.blk.0.attn_q.weight", 128, 128, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: ViT stays bf16");
     check(enc_i("blk.0.attn_q.weight", 100, 128, o, &e) == RAD_E_SHAPE, "exl3i ling: <128 shape refused");
     check(enc_i("blk.3.attn_q.weight", 128, 128, o, &e) == RAD_E_NOTFOUND, "exl3i ling: past-mtp layer refused");

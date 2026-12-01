@@ -42,6 +42,7 @@ blk.*.attn_kv_b.weight           cast   dtype=bf16
 blk.*.attn_head_gate.weight      cast   dtype=bf16
 blk.*.glm_router.weight          cast   dtype=f32
 blk.*.glm_router.correction      cast   dtype=f32
+# Set ffn_gate_up_shexp / ffn_down_shexp to exl3i src=<level> codebook=mad to quantize shared experts.
 blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
 blk.*.ffn_down_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16

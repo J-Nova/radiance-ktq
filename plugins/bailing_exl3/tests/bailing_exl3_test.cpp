@@ -1163,6 +1163,168 @@ void test_refusals() {
     }
 }
 
+void test_shared_experts_exl3_and_fallback() {
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(42, true, false);
+
+    auto add_shexp_exl3 = [&](bool gu_exl3, bool dn_exl3) {
+        reg_ling_exl3i(42, true, true);
+        for (int l = 2; l <= 42; ++l) {
+            char nm[96];
+            if (gu_exl3) {
+                std::snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_shexp.weight", l);
+                V3_ALL_NAMES.push_back(nm);
+                V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, EXL3I_CB_MAD, 1, 1536, 2560, 0 });
+            }
+            if (dn_exl3) {
+                std::snprintf(nm, sizeof nm, "blk.%d.ffn_down_shexp.weight", l);
+                V3_ALL_NAMES.push_back(nm);
+                V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, EXL3I_CB_MAD, 0, 2560, 768, 0 });
+            }
+        }
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+    };
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx* c, const char* name) {
+        int n = 0;
+        for (const auto& is : c->issues)
+            if (const auto* o = b.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    auto sh_down_before_moe_down = [](const RadBuilder& b, const RadCtx* c, int64_t sh_k,
+                                      const char* op_name) {
+        int idx_sh = -1, idx_dn = -1;
+        for (size_t i = 0; i < c->issues.size(); ++i) {
+            const auto* o = b.op_of(c->issues[i].op);
+            if (!o) continue;
+            if (o->op == op_name && idx_sh < 0) {
+                long long N = 0, K = 0;
+                for (const auto& pr : o->p) {
+                    if (pr.key == "N") N = pr.ival;
+                    if (pr.key == "K") K = pr.ival;
+                }
+                if (N == 2560 && K == sh_k) idx_sh = (int)i;
+            } else if (o->op == "moe_exl3_down" && idx_dn < 0) {
+                idx_dn = (int)i;
+            }
+            if (idx_sh >= 0 && idx_dn >= 0) break;
+        }
+        assert(idx_sh >= 0 && idx_dn >= 0);
+        return idx_sh < idx_dn;
+    };
+
+    /* 1. Both ffn_gate_up_shexp and ffn_down_shexp in EXL3 across TP1, TP2, and TP4 uneven 256/128,
+     * including T=4096 > mc.rows=2048 multi-pass row slicing. */
+    add_shexp_exl3(true, true);
+    for (int world : { 1, 2, 4 }) {
+        const std::vector<int> ranks = world > 1 ? std::vector<int>{ 0, world - 1 }
+                                                 : std::vector<int>{ 0 };
+        for (int rank : ranks) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(rank, world, 4096, 3);
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+            int exl3_dense_cnt = 0;
+            for (const auto& op : b.ops)
+                if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+            assert(exl3_dense_cnt == 245);   /* 163 + 41 * 2 */
+
+            const RecWeight *gu2 = nullptr, *dn2 = nullptr, *gu42 = nullptr, *dn42 = nullptr;
+            for (const auto& w : b.weights) {
+                if (w.name == "blk.2.ffn_gate_up_shexp.weight.record") gu2 = &w;
+                if (w.name == "blk.2.ffn_down_shexp.weight.record") dn2 = &w;
+                if (w.name == "blk.42.ffn_gate_up_shexp.weight.record") gu42 = &w;
+                if (w.name == "blk.42.ffn_down_shexp.weight.record") dn42 = &w;
+            }
+            assert(gu2 && dn2 && gu42 && dn42);
+            assert(gu2->d.shard == RAD_SHARD_ROW && gu2->d.n_row_parts == 2);
+            assert(dn2->d.shard == RAD_SHARD_COL);
+            if (world == 4) {
+                const int64_t lo_r = rank == 0 ? 0 : 40;
+                const int64_t hi_r = rank == 0 ? 16 : 48;
+                const int64_t lo_c = rank == 0 ? 0 : 640;
+                const int64_t hi_c = rank == 0 ? 256 : 768;
+                assert(gu2->n_part_spans == 2);
+                assert(gu2->part_lo[0] == lo_r && gu2->part_hi[0] == hi_r && gu2->part_total[0] == 48);
+                assert(gu2->part_lo[1] == lo_r && gu2->part_hi[1] == hi_r && gu2->part_total[1] == 48);
+                assert(dn2->span_set && dn2->span_lo == exl3i_row_words(lo_c, 96) &&
+                       dn2->span_hi == exl3i_row_words(hi_c, 96));
+            } else {
+                assert(gu2->n_part_spans == 0 && !dn2->span_set);
+            }
+
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto pf4k = rad_fake::kit(b, {}, { 4096 }, 64);
+            auto his = rad_fake::history_pass(b, *ver4);
+            auto r2 = rad_fake::round_pass(b, 3, 2);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { dc1.get(), ver4.get(), pf4k.get(), his.get(), r2.get() },
+                                          rank, world);
+            CHECK_PASSES(b, v);
+
+            const int64_t want_sh = world == 4 ? (rank == 0 ? 256 : 128) : (768 / world);
+            if (world >= 2) {
+                assert(!sh_down_before_moe_down(b, v[0].get(), want_sh, "exl3i_dense"));
+                assert(sh_down_before_moe_down(b, v[1].get(), want_sh, "exl3i_dense"));
+            } else {
+                assert(count_issued(b, v[0].get(), "fill") == 1);
+            }
+            /* Multi-pass T=4096 (> mc.rows=2048): trunk attention (154) + 2 dense MLP (4) +
+             * 40 MoE layers * 2 passes * 2 shared ops (160) + logits head (1) = 319 exl3i_dense. */
+            assert(count_issued(b, v[2].get(), "exl3i_dense") == 319);
+        }
+    }
+
+    /* 2. Mixed: ffn_gate_up_shexp EXL3 + ffn_down_shexp BF16 on TP4 (ranks 0 and 3). */
+    add_shexp_exl3(true, false);
+    for (int rank : { 0, 3 }) {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(rank, 4, 128, 3);
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        int exl3_dense_cnt = 0;
+        for (const auto& op : b.ops)
+            if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+        assert(exl3_dense_cnt == 204);   /* 163 + 41 */
+
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto ver4 = rad_fake::kit(b, { 4 }, {});
+        auto r2 = rad_fake::round_pass(b, 3, 2);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                      { dc1.get(), ver4.get(), r2.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+        const int64_t want_sh = rank == 0 ? 256 : 128;
+        assert(!sh_down_before_moe_down(b, v[0].get(), want_sh, "gemm_nt"));
+        assert(sh_down_before_moe_down(b, v[1].get(), want_sh, "gemm_nt"));
+    }
+
+    /* 3. Mixed: ffn_gate_up_shexp BF16 + ffn_down_shexp EXL3 on TP4 (rank 0). */
+    add_shexp_exl3(false, true);
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 4, 128, 3);
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        int exl3_dense_cnt = 0;
+        for (const auto& op : b.ops)
+            if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+        assert(exl3_dense_cnt == 204);   /* 163 + 41 */
+
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto ver4 = rad_fake::kit(b, { 4 }, {});
+        auto v = rad_fake::run_passes(b, bailing_exl3::step, { dc1.get(), ver4.get() }, 0, 4);
+        CHECK_PASSES(b, v);
+        assert(!sh_down_before_moe_down(b, v[0].get(), 256, "exl3i_dense"));
+        assert(sh_down_before_moe_down(b, v[1].get(), 256, "exl3i_dense"));
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1171,6 +1333,7 @@ int main() {
     test_vl_handling();
     test_tp2_prime_and_tp4_optimizations();
     test_refusals();
+    test_shared_experts_exl3_and_fallback();
     assert(radtest::failures().load() == 0);
     printf("bailing_exl3_test: all checks passed\n");
     return 0;

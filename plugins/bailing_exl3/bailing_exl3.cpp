@@ -963,6 +963,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.rows = g.max_tok < moe_rows ? g.max_tok : moe_rows;
     mc.probed_expert = mc.expert_base;
 
+    mc.n_ff_shared_all = s.ff_shared;
     const int64_t sb = s.ff_shared / RAD_SCALE_GROUP;
     if (sb % world == 0) {
         mc.n_ff_shared = s.ff_shared / world;
@@ -1239,9 +1240,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt; mow.edn = m.b_edn;
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
 
-    Geom mg = g;
-    mg.w_bf16 = true;   /* MoeQEXL3 runs BF16 shared expert + EXL3-V3 routed experts */
-
     m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
@@ -1303,12 +1301,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                   nm.ckpt("%s.mlp.experts", pre), &ms));
             ms.shared = nm.ckpt("%s.mlp.shared_experts", pre);
             if (world >= 2) {
-                /* Overlap the small BF16 shared down projection in front of the routed EXL3 down
-                 * GEMM on verify and batched-decode steps (T = 2..32), matching qwen4exp_fp8. */
+                /* Overlap the shared down projection in front of the routed EXL3 down GEMM on
+                 * verify and batched-decode steps (T = 2..32), matching qwen4exp_fp8. */
                 lay.moe.sh_down_first_lo = 2;
                 lay.moe.sh_down_first_hi = 32;
             }
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, mg, l, mow, ms, /*fold*/ false,
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, mow, ms, /*fold*/ false,
                                          /*add_out*/ !m.defer_add));
         }
     }
@@ -1440,7 +1438,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             d.moe.sh_down_first_lo = 2;
             d.moe.sh_down_first_hi = 32;
         }
-        RAD_ARCH_TRY(d.moe.declare(b, nm, mg, l, dmow, dms, /*fold*/ false,
+        RAD_ARCH_TRY(d.moe.declare(b, nm, g, l, dmow, dms, /*fold*/ false,
                                    /*add_out*/ !m.defer_add));
         RAD_ARCH_TRY(mt.declare_head(b, m.defer_add ? m.b_h : 0));
         if (mt.op_arn) {
