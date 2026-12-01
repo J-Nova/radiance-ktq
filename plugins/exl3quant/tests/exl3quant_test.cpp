@@ -1492,6 +1492,172 @@ void test_exl3i_nemotronh() {
     }
 }
 
+/* ------------------------------------------------------------------ exl3i, Ricursive */
+
+std::string DIRRIC;
+
+void write_st_named(const std::string& dir, const std::string& filename,
+                    const std::vector<std::string>& tensor_names,
+                    std::vector<std::pair<std::string, std::string>>* weight_map) {
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    std::string save = DIR; DIR = dir;
+    put(filename, body.data(), body.size());
+    DIR = save;
+    for (const auto& tn : tensor_names) weight_map->push_back({ tn, filename });
+    st_all.clear();
+    st_off = 0;
+}
+
+std::vector<char> proj_i_ric(const std::string& base, int k, int n, int m, uint32_t seed,
+                             std::vector<std::string>* names) {
+    std::vector<char> tr = proj_i(base, k, n, m, seed);
+    names->push_back(base + ".trellis");
+    names->push_back(base + ".suh");
+    names->push_back(base + ".svh");
+    return tr;
+}
+
+void test_exl3i_ricursive() {
+    const char* cfg =
+        "{ \"architectures\": [\"RicursiveForCausalLM\"], "
+        "\"model_type\": \"ricursive\", "
+        "\"quantization_config\": { \"quant_method\": \"exl3\" }, "
+        "\"num_hidden_layers\": 2 }";
+    const char* stamp =
+        "[{\"stamp\": \"ric\", \"args\": {\"codebook\": \"mad\", "
+        "\"mad_a\": 13649739, \"mad_b\": 625341585}}]";
+    DIRRIC = make_dir_raw(cfg, stamp);
+
+    std::vector<std::pair<std::string, std::string>> wmap;
+    std::vector<std::string> sh;
+
+    /* Layer 0 in q-L00.safetensors (includes self_attn.g_proj and mixed fractional rates). */
+    std::vector<char> tr_q = proj_i_ric("model.layers.0.self_attn.q_proj", 128, 256, 40, 5001, &sh);
+    proj_i_ric("model.layers.0.self_attn.k_proj", 128, 128, 40, 5002, &sh);
+    proj_i_ric("model.layers.0.self_attn.v_proj", 128, 128, 50, 5003, &sh);
+    std::vector<char> tr_g = proj_i_ric("model.layers.0.self_attn.g_proj", 128, 256, 40, 5004, &sh);
+    proj_i_ric("model.layers.0.self_attn.o_proj", 256, 128, 50, 5005, &sh);
+    std::vector<char> tr_mg = proj_i_ric("model.layers.0.mlp.gate_proj", 128, 256, 48, 5006, &sh);
+    std::vector<char> tr_mu = proj_i_ric("model.layers.0.mlp.up_proj", 128, 256, 48, 5007, &sh);
+    proj_i_ric("model.layers.0.mlp.down_proj", 256, 128, 64, 5008, &sh);
+    write_st_named(DIRRIC, "q-L00.safetensors", sh, &wmap);
+    sh.clear();
+
+    /* Layer 1 in q-L01.safetensors. */
+    proj_i_ric("model.layers.1.self_attn.q_proj", 128, 256, 40, 5011, &sh);
+    proj_i_ric("model.layers.1.self_attn.k_proj", 128, 128, 40, 5012, &sh);
+    proj_i_ric("model.layers.1.self_attn.v_proj", 128, 128, 50, 5013, &sh);
+    proj_i_ric("model.layers.1.self_attn.g_proj", 128, 256, 40, 5014, &sh);
+    proj_i_ric("model.layers.1.self_attn.o_proj", 256, 128, 50, 5015, &sh);
+    proj_i_ric("model.layers.1.mlp.gate_proj", 128, 256, 48, 5016, &sh);
+    proj_i_ric("model.layers.1.mlp.up_proj", 128, 256, 48, 5017, &sh);
+    proj_i_ric("model.layers.1.mlp.down_proj", 256, 128, 64, 5018, &sh);
+    write_st_named(DIRRIC, "q-L01.safetensors", sh, &wmap);
+    sh.clear();
+
+    /* Head in q-head.safetensors (natural rows, K6 m=96). */
+    std::vector<char> tr_hd = proj_i_ric("lm_head", 128, 256, 96, 5020, &sh);
+    write_st_named(DIRRIC, "q-head.safetensors", sh, &wmap);
+    sh.clear();
+
+    /* Write model.safetensors.index.json. */
+    std::string idx = "{\"metadata\": {}, \"weight_map\": {";
+    for (size_t i = 0; i < wmap.size(); ++i) {
+        if (i) idx += ",";
+        idx += "\"" + wmap[i].first + "\": \"" + wmap[i].second + "\"";
+    }
+    idx += "}}";
+    {
+        std::string save = DIR; DIR = DIRRIC;
+        put_str("model.safetensors.index.json", idx);
+        DIR = save;
+    }
+
+    Opts o = base(DIRRIC);
+    o.s("codebook", "mad");
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+
+    auto check_proj = [&](const char* wname, int64_t rows, int64_t cols, int want_m, int want_stk) {
+        check(enc_i(wname, rows, cols, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == want_m && cb == EXL3I_CB_MAD && stk == want_stk && r == rows && c == cols,
+              (std::string("exl3i ricursive: encode ") + wname).c_str());
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, wname, rows, cols, o, &pl) == RAD_OK,
+              (std::string("exl3i ricursive: quantize ") + wname).c_str());
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight qw = weight(wname, rows, cols);
+        std::vector<float> out((size_t)rows * (size_t)cols, 0.0f);
+        check(QI->decode(&e, &qw, cp.data(), 0, rows, out.data()) == RAD_OK,
+              (std::string("exl3i ricursive: decode ") + wname).c_str());
+        return pl;
+    };
+
+    /* Verify attn_gate and attn_g alias map to self_attn.g_proj and decode identically. */
+    auto pl_gate = check_proj("blk.0.attn_gate.weight", 256, 128, 40, 0);
+    auto pl_g    = check_proj("blk.0.attn_g.weight",    256, 128, 40, 0);
+    check(pl_gate == pl_g, "exl3i ricursive: attn_gate and attn_g produce identical planes");
+    {
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 40; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl_gate[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              got == what_from_source(tr_g, 128, 256, 40, EXL3I_CB_MAD),
+              "exl3i ricursive: attn_gate W_hat matches self_attn.g_proj");
+    }
+
+    check_proj("blk.0.attn_q.weight", 256, 128, 40, 0);
+    check_proj("blk.0.attn_k.weight", 128, 128, 40, 0);
+    check_proj("blk.0.attn_v.weight", 128, 128, 50, 0);
+    check_proj("blk.0.attn_output.weight", 128, 256, 50, 0);
+    auto pl_gu = check_proj("blk.0.ffn_gate_up.weight", 512, 128, 48, 1);
+    {
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 48; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl_gu[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              got == what_from_source(tr_mg, 128, 256, 48, EXL3I_CB_MAD),
+              "exl3i ricursive: ffn_gate_up first half matches mlp.gate_proj");
+    }
+    check_proj("blk.0.ffn_down.weight", 128, 256, 64, 0);
+    check_proj("blk.1.attn_gate.weight", 256, 128, 40, 0);
+    auto pl_hd = check_proj("output.weight", 256, 128, 96, 0);
+    {
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 96; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl_hd[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              got == what_from_source(tr_hd, 128, 256, 96, EXL3I_CB_MAD),
+              "exl3i ricursive: output.weight W_hat matches natural lm_head");
+    }
+
+    /* Non-EXL3 weights are declined with RAD_E_UNSUPPORTED; out-of-range layer is RAD_E_NOTFOUND. */
+    check(enc_i("blk.0.attn_valres_lambda", 128, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i ricursive: attn_valres_lambda declined");
+    check(enc_i("blk.0.attn_post_norm.weight", 128, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i ricursive: attn_post_norm declined");
+    check(enc_i("blk.0.ffn_post_norm.weight", 128, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i ricursive: ffn_post_norm declined");
+    check(enc_i("dflash.fc.weight", 128, 256, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i ricursive: dflash.fc declined");
+    check(enc_i("blk.2.attn_gate.weight", 256, 128, o, &e) == RAD_E_NOTFOUND,
+          "exl3i ricursive: layer 2 past n_layers returns E_NOTFOUND");
+    (void)tr_q;
+    (void)tr_mu;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1519,11 +1685,12 @@ int main(int argc, char** argv) {
     test_exl3i_r16();
     test_exl3i_ling();
     test_exl3i_nemotronh();
+    test_exl3i_ricursive();
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,
         DIRM[0], DIRM[1], DIRM[2], DIRM[3], DIRM[4], DIRM[5],
-        DIRNH_A, DIRNH_B, DIRNH_HR16
+        DIRNH_A, DIRNH_B, DIRNH_HR16, DIRRIC
     };
     cleanup.insert(cleanup.end(), DIRNH_BAD.begin(), DIRNH_BAD.end());
     for (const std::string& d : cleanup) {
@@ -1531,6 +1698,10 @@ int main(int argc, char** argv) {
         std::remove((d + "/config.json").c_str());
         std::remove((d + "/stamp.json").c_str());
         std::remove((d + "/model.safetensors").c_str());
+        std::remove((d + "/model.safetensors.index.json").c_str());
+        std::remove((d + "/q-L00.safetensors").c_str());
+        std::remove((d + "/q-L01.safetensors").c_str());
+        std::remove((d + "/q-head.safetensors").c_str());
         std::remove((d + "/R16.npy").c_str());
         ::rmdir(d.c_str());
     }

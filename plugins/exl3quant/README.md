@@ -4,7 +4,7 @@ Output plugin: `quantizers/exl3quant.so` (Plugin ABI 46).
 
 One codebook: **mad**.
 
-The quantiser called by EXL3-V3 recipes for `qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, and `nemotronh_exl3`. It
+The quantiser called by EXL3-V3 recipes for `qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, and `ricursive_exl3`. It
 does not quantise: it IMPORTS. An EXL3-V3 quantiser writes a level directory of fractional-rate trellises in
 exllamav3's layout, plus an optional `stamp.json`. This plugin reads a level from `src=DIR` into the `exl3i` encoding
 (`common/exl3import/include/exl3i_encoding.h`), bit for bit. What it adds over the source is the container: the name
@@ -98,8 +98,20 @@ is absent) maps under `language_model.backbone.layers.<L>.mixer` (and `backbone.
 | `token_embd.weight` / `output.weight` | `language_model.backbone.embeddings` / `language_model.lm_head` |
 
 See `recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe` for the full conversion recipe (keep `blk.*.ssm_dt.weight`
-in BF16 for TP2/TP4). A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the next recipe rule
-decides it.
+in BF16 for TP2/TP4).
+
+The `ricursive_exl3` architecture (Ricursive Ripple-65B-Preview) maps under `model.layers.<L>`:
+
+| container | source |
+|-----------|--------|
+| `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_output` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
+| `blk.<L>.attn_gate` (`attn_g`) | `self_attn.g_proj` |
+| `blk.<L>.ffn_gate_up` / `ffn_down` | `mlp.gate_proj` \| `up_proj` / `mlp.down_proj` |
+| `output.weight` | `lm_head` |
+
+See `recipes/ripple-65b-preview-exl3.recipe` for the full conversion recipe (PeriNorms, Q/K norms, `attn_valres_lambda`,
+and `token_embd.weight` stay F32/BF16). A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the next
+recipe rule decides it.
 
 ## what it checks, and what it refuses
 
