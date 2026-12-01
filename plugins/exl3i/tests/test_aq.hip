@@ -99,12 +99,14 @@ static int test_pre_v6() {
                 HIPCHECK(hipMalloc(&dh, (size_t)T * K * 2));
                 HIPCHECK(hipMalloc(&dq0, (size_t)T * rb));
                 HIPCHECK(hipMalloc(&dq1, (size_t)T * rb));
+                HIPCHECK(hipMemset(dq0, 0, (size_t)T * rb));   // form xb planes end in alignment padding
+                HIPCHECK(hipMemset(dq1, 0, (size_t)T * rb));
                 HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
                 hipLaunchKernelGGL(ref_pre_v6_kernel, dim3((unsigned)((T * K + 255) / 256)), dim3(256), 0, nullptr,
                                    c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K);
                 auto actq = [&](const char* pre, void* x, int w, void* out, bool hout) {
                     RadParam p[5] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
-                                      RAD_STR("pre", pre), RAD_STR("form", form == EXL3I_AQ_FORM_XB ? "xb" : "i8") };
+                                      RAD_STR("pre", pre), RAD_STR("form", form == EXL3I_AQ_FORM_XB ? "xb" : "int8") };
                     RadTensor t[EXL3I_AQ_N_OPD]{};
                     t[EXL3I_AQ_X] = tensor(x, RAD_BF16, T, w);
                     for (int i = 0; i < np; ++i) t[EXL3I_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
