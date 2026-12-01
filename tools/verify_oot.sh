@@ -13,7 +13,10 @@ WORK="$2"
 shift 2
 EXTRA_ARGS=("$@")
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [ -z "${JOBS:-}" ]; then
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  if [ "$JOBS" -gt 12 ]; then JOBS=12; fi
+fi
 
 mkdir -p "$WORK"
 FULL_B="$WORK/full"

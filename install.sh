@@ -12,7 +12,10 @@ HOME_OUT="${RADIANCE_HOME:-}"
 GPU_TARGETS="${EXL3_OOT_GFX12_TARGETS:-}"
 HOST_ONLY=0
 SKIP_TESTS=0
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [ -z "${JOBS:-}" ]; then
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  if [ "$JOBS" -gt 12 ]; then JOBS=12; fi
+fi
 BUILD_DIR="${SRC}/build-oot"
 
 usage() {
@@ -26,7 +29,7 @@ Options:
   --host-only         Build architecture and quantizer plugins without HIP device kernels
   --skip-tests        Skip host unit and dlopen claim tests
   --build-dir DIR     CMake build directory (default: ./build-oot)
-  --jobs N            Parallel build jobs (default: nproc)
+  --jobs N            Parallel build jobs (default: min(nproc, 12))
   -h, --help          Show this help
 EOF
 }
