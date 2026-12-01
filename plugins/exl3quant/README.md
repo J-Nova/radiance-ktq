@@ -61,8 +61,25 @@ norms, the assistant head and the vision tower are not EXL3 weights and stay on 
 architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
 instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
 again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe` and `qwen4exp`.
-For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level. A name that maps to
-nothing declines with `RAD_E_UNSUPPORTED` and the next recipe rule decides it.
+For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level.
+
+The `nemotronh_exl3` architecture (Nemotron-H, `llm_config` with `layers_block_type` when `num_hidden_layers`
+is absent) maps under `language_model.backbone.layers.<L>.mixer` (and `backbone.layers.<L>.mixer`):
+
+| container | source |
+|-----------|--------|
+| `blk.<L>.ssm_in_z.weight` / `ssm_in_xbc` / `ssm_dt` | `mixer.in_proj_z` / `in_proj_xbc` / `in_proj_dt`, or 128-row-aligned slices of fused `mixer.in_proj` |
+| `blk.<L>.ssm_out.weight` | `mixer.out_proj` |
+| `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_output` | `mixer.q_proj` / `k_proj` / `v_proj` / `o_proj` |
+| `blk.<L>.ffn_latent_in` / `ffn_latent_out` | `mixer.fc1_latent_proj` / `fc2_latent_proj` |
+| `blk.<L>.ffn_up_shexp` / `ffn_down_shexp` | `mixer.shared_experts.up_proj` / `down_proj` |
+| `blk.<L>.ffn_up_exps.<E>.weight` | `mixer.experts.<E>.up_proj` (ungated: 4 planes, no `suh.1`) |
+| `blk.<L>.ffn_down_exps.<E>.weight` | `mixer.experts.<E>.down_proj` |
+| `token_embd.weight` / `output.weight` | `language_model.backbone.embeddings` / `language_model.lm_head` |
+
+See `recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe` for the full conversion recipe (keep `blk.*.ssm_dt.weight`
+in BF16 for TP2/TP4). A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the next recipe rule
+decides it.
 
 ## what it checks, and what it refuses
 

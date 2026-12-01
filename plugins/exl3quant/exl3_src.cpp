@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <map>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -308,10 +309,47 @@ Source* Source::open(const std::string& dir, std::string* why) {
                    (qm && qm->kind == Json::Str ? "'" + qm->str + "'" : "absent") + ", not 'exl3'";
         return nullptr;
     }
-    const Json* tc = cfg.get("text_config");
-    if (!as_int((tc ? tc : &cfg)->get("num_hidden_layers"), &s->n_layers_) || s->n_layers_ < 1) {
-        if (why) *why = "src=" + dir + ": config.json has no text_config.num_hidden_layers";
-        return nullptr;
+    auto nested = [&](const char* key) -> const Json* {
+        for (const char* sec : { "text_config", "llm_config" }) {
+            const Json* sub = cfg.get(sec);
+            if (sub && sub->kind == Json::Obj)
+                if (const Json* v = sub->get(key))
+                    if (v->kind != Json::Null) return v;
+        }
+        const Json* v = cfg.get(key);
+        return (v && v->kind != Json::Null) ? v : nullptr;
+    };
+    if (const Json* nhl = nested("num_hidden_layers")) {
+        if (!as_int(nhl, &s->n_layers_) || s->n_layers_ < 1) {
+            if (why) *why = "src=" + dir + ": config.json has invalid num_hidden_layers";
+            return nullptr;
+        }
+    } else {
+        const Json* lbt = nested("layers_block_type");
+        if (!lbt || lbt->kind != Json::Arr || lbt->arr.empty()) {
+            if (why) *why = "src=" + dir + ": config.json has no num_hidden_layers or layers_block_type";
+            return nullptr;
+        }
+        for (const Json& elem : lbt->arr) {
+            if (elem.kind != Json::Str || elem.str.empty()) {
+                if (why) *why = "src=" + dir + ": config.json has malformed layers_block_type";
+                return nullptr;
+            }
+        }
+        s->n_layers_ = (int64_t)lbt->arr.size();
+    }
+    int64_t mh = 0, md = 0, ng = 0, ss = 0;
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    if (as_int(nested("mamba_num_heads"), &mh) && mh > 0 &&
+        as_int(nested("mamba_head_dim"), &md) && md > 0 &&
+        as_int(nested("n_groups"), &ng) && ng > 0 &&
+        as_int(nested("ssm_state_size"), &ss) && ss > 0 &&
+        md <= kMaxI64 / 2 && mh <= kMaxI64 / (2 * md) &&
+        ss <= kMaxI64 / 2 && ng <= (kMaxI64 - 2 * mh * md) / (2 * ss) &&
+        mh <= kMaxI64 - (2 * mh * md + 2 * ng * ss)) {
+        s->mamba_wa_ = mh * md;
+        s->mamba_xbc_ = s->mamba_wa_ + 2 * ng * ss;
+        s->mamba_dt_ = mh;
     }
     const std::string index = dir + "/model.safetensors.index.json";
     if (exists(index)) {

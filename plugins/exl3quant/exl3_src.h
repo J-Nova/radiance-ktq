@@ -50,7 +50,11 @@ public:
     static Source* open(const std::string& dir, std::string* why);
 
     const std::string& dir() const { return dir_; }
-    int64_t n_layers() const { return n_layers_; }   /* text_config.num_hidden_layers */
+    int64_t n_layers() const { return n_layers_; }   /* num_hidden_layers or layers_block_type length */
+    bool    has_mamba_dims() const { return mamba_wa_ > 0; }
+    int64_t mamba_wa() const { return mamba_wa_ > 0 ? mamba_wa_ : 8192; }
+    int64_t mamba_xbc() const { return mamba_xbc_ > 0 ? mamba_xbc_ : 10240; }
+    int64_t mamba_dt() const { return mamba_dt_ > 0 ? mamba_dt_ : 128; }
 
     /* Look a tensor up: 1 found, 0 absent, -1 error (`why`). Lock-free across already-loaded shards. */
     int find(const std::string& name, Tensor* out, std::string* why);
@@ -83,6 +87,7 @@ private:
 
     std::string dir_;
     int64_t n_layers_ = -1;
+    int64_t mamba_wa_ = 0, mamba_xbc_ = 0, mamba_dt_ = 0;
     std::unordered_map<std::string, std::string> where_;   /* immutable after open(): tensor -> shard */
     std::unordered_map<std::string, std::unique_ptr<ShardState>> shards_;   /* immutable keys after open() */
 

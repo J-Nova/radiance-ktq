@@ -974,6 +974,321 @@ void test_exl3i_ling() {
     }
 }
 
+/* ------------------------------------------------------------------ exl3i, Nemotron-H */
+
+std::string DIRNH_A, DIRNH_B, DIRNH_HR16;
+std::vector<std::string> DIRNH_BAD;
+
+void write_st_file(const std::string& dir) {
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    std::string save = DIR; DIR = dir;
+    put("model.safetensors", body.data(), body.size());
+    DIR = save;
+}
+
+std::string make_dir_raw(const char* cfg_json, const char* stamp_json) {
+    st_all.clear(); st_off = 0;
+    std::string dir = std::tmpnam(nullptr);
+    std::string save = DIR; DIR = dir;
+    if (std::system(("mkdir -p '" + dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
+    put_str("config.json", cfg_json);
+    if (stamp_json) put_str("stamp.json", stamp_json);
+    DIR = save;
+    return dir;
+}
+
+/* Full-matrix exl3i decode of [row_lo, row_lo + n) from an exllamav3 trellis [k/16, n_src/16, m]. */
+std::vector<float> decode_full_slice_ref(const std::vector<char>& tr, int k, int n_src, int m,
+                                         int64_t row_lo, int64_t n) {
+    const int kt = k / 16, nt = n_src / 16, tw = m / 2, rw = kt * tw;
+    std::vector<uint32_t> rec((size_t)nt * rw);
+    for (int tn = 0; tn < nt; ++tn)
+        for (int tk = 0; tk < kt; ++tk)
+            std::memcpy(rec.data() + (size_t)tn * rw + tk * tw,
+                        tr.data() + ((size_t)tk * nt + tn) * (size_t)tw * 4, (size_t)tw * 4);
+    std::vector<uint16_t> suh((size_t)k), svh((size_t)n_src);
+    for (int i = 0; i < k; ++i) suh[(size_t)i] = (uint16_t)(0x3C00 + (i % 64));
+    for (int i = 0; i < n_src; ++i) svh[(size_t)i] = (uint16_t)(0x3C00 - (i % 32));
+    Exl3iView v{};
+    v.rows = n_src; v.cols = k; v.m = m; v.cb = EXL3I_CB_MAD;
+    v.record = rec.data();
+    v.suh = suh.data();
+    v.svh = svh.data();
+    std::vector<float> out((size_t)n * k);
+    check(exl3i_decode_rows(&v, row_lo, n, out.data()) == 0,
+          "exl3i nemotronh: reference full in_proj decode succeeds");
+    return out;
+}
+
+void test_exl3i_nemotronh() {
+    /* 1. Config parsing error paths (`llm_config`, `layers_block_type`, null fallback). */
+    const char* bad_cfgs[] = {
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"llm_config\": { \"num_hidden_layers\": 0 } }",
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"llm_config\": {} }",
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"llm_config\": { \"layers_block_type\": [] } }",
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"llm_config\": { \"layers_block_type\": [\"mamba\", \"\"] } }",
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"llm_config\": { \"layers_block_type\": [\"mamba\", 7] } }",
+    };
+    for (size_t i = 0; i < sizeof(bad_cfgs) / sizeof(bad_cfgs[0]); ++i) {
+        std::string bd = make_dir_raw(bad_cfgs[i], "[{\"stamp\": \"nh\", \"args\": {\"codebook\": \"mad\"}}]");
+        st_all.clear(); st_off = 0;
+        proj_i("language_model.lm_head", 128, 128, 32, 900 + (uint32_t)i);
+        write_st_file(bd);
+        DIRNH_BAD.push_back(bd);
+        Opts ob = base(bd);
+        ob.s("codebook", "mad");
+        RadEncoding eb;
+        check(enc_i("output.weight", 128, 128, ob, &eb) == RAD_E_FORMAT,
+              "exl3i nemotronh: malformed config / layers_block_type refused");
+    }
+
+    /* 2. Fixture A: llm_config + null text_config/num_hidden_layers + layers_block_type (4 layers),
+     * config-derived mamba_* dims (Wa=128, xbc=256, dt=128 -> in_proj 512x128), split Mamba on
+     * layer 3, Attention on layer 1, Latent MoE on layers 0 & 2 (heterogeneous F=128 vs F=256). */
+    const char* cfg_a =
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, "
+        "\"text_config\": null, \"num_hidden_layers\": null, "
+        "\"llm_config\": { "
+        "  \"num_hidden_layers\": null, "
+        "  \"layers_block_type\": [\"moe\", \"attention\", \"moe\", \"mamba\"], "
+        "  \"mamba_num_heads\": 128, \"mamba_head_dim\": 1, \"n_groups\": 4, \"ssm_state_size\": 16 "
+        "} }";
+    DIRNH_A = make_dir_raw(cfg_a, "[{\"stamp\": \"nh\", \"args\": {\"codebook\": \"mad\"}}]");
+    proj_i("language_model.backbone.embeddings", 128, 256, 64, 1001);
+    proj_i("language_model.lm_head", 128, 256, 64, 1002);
+    /* Layer 0: Latent MoE (F=128, K3=48), plus fused in_proj on layer 0 to test slice + bad bias/svh */
+    proj_i("language_model.backbone.layers.0.mixer.fc1_latent_proj", 128, 128, 48, 1003);
+    proj_i("language_model.backbone.layers.0.mixer.fc2_latent_proj", 128, 128, 48, 1004);
+    proj_i("language_model.backbone.layers.0.mixer.shared_experts.up_proj", 128, 256, 48, 1005);
+    proj_i("language_model.backbone.layers.0.mixer.shared_experts.down_proj", 256, 128, 48, 1006);
+    std::vector<char> tr_nh_up0 = proj_i("language_model.backbone.layers.0.mixer.experts.0.up_proj", 128, 128, 48, 1007);
+    proj_i("language_model.backbone.layers.0.mixer.experts.0.down_proj", 128, 128, 48, 1008);
+    std::vector<char> tr_nh_inproj = proj_i("language_model.backbone.layers.0.mixer.in_proj", 128, 512, 36, 1009);
+    proj_i("language_model.backbone.layers.0.mixer.out_proj", 128, 128, 36, 1010);
+    /* Layer 1: Attention (bare q/k/v/o_proj) */
+    proj_i("language_model.backbone.layers.1.mixer.q_proj", 128, 128, 64, 1011);
+    proj_i("language_model.backbone.layers.1.mixer.k_proj", 128, 128, 64, 1012);
+    proj_i("language_model.backbone.layers.1.mixer.v_proj", 128, 128, 64, 1013);
+    proj_i("language_model.backbone.layers.1.mixer.o_proj", 128, 128, 64, 1014);
+    /* Layer 2: Heterogeneous Latent MoE (F=256, K4=64) */
+    proj_i("language_model.backbone.layers.2.mixer.experts.1.up_proj", 128, 256, 64, 1015);
+    proj_i("language_model.backbone.layers.2.mixer.experts.1.down_proj", 256, 128, 64, 1016);
+    /* Layer 3: Direct split Mamba-2 (in_proj_z, in_proj_xbc, in_proj_dt, out_proj) */
+    proj_i("language_model.backbone.layers.3.mixer.in_proj_z", 128, 128, 40, 1017);
+    proj_i("language_model.backbone.layers.3.mixer.in_proj_xbc", 128, 256, 40, 1018);
+    proj_i("language_model.backbone.layers.3.mixer.in_proj_dt", 128, 128, 40, 1019);
+    proj_i("language_model.backbone.layers.3.mixer.out_proj", 128, 128, 40, 1020);
+    write_st_file(DIRNH_A);
+
+    Opts o = base(DIRNH_A);
+    o.s("codebook", "mad");
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+
+    /* Embeddings & head */
+    check(enc_i("token_embd.weight", 256, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk,
+          "exl3i nemotronh: language_model.backbone.embeddings resolves");
+    check(enc_i("output.weight", 256, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk,
+          "exl3i nemotronh: language_model.lm_head resolves (natural)");
+
+    /* Attention (bare q/k/v/o_proj) */
+    check(enc_i("blk.1.attn_q.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: attn_q");
+    check(enc_i("blk.1.attn_k.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: attn_k");
+    check(enc_i("blk.1.attn_v.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: attn_v");
+    check(enc_i("blk.1.attn_output.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: attn_output");
+    check(enc_i("blk.1.attn_o.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: attn_o");
+
+    /* Direct split Mamba-2 (layer 3) */
+    check(enc_i("blk.3.ssm_in_z.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: split ssm_in_z");
+    check(enc_i("blk.3.ssm_in_xbc.weight", 256, 128, o, &e) == RAD_OK, "exl3i nemotronh: split ssm_in_xbc");
+    check(enc_i("blk.3.ssm_dt.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: split ssm_dt");
+    check(enc_i("blk.3.ssm_out.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: ssm_out");
+
+    /* Fused in_proj slicing (layer 0, config-derived Wa=128, xbc=256, dt=128) + bit-exact decode */
+    struct { const char* name; int64_t row_lo; int64_t rows; } slices_a[] = {
+        { "blk.0.ssm_in_z.weight", 0, 128 },
+        { "blk.0.ssm_in_xbc.weight", 128, 256 },
+        { "blk.0.ssm_dt.weight", 384, 128 },
+    };
+    for (const auto& sl : slices_a) {
+        check(enc_i(sl.name, sl.rows, 128, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 36 && !stk &&
+              r == sl.rows && c == 128,
+              "exl3i nemotronh: fused in_proj slice encodes");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, sl.name, sl.rows, 128, o, &pl) == RAD_OK,
+              "exl3i nemotronh: fused in_proj slice imports");
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight qw = weight(sl.name, sl.rows, 128);
+        std::vector<float> got((size_t)sl.rows * 128);
+        check(QI->decode(&e, &qw, cp.data(), 0, sl.rows, got.data()) == RAD_OK,
+              "exl3i nemotronh: fused in_proj slice decodes");
+        const auto want = decode_full_slice_ref(tr_nh_inproj, 128, 512, 36, sl.row_lo, sl.rows);
+        check(got == want, "exl3i nemotronh: slice decode matches full in_proj decode bit-for-bit");
+    }
+
+    /* Slice refusals on Fixture A */
+    check(enc_i("blk.0.ssm_in_z.weight", 256, 128, o, &e) == RAD_E_SHAPE,
+          "exl3i nemotronh: wrong mamba_wa row count refused (E_SHAPE)");
+    check(enc_i("blk.0.ssm_dt.weight", 256, 128, o, &e) == RAD_E_SHAPE,
+          "exl3i nemotronh: out-of-bounds in_proj slice refused (E_SHAPE)");
+    Opts or16 = base(DIRNH_A);
+    or16.s("codebook", "mad").s("rows", "r16");
+    check(enc_i("blk.0.ssm_in_z.weight", 128, 128, or16, &e) == RAD_E_UNSUPPORTED,
+          "exl3i nemotronh: rows=r16 on sliced in_proj refused (E_UNSUPPORTED)");
+
+    /* Latent MoE & shared expert & heterogeneous block_configs */
+    check(enc_i("blk.0.ffn_latent_in.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: ffn_latent_in");
+    check(enc_i("blk.0.ffn_latent_out.weight", 128, 128, o, &e) == RAD_OK, "exl3i nemotronh: ffn_latent_out");
+    check(enc_i("blk.0.ffn_up_shexp.weight", 256, 128, o, &e) == RAD_OK, "exl3i nemotronh: ffn_up_shexp");
+    check(enc_i("blk.0.ffn_down_shexp.weight", 128, 256, o, &e) == RAD_OK, "exl3i nemotronh: ffn_down_shexp");
+
+    check(enc_i("blk.0.ffn_up_exps.0.weight", 128, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          m == 48 && !stk && e.n_planes == 4,
+          "exl3i nemotronh: ungated ffn_up_exps.0 has 4 planes (no suh.1)");
+    {
+        std::vector<std::vector<char>> pu;
+        check(quant_i(e, "blk.0.ffn_up_exps.0.weight", 128, 128, o, &pu) == RAD_OK && pu.size() == 4,
+              "exl3i nemotronh: ungated ffn_up_exps.0 imports 4 planes");
+        Exl3iView v{};
+        v.rows = 128; v.cols = 128; v.m = 48; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pu[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 &&
+              got == what_from_source(tr_nh_up0, 128, 128, 48, EXL3I_CB_MAD),
+              "exl3i nemotronh: ungated ffn_up_exps.0 W_hat matches up_proj");
+    }
+    check(enc_i("blk.0.ffn_up_exps.0.weight", 128, 128, or16, &e) == RAD_E_UNSUPPORTED,
+          "exl3i nemotronh: rows=r16 on ungated expert refused");
+    check(enc_i("blk.0.ffn_down_exps.0.weight", 128, 128, o, &e) == RAD_OK,
+          "exl3i nemotronh: ffn_down_exps.0 layer 0 (F=128, K3)");
+    check(enc_i("blk.2.ffn_up_exps.1.weight", 256, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk,
+          "exl3i nemotronh: heterogeneous layer 2 ffn_up_exps.1 (F=256, K4)");
+    check(enc_i("blk.2.ffn_down_exps.1.weight", 128, 256, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk,
+          "exl3i nemotronh: heterogeneous layer 2 ffn_down_exps.1 (F=256, K4)");
+    check(enc_i("blk.0.ffn_gate_up_exps.0.weight", 256, 128, o, &e) == RAD_E_NOTFOUND,
+          "exl3i nemotronh: ffn_gate_up_exps returns E_NOTFOUND on ungated Nemotron-H");
+    check(enc_i("blk.5.attn_q.weight", 128, 128, o, &e) == RAD_E_NOTFOUND,
+          "exl3i nemotronh: layer 5 past n_layers returns E_NOTFOUND");
+
+    /* 3. Fixture B: omitted mamba_* dims (default 74B-A9B offsets: 18560 rows -> 8192, 10240, 128) */
+    const char* cfg_b =
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, "
+        "\"llm_config\": { \"layers_block_type\": [\"mamba\"] } }";
+    DIRNH_B = make_dir_raw(cfg_b, "[{\"stamp\": \"nhb\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_74 = proj_i("language_model.backbone.layers.0.mixer.in_proj", 128, 18560, 4, 2001);
+    write_st_file(DIRNH_B);
+    Opts ob = base(DIRNH_B);
+    ob.s("codebook", "mad");
+    struct { const char* name; int64_t row_lo; int64_t rows; } slices_b[] = {
+        { "blk.0.ssm_in_z.weight", 0, 8192 },
+        { "blk.0.ssm_in_xbc.weight", 8192, 10240 },
+        { "blk.0.ssm_dt.weight", 18432, 128 },
+    };
+    for (const auto& sl : slices_b) {
+        check(enc_i(sl.name, sl.rows, 128, ob, &e) == RAD_OK,
+              "exl3i nemotronh: default 74B-A9B slice encodes");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, sl.name, sl.rows, 128, ob, &pl) == RAD_OK,
+              "exl3i nemotronh: default 74B-A9B slice imports");
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight qw = weight(sl.name, sl.rows, 128);
+        std::vector<float> got((size_t)sl.rows * 128);
+        check(QI->decode(&e, &qw, cp.data(), 0, sl.rows, got.data()) == RAD_OK,
+              "exl3i nemotronh: default 74B-A9B slice decodes");
+        const auto want = decode_full_slice_ref(tr_74, 128, 18560, 4, sl.row_lo, sl.rows);
+        check(got == want, "exl3i nemotronh: default 74B-A9B slice matches full in_proj decode");
+    }
+
+    /* 4. language_model.lm_head with rows=r16 */
+    {
+        const int64_t N = 256, K = 128;
+        std::vector<int64_t> r16(N);
+        for (int64_t s = 0; s < N; ++s) r16[(size_t)s] = exl3i_r16_row(s, N);
+        DIRNH_HR16 = make_dir_raw(cfg_b, nullptr);
+        {
+            std::string save = DIR; DIR = DIRNH_HR16;
+            put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" + DIRNH_HR16 + "/R16.npy\"}}]");
+            put_npy_i64(DIRNH_HR16 + "/R16.npy", r16);
+            DIR = save;
+        }
+        proj_i("language_model.lm_head", K, N, 64, 3001);
+        write_st_file(DIRNH_HR16);
+        Opts oh = base(DIRNH_HR16);
+        oh.s("codebook", "mad").s("rows", "r16");
+        check(enc_i("output.weight", N, K, oh, &e) == RAD_OK &&
+              !std::strcmp(e.transform, "mad/h128/k4/r16"),
+              "exl3i nemotronh: language_model.lm_head encodes with rows=r16");
+        std::vector<std::vector<char>> ph;
+        check(quant_i(e, "output.weight", N, K, oh, &ph) == RAD_OK,
+              "exl3i nemotronh: language_model.lm_head imports with rows=r16");
+        std::remove((DIRNH_HR16 + "/R16.npy").c_str());
+    }
+
+    /* 5. Refusal fixtures: .bias on in_proj, mismatched .svh length, non-128-aligned row_lo */
+    {
+        std::string dbias = make_dir_raw(cfg_a, "[{\"stamp\": \"nh\", \"args\": {\"codebook\": \"mad\"}}]");
+        proj_i("language_model.backbone.layers.0.mixer.in_proj", 128, 512, 36, 4001);
+        std::vector<int16_t> bias(512, 0);
+        st_num("language_model.backbone.layers.0.mixer.in_proj.bias", "F16", {512}, bias);
+        write_st_file(dbias);
+        DIRNH_BAD.push_back(dbias);
+        Opts ob1 = base(dbias);
+        ob1.s("codebook", "mad");
+        check(enc_i("blk.0.ssm_in_z.weight", 128, 128, ob1, &e) == RAD_OK,
+              "exl3i nemotronh: bias check runs in quantize");
+        std::vector<std::vector<char>> plb;
+        check(quant_i(e, "blk.0.ssm_in_z.weight", 128, 128, ob1, &plb) == RAD_E_UNSUPPORTED,
+              "exl3i nemotronh: .bias on in_proj refused (E_UNSUPPORTED)");
+    }
+    {
+        std::string dsvh = make_dir_raw(cfg_a, "[{\"stamp\": \"nh\", \"args\": {\"codebook\": \"mad\"}}]");
+        std::vector<char> tr((size_t)(128 / 16) * (512 / 16) * 36 * 2, 0);
+        st_tensor("language_model.backbone.layers.0.mixer.in_proj.trellis", "I16", {8, 32, 36}, tr);
+        std::vector<int16_t> suh(128, 0x3C00), svh(256, 0x3C00);   /* wrong svh length 256 != 512 */
+        st_num("language_model.backbone.layers.0.mixer.in_proj.suh", "F16", {128}, suh);
+        st_num("language_model.backbone.layers.0.mixer.in_proj.svh", "F16", {256}, svh);
+        write_st_file(dsvh);
+        DIRNH_BAD.push_back(dsvh);
+        Opts ob2 = base(dsvh);
+        ob2.s("codebook", "mad");
+        check(enc_i("blk.0.ssm_in_z.weight", 128, 128, ob2, &e) == RAD_OK,
+              "exl3i nemotronh: mismatched svh encodes before quantize");
+        std::vector<std::vector<char>> pls;
+        check(quant_i(e, "blk.0.ssm_in_z.weight", 128, 128, ob2, &pls) == RAD_E_SHAPE,
+              "exl3i nemotronh: mismatched .svh length on in_proj refused (E_SHAPE)");
+    }
+    {
+        const char* cfg_unalign =
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, "
+            "\"llm_config\": { \"layers_block_type\": [\"mamba\"], "
+            "  \"mamba_num_heads\": 128, \"mamba_head_dim\": 1, \"n_groups\": 3, \"ssm_state_size\": 16 } }";
+        std::string du = make_dir_raw(cfg_unalign, "[{\"stamp\": \"nh\", \"args\": {\"codebook\": \"mad\"}}]");
+        proj_i("language_model.backbone.layers.0.mixer.in_proj", 128, 512, 36, 4002);
+        write_st_file(du);
+        DIRNH_BAD.push_back(du);
+        Opts ob3 = base(du);
+        ob3.s("codebook", "mad");
+        /* Wa=128, xbc=224 -> dt row_lo=352 (not % 128) */
+        check(enc_i("blk.0.ssm_dt.weight", 128, 128, ob3, &e) == RAD_E_SHAPE,
+              "exl3i nemotronh: non-128-aligned row_lo refused (E_SHAPE)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1000,13 +1315,21 @@ int main(int argc, char** argv) {
     test_exl3i_moe_gemma4();
     test_exl3i_r16();
     test_exl3i_ling();
+    test_exl3i_nemotronh();
 
-    for (const std::string* d : {&DIRI, &DIRMOE, &DIRMOE_G4, &DIRR, &DIRR_BAD, &DIRL, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
-        std::remove((*d + "/config.json").c_str());
-        std::remove((*d + "/stamp.json").c_str());
-        std::remove((*d + "/model.safetensors").c_str());
-        std::remove((*d + "/R16.npy").c_str());
-        ::rmdir(d->c_str());
+    std::vector<std::string> cleanup = {
+        DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL,
+        DIRM[0], DIRM[1], DIRM[2], DIRM[3], DIRM[4], DIRM[5],
+        DIRNH_A, DIRNH_B, DIRNH_HR16
+    };
+    cleanup.insert(cleanup.end(), DIRNH_BAD.begin(), DIRNH_BAD.end());
+    for (const std::string& d : cleanup) {
+        if (d.empty()) continue;
+        std::remove((d + "/config.json").c_str());
+        std::remove((d + "/stamp.json").c_str());
+        std::remove((d + "/model.safetensors").c_str());
+        std::remove((d + "/R16.npy").c_str());
+        ::rmdir(d.c_str());
     }
     std::fprintf(stderr, "%s: %d failure(s)\n", FAILS ? "FAIL" : "ok", FAILS);
     return FAILS ? 1 : 0;
