@@ -79,12 +79,12 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 ## Credits and Acknowledgments
 
-- **Deadcode and the Radiance contributors**: Radiance core, Plugin ABI 46, out-of-tree SDK, and stock architectures.
-- **Turboderp (`exllamav3`, MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
-- **Hero422 (`rad-exl3-mix`)**: Foundational `exl3i` RDNA 4 dense kernels, `exl3quant` base, and `qwen35_exl3` dense plugin.
-- **Dylan Johnston (`radiance-exl3`, Apache-2.0) via Mikael Koskinen (`r9700-exact-serving`, Apache-2.0)**: Foundational EXL3 MoE contract, reference, device kernels, and `MoeQ` wiring.
-- **Code000 (`RadianceHy4Flash`)**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`) and initial `qwen35_exl3` skeleton.
-- **keptn42**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
+- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 46, out-of-tree SDK, and stock architectures.
+- **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
+- **[Hero422](https://huggingface.co/Hero422) ([rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, `exl3quant` base, and `qwen35_exl3` dense plugin.
+- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0) via [Mikael Koskinen](https://github.com/mikoskinen) ([r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving), Apache-2.0)**: Foundational EXL3 MoE contract, reference, device kernels, and `MoeQ` wiring.
+- **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`) and initial `qwen35_exl3` skeleton.
+- **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
 
 ## License
 
