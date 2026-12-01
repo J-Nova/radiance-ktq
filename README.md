@@ -10,6 +10,7 @@ Published EXL3-V3 `.rad` quantizations ready for this plugin pack:
 | Model | Hugging Face | Plugins Used |
 |---|---|---|
 | **Tencent Hy4-flash** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) | `hyv4flash.so`, `libr4d_hy4flash.so`, `exl3i.so` |
+| **Qwen 3.8 27B** | [Hero422/qwen3.8-27b-exl3-v3-rad](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad) | `qwen35_exl3.so`, `exl3i.so` |
 | **Gemma 4 31B** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
 | **Gemma 4 12B** | [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
 | **Nemotron 3.5 Bolt E4B** | [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
