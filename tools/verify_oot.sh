@@ -41,6 +41,7 @@ for rel in \
   architectures/qwen35moe_exl3.so \
   architectures/gemma4_exl3.so \
   architectures/bailing_exl3.so \
+  architectures/nemotronh_exl3.so \
   architectures/hyv4flash.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
@@ -88,7 +89,7 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
-for p in KERNELS QUANT QWEN35 GEMMA4 BAILING HY4; do
+for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4; do
   PB="$WORK/only-$p"
   rm -rf "$PB"
   cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -99,6 +100,7 @@ for p in KERNELS QUANT QWEN35 GEMMA4 BAILING HY4; do
     -DEXL3_BUILD_QWEN35=OFF \
     -DEXL3_BUILD_GEMMA4=OFF \
     -DEXL3_BUILD_BAILING=OFF \
+    -DEXL3_BUILD_NEMOTRONH=OFF \
     -DEXL3_BUILD_HY4=OFF \
     "-DEXL3_BUILD_${p}=ON" \
     "${EXTRA_ARGS[@]}"
