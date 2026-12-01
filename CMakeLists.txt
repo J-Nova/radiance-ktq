@@ -102,6 +102,13 @@ if(EXL3_BUILD_TESTS)
   target_link_libraries(exl3_arch_m1_test PRIVATE exl3_arch_common exl3_test_headers)
   add_test(NAME exl3_arch_m1_test COMMAND exl3_arch_m1_test)
   set_tests_properties(exl3_arch_m1_test PROPERTIES LABELS "host;unit;fast")
+
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(
+    NAME exl3_recipe_check_test
+    COMMAND ${Python3_EXECUTABLE} -B -m unittest discover -s ${EXL3_OOT_ROOT}/tools/tests -p "test_*.py" -v
+  )
+  set_tests_properties(exl3_recipe_check_test PROPERTIES LABELS "host;unit;fast")
 endif()
 
 # ---------------------------------------------------------------- plugins

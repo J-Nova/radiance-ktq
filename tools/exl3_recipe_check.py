@@ -5,13 +5,15 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports both layouts:
+Supports all three layouts:
 - qwen35 (Ornith / Qwen3.5): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*).
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
   model.layers.<n_layers>.* MTP weights, model.visual.*, and linear_proj.*.
+- nemotronh (Nemotron-H / Bolt 74B-A9B): language_model.backbone.layers.<L>.mixer.*
+  (or backbone.layers.<L>.mixer.*), language_model.lm_head / lm_head,
+  vision_model.radio_model.* + mlp1.*, and draft.lilicorr.*.
 """
-import fnmatch
 import json
 import os
 import re
@@ -19,8 +21,11 @@ import sys
 
 PRE = "model.language_model.layers"
 LING_PRE = "model.layers"
+NH_PRES = ("language_model.backbone.layers", "backbone.layers")
+NH_BASE_PRES = ("language_model.backbone", "backbone")
+NH_HEADS = ("language_model.lm_head", "lm_head")
 
-# exl3i stems -> level projection names (plugin/exl3quant/exl3_quant.cpp).
+# exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
 EXL3_STEMS = {
     "attn_qg":     ["self_attn.q_proj"],
     "attn_k":      ["self_attn.k_proj"],
@@ -45,12 +50,34 @@ EXL3_STEMS_LING = {
     "ffn_down":    ["mlp.down_proj"],
 }
 
+EXL3_STEMS_NEMOTRONH = {
+    "ssm_in_z":       ["mixer.in_proj_z", "mixer.in_proj"],
+    "ssm_in_xbc":     ["mixer.in_proj_xbc", "mixer.in_proj"],
+    "ssm_dt":         ["mixer.in_proj_dt", "mixer.in_proj"],
+    "ssm_out":        ["mixer.out_proj"],
+    "attn_q":         ["mixer.q_proj"],
+    "attn_k":         ["mixer.k_proj"],
+    "attn_v":         ["mixer.v_proj"],
+    "attn_output":    ["mixer.o_proj"],
+    "attn_o":         ["mixer.o_proj"],
+    "attn_out":       ["mixer.o_proj"],
+    "ffn_latent_in":  ["mixer.fc1_latent_proj"],
+    "ffn_latent_out": ["mixer.fc2_latent_proj"],
+    "ffn_up_shexp":   ["mixer.shared_experts.up_proj"],
+    "ffn_down_shexp": ["mixer.shared_experts.down_proj"],
+}
+
 EXL3_EXPERTS = {
     "ffn_gate_up_exps": ["mlp.experts.*.gate_proj", "mlp.experts.*.up_proj"],
     "ffn_down_exps":    ["mlp.experts.*.down_proj"],
 }
 
-# rtn / cast mappings -> checkpoint tensor names (qwen35_exl3 and bailing_exl3).
+EXL3_EXPERTS_NEMOTRONH = {
+    "ffn_up_exps":   ["mixer.experts.*.up_proj"],
+    "ffn_down_exps": ["mixer.experts.*.down_proj"],
+}
+
+# rtn / cast mappings -> checkpoint tensor names (qwen35_exl3, bailing_exl3, nemotronh_exl3).
 CKPT_MAP = {
     "token_embd.weight":         ["model.language_model.embed_tokens.weight"],
     "output_norm.weight":        ["model.language_model.norm.weight"],
@@ -93,6 +120,31 @@ CKPT_MAP_LING = {
     "ffn_gate_up_shexp.weight":  [LING_PRE + ".*.mlp.shared_experts.gate_proj.weight",
                                   LING_PRE + ".*.mlp.shared_experts.up_proj.weight"],
     "ffn_down_shexp.weight":     [LING_PRE + ".*.mlp.shared_experts.down_proj.weight"],
+}
+
+
+def _nh_layer(tail):
+    return ["%s.*.%s" % (p, tail) for p in NH_PRES]
+
+
+CKPT_MAP_NEMOTRONH = {
+    "token_embd.weight":     ["%s.embeddings.weight" % p for p in NH_BASE_PRES],
+    "output_norm.weight":    ["%s.norm_f.weight" % p for p in NH_BASE_PRES],
+    "output.weight":         ["%s.weight" % h for h in NH_HEADS],
+    "attn_norm.weight":      _nh_layer("norm.weight"),
+    "ffn_norm.weight":       _nh_layer("norm.weight"),
+    "ssm_dt.weight":         [g for tail in ("mixer.in_proj.weight", "mixer.in_proj_dt.weight")
+                              for g in _nh_layer(tail)],
+    "ssm_conv1d.weight":     _nh_layer("mixer.conv1d.weight"),
+    "ssm_conv1d.bias":       _nh_layer("mixer.conv1d.bias"),
+    "ssm_a_log":             _nh_layer("mixer.A_log"),
+    "ssm_dt.bias":           _nh_layer("mixer.dt_bias"),
+    "ssm_d":                 _nh_layer("mixer.D"),
+    "ssm_norm.weight":       _nh_layer("mixer.norm.weight"),
+    "glm_router.weight":     _nh_layer("mixer.gate.weight"),
+    "glm_router.correction": _nh_layer("mixer.gate.e_score_correction_bias"),
+    "ffn_up_shexp.weight":   _nh_layer("mixer.shared_experts.up_proj.weight"),
+    "ffn_down_shexp.weight": _nh_layer("mixer.shared_experts.down_proj.weight"),
 }
 
 CKPT_MAP_MTP = {
@@ -179,21 +231,96 @@ CKPT_MAP_VIT_DS = {
     "fc2.bias":    ["model.visual.deepstack_merger_list.*.linear_fc2.bias"],
 }
 
+# C-RADIO vision/video tower weights (plugins/nemotronh_exl3/radio.h).
+CKPT_MAP_RADIO = {
+    "v.patch.weight": [
+        "vision_model.radio_model.model.patch_generator.video_embedder.weight",
+        "vision_model.radio_model.model.patch_generator.embedder.weight",
+    ],
+    "v.pos.weight":       ["vision_model.radio_model.model.patch_generator.pos_embed"],
+    "v.prefix.weight":    ["vision_model.radio_model.model.patch_generator.cls_token.token"],
+    "v.proj.norm.weight": ["mlp1.0.weight"],
+    "v.proj.fc1.weight":  ["mlp1.1.weight"],
+    "v.proj.fc2.weight":  ["mlp1.3.weight"],
+}
+CKPT_MAP_RADIO_BLK = {
+    "norm1.weight": ["vision_model.radio_model.model.blocks.*.norm1.weight"],
+    "norm1.bias":   ["vision_model.radio_model.model.blocks.*.norm1.bias"],
+    "qkv.weight":   ["vision_model.radio_model.model.blocks.*.attn.qkv.weight"],
+    "qkv.bias":     ["vision_model.radio_model.model.blocks.*.attn.qkv.bias"],
+    "proj.weight":  ["vision_model.radio_model.model.blocks.*.attn.proj.weight"],
+    "proj.bias":    ["vision_model.radio_model.model.blocks.*.attn.proj.bias"],
+    "norm2.weight": ["vision_model.radio_model.model.blocks.*.norm2.weight"],
+    "norm2.bias":   ["vision_model.radio_model.model.blocks.*.norm2.bias"],
+    "fc1.weight":   ["vision_model.radio_model.model.blocks.*.mlp.fc1.weight"],
+    "fc1.bias":     ["vision_model.radio_model.model.blocks.*.mlp.fc1.bias"],
+    "fc2.weight":   ["vision_model.radio_model.model.blocks.*.mlp.fc2.weight"],
+    "fc2.bias":     ["vision_model.radio_model.model.blocks.*.mlp.fc2.bias"],
+}
+
+# LiLiCorr correlator weights (plugins/nemotronh_exl3/rad_block_lilicorr_exl3.h).
+CKPT_MAP_LILICORR = {
+    "dflash.lili.token_proj.weight":   ["draft.lilicorr.token_proj.weight"],
+    "dflash.lili.token_proj.bias":     ["draft.lilicorr.token_proj.bias"],
+    "dflash.lili.pass_proj.weight":    ["draft.lilicorr.pass_hidden_proj.weight"],
+    "dflash.lili.pass_proj.bias":      ["draft.lilicorr.pass_hidden_proj.bias"],
+    "dflash.lili.context_proj.weight": ["draft.lilicorr.context_proj.weight"],
+    "dflash.lili.context_proj.bias":   ["draft.lilicorr.context_proj.bias"],
+    "dflash.lili.feature_norm.weight": ["draft.lilicorr.feature_norm.weight"],
+    "dflash.lili.feature_norm.bias":   ["draft.lilicorr.feature_norm.bias"],
+    "dflash.lili.feature_up.weight":   ["draft.lilicorr.feature_mlp.up_proj.weight"],
+    "dflash.lili.feature_up.bias":     ["draft.lilicorr.feature_mlp.up_proj.bias"],
+    "dflash.lili.feature_down.weight": ["draft.lilicorr.feature_mlp.down_proj.weight"],
+    "dflash.lili.feature_down.bias":   ["draft.lilicorr.feature_mlp.down_proj.bias"],
+    "dflash.lili.slot_embedding":      ["draft.lilicorr.slot_embedding"],
+    "dflash.lili.rank_embedding":      ["draft.lilicorr.rank_embedding"],
+    "dflash.lili.relative_slot_bias":  ["draft.lilicorr.relative_slot_bias"],
+    "dflash.lili.same_slot_bias":      ["draft.lilicorr.same_slot_bias"],
+    "dflash.lili.output_norm.weight":  ["draft.lilicorr.output_norm.weight"],
+    "dflash.lili.anchor_norm.weight":  ["draft.lilicorr.anchor_norm.weight"],
+    "dflash.lili.factor_proj.weight":  ["draft.lilicorr.factor_input_proj.weight"],
+    "dflash.lili.factor_proj.bias":    ["draft.lilicorr.factor_input_proj.bias"],
+    "dflash.lili.edge.weight":         ["draft.lilicorr.out_head.weight",
+                                        "draft.lilicorr.in_head.weight"],
+    "dflash.lili.edge.bias":           ["draft.lilicorr.out_head.bias",
+                                        "draft.lilicorr.in_head.bias"],
+    "dflash.lili.anchor_out.weight":   ["draft.lilicorr.anchor_out_head.weight"],
+    "dflash.lili.anchor_out.bias":     ["draft.lilicorr.anchor_out_head.bias"],
+}
+CKPT_MAP_LILICORR_BLK = {
+    "attn_norm.weight": ["draft.lilicorr.layers.*.attn_norm.weight"],
+    "attn_in.weight":   ["draft.lilicorr.layers.*.attn.in_proj_weight"],
+    "attn_in.bias":     ["draft.lilicorr.layers.*.attn.in_proj_bias"],
+    "attn_out.weight":  ["draft.lilicorr.layers.*.attn.out_proj.weight"],
+    "attn_out.bias":    ["draft.lilicorr.layers.*.attn.out_proj.bias"],
+    "mlp_norm.weight":  ["draft.lilicorr.layers.*.mlp_norm.weight"],
+    "mlp_up.weight":    ["draft.lilicorr.layers.*.mlp.up_proj.weight"],
+    "mlp_up.bias":      ["draft.lilicorr.layers.*.mlp.up_proj.bias"],
+    "mlp_down.weight":  ["draft.lilicorr.layers.*.mlp.down_proj.weight"],
+    "mlp_down.bias":    ["draft.lilicorr.layers.*.mlp.down_proj.bias"],
+}
+
 ROLES = (".trellis", ".suh", ".svh")
 
 
 def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
-    if arch == "ling":
-        ling = True
-    elif arch == "qwen35":
-        ling = False
+    if arch in ("ling", "qwen35", "nemotronh"):
+        layout = arch
     else:
+        has_nh = any(
+            n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
+        ) or any(n.startswith("language_model.lm_head.") for n in all_names)
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
         has_ling_layers = any(n.startswith(LING_PRE + ".") for n in all_names)
-        ling = has_ling_layers and not has_lm_layers
+        if has_nh:
+            layout = "nemotronh"
+        elif has_ling_layers and not has_lm_layers:
+            layout = "ling"
+        else:
+            layout = "qwen35"
     mtp_layer = None
-    if ling:
+    if layout == "ling":
         for n in all_names:
             m = re.fullmatch(r"model\.layers\.(\d+)\.enorm\.weight", n)
             if m:
@@ -205,7 +332,7 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
                 if m:
                     mtp_layer = int(m.group(1))
                     break
-    return ling, mtp_layer
+    return layout, mtp_layer
 
 
 def read_names(directory, why):
@@ -246,47 +373,77 @@ def parse_recipe(path):
     return lines
 
 
-def exl3_globs(pattern, ling=False, mtp_layer=None):
+def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
     """Return the level tensor-name globs that an exl3i rule reads."""
     def roles(base):
         return [base + r for r in ROLES]
 
-    pre = LING_PRE if ling else PRE
-    stems = EXL3_STEMS_LING if ling else EXL3_STEMS
-    m = re.fullmatch(r"blk\.\*\.ffn_(gate_up|down)_exps\.\*\.weight", pattern)
-    if m:
-        projs = EXL3_EXPERTS["ffn_%s_exps" % m.group(1)]
-        globs = [g for p in projs for g in roles(pre + ".*." + p)]
-        if not ling:
+    experts_map = EXL3_EXPERTS_NEMOTRONH if layout == "nemotronh" else EXL3_EXPERTS
+    pres = NH_PRES if layout == "nemotronh" else ((LING_PRE,) if layout == "ling" else (PRE,))
+    stems = (
+        EXL3_STEMS_NEMOTRONH if layout == "nemotronh"
+        else (EXL3_STEMS_LING if layout == "ling" else EXL3_STEMS)
+    )
+    m = re.fullmatch(r"blk\.\*\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
+    if m and ("ffn_%s_exps" % m.group(1)) in experts_map:
+        projs = experts_map["ffn_%s_exps" % m.group(1)]
+        globs = [g for pr in pres for p in projs for g in roles(pr + ".*." + p)]
+        if layout == "qwen35":
             globs += [g for p in projs for g in roles("mtp.layers.0." + p)]
         return globs
     m = re.fullmatch(r"blk\.\*\.([a-z_0-9]+)\.weight", pattern)
     if m and m.group(1) in stems:
         stem = m.group(1)
-        globs = [g for p in stems[stem] for g in roles(pre + ".*." + p)]
-        if not ling and stem in EXL3_STEMS_MTP:
+        globs = [g for pr in pres for p in stems[stem] for g in roles(pr + ".*." + p)]
+        if layout == "qwen35" and stem in EXL3_STEMS_MTP:
             globs += [g for p in stems[stem] for g in roles("mtp.layers.0." + p)]
         return globs
-    if pattern == "mtp.fc.weight" and not ling:
+    if pattern == "mtp.fc.weight" and layout == "qwen35":
         return roles("mtp.fc")
-    if pattern == "mtp.eh_proj.weight" and ling:
+    if pattern == "mtp.eh_proj.weight" and layout == "ling":
         return roles("%s.%d.eh_proj" % (LING_PRE, mtp_layer)) if mtp_layer is not None else []
     if pattern == "token_embd.weight":
-        return roles("model.word_embeddings" if ling else "model.language_model.embed_tokens")
+        if layout == "nemotronh":
+            return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
+        return roles("model.word_embeddings" if layout == "ling" else "model.language_model.embed_tokens")
     if pattern == "output.weight":
+        if layout == "nemotronh":
+            return [g for h in NH_HEADS for g in roles(h)]
         return roles("lm_head")
     sys.exit("the exl3i pattern %r is not one the mapping knows" % pattern)
 
 
-def ckpt_globs(pattern, ling=False, mtp_layer=None):
+def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     """Return the checkpoint tensor-name globs that a rtn / cast rule reads."""
+    if pattern in CKPT_MAP_LILICORR:
+        return list(CKPT_MAP_LILICORR[pattern])
+    m = re.fullmatch(r"dflash\.lili\.blk\.\*\.([a-z_0-9.]+)", pattern)
+    if m and m.group(1) in CKPT_MAP_LILICORR_BLK:
+        return list(CKPT_MAP_LILICORR_BLK[m.group(1)])
+
+    if layout == "nemotronh" and pattern in ("dflash.draft_head.weight", "dflash.rerank_head.weight"):
+        return ["language_model.lm_head.weight", "lm_head.weight"]
     if pattern in CKPT_MAP_DFLASH:
         return list(CKPT_MAP_DFLASH[pattern])
-    if pattern in CKPT_MAP_VIT:
-        return list(CKPT_MAP_VIT[pattern])
     m = re.fullmatch(r"dflash\.blk\.\*\.([a-z_0-9.]+)", pattern)
     if m and m.group(1) in CKPT_MAP_DFLASH_BLK:
         return list(CKPT_MAP_DFLASH_BLK[m.group(1)])
+
+    if layout == "nemotronh":
+        if pattern in CKPT_MAP_RADIO:
+            return list(CKPT_MAP_RADIO[pattern])
+        m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_RADIO_BLK:
+            return list(CKPT_MAP_RADIO_BLK[m.group(1)])
+        if pattern in CKPT_MAP_NEMOTRONH:
+            return list(CKPT_MAP_NEMOTRONH[pattern])
+        m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_NEMOTRONH:
+            return list(CKPT_MAP_NEMOTRONH[m.group(1)])
+        sys.exit("the pattern %r is not one the Nemotron-H mapping knows (rtn / cast read the checkpoint)" % pattern)
+
+    if pattern in CKPT_MAP_VIT:
+        return list(CKPT_MAP_VIT[pattern])
     m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
     if m and m.group(1) in CKPT_MAP_VIT_BLK:
         return list(CKPT_MAP_VIT_BLK[m.group(1)])
@@ -294,7 +451,7 @@ def ckpt_globs(pattern, ling=False, mtp_layer=None):
     if m and m.group(1) in CKPT_MAP_VIT_DS:
         return list(CKPT_MAP_VIT_DS[m.group(1)])
 
-    if ling:
+    if layout == "ling":
         if mtp_layer is not None:
             ling_mtp = {
                 "mtp.enorm.weight": ["%s.%d.enorm.weight" % (LING_PRE, mtp_layer)],
@@ -329,7 +486,7 @@ def ckpt_globs(pattern, ling=False, mtp_layer=None):
 
 
 def parse_args(argv):
-    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugin", "exl3quant",
+    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "exl3quant",
                           "recipes", "ornith-15-35b-a3b-exl3-k4.recipe")
     arch = "auto"
     pos = []
@@ -346,24 +503,26 @@ def parse_args(argv):
             i += 1
         elif arg == "--arch":
             if i + 1 >= len(argv):
-                sys.exit("--arch needs auto, qwen35, or ling")
+                sys.exit("--arch needs auto, qwen35, ling, or nemotronh")
             arch = argv[i + 1]
             i += 2
         elif arg.startswith("--arch="):
             arch = arg.split("=", 1)[1]
             i += 1
         elif arg in ("-h", "--help"):
-            sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] [--arch auto|qwen35|ling] "
+            sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
+                     "[--arch auto|qwen35|ling|nemotronh] "
                      "<level directory> <checkpoint directory>")
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
             pos.append(arg)
             i += 1
-    if arch not in ("auto", "qwen35", "ling"):
-        sys.exit("invalid --arch %r (expected auto, qwen35, or ling)" % arch)
+    if arch not in ("auto", "qwen35", "ling", "nemotronh"):
+        sys.exit("invalid --arch %r (expected auto, qwen35, ling, or nemotronh)" % arch)
     if len(pos) != 2:
-        sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] [--arch auto|qwen35|ling] "
+        sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
+                 "[--arch auto|qwen35|ling|nemotronh] "
                  "<level directory> <checkpoint directory>")
     return recipe, arch, pos[0], pos[1]
 
@@ -372,11 +531,11 @@ def main(argv):
     recipe, arch, level, ckpt = parse_args(argv)
     level_names = read_names(level, "the level")
     ckpt_names = read_names(ckpt, "the checkpoint")
-    ling, mtp_layer = detect_layout(level_names, ckpt_names, arch=arch)
+    layout, mtp_layer = detect_layout(level_names, ckpt_names, arch=arch)
     rules = parse_recipe(recipe)
     taken_level, taken_ckpt = {}, {}
     print("recipe:     %s" % recipe)
-    print("layout:     %s%s" % ("ling" if ling else "qwen35",
+    print("layout:     %s%s" % (layout,
                                  " (mtp layer %d)" % mtp_layer if mtp_layer is not None else ""))
     print("level:      %s (%d tensors)" % (level, len(level_names)))
     print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
@@ -384,9 +543,9 @@ def main(argv):
         if quant == "exl3i":
             if "src" not in opts:
                 sys.exit("%s:%d: an exl3i rule needs src=" % (recipe, no))
-            globs, names, taken, which = exl3_globs(pattern, ling, mtp_layer), level_names, taken_level, "level"
+            globs, names, taken, which = exl3_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
         elif quant in ("rtn", "cast"):
-            globs, names, taken, which = ckpt_globs(pattern, ling, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
+            globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
         else:
             print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
             continue
@@ -395,13 +554,16 @@ def main(argv):
         # while MLA layers keep BF16 attention.g_proj (blk.*.attn_head_gate); exclude KDA layers
         # from the BF16 attn_head_gate checkpoint match so they are not double-counted.
         skip_head_gate = set()
-        if ling and quant in ("rtn", "cast") and pattern.endswith("attn_head_gate.weight"):
+        if layout == "ling" and quant in ("rtn", "cast") and pattern.endswith("attn_head_gate.weight"):
             for ln in level_names:
                 if ln.endswith(".attention.g_proj.trellis"):
                     skip_head_gate.add(ln[:-len(".trellis")] + ".weight")
         for g in globs:
+            # Each * in a tensor glob stands for one dotted segment (layer or expert index),
+            # never crossing '.' (so layers.*.norm.weight does not match layers.*.mixer.norm.weight).
+            rx = re.compile("^" + r"[^.]+".join(re.escape(part) for part in g.split("*")) + "$")
             for n in names:
-                if n not in taken and n not in skip_head_gate and fnmatch.fnmatchcase(n, g):
+                if n not in taken and n not in skip_head_gate and rx.match(n):
                     taken[n] = no
                     count += 1
         print("%d: %-33s %-6s -> %3d tensor(s) from the %s" % (no, pattern, quant, count, which))
