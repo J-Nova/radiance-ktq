@@ -1,7 +1,7 @@
 # radiance-exl3-oot
 
 Out-of-tree EXL3-V3 (`mad` codebook) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.4.1` (**Plugin ABI 46**).
-Build directly against an installed Radiance SDK prefix or drop prebuilt `.so` plugins into `RADIANCE_HOME` — zero core patches required.
+Build directly against an installed Radiance SDK prefix or drop prebuilt `.so` plugins into `RADIANCE_HOME`, with zero core patches required.
 
 ## EXL3 Models on Hugging Face
 
@@ -62,7 +62,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 | `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense, MoE (`moe_exl3_gate_up` / `up` / `down`), AQ v6, rerank, and embeddings | All EXL3 models |
 | `kernels/libr4d_hy4flash.so` | Minimal RDNA 4 (`gfx12`) Hy4-flash kernel plugin (MLA sink, sparse QSA/DSA, Engram, iHC, DFly2) | Hy4-flash |
 | `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
-| `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2 | Qwen3.5–3.8 dense |
+| `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2 | Qwen3.5 to 3.8 dense |
 | `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, and vision tower | Qwen3.5 MoE, Ornith 35B-A3B |
 | `architectures/gemma4_exl3.so` | Gemma 4 dense, E2B/E4B, and 26B-A4B MoE EXL3 with vision and audio towers | Gemma 4, Bolt E4B |
 | `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with TP2 fusion, MTP, and Air VL vision tower | Ling 3.0 Flash, LingSante 3.1 Air VL |
@@ -75,7 +75,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 - [Build, CMake Options, Tests, and Packaging (`docs/BUILD.md`)](docs/BUILD.md)
 - [Ready-to-Use Serving Examples (`examples/README.md`)](examples/README.md)
-- Plugin guides: [`exl3i`](plugins/exl3i/README.md) · [`exl3quant`](plugins/exl3quant/README.md) · [`hyv4flash`](plugins/hyv4flash_exl3/README.md) · [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md) · [`qwen35_exl3`](plugins/qwen35_exl3/README.md) · [`gemma4_exl3`](plugins/gemma4_exl3/README.md) · [`bailing_exl3`](plugins/bailing_exl3/README.md) · [`nemotronh_exl3`](plugins/nemotronh_exl3/README.md)
+- Plugin guides: [`exl3i`](plugins/exl3i/README.md), [`exl3quant`](plugins/exl3quant/README.md), [`hyv4flash`](plugins/hyv4flash_exl3/README.md), [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md), [`qwen35_exl3`](plugins/qwen35_exl3/README.md), [`gemma4_exl3`](plugins/gemma4_exl3/README.md), [`bailing_exl3`](plugins/bailing_exl3/README.md), [`nemotronh_exl3`](plugins/nemotronh_exl3/README.md)
 
 ## Credits and Acknowledgments
 
