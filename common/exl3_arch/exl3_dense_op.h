@@ -104,9 +104,9 @@ inline int exl3_act_same(const char* group, int layer, std::initializer_list<con
  * svh rows, suh K along the weight's shard; the core cuts a single-plane declaration in the plane's own elements
  * at load), so `rows` / `cols` are the rank's extents and the container's are `rows * world` / `cols * world`
  * down the sharded dimension. When `span_total > 0`, the rank reads [span_lo, span_hi) of `span_total` rows
- * (KV-head replication when `world > n_head_kv_all`), leaving `w_suh` unspanned. An R16 weight (the head's row
- * order) cannot be cut that way: at world > 1 it serves whole on every rank (out->replicated) with the
- * container's extents. */
+ * (RAD_SHARD_ROW, leaving `w_suh` unspanned) or columns (RAD_SHARD_COL, slicing `w_codes` and `w_suh`/`w_suh1` and
+ * leaving `w_svh` unspanned). An R16 weight (the head's row order) cannot be cut that way: at world > 1 it serves
+ * whole on every rank (out->replicated) with the container's extents. */
 inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, int64_t cols,
                                  int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
                                  Exl3DenseWeight* out, int world = 1,
@@ -114,9 +114,9 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
     if (!b || !name || !out || world < 1 || span_total < 0) return RAD_E_INVAL;
     const bool spanned = span_total > 0;
     if (spanned) {
-        if (shard != RAD_SHARD_ROW || n_parts > 0 ||
+        if ((shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL) || n_parts > 0 ||
             span_lo < 0 || span_lo >= span_hi || span_hi > span_total ||
-            span_hi - span_lo != rows) {
+            span_hi - span_lo != (shard == RAD_SHARD_ROW ? rows : cols)) {
             return RAD_E_INVAL;
         }
     }
@@ -151,8 +151,10 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             shard = RAD_SHARD_NONE;
             out->replicated = true;
         }
-        const int64_t erw = spanned ? span_total : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
-        const int64_t ecw = (shard == RAD_SHARD_COL) ? cols * world : cols;
+        const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
+                                ? span_total : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
+        const int64_t ecw = (spanned && shard == RAD_SHARD_COL)
+                                ? span_total : ((shard == RAD_SHARD_COL) ? cols * world : cols);
         if (er != erw || ec != ecw) {
             std::fprintf(stderr, "radiance: %s: '%s' is an exl3i weight [%lld, %lld] declared as [%lld, %lld] "
                                  "at %d rank(s): the record splits by row (and the scales follow it) only along the "
@@ -175,8 +177,14 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                          (long long)rows, (long long)cols);
             return RAD_E_SHAPE;
         }
-        if (spanned && ((span_lo % 16 != 0) || (span_hi % 16 != 0))) {
+        if (spanned && shard == RAD_SHARD_ROW && ((span_lo % 16 != 0) || (span_hi % 16 != 0))) {
             std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) must align to 16-row blocks\n",
+                         exl3_log_tag(), name, (long long)span_lo, (long long)span_hi);
+            return RAD_E_SHAPE;
+        }
+        if (spanned && shard == RAD_SHARD_COL &&
+            ((span_lo % 128 != 0) || ((span_hi - span_lo) % 128 != 0))) {
+            std::fprintf(stderr, "radiance: %s: '%s' column span [%lld, %lld) must align to 128-col blocks\n",
                          exl3_log_tag(), name, (long long)span_lo, (long long)span_hi);
             return RAD_E_SHAPE;
         }
@@ -265,8 +273,18 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             return RAD_E_INVAL;
 
         if (spanned && world > 1) {
-            if (rad_weight_shard_span(b, out->w_codes, span_lo / 16, span_hi / 16) != RAD_OK) return RAD_E_SHAPE;
-            if (rad_weight_shard_span(b, out->w_svh, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+            if (shard == RAD_SHARD_ROW) {
+                if (rad_weight_shard_span(b, out->w_codes, span_lo / 16, span_hi / 16) != RAD_OK) return RAD_E_SHAPE;
+                if (rad_weight_shard_span(b, out->w_svh, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+            } else {
+                if (rad_weight_shard_span(b, out->w_codes, exl3i_row_words(span_lo, m),
+                                          exl3i_row_words(span_hi, m)) != RAD_OK)
+                    return RAD_E_SHAPE;
+                if (rad_weight_shard_span(b, out->w_suh, span_lo, span_hi) != RAD_OK) return RAD_E_SHAPE;
+                if (out->w_suh1 &&
+                    rad_weight_shard_span(b, out->w_suh1, span_lo, span_hi) != RAD_OK)
+                    return RAD_E_SHAPE;
+            }
         }
     } else {
         out->is_exl3 = false;

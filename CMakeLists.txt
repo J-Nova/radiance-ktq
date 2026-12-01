@@ -96,6 +96,13 @@ target_include_directories(exl3_test_headers INTERFACE
 )
 target_link_libraries(exl3_test_headers INTERFACE radiance::abi)
 
+if(EXL3_BUILD_TESTS)
+  add_executable(exl3_arch_m1_test common/tests/exl3_arch_m1_test.cpp)
+  target_link_libraries(exl3_arch_m1_test PRIVATE exl3_arch_common exl3_test_headers)
+  add_test(NAME exl3_arch_m1_test COMMAND exl3_arch_m1_test)
+  set_tests_properties(exl3_arch_m1_test PROPERTIES LABELS "host;unit;fast")
+endif()
+
 # ---------------------------------------------------------------- plugins
 if(EXL3_BUILD_KERNELS)
   add_subdirectory(plugins/exl3i)
