@@ -36,6 +36,10 @@
 #include "exl3i_moe_dev.h"
 #include "exl3i_chain.hip.h"
 
+#ifndef EXL3R4D_NT
+#define EXL3R4D_NT 1
+#endif
+
 static_assert(sizeof(Exl3iMoe) <= RAD_CHAIN_KARG_OFF, "Exl3iMoe must fit before RAD_CHAIN_KARG_OFF");
 
 #ifndef EXL3I_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
@@ -259,13 +263,15 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
       __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)((size_t)nt0 * WORDS * 4);
 
+  constexpr int kAux = EXL3R4D_NT ? 1 : 0;
+
 #define MOE_LOAD(ks, W_, A_)                                                       \
   do {                                                                               \
     const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                    \
     _Pragma("unroll") for (int j = 0; j < NPW; j++)                                  \
       _Pragma("unroll") for (int r = 0; r < 2; r++)                                  \
         _Pragma("unroll") for (int x = 0; x < NW; x++)                               \
-          W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, 0); \
+          W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
     _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
       const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);       \
       const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
