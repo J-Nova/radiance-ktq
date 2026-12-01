@@ -57,7 +57,8 @@ for rel in \
   architectures/gemma4_exl3.so \
   architectures/bailing_exl3.so \
   architectures/nemotronh_exl3.so \
-  architectures/hyv4flash.so; do
+  architectures/hyv4flash.so \
+  architectures/ricursive_exl3.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
     exit 1
@@ -122,6 +123,10 @@ fi
 if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
+fi
+if command -v python3 >/dev/null 2>&1; then
+  echo "=== 5c. Smoke-check exl3_recipe_check.py ==="
+  python3 -B -m py_compile "$SRC/tools/exl3_recipe_check.py"
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="

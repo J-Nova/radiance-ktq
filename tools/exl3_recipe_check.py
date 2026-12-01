@@ -5,7 +5,7 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports all three layouts:
+Supports all four layouts:
 - qwen35 (Ornith / Qwen3.5): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*).
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
@@ -13,6 +13,8 @@ Supports all three layouts:
 - nemotronh (Nemotron-H / Bolt 74B-A9B): language_model.backbone.layers.<L>.mixer.*
   (or backbone.layers.<L>.mixer.*), language_model.lm_head / lm_head,
   vision_model.radio_model.* + mlp1.*, and draft.lilicorr.*.
+- ricursive (Ripple-65B-Preview): model.layers.<L>.self_attn.*, model.embed_tokens.weight,
+  model.norm.weight, lm_head.weight, and optional draft.*.
 """
 import json
 import os
@@ -24,6 +26,7 @@ LING_PRE = "model.layers"
 NH_PRES = ("language_model.backbone.layers", "backbone.layers")
 NH_BASE_PRES = ("language_model.backbone", "backbone")
 NH_HEADS = ("language_model.lm_head", "lm_head")
+RICURSIVE_PRE = "model.layers"
 
 # exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
 EXL3_STEMS = {
@@ -74,6 +77,20 @@ EXL3_STEMS_NEMOTRONH = {
     "ffn_latent_out": ["mixer.fc2_latent_proj"],
     "ffn_up_shexp":   ["mixer.shared_experts.up_proj"],
     "ffn_down_shexp": ["mixer.shared_experts.down_proj"],
+}
+
+EXL3_STEMS_RICURSIVE = {
+    "attn_q":      ["self_attn.q_proj"],
+    "attn_k":      ["self_attn.k_proj"],
+    "attn_v":      ["self_attn.v_proj"],
+    "attn_gate":   ["self_attn.g_proj"],
+    "attn_g":      ["self_attn.g_proj"],
+    "attn_output": ["self_attn.o_proj"],
+    "attn_o":      ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_gate":    ["mlp.gate_proj"],
+    "ffn_up":      ["mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
 }
 
 EXL3_EXPERTS = {
@@ -157,6 +174,18 @@ CKPT_MAP_NEMOTRONH = {
     "glm_router.correction": _nh_layer("mixer.gate.e_score_correction_bias"),
     "ffn_up_shexp.weight":   _nh_layer("mixer.shared_experts.up_proj.weight"),
     "ffn_down_shexp.weight": _nh_layer("mixer.shared_experts.down_proj.weight"),
+}
+
+CKPT_MAP_RICURSIVE = {
+    "token_embd.weight":         ["model.embed_tokens.weight"],
+    "output_norm.weight":        ["model.norm.weight"],
+    "attn_norm.weight":          [RICURSIVE_PRE + ".*.input_layernorm.weight"],
+    "attn_post_norm.weight":     [RICURSIVE_PRE + ".*.post_attention_layernorm.weight"],
+    "ffn_norm.weight":           [RICURSIVE_PRE + ".*.pre_feedforward_layernorm.weight"],
+    "ffn_post_norm.weight":      [RICURSIVE_PRE + ".*.post_feedforward_layernorm.weight"],
+    "attn_q_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.q_norm.weight"],
+    "attn_k_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.k_norm.weight"],
+    "attn_valres_lambda":        [RICURSIVE_PRE + ".*.self_attn.value_res_lambda"],
 }
 
 CKPT_MAP_MTP = {
@@ -317,17 +346,27 @@ ROLES = (".trellis", ".suh", ".svh")
 
 def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
-    if arch in ("ling", "qwen35", "nemotronh"):
+    if arch in ("ling", "qwen35", "nemotronh", "ricursive"):
         layout = arch
     else:
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
-        has_ling_layers = any(n.startswith(LING_PRE + ".") for n in all_names)
+        has_model_layers = any(n.startswith(RICURSIVE_PRE + ".") for n in all_names)
+        has_ricursive_marker = (
+            any(".self_attn." in n for n in all_names)
+            or "model.embed_tokens.weight" in all_names
+            or any(".value_res_lambda" in n for n in all_names)
+        )
+        has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
-        elif has_ling_layers and not has_lm_layers:
+        elif has_lm_layers:
+            layout = "qwen35"
+        elif has_model_layers and has_ricursive_marker and not has_ling_attn:
+            layout = "ricursive"
+        elif has_model_layers:
             layout = "ling"
         else:
             layout = "qwen35"
@@ -391,11 +430,19 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         return [base + r for r in ROLES]
 
     experts_map = EXL3_EXPERTS_NEMOTRONH if layout == "nemotronh" else EXL3_EXPERTS
-    pres = NH_PRES if layout == "nemotronh" else ((LING_PRE,) if layout == "ling" else (PRE,))
-    stems = (
-        EXL3_STEMS_NEMOTRONH if layout == "nemotronh"
-        else (EXL3_STEMS_LING if layout == "ling" else EXL3_STEMS)
-    )
+    if layout == "nemotronh":
+        pres = NH_PRES
+        stems = EXL3_STEMS_NEMOTRONH
+    elif layout == "ricursive":
+        pres = (RICURSIVE_PRE,)
+        stems = EXL3_STEMS_RICURSIVE
+    elif layout == "ling":
+        pres = (LING_PRE,)
+        stems = EXL3_STEMS_LING
+    else:
+        pres = (PRE,)
+        stems = EXL3_STEMS
+
     m = re.fullmatch(r"blk\.\*\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
     if m and ("ffn_%s_exps" % m.group(1)) in experts_map:
         projs = experts_map["ffn_%s_exps" % m.group(1)]
@@ -417,6 +464,8 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
     if pattern == "token_embd.weight":
         if layout == "nemotronh":
             return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
+        if layout == "ricursive":
+            return roles("model.embed_tokens")
         return roles("model.word_embeddings" if layout == "ling" else "model.language_model.embed_tokens")
     if pattern == "output.weight":
         if layout == "nemotronh":
@@ -463,6 +512,13 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     if m and m.group(1) in CKPT_MAP_VIT_DS:
         return list(CKPT_MAP_VIT_DS[m.group(1)])
 
+    if layout == "ricursive":
+        if pattern in CKPT_MAP_RICURSIVE:
+            return list(CKPT_MAP_RICURSIVE[pattern])
+        m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_RICURSIVE:
+            return list(CKPT_MAP_RICURSIVE[m.group(1)])
+        sys.exit("the pattern %r is not one the Ricursive mapping knows (rtn / cast read the checkpoint)" % pattern)
     if layout == "ling":
         if mtp_layer is not None:
             ling_mtp = {
@@ -515,7 +571,7 @@ def parse_args(argv):
             i += 1
         elif arg == "--arch":
             if i + 1 >= len(argv):
-                sys.exit("--arch needs auto, qwen35, ling, or nemotronh")
+                sys.exit("--arch needs auto, qwen35, ling, nemotronh, or ricursive")
             arch = argv[i + 1]
             i += 2
         elif arg.startswith("--arch="):
@@ -523,18 +579,18 @@ def parse_args(argv):
             i += 1
         elif arg in ("-h", "--help"):
             sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                     "[--arch auto|qwen35|ling|nemotronh] "
+                     "[--arch auto|qwen35|ling|nemotronh|ricursive] "
                      "<level directory> <checkpoint directory>")
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
             pos.append(arg)
             i += 1
-    if arch not in ("auto", "qwen35", "ling", "nemotronh"):
-        sys.exit("invalid --arch %r (expected auto, qwen35, ling, or nemotronh)" % arch)
+    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive"):
+        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, or ricursive)" % arch)
     if len(pos) != 2:
         sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                 "[--arch auto|qwen35|ling|nemotronh] "
+                 "[--arch auto|qwen35|ling|nemotronh|ricursive] "
                  "<level directory> <checkpoint directory>")
     return recipe, arch, pos[0], pos[1]
 
