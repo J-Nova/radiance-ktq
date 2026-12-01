@@ -393,6 +393,39 @@ void test_tp1_tp2_tp4_sharding() {
             if (world == 1) assert(n_ar == 0);
             else            assert(n_ar == 13);
 
+            /* exl3i_rerank must be wired for TP1, TP2, and TP4 when dflash.rerank_head is absent. */
+            assert(count_op(b, EXL3I_OP_RERANK) == 1);
+            assert(count_op(b, "logit_rerank") == 0);
+            const RecOp* rr = nullptr;
+            for (const auto& o : b.ops)
+                if (o.op == EXL3I_OP_RERANK && o.resolved) rr = &o;
+            assert(rr != nullptr);
+            assert(param_of(*rr, "N") && param_of(*rr, "N")->ival == vocab / world);
+            assert(param_of(*rr, "K") && param_of(*rr, "K")->ival == E);
+            assert(param_of(*rr, "R") && param_of(*rr, "R")->ival == 32);
+            const RecParam* voff = param_of(*rr, "vocab_off");
+            if (world == 1) assert(voff == nullptr);
+            else            assert(voff != nullptr && voff->ival == (int64_t)rank * (vocab / world));
+            assert(rr->w.size() == 3);
+            assert(b.weights[rr->w[0] - 1].name == "output.weight.record");
+            assert(b.weights[rr->w[1] - 1].name == "output.weight.suh");
+            assert(b.weights[rr->w[2] - 1].name == "output.weight.svh");
+            assert(rr->reads.size() == 2);
+            assert(b.bufs[rr->reads[0] - 1].name == "df_selh");
+            assert(b.bufs[rr->reads[1] - 1].name == "df_cand");
+            if (world == 1) {
+                assert(rr->writes.size() == 2);
+                assert(b.bufs[rr->writes[0] - 1].name == "df_cand");
+                assert(b.bufs[rr->writes[1] - 1].name == "df_unary");
+                assert(count_op(b, "all_gather") == 0 && count_op(b, "row_topk_merge") == 0);
+            } else {
+                assert(rr->writes.size() == 3);
+                assert(b.bufs[rr->writes[0] - 1].name == "df_cand");
+                assert(b.bufs[rr->writes[1] - 1].name == "df_unary");
+                assert(b.bufs[rr->writes[2] - 1].name == "df_dpair");
+                assert(count_op(b, "all_gather") == 1 && count_op(b, "row_topk_merge") == 1);
+            }
+
             bool found_q = false, found_k = false, found_gu = false;
             for (const auto& w : b.weights) {
                 if (w.name == "blk.0.attn_q.weight.record") {
@@ -416,18 +449,24 @@ void test_tp1_tp2_tp4_sharding() {
             const auto v = rad_fake::run_passes(b, ricursive_exl3::step,
                                                 { ver.get(), cx.get(), qp.get() }, rank, world);
             CHECK_PASSES(b, v);
-            auto count_issued_ar = [&](const std::unique_ptr<RadCtx>& r) {
+            auto count_issued_op = [&](const std::unique_ptr<RadCtx>& r, const char* name) {
                 int k = 0;
                 for (const auto& is : r->issues) {
                     const auto* o = b.op_of(is.op);
-                    if (o && o->op == "all_reduce") ++k;
+                    if (o && o->op == name) ++k;
                 }
                 return k;
             };
             if (world == 1) {
-                assert(count_issued_ar(v[0]) == 0 && count_issued_ar(v[2]) == 0);
+                assert(count_issued_op(v[0], "all_reduce") == 0 &&
+                       count_issued_op(v[2], "all_reduce") == 0);
+                assert(count_issued_op(v[2], EXL3I_OP_RERANK) == 1);
             } else {
-                assert(count_issued_ar(v[0]) == 11 && count_issued_ar(v[2]) == 11);
+                assert(count_issued_op(v[0], "all_reduce") == 11 &&
+                       count_issued_op(v[2], "all_reduce") == 11);
+                assert(count_issued_op(v[2], EXL3I_OP_RERANK) == 1);
+                assert(count_issued_op(v[2], "all_gather") == 1);
+                assert(count_issued_op(v[2], "row_topk_merge") == 1);
             }
         }
     }
@@ -540,12 +579,103 @@ void test_dflash2_ricursive() {
     }
     assert(cx_rope == 4 && q_rope == 8); /* layers 0..3 only, layer 4 is NoPE */
 
-    /* Also verify exl3i_rerank fallback when dflash.rerank_head is absent at TP1. */
+    /* Also verify exl3i_rerank fallback when dflash.rerank_head is absent at TP1, and run passes. */
     {
         RadBuilder brr{};
         brr.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         assert(ricursive_exl3::declare(&brr, mb.refresh(), &ctx) == RAD_OK);
         assert(count_op(brr, EXL3I_OP_RERANK) == 1);
+        const auto ver_rr = rad_fake::kit(brr, std::vector<int>(2, 16), {});
+        const auto cx_rr = rad_fake::context_pass(brr, *ver_rr);
+        const auto qp_rr = rad_fake::query_pass(brr, 2, 16, 15);
+        const auto v_rr = rad_fake::run_passes(brr, ricursive_exl3::step,
+                                               { ver_rr.get(), cx_rr.get(), qp_rr.get() });
+        CHECK_PASSES(brr, v_rr);
+    }
+
+    /* Verify exl3i_rerank TP2/TP4 precedence, R16 replicated guard, rerank_off, and refuse fallback. */
+    {
+        const int64_t n_layers = 5, E = 512, n_head = 80, n_kv = 8, ff = 1024, vocab = 1024;
+        MetaBuild mrr;
+        mrr.build(n_layers, E, n_head, n_kv, ff, vocab);
+        add_dflash2_meta(mrr, vocab, "1 3");
+        mrr.set("draft.num_attention_heads", "80")
+           .set("draft.num_key_value_heads", "8")
+           .set("draft.intermediate_size", "1024");
+        reg_exl3_trunk(mrr, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true,
+                       /*r16_head=*/false);
+
+        /* 1. dflash.rerank_head takes precedence over EXL3I_OP_RERANK at TP2 and TP4. */
+        for (int world : { 2, 4 }) {
+            RadBuilder b{};
+            b.encs = {
+                { "dflash.rerank_head", i8r },
+                { "dflash.draft_head", rad_enc_plain(RAD_BF16) },
+                { "dflash.", mx },
+            };
+            RadBuildCtx c = make_ctx(world - 1, world, 128, 15);
+            assert(ricursive_exl3::declare(&b, mrr.refresh(), &c) == RAD_OK);
+            assert(count_op(b, "logit_rerank") == 1);
+            assert(count_op(b, EXL3I_OP_RERANK) == 0);
+            const auto ver_p = rad_fake::kit(b, std::vector<int>(2, 16), {});
+            const auto cx_p = rad_fake::context_pass(b, *ver_p);
+            const auto qp_p = rad_fake::query_pass(b, 2, 16, 15);
+            const auto vp = rad_fake::run_passes(b, ricursive_exl3::step,
+                                                 { ver_p.get(), cx_p.get(), qp_p.get() },
+                                                 world - 1, world);
+            CHECK_PASSES(b, vp);
+        }
+
+        /* 2. rerank_off test pin disables EXL3I_OP_RERANK at TP2. */
+        {
+            rad::exl3::exl3_test_pins().rerank_off = true;
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx c = make_ctx(1, 2, 128, 15);
+            const int rc = ricursive_exl3::declare(&b, mrr.refresh(), &c);
+            rad::exl3::exl3_test_pins().rerank_off = false;
+            assert(rc == RAD_OK);
+            assert(count_op(b, EXL3I_OP_RERANK) == 0);
+            const auto ver_p = rad_fake::kit(b, std::vector<int>(2, 16), {});
+            const auto cx_p = rad_fake::context_pass(b, *ver_p);
+            const auto qp_p = rad_fake::query_pass(b, 2, 16, 15);
+            const auto vp = rad_fake::run_passes(b, ricursive_exl3::step,
+                                                 { ver_p.get(), cx_p.get(), qp_p.get() }, 1, 2);
+            CHECK_PASSES(b, vp);
+        }
+
+        /* 3. Refusing EXL3I_OP_RERANK falls back cleanly at TP4. */
+        {
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            b.refuse.insert(EXL3I_OP_RERANK);
+            RadBuildCtx c = make_ctx(3, 4, 128, 15);
+            assert(ricursive_exl3::declare(&b, mrr.refresh(), &c) == RAD_OK);
+            assert(count_op(b, EXL3I_OP_RERANK) == 0);
+            const auto ver_p = rad_fake::kit(b, std::vector<int>(2, 16), {});
+            const auto cx_p = rad_fake::context_pass(b, *ver_p);
+            const auto qp_p = rad_fake::query_pass(b, 2, 16, 15);
+            const auto vp = rad_fake::run_passes(b, ricursive_exl3::step,
+                                                 { ver_p.get(), cx_p.get(), qp_p.get() }, 3, 4);
+            CHECK_PASSES(b, vp);
+        }
+
+        /* 4. Replicated R16 output.weight skips EXL3I_OP_RERANK at TP2/TP4. */
+        {
+            reg_exl3_trunk(mrr, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true,
+                           /*r16_head=*/true);
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx c = make_ctx(1, 2, 128, 15);
+            assert(ricursive_exl3::declare(&b, mrr.refresh(), &c) == RAD_OK);
+            assert(count_op(b, EXL3I_OP_RERANK) == 0);
+            const auto ver_p = rad_fake::kit(b, std::vector<int>(2, 16), {});
+            const auto cx_p = rad_fake::context_pass(b, *ver_p);
+            const auto qp_p = rad_fake::query_pass(b, 2, 16, 15);
+            const auto vp = rad_fake::run_passes(b, ricursive_exl3::step,
+                                                 { ver_p.get(), cx_p.get(), qp_p.get() }, 1, 2);
+            CHECK_PASSES(b, vp);
+        }
     }
 }
 

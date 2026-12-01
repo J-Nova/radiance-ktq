@@ -936,15 +936,18 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             m.df.top_w = Dflash2Ricursive::kRerankR;
         }
     }
-    if (!m.df.w_lm && m.wt_head.is_exl3i && dg.world <= 1 &&
-        rad_op_declared(b, EXL3I_OP_RERANK)) {
+    const bool dh_shard = Dflash2Ricursive::head_sharded(dg);
+    if (!m.df.w_lm && m.wt_head.is_exl3i && !m.wt_head.replicated &&
+        (dh_shard || dg.world <= 1) && rad_op_declared(b, EXL3I_OP_RERANK)) {
         if (!exl3_test_pins().rerank_off) {
             const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
-            RadParam rp[] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2Ricursive::kRerankR),
-                              RAD_INT("N", m.g.n_vocab), RAD_INT("K", m.g.n_embd),
-                              RAD_STR("rate", m.wt_head.rate),
-                              RAD_STR("codebook", m.wt_head.cb_name) };
-            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, 6, hw, 3);
+            RadParam rp[7] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2Ricursive::kRerankR),
+                               RAD_INT("N", m.g.n_vocab), RAD_INT("K", m.g.n_embd),
+                               RAD_STR("rate", m.wt_head.rate),
+                               RAD_STR("codebook", m.wt_head.cb_name),
+                               RAD_INT("vocab_off", m.g.vocab_off) };
+            const int n_rp = dh_shard ? 7 : 6;
+            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, n_rp, hw, 3);
             if (o && rad_op_resolved(b, o)) {
                 m.df.op_rr_ext = o;
                 for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
@@ -956,21 +959,22 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand   = decl_b(b, nm.f("df_cand"),       RAD_I32, { sr, tw });
     dw.unary  = decl_b(b, nm.f("df_unary"),      RAD_F32, { sr, tw });
-    if (m.df.op_rr_ext) {
-        const rad_buf rd[2] = { dw.sel_h, dw.cand };
-        const rad_buf wr[2] = { dw.cand, dw.unary };
-        rad_op_reads(b, m.df.op_rr_ext, rd, 2);
-        rad_op_writes(b, m.df.op_rr_ext, wr, 2);
-    }
-    if (Dflash2Ricursive::head_sharded(dg)) {
+    if (dh_shard) {
         dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, { sr, tw, 2 });
         dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, { sr, (int64_t)dg.world * tw, 2 });
+    }
+    if (m.df.op_rr_ext) {
+        const rad_buf rd[2] = { dw.sel_h, dw.cand };
+        const rad_buf wr[3] = { dw.cand, dw.unary, dw.dpair };
+        rad_op_reads(b, m.df.op_rr_ext, rd, 2);
+        rad_op_writes(b, m.df.op_rr_ext, wr, dh_shard ? 3 : 2);
     }
     dw.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, { dg.max_seqs, dc.steps() });
     if (!dw.c || !dw.ck || !dw.cv || !dw.x || !dw.h || !dw.h2 || !dw.coef || !dw.q || !dw.k ||
         !dw.v || !dw.attn || !dw.gate_up || !dw.ffn || !dw.srcq || !dw.srcs || !dw.cq || !dw.cs ||
         !dw.h2q || !dw.h2s || !dw.atq || !dw.ats || !dw.ffq || !dw.ffs || !dw.sel_h || !dw.hp ||
-        !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary || !dw.tokens)
+        !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary ||
+        (dh_shard && (!dw.dpair || !dw.dgath)) || !dw.tokens)
         return RAD_E_INVAL;
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
