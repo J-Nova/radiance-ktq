@@ -58,15 +58,25 @@ if [ -x "$PREFIX/bin/rad-info" ]; then
   RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins
 fi
 
-if [ -x "$PREFIX/bin/rad-schemas" ]; then
-  echo "=== 5. Verify schema registration with rad-schemas ==="
-  RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-schemas" > "$WORK/schemas.txt"
+if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
+  echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
+  "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/exl3i.so" > "$WORK/schemas.txt"
   grep -E 'exl3i_|moe_exl3_|embed_exl3i|embed_tq' "$WORK/schemas.txt" > "$WORK/exl3_schemas.txt" || true
   if [ ! -s "$WORK/exl3_schemas.txt" ]; then
     echo "ERROR: no EXL3 schemas registered by rad-schemas" >&2
     exit 1
   fi
   head -n 30 "$WORK/exl3_schemas.txt"
+  SCHEMA_LIBS=("$HOME_OUT/kernels/exl3i.so")
+  for stock_so in libref.so libr4d.so libexl3.so; do
+    if [ -f "$PREFIX/share/radiance/kernels/$stock_so" ]; then
+      SCHEMA_LIBS+=("$PREFIX/share/radiance/kernels/$stock_so")
+    fi
+  done
+  if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
+    echo "--- rad-schemas compatibility diff against stock kernels ---"
+    "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}"
+  fi
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
