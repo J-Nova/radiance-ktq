@@ -9,8 +9,9 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_block_vit.h>
-#include <arch/rad_glm_tp.h>
+#include <arch/rad_linear.h>
 #include "exl3_dense_op.h"
+#include "exl3_fuse.h"
 
 namespace bailing_exl3 {
 
@@ -40,7 +41,7 @@ struct BailingMtpExl3 {
     Exl3DenseWeight wt_eh{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
-    rad_op op_norm = 0, op_head = 0;
+    rad_op op_add = 0, op_addnorm = 0, op_arn = 0, op_norm = 0, op_head = 0;
     MediaRows mrows{};
 
     int declare_inputs(RadBuilder* b, Names& nm, const Geom& geom, const Wire& wire, bool media) {
@@ -96,7 +97,8 @@ struct BailingMtpExl3 {
                           {}, { embedding });
         }
         if (media) RAD_ARCH_TRY(mrows.declare(b, g.max_tok, E, embedding));
-        if (w.tok_m == 0) op_embed_ar = GlmTp::reduce(b, g, embedding, true);
+        if (g.world > 1 && w.tok_m == 0)
+            op_embed_ar = decl_all_reduce_exact(b, g, embedding, E, g.max_tok, "bf16");
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
         /* Single-consumer eh_proj has no fusable pre-op: skip Exl3Aq so decode stays 1-launch DOT. */
@@ -124,10 +126,40 @@ struct BailingMtpExl3 {
         return op_residual && op_select && op_back ? RAD_OK : RAD_E_INVAL;
     }
 
-    int declare_head(RadBuilder* b) {
-        /* Write norm output directly into hidden (persistent for next draft round) without op_copy.
-         * Keep op_head without Exl3Aq because lm_head may use r16 row order (nt.c refuses r16 + aq past T > 8). */
+    /* `delta`: when non-zero, the draft MoE left its delta in `delta` (and on TP2 exact wire,
+     * its all_reduce too if op_arn resolves). Writes the normed hidden directly into `hidden`.
+     * Keep op_head without Exl3Aq because lm_head may use r16 row order (nt.c refuses r16 + aq past T > 8). */
+    int declare_head(RadBuilder* b, rad_buf delta = 0) {
         op_norm = rmsnorm(b, norm, x, hidden);
+        if (delta) {
+            op_add = rw(b,
+                        RAD_OP(b, "add",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                        { x, delta }, { x });
+            if (exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm")) {
+                const rad_op o = RAD_OP(b, "add_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
+                                                   RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
+                                                   RAD_F64("wadd", g.wadd)),
+                                        RAD_WEIGHTS(norm));
+                if (o && rad_op_resolved(b, o))
+                    op_addnorm = rw(b, o, { x, delta }, { x, hidden });
+            }
+            if (g.world == 2 && exl3_fuse_on(EXL3_FUSE_ADDNORM) &&
+                rad_op_declared(b, "ar_rmsnorm")) {
+                const rad_op o = RAD_OP(b, "ar_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
+                                                   RAD_F64("eps", g.eps),
+                                                   RAD_INT("world_size", g.world),
+                                                   RAD_STR("dtype", "bf16"),
+                                                   RAD_F64("wadd", g.wadd)),
+                                        RAD_WEIGHTS(norm));
+                if (o && rad_op_resolved(b, o))
+                    op_arn = rw(b, o, { delta, x }, { delta, x, hidden });
+            }
+        }
         if (w.head->is_exl3) {
             op_head = decl_exl3_proj(b, g.max_logit_rows, w.head_vocab, width, g.dtype, *w.head,
                                      hidden, w.logits);
@@ -140,7 +172,7 @@ struct BailingMtpExl3 {
                                 RAD_WEIGHTS(w.head->w_bf16)),
                          { hidden }, { w.logits });
         }
-        if (!op_norm || !op_head) return RAD_E_INVAL;
+        if (!op_norm || !op_head || (delta && !op_add)) return RAD_E_INVAL;
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
@@ -181,9 +213,18 @@ struct BailingMtpExl3 {
         }
     }
 
-    void step_head(RadCtx* c, const RadBatch* batch) const {
+    void step_head(RadCtx* c, const RadBatch* batch, rad_buf delta = 0, bool pend = false) const {
         const int64_t L = head_rows(batch);
-        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
+        if (delta && op_arn && ar_wire_is_exact(g, L)) {
+            RAD_ISSUE_N(c, op_arn, L, brows(delta, L), brows(x, L), RAD_W(norm), brows(hidden, L));
+        } else if (delta && pend && op_addnorm) {
+            RAD_ISSUE_N(c, op_addnorm, L, brows(x, L), brows(delta, L), RAD_W(norm),
+                        brows(hidden, L));
+        } else {
+            if (delta && pend)
+                RAD_ISSUE_N(c, op_add, L, brows(x, L), brows(delta, L), brows(x, L));
+            RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
+        }
         issue_exl3_proj(c, op_head, L, *w.head, hidden, w.logits);
     }
 
