@@ -9,7 +9,7 @@ Supports both layouts:
 - qwen35 (Ornith / Qwen3.5): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*).
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
-  model.layers.<n_layers>.* MTP weights, and model.visual.* (linear_proj.* remains unmapped).
+  model.layers.<n_layers>.* MTP weights, model.visual.*, and linear_proj.*.
 """
 import fnmatch
 import json
@@ -20,7 +20,7 @@ import sys
 PRE = "model.language_model.layers"
 LING_PRE = "model.layers"
 
-# exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
+# exl3i stems -> level projection names (plugin/exl3quant/exl3_quant.cpp).
 EXL3_STEMS = {
     "attn_qg":     ["self_attn.q_proj"],
     "attn_k":      ["self_attn.k_proj"],
@@ -34,9 +34,8 @@ EXL3_STEMS = {
 EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output")
 
 EXL3_STEMS_LING = {
+    "attn_qkv":    ["attention.qkv_proj"],
     "attn_q":      ["attention.q_proj"],
-    "attn_k":      ["attention.k_proj"],
-    "attn_v":      ["attention.v_proj"],
     "attn_q_a":    ["attention.q_a_proj"],
     "attn_q_b":    ["attention.q_b_proj"],
     "attn_forget": ["attention.f_proj"],
@@ -150,8 +149,12 @@ CKPT_MAP_VIT = {
     "v.merger.norm.bias":   ["model.visual.merger.norm.bias"],
     "v.merger.fc1.weight":  ["model.visual.merger.linear_fc1.weight"],
     "v.merger.fc1.bias":    ["model.visual.merger.linear_fc1.bias"],
-    "v.merger.fc2.weight":  ["model.visual.merger.linear_fc2.weight"],
-    "v.merger.fc2.bias":    ["model.visual.merger.linear_fc2.bias"],
+    "v.merger.fc2.weight":    ["model.visual.merger.linear_fc2.weight"],
+    "v.merger.fc2.bias":      ["model.visual.merger.linear_fc2.bias"],
+    "v.linear_proj.0.weight": ["linear_proj.0.weight"],
+    "v.linear_proj.0.bias":   ["linear_proj.0.bias"],
+    "v.linear_proj.2.weight": ["linear_proj.2.weight"],
+    "v.linear_proj.2.bias":   ["linear_proj.2.bias"],
 }
 CKPT_MAP_VIT_BLK = {
     "norm1.weight": ["model.visual.blocks.*.norm1.weight"],
@@ -326,7 +329,7 @@ def ckpt_globs(pattern, ling=False, mtp_layer=None):
 
 
 def parse_args(argv):
-    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "exl3quant",
+    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugin", "exl3quant",
                           "recipes", "ornith-15-35b-a3b-exl3-k4.recipe")
     arch = "auto"
     pos = []
@@ -388,9 +391,17 @@ def main(argv):
             print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
             continue
         count = 0
+        # In Ling mode, KDA layers store attention.g_proj as an EXL3 level tensor (blk.*.attn_gate)
+        # while MLA layers keep BF16 attention.g_proj (blk.*.attn_head_gate); exclude KDA layers
+        # from the BF16 attn_head_gate checkpoint match so they are not double-counted.
+        skip_head_gate = set()
+        if ling and quant in ("rtn", "cast") and pattern.endswith("attn_head_gate.weight"):
+            for ln in level_names:
+                if ln.endswith(".attention.g_proj.trellis"):
+                    skip_head_gate.add(ln[:-len(".trellis")] + ".weight")
         for g in globs:
             for n in names:
-                if n not in taken and fnmatch.fnmatchcase(n, g):
+                if n not in taken and n not in skip_head_gate and fnmatch.fnmatchcase(n, g):
                     taken[n] = no
                     count += 1
         print("%d: %-33s %-6s -> %3d tensor(s) from the %s" % (no, pattern, quant, count, which))

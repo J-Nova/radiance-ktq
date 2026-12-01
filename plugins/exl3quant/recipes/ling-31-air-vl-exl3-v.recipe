@@ -1,25 +1,23 @@
 # ling-31-air-vl-exl3-v.recipe -- LingSante-3.1-air-VL with BF16 vision tower rows over an
 # exllamav3 EXL3-V3 output level <level>.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py \
-#       --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe \
+#   tools/exl3_level_stamp.py <level>        # once, before converting
+#   tools/exl3_recipe_check.py \
+#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --arch bailinghybrid \
+#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe \
 #       --set quantization_config.quant_method=exl3 \
 #       -o ling-31-air-vl-exl3-v.rad
 #
 # The text trunk and routed experts match ling-31-air-vl-exl3.recipe. The 21 v.* rows copy
-# standard VisionTower BF16 tensors (model.visual.*) when present in the container. Because
-# LingSante-3.1-air-VL has out_hidden_size=4096 != hidden_size=2560 and unmapped linear_proj.*,
-# bailing_exl3 confirms text-only serving and fails batch->enc with an explicit diagnostic.
-# Note: EXL3I MoE ABI v4 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# the complete LingSante-3.1-air-VL BF16 vision tower (model.visual.* and linear_proj.{0,2}.*).
+# Note: EXL3I MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
 
 # -- EXL3-V3 trunk and routed experts (from <level>)
+blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
 blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
 blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
 blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
@@ -66,7 +64,7 @@ v.blk.*.fc2.weight               cast   dtype=bf16
 v.blk.*.fc2.bias                 cast   dtype=bf16
 v.merger.norm.weight             cast   dtype=bf16
 v.merger.norm.bias               cast   dtype=bf16
-v.merger.fc1.weight              cast   dtype=bf16
-v.merger.fc1.bias                cast   dtype=bf16
-v.merger.fc2.weight              cast   dtype=bf16
-v.merger.fc2.bias                cast   dtype=bf16
+v.linear_proj.0.weight           cast   dtype=bf16
+v.linear_proj.0.bias             cast   dtype=bf16
+v.linear_proj.2.weight           cast   dtype=bf16
+v.linear_proj.2.bias             cast   dtype=bf16

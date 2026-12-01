@@ -1,24 +1,24 @@
 # ling-31-air-vl-exl3.recipe -- LingSante-3.1-air-VL (text-only serving) over an exllamav3
 # EXL3-V3 output level <level>.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py \
-#       --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ling-31-air-vl-exl3.recipe \
+#   tools/exl3_level_stamp.py <level>        # once, before converting
+#   tools/exl3_recipe_check.py \
+#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --arch bailinghybrid \
+#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3.recipe \
 #       --set quantization_config.quant_method=exl3 \
 #       -o ling-31-air-vl-exl3.rad
 #
 # This text-only recipe omits v.* vision rows, so bailing_exl3 serves text only without loading
-# vision encoder tensors (confirmed text-only scope until linear_proj.* is mapped). For the
-# variant that copies v.* vision weights, see ling-31-air-vl-exl3-v.recipe.
-# Note: EXL3I MoE ABI v4 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# vision encoder tensors. For the full multimodal variant with the BF16 vision tower and
+# linear_proj projector, use ling-31-air-vl-exl3-v.recipe.
+# Note: EXL3I MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
 
 # -- EXL3-V3 trunk and routed experts (from <level>)
+blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
 blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
 blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
 blk.*.attn_output.weight         exl3i  src=<level> codebook=mad

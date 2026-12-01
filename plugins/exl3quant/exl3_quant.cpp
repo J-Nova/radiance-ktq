@@ -45,6 +45,7 @@
  *                                 qwen4exp architecture's declared MoE containers, the row rule of design
  *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
  *   Ling-3.0 / LingSante (bailing_exl3, under model.layers.<L> and model.word_embeddings):
+ *   blk.<L>.attn_qkv.weight   ->  attention.qkv_proj          (fused KDA q|k|v)
  *   blk.<L>.attn_q.weight     ->  attention.q_proj
  *   blk.<L>.attn_k.weight     ->  attention.k_proj
  *   blk.<L>.attn_v.weight     ->  attention.v_proj
@@ -105,6 +106,7 @@ struct DenseRule {
 
 const DenseRule kDense[] = {
     { "attn_qg", { "self_attn.q_proj", nullptr }, false, { nullptr, nullptr } },
+    { "attn_qkv", { "attention.qkv_proj", nullptr }, false, { nullptr, nullptr } },          /* ling fused kda qkv */
     { "attn_q", { "self_attn.q_proj", nullptr }, false, { "attention.q_proj", nullptr } },   /* gemma4 & ling */
     { "attn_o", { "self_attn.o_proj", nullptr }, false, { nullptr, nullptr } },              /* gemma4 o_proj */
     { "attn_k", { "self_attn.k_proj", nullptr }, false, { "attention.k_proj", nullptr } },

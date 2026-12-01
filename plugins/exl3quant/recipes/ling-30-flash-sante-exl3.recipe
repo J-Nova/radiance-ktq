@@ -1,15 +1,15 @@
 # ling-30-flash-sante-exl3.recipe -- Ling-3.0-flash-Sante (bailinghybrid) over an exllamav3
 # EXL3-V3 output level <level>.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py \
-#       --recipe plugin/exl3quant/recipes/ling-30-flash-sante-exl3.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ling-30-flash-sante-exl3.recipe \
+#   tools/exl3_level_stamp.py <level>        # once, before converting
+#   tools/exl3_recipe_check.py \
+#       --recipe plugins/exl3quant/recipes/ling-30-flash-sante-exl3.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/exl3quant/recipes/ling-30-flash-sante-exl3.recipe \
 #       --set quantization_config.quant_method=exl3 \
 #       -o ling-30-flash-sante-exl3.rad
 #
 # Quantized as exl3i (codebook mad):
-# - Trunk KDA projections (q, k, v, f_proj, g_proj, o_proj) and MLA projections (q_proj, dense).
+# - Trunk KDA projections (fused qkv_proj, f_proj, g_proj, o_proj) and MLA projections (q_proj, dense).
 # - Dense MLP layers (0..dense_layers-1): stacked gate|up and down.
 # - Routed MoE experts (every expert at layers dense_layers..n_layers-1 and MTP layer n_layers).
 # - Output head (lm_head) and MTP projection (model.layers.<n_layers>.eh_proj).
@@ -17,14 +17,13 @@
 # - KDA b_proj (attn_beta), q/k/v conv1d, A_log, dt_bias, o_norm.
 # - MLA kv_a_proj_with_mqa, kv_a_layernorm, kv_b_proj, and 32-row g_proj (attn_head_gate).
 # - Shared experts, sigmoid router weight and expert_bias, RMSNorms, and token embeddings.
-# Note: EXL3I MoE ABI v4 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# Note: EXL3I MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
 
 # -- EXL3-V3 trunk and routed experts (from <level>)
+blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
 blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
 blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
 blk.*.attn_output.weight         exl3i  src=<level> codebook=mad

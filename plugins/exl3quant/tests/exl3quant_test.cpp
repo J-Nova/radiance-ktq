@@ -812,6 +812,7 @@ void build_fixture_ling() {
     put_str("stamp.json", "[{\"stamp\": \"ling\", \"args\": {\"codebook\": \"mad\"}}]");
     proj_i("model.word_embeddings", 128, 256, 64, 31);                        /* K4 */
     /* layer 0: Ling KDA + dense MLP */
+    proj_i("model.layers.0.attention.qkv_proj", 128, 384, 64, 31);
     proj_i("model.layers.0.attention.q_proj", 128, 128, 64, 32);
     proj_i("model.layers.0.attention.k_proj", 128, 128, 64, 33);
     proj_i("model.layers.0.attention.v_proj", 128, 128, 64, 34);
@@ -856,6 +857,7 @@ void test_exl3i_ling() {
     check(enc_i("token_embd.weight", 256, 128, o, &e) == RAD_OK &&
           exl3i_encoding_read(&e, &m, nullptr, &stk, nullptr, nullptr) == RAD_OK && m == 64 && !stk,
           "exl3i ling: model.word_embeddings resolves for token_embd.weight");
+    check(enc_i("blk.0.attn_qkv.weight", 384, 128, o, &e) == RAD_OK, "exl3i ling: kda fused attn_qkv");
     check(enc_i("blk.0.attn_q.weight", 128, 128, o, &e) == RAD_OK, "exl3i ling: kda attn_q");
     check(enc_i("blk.0.attn_k.weight", 128, 128, o, &e) == RAD_OK, "exl3i ling: kda attn_k");
     check(enc_i("blk.0.attn_v.weight", 128, 128, o, &e) == RAD_OK, "exl3i ling: kda attn_v");
@@ -882,6 +884,7 @@ void test_exl3i_ling() {
           "exl3i ling: mtp expert 0 K2.5");
     check(enc_i("blk.2.ffn_down_exps.0.weight", 128, 256, o, &e) == RAD_OK, "exl3i ling: mtp expert 0 down");
     std::vector<std::vector<char>> pl;
+    check(enc_i("blk.1.attn_output.weight", 128, 128, o, &e) == RAD_OK, "exl3i ling: mla attention.dense encoding");
     check(quant_i(e, "blk.1.attn_output.weight", 128, 128, o, &pl) == RAD_OK, "exl3i ling: mla attention.dense imports");
     /* Non-128 and special tensors stay unsupported for EXL3 */
     check(enc_i("blk.0.attn_beta.weight", 128, 128, o, &e) == RAD_E_UNSUPPORTED, "exl3i ling: attn_beta never quantized");
