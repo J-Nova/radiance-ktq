@@ -566,7 +566,13 @@ struct Lin : LinearFP8 {
         if (dual_mate && n <= kDualMaxM) return;
         ActFP8 in = with_codes(a);
         if (op_dual && n <= kDualMaxM) return dual_step(c, in, y, T, r0, rows, y0, codes_ready);
-        if (codes_ready && in.q8) in.q8_fed = true;
+        if (codes_ready && i8) {
+            const int64_t yr = y0 < 0 ? r0 : y0;
+            RAD_ISSUE_N(c, op, n, brow_slice(in.q8, r0, n, K),
+                        brow_slice(in.s8, r0, n, K / in.g8),
+                        RAD_W(w), RAD_W(ws), brow_slice(y, yr, n, N), RAD_NONE, RAD_NONE);
+            return;
+        }
         LinearFP8::step(c, in, y, T, r0, rows, y0);
     }
     /* The input's codes alone, for a caller whose epilogue reads them (the gated GEMM of a gated

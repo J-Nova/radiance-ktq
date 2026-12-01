@@ -35,6 +35,9 @@
     {%- endif %}
 {%- endif %}
 
+{%- if enable_thinking is defined and not enable_thinking and not reasoning_effort is defined %}
+    {%- set reasoning_effort = 'no_think' %}
+{%- endif %}
 {%- if not reasoning_effort is defined %}
     {%- set reasoning_effort = 'high' %}
 {%- elif reasoning_effort not in ['max', 'high', 'no_think'] %}
