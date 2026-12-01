@@ -1,131 +1,84 @@
 # radiance-exl3-oot
 
-Standalone out-of-tree EXL3-V3 (`mad` codebook) plugin monorepo for [Radiance](https://codeberg.org/StillDeadcode/radiance) targeting **Plugin ABI 46** (tested against Radiance `v2.4.1`).
+Out-of-tree EXL3-V3 (`mad` codebook) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.4.1` (**Plugin ABI 46**).
+Build directly against an installed Radiance SDK prefix or drop prebuilt `.so` plugins into `RADIANCE_HOME` — zero core patches required.
 
-Every plugin builds directly against an installed Radiance SDK prefix (`find_package(radiance 46 REQUIRED)`) with zero Radiance core source mounted. Built `.so` plugins drop straight into a stock Radiance installation's `RADIANCE_HOME`.
+## EXL3 Models on Hugging Face
 
-## Plugins
+Published EXL3-V3 `.rad` quantizations ready for this plugin pack:
 
-| Output `.so` | Category | Role / ABI claim | CMake option |
-|---|---|---|---|
-| `kernels/exl3i.so` | Kernel | RDNA 4 (`gfx12`) EXL3-V3 dense (`exl3i_dense`), MoE (`moe_exl3_gate_up` / `moe_exl3_down`), activation quantizer (`exl3i_actq`, ABI v6), rerank (`exl3i_rerank`), and embeddings (`embed_exl3i`, `embed_tq`) | `EXL3_BUILD_KERNELS` + `EXL3_BUILD_HIP` |
-| `quantizers/exl3quant.so` | Quantizer | `exl3i` importer (`rad_quant_at(0)`), `mad` codebook stamp checks, R16 head order, and model recipes | `EXL3_BUILD_QUANT` |
-| `architectures/qwen35_exl3.so` | Architecture | Qwen3.5 / 3.6 / 3.8 dense (`qwen35`, `exl3`) with DFlash / DFlash2 drafters and TP 1/2/4 | `EXL3_BUILD_QWEN35` |
-| `architectures/qwen35moe_exl3.so` | Architecture | Qwen3.5 MoE (`qwen35moe`, `exl3`) with expert-parallel EXL3 routed experts, MTP, DFlash / DFlash2, and vision tower | `EXL3_BUILD_QWEN35` |
-| `architectures/gemma4_exl3.so` | Architecture | Gemma 4 dense, E2B/E4B, and 26B-A4B MoE (`gemma4`, `exl3`) with vision/audio towers, quantised token/PLE tables, and drafters | `EXL3_BUILD_GEMMA4` |
-| `architectures/bailing_exl3.so` | Architecture | Ling-3.0 / LingSante hybrid KDA + MLA + MoE (`bailinghybrid`, `exl3`) with 5-plane AQ, serial MTP, and vision tower | `EXL3_BUILD_BAILING` |
-
-## Repository Layout
-
-- `cmake/`: Shared ABI 46 guard and standalone `dlopen(RTLD_NOW)` claim-test helpers (`Exl3OotHelpers.cmake`).
-- `common/exl3import/`: Shared EXL3-V3 wire format, `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `exl3i` ABI (`EXL3I_IFACE_VERSION = 6`, `EXL3I_MOE_IFACE_VERSION = 5`).
-- `common/exl3_arch/`: Shared C++20 EXL3 architecture helpers (`exl3_dense_op.h`, `exl3_fuse.h`, `rad_block_mlp_exl3.h`, `rad_block_moe_q_exl3.h`).
-- `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`).
-- `plugins/`: One directory per plugin (`exl3i`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`, `bailing_exl3`).
-- `tools/`: Standalone recipe checker (`exl3_recipe_check.py`), level stamp helper (`exl3_level_stamp.py`), and end-to-end OOT verification script (`verify_oot.sh`).
+| Model | Hugging Face | Plugins Used |
+|---|---|---|
+| **Tencent Hy4-flash** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) | `hyv4flash.so`, `libr4d_hy4flash.so`, `exl3i.so` |
+| **Gemma 4 31B** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
+| **Gemma 4 12B** | [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
+| **Nemotron 3.5 Bolt E4B** | [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | `gemma4_exl3.so`, `exl3i.so` |
 
 ## Quick Start
 
-Install Radiance `v2.4.1` (Plugin ABI 46) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`. No Radiance source tree is required at build time.
-
-### 1. Host-only build and unit tests (no ROCm required)
+### Option A: One-command build and install
 
 ```bash
-cmake -S . -B build-host -G Ninja \
-  -DCMAKE_PREFIX_PATH=<sdk-prefix> \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DEXL3_BUILD_HIP=OFF
-cmake --build build-host -j
-ctest --test-dir build-host -L host --output-on-failure
+./install.sh --prefix <radiance-sdk-prefix> --home ~/.local/share/radiance
 ```
 
-### 2. Full RDNA 4 (`gfx12`) build, install, and drop-in check
+`install.sh` checks ABI 46, detects ROCm `gfx12` targets, builds and tests all plugins, installs them into `RADIANCE_HOME`, links missing stock plugins, and runs `rad-info --plugins`.
+
+### Option B: Prebuilt release tarball (`gfx1201`)
+
+Download `radiance-exl3-oot-exl3-2.4.1-r1-linux-x86_64-gfx1201.tar.gz` from the Codeberg Release page and unpack it into your `RADIANCE_HOME`:
 
 ```bash
-cmake -S . -B build-hip -G Ninja \
-  -DCMAKE_PREFIX_PATH=<sdk-prefix> \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DRAD_PLUGIN_INSTALL_HOME=<radiance-home> \
-  -DEXL3_BUILD_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1201
-cmake --build build-hip -j
-ctest --test-dir build-hip -L host --output-on-failure
-cmake --install build-hip
+tar -xzf radiance-exl3-oot-exl3-2.4.1-r1-linux-x86_64-gfx1201.tar.gz \
+  --strip-components=1 -C "$RADIANCE_HOME"
 ```
 
-Verify registration against a stock Radiance binary:
+### Option C: Docker overlay
 
 ```bash
-RADIANCE_HOME=<radiance-home> <sdk-prefix>/bin/rad-info --plugins
+docker build -f Dockerfile.overlay \
+  --build-arg RADIANCE_IMAGE=<stock-radiance-v2.4.1-image> \
+  --build-arg GPU_TARGETS=gfx1201 \
+  -t radiance-exl3:2.4.1 .
 ```
 
-On a machine with a `gfx12` GPU, run the device selftests:
+Copy a serving config from [`examples/`](examples/README.md) and launch stock `radiance`:
 
 ```bash
-ctest --test-dir build-hip -L gpu --output-on-failure
+RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 ```
 
-### 3. Single-plugin iteration
+## Plugins
 
-Disable unused plugins to rebuild only the plugin you are working on:
-
-```bash
-cmake -S . -B build-gemma4 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<sdk-prefix> \
-  -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
-  -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF \
-  -DEXL3_BUILD_GEMMA4=ON
-cmake --build build-gemma4 -j
-ctest --test-dir build-gemma4 -L host --output-on-failure
-```
-
-## CMake Options
-
-| Option | Default | Description |
+| Plugin | Role | Models |
 |---|---|---|
-| `EXL3_BUILD_TESTS` | `ON` | Build host unit, `dlopen` claim, and (when HIP is enabled) GPU tests |
-| `EXL3_BUILD_HIP` | `ON` | Build `exl3i.so` HIP device kernels when ROCm `gfx12` is available |
-| `EXL3_BUILD_KERNELS` | `ON` | Build `plugins/exl3i` (`exl3i.so` and host/GPU kernel tests) |
-| `EXL3_BUILD_QUANT` | `ON` | Build `plugins/exl3quant` (`exl3quant.so`) |
-| `EXL3_BUILD_QWEN35` | `ON` | Build `plugins/qwen35_exl3` (`qwen35_exl3.so` and `qwen35moe_exl3.so`) |
-| `EXL3_BUILD_GEMMA4` | `ON` | Build `plugins/gemma4_exl3` (`gemma4_exl3.so`) |
-| `EXL3_BUILD_BAILING` | `ON` | Build `plugins/bailing_exl3` (`bailing_exl3.so`) |
-| `EXL3_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` GPU target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
-| `EXL3I_ALIGN_PAGE` | `ON` | Align `exl3i` HIP device functions to 4 KiB (`-falign-functions=4096`) |
-| `EXL3I_BUILD_ID` | git hash | Override build ID reported by `exl3i.so` in `rad_plugin_info` |
-| `RAD_PLUGIN_INSTALL_HOME` | SDK default | Destination `RADIANCE_HOME` directory used by `cmake --install` |
+| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense, MoE (`moe_exl3_gate_up` / `up` / `down`), AQ v6, rerank, and embeddings | All EXL3 models |
+| `kernels/libr4d_hy4flash.so` | Minimal RDNA 4 (`gfx12`) Hy4-flash kernel plugin (MLA sink, sparse QSA/DSA, Engram, iHC, DFly2) | Hy4-flash |
+| `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
+| `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2 | Qwen3.5–3.8 dense |
+| `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, and vision tower | Qwen3.5 MoE, Ornith 35B-A3B |
+| `architectures/gemma4_exl3.so` | Gemma 4 dense, E2B/E4B, and 26B-A4B MoE EXL3 with vision and audio towers | Gemma 4, Bolt E4B |
+| `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with TP2 fusion, MTP, and Air VL vision tower | Ling 3.0 Flash, LingSante 3.1 Air VL |
+| `architectures/nemotronh_exl3.so` | Nemotron-H hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) EXL3 | Nemotron 3.5 Bolt 74B-A9B |
+| `architectures/hyv4flash.so` | Tencent Hy4-flash EXL3-V3 MoE, sparse MLA, Engram, DFly2, and vision tower (see note below) | Hy4-flash |
 
-## Verification and Tools
+> **Hy4-flash on stock Radiance `v2.4.1`:** `hyv4flash.so` and `libr4d_hy4flash.so` load and run Hy4-flash EXL3-V3 weights cleanly on stock `v2.4.1`. Because stock `v2.4.1` core does not yet include the Hy4 vision processor or Jinja `str.format()`, use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` on stock `v2.4.1` (see [`plugins/hyv4flash_exl3/README.md`](plugins/hyv4flash_exl3/README.md)). Full Hy4 image and video serving requires upstream Hy4 processor support in Radiance core (or Code000's `RadianceHy4Flash` binary).
 
-Run the end-to-end out-of-tree gate (full build, host and `dlopen(RTLD_NOW)` claim tests, `cmake --install`, `rad-info --plugins`, `rad-schemas`, and all five isolated per-plugin builds):
+## Documentation
 
-```bash
-bash tools/verify_oot.sh <sdk-prefix> <work-dir>
-```
-
-Check a recipe against an EXL3 level directory and checkpoint:
-
-```bash
-python3 -B -I tools/exl3_recipe_check.py --recipe plugins/exl3quant/recipes/<model>.recipe <level-dir> <checkpoint-dir>
-```
-
-Write a `mad` codebook `stamp.json` to an EXL3 level directory that does not have one:
-
-```bash
-python3 -I tools/exl3_level_stamp.py <level-dir>
-```
+- [Build, CMake Options, Tests, and Packaging (`docs/BUILD.md`)](docs/BUILD.md)
+- [Ready-to-Use Serving Examples (`examples/README.md`)](examples/README.md)
+- Plugin guides: [`exl3i`](plugins/exl3i/README.md) · [`exl3quant`](plugins/exl3quant/README.md) · [`hyv4flash`](plugins/hyv4flash_exl3/README.md) · [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md) · [`qwen35_exl3`](plugins/qwen35_exl3/README.md) · [`gemma4_exl3`](plugins/gemma4_exl3/README.md) · [`bailing_exl3`](plugins/bailing_exl3/README.md) · [`nemotronh_exl3`](plugins/nemotronh_exl3/README.md)
 
 ## Credits and Acknowledgments
 
-This repository builds on the work of the Radiance and EXL3 communities:
-
-- **Deadcode and the Radiance contributors**: Radiance core, Plugin ABI 46, the out-of-tree SDK (`radianceConfig.cmake`, `rad_add_plugin`, `rad-info`, `rad-schemas`), and the stock architecture building blocks (`rad_arch.h`, `rad_linear.h`, `rad_block_moe_q.h`, `rad_block_dflash2.h`, `gemma4_bf16`, `qwen35`, `bailing_hybrid`, `nemotronh`).
-- **Turboderp (`exllamav3`, MIT)**: The EXL3 trellis wire format and reference decoding specification transcribed in `common/exl3import/` and `plugins/exl3i/`.
-- **Hero422 (`rad-exl3-mix`)**: Foundational `exl3i` RDNA 4 dense kernels (`mad` codebook, A8 two-pass prefill, activation quantizer, `embed_exl3i`, `embed_tq`, `exl3i_rerank`), `exl3quant` base, and `qwen35_exl3` dense plugin (tensor parallelism and multi-instance serving).
-- **Dylan Johnston (`radiance-exl3`, Apache-2.0) via Mikael Koskinen (`r9700-exact-serving`, Apache-2.0)**: Foundational EXL3 routed-expert MoE contract, host reference, device kernels (`moe_exl3_gate_up` / `moe_exl3_down`), and `MoeQ` EXL3 wiring.
-- **Code000 (`RadianceHy4Flash`)**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`, Engram, iHC, DFly2) and the initial `qwen35_exl3` plugin skeleton.
-- **keptn42**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions and kernel optimizations, `gemma4_exl3` (dense, E-series, and 26B-A4B MoE), `bailing_exl3` (Ling-3.0 / LingSante Air VL), `nemotronh_exl3` (Nemotron 3.5 Bolt 74B-A9B and `moe_exl3_up`), `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
+- **Deadcode and the Radiance contributors**: Radiance core, Plugin ABI 46, out-of-tree SDK, and stock architectures.
+- **Turboderp (`exllamav3`, MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
+- **Hero422 (`rad-exl3-mix`)**: Foundational `exl3i` RDNA 4 dense kernels, `exl3quant` base, and `qwen35_exl3` dense plugin.
+- **Dylan Johnston (`radiance-exl3`, Apache-2.0) via Mikael Koskinen (`r9700-exact-serving`, Apache-2.0)**: Foundational EXL3 MoE contract, reference, device kernels, and `MoeQ` wiring.
+- **Code000 (`RadianceHy4Flash`)**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`) and initial `qwen35_exl3` skeleton.
+- **keptn42**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full third-party attributions.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
