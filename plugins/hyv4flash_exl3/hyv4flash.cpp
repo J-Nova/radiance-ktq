@@ -37,9 +37,9 @@
  * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 is
  * served at one, two or four ranks (split as the sparse layers) as a block drafter (hyv4flash_dfly.h)
  * when the deployment speculates
- * (--num-speculative-tokens 1..5; the probe states no depth, so speculation stays off unless
- * asked for); elsewhere it is declared as the checkpoint holds it, and says why it is not
- * served.
+ * (--num-speculative-tokens 1..5 or auto; the probe reports default depth 5 when
+ * dfly_num_hidden_layers > 0, and declaration skips DFly2 cleanly if its weights are absent
+ * from the container or checkpoint); elsewhere it says why it is not served.
  *
  * The caches (PLAN §1.3): the sliding layers' latent rows in a window group (block 16), the sparse
  * layers' in a full group of block 4 (a page is one indexer group, so the indexer's table is the
@@ -626,7 +626,7 @@ static int mlp(Decl& d, Names& nm, const Shape& s, const char* scope, const char
  * port ignores these tensors and their forward is in the serving engines, so this declares them
  * as the checkpoint holds them, fused nowhere but an MLP's gate and up. Its groups follow the
  * trunk's layers. */
-static int drafter(RadBuilder* b, Model& m) {
+static int drafter(RadBuilder* b, Model& m, bool dfly_sentinel_mapped) {
     Names& nm = m.nm;
     const Shape& s = m.s;
     const char* dp = "model.dfly_layers";
@@ -645,7 +645,8 @@ static int drafter(RadBuilder* b, Model& m) {
         const char* scope = nm.f("dfly.blk.%lld", (long long)i);
         const char* an = nm.f("%s.attn_norm.weight", scope);
         const char* fnorm = nm.f("%s.ffn_norm.weight", scope);
-        RAD_ARCH_TRY(map_copy(b, an, nm.ckpt("%s.input_layernorm.weight", pre)));
+        if (!(i == 0 && dfly_sentinel_mapped))
+            RAD_ARCH_TRY(map_copy(b, an, nm.ckpt("%s.input_layernorm.weight", pre)));
         RAD_ARCH_TRY(map_copy(b, fnorm, nm.ckpt("%s.post_attention_layernorm.weight", pre)));
         RAD_ARCH_TRY(d.f32(an, { s.n_embd }));
         int post_on = 1;
@@ -1065,6 +1066,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* headn = nm.f("output.weight");
     RAD_ARCH_TRY(map_copy(b, token, "model.embed_tokens.weight"));
     RAD_ARCH_TRY(map_copy_alt(b, headn, "lm_head.weight", "model.embed_tokens.weight"));
+    /* Guard DFly2 declaration when probe() enables auto depth=5 on a DFly2-less container
+     * (for example, a container converted with --max-spec 0 or a trunk-only checkpoint). */
+    bool dfly_present = true;
+    bool dfly_sentinel_mapped = false;
+    if (s.dfly_layers > 0 && ctx->max_spec > 0) {
+        RadEncoding te{}, de{};
+        if (weight_enc(b, token, &te)) {
+            const char* dfly_sentinel = nm.f("dfly.blk.0.attn_norm.weight");
+            RAD_ARCH_TRY(map_copy(b, dfly_sentinel,
+                                  nm.ckpt("model.dfly_layers.0.input_layernorm.weight")));
+            dfly_sentinel_mapped = true;
+            if (!weight_enc(b, dfly_sentinel, &de)) {
+                dfly_present = false;
+                m.df.want = false;
+                m.df.served = false;
+                if (ctx->rank == 0 && !sizing)
+                    fprintf(stderr, "radiance: hyv4flash: DFly2 weights absent in container/checkpoint; "
+                                    "speculation disabled\n");
+            }
+        }
+    }
     if (!is_plain_bf16(b, token))
         return refuse("the token embedding is read by embed_lookup as plain bf16; convert it "
                       "without a recipe rule");
@@ -1254,9 +1276,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* A container carries what the model can serve, so the drafter and the tower are declared
      * wherever the checkpoint has them and the caller left room (rad-convert's --max-spec 0
-     * leaves the drafter out). Neither is served by this build. */
-    const bool dfly = s.dfly_layers > 0 && ctx->max_spec > 0;
-    if (dfly) RAD_ARCH_TRY(drafter(b, m));
+     * leaves the drafter out). */
+    const bool dfly = s.dfly_layers > 0 && ctx->max_spec > 0 && dfly_present;
+    if (dfly) RAD_ARCH_TRY(drafter(b, m, dfly_sentinel_mapped));
     if (dfly && m.df.served)
         RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw));
     if (dfly && !m.df.served) {
