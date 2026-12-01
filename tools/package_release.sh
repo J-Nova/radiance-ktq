@@ -25,15 +25,23 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples}
 mkdir -p "$OUT"
 
-# Copy only our OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
-for f in exl3i.so libr4d_hy4flash.so; do
-  [ -f "$HOME_IN/kernels/$f" ] && cp -a "$HOME_IN/kernels/$f" "$STAGE/$PKG/kernels/"
-done
-for f in exl3quant.so; do
-  [ -f "$HOME_IN/quantizers/$f" ] && cp -a "$HOME_IN/quantizers/$f" "$STAGE/$PKG/quantizers/"
-done
-for f in qwen35_exl3.so qwen35moe_exl3.so gemma4_exl3.so bailing_exl3.so nemotronh_exl3.so hyv4flash.so; do
-  [ -f "$HOME_IN/architectures/$f" ] && cp -a "$HOME_IN/architectures/$f" "$STAGE/$PKG/architectures/"
+# Copy only our 9 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
+for rel in \
+  kernels/exl3i.so \
+  kernels/libr4d_hy4flash.so \
+  quantizers/exl3quant.so \
+  architectures/qwen35_exl3.so \
+  architectures/qwen35moe_exl3.so \
+  architectures/gemma4_exl3.so \
+  architectures/bailing_exl3.so \
+  architectures/nemotronh_exl3.so \
+  architectures/hyv4flash.so; do
+  if [ ! -f "$HOME_IN/$rel" ]; then
+    echo "ERROR: required OOT plugin missing from $HOME_IN: $rel" >&2
+    exit 1
+  fi
+  cp -a "$HOME_IN/$rel" "$STAGE/$PKG/$rel"
 done
 
 cp -a "$SRC/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"

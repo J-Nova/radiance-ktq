@@ -7,8 +7,8 @@ Out-of-tree Radiance architecture plugin for Ling-3.0 and LingSante (`bailinghyb
 ## Architecture
 
 - Hybrid trunk: 5 KDA linear-attention layers + 1 dense MLA layer per group (e.g. 42 layers: 35 KDA + 7 MLA).
-- First `first_k_dense_replace` layers use dense `MlpEXL3`; remaining layers use expert-parallel `MoeQEXL3` (`moe_exl3_gate_up` / `moe_exl3_down`, SwiGLU limits, BF16 shared expert, `moe_scatter_inv`/`moe_gather_inv`, TP2/TP4 `sh_down_first`, TP1 `shared_one_external`).
-- Fused KDA `attn_qkv` (`attention.qkv_proj`) with 3-plane `exl3i_actq` (`qkv`, `forget`, `gate`) under `a8g128`.
+- First `first_k_dense_replace` layers use dense `MlpEXL3`; remaining layers use expert-parallel `MoeQEXL3` (`moe_exl3_gate_up` / `moe_exl3_down`, SwiGLU limits, EXL3 or BF16 shared expert, `moe_scatter_inv`/`moe_gather_inv`, TP2/TP4 `sh_down_first`, TP1 `shared_one_external`).
+- Fused KDA projections (`attn_qkvfg` 3-way, `attn_fg` 2-way, or unfused `attn_qkv` + `attn_forget` + `attn_gate`) with 3-plane `exl3i_actq` under `a8g128` and ABI 46 kernel chaining (`RAD_CHAIN_ALWAYS`).
 - TP2-prime exact-wire `ar_rmsnorm` fusion across all six collective boundaries (81 trunk + 2 MTP fused collectives) with clean fallback on non-P2P, lossy wire, and AQ-active sites; deferred MoE residual adds across TP1/TP2/TP4.
 - Conditional decompressed MLA prefill chain capped at 4 slots and 8192 rows (`shape_probe`-invariant op graph).
 - Serial MTP draft head (`BailingMtpExl3`) with R16-safe `lm_head` (single-consumer `eh_proj` skips `Exl3Aq` to keep decode single-launch; `final_hidden` omitted when MTP is disabled).

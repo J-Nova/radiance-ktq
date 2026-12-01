@@ -17,6 +17,18 @@ if [ -z "${JOBS:-}" ]; then
   JOBS="$(nproc 2>/dev/null || echo 4)"
   if [ "$JOBS" -gt 12 ]; then JOBS=12; fi
 fi
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: JOBS must be a positive integer (got '$JOBS')" >&2
+  exit 2
+fi
+
+EXPECT_HIP=1
+for arg in "${EXTRA_ARGS[@]}"; do
+  case "$arg" in
+    -DEXL3_BUILD_HIP=OFF|-DEXL3_BUILD_HIP=0|-DEXL3_BUILD_HIP=FALSE|-DEXL3_BUILD_HIP=NO)
+      EXPECT_HIP=0 ;;
+  esac
+done
 
 mkdir -p "$WORK"
 FULL_B="$WORK/full"
@@ -51,13 +63,22 @@ for rel in \
     exit 1
   fi
 done
-if [ -f "$FULL_B/radiance_home/kernels/exl3i.so" ] && [ ! -f "$HOME_OUT/kernels/exl3i.so" ]; then
-  echo "ERROR: exl3i.so was built but missing from $HOME_OUT/kernels/exl3i.so" >&2
-  exit 1
-fi
-if [ -f "$FULL_B/radiance_home/kernels/libr4d_hy4flash.so" ] && [ ! -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-  echo "ERROR: libr4d_hy4flash.so was built but missing from $HOME_OUT/kernels/libr4d_hy4flash.so" >&2
-  exit 1
+if [ "$EXPECT_HIP" -eq 1 ]; then
+  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so; do
+    if [ ! -f "$HOME_OUT/$rel" ]; then
+      echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
+      exit 1
+    fi
+  done
+else
+  if [ -f "$FULL_B/radiance_home/kernels/exl3i.so" ] && [ ! -f "$HOME_OUT/kernels/exl3i.so" ]; then
+    echo "ERROR: exl3i.so was built but missing from $HOME_OUT/kernels/exl3i.so" >&2
+    exit 1
+  fi
+  if [ -f "$FULL_B/radiance_home/kernels/libr4d_hy4flash.so" ] && [ ! -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+    echo "ERROR: libr4d_hy4flash.so was built but missing from $HOME_OUT/kernels/libr4d_hy4flash.so" >&2
+    exit 1
+  fi
 fi
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
 cp -a "$PREFIX/share/radiance/quantizers/libquant.so" "$HOME_OUT/quantizers/" 2>/dev/null || true

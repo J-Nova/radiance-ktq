@@ -67,8 +67,8 @@ container the way `plugins/exl3quant/README.md`'s Gemma 4 rows map its names (`s
   two global KV heads, so it serves at TP 1 and 2.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
-  above; a step's decode rows chain as there, the EXL3 linears keeping the barrier (plugins/exl3i has
-  no chained forms). A DFlash drafter's taps read the rows the junctions leave whole.
+  above; a step's decode and verify rows chain via ABI 46 kernel chaining, including the EXL3
+  linears and MoE kernels in `plugins/exl3i`. A DFlash drafter's taps read the rows the junctions leave whole.
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
 

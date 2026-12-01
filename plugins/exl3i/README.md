@@ -30,6 +30,8 @@ Per-weight activation modes come from the container's `exl3.act.<weight>` key (`
 
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
+ABI 46 kernel chaining: `exl3i` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`exl3i_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
+
 ## MoE: routed experts (`moe_exl3_gate_up`, `moe_exl3_down`)
 
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,

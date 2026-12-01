@@ -36,17 +36,22 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --prefix) PREFIX="$2"; shift 2 ;;
-    --home) HOME_OUT="$2"; shift 2 ;;
-    --gpu-targets) GPU_TARGETS="$2"; shift 2 ;;
+    --prefix) [ "$#" -ge 2 ] || { echo "ERROR: --prefix requires a value" >&2; exit 2; }; PREFIX="$2"; shift 2 ;;
+    --home) [ "$#" -ge 2 ] || { echo "ERROR: --home requires a value" >&2; exit 2; }; HOME_OUT="$2"; shift 2 ;;
+    --gpu-targets) [ "$#" -ge 2 ] || { echo "ERROR: --gpu-targets requires a value" >&2; exit 2; }; GPU_TARGETS="$2"; shift 2 ;;
     --host-only) HOST_ONLY=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
-    --build-dir) BUILD_DIR="$2"; shift 2 ;;
-    --jobs) JOBS="$2"; shift 2 ;;
+    --build-dir) [ "$#" -ge 2 ] || { echo "ERROR: --build-dir requires a value" >&2; exit 2; }; BUILD_DIR="$2"; shift 2 ;;
+    --jobs) [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }; JOBS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: JOBS/--jobs must be a positive integer (got '$JOBS')" >&2
+  exit 2
+fi
 
 # Auto-detect installed Radiance SDK prefix if not provided.
 if [ -z "$PREFIX" ]; then
