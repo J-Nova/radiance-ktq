@@ -115,6 +115,17 @@ Write a `mad` codebook `stamp.json` to an EXL3 level directory that does not hav
 python3 -I tools/exl3_level_stamp.py <level-dir>
 ```
 
+## Credits and Acknowledgments
+
+This repository builds on the work of the Radiance and EXL3 communities:
+
+- **Deadcode and the Radiance contributors**: Radiance core, Plugin ABI 46, the out-of-tree SDK (`radianceConfig.cmake`, `rad_add_plugin`, `rad-info`, `rad-schemas`), and the stock architecture building blocks (`rad_arch.h`, `rad_linear.h`, `rad_block_moe_q.h`, `rad_block_dflash2.h`, `gemma4_bf16`, `qwen35`, `bailing_hybrid`, `nemotronh`).
+- **Turboderp (`exllamav3`, MIT)**: The EXL3 trellis wire format and reference decoding specification transcribed in `common/exl3import/` and `plugins/exl3i/`.
+- **Hero422 (`rad-exl3-mix`)**: Foundational `exl3i` RDNA 4 dense kernels (`mad` codebook, A8 two-pass prefill, activation quantizer, `embed_exl3i`, `embed_tq`, `exl3i_rerank`), `exl3quant` base, and `qwen35_exl3` dense plugin (tensor parallelism and multi-instance serving).
+- **Dylan Johnston (`radiance-exl3`, Apache-2.0) via Mikael Koskinen (`r9700-exact-serving`, Apache-2.0)**: Foundational EXL3 routed-expert MoE contract, host reference, device kernels (`moe_exl3_gate_up` / `moe_exl3_down`), and `MoeQ` EXL3 wiring.
+- **Code000 (`RadianceHy4Flash`)**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`, Engram, iHC, DFly2) and the initial `qwen35_exl3` plugin skeleton.
+- **keptn42**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions and kernel optimizations, `gemma4_exl3` (dense, E-series, and 26B-A4B MoE), `bailing_exl3` (Ling-3.0 / LingSante Air VL), `nemotronh_exl3` (Nemotron 3.5 Bolt 74B-A9B and `moe_exl3_up`), `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
+
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party attributions.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full third-party attributions.
