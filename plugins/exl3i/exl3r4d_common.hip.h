@@ -261,9 +261,19 @@ static __device__ __forceinline__ void load_h8(const _Float16* p, float (&v)[8])
 
 // ----------------------------------------------------------------------------- a weight's planes
 
+/* Force a wave-uniform pointer into SGPRs so a preceding agent-scope acquire / s_dcache_inv cannot
+ * leave pointer-table loads in VGPRs and trigger AMDGPU waterfall loops around buffer loads. */
+static __device__ __forceinline__ const void* exl3i_uniform_ptr(const void* p) {
+  const uintptr_t u = (uintptr_t)p;
+  const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)u);
+  const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(u >> 32));
+  return (const void*)(((uintptr_t)hi << 32) | lo);
+}
+
 static __device__ __forceinline__ const unsigned char* entry_at(const void* tab, long long s0, int j) {
-  if (s0 == 0) return (const unsigned char*)((const void* const*)tab)[j];
-  return (const unsigned char*)tab + (size_t)j * (size_t)s0;
+  const void* r = (s0 == 0) ? ((const void* const*)tab)[j]
+                            : (const unsigned char*)tab + (size_t)j * (size_t)s0;
+  return (const unsigned char*)exl3i_uniform_ptr(r);
 }
 
 struct Planes {

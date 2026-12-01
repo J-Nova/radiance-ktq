@@ -78,7 +78,9 @@ template <bool Scalar>
 __device__ __forceinline__ void r4d_chain_wait_impl() {
     const R4dChainRec* r = r4d_chain_rec();
     if (!r) return;
-    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    /* All exl3i kernels launch 1D blocks (blockDim.y == 1, blockDim.z == 1); checking only
+     * threadIdx.x keeps .amdhsa_system_vgpr_workitem_id at 0 and avoids an extra live VGPR. */
+    if (threadIdx.x == 0) {
         const unsigned long long target = r->target;
         unsigned long long* ctr = r->ctr;
         const unsigned nblk = gridDim.x * gridDim.y * gridDim.z;
@@ -118,7 +120,7 @@ __device__ __forceinline__ void r4d_chain_done() {
     if (!r) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
-    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
+    if (threadIdx.x == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 #endif /* __HIP__ */

@@ -228,9 +228,9 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 
   // The K loop: the buffer form with EXL3R4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
-      __builtin_amdgcn_make_buffer_rsrc((void*)wexp, (short)0, 0x7fffffff, 0x31004000);
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(wexp), (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t ars =
-      __builtin_amdgcn_make_buffer_rsrc((void*)abase, (short)0, 0x7fffffff, 0x31004000);
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   [[maybe_unused]] const unsigned bso = (unsigned)(tile0 * WORDS * 4);
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];

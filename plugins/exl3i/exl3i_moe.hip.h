@@ -253,8 +253,10 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
 #pragma unroll
     for (int j = 0; j < NPW; j++) acc[t][j] = (v8f)(0.f);
 
-  const __amdgpu_buffer_rsrc_t wrs = __builtin_amdgcn_make_buffer_rsrc((void*)wexp, (short)0, 0x7fffffff, 0x31004000);
-  const __amdgpu_buffer_rsrc_t ars = __builtin_amdgcn_make_buffer_rsrc((void*)abase, (short)0, 0x7fffffff, 0x31004000);
+  const __amdgpu_buffer_rsrc_t wrs =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(wexp), (short)0, 0x7fffffff, 0x31004000);
+  const __amdgpu_buffer_rsrc_t ars =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)((size_t)nt0 * WORDS * 4);
 
 #define MOE_LOAD(ks, W_, A_)                                                       \

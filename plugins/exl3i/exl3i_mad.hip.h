@@ -68,8 +68,10 @@ static __device__ __forceinline__ void exl3i_mad_gemv_body(const Exl3iGemm& q, f
   const R plan(lane, q.m);
   const int nt0 = cb * 8 + wave * NPW;
   const size_t tile0 = (size_t)kb0 * 8 * ntiles + nt0;
-  const __amdgpu_buffer_rsrc_t wrs = __builtin_amdgcn_make_buffer_rsrc((void*)w.codes, (short)0, 0x7fffffff, 0x31004000);
-  const __amdgpu_buffer_rsrc_t xrs = __builtin_amdgcn_make_buffer_rsrc((void*)reg, (short)0, 0x7fffffff, 0x31004000);
+  const __amdgpu_buffer_rsrc_t wrs =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
+  const __amdgpu_buffer_rsrc_t xrs =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(reg), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)(tile0 * WORDS * 4), kbytes = (unsigned)ntiles * WORDS * 4, jbytes = WORDS * 4;
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
