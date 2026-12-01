@@ -45,7 +45,9 @@
  *                                 qwen4exp architecture's declared MoE containers, the row rule of design
  *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
  *   Ling-3.0 / LingSante (bailing_exl3, under model.layers.<L> and model.word_embeddings):
+ *   blk.<L>.attn_qkvfg.weight->  attention.qkvfg_proj (or qkv_proj|f_proj|g_proj with equal suh)
  *   blk.<L>.attn_qkv.weight   ->  attention.qkv_proj          (fused KDA q|k|v)
+ *   blk.<L>.attn_fg.weight    ->  attention.f_proj | attention.g_proj (stacked KDA f|g)
  *   blk.<L>.attn_q.weight     ->  attention.q_proj
  *   blk.<L>.attn_k.weight     ->  attention.k_proj
  *   blk.<L>.attn_v.weight     ->  attention.v_proj
@@ -108,7 +110,8 @@ struct Name {
     bool stacked = false;
     bool fused = false;    /* ssm_in: recognised, refused by name in front_i() */
     bool slice = false;    /* reading a row slice of a fused source tensor (e.g. in_proj) */
-    int slice_kind = 0;    /* 0 none, 1 ssm_in_z, 2 ssm_in_xbc, 3 ssm_dt */
+    bool qkvfg_split = false; /* 3-way KDA concat: qkv_proj (3u) + f_proj (u) + g_proj (u) */
+    int slice_kind = 0;    /* 0 none, 1 ssm_in_z, 2 ssm_in_xbc, 3 ssm_dt, 4 attn_qkvfg */
     int64_t row_lo = 0;
     int64_t expect_rows = 0;
     const char* part[2] = { nullptr, nullptr };   /* dense: the checkpoint projection(s) */
@@ -125,7 +128,10 @@ struct DenseRule {
 
 const DenseRule kDense[] = {
     { "attn_qg", { "self_attn.q_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "attn_qkvfg", { "attention.qkvfg_proj", nullptr }, false,
+      { "attention.qkv_proj", "attention.f_proj", "attention.g_proj" }, 4 },                           /* ling 3-way fused kda */
     { "attn_qkv", { "attention.qkv_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },          /* ling fused kda qkv */
+    { "attn_fg", { "attention.f_proj", "attention.g_proj" }, true, { nullptr, nullptr, nullptr }, 0 },   /* ling 2-way fused kda */
     { "attn_q", { "self_attn.q_proj", nullptr }, false, { "attention.q_proj", "q_proj", nullptr }, 0 },   /* gemma4, ling, nemotronh */
     { "attn_o", { "self_attn.o_proj", nullptr }, false, { "o_proj", nullptr, nullptr }, 0 },              /* gemma4 / nemotronh o_proj */
     { "attn_k", { "self_attn.k_proj", nullptr }, false, { "attention.k_proj", "k_proj", nullptr }, 0 },
@@ -335,11 +341,12 @@ int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size
     }
     std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
     const char* prefs[4] = { p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr };
+    const bool check_alts = !nm->stacked && nm->slice_kind != 4;
     const char* parts[4] = {
         nm->part[0],
-        nm->stacked ? nullptr : nm->alt[0],
-        nm->stacked ? nullptr : nm->alt[1],
-        nm->stacked ? nullptr : nm->alt[2],
+        check_alts ? nm->alt[0] : nullptr,
+        check_alts ? nm->alt[1] : nullptr,
+        check_alts ? nm->alt[2] : nullptr,
     };
     for (const char* pr : prefs) {
         if (!pr) continue;
@@ -348,6 +355,17 @@ int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size
             if (has_trellis(std::string(pr) + "." + pt)) {
                 std::snprintf(prefix, n, "%s", pr);
                 nm->part[0] = pt;
+                return RAD_OK;
+            }
+            if (err) return err;
+        }
+    }
+    if (nm->slice_kind == 4 && nm->alt[0]) {
+        for (const char* pr : prefs) {
+            if (!pr) continue;
+            if (has_trellis(std::string(pr) + "." + nm->alt[0])) {
+                std::snprintf(prefix, n, "%s", pr);
+                nm->qkvfg_split = true;
                 return RAD_OK;
             }
             if (err) return err;
@@ -769,7 +787,29 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
               const char* prefix, int* m, std::string* why) {
     const int n_part = nm.part[1] ? 2 : 1;
     *m = -1;
-    if (nm.slice) {
+    if (nm.qkvfg_split) {
+        if (w->rows % (5 * EXL3_HAD) != 0) {
+            *why = "attn_qkvfg needs rows divisible by 5 * 128";
+            return RAD_E_SHAPE;
+        }
+        const int64_t u = w->rows / 5;
+        const char* const pnames[3] = { nm.alt[0], nm.alt[1], nm.alt[2] };
+        const int64_t prows[3] = { 3 * u, u, u };
+        for (int i = 0; i < 3; ++i) {
+            const std::string base = prefix[0] ? std::string(prefix) + "." + pnames[i]
+                                               : std::string(pnames[i]);
+            exl3::Tensor t;
+            const int mm = trellis_m(s, base, w->cols, prows[i], &t, why);
+            if (mm < 0) return mm;
+            if (*m >= 0 && *m != mm) {
+                char a[16], b[16];
+                *why = "attn_qkvfg parts have mismatched rates K=" +
+                       std::string(exl3i_rate_str(*m, a)) + " and K=" + exl3i_rate_str(mm, b);
+                return RAD_E_DTYPE;
+            }
+            *m = mm;
+        }
+    } else if (nm.slice) {
         if (n_part != 1) return RAD_E_INVAL;
         exl3::Tensor t;
         const int mm = trellis_m_slice(s, part_base(prefix, nm, 0), w->cols,
@@ -830,8 +870,8 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     }
     int st = prefix_for(w->name, nm, *s, prefix, np);
     if (st != RAD_OK) return st;
-    if (nm->slice && op->r16) {
-        say(w->name, "rows=r16: sliced projections are natural");
+    if ((nm->slice || nm->qkvfg_split) && op->r16) {
+        say(w->name, "rows=r16: sliced and fused projections are natural");
         return RAD_E_UNSUPPORTED;
     }
     if (!perm_agrees(*s, op->r16, w->rows, &why)) { say(w->name, why); return RAD_E_DTYPE; }
@@ -875,6 +915,68 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
         !planes[EXL3I_PLANE_SVH] || (n_part == 2 && !planes[EXL3I_PLANE_SUH1]))
         return RAD_E_INVAL;
+    if (nm.qkvfg_split) {
+        if (w->rows % (5 * EXL3_HAD) != 0) return RAD_E_SHAPE;
+        const int64_t u = w->rows / 5;
+        const int64_t k = w->cols, rw = exl3i_row_words(k, m), tw = m / 2;
+        const char* const pnames[3] = { nm.alt[0], nm.alt[1], nm.alt[2] };
+        const int64_t prows[3] = { 3 * u, u, u };
+        const int64_t row_offs[3] = { 0, 3 * u, 4 * u };
+        uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
+        uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
+        std::vector<uint16_t> suh_tmp((size_t)k);
+        for (int i = 0; i < 3; ++i) {
+            const std::string base = prefix[0] ? std::string(prefix) + "." + pnames[i]
+                                               : std::string(pnames[i]);
+            exl3::Tensor t;
+            const int tm = trellis_m(s, base, k, prows[i], &t, &why);
+            if (tm != m) { say(w->name, why); return tm < 0 ? tm : RAD_E_FORMAT; }
+            exl3::Tensor b;
+            const int bf = s->find(base + ".bias", &b, &why);
+            if (bf != 0) {
+                say(w->name, bf < 0 ? why : base + " has a .bias; the EXL3 linears have none");
+                return bf < 0 ? RAD_E_IO : RAD_E_UNSUPPORTED;
+            }
+            if (i == 0) {
+                const int fs = fetch(s, base + ".suh", "F16", {k}, planes[EXL3I_PLANE_SUH], &why);
+                if (fs != RAD_OK) { say(w->name, why); return fs; }
+            } else {
+                const int fs = fetch(s, base + ".suh", "F16", {k}, suh_tmp.data(), &why);
+                if (fs != RAD_OK) { say(w->name, why); return fs; }
+                if (std::memcmp(suh_tmp.data(), planes[EXL3I_PLANE_SUH],
+                                (size_t)k * sizeof(uint16_t)) != 0) {
+                    say(w->name, "qkv_proj, f_proj, and g_proj have different suh scales; "
+                                 "use attn_qkv + attn_fg or re-quantize attention.qkvfg_proj with one suh");
+                    return RAD_E_DTYPE;
+                }
+            }
+            const int gs = fetch(s, base + ".svh", "F16", {prows[i]}, svh + row_offs[i], &why);
+            if (gs != RAD_OK) { say(w->name, why); return gs; }
+            const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)(prows[i] / 16),
+                           utw = (uint64_t)tw;
+            if (nt > 0 && kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw)) {
+                say(w->name, base + ".trellis: byte size overflows");
+                return RAD_E_SHAPE;
+            }
+            const uint64_t need_bytes = kt * nt * utw * 4ull;
+            if (t.bytes() != need_bytes) {
+                say(w->name, base + ".trellis: safetensors byte length " +
+                                 std::to_string(t.bytes()) + " does not match expected " +
+                                 std::to_string(need_bytes) + " bytes");
+                return RAD_E_FORMAT;
+            }
+            if (need_bytes / 4 > std::numeric_limits<size_t>::max() / sizeof(uint32_t))
+                return RAD_E_NOMEM;
+            std::vector<uint32_t> tr((size_t)(need_bytes / 4));
+            if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
+            const int64_t tn_off = row_offs[i] / 16;
+            for (int64_t tn = 0; tn < prows[i] / 16; ++tn)
+                for (int64_t tk = 0; tk < k / 16; ++tk)
+                    std::memcpy(rec + (tn_off + tn) * rw + tk * tw,
+                                tr.data() + (tk * nt + tn) * tw, (size_t)tw * 4);
+        }
+        return RAD_OK;
+    }
     const int64_t k = w->cols, n = w->rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
     uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
     uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);

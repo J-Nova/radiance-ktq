@@ -1325,6 +1325,385 @@ void test_shared_experts_exl3_and_fallback() {
     }
 }
 
+void test_kda_projection_fusion() {
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(42, true, false);
+
+    enum KdaRegMode { KDA_UNFUSED = 0, KDA_FG = 1, KDA_QKVFG = 2, KDA_MIXED = 3 };
+    auto reg_kda_mode = [&](KdaRegMode km) {
+        V3_ALL.clear();
+        V3_ALL_NAMES.clear();
+        V3_ALL_NAMES.reserve(320);
+        V3_ALL.reserve(320);
+        const int64_t E = 2560, W = 4096, QW = 6144, FF = 6144, V = 157184;
+        auto add = [&](const char* fmt, int l, int64_t rows, int64_t cols, int stacked, int r16 = 0) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, fmt, l);
+            V3_ALL_NAMES.push_back(nm);
+            V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, stacked, rows, cols, r16 });
+        };
+        for (int l = 0; l < 42; ++l) {
+            if ((l + 1) % 6 == 0) {
+                add("blk.%d.attn_q.weight", l, QW, E, 0);
+                add("blk.%d.attn_output.weight", l, E, W, 0);
+            } else {
+                KdaRegMode lm = km;
+                if (km == KDA_MIXED) lm = l == 0 ? KDA_QKVFG : l == 1 ? KDA_FG : KDA_UNFUSED;
+                if (lm == KDA_QKVFG) {
+                    add("blk.%d.attn_qkvfg.weight", l, 5 * W, E, 0);
+                } else if (lm == KDA_FG) {
+                    add("blk.%d.attn_qkv.weight", l, 3 * W, E, 0);
+                    add("blk.%d.attn_fg.weight", l, 2 * W, E, 1);
+                } else {
+                    add("blk.%d.attn_qkv.weight", l, 3 * W, E, 0);
+                    add("blk.%d.attn_forget.weight", l, W, E, 0);
+                    add("blk.%d.attn_gate.weight", l, W, E, 0);
+                }
+                add("blk.%d.attn_output.weight", l, E, W, 0);
+            }
+            if (l < 2) {
+                add("blk.%d.ffn_gate_up.weight", l, 2 * FF, E, 1);
+                add("blk.%d.ffn_down.weight", l, E, FF, 0);
+            }
+        }
+        V3_ALL_NAMES.push_back("mtp.eh_proj.weight");
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 0, E, 2 * E, 0 });
+        add("blk.%d.attn_q.weight", 42, QW, E, 0);
+        add("blk.%d.attn_output.weight", 42, E, W, 0);
+        V3_ALL_NAMES.push_back("output.weight");
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, EXL3I_CB_MAD, 0, V, E, 1 });
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+    };
+
+    auto check_unique_maps = [](const RadBuilder& b) {
+        std::map<std::string, int> nmap;
+        for (const auto& mp : b.maps) ++nmap[mp.declared];
+        for (const auto& [k, n] : nmap) {
+            if (n != 1) std::fprintf(stderr, "duplicate map '%s' (%d)\n", k.c_str(), n);
+            assert(n == 1);
+        }
+    };
+
+    auto find_buf = [](const RadBuilder& b, const char* name) -> rad_buf {
+        for (size_t i = 0; i < b.bufs.size(); ++i)
+            if (b.bufs[i].name == name) return (rad_buf)(i + 1);
+        return 0;
+    };
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx* c, const char* name) {
+        int n = 0;
+        for (const auto& is : c->issues)
+            if (const auto* o = b.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    /* 1. 3-way attn_qkvfg across TP1, TP2, TP4 */
+    reg_kda_mode(KDA_QKVFG);
+    for (int world : { 1, 2, 4 }) {
+        const int64_t W = 4096 / world;
+        const std::vector<int> ranks = world > 1 ? std::vector<int>{ 0, world - 1 }
+                                                 : std::vector<int>{ 0 };
+        for (int rank : ranks) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(rank, world, 128, 3);
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+            check_unique_maps(b);
+
+            int exl3_dense_cnt = 0;
+            for (const auto& op : b.ops)
+                if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+            assert(exl3_dense_cnt == 93);
+
+            bool found_qkvfg_rec = false;
+            for (const auto& w : b.weights) {
+                if (w.name == "blk.0.attn_qkvfg.weight.record") {
+                    found_qkvfg_rec = true;
+                    assert(w.d.shard == RAD_SHARD_ROW);
+                    assert(w.d.n_row_parts == 5);
+                    for (int i = 0; i < 5; ++i) assert(w.d.row_parts[i] == W / 16);
+                }
+            }
+            assert(found_qkvfg_rec);
+
+            const rad_buf b_qkvfg = find_buf(b, "kda_qkvfg");
+            assert(b_qkvfg != 0);
+            assert(b.bufs[b_qkvfg - 1].d.shape[1] == 5 * W);
+            assert(find_buf(b, "kda_qkv") == 0);
+            assert(find_buf(b, "kda_fg") == 0);
+            assert(find_buf(b, "kda_forget") == 0);
+            assert(find_buf(b, "kda_gate") == 0);
+
+            assert(!b.notes.empty() && b.notes.back().find("kda_fusion 35/0/0") != std::string::npos);
+
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto pf = rad_fake::kit(b, {}, { 16 }, 32);
+            auto his = rad_fake::history_pass(b, *ver4);
+            auto r2 = rad_fake::round_pass(b, 3, 2);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { dc1.get(), ver4.get(), pf.get(), his.get(), r2.get() },
+                                          rank, world);
+            CHECK_PASSES(b, v);
+
+            int conv_ok = 0, upd_ok = 0, norm_ok = 0;
+            for (const auto& is : v[0]->issues) {
+                const auto* o = b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "ple_conv") {
+                    assert(is.opd[0].handle == b_qkvfg && is.opd[0].offset == 0 &&
+                           is.opd[0].cols == 3 * W);
+                    ++conv_ok;
+                } else if (o->op == "kda_update") {
+                    assert(is.opd[3].handle == b_qkvfg && is.opd[3].offset == 3 * W &&
+                           is.opd[3].cols == W);
+                    ++upd_ok;
+                } else if (o->op == "gdn_gated_rmsnorm") {
+                    assert(is.opd[1].handle == b_qkvfg && is.opd[1].offset == 4 * W &&
+                           is.opd[1].cols == W);
+                    ++norm_ok;
+                }
+            }
+            assert(conv_ok == 35 && upd_ok == 35 && norm_ok == 35);
+        }
+    }
+
+    /* 1b. 3-way attn_qkvfg with a8g128 AQ active on TP2 (1 plane on KDA sites, 42 actq ops) */
+    {
+        MetaBuild mb_aq;
+        RadModelMeta* m_aq = mb_aq.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "exl3.act.blk.%d.attn_q.weight", l);
+                mb_aq.kv(k, "a8g128");
+            } else {
+                std::snprintf(k, sizeof k, "exl3.act.blk.%d.attn_qkvfg.weight", l);
+                mb_aq.kv(k, "a8g128");
+            }
+        }
+        mb_aq.kp.clear();
+        mb_aq.vp.clear();
+        for (size_t i = 0; i < mb_aq.keys.size(); ++i) {
+            mb_aq.kp.push_back(mb_aq.keys[i].c_str());
+            mb_aq.vp.push_back(mb_aq.vals[i].c_str());
+        }
+        m_aq->n_kv = (int)mb_aq.keys.size();
+        m_aq->kv_key = mb_aq.kp.data();
+        m_aq->kv_val = mb_aq.vp.data();
+
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 512, 0);
+        assert(bailing_exl3::declare(&b, m_aq, &ctx) == RAD_OK);
+
+        int actq_p1 = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != "exl3i_actq") continue;
+            bool is_xb = false, has_res = false;
+            long long planes = 0, K = 0;
+            for (const auto& pr : op.p) {
+                if (pr.key == "form" && pr.sval == "xb") is_xb = true;
+                if (pr.key == "res") has_res = true;
+                if (pr.key == "planes") planes = pr.ival;
+                if (pr.key == "K") K = pr.ival;
+            }
+            if (!is_xb && !has_res && K == 2560 && planes == 1) ++actq_p1;
+        }
+        assert(actq_p1 == 42);
+
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto pf512 = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step, { dc1.get(), pf512.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "exl3i_actq") == 42);
+        assert(count_issued(b, v[1].get(), "exl3i_actq") == 42);
+    }
+
+    /* 2. 2-way attn_fg across TP1, TP2, TP4 */
+    reg_kda_mode(KDA_FG);
+    for (int world : { 1, 2, 4 }) {
+        const int64_t W = 4096 / world;
+        const std::vector<int> ranks = world > 1 ? std::vector<int>{ 0, world - 1 }
+                                                 : std::vector<int>{ 0 };
+        for (int rank : ranks) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(rank, world, 128, 3);
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+            check_unique_maps(b);
+
+            int exl3_dense_cnt = 0;
+            for (const auto& op : b.ops)
+                if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+            assert(exl3_dense_cnt == 128);
+
+            bool found_fg_rec = false, found_fg_suh1 = false;
+            for (const auto& w : b.weights) {
+                if (w.name == "blk.0.attn_fg.weight.record") {
+                    found_fg_rec = true;
+                    assert(w.d.shard == RAD_SHARD_ROW);
+                    assert(w.d.n_row_parts == 2);
+                    assert(w.d.row_parts[0] == W / 16 && w.d.row_parts[1] == W / 16);
+                }
+                if (w.name == "blk.0.attn_fg.weight.suh1") found_fg_suh1 = true;
+            }
+            assert(found_fg_rec && found_fg_suh1);
+
+            const rad_buf b_qkv = find_buf(b, "kda_qkv");
+            const rad_buf b_fg  = find_buf(b, "kda_fg");
+            assert(b_qkv != 0 && b_fg != 0);
+            assert(b.bufs[b_fg - 1].d.shape[1] == 2 * W);
+            assert(find_buf(b, "kda_qkvfg") == 0);
+            assert(find_buf(b, "kda_forget") == 0);
+            assert(find_buf(b, "kda_gate") == 0);
+            assert(!b.notes.empty() && b.notes.back().find("kda_fusion 0/35/0") != std::string::npos);
+
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            auto ver4 = rad_fake::kit(b, { 4 }, {});
+            auto pf = rad_fake::kit(b, {}, { 16 }, 32);
+            auto his = rad_fake::history_pass(b, *ver4);
+            auto r2 = rad_fake::round_pass(b, 3, 2);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { dc1.get(), ver4.get(), pf.get(), his.get(), r2.get() },
+                                          rank, world);
+            CHECK_PASSES(b, v);
+
+            int conv_ok = 0, upd_ok = 0, norm_ok = 0;
+            for (const auto& is : v[0]->issues) {
+                const auto* o = b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "ple_conv") {
+                    assert(is.opd[0].handle == b_qkv && is.opd[0].offset == 0 &&
+                           is.opd[0].cols == 0);
+                    ++conv_ok;
+                } else if (o->op == "kda_update") {
+                    assert(is.opd[3].handle == b_fg && is.opd[3].offset == 0 &&
+                           is.opd[3].cols == W);
+                    ++upd_ok;
+                } else if (o->op == "gdn_gated_rmsnorm") {
+                    assert(is.opd[1].handle == b_fg && is.opd[1].offset == W &&
+                           is.opd[1].cols == W);
+                    ++norm_ok;
+                }
+            }
+            assert(conv_ok == 35 && upd_ok == 35 && norm_ok == 35);
+        }
+    }
+
+    /* 2b. 2-way attn_fg with a8g128 AQ active on TP2 (3 planes on KDA sites: qkv at 0, fg at 1..2) */
+    {
+        MetaBuild mb_aq;
+        RadModelMeta* m_aq = mb_aq.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "exl3.act.blk.%d.attn_q.weight", l);
+                mb_aq.kv(k, "a8g128");
+            } else {
+                for (const char* sfx : { "attn_qkv", "attn_fg" }) {
+                    std::snprintf(k, sizeof k, "exl3.act.blk.%d.%s.weight", l, sfx);
+                    mb_aq.kv(k, "a8g128");
+                }
+            }
+        }
+        mb_aq.kp.clear();
+        mb_aq.vp.clear();
+        for (size_t i = 0; i < mb_aq.keys.size(); ++i) {
+            mb_aq.kp.push_back(mb_aq.keys[i].c_str());
+            mb_aq.vp.push_back(mb_aq.vals[i].c_str());
+        }
+        m_aq->n_kv = (int)mb_aq.keys.size();
+        m_aq->kv_key = mb_aq.kp.data();
+        m_aq->kv_val = mb_aq.vp.data();
+
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 512, 0);
+        assert(bailing_exl3::declare(&b, m_aq, &ctx) == RAD_OK);
+
+        int actq_p3 = 0, proj_fg_aq = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "exl3i_actq") {
+                bool is_xb = false, has_res = false;
+                long long planes = 0;
+                for (const auto& pr : op.p) {
+                    if (pr.key == "form" && pr.sval == "xb") is_xb = true;
+                    if (pr.key == "res") has_res = true;
+                    if (pr.key == "planes") planes = pr.ival;
+                }
+                if (!is_xb && !has_res && planes == 3) ++actq_p3;
+            } else if (op.op == "exl3i_dense") {
+                long long N = 0, plane = -1, planes = 0;
+                for (const auto& pr : op.p) {
+                    if (pr.key == "N") N = pr.ival;
+                    if (pr.key == "aq_plane") plane = pr.ival;
+                    if (pr.key == "aq_planes") planes = pr.ival;
+                }
+                if (N == 4096 && plane == 1 && planes == 3) ++proj_fg_aq;
+            }
+        }
+        assert(actq_p3 == 35 && proj_fg_aq == 35);
+
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto pf512 = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step, { dc1.get(), pf512.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "exl3i_actq") == 42);
+        assert(count_issued(b, v[1].get(), "exl3i_actq") == 42);
+    }
+
+    /* 3. Mixed container (L0 qkvfg, L1 fg, L2.. unfused) + unfused fallback */
+    reg_kda_mode(KDA_MIXED);
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 3);
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+        check_unique_maps(b);
+        assert(find_buf(b, "kda_qkvfg") != 0);
+        assert(find_buf(b, "kda_qkv") != 0);
+        assert(find_buf(b, "kda_fg") != 0);
+        assert(find_buf(b, "kda_forget") != 0);
+        assert(find_buf(b, "kda_gate") != 0);
+        assert(!b.notes.empty() && b.notes.back().find("kda_fusion 1/1/33") != std::string::npos);
+
+        int exl3_dense_cnt = 0;
+        for (const auto& op : b.ops)
+            if (op.op == "exl3i_dense") ++exl3_dense_cnt;
+        assert(exl3_dense_cnt == 160);
+
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto ver4 = rad_fake::kit(b, { 4 }, {});
+        auto pf = rad_fake::kit(b, {}, { 16 }, 32);
+        auto his = rad_fake::history_pass(b, *ver4);
+        auto r2 = rad_fake::round_pass(b, 3, 2);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                      { dc1.get(), ver4.get(), pf.get(), his.get(), r2.get() },
+                                      0, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    reg_kda_mode(KDA_UNFUSED);
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 3);
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+        check_unique_maps(b);
+        assert(find_buf(b, "kda_qkvfg") == 0);
+        assert(find_buf(b, "kda_fg") == 0);
+        assert(find_buf(b, "kda_qkv") != 0);
+        assert(find_buf(b, "kda_forget") != 0);
+        assert(find_buf(b, "kda_gate") != 0);
+        assert(!b.notes.empty() && b.notes.back().find("kda_fusion 0/0/35") != std::string::npos);
+        auto dc1 = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, bailing_exl3::step, { dc1.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1334,6 +1713,7 @@ int main() {
     test_tp2_prime_and_tp4_optimizations();
     test_refusals();
     test_shared_experts_exl3_and_fallback();
+    test_kda_projection_fusion();
     assert(radtest::failures().load() == 0);
     printf("bailing_exl3_test: all checks passed\n");
     return 0;

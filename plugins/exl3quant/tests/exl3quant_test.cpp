@@ -122,13 +122,14 @@ void stamp_codebook(const std::string& dir, const char* cb) {
 }
 
 /* A projection at rate m / 16: pseudo-random record words (any bit ring is a valid trellis) */
-std::vector<char> proj_i(const std::string& base, int k, int n, int m, uint32_t seed) {
+std::vector<char> proj_i(const std::string& base, int k, int n, int m, uint32_t seed,
+                           uint16_t suh_bias = 0) {
     std::vector<char> tr((size_t)(k / 16) * (n / 16) * m * 2);
     uint32_t x = seed;
     for (size_t i = 0; i + 4 <= tr.size(); i += 4) { x = x * 1664525u + 1013904223u; std::memcpy(tr.data() + i, &x, 4); }
     st_tensor(base + ".trellis", "I16", {k / 16, n / 16, m}, tr);
     std::vector<int16_t> suh(k), svh(n);
-    for (int i = 0; i < k; ++i) suh[i] = (int16_t)(0x3C00 + (i % 64));   /* ~1.0 */
+    for (int i = 0; i < k; ++i) suh[i] = (int16_t)(0x3C00 + suh_bias + (i % 64));   /* ~1.0 */
     for (int i = 0; i < n; ++i) svh[i] = (int16_t)(0x3C00 - (i % 32));
     st_num(base + ".suh", "F16", {k}, suh);
     st_num(base + ".svh", "F16", {n}, svh);
@@ -801,8 +802,32 @@ void test_exl3i_moe_gemma4() {
           "exl3i moe gemma4: layer 1 expert 2's own source tiles");
 }
 
-std::string DIRL;
+std::string DIRL, DIRL_KDA;
 std::vector<char> TRL_SH_GATE, TRL_SH_UP, TRL_SH_DOWN;
+
+void write_st_file(const std::string& dir) {
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    std::string save = DIR; DIR = dir;
+    put("model.safetensors", body.data(), body.size());
+    DIR = save;
+}
+
+std::string make_dir_raw(const char* cfg_json, const char* stamp_json) {
+    st_all.clear(); st_off = 0;
+    std::string dir = std::tmpnam(nullptr);
+    std::string save = DIR; DIR = dir;
+    if (std::system(("mkdir -p '" + dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
+    put_str("config.json", cfg_json);
+    if (stamp_json) put_str("stamp.json", stamp_json);
+    DIR = save;
+    return dir;
+}
 
 void build_fixture_ling() {
     st_all.clear(); st_off = 0;
@@ -973,6 +998,132 @@ void test_exl3i_ling() {
     check(enc_i("blk.0.attn_q.weight", 100, 128, o, &e) == RAD_E_SHAPE, "exl3i ling: <128 shape refused");
     check(enc_i("blk.3.attn_q.weight", 128, 128, o, &e) == RAD_E_NOTFOUND, "exl3i ling: past-mtp layer refused");
     check(enc_i("blk.1.ffn_down_exps.1.weight", 128, 256, o, &e) == RAD_E_NOTFOUND, "exl3i ling: missing tensor E_NOTFOUND");
+    /* KDA projection fusion: 2-way attn_fg (distinct suh) + 3-way attn_qkvfg (concat, direct, refusals) */
+    check(enc_i("blk.0.attn_qkvfg.weight", 640, 128, o, &e) == RAD_E_DTYPE,
+          "exl3i ling kda: 3-way attn_qkvfg with mismatched part rates returns E_DTYPE");
+    {
+        const char* cfg_kda =
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, "
+            "\"num_hidden_layers\": 5 }";
+        DIRL_KDA = make_dir_raw(cfg_kda, "[{\"stamp\": \"kda\", \"args\": {\"codebook\": \"mad\"}}]");
+        /* Layer 0: 2-way f_proj + g_proj at K3.5 (m=56) with distinct suh */
+        const auto tr_l0_f = proj_i("model.layers.0.attention.f_proj", 128, 128, 56, 601, 0);
+        const auto tr_l0_g = proj_i("model.layers.0.attention.g_proj", 128, 128, 56, 602, 64);
+        /* Layer 1: 2-way f_proj (K3.5) + g_proj (K4) rate mismatch */
+        proj_i("model.layers.1.attention.f_proj", 128, 128, 56, 603, 0);
+        proj_i("model.layers.1.attention.g_proj", 128, 128, 64, 604, 64);
+        /* Layer 2: 3-way qkv_proj + f_proj + g_proj at K4 (m=64) with identical suh */
+        const auto tr_l2_qkv = proj_i("model.layers.2.attention.qkv_proj", 128, 384, 64, 605, 0);
+        const auto tr_l2_f   = proj_i("model.layers.2.attention.f_proj",   128, 128, 64, 606, 0);
+        const auto tr_l2_g   = proj_i("model.layers.2.attention.g_proj",   128, 128, 64, 607, 0);
+        /* Layer 3: direct single-trellis attention.qkvfg_proj at K4 (m=64) */
+        const auto tr_l3_all = proj_i("model.layers.3.attention.qkvfg_proj", 128, 640, 64, 608, 0);
+        /* Layer 4: 3-way at K4 (m=64) with divergent suh */
+        proj_i("model.layers.4.attention.qkv_proj", 128, 384, 64, 609, 0);
+        proj_i("model.layers.4.attention.f_proj",   128, 128, 64, 610, 64);
+        proj_i("model.layers.4.attention.g_proj",   128, 128, 64, 611, 0);
+        write_st_file(DIRL_KDA);
+
+        Opts ok = base(DIRL_KDA);
+        ok.s("codebook", "mad");
+        RadEncoding ek{};
+        int mk = 0, cbk = 0, stkk = 0;
+        int64_t rk = 0, ck = 0;
+
+        /* 1. 2-way attn_fg encode/import/decode parity + suh/suh.1 + rate mismatch */
+        check(enc_i("blk.0.attn_fg.weight", 256, 128, ok, &ek) == RAD_OK &&
+              exl3i_encoding_read(&ek, &mk, &cbk, &stkk, &rk, &ck) == RAD_OK &&
+              mk == 56 && cbk == EXL3I_CB_MAD && stkk == 1 && rk == 256 && ck == 128,
+              "exl3i ling kda: 2-way attn_fg encodes (stacked K3.5)");
+        std::vector<std::vector<char>> pfg;
+        check(quant_i(ek, "blk.0.attn_fg.weight", 256, 128, ok, &pfg) == RAD_OK &&
+              pfg.size() == 5 && pfg[EXL3I_PLANE_SUH1].size() == 256,
+              "exl3i ling kda: 2-way attn_fg imports with suh + suh.1");
+        uint16_t s0 = 0, s1 = 0;
+        std::memcpy(&s0, pfg[EXL3I_PLANE_SUH].data() + 2 * 5, 2);
+        std::memcpy(&s1, pfg[EXL3I_PLANE_SUH1].data() + 2 * 5, 2);
+        check(s0 == 0x3C00 + 5 && s1 == 0x3C00 + 64 + 5,
+              "exl3i ling kda: attn_fg keeps f_proj.suh and g_proj.suh distinct");
+        Exl3iView vfg{};
+        vfg.rows = 256; vfg.cols = 128; vfg.m = 56; vfg.cb = EXL3I_CB_MAD;
+        vfg.record = reinterpret_cast<const uint32_t*>(pfg[EXL3I_PLANE_RECORD].data());
+        vfg.suh = reinterpret_cast<const uint16_t*>(pfg[EXL3I_PLANE_SUH].data());
+        vfg.svh = reinterpret_cast<const uint16_t*>(pfg[EXL3I_PLANE_SVH].data());
+        vfg.suh1 = reinterpret_cast<const uint16_t*>(pfg[EXL3I_PLANE_SUH1].data());
+        std::vector<float> got_fg_what((size_t)256 * 128);
+        const auto ref_f = what_from_source(tr_l0_f, 128, 128, 56, EXL3I_CB_MAD);
+        const auto ref_g = what_from_source(tr_l0_g, 128, 128, 56, EXL3I_CB_MAD);
+        check(exl3i_decode_what_rows(&vfg, 0, 256, got_fg_what.data()) == 0 &&
+              std::vector<float>(got_fg_what.begin(), got_fg_what.begin() + 128 * 128) == ref_f &&
+              std::vector<float>(got_fg_what.begin() + 128 * 128, got_fg_what.end()) == ref_g,
+              "exl3i ling kda: attn_fg W_hat = f_proj then g_proj rows");
+        std::vector<const void*> cp_fg;
+        for (auto& p : pfg) cp_fg.push_back(p.data());
+        RadQuantWeight w_fg = weight("blk.0.attn_fg.weight", 256, 128);
+        std::vector<float> dec_fg((size_t)256 * 128), ref_fg((size_t)256 * 128);
+        check(QI->decode(&ek, &w_fg, cp_fg.data(), 0, 256, dec_fg.data()) == RAD_OK &&
+              exl3i_decode_rows(&vfg, 0, 256, ref_fg.data()) == 0 && dec_fg == ref_fg,
+              "exl3i ling kda: attn_fg decode hook matches oracle bit-for-bit");
+        check(enc_i("blk.1.attn_fg.weight", 256, 128, ok, &ek) == RAD_E_DTYPE,
+              "exl3i ling kda: attn_fg rate mismatch returns E_DTYPE");
+
+        /* 2. 3-way attn_qkvfg concatenation (matching suh) */
+        check(enc_i("blk.2.attn_qkvfg.weight", 640, 128, ok, &ek) == RAD_OK &&
+              exl3i_encoding_read(&ek, &mk, &cbk, &stkk, &rk, &ck) == RAD_OK &&
+              mk == 64 && cbk == EXL3I_CB_MAD && !stkk && rk == 640 && ck == 128 &&
+              ek.n_planes == 4,
+              "exl3i ling kda: 3-way attn_qkvfg encodes (plain K4, single suh)");
+        std::vector<std::vector<char>> pqf;
+        check(quant_i(ek, "blk.2.attn_qkvfg.weight", 640, 128, ok, &pqf) == RAD_OK &&
+              pqf.size() == 4,
+              "exl3i ling kda: 3-way attn_qkvfg imports");
+        Exl3iView vqf{};
+        vqf.rows = 640; vqf.cols = 128; vqf.m = 64; vqf.cb = EXL3I_CB_MAD;
+        vqf.record = reinterpret_cast<const uint32_t*>(pqf[EXL3I_PLANE_RECORD].data());
+        vqf.suh = reinterpret_cast<const uint16_t*>(pqf[EXL3I_PLANE_SUH].data());
+        vqf.svh = reinterpret_cast<const uint16_t*>(pqf[EXL3I_PLANE_SVH].data());
+        std::vector<float> got_qf_what((size_t)640 * 128);
+        const auto ref_2qkv = what_from_source(tr_l2_qkv, 128, 384, 64, EXL3I_CB_MAD);
+        const auto ref_2f   = what_from_source(tr_l2_f,   128, 128, 64, EXL3I_CB_MAD);
+        const auto ref_2g   = what_from_source(tr_l2_g,   128, 128, 64, EXL3I_CB_MAD);
+        check(exl3i_decode_what_rows(&vqf, 0, 640, got_qf_what.data()) == 0 &&
+              std::vector<float>(got_qf_what.begin(), got_qf_what.begin() + 384 * 128) == ref_2qkv &&
+              std::vector<float>(got_qf_what.begin() + 384 * 128, got_qf_what.begin() + 512 * 128) == ref_2f &&
+              std::vector<float>(got_qf_what.begin() + 512 * 128, got_qf_what.end()) == ref_2g,
+              "exl3i ling kda: attn_qkvfg W_hat = qkv_proj then f_proj then g_proj");
+        std::vector<const void*> cp_qf;
+        for (auto& p : pqf) cp_qf.push_back(p.data());
+        RadQuantWeight w_qf = weight("blk.2.attn_qkvfg.weight", 640, 128);
+        std::vector<float> dec_qf((size_t)640 * 128), ref_qf((size_t)640 * 128);
+        check(QI->decode(&ek, &w_qf, cp_qf.data(), 0, 640, dec_qf.data()) == RAD_OK &&
+              exl3i_decode_rows(&vqf, 0, 640, ref_qf.data()) == 0 && dec_qf == ref_qf,
+              "exl3i ling kda: attn_qkvfg decode hook matches oracle bit-for-bit");
+        check(enc_i("blk.2.attn_qkvfg.weight", 256, 128, ok, &ek) == RAD_E_SHAPE,
+              "exl3i ling kda: attn_qkvfg non-5*128 rows returns E_SHAPE");
+
+        /* 3. 3-way direct attention.qkvfg_proj */
+        check(enc_i("blk.3.attn_qkvfg.weight", 640, 128, ok, &ek) == RAD_OK &&
+              exl3i_encoding_read(&ek, &mk, &cbk, &stkk, &rk, &ck) == RAD_OK &&
+              mk == 64 && !stkk && rk == 640 && ck == 128,
+              "exl3i ling kda: direct attention.qkvfg_proj encodes");
+        std::vector<std::vector<char>> pqfd;
+        check(quant_i(ek, "blk.3.attn_qkvfg.weight", 640, 128, ok, &pqfd) == RAD_OK,
+              "exl3i ling kda: direct attention.qkvfg_proj imports");
+        Exl3iView vqfd{};
+        vqfd.rows = 640; vqfd.cols = 128; vqfd.m = 64; vqfd.cb = EXL3I_CB_MAD;
+        vqfd.record = reinterpret_cast<const uint32_t*>(pqfd[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got_qfd((size_t)640 * 128);
+        check(exl3i_decode_what_rows(&vqfd, 0, 640, got_qfd.data()) == 0 &&
+              got_qfd == what_from_source(tr_l3_all, 128, 640, 64, EXL3I_CB_MAD),
+              "exl3i ling kda: direct attention.qkvfg_proj W_hat matches source tiles");
+
+        /* 4. 3-way divergent suh refusal */
+        check(enc_i("blk.4.attn_qkvfg.weight", 640, 128, ok, &ek) == RAD_OK,
+              "exl3i ling kda: divergent suh passes encoding probe");
+        std::vector<std::vector<char>> pqf_bad;
+        check(quant_i(ek, "blk.4.attn_qkvfg.weight", 640, 128, ok, &pqf_bad) == RAD_E_DTYPE,
+              "exl3i ling kda: divergent suh refused in quantize with E_DTYPE");
+    }
     /* Test strict_stamp=1 on an unstamped level and 65536-state mad LUT bit-identity. */
     {
         std::remove((DIRI + "/stamp.json").c_str());
@@ -1054,30 +1205,6 @@ void test_exl3i_ling() {
 
 std::string DIRNH_A, DIRNH_B, DIRNH_HR16;
 std::vector<std::string> DIRNH_BAD;
-
-void write_st_file(const std::string& dir) {
-    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
-    for (auto& t : st_all) h += "," + t.header;
-    h += "}";
-    std::string body(8, (char)0);
-    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
-    body += h;
-    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
-    std::string save = DIR; DIR = dir;
-    put("model.safetensors", body.data(), body.size());
-    DIR = save;
-}
-
-std::string make_dir_raw(const char* cfg_json, const char* stamp_json) {
-    st_all.clear(); st_off = 0;
-    std::string dir = std::tmpnam(nullptr);
-    std::string save = DIR; DIR = dir;
-    if (std::system(("mkdir -p '" + dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
-    put_str("config.json", cfg_json);
-    if (stamp_json) put_str("stamp.json", stamp_json);
-    DIR = save;
-    return dir;
-}
 
 /* Full-matrix exl3i decode of [row_lo, row_lo + n) from an exllamav3 trellis [k/16, n_src/16, m]. */
 std::vector<float> decode_full_slice_ref(const std::vector<char>& tr, int k, int n_src, int m,
@@ -1394,7 +1521,7 @@ int main(int argc, char** argv) {
     test_exl3i_nemotronh();
 
     std::vector<std::string> cleanup = {
-        DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL,
+        DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,
         DIRM[0], DIRM[1], DIRM[2], DIRM[3], DIRM[4], DIRM[5],
         DIRNH_A, DIRNH_B, DIRNH_HR16
     };

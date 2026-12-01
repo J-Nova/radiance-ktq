@@ -5,9 +5,9 @@
  *     (groups of 6 by default), layers 0..dense_layers-1 dense SwiGLU MLP (MlpEXL3), and
  *     routed layers dense_layers..n_layer-1 using MoeQEXL3 (EXL3-V3 routed experts on
  *     expert parallelism with GlmRouter group-limited sigmoid routing and BF16 shared expert).
- *   - KDA runs fused EXL3-V3 qkv_proj (sharded per rank as [Q_r | K_r | V_r] directly into
- *     KdaState::qkv), EXL3-V3 f_proj/g_proj/o_proj (with qkv/f/g sharing the 3-plane AQ site),
- *     and BF16 b_proj (32 rows).
+ *   - KDA supports 3-way attn_qkvfg (5*W, single suh), 2-way stacked attn_fg (2*W, suh+suh.1)
+ *     plus attn_qkv, and unfused attn_qkv / attn_forget / attn_gate (all sharing the AQ site),
+ *     feeding KdaStateExl3 zero-copy via bcol column views, and BF16 b_proj (32 rows).
  *   - MLA runs one EXL3-V3 q_proj (or q_a_proj + q_b_proj when q_lora > 0) into {T, heads, 192},
  *     feeding mla_project zero-copy via bcol for nope and strided cast into contiguous q_rope,
  *     with EXL3-V3 dense (o_proj) and BF16 kv_a_proj_with_mqa / kv_b_proj / g_proj. Stock
@@ -28,7 +28,6 @@
 #include <vector>
 
 #include <arch/rad_arch.h>
-#include <arch/rad_block_glm_kda.h>
 #include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
@@ -199,11 +198,147 @@ static rad_op decl_addnorm_to(RadBuilder* b, const Geom& g, double wadd, rad_wei
 
 /* ============================== KDA block (EXL3-V3) ============================== */
 
+/* KDA recurrent core over already-projected inputs, vendored from SDK KdaState so fused
+ * qkvfg [T, 5*W] and fg [T, 2*W] buffers feed ple_conv, kda_update, and gdn_gated_rmsnorm
+ * zero-copy via bcol when col != 0 or stride != width, and brows otherwise. */
+struct KdaStateExl3 {
+    struct Config {
+        int64_t heads = 16, dim = 128, width = 4;
+        double lower = -5;
+    };
+    struct Src {
+        const char *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr, *alog = nullptr,
+                   *bias = nullptr, *norm = nullptr;
+    };
+    struct Wire {
+        rad_buf qkv = 0, conv = 0, a = 0, beta = 0, gate = 0, out = 0;
+        int64_t qkv_col = 0, qkv_stride = 0;
+        int64_t a_col = 0, a_stride = 0;
+        int64_t gate_col = 0, gate_stride = 0;
+    };
+
+    Geom g{};
+    Config c{};
+    Wire w{};
+    int layer = 0;
+    rad_kvgroup state = 0, history = 0;
+    rad_weight taps = 0, alog = 0, bias = 0, norm = 0;
+    rad_op op_conv = 0, op_verify = 0, op_prefill = 0, op_norm = 0;
+
+    int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup st, rad_kvgroup cv,
+                const Config& cfg, const Wire& wire, const Src& src) {
+        g = geom;
+        c = cfg;
+        w = wire;
+        layer = l;
+        state = st;
+        history = cv;
+        if (!b || !st || !cv || c.heads < 1 || c.dim != 128 || c.width != 4 || g.max_spec > 31 ||
+            !std::isfinite(c.lower) || c.lower >= 0 || !w.qkv || !w.conv || !w.a || !w.beta ||
+            !w.gate || !w.out || w.qkv == w.conv || w.qkv_col < 0 || w.a_col < 0 ||
+            w.gate_col < 0 || !src.q_conv || !src.k_conv || !src.v_conv || !src.alog ||
+            !src.bias || !src.norm)
+            return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, l, st));
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, l, cv));
+        const int64_t width = c.heads * c.dim;
+        const char *tn = nm.f("blk.%d.ssm_conv.weight", l), *an = nm.f("blk.%d.ssm_a", l),
+                   *bn = nm.f("blk.%d.ssm_dt_bias", l), *nn = nm.f("blk.%d.ssm_norm.weight", l);
+        RAD_ARCH_TRY(map_concat(b, tn, { src.q_conv, src.k_conv, src.v_conv }));
+        RAD_ARCH_TRY(map_copy(b, an, src.alog));
+        RAD_ARCH_TRY(map_copy(b, bn, src.bias));
+        RAD_ARCH_TRY(map_copy(b, nn, src.norm));
+        taps = decl_w(b, tn, RAD_BF16, { 3 * width, c.width }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
+                      grp_layer(l), 0, { width, width, width });
+        alog =
+            decl_w(b, an, RAD_F32, { c.heads }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+        bias = decl_w(b, bn, RAD_F32, { width }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
+        norm =
+            decl_w(b, nn, RAD_F32, { c.dim }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        if (!taps || !alog || !bias || !norm) return RAD_E_INVAL;
+        op_conv = rw(b,
+                     RAD_OP(b, "ple_conv",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 3 * width),
+                                       RAD_INT("width", c.width), RAD_INT("dilation", 1),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(taps)),
+                     { w.qkv }, { w.conv });
+        for (int verify = 0; verify < 2; ++verify) {
+            const rad_op op = rw(
+                b,
+                RAD_OP(b, "kda_update",
+                       RAD_PARAMS(
+                           RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", c.heads),
+                           RAD_INT("head_k", c.dim), RAD_INT("head_v", c.dim),
+                           RAD_F64("lower_bound", c.lower),
+                           RAD_F64("scale", 1.0 / std::sqrt((double)c.dim)),
+                           RAD_F64("l2_eps", 1e-6), RAD_STR("mode", verify ? "verify" : "prefill"),
+                           RAD_STR("dtype", "bf16"),
+                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
+                       RAD_WEIGHTS(alog, bias)),
+                { w.conv, w.a, w.beta }, { w.out });
+            if (verify)
+                op_verify = op;
+            else
+                op_prefill = op;
+        }
+        op_norm = rw(b,
+                     RAD_OP(b, "gdn_gated_rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", c.dim),
+                                       RAD_F64("eps", g.eps), RAD_STR("act", "sigmoid")),
+                            RAD_WEIGHTS(norm)),
+                     { w.out, w.gate }, { w.out });
+        return op_conv && op_verify && op_prefill && op_norm ? RAD_OK : RAD_E_INVAL;
+    }
+
+    void step(RadCtx* ctx, const RadBatch* batch) const {
+        const auto *st = kv_batch(batch, state), *cv = kv_batch(batch, history);
+        if (!st || !cv || !st->state_index || !cv->state_index) {
+            rad_step_fail(ctx, "KDA requires recurrent and convolution state indices");
+            return;
+        }
+        const int64_t T = batch->n_tok, S = batch->n_seq, width = c.heads * c.dim;
+        const int64_t pitch = st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+        auto view = [](rad_buf buf, int64_t col, int64_t w, int64_t stride, int64_t rows) {
+            return (col == 0 && (stride <= 0 || stride == w)) ? brows(buf, rows)
+                                                               : bcol(buf, col, w, rows);
+        };
+        int64_t D = 0, DT = 0;
+        batch_split(batch, &D, &DT);
+        for (int verify = 1; verify >= 0; --verify) {
+            const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
+            if (!seqs) continue;
+            const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
+            const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
+            const RadOperand accepted =
+                verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
+            RAD_ISSUE_N(ctx, op_conv, rows,
+                        view(w.qkv, w.qkv_col, 3 * width, w.qkv_stride, rows), RAD_W(taps),
+                        kv_cache(history, layer), cu, RAD_NONE,
+                        praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
+                        brows(w.conv, rows));
+            RAD_ISSUE_N(ctx, verify ? op_verify : op_prefill, rows, bcol(w.conv, 0, width, rows),
+                        bcol(w.conv, width, width, rows), bcol(w.conv, 2 * width, width, rows),
+                        view(w.a, w.a_col, width, w.a_stride, rows), brows(w.beta, rows),
+                        RAD_W(alog), RAD_W(bias), kv_cache(state, layer),
+                        praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch), cu, accepted,
+                        init, brows(w.out, rows));
+        }
+        RAD_ISSUE_N(ctx, op_norm, T, brows(w.out, T),
+                    view(w.gate, w.gate_col, width, w.gate_stride, T), RAD_W(norm),
+                    brows(w.out, T));
+    }
+};
+
 struct LingKdaExl3 {
+    enum class Mode { Unfused, Fg, QkvFg };
+
     struct Wire {
         rad_buf x = 0;      /* [max_tok, n_embd] */
         rad_buf h = 0;      /* [max_tok, n_embd] normed input, then o_proj output */
-        KdaState::Wire core{};
+        rad_buf qkvfg = 0;  /* [max_tok, 5 * width] when Mode::QkvFg */
+        rad_buf fg = 0;     /* [max_tok, 2 * width] when Mode::Fg */
+        KdaStateExl3::Wire core{};
         Exl3AqBuf* aq = nullptr;
     };
 
@@ -211,12 +346,15 @@ struct LingKdaExl3 {
     Shape s{};
     Wire w{};
     int64_t width = 0;
-    KdaState core{};
+    Mode mode = Mode::Unfused;
+    bool qkvfg_mapped = false, fg_mapped = false;
+    KdaStateExl3 core{};
     rad_weight w_norm = 0, w_beta = 0;
-    Exl3DenseWeight wt_qkv{}, wt_forget{}, wt_gate{}, wt_output{};
+    Exl3DenseWeight wt_qkvfg{}, wt_qkv{}, wt_fg{}, wt_forget{}, wt_gate{}, wt_output{};
     Exl3Aq aq_in{};
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0;
-    rad_op op_qkv = 0, op_forget = 0, op_gate = 0, op_beta = 0, op_output = 0;
+    rad_op op_qkvfg = 0, op_qkv = 0, op_fg = 0, op_forget = 0, op_gate = 0, op_beta = 0,
+           op_output = 0;
     bool ar_out = false;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& sh, int l,
@@ -232,16 +370,8 @@ struct LingKdaExl3 {
 
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),
                               nm.ckpt("%s.input_layernorm.weight", layer_pre)));
-        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.attn_qkv.weight", l),
-                                { nm.ckpt("%s.q_proj.weight", attn_pre),
-                                  nm.ckpt("%s.k_proj.weight", attn_pre),
-                                  nm.ckpt("%s.v_proj.weight", attn_pre) }));
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_beta.weight", l),
                               nm.ckpt("%s.b_proj.weight", attn_pre)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_forget.weight", l),
-                              nm.ckpt("%s.f_proj.weight", attn_pre)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_gate.weight", l),
-                              nm.ckpt("%s.g_proj.weight", attn_pre)));
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_output.weight", l),
                               nm.ckpt("%s.o_proj.weight", attn_pre)));
 
@@ -249,15 +379,81 @@ struct LingKdaExl3 {
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp);
         if (!w_norm) return RAD_E_INVAL;
 
-        /* Fused q|k|v trellis sharded in three equal parts so each rank owns [Q_r | K_r | V_r]. */
-        const int64_t qkv_parts[3] = { width, width, width };
-        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_qkv.weight", l), 3 * width, g.n_embd,
-                                      RAD_SHARD_ROW, grp, 3, qkv_parts, &wt_qkv, g.world));
-        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_forget.weight", l), width, g.n_embd,
-                                      RAD_SHARD_ROW, grp, 0, nullptr, &wt_forget, g.world));
-        RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_gate.weight", l), width, g.n_embd,
-                                      RAD_SHARD_ROW, grp, 0, nullptr, &wt_gate, g.world));
-        RAD_ARCH_TRY(exl3_act_same("kda qkv / f / g", l, { &wt_qkv, &wt_forget, &wt_gate }));
+        if (mode == Mode::QkvFg) {
+            if (!qkvfg_mapped) {
+                RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.attn_qkvfg.weight", l),
+                                        { nm.ckpt("%s.q_proj.weight", attn_pre),
+                                          nm.ckpt("%s.k_proj.weight", attn_pre),
+                                          nm.ckpt("%s.v_proj.weight", attn_pre),
+                                          nm.ckpt("%s.f_proj.weight", attn_pre),
+                                          nm.ckpt("%s.g_proj.weight", attn_pre) }));
+                qkvfg_mapped = true;
+            }
+            const int64_t qkvfg_parts[5] = { width, width, width, width, width };
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_qkvfg.weight", l), 5 * width,
+                                          g.n_embd, RAD_SHARD_ROW, grp, 5, qkvfg_parts, &wt_qkvfg,
+                                          g.world));
+            if (wt_qkvfg.w_suh1) return RAD_E_FORMAT;
+            RAD_ARCH_TRY(exl3_act_same("kda qkvfg", l, { &wt_qkvfg }));
+            w.core.qkv = w.core.a = w.core.gate = w.qkvfg;
+            w.core.qkv_col = 0;
+            w.core.qkv_stride = 5 * width;
+            w.core.a_col = 3 * width;
+            w.core.a_stride = 5 * width;
+            w.core.gate_col = 4 * width;
+            w.core.gate_stride = 5 * width;
+        } else if (mode == Mode::Fg) {
+            RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.attn_qkv.weight", l),
+                                    { nm.ckpt("%s.q_proj.weight", attn_pre),
+                                      nm.ckpt("%s.k_proj.weight", attn_pre),
+                                      nm.ckpt("%s.v_proj.weight", attn_pre) }));
+            if (!fg_mapped) {
+                RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.attn_fg.weight", l),
+                                        { nm.ckpt("%s.f_proj.weight", attn_pre),
+                                          nm.ckpt("%s.g_proj.weight", attn_pre) }));
+                fg_mapped = true;
+            }
+            const int64_t qkv_parts[3] = { width, width, width };
+            const int64_t fg_parts[2] = { width, width };
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_qkv.weight", l), 3 * width,
+                                          g.n_embd, RAD_SHARD_ROW, grp, 3, qkv_parts, &wt_qkv,
+                                          g.world));
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_fg.weight", l), 2 * width, g.n_embd,
+                                          RAD_SHARD_ROW, grp, 2, fg_parts, &wt_fg, g.world));
+            RAD_ARCH_TRY(exl3_act_same("kda qkv / fg", l, { &wt_qkv, &wt_fg }));
+            w.core.qkv_col = 0;
+            w.core.qkv_stride = 3 * width;
+            w.core.a = w.core.gate = w.fg;
+            w.core.a_col = 0;
+            w.core.a_stride = 2 * width;
+            w.core.gate_col = width;
+            w.core.gate_stride = 2 * width;
+        } else {
+            RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.attn_qkv.weight", l),
+                                    { nm.ckpt("%s.q_proj.weight", attn_pre),
+                                      nm.ckpt("%s.k_proj.weight", attn_pre),
+                                      nm.ckpt("%s.v_proj.weight", attn_pre) }));
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_forget.weight", l),
+                                  nm.ckpt("%s.f_proj.weight", attn_pre)));
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_gate.weight", l),
+                                  nm.ckpt("%s.g_proj.weight", attn_pre)));
+            /* Fused q|k|v trellis sharded in three equal parts so each rank owns [Q_r | K_r | V_r]. */
+            const int64_t qkv_parts[3] = { width, width, width };
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_qkv.weight", l), 3 * width,
+                                          g.n_embd, RAD_SHARD_ROW, grp, 3, qkv_parts, &wt_qkv,
+                                          g.world));
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_forget.weight", l), width, g.n_embd,
+                                          RAD_SHARD_ROW, grp, 0, nullptr, &wt_forget, g.world));
+            RAD_ARCH_TRY(decl_exl3_weight(b, nm.f("blk.%d.attn_gate.weight", l), width, g.n_embd,
+                                          RAD_SHARD_ROW, grp, 0, nullptr, &wt_gate, g.world));
+            RAD_ARCH_TRY(exl3_act_same("kda qkv / f / g", l, { &wt_qkv, &wt_forget, &wt_gate }));
+            w.core.qkv_col = 0;
+            w.core.qkv_stride = 3 * width;
+            w.core.a_col = 0;
+            w.core.a_stride = width;
+            w.core.gate_col = 0;
+            w.core.gate_stride = width;
+        }
         RAD_ARCH_TRY(check_not_exl3i(b, nm.f("blk.%d.attn_beta.weight", l)));
         w_beta = decl_w(b, nm.f("blk.%d.attn_beta.weight", l), RAD_BF16, { heads, g.n_embd },
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp);
@@ -275,9 +471,19 @@ struct LingKdaExl3 {
                      { w.x }, { w.h });
         op_addnorm = decl_addnorm(b, g, g.wadd, w_norm, w.x, w.h);
 
-        /* Pack qkv/f/g into one 3-plane AQ site and also write w.h for BF16 b_proj. */
-        RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                   { &wt_qkv, &wt_forget, &wt_gate }, w.aq, w.x, 0, w_norm, w.h));
+        /* Pack KDA input projections into one AQ site and also write w.h for BF16 b_proj. */
+        if (mode == Mode::QkvFg) {
+            RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
+                                       g.act_dtype, { &wt_qkvfg }, w.aq, w.x, 0, w_norm, w.h));
+        } else if (mode == Mode::Fg) {
+            RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
+                                       g.act_dtype, { &wt_qkv, &wt_fg }, w.aq, w.x, 0, w_norm,
+                                       w.h));
+        } else {
+            RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
+                                       g.act_dtype, { &wt_qkv, &wt_forget, &wt_gate }, w.aq, w.x,
+                                       0, w_norm, w.h));
+        }
         if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
         /* TP2 exact-wire ar_rmsnorm only when AQ is inactive at this site so producer and consumer
          * never disagree on whether all_reduce was folded. */
@@ -286,12 +492,23 @@ struct LingKdaExl3 {
             if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
         }
 
-        op_qkv = decl_exl3_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
-                                w.core.qkv, &aq_in, 0);
-        op_forget = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_forget, w.h,
-                                   w.core.a, &aq_in, 1);
-        op_gate = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_gate, w.h,
-                                 w.core.gate, &aq_in, 2);
+        if (mode == Mode::QkvFg) {
+            op_qkvfg = decl_exl3_proj(b, g.max_tok, 5 * width, g.n_embd, g.dtype, wt_qkvfg, w.h,
+                                      w.qkvfg, &aq_in, 0);
+        } else if (mode == Mode::Fg) {
+            op_qkv = decl_exl3_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
+                                    w.core.qkv, &aq_in,
+                                    Exl3Aq::plane_of({ &wt_qkv, &wt_fg }, &wt_qkv));
+            op_fg = decl_exl3_proj(b, g.max_tok, 2 * width, g.n_embd, g.dtype, wt_fg, w.h, w.fg,
+                                   &aq_in, Exl3Aq::plane_of({ &wt_qkv, &wt_fg }, &wt_fg));
+        } else {
+            op_qkv = decl_exl3_proj(b, g.max_tok, 3 * width, g.n_embd, g.dtype, wt_qkv, w.h,
+                                    w.core.qkv, &aq_in, 0);
+            op_forget = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_forget, w.h,
+                                       w.core.a, &aq_in, 1);
+            op_gate = decl_exl3_proj(b, g.max_tok, width, g.n_embd, g.dtype, wt_gate, w.h,
+                                     w.core.gate, &aq_in, 2);
+        }
         op_beta = rw(b,
                      RAD_OP(b, "gemm_nt",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", heads),
@@ -299,17 +516,17 @@ struct LingKdaExl3 {
                             RAD_WEIGHTS(w_beta)),
                      { w.h }, { w.core.beta });
 
-        KdaState::Config kc;
+        KdaStateExl3::Config kc;
         kc.heads = heads;
         kc.dim = s.head_dim;
         kc.width = s.conv;
         kc.lower = s.lower;
-        KdaState::Src ks{ nm.ckpt("%s.q_conv1d.weight", attn_pre),
-                          nm.ckpt("%s.k_conv1d.weight", attn_pre),
-                          nm.ckpt("%s.v_conv1d.weight", attn_pre),
-                          nm.ckpt("%s.A_log", attn_pre),
-                          nm.ckpt("%s.dt_bias", attn_pre),
-                          nm.ckpt("%s.o_norm.weight", attn_pre) };
+        KdaStateExl3::Src ks{ nm.ckpt("%s.q_conv1d.weight", attn_pre),
+                              nm.ckpt("%s.k_conv1d.weight", attn_pre),
+                              nm.ckpt("%s.v_conv1d.weight", attn_pre),
+                              nm.ckpt("%s.A_log", attn_pre),
+                              nm.ckpt("%s.dt_bias", attn_pre),
+                              nm.ckpt("%s.o_norm.weight", attn_pre) };
         RAD_ARCH_TRY(core.declare(b, nm, g, l, state, history, kc, w.core, ks));
 
         op_output = decl_exl3_proj(b, g.max_tok, g.n_embd, width, g.dtype, wt_output, w.core.out,
@@ -322,7 +539,11 @@ struct LingKdaExl3 {
                            RAD_NOWEIGHTS),
                     { w.x, w.h }, { w.x });
 
-        if (!op_norm || !op_qkv || !op_forget || !op_gate || !op_beta || !op_output || !op_add ||
+        const bool kda_ops_ok = mode == Mode::QkvFg
+                                    ? (op_qkvfg != 0)
+                                    : mode == Mode::Fg ? (op_qkv != 0 && op_fg != 0)
+                                                       : (op_qkv != 0 && op_forget != 0 && op_gate != 0);
+        if (!op_norm || !kda_ops_ok || !op_beta || !op_output || !op_add ||
             (g.world > 1 && !op_ar))
             return RAD_E_INVAL;
         return RAD_OK;
@@ -339,9 +560,16 @@ struct LingKdaExl3 {
         } else {
             aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
         }
-        issue_exl3_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi);
-        issue_exl3_proj(c, op_forget, T, wt_forget, w.h, w.core.a, aqi);
-        issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi);
+        if (mode == Mode::QkvFg) {
+            issue_exl3_proj(c, op_qkvfg, T, wt_qkvfg, w.h, w.qkvfg, aqi);
+        } else if (mode == Mode::Fg) {
+            issue_exl3_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi);
+            issue_exl3_proj(c, op_fg, T, wt_fg, w.h, w.fg, aqi);
+        } else {
+            issue_exl3_proj(c, op_qkv, T, wt_qkv, w.h, w.core.qkv, aqi);
+            issue_exl3_proj(c, op_forget, T, wt_forget, w.h, w.core.a, aqi);
+            issue_exl3_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi);
+        }
         RAD_ISSUE_N(c, op_beta, T, brows(w.h, T), RAD_W(w_beta), brows(w.core.beta, T));
         core.step(c, batch);
         issue_exl3_proj(c, op_output, T, wt_output, w.core.out, w.h);
@@ -846,8 +1074,8 @@ struct Model {
     rad_kvgroup latent = 0, state = 0, conv = 0;
     rad_buf b_x = 0, b_h = 0, b_final_hidden = 0, b_hout = 0, b_logits = 0;
     /* KDA scratch */
-    rad_buf b_kda_qkv = 0, b_kda_conv = 0, b_kda_a = 0, b_kda_beta = 0, b_kda_gate = 0,
-            b_kda_out = 0;
+    rad_buf b_kda_qkvfg = 0, b_kda_qkv = 0, b_kda_fg = 0, b_kda_conv = 0, b_kda_a = 0,
+            b_kda_beta = 0, b_kda_gate = 0, b_kda_out = 0;
     /* MLA scratch */
     rad_buf b_mla_qa = 0, b_mla_qfull = 0, b_mla_qrope = 0, b_mla_row = 0, b_mla_qlat = 0,
             b_mla_gate = 0, b_mla_attn = 0, b_mla_val = 0;
@@ -1023,11 +1251,53 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, E, m.b_x));
 
-    m.b_kda_qkv  = bf("kda_qkv",       { T, 3 * W });
+    /* Pre-probe per-layer KDA fusion mode so only needed KDA scratch buffers are declared. */
+    m.layers.resize((size_t)s.n_layer);
+    bool need_qkvfg = false, need_qkv = false, need_fg = false, need_unfused_fg = false;
+    for (int l = 0; l < (int)s.n_layer; ++l) {
+        Layer& lay = m.layers[(size_t)l];
+        lay.mla = is_mla(s, l);
+        lay.dense = l < s.dense_layers;
+        if (lay.mla) continue;
+        const char* pre = nm.ckpt("model.layers.%d", l);
+        const char* ap = nm.ckpt("%s.attention", pre);
+        const char* qkvfg_n = nm.f("blk.%d.attn_qkvfg.weight", l);
+        RAD_ARCH_TRY(map_concat(b, qkvfg_n,
+                                { nm.ckpt("%s.q_proj.weight", ap),
+                                  nm.ckpt("%s.k_proj.weight", ap),
+                                  nm.ckpt("%s.v_proj.weight", ap),
+                                  nm.ckpt("%s.f_proj.weight", ap),
+                                  nm.ckpt("%s.g_proj.weight", ap) }));
+        lay.kda.qkvfg_mapped = true;
+        RadEncoding enc{};
+        if (weight_enc(b, qkvfg_n, &enc) && rad_enc_is(&enc, EXL3I_SCHEME)) {
+            lay.kda.mode = LingKdaExl3::Mode::QkvFg;
+            need_qkvfg = true;
+            continue;
+        }
+        const char* fg_n = nm.f("blk.%d.attn_fg.weight", l);
+        RAD_ARCH_TRY(map_concat(b, fg_n,
+                                { nm.ckpt("%s.f_proj.weight", ap),
+                                  nm.ckpt("%s.g_proj.weight", ap) }));
+        lay.kda.fg_mapped = true;
+        if (weight_enc(b, fg_n, &enc) && rad_enc_is(&enc, EXL3I_SCHEME)) {
+            lay.kda.mode = LingKdaExl3::Mode::Fg;
+            need_qkv = true;
+            need_fg = true;
+        } else {
+            lay.kda.mode = LingKdaExl3::Mode::Unfused;
+            need_qkv = true;
+            need_unfused_fg = true;
+        }
+    }
+
+    if (need_qkvfg)      m.b_kda_qkvfg = bf("kda_qkvfg",     { T, 5 * W });
+    if (need_qkv)        m.b_kda_qkv   = bf("kda_qkv",       { T, 3 * W });
+    if (need_fg)         m.b_kda_fg    = bf("kda_fg",        { T, 2 * W });
     m.b_kda_conv = bf("kda_convolved", { T, 3 * W });
-    m.b_kda_a    = bf("kda_forget",    { T, W });
+    if (need_unfused_fg) m.b_kda_a     = bf("kda_forget",    { T, W });
     m.b_kda_beta = bf("kda_beta",      { T, H });
-    m.b_kda_gate = bf("kda_gate",      { T, W });
+    if (need_unfused_fg) m.b_kda_gate  = bf("kda_gate",      { T, W });
     m.b_kda_out  = bf("kda_out",       { T, W });
 
     if (s.q_lora) m.b_mla_qa = bf("mla_q_a", { T, s.q_lora });
@@ -1080,9 +1350,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.width_xb = exl3_aq_xb_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
 
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
-    if (!m.b_kda_qkv || !m.b_kda_conv || !m.b_kda_a || !m.b_kda_beta || !m.b_kda_gate ||
-        !m.b_kda_out || (s.q_lora && !m.b_mla_qa) || !m.b_mla_qfull || !m.b_mla_qrope ||
-        !m.b_mla_row || !m.b_mla_qlat || !m.b_mla_gate || !m.b_mla_attn || !m.b_mla_val ||
+    if ((need_qkvfg && !m.b_kda_qkvfg) || (need_qkv && !m.b_kda_qkv) ||
+        (need_fg && !m.b_kda_fg) || !m.b_kda_conv ||
+        (need_unfused_fg && (!m.b_kda_a || !m.b_kda_gate)) || !m.b_kda_beta || !m.b_kda_out ||
+        (s.q_lora && !m.b_mla_qa) || !m.b_mla_qfull || !m.b_mla_qrope || !m.b_mla_row ||
+        !m.b_mla_qlat || !m.b_mla_gate || !m.b_mla_attn || !m.b_mla_val ||
         (s.dense_layers > 0 && (!m.b_mlp_gu || !m.b_mlp_ffn)) || !m.b_rlogits || !m.b_eids ||
         !m.b_ew || !m.b_sorted || !m.b_eoff || !m.b_ecnt || !m.b_edn ||
         (mc.n_ff_shared > 0 && (!m.b_sgu || !m.b_sff || !m.b_sout || !m.b_sgate)) || !m.b_hout)
@@ -1219,6 +1491,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- Layer wires & declarations */
     LingKdaExl3::Wire kw{};
     kw.x = m.b_x; kw.h = m.b_h;
+    kw.qkvfg = m.b_kda_qkvfg; kw.fg = m.b_kda_fg;
     kw.core.qkv = m.b_kda_qkv; kw.core.conv = m.b_kda_conv;
     kw.core.a = m.b_kda_a; kw.core.beta = m.b_kda_beta;
     kw.core.gate = m.b_kda_gate; kw.core.out = m.b_kda_out;
@@ -1240,11 +1513,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt; mow.edn = m.b_edn;
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
 
-    m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
-        lay.mla = is_mla(s, l);
-        lay.dense = l < s.dense_layers;
         const bool prev_moe = l > 0 && !m.layers[(size_t)(l - 1)].dense;
         const bool want_arn = m.defer_add && prev_moe;
         const bool want_arn_embed = l == 0 && m.op_embed_ar != 0;
@@ -1451,17 +1721,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     int n_arn_trunk = (m.embed_ar_fused ? 1 : 0) + (m.op_final_arn ? 1 : 0);
     int n_arn_mtp = m.have_mtp ? ((m.draft.moe_norm.op_arn ? 1 : 0) + (m.mtp.op_arn ? 1 : 0)) : 0;
     int64_t n_mla = 0, n_kda = 0, mla_slots = 0;
+    int64_t n_kda_qkvfg = 0, n_kda_fg = 0, n_kda_unfused = 0;
     for (const Layer& lay : m.layers) {
-        if (lay.mla) ++n_mla;
-        else         ++n_kda;
+        if (lay.mla) {
+            ++n_mla;
+        } else {
+            ++n_kda;
+            if (lay.kda.mode == LingKdaExl3::Mode::QkvFg) ++n_kda_qkvfg;
+            else if (lay.kda.mode == LingKdaExl3::Mode::Fg) ++n_kda_fg;
+            else ++n_kda_unfused;
+        }
         if ((lay.mla ? lay.attn.op_arn : lay.kda.op_arn) != 0) ++n_arn_trunk;
         if (lay.moe_norm.op_arn) ++n_arn_trunk;
         if (lay.mla && lay.attn.prefill_decomp) mla_slots = lay.attn.slots;
     }
     rad_note(b, "Ling-3.0 / LingSante (bailing_exl3): TP%d, %lld layers (%lld KDA + %lld MLA), "
+                "kda_fusion %lld/%lld/%lld (qkvfg/fg/unfused), "
                 "%lld experts top-%lld (EP %lld/rank), ar_rmsnorm %d+%d, scatter_inv %s, "
                 "mla_decomp %s (slots=%lld), MTP %s, vision %s",
              world, (long long)s.n_layer, (long long)n_kda, (long long)n_mla,
+             (long long)n_kda_qkvfg, (long long)n_kda_fg, (long long)n_kda_unfused,
              (long long)s.experts, (long long)s.top_k, (long long)mc.n_expert,
              n_arn_trunk, n_arn_mtp, m.b_inv ? "on" : "off",
              mla_slots > 0 ? "on" : "off", (long long)mla_slots,
