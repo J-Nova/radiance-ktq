@@ -20,6 +20,9 @@
 #define _POSIX_C_SOURCE 200809L   /* posix_memalign */
 #include "exl3i.h"
 #include "exl3i_dev.h"
+#include "exl3i_moe.h"
+#include "exl3i_moe_dev.h"
+#include "exl3i_rerank.h"
 #include "exl3i_rerank_dev.h"
 #include "exl3i_a8.h"
 #include "exl3i_a8_dev.h"
@@ -52,15 +55,28 @@ static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
 static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
-/* the routed-expert rows' (rows.c lists them; moe.c is compiled in): not exercised here (tests/test_moe.hip) */
-struct Exl3iMoe;
-int exl3i_launch_moe_mad(const struct Exl3iMoe* a, void* s) { (void)a; (void)s; return RAD_OK; }
-/* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
-int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
-/* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows): not built here, and not
- * exercised by this test (their host rows are checked by tests/embed_exl3i_test.cpp) */
-int embed_exl3i_device_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_OK; }
-int embed_tq_device_launch(const RadArgs* a, RadStream s) { (void)a; (void)s; return RAD_OK; }
+/* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
+static int n_moe;
+static Exl3iMoe last_moe;
+int exl3i_launch_moe_mad(const Exl3iMoe* a, void* s) { (void)s; ++n_moe; last_moe = *a; return RAD_OK; }
+/* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in) */
+static int n_rr;
+static Exl3iRerankCall last_rr;
+int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)s; ++n_rr; last_rr = *c; return RAD_OK; }
+/* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows) */
+static int n_emb_exl3i, last_emb_exl3i_chain, n_emb_tq, last_emb_tq_chain;
+int embed_exl3i_device_launch(const RadArgs* a, RadStream s) {
+    (void)s;
+    ++n_emb_exl3i;
+    last_emb_exl3i_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    return RAD_OK;
+}
+int embed_tq_device_launch(const RadArgs* a, RadStream s) {
+    (void)s;
+    ++n_emb_tq;
+    last_emb_tq_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    return RAD_OK;
+}
 int exl3i_a8_actq(const Exl3iA8Args* a, void* s) { (void)s; ++n_actq; last_actq = *a; return RAD_OK; }
 int exl3i_a8_wdec8(const Exl3iA8Args* a, void* s) { (void)s; if (n_wdec < 64) wdec_log[n_wdec] = *a; ++n_wdec; return RAD_OK; }
 int exl3i_a8_gemm(const Exl3iA8Args* a, void* s) { (void)s; if (n_gemm < 64) gemm_log[n_gemm] = *a; ++n_gemm; return RAD_OK; }
@@ -1023,6 +1039,7 @@ static void test_mad(void) {
  * __device__ state, nothing kept between launches (rows.c's rad_kernel_concurrent comment). */
 extern int rad_kernel_concurrent(int i);   /* rows.c; the ABI holds only the table typedefs */
 extern int rad_kernel_reference(int i);
+extern int rad_kernel_chain(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1;
@@ -1030,15 +1047,20 @@ static void test_row_flags(void) {
     check(n == 14, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
-        const char* name = rad_kernel_at(i)->name;
+        const int ch = rad_kernel_chain(i);
+        const RadKernelInfo* ki = rad_kernel_at(i);
+        const char* name = ki->name;
         if (i < 4) check(ok, "the dense rows are concurrent");
         if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4))
             check(!ok, "the gathers and the host references stay ordered");
         check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
+        if (ki->domain == RAD_DOMAIN_DEVICE) check(ch == 2, "device row reports chain level 2");
+        else check(ch == 0, "host reference row reports chain level 0");
         if (!strcmp(name, "exl3i_moe_gate_up")) u = i;
         if (!strcmp(name, "exl3i_moe_down")) d = i;
         if (!strcmp(name, "exl3i_moe_up")) up = i;
     }
+    check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rad_kernel_chain bounds");
     check(u == 8 && d == 9 && up == 10, "the device MoE rows sit at table indices 8, 9 and 10");
     check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up),
           "the device MoE rows are concurrent");
@@ -1046,6 +1068,219 @@ static void test_row_flags(void) {
           "the host MoE references stay ordered");
     check(rad_kernel_reference(11) && rad_kernel_reference(12) && rad_kernel_reference(13),
           "the host MoE rows are marked as references");
+    /* chain parameter forwarding on dense and mad GEMV launches */
+    {
+        const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
+        const RadKernelInfo* ra = row_named("exl3i_gemm_nt_a8");
+        Ops o;
+        RadArgs a;
+        RadParam ps[7];
+        const RadParam* base = params(1, 256, 256, "2", "mad", "f16");
+        memcpy(ps, base, 6 * sizeof ps[0]);
+        ps[6] = RAD_INT("chain", 1);
+        make_ops(&o, 1, 256, 256, 32, 0, RAD_BF16);
+        memset(&a, 0, sizeof a);
+        a.p = ps; a.n_p = 7;
+        o.scratch = amalloc((size_t)rf->scratch(&a));
+        a.t = o.t; a.n_t = 6; a.scratch = o.scratch; a.scratch_bytes = rf->scratch(&a); a.world_size = 1;
+        reset_calls();
+        check(rf->launch(&a, 0) == RAD_OK && n_nt[3] == 1 && last_nt.chain == 1,
+              "N: chain=1 forwarded to exl3i_launch_nt_mad");
+        ps[6] = RAD_INT("chain", 0);
+        reset_calls();
+        check(rf->launch(&a, 0) == RAD_OK && n_nt[3] == 1 && last_nt.chain == 0,
+              "N: chain=0 forwarded to exl3i_launch_nt_mad");
+        free_ops(&o);
+
+        base = params(1, 256, 256, "2", "mad", "a8g128");
+        memcpy(ps, base, 6 * sizeof ps[0]);
+        ps[6] = RAD_INT("chain", 1);
+        make_ops(&o, 1, 256, 256, 32, 0, RAD_BF16);
+        memset(&a, 0, sizeof a);
+        a.p = ps; a.n_p = 7;
+        o.scratch = amalloc((size_t)ra->scratch(&a));
+        a.t = o.t; a.n_t = 6; a.scratch = o.scratch; a.scratch_bytes = ra->scratch(&a); a.world_size = 1;
+        reset_calls();
+        check(ra->launch(&a, 0) == RAD_OK && n_mad == 1 && last_mad.chain == 1,
+              "N: chain=1 forwarded to exl3i_launch_mad_gemv");
+        free_ops(&o);
+    }
+    /* chain parameter forwarding on exl3i_actq */
+    {
+        const RadKernelInfo* rq = row_named("exl3i_actq");
+        const int64_t T = 4, K = 256, rb = exl3i_aq_row_bytes(K, 1);
+        void* x = amalloc((size_t)(T * K * 2));
+        void* sv = amalloc((size_t)(K * 2));
+        void* out = amalloc((size_t)(T * rb));
+        RadTensor t[EXL3I_AQ_N_OPD];
+        RadParam pq[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 1), RAD_INT("chain", 1) };
+        RadArgs a;
+        memset(t, 0, sizeof t);
+        t[EXL3I_AQ_X].data = x; t[EXL3I_AQ_X].dtype = RAD_BF16; t[EXL3I_AQ_X].rank = 2;
+        t[EXL3I_AQ_X].shape[0] = T; t[EXL3I_AQ_X].shape[1] = K; t[EXL3I_AQ_X].stride[0] = K; t[EXL3I_AQ_X].stride[1] = 1;
+        t[EXL3I_AQ_S0].data = sv; t[EXL3I_AQ_S0].dtype = RAD_F16; t[EXL3I_AQ_S0].rank = 2;
+        t[EXL3I_AQ_S0].shape[0] = 1; t[EXL3I_AQ_S0].shape[1] = K; t[EXL3I_AQ_S0].stride[0] = K; t[EXL3I_AQ_S0].stride[1] = 1;
+        t[EXL3I_AQ_OUT].data = out; t[EXL3I_AQ_OUT].dtype = RAD_U8; t[EXL3I_AQ_OUT].rank = 2;
+        t[EXL3I_AQ_OUT].shape[0] = T; t[EXL3I_AQ_OUT].shape[1] = rb; t[EXL3I_AQ_OUT].stride[0] = rb; t[EXL3I_AQ_OUT].stride[1] = 1;
+        memset(&a, 0, sizeof a);
+        a.p = pq; a.n_p = 4; a.t = t; a.n_t = EXL3I_AQ_N_OPD; a.world_size = 1;
+        n_aq = 0;
+        check(rq->launch(&a, 0) == RAD_OK && n_aq == 1 && last_aq.chain == 1,
+              "N: chain=1 forwarded to exl3i_aq_actq");
+        pq[3] = RAD_INT("chain", 0);
+        n_aq = 0;
+        check(rq->launch(&a, 0) == RAD_OK && n_aq == 1 && last_aq.chain == 0,
+              "N: chain=0 forwarded to exl3i_aq_actq");
+        free(x); free(sv); free(out);
+    }
+    /* chain parameter forwarding on exl3i_rerank */
+    {
+        const RadKernelInfo* rr = row_named("exl3i_rerank");
+        const int64_t M = 2, R = 4, N = 256, K = 256;
+        const int m = 32;
+        void* x = amalloc((size_t)(M * K * 2));
+        void* rec = amalloc((size_t)(N / 16 * exl3i_row_words(K, m) * 4));
+        void* suh = amalloc((size_t)(K * 2));
+        void* svh = amalloc((size_t)(N * 2));
+        void* idx_in = amalloc((size_t)(M * R * 4));
+        void* idx = amalloc((size_t)(M * R * 4));
+        void* val = amalloc((size_t)(M * R * 4));
+        RadTensor t[EXL3I_RR_PAIRS];
+        RadParam pr[8] = {
+            RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("K", K),
+            RAD_STR("rate", "2"), RAD_STR("codebook", "mad"), RAD_INT("vocab_off", 0), RAD_INT("chain", 1),
+        };
+        RadArgs a;
+        memset(t, 0, sizeof t);
+        t[EXL3I_RR_X].data = x; t[EXL3I_RR_X].dtype = RAD_BF16; t[EXL3I_RR_X].rank = 2;
+        t[EXL3I_RR_X].shape[0] = M; t[EXL3I_RR_X].shape[1] = K; t[EXL3I_RR_X].stride[0] = K; t[EXL3I_RR_X].stride[1] = 1;
+        t[EXL3I_RR_RECORD].data = rec; t[EXL3I_RR_RECORD].dtype = EXL3I_DT_TILES; t[EXL3I_RR_RECORD].rank = 2;
+        t[EXL3I_RR_RECORD].shape[0] = N / 16; t[EXL3I_RR_RECORD].shape[1] = exl3i_row_words(K, m);
+        t[EXL3I_RR_RECORD].stride[0] = exl3i_row_words(K, m); t[EXL3I_RR_RECORD].stride[1] = 1;
+        t[EXL3I_RR_SUH].data = suh; t[EXL3I_RR_SUH].dtype = RAD_F16; t[EXL3I_RR_SUH].rank = 1;
+        t[EXL3I_RR_SUH].shape[0] = K; t[EXL3I_RR_SUH].stride[0] = 1;
+        t[EXL3I_RR_SVH].data = svh; t[EXL3I_RR_SVH].dtype = RAD_F16; t[EXL3I_RR_SVH].rank = 1;
+        t[EXL3I_RR_SVH].shape[0] = N; t[EXL3I_RR_SVH].stride[0] = 1;
+        t[EXL3I_RR_IDX_IN].data = idx_in; t[EXL3I_RR_IDX_IN].dtype = RAD_I32; t[EXL3I_RR_IDX_IN].rank = 2;
+        t[EXL3I_RR_IDX_IN].shape[0] = M; t[EXL3I_RR_IDX_IN].shape[1] = R; t[EXL3I_RR_IDX_IN].stride[0] = R; t[EXL3I_RR_IDX_IN].stride[1] = 1;
+        t[EXL3I_RR_IDX].data = idx; t[EXL3I_RR_IDX].dtype = RAD_I32; t[EXL3I_RR_IDX].rank = 2;
+        t[EXL3I_RR_IDX].shape[0] = M; t[EXL3I_RR_IDX].shape[1] = R; t[EXL3I_RR_IDX].stride[0] = R; t[EXL3I_RR_IDX].stride[1] = 1;
+        t[EXL3I_RR_VAL].data = val; t[EXL3I_RR_VAL].dtype = RAD_F32; t[EXL3I_RR_VAL].rank = 2;
+        t[EXL3I_RR_VAL].shape[0] = M; t[EXL3I_RR_VAL].shape[1] = R; t[EXL3I_RR_VAL].stride[0] = R; t[EXL3I_RR_VAL].stride[1] = 1;
+        memset(&a, 0, sizeof a);
+        a.p = pr; a.n_p = 8; a.t = t; a.n_t = EXL3I_RR_PAIRS; a.world_size = 1;
+        n_rr = 0;
+        check(rr->launch(&a, 0) == RAD_OK && n_rr == 1 && last_rr.chain == 1,
+              "N: chain=1 forwarded to exl3i_launch_rerank");
+        pr[7] = RAD_INT("chain", 0);
+        n_rr = 0;
+        check(rr->launch(&a, 0) == RAD_OK && n_rr == 1 && last_rr.chain == 0,
+              "N: chain=0 forwarded to exl3i_launch_rerank");
+        free(x); free(rec); free(suh); free(svh); free(idx_in); free(idx); free(val);
+    }
+    /* chain parameter forwarding on exl3i_moe_{gate_up,down,up} */
+    {
+        const int ops[3] = { EXL3I_MOE_GATE_UP, EXL3I_MOE_DOWN, EXL3I_MOE_UP };
+        const char* names[3] = { "exl3i_moe_gate_up", "exl3i_moe_down", "exl3i_moe_up" };
+        int k;
+        for (k = 0; k < 3; ++k) {
+            const int op = ops[k];
+            const RadKernelInfo* rm = row_named(names[k]);
+            const Exl3iMoePos* at = exl3i_moe_positions(op);
+            const int64_t M = 2, top_k = 2, T = M * top_k, E = 2, K = 128;
+            const int64_t N = op == EXL3I_MOE_GATE_UP ? 256 : 128;
+            const int64_t y_cols = op == EXL3I_MOE_GATE_UP ? N / 2 : N;
+            const int m = 32;
+            const int64_t rw = exl3i_row_words(K, m);
+            const int tok_in = op != EXL3I_MOE_DOWN;
+            void* x = amalloc((size_t)((tok_in ? M : T) * K * 2));
+            void* y = amalloc((size_t)(T * y_cols * 2));
+            void* sorted = amalloc((size_t)(T * 4));
+            void* off = amalloc((size_t)((E + 1) * 4));
+            void* rec = amalloc((size_t)(E * (N / 16) * rw * 4));
+            void* suh = amalloc((size_t)(E * K * 2));
+            void* suh1 = amalloc((size_t)(E * K * 2));
+            void* svh = amalloc((size_t)(E * N * 2));
+            RadTensor t[16];
+            RadParam pm[12];
+            int np = 0;
+            RadArgs a;
+            int64_t sb;
+            void* sc;
+            memset(t, 0, sizeof t);
+            t[at->x].data = x; t[at->x].dtype = RAD_F16; t[at->x].rank = 2;
+            t[at->x].shape[0] = tok_in ? M : T; t[at->x].shape[1] = K; t[at->x].stride[0] = K; t[at->x].stride[1] = 1;
+            t[at->y].data = y; t[at->y].dtype = tok_in ? RAD_F16 : RAD_BF16; t[at->y].rank = 2;
+            t[at->y].shape[0] = T; t[at->y].shape[1] = y_cols; t[at->y].stride[0] = y_cols; t[at->y].stride[1] = 1;
+            t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+            t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+            t[at->offset].data = off; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+            t[at->offset].shape[0] = E + 1; t[at->offset].stride[0] = 1;
+            t[at->plane[0][EXL3I_MP_RECORD]].data = rec; t[at->plane[0][EXL3I_MP_RECORD]].dtype = EXL3I_DT_TILES;
+            t[at->plane[0][EXL3I_MP_RECORD]].rank = 3; t[at->plane[0][EXL3I_MP_RECORD]].shape[0] = E;
+            t[at->plane[0][EXL3I_MP_RECORD]].shape[1] = N / 16; t[at->plane[0][EXL3I_MP_RECORD]].shape[2] = rw;
+            t[at->plane[0][EXL3I_MP_RECORD]].stride[0] = (N / 16) * rw; t[at->plane[0][EXL3I_MP_RECORD]].stride[1] = rw;
+            t[at->plane[0][EXL3I_MP_RECORD]].stride[2] = 1;
+            t[at->plane[0][EXL3I_MP_SUH]].data = suh; t[at->plane[0][EXL3I_MP_SUH]].dtype = RAD_F16;
+            t[at->plane[0][EXL3I_MP_SUH]].rank = 2; t[at->plane[0][EXL3I_MP_SUH]].shape[0] = E;
+            t[at->plane[0][EXL3I_MP_SUH]].shape[1] = K; t[at->plane[0][EXL3I_MP_SUH]].stride[0] = K;
+            t[at->plane[0][EXL3I_MP_SUH]].stride[1] = 1;
+            if (at->plane[0][EXL3I_MP_SUH1] >= 0) {
+                t[at->plane[0][EXL3I_MP_SUH1]].data = suh1; t[at->plane[0][EXL3I_MP_SUH1]].dtype = RAD_F16;
+                t[at->plane[0][EXL3I_MP_SUH1]].rank = 2; t[at->plane[0][EXL3I_MP_SUH1]].shape[0] = E;
+                t[at->plane[0][EXL3I_MP_SUH1]].shape[1] = K; t[at->plane[0][EXL3I_MP_SUH1]].stride[0] = K;
+                t[at->plane[0][EXL3I_MP_SUH1]].stride[1] = 1;
+            }
+            t[at->plane[0][EXL3I_MP_SVH]].data = svh; t[at->plane[0][EXL3I_MP_SVH]].dtype = RAD_F16;
+            t[at->plane[0][EXL3I_MP_SVH]].rank = 2; t[at->plane[0][EXL3I_MP_SVH]].shape[0] = E;
+            t[at->plane[0][EXL3I_MP_SVH]].shape[1] = N; t[at->plane[0][EXL3I_MP_SVH]].stride[0] = N;
+            t[at->plane[0][EXL3I_MP_SVH]].stride[1] = 1;
+            pm[np++] = RAD_INT("M", M);
+            pm[np++] = RAD_INT("N", N);
+            pm[np++] = RAD_INT("K", K);
+            pm[np++] = RAD_INT("n_expert", E);
+            pm[np++] = RAD_INT("top_k", top_k);
+            pm[np++] = RAD_STR("dtype", "2");
+            pm[np++] = RAD_STR("codebook", "mad");
+            pm[np++] = RAD_INT("h_rot", 0);
+            if (op == EXL3I_MOE_GATE_UP) pm[np++] = RAD_INT("a_rot", 0);
+            if (op == EXL3I_MOE_UP) pm[np++] = RAD_STR("act", "relu2");
+            pm[np++] = RAD_INT("chain", 1);
+            memset(&a, 0, sizeof a);
+            a.p = pm; a.n_p = np; a.t = t; a.n_t = at->n_opd; a.world_size = 1;
+            sb = rm->scratch(&a);
+            sc = amalloc((size_t)(sb > 0 ? sb : 256));
+            a.scratch = sc; a.scratch_bytes = sb;
+            n_moe = 0;
+            check(rm->launch(&a, 0) == RAD_OK && n_moe == 1 && last_moe.chain == 1,
+                  "N: chain=1 forwarded to exl3i_launch_moe_mad");
+            pm[np - 1] = RAD_INT("chain", 0);
+            n_moe = 0;
+            check(rm->launch(&a, 0) == RAD_OK && n_moe == 1 && last_moe.chain == 0,
+                  "N: chain=0 forwarded to exl3i_launch_moe_mad");
+            free(x); free(y); free(sorted); free(off); free(rec); free(suh); free(suh1); free(svh); free(sc);
+        }
+    }
+    /* chain parameter forwarding on embed_exl3i_gather and embed_tq_gather */
+    {
+        const RadKernelInfo* re = row_named("embed_exl3i_gather");
+        const RadKernelInfo* rt = row_named("embed_tq_gather");
+        RadParam pe[1] = { RAD_INT("chain", 1) };
+        RadArgs a;
+        memset(&a, 0, sizeof a);
+        a.p = pe; a.n_p = 1;
+        n_emb_exl3i = n_emb_tq = 0;
+        check(re->launch(&a, 0) == RAD_OK && n_emb_exl3i == 1 && last_emb_exl3i_chain == 1,
+              "N: chain=1 passed to embed_exl3i_gather");
+        check(rt->launch(&a, 0) == RAD_OK && n_emb_tq == 1 && last_emb_tq_chain == 1,
+              "N: chain=1 passed to embed_tq_gather");
+        pe[0] = RAD_INT("chain", 0);
+        n_emb_exl3i = n_emb_tq = 0;
+        check(re->launch(&a, 0) == RAD_OK && n_emb_exl3i == 1 && last_emb_exl3i_chain == 0,
+              "N: chain=0 passed to embed_exl3i_gather");
+        check(rt->launch(&a, 0) == RAD_OK && n_emb_tq == 1 && last_emb_tq_chain == 0,
+              "N: chain=0 passed to embed_tq_gather");
+    }
     printf("N row flags: %d checks\n", CHECKS - n0);
 }
 

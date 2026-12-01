@@ -5,7 +5,11 @@
 #include <hip/hip_runtime.h>
 
 #include "embed_tq.h"
+#include "exl3i_chain.hip.h"
 #include "rad_plugin.h"
+
+static_assert(sizeof(EmbedTqCall) <= RAD_CHAIN_KARG_OFF,
+              "EmbedTqCall must fit before RAD_CHAIN_KARG_OFF");
 
 namespace {
 
@@ -17,7 +21,7 @@ __device__ __forceinline__ unsigned short f32bf16(float f) {
     return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-__global__ __launch_bounds__(128) void embed_tq_kernel(EmbedTqCall c) {
+__device__ __forceinline__ void embed_tq_body(const EmbedTqCall& c) {
     __shared__ float v[128];
     const int t = (int)threadIdx.x;
     const long long m = blockIdx.x;
@@ -49,6 +53,13 @@ __global__ __launch_bounds__(128) void embed_tq_kernel(EmbedTqCall c) {
     }
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(128) void embed_tq_kernel(EmbedTqCall c) {
+    if constexpr (CH::on) r4d_chain_wait();
+    embed_tq_body(c);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 }  /* namespace */
 
 extern "C" int embed_tq_device_launch(const RadArgs* a, RadStream stream) {
@@ -58,6 +69,8 @@ extern "C" int embed_tq_device_launch(const RadArgs* a, RadStream stream) {
     if (rc != RAD_OK) return rc;
     if (c.M <= 0) return RAD_OK;
     if (c.M > 0x7fffffffLL) return RAD_E_SHAPE;
-    hipLaunchKernelGGL(embed_tq_kernel, dim3((unsigned)c.M), dim3(128), 0, (hipStream_t)stream, c);
+    const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && c.M <= EXL3I_CHAIN_MAX_M;
+    if (use_chain) hipLaunchKernelGGL(embed_tq_kernel<r4dchain>, dim3((unsigned)c.M), dim3(128), 0, (hipStream_t)stream, c);
+    else hipLaunchKernelGGL(embed_tq_kernel<R4dUnchained>, dim3((unsigned)c.M), dim3(128), 0, (hipStream_t)stream, c);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

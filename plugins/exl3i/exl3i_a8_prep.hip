@@ -17,6 +17,9 @@
 #include "exl3i_8a8.hip.h"
 #include "exl3i_a8q.hip.h"
 #include "exl3i_pin.h"
+#include "exl3i_chain.hip.h"
+
+static_assert(sizeof(Exl3iAqArgs) <= RAD_CHAIN_KARG_OFF, "Exl3iAqArgs must fit before RAD_CHAIN_KARG_OFF");
 
 // ============================================================================= actq
 // One wave a (mat, row, group) task: the group's 128-feature blocks rotated as the f16 path's prep kernel rotates
@@ -145,7 +148,7 @@ static __device__ __forceinline__ void aq_planes(const Exl3iAqArgs& a, v2u x, in
 
 // none / silu_mul / gelu_mul / mul / sigmoid_mul: one wave a (row, 128-feature block), read once for every consumer.
 template <int PRE>
-__global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
+static __device__ __forceinline__ void exl3i_aq_actq_body(const Exl3iAqArgs& a) {
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int nkb = a.K / 128;
@@ -187,6 +190,13 @@ __global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
   aq_planes(a, x, row, kb, lane, PRE == EXL3I_AQ_PRE_NONE && a.x_bf16 == 0);
 }
 
+template <int PRE, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) exl3i_aq_actq_kernel(Exl3iAqArgs a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  exl3i_aq_actq_body<PRE>(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 // x + res (version 5): add_rmsnorm_body's sum, bf16(f32(x) + f32(res)) -- what the norm reads and what xo receives
 static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsigned short r) {
   return aq_f2bf(aq_bf2f(x) + aq_bf2f(r));
@@ -202,7 +212,7 @@ static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsign
 // exl3i_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
 // over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
 // whole once every one of them has read x and res.
-__global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
+static __device__ __forceinline__ void exl3i_aq_rmsnorm_body(const Exl3iAqArgs& a) {
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
   const int lane = (int)threadIdx.x % WAVE32;
@@ -319,6 +329,13 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
   }
 }
 
+template <class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
+  if constexpr (CH::on) r4d_chain_wait();
+  exl3i_aq_rmsnorm_body(a);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 #include "exl3i_slot_table.h"
 
 // The decode band's residual arrival counters (version 5): EXL3I_AQ_XB_MAX_ROWS a (device, stream, xo), zero from module
@@ -354,16 +371,33 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
   Exl3iAqArgs q = *a;
   q.rctr = nullptr;
   void* args[] = {&q};
+  const bool use_chain = a->chain != 0 && a->M <= EXL3I_CHAIN_MAX_M;
   const void* fn;
   dim3 grid((unsigned)((tasks + 7) / 8));
   switch (a->pre) {
-    case EXL3I_AQ_PRE_NONE: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE>; break;
-    case EXL3I_AQ_PRE_SILU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL>; break;
-    case EXL3I_AQ_PRE_GELU_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL>; break;
-    case EXL3I_AQ_PRE_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL>; break;
-    case EXL3I_AQ_PRE_SIGMOID_MUL: fn = (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL>; break;
+    case EXL3I_AQ_PRE_NONE:
+      fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE, r4dchain>
+                     : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_NONE, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_SILU_MUL:
+      fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL, r4dchain>
+                     : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SILU_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_GELU_MUL:
+      fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL, r4dchain>
+                     : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_GELU_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_MUL:
+      fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL, r4dchain>
+                     : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_MUL, R4dUnchained>;
+      break;
+    case EXL3I_AQ_PRE_SIGMOID_MUL:
+      fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, r4dchain>
+                     : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, R4dUnchained>;
+      break;
     case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
-      fn = (const void*)exl3i_aq_rmsnorm_kernel;
+      fn = use_chain ? (const void*)exl3i_aq_rmsnorm_kernel<r4dchain>
+                     : (const void*)exl3i_aq_rmsnorm_kernel<R4dUnchained>;
       {
         const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
         grid = dim3(gx, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);

@@ -20,7 +20,11 @@
 #include "embed_exl3i.h"
 #include "exl3dense_device.hip.h"
 #include "exl3i_decode.h"
+#include "exl3i_chain.hip.h"
 #include "rad_plugin.h"
+
+static_assert(sizeof(EmbedExl3iCall) <= RAD_CHAIN_KARG_OFF,
+              "EmbedExl3iCall must fit before RAD_CHAIN_KARG_OFF");
 
 namespace {
 
@@ -170,8 +174,7 @@ __device__ __forceinline__ void chunk(const EmbedExl3iCall& c, Lds& L, long long
 
 /* Small batches (decode): a workgroup a (token, 128 columns). */
 template <int CB>
-__global__ __launch_bounds__(256) void embed_exl3i_cols(EmbedExl3iCall c) {
-    __shared__ Lds L;
+__device__ __forceinline__ void embed_exl3i_cols_body(const EmbedExl3iCall& c, Lds& L) {
     const int t = (int)threadIdx.x;
     const long long mi = blockIdx.x;
     const int g = (int)blockIdx.y;
@@ -183,6 +186,14 @@ __global__ __launch_bounds__(256) void embed_exl3i_cols(EmbedExl3iCall c) {
     }
     fill_lut<CB>(L, t);
     chunk<CB>(c, L, embed_exl3i_row(id, c.n_vocab, c.r16), g, xr, t);
+}
+
+template <int CB, class CH = R4dUnchained>
+__global__ __launch_bounds__(256) void embed_exl3i_cols(EmbedExl3iCall c) {
+    if constexpr (CH::on) r4d_chain_wait();
+    __shared__ Lds L;
+    embed_exl3i_cols_body<CB>(c, L);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* Large batches (prefill): gridDim.y workgroups split a token's 128-column chunks to keep CUs busy at
@@ -227,10 +238,14 @@ extern "C" int embed_exl3i_device_launch(const RadArgs* a, RadStream stream) {
     if (c.M <= 0) return RAD_OK;
     if (c.M > 0x7fffffffLL || c.n_embd / 128 > 65535) return RAD_E_SHAPE;
     const hipStream_t st = (hipStream_t)stream;
+    const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && c.M <= EXL3I_CHAIN_MAX_M;
     if (c.M < EMBED_EXL3I_DEDUP_M) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
         switch (c.cb) {
-        case EXL3I_CB_MAD:    hipLaunchKernelGGL(embed_exl3i_cols<EXL3I_CB_MAD>, grid, dim3(256), 0, st, c); break;
+        case EXL3I_CB_MAD:
+            if (use_chain) hipLaunchKernelGGL((embed_exl3i_cols<EXL3I_CB_MAD, r4dchain>), grid, dim3(256), 0, st, c);
+            else hipLaunchKernelGGL((embed_exl3i_cols<EXL3I_CB_MAD, R4dUnchained>), grid, dim3(256), 0, st, c);
+            break;
         default: return RAD_E_INVAL;
         }
     } else {

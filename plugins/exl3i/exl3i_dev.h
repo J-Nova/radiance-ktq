@@ -26,6 +26,7 @@ typedef struct Exl3iGemm {
     const unsigned char* xq;
     int64_t     xq_ld;
     int32_t     xq_plane;
+    int32_t     chain; /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
 } Exl3iGemm;
 
 /* The dense launch (mad, the one codebook; exl3i_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or

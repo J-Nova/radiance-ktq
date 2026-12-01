@@ -112,6 +112,7 @@ static int fill(const RadArgs* a, Exl3iRerankCall* c) {
     c->cb = g.cb;
     c->r16 = tr->dtype == EXL3I_DT_TILES_R16;
     c->x_f16 = x->dtype == RAD_F16;
+    c->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return RAD_OK;
 }
 

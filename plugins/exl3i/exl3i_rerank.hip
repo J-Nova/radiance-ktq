@@ -20,7 +20,11 @@
 #include "exl3i_rerank_dev.h"
 #include "exl3i_rerank.h"
 #include "exl3i_decode.h"
+#include "exl3i_chain.hip.h"
 #include "rad_abi.h"
+
+static_assert(sizeof(Exl3iRerankCall) <= RAD_CHAIN_KARG_OFF,
+              "Exl3iRerankCall must fit before RAD_CHAIN_KARG_OFF");
 
 namespace {
 
@@ -89,8 +93,7 @@ __global__ __launch_bounds__(256) void rr_rotate_only(Exl3iRerankCall c, uint16_
 }
 
 template <int CB>
-__global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
-  extern __shared__ unsigned char lds_raw[];
+__device__ __forceinline__ void rr_score_body(const Exl3iRerankCall& c, unsigned char* lds_raw) {
   const int t = (int)threadIdx.x, lane = t & 31, wave = t >> 5;
   const int64_t r = blockIdx.x, mi = blockIdx.y;
   const int64_t g = c.idx_in[mi * c.in_pitch + r];
@@ -170,13 +173,21 @@ __global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
   }
 }
 
+template <int CB, class CH = R4dUnchained>
+__global__ __launch_bounds__(256) void rr_score(Exl3iRerankCall c) {
+  if constexpr (CH::on) r4d_chain_wait();
+  extern __shared__ unsigned char lds_raw[];
+  rr_score_body<CB>(c, lds_raw);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 __device__ __forceinline__ bool better(float va, int ia, int ca, float vb, int ib, int cb) {
   if (va != va) va = -INFINITY;
   if (vb != vb) vb = -INFINITY;
   return va > vb || (va == vb && (ia < ib || (ia == ib && ca < cb)));
 }
 
-__global__ __launch_bounds__(256) void rr_sort(Exl3iRerankCall c) {
+__device__ __forceinline__ void rr_sort_body(const Exl3iRerankCall& c) {
   __shared__ float v[EXL3I_RERANK_MAX_R];
   __shared__ int id[EXL3I_RERANK_MAX_R], ok[EXL3I_RERANK_MAX_R];
   __shared__ int nv;
@@ -218,6 +229,13 @@ __global__ __launch_bounds__(256) void rr_sort(Exl3iRerankCall c) {
   }
 }
 
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(256) void rr_sort(Exl3iRerankCall c) {
+  if constexpr (CH::on) r4d_chain_wait();
+  rr_sort_body(c);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
 }  // namespace
 
 extern "C" int exl3i_rerank_rotate_rows(const Exl3iRerankCall* c, uint16_t* out, void* stream) {
@@ -236,10 +254,15 @@ extern "C" int exl3i_launch_rerank(const Exl3iRerankCall* c, void* stream) {
   const size_t lds = (size_t)((c->K * 2 + 15) / 16) * 16 + (size_t)64 * TW * 4 + 128 * 4;
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
+  const bool use_chain = c->chain != 0 && c->M <= EXL3I_CHAIN_MAX_M;
   switch (c->cb) {
-  case EXL3I_CB_MAD:    hipLaunchKernelGGL(rr_score<EXL3I_CB_MAD>, grid, dim3(256), lds, st, *c); break;
+  case EXL3I_CB_MAD:
+    if (use_chain) hipLaunchKernelGGL((rr_score<EXL3I_CB_MAD, r4dchain>), grid, dim3(256), lds, st, *c);
+    else hipLaunchKernelGGL((rr_score<EXL3I_CB_MAD, R4dUnchained>), grid, dim3(256), lds, st, *c);
+    break;
   default: return RAD_E_INVAL;
   }
-  hipLaunchKernelGGL(rr_sort, dim3((unsigned)c->M), dim3(256), 0, st, *c);
+  if (use_chain) hipLaunchKernelGGL(rr_sort<r4dchain>, dim3((unsigned)c->M), dim3(256), 0, st, *c);
+  else hipLaunchKernelGGL(rr_sort<R4dUnchained>, dim3((unsigned)c->M), dim3(256), 0, st, *c);
   return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

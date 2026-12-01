@@ -364,6 +364,15 @@ int rad_kernel_concurrent(int i) {
     return i >= 0 && (i < EXL3I_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 2));
 }
 
+/* Chaining (RadKernelChainFn, rad_abi.h): every device row (dense, actq, rerank, embed, and
+ * routed-expert rows) emits r4dchain forms at decode/verify heights (M <= 64) when `chain` = 1.
+ * Returns 2 because every chained form invalidates the scalar data cache behind its agent-scope
+ * acquire, so the engine can omit the packet processor's acquire. Host reference rows stay 0. */
+int rad_kernel_chain(int i) {
+    if (i < 0 || i >= rad_kernel_count()) return 0;
+    return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
+}
+
 /* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (11, 12 and 13) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {

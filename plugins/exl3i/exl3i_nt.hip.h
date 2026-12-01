@@ -16,6 +16,10 @@
 #include "exl3i_rate.hip.h"
 #include "exl3i_dev.h"
 #include "exl3i_pin.h"
+#include "exl3i_chain.hip.h"
+
+static_assert(sizeof(Exl3iGemm) <= RAD_CHAIN_KARG_OFF, "Exl3iGemm must fit before RAD_CHAIN_KARG_OFF");
+static_assert(sizeof(Exl3r4dGemm) <= RAD_CHAIN_KARG_OFF, "Exl3r4dGemm must fit before RAD_CHAIN_KARG_OFF");
 
 #ifndef EXL3R4D_NT          // nontemporal weight loads (decode band)
 #define EXL3R4D_NT 1
@@ -448,7 +452,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
 // Column blocks fastest: the resident workgroups share one row block's activations. REFUTED, the swap (row blocks
 // fastest, to share a column block's weights): 2k prefill 2454 -> 3590 ms, ffn_down (K 17408, a 37 MB
 // activation) 4.4 -> 8.1 ms a call.
-template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false>
+template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, class CH = R4dUnchained>
 __global__ void __launch_bounds__(EXL3R4D_NT_LB)
 #if EXL3R4D_NT_WPE > 0
 EXL3R4D_NT_WPE_ATTR
@@ -456,6 +460,7 @@ EXL3R4D_NT_WPE_ATTR
 __attribute__((amdgpu_waves_per_eu((MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8, (MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8)))
 #endif
 exl3i_gemm_nt_kernel(Exl3iGemm q) {
+  if constexpr (CH::on) r4d_chain_wait();
   EXL3R4D_KARG_PREFETCH();
   extern __shared__ float lds[];
   const Exl3r4dGemm& p = q.g;
@@ -464,14 +469,14 @@ exl3i_gemm_nt_kernel(Exl3iGemm q) {
   if (rc < p.T)
     nt_pass<R, NPW, MT, PREP, RG, KS, DOT>(p, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
                                       q.part, q.kctr, q.r16);
+  if constexpr (CH::on) r4d_chain_done();
 }
 
 // The prefill form's input rotation, once a row: one wave a (row, 128-feature block, half) task -- whole waves
 // (rotate128_math's DPP stages need every lane), the region [T][2K] as the GEMM reads it (half 1 only with suh.1).
 // Templated on the codebook only so the codebook's kernels are distinct (the body does not read it).
 #ifdef EXL3I_NT_SHARED_IMPL
-template <int CB>
-__global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
+static __device__ __forceinline__ void exl3i_nt_prep_body(const Exl3r4dGemm& p) {
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
   const int task = (int)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
@@ -485,6 +490,13 @@ __global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
   const v2u bs = *(gv2)(sx + (size_t)(bk * 128 + 4 * lane) * 2);
   *(v2u*)((_Float16*)p.xr + (size_t)row * p.xr_pitch + (size_t)mat * w.cols + bk * 128 + 4 * lane) =
       rotate128_math(bx, bs, p.x_bf16 == 0, lane);
+}
+
+template <int CB, class CH = R4dUnchained>
+__global__ void __launch_bounds__(256) exl3i_nt_prep_kernel(Exl3r4dGemm p) {
+  if constexpr (CH::on) r4d_chain_wait();
+  exl3i_nt_prep_body(p);
+  if constexpr (CH::on) r4d_chain_done();
 }
 #endif
 
@@ -645,10 +657,12 @@ extern "C" void exl3i_nt_freed(const void* base, int64_t bytes) {
   g_kctr_tab.freed(base, bytes);
 }
 
-extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, void* stream) {
+extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, int chain, void* stream) {
   Exl3r4dGemm arg = *p;
   void* args[] = {&arg};
-  return hipLaunchKernel((const void*)exl3i_nt_prep_kernel<EXL3I_DEV_CB_MAD>, dim3(blocks), dim3(256), args, 0,
+  const void* fn = chain ? (const void*)exl3i_nt_prep_kernel<EXL3I_DEV_CB_MAD, r4dchain>
+                         : (const void*)exl3i_nt_prep_kernel<EXL3I_DEV_CB_MAD, R4dUnchained>;
+  return hipLaunchKernel(fn, dim3(blocks), dim3(256), args, 0,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -660,7 +674,7 @@ extern "C" int exl3i_t2_gemm_go(const Exl3iGemm* q, unsigned grid, void* stream)
 }
 #else
 extern "C" unsigned* exl3i_kctr_for_shared(void* stream, const void* key);
-extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, void* stream);
+extern "C" int exl3i_nt_prep_go(const Exl3r4dGemm* p, unsigned blocks, int chain, void* stream);
 extern "C" int exl3i_t2_gemm_go(const Exl3iGemm* q, unsigned grid, void* stream);
 #endif
 static inline unsigned* exl3i_kctr_for(void* stream, const void* key) {
@@ -671,30 +685,36 @@ static inline unsigned* exl3i_kctr_for(void* stream, const void* key) {
 #define EXL3I_NT_ALL_NPW 0
 #endif
 
-template <class R>
-static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false) {
+template <class R, class CH>
+static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 && !ks && !dot ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG> : nullptr;
+    return npw == 2 && !ks && !dot ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>
+                                   : nullptr;
   if (mt != 1) return nullptr;
   if (dot) {   // the shipped arm's NPW only
     if (npw != 2) return nullptr;
-    return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, true>
-              : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, false, true>;
+    return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, true, CH>
+              : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, false, true, CH>;
   }
   if (ks) {
-    if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true>;
+    if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, false, CH>;
 #if EXL3I_NT_ALL_NPW
-    if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true>;
-    if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, true>;
+    if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, true, false, CH>;
+    if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, true, false, CH>;
 #endif
     return nullptr;
   }
-  if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1>;
+  if (npw == 2) return (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, false, false, CH>;
 #if EXL3I_NT_ALL_NPW
-  if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1>;
-  if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1>;
+  if (npw == 1) return (const void*)exl3i_gemm_nt_kernel<R, 1, 1, false, 1, false, false, CH>;
+  if (npw == 4) return (const void*)exl3i_gemm_nt_kernel<R, 4, 1, false, 1, false, false, CH>;
 #endif
   return nullptr;
+}
+
+template <class R>
+static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, bool chain = false) {
+  return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot) : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot);
 }
 
 // The dense linear over one weight at rate policy R (any M, MT tiles past 16 rows, T2 from
@@ -727,7 +747,8 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (ks && !(q.kctr = exl3i_kctr_for(stream, a->y))) ks = false;   // no counter block: the unsplit form
   // DOT: one row (the test pin EXL3I_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !exl3i_pins[EXL3I_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
-  const void* fn = nt_fn<R>(npw, mt, ks, dot);
+  const bool use_chain = qa->chain != 0 && a->T <= EXL3I_CHAIN_MAX_M;
+  const void* fn = nt_fn<R>(npw, mt, ks, dot, use_chain);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3i_nt_scratch sizes both).
@@ -740,7 +761,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
     const long long tasks = (long long)a->T * (K / 128) * mats;
     unsigned nb = (unsigned)((tasks + 7) / 8);
     if (nb >= 253u && nb <= 255u) nb = 256u;
-    if (exl3i_nt_prep_go(&p, nb, stream) != RAD_OK)
+    if (exl3i_nt_prep_go(&p, nb, 0, stream) != RAD_OK)
       return RAD_E_DEVICE;
     const void* df = wdec_fn<R>();
     int nc = (int)(T2_CHUNK_BYTES / ((long long)K * 2)) / T2_BN * T2_BN;
@@ -770,7 +791,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
     const long long tasks = (long long)a->T * (K / 128) * mats;
     unsigned nb = (unsigned)((tasks + 7) / 8);
     if (nb >= 253u && nb <= 255u) nb = 256u;
-    if (exl3i_nt_prep_go(&p, nb, stream) != RAD_OK)
+    if (exl3i_nt_prep_go(&p, nb, use_chain ? 1 : 0, stream) != RAD_OK)
       return RAD_E_DEVICE;
   }
   dim3 grid((unsigned)(a->y_cols / 128), (unsigned)((a->T + rows_wg - 1) / rows_wg), ks ? (unsigned)qa->ksn : 1u);

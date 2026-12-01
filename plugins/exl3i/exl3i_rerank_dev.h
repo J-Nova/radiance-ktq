@@ -21,7 +21,7 @@ typedef struct Exl3iRerankCall {
     float*          pairs;     /* [M][R][2] or null */
     int64_t         x_pitch, in_pitch, idx_pitch, val_pitch;
     int64_t         M, R, N, K, voff;
-    int32_t         m, cb, r16, x_f16;
+    int32_t         m, cb, r16, x_f16, chain;
 } Exl3iRerankCall;
 
 /* The two launches (scores a workgroup a (row, candidate), then the per-row sort). RAD_OK or a negative RAD_E_*. */

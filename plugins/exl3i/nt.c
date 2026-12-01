@@ -175,6 +175,7 @@ static int fill(const RadArgs* a, Exl3iGemm* q, int* cb) {
     q->m = g.m;
     q->cb = g.cb;
     q->r16 = tr->dtype == EXL3I_DT_TILES_R16;
+    q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     *cb = g.cb;
     return RAD_OK;
 }
@@ -557,6 +558,7 @@ int exl3i_aq_launch(const RadArgs* a, RadStream s) {
     q.x_bf16 = x->dtype == RAD_BF16;
     q.pre = pre;
     q.form = form;
+    q.chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return exl3i_aq_actq(&q, s);
 }
 
