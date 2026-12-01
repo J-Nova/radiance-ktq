@@ -34,10 +34,10 @@ Published EXL3-V3 `.rad` quantizations ready for this plugin pack:
 
 ### Option B: Prebuilt release tarball (`gfx1201`)
 
-Download `radiance-exl3-oot-exl3-2.4.1-r1-linux-x86_64-gfx1201.tar.gz` from the Codeberg Release page and unpack it into your `RADIANCE_HOME`:
+Download `radiance-exl3-oot-exl3-2.4.1-r2-linux-x86_64-gfx1201.tar.gz` from the Codeberg Release page and unpack it into your `RADIANCE_HOME`:
 
 ```bash
-tar -xzf radiance-exl3-oot-exl3-2.4.1-r1-linux-x86_64-gfx1201.tar.gz \
+tar -xzf radiance-exl3-oot-exl3-2.4.1-r2-linux-x86_64-gfx1201.tar.gz \
   --strip-components=1 -C "$RADIANCE_HOME"
 ```
 
@@ -60,13 +60,13 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 | Plugin | Role | Models |
 |---|---|---|
-| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense, MoE (`moe_exl3_gate_up` / `up` / `down`), AQ v6, rerank, and embeddings | All EXL3 models |
+| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense, MoE (`moe_exl3_gate_up` / `up` / `down`), ABI 46 kernel chaining, AQ v6, rerank, and embeddings | All EXL3 models |
 | `kernels/libr4d_hy4flash.so` | Minimal RDNA 4 (`gfx12`) Hy4-flash kernel plugin (MLA sink, sparse QSA/DSA, Engram, iHC, DFly2) | Hy4-flash |
 | `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
 | `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2 | Qwen3.5 to 3.8 dense |
 | `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, and vision tower | Qwen3.5 MoE, Ornith 35B-A3B |
 | `architectures/gemma4_exl3.so` | Gemma 4 dense, E2B/E4B, and 26B-A4B MoE EXL3 with vision and audio towers | Gemma 4, Bolt E4B |
-| `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with TP2 fusion, MTP, and Air VL vision tower | Ling 3.0 Flash, LingSante 3.1 Air VL |
+| `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with fused KDA qkv/f/g, EXL3 shared experts, TP2 fusion, MTP, and Air VL vision tower | Ling 3.0 Flash, LingSante 3.1 Air VL |
 | `architectures/nemotronh_exl3.so` | Nemotron-H hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) EXL3 | Nemotron 3.5 Bolt 74B-A9B |
 | `architectures/hyv4flash.so` | Tencent Hy4-flash EXL3-V3 MoE, sparse MLA, Engram, DFly2, and vision tower (see note below) | Hy4-flash |
 
