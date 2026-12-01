@@ -40,7 +40,8 @@ for rel in \
   architectures/qwen35_exl3.so \
   architectures/qwen35moe_exl3.so \
   architectures/gemma4_exl3.so \
-  architectures/bailing_exl3.so; do
+  architectures/bailing_exl3.so \
+  architectures/hyv4flash.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
     exit 1
@@ -48,6 +49,10 @@ for rel in \
 done
 if [ -f "$FULL_B/radiance_home/kernels/exl3i.so" ] && [ ! -f "$HOME_OUT/kernels/exl3i.so" ]; then
   echo "ERROR: exl3i.so was built but missing from $HOME_OUT/kernels/exl3i.so" >&2
+  exit 1
+fi
+if [ -f "$FULL_B/radiance_home/kernels/libr4d_hy4flash.so" ] && [ ! -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+  echo "ERROR: libr4d_hy4flash.so was built but missing from $HOME_OUT/kernels/libr4d_hy4flash.so" >&2
   exit 1
 fi
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
@@ -68,7 +73,10 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
   fi
   head -n 30 "$WORK/exl3_schemas.txt"
   SCHEMA_LIBS=("$HOME_OUT/kernels/exl3i.so")
-  for stock_so in libref.so libr4d.so libexl3.so; do
+  if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_hy4flash.so")
+  fi
+  for stock_so in libref.so libr4d.so libexl3.so libavx.so; do
     if [ -f "$PREFIX/share/radiance/kernels/$stock_so" ]; then
       SCHEMA_LIBS+=("$PREFIX/share/radiance/kernels/$stock_so")
     fi
@@ -80,7 +88,7 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
-for p in KERNELS QUANT QWEN35 GEMMA4 BAILING; do
+for p in KERNELS QUANT QWEN35 GEMMA4 BAILING HY4; do
   PB="$WORK/only-$p"
   rm -rf "$PB"
   cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -91,6 +99,7 @@ for p in KERNELS QUANT QWEN35 GEMMA4 BAILING; do
     -DEXL3_BUILD_QWEN35=OFF \
     -DEXL3_BUILD_GEMMA4=OFF \
     -DEXL3_BUILD_BAILING=OFF \
+    -DEXL3_BUILD_HY4=OFF \
     "-DEXL3_BUILD_${p}=ON" \
     "${EXTRA_ARGS[@]}"
   cmake --build "$PB" -j"$JOBS"
