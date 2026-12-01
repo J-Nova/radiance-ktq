@@ -33,7 +33,7 @@ static void fail(const std::string& what) { ++FAILS; std::fprintf(stderr, "FAIL:
 
 struct Plugin {
     void* h = nullptr;
-    const RadKernelInfo *gu = nullptr, *dn = nullptr, *dense = nullptr;
+    const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *dense = nullptr;
     const RadPluginInfo* info = nullptr;
 };
 static Plugin PI;
@@ -52,9 +52,10 @@ static void open_plugin(const char* path) {
         if (r->domain != RAD_DOMAIN_DEVICE) continue;
         if (!std::strcmp(r->op, EXL3I_OP_MOE_GU) && !PI.gu) PI.gu = r;
         if (!std::strcmp(r->op, EXL3I_OP_MOE_DN) && !PI.dn) PI.dn = r;
+        if (!std::strcmp(r->op, EXL3I_OP_MOE_UP) && !PI.up) PI.up = r;
         if (!std::strcmp(r->op, EXL3I_OP_NT) && !PI.dense) PI.dense = r;
     }
-    if (!PI.gu || !PI.dn || !PI.dense) { std::fprintf(stderr, "%s: the routed-expert rows are missing\n", path); std::exit(2); }
+    if (!PI.gu || !PI.dn || !PI.up || !PI.dense) { std::fprintf(stderr, "%s: the routed-expert rows are missing\n", path); std::exit(2); }
 }
 
 // device memory owned by a case
@@ -76,9 +77,11 @@ struct DevOp {
 static int build_dev(const Case& c, int op, bool stacked, bool one_class, const RadTensor& x, const RadTensor& y, Arena& ar,
                      DevOp* d, const HostOp& ho) {
     const bool gate_up = op == EXL3I_MOE_GATE_UP;
-    const RadKernelInfo* row = gate_up ? PI.gu : PI.dn;
+    const bool is_up = op == EXL3I_MOE_UP;
+    const bool first_proj = gate_up || is_up;
+    const RadKernelInfo* row = gate_up ? PI.gu : is_up ? PI.up : PI.dn;
     const Exl3iMoePos* at = exl3i_moe_positions(op);
-    const int64_t N = gate_up ? 2 * c.W : c.D, K = gate_up ? c.D : c.W, ne = c.rt.n_expert;
+    const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
     d->p = ho.p;
     d->t.assign((size_t)at->n_opd, RadTensor{});
     d->t[(size_t)at->x] = x;
@@ -86,7 +89,7 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, 1, 2 * c.W, c.D, &enc_gu) != RAD_OK ||
+    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * c.W : c.W, c.D, &enc_gu) != RAD_OK ||
         exl3i_encoding_make(c.m, EXL3I_CB_MAD, 0, c.D, c.W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
@@ -96,16 +99,16 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
             if (opd < 0 || (p == EXL3I_MP_DN_SUH && !c.h_rot)) continue;
             const int64_t ent = exl3i_moe_class_entries(ne, n_class, cl);
             const bool rec = p == EXL3I_MP_RECORD;
-            const RadEncoding* enc = (gate_up && p != EXL3I_MP_DN_SUH) ? &enc_gu : &enc_dn;
+            const RadEncoding* enc = (first_proj && p != EXL3I_MP_DN_SUH) ? &enc_gu : &enc_dn;
             const int plane = rec ? EXL3I_PLANE_RECORD : p == EXL3I_MP_SVH ? EXL3I_PLANE_SVH
                               : p == EXL3I_MP_SUH1 ? EXL3I_PLANE_SUH1 : EXL3I_PLANE_SUH;
             std::vector<std::vector<char>> stored((size_t)ent);
             RadLayout L{};
             for (int64_t j = 0; j < ent; ++j) {
                 const int64_t e = j * n_class + cl;
-                const void* src = rec ? (const void*)(gate_up ? c.gu : c.dn)[(size_t)e].rec.data()
-                                      : (const void*)scale_of(c, gate_up, p, e)->data();
-                const int64_t numel = rec ? 0 : (int64_t)scale_of(c, gate_up, p, e)->size();
+                const void* src = rec ? (const void*)(first_proj ? c.gu : c.dn)[(size_t)e].rec.data()
+                                      : (const void*)scale_of(c, first_proj, p, e)->data();
+                const int64_t numel = rec ? 0 : (int64_t)scale_of(c, first_proj, p, e)->size();
                 RadTensor pl = rec ? mat_t((void*)src, RAD_U32, N / 16, exl3i_row_words(K, c.m))
                                    : p == EXL3I_MP_SVH ? mat_t((void*)src, RAD_F16, numel, 1) : mat_t((void*)src, RAD_F16, 1, numel);
                 int sel = plane;
@@ -169,12 +172,14 @@ static DevRun run_dev(const Case& c, bool stacked, bool one_class, const std::ve
     HostOp hg, hd;
     const RadTensor tx = mat_t(dx, c.a_bf16 ? RAD_BF16 : RAD_F16, c.rt.n_tok, c.D), th = mat_t(dh, RAD_F16, T, c.W);
     const RadTensor ty = mat_t(dy, RAD_BF16, T, c.D);
-    build_op(c, EXL3I_MOE_GATE_UP, false, one_class, tx, th, &hg);   // for the params only
+    const int first_op = c.ungated ? EXL3I_MOE_UP : EXL3I_MOE_GATE_UP;
+    const RadKernelInfo* first_row = c.ungated ? PI.up : PI.gu;
+    build_op(c, first_op, false, one_class, tx, th, &hg);   // for the params only
     build_op(c, EXL3I_MOE_DOWN, false, one_class, th, ty, &hd);
     DevOp g, d;
-    if ((r.rc = build_dev(c, EXL3I_MOE_GATE_UP, stacked, one_class, tx, th, ar, &g, hg)) != RAD_OK) return r;
+    if ((r.rc = build_dev(c, first_op, stacked, one_class, tx, th, ar, &g, hg)) != RAD_OK) return r;
     if ((r.rc = build_dev(c, EXL3I_MOE_DOWN, stacked, one_class, th, ty, ar, &d, hd)) != RAD_OK) return r;
-    if ((r.rc = launch(PI.gu, g)) != RAD_OK) return r;
+    if ((r.rc = launch(first_row, g)) != RAD_OK) return r;
     HIPCHECK(hipDeviceSynchronize());
     HIPCHECK(hipMemcpy(r.h.data(), dh, r.h.size() * 2, hipMemcpyDeviceToHost));
     if (h_in) HIPCHECK(hipMemcpy(dh, h_in->data(), h_in->size() * 2, hipMemcpyHostToDevice));
@@ -264,6 +269,14 @@ static void test_values() {
         c.glu = "gelu_tanh";
         std::snprintf(nm, sizeof nm, "A m%d tok17 gelu_tanh", m); test_case(nm, c);
     }
+    for (int m : {32, 40, 64, 122}) {   // ungated relu2 experts (moe_exl3_up): decode/prefill, W=128/384, f16/bf16 a
+        std::snprintf(nm, sizeof nm, "A up m%d tok1 bf16", m);
+        test_case(nm, make_case(m, 128, 256, 4, 2, 1, 0, 1, 0, 0, 0, true, true));
+        std::snprintf(nm, sizeof nm, "A up m%d tok3 f16 W384", m);
+        test_case(nm, make_case(m, 384, 256, 9, 2, 3, 0, 2, 1, 32, 1, false, true));
+        std::snprintf(nm, sizeof nm, "A up m%d tok17 bf16 W384", m);
+        test_case(nm, make_case(m, 384, 256, 9, 4, 17, 0, 1, 3, 16, 2, true, true));
+    }
     std::printf("A values: %ld cases, %ld sorted rows; max |err| / max |ref|: gate_up h %.3g, down y (reference h) %.3g, "
                 "device pair y %.3g (bounds: h 1/256 = 0.0039, y 1/128 = 0.0078, one bf16 ulp)\n", NCASE, NROWS, WORST[0], WORST[1], WORST[2]);
 }
@@ -272,32 +285,37 @@ static void test_invariants() {
     long n = 0;
     for (int m : {64, 40, 8, 112}) {
         for (int ntok : {3, 40}) {
-            Case c = make_case(m, 256, 256, 9, 4, ntok, 0, 1, 2, 24, 2);
-            char s[160];
-            const DevRun base = run_dev(c, false, false);
-            if (base.rc != RAD_OK) { fail("B: launch"); continue; }
-            const DevRun again = run_dev(c, false, false);
-            const DevRun st = run_dev(c, true, false), oc = run_dev(c, false, true);
-            c.h_rot = 1;
-            const DevRun hr = run_dev(c, false, false);
-            c.h_rot = 0;
-            setenv("EXL3I_MOE_FORM", ntok <= 16 ? "prefill" : "decode", 1);
-            const DevRun of = run_dev(c, false, false);
-            unsetenv("EXL3I_MOE_FORM");
-            struct { const char* what; bool ok; } chk[] = {
-                { "a repeated launch", again.h == base.h && again.y == base.y },
-                { "stacked tables == pointer tables", st.rc == RAD_OK && st.h == base.h && st.y == base.y },
-                { "one class == two classes", oc.rc == RAD_OK && oc.h == base.h && oc.y == base.y },
-                { "the h_rot 1 pair's y == the h_rot 0 pair's", hr.rc == RAD_OK && hr.y == base.y && hr.h != base.h },
-                { "the other form (decode / prefill) on the same rows", of.rc == RAD_OK && of.h == base.h && of.y == base.y },
-            };
-            for (auto& k : chk) {
-                ++n;
-                if (!k.ok) { std::snprintf(s, sizeof s, "B m%d tok%d: %s", m, ntok, k.what); fail(s); }
+            for (bool ungated : {false, true}) {
+                Case c = make_case(m, ungated ? 384 : 256, 256, 9, 4, ntok, 0, 1, 2, 24, 2, true, ungated);
+                char s[160];
+                const DevRun base = run_dev(c, false, false);
+                if (base.rc != RAD_OK) { fail("B: launch"); continue; }
+                const DevRun again = run_dev(c, false, false);
+                const DevRun st = run_dev(c, true, false), oc = run_dev(c, false, true);
+                c.h_rot = 1;
+                const DevRun hr = run_dev(c, false, false);
+                c.h_rot = 0;
+                setenv("EXL3I_MOE_FORM", ntok <= 16 ? "prefill" : "decode", 1);
+                const DevRun of = run_dev(c, false, false);
+                unsetenv("EXL3I_MOE_FORM");
+                struct { const char* what; bool ok; } chk[] = {
+                    { "a repeated launch", again.h == base.h && again.y == base.y },
+                    { "stacked tables == pointer tables", st.rc == RAD_OK && st.h == base.h && st.y == base.y },
+                    { "one class == two classes", oc.rc == RAD_OK && oc.h == base.h && oc.y == base.y },
+                    { "the h_rot 1 pair's y == the h_rot 0 pair's", hr.rc == RAD_OK && hr.y == base.y && hr.h != base.h },
+                    { "the other form (decode / prefill) on the same rows", of.rc == RAD_OK && of.h == base.h && of.y == base.y },
+                };
+                for (auto& k : chk) {
+                    ++n;
+                    if (!k.ok) {
+                        std::snprintf(s, sizeof s, "B %s m%d tok%d: %s", ungated ? "up" : "gu", m, ntok, k.what);
+                        fail(s);
+                    }
+                }
             }
         }
     }
-    std::printf("B invariants (bit-exact): %ld checks over 4 rates x {3, 40} tokens\n", n);
+    std::printf("B invariants (bit-exact): %ld checks over 4 rates x {3, 40} tokens x {gu, up}\n", n);
 }
 
 static void test_refusals() {
@@ -341,6 +359,27 @@ static void test_refusals() {
             ++n;
             const int rc = launch(PI.dn, q);
             if (rc != RAD_E_INVAL) { char s[160]; std::snprintf(s, sizeof s, "C: down glu: rc %d, want %d", rc, RAD_E_INVAL); fail(s); }
+        }
+    }
+    {
+        Case cu = make_case(64, 384, 256, 4, 2, 3, 1, 1, 0, 0, 0, true, true);
+        void* dux = ar.get(cu.a.size() * 2);
+        void* duh = ar.get((size_t)(cu.rt.T * cu.W) * 2);
+        HostOp hu;
+        const RadTensor tux = mat_t(dux, RAD_BF16, cu.rt.n_tok, cu.D), tuh = mat_t(duh, RAD_F16, cu.rt.T, cu.W);
+        build_op(cu, EXL3I_MOE_UP, false, false, tux, tuh, &hu);
+        DevOp u;
+        if (build_dev(cu, EXL3I_MOE_UP, false, false, tux, tuh, ar, &u, hu) != RAD_OK || launch(PI.up, u) != RAD_OK) {
+            fail("C: up base build/launch");
+        } else {
+            auto expect_up = [&](const char* what, DevOp q, int want) {
+                ++n;
+                const int rc = launch(PI.up, q);
+                if (rc != want) { char s[160]; std::snprintf(s, sizeof s, "C up %s: rc %d, want %d", what, rc, want); fail(s); }
+            };
+            { DevOp q = u; q.p.back() = RAD_STR("act", "silu"); expect_up("act silu", q, RAD_E_DTYPE); }
+            { DevOp q = u; q.t[EXL3I_UP_DN_SUH].data = nullptr; expect_up("h_rot without dn_suh", q, RAD_E_INVAL); }
+            { DevOp q = u; q.t[EXL3I_UP_H].shape[1] = 256; expect_up("h width", q, RAD_E_SHAPE); }
         }
     }
     HIPCHECK(hipDeviceSynchronize());

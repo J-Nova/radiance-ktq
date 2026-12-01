@@ -367,7 +367,7 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // yr16 (exl3i, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (exl3i_encoding.h); svh stays
 // indexed by s. 0: n0.
-template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false>
+template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false>
 static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
@@ -512,6 +512,20 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         } else {
           load_h8(w.svh + n0, sv);
         }
+        if constexpr (RELU2) {
+          v8h out_hv;
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            const float v0 = (r[e] * RS) * sv[e];
+            const float rv = v0 > 0.f ? v0 : 0.f;
+            out_hv[e] = live ? (_Float16)(rv * rv) : (_Float16)0.f;
+          }
+          const v4u out_u = __builtin_bit_cast(v4u, out_hv);
+          if (p.h_rot)
+            *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
+          else
+            st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
+        } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
         if (p.y_dt == 2) {  // the dense GEMM's f16 y
           v8h oh_hv;
@@ -537,10 +551,11 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
                           : 0u;
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
         }
+        }
       }
     }
   }
-  if (MATS == 2 && p.h_rot) {  // (MATS is a template constant: down compiles none of this)
+  if ((MATS == 2 || RELU2) && p.h_rot) {  // (template constant: down compiles none of this)
     // v3 EPI 1 (h_rot): the block's h rows, staged above, rotated with DOWN's suh -- exactly down's step 1
     // (prep_rotate for down: x = h f16, suh = down's, rotate128's rounding), so the pair is bit-identical to the
     // h_rot = 0 pair. One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.

@@ -133,6 +133,16 @@ static const RadConstraint c_moe_dn[] = {
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN (int)(sizeof c_moe_dn / sizeof c_moe_dn[0])
+static const RadConstraint c_moe_up[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
+    RAD_CIN("act", "relu2"),
+    RAD_CDIV("K", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_UP (int)(sizeof c_moe_up / sizeof c_moe_up[0])
 
 /* rows 0 .. 3 are the dense, quant and rerank rows above; 4 .. 7 the embedding gathers (embed_tq and embed_exl3i, device
  * then host) */
@@ -270,6 +280,19 @@ static const RadKernelInfo k_rows[] = {
         .unrelayout = exl3i_moe_dn_unrelayout,
     },
     {
+        .name = "exl3i_moe_up", .op = EXL3I_OP_MOE_UP, .family = "moe",
+        .computes = "routed experts' ungated up over exl3i records: the units pass, then a workgroup a (unit, 128 output "
+                    "columns): token rows gathered x suh rotated, trellis decoded in registers, f16 WMMA, output "
+                    "rotation x svh, h = f16(relu(x)^2) (act = relu2), with h_rot rotated by down's suh",
+        .shape = "any M; K % 128, N % 128; experts whole, one geometry, two parity tables or one; rates 0.125 .. 8",
+        .dtypes = "exl3i (the rate in the dtype slot, codebook= mad); a f16 or bf16; h f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_up, .n_constraints = N_MOE_UP,
+        .launch = exl3i_moe_up_launch, .scratch = exl3i_moe_up_scratch,
+        .layout = exl3i_moe_up_layout, .relayout = exl3i_moe_up_relayout, .opd_shape = exl3i_moe_up_shape,
+        .unrelayout = exl3i_moe_up_unrelayout,
+    },
+    {
         .name = "ref_moe_exl3i_gate_up", .op = EXL3I_OP_MOE_GU, .family = "moe",
         .computes = "the host reference (moe_ref.c): include/exl3i_moe_abi.h step for step, the oracle's decode",
         .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
@@ -284,6 +307,14 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_HOST, .priority = 0,
         .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
         .launch = exl3i_moe_ref_down, .opd_shape = exl3i_moe_dn_shape,
+    },
+    {
+        .name = "ref_moe_exl3i_up", .op = EXL3I_OP_MOE_UP, .family = "moe",
+        .computes = "the host reference (moe_ref.c): include/exl3i_moe_abi.h step for step, the oracle's decode",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_up, .n_constraints = N_MOE_UP,
+        .launch = exl3i_moe_ref_up, .opd_shape = exl3i_moe_up_shape,
     },
 };
 
@@ -325,16 +356,17 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
- * exl3i_actq, and the two device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival counters
+ * exl3i_actq, and the three device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival counters
  * are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels keep no
  * __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
-    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* the embed rows' end: exl3i_moe_gate_up, then _down */
-    return i >= 0 && (i < EXL3I_N_DENSE_ROWS || i == moe0 || i == moe0 + 1);
+    const int moe0 = EXL3I_N_DENSE_ROWS + 4;   /* the embed rows' end: exl3i_moe_gate_up, _down, _up */
+    return i >= 0 && (i < EXL3I_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 2));
 }
 
-/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (10 and 11) are their
+/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (11, 12 and 13) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {
-    return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3 || i == EXL3I_N_DENSE_ROWS + 6 || i == EXL3I_N_DENSE_ROWS + 7;
+    return i == EXL3I_N_DENSE_ROWS + 1 || i == EXL3I_N_DENSE_ROWS + 3 ||
+           (i >= EXL3I_N_DENSE_ROWS + 7 && i <= EXL3I_N_DENSE_ROWS + 9);
 }

@@ -43,10 +43,11 @@ static int64_t op_scratch(const RadArgs* a, int op) {
 }
 int64_t exl3i_moe_gu_scratch(const RadArgs* a) { return op_scratch(a, EXL3I_MOE_GATE_UP); }
 int64_t exl3i_moe_dn_scratch(const RadArgs* a) { return op_scratch(a, EXL3I_MOE_DOWN); }
+int64_t exl3i_moe_up_scratch(const RadArgs* a) { return op_scratch(a, EXL3I_MOE_UP); }
 
 /* One table: `need` entries of plane p of an [N, K] weight as the layout hooks store it. *s0: 0 for the pointer table,
  * else the stacked form's bytes an entry. */
-static int table(const RadTensor* t, int p, int64_t N, int64_t K, int m, int64_t need, int64_t* s0) {
+static int table(const RadTensor* t, int p, int64_t N, int64_t K, int64_t y_cols, int m, int64_t need, int64_t* s0) {
     int64_t numel = 1;
     const int rec = p == EXL3I_MP_RECORD;
     if (t->rank < 2 || t->shape[0] < need) return RAD_E_SHAPE;
@@ -56,7 +57,7 @@ static int table(const RadTensor* t, int p, int64_t N, int64_t K, int m, int64_t
         if (t->rank != 3 || t->shape[1] != N / 16 || t->shape[2] != exl3i_row_words(K, m)) return RAD_E_SHAPE;
     } else {
         if (t->dtype != RAD_F16) return RAD_E_DTYPE;
-        if (numel != (p == EXL3I_MP_SVH ? N : p == EXL3I_MP_DN_SUH ? N / 2 : K)) return RAD_E_SHAPE;
+        if (numel != (p == EXL3I_MP_SVH ? N : p == EXL3I_MP_DN_SUH ? y_cols : K)) return RAD_E_SHAPE;
     }
     if (t->stride[0] != 0 && t->stride[0] < numel) return RAD_E_STRIDE;
     *s0 = t->stride[0] * (rec ? 4 : 2);
@@ -76,6 +77,8 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     if (rc != RAD_OK) return rc;
     if (a->n_t < at->n_opd) return RAD_E_INVAL;
     const int gate_up = op == EXL3I_MOE_GATE_UP;
+    const int is_up = op == EXL3I_MOE_UP;
+    const int tok_in = gate_up || is_up;
     const RadTensor* x = rad_arg_in(a, at->x);
     const RadTensor* y = rad_arg_in(a, at->y);
     const RadTensor* ts = rad_arg_in(a, at->sorted);
@@ -92,11 +95,11 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         }
     if (n_odd != 0 && n_odd != n_want) return RAD_E_INVAL;
     const int n_class = n_odd ? 2 : 1;
-    if (gate_up && g.h_rot)
+    if (tok_in && g.h_rot)
         for (int c = 0; c < n_class; ++c)
             if (!tab[c][EXL3I_MP_DN_SUH]) return RAD_E_INVAL;
-    if (gate_up ? x->dtype != RAD_F16 && x->dtype != RAD_BF16 : x->dtype != RAD_F16) return RAD_E_DTYPE;
-    if (y->dtype != (gate_up ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16)) return RAD_E_DTYPE;
+    if (tok_in ? x->dtype != RAD_F16 && x->dtype != RAD_BF16 : x->dtype != RAD_F16) return RAD_E_DTYPE;
+    if (y->dtype != (tok_in ? (uint32_t)RAD_F16 : (uint32_t)RAD_BF16)) return RAD_E_DTYPE;
     if (ts->dtype != RAD_I32 || to->dtype != RAD_I32) return RAD_E_DTYPE;
     if (!rad_tensor_is_contiguous(ts) || !rad_tensor_is_contiguous(to)) return RAD_E_STRIDE;
     if (x->rank < 2 || y->rank < 2) return RAD_E_SHAPE;
@@ -106,7 +109,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     if (T < 1 || xrows < 1 || T > 0x7FFFFFFF / 2 || xrows > 0x7FFFFFFF) return RAD_E_SHAPE;
     if (rad_tensor_lastdim(y) != g.y_cols || rad_tensor_lastdim(x) < g.K) return RAD_E_SHAPE;
     if (rad_tensor_numel(ts) < T || rad_tensor_numel(to) < g.n_expert + 1) return RAD_E_SHAPE;
-    if (!gate_up && xrows < T) return RAD_E_SHAPE;
+    if (!tok_in && xrows < T) return RAD_E_SHAPE;
     if (!rad_ptr_aligned(x->data, 8) || (xp * 2) % 8) return RAD_E_ALIGN;
     if (!rad_ptr_aligned(y->data, 16) || (yp * 2) % 16) return RAD_E_ALIGN;
     if (!rad_ptr_aligned(ts->data, 4) || !rad_ptr_aligned(to->data, 4)) return RAD_E_ALIGN;
@@ -122,7 +125,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         for (int p = 0; p < EXL3I_MP_N; ++p) {
             const RadTensor* t = tab[cs][p];
             if (!t || (p == EXL3I_MP_DN_SUH && !g.h_rot) || need == 0) continue;   /* a class of no experts: never read */
-            rc = table(t, p, g.N, g.K, g.m, need, s0[p]);
+            rc = table(t, p, g.N, g.K, g.y_cols, g.m, need, s0[p]);
             if (rc != RAD_OK) return rc;
             *ptr[p] = t->data;
         }
@@ -135,6 +138,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     if (!rad_ptr_aligned(a->scratch, 256)) return RAD_E_ALIGN;
     q->units = (int32_t*)a->scratch;
     q->gate_up = gate_up;
+    q->up = is_up;
     q->rw = rw;
     q->max_units = (int32_t)exl3i_moe_max_units(T, g.n_expert, rw);
     q->rot = !(op == EXL3I_MOE_DOWN && g.h_rot);
@@ -159,11 +163,11 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     d->n_class = n_class;
     d->y_cols = (int32_t)g.y_cols;
     d->x_bf16 = x->dtype == RAD_BF16;
-    d->y_dt = 0;   /* down: bf16 (gate_up's epilogue writes f16 h whatever this says) */
+    d->y_dt = 0;   /* down: bf16 (gate_up's / up's epilogue writes f16 h whatever this says) */
     d->sk = 1;
     d->chunk = 16;
     d->nslot = q->max_units;
-    d->h_rot = gate_up ? g.h_rot : 0;   /* the epilogue's flag is gate_up's; down's is `rot` */
+    d->h_rot = tok_in ? g.h_rot : 0;   /* the epilogue's flag is gate_up's / up's; down's is `rot` */
     d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
     d->glu = gate_up ? g.glu : 0;
     q->q.m = g.m;
@@ -181,6 +185,7 @@ static int op_launch(const RadArgs* a, RadStream s, int op) {
 }
 int exl3i_moe_gu_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, EXL3I_MOE_GATE_UP); }
 int exl3i_moe_dn_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, EXL3I_MOE_DOWN); }
+int exl3i_moe_up_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, EXL3I_MOE_UP); }
 
 /* ------------------------------------------------------------------ the layout hooks (one table entry = one plane of
  * one expert's exl3i encoding) */
@@ -198,8 +203,8 @@ static int check(int op, int operand, const RadParam* p, int n_p, const RadEncod
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, exl3i_moe_role(pl)) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
-    if (pl == EXL3I_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, N / 2]; its rate is down's own */
-        if (ec != g.N / 2 || planes[0].dtype != RAD_F16 || planes[0].shape[0] * planes[0].shape[1] != g.N / 2)
+    if (pl == EXL3I_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, y_cols]; its rate is down's own */
+        if (ec != g.y_cols || planes[0].dtype != RAD_F16 || planes[0].shape[0] * planes[0].shape[1] != g.y_cols)
             return RAD_E_SHAPE;
     } else {
         if (em != g.m) return RAD_E_DTYPE;
@@ -294,6 +299,7 @@ static int op_unrelayout(int op, const RadParam* p, int n_p, int operand, const 
     }
 EXL3I_MOE_HOOKS(gu, EXL3I_MOE_GATE_UP)
 EXL3I_MOE_HOOKS(dn, EXL3I_MOE_DOWN)
+EXL3I_MOE_HOOKS(up, EXL3I_MOE_UP)
 #undef EXL3I_MOE_HOOKS
 
 /* ------------------------------------------------------------------ the shape hook: the operands as a tool
@@ -312,12 +318,13 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
     if (exl3i_moe_geom_parse(op, p, n_p, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
     if (operand < 0 || operand >= at->n_opd || !out) return RAD_E_SHAPE;
     const int64_t T = g.M * g.top_k;
+    const int tok_in = op == EXL3I_MOE_GATE_UP || op == EXL3I_MOE_UP;
     int cls = 0;
     const int pl = exl3i_moe_plane_of(op, operand, &cls);
     if (operand == at->x) {
-        desc(out, RAD_F16, 2, (int64_t[]){ op == EXL3I_MOE_GATE_UP ? g.M : T, g.K }, RAD_FILL_NORMAL);
+        desc(out, RAD_F16, 2, (int64_t[]){ tok_in ? g.M : T, g.K }, RAD_FILL_NORMAL);
     } else if (operand == at->y) {
-        desc(out, op == EXL3I_MOE_GATE_UP ? RAD_F16 : RAD_BF16, 2, (int64_t[]){ T, g.y_cols }, RAD_FILL_NORMAL);
+        desc(out, tok_in ? RAD_F16 : RAD_BF16, 2, (int64_t[]){ T, g.y_cols }, RAD_FILL_NORMAL);
     } else if (operand == at->sorted) {
         desc(out, RAD_I32, 1, (int64_t[]){ T }, RAD_FILL_INDEX);
         out->idx_max = T;
@@ -331,7 +338,7 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
             out->idx_max = (int64_t)1 << 32;
         } else {
             desc(out, RAD_F16, 2,
-                 (int64_t[]){ ent, pl == EXL3I_MP_SVH ? g.N : pl == EXL3I_MP_DN_SUH ? g.N / 2 : g.K }, RAD_FILL_NORMAL);
+                 (int64_t[]){ ent, pl == EXL3I_MP_SVH ? g.N : pl == EXL3I_MP_DN_SUH ? g.y_cols : g.K }, RAD_FILL_NORMAL);
             if (pl == EXL3I_MP_DN_SUH && !g.h_rot) out->flags = RAD_OPD_F_ABSENT;
         }
     } else {
@@ -344,4 +351,7 @@ int exl3i_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 }
 int exl3i_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return op_shape(EXL3I_MOE_DOWN, p, n_p, operand, out);
+}
+int exl3i_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return op_shape(EXL3I_MOE_UP, p, n_p, operand, out);
 }

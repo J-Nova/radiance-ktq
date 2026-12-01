@@ -37,7 +37,8 @@ static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
 typedef struct Exl3iMoe {
     Exl3iGemm q;         /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
     int32_t*  units;     /* the unit table (scratch) */
-    int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 down */
+    int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
+    int32_t   up;        /* 1 moe_exl3_up (one matrix, relu2, f16 h out), 0 otherwise */
     int32_t   rw;        /* rows a unit: 16 (decode form) or 16 EXL3I_MOE_MT (prefill form) */
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */

@@ -393,7 +393,7 @@ static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc
     Exl3iGeom g;
     if (exl3i_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
     if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
-    if (g.N > er || g.K > ec || er % g.N || ec % g.K) return RAD_E_SHAPE;
+    if (g.N > er || g.K > ec || er % 128 || ec % 128) return RAD_E_SHAPE;
     if (operand == EXL3I_OPD_SUH1 && !stacked) return RAD_E_SHAPE;
     if (n_planes != 1 || !sel || !planes || sel[0] < 0 || sel[0] >= (int)enc->n_planes) return RAD_E_SHAPE;
     if (strcmp(enc->plane[sel[0]].role, role[operand]) != 0) return RAD_E_SHAPE;

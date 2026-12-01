@@ -106,17 +106,16 @@ if(EXL3_BUILD_TESTS)
   add_test(NAME exl3i_moe_host_test COMMAND exl3i_moe_host_test)
   set_tests_properties(exl3i_moe_host_test PROPERTIES LABELS "host")
 
+  add_executable(exl3i_moe_schema_test tests/exl3i_moe_schema_test.cpp)
+  target_include_directories(exl3i_moe_schema_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   # Optional schema parity check against stock exl3_abi.h when installed in the SDK prefix.
   if(EXISTS "${RADIANCE_HOME}/ref-headers/exl3_abi.h")
-    add_executable(exl3i_moe_schema_test tests/exl3i_moe_schema_test.cpp)
-    target_include_directories(exl3i_moe_schema_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}
-      ${RADIANCE_HOME}/ref-headers
-    )
-    target_link_libraries(exl3i_moe_schema_test PRIVATE exl3_import_headers)
-    add_test(NAME exl3i_moe_schema_test COMMAND exl3i_moe_schema_test)
-    set_tests_properties(exl3i_moe_schema_test PROPERTIES LABELS "host;unit;fast")
+    target_include_directories(exl3i_moe_schema_test PRIVATE ${RADIANCE_HOME}/ref-headers)
+    target_compile_definitions(exl3i_moe_schema_test PRIVATE EXL3I_HAVE_STOCK_EXL3_ABI=1)
   endif()
+  target_link_libraries(exl3i_moe_schema_test PRIVATE exl3_import_headers)
+  add_test(NAME exl3i_moe_schema_test COMMAND exl3i_moe_schema_test)
+  set_tests_properties(exl3i_moe_schema_test PROPERTIES LABELS "host;unit;fast")
 endif()
 
 if(EXL3_OOT_HIP)

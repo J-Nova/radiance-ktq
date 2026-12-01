@@ -406,6 +406,101 @@ static void test_glu() {
     std::printf("G glu: silu == absent bit-for-bit, gelu_tanh != silu, gelu_tanh h_rot pair == h_rot 0\n");
 }
 
+static void test_values_up(int m, int64_t W, int64_t D, int64_t ne, int64_t k, int64_t ntok, double* worst,
+                           bool a_bf16 = true) {
+    Case c = make_case(m, W, D, ne, k, ntok, 0, 1, 2, 16, 2, a_bf16, true);
+    std::vector<uint16_t> h, y;
+    if (ref_pair(c, false, false, &h, &y) != RAD_OK) { fail("H: up reference refused a valid case"); return; }
+    double eh = 0, mh = 0, ey = 0, my = 0;
+    for (int64_t e = 0; e < ne; ++e) {
+        if (c.rt.off[e + 1] == c.rt.off[e]) continue;
+        const std::vector<float> U = full_weight(c.gu[e], m, W, D, false), Dn = full_weight(c.dn[e], m, D, W, false);
+        for (int64_t i = c.rt.off[e]; i < c.rt.off[e + 1]; ++i) {
+            if (c.rt.sorted[i] < 0) continue;
+            const uint16_t* a = &c.a[(size_t)(c.rt.sorted[i] / k * D)];
+            for (int64_t n = 0; n < W; ++n) {
+                double u = 0;
+                for (int64_t kk = 0; kk < D; ++kk) {
+                    const double x = a_bf16 ? bf2f(a[kk]) : h2f(a[kk]);
+                    u += (double)U[(size_t)(n * D + kk)] * x;
+                }
+                const double r = u > 0.0 ? u : 0.0, want = r * r, got = h2f(h[(size_t)(i * W + n)]);
+                eh = std::max(eh, std::fabs(want - got)); mh = std::max(mh, std::fabs(got));
+            }
+            for (int64_t n = 0; n < D; ++n) {
+                double s = 0;
+                for (int64_t kk = 0; kk < W; ++kk) s += (double)Dn[(size_t)(n * W + kk)] * h2f(h[(size_t)(i * W + kk)]);
+                const double got = bf2f(y[(size_t)(i * D + n)]);
+                ey = std::max(ey, std::fabs(s - got)); my = std::max(my, std::fabs(got));
+            }
+        }
+    }
+    char s[160];
+    if (!(eh <= mh / 64) || !(ey <= my / 64) || mh == 0 || my == 0) {
+        std::snprintf(s, sizeof s, "H up m %d: h err %.3g of max %.3g, y err %.3g of max %.3g", m, eh, mh, ey, my);
+        fail(s);
+    }
+    worst[0] = std::max(worst[0], eh / mh);
+    worst[1] = std::max(worst[1], ey / my);
+}
+
+static void test_invariants_up(int m) {
+    const int64_t W = 384, D = 256, ne = 9, k = 3, ntok = 5;   /* W not % 256, odd expert count */
+    Case c = make_case(m, W, D, ne, k, ntok, 0, 2, 3, 40, 2, true, true);
+    std::vector<uint16_t> h0, y0, h1, y1;
+    if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail("H inv: refused"); return; }
+    if (ref_pair(c, true, false, &h1, &y1) != RAD_OK || h1 != h0 || y1 != y0) fail("H inv: stacked != pointer");
+    if (ref_pair(c, false, true, &h1, &y1) != RAD_OK || h1 != h0 || y1 != y0) fail("H inv: one class != two");
+    c.h_rot = 1;
+    if (ref_pair(c, false, false, &h1, &y1) != RAD_OK) { fail("H inv: h_rot refused"); return; }
+    if (y1 != y0) fail("H inv: h_rot = 1 pair y != h_rot = 0 pair y");
+    if (h1 == h0) fail("H inv: h_rot did not move up output");
+    const int64_t T = c.rt.T;
+    long zbad = 0, wbad = 0;
+    for (int64_t i = 0; i < T; ++i) {
+        const bool zero = i < c.rt.off[0] || i >= c.rt.off[ne] || c.rt.sorted[i] < 0;
+        for (int64_t n = 0; n < W; ++n) (zero ? zbad : wbad) += zero ? h0[(size_t)(i * W + n)] != 0 : h0[(size_t)(i * W + n)] == 0x7E00;
+        for (int64_t n = 0; n < D; ++n) (zero ? zbad : wbad) += zero ? y0[(size_t)(i * D + n)] != 0 : y0[(size_t)(i * D + n)] == 0x7FC0;
+    }
+    if (zbad || wbad) fail("H inv: zero rule violated");
+}
+
+static void test_refusals_up() {
+    Case c = make_case(64, 384, 256, 4, 2, 3, 1, 1, 0, 0, 0, true, true);
+    std::vector<uint16_t> h((size_t)(c.rt.T * c.W)), y((size_t)(c.rt.T * c.D));
+    const RadTensor xa = mat_t((void*)c.a.data(), RAD_BF16, c.rt.n_tok, c.D), th = mat_t(h.data(), RAD_F16, c.rt.T, c.W);
+    auto run = [&](HostOp& o, int op) { RadArgs a = args_of(o); return exl3i_moe_ref_launch(&a, op); };
+    HostOp o;
+    build_op(c, EXL3I_MOE_UP, false, false, xa, th, &o);
+    if (run(o, EXL3I_MOE_UP) != RAD_OK) fail("I: the up base case (W = 384)");
+    { HostOp q = o; q.p.pop_back(); if (run(q, EXL3I_MOE_UP) != RAD_E_SCHEMA) fail("I: act absent -> SCHEMA"); }
+    { HostOp q = o; q.p.back() = RAD_INT("act", 1); if (run(q, EXL3I_MOE_UP) != RAD_E_SCHEMA) fail("I: act int -> SCHEMA"); }
+    { HostOp q = o; q.p.back() = RAD_STR("act", "silu"); if (run(q, EXL3I_MOE_UP) != RAD_E_DTYPE) fail("I: act silu -> DTYPE"); }
+    { HostOp q = o; q.p.push_back(RAD_F64("limit", 10.0)); if (run(q, EXL3I_MOE_UP) != RAD_E_INVAL) fail("I: limit on up -> INVAL"); }
+    { HostOp q = o; q.p.push_back(RAD_STR("glu", "silu")); if (run(q, EXL3I_MOE_UP) != RAD_E_INVAL) fail("I: glu on up -> INVAL"); }
+    { HostOp q = o; q.t[EXL3I_UP_DN_SUH].data = nullptr; if (run(q, EXL3I_MOE_UP) != RAD_E_INVAL) fail("I: up h_rot without dn_suh -> INVAL"); }
+    { HostOp q = o; q.t[EXL3I_UP_DN_SUH].shape[1] = c.W / 2; if (run(q, EXL3I_MOE_UP) != RAD_E_SHAPE) fail("I: up dn_suh wrong len -> SHAPE"); }
+    { HostOp q = o; q.p[1] = RAD_INT("N", 192); if (run(q, EXL3I_MOE_UP) != RAD_E_SHAPE) fail("I: up N 192 -> SHAPE"); }
+    {
+        Case g = make_case(64, 128, 128, 4, 2, 3, 0);
+        std::vector<uint16_t> gh((size_t)(g.rt.T * g.W)), gy((size_t)(g.rt.T * g.D));
+        HostOp q;
+        build_op(g, EXL3I_MOE_GATE_UP, false, false, mat_t((void*)g.a.data(), RAD_BF16, g.rt.n_tok, g.D),
+                 mat_t(gh.data(), RAD_F16, g.rt.T, g.W), &q);
+        q.p.push_back(RAD_STR("act", "relu2"));
+        if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("I: act on gate_up -> INVAL");
+        build_op(g, EXL3I_MOE_DOWN, false, false, mat_t(gh.data(), RAD_F16, g.rt.T, g.W),
+                 mat_t(gy.data(), RAD_BF16, g.rt.T, g.D), &q);
+        q.p.push_back(RAD_STR("act", "relu2"));
+        if (run(q, EXL3I_MOE_DOWN) != RAD_E_INVAL) fail("I: act on down -> INVAL");
+    }
+    /* Nemotron-H family shapes (ungated relu2, top_k 9, E in {240, 304, 496}, W in {128, 384}) */
+    for (int64_t ne : { 240, 304, 496 }) {
+        double nw[2] = { 0, 0 };
+        test_values_up(64, ne == 304 ? 384 : 128, 256, ne, 9, 2, nw, true);
+    }
+}
+
 int main() {
     double worst[2] = {0, 0};
     const int rates[] = {32, 48, 64, 80, 96, 40, 66, 8, 122};   /* K 2, 3, 4, 5, 6, 2.5, 4.125, 0.5, 7.625 */
@@ -428,6 +523,17 @@ int main() {
     test_families();
     std::printf("F families: 5 op shapes (256 / 8, 128 / 8 gelu_tanh, 512 / 16 with the limit, 512 / 8 with and without it)\n");
     test_glu();
+    double up_worst[2] = {0, 0};
+    int nu = 0;
+    for (int m : rates) {
+        test_values_up(m, 128, 256, 6, 2, 5, up_worst, true); ++nu;
+        test_invariants_up(m);
+    }
+    test_values_up(64, 384, 256, 4, 2, 3, up_worst, false); ++nu;   /* f16 input a, W = 384 (not % 256) */
+    test_values_up(40, 384, 128, 5, 3, 4, up_worst, true); ++nu;
+    test_refusals_up();
+    std::printf("H moe_exl3_up: %d cases + 3 Nemotron-H family shapes, max |err| / max |ref|: h %.3g, y %.3g (bound 1/64)\n",
+                nu, up_worst[0], up_worst[1]);
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
     return FAILS ? 1 : 0;
 }

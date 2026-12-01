@@ -1,17 +1,18 @@
-/* exl3i_moe_schema_test.cpp -- the moe_exl3_gate_up / moe_exl3_down schemas exl3i declares (plugin/exl3import/include/
- * exl3i_moe_abi.h) against the stock exl3 schemas of exl3/include/exl3_abi.h, slot for slot, as the engine's loader
- * compares them (core/plugin/loader.cpp, schema_same): the parameter keys, types, requiredness and roles, and the
- * operands' count, roles and optionality. A disagreement refuses the second library to load, so both libraries die
- * together with the model behind them (the card gate's S1); this catches the regression here, in milliseconds, with
- * no card. In-tree only: the stock ABI header is part of the tree. */
+/* exl3i_moe_schema_test.cpp -- the moe_exl3_gate_up / moe_exl3_down / moe_exl3_up schemas exl3i declares
+ * (common/exl3import/include/exl3i_moe_abi.h) and, when built with stock exl3/include/exl3_abi.h, slot-for-slot
+ * parity against the stock moe_exl3_gate_up and moe_exl3_down schemas as the engine's loader compares them
+ * (core/plugin/loader.cpp, schema_same). */
 #include "exl3i_moe_abi.h"
+#ifdef EXL3I_HAVE_STOCK_EXL3_ABI
 #include "exl3_abi.h"   /* the stock: exl3/include/exl3_abi.h */
+#endif
 
 #include <cstdio>
 #include <cstring>
 
 static int fails = 0;
 
+#ifdef EXL3I_HAVE_STOCK_EXL3_ABI
 static void agree(const RadOpSchema& a, const RadOpSchema& b, const char* op) {
     if (a.n_params != b.n_params) {
         std::printf("FAIL %s: %d parameters vs %d\n", op, a.n_params, b.n_params);
@@ -40,24 +41,60 @@ static void agree(const RadOpSchema& a, const RadOpSchema& b, const char* op) {
         }
     }
 }
+#endif
 
 int main() {
-    if (exl3i_moe_schema_count() != 2) {
-        std::printf("FAIL: exl3i declares %d moe ops, want 2\n", exl3i_moe_schema_count());
+    if (exl3i_moe_schema_count() != 3) {
+        std::printf("FAIL: exl3i declares %d moe ops, want 3\n", exl3i_moe_schema_count());
         return 1;
     }
-    const RadOpSchema* g = exl3i_moe_schema_at(0), *d = exl3i_moe_schema_at(1);
-    if (!g || !d || std::strcmp(g->op, "moe_exl3_gate_up") != 0 || std::strcmp(d->op, "moe_exl3_down") != 0) {
-        std::printf("FAIL: the op names are not the stock ones\n");
+    const RadOpSchema* g = exl3i_moe_schema_at(0), *d = exl3i_moe_schema_at(1), *u = exl3i_moe_schema_at(2);
+    if (!g || !d || !u || std::strcmp(g->op, "moe_exl3_gate_up") != 0 ||
+        std::strcmp(d->op, "moe_exl3_down") != 0 || std::strcmp(u->op, "moe_exl3_up") != 0) {
+        std::printf("FAIL: unexpected op names\n");
         return 1;
     }
-    if (g->n_params != 15 || std::strcmp(g->params[14].key, "glu") != 0) {
-        std::printf("FAIL: gate_up slot 14 is not optional glu\n");
-        return 1;
+    if (g->n_params != 15 || g->n_operands != EXL3I_GU_N_OPD || std::strcmp(g->params[14].key, "glu") != 0) {
+        std::printf("FAIL: gate_up slot 14 or operand count mismatch\n");
+        ++fails;
     }
+    if (d->n_params != 10 || d->n_operands != EXL3I_DN_N_OPD) {
+        std::printf("FAIL: down param or operand count mismatch\n");
+        ++fails;
+    }
+    if (u->n_params != 11 || u->n_operands != EXL3I_UP_N_OPD ||
+        std::strcmp(u->params[10].key, "act") != 0 || u->params[10].type != RAD_P_STR ||
+        u->params[10].required != RAD_REQUIRED) {
+        std::printf("FAIL: moe_exl3_up schema slot 10 or operand count mismatch\n");
+        ++fails;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (std::strcmp(u->params[i].key, d->params[i].key) != 0 ||
+            u->params[i].type != d->params[i].type ||
+            u->params[i].required != d->params[i].required) {
+            std::printf("FAIL: moe_exl3_up param %d differs from moe_exl3_down\n", i);
+            ++fails;
+        }
+    }
+    if (u->operands[EXL3I_UP_A].role != RAD_OPD_IN || u->operands[EXL3I_UP_A].optional != 0 ||
+        u->operands[EXL3I_UP_DN_SUH].role != RAD_OPD_WTAB || u->operands[EXL3I_UP_DN_SUH].optional != 1 ||
+        u->operands[EXL3I_UP_H].role != RAD_OPD_OUT || u->operands[EXL3I_UP_H].optional != 0) {
+        std::printf("FAIL: moe_exl3_up operand role/optionality mismatch\n");
+        ++fails;
+    }
+    const Exl3iMoePos* pu = exl3i_moe_positions(EXL3I_MOE_UP);
+    if (!pu || pu->n_opd != EXL3I_UP_N_OPD ||
+        pu->plane[0][EXL3I_MP_SUH1] != -1 || pu->plane[1][EXL3I_MP_SUH1] != -1 ||
+        pu->plane[0][EXL3I_MP_RECORD] != EXL3I_UP_RECORD ||
+        pu->plane[0][EXL3I_MP_DN_SUH] != EXL3I_UP_DN_SUH) {
+        std::printf("FAIL: moe_exl3_up position table mismatch\n");
+        ++fails;
+    }
+#ifdef EXL3I_HAVE_STOCK_EXL3_ABI
     /* stock exl3_schema_at: s[0] = moe_exl3_gate_up, s[1] = moe_exl3_down */
     agree(*g, *exl3_schema_at(0), "moe_exl3_gate_up");
     agree(*d, *exl3_schema_at(1), "moe_exl3_down");
+#endif
     std::printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails ? 1 : 0;
 }

@@ -1017,7 +1017,7 @@ static void test_mad(void) {
     printf("M mad: %d checks\n", CHECKS - n0);
 }
 
-/* rows.c's row flags (the registration table is compiled in, row_named reads it too): the dense rows and the two
+/* rows.c's row flags (the registration table is compiled in, row_named reads it too): the dense rows and the three
  * device MoE rows are concurrent while the token-table gathers and every host reference row
  * stay ordered. The MoE kernels' audit: writes only to operand ranges and the op's scratch, no atomics, no
  * __device__ state, nothing kept between launches (rows.c's rad_kernel_concurrent comment). */
@@ -1025,9 +1025,9 @@ extern int rad_kernel_concurrent(int i);   /* rows.c; the ABI holds only the tab
 extern int rad_kernel_reference(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
-    int i, u = -1, d = -1;
+    int i, u = -1, d = -1, up = -1;
     const int n = rad_kernel_count();
-    check(n == 12, "rows.c: the table's count");
+    check(n == 14, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const char* name = rad_kernel_at(i)->name;
@@ -1037,11 +1037,54 @@ static void test_row_flags(void) {
         check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
         if (!strcmp(name, "exl3i_moe_gate_up")) u = i;
         if (!strcmp(name, "exl3i_moe_down")) d = i;
+        if (!strcmp(name, "exl3i_moe_up")) up = i;
     }
-    check(u == 8 && d == 9, "the device MoE rows sit at table indices 8 and 9");
-    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d), "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(10) && !rad_kernel_concurrent(11), "the host MoE references stay ordered");
+    check(u == 8 && d == 9 && up == 10, "the device MoE rows sit at table indices 8, 9 and 10");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up),
+          "the device MoE rows are concurrent");
+    check(!rad_kernel_concurrent(11) && !rad_kernel_concurrent(12) && !rad_kernel_concurrent(13),
+          "the host MoE references stay ordered");
+    check(rad_kernel_reference(11) && rad_kernel_reference(12) && rad_kernel_reference(13),
+          "the host MoE rows are marked as references");
     printf("N row flags: %d checks\n", CHECKS - n0);
+}
+
+static void test_nt_uneven_spans(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rf = row_named("exl3i_gemm_nt");
+    RadEncoding e;
+    RadLayout L;
+    RadTensor pl;
+    int sel = EXL3I_PLANE_RECORD;
+    exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 5376, 5376, &e);
+    /* TP4 uneven row span (5376 -> 1408) and col span (5376 -> 1280) */
+    {
+        const RadParam* p = params(1, 1408, 5376, "4", "mad", "f16");
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_U32; pl.rank = 2;
+        pl.shape[0] = 1408 / 16; pl.shape[1] = exl3i_row_words(5376, 64);
+        check(rf->layout(p, 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L) == RAD_OK,
+              "O: uneven row span 1408 of 5376 accepted");
+    }
+    {
+        const RadParam* p = params(1, 5376, 1280, "4", "mad", "f16");
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_U32; pl.rank = 2;
+        pl.shape[0] = 5376 / 16; pl.shape[1] = exl3i_row_words(1280, 64);
+        check(rf->layout(p, 6, EXL3I_OPD_RECORD, &e, &sel, &pl, 1, &L) == RAD_OK,
+              "O: uneven col span 1280 of 5376 accepted");
+    }
+    {
+        RadEncoding bad_e;
+        const RadParam* p = params(1, 1408, 5312, "4", "mad", "f16");
+        exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 5312, 5312, &bad_e);
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_U32; pl.rank = 2;
+        pl.shape[0] = 1408 / 16; pl.shape[1] = exl3i_row_words(5312, 64);
+        check(rf->layout(p, 6, EXL3I_OPD_RECORD, &bad_e, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "O: unaligned container extent 5312 refused");
+    }
+    printf("O uneven spans: %d checks\n", CHECKS - n0);
 }
 
 int main(void) {
@@ -1056,6 +1099,7 @@ int main(void) {
     test_refusals();
     test_mad();
     test_row_flags();
+    test_nt_uneven_spans();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

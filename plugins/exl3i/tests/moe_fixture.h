@@ -86,8 +86,8 @@ struct Case {
     const char* glu;       // gate_up activation (null omits key)
     double limit;          // gate_up's clip of the gated product, read only when has_limit is set
     int has_limit;         // 1: pass the `limit` key with that value (0: the key absent)
-    int64_t W, D;          // expert width, hidden: gate_up [2 W, D], down [D, W]
-    bool a_bf16, stacked_tabs, one_class;
+    int64_t W, D;          // expert width, hidden: gate_up [2 W, D], up [W, D], down [D, W]
+    bool a_bf16, stacked_tabs, one_class, ungated;
     Routing rt;
     std::vector<Expert> gu, dn;
     std::vector<uint16_t> a;   // [n_tok][D]
@@ -95,9 +95,10 @@ struct Case {
 };
 
 static inline Case make_case(int m, int64_t W, int64_t D, int64_t n_expert, int64_t top_k, int64_t n_tok, int h_rot,
-                             int stride = 1, int protect = 0, int drop = 0, int holes = 0, bool a_bf16 = true) {
+                             int stride = 1, int protect = 0, int drop = 0, int holes = 0, bool a_bf16 = true,
+                             bool ungated = false) {
     Case c{};
-    c.m = m; c.h_rot = h_rot; c.W = W; c.D = D; c.a_bf16 = a_bf16;
+    c.m = m; c.h_rot = h_rot; c.W = W; c.D = D; c.a_bf16 = a_bf16; c.ungated = ungated;
     exl3i_rate_str(m, c.rate);
     c.rt = make_routing(n_tok, top_k, n_expert, stride, protect, drop, holes);
     // scales that keep the gate's pre-activation O(1) (so silu is exercised) and h, y O(1)
@@ -105,7 +106,7 @@ static inline Case make_case(int m, int64_t W, int64_t D, int64_t n_expert, int6
     for (int64_t e = 0; e < n_expert; ++e) {
         const bool used = c.rt.off[(size_t)e + 1] > c.rt.off[(size_t)e];
         (void)used;
-        c.gu.push_back(make_expert(m, 2 * W, D, true, gs));
+        c.gu.push_back(make_expert(m, ungated ? W : 2 * W, D, !ungated, gs));
         c.dn.push_back(make_expert(m, D, W, false, ds));
     }
     c.a.resize((size_t)(n_tok * D));
@@ -146,14 +147,17 @@ static inline const std::vector<uint16_t>* scale_of(const Case& c, bool gate_up,
 static inline void build_op(const Case& c, int op, bool stacked, bool one_class, const RadTensor& x, const RadTensor& y,
                             HostOp* o) {
     const bool gate_up = op == EXL3I_MOE_GATE_UP;
+    const bool is_up = op == EXL3I_MOE_UP;
+    const bool first_proj = gate_up || is_up;
     const Exl3iMoePos* at = exl3i_moe_positions(op);
-    const int64_t N = gate_up ? 2 * c.W : c.D, K = gate_up ? c.D : c.W, ne = c.rt.n_expert;
+    const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
     std::snprintf(o->cbn, sizeof o->cbn, "mad");
     o->p = { RAD_INT("M", c.rt.n_tok), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
              RAD_INT("top_k", c.rt.top_k), RAD_STR("dtype", c.rate), RAD_STR("codebook", o->cbn), RAD_INT("h_rot", c.h_rot) };
     if (gate_up) o->p.push_back(RAD_INT("a_rot", 0));
     if (gate_up && c.has_limit) o->p.push_back(RAD_F64("limit", c.limit));
     if (gate_up && c.glu) o->p.push_back(RAD_STR("glu", c.glu));
+    if (is_up) o->p.push_back(RAD_STR("act", "relu2"));
     o->t.assign((size_t)at->n_opd, RadTensor{});
     o->t[(size_t)at->x] = x;
     o->t[(size_t)at->y] = y;
@@ -169,7 +173,7 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
             const int64_t ent = exl3i_moe_class_entries(ne, n_class, cl);
             const bool rec = p == EXL3I_MP_RECORD;
             const int64_t words = exl3i_row_words(K, c.m);
-            const int64_t numel = rec ? N / 16 * words : (int64_t)scale_of(c, gate_up, p, 0)->size();
+            const int64_t numel = rec ? N / 16 * words : (int64_t)scale_of(c, first_proj, p, 0)->size();
             const size_t eb = (size_t)numel * (rec ? 4 : 2);
             RadTensor t{};
             t.dtype = rec ? RAD_U32 : RAD_F16;
@@ -181,8 +185,8 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
                 o->stack.emplace_back((size_t)ent * eb + 8);
                 for (int64_t j = 0; j < ent; ++j) {
                     const int64_t e = j * n_class + cl;
-                    const void* src = rec ? (const void*)(gate_up ? c.gu : c.dn)[(size_t)e].rec.data()
-                                          : (const void*)scale_of(c, gate_up, p, e)->data();
+                    const void* src = rec ? (const void*)(first_proj ? c.gu : c.dn)[(size_t)e].rec.data()
+                                          : (const void*)scale_of(c, first_proj, p, e)->data();
                     std::memcpy(o->stack.back().data() + (size_t)j * eb, src, eb);
                 }
                 t.data = o->stack.back().data();
@@ -191,8 +195,8 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
                 o->ptrs.emplace_back();
                 for (int64_t j = 0; j < ent; ++j) {
                     const int64_t e = j * n_class + cl;
-                    o->ptrs.back().push_back(rec ? (const void*)(gate_up ? c.gu : c.dn)[(size_t)e].rec.data()
-                                                 : (const void*)scale_of(c, gate_up, p, e)->data());
+                    o->ptrs.back().push_back(rec ? (const void*)(first_proj ? c.gu : c.dn)[(size_t)e].rec.data()
+                                                 : (const void*)scale_of(c, first_proj, p, e)->data());
                 }
                 t.data = (void*)o->ptrs.back().data();
                 t.stride[0] = 0;
@@ -211,13 +215,14 @@ static inline RadArgs args_of(const HostOp& o) {
 // The host reference of the pair: h [T][W] f16 and y [T][D] bf16. 0 or the failing rc.
 static inline int ref_pair(const Case& c, bool stacked, bool one_class, std::vector<uint16_t>* h, std::vector<uint16_t>* y) {
     const int64_t T = c.rt.T;
+    const int first_op = c.ungated ? EXL3I_MOE_UP : EXL3I_MOE_GATE_UP;
     h->assign((size_t)(T * c.W), 0x7E00);   /* NaN: a row the op forgets shows */
     y->assign((size_t)(T * c.D), 0x7FC0);
     HostOp gu, dn;
-    build_op(c, EXL3I_MOE_GATE_UP, stacked, one_class,
+    build_op(c, first_op, stacked, one_class,
              mat_t((void*)c.a.data(), c.a_bf16 ? RAD_BF16 : RAD_F16, c.rt.n_tok, c.D), mat_t(h->data(), RAD_F16, T, c.W), &gu);
     RadArgs a = args_of(gu);
-    int rc = exl3i_moe_ref_launch(&a, EXL3I_MOE_GATE_UP);
+    int rc = exl3i_moe_ref_launch(&a, first_op);
     if (rc != RAD_OK) return rc;
     build_op(c, EXL3I_MOE_DOWN, stacked, one_class, mat_t(h->data(), RAD_F16, T, c.W), mat_t(y->data(), RAD_BF16, T, c.D), &dn);
     a = args_of(dn);
