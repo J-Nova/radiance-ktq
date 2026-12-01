@@ -543,6 +543,95 @@ void test_dflash2_ricursive() {
     }
 }
 
+void test_dflash2_metadata_refusals() {
+    std::printf("[TEST] DFlash2 metadata refusals (conv, power-of-two block_size, strict IDs)...\n");
+    V3_MAP.clear();
+    FORCE_TOK_EXL3I = 0;
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    auto make_base = [&](MetaBuild& mb, int64_t n_layers = 5) {
+        mb.build(n_layers, 256, 20, 2, 512, 512);
+        add_dflash2_meta(mb, 512, "1 3");
+        reg_exl3_trunk(mb, n_layers, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+    };
+    auto decl_with = [&](MetaBuild& mb, int max_spec = 15) {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 512, max_spec);
+        return ricursive_exl3::declare(&b, mb.refresh(), &ctx);
+    };
+
+    /* Baseline passes, and max_spec override with power-of-two trained block_size passes. */
+    {
+        MetaBuild mb;
+        make_base(mb);
+        assert(decl_with(mb, 15) == RAD_OK);
+        assert(decl_with(mb, 7) == RAD_OK);
+
+        mb.set("draft.dflash_config.block_size", "null");
+        RadArchProbe pr{};
+        assert(ricursive_exl3::probe(mb.refresh(), &pr) == RAD_OK);
+        assert(pr.draft_depth == 15);
+        assert(decl_with(mb, 15) == RAD_OK);
+    }
+
+    /* conv_kernel_size != 4 refused (never silently falls back to libref / taps=2). */
+    for (const char* bad_cks : { "2", "0", "-1", "bad" }) {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.dflash_config.conv_kernel_size", bad_cks);
+        const int rc = decl_with(mb);
+        assert(rc != RAD_OK);
+    }
+
+    /* conv_group_size == 0, != 16, or non-numeric refused (never creates NG=0 buffers). */
+    for (const char* bad_cgs : { "0", "8", "-16", "bad" }) {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.dflash_config.conv_group_size", bad_cgs);
+        const int rc = decl_with(mb);
+        assert(rc != RAD_OK);
+    }
+
+    /* Non-power-of-two / invalid block_size refused in BOTH probe() and declare() even with max_spec=15. */
+    for (const char* bad_bs : { "3", "1", "0", "-4", "bad" }) {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.dflash_config.block_size", bad_bs);
+        RadArchProbe pr{};
+        assert(ricursive_exl3::probe(mb.refresh(), &pr) == RAD_E_FORMAT);
+        assert(decl_with(mb, 15) == RAD_E_FORMAT);
+    }
+
+    /* Strict target_layer_ids: out-of-range, non-numeric, negative, float, duplicate, overflow, empty. */
+    for (const char* bad_tids : { "1 99", "1 bad", "-1", "1.5", "1 1", "   " }) {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.dflash_config.target_layer_ids", bad_tids);
+        assert(decl_with(mb) == RAD_E_INVAL);
+    }
+    {
+        MetaBuild mb;
+        make_base(mb, /*n_layers=*/10);
+        mb.set("draft.dflash_config.target_layer_ids", "0 1 2 3 4 5 6 7 8");
+        assert(decl_with(mb) == RAD_E_INVAL);
+    }
+
+    /* Strict no_rope_layers: out-of-range, non-numeric, negative, float, duplicate, whitespace; empty optional ok. */
+    for (const char* bad_nrl : { "4 99", "bad", "-1", "1.5", "0 0", "   " }) {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.no_rope_layers", bad_nrl);
+        assert(decl_with(mb) == RAD_E_INVAL);
+    }
+    {
+        MetaBuild mb;
+        make_base(mb);
+        mb.set("draft.no_rope_layers", "");
+        assert(decl_with(mb) == RAD_OK);
+    }
+}
+
 void test_refusals_and_variants() {
     std::printf("[TEST] Refusals and variant configurations...\n");
     V3_MAP.clear();
@@ -699,6 +788,7 @@ int main() {
     test_exl3_v3_aq_and_fuse();
     test_tp1_tp2_tp4_sharding();
     test_dflash2_ricursive();
+    test_dflash2_metadata_refusals();
     test_refusals_and_variants();
     test_multi_instance_isolation();
     assert(radtest::failures().load() == 0);

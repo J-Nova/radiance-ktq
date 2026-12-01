@@ -17,7 +17,9 @@
  *       selector_rank = 256, selector_top_k = 32, and drafter query embed_scale = 1.0.
  */
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,7 +38,6 @@ namespace ricursive_exl3 {
 
 using namespace rad::arch;
 using namespace rad::exl3;
-using gemma4::dflash_block;
 using gemma4::dflash_kind;
 
 struct RicursiveSpec {
@@ -54,6 +55,97 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
     for (int i = 0; i < m->n_kv; ++i)
         if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
     return nullptr;
+}
+
+static bool parse_strict_i64(const char* s, int64_t* out) {
+    if (!s || !*s) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+    if (!*s) return false;
+    const char* p = s;
+    if (*p == '-' || *p == '+') ++p;
+    if (*p < '0' || *p > '9') return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s) return false;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
+    if (*end != '\0') return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+static int read_dflash_trained_block(const RadModelMeta* meta, int64_t* out_trained) {
+    *out_trained = 0;
+    for (const char* k : { "draft.block_size", "draft.dflash_config.block_size" }) {
+        const char* s = meta_val(meta, k);
+        if (!s || !*s || !std::strcmp(s, "null")) continue;
+        int64_t bs = 0;
+        if (!parse_strict_i64(s, &bs) || bs < 2 || (bs & (bs - 1)) != 0) {
+            std::fprintf(stderr, "radiance: ricursive_exl3: %s is '%s': must be a power of "
+                                 "two >= 2\n", k, s);
+            return RAD_E_FORMAT;
+        }
+        if (*out_trained == 0) *out_trained = bs;
+    }
+    return RAD_OK;
+}
+
+static int parse_strict_layer_ids(const char* key, const char* s, int64_t n_layer, int* out,
+                                  int max_ids, int* out_count) {
+    *out_count = 0;
+    if (!s || !*s) return RAD_OK;
+
+    auto is_ws = [](char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+    };
+
+    int n = 0;
+    const char* p = s;
+    while (*p) {
+        while (*p && is_ws(*p)) ++p;
+        if (!*p) break;
+        const char* tok = p;
+        while (*p && !is_ws(*p)) ++p;
+        const size_t len = (size_t)(p - tok);
+
+        if (n >= max_ids) {
+            std::fprintf(stderr, "radiance: ricursive_exl3: %s names more than %d layer IDs\n",
+                         key, max_ids);
+            return RAD_E_INVAL;
+        }
+        for (size_t i = 0; i < len; ++i) {
+            if (tok[i] < '0' || tok[i] > '9') {
+                std::fprintf(stderr, "radiance: ricursive_exl3: %s contains invalid layer ID "
+                                     "'%.*s'\n", key, (int)len, tok);
+                return RAD_E_INVAL;
+            }
+        }
+        int64_t v = 0;
+        bool oob = false;
+        for (size_t i = 0; i < len; ++i) {
+            const int64_t d = tok[i] - '0';
+            if (v > (INT64_MAX - d) / 10 || v * 10 + d >= n_layer) {
+                oob = true;
+                break;
+            }
+            v = v * 10 + d;
+        }
+        if (oob || v < 0 || v >= n_layer) {
+            std::fprintf(stderr, "radiance: ricursive_exl3: %s layer ID '%.*s' is out of range "
+                                 "[0, %lld)\n", key, (int)len, tok, (long long)n_layer);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (out[i] == (int)v) {
+                std::fprintf(stderr, "radiance: ricursive_exl3: %s contains duplicate layer ID "
+                                     "%d\n", key, (int)v);
+                return RAD_E_INVAL;
+            }
+        }
+        out[n++] = (int)v;
+    }
+    *out_count = n;
+    return RAD_OK;
 }
 
 static int parse_opt_double(const RadModelMeta* m, const char* key, double dflt, double* out) {
@@ -650,14 +742,62 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     Names& nm = m.nm;
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
+    if (dg.n_layer <= 0 || dg.n_layer > Dflash2Ricursive::MAX_LAYERS) {
+        fprintf(stderr, "radiance: ricursive_exl3: DFlash2 has %lld layers; supports 1..%d\n",
+                (long long)dg.n_layer, Dflash2Ricursive::MAX_LAYERS);
+        return RAD_E_UNSUPPORTED;
+    }
 
     Dflash2Ricursive::Config dc{};
     dc.short_block = 1;
     dc.prefetch    = 0;
     dc.n_taps      = m.n_taps;
     dc.block       = ctx->max_spec + 1;
-    dc.taps        = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 4);
-    dc.group       = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
+    {
+        const char* cks = meta_val(meta, "draft.dflash_config.conv_kernel_size");
+        if (cks && *cks && std::strcmp(cks, "null") != 0) {
+            if (!parse_strict_i64(cks, &dc.taps)) {
+                fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_kernel_size "
+                                "is '%s': must be an integer\n", cks);
+                return RAD_E_INVAL;
+            }
+        } else {
+            dc.taps = 4;
+        }
+        if (dc.taps <= 0) {
+            fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_kernel_size "
+                            "%lld must be > 0\n", (long long)dc.taps);
+            return RAD_E_INVAL;
+        }
+        if (dc.taps != 4) {
+            fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_kernel_size "
+                            "%lld is unsupported; requires 4\n", (long long)dc.taps);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    {
+        const char* cgs = meta_val(meta, "draft.dflash_config.conv_group_size");
+        if (cgs && *cgs && std::strcmp(cgs, "null") != 0) {
+            if (!parse_strict_i64(cgs, &dc.group)) {
+                fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_group_size "
+                                "is '%s': must be an integer\n", cgs);
+                return RAD_E_INVAL;
+            }
+        } else {
+            dc.group = 16;
+        }
+        if (dc.group <= 0 || dg.n_embd % dc.group != 0) {
+            fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_group_size "
+                            "%lld is invalid for hidden_size %lld\n",
+                    (long long)dc.group, (long long)dg.n_embd);
+            return RAD_E_INVAL;
+        }
+        if (dc.group != 16) {
+            fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.conv_group_size "
+                            "%lld is unsupported; requires 16\n", (long long)dc.group);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 256);
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 32);
     dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
@@ -672,7 +812,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                         "top_k %lld)\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
         return RAD_E_INVAL;
     }
-    const long long trained = dflash_block(meta);
+    int64_t trained = 0;
+    RAD_ARCH_TRY(read_dflash_trained_block(meta, &trained));
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
         fprintf(stderr, "radiance: ricursive_exl3: DFlash2 block_size %lld (max_spec %d) must be "
                         "a power of two >= 2\n", (long long)dc.block, ctx->max_spec);
@@ -680,7 +821,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     if (trained > 0 && trained != dc.block) {
         rad_note(b, "DFlash2 was trained at block_size %lld (%lld drafts) and runs at %lld",
-                 trained, trained - 1, (long long)dc.block);
+                 (long long)trained, (long long)(trained - 1), (long long)dc.block);
     }
     if (dc.omul != 1.0 || dc.scap != 0.0) {
         fprintf(stderr, "radiance: ricursive_exl3: DFlash2 output_multiplier %g or softcap %g is "
@@ -714,9 +855,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
 
     const char* nrl = meta_text_gets(meta, "no_rope_layers", nullptr, "draft.");
-    if (nrl && *nrl) {
+    if (nrl && *nrl && std::strcmp(nrl, "null") != 0) {
         int ids[Dflash2Ricursive::MAX_LAYERS] = {};
-        const int n_nr = parse_layer_ids(nrl, dg.n_layer, ids, Dflash2Ricursive::MAX_LAYERS);
+        int n_nr = 0;
+        RAD_ARCH_TRY(parse_strict_layer_ids("draft.no_rope_layers", nrl, dg.n_layer, ids,
+                                            Dflash2Ricursive::MAX_LAYERS, &n_nr));
+        if (n_nr <= 0) {
+            fprintf(stderr, "radiance: ricursive_exl3: draft.no_rope_layers yields no valid "
+                            "layer IDs\n");
+            return RAD_E_INVAL;
+        }
         for (int i = 0; i < n_nr; ++i) dc.no_rope[ids[i]] = true;
     } else {
         for (int64_t i = 0; i < dg.n_layer; ++i) dc.no_rope[i] = (d_is_full[(size_t)i] != 0);
@@ -858,14 +1006,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     if (dflash_kind(meta) == 2) {
-        const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
-        if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
-        const long long bs = dflash_block(meta);
-        if (bs_val && *bs_val && bs < 2) {
-            std::fprintf(stderr, "radiance: ricursive_exl3: draft.dflash_config.block_size is %s: "
-                                 "a trained block is at least 2\n", bs_val);
-            return RAD_E_FORMAT;
-        }
+        int64_t bs = 0;
+        RAD_ARCH_TRY(read_dflash_trained_block(meta, &bs));
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
     }
@@ -1033,13 +1175,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
 
     if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
-        const char* tids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",
-                                         rad_meta_gets(meta, "draft.target_layer_ids", nullptr));
-        m.n_taps = parse_layer_ids(tids, g.n_layer, m.tap_layer, Model::MAX_TAPS);
+        const char* key = "draft.dflash_config.target_layer_ids";
+        const char* tids = rad_meta_gets(meta, key, nullptr);
+        if (!tids) {
+            key = "draft.target_layer_ids";
+            tids = rad_meta_gets(meta, key, nullptr);
+        }
+        if (!tids || !*tids) {
+            fprintf(stderr, "radiance: ricursive_exl3: DFlash2 drafter lacks "
+                            "draft.dflash_config.target_layer_ids\n");
+            return RAD_E_INVAL;
+        }
+        RAD_ARCH_TRY(parse_strict_layer_ids(key, tids, g.n_layer, m.tap_layer,
+                                            Model::MAX_TAPS, &m.n_taps));
         if (m.n_taps <= 0) {
-            fprintf(stderr, "radiance: ricursive_exl3: DFlash2 drafter names no valid "
-                            "target_layer_ids\n");
-            return RAD_E_UNSUPPORTED;
+            fprintf(stderr, "radiance: ricursive_exl3: %s yields no valid layer IDs\n", key);
+            return RAD_E_INVAL;
         }
         m.b_dfsrc = decl_b(b, nm.f("dflash_src"), RAD_BF16, { T, (int64_t)m.n_taps * E });
         m.op_tap = cast_op(b, T, E, g.dtype, g.dtype, m.b_x, m.b_dfsrc);
