@@ -79,11 +79,11 @@ else
     fi
   done
 fi
-STOCK_SHARE="${RADIANCE_STOCK_SHARE:-$PREFIX/share/radiance}"
+STOCK_KERNELS="${RADIANCE_STOCK_KERNELS:-$PREFIX/share/radiance/kernels}"
 
 if [ -x "$PREFIX/bin/rad-info" ]; then
   echo "=== 4a. Verify combined overlay RADIANCE_HOME=<oot>:<stock> with rad-info ==="
-  RADIANCE_HOME="$HOME_OUT:$STOCK_SHARE" "$PREFIX/bin/rad-info" --plugins
+  RADIANCE_HOME="$HOME_OUT:$PREFIX/share/radiance" "$PREFIX/bin/rad-info" --plugins
 fi
 
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
@@ -110,8 +110,8 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
   if [ -f "$HOME_OUT/kernels/libr4d_ricursive.so" ]; then
     SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_ricursive.so")
   fi
-  if [ -d "$STOCK_SHARE/kernels" ]; then
-    for stock_so in "$STOCK_SHARE/kernels"/*.so; do
+  if [ -d "$STOCK_KERNELS" ]; then
+    for stock_so in "$STOCK_KERNELS"/*.so; do
       [ -f "$stock_so" ] || continue
       base="$(basename "$stock_so")"
       if [ "$base" = "exl3i.so" ]; then
