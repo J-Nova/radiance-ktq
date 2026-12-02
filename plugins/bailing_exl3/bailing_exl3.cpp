@@ -22,6 +22,7 @@
  *     mrope_section [8, 12, 12] is not yet in core/libr4d).
  */
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,9 @@ namespace bailing_exl3 {
 
 using namespace rad::arch;
 using namespace rad::exl3;
+
+constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows = 32;
 
 struct Shape {
     int64_t n_embd = 0, n_layer = 0, heads = 0, head_dim = 0, nope = 0, rope = 0, v_dim = 0,
@@ -353,10 +357,16 @@ struct LingKdaExl3 {
     rad_weight w_norm = 0, w_beta = 0;
     Exl3DenseWeight wt_qkvfg{}, wt_qkv{}, wt_fg{}, wt_forget{}, wt_gate{}, wt_output{};
     Exl3Aq aq_in{};
-    rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0;
+    rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0,
+           op_pf = 0;
+    rad_weight pf_w = 0;
     rad_op op_qkvfg = 0, op_qkv = 0, op_fg = 0, op_forget = 0, op_gate = 0, op_beta = 0,
            op_output = 0;
     bool ar_out = false;
+
+    rad_weight pf_weight() const {
+        return mode == Mode::QkvFg ? wt_qkvfg.pf_weight() : wt_qkv.pf_weight();
+    }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& sh, int l,
                 const Wire& wire, const char* layer_pre, const char* attn_pre,
@@ -575,6 +585,13 @@ struct LingKdaExl3 {
         core.step(c, batch);
         issue_exl3_proj(c, op_output, T, wt_output, w.core.out, w.h);
         const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
+        if (!ar_folded) {
+            const int64_t pf_h =
+                (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows)
+                    ? 1
+                    : INT64_MAX;
+            prefetch_beside(c, op_pf, pf_w, pf_h);
+        }
         if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         if (!defer && !ar_folded) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
     }
@@ -616,7 +633,8 @@ struct LingMlaExl3 {
     rad_weight w_norm = 0, qa_gain = 0, kv_gain = 0, w_kv_a = 0, kv_b = 0, w_g_proj = 0;
     Exl3DenseWeight wt_q_a{}, wt_q{}, wt_output{};
     Exl3Aq aq_in{}, aq_qb{};
-    rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_add = 0, op_ar = 0;
+    rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_add = 0, op_ar = 0, op_pf = 0;
+    rad_weight pf_w = 0;
     rad_op op_q_a = 0, op_qa_norm = 0, op_q = 0, op_q_rope_copy = 0, op_q_nope_copy = 0;
     rad_op op_kv_a = 0, op_g_proj = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     rad_op op_absorb = 0, op_attn = 0, op_expand = 0, op_output = 0;
@@ -625,6 +643,10 @@ struct LingMlaExl3 {
            op_combine = 0, op_gate_slice = 0;
     mutable std::vector<int32_t> block_args;   /* persistent [offset, rows] pairs for op_expand_paged */
     bool ar_out = false;
+
+    rad_weight pf_weight() const {
+        return s.q_lora ? wt_q_a.pf_weight() : wt_q.pf_weight();
+    }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& shape, int l,
                 const Wire& wire, const char* layer_pre, const char* attn_pre, rad_kvgroup group,
@@ -1046,6 +1068,13 @@ struct LingMlaExl3 {
         }
         issue_exl3_proj(c, op_output, T, wt_output, w.value, w.h);
         const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
+        if (!ar_folded) {
+            const int64_t pf_h =
+                (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows)
+                    ? 1
+                    : INT64_MAX;
+            prefetch_beside(c, op_pf, pf_w, pf_h);
+        }
         if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         if (!defer && !ar_folded) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
     }
@@ -1066,6 +1095,8 @@ struct Layer {
     MoeNorm moe_norm{};
     MoeQEXL3 moe{};
     HcProject proj{};
+    rad_op op_pf_next = 0;
+    rad_weight pf_next_w = 0;
 };
 
 struct Model {
@@ -1605,6 +1636,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    if (world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (size_t l = 0; l < m.layers.size(); ++l) {
+            Layer& lay = m.layers[l];
+            const rad_weight ffn_w = lay.dense
+                ? lay.mlp.wt_gate_up.pf_weight()
+                : (lay.moe.sh_gu_exl3 ? lay.moe.wt_sh_gu.pf_weight() : lay.moe.sh_gate_up.w);
+            if (lay.mla) {
+                lay.attn.pf_w = ffn_w;
+                lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, kPrefetchBytes);
+            } else {
+                lay.kda.pf_w = ffn_w;
+                lay.kda.op_pf = decl_prefetch(b, lay.kda.pf_w, kPrefetchBytes);
+            }
+            if (l + 1 < m.layers.size()) {
+                const Layer& nx = m.layers[l + 1];
+                lay.pf_next_w = nx.mla ? nx.attn.pf_weight() : nx.kda.pf_weight();
+            } else {
+                lay.pf_next_w = m.wt_head.pf_weight();
+            }
+            lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
+        }
+    }
+
     /* ---- Final norm, gather, logits */
     const rad_buf final_target = mtp ? m.b_final_hidden : m.b_h;
     m.op_final_norm = rw(b,
@@ -1677,6 +1731,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.tok_r16 = m.tok_r16;
         tw.head = &m.wt_head;
         tw.head_vocab = head_vocab;
+        tw.coupled = ctx->draft_coupling != 0;
         RAD_ARCH_TRY(mt.declare_inputs(b, nm, g, tw, m.media));
 
         Layer& d = m.draft;
@@ -1720,7 +1775,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(d.moe.declare(b, nm, g, l, dmow, dms, /*fold*/ false,
                                    /*add_out*/ !m.defer_add));
-        RAD_ARCH_TRY(mt.declare_head(b, m.defer_add ? m.b_h : 0));
+        RAD_ARCH_TRY(mt.declare_head(b, nm, m.defer_add ? m.b_h : 0));
         if (mt.op_arn) {
             d.moe.ar_out = true;
             d.moe.ar_out_take = kArOutExact;
@@ -1835,6 +1890,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_embed_ar && !embed_ar_taken)
         RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
 
+    const int64_t pf_h =
+        (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
     bool pend = false;
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
@@ -1843,6 +1900,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else       l.kda.step(c, batch, pend, m.defer_add, /*skip_ar*/ false, l0_embed_ar);
         if (l.dense) {
             l.mlp.step(c, batch, m.defer_add, m.defer_add);
+            prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
             pend = m.defer_add;
         } else {
             if (l.moe_norm.op_arn && ar_wire_is_exact(m.g, T)) {
@@ -1854,6 +1912,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
                               l.moe_norm.op_norm, no_aq, m.b_x, m.b_h, l.moe_norm.w);
             }
             l.moe.step(c, batch);
+            if (!(l.moe.ar_out && ar_wire_is_exact(m.g, T)))
+                prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
             pend = m.defer_add;
         }
         l.proj.step(c, batch, 0, T);

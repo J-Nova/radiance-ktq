@@ -10,6 +10,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_vit.h>
 #include <arch/rad_linear.h>
+#include <rad_spechub.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
 
@@ -27,21 +28,28 @@ struct BailingMtpExl3 {
         const Exl3DenseWeight* head = nullptr;
         int64_t head_vocab = 0;
         Exl3AqBuf* aq = nullptr;
+        bool coupled = false;
     };
 
     static constexpr int kDepth = 3;
+    static constexpr int64_t kCoupleR = 8;
     int64_t     width = 2560;
     const char* prefix = "model.layers.42";
     int         layer = 42;
     const char* norm_src = "final_layernorm.weight";
     Geom g{};
     Wire w{};
+    bool head_sharded = false;
     rad_buf x = 0, hidden = 0, embedding = 0, concat = 0;
+    rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
+    rad_buf couple_draws = 0, couple_state = 0;
     rad_weight en = 0, hn = 0, norm = 0;
     Exl3DenseWeight wt_eh{};
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
     rad_op op_residual = 0, op_select = 0, op_back = 0;
     rad_op op_add = 0, op_addnorm = 0, op_arn = 0, op_norm = 0, op_head = 0;
+    rad_op op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
+    rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     MediaRows mrows{};
 
     int declare_inputs(RadBuilder* b, Names& nm, const Geom& geom, const Wire& wire, bool media) {
@@ -129,7 +137,7 @@ struct BailingMtpExl3 {
     /* `delta`: when non-zero, the draft MoE left its delta in `delta` (and on TP2 exact wire,
      * its all_reduce too if op_arn resolves). Writes the normed hidden directly into `hidden`.
      * Keep op_head without Exl3Aq because lm_head may use r16 row order (nt.c refuses r16 + aq past T > 8). */
-    int declare_head(RadBuilder* b, rad_buf delta = 0) {
+    int declare_head(RadBuilder* b, Names& nm, rad_buf delta = 0) {
         op_norm = rmsnorm(b, norm, x, hidden);
         if (delta) {
             op_add = rw(b,
@@ -173,10 +181,89 @@ struct BailingMtpExl3 {
                          { hidden }, { w.logits });
         }
         if (!op_norm || !op_head || (delta && !op_add)) return RAD_E_INVAL;
+        head_sharded = g.world > 1 && !w.head->replicated;
+        if (w.coupled) {
+            if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                std::fprintf(stderr, "radiance: bailing_exl3: --draft-coupling on requires "
+                                     "1..%d draft rounds (got %d)\n",
+                             RAD_MTP_COUPLE_MAX_ROUNDS, g.max_spec);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (!rad_op_declared(b, "mtp_couple_propose") || !rad_op_declared(b, "row_topk") ||
+                (head_sharded &&
+                 (!rad_op_declared(b, "all_gather") || !rad_op_declared(b, "row_topk_merge")))) {
+                std::fprintf(stderr, "radiance: bailing_exl3: --draft-coupling on requires "
+                                     "mtp_couple_propose and row_topk%s in a loaded kernel library\n",
+                             head_sharded ? " (with all_gather and row_topk_merge)" : "");
+                return RAD_E_UNSUPPORTED;
+            }
+            didx = decl_b(b, nm.f("mtp.didx"), RAD_I32, { g.max_seqs, kCoupleR });
+            dval = decl_b(b, nm.f("mtp.dval"), RAD_F32, { g.max_seqs, kCoupleR });
+            if (head_sharded) {
+                dpairs = decl_b(b, nm.f("mtp.dpairs"), RAD_F32, { g.max_seqs, kCoupleR, 2 });
+                dgath  = decl_b(b, nm.f("mtp.dgath"), RAD_F32,
+                                { g.max_seqs, (int64_t)g.world * kCoupleR, 2 });
+            }
+            couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                  { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+            couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                  { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                  RAD_BUF_PERSIST);
+            if (!didx || !dval || (head_sharded && (!dpairs || !dgath)) ||
+                !couple_draws || !couple_state)
+                return RAD_E_INVAL;
+            op_dtopk = head_sharded
+                ? rw(b, RAD_OP(b, "row_topk",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                          RAD_INT("N", w.head_vocab),
+                                          RAD_INT("R", kCoupleR),
+                                          RAD_INT("vocab_off", g.vocab_off),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                     { w.logits }, { didx, dval, dpairs })
+                : rw(b, RAD_OP(b, "row_topk",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                          RAD_INT("N", w.head_vocab),
+                                          RAD_INT("R", kCoupleR),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                     { w.logits }, { didx, dval });
+            if (!op_dtopk) return RAD_E_INVAL;
+            if (head_sharded) {
+                op_dgather = rw(b, RAD_OP(b, "all_gather",
+                                          RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                     RAD_INT("numel", g.max_seqs * kCoupleR * 2),
+                                                     RAD_STR("dtype", "f32"),
+                                                     RAD_INT("row", kCoupleR * 2)),
+                                          RAD_NOWEIGHTS),
+                                { dpairs }, { dgath });
+                op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                    RAD_INT("R", kCoupleR),
+                                                    RAD_INT("world_size", g.world),
+                                                    RAD_STR("dtype", "f32")),
+                                         RAD_NOWEIGHTS),
+                               { dgath }, { didx, dval });
+                if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+            }
+            for (int rd = 1; rd <= g.max_spec; ++rd) {
+                op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                            RAD_INT("n_vocab", g.n_vocab_all),
+                                                            RAD_INT("round", rd),
+                                                            RAD_INT("max_rounds", g.max_spec)),
+                                                 RAD_NOWEIGHTS),
+                                       { didx, dval, couple_draws }, { didx, couple_state });
+                if (!op_couple[rd - 1]) return RAD_E_INVAL;
+            }
+            if (rad_op_reads(b, op_couple[g.max_spec - 1], &hidden, 1) < 0) return RAD_E_INVAL;
+        }
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
         dd.depth = g.max_spec;
+        dd.proposal = w.coupled ? didx : 0;
+        dd.proposal_pitch = w.coupled ? kCoupleR : 1;
         dd.mask_token = -1;
         return rad_declare_drafter(b, &dd);
     }
@@ -214,6 +301,11 @@ struct BailingMtpExl3 {
     }
 
     void step_head(RadCtx* c, const RadBatch* batch, rad_buf delta = 0, bool pend = false) const {
+        const int r = batch->draft_pass;
+        if (w.coupled && (r == 0 || r > g.max_spec)) {
+            rad_step_fail(c, "bailing_exl3 MTP coupled round outside the declared draft depth");
+            return;
+        }
         const int64_t L = head_rows(batch);
         if (delta && op_arn && ar_wire_is_exact(g, L)) {
             RAD_ISSUE_N(c, op_arn, L, brows(delta, L), brows(x, L), RAD_W(norm), brows(hidden, L));
@@ -226,6 +318,21 @@ struct BailingMtpExl3 {
             RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
         }
         issue_exl3_proj(c, op_head, L, *w.head, hidden, w.logits);
+        if (w.coupled) {
+            if (head_sharded) {
+                RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(didx, L), brows(dval, L),
+                            brows(dpairs, L));
+                RAD_ISSUE(c, op_dgather, brows(dpairs, L), brows(dgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(dgath, L), brows(didx, L), brows(dval, L));
+            } else {
+                RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(didx, L), brows(dval, L),
+                            RAD_NONE);
+            }
+            const int rd = r < 0 ? 1 : r;
+            RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(didx, L), brows(dval, L),
+                        praw(batch->seq_ids, RAD_I32, batch->n_seq),
+                        brows(couple_draws, L), RAD_B(couple_state));
+        }
     }
 
 private:
