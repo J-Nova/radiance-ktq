@@ -4,7 +4,26 @@ All notable changes to `radiance-exl3-oot` are documented in this file.
 
 ## Unreleased
 
-- Planned for `exl3-2.4.1-r4`: continue `libr4d_hy4flash` delta pruning after config migration to explicit `libr4d` loading, plus additional stock `v2.4.1` parity items tracked in `docs/FEATURE_PARITY.md`.
+### Added
+- Added `tools/smoke_docker_oot.sh` to verify all 11 OOT plugins on stock `stilldeadcode/radiance:2.4.1` in bind-mount and `Dockerfile.overlay` runtime modes (`--user 1000:1000`, `rad-info --plugins`, `rad-schemas`, `radiance --help`, and `--dry-run`).
+- Added parameterized GPU check scripts `tools/gpu_check_kda_fusion.sh` (bailing KDA projection parity and speed across Unfused / Fg / QkvFg) and `tools/gpu_check_chaining_matrix.sh` (ABI 46 kernel chaining GPU ctests and `c1`/`c8` decode A/B checks), both with `--dry-run` support.
+- Added `plugins/hyv4flash_exl3/tests/hyv4flash_test.cpp` covering `rad_fake` `declare`/`step` across text trunk (`u5` trellis, `i8`, `bf16`), routed EXL3 MoE, Engram (`fp8_e4m3`), DFly2 (`IQ8R`), `kv_stream_ok` streaming, `HcProject` control vectors, and `pass_key()` edge cases.
+- Added host unit tests for `--weight-prefetch`, `--draft-coupling on` (coupled walks and unsupported-drafter refusals), and `rad_arch_probe()` capability assertions across all 7 architecture plugin test suites (`qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `hyv4flash`, `ricursive_exl3`).
+
+### Changed
+- Updated `examples/hy4-flash-tp2.yaml`, `examples/hy4-flash-tp4.yaml`, `examples/README.md`, and `plugins/libr4d_hy4flash/README.md` to specify `libr4d_hy4flash,libr4d,libavx,exl3i` ahead of Phase A pruning, while keeping all 124 existing stock ops in `libr4d_hy4flash.so` intact for backward compatibility.
+- Wired `pf_weight` / `prefetch_beside` (`--weight-prefetch`) on multi-rank runs across `bailing_exl3` (KDA, MLA, dense MLP, MoE), `nemotronh_exl3` (Mamba2, Attention, LatentMoE, LiLiCorr), and `ricursive_exl3` (Attention, MLP, DFlash2).
+- Wired `--draft-coupling on` across `qwen35_exl3` / `qwen35moe_exl3` (`MtpHeadEXL3` serial MTP), `gemma4_exl3` (`DFlash2`), `bailing_exl3` (`BailingMtpExl3` serial MTP), and `ricursive_exl3` (`DFlash2`); `DFlash1`, Gemma4 assistant heads, and `nemotronh_exl3` (`LiLiCorr`) refuse `--draft-coupling on` cleanly with `RAD_E_UNSUPPORTED`.
+- Removed dead fork leftovers from `plugins/hyv4flash_exl3`: deleted `hyv4flash_calib.h` and calibration hooks, dead routed-expert `kArmE4M3`/`kArmI8`/`expert_iqr` paths, dead `eg_pf` host prefetch buffers, and unreachable `s.kv_i8` branches, while keeping `(hyv4flash, "")` and existing `hy4-flash-exl3-v3-m*.rad` trunk (`u5` trellis, `i8`, `bf16`), Engram (`fp8_e4m3`), DFly2 (`IQ8R`), and routed EXL3-V3 (`exl3i`) paths intact.
+
+### Fixed
+- Fixed `MtpHeadEXL3` BF16 `lm_head` declaration in `qwen35_exl3` to emit `logits_gemm` (`RAD_F32`) instead of `gemm_nt` so `row_topk` receives `f32` logits, and added `draft_pass` bounds guards in `MtpHeadEXL3::step()` and `BailingMtpExl3::step_head()`.
+- Cleared tree drafting (`m.tree`) when `--draft-coupling on` is active in `gemma4_exl3` and `ricursive_exl3` DFlash2 declarations so tree mode and coupled sampling cannot conflict.
+- Added RAII `ProbeReset` cleanup for `probe_model` and rank/slot/null bounds guards in `hyv4flash.cpp` `step()` and `pass_key()`.
+- Hardened `Dockerfile.overlay` (strip dangling symlinks and normalize `0:0` / `a+rX` permissions) and `install.sh` (reject colon-separated `RADIANCE_HOME` without `--home` and guard `[ ! -L ... ]` before `ln -s`).
+
+### Docs
+- Updated `docs/FEATURE_PARITY.md` (`kv_stream_ok` corrected to `N/A` on dense-attention architectures, `pf_weight` and `--draft-coupling on` updated, `libr4d_hy4flash` config migration noted) and `docs/CLEANUP_AND_OWNERSHIP.md` (Phase A config migration, `hyv4flash_exl3` cleanup status, and probe/unit test coverage across all 7 architecture plugins).
 
 ## exl3-2.4.1-r3.1 (2026-12-02)
 
