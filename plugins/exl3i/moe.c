@@ -259,11 +259,13 @@ static int check(int op, int operand, const RadParam* p, int n_p, const RadEncod
     if (strcmp(enc->plane[sel[0]].role, exl3i_moe_role(pl)) != 0) return RAD_E_SHAPE;
     if (planes[0].rank != 2) return RAD_E_SHAPE;
     if (pl == EXL3I_MP_DN_SUH) {   /* down's suh: a plane of the DOWN weight [hidden, y_cols]; its rate is down's own */
-        if (ec != g.y_cols || planes[0].dtype != RAD_F16 || planes[0].shape[0] * planes[0].shape[1] != g.y_cols)
+        if (g.y_cols > ec || ec % 128 != 0 || planes[0].dtype != RAD_F16 ||
+            planes[0].shape[0] * planes[0].shape[1] != g.y_cols)
             return RAD_E_SHAPE;
     } else {
         if (em != g.m) return RAD_E_DTYPE;
-        if (er != g.N || ec != g.K || stacked != (op == EXL3I_MOE_GATE_UP)) return RAD_E_SHAPE;   /* whole experts */
+        if (g.N > er || g.K > ec || er % 128 != 0 || ec % 128 != 0 || stacked != (op == EXL3I_MOE_GATE_UP))
+            return RAD_E_SHAPE;
         if (pl == EXL3I_MP_RECORD) {
             if (planes[0].dtype != RAD_U32) return RAD_E_DTYPE;
             if (planes[0].shape[0] != g.N / 16 || planes[0].shape[1] != exl3i_row_words(g.K, em)) return RAD_E_SHAPE;

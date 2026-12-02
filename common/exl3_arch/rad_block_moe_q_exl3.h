@@ -373,6 +373,9 @@ struct MoeQEXL3 {
         rad_buf egu     = 0;   /* [rows * top_k, 2 * n_ff_exp] bf16 */
         ActQ  eff{};         /* [rows * top_k, n_ff_exp] */
         rad_buf edn     = 0;   /* [rows * top_k, n_embd]       bf16, in sorted order */
+        rad_buf gather_q8 = 0; /* optional rotated int8 codes written by moe_gather_inv_i8g */
+        rad_buf gather_s8 = 0; /* optional rotated int8 scales written by moe_gather_inv_i8g */
+        int64_t gather_g8 = 0; /* scale group for gather_q8 (128 or 256); 0 disables */
         /* back in token order, and the shared expert, one row per token */
         rad_buf moe     = 0;   /* [max_tok, n_embd]           bf16; separate routed output if needed */
         rad_buf sgu     = 0;   /* [max_tok, 2 * n_ff_shared]  bf16 */
@@ -458,8 +461,9 @@ struct MoeQEXL3 {
     bool            sh_gu_exl3 = false, sh_dn_exl3 = false;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
     /* `op_scatter` is moe_scatter_inv and `op_gather` moe_gather_inv: the sort writes `w.inv` and
-     * the gather reads it (Wire::inv). */
-    bool   scatter_inv = false, gather_inv = false;
+     * the gather reads it (Wire::inv). `gather_q8` is true when `op_gather` resolves to
+     * `moe_gather_inv_i8g`, writing rotated int8 codes and scales alongside the bf16 sum. */
+    bool   scatter_inv = false, gather_inv = false, gather_q8 = false;
     /* `router_topk_scatter`, if it resolves: topk and scatter in one launch. The pair is declared
      * either way, since the fused form is bounded by the sort's single workgroup and a prefill
      * chunk exceeds it. */
@@ -1747,6 +1751,27 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool separate_fp32_combine = shared && c.shared_fp32_combine &&
                                        (g.world > 1 || !c.shared_ungated);
     gfold = shared && !separate_fp32_combine;
+    gather_q8 = false;
+    const bool want_gather_q8 = w.gather_q8 && w.gather_s8 &&
+                                (w.gather_g8 == 128 || w.gather_g8 == 256) &&
+                                !shared && scatter_inv &&
+                                c.top_k == 16 && (g.n_embd % 256 == 0) &&
+                                std::strcmp(g.dtype, "bf16") == 0;
+    if (want_gather_q8 && rad_op_declared(b, "moe_gather_inv_i8g")) {
+        op_gather = RAD_OP(b, "moe_gather_inv_i8g",
+                           RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
+                                      RAD_INT("top_k", c.top_k), RAD_STR("dtype", g.dtype),
+                                      RAD_INT("group", w.gather_g8)),
+                           RAD_NOWEIGHTS);
+        if (op_gather) {
+            const rad_buf grd[3] = { w.edn, w.ew, w.inv };
+            const rad_buf gwr[3] = { w.gather_q8, w.gather_s8, w.h.x };
+            rad_op_reads (b, op_gather, grd, 3);
+            rad_op_writes(b, op_gather, gwr, 3);
+            gather_inv = true;
+            gather_q8 = true;
+        }
+    }
     for (int form = scatter_inv ? 0 : 1; form < 2 && !op_gather; ++form) {
         rad_buf grd[5] = { w.edn, w.ew, form ? w.sorted : w.inv, w.sout, w.sgate };
         rad_buf gwr[1] = { separate_fp32_combine ? w.moe : w.h.x };
@@ -2066,23 +2091,38 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     return RAD_OK;
 }
 
-/* ---- EXL3-V3 experts (expert_exl3i): plugin/exl3i's whole-expert ops over this rank's experts, the exl3i record
+/* ---- EXL3-V3 experts (expert_exl3i): plugin/exl3i's routed-expert ops over this rank's experts, the exl3i record
  * under the same op names AND the same schema as expert_exl3 (the rows apart by their constraints: the format's
  * rate in the dtype slot, codebook mad, a_rot = 0 -- a stock dtype value is refused by name).
  *
- * Every expert is whole on its rank (expert parallel, or one rank): gate_up [2 n_ff, n_embd] and down [n_embd, n_ff]
- * for every expert, in two parity tables (expert e at entry e / 2 of class e % 2). One run a plane -- gate_up's
- * record, suh, suh.1, svh; down's record, suh, svh -- each declared as the even experts then the odd ones, so a
- * (plane, class) table is RAD_WTAB(run[q * ne / 2], ne / 2). gate_up reads the bf16 normed input (one row a token)
- * and writes f16 h already rotated for down (h_rot 1, with down's suh run as its dn_suh table); down reads h in
- * the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
- * clamp are the op's (the shared stock schema's `limit` slot, gate_up only). */
+ * Each rank holds either whole experts (expert parallel, ep = (n_expert != n_expert_all), RAD_SHARD_NONE) or an
+ * even width shard of every expert (ep == false, F = F_all / world, F % 128 == 0): gate_up [2 * F, D] (or up
+ * [F, D]) and down [D, F], in two parity tables (expert e at entry e / 2 of class e % 2). One run a plane --
+ * gate_up's record, suh, suh.1, svh; down's record, suh, svh -- each declared as the even experts then the odd ones,
+ * so a (plane, class) table is RAD_WTAB(run[q * ne / 2], ne / 2). gate_up reads the bf16 normed input (one row a
+ * token) and writes f16 h already rotated for down (h_rot 1, with down's suh run as its dn_suh table); down reads h
+ * in the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
+ * clamp are the op's (the shared stock schema's `limit` slot, gate_up only).
+ *
+ * Stock Radiance v2.4.1 loader and tiering behavior for width-sharded views (RAD_ACCESS_CONDITIONAL +
+ * RAD_SHARD_ROW / RAD_SHARD_COL):
+ *   1. Single-plane decl_view declarations slice cleanly in share.cpp in element units: gate_up record and svh
+ *      use RAD_SHARD_ROW with 2 row_parts ({F/16, F/16} and {F, F} when !ep && world > 1) so each half slices
+ *      evenly by rank; ungated up record and svh use RAD_SHARD_ROW; down record and suh use RAD_SHARD_COL;
+ *      gate_up suh/suh.1 and down svh stay RAD_SHARD_NONE. F % 128 == 0 keeps F / 16 and exl3i_row_words(F, m)
+ *      exact across ranks.
+ *   2. In planner.cpp, Tier::VRAM (Site::Device) and Tier::HostPinned (Site::DeviceZeroCopy via host-pool-mib)
+ *      work with expert-profile and expert-pin-top on width-sharded views. Because every rank owns all
+ *      n_expert_all experts at 1/world width, grp_expert_slot(l, e, proj) maps 1:1 to global (layer, expert)
+ *      on all ranks and matches route_report's n_expert_all counts.
+ *   3. weight_file_direct() in planner.cpp returns false for sharded weights at world > 1 (and for non-identity
+ *      exl3i records), so Tier::SSD (--weights-disk-tier) stays unsupported, the same as EP. */
 inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     const int64_t ne = c.n_expert;
     const bool ep = c.n_expert != c.n_expert_all;
-    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0 || (!ep && g.world > 1)) {
-        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts are served whole on their rank (expert parallel, or "
-                        "one rank); this configuration slices every expert\n", l);
+    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
+        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts require even width shards or whole experts; "
+                        "uneven column slices are unsupported\n", l);
         return RAD_E_UNSUPPORTED;
     }
     if (!prot.empty() || c.calib || c.expert_rot || c.expert_w4) {
@@ -2104,6 +2144,9 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     const int64_t half = ne / 2, D = g.n_embd, F = c.n_ff_exp;
     const bool ung = c.ungated != 0;
     const int64_t gu = ung ? 1 : 2;
+    const int sh_row = ep ? RAD_SHARD_NONE : RAD_SHARD_ROW;
+    const int sh_col = ep ? RAD_SHARD_NONE : RAD_SHARD_COL;
+    const int gu_nparts = (!ep && g.world > 1 && !ung) ? 2 : 0;
     static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
     static const char* const dn_role[3] = { "record", "suh", "svh" };
     for (int proj = 0; proj < 2; ++proj) {
@@ -2116,6 +2159,10 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
             const bool rec = p == 0, per_row = std::strcmp(role, "svh") == 0;
             const int64_t rows = rec ? R / 16 : per_row ? R : 1;
             const int64_t cols = rec ? exl3i_row_words(C, xi_m[proj]) : per_row ? 1 : C;
+            const int shard = proj == 0 ? ((rec || per_row) ? sh_row : RAD_SHARD_NONE)
+                                        : (!per_row ? sh_col : RAD_SHARD_NONE);
+            const int n_parts = (proj == 0 && (rec || per_row)) ? gu_nparts : 0;
+            const int64_t parts[2] = { rec ? F / 16 : F, rec ? F / 16 : F };
             std::vector<rad_weight>& run = proj == 0 ? xi_gu[p] : xi_dn[p];
             run.clear();
             run.reserve((size_t)ne);
@@ -2127,7 +2174,8 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
                     const rad_weight h =
                         decl_view(b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role), weight.c_str(), role,
                                   rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16, {rows, cols},
-                                  RAD_ACCESS_CONDITIONAL, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, proj));
+                                  RAD_ACCESS_CONDITIONAL, shard, grp_expert_slot(l, (int)e, proj),
+                                  n_parts ? parts : nullptr, n_parts);
                     if (!h) return RAD_E_INVAL;
                     run.push_back(h);
                 }
@@ -2503,12 +2551,22 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
-        RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
-                    brows(gather_inv ? w.inv : w.sorted, rows * k),
-                    gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
-                    gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-                    brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) {
+        if (gather_q8)
+            RAD_ISSUE_N(c_, op_gather, rows,
+                        brows(w.edn, rows * k),
+                        brow_slice(w.ew, r0, rows, k),
+                        brows(w.inv, rows * k),
+                        brow_slice(w.gather_q8, r0, rows, g.n_embd),
+                        brow_slice(w.gather_s8, r0, rows, g.n_embd / w.gather_g8),
+                        brow_slice(w.h.x, r0, rows, g.n_embd));
+        else
+            RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
+                        brows(gather_inv ? w.inv : w.sorted, rows * k),
+                        gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                        gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                        brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    }
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);

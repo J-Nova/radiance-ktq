@@ -1322,6 +1322,239 @@ static void test_nt_uneven_spans(void) {
     printf("O uneven spans: %d checks\n", CHECKS - n0);
 }
 
+static void test_moe_width_sharded(void) {
+    const int n0 = CHECKS;
+    const RadKernelInfo* rgu = row_named("exl3i_moe_gate_up");
+    const RadKernelInfo* rdn = row_named("exl3i_moe_down");
+    const RadKernelInfo* rup = row_named("exl3i_moe_up");
+    const int64_t F_all = 1536, F_rank = 768, D = 512, E = 16, K_top = 4, M = 4;
+    const int m_gu = 48, m_dn = 64;
+    RadEncoding enc_gu, enc_up, enc_dn, enc_bad_r, enc_bad_c;
+    RadLayout L;
+    RadTensor pl, pl_bk;
+    int sel;
+    check(rgu && rdn && rup, "P: MoE rows present");
+    if (!rgu || !rdn || !rup) return;
+
+    check(exl3i_encoding_make(m_gu, EXL3I_CB_MAD, 1, 2 * F_all, D, &enc_gu) == RAD_OK, "P: make enc_gu");
+    check(exl3i_encoding_make(m_gu, EXL3I_CB_MAD, 0, F_all, D, &enc_up) == RAD_OK, "P: make enc_up");
+    check(exl3i_encoding_make(m_dn, EXL3I_CB_MAD, 0, D, F_all, &enc_dn) == RAD_OK, "P: make enc_dn");
+    check(exl3i_encoding_make(m_gu, EXL3I_CB_MAD, 0, 1600, D, &enc_bad_r) == RAD_OK, "P: make enc_bad_r");
+    check(exl3i_encoding_make(m_dn, EXL3I_CB_MAD, 0, D, 1600, &enc_bad_c) == RAD_OK, "P: make enc_bad_c");
+
+    const RadParam p_gu[] = {
+        RAD_INT("M", M), RAD_INT("N", 2 * F_rank), RAD_INT("K", D),
+        RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+        RAD_STR("dtype", "3"), RAD_STR("codebook", "mad"),
+        RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+    };
+    const RadParam p_up[] = {
+        RAD_INT("M", M), RAD_INT("N", F_rank), RAD_INT("K", D),
+        RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+        RAD_STR("dtype", "3"), RAD_STR("codebook", "mad"),
+        RAD_INT("h_rot", 1), RAD_STR("act", "relu2"),
+    };
+    const RadParam p_dn[] = {
+        RAD_INT("M", M), RAD_INT("N", D), RAD_INT("K", F_rank),
+        RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+        RAD_STR("dtype", "4"), RAD_STR("codebook", "mad"),
+        RAD_INT("h_rot", 1),
+    };
+    const int np_gu = (int)(sizeof p_gu / sizeof p_gu[0]);
+    const int np_up = (int)(sizeof p_up / sizeof p_up[0]);
+    const int np_dn = (int)(sizeof p_dn / sizeof p_dn[0]);
+
+    /* Round-trip layout / relayout / unrelayout for a single plane at per-rank shape. */
+    const int64_t rec_max = (2 * F_rank / 16) * exl3i_row_words(D, m_gu) * 4;
+    void* src_buf = amalloc((size_t)rec_max);
+    void* dst_buf = amalloc((size_t)rec_max);
+    void* bk_buf  = amalloc((size_t)rec_max);
+    {
+        size_t i;
+        uint32_t* u = (uint32_t*)src_buf;
+        for (i = 0; i < (size_t)(rec_max / 4); ++i) u[i] = rnd() ^ (rnd() << 16);
+    }
+
+    /* 1. gate_up width-sharded views (N_rank = 2 * F_rank, K = D, y_cols = F_rank). */
+    {
+        const struct { int opd, plane; uint32_t dt; int64_t r, c; const RadEncoding* e; const char* tag; } cases[] = {
+            { EXL3I_GU_RECORD, EXL3I_PLANE_RECORD, RAD_U32, (2 * F_rank) / 16, exl3i_row_words(D, m_gu), &enc_gu, "gu record" },
+            { EXL3I_GU_SUH,    EXL3I_PLANE_SUH,    RAD_F16, 1,                 D,                        &enc_gu, "gu suh" },
+            { EXL3I_GU_SUH1,   EXL3I_PLANE_SUH1,   RAD_F16, 1,                 D,                        &enc_gu, "gu suh.1" },
+            { EXL3I_GU_SVH,    EXL3I_PLANE_SVH,    RAD_F16, 2 * F_rank,        1,                        &enc_gu, "gu svh" },
+            { EXL3I_GU_DN_SUH, EXL3I_PLANE_SUH,    RAD_F16, 1,                 F_rank,                   &enc_dn, "gu dn_suh" },
+        };
+        int ci;
+        for (ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
+            const size_t pb = (size_t)(cases[ci].r * cases[ci].c * (cases[ci].dt == RAD_U32 ? 4 : 2));
+            memset(&pl, 0, sizeof pl);
+            pl.data = src_buf; pl.dtype = cases[ci].dt; pl.rank = 2;
+            pl.shape[0] = cases[ci].r; pl.shape[1] = cases[ci].c;
+            pl.stride[0] = cases[ci].c; pl.stride[1] = 1;
+            sel = cases[ci].plane;
+            check(rgu->layout(p_gu, np_gu, cases[ci].opd, cases[ci].e, &sel, &pl, 1, &L) == RAD_OK &&
+                  L.bytes == (int64_t)pb, cases[ci].tag);
+            check(rgu->relayout(p_gu, np_gu, cases[ci].opd, cases[ci].e, &sel, &pl, 1, dst_buf, L.bytes) == RAD_OK,
+                  cases[ci].tag);
+            pl_bk = pl;
+            pl_bk.data = bk_buf;
+            memset(bk_buf, 0, pb);
+            check(rgu->unrelayout(p_gu, np_gu, cases[ci].opd, cases[ci].e, &sel, dst_buf, L.bytes, &pl_bk, 1) == RAD_OK &&
+                  memcmp(bk_buf, src_buf, pb) == 0, cases[ci].tag);
+        }
+    }
+
+    /* 2. up width-sharded views (N_rank = F_rank, K = D, y_cols = F_rank). */
+    {
+        const struct { int opd, plane; uint32_t dt; int64_t r, c; const RadEncoding* e; const char* tag; } cases[] = {
+            { EXL3I_UP_RECORD, EXL3I_PLANE_RECORD, RAD_U32, F_rank / 16, exl3i_row_words(D, m_gu), &enc_up, "up record" },
+            { EXL3I_UP_SUH,    EXL3I_PLANE_SUH,    RAD_F16, 1,           D,                        &enc_up, "up suh" },
+            { EXL3I_UP_SVH,    EXL3I_PLANE_SVH,    RAD_F16, F_rank,      1,                        &enc_up, "up svh" },
+            { EXL3I_UP_DN_SUH, EXL3I_PLANE_SUH,    RAD_F16, 1,           F_rank,                   &enc_dn, "up dn_suh" },
+        };
+        int ci;
+        for (ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
+            const size_t pb = (size_t)(cases[ci].r * cases[ci].c * (cases[ci].dt == RAD_U32 ? 4 : 2));
+            memset(&pl, 0, sizeof pl);
+            pl.data = src_buf; pl.dtype = cases[ci].dt; pl.rank = 2;
+            pl.shape[0] = cases[ci].r; pl.shape[1] = cases[ci].c;
+            pl.stride[0] = cases[ci].c; pl.stride[1] = 1;
+            sel = cases[ci].plane;
+            check(rup->layout(p_up, np_up, cases[ci].opd, cases[ci].e, &sel, &pl, 1, &L) == RAD_OK &&
+                  L.bytes == (int64_t)pb, cases[ci].tag);
+            check(rup->relayout(p_up, np_up, cases[ci].opd, cases[ci].e, &sel, &pl, 1, dst_buf, L.bytes) == RAD_OK,
+                  cases[ci].tag);
+            pl_bk = pl;
+            pl_bk.data = bk_buf;
+            memset(bk_buf, 0, pb);
+            check(rup->unrelayout(p_up, np_up, cases[ci].opd, cases[ci].e, &sel, dst_buf, L.bytes, &pl_bk, 1) == RAD_OK &&
+                  memcmp(bk_buf, src_buf, pb) == 0, cases[ci].tag);
+        }
+    }
+
+    /* 3. down width-sharded views (N = D, K_rank = F_rank). */
+    {
+        const struct { int opd, plane; uint32_t dt; int64_t r, c; const char* tag; } cases[] = {
+            { EXL3I_DN_RECORD, EXL3I_PLANE_RECORD, RAD_U32, D / 16, exl3i_row_words(F_rank, m_dn), "dn record" },
+            { EXL3I_DN_SUH,    EXL3I_PLANE_SUH,    RAD_F16, 1,      F_rank,                        "dn suh" },
+            { EXL3I_DN_SVH,    EXL3I_PLANE_SVH,    RAD_F16, D,      1,                             "dn svh" },
+        };
+        int ci;
+        for (ci = 0; ci < (int)(sizeof cases / sizeof cases[0]); ++ci) {
+            const size_t pb = (size_t)(cases[ci].r * cases[ci].c * (cases[ci].dt == RAD_U32 ? 4 : 2));
+            memset(&pl, 0, sizeof pl);
+            pl.data = src_buf; pl.dtype = cases[ci].dt; pl.rank = 2;
+            pl.shape[0] = cases[ci].r; pl.shape[1] = cases[ci].c;
+            pl.stride[0] = cases[ci].c; pl.stride[1] = 1;
+            sel = cases[ci].plane;
+            check(rdn->layout(p_dn, np_dn, cases[ci].opd, &enc_dn, &sel, &pl, 1, &L) == RAD_OK &&
+                  L.bytes == (int64_t)pb, cases[ci].tag);
+            check(rdn->relayout(p_dn, np_dn, cases[ci].opd, &enc_dn, &sel, &pl, 1, dst_buf, L.bytes) == RAD_OK,
+                  cases[ci].tag);
+            pl_bk = pl;
+            pl_bk.data = bk_buf;
+            memset(bk_buf, 0, pb);
+            check(rdn->unrelayout(p_dn, np_dn, cases[ci].opd, &enc_dn, &sel, dst_buf, L.bytes, &pl_bk, 1) == RAD_OK &&
+                  memcmp(bk_buf, src_buf, pb) == 0, cases[ci].tag);
+        }
+    }
+
+    /* 4. Refusals: unaligned container extents, g.N > er, g.K > ec, g.y_cols > ec, wrong plane shapes, stacked mismatch. */
+    {
+        /* er % 128 != 0 */
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_U32; pl.rank = 2;
+        pl.shape[0] = F_rank / 16; pl.shape[1] = exl3i_row_words(D, m_gu);
+        sel = EXL3I_PLANE_RECORD;
+        check(rup->layout(p_up, np_up, EXL3I_UP_RECORD, &enc_bad_r, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: er % 128 != 0 refused");
+
+        /* ec % 128 != 0 on down and dn_suh */
+        pl.shape[0] = D / 16; pl.shape[1] = exl3i_row_words(F_rank, m_dn);
+        check(rdn->layout(p_dn, np_dn, EXL3I_DN_RECORD, &enc_bad_c, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: ec % 128 != 0 on down refused");
+        pl.dtype = RAD_F16; pl.shape[0] = 1; pl.shape[1] = F_rank;
+        sel = EXL3I_PLANE_SUH;
+        check(rgu->layout(p_gu, np_gu, EXL3I_GU_DN_SUH, &enc_bad_c, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: ec % 128 != 0 on dn_suh refused");
+
+        /* g.N > er */
+        {
+            const RadParam p_big_n[] = {
+                RAD_INT("M", M), RAD_INT("N", F_all + 128), RAD_INT("K", D),
+                RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+                RAD_STR("dtype", "3"), RAD_STR("codebook", "mad"),
+                RAD_INT("h_rot", 1), RAD_STR("act", "relu2"),
+            };
+            pl.dtype = RAD_U32; pl.shape[0] = (F_all + 128) / 16; pl.shape[1] = exl3i_row_words(D, m_gu);
+            sel = EXL3I_PLANE_RECORD;
+            check(rup->layout(p_big_n, (int)(sizeof p_big_n / sizeof p_big_n[0]), EXL3I_UP_RECORD,
+                              &enc_up, &sel, &pl, 1, &L) == RAD_E_SHAPE, "P: g.N > er refused");
+        }
+
+        /* g.K > ec */
+        {
+            const RadParam p_big_k[] = {
+                RAD_INT("M", M), RAD_INT("N", D), RAD_INT("K", F_all + 128),
+                RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+                RAD_STR("dtype", "4"), RAD_STR("codebook", "mad"),
+                RAD_INT("h_rot", 1),
+            };
+            pl.dtype = RAD_U32; pl.shape[0] = D / 16; pl.shape[1] = exl3i_row_words(F_all + 128, m_dn);
+            sel = EXL3I_PLANE_RECORD;
+            check(rdn->layout(p_big_k, (int)(sizeof p_big_k / sizeof p_big_k[0]), EXL3I_DN_RECORD,
+                              &enc_dn, &sel, &pl, 1, &L) == RAD_E_SHAPE, "P: g.K > ec refused");
+        }
+
+        /* g.y_cols > ec */
+        {
+            const RadParam p_big_y[] = {
+                RAD_INT("M", M), RAD_INT("N", 2 * (F_all + 128)), RAD_INT("K", D),
+                RAD_INT("n_expert", E), RAD_INT("top_k", K_top),
+                RAD_STR("dtype", "3"), RAD_STR("codebook", "mad"),
+                RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+            };
+            pl.dtype = RAD_F16; pl.shape[0] = 1; pl.shape[1] = F_all + 128;
+            sel = EXL3I_PLANE_SUH;
+            check(rgu->layout(p_big_y, (int)(sizeof p_big_y / sizeof p_big_y[0]), EXL3I_GU_DN_SUH,
+                              &enc_dn, &sel, &pl, 1, &L) == RAD_E_SHAPE, "P: g.y_cols > ec refused");
+        }
+
+        /* Wrong planes[0].shape (unsharded container shape passed for a sharded view) */
+        pl.dtype = RAD_U32; pl.shape[0] = (2 * F_all) / 16; pl.shape[1] = exl3i_row_words(D, m_gu);
+        sel = EXL3I_PLANE_RECORD;
+        check(rgu->layout(p_gu, np_gu, EXL3I_GU_RECORD, &enc_gu, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: wrong gate_up record shape refused");
+
+        pl.dtype = RAD_U32; pl.shape[0] = D / 16; pl.shape[1] = exl3i_row_words(F_all, m_dn);
+        check(rdn->layout(p_dn, np_dn, EXL3I_DN_RECORD, &enc_dn, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: wrong down record shape refused");
+
+        pl.dtype = RAD_F16; pl.shape[0] = 1; pl.shape[1] = F_all;
+        sel = EXL3I_PLANE_SUH;
+        check(rgu->layout(p_gu, np_gu, EXL3I_GU_DN_SUH, &enc_dn, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: wrong dn_suh shape refused");
+        check(rdn->layout(p_dn, np_dn, EXL3I_DN_SUH, &enc_dn, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: wrong down suh shape refused");
+
+        pl.dtype = RAD_F16; pl.shape[0] = 2 * F_all; pl.shape[1] = 1;
+        sel = EXL3I_PLANE_SVH;
+        check(rgu->layout(p_gu, np_gu, EXL3I_GU_SVH, &enc_gu, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: wrong gate_up svh shape refused");
+
+        /* Stacked mismatch: stacked=0 encoding passed to gate_up */
+        pl.dtype = RAD_U32; pl.shape[0] = F_rank / 16; pl.shape[1] = exl3i_row_words(D, m_gu);
+        sel = EXL3I_PLANE_RECORD;
+        check(rup->layout(p_up, np_up, EXL3I_UP_RECORD, &enc_gu, &sel, &pl, 1, &L) == RAD_E_SHAPE,
+              "P: stacked mismatch on up refused");
+    }
+
+    free(src_buf);
+    free(dst_buf);
+    free(bk_buf);
+    printf("P MoE width-sharded layout: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1335,6 +1568,7 @@ int main(void) {
     test_mad();
     test_row_flags();
     test_nt_uneven_spans();
+    test_moe_width_sharded();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

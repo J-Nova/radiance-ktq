@@ -1045,12 +1045,371 @@ static void test_hyv4flash_ffn_shared_side() {
     std::printf("  -> OK\n");
 }
 
+static void test_moe_exl3i_width_sharded() {
+    std::printf("[TEST] Checking MoeQEXL3 width-sharded EXL3-V3 experts and refusals...\n");
+    using rad::arch::Geom;
+    using rad::arch::Names;
+    using rad::exl3::MoeQEXL3;
+
+    auto make_gated_builder = [](int64_t ne, int64_t F_all, int64_t D) {
+        RadBuilder b{};
+        RadEncoding enc_gu{}, enc_dn{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * F_all, D, &enc_gu) == RAD_OK);
+        assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, D, F_all, &enc_dn) == RAD_OK);
+        for (int64_t e = 0; e < ne; ++e) {
+            const std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            b.encs.push_back({ gun, enc_gu });
+            b.encs.push_back({ dnn, enc_dn });
+            b.shapes[gun] = { 2 * F_all, D };
+            b.shapes[dnn] = { D, F_all };
+        }
+        return b;
+    };
+
+    auto make_wire = [](RadBuilder* b, const Geom& g, const MoeQEXL3::Config& c) {
+        MoeQEXL3::Wire w{};
+        w.x = rad::arch::decl_b(b, "x", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.h.x = rad::arch::decl_b(b, "hx", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.logits = rad::arch::decl_b(b, "logits", RAD_F32, { g.max_tok, c.n_expert_all });
+        w.ids = rad::arch::decl_b(b, "ids", RAD_I32, { g.max_tok, c.top_k });
+        w.ew = rad::arch::decl_b(b, "ew", RAD_F32, { g.max_tok, c.top_k });
+        w.eoff = rad::arch::decl_b(b, "eoff", RAD_I32, { c.n_expert + 1 });
+        w.ecnt = rad::arch::decl_b(b, "ecnt", RAD_I32, { c.n_expert });
+        w.sorted = rad::arch::decl_b(b, "sorted", RAD_I32, { c.rows * c.top_k });
+        w.inv = rad::arch::decl_b(b, "inv", RAD_I32, { c.rows * c.top_k });
+        w.edn = rad::arch::decl_b(b, "edn", RAD_BF16, { c.rows * c.top_k, g.n_embd });
+        return w;
+    };
+
+    /* 1. Gated width-sharded TP2 (F_all=1536 -> F=768, D=512). */
+    {
+        const int64_t NE = 8, F_all = 1536, F = 768, D = 512, TOPK = 4, ROWS = 16;
+        RadBuilder b = make_gated_builder(NE, F_all, D);
+        Names nm;
+        Geom g{};
+        g.n_embd = D;
+        g.max_tok = 16;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        g.world = 2;
+        g.rank = 1;
+
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE;
+        src.cfg.n_expert_all = NE;
+        src.cfg.expert_base = 0;
+        src.cfg.probed_expert = 0;
+        src.cfg.top_k = TOPK;
+        src.cfg.n_ff_exp = F;
+        src.cfg.sigmoid_router = 1;
+        src.cfg.no_reduce = 1;
+        src.cfg.rows = ROWS;
+        src.norm = nullptr;
+        src.shared = nullptr;
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        assert(src.cfg.expert_exl3i == 1);
+
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+
+        assert((int)moe.xi_gu[0].size() == NE && (int)moe.xi_dn[0].size() == NE);
+        for (int64_t i = 0; i < NE; ++i) {
+            const RecWeight& gu_rec = b.weights[moe.xi_gu[0][(size_t)i] - 1];
+            const RecWeight& gu_suh = b.weights[moe.xi_gu[1][(size_t)i] - 1];
+            const RecWeight& gu_su1 = b.weights[moe.xi_gu[2][(size_t)i] - 1];
+            const RecWeight& gu_svh = b.weights[moe.xi_gu[3][(size_t)i] - 1];
+            assert(gu_rec.d.shard == RAD_SHARD_ROW && gu_rec.d.n_row_parts == 2);
+            assert(gu_rec.d.row_parts[0] == F / 16 && gu_rec.d.row_parts[1] == F / 16);
+            assert(gu_rec.d.shape[0] == (2 * F) / 16 && gu_rec.d.shape[1] == exl3i_row_words(D, 48));
+            assert(gu_suh.d.shard == RAD_SHARD_NONE && gu_suh.d.n_row_parts == 0 && gu_suh.d.shape[1] == D);
+            assert(gu_su1.d.shard == RAD_SHARD_NONE && gu_su1.d.n_row_parts == 0 && gu_su1.d.shape[1] == D);
+            assert(gu_svh.d.shard == RAD_SHARD_ROW && gu_svh.d.n_row_parts == 2);
+            assert(gu_svh.d.row_parts[0] == F && gu_svh.d.row_parts[1] == F && gu_svh.d.shape[0] == 2 * F);
+
+            const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)i] - 1];
+            const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)i] - 1];
+            const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)i] - 1];
+            assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
+            assert(dn_rec.d.shape[0] == D / 16 && dn_rec.d.shape[1] == exl3i_row_words(F, 64));
+            assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0 && dn_suh.d.shape[1] == F);
+            assert(dn_svh.d.shard == RAD_SHARD_NONE && dn_svh.d.n_row_parts == 0 && dn_svh.d.shape[0] == D);
+        }
+
+        auto k = rad_fake::kit(b, { 4 }, {});
+        RadCtx c{};
+        c.b = &b; c.batch = &k->b; c.rank = 1; c.world = 2;
+        moe.step(&c, &k->b);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+    }
+
+    /* 2. Ungated width-sharded TP2 (F_all=512 -> F=256, D=1024). */
+    {
+        const int64_t NE = 8, F_all = 512, F = 256, D = 1024, TOPK = 4, ROWS = 16;
+        RadBuilder b{};
+        RadEncoding enc_up{}, enc_dn{};
+        assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, F_all, D, &enc_up) == RAD_OK);
+        assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, D, F_all, &enc_dn) == RAD_OK);
+        for (int64_t e = 0; e < NE; ++e) {
+            const std::string upn = "blk.0.ffn_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            b.encs.push_back({ upn, enc_up });
+            b.encs.push_back({ dnn, enc_dn });
+            b.shapes[upn] = { F_all, D };
+            b.shapes[dnn] = { D, F_all };
+        }
+        Names nm;
+        Geom g{};
+        g.n_embd = D;
+        g.max_tok = 16;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        g.world = 2;
+        g.rank = 0;
+
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE;
+        src.cfg.n_expert_all = NE;
+        src.cfg.top_k = TOPK;
+        src.cfg.n_ff_exp = F;
+        src.cfg.ungated = 1;
+        src.cfg.sigmoid_router = 1;
+        src.cfg.no_reduce = 1;
+        src.cfg.rows = ROWS;
+        src.norm = nullptr;
+        src.shared = nullptr;
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+
+        for (int64_t i = 0; i < NE; ++i) {
+            const RecWeight& up_rec = b.weights[moe.xi_gu[0][(size_t)i] - 1];
+            const RecWeight& up_suh = b.weights[moe.xi_gu[1][(size_t)i] - 1];
+            const RecWeight& up_svh = b.weights[moe.xi_gu[2][(size_t)i] - 1];
+            assert(up_rec.d.shard == RAD_SHARD_ROW && up_rec.d.n_row_parts == 0 && up_rec.d.shape[0] == F / 16);
+            assert(up_suh.d.shard == RAD_SHARD_NONE && up_suh.d.n_row_parts == 0 && up_suh.d.shape[1] == D);
+            assert(up_svh.d.shard == RAD_SHARD_ROW && up_svh.d.n_row_parts == 0 && up_svh.d.shape[0] == F);
+
+            const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)i] - 1];
+            const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)i] - 1];
+            const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)i] - 1];
+            assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
+            assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0 && dn_suh.d.shape[1] == F);
+            assert(dn_svh.d.shard == RAD_SHARD_NONE && dn_svh.d.n_row_parts == 0 && dn_svh.d.shape[0] == D);
+        }
+    }
+
+    /* 3. TP1 keeps n_row_parts == 0; EP keeps RAD_SHARD_NONE on all planes. */
+    {
+        const int64_t NE = 8, F_all = 512, D = 512, TOPK = 4, ROWS = 16;
+        RadBuilder b = make_gated_builder(NE, F_all, D);
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.max_tok = 16; g.dtype = "bf16"; g.w_bf16 = true; g.world = 1; g.rank = 0;
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE; src.cfg.n_expert_all = NE; src.cfg.top_k = TOPK; src.cfg.n_ff_exp = F_all;
+        src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = ROWS;
+        src.router = "blk.0.ffn_gate_inp.weight"; src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(b.weights[moe.xi_gu[0][0] - 1].d.n_row_parts == 0);
+        assert(b.weights[moe.xi_gu[3][0] - 1].d.n_row_parts == 0);
+    }
+    {
+        const int64_t NE = 8, F_all = 512, D = 512, TOPK = 4, ROWS = 16;
+        RadBuilder b = make_gated_builder(NE, F_all, D);
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.max_tok = 16; g.dtype = "bf16"; g.w_bf16 = true; g.world = 2; g.rank = 1;
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE / 2; src.cfg.n_expert_all = NE; src.cfg.expert_base = NE / 2;
+        src.cfg.probed_expert = src.cfg.expert_base;
+        src.cfg.top_k = TOPK; src.cfg.n_ff_exp = F_all;
+        src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = ROWS;
+        src.router = "blk.0.ffn_gate_inp.weight"; src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        for (int p = 0; p < 4; ++p)
+            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+        for (int p = 0; p < 3; ++p)
+            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
+    }
+
+    /* 4. Refusals: ff_hi > 0, ff_hi4 > 0, and n_ff_exp % 128 != 0. */
+    auto expect_refusal = [&](int64_t F, bool set_hi2, bool set_hi4, int want_rc) {
+        const int64_t NE = 8, D = 512, TOPK = 4, ROWS = 16;
+        RadBuilder b = make_gated_builder(NE, 768, D);
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.max_tok = 16; g.dtype = "bf16"; g.w_bf16 = true; g.world = 4; g.rank = 0;
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE; src.cfg.n_expert_all = NE; src.cfg.top_k = TOPK; src.cfg.n_ff_exp = F;
+        if (set_hi2) {
+            src.cfg.ff_lo[0] = 0; src.cfg.ff_hi[0] = F;
+            src.cfg.ff_lo[1] = 0; src.cfg.ff_hi[1] = F;
+        }
+        if (set_hi4) {
+            for (int q = 0; q < 4; ++q) { src.cfg.ff_lo4[q] = 0; src.cfg.ff_hi4[q] = F; }
+        }
+        src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = ROWS;
+        src.router = "blk.0.ffn_gate_inp.weight"; src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        const int rc = rad_fake::stderr_of_rc([&] {
+            return moe.declare(&b, nm, g, 0, w, src, false, false);
+        });
+        assert(rc == want_rc);
+    };
+    expect_refusal(256, true, false, RAD_E_UNSUPPORTED);
+    expect_refusal(256, false, true, RAD_E_UNSUPPORTED);
+    expect_refusal(192, false, false, RAD_E_INVAL);
+    {
+        RadBuilder b = make_gated_builder(8, 768, 512);
+        Names nm;
+        Geom g{};
+        g.n_embd = 512; g.max_tok = 16; g.dtype = "bf16"; g.w_bf16 = true; g.world = 4; g.rank = 0;
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = 8; src.cfg.n_expert_all = 8; src.cfg.top_k = 4; src.cfg.n_ff_exp = 256;
+        src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = 16;
+        src.router = "blk.0.ffn_gate_inp.weight"; src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        moe.c.n_ff_exp = 192;
+        assert(moe.declare_exl3i(&b, nm, 0) == RAD_E_SHAPE);
+    }
+
+    std::printf("  -> OK\n");
+}
+
+static void test_moe_gather_q8() {
+    std::printf("[TEST] Checking MoeQEXL3 gather_q8 (moe_gather_inv_i8g 3R/3W + fallback)...\n");
+    using rad::arch::Geom;
+    using rad::arch::Names;
+    using rad::exl3::MoeQEXL3;
+
+    auto run_cfg = [](int64_t g8, int64_t top_k, bool declare_op) {
+        const int64_t NE = 16, F = 256, D = 512, ROWS = 16;
+        RadBuilder b{};
+        if (!declare_op) b.undeclared.insert("moe_gather_inv_i8g");
+        RadEncoding enc_gu{}, enc_dn{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * F, D, &enc_gu) == RAD_OK);
+        assert(exl3i_encoding_make(64, EXL3I_CB_MAD, 0, D, F, &enc_dn) == RAD_OK);
+        for (int64_t e = 0; e < NE; ++e) {
+            const std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.0.ffn_down_exps." + std::to_string(e) + ".weight";
+            b.encs.push_back({ gun, enc_gu });
+            b.encs.push_back({ dnn, enc_dn });
+            b.shapes[gun] = { 2 * F, D };
+            b.shapes[dnn] = { D, F };
+        }
+        Names nm;
+        Geom g{};
+        g.n_embd = D; g.max_tok = 32; g.dtype = "bf16"; g.w_bf16 = true; g.world = 1; g.rank = 0;
+
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = NE; src.cfg.n_expert_all = NE;
+        src.cfg.top_k = top_k; src.cfg.n_ff_exp = F;
+        src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = ROWS;
+        src.norm = nullptr; src.shared = nullptr;
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+
+        MoeQEXL3::Wire w{};
+        w.x = rad::arch::decl_b(&b, "x", RAD_BF16, { g.max_tok, D }, RAD_BUF_PERSIST);
+        w.h.x = rad::arch::decl_b(&b, "hx", RAD_BF16, { g.max_tok, D }, RAD_BUF_PERSIST);
+        w.logits = rad::arch::decl_b(&b, "logits", RAD_F32, { g.max_tok, NE });
+        w.ids = rad::arch::decl_b(&b, "ids", RAD_I32, { g.max_tok, top_k });
+        w.ew = rad::arch::decl_b(&b, "ew", RAD_F32, { g.max_tok, top_k });
+        w.eoff = rad::arch::decl_b(&b, "eoff", RAD_I32, { NE + 1 });
+        w.ecnt = rad::arch::decl_b(&b, "ecnt", RAD_I32, { NE });
+        w.sorted = rad::arch::decl_b(&b, "sorted", RAD_I32, { ROWS * top_k });
+        w.inv = rad::arch::decl_b(&b, "inv", RAD_I32, { ROWS * top_k });
+        w.edn = rad::arch::decl_b(&b, "edn", RAD_BF16, { ROWS * top_k, D });
+        w.gather_q8 = rad::arch::decl_b(&b, "gq8", RAD_I8, { g.max_tok, D });
+        w.gather_s8 = rad::arch::decl_b(&b, "gs8", RAD_F32, { g.max_tok, g8 > 0 ? D / g8 : 1 });
+        w.gather_g8 = g8;
+
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(b.asked_undeclared.empty());
+        assert(moe.gather_inv);
+
+        const bool expect_q8 = declare_op && (g8 == 128 || g8 == 256) && top_k == 16;
+        assert(moe.gather_q8 == expect_q8);
+        if (expect_q8) {
+            const RecOp* go = rad_fake::find_op(b, "moe_gather_inv_i8g");
+            assert(go && !rad_fake::find_op(b, "moe_gather_inv") && !rad_fake::find_op(b, "moe_gather"));
+            assert(go->reads.size() == 3 && go->reads[0] == w.edn && go->reads[1] == w.ew && go->reads[2] == w.inv);
+            assert(go->writes.size() == 3 && go->writes[0] == w.gather_q8 &&
+                   go->writes[1] == w.gather_s8 && go->writes[2] == w.h.x);
+            assert(rad_fake::pint(go, "group") == g8 && rad_fake::pint(go, "top_k") == 16 &&
+                   rad_fake::pint(go, "n") == D && rad_fake::pstr(go, "dtype") == "bf16");
+        } else {
+            assert(!rad_fake::find_op(b, "moe_gather_inv_i8g"));
+            assert(rad_fake::find_op(b, "moe_gather_inv") != nullptr);
+        }
+
+        /* Single-pass step (T = 4) and multi-pass step_rows (T = 24 > ROWS = 16). */
+        auto kd = rad_fake::kit(b, { 4 }, {});
+        RadCtx cd{};
+        cd.b = &b; cd.batch = &kd->b; cd.rank = 0; cd.world = 1;
+        moe.step(&cd, &kd->b);
+        if (expect_q8) {
+            const RecIssue* gi = rad_fake::issue_of(b, cd, "moe_gather_inv_i8g");
+            assert(gi && gi->opd.size() == 6);
+            assert(gi->opd[3].handle == w.gather_q8 && gi->opd[4].handle == w.gather_s8 &&
+                   gi->opd[4].cols == D / g8 && gi->opd[5].handle == w.h.x);
+        } else {
+            assert(rad_fake::issue_of(b, cd, "moe_gather_inv") != nullptr);
+        }
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cd })) == 0);
+
+        auto kp = rad_fake::kit(b, {}, { 24 });
+        RadCtx cp{};
+        cp.b = &b; cp.batch = &kp->b; cp.rank = 0; cp.world = 1;
+        moe.step_rows(&cp, kp->b.n_tok);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cp })) == 0);
+    };
+
+    run_cfg(256, 16, true);
+    run_cfg(128, 16, true);
+    run_cfg(256, 16, false);   /* undeclared op -> clean fallback to moe_gather_inv */
+    run_cfg(64,  16, true);    /* unsupported group -> fallback to moe_gather_inv */
+    run_cfg(256, 8,  true);    /* top_k != 16 -> fallback to moe_gather_inv */
+    std::printf("  -> OK\n");
+}
+
 int main() {
     test_decl_exl3_weight_span_col();
     test_decl_exl3_weight_span_row_parts();
     test_moe_exl3i_ungated();
     test_moe_side_ops_tp_and_multipass();
     test_hyv4flash_ffn_shared_side();
+    test_moe_exl3i_width_sharded();
+    test_moe_gather_q8();
     std::printf("PASS\n");
     return 0;
 }

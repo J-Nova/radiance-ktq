@@ -107,13 +107,15 @@ struct DevOp {
 };
 
 static int build_dev(const Case& c, int op, bool stacked, bool one_class, const RadTensor& x, const RadTensor& y,
-                     Arena& ar, DevOp* d, const HostOp& ho, bool verify_unrelayout = true, bool chain = false) {
+                     Arena& ar, DevOp* d, const HostOp& ho, bool verify_unrelayout = true, bool chain = false,
+                     int64_t container_W = 0) {
     const bool gate_up = op == EXL3I_MOE_GATE_UP;
     const bool is_up = op == EXL3I_MOE_UP;
     const bool first_proj = gate_up || is_up;
     const RadKernelInfo* row = gate_up ? PI.gu : is_up ? PI.up : PI.dn;
     const Exl3iMoePos* at = exl3i_moe_positions(op);
     const int64_t N = gate_up ? 2 * c.W : is_up ? c.W : c.D, K = first_proj ? c.D : c.W, ne = c.rt.n_expert;
+    const int64_t enc_W = container_W > 0 ? container_W : c.W;
     d->p = ho.p;
     if (chain) d->p.push_back(RAD_INT("chain", 1));
     d->t.assign((size_t)at->n_opd, RadTensor{});
@@ -122,8 +124,8 @@ static int build_dev(const Case& c, int op, bool stacked, bool one_class, const 
     d->t[(size_t)at->sorted] = vec_t(ar.up(c.rt.sorted.data(), (size_t)c.rt.T * 4), RAD_I32, c.rt.T);
     d->t[(size_t)at->offset] = vec_t(ar.up(c.rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
     RadEncoding enc_gu, enc_dn;
-    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * c.W : c.W, c.D, &enc_gu) != RAD_OK ||
-        exl3i_encoding_make(c.m, EXL3I_CB_MAD, 0, c.D, c.W, &enc_dn) != RAD_OK)
+    if (exl3i_encoding_make(c.m, EXL3I_CB_MAD, gate_up ? 1 : 0, gate_up ? 2 * enc_W : enc_W, c.D, &enc_gu) != RAD_OK ||
+        exl3i_encoding_make(c.m, EXL3I_CB_MAD, 0, c.D, enc_W, &enc_dn) != RAD_OK)
         return RAD_E_INVAL;
     const int n_class = one_class ? 1 : 2;
     for (int cl = 0; cl < n_class; ++cl)
@@ -209,7 +211,7 @@ struct DevRun {
 };
 
 static DevRun run_dev(const Case& c, bool stacked, bool one_class, const std::vector<uint16_t>* h_in = nullptr,
-                      bool chain = false) {
+                      bool chain = false, int64_t container_W = 0) {
     DevRun r;
     Arena ar;
     const int64_t T = c.rt.T;
@@ -227,8 +229,10 @@ static DevRun run_dev(const Case& c, bool stacked, bool one_class, const std::ve
     build_op(c, first_op, false, one_class, tx, th, &hg);
     build_op(c, EXL3I_MOE_DOWN, false, one_class, th, ty, &hd);
     DevOp g, d;
-    if ((r.rc = build_dev(c, first_op, stacked, one_class, tx, th, ar, &g, hg, true, chain)) != RAD_OK) return r;
-    if ((r.rc = build_dev(c, EXL3I_MOE_DOWN, stacked, one_class, th, ty, ar, &d, hd, true, chain)) != RAD_OK) return r;
+    if ((r.rc = build_dev(c, first_op, stacked, one_class, tx, th, ar, &g, hg, true, chain, container_W)) != RAD_OK)
+        return r;
+    if ((r.rc = build_dev(c, EXL3I_MOE_DOWN, stacked, one_class, th, ty, ar, &d, hd, true, chain, container_W)) != RAD_OK)
+        return r;
     if ((r.rc = launch(first_row, g)) != RAD_OK) return r;
     HIPCHECK(hipDeviceSynchronize());
     HIPCHECK(hipMemcpy(r.h.data(), dh, r.h.size() * 2, hipMemcpyDeviceToHost));
@@ -461,6 +465,11 @@ static void test_values_suite(bool strict, const char* mode_label) {
         std::snprintf(nm, sizeof nm, "A up m%d tok17 bf16 W384", m);
         run_case(nm, make_case(m, 384, 256, 9, 4, 17, 0, 1, 3, 16, 2, true, true), strict, mode_label, &st);
     }
+    // Width-sharded Hy4 / Ling geometries (W_moe = 768 and W_moe = 384, D = 512).
+    run_case("A W768 D512 k16 tok2", make_case(48, 768, 512, 16, 16, 2, 0, 1, 0, 0, 0), strict, mode_label, &st, nullptr, true);
+    run_case("A W768 D512 k16 tok8", make_case(64, 768, 512, 16, 16, 8, 0, 1, 0, 0, 0), strict, mode_label, &st, nullptr, true);
+    run_case("A W384 D512 k8 tok2", make_case(56, 384, 512, 16, 8, 2, 0, 1, 0, 0, 0), strict, mode_label, &st, nullptr, true);
+    run_case("A W384 D512 k8 tok16", make_case(64, 384, 512, 16, 8, 16, 0, 1, 0, 0, 0), strict, mode_label, &st, nullptr, true);
     if (strict) {
         std::printf("A values [%s]: %ld cases, %ld sorted rows; max |err| / max |ref|: h %.3g, y(ref h) %.3g, "
                     "pair y %.3g (bounds: h 1/256 = 0.0039, y 1/128 = 0.0078)\n",
@@ -749,6 +758,11 @@ static void test_multimode_suite() {
     // Exercise auto->dot/a8 (W>=1024, T<=64) and auto->i8 (W<1024, m%16==0, T>=128) tight checks.
     check_multi("M auto dot W1024 T4", make_case(64, 1024, 256, 4, 2, 2, 0), "decode", true, true);
     check_multi("M auto i8 W128 T128", make_case(64, 128, 256, 8, 4, 32, 0), "prefill", true, false);
+    // Width-sharded Hy4 / Ling geometries (W_moe = 768 and W_moe = 384, D = 512) across decode and T=128.
+    check_multi("M W768 D512 k16 tok2", make_case(48, 768, 512, 16, 16, 2, 0), "decode", true, false);
+    check_multi("M W768 D512 k16 tok8", make_case(64, 768, 512, 16, 16, 8, 0), "prefill", true, false);
+    check_multi("M W384 D512 k8 tok2", make_case(56, 384, 512, 16, 8, 2, 0), "decode", true, false);
+    check_multi("M W384 D512 k8 tok16", make_case(64, 384, 512, 16, 8, 16, 0), "prefill", true, false);
 
     // Rate coverage across decode (<= kDotRows) and prefill (> kDotRows).
     for (int m : {32, 40, 48, 56, 64, 72, 80, 96, 128, 8, 122}) {
@@ -1131,6 +1145,67 @@ static void test_refusals() {
             }
         }
     }
+    // Width-sharded container encodings (W_all = 1536, D = 512) launched at TP2 (W = 768) and TP4 (W = 384)
+    // plus layout/unrelayout checks and width-sharded refusals.
+    {
+        for (int64_t wrank : {768, 384}) {
+            Case cw = make_case(48, wrank, 512, 8, 4, 3, 0, 1, 0, 0, 0);
+            std::vector<uint16_t> h0, y0, h1, y1;
+            cw.h_rot = 0;
+            if (ref_pair(cw, false, false, &h0, &y0) != RAD_OK) { fail("C width-shard ref0"); continue; }
+            cw.h_rot = 1;
+            if (ref_pair(cw, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail("C width-shard ref1"); continue; }
+            cw.h_rot = 0;
+            const DevRun da = run_dev(cw, false, false, &h0, true, 1536);
+            cw.h_rot = 1;
+            const DevRun db = run_dev(cw, false, false, nullptr, true, 1536);
+            if (da.rc != RAD_OK || db.rc != RAD_OK) {
+                char s[160];
+                std::snprintf(s, sizeof s, "C width-shard W%lld launch: rc=%d/%d", (long long)wrank, da.rc, db.rc);
+                fail(s);
+            } else {
+                Stats ws;
+                char tag[64];
+                std::snprintf(tag, sizeof tag, "C width-shard W%lld (W_all=1536)", (long long)wrank);
+                check_rel_rms(tag, cw, da, db, h0, y0, h1, nullptr, nullptr, &ws);
+            }
+        }
+        RadEncoding enc_gu_all{}, enc_dn_all{}, enc_bad_er{};
+        if (exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 1536, 512, &enc_gu_all) == RAD_OK &&
+            exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 512, 1536, &enc_dn_all) == RAD_OK &&
+            exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 1600, 512, &enc_bad_er) == RAD_OK) {
+            const char r3[] = "3", r4[] = "4", cbm[] = "mad";
+            std::vector<RadParam> pgu = {
+                RAD_INT("M", 2), RAD_INT("N", 2 * 768), RAD_INT("K", 512),
+                RAD_INT("n_expert", 8), RAD_INT("top_k", 4), RAD_STR("dtype", r3),
+                RAD_STR("codebook", cbm), RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+            };
+            std::vector<RadParam> pdn = {
+                RAD_INT("M", 2), RAD_INT("N", 512), RAD_INT("K", 768),
+                RAD_INT("n_expert", 8), RAD_INT("top_k", 4), RAD_STR("dtype", r4),
+                RAD_STR("codebook", cbm), RAD_INT("h_rot", 1),
+            };
+            RadLayout L{};
+            int sel = EXL3I_PLANE_RECORD;
+            RadTensor pl_bad = mat_t(nullptr, RAD_U32, (2 * 768) / 16, exl3i_row_words(512, 48));
+            ++n;
+            if (PI.gu->layout(pgu.data(), (int)pgu.size(), EXL3I_GU_RECORD, &enc_bad_er, &sel, &pl_bad, 1, &L) != RAD_E_SHAPE)
+                fail("C width-shard: er % 128 != 0 not refused");
+            RadTensor pl_unsharded_suh = mat_t(nullptr, RAD_F16, 1, 1536);
+            sel = EXL3I_PLANE_SUH;
+            ++n;
+            if (PI.dn->layout(pdn.data(), (int)pdn.size(), EXL3I_DN_SUH, &enc_dn_all, &sel, &pl_unsharded_suh, 1, &L) != RAD_E_SHAPE)
+                fail("C width-shard: unsharded dn suh shape not refused");
+            ++n;
+            if (PI.gu->layout(pgu.data(), (int)pgu.size(), EXL3I_GU_DN_SUH, &enc_dn_all, &sel, &pl_unsharded_suh, 1, &L) != RAD_E_SHAPE)
+                fail("C width-shard: unsharded dn_suh shape not refused");
+            pgu[1] = RAD_INT("N", 2 * 1664);
+            RadTensor pl_big_y = mat_t(nullptr, RAD_F16, 1, 1664);
+            ++n;
+            if (PI.gu->layout(pgu.data(), (int)pgu.size(), EXL3I_GU_DN_SUH, &enc_dn_all, &sel, &pl_big_y, 1, &L) != RAD_E_SHAPE)
+                fail("C width-shard: g.y_cols > ec not refused");
+        }
+    }
     HIPCHECK(hipDeviceSynchronize());
     std::printf("C refusals: %d\n", n);
 }
@@ -1371,7 +1446,9 @@ static void run_bench() {
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
-        { "Hy4-flash TP2 (gu K3.0 / dn K4.0)", 48, 64, 1536, 1536, 256, 16, 1, 10.0 },
+        { "Hy4-flash TP2 width-shard (gu K3.0 / dn K4.0)", 48, 64,  768,  512, 512, 16, 1, 10.0 },
+        { "Hy4-flash TP4 width-shard (gu K3.0 / dn K4.0)", 48, 64,  384,  512, 512, 16, 1, 10.0 },
+        { "Hy4-flash TP2 EP (gu K3.0 / dn K4.0)",          48, 64, 1536, 1536, 256, 16, 1, 10.0 },
         { "Hy4-flash TP2 (K3.5)",              56, 56, 1536, 1536, 256, 16, 1, 10.0 },
         { "Hy4-flash TP2 (K4.0)",              64, 64, 1536, 1536, 256, 16, 1, 10.0 },
         { "Ling 3.0/3.1 TP2 (K4.0, lim=0)",    64, 64,  768, 2560, 256,  8, 1,  0.0 },
