@@ -20,9 +20,10 @@ static inline int64_t exl3i_moe_max_units(int64_t T, int64_t n_expert, int64_t r
 static inline int64_t exl3i_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t rw) {
     return ((EXL3I_MOE_UNIT_HEAD + 4 * exl3i_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
 }
-/* rows a unit: the decode form (one 16-row tile a workgroup, rows rotated in the workgroup) up to EXL3I_MOE_DEC_TOK
- * tokens a pass -- a run is at most the pass's tokens --, the prefill form past it. gate_up uses EXL3I_MOE_GU_MT = 2
- * tiles to stay inside the gfx1201 VGPR budget with 0 spills and <= 64 KiB LDS; down keeps EXL3I_MOE_MT = 4. */
+/* rows a unit: the decode form (one 16-row tile a workgroup, direct LDS run resolution without a units launch) up to
+ * EXL3I_MOE_DEC_TOK tokens a pass -- a run is at most the pass's tokens --, the prefill form past it. gate_up uses
+ * EXL3I_MOE_GU_MT = 2 tiles to stay inside the gfx1201 VGPR budget with 0 spills and <= 64 KiB LDS; down keeps
+ * EXL3I_MOE_MT = 4. */
 #define EXL3I_MOE_DEC_TOK 16
 #define EXL3I_MOE_MT 4
 #define EXL3I_MOE_GU_MT 2
@@ -36,17 +37,19 @@ static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
 
 typedef struct Exl3iMoe {
     Exl3iGemm q;         /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
-    int32_t*  units;     /* the unit table (scratch) */
+    int32_t*  units;     /* the unit table (prefill scratch) */
     int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
     int32_t   up;        /* 1 moe_exl3_up (one matrix, relu2, f16 h out), 0 otherwise */
     int32_t   rw;        /* rows a unit: 16 (decode form) or 16 EXL3I_MOE_MT (prefill form) */
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
     int32_t   chain;     /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint32_t  inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
 } Exl3iMoe;
 
-/* The launch (mad, the one codebook; exl3i_moe_mad.hip): the units kernel, the prep kernel (prefill form), the GEMM.
- * RAD_OK or a negative RAD_E_*; never allocates or synchronises. */
+/* The launch (mad, the one codebook; exl3i_moe_mad_*.hip): decode runs prep (when rot != 0) + GEMM with direct LDS
+ * run resolution; prefill runs units + prep (when rot != 0) + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
+ * synchronises. */
 int exl3i_launch_moe_mad(const Exl3iMoe* a, void* stream);
 
 #ifdef __cplusplus

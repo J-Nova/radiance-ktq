@@ -142,6 +142,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     q->rw = rw;
     q->max_units = (int32_t)exl3i_moe_max_units(T, g.n_expert, rw);
     q->rot = !(op == EXL3I_MOE_DOWN && g.h_rot);
+    q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) / (uint32_t)g.top_k) + 1u) : 0u;
     d->x = x->data;
     d->y = y->data;
     d->sorted = (const int32_t*)ts->data;
