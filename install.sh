@@ -9,6 +9,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${RADIANCE_PREFIX:-}"
 HOME_OUT="${RADIANCE_HOME:-}"
+HOME_EXPLICIT=0
 GPU_TARGETS="${EXL3_OOT_GFX12_TARGETS:-}"
 HOST_ONLY=0
 SKIP_TESTS=0
@@ -39,7 +40,7 @@ EOF
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --prefix) [ "$#" -ge 2 ] || { echo "ERROR: --prefix requires a value" >&2; exit 2; }; PREFIX="$2"; shift 2 ;;
-    --home) [ "$#" -ge 2 ] || { echo "ERROR: --home requires a value" >&2; exit 2; }; HOME_OUT="$2"; shift 2 ;;
+    --home) [ "$#" -ge 2 ] || { echo "ERROR: --home requires a value" >&2; exit 2; }; HOME_OUT="$2"; HOME_EXPLICIT=1; shift 2 ;;
     --gpu-targets) [ "$#" -ge 2 ] || { echo "ERROR: --gpu-targets requires a value" >&2; exit 2; }; GPU_TARGETS="$2"; shift 2 ;;
     --host-only) HOST_ONLY=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
@@ -55,6 +56,21 @@ if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: JOBS/--jobs must be a positive integer (got '$JOBS')" >&2
   exit 2
 fi
+
+if [ -z "$HOME_OUT" ]; then
+  HOME_OUT="${HOME}/.local/share/radiance"
+fi
+
+case "$HOME_OUT" in
+  *:*)
+    if [ "$HOME_EXPLICIT" -eq 0 ]; then
+      echo "ERROR: RADIANCE_HOME contains ':' ('$HOME_OUT'). Pass --home DIR to choose a single install directory." >&2
+    else
+      echo "ERROR: --home must be a single directory path without ':' (got '$HOME_OUT')." >&2
+    fi
+    exit 2
+    ;;
+esac
 
 # Auto-detect installed Radiance SDK prefix if not provided.
 if [ -z "$PREFIX" ]; then
@@ -74,10 +90,6 @@ if [ -z "$PREFIX" ]; then
   echo "ERROR: could not find an installed Radiance SDK (radianceConfig.cmake)." >&2
   echo "Pass --prefix /path/to/radiance-install or set RADIANCE_PREFIX." >&2
   exit 1
-fi
-
-if [ -z "$HOME_OUT" ]; then
-  HOME_OUT="${HOME}/.local/share/radiance"
 fi
 
 # Auto-detect gfx12 targets when HIP is enabled and no target was supplied.
@@ -136,7 +148,7 @@ if [ "$LINK_STOCK" -eq 1 ] && [ -d "$PREFIX/share/radiance" ]; then
       for so in "$PREFIX/share/radiance/$sub"/*.so; do
         [ -e "$so" ] || continue
         base="$(basename "$so")"
-        if [ ! -e "$HOME_OUT/$sub/$base" ]; then
+        if [ ! -e "$HOME_OUT/$sub/$base" ] && [ ! -L "$HOME_OUT/$sub/$base" ]; then
           ln -s "$so" "$HOME_OUT/$sub/$base"
         fi
       done

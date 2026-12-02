@@ -41,6 +41,13 @@ RUN set -eu; \
         cp -a /tmp/oot-src/. /opt/radiance-exl3-home/; \
         rm -rf /tmp/oot-src; \
     fi; \
+    find /opt/radiance-exl3-home -type l | while IFS= read -r lnk; do \
+        if [ ! -e "$lnk" ]; then \
+            rm -f "$lnk"; \
+        fi; \
+    done; \
+    chown -R 0:0 /opt/radiance-exl3-home; \
+    chmod -R a+rX /opt/radiance-exl3-home; \
     test -f /opt/radiance-exl3-home/kernels/exl3i.so
 
 FROM ${RADIANCE_IMAGE}
