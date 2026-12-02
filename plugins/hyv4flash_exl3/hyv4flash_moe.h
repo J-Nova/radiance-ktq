@@ -78,11 +78,15 @@ struct GatedMlp {
             gq.w_bf16 = false;
             act = GateQuantFP8{};
             /* Only the codes: nothing reads the bf16 product. */
-            if (act.declare(b, gq, gu, ff, ff_w, "silu", 0, false) != RAD_OK || !act.op) {
+            ActFP8 ffa = ff;
+            if (!ffa.x) ffa.x = gu; /* stock GateQuant::declare requires non-zero a.x even when bf16_out=false */
+            if (act.declare(b, gq, gu, ffa, ff_w, "silu", 0, false) != RAD_OK || !act.op || act.want_x) {
                 gfuse = false;
                 ff = ActFP8{};
                 ff.x = ff_buf;
                 act = GateQuantFP8{};
+            } else {
+                act.a.x = ff.x;
             }
         }
         /* The product plane (P-11b): only the unfused pair reads or writes it, so it is declared
@@ -477,8 +481,11 @@ struct Ffn {
                                         nm.ckpt("%s.shared_experts", mp), s.n_ff_shared_r, xf,
                                         w.sout, w.sgu, shared_ff ? *shared_ff : 0, &lat_in, in_codes,
                                         shared_ff, "moe.shared_ff"));
-            /* Shared arm runs sequentially after lat_out under stock ABI 46 MoeQEXL3 (byte-identical). */
-            shared_side = false;
+            /* Issued inside MoeFP8's pass, ahead of their declared place behind latent_out, the
+             * arm's buffers are excluded from sharing (SideOps' rule). It reads x's codes (or x),
+             * which nothing in the routed span writes, and writes only its own buffers. */
+            shared_side = shared_side_on() && shared.writes_own_only();
+            if (shared_side) RAD_ARCH_TRY(shared.mark_concurrent(b, w.sout));
             op_join = mk(b, "add",
                          { RAD_RANGE("M", 1, T), RAD_INT("n", s.n_embd), RAD_STR("dtype", "bf16") },
                          {}, { w.routed, w.sout }, { w.routed });
@@ -566,14 +573,27 @@ struct Ffn {
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
-            moe.step(c, batch);
+            if (shared_side) {
+                /* The shared arm behind the router's and the routed GEMMs' launches (P-01). */
+                SharedSide sd;
+                sd.c = c;
+                sd.m = &shared;
+                sd.x = xf;
+                sd.y = w.sout;
+                sd.T = T;
+                const SideOps so{ SharedSide::at, &sd };
+                moe.step(c, batch, &so);
+                sd.flush();
+            } else {
+                moe.step(c, batch);
+            }
             t_logits.step(c, brows(w.moe.logits, T), T);
             t_ids.step(c, brows(w.moe.ids, T), T);
             t_w.step(c, brows(w.moe.ew, T), T);
             t_experts_out.step(c, brows(w.lat.x, T), T);
             lat_out.step(c, w.lat, w.routed, T);
             t_routed_out.step(c, brows(w.routed, T), T);
-            shared.step(c, xf, w.sout, T);
+            if (!shared_side) shared.step(c, xf, w.sout, T);
             t_shared.step(c, brows(w.sout, T), T);
             if (fused_tail) return true;
             RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T));
