@@ -1122,13 +1122,14 @@ __global__ __launch_bounds__(1024) void r4dchain_kv_store_i8(R4D_KVI_PARAMS) {
 // host mirror always, and to the ring at `res[block]` when that block is resident. A slot past the
 // id space stores nothing and a map entry outside [-1, slots) reads as absent, as in
 // kv_store_streamed_kernel.
-__global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
-    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
-    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
-    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
-    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
-    uint32_t k_ld, uint32_t v_ld) {
-    __shared__ float s_m[2][32];
+#define R4D_KVSI_PARAMS                                                                          \
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,                              \
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host,                                 \
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,  \
+    uint32_t k_ld, uint32_t v_ld
+#define R4D_KVSI_ARGS k, v, slot, kv, res, host, head_dim, kv_heads, block_size, blocks, slots, k_ld, v_ld
+__device__ __forceinline__ void kv_store_streamed_i8_body(R4D_KVSI_PARAMS, float (&s_m)[2][32]) {
     const uint32_t t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const KvI8 q = kv_i8_quant(k, v, head_dim, k_ld, v_ld, s_m);
     const int32_t s = slot[t];
@@ -1142,6 +1143,18 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     const int32_t sl = res[blk];
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
+__global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(R4D_KVSI_PARAMS) {
+    __shared__ float s_m[2][32];
+    kv_store_streamed_i8_body(R4D_KVSI_ARGS, s_m);
+}
+__global__ __launch_bounds__(1024) void r4dchain_kv_store_streamed_i8(R4D_KVSI_PARAMS) {
+    __shared__ float s_m[2][32];
+    r4d_chain_wait();
+    kv_store_streamed_i8_body(R4D_KVSI_ARGS, s_m);
+    r4d_chain_done();
+}
+#undef R4D_KVSI_ARGS
+#undef R4D_KVSI_PARAMS
 
 // ---- The int8 latent row (design note X-07, X-07a): `kv_store`'s i8 form when the group carries
 // a row of its own (`rope_dim` given, `RadKVGroupDecl::row_bytes`), one row a workgroup --
@@ -1191,7 +1204,7 @@ __device__ __forceinline__ void kv_row_i8_store(const uint16_t* __restrict__ k,
         *(uint16_t*)(rope + 2u * i) = kv_row_i8_col(k, v, t, g, g.L + i);
 }
 
-__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+__device__ __forceinline__ void kv_store_i8_row_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
     uint32_t n_blocks, KvRowI8 g) {
@@ -1202,10 +1215,24 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
                         (uint32_t)s % block_size) * g.row_bytes;
     kv_row_i8_store(k, v, t, g, kv + row);
 }
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    kv_store_i8_row_body(k, v, slot, kv, block_size, n_blocks, g);
+}
+__global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_i8_row(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    r4d_chain_wait();
+    kv_store_i8_row_body(k, v, slot, kv, block_size, n_blocks, g);
+    r4d_chain_done();
+}
 
 // The same row into a streamed group's two planes, as kv_store_streamed_i8_kernel writes the
 // generic one: the host mirror always, the ring at `res[block]` when that block is resident.
-__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
+__device__ __forceinline__ void kv_store_streamed_i8_row_body(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
     const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
@@ -1221,6 +1248,22 @@ __global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_
     const int32_t sl = res[blk];
     if (sl >= 0 && (uint32_t)sl < slots)
         kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
+}
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
+    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, block_size, blocks, slots, g);
+}
+__global__ __launch_bounds__(kv_row_i8_threads()) void r4dchain_kv_store_streamed_i8_row(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
+    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    r4d_chain_wait();
+    kv_store_streamed_i8_row_body(k, v, slot, kv, res, host, block_size, blocks, slots, g);
+    r4d_chain_done();
 }
 
 }  // namespace
@@ -3027,11 +3070,14 @@ static int kv_store_i8_row_emit(const RadArgs* a, RadStream stream) {
     KvRowI8 o{};
     const int grc = kv_row_i8_geom(a, g, &o);
     if (grc != RAD_OK) return grc;
-    return R4D_EMIT(stream, kv_store_i8_row_kernel, dim3((uint32_t)g.T),
-                    dim3(kv_row_i8_threads()), 0, (const uint16_t*)r4d_addr(g.k),
-                    (const uint16_t*)r4d_addr(g.v), (const int32_t*)r4d_addr(g.sm),
-                    (uint8_t*)r4d_addr(g.kv), (uint32_t)g.block_size, (uint32_t)g.n_blocks,
-                    o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+    return R4D_EMIT(stream, (chain ? r4dchain_kv_store_i8_row : kv_store_i8_row_kernel),
+                    dim3((uint32_t)g.T), dim3(kv_row_i8_threads()), 0,
+                    (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
+                    (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
+                    (uint32_t)g.block_size, (uint32_t)g.n_blocks, o) == RAD_OK
+               ? RAD_OK
+               : RAD_E_DEVICE;
 }
 
 /* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes, or -- X-07 --
@@ -3137,12 +3183,16 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
         if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
         if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
         if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
-        return R4D_EMIT(stream, kv_store_streamed_i8_row_kernel, dim3((uint32_t)g.T),
-                        dim3(kv_row_i8_threads()), 0, (const uint16_t*)r4d_addr(g.k),
-                        (const uint16_t*)r4d_addr(g.v), (const int32_t*)r4d_addr(g.sm),
-                        (uint8_t*)r4d_addr(g.kv), (const int32_t*)r4d_addr(res),
-                        (uint8_t*)r4d_addr(host), (uint32_t)g.block_size, (uint32_t)blocks,
-                        (uint32_t)slots, o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+        return R4D_EMIT(stream,
+                        (chain ? r4dchain_kv_store_streamed_i8_row : kv_store_streamed_i8_row_kernel),
+                        dim3((uint32_t)g.T), dim3(kv_row_i8_threads()), 0,
+                        (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
+                        (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
+                        (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                        (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots, o) == RAD_OK
+                   ? RAD_OK
+                   : RAD_E_DEVICE;
     }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
@@ -3161,7 +3211,9 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
     if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
-    return R4D_EMIT(stream, kv_store_streamed_i8_kernel, dim3((uint32_t)g.T, (uint32_t)g.kv_heads),
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+    return R4D_EMIT(stream, (chain ? r4dchain_kv_store_streamed_i8 : kv_store_streamed_i8_kernel),
+                    dim3((uint32_t)g.T, (uint32_t)g.kv_heads),
                     dim3((uint32_t)((g.head_dim + 31) / 32 * 32)), 0,
                     (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
                     (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),

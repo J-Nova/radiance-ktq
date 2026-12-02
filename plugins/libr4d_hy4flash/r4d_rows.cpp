@@ -10235,6 +10235,9 @@ extern "C" int rad_kernel_chain(int i) {
          * forms (`chained` 1): Hy4-flash's int8 trunk, every GEMM around them chained (gpu-mini
          * int8 decode 0.86 -> 0.75 ms a token at TP1) */
         "had_quant_act_i8g_chained", "rmsnorm_had_quant_i8g_chained", "had_quant_act_fp8_chained",
+        /* MoE inverse gather, QSA pool tail/select, and i8 KV store kernels with chain wrappers */
+        "moe_gather_inv_i8g", "qsa_work_pool_tail_bf16", "hy4_qsa_select_bf16",
+        "hy4_kv_store_i8", "hy4_kv_store_streamed_i8",
     };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

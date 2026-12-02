@@ -244,7 +244,7 @@ template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, int KB = 2, bool RO
 __device__ __forceinline__ void mla_sink_rows_body(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
     const int* cu, const int* len, const float* sinks, uint16_t* out, float* scratch, SinkMeta m,
-    SinkPro pro, int* span_pages) {
+    SinkPro pro, RopePos rp, int* span_pages) {
     constexpr int NT = HG * 128;
     /* A staged piece is 16 bytes: eight bf16 columns of a bf16 row, or sixteen codes of an int8
      * one (its 656 bytes are 41 whole pieces, so a piece never straddles a part of the row). */
@@ -322,7 +322,6 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if (m.rope) {
         const int sec[3] = { m.s0, m.s1, m.s2 };
         const uint32_t i0 = (uint32_t)(quarter * 16 + 4 * (lane >> 4)) >> 1;
-        const uint32_t at = (uint32_t)r; /* this launch's row, as the operand gives them */
         union {
             uint16_t h[8];
             v8bf f;
@@ -333,9 +332,9 @@ __device__ __forceinline__ void mla_sink_rows_body(
             float cc, sn;
             /* The lane's columns are base + {0, 1, 2, 3} and base + {8, 9, 10, 11}: pairs
              * i0 + {0, 1, 4, 5}. */
-            rope_turn(m.pos, at, i0 + (uint32_t)(e < 2 ? e : e + 2), RD, RD / 2, m.theta,
-                      m.rscale, m.mode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{},
-                      &cc, &sn);
+            rope_turn_at(rp, i0 + (uint32_t)(e < 2 ? e : e + 2), RD, RD / 2, m.theta,
+                         m.mode, sec, m.n_sec, (uint32_t)m.plane, RadYarn{}, RadLlama3{},
+                         &cc, &sn);
             const float x0 = bf16_to_f32(u.h[2 * e]), x1 = bf16_to_f32(u.h[2 * e + 1]);
             u.h[2 * e] = f32_to_bf16(x0 * cc - x1 * sn);
             u.h[2 * e + 1] = f32_to_bf16(x0 * sn + x1 * cc);
@@ -691,12 +690,10 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
 
 /* CH `r4dchain`: the chained forms (r4d_chain.h) of both kernels of the launch. The bodies keep
  * their early returns (!mine lanes, empty slots); the wrappers bracket them so every block counts
- * once. The sink's own reads -- the keys, the scratch, the rotary'd query, and the selection form's
- * tables -- stay behind the acquire, and every load it does behind it is a vector load
- * (tests/chain_scalar_audit.py: "scalar loads behind the acquire: 0" for every form), so the wait
- * is the vector-cache one; the paged form's range and table slice are read in front of it (K-29).
- * The int8 row's scales are read as the one 16-byte piece they are, from the address the row's
- * thread holds, and dequantised at the LDS stash; the audit's zero holds for that form too. */
+ * once. Both kernels use `r4d_chain_wait()` so `s_dcache_inv` covers the `SEL=true` `len[]`
+ * scalar loads (written by `qsa_select` in the same chain) and the dispatch-ptr ABI `s[2:3]`
+ * kernarg reloads in `r4d_chain_done()`. The paged form's range and table slice, plus `RopePos`,
+ * still load before the wait (K-29). */
 template <int HG, bool WIDE, bool KV8, bool SEL, bool FUSED, class CH, int KB = 2, bool ROT = false>
 __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
     const uint16_t* q, const uint16_t* qrot, const uint16_t* kv, const int* bt, const int* used,
@@ -711,9 +708,13 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         sink_spans(pro, m, threadIdx.x, HG * 128, span_pages);
         __syncthreads();
     }
-    if (CH::on) r4d_chain_wait_vec();
+    RopePos rp{};
+    if (m.rope)
+        rp = rope_pos(m.pos, (uint32_t)blockIdx.x, (uint32_t)m.plane, m.rscale,
+                      m.n_sec > 0 ? m.n_sec : 1);
+    if (CH::on) r4d_chain_wait();
     mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, ROT>(q, qrot, kv, bt, used, cu, len, sinks,
-                                                           out, scratch, m, pro, span_pages);
+                                                           out, scratch, m, pro, rp, span_pages);
     if (CH::on) r4d_chain_done();
 }
 

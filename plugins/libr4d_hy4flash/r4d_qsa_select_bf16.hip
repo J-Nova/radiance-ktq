@@ -1298,6 +1298,6 @@ extern "C" int r4d_rad_qsa_select(const RadArgs* a, RadStream stream) {
                 r4d_addr(cu), r4d_addr(se), r4d_addr(ns), r4d_addr(su),
                 (int)M, (int)nb, (int)topk, (int)ratio, (int)nseq,
                 (int)sp, (int)tp, (int)op, (int)own, (int)bt->shape[1], a->scratch, a->scratch_bytes,
-                stream, r4d_geti_or(a, "chain", 0) != 0);
+                stream, r4d_geti_or(a, "chain", 0) != 0 && M <= kCacheMaxM && g_qsa_select_form != 2);
 }
 
