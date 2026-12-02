@@ -35,6 +35,13 @@ static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
     return exl3i_moe_rw_for(T, top_k, 0);
 }
 
+enum {
+    EXL3I_MOE_MODE_AUTO = 0,
+    EXL3I_MOE_MODE_F16  = 1,
+    EXL3I_MOE_MODE_DOT  = 2,
+    EXL3I_MOE_MODE_I8   = 3
+};
+
 typedef struct Exl3iMoe {
     Exl3iGemm q;         /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
     int32_t*  units;     /* the unit table (prefill scratch) */
@@ -45,6 +52,8 @@ typedef struct Exl3iMoe {
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
     int32_t   chain;     /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint32_t  inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
+    int32_t   moe_mode;  /* EXL3I_MOE_MODE_* (from EXL3I_MOE_MODE env var) */
+    uint32_t  xr_stride; /* per-row byte stride in p.xr */
 } Exl3iMoe;
 
 /* The launch (mad, the one codebook; exl3i_moe_mad_*.hip): decode runs prep (when rot != 0) + GEMM with direct LDS

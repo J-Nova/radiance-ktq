@@ -34,6 +34,7 @@
 
 #include "exl3r4d_common.hip.h"
 #include "exl3i_rate.hip.h"
+#include "exl3i_a8q.hip.h"
 #include "exl3i_moe_dev.h"
 #include "exl3i_chain.hip.h"
 
@@ -48,6 +49,9 @@ static_assert(sizeof(Exl3iMoe) <= RAD_CHAIN_KARG_OFF, "Exl3iMoe must fit before 
 #endif
 #ifndef EXL3I_MOE_PF      // load stages of the K loop
 #define EXL3I_MOE_PF 2
+#endif
+#ifndef EXL3I_MOE_DOT_ROWS
+#define EXL3I_MOE_DOT_ROWS 2
 #endif
 
 typedef __attribute__((address_space(1))) const int32_t* gi32;
@@ -257,8 +261,9 @@ static __device__ __forceinline__ void moe_rotate(const Exl3r4dGemm& p, const Pl
 }
 
 #ifdef EXL3I_MOE_SHARED_IMPL
-/* One workgroup a unit, rotating rows into p.xr before the GEMM (decode uses direct LDS run resolution). */
-template <int MATS, bool TOK_X = (MATS == 2), bool DIRECT = false>
+/* One workgroup a unit: quantises small runs (<= EXL3I_MOE_DOT_ROWS) to a8g128 (xb, sa, bias) when CAN_DOT,
+ * and rotates longer runs into f16 p.xr when ROT is true (decode uses direct LDS run resolution). */
+template <int MATS, bool TOK_X, bool ROT, bool DIRECT, bool CAN_DOT>
 static __device__ __forceinline__ void exl3i_moe_prep_body(const Exl3iMoe& q, float* lds) {
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.x;
@@ -272,17 +277,70 @@ static __device__ __forceinline__ void exl3i_moe_prep_body(const Exl3iMoe& q, fl
     rc = __builtin_amdgcn_readfirstlane(un[1]);
     r1 = __builtin_amdgcn_readfirstlane(un[2]);
   }
+  const int nrows = r1 - rc;
+  if (nrows <= 0) return;
   const Planes w = planes_of(p, e);
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
-  moe_rotate<MATS, TOK_X>(p, w, rc, r1 - rc, wave, 256 / WAVE32, lane, q.inv_k);
+  if constexpr (CAN_DOT) {
+    if (nrows <= EXL3I_MOE_DOT_ROWS) {
+      typedef const __attribute__((address_space(1))) v2u* gv2;
+      const int K = w.cols, nkb = K / 128, per_row = MATS * nkb, tasks = nrows * per_row;
+      const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
+      const gu8 xb = (gu8)exl3i_uniform_ptr(p.x);
+      const gi32 sorted = (gi32)exl3i_uniform_ptr(p.sorted);
+      unsigned char* const xr_base = (unsigned char*)exl3i_uniform_ptr(p.xr);
+      for (int t = wave; t < tasks; t += 256 / WAVE32) {
+        const int bi = t / per_row;
+        const int rem = t - bi * per_row;
+        const int bm = rem / nkb;
+        const int kb = rem - bm * nkb;
+        const int row = rc + bi;
+        const int bt = __builtin_amdgcn_readfirstlane(sorted[row]);
+        unsigned char* const rb = xr_base + (size_t)row * q.xr_stride + (size_t)bm * RB;
+        if (bt < 0) {
+          *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = (v4u)(0u);
+          if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = 0.0f;
+          if (lane < 2) ((int*)(rb + (size_t)4 * K + (size_t)4 * nkb))[2 * kb + lane] = 0;
+          continue;
+        }
+        v2u v;
+        if constexpr (ROT) {
+          const int xrow = TOK_X ? (int)min(moe_slot_token((uint32_t)bt, q.inv_k), (uint32_t)(p.n_tok - 1)) : row;
+          const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + kb * 128 + 4 * lane) * 2);
+          const v2u sv = *(gv2)((gu8)(const unsigned char*)(bm ? w.suh1 : w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
+          v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+        } else {
+          v = *(gv2)(xb + ((size_t)row * p.x_pitch + kb * 128 + 4 * lane) * 2);
+        }
+        const float m = wave_max(amax4(v));
+        const float inv = exl3i_a8_inv(m), sc = exl3i_a8_scale(m);
+        const unsigned q4 = quant4(v, inv);
+        v4u o;
+#pragma unroll
+        for (int f = 0; f < 4; f++) o[f] = ((q4 >> (8 * f)) & 0xFFu) * 0x01010101u;
+        *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
+        int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+        s4 += __shfl_xor(s4, 2, WAVE32);
+        s4 += __shfl_xor(s4, 4, WAVE32);
+        s4 += __shfl_xor(s4, 8, WAVE32);
+        s4 += __shfl_xor(s4, 16, WAVE32);
+        if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
+        if (lane < 2) ((int*)(rb + (size_t)4 * K + (size_t)4 * nkb))[2 * kb + lane] = 126 * s4;
+      }
+      return;
+    }
+  }
+  if constexpr (ROT) {
+    moe_rotate<MATS, TOK_X>(p, w, rc, nrows, wave, 256 / WAVE32, lane, q.inv_k);
+  }
 }
 
-template <int MATS, bool TOK_X = (MATS == 2), bool DIRECT = false, class CH = R4dUnchained>
+template <int MATS, bool TOK_X, bool ROT, bool DIRECT, bool CAN_DOT, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) exl3i_moe_prep_kernel(Exl3iMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
-  exl3i_moe_prep_body<MATS, TOK_X, DIRECT>(q, lds);
+  exl3i_moe_prep_body<MATS, TOK_X, ROT, DIRECT, CAN_DOT>(q, lds);
   if constexpr (CH::on) r4d_chain_done();
 }
 #else
@@ -290,11 +348,25 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream);
 #endif
 
 #ifdef EXL3I_MOE_SHARED_IMPL
+template <bool ROT, bool DIRECT, bool CAN_DOT, class CH>
+static const void* moe_prep_fn_ch(bool gate_up, bool up) {
+  if (gate_up) return (const void*)exl3i_moe_prep_kernel<2, true, ROT, DIRECT, CAN_DOT, CH>;
+  if (up) return (const void*)exl3i_moe_prep_kernel<1, true, ROT, DIRECT, CAN_DOT, CH>;
+  return (const void*)exl3i_moe_prep_kernel<1, false, ROT, DIRECT, CAN_DOT, CH>;
+}
+
+template <bool ROT, bool DIRECT, bool CAN_DOT>
+static const void* moe_prep_fn(bool gate_up, bool up, bool chain) {
+  return chain ? moe_prep_fn_ch<ROT, DIRECT, CAN_DOT, r4dchain>(gate_up, up)
+               : moe_prep_fn_ch<ROT, DIRECT, CAN_DOT, R4dUnchained>(gate_up, up);
+}
+
 extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
+  const bool can_dot = a->moe_mode == EXL3I_MOE_MODE_AUTO || a->moe_mode == EXL3I_MOE_MODE_DOT;
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
-  if (decode && !rot) return RAD_OK;
+  if (decode && !rot && !can_dot) return RAD_OK;
   Exl3iMoe q = *a;
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
@@ -305,29 +377,14 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
         hipSuccess)
       return RAD_E_DEVICE;
   }
-  if (rot) {
-    const void* pf;
-    if (decode) {
-      if (use_chain) {
-        pf = gate_up ? (const void*)exl3i_moe_prep_kernel<2, true, true, r4dchain>
-                     : up ? (const void*)exl3i_moe_prep_kernel<1, true, true, r4dchain>
-                          : (const void*)exl3i_moe_prep_kernel<1, false, true, r4dchain>;
-      } else {
-        pf = gate_up ? (const void*)exl3i_moe_prep_kernel<2, true, true, R4dUnchained>
-                     : up ? (const void*)exl3i_moe_prep_kernel<1, true, true, R4dUnchained>
-                          : (const void*)exl3i_moe_prep_kernel<1, false, true, R4dUnchained>;
-      }
-    } else {
-      if (use_chain) {
-        pf = gate_up ? (const void*)exl3i_moe_prep_kernel<2, true, false, r4dchain>
-                     : up ? (const void*)exl3i_moe_prep_kernel<1, true, false, r4dchain>
-                          : (const void*)exl3i_moe_prep_kernel<1, false, false, r4dchain>;
-      } else {
-        pf = gate_up ? (const void*)exl3i_moe_prep_kernel<2, true, false, R4dUnchained>
-                     : up ? (const void*)exl3i_moe_prep_kernel<1, true, false, R4dUnchained>
-                          : (const void*)exl3i_moe_prep_kernel<1, false, false, R4dUnchained>;
-      }
-    }
+  if (can_dot || rot) {
+    const void* pf = decode
+        ? (can_dot ? (rot ? moe_prep_fn<true, true, true>(gate_up, up, use_chain)
+                          : moe_prep_fn<false, true, true>(gate_up, up, use_chain))
+                   : moe_prep_fn<true, true, false>(gate_up, up, use_chain))
+        : (can_dot ? (rot ? moe_prep_fn<true, false, true>(gate_up, up, use_chain)
+                          : moe_prep_fn<false, false, true>(gate_up, up, use_chain))
+                   : moe_prep_fn<true, false, false>(gate_up, up, use_chain));
     const size_t smem = decode ? (size_t)(256 / WAVE32 + 4) * sizeof(int) : 0u;
     if (hipLaunchKernel(pf, dim3((unsigned)a->max_units), dim3(256), args, smem, st) != hipSuccess) return RAD_E_DEVICE;
   }
@@ -340,7 +397,7 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
 // 8, then up's 8); MT 16-row tiles of the unit's rows [rc, r1).
 template <class R, int NPW, int MATS, int MT, bool TOK_X = (MATS == 2), bool RELU2 = false>
 static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
-                                                int m) {
+                                                int m, bool rot_in) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
   constexpr int PF = EXL3I_MOE_PF;
@@ -361,6 +418,8 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
 
   // Tile t's rows: rc + 16 t + nl; a row past the run reads the run's first row (valid memory) and is not stored.
   const gi32 sorted = (gi32)exl3i_uniform_ptr(p.sorted);
+  const void* xr_base = rot_in ? p.xr : p.x;
+  const int64_t xr_el_pitch = rot_in ? p.xr_pitch : p.x_pitch;
   int row[MT];
   bool in_run[MT], live[MT];
   unsigned avo[MT];
@@ -369,9 +428,9 @@ static __device__ __forceinline__ void moe_pass(const Exl3r4dGemm& p, const Plan
     row[t] = rc + EXL3_BLOCK * t + nl;
     in_run[t] = row[t] < r1;
     live[t] = in_run[t] && sorted[in_run[t] ? row[t] : rc] >= 0;
-    avo[t] = (unsigned)((size_t)(in_run[t] ? row[t] : rc) * p.xr_pitch + 4 * h) * 2;
+    avo[t] = (unsigned)((size_t)(in_run[t] ? row[t] : rc) * xr_el_pitch + 4 * h) * 2;
   }
-  const gu8 abase = (gu8)(const unsigned char*)((const _Float16*)p.xr + (size_t)mat * w.cols);
+  const gu8 abase = (gu8)(const unsigned char*)((const _Float16*)xr_base + (size_t)mat * w.cols);
 
   v8f acc[MT][NPW];
 #pragma unroll
@@ -438,6 +497,186 @@ template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS ==
 static __device__ __forceinline__ void exl3i_moe_gemm_body(const Exl3iMoe& q, float* lds) {
   const Exl3r4dGemm& p = q.q.g;
   const int u = (int)blockIdx.y;
+  const bool can_dot = q.moe_mode == EXL3I_MOE_MODE_AUTO || q.moe_mode == EXL3I_MOE_MODE_DOT;
+  int e = 0, rc = 0, r1 = 0;
+  if constexpr (DIRECT) {
+    constexpr int NTH = 8 * MATS / NPW * WAVE32;
+    if (!can_dot && blockIdx.y == 0) exl3i_moe_zero_unowned<NTH>(p, (int)blockIdx.x);
+    if (!exl3i_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
+  } else {
+    if (u >= __builtin_amdgcn_readfirstlane(q.units[0])) return;
+    const int* un = q.units + EXL3I_MOE_UNIT_HEAD + 4 * u;
+    e = __builtin_amdgcn_readfirstlane(un[0]);
+    rc = __builtin_amdgcn_readfirstlane(un[1]);
+    r1 = __builtin_amdgcn_readfirstlane(un[2]);
+  }
+  if (can_dot && (r1 - rc) <= EXL3I_MOE_DOT_ROWS) return;
+  const Planes w = planes_of(p, e);
+  moe_pass<R, NPW, MATS, MT, TOK_X, RELU2>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m, q.rot != 0);
+}
+
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained>
+__global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
+__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
+exl3i_moe_gemm_kernel(Exl3iMoe q) {
+  if constexpr (CH::on) r4d_chain_wait();
+  extern __shared__ float lds[];
+  exl3i_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2>(q, lds);
+  if constexpr (CH::on) r4d_chain_done();
+}
+
+// ----------------------------------------------------------------------------- mad byte-sum sudot4 GEMV (dot_run)
+template <class R, int NPW, int MATS, int TT, bool RELU2 = false>
+static __device__ __forceinline__ void moe_dot_pass(const Exl3r4dGemm& p, const Planes& w, int cb, int rc, int r1,
+                                                    uint32_t xr_stride, float* lds, int m) {
+  static_assert(R::CBV == EXL3I_DEV_CB_MAD, "dot_run is mad's");
+  constexpr int NW = R::NW, PF = EXL3I_MOE_PF;
+  static_assert(8 % PF == 0, "EXL3I_MOE_PF must divide 8");
+  const int WORDS = R::words(m);
+  const int tid = (int)threadIdx.x, lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const int h = lane >> 4, nl = lane & 15;
+  const int nrows = r1 - rc;
+  const int width = MATS == 2 ? w.rows / 2 : w.rows;
+  const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128, kps = nkb * 8;
+  const int vl = wave * NPW, mat = vl / 8, w_mat = wave & 3;
+  const int nt0 = mat * (width / 16) + cb * 8 + vl % 8;
+
+  const size_t RB = (size_t)EXL3I_MAD_ROW_BYTES(K);
+  const unsigned char* const reg = (const unsigned char*)exl3i_uniform_ptr(p.xr) + (size_t)mat * RB;
+
+  const R plan(lane, m);
+  const __amdgpu_buffer_rsrc_t wrs =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(w.codes), (short)0, 0x7fffffff, 0x31004000);
+  const __amdgpu_buffer_rsrc_t xrs =
+      __builtin_amdgcn_make_buffer_rsrc((void*)exl3i_uniform_ptr(reg), (short)0, 0x7fffffff, 0x31004000);
+  const unsigned bso = (unsigned)((size_t)nt0 * WORDS * 4), kbytes = (unsigned)ntiles * WORDS * 4, jbytes = WORDS * 4;
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
+  constexpr int kAux = EXL3R4D_NT ? 1 : 0;
+
+  auto loadw = [&](int ks, unsigned (&W)[NPW][2][NW]) {
+    const unsigned so = bso + (unsigned)ks * kbytes;
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      if constexpr (R::K4) {
+        const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * jbytes, so, kAux);
+        const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * jbytes, so, kAux);
+        const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * jbytes, so, kAux);
+        W[j][0][0] = m_; W[j][0][1] = z_; W[j][1][0] = z_; W[j][1][1] = q_;
+      } else {
+#pragma unroll
+        for (int r = 0; r < 2; r++)
+#pragma unroll
+          for (int x = 0; x < NW; x++)
+            W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+      }
+    }
+  };
+  unsigned wb[PF][NPW][2][NW];
+#pragma unroll
+  for (int u = 0; u < PF - 1; u++) loadw(u < kps ? u : kps - 1, wb[u]);
+
+  float accf[NPW][TT];
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int t = 0; t < TT; t++) accf[j][t] = 0.f;
+
+  // Stage each 128-K block's active rows of xb in LDS (shared across the 4 waves of a matrix) so
+  // the inner loop keeps zero activation staging VGPRs across steps.
+  uint32_t* const xb_lds = (uint32_t*)lds + (size_t)mat * (TT * 128);
+  const float* const sa0 = (const float*)exl3i_uniform_ptr(reg + (size_t)4 * K);
+  const int* const bs0 = (const int*)exl3i_uniform_ptr(reg + (size_t)4 * K + (size_t)4 * nkb);
+  const size_t xsd4 = (size_t)xr_stride / 4;
+  for (int g = 0; g < nkb; g++) {
+    for (int t = w_mat; t < nrows; t += 4) {
+      const unsigned xoff = (unsigned)((size_t)(rc + t) * xr_stride + (size_t)g * 512u + (size_t)lane * 16u);
+      const v4u xv = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
+      *(v4u*)(xb_lds + t * 128 + lane * 4) = xv;
+    }
+    lds_barrier();
+    float sa[TT];
+    int bs[TT];
+#pragma unroll
+    for (int t = 0; t < TT; t++) {
+      if (t < nrows) {
+        const size_t ro = (size_t)(rc + t) * xsd4;
+        sa[t] = sa0[ro + g];
+        bs[t] = bs0[ro + 2 * g + h];
+      }
+    }
+    int ai[NPW][TT];
+#pragma unroll
+    for (int j = 0; j < NPW; j++)
+#pragma unroll
+      for (int t = 0; t < TT; t++) ai[j][t] = 0;
+#pragma nounroll
+    for (int u0 = 0; u0 < 8; u0 += PF) {
+#pragma unroll
+      for (int du = 0; du < PF; du++) {
+        const int ks = g * 8 + u0 + du;
+        const int ls = ks + PF - 1 < kps ? ks + PF - 1 : kps - 1;
+        loadw(ls, wb[(du + PF - 1) % PF]);
+        const int xoff_lds = (u0 + du) * 16 + 4 * h;
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          unsigned hh[8];
+          plan.madh(wb[du % PF][j], hh);
+#pragma unroll
+          for (int t = 0; t < TT; t++) {
+            if (t < nrows) {
+              const v4u xa = *(const v4u*)(xb_lds + t * 128 + xoff_lds);
+              const v4u xbv = *(const v4u*)(xb_lds + t * 128 + xoff_lds + 8);
+#pragma unroll
+              for (int e = 0; e < 4; e++) {
+                ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[e], true, (int)xa[e], ai[j][t], false);
+                ai[j][t] = __builtin_amdgcn_sudot4(false, (int)hh[4 + e], true, (int)xbv[e], ai[j][t], false);
+              }
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < NPW; j++)
+#pragma unroll
+      for (int t = 0; t < TT; t++)
+        if (t < nrows) accf[j][t] = fmaf((float)(ai[j][t] - bs[t]), sa[t], accf[j][t]);
+    lds_barrier();
+  }
+
+  const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)EXL3I_I8_STEP);
+  float* const tr = lds + wave * (NPW * TT * 16);
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int t = 0; t < TT; t++)
+      if (t < nrows) {
+        const float c = (accf[j][t] + __shfl_xor(accf[j][t], 16, WAVE32)) * step;
+        if (h == 0) tr[(j * TT + t) * 16 + nl] = c;
+      }
+  lds_barrier();
+  v8f acc[NPW];
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int e = 0; e < 8; e++)
+      acc[j][e] = nl < nrows ? tr[(j * TT + (nl < nrows ? nl : 0)) * 16 + 8 * h + e] : 0.f;
+  lds_barrier();
+
+  const gi32 sorted = (gi32)exl3i_uniform_ptr(p.sorted);
+  const int row = rc + nl;
+  const bool in_run = nl < nrows;
+  const bool live = in_run && sorted[in_run ? row : rc] >= 0;
+  epilogue_block<NPW, MATS, false, false, true, RELU2>(p, w, acc, wave, 0, lane, cb, row, in_run, live, lds);
+}
+
+template <class R, int NPW, int MATS, int TT, bool DIRECT, bool RELU2 = false>
+static __device__ __forceinline__ void exl3i_moe_dot_body(const Exl3iMoe& q, float* lds) {
+  const Exl3r4dGemm& p = q.q.g;
+  const int u = (int)blockIdx.y;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
@@ -450,18 +689,37 @@ static __device__ __forceinline__ void exl3i_moe_gemm_body(const Exl3iMoe& q, fl
     rc = __builtin_amdgcn_readfirstlane(un[1]);
     r1 = __builtin_amdgcn_readfirstlane(un[2]);
   }
+  const int nrows = r1 - rc;
+  if (nrows <= 0 || nrows > TT) return;
   const Planes w = planes_of(p, e);
-  moe_pass<R, NPW, MATS, MT, TOK_X, RELU2>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m);
+  moe_dot_pass<R, NPW, MATS, TT, RELU2>(p, w, (int)blockIdx.x, rc, r1, q.xr_stride, lds, q.q.m);
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained>
+template <class R, int NPW, int MATS, int TT, bool DIRECT, bool RELU2 = false, class CH = R4dUnchained>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
-__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
-exl3i_moe_gemm_kernel(Exl3iMoe q) {
+__attribute__((amdgpu_waves_per_eu(6, 6)))
+exl3i_moe_dot_kernel(Exl3iMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
-  exl3i_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2>(q, lds);
+  exl3i_moe_dot_body<R, NPW, MATS, TT, DIRECT, RELU2>(q, lds);
   if constexpr (CH::on) r4d_chain_done();
+}
+
+template <class R, class CH>
+static const void* moe_dot_fn_ch(bool gate_up, bool up, bool decode) {
+  constexpr int NPW = EXL3I_MOE_NPW, TT = EXL3I_MOE_DOT_ROWS;
+  if (gate_up) return decode ? (const void*)exl3i_moe_dot_kernel<R, NPW, 2, TT, true, false, CH>
+                             : (const void*)exl3i_moe_dot_kernel<R, NPW, 2, TT, false, false, CH>;
+  if (up) return decode ? (const void*)exl3i_moe_dot_kernel<R, NPW, 1, TT, true, true, CH>
+                        : (const void*)exl3i_moe_dot_kernel<R, NPW, 1, TT, false, true, CH>;
+  return decode ? (const void*)exl3i_moe_dot_kernel<R, NPW, 1, TT, true, false, CH>
+                : (const void*)exl3i_moe_dot_kernel<R, NPW, 1, TT, false, false, CH>;
+}
+
+template <class R>
+static const void* moe_dot_fn(bool gate_up, bool up, bool decode, bool chain) {
+  return chain ? moe_dot_fn_ch<R, r4dchain>(gate_up, up, decode)
+               : moe_dot_fn_ch<R, R4dUnchained>(gate_up, up, decode);
 }
 
 template <class R, class CH>
@@ -481,12 +739,13 @@ static const void* moe_fn(bool gate_up, bool up, bool decode, bool chain) {
                : moe_fn_ch<R, R4dUnchained>(gate_up, up, decode);
 }
 
-// One op at rate policy R: decode runs prep (when rot != 0) + GEMM with direct LDS run resolution; prefill runs units +
-// prep (when rot != 0) + GEMM.
+// One op at rate policy R: decode uses direct LDS run resolution; prefill runs units + prep + GEMMs.
+// In auto/dot mode, dot_run handles runs <= EXL3I_MOE_DOT_ROWS and WMMA handles > EXL3I_MOE_DOT_ROWS.
 template <class R>
 static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16;
+  const bool can_dot = a->moe_mode == EXL3I_MOE_MODE_AUTO || a->moe_mode == EXL3I_MOE_MODE_DOT;
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
   if (gate_up && up) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
@@ -494,6 +753,7 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   if (a->rw != 16 && a->rw != pre_rw) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
   if (g.cls[0].cols % 128 || g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
+  if (can_dot && a->xr_stride == 0) return RAD_E_SHAPE;
   const int prc = exl3i_moe_units_prep_go(a, stream);
   if (prc != RAD_OK) return prc;
   Exl3iMoe q = *a;
@@ -503,7 +763,13 @@ static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : (size_t)8 * 256 * 4;
   const dim3 grid((unsigned)(g.y_cols / 128), (unsigned)a->max_units);
   const dim3 block((unsigned)(8 * mats / EXL3I_MOE_NPW * WAVE32));
-  if (hipLaunchKernel(moe_fn<R>(gate_up, up, decode, use_chain), grid, block, args, smem, st) != hipSuccess) return RAD_E_DEVICE;
+  if (can_dot) {
+    if (hipLaunchKernel(moe_dot_fn<R>(gate_up, up, decode, use_chain), grid, block, args, smem, st) != hipSuccess)
+      return RAD_E_DEVICE;
+    if (g.T <= EXL3I_MOE_DOT_ROWS) return RAD_OK;
+  }
+  if (hipLaunchKernel(moe_fn<R>(gate_up, up, decode, use_chain), grid, block, args, smem, st) != hipSuccess)
+    return RAD_E_DEVICE;
   return RAD_OK;
 }
 

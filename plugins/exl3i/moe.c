@@ -14,8 +14,26 @@
 #include "exl3i_moe_dev.h"
 #include "rad_types.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* EXL3I_MOE_MODE=auto|f16|dot|i8 (default: auto). */
+static int moe_mode(void) {
+    const char* s = getenv("EXL3I_MOE_MODE");
+    if (!s || !*s || !strcmp(s, "auto")) return EXL3I_MOE_MODE_AUTO;
+    if (!strcmp(s, "f16")) return EXL3I_MOE_MODE_F16;
+    if (!strcmp(s, "dot")) return EXL3I_MOE_MODE_DOT;
+    if (!strcmp(s, "i8")) return EXL3I_MOE_MODE_I8;
+    {
+        static int warned = 0;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "exl3i: unknown EXL3I_MOE_MODE='%s', falling back to auto\n", s);
+        }
+    }
+    return EXL3I_MOE_MODE_AUTO;
+}
 
 /* EXL3I_MOE_FORM=decode|prefill (tests, benches): force a form whatever the pass's tokens (default: exl3i_moe_rw_for) */
 static int form_rw(int64_t T, int64_t top_k, int gate_up) {
@@ -25,16 +43,19 @@ static int form_rw(int64_t T, int64_t top_k, int gate_up) {
     return exl3i_moe_rw_for(T, top_k, gate_up);
 }
 
-static int64_t region_bytes(const Exl3iMoeGeom* g, int64_t T) {
-    if (g->op == EXL3I_MOE_DOWN && g->h_rot) return 0;
-    return (T * (g->op == EXL3I_MOE_GATE_UP ? 2 : 1) * g->K * 2 + 255) / 256 * 256;
+static int64_t region_bytes(const Exl3iMoeGeom* g, int64_t T, int mode) {
+    const int64_t mats = g->op == EXL3I_MOE_GATE_UP ? 2 : 1;
+    if (mode == EXL3I_MOE_MODE_AUTO || mode == EXL3I_MOE_MODE_DOT)
+        return (T * mats * EXL3I_MAD_ROW_BYTES(g->K) + 255) / 256 * 256;
+    if (mode == EXL3I_MOE_MODE_F16 && g->op == EXL3I_MOE_DOWN && g->h_rot) return 0;
+    return (T * mats * g->K * 2 + 255) / 256 * 256;
 }
 static int64_t scratch_bytes(const Exl3iMoeGeom* g, int64_t T) {
     /* either form's unit table (the form is the launch's: its T) */
     const int pre_mt = g->op == EXL3I_MOE_GATE_UP ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT;
     const int64_t u16 = exl3i_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = exl3i_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
-    return (u16 > upre ? u16 : upre) + region_bytes(g, T);
+    return (u16 > upre ? u16 : upre) + region_bytes(g, T, moe_mode());
 }
 static int64_t op_scratch(const RadArgs* a, int op) {
     Exl3iMoeGeom g;
@@ -132,8 +153,11 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         k->rows = (int32_t)g.N;
         k->cols = (int32_t)g.K;
     }
+    const int mode = moe_mode();
+    const int can_dot = mode == EXL3I_MOE_MODE_AUTO || mode == EXL3I_MOE_MODE_DOT;
+    const int64_t mats = gate_up ? 2 : 1;
     const int rw = form_rw(T, g.top_k, gate_up);
-    const int64_t ub = exl3i_moe_unit_bytes(T, g.n_expert, rw), need = ub + region_bytes(&g, T);
+    const int64_t ub = exl3i_moe_unit_bytes(T, g.n_expert, rw), need = ub + region_bytes(&g, T, mode);
     if (!a->scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
     if (!rad_ptr_aligned(a->scratch, 256)) return RAD_E_ALIGN;
     q->units = (int32_t*)a->scratch;
@@ -143,20 +167,35 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     q->max_units = (int32_t)exl3i_moe_max_units(T, g.n_expert, rw);
     q->rot = !(op == EXL3I_MOE_DOWN && g.h_rot);
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) / (uint32_t)g.top_k) + 1u) : 0u;
+    q->moe_mode = mode;
     d->x = x->data;
     d->y = y->data;
     d->sorted = (const int32_t*)ts->data;
     d->off = (const int32_t*)to->data;
     d->x_pitch = xp;
     d->y_pitch = yp;
-    if (q->rot) {
+    if (can_dot) {
+        const int64_t xrs = mats * EXL3I_MAD_ROW_BYTES(g.K);
+        if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        q->xr_stride = (uint32_t)xrs;
         d->xr = (char*)a->scratch + ub;
-        d->xr_pitch = (gate_up ? 2 : 1) * g.K;
-    } else {   /* down reads gate_up's rotated h in place */
+        d->xr_pitch = xrs / 2;
+        if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* buffer_rsrc num_records is 0x7fffffff */
+        if (!q->rot && (int64_t)T * xp * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+    } else if (q->rot) {
+        const int64_t xrs = mats * g.K * 2;
+        if (xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        q->xr_stride = (uint32_t)xrs;
+        d->xr = (char*)a->scratch + ub;
+        d->xr_pitch = mats * g.K;
+        if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* ars num_records is 0x7fffffff */
+    } else {   /* f16 / Stage-2 i8: down reads gate_up's rotated h in place */
+        const int64_t xrs = xp * 2;
+        q->xr_stride = xrs <= 0xFFFFFFFFLL ? (uint32_t)xrs : 0u;
         d->xr = x->data;
         d->xr_pitch = xp;
+        if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* ars num_records is 0x7fffffff */
     }
-    if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* ars num_records is 0x7fffffff */
     d->T = (int32_t)T;
     d->n_tok = (int32_t)xrows;
     d->n_expert = (int32_t)g.n_expert;
