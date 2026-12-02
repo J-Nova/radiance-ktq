@@ -502,6 +502,87 @@ static void test_edge_cases_suite(bool strict, const char* mode_label) {
         run_case("E nrows 1..5,16,17 up decode chain", c_up, strict, mode_label, &st, "decode", true);
         run_case("E nrows 1..5,16,17 up prefill chain", c_up, strict, mode_label, &st, "prefill", true);
     }
+    // Extended nrows boundaries: 15 (non-multiple-of-16 decode), 64 (full MT=4 down/up prefill), 65 (64 + 1 tail).
+    {
+        const std::vector<int> lens = {15, 64, 65, 2, 0};
+        Case c_gu = make_custom_case(56, 128, 256, lens, 2, 3, {1, 2}, 0, true, false, 2.0, nullptr);
+        run_case("E nrows 15,64,65 gu decode", c_gu, strict, mode_label, &st, "decode", false);
+        run_case("E nrows 15,64,65 gu prefill", c_gu, strict, mode_label, &st, "prefill", false);
+        Case c_up = make_custom_case(64, 256, 256, lens, 2, 3, {1, 2}, 0, false, true, 0.0, nullptr);
+        run_case("E nrows 15,64,65 up decode", c_up, strict, mode_label, &st, "decode", false);
+        run_case("E nrows 15,64,65 up prefill", c_up, strict, mode_label, &st, "prefill", false);
+    }
+    // Multi-expert scan C > 1 (n_expert = 256 and 512) with sparse active experts, off[0] > 0, and off[ne] < T.
+    {
+        std::vector<int> l256(256, 0);
+        l256[0] = 2; l256[17] = 1; l256[127] = 3; l256[128] = 5; l256[255] = 2;
+        Case c256 = make_custom_case(64, 128, 256, l256, 2, 3, {127}, 0, true, false, 0.0, nullptr);
+        run_case("E ne256 sparse decode", c256, strict, mode_label, &st, "decode", true);
+        run_case("E ne256 sparse prefill", c256, strict, mode_label, &st, "prefill", true);
+
+        std::vector<int> l512(512, 0);
+        l512[1] = 1; l512[128] = 2; l512[255] = 4; l512[384] = 3; l512[511] = 17;
+        Case c512_gu = make_custom_case(48, 128, 256, l512, 3, 4, {255, 511}, 0, true, false, 2.0, nullptr);
+        run_case("E ne512 sparse gu decode", c512_gu, strict, mode_label, &st, "decode", true);
+        run_case("E ne512 sparse gu prefill", c512_gu, strict, mode_label, &st, "prefill", true);
+        Case c512_up = make_custom_case(40, 128, 256, l512, 3, 4, {255, 511}, 0, true, true, 0.0, nullptr);
+        run_case("E ne512 sparse up decode", c512_up, strict, mode_label, &st, "decode", true);
+    }
+    // r4dchain ceiling: M = 64 (<= EXL3I_CHAIN_MAX_M) vs M = 65 (> EXL3I_CHAIN_MAX_M) with top_k = 2 and chain = true.
+    {
+        run_case("E M64 k2 chain", make_case(64, 128, 256, 8, 2, 64, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
+        run_case("E M65 k2 chain", make_case(48, 128, 256, 8, 2, 65, 0, 1, 2, 16, 2), strict, mode_label, &st, nullptr, true);
+        run_case("E up M64 k2 chain", make_case(64, 128, 256, 8, 2, 64, 0, 1, 2, 16, 2, true, true), strict, mode_label, &st, nullptr, true);
+        run_case("E up M65 k2 chain", make_case(48, 128, 256, 8, 2, 65, 0, 1, 2, 16, 2, true, true), strict, mode_label, &st, nullptr, true);
+    }
+    // kRbFlush = 8 boundary: K = 1024 (nkb = 8) and K = 2560, N = 3072 (nkb = 20).
+    {
+        run_case("E K1024 gu nkb8", make_case(64, 128, 1024, 4, 2, 3, 0, 1, 1, 16, 1), strict, mode_label, &st);
+        run_case("E K1024 dn nkb8 prefill", make_case(40, 1024, 128, 4, 2, 17, 0, 1, 1, 16, 1), strict, mode_label, &st);
+        run_case("E K2560 N3072 dec", make_case(64, 1536, 2560, 2, 1, 3, 0, 1, 0, 0, 0), strict, mode_label, &st);
+        run_case("E K2560 N3072 pre", make_custom_case(48, 1536, 2560, {9, 8}, 0, 0, {}), strict, mode_label, &st);
+    }
+    // Duplicate expert slots and out-of-range sorted[r] >= M * top_k clamping.
+    {
+        Case cd = make_custom_case(64, 128, 256, {4, 2}, 1, 1, {}, 0, true, false, 0.0, nullptr);
+        cd.rt.n_tok = 4;
+        cd.rt.top_k = 2;
+        cd.a.resize((size_t)(cd.rt.n_tok * cd.D));
+        for (auto& x : cd.a) x = f2bf(rndn());
+        cd.rt.sorted = {0, 0, 0, 2, 2, 5, 5, 7};
+        run_case("E duplicate slots", cd, strict, mode_label, &st, nullptr, true);
+
+        Case co_dev = make_case(64, 128, 256, 2, 2, 3, 0, 1, 0, 0, 0);
+        co_dev.rt.off = {0, 4, 6};
+        co_dev.rt.sorted = {6, 100, 0x7FFFFFFF, 2, 7, 1};
+        Case co_ref = co_dev;
+        const int32_t clamped_slot = (int32_t)((co_ref.rt.n_tok - 1) * co_ref.rt.top_k);
+        for (int32_t& s : co_ref.rt.sorted)
+            if (s >= co_ref.rt.n_tok * co_ref.rt.top_k) s = clamped_slot;
+        std::vector<uint16_t> h0, y0, h1, y1;
+        co_ref.h_rot = 0;
+        if (ref_pair(co_ref, false, false, &h0, &y0) != RAD_OK) { fail("E oob sorted ref0"); }
+        else {
+            co_ref.h_rot = 1;
+            if (ref_pair(co_ref, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail("E oob sorted ref1"); }
+            else {
+                co_dev.h_rot = 0;
+                const DevRun da = run_dev(co_dev, false, false, &h0, true);
+                co_dev.h_rot = 1;
+                const DevRun db = run_dev(co_dev, false, false, nullptr, true);
+                if (da.rc != RAD_OK || db.rc != RAD_OK) {
+                    fail("E oob sorted device launch");
+                } else {
+                    char tag[64];
+                    std::snprintf(tag, sizeof tag, "E oob sorted clamp [%s]", mode_label);
+                    if (strict) check_strict(tag, co_ref, da, db, h0, y0, h1, &st);
+                    else check_rel_rms(tag, co_ref, da, db, h0, y0, h1, nullptr, nullptr, &st);
+                    ++st.n_cases;
+                    st.n_rows += co_ref.rt.T;
+                }
+            }
+        }
+    }
     // Rate sweep across all 64 rates m = 2..128 step 2.
     char nm[64];
     for (int m = 2; m <= 128; m += 2) {
@@ -722,6 +803,139 @@ static void test_multimode_suite() {
         set_env_opt("EXL3I_MOE_MODE", mode_envs[mi]);
         test_invariants_suite(false, mode_names[mi]);
     }
+
+    // Regression cases evaluated independently per mode (without assuming auto picks i8 over f16).
+    {
+        Stats rs[3];
+        auto check_modes_indep = [&](const char* name, Case c, const char* form_override, bool chain) {
+            std::vector<uint16_t> h0, y0, h1, y1;
+            c.h_rot = 0;
+            if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail(std::string(name) + ": ref failed"); return; }
+            c.h_rot = 1;
+            if (ref_pair(c, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail(std::string(name) + ": ref h_rot"); return; }
+            if (form_override) set_env_opt("EXL3I_MOE_FORM", form_override);
+            for (int mi = 0; mi < 3; ++mi) {
+                set_env_opt("EXL3I_MOE_MODE", mode_envs[mi]);
+                c.h_rot = 0;
+                const DevRun da = run_dev(c, false, false, &h0, chain);
+                c.h_rot = 1;
+                const DevRun db = run_dev(c, false, false, nullptr, chain);
+                ++rs[mi].n_cases;
+                rs[mi].n_rows += c.rt.T;
+                if (da.rc != RAD_OK || db.rc != RAD_OK) {
+                    char s[192];
+                    std::snprintf(s, sizeof s, "%s [%s]: launch failed rc=%d/%d", name, mode_names[mi], da.rc, db.rc);
+                    fail(s);
+                    continue;
+                }
+                char s[192];
+                std::snprintf(s, sizeof s, "%s [%s]", name, mode_names[mi]);
+                check_rel_rms(s, c, da, db, h0, y0, h1, nullptr, nullptr, &rs[mi]);
+            }
+            set_env_opt("EXL3I_MOE_MODE", nullptr);
+            if (form_override) set_env_opt("EXL3I_MOE_FORM", nullptr);
+        };
+
+        // 1. kRbFlush = 8 boundary (K = 1024 nkb = 8, K = 2560 N = 3072 nkb = 20).
+        check_modes_indep("R K1024 gu nkb8", make_case(64, 128, 1024, 4, 2, 3, 0, 1, 1, 16, 1), nullptr, true);
+        check_modes_indep("R K1024 dn nkb8 prefill", make_case(40, 1024, 128, 4, 2, 17, 0, 1, 1, 16, 1), nullptr, true);
+        check_modes_indep("R K2560 N3072 dec", make_case(64, 1536, 2560, 2, 1, 3, 0, 1, 0, 0, 0), nullptr, true);
+        check_modes_indep("R K2560 N3072 pre", make_custom_case(48, 1536, 2560, {9, 8}, 0, 0, {}), nullptr, true);
+
+        // 2. Multi-expert scan C > 1 (n_expert = 256 and 512) with off[0] > 0 and off[ne] < T.
+        {
+            std::vector<int> l256(256, 0);
+            l256[0] = 2; l256[17] = 1; l256[127] = 3; l256[128] = 5; l256[255] = 2;
+            Case c256 = make_custom_case(64, 128, 256, l256, 2, 3, {127}, 0, true, false, 0.0, nullptr);
+            check_modes_indep("R ne256 sparse dec", c256, "decode", true);
+            check_modes_indep("R ne256 sparse pre", c256, "prefill", true);
+
+            std::vector<int> l512(512, 0);
+            l512[1] = 1; l512[128] = 2; l512[255] = 4; l512[384] = 3; l512[511] = 17;
+            Case c512_gu = make_custom_case(48, 128, 256, l512, 3, 4, {255, 511}, 0, true, false, 2.0, nullptr);
+            check_modes_indep("R ne512 sparse gu dec", c512_gu, "decode", true);
+            check_modes_indep("R ne512 sparse gu pre", c512_gu, "prefill", true);
+            Case c512_up = make_custom_case(40, 128, 256, l512, 3, 4, {255, 511}, 0, true, true, 0.0, nullptr);
+            check_modes_indep("R ne512 sparse up dec", c512_up, "decode", true);
+        }
+
+        // 3. r4dchain ceiling M = 64 vs M = 65 with top_k = 2 and chain = true.
+        check_modes_indep("R M64 k2 chain", make_case(64, 128, 256, 8, 2, 64, 0, 1, 2, 16, 2), nullptr, true);
+        check_modes_indep("R M65 k2 chain", make_case(48, 128, 256, 8, 2, 65, 0, 1, 2, 16, 2), nullptr, true);
+
+        // 4. Extended nrows boundaries: 15, 64, 65 (down/up prefill rw = 64 full tile and 64 + 1 dot_run tail).
+        {
+            const std::vector<int> lens = {15, 64, 65, 2, 0};
+            Case c_gu = make_custom_case(56, 128, 256, lens, 2, 3, {1, 2}, 0, true, false, 2.0, nullptr);
+            check_modes_indep("R nrows 15,64,65 gu dec", c_gu, "decode", false);
+            check_modes_indep("R nrows 15,64,65 gu pre", c_gu, "prefill", false);
+            Case c_up = make_custom_case(64, 256, 256, lens, 2, 3, {1, 2}, 0, false, true, 0.0, nullptr);
+            check_modes_indep("R nrows 15,64,65 up dec", c_up, "decode", false);
+            check_modes_indep("R nrows 15,64,65 up pre", c_up, "prefill", false);
+        }
+
+        // 5a. Duplicate expert slots and out-of-range sorted[r] >= M * top_k clamping.
+        {
+            Case cd = make_custom_case(64, 128, 256, {4, 2}, 1, 1, {}, 0, true, false, 0.0, nullptr);
+            cd.rt.n_tok = 4;
+            cd.rt.top_k = 2;
+            cd.a.resize((size_t)(cd.rt.n_tok * cd.D));
+            for (auto& x : cd.a) x = f2bf(rndn());
+            cd.rt.sorted = {0, 0, 0, 2, 2, 5, 5, 7};
+            check_modes_indep("R duplicate slots", cd, nullptr, true);
+
+            Case co_dev = make_case(64, 128, 256, 2, 2, 3, 0, 1, 0, 0, 0);
+            co_dev.rt.off = {0, 4, 6};
+            co_dev.rt.sorted = {6, 100, 0x7FFFFFFF, 2, 7, 1};
+            Case co_ref = co_dev;
+            const int32_t clamped_slot = (int32_t)((co_ref.rt.n_tok - 1) * co_ref.rt.top_k);
+            for (int32_t& s : co_ref.rt.sorted)
+                if (s >= co_ref.rt.n_tok * co_ref.rt.top_k) s = clamped_slot;
+            std::vector<uint16_t> h0, y0, h1, y1;
+            co_ref.h_rot = 0;
+            if (ref_pair(co_ref, false, false, &h0, &y0) != RAD_OK) { fail("R oob sorted ref0"); }
+            else {
+                co_ref.h_rot = 1;
+                if (ref_pair(co_ref, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail("R oob sorted ref1"); }
+                else {
+                    for (int mi = 0; mi < 3; ++mi) {
+                        set_env_opt("EXL3I_MOE_MODE", mode_envs[mi]);
+                        co_dev.h_rot = 0;
+                        const DevRun da = run_dev(co_dev, false, false, &h0, true);
+                        co_dev.h_rot = 1;
+                        const DevRun db = run_dev(co_dev, false, false, nullptr, true);
+                        ++rs[mi].n_cases;
+                        rs[mi].n_rows += co_ref.rt.T;
+                        if (da.rc != RAD_OK || db.rc != RAD_OK) {
+                            fail(std::string("R oob sorted launch [") + mode_names[mi] + "]");
+                        } else {
+                            char tag[64];
+                            std::snprintf(tag, sizeof tag, "R oob sorted [%s]", mode_names[mi]);
+                            check_rel_rms(tag, co_ref, da, db, h0, y0, h1, nullptr, nullptr, &rs[mi]);
+                        }
+                    }
+                    set_env_opt("EXL3I_MOE_MODE", nullptr);
+                }
+            }
+        }
+
+        // 5b. Invalid and case-mismatched EXL3I_MOE_MODE fallback to auto.
+        {
+            Stats fb;
+            Case cf = make_case(64, 128, 256, 4, 2, 4, 0, 1, 1, 16, 1);
+            set_env_opt("EXL3I_MOE_MODE", "bogus");
+            run_case("R mode bogus fallback", cf, false, "bogus->auto", &fb, nullptr, true);
+            set_env_opt("EXL3I_MOE_MODE", "F16");
+            run_case("R mode F16 case-mismatch fallback", cf, false, "F16->auto", &fb, nullptr, true);
+            set_env_opt("EXL3I_MOE_MODE", nullptr);
+        }
+
+        for (int mi = 0; mi < 3; ++mi) {
+            std::printf("R regression [%s]: %ld cases, %ld rows; worst rel_rms h %.3g y %.3g pair %.3g\n",
+                        mode_names[mi], rs[mi].n_cases, rs[mi].n_rows,
+                        rs[mi].worst_h_rms, rs[mi].worst_y_rms, rs[mi].worst_p_rms);
+        }
+    }
     set_env_opt("EXL3I_MOE_MODE", nullptr);
 }
 
@@ -803,6 +1017,89 @@ static void test_refusals() {
             { DevOp q = u; q.p.back() = RAD_STR("act", "silu"); expect_up("act silu", q, RAD_E_DTYPE); }
             { DevOp q = u; q.t[EXL3I_UP_DN_SUH].data = nullptr; expect_up("h_rot without dn_suh", q, RAD_E_INVAL); }
             { DevOp q = u; q.t[EXL3I_UP_H].shape[1] = 256; expect_up("h width", q, RAD_E_SHAPE); }
+        }
+    }
+    {   // Scratch-mismatch refusal: f16 h_rot=1 down scratch (0 region bytes) launched under i8.
+        const char* prev_mode = std::getenv("EXL3I_MOE_MODE");
+        const std::string saved_mode = prev_mode ? prev_mode : "";
+        set_env_opt("EXL3I_MOE_MODE", "f16");
+        void* dy = ar.get((size_t)(T * c.D) * 2);
+        HostOp hd;
+        const RadTensor ty = mat_t(dy, RAD_BF16, T, c.D);
+        build_op(c, EXL3I_MOE_DOWN, false, false, th, ty, &hd);
+        DevOp d_f16;
+        if (build_dev(c, EXL3I_MOE_DOWN, false, false, th, ty, ar, &d_f16, hd) != RAD_OK) {
+            fail("C: down scratch-mismatch build");
+        } else {
+            set_env_opt("EXL3I_MOE_MODE", "i8");
+            ++n;
+            const int rc = launch(PI.dn, d_f16);
+            if (rc != RAD_E_SCRATCH) {
+                char s[160];
+                std::snprintf(s, sizeof s, "C: f16 h_rot=1 scratch under i8: rc %d, want %d", rc, RAD_E_SCRATCH);
+                fail(s);
+            }
+        }
+        set_env_opt("EXL3I_MOE_MODE", saved_mode.empty() ? nullptr : saved_mode.c_str());
+    }
+    {   // max_units > 65535 refusal -> RAD_E_UNSUPPORTED.
+        Arena big_ar;
+        const int64_t big_T = 65536, big_N = 128, big_K = 128, big_ne = 65536;
+        const char rate4[] = "4", cbmad[] = "mad";
+        DevOp big;
+        big.p = {
+            RAD_INT("M", big_T), RAD_INT("N", big_N), RAD_INT("K", big_K),
+            RAD_INT("n_expert", big_ne), RAD_INT("top_k", 1),
+            RAD_STR("dtype", rate4), RAD_STR("codebook", cbmad), RAD_INT("h_rot", 0),
+        };
+        RadEncoding enc_big{};
+        RadLayout Lrec{};
+        const int64_t rwords = exl3i_row_words(big_K, 64);
+        std::vector<uint32_t> dummy_rec((size_t)((big_N / 16) * rwords), 0);
+        RadTensor pl_rec = mat_t(dummy_rec.data(), RAD_U32, big_N / 16, rwords);
+        int sel = EXL3I_PLANE_RECORD;
+        if (exl3i_encoding_make(64, EXL3I_CB_MAD, 0, big_N, big_K, &enc_big) != RAD_OK ||
+            PI.dn->layout(big.p.data(), (int)big.p.size(), EXL3I_DN_RECORD, &enc_big, &sel, &pl_rec, 1, &Lrec) != RAD_OK) {
+            fail("C: max_units>65535 layout");
+        } else {
+            void* ptrs = big_ar.get((size_t)big_ne * sizeof(void*));
+            big.t.assign(EXL3I_DN_N_OPD, RadTensor{});
+            big.t[EXL3I_DN_H] = mat_t(big_ar.get((size_t)(big_T * big_K) * 2), RAD_F16, big_T, big_K);
+            big.t[EXL3I_DN_Y] = mat_t(big_ar.get((size_t)(big_T * big_N) * 2), RAD_BF16, big_T, big_N);
+            big.t[EXL3I_DN_SORTED] = vec_t(big_ar.get((size_t)big_T * 4), RAD_I32, big_T);
+            big.t[EXL3I_DN_OFFSET] = vec_t(big_ar.get((size_t)(big_ne + 1) * 4), RAD_I32, big_ne + 1);
+
+            RadTensor trec{};
+            trec.dtype = Lrec.dtype; trec.rank = 3;
+            trec.shape[0] = big_ne; trec.shape[1] = big_N / 16; trec.shape[2] = rwords;
+            trec.stride[0] = 0; trec.stride[1] = rwords; trec.stride[2] = 1;
+            trec.data = ptrs;
+            big.t[EXL3I_DN_RECORD] = trec;
+
+            RadTensor tvec{};
+            tvec.dtype = RAD_F16; tvec.rank = 2;
+            tvec.shape[0] = big_ne; tvec.shape[1] = big_K;
+            tvec.stride[0] = 0; tvec.stride[1] = 1;
+            tvec.data = ptrs;
+            big.t[EXL3I_DN_SUH] = tvec;
+            big.t[EXL3I_DN_SVH] = tvec;
+
+            RadArgs ba{};
+            ba.p = big.p.data();
+            ba.n_p = (int)big.p.size();
+            big.scratch_bytes = PI.dn->scratch(&ba);
+            if (big.scratch_bytes < 0) {
+                fail("C: max_units>65535 scratch");
+            } else {
+                big.scratch = big_ar.get((size_t)big.scratch_bytes);
+                ++n;
+                const int rc = launch(PI.dn, big);
+                if (rc != RAD_E_UNSUPPORTED) {
+                    char s[160];
+                    std::snprintf(s, sizeof s, "C: max_units>65535: rc %d, want %d", rc, RAD_E_UNSUPPORTED);
+                    fail(s);
+                }
+            }
         }
     }
     HIPCHECK(hipDeviceSynchronize());
