@@ -79,7 +79,7 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
-template <uint32_t N>
+template <uint32_t N, bool NT = false>
 __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
 #pragma unroll
     for (uint32_t i = 0; i < N; ++i) d[i] = 0u;
@@ -87,17 +87,39 @@ __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool
     uint32_t i = 0;
 #pragma unroll
     for (; i + 4u <= N; i += 4u) {
-        const uint4 v = *(const uint4*)(p + 4 * i);
-        d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
+        if constexpr (NT) {
+            const r4d_u32x4 v = __builtin_nontemporal_load(
+                r4d_nt_launder((const r4d_u32x4*)(p + 4 * i)));
+            d[i] = v[0]; d[i + 1] = v[1]; d[i + 2] = v[2]; d[i + 3] = v[3];
+        } else {
+            const uint4 v = *(const uint4*)(p + 4 * i);
+            d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
+        }
     }
     if constexpr (N % 4u == 3u) {
-        const uint3 v = *(const uint3*)(p + 4 * i);
-        d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
+        if constexpr (NT) {
+            const r4d_u32x2 v = __builtin_nontemporal_load(
+                r4d_nt_launder((const r4d_u32x2*)(p + 4 * i)));
+            d[i] = v[0];
+            d[i + 1] = v[1];
+            d[i + 2] = __builtin_nontemporal_load(
+                r4d_nt_launder((const uint32_t*)(p + 4 * (i + 2u))));
+        } else {
+            const uint3 v = *(const uint3*)(p + 4 * i);
+            d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
+        }
     } else if constexpr (N % 4u == 2u) {
-        const uint2 v = *(const uint2*)(p + 4 * i);
-        d[i] = v.x; d[i + 1] = v.y;
+        if constexpr (NT) {
+            const r4d_u32x2 v = __builtin_nontemporal_load(
+                r4d_nt_launder((const r4d_u32x2*)(p + 4 * i)));
+            d[i] = v[0]; d[i + 1] = v[1];
+        } else {
+            const uint2 v = *(const uint2*)(p + 4 * i);
+            d[i] = v.x; d[i + 1] = v.y;
+        }
     } else if constexpr (N % 4u == 1u) {
-        d[i] = *(const uint32_t*)(p + 4 * i);
+        d[i] = NT ? __builtin_nontemporal_load(r4d_nt_launder((const uint32_t*)(p + 4 * i)))
+                  : *(const uint32_t*)(p + 4 * i);
     }
 }
 
@@ -254,16 +276,17 @@ struct Dec {
         }
     }
 
+    template <bool NT = false>
     __device__ static Raw fetch(const Ctx& c, uint32_t rt, uint32_t kb, uint32_t lane, bool live) {
         Raw r;
         constexpr size_t ub = 4u * LANE_BITS;
         const uint8_t* unit = c.W + ((size_t)rt * c.nkb + kb) * ub;
         if constexpr (ALIGNED) {
-            load_dw<ND>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
+            load_dw<ND, NT>(r.d, unit + (size_t)lane * (LANE_BITS / 8u), live);
         } else {
             const uint32_t off = lane * (LANE_BITS / 8u);   /* LANE_BITS is whole bytes */
             uint32_t w[ND];
-            load_dw<ND>(w, unit + (off & ~3u), live);
+            load_dw<ND, NT>(w, unit + (off & ~3u), live);
             const uint32_t sh = (off & 3u) * 8u;
 #pragma unroll
             for (uint32_t i = 0; i < ND; ++i)
@@ -277,7 +300,10 @@ struct Dec {
             const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            for (uint32_t e = 0; e < 4; ++e)
+                r.p[e] = live ? (NT ? __builtin_nontemporal_load(r4d_nt_launder(up + pdw(e)))
+                                    : up[pdw(e)])
+                              : 0u;
         } else {
             r.p[0] = 0u;
         }

@@ -126,7 +126,7 @@ __device__ __forceinline__ T* uniform(T* p) {
  * and one fma folds it; 12582912 times the factors leaves at the end. Returns lane l's share: row
  * m's sum over the wave of tile row red16_row(l), in v[m]. */
 constexpr uint32_t kDotRows = 2;
-template <class F, uint32_t KW, uint32_t NR>
+template <class F, uint32_t KW, uint32_t NR, bool NT = false>
 __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph, uint32_t lane,
                                         const int8_t* const (&xrow)[kDotRows],
                                         const float* const (&xsr)[kDotRows], uint32_t ash,
@@ -144,14 +144,14 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+    typename D::Raw cur = D::template fetch<NT>(c, rt, kph, lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m)
         xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
     for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
         if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+            nxt = D::template fetch<NT>(c, rt, kb + KW, lane, true);
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m)
                 xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
@@ -231,7 +231,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
  * is the one launch's. */
 constexpr uint32_t kModeW2 = 16u, kModeW2Tail = 32u;
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, bool PK = false,
-          bool W2 = false>
+          bool W2 = false, bool NTW = false>
 __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_PARAMS) {
     static_assert(!W2 || !MAP, "W2: the decode grid");
     using D = Dec<F>;
@@ -455,8 +455,8 @@ __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_P
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
         if (!pad) {
-            if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
-            else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
+            if (nrows == 1u) dot_run<F, KW, 1u, NTW>(c, rt, kph, lane, drow, dsr, ash, v);
+            else             dot_run<F, KW, 2u, NTW>(c, rt, kph, lane, drow, dsr, ash, v);
         }
         /* Lanes 0-15 hold row 0's sums and 16-31 the same; the upper half takes row 1's. */
         float o = r4d_pick(lane < 16u, v[0], v[1]);
@@ -500,12 +500,12 @@ __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_P
         /* The weight and the first tile's activation fragments are asked for a unit ahead (16-token
          * tile: 2-3 % behind without), each further tile's before the WMMA steps of the tile
          * before it. */
-        typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+        typename D::Raw cur = D::template fetch<NTW>(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8], bn[8];
         if (kph < c.nkb) bload(0u, kph, bq[0]);
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
-                nxt = D::fetch(c, rt, kb + KW, lane, true);
+                nxt = D::template fetch<NTW>(c, rt, kb + KW, lane, true);
                 bload(0u, kb + KW, bn);
             }
             uint32_t w[16];
@@ -605,19 +605,20 @@ __device__ __forceinline__ uint32_t moe_iqr_body(const uint32_t bx, R4D_MOEIQR_P
  * one-tile-a-block kernel's (the walk costs a c1 verify pass's gate_up ~1.5 % in registers and
  * scheduling, measured). */
 template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW, class CH,
-          bool PK = false, bool W2 = false, bool WR = false>
+          bool PK = false, bool W2 = false, bool WR = false, bool NTW = false>
 __global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT > 4u ? 6 : 8)
 void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
     if (CH::on) r4d_chain_wait();
     static_assert(!WR || !MAP, "the walk is the run-tile grid's");
     if constexpr (!WR) {
-        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, W2>(blockIdx.x, X, XS, c_0, c_1, c_2, c_3,
-                                                       sorted, off, Y, map, T, fy, n_expert, inv_k,
-                                                       x_ld, xs_ld, y_ld, mode, run_tiles, inv_ft);
+        moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, W2, NTW>(blockIdx.x, X, XS, c_0, c_1, c_2, c_3,
+                                                            sorted, off, Y, map, T, fy, n_expert,
+                                                            inv_k, x_ld, xs_ld, y_ld, mode,
+                                                            run_tiles, inv_ft);
     } else {
         const uint32_t stride = gridDim.x - 1u;
         for (uint32_t bx = blockIdx.x;; bx += stride) {
-            const uint32_t nt = moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, W2>(
+            const uint32_t nt = moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK, W2, NTW>(
                 bx, X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy, n_expert, inv_k, x_ld,
                 xs_ld, y_ld, mode, run_tiles, inv_ft);
             if (bx + stride >= nt) break;
@@ -829,6 +830,7 @@ struct Launch {
     bool wrap;    /* the run-tile grid is below its bound: the kernel's walk (WR) */
     bool packed;  /* the map is the packed one, at kPackTiles token tiles a block */
     bool chain;   /* the chained form (r4d_chain.h) */
+    bool ntw;     /* opt-in non-temporal weight loads on decode (R4D_NT_WEIGHTS=1) */
     /* W2 (abi/rad_w2.h), the decode grid only: the layer's control block, and whether this is
      * the tail. */
     const void* w2 = nullptr;
@@ -850,8 +852,9 @@ template <class F>
 int launch_form(const Launch& g, RadStream stream) {
     int rc;
 /* One launch of the kernel: W2 its W2 form, WR the walk over the tiles past the grid. */
-#define R4D_MOEIQR_K(kw_, rtb_, map_, nt_, tpw_, ch_, w2_, wr_, gx_, mp_, mode_)                  \
-    rc = R4D_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, w2_, wr_>),  \
+#define R4D_MOEIQR_K(kw_, rtb_, map_, nt_, tpw_, ch_, w2_, wr_, gx_, mp_, mode_, ntw_)           \
+    rc = R4D_EMIT(stream,                                                                        \
+                  (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_, false, w2_, wr_, ntw_>),   \
                   dim3(gx_, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,   \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)(mp_),   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, mode_,  \
@@ -859,21 +862,36 @@ int launch_form(const Launch& g, RadStream stream) {
 /* W2: the first pass on the decode grid (the walk where the grid is below its bound); the tail on
  * at most its misses' tiles (rad_w2_tail_tiles), which r4d_moe_run_grid's grid always holds, so it
  * never walks. */
-#define R4D_MOEIQR_W(kw_, rtb_, tpw_, ch_)                                                        \
+#define R4D_MOEIQR_W_N(kw_, rtb_, tpw_, ch_, ntw_)                                               \
     do { const uint32_t m_ = g.mode | kModeW2 | (g.w2_tail ? kModeW2Tail : 0u);                   \
          if (g.w2_tail)                                                                           \
              R4D_MOEIQR_K(kw_, rtb_, false, 1u, tpw_, ch_, true, false,                           \
-                          std::min(g.gx, rad_w2_tail_tiles(g.T) + 1u), g.w2, m_);                 \
+                          std::min(g.gx, rad_w2_tail_tiles(g.T) + 1u), g.w2, m_, ntw_);           \
          else if (g.wrap)                                                                         \
-             R4D_MOEIQR_K(kw_, rtb_, false, 1u, tpw_, ch_, true, true, g.gx, g.w2, m_);           \
-         else R4D_MOEIQR_K(kw_, rtb_, false, 1u, tpw_, ch_, true, false, g.gx, g.w2, m_);         \
+             R4D_MOEIQR_K(kw_, rtb_, false, 1u, tpw_, ch_, true, true, g.gx, g.w2, m_, ntw_);     \
+         else R4D_MOEIQR_K(kw_, rtb_, false, 1u, tpw_, ch_, true, false, g.gx, g.w2, m_, ntw_);   \
     } while (0)
+#define R4D_MOEIQR_W(kw_, rtb_, tpw_, ch_)                                                        \
+    do { if (g.ntw) R4D_MOEIQR_W_N(kw_, rtb_, tpw_, ch_, true);                                   \
+         else       R4D_MOEIQR_W_N(kw_, rtb_, tpw_, ch_, false); } while (0)
 /* the run-tile grid below its bound takes the walk (moe_iqr_kernel's WR) */
 #define R4D_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
-    do { if (!(map_) && g.wrap)                                                                   \
-             R4D_MOEIQR_K(kw_, rtb_, map_, nt_, tpw_, ch_, false, !(map_), g.gx, g.map, g.mode);  \
-         else R4D_MOEIQR_K(kw_, rtb_, map_, nt_, tpw_, ch_, false, false, g.gx, g.map, g.mode);   \
-    } while (0)
+    do { if constexpr (!(map_)) {                                                                 \
+             if (g.wrap) {                                                                        \
+                 if (g.ntw) R4D_MOEIQR_K(kw_, rtb_, false, nt_, tpw_, ch_, false, true, g.gx,     \
+                                         g.map, g.mode, true);                                    \
+                 else       R4D_MOEIQR_K(kw_, rtb_, false, nt_, tpw_, ch_, false, true, g.gx,     \
+                                         g.map, g.mode, false);                                   \
+             } else {                                                                             \
+                 if (g.ntw) R4D_MOEIQR_K(kw_, rtb_, false, nt_, tpw_, ch_, false, false, g.gx,    \
+                                         g.map, g.mode, true);                                    \
+                 else       R4D_MOEIQR_K(kw_, rtb_, false, nt_, tpw_, ch_, false, false, g.gx,    \
+                                         g.map, g.mode, false);                                   \
+             }                                                                                    \
+         } else {                                                                                 \
+             R4D_MOEIQR_K(kw_, rtb_, true, nt_, tpw_, ch_, false, false, g.gx, g.map, g.mode,     \
+                          false);                                                                 \
+         } } while (0)
 #define R4D_MOEIQR_GO(kw_, rtb_, map_, nt_, tpw_)                                                 \
     do { if (g.w2 && !(map_)) {                                                                   \
              if (g.chain) R4D_MOEIQR_W(kw_, rtb_, tpw_, r4dchain);                                \
@@ -905,6 +923,7 @@ int launch_form(const Launch& g, RadStream stream) {
     else                           R4D_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R4D_MOEIQR_GO
 #undef R4D_MOEIQR_W
+#undef R4D_MOEIQR_W_N
 #undef R4D_MOEIQR_E
 #undef R4D_MOEIQR_K
     return rc;
@@ -1047,6 +1066,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         g.wrap = (long long)g.gx - 1 < bound;
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r4d_geti_or(a, "chain", 0) != 0;
+        g.ntw = r4d_nt_weights_on();
         if (w2t && w2t->data) { g.w2 = w2t->data; g.w2_tail = true; }
         else if (w2 && w2->data) g.w2 = w2->data;
     } else {

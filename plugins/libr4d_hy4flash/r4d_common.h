@@ -3,6 +3,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include <cstdlib>
 
 // The W4A8 scale group lives here, not in either GEMM, because both read the same packed weight and
 // a disagreement would be silently wrong, not a link error. r4d_gemm_args.h restates it and checks
@@ -48,6 +49,29 @@ typedef float    v2f __attribute__((ext_vector_type(2)));   // what cvt_pk_f32_f
  * promoted to registers. Loaded and stored whole only. r4d_dflash_conv_body.h declares the same
  * type for a source also compiled without this header. */
 typedef unsigned int r4d_u32x4 __attribute__((ext_vector_type(4)));
+typedef unsigned int r4d_u32x2 __attribute__((ext_vector_type(2)));
+
+/* Launder a global weight pointer into address_space(1) VGPRs so __builtin_nontemporal_load emits
+ * global_load_* th:TH_LOAD_NT instead of dropping NT on a scalar base or generic flat load. */
+template <class T>
+__device__ __forceinline__ __attribute__((address_space(1))) const T* r4d_nt_launder(
+    const T* p) {
+    const uint64_t a = (uint64_t)(uintptr_t)p;
+    uint32_t lo = (uint32_t)a, hi = (uint32_t)(a >> 32);
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("" : "+v"(lo), "+v"(hi));
+#endif
+    return (__attribute__((address_space(1))) const T*)(uintptr_t)(((uint64_t)hi << 32) | lo);
+}
+
+/* Opt-in runtime toggle for non-temporal read-once decode weight loads (default off). */
+inline bool r4d_nt_weights_on() {
+    static const bool on = []() {
+        const char* e = std::getenv("R4D_NT_WEIGHTS");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
 
 // exp2 with the hardware transcendental.
 
