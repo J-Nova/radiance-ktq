@@ -101,8 +101,11 @@ foreach(u ${R4D_UNITS})
   list(APPEND R4D_SRC "${src}")
 endforeach()
 
+find_package(Threads REQUIRED)
+
 set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
-                    r4d_fuse.cpp r4d_hsimd.cpp)
+                    r4d_fuse.cpp r4d_hsimd.cpp r4d_host_ngram.cpp)
+set_source_files_properties(r4d_host_ngram.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 if(DEFINED EXL3_OOT_ROOT AND EXISTS "${EXL3_OOT_ROOT}/cmake/RadSimdLevels.cmake")
   include("${EXL3_OOT_ROOT}/cmake/RadSimdLevels.cmake")
 else()
@@ -116,7 +119,8 @@ rad_add_plugin(libr4d_hy4flash kernels
   SOURCES     ${R4D_DECLARATION}
   HIP_SOURCES ${R4D_SRC}
   GPU_TARGETS ${R4D_GPU_TARGETS}
-  INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+  INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+  LIBS        Threads::Threads)
 
 
 set_target_properties(libr4d_hy4flash PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)

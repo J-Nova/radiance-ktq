@@ -22,6 +22,7 @@
  * Every row is RAD_DOMAIN_DEVICE: libr4d is a gfx1201 kernel library with no host execution site.
  */
 
+#include "r4d_host_ngram.h"
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
 
@@ -6970,6 +6971,15 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_embed_lookup_q, nullptr, r4d_rad_layout_embed_q, nullptr,
   r4d_shape_embed_lookup_q },
 
+{ "hy4_host_embed_lookup_q", "embed_lookup_q", "vocab",
+  "host quantised embedding gather, table or per-row scale, shared row cache and direct I/O",
+  "any n_embd and n_vocab; a negative or out-of-range id writes a zero row",
+  "i32 tokens, an E4M3 table with a bf16 or f32 scale or a plain bf16 one, bf16 output",
+  RAD_DOMAIN_HOST, 10,
+  ROW(cBf16Row), NOTUNE,
+  hy4_rad_init_ngram, nullptr, hy4_rad_embed_lookup_q, nullptr, r4d_rad_layout_embed_q, nullptr,
+  r4d_shape_embed_lookup_q },
+
 
 
 
@@ -10269,6 +10279,12 @@ extern "C" int rad_kernel_collective(int i) {
         if (k->launch == f) return 2;
     return 1;
 }
+
+extern "C" int rad_kernel_fetches_rows(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    return k && k->launch == hy4_rad_embed_lookup_q;
+}
+[[maybe_unused]] static const RadKernelFetchesRowsFn kFetchesRowsCheck = rad_kernel_fetches_rows;
 
 /* ------------------------------------------------------------------------ tuned config access
  *
