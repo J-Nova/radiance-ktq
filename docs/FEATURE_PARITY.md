@@ -20,7 +20,7 @@ Legend:
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | R3 | R3 | R3 | R3 | R3 | YES | R3 |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES |
-| Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | R3 | R3 | R3 | R3 | R3 | YES | R3 |
+| Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | R3 | R3 | R3 | R3 | YES | YES | YES |
 | GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | R3 | R3 | N/A | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | R3 | R3 | YES | R3 | R3 | YES | R3 |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES | YES | YES | YES | YES |

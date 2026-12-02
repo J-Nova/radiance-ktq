@@ -13,7 +13,7 @@ Out-of-tree Radiance architecture plugin for Nemotron-H (`nemotron_h_omni` / `ne
 - Keeps `token_embd.weight` and `ssm_dt.weight` in BF16.
 - Optional BF16 C-RADIO v4-H vision/video tower (`radio.h`), with clean text-only fallback when vision weights are absent.
 - Optional LiLiCorr drafter (`Dflash2` + `LiliCorrEXL3`) supporting BF16 and `exl3i` (natural or R16 replicated) `output.weight`.
-- Supports multi-instance (`rad_arch_multi_instance == 1`), `shape_probe_ok == 1`, `rad_arch_serves_imports == 0`, and TP 1/2/4.
+- Supports multi-instance (`rad_arch_multi_instance == 1`), `shape_probe_ok == 1`, `chain_pays == RAD_CHAIN_ALWAYS`, `control_vector_ok == 1` (`HcProject`), `rad_arch_serves_imports == 0`, and TP 1/2/4.
 
 ## Variant Coverage (`keptn` Nemotron 74B-A9B Series)
 
