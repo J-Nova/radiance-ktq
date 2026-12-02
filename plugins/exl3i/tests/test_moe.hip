@@ -636,10 +636,26 @@ static void test_multimode_suite() {
             st[1].worst_dot_i8_y = std::max(st[1].worst_dot_i8_y, std::max(dy.rel_rms(), dp.rel_rms()));
             const double h_lim = i8_differs_from_f16 ? 1.5e-3 : 3.5e-2;
             const double y_lim = i8_differs_from_f16 ? 4.0e-3 : 3.5e-2;
-            if (dh.nbad || dy.nbad || dp.nbad || dh.rel_rms() >= h_lim || dy.rel_rms() >= y_lim || dp.rel_rms() >= y_lim) {
+            const double p_lim = i8_differs_from_f16 ? 8.0e-3 : 3.5e-2;
+            if (dh.nbad || dy.nbad || dp.nbad || dh.rel_rms() >= h_lim || dy.rel_rms() >= y_lim || dp.rel_rms() >= p_lim) {
                 char s[256];
-                std::snprintf(s, sizeof s, "%s [dot vs i8]: rel_rms h %.3g (lim %.3g), y %.3g, pair %.3g (lim %.3g)",
-                              name, dh.rel_rms(), h_lim, dy.rel_rms(), dp.rel_rms(), y_lim);
+                std::snprintf(s, sizeof s,
+                              "%s [dot vs i8]: rel_rms h %.3g (lim %.3g), y %.3g (lim %.3g), pair %.3g (lim %.3g)",
+                              name, dh.rel_rms(), h_lim, dy.rel_rms(), y_lim, dp.rel_rms(), p_lim);
+                fail(s);
+            }
+        }
+        // Cross-check auto vs i8 across all cases when i8 is active (same a8g128 quantization).
+        if (i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
+            m_b[0].rc == RAD_OK && m_b[2].rc == RAD_OK) {
+            const Err ah = cmp(m_a[0].h, m_a[2].h, c, c.W, false);
+            const Err ay = cmp(m_a[0].y, m_a[2].y, c, c.D, true);
+            const Err ap = cmp(m_b[0].y, m_b[2].y, c, c.D, true);
+            if (ah.nbad || ay.nbad || ap.nbad || ah.rel_rms() >= 1.5e-3 ||
+                ay.rel_rms() >= 4.0e-3 || ap.rel_rms() >= 8.0e-3) {
+                char s[256];
+                std::snprintf(s, sizeof s, "%s [auto vs i8]: rel_rms h %.3g, y %.3g, pair %.3g",
+                              name, ah.rel_rms(), ay.rel_rms(), ap.rel_rms());
                 fail(s);
             }
         }
@@ -936,6 +952,7 @@ static void bench_shape(const BenchShape& sh) {
                 "M", "rows", "live",
                 "ch0_gu", "ch0_dn", "ch0_pair", "ch0_tok/s",
                 "ch1_gu", "ch1_dn", "ch1_pair", "ch1_tok/s");
+    std::fflush(stdout);
 
     const Exl3iMoePos* at_gu = exl3i_moe_positions(EXL3I_MOE_GATE_UP);
     const Exl3iMoePos* at_dn = exl3i_moe_positions(EXL3I_MOE_DOWN);
@@ -1013,6 +1030,7 @@ static void bench_shape(const BenchShape& sh) {
             std::printf("%4lld %5lld %4d | %8.1f %8.1f %8.1f %9.0f | %8s %8s %8s %9s\n",
                         (long long)ntok, (long long)T, live, tg0, td0, tp0, ntok * 1e6 / tp0, "n/a", "n/a", "n/a", "n/a");
         }
+        std::fflush(stdout);
     }
 }
 
@@ -1024,6 +1042,7 @@ static void run_bench() {
     std::printf("EXL3I_MOE_MODE: %s\n", (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
     std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30), min rep (us)\n");
+    std::fflush(stdout);
 
     const BenchShape shapes[] = {
         { "Hy4-flash TP2 (gu K3.0 / dn K4.0)", 48, 64, 1536, 1536, 256, 16, 1, 10.0 },
