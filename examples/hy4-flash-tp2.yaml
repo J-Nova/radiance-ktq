@@ -11,7 +11,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_hy4flash,libavx,exl3i"
+  kernels: "libr4d_hy4flash,libr4d,libavx,exl3i"
 
 models:
   hy4-flash-exl3:

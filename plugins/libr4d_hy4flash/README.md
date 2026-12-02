@@ -5,15 +5,15 @@ Minimal RDNA4 (`gfx12`) out-of-tree kernel plugin for Tencent Hy4-flash on stock
 ## Role
 
 Stock Radiance `v2.4.1` does not ship the Hy4-flash MLA sink, sparse QSA/DSA indexer, Engram, iHC, DFly2, or chained quantisation kernels.
-`libr4d_hy4flash.so` packages those kernels cleanly as an out-of-tree plugin built against the stock Radiance `v2.4.1` SDK so it coexists with `exl3i.so` and stock `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
+`libr4d_hy4flash.so` packages those kernels cleanly as an out-of-tree plugin built against the stock Radiance `v2.4.1` SDK. It coexists with `exl3i.so` and stock `libr4d.so` and `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Usage
 
-Load `libr4d_hy4flash` ahead of `libavx` and `exl3i` when serving Hy4-flash EXL3 models:
+Load `libr4d_hy4flash` ahead of `libr4d`, `libavx`, and `exl3i` when serving Hy4-flash EXL3 models:
 
 ```yaml
 server:
-  kernels: "libr4d_hy4flash,libavx,exl3i"
+  kernels: "libr4d_hy4flash,libr4d,libavx,exl3i"
 ```
 
 ## Provenance
