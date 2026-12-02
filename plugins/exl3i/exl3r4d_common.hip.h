@@ -84,8 +84,9 @@ typedef __attribute__((address_space(1))) const unsigned long long* gu64;
 typedef __attribute__((address_space(1))) const unsigned char* gu8;
 
 static __device__ __forceinline__ void lds_barrier() {
-  // Order LDS only, so the barrier does not invalidate the vector cache.
+  // Wait for LDS stores/loads to complete before the barrier without invalidating the vector cache.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  asm volatile("s_wait_dscnt 0" ::: "memory");
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

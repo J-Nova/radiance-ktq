@@ -29,7 +29,9 @@ constexpr uint32_t kWave = 32, kBlock = 128, kK = 16;
 enum { kSuperK = 64, kTileBytes = 1024, kLaneBytes = 32 };
 
 __device__ __forceinline__ void lds_barrier() {
+    // Wait for LDS stores/loads to complete before the barrier without invalidating the vector cache.
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
