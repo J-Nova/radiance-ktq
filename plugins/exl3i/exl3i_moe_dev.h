@@ -35,6 +35,8 @@ static inline int exl3i_moe_rw(int64_t T, int64_t top_k) {
     return exl3i_moe_rw_for(T, top_k, 0);
 }
 
+#define EXL3I_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)
+
 enum {
     EXL3I_MOE_MODE_AUTO = 0,
     EXL3I_MOE_MODE_F16  = 1,
@@ -56,8 +58,8 @@ typedef struct Exl3iMoe {
     uint32_t  xr_stride; /* per-row byte stride in p.xr */
 } Exl3iMoe;
 
-/* The launch (mad, the one codebook; exl3i_moe_mad_*.hip): decode runs prep (when rot != 0) + GEMM with direct LDS
- * run resolution; prefill runs units + prep (when rot != 0) + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
+/* The launch (mad, the one codebook; exl3i_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
+ * direct LDS run resolution; prefill runs units + prep + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. */
 int exl3i_launch_moe_mad(const Exl3iMoe* a, void* stream);
 

@@ -47,6 +47,8 @@ static int64_t region_bytes(const Exl3iMoeGeom* g, int64_t T, int mode) {
     const int64_t mats = g->op == EXL3I_MOE_GATE_UP ? 2 : 1;
     if (mode == EXL3I_MOE_MODE_AUTO || mode == EXL3I_MOE_MODE_DOT)
         return (T * mats * EXL3I_MAD_ROW_BYTES(g->K) + 255) / 256 * 256;
+    if (mode == EXL3I_MOE_MODE_I8)
+        return (T * mats * EXL3I_A8_ROW_BYTES(g->K) + 255) / 256 * 256;
     if (mode == EXL3I_MOE_MODE_F16 && g->op == EXL3I_MOE_DOWN && g->h_rot) return 0;
     return (T * mats * g->K * 2 + 255) / 256 * 256;
 }
@@ -174,14 +176,18 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     d->off = (const int32_t*)to->data;
     d->x_pitch = xp;
     d->y_pitch = yp;
-    if (can_dot) {
-        const int64_t xrs = mats * EXL3I_MAD_ROW_BYTES(g.K);
+    if (can_dot || mode == EXL3I_MOE_MODE_I8) {
+        const int64_t xrs = mats * (can_dot ? EXL3I_MAD_ROW_BYTES(g.K) : EXL3I_A8_ROW_BYTES(g.K));
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
         q->xr_stride = (uint32_t)xrs;
         d->xr = (char*)a->scratch + ub;
         d->xr_pitch = xrs / 2;
         if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* buffer_rsrc num_records is 0x7fffffff */
-        if (!q->rot && (int64_t)T * xp * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+        if (!can_dot || mode != EXL3I_MOE_MODE_DOT) {
+            /* i8 / auto use compact a8g128 or dot_run; f16 fallback check only needed for dot when !rot */
+        }
+        if (mode == EXL3I_MOE_MODE_DOT && !q->rot &&
+            (int64_t)T * xp * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
     } else if (q->rot) {
         const int64_t xrs = mats * g.K * 2;
         if (xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
@@ -189,7 +195,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         d->xr = (char*)a->scratch + ub;
         d->xr_pitch = mats * g.K;
         if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* ars num_records is 0x7fffffff */
-    } else {   /* f16 / Stage-2 i8: down reads gate_up's rotated h in place */
+    } else {   /* f16: down reads gate_up's rotated h in place */
         const int64_t xrs = xp * 2;
         q->xr_stride = xrs <= 0xFFFFFFFFLL ? (uint32_t)xrs : 0u;
         d->xr = x->data;
