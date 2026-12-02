@@ -19,10 +19,11 @@
  * the routed feed-forward the MoE block of this branch's core (rad_block_moe_q_exl3.h, MoeQEXL3) reads
  * at expert_exl3i, format 15: the experts arrive as exl3i records on mad, the rule of
  * exl3quant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
- * whole on their rank through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the
- * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves TP1/2 with the experts
- * whole on their rank (the format-15 record has no width slice: the router stays replicated
- * and the per-layer collective adds the partials), the container's MTP head with its own
+ * through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the ABI of
+ * exl3import/include/exl3i_moe_abi.h). At world > 1, the routed build width-shards every expert
+ * when moe_intermediate_size divides world * 128 (unless RADIANCE_EXPERTS_WHOLE=1), and falls
+ * back to whole-expert parallelism otherwise; in both modes the router stays replicated and the
+ * per-layer collective adds the partials. It also serves the container's MTP head with its own
  * routed leg, a DFlash or DFlash2 drafter when the container carries one, and the stock tower
  * beside the experts when the container carries one. The block uses the plain softmax router
  * over the model's experts, and a shared expert of plain bf16 weights, the block's own arm -- every linear of
@@ -92,6 +93,11 @@ struct Layer {
 };
 
 #if QWEN35_EXL3_MOE
+static inline bool experts_whole_env() {
+    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return e && std::strcmp(e, "1") == 0;
+}
+
 /* the routed layer's own norm leg, the block's ext_in contract (Src::norm null: the
  * architecture prepared the input): the ffn weight, the plain rmsnorm into h, the exl3_fuse
  * addnorm that folds the previous block's residual add (pend), the plain add when the fuse is
@@ -585,29 +591,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The routing geometry, read here so a refusal names the container's key
          * (qwen35_fp8.cpp's reads, the block's Config): `n_ff` is the expert's intermediate
          * width, moe_intermediate_size. */
-        /* Expert parallel at world > 1: each rank owns one contiguous run of whole experts --
-         * the format-15 record has no width slice -- while the router stays replicated
-         * (n_expert_all): every rank scores every expert, the block subtracts expert_base, and
-         * its per-layer collective adds the partials. */
+        /* Width-shard every expert across ranks when world > 1, moe_intermediate_size divides
+         * world * 128, and RADIANCE_EXPERTS_WHOLE is not "1". Otherwise fall back to expert
+         * parallel (whole experts per rank). In both modes the router stays replicated
+         * (n_expert_all) and the per-layer collective sums the partials. */
         const int64_t world = ctx->world_size > 1 ? ctx->world_size : 1;
         const int64_t rnk = ctx->rank > 0 ? ctx->rank : 0;
-        if (world > 1 && meta->n_expert % world) {
+        const bool whole_env = experts_whole_env();
+        const bool shard_w = world > 1 && g.n_ff_all % (world * RAD_SCALE_GROUP) == 0 && !whole_env;
+        if (!shard_w && world > 1 && meta->n_expert % world) {
             fprintf(stderr, "qwen35moe_exl3: this model's %lld experts do not divide over %lld "
                             "ranks; expert parallel serves whole experts\n",
                     (long long)meta->n_expert, (long long)world);
             return RAD_E_UNSUPPORTED;
         }
         MoeQEXL3::Config& mc = m.moecfg;
-        mc.n_expert     = meta->n_expert / world;
+        mc.n_expert     = shard_w ? meta->n_expert : meta->n_expert / world;
         mc.n_expert_all = meta->n_expert;
-        mc.expert_base  = rnk * mc.n_expert;
+        mc.expert_base  = shard_w ? 0 : rnk * mc.n_expert;
         mc.top_k = meta->n_expert_used > 0 ? meta->n_expert_used
                                            : meta_int2(meta, "qwen35.expert_used_count",
                                                        "num_experts_per_tok", 0, nullptr);
-        /* The expert's width is the model's, not the geometry's per-rank `n_ff`: each rank owns
-         * whole experts (the format-15 record has no width slice), while geom_from splits g.n_ff
-         * over the world for the width-sliced families. */
-        mc.n_ff_exp = g.n_ff_all;
+        /* Per-rank expert width: g.n_ff_all / world when width-sharded, else full g.n_ff_all. */
+        mc.n_ff_exp = shard_w ? g.n_ff_all / world : g.n_ff_all;
+        if (world > 1)
+            rad_note(b, "qwen35moe_exl3: routed experts %s (%lld experts/rank, ff=%lld/rank)",
+                     shard_w ? "width-sharded" : "expert-parallel",
+                     (long long)mc.n_expert, (long long)mc.n_ff_exp);
         mc.norm_topk = (int)meta_int2(meta, "qwen35.expert_weights_norm", "norm_topk_prob", 1,
                                       nullptr);
         mc.n_ff_shared = meta_int2(meta, "qwen35.expert_shared_feed_forward_length",
@@ -1336,7 +1346,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * drafter row for the engine. The virtual layer's naming is the recipe's: everything with a
      * trunk shape at the index n_main (the container rows blk.<n_main>.*),
      * the head's own trees under mtp.*. Its feed-forward is the trunk's kind: in the routed build
-     * its experts use the same expert-parallel split over moecfg, in the dense build an MlpEXL3 at the
+     * its experts use the trunk's moecfg split (width-sharded or expert-parallel), in the dense build an MlpEXL3 at the
      * trunk's width. */
     {
         const int64_t nextn = meta_int2(meta, "qwen35.nextn_predict_layers",
@@ -1381,7 +1391,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.attn.k_norm = nm.ckpt("mtp.layers.0.self_attn.k_norm.weight");
             ts.attn.o      = nm.ckpt("mtp.layers.0.self_attn.o_proj.weight");
 #if QWEN35_EXL3_MOE
-            ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the expert-parallel split, the width at the model's */
+            ts.mlp.cfg    = m.moecfg;   /* the head's own experts follow the trunk's moecfg split */
             ts.mlp.router = nm.ckpt("mtp.layers.0.mlp.gate.weight");
             RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
             if (m.moecfg.n_ff_shared > 0) {

@@ -1621,16 +1621,57 @@ void test_moe_exl3i() {
         assert(r == RAD_E_DTYPE);
         printf("  -> OK (a codebook the read refuses is refused by name)\n");
     }
-    {   /* an uneven expert split refuses: expert parallel serves whole experts */
-        RadModelMeta m = make_qwen35moe_meta();
-        m.n_expert = 6; m.n_expert_used = 2;
-        reg_all_exl3i(m);
-        RadBuildCtx ctx = make_ctx(0, 4, 128, 262144);
-        RadBuilder b{};
-        int r = qwen35moe_exl3::declare(&b, &m, &ctx);
-        V3_WEIGHTS = nullptr; N_V3 = 0;
-        assert(r == RAD_E_UNSUPPORTED);
-        printf("  -> OK (an uneven expert split is refused by name)\n");
+    {   /* an uneven expert split refuses when EP fallback applies; width-sharding serves it when divisible */
+        struct WholeEnvGuard {
+            bool had = false;
+            std::string prev;
+            WholeEnvGuard() {
+                if (const char* p = std::getenv("RADIANCE_EXPERTS_WHOLE")) { had = true; prev = p; }
+            }
+            ~WholeEnvGuard() {
+                if (had) setenv("RADIANCE_EXPERTS_WHOLE", prev.c_str(), 1);
+                else unsetenv("RADIANCE_EXPERTS_WHOLE");
+            }
+        } env_guard;
+
+        /* 1) n_ff = 640 at world = 4 is not divisible by 4 * 128 -> EP fallback -> 6 % 4 refuses */
+        const int64_t saved_ff = TEST_N_FF_EXP;
+        TEST_N_FF_EXP = 640;
+        {
+            RadModelMeta m = make_qwen35moe_meta();
+            m.n_ff = 640;
+            m.n_expert = 6; m.n_expert_used = 2;
+            reg_all_exl3i(m);
+            RadBuildCtx ctx = make_ctx(0, 4, 128, 262144);
+            RadBuilder b{};
+            int r = qwen35moe_exl3::declare(&b, &m, &ctx);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(r == RAD_E_UNSUPPORTED);
+        }
+        TEST_N_FF_EXP = saved_ff;
+
+        /* 2) n_ff = 1024 at world = 4 is divisible -> width-sharding succeeds for n_expert = 6;
+         *    setting RADIANCE_EXPERTS_WHOLE=1 forces EP fallback and refuses 6 % 4 */
+        {
+            RadModelMeta m = make_qwen35moe_meta();
+            m.n_expert = 6; m.n_expert_used = 2;
+            reg_all_exl3i(m);
+            RadBuildCtx ctx = make_ctx(0, 4, 128, 262144);
+            RadBuilder b{};
+            unsetenv("RADIANCE_EXPERTS_WHOLE");
+            assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+            assert(qwen35moe_exl3::g_model[0].moecfg.n_expert == 6);
+            assert(qwen35moe_exl3::g_model[0].moecfg.expert_base == 0);
+            assert(qwen35moe_exl3::g_model[0].moecfg.n_ff_exp == 256);
+
+            setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+            reg_all_exl3i(m);
+            RadBuilder bw{};
+            int rw = qwen35moe_exl3::declare(&bw, &m, &ctx);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(rw == RAD_E_UNSUPPORTED);
+        }
+        printf("  -> OK (uneven expert split succeeds under width-sharding, refuses under EP fallback)\n");
     }
     {   /* the shared compute slices by columns over the replicated weights; a shared width that
          * cannot divide into 128-blocks over the ranks refuses */
@@ -1711,19 +1752,18 @@ void test_moe_exl3i() {
     }
 }
 
-/* The routed build at tensor parallelism 2 (expert parallel): each rank owns one contiguous run
- * of whole experts -- its own experts in the parity tables, at the single-rank record shapes, no
- * shard span -- the router still scores the model's expert count, the shared compute slices its
- * columns over the replicated weights (the shexp buffers halve, the ranks' spans complementary
- * over the whole), and each layer's tape ends gather -> all_reduce -> the residual add. */
+/* The routed build at tensor parallelism 2 (width-sharded default when n_ff % (world * 128) == 0):
+ * every rank owns all n_expert_all experts at 1/world width (expert_base == 0, gate_up record and
+ * svh RAD_SHARD_ROW with 2 row_parts, down record and suh RAD_SHARD_COL), the router scores the
+ * model's expert count, the shared compute slices its columns over the replicated weights, and each
+ * layer's tape ends gather -> all_reduce -> residual add. */
 void test_moe_exl3i_tp2() {
-    printf("[TEST] Checking the routed build at tensor parallelism 2 (expert parallel)...\n");
+    printf("[TEST] Checking the routed build at tensor parallelism 2 (width-sharded default)...\n");
     const int64_t NL = 64;
-    const int64_t PER = 4;   /* 8 experts over 2 ranks */
+    const int64_t NE = 8;    /* all 8 experts on each rank */
+    const int64_t F  = 512;  /* 1024 / 2 per rank */
     const int64_t SH = 512;  /* the moe meta's shared_expert_intermediate_size */
-    /* The single-rank declare of the same container gives the planes' shapes as the checkpoint
-     * wrote them: at tp2 each rank's whole-expert records must equal them; the shared expert's
-     * planes instead legitimately slice, and the ranks' spans must tile the whole. */
+    /* The single-rank declare of the same container gives the full planes' shapes for comparison. */
     RadModelMeta m1 = make_qwen35moe_meta();
     reg_all_exl3i(m1);
     RadBuildCtx ctx1 = make_ctx(0, 1, 4096, 262144);
@@ -1752,6 +1792,11 @@ void test_moe_exl3i_tp2() {
         RadBuilder b{};
         assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
         V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(qwen35moe_exl3::g_model[rnk].moecfg.expert_base == 0);
+        assert(qwen35moe_exl3::g_model[rnk].moecfg.probed_expert == 0);
+        assert(qwen35moe_exl3::g_model[rnk].moecfg.n_expert == NE);
+        assert(qwen35moe_exl3::g_model[rnk].moecfg.n_expert_all == NE);
+        assert(qwen35moe_exl3::g_model[rnk].moecfg.n_ff_exp == F);
         const RecOp *gu = nullptr, *dn = nullptr;
         int n_ar_decl = 0, n_router = 0;
         for (const auto& op : b.ops) {
@@ -1766,34 +1811,62 @@ void test_moe_exl3i_tp2() {
             }
         }
         assert(gu && dn);
-        /* the rank's parity tables name its own experts, in its run's order: record, suh, suh.1,
-         * svh and down's suh a table; down: record, suh, svh */
-        assert((int)gu->w.size() == 5 * PER);
+        /* Every rank's parity tables name all NE experts in parity order (even then odd) with
+         * expert_base == 0: record, suh, suh.1, svh, down's suh; down: record, suh, svh. */
+        assert((int)gu->w.size() == 5 * NE);
         const auto gu_name = [&](int i) { return b.weights[gu->w[(size_t)i] - 1].name; };
-        assert(gu_name(0) == "blk.0.ffn_gate_up_exps." + std::to_string(PER * rnk) +
-                             ".weight.record");
-        /* class 1's tables open after class 0's five planes, at index 5 * PER / 2 */
-        assert(gu_name(5 * PER / 2 + 1) ==
-               "blk.0.ffn_gate_up_exps." + std::to_string(PER * rnk + PER - 1) + ".weight.record");
-        assert((int)dn->w.size() == 3 * PER);
+        assert(gu_name(0) == "blk.0.ffn_gate_up_exps.0.weight.record");
+        assert(gu_name(5 * NE / 2 + NE / 2 - 1) ==
+               "blk.0.ffn_gate_up_exps." + std::to_string(NE - 1) + ".weight.record");
+        assert((int)dn->w.size() == 3 * NE);
         const auto dn_name = [&](int i) { return b.weights[dn->w[(size_t)i] - 1].name; };
-        assert(dn_name(0) == "blk.0.ffn_down_exps." + std::to_string(PER * rnk) + ".weight.record");
-        /* class 1's tables open after class 0's three planes, at index 3 * PER / 2 */
-        assert(dn_name(3 * PER / 2 + 1) ==
-               "blk.0.ffn_down_exps." + std::to_string(PER * rnk + PER - 1) + ".weight.record");
-        /* whole experts: the rank's records carry the single-rank shapes, the container's */
+        assert(dn_name(0) == "blk.0.ffn_down_exps.0.weight.record");
+        assert(dn_name(3 * NE / 2 + NE / 2 - 1) ==
+               "blk.0.ffn_down_exps." + std::to_string(NE - 1) + ".weight.record");
+        /* Width-sharded experts: gate_up record/svh use RAD_SHARD_ROW with 2 row_parts;
+         * down record/suh use RAD_SHARD_COL; gate_up suh/suh.1 and down svh stay RAD_SHARD_NONE. */
         auto recw2 = [&](const std::string& n) -> const RecWeight* {
             for (const auto& w : b.weights) if (w.name == n) return &w;
             return nullptr;
         };
-        for (int e2 = 0; e2 < (int)PER; ++e2) {
-            char gu_nm[96], dn_nm[96];
-            std::snprintf(gu_nm, sizeof gu_nm, "blk.0.ffn_gate_up_exps.%d.weight.record",
-                          (int)(PER * rnk + e2));
-            std::snprintf(dn_nm, sizeof dn_nm, "blk.0.ffn_down_exps.%d.weight.record",
-                          (int)(PER * rnk + e2));
-            assert(same_shape(refw(gu_nm), recw2(gu_nm)) && !recw2(gu_nm)->span_set);
-            assert(same_shape(refw(dn_nm), recw2(dn_nm)) && !recw2(dn_nm)->span_set);
+        for (int e2 = 0; e2 < (int)NE; ++e2) {
+            char gu_nm[96], dn_nm[96], nm2[128];
+            std::snprintf(gu_nm, sizeof gu_nm, "blk.0.ffn_gate_up_exps.%d.weight.record", e2);
+            std::snprintf(dn_nm, sizeof dn_nm, "blk.0.ffn_down_exps.%d.weight.record", e2);
+            const RecWeight* gur = recw2(gu_nm);
+            const RecWeight* gu1 = refw(gu_nm);
+            assert(gur && gu1 && !gur->span_set);
+            assert(gur->d.shard == RAD_SHARD_ROW && gur->d.n_row_parts == 2 &&
+                   gur->d.row_parts[0] == F / 16 && gur->d.row_parts[1] == F / 16 &&
+                   gur->d.shape[0] == (2 * F) / 16 && gur->d.shape[0] == gu1->d.shape[0] / 2 &&
+                   gur->d.shape[1] == gu1->d.shape[1]);
+            std::snprintf(nm2, sizeof nm2, "blk.0.ffn_gate_up_exps.%d.weight.suh", e2);
+            const RecWeight* gus = recw2(nm2);
+            assert(gus && gus->d.shard == RAD_SHARD_NONE && gus->d.shape[0] == 1 && gus->d.shape[1] == 5120);
+            std::snprintf(nm2, sizeof nm2, "blk.0.ffn_gate_up_exps.%d.weight.suh.1", e2);
+            const RecWeight* gus1 = recw2(nm2);
+            assert(gus1 && gus1->d.shard == RAD_SHARD_NONE && gus1->d.shape[0] == 1 && gus1->d.shape[1] == 5120);
+            std::snprintf(nm2, sizeof nm2, "blk.0.ffn_gate_up_exps.%d.weight.svh", e2);
+            const RecWeight* guv = recw2(nm2);
+            assert(guv && guv->d.shard == RAD_SHARD_ROW && guv->d.n_row_parts == 2 &&
+                   guv->d.row_parts[0] == F && guv->d.row_parts[1] == F &&
+                   guv->d.shape[0] == 2 * F && guv->d.shape[1] == 1);
+
+            const RecWeight* dnr = recw2(dn_nm);
+            const RecWeight* dn1 = refw(dn_nm);
+            assert(dnr && dn1 && !dnr->span_set);
+            assert(dnr->d.shard == RAD_SHARD_COL && dnr->d.n_row_parts == 0 &&
+                   dnr->d.shape[0] == dn1->d.shape[0] && dnr->d.shape[1] == exl3i_row_words(F, 64));
+            std::snprintf(nm2, sizeof nm2, "blk.0.ffn_down_exps.%d.weight.suh", e2);
+            const RecWeight* dns = recw2(nm2);
+            assert(dns && dns->d.shard == RAD_SHARD_COL && dns->d.shape[0] == 1 && dns->d.shape[1] == F);
+            std::snprintf(nm2, sizeof nm2, "blk.0.ffn_down_exps.%d.weight.svh", e2);
+            const RecWeight* dnv = recw2(nm2);
+            assert(dnv && dnv->d.shard == RAD_SHARD_NONE && dnv->d.shape[0] == 5120 && dnv->d.shape[1] == 1);
+        }
+        for (const auto& bf : b.bufs) {
+            if (bf.name == "moe_off") assert(bf.d.shape[0] == NE + 1);
+            if (bf.name == "moe_cnt") assert(bf.d.shape[0] == NE);
         }
         /* the shared arm: the weights map whole on every rank, the rank's planes declare the
          * slice it computes; across the two ranks the spans tile the shared width (no gap, no
@@ -1864,10 +1937,189 @@ void test_moe_exl3i_tp2() {
         }
         assert(n_issue_gu == NL);
         assert(n_fixed_order == NL);   /* one gather -> all_reduce -> residual add/fold chain a layer */
-        printf("  -> OK (rank %d: the run's experts in the tables at the single-rank shapes, "
+        const auto dec = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, rnk, 2);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        printf("  -> OK (rank %d: width-sharded experts with 2 row_parts/col shard, "
                "the router model-wide, the shared arm sliced over complementary spans, "
                "%d collectives)\n", rnk, n_fixed_order);
     }
+}
+
+/* Additional width-sharding and EP fallback coverage:
+ * 1) world == 4 width-sharding (n_ff = 512 -> 512 / 4 = 128 per rank).
+ * 2) Non-divisible EP fallback (world == 2 at n_ff = 384; world == 4 at n_ff = 640).
+ * 3) RADIANCE_EXPERTS_WHOLE=1 EP fallback at world == 2 (n_ff = 1024). */
+void test_moe_exl3i_width_shard_and_ep_fallbacks() {
+    printf("[TEST] Checking MoE TP4 width-sharding (512/4=128), non-divisible EP fallback, "
+           "and RADIANCE_EXPERTS_WHOLE=1 fallback...\n");
+
+    struct TestStateGuard {
+        int64_t saved_ff = TEST_N_FF_EXP;
+        bool had_env = false;
+        std::string prev_env;
+        TestStateGuard() {
+            if (const char* p = std::getenv("RADIANCE_EXPERTS_WHOLE")) {
+                had_env = true;
+                prev_env = p;
+            }
+        }
+        ~TestStateGuard() {
+            TEST_N_FF_EXP = saved_ff;
+            if (had_env) setenv("RADIANCE_EXPERTS_WHOLE", prev_env.c_str(), 1);
+            else unsetenv("RADIANCE_EXPERTS_WHOLE");
+        }
+    } guard;
+
+    auto recw = [](const RadBuilder& b, const std::string& n) -> const RecWeight* {
+        for (const auto& w : b.weights) if (w.name == n) return &w;
+        return nullptr;
+    };
+
+    /* 1. world == 4 width-sharding: n_ff = 512 -> 128 per rank. */
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+    TEST_N_FF_EXP = 512;
+    for (int rnk : { 0, 3 }) {
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_layers = 4;
+        m.n_ff = 512;
+        reg_all_exl3i(m);
+        RadBuildCtx ctx = make_ctx(rnk, 4, 2048, 262144);
+        RadBuilder b{};
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        const auto& mc = qwen35moe_exl3::g_model[rnk].moecfg;
+        assert(mc.expert_base == 0 && mc.probed_expert == 0);
+        assert(mc.n_expert == 8 && mc.n_expert_all == 8 && mc.n_ff_exp == 128);
+
+        const RecWeight* gur = recw(b, "blk.0.ffn_gate_up_exps.0.weight.record");
+        const RecWeight* guv = recw(b, "blk.0.ffn_gate_up_exps.0.weight.svh");
+        const RecWeight* dnr = recw(b, "blk.0.ffn_down_exps.0.weight.record");
+        const RecWeight* dns = recw(b, "blk.0.ffn_down_exps.0.weight.suh");
+        assert(gur && gur->d.shard == RAD_SHARD_ROW && gur->d.n_row_parts == 2 &&
+               gur->d.row_parts[0] == 128 / 16 && gur->d.row_parts[1] == 128 / 16 &&
+               gur->d.shape[0] == 256 / 16);
+        assert(guv && guv->d.shard == RAD_SHARD_ROW && guv->d.n_row_parts == 2 &&
+               guv->d.row_parts[0] == 128 && guv->d.row_parts[1] == 128 &&
+               guv->d.shape[0] == 256);
+        assert(dnr && dnr->d.shard == RAD_SHARD_COL &&
+               dnr->d.shape[1] == exl3i_row_words(128, 64));
+        assert(dns && dns->d.shard == RAD_SHARD_COL && dns->d.shape[1] == 128);
+
+        const auto dec = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, rnk, 4);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+    }
+
+    /* 2. Non-divisible intermediate width -> EP fallback. */
+    struct EpCase { int world; int64_t n_ff; };
+    for (const EpCase& ec : { EpCase{ 2, 384 }, EpCase{ 4, 640 } }) {
+        TEST_N_FF_EXP = ec.n_ff;
+        const int64_t per = 8 / ec.world;
+        for (int rnk : { 0, ec.world - 1 }) {
+            RadModelMeta m = make_qwen35moe_meta();
+            m.n_layers = 4;
+            m.n_ff = ec.n_ff;
+            reg_all_exl3i(m);
+            RadBuildCtx ctx = make_ctx(rnk, ec.world, 2048, 262144);
+            RadBuilder b{};
+            assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+
+            const auto& mc = qwen35moe_exl3::g_model[rnk].moecfg;
+            assert(mc.n_expert == per && mc.n_expert_all == 8);
+            assert(mc.expert_base == rnk * per && mc.probed_expert == mc.expert_base);
+            assert(mc.n_ff_exp == ec.n_ff);
+
+            const RecOp *gu = nullptr, *dn = nullptr;
+            for (const auto& op : b.ops) {
+                if (op.op == "moe_exl3_gate_up" && !gu) gu = &op;
+                if (op.op == "moe_exl3_down" && !dn) dn = &op;
+            }
+            assert(gu && dn && (int)gu->w.size() == 5 * per && (int)dn->w.size() == 3 * per);
+            const std::string first_gu = "blk.0.ffn_gate_up_exps." + std::to_string(rnk * per) + ".weight.record";
+            const std::string first_dn = "blk.0.ffn_down_exps." + std::to_string(rnk * per) + ".weight.record";
+            assert(b.weights[gu->w[0] - 1].name == first_gu);
+            assert(b.weights[dn->w[0] - 1].name == first_dn);
+            const RecWeight* gur = recw(b, first_gu);
+            const RecWeight* dnr = recw(b, first_dn);
+            assert(gur && gur->d.shard == RAD_SHARD_NONE && gur->d.n_row_parts == 0 &&
+                   gur->d.shape[0] == (2 * ec.n_ff) / 16);
+            assert(dnr && dnr->d.shard == RAD_SHARD_NONE &&
+                   dnr->d.shape[1] == exl3i_row_words(ec.n_ff, 64));
+            for (const auto& bf : b.bufs) {
+                if (bf.name == "moe_off") assert(bf.d.shape[0] == per + 1);
+                if (bf.name == "moe_cnt") assert(bf.d.shape[0] == per);
+            }
+
+            const auto dec = kit(b, { 1 }, {});
+            const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, rnk, ec.world);
+            assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        }
+    }
+
+    /* 3. RADIANCE_EXPERTS_WHOLE=1 forces EP fallback at world == 2 even when divisible (n_ff = 1024). */
+    TEST_N_FF_EXP = 1024;
+    setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+    {
+        RadModelMeta m1 = make_qwen35moe_meta();
+        reg_all_exl3i(m1);
+        RadBuildCtx ctx1 = make_ctx(0, 1, 4096, 262144);
+        RadBuilder b1{};
+        assert(qwen35moe_exl3::declare(&b1, &m1, &ctx1) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        for (int rnk = 0; rnk < 2; ++rnk) {
+            RadModelMeta m = make_qwen35moe_meta();
+            reg_all_exl3i(m);
+            RadBuildCtx ctx = make_ctx(rnk, 2, 4096, 262144);
+            RadBuilder b{};
+            assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+
+            const int64_t PER = 4;
+            const auto& mc = qwen35moe_exl3::g_model[rnk].moecfg;
+            assert(mc.n_expert == PER && mc.n_expert_all == 8);
+            assert(mc.expert_base == rnk * PER && mc.probed_expert == mc.expert_base);
+            assert(mc.n_ff_exp == 1024);
+
+            const RecOp *gu = nullptr, *dn = nullptr;
+            for (const auto& op : b.ops) {
+                if (op.op == "moe_exl3_gate_up" && !gu) gu = &op;
+                if (op.op == "moe_exl3_down" && !dn) dn = &op;
+            }
+            assert(gu && dn && (int)gu->w.size() == 5 * PER && (int)dn->w.size() == 3 * PER);
+            const auto gu_name = [&](int i) { return b.weights[gu->w[(size_t)i] - 1].name; };
+            const auto dn_name = [&](int i) { return b.weights[dn->w[(size_t)i] - 1].name; };
+            assert(gu_name(0) == "blk.0.ffn_gate_up_exps." + std::to_string(PER * rnk) + ".weight.record");
+            assert(gu_name(5 * PER / 2 + 1) ==
+                   "blk.0.ffn_gate_up_exps." + std::to_string(PER * rnk + PER - 1) + ".weight.record");
+            assert(dn_name(0) == "blk.0.ffn_down_exps." + std::to_string(PER * rnk) + ".weight.record");
+            assert(dn_name(3 * PER / 2 + 1) ==
+                   "blk.0.ffn_down_exps." + std::to_string(PER * rnk + PER - 1) + ".weight.record");
+
+            for (int e2 = 0; e2 < (int)PER; ++e2) {
+                std::string gun = "blk.0.ffn_gate_up_exps." + std::to_string(PER * rnk + e2) + ".weight.record";
+                std::string dnn = "blk.0.ffn_down_exps." + std::to_string(PER * rnk + e2) + ".weight.record";
+                const RecWeight* gur = recw(b, gun);
+                const RecWeight* gu1 = recw(b1, gun);
+                const RecWeight* dnr = recw(b, dnn);
+                const RecWeight* dn1 = recw(b1, dnn);
+                assert(gur && gu1 && !gur->span_set && gur->d.shard == RAD_SHARD_NONE &&
+                       gur->d.n_row_parts == 0 && gur->d.shape[0] == gu1->d.shape[0] &&
+                       gur->d.shape[1] == gu1->d.shape[1]);
+                assert(dnr && dn1 && !dnr->span_set && dnr->d.shard == RAD_SHARD_NONE &&
+                       dnr->d.shape[0] == dn1->d.shape[0] && dnr->d.shape[1] == dn1->d.shape[1]);
+            }
+
+            const auto dec = kit(b, { 1 }, {});
+            const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, rnk, 2);
+            assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        }
+    }
+
+    printf("  -> OK (TP4 512/4=128 width-sharding, non-divisible EP fallback, RADIANCE_EXPERTS_WHOLE=1 EP fallback)\n");
 }
 
 /* The MTP head on the routed build (rad_block_mtp_exl3.h, MtpBlockEXL3): declared at the virtual layer
@@ -1957,8 +2209,20 @@ void test_moe_mtp() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
         printf("  -> OK (two MTP layers refused by name)\n");
     }
-    {   /* at tp 2 the head's experts split like the trunk's (expert-parallel over its own, four a
-         * rank) and its replicated rows stay whole: the world-1 declare gives the reference */
+    {   /* at tp 2 the head's experts follow the trunk's moecfg split (width-sharded by default,
+         * EP fallback when RADIANCE_EXPERTS_WHOLE=1) and its replicated rows stay whole */
+        struct WholeEnvGuard {
+            bool had = false;
+            std::string prev;
+            WholeEnvGuard() {
+                if (const char* p = std::getenv("RADIANCE_EXPERTS_WHOLE")) { had = true; prev = p; }
+            }
+            ~WholeEnvGuard() {
+                if (had) setenv("RADIANCE_EXPERTS_WHOLE", prev.c_str(), 1);
+                else unsetenv("RADIANCE_EXPERTS_WHOLE");
+            }
+        } env_guard;
+
         RadModelMeta m1 = make_qwen35moe_meta();
         reg_all_exl3i(m1, true, true);
         RadBuildCtx ctx1 = make_ctx(0, 1, 128, 262144);
@@ -1970,43 +2234,63 @@ void test_moe_mtp() {
             for (const auto& w : b1.weights) if (w.name == n) return &w;
             return nullptr;
         };
-        for (int rnk = 0; rnk < 2; ++rnk) {
-            RadModelMeta m = make_qwen35moe_meta();
-            reg_all_exl3i(m, true, true);
-            RadBuildCtx ctx = make_ctx(rnk, 2, 128, 262144);
-            ctx.max_spec = 2;
-            RadBuilder b{};
-            assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
-            V3_WEIGHTS = nullptr; N_V3 = 0;
-            const int nat = (int)m.n_layers;
-            auto rec2 = [&](const std::string& n) -> const RecWeight* {
-                for (const auto& w : b.weights) if (w.name == n) return &w;
-                return nullptr;
-            };
-            /* whole experts: the rank's own run present at the single-rank shape, the other
-             * run's absent; their gu records carry no span */
-            for (int e = 0; e < (int)m.n_expert; ++e) {
-                std::string gu = "blk." + std::to_string(nat) + ".ffn_gate_up_exps." +
-                                 std::to_string(e) + ".weight.record";
-                const RecWeight* x = rec2(gu);
-                if ((e < 4) == (rnk == 0)) {
-                    const RecWeight* ref = w1_of(gu);
-                    assert(x && ref && x->d.shape[0] == ref->d.shape[0] &&
-                           x->d.shape[1] == ref->d.shape[1] && !x->span_set);
-                } else assert(!x);
+        for (int whole : { 0, 1 }) {
+            if (whole) setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+            else unsetenv("RADIANCE_EXPERTS_WHOLE");
+            for (int rnk = 0; rnk < 2; ++rnk) {
+                RadModelMeta m = make_qwen35moe_meta();
+                reg_all_exl3i(m, true, true);
+                RadBuildCtx ctx = make_ctx(rnk, 2, 128, 262144);
+                ctx.max_spec = 2;
+                RadBuilder b{};
+                assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+                V3_WEIGHTS = nullptr; N_V3 = 0;
+                const int nat = (int)m.n_layers;
+                auto rec2 = [&](const std::string& n) -> const RecWeight* {
+                    for (const auto& w : b.weights) if (w.name == n) return &w;
+                    return nullptr;
+                };
+                for (int e = 0; e < (int)m.n_expert; ++e) {
+                    std::string gu = "blk." + std::to_string(nat) + ".ffn_gate_up_exps." +
+                                     std::to_string(e) + ".weight.record";
+                    std::string dn = "blk." + std::to_string(nat) + ".ffn_down_exps." +
+                                     std::to_string(e) + ".weight.record";
+                    const RecWeight* xg = rec2(gu);
+                    const RecWeight* xd = rec2(dn);
+                    const RecWeight* rg = w1_of(gu);
+                    const RecWeight* rd = w1_of(dn);
+                    if (!whole) {
+                        assert(xg && rg && xg->d.shard == RAD_SHARD_ROW &&
+                               xg->d.n_row_parts == 2 && xg->d.row_parts[0] == 512 / 16 &&
+                               xg->d.shape[0] == rg->d.shape[0] / 2 &&
+                               xg->d.shape[1] == rg->d.shape[1] && !xg->span_set);
+                        assert(xd && rd && xd->d.shard == RAD_SHARD_COL &&
+                               xd->d.shape[0] == rd->d.shape[0] &&
+                               xd->d.shape[1] == exl3i_row_words(512, 64) && !xd->span_set);
+                    } else if ((e < 4) == (rnk == 0)) {
+                        assert(xg && rg && xg->d.shard == RAD_SHARD_NONE &&
+                               xg->d.shape[0] == rg->d.shape[0] &&
+                               xg->d.shape[1] == rg->d.shape[1] && !xg->span_set);
+                        assert(xd && rd && xd->d.shard == RAD_SHARD_NONE &&
+                               xd->d.shape[0] == rd->d.shape[0] &&
+                               xd->d.shape[1] == rd->d.shape[1] && !xd->span_set);
+                    } else {
+                        assert(!xg && !xd);
+                    }
+                }
+                /* fc replicated: the record's shape equals the single-rank one on both ranks */
+                {
+                    const RecWeight* x = rec2("mtp.fc.weight.record");
+                    const RecWeight* ref = w1_of("mtp.fc.weight.record");
+                    assert(x && ref && x->d.shard == RAD_SHARD_NONE &&
+                           x->d.shape[0] == ref->d.shape[0] && x->d.shape[1] == ref->d.shape[1]);
+                }
+                /* the drafter still declares at the depth on every rank */
+                assert(b.drafter_name == "mtp" && b.drafter.depth == 2);
             }
-            /* fc replicated: the record's shape equals the single-rank one on both ranks */
-            {
-                const RecWeight* x = rec2("mtp.fc.weight.record");
-                const RecWeight* ref = w1_of("mtp.fc.weight.record");
-                assert(x && ref && x->d.shard == RAD_SHARD_NONE &&
-                       x->d.shape[0] == ref->d.shape[0] && x->d.shape[1] == ref->d.shape[1]);
-            }
-            /* the drafter still declares at the depth on every rank */
-            assert(b.drafter_name == "mtp" && b.drafter.depth == 2);
         }
-        printf("  -> OK (tp 2: the head's experts split four a rank at the single-rank shapes, fc "
-               "replicates whole, the serial drafter at the depth on both ranks)\n");
+        printf("  -> OK (tp 2: the head's experts width-shard by default and split under EP fallback, "
+               "fc replicates whole, the serial drafter at the depth on both ranks)\n");
     }
     {   /* a history pass: the gather, the head's embedding, the fc, the head's own attention and
          * routed leg, mtp.norm, then the lm over the round-1 rows */
@@ -3431,6 +3715,7 @@ int main() {
     test_tp();
     test_moe_exl3i();
     test_moe_exl3i_tp2();
+    test_moe_exl3i_width_shard_and_ep_fallbacks();
     test_moe_mtp();
     test_moe_media();
     test_mtp_dense_declare();
