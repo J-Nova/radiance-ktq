@@ -1016,8 +1016,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
-        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
+    if (ctx->kv_dtype == RAD_I8) {
+        std::fprintf(stderr, "radiance: hyv4flash: --kv-cache-dtype i8 requires core rotated latent KV "
+                             "support (row_bytes); run with --kv-cache-dtype bf16\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
+        return refuse("the latent cache is bf16; run with --kv-cache-dtype bf16");
     const bool sizing = ctx->shape_probe != 0;
     /* A calibration run records into host squares and files from its declare's sites; a sizing
      * declare of it would pin those again. Its levels are dropped (the engine notes it and lends
@@ -1681,6 +1686,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * at max_spec = 5. Explicit `--num-speculative-tokens N` still overrides it. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     const int has_dfly = top(meta, "dfly_num_hidden_layers", 0) > 0 ? 1 : 0;
     out->draft_depth = has_dfly ? 5 : 0;
     out->draft_depth_fixed = has_dfly;
@@ -1688,6 +1694,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->kv_stream_ok = 1;
     /* The gated streams are projected after every block's write (HcProject). */
     out->control_vector_ok = 1;
+    const int64_t vm = top(meta, "vision_config.spatial_merge_size", 0);
+    if (top(meta, "vision_config.num_hidden_layers", 0) > 0 && vm > 0)
+        out->enc_merge = vm * vm;
     /* declare() honours RadBuildCtx::shape_probe (probe_model above): the core sizes the arena's
      * levels, lends their tops to the expert slab and arms the prefill stager. */
     {   /* RADIANCE_HY4_SHAPE_PROBE=0: no sizing declares (an A/B switch, hy4-perf). */

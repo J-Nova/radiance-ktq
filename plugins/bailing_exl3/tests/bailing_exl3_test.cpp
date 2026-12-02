@@ -313,6 +313,7 @@ void test_flash_probe_and_tp() {
     RadArchProbe p{};
     assert(bailing_exl3::probe(m, &p) == RAD_OK);
     assert(p.draft_depth == 3);
+    assert(p.enc_merge == 0);
     assert(p.shape_probe_ok == 1);
 
     reg_ling_exl3i(42, true, true);
@@ -594,6 +595,7 @@ void test_vl_handling() {
     RadArchProbe p{};
     assert(bailing_exl3::probe(m_air, &p) == RAD_OK);
     assert(p.draft_depth == 0);
+    assert(p.enc_merge == 4);
 
     reg_ling_exl3i(42, false, true);
 

@@ -1116,6 +1116,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     *out = RadArchProbe{};
     if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = BailingMtpExl3::kDepth;
+    if (BailingVisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0) out->enc_merge = k * k;
+    }
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
