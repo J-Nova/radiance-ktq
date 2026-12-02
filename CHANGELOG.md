@@ -6,6 +6,18 @@ All notable changes to `radiance-exl3-oot` are documented in this file.
 
 - Planned for `exl3-2.4.1-r4`: continue `libr4d_hy4flash` delta pruning after config migration to explicit `libr4d` loading, plus additional stock `v2.4.1` parity items tracked in `docs/FEATURE_PARITY.md`.
 
+## exl3-2.4.1-r3.1 (2026-12-02)
+
+### Fixed
+- **Stock `stilldeadcode/radiance:2.4.1` schema compatibility (Issue #1):** Removed the stray 10th `w2` operand from `router_sigmoid_topk_scatter` and the stray `chained` param from `rmsnorm_had_quant_i8g` in `libr4d_hy4flash` (matching stock `libr4d.so` and `libhalo.so` schemas, with `rmsnorm_had_quant_i8g` wired through standard ABI 46 `rad_kernel_chain`), and removed `RAD_INT("chained", 1)` from `hyv4flash_exl3` declarations. All 11 OOT plugins now load alongside all stock `stilldeadcode/radiance:2.4.1` plugins via `RADIANCE_HOME=/plugins:/opt/radiance/share/radiance` with `0` schema disagreements.
+- **Docker overlay build on `stilldeadcode/radiance:2.4.1` (Issue #2):** Rewrote `Dockerfile.overlay` as a runtime-only overlay on top of `stilldeadcode/radiance:2.4.1` accepting either a prebuilt release `.tar.gz` or an unpacked plugin directory (`PLUGIN_SRC`), and fixed `ENV RADIANCE_HOME=/opt/radiance-exl3-home:/opt/radiance/share/radiance` so stock plugins are preserved. Added `Dockerfile.build` and `install.sh --no-stock-links` for source builds inside a Radiance SDK builder image.
+- **Combined overlay verification gate:** Updated `tools/verify_oot.sh` to run `rad-info --plugins` against combined `RADIANCE_HOME=<oot>:<stock>` and diff `rad-schemas` against every stock kernel `.so` (including `libr4d.so`, `libhalo.so`, `libr3d.so`, `libref.so`, `libavx.so`, `glm.so`, and `spechub.so`).
+
+### Docs
+- Added the EXL3-first (`mad`) rationale and Model Support and Roadmap tables (Stable vs Work in Progress / Beta / Early Preview) in `README.md`.
+- Marked `Ripple / Ricursive 65B` (`ricursive_exl3.so`, `libr4d_ricursive.so`) explicitly as Experimental / Early Preview (model in work).
+- Linked `Ling 3.0 Flash Sante` to `https://huggingface.co/keptn/ling-3.0-flash-sante-exl3` and documented both Docker bind-mount and `Dockerfile.overlay` workflows.
+
 ## exl3-2.4.1-r3 (2026-12-02)
 
 ### Added
