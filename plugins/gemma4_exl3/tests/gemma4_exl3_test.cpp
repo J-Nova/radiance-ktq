@@ -2131,6 +2131,229 @@ void test_shape_probe_preserves_live_slot() {
     printf("  -> OK\n");
 }
 
+void test_dflash2_draft_coupling() {
+    printf("[TEST] DFlash2 --draft-coupling on, combined --draft-tree + --draft-coupling on, and coupling refusals...\n");
+    auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
+    struct Df2Meta {
+        std::vector<const char*> keys, vals;
+        RadModelMeta m{};
+        Df2Meta(const char* block_size, const char* rank, const char* top_k) {
+            keys.assign(std::begin(k_keys), std::end(k_keys));
+            vals.assign(std::begin(k_vals), std::end(k_vals));
+            const char* dk[] = {
+                "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
+                "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
+                "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
+                "draft.block_size", "draft.selector_rank", "draft.selector_top_k",
+                "draft.mask_token_id", "draft.aux_hidden_state_layer_ids", "draft.layer_types",
+                "draft.sliding_window", "draft.sliding_window_non_causal", "draft.conv_kernel_size",
+                "draft.conv_group_size",
+            };
+            const char* dv[] = {
+                "[\"DFlash2DraftModel\"]", "2", "128", "32", "8", "10752", "1e-06", "1000000", "5376",
+                "262144", block_size, rank, top_k, "4", "[1, 6, 12]",
+                "[\"sliding_attention\", \"sliding_attention\"]", "2048", "1", "2", "16",
+            };
+            for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) {
+                keys.push_back(dk[i]);
+                vals.push_back(dv[i]);
+            }
+            m = make_meta(keys, vals);
+        }
+    };
+
+    /* 1. DFlash2 with --draft-coupling on and combined --draft-tree + --draft-coupling on:
+     *    m.tree is cleared before declare_dflash2, dc.q_temp == 0.6, couple_draws & couple_state
+     *    are PERSIST RAD_U32 buffers, dflash_couple_propose is declared and issued after
+     *    dflash_select, and no dflash_tree / parents buffer is declared. */
+    for (int with_tree : { 0, 1 }) {
+        fill_container(0, 12, 64);
+        Df2Meta dfm("8", "256", "16");
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_coupling = 1;
+        ctx.draft_tree = with_tree;
+        assert(gemma4_exl3::declare(&b, &dfm.m, &ctx) == RAD_OK);
+        assert(b.drafter_name == "dflash2" && (int)b.drafter.kind == (int)RAD_DRAFT_BLOCK);
+        assert(b.drafter.depth == 7 && (int)b.drafter.block == 8 && b.drafter.proposal_pitch == 7);
+        assert(!gemma4_exl3::g_model[0].tree);
+        assert(b.drafter_parents == 0 && b.drafter_short == 0);
+        assert(count_op(b, "dflash_tree") == 0);
+        assert(count_op(b, "dflash_couple_propose") == 1);
+        const RecOp* cop = find_op(b, "dflash_couple_propose");
+        assert(cop && param_d(*cop, "q_temp") == 0.6 && param_i(*cop, "steps") == 7 &&
+               param_i(*cop, "top_k") == 16 && param_i(*cop, "rank") == 256);
+
+        const RecBuf* draws = find_b(b, "mtp_couple_draws");
+        const RecBuf* state = find_b(b, "mtp_couple_state");
+        assert(draws && draws->d.dtype == RAD_U32 && draws->d.kind == RAD_BUF_PERSIST &&
+               draws->d.shape[0] == ctx.max_seqs && draws->d.shape[1] == (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+        assert(state && state->d.dtype == RAD_U32 && state->d.kind == RAD_BUF_PERSIST &&
+               state->d.shape[0] == 7 && state->d.shape[1] == ctx.max_seqs &&
+               state->d.shape[2] == (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+
+        if (with_tree) {
+            bool saw_note = false;
+            for (const std::string& n : b.notes)
+                if (has(n, "--draft-coupling") && has(n, "chain")) saw_note = true;
+            assert(saw_note);
+        }
+
+        /* Step decode, DFlash2 context pass (-1), and DFlash2 query pass (1), linted together. */
+        static int32_t seq_ids[1] = { 0 };
+        static int32_t q_tok[8] = { 1, 4, 4, 4, 4, 4, 4, 4 };
+        static int32_t q_pos[8] = { 10, 11, 12, 13, 14, 15, 16, 17 };
+        static int32_t q_out[7] = { 1, 2, 3, 4, 5, 6, 7 };
+        RadBatch bd = decode_batch();
+        bd.n_tok = 1; bd.n_seq = 1; bd.n_out = 1; bd.seq_ids = seq_ids;
+        RadBatch bc = bd;
+        bc.draft_pass = -1;
+        RadBatch bq{};
+        bq.phase = RAD_PHASE_DECODE;
+        bq.draft_pass = 1;
+        bq.n_tok = 8;
+        bq.n_seq = 1;
+        bq.max_q_len = 8;
+        bq.max_ctx_len = 100;
+        bq.token_ids = q_tok;
+        bq.positions = q_pos;
+        bq.n_out = 7;
+        bq.out_ids = q_out;
+        bq.seq_ids = seq_ids;
+
+        RadCtx cd, cc, cq;
+        for (auto [c, bt] : { std::pair<RadCtx*, RadBatch*>{ &cd, &bd },
+                              { &cc, &bc },
+                              { &cq, &bq } }) {
+            c->b = &b; c->rank = 0; c->world = 1; c->batch = bt;
+            gemma4_exl3::step(c, bt);
+            assert(c->step_fail.empty());
+        }
+        assert(report_lint(lint_step(b, { &cd, &cc, &cq })) == 0);
+        int sel_at = -1, cop_at = -1;
+        const std::vector<std::string> q_ops = issued_ops(b, cq);
+        for (size_t i = 0; i < q_ops.size(); ++i) {
+            if (q_ops[i] == "dflash_select") sel_at = (int)i;
+            if (q_ops[i] == "dflash_couple_propose") cop_at = (int)i;
+        }
+        assert(sel_at >= 0 && cop_at > sel_at);
+    }
+
+    /* 2. Missing dflash_couple_propose op is refused with RAD_E_UNSUPPORTED without calling rad_decl_op. */
+    {
+        fill_container(0, 12, 64);
+        Df2Meta dfm("8", "256", "16");
+        RadBuilder b;
+        b.undeclared.insert("dflash_couple_propose");
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_coupling = 1;
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &dfm.m, &ctx); });
+        assert(rc == RAD_E_UNSUPPORTED && has(err, "dflash_couple_propose"));
+        assert(b.asked_undeclared.empty());
+    }
+
+    /* 3. Coupled walk bounds: rounds > RAD_MTP_COUPLE_MAX_ROUNDS, top_k > RAD_DFLASH_COUPLE_MAX_K,
+     *    rank % RAD_DFLASH_EDGE_PARTS != 0, and rank > RAD_DFLASH_COUPLE_MAX_R are all refused. */
+    {
+        struct Bad { int max_spec; const char *bs, *rank, *top_k; };
+        const Bad bads[] = {
+            { 15, "16", "256", "16" },   /* steps 15 > RAD_MTP_COUPLE_MAX_ROUNDS (8) */
+            { 7,  "8",  "256", "64" },   /* sel_topk 64 > RAD_DFLASH_COUPLE_MAX_K (32) */
+            { 7,  "8",  "12",  "16" },   /* sel_rank 12 % RAD_DFLASH_EDGE_PARTS (8) != 0 */
+            { 7,  "8",  "1024", "16" },  /* sel_rank 1024 > RAD_DFLASH_COUPLE_MAX_R (512) */
+        };
+        for (const Bad& bd : bads) {
+            fill_container(0, 12, 64);
+            Df2Meta dfm(bd.bs, bd.rank, bd.top_k);
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, 1, bd.max_spec);
+            ctx.draft_coupling = 1;
+            int rc = 0;
+            const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &dfm.m, &ctx); });
+            assert(rc == RAD_E_UNSUPPORTED && has(err, "--draft-coupling on"));
+        }
+    }
+    printf("  -> OK (DFlash2 coupled declare/step, --draft-tree override, missing op, and bounds refusals)\n");
+}
+
+void test_draft_coupling_refused_on_assistant_and_dflash1() {
+    printf("[TEST] --draft-coupling on is refused cleanly on assistant head and DFlash1...\n");
+    auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
+
+    /* 1. Assistant head (Gemma4Head) refuses --draft-coupling on when speculating, allows max_spec == 0. */
+    {
+        fill_container(0, 12, 64);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        const char* dk[] = {
+            "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+            "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+            "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+            "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size",
+            "draft.rms_norm_eps", "draft.rope_parameters.sliding_attention.rope_theta",
+            "draft.rope_parameters.full_attention.rope_theta",
+            "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types",
+        };
+        const char* dv[] = {
+            "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+            "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+            "sliding_attention sliding_attention sliding_attention full_attention",
+        };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+        RadModelMeta meta = make_meta(keys, vals);
+
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        ctx.draft_coupling = 1;
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &meta, &ctx); });
+        assert(rc == RAD_E_UNSUPPORTED && has(err, "--draft-coupling on") && has(err, "assistant head"));
+
+        RadBuilder b0;
+        RadBuildCtx ctx0 = build_ctx();
+        ctx0.draft_coupling = 1;
+        assert(gemma4_exl3::declare(&b0, &meta, &ctx0) == RAD_OK);
+    }
+
+    /* 2. DFlash1 refuses --draft-coupling on when speculating, allows max_spec == 0. */
+    {
+        fill_container(0, 12, 64);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        const char* dk[] = {
+            "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
+            "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
+            "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
+            "draft.block_size", "draft.dflash_config.target_layer_ids",
+            "draft.dflash_config.mask_token_id", "draft.layer_types", "draft.sliding_window",
+        };
+        const char* dv[] = {
+            "[\"DFlashDraftModel\"]", "5", "128", "64", "8", "10752", "1e-06", "1000000", "5376",
+            "262144", "16", "[1, 5, 9]", "4",
+            "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+            "\"full_attention\"]", "2048",
+        };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+        RadModelMeta meta = make_meta(keys, vals);
+
+        RadBuilder b;
+        dflash_encs(b);
+        RadBuildCtx ctx = spec_ctx(0, 1, 15);
+        ctx.draft_coupling = 1;
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &meta, &ctx); });
+        assert(rc == RAD_E_UNSUPPORTED && has(err, "--draft-coupling on") && has(err, "DFlash (v1)"));
+
+        RadBuilder b0;
+        dflash_encs(b0);
+        RadBuildCtx ctx0 = build_ctx();
+        ctx0.draft_coupling = 1;
+        assert(gemma4_exl3::declare(&b0, &meta, &ctx0) == RAD_OK);
+    }
+    printf("  -> OK (assistant head and DFlash1 refuse --draft-coupling on with RAD_E_UNSUPPORTED)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -2162,6 +2385,8 @@ int main() {
     test_aq_sites_in_dense_and_moe();
     test_control_vector();
     test_shape_probe_preserves_live_slot();
+    test_dflash2_draft_coupling();
+    test_draft_coupling_refused_on_assistant_and_dflash1();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

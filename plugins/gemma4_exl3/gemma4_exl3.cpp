@@ -3200,6 +3200,30 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         }
     }
 
+    if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
+        if (!rad_op_declared(b, "dflash_couple_propose")) {
+            fprintf(stderr, "radiance: gemma4: --draft-coupling on requires dflash_couple_propose, "
+                            "which no loaded kernel library serves\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
+            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+            fprintf(stderr, "radiance: gemma4: --draft-coupling on: DFlash2's coupled walk takes "
+                            "at most %d drafts, %d candidates and a selector rank that is a "
+                            "multiple of %d up to %d\n",
+                    RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                    RAD_DFLASH_COUPLE_MAX_R);
+            return RAD_E_UNSUPPORTED;
+        }
+        dc.q_temp = 0.6;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+    }
+
     /* The head copy comes from the tied table, under the block's own name; the recipe makes it
      * 8-bit. */
     RAD_ARCH_TRY(m.df2.declare(b, nm, dg, dc, (int)m.n_main, m.kv_draft, m.w_tok, "draft",
@@ -3994,6 +4018,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the assistant head, when the container carries one (`rad-convert --draft-model`) and
      * the deployment speculates; otherwise its ~0.5 GB of weights stay off the card. */
     if (ctx->max_spec > 0 && has_assistant(meta)) {
+        if (ctx->draft_coupling) {
+            fprintf(stderr, "radiance: gemma4: --draft-coupling on is not supported with the "
+                            "assistant head; use a DFlash2 drafter or omit --draft-coupling\n");
+            return RAD_E_UNSUPPORTED;
+        }
         int last_s = -1, last_f = -1;
         /* the last layer of each class that keeps a cache (a KV-shared layer reads another's) */
         for (int64_t l = 0; l < m.n_main; ++l)
@@ -4020,13 +4049,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * declaration order is the buffer planner's liveness. It reads the taps the trunk copied into
      * `dflash_src` and the trunk's tied table, as its embedding and, where the container holds no
      * 8-bit copy, as its head. */
-    if (tree_want && !tree_all)
+    if (tree_want && ctx->draft_coupling)
+        rad_note(b, "DFlash2: --draft-coupling samples a chain; the drafter proposes no tree");
+    else if (tree_want && !tree_all)
         rad_note(b, "DFlash2 tree: no library serves tree attention for every layer here "
                     "(attn_paged_qrow_tree / attn_paged_tree); the drafter proposes a chain");
-    m.tree = tree_all;
+    m.tree = tree_all && !ctx->draft_coupling;
     if (m.n_taps > 0 && gemma4::dflash_kind(meta) == 2) {
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     } else if (m.n_taps > 0) {
+        if (ctx->draft_coupling) {
+            fprintf(stderr, "radiance: gemma4: --draft-coupling on is not supported with "
+                            "DFlash (v1); use a DFlash2 drafter or omit --draft-coupling\n");
+            return RAD_E_UNSUPPORTED;
+        }
         gemma4::Dflash1::Trunk t{};
         t.n_taps     = m.n_taps;
         t.escale     = gemma4::embed_scale(g.n_embd);
