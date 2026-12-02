@@ -2018,6 +2018,95 @@ void test_aq_sites_in_dense_and_moe() {
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
 }
 
+void test_control_vector() {
+    printf("[TEST] Control vector (probe.control_vector_ok, !m.b_proj_on junction gate, HcProject declare/step)...\n");
+    /* 1. Dense EXL3: probe advertises control_vector_ok = 1; junctions turn off when ctx->cvec is set,
+     * and HcProject declares and issues only for l > 0 with non-zero scale. */
+    {
+        fill_container(0, 12, 40);
+        RadModelMeta meta = base_meta();
+        RadArchProbe pr{};
+        assert(gemma4_exl3::probe(&meta, &pr) == RAD_OK && pr.control_vector_ok == 1);
+
+        std::vector<float> dirs((size_t)(meta.n_layers * meta.n_embd), 0.125f);
+        std::vector<float> scales((size_t)meta.n_layers, 0.0f);
+        scales[0] = 0.5f;   /* HcProject skips layer <= 0 */
+        scales[1] = 1.0f;
+        scales[5] = -0.25f;
+
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.n_layers = meta.n_layers;
+        cv.n_embd = meta.n_embd;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.cvec = &cv;
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+
+        const RecBuf* pon = find_b(b, "projection_on");
+        assert(pon && pon->d.kind == RAD_BUF_DERIVED && std::string(pon->d.derive) == "projection_on_rows");
+        assert(count_op(b, "hc_project") == 2);
+        assert(count_op(b, "rmsnorm_quant_i8g") == 0);   /* !m.b_proj_on disables residual junctions */
+        assert(!gemma4_exl3::g_model[0].fuse);
+
+        for (RadBatch batch : { prefill_batch(), decode_batch() }) {
+            batch.control_vector = 1;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+            gemma4_exl3::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_proj = 0;
+            for (const std::string& o : issued_ops(b, c)) n_proj += (o == "hc_project");
+            assert(n_proj == 2);
+        }
+        {
+            RadBatch batch = decode_batch();
+            batch.control_vector = 0;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+            gemma4_exl3::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_proj = 0;
+            for (const std::string& o : issued_ops(b, c)) n_proj += (o == "hc_project");
+            assert(n_proj == 0);
+        }
+    }
+
+    /* 2. MoE EXL3: probe advertises control_vector_ok = 1 and HcProject declares and steps cleanly. */
+    {
+        fill_moe_container(40, 42, 26);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2, true);
+        RadArchProbe mp{};
+        assert(gemma4_exl3::probe(&mm.m, &mp) == RAD_OK && mp.control_vector_ok == 1);
+
+        std::vector<float> dirs((size_t)(mm.m.n_layers * mm.m.n_embd), 0.125f);
+        std::vector<float> scales((size_t)mm.m.n_layers, 0.0f);
+        scales[1] = 1.0f;
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.n_layers = mm.m.n_layers;
+        cv.n_embd = mm.m.n_embd;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.cvec = &cv;
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+        assert(count_op(b, "hc_project") == 1);
+
+        RadBatch batch = decode_batch();
+        batch.control_vector = 3;   /* both passes */
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
+        gemma4_exl3::step(&c, &batch);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        int n_proj = 0;
+        for (const std::string& o : issued_ops(b, c)) n_proj += (o == "hc_project");
+        assert(n_proj == 2);
+    }
+
+    printf("  -> OK (dense + MoE control_vector_ok, !m.b_proj_on junction gate, HcProject declare/step)\n");
+}
+
 void test_shape_probe_preserves_live_slot() {
     printf("[TEST] probe reports shape_probe_ok=1 and shape_probe declare does not clobber live g_model[0]...\n");
     fill_container(0, 12, 40);
@@ -2071,6 +2160,7 @@ int main() {
     test_an_encoder_pass_steps_the_tower_and_the_trunk_scatters_the_media_rows();
     test_the_e_series_image_placeholders_wire_under_a_media_container();
     test_aq_sites_in_dense_and_moe();
+    test_control_vector();
     test_shape_probe_preserves_live_slot();
     printf("ALL TESTS PASSED.\n");
     return 0;

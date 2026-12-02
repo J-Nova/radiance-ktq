@@ -22,6 +22,7 @@
 #include <arch/rad_gemma4_chat.h>
 #include <arch/rad_gemma4_dflash.h>
 #include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_hc.h>
 #include "exl3_dense_op.h"   /* common/exl3_arch: dense EXL3 projection helpers */
 #include "exl3i_moe_abi.h"   /* common/exl3import: routed-expert ops contract (moe_exl3_*) */
 
@@ -2868,6 +2869,8 @@ struct Layer {
     G4Junction j_am{}, j_ma{};
     /* the DFlash drafter's tap: this layer's output into its column slice of `dflash_src` */
     rad_op     op_tap = 0;
+    /* per-layer control vector projection, declared when ctx->cvec is set */
+    HcProject  proj{};
     /* The prefill overlap's reductions (trunk_overlap): attn.op_ar and mlp.op_ar at `overlap` 1,
      * the narrow launch that leaves the CUs to the other slice's compute; 0 where not declared. */
     rad_op     op_ar_att_ov = 0, op_ar_ff_ov = 0;
@@ -2890,7 +2893,7 @@ struct Model {
 
     rad_kvgroup kv_s = 0, kv_g = 0;
 
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
     rad_buf b_qs = 0, b_ks = 0, b_vs = 0, b_attns = 0;   /* sliding rows */
     rad_buf b_qg = 0, b_kg = 0, b_vg = 0, b_atting = 0;  /* global rows  */
     rad_buf b_qkvs = 0, b_qkvg = 0;   /* the fused projections' rows, where a layer has one */
@@ -3412,6 +3415,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_h  = decl_b(b, nm.f("h"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_qs    = decl_b(b, nm.f("attn_qs"),   g.act_dtype, {g.max_tok, m.cs.q_dim()});
     m.b_ks    = decl_b(b, nm.f("attn_ks"),   g.act_dtype, {g.max_tok, m.cs.kv_dim()});
@@ -3684,7 +3688,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moe) moew.aq = &m.aq;
 
     /* ---- the layers. */
-    const bool aq_norm_pre = m.moe || !rad_op_declared(b, "rmsnorm_quant_i8g");
+    const bool aq_norm_pre = m.moe || m.b_proj_on != 0 || !rad_op_declared(b, "rmsnorm_quant_i8g");
     Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.aq = &m.aq; sw.aq_norm_pre = aq_norm_pre;
     Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.aq = &m.aq; gw.aq_norm_pre = aq_norm_pre;
     Gemma4Mlp::Wire  mw{}; mw.x = m.b_x; mw.h = m.b_h; mw.gu = m.b_gu; mw.ffn = m.b_ffn; mw.aq = &m.aq; mw.aq_norm_pre = aq_norm_pre;
@@ -3782,6 +3786,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * after, because the buffer planner's liveness is declaration order. Declared after the
          * trunk, `dflash_src` would look born at its end and free to share with what every layer
          * writes: the drafts would fail while the reply stays fluent. */
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
         for (int t = 0; t < m.n_taps; ++t)
             if (m.tap_layer[t] == (int)l && !lay.op_tap) {
                 lay.op_tap = rw(b, RAD_OP(b, "cast",
@@ -3799,9 +3805,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * output (an a4 linear's decode band aside), so a bf16 k or v beside an int8 q would read a
      * stale buffer. Otherwise the blocks keep their own norms, quantisers, post-norms and adds. */
     if (m.n_main > 0) {
-        /* Disable junctions on routed models: a junction folds the next block's norm and quantiser
-         * into the residual close, but a routed layer has three residual readers (Gemma4Moe). */
-        bool ok = !m.moe;
+        /* Disable junctions on routed models or when control vectors are active: a junction folds
+         * the next block's norm and quantiser into the residual close, bypassing HcProject. */
+        bool ok = !m.moe && !m.b_proj_on;
         for (const Layer& lay : m.layers)
             ok = ok && lay.attn.reads_pair() && (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.exl3);
         /* One scratch pair for every junction into an EXL3 linear: the codes are written and
@@ -4423,6 +4429,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE(c, l.op_scale, brows(m.b_x, batch->n_tok), RAD_W(l.w_scalar),
                       brows(m.b_x, batch->n_tok));
         }
+        l.proj.step(c, batch, 0, T);
         /* The drafter's taps, once the layer's output is whole. Either way that is after the
          * scalar, since the junction applies it to the stream it writes. */
         for (int t = 0; t < m.n_taps && l.op_tap; ++t)
@@ -4457,6 +4464,7 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
+    out->control_vector_ok = 1;
     const bool is_moe = meta->n_expert > 0 || meta_text_geti(meta, "num_experts", 0) > 0;
     if (has_assistant(meta) && !is_moe) {
         out->draft_depth = kHeadDepth;
