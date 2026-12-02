@@ -12,6 +12,7 @@ HOME_OUT="${RADIANCE_HOME:-}"
 GPU_TARGETS="${EXL3_OOT_GFX12_TARGETS:-}"
 HOST_ONLY=0
 SKIP_TESTS=0
+LINK_STOCK=1
 if [ -z "${JOBS:-}" ]; then
   JOBS="$(nproc 2>/dev/null || echo 4)"
   if [ "$JOBS" -gt 12 ]; then JOBS=12; fi
@@ -28,6 +29,7 @@ Options:
   --gpu-targets LIST  Semicolon-separated gfx12 targets (default: auto-detected from SDK / rocm_agent_enumerator)
   --host-only         Build architecture and quantizer plugins without HIP device kernels
   --skip-tests        Skip host unit and dlopen claim tests
+  --no-stock-links    Install only OOT plugins without symlinking stock plugins from --prefix
   --build-dir DIR     CMake build directory (default: ./build-oot)
   --jobs N            Parallel build jobs (default: min(nproc, 12))
   -h, --help          Show this help
@@ -41,6 +43,7 @@ while [ "$#" -gt 0 ]; do
     --gpu-targets) [ "$#" -ge 2 ] || { echo "ERROR: --gpu-targets requires a value" >&2; exit 2; }; GPU_TARGETS="$2"; shift 2 ;;
     --host-only) HOST_ONLY=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --no-stock-links) LINK_STOCK=0; shift ;;
     --build-dir) [ "$#" -ge 2 ] || { echo "ERROR: --build-dir requires a value" >&2; exit 2; }; BUILD_DIR="$2"; shift 2 ;;
     --jobs) [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }; JOBS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -127,7 +130,7 @@ cmake --install "$BUILD_DIR"
 # Link any missing stock plugins (libref, libr4d, libavx, libquant, stock architectures) from the
 # Radiance SDK prefix into $HOME_OUT so RADIANCE_HOME=$HOME_OUT works standalone without manual copies.
 # Never overwrite OOT plugins installed above.
-if [ -d "$PREFIX/share/radiance" ]; then
+if [ "$LINK_STOCK" -eq 1 ] && [ -d "$PREFIX/share/radiance" ]; then
   for sub in kernels architectures quantizers; do
     if [ -d "$PREFIX/share/radiance/$sub" ]; then
       for so in "$PREFIX/share/radiance/$sub"/*.so; do
@@ -143,8 +146,16 @@ fi
 
 if [ -x "$PREFIX/bin/rad-info" ]; then
   echo "==> Verifying plugin registration with stock rad-info"
-  RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins
+  if [ "$LINK_STOCK" -eq 1 ]; then
+    RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins
+  else
+    RADIANCE_HOME="$HOME_OUT:$PREFIX/share/radiance" "$PREFIX/bin/rad-info" --plugins
+  fi
 fi
 
 echo ""
-echo "Done. Set RADIANCE_HOME=$HOME_OUT when running stock radiance."
+if [ "$LINK_STOCK" -eq 1 ]; then
+  echo "Done. Set RADIANCE_HOME=$HOME_OUT when running stock radiance."
+else
+  echo "Done. Set RADIANCE_HOME=$HOME_OUT:<stock-radiance-share> when running stock radiance."
+fi
