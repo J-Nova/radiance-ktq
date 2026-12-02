@@ -901,6 +901,140 @@ void test_control_vector() {
     assert(issued_proj_off == 0);
 }
 
+void test_prefetch_beside_and_draft_coupling() {
+    std::printf("[TEST] prefetch_beside (TP2, lane 1 vs ChainOn, decode<=32 vs >32/prefill/mixed), "
+                "weight_prefetch_off, and draft_coupling refusal...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(true, false, true);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(true, false, true);
+
+    /* TP1 declares 0 prefetches and sets dc.prefetch = 0. */
+    {
+        RadBuilder b1{};
+        RadBuildCtx ctx1 = make_ctx(0, 1, 512, 7);
+        assert(nemotronh_exl3::declare(&b1, m, &ctx1) == RAD_OK);
+        assert(rad_fake::count_op(b1, "prefetch") == 0);
+        assert(nemotronh_exl3::g_models[0]->df.cfg.prefetch == 0);
+    }
+
+    /* TP2 with prefetch declared: 88 trunk prefetch ops targeting next layer's input (and head on
+     * last layer), plus dc.prefetch = 12 MiB. */
+    {
+        RadBuilder bp{};
+        RadBuildCtx ctxp = make_ctx(0, 2, 512, 7);
+        ctxp.max_seqs = 40;
+        assert(nemotronh_exl3::declare(&bp, m, &ctxp) == RAD_OK);
+        assert(rad_fake::count_op(bp, "prefetch") == 88);
+        assert(nemotronh_exl3::g_models[0]->df.cfg.prefetch == nemotronh_exl3::kPrefetchBytes);
+
+        std::vector<const RecOp*> pf_ops;
+        for (const auto& op : bp.ops) {
+            if (op.op == "prefetch") pf_ops.push_back(&op);
+        }
+        assert(pf_ops.size() == 88);
+        for (size_t l = 0; l < 88; ++l) {
+            const RecOp* o = pf_ops[l];
+            assert(rad_fake::pint(o, "bytes") == nemotronh_exl3::kPrefetchBytes);
+            assert(o->w.size() == 1);
+            const std::string& wname = bp.weights[(size_t)o->w[0] - 1].name;
+            if (l + 1 < 88) {
+                const std::string& nxk = mb.kinds[l + 1];
+                const std::string expect =
+                    nxk == "mamba"     ? ("blk." + std::to_string(l + 1) + ".ssm_in_z.weight.record")
+                  : nxk == "attention" ? ("blk." + std::to_string(l + 1) + ".attn_q.weight.record")
+                                       : ("blk." + std::to_string(l + 1) + ".ffn_latent_in.weight.record");
+                assert(wname == expect);
+            } else {
+                assert(wname == "output.weight.record");
+            }
+        }
+
+        /* Decode (n_tok <= 32, e.g. 2, 8, and 32): issued on lane 1 when ChainOn(0), lane 0 when
+         * ChainOn(1). */
+        auto k_dec = rad_fake::kit(bp, { 1, 1 }, {});
+        auto k_ver = rad_fake::kit(bp, { 8 }, {});
+        auto k_dec32 = rad_fake::kit(bp, std::vector<int>(4, 8), {});
+        for (const auto* k : { k_dec.get(), k_ver.get(), k_dec32.get() }) {
+            auto v0 = rad_fake::run_passes(bp, nemotronh_exl3::step, { k }, 0, 2);
+            CHECK_PASSES(bp, v0);
+            int pf0 = 0, lane1_pf = 0;
+            for (const auto& is : v0[0]->issues) {
+                const RecOp* o = bp.op_of(is.op);
+                if (o && o->op == "prefetch") {
+                    ++pf0;
+                    if (is.lane == 1) ++lane1_pf;
+                }
+            }
+            assert(pf0 == 88 && lane1_pf == 88 && !v0[0]->joins.empty());
+
+            ChainOn ch(1);
+            auto v1 = rad_fake::run_passes(bp, nemotronh_exl3::step, { k }, 0, 2);
+            CHECK_PASSES(bp, v1);
+            int pf1 = 0, lane0_pf = 0;
+            for (const auto& is : v1[0]->issues) {
+                const RecOp* o = bp.op_of(is.op);
+                if (o && o->op == "prefetch") {
+                    ++pf1;
+                    if (is.lane == 0) ++lane0_pf;
+                }
+            }
+            assert(pf1 == 88 && lane0_pf == 88 && v1[0]->joins.empty());
+        }
+
+        /* Decode with n_tok == 33 (> 32), prefill with n_tok == 16, and mixed with n_tok == 9:
+         * 0 prefetches issued. */
+        auto k_dec33 = rad_fake::kit(bp, std::vector<int>(33, 1), {});
+        auto k_pf16 = rad_fake::kit(bp, {}, { 16 }, 16);
+        auto k_mix9 = rad_fake::kit(bp, { 1 }, { 8 }, 16);
+        for (const auto* k : { k_dec33.get(), k_pf16.get(), k_mix9.get() }) {
+            auto vx = rad_fake::run_passes(bp, nemotronh_exl3::step, { k }, 0, 2);
+            CHECK_PASSES(bp, vx);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(bp, *vx[0]), "prefetch") == 0);
+        }
+    }
+
+    /* TP2 when "prefetch" is undeclared -> 0 prefetches declared. */
+    {
+        RadBuilder bund{};
+        bund.undeclared.insert("prefetch");
+        RadBuildCtx ctxu = make_ctx(0, 2, 512, 7);
+        assert(nemotronh_exl3::declare(&bund, m, &ctxu) == RAD_OK);
+        assert(rad_fake::count_op(bund, "prefetch") == 0);
+    }
+
+    /* TP2 with weight_prefetch_off = 1 -> 0 prefetches declared and dc.prefetch == 0. */
+    {
+        RadBuilder boff{};
+        RadBuildCtx ctxoff = make_ctx(0, 2, 512, 7);
+        ctxoff.weight_prefetch_off = 1;
+        assert(nemotronh_exl3::declare(&boff, m, &ctxoff) == RAD_OK);
+        assert(rad_fake::count_op(boff, "prefetch") == 0);
+        assert(nemotronh_exl3::g_models[0]->df.cfg.prefetch == 0);
+    }
+
+    /* --draft-coupling on: refused cleanly with RAD_E_UNSUPPORTED when speculating, allowed when
+     * max_spec == 0. */
+    {
+        RadBuilder bc{};
+        RadBuildCtx ctxc = make_ctx(0, 1, 512, 7);
+        ctxc.draft_coupling = 1;
+        int rc = 0;
+        const std::string err = stderr_of([&] {
+            rc = nemotronh_exl3::declare(&bc, m, &ctxc);
+        });
+        assert(rc == RAD_E_UNSUPPORTED);
+        assert(has(err, "LiLiCorr") && has(err, "coupled walk"));
+    }
+    {
+        RadBuilder bc0{};
+        RadBuildCtx ctxc0 = make_ctx(0, 1, 512, 0);
+        ctxc0.draft_coupling = 1;
+        assert(nemotronh_exl3::declare(&bc0, m, &ctxc0) == RAD_OK);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -912,6 +1046,7 @@ int main() {
     test_lilicorr_head_modes();
     test_multi_instance_and_shape_probe();
     test_control_vector();
+    test_prefetch_beside_and_draft_coupling();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_exl3_test: all checks passed\n");
     return 0;

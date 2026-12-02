@@ -19,7 +19,9 @@
  *     (natural or R16 replicated) `output.weight`.
  */
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +46,13 @@ namespace nemotronh_exl3 {
 
 using namespace rad::arch;
 using namespace rad::exl3;
+
+constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows = 32;
+
+static int64_t prefetch_height(const RadBatch* batch) {
+    return (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
+}
 
 enum Kind { kMamba, kMoe, kAttn };
 
@@ -135,13 +144,13 @@ struct MambaEXL3 {
     rad_kvgroup state = 0, history = 0;
 
     rad_weight w_norm = 0, w_dt = 0;
-    rad_weight taps = 0, bias = 0, alog = 0, dtb = 0, dskip = 0, gain = 0;
+    rad_weight taps = 0, bias = 0, alog = 0, dtb = 0, dskip = 0, gain = 0, pf_w = 0;
     Exl3DenseWeight wt_in_z{}, wt_in_xbc{}, wt_out{};
     Exl3Aq aq_in{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_in_z = 0, op_in_xbc = 0, op_in_dt = 0;
     rad_op op_conv = 0, op_prefill = 0, op_verify = 0, op_gate = 0, op_gnorm = 0, op_gain = 0;
-    rad_op op_out = 0, op_ar = 0, op_add = 0;
+    rad_op op_out = 0, op_pf = 0, op_ar = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* layer_pre, const char* mx_pre,
@@ -325,6 +334,7 @@ struct MambaEXL3 {
                     brows(w.core_out, T));
         RAD_ISSUE_N(c, op_gain, T, brows(w.core_out, T), RAD_W(gain), brows(w.core_out, T));
         issue_exl3_proj(c, op_out, T, wt_out, w.core_out, w.h);
+        prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
     }
@@ -348,12 +358,12 @@ struct AttnNoPeEXL3 {
     int layer = 0;
     rad_kvgroup kv = 0;
 
-    rad_weight w_norm = 0;
+    rad_weight w_norm = 0, pf_w = 0;
     Exl3DenseWeight wt_q{}, wt_k{}, wt_v{}, wt_o{};
     Exl3Aq aq_in{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_q = 0, op_k = 0, op_v = 0;
-    rad_op op_attn = 0, op_kv_store = 0, op_o = 0, op_ar = 0, op_add = 0;
+    rad_op op_attn = 0, op_kv_store = 0, op_o = 0, op_pf = 0, op_ar = 0, op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                 const Wire& wire, const char* layer_pre, const char* mx_pre) {
@@ -477,6 +487,7 @@ struct AttnNoPeEXL3 {
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(w.attn, T));
 
         issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h);
+        prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
     }
@@ -500,13 +511,14 @@ struct LatentMoeEXL3 {
     Wire w{};
     int64_t sh_w = 0;
 
-    rad_weight w_norm = 0;
+    rad_weight w_norm = 0, pf_w = 0;
     Exl3DenseWeight wt_fc1{}, wt_fc2{}, wt_sh_up{}, wt_sh_dn{};
     Exl3Aq aq_in{};
     MoeQEXL3 moe{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_fc1 = 0, op_fc2 = 0;
-    rad_op op_sh_up = 0, op_sh_act = 0, op_sh_dn = 0, op_join = 0, op_ar = 0, op_add = 0;
+    rad_op op_sh_up = 0, op_sh_act = 0, op_sh_dn = 0, op_join = 0, op_pf = 0, op_ar = 0,
+           op_add = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
                 const Wire& wire, const char* layer_pre, const char* mx_pre, MoeQEXL3::Src& ms,
@@ -627,6 +639,7 @@ struct LatentMoeEXL3 {
             issue_exl3_proj(c, op_sh_dn, T, wt_sh_dn, w.sff, w.sout);
             RAD_ISSUE_N(c, op_join, T, brows(w.h, T), brows(w.sout, T), brows(w.h, T));
         }
+        prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
     }
@@ -777,6 +790,11 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
 
 static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                             Model& m, int base_layer) {
+    if (ctx->draft_coupling != 0) {
+        fprintf(stderr, "radiance: nemotronh_exl3: --draft-coupling on is unsupported; "
+                        "LiLiCorr lattice correlator has no coupled walk in Radiance v2.4.1\n");
+        return RAD_E_UNSUPPORTED;
+    }
     Names& nm = m.nm;
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "LiLiCorr", /*kv_repl_ok=*/true));
@@ -793,8 +811,9 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
     };
     const long long trained = rad_meta_geti(meta, "draft.block_size", dc_i("block_size", 0));
     Dflash2::Config dc{};
-    dc.lili   = 1;
-    dc.n_taps = m.n_taps;
+    dc.lili     = 1;
+    dc.prefetch = (dg.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
+    dc.n_taps   = m.n_taps;
     dc.block  = ctx->max_spec + 1;
     dc.taps   = dc_i("conv_kernel_size", 2);
     dc.group  = dc_i("conv_group_size", 16);
@@ -1227,6 +1246,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->max_spec > 0) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "LiLiCorr")) {
+            if (ctx->draft_coupling != 0) {
+                fprintf(stderr, "radiance: nemotronh_exl3: --draft-coupling on is unsupported; "
+                                "LiLiCorr lattice correlator has no coupled walk in Radiance "
+                                "v2.4.1\n");
+                return RAD_E_UNSUPPORTED;
+            }
             const char* tids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",
                                              rad_meta_gets(meta, "draft.target_layer_ids", nullptr));
             m.n_taps = parse_layer_ids(tids, s.n_layer, m.tap_layer, Model::MAX_TAPS);
@@ -1260,6 +1285,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1));
+    }
+
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (int l = 0; l < (int)m.layers.size(); ++l) {
+            rad_weight nx_w = m.wt_head.pf_weight();
+            if (l + 1 < (int)m.layers.size()) {
+                const Layer& nx = m.layers[(size_t)l + 1];
+                nx_w = nx.kind == kMamba ? nx.mamba.wt_in_z.pf_weight()
+                     : nx.kind == kAttn  ? nx.attn.wt_q.pf_weight()
+                                         : nx.moe.wt_fc1.pf_weight();
+            }
+            Layer& lay = m.layers[(size_t)l];
+            if (lay.kind == kMamba) {
+                lay.mamba.pf_w  = nx_w;
+                lay.mamba.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+            } else if (lay.kind == kAttn) {
+                lay.attn.pf_w  = nx_w;
+                lay.attn.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+            } else {
+                lay.moe.pf_w  = nx_w;
+                lay.moe.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+            }
+        }
     }
 
     /* Final norm, gather, logits. */
