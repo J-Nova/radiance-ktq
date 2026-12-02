@@ -112,6 +112,11 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
   fi
 fi
 
+if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
+  echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
+  J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
+fi
+
 echo "=== 6. Per-plugin isolated configure & build checks ==="
 for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4; do
   PB="$WORK/only-$p"
