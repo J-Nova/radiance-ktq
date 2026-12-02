@@ -27,12 +27,21 @@ static int moe_mode(void) {
     if (!strcmp(s, "i8")) return EXL3I_MOE_MODE_I8;
     {
         static int warned = 0;
-        if (!warned) {
-            warned = 1;
+        if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0)
             fprintf(stderr, "exl3i: unknown EXL3I_MOE_MODE='%s', falling back to auto\n", s);
-        }
     }
     return EXL3I_MOE_MODE_AUTO;
+}
+
+/* Select the EXL3I_MOE_MODE_AUTO backend from (W_moe, T, m), independent of rw. */
+static int moe_auto_pick(int64_t W_moe, int64_t T, int m) {
+    if (W_moe >= 1024) {
+        if (T <= 64) return EXL3I_MOE_MODE_AUTO;
+        if (T < 512) return EXL3I_MOE_MODE_F16;
+        return (m % 16 == 0) ? EXL3I_MOE_MODE_I8 : EXL3I_MOE_MODE_AUTO;
+    }
+    if (m % 16 == 0) return T < 128 ? EXL3I_MOE_MODE_F16 : EXL3I_MOE_MODE_I8;
+    return T < 512 ? EXL3I_MOE_MODE_F16 : EXL3I_MOE_MODE_I8;
 }
 
 /* EXL3I_MOE_FORM=decode|prefill (tests, benches): force a form whatever the pass's tokens (default: exl3i_moe_rw_for) */
@@ -155,7 +164,9 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         k->rows = (int32_t)g.N;
         k->cols = (int32_t)g.K;
     }
-    const int mode = moe_mode();
+    const int raw_mode = moe_mode();
+    const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
+    const int mode = raw_mode == EXL3I_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.m) : raw_mode;
     const int can_dot = mode == EXL3I_MOE_MODE_AUTO || mode == EXL3I_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
     const int rw = form_rw(T, g.top_k, gate_up);
@@ -183,9 +194,6 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         d->xr = (char*)a->scratch + ub;
         d->xr_pitch = xrs / 2;
         if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* buffer_rsrc num_records is 0x7fffffff */
-        if (!can_dot || mode != EXL3I_MOE_MODE_DOT) {
-            /* i8 / auto use compact a8g128 or dot_run; f16 fallback check only needed for dot when !rot */
-        }
         if (mode == EXL3I_MOE_MODE_DOT && !q->rot &&
             (int64_t)T * xp * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
     } else if (q->rot) {
