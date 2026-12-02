@@ -118,7 +118,7 @@ extern "C" int r4d_shape_valres_lerp(const RadParam* p, int n_p, int operand, Ra
     const RadOpdDesc l[] = {
         opd(D, M, hidden),
         opd(D, M, hidden),
-        opd(D, 1),
+        opd((uint32_t)RAD_F32, 1),
         opd(D, M, hidden),
     };
     R4D_PICK(l);

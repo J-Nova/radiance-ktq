@@ -301,6 +301,7 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
     CHECK_EQ(d.shape[0], 4LL);
     CHECK_EQ(d.shape[1], 5120LL);
     CHECK_EQ(r4d_shape_valres_lerp(vl_p, 3, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
     CHECK_EQ(d.rank, 1u);
     CHECK_EQ(d.shape[0], 1LL);
 

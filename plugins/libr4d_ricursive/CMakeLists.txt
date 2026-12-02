@@ -79,6 +79,9 @@ if(R4D_BUILD_HIP)
     list(APPEND R4D_SRC "${src}")
   endforeach()
 
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_valres.hip
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+
   rad_add_plugin(libr4d_ricursive kernels
     SOURCES     r4d_rows.cpp r4d_shapes.cpp
     HIP_SOURCES ${R4D_SRC}
