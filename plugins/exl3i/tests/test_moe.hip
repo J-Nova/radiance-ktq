@@ -1173,7 +1173,7 @@ static void test_refusals() {
         RadEncoding enc_gu_all{}, enc_dn_all{}, enc_bad_er{};
         if (exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 1536, 512, &enc_gu_all) == RAD_OK &&
             exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 512, 1536, &enc_dn_all) == RAD_OK &&
-            exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 1600, 512, &enc_bad_er) == RAD_OK) {
+            exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 1568, 512, &enc_bad_er) == RAD_OK) {
             const char r3[] = "3", r4[] = "4", cbm[] = "mad";
             std::vector<RadParam> pgu = {
                 RAD_INT("M", 2), RAD_INT("N", 2 * 768), RAD_INT("K", 512),
