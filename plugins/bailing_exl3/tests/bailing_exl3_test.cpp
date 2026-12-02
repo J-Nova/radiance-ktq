@@ -1706,6 +1706,73 @@ void test_kda_projection_fusion() {
     }
 }
 
+void test_control_vector() {
+    EXPERTS_PLAIN = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    FORCE_BETA_EXL3I = 0;
+    FORCE_TOK_EXL3I = 0;
+    reg_ling_exl3i(42, true, true);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(42, true, false);
+
+    RadArchProbe pr{};
+    assert(bailing_exl3::probe(m, &pr) == RAD_OK);
+    assert(pr.control_vector_ok == 1);
+
+    std::vector<float> dirs((size_t)(m->n_layers * m->n_embd), 0.125f);
+    std::vector<float> scales((size_t)m->n_layers, 0.0f);
+    scales[0] = 0.5f;   /* HcProject skips layer <= 0 */
+    scales[1] = 1.0f;   /* dense layer */
+    scales[5] = -0.25f; /* MLA + MoE layer */
+
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = m->n_layers;
+    cv.n_embd = m->n_embd;
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, world, 128, 0);
+        ctx.cvec = &cv;
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+        bool has_proj_on = false;
+        for (const auto& buf : b.bufs)
+            if (buf.name == "projection_on") has_proj_on = true;
+        assert(has_proj_on);
+        assert(!bailing_exl3::g_model[0].defer_add);
+
+        int n_decl = 0;
+        for (const auto& op : b.ops)
+            if (op.op == "hc_project") ++n_decl;
+        assert(n_decl == 2);
+
+        auto dc_on = rad_fake::kit(b, { 1 }, {});
+        dc_on->b.control_vector = 1;
+        auto dc_off = rad_fake::kit(b, { 1 }, {});
+        dc_off->b.control_vector = 0;
+        auto pf_both = rad_fake::kit(b, {}, { 16 }, 32);
+        pf_both->b.control_vector = 3;
+
+        auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                      { dc_on.get(), dc_off.get(), pf_both.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        auto count_hc = [&](const RadCtx* c) {
+            int n = 0;
+            for (const auto& is : c->issues) {
+                const auto* o = b.op_of(is.op);
+                if (o && o->op == "hc_project") ++n;
+            }
+            return n;
+        };
+        assert(count_hc(v[0].get()) == 2);
+        assert(count_hc(v[1].get()) == 0);
+        assert(count_hc(v[2].get()) == 4);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1716,6 +1783,7 @@ int main() {
     test_refusals();
     test_shared_experts_exl3_and_fallback();
     test_kda_projection_fusion();
+    test_control_vector();
     assert(radtest::failures().load() == 0);
     printf("bailing_exl3_test: all checks passed\n");
     return 0;

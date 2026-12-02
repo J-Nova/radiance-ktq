@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
@@ -1064,6 +1065,7 @@ struct Layer {
     MlpEXL3 mlp{};
     MoeNorm moe_norm{};
     MoeQEXL3 moe{};
+    HcProject proj{};
 };
 
 struct Model {
@@ -1072,7 +1074,7 @@ struct Model {
     Shape s{};
     std::vector<Layer> layers;
     rad_kvgroup latent = 0, state = 0, conv = 0;
-    rad_buf b_x = 0, b_h = 0, b_final_hidden = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_proj_on = 0, b_h = 0, b_final_hidden = 0, b_hout = 0, b_logits = 0;
     /* KDA scratch */
     rad_buf b_kda_qkvfg = 0, b_kda_qkv = 0, b_kda_fg = 0, b_kda_conv = 0, b_kda_a = 0,
             b_kda_beta = 0, b_kda_gate = 0, b_kda_out = 0;
@@ -1121,6 +1123,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         if (k > 0) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
+    out->control_vector_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
@@ -1241,6 +1244,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return decl_b(b, nm.f("%s", n), RAD_BF16, shape);
     };
     m.b_x = bf("x", { T, E });
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_h = bf("h", { T, E });
     if (mtp)
         m.b_final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
@@ -1490,8 +1494,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
     /* Compute residual-add deferral before the layer loop so MoE layers defer their residual add
-     * into the next layer's norm (or final norm) across TP1, TP2, and TP4. */
-    m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
+     * into the next layer's norm (or final norm) across TP1, TP2, and TP4. When control vectors
+     * are active, close each layer's residual before HcProject runs. */
+    m.defer_add = !m.b_proj_on && exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
 
     /* ---- Layer wires & declarations */
     LingKdaExl3::Wire kw{};
@@ -1582,6 +1587,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, mow, ms, /*fold*/ false,
                                          /*add_out*/ !m.defer_add));
         }
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec, m.b_proj_on,
+                                      m.b_x, 1));
     }
     RAD_ARCH_TRY(rad_kv_group_replicated(b, m.latent));
 
@@ -1849,6 +1856,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step(c, batch);
             pend = m.defer_add;
         }
+        l.proj.step(c, batch, 0, T);
     }
 
     const rad_buf final_target = m.have_mtp ? m.b_final_hidden : m.b_h;
