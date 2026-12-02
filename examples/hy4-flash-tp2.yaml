@@ -7,6 +7,8 @@
 #   - `mm-max-patches: 0` disables vision on stock v2.4.1 until upstream Radiance adds the Hy4 vision processor.
 #   - Remove `mm-max-patches: 0` when running on a Radiance binary with the Hy4 vision processor enabled.
 #   - `ngram-placement: disk` is supported starting with exl3-2.4.1-r3 (OOT per-row RowScale embed_lookup_q).
+#   - Stock v2.4.1 DFly2 supports `draft-window: fixed`, `draft-coupling: on`, and `draft-verify: traversal`
+#     (`draft-depth: adaptive` and `draft-suffix: on` are serial-drafter-only on stock v2.4.1).
 
 server:
   host: 127.0.0.1
@@ -20,12 +22,14 @@ models:
     p2p: on
     tp-wire: wht6
     num-speculative-tokens: 5
+    draft-window: fixed
     draft-coupling: on
-    draft-window: adaptive
-    max-model-len: 131072
-    max-num-seqs: 16
-    max-num-batched-tokens: 4096
-    prefill-span: 2
+    draft-verify: traversal
+    max-model-len: 65536
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1984
+    gpu-headroom-mib: 128
     ngram-placement: ram
     embedding-placement: ram
     kv-cache-dtype: bf16

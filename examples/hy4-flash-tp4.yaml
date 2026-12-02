@@ -19,11 +19,11 @@ models:
     embedding-placement: vram
     kv-cache-dtype: bf16
     num-speculative-tokens: 5
+    draft-window: fixed
     draft-coupling: on
-    draft-window: adaptive
+    draft-verify: traversal
     max-model-len: 200000
-    max-num-seqs: 32
+    max-num-seqs: 8
     max-num-batched-tokens: 4096
-    prefill-span: 2
     mm-max-patches: 0
     override-chat-template: examples/hy4-chat-template.jinja
