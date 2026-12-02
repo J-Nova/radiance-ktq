@@ -726,8 +726,10 @@ static void test_multimode_suite() {
                 fail(s);
             }
         }
-        // Cross-check auto vs i8 across all cases when i8 is active (same a8g128 quantization).
-        if (i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
+        // Cross-check auto vs i8 when auto routes to an a8g128 path (same quantization).
+        const bool auto_uses_a8 = (c.W >= 1024 && (c.rt.T <= 64 || c.rt.T >= 512)) ||
+                                  (c.W < 1024 && ((c.m % 16 == 0 && c.rt.T >= 128) || (c.m % 16 != 0 && c.rt.T >= 512)));
+        if (auto_uses_a8 && i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
             m_b[0].rc == RAD_OK && m_b[2].rc == RAD_OK) {
             const Err ah = cmp(m_a[0].h, m_a[2].h, c, c.W, false);
             const Err ay = cmp(m_a[0].y, m_a[2].y, c, c.D, true);
@@ -744,6 +746,9 @@ static void test_multimode_suite() {
 
     // Probe a 16-row case first so i8_differs_from_f16 is known before small dot-vs-i8 checks.
     check_multi("M probe tok16", make_case(64, 128, 256, 4, 2, 16, 0), "prefill", false, false);
+    // Exercise auto->dot/a8 (W>=1024, T<=64) and auto->i8 (W<1024, m%16==0, T>=128) tight checks.
+    check_multi("M auto dot W1024 T4", make_case(64, 1024, 256, 4, 2, 2, 0), "decode", true, true);
+    check_multi("M auto i8 W128 T128", make_case(64, 128, 256, 8, 4, 32, 0), "prefill", true, false);
 
     // Rate coverage across decode (<= kDotRows) and prefill (> kDotRows).
     for (int m : {32, 40, 48, 56, 64, 72, 80, 96, 128, 8, 122}) {
@@ -787,16 +792,40 @@ static void test_multimode_suite() {
     std::printf("M dot vs i8: i8_active=%d, worst rel_rms h %.3g, y %.3g\n",
                 i8_differs_from_f16 ? 1 : 0, st[1].worst_dot_i8_h, st[1].worst_dot_i8_y);
 
-    // Rate sweep m=2..128 step 2 in default auto mode.
-    set_env_opt("EXL3I_MOE_MODE", nullptr);
-    Stats sweep;
+    // Rate sweep m=2..128 step 2 across auto, dot, and i8.
+    Stats sweep[3];
     for (int m = 2; m <= 128; m += 2) {
-        char nm[48];
-        std::snprintf(nm, sizeof nm, "M auto rate m%d", m);
-        run_case(nm, make_case(m, 128, 256, 4, 2, 3, 0, 1, 1, 16, 1), false, "auto", &sweep, nullptr, true);
+        Case c = make_case(m, 128, 256, 4, 2, 3, 0, 1, 1, 16, 1);
+        std::vector<uint16_t> h0, y0, h1, y1;
+        c.h_rot = 0;
+        if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail("M rate sweep: ref0 failed"); continue; }
+        c.h_rot = 1;
+        if (ref_pair(c, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail("M rate sweep: ref1 failed"); continue; }
+        for (int mi = 0; mi < 3; ++mi) {
+            set_env_opt("EXL3I_MOE_MODE", mode_envs[mi]);
+            c.h_rot = 0;
+            const DevRun da = run_dev(c, false, false, &h0, true);
+            c.h_rot = 1;
+            const DevRun db = run_dev(c, false, false, nullptr, true);
+            ++sweep[mi].n_cases;
+            sweep[mi].n_rows += c.rt.T;
+            if (da.rc != RAD_OK || db.rc != RAD_OK) {
+                char s[128];
+                std::snprintf(s, sizeof s, "M %s rate m%d: launch rc=%d/%d", mode_names[mi], m, da.rc, db.rc);
+                fail(s);
+                continue;
+            }
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "M %s rate m%d", mode_names[mi], m);
+            check_rel_rms(nm, c, da, db, h0, y0, h1, nullptr, nullptr, &sweep[mi]);
+        }
     }
-    std::printf("M auto rate sweep m=2..128: %ld cases; worst rel_rms h %.3g y %.3g pair %.3g\n",
-                sweep.n_cases, sweep.worst_h_rms, sweep.worst_y_rms, sweep.worst_p_rms);
+    set_env_opt("EXL3I_MOE_MODE", nullptr);
+    for (int mi = 0; mi < 3; ++mi) {
+        std::printf("M %s rate sweep m=2..128: %ld cases; worst rel_rms h %.3g y %.3g pair %.3g\n",
+                    mode_names[mi], sweep[mi].n_cases,
+                    sweep[mi].worst_h_rms, sweep[mi].worst_y_rms, sweep[mi].worst_p_rms);
+    }
 
     // Per-mode invariants for auto, dot, i8.
     for (int mi = 0; mi < 3; ++mi) {
