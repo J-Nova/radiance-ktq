@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_gemma4_dflash.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
@@ -702,6 +703,7 @@ struct MlpRicursive {
 struct Layer {
     AttnRicursive attn{};
     MlpRicursive mlp{};
+    HcProject proj{};
 };
 
 struct Model {
@@ -711,7 +713,7 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_kvgroup kv_swa = 0, kv_full = 0;
-    rad_buf b_x = 0, b_vr_seed = 0, b_vr = 0, b_h = 0;
+    rad_buf b_x = 0, b_vr_seed = 0, b_vr = 0, b_h = 0, b_proj_on = 0;
     rad_buf b_q = 0, b_k = 0, b_v = 0, b_g = 0, b_sig = 0, b_attn = 0;
     rad_buf b_gate_up = 0, b_ffn = 0, b_hout = 0, b_logits = 0;
     Exl3AqBuf aq{};
@@ -1010,6 +1012,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->control_vector_ok = 1;
     if (dflash_kind(meta) == 2) {
         int64_t bs = 0;
         RAD_ARCH_TRY(read_dflash_trained_block(meta, &bs));
@@ -1109,6 +1112,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.b_x       = bf("residual", { T, E });
     m.b_h       = bf("normed", { T, E });
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_q       = bf("attn_q", { T, q_dim });
     m.b_k       = bf("attn_k", { T, kv_dim });
     m.b_v       = bf("attn_v", { T, kv_dim });
@@ -1228,6 +1232,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const rad_kvgroup kv = s.is_full[(size_t)l] ? m.kv_full : m.kv_swa;
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, kv, aw, "model.layers"));
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, s, l, mw, "model.layers"));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
     }
 
     m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
@@ -1308,11 +1314,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || (m.tap_layer[t] == (int)li);
         const bool defer_attn = m.defer_add;
-        const bool defer_mlp = m.defer_add && !tap;
+        const bool defer_mlp = m.defer_add && !tap && !l.proj.steered();
 
         l.attn.step(c, batch, pend, defer_attn);
         l.mlp.step(c, T, defer_attn, defer_mlp);
         pend = defer_mlp;
+        l.proj.step(c, batch, 0, T);
 
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] == (int)li) {

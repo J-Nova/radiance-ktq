@@ -917,6 +917,73 @@ void test_multi_instance_isolation() {
     assert(has_scoped_res);
 }
 
+void test_control_vector() {
+    std::printf("[TEST] Control vector (probe.control_vector_ok + HcProject declare/step)...\n");
+    V3_MAP.clear();
+    FORCE_TOK_EXL3I = 0;
+    MetaBuild mb;
+    RadModelMeta* m = mb.build(5, 256, 20, 2, 512, 512);
+
+    RadArchProbe pr{};
+    assert(ricursive_exl3::probe(m, &pr) == RAD_OK);
+    assert(pr.control_vector_ok == 1);
+
+    const int64_t n_layers = 5;
+    const int64_t n_embd = 256;
+    std::vector<float> dirs((size_t)(n_layers * n_embd), 0.125f);
+    std::vector<float> scales((size_t)n_layers, 0.0f);
+    scales[1] = 1.0f;
+    scales[3] = -0.5f;
+
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = n_layers;
+    cv.n_embd = n_embd;
+
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx(0, 1, 64);
+    ctx.cvec = &cv;
+    assert(ricursive_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+    bool has_mask = false;
+    int n_hc_proj = 0;
+    for (const auto& bf : b.bufs) {
+        if (bf.name == "projection_on") has_mask = true;
+    }
+    for (const auto& op : b.ops) {
+        if (op.op == "hc_project") ++n_hc_proj;
+    }
+    assert(has_mask);
+    assert(n_hc_proj == 2);
+
+    auto dc = rad_fake::kit(b, { 1 }, {});
+    dc->b.control_vector = 1;
+    RadCtx rc{};
+    rc.b = &b; rc.rank = 0; rc.world = 1; rc.slot_base = 0; rc.batch = &dc->b;
+    ricursive_exl3::step(&rc, &dc->b);
+    assert(rc.step_fail.empty());
+    assert(report_lint(lint_step(b, { &rc })) == 0);
+    int issued_proj = 0;
+    for (const auto& call : rc.issues) {
+        if (b.ops[(size_t)call.op - 1].op == "hc_project") ++issued_proj;
+    }
+    assert(issued_proj == 2);
+
+    auto dc2 = rad_fake::kit(b, { 1 }, {});
+    dc2->b.control_vector = 0;
+    RadCtx rc2{};
+    rc2.b = &b; rc2.rank = 0; rc2.world = 1; rc2.slot_base = 0; rc2.batch = &dc2->b;
+    ricursive_exl3::step(&rc2, &dc2->b);
+    assert(rc2.step_fail.empty());
+    assert(report_lint(lint_step(b, { &rc2 })) == 0);
+    int issued_proj_off = 0;
+    for (const auto& call : rc2.issues) {
+        if (b.ops[(size_t)call.op - 1].op == "hc_project") ++issued_proj_off;
+    }
+    assert(issued_proj_off == 0);
+}
+
 }  /* namespace */
 
 int main() {
@@ -927,6 +994,7 @@ int main() {
     test_dflash2_metadata_refusals();
     test_refusals_and_variants();
     test_multi_instance_isolation();
+    test_control_vector();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_exl3_test: all checks passed\n");
     return 0;
