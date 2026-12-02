@@ -32,6 +32,7 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
@@ -636,6 +637,7 @@ struct Layer {
     MambaEXL3 mamba{};
     AttnNoPeEXL3 attn{};
     LatentMoeEXL3 moe{};
+    HcProject proj{};
 };
 
 struct Model {
@@ -645,7 +647,7 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_kvgroup kv_attn = 0, kv_state = 0, kv_conv = 0;
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
     Exl3AqBuf aq{};
 
     MambaEXL3::Wire mw{};
@@ -959,6 +961,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->control_vector_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "LiLiCorr")) {
         const long long bs = rad_meta_geti(
@@ -1096,6 +1099,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_x = bf("residual", { T, E });
     m.b_h = bf("normed", { T, E });
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
 
     m.aq.name = nm.f("aq");
     m.aq.rows = T;
@@ -1254,6 +1258,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, s, l, ew, pre, mx, msrc[(size_t)l],
                                          sh_lo, sh_hi, sh_w, sh_tot));
         }
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
     }
 
     /* Final norm, gather, logits. */
@@ -1340,11 +1346,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const Layer& l = m.layers[li];
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
-        const bool defer = m.defer_add && !tap;
+        const bool defer = m.defer_add && !tap && !l.proj.steered();
         if (l.kind == kMamba)      l.mamba.step(c, batch, pend, defer);
         else if (l.kind == kAttn)  l.attn.step(c, batch, pend, defer);
         else                       l.moe.step(c, batch, pend, defer);
         pend = defer;
+        l.proj.step(c, batch, 0, T);
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] == (int)li)
                 RAD_ISSUE(c, m.op_tap, brows(m.b_x, T), bcol(m.b_dfsrc, (int64_t)t * E, E, T));
