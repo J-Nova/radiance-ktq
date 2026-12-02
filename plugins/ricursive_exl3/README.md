@@ -8,7 +8,8 @@ Serves `RicursiveForCausalLM` (`ricursiveAI/Ripple-65B-Preview`) and its `DFlash
 - Scales `embed_lookup` by `embed_scale` (`1.0` when omitted or non-positive) before seeding `value_residual`.
 - Runs 4 PeriNorm RMSNorm weights per layer (`wadd = 0.0`, `eps = 1e-6`), per-head Q/K RMSNorm, `valres_lerp` before `v_proj`, and 4:1 hybrid attention (`sliding_attention` with NeoX RoPE and `RAD_KV_WINDOW` vs `full_attention` NoPE with `RAD_KV_FULL`).
 - Enforces `gate_full_precision = true` on `attn_gate` (`sigmoid_mul` via `Exl3Aq` or `act_mul` / `sigmoid` + `mul`) and clamps MLP activations via `swiglu_clamped` (`ffn_clamp_threshold = 20.0`) without `Exl3Aq` `silu_mul` bypass.
-- Supports the 5-layer `DFlash2DraftModel` drafter (`dflash2_ricursive.h`) with 4-tap grouped convolution (`taps = 4`, `group_size = 16`), 4 sliding + 1 full NoPE drafter layers in a dedicated `RAD_KV_FULL` KV group (`window = 0`), `block_size = 16`, `selector_rank = 256`, `selector_top_k = 32`, and drafter query `embed_scale = 1.0`.
+- Supports the 5-layer `DFlash2DraftModel` drafter (`dflash2_ricursive.h`) with 4-tap grouped convolution (`taps = 4`, `group_size = 16`), split drafter KV groups (`kv_draft_win` with `window = 4096` for layers 0..3 and `kv_draft_full` capped at `training_context = 16384` for layer 4 NoPE), padded-vocab `vocab_real` masking (`op_dpad`), `block_size = 16`, `selector_rank = 256`, `selector_top_k = 32`, and drafter query `embed_scale = 1.0`.
+- Declares `rad_arch_chat_format` for `<think>\n` .. `</think>\n` reasoning extraction (`RAD_CHAT_THINK_FROM_PROMPT`).
 
 ## Build and test
 

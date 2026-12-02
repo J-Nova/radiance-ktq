@@ -211,6 +211,13 @@ void test_bf16_declare_and_step() {
     MetaBuild mb;
     RadModelMeta* m = mb.build(5, 256, 20, 2, 512, 512);
     {
+        const RadChatFormat* cf = ricursive_exl3::chat_format(m);
+        assert(cf != nullptr && cf->struct_size == sizeof(RadChatFormat));
+        assert(cf->name && std::strcmp(cf->name, "ricursive") == 0);
+        assert(cf->reasoning_open && std::strcmp(cf->reasoning_open, "<think>\n") == 0);
+        assert(cf->reasoning_close && std::strcmp(cf->reasoning_close, "</think>\n") == 0);
+        assert(cf->reasoning_in_prompt == RAD_CHAT_THINK_FROM_PROMPT);
+
         RadArchProbe pr{};
         assert(ricursive_exl3::probe(m, &pr) == RAD_OK);
         assert(pr.shape_probe_ok == 1 && pr.chain_pays == RAD_CHAIN_ALWAYS);
@@ -473,7 +480,7 @@ void test_tp1_tp2_tp4_sharding() {
 }
 
 void test_dflash2_ricursive() {
-    std::printf("[TEST] DFlash2 Ricursive (escale=1.0, taps defer=false, 4+1 SWA/NoPE, RAD_KV_FULL)...\n");
+    std::printf("[TEST] DFlash2 Ricursive (escale=1.0, taps defer=false, 4+1 SWA/NoPE, split kv_draft, vocab_real)...\n");
     FORCE_TOK_EXL3I = 0;
     MetaBuild mb;
     mb.build(5, 256, 20, 2, 512, 512);
@@ -505,17 +512,21 @@ void test_dflash2_ricursive() {
     assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
 
     assert(b.drafter.kind == RAD_DRAFT_BLOCK);
-    assert(b.drafter.depth == 15 && b.drafter.block == 16 && b.drafter.window == 0);
+    assert(b.drafter.depth == 15 && b.drafter.block == 16 && b.drafter.window == 16384);
     assert(b.drafter.mask_token == 100278 && b.drafter_short == 4);
 
-    /* Dedicated RAD_KV_FULL drafter group bound to layers 5..9. */
-    assert(b.kv_groups.size() == 3);
-    assert(b.kv_groups[2].name == "kv_draft" && b.kv_groups[2].d.kind == RAD_KV_FULL &&
-           b.kv_groups[2].d.window == 0);
-    int draft_binds = 0;
-    for (const auto& [lay, grp] : b.binds)
-        if (grp == 3) { assert(lay >= 5 && lay <= 9); ++draft_binds; }
-    assert(draft_binds == 5);
+    /* Split drafter KV groups: kv_draft_win (window=4096, layers 5..8) + kv_draft_full (window=16384, layer 9). */
+    assert(b.kv_groups.size() == 4);
+    assert(b.kv_groups[2].name == "kv_draft_win" && b.kv_groups[2].d.kind == RAD_KV_WINDOW &&
+           b.kv_groups[2].d.window == 4096);
+    assert(b.kv_groups[3].name == "kv_draft_full" && b.kv_groups[3].d.kind == RAD_KV_WINDOW &&
+           b.kv_groups[3].d.window == 16384);
+    int draft_win_binds = 0, draft_full_binds = 0;
+    for (const auto& [lay, grp] : b.binds) {
+        if (grp == 3) { assert(lay >= 5 && lay <= 8); ++draft_win_binds; }
+        else if (grp == 4) { assert(lay == 9); ++draft_full_binds; }
+    }
+    assert(draft_win_binds == 4 && draft_full_binds == 1);
 
     /* Verify trunk embed_lookup has mult=71.554..., while drafter embed_lookup has NO mult (escale=1.0). */
     std::vector<const RecOp*> embeds;
@@ -533,7 +544,7 @@ void test_dflash2_ricursive() {
             const RecParam* csl = param_of(o, "causal");
             if (csl && csl->ival == 0 && win) {
                 if (win->ival == 4096) ++df_attn_swa;
-                else if (win->ival == 0) ++df_attn_full;
+                else if (win->ival == 16384) ++df_attn_full;
             }
         }
         if (o.op == "logit_rerank") ++df_rerank;
@@ -675,6 +686,87 @@ void test_dflash2_ricursive() {
             const auto vp = rad_fake::run_passes(b, ricursive_exl3::step,
                                                  { ver_p.get(), cx_p.get(), qp_p.get() }, 1, 2);
             CHECK_PASSES(b, vp);
+        }
+    }
+
+    /* Verify training_context = 0 keeps kv_draft_full as RAD_KV_FULL (window = 0). */
+    {
+        MetaBuild m0;
+        m0.build(5, 256, 20, 2, 512, 512);
+        add_dflash2_meta(m0, 512, "1 3");
+        m0.set("draft.dflash_config.training_context", "0");
+        reg_exl3_trunk(m0, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+        RadBuilder b0{};
+        b0.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx c0 = make_ctx(0, 1, 512, 15);
+        assert(ricursive_exl3::declare(&b0, m0.refresh(), &c0) == RAD_OK);
+        assert(b0.kv_groups.size() == 4);
+        assert(b0.kv_groups[3].name == "kv_draft_full" && b0.kv_groups[3].d.kind == RAD_KV_FULL &&
+               b0.kv_groups[3].d.window == 0);
+        assert(b0.drafter.window == 0);
+    }
+
+    /* Verify vocab_real masking (op_dpad fill with -1e30) at TP1 and TP2, plus pad_token_id guard. */
+    {
+        MetaBuild mv;
+        mv.build(5, 256, 20, 2, 512, 1024);
+        add_dflash2_meta(mv, 1024, "1 3");
+        mv.set("pad_token_id", "900")
+          .set("draft.dflash_config.mask_token_id", "960");
+        reg_exl3_trunk(mv, 5, 256, 20 * 128, 2 * 128, 512, 1024, /*a8=*/true, false);
+
+        /* TP1: masks padded columns [960..1024) -> n=64. */
+        {
+            RadBuilder bv{};
+            bv.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cv = make_ctx(0, 1, 512, 15);
+            assert(ricursive_exl3::declare(&bv, mv.refresh(), &cv) == RAD_OK);
+            assert(bv.drafter.mask_token == 960);
+            int n_fill = 0;
+            for (const auto& o : bv.ops) {
+                if (o.op == "fill") {
+                    const RecParam* pn = param_of(o, "n");
+                    const RecParam* pv = param_of(o, "value");
+                    assert(pn && pn->ival == 64 && pv && pv->dval < -1e29);
+                    ++n_fill;
+                }
+            }
+            assert(n_fill == 1);
+            const auto ver_v = rad_fake::kit(bv, std::vector<int>(2, 16), {});
+            const auto cx_v = rad_fake::context_pass(bv, *ver_v);
+            const auto qp_v = rad_fake::query_pass(bv, 2, 16, 15);
+            const auto vv = rad_fake::run_passes(bv, ricursive_exl3::step,
+                                                 { ver_v.get(), cx_v.get(), qp_v.get() });
+            CHECK_PASSES(bv, vv);
+        }
+
+        /* TP2: rank 0 [0..512) has no fill, rank 1 [512..1024) fills [960..1024) -> n=64. */
+        for (int rank = 0; rank < 2; ++rank) {
+            RadBuilder bv{};
+            bv.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cv = make_ctx(rank, 2, 512, 15);
+            assert(ricursive_exl3::declare(&bv, mv.refresh(), &cv) == RAD_OK);
+            assert(count_op(bv, "fill") == (rank == 1 ? 1 : 0));
+        }
+
+        /* pad_token_id >= mask_token_id guard: do not infer vocab_real from mask_token_id. */
+        {
+            mv.set("pad_token_id", "960");
+            RadBuilder bv{};
+            bv.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cv = make_ctx(0, 1, 512, 15);
+            assert(ricursive_exl3::declare(&bv, mv.refresh(), &cv) == RAD_OK);
+            assert(count_op(bv, "fill") == 0);
+        }
+
+        /* Explicit unpadded_vocab_size overrides pad_token_id guard. */
+        {
+            mv.set("unpadded_vocab_size", "960");
+            RadBuilder bv{};
+            bv.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cv = make_ctx(0, 1, 512, 15);
+            assert(ricursive_exl3::declare(&bv, mv.refresh(), &cv) == RAD_OK);
+            assert(count_op(bv, "fill") == 1);
         }
     }
 }

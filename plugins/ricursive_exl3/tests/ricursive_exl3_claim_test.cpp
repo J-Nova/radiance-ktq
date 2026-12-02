@@ -1,5 +1,6 @@
 /* ricursive_exl3_claim_test.cpp -- verify ABI 46 claim exports for ricursive_exl3.so via dlopen. */
 #include <rad_abi.h>
+#include <rad_builder.h>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
@@ -38,7 +39,20 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check(dlsym(h, "rad_arch_probe") != nullptr, "rad_arch_probe");
-    check(dlsym(h, "rad_arch_chat_format") != nullptr, "rad_arch_chat_format");
+    const auto cf_fn = reinterpret_cast<const RadChatFormat* (*)(const RadModelMeta*)>(
+        dlsym(h, "rad_arch_chat_format"));
+    check(cf_fn != nullptr, "rad_arch_chat_format");
+    if (cf_fn) {
+        const RadChatFormat* cf = cf_fn(nullptr);
+        check(cf != nullptr && cf->name != nullptr && std::string(cf->name) == "ricursive",
+              "rad_arch_chat_format name");
+        check(cf != nullptr && cf->reasoning_open != nullptr &&
+                  std::string(cf->reasoning_open) == "<think>\n",
+              "rad_arch_chat_format reasoning_open");
+        check(cf != nullptr && cf->reasoning_close != nullptr &&
+                  std::string(cf->reasoning_close) == "</think>\n",
+              "rad_arch_chat_format reasoning_close");
+    }
     dlclose(h);
 }
 

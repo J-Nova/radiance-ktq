@@ -149,6 +149,8 @@ struct Dflash2Ricursive {
         int64_t tree_nodes = 0;
         int64_t window   = 0;     /* sliding attention width, 0 for none */
         int64_t layer_window[MAX_LAYERS] = {}; /* per-layer sliding window (0 = full attention) */
+        bool    full_layer[MAX_LAYERS] = {};   /* per-layer full-attention group selector */
+        int64_t full_window = 0;               /* window for full_layer layers (0 = unbounded) */
         bool    no_rope[MAX_LAYERS] = {};      /* per-layer NoPE flag (true skips RoPE) */
         int     causal   = 0;
         /* The target's embedding scale, applied to the query block as the drafter was trained
@@ -271,6 +273,8 @@ struct Dflash2Ricursive {
     int64_t qrows = 0, crows = 0, srows = 0;
     int64_t gated_rows = 0;    /* the band op_gug was declared over; 0 when there is no fold */
     rad_kvgroup kv = 0;
+    /* Optional second KV group for full_layer drafter layers (splits sliding vs full KV pools). */
+    rad_kvgroup kv_full = 0;
 
     /* model-scope weights.
      *
@@ -431,6 +435,7 @@ struct Dflash2Ricursive {
 private:
     int64_t q_dim()  const { return g.n_head * g.head_dim; }
     int64_t kv_dim() const { return g.n_head_kv * g.head_dim; }
+    rad_kvgroup layer_kv(int i) const { return (kv_full && cfg.full_layer[i]) ? kv_full : kv; }
 };
 
 /* ------------------------------------------------------------------------------ declare */
@@ -468,6 +473,10 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     qrows = g.max_seqs * cfg.block;
     if (qrows > g.max_tok) qrows = g.max_tok;
     srows = g.max_seqs * cfg.steps();
+    {
+        const int64_t srows_cap = (qrows / cfg.block) * cfg.steps();
+        if (srows_cap > 0 && srows > srows_cap) srows = srows_cap;
+    }
     if (qrows <= 0 || srows <= 0) return RAD_E_INVAL;
 
     /* The linears read the activation pairs the plugin declared: int8 ones take rotated int8
@@ -662,13 +671,15 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
 
     }
 
-    /* Hybrid sliding/full attention: declare op_attn_swa (window > 0) and op_attn_full (window == 0)
-     * before both kv_stores, which read the resolved block_size back with rad_kv_block_size(). */
+    /* Hybrid sliding/full attention: declare op_attn_swa (sliding layers) and op_attn_full
+     * (full_layer layers at cfg.full_window) before both kv_stores, which read the resolved
+     * block_size back with rad_kv_block_size(). */
     if (!cfg.lili) {
         bool has_swa = false, has_full = false;
         int64_t swa_win = 0;
         for (int64_t l = 0; l < g.n_layer; ++l) {
-            if (cfg.layer_window[l] > 0) {
+            const bool is_full = cfg.full_layer[l] || cfg.layer_window[l] <= 0;
+            if (!is_full) {
                 if (has_swa && swa_win != cfg.layer_window[l]) {
                     fprintf(stderr, "radiance: dflash2_ricursive: mixed sliding windows %lld and %lld\n",
                             (long long)swa_win, (long long)cfg.layer_window[l]);
@@ -696,7 +707,7 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
             if (!op_attn_swa) return RAD_E_INVAL;
         }
         if (has_full) {
-            op_attn_full = make_attn(0);
+            op_attn_full = make_attn(cfg.full_window);
             if (!op_attn_full) return RAD_E_INVAL;
         }
     } else {
@@ -1323,8 +1334,6 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
 inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
-    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
 
     /* As wide as the prefill chunk, one launch per op (the fp8a8 pair covers every M). */
     RAD_ISSUE_N(c, op_qsrc, T, brows(w.src, T), brows(w.srcq, T), brows(w.srcs, T));
@@ -1342,6 +1351,9 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
+        const rad_kvgroup lkv = layer_kv(i);
+        const RadKVGroupBatch* lkvb = kv_batch(batch, lkv);
+        const int32_t* lslot = lkvb ? lkvb->slot_mapping : nullptr;
         RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
                     RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
         RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
@@ -1349,7 +1361,7 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
             continue;
         }
         RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
@@ -1357,7 +1369,7 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
         if (!cfg.no_rope[i] && op_crope)
             RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
         RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
-                    praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                    praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
     }
 }
 
@@ -1366,10 +1378,6 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
 inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
     if (T <= 0) return;
-    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
-    const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
-    const int32_t* table = kvb ? kvb->block_table  : nullptr;
-    const int32_t* used  = kvb ? kvb->seqused      : nullptr;
 
     const int64_t NG = cfg.ng(g.n_embd);
     const int64_t half = cfg.taps * NG;      /* prepare's coefficients, then finish's */
@@ -1424,10 +1432,15 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
                     RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
+        const rad_kvgroup lkv = layer_kv(i);
+        const RadKVGroupBatch* lkvb = kv_batch(batch, lkv);
+        const int32_t* lslot  = lkvb ? lkvb->slot_mapping : nullptr;
+        const int32_t* ltable = lkvb ? lkvb->block_table  : nullptr;
+        const int32_t* lused  = lkvb ? lkvb->seqused      : nullptr;
         if (op_qkr[i]) {
             RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         } else {
             RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
             RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
@@ -1437,21 +1450,22 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
                 RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
             }
             RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
-                        praw(slot, RAD_I32, T), kv_cache(kv, first_layer + i));
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         }
         if (cfg.lili)
             RAD_ISSUE_N(c, op_attn_sink[i], batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, first_layer + i),
-                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                        praw(used, RAD_I32, batch->n_seq),
+                        brows(w.q, T), kv_cache(lkv, first_layer + i),
+                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
+                        praw(lused, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         RAD_W(w_sink[i]), brows(w.attn, T));
         else
-            RAD_ISSUE_N(c, cfg.layer_window[i] > 0 ? op_attn_swa : op_attn_full, batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, first_layer + i),
-                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                        praw(used, RAD_I32, batch->n_seq),
+            RAD_ISSUE_N(c, (cfg.full_layer[i] || cfg.layer_window[i] <= 0) ? op_attn_full : op_attn_swa,
+                        batch->max_q_len,
+                        brows(w.q, T), kv_cache(lkv, first_layer + i),
+                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
+                        praw(lused, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn, T));
