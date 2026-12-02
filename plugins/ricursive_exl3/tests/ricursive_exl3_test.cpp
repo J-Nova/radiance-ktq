@@ -1076,6 +1076,213 @@ void test_control_vector() {
     assert(issued_proj_off == 0);
 }
 
+void test_prefetch_beside_and_off() {
+    std::printf("[TEST] prefetch_beside (TP2 trunk + DFlash2, lane 1 vs ChainOn(1), weight_prefetch_off)...\n");
+    FORCE_TOK_EXL3I = 0;
+    const int64_t n_layers = 5, E = 512, n_head = 80, n_kv = 8, ff = 1024, vocab = 1024;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    add_dflash2_meta(mb, vocab, "1 3");
+    mb.set("draft.num_attention_heads", "80")
+      .set("draft.num_key_value_heads", "8")
+      .set("draft.intermediate_size", "1024")
+      .set("draft.dflash_config.block_size", "8");
+    reg_exl3_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, false);
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    auto count_issued_op = [](const RadBuilder& b, const RadCtx& c, const char* name) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == name) ++n;
+        }
+        return n;
+    };
+
+    /* TP2 with prefetch enabled: 2*5 = 10 trunk prefetches (last layer prefetches output.weight.record) + DFlash2 prefetches. */
+    {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 7);
+        ctx.max_seqs = 8;
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const int n_pf = count_op(b, "prefetch");
+        assert(n_pf > 10);
+        int pf_gu = 0, pf_q = 0, pf_head = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "prefetch" || !o.resolved || o.w.empty()) continue;
+            const std::string& wn = b.weights[o.w[0] - 1].name;
+            if (wn.find("ffn_gate_up.weight.record") != std::string::npos) ++pf_gu;
+            if (wn.find("attn_q.weight.record") != std::string::npos) ++pf_q;
+            if (wn == "output.weight.record") ++pf_head;
+            const RecParam* bp = param_of(o, "bytes");
+            assert(bp && bp->ival == ricursive_exl3::kPrefetchBytes);
+        }
+        assert(pf_gu == 5 && pf_q == 4 && pf_head == 1);
+
+        /* Decode verify (2 * 8 = 16 <= 32) issues 10 trunk prefetches on lane 1 with joins when ChainOn(0),
+         * and DFlash2 query pass at T = 8 (1 * 8 <= 16) issues DFlash2 prefetches too. */
+        const auto k_dec = rad_fake::kit(b, { 8, 8 }, {});
+        const auto cx = rad_fake::context_pass(b, *k_dec);
+        const auto qp = rad_fake::query_pass(b, 1, 8, 7);
+        const auto v0 = rad_fake::run_passes(b, ricursive_exl3::step,
+                                             { k_dec.get(), cx.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b, v0);
+        assert(count_issued_op(b, *v0[0], "prefetch") == 10);
+        int lane1_pf = 0;
+        for (const auto& is : v0[0]->issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == "prefetch" && is.lane == 1) ++lane1_pf;
+        }
+        assert(lane1_pf == 10 && !v0[0]->joins.empty());
+        assert(count_issued_op(b, *v0[2], "prefetch") > 0);
+
+        /* ChainOn(1) issues prefetches on lane 0 with no lane joins. */
+        {
+            ChainOn ch(1);
+            const auto v1 = rad_fake::run_passes(b, ricursive_exl3::step, { k_dec.get() }, 0, 2);
+            CHECK_PASSES(b, v1);
+            assert(count_issued_op(b, *v1[0], "prefetch") == 10);
+            int lane0_pf = 0;
+            for (const auto& is : v1[0]->issues) {
+                const auto* o = b.op_of(is.op);
+                if (o && o->op == "prefetch" && is.lane == 0) ++lane0_pf;
+            }
+            assert(lane0_pf == 10 && v1[0]->joins.empty());
+        }
+
+        /* Prefill (T = 64) and large decode (T = 48 > 32) issue 0 prefetches. */
+        const auto k_pf = rad_fake::kit(b, {}, { 64 });
+        const auto vp = rad_fake::run_passes(b, ricursive_exl3::step, { k_pf.get() }, 0, 2);
+        CHECK_PASSES(b, vp);
+        assert(count_issued_op(b, *vp[0], "prefetch") == 0);
+
+        const auto k_big_dec = rad_fake::kit(b, std::vector<int>(6, 8), {});
+        const auto vbd = rad_fake::run_passes(b, ricursive_exl3::step, { k_big_dec.get() }, 0, 2);
+        CHECK_PASSES(b, vbd);
+        assert(count_issued_op(b, *vbd[0], "prefetch") == 0);
+    }
+
+    /* weight_prefetch_off = 1 declares 0 prefetches across trunk and DFlash2. */
+    {
+        RadBuilder boff{};
+        boff.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 7);
+        ctx.weight_prefetch_off = 1;
+        assert(ricursive_exl3::declare(&boff, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(boff, "prefetch") == 0);
+    }
+
+    /* TP1 declares 0 prefetches across trunk and DFlash2. */
+    {
+        RadBuilder btp1{};
+        btp1.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 7);
+        assert(ricursive_exl3::declare(&btp1, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(btp1, "prefetch") == 0);
+    }
+}
+
+void test_dflash2_draft_coupling() {
+    std::printf("[TEST] DFlash2 --draft-coupling on (couple buffers, q_temp=0.6, refusals, step lint)...\n");
+    FORCE_TOK_EXL3I = 0;
+    const int64_t n_layers = 5, E = 256, n_head = 20, n_kv = 2, ff = 512, vocab = 512;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    add_dflash2_meta(mb, vocab, "1 3");
+    mb.set("draft.dflash_config.block_size", "8");
+    reg_exl3_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, false);
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+
+    /* Coupled DFlash2 at max_spec = 7 (even when draft_tree = 1 is also requested): disables tree, declares
+     * mtp_couple_draws + mtp_couple_state (RAD_BUF_PERSIST) and dflash_couple_propose (q_temp = 0.6). */
+    {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 512, 7);
+        ctx.draft_coupling = 1;
+        ctx.draft_tree = 1;
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter.depth == 7 && b.drafter.block == 8);
+        assert(b.drafter_parents == 0);
+        assert(count_op(b, "dflash_tree") == 0);
+        assert(count_op(b, "dflash_select") == 2); /* full block + short block */
+        assert(count_op(b, "dflash_couple_propose") == 2);
+
+        const RecBuf* draws = rad_fake::find_b(b, "mtp_couple_draws");
+        const RecBuf* state = rad_fake::find_b(b, "mtp_couple_state");
+        assert(draws && draws->d.kind == RAD_BUF_PERSIST && draws->d.dtype == RAD_U32 &&
+               draws->d.shape[0] == ctx.max_seqs &&
+               draws->d.shape[1] == (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+        assert(state && state->d.kind == RAD_BUF_PERSIST && state->d.dtype == RAD_U32 &&
+               state->d.shape[0] == 7 && state->d.shape[1] == ctx.max_seqs &&
+               state->d.shape[2] == (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+
+        for (const auto& o : b.ops) {
+            if (o.op != "dflash_couple_propose") continue;
+            const RecParam* qt = param_of(o, "q_temp");
+            const RecParam* mr = param_of(o, "max_rounds");
+            assert(qt && std::fabs(qt->dval - 0.6) < 1e-9);
+            assert(mr && mr->ival == 7);
+        }
+
+        const auto ver = rad_fake::kit(b, std::vector<int>(2, 8), {});
+        const auto cx = rad_fake::context_pass(b, *ver);
+        const auto qp = rad_fake::query_pass(b, 2, 8, 7);
+        const auto qp_lo = rad_fake::query_pass(b, 2, 4, 3);
+        int32_t sids[2] = { 0, 1 };
+        qp->b.seq_ids = sids;
+        qp_lo->b.seq_ids = sids;
+        const auto v = rad_fake::run_passes(b, ricursive_exl3::step,
+                                            { ver.get(), cx.get(), qp.get(), qp_lo.get() });
+        CHECK_PASSES(b, v);
+        auto count_issued = [&](const std::unique_ptr<RadCtx>& r, const char* name) {
+            int k = 0;
+            for (const auto& is : r->issues) {
+                const auto* o = b.op_of(is.op);
+                if (o && o->op == name) ++k;
+            }
+            return k;
+        };
+        assert(count_issued(v[2], "dflash_couple_propose") == 1);
+        assert(count_issued(v[3], "dflash_couple_propose") == 1);
+    }
+
+    /* Refusals: max_spec > 8, sel_topk > 32, bad sel_rank, undeclared dflash_couple_propose. */
+    auto try_couple = [&](MetaBuild& m_in, int max_spec, bool undecl_couple) {
+        RadBuilder br{};
+        br.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        if (undecl_couple) br.undeclared.insert("dflash_couple_propose");
+        RadBuildCtx ctx = make_ctx(0, 1, 512, max_spec);
+        ctx.draft_coupling = 1;
+        return rad_fake::stderr_of_rc([&] {
+            return ricursive_exl3::declare(&br, m_in.refresh(), &ctx);
+        });
+    };
+
+    assert(try_couple(mb, 15, false) == RAD_E_UNSUPPORTED);
+    assert(try_couple(mb, 7, true) == RAD_E_UNSUPPORTED);
+
+    {
+        MetaBuild bad_k = mb;
+        bad_k.set("draft.dflash_config.selector_top_k", "64");
+        assert(try_couple(bad_k, 7, false) == RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaBuild bad_r1 = mb;
+        bad_r1.set("draft.dflash_config.selector_rank", "12");
+        assert(try_couple(bad_r1, 7, false) == RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaBuild bad_r2 = mb;
+        bad_r2.set("draft.dflash_config.selector_rank", "1024");
+        assert(try_couple(bad_r2, 7, false) == RAD_E_UNSUPPORTED);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1087,6 +1294,8 @@ int main() {
     test_refusals_and_variants();
     test_multi_instance_isolation();
     test_control_vector();
+    test_prefetch_beside_and_off();
+    test_dflash2_draft_coupling();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_exl3_test: all checks passed\n");
     return 0;

@@ -18,6 +18,7 @@
  */
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -40,6 +41,9 @@ namespace ricursive_exl3 {
 using namespace rad::arch;
 using namespace rad::exl3;
 using gemma4::dflash_kind;
+
+constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows = 32;
 
 struct RicursiveSpec {
     double embed_scale = 1.0;
@@ -282,6 +286,8 @@ struct AttnRicursive {
     rad_op op_attn = 0, op_kv_store = 0;
     rad_op op_sigmoid = 0, op_mul = 0, op_gate_act = 0;
     rad_op op_o = 0, op_ar = 0, op_post_norm = 0, op_add = 0;
+    rad_op op_pf = 0;
+    rad_weight pf_w = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const RicursiveSpec& s, int l,
                 rad_kvgroup group, const Wire& wire, const char* pre) {
@@ -570,7 +576,10 @@ struct AttnRicursive {
                 }
             }
         }
+        const int64_t pf_h =
+            (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
         issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
+        prefetch_beside(c, op_pf, pf_w, pf_h);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         RAD_ISSUE(c, op_post_norm, brows(w.h, T), RAD_W(w_post_norm), brows(w.h, T));
         if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
@@ -598,6 +607,8 @@ struct MlpRicursive {
 
     rad_op op_norm = 0, op_addnorm = 0, op_gate_up = 0, op_act = 0;
     rad_op op_down = 0, op_ar = 0, op_post_norm = 0, op_add = 0;
+    rad_op op_pf = 0;
+    rad_weight pf_w = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const RicursiveSpec& s, int l,
                 const Wire& wire, const char* pre) {
@@ -685,13 +696,14 @@ struct MlpRicursive {
         return RAD_OK;
     }
 
-    void step(RadCtx* c, int64_t T, bool pend, bool defer) const {
+    void step(RadCtx* c, int64_t T, bool pend, bool defer, int64_t pf_h = INT64_MAX) const {
         const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
                                           w_norm);
         issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
         const Exl3Aq* aqd = clamp_limit > 0.0 ? nullptr : aq_down.issue(c, T);
         if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
         issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
+        prefetch_beside(c, op_pf, pf_w, pf_h);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
         RAD_ISSUE(c, op_post_norm, brows(w.h, T), RAD_W(w_post_norm), brows(w.h, T));
         if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
@@ -752,7 +764,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     Dflash2Ricursive::Config dc{};
     dc.short_block = 1;
-    dc.prefetch    = 0;
+    dc.prefetch    = (dg.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
     dc.n_taps      = m.n_taps;
     dc.block       = ctx->max_spec + 1;
     {
@@ -1046,6 +1058,30 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         (dh_shard && (!dw.dpair || !dw.dgath)) || !dw.tokens)
         return RAD_E_INVAL;
 
+    if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
+        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
+            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
+                        "candidates and a selector rank that is a multiple of %d up to %d",
+                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
+                     RAD_DFLASH_COUPLE_MAX_R);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!rad_op_declared(b, "dflash_couple_propose")) {
+            fprintf(stderr, "radiance: ricursive_exl3: --draft-coupling on requires "
+                            "dflash_couple_propose\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        dc.tree = false;
+        dc.q_temp = 0.6;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 { dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 { dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+    }
+
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;
@@ -1308,6 +1344,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       m.b_proj_on, m.b_x, 1));
     }
 
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (size_t l = 0; l < m.layers.size(); ++l) {
+            Layer& lay = m.layers[l];
+            lay.attn.pf_w  = lay.mlp.wt_gate_up.pf_weight();
+            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, kPrefetchBytes);
+            lay.mlp.pf_w   = (l + 1 < m.layers.size()) ? m.layers[l + 1].attn.wt_q.pf_weight()
+                                                       : m.wt_head.pf_weight();
+            lay.mlp.op_pf  = decl_prefetch(b, lay.mlp.pf_w, kPrefetchBytes);
+        }
+    }
+
     m.defer_add = exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -1380,6 +1427,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_embed_ar) RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
     if (m.op_vr_seed) RAD_ISSUE(c, m.op_vr_seed, brows(m.b_x, T), brows(m.b_vr_seed, T));
 
+    const int64_t pf_h =
+        (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
     bool pend = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
@@ -1389,7 +1438,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool defer_mlp = m.defer_add && !tap && !l.proj.steered();
 
         l.attn.step(c, batch, pend, defer_attn);
-        l.mlp.step(c, T, defer_attn, defer_mlp);
+        l.mlp.step(c, T, defer_attn, defer_mlp, pf_h);
         pend = defer_mlp;
         l.proj.step(c, batch, 0, T);
 

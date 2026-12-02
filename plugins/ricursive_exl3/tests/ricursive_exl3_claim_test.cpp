@@ -1,10 +1,11 @@
-/* ricursive_exl3_claim_test.cpp -- verify ABI 46 claim exports for ricursive_exl3.so via dlopen. */
+/* ricursive_exl3_claim_test.cpp -- verify ABI 46 claim exports and probe contract for ricursive_exl3.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -15,6 +16,54 @@ void check(bool ok, const char* what) {
         ++FAILS;
         std::fprintf(stderr, "FAIL: %s\n", what);
     }
+}
+
+void check_probe(void* h) {
+    using ProbeFn = int (*)(const RadModelMeta*, RadArchProbe*);
+    const auto probe_fn = reinterpret_cast<ProbeFn>(dlsym(h, "rad_arch_probe"));
+    check(probe_fn != nullptr, "rad_arch_probe");
+    if (!probe_fn) return;
+
+    RadModelMeta plain{};
+    plain.arch_id = "ricursive";
+    plain.name = "Ripple-65B-Preview-Test";
+    plain.quant = "exl3";
+    plain.n_layers = 5;
+    plain.n_embd = 256;
+    plain.n_head = 20;
+    plain.n_head_kv = 2;
+    plain.head_dim = 128;
+    plain.n_ff = 512;
+    plain.n_vocab = 512;
+    plain.n_ctx_train = 8192;
+    plain.rms_eps = 1e-6f;
+    plain.rope_theta = 10000.0f;
+    plain.rope_scale = 1.0f;
+
+    RadArchProbe p_plain{};
+    check(probe_fn(&plain, &p_plain) == RAD_OK &&
+          p_plain.shape_probe_ok == 1 &&
+          p_plain.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_plain.control_vector_ok == 1 &&
+          p_plain.draft_depth == 0 &&
+          p_plain.draft_depth_fixed == 0,
+          "rad_arch_probe base trunk fields");
+
+    const char* df_keys[] = { "draft.architectures", "draft.dflash_config.block_size" };
+    const char* df_vals[] = { "DFlash2DraftModel", "16" };
+    RadModelMeta df = plain;
+    df.n_kv = 2;
+    df.kv_key = df_keys;
+    df.kv_val = df_vals;
+
+    RadArchProbe p_df{};
+    check(probe_fn(&df, &p_df) == RAD_OK &&
+          p_df.shape_probe_ok == 1 &&
+          p_df.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_df.control_vector_ok == 1 &&
+          p_df.draft_depth == 15 &&
+          p_df.draft_depth_fixed == 1,
+          "rad_arch_probe DFlash2 fields (draft_depth=15, draft_depth_fixed=1)");
 }
 
 void claims(const std::string& so, const char* want_id, const char* want_quant) {
@@ -53,6 +102,7 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
                   std::string(cf->reasoning_close) == "</think>\n",
               "rad_arch_chat_format reasoning_close");
     }
+    check_probe(h);
     dlclose(h);
 }
 
