@@ -383,7 +383,7 @@ int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size
             if (err) return err;
         }
     }
-    if (nm->slice_kind > 0) {
+    if (nm->slice_kind >= 1 && nm->slice_kind <= 3) {
         for (const char* pr : prefs) {
             if (!pr) continue;
             if (has_trellis(std::string(pr) + ".in_proj")) {
@@ -954,7 +954,9 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
             if (gs != RAD_OK) { say(w->name, why); return gs; }
             const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)(prows[i] / 16),
                            utw = (uint64_t)tw;
-            if (nt > 0 && kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw)) {
+            if (nt > 0 && utw > 0 &&
+                (nt > std::numeric_limits<uint64_t>::max() / utw ||
+                 kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw))) {
                 say(w->name, base + ".trellis: byte size overflows");
                 return RAD_E_SHAPE;
             }
@@ -1012,7 +1014,9 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         /* exllamav3's [k/16][nt_src][m] int16 = tile (tk, tn) at (tk nt_src + tn) m / 2 words ->
          * table row tn, k order */
         const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)nt_src, utw = (uint64_t)tw;
-        if (nt > 0 && kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw)) {
+        if (nt > 0 && utw > 0 &&
+            (nt > std::numeric_limits<uint64_t>::max() / utw ||
+             kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw))) {
             say(w->name, base + ".trellis: byte size overflows");
             return RAD_E_SHAPE;
         }

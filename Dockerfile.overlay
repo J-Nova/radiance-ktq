@@ -13,6 +13,7 @@ FROM ${RADIANCE_IMAGE} AS builder
 
 ARG RADIANCE_PREFIX=/usr/local
 ARG GPU_TARGETS=gfx1201
+ARG JOBS=12
 
 WORKDIR /src/radiance-exl3-oot
 COPY . .
@@ -21,6 +22,7 @@ RUN ./install.sh \
       --prefix "${RADIANCE_PREFIX}" \
       --home /opt/radiance-exl3-home \
       --gpu-targets "${GPU_TARGETS}" \
+      --jobs "${JOBS}" \
       --build-dir /tmp/oot-build && \
     rm -rf /tmp/oot-build
 

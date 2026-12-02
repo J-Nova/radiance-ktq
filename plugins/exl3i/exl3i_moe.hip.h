@@ -182,7 +182,7 @@ extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream);
 extern "C" int exl3i_moe_units_prep_go(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
-  const bool use_chain = a->chain != 0 && ((g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
+  const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
   Exl3iMoe q = *a;
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
@@ -354,7 +354,7 @@ template <class R>
 static int exl3i_moe_launch_t(const Exl3iMoe* a, void* stream) {
   const Exl3r4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
-  const bool use_chain = a->chain != 0 && ((g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
+  const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= EXL3I_CHAIN_MAX_M);
   if (gate_up && up) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
   const int pre_rw = 16 * (gate_up ? EXL3I_MOE_GU_MT : EXL3I_MOE_MT);

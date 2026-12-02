@@ -1791,10 +1791,33 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         sh_down.plain_bf16_view = shared_down && rad_lora_source_targeted(b, shared_down);
         Geom sh_dn_g = g;
         if (!w.sff.cq() && !w.sff.cs()) sh_dn_g.w_bf16 = true;
-        if (!sh_down.mapped) RAD_ARCH_TRY(sh_down.probe(b, nm, sh_dn_g, down_base, { shared_down }));
+        const bool was_mapped = sh_down.mapped;
+        if (!was_mapped) {
+            RAD_ARCH_TRY(map_linear(b, down_wn, { shared_down }));
+            sh_down.mapped = true;
+        }
         RadEncoding sh_dn_enc{}, sh_gu_enc{};
-        sh_dn_exl3 = weight_enc(b, down_wn, &sh_dn_enc) && rad_enc_is(&sh_dn_enc, EXL3I_SCHEME);
-        if (sh_dn_exl3) sh_down.reads_x = true;   /* exl3i_dense reads BF16 sff.x, never q8/fp8 */
+        const bool sh_dn_known = weight_enc(b, down_wn, &sh_dn_enc);
+        sh_dn_exl3 = sh_dn_known && rad_enc_is(&sh_dn_enc, EXL3I_SCHEME);
+        if (sh_dn_exl3) {
+            sh_down.reads_x = true;   /* exl3i_dense reads BF16 sff.x, never q8/fp8 */
+        } else if (!was_mapped) {
+            const bool plain = sh_dn_known && rad_enc_is(&sh_dn_enc, "plain") &&
+                               sh_dn_enc.n_planes == 1 && sh_dn_enc.plane[0].dtype == RAD_BF16;
+            const bool view = sh_down.plain_bf16_view && sh_dn_known && !plain &&
+                              lora_plain_view_enc(sh_dn_enc) &&
+                              lora_plain_view_src({ shared_down });
+            sh_down.viewed = view;
+            sh_down.probed_i8 = !view && sh_dn_known &&
+                                (linear_is_w8(sh_dn_enc) || linear_is_w8h(sh_dn_enc) ||
+                                 linear_is_wnh(sh_dn_enc));
+            sh_down.probed_g8 = sh_dn_known ? linear_w8h_group(sh_dn_enc)
+                                            : (int64_t)RAD_SCALE_GROUP;
+            const bool blocks = sh_dn_known && ggml_type_of(sh_dn_enc);
+            sh_down.reads_x = sh_dn_g.w_bf16 || plain || view || sh_down.probed_i8 || blocks ||
+                              (sh_dn_known &&
+                               (linear_is_w4(sh_dn_enc) || linear_is_row_i8(sh_dn_enc)));
+        }
         /* The code pair the gate writes, E4M3 or int8 (ActQ::q8_fed); an int8 down projection
          * that quantises for itself also writes the int8 pair on this lane. */
         if (w.sff.cq()) {

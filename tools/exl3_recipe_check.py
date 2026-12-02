@@ -27,16 +27,19 @@ NH_HEADS = ("language_model.lm_head", "lm_head")
 
 # exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
 EXL3_STEMS = {
-    "attn_qg":     ["self_attn.q_proj"],
-    "attn_k":      ["self_attn.k_proj"],
-    "attn_v":      ["self_attn.v_proj"],
-    "attn_output": ["self_attn.o_proj"],
-    "ssm_qkv":     ["linear_attn.in_proj_qkv"],
-    "ssm_z":       ["linear_attn.in_proj_z"],
-    "ssm_out":     ["linear_attn.out_proj"],
-    "ssm_ab":      ["linear_attn.in_proj_ab"],
+    "attn_qg":           ["self_attn.q_proj"],
+    "attn_k":            ["self_attn.k_proj"],
+    "attn_v":            ["self_attn.v_proj"],
+    "attn_output":       ["self_attn.o_proj"],
+    "ffn_gate_up_shexp": ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"],
+    "ffn_down_shexp":    ["mlp.shared_expert.down_proj"],
+    "ssm_qkv":           ["linear_attn.in_proj_qkv"],
+    "ssm_z":             ["linear_attn.in_proj_z"],
+    "ssm_out":           ["linear_attn.out_proj"],
+    "ssm_ab":            ["linear_attn.in_proj_ab"],
 }
-EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output")
+EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output",
+                  "ffn_gate_up_shexp", "ffn_down_shexp")
 
 EXL3_STEMS_LING = {
     "attn_qkvfg":        ["attention.qkvfg_proj", "attention.qkv_proj",
@@ -124,8 +127,11 @@ CKPT_MAP_LING = {
     "glm_router.weight":         [LING_PRE + ".*.mlp.gate.weight"],
     "glm_router.correction":     [LING_PRE + ".*.mlp.gate.expert_bias"],
     "ffn_gate_up_shexp.weight":  [LING_PRE + ".*.mlp.shared_experts.gate_proj.weight",
-                                  LING_PRE + ".*.mlp.shared_experts.up_proj.weight"],
-    "ffn_down_shexp.weight":     [LING_PRE + ".*.mlp.shared_experts.down_proj.weight"],
+                                  LING_PRE + ".*.mlp.shared_experts.up_proj.weight",
+                                  LING_PRE + ".*.mlp.shared_expert.gate_proj.weight",
+                                  LING_PRE + ".*.mlp.shared_expert.up_proj.weight"],
+    "ffn_down_shexp.weight":     [LING_PRE + ".*.mlp.shared_experts.down_proj.weight",
+                                  LING_PRE + ".*.mlp.shared_expert.down_proj.weight"],
 }
 
 

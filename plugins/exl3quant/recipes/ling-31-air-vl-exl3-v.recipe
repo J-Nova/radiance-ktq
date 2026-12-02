@@ -16,6 +16,12 @@
 # against the BF16 reference on layers 35..41.
 
 # -- EXL3-V3 trunk and routed experts (from <level>)
+# Optional KDA fusions (default below keeps attn_qkv + attn_forget + attn_gate unfused):
+# - 2-way stacked f|g: replace attn_forget + attn_gate with
+#   blk.*.attn_fg.weight exl3i src=<level> codebook=mad
+# - 3-way fused qkv|f|g: replace attn_qkv + attn_forget + attn_gate with
+#   blk.*.attn_qkvfg.weight exl3i src=<level> codebook=mad
+#   (requires attention.qkvfg_proj or identical suh across qkv_proj, f_proj, and g_proj).
 blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
 blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
@@ -41,7 +47,8 @@ blk.*.attn_kv_b.weight           cast   dtype=bf16
 blk.*.attn_head_gate.weight      cast   dtype=bf16
 blk.*.glm_router.weight          cast   dtype=f32
 blk.*.glm_router.correction      cast   dtype=f32
-# Set ffn_gate_up_shexp / ffn_down_shexp to exl3i src=<level> codebook=mad to quantize shared experts.
+# Optional EXL3 shared experts: set ffn_gate_up_shexp / ffn_down_shexp to
+# exl3i src=<level> codebook=mad (supports mlp.shared_experts.* and mlp.shared_expert.*).
 blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
 blk.*.ffn_down_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16

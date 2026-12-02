@@ -1528,8 +1528,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.mla) {
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, aw, pre, ap, m.latent, want_arn));
         } else {
-            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.state));
-            RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.conv));
             RAD_ARCH_TRY(lay.kda.declare(b, nm, g, s, l, kw, pre, ap, m.state, m.conv,
                                          want_arn, want_arn_embed));
         }

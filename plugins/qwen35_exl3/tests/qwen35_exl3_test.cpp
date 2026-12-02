@@ -3123,6 +3123,50 @@ void test_shape_probe_preserves_live_slot() {
     printf("  -> OK\n");
 }
 
+void test_tp2_n_ff_shared_all() {
+    printf("[TEST] TP2 n_ff_shared_all preserves full shared width across sharded ranks...\n");
+    const int64_t saved_sh = TEST_N_FF_SHEXP;
+    TEST_N_FF_SHEXP = 1024;
+    RadModelMeta base = make_qwen35moe_meta();
+    base.n_layers = 4;
+    MetaKV mk(base);
+    mk.set("shared_expert_intermediate_size", "1024");
+
+    /* 1. BF16 shared expert at TP2: moecfg records full 1024 and per-rank 512. */
+    reg_all_exl3i(*mk.meta(), false);
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
+    assert(qwen35moe_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+    assert(qwen35moe_exl3::g_model[0].moecfg.n_ff_shared_all == 1024);
+    assert(qwen35moe_exl3::g_model[0].moecfg.n_ff_shared == 512);
+
+    /* 2. EXL3-V3 shared expert at TP2: uses n_ff_shared_all == 1024 for weight span and skips sh_down.probe. */
+    reg_all_exl3i(*mk.meta(), false);
+    std::vector<V3Weight> v3 = V3_ALL;
+    v3.push_back({ "blk.0.ffn_gate_up_shexp.weight", 64, EXL3I_CB_MAD, 1, 2 * 1024, 5120 });
+    v3.push_back({ "blk.0.ffn_down_shexp.weight", 64, EXL3I_CB_MAD, 0, 5120, 1024 });
+    V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+    RadBuilder b2{};
+    assert(qwen35moe_exl3::declare(&b2, mk.meta(), &ctx) == RAD_OK);
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+    assert(qwen35moe_exl3::g_model[0].moecfg.n_ff_shared_all == 1024);
+    assert(qwen35moe_exl3::g_model[0].moecfg.n_ff_shared == 512);
+
+    auto recw = [&](const char* n) -> const RecWeight* {
+        for (const auto& w : b2.weights) if (w.name == n) return &w;
+        return nullptr;
+    };
+    const RecWeight* dn_rec = recw("blk.0.ffn_down_shexp.weight.record");
+    const RecWeight* dn_suh = recw("blk.0.ffn_down_shexp.weight.suh");
+    assert(dn_rec && dn_rec->span_set && dn_rec->span_lo == 0 &&
+           dn_rec->span_hi == exl3i_row_words(512, 64));
+    assert(dn_suh && dn_suh->span_set && dn_suh->span_lo == 0 && dn_suh->span_hi == 512);
+
+    TEST_N_FF_SHEXP = saved_sh;
+    printf("  -> OK\n");
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
@@ -3148,6 +3192,7 @@ int main() {
     test_moe_dflash1();
     test_parity_state_cvec_tree_prefetch();
     test_shape_probe_preserves_live_slot();
+    test_tp2_n_ff_shared_all();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

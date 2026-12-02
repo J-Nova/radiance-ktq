@@ -62,6 +62,26 @@ architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b`. A laye
 instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
 again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe` and `qwen4exp`.
 For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level.
+For `qwen35moe_exl3`, shared experts (`blk.<L>.ffn_gate_up_shexp.weight` stacked from `mlp.shared_expert.gate_proj` | `up_proj`,
+and `blk.<L>.ffn_down_shexp.weight` from `mlp.shared_expert.down_proj`) also support `exl3i` (default recipes keep them BF16).
+
+The `bailing_exl3` architecture (Ling-3.0 / LingSante, under `model.layers.<L>` and `model.word_embeddings`) maps:
+
+| container | source |
+|-----------|--------|
+| `blk.<L>.attn_qkvfg.weight` | `attention.qkvfg_proj`, or 3-way concat `attention.qkv_proj` \| `f_proj` \| `g_proj` (`5 * W` rows, single `suh`) |
+| `blk.<L>.attn_qkv.weight` | `attention.qkv_proj` (fused KDA `q\|k\|v`) |
+| `blk.<L>.attn_fg.weight` | `attention.f_proj` \| `attention.g_proj` (2-way stacked KDA `f\|g`, `suh` and `suh.1`) |
+| `blk.<L>.attn_forget` / `attn_gate` | `attention.f_proj` / `attention.g_proj` (KDA 4096-row gate; MLA 32-row `g_proj` stays BF16) |
+| `blk.<L>.attn_q` / `attn_q_a` / `attn_q_b` / `attn_k` / `attn_v` / `attn_output` | `attention.q_proj` / `q_a_proj` / `q_b_proj` / `k_proj` / `v_proj` / (`o_proj` \| `dense`) |
+| `blk.<L>.ffn_gate_up.weight` / `ffn_down` | `mlp.gate_proj` \| `mlp.up_proj` (stacked) / `mlp.down_proj` |
+| `blk.<L>.ffn_gate_up_shexp` / `ffn_down_shexp` | `mlp.shared_experts.{gate,up,down}_proj` (or singular `mlp.shared_expert.*`; stacked `suh` and `suh.1` for `gate_up`) |
+| `blk.<L>.ffn_gate_up_exps.<E>.weight` / `ffn_down_exps.<E>.weight` | `mlp.experts.<E>.{gate,up}_proj` (stacked) / `mlp.experts.<E>.down_proj` |
+| `mtp.eh_proj.weight` | `model.layers.<n_layers>.eh_proj` |
+
+When `blk.<L>.attn_qkvfg.weight` reads split `attention.qkv_proj`, `attention.f_proj`, and `attention.g_proj` tensors, all three
+parts must have the same rate and byte-identical `suh` vectors; if their `suh` vectors differ, `exl3quant` refuses with
+`RAD_E_DTYPE` (use `attn_qkv` + `attn_fg` or `attn_forget` + `attn_gate`, or re-quantize `attention.qkvfg_proj` with one `suh`).
 
 The `nemotronh_exl3` architecture (Nemotron-H, `llm_config` with `layers_block_type` when `num_hidden_layers`
 is absent) maps under `language_model.backbone.layers.<L>.mixer` (and `backbone.layers.<L>.mixer`):

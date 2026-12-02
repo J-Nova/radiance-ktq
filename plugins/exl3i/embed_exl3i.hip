@@ -238,7 +238,8 @@ extern "C" int embed_exl3i_device_launch(const RadArgs* a, RadStream stream) {
     if (c.M <= 0) return RAD_OK;
     if (c.M > 0x7fffffffLL || c.n_embd / 128 > 65535) return RAD_E_SHAPE;
     const hipStream_t st = (hipStream_t)stream;
-    const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && c.M <= EXL3I_CHAIN_MAX_M;
+    const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 &&
+                           c.M < EMBED_EXL3I_DEDUP_M && c.M <= EXL3I_CHAIN_MAX_M;
     if (c.M < EMBED_EXL3I_DEDUP_M) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
         switch (c.cb) {

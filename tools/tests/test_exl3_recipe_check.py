@@ -661,6 +661,175 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res_split.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_split.stdout)
 
+    def test_qwen35_exl3_shared_experts_and_ling_singular_ckpt_shared_expert(self):
+        # 1. Qwen3.5 exl3i shared experts (main layers and MTP layer 0).
+        self.assertEqual(
+            exl3_recipe_check.exl3_globs("blk.*.ffn_gate_up_shexp.weight", layout="qwen35"),
+            [
+                "model.language_model.layers.*.mlp.shared_expert.gate_proj.trellis",
+                "model.language_model.layers.*.mlp.shared_expert.gate_proj.suh",
+                "model.language_model.layers.*.mlp.shared_expert.gate_proj.svh",
+                "model.language_model.layers.*.mlp.shared_expert.up_proj.trellis",
+                "model.language_model.layers.*.mlp.shared_expert.up_proj.suh",
+                "model.language_model.layers.*.mlp.shared_expert.up_proj.svh",
+                "mtp.layers.0.mlp.shared_expert.gate_proj.trellis",
+                "mtp.layers.0.mlp.shared_expert.gate_proj.suh",
+                "mtp.layers.0.mlp.shared_expert.gate_proj.svh",
+                "mtp.layers.0.mlp.shared_expert.up_proj.trellis",
+                "mtp.layers.0.mlp.shared_expert.up_proj.suh",
+                "mtp.layers.0.mlp.shared_expert.up_proj.svh",
+            ],
+        )
+        self.assertEqual(
+            exl3_recipe_check.exl3_globs("blk.*.ffn_down_shexp.weight", layout="qwen35"),
+            [
+                "model.language_model.layers.*.mlp.shared_expert.down_proj.trellis",
+                "model.language_model.layers.*.mlp.shared_expert.down_proj.suh",
+                "model.language_model.layers.*.mlp.shared_expert.down_proj.svh",
+                "mtp.layers.0.mlp.shared_expert.down_proj.trellis",
+                "mtp.layers.0.mlp.shared_expert.down_proj.suh",
+                "mtp.layers.0.mlp.shared_expert.down_proj.svh",
+            ],
+        )
+
+        qwen_recipe = RECIPES_DIR / "ornith-15-35b-a3b-exl3-k4.recipe"
+        qwen_shexp_lines = []
+        for line in qwen_recipe.read_text(encoding="utf-8").splitlines():
+            if line.startswith("blk.*.ffn_gate_up_shexp.weight "):
+                qwen_shexp_lines.append(
+                    "blk.*.ffn_gate_up_shexp.weight   exl3i  src=<level> codebook=mad"
+                )
+            elif line.startswith("blk.*.ffn_down_shexp.weight "):
+                qwen_shexp_lines.append(
+                    "blk.*.ffn_down_shexp.weight      exl3i  src=<level> codebook=mad"
+                )
+            else:
+                qwen_shexp_lines.append(line)
+
+        qwen_level_bases = [
+            "model.language_model.layers.0.self_attn.q_proj",
+            "model.language_model.layers.0.self_attn.k_proj",
+            "model.language_model.layers.0.self_attn.v_proj",
+            "model.language_model.layers.0.self_attn.o_proj",
+            "model.language_model.layers.1.linear_attn.in_proj_qkv",
+            "model.language_model.layers.1.linear_attn.in_proj_z",
+            "model.language_model.layers.1.linear_attn.out_proj",
+            "model.language_model.layers.1.mlp.shared_expert.gate_proj",
+            "model.language_model.layers.1.mlp.shared_expert.up_proj",
+            "model.language_model.layers.1.mlp.shared_expert.down_proj",
+            "model.language_model.layers.1.mlp.experts.0.gate_proj",
+            "model.language_model.layers.1.mlp.experts.0.up_proj",
+            "model.language_model.layers.1.mlp.experts.0.down_proj",
+            "mtp.layers.0.self_attn.q_proj",
+            "mtp.layers.0.mlp.shared_expert.gate_proj",
+            "mtp.layers.0.mlp.shared_expert.up_proj",
+            "mtp.layers.0.mlp.shared_expert.down_proj",
+            "mtp.layers.0.mlp.experts.0.gate_proj",
+            "mtp.layers.0.mlp.experts.0.up_proj",
+            "mtp.layers.0.mlp.experts.0.down_proj",
+            "mtp.fc",
+            "lm_head",
+        ]
+        qwen_level = [t for b in qwen_level_bases for t in _roles(b)]
+        qwen_ckpt = [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.1.linear_attn.norm.weight",
+            "model.language_model.layers.1.linear_attn.conv1d.weight",
+            "model.language_model.layers.1.linear_attn.A_log",
+            "model.language_model.layers.1.linear_attn.dt_bias",
+            "model.language_model.layers.1.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.1.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.1.mlp.gate.weight",
+            "model.language_model.layers.1.mlp.shared_expert_gate.weight",
+            "mtp.norm.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.layers.0.input_layernorm.weight",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_recipe = Path(tmp) / "qwen-exl3-shexp.recipe"
+            mod_recipe.write_text("\n".join(qwen_shexp_lines) + "\n", encoding="utf-8")
+            lvl, ckpt = _write_pair(tmp, qwen_level, qwen_ckpt)
+            res_q = _run_cli("--recipe", str(mod_recipe), lvl, ckpt)
+        self.assertEqual(res_q.returncode, 0, res_q.stderr + res_q.stdout)
+        self.assertIn("layout:     qwen35\n", res_q.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->  12 tensor(s) from the level", res_q.stdout)
+        self.assertIn("blk.*.ffn_down_shexp.weight       exl3i  ->   6 tensor(s) from the level", res_q.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res_q.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_q.stdout)
+
+        # 2. Ling BF16 cast with singular mlp.shared_expert.* in CKPT_MAP_LING.
+        self.assertIn(
+            "model.layers.*.mlp.shared_expert.gate_proj.weight",
+            exl3_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
+        )
+        self.assertIn(
+            "model.layers.*.mlp.shared_expert.up_proj.weight",
+            exl3_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
+        )
+        self.assertIn(
+            "model.layers.*.mlp.shared_expert.down_proj.weight",
+            exl3_recipe_check.ckpt_globs("blk.*.ffn_down_shexp.weight", layout="ling"),
+        )
+
+        ling_recipe = RECIPES_DIR / "ling-30-flash-sante-exl3.recipe"
+        ling_level_bases = [
+            "model.layers.0.attention.qkv_proj",
+            "model.layers.0.attention.f_proj",
+            "model.layers.0.attention.g_proj",
+            "model.layers.0.attention.o_proj",
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.up_proj",
+            "model.layers.0.mlp.down_proj",
+            "model.layers.1.attention.q_proj",
+            "model.layers.1.attention.dense",
+            "model.layers.1.mlp.experts.0.gate_proj",
+            "model.layers.1.mlp.experts.0.up_proj",
+            "model.layers.1.mlp.experts.0.down_proj",
+            "model.layers.2.eh_proj",
+            "lm_head",
+        ]
+        ling_level = [t for b in ling_level_bases for t in _roles(b)]
+        ling_ckpt_singular = [
+            "model.word_embeddings.weight",
+            "model.norm.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.post_attention_layernorm.weight",
+            "model.layers.0.attention.b_proj.weight",
+            "model.layers.0.attention.q_conv1d.weight",
+            "model.layers.0.attention.k_conv1d.weight",
+            "model.layers.0.attention.v_conv1d.weight",
+            "model.layers.0.attention.A_log",
+            "model.layers.0.attention.dt_bias",
+            "model.layers.0.attention.o_norm.weight",
+            "model.layers.1.attention.kv_a_proj_with_mqa.weight",
+            "model.layers.1.attention.kv_a_layernorm.weight",
+            "model.layers.1.attention.kv_b_proj.weight",
+            "model.layers.1.attention.g_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.gate.expert_bias",
+            "model.layers.1.mlp.shared_expert.gate_proj.weight",
+            "model.layers.1.mlp.shared_expert.up_proj.weight",
+            "model.layers.1.mlp.shared_expert.down_proj.weight",
+            "model.layers.2.enorm.weight",
+            "model.layers.2.hnorm.weight",
+            "model.layers.2.final_layernorm.weight",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, ling_level, ling_ckpt_singular)
+            res_l = _run_cli("--recipe", str(ling_recipe), lvl, ckpt)
+        self.assertEqual(res_l.returncode, 0, res_l.stderr + res_l.stdout)
+        self.assertIn("layout:     ling (mtp layer 2)\n", res_l.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    cast   ->   2 tensor(s) from the checkpoint", res_l.stdout)
+        self.assertIn("blk.*.ffn_down_shexp.weight       cast   ->   1 tensor(s) from the checkpoint", res_l.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res_l.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
