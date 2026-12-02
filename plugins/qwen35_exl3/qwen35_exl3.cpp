@@ -1304,6 +1304,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (df_kind == 2) {
             RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
         } else if (df_kind == 1) {
+            if (ctx->draft_coupling != 0) {
+                fprintf(stderr, QWEN35_EXL3_TAG ": --draft-coupling on is not supported with DFlash (v1); "
+                                "use DFlash2 or MTP, or disable --draft-coupling\n");
+                return RAD_E_UNSUPPORTED;
+            }
             Dflash1EXL3::Trunk dt{};
             dt.n_taps      = m.n_taps;
             dt.escale      = 1.0;
@@ -1360,6 +1365,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #else
             tw.mlp    = mw;         /* the trunk's gate_up / ffn rows and AQ planes, dead by draft time */
 #endif
+            tw.coupled = ctx->draft_coupling != 0;
 
             MtpHead::Src ts{};
             ts.fc                 = nm.ckpt("mtp.fc.weight");
@@ -1429,14 +1435,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
 
             /* serial drafter: max_spec dependent passes, each embedding the last one's proposal.
-             * The bf16 head proposes through the ordinary sampler chain (the 2-bit draft head
-             * and its rerank are the later cut; proposal 0 names that) */
+             * Coupled mode reads column 0 of didx (pitch 8); uncoupled proposes through the
+             * ordinary sampler chain (proposal 0, pitch 1). */
             RadDrafterDecl dd{};
             dd.name           = "mtp";
             dd.kind           = RAD_DRAFT_SERIAL;
             dd.depth          = ctx->max_spec;
-            dd.proposal       = 0;
-            dd.proposal_pitch = 1;
+            dd.proposal       = tw.coupled ? m.mtp.w.didx : 0;
+            dd.proposal_pitch = tw.coupled ? MtpHead::kCoupleTopR : 1;
             dd.mask_token     = -1;
             RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
         }

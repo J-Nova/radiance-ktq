@@ -3167,6 +3167,256 @@ void test_tp2_n_ff_shared_all() {
     printf("  -> OK\n");
 }
 
+void test_mtp_draft_coupling() {
+    printf("[TEST] Checking MTP draft_coupling (TP1/TP2 sharded & R16 replicated, BF16 logits_gemm, "
+           "DFlash1 refusal, step_fail guard)...\n");
+
+    auto find_buf = [](const RadBuilder& b, const char* name) -> const RecBuf* {
+        for (const auto& bf : b.bufs) if (bf.name == name) return &bf;
+        return nullptr;
+    };
+    auto buf_id = [](const RadBuilder& b, const char* name) -> rad_buf {
+        for (size_t i = 0; i < b.bufs.size(); ++i)
+            if (b.bufs[i].name == name) return (rad_buf)(i + 1);
+        return 0;
+    };
+    auto n_op = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) if (o.op == op && o.resolved) ++n;
+        return n;
+    };
+    auto count_issued_op = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+    auto pint = [](const RecOp& op, const char* k, long long dflt) -> long long {
+        for (const auto& p : op.p) if (p.key == k) return p.ival;
+        return dflt;
+    };
+    auto pstr = [](const RecOp& op, const char* k) -> std::string {
+        for (const auto& p : op.p) if (p.key == k) return p.sval;
+        return std::string();
+    };
+    auto has_param = [](const RecOp& op, const char* k) -> bool {
+        for (const auto& p : op.p) if (p.key == k) return true;
+        return false;
+    };
+
+    /* 1. TP1 & TP2 (sharded non-R16, replicated R16, and BF16 lm_head) for both dense and MoE. */
+    struct Case {
+        bool is_moe;
+        int world;
+        bool with_head;
+        bool r16_head;
+    };
+    const Case cases[] = {
+        { false, 1, true,  false },
+        { true,  1, true,  false },
+        { false, 2, true,  false },
+        { true,  2, true,  false },
+        { false, 2, true,  true  },
+        { true,  2, true,  true  },
+        { false, 1, false, false },
+        { false, 2, false, false },
+        { true,  2, false, false },
+    };
+    for (const Case& cs : cases) {
+        RadModelMeta m = cs.is_moe ? make_qwen35moe_meta() : make_qwen35_meta(4);
+        m.n_layers = 4;
+        MetaKV mk(m);
+        mk.set("mtp_num_hidden_layers", "1");
+        if (cs.is_moe) mk.set("shared_expert_intermediate_size", "512");
+        const bool sharded = cs.world > 1 && !(cs.with_head && cs.r16_head);
+
+        for (int rank = 0; rank < cs.world; ++rank) {
+            reg_all_exl3i(*mk.meta(), cs.with_head, true);
+            if (cs.with_head && cs.r16_head) V3_ALL.back().r16 = 1;
+            RadBuilder b{};
+            RadBuildCtx ctx = make_ctx(rank, cs.world, 256, 262144);
+            ctx.max_seqs = 2;
+            ctx.max_spec = 3;
+            ctx.draft_coupling = 1;
+            const int rc = cs.is_moe ? qwen35moe_exl3::declare(&b, mk.meta(), &ctx)
+                                     : qwen35_exl3::declare(&b, mk.meta(), &ctx);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(rc == RAD_OK);
+
+            assert(b.drafter_name == "mtp" && b.drafter.kind == RAD_DRAFT_SERIAL &&
+                   b.drafter.depth == 3);
+            assert(b.drafter.proposal == buf_id(b, "mtp_didx") && b.drafter.proposal != 0);
+            assert(b.drafter.proposal_pitch == 8);
+
+            const RecBuf* didx = find_buf(b, "mtp_didx");
+            const RecBuf* dval = find_buf(b, "mtp_dval");
+            const RecBuf* cd   = find_buf(b, "mtp_couple_draws");
+            const RecBuf* cstv = find_buf(b, "mtp_couple_state");
+            assert(didx && didx->d.dtype == RAD_I32 && didx->d.shape[0] == 2 && didx->d.shape[1] == 8);
+            assert(dval && dval->d.dtype == RAD_F32 && dval->d.shape[0] == 2 && dval->d.shape[1] == 8);
+            assert(cd && cd->d.kind == RAD_BUF_PERSIST && cd->d.dtype == RAD_U32 &&
+                   cd->d.shape[0] == 2 && cd->d.shape[1] == RAD_MTP_COUPLE_DRAW_WORDS);
+            assert(cstv && cstv->d.kind == RAD_BUF_PERSIST && cstv->d.dtype == RAD_U32 &&
+                   cstv->d.shape[0] == 3 && cstv->d.shape[1] == 2 &&
+                   cstv->d.shape[2] == RAD_MTP_COUPLE_STATE_WORDS);
+
+            const RecBuf* dp = find_buf(b, "mtp_dpairs");
+            const RecBuf* dg = find_buf(b, "mtp_dgath");
+            if (sharded) {
+                assert(dp && dp->d.dtype == RAD_F32 && dp->d.rank == 3 &&
+                       dp->d.shape[0] == 2 && dp->d.shape[1] == 8 && dp->d.shape[2] == 2);
+                assert(dg && dg->d.dtype == RAD_F32 && dg->d.rank == 3 &&
+                       dg->d.shape[0] == 2 && dg->d.shape[1] == cs.world * 8 && dg->d.shape[2] == 2);
+            } else {
+                assert(!dp && !dg);
+            }
+
+            if (!cs.with_head) {
+                assert(n_op(b, "logits_gemm") == 2);
+                const RecOp* lm_mtp = find_op(b, "logits_gemm", 1);
+                assert(lm_mtp && lm_mtp->reads.size() == 1 &&
+                       lm_mtp->reads[0] == buf_id(b, "mtp_h") &&
+                       lm_mtp->writes.size() == 1 &&
+                       lm_mtp->writes[0] == buf_id(b, "logits") &&
+                       pstr(*lm_mtp, "dtype") == "bf16");
+            }
+
+            assert(n_op(b, "row_topk") == 1);
+            assert(n_op(b, "all_gather") == (sharded ? 1 : 0));
+            assert(n_op(b, "row_topk_merge") == (sharded ? 1 : 0));
+            assert(n_op(b, "mtp_couple_propose") == 3);
+
+            const RecOp* rtk = find_op(b, "row_topk");
+            assert(rtk && pstr(*rtk, "dtype") == "f32" && pint(*rtk, "R", -1) == 8);
+            const int64_t want_n = sharded ? (m.n_vocab / cs.world) : m.n_vocab;
+            assert(pint(*rtk, "N", -1) == want_n);
+            if (sharded) {
+                assert(has_param(*rtk, "vocab_off") &&
+                       pint(*rtk, "vocab_off", -1) == (int64_t)rank * (m.n_vocab / cs.world));
+                assert(rtk->writes.size() == 3);
+            } else {
+                assert(!has_param(*rtk, "vocab_off"));
+                assert(rtk->writes.size() == 2);
+            }
+
+            /* Last coupled op keeps mtp_h (hout) live. */
+            const RecOp* cpl3 = find_op(b, "mtp_couple_propose", 2);
+            assert(cpl3 && pint(*cpl3, "round", -1) == 3 && pint(*cpl3, "max_rounds", -1) == 3 &&
+                   pint(*cpl3, "n_vocab", -1) == m.n_vocab);
+            const rad_buf hout = buf_id(b, "mtp_h");
+            assert(hout != 0 && in(cpl3->reads, hout));
+
+            auto fn = cs.is_moe ? qwen35moe_exl3::step : qwen35_exl3::step;
+            const auto ver = kit(b, { 4, 4 }, {});
+            const auto his = history_pass(b, *ver);
+            const auto r2  = round_pass(b, 2, 2);
+            const auto r3  = round_pass(b, 2, 3);
+            const auto cx_nodraft = context_pass(b, *ver);
+            int32_t sids[2] = { 0, 1 };
+            his->b.seq_ids = sids; r2->b.seq_ids = sids; r3->b.seq_ids = sids;
+            cx_nodraft->b.seq_ids = sids;
+
+            const auto v = run_passes(b, fn, { ver.get(), his.get(), r2.get(), r3.get() },
+                                      rank, cs.world);
+            assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+            for (int pi : { 1, 2, 3 }) {
+                assert(count_issued_op(b, *v[(size_t)pi], "row_topk") == 1);
+                assert(count_issued_op(b, *v[(size_t)pi], "all_gather") == (sharded ? 1 : 0));
+                assert(count_issued_op(b, *v[(size_t)pi], "row_topk_merge") == (sharded ? 1 : 0));
+                assert(count_issued_op(b, *v[(size_t)pi], "mtp_couple_propose") == 1);
+                const RecIssue* ci = issue_of(b, *v[(size_t)pi], "mtp_couple_propose");
+                const RecOp* co = ci ? b.op_of(ci->op) : nullptr;
+                assert(co && pint(*co, "round", -1) == (pi == 1 ? 1 : pi));
+                if (!cs.with_head) assert(count_issued_op(b, *v[(size_t)pi], "logits_gemm") == 1);
+            }
+
+            /* History pass with n_draft_out == 0 skips row_topk and mtp_couple_propose. */
+            const auto v0 = run_passes(b, fn, { ver.get(), cx_nodraft.get() }, rank, cs.world);
+            assert(steps_ok(v0) && report_lint(lint_step(b, view(v0))) == 0);
+            assert(count_issued_op(b, *v0[1], "row_topk") == 0);
+            assert(count_issued_op(b, *v0[1], "mtp_couple_propose") == 0);
+
+            /* Out-of-range draft_pass triggers rad_step_fail cleanly. */
+            {
+                const auto r4 = round_pass(b, 2, 4);
+                r4->b.seq_ids = sids;
+                const auto v4 = run_passes(b, fn, { r4.get() }, rank, cs.world);
+                assert(!v4[0]->step_fail.empty());
+                assert(v4[0]->step_fail.find("outside the declared draft depth") != std::string::npos);
+            }
+            if (rank == 0) {
+                RadCtx cz{};
+                cz.b = &b; cz.rank = 0; cz.world = cs.world;
+                RadBatch bz = r2->b;
+                bz.draft_pass = 0;
+                cz.batch = &bz;
+                if (cs.is_moe) qwen35moe_exl3::g_model[0].mtp.step(&cz, &bz);
+                else           qwen35_exl3::g_model[0].mtp.step(&cz, &bz);
+                assert(!cz.step_fail.empty());
+                assert(cz.step_fail.find("outside the declared draft depth") != std::string::npos);
+            }
+        }
+    }
+
+    /* 2. DFlash1 refuses draft_coupling != 0 cleanly with RAD_E_UNSUPPORTED. */
+    {
+        RadModelMeta base = make_qwen35moe_meta();
+        base.n_layers = 4;
+        MetaKV mk(base);
+        mk.set("shared_expert_intermediate_size", "512")
+          .set("draft.architectures", "DFlashDraftModel")
+          .set("draft.num_hidden_layers", "2")
+          .set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", "32")
+          .set("draft.num_key_value_heads", "4")
+          .set("draft.intermediate_size", "4096")
+          .set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000000")
+          .set("draft.vocab_size", "248320")
+          .set("draft.block_size", "16")
+          .set("draft.dflash_config.mask_token_id", "248077")
+          .set("draft.dflash_config.target_layer_ids", "1 3");
+        reg_all_exl3i(*mk.meta(), true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 2; ctx.max_spec = 15; ctx.draft_coupling = 1;
+        AbStderr ce;
+        const int rc = qwen35moe_exl3::declare(&b, mk.meta(), &ctx);
+        const std::string err = ce.text();
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(rc == RAD_E_UNSUPPORTED && err.find("draft-coupling") != std::string::npos &&
+               err.find("DFlash") != std::string::npos);
+    }
+
+    /* 3. MTP draft_coupling declare refusals (depth > max rounds, missing ops). */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        MetaKV mk(m);
+        mk.set("mtp_num_hidden_layers", "1");
+
+        auto check_refusal = [&](int world, int max_spec, const char* hide_op) {
+            reg_all_exl3i(*mk.meta(), true, true);
+            RadBuilder b{};
+            if (hide_op) b.undeclared.insert(hide_op);
+            RadBuildCtx ctx = make_ctx(0, world, 256, 262144);
+            ctx.max_seqs = 2; ctx.max_spec = max_spec; ctx.draft_coupling = 1;
+            const int rc = stderr_of_rc([&]() { return qwen35_exl3::declare(&b, mk.meta(), &ctx); });
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(rc == RAD_E_UNSUPPORTED);
+        };
+        check_refusal(1, RAD_MTP_COUPLE_MAX_ROUNDS + 1, nullptr);
+        check_refusal(1, 3, "mtp_couple_propose");
+        check_refusal(1, 3, "row_topk");
+        check_refusal(2, 3, "row_topk_merge");
+        check_refusal(2, 3, "all_gather");
+    }
+
+    printf("  -> OK (MTP draft_coupling TP1/TP2 sharded & R16 replicated, BF16 logits_gemm, "
+           "DFlash1 refusal, declare & step_fail guards)\n");
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
@@ -3193,6 +3443,7 @@ int main() {
     test_parity_state_cvec_tree_prefetch();
     test_shape_probe_preserves_live_slot();
     test_tp2_n_ff_shared_all();
+    test_mtp_draft_coupling();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

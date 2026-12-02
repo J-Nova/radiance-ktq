@@ -39,6 +39,7 @@
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
 
+#include <rad_spechub.h>
 #include <type_traits>
 
 namespace qwen35_exl3 {
@@ -51,6 +52,7 @@ using namespace rad::exl3;
 template <bool Dense>
 struct MtpHeadEXL3 {
     using Leg = std::conditional_t<Dense, MlpEXL3, MoeQEXL3>;
+    static constexpr int kCoupleTopR = 8;
 
     struct Wire {
         rad_buf src    = 0;   /* [max_tok, n_embd] the trunk's h, the step just run */
@@ -63,6 +65,11 @@ struct MtpHeadEXL3 {
         rad_buf c      = 0;   /* [max_tok, 2 * n_embd] the two normed halves, fc's input */
         rad_buf x      = 0;   /* [max_tok, n_embd] the head's own residual stream */
         rad_buf logits = 0;   /* [max_logit_rows, vocab] the trunk's, shared */
+        rad_buf didx   = 0;   /* [max_seqs, kCoupleTopR] i32, coupled shortlist and proposal in col 0 */
+        rad_buf dval   = 0;   /* [max_seqs, kCoupleTopR] f32, coupled shortlist logits */
+        rad_buf dpairs = 0;   /* [max_seqs, kCoupleTopR, 2] f32, sharded vocab-parallel pairs */
+        rad_buf dgath  = 0;   /* [max_seqs, world * kCoupleTopR, 2] f32, gathered pairs */
+        bool    coupled = false;
         AttnGatedEXL3::Wire  attn{};   /* the trunk's wire, x replaced: the head's own stream */
         typename Leg::Wire   mlp{};    /* the trunk's feed-forward wire, x replaced; its other
                                         * buffers stay the trunk's, dead by draft time */
@@ -92,7 +99,11 @@ struct MtpHeadEXL3 {
     } ffn{};
     rad_op op_gather = 0, op_dsel = 0, op_dback = 0, op_pre_h = 0, op_pre_e = 0;
     rad_op op_fc = 0, op_norm = 0, op_lm = 0;
+    rad_op op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
+    rad_buf couple_draws = 0, couple_state = 0;
+    rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     const Exl3DenseWeight* lm = nullptr;
+    bool sharded = false;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                  int64_t rotary_dim, rad_weight tok_embd, const Exl3DenseWeight& lm_head,
@@ -111,7 +122,26 @@ inline int MtpHeadEXL3<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geo
                                        float out_wadd, const Wire& wire, const Src& src) {
     g = geom; w = wire; layer = l; lm = &lm_head;
     rows = g.max_tok;
+    sharded = w.coupled && g.world > 1 && !lm_head.replicated;
     if (rows <= 0 || !tok_embd || !lm || vocab_rows <= 0) return RAD_E_INVAL;
+    if (w.coupled) {
+        if (g.max_seqs <= 0) return RAD_E_INVAL;
+        if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+            std::fprintf(stderr, "radiance: Qwen35 MTP coupling requires a draft depth in 1..%d "
+                                 "(got %d)\n", RAD_MTP_COUPLE_MAX_ROUNDS, g.max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!rad_op_declared(b, "mtp_couple_propose") || !rad_op_declared(b, "row_topk")) {
+            std::fprintf(stderr, "radiance: load the spechub and topk kernels for Qwen35 MTP "
+                                 "draft coupling\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (sharded && (!rad_op_declared(b, "row_topk_merge") || !rad_op_declared(b, "all_gather"))) {
+            std::fprintf(stderr, "radiance: sharded Qwen35 MTP draft coupling requires "
+                                 "row_topk_merge and all_gather\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
 
     w.hout = decl_b(b, nm.f("mtp_h"), g.act_dtype, {rows, g.n_embd});
     w.e    = decl_b(b, nm.f("mtp_e"), g.act_dtype, {rows, g.n_embd});
@@ -226,10 +256,85 @@ inline int MtpHeadEXL3<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geo
                   {w.x}, {w.hout});
 
     /* the draft rounds' logits: the trunk's head lanes over the head's own rows, the buffer
-     * shared with the trunk's (a draft round is one row a sequence) */
-    op_lm = decl_exl3_proj(b, g.max_logit_rows, vocab_rows, g.n_embd, g.dtype, lm_head,
-                           w.hout, w.logits);
+     * shared with the trunk's (a draft round is one row a sequence). An unquantized head writes
+     * the f32 logits buffer via logits_gemm, matching the trunk's op_logits. */
+    if (lm_head.is_exl3) {
+        op_lm = decl_exl3_proj(b, g.max_logit_rows, vocab_rows, g.n_embd, g.dtype, lm_head,
+                               w.hout, w.logits);
+    } else {
+        op_lm = rw(b, RAD_OP(b, "logits_gemm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                        RAD_INT("n_vocab", vocab_rows),
+                                        RAD_INT("n_embd", g.n_embd),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(lm_head.w_bf16)),
+                   {w.hout}, {w.logits});
+    }
     if (!op_lm) return RAD_E_INVAL;
+
+    if (w.coupled) {
+        w.didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_seqs, kCoupleTopR});
+        w.dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_seqs, kCoupleTopR});
+        if (!w.didx || !w.dval) return RAD_E_INVAL;
+        if (sharded) {
+            w.dpairs = decl_b(b, nm.f("mtp_dpairs"), RAD_F32, {g.max_seqs, kCoupleTopR, 2});
+            w.dgath  = decl_b(b, nm.f("mtp_dgath"),  RAD_F32,
+                              {g.max_seqs, (int64_t)g.world * kCoupleTopR, 2});
+            if (!w.dpairs || !w.dgath) return RAD_E_INVAL;
+        }
+        couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                              {g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                              {g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                              RAD_BUF_PERSIST);
+        if (!couple_draws || !couple_state) return RAD_E_INVAL;
+
+        op_dtopk = sharded
+            ? rw(b, RAD_OP(b, "row_topk",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("N", vocab_rows),
+                                      RAD_INT("R", kCoupleTopR), RAD_INT("vocab_off", g.vocab_off),
+                                      RAD_STR("dtype", "f32")),
+                           RAD_NOWEIGHTS),
+                 {w.logits}, {w.didx, w.dval, w.dpairs})
+            : rw(b, RAD_OP(b, "row_topk",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("N", vocab_rows),
+                                      RAD_INT("R", kCoupleTopR), RAD_STR("dtype", "f32")),
+                           RAD_NOWEIGHTS),
+                 {w.logits}, {w.didx, w.dval});
+        if (!op_dtopk) return RAD_E_INVAL;
+
+        if (sharded) {
+            op_dgather = rw(b, RAD_OP(b, "all_gather",
+                                      RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                 RAD_INT("numel", g.max_seqs * kCoupleTopR * 2),
+                                                 RAD_STR("dtype", "f32"),
+                                                 RAD_INT("row", kCoupleTopR * 2)),
+                                      RAD_NOWEIGHTS),
+                            {w.dpairs}, {w.dgath});
+            op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                RAD_INT("R", kCoupleTopR),
+                                                RAD_INT("world_size", g.world),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                           {w.dgath}, {w.didx, w.dval});
+            if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+        }
+
+        for (int rd = 1; rd <= g.max_spec; ++rd) {
+            op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                        RAD_INT("n_vocab", g.n_vocab_all),
+                                                        RAD_INT("round", rd),
+                                                        RAD_INT("max_rounds", g.max_spec)),
+                                             RAD_NOWEIGHTS),
+                                   {w.didx, w.dval, couple_draws}, {w.didx, couple_state});
+            if (!op_couple[rd - 1]) return RAD_E_INVAL;
+        }
+
+        /* Keep hout live through the last coupled op so later rounds still read it. */
+        if (rad_op_reads(b, op_couple[g.max_spec - 1], &w.hout, 1) < 0) return RAD_E_INVAL;
+    }
     return RAD_OK;
 }
 
@@ -248,6 +353,10 @@ inline void MtpHeadEXL3<Dense>::step(RadCtx* c, const RadBatch* batch) const {
     if (r == 1) {
         rad_step_fail(c, "the MTP head was handed a draft-round-1 pass: that round is carried by "
                          "the history pass (RadBatch::draft_out_ids) and has no pass of its own");
+        return;
+    }
+    if (w.coupled && (r == 0 || r > g.max_spec)) {
+        rad_step_fail(c, "Qwen35 MTP coupled round outside the declared draft depth");
         return;
     }
 
@@ -280,6 +389,21 @@ inline void MtpHeadEXL3<Dense>::step(RadCtx* c, const RadBatch* batch) const {
 
     RAD_ISSUE(c, op_norm, brows(w.x, L), RAD_W(w_norm), brows(w.hout, L));
     issue_exl3_proj(c, op_lm, L, *lm, w.hout, w.logits);
+    if (w.coupled) {
+        if (op_dmerge) {
+            RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(w.didx, L), brows(w.dval, L),
+                        brows(w.dpairs, L));
+            RAD_ISSUE(c, op_dgather, brows(w.dpairs, L), brows(w.dgath, L));
+            RAD_ISSUE_N(c, op_dmerge, L, brows(w.dgath, L), brows(w.didx, L), brows(w.dval, L));
+        } else {
+            RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(w.didx, L), brows(w.dval, L),
+                        RAD_NONE);
+        }
+        const int rd = r < 0 ? 1 : r;
+        RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(w.didx, L), brows(w.dval, L),
+                    praw(batch->seq_ids, RAD_I32, batch->n_seq), brows(couple_draws, L),
+                    RAD_B(couple_state));
+    }
 }
 
 }  /* namespace qwen35_exl3 */
