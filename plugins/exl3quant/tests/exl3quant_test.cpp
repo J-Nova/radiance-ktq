@@ -31,6 +31,18 @@ void check(bool ok, const char* what) {
 
 std::string DIR;   /* the fixture directory */
 
+std::string make_temp_dir() {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string tmpl = (tmp && *tmp) ? std::string(tmp) : "/tmp";
+    if (!tmpl.empty() && tmpl.back() != '/') tmpl += '/';
+    tmpl += "exl3quant_test_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* p = ::mkdtemp(buf.data());
+    if (!p) { std::fprintf(stderr, "mkdtemp\n"); exit(2); }
+    return std::string(p);
+}
+
 
 void put(const std::string& rel, const void* p, size_t n) {
     FILE* f = std::fopen((DIR + "/" + rel).c_str(), "wb");
@@ -140,9 +152,8 @@ std::vector<char> TR_DOWN, TR_GATE, TR_UP, TR_AB;
 
 void build_fixture_i() {
     st_all.clear(); st_off = 0;
-    DIRI = std::tmpnam(nullptr);
+    DIRI = make_temp_dir();
     std::string save = DIR; DIR = DIRI;
-    if (std::system(("mkdir -p '" + DIRI + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
     put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"other\"}}, {\"stamp\": \"y\", \"args\": {\"codebook\": \"mad\"}}]");
     TR_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 40, 1);     /* K2.5 */
@@ -331,9 +342,8 @@ std::vector<char> TR4_DOWN, TR4_GATE, TR4_UP, TR4_O;
 /* a one-file level in `dir` with the given stamp.json; fills the trellises it is asked for */
 void build_level_i4(std::string* dir, const char* stamp, bool full) {
     st_all.clear(); st_off = 0;
-    *dir = std::tmpnam(nullptr);
+    *dir = make_temp_dir();
     std::string save = DIR; DIR = *dir;
-    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
     put_str("stamp.json", stamp);
     TR4_DOWN = proj_i("model.language_model.layers.0.mlp.down_proj", 256, 128, 32, 11);    /* K2 */
@@ -430,9 +440,8 @@ std::vector<char> TRM_MTP_FC, TRM_MTP_QG;           /* the head's fused fc, and 
  * refusal must be by name, not by absence) and one visual tower tensor (no mapped name, skipped). */
 void build_level_moe(std::string* dir, bool gemma4 = false) {
     st_all.clear(); st_off = 0;
-    *dir = std::tmpnam(nullptr);
+    *dir = make_temp_dir();
     std::string save = DIR; DIR = *dir;
-    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
     put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mad\"}}]");
     auto key = [gemma4](int l, int e, const char* proj) {   /* Gemma 4 26B-A4B: no mlp. */
@@ -685,9 +694,8 @@ void put_npy_i64(const std::string& path, const std::vector<int64_t>& v) {
 std::vector<char> TRH;
 void build_level_head(std::string* dir, const std::vector<int64_t>& perm, bool npy) {
     st_all.clear(); st_off = 0;
-    *dir = std::tmpnam(nullptr);
+    *dir = make_temp_dir();
     std::string save = DIR; DIR = *dir;
-    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }");
     put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" + *dir + "/R16.npy\"}}]");
     if (npy) put_npy_i64(*dir + "/R16.npy", perm);
@@ -820,9 +828,8 @@ void write_st_file(const std::string& dir) {
 
 std::string make_dir_raw(const char* cfg_json, const char* stamp_json) {
     st_all.clear(); st_off = 0;
-    std::string dir = std::tmpnam(nullptr);
+    std::string dir = make_temp_dir();
     std::string save = DIR; DIR = dir;
-    if (std::system(("mkdir -p '" + dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", cfg_json);
     if (stamp_json) put_str("stamp.json", stamp_json);
     DIR = save;
@@ -831,9 +838,8 @@ std::string make_dir_raw(const char* cfg_json, const char* stamp_json) {
 
 void build_fixture_ling() {
     st_all.clear(); st_off = 0;
-    DIRL = std::tmpnam(nullptr);
+    DIRL = make_temp_dir();
     std::string save = DIR; DIR = DIRL;
-    if (std::system(("mkdir -p '" + DIRL + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 2 }");
     put_str("stamp.json", "[{\"stamp\": \"ling\", \"args\": {\"codebook\": \"mad\"}}]");
     proj_i("model.word_embeddings", 128, 256, 64, 31);                        /* K4 */

@@ -7429,7 +7429,7 @@ static const RadKernelInfo kKernels[] = {
 { "logit_softcap_f32", "logit_softcap", "elem",
    "cap * tanh(x / cap), the final-logit softcap, a row spread over up to 64 blocks",
    "any extent; contiguous in and out",
-   "f32 in and out — the 1.3.0 sampling chain carries the logits as f32 from the gemm",
+   "f32 in and out - the 1.3.0 sampling chain carries the logits as f32 from the gemm",
    RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
    ROW(cF32Row), NOTUNE,
    nullptr, nullptr, r4d_rad_logit_softcap, nullptr, nullptr, nullptr,

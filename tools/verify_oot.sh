@@ -65,25 +65,19 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so; do
+  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  if [ -f "$FULL_B/radiance_home/kernels/exl3i.so" ] && [ ! -f "$HOME_OUT/kernels/exl3i.so" ]; then
-    echo "ERROR: exl3i.so was built but missing from $HOME_OUT/kernels/exl3i.so" >&2
-    exit 1
-  fi
-  if [ -f "$FULL_B/radiance_home/kernels/libr4d_hy4flash.so" ] && [ ! -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-    echo "ERROR: libr4d_hy4flash.so was built but missing from $HOME_OUT/kernels/libr4d_hy4flash.so" >&2
-    exit 1
-  fi
-fi
-if [ -f "$FULL_B/radiance_home/kernels/libr4d_ricursive.so" ] && [ ! -f "$HOME_OUT/kernels/libr4d_ricursive.so" ]; then
-  echo "ERROR: libr4d_ricursive.so was built but missing from $HOME_OUT/kernels/libr4d_ricursive.so" >&2
-  exit 1
+  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so; do
+    if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
+      echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
+      exit 1
+    fi
+  done
 fi
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
 cp -a "$PREFIX/share/radiance/quantizers/libquant.so" "$HOME_OUT/quantizers/" 2>/dev/null || true
