@@ -3,8 +3,9 @@
  * Implements plugin ABI 46 for (bailinghybrid, exl3):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers + 7 dense MLA layers
  *     (groups of 6 by default), layers 0..dense_layers-1 dense SwiGLU MLP (MlpEXL3), and
- *     routed layers dense_layers..n_layer-1 using MoeQEXL3 (EXL3-V3 routed experts on
- *     expert parallelism with GlmRouter group-limited sigmoid routing and BF16 shared expert).
+ *     routed layers dense_layers..n_layer-1 using MoeQEXL3 (EXL3-V3 routed experts with
+ *     GlmRouter group-limited sigmoid routing and BF16 or EXL3 shared expert, width-sharded
+ *     when ff_exp divides 128 * world and expert-parallel otherwise).
  *   - KDA supports 3-way attn_qkvfg (5*W, single suh), 2-way stacked attn_fg (2*W, suh+suh.1)
  *     plus attn_qkv, and unfused attn_qkv / attn_forget / attn_gate (all sharing the AQ site),
  *     feeding KdaStateExl3 zero-copy via bcol column views, and BF16 b_proj (32 rows).
@@ -81,6 +82,11 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     const int64_t base = blocks / world, extra = blocks % world;
     *lo = p * base + std::min<int64_t>(p, extra);
     *hi = *lo + base + (p < extra ? 1 : 0);
+}
+
+static bool experts_whole_env() {
+    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return e && *e && std::strcmp(e, "1") == 0;
 }
 
 static int read_shape(const RadModelMeta* meta, Shape& s) {
@@ -1179,8 +1185,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "for 1, 2 or 4 ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
-    if (s.heads % world || s.experts % world || (s.experts / world) < 2 ||
-        (s.experts / world) % 2 || s.ff_exp % RAD_SCALE_GROUP || s.ff_shared % RAD_SCALE_GROUP ||
+    const bool whole_env = experts_whole_env();
+    const bool shard_w = world > 1 && s.ff_exp % (world * RAD_SCALE_GROUP) == 0 && !whole_env;
+    const bool exp_ok = shard_w
+        ? (s.experts >= 2 && s.experts % 2 == 0)
+        : (s.experts % world == 0 && (s.experts / world) >= 2 && (s.experts / world) % 2 == 0);
+    if (s.heads % world || !exp_ok || s.ff_exp % RAD_SCALE_GROUP ||
+        s.ff_shared % RAD_SCALE_GROUP ||
         (s.ff_dense > 0 && s.ff_dense % (world * RAD_SCALE_GROUP))) {
         fprintf(stderr, "radiance: bailing_exl3: %lld heads, %lld experts (ff=%lld, shared=%lld), "
                         "and %lld dense ff do not split cleanly over %d ranks in 128-column blocks\n",
@@ -1208,13 +1219,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g.n_ff_all = s.ff_dense;
     g.n_ff = s.ff_dense / world;
 
-    /* ---- Routed MoE geometry: Expert Parallelism (whole experts per rank) + shared slice. */
+    /* ---- Routed MoE geometry: width-sharded when ff_exp divides 128 * world, else EP + shared slice. */
     MoeQEXL3::Config mc;
-    mc.n_expert = s.experts / world;
+    mc.n_expert = shard_w ? s.experts : (s.experts / world);
     mc.n_expert_all = s.experts;
-    mc.expert_base = (int64_t)g.rank * mc.n_expert;
+    mc.expert_base = shard_w ? 0 : ((int64_t)g.rank * mc.n_expert);
     mc.top_k = s.top_k;
-    mc.n_ff_exp = s.ff_exp;
+    mc.n_ff_exp = shard_w ? (s.ff_exp / world) : s.ff_exp;
     mc.sigmoid_router = 1;
     mc.route_scale = s.route_scale;
     mc.norm_topk = meta_text_getb(meta, "norm_topk_prob", true);
@@ -1800,13 +1811,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.moe_norm.op_arn) ++n_arn_trunk;
         if (lay.mla && lay.attn.prefill_decomp) mla_slots = lay.attn.slots;
     }
+    char exp_note[64];
+    if (shard_w)
+        std::snprintf(exp_note, sizeof exp_note, "width-sharded ff=%lld/rank",
+                      (long long)mc.n_ff_exp);
+    else
+        std::snprintf(exp_note, sizeof exp_note, "EP %lld/rank", (long long)mc.n_expert);
     rad_note(b, "Ling-3.0 / LingSante (bailing_exl3): TP%d, %lld layers (%lld KDA + %lld MLA), "
                 "kda_fusion %lld/%lld/%lld (qkvfg/fg/unfused), "
-                "%lld experts top-%lld (EP %lld/rank), ar_rmsnorm %d+%d, scatter_inv %s, "
+                "%lld experts top-%lld (%s), ar_rmsnorm %d+%d, scatter_inv %s, "
                 "mla_decomp %s (slots=%lld), MTP %s, vision %s",
              world, (long long)s.n_layer, (long long)n_kda, (long long)n_mla,
              (long long)n_kda_qkvfg, (long long)n_kda_fg, (long long)n_kda_unfused,
-             (long long)s.experts, (long long)s.top_k, (long long)mc.n_expert,
+             (long long)s.experts, (long long)s.top_k, exp_note,
              n_arn_trunk, n_arn_mtp, m.b_inv ? "on" : "off",
              mla_slots > 0 ? "on" : "off", (long long)mla_slots,
              m.have_mtp ? "enabled" : "not declared",

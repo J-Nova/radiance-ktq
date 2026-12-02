@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -307,7 +308,26 @@ std::unique_ptr<EncKit> make_enc_pass(int32_t mod, int64_t n, int64_t patch_dim)
     return k;
 }
 
+struct EnvGuard {
+    const char* name;
+    bool had = false;
+    std::string saved;
+    explicit EnvGuard(const char* n) : name(n) {
+        if (const char* v = std::getenv(name)) {
+            had = true;
+            saved = v;
+        }
+    }
+    ~EnvGuard() {
+        if (had) setenv(name, saved.c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
 void test_flash_probe_and_tp() {
+    EnvGuard whole_guard("RADIANCE_EXPERTS_WHOLE");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
     MetaBuild mb;
     RadModelMeta* m = mb.finish(42, true, false);
     RadArchProbe p{};
@@ -318,9 +338,13 @@ void test_flash_probe_and_tp() {
 
     reg_ling_exl3i(42, true, true);
     for (int world : { 1, 2, 4 }) {
+        const bool want_shard = (world == 2);
+        const long long want_ne = want_shard ? 512LL : (512LL / world);
+        const long long want_ff = want_shard ? (768LL / world) : 768LL;
         const std::vector<int> ranks = world > 1 ? std::vector<int>{ 0, world - 1 }
                                                  : std::vector<int>{ 0 };
         for (int rank : ranks) {
+            const long long want_base = want_shard ? 0LL : ((long long)rank * want_ne);
             RadBuilder b{};
             undeclare_decomp(b);
             RadBuildCtx ctx = make_ctx(rank, world, 128, 3);
@@ -330,6 +354,7 @@ void test_flash_probe_and_tp() {
             assert(b.drafter.kind == RAD_DRAFT_SERIAL);
 
             int exl3_dense_cnt = 0, moe_gu_cnt = 0, moe_dn_cnt = 0, clamp_cnt = 0;
+            int moe_sc_cnt = 0;
             for (const auto& op : b.ops) {
                 if (op.op == "exl3i_dense") {
                     ++exl3_dense_cnt;
@@ -342,34 +367,106 @@ void test_flash_probe_and_tp() {
                     assert(K > 0 && K % 128 == 0);
                 } else if (op.op == "moe_exl3_gate_up") {
                     ++moe_gu_cnt;
-                    long long ne = 0;
+                    long long ne = 0, N = 0, K = 0;
                     for (const auto& pr : op.p) {
                         if (pr.key == "n_expert") ne = pr.ival;
+                        if (pr.key == "N") N = pr.ival;
+                        if (pr.key == "K") K = pr.ival;
                         if (pr.key == "limit" && pr.dval == 4.0) ++clamp_cnt;
                     }
-                    assert(ne == 512 / world);
+                    assert(ne == want_ne);
+                    assert(N == 2 * want_ff && K == 2560);
                 } else if (op.op == "moe_exl3_down") {
                     ++moe_dn_cnt;
+                    long long ne = 0, N = 0, K = 0;
+                    for (const auto& pr : op.p) {
+                        if (pr.key == "n_expert") ne = pr.ival;
+                        if (pr.key == "N") N = pr.ival;
+                        if (pr.key == "K") K = pr.ival;
+                    }
+                    assert(ne == want_ne);
+                    assert(N == 2560 && K == want_ff);
+                } else if (op.op == "moe_scatter_inv") {
+                    ++moe_sc_cnt;
+                    long long ne = 0, eb = -1;
+                    for (const auto& pr : op.p) {
+                        if (pr.key == "n_expert") ne = pr.ival;
+                        if (pr.key == "expert_base") eb = pr.ival;
+                    }
+                    assert(ne == want_ne && eb == want_base);
                 }
             }
             /* 35 KDA * 4 (qkv, f, g, output) + 7 MLA * 2 (q, output) + 2 dense MLP * 2 +
              * 1 MTP * 3 (eh_proj, q, output) + 2 heads (trunk, MTP) = 163 */
             assert(exl3_dense_cnt == 163);
             /* 40 trunk MoE layers + 1 MTP MoE layer = 41 */
-            assert(moe_gu_cnt == 41 && moe_dn_cnt == 41);
+            assert(moe_gu_cnt == 41 && moe_dn_cnt == 41 && moe_sc_cnt == 41);
             /* Layers 35..41 carry SwiGLU limit 4.0 */
             assert(clamp_cnt == 7);
 
-            /* Fused KDA qkv must be declared with 3 equal row parts for TP sharding. */
+            const char* want_note = want_shard
+                ? "width-sharded ff=384/rank"
+                : (world == 1 ? "EP 512/rank" : "EP 128/rank");
+            assert(!b.notes.empty() && b.notes.back().find(want_note) != std::string::npos);
+
+            /* Fused KDA qkv must be declared with 3 equal row parts for TP sharding, and
+             * routed MoE experts must match width-sharded vs EP declarations. */
+            char gu_rec_nm[96], gu_suh_nm[96], gu_svh_nm[96];
+            char dn_rec_nm[96], dn_suh_nm[96], dn_svh_nm[96];
+            std::snprintf(gu_rec_nm, sizeof gu_rec_nm, "blk.2.ffn_gate_up_exps.%lld.weight.record",
+                          want_base);
+            std::snprintf(gu_suh_nm, sizeof gu_suh_nm, "blk.2.ffn_gate_up_exps.%lld.weight.suh",
+                          want_base);
+            std::snprintf(gu_svh_nm, sizeof gu_svh_nm, "blk.2.ffn_gate_up_exps.%lld.weight.svh",
+                          want_base);
+            std::snprintf(dn_rec_nm, sizeof dn_rec_nm, "blk.2.ffn_down_exps.%lld.weight.record",
+                          want_base);
+            std::snprintf(dn_suh_nm, sizeof dn_suh_nm, "blk.2.ffn_down_exps.%lld.weight.suh",
+                          want_base);
+            std::snprintf(dn_svh_nm, sizeof dn_svh_nm, "blk.2.ffn_down_exps.%lld.weight.svh",
+                          want_base);
             bool found_qkv = false;
+            bool found_gu_rec = false, found_gu_suh = false, found_gu_svh = false;
+            bool found_dn_rec = false, found_dn_suh = false, found_dn_svh = false;
             for (const auto& w : b.weights) {
                 if (w.name == "blk.0.attn_qkv.weight.record") {
                     found_qkv = true;
                     assert(w.d.shard == RAD_SHARD_ROW);
                     assert(w.d.n_row_parts == 3);
+                } else if (w.name == gu_rec_nm) {
+                    found_gu_rec = true;
+                    assert(w.d.shard == (want_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE));
+                    assert(w.d.n_row_parts == (want_shard ? 2 : 0));
+                    if (want_shard) {
+                        assert(w.d.row_parts[0] == want_ff / 16 &&
+                               w.d.row_parts[1] == want_ff / 16);
+                    }
+                } else if (w.name == gu_suh_nm) {
+                    found_gu_suh = true;
+                    assert(w.d.shard == RAD_SHARD_NONE);
+                } else if (w.name == gu_svh_nm) {
+                    found_gu_svh = true;
+                    assert(w.d.shard == (want_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE));
+                    assert(w.d.n_row_parts == (want_shard ? 2 : 0));
+                    if (want_shard) {
+                        assert(w.d.row_parts[0] == want_ff && w.d.row_parts[1] == want_ff);
+                    }
+                } else if (w.name == dn_rec_nm) {
+                    found_dn_rec = true;
+                    assert(w.d.shard == (want_shard ? RAD_SHARD_COL : RAD_SHARD_NONE));
+                    assert(w.d.n_row_parts == 0);
+                    assert(w.d.shape[1] == exl3i_row_words(want_ff, 64));
+                } else if (w.name == dn_suh_nm) {
+                    found_dn_suh = true;
+                    assert(w.d.shard == (want_shard ? RAD_SHARD_COL : RAD_SHARD_NONE));
+                    assert(w.d.shape[1] == want_ff);
+                } else if (w.name == dn_svh_nm) {
+                    found_dn_svh = true;
+                    assert(w.d.shard == RAD_SHARD_NONE);
                 }
             }
-            assert(found_qkv);
+            assert(found_qkv && found_gu_rec && found_gu_suh && found_gu_svh &&
+                   found_dn_rec && found_dn_suh && found_dn_svh);
 
             auto dc = rad_fake::kit(b, { 1 }, {});
             auto mx = rad_fake::kit(b, { 1, 1 }, { 16 }, 32);
@@ -380,6 +477,72 @@ void test_flash_probe_and_tp() {
                                           rank, world);
             CHECK_PASSES(b, v);
         }
+    }
+
+    /* RADIANCE_EXPERTS_WHOLE=1 forces EP fallback at TP2 even though ff=768 divides 2 * 128. */
+    setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+    for (int rank : { 0, 1 }) {
+        const long long want_base = (long long)rank * 256LL;
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(rank, 2, 128, 3);
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        int moe_gu_cnt = 0, moe_dn_cnt = 0, moe_sc_cnt = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "moe_exl3_gate_up") {
+                ++moe_gu_cnt;
+                long long ne = 0, N = 0;
+                for (const auto& pr : op.p) {
+                    if (pr.key == "n_expert") ne = pr.ival;
+                    if (pr.key == "N") N = pr.ival;
+                }
+                assert(ne == 256 && N == 2 * 768);
+            } else if (op.op == "moe_exl3_down") {
+                ++moe_dn_cnt;
+                long long ne = 0, K = 0;
+                for (const auto& pr : op.p) {
+                    if (pr.key == "n_expert") ne = pr.ival;
+                    if (pr.key == "K") K = pr.ival;
+                }
+                assert(ne == 256 && K == 768);
+            } else if (op.op == "moe_scatter_inv") {
+                ++moe_sc_cnt;
+                long long ne = 0, eb = -1;
+                for (const auto& pr : op.p) {
+                    if (pr.key == "n_expert") ne = pr.ival;
+                    if (pr.key == "expert_base") eb = pr.ival;
+                }
+                assert(ne == 256 && eb == want_base);
+            }
+        }
+        assert(moe_gu_cnt == 41 && moe_dn_cnt == 41 && moe_sc_cnt == 41);
+        assert(!b.notes.empty() && b.notes.back().find("EP 256/rank") != std::string::npos);
+
+        char gu_rec_nm[96], dn_rec_nm[96];
+        std::snprintf(gu_rec_nm, sizeof gu_rec_nm, "blk.2.ffn_gate_up_exps.%lld.weight.record",
+                      want_base);
+        std::snprintf(dn_rec_nm, sizeof dn_rec_nm, "blk.2.ffn_down_exps.%lld.weight.record",
+                      want_base);
+        bool found_gu = false, found_dn = false;
+        for (const auto& w : b.weights) {
+            if (w.name == gu_rec_nm) {
+                found_gu = true;
+                assert(w.d.shard == RAD_SHARD_NONE && w.d.n_row_parts == 0);
+            } else if (w.name == dn_rec_nm) {
+                found_dn = true;
+                assert(w.d.shard == RAD_SHARD_NONE && w.d.shape[1] == exl3i_row_words(768, 64));
+            }
+        }
+        assert(found_gu && found_dn);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto mx = rad_fake::kit(b, { 1, 1 }, { 16 }, 32);
+        auto his = rad_fake::history_pass(b, *mx);
+        auto r2 = rad_fake::round_pass(b, 3, 2);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                      { dc.get(), mx.get(), his.get(), r2.get() }, rank, 2);
+        CHECK_PASSES(b, v);
     }
 }
 
