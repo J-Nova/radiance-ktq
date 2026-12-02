@@ -126,7 +126,8 @@ struct MetaBuild {
         vals.push_back(v);
     }
 
-    RadModelMeta* finish(bool lili = true, bool radio = false, bool aq_all = true) {
+    RadModelMeta* finish(bool lili = true, bool radio = false, bool aq_all = true,
+                         const std::vector<std::pair<int64_t, int64_t>>* ef_list = nullptr) {
         m = RadModelMeta{};
         m.arch_id = "nemotronh";
         m.name = "Nemotron-3.5-Bolt-74B-A9B-EXL3";
@@ -190,7 +191,8 @@ struct MetaBuild {
         int moe_idx = 0;
         for (int l = 0; l < 88; ++l) {
             if (kinds[(size_t)l] != "moe") continue;
-            const auto& ef = kPuzzle12[moe_idx % 12];
+            const auto& ef = ef_list ? (*ef_list)[(size_t)moe_idx % ef_list->size()]
+                                     : kPuzzle12[moe_idx % 12];
             ++moe_idx;
             const std::string p = "block_configs." + std::to_string(l) + ".";
             kv(p + "n_routed_experts", std::to_string(ef.first));
@@ -259,7 +261,8 @@ struct MetaBuild {
     }
 };
 
-void reg_bolt_exl3i(const MetaBuild& mb, HeadMode head_mode, SharedMode sh_mode) {
+void reg_bolt_exl3i(const MetaBuild& mb, HeadMode head_mode, SharedMode sh_mode,
+                    const std::vector<std::pair<int64_t, int64_t>>* ef_list = nullptr) {
     V3_MAP.clear();
     LAYER_EF.assign(88, { 0, 0 });
     const int64_t E = 2688, Wa = 8192, GNa = 1024, L = 1024, Sh = 5376, V = 131072;
@@ -281,7 +284,8 @@ void reg_bolt_exl3i(const MetaBuild& mb, HeadMode head_mode, SharedMode sh_mode)
             add("blk.%d.attn_v.weight", l, 256, E);
             add("blk.%d.attn_output.weight", l, E, 4096);
         } else {
-            LAYER_EF[(size_t)l] = kPuzzle12[moe_idx % 12];
+            LAYER_EF[(size_t)l] = ef_list ? (*ef_list)[(size_t)moe_idx % ef_list->size()]
+                                          : kPuzzle12[moe_idx % 12];
             ++moe_idx;
             add("blk.%d.ffn_latent_in.weight", l, L, E);
             add("blk.%d.ffn_latent_out.weight", l, E, L);
@@ -1035,6 +1039,246 @@ void test_prefetch_beside_and_draft_coupling() {
     }
 }
 
+struct EnvGuard {
+    const char* name;
+    bool had = false;
+    std::string prev;
+    explicit EnvGuard(const char* n) : name(n) {
+        if (const char* v = std::getenv(name)) {
+            had = true;
+            prev = v;
+        }
+    }
+    ~EnvGuard() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+};
+
+const RecWeight* find_weight(const RadBuilder& b, const std::string& name) {
+    for (const auto& w : b.weights) {
+        if (w.name == name) return &w;
+    }
+    return nullptr;
+}
+
+void test_per_layer_width_shard_and_ep_fallback() {
+    std::printf("[TEST] Per-layer width-shard vs EP fallback and RADIANCE_EXPERTS_WHOLE=1...\n");
+    EnvGuard whole_guard("RADIANCE_EXPERTS_WHOLE");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(false, false, true);
+
+    int l_1536 = -1, l_2304 = -1;
+    for (int l = 0; l < 88; ++l) {
+        if (mb.kinds[(size_t)l] != "moe") continue;
+        if (l_1536 < 0 && LAYER_EF[(size_t)l].second == 1536) l_1536 = l;
+        if (l_2304 < 0 && LAYER_EF[(size_t)l].second == 2304) l_2304 = l;
+    }
+    assert(l_1536 >= 0 && l_2304 >= 0);
+
+    /* TP2: both ff=1536 and ff=2304 are width-sharded (768 and 1152 per rank). */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(1, 2, 512, 0);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_exl3::g_models[ctx.slot_base + ctx.rank];
+        const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
+        const auto& c2 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c1.n_expert == 240 && c1.n_expert_all == 240 && c1.expert_base == 0 &&
+               c1.probed_expert == 0 && c1.n_ff_exp == 768);
+        assert(c2.n_expert == 304 && c2.n_expert_all == 304 && c2.expert_base == 0 &&
+               c2.probed_expert == 0 && c2.n_ff_exp == 1152);
+
+        const std::string p2 = "blk." + std::to_string(l_2304) + ".";
+        const RecWeight* up_rec = find_weight(b, p2 + "ffn_up_exps.0.weight.record");
+        const RecWeight* up_suh = find_weight(b, p2 + "ffn_up_exps.0.weight.suh");
+        const RecWeight* up_svh = find_weight(b, p2 + "ffn_up_exps.0.weight.svh");
+        const RecWeight* dn_rec = find_weight(b, p2 + "ffn_down_exps.0.weight.record");
+        const RecWeight* dn_suh = find_weight(b, p2 + "ffn_down_exps.0.weight.suh");
+        const RecWeight* dn_svh = find_weight(b, p2 + "ffn_down_exps.0.weight.svh");
+        assert(up_rec && up_suh && up_svh && dn_rec && dn_suh && dn_svh);
+        assert(up_rec->d.shard == RAD_SHARD_ROW && up_rec->d.shape[0] == 1152 / 16 &&
+               up_rec->d.shape[1] == exl3i_row_words(1024, 48) && up_rec->d.n_row_parts == 0);
+        assert(up_suh->d.shard == RAD_SHARD_NONE && up_suh->d.shape[0] == 1 &&
+               up_suh->d.shape[1] == 1024);
+        assert(up_svh->d.shard == RAD_SHARD_ROW && up_svh->d.shape[0] == 1152 &&
+               up_svh->d.shape[1] == 1);
+        assert(dn_rec->d.shard == RAD_SHARD_COL && dn_rec->d.shape[0] == 1024 / 16 &&
+               dn_rec->d.shape[1] == exl3i_row_words(1152, 64));
+        assert(dn_suh->d.shard == RAD_SHARD_COL && dn_suh->d.shape[0] == 1 &&
+               dn_suh->d.shape[1] == 1152);
+        assert(dn_svh->d.shard == RAD_SHARD_NONE && dn_svh->d.shape[0] == 1024 &&
+               dn_svh->d.shape[1] == 1);
+
+        const auto& w2 = mod.layers[(size_t)l_2304].moe.moe.w;
+        assert(b.bufs[(size_t)w2.eoff - 1].d.shape[0] == 305);
+        assert(b.bufs[(size_t)w2.ecnt - 1].d.shape[0] == 304);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { dc.get(), pf.get() }, 1, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    /* TP4: ff=1536 stays width-sharded (384 per rank), while ff=2304 falls back to EP. */
+    for (int rank : { 0, 3 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, 4, 512, 0);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_exl3::g_models[ctx.slot_base + ctx.rank];
+        const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
+        const auto& c2 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c1.n_expert == 240 && c1.n_expert_all == 240 && c1.expert_base == 0 &&
+               c1.probed_expert == 0 && c1.n_ff_exp == 384);
+        assert(c2.n_expert == 76 && c2.n_expert_all == 304 && c2.expert_base == rank * 76 &&
+               c2.probed_expert == rank * 76 && c2.n_ff_exp == 2304);
+
+        const std::string p1 = "blk." + std::to_string(l_1536) + ".";
+        const RecWeight* up1 = find_weight(b, p1 + "ffn_up_exps.0.weight.record");
+        const RecWeight* dn1 = find_weight(b, p1 + "ffn_down_exps.0.weight.suh");
+        assert(up1 && dn1);
+        assert(up1->d.shard == RAD_SHARD_ROW && up1->d.shape[0] == 384 / 16);
+        assert(dn1->d.shard == RAD_SHARD_COL && dn1->d.shape[1] == 384);
+
+        const std::string p2 = "blk." + std::to_string(l_2304) + ".";
+        const std::string e0 = std::to_string(rank * 76);
+        const RecWeight* up2_rec = find_weight(b, p2 + "ffn_up_exps." + e0 + ".weight.record");
+        const RecWeight* up2_svh = find_weight(b, p2 + "ffn_up_exps." + e0 + ".weight.svh");
+        const RecWeight* dn2_rec = find_weight(b, p2 + "ffn_down_exps." + e0 + ".weight.record");
+        const RecWeight* dn2_suh = find_weight(b, p2 + "ffn_down_exps." + e0 + ".weight.suh");
+        assert(up2_rec && up2_svh && dn2_rec && dn2_suh);
+        assert(up2_rec->d.shard == RAD_SHARD_NONE && up2_rec->d.shape[0] == 2304 / 16);
+        assert(up2_svh->d.shard == RAD_SHARD_NONE && up2_svh->d.shape[0] == 2304);
+        assert(dn2_rec->d.shard == RAD_SHARD_NONE &&
+               dn2_rec->d.shape[1] == exl3i_row_words(2304, 64));
+        assert(dn2_suh->d.shard == RAD_SHARD_NONE && dn2_suh->d.shape[1] == 2304);
+
+        const auto& w1 = mod.layers[(size_t)l_1536].moe.moe.w;
+        const auto& w2 = mod.layers[(size_t)l_2304].moe.moe.w;
+        assert(b.bufs[(size_t)w1.eoff - 1].d.shape[0] == 241);
+        assert(b.bufs[(size_t)w1.ecnt - 1].d.shape[0] == 240);
+        assert(b.bufs[(size_t)w2.eoff - 1].d.shape[0] == 77);
+        assert(b.bufs[(size_t)w2.ecnt - 1].d.shape[0] == 76);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { dc.get(), pf.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+
+    /* RADIANCE_EXPERTS_WHOLE=1 forces EP fallback even when ff divides 128 * world. */
+    setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(1, 2, 512, 0);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        const auto& mod = *nemotronh_exl3::g_models[ctx.slot_base + ctx.rank];
+        const auto& c1 = mod.layers[(size_t)l_1536].moe.moe.c;
+        const auto& c2 = mod.layers[(size_t)l_2304].moe.moe.c;
+        assert(c1.n_expert == 120 && c1.n_expert_all == 240 && c1.expert_base == 120 &&
+               c1.probed_expert == 120 && c1.n_ff_exp == 1536);
+        assert(c2.n_expert == 152 && c2.n_expert_all == 304 && c2.expert_base == 152 &&
+               c2.probed_expert == 152 && c2.n_ff_exp == 2304);
+
+        const RecWeight* up1 = find_weight(b, "blk." + std::to_string(l_1536) +
+                                              ".ffn_up_exps.120.weight.record");
+        const RecWeight* up2 = find_weight(b, "blk." + std::to_string(l_2304) +
+                                              ".ffn_up_exps.152.weight.record");
+        assert(up1 && up1->d.shard == RAD_SHARD_NONE && up1->d.shape[0] == 1536 / 16);
+        assert(up2 && up2->d.shard == RAD_SHARD_NONE && up2->d.shape[0] == 2304 / 16);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { dc.get(), pf.get() }, 1, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    /* Non-divisible expert count (ne_all=10) at TP4 works width-sharded, refused under WHOLE=1. */
+    {
+        const std::vector<std::pair<int64_t, int64_t>> ef10 = { { 10, 2048 } };
+        MetaBuild mb10_seed;
+        mb10_seed.finish(false, false, false, &ef10);
+        reg_bolt_exl3i(mb10_seed, kHeadExl3R16, kSharedExl3, &ef10);
+        MetaBuild mb10;
+        RadModelMeta* m10 = mb10.finish(false, false, true, &ef10);
+
+        unsetenv("RADIANCE_EXPERTS_WHOLE");
+        RadBuilder bw{};
+        RadBuildCtx ctxw = make_ctx(0, 4, 512, 0);
+        assert(nemotronh_exl3::declare(&bw, m10, &ctxw) == RAD_OK);
+
+        setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+        RadBuilder be{};
+        RadBuildCtx ctxe = make_ctx(0, 4, 512, 0);
+        assert(nemotronh_exl3::declare(&be, m10, &ctxe) == RAD_E_UNSUPPORTED);
+    }
+}
+
+void test_classes_key_no_collision() {
+    std::printf("[TEST] m.classes key avoids collision between width-sharded and EP layers...\n");
+    EnvGuard whole_guard("RADIANCE_EXPERTS_WHOLE");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
+    struct Case {
+        int world;
+        std::vector<std::pair<int64_t, int64_t>> ef;
+        int64_t expected_ff;
+    };
+    const Case cases[] = {
+        { 2, { { 240, 2304 }, { 240, 1152 } }, 1152 },
+        { 4, { { 240, 2560 }, { 240, 640 } }, 640 }
+    };
+
+    for (const Case& cs : cases) {
+        MetaBuild mb_seed;
+        mb_seed.finish(false, false, false, &cs.ef);
+        reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3, &cs.ef);
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, true, &cs.ef);
+
+        int la = -1, lb = -1;
+        for (int l = 0; l < 88; ++l) {
+            if (mb.kinds[(size_t)l] != "moe") continue;
+            if (la < 0) la = l;
+            else if (lb < 0) { lb = l; break; }
+        }
+        assert(la >= 0 && lb >= 0);
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(1, cs.world, 512, 0);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        const auto& mod = *nemotronh_exl3::g_models[ctx.slot_base + ctx.rank];
+        assert(mod.classes.size() == 2);
+
+        const auto& ca = mod.layers[(size_t)la].moe.moe.c;
+        const auto& cb = mod.layers[(size_t)lb].moe.moe.c;
+        assert(ca.n_expert_all == 240 && cb.n_expert_all == 240);
+        assert(ca.n_ff_exp == cs.expected_ff && cb.n_ff_exp == cs.expected_ff);
+        assert(ca.top_k == 9 && cb.top_k == 9);
+        assert(ca.n_expert == 240 && cb.n_expert == 240 / cs.world);
+
+        const auto& wa = mod.layers[(size_t)la].moe.moe.w;
+        const auto& wb = mod.layers[(size_t)lb].moe.moe.w;
+        assert(wa.eoff != wb.eoff && wa.ecnt != wb.ecnt);
+        assert(b.bufs[(size_t)wa.eoff - 1].d.shape[0] == 241);
+        assert(b.bufs[(size_t)wa.ecnt - 1].d.shape[0] == 240);
+        assert(b.bufs[(size_t)wb.eoff - 1].d.shape[0] == (240 / cs.world) + 1);
+        assert(b.bufs[(size_t)wb.ecnt - 1].d.shape[0] == 240 / cs.world);
+        assert(b.bufs[(size_t)wa.eoff - 1].name != b.bufs[(size_t)wb.eoff - 1].name);
+
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { dc.get(), pf.get() }, 1, cs.world);
+        CHECK_PASSES(b, v);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1047,6 +1291,8 @@ int main() {
     test_multi_instance_and_shape_probe();
     test_control_vector();
     test_prefetch_beside_and_draft_coupling();
+    test_per_layer_width_shard_and_ep_fallback();
+    test_classes_key_no_collision();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_exl3_test: all checks passed\n");
     return 0;

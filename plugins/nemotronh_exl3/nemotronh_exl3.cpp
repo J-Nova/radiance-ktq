@@ -114,6 +114,11 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     *hi = *lo + base + (p < extra ? 1 : 0);
 }
 
+static bool experts_whole_env() {
+    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return e && std::strcmp(e, "1") == 0;
+}
+
 static rad_op decl_ar(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
     return exact ? decl_all_reduce_exact(b, g, x, g.n_embd, g.max_tok, g.dtype)
@@ -666,7 +671,7 @@ struct Model {
     MambaEXL3::Wire mw{};
     AttnNoPeEXL3::Wire aw{};
     LatentMoeEXL3::Wire ew{};
-    std::map<std::tuple<int64_t, int64_t, int64_t>, MoeQEXL3::Wire> classes;
+    std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, MoeQEXL3::Wire> classes;
 
     rad_weight w_tok = 0, w_out_norm = 0;
     Exl3DenseWeight wt_head{};
@@ -1050,34 +1055,52 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Probe routed MoE encodings across all kMoe layers; refuse non-EXL3 experts. */
     std::vector<MoeQEXL3::Src> msrc((size_t)s.n_layer);
     const int64_t moe_rows = std::min<int64_t>(g.max_tok, 2048);
+    const bool whole_env = experts_whole_env();
     for (int l = 0; l < (int)s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const char* mx = nm.ckpt("language_model.backbone.layers.%d.mixer", l);
         MoeQEXL3::Src& ms = msrc[(size_t)l];
         MoeQEXL3::Config& c = ms.cfg;
         const int64_t ne_all = s.experts[(size_t)l], ff = s.ff[(size_t)l];
-        if (ne_all % world != 0) {
-            fprintf(stderr, "radiance: nemotronh_exl3: layer %d has %lld experts, not divisible "
-                            "by world %d\n", l, (long long)ne_all, world);
-            return RAD_E_UNSUPPORTED;
+        const bool shard_w = world > 1 && ff % (world * 128) == 0 && !whole_env;
+        if (shard_w) {
+            const int64_t ne_local = ne_all;
+            if (ne_local < 2 || ne_local % 2 != 0) {
+                fprintf(stderr, "radiance: nemotronh_exl3: layer %d holds %lld local experts; "
+                                "requires an even count >= 2 for parity tables\n",
+                        l, (long long)ne_local);
+                return RAD_E_UNSUPPORTED;
+            }
+            c.n_expert = ne_local;
+            c.n_expert_all = ne_all;
+            c.expert_base = 0;
+            c.probed_expert = 0;
+            c.n_ff_exp = ff / world;
+        } else {
+            if (ne_all % world != 0) {
+                fprintf(stderr, "radiance: nemotronh_exl3: layer %d has %lld experts, not "
+                                "divisible by world %d\n", l, (long long)ne_all, world);
+                return RAD_E_UNSUPPORTED;
+            }
+            const int64_t ne_local = ne_all / world;
+            if (ne_local < 2 || ne_local % 2 != 0) {
+                fprintf(stderr, "radiance: nemotronh_exl3: layer %d holds %lld local experts; "
+                                "requires an even count >= 2 for parity tables\n",
+                        l, (long long)ne_local);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (ff % 128 != 0) {
+                fprintf(stderr, "radiance: nemotronh_exl3: layer %d moe_intermediate_size %lld "
+                                "is not a multiple of 128\n", l, (long long)ff);
+                return RAD_E_SHAPE;
+            }
+            c.n_expert = ne_local;
+            c.n_expert_all = ne_all;
+            c.expert_base = (int64_t)g.rank * ne_local;
+            c.probed_expert = c.expert_base;
+            c.n_ff_exp = ff;
         }
-        const int64_t ne_local = ne_all / world;
-        if (ne_local < 2 || ne_local % 2 != 0) {
-            fprintf(stderr, "radiance: nemotronh_exl3: layer %d holds %lld local experts; requires "
-                            "an even count >= 2 for parity tables\n", l, (long long)ne_local);
-            return RAD_E_UNSUPPORTED;
-        }
-        if (ff % 128 != 0) {
-            fprintf(stderr, "radiance: nemotronh_exl3: layer %d moe_intermediate_size %lld is not "
-                            "a multiple of 128\n", l, (long long)ff);
-            return RAD_E_SHAPE;
-        }
-        c.n_expert = ne_local;
-        c.n_expert_all = ne_all;
-        c.expert_base = (int64_t)g.rank * ne_local;
-        c.probed_expert = c.expert_base;
         c.top_k = s.top_k[(size_t)l];
-        c.n_ff_exp = ff;
         c.sigmoid_router = 1;
         c.route_scale = s.route_scale;
         c.norm_topk = nh_geti(meta, "norm_topk_prob", 1) != 0;
@@ -1162,12 +1185,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const MoeQEXL3::Config& c = msrc[(size_t)l].cfg;
-        const auto key = std::make_tuple(c.n_expert_all, c.n_ff_exp, c.top_k);
+        const auto key = std::make_tuple(c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k);
         if (m.classes.count(key)) continue;
         const int64_t F = c.n_ff_exp, k = c.top_k, rows = c.rows;
         char tag[64];
-        std::snprintf(tag, sizeof tag, "e%lldf%lldk%lld", (long long)c.n_expert_all, (long long)F,
-                      (long long)k);
+        std::snprintf(tag, sizeof tag, "e%lldn%lldf%lldk%lld", (long long)c.n_expert_all,
+                      (long long)c.n_expert, (long long)F, (long long)k);
         MoeQEXL3::Wire w{};
         w.logits = decl_b(b, nm.f("%s.router_logits", tag), RAD_F32, { T, c.n_expert_all });
         w.ids    = decl_b(b, nm.f("%s.expert_ids", tag), RAD_I32, { T, k });
@@ -1279,7 +1302,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             LatentMoeEXL3::Wire ew = m.ew;
             const MoeQEXL3::Config& c = msrc[(size_t)l].cfg;
-            ew.moe = m.classes[std::make_tuple(c.n_expert_all, c.n_ff_exp, c.top_k)];
+            ew.moe = m.classes[std::make_tuple(c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k)];
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, s, l, ew, pre, mx, msrc[(size_t)l],
                                          sh_lo, sh_hi, sh_w, sh_tot));
         }
