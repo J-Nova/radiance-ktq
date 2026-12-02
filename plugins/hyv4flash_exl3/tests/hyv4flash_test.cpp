@@ -713,6 +713,125 @@ void test_probe_reset_and_step_pass_key_guards() {
     assert(hyv4flash::pass_key(&rc, &k_dqry->b, nullptr) == 9u);
 }
 
+void test_k19_moe_gather_inv_i8g() {
+    std::printf("[TEST] K-19 moe_gather_inv_i8g fusion into ffn_latent_out (g8=128/256 + fallbacks)...\n");
+    Hy4Meta hm;
+    hm.build(false, false, false);
+    hm.m.n_expert = 16;
+    hm.m.n_expert_used = 16;
+    hm.set("num_experts_per_tok", "16");
+    RadModelMeta* meta = hm.refresh();
+
+    auto set_lat_out_enc = [](RadBuilder& b, const RadEncoding& enc) {
+        bool found = false;
+        for (auto& kv : b.encs) {
+            if (kv.first == ".ffn_latent_out.") {
+                kv.second = enc;
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+    };
+
+    const char* prev_env = std::getenv("RADIANCE_HY4_FUSE_GATHER_Q8");
+    const bool had_env = prev_env != nullptr;
+    const std::string saved_env = had_env ? prev_env : "";
+    auto restore_env = [&]() {
+        if (had_env) setenv("RADIANCE_HY4_FUSE_GATHER_Q8", saved_env.c_str(), 1);
+        else unsetenv("RADIANCE_HY4_FUSE_GATHER_Q8");
+    };
+
+    auto run_case = [&](const RadEncoding& lat_out_enc, int world, bool env_on, bool op_declared,
+                        bool expect_fused, int64_t expect_g8) {
+        if (env_on) unsetenv("RADIANCE_HY4_FUSE_GATHER_Q8");
+        else setenv("RADIANCE_HY4_FUSE_GATHER_Q8", "0", 1);
+
+        int quant_ops = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b{};
+            b.kv_block = 4;
+            if (!op_declared) b.undeclared.insert("moe_gather_inv_i8g");
+            add_exl3_recipe_encs(b);
+            set_lat_out_enc(b, lat_out_enc);
+
+            RadBuildCtx ctx = rad_fake::build_ctx(rank, world);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+            assert(b.asked_undeclared.empty());
+
+            const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+            assert(mdl.s.top_k == 16 && mdl.s.latent == 512);
+
+            const int expect_q8_ops = expect_fused ? 3 : 0;
+            const int expect_inv_ops = expect_fused ? 0 : 3;
+            assert(rad_fake::count_op(b, "moe_gather_inv_i8g") == expect_q8_ops);
+            assert(rad_fake::count_op(b, "moe_gather_inv") == expect_inv_ops);
+            assert(rad_fake::count_op(b, "moe_gather") == 0);
+
+            for (int l = 1; l <= 3; ++l) {
+                const auto& ffn = mdl.layers[(size_t)l].ffn;
+                assert(ffn.moe.gather_inv);
+                assert(ffn.moe.gather_q8 == expect_fused);
+                assert(ffn.lat_out.fed == expect_fused);
+                if (expect_fused) {
+                    assert(ffn.lat_out.op_q == 0);
+                    assert(ffn.lat_out.g8 == expect_g8);
+                    assert(ffn.w.sum.q8 != 0 && ffn.w.sum.s8 != 0 && ffn.w.sum.g8 == expect_g8);
+                    assert(ffn.lat_out.q8 == ffn.w.sum.q8 && ffn.lat_out.s8 == ffn.w.sum.s8);
+                    const RecOp* go = rad_fake::find_op(b, "moe_gather_inv_i8g", l - 1);
+                    assert(go && go->reads.size() == 3 && go->writes.size() == 3);
+                    assert(rad_fake::pint(go, "group") == expect_g8);
+                    assert(rad_fake::pint(go, "n") == 512 && rad_fake::pint(go, "top_k") == 16);
+                    assert(rad_fake::pstr(go, "dtype") == "bf16");
+                    assert(go->writes[0] == ffn.w.sum.q8 && go->writes[1] == ffn.w.sum.s8 &&
+                           go->writes[2] == ffn.w.lat.x);
+                } else if (ffn.lat_out.i8) {
+                    assert(ffn.lat_out.op_q != 0);
+                }
+                const std::string wn = "blk." + std::to_string(l) + ".ffn_latent_out.weight";
+                int n_maps = 0;
+                for (const auto& mp : b.maps)
+                    if (mp.declared == wn) ++n_maps;
+                assert(n_maps == 1);
+            }
+
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+            auto v_dec = rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, rank, world);
+            CHECK_PASSES(b, v_dec);
+            auto v_pf = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, world);
+            CHECK_PASSES(b, v_pf);
+
+            const auto dec_ops = rad_fake::issued_ops(b, *v_dec[0]);
+            assert(rad_fake::count_issued(dec_ops, "moe_gather_inv_i8g") == expect_q8_ops);
+            assert(rad_fake::count_issued(dec_ops, "moe_gather_inv") == expect_inv_ops);
+
+            const auto pf_ops = rad_fake::issued_ops(b, *v_pf[0]);
+            assert(rad_fake::count_issued(pf_ops, "moe_gather_inv_i8g") == expect_q8_ops);
+            assert(rad_fake::count_issued(pf_ops, "moe_gather_inv") == expect_inv_ops);
+
+            quant_ops = rad_fake::count_op(b, "had_quant_act_i8g");
+        }
+        return quant_ops;
+    };
+
+    for (int world : { 1, 2 }) {
+        const int q_fused_128 = run_case(make_i8_w8h_enc(), world, true, true, true, 128);
+        const int q_off_128 = run_case(make_i8_w8h_enc(), world, false, true, false, 128);
+        assert(q_fused_128 + 3 == q_off_128);
+
+        const int q_fused_256 = run_case(make_iq8r_enc(), world, true, true, true, 256);
+        const int q_off_256 = run_case(make_iq8r_enc(), world, false, true, false, 256);
+        assert(q_fused_256 + 3 == q_off_256);
+    }
+
+    run_case(make_iq8r_enc(), 1, true, false, false, 256);  /* undeclared op -> fallback */
+    run_case(make_i8_w8_enc(), 1, true, true, false, 128);   /* non-rotated i8 -> fallback */
+    run_case(make_bf16_enc(), 1, true, true, false, 0);      /* bf16 -> fallback */
+
+    restore_env();
+}
+
 }  /* namespace */
 
 int main() {
@@ -723,6 +842,7 @@ int main() {
     test_kv_stream_ok_and_streamed_path();
     test_control_vector_hc_project();
     test_probe_reset_and_step_pass_key_guards();
+    test_k19_moe_gather_inv_i8g();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

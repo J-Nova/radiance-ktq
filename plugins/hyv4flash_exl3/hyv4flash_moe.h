@@ -418,13 +418,38 @@ struct Ffn {
             MoeFP8::Wire mw = w.moe;
             mw.h = w.lat;
             mw.route = xf;
+            /* K-19: map latent_out first to probe its code form, then request rotated int8
+             * codes from moe_gather_inv_i8g when latent_out reads them. */
+            const char* lat_out_wn = nm.f("blk.%d.ffn_latent_out.weight", l);
+            if (!lat_out.mapped) {
+                RAD_ARCH_TRY(map_linear(b, lat_out_wn,
+                                        { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }));
+                lat_out.mapped = true;
+            }
+            const CodeForm fl = code_form(b, lat_out_wn);
+            if (gather_q8_on() && fl.i8 && fl.rot && (fl.g8 == 128 || fl.g8 == 256) &&
+                (s.latent % 256 == 0) && (s.top_k == 16) &&
+                rad_op_declared(b, "moe_gather_inv_i8g")) {
+                Codes* cs = codes_of(b);
+                const Codes::Pair* pr = cs ? cs->get(s.latent, fl.g8, "moe_sum") : nullptr;
+                if (!pr) return RAD_E_INVAL;
+                w.sum.q8 = pr->q8;
+                w.sum.s8 = pr->s8;
+                w.sum.g8 = pr->g8;
+                w.sum.q8_rot = true;
+                mw.gather_q8 = pr->q8;
+                mw.gather_s8 = pr->s8;
+                mw.gather_g8 = pr->g8;
+            }
             /* bf16 and exl3i experts read the bf16 plane. */
             ge.w_bf16 = true;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
+            lat_out.fed_codes = moe.gather_q8 ? &w.sum : nullptr;
             RAD_ARCH_TRY(lat_out.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.n_embd,
                                          s.latent, RAD_SHARD_NONE, grp,
                                          { nm.ckpt("%s.routed_expert_up_proj.weight", mp) }, w.lat,
                                          w.routed));
+            lat_out.fed_codes = nullptr;
             RAD_ARCH_TRY(shared.declare(b, nm, g, s, l, nm.f("blk.%d.ffn_gate_up_shexp", l),
                                         nm.f("blk.%d.ffn_down_shexp", l),
                                         nm.ckpt("%s.shared_experts", mp), s.n_ff_shared_r, xf,
