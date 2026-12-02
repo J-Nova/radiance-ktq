@@ -1,0 +1,729 @@
+/* hyv4flash_test.cpp -- host unit tests for hyv4flash (EXL3-V3 trunk, MoE, Engram, DFly2, KV streaming, HcProject, pass_key). */
+#define RAD_ARCH_NO_EXPORTS 1
+#undef NDEBUG
+
+#include "arch_fakes.h"
+#include "exl3i_encoding.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../hyv4flash.cpp"
+
+namespace {
+
+using rad::arch::MAX_RANKS;
+using rad::arch::MAX_SLOTS;
+using rad::arch::RAD_I8_GROUP_WIDE;
+using rad::arch::RAD_SCALE_GROUP;
+
+RadEncoding make_bf16_enc() {
+    return rad_enc_plain(RAD_BF16);
+}
+
+RadEncoding make_u5_trellis_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U5, 1, 1);
+    const int tp = rad_enc_add_table(&e, "trellis", RAD_I8, 256, 1);
+    e.plane[tp].block[0] = 1;
+    e.plane[tp].block[1] = 1;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 1, 4);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    return e;
+}
+
+RadEncoding make_i8_w8h_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, RAD_SCALE_GROUP);
+    return e;
+}
+
+RadEncoding make_i8_w8_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, RAD_SCALE_GROUP);
+    return e;
+}
+
+RadEncoding make_iq8r_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_U8, 1, RAD_I8_GROUP_WIDE);
+    rad_enc_add_plane(&e, "scale.1", RAD_BF16, 1, 0);
+    return e;
+}
+
+RadEncoding make_engram_fp8_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_add_plane(&e, "codes", RAD_F8E4M3, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 0);
+    return e;
+}
+
+RadEncoding make_expert_e4m3_block_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_add_plane(&e, "codes", RAD_F8E4M3, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+    return e;
+}
+
+RadEncoding make_expert_w4nl_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F8E4M3, 1, RAD_SCALE_GROUP / 2);
+    rad_enc_add_plane(&e, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&e, "table", RAD_F32, 1, 16);
+    return e;
+}
+
+struct Hy4Meta {
+    std::vector<std::string> keys, vals;
+    std::vector<const char*> kp, vp;
+    RadModelMeta m{};
+
+    Hy4Meta& set(const std::string& k, const std::string& v) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i] == k) {
+                vals[i] = v;
+                return *this;
+            }
+        }
+        keys.push_back(k);
+        vals.push_back(v);
+        return *this;
+    }
+
+    RadModelMeta* build(bool with_engram = true, bool with_dfly = true, bool engram_fp8_rt = true) {
+        keys.clear();
+        vals.clear();
+        m = RadModelMeta{};
+        m.arch_id = "hyv4flash";
+        m.name = "hy4-flash-unit";
+        m.quant = "";
+        m.n_layers = 4;
+        m.n_embd = 512;
+        m.n_head = 8;
+        m.n_head_kv = 8;
+        m.head_dim = 128;
+        m.n_ff = 512;
+        m.n_vocab = 256;
+        m.n_ctx_train = 4096;
+        m.n_expert = 4;
+        m.n_expert_used = 2;
+        m.rms_eps = 1e-6f;
+        m.rope_theta = 1e4f;
+        m.rope_scale = 1.0f;
+
+        set("hc_mult", "2");
+        set("q_lora_rank", "512");
+        set("kv_lora_rank", "512");
+        set("num_attention_heads", "8");
+        set("qk_nope_head_dim", "64");
+        set("qk_rope_head_dim", "64");
+        set("v_head_dim", "64");
+        set("intermediate_size", "512");
+        set("moe_intermediate_size", "512");
+        set("routed_expert_hidden_size", "512");
+        set("n_shared_experts", "1");
+        set("num_experts_per_tok", "2");
+        set("routed_scaling_factor", "1.0");
+        set("swiglu_limit", "7.0");
+        set("norm_topk_prob", "1");
+        set("sliding_window", "16");
+        set("index_n_heads", "4");
+        set("index_head_dim", "128");
+        set("compressed_indexer_compress_ratio", "4");
+        set("compressed_indexer_group_topk", "2");
+        set("use_mla", "1");
+        set("gated_mla", "1");
+        set("learnable_sink", "1");
+        set("sandwich_norm", "1");
+        set("enable_ihc", "1");
+        set("use_dsa", "1");
+        set("use_compressed_indexer", "1");
+        set("attention_bias", "0");
+        set("moe_router_use_sigmoid", "1");
+        set("moe_router_enable_expert_bias", "1");
+        set("layer_types", "sliding_attention deepseek_sparse_attention sliding_attention deepseek_sparse_attention");
+        set("mlp_layer_types", "dense sparse sparse sparse");
+        set("image_token_id", "2");
+        set("video_token_id", "3");
+
+        if (with_engram) {
+            set("engram_layer_ids", "2 4");
+            set("engram_max_ngram_size", "3");
+            set("engram_n_head_per_ngram", "2");
+            set("engram_n_embed_per_ngram", "32");
+            set("engram_pad_id", "0");
+            set("engram_lookup_table_size", "256");
+            set("engram_fp8_embedding", engram_fp8_rt ? "1" : "0");
+            set("engram_layer_head_vocab_sizes.2", "16 16 16 16");
+            set("engram_layer_head_vocab_sizes.4", "16 16 16 16");
+        }
+        if (with_dfly) {
+            set("dfly_num_hidden_layers", "1");
+            set("dfly_mask_token_id", "1");
+            set("dfly_context_local_window", "0");
+            set("dfly_target_index_topk", "8");
+            set("dfly_target_kv_layers", "3");
+            set("dfly_target_index_layer", "3");
+        }
+        return refresh();
+    }
+
+    RadModelMeta* refresh() {
+        kp.resize(keys.size());
+        vp.resize(vals.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            kp[i] = keys[i].c_str();
+            vp[i] = vals[i].c_str();
+        }
+        m.n_kv = (int)kp.size();
+        m.kv_key = kp.data();
+        m.kv_val = vp.data();
+        return &m;
+    }
+};
+
+void add_bf16_experts(RadBuilder& b) {
+    b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+    b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+}
+
+void add_exl3_recipe_encs(RadBuilder& b) {
+    const RadEncoding u5 = make_u5_trellis_enc();
+    const RadEncoding i8r = make_i8_w8h_enc();
+    const RadEncoding i8 = make_i8_w8_enc();
+    const RadEncoding iq8r = make_iq8r_enc();
+    const RadEncoding efp8 = make_engram_fp8_enc();
+    const RadEncoding bf = make_bf16_enc();
+    RadEncoding exl_gu{}, exl_dn{};
+    assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 1, 1024, 512, &exl_gu) == RAD_OK);
+    assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 0, 512, 512, &exl_dn) == RAD_OK);
+
+    /* DFly2 IQ8R projections + sentinel (must precede trunk substring matches like ".attn_q_a.") */
+    b.encs.push_back({ "dfly.blk.0.attn_norm.weight", bf });
+    b.encs.push_back({ "dfly.blk.0.attn_q_a.weight", iq8r });
+    b.encs.push_back({ "dfly.blk.0.attn_q_b.weight", iq8r });
+    b.encs.push_back({ "dfly.blk.0.attn_gate.weight", iq8r });
+    b.encs.push_back({ "dfly.blk.0.attn_output.weight", iq8r });
+    b.encs.push_back({ "dfly.blk.0.ffn_gate_up.weight", iq8r });
+    b.encs.push_back({ "dfly.blk.0.ffn_down.weight", iq8r });
+    b.encs.push_back({ "dfly.fusion.weight", iq8r });
+    b.encs.push_back({ "dfly.correct_gate.weight", iq8r });
+    b.encs.push_back({ "dfly.correct_up.weight", iq8r });
+    b.encs.push_back({ "dfly.correct_down.weight", iq8r });
+    /* Trunk u5 trellis */
+    b.encs.push_back({ ".attn_q_a.", u5 });
+    b.encs.push_back({ ".attn_q_nope.", u5 });
+    b.encs.push_back({ ".attn_q_rope.", u5 });
+    b.encs.push_back({ ".attn_gate.", u5 });
+    b.encs.push_back({ ".ffn_gate_up.", u5 });
+    b.encs.push_back({ ".ffn_gate_up_shexp.", u5 });
+    b.encs.push_back({ ".ffn_latent_in.", u5 });
+    /* Trunk rotated i8 */
+    b.encs.push_back({ ".attn_output.", i8r });
+    b.encs.push_back({ ".ffn_down.", i8r });
+    b.encs.push_back({ ".ffn_down_shexp.", i8r });
+    b.encs.push_back({ ".ffn_latent_out.", i8r });
+    /* Head unrotated i8 */
+    b.encs.push_back({ "output.weight", i8 });
+    /* Engram fp8_e4m3 table + hash constants */
+    b.encs.push_back({ "engram_table.weight", efp8 });
+    b.encs.push_back({ "engram_mult", make_bf16_enc() });
+    /* Routed experts EXL3-V3 */
+    b.encs.push_back({ "ffn_gate_up_exps.", exl_gu });
+    b.encs.push_back({ "ffn_down_exps.", exl_dn });
+    /* Explicit plain fallback for other weights (embeddings, kv_a, kv_b, norms, etc.) */
+    b.encs.push_back({ "token_embd.weight", bf });
+    b.encs.push_back({ ".", bf });
+}
+
+bool has_buf_prefix(const RadBuilder& b, const std::string& pfx) {
+    for (const auto& bf : b.bufs)
+        if (bf.name.rfind(pfx, 0) == 0) return true;
+    return false;
+}
+
+void test_bf16_trunk_and_moe_declare_step() {
+    std::printf("[TEST] BF16 trunk + BF16 MoE + Engram + DFly2 declare/step...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, true, true);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    assert(b.drafter.kind == RAD_DRAFT_BLOCK);
+    assert(b.drafter.depth == 5);
+    assert(b.drafter.block == 6);
+    assert(rad_fake::count_op(b, "moe_gemm") > 0);
+    assert(rad_fake::count_op(b, "moe_gemm_q") == 0);
+    assert(rad_fake::count_op(b, "engram_ids") > 0);
+    assert(rad_fake::count_op(b, "embed_lookup_q") > 0);
+    assert(!has_buf_prefix(b, "eg.pf_"));
+    assert(!has_buf_prefix(b, "calib."));
+
+    /* Decode (dense), decode (selecting: ctx > 8), prefill, and DFly2 context + query passes. */
+    auto dec_dense = rad_fake::kit(b, { 1, 1 }, {});
+    for (size_t i = 0; i < dec_dense->pos.size(); ++i) dec_dense->pos[i] = 2;
+    auto dec_sel = rad_fake::kit(b, { 1, 1 }, {});
+    for (size_t i = 0; i < dec_sel->pos.size(); ++i) dec_sel->pos[i] = 16;
+    auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+    auto d_ctx = rad_fake::context_pass(b, *dec_sel);
+    auto d_qry = rad_fake::query_pass(b, 2, 6, 5);
+    std::vector<int32_t> anchors = { 0, 1 };
+    d_qry->b.anchor_rows = anchors.data();
+
+    for (const Kit* k : { dec_dense.get(), dec_sel.get(), pf.get() }) {
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { k });
+        CHECK_PASSES(b, v);
+    }
+    auto dv = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() });
+    CHECK_PASSES(b, dv);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *dv[0]), "embed_lookup") == 0);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *dv[1]), "dfly_sel") == 1);
+}
+
+void test_exl3_recipe_u5_exl3i_dfly_iq8r_tp2() {
+    std::printf("[TEST] Recipe parity: u5 trellis + i8 + exl3i MoE + fp8_e4m3 Engram + IQ8R DFly2 (TP1 & TP2)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, true, true);
+
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b{};
+            b.kv_block = 4;
+            add_exl3_recipe_encs(b);
+
+            RadBuildCtx ctx = rad_fake::spec_ctx(rank, world, 5);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+            assert(rad_fake::count_op(b, EXL3I_OP_MOE_GU) == 3);
+            assert(rad_fake::count_op(b, EXL3I_OP_MOE_DN) == 3);
+            assert(rad_fake::count_op(b, "moe_gemm_q") == 0);
+            assert(rad_fake::count_op(b, "moe_gemm") == 0);
+            assert(rad_fake::count_op(b, "gemm_nt_q") > 0);
+            assert(!has_buf_prefix(b, "eg.pf_"));
+            assert(!has_buf_prefix(b, "calib."));
+
+            /* Verify IQ8R group=256 quantisation was declared for DFly2. */
+            bool has_iq8r_quant = false;
+            for (const auto& op : b.ops) {
+                if (op.op == "had_quant_act_i8g" && rad_fake::pint(&op, "group") == 256)
+                    has_iq8r_quant = true;
+            }
+            assert(has_iq8r_quant);
+
+            /* Verify whole-expert placement at TP2. */
+            if (world == 2) {
+                const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+                assert(mdl.s.experts_whole);
+                assert(mdl.s.n_expert_r == 2);
+                assert(mdl.s.expert_base == rank * 2);
+            }
+
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+            auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+            auto d_qry = rad_fake::query_pass(b, 2, 6, 5);
+            std::vector<int32_t> anchors = { 0, 1 };
+            d_qry->b.anchor_rows = anchors.data();
+
+            auto v1 = rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, rank, world);
+            CHECK_PASSES(b, v1);
+            auto v2 = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, world);
+            CHECK_PASSES(b, v2);
+            auto v3 = rad_fake::run_passes(b, hyv4flash::step, { d_qry.get() }, rank, world);
+            CHECK_PASSES(b, v3);
+        }
+    }
+}
+
+void test_routed_expert_refusals() {
+    std::printf("[TEST] Refuse non-EXL3/non-BF16 routed experts cleanly (RAD_E_UNSUPPORTED)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+
+    struct BadCase {
+        const char* label;
+        RadEncoding enc;
+    };
+    const BadCase cases[] = {
+        { "expert_i8", make_i8_w8h_enc() },
+        { "expert_iqr", make_u5_trellis_enc() },
+        { "expert_e4m3_block", make_expert_e4m3_block_enc() },
+        { "expert_e4m3_w4nl", make_expert_w4nl_enc() },
+    };
+
+    for (const auto& c : cases) {
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "ffn_gate_up_exps.", c.enc });
+        b.encs.push_back({ "ffn_down_exps.", c.enc });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b, meta, &ctx); });
+        if (rc != RAD_E_UNSUPPORTED) {
+            std::fprintf(stderr, "FAIL: expected RAD_E_UNSUPPORTED for %s, got %d\n", c.label, rc);
+            assert(false);
+        }
+    }
+}
+
+void test_engram_ram_and_disk_and_no_pf() {
+    std::printf("[TEST] Engram RAM + disk placement and absence of dead pf_* buffers...\n");
+    Hy4Meta hm;
+    /* Test 1: BF16 table with engram_fp8_embedding=1 -> roundtrip quant_act_fp8 + dequant */
+    {
+        RadModelMeta* meta = hm.build(true, false, true);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        assert(!has_buf_prefix(b, "eg.pf_"));
+        assert(rad_fake::count_op(b, "quant_act_fp8") == 2);
+        assert(rad_fake::count_op(b, "dequant") == 2);
+
+        const RecBuf* ids = rad_fake::find_b(b, "eg.ids");
+        const RecBuf* ahead = rad_fake::find_b(b, "eg.ids_ahead");
+        const RecBuf* rows = rad_fake::find_b(b, "eg.rows");
+        assert(ids && ahead && rows);
+        assert(ids->d.domain == RAD_DOMAIN_HOST);
+        assert(ahead->d.domain == RAD_DOMAIN_HOST);
+        assert(rows->d.domain == RAD_DOMAIN_HOST);
+
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        pf->b.n_ahead = 8;
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() });
+        CHECK_PASSES(b, v);
+    }
+
+    /* Test 2: fp8_e4m3 table -> no roundtrip quant_act_fp8 / dequant, disk/host lookup */
+    {
+        RadModelMeta* meta = hm.build(true, false, true);
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "engram_table.weight", make_engram_fp8_enc() });
+        b.encs.push_back({ "engram_mult", make_bf16_enc() });
+        b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+        b.encs.push_back({ ".", make_bf16_enc() });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        assert(!has_buf_prefix(b, "eg.pf_"));
+        assert(rad_fake::count_op(b, "quant_act_fp8") == 0);
+        assert(rad_fake::count_op(b, "dequant") == 0);
+
+        const RecOp* g0 = rad_fake::find_op(b, "embed_lookup_q", 0);
+        assert(g0 && g0->w.size() == 2 && g0->w[1] != 0);
+
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+        CHECK_PASSES(b, v);
+    }
+}
+
+void test_kv_stream_ok_and_streamed_path() {
+    std::printf("[TEST] kv_stream_ok streamed path (ring-bound resolve + staged copy + DFly2)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, true, false);
+    RadArchProbe pr{};
+    assert(hyv4flash::probe(meta, &pr) == RAD_OK);
+    assert(pr.kv_stream_ok == 1);
+
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    assert(rad_fake::count_op(b, "kv_store_streamed") > 0);
+    assert(rad_fake::count_op(b, "kv_resolve") > 0);
+
+    const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+    assert(mdl.kv_sparse != 0);
+
+    /* Attach a RadKVStream to the sparse KV group with slots < blocks (ring-bound). */
+    constexpr int64_t kBlocks = 16;
+    constexpr int64_t kSlots = 4;
+    constexpr int64_t kBlockBytes = 4 * 640;
+    std::vector<uint8_t> host_mem((size_t)(4 * kBlocks * kBlockBytes), 0);
+    std::vector<int32_t> res_arr((size_t)(4 * kBlocks), -1);
+    std::vector<int32_t> slot_blk((size_t)(4 * kSlots), -1);
+    std::vector<int32_t> slot_st((size_t)(4 * kSlots * 2), 0);
+    std::vector<int32_t> ctl(16, 0);
+
+    RadKVStream st{};
+    st.host = host_mem.data();
+    st.res = res_arr.data();
+    st.slot_block = slot_blk.data();
+    st.slot_state = slot_st.data();
+    st.ctl = ctl.data();
+    st.block_bytes = kBlockBytes;
+    st.host_layer_stride = kBlocks * kBlockBytes;
+    st.slots = kSlots;
+    st.host_bytes = (int64_t)host_mem.size();
+
+    /* 1. Ring-bound decode (ctx=2 <= dense_limit, yet ring_bound forces selection + kv_resolve). */
+    {
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 2;
+        dec->kv[(size_t)(mdl.kv_sparse - 1)].stream = &st;
+
+        RadCtx rc{};
+        rc.b = &b;
+        rc.batch = &dec->b;
+        rc.rank = 0;
+        rc.world = 1;
+        hyv4flash::step(&rc, &dec->b);
+        assert(rc.step_fail.empty());
+        assert(report_lint(rad_fake::lint_step(b, { &rc })) == 0);
+        const auto ops = rad_fake::issued_ops(b, rc);
+        /* 2 sparse layers -> 2 kv_store_streamed, 2 kv_resolve; 2 sliding layers -> 2 mla_row_norm_rope_store */
+        assert(rad_fake::count_issued(ops, "kv_store_streamed") == 2);
+        assert(rad_fake::count_issued(ops, "mla_row_norm_rope_store") == 2);
+        assert(rad_fake::count_issued(ops, "kv_store") == 0);
+        assert(rad_fake::count_issued(ops, "kv_resolve") == 2);
+    }
+
+    /* 2. Staged prefill pass: kv_store_streamed + staged kv_store, no kv_resolve. */
+    {
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        pf->kv[(size_t)(mdl.kv_sparse - 1)].stream = &st;
+
+        RadCtx rc{};
+        rc.b = &b;
+        rc.batch = &pf->b;
+        rc.rank = 0;
+        rc.world = 1;
+        rc.stage_on = true;
+        hyv4flash::step(&rc, &pf->b);
+        assert(rc.step_fail.empty());
+        assert(report_lint(rad_fake::lint_step(b, { &rc })) == 0);
+        const auto ops = rad_fake::issued_ops(b, rc);
+        assert(rad_fake::count_issued(ops, "kv_store_streamed") == 2);
+        assert(rad_fake::count_issued(ops, "mla_row_norm_rope_store") == 2);
+        assert(rad_fake::count_issued(ops, "kv_store") == 2);
+        assert(rad_fake::count_issued(ops, "kv_resolve") == 0);
+        assert(rc.stages.size() == 2);
+    }
+
+    /* 3. DFly2 query pass on streamed sparse group. */
+    {
+        auto d_qry = rad_fake::query_pass(b, 1, 6, 5);
+        std::vector<int32_t> anchors = { 0 };
+        d_qry->b.anchor_rows = anchors.data();
+        d_qry->kv[(size_t)(mdl.kv_sparse - 1)].stream = &st;
+
+        RadCtx rc{};
+        rc.b = &b;
+        rc.batch = &d_qry->b;
+        rc.rank = 0;
+        rc.world = 1;
+        hyv4flash::step(&rc, &d_qry->b);
+        assert(rc.step_fail.empty());
+        assert(report_lint(rad_fake::lint_step(b, { &rc })) == 0);
+        const auto ops = rad_fake::issued_ops(b, rc);
+        assert(rad_fake::count_issued(ops, "kv_store_streamed") == 1);
+        assert(rad_fake::count_issued(ops, "kv_resolve") == 1);
+    }
+}
+
+void test_control_vector_hc_project() {
+    std::printf("[TEST] Control vector (control_vector_ok + HcProject declare/step)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    RadArchProbe pr{};
+    assert(hyv4flash::probe(meta, &pr) == RAD_OK);
+    assert(pr.control_vector_ok == 1);
+
+    const int64_t n_layers = 4;
+    const int64_t n_embd = 512;
+    std::vector<float> dirs((size_t)(n_layers * n_embd), 0.125f);
+    std::vector<float> scales((size_t)n_layers, 0.0f);
+    scales[1] = 1.0f;
+    scales[3] = -0.5f;
+
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.n_layers = n_layers;
+    cv.n_embd = n_embd;
+
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+    ctx.cvec = &cv;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    assert(rad_fake::find_b(b, "projection_on") != nullptr);
+    assert(rad_fake::count_op(b, "hc_project") == 2);
+
+    auto dc = rad_fake::kit(b, { 1 }, {});
+    dc->b.control_vector = 1;
+    auto v_on = rad_fake::run_passes(b, hyv4flash::step, { dc.get() });
+    CHECK_PASSES(b, v_on);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_on[0]), "hc_project") == 2);
+
+    auto dc2 = rad_fake::kit(b, { 1 }, {});
+    dc2->b.control_vector = 0;
+    auto v_off = rad_fake::run_passes(b, hyv4flash::step, { dc2.get() });
+    CHECK_PASSES(b, v_off);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_off[0]), "hc_project") == 0);
+}
+
+void test_probe_reset_and_step_pass_key_guards() {
+    std::printf("[TEST] ProbeReset RAII guard, step() null/bounds guards, and pass_key() edge cases...\n");
+    for (auto& slot : hyv4flash::models) slot.reset();
+
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, true, false);
+
+    /* 1. shape_probe=1 resets probe_model on both success and failure. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+        ctx.shape_probe = 1;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(hyv4flash::probe_model == nullptr);
+        assert(hyv4flash::models[rad_build_slot(&ctx)] == nullptr);
+    }
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "ffn_gate_up_exps.", make_i8_w8h_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_i8_w8h_enc() });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        ctx.shape_probe = 1;
+        int rc = RAD_OK;
+        stderr_of([&] { rc = hyv4flash::declare(&b, meta, &ctx); });
+        assert(rc == RAD_E_UNSUPPORTED);
+        assert(hyv4flash::probe_model == nullptr);
+    }
+
+    /* 2. step() and pass_key() null & bounds guards before any model is declared. */
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    auto dc = rad_fake::kit(b, { 1 }, {});
+    {
+        hyv4flash::step(nullptr, &dc->b);
+        RadCtx rc{};
+        rc.b = &b;
+        hyv4flash::step(&rc, nullptr);
+        assert(rc.step_fail.empty());
+
+        rc.batch = &dc->b;
+        rc.rank = -1;
+        hyv4flash::step(&rc, &dc->b);
+        assert(!rc.step_fail.empty());
+
+        rc.step_fail.clear();
+        rc.rank = MAX_RANKS;
+        hyv4flash::step(&rc, &dc->b);
+        assert(!rc.step_fail.empty());
+
+        rc.step_fail.clear();
+        rc.rank = 0;
+        rc.slot_base = MAX_SLOTS;
+        hyv4flash::step(&rc, &dc->b);
+        assert(!rc.step_fail.empty());
+
+        rc.step_fail.clear();
+        rc.slot_base = 3;
+        hyv4flash::step(&rc, &dc->b);
+        assert(!rc.step_fail.empty());
+    }
+    {
+        assert(hyv4flash::pass_key(nullptr, &dc->b, nullptr) == 0);
+        RadCtx rc{};
+        assert(hyv4flash::pass_key(&rc, nullptr, nullptr) == 0);
+        rc.rank = -1;
+        assert(hyv4flash::pass_key(&rc, &dc->b, nullptr) == 0);
+        rc.rank = 0;
+        rc.slot_base = MAX_SLOTS;
+        assert(hyv4flash::pass_key(&rc, &dc->b, nullptr) == 0);
+        rc.slot_base = 3;
+        assert(hyv4flash::pass_key(&rc, &dc->b, nullptr) == 0);
+    }
+
+    /* 3. pass_key() values on a declared slot. */
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+    RadCtx rc{};
+    rc.b = &b;
+    rc.rank = 0;
+    rc.world = 1;
+    rc.slot_base = rad_build_slot(&ctx);
+
+    auto k_dec_all = rad_fake::kit(b, { 1, 1 }, {});
+    for (size_t i = 0; i < k_dec_all->pos.size(); ++i) k_dec_all->pos[i] = 2;
+    k_dec_all->b.positions_h = k_dec_all->pos.data();
+    assert(hyv4flash::pass_key(&rc, &k_dec_all->b, nullptr) == (1u | 8u));
+
+    auto k_dec_sel = rad_fake::kit(b, { 1, 1 }, {});
+    for (size_t i = 0; i < k_dec_sel->pos.size(); ++i) k_dec_sel->pos[i] = 16;
+    k_dec_sel->b.positions_h = k_dec_sel->pos.data();
+    assert(hyv4flash::pass_key(&rc, &k_dec_sel->b, nullptr) == (1u | 2u | 8u));
+
+    k_dec_sel->b.n_out = 1;
+    assert(hyv4flash::pass_key(&rc, &k_dec_sel->b, nullptr) == (1u | 2u));
+
+    auto k_pf = rad_fake::kit(b, {}, { 8 }, 0);
+    assert(hyv4flash::pass_key(&rc, &k_pf->b, nullptr) == 0);
+
+    auto k_dctx = rad_fake::context_pass(b, *k_dec_all);
+    assert(hyv4flash::pass_key(&rc, &k_dctx->b, nullptr) == 17u);
+
+    auto k_dqry = rad_fake::query_pass(b, 1, 6, 5);
+    assert(hyv4flash::pass_key(&rc, &k_dqry->b, nullptr) == 9u);
+}
+
+}  /* namespace */
+
+int main() {
+    test_bf16_trunk_and_moe_declare_step();
+    test_exl3_recipe_u5_exl3i_dfly_iq8r_tp2();
+    test_routed_expert_refusals();
+    test_engram_ram_and_disk_and_no_pf();
+    test_kv_stream_ok_and_streamed_path();
+    test_control_vector_hc_project();
+    test_probe_reset_and_step_pass_key_guards();
+    assert(radtest::failures().load() == 0);
+    std::printf("hyv4flash_test: all checks passed\n");
+    return 0;
+}

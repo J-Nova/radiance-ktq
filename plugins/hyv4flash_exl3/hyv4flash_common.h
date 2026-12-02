@@ -78,20 +78,14 @@ struct Shape {
      * components). */
     std::string mrope_sparse, mrope_sliding;
     bool mrope = false;
-    /* X-07 (build 5, --kv-cache-dtype i8): the sparse latent cache holds the rotated int8 row
-     * (r4d_row_i8.h, 656 B at L 512 / R 64); the sliding, indexer, tail and Engram groups stay bf16. */
-    bool kv_i8 = false;
 
     /* This rank's share (PLAN §1.5, set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
      * rows, attn_output by columns); the dense MLP and the shared expert split their width evenly;
-     * the routed experts are either whole a rank (`experts_whole`: experts [expert_base,
-     * expert_base + n_expert_r), for bf16 experts and calibration) or a slice of every expert's
-     * width (n_ff_exp_r, the quantised serving form). Everything else is replicated. The geometry
+     * the routed experts are whole a rank (`experts_whole`: experts [expert_base,
+     * expert_base + n_expert_r)). Everything else is replicated. The geometry
      * above stays the model's: the drafter and the tower are declared whole. */
     int world = 1, rank = 0;
-    /* --calib-layers (RadBuildCtx::calib_layer_lo .. calib_layer_hi, hi exclusive; both 0: every layer). */
-    int calib_lo = 0, calib_hi = 0;
     AttnGeom sparse_r{}, sliding_r{};
     int64_t n_ff_r = 0, n_ff_shared_r = 0, n_expert_r = 0, expert_base = 0, n_ff_exp_r = 0;
     bool experts_whole = true;
@@ -152,7 +146,7 @@ inline rad_weight decl_f32(RadBuilder* b, const char* name, const char* src,
 
 /* The all-reduce of a rank's partial [rows, n] in place, before a norm that needs the full sum:
  * exact bf16 (summed in f32 in rank order, rounded once), whatever wire the deployment allows,
- * because the norm behind it and the calibration read the sum. 0 at one rank. At more ranks a
+ * because the norm behind it reads the sum. 0 at one rank. At more ranks a
  * library that serves no exact reduction is a refusal (PLAN §1.5), returned in `*rc`. */
 inline rad_op decl_all_reduce(RadBuilder* b, const Geom& g, int64_t n, rad_buf x, int* rc,
                               int overlap = 0) {
@@ -715,8 +709,7 @@ struct Trunk {
  * next layer and writes h between); `next` the head's collapse makes the last one end in the final
  * norm. y and x are stored only for the debug taps.
  *
- * RADIANCE_HY4_JUNCTION=0 keeps the unfused chain; so does a calibration run (its hooks read
- * between the ops). Where the fused all-reduce is not served (a library without it, four ranks
+ * RADIANCE_HY4_JUNCTION=0 keeps the unfused chain. Where the fused all-reduce is not served (a library without it, four ranks
  * above decode heights, and four ranks at all unless RADIANCE_HY4_JUNCTION_TP4=1) the step issues [add,] the standalone exact all_reduce and the plain row. */
 inline bool junction_on() {
     const char* e = std::getenv("RADIANCE_HY4_JUNCTION");
@@ -782,7 +775,7 @@ struct Junction {
                 rad_buf a_, rad_buf b_, rad_weight w_post_, const Hyper* next, rad_weight w_next_,
                 rad_buf xn_, rad_op add_, rad_op reduce_, const Codes::Pair* pair = nullptr) {
         *this = Junction{};
-        if (!junction_on() || calib_dir() != nullptr) return RAD_OK;
+        if (!junction_on()) return RAD_OK;
         if (s.n_embd % 8) return RAD_OK;
         n = s.n_embd;
         hc = s.hc;

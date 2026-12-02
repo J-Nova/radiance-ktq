@@ -54,7 +54,6 @@
 #include "hyv4flash_indexer.h"
 #include "hyv4flash_moe.h"
 #include "hyv4flash_engram.h"
-#include "hyv4flash_calib.h"
 #include "hyv4flash_vision.h"
 #include "hyv4flash_dfly.h"
 #include <arch/rad_block_hc.h>   // HcProject; hyv4flash_common.h imports rad::arch
@@ -76,8 +75,8 @@ namespace hyv4flash {
  * already one Junction, so nothing but that junction and Ffn::body has to know about pieces.
  *
  * Off unless RADIANCE_HY4_PIPE=1 says otherwise, off with taps (they are declared at the step's
- * height, not per piece), off for a calibration run (its hooks read between the ops) and off for a
- * media step (the encoder's own reduction would have to ride the other lane). */
+ * height, not per piece) and off for a media step (the encoder's own reduction would have to ride
+ * the other lane). */
 /* A piece must stay inside the shape band the whole step's kernels were picked from, so the floor
  * is the band's lower edge: a 4096-row chunk halves into two 2048-row pieces, a 2048-row chunk does
  * not (two 1024-row pieces would pick other kernels and other numbers). */
@@ -206,13 +205,8 @@ struct Model {
     Hyper hc_head{};
     std::vector<Layer> layers;
     std::vector<Engram> engrams;
-    /* M-18b: the layers behind the first register here (EngramWire::pf), so the first Engram
-     * layer's step can issue their step-start prefetch. Holds pointers into `engrams`, which is
-     * sized before any declare and never resized again. */
-    std::vector<Engram*> eg_pf;
     Tap t_embed{}, t_hc_head{}, t_final{};
     bool force_absorbed = false;
-    Calib calib{};   /* --calib-dir: the trunk's Hessians (hyv4flash_calib.h) */
     Codes codes{};   /* the int8 trunk linears' code pair (hyv4flash_common.h, Lin) */
     Vision vision{}; /* the tower, served on encoder passes (hyv4flash_vision.h) */
     /* A media step's encoder rows, every rank's: the core hands rank 0 the rows and the others
@@ -225,7 +219,6 @@ struct Model {
     rad_buf tail_meta = 0;
     rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
-    int arm = kArmBf16;   /* the routed arms' activation codes (Ffn::arm) */
     /* The pipelined prefill (docs/TP4.md, "the pipelined prefill"): a chunk wider than two shape
      * bands runs as two row pieces, so the layer's junction (join, reduction, sandwich norm) of one
      * piece rides the second lane beside the other piece's GEMMs. `pipe_on` is the declare-time
@@ -724,11 +717,10 @@ static std::string dfly_layers_str(const Dfly& d) {
 /* The KV groups, each declared right before the first op that claims its block size (the first
  * op after a group that carries `block_size` binds it, rad_builder.cpp find_kv_consumer). */
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
-                                int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
+                                int64_t row) {
     RadKVGroupDecl d{};
     d.kind = sliding ? RAD_KV_WINDOW : RAD_KV_FULL;
     d.dtype = RAD_BF16;
-    (void)i8; (void)L; (void)R;
     d.window = sliding ? window : 0;
     d.n_head_kv = 1;
     d.head_dim = row / 2;
@@ -751,7 +743,7 @@ static int buffers(RadBuilder* b, Model& m) {
     m.x0 = bf("embed", { T, E });
     /* P-09: the drafter's query pass reads this plane's anchor rows written by an earlier trunk
      * step, so it persists only when the drafter is served; without a drafter every reader
-     * (head, taps, unpack, calibration) reads it inside its own step. */
+     * (head, taps, unpack) reads it inside its own step. */
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E },
                             m.df.served ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
@@ -783,7 +775,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (any_sliding)
         RAD_ARCH_TRY(m.aw_sliding.declare(b, nm, s, s.sliding_r, T, m.cu_prefill, "sliding"));
     if (any_sparse) RAD_ARCH_TRY(m.iw.declare(b, nm, s, g));
-    if (any_moe) RAD_ARCH_TRY(m.mw.declare(b, nm, s, g, m.arm));
+    if (any_moe) RAD_ARCH_TRY(m.mw.declare(b, nm, s, g));
     if (any_dense) {
         m.dense_gu = bf("dense_gate_up", { T, 2 * s.n_ff_r });
         /* P-11b: the product plane is declared nowhere here. Where the gate writes the codes
@@ -795,7 +787,6 @@ static int buffers(RadBuilder* b, Model& m) {
         m.dense_out = bf("dense_out", { T, E });
         if (!m.dense_gu || !m.dense_out) return RAD_E_INVAL;
     }
-    m.ew.pf = &m.eg_pf;   /* M-18b: the step-start prefetch registry (Engram::declare) */
     if (!s.engram_layers.empty()) RAD_ARCH_TRY(m.ew.declare(b, nm, s, g));
     return RAD_OK;
 }
@@ -854,8 +845,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     rad_kvgroup& kv = lay.sliding ? m.kv_sliding : m.kv_sparse;
     const bool first_kv = !kv;
     const AttnGeom& a = s.local(lay.sliding);
-    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
-                               s.kv_lora, a.qk_rope);
+    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
@@ -953,8 +943,6 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
         RAD_ARCH_TRY(lay.t_cvec.declare(b, nm, kCvecTapRows, "cvec", l, RAD_BF16, s.hc * E,
                                         m.tr.h, true));
     RAD_ARCH_TRY(lay.t_resid.declare(b, nm, T, "resid", l, RAD_BF16, s.hc * E, m.tr.h));
-    RAD_ARCH_TRY(m.calib.layer(b, g, s, l, m.tr.xn, lay.attn, !lay.sliding, lay.ffn,
-                               lay.engram >= 0 ? &m.engrams[(size_t)lay.engram] : nullptr));
     return RAD_OK;
 }
 
@@ -1013,8 +1001,10 @@ struct TailLayout {
 };
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
+        return RAD_E_INVAL;
+    const int bslot = rad_build_slot(ctx);
+    if (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS))
         return RAD_E_INVAL;
     if (ctx->kv_dtype == RAD_I8) {
         std::fprintf(stderr, "radiance: hyv4flash: --kv-cache-dtype i8 requires core rotated latent KV "
@@ -1024,23 +1014,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
         return refuse("the latent cache is bf16; run with --kv-cache-dtype bf16");
     const bool sizing = ctx->shape_probe != 0;
-    /* A calibration run records into host squares and files from its declare's sites; a sizing
-     * declare of it would pin those again. Its levels are dropped (the engine notes it and lends
-     * nothing): a calibration run is not served for speed. */
-    if (sizing && ctx->calib_dir && *ctx->calib_dir) return RAD_E_UNSUPPORTED;
-    auto& slot = sizing ? probe_model : models[rad_build_slot(ctx)];
+    auto& slot = sizing ? probe_model : models[bslot];
     slot = std::make_unique<Model>();
+    struct ProbeReset {
+        std::unique_ptr<Model>* ptr = nullptr;
+        ~ProbeReset() {
+            if (ptr) ptr->reset();
+        }
+    } probe_reset{ sizing ? &probe_model : nullptr };
     Model& m = *slot;
     m.nm = Names(ctx->scope);
     Names& nm = m.nm;
     Shape& s = m.s;
     Geom& g = m.g;
-    if (!sizing) RAD_ARCH_TRY(map_cli_to_env(ctx));   /* before the first block reads RADIANCE_CALIB_* */
     RAD_ARCH_TRY(read_shape(s, meta));
-    s.kv_i8 = ctx->kv_dtype == RAD_I8;   /* X-07: the sparse latent group's row form */
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
-    s.calib_lo = ctx->calib_layer_lo;
-    s.calib_hi = ctx->calib_layer_hi;
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
     /* The producers write bf16 planes only: a bf16 trunk linear reads them, an int8 one quantises
@@ -1121,21 +1109,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The routed arms' format, before any buffer (MoeFP8::probe maps each probed expert). */
     std::vector<MoeFP8::Src> msrc((size_t)s.n_layer);
-    bool any_quant = false, calib = false;
     for (int l = 0; l < (int)s.n_layer; ++l)
-        if (s.is_moe[(size_t)l]) {
+        if (s.is_moe[(size_t)l])
             RAD_ARCH_TRY(Ffn::probe(b, nm, s, l, &msrc[(size_t)l]));
-            const int arm = Ffn::arm(msrc[(size_t)l]);
-            any_quant = any_quant || arm != kArmBf16;
-            m.arm = std::max(m.arm, arm);   /* one int8 layer makes the arm int8 */
-            calib = calib || msrc[(size_t)l].cfg.calib;
-        }
-    /* bf16, exl3i and calibration experts stay whole on a rank; quantised ones take a width
-     * slice (Ffn::place); the probe read layer l's first expert this rank maps either way. */
-    bool exl3i = false;
-    for (int l = 0; l < (int)s.n_layer; ++l)
-        if (s.is_moe[(size_t)l] && msrc[(size_t)l].cfg.expert_exl3i) exl3i = true;
-    RAD_ARCH_TRY(Ffn::place(s, calib || !any_quant || exl3i));
+    /* bf16 and exl3i experts stay whole on a rank (Ffn::place); the probe read layer l's first
+     * expert this rank maps. */
+    RAD_ARCH_TRY(Ffn::place(s));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 
@@ -1212,15 +1191,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.kv_engram) return RAD_E_INVAL;
         if (s.engram_pad < 0) return refuse("the config has Engram layers and no engram_pad_id");
     }
-    RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, s, m.mw.lat.x));
     m.engrams.resize(s.engram_layers.size());
     m.layers.resize((size_t)s.n_layer);
-    /* The declare-time half of the pipeline: no taps, no calibration, more than one rank (a
+    /* The declare-time half of the pipeline: no taps, more than one rank (a
      * reduction to hide). No `T` here, and the row floor is the step's alone (kPipeMinRows): the
      * graph a plugin declares must be the same at every `max_tok`, because the arena sizes its
      * levels by declaring it again at smaller steps -- a floor in the declare dropped them. The
      * step adds its own half, and a library that serves no narrow reduction clears this below. */
-    m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on() && calib_dir() == nullptr;
+    m.pipe_on = pipe_env_on() && g.world > 1 && !taps_on();
     for (int l = 0; l < (int)s.n_layer; ++l)
         RAD_ARCH_TRY(trunk_layer(b, m, l, &msrc[(size_t)l], ctx->cvec));
 
@@ -1267,7 +1245,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      RAD_INT("n_embd", E), RAD_STR("dtype", "bf16") },
                    { m.head }, { m.logit_input, m.final_hidden }, { m.logits });
     HY4_NEED(m.op_norm && m.op_gather && m.op_head, "rmsnorm / gather_rows / logits_gemm");
-    RAD_ARCH_TRY(m.calib.output(b, g, s, m.final_hidden));
 
     /* Every rank computes the whole latent rows (kv_a, its norm and rope are replicated; only the
      * heads split) and pools the whole indexer keys, so the host tier keeps each paged group once
@@ -1402,7 +1379,14 @@ static void move_rows(RadCtx* c, rad_op op, rad_buf buf, int64_t width, int64_t 
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
-    Model& m = *models[rad_slot(c)];
+    if (!c || !batch) return;
+    const int rank = rad_rank(c);
+    const int slot = rad_slot(c);
+    if (rank < 0 || rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS || !models[slot]) {
+        rad_step_fail(c, "hyv4flash: rank or slot out of range or not declared");
+        return;
+    }
+    Model& m = *models[slot];
     const auto& s = m.s;
     const int64_t T = batch->n_tok, E = s.n_embd;
     /* DFly2's passes: the context pass has nothing to do (the drafter keeps no cache; what it
@@ -1490,7 +1474,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const Layer& l = m.layers[i];
         if (l.engram >= 0) {
             if (!m.engrams[(size_t)l.engram].step(c, batch)) return;
-            m.calib.after_engram(c, (int)i, T);
         }
         l.t_stream_in.step(c, brows(m.tr.h, T), T);
         if (!entered) l.hc_attn.pre(c, m.tr.h, m.tr.x, m.tr.post, T);
@@ -1528,7 +1511,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
         }
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
-        m.calib.after_front(c, (int)i, l.attn, T);
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
         if (!l.sliding && !lp.select && l.attn.ring_bound(c, batch)) lp.select = true;
@@ -1592,7 +1574,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             if (!pipe_tail || rows.ids) junction(l.j_mid);
             l.attn.tail_taps(c, rows.n);
         }
-        m.calib.after_attn(c, (int)i, rows.n);
         if (!jm) l.hc_attn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
         l.t_mid.step(c, brows(m.tr.h, rows.n), rows.n);
 
@@ -1602,7 +1583,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!jm)
             RAD_ISSUE_N(c, l.op_ffn_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(l.ffn_gain), brows(m.tr.xn, rows.n));
         l.t_ffn_in.step(c, brows(m.tr.xn, rows.n), rows.n);
-        m.calib.after_ffn_norm(c, (int)i, rows.n);
         if (pipe_tail && !rows.ids) {
             /* The pipelined prefill: piece 0's junction exposed, then piece 1's junction beside
              * piece 0's arms, then piece 0's junction beside piece 1's arms. Every piece's chain
@@ -1636,7 +1616,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             junction(l.j_end);
             l.ffn.tail_taps(c, rows.n);
         }
-        m.calib.after_ffn(c, (int)i, rows.n);
         if (!je) l.hc_ffn.post_add(c, m.tr.y, m.tr.post, m.tr.h, rows.n);
         l.proj.step(c, batch, 0, rows.n);
         l.t_cvec.step(c, brows(m.tr.h, rows.n), rows.n);
@@ -1671,7 +1650,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         brows(m.logits, batch->n_out));
         }
     }
-    m.calib.after_step(c, T);
 }
 
 /* Chained launches, with a drafter and without: the decode step is launch-bound and the rows that
@@ -1714,13 +1692,17 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
  * from its recording (or, between audits, replays the dense pass on a selecting step). */
 static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
     if (!c || !batch) return 0;
+    const int rank = rad_rank(c);
+    const int slot = rad_slot(c);
+    if (rank < 0 || rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS || !models[slot])
+        return 0;
     /* Prefill and mixed passes split their KV by the live context, which no key here carries:
      * unrecorded, as they were without this callback. */
     /* A DFly2 pass issues the same ops whatever the context (the table carries the trunk's
      * dense-or-selecting choice on the card); the context pass issues none. */
     if (batch->draft_pass) return batch->draft_pass > 0 ? 9u : 17u;
     if (batch->phase != RAD_PHASE_DECODE) return 0;
-    const StepPlan p = plan(*models[rad_slot(c)], batch);
+    const StepPlan p = plan(*models[slot], batch);
     /* The gather-or-direct head choice (P-08) changes what the step issues; the key separates it. */
     return 1u | (p.select ? 2u : 0u) | (p.nonabs ? 4u : 0u) |
            (head_reads_all_rows(batch, p) ? 8u : 0u);

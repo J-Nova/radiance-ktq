@@ -107,22 +107,26 @@ void check_probe_and_declare(void* h) {
     dfly_meta.kv("dfly_num_hidden_layers", "1");
     dfly_meta.build();
 
-    /* AUD-21 + P2-9: enc_merge, DFly2 draft_depth/draft_depth_fixed, shape_probe_ok, chain_pays. */
+    /* AUD-21 + P2-9: enc_merge, DFly2 draft_depth/draft_depth_fixed, shape_probe_ok, chain_pays,
+     * kv_stream_ok, control_vector_ok. */
     RadArchProbe p_text{};
     check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.enc_merge == 0 &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
-          p_text.shape_probe_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS,
-          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays)");
+          p_text.shape_probe_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_text.kv_stream_ok == 1 && p_text.control_vector_ok == 1,
+          "rad_arch_probe text-only fields (enc_merge=0, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_vis{};
     check(probe_fn(&vis_meta.m, &p_vis) == RAD_OK && p_vis.enc_merge == 4 &&
           p_vis.draft_depth == 0 && p_vis.draft_depth_fixed == 0 &&
-          p_vis.shape_probe_ok == 1 && p_vis.chain_pays == RAD_CHAIN_ALWAYS,
-          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays)");
+          p_vis.shape_probe_ok == 1 && p_vis.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_vis.kv_stream_ok == 1 && p_vis.control_vector_ok == 1,
+          "rad_arch_probe vision-only fields (enc_merge=4, draft_depth=0, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
     RadArchProbe p_dfly{};
     check(probe_fn(&dfly_meta.m, &p_dfly) == RAD_OK && p_dfly.enc_merge == 4 &&
           p_dfly.draft_depth == 5 && p_dfly.draft_depth_fixed == 1 &&
-          p_dfly.shape_probe_ok == 1 && p_dfly.chain_pays == RAD_CHAIN_ALWAYS,
-          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays)");
+          p_dfly.shape_probe_ok == 1 && p_dfly.chain_pays == RAD_CHAIN_ALWAYS &&
+          p_dfly.kv_stream_ok == 1 && p_dfly.control_vector_ok == 1,
+          "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
 
     /* AUD-01: declare() refuses RAD_I8 with RAD_E_UNSUPPORTED and accepts RAD_BF16. */
     RadBuildCtx ctx{};

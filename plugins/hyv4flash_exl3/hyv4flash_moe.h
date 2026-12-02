@@ -64,7 +64,7 @@ struct GatedMlp {
         RAD_ARCH_TRY(map_linear(b, dw, { nm.ckpt("%s.down_proj.weight", mp) }));
         down.mapped = true;
         const CodeForm fd = code_form(b, dw);
-        gfuse = fused_quant_on() && fd.rot && ff_w % fd.g8 == 0 && calib_dir() == nullptr &&
+        gfuse = fused_quant_on() && fd.rot && ff_w % fd.g8 == 0 &&
                 rad_op_declared(b, "gated_had_quant_i8g");
         if (gfuse) {
             Codes* cs = codes_of(b);
@@ -208,9 +208,6 @@ struct SharedSide {
     static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
 };
 
-/* The routed arm's activation codes (MoeWire::declare). */
-enum { kArmBf16 = 0, kArmE4M3 = 1, kArmI8 = 2 };
-
 /* The routed arm's planes and the shared arm's, shared by every MoE layer. */
 struct MoeWire {
     ActFP8 lat{};          /* [T, latent] latent_in's output, then the routed sum */
@@ -222,15 +219,8 @@ struct MoeWire {
     rad_buf sff = 0;       /* [T, ff_shared]; 0 while every shared arm folds (GatedMlp::declare) */
     rad_buf sout = 0;      /* [T, n] */
     MoeFP8::Wire moe{};
-    /* The routed arm's activation codes, by the experts' format (Ffn::arm): none for bf16
-     * experts; for the codebook forms (w4nl64a8h, w5nl64a8h, w6nl64a8h) the rotated E4M3 pairs of
-     * the latent (`hr`, had_quant_act_fp8) and of the clamped product (`eff`); for int8 and IQR
-     * experts their rotated int8 pairs (had_quant_act_i8g), with the product's E4M3 pair beside
-     * it for a codebook down projection behind a trellis gate_up. The latent's own E4M3 pair is
-     * declared for MoeFP8's prepared-input check and read by nothing: the routed GEMMs read `hr`. */
-    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g, int arm) {
-        /* The rank's experts and width (whole experts: n_expert_r of the full width; sliced: all
-         * of them, n_ff_exp_r wide); the router scores all of them. */
+    int declare(RadBuilder* b, Names& nm, const Shape& s, const Geom& g, int = 0) {
+        /* The rank's experts (n_expert_r of the full width); the router scores all of them. */
         const int64_t T = g.max_tok, k = s.top_k, F = s.n_ff_exp_r, L = s.latent;
         auto bf = [&](const char* n, std::initializer_list<int64_t> shape) {
             return decl_b(b, nm.f("%s", n), RAD_BF16, shape);
@@ -266,25 +256,6 @@ struct MoeWire {
         w.egu = bf("moe.expert_gate_up", { T * k, 2 * F });
         w.eff.x = bf("moe.expert_ff", { T * k, F });
         w.edn = bf("moe.expert_down", { T * k, L });
-        if (arm != kArmBf16) {
-            Geom gq = g;
-            gq.w_bf16 = false;
-            const bool i8 = arm == kArmI8;
-            /* The latent's E4M3 pair stays for every quantised arm: MoeFP8::declare refuses a wire
-             * whose latent carries no codes (P-11b checked whether it is arena nothing reads -- it
-             * is, and the block still asks for it). */
-            RAD_ARCH_TRY(lat.declare_qs(b, nm, gq, nm.f("moe.latent"), L));
-            RAD_ARCH_TRY(w.hr.declare_qs(b, nm, gq, nm.f("moe.latent_rot"), L, 0, i8, !i8));
-            w.hr.q8_fed = w.hr.q8_rot = i8;
-            /* P-11b tried to drop this E4M3 pair for an int8 arm: the fused SwiGLU writes the
-             * rotated int8 pair the down projection reads, so no op of the declared plan names it,
-             * and the plan dump counts it as arena. It stays: MoeFP8's own rule asks for it
-             * (`down_codebook_fp8` / `down_supported`, arch/common/rad_block_moe_fp8.h), which also
-             * carries the mixed recipe of an IQR gate_up behind a w6 down. Same finding as the
-             * latent's pair a few lines above -- the block is asked, the plan is not. */
-            RAD_ARCH_TRY(w.eff.declare_qs(b, nm, gq, nm.f("moe.expert_ff"), F, T * k, i8, true));
-            w.eff.q8_fed = w.eff.q8_rot = i8;
-        }
         return lat.x && routed && sgu && sout && w.logits && w.ids && w.ew && w.eoff &&
                        w.ecnt && w.sorted && w.egu && w.eff.x && w.edn
                    ? RAD_OK
@@ -340,11 +311,6 @@ struct Ffn {
         c.swiglu_limit = s.swiglu_limit;
         c.router_k = s.n_embd;
         c.no_reduce = 1;
-        /* Only a layer inside --calib-layers taps, as the trunk's CalibFull::records; without it,
-         * RADIANCE_CALIB_LAYERS decides (calib_layer_on). A layer outside keeps no per-expert Grams on
-         * the host (128 experts x 4.7 MB a layer and rank at TP4). */
-        const bool in_window = s.calib_hi > 0 ? l >= s.calib_lo && l < s.calib_hi : calib_layer_on(l);
-        c.calib = calib_dir() != nullptr && in_window ? 1 : 0;
         /* The first expert this rank maps (whole experts; the probe reads its format). */
         c.probed_expert = (int64_t)s.rank * (s.n_expert / s.world);
         src->norm = nullptr;          /* the input is the latent, prepared here */
@@ -354,39 +320,29 @@ struct Ffn {
         src->experts_gate_up = nm.ckpt("%s.experts.gate_up_proj", mp);
         src->experts_down = nm.ckpt("%s.experts.down_proj", mp);
         RAD_ARCH_TRY(MoeFP8::probe(b, nm, l, *src, &c));
+        if (!c.expert_bf16 && !c.expert_exl3i) {
+            fprintf(stderr, "radiance: hyv4flash: layer %d routed experts are served only as "
+                            "EXL3-V3 (exl3i) or plain bf16\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
         return RAD_OK;
     }
 
     /* The routed experts' placement over the ranks (PLAN §1.5), after the probe: whole experts a
-     * rank for bf16 experts (MoeFP8 serves a plain expert whole) and for a calibration run (a
-     * Hessian spans an expert's whole K: the friend's TP4 run, 128 of 512 a rank), else a slice
-     * of every expert's width in whole 128-column groups (the quantised serving form, 768 / 384 at
-     * TP2 / TP4). Every MoE layer has the same experts, so the placement is the model's.
-     * `whole`: the caller's choice by the probed format and the calibration switch. */
-    static int place(Shape& s, bool whole) {
+     * rank. Every MoE layer has the same experts, so the placement is the model's. */
+    static int place(Shape& s) {
         s.n_expert_r = s.n_expert;
         s.expert_base = 0;
         s.n_ff_exp_r = s.n_ff_exp;
         s.experts_whole = true;
         if (s.world <= 1) return RAD_OK;
-        if (whole) {
-            if (s.n_expert % s.world) {
-                fprintf(stderr, "radiance: hyv4flash: %lld routed experts do not split whole over "
-                                "%d ranks\n", (long long)s.n_expert, s.world);
-                return RAD_E_UNSUPPORTED;
-            }
-            s.n_expert_r = s.n_expert / s.world;
-            s.expert_base = (int64_t)s.rank * s.n_expert_r;
-            return RAD_OK;
-        }
-        if (s.n_ff_exp % ((int64_t)RAD_FP8_BLOCK * s.world)) {
-            fprintf(stderr, "radiance: hyv4flash: the routed experts' %lld columns do not split "
-                            "over %d ranks in whole %d-column groups\n",
-                    (long long)s.n_ff_exp, s.world, RAD_FP8_BLOCK);
+        if (s.n_expert % s.world) {
+            fprintf(stderr, "radiance: hyv4flash: %lld routed experts do not split whole over "
+                            "%d ranks\n", (long long)s.n_expert, s.world);
             return RAD_E_UNSUPPORTED;
         }
-        s.n_ff_exp_r = s.n_ff_exp / s.world;
-        s.experts_whole = false;
+        s.n_expert_r = s.n_expert / s.world;
+        s.expert_base = (int64_t)s.rank * s.n_expert_r;
         return RAD_OK;
     }
     /* A layer's routed-arm configuration for the placement. */
@@ -396,14 +352,7 @@ struct Ffn {
         c.expert_base = s.expert_base;
         c.n_ff_exp = s.n_ff_exp_r;
     }
-
-    /* The codes a layer's routed arm reads (MoeFP8::probe's format): int8 and IQR experts read
-     * rotated int8, the codebook forms rotated E4M3. */
-    static int arm(const MoeFP8::Src& src) {
-        const MoeFP8::Config& c = src.cfg;
-        if (c.expert_bf16 || c.expert_exl3i) return kArmBf16;
-        return c.expert_i8 || c.expert_iqr ? kArmI8 : kArmE4M3;
-    }
+    static int arm(const MoeFP8::Src&) { return 0; }
 
     /* G-3b: the mapped latent_in's code form (a MoE layer's first linear over the junction's xn),
      * so the junction in front can decide to write the codes. */
@@ -469,8 +418,8 @@ struct Ffn {
             MoeFP8::Wire mw = w.moe;
             mw.h = w.lat;
             mw.route = xf;
-            /* Quantised experts read their codes (MoeWire); bf16 and exl3i ones read the bf16 plane. */
-            ge.w_bf16 = (src->cfg.expert_bf16 || src->cfg.expert_exl3i) != 0;
+            /* bf16 and exl3i experts read the bf16 plane. */
+            ge.w_bf16 = true;
             RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, *src, false, false));
             RAD_ARCH_TRY(lat_out.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.n_embd,
                                          s.latent, RAD_SHARD_NONE, grp,

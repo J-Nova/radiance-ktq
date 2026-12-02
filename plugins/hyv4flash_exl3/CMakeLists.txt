@@ -7,6 +7,12 @@ rad_add_plugin(hyv4flash architectures
 )
 
 if(EXL3_BUILD_TESTS)
+  add_executable(hyv4flash_test tests/hyv4flash_test.cpp)
+  target_include_directories(hyv4flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(hyv4flash_test PRIVATE exl3_arch_common exl3_test_headers)
+  add_test(NAME hyv4flash_test COMMAND hyv4flash_test)
+  set_tests_properties(hyv4flash_test PROPERTIES LABELS "host;unit;fast")
+
   exl3_add_claim_test(hyv4flash_claim_test tests/hyv4flash_claim_test.cpp
     PLUGIN_TARGETS hyv4flash)
 
