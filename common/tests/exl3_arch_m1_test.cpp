@@ -1208,7 +1208,7 @@ static void test_moe_exl3i_width_sharded() {
         }
     }
 
-    /* 3. TP1 keeps n_row_parts == 0; EP keeps RAD_SHARD_NONE on all planes. */
+    /* 3. TP1 keeps RAD_SHARD_NONE and n_row_parts == 0; EP keeps RAD_SHARD_NONE on all planes. */
     {
         const int64_t NE = 8, F_all = 512, D = 512, TOPK = 4, ROWS = 16;
         RadBuilder b = make_gated_builder(NE, F_all, D);
@@ -1224,8 +1224,12 @@ static void test_moe_exl3i_width_sharded() {
         MoeQEXL3::Wire w = make_wire(&b, g, src.cfg);
         MoeQEXL3 moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
-        assert(b.weights[moe.xi_gu[0][0] - 1].d.n_row_parts == 0);
-        assert(b.weights[moe.xi_gu[3][0] - 1].d.n_row_parts == 0);
+        for (int p = 0; p < 4; ++p)
+            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+        for (int p = 0; p < 3; ++p)
+            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.xi_dn[p][0] - 1].d.n_row_parts == 0);
     }
     {
         const int64_t NE = 8, F_all = 512, D = 512, TOPK = 4, ROWS = 16;
@@ -1380,8 +1384,9 @@ static void test_moe_gather_q8() {
         if (expect_q8) {
             const RecIssue* gi = rad_fake::issue_of(b, cd, "moe_gather_inv_i8g");
             assert(gi && gi->opd.size() == 6);
-            assert(gi->opd[3].handle == w.gather_q8 && gi->opd[4].handle == w.gather_s8 &&
-                   gi->opd[4].cols == D / g8 && gi->opd[5].handle == w.h.x);
+            assert(gi->opd[3].handle == w.gather_q8 && gi->opd[3].rows == 4 && gi->opd[3].offset == 0);
+            assert(gi->opd[4].handle == w.gather_s8 && gi->opd[4].rows == 4 && gi->opd[4].offset == 0);
+            assert(gi->opd[5].handle == w.h.x && gi->opd[5].rows == 4 && gi->opd[5].offset == 0);
         } else {
             assert(rad_fake::issue_of(b, cd, "moe_gather_inv") != nullptr);
         }
@@ -1391,6 +1396,16 @@ static void test_moe_gather_q8() {
         RadCtx cp{};
         cp.b = &b; cp.batch = &kp->b; cp.rank = 0; cp.world = 1;
         moe.step_rows(&cp, kp->b.n_tok);
+        if (expect_q8) {
+            const RecIssue* gi1 = rad_fake::issue_of(b, cp, "moe_gather_inv_i8g", 1);
+            assert(gi1 && gi1->opd.size() == 6);
+            assert(gi1->opd[3].handle == w.gather_q8 && gi1->opd[3].rows == 8 &&
+                   gi1->opd[3].offset == 16 * D);
+            assert(gi1->opd[4].handle == w.gather_s8 && gi1->opd[4].rows == 8 &&
+                   gi1->opd[4].offset == 16 * (D / g8));
+            assert(gi1->opd[5].handle == w.h.x && gi1->opd[5].rows == 8 &&
+                   gi1->opd[5].offset == 16 * D);
+        }
         assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cp })) == 0);
     };
 

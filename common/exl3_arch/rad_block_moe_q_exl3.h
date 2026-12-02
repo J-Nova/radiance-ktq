@@ -2144,9 +2144,10 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     const int64_t half = ne / 2, D = g.n_embd, F = c.n_ff_exp;
     const bool ung = c.ungated != 0;
     const int64_t gu = ung ? 1 : 2;
-    const int sh_row = ep ? RAD_SHARD_NONE : RAD_SHARD_ROW;
-    const int sh_col = ep ? RAD_SHARD_NONE : RAD_SHARD_COL;
-    const int gu_nparts = (!ep && g.world > 1 && !ung) ? 2 : 0;
+    const bool shard_w = !ep && g.world > 1;
+    const int sh_row = shard_w ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+    const int sh_col = shard_w ? RAD_SHARD_COL : RAD_SHARD_NONE;
+    const int gu_nparts = (shard_w && !ung) ? 2 : 0;
     static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
     static const char* const dn_role[3] = { "record", "suh", "svh" };
     for (int proj = 0; proj < 2; ++proj) {
