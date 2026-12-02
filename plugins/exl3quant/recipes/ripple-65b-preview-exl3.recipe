@@ -12,7 +12,9 @@
 # Trunk linears and lm_head import EXL3-V3 trellises (codebook mad, natural rows) from <level>.
 # PeriNorms, Q/K head norms, and valres lambda scalars are kept in F32; embeddings stay BF16.
 # When --draft-model is passed, DFlash2 linears use MXFP4 (group=32, scale=e8m0), draft_head uses
-# 2-bit u2 codes with an int8 rescoring head, and drafter norms/convs/selectors stay F32/BF16.
+# 2-bit u2 codes, candidate rescoring uses exl3i_rerank directly against EXL3 output.weight at
+# TP1/TP2/TP4 (saving ~514 MiB vs a duplicate int8 rerank_head), and drafter norms/convs/selectors
+# stay F32/BF16.
 
 # -- EXL3-V3 trunk linears and output head (from <level>, all dims multiples of 128)
 blk.*.attn_q.weight                exl3i  src=<level> codebook=mad
@@ -44,7 +46,8 @@ dflash.blk.*.attn_output.weight    rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.blk.*.ffn_gate_up.weight    rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.blk.*.ffn_down.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.draft_head.weight           rtn    codes=u2 zero=u8 group=128 scale=f16 rule=search
-dflash.rerank_head.weight          rtn    codes=i8 group=128 scale=f16 clamp=sym
+# Optional (only needed when output.weight uses R16 replicated rows at TP>1):
+# dflash.rerank_head.weight        rtn    codes=i8 group=128 scale=f16 clamp=sym
 dflash.hidden_norm.weight          cast   dtype=f32
 dflash.norm.weight                 cast   dtype=f32
 dflash.sel_proj.weight             cast   dtype=bf16
