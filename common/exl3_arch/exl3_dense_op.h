@@ -45,6 +45,9 @@ struct Exl3DenseWeight {
     int codebook = EXL3I_CB_MAD;
     const char* cb_name = "mad";
     char act[EXL3_ACT_STR] = "f16";   /* the activation mode (exl3_act.h), from the container's metadata */
+
+    /* The primary weight handle read from memory during decode, for prefetch_beside. */
+    rad_weight pf_weight() const { return is_exl3 ? w_codes : w_bf16; }
 };
 
 /* The container metadata the weights' activation modes are read from (exl3_act.h keys), set for the length of one

@@ -62,6 +62,8 @@ struct AttnGatedEXL3 {
     rad_op  op_qk_kv = 0;
     int64_t qk_rows = 0;
     rad_op  op_gate_act = 0;   /* exl3_fuse.h gate: sigmoid(gate) * attn in one launch, 0 if not served */
+    bool    tree = false;      /* DFlash2 tree verification: declare attn_paged_tree */
+    rad_op  op_attn_tree = 0;  /* rad_drafter_tree: verify decode rows as trees */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
@@ -163,6 +165,20 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                      RAD_NOWEIGHTS),
                  {w.q}, {w.attn});
+
+    if (tree && op_attn && rad_op_declared(b, "attn_paged_tree")) {
+        const int64_t thi = std::min<int64_t>(g.max_tok, std::max<int64_t>(1, g.max_spec + 1));
+        op_attn_tree = rw(b, rad_decl_op(b, "attn_paged_tree",
+                                 RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
+                                            RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                            RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                            RAD_INT("block_size", RAD_KV_BLOCK),
+                                            RAD_INT("max_seqs", g.max_seqs),
+                                            RAD_INT("max_ctx", g.max_ctx),
+                                            RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_NOWEIGHTS),
+                          {w.q}, {w.attn});
+    }
 
     op_kv_store = rw(b, RAD_OP(b, "kv_store",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
@@ -267,13 +283,48 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, boo
                   brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
     }
 
-    RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                brows(w.q, T), kv_cache(kv, layer),
-                praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
-                praw(used, RAD_I32, batch->n_seq),
-                RAD_NONE, RAD_NONE,
-                praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                brows(w.attn, T));
+    int64_t D = 0, DT = 0;
+    batch_split(batch, &D, &DT);
+    const int64_t pitch = kvb ? kvb->block_table_pitch : 0;
+    const int32_t qp = batch->max_q_len_prefill > 0 ? batch->max_q_len_prefill : batch->max_q_len;
+    const bool tree_step = op_attn_tree && batch->spec_parent && batch->draft_pass == 0 && D > 0;
+    const int32_t qd = batch->phase == RAD_PHASE_MIXED && batch->max_q_len_decode > 0
+                           ? batch->max_q_len_decode : batch->max_q_len;
+    auto tree_rows = [&]() {
+        RAD_ISSUE_N(c, op_attn_tree, qd,
+                    brows(w.q, DT), kv_cache(kv, layer),
+                    praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    brows(w.attn, DT), praw(batch->spec_parent, RAD_I32, DT));
+    };
+    if (tree_step && D == batch->n_seq) {
+        tree_rows();
+    } else if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
+               batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
+        const int64_t P = batch->n_seq - D;
+        if (tree_step) tree_rows();
+        else
+            RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
+                        brows(w.q, DT), kv_cache(kv, layer),
+                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                        brows(w.attn, DT));
+        RAD_ISSUE_N(c, op_attn, g.max_tok,
+                    brows(w.q, T), kv_cache(kv, layer),
+                    praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                    praw(used ? used + D : nullptr, RAD_I32, P),
+                    RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                    brows(w.attn, T));
+    } else {
+        RAD_ISSUE_N(c, op_attn, batch->max_q_len,
+                    brows(w.q, T), kv_cache(kv, layer),
+                    praw2(table, RAD_I32, batch->n_seq, pitch),
+                    praw(used, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn, T));
+        if (tree_step) tree_rows();
+    }
 
     /* AQ: the gate's product goes straight to o's plane; else one act_mul where served, else sigmoid then mul */
     const Exl3Aq* aqo = nullptr;

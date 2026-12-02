@@ -40,6 +40,7 @@
 #endif
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash2.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #if QWEN35_EXL3_MOE
 #include "rad_block_moe_q_exl3.h"
@@ -54,6 +55,8 @@
 #include "exl3_fuse.h"
 
 #include <cassert>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +70,11 @@ using namespace qwen35_exl3;
 using namespace rad::arch;
 using namespace rad::exl3;
 
+constexpr int64_t kPrefetchBytes       = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows    = 32;
+constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
+constexpr int64_t kGdnOutPrefetchSeqs  = 4;
+
 struct Layer {
     int           full = 0;
     AttnGatedEXL3 attn;
@@ -75,7 +83,12 @@ struct Layer {
     MoeQEXL3      moe;
 #else
     MlpEXL3       mlp;
+    rad_op        op_pf_gu = 0;
+    rad_weight    pf_gu_w = 0;
 #endif
+    HcProject     proj{};
+    rad_op        op_pf_next = 0;
+    rad_weight    pf_next_w = 0;
 };
 
 #if QWEN35_EXL3_MOE
@@ -110,7 +123,7 @@ struct Model {
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
 
     /* Residual stream & activations */
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
 #if QWEN35_EXL3_MOE
     /* the routed arm's buffers (qwen35_fp8.cpp's names, the block's wire): the routing is
      * step-tall, the routed planes a pass tall (the block's rule), the shared expert's
@@ -150,6 +163,7 @@ struct Model {
     /* ---- the DFlash2 drafter (arch/common/rad_block_dflash2.h), as qwen35_fp8: its block, KV group and wire,
      * and the trunk's taps (the residual stream after each named layer, copied into its column of dflash_src) */
     bool          have_df = false;
+    bool          tree = false;
     Dflash2       df{};
     Dflash2::Wire dfw{};
     bool          have_df1 = false;
@@ -207,9 +221,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     Dflash2::Config dc{};
     dc.short_block = 1;   /* rad_drafter_short_block below */
-    dc.prefetch    = 0;
+    dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
+    {
+        const long long tb = dflash_block(meta);
+        if (m.tree && tb > 1) {
+            dc.block      = tb;
+            dc.tree_nodes = ctx->max_spec;
+        }
+    }
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
     dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
     dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
@@ -322,16 +343,18 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* No copy and an exl3i head: exl3i_rerank rescores the candidates against the trunk's own
      * output.weight, read where exl3i_dense's layout put it (the same stored form, so no byte more of VRAM): the value
      * exl3i_dense's decode form -- what scores the verify rows -- writes at that row, to f32 rounding
-     * (include/exl3i_rerank.h). Only where a kernel serves it, at tp 1 (an R16 head serves whole, but the rerank
-     * kernel does not take a replicated head's geometry); the test pin rerank_off (Exl3TestPins)
-     * keeps the coarse head's own scores. */
-    if (!m.df.w_lm && m.wt_head.is_exl3i && dg.world <= 1 && rad_op_declared(b, EXL3I_OP_RERANK)) {
+     * (include/exl3i_rerank.h). Only where a kernel serves it (TP1, or TP2/TP4 when the draft head is
+     * vocab-sharded); the test pin rerank_off (Exl3TestPins) keeps the coarse head's own scores. */
+    const bool dh_shard = Dflash2::head_sharded(dg);
+    if (!m.df.w_lm && m.wt_head.is_exl3i && (dh_shard || dg.world <= 1) && rad_op_declared(b, EXL3I_OP_RERANK)) {
         if (!exl3_test_pins().rerank_off) {
             const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
-            RadParam rp[] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2::kRerankR), RAD_INT("N", m.g.n_vocab),
-                              RAD_INT("K", m.g.n_embd), RAD_STR("rate", m.wt_head.rate),
-                              RAD_STR("codebook", m.wt_head.cb_name) };
-            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, 6, hw, 3);
+            RadParam rp[7] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2::kRerankR),
+                               RAD_INT("N", m.wt_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
+                               RAD_INT("K", m.g.n_embd), RAD_STR("rate", m.wt_head.rate),
+                               RAD_STR("codebook", m.wt_head.cb_name),
+                               RAD_INT("vocab_off", m.wt_head.replicated ? 0 : m.g.vocab_off) };
+            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
             if (o && rad_op_resolved(b, o)) {
                 m.df.op_rr_ext = o;
                 for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
@@ -358,16 +381,23 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (m.df.op_rr_ext) {
-        const rad_buf rd[2] = { dw.sel_h, dw.cand }, wr[2] = { dw.cand, dw.unary };
-        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
-        rad_op_writes(b, m.df.op_rr_ext, wr, 2);
-    }
-    if (Dflash2::head_sharded(dg)) {
+    if (dh_shard) {
         dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
         dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
     }
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
+    if (m.df.op_rr_ext) {
+        const rad_buf rd[2] = { dw.sel_h, dw.cand };
+        const rad_buf wr[3] = { dw.cand, dw.unary, dw.dpair };
+        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
+        rad_op_writes(b, m.df.op_rr_ext, wr, dh_shard ? 3 : 2);
+    }
+    const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
+    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
+    if (m.tree) {
+        dc.tree      = true;
+        dc.tree_temp = 1.25;
+        dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
+    }
 
     if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
         if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
@@ -390,6 +420,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;
+    m.tree = m.df.cfg.tree;
+    if (!m.tree && nodes != dc.steps()) {
+        fprintf(stderr, "radiance: a DFlash2 tree of %lld nodes needs dflash_tree, which no library "
+                        "serves here; the block's chain is %lld\n", (long long)nodes,
+                (long long)dc.steps());
+        return RAD_E_UNSUPPORTED;
+    }
 
     RadDrafterDecl drf{};
     drf.name           = "dflash2";
@@ -397,7 +434,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     drf.depth          = ctx->max_spec;
     drf.block          = dc.block;
     drf.proposal       = dw.tokens;
-    drf.proposal_pitch = dc.steps();
+    drf.proposal_pitch = nodes;
     drf.window         = dc.window;
     drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id",
                                                 rad_meta_geti(meta, "draft.mask_token_id", -1));
@@ -408,6 +445,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         return RAD_E_FORMAT;
     }
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.tree) {
+        RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
+        rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
+                    "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
+                 dc.tree_temp, (long long)dc.block, (long long)nodes + 1);
+    }
     if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
@@ -439,6 +482,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->state_f16_ok = 1;
+    out->control_vector_ok = 1;
     const int kind = dflash_kind(meta);
     if (kind == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
@@ -451,6 +496,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
+#if !QWEN35_EXL3_MOE
+        out->tree_pays = 1;
+#endif
         return RAD_OK;
     }
     if (kind == 1) {
@@ -714,7 +762,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     RadKVGroupDecl sd{};
     sd.kind         = RAD_KV_LINEAR;
-    sd.dtype        = RAD_F32;
+    sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+    if (sd.dtype == RAD_F16) rad_note(b, "GDN state cache f16 (--state-cache-dtype f16)");
     sd.n_head_kv    = gc.n_head_v;
     sd.state_dim[0] = gc.head_v;
     sd.state_dim[1] = gc.head_k;
@@ -813,6 +862,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
     /* Media: the vision tower (rad_block_vit.h, bf16) and the scatter of its rows into x (MediaRows), as qwen35_bf16
      * declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
@@ -1082,9 +1132,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if QWEN35_EXL3_MOE
     m.norms.resize((size_t)m.n_main);
 #endif
+    const long long tb = dflash_block(meta);
+    const long long tree_chain = (tb > 1 ? tb : 8) - 1;
+    const bool tree_want = !QWEN35_EXL3_MOE && ctx->max_spec > tree_chain && m.n_taps > 0 &&
+                           dflash_kind(meta) == 2 && ctx->draft_tree != 0;
+    bool tree_all = tree_want;
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.attn.tree = lay.gdn.tree = tree_want;
 
         const char* pre = "model.language_model.layers";
         if (lay.full) {
@@ -1114,6 +1170,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lc.ab_rows = m.ab_rows[(size_t)l];
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs));
         }
+        if (tree_want && !(lay.full ? lay.attn.op_attn_tree : lay.gdn.op_cr_tree))
+            tree_all = false;
 
 #if QWEN35_EXL3_MOE
         /* the routed layer: the plugin's norm leg (ext_in, Src::norm null -- the block reads h
@@ -1151,7 +1209,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const bool fold = false;   /* ext_in: the plugin's norm owns the fold */
             bool tap = false;
             for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)l;
-            const bool add_out = !(m.defer_add && !tap);
+            const bool steered = m.b_proj_on && ctx->cvec && ctx->cvec->dir && ctx->cvec->scales &&
+                                 l > 0 && l < ctx->cvec->n_layers && l < g.n_layer &&
+                                 ctx->cvec->scales[(size_t)l] != 0.0f;
+            const bool add_out = !(m.defer_add && !tap && !steered);
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, add_out));
         }
 #else
@@ -1162,6 +1223,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
 #endif
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
+    }
+    if (tree_want && !tree_all)
+        rad_note(b, "DFlash2 tree: no library serves tree attention or GDN tree fold for every layer; proposing a chain");
+    m.tree = tree_all;
+
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (int64_t l = 0; l < m.n_main; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+#if !QWEN35_EXL3_MOE
+            lay.pf_gu_w  = lay.mlp.wt_gate_up.pf_weight();
+            lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, kPrefetchBytes);
+#endif
+            if (!lay.full) {
+                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(), kGdnOutPrefetchBytes);
+                lay.gdn.pf_out_rows = kPrefetchStepRows;
+                lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
+            }
+            if (l + 1 < m.n_main) {
+                const Layer& nx = m.layers[(size_t)l + 1];
+                lay.pf_next_w  = nx.full ? nx.attn.wt_qg.pf_weight() : nx.gdn.wt_in.pf_weight();
+                lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
+            }
+        }
     }
     /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved (the MTP head's prologue joins
      * the count where it declares, below) */
@@ -1443,19 +1529,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
 
     /* pend: the last block left its residual add (x += h) to the next norm (exl3_fuse.h addnorm) */
+    const int64_t pf_h =
+        batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows ? 1 : INT64_MAX;
     bool pend = false;
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
         if (l.full) l.attn.step(c, batch, pend, m.defer_add);
         else        l.gdn.step(c, batch, pend, m.defer_add);
-        /* a tapped layer finishes x itself: the tap reads it */
+        /* a tapped or steered layer finishes x itself: the tap or projection reads it */
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
+        const bool defer_here = m.defer_add && !tap && !l.proj.steered();
 #if QWEN35_EXL3_MOE
         /* The routed layer: fold any pending residual add from the attention/GDN block into the
-         * plugin's norm leg, then run the routed experts and shared arm. Untapped layers defer the
-         * MoE residual add into the next block's add_rmsnorm or exl3i_actq(res=1) when defer_add is
-         * active; tapped layers finish x in place so op_tap reads the completed residual stream. */
+         * plugin's norm leg, then run the routed experts and shared arm. Untapped unsteered layers
+         * defer the MoE residual add into the next block's add_rmsnorm or exl3i_actq(res=1) when
+         * defer_add is active; tapped or steered layers finish x in place. */
         {
             const MoeNorm& mn = m.norms[(size_t)li];
             const Exl3Aq no_aq{};   /* the routed build's norm has no AQ site */
@@ -1463,11 +1552,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
                           no_aq, m.b_x, m.b_h, mn.w);
             l.moe.step(c, batch);
         }
-        pend = m.defer_add && !tap;
 #else
-        l.mlp.step(c, batch, m.defer_add, m.defer_add && !tap);
-        pend = m.defer_add && !tap;
+        prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, pf_h);
+        l.mlp.step(c, batch, m.defer_add, defer_here);
 #endif
+        prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
+        l.proj.step(c, batch, 0, batch->n_tok);
+        pend = defer_here;
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] != (int)li) continue;

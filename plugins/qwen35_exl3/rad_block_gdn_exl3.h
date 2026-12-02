@@ -91,6 +91,11 @@ struct GdnEXL3 {
     /* exl3_fuse.h gdn: conv update + recurrent update in one launch at decode, up to cr_rows tokens a sequence */
     rad_op  op_cr = 0;
     int64_t cr_rows = 0;
+    bool    tree = false;
+    rad_op  op_cr_tree = 0;
+    int64_t cr_tree_rows = 0;
+    rad_op  op_pf_out = 0;
+    int64_t pf_out_rows = 0, pf_out_seqs = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
@@ -282,6 +287,24 @@ inline int GdnEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             cr_rows = hi;
         }
     }
+    if (tree && g.max_spec > 0 && rad_op_declared(b, "gdn_conv_recurrent_update_tree")) {
+        const int64_t hi = g.max_tok < 16 ? g.max_tok : 16;
+        if (g.max_spec + 1 <= hi) {
+            const rad_op o = RAD_OP(b, "gdn_conv_recurrent_update_tree",
+                                    RAD_PARAMS(RAD_RANGE("q_len", 1, hi), RAD_INT("head_k", cfg.head_k),
+                                               RAD_INT("head_v", cfg.head_v), RAD_INT("conv_width", cfg.conv_width),
+                                               RAD_INT("n_head_v", cfg.n_head_v), RAD_F64("scale", q_scale),
+                                               RAD_F64("eps", g.eps), RAD_STR("act", "silu"),
+                                               RAD_STR("state_form", "anchor")),
+                                    RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias, w_out_norm));
+            if (o && rad_op_resolved(b, o)) {
+                op_cr_tree = rw(b, o, fused ? std::initializer_list<rad_buf>{w.in, w.ab, w.z}
+                                            : std::initializer_list<rad_buf>{w.in, w.a, w.b, w.z},
+                                {w.o});
+                cr_tree_rows = hi;
+            }
+        }
+    }
 
     /* out_proj has a single consumer with no fusable pre-op: skip Exl3Aq so T=1 decode keeps
      * exl3i_dense's single-launch nt_pass DOT above K2 and prefill uses built-in actq. */
@@ -341,7 +364,29 @@ inline void GdnEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defe
     const int64_t PT = T - DT;
     const int64_t v_dim = cfg.v_dim();
 
-    if (D > 0 && op_cr && qd <= cr_rows) {
+    if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
+        if (prefetch_lane0()) {
+            RAD_ISSUE(c, op_pf_out, RAD_W(wt_out.pf_weight()));
+        } else {
+            if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK)
+                RAD_ISSUE(c, op_pf_out, RAD_W(wt_out.pf_weight()));
+            rad_lane(c, 0);
+        }
+    }
+
+    if (D > 0 && op_cr_tree && batch->spec_parent && batch->draft_pass == 0 &&
+        qd <= cr_tree_rows) {
+        RAD_ISSUE_N(c, op_cr_tree, qd,
+                    brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
+                    praw(cv_idx, RAD_I32, D),
+                    ga(DT), gb(DT),
+                    RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
+                    praw(batch->cu_seqlens, RAD_I32, D + 1),
+                    brows(w.z, DT), RAD_W(w_out_norm), brows(w.o, DT),
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->spec_parent, RAD_I32, DT));
+    } else if (D > 0 && op_cr && qd <= cr_rows) {
         RAD_ISSUE_N(c, op_cr, qd,
                     brows(w.in, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
                     praw(cv_idx, RAD_I32, D),
