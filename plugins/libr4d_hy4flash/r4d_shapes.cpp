@@ -854,8 +854,7 @@ extern "C" int r4d_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
                              opd((uint32_t)RAD_I32, nl + 1),
                              opd((uint32_t)RAD_I32, nl),
                              opd((uint32_t)RAD_BF16, M, 1),
-                             opd((uint32_t)RAD_I32, M * k),
-                             opd_none() /* w2 -- optional */ };
+                             opd((uint32_t)RAD_I32, M * k) };
     R4D_PICK(l);
 }
 extern "C" int r4d_shape_dsa_pool(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

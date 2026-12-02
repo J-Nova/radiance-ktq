@@ -1143,15 +1143,10 @@ struct Dfly {
                                   rad_weight gain, rad_buf in, rad_buf out, rad_buf q8,
                                   rad_buf s8, int64_t grp) {
         if (!rad_op_declared(b, "rmsnorm_had_quant_i8g")) return 0;
-        rad_op h = chain_q8_on()
-            ? mk(b, "rmsnorm_had_quant_i8g",
-                 { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                   RAD_INT("group", grp), RAD_STR("dtype", "bf16"), RAD_INT("chained", 1) },
-                 { gain }, { in }, { q8, s8, out })
-            : mk(b, "rmsnorm_had_quant_i8g",
-                 { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                   RAD_INT("group", grp), RAD_STR("dtype", "bf16") },
-                 { gain }, { in }, { q8, s8, out });
+        rad_op h = mk(b, "rmsnorm_had_quant_i8g",
+                      { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
+                        RAD_INT("group", grp), RAD_STR("dtype", "bf16") },
+                      { gain }, { in }, { q8, s8, out });
         return optional_op(b, h);
     }
     /* Whether `p` quantises its input itself (an int8 plan of its own, not a fed one), into the

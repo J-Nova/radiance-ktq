@@ -1791,16 +1791,6 @@ static const RadParamSpec pRmsNormQuantFp8[] = {
     { "dtype", RAD_P_STR, RAD_REQUIRED },
     P_F64O("wadd"),
 };
-/* rmsnorm_had_quant_i8g's: `chained` as had_quant_act_i8g's. */
-static const RadParamSpec pRmsNormHadQuantI8g[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-    P_INTO("chained"),
-};
 static const RadOperandSpec oRmsNormQuantFp8[] = {
     { "x",        RAD_OPD_IN,     0 },
     { "residual", RAD_OPD_INOUT,  1 },   /* present = the fused_add_rms_norm form */
@@ -2335,9 +2325,7 @@ static const RadOperandSpec oRouterSigmoidScatter[] = {
     { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
     { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 },
     { "expert_count", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_OUT, 1 },
-    { "inverse", RAD_OPD_OUT, 1 },
-    /* The layer's W2 control block (abi/rad_w2.h): present, the launch ends with the plan. */
-    { "w2", RAD_OPD_INOUT, 1 }
+    { "inverse", RAD_OPD_OUT, 1 }
 };
 /* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */
@@ -4254,7 +4242,7 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("rmsnorm_quant_fp8", pRmsNormQuantFp8, oRmsNormQuantFp8,
            "RMS norm and the fp8 activation quantiser in one pass over the row. The bf16 norm "
            "output the unfused pair wrote is still written, and the codes are taken over it."),
-    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormHadQuantI8g, oRmsNormQuantFp8,
+    SCHEMA("rmsnorm_had_quant_i8g", pRmsNormQuantFp8, oRmsNormQuantFp8,
            "rmsnorm_quant_fp8 with had_quant_act_i8g's quantiser on its pass: a `group`-wide "
            "Hadamard of the bf16 norm output, then int8 codes per (row, `group`). `out_bf16` "
            "receives the UNROTATED norm output. Pairs only with an i8 weight stored rotated "
@@ -6106,9 +6094,6 @@ static const RadConstraint cArRmsNormQuantFp8[] = {
  * (which also gives the all-reduce's 16B words). */
 static const RadConstraint cRmsNormHadQuantI8g[] = {
     C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cRmsNormHadQuantI8gCh[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"), C_EQ("chained", 1),
 };
 static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -9312,15 +9297,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
   r4d_shape_rmsnorm_had_quant_i8g },
 
-{ "rmsnorm_had_quant_i8g_chained", "rmsnorm_had_quant_i8g", "quant",
-  "rmsnorm_had_quant_i8g, launched in its chained form at decode heights",
-  "rmsnorm_had_quant_i8g's, and `chained` 1",
-  "rmsnorm_had_quant_i8g's bytes",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1,
-  ROW(cRmsNormHadQuantI8gCh), NOTUNE,
-  nullptr, nullptr, r4d_rad_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr,
-  r4d_shape_rmsnorm_had_quant_i8g },
-
 { "rmsnorm_had_quant_iq8r", "rmsnorm_had_quant_i8g", "quant",
   "rmsnorm_had_quant_i8g at IQ8R's group: each 128-wide half of a 256-column group rotated on its "
   "own, one int8 scale for the pair",
@@ -10234,7 +10210,7 @@ extern "C" int rad_kernel_chain(int i) {
         /* the 128-group rotated int8 and E4M3 quantisers where the architecture asks for their chained
          * forms (`chained` 1): Hy4-flash's int8 trunk, every GEMM around them chained (gpu-mini
          * int8 decode 0.86 -> 0.75 ms a token at TP1) */
-        "had_quant_act_i8g_chained", "rmsnorm_had_quant_i8g_chained", "had_quant_act_fp8_chained",
+        "had_quant_act_i8g_chained", "rmsnorm_had_quant_i8g", "had_quant_act_fp8_chained",
         /* MoE inverse gather, QSA pool tail/select, and i8 KV store kernels with chain wrappers */
         "moe_gather_inv_i8g", "qsa_work_pool_tail_bf16", "hy4_qsa_select_bf16",
         "hy4_kv_store_i8", "hy4_kv_store_streamed_i8",
