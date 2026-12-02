@@ -193,6 +193,14 @@ inline bool shared_side_on() {
     return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
+/* Force whole-expert EP placement over width-sharding when either env toggle is "1". */
+inline bool experts_whole_env() {
+    const char* hy4 = std::getenv("RADIANCE_HY4_EXPERTS_WHOLE");
+    if (hy4 && std::strcmp(hy4, "1") == 0) return true;
+    const char* gen = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return gen && std::strcmp(gen, "1") == 0;
+}
+
 /* The shared arm's stages for MoeFP8's `side` (SideOps): through stage k at at(k), whatever is
  * left at flush(). */
 struct SharedSide {
@@ -311,8 +319,12 @@ struct Ffn {
         c.swiglu_limit = s.swiglu_limit;
         c.router_k = s.n_embd;
         c.no_reduce = 1;
-        /* The first expert this rank maps (whole experts; the probe reads its format). */
-        c.probed_expert = (int64_t)s.rank * (s.n_expert / s.world);
+        /* The first expert this rank maps: expert 0 when width-sharding is eligible, else this
+         * rank's first EP expert. */
+        c.probed_expert =
+            (s.world > 1 && s.n_ff_exp % (128 * s.world) == 0 && !experts_whole_env())
+                ? 0
+                : (int64_t)s.rank * (s.n_expert / s.world);
         src->norm = nullptr;          /* the input is the latent, prepared here */
         src->router = nm.ckpt("%s.gate.weight", mp);
         src->router_bias = nm.ckpt("%s.gate.e_score_correction_bias", mp);
@@ -328,14 +340,22 @@ struct Ffn {
         return RAD_OK;
     }
 
-    /* The routed experts' placement over the ranks (PLAN §1.5), after the probe: whole experts a
-     * rank. Every MoE layer has the same experts, so the placement is the model's. */
-    static int place(Shape& s) {
+    /* The routed experts' placement over the ranks, after the probe: width-sharded across ranks
+     * when every MoE layer uses EXL3-V3 and n_ff_exp divides 128 * world, else whole experts per
+     * rank. */
+    static int place(Shape& s, bool exl3i = false) {
         s.n_expert_r = s.n_expert;
         s.expert_base = 0;
         s.n_ff_exp_r = s.n_ff_exp;
         s.experts_whole = true;
         if (s.world <= 1) return RAD_OK;
+        if (exl3i && s.n_ff_exp % (128 * s.world) == 0 && !experts_whole_env()) {
+            s.experts_whole = false;
+            s.n_expert_r = s.n_expert;
+            s.expert_base = 0;
+            s.n_ff_exp_r = s.n_ff_exp / s.world;
+            return RAD_OK;
+        }
         if (s.n_expert % s.world) {
             fprintf(stderr, "radiance: hyv4flash: %lld routed experts do not split whole over "
                             "%d ranks\n", (long long)s.n_expert, s.world);

@@ -342,12 +342,13 @@ void test_exl3_recipe_u5_exl3i_dfly_iq8r_tp2() {
             }
             assert(has_iq8r_quant);
 
-            /* Verify whole-expert placement at TP2. */
+            /* Verify width-sharded placement at TP2. */
             if (world == 2) {
                 const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
-                assert(mdl.s.experts_whole);
-                assert(mdl.s.n_expert_r == 2);
-                assert(mdl.s.expert_base == rank * 2);
+                assert(!mdl.s.experts_whole);
+                assert(mdl.s.n_expert_r == 4);
+                assert(mdl.s.expert_base == 0);
+                assert(mdl.s.n_ff_exp_r == 256);
             }
 
             auto dec = rad_fake::kit(b, { 1, 1 }, {});
@@ -832,6 +833,212 @@ void test_k19_moe_gather_inv_i8g() {
     restore_env();
 }
 
+void test_width_sharded_moe_placement_and_fallbacks() {
+    std::printf("[TEST] Width-sharded EXL3-V3 MoE placement (TP2/TP4 + env/mixed/bf16 fallbacks)...\n");
+    const char* prev_hy4 = std::getenv("RADIANCE_HY4_EXPERTS_WHOLE");
+    const bool had_hy4 = prev_hy4 != nullptr;
+    const std::string saved_hy4 = had_hy4 ? prev_hy4 : "";
+    const char* prev_gen = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    const bool had_gen = prev_gen != nullptr;
+    const std::string saved_gen = had_gen ? prev_gen : "";
+    auto restore_env = [&]() {
+        if (had_hy4) setenv("RADIANCE_HY4_EXPERTS_WHOLE", saved_hy4.c_str(), 1);
+        else unsetenv("RADIANCE_HY4_EXPERTS_WHOLE");
+        if (had_gen) setenv("RADIANCE_EXPERTS_WHOLE", saved_gen.c_str(), 1);
+        else unsetenv("RADIANCE_EXPERTS_WHOLE");
+    };
+    unsetenv("RADIANCE_HY4_EXPERTS_WHOLE");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
+    /* 1. Ffn::place checks with Hy4-flash dimensions (n_expert=512, n_ff_exp=1536). */
+    auto make_place_shape = [](int world, int rank, int64_t n_ff_exp = 1536) {
+        hyv4flash::Shape s{};
+        s.world = world;
+        s.rank = rank;
+        s.n_expert = 512;
+        s.n_ff_exp = n_ff_exp;
+        return s;
+    };
+    {
+        auto s2 = make_place_shape(2, 1);
+        assert(hyv4flash::Ffn::place(s2, true) == RAD_OK);
+        assert(!s2.experts_whole && s2.n_expert_r == 512 && s2.n_ff_exp_r == 768 && s2.expert_base == 0);
+
+        auto s4 = make_place_shape(4, 3);
+        assert(hyv4flash::Ffn::place(s4, true) == RAD_OK);
+        assert(!s4.experts_whole && s4.n_expert_r == 512 && s4.n_ff_exp_r == 384 && s4.expert_base == 0);
+
+        auto s_bf = make_place_shape(2, 1);
+        assert(hyv4flash::Ffn::place(s_bf, false) == RAD_OK);
+        assert(s_bf.experts_whole && s_bf.n_expert_r == 256 && s_bf.n_ff_exp_r == 1536 && s_bf.expert_base == 256);
+
+        auto s_ndiv = make_place_shape(4, 2, 768);
+        assert(hyv4flash::Ffn::place(s_ndiv, true) == RAD_OK);
+        assert(s_ndiv.experts_whole && s_ndiv.n_expert_r == 128 && s_ndiv.n_ff_exp_r == 768 && s_ndiv.expert_base == 256);
+
+        setenv("RADIANCE_HY4_EXPERTS_WHOLE", "1", 1);
+        auto s_hy4w = make_place_shape(2, 1);
+        assert(hyv4flash::Ffn::place(s_hy4w, true) == RAD_OK);
+        assert(s_hy4w.experts_whole && s_hy4w.n_expert_r == 256 && s_hy4w.n_ff_exp_r == 1536 && s_hy4w.expert_base == 256);
+        unsetenv("RADIANCE_HY4_EXPERTS_WHOLE");
+
+        setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+        auto s_genw = make_place_shape(2, 1);
+        assert(hyv4flash::Ffn::place(s_genw, true) == RAD_OK);
+        assert(s_genw.experts_whole && s_genw.n_expert_r == 256 && s_genw.n_ff_exp_r == 1536 && s_genw.expert_base == 256);
+        unsetenv("RADIANCE_EXPERTS_WHOLE");
+    }
+
+    /* 2. Full declare + step with real Hy4 routed dimensions (E=512, top_k=16, F=1536, latent=512). */
+    Hy4Meta hm;
+    hm.build(false, false, false);
+    hm.m.n_expert = 512;
+    hm.m.n_expert_used = 16;
+    hm.set("num_experts_per_tok", "16");
+    hm.set("moe_intermediate_size", "1536");
+    RadModelMeta* meta = hm.refresh();
+
+    auto set_exl3_1536 = [](RadBuilder& b) {
+        add_exl3_recipe_encs(b);
+        RadEncoding exl_gu{}, exl_dn{};
+        assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 1, 3072, 512, &exl_gu) == RAD_OK);
+        assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 0, 512, 1536, &exl_dn) == RAD_OK);
+        for (auto& kv : b.encs) {
+            if (kv.first == "ffn_gate_up_exps.") kv.second = exl_gu;
+            if (kv.first == "ffn_down_exps.") kv.second = exl_dn;
+        }
+    };
+
+    for (int world : { 2, 4 }) {
+        const int ranks[2] = { 0, world - 1 };
+        for (int rank : ranks) {
+            RadBuilder b{};
+            b.kv_block = 4;
+            set_exl3_1536(b);
+
+            RadBuildCtx ctx = rad_fake::build_ctx(rank, world);
+            assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+            const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+            const int64_t F = 1536 / world;
+            assert(!mdl.s.experts_whole);
+            assert(mdl.s.n_expert_r == 512);
+            assert(mdl.s.expert_base == 0);
+            assert(mdl.s.n_ff_exp_r == F);
+
+            const auto& moe = mdl.layers[1].ffn.moe;
+            assert(moe.c.probed_expert == 0);
+            assert(moe.c.n_expert == 512 && moe.c.n_expert_all == 512 && moe.c.n_ff_exp == F);
+            assert((int)moe.xi_gu[0].size() == 512 && (int)moe.xi_dn[0].size() == 512);
+            for (int idx : { 0, 511 }) {
+                const RecWeight& gu_rec = b.weights[moe.xi_gu[0][(size_t)idx] - 1];
+                const RecWeight& gu_suh = b.weights[moe.xi_gu[1][(size_t)idx] - 1];
+                const RecWeight& gu_su1 = b.weights[moe.xi_gu[2][(size_t)idx] - 1];
+                const RecWeight& gu_svh = b.weights[moe.xi_gu[3][(size_t)idx] - 1];
+                assert(gu_rec.d.shard == RAD_SHARD_ROW && gu_rec.d.n_row_parts == 2);
+                assert(gu_rec.d.row_parts[0] == F / 16 && gu_rec.d.row_parts[1] == F / 16);
+                assert(gu_suh.d.shard == RAD_SHARD_NONE && gu_suh.d.n_row_parts == 0);
+                assert(gu_su1.d.shard == RAD_SHARD_NONE && gu_su1.d.n_row_parts == 0);
+                assert(gu_svh.d.shard == RAD_SHARD_ROW && gu_svh.d.n_row_parts == 2);
+                assert(gu_svh.d.row_parts[0] == F && gu_svh.d.row_parts[1] == F);
+
+                const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)idx] - 1];
+                const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)idx] - 1];
+                const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)idx] - 1];
+                assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
+                assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0);
+                assert(dn_svh.d.shard == RAD_SHARD_NONE && dn_svh.d.n_row_parts == 0);
+            }
+            assert(!b.notes.empty() &&
+                   b.notes.back().find("experts sliced per rank") != std::string::npos);
+
+            auto dec = rad_fake::kit(b, { 1, 1 }, {});
+            auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, rank, world));
+            CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, rank, world));
+        }
+    }
+
+    /* 3. RADIANCE_HY4_EXPERTS_WHOLE=1 forces EP fallback at TP2. */
+    {
+        setenv("RADIANCE_HY4_EXPERTS_WHOLE", "1", 1);
+        RadBuilder b{};
+        b.kv_block = 4;
+        set_exl3_1536(b);
+
+        RadBuildCtx ctx = rad_fake::build_ctx(1, 2);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+        assert(mdl.s.experts_whole);
+        assert(mdl.s.n_expert_r == 256);
+        assert(mdl.s.expert_base == 256);
+        assert(mdl.s.n_ff_exp_r == 1536);
+
+        const auto& moe = mdl.layers[1].ffn.moe;
+        assert(moe.c.probed_expert == 256);
+        for (int p = 0; p < 4; ++p)
+            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+        for (int p = 0; p < 3; ++p)
+            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
+        assert(!b.notes.empty() &&
+               b.notes.back().find("experts whole per rank") != std::string::npos);
+
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 1, 2));
+        unsetenv("RADIANCE_HY4_EXPERTS_WHOLE");
+    }
+
+    /* 4. Mixed BF16/EXL3 and all-BF16 experts preserve experts_whole == true at TP2. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "blk.2.ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "blk.2.ffn_down_exps.", make_bf16_enc() });
+        RadEncoding exl_gu{}, exl_dn{};
+        assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 1, 3072, 512, &exl_gu) == RAD_OK);
+        assert(exl3i_encoding_make(80, EXL3I_CB_MAD, 0, 512, 1536, &exl_dn) == RAD_OK);
+        b.encs.push_back({ "ffn_gate_up_exps.", exl_gu });
+        b.encs.push_back({ "ffn_down_exps.", exl_dn });
+        b.encs.push_back({ ".", make_bf16_enc() });
+
+        RadBuildCtx ctx = rad_fake::build_ctx(1, 2);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+        assert(mdl.s.experts_whole);
+        assert(mdl.s.n_expert_r == 256);
+        assert(mdl.s.expert_base == 256);
+        assert(mdl.s.n_ff_exp_r == 1536);
+        assert(mdl.layers[1].ffn.moe.c.expert_exl3i == 1);
+        assert(mdl.layers[2].ffn.moe.c.expert_bf16 == 1);
+        assert(mdl.layers[3].ffn.moe.c.expert_exl3i == 1);
+
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 1, 2));
+    }
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+
+        RadBuildCtx ctx = rad_fake::build_ctx(1, 2);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+        assert(mdl.s.experts_whole);
+        assert(mdl.s.n_expert_r == 256);
+        assert(mdl.s.expert_base == 256);
+        assert(mdl.s.n_ff_exp_r == 1536);
+
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 1, 2));
+    }
+
+    restore_env();
+}
+
 }  /* namespace */
 
 int main() {
@@ -843,6 +1050,7 @@ int main() {
     test_control_vector_hc_project();
     test_probe_reset_and_step_pass_key_guards();
     test_k19_moe_gather_inv_i8g();
+    test_width_sharded_moe_placement_and_fallbacks();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

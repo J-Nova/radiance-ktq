@@ -1109,12 +1109,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The routed arms' format, before any buffer (MoeFP8::probe maps each probed expert). */
     std::vector<MoeFP8::Src> msrc((size_t)s.n_layer);
-    for (int l = 0; l < (int)s.n_layer; ++l)
-        if (s.is_moe[(size_t)l])
+    bool any_moe = false;
+    for (int l = 0; l < (int)s.n_layer; ++l) {
+        if (s.is_moe[(size_t)l]) {
+            any_moe = true;
             RAD_ARCH_TRY(Ffn::probe(b, nm, s, l, &msrc[(size_t)l]));
-    /* bf16 and exl3i experts stay whole on a rank (Ffn::place); the probe read layer l's first
-     * expert this rank maps. */
-    RAD_ARCH_TRY(Ffn::place(s));
+        }
+    }
+    bool all_exl3i = any_moe;
+    for (int l = 0; l < (int)s.n_layer; ++l)
+        if (s.is_moe[(size_t)l] && !msrc[(size_t)l].cfg.expert_exl3i) all_exl3i = false;
+    /* Width-shard EXL3-V3 routed experts across ranks when eligible; keep EP otherwise. */
+    RAD_ARCH_TRY(Ffn::place(s, all_exl3i));
     for (int l = 0; l < (int)s.n_layer; ++l)
         if (s.is_moe[(size_t)l]) Ffn::apply(s, msrc[(size_t)l].cfg);
 
@@ -1309,7 +1315,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              vit ? "served" : vit_weights ? "declared (not served)" : "left out",
              s.world, s.rank, (long long)s.sparse_r.heads, (long long)s.sparse.heads,
              (long long)s.sliding_r.heads, (long long)s.sliding.heads,
-             s.world == 1 ? "all" : s.experts_whole ? "whole per rank" : "sliced per rank",
+             s.world == 1        ? "all"
+             : s.experts_whole   ? "whole per rank"
+                                 : nm.f("sliced per rank (ff=%lld/rank)", (long long)s.n_ff_exp_r),
              taps_on() ? ", debug taps" : "");
     return RAD_OK;
 }
