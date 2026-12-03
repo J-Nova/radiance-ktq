@@ -12,7 +12,7 @@
 //      in a band declared at 2048, y bf16 / f16 / f32, a f16 / bf16 with a padded pitch, the GDN ssm_out input
 //      [T, 48, 128], the stacked seam, groups a8t / a8g256 / a8g512 / a8g1024, K2..K8 and fractional / sub-1 rates,
 //      several chunks (pin A8_CHUNK_MB), two scratch sizes byte-identical, a replay byte-identical, finite outputs;
-//      below 512 rows the A8 row's output byte-identical to the f16 row's
+//      below the A8 threshold (EXL3I_A8_MIN_ROWS) the A8 row's output byte-identical to the f16 row's
 //   D  refusals through the ABI: A8 on a codebook other than mad, a group that does not divide K, rows past the scratch, act spellings
 //   M  mad: A and B run mad too; the byte-sum GEMV (a8g128, 1 .. 8 rows, exl3i_mad.hip.h): M1 every rate,
 //      [512, 1024] / stacked [512, 512]: its rows in the scratch (xb, sa, bias) byte for byte against the reference's
@@ -463,8 +463,8 @@ static void test_matrix() {
         go(c, "C M " + std::to_string(M) + " in a 2048 band, y " + dtn(c.r.ydt) + (c.stacked ? ", stacked" : "") + (c.r.xpad ? ", padded" : ""));
         ++i;
     }
-    // below 512: the A8 row's output = the f16 row's (the same kernel, the same stored weight)
-    for (int M : { 1, 17, 511 }) {
+    // below the A8 threshold: the A8 row's output = the f16 row's (the same kernel, the same stored weight)
+    for (int M : { 1, 17, EXL3I_A8_MIN_ROWS - 1 }) {
         Weight w = make_weight(48, EXL3I_CB_MAD, 256, 512, false);
         Params pa(2048, 256, 512, "3", "mad", "a8g128"), pf(2048, 256, 512, "3", "mad", "f16");
         Dev da, df;
@@ -473,11 +473,11 @@ static void test_matrix() {
         const Run r{M, RAD_BF16, RAD_BF16, 0, false};
         Xin x;
         make_x(r, 512, &x);
-        test_pin(EXL3I_PIN_T2_OFF, 1);   // the f16 row's form below 512 rows is nt_pass either way; keep T2 out of the f16 row
+        test_pin(EXL3I_PIN_T2_OFF, 1);   // the f16 row's form below the threshold is nt_pass either way; keep T2 out of the f16 row
         Out oa = launch(RA, pa, w, da, r, x, false), of = launch(RF, pf, w, df, r, x, false);
         test_pin(EXL3I_PIN_T2_OFF, 0);
         ++n;
-        bad += !expect(oa.rc == RAD_OK && of.rc == RAD_OK && oa.y == of.y, "C M " + std::to_string(M) + ": the A8 row below 512 rows is not the f16 row's output");
+        bad += !expect(oa.rc == RAD_OK && of.rc == RAD_OK && oa.y == of.y, "C M " + std::to_string(M) + ": the A8 row below the A8 threshold is not the f16 row's output");
     }
     // the GDN ssm_out input, [T, 48, 128] read as [T, 6144]
     for (int M : { 600, 33 }) {

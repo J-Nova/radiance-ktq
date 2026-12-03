@@ -667,9 +667,9 @@ static void test_refusals(void) {
     rc = run(ra, 1024, 4096, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
     check(rc == RAD_E_SCRATCH && n_actq + n_nt[3] == 0, "H: rows past the scratch's refused");
     free_ops(&o);
-    /* a declared band under the threshold has no A8 arena; a launch of 512 rows in it is refused */
-    rc = run(ra, 511, 512, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_E_SCRATCH, "H: 512 rows in a band declared at 511 refused");
+    /* a declared band under the threshold has no A8 arena; a launch of the threshold's rows in it is refused */
+    rc = run(ra, EXL3I_A8_MIN_ROWS - 1, EXL3I_A8_MIN_ROWS, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_E_SCRATCH, "H: the A8 threshold's rows in a band declared one row under it refused");
     free_ops(&o);
     /* the stacked seam with N % 256 */
     rc = run(ra, 2048, 2048, 384, 5120, "4", 64, "mad", "a8g128", 1, RAD_BF16, -1, &o);
@@ -763,9 +763,10 @@ static void test_aq(void) {
         /* no aq_planes: aq is not read, the op quantises itself */
         a.n_p = 6; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 1 || gemm_log[0].a_ld != 0; ++n;
-        /* 511 rows: below the A8 threshold, aq given: refused, nothing launched */
+        /* below the A8 threshold, aq given: refused, nothing launched */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
-        t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
+        t7[0].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[5].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[6].shape[0] = EXL3I_A8_MIN_ROWS - 1;
+        reset_calls();
         bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[3] != 0; ++n;
         /* ... and without aq there the f16 path as before */
         t7[6].data = 0; reset_calls();
@@ -966,13 +967,14 @@ static void test_mad(void) {
         snprintf(msg, sizeof msg, "M: act %s with mad: exactly one row", acts[i]);
         check(row_takes(rf, "mad", acts[i]) + row_takes(ra, "mad", acts[i]) == 1, msg);
     }
-    /* dispatch: a8g128 1 .. 8 rows the byte-sum GEMV (KS past its rows), 9 .. 511 nt_pass (mad's), 512+ the A8 path */
+    /* dispatch: a8g128 1 .. 8 rows the byte-sum GEMV (KS past its rows), 9 .. EXL3I_A8_MIN_ROWS - 1 nt_pass (mad's), from
+     * EXL3I_A8_MIN_ROWS the A8 path */
     {
         int bad = 0, n = 0, si;
         for (si = 0; si < N_TRUNK; ++si) {
             const Shape* sh = &TRUNK[si];
             for (i = 1; i <= 10; ++i, ++n) {
-                const int64_t T = i <= 8 ? i : i == 9 ? 9 : 511;
+                const int64_t T = i <= 8 ? i : i == 9 ? 9 : EXL3I_A8_MIN_ROWS - 1;
                 int ok;
                 rc = run(ra, T <= 8 ? 8 : T, T, sh->N, sh->K, "2", 32, "mad", "a8g128", sh->stacked, RAD_BF16, -1, &o);
                 if (T <= 2) {   /* the GEMV by itself: T 1, and T 2 below K4 (rate 2 here: past K2 only head-sized N) */
@@ -991,7 +993,7 @@ static void test_mad(void) {
                 free_ops(&o);
             }
         }
-        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 / 2 rows below K4, nt_pass at 3 .. 511) at every trunk shape");
+        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 / 2 rows below K4, nt_pass at 3 .. A8_MIN_ROWS - 1) at every trunk shape");
         printf("M dispatch: %d launches, %d wrong\n", n, bad);
     }
     rc = run(ra, 4096, 2048, 34816, 5120, "2.625", 42, "mad", "a8g128", 1, RAD_BF16, -1, &o);
