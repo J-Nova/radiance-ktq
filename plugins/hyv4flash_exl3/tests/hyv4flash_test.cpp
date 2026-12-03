@@ -286,7 +286,7 @@ void test_bf16_trunk_and_moe_declare_step() {
     assert(b.drafter.block == 6);
     assert(rad_fake::count_op(b, "moe_gemm") > 0);
     assert(rad_fake::count_op(b, "moe_gemm_q") == 0);
-    assert(rad_fake::count_op(b, "engram_ids") > 0);
+    assert(rad_fake::count_op(b, "engram_ids") + rad_fake::count_op(b, "engram_ids_multi") > 0);
     assert(rad_fake::count_op(b, "embed_lookup_q") > 0);
     assert(!has_buf_prefix(b, "eg.pf_"));
     assert(!has_buf_prefix(b, "calib."));
@@ -1105,6 +1105,65 @@ void test_x07_i8_latent_kv() {
     assert(hyv4flash::declare(&b_bad, bad_meta, &bad_ctx) == RAD_E_UNSUPPORTED);
 }
 
+void test_f12_f20_f27_trunk_fusions() {
+    std::printf("[TEST] F12 hc_enter, F20 engram_ids_multi, and F27 engram_gate_ihc_attn...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, false, true);  /* 2 Engram layers */
+
+    /* Fusions ON (default when ops are declared). */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        assert(rad_fake::count_op(b, "hc_enter") == 1);
+        assert(rad_fake::count_op(b, "engram_ids_multi") == 2); /* dec + prefill */
+        assert(rad_fake::count_op(b, "engram_ids") == 0);
+        assert(rad_fake::count_op(b, "engram_gate_ihc_attn") == 2);
+
+        auto dec = rad_fake::kit(b, { 1, 1 }, {});
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }));
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
+    }
+
+    /* Fallbacks OFF via RADIANCE_HY4_FUSE_*=0. */
+    {
+        struct ScopedEnv {
+            const char* k;
+            bool had = false;
+            std::string prev;
+            ScopedEnv(const char* key, const char* val) : k(key) {
+                if (const char* p = std::getenv(key)) { had = true; prev = p; }
+                setenv(key, val, 1);
+            }
+            ~ScopedEnv() {
+                if (had) setenv(k, prev.c_str(), 1);
+                else unsetenv(k);
+            }
+        };
+        ScopedEnv g1("RADIANCE_HY4_FUSE_HC_ENTER", "0");
+        ScopedEnv g2("RADIANCE_HY4_FUSE_ENGRAM_MULTI", "0");
+        ScopedEnv g3("RADIANCE_HY4_FUSE_ENGRAM_GATE_IHC", "0");
+
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        assert(rad_fake::count_op(b, "hc_enter") == 0);
+        assert(rad_fake::count_op(b, "engram_ids_multi") == 0);
+        assert(rad_fake::count_op(b, "engram_ids") == 4); /* 2 layers x (dec + pf) */
+        assert(rad_fake::count_op(b, "engram_gate_ihc_attn") == 0);
+
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }));
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1118,6 +1177,7 @@ int main() {
     test_k19_moe_gather_inv_i8g();
     test_width_sharded_moe_placement_and_fallbacks();
     test_x07_i8_latent_kv();
+    test_f12_f20_f27_trunk_fusions();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;
