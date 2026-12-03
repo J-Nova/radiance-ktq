@@ -1,0 +1,70 @@
+name: CPU CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  checks:
+    name: Tests, YAML, Shell, and ASCII Hygiene
+    runs-on: codeberg-tiny
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Python unit tests
+        run: |
+          python3 -B -m unittest discover -s tools/tests -p "test_*.py" -v
+
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh tools/*.sh
+
+      - name: Validate YAML files
+        run: |
+          python3 - <<'PY'
+          import glob, subprocess, sys
+          try:
+              import yaml
+          except ImportError:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "pyyaml"])
+              import yaml
+
+          files = sorted(
+              glob.glob("examples/*.yaml")
+              + glob.glob("examples/*.yml")
+              + glob.glob(".gitea/**/*.yml", recursive=True)
+              + glob.glob(".forgejo/workflows/*.yml")
+          )
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"YAML OK: {path}")
+          PY
+
+      - name: Check plain ASCII in docs and configs
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          files = sorted(
+              ["README.md", "CONTRIBUTING.md", "CHANGELOG.md", "NOTICE"]
+              + glob.glob("docs/*.md")
+              + glob.glob("examples/*.md")
+              + glob.glob("examples/*.yaml")
+              + glob.glob(".gitea/**/*.md", recursive=True)
+              + glob.glob(".gitea/**/*.yml", recursive=True)
+              + glob.glob(".forgejo/workflows/*.yml")
+          )
+          failed = []
+          for path in files:
+              data = open(path, "rb").read()
+              bad = [(i, b) for i, b in enumerate(data) if b > 127]
+              if bad:
+                  print(f"NON-ASCII in {path}: {len(bad)} byte(s), first={bad[:5]}")
+                  failed.append(path)
+          if failed:
+              sys.exit(1)
+          print(f"ASCII OK ({len(files)} files checked)")
+          PY
