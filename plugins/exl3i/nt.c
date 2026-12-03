@@ -275,7 +275,7 @@ static int mad_gemv_on(const RadArgs* a) {
 }
 /* INT8 VERIFY (opt-in, default off): EXL3I_INT8_VERIFY=1 takes a mad a8g128 launch of EXL3I_AQ_I8V_MIN_ROWS ..
  * EXL3I_KS_MAX_ROWS rows (the speculative verify past 16 rows: nt_pass's staged-slab form) onto the A8 path's int8 rows
- * (exl3i_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: the A8 path's numerics, so another output than off. At 2 ..
+ * (exl3i_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: int8 activations, so another output than off. At 2 ..
  * 16 rows nt_pass's decode form stays (nt_pass_i8 at one tile was no faster there: exl3i_nt.hip.h). Read once; the test
  * pin EXL3I_PIN_INT8_VERIFY overrides it (1 on, 2 off). */
 _Static_assert(EXL3I_AQ_I8V_MIN_ROWS > EXL3I_AQ_XB_MAX_ROWS, "INT8 VERIFY's rows start past the decode band's (form xb)");

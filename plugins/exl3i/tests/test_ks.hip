@@ -12,10 +12,9 @@
 // decode form over the rows rotated once (the DEC_PREP pin 2) byte for byte the in-workgroup rotation's (pin 1). And INT8
 // VERIFY (opt-in, act a8g128, mad; the INT8_VERIFY pin; the byte-sum GEMV pinned off), f32 out: at T 2 .. 16 (below
 // EXL3I_AQ_I8V_MIN_ROWS) on byte for byte off; at T 17 .. 128 against the A8 path at the same rows (the A8_MIN_ROWS pin at
-// 1: the same int8 rows, int sums and biased fold): unsplit (the KSPLIT pin at 1) within 1e-5 of the output's scale, the
-// shipped K split within 2^-9 (each slice restarts the fold's eight-block bias groups: its f32 cancellation rounds
-// elsewhere, ~5e-4 measured), KS byte-repeatable 20 times, and the switch off (pin 2) byte for byte the default. Last line
-// PASS / FAIL.
+// 1: the same int8 rows and int sums; the A8 path folds them with radiance's 1.5 2^23 bias, INT8 VERIFY exactly): unsplit
+// (the KSPLIT pin at 1) and the shipped K split within 2^-9 of the output's scale (the biased fold's cancellation, ~5e-4
+// measured), KS byte-repeatable 20 times, and the switch off (pin 2) byte for byte the default. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_dev.h"   // EXL3I_KS_MAX_ROWS
@@ -275,7 +274,7 @@ int main(int argc, char** argv) {
                     std::printf("%-8s %5s %-7s %3d  INT8 VERIFY vs the A8 path: unsplit rel %9.3g (%ld differ), split rel %9.3g (%ld)%s%s\n",
                                 s.name, rs.c_str(), cbn.c_str(), T, rel1, nd1, rel, nd, rep_ok ? "" : "  NOT REPEATABLE",
                                 off_ok ? "" : "  OFF != DEFAULT");
-                    if (rel1 > 1e-5 || rel > 1.0 / 512 || !rep_ok || !off_ok) ++FAILS;
+                    if (rel1 > 1.0 / 512 || rel > 1.0 / 512 || !rep_ok || !off_ok) ++FAILS;
                 }
                 HIPCHECK(hipFree(yf));
             }

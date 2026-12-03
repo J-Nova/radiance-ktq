@@ -504,18 +504,20 @@ exl3i_gemm_nt_kernel(Exl3iGemm q) {
 
 
 // INT8 VERIFY (opt-in, EXL3I_INT8_VERIFY=1; nt.c): a8g128 launches of EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_KS_MAX_ROWS rows
-// (17 .. 128: the slab form's grid, MT 2 .. 4) on the A8 path's int8 rows instead of nt_pass's f16 rows. Each row quantised
-// once a 128-feature block as exl3i_a8_actq does (rotate128 with suh / suh.1, the block's absmax, int8): a producer's AQ
-// planes (the int8 form), else exl3i_nt_prep8_kernel's (rows of EXL3I_A8_ROW_BYTES(K) in the region). The weight decoded to
-// its int8 grid indices in registers (decode8: the iu8 WMMA's A operand in the decode's own lane order, no exchange), one
-// iu8 WMMA a (k step, tile); per 128-feature block the exact int sums (biased by 1.5 2^23, so the f32 view is exact) folded
-// with the row's scale, the bias taken out every 8 blocks, x EXL3I_A8_WS; then nt_pass's KS / epilogue. The loads run ahead:
-// EXL3I_I8V_PF stages of weight words; the rows' int8 fragments EXL3I_I8V_PFX stages ahead from L2 at 2 tiles up to
-// EXL3I_I8V_XL_ROWS rows, else from an LDS slab (XL: a block staged a block ahead); the next block's scales one block
-// ahead. A tile's sums do not depend on MT or the load schedule (the int sums are exact; the fold runs block by block in k
-// order). The A8 path's numerics (int8 activations), not nt_pass's. At one tile (2 .. 16 rows) nt_pass's decode form
-// stays: this loop ran the 48 : 16 layer x1.14-1.36 slower there (gfx1201 K2; x1.03-1.10 with four accumulator chains a
-// tile, and e2e no faster with a producer's rows: w256).
+// (17 .. 128: the slab form's grid, MT 2 .. 4) on the A8 path's int8 rows instead of nt_pass's f16 rows. Each row
+// quantised once a 128-feature block as exl3i_a8_actq does (rotate128 with suh / suh.1, the block's absmax, int8): a
+// producer's AQ planes (the int8 form), else exl3i_nt_prep8_kernel's (rows of EXL3I_A8_ROW_BYTES(K) in the region). The
+// weight decoded to its int8 grid indices in registers (decode8: the iu8 WMMA's A operand in the decode's own lane order,
+// no exchange), one iu8 WMMA a (k step, tile); per 128-feature block the exact int sums (|sum| < 2^21) converted to f32
+// exactly and folded with the row's scale (one FMA), x EXL3I_A8_WS; then nt_pass's KS / epilogue. The A8 path folds
+// radiance's way instead (the sums biased by 1.5 2^23 and read as f32, the bias taken out every 8 blocks: ~5e-4 of a
+// block sum); the exact fold ran the layer 3-4 % faster at K2.75 and scored the same on the full jc228 at 3.00 T 128
+// without its top documents (w256). The loads run ahead: EXL3I_I8V_PF stages of weight words; the rows' int8 fragments
+// EXL3I_I8V_PFX stages ahead from L2 at 2 tiles up to EXL3I_I8V_XL_ROWS rows, else from an LDS slab (XL: a block staged a
+// block ahead); the next block's scales one block ahead. A tile's sums do not depend on MT or the load schedule (the int
+// sums are exact; the fold runs block by block in k order). Numerics: the A8 path's int8 rows and int sums, not nt_pass's
+// f16 rows. At one tile (2 .. 16 rows) nt_pass's decode form stays: this loop ran the 48 : 16 layer x1.14-1.36 slower
+// there (gfx1201 K2; x1.03-1.10 with four accumulator chains a tile, and e2e no faster with a producer's rows: w256).
 #ifndef EXL3I_I8V_PF
 #define EXL3I_I8V_PF 4   // weight load stages (a divisor of 8: a block's k steps)
 #endif
@@ -534,8 +536,6 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
   float* const kpart = q.part;
   unsigned* const kctr = q.kctr;
   constexpr int NW = R::NW, PF = EXL3I_I8V_PF, PFX = EXL3I_I8V_PFX;
-  constexpr int kRbBias = 0x4B400000;
-  constexpr float kRbBiasF = 12582912.0f;
   typedef int i2v __attribute__((ext_vector_type(2)));
   typedef int i8v __attribute__((ext_vector_type(8)));
   const int WORDS = R::words(m);
@@ -656,13 +656,10 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
   loads(0, asn);
 
   v8f out[MT][NPW];
-  float corr[MT];
 #pragma unroll
-  for (int t = 0; t < MT; t++) {
-    corr[t] = 0.0f;
+  for (int t = 0; t < MT; t++)
 #pragma unroll
     for (int j = 0; j < NPW; j++) out[t][j] = (v8f)(0.0f);
-  }
   for (int g = 0; g < nb; g++) {
     float as[MT];
 #pragma unroll
@@ -672,7 +669,7 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
-      for (int j = 0; j < NPW; j++) raw[t][j] = __builtin_bit_cast(v8f, (i8v)(kRbBias));
+      for (int j = 0; j < NPW; j++) raw[t][j] = __builtin_bit_cast(v8f, (i8v)(0));
 #pragma unroll
     for (int u = 0; u < 8; u++) {
       const int ks = g * 8 + u;
@@ -700,31 +697,12 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
 #pragma unroll
     for (int t = 0; t < MT; t++) {
       if (t * 16 < nrows) {
-        corr[t] += as[t];
 #pragma unroll
         for (int j = 0; j < NPW; j++)
 #pragma unroll
-          for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(raw[t][j][e], as[t], out[t][j][e]);
+          for (int e = 0; e < 8; e++) out[t][j][e] = fmaf((float)__builtin_bit_cast(i8v, raw[t][j])[e], as[t], out[t][j][e]);
       }
     }
-    if ((g & 7) == 7) {
-#pragma unroll
-      for (int t = 0; t < MT; t++) {
-#pragma unroll
-        for (int j = 0; j < NPW; j++)
-#pragma unroll
-          for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
-        corr[t] = 0.0f;
-      }
-    }
-  }
-  if ((nb & 7) != 0) {
-#pragma unroll
-    for (int t = 0; t < MT; t++)
-#pragma unroll
-      for (int j = 0; j < NPW; j++)
-#pragma unroll
-        for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
   }
   v8f acc[MT][NPW];
 #pragma unroll

@@ -23,8 +23,8 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 
 INT8 VERIFY (opt-in, default off): with `EXL3I_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
 (the speculative verify at 3..16 sequences, short prompts) runs on the A8 path's int8 rows (`nt_pass_i8`: iu8 WMMA, the A8
-path's int sums and fold; the producers' AQ planes from 17 rows) instead of the f16 row -- the A8 path's numerics, so
-another output. Unset, nothing changes (`test_ks` checks both).
+path's int sums, folded exactly a 128-feature block; the producers' AQ planes from 17 rows) instead of the f16 row -- int8
+activations, so another output. Unset, nothing changes (`test_ks` checks both).
 
 Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the linears, the A8 path and the token table). Any other
 codebook name is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
