@@ -132,7 +132,8 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
 fi
 if command -v python3 >/dev/null 2>&1; then
   echo "=== 5c. Smoke-check exl3_recipe_check.py ==="
-  python3 -B -m py_compile "$SRC/tools/exl3_recipe_check.py"
+  python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+    "$SRC/tools/exl3_recipe_check.py" "$WORK/exl3_recipe_check.pyc"
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="

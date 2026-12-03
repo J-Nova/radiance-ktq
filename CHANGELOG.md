@@ -2,6 +2,31 @@
 
 All notable changes to `radiance-exl3-oot` are documented in this file.
 
+## exl3-2.4.1-r0.4.0 (2026-12-03)
+
+First release using the 3-part SemVer tag scheme (`exl3-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`).
+
+### Added / Changed
+- **`libr4d_hy4flash` Delta Plugin (Issue #8, Phase A + Phase B):** Pruned 35 stock HIP compilation units (`53 -> 19` HIP units, `209 -> 177` full build targets, `-22,672` lines in Phase B alone) so `libr4d_hy4flash.so` ships only Hy4-specific kernels and relies on stock `libr4d.so` for all generic ops. Extracted Hy4-unique `moe_gather_inv_i8g` (K-19) into standalone `r4d_moe_gather_i8g.hip`, trimmed `r4d_ar_entry.hip` to `ar_rmsnorm_ihc_junction`, and pruned `r4d_rows.cpp` to exact Hy4 schemas (`0` orphan schemas). Unstripped `libr4d_hy4flash.so` shrank from `181 MB` to `29 MB` (`25 MB` stripped, `9.16 MiB` gzipped, `-83.7%`), cutting the `gfx1201` release tarball from `60 MB` (`r3.2`) to `27.2 MiB` (`28,477,027` bytes).
+- **`gemma4_exl3` aligned with shared EXL3-V3 MoE stack (Issue #10):** Extracted shared `common/exl3_arch/exl3i_moe_bank.h` (`rad::exl3::Exl3iMoeBank`) used by both `MoeQEXL3` and `Gemma4Moe`. Added width-sharded TP2/TP4 support (`RADIANCE_EXPERTS_WHOLE=1` EP fallback) and `SideOps` dense-arm interleaving to `Gemma4Moe`, with expanded host unit and lint-step tests.
+- **Public Codeberg workflow and CI:** Added CPU CI workflow (`.forgejo/workflows/ci.yml`), Markdown-only issue templates (`.gitea/ISSUE_TEMPLATE/`), `tools/lint_repo.py` (`Markdown-only`, STE01 ASCII, script syntax, and YAML validation), and updated `CONTRIBUTING.md` for SemVer release tags and contributor attribution.
+
+### Performance
+- **Hy4-flash trunk fusions (`hyv4flash` + `libr4d_hy4flash`):** Wired F12 (`hc_enter`), F20 (`engram_ids_multi`), F27 (`engram_gate_ihc_attn`), and chained `wht128` `kv_project_wmma` (`-18` dispatches and `-25` unchained barriers per step, `-20%` GPU idle bubble, 12/12 bit-exact greedy parity, `0.000000` full-vocab KL drift).
+- **Phase B delta plugin live parity (2x R9700, 230 W, unmodified `stilldeadcode/radiance:2.4.1`, `hy4-flash-exl3-v3-m350.rad`, `i8` KV, DFly2 depth 5 + coupling):** 7/7 bit-exact greedy parity against `exl3-2.4.1-r3.2` at speed parity (`146.33 tok/s` warm `c1` coding no-think, `96.65 tok/s` `c1` prose, `94.64 tok/s` `c1` coding thinking, `397.18 tok/s` `c8` aggregate).
+
+### Fixed
+- **Ripple-65B serving example and docs:** Added `spechub` to `server.kernels` in `examples/ripple-65b-tp2.yaml` and `examples/README.md`, removed incompatible `draft-coupling: on` at `num-speculative-tokens: auto` (depth `15 > 8`), and documented stock `v2.4.1` `core/text/chatfmt.cpp` Hermes `TAG_WITH_JSON` tool-call limits and `bailing_exl3` `i8` KV upstream limits (`Issue #9`) in `docs/FEATURE_PARITY.md`.
+- **Read-only source verification (`tools/verify_oot.sh`):** Wrote the `exl3_recipe_check.py` `py_compile` output under `$WORK/` instead of `$SRC/` so clean-room `:ro` container builds pass cleanly.
+- **Credits and README:** Added direct attribution for Dylan Johnston in `README.md` and `NOTICE`, added repo Goal, Policy, and Maintainers sections, and removed hardcoded release tags from generic README examples.
+
+### Verified
+- Clean-room build against unmodified stock Radiance `v2.4.1` (ABI 46, `gfx1201`): `177/177` targets, `27/27` host unit and claim tests, `11/11` OOT plugins via `rad-info --plugins`, `rad-schemas` `345` shared / `0` disagree against all stock `v2.4.1` kernels, `chain_scalar_audit_oot.py` `987` chained kernels (`912` keep `s_dcache_inv`, `75` skip, `0` bad), `8/8` isolated plugin builds PASS.
+- `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.4.1`: bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `11` OOT plugins active, stock retained, shadowed clean, `rad-schemas` `0` disagree, `radiance --help` OK).
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42)
+
 ## exl3-2.4.1-r3.2 (2026-12-03)
 
 ### Added
