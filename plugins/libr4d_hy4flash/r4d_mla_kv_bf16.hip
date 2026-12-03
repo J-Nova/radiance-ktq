@@ -620,11 +620,13 @@ int kvp_pick(RadStream s, unsigned heads, int mb, bool vec, bool chain, bool sta
              const KvProjectMeta& m) {
     /* X-07's rotated frame: the absorb's epilogue rotates a 128-column block, which a wave holds
      * at eight column tiles (NC 8) and one token tile (MB 1), so it is its own shape -- a workgroup
-     * is the whole 512-column row and 16 tokens, four waves to the four blocks. Not the chained
-     * form: that one is NC 1. The expansion keeps its own shapes (the flag is inert there). */
+     * is the whole 512-column row and 16 tokens, four waves to the four blocks. Both unchained and
+     * chained forms use this shape (kvp_body has no early return and prefetches weights before
+     * r4d_chain_wait_vec). The expansion keeps its own shapes (the flag is inert there). */
     if constexpr (ABSORB) {
         if (rot) {
             if (!vec) return kvp_emit<true, 1, 8, false, GATE, true, R4dUnchained>(s, heads, x, w, g, y, m);
+            if (chain) return kvp_emit<true, 1, 8, true, GATE, true, r4dchain>(s, heads, x, w, g, y, m);
             return kvp_emit<true, 1, 8, true, GATE, true, R4dUnchained>(s, heads, x, w, g, y, m);
         }
     }
