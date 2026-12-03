@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug, crash, schema mismatch, or regression in an OOT plugin
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please fill in the details below so we can reproduce the issue on gfx12 hardware.
+  - type: input
+    id: versions
+    attributes:
+      label: Radiance and OOT Release Versions
+      placeholder: "Radiance v2.4.1 (ABI 46), radiance-exl3-oot exl3-2.4.1-r3.2"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and Topology
+      placeholder: "2x R9700 (gfx1201), TP2, ROCm version, Docker or native"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and Quant
+      placeholder: "e.g. hy4-flash-exl3-v3-m350.rad"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened vs. What You Expected
+      placeholder: "Describe the error, wrong output, or regression clearly."
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Config (radiance.yaml) and Relevant Logs
+      description: Paste your YAML excerpt (without secrets) and startup or error logs.
+      render: yaml
+    validations:
+      required: true
