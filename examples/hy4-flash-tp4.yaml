@@ -17,7 +17,7 @@ models:
     host-pool-mib: 0
     ngram-placement: ram
     embedding-placement: vram
-    kv-cache-dtype: bf16
+    kv-cache-dtype: i8
     num-speculative-tokens: 5
     draft-window: fixed
     draft-coupling: on

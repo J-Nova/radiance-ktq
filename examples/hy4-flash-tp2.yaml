@@ -15,6 +15,9 @@ server:
   port: 8080
   kernels: "libr4d_hy4flash,libr4d,libavx,exl3i,spechub"
 
+memory:
+  gpu-headroom-mib: 128
+
 models:
   hy4-flash-exl3:
     model: /path/to/hy4-flash-exl3-v3-m350.rad
@@ -29,12 +32,12 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 2048
     checkpoint-interval: 1984
-    gpu-headroom-mib: 128
+    prefix-cache-mib: 16384
     ngram-placement: ram
     embedding-placement: ram
-    kv-cache-dtype: bf16
+    kv-cache-dtype: i8
     mm-max-patches: 0
     override-chat-template: examples/hy4-chat-template.jinja
     expert-profile: /path/to/expert-profile.json
-    expert-pin-top: 0.65
-    host-pool-mib: 22500
+    expert-pin-top: 0.72
+    host-pool-mib: 18500
