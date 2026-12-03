@@ -2316,8 +2316,10 @@ extern "C" int r4d_rad_cast(const RadArgs* a, RadStream s) {
      * while the source holds the live rows, so the source need only have at least as many. */
     if (M <= 0 || Mx < M) return R4D_NO(RAD_E_SHAPE);
 
-    return r4d_p2p_copy2d(r4d_addr(y), r4d_addr(x), y_ld * es, x_ld * es, n * es, M,
-                          (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+    return hipMemcpy2DAsync((void*)(uintptr_t)r4d_addr(y), (size_t)(y_ld * es),
+                            (const void*)(uintptr_t)r4d_addr(x), (size_t)(x_ld * es),
+                            (size_t)(n * es), (size_t)M, hipMemcpyDeviceToDevice,
+                            (hipStream_t)s) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ rmsnorm */

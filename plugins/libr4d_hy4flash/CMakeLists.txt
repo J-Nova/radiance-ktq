@@ -33,33 +33,18 @@ set(R4D_UNITS
   "r4d_ihc_bf16|"
   "r4d_dfly|"
   "r4d_rowtopk_bf16|"
-  # Hy4-flash MoE, Router, W2, Keyed Buffers
-  "r4d_moe|"
-  "r4d_moe_iqr|"
+  # Hy4-flash MoE fused gather+i8g & Keyed Buffers
+  "r4d_moe_gather_i8g|"
   "r4d_keyed|"
-  # Hy4-flash GEMMs (BF16, i8/IQ8R, IQR trellis, lm_head)
-  "r4d_gemm_bf16_nt_m64|"
-  "r4d_gemm_bf16_nt_tiled|"
-  # Quantisation & fused producers + calibration
+  # Quantisation & calibration
   "r4d_quant_act_fp8|"
-  "r4d_fused_quant_fp8|"
-  "r4d_rmsnorm_quant_i8|"
-  # TP2/TP4 Collectives
+  # TP2/TP4 iHC Junction Collectives
   "r4d_ar_entry|"
   "r4d_ar_ihc_junction|"
-  "r4d_ar_gather_2rank|"
-  "r4d_ar_gather_Nrank|"
-  "r4d_ar_oneshot_2rank_exact|"
-  "r4d_ar_oneshot_2rank_wht6|"
-  "r4d_ar_oneshot_Nrank_exact|"
-  "r4d_ar_twoshot_Nrank_exact|"
-  "r4d_ar_twoshot_Nrank_ti8|"
-  "r4d_ar_ln_had_quant_i8|"
   # Model primitives, prefetch, sampler
   "r4d_model_bf16|"
-  # Vision tower & Control Vectors
+  # Vision tower
   "r4d_vit_bf16|"
-  "r4d_hc_bf16|"
 )
 
 set(R4D_SRC "")
