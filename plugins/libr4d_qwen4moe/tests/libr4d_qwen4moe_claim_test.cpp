@@ -41,14 +41,18 @@ void claims(const std::string& so) {
     check(info != nullptr && info->name != nullptr &&
           std::strcmp(info->name, "libr4d_qwen4moe") == 0, "name == libr4d_qwen4moe");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn != nullptr && sc_fn() == 1, "rad_kernel_schema_count == 1");
-    check(kc_fn != nullptr && kc_fn() == 16, "rad_kernel_count == 16");
-    if (ka_fn && kc_fn && chn_fn && kc_fn() == 16) {
+    check(sc_fn != nullptr && sc_fn() == 2, "rad_kernel_schema_count == 2");
+    check(kc_fn != nullptr && kc_fn() == 17, "rad_kernel_count == 17");
+    if (ka_fn && kc_fn && chn_fn && kc_fn() == 17) {
         check(chn_fn(0) == 0, "prefill row 0 chain == 0");
         check(chn_fn(1) == 2, "decode row 1 chain == 2");
         check(chn_fn(15) == 2, "decode row 15 chain == 2");
+        check(chn_fn(16) == 2, "qsa_score_bf16_h16 row 16 chain == 2");
         check(ka_fn(1)->launch != nullptr && ka_fn(1)->scratch != nullptr,
               "decode row 1 launch/scratch non-null");
+        check(ka_fn(16)->launch != nullptr &&
+              std::strcmp(ka_fn(16)->name, "qsa_score_bf16_h16") == 0,
+              "row 16 is qsa_score_bf16_h16 with non-null launch");
     }
     dlclose(h);
 }

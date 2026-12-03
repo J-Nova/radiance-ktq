@@ -87,6 +87,7 @@ OOT_PLUGINS=(
   "architectures/qwen35moe_exl3.so"
   "architectures/qwen4exp_exl3.so"
   "architectures/qwen4moe_exl3.so"
+  "architectures/qwen4_exl3.so"
   "architectures/gemma4_exl3.so"
   "architectures/bailing_exl3.so"
   "architectures/nemotronh_exl3.so"

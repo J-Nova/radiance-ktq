@@ -19,11 +19,13 @@ RadOpdDesc opd(uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0, int64_t 
     return d;
 }
 
-RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max, int64_t konst = -1) {
+RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max, int64_t konst = -1,
+                   uint32_t flags = 0) {
     RadOpdDesc d = opd((uint32_t)RAD_I32, d0, d1);
     d.fill      = RAD_FILL_INDEX;
     d.idx_max   = idx_max;
     d.idx_const = konst;
+    d.flags     = flags;
     return d;
 }
 
@@ -98,6 +100,26 @@ extern "C" int r4d_shape_attn_paged(const RadParam* p, int n_p, int operand, Rad
         opd_none(),
         opd_none(),
         opd(Q, q_len, nh, hd),
+    };
+    R4D_PICK(l);
+}
+
+/* qsa_score: [M, heads*n], [blocks, n], [seqs, blocks], [seqs+1, 1], [seqs, 1], [M, blocks]. */
+extern "C" int r4d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t h  = pi(p, n_p, "heads");
+    const int64_t nb = pi(p, n_p, "blocks");
+    const int64_t s  = pi(p, n_p, "seqs", 1);
+    if (n <= 0 || h <= 0 || nb <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, h * n),
+        opd(D, nb, n),
+        opd_idx(s, nb, 0),
+        opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
+        opd_idx(s, 1, nb + 1),
+        opd((uint32_t)RAD_F32, M, nb),
     };
     R4D_PICK(l);
 }

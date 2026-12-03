@@ -44,6 +44,8 @@ int     r4d_rad_attn_decode_h256_gqa##GQA##_bs4_i6r(const RadArgs*, RadStream) {
 Q4_HOST_STUBS(8)
 Q4_HOST_STUBS(4)
 
+extern "C" int r4d_rad_qsa_score_h16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+
 namespace {
 
 const RadKernelInfo* find_kernel(const char* name) {
@@ -91,32 +93,39 @@ TEST(exports_match_abi_46_and_plugin_info) {
     CHECK_EQ(info->kind, (uint32_t)RAD_PLUGIN_KERNEL);
     CHECK(std::strcmp(info->name, "libr4d_qwen4moe") == 0);
     CHECK(std::strcmp(info->build_target, "gfx1201") == 0);
-    CHECK_EQ(rad_kernel_schema_count(), 1);
+    CHECK_EQ(rad_kernel_schema_count(), 2);
     const RadOpSchema* ap = rad_kernel_schema_at(0);
     REQUIRE(ap != nullptr);
     CHECK(std::strcmp(ap->op, "attn_paged") == 0);
     CHECK_EQ(ap->n_params, 13);
     CHECK_EQ(ap->n_operands, 8);
+    const RadOpSchema* qs = rad_kernel_schema_at(1);
+    REQUIRE(qs != nullptr);
+    CHECK(std::strcmp(qs->op, "qsa_score") == 0);
+    CHECK_EQ(qs->n_params, 6);
+    CHECK_EQ(qs->n_operands, 6);
 }
 
-TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_with_decode_chaining) {
-    CHECK_EQ(rad_kernel_count(), 16);
-    for (int i = 0; i < 16; ++i) {
+TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_and_qsa_h16_with_chaining) {
+    CHECK_EQ(rad_kernel_count(), 17);
+    for (int i = 0; i < 17; ++i) {
         const RadKernelInfo* k = rad_kernel_at(i);
         REQUIRE(k != nullptr);
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
         CHECK(k->launch != nullptr);
-        CHECK(k->scratch != nullptr);
         CHECK(k->opd_shape != nullptr);
         CHECK_EQ(rad_kernel_concurrent(i), 1);
         CHECK_EQ(rad_kernel_collective(i), 0);
         const bool is_decode = std::strncmp(k->name, "attn_decode_", 12) == 0;
-        CHECK_EQ(rad_kernel_chain(i), is_decode ? 2 : 0);
+        const bool is_qsa    = std::strcmp(k->name, "qsa_score_bf16_h16") == 0;
+        if (!is_qsa) CHECK(k->scratch != nullptr);
+        CHECK_EQ(rad_kernel_chain(i), (is_decode || is_qsa) ? 2 : 0);
     }
 
-    const RadKernelInfo* d8 = find_kernel("attn_decode_h256_gqa8_bs4_bf16kv");
-    const RadKernelInfo* d4 = find_kernel("attn_decode_h256_gqa4_bs4_i4r");
-    REQUIRE(d8 != nullptr && d4 != nullptr);
+    const RadKernelInfo* d8  = find_kernel("attn_decode_h256_gqa8_bs4_bf16kv");
+    const RadKernelInfo* d4  = find_kernel("attn_decode_h256_gqa4_bs4_i4r");
+    const RadKernelInfo* q16 = find_kernel("qsa_score_bf16_h16");
+    REQUIRE(d8 != nullptr && d4 != nullptr && q16 != nullptr);
     CHECK_EQ(find_constraint(d8, "head_dim")->ival, 256LL);
     CHECK_EQ(find_constraint(d8, "gqa")->ival, 8LL);
     CHECK_EQ(find_constraint(d8, "block_size")->ival, 4LL);
@@ -127,6 +136,17 @@ TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_with_decode_chaining) {
     CHECK_EQ(find_constraint(d4, "block_size")->ival, 4LL);
     CHECK_EQ(find_constraint(d4, "q_len")->ival, 16LL);
     CHECK(std::strcmp(find_constraint(d4, "kv_dtype")->sval, "i4r") == 0);
+
+    CHECK(std::strcmp(q16->op, "qsa_score") == 0);
+    CHECK_EQ(q16->priority, (int)R4D_PRIO_ONLY);
+    int64_t h_lo = -1, h_hi = -1;
+    for (int i = 0; i < q16->n_constraints; ++i) {
+        const RadConstraint& c = q16->constraints[i];
+        if (std::strcmp(c.key, "heads") == 0 && c.op == RAD_C_GE) h_lo = c.ival;
+        if (std::strcmp(c.key, "heads") == 0 && c.op == RAD_C_LE) h_hi = c.ival;
+    }
+    CHECK_EQ(h_lo, 9LL);
+    CHECK_EQ(h_hi, 16LL);
 }
 
 TEST(opd_shape_covers_bs4_bf16_i8_i4r_i6r) {
@@ -148,6 +168,19 @@ TEST(opd_shape_covers_bs4_bf16_i8_i4r_i6r) {
     CHECK_EQ(r4d_shape_attn_paged(p_i4r, 8, 1, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_U8);
     CHECK_EQ(d.shape[3], 260LL);
+
+    RadParam p_qsa[] = {
+        p_int("M", 4), p_int("n", 256), p_int("heads", 16), p_int("blocks", 512),
+        p_int("seqs", 1), p_str("dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_qsa_score(p_qsa, 6, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 4LL);
+    CHECK_EQ(d.shape[1], 4096LL); /* 16 * 256 */
+    CHECK_EQ(r4d_shape_qsa_score(p_qsa, 6, 5, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[0], 4LL);
+    CHECK_EQ(d.shape[1], 512LL);
 }
 
 RAD_TEST_MAIN()

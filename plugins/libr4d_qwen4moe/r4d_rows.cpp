@@ -32,6 +32,7 @@
 #define C_EQ(k, v)  { (k), RAD_C_EQ,  (long long)(v), nullptr }
 #define C_GE(k, v)  { (k), RAD_C_GE,  (long long)(v), nullptr }
 #define C_LE(k, v)  { (k), RAD_C_LE,  (long long)(v), nullptr }
+#define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
 #define C_IN(k, s)  { (k), RAD_C_IN,  0, (s) }
 
 /* ==================================================================================== schema */
@@ -62,9 +63,28 @@ static const RadOperandSpec oAttnPaged[] = {
     { "out",         RAD_OPD_OUT, 0 },
 };
 
+static const RadParamSpec pQsaScore[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("heads"),
+    P_INT("blocks"),
+    P_INT("seqs"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oQsaScore[] = {
+    { "q",     RAD_OPD_IN,  0 },
+    { "bk",    RAD_OPD_IN,  0 },
+    { "bt",    RAD_OPD_IN,  0 },
+    { "cu",    RAD_OPD_IN,  0 },
+    { "nc",    RAD_OPD_IN,  0 },
+    { "score", RAD_OPD_OUT, 0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
            "paged attention, varlen, causal or non-causal, optional sliding window"),
+    SCHEMA("qsa_score", pQsaScore, oQsaScore,
+           "QSA indexer block score: sum over heads of relu(q . bk) / sqrt(n)"),
 };
 
 /* ==================================================================================== kernels */
@@ -109,6 +129,12 @@ Q4_ATTN_CONSTRAINTS(4, 16, I6r,  "i6r")
   r4d_rad_attn_decode_h256_gqa##GQA##_bs4_##scr_suf,                                             \
   nullptr, nullptr, r4d_shape_attn_paged },
 
+static const RadConstraint cQsaScoreH16[] = {
+    C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256),
+    C_GE("heads", 9), C_LE("heads", 16),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadKernelInfo kKernels[] = {
     Q4_ATTN_ROWS(8, 8,  Bf16, bf16kv, bf16, scratch,     "bf16")
     Q4_ATTN_ROWS(8, 8,  I8,   i8,     i8,   i8_scratch,  "int8")
@@ -118,6 +144,14 @@ static const RadKernelInfo kKernels[] = {
     Q4_ATTN_ROWS(4, 16, I8,   i8,     i8,   i8_scratch,  "int8")
     Q4_ATTN_ROWS(4, 16, I4r,  i4r,    i4r,  i4r_scratch, "rotated int4")
     Q4_ATTN_ROWS(4, 16, I6r,  i6r,    i6r,  i6r_scratch, "rotated int6")
+    { "qsa_score_bf16_h16", "qsa_score", "attn",
+      "QSA indexer block score for 9..16 query heads: relu per (block, head), summed over heads, over 1/sqrt(n)",
+      "n a multiple of 32 up to 256, 9..16 heads, any block count and any M",
+      "bf16 queries and block keys, i32 page-id table, f32 scores; absent entries score -inf",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cQsaScoreH16), NOTUNE,
+      nullptr, nullptr, r4d_rad_qsa_score_h16, nullptr, nullptr, nullptr,
+      r4d_shape_qsa_score },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h (disabled at runtime unless set by a test). */
@@ -192,11 +226,13 @@ extern "C" int rad_kernel_concurrent(int i) {
     return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
 }
 
-/* Decode rows (odd indices: attn_decode_*) implement level-2 chaining via R4D_EMIT;
- * prefill rows (even indices: attn_prefill_*) stay unchained (0), matching stock libr4d. */
+/* Decode attention rows (attn_decode_*) and qsa_score_bf16_h16 implement level-2 chaining via
+ * R4D_EMIT; prefill attention rows (attn_prefill_*) stay unchained (0), matching stock libr4d. */
 extern "C" int rad_kernel_chain(int i) {
     if (i < 0 || i >= rad_kernel_count()) return 0;
-    return (std::strncmp(kKernels[i].name, "attn_decode_", 12) == 0) ? 2 : 0;
+    if (std::strncmp(kKernels[i].name, "attn_decode_", 12) == 0) return 2;
+    if (std::strcmp(kKernels[i].name, "qsa_score_bf16_h16") == 0) return 2;
+    return 0;
 }
 
 extern "C" int rad_kernel_collective(int) {

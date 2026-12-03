@@ -67,6 +67,7 @@ if(R4D_BUILD_HIP)
   set(R4D_UNITS
     r4d_attn_paged_h256_gqa8_bs4
     r4d_attn_paged_h256_gqa4_bs4
+    r4d_qsa_score_h16_bf16
   )
   set(R4D_SRC "")
   foreach(unit ${R4D_UNITS})

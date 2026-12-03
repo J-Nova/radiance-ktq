@@ -12,6 +12,7 @@
 enum {
     R4D_PRIO_ATTN_DECODE  = 70,
     R4D_PRIO_ATTN_PREFILL = 60,
+    R4D_PRIO_ONLY         = 50,
 };
 
 extern "C" {
@@ -58,8 +59,12 @@ int     r4d_rad_attn_prefill_h256_gqa4_bs4_i6r(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa4_bs4_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa4_bs4_i6r(const RadArgs*, RadStream);
 
-/* Shape hook (r4d_shapes.cpp). */
+/* QSA indexer block score for 9..16 query heads (Qwen4 dense indexer_n_heads=16). */
+int     r4d_rad_qsa_score_h16(const RadArgs*, RadStream);
+
+/* Shape hooks (r4d_shapes.cpp). */
 int     r4d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_qsa_score(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

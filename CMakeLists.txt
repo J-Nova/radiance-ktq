@@ -29,7 +29,7 @@ option(EXL3_BUILD_BAILING "Build bailing_exl3 plugin" ON)
 option(EXL3_BUILD_NEMOTRONH "Build nemotronh_exl3 plugin" ON)
 option(EXL3_BUILD_HY4     "Build hyv4flash architecture plugin and libr4d_hy4flash gfx12 kernel plugin" ON)
 option(EXL3_BUILD_RICURSIVE "Build ricursive_exl3 architecture plugin and libr4d_ricursive gfx12 kernel plugin" ON)
-option(EXL3_BUILD_QWEN4   "Build qwen4exp_exl3, qwen4moe_exl3, and libr4d_qwen4moe gfx12 kernel plugin" ON)
+option(EXL3_BUILD_QWEN4   "Build qwen4exp_exl3, qwen4moe_exl3, qwen4_exl3, and libr4d_qwen4moe gfx12 kernel plugin" ON)
 
 if(EXL3_BUILD_TESTS)
   enable_testing()

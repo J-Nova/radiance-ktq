@@ -1,10 +1,12 @@
-/* qwen4exp_exl3.cpp -- Qwen4-Exp / Qwen4-MoE EXL3-V3 architecture plugin (ABI 46).
+/* qwen4exp_exl3.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense EXL3-V3 architecture plugin (ABI 46).
  *
- * One source builds two architecture plugins (mirroring plugins/qwen35_exl3/):
+ * One source builds three architecture plugins (mirroring plugins/qwen35_exl3/):
  *   - qwen4exp_exl3.so  ("qwen4exp", "exl3")  model_type: "qwen4_exp"
  *                       (Qwen3.8-Flash-Next, Qwen4-35B-A3B-1118 from sgl-amd-mono#227)
  *   - qwen4moe_exl3.so  ("qwen4moe", "exl3")  model_type: "qwen4_moe"
  *                       (Qwen/Qwen4 MoE from huggingface/transformers#51678)
+ *   - qwen4_exl3.so     ("qwen4",    "exl3")  model_type: "qwen4" (QWEN4_EXL3_DENSE=1)
+ *                       (Qwen/Qwen4 dense from huggingface/transformers#51678, e.g. Qwen4-27B)
  *
  * Architecture summary:
  * - Hybrid decoder: Gated DeltaNet (`linear_attention`, configurable `output_gate_type` in
@@ -43,9 +45,13 @@
 #include "exl3_fuse.h"
 #include "rad_block_attn_qsa_exl3.h"
 #include "rad_block_gdn_hc_exl3.h"
+#include "rad_block_mlp_hc_exl3.h"
 #include "rad_block_moe_q_exl3.h"
 #include "rad_block_mtp_hc_exl3.h"
 
+#ifndef QWEN4_EXL3_DENSE
+#define QWEN4_EXL3_DENSE 0
+#endif
 #ifndef QWEN4_EXL3_NS
 #define QWEN4_EXL3_NS qwen4exp_exl3
 #endif
@@ -69,6 +75,8 @@ using namespace rad::arch;
 using namespace rad::exl3;
 using qwen4exp_exl3::AttnQsaEXL3;
 using qwen4exp_exl3::GdnHcEXL3;
+using qwen4exp_exl3::MlpHcEXL3;
+using qwen4exp_exl3::MtpHcDenseEXL3;
 using qwen4exp_exl3::MtpHcEXL3;
 
 constexpr int64_t kPrefetchRows        = 16;
@@ -77,6 +85,7 @@ constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kGdnOutPrefetchSeqs  = 4;
 constexpr int64_t kAttnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
+constexpr int64_t kMlpPrefetchBytes    = (int64_t)12 << 20;
 
 /* Look up integer metadata across arch prefix, qwen4exp fallback, text_config.*, and bare key. */
 static int64_t meta_int_q4(const RadModelMeta* meta, const char* bare, int64_t def) {
@@ -209,21 +218,30 @@ struct Layer {
     AttnQsaEXL3 attn;
     QsaIndexer  qsa;
     GdnHcEXL3   gdn;
+#if QWEN4_EXL3_DENSE
+    MlpHcEXL3   mlp;
+    rad_op      op_pf_gu = 0;
+#else
     MoeQEXL3    mlp;
-    HcProject   proj;
     rad_op      op_pf_router = 0;
+#endif
+    HcProject   proj;
 };
 
+#if !QWEN4_EXL3_DENSE
 struct PleEntry {
     int64_t  layer = -1;
     PleLayer ple;
 };
+#endif
 
 struct Model {
     Geom              g{};
     HyperConn::Config hccfg{};
     GdnHcEXL3::Config gcfg{};
+#if !QWEN4_EXL3_DENSE
     MoeQEXL3::Config  moecfg{};
+#endif
     QsaIndexer::Config qsacfg{};
     int64_t           n_rot = 0;
     bool              has_qsa = false;
@@ -248,10 +266,15 @@ struct Model {
     QsaIndexer::Wire qsaw{};
     rad_buf          b_gin = 0, b_ga = 0, b_gb = 0, b_gab = 0, b_gz = 0;
     rad_buf          b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_gbeta = 0, b_gkkt = 0, b_go = 0;
+#if QWEN4_EXL3_DENSE
+    rad_buf          b_ffn_gu = 0, b_ffn = 0;
+    Exl3AqBuf        aq{};
+#else
     rad_buf          b_rlogits = 0, b_eids = 0, b_ew = 0, b_eoff = 0, b_ecnt = 0, b_sorted = 0;
     rad_buf          b_egu = 0, b_edn = 0;
     ActQ             a_eff{}, a_sff{};
     rad_buf          b_sgate = 0, b_sgu = 0, b_sout = 0;
+#endif
     rad_buf          b_hout = 0, b_logits = 0;
     rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_hout = 0;
 
@@ -259,8 +282,12 @@ struct Model {
     HyperConn             mixer{};
     MediaRows             mrows{};
     VisionTower           vit{};
+#if QWEN4_EXL3_DENSE
+    MtpHcDenseEXL3        mtp{};
+#else
     MtpHcEXL3             mtp{};
     std::vector<PleEntry> ples;
+#endif
     std::vector<Layer>    layers;
 
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
@@ -269,6 +296,7 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
+#if !QWEN4_EXL3_DENSE
 static bool ngram_is_prime(int64_t v) {
     if (v < 2) return false;
     if (v % 2 == 0) return v == 2;
@@ -286,6 +314,7 @@ static int64_t ngram_table_rows(int64_t base, int64_t heads, int64_t divisor) {
     }
     return divisor > 1 ? ((total + divisor - 1) / divisor) * divisor : total;
 }
+#endif
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     Exl3ActScope act_scope(meta, QWEN4_EXL3_ARCH_ID);
@@ -296,7 +325,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{};
     Names nm;
 
-    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16, /*arch_splits_ff=*/true,
+    RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16,
+                           /*arch_splits_ff=*/!QWEN4_EXL3_DENSE,
                            /*attn_world_ok=*/true));
     Geom& g = m.g;
 
@@ -391,10 +421,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- PLE layer ids (1-indexed; must sit on linear_attention layers). */
+    /* ---- PLE layer ids (1-indexed; must sit on linear_attention layers; absent in dense Qwen4). */
     std::vector<int64_t> ple_layers;
     RAD_ARCH_TRY(parse_ple_layer_ids(meta_str_q4(meta, "ple_layer_ids", nullptr),
                                      g.n_layer, &ple_layers));
+#if QWEN4_EXL3_DENSE
+    if (!ple_layers.empty()) {
+        std::fprintf(stderr,
+                     "radiance: %s: dense Qwen4 does not support PLE / n-gram tables "
+                     "(ple_layer_ids has %zu entries)\n",
+                     QWEN4_EXL3_ARCH_ID, ple_layers.size());
+        return RAD_E_INVAL;
+    }
+#else
     for (int64_t pl : ple_layers) {
         if (is_full[(size_t)pl]) {
             std::fprintf(stderr,
@@ -403,6 +442,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
         }
     }
+#endif
 
     /* ---- QSA indexer geometry (optional; validated strictly when any field is present). */
     {
@@ -456,6 +496,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+#if QWEN4_EXL3_DENSE
+    /* ---- Dense SwiGLU MLP geometry check. */
+    {
+        const int64_t ne = meta_int_q4(meta, "expert_count", meta_int_q4(meta, "num_experts", 0));
+        if (ne > 0) {
+            std::fprintf(stderr,
+                         "radiance: %s: checkpoint has %lld routed experts; use qwen4moe or "
+                         "qwen4exp for MoE models\n",
+                         QWEN4_EXL3_ARCH_ID, (long long)ne);
+            return RAD_E_INVAL;
+        }
+        if (g.n_ff <= 0) {
+            std::fprintf(stderr, "radiance: %s: invalid dense intermediate_size %lld\n",
+                         QWEN4_EXL3_ARCH_ID, (long long)g.n_ff_all);
+            return RAD_E_INVAL;
+        }
+        /* Keep g.w_bf16 = true for stock helpers (QsaIndexer, HyperConn): EXL3-V3 projections
+         * read BF16 activations directly without FP8/I8 activation quantization. */
+        g.w_bf16 = true;
+    }
+
+    rad_note(b, "%s: dense gated residual %lld x %lld (%lld wide), lowrank %lld; %lld linear + "
+                "%lld full layers; intermediate %lld (rank %lld); QSA %s",
+             QWEN4_EXL3_ARCH_ID, (long long)m.hccfg.hc, (long long)g.n_embd, (long long)HN,
+             (long long)m.hccfg.lowrank, (long long)n_linear, (long long)n_full,
+             (long long)g.n_ff_all, (long long)g.n_ff, m.has_qsa ? "on" : "off");
+#else
     /* ---- Routed MoE geometry and EXL3-V3 expert probe. */
     {
         MoeQEXL3::Config& mc = m.moecfg;
@@ -560,6 +627,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              QWEN4_EXL3_ARCH_ID, (long long)m.hccfg.hc, (long long)g.n_embd, (long long)HN,
              (long long)m.hccfg.lowrank, (long long)n_linear, (long long)n_full,
              m.has_qsa ? "on" : "off", ple_layers.size());
+#endif
 
     /* ---- KV cache groups. */
     if (n_full > 0) {
@@ -627,7 +695,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Working buffers. */
     const int64_t T  = g.max_tok;
+#if !QWEN4_EXL3_DENSE
     const int64_t ER = m.moecfg.rows * m.moecfg.top_k;
+#endif
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
     const int64_t conv_dim = m.gcfg.conv_dim();
@@ -701,6 +771,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_INVAL;
     }
 
+#if QWEN4_EXL3_DENSE
+    m.b_ffn_gu = decl_b(b, nm.f("ffn_gate_up"), g.act_dtype, {T, 2 * g.n_ff});
+    m.b_ffn    = decl_b(b, nm.f("ffn_act"),     g.act_dtype, {T, g.n_ff});
+    if (!m.b_ffn_gu || !m.b_ffn) return RAD_E_INVAL;
+    m.aq.name     = nm.f("aq");
+    m.aq.rows     = T;
+    m.aq.width    = exl3_aq_row_width({ { g.n_ff, 1 } });
+    m.aq.name_xb  = nm.f("aq_xb");
+    m.aq.rows_xb  = std::min<int64_t>(T, EXL3I_AQ_XB_ISSUE_ROWS);
+    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_ff, 1 } });
+#else
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
     m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k});
@@ -723,6 +804,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_sout  = decl_b(b, nm.f("moe_sout"),  g.act_dtype, {T, g.n_embd});
         if (!m.b_sgate || !m.b_sgu || !m.a_sff.x || !m.b_sout) return RAD_E_INVAL;
     }
+#endif
 
     /* ---- Embed + HyperConn stream entry. */
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
@@ -779,6 +861,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.kkt  = m.b_gkkt;
     gw.o    = m.b_go;
 
+#if QWEN4_EXL3_DENSE
+    MlpHcEXL3::Wire mw{};
+    mw.h       = m.b_x;
+    mw.gate_up = m.b_ffn_gu;
+    mw.ffn     = m.b_ffn;
+    mw.aq      = &m.aq;
+#else
     MoeQEXL3::Wire mw{};
     mw.h.x        = m.b_x;
     mw.logits     = m.b_rlogits;
@@ -796,11 +885,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.sgu        = m.b_sgu;
     mw.sff        = m.a_sff;
     mw.sout       = m.b_sout;
+#endif
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full[(size_t)l];
 
+#if !QWEN4_EXL3_DENSE
         /* PLE runs before attn_hyper_connection reads the wide stream. */
         if (std::binary_search(ple_layers.begin(), ple_layers.end(), l)) {
             PleLayer::Config pc{};
@@ -840,6 +931,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.ples.push_back(PleEntry{l, PleLayer{}});
             RAD_ARCH_TRY(m.ples.back().ple.declare(b, nm, g, pc, (int)l, pw, ps));
         }
+#endif
 
         HyperConn::Src mixs{};
         mixs.norm     = nm.ckpt("%s.%lld.attn_hyper_connection.hc_norm.weight", pre, (long long)l);
@@ -921,6 +1013,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
                                         m.hccfg, hw, ffns));
 
+#if QWEN4_EXL3_DENSE
+        MlpHcEXL3::Src ms{};
+        ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l);
+        ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",   pre, (long long)l);
+        ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l);
+        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
+#else
         MoeQEXL3::Src ms{};
         ms.cfg    = m.moecfg;
         ms.router = nm.ckpt("%s.%lld.mlp.gate.weight", pre, (long long)l);
@@ -951,13 +1050,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
         }
+#endif
 
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, (int)l,
                                       ctx->cvec, proj_on, m.b_h, m.hccfg.hc));
     }
 
+#if !QWEN4_EXL3_DENSE
     for (size_t l = 0; l + 1 < m.layers.size(); ++l)
         m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
+#endif
 
     /* ---- Weight prefetch on TP > 1 when supported. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
@@ -971,9 +1073,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.gdn.pf_out_rows = kPrefetchRows;
                 lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
             }
+#if QWEN4_EXL3_DENSE
+            lay.op_pf_gu = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), kMlpPrefetchBytes);
+#else
             if (lay.mlp.w_router) {
                 lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
             }
+#endif
         }
     }
 
@@ -1023,6 +1129,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         if (!m.b_mtp_hin || !m.b_mtp_hw || !m.b_mtp_e || !m.b_mtp_hout) return RAD_E_INVAL;
 
+#if QWEN4_EXL3_DENSE
+        MtpHcDenseEXL3::Wire tw{};
+        tw.src    = m.b_h;
+        tw.hin    = m.b_mtp_hin;
+        tw.hw     = m.b_mtp_hw;
+        tw.e      = m.b_mtp_e;
+        tw.inj    = m.b_inj;
+        tw.hout   = m.b_mtp_hout;
+        tw.logits = m.b_logits;
+        tw.x      = m.b_x;
+        tw.attn   = aw;
+        tw.mlp    = mw;
+        tw.qsa    = m.qsaw;
+
+        MtpHcDenseEXL3::Src ts{};
+#else
         MtpHcEXL3::Wire tw{};
         tw.src    = m.b_h;
         tw.hin    = m.b_mtp_hin;
@@ -1037,6 +1159,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.qsa    = m.qsaw;
 
         MtpHcEXL3::Src ts{};
+#endif
         ts.fc_hidden          = nm.ckpt("%s.fc_hidden.weight", mpre);
         ts.fc_embedding       = nm.ckpt("%s.fc_embedding.weight", mpre);
         ts.pre_norm_hidden    = nm.ckpt("%s.pre_fc_norm_hidden.weight", mpre);
@@ -1063,6 +1186,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ts.attn.k_norm = nm.ckpt("%s.layers.0.self_attn.k_norm.weight", mpre);
         ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
 
+#if QWEN4_EXL3_DENSE
+        ts.mlp.gate = nm.ckpt("%s.layers.0.mlp.gate_proj.weight", mpre);
+        ts.mlp.up   = nm.ckpt("%s.layers.0.mlp.up_proj.weight", mpre);
+        ts.mlp.down = nm.ckpt("%s.layers.0.mlp.down_proj.weight", mpre);
+#else
         ts.mlp.router  = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
         RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "mtp",
                                               nm.ckpt("%s.layers.0.mlp.experts", mpre), &ts.mlp));
@@ -1070,6 +1198,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
             ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
         }
+#endif
 
         m.mtp.attn.kv_block      = m.has_qsa ? m.qsacfg.ratio : RAD_KV_BLOCK;
         m.mtp.attn.kv_first_rows = kPrefetchRows;
@@ -1092,8 +1221,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)g.n_layer, m.kv_full));
         m.mtp.media = m.media;
+#if QWEN4_EXL3_DENSE
+        RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
+                                   m.w_tok, &m.wt_lm_head, m.hccfg, g.max_spec, tw, ts));
+#else
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, &m.wt_lm_head, m.hccfg, m.moecfg, g.max_spec, tw, ts));
+#endif
         if (m.op_rope_cs && rad_op_writes(b, m.mtp.op_gather, &m.b_rope_cs, 1) < 0)
             return RAD_E_INVAL;
         m.have_mtp = true;
@@ -1127,9 +1261,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (m.op_rope_cs && T <= exl3_qk_rows(g) && !rope_mixed(batch))
             RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+#if !QWEN4_EXL3_DENSE
         for (const PleEntry& pe : m.ples) pe.ple.hint_ids(c, batch);
+#endif
         m.mtp.step(c, batch);
+#if !QWEN4_EXL3_DENSE
         for (const PleEntry& pe : m.ples) pe.ple.hint_fetch(c, batch);
+#endif
         return;
     }
 
@@ -1139,18 +1277,24 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.media) m.mrows.step(c, batch, m.b_x, T);
     m.enter.step(c, T);
 
+#if !QWEN4_EXL3_DENSE
     for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
+#endif
     if (m.op_rope_cs && T <= exl3_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
     bool qsa_first = true;
+#if !QWEN4_EXL3_DENSE
     size_t ple_idx = 0;
+#endif
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
+#if !QWEN4_EXL3_DENSE
         while (ple_idx < m.ples.size() && m.ples[ple_idx].layer == (int64_t)li) {
             m.ples[ple_idx].ple.step(c, batch);
             ++ple_idx;
         }
+#endif
 
         l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
         if (l.full) {
@@ -1165,12 +1309,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
         } else {
             l.gdn.step(c, batch, !l.hc_mix.takes_ar(T));
         }
+#if QWEN4_EXL3_DENSE
+        if (batch->phase == RAD_PHASE_DECODE && l.op_pf_gu)
+            prefetch_beside(c, l.op_pf_gu, l.mlp.wt_gate_up.pf_weight(), T);
+#else
         if (batch->phase == RAD_PHASE_DECODE && l.op_pf_router && l.mlp.w_router)
             prefetch_beside(c, l.op_pf_router, l.mlp.w_router, T);
+#endif
         l.hc_mix.write(c, T, 0, T);
 
         l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
+#if QWEN4_EXL3_DENSE
+        l.mlp.step(c, batch, !l.hc_ffn.takes_ar(T));
+#else
         l.mlp.step(c, batch);
+#endif
         l.hc_ffn.write(c, T, 0, T);
         l.proj.step(c, batch, 0, T);
     }

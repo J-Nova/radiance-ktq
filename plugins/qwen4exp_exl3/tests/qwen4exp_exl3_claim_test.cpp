@@ -76,12 +76,13 @@ void claims(const std::string& so, const char* want_name, const char* want_id,
 }  /* namespace */
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: %s qwen4exp_exl3.so qwen4moe_exl3.so\n", argv[0]);
+    if (argc != 4) {
+        std::fprintf(stderr, "usage: %s qwen4exp_exl3.so qwen4moe_exl3.so qwen4_exl3.so\n", argv[0]);
         return 2;
     }
     claims(argv[1], "qwen4exp_exl3", "qwen4exp", "exl3");
     claims(argv[2], "qwen4moe_exl3", "qwen4moe", "exl3");
+    claims(argv[3], "qwen4_exl3",    "qwen4",    "exl3");
     if (FAILS) {
         std::fprintf(stderr, "%d check(s) failed\n", FAILS);
         return 1;
