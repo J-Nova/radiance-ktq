@@ -128,7 +128,7 @@ void check_probe_and_declare(void* h) {
           p_dfly.kv_stream_ok == 1 && p_dfly.control_vector_ok == 1,
           "rad_arch_probe dfly2+vision fields (enc_merge=4, draft_depth=5, draft_depth_fixed=1, shape_probe_ok=1, chain_pays, kv_stream_ok=1, control_vector_ok=1)");
 
-    /* AUD-01: declare() refuses RAD_I8 with RAD_E_UNSUPPORTED and accepts RAD_BF16. */
+    /* X-07 i8 latent KV: declare() accepts RAD_BF16 and RAD_I8, refuses unsupported fp8. */
     RadBuildCtx ctx{};
     ctx.rank = 0;
     ctx.world_size = 1;
@@ -136,10 +136,16 @@ void check_probe_and_declare(void* h) {
     ctx.max_seqs = 1;
     ctx.max_ctx = 64;
 
+    ctx.kv_dtype = RAD_F8E4M3;
+    RadBuilder* b_fp8 = oot_claim_builder_new();
+    check(declare_fn(b_fp8, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
+          "rad_arch_declare refuses RAD_F8E4M3 with RAD_E_UNSUPPORTED");
+    oot_claim_builder_free(b_fp8);
+
     ctx.kv_dtype = RAD_I8;
     RadBuilder* b_i8 = oot_claim_builder_new();
-    check(declare_fn(b_i8, &text_meta.m, &ctx) == RAD_E_UNSUPPORTED,
-          "rad_arch_declare refuses RAD_I8 with RAD_E_UNSUPPORTED");
+    check(declare_fn(b_i8, &text_meta.m, &ctx) == RAD_OK,
+          "rad_arch_declare accepts RAD_I8");
     oot_claim_builder_free(b_i8);
 
     ctx.kv_dtype = RAD_BF16;

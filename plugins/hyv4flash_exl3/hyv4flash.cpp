@@ -716,14 +716,29 @@ static std::string dfly_layers_str(const Dfly& d) {
 /* ------------------------------------------------------------------ declare */
 /* The KV groups, each declared right before the first op that claims its block size (the first
  * op after a group that carries `block_size` binds it, rad_builder.cpp find_kv_consumer). */
+static constexpr int64_t x07_row_bytes(int64_t L, int64_t R) {
+    return L + 4 * (L / 128) + 2 * R;
+}
+
 static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t window,
-                                int64_t row) {
+                                int64_t row, bool i8 = false, int64_t L = 0, int64_t R = 0) {
     RadKVGroupDecl d{};
     d.kind = sliding ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype = RAD_BF16;
     d.window = sliding ? window : 0;
     d.n_head_kv = 1;
-    d.head_dim = row / 2;
+    if (i8 && !sliding) {
+        if (L <= 0 || L % 128 != 0 || R <= 0 || (R & 1) != 0) return 0;
+        const int64_t rb = x07_row_bytes(L, R);
+        /* Stock Radiance v2.4.1 (ABI 46) computes rad_kv_row_elems(RAD_I8, head_dim) =
+         * 2 * head_dim + 4 across pool sizing, host mirror pitch, prefix cache, and kvbind.
+         * Since rb - 4 is even whenever L % 128 == 0 and R % 2 == 0, setting head_dim to
+         * (rb - 4) / 2 allocates and binds exact 656 B X-07 rows without core patches. */
+        d.dtype = RAD_I8;
+        d.head_dim = (rb - 4) / 2;
+    } else {
+        d.dtype = RAD_BF16;
+        d.head_dim = row / 2;
+    }
     return rad_decl_kv_group(b, nm.f(sliding ? "kv_latent_sliding" : "kv_latent_sparse"), &d);
 }
 
@@ -845,7 +860,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     rad_kvgroup& kv = lay.sliding ? m.kv_sliding : m.kv_sparse;
     const bool first_kv = !kv;
     const AttnGeom& a = s.local(lay.sliding);
-    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope);
+    if (!kv) kv = latent_group(b, nm, lay.sliding, s.window, s.kv_lora + a.qk_rope, s.kv_i8,
+                               s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
     RAD_ARCH_TRY(lay.attn.declare(b, nm, s, g, l, lay.sliding,
@@ -1006,13 +1022,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int bslot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS))
         return RAD_E_INVAL;
-    if (ctx->kv_dtype == RAD_I8) {
-        std::fprintf(stderr, "radiance: hyv4flash: --kv-cache-dtype i8 requires core rotated latent KV "
-                             "support (row_bytes); run with --kv-cache-dtype bf16\n");
-        return RAD_E_UNSUPPORTED;
-    }
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
-        return refuse("the latent cache is bf16; run with --kv-cache-dtype bf16");
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
+        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
     const bool sizing = ctx->shape_probe != 0;
     auto& slot = sizing ? probe_model : models[bslot];
     slot = std::make_unique<Model>();
@@ -1028,6 +1039,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Shape& s = m.s;
     Geom& g = m.g;
     RAD_ARCH_TRY(read_shape(s, meta));
+    s.kv_i8 = ctx->kv_dtype == RAD_I8;
+    if (s.kv_i8) {
+        bool has_sparse = false;
+        for (int sl : s.is_sliding)
+            if (!sl) { has_sparse = true; break; }
+        if (has_sparse && (s.kv_lora % 128 != 0 || s.sparse.qk_rope <= 0 || (s.sparse.qk_rope & 1) != 0))
+            return refuse("--kv-cache-dtype i8 requires sparse kv_lora_rank divisible by 128 and even qk_rope_head_dim");
+    }
     RAD_ARCH_TRY(split_ranks(s, ctx->world_size ? ctx->world_size : 1, ctx->rank));
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     m.df.configure(b, meta, s, ctx);   /* before the trunk: the snapshots follow its indexers */
@@ -1295,7 +1314,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              "Hy4-flash (hyv4flash): %lld layers over %lld streams, %lld sparse + %lld sliding "
              "MLA (window %lld, dense to %lld keys), %lld latent MoE of %lld experts top-%lld, "
              "%zu Engram tables (eps %g), DFly2 %s, vision %s; TP%d (rank %d: %lld/%lld sparse "
-             "and %lld/%lld sliding heads, experts %s), bf16%s",
+             "and %lld/%lld sliding heads, experts %s), sparse kv %s, bf16%s",
              (long long)s.n_layer, (long long)s.hc, (long long)n_sparse,
              (long long)(s.n_layer - n_sparse), (long long)s.window, (long long)s.dense_limit,
              (long long)n_moe, (long long)s.n_expert, (long long)s.top_k, s.engram_layers.size(),
@@ -1318,6 +1337,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              s.world == 1        ? "all"
              : s.experts_whole   ? "whole per rank"
                                  : nm.f("sliced per rank (ff=%lld/rank)", (long long)s.n_ff_exp_r),
+             s.kv_i8 ? "i8" : "bf16",
              taps_on() ? ", debug taps" : "");
     return RAD_OK;
 }

@@ -318,13 +318,22 @@ struct Attn {
         HY4_NEED(op_kv_norm && op_q_rope && op_k_rope, "rmsnorm / rope (gptj)");
         /* The cache row as one KV head of (L + R) / 2, its first half in the K slot and the rest in
          * the V slot (bailing_hybrid's arrangement). The first op after the group to carry a
-         * block size claims it. */
-        op_store = mk(b, "kv_store",
-                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                        RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                        RAD_STR("kv_dtype", "bf16") },
-                      {}, { w.row }, {});
-        HY4_NEED(op_store, "kv_store");
+         * block size claims it. X-07: a sparse layer's row is the rotated int8 row under
+         * --kv-cache-dtype i8 (routed through hy4_kv_store to avoid schema conflict with stock
+         * libr4d kv_store). */
+        const bool ki8 = s.kv_i8 && !sliding;
+        op_store = ki8
+            ? mk(b, "hy4_kv_store",
+                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                   RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                 {}, { w.row }, {})
+            : mk(b, "kv_store",
+                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                   RAD_STR("kv_dtype", "bf16") },
+                 {}, { w.row }, {});
+        HY4_NEED(op_store, ki8 ? "hy4_kv_store" : "kv_store");
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
          * takes. The streamed store and the staged pass keep the three. */
@@ -348,12 +357,19 @@ struct Attn {
         /* The streamed store: kv_store's operands plus the residency map and the layer's mirror
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
-        if (!sliding && rad_op_declared(b, "kv_store_streamed"))
-            op_store_stream = mk(b, "kv_store_streamed",
-                                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                                   RAD_STR("kv_dtype", "bf16") },
-                                 {}, { w.row }, {});
+        const char* stream_store_op = ki8 ? "hy4_kv_store_streamed" : "kv_store_streamed";
+        if (!sliding && rad_op_declared(b, stream_store_op))
+            op_store_stream = ki8
+                ? mk(b, "hy4_kv_store_streamed",
+                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                     {}, { w.row }, {})
+                : mk(b, "kv_store_streamed",
+                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                       RAD_STR("kv_dtype", "bf16") },
+                     {}, { w.row }, {});
         if (first_of_group && rad_kv_block_size(b, kv) != bs) {
             fprintf(stderr, "radiance: hyv4flash: layer %d's latent cache took a block of %lld "
                             "tokens; its ops are declared at %lld\n",
@@ -426,7 +442,14 @@ struct Attn {
                         RAD_STR("dtype", "bf16") },
                       { kv_b }, { in_ }, { out_ });
         };
-        op_absorb = proj("absorb", w.q_nope, w.q_lat);
+        const bool ki8 = s.kv_i8 && !sliding;
+        op_absorb = ki8
+            ? mk(b, "mla_project_kv",
+                 { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("k_dim", N),
+                   RAD_INT("v_dim", a.v), RAD_INT("latent_dim", L), RAD_STR("mode", "absorb"),
+                   RAD_STR("dtype", "bf16"), RAD_STR("kv_rot", "wht128") },
+                 { kv_b }, { w.q_nope }, { w.q_lat })
+            : proj("absorb", w.q_nope, w.q_lat);
         /* The rotary the sinks fold (their optional `rope_pos` operand): the stable instance's, so
          * a decode step needs no separate `rope` launch (`front` then issues none, and the raw
          * projection columns are what the operand holds). The fast instance keeps the rotated
@@ -449,6 +472,10 @@ struct Attn {
             }
             ps.push_back(RAD_F64("scale", scale));
             ps.push_back(RAD_STR("dtype", "bf16"));
+            if (ki8) {
+                ps.push_back(RAD_STR("kv_dtype", "i8"));
+                ps.push_back(RAD_STR("kv_rot", "wht128"));
+            }
             ps.push_back(RAD_INT("stable", stable));
             if (stable) {
                 ps.push_back(RAD_F64("rope_theta", rtheta));

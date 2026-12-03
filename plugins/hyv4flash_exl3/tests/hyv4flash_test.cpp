@@ -1039,6 +1039,72 @@ void test_width_sharded_moe_placement_and_fallbacks() {
     restore_env();
 }
 
+void test_x07_i8_latent_kv() {
+    std::printf("[TEST] X-07 i8 latent KV via ABI 46 head_dim sizing (656 B sparse, bf16 sliding, DFly2)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, false, false); /* 4 layers (sparse + sliding) + DFly2 */
+
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_exl3_recipe_encs(b);
+
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+    ctx.kv_dtype = RAD_I8;
+    ctx.max_spec = 5;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+    assert(b.asked_undeclared.empty());
+
+    const auto& mdl = *hyv4flash::models[rad_build_slot(&ctx)];
+    assert(mdl.s.kv_i8);
+    assert(mdl.kv_sparse != 0 && mdl.kv_sliding != 0);
+
+    const auto& g_sparse = b.kv_groups[mdl.kv_sparse - 1].d;
+    const auto& g_sliding = b.kv_groups[mdl.kv_sliding - 1].d;
+    /* L=512, R=64 -> row_bytes = 512 + 4*(512/128) + 2*64 = 656 -> head_dim = (656 - 4)/2 = 326. */
+    assert(g_sparse.dtype == RAD_I8);
+    assert(g_sparse.n_head_kv == 1);
+    assert(g_sparse.head_dim == 326);
+    assert(rad_kv_row_elems(g_sparse.dtype, g_sparse.head_dim) == 656);
+    assert(g_sliding.dtype == RAD_BF16);
+    assert(g_sliding.head_dim == 288);
+
+    /* Sparse trunk + DFly2 use hy4_kv_store (i8, rope_dim=64) and wht128 absorb/sinks. */
+    assert(rad_fake::count_op(b, "hy4_kv_store") > 0);
+    assert(rad_fake::count_op(b, "hy4_kv_store_streamed") > 0);
+    const RecOp* hs = rad_fake::find_op(b, "hy4_kv_store", 0);
+    assert(hs && rad_fake::pstr(hs, "kv_dtype") == "i8" && rad_fake::pint(hs, "rope_dim") == 64 &&
+           rad_fake::pint(hs, "head_dim") == 288);
+
+    bool found_wht128_absorb = false;
+    bool found_i8_sel = false;
+    for (const auto& op : b.ops) {
+        if (op.op == "mla_project_kv" && rad_fake::pstr(&op, "mode") == "absorb" &&
+            rad_fake::pstr(&op, "kv_rot") == "wht128")
+            found_wht128_absorb = true;
+        if (op.op == "mla_attn_sel_sink" && rad_fake::pstr(&op, "kv_dtype") == "i8" &&
+            rad_fake::pstr(&op, "kv_rot") == "wht128")
+            found_i8_sel = true;
+    }
+    assert(found_wht128_absorb);
+    assert(found_i8_sel);
+
+    auto dec = rad_fake::kit(b, { 1, 1 }, {});
+    auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 0, 2));
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2));
+
+    /* Refusal check: non-128-multiple sparse kv_lora_rank must be refused cleanly for RAD_I8. */
+    Hy4Meta bad_hm;
+    bad_hm.build(false, false, false);
+    bad_hm.set("kv_lora_rank", "96");
+    RadModelMeta* bad_meta = bad_hm.refresh();
+    RadBuilder b_bad{};
+    b_bad.kv_block = 4;
+    RadBuildCtx bad_ctx = rad_fake::build_ctx(0, 1);
+    bad_ctx.kv_dtype = RAD_I8;
+    assert(hyv4flash::declare(&b_bad, bad_meta, &bad_ctx) == RAD_E_UNSUPPORTED);
+}
+
 }  /* namespace */
 
 int main() {
@@ -1051,6 +1117,7 @@ int main() {
     test_probe_reset_and_step_pass_key_guards();
     test_k19_moe_gather_inv_i8g();
     test_width_sharded_moe_placement_and_fallbacks();
+    test_x07_i8_latent_kv();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;
