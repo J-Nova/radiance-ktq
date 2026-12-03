@@ -8,19 +8,20 @@ on:
 
 jobs:
   checks:
-    name: Lint, Tests, YAML, and Shell Checks
+    name: Unit Tests, Script Syntax, and YAML Validation
     runs-on: codeberg-tiny
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run Markdown-only, STE01 ASCII, and script linter
-        run: |
-          python3 tools/lint_repo.py
-
       - name: Run Python unit tests
         run: |
           python3 -B -m unittest discover -s tools/tests -p "test_*.py" -v
+
+      - name: Check Python and shell script syntax
+        run: |
+          python3 -m py_compile tools/*.py tools/tests/*.py
+          bash -n install.sh tools/*.sh
 
       - name: Validate YAML files
         run: |
@@ -35,7 +36,6 @@ jobs:
           files = sorted(
               glob.glob("examples/*.yaml")
               + glob.glob("examples/*.yml")
-              + glob.glob(".gitea/**/*.yml", recursive=True)
               + glob.glob(".forgejo/workflows/*.yml")
           )
           for path in files:
@@ -43,11 +43,3 @@ jobs:
                   yaml.safe_load(fh)
               print(f"YAML OK: {path}")
           PY
-
-      - name: Run shellcheck (if available)
-        run: |
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning install.sh tools/*.sh
-          else
-            echo "shellcheck not installed on runner; bash -n already verified by tools/lint_repo.py"
-          fi

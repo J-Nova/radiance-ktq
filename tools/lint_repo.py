@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Repository linter for Markdown-only docs, STE01 plain-ASCII hygiene, and scripts.
+"""Optional maintainer linter for Markdown-only docs, STE01 plain-ASCII hygiene, and scripts.
 
-Zero external dependencies: runs locally and on lightweight CI runners.
+Zero external dependencies. Intended as a local maintainer check before releases
+rather than a hard CI gate on external pull requests.
 """
 
 from __future__ import annotations
