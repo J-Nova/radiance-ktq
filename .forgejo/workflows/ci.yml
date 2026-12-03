@@ -8,19 +8,19 @@ on:
 
 jobs:
   checks:
-    name: Tests, YAML, Shell, and ASCII Hygiene
+    name: Lint, Tests, YAML, and Shell Checks
     runs-on: codeberg-tiny
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Run Markdown-only, STE01 ASCII, and script linter
+        run: |
+          python3 tools/lint_repo.py
+
       - name: Run Python unit tests
         run: |
           python3 -B -m unittest discover -s tools/tests -p "test_*.py" -v
-
-      - name: Check shell script syntax
-        run: |
-          bash -n install.sh tools/*.sh
 
       - name: Validate YAML files
         run: |
@@ -44,27 +44,10 @@ jobs:
               print(f"YAML OK: {path}")
           PY
 
-      - name: Check plain ASCII in docs and configs
+      - name: Run shellcheck (if available)
         run: |
-          python3 - <<'PY'
-          import glob, sys
-          files = sorted(
-              ["README.md", "CONTRIBUTING.md", "CHANGELOG.md", "NOTICE"]
-              + glob.glob("docs/*.md")
-              + glob.glob("examples/*.md")
-              + glob.glob("examples/*.yaml")
-              + glob.glob(".gitea/**/*.md", recursive=True)
-              + glob.glob(".gitea/**/*.yml", recursive=True)
-              + glob.glob(".forgejo/workflows/*.yml")
-          )
-          failed = []
-          for path in files:
-              data = open(path, "rb").read()
-              bad = [(i, b) for i, b in enumerate(data) if b > 127]
-              if bad:
-                  print(f"NON-ASCII in {path}: {len(bad)} byte(s), first={bad[:5]}")
-                  failed.append(path)
-          if failed:
-              sys.exit(1)
-          print(f"ASCII OK ({len(files)} files checked)")
-          PY
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning install.sh tools/*.sh
+          else
+            echo "shellcheck not installed on runner; bash -n already verified by tools/lint_repo.py"
+          fi
