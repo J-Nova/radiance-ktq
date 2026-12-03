@@ -9,7 +9,12 @@
 // when repeated 20 times back to back (the slice-order reduce; the counters reset by each launch), and the T = 1 row of
 // a T = 4 launch identical to the T = 1 launch's (rows independent; with DOT, T = 1's form, only within the bound). And
 // at T 1 the DOT form (four v_dot2 a tile) against the WMMA form (the DEC_DOT_OFF pin), KS off and on; and at T 1 .. 16 the
-// decode form over the rows rotated once (the DEC_PREP pin 2) byte for byte the in-workgroup rotation's (pin 1). Last line
+// decode form over the rows rotated once (the DEC_PREP pin 2) byte for byte the in-workgroup rotation's (pin 1). And INT8
+// VERIFY (opt-in, act a8g128, mad; the INT8_VERIFY pin; the byte-sum GEMV pinned off), f32 out: at T 2 .. 16 (below
+// EXL3I_AQ_I8V_MIN_ROWS) on byte for byte off; at T 17 .. 128 against the A8 path at the same rows (the A8_MIN_ROWS pin at
+// 1: the same int8 rows, int sums and biased fold): unsplit (the KSPLIT pin at 1) within 1e-5 of the output's scale, the
+// shipped K split within 2^-9 (each slice restarts the fold's eight-block bias groups: its f32 cancellation rounds
+// elsewhere, ~5e-4 measured), KS byte-repeatable 20 times, and the switch off (pin 2) byte for byte the default. Last line
 // PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
@@ -203,6 +208,76 @@ int main(int argc, char** argv) {
                                 ksp == 1 ? "1" : "auto", mx, rel, nd, ksp == 1 ? "off" : "on");
                     if (rel > 1.0 / 128) ++FAILS;
                 }
+            }
+            if (cb == EXL3I_CB_MAD && s.K % 128 == 0) {   // INT8 VERIFY (act a8g128), f32 out
+                void* yf;
+                HIPCHECK(hipMalloc(&yf, (size_t)EXL3I_KS_MAX_ROWS * s.N * 4));
+                auto run8 = [&](int T, int i8v, int a8min, int reps, int ksplit = 0) {
+                    PIN(EXL3I_PIN_INT8_VERIFY, i8v);
+                    PIN(EXL3I_PIN_A8_MIN_ROWS, a8min);
+                    PIN(EXL3I_PIN_KSPLIT, ksplit);
+                    PIN(EXL3I_PIN_MAD_GEMV_OFF, 1);   // the byte-sum GEMV would take T 2 below K4 (its own rows, not the A8 path's)
+                    std::vector<RadParam> p{ RAD_INT("M", T), RAD_INT("N", s.N), RAD_INT("K", s.K), RAD_STR("rate", rt),
+                                             RAD_STR("codebook", cbn.c_str()), RAD_STR("act", "a8g128") };
+                    RadTensor t[6]{};
+                    t[0] = tensor(x, RAD_BF16, T, s.K);
+                    t[1] = tensor(drec, EXL3I_DT_TILES, s.N / 16, W);
+                    t[2] = tensor(suh, RAD_F16, 1, s.K);
+                    t[3] = tensor(svh, RAD_F16, s.N, 1);
+                    t[4] = tensor(suh1, RAD_F16, 1, s.K);
+                    t[5] = tensor(yf, RAD_F32, T, s.N);
+                    RadArgs a{};
+                    a.t = t; a.n_t = 6; a.p = p.data(); a.n_p = 6; a.world_size = 1;
+                    const int64_t sb = RF->scratch(&a);
+                    void* sc = nullptr;
+                    if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
+                    a.scratch = sc; a.scratch_bytes = sb;
+                    std::vector<std::vector<float>> outs;
+                    for (int r = 0; r < reps; ++r) {
+                        HIPCHECK(hipMemset(yf, 0xFF, (size_t)T * s.N * 4));
+                        if (RF->launch(&a, nullptr) != RAD_OK) { std::printf("launch failed (a8g128 T %d)\n", T); ++FAILS; }
+                        HIPCHECK(hipDeviceSynchronize());
+                        outs.emplace_back((size_t)T * s.N);
+                        HIPCHECK(hipMemcpy(outs.back().data(), yf, (size_t)T * s.N * 4, hipMemcpyDeviceToHost));
+                    }
+                    if (sc) HIPCHECK(hipFree(sc));
+                    PIN(EXL3I_PIN_INT8_VERIFY, 0);
+                    PIN(EXL3I_PIN_A8_MIN_ROWS, 0);
+                    PIN(EXL3I_PIN_KSPLIT, 0);
+                    PIN(EXL3I_PIN_MAD_GEMV_OFF, 0);
+                    return outs;
+                };
+                auto relmax = [](const std::vector<float>& r, const std::vector<float>& o, long* nd) {
+                    double mx = 0, rf = 0;
+                    for (size_t i = 0; i < r.size(); ++i) {
+                        if (!std::isfinite(o[i])) return 1e30;
+                        mx = std::max(mx, (double)std::fabs(r[i] - o[i])); rf = std::max(rf, (double)std::fabs(r[i])); *nd += r[i] != o[i];
+                    }
+                    return rf > 0 ? mx / rf : 0.0;
+                };
+                for (int T : { 2, 3, 4, 8, 16, 17, 24, 32, 48, 64, 96, 128 }) {
+                    if (T < EXL3I_AQ_I8V_MIN_ROWS) {   // below its rows the switch changes nothing
+                        const bool same = run8(T, 1, 0, 1)[0] == run8(T, 2, 0, 1)[0];
+                        std::printf("%-8s %5s %-7s %3d  INT8 VERIFY on == off (below EXL3I_AQ_I8V_MIN_ROWS)%s\n", s.name, rs.c_str(),
+                                    cbn.c_str(), T, same ? "" : "  DIFFER");
+                        if (!same) ++FAILS;
+                        continue;
+                    }
+                    const auto ref = run8(T, 2, 1, 1)[0];       // the A8 path at T rows
+                    const auto on1 = run8(T, 1, 0, 1, 1)[0];    // INT8 VERIFY unsplit
+                    const auto on = run8(T, 1, 0, 20);          // INT8 VERIFY, the shipped K split
+                    const auto dflt = run8(T, 0, 0, 1)[0], off = run8(T, 2, 0, 1)[0];
+                    long nd1 = 0, nd = 0;
+                    const double rel1 = relmax(ref, on1, &nd1), rel = relmax(ref, on[0], &nd);
+                    bool rep_ok = true;
+                    for (auto& o : on) rep_ok &= o == on[0];
+                    const bool off_ok = dflt == off;
+                    std::printf("%-8s %5s %-7s %3d  INT8 VERIFY vs the A8 path: unsplit rel %9.3g (%ld differ), split rel %9.3g (%ld)%s%s\n",
+                                s.name, rs.c_str(), cbn.c_str(), T, rel1, nd1, rel, nd, rep_ok ? "" : "  NOT REPEATABLE",
+                                off_ok ? "" : "  OFF != DEFAULT");
+                    if (rel1 > 1e-5 || rel > 1.0 / 512 || !rep_ok || !off_ok) ++FAILS;
+                }
+                HIPCHECK(hipFree(yf));
             }
             HIPCHECK(hipFree(drec)); HIPCHECK(hipFree(suh)); HIPCHECK(hipFree(svh)); if (suh1) HIPCHECK(hipFree(suh1));
             HIPCHECK(hipFree(x)); HIPCHECK(hipFree(y));

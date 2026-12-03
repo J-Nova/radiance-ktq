@@ -32,6 +32,12 @@ typedef struct Exl3iGemm {
     int64_t     xq_ld;
     int32_t     xq_plane;
     int32_t     chain; /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    int32_t     i8;    /* INT8 VERIFY (opt-in, nt.c): nt_pass_i8 on the A8 path's int8 rows (a8g128 mad, EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_KS_MAX_ROWS rows) */
+    /* ... its rows: matrix 0's int8 row t at i8x + t i8_ld, matrix 1's (a stacked weight's second half) i8_mx on, the f32
+     * scales of matrix i at i8_so + i i8_ms from matrix 0's int8 row. A producer's (AQ, the int8 form: nt.c) or, i8x null,
+     * the launch's own (exl3i_nt_prep8_kernel into the region; exl3i_launch_t sets them). */
+    const unsigned char* i8x;
+    int64_t     i8_ld, i8_mx, i8_so, i8_ms;
 } Exl3iGemm;
 
 /* The dense launch (mad, the one codebook; exl3i_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or

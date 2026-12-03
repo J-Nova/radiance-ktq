@@ -54,6 +54,7 @@
 #include "exl3i_encoding.h"
 #include "exl3_act.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -90,6 +91,16 @@ static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_
  * takes the GEMV with the producer's rows at any T <= EXL3I_AQ_XB_MAX_ROWS, but by itself only at 1 (2 below K4) row --
  * past that its nt_pass needs the bf16 rows. */
 #define EXL3I_AQ_XB_ISSUE_ROWS 1
+/* INT8 VERIFY (opt-in, default off; exl3i nt.c): with EXL3I_INT8_VERIFY set in the environment (non-empty, not "0":
+ * exl3i_int8_verify_env) exl3i_dense takes a mad a8g128 launch of EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_AQ_MIN_ROWS - 1 rows (the
+ * speculative verify past 16 rows) on the A8 path's int8 rows (another output than without the variable) and reads aq there
+ * in the int8 form, so a producer may issue AQ from EXL3I_AQ_I8V_MIN_ROWS rows. Both sides read the one variable; without
+ * it nothing here changes. */
+#define EXL3I_AQ_I8V_MIN_ROWS 17
+static inline int exl3i_int8_verify_env(void) {
+    const char* s = getenv("EXL3I_INT8_VERIFY");
+    return s && *s && strcmp(s, "0") != 0;
+}
 enum { EXL3I_AQ_FORM_I8 = 0, EXL3I_AQ_FORM_XB = 1 };
 #define EXL3I_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t exl3i_aq_xb_plane_bytes(int64_t K) { return EXL3I_AQ_XB_PLANE_BYTES(K); }

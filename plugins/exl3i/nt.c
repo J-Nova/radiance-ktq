@@ -262,13 +262,32 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     return rc;
 }
 
+/* The launch's act is a8g128. */
+static int act_a8g128(const RadArgs* a) {
+    const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
+    Exl3Act m;
+    return ac && exl3_act_parse(ac, &m) == 0 && m.kind == EXL3_ACT_A8G && m.group == 128;
+}
 /* The byte-sum GEMV applies: a8g128 (its rows are the A8 path's a8g128 bytes). The test pin EXL3I_PIN_MAD_GEMV_OFF
  * turns it off (nt_pass with DQ on the same weight). */
 static int mad_gemv_on(const RadArgs* a) {
-    const char* ac = rad_param_gets(a->p, a->n_p, "act", 0);
-    Exl3Act m;
-    if (!ac || exl3_act_parse(ac, &m) != 0 || m.kind != EXL3_ACT_A8G || m.group != 128) return 0;
-    return exl3i_pins[EXL3I_PIN_MAD_GEMV_OFF] == 0;
+    return act_a8g128(a) && exl3i_pins[EXL3I_PIN_MAD_GEMV_OFF] == 0;
+}
+/* INT8 VERIFY (opt-in, default off): EXL3I_INT8_VERIFY=1 takes a mad a8g128 launch of EXL3I_AQ_I8V_MIN_ROWS ..
+ * EXL3I_KS_MAX_ROWS rows (the speculative verify past 16 rows: nt_pass's staged-slab form) onto the A8 path's int8 rows
+ * (exl3i_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: the A8 path's numerics, so another output than off. At 2 ..
+ * 16 rows nt_pass's decode form stays (nt_pass_i8 at one tile was no faster there: exl3i_nt.hip.h). Read once; the test
+ * pin EXL3I_PIN_INT8_VERIFY overrides it (1 on, 2 off). */
+_Static_assert(EXL3I_AQ_I8V_MIN_ROWS > EXL3I_AQ_XB_MAX_ROWS, "INT8 VERIFY's rows start past the decode band's (form xb)");
+static int int8_verify_on(void) {
+    static int env = -1;
+    int v = __atomic_load_n(&env, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = exl3i_int8_verify_env();
+        __atomic_store_n(&env, v, __ATOMIC_RELAXED);
+    }
+    const int64_t pin = exl3i_pins[EXL3I_PIN_INT8_VERIFY];
+    return pin == 1 ? 1 : pin == 2 ? 0 : v;
 }
 /* The most rows the GEMV takes by itself (no producer's rows: it quantises them in a pre-pass, a second launch) at rate
  * m / 16 on N output rows; 0: nt_pass. Past K2 a trunk shape's pre-pass costs more than the GEMV saves over nt_pass's DOT
@@ -299,8 +318,29 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
     /* version 4: a mad a8g128 launch of 1 .. EXL3I_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && cb == EXL3I_CB_MAD && kind == EXL3_ACT_A8G && q.g.T <= EXL3I_AQ_XB_MAX_ROWS;
-    if (aq_on && !aq_xb && (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
+    /* INT8 VERIFY: from EXL3I_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
+    const int aq_i8 = aq_on && !aq_xb && int8_verify_on() && cb == EXL3I_CB_MAD && act_a8g128(a) && !q.r16 &&
+                      q.g.T >= EXL3I_AQ_I8V_MIN_ROWS && q.g.T < a8_min_rows() && q.g.T <= EXL3I_KS_MAX_ROWS;
+    if (aq_on && !aq_xb && !aq_i8 && (kind != EXL3_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
         return RAD_E_SHAPE;
+    if (aq_i8) {   /* aq's planes as the A8 path reads them (a8_launch), into nt_pass_i8's row fields (exl3i_dev.h) */
+        const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
+        const int mats = q.g.cls[0].suh1 ? 2 : 1;
+        const int64_t T = q.g.T, K = q.g.cls[0].cols, nkb = K / 128;
+        if (np < 1 || np > EXL3I_AQ_MAX_PLANES || p0 < 0 || p0 + mats > np) return RAD_E_SHAPE;
+        if (aq->rank != 2 || aq->shape[0] < T || aq->stride[0] < exl3i_aq_row_bytes(K, (int)np) || aq->stride[0] % 16 ||
+            rad_dtype_bytes(aq->dtype, 1) != 1)
+            return RAD_E_SHAPE;
+        if (!rad_ptr_aligned(aq->data, 16) || !q.g.xr) return !q.g.xr ? RAD_E_INVAL : RAD_E_ALIGN;
+        q.g.raw = 0;
+        q.i8 = 1;
+        q.i8x = (const unsigned char*)aq->data + p0 * K;
+        q.i8_ld = aq->stride[0];
+        q.i8_mx = K;
+        q.i8_so = np * K - p0 * K + p0 * nkb * 4;
+        q.i8_ms = nkb * 4;
+        return exl3i_launch_nt_mad(&q, EXL3I_NPW, s);
+    }
     if (aq_xb) {
         const int64_t np = rad_param_geti(a->p, a->n_p, "aq_planes", 0), p0 = rad_param_geti(a->p, a->n_p, "aq_plane", -1);
         const int mats = q.g.cls[0].suh1 ? 2 : 1;
@@ -333,6 +373,8 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
         }
     }
     if (!q.g.xr) return RAD_E_INVAL;
+    q.i8 = kind == EXL3_ACT_A8G && act_a8g128(a) && int8_verify_on() && !q.r16 && q.g.T >= EXL3I_AQ_I8V_MIN_ROWS &&
+           q.g.T <= EXL3I_KS_MAX_ROWS;
     if (cb == EXL3I_CB_MAD) return exl3i_launch_nt_mad(&q, EXL3I_NPW, s);
     return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
 }

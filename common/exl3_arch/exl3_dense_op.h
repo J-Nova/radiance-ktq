@@ -378,7 +378,12 @@ inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
 inline bool exl3_aq_enabled() { return !exl3_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool exl3_aq_xb_enabled() { return !exl3_test_pins().aq_xb_off; }
-inline int64_t exl3_aq_min_rows() { return EXL3I_AQ_MIN_ROWS; }   /* exl3i's A8 threshold (exl3i_abi.h) */
+/* exl3i's A8 threshold (exl3i_abi.h); under INT8 VERIFY (EXL3I_INT8_VERIFY, opt-in) exl3i reads the int8 form from
+ * EXL3I_AQ_I8V_MIN_ROWS rows, so the sites issue from there */
+inline int64_t exl3_aq_min_rows() {
+    static const bool i8v = exl3i_int8_verify_env() != 0;
+    return i8v ? EXL3I_AQ_I8V_MIN_ROWS : EXL3I_AQ_MIN_ROWS;
+}
 
 /* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
  * serves nowhere (f16, V2 weights) carries none. The decode band's (exl3i_abi.h version 4, form xb: the mad GEMV's
