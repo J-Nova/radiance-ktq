@@ -21,7 +21,7 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | `embed_exl3i_gather` / `ref_embed_exl3i` | (token table) | the token embedding gathered from an exl3i trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
-INT8 VERIFY (opt-in, default off): with `EXL3I_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
+INT8 VERIFY (opt-in, default off; tuning notes and measurements: `docs/PERFORMANCE.md`): with `EXL3I_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
 (the speculative verify at 3..16 sequences, short prompts) runs on the A8 path's int8 rows (`nt_pass_i8`: iu8 WMMA, the A8
 path's int sums, folded exactly a 128-feature block; the producers' AQ planes from 17 rows) instead of the f16 row -- int8
 activations, so another output. Unset, nothing changes (`test_ks` checks both).
