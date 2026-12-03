@@ -8,7 +8,9 @@
 // Checks: rel <= 2^-7 (a few bf16 ulps at the output's scale: one f32 reorder of a K-long sum), the KS run byte-identical
 // when repeated 20 times back to back (the slice-order reduce; the counters reset by each launch), and the T = 1 row of
 // a T = 4 launch identical to the T = 1 launch's (rows independent; with DOT, T = 1's form, only within the bound). And
-// at T 1 the DOT form (four v_dot2 a tile) against the WMMA form (the DEC_DOT_OFF pin), KS off and on. Last line PASS / FAIL.
+// at T 1 the DOT form (four v_dot2 a tile) against the WMMA form (the DEC_DOT_OFF pin), KS off and on; and at T 1 .. 16 the
+// decode form over the rows rotated once (the DEC_PREP pin 2) byte for byte the in-workgroup rotation's (pin 1). Last line
+// PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
 #include "exl3i_dev.h"   // EXL3I_KS_MAX_ROWS
@@ -110,9 +112,10 @@ int main(int argc, char** argv) {
                 for (auto& v : hx) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
                 HIPCHECK(hipMemcpy(x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
             }
-            auto run = [&](int T, int ksplit, int reps, bool dot = true) {
+            auto run = [&](int T, int ksplit, int reps, bool dot = true, int prep = 0) {
                 PIN(EXL3I_PIN_KSPLIT, ksplit);
                 PIN(EXL3I_PIN_DEC_DOT_OFF, dot ? 0 : 1);
+                PIN(EXL3I_PIN_DEC_PREP, prep);
                 auto p = params(T);
                 RadTensor t[6]{};
                 t[0] = tensor(x, RAD_BF16, T, s.K);
@@ -138,6 +141,7 @@ int main(int argc, char** argv) {
                 if (sc) HIPCHECK(hipFree(sc));
                 PIN(EXL3I_PIN_KSPLIT, 0);
                 PIN(EXL3I_PIN_DEC_DOT_OFF, 0);
+                PIN(EXL3I_PIN_DEC_PREP, 0);
                 return outs;
             };
             // the slices the shipped rule picks (nt.c ks_slices, repeated here for the report)
@@ -172,6 +176,15 @@ int main(int argc, char** argv) {
                 std::printf("%-8s %5s %-7s %3d %4d %12.4g %10.3g %8ld%s%s\n", s.name, rs.c_str(), cbn.c_str(), T, ksn, mx, rel, nd,
                             rep_ok ? "" : "  NOT REPEATABLE", row_ok ? "" : "  ROW 0 DIFFERS FROM T=1");
                 if (rel > 1.0 / 128 || !rep_ok || !row_ok) ++FAILS;
+            }
+            {   // the decode form over the rows rotated once (PREP at MT 1) vs GSCR's in-workgroup rotation: byte for byte
+                for (int T : { 1, 2, 4, 8, 16 }) {
+                    const auto g = run(T, 0, 1, true, 1)[0], r = run(T, 0, 1, true, 2)[0];
+                    if (g != r) {
+                        ++FAILS;
+                        std::printf("%-8s %5s %-7s %3d  PREP != GSCR\n", s.name, rs.c_str(), cbn.c_str(), T);
+                    }
+                }
             }
             {   // DOT (T 1): the dot form vs the WMMA form, split and unsplit
                 for (int ksp : { 1, 0 }) {

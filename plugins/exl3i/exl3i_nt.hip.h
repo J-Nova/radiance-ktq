@@ -54,12 +54,12 @@ static_assert(sizeof(Exl3r4dGemm) <= RAD_CHAIN_KARG_OFF, "Exl3r4dGemm must fit b
 #ifndef EXL3R4D_NT_PF
 #define EXL3R4D_NT_PF 2
 #endif
-// The decode form's (MT 1, no PREP) mad decode: 1 the grid indices into the WMMAs and the step after the sums (DQ in
-// nt_pass), 0 the codebook's fp16 values (the prefill forms' decode).
+// The decode form's (MT 1) mad decode: 1 the grid indices into the WMMAs and the step after the sums (DQ in nt_pass), 0
+// the codebook's fp16 values (the prefill forms' decode).
 #ifndef EXL3I_DEC_Q
 #define EXL3I_DEC_Q 1
 #endif
-// The decode form's (MT 1, no PREP) load stages: k steps of weight words and activation fragments in flight a wave.
+// The decode form's (MT 1) load stages: k steps of weight words and activation fragments in flight a wave.
 // 3 (the prefill forms use 2): at T 1 on the R9700 the 48 : 16 layer x0.94-0.996 at every K from 2 to 7 and
 // the LM head x0.92-0.96 at fractional K from 4.125 (K4.125 531 -> 577 GB/s), x1.05 at K2,
 // +-1.5% at K2.5 / K4 / K6: a fractional tile's decode (more VALU, a fourth word) no longer hides behind two stages of
@@ -125,7 +125,11 @@ static __host__ __device__ constexpr int exl3i_nt_lds_bytes(int mt, int rg) {
   return slab > tiles ? slab : tiles;
 }
 
-// KS (decode, MT 1, no PREP): this workgroup is K slice blockIdx.z of ksn -- it rotates and multiplies only its slice's
+// PREP at MT 1: the decode form over rows exl3i_nt_prep_kernel rotated once before the dispatch (the region GSCR would
+// write, the same function and bits), so the workgroups skip GSCR's rotation -- every column block repeats it for every
+// row of its K slice: 12 / 20 / 30 % of the 48 : 16 layer at T 4 / 8 / 16 (gfx1201, K2). Otherwise the decode form, the
+// same K loop (DQ, KS, DOT) and bits.
+// KS (decode, MT 1): this workgroup is K slice blockIdx.z of ksn -- it rotates and multiplies only its slice's
 // 128-feature blocks [nkb z / ksn, nkb (z + 1) / ksn), writes its raw sums to kpart, and the last of the column
 // block's ksn workgroups to arrive (kctr[blockIdx.x]) sums every slice's in slice order (so the bits do not depend on
 // who arrives last) into the epilogue. The sums differ from KS off's (one f32 order a slice, then across slices).
@@ -138,14 +142,14 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
                                                unsigned* kctr = nullptr, int r16 = 0) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
-  constexpr int PF = MT == 1 && !PREP ? EXL3I_DEC_PF : EXL3R4D_NT_PF;
+  constexpr int PF = MT == 1 ? EXL3I_DEC_PF : EXL3R4D_NT_PF;
   const int SK = p.sk;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
-  static_assert(RG == 1 || (PREP && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
-  static_assert(!KS || (RG == 1 && (MT == 1 ? !PREP : (PREP && EXL3R4D_NT_ALDS))),
+  static_assert(RG == 1 || (PREP && MT > 1 && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
+  static_assert(!KS || (RG == 1 && (MT == 1 || (PREP && EXL3R4D_NT_ALDS))),
                 "the K split across workgroups: the decode form, or the staged-slab form at one row group");
-  static_assert(!DOT || (MT == 1 && !PREP && RG == 1), "DOT is the decode form's");
+  static_assert(!DOT || (MT == 1 && RG == 1), "DOT is the decode form's");
   constexpr int WVC = 8 / NPW;           // waves a row group (the 128 columns)
   const int rg = RG > 1 ? wave / WVC : 0, wc = RG > 1 ? wave % WVC : wave;
   const int col_local = wc / SK, ksplit = wc % SK;
@@ -235,7 +239,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   for (int j = 0; j < NPW; j++) dacc[j] = 0.f;
   // DQ (the decode form, mad, EXL3I_DEC_Q): the WMMAs take the grid indices q, the sums are scaled by the step once
   // after the K loop (exl3i_fin16q).
-  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && !PREP && R::CBV == EXL3I_DEV_CB_MAD;
+  constexpr bool DQ = EXL3I_DEC_Q && MT == 1 && R::CBV == EXL3I_DEV_CB_MAD;
 
   // The K loop: the buffer form with EXL3R4D_NT_PF stages; K = 4 takes three words a run, every other K four.
   [[maybe_unused]] const __amdgpu_buffer_rsrc_t wrs =
@@ -306,7 +310,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     }                                                                                \
   } while (0)
 
-  if constexpr (PREP && EXL3R4D_NT_ALDS) {
+  if constexpr (PREP && MT > 1 && EXL3R4D_NT_ALDS) {
     constexpr int KC = EXL3R4D_NT_KC, AP = EXL3R4D_NT_AP, ROWS = 16 * MT * RG, SLAB = ROWS * AP;
     static_assert(KC % PF == 0, "the weight stages index by the slab's step");
     _Float16* const abuf = (_Float16*)lds;          // [2][16 MT][AP] (the epilogue reuses it after the loop)
@@ -702,7 +706,7 @@ static inline unsigned* exl3i_kctr_for(void* stream, const void* key) {
 #endif
 
 template <class R, class CH>
-static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot) {
+static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1) {
     if (npw != 2 || dot) return nullptr;
     if (ks)   // the staged-slab form split across workgroups (EXL3I_KS_MAX_ROWS rows, one row group)
@@ -710,6 +714,14 @@ static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot) {
     return (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>;
   }
   if (mt != 1) return nullptr;
+  if (pre) {   // the decode form over the rows rotated once (the shipped arm's NPW only)
+    if (npw != 2) return nullptr;
+    if (dot)
+      return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, true, 1, true, true, CH>
+                : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, true, 1, false, true, CH>;
+    return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, true, 1, true, false, CH>
+              : (const void*)exl3i_gemm_nt_kernel<R, 2, 1, true, 1, false, false, CH>;
+  }
   if (dot) {   // the shipped arm's NPW only
     if (npw != 2) return nullptr;
     return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 1, false, 1, true, true, CH>
@@ -732,9 +744,18 @@ static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot) {
 }
 
 template <class R>
-static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, bool chain = false) {
-  return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot) : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot);
+static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, bool chain = false, bool pre = false) {
+  return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot, pre) : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre);
 }
+
+// The decode form rotates its rows once, by their own dispatch (PREP at MT 1), when GSCR's in-workgroup rotation -- every
+// column block's again, N / 128 x T x K rotated values -- reaches this many values; below it the extra launch costs more
+// (gfx1201 bench_twopass, K2: attn_k / v (8 blocks) x1.08-1.20 at every T, attn_o / gdn_z (40 / 48 blocks, 0.98M values at
+// T 4) x1.03-1.04, attn_qg at T 3 (1.47M) x0.98, down at T 3 (2.09M) x0.96, gate_up x0.92 / 0.84 / 0.72 at T 4 / 8 / 16,
+// the head x0.98 at T 1). The test pin EXL3I_PIN_DEC_PREP forces either form.
+#ifndef EXL3I_DEC_PREP_MIN_WORK
+#define EXL3I_DEC_PREP_MIN_WORK (1536LL * 1024)
+#endif
 
 // The dense linear over one weight at rate policy R (any M, MT tiles past 16 rows, T2 from
 // EXL3R4D_T2_MIN rows when the scratch holds the decoded chunk). The nt / wdec kernels take the Exl3iGemm (the rate),
@@ -769,7 +790,10 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   // DOT: one row (the test pin EXL3I_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !exl3i_pins[EXL3I_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
   const bool use_chain = qa->chain != 0 && a->T <= EXL3I_CHAIN_MAX_M;
-  const void* fn = nt_fn<R>(npw, mt, ks, dot, use_chain);
+  const int64_t pp = exl3i_pins[EXL3I_PIN_DEC_PREP];
+  const bool pre1 = mt == 1 && npw == 2 &&
+                    (pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= EXL3I_DEC_PREP_MIN_WORK));
+  const void* fn = nt_fn<R>(npw, mt, ks, dot, use_chain, pre1);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3i_nt_scratch sizes both).
@@ -803,7 +827,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   }
 #endif
   smem = exl3i_nt_lds_bytes(mt, rg) + 16;
-  if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
+  if (mt > 1 || pre1) {   // the prefill form / pre1: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
     unsigned nb = (unsigned)((tasks + 7) / 8);
