@@ -510,23 +510,23 @@ exl3i_gemm_nt_kernel(Exl3iGemm q) {
 // its int8 grid indices in registers (decode8: the iu8 WMMA's A operand in the decode's own lane order, no exchange), one
 // iu8 WMMA a (k step, tile); per 128-feature block the exact int sums (biased by 1.5 2^23, so the f32 view is exact) folded
 // with the row's scale, the bias taken out every 8 blocks, x EXL3I_A8_WS; then nt_pass's KS / epilogue. The loads run ahead:
-// EXL3I_I8V_PF stages of weight words; the rows' int8 fragments EXL3I_I8V_PFX stages ahead from L2 below EXL3I_I8V_XL_MT
-// tiles, from an LDS slab (a block staged a block ahead) from it; the next block's scales one block ahead. A tile's sums do
-// not depend on MT or the load schedule (the int sums are exact; the fold runs block by block in k order). The A8 path's
-// numerics (int8 activations), not nt_pass's. At one tile (2 .. 16 rows) nt_pass's decode form stays: this loop ran the
-// 48 : 16 layer x1.14-1.36 slower there (gfx1201 K2; x1.03-1.10 with four accumulator chains a tile, and e2e no faster with
-// a producer's rows: w256).
+// EXL3I_I8V_PF stages of weight words; the rows' int8 fragments EXL3I_I8V_PFX stages ahead from L2 at 2 tiles up to
+// EXL3I_I8V_XL_ROWS rows, else from an LDS slab (XL: a block staged a block ahead); the next block's scales one block
+// ahead. A tile's sums do not depend on MT or the load schedule (the int sums are exact; the fold runs block by block in k
+// order). The A8 path's numerics (int8 activations), not nt_pass's. At one tile (2 .. 16 rows) nt_pass's decode form
+// stays: this loop ran the 48 : 16 layer x1.14-1.36 slower there (gfx1201 K2; x1.03-1.10 with four accumulator chains a
+// tile, and e2e no faster with a producer's rows: w256).
 #ifndef EXL3I_I8V_PF
 #define EXL3I_I8V_PF 4   // weight load stages (a divisor of 8: a block's k steps)
 #endif
 #ifndef EXL3I_I8V_PFX
 #define EXL3I_I8V_PFX 4  // row fragment stages (a divisor of 8)
 #endif
-#ifndef EXL3I_I8V_XL_MT
-#define EXL3I_I8V_XL_MT 3   // from this many tiles the rows go through LDS (a block staged a block ahead, double-buffered)
+#ifndef EXL3I_I8V_XL_ROWS
+#define EXL3I_I8V_XL_ROWS 28   // past this many rows the rows go through LDS (XL: a block staged a block ahead, double-buffered)
 #endif
 static_assert(8 % EXL3I_I8V_PF == 0 && 8 % EXL3I_I8V_PFX == 0, "the stages index by a block's k step");
-template <class R, int NPW, int MT, bool KS>
+template <class R, int NPW, int MT, bool KS, bool XL>
 static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Planes& w, int cb, int rc, int r1, float* lds) {
   static_assert(NPW == 2, "the shipped arm");
   const Exl3r4dGemm& p = q.g;
@@ -595,7 +595,6 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
     so[t] = r * xstride + soff + 4u * (unsigned)kb0;
   }
   // XL: the rows of a block staged in LDS ([2][16 MT][XP] bytes), the next block's loaded into registers a block ahead
-  constexpr bool XL = MT >= EXL3I_I8V_XL_MT;
   constexpr int XP = 136, XSLAB = 16 * MT * XP, NXL = XL ? MT : 1;   // 16-B chunks a thread: 16 MT rows x 8 / 128 threads
   uint8_t* const s_x = (uint8_t*)lds;
   [[maybe_unused]] v4u xstg[NXL];
@@ -776,7 +775,7 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
   }
 }
 
-template <class R, int NPW, int MT, bool KS, class CH = R4dUnchained>
+template <class R, int NPW, int MT, bool KS, bool XL, class CH = R4dUnchained>
 __global__ void __launch_bounds__(EXL3R4D_NT_LB) __attribute__((amdgpu_waves_per_eu(6, 6)))
 exl3i_gemm_nt_i8_kernel(Exl3iGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
@@ -785,7 +784,7 @@ exl3i_gemm_nt_i8_kernel(Exl3iGemm q) {
   const Planes w = planes_of(p, 0);
   const int rc = (int)blockIdx.y * EXL3_BLOCK * MT;
   if (rc < p.T)
-    nt_pass_i8<R, NPW, MT, KS>(q, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT, (int)p.T), lds);
+    nt_pass_i8<R, NPW, MT, KS, XL>(q, w, (int)blockIdx.x, rc, min(rc + EXL3_BLOCK * MT, (int)p.T), lds);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1089,15 +1088,16 @@ static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre) {
 }
 
 template <class R, class CH>
-static const void* nt_i8_fn_ch(int mt, bool ks) {
-  if (mt == 2) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, false, CH>;
-  if (mt == 3) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 3, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 3, false, CH>;
-  if (mt == 4) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 4, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 4, false, CH>;
+static const void* nt_i8_fn_ch(int mt, bool ks, bool xl) {
+  if (mt == 2 && xl) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, true, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, false, true, CH>;
+  if (mt == 2) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, true, false, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 2, false, false, CH>;
+  if (mt == 3) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 3, true, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 3, false, true, CH>;
+  if (mt == 4) return ks ? (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 4, true, true, CH> : (const void*)exl3i_gemm_nt_i8_kernel<R, 2, 4, false, true, CH>;
   return nullptr;
 }
 template <class R>
-static const void* nt_i8_fn(int mt, bool ks, bool chain) {
-  return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks);
+static const void* nt_i8_fn(int mt, bool ks, bool xl, bool chain) {
+  return chain ? nt_i8_fn_ch<R, r4dchain>(mt, ks, xl) : nt_i8_fn_ch<R, R4dUnchained>(mt, ks, xl);
 }
 
 template <class R>
@@ -1163,7 +1163,10 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (exl3i_nt_prep8_kernel), the grid as nt_pass's
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
-  const void* fn = i8 ? nt_i8_fn<R>(mt, ks, use_chain) : nt_fn<R>(npw, mt, ks, dot, use_chain, pre1);
+  // ... its rows through an LDS slab from 3 tiles, and at 2 tiles past EXL3I_I8V_XL_ROWS rows (direct loads cost ~7.5 us a
+  // valid row of the second tile there: K2.75 gate_up 186 -> 216 us from 28 to 32 rows); the same bits either way
+  const bool xl = mt >= 3 || a->T > EXL3I_I8V_XL_ROWS;
+  const void* fn = i8 ? nt_i8_fn<R>(mt, ks, xl, use_chain) : nt_fn<R>(npw, mt, ks, dot, use_chain, pre1);
   if (!fn) return RAD_E_SHAPE;
 #if EXL3R4D_T2
   // The two-pass form: needs the decoded chunk's scratch past the GSCR region (exl3i_nt_scratch sizes both).
