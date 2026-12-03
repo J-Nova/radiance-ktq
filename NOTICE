@@ -35,8 +35,7 @@ radiance-exl3
 -------------
 
 Copyright 2026 Dylan Johnston
-Licensed under the Apache License, Version 2.0 (imported via
-mikoskinen/r9700-exact-serving).
+Licensed under the Apache License, Version 2.0.
 
 The routed-expert EXL3 rows (moe_exl3_gate_up / moe_exl3_down) derive from
 radiance-exl3:
