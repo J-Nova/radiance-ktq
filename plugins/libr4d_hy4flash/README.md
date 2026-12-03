@@ -9,11 +9,11 @@ Stock Radiance `v2.4.1` does not ship the Hy4-flash MLA sink, sparse QSA/DSA ind
 
 ## Usage
 
-Load `libr4d_hy4flash` ahead of `libr4d`, `libavx`, and `exl3i` when serving Hy4-flash EXL3 models:
+`libr4d_hy4flash` is a delta kernel plugin that relies on stock `libr4d` for standard GEMM, IQR, sampler, and routing ops. Load `libr4d_hy4flash` ahead of `libr4d`, `libavx`, `exl3i`, and `spechub` when serving Hy4-flash EXL3 models:
 
 ```yaml
 server:
-  kernels: "libr4d_hy4flash,libr4d,libavx,exl3i"
+  kernels: "libr4d_hy4flash,libr4d,libavx,exl3i,spechub"
 ```
 
 ## Provenance

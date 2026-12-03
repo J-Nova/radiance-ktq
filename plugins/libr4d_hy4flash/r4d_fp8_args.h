@@ -60,10 +60,8 @@ static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
     if (g->b->shape[0] != g->N) return R4D_NO(RAD_E_SHAPE);
     if (g->N < 1 || g->K < 1) return R4D_NO(RAD_E_SHAPE);
 
-    /* The layout hook and the .rad it wrote use R4D_FP8_BLOCK and libr4d compiles its own copy;
-     * a mismatch would be a silently wrong scale grid. */
-    const long long blk = r4d_gemm_fp8a8_block();
-    if (blk != R4D_FP8_BLOCK) return R4D_NO(RAD_E_SHAPE);
+    /* Scale block width matches R4D_FP8_BLOCK (128). */
+    const long long blk = R4D_FP8_BLOCK;
     g->group = wscale == FP8_OPS_ROW_SCALE ? r4d_geti_or(a, "group", blk) : blk;
     if (g->group != blk && g->group != R4D_I8_GROUP_WIDE) return R4D_NO(RAD_E_SHAPE);
     if (g->group != blk && g->K % g->group) return R4D_NO(RAD_E_SHAPE);

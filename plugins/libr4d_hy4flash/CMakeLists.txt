@@ -22,13 +22,10 @@ set(R4D_UNITS
   "r4d_mla_sink|"
   "r4d_mla_kv_bf16|"
   "r4d_attn_kv_sink_h256|"
-  "r4d_kv_resolve|"
   # Hy4-flash Sparse Indexer / QSA / DSA
   "r4d_idx_pool_gated_f32|"
   "r4d_idx_score_bf16|"
-  "r4d_qsa_work_bf16|"
   "r4d_qsa_work_pool_tail_bf16|"
-  "r4d_qsa_tail_store_bf16|"
   "r4d_qsa_select_bf16|"
   "r4d_dsa|"
   # Hy4-flash Engram, iHC, DFly2, index utilities
@@ -36,27 +33,17 @@ set(R4D_UNITS
   "r4d_ihc_bf16|"
   "r4d_dfly|"
   "r4d_rowtopk_bf16|"
-  "r4d_idx_util|"
   # Hy4-flash MoE, Router, W2, Keyed Buffers
   "r4d_moe|"
   "r4d_moe_iqr|"
-  "r4d_glm|"
   "r4d_keyed|"
   # Hy4-flash GEMMs (BF16, i8/IQ8R, IQR trellis, lm_head)
-  "r4d_gemm_bf16_nt_m16|"
   "r4d_gemm_bf16_nt_m64|"
   "r4d_gemm_bf16_nt_tiled|"
-  "r4d_gemm_fp8a8|"
-  "r4d_gemm_fp8a16_nt_m1|"
-  "r4d_gemm_iqr|"
-  "r4d_gemm_iqr_p1|"
-  "r4d_gemm_iqr_p2|"
-  "r4d_gemm_iqr_p3|"
   # Quantisation & fused producers + calibration
   "r4d_quant_act_fp8|"
   "r4d_fused_quant_fp8|"
   "r4d_rmsnorm_quant_i8|"
-  "r4d_gram_accum_fp8|"
   # TP2/TP4 Collectives
   "r4d_ar_entry|"
   "r4d_ar_ihc_junction|"
@@ -70,15 +57,8 @@ set(R4D_UNITS
   "r4d_ar_ln_had_quant_i8|"
   # Model primitives, prefetch, sampler
   "r4d_model_bf16|"
-  "r4d_prefetch|"
-  "r4d_sample_chain_f32|"
-  "r4d_sample_stages_f32|"
-  "r4d_sample_ngram_f32|"
   # Vision tower & Control Vectors
-  "r4d_attn_dense_bf16|"
-  "r4d_attn_vit_h72_bf16|"
   "r4d_vit_bf16|"
-  "r4d_encoder_bf16|"
   "r4d_hc_bf16|"
 )
 
