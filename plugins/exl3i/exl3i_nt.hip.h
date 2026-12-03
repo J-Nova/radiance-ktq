@@ -716,6 +716,14 @@ static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre) {
       return EXL3R4D_NT_RG == 1 ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, 1, true, false, CH> : nullptr;
     return (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>;
   }
+  if ((mt == 2 || mt == 3) && EXL3R4D_NT_MT == 4) {   // the slab form's fewer tiles at <= 48 rows (nt_slab_mt)
+    if (npw != 2 || dot) return nullptr;
+    if (mt == 2)
+      return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 2, true, 1, true, false, CH>
+                : (const void*)exl3i_gemm_nt_kernel<R, 2, 2, true, 1, false, false, CH>;
+    return ks ? (const void*)exl3i_gemm_nt_kernel<R, 2, 3, true, 1, true, false, CH>
+              : (const void*)exl3i_gemm_nt_kernel<R, 2, 3, true, 1, false, false, CH>;
+  }
   if (mt != 1) return nullptr;
   if (pre) {   // the decode form over the rows rotated once (the shipped arm's NPW only)
     if (npw != 2) return nullptr;
@@ -751,6 +759,16 @@ static const void* nt_fn(int npw, int mt, bool ks = false, bool dot = false, boo
   return chain ? nt_fn_ch<R, r4dchain>(npw, mt, ks, dot, pre) : nt_fn_ch<R, R4dUnchained>(npw, mt, ks, dot, pre);
 }
 
+// The slab form's tiles a workgroup row at T > 16 rows: as few padded 16-row tiles as the rows allow (a tile's sums run in
+// the same order whatever MT is: the same bits). MT 4 at 17..32 rows left tiles 2 and 3 padding, half its WMMAs (gfx1201,
+// K2, the 48 : 16 layer at T 17 / 24 / 32 on two tiles x0.736 / 0.745 / 0.764). Past EXL3R4D_NT_MT tiles two workgroup
+// rows up to EXL3I_KS_MAX_ROWS (KS counts EXL3I_KS_SLAB_ROWS-row rows), then EXL3R4D_NT_MT.
+static inline int nt_slab_mt(int64_t T) {
+  const int tiles = (int)((T + 15) / 16);
+  if (EXL3R4D_NT_MT != 4 || T > EXL3I_KS_MAX_ROWS) return EXL3R4D_NT_MT;
+  return tiles <= 4 ? tiles : (tiles + 1) / 2;
+}
+
 // The decode form rotates its rows once, by their own dispatch (PREP at MT 1), when GSCR's in-workgroup rotation -- every
 // column block's again, N / 128 x T x K rotated values -- reaches this many values; below it the extra launch costs more
 // (gfx1201 bench_twopass, K2: attn_k / v (8 blocks) x1.08-1.20 at every T, attn_o / gdn_z (40 / 48 blocks, 0.98M values at
@@ -773,7 +791,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   const int K = a->cls[0].cols;
   int64_t smem = 0;   // exl3i_nt_lds_bytes (below, once mt and rg are known) and KS's arrival word
   // MT: one 16-row tile a workgroup at decode, EXL3R4D_NT_MT of them past 16 rows (NPW 2, the shipped arm)
-  const int mt = a->T > 16 && npw == 2 ? EXL3R4D_NT_MT : 1;
+  const int mt = a->T > 16 && npw == 2 ? nt_slab_mt(a->T) : 1;   // the slab form past 16 rows
   const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;   // EXL3R4D_NT_RG builds 1: both arms agree today; a shape that regroups sets it, and mt > 1 selects it then
   const int rows_wg = 16 * mt * rg;
   if (a->T < 1 || (a->T + rows_wg - 1) / rows_wg > 65535) return RAD_E_UNSUPPORTED;
