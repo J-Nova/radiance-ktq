@@ -19,7 +19,7 @@ Starting from `exl3-2.4.1-r4`, all plugin development happens publicly on Codebe
 
 - Track planned release work under milestones (`exl3-2.4.1-r4`, `backlog`).
 - Open a Draft PR early for larger changes so contributors can see active work and avoid duplicate effort.
-- Use the issue templates in `.gitea/ISSUE_TEMPLATE/` for bug reports and feature requests.
+- Use the Markdown issue templates in `.gitea/ISSUE_TEMPLATE/` for bug reports and feature requests.
 
 ### Pull Requests and Merge Policy
 
@@ -68,4 +68,4 @@ Use the plugin or top-level area name:
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.4.1` when changing packaging, Dockerfiles, or schemas.
 5. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
-6. Keep all docs, comments, and commit messages in plain ASCII and clear technical English.
+6. Write all docs, PR texts, comments, and commit messages in STE01 (Simplified Technical English: short sentences, active voice, consistent terms, no filler) and clean Markdown only (plain ASCII punctuation, no raw HTML tags, no em dashes, en dashes, middle dots, or Unicode bullets).
