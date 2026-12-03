@@ -511,7 +511,7 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
 // while the block's other threads looped through the barriers on the same stale s_v, and the launch hung; uniform
 // branches leave the compiler no thread-0 path to split off.
 template <class R>
-__global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(5, 5)))
+__global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
   uint32_t bm, bn;
   exl3i_8a8::raster(bm, bn);
