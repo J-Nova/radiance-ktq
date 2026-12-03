@@ -162,7 +162,7 @@ static int test_pre(const char* r4d) {
                            { "silu_mul", 17408, 1, false }, { "mul", 6144, 1, false }, { "mul", 6144, 1, true } };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 1, 3, 8, 512, 600, 2048 }) {   // 1..8: the decode band's grid (rmsnorm: a row over several workgroups)
+        for (int T : { 1, 3, 8, 17, 128, 512, 600, 2048 }) {   // 1..128: rmsnorm's row over several workgroups
             const int K = c.K, np = c.planes, xw = !std::strcmp(c.pre, "silu_mul") ? 2 * K : K;
             const int64_t rb = exl3i_aq_row_bytes(K, np);
             // x: N(0, 1)-ish bf16 with a few large features (the residual stream's), x2 a gate in (0, 1)
@@ -250,8 +250,8 @@ static int test_pre(const char* r4d) {
 
 // ---- the residual add (version 5): libr4d's add_rmsnorm row then the plain actq, against actq pre rmsnorm with res
 // (xo = x in place, h separate or over res itself), byte for byte: the planes, the residual stream and h. Every row count
-// of test_pre; at 1..8 rows the decode band's split form (the row's last workgroup writes xo / h) and, with
-// the AQ_RES_SPLIT_OFF pin, one workgroup a row; there also form xb.
+// of test_pre; at 1..128 rows the split form (the row's last workgroup writes xo / h) and, with the AQ_RES_SPLIT_OFF
+// pin, one workgroup a row; at 1..8 also form xb.
 static int test_res(const char* r4d) {
     if (!r4d) { std::printf("residual: SKIP (no libr4d.so given)\n"); return 0; }
     void* hl = dlopen(r4d, RTLD_NOW | RTLD_LOCAL);
@@ -267,10 +267,10 @@ static int test_res(const char* r4d) {
     const Case cases[] = { { 3, 0 }, { 2, 1 }, { 2, 2 } };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 1, 3, 8, 512, 600, 2048 })
+        for (int T : { 1, 3, 8, 17, 128, 512, 600, 2048 })
             for (int form : { EXL3I_AQ_FORM_I8, EXL3I_AQ_FORM_XB })
                 for (int split : { 1, 0 }) {
-                    if (T > 8 && (form == EXL3I_AQ_FORM_XB || !split)) continue;
+                    if ((T > 8 && form == EXL3I_AQ_FORM_XB) || (T > 128 && !split)) continue;
                     const int np = c.planes;
                     const int64_t rb = form == EXL3I_AQ_FORM_XB ? exl3i_aq_xb_row_bytes(K, np) : exl3i_aq_row_bytes(K, np);
                     std::vector<uint16_t> xh((size_t)T * K), rh((size_t)T * K);

@@ -205,9 +205,9 @@ static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsign
 // rmsnorm: a workgroup of 256 a row. rmsnorm_body's sum of squares (r4d_lanes_sumsq: lane v adds columns v, v + 256, ...
 // in order; the wave's butterfly xor 16, 8, 4, 2, 1 -- r4d_wave_sum's exchanges and order, lane 0's sum kept; the wave
 // sums added from the first), its scale rsqrtf(ss / n + eps), its store bf16(x s (g + wadd)); then each wave its blocks.
-// A few rows (the decode band: gridDim.y > 1) spread each row over gridDim.y workgroups, each summing the row's squares
-// itself (the same order, so the same scale) and taking blocks blockIdx.y 8 + wave, + 8 gridDim.y, ...: one workgroup
-// a row left the decode step's norm one workgroup long (14 us a site against rmsnorm's 9).
+// Up to EXL3I_AQ_SPLIT_MAX_ROWS rows (gridDim.y > 1) each row spreads over gridDim.y workgroups, each summing the row's
+// squares itself (the same order, so the same scale) and taking blocks blockIdx.y 8 + wave, + 8 gridDim.y, ...: one
+// workgroup a row left the decode step's norm one workgroup long (14 us a site against rmsnorm's 9).
 // With res (version 5) the row is x + res (aq_add) throughout, written to xo; xo may be x and h may be res (in place:
 // exl3i_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
 // over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
@@ -338,16 +338,20 @@ __global__ void __launch_bounds__(256) exl3i_aq_rmsnorm_kernel(Exl3iAqArgs a) {
 
 #include "exl3i_slot_table.h"
 
-// The decode band's residual arrival counters (version 5): EXL3I_AQ_XB_MAX_ROWS a (device, stream, xo), zero from module
-// load, reset by each row's last workgroup. Keyed by xo too: the engine may run two launches at once only where their
-// operands do not overlap (rad_kernel_concurrent), so two such launches write two xo.
+// The rmsnorm producer spreads a row over several workgroups up to EXL3I_AQ_SPLIT_MAX_ROWS rows: the decode band and the
+// speculative verify's 17..128 rows under INT8 VERIFY (one workgroup a row there ran a 3-plane site at ~17 us against the
+// split's ~6; the same sums and order, so the same bytes). From 129 rows (prefill) one workgroup a row fills the card.
+#define EXL3I_AQ_SPLIT_MAX_ROWS 128
+// The residual arrival counters (version 5): EXL3I_AQ_SPLIT_MAX_ROWS a (device, stream, xo), zero from module load, reset
+// by each row's last workgroup. Keyed by xo too: the engine may run two launches at once only where their operands do not
+// overlap (rad_kernel_concurrent), so two such launches write two xo.
 #define EXL3I_AQ_RCTR_SLOTS 64
-static __device__ unsigned exl3i_aq_rctr[EXL3I_AQ_RCTR_SLOTS * EXL3I_AQ_XB_MAX_ROWS];
+static __device__ unsigned exl3i_aq_rctr[EXL3I_AQ_RCTR_SLOTS * EXL3I_AQ_SPLIT_MAX_ROWS];
 static Exl3iSlotTable<EXL3I_AQ_RCTR_SLOTS, 2048, 1024> g_aq_rctr_tab;
 static unsigned* exl3i_aq_rctr_for(void* stream, const void* key) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
-  return g_aq_rctr_tab.lookup_or_alloc(dev, stream, key, EXL3I_AQ_XB_MAX_ROWS, []() -> unsigned* {
+  return g_aq_rctr_tab.lookup_or_alloc(dev, stream, key, EXL3I_AQ_SPLIT_MAX_ROWS, []() -> unsigned* {
     void* base = nullptr;
     if (hipGetSymbolAddress(&base, HIP_SYMBOL(exl3i_aq_rctr)) != hipSuccess || !base) return nullptr;
     return (unsigned*)base;
@@ -395,12 +399,12 @@ extern "C" int exl3i_aq_actq(const Exl3iAqArgs* a, void* stream) {
       fn = use_chain ? (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, r4dchain>
                      : (const void*)exl3i_aq_actq_kernel<EXL3I_AQ_PRE_SIGMOID_MUL, R4dUnchained>;
       break;
-    case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups in the decode band (few rows)
+    case EXL3I_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups up to EXL3I_AQ_SPLIT_MAX_ROWS rows
       fn = use_chain ? (const void*)exl3i_aq_rmsnorm_kernel<r4dchain>
                      : (const void*)exl3i_aq_rmsnorm_kernel<R4dUnchained>;
       {
         const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
-        grid = dim3(gx, a->M <= EXL3I_AQ_XB_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
+        grid = dim3(gx, a->M <= EXL3I_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
       }
       if (a->res && grid.y > 1) {   // no counters (or the test pin EXL3I_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (exl3i_pins[EXL3I_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = exl3i_aq_rctr_for(stream, a->xo))) grid.y = 1;
