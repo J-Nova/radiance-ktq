@@ -586,7 +586,7 @@ static __device__ __forceinline__ void nt_pass_i8(const Exl3iGemm& q, const Plan
     }
   };
   // tile t's rows: rc + 16 t + nl (a row past the run reads the run's first: valid memory, never stored); the lane's eight
-  // bytes of a k step are features 8 h .. 8 h + 7 of its 16 (the iu8 WMMA's B layout)
+  // bytes of a k step are the dwords at 4 h and 8 + 4 h of its 16 (the decode's element order: loadx below)
   unsigned xo[MT], so[MT];
 #pragma unroll
   for (int t = 0; t < MT; t++) {
