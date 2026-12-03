@@ -68,4 +68,4 @@ Use the plugin or top-level area name:
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.4.1` when changing packaging, Dockerfiles, or schemas.
 5. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
-6. Write all docs, PR texts, comments, and commit messages in STE01 (Simplified Technical English: short sentences, active voice, consistent terms, no filler) and clean Markdown only (plain ASCII punctuation, no raw HTML tags, no em dashes, en dashes, middle dots, or Unicode bullets).
+6. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
