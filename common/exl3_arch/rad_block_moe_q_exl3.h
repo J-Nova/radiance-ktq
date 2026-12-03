@@ -62,6 +62,7 @@
 /* EXL3-V3 experts (exl3i records; plugin/exl3i's moe_exl3_gate_up / moe_exl3_down): the encoding, the op schemas and
  * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
 #include "exl3i_moe_abi.h"
+#include "exl3i_moe_bank.h"
 #include "exl3_dense_op.h"
 
 #include <cstdio>
@@ -301,6 +302,8 @@ struct MoeQEXL3 {
          * activation and do the rotations and silu(gate) * up (with swiglu_limit) themselves. The rate and the
          * codebook are each layer's and projection's own. Format 15. */
         int     expert_exl3i = 0;
+        /* Optional gated activation for EXL3-V3 gate_up (null keeps default silu; e.g. "gelu_tanh"). */
+        const char* glu = nullptr;
         /* Plain bf16 experts (no quantising recipe). Both GEMMs are `moe_gemm` over one table of
          * whole experts with `silu_mul` between, and the shared arm follows the trunk
          * (Geom::w_bf16). Not sliced by parity: each expert is served whole on its rank, which
@@ -598,13 +601,8 @@ struct MoeQEXL3 {
      * under expert_ggml. */
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
-    /* Per projection (gate_up, down) under expert_exl3i: the rate (m / 16, and its canonical text for the op) and
-     * the codebook's name, and the runs: one run a plane, each the even experts then the odd ones, declared in
-     * that order so a (plane, parity) table is RAD_WTAB(first, ne / 2). */
-    int         xi_m[2]  = { 0, 0 };
-    char        xi_rate[2][16] = { "", "" };
-    const char* xi_cb[2] = { nullptr, nullptr };
-    std::vector<rad_weight> xi_gu[4], xi_dn[3];
+    /* Shared EXL3-V3 expert bank (exl3i_moe_bank.h): rates, codebooks, parity weight tables, ops. */
+    Exl3iMoeBank exl3_bank{};
     rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
     int declare_exl3i(RadBuilder* b, Names& nm, int l);
     void issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
@@ -975,15 +973,15 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 names[i], en, i ? "plain down" : (c.ungated ? "plain up" : "stacked gate_up"));
                         return RAD_E_DTYPE;
                     }
-                    if (!xi_m[i]) {
-                        xi_m[i] = m;
-                        xi_cb[i] = exl3i_codebook_name(cb);
-                        exl3i_rate_str(m, xi_rate[i]);
-                    } else if (m != xi_m[i] || std::strcmp(exl3i_codebook_name(cb), xi_cb[i]) != 0) {
+                    if (!exl3_bank.m[i]) {
+                        exl3_bank.m[i] = m;
+                        exl3_bank.cb[i] = exl3i_codebook_name(cb);
+                        exl3i_rate_str(m, exl3_bank.rate[i]);
+                    } else if (m != exl3_bank.m[i] || std::strcmp(exl3i_codebook_name(cb), exl3_bank.cb[i]) != 0) {
                         char r[16];
                         fprintf(stderr, "radiance: '%s' is %s/k%s and the layer's first expert %s/k%s; one "
                                         "table of experts takes one encoding\n", names[i],
-                                exl3i_codebook_name(cb), exl3i_rate_str(m, r), xi_cb[i], xi_rate[i]);
+                                exl3i_codebook_name(cb), exl3i_rate_str(m, r), exl3_bank.cb[i], exl3_bank.rate[i]);
                         return RAD_E_DTYPE;
                     }
                 }
@@ -2118,7 +2116,6 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  *   3. weight_file_direct() in planner.cpp returns false for sharded weights at world > 1 (and for non-identity
  *      exl3i records), so Tier::SSD (--weights-disk-tier) stays unsupported, the same as EP. */
 inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
-    const int64_t ne = c.n_expert;
     const bool ep = c.n_expert != c.n_expert_all;
     if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
         fprintf(stderr, "radiance: layer %d's EXL3-V3 experts require even width shards or whole experts; "
@@ -2130,131 +2127,22 @@ inline int MoeQEXL3::declare_exl3i(RadBuilder* b, Names& nm, int l) {
                         "rotated/four-bit form\n", l);
         return RAD_E_UNSUPPORTED;
     }
-    if (ne < 2 || ne % 2) {
-        fprintf(stderr, "radiance: layer %d holds %lld EXL3-V3 experts on this rank; the ops take two equal "
-                        "parity tables\n", l, (long long)ne);
-        return RAD_E_INVAL;
-    }
-    if (!xi_m[0] || !xi_m[1] || std::strcmp(xi_cb[0], xi_cb[1]) != 0) {
-        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts: encodings unknown (no model behind the builder) or "
-                        "gate_up and down in different codebooks\n", l);
-        return RAD_E_DTYPE;
-    }
-    if (g.n_embd % 128 || c.n_ff_exp % 128) return RAD_E_SHAPE;
-    const int64_t half = ne / 2, D = g.n_embd, F = c.n_ff_exp;
-    const bool ung = c.ungated != 0;
-    const int64_t gu = ung ? 1 : 2;
-    const bool shard_w = !ep && g.world > 1;
-    const int sh_row = shard_w ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    const int sh_col = shard_w ? RAD_SHARD_COL : RAD_SHARD_NONE;
-    const int gu_nparts = (shard_w && !ung) ? 2 : 0;
-    static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
-    static const char* const dn_role[3] = { "record", "suh", "svh" };
-    for (int proj = 0; proj < 2; ++proj) {
-        const bool has_suh1 = (proj == 0 && !ung);
-        const int np = has_suh1 ? 4 : 3;
-        const char* stem = proj == 0 ? (ung ? "ffn_up_exps" : "ffn_gate_up_exps") : "ffn_down_exps";
-        const int64_t R = proj == 0 ? gu * F : D, C = proj == 0 ? D : F;
-        for (int p = 0; p < np; ++p) {
-            const char* role = has_suh1 ? gu_role[p] : dn_role[p];
-            const bool rec = p == 0, per_row = std::strcmp(role, "svh") == 0;
-            const int64_t rows = rec ? R / 16 : per_row ? R : 1;
-            const int64_t cols = rec ? exl3i_row_words(C, xi_m[proj]) : per_row ? 1 : C;
-            const int shard = proj == 0 ? ((rec || per_row) ? sh_row : RAD_SHARD_NONE)
-                                        : (!per_row ? sh_col : RAD_SHARD_NONE);
-            const int n_parts = (proj == 0 && (rec || per_row)) ? gu_nparts : 0;
-            const int64_t parts[2] = { rec ? F / 16 : F, rec ? F / 16 : F };
-            std::vector<rad_weight>& run = proj == 0 ? xi_gu[p] : xi_dn[p];
-            run.clear();
-            run.reserve((size_t)ne);
-            for (int q = 0; q < 2; ++q)
-                for (int64_t e = q; e < ne; e += 2) {
-                    const long long ge = (long long)gid(e);
-                    /* the weight the planes are views OF answers the encoding; the view's own name carries the role */
-                    const std::string weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
-                    const rad_weight h =
-                        decl_view(b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role), weight.c_str(), role,
-                                  rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16, {rows, cols},
-                                  RAD_ACCESS_CONDITIONAL, shard, grp_expert_slot(l, (int)e, proj),
-                                  n_parts ? parts : nullptr, n_parts);
-                    if (!h) return RAD_E_INVAL;
-                    run.push_back(h);
-                }
-        }
-    }
-    b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, F});
+    b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, c.n_ff_exp});
     if (!b_xih) return RAD_E_INVAL;
-    /* the weights in each op's table-operand order: class 0's tables, then class 1's */
-    std::vector<rad_weight> tab;
-    const auto tables = [&](bool first_proj) {
-        tab.clear();
-        const int n_t = first_proj ? (ung ? 4 : 5) : 3;
-        const int own_t = first_proj ? (ung ? 3 : 4) : 3;
-        for (int q = 0; q < 2; ++q)
-            for (int t = 0; t < n_t; ++t) {
-                const std::vector<rad_weight>& run = first_proj ? (t < own_t ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
-                for (int64_t i = 0; i < half; ++i) tab.push_back(run[(size_t)(q * half + i)]);
-            }
-    };
-    tables(true);
-    if (ung) {
-        std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", F), RAD_INT("K", D),
-                                     RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                     RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                     RAD_INT("N_odd", F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                     RAD_STR("act", "relu2") };
-        op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_UP, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-                   {w.h.x, w.sorted, w.eoff}, {b_xih});
-    } else {
-        std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
-                                     RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                     RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                     RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                     RAD_INT("a_rot", 0) };
-        if (c.swiglu_limit > 0) gp.push_back(RAD_F64("limit", c.swiglu_limit));
-        op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-                   {w.h.x, w.sorted, w.eoff}, {b_xih});
-    }
-    tables(false);
-    std::vector<RadParam> dp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", F),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("dtype", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
-                                 RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
-    op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
-               {b_xih, w.sorted, w.eoff}, {w.edn});
-    if (!op_gu || !op_dn) return RAD_E_INVAL;
-    rad_note(b, "layer %d: EXL3-V3 experts %s k%s / down k%s (%s), %lld a rank, swiglu limit %g", l,
-             ung ? "up" : "gate_up", xi_rate[0], xi_rate[1], xi_cb[0], (long long)ne, c.swiglu_limit);
+    const int rc = exl3_bank.declare(
+        b, nm, l, g.world, ep, c.n_expert, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
+        c.swiglu_limit, c.glu, [this](int64_t e) { return gid(e); }, w.h.x, w.sorted, w.eoff,
+        b_xih, w.edn);
+    if (rc != RAD_OK) return rc;
+    op_gu = exl3_bank.op_gu;
+    op_dn = exl3_bank.op_dn;
     return RAD_OK;
 }
 
 /* One EXL3-V3 op over this rank's tables, each operand where exl3i_moe_positions() puts it. */
 inline void MoeQEXL3::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
                                RadOperand out) const {
-    const Exl3iMoePos& at = *exl3i_moe_positions(op);
-    static const int slot_gu[5] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_up[4] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_dn[3] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH };
-    const bool gate_up = op == EXL3I_MOE_GATE_UP;
-    const bool is_up = op == EXL3I_MOE_UP;
-    const int n_tabs = gate_up ? 5 : is_up ? 4 : 3;
-    const int* slots = gate_up ? slot_gu : is_up ? slot_up : slot_dn;
-    const int64_t ne = c.n_expert, half = ne / 2, k = c.top_k;
-    RadOperand opd[EXL3I_GU_N_OPD];
-    static_assert((int)EXL3I_GU_N_OPD >= (int)EXL3I_UP_N_OPD && (int)EXL3I_GU_N_OPD >= (int)EXL3I_DN_N_OPD,
-                  "opd buffer must hold every MoE EXL3I op");
-    for (RadOperand& o : opd) o = RAD_NONE;
-    opd[at.x] = in;
-    opd[at.sorted] = brows(w.sorted, rows * k);
-    opd[at.offset] = brows(w.eoff, ne + 1);
-    opd[at.y] = out;
-    for (int q = 0; q < 2; ++q)
-        for (int t = 0; t < n_tabs; ++t) {
-            const std::vector<rad_weight>& run =
-                (gate_up || is_up) ? (t < n_tabs - 1 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
-            opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
-        }
-    rad_issue(c_, op_h, opd, at.n_opd, rows);
+    exl3_bank.issue(c_, op_h, op, c.n_expert, c.top_k, rows, in, w.sorted, w.eoff, out);
 }
 
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its

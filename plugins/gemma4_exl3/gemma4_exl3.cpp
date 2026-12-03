@@ -25,6 +25,7 @@
 #include <arch/rad_block_hc.h>
 #include "exl3_dense_op.h"   /* common/exl3_arch: dense EXL3 projection helpers */
 #include "exl3i_moe_abi.h"   /* common/exl3import: routed-expert ops contract (moe_exl3_*) */
+#include "exl3i_moe_bank.h"  /* common/exl3_arch: shared EXL3-V3 routed expert bank */
 
 #include <algorithm>
 #include <climits>
@@ -2306,17 +2307,25 @@ static_assert(kOverlapRows > G4Linear::kA4Split, "a prefill slice inside an a4 d
  * norm). The unfused chain adds a few dispatches per layer, matching the dense fallback path. Prefill
  * overlap and weight prefetch depend on junctions, so they also stay off.
  *
- * Experts use expert parallelism with n_expert / world whole experts per rank. Every rank replicates
- * the router and reads the same residual, so all ranks route identically without a collective.
- * moe_scatter selects this rank's experts. EXL3-V3 expert ops take two parity tables (expert e at
+ * Experts use width-sharded TP2/TP4 when moe_intermediate_size divides 128 * world (and
+ * RADIANCE_EXPERTS_WHOLE != 1), and expert parallelism (n_expert / world whole experts per rank)
+ * otherwise. Every rank replicates the router and reads the same residual, so all ranks route
+ * identically without a collective. EXL3-V3 expert ops take two parity tables (expert e at
  * entry e / 2 of class e % 2), so each rank must hold an even number of experts. */
+static bool experts_whole_env() {
+    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return e && *e && std::strcmp(e, "1") == 0;
+}
+
 struct MoeGeom {
     int64_t n_expert = 0;       /* the model's */
-    int64_t n_local = 0;        /* this rank's: whole experts */
+    int64_t n_local = 0;        /* this rank's: all experts (width-sharded) or whole experts (EP) */
     int64_t expert_base = 0;    /* the model's index of this rank's first expert */
     int64_t top_k = 0;
-    int64_t n_ffe = 0;          /* an expert's width */
+    int64_t n_ffe = 0;          /* an expert's width on this rank */
+    int64_t n_ffe_all = 0;      /* an expert's unsharded width in the container */
     int64_t rows = 0;           /* a routed pass: the most tokens one scatter / expert launch takes */
+    bool    ep = false;         /* true for expert parallelism (whole experts at world > 1) */
 };
 
 /* Validate routed geometry and report errors by field name. EXL3-V3 experts and dense linears use
@@ -2353,18 +2362,28 @@ static int g4_moe_geometry(const RadModelMeta* meta, const RadBuildCtx* ctx, con
                 g.world, pad);
         return RAD_E_SHAPE;
     }
-    if (ne % g.world) {
-        fprintf(stderr, "radiance: gemma4_exl3: num_experts %lld does not split into whole experts "
-                        "over %d ranks; the routed arm is expert-parallel (whole experts, %lld / "
-                        "world a rank). Serve at a world size that divides it\n", (long long)ne,
-                g.world, (long long)ne);
-        return RAD_E_INVAL;
-    }
-    if ((ne / g.world) % 2) {
-        fprintf(stderr, "radiance: gemma4_exl3: num_experts %lld over %d ranks is %lld a rank; the "
-                        "EXL3-V3 expert ops take two equal parity tables, so a rank holds an even "
-                        "number of experts\n", (long long)ne, g.world, (long long)(ne / g.world));
-        return RAD_E_INVAL;
+    const bool shard_w = g.world > 1 && (f % (g.world * 128) == 0) && !experts_whole_env();
+    if (shard_w) {
+        if (ne < 2 || (ne % 2)) {
+            fprintf(stderr, "radiance: gemma4_exl3: num_experts %lld; the EXL3-V3 expert ops take "
+                            "two equal parity tables, so width-sharded serving requires an even "
+                            "number of experts\n", (long long)ne);
+            return RAD_E_INVAL;
+        }
+    } else {
+        if (ne % g.world) {
+            fprintf(stderr, "radiance: gemma4_exl3: num_experts %lld does not split into whole experts "
+                            "over %d ranks; the routed arm is expert-parallel (whole experts, %lld / "
+                            "world a rank). Serve at a world size that divides it\n", (long long)ne,
+                    g.world, (long long)ne);
+            return RAD_E_INVAL;
+        }
+        if ((ne / g.world) % 2) {
+            fprintf(stderr, "radiance: gemma4_exl3: num_experts %lld over %d ranks is %lld a rank; the "
+                            "EXL3-V3 expert ops take two equal parity tables, so a rank holds an even "
+                            "number of experts\n", (long long)ne, g.world, (long long)(ne / g.world));
+            return RAD_E_INVAL;
+        }
     }
     /* The assistant head reads trunk planes only, so it may well work over this trunk; it has not
      * been tried, and a head declared over an arm it does not know would sample fluent nonsense. */
@@ -2375,10 +2394,12 @@ static int g4_moe_geometry(const RadModelMeta* meta, const RadBuildCtx* ctx, con
         return RAD_E_UNSUPPORTED;
     }
     mo->n_expert    = ne;
-    mo->n_local     = ne / g.world;
-    mo->expert_base = (int64_t)g.rank * mo->n_local;
+    mo->ep          = g.world > 1 && !shard_w;
+    mo->n_local     = shard_w ? ne : (ne / g.world);
+    mo->expert_base = shard_w ? 0 : ((int64_t)g.rank * mo->n_local);
     mo->top_k       = k;
-    mo->n_ffe       = f;
+    mo->n_ffe_all   = f;
+    mo->n_ffe       = shard_w ? (f / g.world) : f;
     /* A pass bounds the [rows * top_k, ...] expert planes; 2048 tokens is one pass at the default
      * chunk size. */
     mo->rows        = g.max_tok < 2048 ? g.max_tok : 2048;
@@ -2394,6 +2415,32 @@ struct Gemma4Moe {
         rad::exl3::Exl3AqBuf* aq = nullptr;
     };
 
+    /* Dense-arm stages for SideOps overlap with the routed EXL3-V3 expert GEMMs (mirrors
+     * MoeQEXL3::pass() / hyv4flash SharedSide). */
+    struct DenseSide {
+        const Gemma4Moe* self = nullptr;
+        RadCtx*          c = nullptr;
+        int64_t          T = 0;
+        const rad::exl3::Exl3Aq* aqd = nullptr;
+        int              next = 0;
+        void stage(int s) {
+            if (s == 0) {
+                const rad::exl3::Exl3Aq* aqi = self->aq_gu.issue(c, T);
+                if (!aqi) RAD_ISSUE(c, self->op_norm, brows(self->w.x, T), RAD_W(self->w_norm),
+                                    brows(self->w.h, T));
+                self->ln_gu.step(c, self->w.h, self->w.gu, T, aqi);
+            } else if (s == 1) {
+                aqd = self->aq_down.issue(c, T);
+                if (!aqd) RAD_ISSUE(c, self->op_act, brows(self->w.gu, T), brows(self->w.ffn, T));
+            } else if (s == 2) {
+                self->ln_down.step(c, self->w.ffn, self->w.ff2, T, aqd);
+            }
+        }
+        void upto(int k) { while (next <= k && next < 3) stage(next++); }
+        void flush() { upto(2); }
+        static void at(void* u, int k) { ((DenseSide*)u)->upto(k); }
+    };
+
     Wire    w{};
     Geom    g{};              /* g.n_ff is the dense arm's width on this rank */
     MoeGeom mo{};
@@ -2406,178 +2453,21 @@ struct Gemma4Moe {
     rad_op op_norm = 0, op_act = 0, op_ar = 0, op_post1 = 0, op_post2 = 0, op_sum = 0, op_post = 0,
            op_add = 0;
     rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_expert_scale = 0,
-           op_enorm = 0, op_scatter = 0, op_gu = 0, op_dn = 0, op_gather = 0;
+           op_enorm = 0, op_scatter = 0, op_gather = 0;
     /* libr4d's fused forms of the router, its top-k and the sort, where they resolve (the same two
      * as arch/gemma4): the pair up to `topk_scatter_rows`, the router GEMM in front of it up to
      * `router_fused_rows`. A pass past their rows issues the separate ops, declared either way. */
     rad_op  op_topk_scatter = 0, op_router_fused = 0;
     int64_t topk_scatter_rows = 0, router_fused_rows = 0;
-    /* EXL3-V3 experts, one run a plane (gate_up: record, suh, suh.1, svh; down: record, suh, svh), each
-     * the even experts then the odd ones (declare_experts). One rate and codebook a projection. */
-    std::vector<rad_weight> x3_gu[4], x3_dn[3];
-    int         x3_m[2] = { 0, 0 };
-    char        x3_rate[2][16] = { "", "" };
-    const char* x3_cb[2] = { nullptr, nullptr };
+    /* Shared EXL3-V3 routed expert bank (common/exl3_arch/exl3i_moe_bank.h). */
+    rad::exl3::Exl3iMoeBank exl3_bank{};
+    static constexpr int64_t kSharedFirstRows = 100;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire, const char* pre,
                  const MoeGeom& mg);
-    int  probe_experts(RadBuilder* b, Names& nm, int l);
-    int  declare_experts(RadBuilder* b, Names& nm, int l);
     void step(RadCtx* c, const RadBatch* batch) const;
-    void routed(RadCtx* c, int64_t T) const;
-    void issue_experts(RadCtx* c, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
+    void routed(RadCtx* c, int64_t T, const SideOps* side = nullptr) const;
 };
-
-/* Inspect each local expert's two weights before declaring buffers or ops. Every expert must use an
- * exl3i record in natural row order (gate_up stacked with suh.1, down plain) at the configured
- * geometry. All experts in a layer projection must share one rate and codebook, and both projections
- * must share one codebook. Every refusal names the offending weight. */
-int Gemma4Moe::probe_experts(RadBuilder* b, Names& nm, int l) {
-    const int64_t E = g.n_embd, F = mo.n_ffe;
-    static const char* const stem[2] = { "ffn_gate_up_exps", "ffn_down_exps" };
-    for (int proj = 0; proj < 2; ++proj) {
-        const int64_t rows = proj == 0 ? 2 * F : E, cols = proj == 0 ? E : F;
-        for (int64_t e = 0; e < mo.n_local; ++e) {
-            const long long ge = (long long)(mo.expert_base + e);
-            const std::string name = nm.f("blk.%d.%s.%lld.weight", l, stem[proj], ge);
-            RadEncoding enc{};
-            if (!weight_enc(b, name.c_str(), &enc)) {
-                fprintf(stderr, "radiance: gemma4_exl3: '%s' has no encoding the builder knows; the "
-                                "routed experts are served as EXL3-V3 records (exl3i), so convert the "
-                                "experts with an exl3i recipe\n", name.c_str());
-                return RAD_E_DTYPE;
-            }
-            int m = 0, cb = 0, st = 0, r16 = 0;
-            int64_t er = 0, ec = 0;
-            if (exl3i_encoding_read_r16(&enc, &m, &cb, &st, &er, &ec, &r16) != RAD_OK ||
-                st != (proj == 0 ? 1 : 0) || r16) {
-                char en[256];
-                rad_enc_format(&enc, en, sizeof en);
-                fprintf(stderr, "radiance: gemma4_exl3: '%s' is %s, which the EXL3-V3 expert ops do not "
-                                "read (the routed experts are exl3i records, %s, in natural row "
-                                "order); convert the experts with an exl3i recipe\n", name.c_str(), en,
-                        proj == 0 ? "gate_up stacked" : "down plain");
-                return RAD_E_DTYPE;
-            }
-            if (er != rows || ec != cols) {
-                fprintf(stderr, "radiance: gemma4_exl3: '%s' is %lld x %lld and the config's experts "
-                                "are %lld x %lld (moe_intermediate_size %lld, hidden %lld); convert "
-                                "the padded checkpoint\n", name.c_str(), (long long)er, (long long)ec,
-                        (long long)rows, (long long)cols, (long long)F, (long long)E);
-                return RAD_E_SHAPE;
-            }
-            if (!x3_m[proj]) {
-                x3_m[proj] = m;
-                x3_cb[proj] = exl3i_codebook_name(cb);
-                exl3i_rate_str(m, x3_rate[proj]);
-            } else if (m != x3_m[proj] || std::strcmp(exl3i_codebook_name(cb), x3_cb[proj]) != 0) {
-                char r[16];
-                fprintf(stderr, "radiance: gemma4_exl3: '%s' is %s/k%s and layer %d's first expert "
-                                "%s/k%s; the experts of one layer and projection must share one rate "
-                                "and codebook (one table of experts takes one encoding). Requantise "
-                                "the layer's experts at one rate\n", name.c_str(),
-                        exl3i_codebook_name(cb), exl3i_rate_str(m, r), l, x3_cb[proj], x3_rate[proj]);
-                return RAD_E_DTYPE;
-            }
-        }
-    }
-    if (std::strcmp(x3_cb[0], x3_cb[1]) != 0) {
-        fprintf(stderr, "radiance: gemma4_exl3: layer %d's experts: gate_up is %s and down %s; the two "
-                        "ops take one codebook\n", l, x3_cb[0], x3_cb[1]);
-        return RAD_E_DTYPE;
-    }
-    return RAD_OK;
-}
-
-/* Declare expert weight views and the two EXL3-V3 ops (adapted from arch/common/rad_block_moe_fp8.h,
- * whose MoeFP8 layout is Qwen-specific). Each rank holds whole experts, ordered as even experts then
- * odd experts per plane so each (plane, class) forms RAD_WTAB(run[q * ne / 2], ne / 2). gate_up reads
- * bf16 normed tokens and writes rotated f16 h for down (h_rot = 1, using down's suh as dn_suh). down
- * reads sorted h and writes bf16 rows for gather. Parameter glu = "gelu_tanh" selects Gemma 4's
- * activation instead of silu. */
-int Gemma4Moe::declare_experts(RadBuilder* b, Names& nm, int l) {
-    const int64_t ne = mo.n_local, half = ne / 2, D = g.n_embd, F = mo.n_ffe;
-    static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
-    static const char* const dn_role[3] = { "record", "suh", "svh" };
-    for (int proj = 0; proj < 2; ++proj) {
-        const int np = proj == 0 ? 4 : 3;
-        const char* stem = proj == 0 ? "ffn_gate_up_exps" : "ffn_down_exps";
-        const int64_t R = proj == 0 ? 2 * F : D, C = proj == 0 ? D : F;
-        for (int p = 0; p < np; ++p) {
-            const char* role = proj == 0 ? gu_role[p] : dn_role[p];
-            const bool rec = p == 0, per_row = std::strcmp(role, "svh") == 0;
-            const int64_t rows = rec ? R / 16 : per_row ? R : 1;
-            const int64_t cols = rec ? exl3i_row_words(C, x3_m[proj]) : per_row ? 1 : C;
-            std::vector<rad_weight>& run = proj == 0 ? x3_gu[p] : x3_dn[p];
-            run.clear();
-            run.reserve((size_t)ne);
-            for (int q = 0; q < 2; ++q)
-                for (int64_t e = q; e < ne; e += 2) {
-                    const long long ge = (long long)(mo.expert_base + e);
-                    /* the weight the planes are views OF answers the encoding; the view's own name
-                     * carries the role */
-                    const std::string weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
-                    const rad_weight h =
-                        decl_view(b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role), weight.c_str(), role,
-                                  rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16, {rows, cols},
-                                  RAD_ACCESS_CONDITIONAL, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, proj));
-                    if (!h) return RAD_E_INVAL;
-                    run.push_back(h);
-                }
-        }
-    }
-    /* the weights in each op's table-operand order: class 0's tables, then class 1's */
-    std::vector<rad_weight> tab;
-    const auto tables = [&](bool gate_up) {
-        tab.clear();
-        for (int q = 0; q < 2; ++q)
-            for (int t = 0; t < (gate_up ? 5 : 3); ++t) {
-                const std::vector<rad_weight>& run = gate_up ? (t < 4 ? x3_gu[t] : x3_dn[1]) : x3_dn[t];
-                for (int64_t i = 0; i < half; ++i) tab.push_back(run[(size_t)(q * half + i)]);
-            }
-    };
-    tables(true);
-    std::vector<RadParam> gp = { RAD_RANGE("M", 1, mo.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", mo.top_k),
-                                 RAD_STR("dtype", x3_rate[0]), RAD_STR("codebook", x3_cb[0]),
-                                 RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                 RAD_INT("a_rot", 0), RAD_STR("glu", "gelu_tanh") };
-    op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-               {w.hx, w.sorted, w.eoff}, {w.x3h});
-    tables(false);
-    std::vector<RadParam> dp = { RAD_RANGE("M", 1, mo.rows), RAD_INT("N", D), RAD_INT("K", F),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", mo.top_k),
-                                 RAD_STR("dtype", x3_rate[1]), RAD_STR("codebook", x3_cb[1]),
-                                 RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
-    op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
-               {w.x3h, w.sorted, w.eoff}, {w.edn});
-    if (!op_gu || !op_dn) return RAD_E_INVAL;
-    rad_note(b, "layer %d: EXL3-V3 experts gate_up k%s / down k%s (%s), %lld a rank, gelu_tanh", l,
-             x3_rate[0], x3_rate[1], x3_cb[0], (long long)ne);
-    return RAD_OK;
-}
-
-/* One EXL3-V3 op over this rank's tables, each operand where exl3i_moe_positions() puts it. */
-void Gemma4Moe::issue_experts(RadCtx* c, rad_op op_h, int op, int64_t rows, RadOperand in,
-                              RadOperand out) const {
-    const Exl3iMoePos& at = *exl3i_moe_positions(op);
-    static const int slot_gu[5] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_dn[3] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH };
-    const bool gate_up = op == EXL3I_MOE_GATE_UP;
-    const int64_t ne = mo.n_local, half = ne / 2, k = mo.top_k;
-    RadOperand opd[EXL3I_GU_N_OPD];
-    for (RadOperand& o : opd) o = RAD_NONE;
-    opd[at.x] = in;
-    opd[at.sorted] = brows(w.sorted, rows * k);
-    opd[at.offset] = brows(w.eoff, ne + 1);
-    opd[at.y] = out;
-    for (int q = 0; q < 2; ++q)
-        for (int t = 0; t < (gate_up ? 5 : 3); ++t) {
-            const std::vector<rad_weight>& run = gate_up ? (t < 4 ? x3_gu[t] : x3_dn[1]) : x3_dn[t];
-            opd[at.plane[q][gate_up ? slot_gu[t] : slot_dn[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
-        }
-    rad_issue(c, op_h, opd, at.n_opd, rows);
-}
 
 int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                        const char* pre, const MoeGeom& mg) {
@@ -2611,7 +2501,8 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge), sgu, (int)ge));
         RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge), sdn, (int)ge));
     }
-    RAD_ARCH_TRY(probe_experts(b, nm, l));
+    RAD_ARCH_TRY(exl3_bank.probe(b, nm, l, NL, E, mo.n_ffe_all, false,
+                                 [&](int64_t e) { return mo.expert_base + e; }, "gemma4_exl3"));
 
     /* The norms and the router's weights are bf16 and replicated, as every rank routes every token
      * the same way from the same residual stream. */
@@ -2734,7 +2625,9 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
             if (op_router_fused) router_fused_rows = fr;
         }
     }
-    RAD_ARCH_TRY(declare_experts(b, nm, l));
+    RAD_ARCH_TRY(exl3_bank.declare(b, nm, l, g.world, mo.ep, NL, K, P, E, mo.n_ffe, false, 0.0,
+                                   "gelu_tanh", [&](int64_t e) { return mo.expert_base + e; },
+                                   w.hx, w.sorted, w.eoff, w.x3h, w.edn));
     {
         rad_buf rd[3] = { w.edn, w.ew, w.sorted };
         rad_buf wr[1] = { w.ff2 };
@@ -2769,8 +2662,10 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
     return RAD_OK;
 }
 
-/* The routed arm over a step of T tokens, in passes of mo.rows, into rows [T, 2T) of ff2. */
-void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
+/* The routed arm over a step of T tokens, in passes of mo.rows, into rows [T, 2T) of ff2.
+ * When `side` is non-null (single-pass steps, T <= mo.rows), the dense arm's three stages are
+ * interleaved behind the routed EXL3-V3 GEMMs (matching MoeQEXL3::pass()). */
+void Gemma4Moe::routed(RadCtx* c, int64_t T, const SideOps* side) const {
     const int64_t E = g.n_embd, K = mo.top_k, NL = mo.n_local, NE = mo.n_expert;
     for (int64_t r0 = 0; r0 < T; r0 += mo.rows) {
         const int64_t n = (T - r0 < mo.rows) ? (T - r0) : mo.rows;
@@ -2812,8 +2707,15 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
         if (!rfused && !pair)
             RAD_ISSUE_N(c, op_scatter, n, brow_slice(w.ids, r0, n, K), brows(w.sorted, n * K),
                         brows(w.eoff, NL + 1), ecnt);
-        issue_experts(c, op_gu, EXL3I_MOE_GATE_UP, n, brow_slice(w.hx, r0, n, E), brows(w.x3h, n * K));
-        issue_experts(c, op_dn, EXL3I_MOE_DOWN, n, brows(w.x3h, n * K), brows(w.edn, n * K));
+        const bool side_first = side && n * K >= kSharedFirstRows;
+        if (side_first) side->at(0);
+        exl3_bank.issue(c, exl3_bank.op_gu, EXL3I_MOE_GATE_UP, NL, K, n,
+                        brow_slice(w.hx, r0, n, E), w.sorted, w.eoff, brows(w.x3h, n * K));
+        if (side && !side_first) side->at(0);
+        if (side) side->at(1);
+        exl3_bank.issue(c, exl3_bank.op_dn, EXL3I_MOE_DOWN, NL, K, n,
+                        brows(w.x3h, n * K), w.sorted, w.eoff, brows(w.edn, n * K));
+        if (side) side->at(2);
         /* The routed partial into its rows of the join. */
         RAD_ISSUE_N(c, op_gather, n, brows(w.edn, n * K), brow_slice(w.ew, r0, n, K), brows(w.sorted, n * K),
                     RAD_NONE, RAD_NONE, brow_slice(w.ff2, T + r0, n, E));
@@ -2833,15 +2735,18 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T) const {
 
 void Gemma4Moe::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok, E = g.n_embd;
-    const rad::exl3::Exl3Aq* aqi = aq_gu.issue(c, T);
-    if (!aqi) RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
-    ln_gu.step(c, w.h, w.gu, T, aqi);
-    const rad::exl3::Exl3Aq* aqd = aq_down.issue(c, T);
-    if (!aqd) RAD_ISSUE(c, op_act, brows(w.gu, T), brows(w.ffn, T));
-    ln_down.step(c, w.ffn, w.ff2, T, aqd);
-    routed(c, T);
-    /* One reduction for both arms' partials: down_proj is column-sharded and the experts are whole
-     * on their rank, so both are partial sums over ranks. */
+    DenseSide sd{ this, c, T, nullptr, 0 };
+    if (T <= mo.rows) {
+        const SideOps so{ DenseSide::at, &sd };
+        routed(c, T, &so);
+        sd.flush();
+    } else {
+        sd.flush();
+        routed(c, T, nullptr);
+    }
+    /* One reduction for both arms' partials: down_proj is column-sharded and the experts are
+     * either width-sharded (down column-sharded) or whole on their rank (EP), so both are partial
+     * sums over ranks. */
     if (op_ar) RAD_ISSUE_N(c, op_ar, 2 * T * E, brows(w.ff2, 2 * T), RAD_NONE);
     RAD_ISSUE(c, op_post1, brows(w.ff2, T), RAD_W(w_post1), brows(w.ff2, T));
     RAD_ISSUE(c, op_post2, brow_slice(w.ff2, T, T, E), RAD_W(w_post2), brow_slice(w.ff2, T, T, E));
@@ -3474,6 +3379,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!moew.ff2 || !moew.rn || !moew.hx || !moew.logit || !moew.ids || !moew.ew || !moew.es ||
             !moew.sorted || !moew.eoff || !moew.ecnt || !moew.x3h || !moew.edn)
             return RAD_E_INVAL;
+        /* Mark dense-arm buffers concurrent so SideOps overlap with the routed arm never aliases
+         * routed transient buffers (matching MoeQEXL3 SideOps). */
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_gu));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_ffn));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, moew.ff2));
     }
     if (wide_mlp) {
         m.b_gu_w  = decl_b(b, nm.f("gate_up_wide"), g.act_dtype, {g.max_tok, 2 * n_ff_wide});
@@ -3821,6 +3732,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 {m.b_x}, {m.b_dfsrc});
                 if (!lay.op_tap) return RAD_E_INVAL;
             }
+    }
+    if (m.moe) {
+        if (m.aq.buf)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
+        if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
     }
 
     /* ---- the junctions, declared once every layer exists (j_ma reads the next layer's gain).

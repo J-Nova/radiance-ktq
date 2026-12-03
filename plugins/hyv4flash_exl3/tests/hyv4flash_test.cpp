@@ -929,12 +929,12 @@ void test_width_sharded_moe_placement_and_fallbacks() {
             const auto& moe = mdl.layers[1].ffn.moe;
             assert(moe.c.probed_expert == 0);
             assert(moe.c.n_expert == 512 && moe.c.n_expert_all == 512 && moe.c.n_ff_exp == F);
-            assert((int)moe.xi_gu[0].size() == 512 && (int)moe.xi_dn[0].size() == 512);
+            assert((int)moe.exl3_bank.gu[0].size() == 512 && (int)moe.exl3_bank.dn[0].size() == 512);
             for (int idx : { 0, 511 }) {
-                const RecWeight& gu_rec = b.weights[moe.xi_gu[0][(size_t)idx] - 1];
-                const RecWeight& gu_suh = b.weights[moe.xi_gu[1][(size_t)idx] - 1];
-                const RecWeight& gu_su1 = b.weights[moe.xi_gu[2][(size_t)idx] - 1];
-                const RecWeight& gu_svh = b.weights[moe.xi_gu[3][(size_t)idx] - 1];
+                const RecWeight& gu_rec = b.weights[moe.exl3_bank.gu[0][(size_t)idx] - 1];
+                const RecWeight& gu_suh = b.weights[moe.exl3_bank.gu[1][(size_t)idx] - 1];
+                const RecWeight& gu_su1 = b.weights[moe.exl3_bank.gu[2][(size_t)idx] - 1];
+                const RecWeight& gu_svh = b.weights[moe.exl3_bank.gu[3][(size_t)idx] - 1];
                 assert(gu_rec.d.shard == RAD_SHARD_ROW && gu_rec.d.n_row_parts == 2);
                 assert(gu_rec.d.row_parts[0] == F / 16 && gu_rec.d.row_parts[1] == F / 16);
                 assert(gu_suh.d.shard == RAD_SHARD_NONE && gu_suh.d.n_row_parts == 0);
@@ -942,9 +942,9 @@ void test_width_sharded_moe_placement_and_fallbacks() {
                 assert(gu_svh.d.shard == RAD_SHARD_ROW && gu_svh.d.n_row_parts == 2);
                 assert(gu_svh.d.row_parts[0] == F && gu_svh.d.row_parts[1] == F);
 
-                const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)idx] - 1];
-                const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)idx] - 1];
-                const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)idx] - 1];
+                const RecWeight& dn_rec = b.weights[moe.exl3_bank.dn[0][(size_t)idx] - 1];
+                const RecWeight& dn_suh = b.weights[moe.exl3_bank.dn[1][(size_t)idx] - 1];
+                const RecWeight& dn_svh = b.weights[moe.exl3_bank.dn[2][(size_t)idx] - 1];
                 assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
                 assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0);
                 assert(dn_svh.d.shard == RAD_SHARD_NONE && dn_svh.d.n_row_parts == 0);
@@ -978,10 +978,10 @@ void test_width_sharded_moe_placement_and_fallbacks() {
         const auto& moe = mdl.layers[1].ffn.moe;
         assert(moe.c.probed_expert == 256);
         for (int p = 0; p < 4; ++p)
-            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
-                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+            assert(b.weights[moe.exl3_bank.gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.exl3_bank.gu[p][0] - 1].d.n_row_parts == 0);
         for (int p = 0; p < 3; ++p)
-            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
+            assert(b.weights[moe.exl3_bank.dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
         assert(!b.notes.empty() &&
                b.notes.back().find("experts whole per rank") != std::string::npos);
 

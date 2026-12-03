@@ -1261,11 +1261,24 @@ int count_range_hi(const RadBuilder& b, const char* name, const char* key, long 
  * shared [2T, n_embd] layer all-reduce at TP 2 and 4, and buffer shapes. */
 void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
     printf("[TEST] a routed checkpoint (26B-A4B, 30 layers) declares the dense arm and the EXL3-V3 experts...\n");
-    struct Case { int world; int rank; int kv_g; };
-    const Case cases[] = { { 1, 0, 2 }, { 2, 0, 2 }, { 2, 1, 2 }, { 4, 0, 4 }, { 4, 3, 4 } };
+    struct Case { int world; int rank; int kv_g; bool force_ep; };
+    const Case cases[] = {
+        { 1, 0, 2, false },
+        { 2, 0, 2, false },  /* width-sharded TP2: 768 / 2 = 384 (multiple of 128) */
+        { 2, 1, 2, false },
+        { 2, 1, 2, true  },  /* RADIANCE_EXPERTS_WHOLE=1 forces EP at TP2 */
+        { 4, 0, 4, false },  /* TP4: 768 / 4 = 192 (not multiple of 128) -> EP */
+        { 4, 3, 4, false },
+    };
     for (const Case& cs : cases) {
+        if (cs.force_ep) setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+        else             unsetenv("RADIANCE_EXPERTS_WHOLE");
         const int world = cs.world;
-        const int64_t NL = kMoeExperts / world, base = (int64_t)cs.rank * NL, ffr = k26.ff / world;
+        const bool shard_w = world > 1 && (kMoeWidth % (world * 128) == 0) && !cs.force_ep;
+        const int64_t NL = shard_w ? kMoeExperts : (kMoeExperts / world);
+        const int64_t base = shard_w ? 0 : ((int64_t)cs.rank * NL);
+        const int64_t ffe = shard_w ? (kMoeWidth / world) : kMoeWidth;
+        const int64_t ffr = k26.ff / world;
         fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, cs.kv_g);
         MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, cs.kv_g);
         RadBuilder b;
@@ -1308,22 +1321,22 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(md->src[0].find("layers.0.experts.down_proj") != std::string::npos);
         assert(find_map(b, "blk.0.ffn_down_exps." + std::to_string(base + NL - 1) + ".weight"));
         assert(find_map(b, "blk.0.ffn_exp_scale") && find_map(b, "blk.0.ffn_gate_inp.scale"));
-        /* the experts of another rank are not declared here */
+        /* under EP, experts of another rank are not declared; under width-sharding, every rank declares all */
         assert(!find_map(b, "blk.0.ffn_down_exps." + std::to_string((base + NL) % kMoeExperts) + ".weight") ||
-               world == 1);
+               world == 1 || shard_w);
 
         const RecOp* gu = find_op(b, "moe_exl3_gate_up");
         const RecOp* dn = find_op(b, "moe_exl3_down");
-        assert(pint(gu, "N") == 2 * kMoeWidth && pint(gu, "K") == k26.embd);
+        assert(pint(gu, "N") == 2 * ffe && pint(gu, "K") == k26.embd);
         assert(pint(gu, "n_expert") == NL && pint(gu, "top_k") == kMoeTop);
         assert(pstr(gu, "dtype") == "2.625" && pstr(gu, "codebook") == "mad");
-        assert(pint(gu, "N_odd") == 2 * kMoeWidth && pint(gu, "K_odd") == k26.embd);
+        assert(pint(gu, "N_odd") == 2 * ffe && pint(gu, "K_odd") == k26.embd);
         assert(pint(gu, "h_rot") == 1 && pint(gu, "a_rot") == 0 && pstr(gu, "glu") == "gelu_tanh");   /* Gemma's gated activation, not silu */
         assert(param(gu, "M")->ival == 1 && param(gu, "M")->ihi == 256);
-        assert(pint(dn, "N") == k26.embd && pint(dn, "K") == kMoeWidth);
+        assert(pint(dn, "N") == k26.embd && pint(dn, "K") == ffe);
         assert(pint(dn, "n_expert") == NL && pint(dn, "top_k") == kMoeTop);
         assert(pstr(dn, "dtype") == "1.625" && pstr(dn, "codebook") == "mad");
-        assert(pint(dn, "N_odd") == k26.embd && pint(dn, "K_odd") == kMoeWidth);
+        assert(pint(dn, "N_odd") == k26.embd && pint(dn, "K_odd") == ffe);
         assert(pint(dn, "h_rot") == 1 && pstr(dn, "glu") == "<absent>");   /* down has no activation */
 
         /* the tables, in the ops' operand order: a class a plane, its half of this rank's experts a run */
@@ -1346,10 +1359,22 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(dn_at(1, 0, 0) == dp + std::to_string(base + 1) + ".weight.record");
         assert(dn_at(0, 2, 0) == dp + std::to_string(base) + ".weight.svh");
         const auto& r0 = b.weights[gu->w[0] - 1];
-        assert(r0.d.dtype == (uint32_t)RAD_U32 && r0.d.shape[0] == 2 * kMoeWidth / 16);
+        assert(r0.d.dtype == (uint32_t)RAD_U32 && r0.d.shape[0] == 2 * ffe / 16);
         assert(r0.d.shape[1] == exl3i_row_words(k26.embd, 42));
+        assert(r0.d.shard == (shard_w ? RAD_SHARD_ROW : RAD_SHARD_NONE));
+        assert(r0.d.n_row_parts == (shard_w ? 2 : 0));
+        if (shard_w) assert(r0.d.row_parts[0] == ffe / 16 && r0.d.row_parts[1] == ffe / 16);
+        const auto& gu_svh0 = b.weights[gu->w[3 * half] - 1];
+        assert(gu_svh0.d.shard == (shard_w ? RAD_SHARD_ROW : RAD_SHARD_NONE));
+        assert(gu_svh0.d.n_row_parts == (shard_w ? 2 : 0));
+        if (shard_w) assert(gu_svh0.d.row_parts[0] == ffe && gu_svh0.d.row_parts[1] == ffe);
         const auto& d0 = b.weights[dn->w[0] - 1];
-        assert(d0.d.shape[0] == k26.embd / 16 && d0.d.shape[1] == exl3i_row_words(kMoeWidth, 26));
+        assert(d0.d.shape[0] == k26.embd / 16 && d0.d.shape[1] == exl3i_row_words(ffe, 26));
+        assert(d0.d.shard == (shard_w ? RAD_SHARD_COL : RAD_SHARD_NONE));
+        const auto& dn_suh0 = b.weights[dn->w[half] - 1];
+        assert(dn_suh0.d.shard == (shard_w ? RAD_SHARD_COL : RAD_SHARD_NONE));
+        const auto& dn_svh0 = b.weights[dn->w[2 * half] - 1];
+        assert(dn_svh0.d.shard == RAD_SHARD_NONE);
 
         /* the dense arm is the MLP's exl3i pair at this rank's share of 2560, gate_up by rows and down by columns */
         for (const auto& op : b.ops) {
@@ -1373,12 +1398,14 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         x = find_b(b, "moe_ecnt");      assert(x && x->d.shape[0] == NL);
         x = find_b(b, "moe_logits");    assert(x && x->d.shape[0] == 256 && x->d.shape[1] == kMoeExperts);
         x = find_b(b, "moe_exl3_h");
-        assert(x && x->d.dtype == (uint32_t)RAD_F16 && x->d.shape[0] == 256 * kMoeTop && x->d.shape[1] == kMoeWidth);
+        assert(x && x->d.dtype == (uint32_t)RAD_F16 && x->d.shape[0] == 256 * kMoeTop && x->d.shape[1] == ffe);
         x = find_b(b, "moe_edn");       assert(x && x->d.dtype == (uint32_t)RAD_BF16 && x->d.shape[1] == k26.embd);
-        printf("  tp %d rank %d: %d experts from %lld, dense arm %lld a rank: ok\n", world, cs.rank, (int)NL,
-               (long long)base, (long long)ffr);
+        printf("  tp %d rank %d (%s): %d experts from %lld, width %lld, dense arm %lld a rank: ok\n",
+               world, cs.rank, shard_w ? "width-sharded" : "whole", (int)NL,
+               (long long)base, (long long)ffe, (long long)ffr);
     }
-    printf("  -> OK (30 layers at tp 1, 2 and 4: counts, parameters, tables, one all-reduce, buffers)\n");
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+    printf("  -> OK (30 layers at tp 1, 2 width-sharded, 2 forced-EP, and 4 EP: counts, shards, tables, buffers)\n");
 }
 
 /* Verify routed step execution across all router paths and lint checks. Tests fused router (<= 64
@@ -1419,6 +1446,27 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             assert(n[10] == (cs.world > 1 ? 2 * kMoeLayers + 1 : 0));   /* attention, the join, the embedding */
             assert(n[11] == kMoeLayers);   /* the layer scalar after every layer */
             assert(n[14] == 25 * 6 + 5 * 5);
+            /* SideOps dense-arm interleaving on layer 0: at n_tok = 4 (4*8 = 32 < 100), dense
+             * gate_up runs after moe_exl3_gate_up; at n_tok = 64 (64*8 = 512 >= 100), dense
+             * gate_up runs before moe_exl3_gate_up; dense down runs after moe_exl3_down. */
+            if (p.n_tok == 4 || p.n_tok == 64) {
+                int idx_mgu = -1, idx_mdn = -1, idx_dgu = -1, idx_ddn = -1;
+                for (int ii = 0; ii < (int)c.issues.size(); ++ii) {
+                    const RecOp* ro = b.op_of(c.issues[ii].op);
+                    if (!ro) continue;
+                    if (idx_mgu < 0 && ro->op == "moe_exl3_gate_up") idx_mgu = ii;
+                    if (idx_mdn < 0 && ro->op == "moe_exl3_down")    idx_mdn = ii;
+                    if (ro->op == "exl3i_dense" && !ro->w.empty()) {
+                        const std::string& wn = b.weights[ro->w[0] - 1].name;
+                        if (idx_dgu < 0 && wn.find("blk.0.ffn_gate_up.") == 0) idx_dgu = ii;
+                        if (idx_ddn < 0 && wn.find("blk.0.ffn_down.") == 0)    idx_ddn = ii;
+                    }
+                }
+                assert(idx_mgu >= 0 && idx_mdn > idx_mgu && idx_dgu >= 0 && idx_ddn > idx_dgu);
+                if (p.n_tok == 4)  assert(idx_dgu > idx_mgu && idx_dgu < idx_mdn);
+                if (p.n_tok == 64) assert(idx_dgu < idx_mgu);
+                assert(idx_ddn > idx_mdn);
+            }
             /* every layer reported its routing to the stager, once */
             assert((int)c.routed_layers.size() == kMoeLayers);
         }
@@ -1516,8 +1564,17 @@ void test_moe_refusals_name_the_field_and_the_fix() {
         assert(declare_moe(b, mm, build_ctx(), &err) == RAD_E_SHAPE);
         assert(has(err, "blk.0.ffn_gate_up_exps.0.weight") && has(err, "convert the padded checkpoint"));
     }
-    {   /* 129 experts divide over no two ranks; 130 give a rank 65, odd (two equal parity tables) */
+    {   /* width-sharded TP2 refuses odd expert count (129); EP (RADIANCE_EXPERTS_WHOLE=1) refuses 129 and 130 */
         fill_moe_container(40, 42, 26, kMoeWidth, 4);
+        {
+            unsetenv("RADIANCE_EXPERTS_WHOLE");
+            MoeMeta mm(k26.ff, kMoeWidth, 129);
+            RadBuilder b;
+            std::string err;
+            assert(declare_moe(b, mm, build_ctx(0, 2), &err) == RAD_E_INVAL);
+            assert(has(err, "num_experts") && has(err, "even number"));
+        }
+        setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
         for (int ne : { 129, 130 }) {
             MoeMeta mm(k26.ff, kMoeWidth, ne);
             RadBuilder b;
@@ -1525,6 +1582,7 @@ void test_moe_refusals_name_the_field_and_the_fix() {
             assert(declare_moe(b, mm, build_ctx(0, 2), &err) == RAD_E_INVAL);
             assert(has(err, "num_experts") && has(err, ne == 129 ? "whole experts" : "even number"));
         }
+        unsetenv("RADIANCE_EXPERTS_WHOLE");
     }
     {   /* a checkpoint without the routed arm's switch: enable_moe_block is not true, and
          * the build serves routed experts only */

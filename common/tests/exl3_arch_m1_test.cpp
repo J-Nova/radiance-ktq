@@ -1117,12 +1117,12 @@ static void test_moe_exl3i_width_sharded() {
         MoeQEXL3 moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
 
-        assert((int)moe.xi_gu[0].size() == NE && (int)moe.xi_dn[0].size() == NE);
+        assert((int)moe.exl3_bank.gu[0].size() == NE && (int)moe.exl3_bank.dn[0].size() == NE);
         for (int64_t i = 0; i < NE; ++i) {
-            const RecWeight& gu_rec = b.weights[moe.xi_gu[0][(size_t)i] - 1];
-            const RecWeight& gu_suh = b.weights[moe.xi_gu[1][(size_t)i] - 1];
-            const RecWeight& gu_su1 = b.weights[moe.xi_gu[2][(size_t)i] - 1];
-            const RecWeight& gu_svh = b.weights[moe.xi_gu[3][(size_t)i] - 1];
+            const RecWeight& gu_rec = b.weights[moe.exl3_bank.gu[0][(size_t)i] - 1];
+            const RecWeight& gu_suh = b.weights[moe.exl3_bank.gu[1][(size_t)i] - 1];
+            const RecWeight& gu_su1 = b.weights[moe.exl3_bank.gu[2][(size_t)i] - 1];
+            const RecWeight& gu_svh = b.weights[moe.exl3_bank.gu[3][(size_t)i] - 1];
             assert(gu_rec.d.shard == RAD_SHARD_ROW && gu_rec.d.n_row_parts == 2);
             assert(gu_rec.d.row_parts[0] == F / 16 && gu_rec.d.row_parts[1] == F / 16);
             assert(gu_rec.d.shape[0] == (2 * F) / 16 && gu_rec.d.shape[1] == exl3i_row_words(D, 48));
@@ -1131,9 +1131,9 @@ static void test_moe_exl3i_width_sharded() {
             assert(gu_svh.d.shard == RAD_SHARD_ROW && gu_svh.d.n_row_parts == 2);
             assert(gu_svh.d.row_parts[0] == F && gu_svh.d.row_parts[1] == F && gu_svh.d.shape[0] == 2 * F);
 
-            const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)i] - 1];
-            const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)i] - 1];
-            const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)i] - 1];
+            const RecWeight& dn_rec = b.weights[moe.exl3_bank.dn[0][(size_t)i] - 1];
+            const RecWeight& dn_suh = b.weights[moe.exl3_bank.dn[1][(size_t)i] - 1];
+            const RecWeight& dn_svh = b.weights[moe.exl3_bank.dn[2][(size_t)i] - 1];
             assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
             assert(dn_rec.d.shape[0] == D / 16 && dn_rec.d.shape[1] == exl3i_row_words(F, 64));
             assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0 && dn_suh.d.shape[1] == F);
@@ -1192,16 +1192,16 @@ static void test_moe_exl3i_width_sharded() {
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
 
         for (int64_t i = 0; i < NE; ++i) {
-            const RecWeight& up_rec = b.weights[moe.xi_gu[0][(size_t)i] - 1];
-            const RecWeight& up_suh = b.weights[moe.xi_gu[1][(size_t)i] - 1];
-            const RecWeight& up_svh = b.weights[moe.xi_gu[2][(size_t)i] - 1];
+            const RecWeight& up_rec = b.weights[moe.exl3_bank.gu[0][(size_t)i] - 1];
+            const RecWeight& up_suh = b.weights[moe.exl3_bank.gu[1][(size_t)i] - 1];
+            const RecWeight& up_svh = b.weights[moe.exl3_bank.gu[2][(size_t)i] - 1];
             assert(up_rec.d.shard == RAD_SHARD_ROW && up_rec.d.n_row_parts == 0 && up_rec.d.shape[0] == F / 16);
             assert(up_suh.d.shard == RAD_SHARD_NONE && up_suh.d.n_row_parts == 0 && up_suh.d.shape[1] == D);
             assert(up_svh.d.shard == RAD_SHARD_ROW && up_svh.d.n_row_parts == 0 && up_svh.d.shape[0] == F);
 
-            const RecWeight& dn_rec = b.weights[moe.xi_dn[0][(size_t)i] - 1];
-            const RecWeight& dn_suh = b.weights[moe.xi_dn[1][(size_t)i] - 1];
-            const RecWeight& dn_svh = b.weights[moe.xi_dn[2][(size_t)i] - 1];
+            const RecWeight& dn_rec = b.weights[moe.exl3_bank.dn[0][(size_t)i] - 1];
+            const RecWeight& dn_suh = b.weights[moe.exl3_bank.dn[1][(size_t)i] - 1];
+            const RecWeight& dn_svh = b.weights[moe.exl3_bank.dn[2][(size_t)i] - 1];
             assert(dn_rec.d.shard == RAD_SHARD_COL && dn_rec.d.n_row_parts == 0);
             assert(dn_suh.d.shard == RAD_SHARD_COL && dn_suh.d.n_row_parts == 0 && dn_suh.d.shape[1] == F);
             assert(dn_svh.d.shard == RAD_SHARD_NONE && dn_svh.d.n_row_parts == 0 && dn_svh.d.shape[0] == D);
@@ -1225,11 +1225,11 @@ static void test_moe_exl3i_width_sharded() {
         MoeQEXL3 moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
         for (int p = 0; p < 4; ++p)
-            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
-                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+            assert(b.weights[moe.exl3_bank.gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.exl3_bank.gu[p][0] - 1].d.n_row_parts == 0);
         for (int p = 0; p < 3; ++p)
-            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE &&
-                   b.weights[moe.xi_dn[p][0] - 1].d.n_row_parts == 0);
+            assert(b.weights[moe.exl3_bank.dn[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.exl3_bank.dn[p][0] - 1].d.n_row_parts == 0);
     }
     {
         const int64_t NE = 8, F_all = 512, D = 512, TOPK = 4, ROWS = 16;
@@ -1249,10 +1249,10 @@ static void test_moe_exl3i_width_sharded() {
         MoeQEXL3 moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
         for (int p = 0; p < 4; ++p)
-            assert(b.weights[moe.xi_gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
-                   b.weights[moe.xi_gu[p][0] - 1].d.n_row_parts == 0);
+            assert(b.weights[moe.exl3_bank.gu[p][0] - 1].d.shard == RAD_SHARD_NONE &&
+                   b.weights[moe.exl3_bank.gu[p][0] - 1].d.n_row_parts == 0);
         for (int p = 0; p < 3; ++p)
-            assert(b.weights[moe.xi_dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
+            assert(b.weights[moe.exl3_bank.dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
     }
 
     /* 4. Refusals: ff_hi > 0, ff_hi4 > 0, and n_ff_exp % 128 != 0. */
