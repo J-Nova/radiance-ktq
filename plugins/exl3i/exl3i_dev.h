@@ -9,9 +9,10 @@
 extern "C" {
 #endif
 
-/* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (one workgroup
- * row of EXL3R4D_NT_MT tiles: the speculative verify's 17 .. 64 rows) */
-#define EXL3I_KS_MAX_ROWS 64
+/* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (workgroup rows
+ * of EXL3R4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
+#define EXL3I_KS_MAX_ROWS 128
+#define EXL3I_KS_SLAB_ROWS 64   /* the staged-slab form's rows a workgroup (16 EXL3R4D_NT_MT, exl3i_nt.hip.h) */
 
 typedef struct Exl3iGemm {
     Exl3r4dGemm g;   /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */

@@ -2,7 +2,7 @@
 // decode form (T <= 16) and the staged-slab form (T 17 .. EXL3I_KS_MAX_ROWS, the speculative verify's rows), through the
 // plugin ABI on random trellis weights at the trunk shapes. Usage:
 //   test_ks EXL3I.so [--rates 0.5,1,2.5,4,6.5] [--codebooks mad]
-// Per (shape, rate, codebook, T in 1 4 8 16 24 32 48 64): y with the KSPLIT pin at 1 (off) and with the shipped choice
+// Per (shape, rate, codebook, T in 1 4 8 16 24 32 48 64 96 128): y with the KSPLIT pin at 1 (off) and with the shipped choice
 // (auto), bf16 out;
 // reported: the slices, max |y_ks - y_off|, that over max |y_off| (rel), and the count of bf16 values that differ.
 // Checks: rel <= 2^-7 (a few bf16 ulps at the output's scale: one f32 reorder of a K-long sum), the KS run byte-identical
@@ -147,8 +147,9 @@ int main(int argc, char** argv) {
             // the slices the shipped rule picks (nt.c ks_slices, repeated here for the report)
             const int nkb = s.K / 128, cbs_ = s.N / 128;
             std::vector<uint16_t> ks1;
-            for (int T : { 1, 4, 8, 16, 24, 32, 48, 64 }) {
-                int ksn = ((T > 16 ? 320 : 512) + cbs_ - 1) / cbs_;   // nt.c EXL3I_KS_WG_MT / EXL3I_KS_WG
+            for (int T : { 1, 4, 8, 16, 24, 32, 48, 64, 96, 128 }) {
+                const int wgs = cbs_ * (T > 16 ? (T + 63) / 64 : 1);   // a slice's workgroups (the slab form's rows of 64)
+                int ksn = ((T > 16 ? 320 : 512) + wgs - 1) / wgs;   // nt.c EXL3I_KS_WG_MT / EXL3I_KS_WG
                 ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : 2)), 32);   // EXL3I_KS_MT_BLOCKS
                 if (ksn < 2) ksn = 1;
                 const auto off = run(T, 1, 1)[0];

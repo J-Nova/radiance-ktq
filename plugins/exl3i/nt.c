@@ -106,7 +106,8 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
 static int ks_slices(int64_t T, int64_t N, int64_t K) {
     const int64_t force = exl3i_pins[EXL3I_PIN_KSPLIT], wg = T > 16 ? EXL3I_KS_WG_MT : EXL3I_KS_WG;
     if (T > EXL3I_KS_MAX_ROWS || T < 1) return 1;
-    const int64_t nkb = K / 128, cbs = N / 128;
+    /* the workgroups of one slice: the column blocks, x the slab form's workgroup rows */
+    const int64_t nkb = K / 128, cbs = N / 128 * (T > 16 ? (T + EXL3I_KS_SLAB_ROWS - 1) / EXL3I_KS_SLAB_ROWS : 1);
     int64_t s = force > 0 ? force : cbs > 0 ? (wg + cbs - 1) / cbs : 1;
     if (s > nkb / (T > 16 ? EXL3I_KS_MT_BLOCKS : 2)) s = nkb / (T > 16 ? EXL3I_KS_MT_BLOCKS : 2);
     if (s > 32) s = 32;

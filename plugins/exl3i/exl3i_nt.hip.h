@@ -96,6 +96,7 @@ static_assert(sizeof(Exl3r4dGemm) <= RAD_CHAIN_KARG_OFF, "Exl3r4dGemm must fit b
 #ifndef EXL3R4D_NT_MT
 #define EXL3R4D_NT_MT 4
 #endif
+static_assert(16 * EXL3R4D_NT_MT == EXL3I_KS_SLAB_ROWS, "nt.c's KS slices count the slab form's workgroup rows");
 // ALDS (prefill form): the activation slab [16 MT rows][64 features] staged once a workgroup in LDS (coalesced 16-B
 // loads, double-buffered, one barrier a slab) instead of each wave loading the same fragments from global -- the 4
 // waves of a workgroup read identical A, and a 16-row fragment load uses a quarter of each line. Same values, same
@@ -424,9 +425,11 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     for (int j = 0; j < NPW; j++) acc[0][j] *= step;
   }
   if constexpr (KS) {
-    // this slice's raw sums: lane (row 16 t + nl of the run, columns 16 tile + 8 h + e of the block), only the run's rows
-    const int nrun = r1 - rc, N = w.rows;
-    float* const pz = kpart + (size_t)blockIdx.z * nrun * N;
+    // this slice's raw sums: lane (row rc + 16 t + nl, columns 16 tile + 8 h + e of the block) of [ksn][T][N], the run's
+    // rows only; the counter is the (column block, workgroup row)'s
+    const int nrun = r1 - rc, N = w.rows, T = p.T;
+    unsigned* const kc = kctr + cb + (int)blockIdx.y * (N / 128);
+    float* const pz = kpart + ((size_t)blockIdx.z * T + rc) * N;
 #pragma unroll
     for (int t = 0; t < MT; t++)
 #pragma unroll
@@ -440,10 +443,10 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     __threadfence();
     __syncthreads();
     if (tid == 0)
-      *s_arrived = __hip_atomic_fetch_add(&kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+      *s_arrived = __hip_atomic_fetch_add(kc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
     if (*s_arrived != (unsigned)ksn - 1u) return;   // workgroup-uniform
-    if (tid == 0) __hip_atomic_store(&kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (tid == 0) __hip_atomic_store(kc, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __threadfence();
 #pragma unroll
     for (int t = 0; t < MT; t++)
@@ -453,7 +456,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
         if (16 * t + nl < nrun)
           for (int z = 0; z < ksn; z++) {
             const float* const d =
-                kpart + ((size_t)z * nrun + 16 * t + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
+                kpart + ((size_t)z * T + rc + 16 * t + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
             const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
             s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
           }
@@ -709,7 +712,7 @@ template <class R, class CH>
 static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot, bool pre) {
   if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1) {
     if (npw != 2 || dot) return nullptr;
-    if (ks)   // the staged-slab form split across workgroups (EXL3I_KS_MAX_ROWS rows, one row group)
+    if (ks)   // the staged-slab form split across workgroups (EXL3I_KS_MAX_ROWS rows, one row group a workgroup)
       return EXL3R4D_NT_RG == 1 ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, 1, true, false, CH> : nullptr;
     return (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>;
   }
@@ -783,9 +786,9 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
-  // and the staged-slab form at up to EXL3I_KS_MAX_ROWS rows (one workgroup row: its slices own the whole run)
-  bool ks = (mt == 1 ? a->T <= 16 : a->T <= EXL3I_KS_MAX_ROWS && a->T <= rows_wg && rg == 1) && qa->ksn > 1 && qa->part &&
-            a->y_cols / 128 <= EXL3I_KCTR_N;
+  // and the staged-slab form at up to EXL3I_KS_MAX_ROWS rows (a counter a column block and workgroup row)
+  bool ks = (mt == 1 ? a->T <= 16 : a->T <= EXL3I_KS_MAX_ROWS && rg == 1) && qa->ksn > 1 && qa->part &&
+            (int64_t)(a->y_cols / 128) * ((a->T + rows_wg - 1) / rows_wg) <= EXL3I_KCTR_N;
   if (ks && !(q.kctr = exl3i_kctr_for(stream, a->y))) ks = false;   // no counter block: the unsplit form
   // DOT: one row (the test pin EXL3I_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !exl3i_pins[EXL3I_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
