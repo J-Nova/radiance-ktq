@@ -93,17 +93,22 @@ static int geom(const RadArgs* a, Exl3iGeom* g, const RadTensor** x, const RadTe
     return RAD_OK;
 }
 
-/* KS (exl3i_dev.h): K slices across workgroups for a launch of T <= 16 rows, from the weight's shape alone (so the
- * scratch hook and the launch agree): enough slices that the grid has about EXL3I_KS_WG workgroups (N / 128 a slice;
- * 0 = off), each slice at least two 128-feature blocks, at most 32 slices. The test pin EXL3I_PIN_KSPLIT forces n
- * slices (1: off). The partial sums take ksn T N f32 past the GSCR region. */
+/* KS (exl3i_dev.h): K slices across workgroups for a launch of T <= EXL3I_KS_MAX_ROWS rows, from the weight's shape and
+ * T's band alone (so the scratch hook and the launch agree): enough slices that the grid has about EXL3I_KS_WG
+ * workgroups (N / 128 a slice; 0 = off), each slice at least two 128-feature blocks, at most 32 slices. Past 16 rows (the
+ * staged-slab form, the speculative verify's rows) about EXL3I_KS_WG_MT workgroups of at least EXL3I_KS_MT_BLOCKS blocks
+ * (gfx1201, T 24..64, K2, slices swept per shape: within 5 % of each shape's best; down 290 -> 164 us, attn_k / v
+ * 75 -> 31, gate_up's two slices 302 -> 272). The test pin EXL3I_PIN_KSPLIT forces n slices (1: off). The partial
+ * sums take ksn T N f32 past the GSCR region. */
 #define EXL3I_KS_WG 512
+#define EXL3I_KS_WG_MT 320
+#define EXL3I_KS_MT_BLOCKS 5
 static int ks_slices(int64_t T, int64_t N, int64_t K) {
-    const int64_t force = exl3i_pins[EXL3I_PIN_KSPLIT], wg = EXL3I_KS_WG;
-    if (T > 16 || T < 1) return 1;
+    const int64_t force = exl3i_pins[EXL3I_PIN_KSPLIT], wg = T > 16 ? EXL3I_KS_WG_MT : EXL3I_KS_WG;
+    if (T > EXL3I_KS_MAX_ROWS || T < 1) return 1;
     const int64_t nkb = K / 128, cbs = N / 128;
     int64_t s = force > 0 ? force : cbs > 0 ? (wg + cbs - 1) / cbs : 1;
-    if (s > nkb / 2) s = nkb / 2;
+    if (s > nkb / (T > 16 ? EXL3I_KS_MT_BLOCKS : 2)) s = nkb / (T > 16 ? EXL3I_KS_MT_BLOCKS : 2);
     if (s > 32) s = 32;
     return s < 2 ? 1 : (int)s;
 }
@@ -331,9 +336,11 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
 }
 
-/* At most 16 rows, room for KS's partial sums past the region (at the declared M, which bounds a launch's T). */
+/* Room for KS's partial sums past the region at the most rows a launch in the band can split at: the declared M (which
+ * bounds a launch's T) up to EXL3I_KS_MAX_ROWS. */
 static int64_t ks_scratch(const Exl3iGeom* g, int64_t total) {
-    const int64_t kb = ks_bytes(g->M, g->N, g->K), need = region_bytes(g->M, g->K) + kb;
+    const int64_t T = g->M < EXL3I_KS_MAX_ROWS ? g->M : EXL3I_KS_MAX_ROWS;
+    const int64_t kb = ks_bytes(T, g->N, g->K), need = region_bytes(T, g->K) + kb;
     return kb > 0 && need > total ? need : total;
 }
 

@@ -1,7 +1,9 @@
-// test_ks.hip -- the decode form's K split across workgroups (KS, exl3i_nt.hip.h / nt.c ks_slices) against the unsplit
-// nt_pass, through the plugin ABI on random trellis weights at the trunk shapes. Usage:
+// test_ks.hip -- the K split across workgroups (KS, exl3i_nt.hip.h / nt.c ks_slices) against the unsplit nt_pass: the
+// decode form (T <= 16) and the staged-slab form (T 17 .. EXL3I_KS_MAX_ROWS, the speculative verify's rows), through the
+// plugin ABI on random trellis weights at the trunk shapes. Usage:
 //   test_ks EXL3I.so [--rates 0.5,1,2.5,4,6.5] [--codebooks mad]
-// Per (shape, rate, codebook, T in 1 4 8 16): y with the KSPLIT pin at 1 (off) and with the shipped choice (auto), bf16 out;
+// Per (shape, rate, codebook, T in 1 4 8 16 24 32 48 64): y with the KSPLIT pin at 1 (off) and with the shipped choice
+// (auto), bf16 out;
 // reported: the slices, max |y_ks - y_off|, that over max |y_off| (rel), and the count of bf16 values that differ.
 // Checks: rel <= 2^-7 (a few bf16 ulps at the output's scale: one f32 reorder of a K-long sum), the KS run byte-identical
 // when repeated 20 times back to back (the slice-order reduce; the counters reset by each launch), and the T = 1 row of
@@ -9,6 +11,7 @@
 // at T 1 the DOT form (four v_dot2 a tile) against the WMMA form (the DEC_DOT_OFF pin), KS off and on. Last line PASS / FAIL.
 #include <hip/hip_runtime.h>
 #include "exl3i.h"
+#include "exl3i_dev.h"   // EXL3I_KS_MAX_ROWS
 #include "exl3i_decode.h"
 #include "exl3i_pin.h"
 
@@ -100,10 +103,10 @@ int main(int argc, char** argv) {
             };
             suh = vec(s.K); svh = vec(s.N);
             if (s.stacked) suh1 = vec(s.K);
-            HIPCHECK(hipMalloc(&x, (size_t)16 * s.K * 2));
-            HIPCHECK(hipMalloc(&y, (size_t)16 * s.N * 2));
+            HIPCHECK(hipMalloc(&x, (size_t)EXL3I_KS_MAX_ROWS * s.K * 2));
+            HIPCHECK(hipMalloc(&y, (size_t)EXL3I_KS_MAX_ROWS * s.N * 2));
             {
-                std::vector<uint16_t> hx((size_t)16 * s.K);
+                std::vector<uint16_t> hx((size_t)EXL3I_KS_MAX_ROWS * s.K);
                 for (auto& v : hx) { float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f; uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
                 HIPCHECK(hipMemcpy(x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice));
             }
@@ -139,11 +142,11 @@ int main(int argc, char** argv) {
             };
             // the slices the shipped rule picks (nt.c ks_slices, repeated here for the report)
             const int nkb = s.K / 128, cbs_ = s.N / 128;
-            int ksn = (512 + cbs_ - 1) / cbs_;   // nt.c EXL3I_KS_WG
-            ksn = std::min(std::min(ksn, nkb / 2), 32);
-            if (ksn < 2) ksn = 1;
             std::vector<uint16_t> ks1;
-            for (int T : { 1, 4, 8, 16 }) {
+            for (int T : { 1, 4, 8, 16, 24, 32, 48, 64 }) {
+                int ksn = ((T > 16 ? 320 : 512) + cbs_ - 1) / cbs_;   // nt.c EXL3I_KS_WG_MT / EXL3I_KS_WG
+                ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : 2)), 32);   // EXL3I_KS_MT_BLOCKS
+                if (ksn < 2) ksn = 1;
                 const auto off = run(T, 1, 1)[0];
                 const auto on = run(T, 0, 20);
                 double mx = 0, ref = 0;
@@ -161,7 +164,7 @@ int main(int argc, char** argv) {
                 for (auto& o : on) rep_ok &= o == on[0];
                 if (T == 1) ks1 = on[0];
                 bool row_ok = T == 1 || std::equal(ks1.begin(), ks1.end(), on[0].begin());
-                if (!row_ok) {   // DOT: T 1 sums in another order than T 4's WMMA; within the bound instead
+                if (!row_ok) {   // DOT: T 1 sums in another order than T 4's WMMA (past 16 rows: fp16 values, not DQ's); within the bound
                     double m2 = 0, r2 = 0;
                     for (size_t i = 0; i < ks1.size(); ++i) { m2 = std::max(m2, (double)std::fabs(bf2f(ks1[i]) - bf2f(on[0][i]))); r2 = std::max(r2, (double)std::fabs(bf2f(ks1[i]))); }
                     row_ok = m2 <= r2 / 128;

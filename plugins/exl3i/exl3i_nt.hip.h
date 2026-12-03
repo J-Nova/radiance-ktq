@@ -115,6 +115,16 @@ static_assert(sizeof(Exl3r4dGemm) <= RAD_CHAIN_KARG_OFF, "Exl3r4dGemm must fit b
 #define EXL3R4D_NT_KC 4                       // k steps a slab (64 features)
 #define EXL3R4D_NT_AP (16 * EXL3R4D_NT_KC + 8)  // the slab's LDS row pitch, halfs (+16 B against bank conflicts)
 
+// The dense kernel's dynamic LDS at mt tiles and rg row groups: the epilogue's tiles (8 KB, 16 KB a row group past one) and
+// the slab form's two staging buffers, which the tiles reuse; KS's arrival word sits in 16 more bytes past them. No static
+// __shared__ in these kernels: a static word ahead of the dynamic region ran the slab form's K loop 3x slower on gfx1201
+// (w256: the same instructions, down T 64 in two slices 690 vs 201 us).
+static __host__ __device__ constexpr int exl3i_nt_lds_bytes(int mt, int rg) {
+  const int slab = mt > 1 && EXL3R4D_NT_ALDS ? 2 * 16 * mt * rg * EXL3R4D_NT_AP * 2 : 0;
+  const int tiles = mt > 1 && EXL3R4D_NT_ALDS && rg > 1 ? 16384 * rg : mt > 1 && EXL3R4D_NT_ALDS ? 16384 : 8 * 256 * 4;
+  return slab > tiles ? slab : tiles;
+}
+
 // KS (decode, MT 1, no PREP): this workgroup is K slice blockIdx.z of ksn -- it rotates and multiplies only its slice's
 // 128-feature blocks [nkb z / ksn, nkb (z + 1) / ksn), writes its raw sums to kpart, and the last of the column
 // block's ksn workgroups to arrive (kctr[blockIdx.x]) sums every slice's in slice order (so the bits do not depend on
@@ -133,7 +143,8 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
   static_assert(RG == 1 || (PREP && EXL3R4D_NT_ALDS), "row groups are the staged-slab form's");
-  static_assert(!KS || (MT == 1 && !PREP && RG == 1), "the K split across workgroups is the decode form's");
+  static_assert(!KS || (RG == 1 && (MT == 1 ? !PREP : (PREP && EXL3R4D_NT_ALDS))),
+                "the K split across workgroups: the decode form, or the staged-slab form at one row group");
   static_assert(!DOT || (MT == 1 && !PREP && RG == 1), "DOT is the decode form's");
   constexpr int WVC = 8 / NPW;           // waves a row group (the 128 columns)
   const int rg = RG > 1 ? wave / WVC : 0, wc = RG > 1 ? wave % WVC : wave;
@@ -301,7 +312,7 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     _Float16* const abuf = (_Float16*)lds;          // [2][16 MT][AP] (the epilogue reuses it after the loop)
     constexpr int nth = WVC * RG * WAVE32;
     constexpr int NLD = (ROWS * KC * 2 + nth - 1) / nth;   // 16-B loads a thread
-    const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols;
+    const _Float16* const xrow = (const _Float16*)p.xr + (size_t)mat_a * w.cols + (size_t)ks0 * 16;   // KS: the slice's
     v4u stg[NLD];
     auto slab_load = [&](int c) {
 #pragma unroll
@@ -409,36 +420,41 @@ static __device__ __forceinline__ void nt_pass(const Exl3r4dGemm& p, const Plane
     for (int j = 0; j < NPW; j++) acc[0][j] *= step;
   }
   if constexpr (KS) {
-    // this slice's raw sums: lane (row nl, columns 16 tile + 8 h + e of the block), only the run's rows
+    // this slice's raw sums: lane (row 16 t + nl of the run, columns 16 tile + 8 h + e of the block), only the run's rows
     const int nrun = r1 - rc, N = w.rows;
     float* const pz = kpart + (size_t)blockIdx.z * nrun * N;
 #pragma unroll
-    for (int j = 0; j < NPW; j++)
-      if (nl < nrun) {
-        float* const d = pz + (size_t)nl * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
-        *(v4f*)d = (v4f){acc[0][j][0], acc[0][j][1], acc[0][j][2], acc[0][j][3]};
-        *(v4f*)(d + 4) = (v4f){acc[0][j][4], acc[0][j][5], acc[0][j][6], acc[0][j][7]};
-      }
-    __shared__ unsigned s_arrived;
+    for (int t = 0; t < MT; t++)
+#pragma unroll
+      for (int j = 0; j < NPW; j++)
+        if (16 * t + nl < nrun) {
+          float* const d = pz + (size_t)(16 * t + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
+          *(v4f*)d = (v4f){acc[t][j][0], acc[t][j][1], acc[t][j][2], acc[t][j][3]};
+          *(v4f*)(d + 4) = (v4f){acc[t][j][4], acc[t][j][5], acc[t][j][6], acc[t][j][7]};
+        }
+    unsigned* const s_arrived = (unsigned*)lds + exl3i_nt_lds_bytes(MT, RG) / 4;   // past the tiles (the launch's + 16 B)
     __threadfence();
     __syncthreads();
     if (tid == 0)
-      s_arrived = __hip_atomic_fetch_add(&kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+      *s_arrived = __hip_atomic_fetch_add(&kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
-    if (s_arrived != (unsigned)ksn - 1u) return;   // workgroup-uniform
+    if (*s_arrived != (unsigned)ksn - 1u) return;   // workgroup-uniform
     if (tid == 0) __hip_atomic_store(&kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __threadfence();
 #pragma unroll
-    for (int j = 0; j < NPW; j++) {
-      v8f s = (v8f)(0.f);
-      if (nl < nrun)
-        for (int z = 0; z < ksn; z++) {
-          const float* const d = kpart + ((size_t)z * nrun + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
-          const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
-          s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
-        }
-      acc[0][j] = s;
-    }
+    for (int t = 0; t < MT; t++)
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        v8f s = (v8f)(0.f);
+        if (16 * t + nl < nrun)
+          for (int z = 0; z < ksn; z++) {
+            const float* const d =
+                kpart + ((size_t)z * nrun + 16 * t + nl) * N + cb * 128 + 16 * (col_local * NPW + j) + 8 * h;
+            const v4f a = *(const v4f*)d, b = *(const v4f*)(d + 4);
+            s += (v8f){a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]};
+          }
+        acc[t][j] = s;
+      }
   }
 #pragma unroll
   for (int t = 0; t < MT; t++) {
@@ -687,9 +703,12 @@ static inline unsigned* exl3i_kctr_for(void* stream, const void* key) {
 
 template <class R, class CH>
 static const void* nt_fn_ch(int npw, int mt, bool ks, bool dot) {
-  if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1)
-    return npw == 2 && !ks && !dot ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>
-                                   : nullptr;
+  if (mt == EXL3R4D_NT_MT && EXL3R4D_NT_MT != 1) {
+    if (npw != 2 || dot) return nullptr;
+    if (ks)   // the staged-slab form split across workgroups (EXL3I_KS_MAX_ROWS rows, one row group)
+      return EXL3R4D_NT_RG == 1 ? (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, 1, true, false, CH> : nullptr;
+    return (const void*)exl3i_gemm_nt_kernel<R, 2, EXL3R4D_NT_MT, true, EXL3R4D_NT_RG, false, false, CH>;
+  }
   if (mt != 1) return nullptr;
   if (dot) {   // the shipped arm's NPW only
     if (npw != 2) return nullptr;
@@ -728,7 +747,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   if (sk != 1) return RAD_E_UNSUPPORTED;   // first pass: the split-K 1 form (the fit logic is the tuning arm)
   const int wv = 8 / npw;
   const int K = a->cls[0].cols;
-  int64_t smem = 8 * 256 * 4;   // the epilogue's tiles (one matrix, split-K 1)
+  int64_t smem = 0;   // exl3i_nt_lds_bytes (below, once mt and rg are known) and KS's arrival word
   // MT: one 16-row tile a workgroup at decode, EXL3R4D_NT_MT of them past 16 rows (NPW 2, the shipped arm)
   const int mt = a->T > 16 && npw == 2 ? EXL3R4D_NT_MT : 1;
   const int rg = mt > 1 ? EXL3R4D_NT_RG : 1;   // EXL3R4D_NT_RG builds 1: both arms agree today; a shape that regroups sets it, and mt > 1 selects it then
@@ -743,7 +762,9 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
   void* qargs[] = {&q};   // the nt and wdec kernels: the block and the rate
   // KS: the decode form's K split across workgroups (nt.c chose ksn and placed the partial sums)
-  bool ks = mt == 1 && a->T <= 16 && qa->ksn > 1 && qa->part && a->y_cols / 128 <= EXL3I_KCTR_N;
+  // and the staged-slab form at up to EXL3I_KS_MAX_ROWS rows (one workgroup row: its slices own the whole run)
+  bool ks = (mt == 1 ? a->T <= 16 : a->T <= EXL3I_KS_MAX_ROWS && a->T <= rows_wg && rg == 1) && qa->ksn > 1 && qa->part &&
+            a->y_cols / 128 <= EXL3I_KCTR_N;
   if (ks && !(q.kctr = exl3i_kctr_for(stream, a->y))) ks = false;   // no counter block: the unsplit form
   // DOT: one row (the test pin EXL3I_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !exl3i_pins[EXL3I_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
@@ -781,11 +802,7 @@ static int exl3i_launch_t(const Exl3iGemm* qa, int npw, void* stream) {
     return RAD_OK;
   }
 #endif
-  if (mt > 1 && EXL3R4D_NT_ALDS) {   // the slab's two buffers (the epilogue's tiles reuse them)
-    const int64_t slab = 2LL * 16 * mt * rg * EXL3R4D_NT_AP * 2;
-    if (smem < slab) smem = slab;
-    if (smem < 16384LL * rg) smem = 16384LL * rg;   // each row group's epilogue tiles
-  }
+  smem = exl3i_nt_lds_bytes(mt, rg) + 16;
   if (mt > 1) {   // the prefill form: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;

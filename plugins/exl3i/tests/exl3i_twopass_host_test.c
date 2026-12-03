@@ -420,9 +420,11 @@ static void test_plan(void) {
             {
                 Exl3iA8Plan q;
                 exl3i_a8_plan(M, sh->N, sh->K, sh->N % 256 == 0, 128, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &q);
-                /* at M <= 16 the decode form's K split (KS) adds its partial sums, at most 32 slices of M x N f32 */
-                bad += M > 16 ? hook != q.total || hook < p.total
-                              : hook < q.total || hook > q.total + 32LL * M * sh->N * 4 || hook < p.total;
+                /* the K split (KS, up to EXL3I_KS_MAX_ROWS rows) adds its partial sums past the rows' region at the band's
+                 * splittable rows Tk = min(M, EXL3I_KS_MAX_ROWS): at most 32 slices of Tk x N f32 */
+                const int64_t Tk = M < EXL3I_KS_MAX_ROWS ? M : EXL3I_KS_MAX_ROWS;
+                const int64_t ks_max = exl3i_a8_align(Tk * 2 * sh->K * 2) + 32LL * Tk * sh->N * 4;
+                bad += hook < q.total || hook > (ks_max > q.total ? ks_max : q.total) || hook < p.total;
             }
             if (hook > worst) worst = hook;
             if (M == 512 || M == 2048 || M == 4096)

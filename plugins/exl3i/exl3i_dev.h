@@ -9,14 +9,18 @@
 extern "C" {
 #endif
 
+/* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (one workgroup
+ * row of EXL3R4D_NT_MT tiles: the speculative verify's 17 .. 64 rows) */
+#define EXL3I_KS_MAX_ROWS 64
+
 typedef struct Exl3iGemm {
     Exl3r4dGemm g;   /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
     int32_t     m;   /* rate m / 16 */
     int32_t     cb;  /* EXL3I_CB_* */
-    /* KS (decode, T <= 16): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup writes
-     * its raw f32 sums [ksn][T][N] to part (scratch past the GSCR region), the last of a column block's ksn to arrive
-     * (ctr, the launch's stream's counter block, zero at entry and reset by that workgroup) sums them in slice order and
-     * runs the epilogue. nt.c sets ksn and part (exl3i_ks_slices), the device side's launch kctr. */
+    /* KS (T <= EXL3I_KS_MAX_ROWS): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup
+     * writes its raw f32 sums [ksn][T][N] to part (scratch past the GSCR region), the last of a column block's ksn to
+     * arrive (ctr, the launch's stream's counter block, zero at entry and reset by that workgroup) sums them in slice
+     * order and runs the epilogue. nt.c sets ksn and part (exl3i_ks_slices), the device side's launch kctr. */
     int32_t     ksn;
     float*      part;
     unsigned*   kctr;
