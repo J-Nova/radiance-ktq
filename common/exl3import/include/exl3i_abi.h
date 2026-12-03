@@ -77,8 +77,9 @@ enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 7, EXL3I_AQ_X2 = 8, EXL3I
 /* exl3i_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul) */
 enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3,
        EXL3I_AQ_PRE_GELU_MUL = 4, EXL3I_AQ_PRE_SIGMOID_MUL = 5 };
-/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h EXL3I_A8_MIN_ROWS) */
-#define EXL3I_AQ_MIN_ROWS 512
+/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h EXL3I_A8_MIN_ROWS, 129 since the A8
+ * path took the 129..511-row launches; an exl3i whose threshold is higher refuses aq below it) */
+#define EXL3I_AQ_MIN_ROWS 129
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
 static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }
