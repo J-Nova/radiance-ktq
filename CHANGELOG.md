@@ -2,28 +2,31 @@
 
 All notable changes to `radiance-exl3-oot` are documented in this file.
 
-## Unreleased
+## exl3-2.4.1-r3.2 (2026-12-03)
 
 ### Added
-- Added `tools/smoke_docker_oot.sh` to verify all 11 OOT plugins on stock `stilldeadcode/radiance:2.4.1` in bind-mount and `Dockerfile.overlay` runtime modes (`--user 1000:1000`, `rad-info --plugins`, `rad-schemas`, `radiance --help`, and `--dry-run`).
-- Added parameterized GPU check scripts `tools/gpu_check_kda_fusion.sh` (bailing KDA projection parity and speed across Unfused / Fg / QkvFg) and `tools/gpu_check_chaining_matrix.sh` (ABI 46 kernel chaining GPU ctests and `c1`/`c8` decode A/B checks), both with `--dry-run` support.
-- Added `plugins/hyv4flash_exl3/tests/hyv4flash_test.cpp` covering `rad_fake` `declare`/`step` across text trunk (`u5` trellis, `i8`, `bf16`), routed EXL3 MoE, Engram (`fp8_e4m3`), DFly2 (`IQ8R`), `kv_stream_ok` streaming, `HcProject` control vectors, and `pass_key()` edge cases.
-- Added host unit tests for `--weight-prefetch`, `--draft-coupling on` (coupled walks and unsupported-drafter refusals), and `rad_arch_probe()` capability assertions across all 7 architecture plugin test suites (`qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `hyv4flash`, `ricursive_exl3`).
+- **X-07 `i8` latent KV cache for Hy4-flash on stock ABI 46 (Issue #4):** Enabled `--kv-cache-dtype i8` for `hyv4flash` on unmodified stock Radiance `v2.4.1` without core patches (`kv_latent_sparse` `656 B/row` WHT-128 rotated int8 latent + BF16 RoPE, `8.44 KiB/token`, `351,540` tokens in `3.04 GiB` VRAM per card at TP2, `1,048,588` tokens in `8.71 GiB` VRAM per card at TP4, `1.99M` tokens in `16 GiB` host prefix cache, full-vocab 160-doc KL `0.012835` vs BF16 KV `0.012707`, top-1 `96.714%` vs `96.706%`).
+- **Width-sharded EXL3-V3 MoE across 4 architectures:** Enabled per-rank width-sharded `gate_up` (`RAD_SHARD_ROW` with `row_parts`) and `down` (`RAD_SHARD_COL`) in `exl3i` (`moe.c`), `rad_block_moe_q_exl3.h`, `hyv4flash`, `qwen35moe_exl3`, `bailing_exl3`, and `nemotronh_exl3` whenever `n_ff_exp` divides `128 * world`, with `RADIANCE_EXPERTS_WHOLE=1` / `RADIANCE_HY4_EXPERTS_WHOLE=1` fallbacks.
+- **New `exl3i` MoE decode and prefill kernels:** Added `mad` `sudot4` byte-sum `dot_run` GEMV (`kDotRows=2`, `0` VGPR spills), INT8 WMMA (`wmma_i32_16x16x16_iu8`) MoE tile (`-19.4%` to `-26.9%` at `M=64`), unified empirical `(W_moe, T, m)` `auto` selector (`EXL3I_MOE_MODE=auto|f16|dot|i8`), deduplicated decode `moe_rotate`, and dropped the decode `exl3i_moe_units_kernel` launch via direct LDS run scan.
+- **Verification and test coverage:** Added `tools/smoke_docker_oot.sh` (bind-mount and `Dockerfile.overlay` checks on unmodified `stilldeadcode/radiance:2.4.1`), `tools/gpu_check_kda_fusion.sh`, `tools/gpu_check_chaining_matrix.sh`, `plugins/hyv4flash_exl3/tests/hyv4flash_test.cpp`, `test_moe --bench` microbenchmark and multi-mode parity/boundary regressions, and `--weight-prefetch` / `--draft-coupling` / `rad_arch_probe()` host tests across all 7 architecture plugins.
 
-### Changed
-- Updated `examples/hy4-flash-tp2.yaml`, `examples/hy4-flash-tp4.yaml`, `examples/README.md`, and `plugins/libr4d_hy4flash/README.md` to specify `libr4d_hy4flash,libr4d,libavx,exl3i` ahead of Phase A pruning, while keeping all 124 existing stock ops in `libr4d_hy4flash.so` intact for backward compatibility.
-- Wired `pf_weight` / `prefetch_beside` (`--weight-prefetch`) on multi-rank runs across `bailing_exl3` (KDA, MLA, dense MLP, MoE), `nemotronh_exl3` (Mamba2, Attention, LatentMoE, LiLiCorr), and `ricursive_exl3` (Attention, MLP, DFlash2).
-- Wired `--draft-coupling on` across `qwen35_exl3` / `qwen35moe_exl3` (`MtpHeadEXL3` serial MTP), `gemma4_exl3` (`DFlash2`), `bailing_exl3` (`BailingMtpExl3` serial MTP), and `ricursive_exl3` (`DFlash2`); `DFlash1`, Gemma4 assistant heads, and `nemotronh_exl3` (`LiLiCorr`) refuse `--draft-coupling on` cleanly with `RAD_E_UNSUPPORTED`.
-- Removed dead fork leftovers from `plugins/hyv4flash_exl3`: deleted `hyv4flash_calib.h` and calibration hooks, dead routed-expert `kArmE4M3`/`kArmI8`/`expert_iqr` paths, dead `eg_pf` host prefetch buffers, and unreachable `s.kv_i8` branches, while keeping `(hyv4flash, "")` and existing `hy4-flash-exl3-v3-m*.rad` trunk (`u5` trellis, `i8`, `bf16`), Engram (`fp8_e4m3`), DFly2 (`IQ8R`), and routed EXL3-V3 (`exl3i`) paths intact.
+### Performance
+- **Hy4-flash EXL3-V3 (`m350`, unmodified `stilldeadcode/radiance:2.4.1`, 230 W):**
+  - **TP4 (`all_vram`, width-sharded `W=384`, X-07 `i8` KV, DFly2 depth 5 + coupling):** `238.42 tok/s` `c1` coding (`reasoning_effort: none`, 3/3 bit-exact), `162.54 tok/s` `c1` coding (`thinking: high`), `771.16 tok/s` `c8` wall aggregate (`533.71 tok/s` thinking), `4,212 tok/s` `pp8k`, `1,048,588` KV tokens in VRAM.
+  - **TP2 (`pin 0.72`, `host-pool-mib: 18500`, X-07 `i8` KV, K-19 `moe_gather_inv_i8g`, width-sharded `W=768`):** `96.18 tok/s` `c1` coding, `295.93 tok/s` `c8` wall aggregate (`+25.6%` over `r3.1` EP BF16 KV baseline `235.55 tok/s`), `2.93x` faster `4.5K` prefix-cache hit (`2.34 s -> 0.80 s`).
+- **Ornith-1.5-35B-A3B EXL3-V3 (2x / 1x R9700, 230 W, `kv-cache-dtype: i8`):**
+  - **K4.5v + MTP (`depth 3`, `--draft-coupling on`):** `311.75 tok/s` `c1` coding (max `312.75`, `+3.3%` vs EP `f16`) and `982.93 tok/s` `c8` aggregate at TP2; `210.10 tok/s` `c1` and `663.22 tok/s` `c8` at TP1.
+  - **K4.5 + DFlash v1 (`block_size=16`, `depth 15`):** `265.89 tok/s` `c1` coding, `236.72 tok/s` `c1` reasoning (`+17.8%` vs EP `f16`), and `751.25 tok/s` `c8` aggregate (`+5.5%` vs EP `f16`) at TP2; `183.96 tok/s` `c1` and `502.41 tok/s` `c8` at TP1.
+- **K-19 `moe_gather_inv_i8g` fusion:** Eliminated `41` `had_quant_act_i8g` launches/step in `hyv4flash` (`RADIANCE_HY4_FUSE_GATHER_Q8=0` fallback).
 
 ### Fixed
-- Fixed `MtpHeadEXL3` BF16 `lm_head` declaration in `qwen35_exl3` to emit `logits_gemm` (`RAD_F32`) instead of `gemm_nt` so `row_topk` receives `f32` logits, and added `draft_pass` bounds guards in `MtpHeadEXL3::step()` and `BailingMtpExl3::step_head()`.
-- Cleared tree drafting (`m.tree`) when `--draft-coupling on` is active in `gemma4_exl3` and `ricursive_exl3` DFlash2 declarations so tree mode and coupled sampling cannot conflict.
-- Added RAII `ProbeReset` cleanup for `probe_model` and rank/slot/null bounds guards in `hyv4flash.cpp` `step()` and `pass_key()`.
-- Hardened `Dockerfile.overlay` (strip dangling symlinks and normalize `0:0` / `a+rX` permissions) and `install.sh` (reject colon-separated `RADIANCE_HOME` without `--home` and guard `[ ! -L ... ]` before `ln -s`).
+- **Ripple-65B-Preview / DFlash2 fixes (PR #3 by `rkcth`):** Masked padded vocab rows (`vocab_real`) on the coarse 2-bit DFlash2 draft head, split hybrid drafter KV into `kv_draft_win` (`window=4096`) and `kv_draft_full` (`training_context=16384`, reclaiming `~2.2 GiB/card`), declared `<think>` chat format in `ricursive_exl3`, added `-ffp-contract=off` for `r4d_valres.hip` and aligned lambda shape dtype to `RAD_F32` in `libr4d_ricursive`, and dropped the redundant int8 `dflash.rerank_head.weight` from `ripple-65b-preview-exl3.recipe`.
+- **RDNA 4 LDS barrier correctness in `exl3i`:** Added `s_wait_dscnt 0` before `s_barrier_signal` in `lds_barrier()` (`exl3r4d_common.hip.h`, `exl3i_8a8.hip.h`).
+- **Stock `v2.4.1` parity and safety fixes:** Wired `pf_weight` / `prefetch_beside` (`--weight-prefetch`) and `--draft-coupling on` across `qwen35_exl3`, `qwen35moe_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, and `ricursive_exl3` (with clean `RAD_E_UNSUPPORTED` refusals on uncoupled drafters); fixed `MtpHeadEXL3` BF16 `lm_head` to emit `logits_gemm` (`RAD_F32`); cleared tree mode when `--draft-coupling on` is active; added `draft_pass`, rank, and slot bounds guards; removed dead calibration and non-EXL3 MoE paths from `hyv4flash`; hardened `Dockerfile.overlay` and `install.sh`.
 
 ### Docs
-- Updated `docs/FEATURE_PARITY.md` (`kv_stream_ok` corrected to `N/A` on dense-attention architectures, `pf_weight` and `--draft-coupling on` updated, `libr4d_hy4flash` config migration noted) and `docs/CLEANUP_AND_OWNERSHIP.md` (Phase A config migration, `hyv4flash_exl3` cleanup status, and probe/unit test coverage across all 7 architecture plugins).
+- Updated `examples/hy4-flash-tp2.yaml`, `examples/hy4-flash-tp4.yaml`, and `examples/README.md` (`kv-cache-dtype: i8`, `spechub` kernel, `max-num-seqs: 8`, `memory.gpu-headroom-mib: 128`, `libr4d` alongside `libr4d_hy4flash`).
+- Updated `README.md`, `docs/FEATURE_PARITY.md`, and `docs/CLEANUP_AND_OWNERSHIP.md`, and added `CONTRIBUTING.md` and `.gitea/PULL_REQUEST_TEMPLATE.md`.
 
 ## exl3-2.4.1-r3.1 (2026-12-02)
 

@@ -3,7 +3,7 @@
 This document tracks feature parity between unmodified stock Radiance `v2.4.1` (Plugin ABI 46) and the out-of-tree plugins in `radiance-exl3-oot`.
 
 Legend:
-- `YES`: Supported and verified in `r2.4.1/r4-stabilize`.
+- `YES`: Supported and verified in `exl3-2.4.1-r3.2`.
 - `NEXT`: Tracked for a follow-up release.
 - `CORE`: Requires upstream Radiance core support (no ABI 46 plugin hook in stock `v2.4.1`).
 - `N/A`: Feature does not apply to this architecture.
@@ -16,7 +16,7 @@ Legend:
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES |
 | ABI 46 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES |
-| KV Cache Quantization (`i8` / `i4r`) | `--kv-cache-dtype` | YES | YES | YES | YES (`bf16`) | YES | YES (`bf16`) | YES |
+| KV Cache Quantization (`i8` / `i4r`) | `--kv-cache-dtype` | YES | YES | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | N/A | N/A | N/A | YES | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES |
@@ -41,7 +41,7 @@ Notes on Section 1:
 | Kernel Capability | Stock `v2.4.1` Reference | OOT Status | Notes |
 |---|---|---|---|
 | EXL3-V3 Dense (`mad`, 1/8 steps) | `plugin/exl3i` | YES | Includes AQ v6 (`exl3i_actq`), T2 prefill, A8 GEMM, byte-sum MAD GEMV |
-| EXL3-V3 MoE (`gate_up`, `down`, `up`) | `plugin/exl3i` (`gate_up`/`down`) | YES | Extended with ungated `moe_exl3_up` (`relu2`), `SideOps` (`shared_side`), `TH_LOAD_NT`, EXL3 shared experts |
+| EXL3-V3 MoE (`gate_up`, `down`, `up`) | `plugin/exl3i` (`gate_up`/`down`) | YES | Extended with ungated `moe_exl3_up` (`relu2`), width-sharded TP2/TP4 experts, `sudot4` byte-sum `dot_run` + INT8 WMMA (`wmma_i32_16x16x16_iu8`) + empirical `auto` dispatch, `SideOps` (`shared_side`), `TH_LOAD_NT`, EXL3 shared experts |
 | ABI 46 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `exl3i`, `libr4d_hy4flash`, and `libr4d_ricursive` (0 bad) |
 | EXL3 Token Embeddings & Rerank | `embed_exl3i`, `embed_tq`, `exl3i_rerank` | YES | Chained decode/verify forms, `vocab_off` supported for TP2/TP4 |
 | Hy4 Disk-Backed `embed_lookup_q` | `libavx` (scalar scale only) | YES | OOT host row in `libr4d_hy4flash` adds per-row `RowScale` + `O_DIRECT` / `pread` without touching stock core |

@@ -37,11 +37,11 @@ Fresh EXL3-V3 quantizations and plugin updates across the full model set are rol
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
 
-Download `radiance-exl3-oot-exl3-2.4.1-r3.1-linux-x86_64-gfx1201.tar.gz` from the Codeberg Release page and unpack it:
+Download `radiance-exl3-oot-exl3-2.4.1-r3.2-linux-x86_64-gfx1201.tar.gz` from the Codeberg Release page and unpack it:
 
 ```bash
 mkdir -p ./oot-plugins
-tar -xzf radiance-exl3-oot-exl3-2.4.1-r3.1-linux-x86_64-gfx1201.tar.gz \
+tar -xzf radiance-exl3-oot-exl3-2.4.1-r3.2-linux-x86_64-gfx1201.tar.gz \
   --strip-components=1 -C ./oot-plugins
 ```
 
@@ -70,7 +70,7 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 ```bash
 # Build directly from the downloaded release tarball
 docker build -f Dockerfile.overlay \
-  --build-arg PLUGIN_SRC=radiance-exl3-oot-exl3-2.4.1-r3.1-linux-x86_64-gfx1201.tar.gz \
+  --build-arg PLUGIN_SRC=radiance-exl3-oot-exl3-2.4.1-r3.2-linux-x86_64-gfx1201.tar.gz \
   -t radiance-exl3:2.4.1 .
 
 # Or build from an unpacked ./oot-plugins directory
@@ -131,6 +131,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 - **[Hero422](https://huggingface.co/Hero422) ([rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, `exl3quant` base, and `qwen35_exl3` dense plugin.
 - **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0) via [Mikael Koskinen](https://github.com/mikoskinen) ([r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving), Apache-2.0)**: Foundational EXL3 MoE contract, reference, device kernels, and `MoeQ` wiring.
 - **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`) and initial `qwen35_exl3` skeleton.
+- **[rkcth](https://codeberg.org/rkcth)**: Ripple-65B / DFlash2 fixes (padded vocab masking, split hybrid drafter KV pools, `<think>` chat format, `r4d_valres` FP32 contract, and `ripple-65b-preview` recipe cleanup).
 - **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree ABI 46 monorepo packaging, `exl3i` ABI v6 extensions, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
 
 ## License
