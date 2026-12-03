@@ -2,7 +2,7 @@
 
 ## Development & Release Workflow
 
-Starting from `exl3-2.4.1-r4`, all plugin development happens publicly on Codeberg through branches, issues, milestones, and pull requests.
+Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Codeberg through branches, issues, milestones, and pull requests.
 
 ### Branches
 
@@ -17,7 +17,7 @@ Starting from `exl3-2.4.1-r4`, all plugin development happens publicly on Codebe
 
 ### Issues, Labels, and Milestones
 
-- Track planned release work under milestones (`exl3-2.4.1-r4`, `backlog`).
+- Track planned release work under milestones (`exl3-2.4.1-r0.4.0`, `backlog`).
 - Open a Draft PR early for larger changes so contributors can see active work and avoid duplicate effort.
 - Use the Markdown issue templates in `.gitea/ISSUE_TEMPLATE/` for bug reports and feature requests.
 
@@ -29,13 +29,17 @@ Starting from `exl3-2.4.1-r4`, all plugin development happens publicly on Codebe
 
 ### Release Cadence and Tags
 
-- `exl3-<radiance>-rN` (for example `exl3-2.4.1-r4`): Planned feature, model, and optimization releases.
-- `exl3-<radiance>-rN.M` (for example `exl3-2.4.1-r3.3`): Targeted bug-fix or regression patches on top of the latest release.
+- `exl3-<radiance>-r<MAJOR>.<MINOR>.<PATCH>` (starting from `exl3-2.4.1-r0.4.0`):
+  - Planned feature, model, and optimization releases bump `MINOR` (for example `exl3-2.4.1-r0.4.0`, `exl3-2.4.1-r0.5.0`).
+  - Targeted bug-fix or regression patches bump `PATCH` (for example `exl3-2.4.1-r0.4.1`).
+  - The same OOT feature set rebuilt for a newer Radiance release keeps its OOT SemVer (for example `exl3-2.4.2-r0.4.1`).
+  - `r1.0.0` marks 1.0 stability of the OOT plugin suite.
+- Every release lists and links all contributing authors in `CHANGELOG.md` and release notes based on git commit authorship.
 - When upstream Radiance moves to a new ABI (for example `v2.5.0`), the previous line can keep an optional `release/<radiance>` maintenance branch while `main` tracks the new Radiance release.
 
 ## Commit Messages (Conventional Commits)
 
-Use Conventional Commits starting from `exl3-2.4.1-r4`:
+Use Conventional Commits starting from `exl3-2.4.1-r0.4.0`:
 
 ```text
 <type>(<scope>): <imperative summary, max 72 chars>

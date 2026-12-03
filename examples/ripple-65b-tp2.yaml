@@ -5,7 +5,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libr4d_ricursive,libavx,exl3i"
+  kernels: "libr4d,libr4d_ricursive,libavx,exl3i,spechub"
 
 models:
   ripple-65b-exl3:
@@ -17,6 +17,6 @@ models:
     max-model-len: 131072
     max-num-seqs: 8
     max-num-batched-tokens: 4096
+    # DFlash2 trained block is 16 (depth 15); draft-coupling caps at depth <= 8 on stock v2.4.1.
     num-speculative-tokens: auto
-    draft-coupling: on
     draft-window: adaptive

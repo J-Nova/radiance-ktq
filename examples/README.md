@@ -10,7 +10,7 @@ Copy the YAML file for your model family, update the `model:` path (and `tp:` / 
 | `gemma4-tp2.yaml` | Gemma 4 Dense / 26B-A4B MoE EXL3 | `libr4d,libavx,exl3i` | Preserves BF16 vision and audio towers |
 | `ling-air-vl-tp2.yaml` | Ling-3.0 / LingSante Air VL EXL3 | `libr4d,libavx,exl3i` | Supports TP2, EXL3 shared experts, fused KDA, serial MTP, and Air VL vision tower |
 | `nemotronh-tp2.yaml` | Nemotron-H / Bolt 74B-A9B EXL3 | `libr4d,libavx,exl3i` | Hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) |
-| `ripple-65b-tp2.yaml` | Ricursive Ripple-65B-Preview EXL3 | `libr4d,libr4d_ricursive,libavx,exl3i` | Hybrid 4:1 GQA10 + ValRes + gated attention + DFlash2 (`exl3-2.4.1-r3`) |
+| `ripple-65b-tp2.yaml` | Ricursive Ripple-65B-Preview EXL3 | `libr4d,libr4d_ricursive,libavx,exl3i,spechub` | Hybrid 4:1 GQA10 + ValRes + gated attention + DFlash2 (`num-speculative-tokens: auto`, `draft-window: adaptive`) |
 
 ## Example Launch (Hy4-flash EXL3)
 

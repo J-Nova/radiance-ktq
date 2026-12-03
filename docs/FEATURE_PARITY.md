@@ -3,7 +3,7 @@
 This document tracks feature parity between unmodified stock Radiance `v2.4.1` (Plugin ABI 46) and the out-of-tree plugins in `radiance-exl3-oot`.
 
 Legend:
-- `YES`: Supported and verified in `exl3-2.4.1-r3.2`.
+- `YES`: Supported and verified in `exl3-2.4.1-r0.4.0`.
 - `NEXT`: Tracked for a follow-up release.
 - `CORE`: Requires upstream Radiance core support (no ABI 46 plugin hook in stock `v2.4.1`).
 - `N/A`: Feature does not apply to this architecture.
@@ -24,7 +24,7 @@ Legend:
 | GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | N/A | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES | YES | YES | YES | YES (DFlash2) |
-| Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES |
+| Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
 | Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES | N/A | N/A | YES | N/A |
 | Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | YES | N/A | N/A | N/A | N/A |
 | EXL3 Rerank at TP2 / TP4 | `exl3i_rerank` (`vocab_off`) | YES | YES | N/A | N/A | N/A | N/A | YES |
@@ -51,3 +51,4 @@ Notes on Section 1:
 
 1. **Runtime LoRA on `exl3i_dense`:** Stock `core/lora/lora.cpp` binds `lora_shrink`/`lora_expand` only to `gemm_nt`, `gemm_nt_bias`, `gemm_nt_q`, and `gemm_nt_q_bias`. Plain BF16 projections (such as BF16 `shared_expert.down_proj` guarded by `rad_lora_source_targeted`) remain compatible, while LoRA directly on `exl3i_dense` weights requires an upstream `core/lora` update.
 2. **Hy4 Vision Processor and Jinja `str.format()`:** Stock `v2.4.1` `core/mm/processor.cpp` does not yet include the Hy4 vision processor (and ABI 46 has no vision-processor plugin hook). Use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` on unmodified stock `v2.4.1`.
+3. **Hermes JSON-in-XML Tool Calls (`ricursive_exl3` / Ripple-65B):** Stock `v2.4.1` `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` (`<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`) in `RadChatFormat` or template auto-detection. `kRicursiveChatFormat` declares `<think>`/`</think>` reasoning tags cleanly; OpenAI `tools=[...]` support for Ripple-65B awaits upstream `core/text/chatfmt.cpp` Hermes JSON-in-tag support.
