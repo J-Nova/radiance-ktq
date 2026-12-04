@@ -17,7 +17,7 @@ Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Co
 
 ### Issues, Labels, and Milestones
 
-- Track planned release work under milestones (`exl3-2.4.1-r0.4.0`, `backlog`).
+- Track planned release work under Radiance-agnostic milestones (`r0.6.0`, `r0.7.0`, `r1.0.0`, `backlog`); the concrete Radiance version is bound at tag time.
 - Open a Draft PR early for larger changes so contributors can see active work and avoid duplicate effort.
 - Use the Markdown issue templates in `.gitea/ISSUE_TEMPLATE/` for bug reports and feature requests.
 
@@ -30,9 +30,9 @@ Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Co
 ### Release Cadence and Tags
 
 - `exl3-<radiance>-r<MAJOR>.<MINOR>.<PATCH>` (starting from `exl3-2.4.1-r0.4.0`):
-  - Planned feature, model, and optimization releases bump `MINOR` (for example `exl3-2.4.1-r0.4.0`, `exl3-2.4.1-r0.5.0`).
-  - Targeted bug-fix or regression patches bump `PATCH` (for example `exl3-2.4.1-r0.4.1`).
-  - The same OOT feature set rebuilt for a newer Radiance release keeps its OOT SemVer (for example `exl3-2.4.2-r0.4.1`).
+  - Planned feature, model, and optimization releases bump `MINOR` (for example `exl3-2.4.1-r0.4.0`, `exl3-2.4.1-r0.5.0`, `exl3-2.5.0-r0.6.0`).
+  - Targeted bug-fix patches and Radiance ABI / compatibility ports between feature milestones bump `PATCH` (for example `exl3-2.4.1-r0.4.1`, `exl3-2.5.0-r0.5.1`) so planned `MINOR` milestones stay intact and tags stay strictly monotonic.
+  - Only an unchanged source rebuild for a newer patch Radiance release keeps the same OOT SemVer (for example `exl3-2.4.2-r0.4.1`).
   - `r1.0.0` marks 1.0 stability of the OOT plugin suite.
 - Every release lists and links all contributing authors in `CHANGELOG.md` and release notes based on git commit authorship.
 - When upstream Radiance moves to a new ABI (for example `v2.5.0`), the previous line can keep an optional `release/<radiance>` maintenance branch while `main` tracks the new Radiance release.

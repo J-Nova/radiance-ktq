@@ -3,7 +3,7 @@
 This document tracks feature parity between unmodified stock Radiance `v2.5.0` (Plugin ABI 47) and the out-of-tree plugins in `radiance-exl3-oot`.
 
 Legend:
-- `YES`: Supported and verified in `exl3-2.5.0-r0.1.0`.
+- `YES`: Supported and verified in `exl3-2.5.0-r0.5.1`.
 - `NEXT`: Tracked for a follow-up release.
 - `CORE`: Requires upstream Radiance core support (no ABI 47 plugin hook in stock `v2.5.0`).
 - `N/A`: Feature does not apply to this architecture.

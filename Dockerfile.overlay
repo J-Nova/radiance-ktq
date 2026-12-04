@@ -8,12 +8,12 @@
 #
 # Option 1 (prebuilt release tarball in the current directory):
 #   docker build -f Dockerfile.overlay \
-#     --build-arg PLUGIN_SRC=radiance-exl3-oot-exl3-2.5.0-r0.1.0-linux-x86_64-gfx1201.tar.gz \
+#     --build-arg PLUGIN_SRC=radiance-exl3-oot-exl3-2.5.0-r0.5.1-linux-x86_64-gfx1201.tar.gz \
 #     -t radiance-exl3:2.5.0 .
 #
 # Option 2 (unpacked plugin directory):
 #   mkdir -p oot-plugins
-#   tar -xzf radiance-exl3-oot-exl3-2.5.0-r0.1.0-linux-x86_64-gfx1201.tar.gz \
+#   tar -xzf radiance-exl3-oot-exl3-2.5.0-r0.5.1-linux-x86_64-gfx1201.tar.gz \
 #     --strip-components=1 -C oot-plugins
 #   docker build -f Dockerfile.overlay \
 #     --build-arg PLUGIN_SRC=oot-plugins \

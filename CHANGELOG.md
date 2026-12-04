@@ -2,6 +2,28 @@
 
 All notable changes to `radiance-exl3-oot` are documented in this file.
 
+## exl3-2.5.0-r0.5.1 (2026-12-04)
+
+> **Upgrade note (Radiance `v2.5.0` / Plugin ABI 47):** This release targets unmodified stock `stilldeadcode/radiance:2.5.0` (Plugin ABI 47). Upstream Radiance `v2.5.0` removed in-tree `exl3i`, `exl3quant`, and EXL3 architecture plugins, making `radiance-exl3-oot` the standalone EXL3-V3 provider with zero plugin shadowing. Use `exl3-2.4.1-r0.5.0` if you stay on Radiance `v2.4.1` (ABI 46).
+
+### Changed
+- **Radiance `v2.5.0` (Plugin ABI 47) and `libgeneric` support (PR #61, Closes #60):**
+  - Updated CMake (`find_package(radiance 47 REQUIRED)`, `exl3_require_abi47()`), `install.sh`, `tools/verify_oot.sh`, `tools/smoke_docker_oot.sh`, `Dockerfile.build`, and `Dockerfile.overlay` to target stock Radiance `v2.5.0` (ABI 47) alongside `libgeneric.so`, and defaulted CMake and `verify_oot.sh` builds to `-DCMAKE_BUILD_TYPE=Release`.
+  - Added `common/exl3_arch/rad_block_dflash2_exl3.h` carrying the EXL3 `exl3i_rerank` (`op_rr_ext`) and `embed_exl3i` (`op_embed_ext`) hooks on top of Radiance `v2.5.0` `DraftHeadQ2` / `Dflash2`.
+  - Updated `gemma4_exl3`, `ricursive_exl3`, `qwen35_exl3`, `qwen35moe_exl3`, `qwen4*_exl3`, and `nemotronh_exl3` for Radiance `v2.5.0` `arch/common/` headers (`rad_gemma4_common.h`, `rad_block_dflash1.h`, `rad_block_dflash_common.h`).
+- **Pruned `libr4d_qwen4moe.so` by `93.7%` (`6.2 MB -> 392 KB`):** Stock Radiance `v2.5.0` `libr4d.so` now natively provides Qwen4-35B-A3B QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4` across `bf16`/`i8`/`i4r`/`i6r`) and DFlash2 sliding-window attention (`head_dim=128`, `gqa=8`, `block_size=16`). Removed all 20 redundant attention rows (8 files, `-2,216` net lines across the PR) so `libr4d_qwen4moe.so` keeps only `qsa_score_bf16_h16` (`1` kernel, `1` schema, level-2 chained) for Qwen4 dense models with `9..16` indexer heads. Updated `examples/qwen4-35b-a3b-tp2.yaml` to run directly on stock `"libr4d,libavx,exl3i,spechub"`.
+- **Versioning policy (`CONTRIBUTING.md`):** Decoupled planning milestones from hardcoded Radiance versions (`r0.6.0`, `r0.7.0`, `r1.0.0`) and documented `PATCH` bumps (`r0.5.1`) for Radiance ABI compatibility ports between planned `MINOR` feature milestones.
+
+### Verified
+- Clean-room `-DCMAKE_BUILD_TYPE=Release` build against unmodified stock Radiance `v2.5.0` SDK (ABI 47, `gfx1201`): `194/194` targets, `31/31` host unit and ABI 47 claim tests, `9/9` isolated per-plugin `Release` builds PASS, `10/10` live R9700 GPU `ctest` checks (`exl3i` + `libr4d_ricursive_gpu_test`), `15/15` OOT plugins via `rad-info --plugins` alongside all stock `v2.5.0` plugins (`libgeneric.so`, `libr4d.so`, `libavx.so`, `glm.so`, `spechub.so`, `0` shadowing), `rad-schemas` `326` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,185` chained kernels (`1,110` keep `s_dcache_inv`, `75` skip, `0` scalar loads behind acquire), `24/24` Python tool tests, and `tools/lint_repo.py` PASS.
+- `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.5.0`: bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `15` OOT plugins active, stock retained, `326` shared / `0` disagree, `radiance --help` OK; `42.0 MiB` / `43,987,949`-byte `Release` tarball verified via `sha256sum -c`).
+- Live 2x R9700 TP2 serving smoke on unmodified `stilldeadcode/radiance:2.5.0` with `Qwen/Qwen4-35B-A3B` EXL3-V3 K5.5 + DFlash2 + lossless FP8 E4M3 PLE (`ngram-placement: ram`, `kv-cache-dtype: i8`, `tp-wire: exact`, `EXL3I_INT8_VERIFY=1`, stock `"libr4d,libavx,exl3i,spechub"` with `libr4d_qwen4moe.so` unloaded): `0` warnings, `chained launches: on`, `537.7 tok/s` Code, `585.2 tok/s` Math, and `238.8 tok/s` OpenAI tool call PASS.
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.5.0` (Plugin ABI 47) port, `rad_block_dflash2_exl3.h`, `libr4d_qwen4moe` pruning, `libgeneric` / `smoke_docker_oot.sh` updates, and live R9700 verification (PR #61).
+
+Full Changelog: https://codeberg.org/keptn42/radiance-exl3-oot/compare/exl3-2.4.1-r0.5.0...exl3-2.5.0-r0.5.1
+
 ## exl3-2.4.1-r0.5.0 (2026-12-04)
 
 > **Upgrade note (`EXL3I_IFACE_VERSION` 6 -> 7):** Because the `exl3i` A8/AQ threshold dropped from 512 to 129 rows, update `exl3i.so` and all architecture plugins together from this release. Pairing rebuilt architecture plugins with an older `exl3i.so` fails cleanly at load time instead of hitting a runtime shape mismatch.
