@@ -19,7 +19,7 @@
  *      asymmetric grids, `quant_act_i8_asum`, `gemm_w8a8_nt_m64`): read off its rejection tests
  *      and header rather than a kernel-side registry row.
  *
- * Every row is RAD_DOMAIN_DEVICE: libr4d is a gfx1201 kernel library with no host execution site.
+ * Device rows are RAD_DOMAIN_DEVICE (gfx1201); hy4_host_embed_lookup_q is RAD_DOMAIN_HOST.
  */
 
 #include "r4d_host_ngram.h"
@@ -92,571 +92,57 @@
  */
 
 /* -------------------------------------------------------------------------------- attention */
-static const RadParamSpec pAttnPaged[] = {
-    P_INT("q_len"),
-    P_INT("head_dim"),
-    P_INT("gqa"),
-    /* Supplied by the kernel (spec §7.2): the block manager reads the paged block size off the
-     * resolved attention kernel, so the resolving query cannot state it. libr4d answers 16. */
-    P_INTD("block_size"),
-    P_INT("causal"),
-    P_INT("window"),
-    P_STR("q_dtype"),
-    P_STR("kv_dtype"),
-    /* The softmax scale, a model constant. Absent, the shim uses 1/sqrt(head_dim). */
-    P_F64O("scale"),
-    /* Not in docs/OPS.md. Needed at declare: the split-KV scratch hook sizes the arena before
-     * there is a batch, and the split law reads the context bound. Absent, the shim uses the
-     * block table's width, a safe upper bound. */
-    P_INTO("max_ctx"),
-    /* Also for the scratch hook, which runs at declare with parameters but no tensors: the
-     * split-KV partial buffer is num_seqs * q_len * q_heads * splits rows, and gqa gives only the
-     * head ratio. `max_seqs` is the bound, since the scratch is sized once for the worst step.
-     * Absent, the shim falls back to the tensors, which exist only at issue. */
-    P_INTO("n_head"),
-    P_INTO("max_seqs"),
-    /* e4m3 products a caller accepts (docs/OPS.md): 1 Q.K^T, 2 P.V, 3 both; absent is 0. */
-    P_INTO("prefill_fp8"),
-};
-static const RadOperandSpec oAttnPaged[] = {
-    { "q",           RAD_OPD_IN,  0 },
-    { "kv_cache",    RAD_OPD_IN,  0 },
-    { "block_table", RAD_OPD_IN,  0 },
-    { "seqused",     RAD_OPD_IN,  0 },
-    { "k_descale",   RAD_OPD_IN,  1 },   /* absent for a bf16 cache */
-    { "v_descale",   RAD_OPD_IN,  1 },
-    { "cu_seqlens",  RAD_OPD_IN,  1 },   /* absent = one q_len for the whole batch */
-    { "out",         RAD_OPD_OUT, 0 },
-};
 /* attn_paged_qrow with a tree verify's parents (RadBatch::spec_parent, rad_drafter_tree). */
-static const RadOperandSpec oAttnPagedTree[] = {
-    { "q",           RAD_OPD_IN,  0 },
-    { "kv_cache",    RAD_OPD_IN,  0 },
-    { "block_table", RAD_OPD_IN,  0 },
-    { "seqused",     RAD_OPD_IN,  0 },
-    { "k_descale",   RAD_OPD_IN,  1 },
-    { "v_descale",   RAD_OPD_IN,  1 },
-    { "cu_seqlens",  RAD_OPD_IN,  1 },
-    { "out",         RAD_OPD_OUT, 0 },
-    { "spec_parent", RAD_OPD_IN,  0 },
-};
 
 /* attn_paged with a sink logit a query head, its own name so no kernel ignorant of it is chosen. */
-static const RadOperandSpec oAttnPagedSink[] = {
-    { "q",           RAD_OPD_IN,     0 },
-    { "kv_cache",    RAD_OPD_IN,     0 },
-    { "block_table", RAD_OPD_IN,     0 },
-    { "seqused",     RAD_OPD_IN,     0 },
-    { "k_descale",   RAD_OPD_IN,     1 },
-    { "v_descale",   RAD_OPD_IN,     1 },
-    { "cu_seqlens",  RAD_OPD_IN,     1 },
-    { "sinks",       RAD_OPD_WEIGHT, 0 },   /* [n_head] f32 */
-    { "out",         RAD_OPD_OUT,    0 },
-};
 
 /* attn_paged with gate_quant_fp8 folded into its merge: attn_paged's parameters plus the two of
  * gate_quant_fp8's that are not implied (its `n` is `head_dim`, its rows attn_paged's (token,
  * head) pairs), then attn_paged's operands, the gate, the codes and the scales. `out` holds the
  * gated bf16 product, as the in-place pair leaves it. */
-static const RadParamSpec pAttnPagedGq[] = {
-    P_INT("q_len"),
-    P_INT("head_dim"),
-    P_INT("gqa"),
-    /* Required here, where attn_paged derives it: the caller passes on the page size read off
-     * the resolved attn_paged kernel. */
-    P_INT("block_size"),
-    P_INT("causal"),
-    P_INT("window"),
-    P_STR("q_dtype"),
-    P_STR("kv_dtype"),
-    P_F64O("scale"),
-    P_INTO("max_ctx"),
-    P_INTO("n_head"),
-    /* A capacity: the row launches by the block table's rows and checks its scratch against them,
-     * so a declare may bound it lower. The gated attention block sizes this op per step (one
-     * launch per step on the sparse path). */
-    { "max_seqs", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
-    P_INT("group"),
-    P_STR("act"),
-};
-static const RadOperandSpec oAttnPagedGq[] = {
-    { "q",           RAD_OPD_IN,  0 },
-    { "kv_cache",    RAD_OPD_IN,  0 },
-    { "block_table", RAD_OPD_IN,  0 },
-    { "seqused",     RAD_OPD_IN,  0 },
-    { "k_descale",   RAD_OPD_IN,  1 },
-    { "v_descale",   RAD_OPD_IN,  1 },
-    { "cu_seqlens",  RAD_OPD_IN,  1 },
-    { "out",         RAD_OPD_OUT, 0 },
-    { "gate",        RAD_OPD_IN,  0 },
-    { "q8",          RAD_OPD_OUT, 0 },
-    { "q8_scale",    RAD_OPD_OUT, 0 },
-};
-
-static const RadParamSpec pAttnDense[] = {
-    P_INT("M"),
-    P_INT("head_dim"),
-    P_INT("gqa"),
-    P_INT("causal"),
-    P_STR("dtype"),
-    P_F64O("scale"),
-    /* Selects the query-block height; a host-side bound on the cu_seqlens segments. Absent, the
-     * shim passes the total token count, a valid bound that picks the tall arm (speed only). A
-     * capacity: the sizing declare runs at a smaller max_tok and may declare a smaller bound than
-     * the real one the kernel was chosen with. */
-    { "max_seqlen", RAD_P_INT, RAD_OPTIONAL },
-    /* attn_paged's window over a segment's own positions (docs/OPS.md); 0 is none. */
-    P_INTO("window"),
-    /* cu_seqlens read in units that many rows apart, and blocks of `block` rows from a segment's
-     * start that attend only within themselves (a chunked encoder's windows). */
-    P_INTO("cu_div"),
-    P_INTO("block"),
-    /* Non-causal only: the window's right side, key j visible when j - i < window_right; 0 is
-     * `window`'s (docs/OPS.md). */
-    P_INTO("window_right"),
-};
-static const RadOperandSpec oAttnDense[] = {
-    { "q",          RAD_OPD_IN,  0 },
-    { "k",          RAD_OPD_IN,  0 },
-    { "v",          RAD_OPD_IN,  0 },
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "out",        RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pAttnCross[] = {
-    P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"), P_STR("dtype"),
-    P_F64O("scale"),
-};
-static const RadOperandSpec oAttnCross[] = {
-    { "q",          RAD_OPD_IN,  0 },
-    { "k",          RAD_OPD_IN,  0 },
-    { "v",          RAD_OPD_IN,  0 },
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "cu_k",       RAD_OPD_IN,  0 },
-    { "out",        RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pAttnNa3d[] = { P_INT("M"), P_INT("head_dim"), P_INT("kt"), P_INT("kh"),
-                                          P_INT("kw"), P_STR("dtype"), P_F64O("scale") };
-static const RadOperandSpec oAttnNa3d[] = { { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 },
-                                            { "v", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-                                            { "out", RAD_OPD_OUT, 0 } };
 
 /* Unlimited-OCR's SAM tower (r4d_sam_attn_bf16.hip): windowed attention with a decomposed relative
  * position. The two tables are weights, [2*L-1, head_dim] with L the window or the grid. */
-static const RadParamSpec pSamAttn[] = {
-    P_INT("M"),
-    P_INT("head_dim"),
-    P_INT("n_head"),
-    P_INT("grid_h"),
-    P_INT("grid_w"),
-    P_INT("window"),
-    P_F64("scale"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oSamAttn[] = {
-    { "q",          RAD_OPD_IN,     0 },
-    { "k",          RAD_OPD_IN,     0 },
-    { "v",          RAD_OPD_IN,     0 },
-    { "cu_seqlens", RAD_OPD_IN,     0 },
-    { "out",        RAD_OPD_OUT,    0 },
-    { "rel_pos_h",  RAD_OPD_WEIGHT, 0 },
-    { "rel_pos_w",  RAD_OPD_WEIGHT, 0 },
-};
 
 /* Not docs/OPS.md's `qk_norm_rope` (qkv in place, `theta`): this kernel splits a packed [q|gate]
  * projection per head, writes q, k and the gate to three destinations, and takes a precomputed
  * cos/sin table. Hence its own op name. */
-static const RadParamSpec pQkNormRopeGate[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
-    { "n_head",     RAD_P_INT, RAD_REQUIRED },
-    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
-    { "rot",        RAD_P_INT, RAD_REQUIRED },   /* rotary_dim, even and <= head_dim */
-    { "q_dtype",    RAD_P_STR, RAD_REQUIRED },
-    P_F64O("eps"),
-    P_F64O("wadd"),                              /* GemmaRMSNorm's `1 +`; 0 for a plain norm */
-    { "cs_f32",     RAD_P_INT, RAD_OPTIONAL },   /* cos_sin table is f32 rather than bf16 */
-    { "pos_i64",    RAD_P_INT, RAD_OPTIONAL },
-};
 /* The q half is optional (the k-only form): with `n_head` 0 there is no `q_gate`, `q_w` or
  * `q_out`, and every head is read from `k` at its row pitch and written contiguously to `k_out`.
  * The k side is the plain [tokens, heads, head_dim] reader; the q side only adds the split. */
-static const RadOperandSpec oQkNormRopeGate[] = {
-    { "q_gate",    RAD_OPD_IN,     1 },
-    { "k",         RAD_OPD_IN,     0 },
-    { "cos_sin",   RAD_OPD_IN,     0 },
-    { "positions", RAD_OPD_IN,     0 },
-    { "q_w",       RAD_OPD_WEIGHT, 1 },
-    { "k_w",       RAD_OPD_WEIGHT, 0 },
-    { "q_out",     RAD_OPD_OUT,    1 },
-    { "k_out",     RAD_OPD_OUT,    0 },
-    { "gate_out",  RAD_OPD_OUT,    1 },
-};
 /* The prologue with kv_store folded in: its parameters and kv_store's, its operands, then
  * kv_store's `v`, `slot_mapping` and `kv_cache`. kv_store's `k` is `k_out`. */
-static const RadParamSpec pQkNormRopeGateKv[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
-    { "n_head",     RAD_P_INT, RAD_REQUIRED },
-    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
-    { "rot",        RAD_P_INT, RAD_REQUIRED },
-    { "q_dtype",    RAD_P_STR, RAD_REQUIRED },
-    P_F64O("eps"),
-    P_F64O("wadd"),
-    { "cs_f32",     RAD_P_INT, RAD_OPTIONAL },
-    { "pos_i64",    RAD_P_INT, RAD_OPTIONAL },
-    { "block_size", RAD_P_INT, RAD_REQUIRED },
-    { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
-    P_F64O("k_scale"),
-    P_F64O("v_scale"),
-};
-static const RadOperandSpec oQkNormRopeGateKv[] = {
-    { "q_gate",       RAD_OPD_IN,     1 },
-    { "k",            RAD_OPD_IN,     0 },
-    { "cos_sin",      RAD_OPD_IN,     0 },
-    { "positions",    RAD_OPD_IN,     0 },
-    { "q_w",          RAD_OPD_WEIGHT, 1 },
-    { "k_w",          RAD_OPD_WEIGHT, 0 },
-    { "q_out",        RAD_OPD_OUT,    1 },
-    { "k_out",        RAD_OPD_OUT,    0 },
-    { "gate_out",     RAD_OPD_OUT,    1 },
-    { "v",            RAD_OPD_IN,     0 },
-    { "slot_mapping", RAD_OPD_IN,     0 },
-    { "kv_cache",     RAD_OPD_INOUT,  0 },
-};
 /* The prologue with a streamed group's store folded in: the same parameters and operands, then
  * the residency map and the layer's host mirror. */
-static const RadOperandSpec oQkNormRopeGateKvStreamed[] = {
-    { "q_gate",       RAD_OPD_IN,     1 },
-    { "k",            RAD_OPD_IN,     0 },
-    { "cos_sin",      RAD_OPD_IN,     0 },
-    { "positions",    RAD_OPD_IN,     0 },
-    { "q_w",          RAD_OPD_WEIGHT, 1 },
-    { "k_w",          RAD_OPD_WEIGHT, 0 },
-    { "q_out",        RAD_OPD_OUT,    1 },
-    { "k_out",        RAD_OPD_OUT,    0 },
-    { "gate_out",     RAD_OPD_OUT,    1 },
-    { "v",            RAD_OPD_IN,     0 },
-    { "slot_mapping", RAD_OPD_IN,     0 },
-    { "kv_cache",     RAD_OPD_INOUT,  0 },
-    { "res",          RAD_OPD_IN,     0 },
-    { "host",         RAD_OPD_INOUT,  0 },
-};
 /* Builds the cos/sin table the fused prologue reads, each position at its own row of a
  * [max_ctx, rot] plane. `rot`, `theta` and `scale` are spelled as `rope`'s, since both must compute
  * the same angles. */
-static const RadParamSpec pRopeTable[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "rot",   RAD_P_INT, RAD_REQUIRED },
-    P_F64("theta"),
-    P_F64("scale"),
-    { "dtype",        RAD_P_STR, RAD_REQUIRED },
-    { "yarn_factor",  RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_low",     RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_high",    RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL },
-    { "head_dim",     RAD_P_INT, RAD_OPTIONAL },   /* needed only by the `head` ladder */
-    { "ladder",       RAD_P_STR, RAD_OPTIONAL },   /* the base ladder's width: rotary|head */
-};
-static const RadOperandSpec oRopeTable[] = {
-    { "positions", RAD_OPD_IN,  0 },
-    { "cos_sin",   RAD_OPD_OUT, 0 },
-};
 
 /* -------------------------------------------------------------------------- gated delta net */
-static const RadParamSpec pGdnConvPrep[] = {
-    P_INT("M"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    /* The gate cumsum's chunk is the one gdn_chunk_scan tiles on, which the kernel owns, so it
-     * is derived; a second source could sum a decay over the wrong span. libr4d answers 64. */
-    P_CHUNK("chunk"),
-    P_INT("conv_width"),
-    /* The l2 norm's epsilon, fixed at 1e-6f in the kernel (FLA's L2NORM_EPS). The shim accepts
-     * only that value. */
-    P_F64O("l2_eps"),
-    P_F64O("softplus_thr"),
-};
 /* Inputs first, outputs last. `a` and `b_gate` are the gate and beta projections, passed
  * separately from x (the qkv slice); `cache_idx` is each sequence's conv-state slot and `has_init`
  * whether it holds a history. All four are optional in the schema (libref reads a and b_gate out
  * of the fused x row), but this shim requires the first three (RAD_E_INVAL naming them). */
-static const RadOperandSpec oGdnConvPrep[] = {
-    { "x",          RAD_OPD_IN,     0 },
-    { "w",          RAD_OPD_WEIGHT, 0 },
-    { "b",          RAD_OPD_WEIGHT, 1 },
-    { "A_log",      RAD_OPD_WEIGHT, 0 },
-    { "dt_bias",    RAD_OPD_WEIGHT, 0 },
-    { "conv_state", RAD_OPD_INOUT,  0 },
-    { "cu",         RAD_OPD_IN,     0 },
-    { "a",          RAD_OPD_IN,     1 },
-    { "b_gate",     RAD_OPD_IN,     1 },
-    { "cache_idx",  RAD_OPD_IN,     1 },
-    { "has_init",   RAD_OPD_IN,     1 },
-    { "q",          RAD_OPD_OUT,    0 },
-    { "k",          RAD_OPD_OUT,    0 },
-    { "v",          RAD_OPD_OUT,    0 },
-    { "g",          RAD_OPD_OUT,    0 },
-    { "beta",       RAD_OPD_OUT,    0 },
-};
-
-static const RadParamSpec pGdnConvUpdate[] = {
-    P_INT("q_len"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    P_INT("conv_width"),
-    P_INTO("max_query_len"),
-};
-static const RadOperandSpec oGdnConvUpdate[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "w",            RAD_OPD_WEIGHT, 0 },
-    { "b",            RAD_OPD_WEIGHT, 1 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "state_idx",    RAD_OPD_IN,     0 },
-    /* Required: speculative rollback is part of the schema (spec §10). The conv window has
-     * absorbed the rejected tokens, and a rejection changes the read offset. A non-speculative
-     * decode passes all ones. */
-    { "num_accepted", RAD_OPD_IN,     0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "q",            RAD_OPD_OUT,    0 },
-    { "k",            RAD_OPD_OUT,    0 },
-    { "v",            RAD_OPD_OUT,    0 },
-};
-
-static const RadParamSpec pGdnKktSolve[] = {
-    P_INT("M"),
-    P_INT("head_k"),
-    P_CHUNK("chunk"),
-};
-static const RadOperandSpec oGdnKktSolve[] = {
-    { "k",    RAD_OPD_IN,  0 },
-    { "beta", RAD_OPD_IN,  0 },
-    { "g",    RAD_OPD_IN,  0 },
-    { "cu",   RAD_OPD_IN,  0 },
-    { "A",    RAD_OPD_OUT, 0 },
-};
-
-static const RadParamSpec pGdnChunkScan[] = {
-    P_INT("M"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    P_CHUNK("chunk"),
-    P_F64O("scale"),
-    /* An fp16 SSM state is faster than fp32 and frees KV capacity; a deployment declares which. */
-    P_INTO("state_fp16"),
-};
-static const RadOperandSpec oGdnChunkScan[] = {
-    { "q",    RAD_OPD_IN,  0 },
-    { "k",    RAD_OPD_IN,  0 },
-    { "v",    RAD_OPD_IN,  0 },
-    { "A",    RAD_OPD_IN,  0 },
-    { "g",    RAD_OPD_IN,  0 },
-    { "beta", RAD_OPD_IN,  0 },
-    { "h0",   RAD_OPD_IN,  1 },
-    { "cu",   RAD_OPD_IN,  0 },
-    { "o",    RAD_OPD_OUT, 0 },
-    { "ht",   RAD_OPD_OUT, 1 },
-    /* The state slot each batch row owns. Optional: without it row n owns slot n. */
-    { "state_idx", RAD_OPD_IN, 1 },
-};
 
 /* libr4d's `norm_eps` and `norm_act` are `eps` and `act` here, as on the unfused
  * gdn_gated_rmsnorm whose arithmetic the fold reproduces. `act` is a name ("silu" or "sigmoid") so
  * graph dumps are readable; the shim maps it to the entry point's integer. */
-static const RadParamSpec pGdnRecurrentUpdate[] = {
-    P_INT("q_len"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    /* Stated rather than inferred from the value tensor: with 48 value heads against 16 key
-     * heads, a flattened view gives a plausible wrong count. */
-    P_INTO("n_head_v"),
-    P_F64O("scale"),
-    P_F64O("eps"),
-    /* The qk l2 norm's epsilon, fixed at 1e-6f in the kernel; the shim accepts only that value. */
-    P_F64O("l2_eps"),
-    P_F64O("softplus_thr"),
-    P_STRO("act"),
-    P_INTO("state_fp16"),
-    /* The state cache's meaning; both forms produce the same `o` from different `state`.
-     * "per_candidate" writes one full state per candidate token (1 + n_spec slots); "anchor" keeps
-     * one committed state per sequence and replays the accepted prefix onto it from a scratch slot.
-     * Optional because an out-of-tree caller sharing this kernel selects the form by environment.
-     * When declared it names the shape the pool was sized for, and the entry point refuses the
-     * other. */
-    P_STRO("state_form"),
-};
-static const RadOperandSpec oGdnRecurrentUpdate[] = {
-    { "q",            RAD_OPD_IN,     0 },
-    { "k",            RAD_OPD_IN,     0 },
-    { "v",            RAD_OPD_IN,     0 },
-    { "a",            RAD_OPD_IN,     0 },
-    { "b",            RAD_OPD_IN,     0 },
-    { "A_log",        RAD_OPD_WEIGHT, 0 },
-    { "dt_bias",      RAD_OPD_WEIGHT, 0 },
-    { "state",        RAD_OPD_INOUT,  0 },
-    { "state_idx",    RAD_OPD_IN,     0 },
-    /* Required, as on gdn_conv_update: the state has absorbed the rejected tokens (spec §10). A
-     * non-speculative decode passes all ones. */
-    { "num_accepted", RAD_OPD_IN,     0 },
-    /* Required, in the same slot as on gdn_conv_update: the kernel reads `cu[n]` and `cu[n+1]`
-     * before any null test. Both decode kernels run off one cu per step. */
-    { "cu",           RAD_OPD_IN,     0 },
-    { "z",            RAD_OPD_IN,     1 },
-    { "norm_w",       RAD_OPD_WEIGHT, 1 },
-    { "o",            RAD_OPD_OUT,    0 },
-    /* The out projection's quantiser, optional and folded in, saving a quant_act_fp8 launch per
-     * layer. Possible because head_v equals the fp8 block (128): the scale plane is one f32 per
-     * (token, value head), which one workgroup owns. Absent, the kernel writes bf16 only and the
-     * caller quantises separately (the prefill path). */
-    { "o_q",          RAD_OPD_OUT,    1 },
-    { "o_scale",      RAD_OPD_OUT,    1 },
-};
 
 /* The decode convolution folded into the recurrent update. gdn_recurrent_update is the only
  * reader of gdn_conv_update's q, k and v at decode, so this op takes the convolution's inputs and
  * the recurrent update's minus those three; the parameters are the union of both. `z` and `norm_w`
  * are required: the fold runs one workgroup per (sequence, value head), the shape the fused row
  * norm already forces. */
-static const RadParamSpec pGdnConvRecurrentUpdate[] = {
-    P_INT("q_len"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    P_INT("conv_width"),
-    P_INTO("n_head_v"),
-    P_F64O("scale"),
-    P_F64O("eps"),
-    P_F64O("l2_eps"),
-    P_F64O("softplus_thr"),
-    P_STRO("act"),
-    P_INTO("state_fp16"),
-    P_STRO("state_form"),
-};
 /* The `_had` op's: gdn_conv_recurrent_update's and the codes' scale group, 128 when absent. */
-static const RadParamSpec pGdnConvRecurrentUpdateHad[] = {
-    P_INT("q_len"),
-    P_INT("head_k"),
-    P_INT("head_v"),
-    P_INT("conv_width"),
-    P_INTO("n_head_v"),
-    P_F64O("scale"),
-    P_F64O("eps"),
-    P_F64O("l2_eps"),
-    P_F64O("softplus_thr"),
-    P_STRO("act"),
-    P_INTO("state_fp16"),
-    P_STRO("state_form"),
-    P_INTO("group"),
-};
-static const RadOperandSpec oGdnConvRecurrentUpdate[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "conv_w",       RAD_OPD_WEIGHT, 0 },
-    { "conv_b",       RAD_OPD_WEIGHT, 1 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "conv_idx",     RAD_OPD_IN,     0 },
-    { "a",            RAD_OPD_IN,     0 },
-    { "b",            RAD_OPD_IN,     0 },
-    { "A_log",        RAD_OPD_WEIGHT, 0 },
-    { "dt_bias",      RAD_OPD_WEIGHT, 0 },
-    { "state",        RAD_OPD_INOUT,  0 },
-    { "state_idx",    RAD_OPD_IN,     0 },
-    { "num_accepted", RAD_OPD_IN,     0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "z",            RAD_OPD_IN,     0 },
-    { "norm_w",       RAD_OPD_WEIGHT, 0 },
-    { "o",            RAD_OPD_OUT,    0 },
-    { "o_q",          RAD_OPD_OUT,    1 },
-    { "o_scale",      RAD_OPD_OUT,    1 },
-};
 
 /* gdn_conv_recurrent_update with had_quant_act_i8g's codes of `o` (a rotated int8 out projection's
  * input): the same operands, the codes required. libr4d's alone; no reference serves it. */
-static const RadOperandSpec oGdnConvRecurrentUpdateHad[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "conv_w",       RAD_OPD_WEIGHT, 0 },
-    { "conv_b",       RAD_OPD_WEIGHT, 1 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "conv_idx",     RAD_OPD_IN,     0 },
-    { "a",            RAD_OPD_IN,     0 },
-    { "b",            RAD_OPD_IN,     0 },
-    { "A_log",        RAD_OPD_WEIGHT, 0 },
-    { "dt_bias",      RAD_OPD_WEIGHT, 0 },
-    { "state",        RAD_OPD_INOUT,  0 },
-    { "state_idx",    RAD_OPD_IN,     0 },
-    { "num_accepted", RAD_OPD_IN,     0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "z",            RAD_OPD_IN,     0 },
-    { "norm_w",       RAD_OPD_WEIGHT, 0 },
-    { "o",            RAD_OPD_OUT,    0 },
-    { "o_q",          RAD_OPD_OUT,    0 },
-    { "o_scale",      RAD_OPD_OUT,    0 },
-};
 
 /* The control vector's projection (r4d_hc_bf16.hip, with the other gated-residual kernels): a bf16
  * stream, one unit f32 direction for every stream, an int32 switch per row. */
-static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
-                                           P_F64("scale"), P_STR("dtype") };
-static const RadOperandSpec oHcProject[] = {
-    { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
-};
-static const RadConstraint cHcProject[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-};
-static const RadParamSpec pHcCastRoute[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("max_slots"),
-    P_F64("min_margin"), P_STR("dtype"),
-};
-static const RadOperandSpec oHcCastRoute[] = {
-    { "h", RAD_OPD_IN, 0 }, { "rtbl", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
-    { "seq_route", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pHcCastAdd[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("n_routes"), P_INT("n_experts"), P_INT("max_slots"),
-    P_F64("scale"), P_STR("dtype"),
-};
-static const RadOperandSpec oHcCastAdd[] = {
-    { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
-    { "seq_route", RAD_OPD_IN, 0 }, { "rmap", RAD_OPD_IN, 0 },
-};
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
  * consumer wants bf16. Both default on, as every trunk connection uses both. */
-static const RadParamSpec pHcPlain[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype"),
-};
-static const RadOperandSpec oHcEnter[] = {
-    { "x", RAD_OPD_IN, 0 }, { "h", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pMhcPre[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype"),
-};
-static const RadOperandSpec oMhcPre[] = {
-    {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
-    {"base", RAD_OPD_WEIGHT, 0}, {"x", RAD_OPD_OUT, 0}, {"post", RAD_OPD_OUT, 0},
-    {"comb", RAD_OPD_OUT, 0},
-};
-static const RadParamSpec pMhcPrePartial[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("chunk"), P_INT("first"), P_INT("chunks"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oMhcPrePartial[] = {
-    {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"part", RAD_OPD_OUT, 0},
-};
-static const RadParamSpec pMhcPreFinish[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_INT("chunk"), P_INTO("eps_outside"), P_STR("dtype"),
-};
-static const RadOperandSpec oMhcPreFinish[] = {
-    {"part", RAD_OPD_IN, 0}, {"h", RAD_OPD_IN, 0}, {"scale", RAD_OPD_WEIGHT, 0},
-    {"base", RAD_OPD_WEIGHT, 0}, {"x", RAD_OPD_OUT, 0}, {"post", RAD_OPD_OUT, 0},
-    {"comb", RAD_OPD_OUT, 0},
-};
-static const RadOperandSpec oMhcPost[] = {
-    {"x", RAD_OPD_IN, 0}, {"h", RAD_OPD_IN, 0}, {"post", RAD_OPD_IN, 0},
-    {"comb", RAD_OPD_IN, 0}, {"out", RAD_OPD_OUT, 0},
-};
-static const RadOperandSpec oMhcContract[] = {
-    {"h", RAD_OPD_IN, 0}, {"x", RAD_OPD_OUT, 0},
-};
 /* ---- Hy4-flash's small ops (r4d_ihc_bf16.hip, r4d_engram_bf16.hip, r4d_mla_kv_bf16.hip). The
  * lists are libref's (libref/ref_registry.cpp) and docs/OPS.md "Hy4-flash". */
 static const RadParamSpec pIhcPre[] = {
@@ -786,116 +272,17 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
     {"w_next", RAD_OPD_WEIGHT, 0}, {"xn", RAD_OPD_OUT, 0}, {"post", RAD_OPD_OUT, 1},
     {"x", RAD_OPD_OUT, 1}, {"xq", RAD_OPD_OUT, 1}, {"xs", RAD_OPD_OUT, 1},
 };
-static const RadParamSpec pKdaUpdate[] = {
-    P_INT("M"), P_INT("heads"), P_INT("head_k"), P_INT("head_v"), P_F64("lower_bound"),
-    P_F64("scale"), P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
-    P_STRO("state_form"),
-};
-static const RadOperandSpec oKdaUpdate[] = {
-    {"q", RAD_OPD_IN, 0}, {"k", RAD_OPD_IN, 0}, {"v", RAD_OPD_IN, 0},
-    {"a", RAD_OPD_IN, 0}, {"b", RAD_OPD_IN, 0}, {"A_log", RAD_OPD_WEIGHT, 0},
-    {"dt_bias", RAD_OPD_WEIGHT, 0}, {"state", RAD_OPD_INOUT, 0}, {"state_idx", RAD_OPD_IN, 0},
-    {"cu", RAD_OPD_IN, 0}, {"num_accepted", RAD_OPD_IN, 1}, {"has_init", RAD_OPD_IN, 1},
-    {"o", RAD_OPD_OUT, 0},
-};
-static const RadParamSpec pSsdUpdate[] = {
-    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("d_state"), P_INT("groups"),
-    P_STR("mode"), P_STR("dtype"), P_STRO("state_form"),
-};
-static const RadOperandSpec oSsdUpdate[] = {
-    {"x", RAD_OPD_IN, 0}, {"B", RAD_OPD_IN, 0}, {"C", RAD_OPD_IN, 0},
-    {"dt", RAD_OPD_IN, 0}, {"A_log", RAD_OPD_WEIGHT, 0}, {"dt_bias", RAD_OPD_WEIGHT, 0},
-    {"D", RAD_OPD_WEIGHT, 0}, {"state", RAD_OPD_INOUT, 0}, {"state_idx", RAD_OPD_IN, 0},
-    {"cu", RAD_OPD_IN, 0}, {"num_accepted", RAD_OPD_IN, 1}, {"has_init", RAD_OPD_IN, 1},
-    {"o", RAD_OPD_OUT, 0},
-};
-static const RadOperandSpec oHcWrite[] = {
-    { "y", RAD_OPD_IN, 0 }, { "inj", RAD_OPD_IN, 0 }, { "h", RAD_OPD_INOUT, 0 },
-};
 /* hc_write with the preceding all-reduce folded in: `y` is also the message, so it is inout and
  * holds the reduced sum as the standalone collective leaves it. */
-static const RadParamSpec pArHcWrite[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("world_size"), P_STR("dtype"),
-    P_INTO("wire"),   /* 0 = exact bf16, 6 = rotated 6-bit */
-};
-static const RadOperandSpec oArHcWrite[] = {
-    { "y", RAD_OPD_INOUT, 0 }, { "inj", RAD_OPD_IN, 0 }, { "h", RAD_OPD_INOUT, 0 },
-};
 /* moe_gather's parameters and operands, then ar_hc_write's. The gather's output is the
  * reduction's message, one operand written by the gather and reduced in place. */
-static const RadParamSpec pArGatherHcWrite[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("top_k"), P_INT("world_size"), P_STR("dtype"),
-    P_STRO("act"), P_INTO("wire"),
-};
-static const RadOperandSpec oArGatherHcWrite[] = {
-    { "y_expert", RAD_OPD_IN, 0 }, { "expert_w", RAD_OPD_IN, 0 }, { "sorted_tok", RAD_OPD_IN, 0 },
-    { "shared", RAD_OPD_IN, 1 },   { "shared_gate", RAD_OPD_IN, 1 },
-    { "y", RAD_OPD_INOUT, 0 },     { "inj", RAD_OPD_IN, 0 },       { "h", RAD_OPD_INOUT, 0 },
-};
 
 /* The MTP head's entry, for a model whose residual stream is `hc` wide. `ngroup` (hc rsqrts, one
  * per sub-stream, or one over the whole row) is not in the checkpoint, so it is a parameter; it
  * defaults to the grouped form every gated residual here uses. */
-static const RadParamSpec pMtpEnter[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_F64("eps"), P_STR("dtype"), P_F64O("wadd"),
-    P_INTO("ngroup"), P_STRO("fc"),
-};
-static const RadOperandSpec oMtpEnter[] = {
-    { "h", RAD_OPD_IN, 0 },  { "e", RAD_OPD_IN, 0 },
-    { "w_h", RAD_OPD_WEIGHT, 0 }, { "w_e", RAD_OPD_WEIGHT, 0 },
-    { "fc_h", RAD_OPD_WEIGHT, 0 }, { "fc_e", RAD_OPD_WEIGHT, 0 },
-    { "x", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pHcRead[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix"),
-};
-static const RadOperandSpec oHcRead[] = {
-    { "h",        RAD_OPD_IN,     0 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "mix_down", RAD_OPD_WEIGHT, 0 },
-    { "mix_up",   RAD_OPD_WEIGHT, 0 },
-    { "inject_w", RAD_OPD_WEIGHT, 1 },
-    { "x",        RAD_OPD_OUT,    0 },
-    { "inj",      RAD_OPD_OUT,    1 },
-    { "q",        RAD_OPD_OUT,    1 },
-    { "scale",    RAD_OPD_OUT,    1 },
-    { "rq",       RAD_OPD_OUT,    1 },
-    { "rscale",   RAD_OPD_OUT,    1 },
-};
-
-static const RadParamSpec pGdnGatedRmsNorm[] = {
-    P_INT("M"),
-    P_INT("channels"),
-    P_F64("eps"),
-    P_STR("act"),      /* "silu" or "sigmoid"; the shim maps it to libr4d's 0 / 1 */
-};
-static const RadOperandSpec oGdnGatedRmsNorm[] = {
-    { "x", RAD_OPD_IN,     0 },
-    { "z", RAD_OPD_IN,     0 },
-    { "w", RAD_OPD_WEIGHT, 0 },
-    { "o", RAD_OPD_OUT,    0 },
-};
 
 /* Not in docs/OPS.md: the DFlash2 drafter's grouped dynamic depthwise convolution. It has no
  * unfused equivalent and no ref implementation, so the drafter has no fallback (spec §17). */
-static const RadParamSpec pDflashConv[] = {
-    { "T",           RAD_P_INT, RAD_REQUIRED },
-    { "hidden_size", RAD_P_INT, RAD_REQUIRED },
-    { "taps",        RAD_P_INT, RAD_REQUIRED },
-    { "group_size",  RAD_P_INT, RAD_REQUIRED },
-    { "NG",          RAD_P_INT, RAD_REQUIRED },
-    { "block_size",  RAD_P_INT, RAD_REQUIRED },
-    { "dtype",       RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oDflashConv[] = {
-    { "x",     RAD_OPD_IN,  0 },
-    { "delta", RAD_OPD_IN,  0 },
-    /* A weight: `base_kernel` is a checkpoint parameter, and the role gives it a prefetch
-     * interval and a residency class. */
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "out",   RAD_OPD_OUT, 0 },
-};
 
 /* DFlash2's candidate selector, also without an equivalent in the vocabulary. A block-diffusion
  * drafter computes every position of a block in one pass, so position l+1 cannot condition on the
@@ -904,132 +291,23 @@ static const RadOperandSpec oDflashConv[] = {
  *
  * `M` is ranged and counts sequences; `steps`, the draft depth, is fixed by the checkpoint's
  * trained block length. No ref implementation, so no host fallback (spec §17). */
-static const RadParamSpec pDflashSelect[] = {
-    { "M",       RAD_P_INT, RAD_REQUIRED },
-    { "steps",   RAD_P_INT, RAD_REQUIRED },
-    { "top_k",   RAD_P_INT, RAD_REQUIRED },
-    { "rank",    RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab", RAD_P_INT, RAD_REQUIRED },
-    /* The stride between consecutive sequences' anchors inside `anchor`, so the operand can be
-     * the step's token_ids (`block` ids per sequence, anchor first). Absent means a packed [M]
-     * array. */
-    { "anchor_stride", RAD_P_INT, RAD_OPTIONAL },
-    { "dtype",   RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oDflashSelect[] = {
-    { "cand",   RAD_OPD_IN,     0 },
-    { "unary",  RAD_OPD_IN,     0 },
-    /* Optional; absent means ones, and the edge score drops from trilinear to the bigram
-     * `<pred[prev], succ[cand]>`, DSpark's Markov head (see r4d_dflash_select_bf16.hip). */
-    { "hp",     RAD_OPD_IN,     1 },
-    { "anchor", RAD_OPD_IN,     0 },
-    { "pred",   RAD_OPD_WEIGHT, 0 },
-    { "succ",   RAD_OPD_WEIGHT, 0 },
-    { "tokens", RAD_OPD_OUT,    0 },
-};
 /* DSpark's exact, vocabulary-wide greedy Markov walk. Per-tile score/id planes are explicit
  * outputs so the device implementation can parallelize each full-vocabulary step and reduce it
  * before the next autoregressive step. */
-static const RadParamSpec pDflashMarkov[] = {
-    { "M", RAD_P_INT, RAD_REQUIRED }, { "steps", RAD_P_INT, RAD_REQUIRED },
-    { "rank", RAD_P_INT, RAD_REQUIRED }, { "n_vocab", RAD_P_INT, RAD_REQUIRED },
-    { "anchor_stride", RAD_P_INT, RAD_OPTIONAL }, { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oDflashMarkov[] = {
-    { "logits", RAD_OPD_IN, 0 }, { "anchor", RAD_OPD_IN, 0 },
-    { "pred", RAD_OPD_WEIGHT, 0 }, { "succ", RAD_OPD_WEIGHT, 0 },
-    { "tile_scores", RAD_OPD_OUT, 0 }, { "tile_tokens", RAD_OPD_OUT, 0 },
-    { "tokens", RAD_OPD_OUT, 0 },
-};
 /* dflash_tree: dflash_select's, plus the node count, the softmax temperature and the parents. */
-static const RadParamSpec pDflashTree[] = {
-    { "M",       RAD_P_INT, RAD_REQUIRED },
-    { "steps",   RAD_P_INT, RAD_REQUIRED },
-    { "top_k",   RAD_P_INT, RAD_REQUIRED },
-    { "rank",    RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab", RAD_P_INT, RAD_REQUIRED },
-    { "anchor_stride", RAD_P_INT, RAD_OPTIONAL },
-    { "nodes",   RAD_P_INT, RAD_REQUIRED },
-    { "temp",    RAD_P_F64, RAD_OPTIONAL },
-    { "dtype",   RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oDflashTree[] = {
-    { "cand",    RAD_OPD_IN,     0 },
-    { "unary",   RAD_OPD_IN,     0 },
-    { "hp",      RAD_OPD_IN,     1 },
-    { "anchor",  RAD_OPD_IN,     0 },
-    { "pred",    RAD_OPD_WEIGHT, 0 },
-    { "succ",    RAD_OPD_WEIGHT, 0 },
-    { "tokens",  RAD_OPD_OUT,    0 },
-    { "parents", RAD_OPD_OUT,    0 },
-};
 
 /* ------------------------------------------------------------------------------ collectives */
-static const RadParamSpec pAllReduce[] = {
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    /* The message, in elements. Blocks declare it as a range (rows times width), so the selector
-     * cuts bands at the rows' bounds and resolves each at its upper bound; init() sizes the peer
-     * scratch for that bound and the launch reads the real count off the tensor. RAD_C_DIV is thus
-     * checked at a band's upper bound, so every bound here is a multiple of 128 (the largest DIV);
-     * otherwise some band would have no DIV row to serve it. */
-    { "numel",      RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    { "exact",      RAD_P_INT, RAD_REQUIRED },
-    /* The byte floor below which a lossy row serves the message exactly. Absent means the shim's
-     * default. A parameter because the crossover (where rotate/pack/unpack stops costing more than
-     * the bytes it saves) depends on the link's bandwidth, which the deployment knows. Exact rows
-     * ignore it. */
-    { "min_bytes",  RAD_P_INT, RAD_OPTIONAL },
-    /* A request for one-shot (1) or two-shot (2). Declared because docs/OPS.md's schema is the
-     * union of every plugin's and libref accepts it; no row here reads it, since the message size
-     * picks the two-shot. */
-    { "hops",       RAD_P_INT, RAD_OPTIONAL },
-    /* 1 when issued on the caller's second lane, beside compute (rad_lane). Picks the rows with a
-     * narrow launch (tArLane); the result is unchanged. */
-    { "overlap",    RAD_P_INT, RAD_OPTIONAL },
-};
 /* docs/OPS.md has `x` -> `x` (inout). Every kernel here is safe in place: the thread that
  * overwrites a word of the input is the one that read it (r4d_ar_entry.hip). `y` is an optional
  * second destination; absent means in place. */
-static const RadOperandSpec oAllReduce[] = {
-    { "x", RAD_OPD_INOUT, 0 },
-    { "y", RAD_OPD_OUT,   1 },
-};
 
 /* No `exact` and no `hops`: a gather has no lossy wire and no second topology at two ranks.
  * `numel` is this rank's contribution (the output holds world_size times it) and, as for the
  * all-reduce, the bound init sizes the peer scratch from. */
-static const RadParamSpec pAllGather[] = {
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    { "numel",      RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    /* One row of this rank's contribution, in elements. Absent or 0: the message is one row and
-     * `y` the plain concatenation, rank r's slice at r * numel. Present: row-interleaved, x
-     * [rows][row] and y [rows][world_size][row], so the vocab-parallel candidate merge reads each
-     * position's gathered candidates at one row stride. */
-    { "row",        RAD_P_INT, RAD_OPTIONAL },
-};
 /* Both required (the third field is `optional`): the output is world_size times the input, so
  * there is no in-place form. */
-static const RadOperandSpec oAllGather[] = {
-    { "x", RAD_OPD_IN,  0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
 
 /* ------------------------------------------------------------------------------------- GEMM */
-static const RadParamSpec pGemmF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
-                                         P_STRO("w_dtype") };
-static const RadParamSpec pGemmNt[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oGemmNt[] = {
-    { "a", RAD_OPD_IN,     0 },
-    { "b", RAD_OPD_WEIGHT, 0 },
-    { "y", RAD_OPD_OUT,    0 },
-};
 
 /* `add_rmsnorm` is `add` (x += a) followed by `rmsnorm` of the x it wrote (docs/OPS.md). */
 static const RadParamSpec pAddRmsNorm[] = {
@@ -1047,46 +325,13 @@ static const RadOperandSpec oAddRmsNorm[] = {
     { "y", RAD_OPD_OUT,    0 },
 };
 /* `kv_len_trim`: a batch's per-sequence context lengths less `trim` (docs/OPS.md). */
-static const RadParamSpec pKvLenTrim[] = {
-    { "trim",     RAD_P_INT, RAD_REQUIRED },
-    { "max_seqs", RAD_P_INT, RAD_REQUIRED },
-};
 /* `tail` is the rows past the slice (their positions); its extent is the trim, its values unread.
  * A launch's `trim` is the band's upper bound, not the issued count (RadArgs.p). */
-static const RadOperandSpec oKvLenTrim[] = {
-    { "seqused", RAD_OPD_IN,  0 },
-    { "tail",    RAD_OPD_IN,  0 },
-    { "out",     RAD_OPD_OUT, 0 },
-};
 /* `prefetch` reads a weight's leading `bytes` into the cache and writes nothing (docs/OPS.md). */
-static const RadParamSpec pPrefetch[] = {
-    { "bytes", RAD_P_INT, RAD_REQUIRED },
-    /* The workgroups reading, where the architecture measured its own count; absent or 0, the
-     * kernel's (its `nb` axis). */
-    { "blocks", RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oPrefetch[] = {
-    { "w", RAD_OPD_WEIGHT, 0 },
-};
 /* `pb1` and `pb2` are ParoQuant's, read by the mxfp4a8 rows and the 4- and 5-bit asymmetric rows
  * (w5a16, w4a16_asym, w4a8i8_asym, w5a8i8): weight rows [0, pb1), [pb1, pb2) and [pb2, N) each
  * meet their own copy of the activation, side by side in a row of `a` ([M, parts * K]). 0 leaves a
  * bound out. Absent on other grids, where a fused projection has one activation. */
-static const RadParamSpec pGemmNtQ[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    { "pb1",   RAD_P_INT, RAD_OPTIONAL },
-    { "pb2",   RAD_P_INT, RAD_OPTIONAL },
-    /* The width whose K split a row slice of a wider linear takes (docs/OPS.md); only the narrow
-     * fp8a8 / i8a8 rows split K by N, and they read it. */
-    { "split_n", RAD_P_INT, RAD_OPTIONAL },
-    /* The weight rows one int8 scale covers, when the weight's form makes it more than one (a
-     * trellis on libquant's tcq_rb grid); the rb8 tile reads it (docs/OPS.md). */
-    { "w_rb", RAD_P_INT, RAD_OPTIONAL },
-};
 /* docs/OPS.md's `gemm_nt_q` is `a`, `a_scale`, `b`w, `b_scale`w -> `y`. Two of libr4d's six
  * quantised GEMMs need a seventh operand. RadLayout can declare aux streams beside a weight, but
  * RadArgs cannot deliver them to a launch (an ABI gap), so both are operands:
@@ -1099,32 +344,8 @@ static const RadParamSpec pGemmNtQ[] = {
  *
  * Both follow `y`, so OPS.md's list stays a positional prefix and ref is unaffected until it
  * implements a grid that needs them. */
-static const RadOperandSpec oGemmNtQ[] = {
-    { "a",       RAD_OPD_IN,     0 },
-    { "a_scale", RAD_OPD_IN,     1 },   /* absent for the f16-activation grids (w4a16, w8a16) */
-    { "b",       RAD_OPD_WEIGHT, 0 },
-    { "b_scale", RAD_OPD_WEIGHT, 0 },
-    { "y",       RAD_OPD_OUT,    0 },
-    { "a_sum",   RAD_OPD_IN,     1 },
-    { "b_ref",   RAD_OPD_WEIGHT, 1 },
-};
 /* docs/OPS.md's `gemm_nt_q_bias`, ref's spelling: gemm_nt_q's first four operands, a per-column
  * bias, then `y`. No parts and no aux operands. */
-static const RadParamSpec pGemmNtQBias[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oGemmNtQBias[] = {
-    { "a",       RAD_OPD_IN,     0 },
-    { "a_scale", RAD_OPD_IN,     0 },
-    { "b",       RAD_OPD_WEIGHT, 0 },
-    { "b_scale", RAD_OPD_WEIGHT, 0 },
-    { "bias",    RAD_OPD_WEIGHT, 0 },
-    { "y",       RAD_OPD_OUT,    0 },
-};
 
 /* docs/OPS.md's `dequant` is activation-shaped (`M`(range) `n` `group` `dtype`). libr4d's
  * dequant_w4_bf16 unpacks a weight from WMMA fragment order to row-major bf16, for the prefill
@@ -1133,20 +354,6 @@ static const RadOperandSpec oGemmNtQBias[] = {
  *
  * libref declares `dequant`, not `dequant_w4`, so this schema is libr4d's alone (docs/OPS.md,
  * "Quantisation and rotation"). */
-static const RadParamSpec pDequantW4[] = {
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    /* 1 = the symmetric grid's two's-complement nibble, 0 = the asymmetric grid's unsigned nibble
-     * minus a per-group zero. They differ by bit 3, and the wrong one decodes silently wrong. */
-    { "twos",  RAD_P_INT, RAD_REQUIRED },
-};
-static const RadOperandSpec oDequantW4[] = {
-    { "wq", RAD_OPD_WEIGHT, 0 },
-    { "ws", RAD_OPD_WEIGHT, 0 },
-    { "y",  RAD_OPD_OUT,    0 },
-};
 
 /* ---- the routed mixture of experts ------------------------------------------------------------
  *
@@ -1156,97 +363,15 @@ static const RadOperandSpec oDequantW4[] = {
  *
  * Weight operands are RAD_OPD_WTAB with one entry per expert, so the declaration divides evenly
  * between them (core/build/rad_builder.cpp). */
-static const RadParamSpec pScaleRows[] = {
-    P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype"),
-};
-static const RadOperandSpec oScaleRows[] = {
-    { "x", RAD_OPD_IN,  0 },
-    { "s", RAD_OPD_IN,  0 },
-    /* Present = the fused gate-and-add form, `y = bf16(x * act(s)) + add`: a gated shared expert
-     * scales its output, then adds the routed arm. On the MoE block that pair runs on one rank
-     * while the other waits in the block's all-reduce, so fusing saves a dispatch per layer. */
-    { "add", RAD_OPD_IN, 1 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pRouterTopk[] = {
-    P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
-};
-static const RadOperandSpec oRouterTopk[] = {
-    { "logits",     RAD_OPD_IN,  0 },
-    { "expert_ids", RAD_OPD_OUT, 0 },
-    { "expert_w",   RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pMoeScatter[] = {
-    P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    /* This rank's first expert id, so expert parallelism is a parameter, not a second op. Absent
-     * or 0 is the whole-model case. */
-    P_INTO("expert_base"),
-    /* Experts sorted last: a comma list of local indices, ascending. A layer that keeps a few
-     * experts at higher precision serves them with a second grouped GEMM over a contiguous run of
-     * offsets, so their rows go after all others and offsets and counts are in sort order. Absent
-     * is none. */
-    P_STRO("protect"),
-};
 /* router_topk and moe_scatter as one op: the union of their parameters, and their operands with
  * the shared `expert_ids` named once, as an output. */
-static const RadParamSpec pRouterTopkScatter[] = {
-    P_INT("M"),
-    /* The router's count, every expert in the model: the router is replicated and each rank
-     * picks from all of them. */
-    P_INT("n_expert"),
-    /* This rank's slice, which the sort runs over. Absent means the whole router (no expert
-     * parallelism). Under expert parallelism the two counts differ. */
-    P_INTO("n_local"),
-    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
-    P_INTO("expert_base"),
-    P_STRO("protect"),
-};
-static const RadOperandSpec oRouterTopkScatter[] = {
-    { "logits",        RAD_OPD_IN,  0 },
-    { "expert_ids",    RAD_OPD_OUT, 0 },
-    { "expert_w",      RAD_OPD_OUT, 0 },
-    { "sorted_tok",    RAD_OPD_OUT, 0 },
-    { "expert_offset", RAD_OPD_OUT, 0 },
-    { "expert_count",  RAD_OPD_OUT, 0 },
-};
 /* The router's GEMM before that pair, with the shared expert's one-column gate beside it:
  * `gemm_nt` [M, K] x [n_expert, K]^T, `router_topk_scatter` over its output, and, with `gate_b` and
  * `gate` present, `gemm_nt` at N = 1 over the same input. N is implied (n_expert, 1). The logits
  * stay an output: the routing report and debug paths read them after the step. */
-static const RadParamSpec pRouterGemmTopkScatter[] = {
-    P_INT("M"), P_INT("K"), P_INT("n_expert"), P_INTO("n_local"),
-    P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
-    P_INTO("expert_base"),
-    P_STRO("protect"),
-};
-static const RadOperandSpec oRouterGemmTopkScatter[] = {
-    { "a",             RAD_OPD_IN,     0 },
-    { "b",             RAD_OPD_WEIGHT, 0 },
-    { "gate_b",        RAD_OPD_WEIGHT, 1 },
-    { "logits",        RAD_OPD_OUT,    0 },
-    { "expert_ids",    RAD_OPD_OUT,    0 },
-    { "expert_w",      RAD_OPD_OUT,    0 },
-    { "sorted_tok",    RAD_OPD_OUT,    0 },
-    { "expert_offset", RAD_OPD_OUT,    0 },
-    { "expert_count",  RAD_OPD_OUT,    0 },
-    { "gate",          RAD_OPD_OUT,    1 },
-};
-static const RadOperandSpec oMoeScatter[] = {
-    { "expert_ids",    RAD_OPD_IN,  0 },
-    { "sorted_tok",    RAD_OPD_OUT, 0 },
-    { "expert_offset", RAD_OPD_OUT, 0 },
-    { "expert_count",  RAD_OPD_OUT, 0 },
-};
 /* moe_scatter with each slot's row in `sorted_tok` beside it: moe_gather_inv reads that table
  * instead of rebuilding it. Ops of their own, since the shared vocabulary fixes moe_scatter's and
  * moe_gather's operands. */
-static const RadOperandSpec oMoeScatterInv[] = {
-    { "expert_ids",    RAD_OPD_IN,  0 },
-    { "sorted_tok",    RAD_OPD_OUT, 0 },
-    { "expert_offset", RAD_OPD_OUT, 0 },
-    { "expert_count",  RAD_OPD_OUT, 0 },
-    { "inverse",       RAD_OPD_OUT, 0 },
-};
 /* `a_order` ("token" or "sorted") says which rows the activation has: one per token, gathered
  * through sorted_tok, or one per (token, slot) already in scatter order. A routed block's two
  * grouped GEMMs differ (gate_up reads the block input, down reads gate_up's output), and the row
@@ -1254,17 +379,6 @@ static const RadOperandSpec oMoeScatterInv[] = {
  *
  * `moe_gemm`, the unquantised op, has the vocabulary's schema, which libref fixes. It has one
  * weight table: an unscaled plane needs no parity split (see moe_gemm_q). */
-static const RadParamSpec pMoeGemm[] = {
-    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"),
-    P_STR("a_order"), P_STR("dtype"),
-};
-static const RadOperandSpec oMoeGemm[] = {
-    { "a",             RAD_OPD_IN,   0 },
-    { "w",             RAD_OPD_WTAB, 0 },
-    { "sorted_tok",    RAD_OPD_IN,   0 },
-    { "expert_offset", RAD_OPD_IN,   0 },
-    { "y",             RAD_OPD_OUT,  0 },
-};
 /* The experts are two tables by parity: `w`/`w_scale` hold the even experts, `w_odd`/`w_odd_scale`
  * the odd ones, expert e at entry e / 2 of its class. A table's entries share one geometry, and a
  * rank holding an uneven slice of every expert's width (a five-block expert split across two ranks
@@ -1277,76 +391,12 @@ static const RadOperandSpec oMoeGemm[] = {
  *
  * `a_group` is the K one activation scale covers, `group` when absent: an int8 activation
  * quantised at one scale per 256 of K (IQ8R's) meets experts whose scales stay per `group`. */
-static const RadParamSpec pMoeGemmQ[] = {
-    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
-    P_STR("a_order"), P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"),
-    P_INTO("a_group"),
-};
-static const RadOperandSpec oMoeGemmQ[] = {
-    { "a",             RAD_OPD_IN,   0 },
-    { "a_scale",       RAD_OPD_IN,   1 },
-    { "w",             RAD_OPD_WTAB, 0 },
-    { "w_scale",       RAD_OPD_WTAB, 0 },
-    { "sorted_tok",    RAD_OPD_IN,   0 },
-    { "expert_offset", RAD_OPD_IN,   0 },
-    { "w_odd",         RAD_OPD_WTAB, 0 },
-    { "w_odd_scale",   RAD_OPD_WTAB, 0 },
-    { "y",             RAD_OPD_OUT,  0 },
-    { "split",         RAD_OPD_IN,   1 },
-};
 /* The same GEMM over four classes by expert number mod 4: `w`/`w_scale` hold class 0 at [N, K],
  * `w_q`/`w_q_scale` class q at [N_q, K_q], expert e at entry e / 4 of class e % 4. Four ranks
  * cannot share a five-block expert's extra block evenly over two classes, but can over four: rank
  * r takes two blocks of class r and one of each other. A separate op, because the declaration
  * divides a table op's weights over its table operands by count alone
  * (core/build/rad_builder.cpp). `y` follows the last class. */
-static const RadParamSpec pMoeGemmQMod4[] = {
-    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
-    P_STR("a_order"), P_STR("dtype"), P_INTO("N_1"), P_INTO("K_1"), P_INTO("N_2"), P_INTO("K_2"),
-    P_INTO("N_3"), P_INTO("K_3"), P_INTO("parts"), P_INTO("a_group"),
-};
-static const RadOperandSpec oMoeGemmQMod4[] = {
-    { "a",             RAD_OPD_IN,   0 },
-    { "a_scale",       RAD_OPD_IN,   1 },
-    { "w",             RAD_OPD_WTAB, 0 },
-    { "w_scale",       RAD_OPD_WTAB, 0 },
-    { "sorted_tok",    RAD_OPD_IN,   0 },
-    { "expert_offset", RAD_OPD_IN,   0 },
-    { "w_1",           RAD_OPD_WTAB, 0 },
-    { "w_1_scale",     RAD_OPD_WTAB, 0 },
-    { "w_2",           RAD_OPD_WTAB, 0 },
-    { "w_2_scale",     RAD_OPD_WTAB, 0 },
-    { "w_3",           RAD_OPD_WTAB, 0 },
-    { "w_3_scale",     RAD_OPD_WTAB, 0 },
-    { "y",             RAD_OPD_OUT,  0 },
-    { "split",         RAD_OPD_IN,   1 },
-};
-static const RadParamSpec pMoeGather[] = {
-    P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
-    /* The shared arm's gate, present exactly when `shared` and `shared_gate` are: "sigmoid" or
-     * "none", applied to the scalar, as in `scale_rows` (the op folded in). */
-    P_STRO("act"),
-};
-static const RadOperandSpec oMoeGather[] = {
-    { "y_expert",    RAD_OPD_IN,  0 },
-    { "expert_w",    RAD_OPD_IN,  0 },
-    { "sorted_tok",  RAD_OPD_IN,  0 },
-    /* Present = the shared arm folded in, `y = bf16(shared * act(gate)) + gathered`, replacing
-     * the following `scale_rows`. Both terms are rounded to bf16 before the sum, as in the unfused
-     * pair. The shared arm runs on one rank, so this removes a dispatch per layer the other rank
-     * would wait out in the all-reduce, and the routed arm's `moe` buffer is never written. */
-    { "shared",      RAD_OPD_IN,  1 },
-    { "shared_gate", RAD_OPD_IN,  1 },
-    { "y",           RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oMoeGatherInv[] = {
-    { "y_expert",    RAD_OPD_IN,  0 },
-    { "expert_w",    RAD_OPD_IN,  0 },
-    { "inverse",     RAD_OPD_IN,  0 },
-    { "shared",      RAD_OPD_IN,  1 },
-    { "shared_gate", RAD_OPD_IN,  1 },
-    { "y",           RAD_OPD_OUT, 0 },
-};
 static const RadParamSpec pMoeGatherQ8[] = {
     P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
     /* The rotation is 128 wide and the amax covers a whole scale group: 128, or 256 for an IQ8R
@@ -1416,22 +466,10 @@ static const RadOperandSpec oRowTopkMerge[] = {
 };
 
 /* ------------------------------------------------------- quantisation, norms and the fusions */
-static const RadParamSpec pQuantAct[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
 /* docs/OPS.md gives `x` -> `q`, `scale`. The optional third output selects libr4d's `_asum` form,
  * which also emits the [K/group][Mpad] group-major row sums the asymmetric weight grids subtract.
  * Whether the sums are wanted is a property of the call, so it is an operand of one op (spec
  * §2.1). */
-static const RadOperandSpec oQuantAct[] = {
-    { "x",     RAD_OPD_IN,  0 },
-    { "q",     RAD_OPD_OUT, 0 },
-    { "scale", RAD_OPD_OUT, 0 },
-    { "asum",  RAD_OPD_OUT, 1 },
-};
 
 /* `quant_act_fp8`, a new op whose schema this plugin fixes. Shaped on docs/OPS.md's
  * `quant_act_i8` (same params, same first three operands), so switching activation format changes
@@ -1459,13 +497,6 @@ static const RadParamSpec pHadQuantActI8g[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadParamSpec pHy4HadQuantActI8g[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_INTO("chained"),
 };
 static const RadOperandSpec oQuantActFp8[] = {
     { "x",     RAD_OPD_IN,  0 },
@@ -1495,18 +526,6 @@ static const RadOperandSpec oDequant[] = {
  * and `a_scale` as in `gemm_nt_q`, whose activation this characterises. `a_scale` is optional:
  * dtype "bf16" reads a plain activation with no scale (a model served at bf16); "i8a8" reads an
  * int8 trunk's codes. */
-static const RadParamSpec pGramAccum[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    { "upper", RAD_P_INT, RAD_OPTIONAL },   /* 1: only k2 >= k1 is accumulated (H is symmetric) */
-};
-static const RadOperandSpec oGramAccum[] = {
-    { "a",       RAD_OPD_IN,    0 },
-    { "a_scale", RAD_OPD_IN,    1 },
-    { "h",       RAD_OPD_INOUT, 0 },
-};
 
 /* `qsa_block_key`, a new op whose schema this plugin fixes: the QSA indexer's compressed key, one
  * vector per `ratio` tokens of key history, which the indexer scores against.
@@ -1514,44 +533,6 @@ static const RadOperandSpec oGramAccum[] = {
  * `M` counts blocks and `k` is `ratio` times taller; unlike other ops, there is one output row per
  * `ratio` input rows. `pos0` is a parameter because blocks tile the token stream (block i starts at
  * `pos0 + i * ratio`); the optional `pos` operand serves non-contiguous blocks. */
-static const RadParamSpec pQsaBlockKey[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "n",          RAD_P_INT, RAD_REQUIRED },
-    { "ratio",      RAD_P_INT, RAD_REQUIRED },
-    { "rotary_dim", RAD_P_INT, RAD_REQUIRED },
-    { "pos0",       RAD_P_INT, RAD_OPTIONAL },   /* the tiling; a `pos` operand overrides it */
-    /* Equal to `ratio`; it sizes a KV group. `Builder::find_kv_consumer` binds a group to the
-     * first op declared after it with the key `block_size`, and the block-key store's page is the
-     * compress block. The shim refuses a mismatch. */
-    { "block_size", RAD_P_INT, RAD_OPTIONAL },
-    P_F64("eps"),
-    P_F64("theta"),
-    P_F64O("scale"),
-    P_F64O("wadd"),
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    /* The layer's rotary when it has several position components: `mode` mrope or imrope and its
-     * `sections`, against a [3, M] component-major `pos` list. Absent is NeoX. */
-    { "mode",       RAD_P_STR, RAD_OPTIONAL },
-    { "sections",   RAD_P_STR, RAD_OPTIONAL },
-    { "yarn_factor", RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_low", RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_high", RAD_P_F64, RAD_OPTIONAL },
-    { "yarn_magnitude", RAD_P_F64, RAD_OPTIONAL },
-};
-static const RadOperandSpec oQsaBlockKey[] = {
-    { "k",    RAD_OPD_IN,     0 },
-    { "w",    RAD_OPD_WEIGHT, 0 },
-    /* Optional; it changes where the result goes. The block-key store is the paged KV group of
-     * docs/QSA.md, so a sequence's blocks live on arbitrary pages. Absent, the write is contiguous
-     * (own scratch, tests). Present, `M` comes from this operand, since `out` is as tall as the
-     * pool. */
-    { "page", RAD_OPD_IN,     1 },
-    /* Optional; turns the launch from a range into a list. `pos0 + b*ratio` serves a prefill
-     * chunk, whose completing blocks are one sequence's contiguous run. At decode the completing
-     * blocks belong to different sequences, so one launch per layer per step needs this list. */
-    { "pos",  RAD_OPD_IN,     1 },
-    { "out",  RAD_OPD_OUT,    0 },
-};
 
 /* `qsa_work`, a new op whose schema this plugin fixes: the gather that turns a batch into the
  * flat block list `qsa_block_key` reads.
@@ -1559,36 +540,6 @@ static const RadOperandSpec oQsaBlockKey[] = {
  * `M` counts tokens and `work` blocks (one per `ratio` tokens plus at most one straddling block
  * per sequence). `work` is a host bound on how many blocks can complete; the actual count is
  * device data, and slots past it get `page = -1`, which `qsa_block_key` skips. */
-static const RadParamSpec pQsaWork[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "ratio", RAD_P_INT, RAD_REQUIRED },
-    { "ring",  RAD_P_INT, RAD_REQUIRED },
-    { "seqs",  RAD_P_INT, RAD_REQUIRED },
-    /* A capacity: the launch is as wide as `page` (r4d_qsa_work_bf16.hip). */
-    { "work",  RAD_P_INT, RAD_REQUIRED, RAD_PROLE_CAPACITY },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oQsaWork[] = {
-    { "k",     RAD_OPD_IN,  0 },
-    { "pos",   RAD_OPD_IN,  0 },
-    { "cu",    RAD_OPD_IN,  0 },
-    /* The tail is the state group's cache for this layer; `sidx` names the sequence's slot (the
-     * batch row is step-local, the sequence is not). */
-    { "state", RAD_OPD_IN,  0 },
-    { "sidx",  RAD_OPD_IN,  0 },
-    { "bt",    RAD_OPD_IN,  0 },
-    /* Optional: the step's rotary components, [3, T] (RadBatch::rope_pos). Present, `bpos` holds
-     * each block's first-token components as [3, work], which an M-RoPE layer's block key rotates
-     * at, instead of its index. */
-    { "rope",  RAD_OPD_IN,  1 },
-    { "stage", RAD_OPD_OUT, 0 },
-    { "page",  RAD_OPD_OUT, 0 },
-    { "bpos",  RAD_OPD_OUT, 0 },
-    /* Complete blocks per sequence, needed by the scorer and the selection and computed here on
-     * the way, which saves a launch per layer per step. */
-    { "nc",    RAD_OPD_OUT, 0 },
-};
 
 /* `qsa_tail_store`, a new op whose schema this plugin fixes: it keeps the raw index keys of
  * tokens that have not completed a block, so a later step can finish it.
@@ -1597,21 +548,6 @@ static const RadOperandSpec oQsaWork[] = {
  * slot), and it supplies the run-time sequence count; the declared height is max_seqs. `cu` gives
  * the step-local row, so the keys live in a per-sequence linear KV group: `state` is its cache for
  * this layer and `sidx` the sequence's slot. */
-static const RadParamSpec pQsaTailStore[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "ratio", RAD_P_INT, RAD_REQUIRED },
-    { "ring",  RAD_P_INT, RAD_REQUIRED },
-    { "seqs",  RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oQsaTailStore[] = {
-    { "k",     RAD_OPD_IN,    0 },
-    { "pos",   RAD_OPD_IN,    0 },
-    { "cu",    RAD_OPD_IN,    0 },
-    { "state", RAD_OPD_INOUT, 0 },
-    { "sidx",  RAD_OPD_IN,    0 },
-};
 
 /* `qsa_select`, a new op whose schema this plugin fixes: it turns the scores into the page-id
  * table the attention reads.
@@ -1677,24 +613,6 @@ static const RadOperandSpec oDflySel[] = {
  * (docs/OPS.md). `sel` is block ids in, ring slots out; the maps and `ctl` are state kept between
  * calls, so the row is not concurrent. The miss list is the row's scratch. `block_bytes`, not
  * `block_size`, so the op does not become the KV group's consumer (libref/ref_kvstream.cpp). */
-static const RadParamSpec pKvResolve[] = {
-    { "M",           RAD_P_INT, RAD_REQUIRED },
-    { "blocks",      RAD_P_INT, RAD_REQUIRED },
-    { "slots",       RAD_P_INT, RAD_REQUIRED },
-    { "sel_pitch",   RAD_P_INT, RAD_REQUIRED },
-    { "block_bytes", RAD_P_INT, RAD_REQUIRED },
-};
-static const RadOperandSpec oKvResolve[] = {
-    { "sel",        RAD_OPD_INOUT, 0 },
-    { "nsel",       RAD_OPD_IN,    0 },
-    { "res",        RAD_OPD_INOUT, 0 },
-    { "slot_block", RAD_OPD_INOUT, 0 },
-    { "slot_state", RAD_OPD_INOUT, 0 },
-    { "ctl",        RAD_OPD_INOUT, 0 },
-    { "host",       RAD_OPD_IN,    0 },
-    /* The group's ring, the same RAD_KV operand `attn_paged` and `kv_store` take. */
-    { "kv_cache",   RAD_OPD_INOUT, 0 },
-};
 
 /* `qsa_score`, a new op whose schema this plugin fixes: the indexer's score of each compressed
  * block of key history for one query.
@@ -1702,26 +620,6 @@ static const RadOperandSpec oKvResolve[] = {
  * `bt` holds page ids, not block indices. The attention KV group is paged at the compress ratio,
  * so a block is a page, the sequence's block table is the list scored, and the top-k over the
  * output is the block table the attention reads (docs/QSA.md). */
-static const RadParamSpec pQsaScore[] = {
-    { "M",      RAD_P_INT, RAD_REQUIRED },
-    { "n",      RAD_P_INT, RAD_REQUIRED },
-    { "heads",  RAD_P_INT, RAD_REQUIRED },
-    { "blocks", RAD_P_INT, RAD_REQUIRED },
-    { "seqs",   RAD_P_INT, RAD_REQUIRED },
-    { "dtype",  RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oQsaScore[] = {
-    { "q",     RAD_OPD_IN,  0 },
-    { "bk",    RAD_OPD_IN,  0 },
-    { "bt",    RAD_OPD_IN,  0 },
-    /* As in oQsaSelect: `M` counts queries and the table is the sequence's. */
-    { "cu",    RAD_OPD_IN,  0 },
-    /* The block loop's bound, required. `blocks` is a declared width sized for max_ctx (65536
-     * padding entries per query on a short prompt); `nc` is the sequence's live count, an upper
-     * bound for every query in the chunk, which `qsa_select` narrows per query. */
-    { "nc",    RAD_OPD_IN,  0 },
-    { "score", RAD_OPD_OUT, 0 },
-};
 
 /* `idx_pool_gated` and `idx_score`, the Hy4-flash compressed indexer's two ops: libref's spelling,
  * field for field (libref/ref_registry.cpp). */
@@ -1806,56 +704,13 @@ static const RadOperandSpec oIdxScore[] = {
  * residual stream at the front of its own norm. Unlike the int8 sibling, it rounds the sum to bf16
  * and stores it before normalising, as the replaced pair does, which keeps the output
  * byte-identical. */
-static const RadParamSpec pRmsNormQuantFp8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-};
-static const RadOperandSpec oRmsNormQuantFp8[] = {
-    { "x",        RAD_OPD_IN,     0 },
-    { "residual", RAD_OPD_INOUT,  1 },   /* present = the fused_add_rms_norm form */
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },   /* layers with a bf16 consumer of the post-norm tensor */
-};
 
 /* The same op with the all-reduce in front, like `ar_ln_had_quant_i8` without the rotation: same
  * operands, plus `world_size` and `wire` (0 exact, 6 the rotated 6-bit payload). */
-static const RadParamSpec pArRmsNormQuantFp8[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "n",          RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "group",      RAD_P_INT, RAD_REQUIRED },
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-    { "wire",       RAD_P_INT, RAD_OPTIONAL },   /* 0 = exact bf16, 6 = rotated 6-bit */
-};
-static const RadOperandSpec oArRmsNormQuantFp8[] = {
-    { "x",        RAD_OPD_INOUT,  0 },   /* the message and the input; receives the reduced sum */
-    { "residual", RAD_OPD_INOUT,  1 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-};
 
 /* ar_rmsnorm_post_quant_fp8: the same with a sandwich post-norm of the reduced sum before the add
  * (Gemma 3's junction, arch/gemma3), on either wire. Its own op: an optional seventh operand on
  * ar_rmsnorm_quant_fp8 would break every plugin that issues that op's six. */
-static const RadOperandSpec oArRmsNormPostQuantFp8[] = {
-    { "x",        RAD_OPD_INOUT,  0 },
-    { "residual", RAD_OPD_INOUT,  0 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-    { "w_post",   RAD_OPD_WEIGHT, 0 },
-};
 
 /* `rmsnorm_quant_i8` is the norm with r4d_gemm_w4a8_nt_m64's activation producer on its pass:
  * int8 codes in the GEMM's fragment order and one f32 scale per row (quant_act_i8's grid, not
@@ -1864,23 +719,6 @@ static const RadOperandSpec oArRmsNormPostQuantFp8[] = {
  * junction: `w_post` normalises the branch output before the add, `scalar` multiplies the sum
  * after it (Gemma's per-layer scalar). Every stage rounds to bf16 where the replaced chain stores
  * bf16, so the op is byte-identical to it. */
-static const RadParamSpec pRmsNormQuantI8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-};
-static const RadOperandSpec oRmsNormQuantI8[] = {
-    { "x",        RAD_OPD_IN,     0 },
-    { "residual", RAD_OPD_INOUT,  1 },   /* present = the norm is of residual + (post-normed) x */
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-    { "w_post",   RAD_OPD_WEIGHT, 1 },   /* rmsnorm(x; w_post) before the add; needs the residual */
-    { "scalar",   RAD_OPD_WEIGHT, 1 },   /* [1], multiplies the sum; needs the residual */
-};
 /* `rmsnorm_quant_i8g` is the same junction with quant_act_i8g's quantiser on its pass: row-major
  * int8 codes and an f32 scale per (row, 128 columns), what gemm_nt_q reads at i8a8, w4a8i8_asym and
  * w5a8i8. Same parameters and operands, `scale` [M, n / 128]; `out_bf16` may be x's own buffer,
@@ -1892,78 +730,12 @@ static const RadOperandSpec oRmsNormQuantI8[] = {
  * prologue). `v_from_k` 1 is its global class (k == v): v is the value norm of the raw k, written
  * before the k norm rewrites it. Rotary parameters are `rope`'s (`ladder` included), norm
  * parameters `rmsnorm`'s; byte-identical to rmsnorm_p + rmsnorm + rmsnorm + rope + rope. */
-static const RadParamSpec pQkvNormRope[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
-    { "n_head",     RAD_P_INT, RAD_REQUIRED },
-    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
-    P_F64("theta"),
-    P_F64("eps"),
-    P_F64O("scale"),
-    { "mode",       RAD_P_STR, RAD_OPTIONAL },
-    { "rotary_dim", RAD_P_INT, RAD_OPTIONAL },
-    { "ladder",     RAD_P_STR, RAD_OPTIONAL },
-    P_F64O("wadd"),
-    { "v_from_k",   RAD_P_INT, RAD_OPTIONAL },
-    /* 0 leaves v unnormed (Gemma 3; a Qwen3-shaped layer); absent, 1 */
-    { "v_norm",     RAD_P_INT, RAD_OPTIONAL },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oQkvNormRope[] = {
-    { "q",         RAD_OPD_INOUT,  0 },
-    { "k",         RAD_OPD_INOUT,  0 },
-    { "v",         RAD_OPD_INOUT,  0 },   /* written from the raw k under v_from_k */
-    { "positions", RAD_OPD_IN,     0 },
-    { "q_w",       RAD_OPD_WEIGHT, 0 },
-    { "k_w",       RAD_OPD_WEIGHT, 0 },
-};
 /* `qkv_norm_rope_kv_store` is qkv_norm_rope followed by kv_store in one launch: the prologue's
  * operands, then kv_store's slot mapping and paged cache; every parameter is one of the two ops'.
  * Byte-identical to the pair (docs/OPS.md). */
-static const RadParamSpec pQkvNormRopeKv[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "head_dim",   RAD_P_INT, RAD_REQUIRED },
-    { "n_head",     RAD_P_INT, RAD_REQUIRED },
-    { "n_head_kv",  RAD_P_INT, RAD_REQUIRED },
-    P_F64("theta"),
-    P_F64("eps"),
-    P_F64O("scale"),
-    { "mode",       RAD_P_STR, RAD_OPTIONAL },
-    { "rotary_dim", RAD_P_INT, RAD_OPTIONAL },
-    { "ladder",     RAD_P_STR, RAD_OPTIONAL },
-    P_F64O("wadd"),
-    { "v_from_k",   RAD_P_INT, RAD_OPTIONAL },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    { "v_norm",     RAD_P_INT, RAD_OPTIONAL },
-    { "block_size", RAD_P_INT, RAD_REQUIRED },
-    { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
-    P_F64O("k_scale"),
-    P_F64O("v_scale"),
-};
-static const RadOperandSpec oQkvNormRopeKv[] = {
-    { "q",            RAD_OPD_INOUT,  0 },
-    { "k",            RAD_OPD_INOUT,  0 },
-    { "v",            RAD_OPD_INOUT,  0 },
-    { "positions",    RAD_OPD_IN,     0 },
-    { "q_w",          RAD_OPD_WEIGHT, 0 },
-    { "k_w",          RAD_OPD_WEIGHT, 0 },
-    { "slot_mapping", RAD_OPD_IN,     0 },
-    { "kv_cache",     RAD_OPD_INOUT,  0 },
-};
 
 /* `gelu_mul_quant_i8` is `gelu_mul` with quant_act_i8's quantiser on its pass: the down projection
  * input of a GELU-gated feed-forward on the w4a8 grid, byte-identical to the pair. */
-static const RadParamSpec pGeluMulQuantI8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oGeluMulQuantI8[] = {
-    { "gate_up",  RAD_OPD_IN,  0 },
-    { "q",        RAD_OPD_OUT, 0 },
-    { "scale",    RAD_OPD_OUT, 0 },
-    { "out_bf16", RAD_OPD_OUT, 1 },
-};
 
 /* `ar_rmsnorm_quant_i8` is rmsnorm_quant_i8 with the two-rank exact all-reduce of `x` in front:
  * same operands with `x` inout (it receives the reduced sum), plus `world_size`. `sp` (optional,
@@ -1971,126 +743,27 @@ static const RadOperandSpec oGeluMulQuantI8[] = {
  * the scales on every row and the residual on the rows this rank owns (M split evenly over the
  * ranks in rank order), 2 for the residual on every row too; `x` is then left unspecified. A row
  * may always do more than asked (the whole form). */
-static const RadParamSpec pArRmsNormQuantI8[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "n",          RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-    P_INTO("sp"),
-};
-static const RadOperandSpec oArRmsNormQuantI8[] = {
-    { "x",        RAD_OPD_INOUT,  0 },
-    { "residual", RAD_OPD_INOUT,  1 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-    { "w_post",   RAD_OPD_WEIGHT, 1 },
-    { "scalar",   RAD_OPD_WEIGHT, 1 },
-};
 /* `ar_rmsnorm_quant_i8g` is rmsnorm_quant_i8g with the exact all-reduce of `x` in front: the same
  * operands as ar_rmsnorm_quant_i8 with `scale` [M, n / 128]. No `sp`: the split form gathers one
  * scale a row. */
-static const RadParamSpec pArRmsNormQuantI8g[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "n",          RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-};
 
-static const RadParamSpec pGatedQuantFp8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_STRO("act"),
-};
-static const RadOperandSpec oGatedQuantFp8[] = {
-    { "gate_up",  RAD_OPD_IN,  0 },
-    { "q",        RAD_OPD_OUT, 0 },
-    { "scale",    RAD_OPD_OUT, 0 },
-    { "out_bf16", RAD_OPD_OUT, 1 },
-};
 /* The gate_up GEMM with gated_quant_fp8's pass in its epilogue. Its own schema, not a flag on
  * `gemm_nt_q`, because it writes the quantiser's outputs instead of a `y`. `N` is the weight's
  * rows, 2 * the fused width (gate then up), the same plane the unfused GEMM reads. `act` is
  * required: the fold is compiled for silu only. */
-static const RadParamSpec pGemmNtQGated[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    { "act",   RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oGemmNtQGated[] = {
-    { "a",        RAD_OPD_IN,     0 },
-    { "a_scale",  RAD_OPD_IN,     0 },
-    { "b",        RAD_OPD_WEIGHT, 0 },
-    { "b_scale",  RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-};
 /* Two IQR weights of one activation's codes, read in one launch -- a decode step's `q_nope` and
  * `q_rope`. Its own op rather than a flag on `gemm_nt_q` -- an op's operand count is fixed -- with
  * gemm_nt_q's operands as the prefix and the second weight's after them, so the first part reads
  * exactly as it does alone. The two weights are one form and one K but not one N: the second's N
  * is `N2`, and each part's blocks are its own launch's, which is why the two Ns are separate. */
-static const RadParamSpec pGemmNtQDual[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "N",     RAD_P_INT, RAD_REQUIRED },
-    { "N2",    RAD_P_INT, RAD_REQUIRED },
-    { "K",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oGemmNtQDual[] = {
-    { "a",        RAD_OPD_IN,     0 },
-    { "a_scale",  RAD_OPD_IN,     0 },
-    { "b",        RAD_OPD_WEIGHT, 0 },
-    { "b_scale",  RAD_OPD_WEIGHT, 0 },
-    { "y",        RAD_OPD_OUT,    0 },
-    { "b2",       RAD_OPD_WEIGHT, 0 },
-    { "b2_scale", RAD_OPD_WEIGHT, 0 },
-    { "y2",       RAD_OPD_OUT,    0 },
-};
 /* The same fold over an OCP-MXFP4 gate_up weight, which gemm_nt_q reads with a per-row reference
  * exponent (`b_ref`). A schema of its own, since an op's operand count is fixed for the plugins
  * built against it. */
-static const RadOperandSpec oGemmNtQGatedMx[] = {
-    { "a",        RAD_OPD_IN,     0 },
-    { "a_scale",  RAD_OPD_IN,     0 },
-    { "b",        RAD_OPD_WEIGHT, 0 },
-    { "b_scale",  RAD_OPD_WEIGHT, 0 },
-    { "b_ref",    RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-};
 
 /* The gate in a separate operand, as in a gated attention: the gate is a column slice of the
  * [q|gate] projection and `x` the attention output, two buffers with different pitches. A row is a
  * (token, head) pair, so both sources are a fixed stride apart and the scale plane lands where the
  * out projection reads it. */
-static const RadParamSpec pGateQuantFp8[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-    P_STRO("act"),
-};
-static const RadOperandSpec oGateQuantFp8[] = {
-    { "gate",     RAD_OPD_IN,  0 },
-    { "x",        RAD_OPD_IN,  0 },
-    { "q",        RAD_OPD_OUT, 0 },
-    { "scale",    RAD_OPD_OUT, 0 },
-    { "out_bf16", RAD_OPD_OUT, 1 },
-};
 
 /* `sample_chain`, a new op, distinct from docs/OPS.md's eight-op sampler chain (`sample_penalties`,
  * `sample_temp`, `sample_topk`, `sample_topp`, `sample_minp`, `sample_mask`, `sample_pick`,
@@ -2108,115 +781,16 @@ static const RadOperandSpec oGateQuantFp8[] = {
  * everything a rejection-sampling verify needs in one pass (spec §10).
  *
  * libref does not implement it; its oracle is llama.cpp's host sampler (spec §13). */
-static const RadParamSpec pSampleChain[] = {
-    { "M",       RAD_P_INT, RAD_REQUIRED },   /* positions in the verify block */
-    { "n_vocab", RAD_P_INT, RAD_REQUIRED },
-    { "temp",    RAD_P_F64, RAD_OPTIONAL },
-    { "p",       RAD_P_F64, RAD_OPTIONAL },   /* top_p */
-    { "min_p",   RAD_P_F64, RAD_OPTIONAL },
-    { "k",       RAD_P_INT, RAD_OPTIONAL },   /* top_k; 0 disables */
-};
-static const RadOperandSpec oSampleChain[] = {
-    { "logits", RAD_OPD_IN,  0 },
-    { "query",  RAD_OPD_IN,  1 },   /* the drafted token per position, or absent */
-    { "u",      RAD_OPD_IN,  0 },   /* two uniforms per position */
-    { "draw",   RAD_OPD_OUT, 0 },   /* [M] x {u32 tok, u32 tok_excl, f32 p_query} */
-};
-
-static const RadParamSpec pHadQuantAct[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "group", RAD_P_INT, RAD_REQUIRED },   /* libr4d `had`: the rotation width */
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oHadQuantAct[] = {
-    { "x",     RAD_OPD_IN,  0 },
-    { "q",     RAD_OPD_OUT, 0 },
-    { "scale", RAD_OPD_OUT, 0 },
-};
-
-static const RadParamSpec pRmsNormHadQuant[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_F64("eps"),
-    P_INT("group"),
-    P_STR("dtype"),
-    /* GemmaRMSNorm (Qwen3.5, Qwen3-Next, Gemma) stores a zero-centred gamma and uses `1 + w`.
-     * Forming that in bf16 costs 0.3% per channel, so libr4d adds it in fp32 after the load. 0 is
-     * a plain RMS norm. */
-    P_F64O("wadd"),
-};
-static const RadOperandSpec oRmsNormHadQuant[] = {
-    { "x",        RAD_OPD_IN,     0 },
-    { "residual", RAD_OPD_INOUT,  1 },   /* present = the fused_add_rms_norm form */
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },   /* layers with a bf16 consumer of the post-norm tensor */
-};
 
 /* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's.
  * `mode` is libr4d's optional integer spelling of the same choice; `act` wins if both are given. */
-static const RadParamSpec pGatedHadQuant[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_INT("group"),
-    P_STR("dtype"),
-    P_STRO("act"),
-    P_INTO("mode"),                         /* 0 = silu(a)*b, 1 = sigmoid(a)*b */
-    P_F64O("gate_cap"),
-    P_F64O("up_cap"),
-};
-static const RadOperandSpec oGatedHadQuant[] = {
-    { "a",     RAD_OPD_IN,  0 },
-    { "b",     RAD_OPD_IN,  1 },   /* absent = vLLM's packed gate_up layout, b = a + n */
-    { "q",     RAD_OPD_OUT, 0 },
-    { "scale", RAD_OPD_OUT, 0 },
-};
 
 /* Not in docs/OPS.md. Like `rmsnorm_had_quant_i8`, a fusion with no unfused equivalent: the GDN
  * gated RMS norm is per head while the rotation and the int8 scale are per token. */
-static const RadParamSpec pGdnGatedNormHadQuant[] = {
-    { "M",        RAD_P_INT, RAD_REQUIRED },
-    { "n",        RAD_P_INT, RAD_REQUIRED },
-    { "head_dim", RAD_P_INT, RAD_REQUIRED },
-    { "group",    RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "dtype",    RAD_P_STR, RAD_REQUIRED },
-    /* Z may be the interleaved qkvz projection rather than a compacted gate: element i of the
-     * flattened row sits at (i / zblk) * zgrp + (i % zblk). 0 means a contiguous gate. */
-    { "zgrp",     RAD_P_INT, RAD_OPTIONAL },
-    { "zblk",     RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oGdnGatedNormHadQuant[] = {
-    { "x",     RAD_OPD_IN,     0 },
-    { "z",     RAD_OPD_IN,     0 },
-    { "w",     RAD_OPD_WEIGHT, 0 },
-    { "q",     RAD_OPD_OUT,    0 },
-    { "scale", RAD_OPD_OUT,    0 },
-};
 
 /* Not in docs/OPS.md; spec §2.3's example of a fused op a plugin asks for first. Every
  * row-parallel linear's output is all-reduced and then normalised; fused, the all-reduce's bf16
  * output never exists. The unfused fallback is `all_reduce` then `rmsnorm_had_quant_i8`. */
-static const RadParamSpec pArLnHadQuant[] = {
-    { "M",          RAD_P_INT, RAD_REQUIRED },
-    { "n",          RAD_P_INT, RAD_REQUIRED },
-    P_F64("eps"),
-    { "group",      RAD_P_INT, RAD_REQUIRED },
-    { "world_size", RAD_P_INT, RAD_REQUIRED },
-    { "dtype",      RAD_P_STR, RAD_REQUIRED },
-    P_F64O("wadd"),
-    { "wire",       RAD_P_INT, RAD_OPTIONAL },   /* 0 = exact bf16, 6 = rotated 6-bit */
-};
-static const RadOperandSpec oArLnHadQuant[] = {
-    { "x",        RAD_OPD_IN,     0 },
-    { "residual", RAD_OPD_INOUT,  1 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "q",        RAD_OPD_OUT,    0 },
-    { "scale",    RAD_OPD_OUT,    0 },
-    { "out_bf16", RAD_OPD_OUT,    1 },
-};
 
 /* ---------------------------------------------- the small model ops and the sampler chain -----
  *
@@ -2247,33 +821,10 @@ static const RadParamSpec pMnDtype[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
 };
-static const RadParamSpec pSwigluClamped[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
-                                               P_STR("dtype") };
-static const RadParamSpec pSwigluClampedQuant[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
-                                                    P_INT("group"), P_STR("dtype") };
 /* swiglu_clamped_had_quant_i8g (G-3a): swiglu_clamped's parameters and the quantiser's group. */
-static const RadParamSpec pSwigluClampedHadQuant[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
-                                                       P_INT("group"), P_STR("dtype") };
 static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_STR("dtype"),
                                          P_INTO("block_size") };
 /* `kv_dtype` is the latent cache's: absent or bf16, or fp8_e4m3 (kv_store_fp8 at descale 1). */
-static const RadParamSpec pMlaAttn[] = { P_INT("M"),      P_INT("latent_dim"), P_INT("heads"),
-                                         P_INT("blocks"), P_INT("block_size"), P_F64("scale"),
-                                         P_STR("dtype"),  P_STRO("kv_dtype") };
-static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
-                                            P_INTO("w_stride"),  P_INTO("w_offset") };
-static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
-                                              P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"),
-                                              P_STR("dtype") };
-static const RadOperandSpec oMlaAttnPaged[] = { { "q", RAD_OPD_IN, 0 },
-                                                { "q_rope", RAD_OPD_IN, 1 },
-                                                { "kv", RAD_OPD_IN, 0 },
-                                                { "block_table", RAD_OPD_IN, 0 },
-                                                { "seqused", RAD_OPD_IN, 0 },
-                                                { "cu_seqlens", RAD_OPD_IN, 0 },
-                                                { "gate", RAD_OPD_IN, 1 },
-                                                { "out", RAD_OPD_OUT, 0 } };
 /* Hy4-flash's absorbed attention with a sink: libref's schemas (ref_registry.cpp), parameter for
  * parameter. The sinks are an f32 weight [heads]. */
 static const RadParamSpec pMlaAttnPagedSink[] = { P_INT("M"),          P_INT("heads"),
@@ -2312,11 +863,6 @@ static const RadOperandSpec oMlaAttnSelSink[] = { { "q", RAD_OPD_IN, 0 },
                                                   { "sinks", RAD_OPD_WEIGHT, 0 },
                                                   { "out", RAD_OPD_OUT, 0 },
                                                   { "rope_pos", RAD_OPD_IN, 1 } };
-static const RadOperandSpec oMlaAttn[] = { { "q", RAD_OPD_IN, 0 },
-                                           { "kv", RAD_OPD_IN, 0 },
-                                           { "bt", RAD_OPD_IN, 0 },
-                                           { "length", RAD_OPD_IN, 0 },
-                                           { "out", RAD_OPD_OUT, 0 } };
 static const RadParamSpec pDsaScore[] = { P_INT("M"),      P_INT("n"),    P_INT("heads"),
                                           P_INT("blocks"), P_INT("seqs"), P_STR("dtype"),
                                           P_INTO("row_part") };
@@ -2330,26 +876,8 @@ static const RadOperandSpec oDsaPool[] = {
     { "kg", RAD_OPD_IN, 0 },     { "ape", RAD_OPD_WEIGHT, 0 }, { "q", RAD_OPD_OUT, 0 },
     { "scale", RAD_OPD_OUT, 0 }, { "page", RAD_OPD_IN, 1 },    { "cache", RAD_OPD_INOUT, 1 }
 };
-static const RadParamSpec pRouterSigmoid[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
-static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
-    P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
-static const RadOperandSpec oRouterSigmoid[] = {
-    { "logits", RAD_OPD_IN, 0 }, { "bias", RAD_OPD_WEIGHT, 0 },
-    { "ids", RAD_OPD_OUT, 0 }, { "weights", RAD_OPD_OUT, 0 }
-};
 /* router_sigmoid_topk and moe_scatter as one op, with `ids` named once, and the `fill` of an
  * ungated shared arm's gate with 1 as an optional output. */
-static const RadParamSpec pRouterSigmoidScatter[] = { P_INT("M"), P_INT("n_expert"),
-    P_INTO("n_local"), P_INT("top_k"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype"),
-    P_INTO("expert_base"), P_STRO("protect") };
-static const RadOperandSpec oRouterSigmoidScatter[] = {
-    { "logits", RAD_OPD_IN, 0 },        { "bias", RAD_OPD_WEIGHT, 0 },
-    { "ids", RAD_OPD_OUT, 0 },          { "weights", RAD_OPD_OUT, 0 },
-    { "sorted_tok", RAD_OPD_OUT, 0 },   { "expert_offset", RAD_OPD_OUT, 0 },
-    { "expert_count", RAD_OPD_OUT, 0 }, { "gate", RAD_OPD_OUT, 1 },
-    { "inverse", RAD_OPD_OUT, 1 }
-};
 /* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */
 static const RadParamSpec pMnCap[] = {
@@ -2368,121 +896,18 @@ static const RadOperandSpec oBinary[] = {
 static const RadParamSpec pAdd[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("div"),
 };
-static const RadParamSpec pActMul[] = {
-    P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype"),
-};
 /* `M` is the step's token count and bands the op; the segment count is cu_seqlens' length. */
-static const RadParamSpec pSegMean[] = {
-    P_INT("M"), P_INT("n"), P_STR("dtype"),
-};
-static const RadOperandSpec oSegMean[] = {
-    { "x",          RAD_OPD_IN,  0 },
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "y",          RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pSegPool[] = {
-    P_INT("M"), P_INT("n"), P_STR("dtype"),
-};
-static const RadOperandSpec oSegPool[] = {
-    { "score",      RAD_OPD_IN,  0 },
-    { "v",          RAD_OPD_IN,  0 },
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "y",          RAD_OPD_OUT, 0 },
-};
 /* docs/OPS.md's `qk_norm_rope`: a fused [q | k | v] row in place, theta and not a table. */
-static const RadParamSpec pQkNormRope[] = {
-    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"), P_F64("theta"),
-    P_F64("eps"), P_F64O("scale"), P_STRO("mode"), P_INTO("rotary_dim"), P_F64O("wadd"),
-    P_INTO("v_norm"), P_STRO("sections"), P_STRO("comps"),
-};
 /* `M` is the input row count, a multiple of `k`. */
-static const RadParamSpec pPoolRows[] = {
-    P_INT("M"), P_INT("n"), P_INT("k"), P_F64O("mult"), P_STR("dtype"),
-};
 /* `n` is the point's values; y has n (2 freqs + 1) columns. */
-static const RadParamSpec pPointFourier[] = {
-    P_INT("M"), P_INT("n"), P_INT("freqs"), P_INTO("pi"), P_STR("dtype"),
-};
 /* `positions` may be absent at `rotary_dim` 0 (the norm alone), and an absent gain is a unit
  * gain. */
-static const RadOperandSpec oQkNormRope[] = {
-    { "qkv",       RAD_OPD_INOUT,  0 },
-    { "positions", RAD_OPD_IN,     1 },
-    { "q_w",       RAD_OPD_WEIGHT, 1 },
-    { "k_w",       RAD_OPD_WEIGHT, 1 },
-};
 /* `scalar` 1 says `w` is one element rather than one row, for the shape description; the shim
  * reads it off the operand. */
 static const RadParamSpec pMulWeight[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("scalar"),
 };
 /* The audio (USM conformer) tower's operators; libref's lists, field for field. */
-static const RadOperandSpec oClamp[] = {
-    { "x",  RAD_OPD_IN,     0 },
-    { "lo", RAD_OPD_WEIGHT, 0 },
-    { "hi", RAD_OPD_WEIGHT, 0 },
-    { "y",  RAD_OPD_OUT,    0 },
-};
-static const RadParamSpec pConv2d[] = {
-    P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"), P_INT("kh"), P_INT("kw"),
-    P_INT("stride"), P_INT("pad"), P_INTO("cu_div"), P_INTO("valid_stride"), P_STR("dtype"),
-    P_INTO("t_last"), P_STRO("act"),
-};
-static const RadOperandSpec oConv2d[] = {
-    { "x",          RAD_OPD_IN,     0 },
-    { "w",          RAD_OPD_WEIGHT, 0 },
-    { "cu_seqlens", RAD_OPD_IN,     0 },
-    { "valid",      RAD_OPD_IN,     1 },
-    { "y",          RAD_OPD_OUT,    0 },
-    { "b",          RAD_OPD_WEIGHT, 1 },
-};
-static const RadParamSpec pConv2dUnfold[] = {
-    P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("kh"), P_INT("kw"), P_INT("stride"),
-    P_INT("pad"), P_INTO("cu_div"), P_INTO("valid_stride"), P_INTO("t_last"), P_STR("dtype"),
-};
-static const RadOperandSpec oConv2dUnfold[] = {
-    { "x",          RAD_OPD_IN,  0 },
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "valid",      RAD_OPD_IN,  1 },
-    { "y",          RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pConv1dDw[] = {
-    P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"), P_STR("dtype"),
-};
-static const RadOperandSpec oConv1dDw[] = {
-    { "x",          RAD_OPD_IN,     0 },
-    { "w",          RAD_OPD_WEIGHT, 0 },
-    { "cu_seqlens", RAD_OPD_IN,     0 },
-    { "y",          RAD_OPD_OUT,    0 },
-    { "b",          RAD_OPD_WEIGHT, 1 },
-};
-static const RadParamSpec pRelSin[] = {
-    P_INT("M"), P_INT("n"), P_F64O("max_timescale"), P_STR("dtype"),
-};
-static const RadOperandSpec oRelSin[] = {
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pSegSin[] = {
-    P_INT("M"), P_INT("n"), P_INT("period"), P_F64O("max_timescale"), P_INTO("cu_div"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oSegSin[] = {
-    { "cu_seqlens", RAD_OPD_IN,  0 },
-    { "y",          RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pAttnLocalRel[] = {
-    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("left"), P_INT("right"),
-    P_F64("softcap"), P_INTO("cu_div"), P_STR("dtype"),
-};
-static const RadOperandSpec oAttnLocalRel[] = {
-    { "q",          RAD_OPD_IN,     0 },
-    { "k",          RAD_OPD_IN,     0 },
-    { "v",          RAD_OPD_IN,     0 },
-    { "relk",       RAD_OPD_IN,     0 },
-    { "pds",        RAD_OPD_WEIGHT, 0 },
-    { "cu_seqlens", RAD_OPD_IN,     0 },
-    { "out",        RAD_OPD_OUT,    0 },
-};
 static const RadOperandSpec oMulWeight[] = {
     { "x", RAD_OPD_IN,     0 },
     { "w", RAD_OPD_WEIGHT, 0 },
@@ -2568,15 +993,6 @@ static const RadOperandSpec oGridEmbed[] = {
     { "x",     RAD_OPD_INOUT,  0 },
     { "table", RAD_OPD_WEIGHT, 0 },
     { "coord", RAD_OPD_IN,     0 },
-};
-static const RadParamSpec pWindowOrder[] = { P_INT("M"), P_INT("window") };
-static const RadOperandSpec oWindowOrder[] = {
-    { "crd", RAD_OPD_IN,  0 },
-    { "cu",  RAD_OPD_IN,  1 },
-    { "idx", RAD_OPD_OUT, 0 },
-    { "inv", RAD_OPD_OUT, 0 },
-    { "pos", RAD_OPD_OUT, 0 },
-    { "cuw", RAD_OPD_OUT, 0 },
 };
 static const RadParamSpec pGridEmbedCpe[] = {
     P_INT("M"), P_INT("n"), P_INT("side"), P_STR("dtype"),
@@ -2686,119 +1102,17 @@ static const RadOperandSpec oEmbedQ[] = {
     { "x",      RAD_OPD_OUT,    0 },
     { "ahead",  RAD_OPD_IN,     1 },
 };
-static const RadParamSpec pPleGate[] = {
-    { "M",        RAD_P_INT, RAD_REQUIRED },
-    { "n",        RAD_P_INT, RAD_REQUIRED },
-    { "hc",       RAD_P_INT, RAD_REQUIRED },
-    { "eps",      RAD_P_F64, RAD_REQUIRED },
-    { "dtype",    RAD_P_STR, RAD_REQUIRED },
-    { "wadd",     RAD_P_F64, RAD_OPTIONAL },
-    { "gate_eps", RAD_P_F64, RAD_OPTIONAL },
-};
-static const RadOperandSpec oPleGate[] = {
-    { "k",       RAD_OPD_IN,     0 },
-    { "q",       RAD_OPD_IN,     0 },
-    { "v",       RAD_OPD_IN,     0 },
-    { "w_key",   RAD_OPD_WEIGHT, 0 },
-    { "w_query", RAD_OPD_WEIGHT, 0 },
-    { "w_conv",  RAD_OPD_WEIGHT, 0 },
-    { "gv",      RAD_OPD_OUT,    0 },
-    { "gvn",     RAD_OPD_OUT,    0 },
-};
 
-static const RadParamSpec pPleConv[] = {
-    { "M",        RAD_P_INT, RAD_REQUIRED },
-    { "n",        RAD_P_INT, RAD_REQUIRED },
-    { "width",    RAD_P_INT, RAD_REQUIRED },
-    { "dilation", RAD_P_INT, RAD_REQUIRED },
-    { "dtype",    RAD_P_STR, RAD_REQUIRED },
-};
 /* The optionals unite gdn_conv_prep's and gdn_conv_update's contracts: `has_init` serves
  * prefill, `num_accepted` decode. */
-static const RadOperandSpec oPleConv[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "w",            RAD_OPD_WEIGHT, 0 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "resid",        RAD_OPD_IN,     1 },
-    { "cache_idx",    RAD_OPD_IN,     1 },
-    { "has_init",     RAD_OPD_IN,     1 },
-    { "num_accepted", RAD_OPD_IN,     1 },
-    { "y",            RAD_OPD_OUT,    0 },
-};
 /* ple_conv's operands with `b`, a per-channel bias inside the silu, before `y`. */
-static const RadOperandSpec oPleConvBias[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "w",            RAD_OPD_WEIGHT, 0 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "resid",        RAD_OPD_IN,     1 },
-    { "cache_idx",    RAD_OPD_IN,     1 },
-    { "has_init",     RAD_OPD_IN,     1 },
-    { "num_accepted", RAD_OPD_IN,     1 },
-    { "b",            RAD_OPD_WEIGHT, 0 },
-    { "y",            RAD_OPD_OUT,    0 },
-};
 /* ple_conv's operands without `resid`, its parameters without `dilation`. */
-static const RadParamSpec pCausalConv[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "n",     RAD_P_INT, RAD_REQUIRED },
-    { "width", RAD_P_INT, RAD_REQUIRED },
-    { "dtype", RAD_P_STR, RAD_REQUIRED },
-};
-static const RadOperandSpec oCausalConv[] = {
-    { "x",            RAD_OPD_IN,     0 },
-    { "w",            RAD_OPD_WEIGHT, 0 },
-    { "conv_state",   RAD_OPD_INOUT,  0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "cache_idx",    RAD_OPD_IN,     1 },
-    { "has_init",     RAD_OPD_IN,     1 },
-    { "num_accepted", RAD_OPD_IN,     1 },
-    { "y",            RAD_OPD_OUT,    0 },
-};
 
 /* PLE's hashed n-gram ids. `state` is a rolling window of committed ids (RAD_KV_CONV's shape,
  * ple_conv's contract), except that a cold window holds EOS, not zero, since zero is a real token
  * id. */
-static const RadParamSpec pNgramIds[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "heads", RAD_P_INT, RAD_REQUIRED },
-    { "ngram", RAD_P_INT, RAD_REQUIRED },
-    { "eos",   RAD_P_INT, RAD_REQUIRED },
-};
-static const RadOperandSpec oNgramIds[] = {
-    { "tok",          RAD_OPD_IN,     0 },
-    { "state",        RAD_OPD_INOUT,  0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "mult",         RAD_OPD_WEIGHT, 0 },
-    { "vocab_sizes",  RAD_OPD_WEIGHT, 0 },
-    { "offsets",      RAD_OPD_WEIGHT, 0 },
-    { "cache_idx",    RAD_OPD_IN,     1 },
-    { "has_init",     RAD_OPD_IN,     1 },
-    { "num_accepted", RAD_OPD_IN,     1 },
-    { "ids",          RAD_OPD_OUT,    0 },
-    { "ahead_ids",    RAD_OPD_OUT,    1 },
-};
 
 /* ngram_ids' hash for each sequence's newest token on a draft head's pass (r4d_ngram_ids.hip). */
-static const RadParamSpec pNgramHint[] = {
-    { "M",     RAD_P_INT, RAD_REQUIRED },
-    { "heads", RAD_P_INT, RAD_REQUIRED },
-    { "ngram", RAD_P_INT, RAD_REQUIRED },
-    { "eos",   RAD_P_INT, RAD_REQUIRED },
-    { "hist",  RAD_P_INT, RAD_REQUIRED },
-};
-static const RadOperandSpec oNgramHint[] = {
-    { "tok",          RAD_OPD_IN,     0 },
-    { "pos",          RAD_OPD_IN,     0 },
-    { "cu",           RAD_OPD_IN,     0 },
-    { "mult",         RAD_OPD_WEIGHT, 0 },
-    { "vocab_sizes",  RAD_OPD_WEIGHT, 0 },
-    { "offsets",      RAD_OPD_WEIGHT, 0 },
-    { "cache_idx",    RAD_OPD_IN,     1 },
-    { "tail",         RAD_OPD_INOUT,  0 },
-    { "ids",          RAD_OPD_OUT,    0 },
-};
 
 static const RadParamSpec pLogits[] = {
     { "M",       RAD_P_INT, RAD_REQUIRED },
@@ -2815,138 +1129,25 @@ static const RadOperandSpec oLogits[] = {
 /* The lm_head as width classes of the vocabulary's rows: up to four (codes, scales, ids) triples,
  * a class's rows on this rank in `rows<i>`, ids global (`vocab_offset` is this rank's first), and
  * `vrow`, the inverse: each of the rank's ids' class width and row. */
-static const RadParamSpec pLogitsVocab[] = {
-    { "M",            RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab",      RAD_P_INT, RAD_REQUIRED },
-    { "n_embd",       RAD_P_INT, RAD_REQUIRED },
-    { "dtype",        RAD_P_STR, RAD_REQUIRED },
-    { "vocab_offset", RAD_P_INT, RAD_REQUIRED },
-    { "rows0",        RAD_P_INT, RAD_REQUIRED },
-    { "rows1",        RAD_P_INT, RAD_OPTIONAL },
-    { "rows2",        RAD_P_INT, RAD_OPTIONAL },
-    { "rows3",        RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oLogitsVocab[] = {
-    { "x",      RAD_OPD_IN,     0 },
-    { "w0",     RAD_OPD_WEIGHT, 0 },
-    { "s0",     RAD_OPD_WEIGHT, 0 },
-    { "ids0",   RAD_OPD_WEIGHT, 0 },
-    { "w1",     RAD_OPD_WEIGHT, 1 },
-    { "s1",     RAD_OPD_WEIGHT, 1 },
-    { "ids1",   RAD_OPD_WEIGHT, 1 },
-    { "w2",     RAD_OPD_WEIGHT, 1 },
-    { "s2",     RAD_OPD_WEIGHT, 1 },
-    { "ids2",   RAD_OPD_WEIGHT, 1 },
-    { "w3",     RAD_OPD_WEIGHT, 1 },
-    { "s3",     RAD_OPD_WEIGHT, 1 },
-    { "ids3",   RAD_OPD_WEIGHT, 1 },
-    { "vrow",   RAD_OPD_WEIGHT, 0 },
-    { "logits", RAD_OPD_OUT,    0 },
-};
 
 /* Every sampler scalar is per row and arrives in `params`, an array of RadSampleParams
  * (abi/rad_sample.h). Parameters are geometry, frozen at declare, so only the two extents are
  * parameters. */
-static const RadParamSpec pMVocab[] = {
-    { "M",       RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab", RAD_P_INT, RAD_REQUIRED },
-};
-static const RadParamSpec pMCand[] = {
-    { "M",      RAD_P_INT, RAD_REQUIRED },
-    { "n_cand", RAD_P_INT, RAD_REQUIRED },
-};
 /* The history stages read global token ids and write this rank's columns, so under a split
  * vocabulary they take the rank's first row, `vocab_off` (as sample_topk does). Absent is 0. */
-static const RadParamSpec pPenal[] = {
-    { "M",         RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab",   RAD_P_INT, RAD_REQUIRED },
-    { "vocab_off", RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oPenalties[] = {
-    { "logits",  RAD_OPD_INOUT, 0 },
-    { "params",  RAD_OPD_IN,    0 },
-    { "history", RAD_OPD_IN,    0 },
-};
 /* `breakers` is optional: a u8 plane shaped like `history`, nonzero where that position's token
  * is a whole DRY sequence breaker and so never penalised. */
-static const RadOperandSpec oDry[] = {
-    { "logits",   RAD_OPD_INOUT, 0 },
-    { "params",   RAD_OPD_IN,    0 },
-    { "history",  RAD_OPD_IN,    0 },
-    { "breakers", RAD_OPD_IN,    1 },
-};
 /* The n-gram ban's own plane: one i32 {n-gram length, window} pair a row (n 0 = off, window <= 0
  * = the whole staged history). A plane beside `params` rather than fields in it, because the
  * params row is the fixed 24-word RadSampleParams every sampler op shares. */
 /* `whitelist` is optional: a bitmask plane a row (a SET bit exempts that column from the ban,
  * the reference's whitelist), [M, ceil(n_vocab/32)] i32/u32, contiguous. Absent, nothing is
  * exempt. */
-static const RadOperandSpec oNgramBan[] = {
-    { "logits",    RAD_OPD_INOUT, 0 },
-    { "params",    RAD_OPD_IN,    0 },
-    { "history",   RAD_OPD_IN,    0 },
-    { "ngram",     RAD_OPD_IN,    0 },
-    { "whitelist", RAD_OPD_IN,    1 },
-};
-static const RadOperandSpec oTemp[] = {
-    { "logits", RAD_OPD_INOUT, 0 },
-    { "params", RAD_OPD_IN,    0 },
-};
-static const RadOperandSpec oMask[] = {
-    { "logits",  RAD_OPD_INOUT, 0 },
-    { "params",  RAD_OPD_IN,    0 },
-    { "bitmask", RAD_OPD_IN,    0 },
-};
 /* `pairs`, the optional vocab-parallel output: [M, 2 * n_cand] u32 of this rank's candidates as
  * (u32 global id, f32 logit), which sample_merge_topk reads after the all-gather. The kernel adds
  * `vocab_off`, so the gather needs no shard layout. Absent: the single-rank top-k. */
-static const RadParamSpec pTopk[] = {
-    { "M",         RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab",   RAD_P_INT, RAD_REQUIRED },
-    { "vocab_off", RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oTopk[] = {
-    { "logits",   RAD_OPD_IN,  0 },
-    { "params",   RAD_OPD_IN,  0 },
-    { "cand_idx", RAD_OPD_OUT, 0 },
-    { "cand_val", RAD_OPD_OUT, 0 },
-    { "pairs",    RAD_OPD_OUT, 1 },
-};
-static const RadOperandSpec oArgmax[] = {
-    { "logits", RAD_OPD_IN,  0 },
-    { "params", RAD_OPD_IN,  0 },
-    { "token",  RAD_OPD_OUT, 0 },
-};
 /* `stats` is [M, 2 + 2k] f32: max, sum of exp(l - max), then k (id, logit) pairs. `k` is the
  * deployment's width, `vocab_off` sample_topk's. */
-static const RadParamSpec pLogprobs[] = {
-    { "M",         RAD_P_INT, RAD_REQUIRED },
-    { "n_vocab",   RAD_P_INT, RAD_REQUIRED },
-    { "k",         RAD_P_INT, RAD_REQUIRED },
-    { "vocab_off", RAD_P_INT, RAD_OPTIONAL },
-};
-static const RadOperandSpec oLogprobs[] = {
-    { "logits", RAD_OPD_IN,  0 },
-    { "params", RAD_OPD_IN,  1 },   /* absent: every row */
-    { "stats",  RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oNarrow[] = {
-    { "cand_idx", RAD_OPD_INOUT, 0 },
-    { "cand_val", RAD_OPD_INOUT, 0 },
-    { "params",   RAD_OPD_IN,    0 },
-};
-static const RadOperandSpec oPick[] = {
-    { "cand_idx", RAD_OPD_IN,  0 },
-    { "cand_val", RAD_OPD_IN,  0 },
-    { "params",   RAD_OPD_IN,  0 },
-    { "token",    RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oMergeTopk[] = {
-    { "gathered", RAD_OPD_IN,  0 },
-    { "params",   RAD_OPD_IN,  0 },
-    { "cand_idx", RAD_OPD_OUT, 0 },
-    { "cand_val", RAD_OPD_OUT, 0 },
-};
 
 /* ------------------------------------------------------- pair_argmax, the joins, expert_scale
  *
@@ -2954,138 +1155,13 @@ static const RadOperandSpec oMergeTopk[] = {
  * schema), are this library's own; libref deliberately has no row for them, so that where libr4d
  * is not loaded (CPU-only, a --kernels list without it) the architecture falls back to the chain
  * each replaces. docs/OPS.md lists all six (checked by the ops_doc test). */
-static const RadParamSpec pPairArgmax[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oPairArgmax[] = {
-    { "pairs", RAD_OPD_IN,  0 },
-    { "idx",   RAD_OPD_OUT, 0 },
-    { "val",   RAD_OPD_OUT, 1 },
-};
 /* LiLiCorr's correlator (r4d_lili.hip; libref/ref_lili.cpp has the contracts). */
-static const RadParamSpec pLiliCand[] = {
-    P_INT("M"), P_INT("k"), P_INT("world"), P_INT("steps"), P_INT("n"), P_STR("dtype"),
-    P_F64O("eps"), P_INTO("row_k"),
-};
-static const RadOperandSpec oLiliCand[] = {
-    { "stats", RAD_OPD_IN, 0 },     { "pas", RAD_OPD_IN, 0 },
-    { "ln_w", RAD_OPD_WEIGHT, 0 },  { "ln_b", RAD_OPD_WEIGHT, 0 },
-    { "up_w", RAD_OPD_WEIGHT, 0 },  { "up_b", RAD_OPD_WEIGHT, 0 },
-    { "slot", RAD_OPD_WEIGHT, 0 },  { "rank", RAD_OPD_WEIGHT, 0 },
-    { "cand", RAD_OPD_OUT, 0 },     { "feat", RAD_OPD_OUT, 0 },     { "base", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLiliAttn[] = {
-    P_INT("M"), P_INT("steps"), P_INT("k"), P_INT("n_head"), P_INT("head_dim"), P_STR("dtype"),
-    P_F64O("scale"),
-};
-static const RadOperandSpec oLiliAttn[] = {
-    { "qkv", RAD_OPD_IN, 0 }, { "rel", RAD_OPD_WEIGHT, 0 }, { "same", RAD_OPD_WEIGHT, 0 },
-    { "out", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLiliFactor[] = { P_INT("M"), P_INT("L"), P_INT("n"), P_STR("dtype") };
-static const RadOperandSpec oLiliFactor[] = {
-    { "h", RAD_OPD_IN, 0 }, { "a", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLiliWalk[] = {
-    P_INT("M"), P_INT("steps"), P_INT("k"), P_INT("n"), P_STR("dtype"), P_F64O("eps"),
-    P_F64O("scale"),
-};
-static const RadOperandSpec oLiliWalk[] = {
-    { "edges", RAD_OPD_IN, 0 }, { "aout", RAD_OPD_IN, 0 }, { "cand", RAD_OPD_IN, 0 },
-    { "tokens", RAD_OPD_OUT, 0 }, { "scores", RAD_OPD_OUT, 1 },
-};
-static const RadParamSpec pNormJoin[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_F64("eps"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oNormAddNorm[] = {
-    { "a",   RAD_OPD_IN,     0 },
-    { "w_a", RAD_OPD_WEIGHT, 0 },
-    { "x",   RAD_OPD_INOUT,  0 },
-    { "w_y", RAD_OPD_WEIGHT, 0 },
-    { "y",   RAD_OPD_OUT,    0 },
-};
-static const RadParamSpec pNormAddNormRoute[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_F64("eps"),
-    P_STR("dtype"),
-    P_F64("mult"),
-    P_INT("group"),
-};
-static const RadOperandSpec oNormAddNormRoute[] = {
-    { "a",   RAD_OPD_IN,     0 },
-    { "w_a", RAD_OPD_WEIGHT, 0 },
-    { "x",   RAD_OPD_INOUT,  0 },
-    { "w_y", RAD_OPD_WEIGHT, 0 },
-    { "y",   RAD_OPD_OUT,    0 },
-    { "w_r", RAD_OPD_WEIGHT, 0 },
-    { "r",   RAD_OPD_OUT,    0 },
-    { "w_e", RAD_OPD_WEIGHT, 0 },
-    { "q",   RAD_OPD_OUT,    0 },
-    { "qs",  RAD_OPD_OUT,    0 },
-};
-static const RadOperandSpec oJoinAddScale[] = {
-    { "d",   RAD_OPD_IN,     0 },
-    { "w_d", RAD_OPD_WEIGHT, 0 },
-    { "r",   RAD_OPD_IN,     0 },
-    { "w_r", RAD_OPD_WEIGHT, 0 },
-    { "w_j", RAD_OPD_WEIGHT, 0 },
-    { "x",   RAD_OPD_INOUT,  0 },
-    { "s",   RAD_OPD_WEIGHT, 0 },
-    { "w_n", RAD_OPD_WEIGHT, 1 },
-    { "y",   RAD_OPD_OUT,    1 },
-};
-static const RadParamSpec pExpertScale[] = {
-    P_INT("M"),
-    P_INT("n_expert"),
-    P_INT("top_k"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oExpertScale[] = {
-    { "ids", RAD_OPD_IN,     0 },
-    { "w_e", RAD_OPD_WEIGHT, 0 },
-    { "ew",  RAD_OPD_INOUT,  0 },
-};
 
 /* ------------------------------------------------------------------------------- runtime LoRA
  * libref's schemas field for field (libref/ref_registry.cpp says what they mean): the loader
  * refuses a library whose schema differs from the first declarer's. The pools are plain inputs
  * (program buffers the engine fills between steps), and `dtype` is the tensor dtype name of `a`
  * (shrink) or `y` (expand), which the rows below match on. */
-static const RadParamSpec pLoraShrink[] = {
-    P_INT("M"),
-    P_INT("K"),
-    P_INT("R"),
-    P_INT("S"),
-    P_INTO("group"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oLoraShrink[] = {
-    { "a",       RAD_OPD_IN,  0 },
-    { "a_scale", RAD_OPD_IN,  1 },
-    { "slot",    RAD_OPD_IN,  0 },
-    { "lora_a",  RAD_OPD_IN,  0 },
-    { "t",       RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLoraExpand[] = {
-    P_INT("M"),
-    P_INT("N"),
-    P_INT("R"),
-    P_INT("S"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oLoraExpand[] = {
-    { "t",      RAD_OPD_IN,    0 },
-    { "slot",   RAD_OPD_IN,    0 },
-    { "lora_b", RAD_OPD_IN,    0 },
-    { "scale",  RAD_OPD_IN,    0 },
-    { "y",      RAD_OPD_INOUT, 0 },
-};
 
 /* attn_kv_sink: libref's spelling (libref/ref_registry.cpp pAttnKvSink, oAttnKvSink). N is a
  * capacity: attn_kv_sink_h256 launches by the k / v and cu operands' extents. */
@@ -3102,425 +1178,30 @@ static const RadOperandSpec oAttnKvSink[] = { { "q", RAD_OPD_IN, 0 },     { "k",
 
 /* ---- image generation (r4d_gen.hip, r4d_attn_gen.hip) -------------------------------------
  * ref's spellings (libref/ref_registry.cpp), field for field. */
-static const RadParamSpec pGenMn[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
-static const RadParamSpec pLnMod[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
-static const RadOperandSpec oLnMod[] = {
-    { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLnModQ[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("group"),
-                                        P_INT("gated"), P_STR("dtype") };
-static const RadOperandSpec oLnModQ[] = {
-    { "y", RAD_OPD_IN, 1 }, { "g", RAD_OPD_IN, 1 }, { "s", RAD_OPD_IN, 0 },
-    { "cu_seqlens", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 }, { "q", RAD_OPD_OUT, 0 },
-    { "scale", RAD_OPD_OUT, 0 }, { "z", RAD_OPD_OUT, 1 },
-};
 /* `act` is the gate's activation, "tanh" (the default) or "none". */
-static const RadParamSpec pTableAdd[] = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
-static const RadOperandSpec oTableAdd[] = {
-    { "x", RAD_OPD_IN, 0 }, { "t", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pMixRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_STR("dtype") };
-static const RadParamSpec pChanStats[] = { P_INT("M"), P_INT("n"), P_STR("mode"), P_INTO("var"),
-                                           P_F64O("eps"), P_STR("dtype") };
-static const RadOperandSpec oChanStats[] = {
-    { "x", RAD_OPD_IN, 0 }, { "mean", RAD_OPD_WEIGHT, 0 }, { "s", RAD_OPD_WEIGHT, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oMixRows[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pGateAdd[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_STRO("act") };
-static const RadOperandSpec oGateAdd[] = {
-    { "y", RAD_OPD_IN, 0 }, { "g", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "x", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pTimestep[] = { P_INT("M"), P_INT("n"), P_F64("scale"), P_F64("max_period"),
-                                          P_INTO("round"), P_F64O("clamp_min"), P_INTO("curve"),
-                                          P_STR("dtype") };
-static const RadOperandSpec oTimestep[] = { { "t", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-                                            { "table", RAD_OPD_WEIGHT, 1 } };
-static const RadOperandSpec oGather2[] = {
-    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pLane[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("dtype") };
-static const RadOperandSpec oLaneGather[] = {
-    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oLaneStore[] = {
-    { "src", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 },
-};
-static const RadOperandSpec oRandnLanes[] = {
-    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
-    { "cu_seqlens", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 },
-};
-static const RadOperandSpec oFlowEuler[] = {
-    { "v", RAD_OPD_IN, 0 }, { "sigma", RAD_OPD_IN, 0 }, { "sigma_next", RAD_OPD_IN, 0 },
-    { "cfg", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
-    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "inp_lat", RAD_OPD_IN, 1 }, { "inp_mask", RAD_OPD_IN, 1 }, { "state", RAD_OPD_INOUT, 0 },
-    { "preview", RAD_OPD_INOUT, 1 },
-};
 /* The k-diffusion sampler's input and step: `pred` "eps" or "v", the lanes f32. */
-static const RadParamSpec pKdStep[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_STR("pred"),
-                                        P_STR("dtype") };
-static const RadOperandSpec oKdInput[] = {
-    { "sigma", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
-    { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "state", RAD_OPD_INOUT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oKdStep[] = {
-    { "out", RAD_OPD_IN, 0 }, { "sigma", RAD_OPD_IN, 0 }, { "sigma_next", RAD_OPD_IN, 0 },
-    { "sigma_prev", RAD_OPD_IN, 0 }, { "cfg", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 },
-    { "lane", RAD_OPD_IN, 0 }, { "flags", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 },
-    { "sampler", RAD_OPD_IN, 0 }, { "step", RAD_OPD_IN, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "state", RAD_OPD_INOUT, 0 }, { "hist", RAD_OPD_INOUT, 0 }, { "preview", RAD_OPD_INOUT, 1 },
-};
 /* `round` 0 keeps the lists and the arithmetic in f32 (default 1, bf16 lists and roundings). */
-static const RadParamSpec pChanAffine[] = { P_INT("M"), P_INT("n"), P_STR("mul"), P_STR("add"),
-                                            P_STR("mode"), P_STR("dtype"), P_INTO("round") };
-static const RadOperandSpec oGenUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pConvNhwc[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
-                                          P_INT("stride"), P_STR("pad"), P_INT("up"),
-                                          P_STR("dtype") };
-static const RadOperandSpec oConvNhwc[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pIm2col[] = { P_INT("M"), P_INT("cin"), P_INT("k"), P_INT("stride"),
-                                        P_STR("pad"), P_INT("up"), P_STR("dtype") };
-static const RadParamSpec pL2Norm[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype"), P_INTO("round_length") };
-static const RadOperandSpec oL2Norm[] = {
-    { "x", RAD_OPD_IN, 0 }, { "gamma", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pSpaceDepth[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("ft"),
-                                            P_STR("dtype") };
-static const RadOperandSpec oSpaceDepth[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_INOUT, 0 } };
-static const RadOperandSpec oScatterAdd[] = {
-    { "v", RAD_OPD_IN, 0 }, { "idx", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pAttnPS[] = { P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"),
-                                        P_INTD("block_size"), P_INT("causal"), P_STR("q_dtype"),
-                                        P_STR("kv_dtype"), P_F64O("scale"), P_INTO("max_ctx"),
-                                        P_INTO("n_head"), P_INTO("max_seqs"), P_STRO("qk"),
-                                        P_STRO("pv") };
-static const RadOperandSpec oAttnPS[] = {
-    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
-    { "kv_cache", RAD_OPD_IN, 1 }, { "block_table", RAD_OPD_IN, 1 }, { "seqused", RAD_OPD_IN, 1 },
-    { "cu_seqlens", RAD_OPD_IN, 0 }, { "k_descale", RAD_OPD_IN, 1 }, { "v_descale", RAD_OPD_IN, 1 },
-    { "k_i8", RAD_OPD_IN, 1 }, { "k_scale", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 },
-    { "v_scale", RAD_OPD_IN, 1 },
-};
 
 /* ---- audio generation (r4d_audio.hip); the same specs as libref's (ref_registry.cpp). */
-static const RadParamSpec pConv1d[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
-                                        P_INT("dil"), P_STRO("act"), P_STR("dtype"),
-                                        P_INTO("causal"), P_INTO("stride"), P_INTO("pad"),
-                                        P_INTO("cu_div") };
-static const RadOperandSpec oConv1d[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "res", RAD_OPD_IN, 1 }, { "y", RAD_OPD_OUT, 0 }, { "b", RAD_OPD_WEIGHT, 1 },
-};
-static const RadParamSpec pConvT1d[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("stride"),
-                                         P_STR("dtype"), P_INTO("pad"), P_INTO("k") };
-static const RadOperandSpec oConvT1d[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
-    { "cu_seqlens", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pSnake[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_INTO("log") };
-static const RadOperandSpec oSnake[] = {
-    { "x", RAD_OPD_IN, 0 }, { "alpha", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-    { "beta", RAD_OPD_WEIGHT, 1 },
-};
-static const RadParamSpec pCfgTopk[] = { P_INT("M"), P_INT("n_vocab"), P_INT("k"), P_INT("rep"),
-                                         P_INTO("cond_k"), P_F64("cfg"), P_F64O("temp"),
-                                         P_INT("stream"), P_STR("dtype"), P_INTO("sup_lo"),
-                                         P_INTO("sup_hi"), P_F64O("penalty"),
-                                         P_F64O("top_p") };
-static const RadOperandSpec oCfgTopk[] = {
-    { "logits", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "frame", RAD_OPD_IN, 0 },
-    { "ids", RAD_OPD_OUT, 0 }, { "cfg", RAD_OPD_IN, 1 }, { "lane", RAD_OPD_IN, 1 },
-    { "hist", RAD_OPD_INOUT, 1 },
-};
-static const RadParamSpec pRvqEmbed[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_codes"),
-                                          P_INT("vocab"), P_INT("off0"), P_F64("scale"),
-                                          P_STR("dtype"), P_INTO("round"), P_INTO("clamp") };
-static const RadOperandSpec oRvqEmbed[] = {
-    { "codes", RAD_OPD_IN, 0 }, { "t0", RAD_OPD_WEIGHT, 0 }, { "t1", RAD_OPD_WEIGHT, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pVqEncode[] = { P_INT("M"), P_INT("n"), P_INT("dim"), P_INT("bins"),
-                                          P_STR("dtype") };
-static const RadOperandSpec oVqEncode[] = {
-    { "x", RAD_OPD_INOUT, 0 }, { "in_w", RAD_OPD_WEIGHT, 0 }, { "in_b", RAD_OPD_WEIGHT, 0 },
-    { "cb", RAD_OPD_WEIGHT, 0 }, { "out_w", RAD_OPD_WEIGHT, 0 }, { "out_b", RAD_OPD_WEIGHT, 0 },
-    { "codes", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pFrameMix[] = { P_INT("M"), P_INT("n_embd"), P_INT("L"), P_INT("stride"),
-                                           P_INTO("rep"), P_STR("dtype") };
-static const RadParamSpec pVqEuclidean[] = { P_INT("M"), P_INT("n"), P_INT("bins"), P_STR("dtype") };
-static const RadOperandSpec oVqEuclidean[] = {
-    { "x", RAD_OPD_INOUT, 0 }, { "cb", RAD_OPD_WEIGHT, 0 }, { "codes", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oFrameMix[] = {
-    { "hid", RAD_OPD_IN, 0 }, { "logits", RAD_OPD_WEIGHT, 0 }, { "scale", RAD_OPD_WEIGHT, 0 },
-    { "lane", RAD_OPD_IN, 0 }, { "frame", RAD_OPD_IN, 0 }, { "status", RAD_OPD_IN, 0 },
-    { "dst", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pEndStatus[] = { P_INT("M"), P_INT("end"), P_INT("rep") };
-static const RadOperandSpec oEndStatus[] = {
-    { "ids", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "status", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pRasPick[] = { P_INT("M"), P_INT("win"), P_INT("lo"), P_INT("hi"),
-                                         P_INTO("rep"), P_INTO("clear") };
-static const RadOperandSpec oRasPick[] = {
-    { "first", RAD_OPD_IN, 0 }, { "alt", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 },
-    { "hist", RAD_OPD_INOUT, 0 }, { "ids", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pFrameStore[] = { P_INT("M"), P_INT("n_codes"), P_INT("stride"),
-                                            P_INTO("rep"), P_INTO("skip") };
-static const RadOperandSpec oFrameStore[] = {
-    { "codes", RAD_OPD_IN, 0 }, { "lane", RAD_OPD_IN, 0 }, { "frame", RAD_OPD_IN, 0 },
-    { "status", RAD_OPD_IN, 0 }, { "dst", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pFourier[] = { P_INT("M"), P_INT("n"), P_INTO("round"), P_STR("dtype") };
-static const RadOperandSpec oFourier[] = {
-    { "t", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pWinInput[] = { P_INT("M"), P_INT("n_lat"), P_INT("n_zero"),
-                                          P_INT("n_cond"), P_INT("stride"), P_STR("dtype") };
-static const RadOperandSpec oWinInput[] = {
-    { "lat", RAD_OPD_IN, 0 }, { "cond", RAD_OPD_IN, 0 }, { "lat_cu", RAD_OPD_IN, 0 },
-    { "win_lane", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pWinPrep[] = { P_INT("M"), P_INT("n"), P_INT("stride"), P_INT("ov"),
-                                         P_STR("dtype") };
-static const RadOperandSpec oWinPrep[] = {
-    { "flags", RAD_OPD_IN, 0 }, { "t", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 },
-    { "win_index", RAD_OPD_IN, 0 }, { "win_lane", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 },
-    { "lat_cu", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_IN, 0 }, { "noise", RAD_OPD_INOUT, 0 },
-    { "lat", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pWinFinish[] = { P_INT("M"), P_INT("n"), P_INT("n_cond"), P_INT("stride"),
-                                           P_INT("ov"), P_STR("dtype") };
-static const RadOperandSpec oWinFinish[] = {
-    { "flags", RAD_OPD_IN, 0 }, { "pair", RAD_OPD_IN, 0 }, { "win_lane", RAD_OPD_IN, 0 },
-    { "lat_cu", RAD_OPD_IN, 0 }, { "cond", RAD_OPD_IN, 0 }, { "lat", RAD_OPD_INOUT, 0 },
-    { "prev", RAD_OPD_INOUT, 0 }, { "prev_cond", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pChanSplit[] = { P_INT("M"), P_INT("n"), P_INT("parts"), P_STR("dtype") };
-static const RadParamSpec pInterleave[] = { P_INT("M"), P_STR("dtype") };
-static const RadOperandSpec oInterleave2[] = {
-    { "a", RAD_OPD_IN, 0 }, { "b", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pIota[] = { P_INT("M"), P_INT("start"), P_INT("step"),
-                                      P_INTO("period") };
-static const RadOperandSpec oIota[] = { { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pCuRepeat[] = { P_INT("M"), P_INT("mult") };
-static const RadParamSpec pSubI32[] = { P_INT("M") };
-static const RadOperandSpec oSubI32[] = {
-    { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oCuRepeat[] = { { "len", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pIntAffine[] = { P_INT("M"), P_STR("src"), P_STR("mul"), P_STR("add") };
-static const RadOperandSpec oIntAffine[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pSnakeAa[] = { P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("k"),
-                                         P_INTO("log"), P_STR("dtype") };
-static const RadOperandSpec oSnakeAa[] = {
-    { "x", RAD_OPD_IN, 0 }, { "alpha", RAD_OPD_WEIGHT, 0 }, { "beta", RAD_OPD_WEIGHT, 0 },
-    { "f_up", RAD_OPD_WEIGHT, 0 }, { "f_down", RAD_OPD_WEIGHT, 0 }, { "cu_seqlens", RAD_OPD_IN, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
 
 /* ---- video generation (r4d_video.hip); the same specs as libref's (ref_registry.cpp). `geom` is
  * the request's latent geometry, i32 on the device. */
-static const RadParamSpec pRmsMod[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INTO("gated"),
-                                        P_STR("dtype"), P_F64O("wadd"),
-                                         P_INTO("norm_once"), P_STRO("norm") };
-static const RadOperandSpec oRmsMod[] = {
-    { "y", RAD_OPD_IN, 1 }, { "g", RAD_OPD_IN, 1 }, { "s", RAD_OPD_IN, 0 },
-    { "w", RAD_OPD_WEIGHT, 1 }, { "cu_seqlens", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-    { "z", RAD_OPD_OUT, 0 }, { "colmap", RAD_OPD_IN, 1 },
-};
-static const RadParamSpec pRmsModQ[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("group"),
-                                         P_INT("gated"), P_STR("dtype"), P_F64O("wadd"),
-                                         P_INTO("norm_once"), P_STRO("norm") };
-static const RadOperandSpec oRmsModQ[] = {
-    { "y", RAD_OPD_IN, 1 }, { "g", RAD_OPD_IN, 1 }, { "s", RAD_OPD_IN, 0 },
-    { "w", RAD_OPD_WEIGHT, 1 }, { "cu_seqlens", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-    { "q", RAD_OPD_OUT, 0 }, { "scale", RAD_OPD_OUT, 0 }, { "z", RAD_OPD_OUT, 1 },
-    { "colmap", RAD_OPD_IN, 1 },
-};
-static const RadOperandSpec oFlowX0[] = {
-    { "v", RAD_OPD_IN, 0 }, { "t", RAD_OPD_IN, 0 }, { "sigma", RAD_OPD_IN, 0 },
-    { "sigma_next", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
-static const RadOperandSpec oFlowRM[] = {
-    { "v", RAD_OPD_IN, 0 }, { "x0", RAD_OPD_INOUT, 0 }, { "sigma", RAD_OPD_IN, 0 },
-    { "r", RAD_OPD_IN, 0 }, { "hb1", RAD_OPD_IN, 0 }, { "hb2", RAD_OPD_IN, 0 },
-    { "order", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pPatchUnfold[] = { P_INT("M"), P_INT("C"), P_INT("pt"), P_INT("ph"),
-                                             P_INT("pw"), P_STR("mul"), P_STR("add"),
-                                             P_STR("dtype") };
-static const RadOperandSpec oPatchUnfold[] = {
-    { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pVtileGather[] = { P_INT("M"), P_INT("n"), P_INT("tile"),
-                                             P_INT("overlap"), P_INT("frames"), P_INT("period"),
-                                             P_INT("n_reg"), P_STR("dtype") };
-static const RadOperandSpec oVtileGather[] = {
-    { "x", RAD_OPD_IN, 0 }, { "reg", RAD_OPD_WEIGHT, 0 }, { "geom", RAD_OPD_IN, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pVtileStitch[] = { P_INT("M"), P_INT("tile"), P_INT("overlap"),
-                                             P_INT("scale"), P_INT("pt"), P_INT("skip"),
-                                             P_INT("keep"), P_INT("blend"), P_INT("period"),
-                                             P_STR("mean"), P_STR("std") };
-static const RadOperandSpec oVtileStitch[] = {
-    { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_INOUT, 0 },
-    { "y", RAD_OPD_OUT, 0 },
-};
 /* The tiled encoder (r4d_video.hip): the plan, the cut and the blend. `geom` is the request's
  * (clip, H, W); plan and crop take it in pixels, join in latent units. */
-static const RadParamSpec pVtilePlan[] = { P_INT("M"), P_INT("tile"), P_INT("overlap"),
-                                           P_INT("ratio") };
-static const RadOperandSpec oVtilePlan[] = {
-    { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pVtileCrop[] = { P_INT("M"), P_INT("tile"), P_INT("overlap"),
-                                           P_INT("ratio"), P_STR("dtype") };
-static const RadOperandSpec oVtileCrop[] = {
-    { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pVtileJoin[] = { P_INT("M"), P_INT("tile"), P_INT("overlap"),
-                                           P_INT("n"), P_STR("dtype") };
-static const RadOperandSpec oVtileJoin[] = {
-    { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pGridPos3[] = { P_INT("M"), P_INT("T"), P_INT("H"), P_INT("W"),
-                                          P_INT("period"), P_F64("scale") };
-static const RadOperandSpec oGridPos3[] = { { "y", RAD_OPD_OUT, 0 } };
 
 /* ---- a video latent upscaler (r4d_upscaler.hip); the same specs as libref's. `geom` is the
  * request's volume, i32 on the device; patch_fold takes patch_unfold's specs. */
-static const RadParamSpec pConv3d[] = { P_INT("M"), P_INT("cin"), P_INT("cout"), P_INT("k"),
-                                        P_INT("kt"), P_STR("dtype"), P_INTO("stride"),
-                                        P_INTO("stride_t"), P_INTO("causal"), P_STRO("pad"),
-                                        P_INTO("reflect"), P_STRO("tpad"), P_INTO("tpre") };
-static const RadOperandSpec oConv3d[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
-    { "geom", RAD_OPD_IN, 0 }, { "res", RAD_OPD_IN, 1 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pGroupNorm[] = { P_INT("M"), P_INT("n"), P_INT("groups"), P_F64("eps"),
-                                           P_STR("act"), P_STR("dtype") };
-static const RadOperandSpec oGroupNorm[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
-    { "mod", RAD_OPD_IN, 1 }, { "stats", RAD_OPD_INOUT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pTconvDw[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_STR("dtype") };
-static const RadOperandSpec oTconvDw[] = {
-    { "x", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
-    { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadOperandSpec oResizeBil[] = {
-    { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pFlowRenoise[] = { P_INT("M"), P_INT("n"), P_INT("stream"),
-                                             P_STR("dtype") };
-static const RadOperandSpec oFlowRenoise[] = {
-    { "sigma", RAD_OPD_IN, 0 }, { "seed", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
-static const RadParamSpec pCondAug[] = { P_INT("M"), P_INT("n"), P_INT("stream"), P_F64("aug"),
-                                         P_STR("dtype") };
-static const RadOperandSpec oCondAug[] = {
-    { "seed", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
 
 /* ---- LTX-2 (r4d_ltx.hip); the same specs as libref's. */
-static const RadParamSpec pRopeSplit[] = { P_INT("M"), P_INT("n_head"), P_INT("head_dim"),
-                                           P_INT("dim"), P_INT("n_dims"), P_F64("theta"),
-                                           P_STR("max"), P_INTO("head0"), P_STR("dtype") };
-static const RadOperandSpec oRopeSplit[] = {
-    { "x", RAD_OPD_INOUT, 0 }, { "positions", RAD_OPD_IN, 0 },
-};
-static const RadParamSpec pHeadGate[] = { P_INT("M"), P_INT("n_head"), P_INT("head_dim"),
-                                          P_STR("dtype") };
-static const RadOperandSpec oHeadGate[] = { { "g", RAD_OPD_IN, 0 }, { "x", RAD_OPD_INOUT, 0 } };
-static const RadParamSpec pLtxGuide[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
-static const RadOperandSpec oLtxGuide[] = {
-    { "vc", RAD_OPD_IN, 0 }, { "vu", RAD_OPD_IN, 1 }, { "vs", RAD_OPD_IN, 1 },
-    { "vm", RAD_OPD_IN, 1 }, { "scales", RAD_OPD_IN, 0 }, { "sched", RAD_OPD_IN, 0 },
-    { "stats", RAD_OPD_INOUT, 0 }, { "x", RAD_OPD_INOUT, 0 },
-};
 /* LTX-2's VAE, audio VAE and vocoder (r4d_ltx.hip); `geom` is x's volume, i32 on the device. */
-static const RadParamSpec pPixelNorm[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("form"),
-                                           P_STRO("act"), P_INTO("ileave"), P_STR("dtype"),
-                                           P_F64O("mult") };
-static const RadOperandSpec oPixelNorm[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pD2s3d[] = { P_INT("M"), P_INT("C"), P_INT("st"), P_INT("sh"),
-                                       P_INT("sw"), P_INTO("drop"), P_STR("dtype") };
-static const RadOperandSpec oD2s3d[] = { { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-                                         { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pS2d3d[] = { P_INT("M"), P_INT("C"), P_INT("st"), P_INT("sh"),
-                                       P_INT("sw"), P_INTO("tpre"), P_INTO("group"),
-                                       P_STR("mode"), P_INTO("add"), P_STR("dtype") };
-static const RadOperandSpec oS2d3d[] = { { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-                                         { "y", RAD_OPD_INOUT, 0 } };
-static const RadParamSpec pPixPatch[] = { P_INT("M"), P_INT("p"), P_INT("C"), P_STRO("order"),
-                                          P_STR("dtype") };
-static const RadOperandSpec oPixPatch[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pVolIndex[] = { P_INT("M") };
-static const RadOperandSpec oVolIndex[] = { { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pTileGrid[] = { P_INT("M"), P_INT("tile"), P_INT("stride"), P_STRO("rule"),
-                                          P_INTO("min"), P_INTO("tile_t"), P_INTO("stride_t"),
-                                          P_INTO("min_t"), P_INTO("tail") };
-static const RadOperandSpec oTileGrid[] = { { "geom", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pTileCrop[] = { P_INT("M"), P_INT("C"), P_STR("dtype") };
-static const RadOperandSpec oTileCrop[] = { { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-                                            { "box", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pTileStitch[] = { P_INT("M"), P_INT("tile"), P_INT("stride"),
-                                            P_STRO("rule"), P_INTO("min"), P_INTO("tile_t"),
-                                            P_INTO("stride_t"), P_INTO("min_t"), P_INT("scale"),
-                                            P_INTO("scale_t"), P_INT("p"), P_INT("C"),
-                                            P_STRO("order"), P_STR("dtype") };
-static const RadOperandSpec oTileStitch[] = { { "x", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-                                              { "first", RAD_OPD_IN, 0 },
-                                              { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pStftMel[] = { P_INT("M"), P_INT("hop"), P_INT("nfft"), P_INT("n_mel"),
-                                         P_INT("ch"), P_STR("dtype") };
-static const RadOperandSpec oStftMel[] = { { "x", RAD_OPD_IN, 0 }, { "basis", RAD_OPD_WEIGHT, 0 },
-                                           { "mel", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 } };
-static const RadParamSpec pBweUp[] = { P_INT("M"), P_INT("ratio"), P_INT("ch"), P_STR("dtype") };
-static const RadOperandSpec oBweUp[] = { { "x", RAD_OPD_IN, 0 }, { "res", RAD_OPD_IN, 0 },
-                                         { "y", RAD_OPD_OUT, 0 } };
 
 /* ---- video sparse attention (r4d_vsa.hip); the same specs as libref's. `segs` cuts the packed
  * rows into dense segments and the video grid, `geom` is the request's latent geometry; `sel` is
  * vsa_select's output and attn_vsa's input. `v` of vsa_select is read only for `coarse`. */
-static const RadParamSpec pVsa[] = { P_INT("M"), P_INT("head_dim"), P_INT("tile_t"),
-                                     P_INT("tile_h"), P_INT("tile_w"), P_INT("patch"),
-                                     P_F64("sparsity"), P_F64O("scale") };
-static const RadOperandSpec oVsaSelect[] = {
-    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 1 },
-    { "segs", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 },
-    { "sel", RAD_OPD_OUT, 0 }, { "coarse", RAD_OPD_OUT, 1 },
-};
 /* attn_vsa adds attn_prefix_self's int8 Q.K form at the end of the shared list: `qk` "i8" with
  * `k_i8` [M, n_head head_dim] and `k_scale` [M, n_head], quant_act_i8g's codes and scales of k at
  * group head_dim; and the fp8 P.V form: `pv` "fp8" with `v` as quant_cols_fp8's E4M3 codes and
  * `v_scale` [n_head head_dim] their column scales. */
-static const RadParamSpec pAttnVsa[] = { P_INT("M"), P_INT("head_dim"), P_INT("tile_t"),
-                                         P_INT("tile_h"), P_INT("tile_w"), P_INT("patch"),
-                                         P_F64("sparsity"), P_F64O("scale"), P_STRO("qk"),
-                                         P_STRO("pv") };
-static const RadOperandSpec oAttnVsa[] = {
-    { "q", RAD_OPD_IN, 0 }, { "k", RAD_OPD_IN, 0 }, { "v", RAD_OPD_IN, 0 },
-    { "segs", RAD_OPD_IN, 0 }, { "geom", RAD_OPD_IN, 0 }, { "sel", RAD_OPD_IN, 0 },
-    { "coarse", RAD_OPD_IN, 1 }, { "gate", RAD_OPD_IN, 1 }, { "out", RAD_OPD_OUT, 0 },
-    { "k_i8", RAD_OPD_IN, 1 }, { "k_scale", RAD_OPD_IN, 1 }, { "v_scale", RAD_OPD_IN, 1 },
-};
 
 /* quant_cols_fp8: E4M3 codes with one scale per column over every row (an attention's V for its
  * fp8 P.V); the same spec as libref's. */
@@ -3545,7 +1226,6 @@ static const RadParamSpec pPixtralRope[] = { P_INT("M"), P_INT("head_dim"), P_IN
 static const RadOperandSpec oPixtralRope[] = { { "qkv", RAD_OPD_INOUT, 0 }, { "coord", RAD_OPD_IN, 0 } };
 static const RadParamSpec pPixtralMerge[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
 static const RadOperandSpec oPixtralMerge[] = { { "x", RAD_OPD_IN, 0 }, { "coord", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
-
 
 static const RadOpSchema kSchemas[] = {
 { "embed_attn", ROW(pEmbedAttn), ROW(oEmbedAttn),
@@ -3902,55 +1582,15 @@ static const RadOpSchema kSchemas[] = {
 /* ---- attention ------------------------------------------------------------------------------
  * `causal` is a constraint: the paged prefill kernels are causal and the vision kernel dense, and
  * neither serves the other's masking. */
-static const RadConstraint cAttnPrefillBf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* q_len <= 10 is q_len*gqa <= 64 at the gqa 6 this kernel is compiled for. It is also the bucket
  * boundary splitting `attn_paged` into decode and prefill bands (spec §2.2). */
 /* The int8 cache (int8 K and V, one f16 scale each per token and head; abi/rad_builder.h). */
-static const RadConstraint cAttnPrefillI8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeI8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeBf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The DFlash2 drafter: head_dim 128, 4 queries per kv head, and a sliding window, which this
  * kernel supports and the h256 pair above does not. */
-static const RadConstraint cAttnDecodeH128I8[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Gemma 4 dense sliding window: head_dim 256, 2 queries per kv head, windowed decode
  * (r4d_attn_paged_h256_gqa2.hip). `window` is a launch argument (1024 in the model, 0 = full
  * attention). q_len <= 32 is q_len*gqa <= 64 at gqa 2, and the bucket boundary to prefill. */
-static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
 /* attn_paged_qrow_tree on the same kernel: causal only (a tree has no two-sided reading). */
-static const RadConstraint cAttnTreeDecodeH256Gqa2I8[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnTreeDecodeH256Gqa2Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH256Gqa2Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Head_dim 128 at 8 queries per kv head under attn_paged_qrow: the gqa-4 kernel above with each kv
  * head mapped onto two query groups (R4DArgs::kv_rep), so q_len * 4 <= 64 bounds it where gqa 8's
  * own decode (q_len <= 8, no window) stops at 8. The 31B's DFlash drafter: 64 heads over 8 kv heads,
@@ -3960,83 +1600,23 @@ static const RadConstraint cAttnQrowH128G8I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
-static const RadConstraint cAttnQrowH128G8Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Gemma 4 dense sliding-window prefill (r4d_attn_paged_h256_gqa2.hip): the decode leg's geometry
  * without a q_len bound, serving q_len > 32. The kernel's WIN bit masks the window and skips tiles
  * below it. Without this row the prefill band would have no device kernel, which is fatal (spec
  * §17: libref is an opt-in fallback). */
-static const RadConstraint cAttnPrefillH256Gqa2I8[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH256Gqa2Bf16[] = {
-    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Gemma 3 sliding window: head_dim 128, 2 queries per kv head (r4d_attn_paged_h128_gqa2w.hip).
  * window >= 1 only: window 0 at this geometry is the tuned full-attention pair above. Decode is
  * q_len <= 32 (q_len*gqa <= 64), prefill takes the rest. */
-static const RadConstraint cAttnDecodeH128Gqa2wI8[] = {
-    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128Gqa2wBf16[] = {
-    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnPrefillH128Gqa2wI8[] = {
-    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH128Gqa2wBf16[] = {
-    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Eight queries per KV head, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
  * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
-static const RadConstraint cAttnPrefillH256G8Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The decode pair at gqa 8, head_dim 256. */
-static const RadConstraint cAttnDecodeH256G8Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Four queries per KV head, head_dim 256 (r4d_attn_paged_h256_gqa4.hip): Qwen3.5-0.8B, 8 query
  * heads over 2. `q_len <= 16` is the same `q_len * gqa <= 64` bound, so every legal speculation
  * depth is a decode launch at this ratio. */
-static const RadConstraint cAttnPrefillH256G4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH256G4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH256G4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH256G4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The prefill pair at head_dim 64 (LFM2: 32 query heads over 8). No decode row exists at this
  * width (the split-KV kernel's lanes hold 128 or 256 columns), so the query-tiled kernel serves
  * every q_len. */
-static const RadConstraint cAttnPrefillH64G4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH64G4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 64), C_EQ("gqa", 4), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The windowed kernels (r4d_attn_paged_window.hip): head_dim 128, 256 and 512, 1/2/4/8 queries per
  * KV head (16 at 512), any window, causal or not. Gemma 4's sliding layers are h256/gqa2 with a
  * 1024-token window, its full layers h512 at gqa 8 (TP1/TP2), 4 (TP4) or 2 (TP8), the 12B's at
@@ -4099,19 +1679,6 @@ R4D_WIN_AHEAD_C(cWinAheadH256G8Bf16, 256, 8, "bf16") R4D_WIN_AHEAD_C(cWinAheadH2
  * QSA layers, 24 query heads over 2. `q_len <= 5` is the same `q_len * gqa <= 64` bound, tighter
  * than the legal speculation depths: a depth-7 verify (q_len 8) takes the prefill kernel, which
  * serves any q_len causally. */
-static const RadConstraint cAttnPrefillH256G12Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH256G12Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeGqH256G12Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
 /* Six queries per KV head, head_dim 256, paged block 4 (r4d_attn_paged_h256_gqa6_bs4.hip): the
  * gqa12 leg's QSA layers at four ranks. The model's two KV heads are each replicated across a rank
  * pair, so a rank declares 6 queries over its 1 kv head. `q_len <= 10` is `q_len * gqa <= 64` at
@@ -4125,62 +1692,10 @@ static const RadConstraint cAttnPrefillH256G6Bs4Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
-static const RadConstraint cAttnDecodeH256G6Bs4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The gate and quantiser as the merge's epilogue at the four-rank ratio: the gqa12 pair's
  * constraints with ratio and verify width moved together (`q_len <= 10`, not `<= 5`). */
-static const RadConstraint cAttnDecodeGqH256G6Bs4Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
 /* The i8 cache (int8 K and V, an f16 scale each per token and head) on the QSA layers' two ratios
  * and at gqa 8 with 16-token pages. */
-static const RadConstraint cAttnPrefillH256G12I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH256G12I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeGqH256G12I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 12), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 5), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
-static const RadConstraint cAttnPrefillH256G6Bs4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH256G6Bs4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeGqH256G6Bs4I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 6), C_EQ("block_size", 4),
-    C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
-static const RadConstraint cAttnPrefillH256G8I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH256G8I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeGqH256G8I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-    C_EQ("group", 128), C_IN("act", "sigmoid"),
-};
-static const RadConstraint cAttnPrefillH128G8Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Non-causal is served, the window is not.
  *
  * `causal` is a runtime field of R4DArgs: at cz == 0 the shared decode kernel bounds the key by
@@ -4190,107 +1705,28 @@ static const RadConstraint cAttnPrefillH128G8Bf16[] = {
  *
  * `window` stays C_EQ 0 because it is a template parameter: this dispatch instantiates WIN = 0,
  * so a windowed geometry would silently attend to everything. */
-static const RadConstraint cAttnDecodeH128G8Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* The i8 cache on the same pair (MiniCPM5-2B's trunk and its DSpark drafter). */
-static const RadConstraint cAttnPrefillH128G8I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128G8I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
 
 /* Seven queries per kv head at head_dim 128 (Nanbeige4.3-33B: 56 query heads over 8), from
  * r4d_attn_paged_h128_gqa7.hip. Same body and the same 48 query positions a prefill block as the
  * gqa-8 pair above, at 21 warps rather than 24 because 7 does not divide 384 rows. The decode leg
  * holds 63 rows of q_len * gqa, so nine query positions where gqa 8 stops at eight; a wider verify
  * takes the prefill kernel. */
-static const RadConstraint cAttnPrefillH128G7I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH128G7Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH128G7I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 9), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128G7Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 7), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 9), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 
 /* head_dim 128 at ratio ONE: plain MHA (the Unlimited-OCR decoder, 10 query heads over 10), from
  * r4d_attn_paged_h128_gqa1.hip. The decode leg caps at 64 query rows, which at this ratio is a
  * plain q_len <= 64; the prefill leg has no query-row cap. */
-static const RadConstraint cAttnPrefillH128G1I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 1), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH128G1Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 1), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH128G1I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 1), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128G1Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 1), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 
 /* Two queries per KV head at head_dim 128 (Qwen3-1.7B, Qwen3-ASR's decoder): the gqa8 pair's
  * constraints with the ratio and the decode verify width changed together. A decode workgroup
  * holds 64 (query, head) rows, so q_len <= 32 at gqa 2. */
-static const RadConstraint cAttnPrefillH128G2I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH128G2Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH128G2I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128G2Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 2), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Sixteen queries per KV head at head_dim 128 (Nemotron-H's 32 over 2): q_len <= 8 at decode, eight
  * waves, so a verify of LiLiCorr's 7 drafts runs the decode kernel a plain decode runs. */
-static const RadConstraint cAttnPrefillH128G16I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnPrefillH128G16Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDecodeH128G16I8[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cAttnDecodeH128G16Bf16[] = {
-    C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
-    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
-};
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
  *
  * No constraint on `window`: it is optional and vision towers omit it, and a constraint on an
  * absent key does not hold. The kernel refuses a non-zero window at launch (r4d_rad_attn_vit). */
-static const RadConstraint cAttnVit[] = {
-    C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
-};
 
 /* `cast` at bf16 -> bf16: a strided row copy, the device arm for an architecture that taps an
  * intermediate residual stream (DFlash2 conditions its drafter on the trunk's hidden states at five
@@ -4301,9 +1737,6 @@ static const RadConstraint cCastBf16[] = {
     C_IN("from", "bf16"), C_IN("to", "bf16"),
 };
 /* The audio attention's window: a query's keys are held in LDS, 64 of them at most. */
-static const RadConstraint cAttnLocalRel[] = {
-    C_IN("dtype", "bf16"), C_LE("left", 63), C_EQ("right", 0),
-};
 /* `cast` widening bf16 -> f32: an exact conversion, the form a pooled embedding leaves the
  * device in. */
 static const RadConstraint cCastF32[] = {
@@ -4313,19 +1746,10 @@ static const RadConstraint cCastF32[] = {
 static const RadConstraint cCastI32[] = {
     C_IN("from", "i32"), C_IN("to", "i32"),
 };
-static const RadConstraint cCastWiden[] = {
-    C_IN("from", "bf16"), C_IN("to", "f32"),
-};
 /* `cast` narrowing bf16 -> f16, rounded to nearest: the f16 activation of a 4-bit weight's skinny
  * GEMM (w4a16_asym) where no rotation produces one. */
-static const RadConstraint cCastF16[] = {
-    C_IN("from", "bf16"), C_IN("to", "f16"),
-};
 /* `cast` narrowing f32 -> bf16, rounded to nearest even: an f32 latent into a bf16 network (the
  * MiniMax-H3 latent upscaler's input voxels). */
-static const RadConstraint cCastNarrow[] = {
-    C_IN("from", "f32"), C_IN("to", "bf16"),
-};
 /* Dense attention at the (head_dim, gqa) pairs r4d_attn_dense_bf16.hip compiles: an encoder's,
  * bidirectional with any window, or a text encoder's causal prompt. gqa 1 at 256 and 512 is
  * attn_dense_small_h256's and the wide kernel's. */
@@ -4333,99 +1757,29 @@ static const RadConstraint cCastNarrow[] = {
 /* KEY RENAME. libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype` because nothing about a dense bf16 tower is mixed-precision. The
  * predicate -- "bf16, and nothing else" -- is unchanged. */
-static const RadConstraint cAttnDenseH64[] = {
-    C_EQ("head_dim", 64), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
-};
 /* head_dim 80 without GQA: C-RADIO's ViT heads (Nemotron-3.5-Bolt's vision tower), bidirectional. */
-static const RadConstraint cAttnDenseH80[] = {
-    C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
-};
 /* head_dim 96 without GQA: Muse Glimmer's vision tower heads (16 of 96). */
-static const RadConstraint cAttnDenseH96[] = {
-    C_EQ("head_dim", 96), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
-};
 /* head_dim 256 without GQA, sequences past the small kernel's. */
-static const RadConstraint cAttnDenseH256G1[] = {
-    C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
-};
 /* Unlimited-OCR's SAM tower (r4d_sam_attn_bf16.hip): one block per (segment, tile, head), a thread
  * a query row, q and the output accumulator in registers; only head_dim 64 is instantiated and a
  * rel_pos table that is not 2*tile-1 rows is linear-resampled on read (get_rel_pos), so the 127-row
  * global tables serve a 40-grid block as 79 rows. */
-static const RadConstraint cSamAttn[] = {
-    C_EQ("head_dim", 64), C_IN("dtype", "bf16"),
-};
 
-static const RadConstraint cAttnDenseH256G2[] = {
-    C_EQ("head_dim", 256), C_EQ("gqa", 2), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH256G4[] = {
-    C_EQ("head_dim", 256), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH256G8[] = {
-    C_EQ("head_dim", 256), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH512G2[] = {
-    C_EQ("head_dim", 512), C_EQ("gqa", 2), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH512G4[] = {
-    C_EQ("head_dim", 512), C_EQ("gqa", 4), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH512G8[] = {
-    C_EQ("head_dim", 512), C_DIV("gqa", 8), C_IN("dtype", "bf16"),
-};
 /* A head in a wave's registers with a rotary pair in one lane: head_dim a multiple of 32 up to
  * 1024. The shim refuses a rotary_dim whose half is not a multiple of 32 (neox) by name. */
-static const RadConstraint cQkNormRope[] = {
-    C_LE("head_dim", 1024), C_DIV("head_dim", 2),
-};
 
 /* ---- gated delta net ----------------------------------------------------------------------- */
-static const RadConstraint cGdnChunkScan[] = {
-    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
-};
-static const RadConstraint cGdnConvPrep[] = {
-    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("chunk", 64),
-};
-static const RadConstraint cGdnConvUpdate[] = {
-    C_EQ("conv_width", 4), C_EQ("head_k", 128), C_EQ("head_v", 128),
-};
-static const RadConstraint cGdnKktSolve[] = {
-    C_EQ("head_k", 128), C_EQ("chunk", 64),
-};
-static const RadConstraint cGdnRecurrentUpdate[] = {
-    C_EQ("head_k", 128), C_EQ("head_v", 128),
-};
 /* q_len <= 8 is the register window: the fold preloads a sequence's tokens into registers and
  * indexes them at compile time, as the standalone update does. The entry point checks the conv
  * cache's depth against the same bound. */
-static const RadConstraint cGdnConvRecurrentUpdate[] = {
-    C_EQ("head_k", 128), C_EQ("head_v", 128), C_EQ("conv_width", 4), C_GE("q_len", 1),
-    C_LE("q_len", 8),
-};
-static const RadConstraint cGdnGatedRmsNorm[] = {
-    C_EQ("channels", 128),
-};
 
 /* ---- all-gather -------------------------------------------------------------------------------
  * Issued only by the vocab-parallel sampler's candidate merge. No `exact` key: a gather moves its
  * payload and cannot be lossy. dtype gives the element size (the pairs are half u32), and both
  * spellings of each type are listed because the arch blocks declare `bf16`/`fp32` and
  * core/sample/sampler.cpp `f32` (r4d_ar_dtype_code accepts either). */
-static const RadConstraint cArGather2[] = {
-    C_EQ("world_size", 2), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_P2P,
-};
 /* The same gather at a width whose handshake is the wide family's tree, not one peer flag; the
  * dtype set is cArGather2's. */
-static const RadConstraint cArGather4[] = {
-    C_EQ("world_size", 4), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_P2P,
-};
-static const RadConstraint cArGather8[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_P2P,
-};
 
 /* ---- all-reduce ------------------------------------------------------------------------------
  * `exact` separates the exact sum from the lossy wire; a request that does not declare it gets no
@@ -4435,154 +1789,32 @@ static const RadConstraint cArGather8[] = {
  * is one past the bound so the lower band ends on it, a multiple of every DIV here (see
  * pAllReduce's `numel`). The selector makes the choice, so the band report names it. The ti8 wire
  * needs no such key: exact=0 separates it, and it serves its own small messages exactly. */
-static const RadConstraint cArExact[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_P2P,
-};
-static const RadConstraint cArGather3[] = {
-    C_EQ("world_size", 3), C_IN("dtype", "bf16 fp16 f16 fp32 f32"),
-    C_P2P,
-};
-static const RadConstraint cArExact3[] = {
-    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_P2P,
-};
-static const RadConstraint cArExact4[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_P2P,
-};
 /* ar_oneshot_4rank_exact at `overlap` 1 (tArLane). The wide row matches too (it says nothing about
  * `overlap`), so the lane row takes the higher priority, as the two-rank pair does. */
-static const RadConstraint cArExact4Lane[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"), C_EQ("overlap", 1),
-    C_P2P,
-};
-static const RadConstraint cArExact8[] = {
-    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_P2P,
-};
 /* No DIV: the three-rank two-shot shards unevenly (r4d_rad_ar_twoshot_3rank_exact), so the only
  * shape it needs is the 16-byte push ar_setup already checks. */
-static const RadConstraint cArTsExact3[] = {
-    C_EQ("world_size", 3), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1), C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
-    C_P2P,
-};
-static const RadConstraint cArTsExact4[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
-    C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
-    C_P2P,
-};
 /* The same at `overlap` 1 (tArTs4Lane), so a pipelined prefill on the exact wire does not get the
  * wide launch above, which holds the card beside the other piece's work. */
-static const RadConstraint cArTsExact4Lane[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_DIV("numel", 64), C_GE("numel", R4D_AR_WIDE_ONESHOT_MAX_ELEMS + 1),
-    C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
-    C_EQ("overlap", 1), C_P2P,
-};
-static const RadConstraint cArTsExact8[] = {
-    C_EQ("world_size", 8), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"),
-    C_DIV("numel", 64), C_GE("numel", R4D_AR_8RANK_ONESHOT_MAX_ELEMS + 1),
-    C_LE("numel", R4D_AR_TWOSHOT_WIDE_MAX_ELEMS),
-    C_P2P,
-};
-static const RadConstraint cArWht6[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
-    C_P2P,
-};
 /* The same two at `overlap` 1: the rows below whose launch defaults leave the CUs to compute. */
-static const RadConstraint cArExactLane[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 1), C_IN("dtype", "bf16 fp16 fp32"), C_EQ("overlap", 1),
-    C_P2P,
-};
-static const RadConstraint cArWht6Lane[] = {
-    C_EQ("world_size", 2), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 64),
-    C_EQ("overlap", 1), C_P2P,
-};
 /* DIV 32, not 96: the three-rank split is uneven in whole groups (r4d_rad_ar_twoshot_3rank_ti8). */
-static const RadConstraint cArTi8Ts3[] = {
-    C_EQ("world_size", 3), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 32),
-    C_P2P,
-};
-static const RadConstraint cArTi8Ts4[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
-    C_P2P,
-};
 /* The same at `overlap` 1 (tArTs4Lane). */
-static const RadConstraint cArTi8Ts4Lane[] = {
-    C_EQ("world_size", 4), C_EQ("exact", 0), C_IN("dtype", "bf16 fp16"), C_DIV("numel", 128),
-    C_EQ("overlap", 1), C_P2P,
-};
 
 /* ---- GEMM ------------------------------------------------------------------------------------
  * DFlash2's grouped dynamic depthwise convolution. block_size must be a power of two (the body
  * masks the position with block_size-1), which no constraint can express; the entry point
  * rejects others. */
-static const RadConstraint cDflashConv[] = {
-    C_EQ("taps", 2), C_EQ("group_size", 16), C_DIV("hidden_size", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDflashSelect[] = {
-    C_GE("steps", 1), C_GE("top_k", 1), C_LE("top_k", 32),
-    C_DIV("rank", 32), C_LE("rank", 512), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDflashMarkov[] = {
-    C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
-    C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
-};
 /* dflash_tree's frontier (nodes x top_k children) and its node table live in LDS. */
-static const RadConstraint cDflashTree[] = {
-    C_GE("steps", 1), C_LE("steps", 63), C_GE("top_k", 1), C_LE("top_k", 32),
-    C_DIV("rank", 32), C_LE("rank", 512), C_GE("nodes", 1), C_LE("nodes", 63),
-    C_IN("dtype", "bf16"),
-};
 /* The sandwich-norm joins hold 24 elements a thread over a 256-thread block (n <= 6144), and the
  * route form quantises in whole 128-column groups. pair_argmax takes any row; expert_scale's top_k
  * is the router's, at most 64. */
-static const RadConstraint cNormJoin[] = {
-    C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cNormJoinRoute[] = {
-    C_GE("n", 128), C_LE("n", 6144), C_DIV("n", 128), C_EQ("group", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cPairArgmax[] = {
-    C_GE("n", 1), C_IN("dtype", "f32 fp32"),
-};
-static const RadConstraint cLiliCand[] = {
-    C_GE("k", 2), C_LE("k", 64), C_GE("world", 1), C_LE("world", 16), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cLiliAttn[] = {
-    C_GE("head_dim", 1), C_LE("head_dim", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cLiliFactor[] = { C_IN("dtype", "bf16") };
-static const RadConstraint cLiliWalk[] = { C_GE("k", 1), C_LE("k", 64), C_IN("dtype", "bf16") };
-static const RadConstraint cExpertScale[] = {
-    C_GE("top_k", 1), C_LE("top_k", 64), C_GE("n_expert", 1), C_IN("dtype", "bf16"),
-};
 /* Runtime LoRA. Any M, K and N: the scalar kernels loop over whatever extents arrive, and the grid
  * is M blocks (shrink) or M strips of 256 columns (expand). R and S are bounded only by the shims'
  * 32-bit index sanity. The dtype set is every activation the decode reads (an fp8 or i8 one with
  * its scale stream) and the three outputs a GEMM writes. */
-static const RadConstraint cLoraShrink[] = {
-    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
-    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8"),
-};
-static const RadConstraint cLoraExpand[] = {
-    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
-    C_IN("dtype", "bf16 f16 f32"),
-};
 /* The tiled rows (r4d_lora_bf16.hip). Shrink is two rows because a constraint on an absent
  * parameter does not hold: a bf16 activation has no `group`, and a coded one is the WMMA's only
  * when its group is whole 32-wide steps (the scale is applied a step at a time). Anything else
  * (f16, f32, a coded activation with another group or none declared) is the scalar row's. */
-static const RadConstraint cLoraShrinkWmma[] = {
-    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cLoraShrinkWmmaQ[] = {
-    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
-    C_IN("dtype", "fp8_e4m3 fp8_e5m2 i8"), C_GE("group", 32), C_DIV("group", 32),
-};
 
 /* ---- the routed mixture of experts ----------------------------------------------------------
  *
@@ -4592,60 +1824,21 @@ static const RadConstraint cLoraShrinkWmmaQ[] = {
  *
  * The GEMM's N%64 is the block's N tile and K%128 the fp8 scale block; `group` must equal that
  * block, so the selector, not the launch, declines any other quantisation. */
-static const RadConstraint cScaleRows[] = {
-    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
-};
 /* The gated residual. `n <= 7552` and `hc <= 4` bound hc*n at 30208, inside the 30576 bf16
  * elements kernel A can hold the normed row in after its 4384 bytes of static planes in 64 KiB
  * (kHcLdsMaxHN); no device fallback exists for a wider stream (libref is host domain). 7552 is the
  * widest multiple of 128 under that bound at hc = 4. `n` divisible by 128 is both the workgroup's
  * channel tile and the fp8 scale group, so a workgroup owns whole groups. */
-static const RadConstraint cHcRead[] = {
-    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
-    C_GE("lowrank", 1), C_LE("group", 128), C_LE("inject", 1), C_IN("dtype", "bf16"),
-    C_IN("mix", "bf16"),
-};
 /* The mixing matrices as E4M3 rows (r4d_hc_fp8.h). `n` a multiple of 512 keeps hc*n a whole
  * number of the down dot's 512-element steps at any hc; `lowrank` a multiple of 64 up to 512 makes
  * the up row's quarter (its scale group) one to eight sixteen-code loads. */
-static const RadConstraint cHcReadE4m3[] = {
-    C_GE("M", 1), C_DIV("n", 512), C_LE("n", 7552), C_GE("hc", 2), C_LE("hc", 4),
-    C_DIV("lowrank", 64), C_LE("lowrank", 512), C_LE("group", 128), C_LE("inject", 1),
-    C_IN("dtype", "bf16"), C_IN("mix", "e4m3"),
-};
-static const RadConstraint cHcPlain[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-};
 static const RadConstraint cMhcPlain[] = {
     C_GE("M", 1),  C_LE("M", 65535), C_GE("n", 1),          C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8),    C_IN("dtype", "bf16"),
 };
 /* GLM's split projection only: eight 2048-column chunks of a 4 x 4096 residual. */
-static const RadConstraint cMhcPrePartial[] = {
-    C_GE("M", 1),     C_LE("M", 65535), C_EQ("n", 4096),   C_EQ("hc", 4),     C_EQ("chunk", 2048),
-    C_GE("first", 0), C_LE("first", 7), C_GE("chunks", 1), C_LE("chunks", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMhcPreFinish[] = {
-    C_GE("M", 1),        C_LE("M", 65535),      C_EQ("n", 4096),       C_EQ("hc", 4),
-    C_EQ("chunk", 2048), C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
-};
-static const RadConstraint cKdaUpdate[] = {
-    C_GE("M", 1),          C_GE("heads", 1),    C_LE("heads", 65535),
-    C_EQ("head_k", 128),   C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
-    C_IN("dtype", "bf16"),
-};
 /* Mamba-2 at a 128-wide state (four registers a lane) and heads in rows of 16 (four waves of four
  * rows): Nemotron-H's 64. */
-static const RadConstraint cSsdUpdate[] = {
-    C_GE("M", 1),           C_GE("heads", 1),     C_LE("heads", 65535),
-    C_EQ("d_state", 128),   C_GE("head_dim", 16), C_LE("head_dim", 256),
-    C_DIV("head_dim", 16),  C_IN("mode", "prefill verify"), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMhcPre[] = {
-    C_GE("M", 1),          C_LE("M", 65535),      C_GE("n", 1),
-    C_LE("n", 16384),      C_GE("hc", 2),         C_LE("hc", 8),
-    C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
-};
 /* Hy4-flash's small ops state exactly the geometry compiled. ihc_pre keeps rows+1 partial sums a
  * thread (one instantiation per hc 2..8, with and without `post`); the rest are as the shims check. */
 static const RadConstraint cIhcPre[] = {
@@ -4717,14 +1910,6 @@ static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ra
                                           C_IN("dtype", "bf16") };
 static const RadConstraint cDsaQuery[] = { C_GE("M", 1), C_LE("M", 2147483644), C_EQ("n", 128),
                                            C_IN("dtype", "bf16") };
-static const RadConstraint cFp8F32Scale[] = {
-    C_GE("M", 1),    C_GE("N", 128),     C_DIV("N", 128),          C_GE("K", 128),
-    C_DIV("K", 128), C_EQ("group", 128), C_IN("dtype", "fp8a8f32")
-};
-static const RadConstraint cGemmNtF32[] = { C_GE("M", 1),         C_LE("M", 65535),
-                                            C_GE("N", 1),         C_LE("N", 512),
-                                            C_GE("K", 1),         C_LE("K", 16384),
-                                            C_IN("dtype", "bf16") };
 static const RadConstraint cDsaScore[] = {
     C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 32),
     C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
@@ -4741,15 +1926,6 @@ static const RadConstraint cDsaScoreI816[] = {
     C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 16),
     C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "int8")
 };
-static const RadConstraint cMlaAttn[] = {
-    C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
-    C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16")
-};
-static const RadConstraint cMlaAttnPaged[] = {
-    C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
-    C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
-    C_IN("dtype", "bf16")
-};
 /* r4d_mla_sink.hip compiles latent 512, rope 64 and sixteen-head groups (heads % 16 == 8 leaves the
  * last group's upper half idle); the block size is a runtime power of two. */
 static const RadConstraint cMlaAttnPagedSink[] = {
@@ -4762,110 +1938,29 @@ static const RadConstraint cMlaAttnSelSink[] = {
     C_GE("heads", 8),   C_LE("heads", 64),     C_DIV("heads", 8),       C_GE("blocks", 1),
     C_IN("block_size", "1 2 4 8 16 32 64 128 256"), C_IN("dtype", "bf16")
 };
-static const RadConstraint cMlaProject[] = { C_GE("M", 1),
-                                             C_LE("M", 65535),
-                                             C_GE("heads", 1),
-                                             C_LE("heads", 64),
-                                             C_IN("head_dim", "128 256"),
-                                             C_EQ("latent_dim", 512),
-                                             C_IN("mode", "absorb expand"),
-                                             C_IN("dtype", "bf16") };
 /* The matrix row outranks the wave row (mla_attn_bf16) at every M, the pairing walking the union
  * of both rows' pages: measured cold on gfx1201 (r4d_selftest --perfmla), a 2048-row chunk
  * with DSA tables (fill topk:16) takes 7.1 ms against 12.4 ms on the wave row and 13.0 ms on the
  * positional pairing, fresh 3.8 against 6.3 ms, a decode step of 8x6 rows 0.23 against 0.82 ms. */
-static const RadConstraint cMlaMatrix[] = { C_GE("M", 1),
-                                            C_LE("M", 65535),
-                                            C_EQ("latent_dim", 512),
-                                            C_GE("heads", 8),
-                                            C_LE("heads", 64),
-                                            C_DIV("heads", 8),
-                                            C_GE("blocks", 1),
-                                            C_EQ("block_size", 4),
-                                            C_IN("dtype", "bf16") };
 /* GLM's prefill splits MLA by rows, a rank holding every head of its rows: the rows row loads a
  * key chunk once for a workgroup of 64 heads and outranks the matrix row there. Measured on gfx1201
  * (r4d_selftest --perfmla 512 513 64 20 topk:16:16000), a rank's run of 512 rows takes 3.9 ms
  * against 12.3 ms on the matrix row, and the 4096 rows x 8 heads it replaces 14.0 ms on the paired
  * matrix row. Under 32 rows its launcher runs the matrix row's kernel (r4d_mla.hip); a bound on M
  * here would cut every mla_attn band at 32, the eight-head ones too. */
-static const RadConstraint cMlaRows[] = { C_GE("M", 1),         C_LE("M", 65535),
-                                          C_EQ("latent_dim", 512), C_EQ("heads", 64),
-                                          C_GE("blocks", 1),       C_EQ("block_size", 4),
-                                          C_IN("dtype", "bf16") };
 /* The three rows over an E4M3 latent cache: each bf16 row's constraints and kv_dtype fp8_e4m3,
  * ranked above all three bf16 rows (which state no kv_dtype and would otherwise also match), in
  * the bf16 rows' order among themselves. The kernels are the bf16 rows' with the key load
  * decoding E4M3 (r4d_mla.hip). */
-static const RadConstraint cMlaAttnFp8[] = {
-    C_GE("M", 1),      C_LE("M", 65535),  C_EQ("latent_dim", 512), C_GE("heads", 1),
-    C_LE("heads", 64), C_GE("blocks", 1), C_EQ("block_size", 4),   C_IN("dtype", "bf16"),
-    C_IN("kv_dtype", "fp8_e4m3")
-};
-static const RadConstraint cMlaMatrixFp8[] = { C_GE("M", 1),
-                                               C_LE("M", 65535),
-                                               C_EQ("latent_dim", 512),
-                                               C_GE("heads", 8),
-                                               C_LE("heads", 64),
-                                               C_DIV("heads", 8),
-                                               C_GE("blocks", 1),
-                                               C_EQ("block_size", 4),
-                                               C_IN("dtype", "bf16"),
-                                               C_IN("kv_dtype", "fp8_e4m3") };
-static const RadConstraint cMlaRowsFp8[] = { C_GE("M", 1),         C_LE("M", 65535),
-                                             C_EQ("latent_dim", 512), C_EQ("heads", 64),
-                                             C_GE("blocks", 1),       C_EQ("block_size", 4),
-                                             C_IN("dtype", "bf16"),   C_IN("kv_dtype", "fp8_e4m3") };
 /* `n` is bounded by LDS: nh (hc*n) and ne (n) are both bf16 and live through the second phase;
  * 28672 elements is that budget at hc 4. */
-static const RadConstraint cMtpEnter[] = {
-    C_GE("M", 1), C_GE("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
-    C_IN("dtype", "bf16"), C_IN("fc", "bf16"),
-};
 /* The fc matrices as E4M3 rows, read by the tiled kernel at every row count: `n` a multiple of
  * its 64-column K slice and of the 128-column scale group. */
-static const RadConstraint cMtpEnterE4m3[] = {
-    C_GE("M", 1), C_DIV("n", 128), C_LE("n", 5734), C_GE("hc", 2), C_LE("hc", 4),
-    C_IN("dtype", "bf16"), C_IN("fc", "e4m3"),
-};
 /* 512 is r4d_moe.hip's kMaxExpert, a hard limit: the router keeps a lane's share of the row's
  * logits in registers (16 per lane at 512, a separate instantiation) and both scatter forms keep an
  * n_expert + 1 histogram in LDS. Qwen3.8-Flash-Next routes 10 of 512. */
-static const RadConstraint cRouterTopK[] = {
-    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
-    C_LE("top_k", 32), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cRouterSigmoid[] = { C_GE("M", 1),        C_LE("M", 65535),
-                                                C_GE("n_expert", 1), C_LE("n_expert", 512),
-                                                C_GE("top_k", 1),    C_LE("top_k", 32),
-                                                C_IN("dtype", "f32") };
-static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("M", 65535),
-                                                     C_GE("n_expert", 1), C_LE("n_expert", 512),
-                                                     C_GE("top_k", 1),    C_LE("top_k", 32),
-                                                     C_GE("n_group", 1),  C_LE("n_group", 32),
-                                                     C_IN("dtype", "f32") };
 /* The sort's single-workgroup form bounds M * top_k at 1024, which the shim checks. */
-static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE("M", 1024),
-                                                       C_GE("n_expert", 1), C_LE("n_expert", 512),
-                                                       C_GE("top_k", 1),    C_LE("top_k", 32),
-                                                       C_IN("dtype", "f32") };
 /* The selection's bounds and the skinny GEMM's decode band: four 16-row tiles. */
-static const RadConstraint cRouterGemmTopkScatter[] = {
-    C_GE("M", 1), C_LE("M", 64), C_DIV("K", 16), C_GE("n_expert", 1), C_LE("n_expert", 512),
-    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMoeScatter[] = {
-    C_GE("M", 1), C_GE("n_expert", 1), C_LE("n_expert", 512), C_GE("top_k", 1),
-};
-static const RadConstraint cMoeGemmQ[] = {
-    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "fp8a8"),
-};
-static const RadConstraint cMoeMx[] = {
-    C_GE("M", 1), C_LE("M", 32767), C_GE("N", 1), C_DIV("K", 128),
-    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
-    C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
-};
 /* The same op at a four-bit expert weight: same band and operands, only the stored weight plane
  * and scale grid differ, so the dtype string alone separates the rows.
  *
@@ -4890,40 +1985,14 @@ static const RadConstraint cMoeMx[] = {
  * is the sign; the kernel expands the low four against each half of the 32 magnitudes, selects
  * between the halves by bit 4 and sets the sign, both from bit planes stored after each row's
  * nibbles. */
-static const RadConstraint cMoeGemmW4[] = {
-    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128),
-    C_IN("dtype", "w4a8 w4a8h w4nla8h w4nl64a8h w4nl32a8h w5nl64a8h w6nl64a8h"),
-};
 /* The op against an int8 activation with an f32 scale per (row, 128 of K): int8 experts with a
  * bf16 scale per (row, 128 of K), `i8a8h` rotated 128 wide along K as its activation is; and the
  * four-bit experts' planes under the `a8i8` names of their E4M3 rows. The codebook with a bf16
  * scale per 128 (w4nla8h) and the five- and six-bit ones have no int8 row. */
-static const RadConstraint cMoeGemmI8[] = {
-    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8 i8a8h"),
-    C_IN("a_group", "128 256"),
-};
 /* The op over experts stored as IQR weights (r4d_iqr.h's computed trellis under one f32 scale a
  * row), against the rotated int8 activation: `i8a8h` as the int8 experts', the layout hook
  * telling the two encodings apart. A class's rows are whole 16-row tiles a part. */
-static const RadConstraint cMoeGemmIqr[] = {
-    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
-    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_IN("a_group", "128 256"),
-};
-static const RadConstraint cMoeGemmW4I8[] = {
-    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_EQ("group", 128),
-    C_IN("dtype", "w4a8i8 w4a8i8h w4nl64a8i8h w4nl32a8i8h"), C_IN("a_group", "128 256"),
-};
 /* The bf16 expert GEMM: 64-wide column tiles and 64-deep K passes, one table, no group. */
-static const RadConstraint cMoeGemmBf16[] = {
-    C_GE("M", 1), C_DIV("N", 64), C_DIV("K", 64), C_GE("n_expert", 1), C_LE("n_expert", 65536),
-    C_GE("top_k", 1), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cMoeGather[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("top_k", 1), C_IN("dtype", "bf16"),
-};
 /* moe_gather_inv_i8g is the gather that also writes the sum's codes, so its band is the entry
  * point's own (r4d_rad_moe_gather_inv_i8g) rather than moe_gather_inv's: top_k = 16, n a whole
  * number of the codes' 256-column waves, and a scale group of 128 or 256 (the two 256-column-wave
@@ -4950,137 +2019,38 @@ static const RadConstraint cLogitRerank[] = {
     C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_GE("n_vocab", 1), C_GE("n_embd", 1),
     C_IN("dtype", "bf16"),
 };
-static const RadConstraint cGemmNt[] = {
-    C_LE("M", 16), C_DIV("K", 256), C_IN("dtype", "bf16"),
-};
 /* Matrix rows use the signed-int device ABI. Bounded row launches cover taller matrices without
  * requiring callers to slice their complete operations; arenas still follow configured budgets. */
-static const RadConstraint cGemmNt64[] = {
-    C_LE("M", 2147483647), C_DIV("K", 16), C_IN("dtype", "bf16"),
-};
 /* M > 64 is the prefill band, where the skinny row's per-wave fragment loads re-read the
  * activation once per N tile. N >= 128 because a 64- or 128-wide tile over a narrower N computes
  * mostly clamped rows; those shapes (the GDN a|b at 48, the shared-expert gate at 1) stay skinny. */
-static const RadConstraint cGemmNtTiled[] = {
-    C_GE("M", 65), C_LE("M", 2147483647), C_GE("N", 128), C_DIV("K", 64), C_IN("dtype", "bf16"),
-};
 /* The dense integer kernels take their group from a build constant and read no `group` argument.
  * A declaration at another group gets no kernel rather than a silent 128. */
-static const RadConstraint cGemmNtW4[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a16"),
-};
 /* w5a16 serves any M: the dispatcher takes rows past 64 as chunks of 64. */
-static const RadConstraint cGemmNtW5[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w5a16"),
-};
-static const RadConstraint cGemmNtW4Asym[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a16_asym"),
-};
-static const RadConstraint cGemmNtW4A8I8[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8i8_asym"),
-};
-static const RadConstraint cGemmNtW5A8I8[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w5a8i8"),
-};
-static const RadConstraint cGemmNtW2A8[] = {
-    C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_W2_GROUP), C_IN("dtype", "w2a8"),
-};
-static const RadConstraint cGemmNtW8[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W8_GROUP), C_IN("dtype", "w8a16"),
-};
-static const RadConstraint cGemmNtW4A8[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8 w4a8_asym"),
-};
-static const RadConstraint cGemmNtMxfp4A8[] = {
-    C_LE("M", 64), C_DIV("K", 32), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* ---- block-scaled fp8 -------------------------------------------------------------------------
  *
  * The `group` predicate has no kernel-side counterpart (the kernel's quantised GEMMs take the
  * group from a build flag), but docs/OPS.md's `gemm_nt_q` schema carries one and this family's
  * block belongs to the checkpoint. Any other group gets no kernel rather than a silent 128. */
-static const RadConstraint cGemmNtFp8A16[] = {
-    C_LE("M", 8), C_DIV("K", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "fp8a16"),
-};
 /* K DIV 128, not 256: the entry serves a K that is a multiple of 128 by staging a 128-byte tile
  * instead of a 256-byte one (narrow_fk). The resolver offers shapes by declared constraints, so the
  * row must claim the band it can serve. */
-static const RadConstraint cGemmNtFp8A8M16[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "fp8a8"),
-};
-static const RadConstraint cGemmNtFp8A8Tiled[] = {
-    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "fp8a8"),
-};
 /* gemm_nt_q_bias on the narrow tile: the unbiased narrow row's band. The weight is the same
  * fragment-order plane, so the same layout hooks serve it. */
-static const RadConstraint cGemmNtQBiasFp8A8M16[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "fp8a8"),
-};
 /* The int8 twins: the same bands at dtype i8a8. `i8a8h` is the same launch over a weight rotated
  * by a 128-wide Hadamard, the 1/128 in its scale, as `w4a8h` is beside `w4a8`; only its layout
  * tag and its activation (had_quant_act_i8g) differ. */
-static const RadConstraint cGemmNtI8A8M16[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
-};
-static const RadConstraint cGemmNtI8A8Tiled[] = {
-    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
-};
 /* The container-form tile. `w_rb` 1 is optional and unnamed by the text rows, so a query that
  * states it reaches this row and one that does not still reaches the fragment tiles (select.cpp:
  * a constraint on an absent key does not hold). */
-static const RadConstraint cGemmNtI8A8Row[] = {
-    C_GE("M", 1), C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK),
-    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "i8a8"), C_EQ("w_rb", 1),
-};
 /* IQ8R: the int8 twins at one scale per 256 of K on both sides (R4D_I8_GROUP_WIDE), rotated
  * codes only. K a multiple of 256, so the narrow tile always stages 256-byte tiles and folds once a
  * tile. */
-static const RadConstraint cGemmNtIq8rM16[] = {
-    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R4D_I8_GROUP_WIDE),
-    C_IN("dtype", "i8a8h"),
-};
-static const RadConstraint cGemmNtIq8rTiled[] = {
-    C_DIV("K", 256), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_I8_GROUP_WIDE),
-    C_IN("dtype", "i8a8h"),
-};
 /* The rb8 and rb32 tiles': a weight scale per whole 8- or 32-row blocks (`w_rb` a multiple). */
-static const RadConstraint cGemmNtI8A8Rb8Tiled[] = {
-    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 8), C_DIV("w_rb", 8),
-};
-static const RadConstraint cGemmNtI8A8Rb32Tiled[] = {
-    C_DIV("K", R4D_FP8_BLOCK), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"), C_GE("w_rb", 32), C_DIV("w_rb", 32),
-};
 /* The IQR weights (r4d_gemm_iqr.hip): the int8 twins' bands over a weight kept at its codes' width.
  * K a multiple of 256, the narrow tile's K step, which both rows check so they serve one band. */
-static const RadConstraint cGemmNtIqrM64[] = {
-    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 16), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
-};
 /* The gated fold over an IQR gate_up weight, to the 16-token tile's band: the gated width a whole
  * number of 128-column groups, silu only (gated_had_quant_i8g's mode the fold compiles). */
-static const RadConstraint cGemmNtQGatedIqr[] = {
-    C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
-};
-static const RadConstraint cGemmNtIqrTiled[] = {
-    C_DIV("K", 256), C_DIV("N", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK),
-    C_IN("dtype", "i8a8 i8a8h"),
-};
 /* Two IQR weights of one input in one launch (K-02's q_nope and q_rope). One token a step: the
  * GEMV, where the pair is two launches' launch and ramp cost, and the one band both parts' blocks
  * are laid out for -- wider passes keep both Lins' own launches. Both weights one encoding, hence
@@ -5088,10 +2058,6 @@ static const RadConstraint cGemmNtIqrTiled[] = {
  * columns up, where that launch's block is two tiles and the two halves of a block are its. The
  * constraint below holds the 16 every N needs; a wide part's 32 is the launch's, which refuses a
  * pair outside its block before it emits (`dual_launch`). */
-static const RadConstraint cGemmNtQIqrDual[] = {
-    C_LE("M", 1), C_DIV("K", 256), C_DIV("N", 16), C_DIV("N2", 16),
-    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "i8a8 i8a8h"),
-};
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -5123,13 +2089,6 @@ static const RadConstraint cHadQuantActIq8r[] = {
 /* No bound on `seqs`: the declared value is a deployment maximum (rad-convert declares 256), and a
  * row refusing it would not resolve at convert, leaving the op's weights out of the container. The
  * real count comes from `cu_seqlens` at issue and the launcher checks it. */
-static const RadConstraint cQsaWork[] = {
-    C_GE("n", 1), C_GE("ratio", 1), C_GE("seqs", 1), C_GE("work", 1), C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cQsaTailStore[] = {
-    C_GE("n", 1), C_GE("ratio", 1), C_GE("seqs", 1), C_IN("dtype", "bf16"),
-};
 
 /* No dtype: every operand is f32 or i32. */
 static const RadConstraint cQsaSelect[] = { C_GE("blocks", 1), C_GE("topk", 1), C_GE("ratio", 1) };
@@ -5157,102 +2116,35 @@ static const RadConstraint cIdxScore[] = {
 
 /* The two byte planes are read by pitch, so only positivity is fixed: any block extent and any
  * ring depth the device can address. */
-static const RadConstraint cKvResolve[] = {
-    C_GE("blocks", 1), C_GE("slots", 1), C_GE("sel_pitch", 1), C_GE("block_bytes", 1),
-};
 
 /* A lane owns n/32 dims of both operands, so n is a wave multiple, at most eight of them. The
  * head bound is the register file: the query stays resident across the block loop. */
-static const RadConstraint cQsaScore[] = {
-    C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256), C_GE("heads", 1), C_LE("heads", 8),
-    C_GE("blocks", 1), C_IN("dtype", "bf16"),
-};
 
 /* The head dim is bounded by the LDS row the block reduction needs, and the rotary width by the
  * neox pairing (`rot/2` apart, so even and inside the head). The bounds are the kernel's. */
-static const RadConstraint cQsaBlockKey[] = {
-    C_GE("n", 32), C_LE("n", 256), C_DIV("n", 32), C_GE("ratio", 1),
-    C_GE("rotary_dim", 0), C_IN("dtype", "bf16"),
-};
 
 /* The dtype is the input's, already quantised: `fp8a8`, not `bf16` as elsewhere in this family.
  * `n` a multiple of 4 is the staging slot (one dword of four codes); the 64-wide C tile masks a
  * ragged tile. */
-static const RadConstraint cGramAccum[] = {
-    C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "fp8a8 i8a8"),
-};
 /* The bf16 form has no scale grid, so `group` constrains nothing; the staging slot is four
  * elements of a row. */
-static const RadConstraint cGramAccumBf16[] = {
-    C_DIV("n", 4), C_IN("dtype", "bf16"),
-};
 /* The fused fp8 forms carry the quantiser's own constraints; the int8 fusions below also need the
  * rotation's divisor. */
-static const RadConstraint cRmsNormQuantFp8[] = {
-    C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 
 /* `n DIV 8`, not 4: `x` is also the all-reduce's message, pushed as 16-byte words. world_size 2:
  * the handshake is one peer flag per block (as cArLnHadQuantI8). */
-static const RadConstraint cArRmsNormQuantFp8[] = {
-    C_DIV("n", 8), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2),
-    C_P2P,
-};
 /* The rotated int8 twins: `n DIV 128`, since a rotation block cannot straddle the end of a row
  * (which also gives the all-reduce's 16B words). */
-static const RadConstraint cRmsNormHadQuantI8g[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cArRmsNormHadQuantI8g[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2),
-    C_P2P,
-};
 /* IQ8R's group: one scale per 256 columns, the row whole 256s. */
-static const RadConstraint cArRmsNormHadQuantIq8r[] = {
-    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2),
-    C_P2P,
-};
 /* hc_write's own bounds plus the all-reduce's: `n DIV 8` because `y` is pushed as 16B words, and
  * world_size 2 because the handshake is one peer flag per block. */
-static const RadConstraint cArHcWrite[] = {
-    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2),
-    C_P2P,
-};
 /* The same at four ranks, with the wide family's handshake (r4d_ar_wide.h). Exact wire only: the
  * four-rank lossy wire is the ti8 two-shot, which has no fused form, so `wire` 6 misses selection
  * and the caller keeps the unfused pair. Callers must state `wire` 0, since a constraint on an
  * absent key does not hold; init and the entry refuse other wires. */
-static const RadConstraint cArHcWrite4[] = {
-    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 4), C_EQ("wire", 0),
-    C_P2P,
-};
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */
-static const RadConstraint cArGatherHcWrite[] = {
-    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2), C_GE("top_k", 1), C_LE("top_k", 64),
-    C_P2P,
-};
 /* The same at four ranks, exact wire only (see cArHcWrite4). */
-static const RadConstraint cArGatherHcWrite4[] = {
-    C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 4), C_EQ("wire", 0), C_GE("top_k", 1), C_LE("top_k", 64),
-    C_P2P,
-};
-static const RadConstraint cGatedQuantFp8[] = {
-    C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cSwigluClampedQuant[] = {
-    C_GE("M", 1), C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 /* n divisible by the group, as in cHadQuantActFp8. */
-static const RadConstraint cGatedHadQuantFp8[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 /* swiglu_clamped_had_quant_i8g: whole 128-column groups, up to a decode step's routed slots.
  *
  * No row bound, and neither has its fp8 sibling above. Both were capped at M 65535 until a routed
@@ -5263,9 +2155,6 @@ static const RadConstraint cGatedHadQuantFp8[] = {
  * `gated_quant_fp8` carry no row bound), the launch is a block a row over `dim3((uint32_t)M)`, and
  * the fusion is a pass over the pair -- the prefill hash is byte-identical with it on above the old
  * cap (448a9473ec over 10948 tokens at M 65536, and again at 131072). */
-static const RadConstraint cSwigluClampedHadQuant[] = {
-    C_GE("M", 1), C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 /* The narrow GEMM's row plus the fold's own constraints. `N DIV 256` is `nout DIV 128` on the
  * weight's extent: a block emits exactly one 128-column scale group. `act IN silu` because only
  * that arm is compiled (a sigmoid gate reaches `gate_quant_fp8`).
@@ -5274,159 +2163,41 @@ static const RadConstraint cSwigluClampedHadQuant[] = {
  * shape the narrow split rule would split, which is K >= 512 with N/16 under 128 waves, i.e. every
  * N under 2048 (the K = 256 exception is a residual width no model has). Claiming that band would
  * fail at issue instead of being reported at declare. */
-static const RadConstraint cGemmNtQGatedFp8[] = {
-    C_LE("M", 64), C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
-    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
-};
 /* `gemm_nt_q_gated_wide`: the same fold at any M. Past the narrow tile's 64 rows it runs the gated
  * prefill tile, whose accumulators are the unfused prefill GEMM's, so its bytes are the pair's. An
  * op name of its own, and one a model declares when it wants the whole prompt in the fold: the
  * narrow row above keeps its ceiling, its kernel and every other caller's path. */
-static const RadConstraint cGemmNtQGatedFp8Wide[] = {
-    C_DIV("K", 256), C_DIV("N", 256), C_GE("N", 2048),
-    C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "fp8a8"), C_IN("act", "silu"),
-};
 /* r4d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
  * per 16-column tile pair of the gated output. N/2 is a multiple of 128, so each 128-column
  * group's eight blocks meet at its last arriver, which quantises the group. */
-static const RadConstraint cGemmNtQGatedMx[] = {
-    C_LE("M", 8), C_DIV("K", 128), C_DIV("N", 256), C_EQ("group", 32), C_IN("dtype", "mxfp4a8"),
-    C_IN("act", "silu gelu_tanh"),
-};
 /* r4d_gemm_mxfp4a8_gated_gemv_wide: the same fold at 9..64 rows, over gemv_wide's WMMA form (the GEMM
  * row of that band, which it is byte-identical to), a block per tile pair with both halves' words in
  * each of its eight K waves. No decode_shortk corner: that row sums 33..64 rows in the decode
  * kernel's order, so a gate_up in its corner (K <= 2560, N 8192..36864) would differ from its pair
  * there; its K bound excludes this row's callers (TranslateGemma 5376, Qwen3.8 5120) and the row
  * refuses the corner rather than claim it. */
-static const RadConstraint cGemmNtQGatedMxWide[] = {
-    C_GE("M", 9), C_LE("M", 64), C_DIV("K", 128), C_GE("K", 2688), C_DIV("N", 256), C_EQ("group", 32),
-    C_IN("dtype", "mxfp4a8"), C_IN("act", "silu gelu_tanh"),
-};
 /* The rotated form: whole 128-column groups (a rotation block cannot straddle a row's end). */
-static const RadConstraint cGateHadQuantI8g[] = {
-    C_DIV("n", R4D_FP8_BLOCK), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 /* IQ8R's group: the rotated int8 producers at one scale per 256 columns, the row whole 256s. */
-static const RadConstraint cHadQuantI8gWide[] = {
-    C_DIV("n", R4D_I8_GROUP_WIDE), C_EQ("group", R4D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cGateQuantFp8[] = {
-    C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
-};
 /* `act` none is the plain product (`mul`), for a producer that is not a gate activation. */
 /* libr4d's cSampleChain. The kernel has no geometry constraint (the radix passes run over a
  * float's 256 byte buckets), but a row with no predicate would match a query that named nothing. */
-static const RadConstraint cSampleChain[] = {
-    C_GE("n_vocab", 1),
-};
 
-static const RadConstraint cQuantActI8[] = {
-    C_DIV("n", 16), C_IN("dtype", "bf16"),
-};
 /* `n DIV 16`: a k step of the fragment order is sixteen bytes of one row. The row is staged in LDS
  * as bf16 for the cross-thread fragment store; `n <= 30720` is the shims' 60 KiB bound, stated
  * here so a wider row is refused at selection and the caller can keep the unfused chain. */
-static const RadConstraint cRmsNormQuantI8[] = {
-    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"),
-};
 /* The same at quant_act_i8g's grid: whole 128-column scale groups. */
-static const RadConstraint cRmsNormQuantI8g[] = {
-    C_DIV("n", 128), C_LE("n", 30720), C_IN("dtype", "bf16"),
-};
 static const RadConstraint cAddRmsNorm[] = {
     C_GE("n", 1), C_IN("dtype", "bf16"),
 };
-static const RadConstraint cKvLenTrim[] = {
-    C_GE("trim", 0), C_LE("max_seqs", 64),
-};
-static const RadConstraint cPrefetch[] = {
-    C_GE("bytes", 1),
-};
 /* head_dim 256 or 512: a workgroup is one head, a thread one channel. */
-static const RadConstraint cQkvNormRope[] = {
-    C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
-};
 /* Gemma 3's prologue (arch/gemma3): head_dim 128, usually with v_norm 0. */
-static const RadConstraint cQkvNormRopeH128[] = {
-    C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cQkvNormRopeKvI8[] = {
-    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16"),
-    C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cQkvNormRopeKvBf16[] = {
-    C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
-    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cQkvNormRopeKvH128Bf16[] = {
-    C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
-    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cGeluMulQuantI8[] = {
-    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cGeluMulQuantI8g[] = {
-    C_DIV("n", 128), C_LE("n", 30720), C_IN("dtype", "bf16"),
-};
 /* x is the message, pushed as 16B words, and the row is staged in LDS for the fragment store. */
-static const RadConstraint cArRmsNormQuantI8[] = {
-    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
-};
-static const RadConstraint cArRmsNormQuantI8g[] = {
-    C_DIV("n", 128), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
-};
 /* The same at four ranks, on the wide family's transport. */
-static const RadConstraint cArRmsNormQuantI84[] = {
-    C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
-};
-static const RadConstraint cHadQuantActI8[] = {
-    C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cRmsNormHadQuantI8[] = {
-    C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
-};
 /* world_size 2: the handshake is one peer flag per block. `n <= 16256` is the widest row whose
  * fp32 staging fits LDS beside the reduction planes at the widest workgroup
  * (r4d_ar_ln_blocks_min), rounded down to a multiple of 128. The compressed wire also stages every
  * row a block owns, bounding M by the flag capacity times the rows that fit; the shim checks that
  * product. */
-static const RadConstraint cArLnHadQuantI8[] = {
-    C_DIV("n", 16), C_DIV("n", 128), C_LE("n", 16256), C_LE("group", 512), C_IN("dtype", "bf16"),
-    C_EQ("world_size", 2),
-    C_P2P,
-};
-static const RadConstraint cQkNormRopeGate[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-};
-static const RadConstraint cQkNormRopeGateKvStreamedI8[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-    C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cQkNormRopeGateKvStreamedBf16[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cQkNormRopeGateKvI8[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-    C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
-};
-static const RadConstraint cQkNormRopeGateKvBf16[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-    C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cRopeTable[] = {
-    C_GE("M", 1), C_GE("rot", 2), C_DIV("rot", 2), C_IN("dtype", "f32 bf16"),
-};
-static const RadConstraint cGatedHadQuantI8[] = {
-    C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cGdnGatedNormHadQuantI8[] = {
-    C_DIV("n", 128), C_LE("group", 512), C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cDequantW4Bf16[] = {
-    C_DIV("N", 16), C_DIV("K", 64), C_IN("dtype", "w4"),
-};
 
 /* ---- the int4 / int8 / rotated-quant family, retained ------------------------------------------
  *
@@ -5445,74 +2216,36 @@ static const RadConstraint cDequantW4Bf16[] = {
  * (row, group of 128) in an f16-only plane. Rejection tests mirror the w4a8 kernel's (N % 16,
  * K % (SK*group)). Its MAX_M of 32768 is not structural; as a skinny kernel with a tiled sibling
  * above 64, it takes the w4a8 row's band. */
-static const RadConstraint cGemmNtW8A8[] = {
-    C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16),
-    C_EQ("group", R4D_W8_GROUP), C_IN("dtype", "w8a8"),
-};
 /* r4d_gemm_w4a8_tiled / _asym_tiled. Entry point: N % 256, K % group, M >= 1. */
-static const RadConstraint cGemmW4A8Tiled[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8 w4a8_asym"),
-};
 /* r4d_gemm_mxfp4a8_decode. Entry point: M <= 128, N % 16, K % 64, and N up to its counter block's
  * 36864. Above the skinny row by priority, so it takes the decode band; the skinny row keeps the
  * wider N up to M = 64 (from M = 9: the gemv row below takes M <= 8 at any N, and gemv_wide
  * M <= 64 where K % 128 == 0), the tiled row everything else. */
-static const RadConstraint cGemmMxfp4A8Decode[] = {
-    C_LE("M", 128), C_LE("N", 36864), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* r4d_gemm_mxfp4a8_gemv. Entry point: M <= 8, N % 16, K % 64, no N bound (no counters). Above the
  * decode row by priority, so one stream's decode (M = 1 + the draft depth) takes it, at any N; the
  * decode row keeps M = 9..128. */
-static const RadConstraint cGemmMxfp4A8Gemv[] = {
-    C_LE("M", 8), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* gemm_mxfp4a8_gemv_wide: the same entry at 9..64 rows, where only the WMMA form serves (K % 128).
  * The form's sum order for a row is its 16-row tile's chain alone, so a row's bits are the same in
  * both rows at every M. Several streams with speculation (4 x 1 + 7 drafts = 32) land here, except
  * in the decode kernel's short-K corner below, which sums 33..64 rows in the decode kernel's order (a
  * row's bits there change at M = 33). */
-static const RadConstraint cGemmMxfp4A8GemvWide[] = {
-    C_GE("M", 9), C_LE("M", 64), C_DIV("K", 128), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* gemm_mxfp4a8_decode_shortk: the decode entry at 33..64 rows of a wide, short weight, above
  * gemv_wide by priority. There gemv_wide's blocks hold three or four row tiles over a short K each,
  * so the cross-wave reduction of a block weighs more than its WMMAs, and the decode kernel's split
  * wins on gfx1201 (19456 x 2560 at 64 rows: 93.3 us against gemv_wide's 131.8). Narrower N and K
  * past 2560 stay with gemv_wide. */
-static const RadConstraint cGemmMxfp4A8DecodeShortK[] = {
-    C_GE("M", 33), C_LE("M", 64), C_GE("N", 8192), C_LE("N", 36864), C_LE("K", 2560), C_DIV("K", 64),
-    C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* r4d_gemm_mxfp4a8_tiled. Entry point: N % 16 (the fragment-order weight), K % 64 (its narrowest
  * K slab), M >= 1. The decode and skinny rows outrank it in their bands by priority, so the band
  * starts at 1 rather than at a hand-picked crossover. */
-static const RadConstraint cGemmMxfp4A8Tiled[] = {
-    C_GE("M", 1), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
-};
 /* The M2XFP4 rows (r4d_gemm_m2xfp4a8_*.hip): the same bands at the m2xfp4 encoding, whose dtype
  * string alone separates them -- no skinny M2 row exists, so the decode row takes M <= 128
  * (N <= 36864) and the tiled row the rest: MXDEC outranks TILED wherever both match, as for
  * mxfp4a8. */
-static const RadConstraint cGemmM2xfp4A8Decode[] = {
-    C_LE("M", 128), C_LE("N", 36864), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "m2xfp4"),
-};
-static const RadConstraint cGemmM2xfp4A8Tiled[] = {
-    C_GE("M", 1), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "m2xfp4"),
-};
 /* r4d_gemm_w8a8_tiled: the same kernel at radix 8. Its asym arm is not declared in r4d.h, so
  * `w8a8_asym` is absent from the dtype set. */
-static const RadConstraint cGemmW8A8Tiled[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
-    C_EQ("group", R4D_W8_GROUP), C_IN("dtype", "w8a8"),
-};
 /* r4d_gemm_w4a8_prefill. Entry point: N % BN and K % group, BN being the variant's block width
  * (256 except for the two 1024-thread arms). N % 256 is the default's condition; the shim refuses
  * a variant whose BN does not divide N (the per-call half of spec §2.1). */
-static const RadConstraint cGemmW4A8Prefill[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
-    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8"),
-};
 
 /* =================================================================================== tunables
  *
@@ -5540,11 +2273,6 @@ static const int64_t kGemmNt[]  = { 0, 1 };
 
 /* The tile (BM, BN) is one axis because each value is one compiled arm. 0 is the shape's own
  * choice; see r4d_rad_gemm_bf16_tiled. */
-static const int64_t kGemmBf16Tile[] = { 0, 1, 2 };
-static const RadTunable tGemmBf16Tiled[] = {
-  { "tile", kGemmBf16Tile, NELEM(kGemmBf16Tile), 0,
-    "block tile: 1 = 128x128, 2 = 64x64. 0 = by the grid it gives" },
-};
 static const RadTunable tGemmSkinny[] = {
   { "wv",  kGemmWv,  NELEM(kGemmWv),  1, "waves per block; wv*sk*32 must stay inside the block bound" },
   { "sk",  kGemmSk,  NELEM(kGemmSk),  0, "split-K segment count, reduced in LDS. 0 = the shape's own ladder" },
@@ -5558,26 +2286,6 @@ static const RadTunable tGemmSkinny[] = {
  * and lives in r4d_gemm_args.h's block_bound(). K must divide into SK slices of the kernel's unit:
  * 16 for bf16, 128 where a quantised weight carries a scale per 128 K. cfg_for() refuses the same
  * combinations at issue. */
-static int r4d_tune_valid_gemm(const RadParam* p, int n_p, const RadParam* c, int n_c) {
-    long long wv = 1, sk = 0;
-    for (int i = 0; i < n_c; ++i) {
-        if (c[i].kind != RAD_P_INT) continue;
-        if      (!std::strcmp(c[i].key, "wv")) wv = c[i].ival;
-        else if (!std::strcmp(c[i].key, "sk")) sk = c[i].ival;
-    }
-    if (sk <= 0) return 1;                       /* the law decides, legally */
-    if (wv * sk * 32 > 1024) return 0;
-
-    long long K = 0;
-    const char* dt = nullptr;
-    for (int i = 0; i < n_p; ++i) {
-        if (p[i].kind == RAD_P_INT && !std::strcmp(p[i].key, "K")) K = p[i].ival;
-        else if (p[i].kind == RAD_P_STR && !std::strcmp(p[i].key, "dtype")) dt = p[i].sval;
-    }
-    if (K <= 0) return 1;                        /* K is not pinned in this band: cannot say */
-    const long long unit = (dt && !std::strcmp(dt, "bf16")) ? 16 : 128;
-    return (K % (sk * unit)) == 0;
-}
 
 /* --------------------------------------------------------------- the tiled GEMM's tile ladder
  *
@@ -5681,14 +2389,6 @@ static const RadTunable tMoeGather[] = {
   { "form", kMoeGatherForm, NELEM(kMoeGatherForm), 0,
     "1 a column a thread, 2 a wave a token, 3 sixteen slots; 0 = the launcher's rule" },
 };
-static const int64_t kMoeMap[] = { 0, 4, 8 };
-static const RadTunable tMoeIqrMap[] = {
-  { "map", kMoeMap, NELEM(kMoeMap), 0, "4 the run map, 8 the packed map; 0 = by rows an expert" },
-};
-static const int64_t kMoeDownMt[] = { 0, 2, 4 };
-static const RadTunable tMoeDown[] = {
-  { "dmt", kMoeDownMt, NELEM(kMoeDownMt), 0, "M tiles a block of the 256-column down tile, w4nl64a8i8h only; 0 = by rows an expert" },
-};
 
 /* ------------------------------------------------------------------- all-reduce launch geometry
  *
@@ -5751,14 +2451,6 @@ static const RadTunable tArQ84[] = {
  * TP4 (qwen4exp_fp8) runs each all-reduce of a 2048-row piece beside the other piece's MoE passes,
  * where the size-chosen 24 blocks hold a third of the card while they wait on the link. With every
  * all-reduce pinned, 4 blocks beat 8 by about 1.6 % at 18K-64K tokens, and 8 beat 16 and 24. */
-static const int64_t kArNblocksLane4[] = { 0, 4, 8, 16, 24 };
-static const RadTunable tArTs4Lane[] = {
-  { "nblocks",  kArNblocksLane4, NELEM(kArNblocksLane4), 4, "blocks in the grid. 0 = scale with the message and clamp" },
-  { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
-  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
-  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
-  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    32768, "unused here (tAr says why it is declared)" },
-};
 /* The same axes with narrow defaults, for a collective issued beside compute (`overlap` 1). The
  * wide launch (up to 24 blocks of 1024 threads spinning on peer flags) suits an all-reduce that has
  * the card to itself; beside a GEMM it slows the GEMM by 1.45-2.1x. Eight blocks of 256 threads
@@ -5774,13 +2466,6 @@ static const RadTunable tArIhc[] = {
   { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "unused: the norm's width sets the block for bit-exactness" },
   { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
   { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
-};
-static const RadTunable tArLane[] = {
-  { "nblocks",  kArNblocks,  NELEM(kArNblocks),  8, "blocks in the grid. 0 = scale with the message and clamp" },
-  { "nthreads", kArNthreads, NELEM(kArNthreads), 256, "threads per block" },
-  { "drain",    kArDrain,    NELEM(kArDrain),    3, "store-drain wait before the flag: 3 = s_wait_storecnt, 1 = vmcnt" },
-  { "acq",      kArAcq,      NELEM(kArAcq),      0, "acquire fence after the flag read" },
-  { "ts_min",   kArTsMin,    NELEM(kArTsMin),    16384, "unused here (tAr says why it is declared)" },
 };
 
 /* --------------------------------------------------------------------------------- row top-k
@@ -5829,9 +2514,6 @@ static const RadTunable tRmsQ8[] = {
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 static const RadConstraint cI32Row[]    = { C_IN("dtype", "i32") };
-static const RadConstraint cEncoderNorm[] = { C_IN("dtype", "f32"), C_GE("n", 1), C_LE("n", 4096) };
-static const RadConstraint cEncoderAttn[] = { C_IN("dtype", "f32"), C_EQ("head_dim", 64),
-    C_EQ("gqa", 1), C_EQ("causal", 1), C_GE("M", 1), C_LE("M", 512) };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
 static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2) };
 /* Opaque byte rows, four at a time: the vectorised copy's alignment, stated so the selector
@@ -5839,20 +2521,12 @@ static const RadConstraint cBf16Row2[]  = { C_IN("dtype", "bf16"), C_DIV("n", 2)
 static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) };
 /* The n-gram hash reads no activation, so no dtype. The shift window lives in a register array;
  * `ngram` past 8 would spill it to scratch. */
-static const RadConstraint cNgramIds[]  = { C_GE("ngram", 2), C_LE("ngram", 8), C_GE("heads", 1) };
 /* PLE's gate. `n` is the per-stream width every reduction runs over within a workgroup; 4096 is
  * 16 values per thread at 256 threads, what the register arrays hold. */
-static const RadConstraint cPleGate[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_LE("n", 4096),
-                                            C_GE("hc", 2) };
 /* PLE's convolution. The kernel bounds (width-1)*dilation, the state write-back's register
  * window, at 16; a constraint cannot express a product, so these are the tightest separate caps
  * admitting every combination under it. */
-static const RadConstraint cPleConv[]   = { C_IN("dtype", "bf16"), C_GE("width", 1),
-                                            C_LE("width", 5), C_GE("dilation", 1),
-                                            C_LE("dilation", 4) };
 /* The same kernel undilated: the window is width-1 deep, and the taps are held in registers. */
-static const RadConstraint cCausalConv[] = { C_IN("dtype", "bf16"), C_GE("width", 2),
-                                             C_LE("width", 8) };
 static const RadConstraint cKvStore[]   = { C_GE("block_size", 1), C_IN("kv_dtype", "bf16") };
 /* The E4M3 store, which GLM-5.3's latent attention cache takes (four columns a thread). */
 static const RadConstraint cKvStoreFp8[] = { C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3") };
@@ -5877,13 +2551,8 @@ static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
 static const RadConstraint cLayernorm[] = { C_GE("n", 1), C_IN("dtype", "bf16") };
 static const RadConstraint cGridEmbed[] = { C_GE("n", 1), C_GE("side", 1), C_IN("dtype", "bf16") };
 /* window_order has no dtype of its own: its operands are i32 by schema, `M` the only band. */
-static const RadConstraint cWindowOrder[] = { C_GE("M", 1) };
 static const RadConstraint cGemmBias[]  = { C_GE("M", 1), C_DIV("K", 8), C_IN("dtype", "bf16") };
 /* The f32 GEMM reads its rows a float at a time: any K. */
-static const RadConstraint cGemmBiasF32[] = { C_GE("M", 1), C_IN("dtype", "f32") };
-static const RadConstraint cSampleVoc[] = { C_GE("n_vocab", 1) };
-static const RadConstraint cSampleCand[] = { C_GE("n_cand", 1), C_LE("n_cand", 4096) };
-static const RadConstraint cSampleLogprobs[] = { C_GE("n_vocab", 1), C_GE("k", 1), C_LE("k", 64) };
 /* The activation width the column loop vectorises over; M is unbounded -- the kernel chunks rows. */
 static const RadConstraint cLogitsGemm[] = { C_DIV("n_embd", 8), C_IN("dtype", "bf16") };
 static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dtype", "bf16") };
@@ -5896,8 +2565,6 @@ static const RadConstraint cLogitsGemmCols[] = { C_EQ("n_embd", 4096), C_IN("dty
  * Unpadded, K = 128j gives a row of 130j bytes, 16-aligned only when K % 1024 == 0, so at n_embd
  * 2560 the row would win selection and then fail at layout with no fallback. r4d_fp8_lm.h pads the
  * stored row to 16 bytes instead (under 0.3% at K = 2560), so every multiple of 128 is served. */
-static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
-static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
@@ -5924,100 +2591,29 @@ static const RadTunable tPrefetch[] = {
 
 /* ---- image generation ------------------------------------------------------------------- */
 /* Rows read 16 bytes at a time, so the widths are whole eights. */
-static const RadConstraint cGenRows8[] = { C_IN("dtype", "bf16"), C_DIV("n", 8) };
-static const RadConstraint cGenBf16[] = { C_IN("dtype", "bf16") };
 /* A depth decoder's attention: a frame's handful of positions, one query head a key head. */
-static const RadConstraint cAttnDenseSmallH256[] = {
-    C_EQ("head_dim", 256), C_EQ("gqa", 1), C_IN("dtype", "bf16"), C_LE("max_seqlen", 32),
-};
-static const RadConstraint cAudioAny[] = { C_IN("dtype", "bf16 f32") };
 /* ---- video generation (r4d_video.hip). The modulated norms keep a row's 8-wide chunks in
  * registers, four a thread (n <= 8192), and read 16 bytes at a time; the lists are kernel
  * arguments, 64 floats at most; the alias-free activation stages its filters in 32 floats of
  * LDS. */
-static const RadConstraint cRmsMod[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_LE("n", 8192) };
-static const RadConstraint cRmsModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
-                                          C_EQ("group", 128) };
 /* The rotating int8 form at either scale group; the launcher holds n to whole groups. */
-static const RadConstraint cRmsModHq[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
-                                           C_GE("group", 128), C_LE("group", 256),
-                                           C_DIV("group", 128) };
-static const RadConstraint cGenF32[] = { C_IN("dtype", "f32") };
 /* vq_encode: e's sums staged in LDS, a codebook dimension of 32 at most. */
-static const RadConstraint cVqEncode[] = { C_IN("dtype", "bf16 f32"), C_LE("dim", 32) };
-static const RadConstraint cPatchUnfold[] = { C_IN("dtype", "f32"), C_LE("C", 64) };
-static const RadConstraint cGenAnyFloat[] = { C_IN("dtype", "bf16 f32") };
-static const RadConstraint cSnakeAa[] = { C_IN("dtype", "f32"), C_LE("k", 32) };
 /* ---- a video latent upscaler (r4d_upscaler.hip). The convolution decodes 3 x 3 x 3 taps as
  * constants and reads 16-byte chunks of a voxel row; the group norm puts a thread on chunks of 8, 4
  * or 2 channels inside one group, a row's chunks spread over at most the 256-thread block (the
  * shim checks an even group width), and merges at most 256 groups; the temporal convolution keeps
  * its 5-frame window in registers; the fold's lists are kernel arguments, 64 floats at most. */
-static const RadConstraint cConv3d[] = { C_IN("dtype", "bf16"), C_EQ("k", 3), C_EQ("kt", 3),
-                                         C_DIV("cin", 8) };
-static const RadConstraint cGroupNorm[] = { C_IN("dtype", "bf16 f32"), C_DIV("n", 8),
-                                            C_LE("n", 8192), C_LE("groups", 256) };
-static const RadConstraint cTconvDw[] = { C_IN("dtype", "bf16"), C_EQ("k", 5), C_DIV("n", 8) };
-static const RadConstraint cResizeBil[] = { C_IN("dtype", "bf16 f32"), C_DIV("n", 8) };
-static const RadConstraint cPatchFold[] = { C_IN("dtype", "bf16 f32"), C_LE("C", 64) };
-static const RadConstraint cLnModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
-                                         C_EQ("group", 128) };
 /* The rotating int8 form at either scale group; the launcher holds n to whole groups. */
-static const RadConstraint cLnModHq[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
-                                          C_GE("group", 128), C_LE("group", 256),
-                                          C_DIV("group", 128) };
 /* The lane copies move 32-bit words, so any row of whole words: bf16 latents and an f32 mask. */
-static const RadConstraint cGenLanes[] = { C_IN("dtype", "bf16 f32") };
 /* gelu_quick: x and y of one dtype, any width and pitch. */
-static const RadConstraint cGeluQuick[] = { C_IN("dtype", "bf16 f32") };
 /* The two lists are kernel arguments, 64 floats each at most (r4d_gen.hip). */
-static const RadConstraint cGenAffine[] = { C_IN("dtype", "bf16"), C_LE("n", 64) };
-static const RadConstraint cGenAffineF32[] = { C_IN("dtype", "f32"), C_LE("n", 64) };
 /* No parity on `n`, which a curve table's need not have: the shim checks the sinusoid's. */
-static const RadConstraint cGenTimestep[] = { C_IN("dtype", "bf16") };
-static const RadConstraint cGenTimestepF32[] = { C_IN("dtype", "f32") };
 /* The paged prefix at libr4d's block of 16, both caches bf16, up to eight query heads a KV head
  * (the shim takes 1, 2, 4 and 8). */
-static const RadConstraint cAttnPrefixSelf[] = {
-    C_EQ("head_dim", 128), C_LE("gqa", 8), C_EQ("block_size", 16), C_IN("q_dtype", "bf16"),
-    C_IN("kv_dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH128[] = {
-    C_EQ("head_dim", 128), C_LE("gqa", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnCrossH64[] = {
-    C_EQ("head_dim", 64), C_LE("gqa", 8), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
-static const RadConstraint cAttnDenseH384[] = {
-    C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH512[] = {
-    C_EQ("head_dim", 512), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH768[] = {
-    C_EQ("head_dim", 768), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
-};
-static const RadConstraint cAttnDenseH1152[] = {
-    C_EQ("head_dim", 1152), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
-};
 /* Video sparse attention: head_dim 128 over 4 x 4 x 4 tiles. The dtypes, the tile capacity and
  * the optional pairs (v with coarse, coarse with gate) are the entry points' checks. */
-static const RadConstraint cVsa[] = {
-    C_EQ("head_dim", 128), C_EQ("tile_t", 4), C_EQ("tile_h", 4), C_EQ("tile_w", 4),
-    C_GE("patch", 1),
-};
 /* A thread quantises eight columns: one 16-byte load and one 8-byte store a row. */
 static const RadConstraint cQuantCols[] = { C_DIV("n", 8), C_IN("dtype", "bf16") };
-
-static const RadConstraint cPixtralPatch[] = { C_IN("dtype","bf16"), C_EQ("K",588), C_GE("M",1), C_LE("M",2147483647), C_GE("N",1), C_LE("N",2147483647) };
-static const RadConstraint cMusePatch[] = { C_IN("dtype","bf16"), C_EQ("K",1176), C_GE("M",1), C_LE("M",2147483647), C_GE("N",1), C_LE("N",2147483647) };
-static const RadConstraint cNemotron[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647) };
-static const RadConstraint cNemotronMerge[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("merge",2) };
-static const RadConstraint cNemotronRope64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64) };
-static const RadConstraint cNemotronRope128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128) };
-static const RadConstraint cNemotronAttn64[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",64), C_EQ("causal",0) };
-static const RadConstraint cNemotronAttn128[] = { C_IN("dtype", "bf16"), C_GE("M", 1), C_LE("M", 2147483647), C_EQ("head_dim",128), C_EQ("causal",0) };
 
 /* attn_kv_sink_h256's only axis: the query rows a workgroup (128: 16 waves, 512 threads; 64: 8
  * waves, 256). A workgroup reads window + bq - 1 keys, of which each of its rows sees `window`, so
@@ -6055,7 +2651,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_embed_lookup, nullptr, r4d_rad_layout_embed_bf16, nullptr,
   r4d_shape_embed_lookup },
 
-
 { "embed_lookup_q_bf16", "embed_lookup_q", "vocab",
   "quantised embedding gather, four entries a thread",
   "any n_embd and n_vocab; a negative or out-of-range id writes a zero row",
@@ -6073,12 +2668,6 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   hy4_rad_init_ngram, nullptr, hy4_rad_embed_lookup_q, nullptr, r4d_rad_layout_embed_q, nullptr,
   r4d_shape_embed_lookup_q },
-
-
-
-
-
-
 
 { "gather_rows_bf16", "gather_rows", "elem",
   "y[i, :] = x[idx[i], :], one workgroup a row",
@@ -6147,28 +2736,6 @@ static const RadKernelInfo kKernels[] = {
   ROW(cCastI32), NOTUNE,
   nullptr, nullptr, r4d_rad_cast, nullptr, nullptr, nullptr,
   r4d_shape_cast },
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 { "rmsnorm_bf16", "rmsnorm", "norm",
   "root-mean-square norm with a gain, two passes over the row",
@@ -6245,8 +2812,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_grid_embed_sf, nullptr, nullptr, nullptr,
   r4d_shape_grid_embed },
 
-
-
 { "gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
   "biased GEMM C = res + act(A @ W^T + bias) over 64-deep K tiles, the K tail staged as zeros, "
   "the activation and residual in the store: from 32 blocks of 128x128 the weight read straight "
@@ -6258,7 +2823,6 @@ static const RadKernelInfo kKernels[] = {
   ROW(cGemmBias), NOTUNE,
   nullptr, nullptr, r4d_rad_gemm_nt_bias, nullptr, nullptr, nullptr,
   r4d_shape_gemm_nt_bias },
-
 
 { "add_bf16", "add", "elem",
   "elementwise sum, with the one row-broadcast form; `div` divides the rounded sum",
@@ -6474,9 +3038,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_kv_store, nullptr, nullptr, nullptr,
   r4d_shape_kv_store },
 
-
-
-
 { "kv_store_fp8", "kv_store", "attn",
   "scatter k and v into a paged E4M3 cache (GLM-5.3's latent attention), one workgroup a token",
   "cache exactly [n_blocks, kv_heads, block_size, 2*head_dim]; head_dim a multiple of 4; a "
@@ -6584,9 +3145,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_logits_gemm_cols, nullptr, nullptr, nullptr,
   r4d_shape_logits_gemm },
 
-
-
-
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *
  * Distinct from sample_chain, which fuses temperature, softmax, top_k, top_p, min_p and the draw
@@ -6595,67 +3153,16 @@ static const RadKernelInfo kKernels[] = {
  * locally-typical, XTC (spec §2.3: fusion is a selection).
  */
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /* ---------------------------------------------------------------------------------- attention */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /* The same decode under attn_paged_qrow, reading q at its own row pitch: Gemma 4 31B's sliding
  * layers read q in the fused q|k|v row. It outranks the windowed qrow rows (R4D_PRIO_ONLY) in its
  * band, as attn_paged's does, since it takes 0.26-0.71 of their time there; above q_len 32 the
  * windowed kernel serves the op alone. No opd_shape, as for every qrow row: libref has none. */
 
-
 /* The same under attn_paged_qrow_tree: a tree verify's mask (O_TREE instances), causal only. */
 
-
 /* Head_dim 128 at gqa 8 under attn_paged_qrow (cAttnQrowH128G8I8 says why). */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /* The windowed kernels (r4d_attn_paged_window.hip), under attn_paged and, with the same launches
  * and constraints, under attn_paged_qrow. The qrow rows have no opd_shape: libref has no row for
@@ -6683,9 +3190,6 @@ static const RadKernelInfo kKernels[] = {
 /* ...and under attn_paged_qrow_tree, the scalar kernel with a tree verify's mask (the launch
  * refuses a non-causal one and never takes the WMMA kernel). */
 
-
-
-
 /* The bf16 cache's decode with gate_quant_fp8 in the merge, as the fp8 cache's row above. */
 
 /* attn_decode_gq_h256_gqa12_bf16kv's dispatch with gate_had_quant_i8g as the merge's epilogue. */
@@ -6694,64 +3198,22 @@ static const RadKernelInfo kKernels[] = {
  * world hands a rank (see cAttnPrefillH256G6Bs4Bf16). `gqa` is per rank, so world 2 resolves only
  * the gqa12 rows and world 4 only these. */
 
-
-
-
 /* The TP4 leg's sparse decode with the gate and quantiser in the merge, as the gqa12 pair above. */
-
-
 
 /* attn_decode_gq_h256_gqa6_bs4_bf16kv's dispatch with gate_had_quant_i8g as the merge's epilogue. */
 
 /* The int8 cache on Flash-Next's QSA layers (gqa12 at one and two ranks, gqa6 with 4-token pages
  * at four) and at gqa 8: a token's row is 516 bytes (abi/rad_builder.h). */
 
-
-
 /* attn_decode_gq_h256_gqa12_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-
-
-
 
 /* attn_decode_gq_h256_gqa6_bs4_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
 
-
-
-
 /* attn_decode_gq_h256_gqa8_i8's dispatch with gate_had_quant_i8g as the merge's epilogue. */
-
-
-
-
-
-
 
 /* Seven queries per kv head at head_dim 128, from r4d_attn_paged_h128_gqa7.hip: Nanbeige4.3-33B,
  * 56 query heads over 8, the same ratio at one or two ranks. 48 query positions a prefill block
  * (21 warps), and a decode workgroup of 63 rows -- nine query positions. */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /* -------------------------------------------------------------------------- gated delta net */
 
@@ -6760,12 +3222,8 @@ static const RadKernelInfo kKernels[] = {
 
 /* Unvalidated, as gdn_conv_prep above (same translation unit and exchanges). */
 
-
 /* Unvalidated: the DPP row_xmask exchanges here replace 408 ds_bpermute, several inside the token
  * loop on the dependency chain, and are not measured or correctness-gated. */
-
-
-
 
 /* ---------------------------------------------------------------- Hy4-flash's small ops --------
  * r4d_ihc_bf16.hip, r4d_mla_kv_bf16.hip, r4d_engram_bf16.hip (kernels/ihc.md, engram.md). */
@@ -7125,8 +3583,6 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, r4d_rad_idx_score, nullptr, nullptr, nullptr,
   nullptr },
 
-
-
 /* The prologue and the cache store in one launch: a k (or v) head's block ends holding its token's
  * finished head, so it writes it into the cache too, converted as kv_store converts it. Saves the
  * store's launch a layer, which at decode is most of its cost. */
@@ -7190,7 +3646,6 @@ static const RadKernelInfo kKernels[] = {
   r4d_rad_ar_hc_wide_init, r4d_rad_ar_fini, r4d_rad_ar_rmsnorm_ihc_junction_4rank, nullptr,
   nullptr, nullptr, r4d_shape_rmsnorm_ihc_junction, nullptr, r4d_fuse_ar_rmsnorm_ihc_junction },
 
-
 /* The prologue and the streamed store in one launch: the mirror for every token, the ring only
  * where the block is resident. The pair's operands, plus the map and the mirror. */
 
@@ -7203,23 +3658,10 @@ static const RadKernelInfo kKernels[] = {
 
 /* The same fold into a bf16 cache: the store is the two values the pair's kv_store_bf16 copies. */
 
-
-
-
-
-
-
-
-
 /* pair_argmax, the sandwich-norm joins and expert_scale. The joins and expert_scale have no
  * opd_shape: libref has no row for them, and tests/r4d_emu holds their source to the replaced chain
  * bit for bit on the host. pair_argmax is described as libref describes it. */
 /* LiLiCorr's correlator: a few microseconds of a draft step each (r4d_lili.hip). */
-
-
-
-
-
 
 /* Runtime LoRA, the scalar f32 rows (r4d_lora_bf16.hip). No opd_shape: libref describes both ops,
  * so rad-kbench draws the same operands for this row as for the oracle (`slot` in [0, S], S a base
@@ -7232,65 +3674,7 @@ static const RadKernelInfo kKernels[] = {
 /* The generators' expand (lora_expand_mm): the same delta on the WMMA, for passes of many rows of
  * one adapter, where the exact row's scalar sum is most of the adapter's cost. */
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /* -------------------------------------------------------------------------- audio generation */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 { "quant_cols_fp8_bf16", "quant_cols_fp8", "quant",
   "E4M3 codes with one scale per column over every row: two passes, column maxima over 32 row "
@@ -7301,40 +3685,7 @@ static const RadKernelInfo kKernels[] = {
   ROW(cQuantCols), NOTUNE,
   nullptr, nullptr, r4d_rad_quant_cols_fp8, r4d_rad_quant_cols_fp8_scratch },
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /* ------------------------------------------------------------------- a video latent upscaler */
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 };
 
@@ -7551,7 +3902,7 @@ extern "C" int rad_kernel_chain(int i) {
         "cast_rowtopk_f32", "qsa_select_i32", "silu_mul_bf16",
         "add_bf16", "mul_bf16", "gelu_mul_bf16",
         "kv_store_bf16", "logit_rerank_i8", "logit_rerank_iqr",
-        "rope_bf16", "sigmoid_bf16", "kv_store_i8",
+        "rope_bf16", "rope_rows_bf16", "sigmoid_bf16", "kv_store_i8",
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "ihc_post_bf16", "gate_mul_bf16", "mla_attn_paged_sink_bf16",
         "mla_attn_sel_sink_bf16", "idx_pool_gated_f32", "idx_pool_gated_fp8",

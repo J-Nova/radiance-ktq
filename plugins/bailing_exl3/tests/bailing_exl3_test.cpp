@@ -28,6 +28,7 @@ static int HAS_VIT_WEIGHTS = 0;
 static int HAS_LINEAR_PROJ_WEIGHTS = 0;
 static int FORCE_BETA_EXL3I = 0;
 static int FORCE_TOK_EXL3I = 0;
+static int FORCE_TOK_TQ = 0;
 
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                                 int64_t* shape, uint32_t* rank) {
@@ -63,6 +64,21 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
     }
     if (source && FORCE_TOK_EXL3I && std::strstr(source, "token_embd.weight")) {
         exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 157184, 2560, out);
+        if (shape) { shape[0] = 157184; shape[1] = 2560; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && FORCE_TOK_TQ && std::strstr(source, "token_embd.weight")) {
+        *out = RadEncoding{};
+        std::snprintf(out->scheme, sizeof out->scheme, "affine");
+        std::snprintf(out->transform, sizeof out->transform, "fwht128");
+        out->n_planes = 3;
+        std::snprintf(out->plane[0].role, sizeof out->plane[0].role, "codes");
+        out->plane[0].dtype = RAD_U4;
+        std::snprintf(out->plane[1].role, sizeof out->plane[1].role, "scale");
+        out->plane[1].dtype = RAD_BF16;
+        std::snprintf(out->plane[2].role, sizeof out->plane[2].role, "table");
+        out->plane[2].dtype = RAD_F32;
         if (shape) { shape[0] = 157184; shape[1] = 2560; }
         if (rank) *rank = 2;
         return RAD_OK;
@@ -1875,6 +1891,7 @@ void test_control_vector() {
     HAS_LINEAR_PROJ_WEIGHTS = 0;
     FORCE_BETA_EXL3I = 0;
     FORCE_TOK_EXL3I = 0;
+    FORCE_TOK_TQ = 0;
     reg_ling_exl3i(42, true, true);
     MetaBuild mb;
     RadModelMeta* m = mb.finish(42, true, false);
@@ -1895,17 +1912,24 @@ void test_control_vector() {
     cv.n_layers = m->n_layers;
     cv.n_embd = m->n_embd;
 
-    for (int world : { 1, 2 }) {
+    auto count_issued = [](const RadBuilder& b, const RadCtx* c, const char* name) {
+        int n = 0;
+        for (const auto& is : c->issues)
+            if (const auto* o = b.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    for (int world : { 1, 2, 4 }) {
         RadBuilder b{};
         undeclare_decomp(b);
-        RadBuildCtx ctx = make_ctx(0, world, 128, 0);
+        RadBuildCtx ctx = make_ctx(0, world, 128, 3);
         ctx.cvec = &cv;
         assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
         bool has_proj_on = false;
         for (const auto& buf : b.bufs)
             if (buf.name == "projection_on") has_proj_on = true;
         assert(has_proj_on);
-        assert(!bailing_exl3::g_model[0].defer_add);
+        assert(bailing_exl3::g_model[0].defer_add);
 
         int n_decl = 0;
         for (const auto& op : b.ops)
@@ -1918,21 +1942,49 @@ void test_control_vector() {
         dc_off->b.control_vector = 0;
         auto pf_both = rad_fake::kit(b, {}, { 16 }, 32);
         pf_both->b.control_vector = 3;
+        auto his = rad_fake::history_pass(b, *dc_on);
+        auto r2 = rad_fake::round_pass(b, 1, 2);
 
         auto v = rad_fake::run_passes(b, bailing_exl3::step,
-                                      { dc_on.get(), dc_off.get(), pf_both.get() }, 0, world);
+                                      { dc_on.get(), dc_off.get(), pf_both.get(),
+                                        his.get(), r2.get() }, 0, world);
         CHECK_PASSES(b, v);
-        auto count_hc = [&](const RadCtx* c) {
-            int n = 0;
-            for (const auto& is : c->issues) {
-                const auto* o = b.op_of(is.op);
-                if (o && o->op == "hc_project") ++n;
-            }
-            return n;
-        };
-        assert(count_hc(v[0].get()) == 2);
-        assert(count_hc(v[1].get()) == 0);
-        assert(count_hc(v[2].get()) == 4);
+        assert(count_issued(b, v[0].get(), "hc_project") == 2);
+        assert(count_issued(b, v[1].get(), "hc_project") == 0);
+        assert(count_issued(b, v[2].get(), "hc_project") == 4);
+        /* Unsteered layers preserve defer_add / add_rmsnorm / TP2 ar_rmsnorm; only steered layers
+         * (1: dense, 5: MoE) close their residual in place before hc_project. */
+        assert(count_issued(b, v[0].get(), "add") == 2);
+        if (world == 2) {
+            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 80);
+            assert(count_issued(b, v[0].get(), "all_reduce") == 5);
+        } else {
+            assert(count_issued(b, v[0].get(), "add_rmsnorm") == 82);
+        }
+        assert(count_issued(b, v[4].get(), "all_reduce") == (world == 4 ? 3 : world == 2 ? 1 : 0));
+    }
+
+    /* Last layer steered (scales[41] != 0): must not wire op_final_arn or defer final residual. */
+    scales[41] = 0.5f;
+    {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 3);
+        ctx.cvec = &cv;
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+        assert(bailing_exl3::g_model[0].op_final_arn == 0);
+        assert(!bailing_exl3::g_model[0].layers.back().moe.ar_out);
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        dc->b.control_vector = 1;
+        auto his = rad_fake::history_pass(b, *dc);
+        auto r2 = rad_fake::round_pass(b, 1, 2);
+        auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                      { dc.get(), his.get(), r2.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "hc_project") == 3);
+        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 79);
+        assert(count_issued(b, v[0].get(), "all_reduce") == 6);
+        assert(count_issued(b, v[0].get(), "add") == 3);
     }
 }
 
@@ -1977,15 +2029,15 @@ void test_prefetch_beside() {
         assert(bund.asked_undeclared.empty());
     }
 
-    /* 2. TP2 exact wire: 84 prefetch ops declared; decode (T <= 32) issues 4 (2 dense KDA + 2
-     * dense MLP), folded MoE layers issue 0; lane 1 vs ChainOn(1) lane 0; T=33 and prefill issue 0. */
+    /* 2. TP2 exact wire: 4 prefetch ops declared (2 dense KDA + 2 dense MLP; 80 unissued MoE
+     * prefetches skipped); decode (T <= 32) issues 4; lane 1 vs ChainOn(1) lane 0; T=33 and prefill issue 0. */
     {
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
         ctx.max_seqs = 33;
         assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
-        assert(rad_fake::count_op(b, "prefetch") == 84);
+        assert(rad_fake::count_op(b, "prefetch") == 4);
 
         auto dc1 = rad_fake::kit(b, { 1 }, {});
         auto dc4 = rad_fake::kit(b, { 4 }, {});
@@ -1998,6 +2050,14 @@ void test_prefetch_beside() {
         assert(count_issued(b, v[1].get(), "prefetch") == 4);
         assert(count_issued(b, v[2].get(), "prefetch") == 0);
         assert(count_issued(b, v[3].get(), "prefetch") == 0);
+        /* Verify each prefetch is issued immediately before its all_reduce. */
+        for (size_t i = 0; i < v[0]->issues.size(); ++i) {
+            const auto* o = b.op_of(v[0]->issues[i].op);
+            if (!o || o->op != "prefetch") continue;
+            assert(i + 1 < v[0]->issues.size());
+            const auto* nx = b.op_of(v[0]->issues[i + 1].op);
+            assert(nx && nx->op == "all_reduce");
+        }
         int lane1_pf = 0;
         for (const auto& is : v[0]->issues) {
             const auto* o = b.op_of(is.op);
@@ -2030,6 +2090,13 @@ void test_prefetch_beside() {
         auto v = rad_fake::run_passes(b_ref, bailing_exl3::step, { dc4.get() }, 0, 2);
         CHECK_PASSES(b_ref, v);
         assert(count_issued(b_ref, v[0].get(), "prefetch") == 84);
+        for (size_t i = 0; i < v[0]->issues.size(); ++i) {
+            const auto* o = b_ref.op_of(v[0]->issues[i].op);
+            if (!o || o->op != "prefetch") continue;
+            assert(i + 1 < v[0]->issues.size());
+            const auto* nx = b_ref.op_of(v[0]->issues[i + 1].op);
+            assert(nx && nx->op == "all_reduce");
+        }
 
         auto has_pf_weight = [&](const std::string& wname) {
             for (const auto& is : v[0]->issues) {
@@ -2115,6 +2182,13 @@ void test_prefetch_beside() {
         auto v4 = rad_fake::run_passes(b4, bailing_exl3::step, { dc4.get() }, 0, 4);
         CHECK_PASSES(b4, v4);
         assert(count_issued(b4, v4[0].get(), "prefetch") == 12);
+        for (size_t i = 0; i < v4[0]->issues.size(); ++i) {
+            const auto* o = b4.op_of(v4[0]->issues[i].op);
+            if (!o || o->op != "prefetch") continue;
+            assert(i + 1 < v4[0]->issues.size());
+            const auto* nx = b4.op_of(v4[0]->issues[i + 1].op);
+            assert(nx && nx->op == "all_reduce");
+        }
         auto has_pf4 = [&](const std::string& wname) {
             for (const auto& is : v4[0]->issues) {
                 const auto* o = b4.op_of(is.op);
@@ -2321,6 +2395,11 @@ void test_draft_coupling() {
             assert(merge && rad_fake::pint(merge, "R") == 8 &&
                    rad_fake::pint(merge, "world_size") == 2 &&
                    rad_fake::pstr(merge, "dtype") == "f32");
+            const RecOp* dgather = b.op_of(bailing_exl3::g_model[rank].mtp.op_dgather);
+            assert(dgather && dgather->op == "all_gather");
+            const RecParam* dg_num = rad_fake::param(dgather, "numel");
+            assert(dg_num && dg_num->kind == RAD_P_RANGE &&
+                   dg_num->ival == 16 && dg_num->ihi == 32);
 
             int32_t sids[2] = { 0, 1 };
             auto dc = rad_fake::kit(b, { 1, 1 }, {});
@@ -2331,8 +2410,16 @@ void test_draft_coupling() {
             r2->b.seq_ids = sids;
             auto r3 = rad_fake::round_pass(b, 2, 3);
             r3->b.seq_ids = sids;
+            /* Also test L = 1 < max_seqs (2): all_gather numel must match L * kCoupleR * 2 = 16. */
+            auto dc1 = rad_fake::kit(b, { 1 }, {});
+            dc1->b.seq_ids = sids;
+            auto his1 = rad_fake::history_pass(b, *dc1);
+            his1->b.seq_ids = sids;
+            auto r2_1 = rad_fake::round_pass(b, 1, 2);
+            r2_1->b.seq_ids = sids;
             auto v = rad_fake::run_passes(b, bailing_exl3::step,
-                                          { dc.get(), his.get(), r2.get(), r3.get() }, rank, 2);
+                                          { dc.get(), his.get(), r2.get(), r3.get(),
+                                            dc1.get(), his1.get(), r2_1.get() }, rank, 2);
             CHECK_PASSES(b, v);
             for (int pi : { 1, 2, 3 }) {
                 assert(count_issued(b, v[(size_t)pi].get(), "row_topk") == 1);
@@ -2340,6 +2427,13 @@ void test_draft_coupling() {
                 assert(count_issued(b, v[(size_t)pi].get(), "mtp_couple_propose") == 1);
                 /* 40 MoE router all_gather only when T >= 128; decode/draft has only MTP all_gather. */
                 assert(count_issued(b, v[(size_t)pi].get(), "all_gather") == 1);
+                const auto* ag = rad_fake::issue_of(b, *v[(size_t)pi], "all_gather");
+                assert(ag && ag->n == 32 && ag->opd.size() == 2 && ag->opd[0].rows == 2);
+            }
+            for (int pi : { 5, 6 }) {
+                assert(count_issued(b, v[(size_t)pi].get(), "all_gather") == 1);
+                const auto* ag = rad_fake::issue_of(b, *v[(size_t)pi], "all_gather");
+                assert(ag && ag->n == 16 && ag->opd.size() == 2 && ag->opd[0].rows == 1);
             }
         }
     }
@@ -2398,6 +2492,337 @@ void test_draft_coupling() {
     reg_ling_exl3i(42, true, true);
 }
 
+void test_m5_hardening_and_ling32() {
+    EXPERTS_PLAIN = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    FORCE_BETA_EXL3I = 0;
+    FORCE_TOK_EXL3I = 0;
+    FORCE_TOK_TQ = 0;
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx* c, const char* name) {
+        int n = 0;
+        for (const auto& is : c->issues)
+            if (const auto* o = b.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    /* 1. Negative / out-of-range slot refusal (shape_probe still succeeds). */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        reg_ling_exl3i(42, false, true);
+        for (int bad_slot : { -1, -4, (int)rad::arch::MAX_SLOTS }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            ctx.slot_base = bad_slot;
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_E_INVAL);
+        }
+        RadBuilder bp{};
+        undeclare_decomp(bp);
+        RadBuildCtx pctx = make_ctx(0, 1, 128, 0);
+        pctx.slot_base = -1;
+        pctx.shape_probe = 1;
+        assert(bailing_exl3::declare(&bp, m, &pctx) == RAD_OK);
+    }
+
+    /* 2. VL + MTP combined (Ling-3.2-air geometry) across TP1, TP2, TP4. */
+    HAS_VIT_WEIGHTS = 1;
+    HAS_LINEAR_PROJ_WEIGHTS = 1;
+    reg_ling_exl3i(42, true, true);
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, true, true, 4096, /*disable_merger_proj=*/true,
+                                    /*omit_vl_defaults=*/true);
+        RadArchProbe pr{};
+        assert(bailing_exl3::probe(m, &pr) == RAD_OK);
+        assert(pr.draft_depth == 3 && pr.enc_merge == 4);
+
+        for (int world : { 1, 2, 4 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, world, 128, 3, 256);
+            ctx.max_seqs = 2;
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+            assert(b.encoder_name == "vision");
+            assert(b.drafter_name == "mtp");
+
+            auto enc_img = make_enc_pass(RAD_MM_IMAGE, 64, 1536);
+            auto enc_vid = make_enc_pass(RAD_MM_VIDEO, 64, 1536);
+            auto enc_aud = make_enc_pass(RAD_MM_AUDIO, 64, 1536);
+            std::vector<std::unique_ptr<RadCtx>> ve;
+            for (auto* ek : { enc_img.get(), enc_vid.get() }) {
+                auto c = std::make_unique<RadCtx>();
+                c->b = &b;
+                c->batch = &ek->b;
+                c->world = world;
+                bailing_exl3::step(c.get(), &ek->b);
+                ve.push_back(std::move(c));
+            }
+            assert(rad_fake::steps_ok(ve) &&
+                   rad_fake::report_lint(rad_fake::lint_step(b, rad_fake::view(ve))) == 0);
+
+            RadCtx c_aud{};
+            c_aud.b = &b;
+            c_aud.batch = &enc_aud->b;
+            bailing_exl3::step(&c_aud, &enc_aud->b);
+            assert(!c_aud.step_fail.empty());
+
+            auto pf = rad_fake::kit(b, {}, { 32 }, 32);
+            std::vector<uint16_t> mm_embd((size_t)(16 * 2560), 0);
+            std::vector<int32_t> mm_rows(16);
+            for (int i = 0; i < 16; ++i) mm_rows[(size_t)i] = 4 + i;
+            pf->b.n_mm_rows = 16;
+            pf->b.mm_embd = mm_embd.data();
+            pf->b.mm_rows = mm_rows.data();
+            auto his = rad_fake::history_pass(b, *pf);
+            his->b.n_mm_rows = 16;
+            his->b.mm_embd = mm_embd.data();
+            his->b.mm_rows = mm_rows.data();
+            auto r2 = rad_fake::round_pass(b, 1, 2);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { pf.get(), his.get(), r2.get() }, 0, world);
+            CHECK_PASSES(b, v);
+            /* Both trunk and MTP history scatter_rows must execute cleanly. */
+            assert(count_issued(b, v[0].get(), "scatter_rows") == 1);
+            assert(count_issued(b, v[1].get(), "scatter_rows") == 1);
+        }
+    }
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+
+    /* 3. BF16 trunk + EXL3 experts (with MTP, TP1/TP2, and max_out_rows > max_tok). */
+    {
+        V3_WEIGHTS = nullptr;
+        N_V3 = 0;
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, true, false);
+        for (int world : { 1, 2 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, world, 64, 3);
+            ctx.max_out_rows = 256;
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+            assert(rad_fake::count_op(b, "exl3i_dense") == 0);
+            assert(rad_fake::count_op(b, "moe_exl3_gate_up") == 41);
+            assert(rad_fake::count_op(b, "moe_exl3_down") == 41);
+            assert(rad_fake::count_op(b, "logits_gemm") == 2);
+            auto dc = rad_fake::kit(b, { 1 }, {});
+            auto his = rad_fake::history_pass(b, *dc);
+            auto r2 = rad_fake::round_pass(b, 1, 2);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { dc.get(), his.get(), r2.get() }, 0, world);
+            CHECK_PASSES(b, v);
+        }
+    }
+
+    /* 4. max_out_rows > max_tok (KL mode) without MTP, with MTP, and with coupled MTP. */
+    reg_ling_exl3i(42, true, true);
+    {
+        MetaBuild mb;
+        RadModelMeta* m_no = mb.finish(42, false, false);
+        RadBuilder b_no{};
+        undeclare_decomp(b_no);
+        RadBuildCtx c_no = make_ctx(0, 1, 64, 0);
+        c_no.max_out_rows = 256;
+        assert(bailing_exl3::declare(&b_no, m_no, &c_no) == RAD_OK);
+        auto pf = rad_fake::kit(b_no, {}, { 64 }, 64);
+        auto v_no = rad_fake::run_passes(b_no, bailing_exl3::step, { pf.get() }, 0, 1);
+        CHECK_PASSES(b_no, v_no);
+
+        MetaBuild mb_mtp;
+        RadModelMeta* m_mtp = mb_mtp.finish(42, true, false);
+        for (int coupled : { 0, 1 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 2, 64, 3);
+            ctx.max_out_rows = 256;
+            ctx.max_seqs = 2;
+            ctx.draft_coupling = coupled;
+            assert(bailing_exl3::declare(&b, m_mtp, &ctx) == RAD_OK);
+            const auto& mtp = bailing_exl3::g_model[0].mtp;
+            for (rad_op h : { mtp.op_prev, mtp.op_select, mtp.op_back, mtp.op_head }) {
+                const RecOp* o = b.op_of(h);
+                assert(o != nullptr);
+                const RecParam* mp = rad_fake::param(o, "M");
+                assert(mp && mp->ihi == 64);
+            }
+            int32_t sids[2] = { 0, 1 };
+            auto dc = rad_fake::kit(b, { 1, 1 }, {});
+            dc->b.seq_ids = sids;
+            auto his = rad_fake::history_pass(b, *dc);
+            his->b.seq_ids = sids;
+            auto r2 = rad_fake::round_pass(b, 2, 2);
+            r2->b.seq_ids = sids;
+            auto v = rad_fake::run_passes(b, bailing_exl3::step,
+                                          { dc.get(), his.get(), r2.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+        }
+    }
+
+    /* 5. embed_tq: vision TP>1 refusal, MTP refusal, text-only pass, and BailingMtpExl3 media guard. */
+    {
+        FORCE_TOK_TQ = 1;
+        HAS_VIT_WEIGHTS = 1;
+        HAS_LINEAR_PROJ_WEIGHTS = 1;
+        MetaBuild mb_vl;
+        RadModelMeta* m_vl = mb_vl.finish(42, false, true, 4096, true, true);
+        RadBuilder b_vl{};
+        undeclare_decomp(b_vl);
+        RadBuildCtx c_vl = make_ctx(0, 2, 128, 0, 256);
+        assert(rad_fake::stderr_of_rc([&] {
+            return bailing_exl3::declare(&b_vl, m_vl, &c_vl);
+        }) == RAD_E_UNSUPPORTED);
+        HAS_VIT_WEIGHTS = 0;
+        HAS_LINEAR_PROJ_WEIGHTS = 0;
+
+        MetaBuild mb_mtp;
+        RadModelMeta* m_mtp = mb_mtp.finish(42, true, false);
+        RadBuilder b_mtp{};
+        undeclare_decomp(b_mtp);
+        RadBuildCtx c_mtp = make_ctx(0, 1, 128, 3);
+        assert(rad_fake::stderr_of_rc([&] {
+            return bailing_exl3::declare(&b_mtp, m_mtp, &c_mtp);
+        }) == RAD_E_UNSUPPORTED);
+
+        MetaBuild mb_txt;
+        RadModelMeta* m_txt = mb_txt.finish(42, false, false);
+        for (int world : { 1, 2 }) {
+            RadBuilder b_txt{};
+            undeclare_decomp(b_txt);
+            RadBuildCtx c_txt = make_ctx(0, world, 128, 0);
+            assert(bailing_exl3::declare(&b_txt, m_txt, &c_txt) == RAD_OK);
+            auto dc = rad_fake::kit(b_txt, { 1 }, {});
+            auto v = rad_fake::run_passes(b_txt, bailing_exl3::step, { dc.get() }, 0, world);
+            CHECK_PASSES(b_txt, v);
+            assert(count_issued(b_txt, v[0].get(), "embed_tq") == 1);
+        }
+        FORCE_TOK_TQ = 0;
+
+        /* Direct BailingMtpExl3::declare_inputs defense-in-depth refusal. */
+        RadBuilder bm{};
+        undeclare_decomp(bm);
+        RadBuildCtx cm = make_ctx(0, 2, 128, 3);
+        assert(bailing_exl3::declare(&bm, m_mtp, &cm) == RAD_OK);
+        bailing_exl3::BailingMtpExl3 mtp = bailing_exl3::g_model[0].mtp;
+        mtp.w.tok_m = 64;
+        rad::arch::Names nm("test");
+        assert(mtp.declare_inputs(&bm, nm, mtp.g, mtp.w, /*media=*/true) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 6. Stacked KDA refusal in Mode::Fg and Mode::Unfused, plus Mode::Unfused with a8g128 AQ. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        auto set_kda_stacked = [&](bool fg_mode, const char* bad_stem) {
+            reg_ling_exl3i(42, false, true);
+            for (auto& w : V3_ALL) {
+                if (std::strstr(w.name, "blk.0.") && std::strstr(w.name, bad_stem))
+                    w.stacked = 1;
+            }
+            if (fg_mode) {
+                V3_ALL_NAMES.push_back("blk.0.attn_fg.weight");
+                V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 1, 2 * 4096,
+                                   2560, 0 });
+            }
+            V3_WEIGHTS = V3_ALL.data();
+            N_V3 = (int)V3_ALL.size();
+        };
+
+        set_kda_stacked(true, "attn_qkv.weight");
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_E_FORMAT);
+        }
+        for (const char* bad : { "attn_qkv.weight", "attn_forget.weight", "attn_gate.weight" }) {
+            set_kda_stacked(false, bad);
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+            assert(bailing_exl3::declare(&b, m, &ctx) == RAD_E_FORMAT);
+        }
+
+        /* Mode::Unfused with a8g128 AQ: 3 planes at KDA (0, 1, 2) via Exl3Aq::plane_of. */
+        reg_ling_exl3i(42, false, true);
+        MetaBuild mb_aq;
+        RadModelMeta* m_aq = mb_aq.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "exl3.act.blk.%d.attn_q.weight", l);
+                mb_aq.kv(k, "a8g128");
+            } else {
+                for (const char* sfx : { "attn_qkv", "attn_forget", "attn_gate" }) {
+                    std::snprintf(k, sizeof k, "exl3.act.blk.%d.%s.weight", l, sfx);
+                    mb_aq.kv(k, "a8g128");
+                }
+            }
+        }
+        mb_aq.kp.clear();
+        mb_aq.vp.clear();
+        for (size_t i = 0; i < mb_aq.keys.size(); ++i) {
+            mb_aq.kp.push_back(mb_aq.keys[i].c_str());
+            mb_aq.vp.push_back(mb_aq.vals[i].c_str());
+        }
+        m_aq->n_kv = (int)mb_aq.keys.size();
+        m_aq->kv_key = mb_aq.kp.data();
+        m_aq->kv_val = mb_aq.vp.data();
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 2, 512, 0);
+            assert(bailing_exl3::declare(&b, m_aq, &ctx) == RAD_OK);
+            auto pf = rad_fake::kit(b, {}, { 512 }, 512);
+            auto v = rad_fake::run_passes(b, bailing_exl3::step, { pf.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(count_issued(b, v[0].get(), "exl3i_actq") == 42);
+        }
+    }
+
+    /* 7. Decompressed MLA prefill fallback when hist > max_hist, and coupled step_head guards. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, true, false);
+        reg_ling_exl3i(42, true, true);
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 3);
+        ctx.max_ctx = 8192;
+        ctx.max_seqs = 2;
+        ctx.draft_coupling = 1;
+        assert(bailing_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        auto pf_over = rad_fake::kit(b, {}, { 64 }, 9000);
+        pf_over->table.resize(600, 0);
+        for (int i = 0; i < 600; ++i) pf_over->table[(size_t)i] = i;
+        for (auto& gb : pf_over->kv) {
+            gb.block_table = pf_over->table.data();
+            gb.block_table_pitch = 600;
+            gb.max_blocks = 600;
+        }
+        auto v_over = rad_fake::run_passes(b, bailing_exl3::step, { pf_over.get() }, 0, 1);
+        CHECK_PASSES(b, v_over);
+        assert(count_issued(b, v_over[0].get(), "mla_q_pack") == 0);
+        assert(count_issued(b, v_over[0].get(), "mla_attn_paged") == 7);
+
+        /* step_head rejects nullptr seq_ids and L > max_seqs when coupled. */
+        auto r2 = rad_fake::round_pass(b, 2, 2);
+        r2->b.seq_ids = nullptr;
+        auto v_null = rad_fake::run_passes(b, bailing_exl3::step, { r2.get() }, 0, 1);
+        assert(!v_null[0]->step_fail.empty());
+
+        int32_t sids[4] = { 0, 1, 2, 3 };
+        auto r2_big = rad_fake::round_pass(b, 3, 2);
+        r2_big->b.seq_ids = sids;
+        auto v_big = rad_fake::run_passes(b, bailing_exl3::step, { r2_big.get() }, 0, 1);
+        assert(!v_big[0]->step_fail.empty());
+    }
+    reg_ling_exl3i(42, true, true);
+}
+
 }  /* namespace */
 
 int main() {
@@ -2411,6 +2836,7 @@ int main() {
     test_control_vector();
     test_prefetch_beside();
     test_draft_coupling();
+    test_m5_hardening_and_ling32();
     assert(radtest::failures().load() == 0);
     printf("bailing_exl3_test: all checks passed\n");
     return 0;

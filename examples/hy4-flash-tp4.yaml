@@ -1,6 +1,12 @@
 # Tencent Hy4-flash EXL3-V3 on 4x RDNA 4 (32 GiB VRAM each, 100% VRAM) with stock Radiance v2.4.1.
 # Run with:
-#   RADIANCE_HY4_ENGRAM_EPS=f32 RADIANCE_HOME=/path/to/radiance_home radiance --config examples/hy4-flash-tp4.yaml
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/hy4-flash-tp4.yaml
+#
+# Notes on stock Radiance v2.4.1:
+#   - `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` (1.19e-7) in `hyv4flash`, so no env override is needed.
+#   - See `examples/hy4-flash-tp2.yaml` and `examples/README.md` for details on `mm-max-patches: 0`
+#     (disables vision until upstream Hy4 vision processor lands) and `override-chat-template`
+#     (use `/path/to/hy4-chat-template.jinja` if launching outside the repo or unpacked tarball root).
 
 server:
   host: 127.0.0.1
@@ -26,4 +32,5 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     mm-max-patches: 0
+    # Use /path/to/hy4-chat-template.jinja if launching outside the repo or unpacked tarball root.
     override-chat-template: examples/hy4-chat-template.jinja

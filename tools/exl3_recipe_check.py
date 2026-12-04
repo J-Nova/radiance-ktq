@@ -5,9 +5,11 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports all four layouts:
+Supports all five layouts:
 - qwen35 (Ornith / Qwen3.5): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*).
+- gemma4 (Gemma 4 26B-A4B / 31B / 12B / E4B / E2B): model.language_model.layers.<L>.*
+  (experts.<E>.* without .mlp., layer_scalar, router.*), model.vision_tower.*, and draft.*.
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
   model.layers.<n_layers>.* MTP weights, model.visual.*, and linear_proj.*.
 - nemotronh (Nemotron-H / Bolt 74B-A9B): language_model.backbone.layers.<L>.mixer.*
@@ -93,9 +95,29 @@ EXL3_STEMS_RICURSIVE = {
     "ffn_down":    ["mlp.down_proj"],
 }
 
+EXL3_STEMS_GEMMA4 = {
+    "attn_q":      ["self_attn.q_proj"],
+    "attn_k":      ["self_attn.k_proj"],
+    "attn_v":      ["self_attn.v_proj"],
+    "attn_o":      ["self_attn.o_proj"],
+    "attn_out":    ["self_attn.o_proj"],
+    "attn_output": ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_gate":    ["mlp.gate_proj"],
+    "ffn_up":      ["mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
+    "ple_gate":    ["per_layer_input_gate"],
+    "ple_proj":    ["per_layer_projection"],
+}
+
 EXL3_EXPERTS = {
     "ffn_gate_up_exps": ["mlp.experts.*.gate_proj", "mlp.experts.*.up_proj"],
     "ffn_down_exps":    ["mlp.experts.*.down_proj"],
+}
+
+EXL3_EXPERTS_GEMMA4 = {
+    "ffn_gate_up_exps": ["experts.*.gate_proj", "experts.*.up_proj"],
+    "ffn_down_exps":    ["experts.*.down_proj"],
 }
 
 EXL3_EXPERTS_NEMOTRONH = {
@@ -186,6 +208,75 @@ CKPT_MAP_RICURSIVE = {
     "attn_q_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.q_norm.weight"],
     "attn_k_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.k_norm.weight"],
     "attn_valres_lambda":        [RICURSIVE_PRE + ".*.self_attn.value_res_lambda"],
+}
+
+CKPT_MAP_GEMMA4 = {
+    "token_embd.weight":      ["model.language_model.embed_tokens.weight"],
+    "output.weight":          ["lm_head.weight", "model.language_model.embed_tokens.weight"],
+    "output_norm.weight":     ["model.language_model.norm.weight"],
+    "ple_token_embd.weight":  ["model.language_model.embed_tokens_per_layer.weight"],
+    "ple_proj_norm.weight":   ["model.language_model.per_layer_projection_norm.weight"],
+    "ple_model_proj.weight":  ["model.language_model.per_layer_model_projection.weight"],
+    "attn_norm.weight":       [PRE + ".*.input_layernorm.weight"],
+    "attn_q_norm.weight":     [PRE + ".*.self_attn.q_norm.weight"],
+    "attn_k_norm.weight":     [PRE + ".*.self_attn.k_norm.weight"],
+    "attn_post_norm.weight":  [PRE + ".*.post_attention_layernorm.weight"],
+    "ffn_norm.weight":        [PRE + ".*.pre_feedforward_layernorm.weight"],
+    "ffn_post_norm.weight":   [PRE + ".*.post_feedforward_layernorm.weight"],
+    "ffn_norm_exps.weight":   [PRE + ".*.pre_feedforward_layernorm_2.weight"],
+    "ffn_post_norm1.weight":  [PRE + ".*.post_feedforward_layernorm_1.weight"],
+    "ffn_post_norm2.weight":  [PRE + ".*.post_feedforward_layernorm_2.weight"],
+    "ffn_gate_inp.scale":     [PRE + ".*.router.scale"],
+    "ffn_gate_inp.weight":    [PRE + ".*.router.proj.weight"],
+    "ffn_exp_scale":          [PRE + ".*.router.per_expert_scale"],
+    "layer_scalar":           [PRE + ".*.layer_scalar"],
+    "ple_gate.weight":        [PRE + ".*.per_layer_input_gate.weight"],
+    "ple_proj.weight":        [PRE + ".*.per_layer_projection.weight"],
+    "ple_post_norm.weight":   [PRE + ".*.post_per_layer_input_norm.weight"],
+}
+
+CKPT_MAP_G4_VIS = {
+    "v.patch.weight": ["model.vision_tower.patch_embedder.input_proj.weight"],
+    "v.pos_x.weight": ["model.vision_tower.patch_embedder.position_embedding_table"],
+    "v.pos_y.weight": ["model.vision_tower.patch_embedder.position_embedding_table"],
+    "v.embed.weight": ["model.embed_vision.embedding_projection.weight"],
+    "v.std_bias":     ["model.vision_tower.std_bias"],
+    "v.std_scale":    ["model.vision_tower.std_scale"],
+}
+
+_G4_VIS_PRE = "model.vision_tower.encoder.layers.*."
+CKPT_MAP_G4_VIS_BLK = {
+    "in_norm":   [_G4_VIS_PRE + "input_layernorm.weight"],
+    "qkv":       [_G4_VIS_PRE + "self_attn.q_proj.linear.weight",
+                  _G4_VIS_PRE + "self_attn.k_proj.linear.weight",
+                  _G4_VIS_PRE + "self_attn.v_proj.linear.weight"],
+    "q_norm":    [_G4_VIS_PRE + "self_attn.q_norm.weight"],
+    "k_norm":    [_G4_VIS_PRE + "self_attn.k_norm.weight"],
+    "o":         [_G4_VIS_PRE + "self_attn.o_proj.linear.weight"],
+    "post_attn": [_G4_VIS_PRE + "post_attention_layernorm.weight"],
+    "pre_ff":    [_G4_VIS_PRE + "pre_feedforward_layernorm.weight"],
+    "gate_up":   [_G4_VIS_PRE + "mlp.gate_proj.linear.weight",
+                  _G4_VIS_PRE + "mlp.up_proj.linear.weight"],
+    "down":      [_G4_VIS_PRE + "mlp.down_proj.linear.weight"],
+    "post_ff":   [_G4_VIS_PRE + "post_feedforward_layernorm.weight"],
+    "clip0.lo":  [_G4_VIS_PRE + "self_attn.q_proj.input_min"],
+    "clip0.hi":  [_G4_VIS_PRE + "self_attn.q_proj.input_max"],
+    "clip1.lo":  [_G4_VIS_PRE + "self_attn.q_proj.output_min"],
+    "clip1.hi":  [_G4_VIS_PRE + "self_attn.q_proj.output_max"],
+    "clip2.lo":  [_G4_VIS_PRE + "self_attn.k_proj.output_min"],
+    "clip2.hi":  [_G4_VIS_PRE + "self_attn.k_proj.output_max"],
+    "clip3.lo":  [_G4_VIS_PRE + "self_attn.o_proj.input_min"],
+    "clip3.hi":  [_G4_VIS_PRE + "self_attn.o_proj.input_max"],
+    "clip4.lo":  [_G4_VIS_PRE + "self_attn.o_proj.output_min"],
+    "clip4.hi":  [_G4_VIS_PRE + "self_attn.o_proj.output_max"],
+    "clip5.lo":  [_G4_VIS_PRE + "mlp.gate_proj.input_min"],
+    "clip5.hi":  [_G4_VIS_PRE + "mlp.gate_proj.input_max"],
+    "clip6.lo":  [_G4_VIS_PRE + "mlp.gate_proj.output_min"],
+    "clip6.hi":  [_G4_VIS_PRE + "mlp.gate_proj.output_max"],
+    "clip7.lo":  [_G4_VIS_PRE + "mlp.down_proj.input_min"],
+    "clip7.hi":  [_G4_VIS_PRE + "mlp.down_proj.input_max"],
+    "clip8.lo":  [_G4_VIS_PRE + "mlp.down_proj.output_min"],
+    "clip8.hi":  [_G4_VIS_PRE + "mlp.down_proj.output_max"],
 }
 
 CKPT_MAP_MTP = {
@@ -346,13 +437,32 @@ ROLES = (".trellis", ".suh", ".svh")
 
 def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
-    if arch in ("ling", "qwen35", "nemotronh", "ricursive"):
+    if arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4"):
         layout = arch
     else:
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
+        has_gemma4 = (
+            any(
+                n.startswith(("model.vision_tower.", "model.embed_vision.", "model.vision_embedder."))
+                or "embed_tokens_per_layer" in n
+                or "per_layer_model_projection" in n
+                for n in all_names
+            )
+            or any(
+                n.startswith(PRE + ".")
+                and (
+                    n.endswith(".layer_scalar")
+                    or ".pre_feedforward_layernorm" in n
+                    or ".post_feedforward_layernorm" in n
+                    or ".router." in n
+                    or (".experts." in n and ".mlp.experts." not in n)
+                )
+                for n in all_names
+            )
+        )
         has_model_layers = any(n.startswith(RICURSIVE_PRE + ".") for n in all_names)
         has_ricursive_marker = (
             any(".self_attn." in n for n in all_names)
@@ -362,6 +472,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_gemma4:
+            layout = "gemma4"
         elif has_lm_layers:
             layout = "qwen35"
         elif has_model_layers and has_ricursive_marker and not has_ling_attn:
@@ -450,10 +562,18 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
     def roles(base):
         return [base + r for r in ROLES]
 
-    experts_map = EXL3_EXPERTS_NEMOTRONH if layout == "nemotronh" else EXL3_EXPERTS
+    if layout == "nemotronh":
+        experts_map = EXL3_EXPERTS_NEMOTRONH
+    elif layout == "gemma4":
+        experts_map = EXL3_EXPERTS_GEMMA4
+    else:
+        experts_map = EXL3_EXPERTS
     if layout == "nemotronh":
         pres = NH_PRES
         stems = EXL3_STEMS_NEMOTRONH
+    elif layout == "gemma4":
+        pres = (PRE,)
+        stems = EXL3_STEMS_GEMMA4
     elif layout == "ricursive":
         pres = (RICURSIVE_PRE,)
         stems = EXL3_STEMS_RICURSIVE
@@ -482,6 +602,8 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         return roles("mtp.fc")
     if pattern == "mtp.eh_proj.weight" and layout == "ling":
         return roles("%s.%d.eh_proj" % (LING_PRE, mtp_layer)) if mtp_layer is not None else []
+    if pattern == "ple_token_embd.weight" and layout == "gemma4":
+        return roles("model.language_model.embed_tokens_per_layer")
     if pattern == "token_embd.weight":
         if layout == "nemotronh":
             return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
@@ -505,11 +627,26 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
     if layout == "nemotronh" and pattern in ("dflash.draft_head.weight", "dflash.rerank_head.weight"):
         return ["language_model.lm_head.weight", "lm_head.weight"]
+    if layout == "gemma4" and pattern in ("dflash.draft_head.weight", "dflash.rerank_head.weight"):
+        return ["lm_head.weight", "model.language_model.embed_tokens.weight"]
     if pattern in CKPT_MAP_DFLASH:
         return list(CKPT_MAP_DFLASH[pattern])
     m = re.fullmatch(r"dflash\.blk\.\*\.([a-z_0-9.]+)", pattern)
     if m and m.group(1) in CKPT_MAP_DFLASH_BLK:
         return list(CKPT_MAP_DFLASH_BLK[m.group(1)])
+
+    if layout == "gemma4":
+        if pattern in CKPT_MAP_G4_VIS:
+            return list(CKPT_MAP_G4_VIS[pattern])
+        m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_G4_VIS_BLK:
+            return list(CKPT_MAP_G4_VIS_BLK[m.group(1)])
+        if pattern in CKPT_MAP_GEMMA4:
+            return list(CKPT_MAP_GEMMA4[pattern])
+        m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_GEMMA4:
+            return list(CKPT_MAP_GEMMA4[m.group(1)])
+        sys.exit("the pattern %r is not one the Gemma 4 mapping knows (rtn / cast read the checkpoint)" % pattern)
 
     if layout == "nemotronh":
         if pattern in CKPT_MAP_RADIO:
@@ -592,7 +729,7 @@ def parse_args(argv):
             i += 1
         elif arg == "--arch":
             if i + 1 >= len(argv):
-                sys.exit("--arch needs auto, qwen35, ling, nemotronh, or ricursive")
+                sys.exit("--arch needs auto, qwen35, ling, nemotronh, ricursive, or gemma4")
             arch = argv[i + 1]
             i += 2
         elif arg.startswith("--arch="):
@@ -600,18 +737,18 @@ def parse_args(argv):
             i += 1
         elif arg in ("-h", "--help"):
             sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                     "[--arch auto|qwen35|ling|nemotronh|ricursive] "
+                     "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4] "
                      "<level directory> <checkpoint directory>")
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
             pos.append(arg)
             i += 1
-    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive"):
-        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, or ricursive)" % arch)
+    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4"):
+        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, ricursive, or gemma4)" % arch)
     if len(pos) != 2:
         sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                 "[--arch auto|qwen35|ling|nemotronh|ricursive] "
+                 "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4] "
                  "<level directory> <checkpoint directory>")
     return recipe, arch, pos[0], pos[1]
 

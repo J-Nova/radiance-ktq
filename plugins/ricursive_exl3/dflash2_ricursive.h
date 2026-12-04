@@ -1,114 +1,20 @@
-/* rad_block_dflash2.h -- the DFlash2 block-diffusion drafter, bf16.
+/* dflash2_ricursive.h -- DFlash2 block-diffusion drafter for ricursive_exl3 (bf16/fp8/mxfp4).
  *
- * A small transformer that proposes a whole block of tokens in one forward pass. Compared with
- * the MTP head (rad_block_mtp_q.h):
+ * A 5-layer transformer (4 sliding + 1 full NoPE) that proposes a block of tokens in one forward
+ * pass:
  *
- *     MTP        depth d costs d chained forwards; round i+1 embeds round i's token.
- *     DFlash2    depth d costs one forward over d+1 positions: the anchor token plus d mask
- *                tokens are denoised together.
- *
- * So depth is nearly free here, and there is no `draft_pass`. Published acceptance is 4.10-5.46
- * versus MTP's 3.74-5.02 at 7 drafts.
- *
- * Since positions are proposed together, position l+1 does not know what position l chose. The
- * candidate selector (`dflash_select`) restores that dependence: each position keeps the draft
- * head's top K, a low-rank bilinear form scores edges between consecutive positions, and a greedy
- * walk picks one path.
- *
- * ============================== THE TWO PASSES ==============================
- *
- * Context pass, one row per committed token. The drafter does not run its layers over the
- * context; it turns the target's hidden states at five intermediate layers into its own K and V:
- *
- *     c  = fc(concat of the trunk's residual stream at layers 5, 19, 33, 47, 61)   [n_taps*n_embd]
- *     c  = hidden_norm(c)
- *     for each draft layer:  k|v = kv_proj(c);  k = k_norm(k) then rope;  kv_store(k, v)
- *
- * The taps and the `dflash_src` buffer they land in are the trunk's (qwen35_fp8.cpp).
- *
- * Query pass, one row per draft position, `block` = 1 + n_spec rows per sequence:
- *
- *     x = embed(anchor, mask, mask, ...)
- *     for each layer:
- *         h  = attn_norm(x);   coef = attn_conv_proj(h)
- *         h  = dflash_conv(h, coef[0:taps*NG], attn_conv_base[0])          <- prepare
- *         h  = o_proj(attention(q_proj(h), kv_proj(h)))                    <- non-causal, windowed
- *         h  = dflash_conv(h, coef[taps*NG:], attn_conv_base[1]);  x += h  <- finish
- *         h  = ffn_norm(x);    coef = ffn_conv_proj(h)
- *         h  = dflash_conv(h, coef[0:taps*NG], ffn_conv_base[0])
- *         h  = down(silu_mul(gate_up(h)))
- *         h  = dflash_conv(h, coef[taps*NG:], ffn_conv_base[1]);   x += h
- *     x = norm(x)
- *
- * then, over the mask rows of each block (offsets 1..block-1; the anchor at offset 0 is already
- * chosen and only conditions the rest), each predicting the token at its own position:
- *
- *     cand, unary = top_k(draft_head(x))          the candidates and their logits
- *     hp          = hidden_projection(x)          the selector's query, rank 256
- *     tokens      = dflash_select(cand, unary, hp, anchor, predecessor, successor)
- *
- * ============================== LILICORR ==============================
- *
- * Config::lili is NVIDIA's LiLiCorr backbone (Nemotron-3.5-Bolt's drafter): the same layers with a
- * learned sink logit a query head in the attention (attn_paged_sink, `attention_sink_bias`), and no
- * selector or draft head here. The query pass ends with the gather into `sel_h`; the plugin then
- * runs rad_block_lilicorr.h's correlator over those rows, which reads the target's own head.
- *
- * ============================== WHAT IS SHARED WITH THE TARGET ==============================
- *
- * The embedding table and lm_head. The checkpoint (81 tensors) ships neither, and
- * `mask_token_id` is an ordinary id in the target's vocabulary (248070 here), so there is no
- * separate mask embedding. A table embed_lookup cannot read (qwen35_exl3's exl3i trellis) is
- * gathered by the plugin's own op (op_embed_ext), the rows the target's own embedding gives.
- *
- * The head reads the 2-bit copy of the lm_head, as the MTP head does (rad_block_mtp_q.h,
- * op_dlogits): the target verifies every draft with its own head, so a coarser draft costs only
- * acceptance, never an emitted token. Candidates are rescored against the target's head when it
- * is fp8 or int8 (op_drerank), or by a plugin's own op over a head logit_rerank cannot read
- * (op_rr_ext), so coarseness affects only which candidates are proposed. Where the target's head
- * is already narrow (Inkling 2's int8 head) the block reads that head itself (w_thead) and keeps
- * no copy.
- *
- * ============================== PLAIN NORMS ==============================
- *
- * The norms use `w`, not the trunk's `1 + w`: vLLM uses plain RMSNorm here, and the gains are all
- * positive and centred near one (hidden_norm 0.11..1.24, input_layernorm 0.05..1.70, k_norm
- * 0.32..2.53, final norm 2.45..5.25). So this geometry's `wadd` and `wadd_qk` are zero.
- *
- * ============================== SHARDING ==============================
- *
- * q/kv and gate_up shard by row, o and down by column with an all-reduce: ten collectives per
- * draft pass, each 5120 * block * 2 bytes (80 KiB at block 8), below the lossy wire's floor.
- * Fewer KV heads than ranks are replicated (drafter_geom's `kv_repl_ok`): each rank reads its
- * head's k/v rows at `kv_off` and keeps that head in its cache.
- *
- * fc              [n_embd, n_taps*n_embd], 262 MiB in fp8 at Qwen3.8's width, read whole by the
- *                   context pass every step. Split by rows over the ranks and all-gathered, and
- *                   kept bit for bit. Each rank hands over an equal share of c's columns
- *                   (n_embd / world) and computes the fewest whole 128-row scale blocks that cover
- *                   it (the 31B at tp 4: 1344 columns a rank inside 11 blocks, 1408 rows, against
- *                   42 blocks whole), a row span of the one stored weight
- *                   (DenseQ::declare_slice), so no reconvert. The GEMM takes its K split from
- *                   the whole width (OPS.md's `split_n`), so each output is summed as the unsplit
- *                   fc sums it, and the all-gather reads each rank's window out of its wider rows
- *                   (an input pitch) and writes c whole. A GEMM cannot write a column slice (the
- *                   narrow fp8 kernel's store is tight), which is why the windows are the
- *                   gather's to cut. One rank, or an fc off block fp8, keeps it whole.
- *
- * Replicated:
- *
- *   conv weights    projection and base kernel, 26 MiB a layer. The convolution spans the whole
- *                   replicated hidden row, so every rank needs every coefficient.
- *   codebooks       [n_vocab, 256], 127 MiB each, gathered by global token id. Only 128 rows are
- *                   read per pass; the cost is residency.
- *
- * Cost: the context pass is the expensive half (`fc` plus five KV projections read 3.4 GB over a
- * 2048-token prefill chunk). The attention window is 2048 tokens, so context rows further back
- * are never read and the scheduler need not compute them.
+ *   Context pass: fc over tapped trunk layers -> hidden_norm -> per-layer K/V projections,
+ *                 per-head K norm, NeoX RoPE (sliding layers only), and kv_store into split
+ *                 sliding/full KV groups.
+ *   Query pass:   embed(anchor, mask, ...) -> 5 layers of (attn_norm, conv_proj, dflash_conv,
+ *                 attention, dflash_conv, ffn_norm, conv_proj, dflash_conv, mlp, dflash_conv) ->
+ *                 final norm -> draft_head -> top_k + optional rerank -> dflash_select (+ optional
+ *                 dflash_couple_propose).
  */
 #ifndef RICURSIVE_EXL3_DFLASH2_RICURSIVE_H
 #define RICURSIVE_EXL3_DFLASH2_RICURSIVE_H
 
+#include <algorithm>
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 #include <rad_spechub.h>   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
@@ -133,7 +39,7 @@ struct Dflash2Ricursive {
     struct Config {
         int64_t n_taps   = 0;     /* how many trunk layers `fc` concatenates */
         int64_t block    = 0;     /* query rows a sequence: the anchor plus n_spec mask tokens */
-        int64_t taps     = 2;     /* the convolution's */
+        int64_t taps     = 4;     /* the convolution's */
         int64_t group    = 16;
         int64_t sel_rank = 256;   /* the codebooks' width */
         int64_t sel_topk = 16;    /* candidates kept per position */
@@ -191,9 +97,6 @@ struct Dflash2Ricursive {
         bool    act_i8    = false;
         int64_t act_g8    = RAD_SCALE_GROUP;
         bool    fc_mapped = false;
-        /* LiLiCorr's backbone (the LILICORR section above): sinks, and the head left to the
-         * plugin. sel_rank and sel_topk are then unused. */
-        int     lili = 0;
         int64_t steps() const { return block - 1; }
         int64_t nodes() const { return tree && tree_nodes > 0 ? tree_nodes : steps(); }
         int64_t ng(int64_t n_embd) const { return group ? n_embd / group : 0; }
@@ -314,9 +217,6 @@ struct Dflash2Ricursive {
     rad_op op_cfc = 0, op_cnorm = 0, op_crope = 0, op_cstore = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
-    /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
-     * with n_head 0 and v_norm 0), issued in place of those three where it resolves. */
-    rad_op op_cqkr[MAX_LAYERS] = {};
 
     /* Activation quantisers, one per activation that feeds a linear. Weightless, so one declaration
      * serves every layer; ops with weights are per layer because a weight's prefetch interval
@@ -332,9 +232,6 @@ struct Dflash2Ricursive {
     rad_op op_qp[MAX_LAYERS] = {}, op_kp[MAX_LAYERS] = {}, op_vp[MAX_LAYERS] = {};
     rad_op op_op[MAX_LAYERS] = {};
     rad_op op_qn[MAX_LAYERS] = {}, op_kn[MAX_LAYERS] = {};
-    /* The q and k norms, both rotaries and the cache store as one launch a layer
-     * (qkv_norm_rope_kv_store with v_norm 0), issued in place of those five where it resolves. */
-    rad_op op_qkr[MAX_LAYERS] = {};
     rad_op op_gu[MAX_LAYERS] = {}, op_dn[MAX_LAYERS] = {};
     rad_op op_gug[MAX_LAYERS] = {};   /* the gate_up|silu|quant fold; 0 when nothing serves it */
     rad_op op_aconv[MAX_LAYERS] = {}, op_fconv[MAX_LAYERS] = {};
@@ -344,9 +241,6 @@ struct Dflash2Ricursive {
     int64_t block_lo = 0;
     int64_t sel_lo_nodes = 0;   /* a tree's nodes at the short block (op_sel_lo) */
     rad_op op_qrope = 0, op_krope = 0, op_store = 0, op_attn_swa = 0, op_attn_full = 0;
-    /* LiLiCorr: the attention with each layer's sinks, a weight, so one op a layer. */
-    rad_weight w_sink[MAX_LAYERS] = {};
-    rad_op     op_attn_sink[MAX_LAYERS] = {};
     rad_op op_act = 0, op_ar = 0, op_add = 0, op_final = 0;
     /* The residual add folded into the norm after it (add_rmsnorm), issued in place of op_add and
      * that norm where it resolves: op_afn[i] after layer i's attention (its feed-forward norm),
@@ -362,7 +256,7 @@ struct Dflash2Ricursive {
     rad_weight pfa_w[MAX_LAYERS][2] = {}, pff_w[MAX_LAYERS][2] = {}, pfo_w[MAX_LAYERS] = {};
 
     /* head and selector */
-    rad_op op_gather = 0, op_dquant = 0, op_dlogits = 0, op_dcap = 0, op_dtopk = 0;
+    rad_op op_gather = 0, op_dquant = 0, op_dlogits = 0, op_dtopk = 0;
     rad_op op_dgather = 0, op_dmerge = 0;   /* the vocab-parallel pair; 0 when the head is whole */
     rad_op op_drerank = 0;                  /* the candidates rescored against the target's head */
     /* The target's lm_head, set by the plugin before declare when logit_rerank can read it (fp8 or
@@ -389,12 +283,6 @@ struct Dflash2Ricursive {
      * 0: none. */
     rad_op     op_post_embed = 0;
     rad_weight post_embed_w = 0;
-    /* The target's own head, set by the plugin before declare: logits_gemm reads it over `sel_h`
-     * into an f32 `dlog` (the plugin declares it so), in place of a draft-head copy, so there is
-     * no `dflash.draft_head` tensor and no rerank (the scores are already the target head's). Its
-     * rows are this rank's vocabulary slice, so above one rank the head must be vocab-sharded
-     * (head_sharded). 0: the copy. */
-    rad_weight w_thead = 0;
     /* Config::vocab_real's fill over this rank's padded columns of `dlog`, [pad_lo, pad_lo +
      * pad_n); 0 when this rank holds none. */
     rad_op     op_dpad = 0;
@@ -444,24 +332,20 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                             int base_layer, rad_kvgroup group, rad_weight tok_embd,
                             const char* ck, const char* ck_lm, const Wire& wire) {
     g = geom; cfg = c; w = wire; first_layer = base_layer; kv = group; w_tok = tok_embd;
-    if (!ck || (!ck_lm && !w_thead) || !w_tok) return RAD_E_INVAL;
+    if (!ck || !ck_lm || !w_tok) return RAD_E_INVAL;
     if (g.n_layer <= 0 || g.n_layer > MAX_LAYERS) {
         fprintf(stderr, "radiance: dflash2 has %lld layers; this block carries at most %d\n",
                 (long long)g.n_layer, MAX_LAYERS);
         return RAD_E_UNSUPPORTED;
     }
-    if (cfg.block < 2 || cfg.n_taps <= 0 || (!cfg.lili && (cfg.sel_rank <= 0 || cfg.sel_topk <= 0)))
+    if (cfg.block < 2 || cfg.n_taps <= 0 || cfg.sel_rank <= 0 || cfg.sel_topk <= 0)
         return RAD_E_INVAL;
+    if (cfg.sel_topk > kRerankR || cfg.sel_rank > RAD_DFLASH_COUPLE_MAX_R)
+        return RAD_E_UNSUPPORTED;
     if (cfg.cap_after && (cfg.tree || wire.couple_draws || wire.couple_state)) {
         fprintf(stderr, "radiance: dflash2: this drafter's softcap is taken after the selector's "
                         "edge score, which only the greedy walk serves (no draft tree, no "
                         "--draft-coupling)\n");
-        return RAD_E_UNSUPPORTED;
-    }
-    if (w_thead && g.world > 1 && !head_sharded(g)) {
-        fprintf(stderr, "radiance: dflash2: the target's head is read in place of a draft-head "
-                        "copy, and at %d ranks its %lld rows do not shard evenly by vocabulary\n",
-                g.world, (long long)g.n_vocab_all);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -469,13 +353,18 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     const int64_t CD   = cfg.coef_dim(g.n_embd);
     const int64_t qd   = q_dim(), kvd = kv_dim();
 
+    if (g.max_tok < cfg.block) return RAD_E_INVAL;
+    const int64_t pre_lo_rows = cfg.short_rows > 0 ? cfg.short_rows : kShortBlock;
+    const int64_t pre_block_lo = cfg.short_block && pre_lo_rows >= 2 && cfg.block > pre_lo_rows
+        ? pre_lo_rows : 0;
     crows = g.max_tok;
-    qrows = g.max_seqs * cfg.block;
-    if (qrows > g.max_tok) qrows = g.max_tok;
-    srows = g.max_seqs * cfg.steps();
+    qrows = std::min<int64_t>(g.max_seqs * cfg.block, g.max_tok);
     {
-        const int64_t srows_cap = (qrows / cfg.block) * cfg.steps();
-        if (srows_cap > 0 && srows > srows_cap) srows = srows_cap;
+        const int64_t srows_full = std::min<int64_t>(g.max_seqs, qrows / cfg.block) * cfg.steps();
+        const int64_t srows_lo = pre_block_lo > 0
+            ? std::min<int64_t>(g.max_seqs, qrows / pre_block_lo) * (pre_block_lo - 1)
+            : 0;
+        srows = std::max(srows_full, srows_lo);
     }
     if (qrows <= 0 || srows <= 0) return RAD_E_INVAL;
 
@@ -540,22 +429,19 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     enum { DF_W2_GROUP = 128 };
     const bool dh_shard = head_sharded(g);
     const int  dh_split = dh_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE;
-    if (!cfg.lili) {
-        RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_proj.weight"),
-                              nm.ckpt("%s.candidate_selector.hidden_projection.weight", ck)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_pred"),
-                              nm.ckpt("%s.candidate_selector.predecessor_codebook", ck)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_succ"),
-                              nm.ckpt("%s.candidate_selector.successor_codebook", ck)));
-        w_selp  = decl_w(b, nm.f("dflash.sel_proj.weight"), RAD_BF16, {cfg.sel_rank, g.n_embd},
-                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-        w_pred  = decl_w(b, nm.f("dflash.sel_pred"), RAD_BF16, {g.n_vocab_all, cfg.sel_rank},
-                         RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        w_succ  = decl_w(b, nm.f("dflash.sel_succ"), RAD_BF16, {g.n_vocab_all, cfg.sel_rank},
-                         RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-    }
-    /* The target's own head (w_thead) is declared by the plugin; the copy is this block's. */
-    if (!cfg.lili && !w_thead) {
+    RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_proj.weight"),
+                          nm.ckpt("%s.candidate_selector.hidden_projection.weight", ck)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_pred"),
+                          nm.ckpt("%s.candidate_selector.predecessor_codebook", ck)));
+    RAD_ARCH_TRY(map_copy(b, nm.f("dflash.sel_succ"),
+                          nm.ckpt("%s.candidate_selector.successor_codebook", ck)));
+    w_selp  = decl_w(b, nm.f("dflash.sel_proj.weight"), RAD_BF16, {cfg.sel_rank, g.n_embd},
+                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    w_pred  = decl_w(b, nm.f("dflash.sel_pred"), RAD_BF16, {g.n_vocab_all, cfg.sel_rank},
+                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+    w_succ  = decl_w(b, nm.f("dflash.sel_succ"), RAD_BF16, {g.n_vocab_all, cfg.sel_rank},
+                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+    {
         const char* dhn = nm.f("dflash.draft_head.weight");
         RAD_ARCH_TRY(map_copy(b, dhn, ck_lm));
         /* The 8-bit form: int8 codes, one f16 scale per (row, 128 of K), symmetric, which
@@ -660,21 +546,13 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
         w_fcb[i]   = decl_w(b, nm.f("dflash.blk.%d.ffn_conv_base", i), RAD_BF16,
                             {2, cfg.taps, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(first_layer + i));
-        /* LiLiCorr's sink logit a query head, split with the heads. */
-        if (cfg.lili) {
-            RAD_ARCH_TRY(map_copy(b, nm.f("dflash.blk.%d.attn_sinks", i),
-                                  nm.ckpt("%s.layers.%d.self_attn.attention_sink_bias", ck, i)));
-            w_sink[i] = decl_w(b, nm.f("dflash.blk.%d.attn_sinks", i), RAD_F32, {g.n_head},
-                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(first_layer + i));
-            if (!w_sink[i]) return RAD_E_INVAL;
-        }
 
     }
 
     /* Hybrid sliding/full attention: declare op_attn_swa (sliding layers) and op_attn_full
      * (full_layer layers at cfg.full_window) before both kv_stores, which read the resolved
      * block_size back with rad_kv_block_size(). */
-    if (!cfg.lili) {
+    {
         bool has_swa = false, has_full = false;
         int64_t swa_win = 0;
         for (int64_t l = 0; l < g.n_layer; ++l) {
@@ -709,25 +587,6 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
         if (has_full) {
             op_attn_full = make_attn(cfg.full_window);
             if (!op_attn_full) return RAD_E_INVAL;
-        }
-    } else {
-        for (int64_t l = 0; l < g.n_layer; ++l) {
-            const int i = (int)l;
-            const int64_t win = cfg.layer_window[l] > 0 ? cfg.layer_window[l] : cfg.window;
-            op_attn_sink[i] = rw(b, RAD_OP(b, "attn_paged_sink",
-                                    RAD_PARAMS(RAD_RANGE("q_len", 1, cfg.block),
-                                               RAD_INT("head_dim", g.head_dim),
-                                               RAD_INT("gqa", g.gqa()), RAD_INT("causal", cfg.causal),
-                                               RAD_INT("window", win),
-                                               RAD_INT("n_head", g.n_head),
-                                               RAD_INT("block_size", RAD_KV_BLOCK),
-                                               RAD_INT("max_seqs", g.max_seqs),
-                                               RAD_INT("max_ctx", g.max_ctx),
-                                               RAD_STR("q_dtype", g.dtype),
-                                               RAD_STR("kv_dtype", g.kv_dtype)),
-                                    RAD_WEIGHTS(w_sink[i])),
-                                {w.q}, {w.attn});
-            if (!op_attn_sink[i]) return RAD_E_INVAL;
         }
     }
 
@@ -822,11 +681,18 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                          RAD_NOWEIGHTS),
                   {x}, {x});
     };
+    const int64_t kv_bs = rad_kv_block_size(b, kv);
+    if (kv_full && rad_kv_block_size(b, kv_full) != kv_bs) {
+        fprintf(stderr, "radiance: dflash2: split drafter KV pools disagree on block_size "
+                        "(%lld vs %lld)\n", (long long)kv_bs,
+                (long long)rad_kv_block_size(b, kv_full));
+        return RAD_E_SHAPE;
+    }
     if (any_rope) op_crope = rope(crows, g.n_head_kv, w.ck);
     op_cstore = rw(b, RAD_OP(b, "kv_store",
                       RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
                                  RAD_INT("n_head_kv", g.n_head_kv),
-                                 RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                 RAD_INT("block_size", kv_bs),
                                  RAD_STR("kv_dtype", g.kv_dtype)),
                       RAD_NOWEIGHTS),
                   {w.ck, w.cv}, {});
@@ -983,58 +849,11 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     op_store = rw(b, RAD_OP(b, "kv_store",
                      RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("n_head_kv", g.n_head_kv),
-                                RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                RAD_INT("block_size", kv_bs),
                                 RAD_STR("kv_dtype", g.kv_dtype)),
                      RAD_NOWEIGHTS),
                  {w.k, w.v}, {});
     if (!op_store) return RAD_E_INVAL;
-    {
-        const bool fold_shape = g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0 &&
-                                !std::strcmp(g.dtype, "bf16");
-        if (fold_shape && g.yarn.factor == 0.0f && any_rope &&
-            rad_op_declared(b, "qkv_norm_rope_kv_store")) {
-            const int64_t bsz = rad_kv_block_size(b, kv);
-            bool ok_fold = true;
-            for (int64_t l = 0; l < g.n_layer; ++l) {
-                if (cfg.no_rope[l]) continue;
-                const int i = (int)l;
-                op_qkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
-                               RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
-                                          RAD_INT("n_head", g.n_head),
-                                          RAD_INT("n_head_kv", g.n_head_kv),
-                                          RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                          RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                          RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                          RAD_INT("v_norm", 0), RAD_INT("block_size", bsz),
-                                          RAD_STR("kv_dtype", g.kv_dtype)),
-                               RAD_WEIGHTS(w_qn[i], w_kn[i]));
-                if (!op_qkr[i] || !rad_op_resolved(b, op_qkr[i])) {
-                    for (int j = 0; j < MAX_LAYERS; ++j) op_qkr[j] = 0;
-                    ok_fold = false;
-                    break;
-                }
-                op_qkr[i] = rw(b, op_qkr[i], {w.q, w.k, w.v}, {w.q, w.k, w.v});
-            }
-            for (int64_t l = 0; ok_fold && l < g.n_layer; ++l) {
-                if (cfg.no_rope[l]) continue;
-                const int i = (int)l;
-                op_cqkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
-                                RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
-                                           RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
-                                           RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                           RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
-                                           RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
-                                           RAD_INT("v_norm", 0), RAD_INT("block_size", bsz),
-                                           RAD_STR("kv_dtype", g.kv_dtype)),
-                                RAD_WEIGHTS(w_kn[i], w_kn[i]));
-                if (!op_cqkr[i] || !rad_op_resolved(b, op_cqkr[i])) {
-                    for (int j = 0; j < MAX_LAYERS; ++j) op_cqkr[j] = 0;
-                    break;
-                }
-                op_cqkr[i] = rw(b, op_cqkr[i], {w.ck, w.cv}, {w.ck});
-            }
-        }
-    }
     op_act = rw(b, RAD_OP(b, "silu_mul",
                    RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
                               RAD_STR("dtype", g.dtype)),
@@ -1101,23 +920,14 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                                  RAD_STR("dtype", g.dtype)),
                       RAD_NOWEIGHTS),
                   {w.h}, {w.sel_h});
-    /* LiLiCorr's head is the plugin's (rad_block_lilicorr.h), over sel_h. */
-    if (cfg.lili) return RAD_OK;
-    if (!head_bf16 && !w_thead)
+    if (!head_bf16)
         op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
                           RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", g.n_embd),
                                      RAD_INT("group", DF_W2_GROUP), RAD_STR("dtype", g.dtype)),
                           RAD_NOWEIGHTS),
                       {w.sel_h}, {w.dq, w.ds, w.dsum});
-    /* The target's head writes f32 logits (logits_gemm); the copies write the activation dtype. */
-    const char* const dlt = w_thead ? "f32" : g.dtype;
-    op_dlogits = w_thead
-        ? rw(b, RAD_OP(b, "logits_gemm",
-                RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n_vocab", head_rows(g)),
-                           RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                RAD_WEIGHTS(w_thead)),
-             {w.sel_h}, {w.dlog})
-        : head_bf16
+    const char* const dlt = g.dtype;
+    op_dlogits = head_bf16
         ? rw(b, RAD_OP(b, "gemm_nt",
                 RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
                            RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -1128,7 +938,6 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                       { w.dq, w.ds }, w.dlog)
         : decl_gemm_q(b, srows, head_rows(g), g.n_embd, DF_W2_GROUP, "w2a8", w_dh, w_dhs,
                       { w.dq, w.ds, w.dsum }, w.dlog);
-    if (w_thead && !op_dlogits) return RAD_E_INVAL;
     if (cfg.vocab_real > 0) {
         const int64_t off = head_sharded(g) ? g.vocab_off : 0;
         const int64_t lo  = std::max<int64_t>(cfg.vocab_real, off);
@@ -1144,19 +953,12 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
             if (!op_dpad) return RAD_E_INVAL;
         }
     }
-    if (cfg.scap > 0.0 && !cfg.cap_after) {
-        op_dcap = rw(b, RAD_OP(b, "logit_softcap",
-                        RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", head_rows(g)),
-                                   RAD_F64("cap", cfg.scap), RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                    {w.dlog}, {w.dlog});
-        if (!op_dcap) return RAD_E_INVAL;
-    }
     /* Sharded, the top-R runs over this rank's plane, reports global ids and also writes the pair
      * plane the gather moves. Replicated, `vocab_off` is omitted: an optional parameter present
      * with value 0 is a different declaration from an absent one. */
     const bool rerank = (w_lm || op_rr_ext) && (dh_shard || g.world <= 1);   /* see op_drerank below */
     if (!rerank) top_w = cfg.sel_topk;
+    else if (top_w < cfg.sel_topk) return RAD_E_INVAL;
     op_dtopk = dh_shard
         ? rw(b, RAD_OP(b, "row_topk",
                 RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("N", head_rows(g)),
@@ -1196,7 +998,7 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
          * `row_topk_merge` reads them. */
         op_dgather = rw(b, RAD_OP(b, "all_gather",
                            RAD_PARAMS(RAD_INT("world_size", g.world),
-                                      RAD_INT("numel", srows * top_w * 2),
+                                      RAD_RANGE("numel", top_w * 2, srows * top_w * 2),
                                       RAD_STR("dtype", "f32"),
                                       RAD_INT("row", top_w * 2)),
                            RAD_NOWEIGHTS),
@@ -1316,7 +1118,7 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
             const int i = (int)l;
             pfa_w[i][0] = w_fcp[i];
             pfa_w[i][1] = w_gu[i].w;
-            pff_w[i][0] = l + 1 < g.n_layer ? w_acp[i + 1] : w_thead ? w_thead : w_dh;
+            pff_w[i][0] = l + 1 < g.n_layer ? w_acp[i + 1] : w_dh;
             pff_w[i][1] = l + 1 < g.n_layer ? w_q[i + 1].w : 0;
             for (int j = 0; j < 2; ++j) {
                 op_pfa[i][j] = decl_prefetch(b, pfa_w[i][j], cfg.prefetch);
@@ -1358,12 +1160,6 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
         RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
                     RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
-        if (op_cqkr[i]) {
-            RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
-                        praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
-                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
-            continue;
-        }
         RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
                     brows(w.ck, T), RAD_W(w_kn[i]), brows(w.ck, T));
         if (!cfg.no_rope[i] && op_crope)
@@ -1437,38 +1233,23 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
         const int32_t* lslot  = lkvb ? lkvb->slot_mapping : nullptr;
         const int32_t* ltable = lkvb ? lkvb->block_table  : nullptr;
         const int32_t* lused  = lkvb ? lkvb->seqused      : nullptr;
-        if (op_qkr[i]) {
-            RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
-                        praw(batch->positions, RAD_I32, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
-                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
-        } else {
-            RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
-            RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
-                        brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
-            if (!cfg.no_rope[i] && op_qrope && op_krope) {
-                RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
-                RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
-            }
-            RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
-                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
+        RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
+                    brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
+        if (!cfg.no_rope[i] && op_qrope && op_krope) {
+            RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
+            RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
         }
-        if (cfg.lili)
-            RAD_ISSUE_N(c, op_attn_sink[i], batch->max_q_len,
-                        brows(w.q, T), kv_cache(lkv, first_layer + i),
-                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
-                        praw(lused, RAD_I32, batch->n_seq),
-                        RAD_NONE, RAD_NONE,
-                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                        RAD_W(w_sink[i]), brows(w.attn, T));
-        else
-            RAD_ISSUE_N(c, (cfg.full_layer[i] || cfg.layer_window[i] <= 0) ? op_attn_full : op_attn_swa,
-                        batch->max_q_len,
-                        brows(w.q, T), kv_cache(lkv, first_layer + i),
-                        praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
-                        praw(lused, RAD_I32, batch->n_seq),
-                        RAD_NONE, RAD_NONE,
-                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                        brows(w.attn, T));
+        RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
+                    praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        RAD_ISSUE_N(c, (cfg.full_layer[i] || cfg.layer_window[i] <= 0) ? op_attn_full : op_attn_swa,
+                    batch->max_q_len,
+                    brows(w.q, T), kv_cache(lkv, first_layer + i),
+                    praw2(ltable, RAD_I32, batch->n_seq, lkvb ? lkvb->block_table_pitch : 0),
+                    praw(lused, RAD_I32, batch->n_seq),
+                    RAD_NONE, RAD_NONE,
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    brows(w.attn, T));
         RAD_ISSUE_N(c, op_qat, T, brows(w.attn, T), brows(w.atq, T), brows(w.ats, T));
         RAD_ISSUE_N(c, op_op[i], T, brows(w.atq, T), brows(w.ats, T),
                     RAD_W(w_o[i].w), RAD_W(w_o[i].s), brows(w.h, T), RAD_NONE, w_o[i].bref());
@@ -1512,13 +1293,10 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t S = batch->n_out;
     if (S <= 0) return;
     RAD_ISSUE_N(c, op_gather, S, RAD_B(w.h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
-    if (cfg.lili) return;   /* the plugin's correlator takes sel_h from here */
 
     /* `dsum` is group-major, [n_embd/group][ceil(M/16)*16], so it has no row slice; pass it
      * whole. */
-    if (w_thead) {
-        RAD_ISSUE_N(c, op_dlogits, S, brows(w.sel_h, S), RAD_W(w_thead), brows(w.dlog, S));
-    } else if (head_bf16) {
+    if (head_bf16) {
         RAD_ISSUE_N(c, op_dlogits, S, brows(w.sel_h, S), RAD_W(w_dh), brows(w.dlog, S));
     } else {
         RAD_ISSUE_N(c, op_dquant, S, brows(w.sel_h, S), brows(w.dq, S), brows(w.ds, S), RAD_B(w.dsum));
@@ -1529,7 +1307,6 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
                     brows(w.dlog, S), head_i8 ? RAD_NONE : RAD_B(w.dsum), RAD_NONE);
     }
     if (op_dpad) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
-    if (op_dcap) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
     /* RAD_NONE fills the unused `pairs` slot. Sharded, this rank's top-R are only candidates and
      * the merge overwrites `cand`/`unary`. */
     if (op_dmerge) {
@@ -1541,7 +1318,7 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
         else if (op_drerank)
             RAD_ISSUE_N(c, op_drerank, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.cand, S),
                         brows(w.cand, S), brows(w.unary, S), brows(w.dpair, S));
-        RAD_ISSUE(c, op_dgather, brows(w.dpair, S), brows(w.dgath, S));
+        RAD_ISSUE_N(c, op_dgather, S * top_w * 2, brows(w.dpair, S), brows(w.dgath, S));
         RAD_ISSUE_N(c, op_dmerge, S, brows(w.dgath, S), brows(w.cand, S), brows(w.unary, S));
     } else {
         RAD_ISSUE_N(c, op_dtopk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),

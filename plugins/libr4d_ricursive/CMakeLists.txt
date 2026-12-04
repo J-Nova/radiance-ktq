@@ -106,5 +106,22 @@ if(R4D_BUILD_HIP)
     add_test(NAME libr4d_ricursive_claim_test
       COMMAND libr4d_ricursive_claim_test $<TARGET_FILE:libr4d_ricursive>)
     set_tests_properties(libr4d_ricursive_claim_test PROPERTIES LABELS "host;unit;fast")
+
+    add_executable(libr4d_ricursive_gpu_test tests/libr4d_ricursive_gpu_test.hip)
+    set_source_files_properties(tests/libr4d_ricursive_gpu_test.hip PROPERTIES LANGUAGE HIP)
+    target_include_directories(libr4d_ricursive_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(TARGET exl3_test_headers)
+      target_link_libraries(libr4d_ricursive_gpu_test PRIVATE exl3_test_headers ${CMAKE_DL_LIBS})
+    else()
+      target_include_directories(libr4d_ricursive_gpu_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
+      target_link_libraries(libr4d_ricursive_gpu_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+    endif()
+    set_target_properties(libr4d_ricursive_gpu_test PROPERTIES
+      HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON
+      HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
+    add_test(NAME libr4d_ricursive_gpu_test
+      COMMAND libr4d_ricursive_gpu_test $<TARGET_FILE:libr4d_ricursive>)
+    set_tests_properties(libr4d_ricursive_gpu_test PROPERTIES LABELS "gpu" RESOURCE_LOCK card)
   endif()
 endif()

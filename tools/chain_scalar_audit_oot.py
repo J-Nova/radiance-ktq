@@ -31,6 +31,17 @@ def sregs(t):
     return [int(m.group(1))] if m else []
 
 
+def unit_asm_name(path):
+    """Return a unique .s filename prefixed with the plugin directory name."""
+    norm = os.path.normpath(path).replace("\\", "/")
+    m = re.search(r"(?:^|/)plugins/([^/]+)/(.+)$", norm)
+    if m:
+        plugin = m.group(1)
+        rel_part = m.group(2).replace("/", "_")
+        return f"{plugin}_{rel_part}.s"
+    return os.path.basename(norm) + ".s"
+
+
 def compile_unit(entry, out_dir, reuse):
     args = shlex.split(entry["command"])
     cmd = []
@@ -50,7 +61,7 @@ def compile_unit(entry, out_dir, reuse):
             continue
         cmd.append(args[i])
         i += 1
-    out_s = os.path.join(out_dir, os.path.basename(entry["file"]) + ".s")
+    out_s = os.path.join(out_dir, unit_asm_name(entry["file"]))
     cmd += shlex.split(os.environ.get("AUDIT_FLAGS", ""))
     if reuse and os.path.exists(out_s):
         return out_s, True

@@ -73,3 +73,47 @@ Use the plugin or top-level area name:
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.4.1` when changing packaging, Dockerfiles, or schemas.
 5. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
 6. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
+
+## Plugin and Model Maturity Policy
+
+Every plugin and supported model line in `README.md` uses one of three maturity tiers: `Early Preview`, `Beta / WIP`, or `Stable`.
+
+### Early Preview
+
+Entry criteria for a new plugin or experimental model line:
+
+- Builds against unmodified stock Radiance `v2.4.1` (Plugin ABI 46) with zero core patches.
+- Passes `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated per-plugin builds).
+- Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.4.1`.
+- Passes `tools/chain_scalar_audit_oot.py --check` with `0` scalar-load violations and `0` VGPR spills (for HIP kernel plugins).
+- Included in `tools/package_release.sh`, plugin documentation, and `NOTICE`.
+- Synthetic host test weights are acceptable when no public EXL3 checkpoint exists yet.
+
+### Beta / WIP
+
+Promotion criteria from `Early Preview` to `Beta / WIP`:
+
+- Meets all `Early Preview` requirements.
+- Includes a checked-in recipe under `plugins/exl3quant/recipes/` that passes `tools/exl3_recipe_check.py` and `mad` codebook stamp verification (`tools/exl3_level_stamp.py`).
+- Verified with live RDNA 4 GPU runs against the BF16 reference (greedy parity, full-vocab KL divergence, and top-1 agreement) plus `c1` and `c8` speed numbers.
+- Keeps all available multimodal towers in BF16 and keeps the best available speculation, or documents any stock Radiance `CORE` limit explicitly.
+- Includes a verified serving configuration under `examples/`.
+
+### Stable
+
+Promotion criteria from `Beta / WIP` to `Stable`:
+
+- Meets all `Beta / WIP` requirements.
+- Passes the full release gate on unmodified stock `stilldeadcode/radiance`:
+  - Full-vocab KL divergence and top-1 agreement match the published model card.
+  - Near-full-context needle retrieval check passes.
+  - Thinking on and off, tool calls, system role, and media (where supported) work cleanly.
+  - Draft speculation on and off produces consistent answers.
+  - Supported TP1, TP2, and TP4 topologies are verified up to `c=8`.
+  - Zero open P0 or P1 regressions.
+
+### Entry, Promotion, and Demotion
+
+- **Entry:** New plugins enter as `Early Preview` after passing every `Early Preview` check.
+- **Promotion:** A plugin or model moves to `Beta / WIP` or `Stable` only through a dedicated gate PR that records the required measurements and verification outputs.
+- **Demotion:** A plugin or model moves down a tier if an upstream Radiance change, unfixed P0/P1 regression, schema disagreement, chain-audit failure, or broken serving path invalidates its current tier criteria until a fix re-verifies the gate.

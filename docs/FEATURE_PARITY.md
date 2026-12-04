@@ -22,10 +22,10 @@ Legend:
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES |
 | GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | N/A | N/A | N/A | N/A | N/A |
-| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | YES |
+| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | NEXT | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES | YES | YES | YES | YES (DFlash2) |
 | Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
-| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES | N/A | N/A | YES | N/A |
+| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES | N/A | N/A | YES | YES |
 | Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | YES | N/A | N/A | N/A | N/A |
 | EXL3 Rerank at TP2 / TP4 | `exl3i_rerank` (`vocab_off`) | YES | YES | N/A | N/A | N/A | N/A | YES |
 | Disk-Backed N-gram / Engram Tables | `--ngram-placement disk` (`RowScale`) | N/A | N/A | N/A | N/A | N/A | YES | N/A |
@@ -45,7 +45,7 @@ Notes on Section 1:
 | ABI 46 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `exl3i`, `libr4d_hy4flash`, and `libr4d_ricursive` (0 bad) |
 | EXL3 Token Embeddings & Rerank | `embed_exl3i`, `embed_tq`, `exl3i_rerank` | YES | Chained decode/verify forms, `vocab_off` supported for TP2/TP4 |
 | Hy4 Disk-Backed `embed_lookup_q` | `libavx` (scalar scale only) | YES | OOT host row in `libr4d_hy4flash` adds per-row `RowScale` + `O_DIRECT` / `pread` without touching stock core |
-| Minimal Kernel Footprint | `libr4d_ricursive` (6 custom ops) | YES | `libr4d_ricursive` is a strict delta plugin. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
+| Minimal Kernel Footprint | `libr4d_ricursive` (4 ops / 6 kernel rows) | YES | `libr4d_ricursive` is a strict delta plugin. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.4.1`)
 
