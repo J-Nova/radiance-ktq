@@ -115,24 +115,10 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 | Plugin | Role | Models and Status |
 |---|---|---|
-<<<<<<< HEAD
-| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense (**Stable**), MoE (`moe_exl3_gate_up` / `up` / `down`, **WIP**), GPU kernel chaining, AQ v6, rerank, and embeddings | Dense (Stable), MoE (WIP) |
-| `kernels/libr4d_hy4flash.so` | RDNA 4 (`gfx12`) Hy4-flash delta kernel plugin (`29 MB` / `9.16 MiB` gz; MLA sink, sparse QSA/DSA, Engram, iHC, DFly2, host disk-backed `embed_lookup_q` with per-row scales) | Hy4-flash (WIP) |
-| `kernels/libr4d_ricursive.so` | **Experimental / Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`moe_top2_route`, `srelu_mul`, `qkv_qk_norm`, `add_rmsnorm` `eps_out`, `rope_gptj` `f32`) | Ripple 65B Preview (Early Preview / WIP) |
-| `kernels/libr4d_qwen4moe.so` | **Experimental:** minimal RDNA 4 (`gfx12`) Qwen4 delta kernel plugin (`attn_paged` `head_dim 256`, `block_size 4`, `gqa 8` and `gqa 4` across `bf16`/`i8`/`i4r`/`i6r`, plus `qsa_score_bf16_h16`) | Qwen4-35B-A3B, Qwen4 dense (Experimental) |
-| `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
-| `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, and control vectors | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable) |
-| `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 MoE, Ornith 1.5 35B-A3B (WIP) |
-| `architectures/gemma4_exl3.so` | Gemma 4 dense, E2B/E4B (Stable), and 26B-A4B MoE (WIP, width-sharded TP + `SideOps`) EXL3 with control vectors, vision, and audio towers | Gemma 4 dense / E2B / E4B, Bolt E4B (Stable); 26B-A4B MoE (WIP) |
-| `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with fused KDA qkv/f/g, EXL3 shared experts, TP2 fusion, MTP, control vectors, and vision tower | Ling 3.0 Flash Sante (WIP) |
-| `architectures/nemotronh_exl3.so` | Nemotron-H hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) EXL3 with control vectors | Nemotron 3.5 Bolt 74B-A9B (WIP) |
-| `architectures/hyv4flash.so` | Tencent Hy4-flash EXL3-V3 MoE (`shared_side` overlap), sparse MLA, Engram (RAM + disk), Dragonfly-2, control vectors, and vision tower | Hy4-flash (WIP) |
-| `architectures/ricursive_exl3.so` | **Experimental / Early Preview (model in work):** Ricursive Ripple-65B-Preview EXL3-V3 MoE (72-layer hybrid sliding/full attention, top-2 softmax MoE, TP2/TP4 rerank, control vectors) | Ripple 65B Preview (Early Preview / WIP) |
-| `architectures/qwen4moe_exl3.so`, `qwen4exp_exl3.so`, `qwen4_exl3.so` | **Experimental:** Qwen4 MoE (`qwen4_moe`), Qwen4-Exp (`qwen4_exp`), and Qwen4 dense (`qwen4`) EXL3-V3 plugins (hybrid GDN/QSA, HyperConn, PLE n-gram table, MTP draft head, BF16 vision/video tower, control vectors) | Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen4 dense (Experimental) |
-=======
-| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense (**Stable**), MoE (`moe_exl3_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, AQ v6, rerank, and embeddings | Dense (Stable), MoE (Beta / WIP) |
+| `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense (**Stable**, 129-row A8/AQ v7, KS slab, opt-in `EXL3I_INT8_VERIFY`, 0-spill `gemmd` `(6,6)`), MoE (`moe_exl3_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, rerank, and embeddings | Dense (Stable), MoE (Beta / WIP) |
 | `kernels/libr4d_hy4flash.so` | RDNA 4 (`gfx12`) Hy4-flash delta kernel plugin (`29 MB` / `9.16 MiB` gz; MLA sink, sparse QSA/DSA, Engram, iHC, DFly2, host disk-backed `embed_lookup_q` with per-row scales) | Hy4-flash (Beta / WIP) |
 | `kernels/libr4d_ricursive.so` | **Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`attn_paged` / `attn_paged_qrow` `h128_gqa10`, `dflash_conv` `t4_g16_bf16`, `valres_lerp`) | Ripple 65B Preview (Early Preview) |
+| `kernels/libr4d_qwen4moe.so` | **Early Preview:** minimal RDNA 4 (`gfx12`) Qwen4 delta kernel plugin (`21` kernels: `attn_paged` `head_dim 256` `block_size 4` `gqa 8/4` across `bf16`/`i8`/`i4r`/`i6r`, sliding-window `head_dim 128` `gqa 8` `block_size 16` for DFlash2, plus `qsa_score_bf16_h16`) | Qwen4-35B-A3B, Qwen4 dense (Early Preview) |
 | `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
 | `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, and control vectors | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable) |
 | `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 MoE, Ornith 1.5 35B-A3B (Beta / WIP) |
@@ -141,7 +127,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 | `architectures/nemotronh_exl3.so` | Nemotron-H hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) EXL3 with control vectors | Nemotron 3.5 Bolt 74B-A9B (Beta / WIP) |
 | `architectures/hyv4flash.so` | Tencent Hy4-flash EXL3-V3 MoE (`shared_side` overlap), sparse MLA, Engram (RAM + disk), Dragonfly-2, control vectors, and vision tower | Hy4-flash (Beta / WIP) |
 | `architectures/ricursive_exl3.so` | **Early Preview (model in work):** Ricursive Ripple-65B-Preview EXL3-V3 dense (80-layer 4:1 hybrid sliding/full NoPE gated attention, PeriNorm, `valres_lerp`, clamped SwiGLU, DFlash2, TP2/TP4 rerank, control vectors) | Ripple 65B Preview (Early Preview) |
->>>>>>> origin/main
+| `architectures/qwen4moe_exl3.so`, `qwen4exp_exl3.so`, `qwen4_exl3.so` | **Early Preview:** Qwen4 MoE (`qwen4_moe`), Qwen4-Exp (`qwen4_exp`), and Qwen4 dense (`qwen4`) EXL3-V3 plugins (hybrid GDN/QSA, HyperConn, lossless FP8 PLE, native MTP and DFlash2 with `exl3i_rerank`, BF16 vision/video tower, control vectors) | Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen4 dense (Early Preview) |
 
 > **Hy4-flash on stock Radiance:** `hyv4flash.so` and `libr4d_hy4flash.so` load and run Hy4-flash EXL3-V3 weights cleanly on stock Radiance, including both `ngram-placement: ram` and `ngram-placement: disk` (per-row `RowScale` direct I/O). While stock Radiance core does not yet include the Hy4 vision processor or Jinja `str.format()`, use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` (see [`plugins/hyv4flash_exl3/README.md`](plugins/hyv4flash_exl3/README.md)). Full Hy4 image and video serving requires upstream Hy4 processor support in Radiance core (or Code000's `RadianceHy4Flash` binary).
 
@@ -157,11 +143,12 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 - **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI, out-of-tree SDK, and stock architectures.
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
-- **[Hero422](https://huggingface.co/Hero422) ([rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, `exl3quant` base, and `qwen35_exl3` dense plugin.
+- **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, dense performance optimizations (PR #53: 129-row A8/AQ, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal), `exl3quant` base, and `qwen35_exl3` dense plugin.
 - **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE contract, reference, device kernels, and `MoeQ` wiring.
 - **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`) and initial `qwen35_exl3` skeleton.
 - **[rkcth](https://codeberg.org/rkcth)**: Ripple-65B / DFlash2 fixes (padded vocab masking, split hybrid drafter KV pools, `<think>` chat format, `r4d_valres` FP32 contract, and `ripple-65b-preview` recipe cleanup).
-- **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree monorepo packaging, `exl3i` ABI v6 extensions, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
+- **[krisf](https://codeberg.org/krisf)**: Hy4-flash `i8` latent KV report and diagnosis (Issue #4).
+- **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree monorepo packaging, `exl3i` ABI v7 extensions and 0-spill `gemmd` `(6, 6)` tuning, Qwen4 MoE/Exp/dense EXL3 plugins (`qwen4moe_exl3`, `libr4d_qwen4moe`, DFlash2, FP8 PLE), `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
 
 ## License
 
