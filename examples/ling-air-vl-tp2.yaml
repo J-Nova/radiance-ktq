@@ -1,17 +1,31 @@
 # Ling-3.0 / LingSante Air VL EXL3-V3 on 2x RDNA 4 with stock Radiance v2.4.1.
 # Run with:
-#   RADIANCE_HOME=/path/to/radiance_home radiance --config examples/ling-air-vl-tp2.yaml
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/ling-air-vl-tp2.yaml
+#
+# Notes:
+#   - `kv-cache-dtype: bf16` is required on stock Radiance v2.4.1 because upstream MLA
+#     (`mla_project` / `mla_expand_paged`) does not yet support i8 KV cache (Issue #9).
+#   - `tp-wire: exact` enables TP2 fused `ar_rmsnorm` across all six collective boundaries;
+#     `tp-wire: wht6` reduces all-reduce wire bandwidth at the cost of unfused all-reduce + rmsnorm.
+#   - Serial MTP hints (for containers with `num_nextn_predict_layers: 1`):
+#     uncomment `num-speculative-tokens`, `draft-window`, and `draft-coupling: on` below.
 
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,exl3i"
+  kernels: "libr4d,libavx,exl3i,spechub"
 
 models:
   ling-air-vl-exl3:
     model: /path/to/ling-air-vl-exl3.rad
     tp: 2
+    p2p: on
+    tp-wire: exact
     max-model-len: 65536
     max-num-batched-tokens: 4096
-    max-num-seqs: 4
+    max-num-seqs: 8
     kv-cache-dtype: bf16
+    # Optional serial MTP speculation:
+    # num-speculative-tokens: auto
+    # draft-window: adaptive
+    # draft-coupling: on

@@ -388,14 +388,35 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
 
 def read_names(directory, why):
     path = os.path.join(directory, "model.safetensors.index.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            index = json.load(f)
-    except (OSError, ValueError) as e:
-        sys.exit("cannot read %s (%s): %s" % (path, why, e))
-    if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
-        sys.exit("%s: no weight_map (%s)" % (path, why))
-    return sorted(index["weight_map"])
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                index = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit("cannot read %s (%s): %s" % (path, why, e))
+        if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict):
+            sys.exit("%s: no weight_map (%s)" % (path, why))
+        return sorted(index["weight_map"])
+
+    single = os.path.join(directory, "model.safetensors")
+    if os.path.exists(single):
+        try:
+            sz = os.path.getsize(single)
+            with open(single, "rb") as f:
+                len8 = f.read(8)
+                if len(len8) != 8:
+                    sys.exit("cannot read %s (%s): short safetensors header" % (single, why))
+                hlen = int.from_bytes(len8, "little")
+                if hlen > sz - 8 or hlen > (1 << 30):
+                    sys.exit("cannot read %s (%s): invalid safetensors header length %d" % (single, why, hlen))
+                header = json.loads(f.read(hlen).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            sys.exit("cannot read %s (%s): %s" % (single, why, e))
+        if not isinstance(header, dict):
+            sys.exit("%s: malformed safetensors header (%s)" % (single, why))
+        return sorted(k for k in header if k != "__metadata__")
+
+    sys.exit("cannot read %s (%s): neither model.safetensors.index.json nor model.safetensors exists" % (directory, why))
 
 
 def parse_recipe(path):
@@ -609,8 +630,13 @@ def main(argv):
     print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
     for no, pattern, quant, opts in rules:
         if quant == "exl3i":
-            if "src" not in opts:
+            if not opts.get("src"):
                 sys.exit("%s:%d: an exl3i rule needs src=" % (recipe, no))
+            if opts.get("codebook") != "mad":
+                sys.exit("%s:%d: an exl3i rule needs codebook=mad" % (recipe, no))
+            unknown = set(opts) - {"src", "codebook", "rate", "rows", "strict_stamp"}
+            if unknown:
+                sys.exit("%s:%d: unknown exl3i option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
             globs, names, taken, which = exl3_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
         elif quant in ("rtn", "cast"):
             globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"

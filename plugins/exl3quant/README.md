@@ -19,7 +19,7 @@ Recipe form: `blk.*.ffn_down.weight exl3i src=$LEVEL codebook=mad [rate=2.5]`.
 
 | option     | meaning |
 |------------|---------|
-| `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` and the safetensors shards. Required. |
+| `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` (or single-shard `model.safetensors`) and the safetensors shards. Required. |
 | `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which; any other name is refused. |
 | `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
 | `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
@@ -44,7 +44,7 @@ The `qwen35_exl3` architecture's (this tree) container names, mapped to the chec
 | `blk.<L>.ssm_qkv.weight` / `ssm_z` / `ssm_out` | `linear_attn.in_proj_qkv` / `in_proj_z` / `out_proj` |
 | `blk.<L>.ssm_ab.weight` | `linear_attn.in_proj_ab`: the GDN's a \| b \| padding to 128 rows as one trellis (`qwen35_exl3` serves it in the qkv / z group) |
 | `output.weight` | `lm_head` (the embed fallback stays plain) |
-| `token_embd.weight` | `model.language_model.embed_tokens`, a trellis token table (served by the exl3i plugin's embedding gather from the stored record) |
+| `token_embd.weight` | `model.language_model.embed_tokens` (or `model.embed_tokens`), a trellis token table (served by the exl3i plugin's embedding gather from the stored record) |
 
 The `gemma4_exl3` architecture (Gemma 4 dense, same checkpoint layer prefix `model.language_model.layers.<L>`)
 uses the same table where the names meet, and these two beside it:
@@ -107,7 +107,7 @@ The `ricursive_exl3` architecture (Ricursive Ripple-65B-Preview) maps under `mod
 | `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_output` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
 | `blk.<L>.attn_gate` (`attn_g`) | `self_attn.g_proj` |
 | `blk.<L>.ffn_gate_up` / `ffn_down` | `mlp.gate_proj` \| `up_proj` / `mlp.down_proj` |
-| `output.weight` | `lm_head` |
+| `token_embd.weight` / `output.weight` | `model.embed_tokens` (if quantised) / `lm_head` |
 
 See `recipes/ripple-65b-preview-exl3.recipe` for the full conversion recipe (PeriNorms, Q/K norms, `attn_valres_lambda`,
 and `token_embd.weight` stay F32/BF16). A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the next

@@ -22,6 +22,21 @@ using rad::arch::MAX_SLOTS;
 using rad::arch::RAD_I8_GROUP_WIDE;
 using rad::arch::RAD_SCALE_GROUP;
 
+struct ScopedEnv {
+    const char* k;
+    bool had = false;
+    std::string prev;
+    ScopedEnv(const char* key, const char* val) : k(key) {
+        if (const char* p = std::getenv(key)) { had = true; prev = p; }
+        if (val) setenv(key, val, 1);
+        else unsetenv(key);
+    }
+    ~ScopedEnv() {
+        if (had) setenv(k, prev.c_str(), 1);
+        else unsetenv(k);
+    }
+};
+
 RadEncoding make_bf16_enc() {
     return rad_enc_plain(RAD_BF16);
 }
@@ -427,6 +442,30 @@ void test_engram_ram_and_disk_and_no_pf() {
         pf->b.n_ahead = 8;
         auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() });
         CHECK_PASSES(b, v);
+        const rad_fake::RecIssue* ids_is = rad_fake::issue_of(b, *v[0], "engram_ids_multi", 0);
+        const rad_fake::RecIssue* gath_is = rad_fake::issue_of(b, *v[0], "embed_lookup_q", 0);
+        assert(ids_is && !ids_is->opd.empty() && ids_is->opd.back().kind == RAD_OPK_BUF);
+        assert(gath_is && !gath_is->opd.empty() && gath_is->opd.back().kind == RAD_OPK_BUF);
+    }
+
+    /* Opt-out check: RADIANCE_HY4_ENGRAM_AHEAD=0 omits the ahead operand even when n_ahead > 0. */
+    {
+        ScopedEnv no_ahead("RADIANCE_HY4_ENGRAM_AHEAD", "0");
+        RadModelMeta* meta = hm.build(true, false, true);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        pf->b.n_ahead = 8;
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() });
+        CHECK_PASSES(b, v);
+        const rad_fake::RecIssue* ids_is = rad_fake::issue_of(b, *v[0], "engram_ids_multi", 0);
+        const rad_fake::RecIssue* gath_is = rad_fake::issue_of(b, *v[0], "embed_lookup_q", 0);
+        assert(ids_is && !ids_is->opd.empty() && ids_is->opd.back().kind == RAD_OPK_NONE);
+        assert(gath_is && !gath_is->opd.empty() && gath_is->opd.back().kind == RAD_OPK_NONE);
     }
 
     /* Test 2: fp8_e4m3 table -> no roundtrip quant_act_fp8 / dequant, disk/host lookup */
@@ -1042,15 +1081,14 @@ void test_width_sharded_moe_placement_and_fallbacks() {
 void test_x07_i8_latent_kv() {
     std::printf("[TEST] X-07 i8 latent KV via ABI 46 head_dim sizing (656 B sparse, bf16 sliding, DFly2)...\n");
     Hy4Meta hm;
-    RadModelMeta* meta = hm.build(true, false, false); /* 4 layers (sparse + sliding) + DFly2 */
+    RadModelMeta* meta = hm.build(true, true, false); /* 4 layers (sparse + sliding) + DFly2 */
 
     RadBuilder b{};
     b.kv_block = 4;
     add_exl3_recipe_encs(b);
 
-    RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 2, 5);
     ctx.kv_dtype = RAD_I8;
-    ctx.max_spec = 5;
     assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
     assert(b.asked_undeclared.empty());
 
@@ -1090,8 +1128,13 @@ void test_x07_i8_latent_kv() {
 
     auto dec = rad_fake::kit(b, { 1, 1 }, {});
     auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+    auto d_ctx = rad_fake::context_pass(b, *dec);
+    auto d_qry = rad_fake::query_pass(b, 1, 6, 5);
+    std::vector<int32_t> anchors = { 0 };
+    d_qry->b.anchor_rows = anchors.data();
     CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec.get() }, 0, 2));
     CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2));
+    CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_qry.get() }, 0, 2));
 
     /* Refusal check: non-128-multiple sparse kv_lora_rank must be refused cleanly for RAD_I8. */
     Hy4Meta bad_hm;
@@ -1131,19 +1174,6 @@ void test_f12_f20_f27_trunk_fusions() {
 
     /* Fallbacks OFF via RADIANCE_HY4_FUSE_*=0. */
     {
-        struct ScopedEnv {
-            const char* k;
-            bool had = false;
-            std::string prev;
-            ScopedEnv(const char* key, const char* val) : k(key) {
-                if (const char* p = std::getenv(key)) { had = true; prev = p; }
-                setenv(key, val, 1);
-            }
-            ~ScopedEnv() {
-                if (had) setenv(k, prev.c_str(), 1);
-                else unsetenv(k);
-            }
-        };
         ScopedEnv g1("RADIANCE_HY4_FUSE_HC_ENTER", "0");
         ScopedEnv g2("RADIANCE_HY4_FUSE_ENGRAM_MULTI", "0");
         ScopedEnv g3("RADIANCE_HY4_FUSE_ENGRAM_GATE_IHC", "0");
@@ -1164,6 +1194,113 @@ void test_f12_f20_f27_trunk_fusions() {
     }
 }
 
+void test_dfly_coupled_and_short_block() {
+    std::printf("[TEST] DFly2 draft_coupling=1 and short-block drafting (block_lo=4)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, true, false);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+
+    RadBuildCtx ctx = rad_fake::spec_ctx(0, 1, 5);
+    ctx.draft_coupling = 1;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+    assert(b.drafter_short == 4);
+    assert(rad_fake::count_op(b, "mtp_couple_propose") == 5);
+    assert(rad_fake::find_b(b, "mtp_couple_draws") != nullptr);
+    assert(rad_fake::find_b(b, "mtp_couple_state") != nullptr);
+
+    auto dec = rad_fake::kit(b, { 1, 1 }, {});
+    for (size_t i = 0; i < dec->pos.size(); ++i) dec->pos[i] = 16;
+    auto d_ctx = rad_fake::context_pass(b, *dec);
+
+    /* Short block: 4 rows per sequence, 3 chain rounds. */
+    auto d_short = rad_fake::query_pass(b, 2, 4, 3);
+    std::vector<int32_t> anchors = { 0, 1 };
+    std::vector<int32_t> seq_ids = { 0, 1 };
+    d_short->b.anchor_rows = anchors.data();
+    d_short->b.seq_ids = seq_ids.data();
+    auto v_short = rad_fake::run_passes(b, hyv4flash::step, { d_ctx.get(), d_short.get() });
+    CHECK_PASSES(b, v_short);
+    assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_short[1]), "mtp_couple_propose") == 3);
+}
+
+void test_mixed_strided_sidx_and_engram() {
+    std::printf("[TEST] Mixed decode+prefill batch with strided state_index (pitch=3) and Engram...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, false, true);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    auto mix = rad_fake::kit(b, { 1 }, { 8 }, 0);
+    std::vector<int32_t> strided_sidx = { 0, -999, -999, 1, -999, -999 };
+    for (auto& g : mix->kv) {
+        g.state_index = strided_sidx.data();
+        g.state_index_pitch = 3;
+    }
+    mix->b.n_ahead = 8;
+    auto v = rad_fake::run_passes(b, hyv4flash::step, { mix.get() });
+    CHECK_PASSES(b, v);
+    const auto ops = rad_fake::issued_ops(b, *v[0]);
+    assert(rad_fake::count_issued(ops, "engram_ids_multi") == 2);
+    assert(rad_fake::count_issued(ops, "qsa_work_pool_tail") >= 1);
+}
+
+void test_indexer_fp8_and_int8() {
+    std::printf("[TEST] RADIANCE_HY4_INDEXER=fp8 and int8 packed-page indexer modes...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    for (const char* mode : { "fp8", "int8" }) {
+        ScopedEnv env("RADIANCE_HY4_INDEXER", mode);
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const char* want_op = std::strcmp(mode, "int8") == 0 ? "idx_pool_gated_i8" : "idx_pool_gated_fp8";
+        const RecOp* pool = rad_fake::find_op(b, want_op, 0);
+        assert(pool != nullptr);
+        assert(rad_fake::count_op(b, "qsa_work_pool_tail") == 0);
+
+        auto dec_sel = rad_fake::kit(b, { 1, 1 }, {});
+        for (size_t i = 0; i < dec_sel->pos.size(); ++i) dec_sel->pos[i] = 16;
+        auto pf = rad_fake::kit(b, {}, { 16 }, 0);
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { dec_sel.get() }));
+        CHECK_PASSES(b, rad_fake::run_passes(b, hyv4flash::step, { pf.get() }));
+    }
+}
+
+void test_pipe_tp2_and_max_out_rows() {
+    std::printf("[TEST] RADIANCE_HY4_PIPE=1 at TP2 and ctx.max_out_rows > max_tok...\n");
+    ScopedEnv e_pipe("RADIANCE_HY4_PIPE", "1");
+    ScopedEnv e_min("RADIANCE_HY4_PIPE_MIN", "16");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    RadBuilder b{};
+    b.kv_block = 4;
+    add_bf16_experts(b);
+    RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+    ctx.max_tok = 64;
+    ctx.max_out_rows = 80;
+    assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+
+    const RecBuf* hout = rad_fake::find_b(b, "logit_input");
+    const RecBuf* lgt = rad_fake::find_b(b, "logits");
+    assert(hout && hout->d.shape[0] == 80);
+    assert(lgt && lgt->d.shape[0] == 80);
+
+    auto pf = rad_fake::kit(b, {}, { 32 }, 0);
+    std::vector<int32_t> out_ids(70, 0);
+    for (int i = 0; i < 70; ++i) out_ids[(size_t)i] = i % 32;
+    pf->b.n_out = 70;
+    pf->b.out_ids = out_ids.data();
+    auto v = rad_fake::run_passes(b, hyv4flash::step, { pf.get() }, 0, 2);
+    CHECK_PASSES(b, v);
+}
+
 }  /* namespace */
 
 int main() {
@@ -1178,6 +1315,10 @@ int main() {
     test_width_sharded_moe_placement_and_fallbacks();
     test_x07_i8_latent_kv();
     test_f12_f20_f27_trunk_fusions();
+    test_dfly_coupled_and_short_block();
+    test_mixed_strided_sidx_and_engram();
+    test_indexer_fp8_and_int8();
+    test_pipe_tp2_and_max_out_rows();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

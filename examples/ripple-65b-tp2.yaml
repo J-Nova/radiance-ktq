@@ -1,18 +1,24 @@
 # Ricursive Ripple-65B-Preview EXL3-V3 on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.4.1.
 # Run with:
-#   RADIANCE_HOME=/path/to/radiance_home radiance --config examples/ripple-65b-tp2.yaml
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/ripple-65b-tp2.yaml
+#
+# Notes:
+#   - `tp-wire: exact` matches gated KLD and BetterBench baselines; `tp-wire: wht6` trades
+#     6-bit WHT all-reduce quantization for lower TP2 wire bandwidth.
+#   - Stock v2.4.1 `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` OpenAI
+#     `tools=[...]` parsing (`<think>` / `</think>` reasoning tags work via `ricursive_exl3`).
 
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libr4d_ricursive,libavx,exl3i,spechub"
+  kernels: "libr4d_ricursive,libr4d,libavx,exl3i,spechub"
 
 models:
   ripple-65b-exl3:
     model: /path/to/ripple-65b-preview-exl3.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     kv-cache-dtype: i8
     max-model-len: 131072
     max-num-seqs: 8
