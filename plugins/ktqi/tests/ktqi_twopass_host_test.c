@@ -1621,8 +1621,8 @@ static void test_moe_width_sharded(void) {
 
 static void test_dual_read_compat(void) {
     const int n0 = CHECKS;
-    const RadKernelInfo* rnt = find_row("ktqi_gemm_nt");
-    const RadKernelInfo* rgu = find_row("ktqi_moe_gate_up");
+    const RadKernelInfo* rnt = row_named("ktqi_gemm_nt");
+    const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");
     check(rnt && rgu, "Q: dense and moe rows present");
     if (!rnt || !rgu) return;
 
