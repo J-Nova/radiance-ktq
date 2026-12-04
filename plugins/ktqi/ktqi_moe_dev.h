@@ -45,6 +45,20 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 static inline int ktqi_moe_rw_for(int64_t T, int64_t top_k, int gate_up) {
     return ktqi_moe_rw_for_exp(T, top_k, 0, gate_up);
 }
+/* The prefill form on the int8 tile alone (KTQI_MOE_MODE_I8: moe_auto_pick's choice for long passes, no dot_run beside it):
+ * more 16-row tiles a unit -- moe_i8_pass decodes a 128-feature block of the expert's weight once a unit and feeds every tile
+ * of the unit from it, and a row's sums do not depend on the unit it lands in (the same bits). A 2048-token pass routes
+ * ~128 rows to an expert at top_k 8 of 128: at 2 tiles gate_up decoded each expert's weight four times over. moe.c takes
+ * them from a pass that routes ktqi_moe_rw_for's rows to an expert on average (shorter runs fill one or two tiles, and the
+ * wider kernel ran those 1-2 % slower: R9700, 256 tokens over 128 experts). R9700, gate_up at 2048 tokens: x0.77-0.85 at
+ * Gemma-4-26B-A4B's, Hy4-flash's expert-parallel and Ling's shapes, x0.87-0.93 at Qwen3.5-MoE's and the width-sharded ones. */
+#ifndef KTQI_MOE_I8_MT
+#define KTQI_MOE_I8_MT KTQI_MOE_MT   /* down / up: 8 tiles ran x1.03-1.55 slower (9070 XT, Gemma-4 26B-A4B shapes; 7 spills at 6 waves an EU) */
+#endif
+#ifndef KTQI_MOE_I8_GU_MT
+#define KTQI_MOE_I8_GU_MT 4
+#endif
+static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
 static inline int ktqi_moe_rw(int64_t T, int64_t top_k) {
     return ktqi_moe_rw_for_exp(T, top_k, 0, 0);
 }

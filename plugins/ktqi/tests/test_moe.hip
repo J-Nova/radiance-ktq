@@ -665,6 +665,36 @@ static void test_invariants_suite(bool strict, const char* mode_label) {
     }
 }
 
+// The int8 prefill form's wider units (ktqi_moe_rw_i8: gate_up 4 tiles a unit from a pass of 32 rows an expert on average)
+// against ktqi_moe_rw_for's (KTQI_MOE_I8_WIDE=0): bit for bit -- a row's sums do not depend on the unit it lands in.
+static void test_i8_wide_units() {
+    const char* env_mode_raw = std::getenv("KTQI_MOE_MODE");
+    const std::string keep = env_mode_raw ? env_mode_raw : "";
+    set_env_opt("KTQI_MOE_MODE", "i8");
+    long n = 0;
+    for (int m : {48, 64, 80, 40, 104}) {
+        for (bool ungated : {false, true}) {
+            for (int ntok : {120, 301}) {   // 480 / 1204 rows over 9 experts: runs of ~50 / ~130 rows
+                const Case c = make_case(m, ungated ? 384 : 256, 256, 9, 4, ntok, 1, 1, 2, 24, 2, true, ungated);
+                set_env_opt("KTQI_MOE_FORM", "prefill");
+                const DevRun wide = run_dev(c, false, false);
+                set_env_opt("KTQI_MOE_I8_WIDE", "0");
+                const DevRun narrow = run_dev(c, false, false);
+                set_env_opt("KTQI_MOE_I8_WIDE", nullptr);
+                set_env_opt("KTQI_MOE_FORM", nullptr);
+                ++n;
+                if (wide.rc != RAD_OK || narrow.rc != RAD_OK || wide.h != narrow.h || wide.y != narrow.y) {
+                    char s[160];
+                    std::snprintf(s, sizeof s, "W [i8] %s m%d tok%d: wide units != ktqi_moe_rw_for's units", ungated ? "up" : "gu", m, ntok);
+                    fail(s);
+                }
+            }
+        }
+    }
+    set_env_opt("KTQI_MOE_MODE", keep.empty() ? nullptr : keep.c_str());
+    std::printf("W int8 prefill units [i8] (bit-exact): %ld checks over 5 rates x {120, 301} tokens x {gu, up}\n", n);
+}
+
 // Multi-mode cross-check: runs each case across f16, auto (unset), dot, and i8 once per CPU reference.
 static void test_multimode_suite() {
     Stats st[3]; // 0: auto, 1: dot, 2: i8
@@ -1658,6 +1688,7 @@ int main(int argc, char** argv) {
         test_edge_cases_suite(strict, active_mode.c_str());
         test_invariants_suite(strict, active_mode.c_str());
         test_refusals();
+        if (active_mode == "i8") test_i8_wide_units();
     } else {
         std::printf("mode: default multi-mode (f16 strict + auto/dot/i8 rel_rms)\n");
         set_env_opt("KTQI_MOE_MODE", "f16");
@@ -1668,6 +1699,7 @@ int main(int argc, char** argv) {
         set_env_opt("KTQI_MOE_MODE", nullptr);
         test_multimode_suite();
         test_qwen4_suite();
+        test_i8_wide_units();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

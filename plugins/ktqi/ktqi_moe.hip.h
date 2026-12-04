@@ -1047,9 +1047,16 @@ static const void* moe_dot_fn(bool gate_up, bool up, bool decode, bool chain, bo
                : moe_dot_fn_ch<R, R4dUnchained>(gate_up, up, decode, ks);
 }
 
+// wide: the int8 tile alone (KTQI_MOE_MODE_I8, prefill form): ktqi_moe_rw_i8's tiles a unit (ktqi_moe_dev.h)
 template <class R, class CH>
-static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode) {
+static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide) {
   constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, GU_MT = KTQI_MOE_GU_MT;
+  constexpr int WMT = KTQI_MOE_I8_MT, WGU_MT = KTQI_MOE_I8_GU_MT;
+  if (wide && !decode) {
+    if (gate_up) return (const void*)ktqi_moe_i8_kernel<R, NPW, 2, WGU_MT, false, false, CH>;
+    if (up) return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, true, CH>;
+    return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, false, CH>;
+  }
   if (gate_up) return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 2, 1, true, false, CH>
                              : (const void*)ktqi_moe_i8_kernel<R, NPW, 2, GU_MT, false, false, CH>;
   if (up) return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, true, CH>
@@ -1059,9 +1066,9 @@ static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode) {
 }
 
 template <class R>
-static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain) {
-  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode)
-               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode);
+static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain, bool wide = false) {
+  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode, wide)
+               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode, wide);
 }
 
 template <class R, class CH>
@@ -1120,7 +1127,8 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   if (gate_up && up) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
   const int pre_rw = 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
-  if (a->rw != 16 && a->rw != pre_rw) return RAD_E_INVAL;
+  const bool wide = is_i8 && !decode && a->rw == ktqi_moe_rw_i8(gate_up);   // moe.c: the int8 tile alone, its own tiles a unit
+  if (a->rw != 16 && a->rw != pre_rw && !wide) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
   if (g.cls[0].cols % 128 || g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
   if ((can_dot || use_i8) && a->xr_stride == 0) return RAD_E_SHAPE;
@@ -1135,7 +1143,11 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
   const size_t min_down_smem = (!decode && use_i8) ? (size_t)9216 : (size_t)8 * 256 * 4;
-  const size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : min_down_smem;
+  size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : min_down_smem;
+  if (wide) {   // moe_i8_pass's staged rows and scales: [mats][rw][136] B + [mats][rw] f32 (the epilogue reuses the region)
+    const size_t need = (size_t)mats * a->rw * (136 + 4);
+    if (need > smem) smem = need;
+  }
   const dim3 grid1((unsigned)ncb, (unsigned)a->max_units, 1u);
   const dim3 grid_ks((unsigned)ncb, (unsigned)a->max_units, ks ? (unsigned)q.q.ksn : 1u);
   const dim3 block((unsigned)(8 * mats / KTQI_MOE_NPW * WAVE32));
@@ -1156,7 +1168,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     return RAD_OK;
   }
   if (is_i8) {
-    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain), grid1, block, args, smem, st) != hipSuccess)
+    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain, wide), grid1, block, args, smem, st) != hipSuccess)
       return RAD_E_DEVICE;
     return RAD_OK;
   }

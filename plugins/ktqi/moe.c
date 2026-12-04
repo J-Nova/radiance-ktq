@@ -34,6 +34,12 @@ static int moe_mode(void) {
     return KTQI_MOE_MODE_AUTO;
 }
 
+/* KTQI_MOE_I8_WIDE=0 (tests, benches): the int8 prefill form keeps ktqi_moe_rw_for's tiles a unit (default: ktqi_moe_rw_i8's) */
+static int moe_i8_wide(void) {
+    const char* s = getenv("KTQI_MOE_I8_WIDE");
+    return !(s && s[0] == '0' && !s[1]);
+}
+
 /* KTQI_MOE_H_A8=1 (opt-in, default 0): fuse a8g128 activation quantization into gate_up/up's
  * h_rot=1 epilogue when running KTQI_MOE_MODE_I8 so down reads (aq, sa) directly from h and skips
  * moe_prep. Default stays 0 to preserve ktqi_moe_abi.h v6's fp16 h contract for existing callers. */
@@ -223,7 +229,11 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert, g.m) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
-    const int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
+    int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
+    /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for's rows to an expert on average
+     * (KTQI_MOE_I8_WIDE=0, tests and benches: ktqi_moe_rw_for's tiles; the same bits) */
+    if (rw != 16 && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+        rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     const int ksn = (tok_in && rw == 16 && can_dot) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
     const int64_t part_b = ksn > 1 ? KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn) : 0;
