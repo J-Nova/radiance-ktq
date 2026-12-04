@@ -38,13 +38,13 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 | Model Line | Models and Hugging Face | Status | Plugins Used |
 |---|---|---|---|
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4moe_exl3.so`, `exl3i.so` |
 | **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B (in progress) | Beta / WIP | `qwen35moe_exl3.so`, `exl3i.so` (MoE path) |
 | **Gemma 4 26B-A4B MoE (+ DFlash)** | [keptn/gemma-4-26b-a4b-exl3](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3) with BF16 Vision/Video and DFlash | Beta / WIP | `gemma4_exl3.so` (MoE path), `exl3i.so` (MoE path) |
 | **Tencent Hy4-flash (+ Dragonfly-2)** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) with BF16 Vision/Video and Dragonfly-2 | Beta / WIP | `hyv4flash.so`, `libr4d_hy4flash.so`, `exl3i.so` (MoE path) |
 | **Ling / Bailing MoE** | [keptn/ling-3.0-flash-sante-exl3](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3) (live) | Beta / WIP | `bailing_exl3.so`, `exl3i.so` (MoE path) |
 | **Nemotron (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (in quantization; note: Bolt E4B is Gemma 4 dense/edge arch under Stable above) | Beta / WIP | `nemotronh_exl3.so`, `exl3i.so` (MoE path) |
 | **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview (model in work) | Early Preview | `ricursive_exl3.so`, `libr4d_ricursive.so`, `exl3i.so` (dense path) |
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4moe_exl3.so`, `exl3i.so` |
 | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | `qwen4exp_exl3.so`, `qwen4_exl3.so`, `libr4d_qwen4moe.so`, `exl3i.so` |
 
 ## Quick Start
@@ -143,10 +143,11 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 ## Credits and Acknowledgments
 
-- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 47, out-of-tree SDK, stock architectures, and **IQR / IQR-V3** (`docs/IQR.md`: the **`mad` computed codebook** `tcq_code=mad` on the rotated int8 grid and the byte-sum `iqr_gemv_kernel` decode form that `exl3i` and EXL3-V3 build on).
+- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 47, out-of-tree SDK, and stock architectures.
+- **`mad` codebook and EXL3-V3 ([Deadcode](https://codeberg.org/StillDeadcode), [Hero422](https://codeberg.org/Hero422))**: The computed `mad` codebook (`tcq_code=mad` on the rotated int8 grid) and byte-sum `iqr_gemv_kernel` decode form were designed solo by Deadcode for Radiance IQR (`docs/IQR.md`), and adapted and improved for EXL3-V3 (`rad-exl3-mix`) by Hero422.
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
-- **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Adapting Deadcode's IQR `mad` computed codebook and byte-sum GEMV form to EXL3-V3 (`rad-exl3-mix`), foundational `exl3i` RDNA 4 dense kernels, dense performance optimizations (PR #53: 129-row A8/AQ, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal, `docs/PERFORMANCE.md`), `exl3quant` base, and `qwen35_exl3` dense plugin.
-- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)** and **[Mikael Koskinen](https://github.com/mikoskinen) ([r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernels, and `MoeQ` wiring (imported via `r9700-exact-serving`).
+- **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, dense performance optimizations (PR #53: 129-row A8/AQ, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal, `docs/PERFORMANCE.md`), `exl3quant` base, and `qwen35_exl3` dense plugin.
+- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernels, and `MoeQ` wiring.
 - **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`), initial `qwen35_exl3` skeleton, and upstream Radiance cooperative draft coupling and GPU kernel-chaining safety foundations.
 - **[rkcth](https://codeberg.org/rkcth)**: Ripple-65B / DFlash2 fixes (PR #3: padded vocab masking, split hybrid drafter KV pools, `<think>` chat format, `r4d_valres` FP32 contract, and `ripple-65b-preview` recipe cleanup).
 - **[krisf](https://codeberg.org/krisf)**: Hy4-flash `i8` latent KV report and diagnosis (Issue #4).
