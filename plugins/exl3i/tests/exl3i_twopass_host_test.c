@@ -597,11 +597,16 @@ static void test_dispatch(void) {
     check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 1, "G: pin A8_MIN_ROWS 16: f16 at 15 rows");
     free_ops(&o);
     exl3i_test_pin(EXL3I_PIN_A8_MIN_ROWS, 0);
-    /* R16 + a8g128 above EXL3I_A8_MIN_ROWS with small N or small chunk budget: row-sliced nt_pass succeeds */
+    /* R16 + a8g128 above EXL3I_A8_MIN_ROWS: fits in 1 launch when scratch holds region_bytes(T, K),
+     * and row-slices cleanly into <= (EXL3I_A8_MIN_ROWS - 1) chunks when scratch is smaller. */
     {
-        const int64_t r16_Ts[] = { 129, 256, 300 };
+        struct { int64_t T, N, K; int want_multi; } r16_cases[] = {
+            { 129,  512,  5120, 0 },
+            { 300,  512,  5120, 1 },
+            { 3072, 5120, 17408, 1 },
+        };
         for (int ti = 0; ti < 3; ++ti) {
-            const int64_t T = r16_Ts[ti], N = 512, K = 5120;
+            const int64_t T = r16_cases[ti].T, N = r16_cases[ti].N, K = r16_cases[ti].K;
             Ops or16;
             RadArgs a;
             make_ops(&or16, T, N, K, 64, 0, RAD_F32);
@@ -614,15 +619,19 @@ static void test_dispatch(void) {
             a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
             reset_calls();
             rc = ra->launch(&a, 0);
-            const int expect_slices = (int)((T + (EXL3I_A8_MIN_ROWS - 1) - 1) / (EXL3I_A8_MIN_ROWS - 1));
-            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1,
+            const int64_t reg = (T * 2 * K * 2 + 255) / 256 * 256;
+            const int expect_slices = a.scratch_bytes < reg
+                ? (int)((T + (EXL3I_A8_MIN_ROWS - 1) - 1) / (EXL3I_A8_MIN_ROWS - 1))
+                : 1;
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1 &&
+                  (!r16_cases[ti].want_multi || n_nt[3] > 1),
                   "G: R16 + a8g128 at T >= 129 row-slices nt_pass cleanly");
             free_ops(&or16);
         }
-        /* Tight chunk budget (1 MB) on head-sized N at T = 129 must also succeed without RAD_E_SCRATCH */
+        /* Tight chunk budget (1 MB) on head-sized N at T = 256 forces slicing without RAD_E_SCRATCH */
         exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 1);
         {
-            const int64_t T = 129, N = 2048, K = 5120;
+            const int64_t T = 256, N = 248320, K = 5120;
             Ops or16;
             RadArgs a;
             make_ops(&or16, T, N, K, 64, 0, RAD_F32);
@@ -636,7 +645,7 @@ static void test_dispatch(void) {
             reset_calls();
             rc = ra->launch(&a, 0);
             check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 2 && last_nt.r16 == 1,
-                  "G: R16 + a8g128 with 1 MB chunk pin at T = 129 row-slices cleanly");
+                  "G: R16 + a8g128 with 1 MB chunk pin at T = 256 row-slices cleanly");
             free_ops(&or16);
         }
         exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 0);
