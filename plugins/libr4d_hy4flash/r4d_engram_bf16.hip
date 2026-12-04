@@ -74,6 +74,7 @@ struct EngramIds {
     int32_t* ahead;        // may be null: the following prompt's ids, A rows past the step's M
     int32_t M, A, heads, ngram, pad, msize, image, video, n_seq, W;
     uint64_t sp, ip, ap;   // the window's row pitch, ids' and ahead's row pitch
+    int64_t sidx_pitch;
 };
 
 template <bool I64>
@@ -86,7 +87,7 @@ __device__ __forceinline__ void engram_ids_body(EngramIds p, void* __restrict__ 
     const bool ah = m >= p.M;
     const int32_t s = ah ? p.n_seq - 1 : eg_seq_of(p.cu, p.n_seq, m);
     if (s < 0) return;
-    const int32_t slot = p.sidx ? p.sidx[s] : s;
+    const int32_t slot = p.sidx ? p.sidx[(int64_t)s * p.sidx_pitch] : s;
     if (slot < 0) return;
     const int32_t ctx = p.ngram - 1, per = p.heads / ctx;
     const int32_t o = p.nacc ? p.nacc[s] - 1 : 0;
@@ -137,7 +138,7 @@ __device__ __forceinline__ void engram_state_body(EngramIds p) {
     if (s >= p.n_seq) return;
     const int32_t bos = p.cu[s], T = p.cu[s + 1] - bos;
     if (T <= 0) return;
-    const int32_t slot = p.sidx ? p.sidx[s] : s;
+    const int32_t slot = p.sidx ? p.sidx[(int64_t)s * p.sidx_pitch] : s;
     if (slot < 0) return;
     const int32_t ctx = p.ngram - 1;
     const int32_t o = p.nacc ? p.nacc[s] - 1 : 0;
@@ -193,6 +194,7 @@ struct EngramIdsMulti {
     int32_t* ahead;        // may be null: [n_layers * A, heads]
     int32_t M, A, heads, ngram, pad, msize, image, video, n_seq, W, n_layers;
     uint64_t sp, ip, ap;
+    int64_t sidx_pitch;
 };
 static_assert(sizeof(EngramIdsMulti) + 2 * sizeof(void*) <= 768, "EngramIdsMulti chain karg limit");
 
@@ -207,7 +209,7 @@ __device__ __forceinline__ void engram_ids_multi_body(EngramIdsMulti p, void* __
     const bool ah = m >= p.M;
     const int32_t s = ah ? p.n_seq - 1 : eg_seq_of(p.cu, p.n_seq, m);
     if (s < 0) return;
-    const int32_t slot = p.sidx ? p.sidx[s] : s;
+    const int32_t slot = p.sidx ? p.sidx[(int64_t)s * p.sidx_pitch] : s;
     if (slot < 0) return;
     const int32_t ctx = p.ngram - 1, per = p.heads / ctx;
     const int32_t o = p.nacc ? p.nacc[s] - 1 : 0;
@@ -669,9 +671,21 @@ extern "C" int r4d_rad_engram_ids(const RadArgs* a, RadStream s) {
         ids->rank != 2 || ids->shape[0] < M || ids->shape[1] != heads || ids->stride[1] != 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(pos) || !r4d_contig(map) || !r4d_contig(mult) || !r4d_contig(vsz) ||
-        !r4d_contig(off) || !r4d_contig(mask) || (nacc && !r4d_contig(nacc)) ||
-        (sidx && !r4d_contig(sidx)))
+        !r4d_contig(off) || !r4d_contig(mask) || (nacc && !r4d_contig(nacc)))
         return R4D_NO(RAD_E_STRIDE);
+    long long sidx_pitch = 1;
+    if (sidx) {
+        if (sidx->rank == 1) {
+            if (sidx->shape[0] < cu->shape[0] - 1) return R4D_NO(RAD_E_SHAPE);
+            if (sidx->stride[0] != 1) return R4D_NO(RAD_E_STRIDE);
+        } else if (sidx->rank == 2) {
+            if (sidx->shape[0] < cu->shape[0] - 1 || sidx->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+            if (sidx->stride[1] != 1 || sidx->stride[0] < sidx->shape[1]) return R4D_NO(RAD_E_STRIDE);
+            sidx_pitch = sidx->stride[0];
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+    }
     EngramIds p{};
     p.tok = (const int32_t*)tok->data;
     p.state = (const int32_t*)st->data;
@@ -698,6 +712,7 @@ extern "C" int r4d_rad_engram_ids(const RadArgs* a, RadStream s) {
     p.W = (int32_t)st->shape[st->rank - 1];
     p.sp = (uint64_t)st->stride[0];
     p.ip = (uint64_t)ids->stride[0];
+    p.sidx_pitch = sidx_pitch;
     if (A > 0 && M + A > INT32_MAX / 64) return R4D_NO(RAD_E_SHAPE);
     const uint32_t blocks = (uint32_t)(((M + A) * heads + 255) / 256);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;   /* decode heights */
@@ -758,12 +773,24 @@ extern "C" int r4d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
         ids->rank != 2 || ids->shape[0] < n_layers * M || ids->shape[1] != heads || ids->stride[1] != 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(pos) || !r4d_contig(mask) || (nacc && !r4d_contig(nacc)) ||
-        (sidx && !r4d_contig(sidx)) ||
         (map->stride[0] != 0 && map->stride[0] < map->shape[1]) ||
         (mult->stride[0] != 0 && mult->stride[0] < mult->shape[1]) ||
         (vsz->stride[0] != 0 && vsz->stride[0] < vsz->shape[1]) ||
         (off->stride[0] != 0 && off->stride[0] < off->shape[1]))
         return R4D_NO(RAD_E_STRIDE);
+    long long sidx_pitch = 1;
+    if (sidx) {
+        if (sidx->rank == 1) {
+            if (sidx->shape[0] < cu->shape[0] - 1) return R4D_NO(RAD_E_SHAPE);
+            if (sidx->stride[0] != 1) return R4D_NO(RAD_E_STRIDE);
+        } else if (sidx->rank == 2) {
+            if (sidx->shape[0] < cu->shape[0] - 1 || sidx->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+            if (sidx->stride[1] != 1 || sidx->stride[0] < sidx->shape[1]) return R4D_NO(RAD_E_STRIDE);
+            sidx_pitch = sidx->stride[0];
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+    }
     EngramIdsMulti p{};
     p.tok = (const int32_t*)tok->data;
     p.state = (const int32_t*)st->data;
@@ -794,6 +821,7 @@ extern "C" int r4d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
     p.sp = (uint64_t)st->stride[0];
     p.ip = (uint64_t)ids->stride[0];
     p.ap = A > 0 ? (uint64_t)ahead->stride[0] : 0;
+    p.sidx_pitch = sidx_pitch;
     const uint32_t blocks = (uint32_t)(((M + A) * heads + 255) / 256);
     const dim3 grid(blocks, (uint32_t)n_layers);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
@@ -812,6 +840,7 @@ extern "C" int r4d_rad_engram_ids_multi(const RadArgs* a, RadStream s) {
     sp.cu = p.cu;
     sp.nacc = p.nacc;
     sp.sidx = p.sidx;
+    sp.sidx_pitch = p.sidx_pitch;
     sp.ngram = p.ngram;
     sp.n_seq = p.n_seq;
     sp.W = p.W;

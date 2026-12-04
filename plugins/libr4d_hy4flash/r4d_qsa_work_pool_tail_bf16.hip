@@ -23,8 +23,7 @@
 // is then stored twice with the same bytes, which is harmless -- the row guard is the same one on
 // both sides.
 //
-// Not chainable: the indexer's key side is not in the chained set (docs/OPS.md), and it already
-// serialises against the key norm that precedes it.
+// Chainable via r4dchain at decode heights (T <= 64).
 //
 // Returns a RAD status rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
 
@@ -266,8 +265,12 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     if (k->dtype != RAD_BF16 || tl->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
     if (wv->dtype != RAD_F32 || wg->dtype != RAD_F32 || ap->dtype != RAD_F32 ||
         (gn->dtype != RAD_F32 && gn->dtype != RAD_BF16) || po->dtype != RAD_I32 ||
-        bt->dtype != RAD_I32 || pg->dtype != RAD_I32)
+        cu->dtype != RAD_I32 || sx->dtype != RAD_I32 || bt->dtype != RAD_I32 ||
+        pg->dtype != RAD_I32 || bp->dtype != RAD_I32 || nc->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(po) || !r4d_contig(cu) || !r4d_contig(nc) || !r4d_contig(bt) ||
+        !r4d_contig(tl))
+        return R4D_NO(RAD_E_STRIDE);
     const long long T    = k->shape[0];
     const long long seqs = r4d_numel(cu) - 1;
     if (seqs < 1 || seqs > kMaxSeq || T < 1 || r4d_numel(po) < T) return R4D_NO(RAD_E_SHAPE);
@@ -289,7 +292,6 @@ extern "C" int r4d_rad_qsa_work_pool_tail(const RadArgs* a, RadStream stream) {
     } else if (imrope || r4d_numel(bp) < W) {
         return R4D_NO(RAD_E_SHAPE);
     }
-    if (bp->dtype != RAD_I32 || nc->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (r4d_numel(nc) < seqs) return R4D_NO(RAD_E_SHAPE);
     if (rp && (rp->rank != 2 || rp->shape[0] < 3 || rp->shape[1] < T || !r4d_contig(rp) ||
                rp->dtype != RAD_I32))
