@@ -451,7 +451,7 @@ static void test_matrix() {
     int n = 0, bad = 0;
     auto go = [&](const A8Case& c, const std::string& tag) { const A8Res r = a8_case(c, tag); ++n; bad += !r.ok; return r; };
     // real rows against a band declared at 2048, three store dtypes, both a dtypes, padded pitch
-    const int Ms[] = { 1, 15, 511, 512, 513, 952, 1500, 2048 };
+    const int Ms[] = { 1, 15, 128, 129, 130, 253, 254, 255, 511, 512, 513, 952, 1500, 2048 };
     const uint32_t ydts[] = { RAD_BF16, RAD_F16, RAD_F32 };
     int i = 0;
     for (int M : Ms) {
@@ -480,9 +480,9 @@ static void test_matrix() {
         bad += !expect(oa.rc == RAD_OK && of.rc == RAD_OK && oa.y == of.y, "C M " + std::to_string(M) + ": the A8 row below the A8 threshold is not the f16 row's output");
     }
     // the GDN ssm_out input, [T, 48, 128] read as [T, 6144]
-    for (int M : { 600, 33 }) {
+    for (int M : { 600, 129, 33 }) {
         A8Case c;
-        c.m = 64; c.N = 256; c.K = 6144; c.r = Run{M, RAD_BF16, RAD_BF16, 0, true}; c.planes = M >= 512;
+        c.m = 64; c.N = 256; c.K = 6144; c.r = Run{M, RAD_BF16, RAD_BF16, 0, true}; c.planes = M >= EXL3I_A8_MIN_ROWS;
         go(c, "C ssm_out 3-D input M " + std::to_string(M));
     }
     // groups

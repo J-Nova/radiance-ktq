@@ -81,7 +81,7 @@ static int test_pre_v6() {
     };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 1, 3, 8, 512 })
+        for (int T : { 1, 3, 8, 129, 255, 512 })
             for (int form : { EXL3I_AQ_FORM_I8, EXL3I_AQ_FORM_XB }) {
                 if (T > 8 && form == EXL3I_AQ_FORM_XB) continue;
                 const int K = c.K, np = c.planes, xw = c.mode == 0 ? 2 * K : K;
@@ -162,7 +162,7 @@ static int test_pre(const char* r4d) {
                            { "silu_mul", 17408, 1, false }, { "mul", 6144, 1, false }, { "mul", 6144, 1, true } };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 1, 3, 8, 17, 128, 512, 600, 2048 }) {   // 1..128: rmsnorm's row over several workgroups
+        for (int T : { 1, 3, 8, 17, 128, 129, 253, 255, 512, 600, 2048 }) {   // 1..128: rmsnorm's row over several workgroups
             const int K = c.K, np = c.planes, xw = !std::strcmp(c.pre, "silu_mul") ? 2 * K : K;
             const int64_t rb = exl3i_aq_row_bytes(K, np);
             // x: N(0, 1)-ish bf16 with a few large features (the residual stream's), x2 a gate in (0, 1)
@@ -499,7 +499,7 @@ int main(int argc, char** argv) {
                            { "kda_5p", 4096, 2560, false, 4, 5 }, { "kda_6p", 4096, 2560, true, 4, 6 } };
     int n = 0;
     for (const Case& c : cases)
-        for (int T : { 512, 600, 2048 })
+        for (int T : { 129, 253, 255, 384, 512, 600, 2048 })
             for (int xbf : { 1, 0 }) {
                 const int m = 40, K = c.K, N = c.N, np = c.planes;
                 const int64_t rb = exl3i_aq_row_bytes(K, np), nkb = K / 128;

@@ -383,14 +383,15 @@ static const RadParam* params(int64_t M, int64_t N, int64_t K, const char* rate,
 }
 
 static void test_plan(void) {
-    const int64_t Ms[] = { 1, 511, 512, 513, 2048, 4096 };
+    const int64_t Ms[] = { 1, 16, 64, 65, 128, 129, 130, 511, 512, 2048, 4096 };
+    const int n_ms = (int)(sizeof Ms / sizeof Ms[0]);
     int s, i, bad = 0;
     int64_t worst = 0;
     printf("F arena (a8g128, one prefill step; MB = 2^20 B):\n  %-8s %6s %5s  %9s %9s %9s %7s %9s\n", "shape", "M", "mats",
            "aq MB", "sa MB", "plane MB", "chunks", "total MB");
     for (s = 0; s < N_TRUNK; ++s) {
-        int64_t prev_total = -1;
-        for (i = 0; i < 6; ++i) {
+        int64_t prev_total = -1, prev_hook = -1;
+        for (i = 0; i < n_ms; ++i) {
             const Shape* sh = &TRUNK[s];
             const int64_t M = Ms[i];
             Exl3iA8Plan p;
@@ -417,6 +418,8 @@ static void test_plan(void) {
             a.p = params(M, sh->N, sh->K, "4", "mad", "a8g128");
             a.n_p = 6;
             hook = exl3i_nt_scratch(&a);
+            if (prev_hook > hook) ++bad;   /* ks_scratch stays monotonic across 16->17 and 64->65 */
+            prev_hook = hook;
             {
                 Exl3iA8Plan q;
                 exl3i_a8_plan(M, sh->N, sh->K, sh->N % 256 == 0, 128, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &q);
@@ -427,7 +430,7 @@ static void test_plan(void) {
                 bad += hook < q.total || hook > (ks_max > q.total ? ks_max : q.total) || hook < p.total;
             }
             if (hook > worst) worst = hook;
-            if (M == 512 || M == 2048 || M == 4096)
+            if (M == 129 || M == 2048 || M == 4096)
                 printf("  %-8s %6lld %5d  %9.2f %9.2f %9.2f %7lld %9.2f%s\n", sh->name, (long long)M, p.mats,
                        p.aq_bytes / 1048576.0, p.sa_bytes / 1048576.0, p.w_bytes / 1048576.0,
                        (long long)((sh->N + p.chunk - 1) / p.chunk), p.total / 1048576.0,
@@ -449,8 +452,8 @@ static void test_plan(void) {
         bad += exl3i_nt_scratch(&a) != (2048LL * 2 * 17408 * 2 + 255) / 256 * 256 + EXL3R4D_T2_CHUNK_BYTES;
     }
     check(bad == 0, "F: the arena plan");
-    printf("F arena: %d trunk shapes x M {1, 511, 512, 513, 2048, 4096}, %d wrong; the largest scratch answer %.1f MB\n",
-           N_TRUNK, bad, worst / 1048576.0);
+    printf("F arena: %d trunk shapes x %d M points (1..4096 incl. 64/65/128/129/130), %d wrong; max scratch %.1f MB\n",
+           N_TRUNK, n_ms, bad, worst / 1048576.0);
 }
 
 /* ================================================================ G / H: dispatch and refusals through the rows */
@@ -522,12 +525,13 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
-    /* a8g128, every trunk shape, declared 4096: real rows 1 / 511 the f16 kernel, 512 / 513 / 2048 / 4096 the A8 path */
+    /* a8g128, every trunk shape, declared 4096: real rows 1 / 128 the f16 kernel, 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
         const Shape* sh = &TRUNK[s];
-        const int64_t Ts[] = { 1, 511, 512, 513, 2048, 4096 };
+        const int64_t Ts[] = { 1, 128, 129, 130, 255, 512, 2048, 4096 };
+        const int n_ts = (int)(sizeof Ts / sizeof Ts[0]);
         int i;
-        for (i = 0; i < 6; ++i, ++n) {
+        for (i = 0; i < n_ts; ++i, ++n) {
             const int64_t T = Ts[i];
             Exl3iA8Plan p;
             int ok;
@@ -593,8 +597,52 @@ static void test_dispatch(void) {
     check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 1, "G: pin A8_MIN_ROWS 16: f16 at 15 rows");
     free_ops(&o);
     exl3i_test_pin(EXL3I_PIN_A8_MIN_ROWS, 0);
-    printf("G dispatch: %d trunk launches (9 shapes x real rows 1 / 511 / 512 / 513 / 2048 / 4096, declared 4096), %d "
-           "wrong; a8t, a8g1024, multi-chunk, the threshold knob\n", n, bad);
+    /* R16 + a8g128 above EXL3I_A8_MIN_ROWS with small N or small chunk budget: row-sliced nt_pass succeeds */
+    {
+        const int64_t r16_Ts[] = { 129, 256, 300 };
+        for (int ti = 0; ti < 3; ++ti) {
+            const int64_t T = r16_Ts[ti], N = 512, K = 5120;
+            Ops or16;
+            RadArgs a;
+            make_ops(&or16, T, N, K, 64, 0, RAD_F32);
+            or16.t[1].dtype = EXL3I_DT_TILES_R16;
+            memset(&a, 0, sizeof a);
+            a.p = params(T, N, K, "4", "mad", "a8g128");
+            a.n_p = 6;
+            a.scratch_bytes = ra->scratch(&a);
+            or16.scratch = amalloc((size_t)a.scratch_bytes);
+            a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
+            reset_calls();
+            rc = ra->launch(&a, 0);
+            const int expect_slices = (int)((T + (EXL3I_A8_MIN_ROWS - 1) - 1) / (EXL3I_A8_MIN_ROWS - 1));
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1,
+                  "G: R16 + a8g128 at T >= 129 row-slices nt_pass cleanly");
+            free_ops(&or16);
+        }
+        /* Tight chunk budget (1 MB) on head-sized N at T = 129 must also succeed without RAD_E_SCRATCH */
+        exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 1);
+        {
+            const int64_t T = 129, N = 2048, K = 5120;
+            Ops or16;
+            RadArgs a;
+            make_ops(&or16, T, N, K, 64, 0, RAD_F32);
+            or16.t[1].dtype = EXL3I_DT_TILES_R16;
+            memset(&a, 0, sizeof a);
+            a.p = params(T, N, K, "4", "mad", "a8g128");
+            a.n_p = 6;
+            a.scratch_bytes = ra->scratch(&a);
+            or16.scratch = amalloc((size_t)a.scratch_bytes);
+            a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
+            reset_calls();
+            rc = ra->launch(&a, 0);
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 2 && last_nt.r16 == 1,
+                  "G: R16 + a8g128 with 1 MB chunk pin at T = 129 row-slices cleanly");
+            free_ops(&or16);
+        }
+        exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 0);
+    }
+    printf("G dispatch: %d trunk launches (9 shapes x real rows 1 / 128 / 129 / 130 / 255 / 512 / 2048 / 4096, declared 4096), %d "
+           "wrong; a8t, a8g1024, multi-chunk, threshold knob, R16 slicing\n", n, bad);
 }
 
 /* the engine's constraint match, for the rows' lists (RAD_C_IN: the value one of the space-separated words) */
@@ -763,8 +811,11 @@ static void test_aq(void) {
         /* no aq_planes: aq is not read, the op quantises itself */
         a.n_p = 6; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 1 || gemm_log[0].a_ld != 0; ++n;
-        /* below the A8 threshold, aq given: refused, nothing launched */
+        /* below the A8 threshold (128), aq given: refused; at threshold (129): accepted */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
+        t7[0].shape[0] = EXL3I_A8_MIN_ROWS; t7[5].shape[0] = EXL3I_A8_MIN_ROWS; t7[6].shape[0] = EXL3I_A8_MIN_ROWS;
+        reset_calls();
+        bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm < 1; ++n;
         t7[0].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[5].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[6].shape[0] = EXL3I_A8_MIN_ROWS - 1;
         reset_calls();
         bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[3] != 0; ++n;

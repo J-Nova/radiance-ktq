@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
             // the slices the shipped rule picks (nt.c ks_slices, repeated here for the report)
             const int nkb = s.K / 128, cbs_ = s.N / 128;
             std::vector<uint16_t> ks1;
-            for (int T : { 1, 4, 8, 16, 24, 32, 48, 64, 96, 128 }) {
+            for (int T : { 1, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 80, 96, 97, 128 }) {
                 const int wgs = cbs_ * (T > 16 ? (T + 63) / 64 : 1);   // a slice's workgroups (the slab form's rows of 64)
                 int ksn = ((T > 16 ? 320 : 512) + wgs - 1) / wgs;   // nt.c EXL3I_KS_WG_MT / EXL3I_KS_WG
                 ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : 2)), 32);   // EXL3I_KS_MT_BLOCKS
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
                 if (rel > 1.0 / 128 || !rep_ok || !row_ok) ++FAILS;
             }
             {   // the decode form over the rows rotated once (PREP at MT 1) vs GSCR's in-workgroup rotation: byte for byte
-                for (int T : { 1, 2, 4, 8, 16 }) {
+                for (int T : { 1, 2, 4, 8, 15, 16 }) {
                     const auto g = run(T, 0, 1, true, 1)[0], r = run(T, 0, 1, true, 2)[0];
                     if (g != r) {
                         ++FAILS;
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
                     }
                     return rf > 0 ? mx / rf : 0.0;
                 };
-                for (int T : { 2, 3, 4, 8, 16, 17, 24, 32, 48, 64, 96, 128 }) {
+                for (int T : { 2, 3, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 80, 96, 97, 128 }) {
                     if (T < EXL3I_AQ_I8V_MIN_ROWS) {   // below its rows the switch changes nothing
                         const bool same = run8(T, 1, 0, 1)[0] == run8(T, 2, 0, 1)[0];
                         std::printf("%-8s %5s %-7s %3d  INT8 VERIFY on == off (below EXL3I_AQ_I8V_MIN_ROWS)%s\n", s.name, rs.c_str(),
