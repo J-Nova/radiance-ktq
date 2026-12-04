@@ -15,11 +15,16 @@ Rows of the op `exl3i_dense` (radiance picks the path by the launch's real rows 
 | row | act | what it does |
 |-----|-----|--------------|
 | `exl3i_gemm_nt` | f16 / bf16 | the f16 WMMA kernel. Below 512 rows it is the whole linear; from 512 rows a two-pass prefill (T2: the decoded plane once per launch). |
-| `exl3i_gemm_nt_a8` | `a8t`, `a8g128`, `a8g256`, `a8g512`, `a8g1024` | the A8 path from 512 real rows: rows rotated and quantised to int8 once (actq), the trellis decoded once per column chunk into an int8 plane (wdec8), then radiance's i8a8 GEMM. Below 512 rows it falls back to the f16 row. mad at `a8g128` with 1 to 8 rows takes the byte-sum GEMV (`exl3i_mad.hip.h`). |
+| `exl3i_gemm_nt_a8` | `a8t`, `a8g128`, `a8g256`, `a8g512`, `a8g1024` | the A8 path from 129 real rows: rows rotated and quantised to int8 once (actq), the trellis decoded once per column chunk into an int8 plane (wdec8), then radiance's i8a8 GEMM. Below 129 rows it falls back to the f16 row. mad at `a8g128` with 1 to 8 rows takes the byte-sum GEMV (`exl3i_mad.hip.h`). |
 | `exl3i_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 6): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
 | `exl3i_rerank` | (head) | logit rerank against an exl3i head for the drafter's candidates (up to 256 a row). |
 | `embed_exl3i_gather` / `ref_embed_exl3i` | (token table) | the token embedding gathered from an exl3i trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
+
+INT8 VERIFY (opt-in, default off; tuning notes and measurements: `docs/PERFORMANCE.md`): with `EXL3I_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
+(the speculative verify at 3..16 sequences, short prompts) runs on the A8 path's int8 rows (`nt_pass_i8`: iu8 WMMA, the A8
+path's int sums, folded exactly a 128-feature block; the producers' AQ planes from 17 rows) instead of the f16 row -- int8
+activations, so another output. Unset, nothing changes (`test_ks` checks both).
 
 Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the linears, the A8 path and the token table). Any other
 codebook name is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding
@@ -55,7 +60,7 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
   rows no expert owns; an empty expert costs nothing, a long run is several units. The scratch holds the unit table and
   the rotated rows; nothing persists between launches (no counters).
 - **Activations: f16** (the input rotated to fp16, f16 WMMA) -- the shared stock schema carries no activation key; the
-  dense op's A8 path starts at 512 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts
+  dense op's A8 path starts at 129 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts
   is its own design (open).
 - **Numerics.** A row's arithmetic is the dense linear's (`rotate128`, one WMMA a 16 k ascending, `epilogue_block`).
   Against the host reference the device is within rounding, not byte-identical (the rotation's single rounding, WMMA sum

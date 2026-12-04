@@ -2,11 +2,11 @@
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
 //   bench_twopass EXL3I.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
-//                          [--cold]
+//                          [--cold] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
-//   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 512 rows, nt_pass below (what serving runs)
-//   a8x     the same with the A8_MIN_ROWS pin at 16: the A8 path at every M >= 16 (is the 512 threshold right?)
+//   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 129 rows, nt_pass below (what serving runs)
+//   a8x     the same with the A8_MIN_ROWS pin at 16: the A8 path at every M >= 16 (is the 129 threshold right?)
 //   a8q     codebook mad at M 1..8: the a8 row reading the producer's rows (AQ form xb, written by exl3i_actq once
 //           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
@@ -155,9 +155,9 @@ static Stat time_it(F&& f, int reps) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases] [--csv FILE]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
-    int reps = 20;
+    int reps = 20, KSPLIT = 0, DECPREP = 0, FUSEOFF = 0, I8V = 0;
     std::vector<int> Ms = { 2048 };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -170,6 +170,10 @@ int main(int argc, char** argv) {
         else if (a == "--csv") csvp = val();
         else if (a == "--cold") COLD = true;
         else if (a == "--burst") BURST = std::atoi(val().c_str());
+        else if (a == "--ksplit") KSPLIT = std::atoi(val().c_str());   // the EXL3I_PIN_KSPLIT pin: n K slices below 65 rows (1: unsplit)
+        else if (a == "--decprep") DECPREP = std::atoi(val().c_str());   // the EXL3I_PIN_DEC_PREP pin: 1 GSCR, 2 rows rotated once
+        else if (a == "--fuseoff") FUSEOFF = 1;   // the EXL3I_PIN_A8_FUSE_OFF pin: the A8 path's two passes (wdec8, then the GEMM)
+        else if (a == "--i8v") I8V = std::atoi(val().c_str());   // the EXL3I_PIN_INT8_VERIFY pin: 1 int8 rows at 17 .. 128 rows, 2 off
         else if (a == "--m") {   // one M or a list: 1,4,16
             const std::string v = val();
             Ms.clear();
@@ -187,6 +191,10 @@ int main(int argc, char** argv) {
     if (m < 0) { std::fprintf(stderr, "rate %s: not an exl3i rate\n", rate.c_str()); return 2; }
     auto has = [](const std::string& list, const char* x) { return list.empty() || ("," + list + ",").find(std::string(",") + x + ",") != std::string::npos; };
     open_plugin(argv[1]);
+    if (KSPLIT > 0) test_pin(EXL3I_PIN_KSPLIT, KSPLIT);
+    if (DECPREP > 0) test_pin(EXL3I_PIN_DEC_PREP, DECPREP);
+    if (FUSEOFF) test_pin(EXL3I_PIN_A8_FUSE_OFF, 1);
+    if (I8V > 0) test_pin(EXL3I_PIN_INT8_VERIFY, I8V);
     hipDeviceProp_t prop;
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     const int cbi = exl3i_codebook_from_name(CB.c_str());

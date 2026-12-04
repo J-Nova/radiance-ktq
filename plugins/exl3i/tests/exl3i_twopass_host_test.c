@@ -383,14 +383,15 @@ static const RadParam* params(int64_t M, int64_t N, int64_t K, const char* rate,
 }
 
 static void test_plan(void) {
-    const int64_t Ms[] = { 1, 511, 512, 513, 2048, 4096 };
+    const int64_t Ms[] = { 1, 16, 64, 65, 128, 129, 130, 511, 512, 2048, 4096 };
+    const int n_ms = (int)(sizeof Ms / sizeof Ms[0]);
     int s, i, bad = 0;
     int64_t worst = 0;
     printf("F arena (a8g128, one prefill step; MB = 2^20 B):\n  %-8s %6s %5s  %9s %9s %9s %7s %9s\n", "shape", "M", "mats",
            "aq MB", "sa MB", "plane MB", "chunks", "total MB");
     for (s = 0; s < N_TRUNK; ++s) {
-        int64_t prev_total = -1;
-        for (i = 0; i < 6; ++i) {
+        int64_t prev_total = -1, prev_hook = -1;
+        for (i = 0; i < n_ms; ++i) {
             const Shape* sh = &TRUNK[s];
             const int64_t M = Ms[i];
             Exl3iA8Plan p;
@@ -417,15 +418,19 @@ static void test_plan(void) {
             a.p = params(M, sh->N, sh->K, "4", "mad", "a8g128");
             a.n_p = 6;
             hook = exl3i_nt_scratch(&a);
+            if (prev_hook > hook) ++bad;   /* ks_scratch stays monotonic across 16->17 and 64->65 */
+            prev_hook = hook;
             {
                 Exl3iA8Plan q;
                 exl3i_a8_plan(M, sh->N, sh->K, sh->N % 256 == 0, 128, EXL3I_A8_CHUNK_BYTES, EXL3I_A8_MIN_ROWS, &q);
-                /* at M <= 16 the decode form's K split (KS) adds its partial sums, at most 32 slices of M x N f32 */
-                bad += M > 16 ? hook != q.total || hook < p.total
-                              : hook < q.total || hook > q.total + 32LL * M * sh->N * 4 || hook < p.total;
+                /* the K split (KS, up to EXL3I_KS_MAX_ROWS rows) adds its partial sums past the rows' region at the band's
+                 * splittable rows Tk = min(M, EXL3I_KS_MAX_ROWS): at most 32 slices of Tk x N f32 */
+                const int64_t Tk = M < EXL3I_KS_MAX_ROWS ? M : EXL3I_KS_MAX_ROWS;
+                const int64_t ks_max = exl3i_a8_align(Tk * 2 * sh->K * 2) + 32LL * Tk * sh->N * 4;
+                bad += hook < q.total || hook > (ks_max > q.total ? ks_max : q.total) || hook < p.total;
             }
             if (hook > worst) worst = hook;
-            if (M == 512 || M == 2048 || M == 4096)
+            if (M == 129 || M == 2048 || M == 4096)
                 printf("  %-8s %6lld %5d  %9.2f %9.2f %9.2f %7lld %9.2f%s\n", sh->name, (long long)M, p.mats,
                        p.aq_bytes / 1048576.0, p.sa_bytes / 1048576.0, p.w_bytes / 1048576.0,
                        (long long)((sh->N + p.chunk - 1) / p.chunk), p.total / 1048576.0,
@@ -447,8 +452,8 @@ static void test_plan(void) {
         bad += exl3i_nt_scratch(&a) != (2048LL * 2 * 17408 * 2 + 255) / 256 * 256 + EXL3R4D_T2_CHUNK_BYTES;
     }
     check(bad == 0, "F: the arena plan");
-    printf("F arena: %d trunk shapes x M {1, 511, 512, 513, 2048, 4096}, %d wrong; the largest scratch answer %.1f MB\n",
-           N_TRUNK, bad, worst / 1048576.0);
+    printf("F arena: %d trunk shapes x %d M points (1..4096 incl. 64/65/128/129/130), %d wrong; max scratch %.1f MB\n",
+           N_TRUNK, n_ms, bad, worst / 1048576.0);
 }
 
 /* ================================================================ G / H: dispatch and refusals through the rows */
@@ -520,12 +525,13 @@ static void test_dispatch(void) {
     rc = run(rf, 2048, 511, 5120, 17408, "4", 64, "mad", "f16", 0, RAD_BF16, -1, &o);
     check(rc == RAD_OK && n_nt[3] == 1 && last_nt.g.raw == 0, "G: f16 at 511 rows: nt_pass");
     free_ops(&o);
-    /* a8g128, every trunk shape, declared 4096: real rows 1 / 511 the f16 kernel, 512 / 513 / 2048 / 4096 the A8 path */
+    /* a8g128, every trunk shape, declared 4096: real rows 1 / 128 the f16 kernel, 129 / 130 / 255 / 512 / 2048 / 4096 the A8 path */
     for (s = 0; s < N_TRUNK; ++s) {
         const Shape* sh = &TRUNK[s];
-        const int64_t Ts[] = { 1, 511, 512, 513, 2048, 4096 };
+        const int64_t Ts[] = { 1, 128, 129, 130, 255, 512, 2048, 4096 };
+        const int n_ts = (int)(sizeof Ts / sizeof Ts[0]);
         int i;
-        for (i = 0; i < 6; ++i, ++n) {
+        for (i = 0; i < n_ts; ++i, ++n) {
             const int64_t T = Ts[i];
             Exl3iA8Plan p;
             int ok;
@@ -591,8 +597,61 @@ static void test_dispatch(void) {
     check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 1, "G: pin A8_MIN_ROWS 16: f16 at 15 rows");
     free_ops(&o);
     exl3i_test_pin(EXL3I_PIN_A8_MIN_ROWS, 0);
-    printf("G dispatch: %d trunk launches (9 shapes x real rows 1 / 511 / 512 / 513 / 2048 / 4096, declared 4096), %d "
-           "wrong; a8t, a8g1024, multi-chunk, the threshold knob\n", n, bad);
+    /* R16 + a8g128 above EXL3I_A8_MIN_ROWS: fits in 1 launch when scratch holds region_bytes(T, K),
+     * and row-slices cleanly into <= (EXL3I_A8_MIN_ROWS - 1) chunks when scratch is smaller. */
+    {
+        struct { int64_t T, N, K; int want_multi; } r16_cases[] = {
+            { 129,  512,  5120, 0 },
+            { 300,  512,  5120, 1 },
+            { 3072, 5120, 17408, 1 },
+        };
+        for (int ti = 0; ti < 3; ++ti) {
+            const int64_t T = r16_cases[ti].T, N = r16_cases[ti].N, K = r16_cases[ti].K;
+            Ops or16;
+            RadArgs a;
+            make_ops(&or16, T, N, K, 64, 0, RAD_F32);
+            or16.t[1].dtype = EXL3I_DT_TILES_R16;
+            memset(&a, 0, sizeof a);
+            a.p = params(T, N, K, "4", "mad", "a8g128");
+            a.n_p = 6;
+            a.scratch_bytes = ra->scratch(&a);
+            or16.scratch = amalloc((size_t)a.scratch_bytes);
+            a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
+            reset_calls();
+            rc = ra->launch(&a, 0);
+            const int64_t reg = (T * 2 * K * 2 + 255) / 256 * 256;
+            const int expect_slices = a.scratch_bytes < reg
+                ? (int)((T + (EXL3I_A8_MIN_ROWS - 1) - 1) / (EXL3I_A8_MIN_ROWS - 1))
+                : 1;
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == expect_slices && last_nt.r16 == 1 &&
+                  (!r16_cases[ti].want_multi || n_nt[3] > 1),
+                  "G: R16 + a8g128 at T >= 129 row-slices nt_pass cleanly");
+            free_ops(&or16);
+        }
+        /* Tight chunk budget (1 MB) on head-sized N at T = 256 forces slicing without RAD_E_SCRATCH */
+        exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 1);
+        {
+            const int64_t T = 256, N = 248320, K = 5120;
+            Ops or16;
+            RadArgs a;
+            make_ops(&or16, T, N, K, 64, 0, RAD_F32);
+            or16.t[1].dtype = EXL3I_DT_TILES_R16;
+            memset(&a, 0, sizeof a);
+            a.p = params(T, N, K, "4", "mad", "a8g128");
+            a.n_p = 6;
+            a.scratch_bytes = ra->scratch(&a);
+            or16.scratch = amalloc((size_t)a.scratch_bytes);
+            a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
+            reset_calls();
+            rc = ra->launch(&a, 0);
+            check(rc == RAD_OK && n_actq == 0 && n_nt[3] == 2 && last_nt.r16 == 1,
+                  "G: R16 + a8g128 with 1 MB chunk pin at T = 256 row-slices cleanly");
+            free_ops(&or16);
+        }
+        exl3i_test_pin(EXL3I_PIN_A8_CHUNK_MB, 0);
+    }
+    printf("G dispatch: %d trunk launches (9 shapes x real rows 1 / 128 / 129 / 130 / 255 / 512 / 2048 / 4096, declared 4096), %d "
+           "wrong; a8t, a8g1024, multi-chunk, threshold knob, R16 slicing\n", n, bad);
 }
 
 /* the engine's constraint match, for the rows' lists (RAD_C_IN: the value one of the space-separated words) */
@@ -665,9 +724,9 @@ static void test_refusals(void) {
     rc = run(ra, 1024, 4096, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
     check(rc == RAD_E_SCRATCH && n_actq + n_nt[3] == 0, "H: rows past the scratch's refused");
     free_ops(&o);
-    /* a declared band under the threshold has no A8 arena; a launch of 512 rows in it is refused */
-    rc = run(ra, 511, 512, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
-    check(rc == RAD_E_SCRATCH, "H: 512 rows in a band declared at 511 refused");
+    /* a declared band under the threshold has no A8 arena; a launch of the threshold's rows in it is refused */
+    rc = run(ra, EXL3I_A8_MIN_ROWS - 1, EXL3I_A8_MIN_ROWS, 5120, 5120, "4", 64, "mad", "a8g128", 0, RAD_BF16, -1, &o);
+    check(rc == RAD_E_SCRATCH, "H: the A8 threshold's rows in a band declared one row under it refused");
     free_ops(&o);
     /* the stacked seam with N % 256 */
     rc = run(ra, 2048, 2048, 384, 5120, "4", 64, "mad", "a8g128", 1, RAD_BF16, -1, &o);
@@ -761,9 +820,13 @@ static void test_aq(void) {
         /* no aq_planes: aq is not read, the op quantises itself */
         a.n_p = 6; reset_calls();
         bad += ra->launch(&a, 0) != RAD_OK || n_actq != 1 || gemm_log[0].a_ld != 0; ++n;
-        /* 511 rows: below the A8 threshold, aq given: refused, nothing launched */
+        /* below the A8 threshold (128), aq given: refused; at threshold (129): accepted */
         a.n_p = 8; pp[7] = (RadParam)RAD_INT("aq_planes", np);
-        t7[0].shape[0] = 511; t7[5].shape[0] = 511; t7[6].shape[0] = 511; reset_calls();
+        t7[0].shape[0] = EXL3I_A8_MIN_ROWS; t7[5].shape[0] = EXL3I_A8_MIN_ROWS; t7[6].shape[0] = EXL3I_A8_MIN_ROWS;
+        reset_calls();
+        bad += ra->launch(&a, 0) != RAD_OK || n_actq != 0 || n_gemm < 1; ++n;
+        t7[0].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[5].shape[0] = EXL3I_A8_MIN_ROWS - 1; t7[6].shape[0] = EXL3I_A8_MIN_ROWS - 1;
+        reset_calls();
         bad += ra->launch(&a, 0) != RAD_E_SHAPE || n_actq != 0 || n_gemm != 0 || n_nt[3] != 0; ++n;
         /* ... and without aq there the f16 path as before */
         t7[6].data = 0; reset_calls();
@@ -964,13 +1027,14 @@ static void test_mad(void) {
         snprintf(msg, sizeof msg, "M: act %s with mad: exactly one row", acts[i]);
         check(row_takes(rf, "mad", acts[i]) + row_takes(ra, "mad", acts[i]) == 1, msg);
     }
-    /* dispatch: a8g128 1 .. 8 rows the byte-sum GEMV (KS past its rows), 9 .. 511 nt_pass (mad's), 512+ the A8 path */
+    /* dispatch: a8g128 1 .. 8 rows the byte-sum GEMV (KS past its rows), 9 .. EXL3I_A8_MIN_ROWS - 1 nt_pass (mad's), from
+     * EXL3I_A8_MIN_ROWS the A8 path */
     {
         int bad = 0, n = 0, si;
         for (si = 0; si < N_TRUNK; ++si) {
             const Shape* sh = &TRUNK[si];
             for (i = 1; i <= 10; ++i, ++n) {
-                const int64_t T = i <= 8 ? i : i == 9 ? 9 : 511;
+                const int64_t T = i <= 8 ? i : i == 9 ? 9 : EXL3I_A8_MIN_ROWS - 1;
                 int ok;
                 rc = run(ra, T <= 8 ? 8 : T, T, sh->N, sh->K, "2", 32, "mad", "a8g128", sh->stacked, RAD_BF16, -1, &o);
                 if (T <= 2) {   /* the GEMV by itself: T 1, and T 2 below K4 (rate 2 here: past K2 only head-sized N) */
@@ -989,7 +1053,7 @@ static void test_mad(void) {
                 free_ops(&o);
             }
         }
-        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 / 2 rows below K4, nt_pass at 3 .. 511) at every trunk shape");
+        check(bad == 0, "M: mad a8g128 dispatch (GEMV at 1 / 2 rows below K4, nt_pass at 3 .. A8_MIN_ROWS - 1) at every trunk shape");
         printf("M dispatch: %d launches, %d wrong\n", n, bad);
     }
     rc = run(ra, 4096, 2048, 34816, 5120, "2.625", 42, "mad", "a8g128", 1, RAD_BF16, -1, &o);

@@ -218,7 +218,6 @@ static __device__ __forceinline__ void exl3i_mad_gemv_body(const Exl3iGemm& q, f
 
 template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256)
-__attribute__((amdgpu_waves_per_eu((TT >= 4 || R::NW == 3) ? 6 : 8, (TT >= 4 || R::NW == 3) ? 6 : 8)))
 exl3i_mad_gemv_kernel(Exl3iGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
