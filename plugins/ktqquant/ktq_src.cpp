@@ -1,5 +1,5 @@
-/* exl3_src.cpp -- see exl3_src.h. */
-#include "exl3_src.h"
+/* ktq_src.cpp -- see ktq_src.h. */
+#include "ktq_src.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace exl3 {
+namespace ktq {
 
 /* ================================================================== JSON */
 
@@ -332,11 +332,11 @@ Source* Source::open(const std::string& dir, std::string* why) {
     }
     const Json* qc = cfg.get("quantization_config");
     const Json* qm = qc ? qc->get("quant_method") : nullptr;
-    if (!qm || qm->kind != Json::Str || qm->str != "exl3") {
+    if (!qm || qm->kind != Json::Str || (qm->str != "exl3" && qm->str != "ktq")) {
         if (why)
-            *why = "src=" + dir + " is not an EXL3 checkpoint: its config.json has "
+            *why = "src=" + dir + " is not an EXL3/KTQ checkpoint: its config.json has "
                    "quantization_config.quant_method " +
-                   (qm && qm->kind == Json::Str ? "'" + qm->str + "'" : "absent") + ", not 'exl3'";
+                   (qm && qm->kind == Json::Str ? "'" + qm->str + "'" : "absent") + ", not 'exl3' or 'ktq'";
         return nullptr;
     }
     auto nested = [&](const char* key) -> const Json* {
@@ -684,4 +684,4 @@ bool Source::read_npy_i64_cached(const std::string& path,
     return true;
 }
 
-}  // namespace exl3
+}  // namespace ktq

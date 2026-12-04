@@ -1,15 +1,15 @@
-# nemotron-3.5-bolt-74b-a9b-exl3.recipe -- NVIDIA Nemotron-3.5-Bolt-74B-A9B (nemotron_h_omni /
-# nemotron_h_puzzle) over an EXL3-V3 output level <level>.
+# nemotron-3.5-bolt-74b-a9b-ktq.recipe -- NVIDIA Nemotron-3.5-Bolt-74B-A9B (nemotron_h_omni /
+# nemotron_h_puzzle) over an KTQ output level <level>.
 #
-#   tools/exl3_level_stamp.py <level>        # once, before converting
-#   tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe <level> <checkpoint>
+#   tools/ktq_level_stamp.py <level>        # once, before converting
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> [--draft-model <lilicorr-checkpoint>] \
-#       --recipe plugins/exl3quant/recipes/nemotron-3.5-bolt-74b-a9b-exl3.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       -o nemotron-3.5-bolt-74b-a9b-exl3.rad
+#       --recipe plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o nemotron-3.5-bolt-74b-a9b-ktq.rad
 #
-# Quantized as exl3i (codebook mad):
+# Quantized as ktqi (codebook mad):
 # - Mamba-2 projections: ssm_in_z, ssm_in_xbc (from in_proj_z/xbc or sliced in_proj), ssm_out.
 # - NoPE attention projections: attn_q, attn_k, attn_v, attn_output.
 # - Latent MoE projections: ffn_latent_in, ffn_latent_out, routed ffn_up_exps and ffn_down_exps,
@@ -22,21 +22,21 @@
 # - C-RADIO vision and video tower (omit v.* rules for a text-only container).
 # - LiLiCorr drafter linears (block FP8) and correlator weights when --draft-model is passed.
 
-# -- EXL3-V3 trunk, shared expert, and routed experts (from <level>)
-blk.*.ssm_in_z.weight             exl3i  src=<level> codebook=mad
-blk.*.ssm_in_xbc.weight           exl3i  src=<level> codebook=mad
-blk.*.ssm_out.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_q.weight               exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight               exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight               exl3i  src=<level> codebook=mad
-blk.*.attn_output.weight          exl3i  src=<level> codebook=mad
-blk.*.ffn_latent_in.weight        exl3i  src=<level> codebook=mad
-blk.*.ffn_latent_out.weight       exl3i  src=<level> codebook=mad
-blk.*.ffn_up_shexp.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_down_shexp.weight       exl3i  src=<level> codebook=mad
-blk.*.ffn_up_exps.*.weight        exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight      exl3i  src=<level> codebook=mad
-output.weight                     exl3i  src=<level> codebook=mad
+# -- KTQ trunk, shared expert, and routed experts (from <level>)
+blk.*.ssm_in_z.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_in_xbc.weight           ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight          ktqi  src=<level> codebook=mad
+blk.*.ffn_latent_in.weight        ktqi  src=<level> codebook=mad
+blk.*.ffn_latent_out.weight       ktqi  src=<level> codebook=mad
+blk.*.ffn_up_shexp.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down_shexp.weight       ktqi  src=<level> codebook=mad
+blk.*.ffn_up_exps.*.weight        ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight      ktqi  src=<level> codebook=mad
+output.weight                     ktqi  src=<level> codebook=mad
 
 # -- Plain BF16 / F32 trunk weights from the checkpoint
 blk.*.attn_norm.weight            cast   dtype=f32

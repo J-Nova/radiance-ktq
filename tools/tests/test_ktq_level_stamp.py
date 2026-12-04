@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host unit tests for tools/exl3_level_stamp.py."""
+"""Host unit tests for tools/ktq_level_stamp.py."""
 
 import json
 import subprocess
@@ -10,12 +10,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
-STAMPER = TOOLS_DIR / "exl3_level_stamp.py"
+STAMPER = TOOLS_DIR / "ktq_level_stamp.py"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import exl3_level_stamp  # noqa: E402
+import ktq_level_stamp  # noqa: E402
 
 
 def _run_cli(*args):
@@ -28,29 +28,29 @@ def _run_cli(*args):
     )
 
 
-class Exl3LevelStampTest(unittest.TestCase):
+class KtqLevelStampTest(unittest.TestCase):
     def test_agrees_formats(self):
-        mad_a = exl3_level_stamp.MAD_A
-        mad_b = exl3_level_stamp.MAD_B
+        mad_a = ktq_level_stamp.MAD_A
+        mad_b = ktq_level_stamp.MAD_B
 
-        self.assertTrue(exl3_level_stamp.agrees([{"args": {"codebook": "mad"}}]))
+        self.assertTrue(ktq_level_stamp.agrees([{"args": {"codebook": "mad"}}]))
         self.assertTrue(
-            exl3_level_stamp.agrees(
+            ktq_level_stamp.agrees(
                 [{"args": {"codebook": "mad", "mad_a": mad_a, "mad_b": mad_b}}]
             )
         )
         self.assertTrue(
-            exl3_level_stamp.agrees(
+            ktq_level_stamp.agrees(
                 [{"args": {"codebook": "mad", "mad": {"a": "0xd0474b", "b": "0x2545f491"}}}]
             )
         )
         self.assertTrue(
-            exl3_level_stamp.agrees(
+            ktq_level_stamp.agrees(
                 [{"args": {"codebook": "hash", "hash": "d0474b-2545f491"}}]
             )
         )
         self.assertTrue(
-            exl3_level_stamp.agrees(
+            ktq_level_stamp.agrees(
                 [
                     {"args": {"codebook": "other"}},
                     {"args": {"codebook": "hash", "hash": "d0474b-2545f491"}},
@@ -75,7 +75,7 @@ class Exl3LevelStampTest(unittest.TestCase):
             [{"args": {"codebook": "mad", "mad_a": True, "mad_b": mad_b}}],
         ]
         for s in bad_stamps:
-            self.assertFalse(exl3_level_stamp.agrees(s), f"expected False for {s!r}")
+            self.assertFalse(ktq_level_stamp.agrees(s), f"expected False for {s!r}")
 
     def test_cli_stamp_idempotent_atomic_and_config_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -90,7 +90,7 @@ class Exl3LevelStampTest(unittest.TestCase):
             stamp_path = lvl / "stamp.json"
             self.assertTrue(stamp_path.is_file())
             stamp_data = json.loads(stamp_path.read_text(encoding="utf-8"))
-            self.assertTrue(exl3_level_stamp.agrees(stamp_data))
+            self.assertTrue(ktq_level_stamp.agrees(stamp_data))
             self.assertEqual([p.name for p in lvl.glob(".stamp.json.*")], [])
 
             # Re-running is idempotent.

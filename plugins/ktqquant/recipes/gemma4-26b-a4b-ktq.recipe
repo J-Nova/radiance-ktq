@@ -1,15 +1,15 @@
-# gemma4-26b-a4b-exl3.recipe -- Gemma 4 26B-A4B (padded: experts 768, dense arm 2560) over an
-# EXL3-V3 output level <level>.
+# gemma4-26b-a4b-ktq.recipe -- Gemma 4 26B-A4B (padded: experts 768, dense arm 2560) over an
+# KTQ output level <level>.
 #
-#   python3 -B -I tools/exl3_level_stamp.py <level>        # once, before converting
-#   python3 -B -I tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/gemma4-26b-a4b-exl3.recipe <level> <checkpoint>
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/gemma4-26b-a4b-ktq.recipe <level> <checkpoint>
 #   rad-convert <padded-checkpoint> [--draft-model <dflash-checkpoint>] \
-#       --recipe plugins/exl3quant/recipes/gemma4-26b-a4b-exl3.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       --max-ctx 262144 -o gemma4-26b-a4b-exl3.rad
+#       --recipe plugins/ktqquant/recipes/gemma4-26b-a4b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --max-ctx 262144 -o gemma4-26b-a4b-ktq.rad
 #
-# Quantized as exl3i (codebook mad, from <level>):
+# Quantized as ktqi (codebook mad, from <level>):
 # - Trunk attention (attn_q, attn_k, attn_v, attn_o) and dense MLP arm (ffn_gate_up, ffn_down).
 #   Full layers (every 6th) use attention_k_eq_v and have no v_proj; attn_v matches nothing there.
 # - Routed experts: gate_proj + up_proj stacked per expert into ffn_gate_up_exps, and down_proj
@@ -20,15 +20,15 @@
 # - Vision and video tower (omit v.* rules for a text-only container).
 # - DFlash drafter linears (int8 group-128) and norms (F32) when --draft-model is passed.
 
-# -- EXL3-V3 trunk, dense arm, and routed experts (from <level>)
-blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_o.weight              exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_down.weight            exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
+# -- KTQ trunk, dense arm, and routed experts (from <level>)
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_o.weight              ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
 
 # -- Tied head (int8) and plain BF16 trunk weights from the checkpoint
 output.weight                    rtn    codes=i8 group=128 scale=bf16 clamp=sym

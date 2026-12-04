@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host unit tests for tools/exl3_recipe_check.py."""
+"""Host unit tests for tools/ktq_recipe_check.py."""
 
 import json
 import subprocess
@@ -10,13 +10,13 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
-CHECKER = TOOLS_DIR / "exl3_recipe_check.py"
-RECIPES_DIR = REPO_ROOT / "plugins" / "exl3quant" / "recipes"
+CHECKER = TOOLS_DIR / "ktq_recipe_check.py"
+RECIPES_DIR = REPO_ROOT / "plugins" / "ktqquant" / "recipes"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import exl3_recipe_check  # noqa: E402
+import ktq_recipe_check  # noqa: E402
 
 
 def _roles(base):
@@ -194,10 +194,10 @@ def _nemotronh_recipe_draft_ckpt():
     ]
 
 
-class Exl3RecipeCheckTest(unittest.TestCase):
+class KtqRecipeCheckTest(unittest.TestCase):
     def test_default_recipe_path_exists(self):
-        recipe, arch, lvl, ckpt = exl3_recipe_check.parse_args(
-            ["exl3_recipe_check.py", "lvl_dir", "ckpt_dir"]
+        recipe, arch, lvl, ckpt = ktq_recipe_check.parse_args(
+            ["ktq_recipe_check.py", "lvl_dir", "ckpt_dir"]
         )
         self.assertEqual(arch, "auto")
         self.assertEqual(lvl, "lvl_dir")
@@ -205,49 +205,49 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         resolved = Path(recipe).resolve()
         self.assertEqual(
             resolved,
-            (RECIPES_DIR / "ornith-15-35b-a3b-exl3-k4.recipe").resolve(),
+            (RECIPES_DIR / "ornith-15-35b-a3b-ktq-k4.recipe").resolve(),
         )
         self.assertTrue(resolved.is_file(), f"missing default recipe: {resolved}")
 
     def test_detect_layout_and_arch_cli(self):
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 [], ["language_model.backbone.layers.0.norm.weight"]
             ),
             ("nemotronh", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 ["backbone.layers.0.mixer.q_proj.trellis"], []
             ),
             ("nemotronh", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout([], ["language_model.lm_head.weight"]),
+            ktq_recipe_check.detect_layout([], ["language_model.lm_head.weight"]),
             ("nemotronh", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 ["model.layers.47.eh_proj.trellis"],
                 ["model.layers.0.input_layernorm.weight"],
             ),
             ("ling", 47),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 [],
                 ["model.layers.0.input_layernorm.weight", "model.layers.40.enorm.weight"],
             ),
             ("ling", 40),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 [], ["model.language_model.layers.0.input_layernorm.weight"]
             ),
             ("qwen35", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout([], [], arch="nemotronh"),
+            ktq_recipe_check.detect_layout([], [], arch="nemotronh"),
             ("nemotronh", None),
         )
 
@@ -273,7 +273,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("auto|qwen35|ling|nemotronh", help_res.stderr)
 
     def test_nemotronh_omni_full_recipe_split_mamba(self):
-        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
         level_tensors = _nemotronh_level()
         ckpt_tensors = (
             _nemotronh_trunk_ckpt(head=None)
@@ -293,25 +293,25 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("blk.*.ssm_norm.weight             cast   ->   1 tensor(s) from the checkpoint", res.stdout)
 
     def test_nemotronh_fused_in_proj_level_and_split_dt_ckpt(self):
-        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
         level_tensors = _nemotronh_level(fused_in_proj=True)
         ckpt_tensors = _nemotronh_trunk_ckpt(head=None, split_dt=True)
         with tempfile.TemporaryDirectory() as tmp:
             lvl, ckpt = _write_pair(tmp, level_tensors, ckpt_tensors)
             res = _run_cli("--recipe", str(recipe), lvl, ckpt)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        self.assertIn("blk.*.ssm_in_z.weight             exl3i  ->   3 tensor(s) from the level", res.stdout)
-        self.assertIn("blk.*.ssm_in_xbc.weight           exl3i  ->   0 tensor(s) from the level", res.stdout)
+        self.assertIn("blk.*.ssm_in_z.weight             ktqi   ->   3 tensor(s) from the level", res.stdout)
+        self.assertIn("blk.*.ssm_in_xbc.weight           ktqi   ->   0 tensor(s) from the level", res.stdout)
         self.assertIn("blk.*.ssm_dt.weight               cast   ->   1 tensor(s) from the checkpoint", res.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
-        dt_globs = exl3_recipe_check.exl3_globs("blk.*.ssm_dt.weight", layout="nemotronh")
+        dt_globs = ktq_recipe_check.ktq_globs("blk.*.ssm_dt.weight", layout="nemotronh")
         self.assertIn("language_model.backbone.layers.*.mixer.in_proj_dt.trellis", dt_globs)
         self.assertIn("backbone.layers.*.mixer.in_proj.trellis", dt_globs)
 
     def test_nemotronh_text_only_puzzle_layout(self):
-        full_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        full_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
         level_tensors = _nemotronh_level(prefix="backbone.layers", head="lm_head")
         ckpt_tensors = _nemotronh_trunk_ckpt(prefix="backbone", head=None)
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,7 +337,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_text.stdout)
 
     def test_nemotronh_bf16_head_and_shared_experts(self):
-        base_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        base_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
         replaced = []
         for line in base_recipe.read_text(encoding="utf-8").splitlines():
             if line.startswith("output.weight "):
@@ -370,22 +370,22 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
         for pat in ("dflash.draft_head.weight", "dflash.rerank_head.weight"):
-            globs = exl3_recipe_check.ckpt_globs(pat, layout="nemotronh")
+            globs = ktq_recipe_check.ckpt_globs(pat, layout="nemotronh")
             self.assertEqual(globs, ["language_model.lm_head.weight", "lm_head.weight"])
 
     def test_lilicorr_complete_tensor_map(self):
-        # All 24 top-level keys + 10 per-layer keys from rad_block_lilicorr_exl3.h.
-        self.assertEqual(len(exl3_recipe_check.CKPT_MAP_LILICORR), 24)
-        self.assertEqual(len(exl3_recipe_check.CKPT_MAP_LILICORR_BLK), 10)
-        self.assertEqual(len(exl3_recipe_check.CKPT_MAP_RADIO), 6)
-        self.assertEqual(len(exl3_recipe_check.CKPT_MAP_RADIO_BLK), 12)
+        # All 24 top-level keys + 10 per-layer keys from rad_block_lilicorr_ktq.h.
+        self.assertEqual(len(ktq_recipe_check.CKPT_MAP_LILICORR), 24)
+        self.assertEqual(len(ktq_recipe_check.CKPT_MAP_LILICORR_BLK), 10)
+        self.assertEqual(len(ktq_recipe_check.CKPT_MAP_RADIO), 6)
+        self.assertEqual(len(ktq_recipe_check.CKPT_MAP_RADIO_BLK), 12)
 
-        rule_patterns = list(exl3_recipe_check.CKPT_MAP_LILICORR.keys()) + [
-            "dflash.lili.blk.*." + k for k in exl3_recipe_check.CKPT_MAP_LILICORR_BLK
+        rule_patterns = list(ktq_recipe_check.CKPT_MAP_LILICORR.keys()) + [
+            "dflash.lili.blk.*." + k for k in ktq_recipe_check.CKPT_MAP_LILICORR_BLK
         ]
         ckpt_tensors = []
         for pat in rule_patterns:
-            for g in exl3_recipe_check.ckpt_globs(pat, layout="nemotronh"):
+            for g in ktq_recipe_check.ckpt_globs(pat, layout="nemotronh"):
                 ckpt_tensors.append(g.replace("*", "0"))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,27 +401,27 @@ class Exl3RecipeCheckTest(unittest.TestCase):
 
     def test_cross_arch_expert_refusals_and_missing_radio(self):
         with self.assertRaises(SystemExit):
-            exl3_recipe_check.exl3_globs("blk.*.ffn_gate_up_exps.*.weight", layout="nemotronh")
+            ktq_recipe_check.ktq_globs("blk.*.ffn_gate_up_exps.*.weight", layout="nemotronh")
         with self.assertRaises(SystemExit):
-            exl3_recipe_check.exl3_globs("blk.*.ffn_up_exps.*.weight", layout="qwen35")
+            ktq_recipe_check.ktq_globs("blk.*.ffn_up_exps.*.weight", layout="qwen35")
         with self.assertRaises(SystemExit):
-            exl3_recipe_check.exl3_globs("blk.*.ffn_up_exps.*.weight", layout="ling")
+            ktq_recipe_check.ktq_globs("blk.*.ffn_up_exps.*.weight", layout="ling")
         with self.assertRaises(SystemExit):
-            exl3_recipe_check.ckpt_globs("v.prefix.weight", layout="qwen35")
+            ktq_recipe_check.ckpt_globs("v.prefix.weight", layout="qwen35")
 
         self.assertEqual(
-            exl3_recipe_check.ckpt_globs("v.blk.*.fc1.weight", layout="qwen35"),
+            ktq_recipe_check.ckpt_globs("v.blk.*.fc1.weight", layout="qwen35"),
             ["model.visual.blocks.*.mlp.linear_fc1.weight"],
         )
         self.assertEqual(
-            exl3_recipe_check.ckpt_globs("v.blk.*.fc1.weight", layout="nemotronh"),
+            ktq_recipe_check.ckpt_globs("v.blk.*.fc1.weight", layout="nemotronh"),
             ["vision_model.radio_model.model.blocks.*.mlp.fc1.weight"],
         )
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_recipe = Path(tmp) / "bad-exp.recipe"
             bad_recipe.write_text(
-                "blk.*.ffn_gate_up_exps.*.weight exl3i src=<level> codebook=mad\n",
+                "blk.*.ffn_gate_up_exps.*.weight ktqi src=<level> codebook=mad\n",
                 encoding="utf-8",
             )
             lvl, ckpt = _write_pair(
@@ -434,7 +434,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("ffn_gate_up_exps", bad.stderr)
 
             # Omitting v.* on an omni checkpoint leaves C-RADIO and mlp1 tensors untaken.
-            full_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+            full_recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
             no_v_lines = [
                 line
                 for line in full_recipe.read_text(encoding="utf-8").splitlines()
@@ -456,7 +456,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("mlp1.0.weight", res.stdout)
 
     def test_qwen35_and_ling_regressions(self):
-        qwen_recipe = RECIPES_DIR / "ornith-15-35b-a3b-exl3-k4.recipe"
+        qwen_recipe = RECIPES_DIR / "ornith-15-35b-a3b-ktq-k4.recipe"
         qwen_level_bases = [
             "model.language_model.layers.0.self_attn.q_proj",
             "model.language_model.layers.0.self_attn.k_proj",
@@ -507,7 +507,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res_q.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_q.stdout)
 
-        ling_recipe = RECIPES_DIR / "ling-31-air-vl-exl3-v.recipe"
+        ling_recipe = RECIPES_DIR / "ling-31-air-vl-ktq-v.recipe"
         ling_level_bases = [
             "model.layers.0.attention.qkv_proj",
             "model.layers.0.attention.f_proj",
@@ -575,20 +575,20 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res_l.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
 
-    def test_ling_exl3_shared_experts_and_kda_fusion(self):
-        base_recipe = RECIPES_DIR / "ling-30-flash-sante-exl3.recipe"
+    def test_ling_ktq_shared_experts_and_kda_fusion(self):
+        base_recipe = RECIPES_DIR / "ling-30-flash-sante-ktq.recipe"
 
-        # 1. Replace shared experts cast rules with exl3i and fuse KDA with attn_qkv + attn_fg.
+        # 1. Replace shared experts cast rules with ktqi and fuse KDA with attn_qkv + attn_fg.
         fg_lines = []
         for line in base_recipe.read_text(encoding="utf-8").splitlines():
             if line.startswith("blk.*.attn_forget.weight "):
-                fg_lines.append("blk.*.attn_fg.weight             exl3i  src=<level> codebook=mad")
+                fg_lines.append("blk.*.attn_fg.weight             ktqi  src=<level> codebook=mad")
             elif line.startswith("blk.*.attn_gate.weight "):
                 continue
             elif line.startswith("blk.*.ffn_gate_up_shexp.weight "):
-                fg_lines.append("blk.*.ffn_gate_up_shexp.weight   exl3i  src=<level> codebook=mad")
+                fg_lines.append("blk.*.ffn_gate_up_shexp.weight   ktqi  src=<level> codebook=mad")
             elif line.startswith("blk.*.ffn_down_shexp.weight "):
-                fg_lines.append("blk.*.ffn_down_shexp.weight      exl3i  src=<level> codebook=mad")
+                fg_lines.append("blk.*.ffn_down_shexp.weight      ktqi  src=<level> codebook=mad")
             else:
                 fg_lines.append(line)
 
@@ -641,9 +641,9 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             res_fg = _run_cli("--recipe", str(fg_recipe), lvl, ckpt)
         self.assertEqual(res_fg.returncode, 0, res_fg.stderr + res_fg.stdout)
         self.assertIn("layout:     ling (mtp layer 2)\n", res_fg.stdout)
-        self.assertIn("blk.*.attn_fg.weight              exl3i  ->   6 tensor(s) from the level", res_fg.stdout)
-        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->   6 tensor(s) from the level", res_fg.stdout)
-        self.assertIn("blk.*.ffn_down_shexp.weight       exl3i  ->   3 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("blk.*.attn_fg.weight              ktqi   ->   6 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    ktqi   ->   6 tensor(s) from the level", res_fg.stdout)
+        self.assertIn("blk.*.ffn_down_shexp.weight       ktqi   ->   3 tensor(s) from the level", res_fg.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res_fg.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_fg.stdout)
 
@@ -652,7 +652,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         qkvfg_lines = []
         for line in fg_lines:
             if line.startswith("blk.*.attn_qkv.weight "):
-                qkvfg_lines.append("blk.*.attn_qkvfg.weight          exl3i  src=<level> codebook=mad")
+                qkvfg_lines.append("blk.*.attn_qkvfg.weight          ktqi  src=<level> codebook=mad")
             elif line.startswith("blk.*.attn_fg.weight "):
                 continue
             else:
@@ -691,21 +691,21 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             res_split = _run_cli("--recipe", str(qkvfg_recipe), lvl2, ckpt2)
 
         self.assertEqual(res_direct.returncode, 0, res_direct.stderr + res_direct.stdout)
-        self.assertIn("blk.*.attn_qkvfg.weight           exl3i  ->   3 tensor(s) from the level", res_direct.stdout)
+        self.assertIn("blk.*.attn_qkvfg.weight           ktqi   ->   3 tensor(s) from the level", res_direct.stdout)
         self.assertIn("blk.*.attn_head_gate.weight       cast   ->   1 tensor(s) from the checkpoint", res_direct.stdout)
-        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->   6 tensor(s) from the level", res_direct.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    ktqi   ->   6 tensor(s) from the level", res_direct.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res_direct.stdout)
         self.assertIn("nothing takes 1 of the checkpoint's tensors:\n  model.layers.0.attention.g_proj.weight", res_direct.stdout)
 
         self.assertEqual(res_split.returncode, 0, res_split.stderr + res_split.stdout)
-        self.assertIn("blk.*.attn_qkvfg.weight           exl3i  ->   9 tensor(s) from the level", res_split.stdout)
+        self.assertIn("blk.*.attn_qkvfg.weight           ktqi   ->   9 tensor(s) from the level", res_split.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res_split.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_split.stdout)
 
-    def test_qwen35_exl3_shared_experts_and_ling_singular_ckpt_shared_expert(self):
-        # 1. Qwen3.5 exl3i shared experts (main layers and MTP layer 0).
+    def test_qwen35_ktq_shared_experts_and_ling_singular_ckpt_shared_expert(self):
+        # 1. Qwen3.5 ktqi shared experts (main layers and MTP layer 0).
         self.assertEqual(
-            exl3_recipe_check.exl3_globs("blk.*.ffn_gate_up_shexp.weight", layout="qwen35"),
+            ktq_recipe_check.ktq_globs("blk.*.ffn_gate_up_shexp.weight", layout="qwen35"),
             [
                 "model.language_model.layers.*.mlp.shared_expert.gate_proj.trellis",
                 "model.language_model.layers.*.mlp.shared_expert.gate_proj.suh",
@@ -722,7 +722,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            exl3_recipe_check.exl3_globs("blk.*.ffn_down_shexp.weight", layout="qwen35"),
+            ktq_recipe_check.ktq_globs("blk.*.ffn_down_shexp.weight", layout="qwen35"),
             [
                 "model.language_model.layers.*.mlp.shared_expert.down_proj.trellis",
                 "model.language_model.layers.*.mlp.shared_expert.down_proj.suh",
@@ -733,16 +733,16 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             ],
         )
 
-        qwen_recipe = RECIPES_DIR / "ornith-15-35b-a3b-exl3-k4.recipe"
+        qwen_recipe = RECIPES_DIR / "ornith-15-35b-a3b-ktq-k4.recipe"
         qwen_shexp_lines = []
         for line in qwen_recipe.read_text(encoding="utf-8").splitlines():
             if line.startswith("blk.*.ffn_gate_up_shexp.weight "):
                 qwen_shexp_lines.append(
-                    "blk.*.ffn_gate_up_shexp.weight   exl3i  src=<level> codebook=mad"
+                    "blk.*.ffn_gate_up_shexp.weight   ktqi  src=<level> codebook=mad"
                 )
             elif line.startswith("blk.*.ffn_down_shexp.weight "):
                 qwen_shexp_lines.append(
-                    "blk.*.ffn_down_shexp.weight      exl3i  src=<level> codebook=mad"
+                    "blk.*.ffn_down_shexp.weight      ktqi  src=<level> codebook=mad"
                 )
             else:
                 qwen_shexp_lines.append(line)
@@ -793,32 +793,32 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             "mtp.layers.0.input_layernorm.weight",
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            mod_recipe = Path(tmp) / "qwen-exl3-shexp.recipe"
+            mod_recipe = Path(tmp) / "qwen-ktq-shexp.recipe"
             mod_recipe.write_text("\n".join(qwen_shexp_lines) + "\n", encoding="utf-8")
             lvl, ckpt = _write_pair(tmp, qwen_level, qwen_ckpt)
             res_q = _run_cli("--recipe", str(mod_recipe), lvl, ckpt)
         self.assertEqual(res_q.returncode, 0, res_q.stderr + res_q.stdout)
         self.assertIn("layout:     qwen35\n", res_q.stdout)
-        self.assertIn("blk.*.ffn_gate_up_shexp.weight    exl3i  ->  12 tensor(s) from the level", res_q.stdout)
-        self.assertIn("blk.*.ffn_down_shexp.weight       exl3i  ->   6 tensor(s) from the level", res_q.stdout)
+        self.assertIn("blk.*.ffn_gate_up_shexp.weight    ktqi   ->  12 tensor(s) from the level", res_q.stdout)
+        self.assertIn("blk.*.ffn_down_shexp.weight       ktqi   ->   6 tensor(s) from the level", res_q.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res_q.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_q.stdout)
 
         # 2. Ling BF16 cast with singular mlp.shared_expert.* in CKPT_MAP_LING.
         self.assertIn(
             "model.layers.*.mlp.shared_expert.gate_proj.weight",
-            exl3_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
+            ktq_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
         )
         self.assertIn(
             "model.layers.*.mlp.shared_expert.up_proj.weight",
-            exl3_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
+            ktq_recipe_check.ckpt_globs("blk.*.ffn_gate_up_shexp.weight", layout="ling"),
         )
         self.assertIn(
             "model.layers.*.mlp.shared_expert.down_proj.weight",
-            exl3_recipe_check.ckpt_globs("blk.*.ffn_down_shexp.weight", layout="ling"),
+            ktq_recipe_check.ckpt_globs("blk.*.ffn_down_shexp.weight", layout="ling"),
         )
 
-        ling_recipe = RECIPES_DIR / "ling-30-flash-sante-exl3.recipe"
+        ling_recipe = RECIPES_DIR / "ling-30-flash-sante-ktq.recipe"
         ling_level_bases = [
             "model.layers.0.attention.qkv_proj",
             "model.layers.0.attention.f_proj",
@@ -872,7 +872,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
 
     def test_qwen4_35b_a3b_recipe(self):
-        q4_recipe = RECIPES_DIR / "qwen4-35b-a3b-exl3.recipe"
+        q4_recipe = RECIPES_DIR / "qwen4-35b-a3b-ktq.recipe"
         self.assertTrue(q4_recipe.is_file(), f"missing {q4_recipe}")
         level_bases = [
             "model.language_model.layers.0.linear_attn.in_proj_qkv",
@@ -1017,7 +1017,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
 
 
     def test_nemotronh_complete_lilicorr_recipe(self):
-        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-ktq.recipe"
         ckpt_tensors = _nemotronh_trunk_ckpt(head=None) + _nemotronh_recipe_draft_ckpt()
         with tempfile.TemporaryDirectory() as tmp:
             lvl, ckpt = _write_pair(tmp, _nemotronh_level(), ckpt_tensors)
@@ -1030,7 +1030,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
-    def test_single_shard_safetensors_and_exl3i_option_checks(self):
+    def test_single_shard_safetensors_and_ktqi_option_checks(self):
         def write_single_shard(path, tensor_names):
             hdr = {"__metadata__": {"format": "pt"}}
             for name in tensor_names:
@@ -1059,8 +1059,8 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             recipe.write_text(
                 "\n".join(
                     [
-                        "blk.*.attn_q.weight exl3i src=<level> codebook=mad rate=4 rows=natural strict_stamp=0",
-                        "output.weight exl3i src=<level> codebook=mad",
+                        "blk.*.attn_q.weight ktqi src=<level> codebook=mad rate=4 rows=natural strict_stamp=0",
+                        "output.weight ktqi src=<level> codebook=mad",
                         "blk.*.attn_norm.weight cast dtype=f32",
                         "token_embd.weight cast dtype=bf16",
                         "output_norm.weight cast dtype=f32",
@@ -1076,29 +1076,29 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
             bad_cb = Path(tmp) / "bad_cb.recipe"
-            bad_cb.write_text("output.weight exl3i src=<level>\n", encoding="utf-8")
+            bad_cb.write_text("output.weight ktqi src=<level>\n", encoding="utf-8")
             res_cb = _run_cli("--recipe", str(bad_cb), str(lvl_dir), str(ckpt_dir))
             self.assertNotEqual(res_cb.returncode, 0)
             self.assertIn("codebook=mad", res_cb.stderr)
 
             bad_cb2 = Path(tmp) / "bad_cb2.recipe"
-            bad_cb2.write_text("output.weight exl3i src=<level> codebook=other\n", encoding="utf-8")
+            bad_cb2.write_text("output.weight ktqi src=<level> codebook=other\n", encoding="utf-8")
             res_cb2 = _run_cli("--recipe", str(bad_cb2), str(lvl_dir), str(ckpt_dir))
             self.assertNotEqual(res_cb2.returncode, 0)
             self.assertIn("codebook=mad", res_cb2.stderr)
 
             bad_opt = Path(tmp) / "bad_opt.recipe"
             bad_opt.write_text(
-                "output.weight exl3i src=<level> codebook=mad bogus=1\n",
+                "output.weight ktqi src=<level> codebook=mad bogus=1\n",
                 encoding="utf-8",
             )
             res_opt = _run_cli("--recipe", str(bad_opt), str(lvl_dir), str(ckpt_dir))
             self.assertNotEqual(res_opt.returncode, 0)
-            self.assertIn("unknown exl3i option", res_opt.stderr)
+            self.assertIn("unknown ktqi option", res_opt.stderr)
 
             bad_empty_src = Path(tmp) / "bad_empty_src.recipe"
             bad_empty_src.write_text(
-                "output.weight exl3i src= codebook=mad\n",
+                "output.weight ktqi src= codebook=mad\n",
                 encoding="utf-8",
             )
             res_empty_src = _run_cli("--recipe", str(bad_empty_src), str(lvl_dir), str(ckpt_dir))
@@ -1108,14 +1108,14 @@ class Exl3RecipeCheckTest(unittest.TestCase):
 
     def test_gemma4_detect_arch_and_26b_recipe(self):
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 ["model.language_model.layers.0.experts.0.gate_proj.trellis"],
                 ["model.language_model.layers.0.input_layernorm.weight"],
             ),
             ("gemma4", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 [],
                 [
                     "model.language_model.layers.0.input_layernorm.weight",
@@ -1125,12 +1125,12 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             ("gemma4", None),
         )
         self.assertEqual(
-            exl3_recipe_check.detect_layout([], [], arch="gemma4"),
+            ktq_recipe_check.detect_layout([], [], arch="gemma4"),
             ("gemma4", None),
         )
         # Qwen3.5 with model.language_model.layers.* and mlp.experts.* stays qwen35.
         self.assertEqual(
-            exl3_recipe_check.detect_layout(
+            ktq_recipe_check.detect_layout(
                 ["model.language_model.layers.0.mlp.experts.0.gate_proj.trellis"],
                 ["model.language_model.layers.0.input_layernorm.weight"],
             ),
@@ -1138,7 +1138,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         )
 
         self.assertEqual(
-            exl3_recipe_check.exl3_globs("blk.*.ffn_gate_up_exps.*.weight", layout="gemma4"),
+            ktq_recipe_check.ktq_globs("blk.*.ffn_gate_up_exps.*.weight", layout="gemma4"),
             [
                 "model.language_model.layers.*.experts.*.gate_proj.trellis",
                 "model.language_model.layers.*.experts.*.gate_proj.suh",
@@ -1149,11 +1149,11 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            exl3_recipe_check.exl3_globs("ple_token_embd.weight", layout="gemma4"),
+            ktq_recipe_check.ktq_globs("ple_token_embd.weight", layout="gemma4"),
             _roles("model.language_model.embed_tokens_per_layer"),
         )
         self.assertEqual(
-            exl3_recipe_check.ckpt_globs("v.blk.*.qkv", layout="gemma4"),
+            ktq_recipe_check.ckpt_globs("v.blk.*.qkv", layout="gemma4"),
             [
                 "model.vision_tower.encoder.layers.*.self_attn.q_proj.linear.weight",
                 "model.vision_tower.encoder.layers.*.self_attn.k_proj.linear.weight",
@@ -1161,7 +1161,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             ],
         )
 
-        g4_recipe = RECIPES_DIR / "gemma4-26b-a4b-exl3.recipe"
+        g4_recipe = RECIPES_DIR / "gemma4-26b-a4b-ktq.recipe"
         g4_level_bases = [
             "model.language_model.layers.0.self_attn.q_proj",
             "model.language_model.layers.0.self_attn.k_proj",
@@ -1237,7 +1237,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("layout:     gemma4\n", res_arch.stdout)
 
     def test_ling32_air_vl_mtp_recipe(self):
-        recipe = RECIPES_DIR / "ling-32-air-exl3-v-mtp.recipe"
+        recipe = RECIPES_DIR / "ling-32-air-ktq-v-mtp.recipe"
         self.assertTrue(recipe.is_file(), f"missing recipe: {recipe}")
         level_bases = [
             "model.layers.0.attention.qkv_proj",
@@ -1325,7 +1325,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             res = _run_cli("--recipe", str(recipe), lvl, ckpt)
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("layout:     ling (mtp layer 42)\n", res.stdout)
-        self.assertIn("mtp.eh_proj.weight                exl3i  ->   3 tensor(s) from the level", res.stdout)
+        self.assertIn("mtp.eh_proj.weight                ktqi   ->   3 tensor(s) from the level", res.stdout)
         self.assertIn("v.linear_proj.0.weight            cast   ->   1 tensor(s) from the checkpoint", res.stdout)
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
@@ -1407,9 +1407,9 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             "v.merger.fc2.weight", "v.merger.fc2.bias",
         ]
         cases = [
-            ("ornith-15-35b-a3b-exl3-k4-df.recipe", False),
-            ("ornith-15-35b-a3b-exl3-k4-df2.recipe", True),
-            ("ornith-15-122b-exl3-k4-df2.recipe", True),
+            ("ornith-15-35b-a3b-ktq-k4-df.recipe", False),
+            ("ornith-15-35b-a3b-ktq-k4-df2.recipe", True),
+            ("ornith-15-122b-ktq-k4-df2.recipe", True),
         ]
         for fname, is_df2 in cases:
             recipe = RECIPES_DIR / fname
@@ -1434,12 +1434,12 @@ class Exl3RecipeCheckTest(unittest.TestCase):
             self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
     def test_qwen4_35b_a3b_df2_recipe(self):
-        df2_recipe = RECIPES_DIR / "qwen4-35b-a3b-exl3-df2.recipe"
+        df2_recipe = RECIPES_DIR / "qwen4-35b-a3b-ktq-df2.recipe"
         self.assertTrue(df2_recipe.is_file(), f"missing {df2_recipe}")
         text = df2_recipe.read_text(encoding="utf-8")
         self.assertFalse(
             any(line.lstrip().startswith("dflash.rerank_head.weight") for line in text.splitlines()),
-            "qwen4-35b-a3b-exl3-df2.recipe should use exl3i_rerank instead of dflash.rerank_head.weight",
+            "qwen4-35b-a3b-ktq-df2.recipe should use ktqi_rerank instead of dflash.rerank_head.weight",
         )
         level_bases = [
             "model.language_model.layers.0.linear_attn.in_proj_qkv",
@@ -1530,7 +1530,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
     def test_hy4_layout_auto_and_strict_json(self):
-        hy4_recipe = REPO_ROOT / "plugins" / "exl3quant" / "recipes" / "hy4-flash-exl3.recipe"
+        hy4_recipe = REPO_ROOT / "plugins" / "ktqquant" / "recipes" / "hy4-flash-ktq.recipe"
         hy4_level = [
             "model.layers.1.mlp.experts.0.gate_proj.trellis",
             "model.layers.1.mlp.experts.0.gate_proj.suh",
@@ -1584,12 +1584,12 @@ class Exl3RecipeCheckTest(unittest.TestCase):
 
     def test_qwen35_dense_mlp_mtp_stems_strict_and_option_validation(self):
         recipe_text = "\n".join([
-            "blk.*.ffn_gate_up.weight exl3i src=lvl codebook=mad rate=4.0",
-            "blk.*.ffn_down.weight    exl3i src=lvl codebook=mad rate=4.25",
-            "mtp.mlp_gate.weight      exl3i src=lvl codebook=mad",
-            "mtp.mlp_up.weight        exl3i src=lvl codebook=mad",
-            "mtp.mlp_down.weight      exl3i src=lvl codebook=mad",
-            "mtp.fc.weight            exl3i src=lvl codebook=mad",
+            "blk.*.ffn_gate_up.weight ktqi src=lvl codebook=mad rate=4.0",
+            "blk.*.ffn_down.weight    ktqi src=lvl codebook=mad rate=4.25",
+            "mtp.mlp_gate.weight      ktqi src=lvl codebook=mad",
+            "mtp.mlp_up.weight        ktqi src=lvl codebook=mad",
+            "mtp.mlp_down.weight      ktqi src=lvl codebook=mad",
+            "mtp.fc.weight            ktqi src=lvl codebook=mad",
             "output_norm.weight       cast  dtype=f32",
         ]) + "\n"
         level = [
@@ -1640,9 +1640,9 @@ class Exl3RecipeCheckTest(unittest.TestCase):
 
             # Invalid rate (not a 1/8 step), invalid rows, and invalid strict_stamp are refused.
             for bad_line in (
-                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad rate=4.1\n",
-                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad rows=bad\n",
-                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad strict_stamp=2\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=4.1\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rows=bad\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad strict_stamp=2\n",
             ):
                 bad_rec = Path(tmp) / "bad.recipe"
                 bad_rec.write_text(bad_line, encoding="utf-8")
@@ -1650,7 +1650,7 @@ class Exl3RecipeCheckTest(unittest.TestCase):
                 self.assertNotEqual(res_bad.returncode, 0, f"expected refusal for {bad_line!r}")
 
     def test_all_checked_in_recipes_validate_cleanly(self):
-        recipes = sorted((REPO_ROOT / "plugins" / "exl3quant" / "recipes").glob("*.recipe"))
+        recipes = sorted((REPO_ROOT / "plugins" / "ktqquant" / "recipes").glob("*.recipe"))
         self.assertGreaterEqual(len(recipes), 10)
         res = _run_cli("--validate-only", "--json", *[str(p) for p in recipes])
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
@@ -1659,7 +1659,21 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertEqual(len(data["recipes"]), len(recipes))
         for item in data["recipes"]:
             self.assertGreater(item["rules"], 0)
-            self.assertGreater(item["exl3i_rules"], 0)
+            self.assertGreater(item["ktqi_rules"], 0)
+
+    def test_legacy_exl3i_recipe_alias_dual_compat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "legacy.recipe"
+            rec.write_text(
+                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad rate=4.25\n"
+                "output_norm.weight    cast  dtype=f32\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--validate-only", "--json", str(rec))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["recipes"][0]["ktqi_rules"], 1)
 
 
 if __name__ == "__main__":

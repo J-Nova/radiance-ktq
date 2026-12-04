@@ -1,6 +1,6 @@
-/* exl3_src.h -- reading an EXL3 checkpoint directory (turboderp's exllamav3 conversion) one tensor at a time.
+/* ktq_src.h -- reading an KTQ checkpoint directory (turboderp's exllamav3 conversion) one tensor at a time.
  *
- * A directory is config.json (whose quantization_config.quant_method must be "exl3") and safetensors shards,
+ * A directory is config.json (whose quantization_config.quant_method must be "ktq") and safetensors shards,
  * named by model.safetensors.index.json, or one model.safetensors. The index and each shard's header are
  * parsed once and kept (names, dtypes, shapes, offsets: metadata only); a tensor's bytes are read on demand
  * into the caller's buffer and nothing of them is kept. Every call is safe from several threads at once --
@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace exl3 {
+namespace ktq {
 
 /* ------------------------------------------------------------------ JSON (just what these files need) */
 struct Json {
@@ -45,7 +45,7 @@ struct Tensor {
 
 class Source {
 public:
-    /* The directory's Source, opened once per process and kept: null with `why` when it is not an EXL3
+    /* The directory's Source, opened once per process and kept: null with `why` when it is not an KTQ
      * checkpoint this reader understands. */
     static Source* open(const std::string& dir, std::string* why);
 
@@ -115,4 +115,4 @@ private:
 /* A whole file's bytes, for config.json and the index. */
 bool read_file(const std::string& path, std::string* out, std::string* why);
 
-}  // namespace exl3
+}  // namespace ktq
