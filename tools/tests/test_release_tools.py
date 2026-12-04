@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""CPU unit tests for OOT release packaging tools."""
+
+import hashlib
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+PACKAGE_RELEASE = TOOLS_DIR / "package_release.sh"
+
+EXPECTED_PLUGINS = [
+    "kernels/exl3i.so",
+    "kernels/libr4d_hy4flash.so",
+    "kernels/libr4d_ricursive.so",
+    "kernels/libr4d_qwen4moe.so",
+    "quantizers/exl3quant.so",
+    "architectures/qwen35_exl3.so",
+    "architectures/qwen4_exl3.so",
+    "architectures/gemma4_exl3.so",
+    "architectures/bailing_exl3.so",
+    "architectures/nemotronh_exl3.so",
+    "architectures/hyv4flash.so",
+    "architectures/ricursive_exl3.so",
+]
+
+
+class TestReleaseTools(unittest.TestCase):
+    def test_package_release_creates_verified_tarball_and_excludes_stock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_in = Path(tmp) / "oot-home"
+            out_dir = Path(tmp) / "release-out"
+            for rel in EXPECTED_PLUGINS:
+                p = home_in / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ELF-TEST-" + rel.encode("ascii"))
+
+            # Stock plugins placed beside OOT plugins must never be bundled.
+            for stock in ("kernels/libr4d.so", "kernels/libref.so", "quantizers/libquant.so"):
+                sp = home_in / stock
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_bytes(b"STOCK-DO-NOT-BUNDLE")
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(PACKAGE_RELEASE),
+                    str(home_in),
+                    "exl3-2.5.0-r0.6.0-test",
+                    "linux-x86_64-gfx1201",
+                    str(out_dir),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+            pkg = "radiance-exl3-oot-exl3-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
+            tarball = out_dir / f"{pkg}.tar.gz"
+            sha_file = out_dir / f"{pkg}.tar.gz.sha256"
+            self.assertTrue(tarball.is_file())
+            self.assertTrue(sha_file.is_file())
+
+            actual_sha = hashlib.sha256(tarball.read_bytes()).hexdigest()
+            sha_line = sha_file.read_text(encoding="utf-8").strip()
+            self.assertEqual(sha_line, f"{actual_sha}  {pkg}.tar.gz")
+
+            with tarfile.open(tarball, "r:gz") as tf:
+                names = set(tf.getnames())
+            for rel in EXPECTED_PLUGINS:
+                self.assertIn(f"{pkg}/{rel}", names)
+            for doc in ("README.md", "LICENSE", "NOTICE"):
+                self.assertIn(f"{pkg}/{doc}", names)
+            for stock in ("kernels/libr4d.so", "kernels/libref.so", "quantizers/libquant.so"):
+                self.assertNotIn(f"{pkg}/{stock}", names)
+
+    def test_package_release_fails_fast_when_plugin_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_in = Path(tmp) / "oot-home"
+            out_dir = Path(tmp) / "release-out"
+            for rel in EXPECTED_PLUGINS[:-1]:
+                p = home_in / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ELF-TEST")
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(PACKAGE_RELEASE),
+                    str(home_in),
+                    "exl3-2.5.0-r0.6.0-test",
+                    "linux-x86_64-gfx1201",
+                    str(out_dir),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("required OOT plugin missing", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

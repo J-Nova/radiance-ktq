@@ -5,9 +5,9 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports all five layouts:
-- qwen35 (Ornith / Qwen3.5): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
-  model.visual.* (including deepstack_merger_list.*).
+Supports all six layouts:
+- qwen35 (Ornith / Qwen3.5 / Qwen4): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
+  model.visual.* (including deepstack_merger_list.*), both dense MLP and routed MoE.
 - gemma4 (Gemma 4 26B-A4B / 31B / 12B / E4B / E2B): model.language_model.layers.<L>.*
   (experts.<E>.* without .mlp., layer_scalar, router.*), model.vision_tower.*, and draft.*.
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
@@ -17,6 +17,8 @@ Supports all five layouts:
   vision_model.radio_model.* + mlp1.*, and draft.lilicorr.*.
 - ricursive (Ripple-65B-Preview): model.layers.<L>.self_attn.*, model.embed_tokens.weight,
   model.norm.weight, lm_head.weight, and optional draft.*.
+- hy4 (Tencent Hy4-flash): model.layers.<L> (MLA, iHC, Engram, latent MoE) and
+  model.dfly_layers.* (Dragonfly-2 drafter).
 """
 import json
 import os
@@ -25,6 +27,8 @@ import sys
 
 PRE = "model.language_model.layers"
 LING_PRE = "model.layers"
+HY4_PRE = "model.layers"
+HY4_DFLY_PRE = "model.dfly_layers"
 NH_PRES = ("language_model.backbone.layers", "backbone.layers")
 NH_BASE_PRES = ("language_model.backbone", "backbone")
 NH_HEADS = ("language_model.lm_head", "lm_head")
@@ -36,6 +40,10 @@ EXL3_STEMS = {
     "attn_k":            ["self_attn.k_proj"],
     "attn_v":            ["self_attn.v_proj"],
     "attn_output":       ["self_attn.o_proj"],
+    "ffn_gate_up":       ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_gate":          ["mlp.gate_proj"],
+    "ffn_up":            ["mlp.up_proj"],
+    "ffn_down":          ["mlp.down_proj"],
     "ffn_gate_up_shexp": ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"],
     "ffn_down_shexp":    ["mlp.shared_expert.down_proj"],
     "ssm_qkv":           ["linear_attn.in_proj_qkv"],
@@ -44,7 +52,33 @@ EXL3_STEMS = {
     "ssm_ab":            ["linear_attn.in_proj_ab"],
 }
 EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output",
+                  "ffn_gate_up", "ffn_gate", "ffn_up", "ffn_down",
                   "ffn_gate_up_shexp", "ffn_down_shexp")
+MTP_MLP_PROJS = {
+    "mtp.mlp_gate_up.weight": ["mtp.layers.0.mlp.gate_proj", "mtp.layers.0.mlp.up_proj"],
+    "mtp.mlp_gate.weight":    ["mtp.layers.0.mlp.gate_proj"],
+    "mtp.mlp_up.weight":      ["mtp.layers.0.mlp.up_proj"],
+    "mtp.mlp_down.weight":    ["mtp.layers.0.mlp.down_proj"],
+}
+
+EXL3_STEMS_HY4 = {
+    "attn_q_a":          ["self_attn.q_a_proj"],
+    "attn_q_b":          ["self_attn.q_b_proj"],
+    "attn_q_nope":       ["self_attn.q_b_proj"],
+    "attn_q_rope":       ["self_attn.q_b_proj"],
+    "attn_kv_a":         ["self_attn.kv_a_proj_with_mqa"],
+    "attn_kv_b":         ["self_attn.kv_b_proj"],
+    "attn_gate":         ["self_attn.linear_gate"],
+    "attn_output":       ["self_attn.o_proj"],
+    "ffn_gate_up":       ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_gate":          ["mlp.gate_proj"],
+    "ffn_up":            ["mlp.up_proj"],
+    "ffn_down":          ["mlp.down_proj"],
+    "ffn_gate_up_shexp": ["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
+    "ffn_down_shexp":    ["mlp.shared_experts.down_proj"],
+    "ffn_latent_in":     ["mlp.routed_expert_down_proj"],
+    "ffn_latent_out":    ["mlp.routed_expert_up_proj"],
+}
 
 EXL3_STEMS_LING = {
     "attn_qkvfg":        ["attention.qkvfg_proj", "attention.qkv_proj",
@@ -240,6 +274,53 @@ CKPT_MAP_RICURSIVE = {
     "attn_q_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.q_norm.weight"],
     "attn_k_norm.weight":        [RICURSIVE_PRE + ".*.self_attn.k_norm.weight"],
     "attn_valres_lambda":        [RICURSIVE_PRE + ".*.self_attn.value_res_lambda"],
+}
+
+CKPT_MAP_HY4 = {
+    "token_embd.weight":         ["model.embed_tokens.weight"],
+    "output_norm.weight":        ["model.norm.weight"],
+    "output.weight":             ["lm_head.weight"],
+    "attn_norm.weight":          [HY4_PRE + ".*.input_layernorm.weight"],
+    "ffn_norm.weight":           [HY4_PRE + ".*.post_attention_layernorm.weight"],
+    "attn_q_a_norm.weight":      [HY4_PRE + ".*.self_attn.q_a_layernorm.weight"],
+    "attn_kv_a_norm.weight":     [HY4_PRE + ".*.self_attn.kv_a_layernorm.weight"],
+    "attn_post_norm.weight":     [HY4_PRE + ".*.self_attn.post_proj_norm.weight"],
+    "attn_sinks":                [HY4_PRE + ".*.self_attn.learnable_sink_param"],
+    "engram_table.weight":       [HY4_PRE + ".*.engram_layer.multi_head_embedding.embedding.weight"],
+    "engram_value.weight":       [HY4_PRE + ".*.engram_layer.value_proj.weight"],
+    "engram_value.bias":         [HY4_PRE + ".*.engram_layer.value_proj.bias"],
+    "glm_router.weight":         [HY4_PRE + ".*.mlp.gate.weight"],
+    "glm_router.correction":     [HY4_PRE + ".*.mlp.gate.e_score_correction_bias"],
+}
+
+CKPT_MAP_HY4_DFLY = {
+    "dfly.token_embd.weight":          [HY4_DFLY_PRE + ".embed_tokens.weight"],
+    "dfly.fusion.weight":              [HY4_DFLY_PRE + ".mtp_fusion.eh_proj.weight"],
+    "dfly.fusion_embed_norm.weight":   [HY4_DFLY_PRE + ".mtp_fusion.enorm.weight"],
+    "dfly.fusion_hidden_norm.weight":  [HY4_DFLY_PRE + ".mtp_fusion.hnorm.weight"],
+    "dfly.fusion_gate":                [HY4_DFLY_PRE + ".mtp_fusion.gate"],
+    "dfly.correct_embed_norm.weight":  [HY4_DFLY_PRE + ".hidden_correction.embed_norm.weight"],
+    "dfly.correct_hidden_norm.weight": [HY4_DFLY_PRE + ".hidden_correction.hidden_norm.weight"],
+    "dfly.correct_gate.weight":        [HY4_DFLY_PRE + ".hidden_correction.gate_proj.weight"],
+    "dfly.correct_up.weight":          [HY4_DFLY_PRE + ".hidden_correction.up_proj.weight"],
+    "dfly.correct_down.weight":        [HY4_DFLY_PRE + ".hidden_correction.down_proj.weight"],
+    "dfly.output_norm.weight":         [HY4_DFLY_PRE + ".final_norm.weight"],
+    "dfly.confidence.weight":          [HY4_DFLY_PRE + ".confidence_head.proj.weight"],
+    "dfly.confidence.bias":            [HY4_DFLY_PRE + ".confidence_head.proj.bias"],
+}
+
+CKPT_MAP_HY4_DFLY_BLK = {
+    "attn_norm.weight":   [HY4_DFLY_PRE + ".*.input_layernorm.weight"],
+    "ffn_norm.weight":    [HY4_DFLY_PRE + ".*.post_attention_layernorm.weight"],
+    "attn_q_a.weight":    [HY4_DFLY_PRE + ".*.self_attn.q_a_proj.weight"],
+    "attn_q_b.weight":    [HY4_DFLY_PRE + ".*.self_attn.q_b_proj.weight"],
+    "attn_kv_a.weight":   [HY4_DFLY_PRE + ".*.self_attn.kv_a_proj_with_mqa.weight"],
+    "attn_kv_b.weight":   [HY4_DFLY_PRE + ".*.self_attn.kv_b_proj.weight"],
+    "attn_gate.weight":   [HY4_DFLY_PRE + ".*.self_attn.linear_gate.weight"],
+    "attn_output.weight": [HY4_DFLY_PRE + ".*.self_attn.o_proj.weight"],
+    "ffn_gate_up.weight": [HY4_DFLY_PRE + ".*.mlp.gate_proj.weight",
+                           HY4_DFLY_PRE + ".*.mlp.up_proj.weight"],
+    "ffn_down.weight":    [HY4_DFLY_PRE + ".*.mlp.down_proj.weight"],
 }
 
 CKPT_MAP_GEMMA4 = {
@@ -476,7 +557,7 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
     if arch in ("qwen4", "qwen4moe"):
         layout = "qwen35"
-    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4"):
+    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4"):
         layout = arch
     else:
         has_nh = any(
@@ -502,6 +583,14 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
                 for n in all_names
             )
         )
+        has_hy4 = any(
+            ".engram_layer." in n
+            or ".hc_attn_layer." in n
+            or n.startswith(HY4_DFLY_PRE + ".")
+            or ".routed_expert_down_proj." in n
+            or ".linear_gate." in n
+            for n in all_names
+        )
         has_model_layers = any(n.startswith(RICURSIVE_PRE + ".") for n in all_names)
         has_ricursive_marker = (
             any(".self_attn." in n for n in all_names)
@@ -515,6 +604,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
             layout = "gemma4"
         elif has_lm_layers:
             layout = "qwen35"
+        elif has_hy4:
+            layout = "hy4"
         elif has_model_layers and has_ricursive_marker and not has_ling_attn:
             layout = "ricursive"
         elif has_model_layers:
@@ -623,6 +714,9 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
     elif layout == "gemma4":
         pres = (PRE,)
         stems = EXL3_STEMS_GEMMA4
+    elif layout == "hy4":
+        pres = (HY4_PRE,)
+        stems = EXL3_STEMS_HY4
     elif layout == "ricursive":
         pres = (RICURSIVE_PRE,)
         stems = EXL3_STEMS_RICURSIVE
@@ -658,6 +752,8 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         return [g for pr in pres for p in stems[stem] for g in roles("%s.%s.%s" % (pr, sel, p))]
     if pattern == "mtp.fc.weight" and layout == "qwen35":
         return roles("mtp.fc")
+    if pattern in MTP_MLP_PROJS and layout == "qwen35":
+        return [g for p in MTP_MLP_PROJS[pattern] for g in roles(p)]
     if pattern == "mtp.eh_proj.weight" and layout == "ling":
         return roles("%s.%d.eh_proj" % (LING_PRE, mtp_layer)) if mtp_layer is not None else []
     if pattern == "ple_token_embd.weight" and layout == "gemma4":
@@ -665,7 +761,7 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
     if pattern == "token_embd.weight":
         if layout == "nemotronh":
             return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
-        if layout == "ricursive":
+        if layout in ("ricursive", "hy4"):
             return roles("model.embed_tokens")
         return roles("model.word_embeddings" if layout == "ling" else "model.language_model.embed_tokens")
     if pattern == "output.weight":
@@ -728,6 +824,33 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     if m and m.group(1) in CKPT_MAP_VIT_DS:
         return list(CKPT_MAP_VIT_DS[m.group(1)])
 
+    if layout == "hy4":
+        if pattern in CKPT_MAP_HY4_DFLY:
+            return list(CKPT_MAP_HY4_DFLY[pattern])
+        m = re.fullmatch(r"dfly\.blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m and m.group(2) in CKPT_MAP_HY4_DFLY_BLK:
+            sel, stem = m.group(1), m.group(2)
+            if sel == "*":
+                return list(CKPT_MAP_HY4_DFLY_BLK[stem])
+            return [g.replace(HY4_DFLY_PRE + ".*.", "%s.%s." % (HY4_DFLY_PRE, sel))
+                    for g in CKPT_MAP_HY4_DFLY_BLK[stem]]
+        if pattern in CKPT_MAP_HY4:
+            return list(CKPT_MAP_HY4[pattern])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_HY4:
+                if sel == "*":
+                    return list(CKPT_MAP_HY4[stem])
+                return [g.replace(HY4_PRE + ".*.", "%s.%s." % (HY4_PRE, sel))
+                        for g in CKPT_MAP_HY4[stem]]
+            if stem.endswith(".weight") and stem[:-7] in EXL3_STEMS_HY4:
+                projs = EXL3_STEMS_HY4[stem[:-7]]
+                if sel == "*":
+                    return [HY4_PRE + ".*." + p + ".weight" for p in projs]
+                return ["%s.%s.%s.weight" % (HY4_PRE, sel, p) for p in projs]
+        sys.exit("the pattern %r is not one the Hy4 mapping knows (rtn / cast / gptq read the checkpoint)" % pattern)
+
     if layout == "ricursive":
         if pattern in CKPT_MAP_RICURSIVE:
             return list(CKPT_MAP_RICURSIVE[pattern])
@@ -763,6 +886,8 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
         return both(pattern)
     if pattern in CKPT_MAP_MTP:
         return list(CKPT_MAP_MTP[pattern])
+    if pattern in MTP_MLP_PROJS:
+        return [p + ".weight" for p in MTP_MLP_PROJS[pattern]]
     m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|down)_exps\.\*\.weight", pattern)
     if m:
         sel, proj_kind = m.group(1), m.group(2)
@@ -797,10 +922,51 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-def parse_args(argv):
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe")
+KNOWN_QUANTIZERS = ("exl3i", "rtn", "cast", "gptq", "awq", "copy")
+VALID_EXL3I_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+
+
+def validate_exl3i_opts(recipe, no, opts):
+    if not opts.get("src"):
+        sys.exit("%s:%d: an exl3i rule needs src=" % (recipe, no))
+    if opts.get("codebook") != "mad":
+        sys.exit("%s:%d: an exl3i rule needs codebook=mad" % (recipe, no))
+    unknown = set(opts) - VALID_EXL3I_OPTS
+    if unknown:
+        sys.exit("%s:%d: unknown exl3i option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
+    if "rate" in opts:
+        raw_rate = opts["rate"]
+        try:
+            rval = float(raw_rate)
+        except ValueError:
+            sys.exit("%s:%d: invalid exl3i rate=%r" % (recipe, no, raw_rate))
+        if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
+            sys.exit("%s:%d: invalid exl3i rate=%r (expected 1/8-step value in [1.0, 8.0])" % (recipe, no, raw_rate))
+    if "rows" in opts and opts["rows"] not in ("natural", "r16"):
+        sys.exit("%s:%d: invalid exl3i rows=%r (expected natural or r16)" % (recipe, no, opts["rows"]))
+    if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
+        sys.exit("%s:%d: invalid exl3i strict_stamp=%r (expected 0 or 1)" % (recipe, no, opts["strict_stamp"]))
+
+
+def validate_recipe_file(path):
+    """Parse and statically validate syntax, quantizers, and exl3i options in a recipe file."""
+    rules = parse_recipe(path)
+    for no, _pattern, quant, opts in rules:
+        if quant not in KNOWN_QUANTIZERS:
+            sys.exit("%s:%d: unknown quantizer %r" % (path, no, quant))
+        if quant == "exl3i":
+            validate_exl3i_opts(path, no, opts)
+    return rules
+
+
+def parse_cli(argv):
     recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "exl3quant",
                           "recipes", "ornith-15-35b-a3b-exl3-k4.recipe")
     arch = "auto"
+    strict = False
+    as_json = False
+    validate_only = False
     pos = []
     i = 1
     while i < len(argv):
@@ -815,56 +981,107 @@ def parse_args(argv):
             i += 1
         elif arg == "--arch":
             if i + 1 >= len(argv):
-                sys.exit("--arch needs auto, qwen35, ling, nemotronh, ricursive, gemma4, qwen4, or qwen4moe")
+                sys.exit("--arch needs %s" % ", ".join(VALID_ARCHES))
             arch = argv[i + 1]
             i += 2
         elif arg.startswith("--arch="):
             arch = arg.split("=", 1)[1]
             i += 1
+        elif arg == "--strict":
+            strict = True
+            i += 1
+        elif arg == "--json":
+            as_json = True
+            i += 1
+        elif arg == "--validate-only":
+            validate_only = True
+            i += 1
         elif arg in ("-h", "--help"):
             sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                     "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4|qwen4|qwen4moe] "
-                     "<level directory> <checkpoint directory>")
+                     "[--arch %s] [--strict] [--json] "
+                     "<level directory> <checkpoint directory>\n"
+                     "       exl3_recipe_check.py --validate-only [--json] <recipe>..."
+                     % "|".join(VALID_ARCHES))
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
             pos.append(arg)
             i += 1
-    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "qwen4", "qwen4moe"):
-        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, ricursive, gemma4, qwen4, or qwen4moe)" % arch)
+    if arch not in VALID_ARCHES:
+        sys.exit("invalid --arch %r (expected %s)" % (arch, ", ".join(VALID_ARCHES)))
+    if validate_only:
+        if not pos:
+            sys.exit("--validate-only requires at least one recipe path")
+        return {
+            "validate_only": True,
+            "recipes": pos,
+            "as_json": as_json,
+            "strict": strict,
+            "recipe": recipe,
+            "arch": arch,
+            "level": None,
+            "ckpt": None,
+        }
     if len(pos) != 2:
         sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                 "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4|qwen4|qwen4moe] "
-                 "<level directory> <checkpoint directory>")
-    return recipe, arch, pos[0], pos[1]
+                 "[--arch %s] [--strict] [--json] "
+                 "<level directory> <checkpoint directory>" % "|".join(VALID_ARCHES))
+    return {
+        "validate_only": False,
+        "recipes": [],
+        "as_json": as_json,
+        "strict": strict,
+        "recipe": recipe,
+        "arch": arch,
+        "level": pos[0],
+        "ckpt": pos[1],
+    }
+
+
+def parse_args(argv):
+    cfg = parse_cli(argv)
+    return cfg["recipe"], cfg["arch"], cfg["level"], cfg["ckpt"]
 
 
 def main(argv):
-    recipe, arch, level, ckpt = parse_args(argv)
+    cfg = parse_cli(argv)
+    if cfg["validate_only"]:
+        results = []
+        for path in cfg["recipes"]:
+            rules = validate_recipe_file(path)
+            exl3_rules = sum(1 for _, _, q, _ in rules if q == "exl3i")
+            results.append({"recipe": path, "rules": len(rules), "exl3i_rules": exl3_rules, "ok": True})
+            if not cfg["as_json"]:
+                print("RECIPE OK: %s (%d rules, %d exl3i)" % (path, len(rules), exl3_rules))
+        if cfg["as_json"]:
+            print(json.dumps({"ok": True, "recipes": results}, indent=2))
+        return 0
+
+    recipe, arch, level, ckpt = cfg["recipe"], cfg["arch"], cfg["level"], cfg["ckpt"]
+    strict, as_json = cfg["strict"], cfg["as_json"]
     level_names = read_names(level, "the level")
     ckpt_names = read_names(ckpt, "the checkpoint")
     layout, mtp_layer = detect_layout(level_names, ckpt_names, arch=arch)
     rules = parse_recipe(recipe)
     taken_level, taken_ckpt = {}, {}
-    print("recipe:     %s" % recipe)
-    print("layout:     %s%s" % (layout,
-                                 " (mtp layer %d)" % mtp_layer if layout == "ling" and mtp_layer is not None else ""))
-    print("level:      %s (%d tensors)" % (level, len(level_names)))
-    print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
+    rule_results = []
+    skipped_rules = []
+    if not as_json:
+        print("recipe:     %s" % recipe)
+        print("layout:     %s%s" % (layout,
+                                     " (mtp layer %d)" % mtp_layer if layout == "ling" and mtp_layer is not None else ""))
+        print("level:      %s (%d tensors)" % (level, len(level_names)))
+        print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
     for no, pattern, quant, opts in rules:
         if quant == "exl3i":
-            if not opts.get("src"):
-                sys.exit("%s:%d: an exl3i rule needs src=" % (recipe, no))
-            if opts.get("codebook") != "mad":
-                sys.exit("%s:%d: an exl3i rule needs codebook=mad" % (recipe, no))
-            unknown = set(opts) - {"src", "codebook", "rate", "rows", "strict_stamp"}
-            if unknown:
-                sys.exit("%s:%d: unknown exl3i option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
+            validate_exl3i_opts(recipe, no, opts)
             globs, names, taken, which = exl3_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
-        elif quant in ("rtn", "cast"):
+        elif quant in ("rtn", "cast") or (quant == "gptq" and layout == "hy4"):
             globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
         else:
-            print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
+            skipped_rules.append({"line": no, "pattern": pattern, "quant": quant})
+            if not as_json:
+                print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
             continue
         count = 0
         # In Ling mode, KDA layers store attention.g_proj as an EXL3 level tensor (blk.*.attn_gate)
@@ -887,13 +1104,39 @@ def main(argv):
                 if n not in taken and n not in skip_head_gate and rx.match(n):
                     taken[n] = no
                     count += 1
-        print("%d: %-33s %-6s -> %3d tensor(s) from the %s" % (no, pattern, quant, count, which))
-    for label, names, taken in (("the level", level_names, taken_level),
-                                ("the checkpoint", ckpt_names, taken_ckpt)):
-        rest_n = [n for n in names if n not in taken]
-        print("\nnothing takes %d of %s's tensors:" % (len(rest_n), label))
-        for n in rest_n:
-            print("  %s" % n)
+        rule_results.append({
+            "line": no,
+            "pattern": pattern,
+            "quant": quant,
+            "source": which,
+            "matched": count,
+        })
+        if not as_json:
+            print("%d: %-33s %-6s -> %3d tensor(s) from the %s" % (no, pattern, quant, count, which))
+    untaken_level = [n for n in level_names if n not in taken_level]
+    untaken_ckpt = [n for n in ckpt_names if n not in taken_ckpt]
+    ok = (len(untaken_level) == 0 and len(untaken_ckpt) == 0 and len(skipped_rules) == 0)
+    if as_json:
+        print(json.dumps({
+            "recipe": recipe,
+            "layout": layout,
+            "mtp_layer": mtp_layer,
+            "level_total": len(level_names),
+            "ckpt_total": len(ckpt_names),
+            "rules": rule_results,
+            "skipped_rules": skipped_rules,
+            "untaken_level": untaken_level,
+            "untaken_ckpt": untaken_ckpt,
+            "ok": ok,
+        }, indent=2))
+    else:
+        for label, rest_n in (("the level", untaken_level),
+                              ("the checkpoint", untaken_ckpt)):
+            print("\nnothing takes %d of %s's tensors:" % (len(rest_n), label))
+            for n in rest_n:
+                print("  %s" % n)
+    if strict and not ok:
+        return 1
     return 0
 
 
