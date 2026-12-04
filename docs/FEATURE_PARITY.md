@@ -10,42 +10,43 @@ Legend:
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.4.1` Feature | ABI 46 Hook / CLI Flag | `qwen35_exl3` | `qwen35moe_exl3` | `gemma4_exl3` | `bailing_exl3` | `nemotronh_exl3` | `hyv4flash` | `ricursive_exl3` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES |
-| Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES |
-| Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES |
-| ABI 46 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES |
-| KV Cache Quantization (`i8` / `i4r`) | `--kv-cache-dtype` | YES | YES | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
-| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | N/A | N/A | N/A | YES | N/A |
-| Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES |
-| KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES |
-| Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES |
-| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | N/A | N/A | N/A | N/A | N/A |
-| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | NEXT | YES |
-| Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES | YES | YES | YES | YES (DFlash2) |
-| Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
-| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES | N/A | N/A | YES | YES |
-| Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | YES | N/A | N/A | N/A | N/A |
-| EXL3 Rerank at TP2 / TP4 | `exl3i_rerank` (`vocab_off`) | YES | YES | N/A | N/A | N/A | N/A | YES |
-| Disk-Backed N-gram / Engram Tables | `--ngram-placement disk` (`RowScale`) | N/A | N/A | N/A | N/A | N/A | YES | N/A |
-| Multimodal Towers (Vision / Audio) | `max_enc_patches`, `max_audio_frames` | YES | YES | YES | YES | YES (RADIO) | CORE (vis proc) | N/A |
-| Runtime LoRA Adapters | `--lora` (`core/lora/lora.cpp`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) |
+| Stock `v2.4.1` Feature | ABI 46 Hook / CLI Flag | `qwen35_exl3` | `qwen35moe_exl3` | `qwen4*_exl3` | `gemma4_exl3` | `bailing_exl3` | `nemotronh_exl3` | `hyv4flash` | `ricursive_exl3` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES | YES |
+| Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
+| Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
+| ABI 46 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
+| KV Cache Quantization (`i8` / `i4r`) | `--kv-cache-dtype` | YES | YES | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
+| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES (QSA) | N/A | N/A | N/A | YES | N/A |
+| Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
+| KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
+| Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
+| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | YES | N/A | N/A | N/A | N/A | N/A |
+| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | NEXT | YES |
+| Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES (MTP) | YES | YES | YES | YES | YES (DFlash2) |
+| Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (MTP) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
+| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | N/A | YES | N/A | N/A | YES | YES |
+| Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | N/A | YES | N/A | N/A | N/A | N/A |
+| EXL3 Rerank at TP2 / TP4 | `exl3i_rerank` (`vocab_off`) | YES | YES | N/A | N/A | N/A | N/A | N/A | YES |
+| Disk-Backed N-gram / Engram Tables | `--ngram-placement disk` (`RowScale`) | N/A | N/A | YES (PLE mapped) | N/A | N/A | N/A | YES | N/A |
+| Multimodal Towers (Vision / Audio) | `max_enc_patches`, `max_audio_frames` | YES | YES | YES (ViT BF16) | YES | YES | YES (RADIO) | CORE (vis proc) | N/A |
+| Runtime LoRA Adapters | `--lora` (`core/lora/lora.cpp`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) | CORE (`exl3i`) |
 
 Notes on Section 1:
-- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`QSA`/`DSA`, `hyv4flash`). The six dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
+- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`QSA`/`DSA`, `hyv4flash`, `qwen4*_exl3`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
+- `qwen4*_exl3` (`qwen4moe_exl3`, `qwen4exp_exl3`, `qwen4_exl3`) enters `exl3-2.4.1-r0.5.0` at `Early Preview`; live RDNA 4 GPU parity, KL, and speed gates run as soon as the first `Qwen/Qwen4-35B-A3B` EXL3-V3 checkpoint completes.
 - On `--draft-coupling on`, `qwen35_exl3` / `qwen35moe_exl3` (`DFlash1`), `gemma4_exl3` (`DFlash1` and assistant head), and `nemotronh_exl3` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock `v2.4.1`.
 
-## 2. Kernel Plugin Parity (`exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`)
+## 2. Kernel Plugin Parity (`exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`)
 
 | Kernel Capability | Stock `v2.4.1` Reference | OOT Status | Notes |
 |---|---|---|---|
 | EXL3-V3 Dense (`mad`, 1/8 steps) | `plugin/exl3i` | YES | Includes AQ v6 (`exl3i_actq`), T2 prefill, A8 GEMM, byte-sum MAD GEMV |
 | EXL3-V3 MoE (`gate_up`, `down`, `up`) | `plugin/exl3i` (`gate_up`/`down`) | YES | Extended with ungated `moe_exl3_up` (`relu2`), width-sharded TP2/TP4 experts, `sudot4` byte-sum `dot_run` + INT8 WMMA (`wmma_i32_16x16x16_iu8`) + empirical `auto` dispatch, `SideOps` (`shared_side`), `TH_LOAD_NT`, EXL3 shared experts |
-| ABI 46 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `exl3i`, `libr4d_hy4flash`, and `libr4d_ricursive` (0 bad) |
+| ABI 46 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`, and `libr4d_qwen4moe` (0 bad) |
 | EXL3 Token Embeddings & Rerank | `embed_exl3i`, `embed_tq`, `exl3i_rerank` | YES | Chained decode/verify forms, `vocab_off` supported for TP2/TP4 |
 | Hy4 Disk-Backed `embed_lookup_q` | `libavx` (scalar scale only) | YES | OOT host row in `libr4d_hy4flash` adds per-row `RowScale` + `O_DIRECT` / `pread` without touching stock core |
-| Minimal Kernel Footprint | `libr4d_ricursive` (4 ops / 6 kernel rows) | YES | `libr4d_ricursive` is a strict delta plugin. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
+| Minimal Kernel Footprint | `libr4d_ricursive` (4 ops / 6 kernel rows), `libr4d_qwen4moe` (`head_dim 256`, `block_size 4`, `gqa 8`/`4` + `qsa_score` `heads<=16`) | YES | `libr4d_ricursive` and `libr4d_qwen4moe` are strict delta plugins. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.4.1`)
 

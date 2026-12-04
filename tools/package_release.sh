@@ -25,15 +25,19 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples}
 mkdir -p "$OUT"
 
-# Copy only our 11 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 15 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/exl3i.so \
   kernels/libr4d_hy4flash.so \
   kernels/libr4d_ricursive.so \
+  kernels/libr4d_qwen4moe.so \
   quantizers/exl3quant.so \
   architectures/qwen35_exl3.so \
   architectures/qwen35moe_exl3.so \
+  architectures/qwen4exp_exl3.so \
+  architectures/qwen4moe_exl3.so \
+  architectures/qwen4_exl3.so \
   architectures/gemma4_exl3.so \
   architectures/bailing_exl3.so \
   architectures/nemotronh_exl3.so \

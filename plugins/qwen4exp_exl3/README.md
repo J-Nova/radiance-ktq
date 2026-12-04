@@ -32,4 +32,5 @@ rad-convert <checkpoint> \
 
 ## Status
 
-Verified against the public `Qwen/Qwen4-35B-A3B` release spec (`rev 849378c8`: `model_type: qwen4_moe`, 40 layers, M-RoPE `mrope_section=[11,11,10]` interleaved, PLE layer 2 across 128 shards, QSA 4H x 128D ratio 4, 256 experts x 512 top-8, 27-block BF16 vision tower, native 1-layer QSA MTP), `qwen4_exp` (`Qwen3.8-Flash-Next`), and dense `qwen4` (`huggingface/transformers#51678`). Live checkpoint KL and GPU card gates run as soon as the EXL3-V3 quantized level finishes.
+- **Maturity tier:** `Early Preview` (see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
+- Verified against the public `Qwen/Qwen4-35B-A3B` release spec (`rev 849378c8`: `model_type: qwen4_moe`, 40 layers, M-RoPE `mrope_section=[11,11,10]` interleaved, PLE layer 2 across 128 shards, QSA 4H x 128D ratio 4, 256 experts x 512 top-8, 27-block BF16 vision tower, native 1-layer QSA MTP), `qwen4_exp` (`Qwen3.8-Flash-Next`), and dense `qwen4` (`huggingface/transformers#51678`). Live checkpoint KL and GPU card gates run as soon as the EXL3-V3 quantized level finishes.
