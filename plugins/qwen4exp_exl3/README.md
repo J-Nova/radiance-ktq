@@ -30,7 +30,15 @@ rad-convert <checkpoint> \
   -o qwen4-35b-a3b-exl3.rad
 ```
 
+## Serving notes (`Qwen/Qwen4-35B-A3B`)
+
+See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
+
+- **Kernel order:** Include `libr4d_qwen4moe` ahead of `libr4d` in `server.kernels` (`"libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"`) so QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) resolves cleanly.
+- **PLE n-gram table (`38.15 GiB`):** Set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM (otherwise `ram` auto-placement pins `38.15 GiB` and can exhaust Linux pinned-page limits when carving the KV pool).
+- **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host pools lock cleanly and `libavx` uses `io_uring` instead of synchronous `pread`.
+
 ## Status
 
 - **Maturity tier:** `Early Preview` (see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
-- Verified against the public `Qwen/Qwen4-35B-A3B` release spec (`rev 849378c8`: `model_type: qwen4_moe`, 40 layers, M-RoPE `mrope_section=[11,11,10]` interleaved, PLE layer 2 across 128 shards, QSA 4H x 128D ratio 4, 256 experts x 512 top-8, 27-block BF16 vision tower, native 1-layer QSA MTP), `qwen4_exp` (`Qwen3.8-Flash-Next`), and dense `qwen4` (`huggingface/transformers#51678`). Live checkpoint KL and GPU card gates run as soon as the EXL3-V3 quantized level finishes.
+- Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with a converted `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 `.rad` (`57.46 GiB`, quantized `blk.40` MTP K4, `kv-cache-dtype: i8`, `ngram-placement: disk`, `chained launches: on`): TP1 (`19.70 GiB` VRAM, MTP off/on), TP2 (`11.56 GiB/card`, MTP on), and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`). Full-vocab KL and `c1..c8` promotion gates follow in `exl3-2.4.1-r0.7.0`.

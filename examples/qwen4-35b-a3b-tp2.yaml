@@ -1,0 +1,38 @@
+# Qwen/Qwen4-35B-A3B EXL3-V3 on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
+# with unmodified stock Radiance v2.4.1.
+#
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/qwen4-35b-a3b-tp2.yaml
+#
+# Docker notes (important for the 38.15 GiB PLE n-gram table):
+#   - Pass `--ulimit memlock=-1` so pinned host memory stays locked cleanly.
+#   - Pass `--security-opt seccomp=unconfined` so libavx uses io_uring instead of
+#     synchronous pread when `ngram-placement: disk` is active.
+#   - Keep `ngram-placement: disk` on hosts with < 128 GiB free TTM/pinned RAM or
+#     when co-hosting another model on the same machine; switch to `ram` (auto) on
+#     dedicated high-RAM hosts to keep the 38.15 GiB PLE table in pinned host RAM.
+#   - `libr4d_qwen4moe` MUST be listed in `server.kernels` (ahead of `libr4d`) for
+#     head_dim=256, block_size=4, gqa=8/4 QSA paged attention.
+#   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7 GiB VRAM at K4, ~11.5 GiB free).
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"
+
+models:
+  qwen4-35b-a3b-exl3:
+    model: /path/to/qwen4-35b-a3b-exl3.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    max-model-len: 65536
+    max-num-batched-tokens: 2048
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    ngram-placement: disk
+    # Set to 1 to enable native 1-layer QSA MTP speculation (blk.40):
+    num-speculative-tokens: 1
+    # Optional: halve GDN linear-attention state cache memory vs f32 default:
+    # state-cache-dtype: f16
