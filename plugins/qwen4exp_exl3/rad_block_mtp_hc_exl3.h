@@ -181,6 +181,24 @@ inline int MtpHcEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     MoeQEXL3::Src ms = src.mlp;
     ms.cfg = moecfg;
     ms.cfg.rows = moecfg.rows > 0 ? moecfg.rows : rows;
+    ms.cfg.probed_layer = -1;
+    ms.cfg.probed_expert = ms.cfg.expert_base;
+    ms.cfg.probed_count = 0;
+    {
+        /* Probe the MTP layer's routed experts so levels with mtp_bits=0 (BF16 MTP alongside
+         * EXL3-V3 trunk experts) fall back cleanly to BF16 moe_gemm at TP1, TP2, and TP4. */
+        MoeQEXL3::Config pcfg = ms.cfg;
+        pcfg.expert_exl3i = 0;
+        pcfg.expert_bf16  = 0;
+        RAD_ARCH_TRY(MoeQEXL3::probe(b, nm, l, ms, &pcfg));
+        ms.cfg.probed_layer  = pcfg.probed_layer;
+        ms.cfg.probed_expert = pcfg.probed_expert;
+        ms.cfg.probed_count  = pcfg.probed_count;
+        if (pcfg.expert_bf16) {
+            ms.cfg.expert_exl3i = 0;
+            ms.cfg.expert_bf16  = 1;
+        }
+    }
     mlp.ar_out_take = hc_mlp.ar_take();
     RAD_ARCH_TRY(mlp.declare(b, nm, g, l, w.mlp, ms, false, false, kArNone,
                              hc_mlp.op_ar_write != 0));

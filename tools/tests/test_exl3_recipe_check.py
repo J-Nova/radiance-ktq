@@ -977,10 +977,43 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             lvl, ckpt = _write_pair(tmp, q4_level, q4_ckpt)
-            res = _run_cli("--recipe", str(q4_recipe), lvl, ckpt)
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
-        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+            res = _run_cli("--arch", "qwen4moe", "--recipe", str(q4_recipe), lvl, ckpt)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+            self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+
+            # Also test mtp_bits=0 (explicit blk.4.* cast dtype=bf16 rules on a 4-layer synthetic model).
+            k2_level = [n for n in q4_level if not n.startswith("mtp.")]
+            k2_ckpt = q4_ckpt + [
+                "mtp.layers.0.self_attn.q_proj.weight",
+                "mtp.layers.0.self_attn.k_proj.weight",
+                "mtp.layers.0.self_attn.v_proj.weight",
+                "mtp.layers.0.self_attn.o_proj.weight",
+                "mtp.layers.0.mlp.experts.gate_up_proj",
+                "mtp.layers.0.mlp.experts.down_proj",
+                "mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight",
+                "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+            ]
+            k2_recipe_path = Path(tmp) / "q4-mtp-bf16.recipe"
+            mtp_override = "\n".join([
+                "blk.4.attn_qg.weight             cast   dtype=bf16",
+                "blk.4.attn_k.weight              cast   dtype=bf16",
+                "blk.4.attn_v.weight              cast   dtype=bf16",
+                "blk.4.attn_output.weight         cast   dtype=bf16",
+                "blk.4.ffn_gate_up_exps.*.weight  cast   dtype=bf16",
+                "blk.4.ffn_down_exps.*.weight     cast   dtype=bf16",
+                "blk.4.ffn_gate_up_shexp.weight   cast   dtype=bf16",
+                "blk.4.ffn_down_shexp.weight      cast   dtype=bf16",
+            ]) + "\n"
+            k2_recipe_path.write_text(mtp_override + q4_recipe.read_text(encoding="utf-8"), encoding="utf-8")
+            k2_dir = Path(tmp) / "k2"
+            k2_dir.mkdir()
+            lvl2, ckpt2 = _write_pair(str(k2_dir), k2_level, k2_ckpt)
+            res2 = _run_cli("--arch", "qwen4moe", "--recipe", str(k2_recipe_path), lvl2, ckpt2)
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res2.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res2.stdout)
 
 
     def test_nemotronh_complete_lilicorr_recipe(self):

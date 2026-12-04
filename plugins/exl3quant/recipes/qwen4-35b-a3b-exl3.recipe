@@ -21,6 +21,8 @@
 
 # -- Trunk attention and GDN linears (40 layers + MTP virtual layer blk.40).
 #    GDN in_proj_a / in_proj_b are [32, 2048] (not divisible by 128) and stay BF16.
+#    For a level quantized with mtp_bits=0, prepend `cast dtype=bf16` rules for blk.40
+#    (attn_{qg,k,v,output}, ffn_{gate_up,down}_exps.*, ffn_{gate_up,down}_shexp) above here.
 blk.*.attn_qg.weight             exl3i  src=<level> codebook=mad
 blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_v.weight              exl3i  src=<level> codebook=mad

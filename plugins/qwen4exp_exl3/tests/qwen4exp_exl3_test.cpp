@@ -24,6 +24,7 @@
 namespace {
 
 int     TEST_EXPERTS_PLAIN = 0;
+int     TEST_MTP_PLAIN     = 0;
 int     TEST_DENSE_EXL3    = 1;
 int64_t TEST_N_EMBD        = 2048;
 int64_t TEST_N_FF_EXP      = 512;
@@ -51,14 +52,18 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         return RAD_OK;
     };
 
-    /* Routed experts: EXL3-V3 (format 15) unless refusal test asks for plain BF16. */
+    const bool is_mtp_layer = TEST_MTP_PLAIN && std::strncmp(source, "blk.4.", 6) == 0;
+
+    /* Routed experts: EXL3-V3 (format 15) unless refusal or BF16-MTP test asks for plain BF16. */
     if (std::strstr(source, ".ffn_gate_up_exps.")) {
-        return TEST_EXPERTS_PLAIN ? ret_bf16(2 * TEST_N_FF_EXP, TEST_N_EMBD)
-                                  : ret_exl3(2 * TEST_N_FF_EXP, TEST_N_EMBD, 1, 56);
+        return (TEST_EXPERTS_PLAIN || is_mtp_layer)
+                   ? ret_bf16(2 * TEST_N_FF_EXP, TEST_N_EMBD)
+                   : ret_exl3(2 * TEST_N_FF_EXP, TEST_N_EMBD, 1, 56);
     }
     if (std::strstr(source, ".ffn_down_exps.")) {
-        return TEST_EXPERTS_PLAIN ? ret_bf16(TEST_N_EMBD, TEST_N_FF_EXP)
-                                  : ret_exl3(TEST_N_EMBD, TEST_N_FF_EXP, 0, 64);
+        return (TEST_EXPERTS_PLAIN || is_mtp_layer)
+                   ? ret_bf16(TEST_N_EMBD, TEST_N_FF_EXP)
+                   : ret_exl3(TEST_N_EMBD, TEST_N_FF_EXP, 0, 64);
     }
 
     /* Shared expert: BF16 or EXL3. */
@@ -69,8 +74,8 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
     if (std::strstr(source, ".ffn_gate_shexp"))
         return ret_bf16(1, TEST_N_EMBD);
 
-    /* Dense trunk projections: EXL3-V3 when TEST_DENSE_EXL3, else plain BF16. */
-    if (TEST_DENSE_EXL3) {
+    /* Dense trunk projections: EXL3-V3 when TEST_DENSE_EXL3 (except BF16 MTP test), else BF16. */
+    if (TEST_DENSE_EXL3 && !is_mtp_layer) {
         if (std::strstr(source, ".attn_qg.weight"))
             return ret_exl3(2 * TEST_Q_DIM, TEST_N_EMBD, 0, 80);
         if (std::strstr(source, ".attn_k.weight") || std::strstr(source, ".attn_v.weight"))
@@ -1027,6 +1032,61 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
             CHECK(!dc.step_fail.empty());
         }
     }
+}
+
+/* Verify BF16 MTP fallback (mtp_bits=0 levels such as K2) alongside EXL3-V3 trunk experts at TP1/TP2. */
+TEST(qwen4_35b_a3b_bf16_mtp_fallback_tp1_tp2) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN = 1;
+    TEST_DENSE_EXL3 = 1;
+    TEST_N_EMBD = 2048;
+    TEST_N_FF_EXP = 512;
+    TEST_N_FF_SHEXP = 512;
+    TEST_Q_DIM = 4096;
+    TEST_KV_DIM = 512;
+    TEST_GDN_CONV_DIM = 8192;
+    TEST_GDN_V_DIM = 4096;
+    TEST_GDN_NV = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("mtp_num_hidden_layers", "1");
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/1);
+        const int rc = qwen4moe_exl3::declare(&fb, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        const auto& m = qwen4moe_exl3::g_model[0];
+        CHECK(m.have_mtp);
+        CHECK_EQ(m.moecfg.expert_exl3i, 1);
+        CHECK_EQ(m.moecfg.expert_bf16, 0);
+        CHECK_EQ(m.mtp.mlp.c.expert_exl3i, 0);
+        CHECK_EQ(m.mtp.mlp.c.expert_bf16, 1);
+        CHECK(has_op(fb, "moe_exl3_gate_up"));
+        CHECK(has_op(fb, "moe_gemm"));
+    }
+    TEST_MTP_PLAIN = 0;
 }
 
 RAD_TEST_MAIN()
