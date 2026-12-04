@@ -14,7 +14,7 @@ medians of two interleaved passes; ratios vs keptn's `main` (6e3f284). R9700, TP
 
 `EXL3I_INT8_VERIFY=1` moves the 17..128-row launches onto int8 rows (below). Nothing else is configurable.
 
-## Speed (V3 2.00 unless noted; step time ratio, lower = faster)
+## Speed on the RX 9070 XT (V3 2.00 unless noted; step time ratio, lower = faster)
 
 | case | head / main |
 |---|---|
@@ -28,6 +28,50 @@ medians of two interleaved passes; ratios vs keptn's `main` (6e3f284). R9700, TP
 
 The decode gain is a fixed ~5.8 ms (DFlash2 off) / ~3.7 ms (on) per step; attention's cost grows with context the same in
 both builds, so the ratio shrinks slowly with context. Prefill's ratio shrinks with length as attention's share grows.
+
+## Speed on the R9700 (radiance's target card)
+
+Qwen3.8-27B EXL3-V3 (host-embed files), Radeon AI PRO R9700 32 GB at the 210 W cap, radiance 2.4.1; branch at d1bc028 vs `main`
+6e3f284; medians of 2-3 timed runs, one pass (a reversed second pass is pending). Ratios are branch / main: below 1 = faster for
+step time and TTFT, above 1 = faster for prefill tok/s. "DF" = DFlash2 speculative decoding.
+
+Decode step (batch 1), DF off, by bpw and context:
+
+| bpw | TP | ctx 0 | 8k | 32k | 128k |
+|---|---|---|---|---|---|
+| 2.00 | 1 | 0.804 | 0.811 | 0.822 | 0.860 |
+| 3.00 | 1 | 0.774 | 0.781 | 0.792 | - |
+| 4.00 | 1 | 0.810 | 0.815 | 0.824 | - |
+| 5.00 | 1 | 0.834 | 0.838 | 0.848 | - |
+| 6.00 | 1 | 0.866 | 0.867 | 0.873 | 0.895 |
+| 2.00 | 2 | 0.893 | 0.895 | 0.904 | 0.924 |
+| 6.00 | 2 | 0.899 | 0.903 | 0.912 | 0.944 |
+
+DFlash2 on, step time at batch 1 / 4 / 8 / 16 (context 0):
+
+| bpw | TP | b1 | b4 | b8 | b16 |
+|---|---|---|---|---|---|
+| 2.00 | 1 | 0.869 | 0.605 | 0.821 | 0.913 |
+| 3.00 | 1 | 0.885 | 0.623 | 0.827 | 0.945 |
+| 4.00 | 1 | 0.924 | 0.650 | 0.870 | 0.946 |
+| 6.00 | 1 | 0.968 | 0.667 | 0.869 | 0.965 |
+| 2.00 | 2 | 0.910 | 0.607 | 0.802 | 0.895 |
+| 6.00 | 2 | 0.962 | 0.598 | 0.889 | 0.966 |
+
+Prefill and time to first token:
+
+| bpw | TP | prefill 2k / 8k / 32k / 128k (tok/s ratio, DF off) | TTFT ~180 / ~320-token prompt |
+|---|---|---|---|
+| 2.00 | 1 | 1.002 / 0.993 / 1.000 / 1.004 | 0.850 / 0.570 |
+| 3.00 | 1 | 1.031 / 1.011 / 1.008 / - | 0.865 / 0.561 |
+| 4.00 | 1 | 1.030 / 1.012 / 1.008 / - | 0.894 / 0.564 |
+| 5.00 | 1 | 1.033 / 1.014 / 1.009 / - | 0.906 / 0.556 |
+| 6.00 | 1 | 0.990 / 0.992 / 1.000 / 1.004 | 0.916 / 0.567 |
+| 2.00 | 2 | 1.062 / 1.035 / 1.029 / 1.020 | 0.844 / 0.636 |
+| 6.00 | 2 | 1.054 / 1.032 / 1.026 / 1.017 | 0.942 / 0.654 |
+
+Absolute examples (ms per decode step, TP1, DF off, ctx 0, main -> branch): 2.00 26.10 -> 20.99, 4.00 32.65 -> 26.44,
+6.00 41.30 -> 35.77. The MoE path (Gemma-4-26B-A4B, m475) is unchanged by this branch (ratios 0.994-1.003).
 
 ## Quality
 
