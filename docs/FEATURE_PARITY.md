@@ -34,7 +34,7 @@ Legend:
 
 Notes on Section 1:
 - `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`QSA`/`DSA`, `hyv4flash`, `qwen4*_exl3`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
-- `qwen4*_exl3` (`qwen4moe_exl3`, `qwen4exp_exl3`, `qwen4_exl3`) enters `exl3-2.4.1-r0.5.0` at `Early Preview`, live-verified on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 (TP1/TP2, native MTP and `RadixArk/Qwen4-35B-A3B-Dflash2` at `AL = 5.237`, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls).
+- `qwen4moe_exl3` enters `exl3-2.4.1-r0.5.0` at `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4exp_exl3` and `qwen4_exl3` at `Early Preview`), live-verified on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 (TP1/TP2, native MTP and `RadixArk/Qwen4-35B-A3B-Dflash2` at `AL = 5.237`, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls).
 - On `--draft-coupling on`, `qwen35_exl3` / `qwen35moe_exl3` (`DFlash1`), `gemma4_exl3` (`DFlash1` and assistant head), and `nemotronh_exl3` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock `v2.4.1`.
 
 ## 2. Kernel Plugin Parity (`exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`)

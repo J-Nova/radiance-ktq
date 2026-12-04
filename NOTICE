@@ -17,13 +17,17 @@ repository derive from Radiance's plugin ABI and reference architectures
 (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
 rad_block_dflash2), with upstream EXL3 foundations contributed by:
 
-- Deadcode: Radiance core, Plugin ABI 46, out-of-tree SDK, and base
-  architectures
-- Hero422: EXL3 dense RDNA 4 kernels (exl3i / exl3r4d fast dense and prefill
-  forms, 129-row A8/AQ threshold, KS slab verify, opt-in EXL3I_INT8_VERIFY,
-  DEC_PREP single-rotation decode, mad GEMV spill removal, PERFORMANCE.md),
-  qwen35_exl3 tensor parallelism and multi-instance serving, table-quantised
-  token embeddings (embed_tq), and gfx12-generic support
+- Deadcode: Radiance core, Plugin ABI 46, out-of-tree SDK, base
+  architectures, and IQR / IQR-V3 (docs/IQR.md: the mad computed codebook
+  on the rotated int8 grid and byte-sum iqr_gemv_kernel form that exl3i and
+  EXL3-V3 build on)
+- Hero422: EXL3-V3 adaptation of IQR's mad computed codebook and byte-sum
+  GEMV form (rad-exl3-mix), EXL3 dense RDNA 4 kernels (exl3i / exl3r4d fast
+  dense and prefill forms, 129-row A8/AQ threshold, KS slab verify, opt-in
+  EXL3I_INT8_VERIFY, DEC_PREP single-rotation decode, mad GEMV spill removal,
+  docs/PERFORMANCE.md), qwen35_exl3 tensor parallelism and multi-instance
+  serving, table-quantised token embeddings (embed_tq), and gfx12-generic
+  support
 - Code000: Original Hy4-flash architecture and kernel foundation
   (RadianceHy4Flash: hyv4flash, libr4d_hy4flash, Engram, iHC, DFly2) and
   qwen35_exl3 plugin skeleton and host test infrastructure
@@ -46,7 +50,8 @@ Copyright 2026 Dylan Johnston
 Licensed under the Apache License, Version 2.0.
 
 The routed-expert EXL3 rows (moe_exl3_gate_up / moe_exl3_down) derive from
-radiance-exl3:
+radiance-exl3 (imported via mikoskinen/r9700-exact-serving, Copyright 2026
+Mikael Koskinen, Apache-2.0):
 - common/exl3import/include/exl3i_moe_abi.h (op contract)
 - plugins/exl3i/moe_ref.c (host reference)
 - plugins/exl3i/exl3i_moe.hip.h and plugins/exl3i/moe.c (device rows)
