@@ -3,7 +3,8 @@
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>]
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]]
+//     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -1509,6 +1510,9 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
            upload_op_tabs(KTQI_MOE_DOWN, bw->dn_p, &bw->dn_tabs);
 }
 
+static std::vector<std::string> BENCH_SHAPES;   // --shapes: name substrings (empty: every shape)
+static std::vector<int64_t> BENCH_TOKENS;       // --tokens (empty: the default lengths)
+
 static void bench_shape(const BenchShape& sh) {
     Arena war;
     BenchWeights bw;
@@ -1528,7 +1532,8 @@ static void bench_shape(const BenchShape& sh) {
 
     const KtqiMoePos* at_gu = ktqi_moe_positions(KTQI_MOE_GATE_UP);
     const KtqiMoePos* at_dn = ktqi_moe_positions(KTQI_MOE_DOWN);
-    for (int64_t ntok : {1, 2, 4, 6, 8, 16, 64, 256, 2048}) {   // 2048: a prefill chunk (~128 rows an expert at top_k 8 of 128)
+    const std::vector<int64_t> toks = BENCH_TOKENS.empty() ? std::vector<int64_t>{1, 2, 4, 6, 8, 16, 64, 256, 2048} : BENCH_TOKENS;
+    for (int64_t ntok : toks) {   // 2048: a prefill chunk (~128 rows an expert at top_k 8 of 128)
         RNG = 0x1234567ull + (uint64_t)ntok;
         const Routing rt = make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0);
         const int64_t T = rt.T;
@@ -1642,21 +1647,38 @@ static void run_bench() {
         { "Gemma-4 26B-A4B TP2 (K4.0)",        64, 64,  768, 2816,  64,  8, 1,  0.0 },
         { "Gemma-4 26B-A4B TP2 (K5.0)",        80, 80,  768, 2816,  64,  8, 1,  0.0 },
     };
-    for (const BenchShape& sh : shapes) bench_shape(sh);
+    for (const BenchShape& sh : shapes) {
+        bool take = BENCH_SHAPES.empty();
+        for (const std::string& f : BENCH_SHAPES) take = take || std::strstr(sh.name, f.c_str()) != nullptr;
+        if (take) bench_shape(sh);
+    }
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;
     std::string cli_mode;
+    auto split = [](const char* v) {
+        std::vector<std::string> out;
+        for (const char* p = v; *p;) {
+            const char* e = std::strchr(p, ',');
+            out.emplace_back(p, e ? (size_t)(e - p) : std::strlen(p));
+            p = e ? e + 1 : p + std::strlen(p);
+        }
+        return out;
+    };
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) {
             bench_mode = true;
         } else if (!std::strcmp(argv[i], "--mode") && i + 1 < argc) {
             cli_mode = argv[++i];
+        } else if (!std::strcmp(argv[i], "--shapes") && i + 1 < argc) {
+            BENCH_SHAPES = split(argv[++i]);
+        } else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) {
+            for (const std::string& t : split(argv[++i])) BENCH_TOKENS.push_back(std::atoll(t.c_str()));
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
