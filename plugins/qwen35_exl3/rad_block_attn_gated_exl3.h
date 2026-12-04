@@ -179,10 +179,11 @@ struct AttnGatedEXL3 {
 
     Geom        g{};
     Wire        w{};
-    int         layer   = 0;
-    rad_kvgroup kv      = 0;
-    int64_t     n_rot   = 0;
-    const char* mode    = "mrope";
+    int         layer    = 0;
+    rad_kvgroup kv       = 0;
+    int64_t     n_rot    = 0;
+    int64_t     kv_block = 0;
+    const char* mode     = "mrope";
 
     rad_weight w_norm = 0, w_q_norm = 0, w_k_norm = 0;
     Exl3DenseWeight wt_qg{}, wt_k{}, wt_v{}, wt_o{};
@@ -302,11 +303,12 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
                    {w.k}, {w.k});
 
+    const int64_t attn_bs = kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK;
     op_attn = rw(b, RAD_OP(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
                                 RAD_INT("window", 0),
-                                RAD_INT("n_head", g.n_head), RAD_INT("block_size", RAD_KV_BLOCK), RAD_INT("max_seqs", g.max_seqs),
+                                RAD_INT("n_head", g.n_head), RAD_INT("block_size", attn_bs), RAD_INT("max_seqs", g.max_seqs),
                                 RAD_INT("max_ctx", g.max_ctx),
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                      RAD_NOWEIGHTS),
@@ -318,7 +320,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                                  RAD_PARAMS(RAD_RANGE("q_len", 1, thi), RAD_INT("head_dim", g.head_dim),
                                             RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
                                             RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
-                                            RAD_INT("block_size", RAD_KV_BLOCK),
+                                            RAD_INT("block_size", attn_bs),
                                             RAD_INT("max_seqs", g.max_seqs),
                                             RAD_INT("max_ctx", g.max_ctx),
                                             RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),

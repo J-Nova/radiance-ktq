@@ -780,8 +780,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* KV groups */
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
-    fd.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+    fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    const bool rotated_kv = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
+    if (rotated_kv) {
+        const int64_t gqa = g.gqa();
+        const bool gqa_ok = (gqa == 4 || gqa == 6 || gqa == 8 || gqa == 12);
+        if (g.head_dim != 256 || !gqa_ok) {
+            fprintf(stderr, QWEN35_EXL3_TAG ": --kv-cache-dtype %s requires head_dim=256 and "
+                            "gqa in {4, 6, 8, 12} (got head_dim=%lld, gqa=%lld); use i8 or bf16\n",
+                    rad_dtype_name(fd.dtype), (long long)g.head_dim, (long long)gqa);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    const int64_t full_kv_block = rotated_kv ? 4 : 0;
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
@@ -1161,6 +1173,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
+        lay.attn.kv_block = full_kv_block;
         lay.attn.tree = lay.gdn.tree = tree_want;
         lay.attn.pf_rows = kPrefetchStepRows;
         lay.gdn.pf_rows = kPrefetchStepRows;
@@ -1466,6 +1479,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * a draft round writes its K and V at the trunk token's slot, so a rejected draft is
              * overwritten, not rolled back (the stock's bind, qwen35_fp8.cpp:1445) */
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
+            m.mtp.attn.kv_block = full_kv_block;
             RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.embed.w_tok,
                                        m.wt_head, head_vocab, final_wadd, tw, ts));
             m.have_mtp = true;
