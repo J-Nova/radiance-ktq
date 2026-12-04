@@ -1,19 +1,7 @@
-# plugins/qwen4exp_exl3/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense EXL3-V3 architecture plugins (ABI 46).
-
-rad_add_plugin(qwen4exp_exl3 architectures
-  SOURCES qwen4exp_exl3.cpp
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-  LIBS exl3_arch_common
-)
-
-rad_add_plugin(qwen4moe_exl3 architectures
-  SOURCES qwen4moe_exl3.cpp
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-  LIBS exl3_arch_common
-)
+# plugins/qwen4exp_exl3/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense EXL3-V3 multi-claim plugin (ABI 47).
 
 rad_add_plugin(qwen4_exl3 architectures
-  SOURCES qwen4_exl3.cpp
+  SOURCES qwen4_exl3_plugin.cpp
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
   LIBS exl3_arch_common
 )
@@ -26,5 +14,5 @@ if(EXL3_BUILD_TESTS)
   set_tests_properties(qwen4exp_exl3_test PROPERTIES LABELS "host;unit;fast")
 
   exl3_add_claim_test(qwen4exp_exl3_claim_test tests/qwen4exp_exl3_claim_test.cpp
-    PLUGIN_TARGETS qwen4exp_exl3 qwen4moe_exl3 qwen4_exl3)
+    PLUGIN_TARGETS qwen4_exl3)
 endif()

@@ -1,6 +1,6 @@
 # qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense and routed architectures with EXL3-V3 weights
 
-Output plugins: `architectures/qwen35_exl3.so` (`(qwen35, exl3)`) and `architectures/qwen35moe_exl3.so` (`(qwen35moe, exl3)`), Plugin ABI 46.
+Output plugin: `architectures/qwen35_exl3.so` (multi-claim Plugin ABI 47: `(qwen35, exl3)` and `(qwen35moe, exl3)`).
 
 One codebook for the exl3i weights: **mad**.
 

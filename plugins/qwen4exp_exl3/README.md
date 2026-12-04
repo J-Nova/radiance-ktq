@@ -1,10 +1,10 @@
-# qwen4exp_exl3, qwen4moe_exl3, and qwen4_exl3
+# qwen4_exl3 (qwen4exp, qwen4moe, and qwen4)
 
-Out-of-tree Radiance ABI 47 EXL3-V3 architecture plugins for the Qwen4 family:
+Out-of-tree Radiance ABI 47 multi-claim EXL3-V3 architecture plugin (`architectures/qwen4_exl3.so`) for the Qwen4 family:
 
-- `qwen4exp_exl3.so`: claims `("qwen4exp", "exl3")` for `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118 from sgl-amd-mono#227).
-- `qwen4moe_exl3.so`: claims `("qwen4moe", "exl3")` for `model_type: "qwen4_moe"` (Qwen4 MoE from huggingface/transformers#51678).
-- `qwen4_exl3.so`: claims `("qwen4", "exl3")` for `model_type: "qwen4"` (Qwen4 dense from huggingface/transformers#51678, e.g. Qwen4-27B).
+- `("qwen4exp", "exl3")`: `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118 from sgl-amd-mono#227).
+- `("qwen4moe", "exl3")`: `model_type: "qwen4_moe"` (Qwen4 MoE from huggingface/transformers#51678).
+- `("qwen4", "exl3")`: `model_type: "qwen4"` (Qwen4 dense from huggingface/transformers#51678, e.g. Qwen4-27B).
 
 ## Architecture coverage
 
@@ -43,7 +43,7 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 
 ## Status
 
-- **Maturity tier:** `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4moe_exl3.so`); `Early Preview` for `qwen4exp_exl3.so` and `qwen4_exl3.so` (see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
+- **Maturity tier:** `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4moe`); `Early Preview` for `qwen4exp` and `qwen4` (all served by `qwen4_exl3.so`; see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
 - Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with converted `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 `.rad` containers (`kv-cache-dtype: i8`, `tp-wire: exact`, `chained launches: on`):
   - Native MTP (`blk.40` K4): TP1 (`19.70 GiB` VRAM), TP2 (`11.56 GiB/card`, `229-247 tok/s` at 230 W), QSA 5.8K long-context needle, OpenAI tool calls, and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`).
   - DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `num-speculative-tokens: 7`, `draft-coupling: on`, `EXL3I_INT8_VERIFY=1`): TP1 (`20.54 GiB` VRAM) and TP2 (`AL = 5.24`, `92.1%` pos-0 acceptance, `320.7 tok/s` code and `374.2 tok/s` GSM8K thinking at 230 W), Vision (`red`), and OpenAI tool calls.

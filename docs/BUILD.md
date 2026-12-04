@@ -80,7 +80,8 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `EXL3_BUILD_HIP` | `ON` | Build `gfx12` HIP kernel plugins (`exl3i.so`, `libr4d_hy4flash.so`, `libr4d_ricursive.so`) when ROCm is available |
 | `EXL3_BUILD_KERNELS` | `ON` | Build `plugins/exl3i` (`exl3i.so` and host/GPU kernel tests) |
 | `EXL3_BUILD_QUANT` | `ON` | Build `plugins/exl3quant` (`exl3quant.so`) |
-| `EXL3_BUILD_QWEN35` | `ON` | Build `plugins/qwen35_exl3` (`qwen35_exl3.so`, `qwen35moe_exl3.so`) |
+| `EXL3_BUILD_QWEN35` | `ON` | Build `plugins/qwen35_exl3` (`qwen35_exl3.so`, multi-claim `qwen35` + `qwen35moe`) |
+| `EXL3_BUILD_QWEN4` | `ON` | Build `plugins/qwen4exp_exl3` (`qwen4_exl3.so`, multi-claim `qwen4exp` + `qwen4moe` + `qwen4`) and `plugins/libr4d_qwen4moe` (`libr4d_qwen4moe.so`) |
 | `EXL3_BUILD_GEMMA4` | `ON` | Build `plugins/gemma4_exl3` (`gemma4_exl3.so`) |
 | `EXL3_BUILD_BAILING` | `ON` | Build `plugins/bailing_exl3` (`bailing_exl3.so`) |
 | `EXL3_BUILD_NEMOTRONH` | `ON` | Build `plugins/nemotronh_exl3` (`nemotronh_exl3.so`) |
