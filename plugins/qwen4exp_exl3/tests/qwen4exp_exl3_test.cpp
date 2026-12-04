@@ -496,6 +496,30 @@ TEST(qwen4exp_without_qsa_uses_dense_block_16) {
     CHECK_EQ(count_op(fb, "qsa_score"), 0);
     CHECK_EQ(m.layers[3].attn.kv_block, (int64_t)rad::arch::RAD_KV_BLOCK);
     CHECK(std::strcmp(m.gcfg.act, "silu") == 0);   /* output_gate_type omitted -> hidden_act silu */
+
+    /* Non-QSA rotated i4r and i6r KV cache must select kv_block=4 (trunk + MTP) and validate gqa. */
+    mv.add("mtp_num_hidden_layers", "1");
+    const RadModelMeta meta_mtp = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+    for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        RadBuilder rb;
+        rb.kv_block = 4;
+        RadBuildCtx rctx = make_ctx(0, 1, 2);
+        rctx.kv_dtype = kdt;
+        REQUIRE_EQ(qwen4exp_exl3::declare(&rb, &meta_mtp, &rctx), RAD_OK);
+        const auto& rm = qwen4exp_exl3::g_model[0];
+        CHECK(!rm.has_qsa);
+        CHECK_EQ(rm.layers[3].attn.kv_block, 4LL);
+        CHECK_EQ(rm.mtp.attn.kv_block, 4LL);
+    }
+
+    /* Unsupported gqa (e.g. 16Q/8KV -> gqa=2) must be refused for i4r and i6r. */
+    const RadModelMeta meta_bad_gqa = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 8, 256, 512);
+    for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        RadBuilder rb;
+        RadBuildCtx rctx = make_ctx(0, 1, 0);
+        rctx.kv_dtype = kdt;
+        CHECK_EQ(qwen4exp_exl3::declare(&rb, &meta_bad_gqa, &rctx), RAD_E_UNSUPPORTED);
+    }
 }
 
 /* 5. Refusal tests: invalid configs and non-EXL3 routed experts are rejected cleanly. */
