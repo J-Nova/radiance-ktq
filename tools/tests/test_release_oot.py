@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""CPU unit tests for CI config/recipe validator, release_notes_draft.py, and release_oot.sh."""
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import release_notes_draft  # noqa: E402
+import validate_ci_configs  # noqa: E402
+
+
+class TestReleasePipelineAndCiConfig(unittest.TestCase):
+    def test_validate_ci_configs_passes_on_repo(self) -> None:
+        res = subprocess.run(
+            [sys.executable, "-B", str(TOOLS_DIR / "validate_ci_configs.py"), str(REPO_ROOT)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("CI CONFIG CHECK OK:", res.stdout)
+
+    def test_validate_example_yaml_rejects_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.yaml"
+            bad.write_text(
+                "server:\n  host: 0.0.0.0\n  bogus-server-key: 1\n"
+                "models:\n  m:\n    model: foo.rad\n    typo-model-key: true\n",
+                encoding="utf-8",
+            )
+            errs = validate_ci_configs.validate_example_yaml(bad)
+            self.assertTrue(any("bogus-server-key" in e for e in errs), errs)
+            self.assertTrue(any("typo-model-key" in e for e in errs), errs)
+
+            good = Path(tmp) / "good.yaml"
+            good.write_text(
+                "x-custom-note: ok\n"
+                "server:\n  host: 0.0.0.0\n  port: 8080\n  kernels: \"libr4d,libavx,exl3i,spechub\"\n"
+                "memory:\n  host-mib: 65536\n"
+                "models:\n  q4:\n    model: qwen4.rad\n    tp: 2\n    kv-cache-dtype: i6r\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_ci_configs.validate_example_yaml(good), [])
+
+    def test_validate_recipe_rejects_bad_exl3i_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.recipe"
+            bad.write_text(
+                "blk.*.attn_k.weight exl3i src=lvl codebook=wrong rate=4.1 rows=bad\n",
+                encoding="utf-8",
+            )
+            errs = validate_ci_configs.validate_recipe_file(bad)
+            self.assertTrue(any("codebook=mad" in e for e in errs), errs)
+            self.assertTrue(any("rate=" in e for e in errs), errs)
+            self.assertTrue(any("rows=" in e for e in errs), errs)
+
+    def test_release_notes_draft_lists_contributors(self) -> None:
+        text = release_notes_draft.render_notes(
+            repo=REPO_ROOT,
+            version="exl3-2.5.0-r0.6.0-test",
+            prev_tag="exl3-2.5.0-r0.5.1",
+            head_ref="HEAD",
+        )
+        self.assertIn("# exl3-2.5.0-r0.6.0-test", text)
+        self.assertIn("## Contributors", text)
+        self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
+        # Strict ASCII hygiene.
+        for bad_ch in ("\u2014", "\u2013", "\u00b7", "\u2022", "\u2026"):
+            self.assertNotIn(bad_ch, text)
+
+    def test_release_oot_dry_run_and_notes_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp) / "notes.md"
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(TOOLS_DIR / "release_oot.sh"),
+                    "--dry-run",
+                    "--version",
+                    "exl3-2.5.0-r0.6.0-test",
+                    "--prev-tag",
+                    "exl3-2.5.0-r0.5.1",
+                    "--notes-out",
+                    str(notes),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("tools/verify_oot.sh", res.stdout)
+            self.assertIn("tools/package_release.sh", res.stdout)
+            self.assertIn("tools/smoke_docker_oot.sh --tarball", res.stdout)
+            self.assertTrue(notes.is_file())
+            self.assertIn("## Contributors", notes.read_text(encoding="utf-8"))
+
+        # Missing --version must fail.
+        res_missing = subprocess.run(
+            ["bash", str(TOOLS_DIR / "release_oot.sh"), "--dry-run"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_missing.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

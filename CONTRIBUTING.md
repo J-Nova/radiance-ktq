@@ -67,12 +67,15 @@ Use the plugin or top-level area name:
 
 ## Required Verification Before Merging
 
-1. Keep stock Radiance `v2.4.1` (Plugin ABI 46) compatibility with zero core patches.
-2. Keep every decode/verify GPU kernel ABI 46 chain-safe (`r4dchain` wrappers, `0` scalar loads behind acquire, `0` VGPR spills) and pass `tools/chain_scalar_audit_oot.py --check`.
+1. Keep stock Radiance `v2.5.0` (Plugin ABI 47) compatibility with zero core patches.
+2. Keep every decode/verify GPU kernel ABI 47 chain-safe (`r4dchain` wrappers, `0` scalar loads behind acquire, `0` VGPR spills) and pass `tools/chain_scalar_audit_oot.py --check`.
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
-4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.4.1` when changing packaging, Dockerfiles, or schemas.
-5. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
-6. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
+4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.5.0` when changing packaging, Dockerfiles, or schemas.
+5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: Python unit tests, script syntax, dry-runs, and `tools/validate_ci_configs.py`).
+6. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
+7. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
+
+For release preparation, run `tools/release_oot.sh --version <tag> --prefix <sdk-prefix>` (or `--dry-run` on CPU) to orchestrate `verify_oot.sh`, `package_release.sh`, `smoke_docker_oot.sh --tarball`, and `release_notes_draft.py` before tagging or publishing.
 
 ## Plugin and Model Maturity Policy
 
@@ -82,9 +85,9 @@ Every plugin and supported model line in `README.md` uses one of three maturity 
 
 Entry criteria for a new plugin or experimental model line:
 
-- Builds against unmodified stock Radiance `v2.4.1` (Plugin ABI 46) with zero core patches.
+- Builds against unmodified stock Radiance `v2.5.0` (Plugin ABI 47) with zero core patches.
 - Passes `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated per-plugin builds).
-- Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.4.1`.
+- Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.5.0`.
 - Passes `tools/chain_scalar_audit_oot.py --check` with `0` scalar-load violations and `0` VGPR spills (for HIP kernel plugins).
 - Included in `tools/package_release.sh`, plugin documentation, and `NOTICE`.
 - Synthetic host test weights are acceptable when no public EXL3 checkpoint exists yet.
