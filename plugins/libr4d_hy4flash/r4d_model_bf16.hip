@@ -691,7 +691,7 @@ __global__ __launch_bounds__(kThreads) void r4dchain_rope(R4D_ROPE_PARAMS) {
 // repeats (q at 408 tokens: ~50 us on gfx1200). Here a thread owns one pair of one token and turns
 // that pair in every head. Byte-identical: the angle, cos and sin are rope_kernel's expressions on
 // the same inputs, and each head's two stores are its.
-__global__ __launch_bounds__(kThreads) void rope_rows_kernel(
+__device__ __forceinline__ void rope_rows_body(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t M,
     uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj,
     float theta, float rscale, uint32_t row_pitch,
@@ -729,6 +729,18 @@ __global__ __launch_bounds__(kThreads) void rope_rows_kernel(
         hd[i0] = f32_to_bf16(x0 * c - x1 * s);
         hd[i1] = f32_to_bf16(x0 * s + x1 * c);
     }
+}
+
+template <class CH>
+__global__ __launch_bounds__(kThreads) void rope_rows_kernel(
+    uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t M,
+    uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj,
+    float theta, float rscale, uint32_t row_pitch,
+    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3) {
+    if constexpr (CH::on) r4d_chain_wait();
+    rope_rows_body(qkv, pos, M, head_dim, n_rope_heads, rot, nfreq, den, gptj, theta, rscale,
+                   row_pitch, mode, s0, s1, s2, n_sec, plane, yarn, l3);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 // ---------------------------------------------------------------------------- kv_store
@@ -1749,12 +1761,12 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
     const int s0 = n_sec > 0 ? sec[0] : 0, s1 = n_sec > 1 ? sec[1] : 0, s2 = n_sec > 2 ? sec[2] : 0;
     if (nfreq < 0) nfreq = rot / 2;
     /* Prefill rows with at least four heads: one angle a (token, pair), every head turned with it
-     * (rope_rows_kernel, the same bytes). Decode rows keep a thread a (head, pair), which spreads a
-     * single token over the card. Opt-in by op name (`rope_rows`): every other caller's launch is
-     * the one it had. */
-    if (rows_form && M >= 64 && n_rope_heads >= 4 && rot / 2 <= (int)kThreads) {
+     * (rope_rows_kernel, the same bytes). Decode rows (M <= 64) keep a thread a (head, pair),
+     * which spreads a single token over the card and stays chained. Opt-in by op name (`rope_rows`). */
+    if (rows_form && M > 64 && n_rope_heads >= 4 && rot / 2 <= (int)kThreads) {
         const uint32_t rpb = kThreads / (uint32_t)(rot / 2);
-        hipLaunchKernelGGL(rope_rows_kernel, dim3(((uint32_t)M + rpb - 1) / rpb), dim3(kThreads), 0,
+        hipLaunchKernelGGL(chain ? rope_rows_kernel<r4dchain> : rope_rows_kernel<R4dUnchained>,
+                           dim3(((uint32_t)M + rpb - 1) / rpb), dim3(kThreads), 0,
                            (hipStream_t)stream, (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)M,
                            (uint32_t)head_dim, (uint32_t)n_rope_heads, (uint32_t)rot,
                            (uint32_t)nfreq, (int)den, gptj, theta, rscale, (uint32_t)row_pitch, mode,

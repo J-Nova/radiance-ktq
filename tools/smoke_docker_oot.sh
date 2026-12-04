@@ -186,7 +186,7 @@ check_rad_info_output() {
     fi
   done
 
-  echo "[$label] rad-info --plugins OK (11 OOT plugins active, stock retained, shadowed clean)"
+  echo "[$label] rad-info --plugins OK (${#OOT_PLUGINS[@]} OOT plugins active, stock retained, shadowed clean)"
 }
 
 verify_container_runtime() {

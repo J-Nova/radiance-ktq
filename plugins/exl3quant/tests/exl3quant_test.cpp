@@ -1664,6 +1664,164 @@ void test_exl3i_ricursive() {
     (void)tr_mu;
 }
 
+void test_m1_quant_and_src_hardening() {
+    /* 1. token_embd.weight resolves model.embed_tokens (standard HF / Ricursive layout) */
+    std::string dir_emb = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
+        "[{\"stamp\": \"e\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_emb = proj_i("model.embed_tokens", 128, 256, 64, 6001);
+    write_st_file(dir_emb);
+    DIRNH_BAD.push_back(dir_emb);
+    {
+        Opts oe = base(dir_emb);
+        oe.s("codebook", "mad");
+        RadEncoding e{};
+        int m = 0, cb = 0, stk = 0;
+        int64_t r = 0, c = 0;
+        check(enc_i("token_embd.weight", 256, 128, oe, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == 64 && cb == EXL3I_CB_MAD && !stk && r == 256 && c == 128,
+              "exl3i m1: model.embed_tokens resolves for token_embd.weight");
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, "token_embd.weight", 256, 128, oe, &pl) == RAD_OK,
+              "exl3i m1: model.embed_tokens quantizes");
+        std::vector<const void*> cp;
+        for (auto& p : pl) cp.push_back(p.data());
+        RadQuantWeight qw = weight("token_embd.weight", 256, 128);
+        std::vector<float> out((size_t)256 * 128, 0.0f);
+        check(QI->decode(&e, &qw, cp.data(), 0, 256, out.data()) == RAD_OK,
+              "exl3i m1: model.embed_tokens decodes");
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got_what((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got_what.data()) == 0 &&
+              got_what == what_from_source(tr_emb, 128, 256, 64, EXL3I_CB_MAD),
+              "exl3i m1: model.embed_tokens W_hat matches source tiles");
+
+        /* decode_i: (rows == 0, out == nullptr) returns RAD_OK consistently for non-R16 and R16 */
+        check(QI->decode(&e, &qw, cp.data(), 0, 0, nullptr) == RAD_OK,
+              "exl3i m1: non-R16 decode_i(rows=0, out=nullptr) returns RAD_OK");
+        check(QI->decode(&e, &qw, cp.data(), 0, 16, nullptr) == RAD_E_INVAL,
+              "exl3i m1: non-R16 decode_i(rows>0, out=nullptr) returns RAD_E_INVAL");
+
+        RadEncoding er16{};
+        check(exl3i_encoding_make_r16(64, EXL3I_CB_MAD, 0, 256, 128, &er16) == RAD_OK,
+              "exl3i m1: make r16 encoding");
+        check(QI->decode(&er16, &qw, cp.data(), 0, 0, nullptr) == RAD_OK,
+              "exl3i m1: R16 decode_i(rows=0, out=nullptr) returns RAD_OK");
+        check(QI->decode(&er16, &qw, cp.data(), 0, 16, nullptr) == RAD_E_INVAL,
+              "exl3i m1: R16 decode_i(rows>0, out=nullptr) returns RAD_E_INVAL");
+
+        /* encoding_i null safety */
+        check(QI->encoding(oe.data(), oe.n(), nullptr, &e) == RAD_E_INVAL,
+              "exl3i m1: encoding_i rejects null weight");
+        check(QI->encoding(oe.data(), oe.n(), &qw, nullptr) == RAD_E_INVAL,
+              "exl3i m1: encoding_i rejects null out");
+    }
+
+    /* 2. stamp_num rejects leading whitespace */
+    {
+        std::string dir_ws = make_dir_raw(
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
+            "[{\"stamp\": \"ws\", \"args\": {\"codebook\": \"mad\", \"mad_a\": \" 13649739\", \"mad_b\": 625341585}}]");
+        proj_i("lm_head", 128, 128, 32, 6002);
+        write_st_file(dir_ws);
+        DIRNH_BAD.push_back(dir_ws);
+        Opts ow = base(dir_ws);
+        ow.s("codebook", "mad");
+        RadEncoding ew{};
+        check(enc_i("output.weight", 128, 128, ow, &ew) == RAD_E_DTYPE,
+              "exl3i m1: stamp_num rejects leading whitespace");
+    }
+
+    /* 3. exl3_src: reject "", ".", ".." in weight_map, and reject 2D/0D .npy shapes */
+    for (const char* bad_sh : { "", ".", ".." }) {
+        std::string dir_wm = make_dir_raw(
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
+            "[{\"stamp\": \"wm\", \"args\": {\"codebook\": \"mad\"}}]");
+        std::string save = DIR; DIR = dir_wm;
+        put_str("model.safetensors.index.json",
+                std::string("{\"weight_map\": {\"lm_head.trellis\": \"") + bad_sh + "\"}}");
+        DIR = save;
+        DIRNH_BAD.push_back(dir_wm);
+        Opts owm = base(dir_wm);
+        owm.s("codebook", "mad");
+        RadEncoding ewm{};
+        check(enc_i("output.weight", 128, 128, owm, &ewm) == RAD_E_FORMAT,
+              "exl3i m1: weight_map rejects empty/dot/dotdot filenames");
+    }
+    {
+        std::string dir_2d = make_dir_raw(
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
+            nullptr);
+        std::string save = DIR; DIR = dir_2d;
+        put_str("stamp.json", "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" + dir_2d + "/R16.npy\"}}]");
+        std::string d = "{'descr': '<i8', 'fortran_order': False, 'shape': (16, 16), }";
+        while ((10 + d.size() + 1) % 64) d += ' ';
+        d += '\n';
+        std::string f = std::string("\x93NUMPY\x01\x00", 8);
+        f += (char)(d.size() & 0xFF); f += (char)(d.size() >> 8);
+        f += d;
+        std::vector<int64_t> vals(256, 0);
+        for (int64_t i = 0; i < 256; ++i) vals[(size_t)i] = exl3i_r16_row(i, 256);
+        f.append(reinterpret_cast<const char*>(vals.data()), vals.size() * 8);
+        put("R16.npy", f.data(), f.size());
+        DIR = save;
+        proj_i("lm_head", 128, 256, 64, 6003);
+        write_st_file(dir_2d);
+        DIRNH_BAD.push_back(dir_2d);
+        Opts o2d = base(dir_2d);
+        o2d.s("codebook", "mad").s("rows", "r16");
+        RadEncoding e2d{};
+        check(enc_i("output.weight", 256, 128, o2d, &e2d) == RAD_E_DTYPE,
+              "exl3i m1: parse_npy_i64_bytes rejects 2D shape");
+    }
+}
+
+void test_m7_ple_token_embd() {
+    std::string dir_ple = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }",
+        "[{\"stamp\": \"p\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_ple = proj_i("model.language_model.embed_tokens_per_layer", 256, 128, 64, 7001);
+    write_st_file(dir_ple);
+    DIRNH_BAD.push_back(dir_ple);
+
+    Opts op = base(dir_ple);
+    op.s("codebook", "mad");
+    RadEncoding e{};
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+    check(enc_i("ple_token_embd.weight", 128, 256, op, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          m == 64 && cb == EXL3I_CB_MAD && !stk && r == 128 && c == 256,
+          "exl3i m7: ple_token_embd.weight resolves model.language_model.embed_tokens_per_layer");
+
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "ple_token_embd.weight", 128, 256, op, &pl) == RAD_OK,
+          "exl3i m7: ple_token_embd.weight quantizes");
+
+    std::vector<const void*> cp;
+    for (auto& p : pl) cp.push_back(p.data());
+    RadQuantWeight qw = weight("ple_token_embd.weight", 128, 256);
+    std::vector<float> out((size_t)128 * 256, 0.0f);
+    check(QI->decode(&e, &qw, cp.data(), 0, 128, out.data()) == RAD_OK,
+          "exl3i m7: ple_token_embd.weight decodes");
+
+    Exl3iView v{};
+    v.rows = 128; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+    v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+    std::vector<float> got_what((size_t)128 * 256);
+    check(exl3i_decode_what_rows(&v, 0, 128, got_what.data()) == 0 &&
+          got_what == what_from_source(tr_ple, 256, 128, 64, EXL3I_CB_MAD),
+          "exl3i m7: ple_token_embd.weight W_hat matches source tiles");
+
+    Opts missing = base(DIRI);
+    missing.s("codebook", "mad");
+    check(enc_i("ple_token_embd.weight", 128, 256, missing, &e) == RAD_E_NOTFOUND,
+          "exl3i m7: missing ple_token_embd.weight returns RAD_E_NOTFOUND");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1692,6 +1850,8 @@ int main(int argc, char** argv) {
     test_exl3i_ling();
     test_exl3i_nemotronh();
     test_exl3i_ricursive();
+    test_m1_quant_and_src_hardening();
+    test_m7_ple_token_embd();
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,

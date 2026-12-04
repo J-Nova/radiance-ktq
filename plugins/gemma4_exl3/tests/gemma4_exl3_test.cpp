@@ -1,10 +1,10 @@
 /* gemma4_exl3_test.cpp -- the declared graph of the gemma4_exl3 architecture plugin, with the fakes of
  * tests/arch_fakes.h (no GPU, no model file): an EXL3-V3 container's trunk linears become exl3i_dense ops,
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
- * share (a KV head shared by some ranks is refused), a step
+ * share (a KV head shared by some ranks replicates its head's row span), a step
  * issues them, and two engines in one process keep
  * their own g_model slots. Geometries: Gemma 4 31B and 12B cut to twelve layers, and E4B whole (KV-shared layers,
- * per-layer embeddings); and 26B-A4B whole (the routed branch: EXL3-V3 experts beside the dense arm, expert-parallel).
+ * per-layer embeddings); and 26B-A4B whole (the routed branch: EXL3-V3 experts beside the dense arm, junctions, prefetch).
  */
 
 #define RAD_ARCH_NO_EXPORTS 1
@@ -234,23 +234,51 @@ void test_tp_two_and_four_declare_each_rank_s_share() {
     printf("  -> OK (TP2 and TP4, first and last rank: 70 exl3i_dense ops, 46 row shares, 24 column shares)\n");
 }
 
-/* A KV head shared by some ranks but not all (two global KV heads at four ranks) gives a rank rows that are neither
- * the whole k weight nor an even share of it, which an exl3i record cannot be cut to: refused at declare. The same
- * container at two ranks (one head a rank, an even share) declares. */
+/* A KV head shared by some ranks (two global KV heads at four ranks) gives each rank pair
+ * the replicated row span of one KV head via decl_exl3_weight_span, and an even share at
+ * two ranks declares cleanly too. */
 void test_a_kv_head_shared_by_some_ranks_is_refused() {
-    printf("[TEST] a KV head shared by some ranks over exl3i weights is refused, an even share is not...\n");
+    printf("[TEST] a KV head shared by some ranks over exl3i weights replicates its head span at tp 4...\n");
     fill_container(0, 12, 40, 2);
     std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
     std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
     vals[2] = "2";   /* num_global_key_value_heads */
     for (int world : { 2, 4 }) {
-        RadBuilder b;
-        RadModelMeta meta = make_meta(keys, vals);
-        RadBuildCtx ctx = build_ctx(0, world);
-        const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
-        assert(world == 2 ? rc == RAD_OK : rc != RAD_OK);
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            RadModelMeta meta = make_meta(keys, vals);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(count_op(b, "exl3i_dense") == 70);
+            if (world == 4) {
+                int spanned_k = 0;
+                const int head_idx = rank / 2;   /* ranks 0,1 share head 0; ranks 2,3 share head 1 */
+                for (const auto& op : b.ops) {
+                    if (op.op != "exl3i_dense") continue;
+                    const auto& rec = b.weights[op.w[0] - 1];
+                    if (rec.name.find(".attn_k.") == std::string::npos) continue;
+                    const auto& svh = b.weights[op.w[2] - 1];
+                    if (rec.span_set) {
+                        assert(rec.d.shard == RAD_SHARD_ROW);
+                        assert(rec.span_lo == head_idx * (k31.hd_g / 16) &&
+                               rec.span_hi == (head_idx + 1) * (k31.hd_g / 16));
+                        assert(svh.span_set && svh.span_lo == head_idx * k31.hd_g &&
+                               svh.span_hi == (head_idx + 1) * k31.hd_g);
+                        long long op_N = 0;
+                        for (const auto& p : op.p) if (p.key == "N") op_N = p.ival;
+                        assert(op_N == k31.hd_g);
+                        ++spanned_k;
+                    }
+                }
+                assert(spanned_k == 2);   /* 2 global layers */
+            }
+            RadBatch batch = decode_batch();
+            RadCtx c; c.b = &b; c.rank = rank; c.world = world; c.batch = &batch;
+            gemma4_exl3::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
     }
-    printf("  -> OK (two ranks declare, four refused)\n");
+    printf("  -> OK (two and four ranks declare cleanly; TP4 replicates global KV head spans)\n");
 }
 
 /* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. An EXL3 linear reads
@@ -800,11 +828,10 @@ void test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_
 }
 
 /* Gemma 4 E4B above one rank: at two ranks each rank holds one KV head of each class, an even share, and every
- * exl3i weight declares this rank's share. At four ranks each KV head is held by two of the four ranks: a k or v
- * weight's rows are then neither the whole weight nor an even share, which an exl3i record cannot be cut to, so
- * the declaration is refused (as 31B's two global KV heads at four ranks). */
+ * exl3i weight declares this rank's share. At four ranks each KV head is shared by a pair of ranks and declares
+ * via decl_exl3_weight_span (each rank takes one head's row span). */
 void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
-    printf("[TEST] Gemma 4 E4B: tp 2 declares each rank's share, tp 4 (KV heads held by some ranks) is refused...\n");
+    printf("[TEST] Gemma 4 E4B: tp 2 declares each rank's share, tp 4 replicates shared KV head spans...\n");
     fill_e4b(40);
     const int want = kE4bOwn * 6 + (kE4bLayers - kE4bOwn) * 4;
     for (int rank : { 0, 1 }) {
@@ -828,13 +855,26 @@ void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
         /* o and down by columns (2 a layer); q, gate_up and, on the 24 layers with a cache, k and v by rows */
         assert(n_col == 2 * kE4bLayers && n_row == want - 2 * kE4bLayers);
     }
-    RadBuilder b;
-    RadModelMeta meta = e4b_meta();
-    RadBuildCtx ctx = build_ctx(0, 4);
-    const int rc = gemma4_exl3::declare(&b, &meta, &ctx);
-    printf("  tp 4: declare rc %d\n", rc);
-    assert(rc != RAD_OK);
-    printf("  -> OK (tp 2 ranks 0 and 1: %d exl3i_dense ops, each a share; tp 4 refused)\n", want);
+    for (int rank : { 0, 3 }) {
+        RadBuilder b;
+        RadModelMeta meta = e4b_meta();
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(count_op(b, "exl3i_dense") == want);
+        int spanned_kv = 0;
+        for (const auto& op : b.ops) {
+            if (op.op != "exl3i_dense") continue;
+            const auto& rec = b.weights[op.w[0] - 1];
+            if (rec.span_set) {
+                assert(rec.name.find(".attn_k.") != std::string::npos ||
+                       rec.name.find(".attn_v.") != std::string::npos);
+                ++spanned_kv;
+            }
+        }
+        assert(spanned_kv == 2 * kE4bOwn);
+    }
+    printf("  -> OK (tp 2 and tp 4 declare cleanly: %d exl3i_dense ops, TP4 spans 2x%d KV weights)\n",
+           want, kE4bOwn);
 }
 
 /* E4B's per-layer table (262144 x 42 * 256 = 10752 wide), quantised as the token table may be (tq at 4, 5 and 8 bits,
@@ -1269,6 +1309,7 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         { 2, 1, 2, true  },  /* RADIANCE_EXPERTS_WHOLE=1 forces EP at TP2 */
         { 4, 0, 4, false },  /* TP4: 768 / 4 = 192 (not multiple of 128) -> EP */
         { 4, 3, 4, false },
+        { 4, 2, 2, false },  /* real 26B-A4B (kv_g = 2) at TP4 via replicated KV span */
     };
     for (const Case& cs : cases) {
         if (cs.force_ep) setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
@@ -1301,8 +1342,9 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(count_op(b, "act_mul") == 0 && count_op(b, "moe_gemm") == 0 && count_op(b, "moe_gemm_q") == 0);
         /* 25 sliding layers x (q, k, v, o, gate_up, down) and 5 full x (q, k, o, gate_up, down), none of the experts */
         assert(count_op(b, "exl3i_dense") == 25 * 6 + 5 * 5);
-        assert(count_prefix(b, "rmsnorm_quant") == 0 && count_prefix(b, "ar_rmsnorm_quant") == 0);
-        assert(count_op(b, "prefetch") == 0);
+        assert(count_op(b, "rmsnorm_quant_i8g") == 2 * kMoeLayers - 1);
+        assert(count_op(b, "ar_rmsnorm_quant_i8g") == (world == 2 ? 2 * kMoeLayers - 1 : 0));
+        assert(count_op(b, "prefetch") == (world > 1 ? 3 * kMoeLayers : 0));
         assert(count_op(b, "logits_gemm") == 1);
         /* the post-norms of the join: the two arms', the sum's, in every layer */
         for (const char* w : { "ffn_post_norm1", "ffn_post_norm2", "ffn_post_norm", "ffn_norm_exps", "ffn_norm" })
@@ -1443,29 +1485,51 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
             assert(n[9] == kMoeLayers);
-            assert(n[10] == (cs.world > 1 ? 2 * kMoeLayers + 1 : 0));   /* attention, the join, the embedding */
-            assert(n[11] == kMoeLayers);   /* the layer scalar after every layer */
+            /* At TP2 exact with j_am, attention's all_reduce is folded into ar_rmsnorm_quant_i8g;
+             * at TP4, quant_act_i8g's grid has no four-rank fold so both reductions run apart. */
+            assert(n[10] == (cs.world == 2 ? kMoeLayers + 1 : cs.world > 1 ? 2 * kMoeLayers + 1 : 0));
+            assert(n[11] == (p.n_tok > 0 ? 1 : 0));   /* j_ma folds the first 29 layer scalars; only layer 29 emits scale */
             assert(n[14] == 25 * 6 + 5 * 5);
-            /* SideOps dense-arm interleaving on layer 0: at n_tok = 4 (4*8 = 32 < 100), dense
-             * gate_up runs after moe_exl3_gate_up; at n_tok = 64 (64*8 = 512 >= 100), dense
-             * gate_up runs before moe_exl3_gate_up; dense down runs after moe_exl3_down. */
+            /* SideOps dense-arm interleaving on layer 0:
+             * - T = 4 (4 * 8 = 32 < 100): dense gate_up runs after moe_exl3_gate_up, and sh_down_first
+             *   (T in [2, 32]) runs dense down before moe_exl3_down.
+             * - T = 64 (64 * 8 = 512 >= 100): dense gate_up runs before moe_exl3_gate_up, and
+             *   T > 32 runs dense down after moe_exl3_down and before moe_gather. */
             if (p.n_tok == 4 || p.n_tok == 64) {
-                int idx_mgu = -1, idx_mdn = -1, idx_dgu = -1, idx_ddn = -1;
+                int idx_mgu = -1, idx_mdn = -1, idx_mgath = -1, idx_dgu = -1, idx_ddn = -1;
                 for (int ii = 0; ii < (int)c.issues.size(); ++ii) {
                     const RecOp* ro = b.op_of(c.issues[ii].op);
                     if (!ro) continue;
                     if (idx_mgu < 0 && ro->op == "moe_exl3_gate_up") idx_mgu = ii;
                     if (idx_mdn < 0 && ro->op == "moe_exl3_down")    idx_mdn = ii;
+                    if (idx_mgath < 0 && ro->op == "moe_gather")     idx_mgath = ii;
                     if (ro->op == "exl3i_dense" && !ro->w.empty()) {
                         const std::string& wn = b.weights[ro->w[0] - 1].name;
                         if (idx_dgu < 0 && wn.find("blk.0.ffn_gate_up.") == 0) idx_dgu = ii;
                         if (idx_ddn < 0 && wn.find("blk.0.ffn_down.") == 0)    idx_ddn = ii;
                     }
                 }
-                assert(idx_mgu >= 0 && idx_mdn > idx_mgu && idx_dgu >= 0 && idx_ddn > idx_dgu);
-                if (p.n_tok == 4)  assert(idx_dgu > idx_mgu && idx_dgu < idx_mdn);
-                if (p.n_tok == 64) assert(idx_dgu < idx_mgu);
-                assert(idx_ddn > idx_mdn);
+                assert(idx_mgu >= 0 && idx_mdn > idx_mgu && idx_mgath > idx_mdn &&
+                       idx_dgu >= 0 && idx_ddn > idx_dgu);
+                if (p.n_tok == 4)  assert(idx_dgu > idx_mgu && idx_ddn > idx_dgu && idx_ddn < idx_mdn);
+                if (p.n_tok == 64) assert(idx_dgu < idx_mgu && idx_ddn > idx_mdn && idx_ddn < idx_mgath);
+            }
+            /* At T = 1 (decode), sh_down_first is false so dense down runs after moe_exl3_down. */
+            if (p.n_tok == 4) {
+                RadBatch b1 = decode_batch();
+                b1.n_tok = 1;
+                RadCtx c1; c1.b = &b; c1.rank = cs.rank; c1.world = cs.world; c1.batch = &b1;
+                gemma4_exl3::step(&c1, &b1);
+                assert(c1.step_fail.empty() && report_lint(lint_step(b, { &c1 })) == 0);
+                int idx_mdn = -1, idx_ddn = -1;
+                for (int ii = 0; ii < (int)c1.issues.size(); ++ii) {
+                    const RecOp* ro = b.op_of(c1.issues[ii].op);
+                    if (!ro) continue;
+                    if (idx_mdn < 0 && ro->op == "moe_exl3_down") idx_mdn = ii;
+                    if (idx_ddn < 0 && ro->op == "exl3i_dense" && !ro->w.empty() &&
+                        b.weights[ro->w[0] - 1].name.find("blk.0.ffn_down.") == 0) idx_ddn = ii;
+                }
+                assert(idx_mdn >= 0 && idx_ddn > idx_mdn);
             }
             /* every layer reported its routing to the stager, once */
             assert((int)c.routed_layers.size() == kMoeLayers);
@@ -1999,7 +2063,8 @@ void test_aq_sites_in_dense_and_moe() {
         }
     }
 
-    {   /* Routed 26B-A4B geometry: G4Junction is off, so aq_qkv and aq_gu fold rmsnorm directly */
+    {   /* Routed 26B-A4B geometry: G4Junction j_ma and j_am are active, so only layer 0 aq_qkv
+         * folds rmsnorm directly (single-consumer pre=none aq_gu is off, matching dense Gemma4Mlp). */
         fill_moe_container(40, 42, 26);
         MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
         std::vector<std::string> akeys;
@@ -2022,7 +2087,7 @@ void test_aq_sites_in_dense_and_moe() {
             if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
         }
-        assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
+        assert(norm_sites == 1 && gelu_sites == kMoeLayers);
 
         int32_t fake_counts[kMoeExperts] = {};
         for (int T : { 1, 64, 512 }) {
@@ -2051,7 +2116,7 @@ void test_aq_sites_in_dense_and_moe() {
             }
             assert(n_ecnt_buf == kMoeLayers);
             if (T == 64) assert(n_aq == 0 && n_gelu == kMoeLayers);
-            else         assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+            else         assert(n_aq == 2 * kMoeLayers && n_gelu == 0);
         }
 
         /* probe() must not advertise assistant draft_depth on routed MoE checkpoints. */
@@ -2412,6 +2477,306 @@ void test_draft_coupling_refused_on_assistant_and_dflash1() {
     printf("  -> OK (assistant head and DFlash1 refuse --draft-coupling on with RAD_E_UNSUPPORTED)\n");
 }
 
+/* M7: G4TokTable refuses unrecognized weight encodings with RAD_E_DTYPE and refuses
+ * quantised tables on non-bf16 deployments with RAD_E_UNSUPPORTED. */
+void test_m7_tok_table_refusals() {
+    printf("[TEST] M7 G4TokTable refuses unrecognized encodings (RAD_E_DTYPE) and non-bf16 deploy (RAD_E_UNSUPPORTED)...\n");
+    auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
+    {
+        fill_container(0, 12, 64);
+        RadBuilder b;
+        b.encs.push_back({ "token_embd.weight", rad_enc_plain(RAD_F16) });
+        RadModelMeta meta = base_meta();
+        RadBuildCtx ctx = build_ctx();
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &meta, &ctx); });
+        assert(rc == RAD_E_DTYPE && has(err, "token_embd") && has(err, "refused at load"));
+    }
+    {
+        fill_e4b(40);
+        RadBuilder b;
+        b.encs.push_back({ "ple_token_embd.weight", rad_enc_affine(RAD_I8, RAD_F16, 1, 128) });
+        RadModelMeta meta = e4b_meta();
+        RadBuildCtx ctx = build_ctx();
+        int rc = 0;
+        const std::string err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &meta, &ctx); });
+        assert(rc == RAD_E_DTYPE && has(err, "ple_token_embd") && has(err, "refused at load"));
+    }
+    printf("  -> OK (G4TokTable RAD_E_DTYPE refusals verified)\n");
+}
+
+/* M7: non-EXL3 Gemma4Moe dense-arm scratch buffers (q8, s8, a16) are registered via
+ * rad_buf_concurrent so SideOps overlap never aliases routed transients. */
+void test_m7_moe_non_exl3_dense_arm_concurrent() {
+    printf("[TEST] M7 non-EXL3 Gemma4Moe dense-arm q8/s8/a16 mark rad_buf_concurrent...\n");
+    for (int mode : { 0, 1 }) {   /* 0: w4a8 (q8, s8); 1: asymmetric i4 (q8, s8, a16) */
+        fill_moe_container(40, 42, 26);
+        g_v3.erase(std::remove_if(g_v3.begin(), g_v3.end(), [](const V3Weight& w) {
+            return w.name.find(".ffn_gate_up.") != std::string::npos ||
+                   w.name.find(".ffn_down.") != std::string::npos;
+        }), g_v3.end());
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        RadBuilder b;
+        RadEncoding a4{};
+        rad_enc_clear(&a4);
+        rad_enc_copy_str(a4.scheme, "affine");
+        rad_enc_add_plane(&a4, "codes", RAD_U4, 1, 1);
+        rad_enc_add_plane(&a4, "scale", RAD_F16, 1, 128);
+        rad_enc_add_plane(&a4, "zero", RAD_U8, 1, 128);
+        const RadEncoding w4 = mode == 0 ? rad_enc_affine(RAD_I4, RAD_F16, 1, 128) : a4;
+        for (int l = 0; l < kMoeLayers; ++l) {
+            b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_gate_up.weight", w4 });
+            b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_down.weight", w4 });
+        }
+        RadBuildCtx ctx = build_ctx();
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+        std::set<rad_buf> conc(b.concurrent.begin(), b.concurrent.end());
+        for (int l = 0; l < kMoeLayers; ++l) {
+            const std::string p = "blk." + std::to_string(l);
+            for (const std::string& suf : { ".ffn_gate_up.q8", ".ffn_gate_up.s8",
+                                            ".ffn_down.q8", ".ffn_down.s8" }) {
+                const int bid = buf_named(b, (p + suf).c_str());
+                assert(bid > 0 && conc.count((rad_buf)bid) == 1);
+            }
+            if (mode == 1) {
+                for (const std::string& suf : { ".ffn_gate_up.a16", ".ffn_down.a16" }) {
+                    const int bid = buf_named(b, (p + suf).c_str());
+                    assert(bid > 0 && conc.count((rad_buf)bid) == 1);
+                }
+            }
+        }
+        RadBatch bd = decode_batch(), bp = prefill_batch();
+        bd.n_tok = 4; bp.n_tok = 64;
+        for (RadBatch bt : { bd, bp }) {
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+            gemma4_exl3::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+    printf("  -> OK (w4a8 and a4 dense arms register q8/s8/a16 rad_buf_concurrent and lint clean)\n");
+}
+
+/* M7: 26B-A4B MoE + DFlash1 at TP1 & TP2 step + lint_step, RADIANCE_EXPERTS_WHOLE=1
+ * step + lint_step, and weight_prefetch_off = 1 gating on MoE and DFlash2. */
+void test_m7_moe_dflash1_and_whole_ep() {
+    printf("[TEST] M7 26B-A4B + DFlash1 TP1/TP2, RADIANCE_EXPERTS_WHOLE=1 step/lint, and weight_prefetch_off...\n");
+    for (int world : { 1, 2 }) {
+        fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, 2);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        const char* dk[] = {
+            "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
+            "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
+            "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
+            "draft.block_size", "draft.dflash_config.target_layer_ids",
+            "draft.dflash_config.mask_token_id", "draft.layer_types", "draft.sliding_window",
+        };
+        const char* dv[] = {
+            "[\"DFlashDraftModel\"]", "5", "128", "32", "8", "10752", "1e-06", "1000000", "2816",
+            "262144", "16", "[1, 10, 20]", "4",
+            "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+            "\"full_attention\"]", "2048",
+        };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) {
+            mm.keys.push_back(dk[i]); mm.vals.push_back(dv[i]);
+        }
+        mm.m = make_meta(mm.keys, mm.vals, k26);
+        mm.m.n_layers = kMoeLayers; mm.m.n_expert = kMoeExperts; mm.m.n_expert_used = kMoeTop;
+
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            dflash_encs(b);
+            RadBuildCtx ctx = spec_ctx(rank, world, 15);
+            assert(declare_moe(b, mm, ctx) == RAD_OK);
+            assert(b.drafter_name == "dflash" && gemma4_exl3::g_model[0].n_taps == 3);
+            assert(count_op(b, "prefetch") == (world > 1 ? 3 * kMoeLayers : 0));
+            assert(dflash_step_and_passes(b, rank, world) == 3);
+        }
+    }
+
+    /* RADIANCE_EXPERTS_WHOLE=1 step() + lint_step() at TP2 (decode T=4 and prefill T=200). */
+    setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+    for (int rank : { 0, 1 }) {
+        fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, 2);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(rank, 2);
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+        for (int T : { 4, 200 }) {
+            RadBatch bt = T == 4 ? decode_batch() : prefill_batch();
+            bt.n_tok = T;
+            RadCtx c; c.b = &b; c.rank = rank; c.world = 2; c.batch = &bt;
+            gemma4_exl3::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+    unsetenv("RADIANCE_EXPERTS_WHOLE");
+
+    /* weight_prefetch_off = 1 suppresses prefetch on both MoE and DFlash2 at TP2. */
+    {
+        fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, 2);
+        MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.weight_prefetch_off = 1;
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+        assert(count_op(b, "prefetch") == 0);
+    }
+    {
+        fill_container(0, 12, 64);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        const char* dk[] = {
+            "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
+            "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
+            "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
+            "draft.block_size", "draft.selector_rank", "draft.selector_top_k",
+            "draft.mask_token_id", "draft.aux_hidden_state_layer_ids", "draft.layer_types",
+            "draft.sliding_window", "draft.sliding_window_non_causal", "draft.conv_kernel_size",
+            "draft.conv_group_size",
+        };
+        const char* dv[] = {
+            "[\"DFlash2DraftModel\"]", "2", "128", "32", "8", "10752", "1e-06", "1000000", "5376",
+            "262144", "8", "256", "16", "4", "[1, 6, 12]",
+            "[\"sliding_attention\", \"sliding_attention\"]", "2048", "1", "2", "16",
+        };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+        RadModelMeta meta = make_meta(keys, vals);
+        for (int off : { 0, 1 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = spec_ctx(0, 2, 7);
+            ctx.weight_prefetch_off = off;
+            assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(off ? (count_op(b, "prefetch") == 0) : (count_op(b, "prefetch") > 0));
+        }
+    }
+    printf("  -> OK (MoE+DFlash1 TP1/TP2, RADIANCE_EXPERTS_WHOLE=1 step/lint, weight_prefetch_off)\n");
+}
+
+/* M7: standalone draft_tree = 1, bidirectional vision attention, max_out_rows, kv_cache_dtype
+ * (i8 / i4r), Gemma4Audio, and Gemma4UnifiedVision coverage. */
+void test_m7_hardening_and_coverage() {
+    printf("[TEST] M7 draft_tree, bidirectional vision, max_out_rows, i8/i4r KV, audio, unified vision...\n");
+    /* 1. Standalone draft_tree = 1 on DFlash2 enables m.tree and trunk tree attention ops. */
+    {
+        fill_container(0, 12, 64);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        const char* dk[] = {
+            "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
+            "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
+            "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
+            "draft.block_size", "draft.selector_rank", "draft.selector_top_k",
+            "draft.mask_token_id", "draft.aux_hidden_state_layer_ids", "draft.layer_types",
+            "draft.sliding_window", "draft.sliding_window_non_causal", "draft.conv_kernel_size",
+            "draft.conv_group_size",
+        };
+        const char* dv[] = {
+            "[\"DFlash2DraftModel\"]", "2", "128", "32", "8", "10752", "1e-06", "1000000", "5376",
+            "262144", "8", "256", "16", "4", "[1, 6, 12]",
+            "[\"sliding_attention\", \"sliding_attention\"]", "2048", "1", "2", "16",
+        };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.draft_tree = 1;
+        ctx.draft_coupling = 0;
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(gemma4_exl3::g_model[0].tree);
+        assert(b.drafter_parents != 0);
+        assert(count_op(b, "dflash_tree") == 1);
+    }
+
+    /* 2. use_bidirectional_attention = "vision" + max_out_rows + kv_cache_dtype i8 (served) / i4r (rejected). */
+    struct KvCase { int dt; const char* name; bool ok; };
+    for (const KvCase kdt : { KvCase{ RAD_I8, "i8", true }, KvCase{ RAD_I4R, "i4r", false } }) {
+        fill_container(0, 12, 40);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        with_tower(keys, vals, "default", "gelu_pytorch_tanh", "2");
+        keys.push_back("use_bidirectional_attention"); vals.push_back("vision");
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_enc_patches = kVisP;
+        ctx.max_out_rows = 32;
+        ctx.kv_dtype = kdt.dt;
+        std::string err;
+        int rc = 0;
+        err = stderr_of([&] { rc = gemma4_exl3::declare(&b, &meta, &ctx); });
+        if (kdt.ok) {
+            assert(rc == RAD_OK);
+            assert(gemma4_exl3::g_model[0].bidi);
+            int bidi_ops = 0;
+            for (const auto& op : b.ops)
+                if (op.op == "attn_paged" && param_i(op, "causal") == 0) ++bidi_ops;
+            assert(bidi_ops == 10);   /* 10 sliding layers bidirectional; 2 global causal */
+            const RecBuf* hout = find_b(b, "h_out");
+            const RecBuf* lg   = find_b(b, "logits");
+            assert(hout && hout->d.shape[0] == 32 && lg && lg->d.shape[0] == 32);
+            assert((int)b.kv_groups.size() == 2);
+            for (const auto& kg : b.kv_groups) assert(kg.d.dtype == (uint32_t)kdt.dt);
+            int saw_attn_kv = 0;
+            for (const auto& op : b.ops)
+                if (op.op == "attn_paged" && pstr(&op, "kv_dtype") == kdt.name) ++saw_attn_kv;
+            assert(saw_attn_kv > 0);
+        } else {
+            assert(err.find("rotated int4 cache") != std::string::npos);
+            for (const auto& kg : b.kv_groups) assert(kg.d.dtype == (uint32_t)RAD_DT_INVALID);
+        }
+    }
+
+    /* 3. Gemma4Audio (E4B audio conformer) + Gemma4UnifiedVision (12B unified vision embedder). */
+    {
+        fill_e4b(40);
+        std::vector<const char*> keys(std::begin(k_e4b_keys), std::end(k_e4b_keys));
+        std::vector<const char*> vals(std::begin(k_e4b_vals), std::end(k_e4b_vals));
+        const char* ak[] = {
+            "audio_config.model_type", "audio_config.hidden_size", "audio_config.num_attention_heads",
+            "audio_config.output_proj_dims", "audio_config.attention_chunk_size",
+            "audio_config.attention_context_left", "audio_config.attention_context_right",
+            "audio_config.attention_logit_cap", "audio_config.rms_norm_eps",
+            "audio_config.num_hidden_layers", "audio_config.conv_kernel_size",
+            "audio_config.residual_weight", "audio_config.hidden_act",
+            "audio_config.subsampling_conv_channels", "processor.feature_extractor.feature_size",
+        };
+        const char* av[] = {
+            "gemma4_audio", "1024", "8", "2560", "12", "13", "0", "50", "1e-06", "2", "5", "0.5",
+            "silu", "128 32", "128",
+        };
+        for (size_t i = 0; i < sizeof ak / sizeof ak[0]; ++i) { keys.push_back(ak[i]); vals.push_back(av[i]); }
+        RadModelMeta meta = make_meta(keys, vals, kE4b);
+        meta.n_layers = kE4bLayers;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_audio_frames = 3000;
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+        assert((b.audio_encoder.modalities & RAD_MM_AUDIO) != 0);
+        assert(find_w(b, "a.out.w") != nullptr);
+    }
+    {
+        fill_container(0, 12, 40, 1, k12);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        vals[2] = "1";
+        const char* uk[] = {
+            "vision_config.model_type", "vision_config.mm_embed_dim", "vision_config.mm_posemb_size",
+            "vision_config.model_patch_size", "vision_config.output_proj_dims",
+            "vision_config.rms_norm_eps",
+        };
+        const char* uv[] = { "gemma4_unified_vision", "1152", "1024", "16", "1152", "1e-06" };
+        for (size_t i = 0; i < sizeof uk / sizeof uk[0]; ++i) { keys.push_back(uk[i]); vals.push_back(uv[i]); }
+        RadModelMeta meta = make_meta(keys, vals, k12);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_enc_patches = kVisP;
+        assert(gemma4_exl3::declare(&b, &meta, &ctx) == RAD_OK);
+        assert((b.encoder.modalities & RAD_MM_IMAGE) != 0);
+        assert(find_w(b, "v.in.weight") != nullptr && find_w(b, "v.embed.weight") != nullptr);
+    }
+    printf("  -> OK (draft_tree, bidirectional vision, max_out_rows, i8/i4r KV, audio, unified vision)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -2445,6 +2810,10 @@ int main() {
     test_shape_probe_preserves_live_slot();
     test_dflash2_draft_coupling();
     test_draft_coupling_refused_on_assistant_and_dflash1();
+    test_m7_tok_table_refusals();
+    test_m7_moe_non_exl3_dense_arm_concurrent();
+    test_m7_moe_dflash1_and_whole_ep();
+    test_m7_hardening_and_coverage();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

@@ -91,6 +91,7 @@
 #include "exl3_src.h"
 #include "exl3i_encoding.h"
 
+#include <cctype>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -121,7 +122,7 @@ struct Name {
     int64_t row_lo = 0;
     int64_t expect_rows = 0;
     const char* part[2] = { nullptr, nullptr };   /* dense: the checkpoint projection(s) */
-    const char* alt[3] = { nullptr, nullptr, nullptr };   /* alternate part[0] names */
+    const char* alt[4] = { nullptr, nullptr, nullptr, nullptr };   /* alternate part[0] names */
 };
 
 struct DenseRule {
@@ -186,11 +187,13 @@ void take(Name* out, Name::Kind kind, const DenseRule& r) {
     out->alt[0] = r.alt[0];
     out->alt[1] = r.alt[1];
     out->alt[2] = r.alt[2];
+    out->alt[3] = nullptr;
 }
 
 bool parse_name(const char* s, Name* out) {
     int at = -1;
-    if (!s) return false;
+    if (!s || !out) return false;
+    *out = Name{};
     if (std::strcmp(s, "output.weight") == 0) {
         out->kind = Name::kHead;
         out->part[0] = "lm_head";
@@ -203,6 +206,12 @@ bool parse_name(const char* s, Name* out) {
         out->alt[0] = "model.word_embeddings";
         out->alt[1] = "language_model.backbone.embeddings";
         out->alt[2] = "backbone.embeddings";
+        out->alt[3] = "model.embed_tokens";
+        return true;
+    }
+    if (std::strcmp(s, "ple_token_embd.weight") == 0) {
+        out->kind = Name::kEmbed;
+        out->part[0] = "model.language_model.embed_tokens_per_layer";
         return true;
     }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert,
@@ -592,7 +601,9 @@ bool stamp_num(const exl3::Json* j, unsigned long long* v) {
         *v = u;
         return true;
     }
-    if (j->kind != exl3::Json::Str || j->str.empty() || j->str[0] == '-') return false;
+    if (j->kind != exl3::Json::Str || j->str.empty() || j->str[0] == '-' ||
+        std::isspace((unsigned char)j->str[0]))
+        return false;
     char* e = nullptr;
     errno = 0;
     *v = std::strtoull(j->str.c_str(), &e, 0);
@@ -850,6 +861,7 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
 /* The shared front of encoding / quantize: name, options, source, stamp, prefix, rate. */
 int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI* op,
             exl3::Source** s, char* prefix, size_t np, int* m) {
+    if (!w || !nm || !op || !s || !prefix || !m) return RAD_E_INVAL;
     std::string why;
     if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
     if (nm->fused) {
@@ -890,15 +902,20 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
 }
 
 int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
-    Name nm;
-    OptsI op;
-    exl3::Source* s = nullptr;
-    char prefix[192];
-    int m = -1;
-    const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
-    if (st != RAD_OK) return st;
-    return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
-                  : exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+    if (!w || !out) return RAD_E_INVAL;
+    try {
+        Name nm;
+        OptsI op;
+        exl3::Source* s = nullptr;
+        char prefix[192];
+        int m = -1;
+        const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
+        if (st != RAD_OK) return st;
+        return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
+                      : exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    }
 }
 
 int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int64_t row0,
@@ -1062,6 +1079,7 @@ int decode_status(int rc) {
 int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
              int64_t row0, int64_t rows, float* out) {
     try {
+    if (!e) return RAD_E_INVAL;
     int m = 0, cb = 0, stacked = 0, r16 = 0;
     int64_t r = 0, c = 0;
     const int st = exl3i_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
@@ -1070,6 +1088,11 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
         !planes[EXL3I_PLANE_SVH] || (stacked && !planes[EXL3I_PLANE_SUH1]))
         return RAD_E_INVAL;
+    if (r <= 0 || c <= 0 || r % 128 != 0 || c % 128 != 0 || (stacked && r % 256 != 0) ||
+        row0 < 0 || rows < 0 || rows > r || row0 > r - rows)
+        return RAD_E_SHAPE;
+    if (rows == 0) return RAD_OK;
+    if (!out) return RAD_E_INVAL;
     Exl3iView v;
     std::memset(&v, 0, sizeof v);
     v.rows = r; v.cols = c; v.m = m; v.cb = cb;
@@ -1083,9 +1106,6 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
      * Iterate stored 128-row blocks b = 0..r/128-1 so every needed block is decoded once
      * (8x fewer decodes on full matrix, up to 128x fewer on narrow bands) and scatter each
      * overlapping 16-row stripe [stripe * e8 + b * 16, +16) into out. */
-    if (c % 128 != 0 || row0 < 0 || rows < 0 || rows > r || row0 > r - rows) return RAD_E_SHAPE;
-    if (rows == 0) return RAD_OK;
-    if (!out) return RAD_E_INVAL;
     if ((uint64_t)c > (uint64_t)std::numeric_limits<size_t>::max() / ((size_t)128 * sizeof(float)))
         return RAD_E_NOMEM;
     const int64_t e8 = r / 8;

@@ -9,10 +9,10 @@
 # tower stays out: this recipe writes no v.* rows, so the container packs text-only and the build's media gate
 # (the container's own tower rows) keeps it; the tower variant is ornith-15-35b-a3b-exl3-k4v.recipe.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py <level> <checkpoint> \
-#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4.recipe
-#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4.recipe \
+#   python3 -B -I tools/exl3_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/exl3_recipe_check.py <level> <checkpoint> \
+#       --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4.recipe
+#   rad-convert <checkpoint> --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4.recipe \
 #       --set quantization_config.quant_method=exl3 \
 #       -o ornith-15-35b-a3b-exl3-k4.rad
 #
@@ -20,19 +20,18 @@
 # convert is refused, the container would be (unquantised) and no plugin claims that for this architecture.
 #
 # What each exl3i line reads, per container weight: the trunk arm
-# (plugin/exl3quant/exl3_quant.cpp:77-92, kDense), the expert arms, the layer prefixes
-# model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for :152-186: the twin at layer
-# = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis (:385-403) and the suh / svh
-# planes (:494-504) -- one EXL3-V3 linear per name, the level's own tensors. codebook=mad is checked against
-# the level's stamp.json (stamp_agrees, :277-310), which data/exl3_level_stamp.py writes once. The rtn / cast
-# lines read the checkpoint through the arch's maps: the embeddings and the final norm (qwen35_exl3.cpp:833-837),
-# the plain classes
-# (:805-808; the blocks' src fields, rad_block_attn_gated_exl3.h:94-100, rad_block_gdn_exl3.h:119-132 and
-# :627-629 for a / b, rad_block_moe_q.h:856 for ffn_norm, :1058 for the router, :1760-1838 for the shared
-# expert and its gate). First match wins; one rule per weight.
+# (plugins/exl3quant/exl3_quant.cpp, kDense), the expert arms, the layer prefixes
+# model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for: the twin at layer
+# = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis and the suh / svh
+# planes -- one EXL3-V3 linear per name, the level's own tensors. codebook=mad is checked against
+# the level's stamp.json (stamp_agrees), which tools/exl3_level_stamp.py writes once. The rtn / cast
+# lines read the checkpoint through the arch's maps: the embeddings and the final norm (qwen35_exl3.cpp),
+# the plain classes (the blocks' src fields: rad_block_attn_gated_exl3.h, rad_block_gdn_exl3.h
+# for a / b, common/exl3_arch/rad_block_moe_q_exl3.h for ffn_norm, router, shared expert and its gate).
+# First match wins; one rule per weight.
 
 # -- the trunk, from the level. a / b stay plain: 10416 rows are not in 128s at this model
-#    (plugin/qwen35_exl3/rad_block_gdn_exl3.h:120-124).
+#    (plugins/qwen35_exl3/rad_block_gdn_exl3.h).
 blk.*.attn_qg.weight             exl3i  src=<level> codebook=mad
 blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
 blk.*.attn_v.weight              exl3i  src=<level> codebook=mad

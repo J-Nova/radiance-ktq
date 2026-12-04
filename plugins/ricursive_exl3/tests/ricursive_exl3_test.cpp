@@ -1283,6 +1283,207 @@ void test_dflash2_draft_coupling() {
     }
 }
 
+void test_m8_hardening_and_edge_cases() {
+    std::printf("[TEST] M8 hardening (selector_top_k>32, max_tok<block, short-block sr, "
+                "shape_probe TP2/4, coupling TP2/4, ungated attn, single-pool drafter)...\n");
+    V3_MAP.clear();
+    FORCE_TOK_EXL3I = 0;
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    const RadEncoding i8r = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
+
+    /* 1. selector_top_k > 32 and selector_rank > 512 refused even with rerank active & coupling off. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 2, 512, 512);
+        add_dflash2_meta(mb, 512, "1 3");
+        reg_exl3_trunk(mb, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+
+        MetaBuild bk = mb;
+        bk.set("draft.dflash_config.selector_top_k", "64");
+        for (bool with_rerank : { false, true }) {
+            RadBuilder br{};
+            if (with_rerank) {
+                br.encs = { { "dflash.rerank_head", i8r },
+                            { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            } else {
+                br.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            }
+            RadBuildCtx cx = make_ctx(0, 1, 512, 15);
+            assert(rad_fake::stderr_of_rc([&] {
+                return ricursive_exl3::declare(&br, bk.refresh(), &cx);
+            }) == RAD_E_UNSUPPORTED);
+        }
+
+        MetaBuild brk = mb;
+        brk.set("draft.dflash_config.selector_rank", "1024");
+        RadBuilder br{};
+        br.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx cx = make_ctx(0, 1, 512, 15);
+        assert(rad_fake::stderr_of_rc([&] {
+            return ricursive_exl3::declare(&br, brk.refresh(), &cx);
+        }) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 2. max_tok < block rejected; short-block sr sizes df_selh to max(full, short) = 21 > 15. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 2, 512, 512);
+        add_dflash2_meta(mb, 512, "1 3");
+        reg_exl3_trunk(mb, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+
+        {
+            RadBuilder b_small{};
+            b_small.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx c_small = make_ctx(0, 1, 8, 15);
+            assert(rad_fake::stderr_of_rc([&] {
+                return ricursive_exl3::declare(&b_small, mb.refresh(), &c_small);
+            }) == RAD_E_INVAL);
+        }
+        {
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx ctx = make_ctx(0, 1, 28, 15);
+            ctx.max_seqs = 7;
+            assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+            const RecBuf* selh = rad_fake::find_b(b, "df_selh");
+            assert(selh != nullptr && selh->d.shape[0] == 21);
+
+            const auto qp_lo = rad_fake::query_pass(b, 7, 4, 3);
+            const auto v = rad_fake::run_passes(b, ricursive_exl3::step, { qp_lo.get() });
+            CHECK_PASSES(b, v);
+        }
+    }
+
+    /* 3. shape_probe = 1 and --draft-coupling on with DFlash2 at TP2 and TP4 (S < srows). */
+    {
+        const int64_t n_layers = 5, E = 512, n_head = 80, n_kv = 8, ff = 1024, vocab = 1024;
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        add_dflash2_meta(mb, vocab, "1 3");
+        mb.set("draft.num_attention_heads", "80")
+          .set("draft.num_key_value_heads", "8")
+          .set("draft.intermediate_size", "1024")
+          .set("draft.dflash_config.block_size", "8");
+        reg_exl3_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, false);
+
+        for (int world : { 2, 4 }) {
+            /* shape_probe = 1 */
+            RadBuilder bp{};
+            bp.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cp = make_ctx(world - 1, world, 128, 7);
+            cp.shape_probe = 1;
+            cp.scope = "probe";
+            assert(ricursive_exl3::declare(&bp, mb.refresh(), &cp) == RAD_OK);
+            assert(ricursive_exl3::g_probe_model == nullptr);
+            const RecOp* dg = nullptr;
+            for (const auto& o : bp.ops)
+                if (o.op == "all_gather" && param_of(o, "dtype") && param_of(o, "dtype")->sval == "f32")
+                    dg = &o;
+            assert(dg != nullptr);
+            const RecParam* np = param_of(*dg, "numel");
+            assert(np != nullptr && np->kind == RAD_P_RANGE && np->ival < np->ihi);
+
+            /* --draft-coupling on at TP2/TP4 */
+            RadBuilder bc{};
+            bc.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cc = make_ctx(world - 1, world, 128, 7);
+            cc.draft_coupling = 1;
+            assert(ricursive_exl3::declare(&bc, mb.refresh(), &cc) == RAD_OK);
+            assert(count_op(bc, EXL3I_OP_RERANK) == 1);
+            assert(count_op(bc, "all_gather") == 1);
+            assert(count_op(bc, "row_topk_merge") == 1);
+            assert(count_op(bc, "dflash_couple_propose") == 2);
+
+            const auto ver = rad_fake::kit(bc, { 8 }, {});
+            const auto cx = rad_fake::context_pass(bc, *ver);
+            const auto qp = rad_fake::query_pass(bc, 1, 8, 7); /* S = 7 < srows = 28 */
+            int32_t sids[1] = { 0 };
+            qp->b.seq_ids = sids;
+            const auto v = rad_fake::run_passes(bc, ricursive_exl3::step,
+                                                { ver.get(), cx.get(), qp.get() },
+                                                world - 1, world);
+            CHECK_PASSES(bc, v);
+        }
+    }
+
+    /* 4. use_gated_attention = false (valres=1 -> 2-plane aq_in; no sigmoid/act_mul/aq_o). */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 2, 512, 512);
+        mb.set("use_gated_attention", "0").set("gate_full_precision", "0");
+        reg_exl3_trunk(mb, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 512);
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(b, "sigmoid") == 0);
+        assert(count_op(b, "act_mul") == 0);
+        assert(count_op(b, "mul") == 0);
+        assert(rad_fake::find_b(b, "attn_g") == nullptr);
+        assert(rad_fake::find_b(b, "attn_sig") == nullptr);
+        int aq2_attn = 0, aq_sigmul = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "exl3i_actq" || !o.resolved) continue;
+            const RecParam* frm = param_of(o, "form");
+            const RecParam* pre = param_of(o, "pre");
+            const RecParam* pls = param_of(o, "planes");
+            if (frm && frm->sval == "xb") continue;
+            if (pre && pre->sval == "sigmoid_mul") ++aq_sigmul;
+            if (pre && pre->sval == "rmsnorm" && pls && pls->ival == 2 && o.writes.size() >= 2 &&
+                b.bufs[o.writes[1] - 1].name == "normed")
+                ++aq2_attn;
+        }
+        assert(aq_sigmul == 0 && aq2_attn == 10);
+        const auto dec = rad_fake::kit(b, { 1 }, {});
+        const auto p512 = rad_fake::kit(b, {}, { 512 });
+        const auto v = rad_fake::run_passes(b, ricursive_exl3::step, { dec.get(), p512.get() });
+        CHECK_PASSES(b, v);
+    }
+
+    /* 5. Single-pool drafter fallback and split drf_window = max(swa, full). */
+    {
+        /* All full_attention layers -> single kv_draft group with training_context window. */
+        MetaBuild m_full;
+        m_full.build(5, 256, 20, 2, 512, 512);
+        add_dflash2_meta(m_full, 512, "1 3");
+        m_full.set("draft.layer_types",
+                   "full_attention full_attention full_attention full_attention full_attention")
+              .set("draft.dflash_config.training_context", "8192");
+        reg_exl3_trunk(m_full, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+        {
+            RadBuilder bf{};
+            bf.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cf = make_ctx(0, 1, 512, 15);
+            assert(ricursive_exl3::declare(&bf, m_full.refresh(), &cf) == RAD_OK);
+            assert(bf.kv_groups.size() == 3);
+            assert(bf.kv_groups[2].name == "kv_draft" && bf.kv_groups[2].d.kind == RAD_KV_WINDOW &&
+                   bf.kv_groups[2].d.window == 8192);
+            assert(bf.drafter.window == 8192);
+            const auto ver = rad_fake::kit(bf, std::vector<int>(2, 16), {});
+            const auto cx = rad_fake::context_pass(bf, *ver);
+            const auto qp = rad_fake::query_pass(bf, 2, 16, 15);
+            const auto v = rad_fake::run_passes(bf, ricursive_exl3::step,
+                                                { ver.get(), cx.get(), qp.get() });
+            CHECK_PASSES(bf, v);
+        }
+
+        /* Split pool with training_context (2048) < sliding_window (4096) -> drf_window == 4096. */
+        MetaBuild m_split;
+        m_split.build(5, 256, 20, 2, 512, 512);
+        add_dflash2_meta(m_split, 512, "1 3");
+        m_split.set("draft.dflash_config.training_context", "2048");
+        reg_exl3_trunk(m_split, 5, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+        {
+            RadBuilder bs{};
+            bs.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cs = make_ctx(0, 1, 512, 15);
+            assert(ricursive_exl3::declare(&bs, m_split.refresh(), &cs) == RAD_OK);
+            assert(bs.kv_groups.size() == 4);
+            assert(bs.drafter.window == 4096);
+        }
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1296,6 +1497,7 @@ int main() {
     test_control_vector();
     test_prefetch_beside_and_off();
     test_dflash2_draft_coupling();
+    test_m8_hardening_and_edge_cases();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_exl3_test: all checks passed\n");
     return 0;

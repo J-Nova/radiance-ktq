@@ -15,9 +15,9 @@ Stock Radiance `v2.4.1` does not ship `head_dim = 128`, `gqa = 10` paged and win
 
 ## Usage
 
-Load `libr4d_ricursive` ahead of `libavx` and `exl3i`:
+Load `libr4d_ricursive` ahead of stock `libr4d`, `libavx`, `exl3i`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_ricursive,libavx,exl3i"
+  kernels: "libr4d_ricursive,libr4d,libavx,exl3i,spechub"
 ```

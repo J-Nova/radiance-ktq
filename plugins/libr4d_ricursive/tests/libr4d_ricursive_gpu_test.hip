@@ -1,0 +1,806 @@
+/* libr4d_ricursive_gpu_test.hip -- RDNA 4 device tests and microbench for libr4d_ricursive.so.
+ *
+ * Usage: libr4d_ricursive_gpu_test /path/to/libr4d_ricursive.so [--bench]
+ *
+ * Covers:
+ *   1. attn_paged / attn_paged_qrow (bf16 & i8 KV, scalar unsplit, split-KV decode, WMMA prefill,
+ *      sliding window, causal/non-causal, ragged cu_seqlens, missing blocks, zero visible keys).
+ *   2. dflash_conv (taps=4, group_size=16, bf16, block boundaries 16 & 4, T=80..200).
+ *   3. valres_lerp (bf16 vec8 aligned and scalar fallback, bf16/f32 lambda, cliff grid padding).
+ *   4. Chained (chain=1) vs unchained (chain=0) bit-identical parity at M <= 128.
+ *   5. Launch-shim argument validation and error refusals.
+ */
+#include <hip/hip_runtime.h>
+#include <rad_abi.h>
+#include <rad_plugin.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <vector>
+
+#define HIPCHECK(x) do { \
+    hipError_t e_ = (x); \
+    if (e_ != hipSuccess) { \
+        std::fprintf(stderr, "HIP error %s at %s:%d\n", hipGetErrorString(e_), __FILE__, __LINE__); \
+        std::exit(2); \
+    } \
+} while (0)
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        ++g_fails;
+        std::fprintf(stderr, "FAIL: %s\n", what);
+    }
+}
+
+uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+uint32_t rnd() {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 7;
+    g_rng ^= g_rng << 17;
+    return (uint32_t)(g_rng >> 16);
+}
+float rndf(float lo, float hi) {
+    return lo + (hi - lo) * ((float)(rnd() & 0xffffu) / 65535.0f);
+}
+
+float bf2f(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint16_t f2bf(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+uint16_t f2h_bits(float f) {
+    _Float16 h = (_Float16)f;
+    uint16_t u = 0;
+    std::memcpy(&u, &h, sizeof(u));
+    return u;
+}
+
+float h_bits2f(uint16_t u) {
+    _Float16 h;
+    std::memcpy(&h, &u, sizeof(h));
+    return (float)h;
+}
+
+template <class T>
+struct DevBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+    DevBuf() = default;
+    explicit DevBuf(size_t n) : count(n) {
+        HIPCHECK(hipMalloc(&ptr, std::max<size_t>(n, 1) * sizeof(T) + 64));
+    }
+    DevBuf(const std::vector<T>& h) : count(h.size()) {
+        HIPCHECK(hipMalloc(&ptr, std::max<size_t>(h.size(), 1) * sizeof(T) + 64));
+        if (!h.empty()) HIPCHECK(hipMemcpy(ptr, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice));
+    }
+    ~DevBuf() {
+        if (ptr) (void)hipFree(ptr);
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    std::vector<T> to_host() const {
+        std::vector<T> out(count);
+        if (count) HIPCHECK(hipMemcpy(out.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+RadTensor mk_t(void* data, uint32_t dt, std::initializer_list<int64_t> shp) {
+    RadTensor t{};
+    t.data = data;
+    t.dtype = dt;
+    t.rank = (uint32_t)shp.size();
+    int i = 0;
+    for (int64_t s : shp) t.shape[i++] = s;
+    int64_t acc = 1;
+    for (int k = (int)t.rank - 1; k >= 0; --k) {
+        t.stride[k] = acc;
+        acc *= t.shape[k];
+    }
+    return t;
+}
+
+RadTensor mk_t_pitch2(void* data, uint32_t dt, int64_t d0, int64_t d1, int64_t s0) {
+    RadTensor t{};
+    t.data = data;
+    t.dtype = dt;
+    t.rank = 2;
+    t.shape[0] = d0;
+    t.shape[1] = d1;
+    t.stride[0] = s0;
+    t.stride[1] = 1;
+    return t;
+}
+
+struct PluginKernels {
+    void* handle = nullptr;
+    const RadKernelInfo* attn_bf16 = nullptr;
+    const RadKernelInfo* attn_i8 = nullptr;
+    const RadKernelInfo* attn_qrow_bf16 = nullptr;
+    const RadKernelInfo* attn_qrow_i8 = nullptr;
+    const RadKernelInfo* dflash_conv = nullptr;
+    const RadKernelInfo* valres_lerp = nullptr;
+};
+
+PluginKernels load_plugin(const char* path) {
+    PluginKernels pk{};
+    pk.handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!pk.handle) {
+        std::fprintf(stderr, "dlopen(%s) failed: %s\n", path, dlerror());
+        std::exit(2);
+    }
+    auto kc = reinterpret_cast<int (*)()>(dlsym(pk.handle, "rad_kernel_count"));
+    auto ka = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(pk.handle, "rad_kernel_at"));
+    auto ch = reinterpret_cast<int (*)(int)>(dlsym(pk.handle, "rad_kernel_chain"));
+    auto open_fn = reinterpret_cast<int (*)()>(dlsym(pk.handle, "rad_plugin_open"));
+    check(kc && ka && ch && open_fn, "required ABI symbols present");
+    if (open_fn) check(open_fn() == RAD_OK, "rad_plugin_open == RAD_OK on gfx12");
+
+    const int n = kc ? kc() : 0;
+    for (int i = 0; i < n; ++i) {
+        const RadKernelInfo* k = ka(i);
+        if (!k || !k->name) continue;
+        check(ch(i) == 2, "rad_kernel_chain == 2 for every row");
+        if (std::strcmp(k->name, "attn_window_h128_gqa10_bf16kv") == 0) pk.attn_bf16 = k;
+        else if (std::strcmp(k->name, "attn_window_h128_gqa10_i8kv") == 0) pk.attn_i8 = k;
+        else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_bf16kv") == 0) pk.attn_qrow_bf16 = k;
+        else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_i8kv") == 0) pk.attn_qrow_i8 = k;
+        else if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) pk.dflash_conv = k;
+        else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
+    }
+    check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
+              pk.dflash_conv && pk.valres_lerp,
+          "all 6 kernel rows resolved");
+    return pk;
+}
+
+/* ================================================================ Host References */
+
+void ref_attn_paged(
+    const uint16_t* q, int64_t q_rs, int64_t q_hs,
+    const void* kv, int64_t kv_sb, int64_t kv_sh, bool is_i8,
+    const int32_t* bt, int64_t bt_rs,
+    const int32_t* seqused, const int32_t* cu,
+    const float* kdes, const float* vdes,
+    uint16_t* out,
+    int n_seq, int q_len_u, int n_head, int kvh, int hd, int causal, int window, float scale)
+{
+    const int gqa = n_head / kvh;
+    for (int s = 0; s < n_seq; ++s) {
+        const int tok0 = cu ? cu[s] : s * q_len_u;
+        const int qlen = cu ? (cu[s + 1] - cu[s]) : q_len_u;
+        const int ctx = seqused[s];
+        for (int p = 0; p < qlen; ++p) {
+            const int pos = ctx - qlen + p;
+            for (int h = 0; h < n_head; ++h) {
+                const int kh = h / gqa;
+                const float kds = kdes ? kdes[s * kvh + kh] : 1.0f;
+                const float vds = vdes ? vdes[s * kvh + kh] : 1.0f;
+                const uint16_t* qp = q + (int64_t)(tok0 + p) * q_rs + (int64_t)h * q_hs;
+                std::vector<float> scores(ctx, -INFINITY);
+                float mx = -INFINITY;
+                for (int j = 0; j < ctx; ++j) {
+                    if (causal && j > pos) continue;
+                    if (window > 0 && !(pos - j < window && (causal || j - pos < window))) continue;
+                    const int lb = j / 16, off = j % 16;
+                    const int blk = bt[(int64_t)s * bt_rs + lb];
+                    if (blk < 0) continue;
+                    float dot = 0.0f;
+                    if (is_i8) {
+                        const int8_t* kp = (const int8_t*)kv + (int64_t)blk * kv_sb +
+                                           (int64_t)kh * kv_sh + (int64_t)off * (2 * hd + 4);
+                        for (int d = 0; d < hd; ++d) dot += bf2f(qp[d]) * (float)kp[d];
+                        uint16_t ks_bits = 0;
+                        std::memcpy(&ks_bits, kp + 2 * hd, 2);
+                        dot *= h_bits2f(ks_bits);
+                    } else {
+                        const uint16_t* kp = (const uint16_t*)kv + (int64_t)blk * kv_sb +
+                                             (int64_t)kh * kv_sh + (int64_t)off * (2 * hd);
+                        for (int d = 0; d < hd; ++d) dot += bf2f(qp[d]) * bf2f(kp[d]);
+                    }
+                    scores[j] = dot * scale * kds;
+                    if (scores[j] > mx) mx = scores[j];
+                }
+                uint16_t* op = out + (int64_t)(tok0 + p) * (n_head * hd) + (int64_t)h * hd;
+                if (mx == -INFINITY) {
+                    for (int d = 0; d < hd; ++d) op[d] = 0;
+                    continue;
+                }
+                std::vector<float> acc(hd, 0.0f);
+                float sum = 0.0f;
+                for (int j = 0; j < ctx; ++j) {
+                    if (scores[j] == -INFINITY) continue;
+                    const float w = std::exp2((scores[j] - mx) * 1.4426950408889634f);
+                    sum += w;
+                    const int lb = j / 16, off = j % 16;
+                    const int blk = bt[(int64_t)s * bt_rs + lb];
+                    if (is_i8) {
+                        const int8_t* slot = (const int8_t*)kv + (int64_t)blk * kv_sb +
+                                             (int64_t)kh * kv_sh + (int64_t)off * (2 * hd + 4);
+                        uint16_t vs_bits = 0;
+                        std::memcpy(&vs_bits, slot + 2 * hd + 2, 2);
+                        const float pv = w * h_bits2f(vs_bits);
+                        for (int d = 0; d < hd; ++d) acc[d] += pv * (float)slot[hd + d];
+                    } else {
+                        const uint16_t* slot = (const uint16_t*)kv + (int64_t)blk * kv_sb +
+                                               (int64_t)kh * kv_sh + (int64_t)off * (2 * hd);
+                        for (int d = 0; d < hd; ++d) acc[d] += w * bf2f(slot[hd + d]);
+                    }
+                }
+                const float inv = sum > 0.0f ? vds / sum : 0.0f;
+                for (int d = 0; d < hd; ++d) op[d] = f2bf(acc[d] * inv);
+            }
+        }
+    }
+}
+
+void ref_dflash_conv(const uint16_t* x, const uint16_t* delta, const uint16_t* base,
+                     uint16_t* out, int T, int H, int dpitch, int NG, int bsz) {
+    const int mask = bsz - 1;
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < H; ++h) {
+            const int g = h / 16;
+            float acc = (bf2f(base[h]) + bf2f(delta[(size_t)t * dpitch + g])) * bf2f(x[(size_t)t * H + h]);
+            for (int tap = 1; tap < 4; ++tap) {
+                if ((t & mask) >= tap) {
+                    acc += (bf2f(base[(size_t)tap * H + h]) +
+                            bf2f(delta[(size_t)t * dpitch + (size_t)tap * NG + g])) *
+                           bf2f(x[(size_t)(t - tap) * H + h]);
+                }
+            }
+            out[(size_t)t * H + h] = f2bf(acc);
+        }
+    }
+}
+
+void ref_valres_lerp(const uint16_t* vr, const uint16_t* nm, float lam, uint16_t* out,
+                     int M, int H, int vr_ld, int nm_ld, int o_ld) {
+    const float blend = 1.0f / (1.0f + std::exp(-lam));
+    for (int m = 0; m < M; ++m) {
+        for (int i = 0; i < H; ++i) {
+            const float a = bf2f(vr[(size_t)m * vr_ld + i]);
+            const float b = bf2f(nm[(size_t)m * nm_ld + i]);
+            out[(size_t)m * o_ld + i] = f2bf(a + blend * (b - a));
+        }
+    }
+}
+
+/* ================================================================ Device Tests */
+
+struct AttnCase {
+    const char* name;
+    bool is_i8;
+    bool qrow;
+    bool split_kv;
+    bool ragged;
+    bool has_descale;
+    bool missing_blk;
+    bool zero_vis;
+    int n_seq;
+    std::vector<int> q_lens;
+    std::vector<int> ctxs;
+    int kvh;
+    int causal;
+    int window;
+    int chain;
+    float tol;
+};
+
+void run_attn_case(const PluginKernels& pk, const AttnCase& c) {
+    const int hd = 128, gqa = 10, n_head = c.kvh * gqa;
+    const int q_max = *std::max_element(c.q_lens.begin(), c.q_lens.end());
+    int total_q = 0;
+    std::vector<int32_t> cu_h(c.n_seq + 1, 0);
+    for (int s = 0; s < c.n_seq; ++s) {
+        total_q += c.q_lens[s];
+        cu_h[s + 1] = total_q;
+    }
+    const int max_ctx = *std::max_element(c.ctxs.begin(), c.ctxs.end());
+    const int max_blocks = (max_ctx + 15) / 16;
+    const int total_blocks = c.n_seq * max_blocks + 2;
+
+    const int q_mult = c.qrow ? 3 : 1;
+    const int64_t q_rs = (int64_t)q_mult * n_head * hd;
+    std::vector<uint16_t> q_h((size_t)total_q * q_rs, 0);
+    for (int t = 0; t < total_q; ++t)
+        for (int d = 0; d < n_head * hd; ++d)
+            q_h[(size_t)t * q_rs + d] = f2bf(rndf(-0.7f, 0.7f));
+
+    std::vector<int32_t> bt_h((size_t)c.n_seq * max_blocks, -1);
+    for (int s = 0; s < c.n_seq; ++s) {
+        for (int b = 0; b < max_blocks; ++b) {
+            if (c.zero_vis || (c.missing_blk && b == 1)) bt_h[(size_t)s * max_blocks + b] = -1;
+            else bt_h[(size_t)s * max_blocks + b] = (s * max_blocks + b + 1) % total_blocks;
+        }
+    }
+
+    const int slot_e = c.is_i8 ? (2 * hd + 4) : (2 * hd);
+    const int64_t kv_sh = 16LL * slot_e;
+    const int64_t kv_sb = (int64_t)c.kvh * kv_sh;
+    std::vector<uint8_t> kv_h((size_t)total_blocks * kv_sb * (c.is_i8 ? 1 : 2), 0);
+    if (c.is_i8) {
+        for (int b = 0; b < total_blocks; ++b)
+            for (int kh = 0; kh < c.kvh; ++kh)
+                for (int off = 0; off < 16; ++off) {
+                    int8_t* sl = (int8_t*)kv_h.data() + (int64_t)b * kv_sb +
+                                 (int64_t)kh * kv_sh + (int64_t)off * slot_e;
+                    for (int d = 0; d < 2 * hd; ++d) sl[d] = (int8_t)((int)(rnd() % 61) - 30);
+                    uint16_t ks = f2h_bits(rndf(0.01f, 0.05f));
+                    uint16_t vs = f2h_bits(rndf(0.01f, 0.05f));
+                    std::memcpy(sl + 2 * hd, &ks, 2);
+                    std::memcpy(sl + 2 * hd + 2, &vs, 2);
+                }
+    } else {
+        uint16_t* kv16 = (uint16_t*)kv_h.data();
+        for (size_t i = 0; i < (size_t)total_blocks * kv_sb; ++i)
+            kv16[i] = f2bf(rndf(-0.7f, 0.7f));
+    }
+
+    std::vector<float> kdes_h((size_t)c.n_seq * c.kvh), vdes_h((size_t)c.n_seq * c.kvh);
+    for (size_t i = 0; i < kdes_h.size(); ++i) {
+        kdes_h[i] = rndf(0.6f, 1.4f);
+        vdes_h[i] = rndf(0.6f, 1.4f);
+    }
+
+    const float scale = 1.0f / std::sqrt((float)hd);
+    std::vector<uint16_t> ref_out((size_t)total_q * n_head * hd, 0);
+    ref_attn_paged(q_h.data(), q_rs, hd, kv_h.data(), kv_sb, kv_sh, c.is_i8,
+                   bt_h.data(), max_blocks, c.ctxs.data(), c.ragged ? cu_h.data() : nullptr,
+                   c.has_descale ? kdes_h.data() : nullptr,
+                   c.has_descale ? vdes_h.data() : nullptr,
+                   ref_out.data(), c.n_seq, q_max, n_head, c.kvh, hd, c.causal, c.window, scale);
+
+    DevBuf<uint16_t> d_q(q_h), d_out(total_q * n_head * hd);
+    DevBuf<uint8_t> d_kv(kv_h);
+    DevBuf<int32_t> d_bt(bt_h), d_su(c.ctxs), d_cu(cu_h);
+    DevBuf<float> d_kd(kdes_h), d_vd(vdes_h);
+    const RadKernelInfo* kinfo = c.qrow
+        ? (c.is_i8 ? pk.attn_qrow_i8 : pk.attn_qrow_bf16)
+        : (c.is_i8 ? pk.attn_i8 : pk.attn_bf16);
+    const int64_t scratch_bytes = c.split_kv ? kinfo->scratch(nullptr) : 0;
+    DevBuf<uint8_t> d_scratch(scratch_bytes);
+
+    RadTensor ts[8] = {
+        c.qrow ? mk_t_pitch2(d_q.ptr, RAD_BF16, total_q, n_head * hd, q_rs)
+               : mk_t(d_q.ptr, RAD_BF16, { total_q, n_head, hd }),
+        mk_t(d_kv.ptr, c.is_i8 ? RAD_I8 : RAD_BF16, { total_blocks, c.kvh, 16, slot_e }),
+        mk_t(d_bt.ptr, RAD_I32, { c.n_seq, max_blocks }),
+        mk_t(d_su.ptr, RAD_I32, { c.n_seq }),
+        c.has_descale ? mk_t(d_kd.ptr, RAD_F32, { c.n_seq, c.kvh }) : RadTensor{},
+        c.has_descale ? mk_t(d_vd.ptr, RAD_F32, { c.n_seq, c.kvh }) : RadTensor{},
+        c.ragged ? mk_t(d_cu.ptr, RAD_I32, { c.n_seq + 1 }) : RadTensor{},
+        mk_t(d_out.ptr, RAD_BF16, { total_q, n_head, hd }),
+    };
+    RadParam ps[] = {
+        RAD_INT("q_len", q_max), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
+        RAD_INT("block_size", 16), RAD_INT("causal", c.causal), RAD_INT("window", c.window),
+        RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", c.is_i8 ? "i8" : "bf16"),
+        RAD_F64("scale", scale), RAD_INT("max_ctx", max_ctx), RAD_INT("chain", c.chain),
+    };
+    RadArgs args{};
+    args.t = ts; args.n_t = 8;
+    args.p = ps; args.n_p = (int)(sizeof(ps) / sizeof(ps[0]));
+    args.scratch = c.split_kv ? d_scratch.ptr : nullptr;
+    args.scratch_bytes = scratch_bytes;
+
+    HIPCHECK(hipMemset(d_out.ptr, 0x5A, ref_out.size() * 2));
+    const int rc = kinfo->launch(&args, nullptr);
+    HIPCHECK(hipDeviceSynchronize());
+    if (rc != RAD_OK) {
+        std::fprintf(stderr, "FAIL [%s]: launch returned %d\n", c.name, rc);
+        ++g_fails;
+        return;
+    }
+
+    auto got = d_out.to_host();
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        const float d = std::fabs(bf2f(got[i]) - bf2f(ref_out[i]));
+        if (d > max_diff) max_diff = d;
+        if (c.zero_vis && got[i] != 0) max_diff = 999.0f;
+    }
+    if (max_diff > c.tol) {
+        std::fprintf(stderr, "FAIL [%s]: max_diff=%g > tol=%g\n", c.name, max_diff, c.tol);
+        ++g_fails;
+    } else {
+        std::printf("  ok %-36s max_diff=%.6f\n", c.name, max_diff);
+    }
+}
+
+void test_attn_suite(const PluginKernels& pk) {
+    std::printf("[GPU] attn_paged / attn_paged_qrow suite...\n");
+    run_attn_case(pk, { "scalar_bf16_unsplit", false, false, false, false, false, false, false,
+                        2, { 2, 2 }, { 20, 35 }, 2, 1, 0, 0, 0.01f });
+    run_attn_case(pk, { "splitkv_bf16_decode", false, false, true, false, false, false, false,
+                        1, { 1 }, { 512 }, 2, 1, 0, 0, 0.01f });
+    run_attn_case(pk, { "splitkv_i8_win_descale_missing", true, false, true, false, true, true, false,
+                        1, { 1 }, { 512 }, 2, 1, 256, 0, 0.015f });
+    run_attn_case(pk, { "wmma_bf16_prefill_causal", false, false, false, false, false, false, false,
+                        2, { 80, 80 }, { 96, 112 }, 2, 1, 0, 0, 0.02f });
+    run_attn_case(pk, { "wmma_i8_prefill_noncausal_win", true, false, false, false, true, false, false,
+                        1, { 72 }, { 80 }, 2, 0, 32, 0, 0.025f });
+    run_attn_case(pk, { "ragged_scalar_bf16", false, false, true, true, false, false, false,
+                        3, { 2, 3, 1 }, { 18, 35, 10 }, 2, 1, 0, 0, 0.01f });
+    run_attn_case(pk, { "ragged_wmma_bf16", false, false, false, true, false, false, false,
+                        2, { 64, 66 }, { 80, 96 }, 2, 1, 0, 0, 0.02f });
+    run_attn_case(pk, { "qrow_bf16_splitkv", false, true, true, false, false, false, false,
+                        1, { 4 }, { 256 }, 2, 1, 1024, 0, 0.01f });
+    run_attn_case(pk, { "qrow_i8_wmma", true, true, false, false, true, false, false,
+                        1, { 64 }, { 70 }, 2, 1, 64, 0, 0.025f });
+    run_attn_case(pk, { "zero_visible_keys", false, false, true, false, false, true, true,
+                        1, { 1 }, { 32 }, 2, 1, 16, 0, 0.0f });
+}
+
+void test_dflash_conv_suite(const PluginKernels& pk) {
+    std::printf("[GPU] dflash_conv t4/g16 suite...\n");
+    for (auto [T, H, bsz, ch] : { std::tuple<int,int,int,int>{18, 256, 16, 0},
+                                  std::tuple<int,int,int,int>{8, 256, 4, 0},
+                                  std::tuple<int,int,int,int>{128, 512, 16, 1},
+                                  std::tuple<int,int,int,int>{200, 256, 16, 0} }) {
+        const int NG = H / 16, dpitch = 2 * 4 * NG;
+        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), ref((size_t)T * H, 0);
+        for (auto& v : x) v = f2bf(rndf(-1.5f, 1.5f));
+        for (auto& v : delta) v = f2bf(rndf(-0.3f, 0.3f));
+        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
+        ref_dflash_conv(x.data(), delta.data(), base.data(), ref.data(), T, H, dpitch, NG, bsz);
+
+        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base), d_o((size_t)T * H);
+        RadTensor ts[4] = {
+            mk_t(d_x.ptr, RAD_BF16, { T, H }),
+            mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+            mk_t(d_o.ptr, RAD_BF16, { T, H }),
+        };
+        RadParam ps[] = {
+            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
+            RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+        };
+        RadArgs a{ ts, 4, ps, (int)(sizeof(ps) / sizeof(ps[0])), nullptr, 0 };
+        check(pk.dflash_conv->launch(&a, nullptr) == RAD_OK, "dflash_conv launch ok");
+        HIPCHECK(hipDeviceSynchronize());
+        auto got = d_o.to_host();
+        int mismatches = 0;
+        for (size_t i = 0; i < ref.size(); ++i) if (got[i] != ref[i]) ++mismatches;
+        check(mismatches == 0, "dflash_conv bit-exact with host RTNE ref");
+        std::printf("  ok dflash_conv T=%d H=%d bsz=%d chain=%d mismatches=%d\n",
+                    T, H, bsz, ch, mismatches);
+    }
+}
+
+void test_valres_suite(const PluginKernels& pk) {
+    std::printf("[GPU] valres_lerp vec8/scalar suite...\n");
+    for (auto [M, H, f32_lam, ch] : { std::tuple<int,int,bool,int>{1, 5120, false, 1},
+                                      std::tuple<int,int,bool,int>{16, 5120, true, 1},
+                                      std::tuple<int,int,bool,int>{128, 5120, true, 1},
+                                      std::tuple<int,int,bool,int>{256, 5120, true, 0},
+                                      std::tuple<int,int,bool,int>{257, 5120, false, 0},
+                                      std::tuple<int,int,bool,int>{5, 132, true, 1} }) {
+        std::vector<uint16_t> vr((size_t)M * H), nm((size_t)M * H), ref((size_t)M * H);
+        for (auto& v : vr) v = f2bf(rndf(-2.0f, 2.0f));
+        for (auto& v : nm) v = f2bf(rndf(-2.0f, 2.0f));
+        const float lam_val = f32_lam ? -1.25f : bf2f(f2bf(0.75f));
+        ref_valres_lerp(vr.data(), nm.data(), lam_val, ref.data(), M, H, H, H, H);
+
+        DevBuf<uint16_t> d_vr(vr), d_nm(nm), d_o((size_t)M * H);
+        std::vector<float> lam_f{ lam_val };
+        std::vector<uint16_t> lam_b{ f2bf(lam_val) };
+        DevBuf<float> d_lf(lam_f);
+        DevBuf<uint16_t> d_lb(lam_b);
+
+        RadTensor ts[4] = {
+            mk_t(d_vr.ptr, RAD_BF16, { M, H }),
+            mk_t(d_nm.ptr, RAD_BF16, { M, H }),
+            f32_lam ? mk_t(d_lf.ptr, RAD_F32, { 1 }) : mk_t(d_lb.ptr, RAD_BF16, { 1 }),
+            mk_t(d_o.ptr, RAD_BF16, { M, H }),
+        };
+        RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("hidden", H), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+        };
+        RadArgs a{ ts, 4, ps, 4, nullptr, 0 };
+        check(pk.valres_lerp->launch(&a, nullptr) == RAD_OK, "valres_lerp launch ok");
+        HIPCHECK(hipDeviceSynchronize());
+        auto got = d_o.to_host();
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(bf2f(got[i]) - bf2f(ref[i])));
+        check(max_diff <= 1e-2f, "valres_lerp matches host FP32 ref");
+        std::printf("  ok valres_lerp M=%d H=%d f32_lam=%d chain=%d max_diff=%.6f\n",
+                    M, H, (int)f32_lam, ch, max_diff);
+    }
+}
+
+void test_chain_parity_and_refusals(const PluginKernels& pk) {
+    std::printf("[GPU] chain=0 vs chain=1 parity & launch-shim refusals...\n");
+    /* 1. Chained vs unchained bit-identical parity at M = 80 and M = 128 */
+    for (int M : { 80, 128 }) {
+        const int H = 5120;
+        std::vector<uint16_t> vr((size_t)M * H), nm((size_t)M * H);
+        for (auto& v : vr) v = f2bf(rndf(-1.0f, 1.0f));
+        for (auto& v : nm) v = f2bf(rndf(-1.0f, 1.0f));
+        DevBuf<uint16_t> d_vr(vr), d_nm(nm), d_o0((size_t)M * H), d_o1((size_t)M * H);
+        std::vector<float> lf{ 0.35f };
+        DevBuf<float> d_lf(lf);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[4] = {
+                mk_t(d_vr.ptr, RAD_BF16, { M, H }), mk_t(d_nm.ptr, RAD_BF16, { M, H }),
+                mk_t(d_lf.ptr, RAD_F32, { 1 }), mk_t(ch ? d_o1.ptr : d_o0.ptr, RAD_BF16, { M, H }),
+            };
+            RadParam ps[] = { RAD_INT("M", M), RAD_INT("hidden", H), RAD_STR("dtype", "bf16"),
+                              RAD_INT("chain", ch) };
+            RadArgs a{ ts, 4, ps, 4, nullptr, 0 };
+            check(pk.valres_lerp->launch(&a, nullptr) == RAD_OK, "valres chain parity launch");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        check(d_o0.to_host() == d_o1.to_host(), "valres_lerp chain=0 == chain=1 bit-exact");
+    }
+    {
+        const int T = 80, H = 256, NG = 16, dpitch = 2 * 4 * NG;
+        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H);
+        for (auto& v : x) v = f2bf(rndf(-1.0f, 1.0f));
+        for (auto& v : delta) v = f2bf(rndf(-0.2f, 0.2f));
+        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
+        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base), d_o0((size_t)T * H), d_o1((size_t)T * H);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[4] = {
+                mk_t(d_x.ptr, RAD_BF16, { T, H }),
+                mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+                mk_t(ch ? d_o1.ptr : d_o0.ptr, RAD_BF16, { T, H }),
+            };
+            RadParam ps[] = {
+                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
+                RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 4, ps, 8, nullptr, 0 };
+            check(pk.dflash_conv->launch(&a, nullptr) == RAD_OK, "dflash_conv chain parity launch");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        check(d_o0.to_host() == d_o1.to_host(), "dflash_conv chain=0 == chain=1 bit-exact");
+    }
+    {
+        /* attn_paged scalar + split-KV chain=0 vs chain=1 at M = 80 (5 seqs x 16) */
+        const int hd = 128, gqa = 10, kvh = 2, n_head = 20, n_seq = 5, q_len = 16, ctx = 128;
+        const int total_q = n_seq * q_len, max_blocks = ctx / 16, total_blocks = n_seq * max_blocks;
+        std::vector<uint16_t> q((size_t)total_q * n_head * hd);
+        for (auto& v : q) v = f2bf(rndf(-0.5f, 0.5f));
+        std::vector<uint16_t> kv((size_t)total_blocks * kvh * 16 * 2 * hd);
+        for (auto& v : kv) v = f2bf(rndf(-0.5f, 0.5f));
+        std::vector<int32_t> bt((size_t)n_seq * max_blocks), su(n_seq, ctx);
+        for (size_t i = 0; i < bt.size(); ++i) bt[i] = (int32_t)i;
+        DevBuf<uint16_t> d_q(q), d_kv(kv), d_o0(q.size()), d_o1(q.size());
+        DevBuf<int32_t> d_bt(bt), d_su(su);
+        const int64_t sb = pk.attn_bf16->scratch(nullptr);
+        DevBuf<uint8_t> d_scr(sb);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[8] = {
+                mk_t(d_q.ptr, RAD_BF16, { total_q, n_head, hd }),
+                mk_t(d_kv.ptr, RAD_BF16, { total_blocks, kvh, 16, 2 * hd }),
+                mk_t(d_bt.ptr, RAD_I32, { n_seq, max_blocks }),
+                mk_t(d_su.ptr, RAD_I32, { n_seq }),
+                RadTensor{}, RadTensor{}, RadTensor{},
+                mk_t(ch ? d_o1.ptr : d_o0.ptr, RAD_BF16, { total_q, n_head, hd }),
+            };
+            RadParam ps[] = {
+                RAD_INT("q_len", q_len), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
+                RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+                RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "bf16"),
+                RAD_INT("max_ctx", ctx), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 8, ps, 10, d_scr.ptr, sb };
+            check(pk.attn_bf16->launch(&a, nullptr) == RAD_OK, "attn_paged chain parity launch");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        check(d_o0.to_host() == d_o1.to_host(), "attn_paged chain=0 == chain=1 bit-exact");
+    }
+
+    /* 2. Launch-shim negative/refusal tests */
+    check(pk.attn_bf16->launch(nullptr, nullptr) == RAD_E_INVAL, "attn null args refused");
+    check(pk.dflash_conv->launch(nullptr, nullptr) == RAD_E_INVAL, "dflash_conv null args refused");
+    check(pk.valres_lerp->launch(nullptr, nullptr) == RAD_E_INVAL, "valres_lerp null args refused");
+
+    {
+        const int T = 4, H = 128, NG = 8, dpitch = 2 * 4 * NG;
+        DevBuf<uint16_t> d_x((size_t)T * H), d_d((size_t)T * dpitch), d_b(4 * H), d_o((size_t)T * H);
+        auto launch_dc = [&](RadTensor dt_d, int64_t T_p, int64_t bsz, int64_t taps, void* out_ptr,
+                             int64_t grp = 16, int64_t ng_p = NG) {
+            RadTensor ts[4] = {
+                mk_t(d_x.ptr, RAD_BF16, { T_p, H }), dt_d,
+                mk_t(d_b.ptr, RAD_BF16, { 4, H }), mk_t(out_ptr, RAD_BF16, { T_p, H }),
+            };
+            RadParam ps[] = {
+                RAD_INT("T", T_p), RAD_INT("hidden_size", H), RAD_INT("taps", taps),
+                RAD_INT("group_size", grp), RAD_INT("NG", ng_p), RAD_INT("block_size", bsz),
+                RAD_STR("dtype", "bf16"),
+            };
+            RadArgs a{ ts, 4, ps, 7, nullptr, 0 };
+            return pk.dflash_conv->launch(&a, nullptr);
+        };
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_x.ptr) ==
+                  RAD_E_INVAL,
+              "dflash_conv alias x==out refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T - 1, 4 * NG, dpitch), T, 4, 4, d_o.ptr) ==
+                  RAD_E_SHAPE,
+              "dflash_conv delta rows < T refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 2 * NG, dpitch), T, 4, 4, d_o.ptr) ==
+                  RAD_E_SHAPE,
+              "dflash_conv delta width < taps*NG refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, 70000, 4 * NG, dpitch), 70000, 4, 4, d_o.ptr) ==
+                  RAD_E_SHAPE,
+              "dflash_conv T > 65535 refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 6, 4, d_o.ptr) ==
+                  RAD_E_INVAL,
+              "dflash_conv non-pow2 block_size refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 2, d_o.ptr) ==
+                  RAD_E_INVAL,
+              "dflash_conv taps != 4 refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4,
+                        0x100000004LL, d_o.ptr) == RAD_E_INVAL,
+              "dflash_conv 64-bit truncated taps=0x100000004LL refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T,
+                        0x100000010LL, 4, d_o.ptr) == RAD_E_INVAL,
+              "dflash_conv 64-bit truncated block_size=0x100000010LL refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_o.ptr,
+                        0x100000010LL, NG) == RAD_E_INVAL,
+              "dflash_conv 64-bit truncated group_size=0x100000010LL refused");
+        check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_o.ptr,
+                        16, 0x100000008LL) == RAD_E_INVAL,
+              "dflash_conv 64-bit truncated NG=0x100000008LL refused");
+    }
+    {
+        const int M = 4, H = 128;
+        DevBuf<uint16_t> d_vr(M * H), d_nm(M * H), d_o(M * H);
+        DevBuf<int32_t> d_bad_lam(1);
+        RadTensor ts[4] = { mk_t(d_vr.ptr, RAD_BF16, { M, H }), mk_t(d_nm.ptr, RAD_BF16, { M, H }),
+                            mk_t(d_bad_lam.ptr, RAD_I32, { 1 }), mk_t(d_o.ptr, RAD_BF16, { M, H }) };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("hidden", H), RAD_STR("dtype", "bf16") };
+        RadArgs a{ ts, 4, ps, 3, nullptr, 0 };
+        check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_DTYPE, "valres_lerp i32 lambda refused");
+        ts[2] = mk_t(d_bad_lam.ptr, RAD_F32, { 1 });
+        ts[0] = mk_t(d_vr.ptr, RAD_BF16, { M - 1, H });
+        check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_SHAPE, "valres_lerp M_vr < M_o refused");
+    }
+}
+
+void run_bench(const PluginKernels& pk) {
+    std::printf("[BENCH] RDNA 4 kernel microbenchmarks (mean us over 50 iters)...\n");
+    hipEvent_t t0, t1;
+    HIPCHECK(hipEventCreate(&t0));
+    HIPCHECK(hipEventCreate(&t1));
+    auto bench_fn = [&](const char* label, auto&& fn) {
+        for (int i = 0; i < 10; ++i) fn();
+        HIPCHECK(hipDeviceSynchronize());
+        HIPCHECK(hipEventRecord(t0, nullptr));
+        for (int i = 0; i < 50; ++i) fn();
+        HIPCHECK(hipEventRecord(t1, nullptr));
+        HIPCHECK(hipEventSynchronize(t1));
+        float ms = 0.0f;
+        HIPCHECK(hipEventElapsedTime(&ms, t0, t1));
+        std::printf("  %-40s %8.2f us\n", label, (double)ms * 1000.0 / 50.0);
+    };
+
+    /* 1. valres_lerp H=5120 across M = 1..2048 */
+    {
+        const int H = 5120, max_M = 2048;
+        DevBuf<uint16_t> d_vr((size_t)max_M * H), d_nm((size_t)max_M * H), d_o((size_t)max_M * H);
+        DevBuf<float> d_lam(1);
+        for (int M : { 1, 4, 8, 16, 64, 128, 256, 257, 512, 1024, 2048 }) {
+            for (int ch : { 0, 1 }) {
+                if (ch && M > 128) continue;
+                RadTensor ts[4] = { mk_t(d_vr.ptr, RAD_BF16, { M, H }),
+                                    mk_t(d_nm.ptr, RAD_BF16, { M, H }),
+                                    mk_t(d_lam.ptr, RAD_F32, { 1 }),
+                                    mk_t(d_o.ptr, RAD_BF16, { M, H }) };
+                RadParam ps[] = { RAD_INT("M", M), RAD_INT("hidden", H),
+                                  RAD_STR("dtype", "bf16"), RAD_INT("chain", ch) };
+                RadArgs a{ ts, 4, ps, 4, nullptr, 0 };
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "valres_lerp M=%d H=%d chain=%d", M, H, ch);
+                bench_fn(lbl, [&] { pk.valres_lerp->launch(&a, nullptr); });
+            }
+        }
+    }
+
+    /* 2. attn_paged bf16/i8 decode (M=1, ctx=2048), verify (M=80, ctx=2048), WMMA (M=512, ctx=2048) */
+    {
+        const int hd = 128, gqa = 10, kvh = 4, n_head = kvh * gqa, ctx = 2048;
+        const int max_blocks = ctx / 16, n_seq_max = 8, total_blocks = n_seq_max * max_blocks;
+        const int q_max_tok = 512;
+        std::vector<int32_t> bt_h((size_t)n_seq_max * max_blocks);
+        for (size_t i = 0; i < bt_h.size(); ++i) bt_h[i] = (int32_t)i;
+        std::vector<int32_t> su_h(n_seq_max, ctx);
+        DevBuf<int32_t> d_bt(bt_h), d_su(su_h);
+        DevBuf<uint16_t> d_q((size_t)q_max_tok * n_head * hd), d_o((size_t)q_max_tok * n_head * hd);
+        DevBuf<uint8_t> d_kv((size_t)total_blocks * kvh * 16 * (2 * hd + 4) * 2);
+        const int64_t sb = pk.attn_bf16->scratch(nullptr);
+        DevBuf<uint8_t> d_scr(sb);
+
+        for (bool is_i8 : { false, true }) {
+            const RadKernelInfo* ki = is_i8 ? pk.attn_i8 : pk.attn_bf16;
+            const int slot_e = is_i8 ? (2 * hd + 4) : (2 * hd);
+            for (auto [ns, ql] : { std::pair<int,int>{1, 1}, std::pair<int,int>{5, 16},
+                                   std::pair<int,int>{1, 512} }) {
+                RadTensor ts[8] = {
+                    mk_t(d_q.ptr, RAD_BF16, { ns * ql, n_head, hd }),
+                    mk_t(d_kv.ptr, is_i8 ? RAD_I8 : RAD_BF16, { total_blocks, kvh, 16, slot_e }),
+                    mk_t(d_bt.ptr, RAD_I32, { ns, max_blocks }),
+                    mk_t(d_su.ptr, RAD_I32, { ns }),
+                    RadTensor{}, RadTensor{}, RadTensor{},
+                    mk_t(d_o.ptr, RAD_BF16, { ns * ql, n_head, hd }),
+                };
+                RadParam ps[] = {
+                    RAD_INT("q_len", ql), RAD_INT("head_dim", hd), RAD_INT("gqa", gqa),
+                    RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+                    RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", is_i8 ? "i8" : "bf16"),
+                    RAD_INT("max_ctx", ctx), RAD_INT("chain", 0),
+                };
+                RadArgs a{ ts, 8, ps, 10, d_scr.ptr, sb };
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "attn_%s ns=%d ql=%d kvh=%d ctx=%d",
+                              is_i8 ? "i8" : "bf16", ns, ql, kvh, ctx);
+                bench_fn(lbl, [&] { ki->launch(&a, nullptr); });
+            }
+        }
+    }
+    HIPCHECK(hipEventDestroy(t0));
+    HIPCHECK(hipEventDestroy(t1));
+}
+
+}  /* namespace */
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s /path/to/libr4d_ricursive.so [--bench]\n", argv[0]);
+        return 2;
+    }
+    bool do_bench = false;
+    for (int i = 2; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+
+    int ndev = 0;
+    HIPCHECK(hipGetDeviceCount(&ndev));
+    if (ndev <= 0) {
+        std::fprintf(stderr, "No HIP devices visible\n");
+        return 2;
+    }
+    hipDeviceProp_t prop{};
+    HIPCHECK(hipGetDeviceProperties(&prop, 0));
+    std::printf("Device 0: %s (%s)\n", prop.name, prop.gcnArchName);
+
+    const PluginKernels pk = load_plugin(argv[1]);
+    test_attn_suite(pk);
+    test_dflash_conv_suite(pk);
+    test_valres_suite(pk);
+    test_chain_parity_and_refusals(pk);
+    if (do_bench) run_bench(pk);
+
+    dlclose(pk.handle);
+    if (g_fails) {
+        std::fprintf(stderr, "libr4d_ricursive_gpu_test: %d check(s) failed\n", g_fails);
+        return 1;
+    }
+    std::printf("libr4d_ricursive_gpu_test: all checks passed\n");
+    return 0;
+}

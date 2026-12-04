@@ -1,17 +1,31 @@
 # Qwen3.5 MoE / Ornith EXL3-V3 on 2x RDNA 4 with stock Radiance v2.4.1.
 # Run with:
-#   RADIANCE_HOME=/path/to/radiance_home radiance --config examples/qwen35-moe-tp2.yaml
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/qwen35-moe-tp2.yaml
+#
+# Notes:
+#   - Supports TP1, TP2, and TP4 with BF16 vision tower when present in the .rad container.
+#   - Set `state-cache-dtype: f16` to halve GDN linear-attention state memory vs the f32 default.
+#   - Speculation hints:
+#     * Both native MTP and DFlash2 support `num-speculative-tokens: auto` and `draft-coupling: on`.
+#     * DFlash1 drafters refuse `draft-coupling: on` in stock v2.4.1.
 
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,exl3i"
+  kernels: "libr4d,libavx,exl3i,spechub"
 
 models:
   qwen35-moe-exl3:
     model: /path/to/qwen35-moe-exl3.rad
     tp: 2
+    p2p: on
+    tp-wire: wht6
     max-model-len: 131072
     max-num-batched-tokens: 4096
-    max-num-seqs: 4
+    max-num-seqs: 8
     kv-cache-dtype: i8
+    # state-cache-dtype: f16
+    # Optional MTP or DFlash2 speculation:
+    # num-speculative-tokens: auto
+    # draft-window: adaptive
+    # draft-coupling: on

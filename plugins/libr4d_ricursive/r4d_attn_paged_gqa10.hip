@@ -56,6 +56,7 @@
 #include <cstdlib>
 
 #include "r4d_plugin.h"
+#include "r4d_common.h"
 #include "r4d_launch.h"
 #include "r4d_chain.h"
 #include "rad_plugin.h"
@@ -90,10 +91,8 @@ constexpr int kMaxSplit = 64;
 
 template <int HD> struct Geo;
 /* R query rows per workgroup (R / 8 per wave), BK keys per tile. BK * 2 * HD bf16 = 32 KiB of LDS
- * either way: two paged blocks at 256, one at 512, four at 128. */
+ * (four paged blocks at head_dim 128). */
 template <> struct Geo<128> { static constexpr int R = 32, BK = 32; };
-template <> struct Geo<256> { static constexpr int R = 32, BK = 32; };
-template <> struct Geo<512> { static constexpr int R = 16, BK = 16; };
 /* The rows a workgroup takes at a GQA: Geo's when it splits over the heads, else the largest whole
  * number of (waves x heads) below it -- 24 at h128 for gqa 3 (Inkling 2's DSpark drafter, 24 query
  * heads over 8). */
@@ -106,9 +105,6 @@ template <> struct RowsG<128, 10> { static constexpr int R = 40; };
 /* ------------------------------------------------------------------ device helpers */
 __device__ __forceinline__ int lane_id() { return (int)(threadIdx.x & 31u); }
 
-__device__ __forceinline__ float shfl_xor(float v, int m) {
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((lane_id() ^ m) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ int shfl_up(int v, int d) {
     const int l = lane_id();
     return __builtin_amdgcn_ds_bpermute((l >= d ? l - d : l) << 2, v);
@@ -116,16 +112,8 @@ __device__ __forceinline__ int shfl_up(int v, int d) {
 __device__ __forceinline__ float readlane(float v, int l) {
     return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), l));
 }
-__device__ __forceinline__ float wave_max(float v) {
-#pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) v = __builtin_fmaxf(v, shfl_xor(v, d));
-    return v;
-}
-__device__ __forceinline__ float wave_sum(float v) {
-#pragma unroll
-    for (int d = 16; d >= 1; d >>= 1) v += shfl_xor(v, d);
-    return v;
-}
+__device__ __forceinline__ float wave_max(float v) { return ::r4d_wave_max(v); }
+__device__ __forceinline__ float wave_sum(float v) { return ::r4d_wave_sum(v); }
 __device__ __forceinline__ float ex2(float x) {
 #if __has_builtin(__builtin_amdgcn_exp2f)
     return __builtin_amdgcn_exp2f(x);   /* v_exp_f32: exp2(-inf) = 0 */
@@ -155,27 +143,6 @@ __device__ __forceinline__ void bf16x4(uint2 w, float (&f)[4]) {
     f[2] = __uint_as_float(w.y << 16);
     f[3] = __uint_as_float(w.y & 0xffff0000u);
 }
-/* OCP E4M3 (e4m3fn, bias 7, 0x7f/0xff NaN, no infinity), the KV cache format at
- * --kv-cache-dtype fp8 (docs/PLUGIN.md §10). Exact; subnormals kept. */
-__device__ __forceinline__ float fp8e4m3(unsigned b) {
-    const unsigned e = (b >> 3) & 15u, m = b & 7u;
-    float v = e ? __uint_as_float(((e + 120u) << 23) | (m << 20)) : (float)m * 0.001953125f;
-    if (e == 15u && m == 7u) v = __uint_as_float(0x7fc00000u);
-    return __uint_as_float(__float_as_uint(v) | ((b & 0x80u) << 24));
-}
-__device__ __forceinline__ void fp8x4(unsigned w, float (&f)[4]) {
-#if defined(__GFX12__)
-    /* v_cvt_pk_f32_fp8: RDNA4 hardware OCP E4M3 conversion, two bytes per instruction. */
-    const auto a = __builtin_amdgcn_cvt_pk_f32_fp8((int)w, false);
-    const auto b = __builtin_amdgcn_cvt_pk_f32_fp8((int)w, true);
-    f[0] = a[0]; f[1] = a[1]; f[2] = b[0]; f[3] = b[1];
-#else
-    f[0] = fp8e4m3(w & 0xffu);
-    f[1] = fp8e4m3((w >> 8) & 0xffu);
-    f[2] = fp8e4m3((w >> 16) & 0xffu);
-    f[3] = fp8e4m3(w >> 24);
-#endif
-}
 /* f32 -> bf16, round to nearest even, NaN kept quiet (rad_plugin.h's rad_f32_to_bf16). */
 __device__ __forceinline__ unsigned bf16_rtne(float f) {
     unsigned u = __float_as_uint(f);
@@ -192,11 +159,11 @@ __device__ __forceinline__ void i8x4(unsigned w, float (&f)[4]) {
     f[2] = (float)(signed char)((w >> 16) & 0xffu);
     f[3] = (float)(signed char)(w >> 24);
 }
-/* Four bytes of an 8-bit cache: E4M3 (KV8 1) or int8 codes (KV8 2). */
+/* Four bytes of an int8 KV cache (KV8 2). */
 template <int KV8>
 __device__ __forceinline__ void kv8x4(unsigned w, float (&f)[4]) {
-    if constexpr (KV8 == 2) i8x4(w, f);
-    else fp8x4(w, f);
+    static_assert(KV8 == 2, "only int8 KV8 == 2 is instantiated");
+    i8x4(w, f);
 }
 /* An f16 at `p` as a float: one of the int8 cache's scales. */
 __device__ __forceinline__ float f16_at(const unsigned char* p) {
@@ -224,7 +191,7 @@ __device__ __forceinline__ void reduce_scatter(float (&v)[N], int lane) {
             const float lo = v[i], hi = v[i + H];
             const float keep = up ? hi : lo;
             const float send = up ? lo : hi;
-            v[i] = keep + shfl_xor(send, H);
+            v[i] = keep + ::r4d_xor_lane<H>(send);
         }
         reduce_scatter<H / 2, N>(v, lane);
     }
@@ -262,7 +229,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
     constexpr int NW = NT / 32;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     if (tid == 0) { s_res[0] = -1; s_res[1] = 0; }
-    __syncthreads();
+    ::lds_barrier();
     int base = 0;
     for (int c0 = 0; c0 < n_seq; c0 += NT) {
         const int s = c0 + tid;
@@ -277,7 +244,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
             if (lane >= d) x += y;
         }
         if (lane == 31) s_scan[wave] = x;
-        __syncthreads();
+        ::lds_barrier();
         int before = 0, total = 0;
         for (int w = 0; w < NW; ++w) {
             const int v = s_scan[w];
@@ -287,7 +254,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
         const int incl = base + before + x;
         if (nt > 0 && tile >= incl - nt && tile < incl) { s_res[0] = s; s_res[1] = tile - (incl - nt); }
         base += total;
-        __syncthreads();
+        ::lds_barrier();
         if (s_res[0] >= 0 || base > tile) break;
     }
     s_out = s_res[0];
@@ -352,7 +319,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         if (A.tpar) {
             const int nst = imin(qlen, 64);
             for (int r = tid; r < nst; r += kThreads) s_tpar[r] = A.tpar[tokb + r];
-            __syncthreads();
+            ::lds_barrier();
         }
     }
 
@@ -464,11 +431,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
     const unsigned char* sb = (const unsigned char*)s_kv;
     if (kt_lo < kt_hi) fetch(kt_lo);
     for (int kt = kt_lo; kt < kt_hi; ++kt) {
-        __syncthreads();                             /* the previous tile is consumed */
+        ::lds_barrier();                             /* the previous tile is consumed */
 #pragma unroll
         for (int i = 0; i < NPT; ++i) s_kv[tid + i * kThreads] = pre[i];
         const bool ok0 = pre_ok[0], ok1 = pre_ok[NB - 1];   /* values: see reduce_scatter */
-        __syncthreads();
+        ::lds_barrier();
         const int k0 = lo_a + kt * BK;
         if (kt + 1 < kt_hi) fetch(kt + 1);
 
@@ -498,7 +465,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 reduce_scatter<16, BK>(sc, lane);
             } else {
 #pragma unroll
-                for (int j = 0; j < BK; ++j) sc[j] += shfl_xor(sc[j], 16);
+                for (int j = 0; j < BK; ++j) sc[j] += ::r4d_xor_lane<16>(sc[j]);
                 reduce_scatter<8, BK>(sc, lane);
             }
             const int pq = pos[i];
@@ -696,7 +663,7 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
 
     __shared__ uint4 s_k[16 * KS / 16];
     __shared__ uint4 s_vt[HD * VS / 16];
-    __shared__ float4 s_x[kWWaves * 32 * 2];
+    __shared__ float4 s_x[NS > 1 ? (kWWaves * 32 * 2) : 1];
     __shared__ unsigned s_sc[KV8 == 2 ? 16 : 1];  /* a key's scales: K's f16 low, V's high */
     __shared__ int s_scan[kWWaves];
     __shared__ int s_res[2];
@@ -811,7 +778,7 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
     for (int kt = 0; kt < nkt; ++kt) {
         const int k0 = lo_a + kt * 16;
         const bool tok = pre_ok;                     /* this tile's block is present */
-        __syncthreads();                             /* the previous tile's LDS is consumed */
+        ::lds_barrier();                             /* the previous tile's LDS is consumed */
 
         /* ---- K: [key][dim] as bf16 */
 #pragma unroll
@@ -879,7 +846,7 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
                 }
             }
         }
-        __syncthreads();
+        ::lds_barrier();
         if (kt + 1 < nkt) fetch(kt + 1);
 
         /* ---- S^T partial over this wave's slice: A = K rows (key n), B = Q^T (row n) */
@@ -896,24 +863,29 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
                 sacc = wmma_bf16(__builtin_bit_cast(win_v8s, *(const uint4*)(ka + kc * 32)), qf[kc], sacc);
         }
         /* ---- the slices' partials meet: every slice sums them in slice order */
-        s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
-        s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
-        __syncthreads();
         float tot[8];
+        if constexpr (NS > 1) {
+            s_x[(wave * 2 + 0) * 32 + lane] = make_float4(sacc[0], sacc[1], sacc[2], sacc[3]);
+            s_x[(wave * 2 + 1) * 32 + lane] = make_float4(sacc[4], sacc[5], sacc[6], sacc[7]);
+            ::lds_barrier();
 #pragma unroll
-        for (int j = 0; j < NS; ++j) {
-            float v[8];
-            if (j == sl) {                           /* uniform: the wave's own, as written */
+            for (int j = 0; j < NS; ++j) {
+                float v[8];
+                if (j == sl) {                           /* uniform: the wave's own, as written */
 #pragma unroll
-                for (int e = 0; e < 8; ++e) v[e] = sacc[e];
-            } else {
-                const float4 a = s_x[((rg * NS + j) * 2 + 0) * 32 + lane];
-                const float4 b = s_x[((rg * NS + j) * 2 + 1) * 32 + lane];
-                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
-                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                    for (int e = 0; e < 8; ++e) v[e] = sacc[e];
+                } else {
+                    const float4 a = s_x[((rg * NS + j) * 2 + 0) * 32 + lane];
+                    const float4 b = s_x[((rg * NS + j) * 2 + 1) * 32 + lane];
+                    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) tot[e] = j == 0 ? v[e] : tot[e] + v[e];
             }
+        } else {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) tot[e] = j == 0 ? v[e] : tot[e] + v[e];
+            for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
         }
 
         /* The int8 cache: a key's dot is over its codes, times its K scale. */
@@ -945,7 +917,7 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
                 mx = __builtin_fmaxf(mx, sv[e]);
             }
         }
-        mx = __builtin_fmaxf(mx, shfl_xor(mx, 16));
+        mx = __builtin_fmaxf(mx, ::r4d_xor_lane<16>(mx));
         const float mn = __builtin_fmaxf(m, mx);
         const float corr = mn == -__builtin_inff() ? 1.0f : ex2(m - mn);
         /* P in f16, and the denominator summed from P as rounded (see the head of this kernel) */
@@ -993,7 +965,7 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
     }
 
     /* ---- out: the row's denominator is its two lanes' partial sums */
-    const float lt2 = l + shfl_xor(l, 16);
+    const float lt2 = l + ::r4d_xor_lane<16>(l);
     if (rval) {
         const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
         uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs +
@@ -1368,7 +1340,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     hipStream_t s = (hipStream_t)stream;
     /* The chained forms where the row resolved with `chain` (launches chain), at decode heights
      * only: the 31B's full layers at a verify. */
-    const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 64;
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 128;
     if (chain)
         R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8, TREE>),
                    dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
