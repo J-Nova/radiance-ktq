@@ -515,7 +515,7 @@ extern "C" int exl3i_a8_wdec8(const Exl3iA8Args* a, void* stream) {
 // while the block's other threads looped through the barriers on the same stale s_v, and the launch hung; uniform
 // branches leave the compiler no thread-0 path to split off.
 template <class R>
-__global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(5, 5)))
+__global__ __launch_bounds__(exl3i_8a8::kPWaves * exl3i_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
   uint32_t bm, bn;
   exl3i_8a8::raster(bm, bn);
@@ -548,7 +548,7 @@ void exl3i_a8_gemmd_kernel(exl3i_8a8::Tile p, Exl3iA8Args a, unsigned* ctl) {
   __threadfence();   // every wave's acquire: the tile's plane as the decoders wrote it
   exl3i_8a8::exl3_8a8_body_at(p, bm, bn);
   __syncthreads();
-  if (tid == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+  if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);

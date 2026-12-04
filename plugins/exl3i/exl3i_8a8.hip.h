@@ -185,6 +185,8 @@ __device__ __forceinline__ void raster(uint32_t& bm, uint32_t& bn) {
         bm = first + r % gm;
         bn = r / gm;
     }
+    bm = __builtin_amdgcn_readfirstlane(bm);
+    bn = __builtin_amdgcn_readfirstlane(bn);
 }
 
 // The tile: gemm_8a8_prefill_body<I8 = true, RB = 32> with the weight scale 1 and EXL3's store (above), at the block
@@ -287,7 +289,10 @@ __device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uin
     // ---- EXL3's store. Slot t of tile i of this wave is weight row n = n0 + 32 ww + 16 i + 8 h + t (h = lane >> 4)
     // of activation row m = m0 + arow + 16 j + (lane & 15): the bias out, then the natural-order Hadamard over the 7
     // bits of n - n0 (stage on bit s: low + high, low - high), the 4 weight waves' bits through LDS.
-    const float sgn_h = (lane & 16u) ? -1.0f : 1.0f;
+    // Anchor epilogue lane derivations below the K loop so they do not compete with the K loop's 240-VGPR budget.
+    uint32_t e_lane = lane;
+    asm("" : "+v"(e_lane));
+    const float sgn_h = (e_lane & 16u) ? -1.0f : 1.0f;
     float* const xs = (float*)&s_a[0][0];   // [kPWA][kPWW][kPTW][32 lanes][8]
     lds_barrier();                          // every wave is past its last staged-tile read
 #pragma unroll
@@ -317,12 +322,12 @@ __device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uin
         }
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i) {
-            float* const d = xs + (((wa * kPWW + ww) * kPTW + i) * kWave + lane) * 8u;
+            float* const d = xs + (((wa * kPWW + ww) * kPTW + i) * kWave + e_lane) * 8u;
             *(f4v*)d = (f4v){ out[i][j][0], out[i][j][1], out[i][j][2], out[i][j][3] };
             *(f4v*)(d + 4) = (f4v){ out[i][j][4], out[i][j][5], out[i][j][6], out[i][j][7] };
         }
         lds_barrier();
-        const uint32_t m = m0 + arow + j * 16u + frag_c(lane);
+        const uint32_t m = m0 + arow + j * 16u + frag_c(e_lane);
 #pragma unroll
         for (uint32_t i = 0; i < kPTW; ++i) {
             float r[8];
@@ -331,7 +336,7 @@ __device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uin
 #pragma unroll
             for (uint32_t w2 = 0; w2 < kPWW; ++w2) {   // bits 5-6: the four weight waves, summed in wave order
                 const float sg = (__builtin_popcount(ww & w2) & 1) ? -1.0f : 1.0f;
-                const float* const s = xs + (((wa * kPWW + w2) * kPTW + i) * kWave + lane) * 8u;
+                const float* const s = xs + (((wa * kPWW + w2) * kPTW + i) * kWave + e_lane) * 8u;
                 const f4v a = *(const f4v*)s, b = *(const f4v*)(s + 4);
 #pragma unroll
                 for (uint32_t t = 0; t < 4; ++t) {
@@ -339,7 +344,7 @@ __device__ __forceinline__ void exl3_8a8_body_at(const Tile& p, uint32_t bm, uin
                     r[4 + t] = __builtin_fmaf(sg, b[t], r[4 + t]);
                 }
             }
-            if (m < M) exl3_store(p, m, nabs + (ww * kPTW + i) * 16u + acc_row(lane, 0), r);
+            if (m < M) exl3_store(p, m, nabs + (ww * kPTW + i) * 16u + acc_row(e_lane, 0), r);
         }
         lds_barrier();   // the exchange is rewritten for the next j
     }
