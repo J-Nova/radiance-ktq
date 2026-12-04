@@ -149,7 +149,17 @@ missing rows. Patches and data: [rad-exl3-mix](https://github.com/TheHeroBrine42
 Pass 2 (R9700): the slab form at 65..128 rows as one workgroup row of 8 tiles (same bits; x0.90-0.95 at 72-80 rows but
 x1.09-1.18 slower at 128: twice the LDS fragment loads a WMMA); the fused A8 GEMM's decode hook fetching code words a
 supertile ahead, as IQR-V4's does (x1.00); 8-tile units for the MoE int8 forms (spills, slower); (5,5) waves per EU for the
-fused A8 GEMM (0 spills but 1-3 % slower prefill e2e, 5-6 % in the bench).
+fused A8 GEMM (below).
+
+The fused A8 GEMM (`ktqi_a8_gemmd_kernel`) at `amdgpu_waves_per_eu(6, 6)` without spills against (5,5), R9700 at the 210 W
+cap, same bits (every `bench_twopass` digest equal):
+
+| | (5,5) | (6,6) |
+|---|---|---|
+| compiler resource usage, 11 instances (`-Rpass-analysis=kernel-resource-usage`) | 247 VGPRs, 0 spills, occupancy 5 | 238 VGPRs, 0 VGPR / SGPR spills, 0 B scratch, occupancy 6 |
+| `bench_twopass --modes a8 --cold`, layer mean, (6,6) / (5,5) at 129 / 256 / 512 / 1024 / 2048 / 4096 rows | | K2 x0.940 / 0.941 / 0.933 / 0.926 / 0.939 / 0.953, K4 x0.976 / 0.976 / 0.936 / 0.930 / 0.940 / 0.948, K6 x0.950 / 0.955 / 0.948 / 0.936 / 0.941 / 0.952 |
+| e2e prefill tok/s at 2k / 8k / 32k, TP1, DFlash2 off, two interleaved passes, 2.00 | 2467 / 2386 / 2112 | 2536 / 2446 / 2144 (+2.8 / +2.5 / +1.5 %) |
+| same, 6.00 | 2415 / 2343 / 2082 | 2455 / 2374 / 2102 (+1.7 / +1.3 / +1.0 %) |
 
 ## Open
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
