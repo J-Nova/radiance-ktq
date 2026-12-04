@@ -1779,6 +1779,49 @@ void test_m1_quant_and_src_hardening() {
     }
 }
 
+void test_m7_ple_token_embd() {
+    std::string dir_ple = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 1 } }",
+        "[{\"stamp\": \"p\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_ple = proj_i("model.language_model.embed_tokens_per_layer", 256, 128, 64, 7001);
+    write_st_file(dir_ple);
+    DIRNH_BAD.push_back(dir_ple);
+
+    Opts op = base(dir_ple);
+    op.s("codebook", "mad");
+    RadEncoding e{};
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+    check(enc_i("ple_token_embd.weight", 128, 256, op, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          m == 64 && cb == EXL3I_CB_MAD && !stk && r == 128 && c == 256,
+          "exl3i m7: ple_token_embd.weight resolves model.language_model.embed_tokens_per_layer");
+
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "ple_token_embd.weight", 128, 256, op, &pl) == RAD_OK,
+          "exl3i m7: ple_token_embd.weight quantizes");
+
+    std::vector<const void*> cp;
+    for (auto& p : pl) cp.push_back(p.data());
+    RadQuantWeight qw = weight("ple_token_embd.weight", 128, 256);
+    std::vector<float> out((size_t)128 * 256, 0.0f);
+    check(QI->decode(&e, &qw, cp.data(), 0, 128, out.data()) == RAD_OK,
+          "exl3i m7: ple_token_embd.weight decodes");
+
+    Exl3iView v{};
+    v.rows = 128; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+    v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+    std::vector<float> got_what((size_t)128 * 256);
+    check(exl3i_decode_what_rows(&v, 0, 128, got_what.data()) == 0 &&
+          got_what == what_from_source(tr_ple, 256, 128, 64, EXL3I_CB_MAD),
+          "exl3i m7: ple_token_embd.weight W_hat matches source tiles");
+
+    Opts missing = base(DIRI);
+    missing.s("codebook", "mad");
+    check(enc_i("ple_token_embd.weight", 128, 256, missing, &e) == RAD_E_NOTFOUND,
+          "exl3i m7: missing ple_token_embd.weight returns RAD_E_NOTFOUND");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1808,6 +1851,7 @@ int main(int argc, char** argv) {
     test_exl3i_nemotronh();
     test_exl3i_ricursive();
     test_m1_quant_and_src_hardening();
+    test_m7_ple_token_embd();
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,

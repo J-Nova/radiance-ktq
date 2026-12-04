@@ -209,6 +209,11 @@ bool parse_name(const char* s, Name* out) {
         out->alt[3] = "model.embed_tokens";
         return true;
     }
+    if (std::strcmp(s, "ple_token_embd.weight") == 0) {
+        out->kind = Name::kEmbed;
+        out->part[0] = "model.language_model.embed_tokens_per_layer";
+        return true;
+    }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert,
                     &at) == 2 &&
         at > 0 && s[at] == 0) {
