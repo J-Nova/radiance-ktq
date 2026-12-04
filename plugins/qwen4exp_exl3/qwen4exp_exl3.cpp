@@ -716,8 +716,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_hout   = decl_b(b, nm.f("hout"),      g.act_dtype, {g.max_logit_rows, g.n_embd});
     const int64_t lcols = (m.wt_lm_head.is_exl3 && m.wt_lm_head.replicated)
                               ? g.n_vocab_all : g.n_vocab;
-    m.b_logits = decl_b(b, nm.f("logits"),    m.wt_lm_head.is_exl3 ? g.act_dtype : RAD_F32,
-                        {g.max_logit_rows, lcols});
+    m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, lcols});
     if (!m.b_h || !m.b_x || !m.b_inj || !m.b_hout || !m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 

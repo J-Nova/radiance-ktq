@@ -839,6 +839,14 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
         CHECK_EQ(std::string(m.g.rope_sections), std::string("11 11 10"));
         CHECK(m.media);
         CHECK(m.have_mtp);
+        /* Sampler requires FP32 logits even when lm_head is EXL3-V3. */
+        {
+            const RecBuf* lb = nullptr;
+            for (const auto& br : fb.bufs)
+                if (br.name == "logits") { lb = &br; break; }
+            REQUIRE(lb != nullptr);
+            CHECK_EQ(lb->d.dtype, (uint32_t)RAD_F32);
+        }
         CHECK_EQ(m.ples.size(), (size_t)1);
         CHECK_EQ(m.ples[0].layer, 1LL);
         CHECK_EQ(m.ples[0].ple.c.rows, 160003584LL);  /* 128 x 1,250,028 exact */
