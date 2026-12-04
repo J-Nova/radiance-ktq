@@ -86,25 +86,35 @@ extern "C" int r4d_rad_dflash_conv_t4(const RadArgs* a, RadStream s) {
     const long long T = x->shape[0];
     const long long H = x->shape[1];
     if (o->shape[0] != T || o->shape[1] != H) return R4D_NO(RAD_E_SHAPE);
-    if (T < 0 || H <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (T < 0 || T > 65535 || H <= 0 || H > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    if (d->shape[0] < T) return R4D_NO(RAD_E_SHAPE);
 
     const long long dpitch = r4d_row_pitch(d);
     if (dpitch < 0) return R4D_NO(RAD_E_STRIDE);
 
-    const int taps  = (int)r4d_geti_or(a, "taps", 4);
-    const int group = (int)r4d_geti_or(a, "group_size", 16);
-    const int NG    = (int)r4d_geti_or(a, "NG", 0);
-    const int bsz   = (int)r4d_geti_or(a, "block_size", 0);
-    if (taps != 4 || group != 16 || NG <= 0 || bsz <= 0) return R4D_NO(RAD_E_INVAL);
-    if (bsz & (bsz - 1)) return R4D_NO(RAD_E_INVAL);
+    const long long taps_ll  = r4d_geti_or(a, "taps", 4);
+    const long long group_ll = r4d_geti_or(a, "group_size", 16);
+    const long long ng_ll    = r4d_geti_or(a, "NG", 0);
+    const long long bsz_ll   = r4d_geti_or(a, "block_size", 0);
+    if (taps_ll != 4 || group_ll != 16 || ng_ll <= 0 || ng_ll > 0x7fffffffLL ||
+        bsz_ll <= 0 || bsz_ll > 0x7fffffffLL)
+        return R4D_NO(RAD_E_INVAL);
+    if (bsz_ll & (bsz_ll - 1)) return R4D_NO(RAD_E_INVAL);
+    const int taps  = (int)taps_ll;
+    const int group = (int)group_ll;
+    const int NG    = (int)ng_ll;
+    const int bsz   = (int)bsz_ll;
     if (H % (group * DFC_VEC) != 0 || NG != H / group) return R4D_NO(RAD_E_SHAPE);
+    long long dwidth = 1;
+    for (uint32_t i = 1; i < d->rank; ++i) dwidth *= d->shape[i];
+    if (dwidth < (long long)taps * NG) return R4D_NO(RAD_E_SHAPE);
     if (dpitch != 2LL * taps * NG) return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(bs) < (long long)taps * H) return R4D_NO(RAD_E_SHAPE);
 
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(bs->data, 16) || !r4d_aligned(o->data, 16))
         return R4D_NO(RAD_E_ALIGN);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 128;
     return R4D_RAW(dflash_conv_t4_launch(x->data, d->data, bs->data, o->data, (int)T,
                                          (int)H, (int)dpitch, NG, taps, group, bsz, s, chain));
 }
