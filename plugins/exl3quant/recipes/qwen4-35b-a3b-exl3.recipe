@@ -54,10 +54,10 @@ blk.*.qsa_q_norm.weight          cast   dtype=f32
 blk.*.qsa_k_norm.weight          cast   dtype=f32
 
 # -- PLE (Per-Layer Embedding on 0-indexed layer 1, 1-indexed ple_layer_ids=[2]).
-#    ple_ngram.weight is 40.96 GB in BF16 (mmap host RAM via Tier::Mapped). To halve host
-#    footprint to 20.48 GB once table absmax is verified, replace with:
-#    blk.*.ple_ngram.weight  rtn codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=<val>
-blk.*.ple_ngram.weight           cast   dtype=bf16
+#    FP8 E4M3 with Alibaba's fixed global scale 0x3ba8 (0.005126953125) halves ple_ngram
+#    from 38.15 GiB (BF16) to 19.07 GiB so `ngram-placement: ram` stays resident in pinned
+#    host RAM with zero KL degradation. Switch back to `cast dtype=bf16` for BF16 PLE.
+blk.*.ple_ngram.weight           rtn    codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
 blk.*.ple_key.weight             cast   dtype=bf16
 blk.*.ple_value.weight           cast   dtype=bf16
 blk.*.ple_norm_key.weight        cast   dtype=f32
