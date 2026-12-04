@@ -899,15 +899,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
     /* ---- KV cache groups. */
+    bool rotated_kv = false;
     if (n_full > 0) {
         RadKVGroupDecl fd{};
         fd.kind      = RAD_KV_FULL;
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
-        if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) && g.head_dim != 256) {
-            std::fprintf(stderr,
-                         "radiance: %s: rotated KV cache requires head_dim=256 (got %lld)\n",
-                         QWEN4_EXL3_ARCH_ID, (long long)g.head_dim);
-            return RAD_E_UNSUPPORTED;
+        rotated_kv   = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
+        if (rotated_kv) {
+            const int64_t gqa = g.gqa();
+            const bool gqa_ok = (gqa == 4 || gqa == 6 || gqa == 8 || gqa == 12);
+            if (g.head_dim != 256 || !gqa_ok) {
+                std::fprintf(stderr,
+                             "radiance: %s: --kv-cache-dtype %s requires head_dim=256 and "
+                             "gqa in {4, 6, 8, 12} (got head_dim=%lld, gqa=%lld)\n",
+                             QWEN4_EXL3_ARCH_ID, rad_dtype_name(fd.dtype),
+                             (long long)g.head_dim, (long long)gqa);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (m.has_qsa && m.qsacfg.ratio != 4) {
+                std::fprintf(stderr,
+                             "radiance: %s: --kv-cache-dtype %s requires block_size=4 "
+                             "(got indexer_compress_ratio=%lld)\n",
+                             QWEN4_EXL3_ARCH_ID, rad_dtype_name(fd.dtype),
+                             (long long)m.qsacfg.ratio);
+                return RAD_E_UNSUPPORTED;
+            }
         }
         fd.n_head_kv = g.n_head_kv;
         fd.head_dim  = g.head_dim;
@@ -1260,7 +1276,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight", pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
 
-            lay.attn.kv_block = m.has_qsa ? m.qsacfg.ratio : RAD_KV_BLOCK;
+            lay.attn.kv_block = m.has_qsa ? m.qsacfg.ratio : (rotated_kv ? 4 : RAD_KV_BLOCK);
             lay.attn.kv_first_rows = kPrefetchRows;
             if (m.has_qsa) {
                 lay.attn.qsa_sel        = m.qsaw.sel;
@@ -1512,7 +1528,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 #endif
 
-        m.mtp.attn.kv_block      = m.has_qsa ? m.qsacfg.ratio : RAD_KV_BLOCK;
+        m.mtp.attn.kv_block      = m.has_qsa ? m.qsacfg.ratio : (rotated_kv ? 4 : RAD_KV_BLOCK);
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         if (m.has_qsa) {
             m.mtp.attn.qsa_sel        = m.qsaw.sel;
