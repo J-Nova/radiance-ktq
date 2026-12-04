@@ -3855,8 +3855,17 @@ void test_m6_hardening_and_perf() {
         assert(rc == RAD_E_UNSUPPORTED);
     }
 
-    /* 2. max_out_rows > max_tok and kv_cache_dtype i8 acceptance / i4r refusal propagation. */
+    /* 2. max_out_rows > max_tok and kv_cache_dtype i8 / i4r / i6r acceptance and geometry guard. */
     {
+        auto op_int_param = [](const RecOp& op, const char* k, int64_t* out) {
+            for (const auto& rp : op.p) if (rp.key == k && rp.kind == RAD_P_INT) { *out = rp.ival; return true; }
+            return false;
+        };
+        auto op_str_param = [](const RecOp& op, const char* k) -> const char* {
+            for (const auto& rp : op.p) if (rp.key == k && rp.kind == RAD_P_STR) return rp.sval.c_str();
+            return nullptr;
+        };
+
         MetaKV mk(make_qwen35moe_meta());
         mk.set("qwen35.nextn_predict_layers", "1");
         reg_all_exl3i(*mk.meta(), true, true);
@@ -3877,12 +3886,93 @@ void test_m6_hardening_and_perf() {
         const RecBuf* mtp_h = find_buf(b, "mtp_h");
         assert(mtp_h && mtp_h->d.kind == RAD_BUF_PERSIST);
 
-        reg_all_exl3i(*mk.meta(), true, true);
-        RadBuilder br{};
-        ctx.kv_dtype = RAD_I4R;
-        const int rci4 = stderr_of_rc([&]() { return qwen35moe_exl3::declare(&br, mk.meta(), &ctx); });
-        V3_WEIGHTS = nullptr; N_V3 = 0;
-        assert(rci4 == RAD_E_UNSUPPORTED);
+        /* Rotated i4r and i6r accepted on MoE (hd=256, gqa=6) with MTP head at block_size=4. */
+        for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+            const char* want_name = (kdt == RAD_I6R) ? "i6r" : "i4r";
+            reg_all_exl3i(*mk.meta(), true, true);
+            RadBuilder br{};
+            br.kv_block = 4;
+            ctx.kv_dtype = kdt;
+            assert(qwen35moe_exl3::declare(&br, mk.meta(), &ctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            bool saw_rot_kv = false;
+            for (const auto& kg : br.kv_groups)
+                if (kg.d.kind == RAD_KV_FULL) { saw_rot_kv = true; assert(kg.d.dtype == kdt); }
+            assert(saw_rot_kv);
+            int n_attn = 0;
+            for (const auto& op : br.ops) {
+                if (op.op != "attn_paged") continue;
+                int64_t bs = 0;
+                const char* dt = op_str_param(op, "kv_dtype");
+                assert(op_int_param(op, "block_size", &bs) && bs == 4);
+                assert(dt && std::strcmp(dt, want_name) == 0);
+                ++n_attn;
+            }
+            assert(n_attn == 17);   /* 16 trunk full-attention layers + 1 MTP head */
+        }
+
+        /* Dense Qwen3.5 + DFlash2 with i6r/i4r: trunk kv_attn gets i6r/i4r (bs=4), kv_draft falls back to i8. */
+        for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+            const char* want_name = (kdt == RAD_I6R) ? "i6r" : "i4r";
+            MetaKV dmk(make_qwen35_meta(4));
+            add_df2(dmk);
+            reg_all_exl3i(*dmk.meta(), true);
+            RadBuilder bd{};
+            bd.kv_block = 4;
+            bd.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx dctx = make_ctx(0, 1, 128, 262144);
+            dctx.max_seqs = 2; dctx.max_spec = 7; dctx.kv_dtype = kdt;
+            assert(qwen35_exl3::declare(&bd, dmk.meta(), &dctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            bool saw_trunk = false, saw_draft = false;
+            for (const auto& kg : bd.kv_groups) {
+                if (kg.name == "kv_attn")  { saw_trunk = true; assert(kg.d.dtype == kdt); }
+                if (kg.name == "kv_draft") { saw_draft = true; assert(kg.d.dtype == RAD_I8); }
+            }
+            assert(saw_trunk && saw_draft);
+            bool saw_trunk_attn = false;
+            for (const auto& op : bd.ops) {
+                if (op.op != "attn_paged") continue;
+                const char* dt = op_str_param(op, "kv_dtype");
+                int64_t bs = 0;
+                if (dt && std::strcmp(dt, want_name) == 0) {
+                    assert(op_int_param(op, "block_size", &bs) && bs == 4);
+                    saw_trunk_attn = true;
+                }
+            }
+            assert(saw_trunk_attn);
+        }
+
+        /* Rotated i6r accepted on MoE gqa=8 (16Q/2KV) and gqa=4 (16Q/4KV) at hd=256. */
+        for (int64_t nkv : { (int64_t)2, (int64_t)4 }) {
+            RadModelMeta gm = make_qwen35moe_meta();
+            gm.n_layers = 4; gm.n_head = 16; gm.n_head_kv = nkv; gm.head_dim = 256;
+            MetaKV gmk(gm);
+            reg_all_exl3i(*gmk.meta(), true);
+            RadBuilder bg{};
+            bg.kv_block = 4;
+            RadBuildCtx gctx = make_ctx(0, 1, 64, 262144);
+            gctx.kv_dtype = RAD_I6R;
+            assert(qwen35moe_exl3::declare(&bg, gmk.meta(), &gctx) == RAD_OK);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+        }
+
+        /* Refusal on unsupported rotated KV geometries: head_dim != 256 or unsupported gqa (e.g. gqa=2). */
+        for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+            RadModelMeta bad_hd = make_qwen35_meta(4);
+            bad_hd.head_dim = 128;
+            RadBuilder b1{};
+            RadBuildCtx c1 = make_ctx(0, 1, 64, 262144);
+            c1.kv_dtype = kdt;
+            const int rc1 = stderr_of_rc([&]() { return qwen35_exl3::declare(&b1, &bad_hd, &c1); });
+            assert(rc1 == RAD_E_UNSUPPORTED);
+
+            RadModelMeta bad_gqa = make_qwen35_meta(4);
+            bad_gqa.n_head = 8; bad_gqa.n_head_kv = 4; bad_gqa.head_dim = 256;   /* gqa = 2 */
+            RadBuilder b2{};
+            const int rc2 = stderr_of_rc([&]() { return qwen35_exl3::declare(&b2, &bad_gqa, &c1); });
+            assert(rc2 == RAD_E_UNSUPPORTED);
+        }
     }
 
     /* 3. TP2/TP4 multimodal + quantized token_embd (tok_m > 0 and tok_bits > 0): text-only skips

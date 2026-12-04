@@ -369,7 +369,10 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
     dc.kv_rep = kv_rep_for(dg);
     if (dc.kv_rep > 1 && rad_op_declared(b, "attn_paged_qrow")) {
         Geom pg = dg;
-        pg.kv_dtype = rad_dtype_name(rad_kv_cache_dtype(ctx, RAD_BF16));
+        const uint32_t d_kv = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
+                                  ? (uint32_t)RAD_I8
+                                  : rad_kv_cache_dtype(ctx, RAD_BF16);
+        pg.kv_dtype = rad_dtype_name(d_kv);
         if (qrow_serves(b, pg, dc)) {
             dc.kv_rep = 1;
             dc.qrow = true;

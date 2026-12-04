@@ -16,7 +16,7 @@ Legend:
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
 | ABI 47 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
-| KV Cache Quantization (`i8` / `i4r`) | `--kv-cache-dtype` | YES | YES | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
+| KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES (QSA) | N/A | N/A | N/A | YES | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
