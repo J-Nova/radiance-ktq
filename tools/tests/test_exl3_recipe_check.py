@@ -137,6 +137,12 @@ def _nemotronh_level(prefix="language_model.backbone.layers", head="language_mod
 def _nemotronh_recipe_draft_ckpt():
     return [
         "draft.fc.weight",
+        "draft.hidden_norm.weight",
+        "draft.norm.weight",
+        "draft.layers.0.input_layernorm.weight",
+        "draft.layers.0.post_attention_layernorm.weight",
+        "draft.layers.0.self_attn.q_norm.weight",
+        "draft.layers.0.self_attn.k_norm.weight",
         "draft.layers.0.self_attn.q_proj.weight",
         "draft.layers.0.self_attn.k_proj.weight",
         "draft.layers.0.self_attn.v_proj.weight",
@@ -144,12 +150,47 @@ def _nemotronh_recipe_draft_ckpt():
         "draft.layers.0.mlp.gate_proj.weight",
         "draft.layers.0.mlp.up_proj.weight",
         "draft.layers.0.mlp.down_proj.weight",
+        "draft.layers.0.attention_conv.kernel_projection.weight",
+        "draft.layers.0.attention_conv.base_kernel",
+        "draft.layers.0.mlp_conv.kernel_projection.weight",
+        "draft.layers.0.mlp_conv.base_kernel",
+        "draft.layers.0.self_attn.attention_sink_bias",
         "draft.lilicorr.token_proj.weight",
+        "draft.lilicorr.token_proj.bias",
         "draft.lilicorr.pass_hidden_proj.weight",
+        "draft.lilicorr.pass_hidden_proj.bias",
         "draft.lilicorr.context_proj.weight",
+        "draft.lilicorr.context_proj.bias",
+        "draft.lilicorr.feature_norm.weight",
+        "draft.lilicorr.feature_norm.bias",
+        "draft.lilicorr.feature_mlp.up_proj.weight",
+        "draft.lilicorr.feature_mlp.up_proj.bias",
+        "draft.lilicorr.feature_mlp.down_proj.weight",
+        "draft.lilicorr.feature_mlp.down_proj.bias",
+        "draft.lilicorr.slot_embedding",
+        "draft.lilicorr.rank_embedding",
+        "draft.lilicorr.relative_slot_bias",
+        "draft.lilicorr.same_slot_bias",
+        "draft.lilicorr.layers.0.attn_norm.weight",
+        "draft.lilicorr.layers.0.attn.in_proj_weight",
+        "draft.lilicorr.layers.0.attn.in_proj_bias",
         "draft.lilicorr.layers.0.attn.out_proj.weight",
+        "draft.lilicorr.layers.0.attn.out_proj.bias",
+        "draft.lilicorr.layers.0.mlp_norm.weight",
         "draft.lilicorr.layers.0.mlp.up_proj.weight",
+        "draft.lilicorr.layers.0.mlp.up_proj.bias",
         "draft.lilicorr.layers.0.mlp.down_proj.weight",
+        "draft.lilicorr.layers.0.mlp.down_proj.bias",
+        "draft.lilicorr.output_norm.weight",
+        "draft.lilicorr.anchor_norm.weight",
+        "draft.lilicorr.factor_input_proj.weight",
+        "draft.lilicorr.factor_input_proj.bias",
+        "draft.lilicorr.out_head.weight",
+        "draft.lilicorr.in_head.weight",
+        "draft.lilicorr.out_head.bias",
+        "draft.lilicorr.in_head.bias",
+        "draft.lilicorr.anchor_out_head.weight",
+        "draft.lilicorr.anchor_out_head.bias",
     ]
 
 
@@ -830,6 +871,20 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res_l.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
 
+
+    def test_nemotronh_complete_lilicorr_recipe(self):
+        recipe = RECIPES_DIR / "nemotron-3.5-bolt-74b-a9b-exl3.recipe"
+        ckpt_tensors = _nemotronh_trunk_ckpt(head=None) + _nemotronh_recipe_draft_ckpt()
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, _nemotronh_level(), ckpt_tensors)
+            res = _run_cli("--recipe", str(recipe), lvl, ckpt)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("layout:     nemotronh\n", res.stdout)
+        self.assertIn("dflash.hidden_norm.weight         cast   ->   1 tensor(s) from the checkpoint", res.stdout)
+        self.assertIn("dflash.blk.*.attn_sinks           cast   ->   1 tensor(s) from the checkpoint", res.stdout)
+        self.assertIn("dflash.lili.edge.weight           cast   ->   2 tensor(s) from the checkpoint", res.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
     def test_single_shard_safetensors_and_exl3i_option_checks(self):
         def write_single_shard(path, tensor_names):

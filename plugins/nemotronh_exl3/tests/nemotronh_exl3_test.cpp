@@ -28,17 +28,22 @@ static int FORCE_SSM_DT_EXL3I = 0;
 static int FORCE_TOK_EXL3I = 0;
 
 static int parse_blk_layer(const char* source) {
-    if (!source || std::strncmp(source, "blk.", 4) != 0) return -1;
+    if (!source) return -1;
+    const char* p = std::strncmp(source, "blk.", 4) == 0 ? source : std::strstr(source, ".blk.");
+    if (!p) return -1;
+    if (*p == '.') ++p;
     char* end = nullptr;
-    const long l = std::strtol(source + 4, &end, 10);
-    if (end == source + 4 || *end != '.') return -1;
+    const long l = std::strtol(p + 4, &end, 10);
+    if (end == p + 4 || *end != '.') return -1;
     return (int)l;
 }
 
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                                 int64_t* shape, uint32_t* rank) {
     if (source) {
+        const char* base = std::strncmp(source, "s1.", 3) == 0 ? source + 3 : source;
         auto it = V3_MAP.find(source);
+        if (it == V3_MAP.end() && base != source) it = V3_MAP.find(base);
         if (it != V3_MAP.end()) {
             const V3Weight& w = it->second;
             if (shape) {
@@ -56,7 +61,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
             if (rank) *rank = 2;
             return RAD_OK;
         }
-        if (FORCE_TOK_EXL3I && !std::strcmp(source, "token_embd.weight")) {
+        if (FORCE_TOK_EXL3I && !std::strcmp(base, "token_embd.weight")) {
             exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 131072, 2688, out);
             if (shape) { shape[0] = 131072; shape[1] = 2688; }
             if (rank) *rank = 2;
@@ -90,7 +95,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
             if (rank) *rank = 2;
             return RAD_OK;
         }
-        if (std::strstr(source, ".ssm_dt.weight") || !std::strcmp(source, "token_embd.weight")) {
+        if (std::strstr(source, ".ssm_dt.weight") || !std::strcmp(base, "token_embd.weight")) {
             *out = rad_enc_plain(RAD_BF16);
             return RAD_OK;
         }
@@ -347,7 +352,7 @@ void test_probe_and_puzzle_88_tp() {
             }
 
             int moe_up_cnt = 0, moe_dn_cnt = 0;
-            int aq_mamba = 0, aq_attn = 0, aq_moe2 = 0, aq_res1 = 0;
+            int aq_mamba = 0, aq_attn = 0, aq_res1 = 0;
             for (const auto& op : b.ops) {
                 if (op.op == EXL3I_OP_MOE_GU) assert(false);
                 if (op.op == EXL3I_OP_MOE_UP) {
@@ -381,7 +386,6 @@ void test_probe_and_puzzle_88_tp() {
                     }
                 }
             }
-            (void)aq_moe2;
             assert(moe_up_cnt == 40 && moe_dn_cnt == 40);
             assert(aq_attn == 8);
             assert(aq_mamba == 80);
@@ -841,9 +845,11 @@ void test_multi_instance_and_shape_probe() {
 
 void test_control_vector() {
     std::printf("[TEST] Control vector (probe.control_vector_ok + HcProject declare/step)...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_exl3i(mb_seed, kHeadBf16, kSharedBf16);
     MetaBuild mb;
     RadModelMeta* m = mb.finish(false, false, true);
-    reg_bolt_exl3i(mb, kHeadBf16, kSharedBf16);
 
     RadArchProbe pr{};
     assert(nemotronh_exl3::probe(m, &pr) == RAD_OK);
@@ -1279,6 +1285,451 @@ void test_classes_key_no_collision() {
     }
 }
 
+void test_kv_dtype_and_max_out_rows() {
+    std::printf("[TEST] --kv-cache-dtype i8 / i4r refusal and max_out_rows > max_tok...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(true, false, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(true, false, true);
+
+    /* --kv-cache-dtype i8 propagates to both kv_attn and kv_draft and passes lint_step. */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 7, 0);
+        ctx.kv_dtype = RAD_I8;
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        bool saw_kv_attn_i8 = false, saw_kv_draft_i8 = false;
+        for (const auto& kv : b.kv_groups) {
+            if (kv.name == "kv_attn" && kv.d.dtype == RAD_I8) saw_kv_attn_i8 = true;
+            if (kv.name == "kv_draft" && kv.d.dtype == RAD_I8) saw_kv_draft_i8 = true;
+        }
+        assert(saw_kv_attn_i8 && saw_kv_draft_i8);
+        for (const auto& op : b.ops) {
+            if (op.op == "kv_store" || op.op == "attn_paged" || op.op == "attn_paged_sink") {
+                assert(rad_fake::pstr(&op, "kv_dtype") == "i8");
+            }
+        }
+        auto tr = rad_fake::kit(b, { 8 }, {});
+        auto cp = rad_fake::context_pass(b, *tr);
+        auto qp = rad_fake::query_pass(b, 1, 8, 7);
+        std::vector<int32_t> arows(1, 0);
+        qp->b.anchor_rows = arows.data();
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step,
+                                      { tr.get(), cp.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+    }
+
+    /* --kv-cache-dtype i4r is refused cleanly. */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+        ctx.kv_dtype = RAD_I4R;
+        int rc = 0;
+        const std::string err = stderr_of([&] {
+            rc = nemotronh_exl3::declare(&b, m, &ctx);
+        });
+        assert(rc == RAD_E_UNSUPPORTED);
+        assert(has(err, "i4r"));
+    }
+
+    /* max_out_rows > max_tok sizes logit_input and logits for KL mode. */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 64, 0, 0);
+        ctx.max_out_rows = 80;
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        const RecBuf* hout = rad_fake::find_b(b, "logit_input");
+        const RecBuf* lgt = rad_fake::find_b(b, "logits");
+        assert(hout && hout->d.shape[0] == 80);
+        assert(lgt && lgt->d.shape[0] == 80);
+
+        auto pf = rad_fake::kit(b, {}, { 64 }, 0);
+        std::vector<int32_t> out_ids(70, 0);
+        for (int i = 0; i < 70; ++i) out_ids[(size_t)i] = i % 64;
+        pf->b.n_out = 70;
+        pf->b.out_ids = out_ids.data();
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { pf.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+    }
+}
+
+void test_tp_multimodal_and_simultaneous_radio_lili() {
+    std::printf("[TEST] Simultaneous C-RADIO + LiLiCorr (disjoint grp_layer) + TP2/TP4 MM order...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(true, true, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(true, true, true);
+
+    HAS_RADIO_WEIGHTS = 1;
+    for (int world : { 1, 2, 4 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 256, 7, 256);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        assert(b.encoder_name == "vision");
+        assert(b.drafter_name == "lilicorr");
+
+        /* C-RADIO blocks live in grp_layer(88 + 64 + i), disjoint from LiLiCorr 88..91. */
+        std::set<int> radio_layers, draft_layers;
+        for (const auto& w : b.weights) {
+            if (w.name.rfind("v.blk.", 0) == 0) radio_layers.insert(w.d.group.layer);
+        }
+        rad_kvgroup kv_drf = 0;
+        for (const auto& kv : b.kv_groups) {
+            if (kv.name == "kv_draft") kv_drf = (rad_kvgroup)(&kv - b.kv_groups.data() + 1);
+        }
+        assert(kv_drf != 0);
+        for (const auto& bd : b.binds) {
+            if (bd.second == kv_drf) draft_layers.insert(bd.first);
+        }
+        assert(radio_layers.size() == 4 && draft_layers.size() == 4);
+        assert(*radio_layers.begin() == 88 + 64);
+        assert(*draft_layers.begin() == 88 && *draft_layers.rbegin() == 91);
+        for (int rl : radio_layers) assert(draft_layers.count(rl) == 0);
+
+        /* Multimodal trunk step: scatter_rows must run BEFORE op_embed_ar on TP2/TP4. */
+        auto mm_tr = rad_fake::kit(b, { 8 }, {});
+        std::vector<uint16_t> mm_emb(4 * 2688, 0);
+        int32_t mm_rows[4] = { 1, 2, 3, 4 };
+        mm_tr->b.n_mm_rows = 4;
+        mm_tr->b.mm_embd = mm_emb.data();
+        mm_tr->b.mm_rows = mm_rows;
+
+        auto cp = rad_fake::context_pass(b, *mm_tr);
+        auto qp = rad_fake::query_pass(b, 1, 8, 7);
+        std::vector<int32_t> arows(1, 0);
+        qp->b.anchor_rows = arows.data();
+
+        auto v = rad_fake::run_passes(b, nemotronh_exl3::step,
+                                      { mm_tr.get(), cp.get(), qp.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        if (world > 1) {
+            int idx_scatter = -1, idx_ar = -1;
+            for (size_t ii = 0; ii < v[0]->issues.size(); ++ii) {
+                const RecOp* o = b.op_of(v[0]->issues[ii].op);
+                if (!o) continue;
+                if (o->op == "scatter_rows" && idx_scatter < 0) idx_scatter = (int)ii;
+                if (o->op == "all_reduce" && idx_ar < 0) idx_ar = (int)ii;
+            }
+            assert(idx_scatter >= 0 && idx_ar >= 0 && idx_scatter < idx_ar);
+        }
+    }
+    HAS_RADIO_WEIGHTS = 0;
+}
+
+void test_puzzle_bare_prefix() {
+    std::printf("[TEST] Bare nemotron_h_puzzle checkpoint prefix (backbone.* / lm_head.weight)...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    mb.kv("model_type", "nemotron_h_puzzle");
+    RadModelMeta* m = mb.finish(false, false, true);
+
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+    assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+    const RecMap* tok_m = rad_fake::find_map(b, "token_embd.weight");
+    const RecMap* out_m = rad_fake::find_map(b, "output.weight");
+    const RecMap* nrm_m = rad_fake::find_map(b, "output_norm.weight");
+    const RecMap* ssm_m = rad_fake::find_map(b, "blk.0.ssm_in_z.weight");
+    const RecMap* moe_m = rad_fake::find_map(b, "blk.1.ffn_latent_in.weight");
+    assert(tok_m && tok_m->src.size() == 2 && tok_m->src[0] == "backbone.embeddings.weight" &&
+           tok_m->src[1] == "language_model.backbone.embeddings.weight");
+    assert(out_m && out_m->src.size() == 2 && out_m->src[0] == "lm_head.weight" &&
+           out_m->src[1] == "language_model.lm_head.weight");
+    assert(nrm_m && nrm_m->src.size() == 2 && nrm_m->src[0] == "backbone.norm_f.weight");
+    assert(ssm_m && ssm_m->src[0] == "backbone.layers.0.mixer.in_proj.weight");
+    assert(moe_m && moe_m->src[0] == "backbone.layers.1.mixer.fc1_latent_proj.weight");
+
+    auto dc = rad_fake::kit(b, { 1 }, {});
+    auto v = rad_fake::run_passes(b, nemotronh_exl3::step, { dc.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+}
+
+void test_hardening_guards_and_null_handles() {
+    std::printf("[TEST] Hardening guards (n_layers<=0, norm-group, LiLiCorr dims, RADIO, NULL ops)...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(true, true, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+
+    /* 1. n_layers <= 0 refused cleanly without crash. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, true);
+        m->n_layers = 0;
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+        assert(stderr_of_rc([&] { return nemotronh_exl3::declare(&b, m, &ctx); }) ==
+               RAD_E_UNSUPPORTED);
+        m->n_layers = -1;
+        assert(stderr_of_rc([&] { return nemotronh_exl3::declare(&b, m, &ctx); }) ==
+               RAD_E_UNSUPPORTED);
+    }
+
+    /* 2. Mamba norm-group exact check (8192 != 4 * 1024). */
+    {
+        MetaBuild mb;
+        mb.kv("n_groups", "4");
+        RadModelMeta* m = mb.finish(false, false, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+        assert(stderr_of_rc([&] { return nemotronh_exl3::declare(&b, m, &ctx); }) ==
+               RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. AttnNoPeEXL3::step null KV pointers -> rad_step_fail. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 0);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        auto dc = rad_fake::kit(b, { 1 }, {});
+        dc->kv[0].slot_mapping = nullptr;
+        RadCtx rc{};
+        rc.b = &b; rc.rank = 0; rc.world = 1; rc.batch = &dc->b;
+        nemotronh_exl3::step(&rc, &dc->b);
+        assert(!rc.step_fail.empty());
+    }
+
+    /* 4. LiLiCorr zero dimension guards (n_head, hs, mlp, fdim). */
+    for (const char* bad_kv : { "draft.dflash_config.lilicorr_num_heads",
+                                "draft.dflash_config.lilicorr_hidden_size",
+                                "draft.dflash_config.lilicorr_mlp_ratio",
+                                "draft.dflash_config.lilicorr_factor_dim" }) {
+        MetaBuild mb;
+        mb.kv(bad_kv, "0");
+        RadModelMeta* m = mb.finish(true, false, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 7, 0);
+        assert(stderr_of_rc([&] { return nemotronh_exl3::declare(&b, m, &ctx); }) ==
+               RAD_E_UNSUPPORTED);
+    }
+
+    /* 5. C-RADIO max_img_size % patch != 0, shape_probe max_seg clamp, and Radio::step guards. */
+    HAS_RADIO_WEIGHTS = 1;
+    {
+        MetaBuild mb;
+        mb.kv("vision_config.max_img_size", "2050");
+        RadModelMeta* m = mb.finish(false, true, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 256);
+        assert(stderr_of_rc([&] { return nemotronh_exl3::declare(&b, m, &ctx); }) == RAD_E_INVAL);
+    }
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, true, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 32, 0, 256);
+        ctx.shape_probe = 1;
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+        bool saw_attn_dense = false;
+        for (const auto& op : b.ops) {
+            if (op.op == "attn_dense") {
+                saw_attn_dense = true;
+                assert(rad_fake::pint(&op, "max_seqlen") == 32);
+            }
+        }
+        assert(saw_attn_dense);
+    }
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, true, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 256);
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        const int64_t patch_dim = nemotronh_exl3::g_models[0]->radio.patch_dim;
+        std::vector<uint16_t> pix((size_t)(21 * patch_dim), 0);
+        std::vector<int32_t> coord((size_t)(4 * 21), 0);
+        int32_t cu[3] = { 0, 21, 34 };
+        int32_t seg_h[2] = { 4, 2 }, seg_w[2] = { 4, 2 };
+
+        auto check_enc_fail = [&](RadBatch enc) {
+            RadCtx rc{};
+            rc.b = &b; rc.batch = &enc;
+            nemotronh_exl3::step(&rc, &enc);
+            assert(!rc.step_fail.empty());
+        };
+
+        /* Null pixels / coord / cu */
+        {
+            RadBatch enc{};
+            enc.enc = 1; enc.enc_n_patch = 21; enc.enc_n_seg = 1;
+            enc.enc_seg_h = seg_h; enc.enc_seg_w = seg_w;
+            enc.enc_coord = coord.data(); enc.enc_cu = cu;
+            check_enc_fail(enc);
+        }
+        {
+            RadBatch enc{};
+            enc.enc = 1; enc.enc_n_patch = 21; enc.enc_n_seg = 1;
+            enc.enc_seg_h = seg_h; enc.enc_seg_w = seg_w;
+            enc.enc_pixels = pix.data(); enc.enc_cu = cu;
+            check_enc_fail(enc);
+        }
+        {
+            RadBatch enc{};
+            enc.enc = 1; enc.enc_n_patch = 21; enc.enc_n_seg = 1;
+            enc.enc_seg_h = seg_h; enc.enc_seg_w = seg_w;
+            enc.enc_pixels = pix.data(); enc.enc_coord = coord.data();
+            check_enc_fail(enc);
+        }
+        /* gh % merge != 0 (gh = 1, gw = 4, merge = 2) */
+        {
+            int32_t bad_h[1] = { 1 }, bad_w[1] = { 4 };
+            std::vector<uint16_t> pix9((size_t)(9 * patch_dim), 0);
+            std::vector<int32_t> coord9((size_t)(4 * 9), 0);
+            int32_t cu9[2] = { 0, 9 };
+            RadBatch enc{};
+            enc.enc = 1; enc.enc_n_patch = 9; enc.enc_n_seg = 1;
+            enc.enc_seg_h = bad_h; enc.enc_seg_w = bad_w;
+            enc.enc_pixels = pix9.data(); enc.enc_coord = coord9.data(); enc.enc_cu = cu9;
+            check_enc_fail(enc);
+        }
+        /* Inconsistent enc_seg_h[1] across segments */
+        {
+            std::vector<uint16_t> pix34((size_t)(34 * patch_dim), 0);
+            std::vector<int32_t> coord34((size_t)(4 * 34), 0);
+            RadBatch enc{};
+            enc.enc = 1; enc.enc_n_patch = 34; enc.enc_n_seg = 2;
+            enc.enc_seg_h = seg_h; enc.enc_seg_w = seg_w;
+            enc.enc_pixels = pix34.data(); enc.enc_coord = coord34.data(); enc.enc_cu = cu;
+            check_enc_fail(enc);
+        }
+    }
+
+    /* 6. RAD_NULL_HANDLE checks in Radio and LiliCorrEXL3. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, true, true);
+        for (const char* op_name : { "grid_embed_cpe", "attn_dense" }) {
+            RadBuilder b{};
+            b.refuse.insert(op_name);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 0, 256);
+            assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_E_INVAL);
+        }
+    }
+    HAS_RADIO_WEIGHTS = 0;
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(true, false, true);
+        for (const char* op_name : { "lili_attn", "silu" }) {
+            RadBuilder b{};
+            b.refuse.insert(op_name);
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 7, 0);
+            assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_E_INVAL);
+        }
+    }
+}
+
+void test_moe_router_fuse_inv_and_sideops() {
+    std::printf("[TEST] MoE router_sigmoid_topk_scatter, w.inv, 3-stage SideOps, and T>2048 flush...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_exl3i(mb_seed, kHeadExl3R16, kSharedExl3);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(false, false, true);
+
+    /* Find first MoE layer to verify op ordering precisely. */
+    int moe_l = -1;
+    for (int l = 0; l < 88; ++l) {
+        if (mb.kinds[(size_t)l] == "moe") { moe_l = l; break; }
+    }
+    assert(moe_l >= 0);
+    const std::string p = "blk." + std::to_string(moe_l) + ".";
+
+    for (int world : { 1, 2, 4 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 4096, 0, 0);
+        ctx.max_seqs = 8;
+        assert(nemotronh_exl3::declare(&b, m, &ctx) == RAD_OK);
+
+        /* Declared router_sigmoid_topk_scatter + moe_scatter_inv + moe_gather_inv across 40 MoE layers. */
+        assert(rad_fake::count_op(b, "router_sigmoid_topk_scatter") == 40);
+        assert(rad_fake::count_op(b, "moe_scatter_inv") == 40);
+        assert(rad_fake::count_op(b, "moe_gather_inv") == 40);
+
+        /* Shared arm buffers are marked concurrent for SideOps overlap. */
+        const RecBuf* sup = rad_fake::find_b(b, "shared_up");
+        const RecBuf* sff = rad_fake::find_b(b, "shared_ff");
+        const RecBuf* sout = rad_fake::find_b(b, "shared_out");
+        assert(sup && sff && sout);
+        std::set<rad_buf> conc(b.concurrent.begin(), b.concurrent.end());
+        assert(conc.count((rad_buf)(sup - b.bufs.data() + 1)));
+        assert(conc.count((rad_buf)(sff - b.bufs.data() + 1)));
+        assert(conc.count((rad_buf)(sout - b.bufs.data() + 1)));
+
+        /* Helper to find first issue index matching op name (and optional weight name). */
+        auto find_issue = [&](const RadCtx& rc, const std::string& op_name,
+                              const std::string& w_name = "", int nth = 0) -> int {
+            for (size_t ii = 0; ii < rc.issues.size(); ++ii) {
+                const RecOp* o = b.op_of(rc.issues[ii].op);
+                if (!o || o->op != op_name) continue;
+                if (!w_name.empty()) {
+                    bool match = false;
+                    for (rad_weight wh : o->w) {
+                        if (wh && b.weights[(size_t)wh - 1].name == w_name) match = true;
+                    }
+                    if (!match) continue;
+                }
+                if (nth-- == 0) return (int)ii;
+            }
+            return -1;
+        };
+
+        /* 1. Single decode (T = 1): router_sigmoid_topk_scatter runs (40x), sh_dn stays AFTER moe_exl3_down. */
+        {
+            auto k1 = rad_fake::kit(b, { 1 }, {});
+            auto v1 = rad_fake::run_passes(b, nemotronh_exl3::step, { k1.get() }, 0, world);
+            CHECK_PASSES(b, v1);
+            const auto ops1 = rad_fake::issued_ops(b, *v1[0]);
+            assert(rad_fake::count_issued(ops1, "router_sigmoid_topk_scatter") == 40);
+            assert(rad_fake::count_issued(ops1, "moe_scatter_inv") == 0);
+            assert(rad_fake::count_issued(ops1, "moe_gather_inv") == 40);
+            const int i_dn = find_issue(*v1[0], EXL3I_OP_MOE_DN, p + "ffn_down_exps.0.weight.record");
+            const int i_sdn = find_issue(*v1[0], rad::exl3::kExl3iDenseOp, p + "ffn_down_shexp.weight.record");
+            assert(i_dn >= 0 && i_sdn > i_dn);
+        }
+
+        /* 2. Batched decode / verify (T = 8, in [2, 32]): at TP2/TP4 sh_dn moves BEFORE moe_exl3_down. */
+        {
+            auto k8 = rad_fake::kit(b, { 8 }, {});
+            auto v8 = rad_fake::run_passes(b, nemotronh_exl3::step, { k8.get() }, 0, world);
+            CHECK_PASSES(b, v8);
+            const int i_up = find_issue(*v8[0], EXL3I_OP_MOE_UP, p + "ffn_up_exps.0.weight.record");
+            const int i_sup = find_issue(*v8[0], rad::exl3::kExl3iDenseOp, p + "ffn_up_shexp.weight.record");
+            const int i_sact = find_issue(*v8[0], "act_mul", "", 1); /* layer 0 mamba has act_mul #0 */
+            const int i_dn = find_issue(*v8[0], EXL3I_OP_MOE_DN, p + "ffn_down_exps.0.weight.record");
+            const int i_sdn = find_issue(*v8[0], rad::exl3::kExl3iDenseOp, p + "ffn_down_shexp.weight.record");
+            const int i_gat = find_issue(*v8[0], "moe_gather_inv");
+            const int i_fc2 = find_issue(*v8[0], rad::exl3::kExl3iDenseOp, p + "ffn_latent_out.weight.record");
+            assert(i_up >= 0 && i_sup > i_up && i_sact > i_sup && i_dn > i_sact && i_gat > i_dn &&
+                   i_fc2 > i_gat);
+            if (world >= 2) assert(i_sdn > i_sact && i_sdn < i_dn);
+            else            assert(i_sdn > i_dn && i_sdn < i_gat);
+        }
+
+        /* 3. Multi-pass prefill (T = 4096 > 2048): sd.flush() runs shared arm after 2nd gather, before fc2. */
+        {
+            auto k4k = rad_fake::kit(b, {}, { 4096 }, 0);
+            auto v4k = rad_fake::run_passes(b, nemotronh_exl3::step, { k4k.get() }, 0, world);
+            CHECK_PASSES(b, v4k);
+            const auto ops4k = rad_fake::issued_ops(b, *v4k[0]);
+            assert(rad_fake::count_issued(ops4k, "router_sigmoid_topk_scatter") == 0);
+            assert(rad_fake::count_issued(ops4k, "moe_scatter_inv") == 80);
+            assert(rad_fake::count_issued(ops4k, "moe_gather_inv") == 80);
+            const int i_gat2 = find_issue(*v4k[0], "moe_gather_inv", "", 1);
+            const int i_sup = find_issue(*v4k[0], rad::exl3::kExl3iDenseOp, p + "ffn_up_shexp.weight.record");
+            const int i_sdn = find_issue(*v4k[0], rad::exl3::kExl3iDenseOp, p + "ffn_down_shexp.weight.record");
+            const int i_fc2 = find_issue(*v4k[0], rad::exl3::kExl3iDenseOp, p + "ffn_latent_out.weight.record");
+            assert(i_gat2 >= 0 && i_sup > i_gat2 && i_sdn > i_sup && i_fc2 > i_sdn);
+        }
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1293,6 +1744,11 @@ int main() {
     test_prefetch_beside_and_draft_coupling();
     test_per_layer_width_shard_and_ep_fallback();
     test_classes_key_no_collision();
+    test_kv_dtype_and_max_out_rows();
+    test_tp_multimodal_and_simultaneous_radio_lili();
+    test_puzzle_bare_prefix();
+    test_hardening_guards_and_null_handles();
+    test_moe_router_fuse_inv_and_sideops();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_exl3_test: all checks passed\n");
     return 0;

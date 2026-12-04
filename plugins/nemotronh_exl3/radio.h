@@ -69,7 +69,8 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
     ff      = (int64_t)std::llround(rad_meta_getf(m, "vision_config.mlp_ratio", 0.0) * (double)width);
     patch   = rad_meta_geti(m, "vision_config.patch_size", 0);
     eps     = (float)rad_meta_getf(m, "vision_config.layer_norm_eps", 1e-6);
-    side    = rad_meta_geti(m, "vision_config.max_img_size", 0) / (patch > 0 ? patch : 1);
+    const int64_t max_img = rad_meta_geti(m, "vision_config.max_img_size", 0);
+    side    = (patch > 0 && max_img > 0 && max_img % patch == 0) ? (max_img / patch) : 0;
     npre    = rad_meta_geti(m, "vision_config.num_cls_tokens", 0) +
               rad_meta_geti(m, "vision_config.num_registers", 0);
     tubelet = rad_meta_geti(m, "vision_config.video_temporal_patch_size",
@@ -111,11 +112,11 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
 
     /* Pass rows include prefix rows; output rows are at most P / (merge * merge). */
     P = ctx->max_enc_patches;
-    const int64_t max_seg = P;
     if (ctx->shape_probe) {
         const int64_t r = std::min<int64_t>(P, ctx->max_tok);
         P = std::max<int64_t>(mm, r / mm * mm);
     }
+    const int64_t max_seg = P;
     R = P / mm;
     if (R <= 0) return RAD_E_SHAPE;
     const int ACC = RAD_ACCESS_PER_REQUEST;
@@ -218,6 +219,7 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
                           RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("start", 0), RAD_INT("step", 1)),
                           RAD_NOWEIGHTS),
                 {}, { b_seq });
+    if (!op_patch || !op_pos || !op_seq) return RAD_E_INVAL;
     for (Layer& l : L) {
         l.ln1  = rw(b, lnorm(P, l.n1w, l.n1b), { b_x }, { b_h });
         l.qkv  = rw(b, gemm_b(P, 3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
@@ -233,6 +235,8 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
         l.ln2  = rw(b, lnorm(P, l.n2w, l.n2b), { b_x }, { b_h });
         l.up   = rw(b, gemm_b(P, ff, width, "gelu", l.up_w, l.up_b), { b_h }, { b_ff });
         l.down = rw(b, gemm_b(P, width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
+        if (!l.ln1 || !l.qkv || !l.attn || !l.proj || !l.ln2 || !l.up || !l.down)
+            return RAD_E_INVAL;
     }
     op_gather = rw(b, RAD_OP(b, "gather_rows",
                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
@@ -251,6 +255,7 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
                           RAD_NOWEIGHTS),
                 { b_mf }, { b_ma });
     op_m2  = rw(b, gemm(R, n_embd, proj_hidden, m2_w), { b_ma }, { b_out });
+    if (!op_gather || !op_mln || !op_m1 || !op_act || !op_m2) return RAD_E_INVAL;
 
     if (!ctx->shape_probe) {
         RadEncoderDecl e{};
@@ -278,11 +283,20 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
 inline void Radio::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    const int64_t gh = S > 0 && batch->enc_seg_h ? batch->enc_seg_h[0] : 0;
-    const int64_t gw = S > 0 && batch->enc_seg_w ? batch->enc_seg_w[0] : 0;
-    const int64_t seg = npre + gh * gw, Rn = S * gh * gw / (mm > 0 ? mm : 1);
-    if (!on || Pn <= 0 || Pn > P || S <= 0 || gh <= 0 || gw <= 0 || (gh * gw) % mm ||
-        S * seg != Pn || Rn > R) {
+    bool seg_ok = on && Pn > 0 && Pn <= P && S > 0 && S <= P && batch->enc_pixels &&
+                  batch->enc_coord && batch->enc_cu && batch->enc_seg_h && batch->enc_seg_w;
+    const int64_t gh = seg_ok ? batch->enc_seg_h[0] : 0;
+    const int64_t gw = seg_ok ? batch->enc_seg_w[0] : 0;
+    if (seg_ok && (gh <= 0 || gw <= 0 || gh > P || gw > P / gh || gh % merge != 0 ||
+                   gw % merge != 0))
+        seg_ok = false;
+    for (int64_t s = 1; seg_ok && s < S; ++s) {
+        if (batch->enc_seg_h[s] != gh || batch->enc_seg_w[s] != gw) seg_ok = false;
+    }
+    const int64_t hw = seg_ok ? gh * gw : 0;
+    const int64_t seg = seg_ok ? npre + hw : 0;
+    const int64_t Rn = seg_ok ? (S * hw) / mm : 0;
+    if (!seg_ok || seg <= 0 || S > Pn / seg || S * seg != Pn || Rn > R) {
         rad_step_fail(c, "nemotronh_exl3: encoder pass cannot run: vision tower is absent or "
                          "batch exceeds declared patch geometry");
         return;
@@ -309,7 +323,6 @@ inline void Radio::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, l.down, Pn, brows(b_ff, Pn), RAD_W(l.down_w), RAD_W(l.down_b),
                     brows(b_x, Pn), brows(b_x, Pn));
     }
-    const int64_t hw = gh * gw;
     for (int64_t s = 0; s < S; ++s)
         RAD_ISSUE_N(c, op_gather, hw, brows(b_x, Pn), brow_slice(b_seq, s * seg + npre, hw, 1),
                     brow_slice(b_g, s * hw / mm, hw / mm, mm * width));
