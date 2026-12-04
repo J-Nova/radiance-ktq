@@ -89,19 +89,67 @@ Measured as whole-model KL vs bf16 on 642 documents (737,597 scored positions), 
 Runs the 17..128-row launches (speculative verify at 3+ sequences) on int8 activations, folded exactly per 128-feature block.
 Unset, outputs are byte-identical to the default path (`test_ks` checks both).
 
-| bpw | KL vs the default (f16-row) verify | verdict |
-|---|---|---|
-| 2.00 (T 64) | -0.23 % (~ 0 without the top 3 documents) | free: turn it on |
-| 3.00 (T 128) | +0.44 % | a quality-for-speed trade; off by default |
+Quality: whole-model KL vs bf16 on 642 documents (737,597 scored positions), switch on vs the default f16 verify rows, every
+row pushed through the 17..64-row (T 64) or 65..128-row (T 128) verify kernels. Qwen3.8-27B EXL3-V3, host-embed files.
 
-Speed with it on: DFlash2 b4 / b8 / b12 step x0.92 / 0.87 / 0.87 vs the default path (+12-14 % aggregate tok/s);
-no gain at 1..2 sequences (int8 is not used below 17 rows). Between 2.00 and 3.00 and above 3.00 it is unmeasured; the cost
-grows with bpw because the int8 activations' error stops hiding under the weight error.
+| bpw | KL, f16 rows | T 64: on vs off (95 % CI) | T 128: on vs off | the default prefill path (int8 rows from 129 rows) vs f16 rows |
+|---|---|---|---|---|
+| 2.00 | 0.0945 | -0.23 % (~ 0 without the top 3 documents) | +0.11 % (biased fold) | +0.24 % |
+| 3.00 | 0.0219 | +0.35 % (biased fold) | +0.44 % | +0.41 % |
+| 4.00 | 0.00607 | +0.88 % [0.997, 1.020] | +1.45 % [1.008, 1.022] | +1.41 % |
+| 5.00 | 0.00185 | +4.95 % [1.038, 1.062] | +4.19 % [1.026, 1.056] | +5.34 % |
+| 6.00 | 0.00066 | +14.9 % [1.123, 1.180] | +15.4 % [1.109, 1.202] | +12.6 % |
+
+The int8 rows cost a roughly constant 5e-5 .. 1e-4 of absolute KL, so the relative cost climbs as the file's own KL falls.
+The last column is the reference: prefill already runs on the same int8 rows and pays the same; the switch gives the verify
+rows the prefill's numerics.
+
+Speed, R9700 (210 W cap), TP1, DFlash2 on, step time with the switch on / off (two interleaved passes; acceptance moves
+within its run-to-run spread at every size):
+
+| bpw | 4 sequences | 8 | 16 |
+|---|---|---|---|
+| 2.00 | x0.88 | x0.86 | x0.85 |
+| 3.00 | x0.88 | x0.86 | x0.86 |
+| 4.00 | x0.91 | x0.88 | x0.87 |
+| 5.00 | x0.94 | x0.92 | x0.89 |
+| 6.00 | x0.99 | x0.96 | x0.92 |
+
+No gain at 1..2 sequences (int8 is not used below 17 rows). Kernel bench (`bench_twopass --cold`, the layer's dense ops,
+switch on / off) by the tensor's rate K: the higher the rate, the more the weight read bounds the launch and the later int8
+pays.
+
+| K | 17 rows | 32 | 48 | 64 | 128 | pays from |
+|---|---|---|---|---|---|---|
+| 2 | 0.86 | 0.88 | 0.85 | 0.84 | 0.79 | 17 rows |
+| 3 | 0.86 | 0.87 | 0.86 | 0.85 | 0.80 | 17 rows |
+| 4 | 0.93 | 0.95 | 0.87 | 0.85 | 0.81 | 17 rows |
+| 5 | 1.01 | 0.98 | 0.95 | 0.87 | 0.81 | 32 rows (worth it from 64) |
+| 6 | 1.00 | 0.99 | 0.99 | 0.93 | 0.88 | 32 rows (worth it from 64) |
+
+Guidance: at 2.00 .. 3.00 the switch is free or nearly (<= +0.4 % KL for x0.85-0.88 steps); at 4.00 it trades ~+1 % KL for
+x0.87-0.91; at 5.00 / 6.00 it costs +4-5 % / +13-15 % relative KL (still <= 1e-4 absolute) for x0.89-0.99. A start row that
+depends on the tensor's rate (17 rows to K4, 33 or more above) would keep the low-rate gain and skip the launches where
+int8 buys nothing; not implemented (one producer writes one form for all its consumers, so the rule belongs with the
+architecture's producer sites).
+
+## Routed experts (MoE)
+
+The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
+expert on average: a unit decodes the expert's weight once for all its tiles. Same bits (`test_moe` W). R9700:
+`test_moe --bench` gate_up at 2048 tokens x0.77-0.85 (Gemma-4-26B-A4B, Hy4-flash expert-parallel, Ling shapes), x0.87-0.93
+(Qwen3.5-MoE, width-sharded Hy4); e2e Gemma-4-26B-A4B prefill 8k +6 %, 32k +5 %; decode unchanged.
+Where a Gemma-4-26B-A4B step goes (m475, TP1): decode b1 is launch-bound (~780 launches a 12 ms step; the experts' gate_up +
+down 2.3 ms); a 2048-token prefill chunk is experts' gate_up 32 %, attention 24 %, the dense trunk 22 %, experts' down 10 %.
 
 ## Tried and dropped
 Exact fold in the A8 prefill GEMM (7-10 % slower, no quality gain), int8 at 2..16 rows (not faster), K-split retune for the
 int8 kernel, b128 row loads, the 3-tile form at 25..32 rows, dual accumulator chains in the f16 decode form, zero-padding
 missing rows. Patches and data: [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix) (`v3/bench/w256/`, `data/w256/`).
+Pass 2 (R9700): the slab form at 65..128 rows as one workgroup row of 8 tiles (same bits; x0.90-0.95 at 72-80 rows but
+x1.09-1.18 slower at 128: twice the LDS fragment loads a WMMA); the fused A8 GEMM's decode hook fetching code words a
+supertile ahead, as IQR-V4's does (x1.00); 8-tile units for the MoE int8 forms (spills, slower); (5,5) waves per EU for the
+fused A8 GEMM (0 spills but 1-3 % slower prefill e2e, 5-6 % in the bench).
 
 ## Open
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
