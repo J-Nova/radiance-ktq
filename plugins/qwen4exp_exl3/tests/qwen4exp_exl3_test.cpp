@@ -26,6 +26,7 @@ namespace {
 int     TEST_EXPERTS_PLAIN = 0;
 int     TEST_MTP_PLAIN     = 0;
 int     TEST_DENSE_EXL3    = 1;
+int     TEST_HEAD_EXL3     = 0;
 int64_t TEST_N_EMBD        = 2048;
 int64_t TEST_N_FF_EXP      = 512;
 int64_t TEST_N_FF_SHEXP    = 512;
@@ -95,6 +96,8 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
     }
     if (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))
         return ret_bf16(TEST_GDN_NV, TEST_N_EMBD);
+    if (TEST_HEAD_EXL3 && std::strcmp(source, "output.weight") == 0)
+        return ret_exl3(248320, TEST_N_EMBD, 0, 128);
 
     return rad_weight_encoding(b, source, out, shape, rank);
 }
@@ -1095,6 +1098,161 @@ TEST(qwen4_35b_a3b_bf16_mtp_fallback_tp1_tp2) {
         CHECK(has_op(fb, "moe_gemm"));
     }
     TEST_MTP_PLAIN = 0;
+}
+
+TEST(qwen4_35b_a3b_dflash2_tp1_tp2) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_EXL3    = 1;
+    TEST_HEAD_EXL3     = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("mtp_num_hidden_layers", "1");
+    mv.add("draft.architectures", "DFlash2DraftModel");
+    mv.add("draft.num_hidden_layers", "2");
+    mv.add("draft.head_dim", "128");
+    mv.add("draft.num_attention_heads", "16");
+    mv.add("draft.num_key_value_heads", "2");
+    mv.add("draft.intermediate_size", "6144");
+    mv.add("draft.rms_norm_eps", "1e-06");
+    mv.add("draft.rope_theta", "10000000");
+    mv.add("draft.vocab_size", "248320");
+    mv.add("draft.is_causal", "1");
+    mv.add("draft.use_sliding_window", "1");
+    mv.add("draft.sliding_window", "2048");
+    mv.add("draft.dflash_config.target_layer_ids", "1 3");
+    mv.add("draft.dflash_config.block_size", "8");
+    mv.add("draft.dflash_config.mask_token_id", "248077");
+    mv.add("draft.dflash_config.selector_rank", "256");
+    mv.add("draft.dflash_config.selector_top_k", "16");
+    mv.add("draft.dflash_config.conv_kernel_size", "2");
+    mv.add("draft.dflash_config.conv_group_size", "16");
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    /* Probe must report DFlash2 fixed depth 7, overriding MTP's 3. */
+    RadArchProbe pr{};
+    CHECK_EQ(qwen4moe_exl3::probe(&meta, &pr), RAD_OK);
+    CHECK_EQ(pr.draft_depth, 7);
+    CHECK_EQ(pr.draft_depth_fixed, 1);
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/7);
+        const int rc = qwen4moe_exl3::declare(&fb, &meta, &ctx);
+        CHECK_EQ(rc, RAD_OK);
+        const auto& m = qwen4moe_exl3::g_model[0];
+        CHECK(m.have_df);
+        CHECK(!m.have_mtp);
+        CHECK_EQ(m.n_taps, 2);
+        CHECK_EQ(m.tap_layer[0], 1);
+        CHECK_EQ(m.tap_layer[1], 3);
+        CHECK(m.op_tap_contract != 0);
+        CHECK(m.op_tap != 0);
+        CHECK(m.df.op_rr_ext != 0);
+        CHECK_EQ(fb.drafter.kind, RAD_DRAFT_BLOCK);
+        CHECK_EQ(fb.drafter.depth, 7);
+        CHECK_EQ(fb.drafter.block, 8);
+        CHECK_EQ(fb.drafter.mask_token, 248077);
+        CHECK(has_op(fb, "mhc_contract"));
+        CHECK(has_op(fb, "dflash_conv"));
+        CHECK(has_op(fb, "dflash_select"));
+        CHECK(has_op(fb, "exl3i_rerank"));
+
+        /* Trunk pass must issue mhc_contract + cast tap once per tapped layer (2 times). */
+        RadBatch b{};
+        int32_t tids[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+        int32_t pos[8]  = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t sids[1] = {0};
+        int32_t oids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t cu[2]   = {0, 8};
+        int32_t used[1] = {8};
+        int32_t pt[1]   = {0};
+        int32_t sl[8]   = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t cl[1]   = {8};
+        std::vector<RadKVGroupBatch> kvs;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group             = (rad_kvgroup)(gi + 1);
+            kb.block_table       = pt;
+            kb.block_table_pitch = 1;
+            kb.slot_mapping      = sl;
+            kb.seqused           = used;
+            kb.state_index       = sids;
+            kb.state_index_pitch = 1;
+            kvs.push_back(kb);
+        }
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = 1; b.n_tok = 8; b.n_out = 8; b.n_spec = 7;
+        b.n_seq_decode = 1; b.n_tok_decode = 8;
+        b.token_ids = tids; b.positions = pos; b.seq_ids = sids; b.out_ids = oids;
+        b.ctx_lens = cl; b.cu_seqlens = cu; b.max_q_len = 8; b.max_ctx_len = 16;
+        b.kv = kvs.data(); b.n_kv_groups = (int)kvs.size();
+
+        RadCtx rc_trunk{};
+        rc_trunk.b = &fb; rc_trunk.rank = 0; rc_trunk.world = world; rc_trunk.slot_base = 0;
+        qwen4moe_exl3::step(&rc_trunk, &b);
+        CHECK(rc_trunk.step_fail.empty());
+        int n_contract = 0, n_cast = 0;
+        for (const auto& is : rc_trunk.issues) {
+            const auto* op = fb.op_of(is.op);
+            if (op && op->op == "mhc_contract") ++n_contract;
+            if (op && op->op == "cast") ++n_cast;
+        }
+        CHECK_EQ(n_contract, 2);
+        CHECK_EQ(n_cast, 2);
+
+        /* Context pass (draft_pass < 0) and query pass (draft_pass > 0) must run cleanly. */
+        RadBatch bc = b;
+        bc.draft_pass = -1;
+        RadCtx rc_ctx{};
+        rc_ctx.b = &fb; rc_ctx.rank = 0; rc_ctx.world = world; rc_ctx.slot_base = 0;
+        qwen4moe_exl3::step(&rc_ctx, &bc);
+        CHECK(rc_ctx.step_fail.empty());
+        CHECK(!rc_ctx.issues.empty());
+
+        RadBatch bq = b;
+        int32_t qids[8] = {17, 248077, 248077, 248077, 248077, 248077, 248077, 248077};
+        bq.draft_pass = 1;
+        bq.token_ids  = qids;
+        bq.n_out      = 7;
+        bq.out_ids    = oids + 1;
+        RadCtx rc_q{};
+        rc_q.b = &fb; rc_q.rank = 0; rc_q.world = world; rc_q.slot_base = 0;
+        qwen4moe_exl3::step(&rc_q, &bq);
+        CHECK(rc_q.step_fail.empty());
+        CHECK(!rc_q.issues.empty());
+    }
+    TEST_HEAD_EXL3 = 0;
 }
 
 RAD_TEST_MAIN()

@@ -69,6 +69,15 @@ void claims(const std::string& so, const char* want_name, const char* want_id,
         RadArchProbe pm{};
         check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3,
               "probe(mtp): draft_depth == 3");
+
+        const char* dk[] = { "draft.architectures", "draft.dflash_config.block_size" };
+        const char* dv[] = { "DFlash2DraftModel", "8" };
+        meta.n_kv = 2;
+        meta.kv_key = dk;
+        meta.kv_val = dv;
+        RadArchProbe pd{};
+        check(probe_fn(&meta, &pd) == RAD_OK && pd.draft_depth == 7 && pd.draft_depth_fixed == 1,
+              "probe(dflash2): draft_depth == 7, fixed");
     }
     dlclose(h);
 }

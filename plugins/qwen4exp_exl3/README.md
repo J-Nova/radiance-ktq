@@ -15,7 +15,7 @@ Out-of-tree Radiance ABI 46 EXL3-V3 architecture plugins for the Qwen4 family:
 - Feed-forward:
   - Routed MoE (`MoeQEXL3`, format 15) for `qwen4exp_exl3` and `qwen4moe_exl3`: width-sharded TP when `moe_intermediate_size % (128 * world) == 0`, whole-expert EP when `num_experts % world == 0`.
   - Dense SwiGLU MLP (`MlpHcEXL3`) for `qwen4_exl3`: stacked EXL3-V3 or BF16 `gate_proj | up_proj` and `down_proj` with optional fused `silu_mul` activation quantization (`Exl3Aq`) and fused TP all-reduce in `HyperConn::write`.
-- Multimodal and speculation: preserves the BF16 vision/video tower (`VisionTower`) and supports the 1-layer QSA MTP draft head (`MtpHcEXL3` for MoE, `MtpHcDenseEXL3` for dense).
+- Multimodal and speculation: preserves the BF16 vision/video tower (`VisionTower`) and supports both the 1-layer QSA MTP draft head (`MtpHcEXL3` for MoE, `MtpHcDenseEXL3` for dense) and DFlash2 block-diffusion drafters (`Dflash2` with HyperConn `mhc_contract` stream-mean taps and `exl3i_rerank` at TP1/TP2/TP4, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
 
 ## Qwen/Qwen4-35B-A3B conversion note
 
@@ -29,6 +29,8 @@ rad-convert <checkpoint> \
   --set quantization_config.quant_method=exl3 \
   -o qwen4-35b-a3b-exl3.rad
 ```
+
+To pack `RadixArk/Qwen4-35B-A3B-Dflash2` in place of native MTP (MXFP4 draft linears + 2-bit draft head + `exl3i_rerank`), pass `--draft-model <dflash2-checkpoint>` with `plugins/exl3quant/recipes/qwen4-35b-a3b-exl3-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk/PLE/vision weights without re-quantizing).
 
 ## Serving notes (`Qwen/Qwen4-35B-A3B`)
 
