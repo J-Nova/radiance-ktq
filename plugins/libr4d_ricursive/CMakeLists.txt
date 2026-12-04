@@ -1,6 +1,6 @@
 # libr4d_ricursive -- minimal RDNA4 (gfx12xx) kernel library for Ricursive models.
 #
-# Built in radiance-exl3-oot, or standalone against an installed Radiance ABI 46 SDK:
+# Built in radiance-ktq-oot, or standalone against an installed Radiance ABI 47 SDK:
 #   cmake -S plugins/libr4d_ricursive -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -11,13 +11,13 @@ if(NOT COMMAND rad_add_plugin)
   find_package(radiance 47 REQUIRED)
   rad_plugin_defaults()
 
-  option(EXL3_BUILD_TESTS "Build host and device unit tests" ON)
-  option(EXL3_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
-  if(EXL3_BUILD_TESTS)
+  option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
+  option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
+  if(KTQ_BUILD_TESTS)
     enable_testing()
   endif()
 
-  if(EXL3_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
+  if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
     if(NOT R4D_GPU_TARGETS AND DEFINED CMAKE_HIP_ARCHITECTURES AND CMAKE_HIP_ARCHITECTURES)
       foreach(_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
@@ -37,21 +37,21 @@ if(NOT COMMAND rad_add_plugin)
     endif()
   endif()
 else()
-  set(R4D_BUILD_HIP ${EXL3_OOT_HIP})
-  set(R4D_GPU_TARGETS "${EXL3_OOT_GFX12_TARGETS}")
+  set(R4D_BUILD_HIP ${KTQ_OOT_HIP})
+  set(R4D_GPU_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
 endif()
 
 find_library(R4D_RICURSIVE_LIBM m)
 
-if(EXL3_BUILD_TESTS)
+if(KTQ_BUILD_TESTS)
   add_executable(libr4d_ricursive_host_test
     tests/libr4d_ricursive_host_test.cpp
     r4d_rows.cpp
     r4d_shapes.cpp
   )
   target_include_directories(libr4d_ricursive_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-  if(TARGET exl3_test_headers)
-    target_link_libraries(libr4d_ricursive_host_test PRIVATE exl3_test_headers)
+  if(TARGET ktq_test_headers)
+    target_link_libraries(libr4d_ricursive_host_test PRIVATE ktq_test_headers)
   else()
     target_include_directories(libr4d_ricursive_host_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
@@ -93,11 +93,11 @@ if(R4D_BUILD_HIP)
     target_link_libraries(libr4d_ricursive PRIVATE ${R4D_RICURSIVE_LIBM})
   endif()
 
-  if(EXL3_BUILD_TESTS)
+  if(KTQ_BUILD_TESTS)
     add_executable(libr4d_ricursive_claim_test tests/libr4d_ricursive_claim_test.cpp)
     target_include_directories(libr4d_ricursive_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    if(TARGET exl3_test_headers)
-      target_link_libraries(libr4d_ricursive_claim_test PRIVATE exl3_test_headers ${CMAKE_DL_LIBS})
+    if(TARGET ktq_test_headers)
+      target_link_libraries(libr4d_ricursive_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
       target_include_directories(libr4d_ricursive_claim_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
@@ -110,8 +110,8 @@ if(R4D_BUILD_HIP)
     add_executable(libr4d_ricursive_gpu_test tests/libr4d_ricursive_gpu_test.hip)
     set_source_files_properties(tests/libr4d_ricursive_gpu_test.hip PROPERTIES LANGUAGE HIP)
     target_include_directories(libr4d_ricursive_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    if(TARGET exl3_test_headers)
-      target_link_libraries(libr4d_ricursive_gpu_test PRIVATE exl3_test_headers ${CMAKE_DL_LIBS})
+    if(TARGET ktq_test_headers)
+      target_link_libraries(libr4d_ricursive_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
       target_include_directories(libr4d_ricursive_gpu_test PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
