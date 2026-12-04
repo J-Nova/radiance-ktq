@@ -1,4 +1,4 @@
-/* qwen4exp_exl3_claim_test.cpp -- verify ABI 46 claim exports for qwen4exp_exl3.so and
+/* qwen4exp_exl3_claim_test.cpp -- verify ABI 47 claim exports for qwen4exp_exl3.so and
  * qwen4moe_exl3.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
@@ -37,7 +37,7 @@ void claims(const std::string& so, const char* want_name, const char* want_id,
     const char* id    = id_fn ? id_fn() : nullptr;
     const char* quant = q_fn  ? q_fn()  : nullptr;
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 46");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
     check(info != nullptr && info->name != nullptr && std::string(info->name) == want_name,
           "rad_plugin_info->name");
     check(id != nullptr && std::string(id) == want_id, "rad_arch_id");

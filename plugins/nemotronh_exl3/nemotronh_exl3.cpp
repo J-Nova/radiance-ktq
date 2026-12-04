@@ -33,7 +33,7 @@
 #include <vector>
 
 #include <arch/rad_arch.h>
-#include <arch/rad_block_dflash2.h>
+#include "rad_block_dflash2_exl3.h"
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"

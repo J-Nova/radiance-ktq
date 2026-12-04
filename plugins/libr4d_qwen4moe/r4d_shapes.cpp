@@ -1,6 +1,6 @@
 /* r4d_shapes.cpp -- operand shape and content descriptions for libr4d_qwen4moe.
  *
- * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), matching stock libr4d's attn_paged shapes.
+ * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), matching stock libr4d's qsa_score shapes.
  */
 
 #include <cstdlib>
@@ -29,13 +29,6 @@ RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max, int64_t konst = -1,
     return d;
 }
 
-RadOpdDesc opd_none() {
-    RadOpdDesc d{};
-    d.idx_const = -1;
-    d.flags     = RAD_OPD_F_ABSENT;
-    return d;
-}
-
 int pick(RadOpdDesc* out, int operand, const RadOpdDesc* list, int n) {
     if (!out || !list || n <= 0) return RAD_E_INVAL;
     for (int i = 0; i < n; ++i) {
@@ -61,48 +54,6 @@ uint32_t dt_act(const RadParam* p, int n_p, const char* key) {
 }
 
 }  /* namespace */
-
-/* attn_paged: [q_len, n_head, head_dim], KV cache [nblk, kvh, bs, kvrow],
- * block_table, seqused, absent descales/cu_seqlens, out. */
-extern "C" int r4d_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t q_len = pi(p, n_p, "q_len");
-    const int64_t hd    = pi(p, n_p, "head_dim");
-    const int64_t gqa   = pi(p, n_p, "gqa");
-    const int64_t bs    = pi(p, n_p, "block_size");
-    const int64_t nh    = pi(p, n_p, "n_head");
-    if (q_len <= 0 || hd <= 0 || gqa <= 0 || bs <= 0 || nh <= 0 || nh % gqa)
-        return RAD_E_UNSUPPORTED;
-    const int64_t kvh = nh / gqa;
-    int64_t ctx = pi(p, n_p, "ctx", 0);
-    if (ctx < q_len) ctx = q_len;
-    const int64_t nblk = (ctx + bs - 1) / bs;
-    const uint32_t Q  = dt_act(p, n_p, "q_dtype");
-    const uint32_t KV = dt_act(p, n_p, "kv_dtype");
-    const char* kvs   = r4d_pgets(p, n_p, "kv_dtype");
-    int64_t kvrow = 2 * hd;
-    uint32_t kvdt = KV;
-    if (kvs && !std::strcmp(kvs, "i8")) {
-        kvrow = 2 * hd + 4;
-        kvdt  = (uint32_t)RAD_I8;
-    } else if (kvs && !std::strcmp(kvs, "i4r")) {
-        kvrow = hd + 4;
-        kvdt  = (uint32_t)RAD_U8;
-    } else if (kvs && !std::strcmp(kvs, "i6r")) {
-        kvrow = (hd * 3) / 2 + 4;
-        kvdt  = (uint32_t)RAD_U8;
-    }
-    const RadOpdDesc l[] = {
-        opd(Q, q_len, nh, hd),
-        opd(kvdt, nblk, kvh, bs, kvrow),
-        opd_idx(1, nblk, nblk),
-        opd_idx(1, 0, 0, ctx),
-        opd_none(),
-        opd_none(),
-        opd_none(),
-        opd(Q, q_len, nh, hd),
-    };
-    R4D_PICK(l);
-}
 
 /* qsa_score: [M, heads*n], [blocks, n], [seqs, blocks], [seqs+1, 1], [seqs, 1], [M, blocks]. */
 extern "C" int r4d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {

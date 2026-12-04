@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# smoke_docker_oot.sh -- verify OOT plugins on stock stilldeadcode/radiance:2.4.1
+# smoke_docker_oot.sh -- verify OOT plugins on stock stilldeadcode/radiance:2.5.0
 # in both bind-mount mode and Dockerfile.overlay build/runtime mode.
 set -euo pipefail
 
-IMAGE="stilldeadcode/radiance:2.4.1"
+IMAGE="stilldeadcode/radiance:2.5.0"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 HOME_DIR=""
 TARBALL=""
@@ -14,13 +14,13 @@ usage() {
   cat <<'EOF'
 Usage: smoke_docker_oot.sh [options]
 
-Verify OOT plugins on stock stilldeadcode/radiance:2.4.1 using --network none.
+Verify OOT plugins on stock stilldeadcode/radiance:2.5.0 using --network none.
 At least one of --home or --tarball is required for live execution.
 
 Options:
   --home DIR         Installed OOT RADIANCE_HOME directory to test
   --tarball FILE     Release .tar.gz archive to test (overlay build + unpacked bind-mount)
-  --image IMAGE      Stock Radiance runtime image (default: stilldeadcode/radiance:2.4.1)
+  --image IMAGE      Stock Radiance runtime image (default: stilldeadcode/radiance:2.5.0)
   --src DIR          Repository root containing Dockerfile.overlay (default: parent of tools/)
   --work-dir DIR     Parent directory for temporary staging files (default: $TMPDIR or /tmp)
   --dry-run          Validate options and Dockerfile.overlay and print planned commands
@@ -97,18 +97,14 @@ OOT_PLUGINS=(
 
 STOCK_RETAINED=(
   "/opt/radiance/share/radiance/kernels/libr4d.so"
+  "/opt/radiance/share/radiance/kernels/libgeneric.so"
   "/opt/radiance/share/radiance/kernels/libavx.so"
   "/opt/radiance/share/radiance/kernels/glm.so"
   "/opt/radiance/share/radiance/kernels/spechub.so"
 )
 
-SHADOWED_EXPECTED=(
-  "/opt/radiance/share/radiance/kernels/exl3i.so"
-  "/opt/radiance/share/radiance/quantizers/exl3quant.so"
-  "/opt/radiance/share/radiance/architectures/gemma4_exl3.so"
-  "/opt/radiance/share/radiance/architectures/qwen35_exl3.so"
-  "/opt/radiance/share/radiance/architectures/qwen35moe_exl3.so"
-)
+# Stock Radiance v2.5.0 ships no in-tree EXL3 plugins; OOT plugins load standalone without shadowing.
+SHADOWED_EXPECTED=()
 
 if [ "$DRY_RUN" -eq 1 ]; then
   DISP_HOME="${HOME_DIR:-<oot-home-dir>}"
@@ -179,14 +175,16 @@ check_rad_info_output() {
     fi
   done
 
-  for sh in "${SHADOWED_EXPECTED[@]}"; do
-    if ! grep -Fq "plugin ${sh} is shadowed by ${plugin_root}/" "$out_file"; then
-      echo "ERROR: [$label] expected shadowed notice missing for $sh" >&2
-      return 1
-    fi
-  done
+  if [ "${#SHADOWED_EXPECTED[@]}" -gt 0 ]; then
+    for sh in "${SHADOWED_EXPECTED[@]}"; do
+      if ! grep -Fq "plugin ${sh} is shadowed by ${plugin_root}/" "$out_file"; then
+        echo "ERROR: [$label] expected shadowed notice missing for $sh" >&2
+        return 1
+      fi
+    done
+  fi
 
-  echo "[$label] rad-info --plugins OK (${#OOT_PLUGINS[@]} OOT plugins active, stock retained, shadowed clean)"
+  echo "[$label] rad-info --plugins OK (${#OOT_PLUGINS[@]} OOT plugins active, stock retained)"
 }
 
 verify_container_runtime() {

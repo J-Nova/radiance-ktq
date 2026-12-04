@@ -1,8 +1,8 @@
-# radiance-exl3-oot -- standalone out-of-tree EXL3-V3 plugins for Radiance (plugin ABI 46).
+# radiance-exl3-oot -- standalone out-of-tree EXL3-V3 plugins for Radiance (plugin ABI 47).
 #
-# Builds against an installed Radiance v2.4.x SDK prefix without access to the engine source tree:
+# Builds against an installed Radiance v2.5.x SDK prefix without access to the engine source tree:
 #
-#   cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/radiance-install
+#   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/radiance-install
 #   cmake --build build -j
 #   ctest --test-dir build -L host --output-on-failure
 #
@@ -14,9 +14,12 @@ project(radiance_exl3_oot LANGUAGES C CXX)
 set(EXL3_OOT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND CMAKE_MODULE_PATH "${EXL3_OOT_ROOT}/cmake")
 
-find_package(radiance 46 REQUIRED)
+find_package(radiance 47 REQUIRED)
 include(Exl3OotHelpers)
-exl3_require_abi46()
+exl3_require_abi47()
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 rad_plugin_defaults()
 
 option(EXL3_BUILD_TESTS   "Build host and device unit tests" ON)

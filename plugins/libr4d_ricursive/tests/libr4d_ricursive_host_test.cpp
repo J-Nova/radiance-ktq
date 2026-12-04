@@ -132,9 +132,9 @@ void dflash_conv_t4_g16_host_ref(const uint16_t* x, const uint16_t* delta,
 
 }  /* namespace */
 
-TEST(exports_match_abi_46_and_plugin_info) {
+TEST(exports_match_abi_47_and_plugin_info) {
     CHECK_EQ(rad_plugin_abi_version(), (uint32_t)RAD_ABI_VERSION);
-    CHECK_EQ(rad_plugin_abi_version(), 46u);
+    CHECK_EQ(rad_plugin_abi_version(), 47u);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     const RadPluginInfo* info = rad_plugin_info();
     REQUIRE(info != nullptr);

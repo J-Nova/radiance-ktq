@@ -47,19 +47,7 @@ inline bool df1_head_u2(const RadEncoding& e) {
     return rad_enc_equal(&e, &expected);
 }
 
-/* Which DFlash drafter the container carries under `draft.`: 1 for DFlash, 2 for DFlash2, 0 otherwise. */
-inline int dflash_kind(const RadModelMeta* meta) {
-    const char* da = rad_meta_gets(meta, "draft.architectures", "");
-    if (!da || !std::strstr(da, "DFlash")) return 0;
-    return std::strstr(da, "DFlash2") ? 2 : 1;
-}
-
-/* Trained block size for a DFlash / DFlash2 checkpoint, or 0 if absent. */
-inline long long dflash_block(const RadModelMeta* meta) {
-    long long bs = rad_meta_geti(meta, "draft.block_size", 0);
-    if (bs <= 0) bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
-    return bs > 0 ? bs : 0;
-}
+/* dflash_kind() and dflash_block() come from <arch/rad_block_dflash_common.h> in Radiance ABI 47. */
 
 struct Dflash1EXL3 {
     enum { MAX_LAYERS = 8, MAX_TAPS = 8 };

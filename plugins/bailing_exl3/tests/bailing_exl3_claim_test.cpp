@@ -1,4 +1,4 @@
-/* bailing_exl3_claim_test.cpp -- verify ABI 46 claim exports and probe() for bailing_exl3.so via dlopen. */
+/* bailing_exl3_claim_test.cpp -- verify ABI 47 claim exports and probe() for bailing_exl3.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -82,7 +82,7 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
     const auto mi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
     const char* id = id_fn ? id_fn() : nullptr;
     const char* quant = q_fn ? q_fn() : nullptr;
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 46");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
     check(id != nullptr && std::string(id) == want_id, "rad_arch_id");
     check(quant != nullptr && std::string(quant) == want_quant, "rad_arch_quant");
     check(imp_fn != nullptr && imp_fn() == 0, "rad_arch_serves_imports == 0");

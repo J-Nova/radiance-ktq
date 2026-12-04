@@ -1,4 +1,4 @@
-/* libr4d_ricursive_claim_test.cpp -- verify ABI 46 kernel plugin exports for libr4d_ricursive.so via dlopen. */
+/* libr4d_ricursive_claim_test.cpp -- verify ABI 47 kernel plugin exports for libr4d_ricursive.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -37,7 +37,7 @@ void claims(const std::string& so) {
     const auto chn_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
     const auto col_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_collective"));
 
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 46");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
     check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches host");
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
     check(info != nullptr && info->kind == RAD_PLUGIN_KERNEL, "rad_plugin_info kind == RAD_PLUGIN_KERNEL");

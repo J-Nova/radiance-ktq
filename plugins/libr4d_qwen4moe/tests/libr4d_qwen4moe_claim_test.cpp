@@ -1,4 +1,4 @@
-/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 46 kernel plugin exports for libr4d_qwen4moe.so. */
+/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 47 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -34,31 +34,20 @@ void claims(const std::string& so) {
     const auto ka_fn  = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
     const auto chn_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
 
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 46");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
     check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches");
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
     check(info != nullptr && info->kind == RAD_PLUGIN_KERNEL, "kind == RAD_PLUGIN_KERNEL");
     check(info != nullptr && info->name != nullptr &&
           std::strcmp(info->name, "libr4d_qwen4moe") == 0, "name == libr4d_qwen4moe");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn != nullptr && sc_fn() == 2, "rad_kernel_schema_count == 2");
-    check(kc_fn != nullptr && kc_fn() == 21, "rad_kernel_count == 21");
-    if (ka_fn && kc_fn && chn_fn && kc_fn() == 21) {
-        check(chn_fn(0) == 0, "prefill row 0 chain == 0");
-        check(chn_fn(1) == 2, "decode row 1 chain == 2");
-        check(chn_fn(15) == 2, "decode row 15 chain == 2");
-        check(chn_fn(16) == 0, "win h128 prefill row 16 chain == 0");
-        check(chn_fn(17) == 2, "win h128 decode row 17 chain == 2");
-        check(chn_fn(19) == 2, "win h128 i8 decode row 19 chain == 2");
-        check(chn_fn(20) == 2, "qsa_score_bf16_h16 row 20 chain == 2");
-        check(ka_fn(1)->launch != nullptr && ka_fn(1)->scratch != nullptr,
-              "decode row 1 launch/scratch non-null");
-        check(ka_fn(19)->launch != nullptr && ka_fn(19)->scratch != nullptr &&
-              std::strcmp(ka_fn(19)->name, "attn_decode_h128_gqa8_bs16_win_i8") == 0,
-              "row 19 is attn_decode_h128_gqa8_bs16_win_i8 with non-null launch/scratch");
-        check(ka_fn(20)->launch != nullptr &&
-              std::strcmp(ka_fn(20)->name, "qsa_score_bf16_h16") == 0,
-              "row 20 is qsa_score_bf16_h16 with non-null launch");
+    check(sc_fn != nullptr && sc_fn() == 1, "rad_kernel_schema_count == 1");
+    check(kc_fn != nullptr && kc_fn() == 1, "rad_kernel_count == 1");
+    if (ka_fn && kc_fn && chn_fn && kc_fn() == 1) {
+        check(chn_fn(0) == 2, "qsa_score_bf16_h16 row 0 chain == 2");
+        check(ka_fn(0)->launch != nullptr &&
+              std::strcmp(ka_fn(0)->name, "qsa_score_bf16_h16") == 0,
+              "row 0 is qsa_score_bf16_h16 with non-null launch");
     }
     dlclose(h);
 }

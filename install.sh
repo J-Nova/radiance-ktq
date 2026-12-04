@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh -- one-command build and install for radiance-exl3-oot against stock Radiance v2.4.x (ABI 46).
+# install.sh -- one-command build and install for radiance-exl3-oot against stock Radiance v2.5.x (ABI 47).
 #
 # Usage:
 #   ./install.sh [--prefix <radiance-sdk-prefix>] [--home <radiance-home>]
@@ -25,7 +25,7 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --prefix DIR        Installed Radiance v2.4.x SDK prefix containing radianceConfig.cmake
+  --prefix DIR        Installed Radiance v2.5.x SDK prefix containing radianceConfig.cmake
   --home DIR          Destination RADIANCE_HOME for built .so plugins (default: $RADIANCE_HOME or ~/.local/share/radiance)
   --gpu-targets LIST  Semicolon-separated gfx12 targets (default: auto-detected from SDK / rocm_agent_enumerator)
   --host-only         Build architecture and quantizer plugins without HIP device kernels
@@ -131,7 +131,7 @@ echo "==> Building plugins (-j${JOBS})"
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  echo "==> Running host unit and ABI 46 claim tests"
+  echo "==> Running host unit and ABI 47 claim tests"
   ctest --test-dir "$BUILD_DIR" -L host --output-on-failure -j"$JOBS"
 fi
 

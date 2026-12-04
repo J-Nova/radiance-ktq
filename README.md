@@ -23,7 +23,7 @@ This repository provides out-of-tree EXL3 kernels, quantizer support, and archit
 
 See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-maturity-policy) for full entry, promotion, and demotion criteria:
 
-- **Early Preview:** Compiles and loads cleanly on stock Radiance ABI 46 (`verify_oot.sh`, `smoke_docker_oot.sh`, `chain_scalar_audit_oot.py`); synthetic host test weights allowed.
+- **Early Preview:** Compiles and loads cleanly on stock Radiance ABI 47 (`verify_oot.sh`, `smoke_docker_oot.sh`, `chain_scalar_audit_oot.py`); synthetic host test weights allowed.
 - **Beta / WIP:** Checked-in recipe (`exl3_recipe_check.py`, `mad` stamp), live RDNA 4 parity, full-vocab KL and `c1`/`c8` speed numbers, complete towers and speculation (or documented core limit), and verified `examples/` YAML.
 - **Stable:** Full release gate passed on unmodified stock `stilldeadcode/radiance` (model-card KL, near-full-context needle, thinking, tool calls, system role, media, draft on/off consistency, TP1/2/4 up to `c=8`, zero open P0/P1 regressions).
 
@@ -44,7 +44,7 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 | **Ling / Bailing MoE** | [keptn/ling-3.0-flash-sante-exl3](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3) (live) | Beta / WIP | `bailing_exl3.so`, `exl3i.so` (MoE path) |
 | **Nemotron (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (in quantization; note: Bolt E4B is Gemma 4 dense/edge arch under Stable above) | Beta / WIP | `nemotronh_exl3.so`, `exl3i.so` (MoE path) |
 | **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview (model in work) | Early Preview | `ricursive_exl3.so`, `libr4d_ricursive.so`, `exl3i.so` (dense path) |
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; Hugging Face quant release in progress) | Beta / WIP | `qwen4moe_exl3.so`, `libr4d_qwen4moe.so`, `exl3i.so` |
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4moe_exl3.so`, `exl3i.so` |
 | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | `qwen4exp_exl3.so`, `qwen4_exl3.so`, `libr4d_qwen4moe.so`, `exl3i.so` |
 
 ## Quick Start
@@ -119,7 +119,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 | `kernels/exl3i.so` | RDNA 4 (`gfx12`) EXL3-V3 dense (**Stable**, 129-row A8/AQ v7, KS slab, opt-in `EXL3I_INT8_VERIFY`, 0-spill `gemmd` `(6,6)`), MoE (`moe_exl3_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, rerank, and embeddings | Dense (Stable), MoE (Beta / WIP) |
 | `kernels/libr4d_hy4flash.so` | RDNA 4 (`gfx12`) Hy4-flash delta kernel plugin (`29 MB` / `9.16 MiB` gz; MLA sink, sparse QSA/DSA, Engram, iHC, DFly2, host disk-backed `embed_lookup_q` with per-row scales) | Hy4-flash (Beta / WIP) |
 | `kernels/libr4d_ricursive.so` | **Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`attn_paged` / `attn_paged_qrow` `h128_gqa10`, `dflash_conv` `t4_g16_bf16`, `valres_lerp`) | Ripple 65B Preview (Early Preview) |
-| `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 delta kernel plugin (`21` kernels: `attn_paged` `head_dim 256` `block_size 4` `gqa 8/4` across `bf16`/`i8`/`i4r`/`i6r`, sliding-window `head_dim 128` `gqa 8` `block_size 16` for DFlash2, plus `qsa_score_bf16_h16`) | Qwen4-35B-A3B (Beta / WIP); Qwen4 Exp/dense (Early Preview) |
+| `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 dense delta kernel plugin (`392 KB`, `1` kernel: `qsa_score_bf16_h16` for `9..16` indexer heads; Qwen4-35B-A3B QSA and DFlash2 attention are served natively by stock `v2.5.0` `libr4d.so`) | Qwen4 dense (Early Preview) |
 | `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
 | `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, and control vectors | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable) |
 | `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 MoE, Ornith 1.5 35B-A3B (Beta / WIP) |
@@ -143,7 +143,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 ## Credits and Acknowledgments
 
-- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 46, out-of-tree SDK, stock architectures, and **IQR / IQR-V3** (`docs/IQR.md`: the **`mad` computed codebook** `tcq_code=mad` on the rotated int8 grid and the byte-sum `iqr_gemv_kernel` decode form that `exl3i` and EXL3-V3 build on).
+- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 47, out-of-tree SDK, stock architectures, and **IQR / IQR-V3** (`docs/IQR.md`: the **`mad` computed codebook** `tcq_code=mad` on the rotated int8 grid and the byte-sum `iqr_gemv_kernel` decode form that `exl3i` and EXL3-V3 build on).
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
 - **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Adapting Deadcode's IQR `mad` computed codebook and byte-sum GEMV form to EXL3-V3 (`rad-exl3-mix`), foundational `exl3i` RDNA 4 dense kernels, dense performance optimizations (PR #53: 129-row A8/AQ, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal, `docs/PERFORMANCE.md`), `exl3quant` base, and `qwen35_exl3` dense plugin.
 - **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)** and **[Mikael Koskinen](https://github.com/mikoskinen) ([r9700-exact-serving](https://github.com/mikoskinen/r9700-exact-serving), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernels, and `MoeQ` wiring (imported via `r9700-exact-serving`).
