@@ -9,14 +9,19 @@
 extern "C" {
 #endif
 
+/* KS's rows: the decode form's (T <= 16, one 16-row tile a workgroup) and the staged-slab form's past it (workgroup rows
+ * of EXL3R4D_NT_MT tiles: the speculative verify's rows, up to the A8 path's threshold) */
+#define EXL3I_KS_MAX_ROWS 128
+#define EXL3I_KS_SLAB_ROWS 64   /* the staged-slab form's rows a workgroup (16 EXL3R4D_NT_MT, exl3i_nt.hip.h) */
+
 typedef struct Exl3iGemm {
     Exl3r4dGemm g;   /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
     int32_t     m;   /* rate m / 16 */
     int32_t     cb;  /* EXL3I_CB_* */
-    /* KS (decode, T <= 16): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup writes
-     * its raw f32 sums [ksn][T][N] to part (scratch past the GSCR region), the last of a column block's ksn to arrive
-     * (ctr, the launch's stream's counter block, zero at entry and reset by that workgroup) sums them in slice order and
-     * runs the epilogue. nt.c sets ksn and part (exl3i_ks_slices), the device side's launch kctr. */
+    /* KS (T <= EXL3I_KS_MAX_ROWS): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup
+     * writes its raw f32 sums [ksn][T][N] to part (scratch past the GSCR region), the last of a column block's ksn to
+     * arrive (ctr, the launch's stream's counter block, zero at entry and reset by that workgroup) sums them in slice
+     * order and runs the epilogue. nt.c sets ksn and part (exl3i_ks_slices), the device side's launch kctr. */
     int32_t     ksn;
     float*      part;
     unsigned*   kctr;
@@ -27,6 +32,12 @@ typedef struct Exl3iGemm {
     int64_t     xq_ld;
     int32_t     xq_plane;
     int32_t     chain; /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    int32_t     i8;    /* INT8 VERIFY (opt-in, nt.c): nt_pass_i8 on the A8 path's int8 rows (a8g128 mad, EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_KS_MAX_ROWS rows) */
+    /* ... its rows: matrix 0's int8 row t at i8x + t i8_ld, matrix 1's (a stacked weight's second half) i8_mx on, the f32
+     * scales of matrix i at i8_so + i i8_ms from matrix 0's int8 row. A producer's (AQ, the int8 form: nt.c) or, i8x null,
+     * the launch's own (exl3i_nt_prep8_kernel into the region; exl3i_launch_t sets them). */
+    const unsigned char* i8x;
+    int64_t     i8_ld, i8_mx, i8_so, i8_ms;
 } Exl3iGemm;
 
 /* The dense launch (mad, the one codebook; exl3i_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or

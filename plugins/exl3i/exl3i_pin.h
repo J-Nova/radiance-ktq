@@ -24,6 +24,8 @@ enum {
     EXL3I_PIN_T2_OFF,           /* 1: nt_pass at every row count (no two-pass prefill form) */
     EXL3I_PIN_AQ_RES_SPLIT_OFF, /* 1: exl3i_actq's residual rmsnorm one workgroup a row (no arrival counters) */
     EXL3I_PIN_A8_FUSE_OFF,      /* 1: the A8 path's two passes (wdec8, then the GEMM) instead of the fused GEMM */
+    EXL3I_PIN_DEC_PREP,         /* 1: the decode form rotates in each workgroup (GSCR) always, 2: over the rows rotated once always */
+    EXL3I_PIN_INT8_VERIFY,      /* 1: INT8 VERIFY on (nt.c: int8 rows at EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_KS_MAX_ROWS rows), 2: off, whatever EXL3I_INT8_VERIFY says */
     EXL3I_PIN_N
 };
 

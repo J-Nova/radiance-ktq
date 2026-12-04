@@ -11,7 +11,7 @@ No Radiance core source tree is required at build time.
 ## Repository Layout
 
 - `cmake/`: Shared ABI 46 guard (`Exl3OotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
-- `common/exl3import/`: EXL3-V3 wire format, `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `exl3i` ABI (`EXL3I_IFACE_VERSION = 6`, `EXL3I_MOE_IFACE_VERSION = 5`).
+- `common/exl3import/`: EXL3-V3 wire format, `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `exl3i` ABI (`EXL3I_IFACE_VERSION = 7`, `EXL3I_MOE_IFACE_VERSION = 5`).
 - `common/exl3_arch/`: Shared C++20 EXL3 architecture helpers (`exl3_dense_op.h`, `exl3_fuse.h`, `rad_block_mlp_exl3.h`, `rad_block_moe_q_exl3.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`).
 - `plugins/`: One directory per plugin (`exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `hyv4flash_exl3`, `ricursive_exl3`).

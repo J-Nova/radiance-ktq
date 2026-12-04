@@ -45,7 +45,8 @@
  * updated in place, the norm written over the addend): every read of a row's x and res comes before any write of xo or
  * h to it.
  *
- * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
+ * Both sides check EXL3I_IFACE_VERSION; bump it on any change below.
+ * Version 7: EXL3I_AQ_MIN_ROWS lowered from 512 to 129 and opt-in EXL3I_INT8_VERIFY (17..128 rows). */
 #ifndef EXL3I_ABI_H
 #define EXL3I_ABI_H
 
@@ -54,6 +55,7 @@
 #include "exl3i_encoding.h"
 #include "exl3_act.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -61,7 +63,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 6
+#define EXL3I_IFACE_VERSION 7
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
@@ -77,8 +79,9 @@ enum { EXL3I_AQ_X = 0, EXL3I_AQ_S0 = 1, EXL3I_AQ_OUT = 7, EXL3I_AQ_X2 = 8, EXL3I
 /* exl3i_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul) */
 enum { EXL3I_AQ_PRE_NONE = 0, EXL3I_AQ_PRE_RMSNORM = 1, EXL3I_AQ_PRE_SILU_MUL = 2, EXL3I_AQ_PRE_MUL = 3,
        EXL3I_AQ_PRE_GELU_MUL = 4, EXL3I_AQ_PRE_SIGMOID_MUL = 5 };
-/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h EXL3I_A8_MIN_ROWS) */
-#define EXL3I_AQ_MIN_ROWS 512
+/* the fewest real rows a dense launch reads aq at: the A8 path's threshold (exl3i_a8.h EXL3I_A8_MIN_ROWS, 129 since the A8
+ * path took the 129..511-row launches; an exl3i whose threshold is higher refuses aq below it) */
+#define EXL3I_AQ_MIN_ROWS 129
 
 /* AQ's row: [planes][K] int8, then [planes][K / 128] f32 */
 static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_t)planes * (K + 4 * (K / 128)); }
@@ -89,6 +92,16 @@ static inline int64_t exl3i_aq_row_bytes(int64_t K, int planes) { return (int64_
  * takes the GEMV with the producer's rows at any T <= EXL3I_AQ_XB_MAX_ROWS, but by itself only at 1 (2 below K4) row --
  * past that its nt_pass needs the bf16 rows. */
 #define EXL3I_AQ_XB_ISSUE_ROWS 1
+/* INT8 VERIFY (opt-in, default off; exl3i nt.c): with EXL3I_INT8_VERIFY set in the environment (non-empty, not "0":
+ * exl3i_int8_verify_env) exl3i_dense takes a mad a8g128 launch of EXL3I_AQ_I8V_MIN_ROWS .. EXL3I_AQ_MIN_ROWS - 1 rows (the
+ * speculative verify past 16 rows) on the A8 path's int8 rows (another output than without the variable) and reads aq there
+ * in the int8 form, so a producer may issue AQ from EXL3I_AQ_I8V_MIN_ROWS rows. Both sides read the one variable; without
+ * it nothing here changes. */
+#define EXL3I_AQ_I8V_MIN_ROWS 17
+static inline int exl3i_int8_verify_env(void) {
+    const char* s = getenv("EXL3I_INT8_VERIFY");
+    return s && *s && strcmp(s, "0") != 0;
+}
 enum { EXL3I_AQ_FORM_I8 = 0, EXL3I_AQ_FORM_XB = 1 };
 #define EXL3I_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t exl3i_aq_xb_plane_bytes(int64_t K) { return EXL3I_AQ_XB_PLANE_BYTES(K); }
