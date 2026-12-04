@@ -188,6 +188,21 @@ long align16(long v) { return (v + 15) & ~15L; }
 long kSeqWords(long nbw) { return 2L * nbw + 32; }
 constexpr long kWakeBytes = 64;
 
+void free_inst(ArInst* in) {
+    if (!in) return;
+    if (in->host) {
+        r4d_ar_host_free(in->my_scratch);
+        r4d_ar_host_free(in->my_flags);
+    } else {
+        r4d_ar_ipc_free(in->my_scratch);
+        r4d_ar_ipc_free(in->my_flags);
+    }
+    r4d_ar_ipc_free(in->my_seq);
+    r4d_ar_ipc_free(in->my_stage);
+    r4d_ar_ipc_free(in->jparts);
+    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = in->jparts = 0;
+}
+
 int build(ArInst* in, long long group, int rank, int world, long long max_numel, int dtype_code,
           int host) {
     if (world != 2 && world != 4) return RAD_E_SHAPE;
@@ -229,57 +244,58 @@ int build(ArInst* in, long long group, int rank, int world, long long max_numel,
 
     char handle[R4D_AR_HANDLE_BYTES];
     int  hlen = 0;
-    long sc = 0, fl = 0, sq = 0, stg = 0, jsp = 0;
     int  dev = 0;
 
     R4D_TRY("ar_ipc_alloc",
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
-            sc = r4d_ar_host_alloc((long)nslots * in->slot_bytes);
-            fl = r4d_ar_host_alloc((flag_words + 2L * maxb) * 4 + kWakeBytes);
+            in->my_scratch = r4d_ar_host_alloc((long)nslots * in->slot_bytes);
+            in->my_flags   = r4d_ar_host_alloc((flag_words + 2L * maxb) * 4 + kWakeBytes);
         } else {
-            sc = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 1, handle, &hlen);
-            fl = r4d_ar_ipc_alloc((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
+            in->my_scratch = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 1, handle, &hlen);
+            in->my_flags   = r4d_ar_ipc_alloc((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
         }
-        sq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen));
+        in->my_seq = r4d_ar_ipc_alloc(kSeqWords(maxb) * 4, 0, handle, &hlen));
 
     if (host && world == 2) {
         R4D_TRY("ar_ipc_alloc(stage)",
-            stg = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 0, handle, &hlen));
+            in->my_stage = r4d_ar_ipc_alloc((long)nslots * in->slot_bytes, 0, handle, &hlen));
     }
     if (world == 2) {
         R4D_TRY("ar_ipc_alloc(jparts)",
-            jsp = r4d_ar_ipc_alloc((long)sizeof(r4d_ihc::JuncSplit), 0, handle, &hlen));
+            in->jparts = r4d_ar_ipc_alloc((long)sizeof(r4d_ihc::JuncSplit), 0, handle, &hlen));
     }
-
-    in->my_scratch = sc;
-    in->my_flags   = fl;
-    in->my_seq     = sq;
-    in->my_stage   = stg;
-    in->jparts     = jsp;
 
     Rendezvous& rv = rv_for(group);
     {
         std::lock_guard<std::mutex> lk(rv.m);
-        rv.scratch[rank] = sc;
-        rv.flags[rank]   = fl;
-        rv.seq[rank]     = sq;
+        rv.scratch[rank] = in->my_scratch;
+        rv.flags[rank]   = in->my_flags;
+        rv.seq[rank]     = in->my_seq;
         rv.dev[rank]     = dev;
     }
+    auto clear_rv = [&]() {
+        std::lock_guard<std::mutex> lk(rv.m);
+        if (rv.scratch[rank] == in->my_scratch) rv.scratch[rank] = 0;
+        if (rv.flags[rank] == in->my_flags)     rv.flags[rank] = 0;
+        if (rv.seq[rank] == in->my_seq)         rv.seq[rank] = 0;
+    };
     int rc = rv_barrier(rv, world);
-    if (rc != RAD_OK) return rc;
+    if (rc != RAD_OK) { clear_rv(); return rc; }
 
     int j = 0;
     for (int r = 0; r < world; ++r) {
         if (r == rank) continue;
-        if (!rv.scratch[r] || !rv.flags[r]) return RAD_E_STATE;
+        if (!rv.scratch[r] || !rv.flags[r]) { clear_rv(); return RAD_E_STATE; }
         in->peer_scratch[j] = rv.scratch[r];
         in->peer_flags[j]   = rv.flags[r];
         ++j;
         if (!host && rv.dev[r] != dev)
             R4D_TRY("ar_ipc_enable_peer", r4d_ar_ipc_enable_peer((long)rv.dev[r]));
     }
-    return rv_barrier(rv, world);
+    rc = rv_barrier(rv, world);
+    if (rc != RAD_OK) clear_rv();
+    return rc;
 }
 
 struct CacheKey {
@@ -311,7 +327,7 @@ int acquire(const CacheKey& k, ArInst** out) {
     ArInst* in = new (std::nothrow) ArInst();
     if (!in) return RAD_E_NOMEM;
     int rc = build(in, k.group, k.rank, k.world, k.numel, k.dtype, k.host);
-    if (rc != RAD_OK) { delete in; return rc; }
+    if (rc != RAD_OK) { free_inst(in); delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         g_cache.push_back(CacheSlot{ k, in, 1 });
@@ -331,16 +347,7 @@ void release(ArInst* in) {
             break;
         }
     }
-    if (in->host) {
-        r4d_ar_host_free(in->my_scratch);
-        r4d_ar_host_free(in->my_flags);
-    } else {
-        r4d_ar_ipc_free(in->my_scratch);
-        r4d_ar_ipc_free(in->my_flags);
-    }
-    r4d_ar_ipc_free(in->my_seq);
-    r4d_ar_ipc_free(in->my_stage);
-    r4d_ar_ipc_free(in->jparts);
+    free_inst(in);
     delete in;
 }
 

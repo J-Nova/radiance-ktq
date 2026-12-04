@@ -133,6 +133,7 @@ struct Exl3iMoeBank {
                          l);
             return RAD_E_DTYPE;
         }
+        if (top_k < 1 || rows < 1 || world < 1 || D < 128 || F < 128) return RAD_E_INVAL;
         if (D % 128 || F % 128) return RAD_E_SHAPE;
 
         const int64_t half = n_local / 2;
@@ -251,7 +252,9 @@ struct Exl3iMoeBank {
 
     void issue(RadCtx* c, rad_op op_h, int op, int64_t n_local, int64_t top_k, int64_t rows,
                RadOperand in, rad_buf buf_sorted, rad_buf buf_eoff, RadOperand out) const {
-        const Exl3iMoePos& at = *exl3i_moe_positions(op);
+        const Exl3iMoePos* pos = exl3i_moe_positions(op);
+        if (!pos) return;
+        const Exl3iMoePos& at = *pos;
         static const int slot_gu[5] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1,
                                         EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
         static const int slot_up[4] = { EXL3I_MP_RECORD, EXL3I_MP_SUH,

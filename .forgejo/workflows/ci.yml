@@ -23,6 +23,10 @@ jobs:
           python3 -m py_compile tools/*.py tools/tests/*.py
           bash -n install.sh tools/*.sh
 
+      - name: Dry-run OOT Docker smoke script
+        run: |
+          bash tools/smoke_docker_oot.sh --dry-run
+
       - name: Validate YAML files
         run: |
           python3 - <<'PY'

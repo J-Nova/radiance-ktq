@@ -44,14 +44,25 @@ struct MlpEXL3 {
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
     rad_op op_addnorm = 0;   /* exl3_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
+    /* Optional pre-AR weight prefetch (decl_prefetch, rad_arch.h) issued immediately before op_ar. */
+    rad_op     op_pf = 0;
+    rad_weight pf_w  = 0;
+
+    struct Beside {
+        rad_op     op_pf = 0;
+        rad_weight w     = 0;
+        int64_t    pf_h  = 1;
+    };
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
                  const Src& src);
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
-    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
+    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
+              const Beside* beside = nullptr) const;
     /* the same over the stream's first `rows` rows: a trunk layer runs the batch's every token, the dense MTP head's
      * leg only its draft rows (rad_block_mtp_exl3.h; MoeQEXL3::step_rows is the routed twin) */
-    void step_rows(RadCtx* c, int64_t rows, bool pend = false, bool defer = false) const;
+    void step_rows(RadCtx* c, int64_t rows, bool pend = false, bool defer = false,
+                   const Beside* beside = nullptr) const;
 };
 
 inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
@@ -114,22 +125,41 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
                     RAD_NOWEIGHTS),
                 {w.x, w.h}, {w.x});
 
+    if (!w_norm || !op_norm || !op_gate_up || !op_act || !op_down ||
+        (g.world > 1 && !op_ar) || !op_add)
+        return RAD_E_INVAL;
+
     return RAD_OK;
 }
 
-inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
-    step_rows(c, batch->n_tok, pend, defer);
+inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
+                          const Beside* beside) const {
+    if (!beside && op_pf && pf_w) {
+        const int64_t pf_h =
+            (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= 32) ? 1 : INT64_MAX;
+        const Beside auto_b{ op_pf, pf_w, pf_h };
+        step_rows(c, batch->n_tok, pend, defer, &auto_b);
+        return;
+    }
+    step_rows(c, batch->n_tok, pend, defer, beside);
 }
 
-inline void MlpEXL3::step_rows(RadCtx* c, int64_t T, bool pend, bool defer) const {
+inline void MlpEXL3::step_rows(RadCtx* c, int64_t T, bool pend, bool defer,
+                               const Beside* beside) const {
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
     const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
     const Exl3Aq* aqd = aq_down.issue(c, T);
-    if (!aqd) RAD_ISSUE(c, op_act, brows(w.gate_up, T), brows(w.ffn, T));
+    if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
     issue_exl3_proj(c, op_down, T, wt_down, w.ffn, w.h, aqd);
-    if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    if (op_ar) {
+        if (beside && beside->op_pf && beside->w)
+            prefetch_beside(c, beside->op_pf, beside->w, beside->pf_h);
+        else if (!beside && op_pf && pf_w)
+            prefetch_beside(c, op_pf, pf_w, T);
+        RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
+    }
+    if (!defer) RAD_ISSUE_N(c, op_add, T, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace rad::exl3 */

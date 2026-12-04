@@ -176,6 +176,7 @@ struct Gather {
     std::vector<int64_t>        slot;
     std::vector<uint8_t>        kind;
     std::vector<SpanRead>       reads;
+    std::vector<long long>      mine;
     std::vector<long long>      waits;
     std::vector<long long>      later;
     std::vector<long long>      again;
@@ -498,7 +499,7 @@ struct ReadRing {
         std::memset(&p, 0, sizeof p);
         p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
         const long r = syscall(__NR_io_uring_setup, kEntries, &p);
-        if (r < 0) { err = errno; entries = 1; return false; }
+        if (r < 0) { err = errno; entries = 256; return false; }
         fd      = (int)r;
         entries = p.sq_entries;
         sq_sz   = p.sq_off.array + (size_t)p.sq_entries * sizeof(unsigned);
@@ -573,12 +574,15 @@ struct ReadRing {
         }
         __atomic_store_n(sq_tail, tail, __ATOMIC_RELEASE);
         int status = RAD_OK;
-        unsigned to_submit = count, got = 0;
+        unsigned to_submit = count, submitted = 0, got = 0;
         while (got < count) {
             const long rc = syscall(__NR_io_uring_enter, fd, to_submit, count - got,
                                     IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
-            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) return RAD_E_IO;
-            if (rc > 0) to_submit -= (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
+            if (rc > 0) {
+                const unsigned nsub = (unsigned)rc < to_submit ? (unsigned)rc : to_submit;
+                to_submit -= nsub;
+                submitted += nsub;
+            }
             unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
             const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             for (; h != tl; ++h, ++got) {
@@ -586,6 +590,22 @@ struct ReadRing {
                 if (c.res < 0 || (uint64_t)c.res != c.user_data) status = RAD_E_IO;
             }
             __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
+                status = RAD_E_IO;
+                break;
+            }
+        }
+        while (got < submitted) {
+            const long rc = syscall(__NR_io_uring_enter, fd, 0u, submitted - got,
+                                    IORING_ENTER_GETEVENTS, nullptr, (size_t)0);
+            unsigned h = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
+            const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            for (; h != tl; ++h, ++got) {
+                const io_uring_cqe& c = cqes[h & *cq_mask];
+                if (c.res < 0 || (uint64_t)c.res != c.user_data) status = RAD_E_IO;
+            }
+            __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+            if (rc < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) break;
         }
         return status;
     }
@@ -702,6 +722,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const RowGa
     g.dw.clear();
     g.slot.resize((size_t)M);
     g.reads.clear();
+    g.mine.clear();
     g.again.clear();
     g.waits.clear();
     g.later.clear();
@@ -721,12 +742,15 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const RowGa
         const RowCache::Found f = rc.find_or_claim(key, me, &s);
         g.slot[m] = s;
         if (f == RowCache::HIT) hit(m, s, key);
+        else if (f == RowCache::MINE) g.mine.push_back(m);
         else if (f == RowCache::THEIRS && theirs_waits(s)) g.waits.push_back(m);
         else g.reads.push_back({m, key, f == RowCache::CLAIMED ? s : -1});
     };
 
     const long long share = q.world_size > 1 ? q.world_size : 1;
     for (long long m = 0; m < M; ++m) {
+        if (m + kPrefetchRows < M && !pad(row_of(m + kPrefetchRows)))
+            __builtin_prefetch(rc.set_line(key_of(m + kPrefetchRows)));
         if (pad(row_of(m))) {
             std::memset(q.out + m * x_ld, 0, (size_t)ne * sizeof(uint16_t));
             continue;
@@ -749,18 +773,29 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const RowGa
     for (int pass = 0; pass < 2; ++pass) {
         if (pass == 1) {
             g.reads.clear();
+            g.mine.clear();
             for (long long m : g.later) claim(m);
         }
-        if (g.reads.empty()) continue;
-        const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
-                                        decode, lut, q.out, x_ld);
-        if (rs != RAD_OK) return rs;
-        for (const SpanRead& r : g.reads) {
-            if (r.slot < 0) continue;
-            g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
-            g.dst.push_back(q.out + r.m * x_ld);
-            g.dm.push_back(r.m);
-            g.dw.push_back(RowCache::ready(r.key));
+        if (g.reads.empty() && g.mine.empty()) continue;
+        if (!g.reads.empty()) {
+            const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
+                                            decode, lut, q.out, x_ld);
+            if (rs != RAD_OK) return rs;
+            for (const SpanRead& r : g.reads) {
+                if (r.slot < 0) continue;
+                g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
+                g.dst.push_back(q.out + r.m * x_ld);
+                g.dm.push_back(r.m);
+                g.dw.push_back(RowCache::ready(r.key));
+            }
+        }
+        for (long long m : g.mine) {
+            const int64_t s = g.slot[m];
+            const uint64_t key = key_of(m);
+            if (s >= 0 && rc.word[s].load(std::memory_order_acquire) == RowCache::ready(key))
+                hit(m, s, key);
+            else
+                g.again.push_back(m);
         }
     }
     while (!g.waits.empty()) {
@@ -899,9 +934,20 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
     int status = bounce ? RAD_OK : RAD_E_NOMEM;
     freebuf.clear();
     if (status == RAD_OK && ring_sync_mode()) {
+        size_t unnotified = 0;
+        auto flush_notify = [&]() {
+            if (!unnotified) return;
+            g_rows_read.fetch_add(unnotified, std::memory_order_relaxed);
+            rc.published.fetch_add(1, std::memory_order_release);
+            rc.published.notify_all();
+            unnotified = 0;
+        };
         for (size_t i = 0; i < total; ++i) {
-            for (int u; (u = g_urgent_reads.load(std::memory_order_acquire)) > 0;)
-                g_urgent_reads.wait(u, std::memory_order_acquire);
+            if (g_urgent_reads.load(std::memory_order_acquire) > 0) {
+                flush_notify();
+                for (int u; (u = g_urgent_reads.load(std::memory_order_acquire)) > 0;)
+                    g_urgent_reads.wait(u, std::memory_order_acquire);
+            }
             const SpanRead& r = reads[i];
             const long long a   = (long long)r.key & ~(A - 1);
             const long long len = (((long long)r.key + n + A - 1) & ~(A - 1)) - a;
@@ -918,10 +964,9 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             rc.ref[r.slot].store(1, std::memory_order_relaxed);
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
             landed[i] = 1;
-            g_rows_read.fetch_add(1, std::memory_order_relaxed);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            if (++unnotified >= 16) flush_notify();
         }
+        flush_notify();
         if (status != RAD_OK) {
             for (size_t i = 0; i < total; ++i)
                 if (!landed[i]) rc.word[reads[i].slot].store(RowCache::EMPTY,
@@ -1219,9 +1264,11 @@ int row_gather(const RowGather& q, RowDecode decode) {
         return RAD_E_INVAL;
 
     DecodeTab tab;
-    for (int b = 0; b < 256; ++b)
-        tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
     tab.per_row = q.row_scale;
+    if (!q.row_scale && decode == decode_e4m3_rows) {
+        for (int b = 0; b < 256; ++b)
+            tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    }
     const DecodeTab* lut = &tab;
 
     int ferr = RAD_OK;

@@ -116,13 +116,18 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                                  int shard, RadWeightGroup grp, int n_parts, const int64_t* parts,
                                  Exl3DenseWeight* out, int world = 1,
                                  int64_t span_lo = 0, int64_t span_hi = 0, int64_t span_total = 0) {
-    if (!b || !name || !out || world < 1 || span_total < 0 ||
+    if (!b || !name || !out || rows <= 0 || cols <= 0 || world < 1 || span_total < 0 ||
         n_parts < 0 || n_parts > RAD_MAX_ROW_PARTS || (n_parts > 0 && !parts))
         return RAD_E_INVAL;
     if (n_parts > 0 && span_total > INT64_MAX / n_parts)
         return RAD_E_INVAL;
     const bool spanned = span_total > 0;
+    if (!spanned && shard == RAD_SHARD_ROW && rows > INT64_MAX / world)
+        return RAD_E_INVAL;
+    if (!spanned && shard == RAD_SHARD_COL && cols > INT64_MAX / world)
+        return RAD_E_INVAL;
     if (spanned) {
+        if (world == 1) return RAD_E_INVAL;
         if (shard != RAD_SHARD_ROW && shard != RAD_SHARD_COL) return RAD_E_INVAL;
         if (shard == RAD_SHARD_COL && n_parts > 0) return RAD_E_INVAL;
         if (span_lo < 0 || span_lo >= span_hi || span_hi > span_total) return RAD_E_INVAL;
@@ -130,7 +135,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         if (shard == RAD_SHARD_ROW && n_parts > 0) {
             int64_t sum = 0;
             for (int i = 0; i < n_parts; ++i) {
-                if (parts[i] != span_w) return RAD_E_INVAL;
+                if (parts[i] != span_w || sum > INT64_MAX - parts[i]) return RAD_E_INVAL;
                 sum += parts[i];
             }
             if (sum != rows) return RAD_E_INVAL;
@@ -178,12 +183,6 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             return RAD_E_UNSUPPORTED;
         }
         out->r16 = r16;
-        if (r16 && world > 1) {   /* the R16 head: its stored rows are not the vocab's, so a rank's slice is not one */
-            rows = er;
-            cols = ec;
-            shard = RAD_SHARD_NONE;
-            out->replicated = true;
-        }
         const int64_t erw = (spanned && shard == RAD_SHARD_ROW)
                                 ? (n_parts > 0 ? span_total * n_parts : span_total)
                                 : ((shard == RAD_SHARD_ROW) ? rows * world : rows);
@@ -195,6 +194,12 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
                                  "shard, and an R16 weight serves whole\n", exl3_log_tag(), name, (long long)er,
                          (long long)ec, (long long)rows, (long long)cols, world);
             return RAD_E_SHAPE;
+        }
+        if (r16 && world > 1) {   /* the R16 head: its stored rows are not the vocab's, so a rank's slice is not one */
+            rows = er;
+            cols = ec;
+            shard = RAD_SHARD_NONE;
+            out->replicated = true;
         }
         out->is_exl3 = true;
         out->is_exl3i = true;
@@ -212,8 +217,8 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
             return RAD_E_SHAPE;
         }
         if (spanned && shard == RAD_SHARD_ROW &&
-            ((span_lo % 16 != 0) || (span_hi % 16 != 0) || (n_parts >= 2 && span_total % 16 != 0))) {
-            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) / %lld must align to 16-row blocks\n",
+            ((span_lo % 128 != 0) || (span_hi % 128 != 0) || (span_total % 128 != 0))) {
+            std::fprintf(stderr, "radiance: %s: '%s' span [%lld, %lld) / %lld must align to 128-row blocks\n",
                          exl3_log_tag(), name, (long long)span_lo, (long long)span_hi, (long long)span_total);
             return RAD_E_SHAPE;
         }
@@ -246,7 +251,7 @@ inline int decl_exl3_weight_span(RadBuilder* b, const char* name, int64_t rows, 
         if (n_parts > 0 && parts) {
             dc.n_row_parts = n_parts;
             for (int i = 0; i < n_parts; ++i) {
-                if (parts[i] % 16) return RAD_E_SHAPE;
+                if (parts[i] % 128) return RAD_E_SHAPE;
                 dc.row_parts[i] = parts[i] / 16;
             }
         }
@@ -430,18 +435,21 @@ struct Exl3Aq {
                 std::initializer_list<const Exl3DenseWeight*> ws, Exl3AqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
                 rad_weight gain, rad_buf h_buf) {
         *this = Exl3Aq{};
+        if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
+        const bool norm = std::strcmp(pre, "rmsnorm") == 0;
+        if (norm && !gain) return RAD_E_INVAL;
         if (!exl3_aq_enabled() || !ab || act_dtype != RAD_BF16 || K % 128) return RAD_OK;
         if (!rad_op_declared(b, EXL3I_OP_ACTQ)) return RAD_OK;   /* an exl3i from before version 3 */
         int n = 0;
         for (const Exl3DenseWeight* w : ws) {
-            if (!exl3_aq_weight(*w)) return RAD_OK;
+            if (!w || !exl3_aq_weight(*w)) return RAD_OK;
             if (n + (w->w_suh1 ? 2 : 1) > EXL3I_AQ_MAX_PLANES) return RAD_OK;
             s[n++] = w->w_suh;
             if (w->w_suh1) s[n++] = w->w_suh1;
         }
         if (n == 0) return RAD_OK;
+        if (ab->rows < max_tok || ab->width < exl3i_aq_row_bytes(K, n)) return RAD_E_INVAL;
         for (int i = n; i < EXL3I_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
-        const bool norm = std::strcmp(pre, "rmsnorm") == 0;
         RadParam p[] = { RAD_RANGE("M", 1, max_tok), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                          RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
         std::vector<rad_weight> wts(s, s + EXL3I_AQ_MAX_PLANES);
@@ -468,8 +476,10 @@ struct Exl3Aq {
             RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                               RAD_STR("form", "xb"), RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
             rad_op ox = rad_decl_op(b, EXL3I_OP_ACTQ, px, norm ? 7 : 5, wts.data(), (int)wts.size());
-            const rad_buf xb_buf = ox && rad_op_resolved(b, ox) ? ab->get_xb(b) : 0;
-            if (xb_buf) {
+            if (ox && rad_op_resolved(b, ox) && ab->name_xb) {
+                if (ab->rows_xb < mx || ab->width_xb < exl3i_aq_xb_row_bytes(K, n)) return RAD_E_INVAL;
+                const rad_buf xb_buf = ab->get_xb(b);
+                if (!xb_buf) return RAD_E_INVAL;
                 if (x2_buf && h_buf) rad::arch::rw(b, ox, { x_buf, x2_buf }, { xb_buf, h_buf });
                 else if (x2_buf)     rad::arch::rw(b, ox, { x_buf, x2_buf }, { xb_buf });
                 else if (h_buf)      rad::arch::rw(b, ox, { x_buf }, { xb_buf, h_buf });
@@ -505,21 +515,23 @@ struct Exl3Aq {
 
     /* This step's rows take the decode band's form (the xb site): below the A8 threshold, at most
      * EXL3I_AQ_XB_ISSUE_ROWS rows (batch-1 decode: where every mad consumer takes the GEMV). */
-    bool xb_at(int64_t T) const { return op_xb && T < min_rows && T <= EXL3I_AQ_XB_ISSUE_ROWS; }
+    bool xb_at(int64_t T) const { return op_xb && T > 0 && T < min_rows && T <= EXL3I_AQ_XB_ISSUE_ROWS; }
     /* This step's rows are the site's (issue() returns it): the decode band's or the A8 path's. A caller that would
      * fold the producer's stage into another op (exl3_fuse.h) asks here first. */
-    bool takes(int64_t T) const { return xb_at(T) || (op && T >= min_rows); }
+    bool takes(int64_t T) const { return T > 0 && (xb_at(T) || (op && T >= min_rows)); }
     /* ... and the form it takes has the residual add (declare_res) */
-    bool res_at(int64_t T) const { return xb_at(T) ? op_xb_res != 0 : op_res && op && T >= min_rows; }
+    bool res_at(int64_t T) const { return T > 0 && (xb_at(T) ? op_xb_res != 0 : op_res && op && T >= min_rows); }
 
     /* Issues the fused producer when this step takes it (T at the threshold or above) and returns the site for the
      * consumers' issue_exl3_proj; null: the caller issues the producer and the consumers as without AQ. `add`: with
      * the residual add folded in (the caller has checked res_at). */
     const Exl3Aq* issue(RadCtx* c, int64_t T, bool add = false) const {
         using rad::arch::brows;
+        if (T <= 0) return nullptr;
         const bool xb = xb_at(T);
         if (!xb && (!op || T < min_rows)) return nullptr;
         const rad_op o = xb ? (add ? op_xb_res : op_xb) : (add ? op_res : op);
+        if (!o || (add && !res)) return nullptr;
         const rad_buf out = xb ? aq_xb : aq;
         if (add)
             RAD_ISSUE_N(c, o, T, brows(x, T),
@@ -571,6 +583,7 @@ inline rad_op decl_exl3_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t 
         if (wt.w_suh1) wts.push_back(wt.w_suh1);
 
         const bool aq = wt.is_exl3i && site && site->op;
+        if (aq && (aq_plane < 0 || aq_plane + (wt.w_suh1 ? 1 : 0) >= site->planes)) return 0;
         RadParam params[] = {
             RAD_RANGE("M", 1, max_tok),
             RAD_INT("N", N),
@@ -627,9 +640,16 @@ inline void issue_exl3_proj(RadCtx* c, rad_op op, int64_t T,
 /* Helper to issue projection over a row slice [r0, r0 + rows) for multi-pass blocks. */
 inline void issue_exl3_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
                                  const Exl3DenseWeight& wt, rad_buf in_act, int64_t in_w,
-                                 rad_buf out_act, int64_t out_w) {
+                                 rad_buf out_act, int64_t out_w, const Exl3Aq* aq = nullptr) {
     using rad::arch::brow_slice;
-    if (wt.is_exl3) {
+    if (wt.is_exl3 && aq) {
+        const int64_t aw = aq->x_width > 0 ? aq->x_width : in_w;
+        RAD_ISSUE_N(c, op, rows, brow_slice(aq->x, r0, rows, aw),
+                    RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh),
+                    wt.w_suh1 ? RAD_W(wt.w_suh1) : RAD_NONE,
+                    brow_slice(out_act, r0, rows, out_w),
+                    rad::arch::brows(aq->xb_at(rows) ? aq->aq_xb : aq->aq, rows));
+    } else if (wt.is_exl3) {
         if (wt.w_suh1) {
             RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
                         RAD_W(wt.w_codes), RAD_W(wt.w_suh), RAD_W(wt.w_svh), RAD_W(wt.w_suh1),

@@ -116,6 +116,7 @@ def main() -> int:
         "CHANGELOG.md",
         "docs/**/*.md",
         "examples/**/*.md",
+        "plugins/**/*.md",
         ".gitea/**/*.md",
     ])
     ascii_files = sorted(

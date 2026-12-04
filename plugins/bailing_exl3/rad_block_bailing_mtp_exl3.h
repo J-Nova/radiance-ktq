@@ -27,7 +27,6 @@ struct BailingMtpExl3 {
         int tok_m = 0, tok_cb = 0, tok_r16 = 0;
         const Exl3DenseWeight* head = nullptr;
         int64_t head_vocab = 0;
-        Exl3AqBuf* aq = nullptr;
         bool coupled = false;
     };
 
@@ -56,9 +55,9 @@ struct BailingMtpExl3 {
         g = geom;
         w = wire;
         if (!b || !w.final_hidden || !w.logits || !w.token || !w.head || w.head_vocab <= 0 ||
-            g.max_spec < 1)
+            g.max_spec < 1 || g.max_tok < 1 || g.max_logit_rows < 1)
             return RAD_E_INVAL;
-        const int64_t E = width;
+        const int64_t E = width, head_max = std::min(g.max_logit_rows, g.max_tok);
         x = decl_b(b, nm.f("mtp.x"), RAD_BF16, { g.max_tok, E });
         hidden = decl_b(b, nm.f("mtp.hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("mtp.embedding"), RAD_BF16, { g.max_tok, E });
@@ -80,8 +79,8 @@ struct BailingMtpExl3 {
             return RAD_E_INVAL;
         op_prev = rw(b,
                      RAD_OP(b, "gather_rows",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", E),
-                                       RAD_STR("dtype", "bf16")),
+                            RAD_PARAMS(RAD_RANGE("M", 1, head_max), RAD_INT("n", E),
+                                       RAD_STR("dtype", g.dtype)),
                             RAD_NOWEIGHTS),
                      { w.final_hidden }, { hidden });
         if (w.tok_m > 0) {
@@ -99,14 +98,15 @@ struct BailingMtpExl3 {
             op_embed = rw(b,
                           RAD_OP(b, "embed_lookup",
                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", E),
-                                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
                                             RAD_INT("vocab_offset", g.vocab_off)),
                                  RAD_WEIGHTS(w.token)),
                           {}, { embedding });
         }
+        if (media && g.world > 1 && w.tok_m > 0) return RAD_E_UNSUPPORTED;
         if (media) RAD_ARCH_TRY(mrows.declare(b, g.max_tok, E, embedding));
         if (g.world > 1 && w.tok_m == 0)
-            op_embed_ar = decl_all_reduce_exact(b, g, embedding, E, g.max_tok, "bf16");
+            op_embed_ar = decl_all_reduce_exact(b, g, embedding, E, g.max_tok, g.dtype);
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
         /* Single-consumer eh_proj has no fusable pre-op: skip Exl3Aq so decode stays 1-launch DOT. */
@@ -118,16 +118,17 @@ struct BailingMtpExl3 {
     }
 
     int declare_join(RadBuilder* b, rad_buf y) {
+        const int64_t head_max = std::min(g.max_logit_rows, g.max_tok);
         op_residual = rw(b,
                          RAD_OP(b, "add",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
-                                           RAD_STR("dtype", "bf16")),
+                                           RAD_STR("dtype", g.dtype)),
                                 RAD_NOWEIGHTS),
                          { x, y }, { x });
         op_select = rw(b,
                        RAD_OP(b, "gather_rows",
-                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", width),
-                                         RAD_STR("dtype", "bf16")),
+                              RAD_PARAMS(RAD_RANGE("M", 1, head_max), RAD_INT("n", width),
+                                         RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                        { x }, { hidden });
         op_back = cast(b, hidden, x);
@@ -138,45 +139,27 @@ struct BailingMtpExl3 {
      * its all_reduce too if op_arn resolves). Writes the normed hidden directly into `hidden`.
      * Keep op_head without Exl3Aq because lm_head may use r16 row order (nt.c refuses r16 + aq past T > 8). */
     int declare_head(RadBuilder* b, Names& nm, rad_buf delta = 0) {
+        const int64_t head_max = std::min(g.max_logit_rows, g.max_tok);
         op_norm = rmsnorm(b, norm, x, hidden);
         if (delta) {
             op_add = rw(b,
                         RAD_OP(b, "add",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
-                                          RAD_STR("dtype", "bf16")),
+                                          RAD_STR("dtype", g.dtype)),
                                RAD_NOWEIGHTS),
                         { x, delta }, { x });
-            if (exl3_fuse_on(EXL3_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm")) {
-                const rad_op o = RAD_OP(b, "add_rmsnorm",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
-                                                   RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
-                                                   RAD_F64("wadd", g.wadd)),
-                                        RAD_WEIGHTS(norm));
-                if (o && rad_op_resolved(b, o))
-                    op_addnorm = rw(b, o, { x, delta }, { x, hidden });
-            }
-            if (g.world == 2 && exl3_fuse_on(EXL3_FUSE_ADDNORM) &&
-                rad_op_declared(b, "ar_rmsnorm")) {
-                const rad_op o = RAD_OP(b, "ar_rmsnorm",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
-                                                   RAD_F64("eps", g.eps),
-                                                   RAD_INT("world_size", g.world),
-                                                   RAD_STR("dtype", "bf16"),
-                                                   RAD_F64("wadd", g.wadd)),
-                                        RAD_WEIGHTS(norm));
-                if (o && rad_op_resolved(b, o))
-                    op_arn = rw(b, o, { delta, x }, { delta, x, hidden });
-            }
+            op_addnorm = decl_addnorm_to(b, g, g.wadd, norm, x, delta, hidden);
+            op_arn = decl_ar_rmsnorm(b, g, norm, delta, x, hidden);
         }
         if (w.head->is_exl3) {
-            op_head = decl_exl3_proj(b, g.max_logit_rows, w.head_vocab, width, g.dtype, *w.head,
+            op_head = decl_exl3_proj(b, head_max, w.head_vocab, width, g.dtype, *w.head,
                                      hidden, w.logits);
         } else {
             op_head = rw(b,
                          RAD_OP(b, "logits_gemm",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                           RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", width),
-                                           RAD_STR("dtype", "bf16")),
+                                RAD_PARAMS(RAD_RANGE("M", 1, head_max),
+                                           RAD_INT("n_vocab", w.head_vocab), RAD_INT("n_embd", width),
+                                           RAD_STR("dtype", g.dtype)),
                                 RAD_WEIGHTS(w.head->w_bf16)),
                          { hidden }, { w.logits });
         }
@@ -232,7 +215,8 @@ struct BailingMtpExl3 {
             if (head_sharded) {
                 op_dgather = rw(b, RAD_OP(b, "all_gather",
                                           RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                     RAD_INT("numel", g.max_seqs * kCoupleR * 2),
+                                                     RAD_RANGE("numel", kCoupleR * 2,
+                                                               g.max_seqs * kCoupleR * 2),
                                                      RAD_STR("dtype", "f32"),
                                                      RAD_INT("row", kCoupleR * 2)),
                                           RAD_NOWEIGHTS),
@@ -307,6 +291,10 @@ struct BailingMtpExl3 {
             return;
         }
         const int64_t L = head_rows(batch);
+        if (w.coupled && (!batch->seq_ids || L < 1 || L > g.max_seqs || batch->n_seq > g.max_seqs)) {
+            rad_step_fail(c, "bailing_exl3 MTP coupled step requires seq_ids within max_seqs");
+            return;
+        }
         if (delta && op_arn && ar_wire_is_exact(g, L)) {
             RAD_ISSUE_N(c, op_arn, L, brows(delta, L), brows(x, L), RAD_W(norm), brows(hidden, L));
         } else if (delta && pend && op_addnorm) {
@@ -322,7 +310,7 @@ struct BailingMtpExl3 {
             if (head_sharded) {
                 RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(didx, L), brows(dval, L),
                             brows(dpairs, L));
-                RAD_ISSUE(c, op_dgather, brows(dpairs, L), brows(dgath, L));
+                RAD_ISSUE_N(c, op_dgather, L * kCoupleR * 2, brows(dpairs, L), brows(dgath, L));
                 RAD_ISSUE_N(c, op_dmerge, L, brows(dgath, L), brows(didx, L), brows(dval, L));
             } else {
                 RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(didx, L), brows(dval, L),
@@ -340,12 +328,14 @@ private:
         return rw(b,
                   RAD_OP(b, "rmsnorm",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", width),
-                                    RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                                    RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                    RAD_STR("dtype", g.dtype)),
                          RAD_WEIGHTS(gain)),
                   { in }, { out_buf });
     }
     rad_op cast(RadBuilder* b, rad_buf in, rad_buf out_buf) const {
-        return cast_op(b, g.max_tok, width, "bf16", "bf16", in, out_buf);
+        return cast_op(b, std::min(g.max_logit_rows, g.max_tok), width, g.dtype, g.dtype,
+                       in, out_buf);
     }
 };
 

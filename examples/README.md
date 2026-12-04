@@ -1,21 +1,43 @@
 # Ready-to-Use Serving Examples
 
-Copy the YAML file for your model family, update the `model:` path (and `tp:` / `max-model-len:` for your GPUs), and run stock Radiance `v2.4.1` with `RADIANCE_HOME` pointing to your installed `radiance-exl3-oot` plugin directory.
+Copy the YAML file for your model family, update `model:` (and `tp:` / `max-model-len:` for your GPUs), and run unmodified stock Radiance `v2.4.1`.
 
-| File | Model Family | Kernel Order | Notes |
-|---|---|---|---|
-| `hy4-flash-tp2.yaml` | Tencent Hy4-flash EXL3 (TP2) | `libr4d_hy4flash,libr4d,libavx,exl3i,spechub` | Set `RADIANCE_HY4_ENGRAM_EPS=f32`; X-07 `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-window: fixed`, `draft-verify: traversal`, `draft-coupling: on`), `max-num-seqs: 8`, `expert-profile` |
-| `hy4-flash-tp4.yaml` | Tencent Hy4-flash EXL3 (TP4) | `libr4d_hy4flash,libr4d,libavx,exl3i,spechub` | 4x 32 GiB `all_vram` config for `m410` / `m450`; X-07 `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-window: fixed`, `draft-verify: traversal`, `draft-coupling: on`), `max-num-seqs: 8` |
-| `qwen35-moe-tp2.yaml` | Qwen3.5 MoE / Ornith EXL3 | `libr4d,libavx,exl3i` | Works on TP1/TP2/TP4 with MTP or DFlash2 drafters and vision tower |
-| `gemma4-tp2.yaml` | Gemma 4 Dense / 26B-A4B MoE EXL3 | `libr4d,libavx,exl3i` | Preserves BF16 vision and audio towers |
-| `ling-air-vl-tp2.yaml` | Ling-3.0 / LingSante Air VL EXL3 | `libr4d,libavx,exl3i` | Supports TP2, EXL3 shared experts, fused KDA, serial MTP, and Air VL vision tower |
-| `nemotronh-tp2.yaml` | Nemotron-H / Bolt 74B-A9B EXL3 | `libr4d,libavx,exl3i` | Hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) |
-| `ripple-65b-tp2.yaml` | Ricursive Ripple-65B-Preview EXL3 | `libr4d,libr4d_ricursive,libavx,exl3i,spechub` | Hybrid 4:1 GQA10 + ValRes + gated attention + DFlash2 (`num-speculative-tokens: auto`, `draft-window: adaptive`) |
-
-## Example Launch (Hy4-flash EXL3)
+For an unpacked release tarball, set a dual-path `RADIANCE_HOME` so stock Radiance loads your OOT plugins ahead of the stock plugins:
 
 ```bash
-RADIANCE_HY4_ENGRAM_EPS=f32 \
-RADIANCE_HOME=/path/to/radiance_home \
+RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+  radiance --config examples/gemma4-tp2.yaml
+```
+
+If you built from source with `./install.sh` (which links stock plugins into one directory), pass that single directory in `RADIANCE_HOME`:
+
+```bash
+RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
+```
+
+## Serving Configs
+
+Delta kernel plugins (`libr4d_hy4flash`, `libr4d_ricursive`) always come first in `server.kernels`, ahead of stock `libr4d`, `libavx`, `exl3i`, and `spechub`.
+
+| File | Model Family | Kernel Order | Defaults and Notes |
+|---|---|---|---|
+| [`hy4-flash-tp2.yaml`](hy4-flash-tp2.yaml) | Tencent Hy4-flash EXL3 (TP2) | `libr4d_hy4flash,libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: wht6`, `max-num-seqs: 8`, `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-window: fixed`, `draft-coupling: on`, `draft-verify: traversal`), `mm-max-patches: 0`, `override-chat-template`, `expert-profile`; `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` |
+| [`hy4-flash-tp4.yaml`](hy4-flash-tp4.yaml) | Tencent Hy4-flash EXL3 (TP4) | `libr4d_hy4flash,libr4d,libavx,exl3i,spechub` | `tp: 4`, `p2p: on`, `tp-wire: wht6`, `placement: all_vram`, `max-num-seqs: 8`, `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-window: fixed`, `draft-coupling: on`, `draft-verify: traversal`), `mm-max-patches: 0`, `override-chat-template`; `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` |
+| [`qwen35-moe-tp2.yaml`](qwen35-moe-tp2.yaml) | Qwen3.5 MoE / Ornith EXL3 | `libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: wht6`, `max-num-seqs: 8`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, optional MTP or DFlash2 speculation hints (`draft-coupling: on` refused on DFlash1), BF16 vision tower |
+| [`gemma4-tp2.yaml`](gemma4-tp2.yaml) | Gemma 4 Dense / 26B-A4B MoE EXL3 | `libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: wht6`, `max-num-seqs: 8`, `kv-cache-dtype: i8`, `max-model-len: 131072` (optional `262144` for 26B-A4B), DFlash2 `draft-coupling: on` vs DFlash1/assistant refusal, BF16 vision and audio towers |
+| [`ling-air-vl-tp2.yaml`](ling-air-vl-tp2.yaml) | Ling-3.0 / LingSante Air VL EXL3 | `libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: exact` (TP2 fused `ar_rmsnorm` vs `wht6`), `max-num-seqs: 8`, `kv-cache-dtype: bf16` (required on stock `v2.4.1`, Issue #9), serial MTP hints, Air VL vision tower |
+| [`nemotronh-tp2.yaml`](nemotronh-tp2.yaml) | Nemotron-H / Bolt 74B-A9B EXL3 | `libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: wht6`, `max-num-seqs: 8`, `kv-cache-dtype: bf16` (or `i8` for NoPE attention KV), uncoupled LiLiCorr hints (`draft-coupling: on` refused), optional C-RADIO vision tower |
+| [`ripple-65b-tp2.yaml`](ripple-65b-tp2.yaml) | Ricursive Ripple-65B-Preview EXL3 | `libr4d_ricursive,libr4d,libavx,exl3i,spechub` | `tp: 2`, `p2p: on`, `tp-wire: exact` (or `wht6`), `max-num-seqs: 8`, `kv-cache-dtype: i8`, DFlash2 (`num-speculative-tokens: auto`, `draft-window: adaptive`, depth 15 uncoupled), `<think>` reasoning, stock `v2.4.1` Hermes tool-call boundary |
+
+## Hy4-flash Chat Template (`hy4-chat-template.jinja`)
+
+Stock Radiance `v2.4.1` (`core/text/minja`) does not implement Python `str.format()`, which the default Hy4-flash checkpoint chat template uses. [`hy4-chat-template.jinja`](hy4-chat-template.jinja) reproduces the same prompt format with Jinja `~` concatenation so `/v1/chat/completions`, thinking, and tool calls work on stock `v2.4.1`.
+
+`hy4-flash-tp2.yaml` and `hy4-flash-tp4.yaml` set `override-chat-template: examples/hy4-chat-template.jinja`, which resolves relative to the repository root or an unpacked release tarball root. If you launch `radiance` from another working directory, update `override-chat-template` to `/path/to/hy4-chat-template.jinja`.
+
+## Example Launch (Hy4-flash EXL3, Unpacked Release Tarball)
+
+```bash
+RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
   radiance --config examples/hy4-flash-tp2.yaml
 ```

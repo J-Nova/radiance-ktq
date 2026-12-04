@@ -565,6 +565,7 @@ struct MoeQEXL3 {
     mutable bool         calib_dne_failed = false;
     void calib_experts_pass(RadCtx* c_, int64_t slots) const;
     rad_op op_sgate = 0;
+    bool   has_shared = false;
     rad_op op_combine = 0; /* BF16 inputs, FP32 addition, one BF16 rounding */
     rad_op op_moe_ar = 0, op_shared_ar = 0;
     rad_op op_ar = 0, op_add = 0;
@@ -626,9 +627,17 @@ struct MoeQEXL3 {
     struct Beside {
         void (*fn)(RadCtx*, void*) = nullptr;
         void* arg = nullptr;
+        rad_op     op_pf = 0;
+        rad_weight pf_w  = 0;
+        int64_t    pf_h  = 1;
     };
+    /* Optional pre-AR weight prefetch (decl_prefetch, rad_arch.h) issued immediately before op_ar. */
+    rad_op     op_pf = 0;
+    rad_weight pf_w  = 0;
     void step(RadCtx* c, const RadBatch* batch, const Beside& beside,
               const SideOps* side = nullptr) const;
+    void step(RadCtx* c, const RadBatch* batch, const Beside* beside,
+              const SideOps* side) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
     void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr,
@@ -953,40 +962,29 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             break;
         }
+        if (c.expert_exl3i) {
+            if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
+                fprintf(stderr, "radiance: layer %d's EXL3-V3 experts require even width shards or whole experts; "
+                                "uneven column slices are unsupported\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (c.n_ff_exp % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP) {
+                fprintf(stderr, "radiance: an expert is %lldx%lld per rank, which is not a whole number "
+                                "of %dx%d scale blocks\n",
+                        (long long)c.n_ff_exp, (long long)g.n_embd, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+                return RAD_E_INVAL;
+            }
+            const bool ep_probe = c.n_expert != c.n_expert_all;
+            if (!ep_probe && g.world > 1 && c.n_ff_exp > INT64_MAX / g.world) return RAD_E_INVAL;
+            const int64_t F_full = ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world;
+            RAD_ARCH_TRY(exl3_bank.probe(b, nm, l, ne, g.n_embd, F_full, c.ungated != 0,
+                                         [this](int64_t e) { return gid(e); }));
+        } else {
         for (int64_t e = 0; e < ne; ++e) {
             RadEncoding enc[2]{};
             int fe[2];
             const char* names[2];
             fmt_of(e, enc, fe, names);
-            if (fe[0] == 15 && fe[1] == 15 && want == 15) {
-                /* One rate and codebook per projection across the layer's experts (a table of experts
-                 * takes one encoding); gate_up stacked (suh.1), down not. */
-                for (int i = 0; i < 2; ++i) {
-                    int m = 0, cb = 0, st = 0;
-                    int64_t er = 0, ec = 0;
-                    const int want_st = (i == 0 && !c.ungated) ? 1 : 0;
-                    if (exl3i_encoding_read(&enc[i], &m, &cb, &st, &er, &ec) != RAD_OK || st != want_st) {
-                        char en[256];
-                        rad_enc_format(&enc[i], en, sizeof en);
-                        fprintf(stderr, "radiance: '%s' is %s, which the EXL3-V3 expert ops do not read (a %s "
-                                        "projection in natural row order, a rate and codebook the format has)\n",
-                                names[i], en, i ? "plain down" : (c.ungated ? "plain up" : "stacked gate_up"));
-                        return RAD_E_DTYPE;
-                    }
-                    if (!exl3_bank.m[i]) {
-                        exl3_bank.m[i] = m;
-                        exl3_bank.cb[i] = exl3i_codebook_name(cb);
-                        exl3i_rate_str(m, exl3_bank.rate[i]);
-                    } else if (m != exl3_bank.m[i] || std::strcmp(exl3i_codebook_name(cb), exl3_bank.cb[i]) != 0) {
-                        char r[16];
-                        fprintf(stderr, "radiance: '%s' is %s/k%s and the layer's first expert %s/k%s; one "
-                                        "table of experts takes one encoding\n", names[i],
-                                exl3i_codebook_name(cb), exl3i_rate_str(m, r), exl3_bank.cb[i], exl3_bank.rate[i]);
-                        return RAD_E_DTYPE;
-                    }
-                }
-                continue;
-            }
             /* One GGUF type per projection across the layer's experts: the first expert's sets it,
              * every other must match (a table of experts takes one type). */
             if (want == 13 && fe[0] == 13 && fe[1] == 13) {
@@ -1023,6 +1021,7 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                             "plain bf16 is served beside it.\n", names[i], en,
                     kServed[fmt[i]] ? kServed[fmt[i]] : kServed8[fmt[i]]);
             return RAD_E_DTYPE;
+        }
         }
     }
     n_reg = ne - (int64_t)prot.size();
@@ -1786,6 +1785,7 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (!op_gather) return RAD_E_INVAL;
 
     /* ---- the shared expert. Ordinary dense linears over the same normed input. */
+    has_shared = shared;
     if (shared) {
         /* The shared arm runs concurrently with the routed GEMMs, so its buffers are excluded from
          * sharing (rad_buf_concurrent). Otherwise the linear order would allow `sgu` over `egu`,
@@ -1854,8 +1854,10 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         if (!w.sff.q || sh_limit>0 || (sh_down.reads_x && !(w.sff.q8_fed && sh_down.probed_i8)))
             RAD_ARCH_TRY(rad_buf_concurrent(b, w.sff.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.sout));
-        RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
-        sgate_concurrent = true;
+        if (w.sgate) {
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w.sgate));
+            sgate_concurrent = true;
+        }
         if (!sh_gate_up.mapped) {
             RAD_ARCH_TRY(map_linear(b, gu_wn, { shared_gate, shared_up }));
             sh_gate_up.mapped = true;
@@ -1921,22 +1923,28 @@ inline int MoeQEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
         if (c.shared_ungated) {
-            op_sgate = rw(b, RAD_OP(b, "fill",
-                             RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", 1),
-                                        RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0)),
-                             RAD_NOWEIGHTS),
-                         {}, {w.sgate});
+            if (w.sgate) {
+                op_sgate = rw(b, RAD_OP(b, "fill",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", 1),
+                                            RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0)),
+                                 RAD_NOWEIGHTS),
+                             {}, {w.sgate});
+                if (!op_sgate) return RAD_E_INVAL;
+            } else if (!separate_fp32_combine) {
+                return RAD_E_INVAL;
+            }
         } else {
-        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate_shexp.weight", l), src.shared_gate));
-        w_sgate = decl_w(b, nm.f("blk.%d.ffn_gate_shexp.weight", l), RAD_BF16, {1, g.n_embd},
-                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-        op_sgate = rw(b, RAD_OP(b, "gemm_nt",
-                         RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", 1),
-                                    RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(w_sgate)),
-                     {w.h.x}, {w.sgate});
+            if (!w.sgate) return RAD_E_INVAL;
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_gate_shexp.weight", l), src.shared_gate));
+            w_sgate = decl_w(b, nm.f("blk.%d.ffn_gate_shexp.weight", l), RAD_BF16, {1, g.n_embd},
+                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+            op_sgate = rw(b, RAD_OP(b, "gemm_nt",
+                             RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", 1),
+                                        RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_sgate)),
+                         {w.h.x}, {w.sgate});
+            if (!w_sgate || !op_sgate) return RAD_E_INVAL;
         }
-        if ((!c.shared_ungated && !w_sgate) || !op_sgate) return RAD_E_INVAL;
     }
 
     if (separate_fp32_combine) {
@@ -2153,9 +2161,9 @@ inline void MoeQEXL3::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
      * reads no ones plane. At TP1 an ungated folded gather does, unless the caller prepared the
      * whole step's ones plane once (shared_one_external). */
     if (!gate_done && c.shared_ungated) {
-        if (gfold && !c.shared_one_external)
+        if (gfold && !c.shared_one_external && op_sgate)
             RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.sgate, r0, rows, 1));
-    } else if (!gate_done) {
+    } else if (!gate_done && op_sgate) {
         RAD_ISSUE_N(c_, op_sgate, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_sgate),
                     brow_slice(w.sgate, r0, rows, 1));
     }
@@ -2183,7 +2191,7 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
-    const bool shared = op_sgate != 0;
+    const bool shared = has_shared;
 
     if (!ext_in) nq_h.step(c_, T, r0, rows);
 
@@ -2456,9 +2464,18 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
                         gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                         brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
     }
-    if (op_moe_ar)
+    auto issue_pre_ar_pf = [&]() {
+        if (r0 != 0) return;
+        if (beside && beside->op_pf && beside->pf_w)
+            prefetch_beside(c_, beside->op_pf, beside->pf_w, beside->pf_h);
+        else if (op_pf && pf_w)
+            prefetch_beside(c_, op_pf, pf_w, T);
+    };
+    if (op_moe_ar) {
+        issue_pre_ar_pf();
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);
+    }
     if (op_shared_ar)
         RAD_ISSUE_N(c_, op_shared_ar, rows * g.n_embd,
                     brow_slice(w.sout, r0, rows, g.n_embd), RAD_NONE);
@@ -2469,7 +2486,10 @@ inline void MoeQEXL3::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool
 
     /* A write that takes the all-reduce does it once for the whole step, deciding on T, so this
      * pass must ask with T, not its own rows. */
-    if (own_ar && issues_ar(T, rows)) issue_ar(c_, r0, rows, false);
+    if (own_ar && issues_ar(T, rows)) {
+        if (!op_moe_ar) issue_pre_ar_pf();
+        issue_ar(c_, r0, rows, false);
+    }
     if (op_add)
         RAD_ISSUE_N(c_, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
                     brow_slice(w.h.x, r0, rows, g.n_embd),
@@ -2520,10 +2540,20 @@ inline void MoeQEXL3::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     calib_dne.add(staging);
 }
 
-inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const SideOps* side) const {
+inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const Beside* beside,
+                           const SideOps* side) const {
     const int32_t* const vl_mask = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
+    Beside merged{};
+    const Beside* eff_beside = beside;
+    if (op_pf && pf_w && (!beside || !beside->op_pf)) {
+        if (beside) merged = *beside;
+        merged.op_pf = op_pf;
+        merged.pf_w = pf_w;
+        merged.pf_h = (batch->phase == RAD_PHASE_DECODE && T <= 32) ? 1 : INT64_MAX;
+        eff_beside = &merged;
+    }
     if (cut && T > c.rows) {
         /* A checkpoint inside a step wider than a pass: the passes start again at the checkpoint
          * (as HyperConn::read_pieces does), so the rows before it are passed as a chunk ending
@@ -2532,7 +2562,7 @@ inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const SideOps* sid
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, nullptr, vl_mask, nullptr);
+                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, eff_beside, vl_mask, nullptr);
         }
         route_report(c_);
         return;
@@ -2540,12 +2570,16 @@ inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const SideOps* sid
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     const int32_t* const split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T, nullptr, vl_mask, split_tok, side);
+    step_rows(c_, T, eff_beside, vl_mask, split_tok, side);
+}
+
+inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const SideOps* side) const {
+    step(c_, batch, nullptr, side);
 }
 
 inline void MoeQEXL3::step(RadCtx* c_, const RadBatch* batch, const Beside& beside,
                            const SideOps* side) const {
-    step_rows(c_, batch->n_tok, &beside, batch->vl_mask, nullptr, side);
+    step(c_, batch, &beside, side);
 }
 
 inline void MoeQEXL3::step_rows(RadCtx* c_, int64_t T, const Beside* beside,

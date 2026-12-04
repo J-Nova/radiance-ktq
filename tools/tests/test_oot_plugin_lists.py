@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""CPU unit tests for OOT plugin list consistency and audit filename safety."""
+
+import re
+import shlex
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+VERIFY_OOT = TOOLS_DIR / "verify_oot.sh"
+SMOKE_DOCKER = TOOLS_DIR / "smoke_docker_oot.sh"
+PACKAGE_RELEASE = TOOLS_DIR / "package_release.sh"
+
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import chain_scalar_audit_oot  # noqa: E402
+
+PLUGIN_PATH_RE = re.compile(r"^(kernels|quantizers|architectures)/[A-Za-z0-9_.-]+\.so$")
+
+
+def _parse_for_rel_blocks(text: str) -> list[list[str]]:
+    lines = text.splitlines()
+    blocks: list[list[str]] = []
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].split("#", 1)[0].strip()
+        if stripped.startswith("for rel in"):
+            items: list[str] = []
+            while idx < len(lines):
+                line = lines[idx]
+                part = line.split("#", 1)[0].strip()
+                if part:
+                    for tok in shlex.split(part.replace("\\", " ")):
+                        tok = tok.rstrip(";")
+                        if PLUGIN_PATH_RE.match(tok):
+                            items.append(tok)
+                if "; do" in line or part == "do":
+                    break
+                idx += 1
+            blocks.append(items)
+        idx += 1
+    return blocks
+
+
+def _parse_smoke_plugins(text: str) -> list[str]:
+    m = re.search(r"OOT_PLUGINS=\(\s*(.*?)\s*\)", text, re.DOTALL)
+    if not m:
+        raise AssertionError("OOT_PLUGINS array not found in smoke_docker_oot.sh")
+    items: list[str] = []
+    for tok in shlex.split(m.group(1)):
+        if PLUGIN_PATH_RE.match(tok):
+            items.append(tok)
+    return items
+
+
+class TestOotPluginLists(unittest.TestCase):
+    def test_plugin_lists_match_across_tools(self) -> None:
+        verify_text = VERIFY_OOT.read_text(encoding="utf-8")
+        smoke_text = SMOKE_DOCKER.read_text(encoding="utf-8")
+        package_text = PACKAGE_RELEASE.read_text(encoding="utf-8")
+
+        verify_blocks = _parse_for_rel_blocks(verify_text)
+        self.assertEqual(len(verify_blocks), 3, "Expected 3 'for rel in' blocks in verify_oot.sh")
+        verify_base, verify_hip_expect, verify_hip_fallback = verify_blocks
+
+        self.assertEqual(
+            verify_hip_expect,
+            verify_hip_fallback,
+            "HIP plugin loops in verify_oot.sh must stay aligned",
+        )
+        verify_all = verify_base + verify_hip_expect
+        smoke_all = _parse_smoke_plugins(smoke_text)
+        package_blocks = _parse_for_rel_blocks(package_text)
+        self.assertEqual(len(package_blocks), 1, "Expected 1 'for rel in' block in package_release.sh")
+        package_all = package_blocks[0]
+
+        self.assertGreater(len(verify_all), 0)
+        self.assertEqual(len(verify_all), len(set(verify_all)), "Duplicate plugin in verify_oot.sh")
+        self.assertEqual(len(smoke_all), len(set(smoke_all)), "Duplicate plugin in smoke_docker_oot.sh")
+        self.assertEqual(len(package_all), len(set(package_all)), "Duplicate plugin in package_release.sh")
+
+        self.assertEqual(set(verify_all), set(smoke_all))
+        self.assertEqual(set(verify_all), set(package_all))
+
+    def test_smoke_docker_uses_dynamic_plugin_count(self) -> None:
+        smoke_text = SMOKE_DOCKER.read_text(encoding="utf-8")
+        self.assertIn("${#OOT_PLUGINS[@]} OOT plugins active", smoke_text)
+        self.assertNotRegex(smoke_text, r"\b\d+\s+OOT plugins active")
+
+    def test_smoke_docker_dry_run_reports_plugin_count(self) -> None:
+        smoke_all = _parse_smoke_plugins(SMOKE_DOCKER.read_text(encoding="utf-8"))
+        res = subprocess.run(
+            ["bash", str(SMOKE_DOCKER), "--dry-run"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(f"Required OOT plugins ({len(smoke_all)}):", res.stdout)
+
+    def test_chain_scalar_audit_prefixes_plugin_dir(self) -> None:
+        hy4_s = chain_scalar_audit_oot.unit_asm_name(
+            "/src/plugins/libr4d_hy4flash/r4d_rows.hip"
+        )
+        ric_s = chain_scalar_audit_oot.unit_asm_name(
+            "/src/plugins/libr4d_ricursive/r4d_rows.hip"
+        )
+        self.assertNotEqual(hy4_s, ric_s)
+        self.assertEqual(hy4_s, "libr4d_hy4flash_r4d_rows.hip.s")
+        self.assertEqual(ric_s, "libr4d_ricursive_r4d_rows.hip.s")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -40,18 +40,46 @@ inline int64_t exl3_qk_rows(const rad::arch::Geom& g) { return g.max_tok < 64 ? 
  * (qwen35_fp8's rope_table_rows) */
 inline int64_t exl3_rope_rows(const rad::arch::Geom& g) { return g.max_ctx + (g.max_spec > 0 ? (int64_t)g.max_spec : 0) + 1; }
 
-/* add_rmsnorm over the residual stream x with the block output h as the addend, the norm written to h (the add
- * reads its row of h before the norm writes it, thread by thread: r4d_model_bf16.hip add_rmsnorm_body). 0 when the
- * fusion is off or no library resolves it. */
-inline rad_op decl_addnorm(RadBuilder* b, const rad::arch::Geom& g, double wadd, rad_weight w_norm, rad_buf x,
-                           rad_buf h) {
+/* add_rmsnorm over the residual stream x with the block output h as the addend, writing the normed output to
+ * dst_norm (which may equal h or another buffer). 0 when the fusion is off or no library resolves it. */
+inline rad_op decl_addnorm_to(RadBuilder* b, const rad::arch::Geom& g, double wadd, rad_weight w_norm, rad_buf x,
+                              rad_buf h, rad_buf dst_norm) {
     if (!exl3_fuse_on(EXL3_FUSE_ADDNORM) || !rad_op_declared(b, "add_rmsnorm")) return 0;
     const rad_op o = RAD_OP(b, "add_rmsnorm",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd), RAD_F64("eps", g.eps),
                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", wadd)),
                             RAD_WEIGHTS(w_norm));
     if (!o || !rad_op_resolved(b, o)) return 0;
-    return rad::arch::rw(b, o, { x, h }, { x, h });
+    if (dst_norm == x) return rad::arch::rw(b, o, { x, h }, { x });
+    return rad::arch::rw(b, o, { x, h }, { x, dst_norm });
+}
+
+/* add_rmsnorm over the residual stream x with the block output h as the addend, the norm written to h (the add
+ * reads its row of h before the norm writes it, thread by thread: r4d_model_bf16.hip add_rmsnorm_body). 0 when the
+ * fusion is off or no library resolves it. */
+inline rad_op decl_addnorm(RadBuilder* b, const rad::arch::Geom& g, double wadd, rad_weight w_norm, rad_buf x,
+                           rad_buf h) {
+    return decl_addnorm_to(b, g, wadd, w_norm, x, h, h);
+}
+
+/* TP2 exact-wire fused all_reduce + optional residual add + rmsnorm (libr4d ar_rmsnorm).
+ * Returns 0 when world != 2, EXL3_FUSE_ADDNORM is disabled, or no loaded library resolves it. */
+inline rad_op decl_ar_rmsnorm(RadBuilder* b, const rad::arch::Geom& g, rad_weight w_norm, rad_buf msg,
+                              rad_buf res, rad_buf out) {
+    if (g.world != 2 || !exl3_fuse_on(EXL3_FUSE_ADDNORM) || !rad_op_declared(b, "ar_rmsnorm"))
+        return 0;
+    const rad_op o = RAD_OP(b, "ar_rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                       RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w_norm));
+    if (!o || !rad_op_resolved(b, o)) return 0;
+    if (res) {
+        if (out == msg || out == res) return rad::arch::rw(b, o, { msg, res }, { msg, res });
+        return rad::arch::rw(b, o, { msg, res }, { msg, res, out });
+    }
+    if (out == msg) return rad::arch::rw(b, o, { msg }, { msg });
+    return rad::arch::rw(b, o, { msg }, { msg, out });
 }
 
 /* A block's input norm. `pend`: the previous block left its residual add (x += h) to this one -- folded into
@@ -62,12 +90,12 @@ inline const Exl3Aq* issue_in_norm(RadCtx* c, int64_t T, bool pend, rad_op op_ad
                                    const Exl3Aq& aq, rad_buf x, rad_buf h, rad_weight w_norm) {
     using rad::arch::brows;
     if (pend && (aq.takes(T) ? !aq.res_at(T) : !op_addnorm)) {
-        RAD_ISSUE(c, op_add, brows(x, T), brows(h, T), brows(x, T));
+        RAD_ISSUE_N(c, op_add, T, brows(x, T), brows(h, T), brows(x, T));
         pend = false;
     }
     if (const Exl3Aq* s = aq.issue(c, T, pend)) return s;
-    if (pend) RAD_ISSUE(c, op_addnorm, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
-    else      RAD_ISSUE(c, op_norm, brows(x, T), RAD_W(w_norm), brows(h, T));
+    if (pend) RAD_ISSUE_N(c, op_addnorm, T, brows(x, T), brows(h, T), RAD_W(w_norm), brows(h, T));
+    else      RAD_ISSUE_N(c, op_norm, T, brows(x, T), RAD_W(w_norm), brows(h, T));
     return nullptr;
 }
 
