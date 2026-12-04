@@ -96,7 +96,10 @@ struct Dflash2Ricursive {
          * `dflash.fc.weight`'s name map. */
         bool    act_i8    = false;
         int64_t act_g8    = RAD_SCALE_GROUP;
-        bool    fc_mapped = false;
+        bool    fc_mapped   = false;
+        bool    fuse_qk     = true;
+        bool    fuse_norm_q = true;
+        bool    fuse_gated  = true;
         int64_t steps() const { return block - 1; }
         int64_t nodes() const { return tree && tree_nodes > 0 ? tree_nodes : steps(); }
         int64_t ng(int64_t n_embd) const { return group ? n_embd / group : 0; }
@@ -174,7 +177,7 @@ struct Dflash2Ricursive {
     Wire    w{};
     int     first_layer = 0;   /* absolute, for the KV group's layer_slot lookup */
     int64_t qrows = 0, crows = 0, srows = 0;
-    int64_t gated_rows = 0;    /* the band op_gug was declared over; 0 when there is no fold */
+    int64_t gated_rows[MAX_LAYERS] = {}; /* per-layer band op_gug was declared over; 0 if none */
     rad_kvgroup kv = 0;
     /* Optional second KV group for full_layer drafter layers (splits sliding vs full KV pools). */
     rad_kvgroup kv_full = 0;
@@ -214,9 +217,10 @@ struct Dflash2Ricursive {
     rad_weight w_fcp[MAX_LAYERS] = {}, w_fcb[MAX_LAYERS] = {};
 
     /* context-pass ops */
-    rad_op op_cfc = 0, op_cnorm = 0, op_crope = 0, op_cstore = 0;
+    rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
+    rad_op op_cqkr[MAX_LAYERS] = {};   /* fused k-norm + rope + kv_store (n_head = 0, v_norm = 0) */
 
     /* Activation quantisers, one per activation that feeds a linear. Weightless, so one declaration
      * serves every layer; ops with weights are per layer because a weight's prefetch interval
@@ -232,6 +236,7 @@ struct Dflash2Ricursive {
     rad_op op_qp[MAX_LAYERS] = {}, op_kp[MAX_LAYERS] = {}, op_vp[MAX_LAYERS] = {};
     rad_op op_op[MAX_LAYERS] = {};
     rad_op op_qn[MAX_LAYERS] = {}, op_kn[MAX_LAYERS] = {};
+    rad_op op_qkr[MAX_LAYERS] = {};    /* fused q/k-norm + rope + kv_store (v_norm = 0) */
     rad_op op_gu[MAX_LAYERS] = {}, op_dn[MAX_LAYERS] = {};
     rad_op op_gug[MAX_LAYERS] = {};   /* the gate_up|silu|quant fold; 0 when nothing serves it */
     rad_op op_aconv[MAX_LAYERS] = {}, op_fconv[MAX_LAYERS] = {};
@@ -477,6 +482,7 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     }
 
     /* ---------------------------------------------------------------- per-layer weights */
+    bool gu_iqr[MAX_LAYERS] = {};
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         RAD_ARCH_TRY(map_copy(b, nm.f("dflash.blk.%d.attn_norm.weight", i),
@@ -525,12 +531,22 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
         RAD_ARCH_TRY(w_o[i].declare(b, nm, nm.f("dflash.blk.%d.attn_output", i), g.n_embd, qd,
                                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_COL, grp_layer(first_layer + i),
                                     { nm.ckpt("%s.layers.%d.self_attn.o_proj.weight", ck, i) }));
-        RAD_ARCH_TRY(w_gu[i].declare(b, nm, nm.f("dflash.blk.%d.ffn_gate_up", i),
+        const char* const gu_base = nm.f("dflash.blk.%d.ffn_gate_up", i);
+        RAD_ARCH_TRY(w_gu[i].declare(b, nm, gu_base,
                                      2 * g.n_ff, g.n_embd,
                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(first_layer + i),
                                      { nm.ckpt("%s.layers.%d.mlp.gate_proj.weight", ck, i),
                                        nm.ckpt("%s.layers.%d.mlp.up_proj.weight", ck, i) },
                                      { g.n_ff, g.n_ff }));
+        {
+            /* Query the exact weight name registered by DenseQ::declare (nm.f("%s.weight", base))
+             * so scoped declares (e.g. shape_probe with ctx->scope != "") hit the name map. */
+            RadEncoding gue{};
+            const W8hForm form = weight_enc(b, nm.f("%s.weight", gu_base), &gue)
+                ? linear_w8h_form(gue) : W8hForm::None;
+            gu_iqr[i] = (form == W8hForm::Zero || form == W8hForm::Table ||
+                         form == W8hForm::Grid || form == W8hForm::Trellis);
+        }
         RAD_ARCH_TRY(w_dn[i].declare(b, nm, nm.f("dflash.blk.%d.ffn_down", i), g.n_embd, g.n_ff,
                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_COL, grp_layer(first_layer + i),
                                      { nm.ckpt("%s.layers.%d.mlp.down_proj.weight", ck, i) }));
@@ -641,20 +657,36 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
     } else {
         op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.c});
     }
-    /* In place, like the per-head q/k norms below: a row's scale is computed before the row is
-     * written. */
-    op_cnorm = rw(b, RAD_OP(b, "rmsnorm",
-                     RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
-                                RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
-                                RAD_STR("dtype", g.dtype)),
-                     RAD_WEIGHTS(w_hnorm)),
-                 {w.c}, {w.c});
-    /* One quantise for all layers: every layer's k and v read the same `c`. */
-    op_qc = rw(b, RAD_OP(b, qop,
-                  RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
-                             RAD_INT("group", qgr), RAD_STR("dtype", g.dtype)),
-                  RAD_NOWEIGHTS),
-              {w.c}, {w.cq, w.cs});
+    /* Fuse context hidden_norm + activation quantizer into one launch where served
+     * (rmsnorm_had_quant_i8g for rotated int8, rmsnorm_quant_fp8 for fp8/MXFP4 with wadd == 0). */
+    if (cfg.fuse_norm_q) {
+        const char* const cnop = cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8";
+        if (!std::strcmp(g.dtype, "bf16") && (g.n_embd % qgr) == 0 &&
+            (cfg.act_i8 || g.wadd == 0.0f) && rad_op_declared(b, cnop)) {
+            const rad_op h = RAD_OP(b, cnop,
+                                    RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                               RAD_F64("eps", g.eps), RAD_INT("group", qgr),
+                                               RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                    RAD_WEIGHTS(w_hnorm));
+            if (h && rad_op_resolved(b, h)) op_cnorm_q = rw(b, h, {w.c}, {w.cq, w.cs});
+        }
+    }
+    if (!op_cnorm_q) {
+        /* In place, like the per-head q/k norms below: a row's scale is computed before the row is
+         * written. */
+        op_cnorm = rw(b, RAD_OP(b, "rmsnorm",
+                         RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                    RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                    RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(w_hnorm)),
+                     {w.c}, {w.c});
+        /* One quantise for all layers: every layer's k and v read the same `c`. */
+        op_qc = rw(b, RAD_OP(b, qop,
+                      RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                 RAD_INT("group", qgr), RAD_STR("dtype", g.dtype)),
+                      RAD_NOWEIGHTS),
+                  {w.c}, {w.cq, w.cs});
+    }
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         /* One op per weight: an op's declared weight list gives each weight its prefetch interval
@@ -784,11 +816,22 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                             RAD_WEIGHTS(w_fcp[i])),
                         {w.h}, {w.coef});
         op_gu[i] = w_gu[i].gemm(b, qrows, 2 * g.n_ff, g.n_embd, {w.h2q, w.h2s}, {w.gate_up});
-        /* The fold saves two launches and the bf16 round trip of the [T, n_ff] product; it is an
-         * fp8a8 tile, so an MXFP4 gate_up takes the pair. */
-        if (!w_gu[i].mx && !w_gu[i].w8h)
-            op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
-                                        {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows);
+        /* The fold saves two launches and the bf16 round trip of the [T, n_ff] product: fp8a8 tile
+         * for block-fp8 weights, IQR gated tile for rotated IQR weights at group 128. */
+        if (cfg.fuse_gated && rad_op_declared(b, "gemm_nt_q_gated")) {
+            if (!w_gu[i].mx && !w_gu[i].w8h) {
+                op_gug[i] = decl_gated_fold(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w, w_gu[i].s,
+                                            {w.h2q, w.h2s}, {w.ffq, w.ffs}, &gated_rows[i]);
+            } else if (!w_gu[i].mx && w_gu[i].w8h && w_gu[i].g8 == RAD_SCALE_GROUP && gu_iqr[i]) {
+                op_gug[i] = decl_gated_fold_iqr(b, qrows, 2 * g.n_ff, g.n_embd, w_gu[i].w,
+                                                w_gu[i].s, {w.h2q, w.h2s}, {w.ffq, w.ffs},
+                                                &gated_rows[i]);
+            }
+        }
+        if (op_gug[i] && !rad_op_resolved(b, op_gug[i])) {
+            op_gug[i] = 0;
+            gated_rows[i] = 0;
+        }
         op_dn[i] = w_dn[i].gemm(b, qrows, g.n_embd, g.n_ff, {w.ffq, w.ffs}, {w.h});
     }
 
@@ -854,6 +897,46 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
                      RAD_NOWEIGHTS),
                  {w.k, w.v}, {});
     if (!op_store) return RAD_E_INVAL;
+    /* Fused q/k-norm + NeoX RoPE (or rotary_dim = 0 for NoPE layers) + kv_store in one dispatch
+     * per layer for both query and context passes, all-or-none per pass. */
+    if (cfg.fuse_qk &&
+        (g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
+        !std::strcmp(g.dtype, "bf16") &&
+        (!std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8")) &&
+        !g.rope_mc && g.yarn.factor == 0.0f &&
+        rad_op_declared(b, "qkv_norm_rope_kv_store")) {
+        auto decl_qkr = [&](int64_t rows, int64_t nh, bool no_rope, rad_weight wq, rad_weight wk) {
+            RadParam ps[14] = {
+                RAD_RANGE("M", 1, rows), RAD_INT("head_dim", g.head_dim),
+                RAD_INT("n_head", nh), RAD_INT("n_head_kv", g.n_head_kv),
+                RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
+                RAD_F64("scale", g.rope_scale), RAD_STR("mode", "neox"),
+                RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype),
+                RAD_INT("v_norm", 0), RAD_INT("block_size", kv_bs),
+                RAD_STR("kv_dtype", g.kv_dtype), RAD_INT("rotary_dim", 0),
+            };
+            const rad_weight ws[2] = { wq, wk };
+            return rad_decl_op(b, "qkv_norm_rope_kv_store", ps, no_rope ? 14 : 13, ws, 2);
+        };
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            const int i = (int)l;
+            const rad_op o = decl_qkr(qrows, g.n_head, cfg.no_rope[i], w_qn[i], w_kn[i]);
+            if (!o || !rad_op_resolved(b, o)) {
+                for (int j = 0; j < i; ++j) op_qkr[j] = 0;
+                break;
+            }
+            op_qkr[i] = rw(b, o, {w.q, w.k, w.v}, {w.q, w.k});
+        }
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            const int i = (int)l;
+            const rad_op o = decl_qkr(crows, 0, cfg.no_rope[i], w_kn[i], w_kn[i]);
+            if (!o || !rad_op_resolved(b, o)) {
+                for (int j = 0; j < i; ++j) op_cqkr[j] = 0;
+                break;
+            }
+            op_cqkr[i] = rw(b, o, {w.ck, w.cv}, {w.ck});
+        }
+    }
     op_act = rw(b, RAD_OP(b, "silu_mul",
                    RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
                               RAD_STR("dtype", g.dtype)),
@@ -1148,8 +1231,13 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.c, T), RAD_NONE, w_fc.bref());
     }
-    RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
-    RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    if (op_cnorm_q) {
+        RAD_ISSUE_N(c, op_cnorm_q, T, brows(w.c, T), RAD_NONE, RAD_W(w_hnorm),
+                    brows(w.cq, T), brows(w.cs, T), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
+        RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    }
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -1160,12 +1248,18 @@ inline void Dflash2Ricursive::context(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
         RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
                     RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
-        RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
-                    brows(w.ck, T), RAD_W(w_kn[i]), brows(w.ck, T));
-        if (!cfg.no_rope[i] && op_crope)
-            RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
-        RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
-                    praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        if (op_cqkr[i]) {
+            RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
+                        praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        } else {
+            RAD_ISSUE_N(c, op_cknorm[i], T * g.n_head_kv,
+                        brows(w.ck, T), RAD_W(w_kn[i]), brows(w.ck, T));
+            if (!cfg.no_rope[i] && op_crope)
+                RAD_ISSUE_N(c, op_crope, T, brows(w.ck, T), praw(batch->positions, RAD_I32, T));
+            RAD_ISSUE_N(c, op_cstore, T, brows(w.ck, T), brows(w.cv, T),
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        }
     }
 }
 
@@ -1233,15 +1327,21 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
         const int32_t* lslot  = lkvb ? lkvb->slot_mapping : nullptr;
         const int32_t* ltable = lkvb ? lkvb->block_table  : nullptr;
         const int32_t* lused  = lkvb ? lkvb->seqused      : nullptr;
-        RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
-        RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
-                    brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
-        if (!cfg.no_rope[i] && op_qrope && op_krope) {
-            RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
-            RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
+        if (op_qkr[i]) {
+            RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                        praw(batch->positions, RAD_I32, T), RAD_W(w_qn[i]), RAD_W(w_kn[i]),
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
+        } else {
+            RAD_ISSUE_N(c, op_qn[i], T * g.n_head, brows(w.q, T), RAD_W(w_qn[i]), brows(w.q, T));
+            RAD_ISSUE_N(c, op_kn[i], T * g.n_head_kv,
+                        brows(w.k, T), RAD_W(w_kn[i]), brows(w.k, T));
+            if (!cfg.no_rope[i] && op_qrope && op_krope) {
+                RAD_ISSUE_N(c, op_qrope, T, brows(w.q, T), praw(batch->positions, RAD_I32, T));
+                RAD_ISSUE_N(c, op_krope, T, brows(w.k, T), praw(batch->positions, RAD_I32, T));
+            }
+            RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
+                        praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         }
-        RAD_ISSUE_N(c, op_store, T, brows(w.k, T), brows(w.v, T),
-                    praw(lslot, RAD_I32, T), kv_cache(lkv, first_layer + i));
         RAD_ISSUE_N(c, (cfg.full_layer[i] || cfg.layer_window[i] <= 0) ? op_attn_full : op_attn_swa,
                     batch->max_q_len,
                     brows(w.q, T), kv_cache(lkv, first_layer + i),
@@ -1268,7 +1368,7 @@ inline void Dflash2Ricursive::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
                     df_wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
         RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
-        if (op_gug[i] && T <= gated_rows) {
+        if (op_gug[i] && T <= gated_rows[i]) {
             RAD_ISSUE_N(c, op_gug[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
                         RAD_NONE);

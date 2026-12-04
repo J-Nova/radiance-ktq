@@ -32,6 +32,7 @@ int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*) {
 }
 int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_valres_lerp(const RadArgs*, RadStream)                 { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
 }
 
 namespace {
@@ -147,14 +148,15 @@ TEST(exports_match_abi_47_and_plugin_info) {
     CHECK(rad_kernel_at(rad_kernel_count()) == nullptr);
 }
 
-TEST(schemas_match_four_ricursive_ops) {
-    CHECK_EQ(rad_kernel_schema_count(), 4);
+TEST(schemas_match_five_ricursive_ops) {
+    CHECK_EQ(rad_kernel_schema_count(), 5);
 
     const RadOpSchema* ap = find_schema("attn_paged");
     const RadOpSchema* aq = find_schema("attn_paged_qrow");
     const RadOpSchema* dc = find_schema("dflash_conv");
     const RadOpSchema* vl = find_schema("valres_lerp");
-    REQUIRE(ap != nullptr && aq != nullptr && dc != nullptr && vl != nullptr);
+    const RadOpSchema* sc = find_schema("swiglu_clamped");
+    REQUIRE(ap != nullptr && aq != nullptr && dc != nullptr && vl != nullptr && sc != nullptr);
 
     /* attn_paged and attn_paged_qrow share the exact 13-param, 8-operand stock contract. */
     CHECK_EQ(ap->n_params, 13);
@@ -200,19 +202,34 @@ TEST(schemas_match_four_ricursive_ops) {
     CHECK_EQ(vl->operands[2].role, (int)RAD_OPD_WEIGHT);
     CHECK(std::strcmp(vl->operands[3].name, "out") == 0);
     CHECK_EQ(vl->operands[3].role, (int)RAD_OPD_OUT);
+
+    /* swiglu_clamped matches stock 4-param, 2-operand contract. */
+    CHECK_EQ(sc->n_params, 4);
+    CHECK_EQ(sc->n_operands, 2);
+    CHECK(std::strcmp(sc->params[0].key, "M") == 0);
+    CHECK(std::strcmp(sc->params[1].key, "n") == 0);
+    CHECK(std::strcmp(sc->params[2].key, "limit") == 0);
+    CHECK_EQ(sc->params[2].type, (int)RAD_P_F64);
+    CHECK_EQ(sc->params[2].required, (int)RAD_REQUIRED);
+    CHECK(std::strcmp(sc->params[3].key, "dtype") == 0);
+    CHECK(std::strcmp(sc->operands[0].name, "gate_up") == 0);
+    CHECK_EQ(sc->operands[0].role, (int)RAD_OPD_IN);
+    CHECK(std::strcmp(sc->operands[1].name, "y") == 0);
+    CHECK_EQ(sc->operands[1].role, (int)RAD_OPD_OUT);
 }
 
 TEST(kernel_rows_and_constraints_are_valid) {
-    CHECK_EQ(rad_kernel_count(), 6);
-    const char* expected_names[6] = {
+    CHECK_EQ(rad_kernel_count(), 7);
+    const char* expected_names[7] = {
         "attn_window_h128_gqa10_bf16kv",
         "attn_window_h128_gqa10_i8kv",
         "attn_qrow_h128_gqa10_bf16kv",
         "attn_qrow_h128_gqa10_i8kv",
         "dflash_conv_t4_g16_bf16",
         "valres_lerp_bf16",
+        "swiglu_clamped_bf16",
     };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         const RadKernelInfo* k = find_kernel(expected_names[i]);
         REQUIRE(k != nullptr);
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
@@ -307,6 +324,21 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
 
     RadParam vl_bad[] = { p_int("M", 0), p_int("hidden", 5120), p_str("dtype", "bf16") };
     CHECK_EQ(r4d_shape_valres_lerp(vl_bad, 3, 0, &d), RAD_E_UNSUPPORTED);
+
+    /* swiglu_clamped: gate_up [M, 2*n], y [M, n]. */
+    RadParam sc_p[] = { p_int("M", 16), p_int("n", 20480), p_str("dtype", "bf16") };
+    CHECK_EQ(r4d_shape_swiglu_clamped(sc_p, 3, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.rank, 2u);
+    CHECK_EQ(d.shape[0], 16LL);
+    CHECK_EQ(d.shape[1], 40960LL);
+    CHECK_EQ(r4d_shape_swiglu_clamped(sc_p, 3, 1, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 16LL);
+    CHECK_EQ(d.shape[1], 20480LL);
+    RadParam sc_bad[] = { p_int("M", 16), p_int("n", 0), p_str("dtype", "bf16") };
+    CHECK_EQ(r4d_shape_swiglu_clamped(sc_bad, 3, 0, &d), RAD_E_UNSUPPORTED);
+    RadParam sc_ovf[] = { p_int("M", 16), p_int("n", (int64_t)INT_MAX / 2 + 1), p_str("dtype", "bf16") };
+    CHECK_EQ(r4d_shape_swiglu_clamped(sc_ovf, 3, 0, &d), RAD_E_UNSUPPORTED);
 }
 
 TEST(valres_lerp_reference_matches_fp32_rtne_math) {

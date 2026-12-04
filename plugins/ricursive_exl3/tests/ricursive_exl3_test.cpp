@@ -466,10 +466,21 @@ void test_tp1_tp2_tp4_sharding() {
             };
             if (world == 1) {
                 assert(count_issued_op(v[0], "all_reduce") == 0 &&
+                       count_issued_op(v[0], "ar_rmsnorm") == 0 &&
                        count_issued_op(v[2], "all_reduce") == 0);
                 assert(count_issued_op(v[2], EXL3I_OP_RERANK) == 1);
+            } else if (world == 2) {
+                /* TP2 exact wire folds all 10 trunk attn/mlp all_reduce + post_norm pairs into ar_rmsnorm,
+                 * leaving 1 embed all_reduce on trunk and 11 all_reduce on DFlash2 query pass. */
+                assert(count_issued_op(v[0], "all_reduce") == 1 &&
+                       count_issued_op(v[0], "ar_rmsnorm") == 10 &&
+                       count_issued_op(v[2], "all_reduce") == 11);
+                assert(count_issued_op(v[2], EXL3I_OP_RERANK) == 1);
+                assert(count_issued_op(v[2], "all_gather") == 1);
+                assert(count_issued_op(v[2], "row_topk_merge") == 1);
             } else {
                 assert(count_issued_op(v[0], "all_reduce") == 11 &&
+                       count_issued_op(v[0], "ar_rmsnorm") == 0 &&
                        count_issued_op(v[2], "all_reduce") == 11);
                 assert(count_issued_op(v[2], EXL3I_OP_RERANK) == 1);
                 assert(count_issued_op(v[2], "all_gather") == 1);
@@ -565,7 +576,8 @@ void test_dflash2_ricursive() {
                                         { ver.get(), cx.get(), qp.get(), qp_lo.get() });
     CHECK_PASSES(b, v);
 
-    /* On verify pass: tapped layers (1, 3) issue add before cast tap; context issues 4 crope; query issues 8 rope. */
+    /* On verify pass: tapped layers (1, 3) issue add before cast tap; context and query fuse into
+     * 4 RoPE + 1 NoPE qkv_norm_rope_kv_store launches each (0 standalone rope). */
     int cast_taps = 0;
     for (size_t i = 0; i < v[0]->issues.size(); ++i) {
         const auto* o = b.op_of(v[0]->issues[i].op);
@@ -579,16 +591,26 @@ void test_dflash2_ricursive() {
     }
     assert(cast_taps == 2);
 
-    int cx_rope = 0, q_rope = 0;
+    int cx_qkr_rope = 0, cx_qkr_nope = 0, q_qkr_rope = 0, q_qkr_nope = 0;
     for (const auto& is : v[1]->issues) {
         const auto* o = b.op_of(is.op);
-        if (o && o->op == "rope") ++cx_rope;
+        if (o && o->op == "qkv_norm_rope_kv_store") {
+            const RecParam* rd = param_of(*o, "rotary_dim");
+            if (rd && rd->ival == 0) ++cx_qkr_nope;
+            else ++cx_qkr_rope;
+        }
+        assert(!o || o->op != "rope");
     }
     for (const auto& is : v[2]->issues) {
         const auto* o = b.op_of(is.op);
-        if (o && o->op == "rope") ++q_rope;
+        if (o && o->op == "qkv_norm_rope_kv_store") {
+            const RecParam* rd = param_of(*o, "rotary_dim");
+            if (rd && rd->ival == 0) ++q_qkr_nope;
+            else ++q_qkr_rope;
+        }
+        assert(!o || o->op != "rope");
     }
-    assert(cx_rope == 4 && q_rope == 8); /* layers 0..3 only, layer 4 is NoPE */
+    assert(cx_qkr_rope == 4 && cx_qkr_nope == 1 && q_qkr_rope == 4 && q_qkr_nope == 1); /* layers 0..3 RoPE, layer 4 NoPE */
 
     /* Also verify exl3i_rerank fallback when dflash.rerank_head is absent at TP1, and run passes. */
     {
@@ -1484,6 +1506,246 @@ void test_m8_hardening_and_edge_cases() {
     }
 }
 
+void test_trunk_and_dflash2_fusions_and_fallbacks() {
+    std::printf("[TEST] trunk & DFlash2 fusions (qkv_norm_rope_kv_store, TP2 ar_rmsnorm, cnorm_q, IQR gated fold)...\n");
+    FORCE_TOK_EXL3I = 0;
+    const int64_t n_layers = 5, E = 512, n_head = 80, n_kv = 8, ff = 1024, vocab = 1024;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    add_dflash2_meta(mb, vocab, "1 3");
+    mb.set("draft.num_attention_heads", "80")
+      .set("draft.num_key_value_heads", "8")
+      .set("draft.intermediate_size", "1024");
+    reg_exl3_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, false);
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+
+    /* 1. TP2 exact wire + MXFP4 DFlash2: verify all fusions fire and ar_rmsnorm has distinct msg/out. */
+    {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        /* Verify ar_rmsnorm reads ar_out and writes distinct normed (no __restrict__ aliasing). */
+        int n_arn_decl = 0, n_qkr_trunk_nope = 0, n_qkr_ctx_nope = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == "ar_rmsnorm" && o.resolved) {
+                ++n_arn_decl;
+                assert(o.reads.size() == 1 && o.writes.size() == 2);
+                assert(b.bufs[o.reads[0] - 1].name == "ar_out");
+                assert(b.bufs[o.writes[0] - 1].name == "ar_out");
+                assert(b.bufs[o.writes[1] - 1].name == "normed");
+            }
+            if (o.op == "qkv_norm_rope_kv_store" && o.resolved) {
+                const RecParam* rd = param_of(o, "rotary_dim");
+                const RecParam* nh = param_of(o, "n_head");
+                if (rd && rd->ival == 0) {
+                    if (nh && nh->ival == 0) ++n_qkr_ctx_nope;
+                    else ++n_qkr_trunk_nope;
+                }
+            }
+        }
+        assert(n_arn_decl == 10);
+        assert(n_qkr_trunk_nope == 2); /* 1 trunk full layer + 1 DFlash2 query full layer */
+        assert(n_qkr_ctx_nope == 1);   /* 1 DFlash2 context full layer */
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_exl3::step,
+                                              { ver.get(), cx.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+
+        /* Trunk: 5 fused qkv_norm_rope_kv_store (0 rope, 0 kv_store), 10 ar_rmsnorm (1 embed all_reduce). */
+        assert(count_issued(b, *v[0], "qkv_norm_rope_kv_store") == 5);
+        assert(count_issued(b, *v[0], "rope") == 0);
+        assert(count_issued(b, *v[0], "kv_store") == 0);
+        assert(count_issued(b, *v[0], "ar_rmsnorm") == 10);
+        assert(count_issued(b, *v[0], "all_reduce") == 1);
+
+        /* DFlash2 context: 1 fused rmsnorm_quant_fp8 (0 rmsnorm on df_c), 5 qkv_norm_rope_kv_store (0 rope, 0 kv_store). */
+        assert(count_issued(b, *v[1], "rmsnorm_quant_fp8") == 1);
+        assert(count_issued(b, *v[1], "rmsnorm") == 0);
+        assert(count_issued(b, *v[1], "qkv_norm_rope_kv_store") == 5);
+        assert(count_issued(b, *v[1], "rope") == 0);
+        assert(count_issued(b, *v[1], "kv_store") == 0);
+
+        /* DFlash2 query: 5 fused qkv_norm_rope_kv_store (0 rope, 0 kv_store). */
+        assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 5);
+        assert(count_issued(b, *v[2], "rope") == 0);
+        assert(count_issued(b, *v[2], "kv_store") == 0);
+
+        /* Shape probe invariance at TP2 with smaller max_tok: identical op sequence. */
+        RadBuilder bp{};
+        bp.encs = b.encs;
+        RadBuildCtx c_probe = ctx;
+        c_probe.max_tok = 64;
+        c_probe.shape_probe = 1;
+        assert(ricursive_exl3::declare(&bp, mb.refresh(), &c_probe) == RAD_OK);
+        assert(bp.ops.size() == b.ops.size());
+        for (size_t i = 0; i < b.ops.size(); ++i) assert(bp.ops[i].op == b.ops[i].op);
+    }
+
+    /* 2. TP2 lossy wire: small T uses ar_rmsnorm, large T >= min_bytes falls back to all_reduce + rmsnorm. */
+    {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+        ctx.tp_wire_lossy = 1;
+        ctx.tp_wire_min_bytes = 8192; /* E=512 bf16 -> 1024 B/row: T=1 exact, T=16 (16384 B) lossy */
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const auto dec1  = rad_fake::kit(b, { 1 }, {});
+        const auto ver16 = rad_fake::kit(b, { 16 }, {});
+        const auto v = rad_fake::run_passes(b, ricursive_exl3::step, { dec1.get(), ver16.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[0], "ar_rmsnorm") == 10 && count_issued(b, *v[0], "all_reduce") == 1);
+        assert(count_issued(b, *v[1], "ar_rmsnorm") == 0  && count_issued(b, *v[1], "all_reduce") == 11);
+    }
+
+    /* 3. Refusal fallbacks: refusing qkv_norm_rope_kv_store, ar_rmsnorm, and rmsnorm_quant_fp8 restores unfused ops. */
+    {
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        b.refuse.insert("qkv_norm_rope_kv_store");
+        b.refuse.insert("ar_rmsnorm");
+        b.refuse.insert("rmsnorm_quant_fp8");
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_BF16);
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_exl3::step,
+                                              { ver.get(), cx.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[0], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *v[0], "rope") == 8 && count_issued(b, *v[0], "kv_store") == 5);
+        assert(count_issued(b, *v[0], "ar_rmsnorm") == 0 && count_issued(b, *v[0], "all_reduce") == 11);
+        assert(count_issued(b, *v[1], "rmsnorm_quant_fp8") == 0 && count_issued(b, *v[1], "quant_act_fp8") == 2);
+        assert(count_issued(b, *v[1], "rope") == 4 && count_issued(b, *v[1], "kv_store") == 5);
+        assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *v[2], "rope") == 8 && count_issued(b, *v[2], "kv_store") == 5);
+    }
+
+    /* 4. Rotated IQR DFlash2: rmsnorm_had_quant_i8g context fold, decl_gated_fold_iqr query fold,
+     *    scoped shape_probe invariance (catching double-scope prefix bugs), T > 16 unfused fallback,
+     *    and refusal fallbacks for gemm_nt_q_gated and rmsnorm_had_quant_i8g. */
+    {
+        RadEncoding iqr_enc = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+        rad_enc_copy_str(iqr_enc.transform, "fwht128");
+        rad_enc_add_plane(&iqr_enc, "zero", RAD_U8, 1, 128);
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", iqr_enc } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 15, RAD_I8);
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp1 = rad_fake::query_pass(b, 1, 16, 15);
+        const auto qp2 = rad_fake::query_pass(b, 2, 16, 15); /* T = 32 > gated_rows (16) */
+        const auto v   = rad_fake::run_passes(b, ricursive_exl3::step,
+                                              { ver.get(), cx.get(), qp1.get(), qp2.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[1], "rmsnorm_had_quant_i8g") == 1);
+        assert(count_issued(b, *v[2], "gemm_nt_q_gated") == 5);
+        assert(count_issued(b, *v[2], "silu_mul") == 0);
+        assert(count_issued(b, *v[3], "gemm_nt_q_gated") == 0);
+        assert(count_issued(b, *v[3], "silu_mul") == 5);
+
+        /* Unscoped shape_probe invariance on IQR weights (real engine arena sizing path). */
+        {
+            RadBuilder bp{};
+            bp.encs = b.encs;
+            RadBuildCtx c_probe = ctx;
+            c_probe.max_tok = 64;
+            c_probe.shape_probe = 1;
+            assert(ricursive_exl3::declare(&bp, mb.refresh(), &c_probe) == RAD_OK);
+            assert(bp.ops.size() == b.ops.size());
+            for (size_t i = 0; i < b.ops.size(); ++i) assert(bp.ops[i].op == b.ops[i].op);
+        }
+
+        /* Non-empty scope on IQR weights: keys require the exact scoped name DenseQ::declare
+         * maps ("probe.probe.dflash."), so a single-prefix lookup would miss gemm_nt_q_gated. */
+        {
+            const auto saved_v3 = V3_MAP;
+            for (const auto& kv : saved_v3) V3_MAP["probe." + kv.first] = kv.second;
+            RadBuilder bs{};
+            bs.encs = {
+                { "probe.dflash.draft_head", rad_enc_plain(RAD_BF16) },
+                { "probe.dflash.fc.weight",  iqr_enc },
+                { "probe.probe.dflash.",     iqr_enc },
+            };
+            RadBuildCtx c_scoped = ctx;
+            c_scoped.scope = "probe";
+            assert(ricursive_exl3::declare(&bs, mb.refresh(), &c_scoped) == RAD_OK);
+            V3_MAP = saved_v3;
+            int n_gug = 0;
+            for (const auto& o : bs.ops)
+                if (o.op == "gemm_nt_q_gated" && o.resolved) ++n_gug;
+            assert(n_gug == 5);
+        }
+
+        /* Refusing gemm_nt_q_gated and rmsnorm_had_quant_i8g restores unfused IQR ops. */
+        RadBuilder br{};
+        br.encs = b.encs;
+        br.refuse.insert("gemm_nt_q_gated");
+        br.refuse.insert("rmsnorm_had_quant_i8g");
+        assert(ricursive_exl3::declare(&br, mb.refresh(), &ctx) == RAD_OK);
+        const auto vr  = rad_fake::kit(br, { 16 }, {});
+        const auto cxr = rad_fake::context_pass(br, *vr);
+        const auto qpr = rad_fake::query_pass(br, 1, 16, 15);
+        const auto rv  = rad_fake::run_passes(br, ricursive_exl3::step,
+                                              { vr.get(), cxr.get(), qpr.get() }, 0, 1);
+        CHECK_PASSES(br, rv);
+        assert(count_issued(br, *rv[1], "rmsnorm_had_quant_i8g") == 0);
+        assert(count_issued(br, *rv[1], "had_quant_act_i8g") == 2);
+        assert(count_issued(br, *rv[2], "gemm_nt_q_gated") == 0);
+        assert(count_issued(br, *rv[2], "silu_mul") == 5);
+    }
+
+    /* 5. EXL3_FUSE_* off-gates: each fusion bit disables its corresponding trunk + DFlash2 fold. */
+    {
+        RadEncoding iqr_enc = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+        rad_enc_copy_str(iqr_enc.transform, "fwht128");
+        rad_enc_add_plane(&iqr_enc, "zero", RAD_U8, 1, 128);
+
+        rad::exl3::exl3_test_pins().fuse_off =
+            rad::exl3::EXL3_FUSE_QK | rad::exl3::EXL3_FUSE_ADDNORM | rad::exl3::EXL3_FUSE_GATE;
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", iqr_enc } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_I8);
+        assert(ricursive_exl3::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        rad::exl3::exl3_test_pins().fuse_off = 0;
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_exl3::step,
+                                              { ver.get(), cx.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[0], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *v[0], "ar_rmsnorm") == 0);
+        assert(count_issued(b, *v[0], "all_reduce") == 11);
+        assert(count_issued(b, *v[1], "rmsnorm_had_quant_i8g") == 0);
+        assert(count_issued(b, *v[1], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 0);
+        assert(count_issued(b, *v[2], "gemm_nt_q_gated") == 0);
+        assert(count_issued(b, *v[2], "silu_mul") == 5);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1498,6 +1760,7 @@ int main() {
     test_prefetch_beside_and_off();
     test_dflash2_draft_coupling();
     test_m8_hardening_and_edge_cases();
+    test_trunk_and_dflash2_fusions_and_fallbacks();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_exl3_test: all checks passed\n");
     return 0;

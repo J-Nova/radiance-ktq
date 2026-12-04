@@ -1,7 +1,7 @@
 /* r4d_rows.cpp -- op schemas, kernel rows, and ABI 46 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or
- * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the four
+ * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the five
  * ops implemented by this plugin are declared here to keep schema alignment exact against libref.
  */
 
@@ -23,6 +23,7 @@
 #define P_INTO(k)  { (k), RAD_P_INT, RAD_OPTIONAL }
 #define P_INTD(k)  { (k), RAD_P_INT, RAD_DERIVED }
 #define P_STR(k)   { (k), RAD_P_STR, RAD_REQUIRED }
+#define P_F64(k)   { (k), RAD_P_F64, RAD_REQUIRED }
 #define P_F64O(k)  { (k), RAD_P_F64, RAD_OPTIONAL }
 
 #define C_EQ(k, v)  { (k), RAD_C_EQ,  (long long)(v), nullptr }
@@ -89,6 +90,18 @@ static const RadOperandSpec oValresLerp[] = {
     { "out",    RAD_OPD_OUT,    0 },
 };
 
+/* Exact swiglu_clamped schema matching stock libref and libr4d. */
+static const RadParamSpec pSwigluClamped[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("limit"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oGateUp[] = {
+    { "gate_up", RAD_OPD_IN,  0 },
+    { "y",       RAD_OPD_OUT, 0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
            "paged attention, varlen, causal or non-causal, optional sliding window"),
@@ -98,6 +111,8 @@ static const RadOpSchema kSchemas[] = {
            "DFlash2 grouped dynamic depthwise convolution, coefficient add and taps in one pass"),
     SCHEMA("valres_lerp", pValresLerp, oValresLerp,
            "value-residual linear interpolation blended by sigmoid of scalar lambda"),
+    SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
+           "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half."),
 };
 
 /* ==================================================================================== kernels */
@@ -118,6 +133,10 @@ static const RadConstraint cDflashConvT4[] = {
 
 static const RadConstraint cValresLerp[] = {
     C_GE("M", 1), C_GE("hidden", 1), C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cSwigluClamped[] = {
+    C_IN("dtype", "bf16"),
 };
 
 static const RadKernelInfo kKernels[] = {
@@ -175,6 +194,15 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_valres_lerp,
       nullptr,
       nullptr, nullptr, r4d_shape_valres_lerp },
+    { "swiglu_clamped_bf16", "swiglu_clamped", "elem",
+      "asymmetrically clipped SwiGLU (chained at M <= 128, vectorized vec8 fast path)",
+      "positive finite limit; pitched rows",
+      "bf16 in and out, fp32 arithmetic",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cSwigluClamped), NOTUNE,
+      nullptr, nullptr, r4d_rad_swiglu_clamped,
+      nullptr,
+      nullptr, nullptr, r4d_shape_swiglu_clamped },
 };
 
 /* ==================================================================================== exports */
@@ -184,7 +212,7 @@ static const RadPluginInfo kInfo = {
     "libr4d_ricursive",
     "0.1.0",
     "RDNA4 (gfx1201) kernel library for Ricursive models: h128_gqa10 paged and windowed "
-    "attention, 4-tap DFlash2 grouped depthwise conv, and value-residual lerp",
+    "attention, 4-tap DFlash2 grouped depthwise conv, value-residual lerp, and chained clamped SwiGLU",
     "gfx1201",
 };
 

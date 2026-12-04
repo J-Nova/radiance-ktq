@@ -48,21 +48,25 @@ void claims(const std::string& so) {
         const int rc = opn_fn();
         check(rc == RAD_OK || rc == RAD_E_UNSUPPORTED, "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(sc_fn != nullptr && sc_fn() == 4, "rad_kernel_schema_count == 4");
-    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(3) != nullptr && sa_fn(4) == nullptr,
+    check(sc_fn != nullptr && sc_fn() == 5, "rad_kernel_schema_count == 5");
+    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(4) != nullptr && sa_fn(5) == nullptr,
           "rad_kernel_schema_at bounds");
-    check(kc_fn != nullptr && kc_fn() == 6, "rad_kernel_count == 6");
-    if (ka_fn && kc_fn && kc_fn() == 6) {
+    check(kc_fn != nullptr && kc_fn() == 7, "rad_kernel_count == 7");
+    if (ka_fn && kc_fn && kc_fn() == 7) {
         const RadKernelInfo* k0 = ka_fn(0);
         check(k0 != nullptr && k0->launch != nullptr && k0->scratch != nullptr,
               "kernel 0 launch and scratch present");
         if (k0 && k0->scratch) {
             check(k0->scratch(nullptr) == 4056064LL, "h128_gqa10 scratch == 4056064");
         }
+        const RadKernelInfo* k6 = ka_fn(6);
+        check(k6 != nullptr && k6->name != nullptr &&
+              std::strcmp(k6->name, "swiglu_clamped_bf16") == 0 && k6->launch != nullptr,
+              "kernel 6 swiglu_clamped_bf16 launch present");
     }
-    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(5) == 1 && con_fn(6) == 0,
+    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(6) == 1 && con_fn(7) == 0,
           "rad_kernel_concurrent");
-    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(5) == 2 && chn_fn(6) == 0,
+    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(6) == 2 && chn_fn(7) == 0,
           "rad_kernel_chain == 2");
     check(col_fn != nullptr && col_fn(0) == 0, "rad_kernel_collective == 0");
     dlclose(h);
