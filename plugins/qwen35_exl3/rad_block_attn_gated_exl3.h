@@ -10,13 +10,148 @@
 #define RAD_BLOCK_ATTN_GATED_EXL3_H
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_vit.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
+
+#include <climits>
+#include <cstdint>
 
 namespace qwen35_exl3 {
 
 using namespace rad::arch;
 using namespace rad::exl3;
+
+struct Exl3Embed {
+    rad_buf    dst      = 0;
+    rad_weight w_tok    = 0;
+    rad_weight w_scale  = 0;
+    rad_weight w_table  = 0;
+    rad_weight w_suh    = 0;
+    rad_weight w_svh    = 0;
+    int        tok_bits = 0;
+    int        tok_m    = 0;
+    int        tok_cb   = 0;
+    int        tok_r16  = 0;
+    int64_t    n_embd   = 0;
+    rad_op     op       = 0;
+    rad_op     op_zero  = 0;
+    rad_op     op_ar    = 0;
+
+    static rad_op decl_exl3i(RadBuilder* b, const Geom& g, int64_t max_rows, rad_buf out,
+                             rad_weight tok, rad_weight suh, rad_weight svh,
+                             int m, int cb, int r16) {
+        const rad_weight wt[3] = { tok, suh, svh };
+        return rw(b, RAD_OP(b, "embed_exl3i",
+                            RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n_embd", g.n_embd),
+                                       RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("m", m),
+                                       RAD_STR("codebook", exl3i_codebook_name(cb)),
+                                       RAD_INT("r16", r16)),
+                            wt, 3),
+                  {}, {out});
+    }
+
+    int declare(RadBuilder* b, const Geom& g, int64_t max_rows, rad_buf out,
+                rad_weight tok, rad_weight scale, rad_weight table, int bits,
+                rad_weight suh, rad_weight svh, int m, int cb, int r16,
+                bool with_media, double escale = 1.0) {
+        dst = out; w_tok = tok; w_scale = scale; w_table = table;
+        w_suh = suh; w_svh = svh;
+        tok_bits = bits; tok_m = m; tok_cb = cb; tok_r16 = r16;
+        n_embd = g.n_embd;
+        op = 0; op_zero = 0; op_ar = 0;
+        if (!dst || !w_tok || max_rows <= 0) return RAD_E_INVAL;
+        if (tok_bits) {
+            if (escale != 1.0) {
+                fprintf(stderr, "%s: embed_tq takes no input_embedding_scale (%g)\n",
+                        exl3_log_tag(), escale);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (!w_scale || !w_table) return RAD_E_INVAL;
+            const rad_weight wt[3] = { w_tok, w_scale, w_table };
+            op = rw(b, RAD_OP(b, "embed_tq",
+                              RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n_embd", g.n_embd),
+                                         RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("bits", tok_bits)),
+                              wt, 3),
+                    {}, {dst});
+        } else if (tok_m) {
+            if (escale != 1.0) {
+                fprintf(stderr, "%s: embed_exl3i takes no input_embedding_scale (%g)\n",
+                        exl3_log_tag(), escale);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (!w_suh || !w_svh) return RAD_E_INVAL;
+            op = decl_exl3i(b, g, max_rows, dst, w_tok, w_suh, w_svh, tok_m, tok_cb, tok_r16);
+        } else if (escale != 1.0) {
+            op = rw(b, RAD_OP(b, "embed_lookup",
+                              RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n_embd", g.n_embd),
+                                         RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                         RAD_INT("vocab_offset", g.vocab_off), RAD_F64("mult", escale)),
+                              RAD_WEIGHTS(w_tok)),
+                    {}, {dst});
+        } else {
+            op = rw(b, RAD_OP(b, "embed_lookup",
+                              RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n_embd", g.n_embd),
+                                         RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                         RAD_INT("vocab_offset", g.vocab_off)),
+                              RAD_WEIGHTS(w_tok)),
+                    {}, {dst});
+        }
+        if (!op) return RAD_E_INVAL;
+        if (g.world > 1 && ((!tok_bits && !tok_m) || with_media)) {
+            if ((tok_bits || tok_m) && g.rank > 0) {
+                op_zero = rw(b, RAD_OP(b, "fill",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n", g.n_embd),
+                                                  RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                                       RAD_NOWEIGHTS),
+                             {}, {dst});
+                if (!op_zero) return RAD_E_INVAL;
+            }
+            op_ar = rw(b, RAD_OP(b, "all_reduce",
+                                 RAD_PARAMS(RAD_INT("world_size", g.world),
+                                            RAD_RANGE("numel", g.n_embd, max_rows * g.n_embd),
+                                            RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
+                                 RAD_NOWEIGHTS),
+                       {dst}, {dst});
+            if (!op_ar) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void issue_embed(RadCtx* c, const RadBatch* batch, int64_t T) const {
+        if (tok_bits) {
+            RAD_ISSUE_N(c, op, T,
+                        praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), RAD_W(w_scale),
+                        RAD_W(w_table), brows(dst, T));
+        } else if (tok_m) {
+            RAD_ISSUE_N(c, op, T,
+                        praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), RAD_W(w_suh),
+                        RAD_W(w_svh), brows(dst, T));
+        } else {
+            RAD_ISSUE(c, op, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(dst, T));
+        }
+    }
+
+    void step(RadCtx* c, const RadBatch* batch, int64_t T, const MediaRows* mrows = nullptr,
+              bool allow_mm = true) const {
+        const bool mm_active = allow_mm && mrows && mrows->op && batch->n_mm_rows > 0;
+        if (tok_bits || tok_m) {
+            if (mm_active && op_ar) {
+                if (op_zero) RAD_ISSUE_N(c, op_zero, T, brows(dst, T));
+                else issue_embed(c, batch, T);
+                mrows->step(c, batch, dst, T);
+                RAD_ISSUE_N(c, op_ar, T * n_embd, brows(dst, T), RAD_NONE);
+            } else {
+                issue_embed(c, batch, T);
+                if (mm_active) mrows->step(c, batch, dst, T);
+            }
+            return;
+        }
+        issue_embed(c, batch, T);
+        if (allow_mm && mrows) mrows->step(c, batch, dst, T);
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * n_embd, brows(dst, T), RAD_NONE);
+    }
+};
 
 struct AttnGatedEXL3 {
     struct Wire {
@@ -58,6 +193,11 @@ struct AttnGatedEXL3 {
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
     rad_op op_o = 0, op_ar = 0, op_add = 0;
     rad_op op_addnorm = 0;   /* exl3_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
+    rad_op op_arn = 0;       /* TP2 exact-wire fused all_reduce + add + rmsnorm, 0 if not served */
+    rad_op op_pf = 0;        /* optional pre-AR weight prefetch */
+    rad_weight pf_w = 0;
+    int64_t pf_rows = 32;
+    bool ar_out = false;
     /* exl3_fuse.h qk: q / k norms, rotary and kv_store in one launch up to qk_rows rows, 0 if not served */
     rad_op  op_qk_kv = 0;
     int64_t qk_rows = 0;
@@ -66,15 +206,20 @@ struct AttnGatedEXL3 {
     rad_op  op_attn_tree = 0;  /* rad_drafter_tree: verify decode rows as trees */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
-                 int64_t rotary_dim, const Wire& wire, const Src& src);
+                 int64_t rotary_dim, const Wire& wire, const Src& src, bool want_arn = false);
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
-    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
+    void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
+              bool pend_ar = false, bool skip_ar = false) const;
+    /* MTP chunked history passes without drafting rows need only K and V in the cache. */
+    void store_kv(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   rad_kvgroup group, int64_t rotary_dim, const Wire& wire,
-                                  const Src& src) {
+                                  const Src& src, bool want_arn) {
     g = geom; w = wire; layer = l; kv = group; n_rot = rotary_dim;
+    if (!w.x || !w.h || !w.qg || !w.k || !w.v || !w.q || !w.gate || !w.attn)
+        return RAD_E_INVAL;
 
     const int64_t q_dim   = g.q_dim();
     const int64_t kv_dim  = g.kv_dim();
@@ -130,6 +275,7 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
                                w.aq, w.x, 0, w_norm, 0));
+    if (want_arn && !aq_in.op) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     if (exl3_fuse_on(EXL3_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (exl3_fuse.h) */
     op_qg = decl_exl3_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
                            Exl3Aq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
@@ -248,10 +394,31 @@ inline int AttnGatedEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                     RAD_NOWEIGHTS),
                 {w.x, w.h}, {w.x});
 
+    if (!w_norm || !w_q_norm || !w_k_norm || !op_norm || !op_qg || !op_kp || !op_vp ||
+        !op_q_norm || !op_k_norm || !op_rope_q || !op_rope_k || !op_attn || !op_kv_store ||
+        !op_sigmoid || !op_gate || !op_o || !op_add || (g.world > 1 && !op_ar))
+        return RAD_E_INVAL;
+
     return RAD_OK;
 }
 
-inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
+inline void AttnGatedEXL3::store_kv(RadCtx* c, const RadBatch* batch) const {
+    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const int64_t T = batch->n_tok;
+
+    const Exl3Aq* aqi = issue_in_norm(c, T, false, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    issue_exl3_proj(c, op_kp, T, wt_k, w.h, w.k, aqi);
+    issue_exl3_proj(c, op_vp, T, wt_v, w.h, w.v, aqi);
+    RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
+                brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+    RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+    RAD_ISSUE(c, op_kv_store,
+              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+}
+
+inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
+                                bool pend_ar, bool skip_ar) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -260,7 +427,12 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, boo
     const int64_t T = batch->n_tok;
 
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes q / k / v's planes, not h */
-    const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    const Exl3Aq* aqi = nullptr;
+    if (pend && pend_ar && op_arn && ar_wire_is_exact(g, T)) {
+        RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    } else {
+        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    }
     issue_exl3_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi);
     issue_exl3_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi);
     issue_exl3_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi);
@@ -339,8 +511,14 @@ inline void AttnGatedEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, boo
     }
 
     issue_exl3_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
-    if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    if (!defer) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
+    if (!ar_folded) {
+        const int64_t pf_h =
+            (batch->phase == RAD_PHASE_DECODE && T <= pf_rows) ? 1 : INT64_MAX;
+        prefetch_beside(c, op_pf, pf_w, pf_h);
+    }
+    if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
+    if (!defer && !ar_folded) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace qwen35_exl3 */

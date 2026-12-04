@@ -84,8 +84,6 @@ struct Layer {
     MoeQEXL3      moe;
 #else
     MlpEXL3       mlp;
-    rad_op        op_pf_gu = 0;
-    rad_weight    pf_gu_w = 0;
 #endif
     HcProject     proj{};
     rad_op        op_pf_next = 0;
@@ -100,11 +98,11 @@ static inline bool experts_whole_env() {
 
 /* the routed layer's own norm leg, the block's ext_in contract (Src::norm null: the
  * architecture prepared the input): the ffn weight, the plain rmsnorm into h, the exl3_fuse
- * addnorm that folds the previous block's residual add (pend), the plain add when the fuse is
- * off -- the same arm MlpEXL3 declares for its dense twin. */
+ * addnorm / ar_rmsnorm that folds the previous block's residual add / TP2 AR, the plain add
+ * when the fuse is off -- the same arm MlpEXL3 declares for its dense twin. */
 struct MoeNorm {
     rad_weight w = 0;
-    rad_op     op_norm = 0, op_addnorm = 0, op_add = 0;
+    rad_op     op_norm = 0, op_addnorm = 0, op_arn = 0, op_add = 0;
 };
 #endif
 
@@ -156,8 +154,10 @@ struct Model {
     rad_buf b_gab = 0;            /* fused layers: ssm_ab's output, a | b | padding */
     std::vector<int64_t> ab_rows; /* per layer: ssm_ab's rows when it is a trellis weight, 0 for plain a / b */
     rad_buf b_gdec = 0, b_beta = 0, b_kkt = 0, b_go = 0;
+#if !QWEN35_EXL3_MOE
     /* MLP */
     rad_buf b_mlp_gate_up = 0, b_ffn = 0;
+#endif
     /* AQ: the producers' int8 rows for their exl3i A8 consumers (declared by the first site that turns on) */
     Exl3AqBuf aq{};
 
@@ -165,6 +165,7 @@ struct Model {
     bool        media = false;
     VisionTower vit{};
     MediaRows   mrows{};
+    MediaRows   mrows_mtp{};
 
     /* ---- the DFlash2 drafter (arch/common/rad_block_dflash2.h), as qwen35_fp8: its block, KV group and wire,
      * and the trunk's taps (the residual stream after each named layer, copied into its column of dflash_src) */
@@ -181,24 +182,20 @@ struct Model {
     rad_buf  b_dfsrc = 0;   /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 
-    /* ---- the MTP drafter (rad_block_mtp_exl3.h): the head's block and the head's own pair of embed ops -- the
-     * trunk pair writes b_x, the head's table kind is the same but its e buffer is the head's */
+    /* ---- the MTP drafter (rad_block_mtp_exl3.h): the head's block and the head's own embed op -- the
+     * trunk writes b_x, the head's table kind is the same but its e buffer is the head's */
     MtpHead      mtp{};
     bool         have_mtp = false;
-    rad_op       op_embed_m = 0, op_embed_m_ar = 0;
+    Exl3Embed    embed{}, embed_mtp{};
 
     /* Vocabulary edges */
-    rad_weight      w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_out_norm = 0;
-    int             tok_bits = 0;    /* > 0: token_embd is table-quantised under fwht128 (embed_tq) */
-    rad_weight      w_tok_suh = 0, w_tok_svh = 0;
-    int             tok_m = 0, tok_cb = 0, tok_r16 = 0;   /* tok_m > 0: token_embd is an exl3i trellis at rate tok_m / 16
-                                                           * (embed_exl3i; w_tok = its record) */
+    rad_weight      w_out_norm = 0;
     Exl3DenseWeight wt_head{};
-    rad_op          op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    rad_op          op_final_norm = 0, op_gather = 0, op_logits = 0;
     /* exl3_fuse.h addnorm: each block leaves its residual add to the next norm (the last one's to op_final_addnorm);
      * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
     bool            defer_add = false;
-    rad_op          op_final_add = 0, op_final_addnorm = 0;
+    rad_op          op_final_add = 0, op_final_addnorm = 0, op_final_arn = 0;
 
     std::vector<Layer> layers;
 };
@@ -251,6 +248,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                         "through it.\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
         return RAD_E_INVAL;
     }
+    if (dc.sel_topk > Dflash2::kRerankR) {
+        fprintf(stderr, QWEN35_EXL3_TAG ": DFlash2 selector_top_k %lld exceeds ceiling %lld\n",
+                (long long)dc.sel_topk, (long long)Dflash2::kRerankR);
+        return RAD_E_UNSUPPORTED;
+    }
     const long long trained = dflash_block(meta);
     if (dc.block < 2 || (dc.block & (dc.block - 1))) {
         fprintf(stderr, "radiance: DFlash2's convolution masks the block position with "
@@ -259,6 +261,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                         "at %lld (%lld draft tokens).\n",
                 ctx->max_spec, (long long)dc.block, trained, trained - 1);
         return RAD_E_UNSUPPORTED;
+    }
+    if (dg.max_tok < dc.block) {
+        fprintf(stderr, QWEN35_EXL3_TAG ": DFlash2 max_tok %lld is smaller than block_size %lld\n",
+                (long long)dg.max_tok, (long long)dc.block);
+        return RAD_E_INVAL;
     }
     if (trained > 0 && trained != dc.block)
         rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at "
@@ -371,19 +378,17 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through
      * embed_exl3i, the rows the trunk's own embedding gives, decoded exactly from the stored record -- the mask token's
      * row too, so no bf16 row is kept beside the trellis. */
-    if (m.tok_m) {
-        const rad_weight ew[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
-        const rad_op o = rw(b, RAD_OP(b, "embed_exl3i",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qr), RAD_INT("n_embd", m.g.n_embd),
-                                           RAD_INT("n_vocab", m.g.n_vocab_all), RAD_INT("m", m.tok_m),
-                                           RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)),
-                                           RAD_INT("r16", m.tok_r16)),
-                                ew, 3),
-                            {}, {dw.x});
+    if (m.embed.tok_m) {
+        const rad_op o = Exl3Embed::decl_exl3i(b, m.g, qr, dw.x, m.embed.w_tok, m.embed.w_suh,
+                                               m.embed.w_svh, m.embed.tok_m, m.embed.tok_cb,
+                                               m.embed.tok_r16);
         if (!o) return RAD_E_INVAL;
         m.df.op_embed_ext = o;
-        for (int i = 0; i < 3; ++i) m.df.emb_w[i] = ew[i];
+        m.df.emb_w[0] = m.embed.w_tok;
+        m.df.emb_w[1] = m.embed.w_suh;
+        m.df.emb_w[2] = m.embed.w_svh;
     }
+    if ((m.df.w_lm || m.df.op_rr_ext) && m.df.top_w < dc.sel_topk) return RAD_E_INVAL;
     const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
     dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
@@ -404,8 +409,19 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         dc.tree_temp = 1.25;
         dw.parents   = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
     }
+    if (!dw.c || !dw.ck || !dw.cv || !dw.x || !dw.h || !dw.h2 || !dw.coef || !dw.q || !dw.k ||
+        !dw.v || !dw.attn || !dw.gate_up || !dw.ffn || !dw.srcq || !dw.srcs || !dw.cq || !dw.cs ||
+        !dw.h2q || !dw.h2s || !dw.atq || !dw.ats || !dw.ffq || !dw.ffs || !dw.sel_h || !dw.hp ||
+        !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary || !dw.tokens ||
+        (dh_shard && (!dw.dpair || !dw.dgath)) || (m.tree && !dw.parents))
+        return RAD_E_INVAL;
 
     if (ctx->draft_coupling) {   /* --draft-coupling: as qwen35_fp8 (abi/rad_spechub.h) */
+        if (!rad_op_declared(b, "dflash_couple_propose")) {
+            fprintf(stderr, QWEN35_EXL3_TAG ": --draft-coupling on with DFlash2 requires "
+                            "dflash_couple_propose\n");
+            return RAD_E_UNSUPPORTED;
+        }
         if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
             dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
             rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
@@ -423,7 +439,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
     }
 
-    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
+    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.embed.w_tok, "draft",
                               nm.ckpt("lm_head.weight"), dw));
     m.have_df = true;
     m.tree = m.df.cfg.tree;
@@ -475,6 +491,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 /* One meta value by exact key, or null when the key is absent (the rad_meta_get* reads answer a default, not presence). */
 static const char* meta_val(const RadModelMeta* m, const char* key) {
+    if (!m || !key || !m->kv_key || !m->kv_val) return nullptr;
     for (int i = 0; i < m->n_kv; ++i)
         if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
     return nullptr;
@@ -695,12 +712,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 #endif
 
-    bool have_interval = false;
     const int64_t interval = meta_int2(meta, "qwen35.full_attention_interval",
-                                       "full_attention_interval", 4, &have_interval);
+                                       "full_attention_interval", 4);
 
     if (interval <= 0) {
-        fprintf(stderr, "qwen35_exl3: invalid full_attention_interval %lld\n", (long long)interval);
+        fprintf(stderr, QWEN35_EXL3_TAG ": invalid full_attention_interval %lld\n", (long long)interval);
         return RAD_E_INVAL;
     }
 
@@ -728,7 +744,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         else m.n_rot = (int64_t)(g.head_dim * 0.25); /* default for Qwen3.5 */
     }
     if (m.n_rot <= 0 || m.n_rot > g.head_dim || (m.n_rot & 1)) {
-        fprintf(stderr, "qwen35_exl3: invalid rotary width %lld (head_dim %lld)\n",
+        fprintf(stderr, QWEN35_EXL3_TAG ": invalid rotary width %lld (head_dim %lld)\n",
                 (long long)m.n_rot, (long long)g.head_dim);
         return RAD_E_INVAL;
     }
@@ -747,7 +763,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (inner > 0 && n_head_v_all > 0) gc.head_v = inner / n_head_v_all;
     }
     if (n_head_k_all <= 0 || n_head_v_all <= 0 || gc.head_k <= 0 || gc.head_v <= 0 || gc.conv_width <= 0) {
-        fprintf(stderr, "qwen35_exl3: incomplete GDN parameters in metadata\n");
+        fprintf(stderr, QWEN35_EXL3_TAG ": incomplete GDN parameters in metadata\n");
         return RAD_E_INVAL;
     }
     gc.chunk = 64;
@@ -765,6 +781,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
     fd.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+    if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
@@ -786,6 +803,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     cd.head_dim   = gc.head_k;
     cd.conv_width = gc.conv_width;
     m.kv_conv = rad_decl_kv_group(b, nm.f("kv_gdn_conv"), &cd);
+    if (!m.kv_full || !m.kv_state || !m.kv_conv) return RAD_E_INVAL;
 
     /* The GDN's a/b (gate and beta) projections are plain bf16 in the checkpoint and in the
      * published EXL3 exports, and the fused ssm_in (q|k|v|a|b) is not in 128s at this model, so
@@ -819,7 +837,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
                 rad_enc_is(&enc, EXL3I_SCHEME)) {
                 if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
-                    fprintf(stderr, "qwen35_exl3: blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
+                    fprintf(stderr, QWEN35_EXL3_TAG ": blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);
                     return RAD_E_SHAPE;
                 }
@@ -841,33 +859,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         uint32_t rk = 0;
         RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.%d.ssm_a.weight", (int)l_plain), &enc, sh, &rk));
         if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
-            fprintf(stderr, "qwen35_exl3: in_proj_a is not [rows, n_embd] in the checkpoint\n");
+            fprintf(stderr, QWEN35_EXL3_TAG ": in_proj_a is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
         }
         if (sh[0] % g.world != 0) {
-            fprintf(stderr, "qwen35_exl3: in_proj_a's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
+            fprintf(stderr, QWEN35_EXL3_TAG ": in_proj_a's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
             return RAD_E_UNSUPPORTED;
         }
         gc.a_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
         RAD_ARCH_TRY(rad_weight_encoding(b, nm.f("blk.%d.ssm_b.weight", (int)l_plain), &enc, sh, &rk));
         if (rk != 2 || sh[0] <= 0 || sh[1] != g.n_embd) {
-            fprintf(stderr, "qwen35_exl3: in_proj_b is not [rows, n_embd] in the checkpoint\n");
+            fprintf(stderr, QWEN35_EXL3_TAG ": in_proj_b is not [rows, n_embd] in the checkpoint\n");
             return RAD_E_FORMAT;
         }
         if (sh[0] % g.world != 0) {
-            fprintf(stderr, "qwen35_exl3: in_proj_b's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
+            fprintf(stderr, QWEN35_EXL3_TAG ": in_proj_b's %lld rows do not split over %d ranks\n", (long long)sh[0], g.world);
             return RAD_E_UNSUPPORTED;
         }
         gc.b_rows = sh[0] / g.world;   /* per rank: one row per v head, row-sharded with them */
         if (n_fused > 0 && (gc.a_rows * g.world != n_head_v_all || gc.b_rows * g.world != n_head_v_all)) {
-            fprintf(stderr, "qwen35_exl3: in_proj_a / in_proj_b are %lld / %lld rows, not one a value head (%lld): "
+            fprintf(stderr, QWEN35_EXL3_TAG ": in_proj_a / in_proj_b are %lld / %lld rows, not one a value head (%lld): "
                             "ssm_ab's split would not be theirs\n", (long long)gc.a_rows, (long long)gc.b_rows,
                     (long long)n_head_v_all);
             return RAD_E_FORMAT;
         }
     }
     if (n_fused > 0)
-        rad_note(b, "qwen35_exl3: %lld GDN layer(s) serve a | b as one trellis weight (ssm_ab, %lld rows), %lld plain a / b",
+        rad_note(b, QWEN35_EXL3_TAG ": %lld GDN layer(s) serve a | b as one trellis weight (ssm_ab, %lld rows), %lld plain a / b",
                  (long long)n_fused, (long long)ab_rows, (long long)n_plain);
 
     /* Activation buffers */
@@ -885,7 +903,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64, false, true));
         m.media = m.vit.on;
         if (!m.media)
-            rad_note(b, "qwen35_exl3: vision_config names a tower this container does not carry; serving text only");
+            rad_note(b, QWEN35_EXL3_TAG ": vision_config names a tower this container does not carry; serving text only");
     }
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, g.n_embd, m.b_x));
 
@@ -940,6 +958,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.b_mlp_gate_up = decl_b(b, nm.f("mlp_gate_up"), g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
+    if (!m.b_mlp_gate_up || !m.b_ffn) return RAD_E_INVAL;
+#endif
+    if (!m.b_x || !m.b_h || !m.b_qg || !m.b_k || !m.b_v || !m.b_q || !m.b_gate || !m.b_attn ||
+        !m.b_in || !m.b_z || !m.b_gq || !m.b_gk || !m.b_gv || !m.b_gdec || !m.b_beta ||
+        !m.b_kkt || !m.b_go || (n_plain > 0 && (!m.b_ga || !m.b_gb)) ||
+        (n_fused > 0 && !m.b_gab))
+        return RAD_E_INVAL;
+#if QWEN35_EXL3_MOE
+    if (!m.b_rlogits || !m.b_eids || !m.b_ew || !m.b_sorted || !m.b_eoff || !m.b_ecnt || !m.b_edn ||
+        (m.moecfg.n_ff_shared > 0 && (!m.b_sgu || !m.b_sff || !m.b_sout || !m.b_sgate)))
+        return RAD_E_INVAL;
 #endif
 
     /* AQ's widest row: the routed build has no dense MLP site -- the attention norm's three
@@ -961,6 +990,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
+    if (!m.b_hout) return RAD_E_INVAL;
 
     /* The DFlash / DFlash2 drafter's taps, only when the container carries the drafter and the deployment
      * speculates: one residual row per tap, copied by `cast` into its column slice after the layer. Declared before
@@ -992,6 +1022,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
                                   RAD_NOWEIGHTS),
                               {m.b_x}, {m.b_dfsrc});
+                if (!m.b_dfsrc || !m.op_tap) return RAD_E_INVAL;
             }
         }
     }
@@ -1008,50 +1039,56 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * vocabulary rows), or codebook-quantised under fwht128 (recipe: `token_embd.weight rtn table=<2^B
      * values> group=128 scale=bf16 transform=fwht128 rule=search`) for embed_tq, which every rank reads whole
      * (so it is declared at the full n_vocab_all, not the rank's vocab shard). */
+    int tok_bits = 0, tok_m = 0, tok_cb = 0, tok_r16 = 0;
+    rad_weight w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_tok_suh = 0, w_tok_svh = 0;
     {
         RadEncoding te{};
         if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, "affine") &&
             rad_enc_find(&te, "table") >= 0 && rad_enc_fwht(&te) == 128) {
             const int ic = rad_enc_find(&te, "codes");
-            m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
-            if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
+            tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
+            if (tok_bits < 1 || tok_bits > 8) return RAD_E_DTYPE;
         } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, EXL3I_SCHEME)) {
             /* recipe: `token_embd.weight exl3i src=<the embedding's level> codebook=mad [rows=r16]` */
             int st = 0;
             int64_t er = 0, ec = 0;
-            if (exl3i_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK || st ||
+            if (exl3i_encoding_read_r16(&te, &tok_m, &tok_cb, &st, &er, &ec, &tok_r16) != RAD_OK || st ||
                 er != g.n_vocab_all || ec != g.n_embd) {
-                fprintf(stderr, "qwen35_exl3: token_embd is exl3i but not a [%lld, %lld] unstacked table (mad, any rate in "
+                fprintf(stderr, QWEN35_EXL3_TAG ": token_embd is exl3i but not a [%lld, %lld] unstacked table (mad, any rate in "
                                 "1/8 steps): refused at load\n", (long long)g.n_vocab_all, (long long)g.n_embd);
                 return RAD_E_FORMAT;
             }
         }
     }
-    if (m.tok_bits) {
+    if (tok_bits) {
         const char* src = nm.f("token_embd.weight");
         char cdt[4];
-        std::snprintf(cdt, sizeof cdt, "u%d", m.tok_bits);
-        m.w_tok = decl_view(b, nm.f("token_embd.codes"), src, "codes", rad_dtype_parse(cdt),
-                            {g.n_vocab_all, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        m.w_tok_scale = decl_view(b, nm.f("token_embd.scale"), src, "scale", RAD_BF16,
-                                  {g.n_vocab_all, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-        m.w_tok_table = decl_view(b, nm.f("token_embd.table"), src, "table", RAD_F32,
-                                  {1, (int64_t)1 << m.tok_bits}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    } else if (m.tok_m) {   /* the trellis as stored: every rank reads the whole table, as embed_tq's */
+        std::snprintf(cdt, sizeof cdt, "u%d", tok_bits);
+        w_tok = decl_view(b, nm.f("token_embd.codes"), src, "codes", rad_dtype_parse(cdt),
+                          {g.n_vocab_all, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_tok_scale = decl_view(b, nm.f("token_embd.scale"), src, "scale", RAD_BF16,
+                                {g.n_vocab_all, g.n_embd / 128}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_tok_table = decl_view(b, nm.f("token_embd.table"), src, "table", RAD_F32,
+                                {1, (int64_t)1 << tok_bits}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        if (!w_tok || !w_tok_scale || !w_tok_table) return RAD_E_INVAL;
+    } else if (tok_m) {   /* the trellis as stored: every rank reads the whole table, as embed_tq's */
         const char* src = nm.f("token_embd.weight");
-        m.w_tok = decl_view(b, nm.f("token_embd.record"), src, "record", RAD_U32,
-                            {g.n_vocab_all / 16, exl3i_row_words(g.n_embd, m.tok_m)}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
-                            grp_model());
-        m.w_tok_suh = decl_view(b, nm.f("token_embd.suh"), src, "suh", RAD_F16, {1, g.n_embd},
-                                RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-        m.w_tok_svh = decl_view(b, nm.f("token_embd.svh"), src, "svh", RAD_F16, {g.n_vocab_all, 1},
-                                RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_tok = decl_view(b, nm.f("token_embd.record"), src, "record", RAD_U32,
+                          {g.n_vocab_all / 16, exl3i_row_words(g.n_embd, tok_m)}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                          grp_model());
+        w_tok_suh = decl_view(b, nm.f("token_embd.suh"), src, "suh", RAD_F16, {1, g.n_embd},
+                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+        w_tok_svh = decl_view(b, nm.f("token_embd.svh"), src, "svh", RAD_F16, {g.n_vocab_all, 1},
+                              RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        if (!w_tok || !w_tok_suh || !w_tok_svh) return RAD_E_INVAL;
     } else {
-        m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                         RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
+                       RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        if (!w_tok) return RAD_E_INVAL;
     }
     m.w_out_norm = decl_w(b, nm.f("output_norm.weight"), RAD_F32, {g.n_embd},
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    if (!m.w_out_norm) return RAD_E_INVAL;
 
     /* LM Head projection. An R16 exl3i head (the release heads: the rows stored permuted) cannot be
      * row-sharded -- a rank's vocab slice is not a slice of the stored rows -- so decl_exl3_weight serves it
@@ -1061,40 +1098,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
     const int64_t head_vocab = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, head_vocab});
+    if (!m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
-    if (m.tok_bits) {
-        const rad_weight wt[3] = { m.w_tok, m.w_tok_scale, m.w_tok_table };
-        m.op_embed = rw(b, RAD_OP(b, "embed_tq",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                       RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("bits", m.tok_bits)),
-                            wt, 3),
-                        {}, {m.b_x});
-    } else if (m.tok_m) {
-        const rad_weight wt[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
-        m.op_embed = rw(b, RAD_OP(b, "embed_exl3i",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                       RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("m", m.tok_m),
-                                       RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)), RAD_INT("r16", m.tok_r16)),
-                            wt, 3),
-                        {}, {m.b_x});
-    } else {
-        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                       RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                       RAD_INT("vocab_offset", g.vocab_off)),
-                            RAD_WEIGHTS(m.w_tok)),
-                        {}, {m.b_x});
-    }
-
-    if (g.world > 1 && !m.tok_bits && !m.tok_m) {   /* embed_tq / embed_exl3i read whole rows on every rank: nothing to sum */
-        m.op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
-                               RAD_PARAMS(RAD_INT("world_size", g.world),
-                                          RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
-                                          RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
-                               RAD_NOWEIGHTS),
-                           {m.b_x}, {m.b_x});
-    }
+    RAD_ARCH_TRY(m.embed.declare(b, g, g.max_tok, m.b_x, w_tok, w_tok_scale, w_tok_table, tok_bits,
+                                 w_tok_suh, w_tok_svh, tok_m, tok_cb, tok_r16, m.media));
 
     /* exl3_fuse.h qk: the rope table and its fill, declared before the layers that read it; without a fill the
      * attention blocks keep their norm + rope + store chain. Its band is the fused prologue's (exl3_qk_rows). */
@@ -1144,13 +1152,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
     const long long tb = dflash_block(meta);
     const long long tree_chain = (tb > 1 ? tb : 8) - 1;
-    const bool tree_want = !QWEN35_EXL3_MOE && ctx->max_spec > tree_chain && m.n_taps > 0 &&
-                           dflash_kind(meta) == 2 && ctx->draft_tree != 0;
+    const bool tree_want = ctx->max_spec > tree_chain && m.n_taps > 0 &&
+                           dflash_kind(meta) == 2 && ctx->draft_tree != 0 && !ctx->draft_coupling;
+    if (ctx->draft_coupling && ctx->draft_tree != 0 && ctx->max_spec > tree_chain &&
+        m.n_taps > 0 && dflash_kind(meta) == 2)
+        rad_note(b, "DFlash2 tree: --draft-coupling on uses chain verification");
     bool tree_all = tree_want;
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
         lay.attn.tree = lay.gdn.tree = tree_want;
+        lay.attn.pf_rows = kPrefetchStepRows;
+        lay.gdn.pf_rows = kPrefetchStepRows;
+        const bool want_arn = QWEN35_EXL3_MOE != 0 && m.defer_add && l > 0;
 
         const char* pre = "model.language_model.layers";
         if (lay.full) {
@@ -1163,7 +1177,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
-            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as));
+            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as, want_arn));
         } else {
             GdnEXL3::Src gs{};
             gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
@@ -1178,11 +1192,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             GdnEXL3::Config lc = gc;
             lc.ab_rows = m.ab_rows[(size_t)l];
-            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs));
+            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs, want_arn));
         }
         if (tree_want && !(lay.full ? lay.attn.op_attn_tree : lay.gdn.op_cr_tree))
             tree_all = false;
 
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
 #if QWEN35_EXL3_MOE
         /* the routed layer: the plugin's norm leg (ext_in, Src::norm null -- the block reads h
          * already normed), then the block over the routed experts and the shared arm */
@@ -1199,12 +1215,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               RAD_WEIGHTS(mn.w)),
                            {m.b_x}, {m.b_h});
             mn.op_addnorm = decl_addnorm(b, g, g.wadd, mn.w, m.b_x, m.b_h);
+            mn.op_arn = m.defer_add ? decl_ar_rmsnorm(b, g, mn.w, m.b_h, m.b_x, m.b_h) : 0;
             mn.op_add = rw(b, RAD_OP(b, "add",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                         RAD_STR("dtype", g.dtype)),
                              RAD_NOWEIGHTS),
                           {m.b_x, m.b_h}, {m.b_x});
             if (!mn.w || !mn.op_norm || !mn.op_add) return RAD_E_INVAL;
+            if (mn.op_arn && m.defer_add) {
+                if (lay.full) lay.attn.ar_out = true;
+                else          lay.gdn.ar_out = true;
+            }
         }
         MoeQEXL3::Src ms{};
         ms.cfg    = m.moecfg;
@@ -1219,10 +1240,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const bool fold = false;   /* ext_in: the plugin's norm owns the fold */
             bool tap = false;
             for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)l;
-            const bool steered = m.b_proj_on && ctx->cvec && ctx->cvec->dir && ctx->cvec->scales &&
-                                 l > 0 && l < ctx->cvec->n_layers && l < g.n_layer &&
-                                 ctx->cvec->scales[(size_t)l] != 0.0f;
-            const bool add_out = !(m.defer_add && !tap && !steered);
+            const bool add_out = !(m.defer_add && !tap && !lay.proj.steered());
+            lay.moe.sh_down_first_lo = 2;
+            lay.moe.sh_down_first_hi = 32;
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, add_out));
         }
 #else
@@ -1233,36 +1253,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
 #endif
-        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
     }
     if (tree_want && !tree_all)
         rad_note(b, "DFlash2 tree: no library serves tree attention or GDN tree fold for every layer; proposing a chain");
-    m.tree = tree_all;
-
-    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        for (int64_t l = 0; l < m.n_main; ++l) {
-            Layer& lay = m.layers[(size_t)l];
-#if !QWEN35_EXL3_MOE
-            lay.pf_gu_w  = lay.mlp.wt_gate_up.pf_weight();
-            lay.op_pf_gu = decl_prefetch(b, lay.pf_gu_w, kPrefetchBytes);
-#endif
-            if (!lay.full) {
-                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(), kGdnOutPrefetchBytes);
-                lay.gdn.pf_out_rows = kPrefetchStepRows;
-                lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
-            }
-            if (l + 1 < m.n_main) {
-                const Layer& nx = m.layers[(size_t)l + 1];
-                lay.pf_next_w  = nx.full ? nx.attn.wt_qg.pf_weight() : nx.gdn.wt_in.pf_weight();
-                lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
-            }
-        }
-    }
-    /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved (the MTP head's prologue joins
-     * the count where it declares, below) */
-    bool qk_any = false;
-    for (const Layer& lay : m.layers) qk_any = qk_any || (lay.full && lay.attn.op_qk_kv);
+    m.tree = tree_all && !ctx->draft_coupling;
 
     /* Final norm and gather */
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -1277,6 +1271,69 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                            RAD_STR("dtype", g.dtype)),
                                 RAD_NOWEIGHTS),
                             {m.b_x, m.b_h}, {m.b_x});
+#if QWEN35_EXL3_MOE
+    for (int64_t l = 0; l + 1 < m.n_main; ++l) {
+        Layer& lay = m.layers[(size_t)l];
+        if (lay.moe.op_add) continue;
+        const Layer& nx = m.layers[(size_t)l + 1];
+        const rad_op nx_arn = nx.full ? nx.attn.op_arn : nx.gdn.op_arn;
+        if (nx_arn) {
+            lay.moe.ar_out = true;
+            lay.moe.ar_out_take = rad::exl3::kArOutExact;
+        }
+    }
+    if (m.defer_add && !m.layers.empty() && !m.layers.back().moe.op_add && final_wadd == g.wadd) {
+        m.op_final_arn = decl_ar_rmsnorm(b, g, m.w_out_norm, m.b_h, m.b_x, m.b_h);
+        if (m.op_final_arn) {
+            m.layers.back().moe.ar_out = true;
+            m.layers.back().moe.ar_out_take = rad::exl3::kArOutExact;
+        }
+    }
+#endif
+
+    if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (int64_t l = 0; l < m.n_main; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+            if (!lay.full) {
+                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(), kGdnOutPrefetchBytes);
+                lay.gdn.pf_out_rows = kPrefetchStepRows;
+                lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
+            }
+            if (g.world > 1) {
+                const bool attn_folded = (lay.full ? lay.attn.ar_out : lay.gdn.ar_out) && g.wire_exact;
+                if (!attn_folded) {
+#if QWEN35_EXL3_MOE
+                    const rad_weight ffn_w = lay.moe.sh_gu_exl3 ? lay.moe.wt_sh_gu.pf_weight()
+                                                                : lay.moe.sh_gate_up.w;
+#else
+                    const rad_weight ffn_w = lay.mlp.wt_gate_up.pf_weight();
+#endif
+                    if (ffn_w) {
+                        if (lay.full) {
+                            lay.attn.pf_w  = ffn_w;
+                            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, kPrefetchBytes);
+                        } else {
+                            lay.gdn.pf_w  = ffn_w;
+                            lay.gdn.op_pf = decl_prefetch(b, lay.gdn.pf_w, kPrefetchBytes);
+                        }
+                    }
+                }
+                bool ffn_folded = false;
+#if QWEN35_EXL3_MOE
+                ffn_folded = lay.moe.ar_out && g.wire_exact;
+#endif
+                if (!ffn_folded && l + 1 < m.n_main) {
+                    const Layer& nx = m.layers[(size_t)l + 1];
+                    lay.pf_next_w  = nx.full ? nx.attn.wt_qg.pf_weight() : nx.gdn.wt_in.pf_weight();
+                    lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
+                }
+            }
+        }
+    }
+    /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved (the MTP head's prologue joins
+     * the count where it declares, below) */
+    bool qk_any = false;
+    for (const Layer& lay : m.layers) qk_any = qk_any || (lay.full && lay.attn.op_qk_kv);
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -1305,10 +1362,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (embed_tq) is refused by name. */
     if (m.n_taps > 0) {
         const int df_kind = dflash_kind(meta);
-        if (m.tok_bits) {
-            fprintf(stderr, "qwen35_exl3: the %s drafter embeds through the bf16 or exl3i token table; this "
+        if (m.embed.tok_bits) {
+            fprintf(stderr, QWEN35_EXL3_TAG ": the %s drafter embeds through the bf16 or exl3i token table; this "
                             "container's token_embd is table-quantised (embed_tq, %d bits) -- convert it to speculate\n",
-                    df_kind == 2 ? "DFlash2" : "DFlash", m.tok_bits);
+                    df_kind == 2 ? "DFlash2" : "DFlash", m.embed.tok_bits);
             return RAD_E_UNSUPPORTED;
         }
         if (df_kind == 2) {
@@ -1323,16 +1380,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             dt.n_taps      = m.n_taps;
             dt.escale      = 1.0;
             dt.src         = m.b_dfsrc;
-            dt.w_tok       = m.w_tok;
+            dt.w_tok       = m.embed.w_tok;
             dt.tok_src     = nm.ckpt("lm_head.weight");
             dt.tok_src_alt = nm.ckpt("model.language_model.embed_tokens.weight");
             dt.base_layer  = (int)m.n_main;
             dt.wt_head     = &m.wt_head;
-            dt.tok_m       = m.tok_m;
-            dt.tok_cb      = m.tok_cb;
-            dt.tok_r16     = m.tok_r16;
-            dt.w_tok_suh   = m.w_tok_suh;
-            dt.w_tok_svh   = m.w_tok_svh;
+            dt.tok_m       = m.embed.tok_m;
+            dt.tok_cb      = m.embed.tok_cb;
+            dt.tok_r16     = m.embed.tok_r16;
+            dt.w_tok_suh   = m.embed.w_suh;
+            dt.w_tok_svh   = m.embed.w_svh;
             RAD_ARCH_TRY(Dflash1EXL3::declare_drafter(b, meta, ctx, nm, m.g, dt, &m.df1, &m.kv_draft));
             m.have_df1 = true;
         }
@@ -1358,11 +1415,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0) {
-            if (m.tok_bits) {
+            if (m.embed.tok_bits) {
                 fprintf(stderr, QWEN35_EXL3_TAG ": the MTP head embeds through the bf16 or exl3i token table; "
                                 "this container's token_embd is table-quantised (embed_tq, %d bits) -- "
                                 "convert it to speculate\n",
-                        m.tok_bits);
+                        m.embed.tok_bits);
                 return RAD_E_UNSUPPORTED;
             }
             MtpHead::Wire tw{};
@@ -1409,40 +1466,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * a draft round writes its K and V at the trunk token's slot, so a rejected draft is
              * overwritten, not rolled back (the stock's bind, qwen35_fp8.cpp:1445) */
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
-            RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.w_tok,
+            RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.embed.w_tok,
                                        m.wt_head, head_vocab, final_wadd, tw, ts));
             m.have_mtp = true;
 
-            /* the head's own embed pair, the trunk's table through the head's e buffer */
-            if (m.tok_m) {
-                const rad_weight ew[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
-                m.op_embed_m = rw(b, RAD_OP(b, "embed_exl3i",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
-                                                RAD_INT("n_embd", g.n_embd),
-                                                RAD_INT("n_vocab", g.n_vocab_all),
-                                                RAD_INT("m", m.tok_m),
-                                                RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)),
-                                                RAD_INT("r16", m.tok_r16)),
-                                     ew, 3),
-                                 {}, {m.mtp.w.e});
-            } else {
-                m.op_embed_m = rw(b, RAD_OP(b, "embed_lookup",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
-                                                RAD_INT("n_embd", g.n_embd),
-                                                RAD_INT("n_vocab", g.n_vocab),
-                                                RAD_STR("dtype", g.dtype),
-                                                RAD_INT("vocab_offset", g.vocab_off)),
-                                     RAD_WEIGHTS(m.w_tok)),
-                                 {}, {m.mtp.w.e});
-            }
-            if (g.world > 1 && !m.tok_m) {
-                m.op_embed_m_ar = rw(b, RAD_OP(b, "all_reduce",
-                                         RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                    RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
-                                                    RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
-                                         RAD_NOWEIGHTS),
-                                     {m.mtp.w.e}, {m.mtp.w.e});
-            }
+            /* the head's own embed op, the trunk's table through the head's e buffer */
+            if (m.media) RAD_ARCH_TRY(m.mrows_mtp.declare(b, g.max_tok, g.n_embd, m.mtp.w.e));
+            RAD_ARCH_TRY(m.embed_mtp.declare(b, g, g.max_tok, m.mtp.w.e, m.embed.w_tok, 0, 0, 0,
+                                             m.embed.w_suh, m.embed.w_svh, m.embed.tok_m,
+                                             m.embed.tok_cb, m.embed.tok_r16, m.media));
 
             /* serial drafter: max_spec dependent passes, each embedding the last one's proposal.
              * Coupled mode reads column 0 of didx (pitch 8); uncoupled proposes through the
@@ -1473,9 +1505,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     const Model& m = g_model[slot];
+    if (!m.embed.op) {
+        rad_step_fail(c, QWEN35_EXL3_TAG ": model is not declared");
+        return;
+    }
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {
+        if (!m.media) {
+            rad_step_fail(c, QWEN35_EXL3_TAG ": vision encoder step requested on a text-only model");
+            return;
+        }
         m.vit.step(c, batch);
         return;
     }
@@ -1492,53 +1532,40 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else                       m.df1.context(c, batch);
             return;
         }
-        /* the cos / sin rows past the committed end first: the MTP head's round k sits at
-         * head_i + k - 1 and a stale row would silently cost acceptance; re-filling is idempotent. */
-        if (m.op_rope_cs && m.have_mtp && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
-            RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
         if (!m.have_mtp) {
             rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has "
                              "neither an `mtp.` block nor a `draft.` one, or declare ran at max_spec 0");
             return;
         }
+        const int r = batch->draft_pass;
+        if (r == 1) {
+            rad_step_fail(c, "the MTP head was handed a draft-round-1 pass: that round is carried by "
+                             "the history pass (RadBatch::draft_out_ids) and has no pass of its own");
+            return;
+        }
+        if (m.mtp.w.coupled && (r == 0 || r > m.mtp.g.max_spec)) {
+            rad_step_fail(c, "Qwen35 MTP coupled round outside the declared draft depth");
+            return;
+        }
+        const int64_t l_draft = r < 0 ? batch->n_draft_out : batch->n_tok;
+        if (m.mtp.w.coupled && (r > 0 || l_draft > 0) &&
+            (!batch->seq_ids || l_draft > m.mtp.g.max_seqs || batch->n_seq > m.mtp.g.max_seqs)) {
+            rad_step_fail(c, "Qwen35 MTP coupled step requires seq_ids within max_seqs");
+            return;
+        }
+        /* the cos / sin rows past the committed end first: the MTP head's round k sits at
+         * head_i + k - 1 and a stale row would silently cost acceptance; re-filling is idempotent. */
+        if (m.op_rope_cs && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
+            RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
         /* the MTP head: the history rows gather first, the head's embedding into its own e is the
          * table's kind (the pair the declare built), then the head over the two */
         m.mtp.gather(c, batch);
-        if (m.tok_m)
-            RAD_ISSUE_N(c, m.op_embed_m, batch->n_tok,
-                        praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-                        RAD_W(m.w_tok_suh), RAD_W(m.w_tok_svh), brows(m.mtp.w.e, batch->n_tok));
-        else
-            RAD_ISSUE_N(c, m.op_embed_m, batch->n_tok,
-                        praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-                        brows(m.mtp.w.e, batch->n_tok));
-        if (m.op_embed_m_ar) {
-            RAD_ISSUE_N(c, m.op_embed_m_ar, (int64_t)batch->n_tok * m.g.n_embd,
-                        brows(m.mtp.w.e, batch->n_tok), RAD_NONE);
-        }
+        m.embed_mtp.step(c, batch, batch->n_tok, &m.mrows_mtp, batch->draft_pass < 0);
         m.mtp.step(c, batch);
         return;
     }
 
-    if (m.tok_bits)
-        RAD_ISSUE_N(c, m.op_embed, batch->n_tok,
-                    praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok), RAD_W(m.w_tok_scale),
-                    RAD_W(m.w_tok_table), brows(m.b_x, batch->n_tok));
-    else if (m.tok_m)
-        RAD_ISSUE_N(c, m.op_embed, batch->n_tok,
-                    praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok), RAD_W(m.w_tok_suh),
-                    RAD_W(m.w_tok_svh), brows(m.b_x, batch->n_tok));
-    else
-        RAD_ISSUE(c, m.op_embed,
-                  praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
-                  brows(m.b_x, batch->n_tok));
-
-    m.mrows.step(c, batch, m.b_x, batch->n_tok);
-
-    if (m.op_embed_ar) {
-        RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
-                    brows(m.b_x, batch->n_tok), RAD_NONE);
-    }
+    m.embed.step(c, batch, batch->n_tok, &m.mrows, true);
 
     /* exl3_fuse.h qk: the rope table's rows for this step, read by every attention layer's fused prologue */
     if (m.op_rope_cs && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
@@ -1547,50 +1574,58 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* pend: the last block left its residual add (x += h) to the next norm (exl3_fuse.h addnorm) */
     const int64_t pf_h =
         batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows ? 1 : INT64_MAX;
+    const int64_t T = batch->n_tok;
     bool pend = false;
+    bool pend_ar = false;
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
+#if QWEN35_EXL3_MOE
+        const MoeNorm& mn = m.norms[(size_t)li];
+        const bool skip_attn_ar = m.defer_add && mn.op_arn && ar_wire_is_exact(m.g, T);
+        if (l.full) l.attn.step(c, batch, pend, m.defer_add, pend_ar, skip_attn_ar);
+        else        l.gdn.step(c, batch, pend, m.defer_add, pend_ar, skip_attn_ar);
+        if (skip_attn_ar) {
+            RAD_ISSUE_N(c, mn.op_arn, T, brows(m.b_h, T), brows(m.b_x, T),
+                        RAD_W(mn.w), brows(m.b_h, T));
+        } else {
+            const Exl3Aq no_aq{};   /* the routed build's norm has no AQ site */
+            issue_in_norm(c, T, m.defer_add, mn.op_add, mn.op_addnorm, mn.op_norm,
+                          no_aq, m.b_x, m.b_h, mn.w);
+        }
+        const MoeQEXL3::Beside pf{ nullptr, nullptr, l.op_pf_next, l.pf_next_w, pf_h };
+        l.moe.step(c, batch, pf);
+        l.proj.step(c, batch, 0, T);
+        pend = (l.moe.op_add == 0);
+        pend_ar = pend && l.moe.ar_out && ar_wire_is_exact(m.g, T);
+#else
         if (l.full) l.attn.step(c, batch, pend, m.defer_add);
         else        l.gdn.step(c, batch, pend, m.defer_add);
         /* a tapped or steered layer finishes x itself: the tap or projection reads it */
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
         const bool defer_here = m.defer_add && !tap && !l.proj.steered();
-#if QWEN35_EXL3_MOE
-        /* The routed layer: fold any pending residual add from the attention/GDN block into the
-         * plugin's norm leg, then run the routed experts and shared arm. Untapped unsteered layers
-         * defer the MoE residual add into the next block's add_rmsnorm or exl3i_actq(res=1) when
-         * defer_add is active; tapped or steered layers finish x in place. */
-        {
-            const MoeNorm& mn = m.norms[(size_t)li];
-            const Exl3Aq no_aq{};   /* the routed build's norm has no AQ site */
-            issue_in_norm(c, batch->n_tok, m.defer_add, mn.op_add, mn.op_addnorm, mn.op_norm,
-                          no_aq, m.b_x, m.b_h, mn.w);
-            l.moe.step(c, batch);
-        }
-#else
-        prefetch_beside(c, l.op_pf_gu, l.pf_gu_w, pf_h);
-        l.mlp.step(c, batch, m.defer_add, defer_here);
-#endif
-        prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
-        l.proj.step(c, batch, 0, batch->n_tok);
+        const MlpEXL3::Beside pf{ l.op_pf_next, l.pf_next_w, pf_h };
+        l.mlp.step(c, batch, m.defer_add, defer_here, &pf);
+        l.proj.step(c, batch, 0, T);
         pend = defer_here;
+#endif
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] != (int)li) continue;
-            RAD_ISSUE(c, m.op_tap, brows(m.b_x, batch->n_tok),
-                      bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, batch->n_tok));
+            RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                      bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
         }
     }
 
-    if (pend && m.op_final_addnorm) {
-        RAD_ISSUE(c, m.op_final_addnorm, brows(m.b_x, batch->n_tok), brows(m.b_h, batch->n_tok), RAD_W(m.w_out_norm),
-                  brows(m.b_h, batch->n_tok));
+    if (pend && pend_ar && m.op_final_arn && ar_wire_is_exact(m.g, T)) {
+        RAD_ISSUE_N(c, m.op_final_arn, T, brows(m.b_h, T), brows(m.b_x, T), RAD_W(m.w_out_norm),
+                    brows(m.b_h, T));
+    } else if (pend && m.op_final_addnorm) {
+        RAD_ISSUE(c, m.op_final_addnorm, brows(m.b_x, T), brows(m.b_h, T), RAD_W(m.w_out_norm),
+                  brows(m.b_h, T));
     } else {
-        if (pend) RAD_ISSUE(c, m.op_final_add, brows(m.b_x, batch->n_tok), brows(m.b_h, batch->n_tok),
-                            brows(m.b_x, batch->n_tok));
-        RAD_ISSUE(c, m.op_final_norm,
-                  brows(m.b_x, batch->n_tok), RAD_W(m.w_out_norm), brows(m.b_h, batch->n_tok));
+        if (pend) RAD_ISSUE(c, m.op_final_add, brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
+        RAD_ISSUE(c, m.op_final_norm, brows(m.b_x, T), RAD_W(m.w_out_norm), brows(m.b_h, T));
     }
 
     if (batch->n_out > 0) {

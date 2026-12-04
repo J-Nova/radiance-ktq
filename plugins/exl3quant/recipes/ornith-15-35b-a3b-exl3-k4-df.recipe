@@ -1,16 +1,17 @@
 # ornith-15-35b-a3b-exl3-k4-df.recipe -- Ornith 1.5 35B-A3B with a DFlash (v1) drafter in place
 # of the MTP head, served by qwen35moe_exl3 over exllamav3's output level <level>.
 #
-#   data/exl3_level_stamp.py <level>        # once, before converting
-#   data/exl3_recipe_check.py \
-#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df.recipe <level> <checkpoint>
+#   python3 -B -I tools/exl3_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/exl3_recipe_check.py \
+#       --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> --draft-model <dflash-checkpoint> \
-#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df.recipe \
+#       --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df.recipe \
 #       --set quantization_config.quant_method=exl3 \
 #       -o ornith-15-35b-a3b-exl3-k4-df.rad
 #
 # Trunk linears and routed experts import EXL3-V3 trellises (codebook mad) as exl3i planes. The
-# shared expert, router, norms, GDN small tensors, and embeddings stay in checkpoint float format.
+# shared expert, router, norms, GDN small tensors, vision tower (v.*), and embeddings stay in
+# checkpoint float format.
 # The DFlash drafter's linears use MXFP4 (codes=fp4_e2m1 group=32 scale=e8m0), and its
 # draft_head uses symmetric int8 (codes=i8 group=128 scale=f16 clamp=sym). Norms stay as in the
 # drafter checkpoint. MTP rules are omitted because DFlash replaces the MTP head.
@@ -58,3 +59,26 @@ dflash.blk.*.attn_output.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.blk.*.ffn_gate_up.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.blk.*.ffn_down.weight     rtn    codes=fp4_e2m1 group=32 scale=e8m0
 dflash.draft_head.weight         rtn    codes=i8 group=128 scale=f16 clamp=sym
+
+# -- the vision tower: the v.* container names of the stock block (<arch/rad_block_vit.h>)
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16
