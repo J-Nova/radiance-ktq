@@ -59,6 +59,10 @@ static inline int ktqi_moe_rw_for(int64_t T, int64_t top_k, int gate_up) {
 #define KTQI_MOE_I8_GU_MT 4
 #endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
+/* LDS bytes of the int8 prefill tile at rw rows a unit: two activation tiles of [mats][rw][136] B + [mats][rw] f32 (double
+ * buffered: ktqi_moe.hip.h moe_i8_pass). gate_up at 4 tiles 35.8 KB, down / up 17.9 KB -- R9700: gate_up ran the same
+ * from 20 to 49 KB, down the same to 21.5 KB and x1.03-1.06 / x1.19-1.30 slower at 25.6 / 38 KB. */
+#define KTQI_MOE_I8_LDS(mats, rw) ((size_t)2 * (size_t)(mats) * (size_t)(rw) * (136 + 4))
 static inline int ktqi_moe_rw(int64_t T, int64_t top_k) {
     return ktqi_moe_rw_for_exp(T, top_k, 0, 0);
 }
