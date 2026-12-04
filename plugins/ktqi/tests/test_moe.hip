@@ -1498,7 +1498,7 @@ static void bench_shape(const BenchShape& sh) {
 
     const KtqiMoePos* at_gu = ktqi_moe_positions(KTQI_MOE_GATE_UP);
     const KtqiMoePos* at_dn = ktqi_moe_positions(KTQI_MOE_DOWN);
-    for (int64_t ntok : {1, 2, 4, 6, 8, 16, 64, 256}) {
+    for (int64_t ntok : {1, 2, 4, 6, 8, 16, 64, 256, 2048}) {   // 2048: a prefill chunk (~128 rows an expert at top_k 8 of 128)
         RNG = 0x1234567ull + (uint64_t)ntok;
         const Routing rt = make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0);
         const int64_t T = rt.T;
@@ -1548,7 +1548,7 @@ static void bench_shape(const BenchShape& sh) {
 
         int live = 0;
         for (int64_t e = 0; e < sh.ne; ++e) live += rt.off[(size_t)e + 1] > rt.off[(size_t)e];
-        const int it = ntok <= 16 ? 200 : ntok <= 64 ? 60 : 30;
+        const int it = ntok <= 16 ? 200 : ntok <= 64 ? 60 : ntok <= 256 ? 30 : 6;
 
         const double tg0 = time_us([&] { if (launch(PI.gu, g) != RAD_OK) std::exit(3); }, it);
         const double td0 = time_us([&] { if (launch(PI.dn, d) != RAD_OK) std::exit(3); }, it);
@@ -1583,7 +1583,7 @@ static void run_bench() {
     std::printf("device: %s (%s)\n", prop.name, prop.gcnArchName);
     std::printf("KTQI_MOE_MODE: %s\n", (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
-    std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30), min rep (us)\n");
+    std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
@@ -1604,6 +1604,13 @@ static void run_bench() {
         { "Qwen4-35B-A3B TP2 (K5.25)",         84, 84,  256, 2048, 256,  8, 1,  0.0 },
         { "Qwen4-35B-A3B TP4 (K4.5)",          72, 72,  128, 2048, 256,  8, 1,  0.0 },
         { "Qwen4-35B-A3B TP4 (K5.25)",         84, 84,  128, 2048, 256,  8, 1,  0.0 },
+        // Gemma-4-26B-A4B (hidden 2816, moe_intermediate 768, 128 experts, top_k 8): the m300 .. m475 containers' expert rates
+        { "Gemma-4 26B-A4B TP1 (K3.0)",        48, 48,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP1 (K4.0)",        64, 64,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP1 (K5.0)",        80, 80,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K3.0)",        48, 48,  768, 2816,  64,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K4.0)",        64, 64,  768, 2816,  64,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K5.0)",        80, 80,  768, 2816,  64,  8, 1,  0.0 },
     };
     for (const BenchShape& sh : shapes) bench_shape(sh);
 }
