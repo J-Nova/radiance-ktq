@@ -151,6 +151,15 @@ The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instea
 expert on average: a unit decodes the expert's weight once for all its tiles. Same bits (`test_moe` W). R9700:
 `test_moe --bench` gate_up at 2048 tokens x0.77-0.85 (Gemma-4-26B-A4B, Hy4-flash expert-parallel, Ling shapes), x0.87-0.93
 (Qwen3.5-MoE, width-sharded Hy4); e2e Gemma-4-26B-A4B prefill 8k +6 %, 32k +5 %; decode unchanged.
+The int8 prefill tile is double-buffered: the next 128-K block's activation rows are loaded under the current block's decode
+and WMMAs and stored into a second LDS tile, one barrier a block instead of two; the code words are loaded two k-steps ahead
+across column tiles and blocks; the epilogue's svh is read once a unit. Same bits (`test_moe` B, W). R9700 `test_moe --bench`
+at 2048 tokens: gate_up x0.93-0.95, down x0.96-1.00; e2e Gemma-4-26B-A4B prefill 8k +2 %, 32k +1.6 %; decode unchanged.
+Parts of the tile compiled out (R9700, Gemma shapes, 2048 tokens): the weight decode is 30-33 % of gate_up and 42-47 % of
+down, the WMMAs 10 % / 17-20 %, the epilogue 10 % / 25-30 %. A decode-once int8 plane an expert (the dense A8 path's scheme)
+ran x1.10-1.13 slower at ~128 rows an expert (the plane is more bytes than the codes it replaces) and x0.91-0.95 at ~256:
+it would pay only for experts a pass routes 250+ rows to. Open: the cross-tile code prefetch in the decode forms -- at 8-16
+tokens it ran x0.80-0.86 at K3 and x0.92-0.96 at K5 but x1.01-1.02 at K4 (9070 XT), so it wants a per-rate choice.
 Where a Gemma-4-26B-A4B step goes (m475, TP1): decode b1 is launch-bound (~780 launches a 12 ms step; the experts' gate_up +
 down 2.3 ms); a 2048-token prefill chunk is experts' gate_up 32 %, attention 24 %, the dense trunk 22 %, experts' down 10 %.
 
