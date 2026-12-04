@@ -56,15 +56,18 @@ container the way `plugins/exl3quant/README.md`'s Gemma 4 rows map its names (`s
   GEMM, top-k, `per_expert_scale`, `pre_feedforward_layernorm_2`, `moe_scatter`, `moe_gather`,
   `post_feedforward_layernorm_2`) and runs EXL3-V3 `moe_exl3_gate_up` (`dtype` rate string,
   `a_rot` 0, `glu` `gelu_tanh`) and `moe_exl3_down`. The router, `router.scale`, `per_expert_scale`,
-  and the norms stay plain bf16 weights. Experts use expert parallelism: each rank holds
-  `n_expert / world` whole experts, while every rank replicates the router. Both arms write their
-  partial sums into one `[2T, n_embd]` buffer and share one all-reduce. Residual junctions, weight
-  prefetch, and prefill overlap stay off on routed models because three readers share the residual.
-  The plugin refuses and names: unpadded expert or dense widths (pad experts to 768 and the dense
-  arm to 2560 with zero rows and columns), non-exl3i experts, mixed rates within a layer projection,
-  rank counts that do not give each rank an even expert count, and speculative decoding with an
-  assistant head. Tensor parallelism 4 works when global KV heads split evenly; Gemma 4 26B-A4B has
-  two global KV heads, so it serves at TP 1 and 2.
+  and the norms stay plain bf16 weights. Experts can use width-sharded TP when
+  `moe_intermediate_size` divides `128 * world` (and `RADIANCE_EXPERTS_WHOLE != 1`), or expert
+  parallelism (`n_expert / world` whole experts per rank) otherwise; every rank replicates the
+  router. Both arms write their partial sums into one `[2T, n_embd]` buffer and share one
+  all-reduce. Residual junctions (`j_ma` and `j_am` with `full_res`) and `prefetch_beside`
+  (`world > 1`) run on routed layers; prefill overlap stays off. The plugin refuses and names:
+  unpadded expert or dense widths (pad experts to 768 and the dense arm to 2560 with zero rows and
+  columns), non-exl3i experts, mixed rates within a layer projection, rank counts that do not give
+  each rank an even expert count, and speculative decoding with an assistant head. Tensor
+  parallelism 4 works even when `1 < num_global_key_value_heads < world` (such as Gemma 4 26B-A4B
+  with 2 global KV heads or E4B with 2 KV heads), because `decl_exl3_weight_span` replicates each
+  shared KV head's row span across rank pairs.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
   above; a step's decode and verify rows chain via ABI 46 kernel chaining, including the EXL3
@@ -86,7 +89,8 @@ prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `exl3i` re
 cmake -S . -B build-gemma4-exl3 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
   -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
-  -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF
+  -DEXL3_BUILD_QWEN35=OFF -DEXL3_BUILD_BAILING=OFF \
+  -DEXL3_BUILD_NEMOTRONH=OFF -DEXL3_BUILD_HY4=OFF -DEXL3_BUILD_RICURSIVE=OFF
 cmake --build build-gemma4-exl3 -j
 ctest --test-dir build-gemma4-exl3 -L host --output-on-failure
 ```
@@ -100,12 +104,13 @@ rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 
 the step order, a mixed container, two engines in one process on their own slots, the token
 table (a quantised one gathered on every rank, each plane read by the gather alone, and scaled on
 rank 0, zeros on the others; the assistant head's gather; the forms the gathers do not serve
-refused), and Gemma 4 E4B: its KV-shared layers, tp 2, and its per-layer table quantised (gathered
-  whole on every rank, scaled by 16, no all-reduce) or refused. Gemma 4 26B-A4B (30 layers, 128
-  experts) declares at TP 1 and 2, and declares at TP 4 when four global KV heads are present. The
-  test checks op counts, expert parameters (`dtype`, `a_rot` 0, `glu` `gelu_tanh`), weight tables,
-  name maps, the shared layer all-reduce, all three router paths, multi-pass routing, and every
-  named refusal. The shared BF16 vision tower (`Gemma4Vision`) declares on both dense and routed
+refused), Gemma 4 E4B (KV-shared layers, tp 2 and tp 4, per-layer table quantised or refused),
+Gemma 4 26B-A4B (30 layers, 128 experts at TP 1, 2 and 4 with `G4Junction`, `prefetch_beside`,
+DFlash1, `RADIANCE_EXPERTS_WHOLE=1`, and non-EXL3 dense-arm concurrency), bidirectional vision,
+`draft_tree`, `max_out_rows`, `i8`/`i4r` KV cache, `weight_prefetch_off`, audio, and unified vision.
+The test checks op counts, expert parameters (`dtype`, `a_rot` 0, `glu` `gelu_tanh`), weight tables,
+name maps, the shared layer all-reduce, all three router paths, multi-pass routing, and every
+named refusal. The shared BF16 vision tower (`Gemma4Vision`) declares on both dense and routed
   models, runs its encoder pass, scatters media rows in text passes, and wires E-series per-layer
   image placeholders. Two DFlash cases declare a drafter
 beside the EXL3 trunk linears (the 31B shape at block 16, and Bolt-E4B's at block 8 on E4B at tp 1
