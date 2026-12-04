@@ -36,6 +36,7 @@
 
 #include <arch/rad_arch.h>
 #include <rad_prefill_split.h>
+#include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_ple.h>
 #include <arch/rad_block_vit.h>
@@ -43,6 +44,7 @@
 
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
+#include "exl3i_rerank.h"
 #include "rad_block_attn_qsa_exl3.h"
 #include "rad_block_gdn_hc_exl3.h"
 #include "rad_block_mlp_hc_exl3.h"
@@ -247,12 +249,14 @@ struct Model {
     bool              has_qsa = false;
     bool              media = false;
     bool              have_mtp = false;
+    bool              have_df = false;
 
     rad_kvgroup kv_full     = 0;
     rad_kvgroup kv_state    = 0;
     rad_kvgroup kv_conv     = 0;
     rad_kvgroup kv_qsa_bkey = 0;
     rad_kvgroup kv_qsa_tail = 0;
+    rad_kvgroup kv_draft    = 0;
 
     rad_weight      w_tok = 0;
     Exl3DenseWeight wt_lm_head{};
@@ -278,6 +282,15 @@ struct Model {
     rad_buf          b_hout = 0, b_logits = 0;
     rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_hout = 0;
 
+    /* DFlash2 block-diffusion drafter state and trunk stream taps. */
+    Dflash2          df{};
+    Dflash2::Wire    dfw{};
+    enum { MAX_TAPS = 8 };
+    int              n_taps = 0;
+    int              tap_layer[MAX_TAPS] = {};
+    rad_buf          b_dfsrc = 0;          /* [T, n_taps * n_embd] */
+    rad_op           op_tap = 0;           /* cast copy into column slice of b_dfsrc */
+
     HcEnter               enter{};
     HyperConn             mixer{};
     MediaRows             mrows{};
@@ -295,6 +308,262 @@ struct Model {
 };
 
 static Model g_model[MAX_SLOTS];
+
+static const char* meta_val(const RadModelMeta* m, const char* key) {
+    if (!m || !key || !m->kv_key || !m->kv_val) return nullptr;
+    for (int i = 0; i < m->n_kv; ++i)
+        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
+    return nullptr;
+}
+
+static int dflash_kind(const RadModelMeta* meta) {
+    const char* da = rad_meta_gets(meta, "draft.architectures", "");
+    if (!da || !std::strstr(da, "DFlash")) return 0;
+    return std::strstr(da, "DFlash2") ? 2 : 1;
+}
+
+static long long dflash_block(const RadModelMeta* meta) {
+    long long bs = rad_meta_geti(meta, "draft.block_size", 0);
+    if (bs <= 0) bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
+    return bs > 0 ? bs : 0;
+}
+
+/* Declare stock DFlash2 block-diffusion drafter over HyperConn mixed-input taps.
+ * Rescores top-32 draft candidates directly against the trunk's EXL3-V3 output.weight via
+ * exl3i_rerank (zero extra VRAM) at TP1/TP2/TP4, or an optional dflash.rerank_head.weight copy. */
+static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                           Model& m, int base_layer, const char* lm_src) {
+    Names nm;
+    Geom  dg{};
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
+
+    Dflash2::Config dc{};
+    dc.short_block = 1;
+    dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kMlpPrefetchBytes : 0;
+    dc.n_taps      = m.n_taps;
+    dc.block       = ctx->max_spec + 1;
+    dc.taps        = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
+    dc.group       = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
+    dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
+    dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
+    dc.causal      = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
+    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
+        dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
+                                  rad_meta_geti(meta, "draft.sliding_window", 0));
+    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 drafter states no selector geometry "
+                     "(rank %lld, top_k %lld)\n",
+                     QWEN4_EXL3_ARCH_ID, (long long)dc.sel_rank, (long long)dc.sel_topk);
+        return RAD_E_INVAL;
+    }
+    if (dc.sel_topk > Dflash2::kRerankR) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 selector_top_k %lld exceeds ceiling %lld\n",
+                     QWEN4_EXL3_ARCH_ID, (long long)dc.sel_topk, (long long)Dflash2::kRerankR);
+        return RAD_E_UNSUPPORTED;
+    }
+    const long long trained = dflash_block(meta);
+    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 query block %lld must be a power of two "
+                     "(max_spec=%d; trained block_size=%lld)\n",
+                     QWEN4_EXL3_ARCH_ID, (long long)dc.block, ctx->max_spec, trained);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (dg.max_tok < dc.block) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 max_tok %lld is smaller than block_size %lld\n",
+                     QWEN4_EXL3_ARCH_ID, (long long)dg.max_tok, (long long)dc.block);
+        return RAD_E_INVAL;
+    }
+    if (trained > 0 && trained != dc.block)
+        rad_note(b, "%s: DFlash2 trained at block_size %lld (%lld drafts), running at %lld",
+                 QWEN4_EXL3_ARCH_ID, trained, trained - 1, (long long)dc.block);
+
+    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
+    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
+    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
+    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 scaling/softcap (escale=%g, omul=%g, scap=%g) "
+                     "is not supported\n",
+                     QWEN4_EXL3_ARCH_ID, escale, omul, scap);
+        return RAD_E_UNSUPPORTED;
+    }
+
+    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+
+    const int64_t qd  = dg.n_head * dg.head_dim;
+    const int64_t kvd = dg.n_head_kv * dg.head_dim;
+    int64_t qr = dg.max_seqs * dc.block;
+    if (qr > dg.max_tok) qr = dg.max_tok;
+    const int64_t sr   = dg.max_seqs * dc.steps();
+    const int64_t spad = ((sr + 15) / 16) * 16;
+
+    Dflash2::Wire& dw = m.dfw;
+    dw.src     = m.b_dfsrc;
+    dw.c       = decl_b(b, nm.f("df_c"),       dg.act_dtype, {dg.max_tok, dg.n_embd});
+    dw.ck      = decl_b(b, nm.f("df_ck"),      dg.act_dtype, {dg.max_tok, kvd});
+    dw.cv      = decl_b(b, nm.f("df_cv"),      dg.act_dtype, {dg.max_tok, kvd});
+    dw.x       = decl_b(b, nm.f("df_x"),       dg.act_dtype, {qr, dg.n_embd});
+    dw.h       = decl_b(b, nm.f("df_h"),       dg.act_dtype, {qr, dg.n_embd});
+    dw.h2      = decl_b(b, nm.f("df_h2"),      dg.act_dtype, {qr, dg.n_embd});
+    dw.coef    = decl_b(b, nm.f("df_coef"),    dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
+    dw.q       = decl_b(b, nm.f("df_q"),       dg.act_dtype, {qr, qd});
+    dw.k       = decl_b(b, nm.f("df_k"),       dg.act_dtype, {qr, kvd});
+    dw.v       = decl_b(b, nm.f("df_v"),       dg.act_dtype, {qr, kvd});
+    dw.attn    = decl_b(b, nm.f("df_attn"),    dg.act_dtype, {qr, qd});
+    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
+    dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, {qr, dg.n_ff});
+
+    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
+    dc.fc_mapped = true;
+    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
+    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
+    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
+                      dg.n_ff % dqg)) {
+        std::fprintf(stderr,
+                     "radiance: %s: rotated int8 DFlash2 requires widths divisible by %lld\n",
+                     QWEN4_EXL3_ARCH_ID, (long long)dqg);
+        return RAD_E_INVAL;
+    }
+    auto dqs = [&](int64_t n) { return (n + dqg - 1) / dqg; };
+    dw.srcq  = decl_b(b, nm.f("df_srcq"), dqt,     {dg.max_tok, dc.n_taps * dg.n_embd});
+    dw.srcs  = decl_b(b, nm.f("df_srcs"), RAD_F32, {dg.max_tok, dqs(dc.n_taps * dg.n_embd)});
+    dw.cq    = decl_b(b, nm.f("df_cq"),   dqt,     {dg.max_tok, dg.n_embd});
+    dw.cs    = decl_b(b, nm.f("df_cs"),   RAD_F32, {dg.max_tok, dqs(dg.n_embd)});
+    dw.h2q   = decl_b(b, nm.f("df_h2q"),  dqt,     {qr, dg.n_embd});
+    dw.h2s   = decl_b(b, nm.f("df_h2s"),  RAD_F32, {qr, dqs(dg.n_embd)});
+    dw.atq   = decl_b(b, nm.f("df_atq"),  dqt,     {qr, qd});
+    dw.ats   = decl_b(b, nm.f("df_ats"),  RAD_F32, {qr, dqs(qd)});
+    dw.ffq   = decl_b(b, nm.f("df_ffq"),  dqt,     {qr, dg.n_ff});
+    dw.ffs   = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
+    dw.sel_h = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
+    dw.hp    = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
+    dw.dq    = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
+    dw.ds    = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
+    dw.dsum  = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
+    dw.dlog  = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
+
+    const bool dh_shard = Dflash2::head_sharded(dg);
+    {
+        const char* rn = nm.f("dflash.rerank_head.weight");
+        RAD_ARCH_TRY(map_copy(b, rn, lm_src));
+        const uint32_t hd = weight_codes_dtype(b, rn, RAD_BF16);
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (dh_shard || dg.world <= 1)) {
+            m.df.w_lm = decl_w(b, rn, hd, {dg.n_vocab, dg.n_embd},
+                               RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            if (!m.df.w_lm) return RAD_E_INVAL;
+            m.df.top_w = Dflash2::kRerankR;
+        }
+    }
+    if (!m.df.w_lm && m.wt_lm_head.is_exl3i && (dh_shard || dg.world <= 1) &&
+        rad_op_declared(b, EXL3I_OP_RERANK)) {
+        if (!exl3_test_pins().rerank_off) {
+            const rad_weight hw[3] = {
+                m.wt_lm_head.w_codes, m.wt_lm_head.w_suh, m.wt_lm_head.w_svh
+            };
+            RadParam rp[7] = {
+                RAD_RANGE("M", 1, sr),
+                RAD_INT("R", Dflash2::kRerankR),
+                RAD_INT("N", m.wt_lm_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
+                RAD_INT("K", m.g.n_embd),
+                RAD_STR("rate", m.wt_lm_head.rate),
+                RAD_STR("codebook", m.wt_lm_head.cb_name),
+                RAD_INT("vocab_off", m.wt_lm_head.replicated ? 0 : m.g.vocab_off),
+            };
+            const rad_op o = rad_decl_op(b, EXL3I_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
+            if (o && rad_op_resolved(b, o)) {
+                m.df.op_rr_ext = o;
+                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
+                m.df.top_w = Dflash2::kRerankR;
+            }
+        }
+    }
+
+    if ((m.df.w_lm || m.df.op_rr_ext) && m.df.top_w < dc.sel_topk) return RAD_E_INVAL;
+    const int64_t tw = (m.df.w_lm || m.df.op_rr_ext) ? m.df.top_w : dc.sel_topk;
+    dw.cand   = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
+    dw.unary  = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
+    if (dh_shard) {
+        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
+        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
+    }
+    if (m.df.op_rr_ext) {
+        const rad_buf rd[2] = { dw.sel_h, dw.cand };
+        const rad_buf wr[3] = { dw.cand, dw.unary, dw.dpair };
+        rad_op_reads (b, m.df.op_rr_ext, rd, 2);
+        rad_op_writes(b, m.df.op_rr_ext, wr, dh_shard ? 3 : 2);
+    }
+    const int64_t nodes = dc.steps();
+    dw.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
+
+    if (!dw.c || !dw.ck || !dw.cv || !dw.x || !dw.h || !dw.h2 || !dw.coef || !dw.q || !dw.k ||
+        !dw.v || !dw.attn || !dw.gate_up || !dw.ffn || !dw.srcq || !dw.srcs || !dw.cq || !dw.cs ||
+        !dw.h2q || !dw.h2s || !dw.atq || !dw.ats || !dw.ffq || !dw.ffs || !dw.sel_h || !dw.hp ||
+        !dw.dq || !dw.ds || !dw.dsum || !dw.dlog || !dw.cand || !dw.unary || !dw.tokens ||
+        (dh_shard && (!dw.dpair || !dw.dgath)))
+        return RAD_E_INVAL;
+
+    if (ctx->draft_coupling) {
+        if (!rad_op_declared(b, "dflash_couple_propose")) {
+            std::fprintf(stderr,
+                         "radiance: %s: --draft-coupling on with DFlash2 requires "
+                         "dflash_couple_propose\n", QWEN4_EXL3_ARCH_ID);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
+            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+            rad_note(b, "%s: --draft-coupling on: DFlash2 coupled walk exceeds limits",
+                     QWEN4_EXL3_ARCH_ID);
+            return RAD_E_UNSUPPORTED;
+        }
+        dc.q_temp = 0.6;
+        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
+        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
+                                 RAD_BUF_PERSIST);
+        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+    }
+
+    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
+                              lm_src, dw));
+    m.have_df = true;
+
+    RadDrafterDecl drf{};
+    drf.name           = "dflash2";
+    drf.kind           = RAD_DRAFT_BLOCK;
+    drf.depth          = ctx->max_spec;
+    drf.block          = dc.block;
+    drf.proposal       = dw.tokens;
+    drf.proposal_pitch = nodes;
+    drf.window         = dc.window;
+    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id",
+                                                rad_meta_geti(meta, "draft.mask_token_id", -1));
+    if (drf.mask_token < 0) {
+        std::fprintf(stderr,
+                     "radiance: %s: DFlash2 checkpoint declares no mask_token_id\n",
+                     QWEN4_EXL3_ARCH_ID);
+        return RAD_E_FORMAT;
+    }
+    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
+    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
+
+    rad_note(b, "%s: DFlash2 drafter: %lld layers at %d..%d, %lldQ/%lldKV x %lld, ffn %lld, "
+                "%s window %lld, %d HyperConn stream-mean tap(s); block %lld (%lld drafts); "
+                "%s head, %s",
+             QWEN4_EXL3_ARCH_ID, (long long)dg.n_layer, base_layer,
+             base_layer + (int)dg.n_layer - 1, (long long)dg.n_head, (long long)dg.n_head_kv,
+             (long long)dg.head_dim, (long long)dg.n_ff, dc.causal ? "causal" : "non-causal",
+             (long long)dc.window, m.n_taps, (long long)dc.block, (long long)dc.steps(),
+             m.df.head_i8 ? "int8" : "2-bit",
+             m.df.w_lm ? "rerank via dflash.rerank_head"
+             : m.df.op_rr_ext ? "rerank via exl3i_rerank on output.weight"
+                              : "coarse draft-head scores");
+    return RAD_OK;
+}
 
 #if !QWEN4_EXL3_DENSE
 static bool ngram_is_prime(int64_t v) {
@@ -720,6 +989,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.b_h || !m.b_x || !m.b_inj || !m.b_hout || !m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
+    /* ---- DFlash2 trunk taps (declared before layers so dflash_src stays live across taps). */
+    if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
+        const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
+        if (aux) {
+            int raw[Model::MAX_TAPS];
+            const int m_aux = parse_layer_ids(aux, g.n_layer + 1, raw, Model::MAX_TAPS);
+            m.n_taps = 0;
+            for (int i = 0; i < m_aux; ++i) {
+                if (raw[i] < 1) {
+                    std::fprintf(stderr,
+                                 "radiance: %s: DFlash2 drafter taps aux hidden state 0 "
+                                 "before layer 0\n", QWEN4_EXL3_ARCH_ID);
+                    return RAD_E_UNSUPPORTED;
+                }
+                m.tap_layer[m.n_taps++] = raw[i] - 1;
+            }
+        } else {
+            const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+            if (!ids) ids = rad_meta_gets(meta, "draft.target_layer_ids", nullptr);
+            m.n_taps = parse_layer_ids(ids, g.n_layer, m.tap_layer, Model::MAX_TAPS);
+        }
+        if (m.n_taps > 0) {
+            m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
+                               {T, (int64_t)m.n_taps * g.n_embd});
+            m.op_tap = rw(b, RAD_OP(b, "cast",
+                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
+                                         RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                              RAD_NOWEIGHTS),
+                          {m.b_x}, {m.b_dfsrc});
+            if (!m.b_dfsrc || !m.op_tap) return RAD_E_INVAL;
+        }
+    }
+
     if (n_full > 0) {
         m.b_qg   = decl_b(b, nm.f("attn_qg"),   g.act_dtype, {T, g.n_head, 2 * g.head_dim});
         m.b_k    = decl_b(b, nm.f("attn_k"),    g.act_dtype, {T, kv_dim});
@@ -1124,9 +1426,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
+    /* ---- Optional DFlash2 block-diffusion drafter (replaces native MTP when packed). */
+    if (m.n_taps > 0) {
+        RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer, lm_src));
+    }
+
     /* ---- Optional 1-layer QSA MTP draft head (declared after trunk tail ops for liveness). */
     const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
-    if (nextn > 0 && rad_ctx_draft_head(ctx) && m.kv_full) {
+    if (nextn > 0 && rad_ctx_draft_head(ctx) && m.kv_full && m.n_taps == 0) {
         const char* mpre = "mtp";
         m.b_mtp_hin  = decl_b(b, nm.f("mtp_hin"),  g.act_dtype, {T, HN});
         m.b_mtp_hw   = decl_b(b, nm.f("mtp_hw"),   g.act_dtype, {T, HN});
@@ -1262,8 +1569,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     if (batch->draft_pass != 0) {
+        if (m.have_df) {
+            if (batch->draft_pass > 0) m.df.step(c, batch);
+            else                       m.df.context(c, batch);
+            return;
+        }
         if (!m.have_mtp) {
-            rad_step_fail(c, "drafter pass requested but no MTP head is declared");
+            rad_step_fail(c, "drafter pass requested but no drafter is declared");
             return;
         }
         if (m.op_rope_cs && T <= exl3_qk_rows(g) && !rope_mixed(batch))
@@ -1304,6 +1616,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
 
         l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
+        /* DFlash2 captures the contracted HyperConn attention input of layer (target_id + 1),
+         * matching SGLang's layer[target_id + 1].attn_boundary.prepare capture site. */
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] + 1 != (int)li) continue;
+            RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+        }
         if (l.full) {
             if (l.qsa.on()) {
                 const int use = l.attn.qsa_use(batch);
@@ -1336,6 +1655,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 
     m.mixer.read_pieces(c, T);
+    for (int t = 0; t < m.n_taps; ++t) {
+        if (m.tap_layer[t] + 1 != (int)m.layers.size()) continue;
+        RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                  bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+    }
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
@@ -1413,12 +1737,26 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->kv_stream_ok      = 0;
     out->draft_depth       = 0;
-    if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0)
-        out->draft_depth   = 3;
     out->shape_probe_ok    = 1;
     out->control_vector_ok = 1;
     out->chain_pays        = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok      = 1;
+    if (dflash_kind(meta) == 2) {
+        const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
+        if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
+        const long long bs = dflash_block(meta);
+        if (bs_val && *bs_val && bs < 2) {
+            std::fprintf(stderr,
+                         "radiance: %s: DFlash2 block_size is %s (must be >= 2)\n",
+                         QWEN4_EXL3_ARCH_ID, bs_val);
+            return RAD_E_FORMAT;
+        }
+        out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
+        out->draft_depth_fixed = 1;
+        return RAD_OK;
+    }
+    if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0)
+        out->draft_depth   = 3;
     return RAD_OK;
 }
 

@@ -5,16 +5,20 @@
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/qwen4-35b-a3b-tp2.yaml
 #
-# Docker notes (important for the 38.15 GiB PLE n-gram table):
+# Docker notes (important for the PLE n-gram table):
 #   - Pass `--ulimit memlock=-1` so pinned host memory stays locked cleanly.
 #   - Pass `--security-opt seccomp=unconfined` so libavx uses io_uring instead of
 #     synchronous pread when `ngram-placement: disk` is active.
-#   - Keep `ngram-placement: disk` on hosts with < 128 GiB free TTM/pinned RAM or
-#     when co-hosting another model on the same machine; switch to `ram` (auto) on
-#     dedicated high-RAM hosts to keep the 38.15 GiB PLE table in pinned host RAM.
+#   - With FP8 E4M3 PLE (19.07 GiB, default in our Qwen4 recipes), `ngram-placement: ram`
+#     keeps the full table resident in pinned host RAM with zero disk page faults.
+#     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
+#     switch to `ngram-placement: disk`.
 #   - `libr4d_qwen4moe` MUST be listed in `server.kernels` (ahead of `libr4d`) for
-#     head_dim=256, block_size=4, gqa=8/4 QSA paged attention.
-#   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7 GiB VRAM at K4, ~11.5 GiB free).
+#     head_dim=256, block_size=4, gqa=8/4 QSA paged attention and head_dim=128,
+#     block_size=16, gqa=8 sliding-window DFlash2 attention.
+#   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
+#     faster than `wht6` at n_embd=2048).
+#   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
 
 server:
   host: 127.0.0.1
@@ -26,13 +30,18 @@ models:
     model: /path/to/qwen4-35b-a3b-exl3.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     max-model-len: 65536
     max-num-batched-tokens: 2048
     max-num-seqs: 8
     kv-cache-dtype: i8
-    ngram-placement: disk
-    # Set to 1 to enable native 1-layer QSA MTP speculation (blk.40):
-    num-speculative-tokens: 1
+    ngram-placement: ram
+    # Speculation:
+    #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
+    #     set `num-speculative-tokens: 7` and `draft-coupling: on`
+    #     (and `-e EXL3I_INT8_VERIFY=1` for faster 8-token verify).
+    #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
+    num-speculative-tokens: 7
+    draft-coupling: on
     # Optional: halve GDN linear-attention state cache memory vs f32 default:
     # state-cache-dtype: f16
