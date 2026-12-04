@@ -141,6 +141,7 @@ struct PluginKernels {
     const RadKernelInfo* attn_qrow_i8 = nullptr;
     const RadKernelInfo* dflash_conv = nullptr;
     const RadKernelInfo* valres_lerp = nullptr;
+    const RadKernelInfo* swiglu_clamped = nullptr;
 };
 
 PluginKernels load_plugin(const char* path) {
@@ -168,10 +169,11 @@ PluginKernels load_plugin(const char* path) {
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_i8kv") == 0) pk.attn_qrow_i8 = k;
         else if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) pk.dflash_conv = k;
         else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
+        else if (std::strcmp(k->name, "swiglu_clamped_bf16") == 0) pk.swiglu_clamped = k;
     }
     check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
-              pk.dflash_conv && pk.valres_lerp,
-          "all 6 kernel rows resolved");
+              pk.dflash_conv && pk.valres_lerp && pk.swiglu_clamped,
+          "all 7 kernel rows resolved");
     return pk;
 }
 
@@ -681,6 +683,156 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
         ts[2] = mk_t(d_bad_lam.ptr, RAD_F32, { 1 });
         ts[0] = mk_t(d_vr.ptr, RAD_BF16, { M - 1, H });
         check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_SHAPE, "valres_lerp M_vr < M_o refused");
+    }
+
+    /* swiglu_clamped: vec8, scalar odd n, pitched rows, exact-limit/NaN clamping, chain=0 vs
+     * chain=1 and vec8 vs scalar bit-exact parity, in-place & partial-overlap safety, refusals. */
+    {
+        auto bf16_ord = [](uint16_t h) -> int32_t {
+            return (h & 0x8000u) ? (int32_t)(0x8000u - (h & 0x7fffu)) : (int32_t)(h + 0x8000u);
+        };
+        auto bf16_ulp_diff = [&](uint16_t a, uint16_t b) -> int32_t {
+            if (a == b) return 0;
+            const bool a_nan = (a & 0x7fffu) > 0x7f80u;
+            const bool b_nan = (b & 0x7fffu) > 0x7f80u;
+            if (a_nan && b_nan) return 0;
+            if (a_nan || b_nan) return 999999;
+            return std::abs(bf16_ord(a) - bf16_ord(b));
+        };
+        auto ref_elem = [](uint16_t gh, uint16_t uh, float limit) -> uint16_t {
+            const float gf = bf2f(gh);
+            const float uf = bf2f(uh);
+            const float g = std::fmin(gf, limit);
+            const float u = std::fmin(std::fmax(uf, -limit), limit);
+            return f2bf((g / (1.0f + std::exp(-g))) * u);
+        };
+        auto run_sc = [&](int M, int n, int gp, int yp, float limit, int ch, const char* tag)
+            -> std::vector<uint16_t> {
+            std::vector<uint16_t> h_gu((size_t)M * gp, 0), h_ref((size_t)M * yp, 0);
+            const float edge_vals[] = { -limit * 2.0f, -limit, -0.5f, 0.0f, 0.5f, limit,
+                                        limit * 2.0f, NAN };
+            for (int r = 0; r < M; ++r) {
+                for (int i = 0; i < n; ++i) {
+                    const float gv = (r == 0 && i < 8) ? edge_vals[i] : rndf(-30.0f, 30.0f);
+                    const float uv = (r == 0 && i < 8) ? edge_vals[7 - i] : rndf(-30.0f, 30.0f);
+                    h_gu[(size_t)r * gp + i] = f2bf(gv);
+                    h_gu[(size_t)r * gp + n + i] = f2bf(uv);
+                    h_ref[(size_t)r * yp + i] = ref_elem(h_gu[(size_t)r * gp + i],
+                                                         h_gu[(size_t)r * gp + n + i], limit);
+                }
+            }
+            DevBuf<uint16_t> d_gu(h_gu), d_y((size_t)M * yp);
+            RadTensor ts[2] = { mk_t_pitch2(d_gu.ptr, RAD_BF16, M, 2 * n, gp),
+                                mk_t_pitch2(d_y.ptr, RAD_BF16, M, n, yp) };
+            RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("limit", limit),
+                              RAD_STR("dtype", "bf16"), RAD_INT("chain", ch) };
+            RadArgs a{ ts, 2, ps, 5, nullptr, 0 };
+            check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_OK, tag);
+            HIPCHECK(hipDeviceSynchronize());
+            const auto got = d_y.to_host();
+            int bad = 0;
+            for (int r = 0; r < M; ++r)
+                for (int i = 0; i < n; ++i)
+                    if (bf16_ulp_diff(got[(size_t)r * yp + i], h_ref[(size_t)r * yp + i]) > 1)
+                        ++bad;
+            check(bad == 0, tag);
+            return got;
+        };
+
+        /* Deterministic host-ref checks across vec8, odd scalar, M=128 chain boundary, M=129. */
+        run_sc(16, 2048, 4096, 2048, 20.0f, 0, "swiglu_clamped vec8 M=16 chain=0");
+        run_sc(16, 2048, 4096, 2048, 20.0f, 1, "swiglu_clamped vec8 M=16 chain=1");
+        run_sc(128, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=128 chain=1");
+        run_sc(5, 131, 272, 144, 7.0f, 1, "swiglu_clamped scalar odd n pitched chain=1");
+        run_sc(129, 256, 512, 256, 20.0f, 1, "swiglu_clamped M=129 unchained fallback");
+
+        /* Bit-exact 0-diff parity: chain=0 vs chain=1, vec8 vs +2B misaligned scalar,
+         * in-place (y == gu), and partially overlapping slice (y == gu + n at M=1, n%8==0). */
+        {
+            const int M = 16, n = 256;
+            std::vector<uint16_t> h_gu((size_t)M * 2 * n);
+            for (auto& v : h_gu) v = f2bf(rndf(-30.0f, 30.0f));
+            DevBuf<uint16_t> d_gu(h_gu), d_y0((size_t)M * n), d_y1((size_t)M * n);
+            DevBuf<uint16_t> d_ys((size_t)M * n + 2);
+            for (int ch : { 0, 1 }) {
+                RadTensor ts[2] = { mk_t(d_gu.ptr, RAD_BF16, { M, 2 * n }),
+                                    mk_t(ch ? d_y1.ptr : d_y0.ptr, RAD_BF16, { M, n }) };
+                RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("limit", 20.0),
+                                  RAD_STR("dtype", "bf16"), RAD_INT("chain", ch) };
+                RadArgs a{ ts, 2, ps, 5, nullptr, 0 };
+                check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_OK,
+                      "swiglu_clamped chain parity launch");
+            }
+            {
+                /* +2 byte offset forces scalar fallback path; output must match vec8 bit-for-bit. */
+                RadTensor ts[2] = { mk_t(d_gu.ptr, RAD_BF16, { M, 2 * n }),
+                                    mk_t(d_ys.ptr + 1, RAD_BF16, { M, n }) };
+                RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("limit", 20.0),
+                                  RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+                RadArgs a{ ts, 2, ps, 5, nullptr, 0 };
+                check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_OK,
+                      "swiglu_clamped misaligned scalar launch");
+            }
+            HIPCHECK(hipDeviceSynchronize());
+            const auto y0 = d_y0.to_host();
+            const auto y1 = d_y1.to_host();
+            const auto ys_raw = d_ys.to_host();
+            std::vector<uint16_t> ys(ys_raw.begin() + 1, ys_raw.begin() + 1 + (size_t)M * n);
+            check(y0 == y1, "swiglu_clamped chain=0 == chain=1 bit-exact");
+            check(y0 == ys, "swiglu_clamped vec8 == scalar (+2B misaligned) bit-exact");
+
+            /* In-place y == gu (M=1, n=256) and partial overlap y == gu + n (16B aligned). */
+            std::vector<uint16_t> h_row(h_gu.begin(), h_gu.begin() + 2 * n);
+            std::vector<uint16_t> y0_row(y0.begin(), y0.begin() + n);
+            {
+                DevBuf<uint16_t> d_ip(h_row);
+                RadTensor ts[2] = { mk_t(d_ip.ptr, RAD_BF16, { 1, 2 * n }),
+                                    mk_t(d_ip.ptr, RAD_BF16, { 1, n }) };
+                RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_F64("limit", 20.0),
+                                  RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+                RadArgs a{ ts, 2, ps, 5, nullptr, 0 };
+                check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_OK, "swiglu_clamped in-place");
+                HIPCHECK(hipDeviceSynchronize());
+                const auto got = d_ip.to_host();
+                check(std::vector<uint16_t>(got.begin(), got.begin() + n) == y0_row,
+                      "swiglu_clamped in-place y==gu bit-exact");
+            }
+            {
+                DevBuf<uint16_t> d_ov(h_row);
+                RadTensor ts[2] = { mk_t(d_ov.ptr, RAD_BF16, { 1, 2 * n }),
+                                    mk_t(d_ov.ptr + n, RAD_BF16, { 1, n }) };
+                RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_F64("limit", 20.0),
+                                  RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+                RadArgs a{ ts, 2, ps, 5, nullptr, 0 };
+                check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_OK,
+                      "swiglu_clamped partial overlap y==gu+n");
+                HIPCHECK(hipDeviceSynchronize());
+                const auto got = d_ov.to_host();
+                check(std::vector<uint16_t>(got.begin() + n, got.begin() + 2 * n) == y0_row,
+                      "swiglu_clamped partial overlap y==gu+n bit-exact");
+            }
+        }
+
+        DevBuf<uint16_t> d_gu(64), d_y(32);
+        RadTensor ts[2] = { mk_t(d_gu.ptr, RAD_BF16, { 1, 64 }), mk_t(d_y.ptr, RAD_BF16, { 1, 32 }) };
+        for (double lim : { 0.0, -1.0, (double)NAN, (double)INFINITY }) {
+            RadParam bad_lim[] = { RAD_INT("M", 1), RAD_INT("n", 32), RAD_F64("limit", lim),
+                                   RAD_STR("dtype", "bf16") };
+            RadArgs a{ ts, 2, bad_lim, 4, nullptr, 0 };
+            check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_E_SHAPE,
+                  "swiglu_clamped invalid limit refused");
+        }
+        {
+            /* Scalar gridDim.y > 65535 (n = 20000001, not divisible by 8) refused with RAD_E_SHAPE. */
+            const int64_t big_n = 20000001;
+            RadTensor big_ts[2] = { mk_t(d_gu.ptr, RAD_BF16, { 1, 2 * big_n }),
+                                    mk_t(d_y.ptr, RAD_BF16, { 1, big_n }) };
+            RadParam big_p[] = { RAD_INT("M", 1), RAD_INT("n", big_n), RAD_F64("limit", 20.0),
+                                 RAD_STR("dtype", "bf16") };
+            RadArgs a{ big_ts, 2, big_p, 4, nullptr, 0 };
+            check(pk.swiglu_clamped->launch(&a, nullptr) == RAD_E_SHAPE,
+                  "swiglu_clamped gridDim.y > 65535 refused");
+        }
     }
 }
 

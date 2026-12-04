@@ -30,10 +30,14 @@ int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream);
 /* Value-residual FP32 lerp blend (r4d_valres.hip). */
 int     r4d_rad_valres_lerp(const RadArgs*, RadStream);
 
+/* Asymmetrically clamped SwiGLU (r4d_swiglu_clamped.hip). */
+int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream);
+
 /* Shape hooks (r4d_shapes.cpp). */
 int     r4d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_dflash_conv(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_valres_lerp(const RadParam*, int, int, RadOpdDesc*);
+int     r4d_shape_swiglu_clamped(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

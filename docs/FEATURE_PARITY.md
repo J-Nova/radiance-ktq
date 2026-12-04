@@ -46,7 +46,7 @@ Notes on Section 1:
 | ABI 46 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `exl3i`, `libr4d_hy4flash`, `libr4d_ricursive`, and `libr4d_qwen4moe` (0 bad) |
 | EXL3 Token Embeddings & Rerank | `embed_exl3i`, `embed_tq`, `exl3i_rerank` | YES | Chained decode/verify forms, `vocab_off` supported for TP2/TP4 |
 | Hy4 Disk-Backed `embed_lookup_q` | `libavx` (scalar scale only) | YES | OOT host row in `libr4d_hy4flash` adds per-row `RowScale` + `O_DIRECT` / `pread` without touching stock core |
-| Minimal Kernel Footprint | `libr4d_ricursive` (4 ops / 6 kernel rows), `libr4d_qwen4moe` (`head_dim 256`, `block_size 4`, `gqa 8`/`4` + `qsa_score` `heads<=16`) | YES | `libr4d_ricursive` and `libr4d_qwen4moe` are strict delta plugins. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
+| Minimal Kernel Footprint | `libr4d_ricursive` (5 ops / 7 kernel rows), `libr4d_qwen4moe` (`head_dim 256`, `block_size 4`, `gqa 8`/`4` + `qsa_score` `heads<=16`) | YES | `libr4d_qwen4moe` is a strict delta plugin; `libr4d_ricursive` ships 4 Ricursive delta ops plus a chained vectorized `swiglu_clamped_bf16` override for stock `v2.4.1`. `libr4d_hy4flash` is pruned to 19 HIP units (`29 MB` unstripped, `25 MB` stripped, `9.16 MiB` gzipped; `-83.7%` vs `181 MB`), 97 kernel rows, and 72 exact schemas (`0` orphan schemas), delegating all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.4.1`)
 

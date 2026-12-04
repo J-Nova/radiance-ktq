@@ -69,6 +69,7 @@ if(R4D_BUILD_HIP)
     r4d_attn_paged_gqa10
     r4d_dflash_conv_t4_g16_bf16
     r4d_valres
+    r4d_swiglu_clamped
   )
   set(R4D_SRC "")
   foreach(unit ${R4D_UNITS})
@@ -79,7 +80,9 @@ if(R4D_BUILD_HIP)
     list(APPEND R4D_SRC "${src}")
   endforeach()
 
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/r4d_valres.hip
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_valres.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_swiglu_clamped.hip
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
   rad_add_plugin(libr4d_ricursive kernels

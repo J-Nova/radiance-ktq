@@ -3,6 +3,7 @@
  * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), matching the launch shims in the HIP units.
  */
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include "r4d_plugin.h"
@@ -120,6 +121,19 @@ extern "C" int r4d_shape_valres_lerp(const RadParam* p, int n_p, int operand, Ra
         opd(D, M, hidden),
         opd((uint32_t)RAD_F32, 1),
         opd(D, M, hidden),
+    };
+    R4D_PICK(l);
+}
+
+/* swiglu_clamped: gate_up [M, 2*n], y [M, n]. */
+extern "C" int r4d_shape_swiglu_clamped(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t n = pi(p, n_p, "n");
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    if (M <= 0 || n <= 0 || n > INT_MAX / 2 || D != (uint32_t)RAD_BF16) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd(D, M, 2 * n),
+        opd(D, M, n),
     };
     R4D_PICK(l);
 }
