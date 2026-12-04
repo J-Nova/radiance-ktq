@@ -289,7 +289,6 @@ struct Model {
     int              n_taps = 0;
     int              tap_layer[MAX_TAPS] = {};
     rad_buf          b_dfsrc = 0;          /* [T, n_taps * n_embd] */
-    rad_op           op_tap_contract = 0;  /* mhc_contract: [T, hc * n_embd] -> [T, n_embd] */
     rad_op           op_tap = 0;           /* cast copy into column slice of b_dfsrc */
 
     HcEnter               enter{};
@@ -329,7 +328,7 @@ static long long dflash_block(const RadModelMeta* meta) {
     return bs > 0 ? bs : 0;
 }
 
-/* Declare stock DFlash2 block-diffusion drafter over HyperConn stream-mean taps.
+/* Declare stock DFlash2 block-diffusion drafter over HyperConn mixed-input taps.
  * Rescores top-32 draft candidates directly against the trunk's EXL3-V3 output.weight via
  * exl3i_rerank (zero extra VRAM) at TP1/TP2/TP4, or an optional dflash.rerank_head.weight copy. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
@@ -1014,18 +1013,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.n_taps > 0) {
             m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                {T, (int64_t)m.n_taps * g.n_embd});
-            m.op_tap_contract = rw(b, RAD_OP(b, "mhc_contract",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
-                                                 RAD_INT("hc", m.hccfg.hc),
-                                                 RAD_STR("dtype", g.dtype)),
-                                      RAD_NOWEIGHTS),
-                                   {m.b_h}, {m.b_x});
             m.op_tap = rw(b, RAD_OP(b, "cast",
                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
                                          RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_x}, {m.b_dfsrc});
-            if (!m.b_dfsrc || !m.op_tap_contract || !m.op_tap) return RAD_E_INVAL;
+            if (!m.b_dfsrc || !m.op_tap) return RAD_E_INVAL;
         }
     }
 
@@ -1623,6 +1616,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
 
         l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
+        /* DFlash2 captures the contracted HyperConn attention input of layer (target_id + 1),
+         * matching SGLang's layer[target_id + 1].attn_boundary.prepare capture site. */
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] + 1 != (int)li) continue;
+            RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+        }
         if (l.full) {
             if (l.qsa.on()) {
                 const int use = l.attn.qsa_use(batch);
@@ -1652,15 +1652,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
         l.hc_ffn.write(c, T, 0, T);
         l.proj.step(c, batch, 0, T);
-        for (int t = 0; t < m.n_taps; ++t) {
-            if (m.tap_layer[t] != (int)li) continue;
-            RAD_ISSUE_N(c, m.op_tap_contract, T, brows(m.b_h, T), brows(m.b_x, T));
-            RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
-                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
-        }
     }
 
     m.mixer.read_pieces(c, T);
+    for (int t = 0; t < m.n_taps; ++t) {
+        if (m.tap_layer[t] + 1 != (int)m.layers.size()) continue;
+        RAD_ISSUE(c, m.op_tap, brows(m.b_x, T),
+                  bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+    }
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,

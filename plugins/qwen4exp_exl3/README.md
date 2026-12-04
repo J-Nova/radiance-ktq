@@ -15,7 +15,7 @@ Out-of-tree Radiance ABI 46 EXL3-V3 architecture plugins for the Qwen4 family:
 - Feed-forward:
   - Routed MoE (`MoeQEXL3`, format 15) for `qwen4exp_exl3` and `qwen4moe_exl3`: width-sharded TP when `moe_intermediate_size % (128 * world) == 0`, whole-expert EP when `num_experts % world == 0`.
   - Dense SwiGLU MLP (`MlpHcEXL3`) for `qwen4_exl3`: stacked EXL3-V3 or BF16 `gate_proj | up_proj` and `down_proj` with optional fused `silu_mul` activation quantization (`Exl3Aq`) and fused TP all-reduce in `HyperConn::write`.
-- Multimodal and speculation: preserves the BF16 vision/video tower (`VisionTower`) and supports both the 1-layer QSA MTP draft head (`MtpHcEXL3` for MoE, `MtpHcDenseEXL3` for dense) and DFlash2 block-diffusion drafters (`Dflash2` with HyperConn `mhc_contract` stream-mean taps and `exl3i_rerank` at TP1/TP2/TP4, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
+- Multimodal and speculation: preserves the BF16 vision/video tower (`VisionTower`) and supports both the 1-layer QSA MTP draft head (`MtpHcEXL3` for MoE, `MtpHcDenseEXL3` for dense) and DFlash2 block-diffusion drafters (`Dflash2` tapping `layers[id + 1].hc_mix.read_pieces` with `exl3i_rerank` at TP1/TP2/TP4, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
 
 ## Qwen/Qwen4-35B-A3B conversion note
 
@@ -36,11 +36,15 @@ To pack `RadixArk/Qwen4-35B-A3B-Dflash2` in place of native MTP (MXFP4 draft lin
 
 See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
 
-- **Kernel order:** Include `libr4d_qwen4moe` ahead of `libr4d` in `server.kernels` (`"libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"`) so QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) resolves cleanly.
-- **PLE n-gram table (`38.15 GiB`):** Set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM (otherwise `ram` auto-placement pins `38.15 GiB` and can exhaust Linux pinned-page limits when carving the KV pool).
+- **Kernel order:** Include `libr4d_qwen4moe` ahead of `libr4d` in `server.kernels` (`"libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"`) so QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) and sliding-window DFlash2 attention (`head_dim=128`, `block_size=16`, `gqa=8`) resolve cleanly.
+- **PLE n-gram table:** The shipped recipes quantize `blk.*.ple_ngram.weight` to FP8 E4M3 (`19.07 GiB`, fixed Alibaba global scale `0.005126953125`, lossless on full-vocab KL), so `ngram-placement: ram` stays resident in pinned host RAM without HDD page faults. For BF16 PLE containers (`38.15 GiB`), set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM.
+- **TP wire:** Use `tp-wire: exact` (fuses P2P all-reduce into HyperConn write; faster than `wht6` at `n_embd=2048`).
 - **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host pools lock cleanly and `libavx` uses `io_uring` instead of synchronous `pread`.
 
 ## Status
 
 - **Maturity tier:** `Early Preview` (see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
-- Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with a converted `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 `.rad` (`57.46 GiB`, quantized `blk.40` MTP K4, `kv-cache-dtype: i8`, `ngram-placement: disk`, `chained launches: on`): TP1 (`19.70 GiB` VRAM, MTP off/on), TP2 (`11.56 GiB/card`, MTP on), and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`). Full-vocab KL and `c1..c8` promotion gates follow in `exl3-2.4.1-r0.7.0`.
+- Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with converted `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 `.rad` containers (`kv-cache-dtype: i8`, `tp-wire: exact`, `chained launches: on`):
+  - Native MTP (`blk.40` K4): TP1 (`19.70 GiB` VRAM), TP2 (`11.56 GiB/card`, `229-247 tok/s` at 230 W), QSA 5.8K long-context needle, OpenAI tool calls, and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`).
+  - DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `num-speculative-tokens: 7`, `draft-coupling: on`, `EXL3I_INT8_VERIFY=1`): TP1 (`20.54 GiB` VRAM) and TP2 (`AL = 5.24`, `92.1%` pos-0 acceptance, `320.7 tok/s` code and `374.2 tok/s` GSM8K thinking at 230 W), Vision (`red`), and OpenAI tool calls.
+  - FP8 E4M3 PLE (`19.07 GiB` PLE, `38.39 GiB` total `.rad`, `ngram-placement: ram`): `-0.00031` mean KL delta vs BF16 PLE across 204K `gen+asst` positions (`0.03426` vs `0.03457`).

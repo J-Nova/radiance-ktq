@@ -1176,19 +1176,19 @@ TEST(qwen4_35b_a3b_dflash2_tp1_tp2) {
         CHECK_EQ(m.n_taps, 2);
         CHECK_EQ(m.tap_layer[0], 1);
         CHECK_EQ(m.tap_layer[1], 3);
-        CHECK(m.op_tap_contract != 0);
         CHECK(m.op_tap != 0);
         CHECK(m.df.op_rr_ext != 0);
         CHECK_EQ(fb.drafter.kind, RAD_DRAFT_BLOCK);
         CHECK_EQ(fb.drafter.depth, 7);
         CHECK_EQ(fb.drafter.block, 8);
         CHECK_EQ(fb.drafter.mask_token, 248077);
-        CHECK(has_op(fb, "mhc_contract"));
+        CHECK(!has_op(fb, "mhc_contract"));
         CHECK(has_op(fb, "dflash_conv"));
         CHECK(has_op(fb, "dflash_select"));
         CHECK(has_op(fb, "exl3i_rerank"));
 
-        /* Trunk pass must issue mhc_contract + cast tap once per tapped layer (2 times). */
+        /* Trunk pass must issue the cast tap once per tapped layer (layer id+1 hc_mix read
+         * for id=1 -> layer 2, and final hyper_connection_mixer read for id=3 -> n_layer). */
         RadBatch b{};
         int32_t tids[8] = {10, 11, 12, 13, 14, 15, 16, 17};
         int32_t pos[8]  = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -1222,13 +1222,11 @@ TEST(qwen4_35b_a3b_dflash2_tp1_tp2) {
         rc_trunk.b = &fb; rc_trunk.rank = 0; rc_trunk.world = world; rc_trunk.slot_base = 0;
         qwen4moe_exl3::step(&rc_trunk, &b);
         CHECK(rc_trunk.step_fail.empty());
-        int n_contract = 0, n_cast = 0;
+        int n_cast = 0;
         for (const auto& is : rc_trunk.issues) {
             const auto* op = fb.op_of(is.op);
-            if (op && op->op == "mhc_contract") ++n_contract;
             if (op && op->op == "cast") ++n_cast;
         }
-        CHECK_EQ(n_contract, 2);
         CHECK_EQ(n_cast, 2);
 
         /* Context pass (draft_pass < 0) and query pass (draft_pass > 0) must run cleanly. */
