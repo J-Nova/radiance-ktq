@@ -93,15 +93,18 @@ struct AttnQsaEXL3 {
     }
 
     int qsa_use(const RadBatch* batch) const {
-        if (!qsa_sel || !qsa_sequ) return kQsaSelect;
+        if (!qsa_sel || !qsa_sequ || qsa_eager()) return kQsaSelect;
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+        if (!kvb || kvb->stream || !kvb->block_table || !kvb->seqused) return kQsaSelect;
         if (!qsa_within(batch, kvb)) return kQsaSelect;
-        if (batch->n_tok == batch->n_seq && !qsa_table_rows) return kQsaSelect;
-        return kQsaUnread;
+        if (batch->n_tok == batch->n_seq)
+            return (qsa_table_rows && batch->max_q_len == 1) ? kQsaUnread : kQsaOnce;
+        return qsa_reach(batch) <= qsa_exact_to ? kQsaUnread : kQsaOnce;
     }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
+    void store_kv(RadCtx* c, const RadBatch* batch) const;
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               const SideOps* side = nullptr) const;
 };
@@ -258,6 +261,19 @@ inline int AttnQsaEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
             op_attn && op_kv_store && op_sigmoid && op_gate && op_o)
                ? RAD_OK
                : RAD_E_INVAL;
+}
+
+inline void AttnQsaEXL3::store_kv(RadCtx* c, const RadBatch* batch) const {
+    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+    const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
+    const int64_t  T    = batch->n_tok;
+
+    issue_exl3_proj(c, op_kp, T, wt_k, w.h, w.k);
+    issue_exl3_proj(c, op_vp, T, wt_v, w.h, w.v);
+    RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+    RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+    RAD_ISSUE(c, op_kv_store,
+              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
 }
 
 inline void AttnQsaEXL3::step(RadCtx* c, const RadBatch* batch, bool own_ar,

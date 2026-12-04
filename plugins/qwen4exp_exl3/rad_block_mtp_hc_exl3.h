@@ -136,20 +136,15 @@ inline int MtpHcEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                  RAD_INT("vocab_offset", g.vocab_off)),
                       RAD_WEIGHTS(w_tok)),
                   {}, {w.e});
-    if (g.world > 1)
-        op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
-                             RAD_PARAMS(RAD_INT("world_size", g.world),
-                                        RAD_RANGE("numel", g.n_embd, rows * g.n_embd),
-                                        RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
-                                        RAD_INT("min_bytes", g.wire_min_bytes)),
-                             RAD_NOWEIGHTS),
-                         {w.e}, {w.e});
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
+    if (g.world > 1)
+        op_embed_ar = decl_all_reduce_exact(b, g, w.e, g.n_embd, rows, g.dtype);
 
     op_enter = rw(b, RAD_OP(b, "mtp_enter",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                  RAD_INT("hc", hc.hc), RAD_F64("eps", g.eps),
-                                 RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype),
+                                 RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                 RAD_INT("ngroup", ngroup),
                                  RAD_STR("fc", fdt == RAD_F8E4M3 ? "e4m3" : "bf16")),
                       RAD_WEIGHTS(w_pre_h, w_pre_e, w_fc_h, w_fc_e)),
                   {w.hin, w.e}, {w.hw});
@@ -169,36 +164,43 @@ inline int MtpHcEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         RAD_ARCH_TRY(qsa.declare(b, nm, g, l, src.qsa, w.qsa, qin, qsa_bk));
     }
 
+    op_dsel = rw(b, RAD_OP(b, "gather_rows",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", HN),
+                                RAD_STR("dtype", g.dtype)),
+                     RAD_NOWEIGHTS),
+                 {w.hw}, {w.hin});
+    op_dback = cast_op(b, g.max_logit_rows, HN, g.dtype, g.dtype, w.hin, w.hw);
+    if (!op_dsel || !op_dback) return RAD_E_INVAL;
+
     HyperConn::Wire hwm{};
     hwm.h = w.hw;
     hwm.x.x = w.x;
     hwm.inj = w.inj;
-    RAD_ARCH_TRY(hc_mlp.declare(b, nm, g, nm.f("mtp.mlp_hc"), hcc, hwm, src.hc_mlp));
+    RAD_ARCH_TRY(hc_mlp.declare(b, nm, g, nm.f("mtp.ffn_hc"), hcc, hwm, src.hc_mlp));
 
     MoeQEXL3::Src ms = src.mlp;
     ms.cfg = moecfg;
-    ms.cfg.rows = rows;
+    ms.cfg.rows = moecfg.rows > 0 ? moecfg.rows : rows;
     mlp.ar_out_take = hc_mlp.ar_take();
     RAD_ARCH_TRY(mlp.declare(b, nm, g, l, w.mlp, ms, false, false, kArNone,
                              hc_mlp.op_ar_write != 0));
-
-    if (depth > 1) {
-        op_carry = rw(b, RAD_OP(b, "cast",
-                          RAD_PARAMS(RAD_RANGE("numel", HN, g.max_logit_rows * HN),
-                                     RAD_STR("in", g.dtype), RAD_STR("out", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {w.hw}, {w.hin});
-        op_dsel = rw(b, RAD_OP(b, "gather_rows",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", HN),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_NOWEIGHTS),
-                     {w.hw}, {w.hin});
-        op_dback = rw(b, RAD_OP(b, "cast",
-                          RAD_PARAMS(RAD_RANGE("numel", HN, g.max_logit_rows * HN),
-                                     RAD_STR("in", g.dtype), RAD_STR("out", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {w.hin}, {w.hw});
+    {
+        HyperConn::GatherSrc gs{};
+        gs.ye     = mlp.w.edn;
+        gs.ew     = mlp.w.ew;
+        gs.sorted = mlp.w.sorted;
+        if (mlp.gfold) {
+            gs.sh = mlp.w.sout;
+            gs.sg = mlp.w.sgate;
+        }
+        gs.top_k = mlp.c.top_k;
+        gs.rows  = mlp.c.rows;
+        RAD_ARCH_TRY(hc_mlp.declare_gather(b, gs));
+        mlp.gather_out_rows  = hc_mlp.gather_rows;
+        mlp.gather_out_rows6 = hc_mlp.gather_rows6;
     }
+
+    op_carry = cast_op(b, rows, HN, g.dtype, g.dtype, w.hw, w.hin);
 
     HyperConn::Config hcm = hc;
     hcm.inject = 0;
@@ -207,7 +209,7 @@ inline int MtpHcEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     HyperConn::Wire hwx{};
     hwx.h = w.hw;
     hwx.x.x = w.hout;
-    RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.mix_hc"), hcm, hwx, src.hc_mix));
+    RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.output_hc"), hcm, hwx, src.hc_mix));
 
     if (wt_lm->is_exl3) {
         const int64_t lrows = wt_lm->replicated ? g.n_vocab_all : g.n_vocab;
@@ -221,22 +223,27 @@ inline int MtpHcEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            RAD_WEIGHTS(wt_lm->w_bf16)),
                        {w.hout}, {w.logits});
     }
-
-    return (op_gather && op_embed && op_enter && op_logits) ? RAD_OK : RAD_E_INVAL;
+    if (!op_gather || !op_embed || !op_enter || !op_carry || !op_logits) return RAD_E_INVAL;
+    if (rad_op_reads(b, op_logits, &w.hin, 1) < 0) return RAD_E_INVAL;
+    return RAD_OK;
 }
 
 inline void MtpHcEXL3::step(RadCtx* c, const RadBatch* batch) const {
-    const int64_t T  = batch->n_tok;
-    const int64_t HN = ngroup * g.n_embd;
+    const int64_t T = batch->n_tok;
+    const int     r = batch->draft_pass;
 
-    if (batch->draft_pass < 0 && batch->n_out > 0) {
+    if (r == 1) {
+        rad_step_fail(c, "MTP head received draft_pass == 1; round 1 runs on the history pass");
+        return;
+    }
+    if (r < 0 && batch->n_out > 0) {
         RAD_ISSUE_N(c, op_gather, batch->n_out,
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hin, batch->n_out));
     }
     RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
-    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
     if (media) mrows.step(c, batch, w.e, T);
+    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
 
     RAD_ISSUE_N(c, op_enter, T,
                 brows(w.hin, T), brows(w.e, T),
@@ -244,6 +251,16 @@ inline void MtpHcEXL3::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.hw, T));
 
     hc_attn.read_pieces(c, T);
+    if (r < 0 && batch->n_draft_out <= 0) {
+        if (qsa.on()) {
+            ActQ qin{};
+            qin.x = w.x;
+            qsa.store(c, qin, batch);
+        }
+        attn.store_kv(c, batch);
+        return;
+    }
+
     if (qsa.on()) {
         const int use = attn.qsa_use(batch);
         ActQ qin{};
@@ -253,27 +270,27 @@ inline void MtpHcEXL3::step(RadCtx* c, const RadBatch* batch) const {
     attn.step(c, batch, !hc_attn.takes_ar(T));
     hc_attn.write(c, T, 0, T);
 
-    hc_mlp.read_pieces(c, T);
-    mlp.step(c, batch);
-    hc_mlp.write(c, T, 0, T);
-
-    const int64_t nout = batch->n_out;
-    if (batch->draft_pass < 0 && nout > 0 && op_dsel && op_dback) {
-        RAD_ISSUE_N(c, op_dsel, nout,
-                    brows(w.hw, T), praw(batch->out_ids, RAD_I32, nout), brows(w.hin, nout));
-        RAD_ISSUE_N(c, op_dback, nout * HN, brows(w.hin, nout), brows(w.hw, nout));
-    } else if (batch->draft_pass > 0 && nout > 0 && op_carry && batch->draft_pass < depth) {
-        RAD_ISSUE_N(c, op_carry, nout * HN, brows(w.hw, nout), brows(w.hin, nout));
+    int64_t L = T;
+    if (r < 0) {
+        L = batch->n_draft_out;
+        RAD_ISSUE_N(c, op_dsel, L, RAD_B(w.hw), praw(batch->draft_out_ids, RAD_I32, L),
+                    brows(w.hin, L));
+        RAD_ISSUE_N(c, op_dback, L, brows(w.hin, L), brows(w.hw, L));
     }
 
-    if (nout > 0) {
-        mixer.read_pieces(c, nout);
-        if (wt_lm->is_exl3) {
-            issue_exl3_proj(c, op_logits, nout, *wt_lm, w.hout, w.logits);
-        } else {
-            RAD_ISSUE_N(c, op_logits, nout,
-                        brows(w.hout, nout), RAD_W(wt_lm->w_bf16), brows(w.logits, nout));
-        }
+    hc_mlp.read_pieces(c, L);
+    mlp.step_rows(c, L);
+    hc_mlp.write(c, L, 0, L);
+
+    if (r < 0 ? depth > 1 : r < depth)
+        RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+
+    mixer.read(c, L, 0, L);
+    if (wt_lm->is_exl3) {
+        issue_exl3_proj(c, op_logits, L, *wt_lm, w.hout, w.logits);
+    } else {
+        RAD_ISSUE_N(c, op_logits, L,
+                    brows(w.hout, L), RAD_W(wt_lm->w_bf16), brows(w.logits, L));
     }
 }
 
@@ -391,20 +408,15 @@ inline int MtpHcDenseEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                                  RAD_INT("vocab_offset", g.vocab_off)),
                       RAD_WEIGHTS(w_tok)),
                   {}, {w.e});
-    if (g.world > 1)
-        op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
-                             RAD_PARAMS(RAD_INT("world_size", g.world),
-                                        RAD_RANGE("numel", g.n_embd, rows * g.n_embd),
-                                        RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
-                                        RAD_INT("min_bytes", g.wire_min_bytes)),
-                             RAD_NOWEIGHTS),
-                         {w.e}, {w.e});
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
+    if (g.world > 1)
+        op_embed_ar = decl_all_reduce_exact(b, g, w.e, g.n_embd, rows, g.dtype);
 
     op_enter = rw(b, RAD_OP(b, "mtp_enter",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                  RAD_INT("hc", hc.hc), RAD_F64("eps", g.eps),
-                                 RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype),
+                                 RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
+                                 RAD_INT("ngroup", ngroup),
                                  RAD_STR("fc", fdt == RAD_F8E4M3 ? "e4m3" : "bf16")),
                       RAD_WEIGHTS(w_pre_h, w_pre_e, w_fc_h, w_fc_e)),
                   {w.hin, w.e}, {w.hw});
@@ -424,30 +436,22 @@ inline int MtpHcDenseEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, i
         RAD_ARCH_TRY(qsa.declare(b, nm, g, l, src.qsa, w.qsa, qin, qsa_bk));
     }
 
+    op_dsel = rw(b, RAD_OP(b, "gather_rows",
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", HN),
+                                RAD_STR("dtype", g.dtype)),
+                     RAD_NOWEIGHTS),
+                 {w.hw}, {w.hin});
+    op_dback = cast_op(b, g.max_logit_rows, HN, g.dtype, g.dtype, w.hin, w.hw);
+    if (!op_dsel || !op_dback) return RAD_E_INVAL;
+
     HyperConn::Wire hwm{};
     hwm.h = w.hw;
     hwm.x.x = w.x;
     hwm.inj = w.inj;
-    RAD_ARCH_TRY(hc_mlp.declare(b, nm, g, nm.f("mtp.mlp_hc"), hcc, hwm, src.hc_mlp));
+    RAD_ARCH_TRY(hc_mlp.declare(b, nm, g, nm.f("mtp.ffn_hc"), hcc, hwm, src.hc_mlp));
     RAD_ARCH_TRY(mlp.declare(b, nm, g, l, w.mlp, src.mlp));
 
-    if (depth > 1) {
-        op_carry = rw(b, RAD_OP(b, "cast",
-                          RAD_PARAMS(RAD_RANGE("numel", HN, g.max_logit_rows * HN),
-                                     RAD_STR("in", g.dtype), RAD_STR("out", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {w.hw}, {w.hin});
-        op_dsel = rw(b, RAD_OP(b, "gather_rows",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", HN),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_NOWEIGHTS),
-                     {w.hw}, {w.hin});
-        op_dback = rw(b, RAD_OP(b, "cast",
-                          RAD_PARAMS(RAD_RANGE("numel", HN, g.max_logit_rows * HN),
-                                     RAD_STR("in", g.dtype), RAD_STR("out", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {w.hin}, {w.hw});
-    }
+    op_carry = cast_op(b, rows, HN, g.dtype, g.dtype, w.hw, w.hin);
 
     HyperConn::Config hcm = hc;
     hcm.inject = 0;
@@ -456,7 +460,7 @@ inline int MtpHcDenseEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, i
     HyperConn::Wire hwx{};
     hwx.h = w.hw;
     hwx.x.x = w.hout;
-    RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.mix_hc"), hcm, hwx, src.hc_mix));
+    RAD_ARCH_TRY(mixer.declare(b, nm, g, nm.f("mtp.output_hc"), hcm, hwx, src.hc_mix));
 
     if (wt_lm->is_exl3) {
         const int64_t lrows = wt_lm->replicated ? g.n_vocab_all : g.n_vocab;
@@ -470,22 +474,27 @@ inline int MtpHcDenseEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                            RAD_WEIGHTS(wt_lm->w_bf16)),
                        {w.hout}, {w.logits});
     }
-
-    return (op_gather && op_embed && op_enter && op_logits) ? RAD_OK : RAD_E_INVAL;
+    if (!op_gather || !op_embed || !op_enter || !op_carry || !op_logits) return RAD_E_INVAL;
+    if (rad_op_reads(b, op_logits, &w.hin, 1) < 0) return RAD_E_INVAL;
+    return RAD_OK;
 }
 
 inline void MtpHcDenseEXL3::step(RadCtx* c, const RadBatch* batch) const {
-    const int64_t T  = batch->n_tok;
-    const int64_t HN = ngroup * g.n_embd;
+    const int64_t T = batch->n_tok;
+    const int     r = batch->draft_pass;
 
-    if (batch->draft_pass < 0 && batch->n_out > 0) {
+    if (r == 1) {
+        rad_step_fail(c, "MTP head received draft_pass == 1; round 1 runs on the history pass");
+        return;
+    }
+    if (r < 0 && batch->n_out > 0) {
         RAD_ISSUE_N(c, op_gather, batch->n_out,
                     RAD_B(w.src), praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(w.hin, batch->n_out));
     }
     RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
-    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
     if (media) mrows.step(c, batch, w.e, T);
+    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * g.n_embd, brows(w.e, T), RAD_NONE);
 
     RAD_ISSUE_N(c, op_enter, T,
                 brows(w.hin, T), brows(w.e, T),
@@ -493,6 +502,16 @@ inline void MtpHcDenseEXL3::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.hw, T));
 
     hc_attn.read_pieces(c, T);
+    if (r < 0 && batch->n_draft_out <= 0) {
+        if (qsa.on()) {
+            ActQ qin{};
+            qin.x = w.x;
+            qsa.store(c, qin, batch);
+        }
+        attn.store_kv(c, batch);
+        return;
+    }
+
     if (qsa.on()) {
         const int use = attn.qsa_use(batch);
         ActQ qin{};
@@ -502,27 +521,27 @@ inline void MtpHcDenseEXL3::step(RadCtx* c, const RadBatch* batch) const {
     attn.step(c, batch, !hc_attn.takes_ar(T));
     hc_attn.write(c, T, 0, T);
 
-    hc_mlp.read_pieces(c, T);
-    mlp.step(c, batch, !hc_mlp.takes_ar(T));
-    hc_mlp.write(c, T, 0, T);
-
-    const int64_t nout = batch->n_out;
-    if (batch->draft_pass < 0 && nout > 0 && op_dsel && op_dback) {
-        RAD_ISSUE_N(c, op_dsel, nout,
-                    brows(w.hw, T), praw(batch->out_ids, RAD_I32, nout), brows(w.hin, nout));
-        RAD_ISSUE_N(c, op_dback, nout * HN, brows(w.hin, nout), brows(w.hw, nout));
-    } else if (batch->draft_pass > 0 && nout > 0 && op_carry && batch->draft_pass < depth) {
-        RAD_ISSUE_N(c, op_carry, nout * HN, brows(w.hw, nout), brows(w.hin, nout));
+    int64_t L = T;
+    if (r < 0) {
+        L = batch->n_draft_out;
+        RAD_ISSUE_N(c, op_dsel, L, RAD_B(w.hw), praw(batch->draft_out_ids, RAD_I32, L),
+                    brows(w.hin, L));
+        RAD_ISSUE_N(c, op_dback, L, brows(w.hin, L), brows(w.hw, L));
     }
 
-    if (nout > 0) {
-        mixer.read_pieces(c, nout);
-        if (wt_lm->is_exl3) {
-            issue_exl3_proj(c, op_logits, nout, *wt_lm, w.hout, w.logits);
-        } else {
-            RAD_ISSUE_N(c, op_logits, nout,
-                        brows(w.hout, nout), RAD_W(wt_lm->w_bf16), brows(w.logits, nout));
-        }
+    hc_mlp.read_pieces(c, L);
+    mlp.step_rows(c, L, !hc_mlp.takes_ar(L));
+    hc_mlp.write(c, L, 0, L);
+
+    if (r < 0 ? depth > 1 : r < depth)
+        RAD_ISSUE_N(c, op_carry, L, brows(w.hw, L), brows(w.hin, L));
+
+    mixer.read(c, L, 0, L);
+    if (wt_lm->is_exl3) {
+        issue_exl3_proj(c, op_logits, L, *wt_lm, w.hout, w.logits);
+    } else {
+        RAD_ISSUE_N(c, op_logits, L,
+                    brows(w.hout, L), RAD_W(wt_lm->w_bf16), brows(w.logits, L));
     }
 }
 

@@ -271,7 +271,7 @@ struct Model {
     Exl3AqBuf        aq{};
 #else
     rad_buf          b_rlogits = 0, b_eids = 0, b_ew = 0, b_eoff = 0, b_ecnt = 0, b_sorted = 0;
-    rad_buf          b_egu = 0, b_edn = 0;
+    rad_buf          b_egu = 0, b_edn = 0, b_emoe = 0;
     ActQ             a_eff{}, a_sff{};
     rad_buf          b_sgate = 0, b_sgu = 0, b_sout = 0;
 #endif
@@ -531,7 +531,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           meta_int_q4(meta, "num_experts_per_tok", 0));
         mc.n_ff_shared  = meta_int_q4(meta, "shared_expert_intermediate_size", 0);
         mc.norm_topk    = meta_int_q4(meta, "norm_topk_prob", 1) ? 1 : 0;
-        mc.rows         = g.max_tok;
+        mc.rows         = g.max_tok < 2048 ? g.max_tok : 2048;
         mc.n_expert_all = mc.n_expert;
 
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
@@ -689,6 +689,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(decl_exl3_weight(b, "output.weight", g.n_vocab, g.n_embd,
                                   RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_lm_head,
                                   g.world));
+    if (g.world > 1) {
+        RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_tok, g.vocab_off, g.vocab_off + g.n_vocab));
+        if (!m.wt_lm_head.is_exl3 && m.wt_lm_head.w_bf16) {
+            RAD_ARCH_TRY(rad_weight_shard_span(b, m.wt_lm_head.w_bf16,
+                                               g.vocab_off, g.vocab_off + g.n_vocab));
+        }
+    }
 
     /* ---- Media vision tower check (BF16). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -742,12 +749,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.qsaw.stage = decl_b(b, nm.f("qsa_stage"), g.act_dtype,
                                   {m.qsacfg.max_work * m.qsacfg.ratio, m.qsacfg.head_dim});
             m.qsaw.page  = decl_b(b, nm.f("qsa_page"),  RAD_I32, {m.qsacfg.max_work});
-            m.qsaw.bpos  = decl_b(b, nm.f("qsa_bpos"),  RAD_I32, {m.qsacfg.max_work});
+            /* Three position components per block under M-RoPE (arch/common/rad_qsa.h). */
+            m.qsaw.bpos  = g.rope_mc
+                ? decl_b(b, nm.f("qsa_bpos"), RAD_I32, {m.qsacfg.max_work, 3})
+                : decl_b(b, nm.f("qsa_bpos"), RAD_I32, {m.qsacfg.max_work});
             m.qsaw.nc    = decl_b(b, nm.f("qsa_nc"),    RAD_I32, {g.max_seqs});
             m.qsaw.score = decl_b(b, nm.f("qsa_score"), RAD_F32, {T, m.qsacfg.max_blocks});
             m.qsaw.sel   = decl_b(b, nm.f("qsa_sel"),   RAD_I32, {T, m.qsacfg.topk + 1});
             m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, {T});
             m.qsaw.sequ  = decl_b(b, nm.f("qsa_sequ"),  RAD_I32, {T});
+            m.qsaw.cos_sin = m.op_rope_cs ? m.b_rope_cs : 0;
             if (!m.qsaw.qk || !m.qsaw.q || !m.qsaw.stage || !m.qsaw.page || !m.qsaw.bpos ||
                 !m.qsaw.nc || !m.qsaw.score || !m.qsaw.sel || !m.qsaw.nsel || !m.qsaw.sequ)
                 return RAD_E_INVAL;
@@ -793,8 +804,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_egu     = decl_b(b, nm.f("moe_egu"),    g.act_dtype, {ER, 2 * m.moecfg.n_ff_exp});
     m.a_eff.x   = decl_b(b, nm.f("moe_eff"),    g.act_dtype, {ER, m.moecfg.n_ff_exp});
     m.b_edn     = decl_b(b, nm.f("moe_edn"),    g.act_dtype, {ER, g.n_embd});
+    m.b_emoe    = decl_b(b, nm.f("moe_out"),    g.act_dtype, {T, g.n_embd});
     if (!m.b_rlogits || !m.b_eids || !m.b_ew || !m.b_eoff || !m.b_ecnt || !m.b_sorted ||
-        !m.b_egu || !m.a_eff.x || !m.b_edn)
+        !m.b_egu || !m.a_eff.x || !m.b_edn || !m.b_emoe)
         return RAD_E_INVAL;
 
     if (m.moecfg.n_ff_shared > 0) {
@@ -813,15 +825,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   RAD_INT("vocab_offset", g.vocab_off)),
                        RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
-    if (g.world > 1)
-        m.op_embed_ar = rw(b, RAD_OP(b, "all_reduce",
-                               RAD_PARAMS(RAD_INT("world_size", g.world),
-                                          RAD_RANGE("numel", g.n_embd, T * g.n_embd),
-                                          RAD_STR("dtype", g.dtype), RAD_INT("exact", g.wire_exact),
-                                          RAD_INT("min_bytes", g.wire_min_bytes)),
-                               RAD_NOWEIGHTS),
-                           {m.b_x}, {m.b_x});
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.b_x));
+    if (g.world > 1)
+        m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x, g.n_embd, T, g.dtype);
     RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.b_x, m.b_h));
 
     /* ---- Control vector switch buffer (shared across layers). */
@@ -880,7 +886,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mw.egu        = m.b_egu;
     mw.eff        = m.a_eff;
     mw.edn        = m.b_edn;
-    mw.moe        = m.b_x;
+    mw.moe        = m.b_emoe;
     mw.sgate      = m.b_sgate;
     mw.sgu        = m.b_sgu;
     mw.sff        = m.a_sff;
@@ -941,7 +947,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 pre, (long long)l);
         mixs.inject_w = nm.ckpt("%s.%lld.attn_hyper_connection.block_inject_weight.weight",
                                 pre, (long long)l);
-        RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.mix_hc", (long long)l),
+        RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
 
         if (lay.full) {
@@ -1233,8 +1239,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.have_mtp = true;
 
         RadDrafterDecl dd{};
-        dd.kind  = RAD_DRAFT_SERIAL;
-        dd.depth = g.max_spec;
+        dd.name       = "mtp";
+        dd.kind       = RAD_DRAFT_SERIAL;
+        dd.depth      = g.max_spec;
+        dd.mask_token = -1;
         if (rad_declare_drafter(b, &dd) < 0) return RAD_E_INVAL;
     }
 
@@ -1273,8 +1281,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
                 brows(m.b_x, T));
-    if (m.op_embed_ar) RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.b_x, T), RAD_NONE);
     if (m.media) m.mrows.step(c, batch, m.b_x, T);
+    if (m.op_embed_ar) RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.b_x, T), RAD_NONE);
     m.enter.step(c, T);
 
 #if !QWEN4_EXL3_DENSE

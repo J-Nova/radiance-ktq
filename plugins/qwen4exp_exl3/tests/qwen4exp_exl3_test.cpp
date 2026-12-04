@@ -693,13 +693,16 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
         RadBatch bd{};
         bd.n_tok = 2;
         bd.n_seq = 1;
-        bd.n_out = 1;
+        bd.n_out = 2;
+        bd.n_draft_out = 1;
         bd.phase = RAD_PHASE_DECODE;
         bd.draft_pass = -1;
         bd.max_q_len = 2;
         bd.max_ctx_len = 2;
         bd.token_ids = tok_ids;
-        bd.out_ids = out_ids;
+        int32_t hist_out_ids[2] = {0, 1};
+        bd.out_ids = hist_out_ids;
+        bd.draft_out_ids = out_ids;
         bd.positions = pos;
         bd.ctx_lens = ctx_lens;
         bd.cu_seqlens = cu;
@@ -707,6 +710,7 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
         bd.n_kv_groups = (int)kvs.size();
         qwen4_exl3::step(&dc, &bd);
         CHECK(!dc.issues.empty());
+        CHECK(dc.step_fail.empty());
     }
 
     /* Dense Qwen4 refusals: routed experts and PLE tables must both be rejected. */
@@ -742,6 +746,286 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
         const RadModelMeta meta = mv.build("qwen4", 4, 2048, 16, 2, 256, 12288);
         RadBuilder fb;
         CHECK_EQ(qwen4_exl3::declare(&fb, &meta, &ctx), RAD_E_INVAL);
+    }
+}
+
+/* ----------------------------------------------------------------------------
+ * Test 7: Public Qwen/Qwen4-35B-A3B release contract (rev 849378c8):
+ * - model_type=qwen4_moe, M-RoPE (mrope_section="11 11 10", mrope_interleaved=1)
+ * - PLE layer 2 (0-indexed layer 1): ngram_vocab_size_base=10000000, divisor=512,
+ *   128 shards -> exact 160,003,584 rows (128 x 1,250,028)
+ * - QSA: 4 heads x 128 dim, ratio=4, budget=2048, 2D qsa_bpos [max_work, 3]
+ * - MTP: mtp_enter ngroup=4, history-only fast path (n_draft_out=0), drafting
+ *   history pass (draft_out_ids), round 2 carry, final round skip-carry,
+ *   drafter name="mtp" and mask_token=-1
+ * - Vision tower + MediaRows before embed all-reduce at TP2/TP4
+ * - QSA qsa_use() tight-vs-rounded exactness boundary safety
+ * ---------------------------------------------------------------------------- */
+TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_DENSE_EXL3    = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("rope_parameters.mrope_section", "11 11 10");
+    mv.add("rope_parameters.mrope_interleaved", "1");
+    mv.add("rope_parameters.partial_rotary_factor", "0.25");
+    mv.add("rope_parameters.rope_theta", "10000000");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "2");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "10000000");
+    mv.add("make_ngram_vocab_size_divisible_by", "512");
+    mv.add("split_ngram_parts", "128");
+    mv.add("eos_token_id", "248044");
+    mv.add("mtp_num_hidden_layers", "1");
+    mv.add("vision_config.depth", "2");
+    mv.add("vision_config.hidden_size", "1152");
+    mv.add("vision_config.num_heads", "16");
+    mv.add("vision_config.intermediate_size", "4304");
+    mv.add("vision_config.patch_size", "16");
+    mv.add("vision_config.temporal_patch_size", "2");
+    mv.add("vision_config.in_channels", "3");
+    mv.add("vision_config.spatial_merge_size", "2");
+    mv.add("vision_config.out_hidden_size", "2048");
+    mv.add("vision_config.num_position_embeddings", "2304");
+    mv.add("vision_config.hidden_act", "gelu_pytorch_tanh");
+
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+    for (int world : {1, 2, 4}) {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/3);
+        ctx.max_enc_patches = 64;
+        REQUIRE_EQ(qwen4moe_exl3::declare(&fb, &meta, &ctx), RAD_OK);
+
+        const auto& m = qwen4moe_exl3::g_model[0];
+        CHECK(m.g.rope_mc);
+        CHECK_EQ(std::string(m.g.rope_mode), std::string("imrope"));
+        CHECK_EQ(std::string(m.g.rope_sections), std::string("11 11 10"));
+        CHECK(m.media);
+        CHECK(m.have_mtp);
+        CHECK_EQ(m.ples.size(), (size_t)1);
+        CHECK_EQ(m.ples[0].layer, 1LL);
+        CHECK_EQ(m.ples[0].ple.c.rows, 160003584LL);  /* 128 x 1,250,028 exact */
+        CHECK_EQ(m.moecfg.n_ff_exp, 512LL / world);
+        CHECK_EQ(m.moecfg.n_expert, 256LL);
+        CHECK_EQ(m.qsaw.cos_sin, m.op_rope_cs ? m.b_rope_cs : (rad_buf)0);
+
+        /* Verify M-RoPE 2D qsa_bpos [max_work, 3]. */
+        const auto* bpos = [&]() -> const RecBuf* {
+            for (const auto& br : fb.bufs)
+                if (br.name == "qsa_bpos") return &br;
+            return nullptr;
+        }();
+        REQUIRE(bpos != nullptr);
+        CHECK_EQ(bpos->d.rank, 2);
+        CHECK_EQ(bpos->d.shape[0], m.qsacfg.max_work);
+        CHECK_EQ(bpos->d.shape[1], 3LL);
+
+        /* Verify mtp_enter declares ngroup=4 (grouped RMSNorm across 4 HC streams). */
+        auto op_pi = [](const RecOp& op, const char* key, long long def) -> long long {
+            for (const auto& pp : op.p)
+                if (pp.key == key) return pp.ival;
+            return def;
+        };
+        bool saw_mtp_enter = false;
+        for (const auto& op : fb.ops) {
+            if (op.op == "mtp_enter") {
+                saw_mtp_enter = true;
+                CHECK_EQ(op_pi(op, "ngroup", -1), 4LL);
+                CHECK_EQ(op_pi(op, "hc", -1), 4LL);
+            }
+        }
+        CHECK(saw_mtp_enter);
+
+        /* Verify drafter declaration fields (name="mtp", mask_token=-1). */
+        CHECK_EQ(fb.drafter_name, std::string("mtp"));
+        CHECK_EQ(fb.drafter.mask_token, -1);
+        CHECK_EQ(fb.drafter.depth, 3);
+
+        /* Verify QSA tight-vs-rounded exactness boundary: rounded reach > exact_to with tight <= exact_to
+         * must return kQsaOnce (NOT kQsaUnread) so sparse attention never reads unwritten qsa_sel. */
+        {
+            const auto& full_attn = m.layers[3].attn;
+            int32_t bt[4] = {0, 1, 2, 3};
+            int32_t sq[1] = {1800};
+            int32_t tight_h[1] = {1800};
+            RadKVGroupBatch kvb{};
+            kvb.group = m.kv_full;
+            kvb.block_table = bt;
+            kvb.seqused = sq;
+            RadBatch qb{};
+            qb.n_tok = 16;
+            qb.n_seq = 1;
+            qb.max_q_len = 16;
+            qb.max_ctx_len = 2048;   /* reach = 2064 > 2051, tight = 1800 <= 2051 */
+            qb.kv = &kvb;
+            qb.n_kv_groups = 1;
+            qb.kv_used_max_h = tight_h;
+            CHECK_EQ(full_attn.qsa_use(&qb), rad::arch::kQsaOnce);
+        }
+
+        /* Verify MTP step paths: (a) history-only fast path (n_draft_out=0),
+         * (b) drafting history pass (n_draft_out=1), (c) round 2 carry, (d) round 3 final. */
+        auto make_mtp_batch = [&](int draft_pass, int64_t n_tok, int64_t n_out,
+                                  int64_t n_draft_out, std::vector<RadKVGroupBatch>& kvs,
+                                  int32_t* tok_ids, int32_t* out_ids, int32_t* draft_out_ids,
+                                  int32_t* pos, int32_t* slots, int32_t* ctx_lens,
+                                  int32_t* seqused, int32_t* btable, int32_t* sidx,
+                                  int32_t* cu) {
+            kvs.clear();
+            for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(gi + 1);
+                kb.slot_mapping = slots;
+                kb.block_table = btable;
+                kb.block_table_pitch = 4;
+                kb.seqused = seqused;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 1;
+                kvs.push_back(kb);
+            }
+            RadBatch bd{};
+            bd.n_tok = n_tok;
+            bd.n_seq = 1;
+            bd.n_out = n_out;
+            bd.n_draft_out = n_draft_out;
+            bd.phase = RAD_PHASE_DECODE;
+            bd.draft_pass = draft_pass;
+            bd.max_q_len = (int32_t)n_tok;
+            bd.max_ctx_len = 16;
+            bd.token_ids = tok_ids;
+            bd.out_ids = out_ids;
+            bd.draft_out_ids = draft_out_ids;
+            bd.positions = pos;
+            bd.ctx_lens = ctx_lens;
+            bd.cu_seqlens = cu;
+            bd.kv = kvs.data();
+            bd.n_kv_groups = (int)kvs.size();
+            return bd;
+        };
+
+        int32_t tok_ids[4] = {10, 20, 30, 40};
+        int32_t out_ids[4] = {0, 1, 2, 3};
+        int32_t draft_out_ids[1] = {3};
+        int32_t pos[4] = {0, 1, 2, 3};
+        int32_t slots[4] = {0, 1, 2, 3};
+        int32_t ctx_lens[1] = {4};
+        int32_t seqused[1] = {8};
+        int32_t btable[16] = {0, 1, 2, 3};
+        int32_t sidx[1] = {0};
+        int32_t cu4[2] = {0, 4};
+        int32_t cu1[2] = {0, 1};
+        std::vector<RadKVGroupBatch> kvs;
+
+        /* (a) History-only chunk: stores KV + QSA tail, skips attn_paged and MoE. */
+        {
+            RadCtx dc{};
+            dc.b = &fb; dc.rank = 0; dc.world = world; dc.slot_base = 0;
+            RadBatch bd = make_mtp_batch(-1, 4, 4, 0, kvs, tok_ids, out_ids, nullptr,
+                                         pos, slots, ctx_lens, seqused, btable, sidx, cu4);
+            qwen4moe_exl3::step(&dc, &bd);
+            CHECK(dc.step_fail.empty());
+            bool saw_kv_store = false, saw_attn_paged = false, saw_moe = false;
+            for (const auto& is : dc.issues) {
+                const RecOp* ro = fb.op_of(is.op);
+                if (!ro) continue;
+                if (ro->op == "kv_store") saw_kv_store = true;
+                if (ro->op == "attn_paged") saw_attn_paged = true;
+                if (ro->op == "moe_exl3_gate_up") saw_moe = true;
+            }
+            CHECK(saw_kv_store);
+            CHECK(!saw_attn_paged);
+            CHECK(!saw_moe);
+        }
+
+        /* (b) Drafting history pass (n_draft_out=1): runs op_dsel/op_dback BEFORE MoE, plus carry. */
+        {
+            RadCtx dc{};
+            dc.b = &fb; dc.rank = 0; dc.world = world; dc.slot_base = 0;
+            RadBatch bd = make_mtp_batch(-1, 4, 4, 1, kvs, tok_ids, out_ids, draft_out_ids,
+                                         pos, slots, ctx_lens, seqused, btable, sidx, cu4);
+            qwen4moe_exl3::step(&dc, &bd);
+            CHECK(dc.step_fail.empty());
+            int idx_dsel = -1, idx_moe = -1, idx_carry = -1;
+            for (int i = 0; i < (int)dc.issues.size(); ++i) {
+                const RecOp* ro = fb.op_of(dc.issues[i].op);
+                if (dc.issues[i].op == m.mtp.op_dsel) idx_dsel = i;
+                if (ro && ro->op == "moe_exl3_gate_up" && idx_moe < 0) idx_moe = i;
+                if (dc.issues[i].op == m.mtp.op_carry) idx_carry = i;
+            }
+            CHECK(idx_dsel >= 0);
+            CHECK(idx_moe > idx_dsel);
+            CHECK(idx_carry > idx_moe);
+        }
+
+        /* (c) Draft round 2 (r=2 < depth=3): runs op_carry. */
+        {
+            RadCtx dc{};
+            dc.b = &fb; dc.rank = 0; dc.world = world; dc.slot_base = 0;
+            RadBatch bd = make_mtp_batch(2, 1, 0, 0, kvs, tok_ids, nullptr, nullptr,
+                                         pos, slots, ctx_lens, seqused, btable, sidx, cu1);
+            qwen4moe_exl3::step(&dc, &bd);
+            CHECK(dc.step_fail.empty());
+            bool saw_carry = false;
+            for (const auto& is : dc.issues)
+                if (is.op == m.mtp.op_carry) saw_carry = true;
+            CHECK(saw_carry);
+        }
+
+        /* (d) Final draft round (r=3 == depth=3): skips op_carry. */
+        {
+            RadCtx dc{};
+            dc.b = &fb; dc.rank = 0; dc.world = world; dc.slot_base = 0;
+            RadBatch bd = make_mtp_batch(3, 1, 0, 0, kvs, tok_ids, nullptr, nullptr,
+                                         pos, slots, ctx_lens, seqused, btable, sidx, cu1);
+            qwen4moe_exl3::step(&dc, &bd);
+            CHECK(dc.step_fail.empty());
+            bool saw_carry = false;
+            for (const auto& is : dc.issues)
+                if (is.op == m.mtp.op_carry) saw_carry = true;
+            CHECK(!saw_carry);
+        }
+
+        /* (e) Invalid draft_pass=1 must fail cleanly via rad_step_fail. */
+        {
+            RadCtx dc{};
+            dc.b = &fb; dc.rank = 0; dc.world = world; dc.slot_base = 0;
+            RadBatch bd = make_mtp_batch(1, 1, 0, 0, kvs, tok_ids, nullptr, nullptr,
+                                         pos, slots, ctx_lens, seqused, btable, sidx, cu1);
+            qwen4moe_exl3::step(&dc, &bd);
+            CHECK(!dc.step_fail.empty());
+        }
     }
 }
 
