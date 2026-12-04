@@ -2,6 +2,50 @@
 
 All notable changes to `radiance-exl3-oot` are documented in this file.
 
+## exl3-2.4.1-r0.5.0 (2026-12-04)
+
+> **Upgrade note (`EXL3I_IFACE_VERSION` 6 -> 7):** Because the `exl3i` A8/AQ threshold dropped from 512 to 129 rows, update `exl3i.so` and all architecture plugins together from this release. Pairing rebuilt architecture plugins with an older `exl3i.so` fails cleanly at load time instead of hitting a runtime shape mismatch.
+
+### Added
+- **Day-0 Qwen4 EXL3-V3 plugins and `libr4d_qwen4moe` delta kernels (PR #54, PR #56, Issue #55):**
+  - Added `qwen4moe_exl3.so` (`qwen4_moe`), `qwen4exp_exl3.so` (`qwen4_exp`), and `qwen4_exl3.so` (`qwen4` dense) with hybrid GDN + QSA sparse attention, wide GatedResidual (HyperConn), Per-Layer Embedding (PLE), native 1-layer QSA MTP, 27-block BF16 vision/video tower, and control vectors.
+  - Added strict delta kernel plugin `libr4d_qwen4moe.so` (`21` kernels, `2` schemas): QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8` for TP1/TP2 and `gqa=4` for TP4 across `bf16`/`i8`/`i4r`/`i6r`), sliding-window DFlash2 attention (`head_dim=128`, `gqa=8`, `block_size=16`, `window >= 1`, `bf16` and `i8` KV, level-2 chaining on decode), and `qsa_score_bf16_h16` (`9..16` indexer heads).
+  - Wired stock Radiance `Dflash2` (`RadixArk/Qwen4-35B-A3B-Dflash2`) into `qwen4*_exl3` tapping `layers[target_id + 1].hc_mix.read_pieces` (matching SGLang's `attn_boundary.prepare` capture site with zero extra contraction ops) and `exl3i_rerank` directly against `output.weight` at TP1/TP2/TP4 (zero extra VRAM).
+  - Added `plugins/exl3quant/recipes/qwen4-35b-a3b-exl3.recipe` and `qwen4-35b-a3b-exl3-df2.recipe` defaulting to lossless FP8 E4M3 PLE (`scale_value=0.005126953125`, halving PLE from `38.15 GiB` to `19.07 GiB` so `ngram-placement: ram` stays resident in host RAM), plus `examples/qwen4-35b-a3b-tp2.yaml` (`tp-wire: exact`, `ngram-placement: ram`, DFlash2 defaults).
+- **Plugin maturity policy and CI guardrails (`5607c03`):** Documented `Early Preview` / `Beta / WIP` / `Stable` entry, promotion, and demotion criteria in `CONTRIBUTING.md` and `README.md`, and added `tools/tests/test_oot_plugin_lists.py` to keep plugin lists in sync across `verify_oot.sh`, `smoke_docker_oot.sh`, `package_release.sh`, and `chain_scalar_audit_oot.py`.
+
+### Performance
+- **`exl3i` dense kernel optimizations (PR #53 by [@Hero422](https://codeberg.org/Hero422)):**
+  - Lowered the A8 two-pass prefill and `exl3i_actq` AQ producer threshold from `512` to `129` rows (`EXL3I_IFACE_VERSION` 6 -> 7).
+  - Added K-split (`KS`) staged-slab verification across `17..128` rows (including `MT=2,3` workgroup-row tiles and `DQ` scaling), `DEC_PREP` single-rotation decode past 1.5M work, multi-workgroup `exl3i_actq` RMSNorm up to `128` rows (was `8`), opt-in `EXL3I_INT8_VERIFY=1` for `17..128`-row speculative verify (including batch-4 DFlash2 LDS staging), and `exl3i_mad_gemv_kernel` `waves_per_eu` cleanup eliminating pre-existing VGPR spills across all 176 integer specializations (`0` spills).
+  - Added `docs/PERFORMANCE.md` and `bench_twopass --fuseoff`.
+- **Zero-spill `waves_per_eu(6, 6)` on `exl3i_a8_gemmd_kernel` and `exl3i_a8_gemm_kernel` (PR #57):** Made `bm`/`bn` wave-uniform in `raster()` via `__builtin_amdgcn_readfirstlane` and anchored epilogue `e_lane` derivations below the K loop via `asm("" : "+v"(e_lane))`, bringing all 11 `exl3i_a8_gemmd_kernel` specializations and `exl3i_a8_gemm_kernel` to `238/240` VGPRs with `0` spills and `0 B` scratch. Live R9700 cold A/B vs `(5, 5)` (K4 `mad`, bit-exact hashes): layer mean `-2.5%` (`M=129`), `-2.6%` (`M=256`), **`-6.2%`** (`M=512`, `2865.8 -> 2687.1 us`), `-4.4%` (`M=1024`), **`-5.6%`** (`M=2048`, `9219.9 -> 8705.8 us`); `gate_up` `145.5 -> 162.9 TFLOP/s` (`-10.7%`) at `M=512` and `170.8 -> 182.6 TFLOP/s` (`-6.4%`) at `M=2048`.
+- **Live R9700 `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 (unmodified `stilldeadcode/radiance:2.4.1`, 230 W, `tp-wire: exact`, `kv-cache-dtype: i8`):**
+  - Native MTP (`blk.40` K4, TP2): `229.1 tok/s` Code, `246.1 tok/s` Math, QSA 5.8K long-context needle PASS, OpenAI tool calls PASS, 27-block BF16 vision tower PASS.
+  - DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `num-speculative-tokens: 7`, `draft-coupling: on`, `EXL3I_INT8_VERIFY=1`, TP2): **`AL = 5.237`** (`92.1%` pos-0 acceptance), **`320.7 tok/s` Code**, **`374.2 tok/s` GSM8K Think** at 230 W (cold-disk BF16 PLE). TP1 (`20.54 GiB` VRAM), Vision (`red`), and OpenAI tool calls PASS.
+  - FP8 E4M3 PLE (`19.07 GiB` PLE, `38.39 GiB` total `.rad`, `ngram-placement: ram`): `-0.00031` mean KL delta vs BF16 PLE across `204,360` `gen+asst` positions (`0.03426` vs `0.03457`).
+
+### Fixed
+- **PR #53 review hardening:** Row-sliced `R16 + a8g128` launches above 128 rows to prevent `RAD_E_SCRATCH`, made `ks_scratch` monotonic across `16 -> 17` and `64 -> 65`, bumped `EXL3I_IFACE_VERSION` to `7`, and expanded 129-row A8/AQ, KS slab, and R16 boundary tests.
+- **Multi-architecture hardening sweep:**
+  - `qwen35_exl3` / `qwen35moe_exl3` (PR #52): hardened MM/MTP/DFlash paths, updated recipes, and wired TP2 fusions.
+  - `gemma4_exl3` (PR #51): fixed TP4 KV spans, added 26B-A4B recipe, and optimized MoE wiring.
+  - `nemotronh_exl3` (PR #47): hardened C-RADIO / LiLiCorr paths and wired MoE `SideOps`.
+  - `ricursive_exl3` / `libr4d_ricursive` (PR #48): hardened DFlash2, added GPU tests, and optimized delta kernels.
+  - `bailing_exl3` (`77fb7ca`): hardened MTP/KDA/MLA, added Ling-3.2 recipe, and fixed prefetch wiring.
+  - `hyv4flash` (`6874542`): hardened Engram/QSA guards, pruned legacy Phase-C code, and trimmed disk path.
+  - `exl3quant` and common (`f45ec87`): hardened `exl3_dense_op`, `MoeQEXL3`, and recipe checker tools; aligned serving YAMLs in `examples/` (`99cc144`).
+
+### Verified
+- Clean-room `-DCMAKE_BUILD_TYPE=Release` build against unmodified stock Radiance `v2.4.1` (ABI 46, `gfx1201`): `197/197` targets, `31/31` host unit and claim tests, `9/9` isolated per-plugin `Release` builds PASS, `9/9` live R9700 GPU `ctest` checks (`exl3i`), `15/15` OOT plugins via `rad-info --plugins`, `rad-schemas` `345` shared / `0` disagree across all stock `v2.4.1` kernels, `chain_scalar_audit_oot.py` `1,243` chained kernels (`1,110` keep `s_dcache_inv`, `133` skip, `0` scalar loads behind acquire), `24/24` Python tool tests, and `tools/lint_repo.py` PASS.
+- `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.4.1`: bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `15` OOT plugins active, stock retained, shadowed clean, `345` shared / `0` disagree, `radiance --help` OK; `43.9 MiB` `Release` tarball verified via `sha256sum -c`).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): `exl3i` dense kernel performance optimizations (PR #53: 129-row A8/AQ threshold, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal, `docs/PERFORMANCE.md`).
+- [@keptn42](https://codeberg.org/keptn42): Qwen4 EXL3-V3 plugins, `libr4d_qwen4moe`, DFlash2 wiring, FP8 PLE recipes, PR #53 review fixes and zero-spill `gemmd` `(6, 6)` tuning (PR #54, PR #56, PR #57), and multi-architecture hardening (PR #47, PR #48, PR #51, PR #52).
+
+Full Changelog: https://codeberg.org/keptn42/radiance-exl3-oot/compare/exl3-2.4.1-r0.4.0...exl3-2.4.1-r0.5.0
+
 ## exl3-2.4.1-r0.4.0 (2026-12-03)
 
 First release using the 3-part SemVer tag scheme (`exl3-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`).
