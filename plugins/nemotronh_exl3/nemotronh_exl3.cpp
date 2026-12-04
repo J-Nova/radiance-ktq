@@ -476,6 +476,10 @@ struct AttnNoPeEXL3 {
         const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table : nullptr;
         const int32_t* used = kvb ? kvb->seqused : nullptr;
+        if (!kvb || !slot || !table || !used) {
+            rad_step_fail(c, "nemotronh_exl3: attention requires KV slot mapping, block table, and seqused");
+            return;
+        }
         const int64_t T = batch->n_tok;
 
         const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
@@ -574,7 +578,6 @@ struct LatentMoeEXL3 {
         /* Pack {fc1, sh_up} into 2-plane AQ when both are EXL3-V3 a8g128; otherwise pack {fc1}
          * alone and always write w.h so GlmRouter and a BF16/f16 shared expert stay fed. */
         if (sh_w > 0 && exl3_aq_weight(wt_fc1) && exl3_aq_weight(wt_sh_up)) {
-            RAD_ARCH_TRY(exl3_act_same("moe latent_in / sh_up", l, { &wt_fc1, &wt_sh_up }));
             RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd,
                                        g.act_dtype, { &wt_fc1, &wt_sh_up }, w.aq, w.x, 0,
                                        w_norm, w.h));
@@ -598,6 +601,10 @@ struct LatentMoeEXL3 {
         MoeQEXL3::Wire mw = w.moe;
         mw.h.x = w.lat;
         mw.route = w.h;
+        if (sh_w > 0 && g.world >= 2) {
+            moe.sh_down_first_lo = 2;
+            moe.sh_down_first_hi = 32;
+        }
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, /*fold=*/false, /*add_out=*/false));
 
         /* fc2 writes w.h after sh_up and moe have finished reading w.h. */
@@ -629,20 +636,43 @@ struct LatentMoeEXL3 {
         return RAD_OK;
     }
 
+    struct SharedSide {
+        const LatentMoeEXL3* self = nullptr;
+        RadCtx* c = nullptr;
+        int64_t T = 0;
+        const Exl3Aq* aqi = nullptr;
+        int next = 0;
+        void stage(int s) {
+            if (s == 0) {
+                issue_exl3_proj(c, self->op_sh_up, T, self->wt_sh_up, self->w.h, self->w.sup,
+                                (aqi && self->aq_in.planes == 2) ? aqi : nullptr);
+            } else if (s == 1) {
+                RAD_ISSUE_N(c, self->op_sh_act, T, brows(self->w.sup, T), brows(self->w.sup, T),
+                            brows(self->w.sff, T));
+            } else if (s == 2) {
+                issue_exl3_proj(c, self->op_sh_dn, T, self->wt_sh_dn, self->w.sff, self->w.sout);
+            }
+        }
+        void upto(int k) { while (next <= k && next < 3) stage(next++); }
+        void flush() { upto(2); }
+        static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
+    };
+
     void step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
         const int64_t T = batch->n_tok;
         const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
                                           w_norm);
         issue_exl3_proj(c, op_fc1, T, wt_fc1, w.h, w.lat, aqi);
-        if (sh_w > 0)
-            issue_exl3_proj(c, op_sh_up, T, wt_sh_up, w.h, w.sup,
-                            (aqi && aq_in.planes == 2) ? aqi : nullptr);
-        moe.step(c, batch);
-        issue_exl3_proj(c, op_fc2, T, wt_fc2, w.lat, w.h);
         if (sh_w > 0) {
-            RAD_ISSUE_N(c, op_sh_act, T, brows(w.sup, T), brows(w.sup, T), brows(w.sff, T));
-            issue_exl3_proj(c, op_sh_dn, T, wt_sh_dn, w.sff, w.sout);
+            SharedSide sd{ this, c, T, aqi, 0 };
+            const SideOps so{ SharedSide::at, &sd };
+            moe.step(c, batch, &so);
+            sd.flush();
+            issue_exl3_proj(c, op_fc2, T, wt_fc2, w.lat, w.h);
             RAD_ISSUE_N(c, op_join, T, brows(w.h, T), brows(w.sout, T), brows(w.h, T));
+        } else {
+            moe.step(c, batch);
+            issue_exl3_proj(c, op_fc2, T, wt_fc2, w.lat, w.h);
         }
         prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
@@ -674,6 +704,8 @@ struct Model {
     std::map<std::tuple<int64_t, int64_t, int64_t, int64_t>, MoeQEXL3::Wire> classes;
 
     rad_weight w_tok = 0, w_out_norm = 0;
+    const char* bb_pre = "language_model.backbone";
+    const char* head_ckpt = "language_model.lm_head.weight";
     Exl3DenseWeight wt_head{};
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_final_addnorm = 0,
            op_final_add = 0, op_gather = 0, op_logits = 0;
@@ -720,6 +752,11 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
         else kinds_ok = false;
         return true;
     });
+    if (s.n_layer <= 0) {
+        fprintf(stderr, "radiance: nemotronh_exl3: requires positive n_layers (got %lld)\n",
+                (long long)s.n_layer);
+        return RAD_E_UNSUPPORTED;
+    }
     s.experts.assign((size_t)s.n_layer, 0);
     s.ff.assign((size_t)s.n_layer, 0);
     s.top_k.assign((size_t)s.n_layer, 0);
@@ -757,8 +794,9 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
           kinds_ok && (int64_t)s.kind.size() == s.n_layer },
         { "Mamba-2 heads of 64 in groups that divide them",
           s.head_dim == 64 && s.heads > 0 && s.groups > 0 && s.heads % s.groups == 0 },
-        { "a Mamba-2 inner width of whole 1024-wide norm groups",
-          (s.heads * s.head_dim) % (s.groups * MambaEXL3::kNormGroup) == 0 ||
+        { "a Mamba-2 inner width of exact 1024-wide norm groups",
+          s.head_dim == 64 && s.heads > 0 && s.groups > 0 &&
+              s.groups <= INT64_MAX / MambaEXL3::kNormGroup &&
               (s.heads * s.head_dim) == s.groups * MambaEXL3::kNormGroup },
         { "a state of 128", s.state == 128 },
         { "a 4-tap convolution with bias", s.conv == 4 && nh_geti(meta, "use_conv_bias", 0) != 0 },
@@ -795,11 +833,6 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
 
 static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                             Model& m, int base_layer) {
-    if (ctx->draft_coupling != 0) {
-        fprintf(stderr, "radiance: nemotronh_exl3: --draft-coupling on is unsupported; "
-                        "LiLiCorr lattice correlator has no coupled walk in Radiance v2.4.1\n");
-        return RAD_E_UNSUPPORTED;
-    }
     Names& nm = m.nm;
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "LiLiCorr", /*kv_repl_ok=*/true));
@@ -854,6 +887,8 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
     lc.vec_eps = dc_f("lilicorr_vector_eps", 1e-4);
     lc.scale   = dc_f("lilicorr_logit_scale", 8.0);
     if (lc.k < 2 || lc.k > 64 || (lc.k & (lc.k - 1)) || lc.steps * lc.k > 64 ||
+        lc.n_layer < 1 || lc.n_layer > LiliCorrEXL3::MAX_LAYERS ||
+        lc.n_head <= 0 || lc.hs <= 0 || lc.mlp <= 0 || lc.fdim <= 0 ||
         lc.hs % lc.n_head || lc.hs / lc.n_head > 128) {
         fprintf(stderr, "radiance: nemotronh_exl3: LiLiCorr lattice (%lld x %lld, %lld heads / "
                         "%lld) is outside lili_attn bounds\n",
@@ -915,7 +950,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
         return RAD_E_INVAL;
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
-                              nm.ckpt("language_model.lm_head.weight"), dw));
+                              nm.ckpt("%s", m.head_ckpt), dw));
 
     const bool head_repl = m.wt_head.replicated && dg.world > 1;
     const int64_t head_vocab = head_repl ? dg.n_vocab_all : dg.n_vocab;
@@ -1052,13 +1087,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_SHAPE;
     }
 
+    {
+        RadEncoding enc{};
+        bool is_puzzle = false;
+        if (map_copy(b, nm.f("probe.omni_root"),
+                     nm.ckpt("language_model.backbone.embeddings.weight")) == RAD_OK &&
+            weight_enc(b, nm.f("probe.omni_root"), &enc)) {
+            is_puzzle = false;
+        } else if (map_copy(b, nm.f("probe.puzzle_root"),
+                            nm.ckpt("backbone.embeddings.weight")) == RAD_OK &&
+                   weight_enc(b, nm.f("probe.puzzle_root"), &enc)) {
+            is_puzzle = true;
+        } else {
+            const char* mt = rad_meta_gets(meta, "model_type", "");
+            is_puzzle = mt && std::strcmp(mt, "nemotron_h_puzzle") == 0;
+        }
+        m.bb_pre = is_puzzle ? "backbone" : "language_model.backbone";
+        m.head_ckpt = is_puzzle ? "lm_head.weight" : "language_model.lm_head.weight";
+    }
+
     /* Probe routed MoE encodings across all kMoe layers; refuse non-EXL3 experts. */
     std::vector<MoeQEXL3::Src> msrc((size_t)s.n_layer);
     const int64_t moe_rows = std::min<int64_t>(g.max_tok, 2048);
     const bool whole_env = experts_whole_env();
     for (int l = 0; l < (int)s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
-        const char* mx = nm.ckpt("language_model.backbone.layers.%d.mixer", l);
+        const char* mx = nm.ckpt("%s.layers.%d.mixer", m.bb_pre, l);
         MoeQEXL3::Src& ms = msrc[(size_t)l];
         MoeQEXL3::Config& c = ms.cfg;
         const int64_t ne_all = s.experts[(size_t)l], ff = s.ff[(size_t)l];
@@ -1102,6 +1156,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         c.top_k = s.top_k[(size_t)l];
         c.sigmoid_router = 1;
+        c.router_fuse = 1;
         c.route_scale = s.route_scale;
         c.norm_topk = nh_geti(meta, "norm_topk_prob", 1) != 0;
         c.ungated = 1;
@@ -1177,10 +1232,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.ew.sff = bf("shared_ff", { T, sh_w });
         m.ew.sout = bf("shared_out", { T, E });
     }
-    if (!m.b_x || !m.b_h || !m.b_hout || !m.mw.z || !m.mw.xbc || !m.mw.conv || !m.mw.dt ||
-        !m.mw.y || !m.mw.core_out || !m.aw.q || !m.aw.k || !m.aw.v || !m.aw.attn || !m.ew.lat ||
+    const bool need_proj_on =
+        ctx->cvec && ctx->cvec->dir && ctx->cvec->n_layers > 0 && ctx->cvec->n_embd == E;
+    if (!m.b_x || !m.b_h || !m.b_hout || (need_proj_on && !m.b_proj_on) || !m.mw.z ||
+        !m.mw.xbc || !m.mw.conv || !m.mw.dt || !m.mw.y || !m.mw.core_out || !m.aw.q || !m.aw.k ||
+        !m.aw.v || !m.aw.attn || !m.ew.lat ||
         (sh_w > 0 && (!m.ew.sup || !m.ew.sff || !m.ew.sout)))
         return RAD_E_INVAL;
+    if (sh_w > 0) {
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.ew.sup));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.ew.sff));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.ew.sout));
+    }
 
     for (int64_t l = 0; l < s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
@@ -1199,8 +1262,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         w.ecnt   = decl_b(b, nm.f("%s.expert_counts", tag), RAD_I32, { c.n_expert },
                           RAD_BUF_PERSIST);
         w.sorted = decl_b(b, nm.f("%s.expert_sorted", tag), RAD_I32, { rows * k });
+        w.inv    = decl_b(b, nm.f("%s.expert_inv", tag), RAD_I32, { rows * k });
         w.edn    = decl_b(b, nm.f("%s.expert_down", tag), RAD_BF16, { rows * k, s.latent });
-        if (!w.logits || !w.ids || !w.ew || !w.eoff || !w.ecnt || !w.sorted || !w.edn)
+        if (!w.logits || !w.ids || !w.ew || !w.eoff || !w.ecnt || !w.sorted || !w.inv || !w.edn)
             return RAD_E_INVAL;
         m.classes[key] = w;
     }
@@ -1210,6 +1274,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadKVGroupDecl d{};
         d.kind = RAD_KV_FULL;
         d.dtype = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (d.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         d.n_head_kv = g.n_head_kv;
         d.head_dim = g.head_dim;
         m.kv_attn = rad_decl_kv_group(b, nm.f("kv_attn"), &d);
@@ -1232,12 +1297,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* Vocabulary edges: token_embd stays BF16; output.weight accepts BF16 or exl3i (natural/R16). */
-    RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
-                          nm.ckpt("language_model.backbone.embeddings.weight")));
+    const char* alt_bb = std::strcmp(m.bb_pre, "backbone") == 0 ? "language_model.backbone"
+                                                                : "backbone";
+    const char* alt_hd = std::strcmp(m.head_ckpt, "lm_head.weight") == 0
+                             ? "language_model.lm_head.weight"
+                             : "lm_head.weight";
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("token_embd.weight"),
+                              nm.ckpt("%s.embeddings.weight", m.bb_pre),
+                              nm.ckpt("%s.embeddings.weight", alt_bb)));
     RAD_ARCH_TRY(check_not_exl3i(b, nm.f("token_embd.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("language_model.lm_head.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
-                          nm.ckpt("language_model.backbone.norm_f.weight")));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("%s", m.head_ckpt),
+                              nm.ckpt("%s", alt_hd)));
+    RAD_ARCH_TRY(map_copy_alt(b, nm.f("output_norm.weight"),
+                              nm.ckpt("%s.norm_f.weight", m.bb_pre),
+                              nm.ckpt("%s.norm_f.weight", alt_bb)));
 
     m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, E },
                      RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
@@ -1262,7 +1335,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.op_embed || (world > 1 && !m.op_embed_ar)) return RAD_E_INVAL;
 
     /* Vision tower (BF16 C-RADIO v4-H) with clean text-only fallback if weights are absent. */
-    RAD_ARCH_TRY(m.radio.declare(b, meta, ctx, nm, E, (int)s.n_layer));
+    RAD_ARCH_TRY(m.radio.declare(b, meta, ctx, nm, E, (int)s.n_layer + 64));
     if (m.radio.on) RAD_ARCH_TRY(m.media.declare(b, T, E, m.b_x));
 
     /* Drafter anchor taps when speculating with LiLiCorr. */
@@ -1293,7 +1366,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.kind = s.kind[(size_t)l];
-        const char* pre = nm.ckpt("language_model.backbone.layers.%d", l);
+        const char* pre = nm.ckpt("%s.layers.%d", m.bb_pre, l);
         const char* mx = nm.ckpt("%s.mixer", pre);
         if (lay.kind == kMamba) {
             RAD_ARCH_TRY(lay.mamba.declare(b, nm, g, s, l, m.mw, pre, mx, m.kv_state, m.kv_conv));
@@ -1308,6 +1381,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
                                       m.b_proj_on, m.b_x, 1));
+    }
+    if (sh_w > 0) {
+        if (m.aq.buf)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
+        if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
     }
 
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {

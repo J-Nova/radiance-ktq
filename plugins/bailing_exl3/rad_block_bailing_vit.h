@@ -87,8 +87,8 @@ struct BailingVisionTower {
             RadEncoding enc_patch{}, enc_proj{};
             if (rad_weight_encoding(b, nm.f("v.patch.weight"), &enc_patch, nullptr, nullptr) != RAD_OK ||
                 rad_weight_encoding(b, nm.f("v.linear_proj.0.weight"), &enc_proj, nullptr, nullptr) != RAD_OK) {
-                std::fprintf(stderr, "radiance: bailing_exl3: vision_config names a tower whose "
-                                     "weights this container does not ship; declaring text-only\n");
+                rad_note(b, "bailing_exl3: vision_config names a tower whose weights this container "
+                            "does not ship; declaring text-only");
                 return RAD_OK;
             }
         }
@@ -295,7 +295,8 @@ struct BailingVisionTower {
         }
         const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
         const int64_t mm = merge * merge, Rn = Pn / mm;
-        if (Pn <= 0 || Pn > P || Pn % mm || S <= 0 ||
+        if (!(batch->enc & (RAD_MM_IMAGE | RAD_MM_VIDEO)) ||
+            Pn <= 0 || Pn > P || Pn % mm || S <= 0 ||
             !batch->enc_pixels || !batch->enc_coord || !batch->enc_cu) {
             rad_step_fail(c, "bailing_exl3: encoder pass exceeds declared patches, is not whole "
                              "merged rows, or lacks staged encoder inputs");

@@ -22,18 +22,12 @@
 
 namespace hyv4flash {
 
-/* RADIANCE_HY4_ENGRAM_AHEAD: the read-ahead switch for the first prefill pass. 0 hashes no
- * ahead ids; any other value hashes them at every placement (the pre-read-ahead-gating A/B
- * arm); unset hashes them only where a gather reads them (Engram::step). */
-inline bool no_ahead() {
+/* RADIANCE_HY4_ENGRAM_AHEAD: the read-ahead switch for multi-chunk prefill passes. Default on
+ * (hashes ahead ids when batch->n_ahead > 0; the host gather reads them on disk placement and
+ * device gathers ignore them). Set to 0 to disable. */
+inline bool ahead_on() {
     const char* e = std::getenv("RADIANCE_HY4_ENGRAM_AHEAD");
-    return e && *e && std::strcmp(e, "0") == 0;
-}
-
-/* Nonzero for any value but 0: hash the ahead ids even where no gather reads them. */
-inline bool ahead_forced() {
-    const char* e = std::getenv("RADIANCE_HY4_ENGRAM_AHEAD");
-    return e && *e && std::strcmp(e, "0") != 0;
+    return !(e && *e && std::strcmp(e, "0") == 0);
 }
 
 inline double engram_eps() {
@@ -547,7 +541,7 @@ struct Engram {
         const RadOperand tok = praw(batch->token_ids, RAD_I32, T);
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
         const int64_t A =
-            P > 0 && !no_ahead() && ahead_forced()
+            P > 0 && ahead_on()
                 ? std::min<int64_t>(batch->n_ahead, EngramWire::kAheadChunks * g.max_tok)
                 : 0;
         if (w.multi) {

@@ -106,7 +106,8 @@ inline int LiliCorrEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, con
     wt_lm = lm_head;
     w_tok = tok_embd;
     if (!wt_lm || (!wt_lm->is_exl3 && !wt_lm->w_bf16) || !w_tok || !ck || cfg.steps < 1 ||
-        cfg.k < 2 || cfg.n_layer < 1 || cfg.n_layer > MAX_LAYERS || cfg.hs % cfg.n_head)
+        cfg.k < 2 || cfg.n_layer < 1 || cfg.n_layer > MAX_LAYERS || cfg.n_head <= 0 ||
+        cfg.hs <= 0 || cfg.mlp <= 0 || cfg.fdim <= 0 || cfg.hs % cfg.n_head)
         return RAD_E_INVAL;
     const int64_t K = cfg.k, S = cfg.steps, hs = cfg.hs, fd = cfg.fdim, E = g.n_embd;
     srows = g.max_seqs * S;
@@ -115,6 +116,10 @@ inline int LiliCorrEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, con
     head_repl = wt_lm->replicated && g.world > 1;
     const int64_t head_vocab = head_repl ? g.n_vocab_all : g.n_vocab;
     const bool sharded_logits = !head_repl && g.world > 1;
+    if (!w.sel_h || !w.c || !w.tokens || !w.logits || !w.stats || (sharded_logits && !w.sgath) ||
+        !w.pas || !w.cand || !w.feat || !w.hh || !w.emb || !w.y || !w.qkv || !w.att || !w.up ||
+        !w.ups || !w.cat || !w.fh || !w.fhs || !w.edges || !w.anc || !w.ast || !w.an || !w.aout)
+        return RAD_E_INVAL;
     const int ACC = RAD_ACCESS_PER_TOKEN;
     const RadWeightGroup grp = grp_model();
 
@@ -272,6 +277,8 @@ inline int LiliCorrEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, con
         op_mnorm[i] = rw(b, rms(lrows, hs, w_mnorm[i]), { w.hh }, { w.y });
         op_up[i]    = rw(b, gemm_b(lrows, cfg.mlp, hs, w_up[i], b_up[i]), { w.y }, { w.up });
         op_dn[i]    = rw(b, gemm_b(lrows, hs, cfg.mlp, w_dn[i], b_dn[i]), { w.ups, w.hh }, { w.hh });
+        if (!op_anorm[i] || !op_in[i] || !op_out[i] || !op_mnorm[i] || !op_up[i] || !op_dn[i])
+            return RAD_E_INVAL;
     }
     op_attn = rw(b, RAD_OP(b, "lili_attn",
                            RAD_PARAMS(RAD_RANGE("M", 1, lrows), RAD_INT("steps", S), RAD_INT("k", K),

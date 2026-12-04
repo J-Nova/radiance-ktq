@@ -13,7 +13,7 @@
  *       clamped SwiGLU (swiglu_clamped with limit = ffn_clamp_threshold, no silu_mul AQ bypass);
  *       untied lm_head (BF16 or EXL3-V3 natural/R16).
  *   - Official DFlash2 drafter (dflash2_ricursive.h): 5 layers (4 sliding + 1 full NoPE),
- *       dedicated RAD_KV_FULL KV group (window = 0), 4-tap grouped conv, block_size = 16,
+ *       split RAD_KV_WINDOW / RAD_KV_FULL KV pools, 4-tap grouped conv, block_size = 16,
  *       selector_rank = 256, selector_top_k = 32, and drafter query embed_scale = 1.0.
  */
 #include <algorithm>
@@ -816,7 +816,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 32);
     dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
     dc.tree        = false;
-    dc.window      = 0; /* Dedicated RAD_KV_FULL drafter KV group keeps full context. */
+    dc.window      = 0; /* Per-layer windows use split kv_draft_win and kv_draft_full pools. */
     dc.escale      = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
     dc.omul        = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
     dc.scap        = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
@@ -825,6 +825,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         fprintf(stderr, "radiance: ricursive_exl3: invalid DFlash2 selector geometry (rank %lld, "
                         "top_k %lld)\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
         return RAD_E_INVAL;
+    }
+    if (dc.sel_topk > Dflash2Ricursive::kRerankR || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+        fprintf(stderr, "radiance: ricursive_exl3: DFlash2 selector geometry (rank %lld, "
+                        "top_k %lld) exceeds limits (rank <= %d, top_k <= %lld)\n",
+                (long long)dc.sel_rank, (long long)dc.sel_topk,
+                RAD_DFLASH_COUPLE_MAX_R, (long long)Dflash2Ricursive::kRerankR);
+        return RAD_E_UNSUPPORTED;
     }
     int64_t trained = 0;
     RAD_ARCH_TRY(read_dflash_trained_block(meta, &trained));
@@ -942,7 +949,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         dg.kv_dtype    = rad_dtype_name(kw.dtype);
         dc.full_window = kf.window;
         m.df.kv_full   = m.kv_draft_full;
-        drf_window     = kf.window;
+        drf_window     = kf.window > 0 ? std::max(d_swa_win, kf.window) : 0;
     } else {
         const int64_t kv_win = n_df_full > 0 ? (draft_full_win > 0 ? draft_full_win : 0) : d_swa_win;
         RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, kv_win, base_layer, &m.kv_draft));
@@ -952,13 +959,19 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    int64_t sr = dg.max_seqs * dc.steps();
-    {
-        const int64_t sr_cap = (qr / dc.block) * dc.steps();
-        if (sr_cap > 0 && sr > sr_cap) sr = sr_cap;
+    if (dg.max_tok < dc.block) {
+        fprintf(stderr, "radiance: ricursive_exl3: max_tok %lld is smaller than DFlash2 "
+                        "block_size %lld\n", (long long)dg.max_tok, (long long)dc.block);
+        return RAD_E_INVAL;
     }
+    const int64_t lo_rows = dc.short_rows > 0 ? dc.short_rows : Dflash2Ricursive::kShortBlock;
+    const int64_t block_lo = dc.short_block && lo_rows >= 2 && dc.block > lo_rows ? lo_rows : 0;
+    const int64_t qr = std::min<int64_t>(dg.max_seqs * dc.block, dg.max_tok);
+    const int64_t sr_full = std::min<int64_t>(dg.max_seqs, qr / dc.block) * dc.steps();
+    const int64_t sr_lo = block_lo > 0
+        ? std::min<int64_t>(dg.max_seqs, qr / block_lo) * (block_lo - 1)
+        : 0;
+    const int64_t sr = std::max(sr_full, sr_lo);
     const int64_t spad = ((sr + 15) / 16) * 16;
 
     Dflash2Ricursive::Wire& dw = m.dfw;
@@ -1037,6 +1050,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         }
     }
 
+    if ((m.df.w_lm || m.df.op_rr_ext) && m.df.top_w < dc.sel_topk) return RAD_E_INVAL;
     const int64_t tw = m.df.w_lm || m.df.op_rr_ext ? m.df.top_w : dc.sel_topk;
     dw.cand   = decl_b(b, nm.f("df_cand"),       RAD_I32, { sr, tw });
     dw.unary  = decl_b(b, nm.f("df_unary"),      RAD_F32, { sr, tw });

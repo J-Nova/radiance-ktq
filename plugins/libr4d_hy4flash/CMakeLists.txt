@@ -68,17 +68,9 @@ endforeach()
 
 find_package(Threads REQUIRED)
 
-set(R4D_DECLARATION r4d_rows.cpp r4d_layout.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
+set(R4D_DECLARATION r4d_rows.cpp r4d_fp8_layout.cpp r4d_iqr_layout.cpp r4d_shapes.cpp
                     r4d_fuse.cpp r4d_hsimd.cpp r4d_host_ngram.cpp)
 set_source_files_properties(r4d_host_ngram.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-if(DEFINED EXL3_OOT_ROOT AND EXISTS "${EXL3_OOT_ROOT}/cmake/RadSimdLevels.cmake")
-  include("${EXL3_OOT_ROOT}/cmake/RadSimdLevels.cmake")
-else()
-  include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/RadSimdLevels.cmake")
-endif()
-rad_simd_level_objects(r4d_hsimd ${CMAKE_CURRENT_SOURCE_DIR}/r4d_hsimd_kernels.cpp R4D_HSIMD_OBJS
-                       DEFINE R4D_HSIMD_LEVEL INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
-list(APPEND R4D_DECLARATION ${R4D_HSIMD_OBJS})
 
 rad_add_plugin(libr4d_hy4flash kernels
   SOURCES     ${R4D_DECLARATION}

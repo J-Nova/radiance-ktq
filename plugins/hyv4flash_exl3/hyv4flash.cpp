@@ -26,12 +26,11 @@
  * collapse (ihc_pre over hc_head), the final norm and the lm_head into the declared logits.
  *
  * Served: one, two or four ranks (PLAN §1.5: whole heads a rank, the dense and shared widths
- * split, whole experts a rank, the lm_head by vocabulary, two exact all-reduces a layer, the rest
- * replicated; split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN §4.3): the routed
- * experts as MoeFP8 reads them (the w4nl64 / w5nl64 / w6nl64 codebooks on the rotated E4M3 arm,
- * rotated int8 and the IQR trellis on the rotated int8 arm, clamped in every layer; a slice of every
- * expert a rank at two and four ranks), the trunk linears bf16 or int8 (Lin: rotated or not, IQ8R,
- * the IQR trellis such as u5), the lm_head bf16 or int8, the Engram table bf16 or E4M3 rows. Refused
+ * split, EXL3-V3 routed experts sliced by width across ranks by default with whole-expert EP
+ * fallback, the lm_head by vocabulary, two exact all-reduces a layer, the rest replicated;
+ * split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN Section 4.3): the routed experts in
+ * EXL3-V3 (mad codebook) or plain bf16, the trunk linears bf16 or int8 (Lin: rotated or not,
+ * IQ8R, the IQR trellis such as u5), the lm_head bf16 or int8, the Engram table bf16 or E4M3 rows. Refused
  * by name: other worlds, a trunk linear in another form, a quantised embedding, kv_b (DECISIONS U2),
  * Engram projection or f32 parameter. Pictures and video through the tower
  * (hyv4flash_vision.h; the trunk then rotates at M-RoPE positions, `imrope_gptj`). DFly2 is
@@ -157,10 +156,6 @@ inline bool& pipe_said() {
 /* Rows the control-vector derivation tap holds. Every collection prompt is under this many
  * tokens (the chat template included), and the probe reads the same count back. */
 constexpr int64_t kCvecTapRows = 192;
-/* Most directions per layer the plugin will declare. The package's rank is bounded here so the
- * chained projection count is a compile-time array; a larger file steers its first kMaxCvecRank
- * directions and says so. */
-constexpr int64_t kMaxCvecRank = 1;
 
 struct Layer {
     bool sliding = false;
@@ -217,10 +212,7 @@ struct Model {
      * over the ranks (exactly: one non-zero term) before they replace the lookup's. */
     rad_buf mm_rows = 0;
     rad_buf proj_on = 0;   /* [T] int32: 1 = project this row this step */
-    int64_t proj_rank = 1; /* direction GROUPS per layer declared from ctx->cvec (clamped) */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
-    rad_buf tail_meta = 0;
-    rad_op pack_h = 0, pack_post = 0, unpack_hidden = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
     /* The pipelined prefill (docs/TP4.md, "the pipelined prefill"): a chunk wider than two shape
      * bands runs as two row pieces, so the layer's junction (join, reduction, sandwich norm) of one
@@ -926,11 +918,6 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     }
     RAD_ARCH_TRY(lay.attn.declare_core(b, nm, ap, lay.sliding ? 0 : m.iw.sel,
                                        lay.sliding ? 0 : m.iw.len, lay.sliding ? 0 : m.iw.nsel));
-    if (l + 1 == s.n_layer) {
-        m.pack_h = decl_copy(b, T, s.hc * E, RAD_BF16, m.tr.h, m.tr.h);
-        m.pack_post = decl_copy(b, T, s.hc, RAD_F32, m.tr.post, m.tr.post);
-        HY4_NEED(m.pack_h && m.pack_post, "cast (last layer streams and post)");
-    }
     RAD_ARCH_TRY(lay.hc_attn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
     RAD_ARCH_TRY(lay.t_mid.declare(b, nm, T, "resid_mid", l, RAD_BF16, s.hc * E, m.tr.h));
 
@@ -1023,18 +1010,6 @@ static int split_ranks(Shape& s, int world, int rank) {
     s.n_ff_shared_r = s.n_ff_shared / world;
     return RAD_OK;
 }
-
-/* The prefill_tail derivation's layout (abi/rad_runtime.h, RadBatch::prefill_tail_h; written by
- * core/sched/derive.cpp, d_prefill_tail): [rows, decode_rows, cu[S+1], prefill_cu[P+1],
- * original_row[m], position[m], three rotary planes of m when the step carries rope_pos (an
- * encoder is declared), ckpt_cu[3] when it carries ckpt_cut]. The reader in step() and the
- * capacity declare() gives the buffer both take their offsets from here. */
-struct TailLayout {
-    int64_t cu, pf_cu, ids, pos, rope, ckpt, end;
-    TailLayout(int64_t S, int64_t P, int64_t m, bool rope_planes)
-        : cu(2), pf_cu(cu + S + 1), ids(pf_cu + P + 1), pos(ids + m), rope(pos + m),
-          ckpt(rope + (rope_planes ? 3 * m : 0)), end(ckpt + 3) {}
-};
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
@@ -1180,7 +1155,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     s.mrope = vit;
     RAD_ARCH_TRY(buffers(b, m));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
-    m.proj_rank = 1;
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",
                  { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
@@ -1293,8 +1267,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
     }
     RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
-    m.unpack_hidden = decl_copy(b, T, E, RAD_BF16, m.final_hidden, m.final_hidden);
-    HY4_NEED(m.unpack_hidden, "cast (last layer hidden)");
     m.op_gather = mk(b, "gather_rows",
                      { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
                        RAD_STR("dtype", "bf16") },
@@ -1338,9 +1310,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (why_not) rad_note(b, "the vision tower is declared and not served: %s", why_not);
     }
 
-    /* Stock radiance v2.4.1 does not compute the prefill_tail derivation. Keep m.tail_meta = 0
-     * so step() uses the standard full-batch fallback path. */
-    m.tail_meta = 0;
     int64_t n_sparse = 0, n_moe = 0;
     for (int64_t l = 0; l < s.n_layer; ++l) {
         n_sparse += !s.is_sliding[(size_t)l];
@@ -1416,30 +1385,6 @@ static StepPlan plan(const Model& m, const RadBatch* batch) {
  * the gather before the head is an identity copy; the head can read final_hidden directly. */
 static bool head_reads_all_rows(const RadBatch* batch, const StepPlan& p) {
     return batch->n_out == p.T && p.D == p.S && p.DT == p.T;
-}
-
-/* The compact pass reads its rows [0, DT) as the batch's decode rows: paged() hands them the
- * batch's block table, seqused and decode bounds, and the stable instance. The derivation keeps
- * every decode row (d_prefill_tail); a tail whose kept rows do not start with exactly those runs
- * the full pass instead. The kept rows ascend, so the last decode row in place means all are. */
-static bool tail_keeps_decode(const int32_t* meta, const TailLayout& tl, int64_t DT) {
-    if (DT == 0) return true;
-    return meta[0] >= DT && meta[1] == DT && meta[tl.ids + DT - 1] == DT - 1;
-}
-
-/* In-place row moves issue disjoint slices: kernels copy in parallel within a launch.
- * Pack low to high, expand high to low, including when two spans overlap each other. */
-static void move_rows(RadCtx* c, rad_op op, rad_buf buf, int64_t width, int64_t src,
-                      int64_t dst, int64_t n) {
-    if (src == dst) return;
-    const int64_t gap = std::abs(dst - src);
-    for (int64_t done = 0; done < n;) {
-        const int64_t count = std::min(n - done, gap);
-        const int64_t at = dst < src ? done : n - done - count;
-        RAD_ISSUE_N(c, op, count, brow_slice(buf, src + at, count, width),
-                    brow_slice(buf, dst + at, count, width));
-        done += count;
-    }
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1534,9 +1479,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     /* A junction (WP16.2) runs the chain from a block's reduction to the next block's input norm
      * in one launch; the taps behind it read what the chain would have left. */
-    RadBatch compact{};
     const RadBatch* queries = batch;
-    QueryRows rows{nullptr, T};
+    const QueryRows rows{nullptr, T};
     bool entered = false;   /* the previous junction ran this layer's connection and input norm */
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
@@ -1553,34 +1497,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!entered_layer)
             RAD_ISSUE_N(c, l.op_attn_norm, T, brows(m.tr.x, T), RAD_W(l.attn_gain), brows(m.tr.xn, T));
         StepPlan lp = p;
-        const int32_t* meta = nullptr;
-        const TailLayout tl(p.S, p.P, meta ? meta[0] : 0, batch->rope_pos != nullptr);
-        if (i + 1 == m.layers.size() && m.tail_meta && meta && p.P && meta[0] < T &&
-            tail_keeps_decode(meta, tl, p.DT)) {
-            lp.T = meta[0];
-            rows.n = lp.T;
-            if (rows.n) {
-                lp.DT = meta[1];
-                const auto* device = static_cast<const int32_t*>(rad_buf_ptr(c, m.tail_meta));
-                rows.ids = meta + tl.ids;
-                rows.pf_cu = device + tl.pf_cu;
-                compact = *batch;
-                compact.n_tok = lp.T;
-                compact.n_tok_decode = lp.DT;
-                compact.cu_seqlens = device + tl.cu;
-                compact.positions = device + tl.pos;
-                compact.positions_h = meta + tl.pos;
-                /* An interior checkpoint is a single sequence. The retained queries are a
-                 * suffix. Only a cut inside that suffix can split its MoE pass. */
-                if (batch->ckpt_cut) {
-                    const int cut = meta[tl.ckpt + 1];
-                    compact.ckpt_cut = cut > 0 && cut < lp.T ? cut : 0;
-                    compact.ckpt_cu = compact.ckpt_cut ? device + tl.ckpt : nullptr;
-                }
-                compact.rope_pos = batch->rope_pos ? device + tl.rope : nullptr;
-                queries = &compact;
-            }
-        }
         if (!l.attn.front(c, batch, queries, rows, lp)) return;
         /* A pass on a streamed group's ring attends through the selection at every context
          * (hyv4flash_attn.h); every sparse layer of a pass agrees, the view being the pass's. */
@@ -1625,11 +1541,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         direct ? so.nsel : m.iw.nsel, jm, queries, rows,
                         direct ? so.first : 0, direct ? so.first : 0);
         }
-        if (rows.ids)
-            rows.spans([&](int64_t src, int64_t dst, int64_t n) {
-                move_rows(c, m.pack_h, m.tr.h, s.hc * E, src, dst, n);
-                move_rows(c, m.pack_post, m.tr.post, s.hc, src, dst, n);
-            });
         const bool pipe_tail = pipe && jm && je;
         auto junction = [&](const Junction& j) {
             if (pipe_tail) {
@@ -1698,15 +1609,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!entered)
         RAD_ISSUE_N(c, m.op_norm, rows.n, brows(m.tr.x, rows.n), RAD_W(m.final_gain), brows(m.final_hidden, rows.n));
     m.t_final.step(c, brows(m.final_hidden, rows.n), rows.n);
-    if (rows.ids) {
-        /* The sampler and the next draft pass both address the original trunk rows. */
-        for (int64_t end = rows.n; end > 0;) {
-            int64_t start = end - 1;
-            while (start && rows.ids[start - 1] + 1 == rows.ids[start]) --start;
-            move_rows(c, m.unpack_hidden, m.final_hidden, E, start, rows.ids[start], end - start);
-            end = start;
-        }
-    }
     if (batch->n_out > 0) {
         if (head_reads_all_rows(batch, p)) {
             /* P-08: every row outputs, so out_ids is 0..T-1 and the gather would copy

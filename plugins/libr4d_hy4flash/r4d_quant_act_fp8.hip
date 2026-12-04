@@ -388,12 +388,12 @@ extern "C" int r4d_rad_quant_cols_fp8(const RadArgs* a, RadStream stream) {
         a->scratch_bytes < (int64_t)kColChunks * n * (int64_t)sizeof(float))
         return R4D_NO(RAD_E_SCRATCH);
     const dim3 grid((unsigned)((n / 8 + kColThreads - 1) / kColThreads), (unsigned)kColChunks);
-    hipLaunchKernelGGL(quant_cols_amax_kernel, grid, dim3(kColThreads), 0, (hipStream_t)stream,
-                       (const uint16_t*)x->data, (int)M, (int)n, (int)xl, (float*)a->scratch);
-    hipLaunchKernelGGL(quant_cols_code_kernel, grid, dim3(kColThreads), 0, (hipStream_t)stream,
-                       (const uint16_t*)x->data, (int)M, (int)n, (int)xl,
-                       (const float*)a->scratch, (uint8_t*)y->data, (int)yl, (float*)sc->data);
-    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+    const int rc = R4D_EMIT(stream, quant_cols_amax_kernel, grid, dim3(kColThreads), 0,
+                            (const uint16_t*)x->data, (int)M, (int)n, (int)xl, (float*)a->scratch);
+    if (rc != RAD_OK) return rc;
+    return R4D_EMIT(stream, quant_cols_code_kernel, grid, dim3(kColThreads), 0,
+                    (const uint16_t*)x->data, (int)M, (int)n, (int)xl,
+                    (const float*)a->scratch, (uint8_t*)y->data, (int)yl, (float*)sc->data);
 }
 
 // ============================================================== quant_act_fp8 at a narrow group
@@ -497,12 +497,12 @@ extern "C" int r4d_rad_quant_act_fp8_grp(const RadArgs* a, RadStream stream) {
     const long long blocks = (units + kWaves - 1) / kWaves;
     if (blocks > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= 1024;   /* decode rows times heads */
-    hipLaunchKernelGGL(ch ? quant_act_fp8_grp_kernel<r4dchain> : quant_act_fp8_grp_kernel<R4dUnchained>,
-                       dim3((uint32_t)blocks), dim3(kThreads), 0,
-                       (hipStream_t)stream, (const uint16_t*)x->data, (uint8_t*)q->data,
-                       (float*)sc->data, (uint32_t)rows, (uint32_t)n, (uint32_t)g,
-                       (uint32_t)nkb);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+#define R4D_QFG(C_)                                                                              \
+    R4D_EMIT(stream, (quant_act_fp8_grp_kernel<C_>), dim3((uint32_t)blocks), dim3(kThreads), 0,  \
+             (const uint16_t*)x->data, (uint8_t*)q->data, (float*)sc->data, (uint32_t)rows,      \
+             (uint32_t)n, (uint32_t)g, (uint32_t)nkb)
+    return ch ? R4D_QFG(r4dchain) : R4D_QFG(R4dUnchained);
+#undef R4D_QFG
 }
 
 enum { DQ_Q = 0, DQ_S = 1, DQ_Y = 2 };
@@ -530,11 +530,11 @@ extern "C" int r4d_rad_dequant_fp8(const RadArgs* a, RadStream stream) {
     const size_t want = (total + kThreads - 1) / kThreads;
     const uint32_t grid = (uint32_t)(want < 65536 ? want : 65536);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && rows <= 1024;
-    hipLaunchKernelGGL(q->dtype == RAD_I8
-                           ? (ch ? dequant_fp8_kernel<true, r4dchain> : dequant_fp8_kernel<true, R4dUnchained>)
-                           : (ch ? dequant_fp8_kernel<false, r4dchain> : dequant_fp8_kernel<false, R4dUnchained>),
-                       dim3(grid), dim3(kThreads), 0, (hipStream_t)stream,
-                       (const uint8_t*)q->data, (const float*)sc->data, (uint16_t*)y->data, total,
-                       (uint32_t)n, (uint32_t)g, (uint32_t)ngrp);
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+#define R4D_DQF(I_, C_)                                                                          \
+    R4D_EMIT(stream, (dequant_fp8_kernel<I_, C_>), dim3(grid), dim3(kThreads), 0,                \
+             (const uint8_t*)q->data, (const float*)sc->data, (uint16_t*)y->data, total,         \
+             (uint32_t)n, (uint32_t)g, (uint32_t)ngrp)
+    return q->dtype == RAD_I8 ? (ch ? R4D_DQF(true, r4dchain) : R4D_DQF(true, R4dUnchained))
+                              : (ch ? R4D_DQF(false, r4dchain) : R4D_DQF(false, R4dUnchained));
+#undef R4D_DQF
 }
