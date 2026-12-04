@@ -54,6 +54,9 @@ for rel in \
   quantizers/exl3quant.so \
   architectures/qwen35_exl3.so \
   architectures/qwen35moe_exl3.so \
+  architectures/qwen4exp_exl3.so \
+  architectures/qwen4moe_exl3.so \
+  architectures/qwen4_exl3.so \
   architectures/gemma4_exl3.so \
   architectures/bailing_exl3.so \
   architectures/nemotronh_exl3.so \
@@ -65,14 +68,14 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so; do
+  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so; do
+  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -110,6 +113,9 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
   if [ -f "$HOME_OUT/kernels/libr4d_ricursive.so" ]; then
     SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_ricursive.so")
   fi
+  if [ -f "$HOME_OUT/kernels/libr4d_qwen4moe.so" ]; then
+    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_qwen4moe.so")
+  fi
   if [ -d "$STOCK_KERNELS" ]; then
     for stock_so in "$STOCK_KERNELS"/*.so; do
       [ -f "$stock_so" ] || continue
@@ -137,7 +143,7 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
-for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE; do
+for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
   PB="$WORK/only-$p"
   rm -rf "$PB"
   cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -151,6 +157,7 @@ for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE; do
     -DEXL3_BUILD_NEMOTRONH=OFF \
     -DEXL3_BUILD_HY4=OFF \
     -DEXL3_BUILD_RICURSIVE=OFF \
+    -DEXL3_BUILD_QWEN4=OFF \
     "-DEXL3_BUILD_${p}=ON" \
     "${EXTRA_ARGS[@]}"
   cmake --build "$PB" -j"$JOBS"

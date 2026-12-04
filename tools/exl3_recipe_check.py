@@ -144,6 +144,38 @@ CKPT_MAP = {
                                   PRE + ".*.mlp.shared_expert.up_proj.weight"],
     "ffn_down_shexp.weight":     [PRE + ".*.mlp.shared_expert.down_proj.weight"],
     "ffn_gate_shexp.weight":     [PRE + ".*.mlp.shared_expert_gate.weight"],
+    "qsa_qk.weight":             [PRE + ".*.self_attn.indexer.index_qk_proj.weight"],
+    "qsa_q_norm.weight":         [PRE + ".*.self_attn.indexer.q_layernorm.weight"],
+    "qsa_k_norm.weight":         [PRE + ".*.self_attn.indexer.k_layernorm.weight"],
+    "ple_ngram.weight":          [PRE + ".*.ple.ple_embedding.ngram_embedding.shard_*.weight"],
+    "ple_key.weight":            [PRE + ".*.ple.key_proj.weight"],
+    "ple_value.weight":          [PRE + ".*.ple.value_proj.weight"],
+    "ple_norm_key.weight":       [PRE + ".*.ple.norm_key.weight"],
+    "ple_norm_query.weight":     [PRE + ".*.ple.norm_query.weight"],
+    "ple_norm_conv.weight":      [PRE + ".*.ple.norm_conv.weight"],
+    "ple_conv.weight":           [PRE + ".*.ple.conv1d.weight"],
+    "*_hc_norm.weight":          [PRE + ".*.attn_hyper_connection.hc_norm.weight",
+                                  PRE + ".*.mlp_hyper_connection.hc_norm.weight",
+                                  "model.language_model.hyper_connection_mixer.hc_norm.weight",
+                                  "mtp.layers.0.attn_hyper_connection.hc_norm.weight",
+                                  "mtp.layers.0.mlp_hyper_connection.hc_norm.weight",
+                                  "mtp.hyper_connection_mixer.hc_norm.weight"],
+    "*_hc_down.weight":          [PRE + ".*.attn_hyper_connection.input_mix_weight_down.weight",
+                                  PRE + ".*.mlp_hyper_connection.input_mix_weight_down.weight",
+                                  "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                                  "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+                                  "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+                                  "mtp.hyper_connection_mixer.input_mix_weight_down.weight"],
+    "*_hc_up.weight":            [PRE + ".*.attn_hyper_connection.input_mix_weight_up.weight",
+                                  PRE + ".*.mlp_hyper_connection.input_mix_weight_up.weight",
+                                  "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+                                  "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+                                  "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+                                  "mtp.hyper_connection_mixer.input_mix_weight_up.weight"],
+    "*_hc_inject.weight":        [PRE + ".*.attn_hyper_connection.block_inject_weight.weight",
+                                  PRE + ".*.mlp_hyper_connection.block_inject_weight.weight",
+                                  "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+                                  "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight"],
 }
 
 CKPT_MAP_LING = {
@@ -289,7 +321,12 @@ CKPT_MAP_MTP = {
                                   "mtp.layers.0.mlp.shared_expert.up_proj.weight"],
     "ffn_down_shexp.weight":     ["mtp.layers.0.mlp.shared_expert.down_proj.weight"],
     "ffn_gate_shexp.weight":     ["mtp.layers.0.mlp.shared_expert_gate.weight"],
+    "qsa_qk.weight":             ["mtp.layers.0.self_attn.indexer.index_qk_proj.weight"],
+    "qsa_q_norm.weight":         ["mtp.layers.0.self_attn.indexer.q_layernorm.weight"],
+    "qsa_k_norm.weight":         ["mtp.layers.0.self_attn.indexer.k_layernorm.weight"],
     "mtp.norm.weight":           ["mtp.norm.weight"],
+    "mtp.fc_hidden.weight":      ["mtp.fc_hidden.weight"],
+    "mtp.fc_embedding.weight":   ["mtp.fc_embedding.weight"],
     "mtp.pre_fc_norm_hidden.weight":    ["mtp.pre_fc_norm_hidden.weight"],
     "mtp.pre_fc_norm_embedding.weight": ["mtp.pre_fc_norm_embedding.weight"],
 }
@@ -437,7 +474,9 @@ ROLES = (".trellis", ".suh", ".svh")
 
 def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
-    if arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4"):
+    if arch in ("qwen4", "qwen4moe"):
+        layout = "qwen35"
+    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4"):
         layout = arch
     else:
         has_nh = any(
@@ -495,6 +534,16 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
                 if m:
                     mtp_layer = int(m.group(1))
                     break
+    elif layout == "qwen35" and any(n.startswith("mtp.layers.0.") for n in all_names):
+        max_l = -1
+        for n in all_names:
+            m = re.match(r"model\.language_model\.layers\.(\d+)\.", n)
+            if m:
+                li = int(m.group(1))
+                if li > max_l:
+                    max_l = li
+        if max_l >= 0:
+            mtp_layer = max_l + 1
     return layout, mtp_layer
 
 
@@ -584,20 +633,29 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         pres = (PRE,)
         stems = EXL3_STEMS
 
-    m = re.fullmatch(r"blk\.\*\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
-    if m and ("ffn_%s_exps" % m.group(1)) in experts_map:
-        projs = experts_map["ffn_%s_exps" % m.group(1)]
-        globs = [g for pr in pres for p in projs for g in roles(pr + ".*." + p)]
-        if layout == "qwen35":
-            globs += [g for p in projs for g in roles("mtp.layers.0." + p)]
-        return globs
-    m = re.fullmatch(r"blk\.\*\.([a-z_0-9]+)\.weight", pattern)
-    if m and m.group(1) in stems:
-        stem = m.group(1)
-        globs = [g for pr in pres for p in stems[stem] for g in roles(pr + ".*." + p)]
-        if layout == "qwen35" and stem in EXL3_STEMS_MTP:
-            globs += [g for p in stems[stem] for g in roles("mtp.layers.0." + p)]
-        return globs
+    m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
+    if m and ("ffn_%s_exps" % m.group(2)) in experts_map:
+        sel, proj_kind = m.group(1), m.group(2)
+        projs = experts_map["ffn_%s_exps" % proj_kind]
+        if sel == "*":
+            globs = [g for pr in pres for p in projs for g in roles(pr + ".*." + p)]
+            if layout == "qwen35":
+                globs += [g for p in projs for g in roles("mtp.layers.0." + p)]
+            return globs
+        if layout == "qwen35" and mtp_layer is not None and int(sel) == mtp_layer:
+            return [g for p in projs for g in roles("mtp.layers.0." + p)]
+        return [g for pr in pres for p in projs for g in roles("%s.%s.%s" % (pr, sel, p))]
+    m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9]+)\.weight", pattern)
+    if m and m.group(2) in stems:
+        sel, stem = m.group(1), m.group(2)
+        if sel == "*":
+            globs = [g for pr in pres for p in stems[stem] for g in roles(pr + ".*." + p)]
+            if layout == "qwen35" and stem in EXL3_STEMS_MTP:
+                globs += [g for p in stems[stem] for g in roles("mtp.layers.0." + p)]
+            return globs
+        if layout == "qwen35" and mtp_layer is not None and int(sel) == mtp_layer:
+            return [g for p in stems[stem] for g in roles("mtp.layers.0." + p)]
+        return [g for pr in pres for p in stems[stem] for g in roles("%s.%s.%s" % (pr, sel, p))]
     if pattern == "mtp.fc.weight" and layout == "qwen35":
         return roles("mtp.fc")
     if pattern == "mtp.eh_proj.weight" and layout == "ling":
@@ -705,9 +763,37 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
         return both(pattern)
     if pattern in CKPT_MAP_MTP:
         return list(CKPT_MAP_MTP[pattern])
-    m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
-    if m and m.group(1) in CKPT_MAP:
-        return both(m.group(1))
+    m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|down)_exps\.\*\.weight", pattern)
+    if m:
+        sel, proj_kind = m.group(1), m.group(2)
+        if proj_kind == "gate_up":
+            tails = ["mlp.experts.gate_up_proj", "mlp.experts.*.gate_proj.weight", "mlp.experts.*.up_proj.weight"]
+        else:
+            tails = ["mlp.experts.down_proj", "mlp.experts.*.down_proj.weight"]
+        if sel == "*":
+            return [PRE + ".*." + t for t in tails] + ["mtp.layers.0." + t for t in tails]
+        if mtp_layer is not None and int(sel) == mtp_layer:
+            return ["mtp.layers.0." + t for t in tails]
+        return ["%s.%s.%s" % (PRE, sel, t) for t in tails]
+    m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+    if m:
+        sel, stem = m.group(1), m.group(2)
+        if stem in CKPT_MAP:
+            if sel == "*":
+                return both(stem)
+            if mtp_layer is not None and int(sel) == mtp_layer:
+                return list(CKPT_MAP_MTP.get(stem, []))
+            return [g.replace(PRE + ".*.", "%s.%s." % (PRE, sel)) for g in CKPT_MAP[stem]]
+        if stem.endswith(".weight") and stem[:-7] in EXL3_STEMS:
+            projs = EXL3_STEMS[stem[:-7]]
+            if sel == "*":
+                globs = [PRE + ".*." + p + ".weight" for p in projs]
+                if stem[:-7] in EXL3_STEMS_MTP:
+                    globs += ["mtp.layers.0." + p + ".weight" for p in projs]
+                return globs
+            if mtp_layer is not None and int(sel) == mtp_layer:
+                return ["mtp.layers.0." + p + ".weight" for p in projs]
+            return ["%s.%s.%s.weight" % (PRE, sel, p) for p in projs]
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
@@ -729,7 +815,7 @@ def parse_args(argv):
             i += 1
         elif arg == "--arch":
             if i + 1 >= len(argv):
-                sys.exit("--arch needs auto, qwen35, ling, nemotronh, ricursive, or gemma4")
+                sys.exit("--arch needs auto, qwen35, ling, nemotronh, ricursive, gemma4, qwen4, or qwen4moe")
             arch = argv[i + 1]
             i += 2
         elif arg.startswith("--arch="):
@@ -737,18 +823,18 @@ def parse_args(argv):
             i += 1
         elif arg in ("-h", "--help"):
             sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                     "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4] "
+                     "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4|qwen4|qwen4moe] "
                      "<level directory> <checkpoint directory>")
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
             pos.append(arg)
             i += 1
-    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4"):
-        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, ricursive, or gemma4)" % arch)
+    if arch not in ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "qwen4", "qwen4moe"):
+        sys.exit("invalid --arch %r (expected auto, qwen35, ling, nemotronh, ricursive, gemma4, qwen4, or qwen4moe)" % arch)
     if len(pos) != 2:
         sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
-                 "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4] "
+                 "[--arch auto|qwen35|ling|nemotronh|ricursive|gemma4|qwen4|qwen4moe] "
                  "<level directory> <checkpoint directory>")
     return recipe, arch, pos[0], pos[1]
 
@@ -762,7 +848,7 @@ def main(argv):
     taken_level, taken_ckpt = {}, {}
     print("recipe:     %s" % recipe)
     print("layout:     %s%s" % (layout,
-                                 " (mtp layer %d)" % mtp_layer if mtp_layer is not None else ""))
+                                 " (mtp layer %d)" % mtp_layer if layout == "ling" and mtp_layer is not None else ""))
     print("level:      %s (%d tensors)" % (level, len(level_names)))
     print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
     for no, pattern, quant, opts in rules:

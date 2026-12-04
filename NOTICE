@@ -14,8 +14,8 @@ Licensed under the Apache License, Version 2.0.
 
 The architecture plugins, shared block helpers, and host test harness in this
 repository derive from Radiance's plugin ABI and reference architectures
-(qwen35, gemma4_bf16, bailing_hybrid, rad_block_moe_q, rad_block_dflash2),
-with upstream EXL3 foundations contributed by:
+(qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
+rad_block_dflash2), with upstream EXL3 foundations contributed by:
 
 - Deadcode: Radiance core, Plugin ABI 46, out-of-tree SDK, and base
   architectures
@@ -26,10 +26,12 @@ with upstream EXL3 foundations contributed by:
   (RadianceHy4Flash: hyv4flash, libr4d_hy4flash, Engram, iHC, DFly2) and
   qwen35_exl3 plugin skeleton and host test infrastructure
 - keptn42: Gemma 4 dense/E-series/MoE EXL3 support (gemma4_exl3), Qwen3.5 MoE
-  EXL3 integration (qwen35moe_exl3), Ling-3.0 / LingSante EXL3 support
-  (bailing_exl3), Nemotron-H EXL3 support (nemotronh_exl3), Hy4-flash EXL3-V3
-  integration and ABI 46 OOT adaptation (hyv4flash_exl3, libr4d_hy4flash),
-  EXL3-V3 importer extensions (exl3quant), and out-of-tree plugin packaging
+  EXL3 integration (qwen35moe_exl3), Qwen 4 MoE/dense EXL3 plugins and delta
+  kernels (qwen4moe_exl3, qwen4exp_exl3, qwen4_exl3, libr4d_qwen4moe),
+  Ling-3.0 / LingSante EXL3 support (bailing_exl3), Nemotron-H EXL3 support
+  (nemotronh_exl3), Hy4-flash EXL3-V3 integration and ABI 46 OOT adaptation
+  (hyv4flash_exl3, libr4d_hy4flash), EXL3-V3 importer extensions (exl3quant),
+  and out-of-tree plugin packaging
 
 radiance-exl3
 -------------
