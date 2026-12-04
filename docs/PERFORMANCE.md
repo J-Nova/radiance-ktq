@@ -127,11 +127,23 @@ pays.
 | 5 | 1.01 | 0.98 | 0.95 | 0.87 | 0.81 | 32 rows (worth it from 64) |
 | 6 | 1.00 | 0.99 | 0.99 | 0.93 | 0.88 | 32 rows (worth it from 64) |
 
-Guidance: at 2.00 .. 3.00 the switch is free or nearly (<= +0.4 % KL for x0.85-0.88 steps); at 4.00 it trades ~+1 % KL for
-x0.87-0.91; at 5.00 / 6.00 it costs +4-5 % / +13-15 % relative KL (still <= 1e-4 absolute) for x0.89-0.99. A start row that
-depends on the tensor's rate (17 rows to K4, 33 or more above) would keep the low-rate gain and skip the launches where
-int8 buys nothing; not implemented (one producer writes one form for all its consumers, so the rule belongs with the
-architecture's producer sites).
+Guidance: **set it for files up to 5.00 bpw, leave it unset at 6.00.** At 2.00 .. 3.00 the switch is free or nearly (<= +0.4 %
+KL for x0.85-0.88 steps); at 4.00 it trades ~+1 % KL for x0.87-0.91; at 5.00 +4-5 % relative KL, which is ~1e-4 absolute, for
+x0.85-0.94; at 6.00 it costs +13-15 % relative KL for x0.92-0.99.
+
+A start row by the tensor's rate (int8 rows from 17 rows to K4, 33 to K5, 49 to K6, 65 above; a producer site issuing AQ
+from the largest of its consumers' rows) was built and measured, and is not adopted. Consumers quantising their own rows
+do pay later at higher rates (R9700 layer bench, int8 / f16 rows at 17..32 / 33..48 / 49..64 / 65..128 rows: K2-K3.5
+x0.87-0.92 / 0.86 / 0.84 / 0.81, K4 x0.95 / 0.86 / 0.84 / 0.80, K4.5 x1.04 / 0.89 / 0.84 / 0.81, K5 x1.01 / 0.94 / 0.86 /
+0.84, K6 x1.01 / 0.99 / 0.93 / 0.90, K6.5-K8 x1.02-1.06 / 1.00 / 0.99-1.01 / 0.93), but in serving the producer writes one
+form for all its consumers, and e2e the rule is slower than the plain switch at every size (DFlash2 step / switch off at
+4 / 8 / 16 sequences, rule against switch: 4.00 x0.96 / 0.92 / 0.89 against x0.92 / 0.90 / 0.89; 5.00 x1.00 / 0.88 / 0.88
+against x0.94 / 0.85 / 0.85; 6.00 x1.00 / 0.94 against x0.96 / 0.92). It removes KL cost only where it removes the gain: with
+int8 rows on the rates up to K4 alone (the rule's launches of 17..32 rows) the cost is -0.3 % at 5.00 and +0.8 % at 6.00
+(both CIs cover 1; +0.1 % at 6.00 with the rates up to K5) against +5 % / +15 %, while launches from 49 rows are the plain
+switch's bytes. The cost at 5.00 / 6.00
+sits in the tensors above K4, which is also where the 8- and 16-sequence gain comes from: choose the switch by the file's
+bpw. Patch and data: rad-exl3-mix `experiments/271-oot-perf-pass-3/`, `data/w271/`.
 
 ## Routed experts (MoE)
 
