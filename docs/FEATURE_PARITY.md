@@ -10,7 +10,7 @@ Legend:
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.5.0` Feature | ABI 47 Hook / CLI Flag | `qwen35_exl3` | `qwen35moe_exl3` | `qwen4*_exl3` | `gemma4_exl3` | `bailing_exl3` | `nemotronh_exl3` | `hyv4flash` | `ricursive_exl3` |
+| Stock `v2.5.0` Feature | ABI 47 Hook / CLI Flag | `qwen35_exl3` (`qwen35`) | `qwen35_exl3` (`qwen35moe`) | `qwen4_exl3` (`qwen4*`) | `gemma4_exl3` | `bailing_exl3` | `nemotronh_exl3` | `hyv4flash` | `ricursive_exl3` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |

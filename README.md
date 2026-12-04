@@ -38,14 +38,14 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 | Model Line | Models and Hugging Face | Status | Plugins Used |
 |---|---|---|---|
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4moe_exl3.so`, `exl3i.so` |
-| **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B (in progress) | Beta / WIP | `qwen35moe_exl3.so`, `exl3i.so` (MoE path) |
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4_exl3.so` (`qwen4moe`), `exl3i.so` |
+| **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B (in progress) | Beta / WIP | `qwen35_exl3.so` (`qwen35moe`), `exl3i.so` (MoE path) |
 | **Gemma 4 26B-A4B MoE (+ DFlash)** | [keptn/gemma-4-26b-a4b-exl3](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3) with BF16 Vision/Video and DFlash | Beta / WIP | `gemma4_exl3.so` (MoE path), `exl3i.so` (MoE path) |
 | **Tencent Hy4-flash (+ Dragonfly-2)** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) with BF16 Vision/Video and Dragonfly-2 | Beta / WIP | `hyv4flash.so`, `libr4d_hy4flash.so`, `exl3i.so` (MoE path) |
 | **Ling / Bailing MoE** | [keptn/ling-3.0-flash-sante-exl3](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3) (live) | Beta / WIP | `bailing_exl3.so`, `exl3i.so` (MoE path) |
 | **Nemotron (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (in quantization; note: Bolt E4B is Gemma 4 dense/edge arch under Stable above) | Beta / WIP | `nemotronh_exl3.so`, `exl3i.so` (MoE path) |
 | **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview (model in work) | Early Preview | `ricursive_exl3.so`, `libr4d_ricursive.so`, `exl3i.so` (dense path) |
-| **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | `qwen4exp_exl3.so`, `qwen4_exl3.so`, `libr4d_qwen4moe.so`, `exl3i.so` |
+| **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | `qwen4_exl3.so` (`qwen4exp`, `qwen4`), `libr4d_qwen4moe.so`, `exl3i.so` |
 
 ## Quick Start
 
@@ -121,14 +121,13 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 | `kernels/libr4d_ricursive.so` | **Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`attn_paged` / `attn_paged_qrow` `h128_gqa10`, `dflash_conv` `t4_g16_bf16`, `valres_lerp`) | Ripple 65B Preview (Early Preview) |
 | `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 dense delta kernel plugin (`392 KB`, `1` kernel: `qsa_score_bf16_h16` for `9..16` indexer heads; Qwen4-35B-A3B QSA and DFlash2 attention are served natively by stock `v2.5.0` `libr4d.so`) | Qwen4 dense (Early Preview) |
 | `quantizers/exl3quant.so` | `exl3i` importer for `rad-convert`, codebook stamp checks, and model recipes | All EXL3 models |
-| `architectures/qwen35_exl3.so` | Dense Qwen3.5 / 3.6 / 3.8 EXL3 with DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, and control vectors | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable) |
-| `architectures/qwen35moe_exl3.so` | Qwen3.5 MoE EXL3 with routed experts, MTP / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 MoE, Ornith 1.5 35B-A3B (Beta / WIP) |
+| `architectures/qwen35_exl3.so` | Multi-claim Qwen3.5 / 3.6 / 3.8 dense (`qwen35`) and routed MoE (`qwen35moe`) EXL3-V3 plugin with MTP / DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable); Qwen3.5 MoE, Ornith 1.5 35B-A3B (Beta / WIP) |
 | `architectures/gemma4_exl3.so` | Gemma 4 dense, E2B/E4B (Stable), and 26B-A4B MoE (Beta / WIP, width-sharded TP + `SideOps`) EXL3 with control vectors, vision, and audio towers | Gemma 4 dense / E2B / E4B, Bolt E4B (Stable); 26B-A4B MoE (Beta / WIP) |
 | `architectures/bailing_exl3.so` | Ling-3.0 / LingSante hybrid KDA + MLA + MoE EXL3 with fused KDA qkv/f/g, EXL3 shared experts, TP2 fusion, MTP, control vectors, and vision tower | Ling 3.0 Flash Sante (Beta / WIP) |
 | `architectures/nemotronh_exl3.so` | Nemotron-H hybrid Mamba2 + Attention + MoE (`moe_exl3_up`) EXL3 with control vectors | Nemotron 3.5 Bolt 74B-A9B (Beta / WIP) |
 | `architectures/hyv4flash.so` | Tencent Hy4-flash EXL3-V3 MoE (`shared_side` overlap), sparse MLA, Engram (RAM + disk), Dragonfly-2, control vectors, and vision tower | Hy4-flash (Beta / WIP) |
 | `architectures/ricursive_exl3.so` | **Early Preview (model in work):** Ricursive Ripple-65B-Preview EXL3-V3 dense (80-layer 4:1 hybrid sliding/full NoPE gated attention, PeriNorm, `valres_lerp`, clamped SwiGLU, DFlash2, TP2/TP4 rerank, control vectors) | Ripple 65B Preview (Early Preview) |
-| `architectures/qwen4moe_exl3.so`, `qwen4exp_exl3.so`, `qwen4_exl3.so` | Qwen4 MoE (`qwen4_moe`), Qwen4-Exp (`qwen4_exp`), and Qwen4 dense (`qwen4`) EXL3-V3 plugins (hybrid GDN/QSA, HyperConn, lossless FP8 PLE in RAM, native MTP and DFlash2 with `exl3i_rerank`, BF16 vision/video tower, control vectors) | Qwen4-35B-A3B (Beta / WIP); Qwen3.8-Flash-Next, Qwen4 dense (Early Preview) |
+| `architectures/qwen4_exl3.so` | Multi-claim Qwen4 MoE (`qwen4moe`), Qwen4-Exp (`qwen4exp`), and Qwen4 dense (`qwen4`) EXL3-V3 plugin (hybrid GDN/QSA, HyperConn, lossless FP8 PLE in RAM, native MTP and DFlash2 with `exl3i_rerank`, BF16 vision/video tower, control vectors) | Qwen4-35B-A3B (Beta / WIP); Qwen3.8-Flash-Next, Qwen4 dense (Early Preview) |
 
 > **Hy4-flash on stock Radiance:** `hyv4flash.so` and `libr4d_hy4flash.so` load and run Hy4-flash EXL3-V3 weights cleanly on stock Radiance, including both `ngram-placement: ram` and `ngram-placement: disk` (per-row `RowScale` direct I/O). While stock Radiance core does not yet include the Hy4 vision processor or Jinja `str.format()`, use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` (see [`plugins/hyv4flash_exl3/README.md`](plugins/hyv4flash_exl3/README.md)). Full Hy4 image and video serving requires upstream Hy4 processor support in Radiance core (or Code000's `RadianceHy4Flash` binary).
 

@@ -1,13 +1,7 @@
-# plugins/qwen35_exl3/CMakeLists.txt -- Qwen3.5 dense and MoE EXL3-V3 architecture plugins (ABI 46).
+# plugins/qwen35_exl3/CMakeLists.txt -- Qwen3.5 dense and MoE EXL3-V3 multi-claim plugin (ABI 47).
 
 rad_add_plugin(qwen35_exl3 architectures
-  SOURCES qwen35_exl3.cpp
-  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
-  LIBS exl3_arch_common
-)
-
-rad_add_plugin(qwen35moe_exl3 architectures
-  SOURCES qwen35moe_exl3.cpp
+  SOURCES qwen35_exl3_plugin.cpp
   INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
   LIBS exl3_arch_common
 )
@@ -20,5 +14,5 @@ if(EXL3_BUILD_TESTS)
   set_tests_properties(qwen35_exl3_test PROPERTIES LABELS "host;unit;fast")
 
   exl3_add_claim_test(qwen35_exl3_claim_test tests/qwen35_exl3_claim_test.cpp
-    PLUGIN_TARGETS qwen35_exl3 qwen35moe_exl3)
+    PLUGIN_TARGETS qwen35_exl3)
 endif()
