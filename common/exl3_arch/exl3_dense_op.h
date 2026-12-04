@@ -372,7 +372,7 @@ inline Exl3TestPins& exl3_test_pins() {
 }
 
 inline bool exl3_aq_weight(const Exl3DenseWeight& w) {
-    /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c:294); never attach Exl3Aq to them. */
+    /* R16 weights (lm_head) do not accept aq past T > 8 (nt.c); never attach Exl3Aq to them. */
     return w.is_exl3i && !w.r16 && w.codebook == EXL3I_CB_MAD && std::strcmp(w.act, "a8g128") == 0;
 }
 inline bool exl3_aq_enabled() { return !exl3_test_pins().aq_off; }

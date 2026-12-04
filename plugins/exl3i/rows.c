@@ -5,7 +5,7 @@
  * exl3i_actq (version 3: the producer-side A8 quantiser, AQ):
  *   exl3i_gemm_nt     act f16, codebook mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   exl3i_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (exl3i_a8.h) at launches
- *                     of 512 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
+ *                     of 129 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
  *                     (exl3i_mad.hip.h, the rows quantised as the A8 path quantises them)
  * Refused at selection, by constraint: a codebook other than mad, an act no row lists, K or N not a multiple of
  * 128; by the shape hook and at launch: a rate
@@ -165,15 +165,15 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "exl3i_gemm_nt_a8", .op = EXL3I_OP_NT, .family = "gemm",
-        .computes = "EXL3-V3 dense linear, int8 activations (A8): from 512 real rows a two-pass prefill -- the rows x suh "
+        .computes = "EXL3-V3 dense linear, int8 activations (A8): from 129 real rows a two-pass prefill -- the rows x suh "
                     "/ suh.1 rotated and quantised to int8 with one f32 scale a (row, G inputs), the mad trellis "
                     "decoded once into radiance's i8a8 fragment plane (int8 grid index q), radiance's i8a8 prefill tile "
                     "(activation scale folded a 128-K block), the output rotation x the grid step (4 K_INV) / sqrt(128) "
-                    "x svh at the store; below 512 rows "
+                    "x svh at the store; below 129 rows "
                     "exl3i_gemm_nt's f16 kernel on the same weight; mad at a8g128 from 1 to 8 rows the byte-sum GEMV "
                     "(each row quantised as the A8 path does, sudot4(hash, x 0x01010101) a weight, the -126 bias from the "
                     "rows' sums)",
-        .shape = "any M (A8 from 512 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
+        .shape = "any M (A8 from 129 rows); K % 128 (and % G), N % 128 (N % 256 with suh.1); rates 0.125 .. 8 in 1/8 "
                  "steps",
         .dtypes = "exl3i (rate=, codebook= mad); act a8t | a8g128 | a8g256 | a8g512 | a8g1024; a f16 or bf16; "
                   "y bf16, f16 or f32",
@@ -185,7 +185,7 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "exl3i_actq", .op = EXL3I_OP_ACTQ, .family = "quant",
-        .computes = "EXL3-V3's A8 activation quantiser for up to six consumers of one x (exl3i_abi.h version 6): per row "
+        .computes = "EXL3-V3's A8 activation quantiser for up to six consumers of one x (exl3i_abi.h version 7): per row "
                     "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
                     "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32; with pre "
                     "rmsnorm / silu_mul / gelu_mul / mul / sigmoid_mul of the producer's bf16 output (libr4d's arithmetic), "

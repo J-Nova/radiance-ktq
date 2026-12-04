@@ -1096,8 +1096,8 @@ static inline int nt_slab_mt(int64_t T) {
 // The decode form rotates its rows once, by their own dispatch (PREP at MT 1), when GSCR's in-workgroup rotation -- every
 // column block's again, N / 128 x T x K rotated values -- reaches this many values; below it the extra launch costs more
 // (gfx1201 bench_twopass, K2: attn_k / v (8 blocks) x1.08-1.20 at every T, attn_o / gdn_z (40 / 48 blocks, 0.98M values at
-// T 4) x1.03-1.04, attn_qg at T 3 (1.47M) x0.98, down at T 3 (2.09M) x0.96, gate_up x0.92 / 0.84 / 0.72 at T 4 / 8 / 16,
-// the head x0.98 at T 1). The test pin EXL3I_PIN_DEC_PREP forces either form.
+// T 4) x1.03-1.04, attn_qg at T 4 (1.97M; T 3 is 1.47M, below the 1536*1024 = 1.57M cutoff so GSCR stays at T 3), down
+// at T 3 (2.09M) x0.96, gate_up x0.92 / 0.84 / 0.72 at T 4 / 8 / 16, the head x0.98 at T 1). The test pin EXL3I_PIN_DEC_PREP forces either form.
 #ifndef EXL3I_DEC_PREP_MIN_WORK
 #define EXL3I_DEC_PREP_MIN_WORK (1536LL * 1024)
 #endif

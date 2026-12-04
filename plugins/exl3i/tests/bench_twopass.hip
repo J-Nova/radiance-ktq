@@ -5,8 +5,8 @@
 //                          [--cold] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
 // Modes (each a row of the output):
 //   f16     row exl3i_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
-//   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 512 rows, nt_pass below (what serving runs)
-//   a8x     the same with the A8_MIN_ROWS pin at 16: the A8 path at every M >= 16 (is the 512 threshold right?)
+//   a8      row exl3i_gemm_nt_a8, act a8g128: the A8 path from 129 rows, nt_pass below (what serving runs)
+//   a8x     the same with the A8_MIN_ROWS pin at 16: the A8 path at every M >= 16 (is the 129 threshold right?)
 //   a8q     codebook mad at M 1..8: the a8 row reading the producer's rows (AQ form xb, written by exl3i_actq once
 //           before the timing, as serving's producer replaces its norm / silu_mul / mul): the GEMV alone
 //   phases  the A8 path's passes timed alone (this binary's own copies of exl3i_a8_prep.hip / exl3i_a8_gemm.hip,
@@ -155,7 +155,7 @@ static Stat time_it(F&& f, int reps) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases] [--csv FILE]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass EXL3I.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
     int reps = 20, KSPLIT = 0, DECPREP = 0, FUSEOFF = 0, I8V = 0;
     std::vector<int> Ms = { 2048 };
