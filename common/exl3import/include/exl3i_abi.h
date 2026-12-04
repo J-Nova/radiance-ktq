@@ -45,7 +45,8 @@
  * updated in place, the norm written over the addend): every read of a row's x and res comes before any write of xo or
  * h to it.
  *
- * Both sides check EXL3I_IFACE_VERSION; bump it on any change below. */
+ * Both sides check EXL3I_IFACE_VERSION; bump it on any change below.
+ * Version 7: EXL3I_AQ_MIN_ROWS lowered from 512 to 129 and opt-in EXL3I_INT8_VERIFY (17..128 rows). */
 #ifndef EXL3I_ABI_H
 #define EXL3I_ABI_H
 
@@ -62,7 +63,7 @@ extern "C" {
 #endif
 
 #ifndef EXL3I_IFACE_VERSION
-#define EXL3I_IFACE_VERSION 6
+#define EXL3I_IFACE_VERSION 7
 #endif
 
 #define EXL3I_OP_NT "exl3i_dense"
