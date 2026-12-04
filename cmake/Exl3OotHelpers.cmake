@@ -1,15 +1,15 @@
-# Exl3OotHelpers.cmake -- shared ABI 46 guard, C99 decoder contract and OOT test helpers.
+# Exl3OotHelpers.cmake -- shared ABI 47 guard, C99 decoder contract and OOT test helpers.
 
 include_guard(GLOBAL)
 
-function(exl3_require_abi46)
+function(exl3_require_abi47)
   if(NOT DEFINED RADIANCE_ABI_VERSION)
-    message(FATAL_ERROR "RADIANCE_ABI_VERSION is not defined; call find_package(radiance 46 REQUIRED) first")
+    message(FATAL_ERROR "RADIANCE_ABI_VERSION is not defined; call find_package(radiance 47 REQUIRED) first")
   endif()
-  if(NOT RADIANCE_ABI_VERSION EQUAL 46)
+  if(NOT RADIANCE_ABI_VERSION EQUAL 47)
     message(FATAL_ERROR
-      "radiance-exl3-oot requires Radiance plugin ABI 46; found ABI ${RADIANCE_ABI_VERSION}. "
-      "Point CMAKE_PREFIX_PATH at a Radiance v2.4.x install prefix.")
+      "radiance-exl3-oot requires Radiance plugin ABI 47; found ABI ${RADIANCE_ABI_VERSION}. "
+      "Point CMAKE_PREFIX_PATH at a Radiance v2.5.x install prefix.")
   endif()
 endfunction()
 

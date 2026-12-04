@@ -1,6 +1,6 @@
 # qwen4exp_exl3, qwen4moe_exl3, and qwen4_exl3
 
-Out-of-tree Radiance ABI 46 EXL3-V3 architecture plugins for the Qwen4 family:
+Out-of-tree Radiance ABI 47 EXL3-V3 architecture plugins for the Qwen4 family:
 
 - `qwen4exp_exl3.so`: claims `("qwen4exp", "exl3")` for `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118 from sgl-amd-mono#227).
 - `qwen4moe_exl3.so`: claims `("qwen4moe", "exl3")` for `model_type: "qwen4_moe"` (Qwen4 MoE from huggingface/transformers#51678).
@@ -36,7 +36,7 @@ To pack `RadixArk/Qwen4-35B-A3B-Dflash2` in place of native MTP (MXFP4 draft lin
 
 See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
 
-- **Kernel order:** Include `libr4d_qwen4moe` ahead of `libr4d` in `server.kernels` (`"libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"`) so QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) and sliding-window DFlash2 attention (`head_dim=128`, `block_size=16`, `gqa=8`) resolve cleanly.
+- **Kernel order:** Stock Radiance `v2.5.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) and sliding-window DFlash2 attention (`head_dim=128`, `block_size=16`, `gqa=8`), so `Qwen4-35B-A3B` uses stock `"libr4d,libavx,exl3i,spechub"` directly. Prepend `libr4d_qwen4moe` ahead of `libr4d` only for Qwen4 dense models with `indexer_n_heads > 8` (`qsa_score_bf16_h16`).
 - **PLE n-gram table:** The shipped recipes quantize `blk.*.ple_ngram.weight` to FP8 E4M3 (`19.07 GiB`, fixed Alibaba global scale `0.005126953125`, lossless on full-vocab KL), so `ngram-placement: ram` stays resident in pinned host RAM without HDD page faults. For BF16 PLE containers (`38.15 GiB`), set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM.
 - **TP wire:** Use `tp-wire: exact` (fuses P2P all-reduce into HyperConn write; faster than `wht6` at `n_embd=2048`).
 - **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host pools lock cleanly and `libavx` uses `io_uring` instead of synchronous `pread`.

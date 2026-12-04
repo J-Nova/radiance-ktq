@@ -36,7 +36,7 @@
 
 #include <arch/rad_arch.h>
 #include <rad_prefill_split.h>
-#include <arch/rad_block_dflash2.h>
+#include "rad_block_dflash2_exl3.h"
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_ple.h>
 #include <arch/rad_block_vit.h>

@@ -8,7 +8,7 @@ set(R4D_GPU_TARGETS "")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_ricursive LANGUAGES CXX)
-  find_package(radiance 46 REQUIRED)
+  find_package(radiance 47 REQUIRED)
   rad_plugin_defaults()
 
   option(EXL3_BUILD_TESTS "Build host and device unit tests" ON)

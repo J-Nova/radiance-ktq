@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # verify_oot.sh -- verify full and per-plugin standalone OOT builds against an installed
-# Radiance ABI 46 SDK prefix, run all host tests, and verify plugin loading with rad-info.
+# Radiance ABI 47 SDK prefix, run all host tests, and verify plugin loading with rad-info.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -38,6 +38,7 @@ mkdir -p "$HOME_OUT"/{kernels,architectures,quantizers}
 
 echo "=== 1. Full OOT monorepo configure & build ==="
 cmake -S "$SRC" -B "$FULL_B" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$PREFIX" \
   -DCMAKE_INSTALL_PREFIX="$WORK/install" \
   -DRAD_PLUGIN_INSTALL_HOME="$HOME_OUT" \
@@ -147,6 +148,7 @@ for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
   PB="$WORK/only-$p"
   rm -rf "$PB"
   cmake -S "$SRC" -B "$PB" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
     -DRAD_PLUGIN_INSTALL_HOME="$WORK/home-$p" \
     -DEXL3_BUILD_KERNELS=OFF \

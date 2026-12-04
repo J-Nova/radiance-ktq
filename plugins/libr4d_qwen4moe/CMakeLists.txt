@@ -1,13 +1,14 @@
-# libr4d_qwen4moe -- minimal RDNA4 (gfx12xx) delta kernel library for Qwen4-MoE / Qwen4-35B-A3B.
+# libr4d_qwen4moe -- minimal RDNA4 (gfx12xx) delta kernel library for Qwen4 dense (indexer_n_heads 9..16).
 #
-# Provides QSA paged attention at head_dim 256, block_size 4, gqa 8 (TP1/TP2) and gqa 4 (TP4).
+# Stock Radiance v2.5.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8) and DFlash2
+# (h128/gqa8w) attention; this delta plugin keeps only 16-head qsa_score_bf16_h16.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_qwen4moe LANGUAGES CXX)
-  find_package(radiance 46 REQUIRED)
+  find_package(radiance 47 REQUIRED)
   rad_plugin_defaults()
 
   option(EXL3_BUILD_TESTS "Build host and device unit tests" ON)
@@ -65,9 +66,6 @@ endif()
 
 if(R4D_BUILD_HIP)
   set(R4D_UNITS
-    r4d_attn_paged_h256_gqa8_bs4
-    r4d_attn_paged_h256_gqa4_bs4
-    r4d_attn_paged_h128_gqa8_bs16_win
     r4d_qsa_score_h16_bf16
   )
   set(R4D_SRC "")

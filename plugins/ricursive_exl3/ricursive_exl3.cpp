@@ -30,7 +30,7 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_block_hc.h>
-#include <arch/rad_gemma4_dflash.h>
+#include <arch/rad_block_dflash_common.h>
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
 #include "exl3i_rerank.h"
@@ -40,7 +40,6 @@ namespace ricursive_exl3 {
 
 using namespace rad::arch;
 using namespace rad::exl3;
-using gemma4::dflash_kind;
 
 constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
 constexpr int64_t kPrefetchStepRows = 32;

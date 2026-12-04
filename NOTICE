@@ -4,7 +4,7 @@ Copyright 2026 keptn42 and the radiance contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This repository packages out-of-tree EXL3-V3 plugins targeting the Radiance
-Plugin ABI 46 SDK. It builds on software from the following projects:
+Plugin ABI 47 SDK. It builds on software from the following projects:
 
 Radiance
 --------
@@ -17,7 +17,7 @@ repository derive from Radiance's plugin ABI and reference architectures
 (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
 rad_block_dflash2), with upstream EXL3 foundations contributed by:
 
-- Deadcode: Radiance core, Plugin ABI 46, out-of-tree SDK, base
+- Deadcode: Radiance core, Plugin ABI 47, out-of-tree SDK, base
   architectures, and IQR / IQR-V3 (docs/IQR.md: the mad computed codebook
   on the rotated int8 grid and byte-sum iqr_gemv_kernel form that exl3i and
   EXL3-V3 build on)

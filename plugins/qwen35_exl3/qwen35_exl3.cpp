@@ -40,7 +40,7 @@
 #define QWEN35_EXL3_NS qwen35_exl3
 #endif
 #include <arch/rad_arch.h>
-#include <arch/rad_block_dflash2.h>
+#include "rad_block_dflash2_exl3.h"
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
 #if QWEN35_EXL3_MOE

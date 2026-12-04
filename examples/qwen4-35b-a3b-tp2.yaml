@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B EXL3-V3 on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
-# with unmodified stock Radiance v2.4.1.
+# with unmodified stock Radiance v2.5.0.
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
@@ -13,9 +13,10 @@
 #     keeps the full table resident in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
-#   - `libr4d_qwen4moe` MUST be listed in `server.kernels` (ahead of `libr4d`) for
-#     head_dim=256, block_size=4, gqa=8/4 QSA paged attention and head_dim=128,
-#     block_size=16, gqa=8 sliding-window DFlash2 attention.
+#   - Stock Radiance v2.5.0 `libr4d` natively provides QSA (`head_dim=256`, `block_size=4`,
+#     `gqa=8/4`) and sliding-window DFlash2 (`head_dim=128`, `block_size=16`, `gqa=8`)
+#     attention, so Qwen4-35B-A3B needs no delta kernel plugin. (For Qwen4 dense models
+#     with `indexer_n_heads > 8`, prepend `libr4d_qwen4moe` ahead of `libr4d`.)
 #   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
 #     faster than `wht6` at n_embd=2048).
 #   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
@@ -23,7 +24,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_qwen4moe,libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d,libavx,exl3i,spechub"
 
 models:
   qwen4-35b-a3b-exl3:

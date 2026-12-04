@@ -5,12 +5,12 @@ For a one-command install, see [`install.sh`](../install.sh) in the [root README
 
 ## Prerequisites
 
-Install stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.4.1` (Plugin ABI 46) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`.
+Install stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.5.0` (Plugin ABI 47) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`.
 No Radiance core source tree is required at build time.
 
 ## Repository Layout
 
-- `cmake/`: Shared ABI 46 guard (`Exl3OotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
+- `cmake/`: Shared ABI 47 guard (`Exl3OotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
 - `common/exl3import/`: EXL3-V3 wire format, `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `exl3i` ABI (`EXL3I_IFACE_VERSION = 7`, `EXL3I_MOE_IFACE_VERSION = 5`).
 - `common/exl3_arch/`: Shared C++20 EXL3 architecture helpers (`exl3_dense_op.h`, `exl3_fuse.h`, `rad_block_mlp_exl3.h`, `rad_block_moe_q_exl3.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`).
@@ -93,16 +93,16 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 
 ## Docker Builds
 
-- **Runtime overlay (`Dockerfile.overlay`):** Layers a prebuilt release `.tar.gz` or locally built plugin directory onto the minimal `stilldeadcode/radiance:2.4.1` runtime image (`RADIANCE_HOME=/opt/radiance-exl3-home:/opt/radiance/share/radiance`).
-- **Source build (`Dockerfile.build`):** Compiles all plugins inside a Radiance `v2.4.1` SDK builder image (`CMake` + `ROCm/HIP` + `radianceConfig.cmake`) using `./install.sh --no-stock-links`, then copies `/opt/radiance-exl3-home` into `stilldeadcode/radiance:2.4.1`:
+- **Runtime overlay (`Dockerfile.overlay`):** Layers a prebuilt release `.tar.gz` or locally built plugin directory onto the minimal `stilldeadcode/radiance:2.5.0` runtime image (`RADIANCE_HOME=/opt/radiance-exl3-home:/opt/radiance/share/radiance`).
+- **Source build (`Dockerfile.build`):** Compiles all plugins inside a Radiance `v2.5.0` SDK builder image (`CMake` + `ROCm/HIP` + `radianceConfig.cmake`) using `./install.sh --no-stock-links`, then copies `/opt/radiance-exl3-home` into `stilldeadcode/radiance:2.5.0`:
 
 ```bash
 docker build -f Dockerfile.build \
-  --build-arg BUILDER_IMAGE=<your-radiance-v2.4.1-sdk-image> \
+  --build-arg BUILDER_IMAGE=<your-radiance-v2.5.0-sdk-image> \
   --build-arg RADIANCE_PREFIX=/usr/local \
-  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.4.1 \
+  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.5.0 \
   --build-arg GPU_TARGETS=gfx1201 \
-  -t radiance-exl3:2.4.1 .
+  -t radiance-exl3:2.5.0 .
 ```
 
 ## End-to-End Verification and Release Packaging

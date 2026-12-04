@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gpu_check_chaining_matrix.sh -- parameterized RDNA 4 GPU host ABI 46 chaining matrix check
+# gpu_check_chaining_matrix.sh -- parameterized RDNA 4 GPU host ABI 47 chaining matrix check
 # (ctest -L gpu + c1/c8 decode A/B and greedy exactness across models/arches).
 set -euo pipefail
 
@@ -13,7 +13,7 @@ CARDS="2,3"
 LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
-IMAGE="stilldeadcode/radiance:2.4.1"
+IMAGE="stilldeadcode/radiance:2.5.0"
 CTEST_IMAGE=""
 CPUSET_CPUS="8-19"
 WORK_DIR=""
@@ -44,7 +44,7 @@ Options:
   --lock-cmd PATH          Card lock script supporting zeig, nimm, gib
   --lock-names CSV         Comma-separated lock names to acquire/release (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH        Optional flock lock file for serialization
-  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.4.1)
+  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.5.0)
   --ctest-image IMAGE      Container image for ctest -L gpu (default: --image)
   --cpuset-cpus SPEC       CPU affinity capped at <= 12 cores (default: 8-19)
   --work-dir DIR           Output and temp directory (default: $RAD_GPU_WORK_DIR or $TMPDIR/rad-oot-gpu-check)
