@@ -361,7 +361,32 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     }
     if (kind != EXL3_ACT_F16) {
         if (q.g.T >= a8_min_rows() && !q.r16) return a8_launch(a, s);
-        if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) return RAD_E_SCRATCH;   /* f16 path's region */
+        if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) {
+            /* R16 weights have no A8 tile store, so launches at or above a8_min_rows() take nt_pass.
+             * Slice the rows to fit the scratch arena without inflating trunk scratch budgets. */
+            const RadTensor* x = rad_arg_in(a, EXL3I_OPD_A);
+            const RadTensor* y = rad_arg_in(a, EXL3I_OPD_Y);
+            const int64_t K = q.g.cls[0].cols, N = q.g.y_cols, total_T = q.g.T;
+            const int64_t x_row_bytes = x->stride[0] * 2;
+            const int64_t y_row_bytes = rad_dtype_bytes(y->dtype, y->stride[0]);
+            int64_t step = a8_min_rows() > 1 ? a8_min_rows() - 1 : 1;
+            while (step > 1 && a->scratch_bytes < region_bytes(step, K)) step /= 2;
+            if (!q.g.xr || a->scratch_bytes < region_bytes(step, K)) return RAD_E_SCRATCH;
+            for (int64_t r0 = 0; r0 < total_T; r0 += step) {
+                const int64_t tc = total_T - r0 < step ? total_T - r0 : step;
+                Exl3iGemm sq = q;
+                sq.g.x = (const char*)q.g.x + r0 * x_row_bytes;
+                sq.g.y = (char*)q.g.y + r0 * y_row_bytes;
+                sq.g.T = (int32_t)tc;
+                sq.g.n_tok = (int32_t)tc;
+                sq.g.raw = 0;
+                sq.i8 = 0;
+                ks_attach(&sq, a, tc, N, K, region_bytes(tc, K));
+                const int src = exl3i_launch_nt_mad(&sq, EXL3I_NPW, s);
+                if (src != RAD_OK) return src;
+            }
+            return RAD_OK;
+        }
         q.g.raw = 0;   /* below the threshold: nt_pass (the arena holds the region, not T2's chunk) */
         if (cb == EXL3I_CB_MAD && q.g.T <= mad_gemv_rows(q.m, q.g.y_cols) && mad_gemv_on(a)) {   /* the byte-sum GEMV */
             const int64_t T = q.g.T, N = q.g.y_cols, K = q.g.cls[0].cols;
@@ -379,12 +404,16 @@ int exl3i_nt_launch(const RadArgs* a, RadStream s) {
     return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
 }
 
-/* Room for KS's partial sums past the region at the most rows a launch in the band can split at: the declared M (which
- * bounds a launch's T) up to EXL3I_KS_MAX_ROWS. */
+/* Room for KS's partial sums past the region across every splittable band up to min(M, EXL3I_KS_MAX_ROWS).
+ * Taking the max over {16, 64, EXL3I_KS_MAX_ROWS} keeps scratch monotonic when ks_slices drops at 16->17 and 64->65. */
 static int64_t ks_scratch(const Exl3iGeom* g, int64_t total) {
-    const int64_t T = g->M < EXL3I_KS_MAX_ROWS ? g->M : EXL3I_KS_MAX_ROWS;
-    const int64_t kb = ks_bytes(T, g->N, g->K), need = region_bytes(T, g->K) + kb;
-    return kb > 0 && need > total ? need : total;
+    const int64_t caps[3] = { 16, 64, EXL3I_KS_MAX_ROWS };
+    for (int i = 0; i < 3; ++i) {
+        const int64_t T = g->M < caps[i] ? g->M : caps[i];
+        const int64_t kb = ks_bytes(T, g->N, g->K), need = region_bytes(T, g->K) + kb;
+        if (kb > 0 && need > total) total = need;
+    }
+    return total;
 }
 
 /* act f16: the region [T][2K] f16, 256-B aligned, and T2's decoded chunk from EXL3R4D_T2_MIN rows.
