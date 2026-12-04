@@ -59,6 +59,15 @@ int     r4d_rad_attn_prefill_h256_gqa4_bs4_i6r(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa4_bs4_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa4_bs4_i6r(const RadArgs*, RadStream);
 
+/* head_dim 128, gqa 8, block_size 16, sliding window (TP1/TP2 Qwen4-35B-A3B DFlash2). */
+int     r4d_rad_attn_prefill_h128_gqa8_bs16_win_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa8_bs16_win_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa8_bs16_win_bf16(const RadArgs*, RadStream);
+
+int     r4d_rad_attn_prefill_h128_gqa8_bs16_win_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa8_bs16_win_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa8_bs16_win_i8(const RadArgs*, RadStream);
+
 /* QSA indexer block score for 9..16 query heads (Qwen4 dense indexer_n_heads=16). */
 int     r4d_rad_qsa_score_h16(const RadArgs*, RadStream);
 

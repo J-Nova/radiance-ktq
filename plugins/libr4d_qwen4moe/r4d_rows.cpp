@@ -135,6 +135,38 @@ static const RadConstraint cQsaScoreH16[] = {
     C_IN("dtype", "bf16"),
 };
 
+#define Q4_WIN_H128_CONSTRAINTS(Tag, KVDT)                                                       \
+static const RadConstraint cAttnPrefillH128G8Bs16Win##Tag[] = {                                  \
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),            \
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KVDT),                          \
+};                                                                                               \
+static const RadConstraint cAttnDecodeH128G8Bs16Win##Tag[] = {                                   \
+    C_GE("window", 1), C_EQ("head_dim", 128), C_EQ("gqa", 8), C_EQ("block_size", 16),            \
+    C_GE("causal", 0), C_LE("q_len", 8), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KVDT),        \
+};
+
+Q4_WIN_H128_CONSTRAINTS(Bf16, "bf16")
+Q4_WIN_H128_CONSTRAINTS(I8,   "i8")
+
+#define Q4_WIN_H128_ROWS(Tag, ktag, fn_suf, scr_suf, kv_desc)                                    \
+{ "attn_prefill_h128_gqa8_bs16_win_" #ktag, "attn_paged", "attn",                                \
+  "paged prefill attention (WMMA), head_dim 128, gqa 8, block_size 16, sliding window",          \
+  "head_dim 128, 8 queries per kv head, paged block 16, window >= 1, causal, varlen",            \
+  "bf16 query, " kv_desc " kv cache, bf16 out, f32 partials",                                    \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_PREFILL,                                                      \
+  ROW(cAttnPrefillH128G8Bs16Win##Tag), NOTUNE,                                                   \
+  nullptr, nullptr, r4d_rad_attn_prefill_h128_gqa8_bs16_win_##fn_suf,                            \
+  nullptr, nullptr, nullptr, r4d_shape_attn_paged },                                             \
+{ "attn_decode_h128_gqa8_bs16_win_" #ktag, "attn_paged", "attn",                                 \
+  "paged split-KV decode attention, head_dim 128, gqa 8, block_size 16, sliding window",         \
+  "head_dim 128, 8 queries per kv head, paged block 16, window >= 1, q_len <= 8",                \
+  "bf16 query, " kv_desc " kv cache, bf16 out, f32 partials",                                    \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_DECODE,                                                       \
+  ROW(cAttnDecodeH128G8Bs16Win##Tag), NOTUNE,                                                    \
+  nullptr, nullptr, r4d_rad_attn_decode_h128_gqa8_bs16_win_##fn_suf,                             \
+  r4d_rad_attn_decode_h128_gqa8_bs16_win_##scr_suf,                                              \
+  nullptr, nullptr, r4d_shape_attn_paged },
+
 static const RadKernelInfo kKernels[] = {
     Q4_ATTN_ROWS(8, 8,  Bf16, bf16kv, bf16, scratch,     "bf16")
     Q4_ATTN_ROWS(8, 8,  I8,   i8,     i8,   i8_scratch,  "int8")
@@ -144,6 +176,8 @@ static const RadKernelInfo kKernels[] = {
     Q4_ATTN_ROWS(4, 16, I8,   i8,     i8,   i8_scratch,  "int8")
     Q4_ATTN_ROWS(4, 16, I4r,  i4r,    i4r,  i4r_scratch, "rotated int4")
     Q4_ATTN_ROWS(4, 16, I6r,  i6r,    i6r,  i6r_scratch, "rotated int6")
+    Q4_WIN_H128_ROWS(Bf16, bf16kv, bf16, scratch,    "bf16")
+    Q4_WIN_H128_ROWS(I8,   i8,     i8,   i8_scratch, "int8")
     { "qsa_score_bf16_h16", "qsa_score", "attn",
       "QSA indexer block score for 9..16 query heads: relu per (block, head), summed over heads, over 1/sqrt(n)",
       "n a multiple of 32 up to 256, 9..16 heads, any block count and any M",
@@ -170,8 +204,9 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_qwen4moe",
     "0.1.0",
-    "RDNA4 (gfx1201) QSA paged attention delta kernels for Qwen4-MoE / Qwen4-35B-A3B: "
-    "head_dim 256, block_size 4, gqa 8 (TP1/TP2) and gqa 4 (TP4)",
+    "RDNA4 (gfx1201) delta kernels for Qwen4-MoE / Qwen4-35B-A3B: QSA paged attention "
+    "(head_dim 256, block_size 4, gqa 8/4), sliding-window head_dim 128 gqa 8 block_size 16 "
+    "(DFlash2), and 16-head QSA indexer score",
     "gfx1201",
 };
 

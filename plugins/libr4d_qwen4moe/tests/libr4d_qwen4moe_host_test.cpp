@@ -44,7 +44,15 @@ int     r4d_rad_attn_decode_h256_gqa##GQA##_bs4_i6r(const RadArgs*, RadStream) {
 Q4_HOST_STUBS(8)
 Q4_HOST_STUBS(4)
 
-extern "C" int r4d_rad_qsa_score_h16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+extern "C" {
+int     r4d_rad_attn_prefill_h128_gqa8_bs16_win_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int64_t r4d_rad_attn_decode_h128_gqa8_bs16_win_scratch(const RadArgs*) { return 2048; }
+int     r4d_rad_attn_decode_h128_gqa8_bs16_win_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_attn_prefill_h128_gqa8_bs16_win_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int64_t r4d_rad_attn_decode_h128_gqa8_bs16_win_i8_scratch(const RadArgs*) { return 2048; }
+int     r4d_rad_attn_decode_h128_gqa8_bs16_win_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_qsa_score_h16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+}
 
 namespace {
 
@@ -107,8 +115,8 @@ TEST(exports_match_abi_46_and_plugin_info) {
 }
 
 TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_and_qsa_h16_with_chaining) {
-    CHECK_EQ(rad_kernel_count(), 17);
-    for (int i = 0; i < 17; ++i) {
+    CHECK_EQ(rad_kernel_count(), 21);
+    for (int i = 0; i < 21; ++i) {
         const RadKernelInfo* k = rad_kernel_at(i);
         REQUIRE(k != nullptr);
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
@@ -117,15 +125,18 @@ TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_and_qsa_h16_with_chaining) {
         CHECK_EQ(rad_kernel_concurrent(i), 1);
         CHECK_EQ(rad_kernel_collective(i), 0);
         const bool is_decode = std::strncmp(k->name, "attn_decode_", 12) == 0;
+        const bool is_h256_p = std::strncmp(k->name, "attn_prefill_h256_", 18) == 0;
         const bool is_qsa    = std::strcmp(k->name, "qsa_score_bf16_h16") == 0;
-        if (!is_qsa) CHECK(k->scratch != nullptr);
+        if (is_decode || is_h256_p) CHECK(k->scratch != nullptr);
         CHECK_EQ(rad_kernel_chain(i), (is_decode || is_qsa) ? 2 : 0);
     }
 
     const RadKernelInfo* d8  = find_kernel("attn_decode_h256_gqa8_bs4_bf16kv");
     const RadKernelInfo* d4  = find_kernel("attn_decode_h256_gqa4_bs4_i4r");
+    const RadKernelInfo* w8d = find_kernel("attn_decode_h128_gqa8_bs16_win_i8");
+    const RadKernelInfo* w8p = find_kernel("attn_prefill_h128_gqa8_bs16_win_bf16kv");
     const RadKernelInfo* q16 = find_kernel("qsa_score_bf16_h16");
-    REQUIRE(d8 != nullptr && d4 != nullptr && q16 != nullptr);
+    REQUIRE(d8 != nullptr && d4 != nullptr && w8d != nullptr && w8p != nullptr && q16 != nullptr);
     CHECK_EQ(find_constraint(d8, "head_dim")->ival, 256LL);
     CHECK_EQ(find_constraint(d8, "gqa")->ival, 8LL);
     CHECK_EQ(find_constraint(d8, "block_size")->ival, 4LL);
@@ -136,6 +147,22 @@ TEST(kernel_rows_cover_gqa8_and_gqa4_bs4_and_qsa_h16_with_chaining) {
     CHECK_EQ(find_constraint(d4, "block_size")->ival, 4LL);
     CHECK_EQ(find_constraint(d4, "q_len")->ival, 16LL);
     CHECK(std::strcmp(find_constraint(d4, "kv_dtype")->sval, "i4r") == 0);
+
+    CHECK_EQ(find_constraint(w8d, "window")->op, (int)RAD_C_GE);
+    CHECK_EQ(find_constraint(w8d, "window")->ival, 1LL);
+    CHECK_EQ(find_constraint(w8d, "head_dim")->ival, 128LL);
+    CHECK_EQ(find_constraint(w8d, "gqa")->ival, 8LL);
+    CHECK_EQ(find_constraint(w8d, "block_size")->ival, 16LL);
+    CHECK_EQ(find_constraint(w8d, "q_len")->ival, 8LL);
+    CHECK(std::strcmp(find_constraint(w8d, "kv_dtype")->sval, "i8") == 0);
+
+    CHECK_EQ(find_constraint(w8p, "window")->op, (int)RAD_C_GE);
+    CHECK_EQ(find_constraint(w8p, "window")->ival, 1LL);
+    CHECK_EQ(find_constraint(w8p, "head_dim")->ival, 128LL);
+    CHECK_EQ(find_constraint(w8p, "gqa")->ival, 8LL);
+    CHECK_EQ(find_constraint(w8p, "block_size")->ival, 16LL);
+    CHECK_EQ(find_constraint(w8p, "causal")->ival, 1LL);
+    CHECK(std::strcmp(find_constraint(w8p, "kv_dtype")->sval, "bf16") == 0);
 
     CHECK(std::strcmp(q16->op, "qsa_score") == 0);
     CHECK_EQ(q16->priority, (int)R4D_PRIO_ONLY);
