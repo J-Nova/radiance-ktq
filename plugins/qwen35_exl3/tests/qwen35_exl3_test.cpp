@@ -533,9 +533,10 @@ void test_aq() {
     };
     /* the sites (every trunk weight mad, so every layer's gate_up is served by AQ): 4 layers' gate_up norms, 3 GDN and 1
      * attention norms, layer 3's gate mul, and 4 silu_mul (down); single-consumer pre=none ssm_out skips AQ. */
-    int n_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
+    int n_site = 0, n_xb_site = 0, n_rms = 0, n_silu = 0, n_mul = 0;
     for (const auto& op : b.ops) {
         if (op.op != EXL3I_OP_ACTQ) continue;
+        if (pstr(op, "form") == "xb") { ++n_xb_site; continue; }
         ++n_site;
         const std::string pre = pstr(op, "pre");
         const long long pl = pint(op, "planes", 0);
@@ -546,7 +547,7 @@ void test_aq() {
         else assert(0);
         for (size_t i = (size_t)pl; i < EXL3I_AQ_MAX_PLANES; ++i) assert(op.w[i] == op.w[0]);   /* s0 stands in for the absent planes */
     }
-    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_site == 13);
+    assert(n_rms == 3 + 1 + 4 && n_silu == 4 && n_mul == 1 && n_site == 13 && n_xb_site == 13);
     /* the consumers' planes */
     int n_aq = 0, n_plain = 0;
     for (const auto& op : b.ops) {
@@ -683,9 +684,8 @@ void test_aq() {
         std::vector<V3Weight> v3m(v3);
         V3_WEIGHTS = v3m.data();
         RadBuilder b5{};
-        qwen35_exl3::exl3_test_pins().aq_xb_off = false;   /* the decode band's xb sites on (main turns them off for the other tests) */
+        qwen35_exl3::exl3_test_pins().aq_xb_off = false;   /* decode-band xb sites are on by default */
         assert(qwen35_exl3::declare(&b5, &m, &ctx) == RAD_OK);
-        qwen35_exl3::exl3_test_pins().aq_xb_off = true;
         int n_xb = 0, n_xb_res = 0, n_res = 0;   /* the 7 rmsnorm sites have both forms with the add (version 5) too */
         for (const auto& op : b5.ops) {
             if (op.op != EXL3I_OP_ACTQ) continue;
@@ -958,7 +958,8 @@ void test_ab() {
         if (op.op == "gemm_nt" && pint(op, "N", 0) == 48) ++n_gemm_ab;
         if (op.op == EXL3I_OP_ACTQ && pint(op, "K", 0) == 5120) {
             const long long pl = pint(op, "planes", 0);
-            if (pl == 3 && op.writes.size() == 1) ++n_site3;   /* the aq rows only: no h */
+            if (pl == 3 && op.writes.size() == 1 && pstr(&op, "form") != "xb")
+                ++n_site3;   /* the aq rows only: no h */
         }
         if (op.op != qwen35_exl3::kExl3iDenseOp) continue;
         const std::string w = b.weights[op.w[0] - 1].name;
@@ -967,7 +968,7 @@ void test_ab() {
         if (w.find("ssm_ab") != std::string::npos) {
             ++n_ab;
             assert(pint(op, "N", 0) == 128 && pint(op, "K", 0) == 5120 && p0 == 2 && np == 3);
-            assert(op.reads.size() == 3 && op.reads[0] == h && op.writes.size() == 1 && op.writes[0] == gab);
+            assert(op.reads.size() == 4 && op.reads[0] == h && op.writes.size() == 1 && op.writes[0] == gab);
         } else if (w.find("ssm_qkv") != std::string::npos) assert(p0 == 0 && np == (fused ? 3 : 2));
         else if (w.find("ssm_z") != std::string::npos) assert(p0 == 1 && np == (fused ? 3 : 2));
     }
@@ -1576,7 +1577,6 @@ RadModelMeta make_qwen35moe_meta() {
 
 void test_moe_exl3i() {
     printf("[TEST] Checking the routed build (qwen35moe, the second CU of the same source)...\n");
-    /* the aq_xb_off pin main set applies to both builds: one static in the shared qwen35_exl3 namespace */
 
     {   /* the dense build refuses a routed container by name */
         RadModelMeta m = make_qwen35moe_meta();
@@ -1922,27 +1922,57 @@ void test_moe_exl3i_tp2() {
             names.push_back(o ? o->op : std::string("?"));
         }
         auto is_res_fold = [&](size_t idx) {
-            return names[idx] == "add" || names[idx] == "add_rmsnorm" || names[idx] == EXL3I_OP_ACTQ;
+            return names[idx] == "add" || names[idx] == "add_rmsnorm" || names[idx] == "ar_rmsnorm" ||
+                   names[idx] == EXL3I_OP_ACTQ;
         };
-        int n_issue_gu = 0, n_fixed_order = 0;
+        int n_issue_gu = 0, n_arn = 0, n_fixed_order = 0;
         for (size_t i = 0; i < names.size(); ++i) {
             if (names[i] == "moe_exl3_gate_up") ++n_issue_gu;
+            if (names[i] == "ar_rmsnorm") ++n_arn;
             if (names[i] != "moe_gather") continue;
             size_t j = i + 1;
-            for (; j < names.size() && names[j] != "all_reduce"; ++j)
+            for (; j < names.size() && names[j] != "all_reduce" && names[j] != "ar_rmsnorm"; ++j)
                 assert(!is_res_fold(j));   /* the collective before the residual add/fold */
+            if (j < names.size() && names[j] == "ar_rmsnorm") {
+                ++n_fixed_order;
+                continue;
+            }
             size_t k = j + 1;
             for (; k < names.size() && !is_res_fold(k); ++k) {}
             if (j < names.size() && k < names.size()) ++n_fixed_order;
         }
         assert(n_issue_gu == NL);
-        assert(n_fixed_order == NL);   /* one gather -> all_reduce -> residual add/fold chain a layer */
+        assert(n_arn == 2 * NL);   /* 4 MoeNorm + 3 inter-layer GDN/Attn + 1 final norm */
+        assert(n_fixed_order == NL);
         const auto dec = kit(b, { 1 }, {});
         const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, rnk, 2);
         assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
         printf("  -> OK (rank %d: width-sharded experts with 2 row_parts/col shard, "
                "the router model-wide, the shared arm sliced over complementary spans, "
-               "%d collectives)\n", rnk, n_fixed_order);
+               "%d collectives folded via %d ar_rmsnorm)\n", rnk, n_fixed_order, n_arn);
+    }
+    /* When wire_exact is off (lossy wire with min_bytes=0) or EXL3_FUSE_ADDNORM is off,
+     * standalone all_reduce -> add/add_rmsnorm ordering is preserved. */
+    {
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_layers = 4;
+        reg_all_exl3i(m);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 4096, 262144);
+        ctx.tp_wire_lossy = 1;
+        ctx.tp_wire_min_bytes = 0;
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        const auto dec = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen35moe_exl3::step, { dec.get() }, 0, 2);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        int n_ar = 0, n_arn = 0;
+        for (const auto& is : v[0]->issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == "all_reduce") ++n_ar;
+            if (o && o->op == "ar_rmsnorm") ++n_arn;
+        }
+        assert(n_ar == 1 + 2 * 4 && n_arn == 0);
     }
 }
 
@@ -2333,10 +2363,10 @@ void test_moe_mtp() {
         size_t fc = pos(qwen35_exl3::kExl3iDenseOp, ns + 1);
         assert(g != (size_t)-1 && el != (size_t)-1 && ns != (size_t)-1 && fc != (size_t)-1 &&
                el > g && ns > el && fc > ns);
-        assert(names[names.size() - 2] == "rmsnorm");   /* mtp.norm right before the lm */
+        assert(names[names.size() - 2] == "add_rmsnorm");   /* mtp.norm folds routed residual add */
         assert(names[names.size() - 1] == qwen35_exl3::kExl3iDenseOp);
         printf("  -> OK (the history pass: gather -> embed -> pre-norms -> fc -> the head's layer, "
-               "mtp.norm then the lm; %zu ops)\n", names.size());
+               "mtp.norm(add_rmsnorm) then the lm; %zu ops)\n", names.size());
     }
 }
 
@@ -2567,16 +2597,16 @@ void test_mtp_dense_step() {
         const size_t fc = pos(qwen35_exl3::kExl3iDenseOp, ns + 1);
         const size_t mv = pos("cast", fc + 1);       /* the draft rows back to the front of x */
         const size_t su = pos("silu_mul", mv + 1);   /* the dense leg */
-        const size_t ad = pos("add", su + 1);        /* its own residual add */
+        const size_t dn = pos(qwen35_exl3::kExl3iDenseOp, su + 1);   /* dense down deferred into add_rmsnorm */
         assert(g != (size_t)-1 && el != (size_t)-1 && ns != (size_t)-1 && fc != (size_t)-1 && mv != (size_t)-1 &&
-               su != (size_t)-1 && ad != (size_t)-1);
-        assert(ad + 2 == names.size() - 1 && names[names.size() - 2] == "rmsnorm" &&
-               names[names.size() - 1] == qwen35_exl3::kExl3iDenseOp);   /* mtp.norm, then the draft logits */
+               su != (size_t)-1 && dn != (size_t)-1);
+        assert(dn + 1 == names.size() - 2 && names[names.size() - 2] == "add_rmsnorm" &&
+               names[names.size() - 1] == qwen35_exl3::kExl3iDenseOp);   /* mtp.norm(add_rmsnorm), then draft logits */
         n_hist = names.size();
     }
     printf("  -> OK (tp 1 and both ranks of tp 2: verify + history + rounds 2, 3 and prefill + history "
            "lint clean; the history pass gather -> embed -> pre-norms -> fc -> attention -> the leg -> "
-           "mtp.norm -> logits, %zu ops)\n", n_hist);
+           "mtp.norm(add_rmsnorm) -> logits, %zu ops)\n", n_hist);
 }
 
 /* The dense head's refusals, one a class, the status and the field it names: a head whose feed-forward is not
@@ -3301,9 +3331,52 @@ void test_parity_state_cvec_tree_prefetch() {
         const int rc_ref = stderr_of_rc([&]() { return qwen35_exl3::declare(&bt_df_ref, mk.meta(), &ctxt); });
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(rc_ref == RAD_E_UNSUPPORTED);
+
+        /* MoE probe has tree_pays = 0, while explicit draft_tree = 1 enables tree on MoE too. */
+        RadModelMeta base_moe = make_qwen35moe_meta();
+        base_moe.n_layers = 8;
+        MetaKV mk_moe(base_moe);
+        mk_moe.set("draft.architectures", "DFlash2DraftModel")
+              .set("draft.num_hidden_layers", "2").set("draft.head_dim", "128")
+              .set("draft.num_attention_heads", "32").set("draft.num_key_value_heads", "8")
+              .set("draft.intermediate_size", "4096").set("draft.rms_norm_eps", "1e-06")
+              .set("draft.rope_theta", "10000000").set("draft.vocab_size", "512")
+              .set("draft.dflash_config.target_layer_ids", "1 3 5")
+              .set("draft.dflash_config.block_size", "8")
+              .set("draft.dflash_config.mask_token_id", "248070")
+              .set("draft.dflash_config.selector_rank", "64")
+              .set("draft.dflash_config.selector_top_k", "8")
+              .set("draft.dflash_config.conv_kernel_size", "2")
+              .set("draft.dflash_config.conv_group_size", "16");
+        RadArchProbe p_moe{};
+        assert(qwen35moe_exl3::probe(mk_moe.meta(), &p_moe) == RAD_OK && p_moe.tree_pays == 0);
+        reg_all_exl3i(*mk_moe.meta(), true);
+        RadBuilder bm_tree{};
+        bm_tree.encs = bt.encs;
+        assert(qwen35moe_exl3::declare(&bm_tree, mk_moe.meta(), &ctxt) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(has_op_name(bm_tree, "attn_paged_tree") == 2 &&
+               has_op_name(bm_tree, "gdn_conv_recurrent_update_tree") == 6 &&
+               has_op_name(bm_tree, "dflash_tree") == 2 && bm_tree.drafter_parents != 0);
     }
 
-    /* 4. AUD-20 prefetch_beside at TP2 (dense + MoE + DFlash2), lane 1 vs ChainOn(1), and weight_prefetch_off. */
+    /* 4. prefetch_beside at TP1 (gdn.op_pf_out) and TP2 (dense + MoE exact/lossy wire + DFlash2),
+     * lane 1 vs ChainOn(1), and weight_prefetch_off. */
+    {
+        RadModelMeta m1 = make_qwen35moe_meta();
+        m1.n_layers = 4;
+        reg_all_exl3i(m1, true);
+        RadBuilder b1{};
+        RadBuildCtx ctx1 = make_ctx(0, 1, 2048, 262144);
+        ctx1.max_seqs = 4;
+        assert(qwen35moe_exl3::declare(&b1, &m1, &ctx1) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(has_op_name(b1, "prefetch") == 3);   /* TP1: 3 GDN op_pf_out */
+        const auto k1 = kit(b1, { 1, 1 }, {});
+        const auto v1 = run_passes(b1, qwen35moe_exl3::step, { k1.get() }, 0, 1);
+        assert(steps_ok(v1) && report_lint(lint_step(b1, view(v1))) == 0);
+        assert(count_issued_op(b1, *v1[0], "prefetch") == 3);
+    }
     for (int is_moe : { 0, 1 }) {
         RadModelMeta base = is_moe ? make_qwen35moe_meta() : make_qwen35_meta(4);
         base.n_layers = 4;
@@ -3333,14 +3406,24 @@ void test_parity_state_cvec_tree_prefetch() {
         RadBuildCtx ctx = make_ctx(0, 2, 2048, 262144);
         ctx.max_seqs = 4;
         ctx.max_spec = is_moe ? 0 : 7;
+        /* MoE lossy wire tests pre-AR attn/gdn op_pf + moe op_pf_next when ar_rmsnorm does not fold them;
+         * MoE exact wire skips folded pre-AR prefetches and keeps 3 GDN op_pf_out. */
+        if (is_moe) {
+            RadBuilder bex{};
+            assert(qwen35moe_exl3::declare(&bex, mk.meta(), &ctx) == RAD_OK);
+            assert(has_op_name(bex, "prefetch") == 3);
+            reg_all_exl3i(*mk.meta(), true);
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 0;
+        }
         const int rc = is_moe ? qwen35moe_exl3::declare(&bp, mk.meta(), &ctx)
                               : qwen35_exl3::declare(&bp, mk.meta(), &ctx);
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(rc == RAD_OK);
 
-        /* 4 layers: 3 GDN (op_pf_out), 3 next-layer prefetches; dense adds 4 op_pf_gu + DFlash2 prefetches. */
+        /* 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches (+ DFlash2). */
         const int n_pf = has_op_name(bp, "prefetch");
-        assert(is_moe ? n_pf == 6 : n_pf >= 10);
+        assert(is_moe ? n_pf == 10 : n_pf >= 10);
 
         auto fn = is_moe ? qwen35moe_exl3::step : qwen35_exl3::step;
         /* Decode 2 seqs (<= 4) -> prefetches on lane 1 when ChainOn(0), lane 0 when ChainOn(1). */
@@ -3348,7 +3431,7 @@ void test_parity_state_cvec_tree_prefetch() {
         const auto v0 = run_passes(bp, fn, { k_dec.get() }, 0, 2);
         assert(steps_ok(v0) && report_lint(lint_step(bp, view(v0))) == 0);
         const int got_pf0 = count_issued_op(bp, *v0[0], "prefetch");
-        assert(got_pf0 == (is_moe ? 6 : 10));
+        assert(got_pf0 == 10);
         int lane1_pf = 0;
         for (const auto& is : v0[0]->issues) {
             const RecOp* o = bp.op_of(is.op);
@@ -3701,10 +3784,457 @@ void test_mtp_draft_coupling() {
            "DFlash1 refusal, declare & step_fail guards)\n");
 }
 
+void test_m6_hardening_and_perf() {
+    printf("[TEST] Checking M6 fixes, TP MM quantized embed, MTP store_kv/MM, and perf round...\n");
+    auto has_op = [](const RadBuilder& b, const char* op) {
+        int n = 0;
+        for (const auto& o : b.ops) n += o.op == op;
+        return n;
+    };
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+    auto find_buf = [](const RadBuilder& b, const char* name) -> const RecBuf* {
+        for (const auto& bf : b.bufs) if (bf.name == name) return &bf;
+        return nullptr;
+    };
+    auto with_vit = [](MetaKV& mk) {
+        mk.set("vision_config.depth", "2").set("vision_config.hidden_size", "1152")
+          .set("vision_config.num_heads", "16").set("vision_config.intermediate_size", "4304")
+          .set("vision_config.patch_size", "16").set("vision_config.temporal_patch_size", "2")
+          .set("vision_config.in_channels", "3").set("vision_config.spatial_merge_size", "2")
+          .set("vision_config.out_hidden_size", "5120").set("vision_config.num_position_embeddings", "2304")
+          .set("vision_config.deepstack_visual_indexes", "").set("vision_config.hidden_act", "gelu_pytorch_tanh");
+    };
+    auto add_df2 = [](MetaKV& mk) {
+        mk.set("draft.architectures", "DFlash2DraftModel")
+          .set("draft.num_hidden_layers", "2").set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", "32").set("draft.num_key_value_heads", "8")
+          .set("draft.intermediate_size", "4096").set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000000").set("draft.vocab_size", "248320")
+          .set("draft.dflash_config.target_layer_ids", "1 3")
+          .set("draft.dflash_config.block_size", "8")
+          .set("draft.dflash_config.mask_token_id", "248070")
+          .set("draft.dflash_config.selector_rank", "64")
+          .set("draft.dflash_config.selector_top_k", "8")
+          .set("draft.dflash_config.conv_kernel_size", "2")
+          .set("draft.dflash_config.conv_group_size", "16");
+    };
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+
+    /* 1. DFlash2 draft_coupling + draft_tree conflict clears tree mode cleanly, and missing
+     * dflash_couple_propose is refused before m.df.declare. */
+    {
+        MetaKV mk(make_qwen35_meta(4));
+        add_df2(mk);
+        mk.set("draft.dflash_config.block_size", "4");
+        reg_all_exl3i(*mk.meta(), true);
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 7;
+        ctx.draft_tree = 1;
+        ctx.draft_coupling = 1;
+        assert(qwen35_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(b.drafter_parents == 0 && b.drafter.block == 8 && b.drafter.proposal_pitch == 7);
+        assert(has_op(b, "attn_paged_tree") == 0 && has_op(b, "gdn_conv_recurrent_update_tree") == 0 &&
+               has_op(b, "dflash_tree") == 0 && has_op(b, "dflash_couple_propose") == 2);
+
+        reg_all_exl3i(*mk.meta(), true);
+        RadBuilder bref{};
+        bref.encs = b.encs;
+        bref.undeclared.insert("dflash_couple_propose");
+        const int rc = stderr_of_rc([&]() { return qwen35_exl3::declare(&bref, mk.meta(), &ctx); });
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(rc == RAD_E_UNSUPPORTED);
+    }
+
+    /* 2. max_out_rows > max_tok and kv_cache_dtype i8 acceptance / i4r refusal propagation. */
+    {
+        MetaKV mk(make_qwen35moe_meta());
+        mk.set("qwen35.nextn_predict_layers", "1");
+        reg_all_exl3i(*mk.meta(), true, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 64, 262144);
+        ctx.max_seqs = 2; ctx.max_spec = 2; ctx.draft_coupling = 1;
+        ctx.max_out_rows = 256;
+        ctx.kv_dtype = RAD_I8;
+        assert(qwen35moe_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        const RecBuf* hout = find_buf(b, "h_out");
+        const RecBuf* lg   = find_buf(b, "logits");
+        assert(hout && hout->d.shape[0] == 256 && lg && lg->d.shape[0] == 256);
+        bool saw_full = false;
+        for (const auto& kg : b.kv_groups)
+            if (kg.d.kind == RAD_KV_FULL) { saw_full = true; assert(kg.d.dtype == RAD_I8); }
+        assert(saw_full);
+        const RecBuf* mtp_h = find_buf(b, "mtp_h");
+        assert(mtp_h && mtp_h->d.kind == RAD_BUF_PERSIST);
+
+        reg_all_exl3i(*mk.meta(), true, true);
+        RadBuilder br{};
+        ctx.kv_dtype = RAD_I4R;
+        const int rci4 = stderr_of_rc([&]() { return qwen35moe_exl3::declare(&br, mk.meta(), &ctx); });
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(rci4 == RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. TP2/TP4 multimodal + quantized token_embd (tok_m > 0 and tok_bits > 0): text-only skips
+     * fill/all_reduce; MM runs embed (rank 0) / fill (rank > 0) + scatter_rows + all_reduce. */
+    for (int use_tq : { 0, 1 }) {
+        RadEncoding te{};
+        if (use_tq) {
+            te = rad_enc_affine(RAD_U4, RAD_BF16, 1, 128);
+            rad_enc_add_plane(&te, "table", RAD_F32, 1, 16);
+            rad_enc_copy_str(te.transform, "fwht128");
+        } else {
+            assert(exl3i_encoding_make_r16(40, EXL3I_CB_MAD, 0, 248320, 5120, &te) == RAD_OK);
+        }
+        for (int world : { 2, 4 }) {
+            for (int rnk : { 0, 1 }) {
+                MetaKV mk(make_qwen35_meta(4));
+                with_vit(mk);
+                reg_all_exl3i(*mk.meta(), true);
+                RadBuilder b{};
+                b.encs = { { "v.", rad_enc_plain(RAD_BF16) }, { "token_embd", te } };
+                RadBuildCtx ctx = make_ctx(rnk, world, 128, 262144);
+                ctx.max_seqs = 2; ctx.max_enc_patches = 256;
+                assert(qwen35_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+                V3_WEIGHTS = nullptr; N_V3 = 0;
+
+                const auto p_txt = kit(b, {}, { 8 });
+                const auto p_mm  = kit(b, {}, { 8 });
+                std::vector<int32_t> mm_rows = { 1, 2 };
+                std::vector<uint16_t> mm_embd((size_t)2 * 5120, 0);
+                p_mm->b.n_mm_rows = 2;
+                p_mm->b.mm_rows = mm_rows.data();
+                p_mm->b.mm_embd = mm_embd.data();
+                const auto v_txt = run_passes(b, qwen35_exl3::step, { p_txt.get() }, rnk, world);
+                const auto v_mm  = run_passes(b, qwen35_exl3::step, { p_mm.get() }, rnk, world);
+                assert(steps_ok(v_txt) && report_lint(lint_step(b, view(v_txt))) == 0);
+                assert(steps_ok(v_mm) && report_lint(lint_step(b, view(v_mm))) == 0);
+
+                const char* em_name = use_tq ? "embed_tq" : "embed_exl3i";
+                assert(count_issued(b, *v_txt[0], em_name) == 1);
+                assert(count_issued(b, *v_txt[0], "fill") == 0);
+                assert(count_issued(b, *v_txt[0], "scatter_rows") == 0);
+                assert(count_issued(b, *v_txt[0], "all_reduce") == 4 * 2);
+
+                assert(count_issued(b, *v_mm[0], "scatter_rows") == 1);
+                assert(count_issued(b, *v_mm[0], "all_reduce") == 1 + 4 * 2);
+                if (rnk == 0) {
+                    assert(count_issued(b, *v_mm[0], em_name) == 1);
+                    assert(count_issued(b, *v_mm[0], "fill") == 0);
+                } else {
+                    assert(count_issued(b, *v_mm[0], em_name) == 0);
+                    assert(count_issued(b, *v_mm[0], "fill") == 1);
+                }
+            }
+        }
+    }
+
+    /* 4. Multimodal + MTP (history scatter into mtp_e on quantized & BF16 embeds) + MTP
+     * n_draft_out == 0 uses attn.store_kv() (no attn_paged / moe). */
+    for (int tok_exl3 : { 0, 1 }) {
+        RadModelMeta mbase = make_qwen35moe_meta();
+        mbase.n_layers = 4;
+        RadEncoding te{};
+        if (tok_exl3) assert(exl3i_encoding_make_r16(40, EXL3I_CB_MAD, 0, mbase.n_vocab, 5120, &te) == RAD_OK);
+        MetaKV mk(mbase);
+        with_vit(mk);
+        mk.set("qwen35.nextn_predict_layers", "1");
+        reg_all_exl3i(*mk.meta(), true, true);
+        RadBuilder b{};
+        b.encs = { { "v.", rad_enc_plain(RAD_BF16) } };
+        if (tok_exl3) b.encs.push_back({ "token_embd", te });
+        RadBuildCtx ctx = make_ctx(1, 2, 128, 262144);
+        ctx.max_seqs = 2; ctx.max_spec = 2; ctx.max_enc_patches = 256;
+        assert(qwen35moe_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        /* Chunked history pass without draft rows (n_draft_out == 0) calls store_kv only. */
+        const auto ver0 = kit(b, {}, { 8 });
+        auto chunk = history_pass(b, *ver0);
+        chunk->b.n_draft_out = 0; chunk->b.draft_out_ids = nullptr;
+        chunk->b.n_out = 0; chunk->b.out_ids = nullptr;
+        const auto vc = run_passes(b, qwen35moe_exl3::step, { ver0.get(), chunk.get() }, 1, 2);
+        assert(steps_ok(vc) && report_lint(lint_step(b, view(vc))) == 0);
+        assert(count_issued(b, *vc[1], "kv_store") == 1 && count_issued(b, *vc[1], "attn_paged") == 0 &&
+               count_issued(b, *vc[1], "moe_exl3_gate_up") == 0);
+
+        /* History pass with MM rows scatters into mtp_e + reduces cleanly; draft round 2 skips MM. */
+        std::vector<int32_t> mm_rows = { 0, 1 };
+        std::vector<uint16_t> mm_embd((size_t)2 * 5120, 0);
+        auto hist_mm = history_pass(b, *ver0);
+        hist_mm->b.n_mm_rows = 2; hist_mm->b.mm_rows = mm_rows.data(); hist_mm->b.mm_embd = mm_embd.data();
+        const auto r2 = round_pass(b, 2, 2);
+        const auto vm = run_passes(b, qwen35moe_exl3::step, { ver0.get(), hist_mm.get(), r2.get() }, 1, 2);
+        assert(steps_ok(vm) && report_lint(lint_step(b, view(vm))) == 0);
+        assert(count_issued(b, *vm[1], "scatter_rows") == 1);
+        assert(count_issued(b, *vm[2], "scatter_rows") == 0);
+        if (tok_exl3) {
+            assert(count_issued(b, *vm[1], "fill") == 1 && count_issued(b, *vm[1], "embed_exl3i") == 0);
+            assert(count_issued(b, *vm[2], "fill") == 0 && count_issued(b, *vm[2], "embed_exl3i") == 1);
+        }
+    }
+
+    /* 5. batch->enc on a text-only model fails cleanly via rad_step_fail; undeclared slot fails. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        reg_all_exl3i(m, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        RadCtx c{}; c.rank = 0;
+        RadBatch eb{}; eb.enc = 1;
+        qwen35_exl3::step(&c, &eb);
+        assert(!c.step_fail.empty() && c.step_fail.find("text-only") != std::string::npos);
+
+        RadCtx cu{}; cu.rank = 0; cu.slot_base = 7;
+        qwen35_exl3::step(&cu, &eb);
+        assert(!cu.step_fail.empty());
+    }
+
+    /* 6. HcProject pend parity + MoE sh_down_first_lo/hi (T=1 vs T=4 vs T=64). */
+    {
+        RadModelMeta m = make_qwen35moe_meta();
+        m.n_layers = 4;
+        reg_all_exl3i(m, true);
+        static float dirs[4 * 5120] = { 1.0f };
+        static float scales[4] = { 0.0f, 0.5f, 0.0f, 0.0f };
+        RadControlVector cv{}; cv.n_layers = 4; cv.n_embd = 5120; cv.dir = dirs; cv.scales = scales;
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        ctx.max_seqs = 4;
+        ctx.cvec = &cv;
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        /* T=4 triggers sh_down_first (2 <= T <= 32): shared down gemm_nt precedes moe_exl3_down. */
+        const auto d1  = kit(b, { 1 }, {});
+        const auto d4  = kit(b, { 1, 1, 1, 1 }, {});
+        const auto d64 = kit(b, {}, { 64 });
+        d1->b.control_vector = 1;
+        d4->b.control_vector = 15;
+        d64->b.control_vector = 1;
+        const auto v = run_passes(b, qwen35moe_exl3::step, { d1.get(), d4.get(), d64.get() });
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+
+        auto sh_before_routed_dn = [&](const RadCtx& cx) {
+            int n = 0;
+            bool seen_hc = false;
+            size_t last_add = (size_t)-1;
+            for (size_t i = 0; i < cx.issues.size(); ++i) {
+                const RecOp* o = b.op_of(cx.issues[i].op);
+                if (!o) continue;
+                if (o->op == "add") last_add = i;
+                if (o->op == "hc_project") {
+                    assert(last_add != (size_t)-1 && last_add < i);
+                    seen_hc = true;
+                }
+                if (o->op == "moe_exl3_down") {
+                    /* Look right before moe_exl3_down vs after moe_gather for shared down gemm_nt (N=5120). */
+                    if (i >= 1) {
+                        const RecOp* prev = b.op_of(cx.issues[i - 1].op);
+                        if (prev && prev->op == "gemm_nt") ++n;
+                    }
+                }
+            }
+            assert(seen_hc);
+            return n;
+        };
+        assert(sh_before_routed_dn(*v[0]) == 0);   /* T=1: below lo=2 */
+        assert(sh_before_routed_dn(*v[1]) == 4);   /* T=4: inside [2, 32] */
+        assert(sh_before_routed_dn(*v[2]) == 0);   /* T=64: above hi=32 */
+    }
+
+    /* 7. probe meta_val guard handles missing kv arrays cleanly. */
+    {
+        RadModelMeta mp{};
+        mp.n_layers = 4; mp.n_embd = 5120; mp.n_head = 16; mp.n_head_kv = 4; mp.head_dim = 256;
+        mp.n_vocab = 248320;
+        RadArchProbe out{};
+        assert(qwen35_exl3::probe(&mp, &out) == RAD_OK && out.shape_probe_ok == 1);
+    }
+
+    /* 8. Stage 3 Challenger regression (MTP coupled seq_ids/L guard, lrows bound on op_dsel/op_dback/op_lm,
+     * and L=1 < max_seqs all_gather numel slice). */
+    {
+        auto param_range = [](const RecOp& op, const char* k, long long* lo, long long* hi) {
+            for (const auto& rp : op.p) {
+                if (rp.key == k) { *lo = rp.ival; *hi = rp.ihi; return true; }
+            }
+            return false;
+        };
+        RadModelMeta m = make_qwen35_meta(4);
+        MetaKV mk(m);
+        mk.set("mtp_num_hidden_layers", "1");
+        reg_all_exl3i(*mk.meta(), true, false);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 64, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 2; ctx.draft_coupling = 1;
+        ctx.max_out_rows = 256;
+        assert(qwen35_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        /* 8a. op_dsel (last gather_rows), op_dback (last cast), and op_lm (last exl3i_dense) bound by min(256, 64) = 64. */
+        const RecOp *op_dsel = nullptr, *op_dback = nullptr, *op_lm = nullptr, *op_dgath = nullptr;
+        for (const auto& op : b.ops) {
+            if (op.op == "gather_rows") op_dsel = &op;
+            if (op.op == "cast")        op_dback = &op;
+            if (op.op == qwen35_exl3::kExl3iDenseOp) op_lm = &op;
+            if (op.op == "all_gather")  op_dgath = &op;
+        }
+        long long lo = -1, hi = -1;
+        assert(op_dsel && param_range(*op_dsel, "M", &lo, &hi) && lo == 1 && hi == 64);
+        assert(op_dback && param_range(*op_dback, "M", &lo, &hi) && lo == 1 && hi == 64);
+        assert(op_lm && param_range(*op_lm, "M", &lo, &hi) && lo == 1 && hi == 64);
+        assert(op_dgath && param_range(*op_dgath, "numel", &lo, &hi) &&
+               lo == qwen35_exl3::MtpDenseEXL3::kCoupleTopR * 2 &&
+               hi == 4 * qwen35_exl3::MtpDenseEXL3::kCoupleTopR * 2);
+
+        /* 8b. Execute history_pass (max_out_rows > max_tok, L=1 < max_seqs) + round_pass + lint_step. */
+        int32_t sids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        const auto ver1 = kit(b, { 4 }, {});
+        auto his1 = history_pass(b, *ver1);
+        auto r2_1 = round_pass(b, 1, 2);
+        his1->b.seq_ids = sids; r2_1->b.seq_ids = sids;
+        const auto v1 = run_passes(b, qwen35_exl3::step, { ver1.get(), his1.get(), r2_1.get() }, 0, 2);
+        assert(steps_ok(v1) && report_lint(lint_step(b, view(v1))) == 0);
+        for (size_t pi : { (size_t)1, (size_t)2 }) {
+            const RecIssue* gi = issue_of(b, *v1[pi], "all_gather");
+            assert(gi && gi->n == 1 * qwen35_exl3::MtpDenseEXL3::kCoupleTopR * 2);
+        }
+
+        /* 8c. Coupled MTP step refuses seq_ids=nullptr, L > max_seqs, and batch->n_seq > max_seqs;
+         * chunked history pass with n_draft_out == 0 still succeeds with seq_ids == nullptr. */
+        {
+            auto his_nosid = history_pass(b, *ver1);
+            his_nosid->b.seq_ids = nullptr;
+            const auto vf1 = run_passes(b, qwen35_exl3::step, { his_nosid.get() }, 0, 2);
+            assert(!vf1[0]->step_fail.empty() &&
+                   vf1[0]->step_fail.find("seq_ids within max_seqs") != std::string::npos);
+            assert(vf1[0]->issues.empty());
+
+            auto r2_nosid = round_pass(b, 1, 2);
+            r2_nosid->b.seq_ids = nullptr;
+            const auto vf2 = run_passes(b, qwen35_exl3::step, { r2_nosid.get() }, 0, 2);
+            assert(!vf2[0]->step_fail.empty() &&
+                   vf2[0]->step_fail.find("seq_ids within max_seqs") != std::string::npos);
+
+            auto r2_big = round_pass(b, 5, 2);
+            r2_big->b.seq_ids = sids;
+            const auto vf3 = run_passes(b, qwen35_exl3::step, { r2_big.get() }, 0, 2);
+            assert(!vf3[0]->step_fail.empty() &&
+                   vf3[0]->step_fail.find("seq_ids within max_seqs") != std::string::npos);
+
+            auto his_big = history_pass(b, *ver1);
+            his_big->b.n_draft_out = 5;
+            std::vector<int32_t> dout = { 0, 1, 2, 3, 4 };
+            his_big->b.draft_out_ids = dout.data();
+            his_big->b.seq_ids = sids;
+            const auto vf4 = run_passes(b, qwen35_exl3::step, { his_big.get() }, 0, 2);
+            assert(!vf4[0]->step_fail.empty() &&
+                   vf4[0]->step_fail.find("seq_ids within max_seqs") != std::string::npos);
+
+            auto chunk_nosid = history_pass(b, *ver1);
+            chunk_nosid->b.n_draft_out = 0; chunk_nosid->b.draft_out_ids = nullptr;
+            chunk_nosid->b.n_out = 0; chunk_nosid->b.out_ids = nullptr;
+            chunk_nosid->b.seq_ids = nullptr;
+            const auto vok = run_passes(b, qwen35_exl3::step, { ver1.get(), chunk_nosid.get() }, 0, 2);
+            assert(steps_ok(vok) && report_lint(lint_step(b, view(vok))) == 0);
+        }
+    }
+
+    /* 9. Stage 3 Challenger regression (DFlash2 selector_top_k=64 + rerank refusal & max_tok < block refusal). */
+    {
+        const RadEncoding i8r = rad_enc_affine(RAD_I8, RAD_F16, 1, 128);
+        for (bool with_rerank : { false, true }) {
+            MetaKV mk(make_qwen35_meta(4));
+            add_df2(mk);
+            mk.set("draft.dflash_config.selector_top_k", "64");
+            reg_all_exl3i(*mk.meta(), true);
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            if (with_rerank) b.encs.push_back({ "dflash.rerank_head", i8r });
+            RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+            ctx.max_seqs = 2; ctx.max_spec = 7;
+            const int rc = stderr_of_rc([&]() { return qwen35_exl3::declare(&b, mk.meta(), &ctx); });
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(rc == RAD_E_UNSUPPORTED);
+        }
+        {
+            MetaKV mk(make_qwen35_meta(4));
+            add_df2(mk);
+            reg_all_exl3i(*mk.meta(), true);
+            RadBuilder b{};
+            b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx ctx = make_ctx(0, 1, 4, 262144);
+            ctx.max_seqs = 1; ctx.max_spec = 7;
+            const int rc = stderr_of_rc([&]() { return qwen35_exl3::declare(&b, mk.meta(), &ctx); });
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            assert(rc == RAD_E_INVAL);
+        }
+    }
+
+    /* 10. Stage 3 Challenger regression (TP2 DFlash1 S=1 < max_seqs all_gather numel range + slice). */
+    {
+        TEST_N_EMBD = 2048; TEST_N_HEAD_V = 32; TEST_N_FF_EXP = 512; TEST_N_FF_SHEXP = 512;
+        RadModelMeta base = make_qwen35moe_meta();
+        base.n_layers = 4;
+        base.n_embd = 2048; base.n_head = 16; base.n_head_kv = 2; base.head_dim = 256;
+        base.n_ff = 512; base.n_expert = 16; base.n_expert_used = 4; base.n_vocab = 248320;
+        MetaKV mk(base);
+        mk.set("shared_expert_intermediate_size", "512")
+          .set("linear_num_key_heads", "16").set("linear_num_value_heads", "32")
+          .set("draft.architectures", "DFlashDraftModel").set("draft.num_hidden_layers", "2")
+          .set("draft.head_dim", "128").set("draft.num_attention_heads", "32")
+          .set("draft.num_key_value_heads", "4").set("draft.intermediate_size", "4096")
+          .set("draft.rms_norm_eps", "1e-06").set("draft.rope_theta", "10000000")
+          .set("draft.vocab_size", "248320").set("draft.block_size", "4")
+          .set("draft.dflash_config.mask_token_id", "248077")
+          .set("draft.dflash_config.target_layer_ids", "1 3");
+        reg_all_exl3i(*mk.meta(), true);
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
+        ctx.max_seqs = 4; ctx.max_spec = 3;
+        assert(qwen35moe_exl3::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        auto param_range = [](const RecOp& op, const char* k, long long* lo, long long* hi) {
+            for (const auto& rp : op.p) if (rp.key == k) { *lo = rp.ival; *hi = rp.ihi; return true; }
+            return false;
+        };
+        const RecOp* op_dgath = find_op(b, "all_gather");
+        long long lo = -1, hi = -1;
+        assert(op_dgath && param_range(*op_dgath, "numel", &lo, &hi) &&
+               lo == qwen35moe_exl3::Dflash1EXL3::kTopR * 2 &&
+               hi == 12 * qwen35moe_exl3::Dflash1EXL3::kTopR * 2);
+
+        const auto ver = kit(b, { 4 }, {});
+        const auto cx  = context_pass(b, *ver);
+        const auto qp  = query_pass(b, 1, 4, 3);
+        const auto v = run_passes(b, qwen35moe_exl3::step, { ver.get(), cx.get(), qp.get() }, 0, 2);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+        const RecIssue* gi = issue_of(b, *v[2], "all_gather");
+        assert(gi && gi->n == 3 * qwen35moe_exl3::Dflash1EXL3::kTopR * 2);
+        TEST_N_EMBD = 5120; TEST_N_HEAD_V = 48; TEST_N_FF_EXP = 1024; TEST_N_FF_SHEXP = 512;
+    }
+
+    printf("  -> OK (DFlash2 coupling/tree, max_out_rows, i8/i4r KV, TP2/TP4 MM quant embed, "
+           "MTP store_kv/MM, enc/slot guards, HcProject pend, MoeQEXL3 sh_down_first, meta_val, "
+           "Gate2 Challenger guards)\n");
+}
+
 int main() {
-    /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
-     * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
-    qwen35_exl3::exl3_test_pins().aq_xb_off = true;
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();
@@ -3729,6 +4259,7 @@ int main() {
     test_shape_probe_preserves_live_slot();
     test_tp2_n_ff_shared_all();
     test_mtp_draft_coupling();
+    test_m6_hardening_and_perf();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

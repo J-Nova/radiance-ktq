@@ -6,9 +6,10 @@
  * unit, with its own ids, everything else carried by the macros the source reads. It serves
  * Ornith-1.5-35B-A3B and the family: arch qwen35moe, the routed feed-forward the MoE block of
  * this branch's core, vendored (rad_block_moe_q_exl3.h, MoeQEXL3), reads at expert_exl3i, format 15 -- the two ops
- * moe_exl3_gate_up / moe_exl3_down, the routed experts whole on their rank, the shared expert
- * the block's own dense arm over plain bf16 weights. It serves TP1/2/4 with the experts whole
- * on their rank (the router replicated, KV heads replicated when world > num_key_value_heads),
+ * moe_exl3_gate_up / moe_exl3_down, width-sharded across ranks when moe_intermediate_size divides
+ * world * 128 (unless RADIANCE_EXPERTS_WHOLE=1) or whole on each rank otherwise, with the
+ * shared expert as the block's own dense arm over plain bf16 weights. It serves TP1/2/4 with
+ * the router replicated and KV heads replicated when world > num_key_value_heads,
  * the container's MTP head with its own routed leg, a DFlash or DFlash2 drafter when the
  * container carries one, and the stock vision tower when the container carries one, using the
  * plain softmax router over the model's experts. */

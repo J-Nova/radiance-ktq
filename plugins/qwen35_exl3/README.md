@@ -19,10 +19,10 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
 - **The token embedding**: `token_embd.weight` as an exl3i trellis table (`embed_exl3i`, codebook mad, rows
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.
 - **The head**: `output.weight` as an exl3i head in R16 row order (the rows of the head are stored permuted), and the
-  drafter's candidates rescored against it by `exl3i_rerank` (on one rank only).
+  drafter's candidates rescored against it by `exl3i_rerank` (at TP1, TP2, and TP4).
 - **The drafter**: DFlash (`rad_block_dflash1_exl3.h`) or DFlash2 (Radiance SDK `rad_block_dflash2.h`) when the
-  container carries a `draft.` block, fed by the trunk's taps. DFlash2 logits are rescored against the trunk's head,
-  or against the recipe's `dflash.rerank_head`.
+  container carries a `draft.` block, fed by the trunk's taps. DFlash2 logits are rescored against the trunk's head
+  directly via `exl3i_rerank` (or against `dflash.rerank_head` if present).
 - **The decode step**: small ops fused where a kernel serves them (`exl3_fuse.h`: `addnorm`, `gdn`, `qk`, `gate`). The A8
   activation quantiser (AQ) feeds the linears its rows directly, also in the decode band for the mad GEMV. The test
   compares each with the chain it replaces through test pins (`Exl3TestPins`, `exl3_dense_op.h`) that nothing in a
@@ -39,8 +39,9 @@ outputs carry an `all_reduce`. The fused GDN a | b (`ssm_ab`) serves whole on ev
 slice of the trellis record -- and the block reads the rank's own value heads' gate and beta as column views of the
 full output. The R16 head (the rows stored permuted) likewise serves whole on every rank, over the whole vocabulary
 (the engine reads rank 0); a natural-order exl3i head row-shards with the vocabulary. The trellis token table is read
-whole on every rank, as at one rank. `exl3i_rerank` (the drafter's rescoring against the trunk's head) stays at one
-rank.
+whole on every rank, as at one rank (and when media is active at TP2/TP4, rank > 0 zeros non-media rows and
+all-reduces after scattering media embeddings). `exl3i_rerank` rescores DFlash2 candidates against the trunk's head at
+TP1, TP2, and TP4.
 
 ## The routed build (qwen35moe)
 
@@ -59,11 +60,11 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 - **The shared expert**: the block's own dense arm over plain bf16 weights (the block's bf16
   rails: every linear of this build is an exl3i expert or a plain bf16 weight, so the geometry
   reads `w_bf16`, no activation code pair).
-- **Tensor parallelism: expert parallel.** The format-15 record has no width slice, so at W
-  ranks each rank owns a contiguous run of whole experts (`n_expert` must divide by W; the
-  per-rank count must be even for the two parity tables). The router stays replicated and the
-  per-layer collective adds the partials; the shared expert's width slices by columns. When
-  `world > num_key_value_heads`, KV projections replicate across rank pairs via `rad_weight_shard_span`.
+- **Tensor parallelism: width-sharded or expert-parallel.** When `moe_intermediate_size` divides `world * 128`
+  (unless `RADIANCE_EXPERTS_WHOLE=1`), each rank shards every expert by width (`N / world`); otherwise each rank owns a
+  contiguous run of whole experts (`n_expert` must divide by `W`, and the per-rank count must be even for the parity
+  tables). The router stays replicated and the per-layer collective adds the partials; the shared expert's width slices
+  by columns. When `world > num_key_value_heads`, KV projections replicate across rank pairs via `rad_weight_shard_span`.
 - **The MTP head**: the container's own head, with its own routed leg (its own experts and
   shared arm) under the same block.
 - **DFlash / DFlash2**: the container's `draft.` drafter (`DFlashDraftModel` or `DFlash2DraftModel`)
@@ -80,7 +81,7 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 - `qwen35moe_exl3.cpp`: the routed translation unit of the same source (the ids and the
   `QWEN35_EXL3_MOE` define; the body is `qwen35_exl3.cpp`).
 - `qwen35_exl3.h`: the plugin's C ABI entry declarations.
-- `rad_block_attn_gated_exl3.h`, `rad_block_gdn_exl3.h`, `rad_block_dflash1_exl3.h`: Qwen3.5 attention, GDN, and DFlash1 blocks.
+- `rad_block_attn_gated_exl3.h`, `rad_block_gdn_exl3.h`, `rad_block_mtp_exl3.h`, `rad_block_dflash1_exl3.h`: Qwen3.5 attention, GDN, MTP, and DFlash1 blocks.
 - Shared helpers in `common/exl3_arch/`: `exl3_dense_op.h`, `exl3_fuse.h`, `rad_block_mlp_exl3.h`, and `rad_block_moe_q_exl3.h` (`MoeQEXL3`).
 
 ## Build and test
@@ -88,8 +89,9 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 ```bash
 cmake -S . -B build-qwen35 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
-  -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
-  -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF
+  -DEXL3_BUILD_HIP=OFF -DEXL3_BUILD_KERNELS=OFF -DEXL3_BUILD_QUANT=OFF \
+  -DEXL3_BUILD_QWEN35=ON -DEXL3_BUILD_GEMMA4=OFF -DEXL3_BUILD_BAILING=OFF \
+  -DEXL3_BUILD_NEMOTRONH=OFF -DEXL3_BUILD_HY4=OFF -DEXL3_BUILD_RICURSIVE=OFF
 cmake --build build-qwen35 -j
 ctest --test-dir build-qwen35 -L host --output-on-failure
 ```

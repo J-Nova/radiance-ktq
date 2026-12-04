@@ -12,6 +12,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
 #include "exl3_dense_op.h"
+#include "rad_block_attn_gated_exl3.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -176,14 +177,13 @@ struct Dflash1EXL3 {
     rad_weight      w_qn[MAX_LAYERS] = {}, w_kn[MAX_LAYERS] = {};
     Lin             w_gu[MAX_LAYERS]{}, w_dn[MAX_LAYERS]{};
 
-    rad_op     op_embed_ext = 0;
-    rad_weight emb_w[3] = {};
+    Exl3Embed       embed{};
 
     rad_op op_qsrc = 0, op_cfc = 0, op_cnorm = 0, op_qc = 0, op_crope = 0, op_cstore = 0;
     rad_op op_rep_ck = 0, op_rep_cv = 0, op_rep_k = 0, op_rep_v = 0;
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
 
-    rad_op op_embed = 0, op_embed_ar = 0, op_qh = 0, op_qat = 0, op_qff = 0;
+    rad_op op_qh = 0, op_qat = 0, op_qff = 0;
     rad_op op_anorm[MAX_LAYERS] = {}, op_fnorm[MAX_LAYERS] = {};
     rad_op op_anq[MAX_LAYERS] = {}, op_fnq[MAX_LAYERS] = {};
     rad_op op_qp[MAX_LAYERS] = {}, op_kp[MAX_LAYERS] = {}, op_vp[MAX_LAYERS] = {};
@@ -251,14 +251,14 @@ private:
         if (!weight_enc(b, wn, &e) || e.n_planes <= 0) return RAD_OK;
         const uint32_t dt = e.plane[0].dtype;
         if (dt != RAD_FP4E2M1 && dt != RAD_I8) {
-            fprintf(stderr, "radiance: qwen35_exl3: DFlash linear '%s' is stored %s; convert it with "
+            fprintf(stderr, "radiance: %s: DFlash linear '%s' is stored %s; convert it with "
                             "`rtn codes=fp4_e2m1 group=32 scale=e8m0` (or `codes=i8 group=128 scale=f16 clamp=sym`)\n",
-                    wn, rad_dtype_name(dt));
+                    exl3_log_tag(), wn, rad_dtype_name(dt));
             return RAD_E_DTYPE;
         }
         if (l.i8 != i8) {
-            fprintf(stderr, "radiance: qwen35_exl3: DFlash linear '%s' (%s) does not match fc (%s)\n",
-                    wn, l.i8 ? "w8a8" : "MXFP4", i8 ? "w8a8" : "MXFP4");
+            fprintf(stderr, "radiance: %s: DFlash linear '%s' (%s) does not match fc (%s)\n",
+                    exl3_log_tag(), wn, l.i8 ? "w8a8" : "MXFP4", i8 ? "w8a8" : "MXFP4");
             return RAD_E_DTYPE;
         }
         return RAD_OK;
@@ -310,8 +310,8 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
     Geom dg{};
     RAD_ARCH_TRY(drafter_geom(dg, trunk, meta, "DFlash", /*kv_repl_ok=*/true));
     if (rad_meta_geti(meta, "draft.hidden_size", dg.n_embd) != dg.n_embd) {
-        fprintf(stderr, "radiance: qwen35_exl3: drafter width %lld does not match target %lld\n",
-                (long long)rad_meta_geti(meta, "draft.hidden_size", 0), (long long)dg.n_embd);
+        fprintf(stderr, "radiance: %s: drafter width %lld does not match target %lld\n",
+                exl3_log_tag(), (long long)rad_meta_geti(meta, "draft.hidden_size", 0), (long long)dg.n_embd);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -321,25 +321,25 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
     const double omul = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
     const double scap = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
     if (omul != 1.0 || scap != 0.0) {
-        fprintf(stderr, "radiance: qwen35_exl3: DFlash checkpoint scales draft logits by %g "
-                        "and soft-caps at %g; neither is implemented\n", omul, scap);
+        fprintf(stderr, "radiance: %s: DFlash checkpoint scales draft logits by %g "
+                        "and soft-caps at %g; neither is implemented\n", exl3_log_tag(), omul, scap);
         return RAD_E_UNSUPPORTED;
     }
     const long long trained = dflash_block(meta);
     if (trained < 2) {
-        fprintf(stderr, "radiance: qwen35_exl3: DFlash checkpoint states no block_size\n");
+        fprintf(stderr, "radiance: %s: DFlash checkpoint states no block_size\n", exl3_log_tag());
         return RAD_E_FORMAT;
     }
     if ((long long)ctx->max_spec + 1 != trained) {
-        fprintf(stderr, "radiance: qwen35_exl3: DFlash drafter trained at block_size %lld (%lld drafts), "
+        fprintf(stderr, "radiance: %s: DFlash drafter trained at block_size %lld (%lld drafts), "
                         "but serve asks for %d\n",
-                trained, trained - 1, ctx->max_spec);
+                exl3_log_tag(), trained, trained - 1, ctx->max_spec);
         return RAD_E_UNSUPPORTED;
     }
     dc.block = trained;
     if (dg.n_layer > MAX_LAYERS) {
-        fprintf(stderr, "radiance: qwen35_exl3: DFlash drafter has %lld layers (max %d)\n",
-                (long long)dg.n_layer, MAX_LAYERS);
+        fprintf(stderr, "radiance: %s: DFlash drafter has %lld layers (max %d)\n",
+                exl3_log_tag(), (long long)dg.n_layer, MAX_LAYERS);
         return RAD_E_UNSUPPORTED;
     }
     {
@@ -348,8 +348,8 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
         if (lt) {
             RAD_ARCH_TRY(parse_layer_kinds("qwen35", lt, {"full_attention"}, "sliding_attention", &full));
             if ((int64_t)full.size() != dg.n_layer) {
-                fprintf(stderr, "radiance: qwen35_exl3: draft.layer_types names %zu layers, expected %lld\n",
-                        full.size(), (long long)dg.n_layer);
+                fprintf(stderr, "radiance: %s: draft.layer_types names %zu layers, expected %lld\n",
+                        exl3_log_tag(), full.size(), (long long)dg.n_layer);
                 return RAD_E_INVAL;
             }
         } else {
@@ -364,7 +364,8 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
             dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
                                       rad_meta_geti(meta, "draft.sliding_window", 0));
             if (!rad_meta_geti(meta, "draft.use_sliding_window", 1) || dc.window <= 0) {
-                fprintf(stderr, "radiance: qwen35_exl3: DFlash drafter names sliding layers without window\n");
+                fprintf(stderr, "radiance: %s: DFlash drafter names sliding layers without window\n",
+                        exl3_log_tag());
                 return RAD_E_INVAL;
             }
             dc.causal = rad_meta_geti(meta, "draft.dflash_config.causal",
@@ -372,8 +373,8 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
         }
     }
     if (!head_sharded(dg) && dg.world > 1) {
-        fprintf(stderr, "radiance: qwen35_exl3: vocabulary (%lld) does not split into 16-row blocks "
-                        "over %d ranks\n", (long long)dg.n_vocab_all, dg.world);
+        fprintf(stderr, "radiance: %s: vocabulary (%lld) does not split into 16-row blocks "
+                        "over %d ranks\n", exl3_log_tag(), (long long)dg.n_vocab_all, dg.world);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -407,7 +408,8 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
     drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id",
                                                 rad_meta_geti(meta, "draft.mask_token_id", -1));
     if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: qwen35_exl3: DFlash checkpoint declares no mask_token_id\n");
+        fprintf(stderr, "radiance: %s: DFlash checkpoint declares no mask_token_id\n",
+                exl3_log_tag());
         return RAD_E_FORMAT;
     }
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
@@ -422,7 +424,7 @@ inline int Dflash1EXL3::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
              (long long)dg.n_layer, t.base_layer, t.base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim, (long long)dg.n_ff,
              (long long)t.n_taps, (long long)dc.block, (long long)dc.steps(), hkind,
-             df->op_embed_ext ? "embed_exl3i" : "embed_lookup");
+             df->embed.tok_m ? "embed_exl3i" : "embed_lookup");
     return RAD_OK;
 }
 
@@ -492,6 +494,12 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         w.unary = decl_b(b, nm.f("df_unary"), RAD_F32, {srows, 1});
     }
     w.tokens = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {srows, 1});
+    if (!w_hnorm || !w_norm || !w.srcq || !w.srcs || !w.c || !w.cq || !w.cs || !w.ck || !w.cv ||
+        !w.x || !w.h || !w.hq || !w.hs || !w.q || !w.k || !w.v || !w.attn || !w.atq || !w.ats ||
+        !w.gate_up || !w.ffn || !w.ffq || !w.ffs || !w.sel_h || !w.dlog || !w.unary || !w.tokens ||
+        (rep > 1 && (!w.ck4 || !w.cv4 || !w.k4 || !w.v4)) ||
+        (sharded && (!w.cand || !w.dpair || !w.dgath)))
+        return RAD_E_INVAL;
 
     const bool kv_spanned = g.world > g.n_head_kv_all;
     const int64_t kv_lo = kv_spanned ? g.kv_off : 0;
@@ -516,6 +524,7 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, gl);
         w_kn[i]    = decl_w(b, nm.f("dflash.blk.%d.attn_k_norm.weight", i), RAD_F32, {g.head_dim},
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, gl);
+        if (!w_anorm[i] || !w_fnorm[i] || !w_qn[i] || !w_kn[i]) return RAD_E_INVAL;
         RAD_ARCH_TRY(w_q[i].declare(b, nm, nm.f("dflash.blk.%d.attn_q", i), qd, g.n_embd,
                                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, gl,
                                     { nm.ckpt("%s.layers.%d.self_attn.q_proj.weight", ck, i) }));
@@ -549,8 +558,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         const int64_t hi[4] = { crows, crows, qrows, qrows };
         for (int k = 0; k < 4; ++k)
             if (hi[k] > 64 && ns[k] % 256) {
-                fprintf(stderr, "radiance: qwen35_exl3: DFlash int8 linear is %lld rows per rank; "
-                                "w8a8 prefill requires multiples of 256\n", (long long)ns[k]);
+                fprintf(stderr, "radiance: %s: DFlash int8 linear is %lld rows per rank; "
+                                "w8a8 prefill requires multiples of 256\n", exl3_log_tag(), (long long)ns[k]);
                 return RAD_E_UNSUPPORTED;
             }
     }
@@ -614,41 +623,9 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                       RAD_NOWEIGHTS),
                   {rep > 1 ? w.ck4 : w.ck, rep > 1 ? w.cv4 : w.cv}, {});
 
-    if (t.tok_m > 0) {
-        if (cfg.escale != 1.0) {
-            fprintf(stderr, "radiance: qwen35_exl3: embed_exl3i takes no input_embedding_scale (%g)\n",
-                    cfg.escale);
-            return RAD_E_UNSUPPORTED;
-        }
-        emb_w[0] = t.w_tok;
-        emb_w[1] = t.w_tok_suh;
-        emb_w[2] = t.w_tok_svh;
-        op_embed = rw(b, RAD_OP(b, "embed_exl3i",
-                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_embd", g.n_embd),
-                                    RAD_INT("n_vocab", g.n_vocab_all), RAD_INT("m", t.tok_m),
-                                    RAD_STR("codebook", exl3i_codebook_name(t.tok_cb)),
-                                    RAD_INT("r16", t.tok_r16)),
-                         emb_w, 3),
-                     {}, {w.x});
-        if (!op_embed) return RAD_E_INVAL;
-        op_embed_ext = op_embed;
-    } else if (cfg.escale != 1.0) {
-        op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_embd", g.n_embd),
-                                    RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                    RAD_INT("vocab_offset", g.vocab_off), RAD_F64("mult", cfg.escale)),
-                         RAD_WEIGHTS(w_tok)),
-                     {}, {w.x});
-    } else {
-        op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n_embd", g.n_embd),
-                                    RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                    RAD_INT("vocab_offset", g.vocab_off)),
-                         RAD_WEIGHTS(w_tok)),
-                     {}, {w.x});
-    }
-    if (g.world > 1 && !op_embed_ext)
-        op_embed_ar = decl_all_reduce_exact(b, g, w.x, g.n_embd, qrows, g.dtype);
+    RAD_ARCH_TRY(embed.declare(b, g, qrows, w.x, t.tok_m > 0 ? t.w_tok : w_tok,
+                               0, 0, 0, t.w_tok_suh, t.w_tok_svh,
+                               t.tok_m, t.tok_cb, t.tok_r16, /*with_media*/ false, cfg.escale));
 
     op_qh  = decl_quant(b, qrows, g.n_embd, w.h, w.hq, w.hs);
     op_qat = decl_quant(b, qrows, qd, w.attn, w.atq, w.ats);
@@ -780,7 +757,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                            he.plane[0].dtype == RAD_BF16;
 
     if (known && !head_fp8 && !head_i8 && !head_u2_e && !head_bf16) {
-        fprintf(stderr, "radiance: qwen35_exl3: '%s' has an unsupported encoding for DFlash draft_head\n", dhn);
+        fprintf(stderr, "radiance: %s: '%s' has an unsupported encoding for DFlash draft_head\n",
+                exl3_log_tag(), dhn);
         return RAD_E_DTYPE;
     }
 
@@ -790,8 +768,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
 
     if (head_u2) {
         if (g.n_vocab % 16 || g.n_embd % RAD_SCALE_GROUP) {
-            fprintf(stderr, "radiance: qwen35_exl3: 2-bit draft_head [%lld, %lld] requires 16-row tiles "
-                            "and %d-column groups\n", (long long)g.n_vocab, (long long)g.n_embd, RAD_SCALE_GROUP);
+            fprintf(stderr, "radiance: %s: 2-bit draft_head [%lld, %lld] requires 16-row tiles "
+                            "and %d-column groups\n", exl3_log_tag(), (long long)g.n_vocab, (long long)g.n_embd, RAD_SCALE_GROUP);
             return RAD_E_INVAL;
         }
         w_dh.w = decl_view(b, dhn, nullptr, "codes", RAD_U2, { g.n_vocab, g.n_embd },
@@ -803,6 +781,7 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         w.selq = decl_b(b, nm.f("df_selq"), RAD_I8,  {srows, g.n_embd});
         w.sels = decl_b(b, nm.f("df_sels"), RAD_F32, {srows, 1});
         w.dsum = decl_b(b, nm.f("df_dsum"), RAD_F32, {g.n_embd / RAD_SCALE_GROUP, spad});
+        if (!w.selq || !w.sels || !w.dsum) return RAD_E_INVAL;
         op_qsel = rw(b, RAD_OP(b, "quant_act_i8",
                           RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", g.n_embd),
                                      RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype)),
@@ -813,8 +792,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
     } else if (q_head) {
         if ((head_fp8 && (g.n_vocab % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP)) ||
             (head_i8  && (g.n_vocab % 16 || g.n_embd % RAD_SCALE_GROUP))) {
-            fprintf(stderr, "radiance: qwen35_exl3: 8-bit draft_head [%lld, %lld] is misaligned\n",
-                    (long long)g.n_vocab, (long long)g.n_embd);
+            fprintf(stderr, "radiance: %s: 8-bit draft_head [%lld, %lld] is misaligned\n",
+                    exl3_log_tag(), (long long)g.n_vocab, (long long)g.n_embd);
             return RAD_E_INVAL;
         }
         w_dh.i8 = head_i8;
@@ -833,6 +812,7 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         w.selq = decl_b(b, nm.f("df_selq"), head_i8 ? RAD_I8 : RAD_F8E4M3, {srows, g.n_embd});
         w.sels = decl_b(b, nm.f("df_sels"), RAD_F32,
                         {srows, head_i8 ? 1 : scale_groups(g.n_embd)});
+        if (!w.selq || !w.sels) return RAD_E_INVAL;
         op_qsel = rw(b, RAD_OP(b, head_i8 ? "quant_act_i8" : "quant_act_fp8",
                          RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", g.n_embd),
                                     RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype)),
@@ -852,8 +832,9 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
         if (!t.wt_head) return RAD_E_INVAL;
         if (t.wt_head->is_exl3) {
             if (t.wt_head->r16 || t.wt_head->replicated) {
-                fprintf(stderr, "radiance: qwen35_exl3: output.weight is R16-permuted (or replicated) "
-                                "and cannot serve as DFlash draft_head without dflash.draft_head.weight\n");
+                fprintf(stderr, "radiance: %s: output.weight is R16-permuted (or replicated) "
+                                "and cannot serve as DFlash draft_head without dflash.draft_head.weight\n",
+                        exl3_log_tag());
                 return RAD_E_UNSUPPORTED;
             }
             wt_trunk_head = *t.wt_head;
@@ -880,7 +861,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                     {w.dlog}, {w.cand, w.unary, w.dpair});
         op_dgather = rw(b, RAD_OP(b, "all_gather",
                            RAD_PARAMS(RAD_INT("world_size", g.world),
-                                      RAD_INT("numel", srows * kTopR * 2), RAD_STR("dtype", "f32"),
+                                      RAD_RANGE("numel", kTopR * 2, srows * kTopR * 2),
+                                      RAD_STR("dtype", "f32"),
                                       RAD_INT("row", kTopR * 2)),
                            RAD_NOWEIGHTS),
                        {w.dpair}, {w.dgath});
@@ -890,7 +872,8 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                         RAD_NOWEIGHTS),
                     {w.dgath}, {w.tokens});
         if (!op_pick) {
-            fprintf(stderr, "radiance: qwen35_exl3: sharded draft head requires `pair_argmax`\n");
+            fprintf(stderr, "radiance: %s: sharded draft head requires `pair_argmax`\n",
+                    exl3_log_tag());
             return RAD_E_UNSUPPORTED;
         }
     } else {
@@ -899,6 +882,21 @@ inline int Dflash1EXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                    RAD_INT("R", 1), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {w.dlog}, {w.tokens, w.unary});
+    }
+
+    if (!op_qsrc || !op_cfc || !op_cnorm || !op_qc || !op_crope || !op_cstore ||
+        !op_qh || !op_qat || !op_qff || !op_qrope || !op_krope || !op_store || !op_act ||
+        !op_add || !op_final || !op_gather || !op_head || !op_topk ||
+        (any_swa && !op_attn_swa) || (any_full && !op_attn_full) ||
+        (rep > 1 && (!op_rep_ck || !op_rep_cv || !op_rep_k || !op_rep_v)) ||
+        ((head_u2 || q_head) && !op_qsel) ||
+        (g.world > 1 && !op_ar) || (sharded && !op_dgather))
+        return RAD_E_INVAL;
+    for (int64_t l = 0; l < g.n_layer; ++l) {
+        const int i = (int)l;
+        if (!op_ck[i] || !op_cv[i] || !op_cknorm[i] || !op_anorm[i] || !op_qp[i] || !op_kp[i] ||
+            !op_vp[i] || !op_qn[i] || !op_kn[i] || !op_op[i] || !op_fnorm[i] || !op_gu[i] || !op_dn[i])
+            return RAD_E_INVAL;
     }
     return RAD_OK;
 }
@@ -938,13 +936,7 @@ inline void Dflash1EXL3::step(RadCtx* c, const RadBatch* batch) const {
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
     const int32_t* used  = kvb ? kvb->seqused      : nullptr;
 
-    if (op_embed_ext)
-        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(emb_w[0]),
-                    RAD_W(emb_w[1]), RAD_W(emb_w[2]), brows(w.x, T));
-    else
-        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.x, T));
-    if (op_embed_ar)
-        RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.x, T), RAD_NONE);
+    embed.step(c, batch, T);
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -1026,7 +1018,7 @@ inline void Dflash1EXL3::step(RadCtx* c, const RadBatch* batch) const {
     if (sharded) {
         RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
                     brows(w.dpair, S));
-        RAD_ISSUE(c, op_dgather, brows(w.dpair, S), brows(w.dgath, S));
+        RAD_ISSUE_N(c, op_dgather, S * kTopR * 2, brows(w.dpair, S), brows(w.dgath, S));
         RAD_ISSUE_N(c, op_pick, S, brows(w.dgath, S), brows(w.tokens, S), RAD_NONE);
     } else {
         RAD_ISSUE_N(c, op_topk, S, brows(w.dlog, S), brows(w.tokens, S), brows(w.unary, S),

@@ -1186,6 +1186,109 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
+    def test_ornith_dflash_vision_recipes(self):
+        level_bases = [
+            "model.language_model.layers.0.self_attn.q_proj",
+            "model.language_model.layers.0.self_attn.k_proj",
+            "model.language_model.layers.0.self_attn.v_proj",
+            "model.language_model.layers.0.self_attn.o_proj",
+            "model.language_model.layers.1.linear_attn.in_proj_qkv",
+            "model.language_model.layers.1.linear_attn.in_proj_z",
+            "model.language_model.layers.1.linear_attn.out_proj",
+            "model.language_model.layers.1.mlp.experts.0.gate_proj",
+            "model.language_model.layers.1.mlp.experts.0.up_proj",
+            "model.language_model.layers.1.mlp.experts.0.down_proj",
+            "lm_head",
+        ]
+        level_tensors = [t for b in level_bases for t in _roles(b)]
+        trunk_and_vit_ckpt = [
+            "lm_head.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.1.linear_attn.norm.weight",
+            "model.language_model.layers.1.linear_attn.conv1d.weight",
+            "model.language_model.layers.1.linear_attn.A_log",
+            "model.language_model.layers.1.linear_attn.dt_bias",
+            "model.language_model.layers.1.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.1.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.1.mlp.gate.weight",
+            "model.language_model.layers.1.mlp.shared_expert.gate_proj.weight",
+            "model.language_model.layers.1.mlp.shared_expert.up_proj.weight",
+            "model.language_model.layers.1.mlp.shared_expert.down_proj.weight",
+            "model.language_model.layers.1.mlp.shared_expert_gate.weight",
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.patch_embed.proj.bias",
+            "model.visual.pos_embed.weight",
+            "model.visual.blocks.0.norm1.weight",
+            "model.visual.blocks.0.norm1.bias",
+            "model.visual.blocks.0.attn.qkv.weight",
+            "model.visual.blocks.0.attn.qkv.bias",
+            "model.visual.blocks.0.attn.proj.weight",
+            "model.visual.blocks.0.attn.proj.bias",
+            "model.visual.blocks.0.norm2.weight",
+            "model.visual.blocks.0.norm2.bias",
+            "model.visual.blocks.0.mlp.linear_fc1.weight",
+            "model.visual.blocks.0.mlp.linear_fc1.bias",
+            "model.visual.blocks.0.mlp.linear_fc2.weight",
+            "model.visual.blocks.0.mlp.linear_fc2.bias",
+            "model.visual.merger.norm.weight",
+            "model.visual.merger.norm.bias",
+            "model.visual.merger.linear_fc1.weight",
+            "model.visual.merger.linear_fc1.bias",
+            "model.visual.merger.linear_fc2.weight",
+            "model.visual.merger.linear_fc2.bias",
+            "draft.fc.weight",
+            "draft.layers.0.self_attn.q_proj.weight",
+            "draft.layers.0.self_attn.k_proj.weight",
+            "draft.layers.0.self_attn.v_proj.weight",
+            "draft.layers.0.self_attn.o_proj.weight",
+            "draft.layers.0.mlp.gate_proj.weight",
+            "draft.layers.0.mlp.up_proj.weight",
+            "draft.layers.0.mlp.down_proj.weight",
+        ]
+        vision_rules = [
+            "v.patch.weight", "v.patch.bias", "v.pos.weight",
+            "v.blk.*.norm1.weight", "v.blk.*.norm1.bias",
+            "v.blk.*.qkv.weight", "v.blk.*.qkv.bias",
+            "v.blk.*.proj.weight", "v.blk.*.proj.bias",
+            "v.blk.*.norm2.weight", "v.blk.*.norm2.bias",
+            "v.blk.*.fc1.weight", "v.blk.*.fc1.bias",
+            "v.blk.*.fc2.weight", "v.blk.*.fc2.bias",
+            "v.merger.norm.weight", "v.merger.norm.bias",
+            "v.merger.fc1.weight", "v.merger.fc1.bias",
+            "v.merger.fc2.weight", "v.merger.fc2.bias",
+        ]
+        cases = [
+            ("ornith-15-35b-a3b-exl3-k4-df.recipe", False),
+            ("ornith-15-35b-a3b-exl3-k4-df2.recipe", True),
+            ("ornith-15-122b-exl3-k4-df2.recipe", True),
+        ]
+        for fname, is_df2 in cases:
+            recipe = RECIPES_DIR / fname
+            text = recipe.read_text(encoding="utf-8")
+            self.assertNotIn("data/", text, fname)
+            self.assertNotIn("plugin/", text, fname)
+            for vr in vision_rules:
+                self.assertIn(vr, text, f"{fname} missing {vr}")
+            if is_df2:
+                self.assertFalse(
+                    any(line.lstrip().startswith("dflash.rerank_head.weight") for line in text.splitlines()),
+                    f"{fname} should not carry dflash.rerank_head.weight",
+                )
+            with tempfile.TemporaryDirectory() as tmp:
+                lvl, ckpt = _write_pair(tmp, level_tensors, trunk_and_vit_ckpt)
+                res = _run_cli("--recipe", str(recipe), lvl, ckpt)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("layout:     qwen35\n", res.stdout)
+            self.assertIn("v.patch.weight                    cast   ->   1 tensor(s) from the checkpoint", res.stdout)
+            self.assertIn("v.merger.fc2.bias                 cast   ->   1 tensor(s) from the checkpoint", res.stdout)
+            self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+            self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
