@@ -217,13 +217,43 @@ bool parse_npy_i64_bytes(const std::string& path, const std::string& t, std::vec
     const std::string h = t.substr(0, off);
     const bool i8 = h.find("'<i8'") != std::string::npos;
     const bool i4 = h.find("'<i4'") != std::string::npos;
-    if ((!i8 && !i4) || h.find("'fortran_order': False") == std::string::npos) {
-        *why = path + ": not a C-order int64 / int32 vector";
+    auto find_1d_shape = [](const std::string& hdr, uint64_t* out_len) -> bool {
+        size_t pos = hdr.find("'shape'");
+        if (pos == std::string::npos) pos = hdr.find("\"shape\"");
+        if (pos == std::string::npos) return false;
+        pos += 7;
+        while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t')) ++pos;
+        if (pos >= hdr.size() || hdr[pos] != ':') return false;
+        ++pos;
+        while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t')) ++pos;
+        if (pos >= hdr.size() || hdr[pos] != '(') return false;
+        ++pos;
+        while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t')) ++pos;
+        if (pos >= hdr.size() || hdr[pos] < '0' || hdr[pos] > '9') return false;
+        uint64_t len = 0;
+        while (pos < hdr.size() && hdr[pos] >= '0' && hdr[pos] <= '9') {
+            const uint64_t d = (uint64_t)(hdr[pos] - '0');
+            if (len > (std::numeric_limits<uint64_t>::max() - d) / 10ull) return false;
+            len = len * 10ull + d;
+            ++pos;
+        }
+        while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t')) ++pos;
+        if (pos >= hdr.size() || hdr[pos] != ',') return false;
+        ++pos;
+        while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\t')) ++pos;
+        if (pos >= hdr.size() || hdr[pos] != ')') return false;
+        *out_len = len;
+        return true;
+    };
+    uint64_t shape_len = 0;
+    if ((!i8 && !i4) || h.find("'fortran_order': False") == std::string::npos ||
+        !find_1d_shape(h, &shape_len)) {
+        *why = path + ": not a C-order 1D int64 / int32 vector";
         return false;
     }
     const size_t es = i8 ? 8 : 4;
-    if ((t.size() - off) % es != 0) {
-        *why = path + ": truncated .npy payload";
+    if ((t.size() - off) % es != 0 || (uint64_t)((t.size() - off) / es) != shape_len) {
+        *why = path + ": truncated or mismatched .npy payload";
         return false;
     }
     const size_t n = (t.size() - off) / es;
@@ -366,7 +396,9 @@ Source* Source::open(const std::string& dir, std::string* why) {
         }
         s->where_.reserve(wm->obj.size());
         for (const auto& kv : wm->obj) {
-            if (kv.second.kind != Json::Str || kv.second.str.find('/') != std::string::npos) {
+            if (kv.second.kind != Json::Str || kv.second.str.empty() ||
+                kv.second.str == "." || kv.second.str == ".." ||
+                kv.second.str.find('/') != std::string::npos) {
                 if (why)
                     *why = index + ": weight_map['" + kv.first +
                            "'] is not a file in the directory";

@@ -831,5 +831,81 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res_l.stdout)
 
 
+    def test_single_shard_safetensors_and_exl3i_option_checks(self):
+        def write_single_shard(path, tensor_names):
+            hdr = {"__metadata__": {"format": "pt"}}
+            for name in tensor_names:
+                hdr[name] = {"dtype": "F16", "shape": [1], "data_offsets": [0, 0]}
+            hdr_bytes = json.dumps(hdr).encode("utf-8")
+            Path(path).write_bytes(len(hdr_bytes).to_bytes(8, "little") + hdr_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl_dir = Path(tmp) / "level"
+            ckpt_dir = Path(tmp) / "ckpt"
+            lvl_dir.mkdir()
+            ckpt_dir.mkdir()
+            write_single_shard(
+                lvl_dir / "model.safetensors",
+                _roles("model.layers.0.self_attn.q_proj") + _roles("lm_head"),
+            )
+            write_single_shard(
+                ckpt_dir / "model.safetensors",
+                [
+                    "model.embed_tokens.weight",
+                    "model.norm.weight",
+                    "model.layers.0.input_layernorm.weight",
+                ],
+            )
+            recipe = Path(tmp) / "ric.recipe"
+            recipe.write_text(
+                "\n".join(
+                    [
+                        "blk.*.attn_q.weight exl3i src=<level> codebook=mad rate=4 rows=natural strict_stamp=0",
+                        "output.weight exl3i src=<level> codebook=mad",
+                        "blk.*.attn_norm.weight cast dtype=f32",
+                        "token_embd.weight cast dtype=bf16",
+                        "output_norm.weight cast dtype=f32",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--recipe", str(recipe), str(lvl_dir), str(ckpt_dir))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("layout:     ricursive\n", res.stdout)
+            self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+            self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+
+            bad_cb = Path(tmp) / "bad_cb.recipe"
+            bad_cb.write_text("output.weight exl3i src=<level>\n", encoding="utf-8")
+            res_cb = _run_cli("--recipe", str(bad_cb), str(lvl_dir), str(ckpt_dir))
+            self.assertNotEqual(res_cb.returncode, 0)
+            self.assertIn("codebook=mad", res_cb.stderr)
+
+            bad_cb2 = Path(tmp) / "bad_cb2.recipe"
+            bad_cb2.write_text("output.weight exl3i src=<level> codebook=other\n", encoding="utf-8")
+            res_cb2 = _run_cli("--recipe", str(bad_cb2), str(lvl_dir), str(ckpt_dir))
+            self.assertNotEqual(res_cb2.returncode, 0)
+            self.assertIn("codebook=mad", res_cb2.stderr)
+
+            bad_opt = Path(tmp) / "bad_opt.recipe"
+            bad_opt.write_text(
+                "output.weight exl3i src=<level> codebook=mad bogus=1\n",
+                encoding="utf-8",
+            )
+            res_opt = _run_cli("--recipe", str(bad_opt), str(lvl_dir), str(ckpt_dir))
+            self.assertNotEqual(res_opt.returncode, 0)
+            self.assertIn("unknown exl3i option", res_opt.stderr)
+
+            bad_empty_src = Path(tmp) / "bad_empty_src.recipe"
+            bad_empty_src.write_text(
+                "output.weight exl3i src= codebook=mad\n",
+                encoding="utf-8",
+            )
+            res_empty_src = _run_cli("--recipe", str(bad_empty_src), str(lvl_dir), str(ckpt_dir))
+            self.assertNotEqual(res_empty_src.returncode, 0)
+            self.assertIn("src=", res_empty_src.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

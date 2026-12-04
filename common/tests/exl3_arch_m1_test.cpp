@@ -12,10 +12,13 @@
 #include <arch/rad_arch.h>
 #include "exl3i_encoding.h"
 #include "exl3_dense_op.h"
+#include "exl3_fuse.h"
+#include "rad_block_mlp_exl3.h"
 #include "rad_block_moe_q_exl3.h"
 #include "../../plugins/hyv4flash_exl3/hyv4flash_moe.h"
 
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -186,6 +189,31 @@ static void test_decl_exl3_weight_span_row_parts() {
                                                 RAD_SHARD_ROW, rad::arch::grp_layer(2),
                                                 RAD_MAX_ROW_PARTS + 1, parts_many,
                                                 &w, 4, 0, 128, 768) == RAD_E_INVAL);
+        /* M1 hardening: world == 1 spanned, non-positive dims, 128-row Hadamard alignment, overflow */
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 2, parts_256,
+                                                &w, 1, 0, 256, 768) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 0, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(2), 0, nullptr,
+                                                &w, 1) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b, "blk.2.ffn_gate_up_shexp.weight", 512, 0,
+                                                RAD_SHARD_COL, rad::arch::grp_layer(2), 0, nullptr,
+                                                &w, 1) == RAD_E_INVAL);
+        const int64_t parts_64[2] = { 64, 64 };
+        RadEncoding enc_128{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 256, 2560, &enc_128) == RAD_OK);
+        RadBuilder b_row{};
+        b_row.encs.push_back({ "blk.4.ffn_gate_up_shexp.weight", enc_128 });
+        assert(rad::exl3::decl_exl3_weight_span(&b_row, "blk.4.ffn_gate_up_shexp.weight", 128, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(4), 2, parts_64,
+                                                &w, 2, 0, 64, 128) == RAD_E_SHAPE);
+        const int64_t parts_big[2] = { INT64_MAX, 128 };
+        assert(rad::exl3::decl_exl3_weight_span(&b_row, "blk.4.ffn_gate_up_shexp.weight", 128, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(4), 2, parts_big,
+                                                &w, 2, 0, INT64_MAX, INT64_MAX) == RAD_E_INVAL);
+        assert(rad::exl3::decl_exl3_weight_span(&b_row, "blk.4.ffn_gate_up_shexp.weight", INT64_MAX, 2560,
+                                                RAD_SHARD_ROW, rad::arch::grp_layer(4), 0, nullptr,
+                                                &w, 2) == RAD_E_INVAL);
     }
     std::printf("  -> OK\n");
 }
@@ -1286,7 +1314,7 @@ static void test_moe_exl3i_width_sharded() {
     expect_refusal(256, false, true, RAD_E_UNSUPPORTED);
     expect_refusal(192, false, false, RAD_E_INVAL);
     {
-        RadBuilder b = make_gated_builder(8, 768, 512);
+        RadBuilder b = make_gated_builder(8, 1024, 512);
         Names nm;
         Geom g{};
         g.n_embd = 512; g.max_tok = 16; g.dtype = "bf16"; g.w_bf16 = true; g.world = 4; g.rank = 0;
@@ -1417,6 +1445,293 @@ static void test_moe_gather_q8() {
     std::printf("  -> OK\n");
 }
 
+static void test_m1_hardening_contracts() {
+    std::printf("[TEST] Checking M1 hardening contracts (Exl3Aq, exl3_fuse, MlpEXL3, Exl3iMoeBank, MoeQEXL3)...\n");
+    using namespace rad::arch;
+    using namespace rad::exl3;
+
+    /* 1. Exl3Aq::declare bounds, Exl3Aq::issue add=true guard, and aq_plane bounds */
+    {
+        const int64_t M = EXL3I_AQ_MIN_ROWS;
+        RadEncoding enc{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 0, 256, 256, &enc) == RAD_OK);
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.attn_q.weight", enc });
+        const rad_buf x = decl_b(&b, "x", RAD_BF16, { M, 256 });
+        const rad_buf y = decl_b(&b, "y", RAD_BF16, { M, 256 });
+        const rad_buf res = decl_b(&b, "res", RAD_BF16, { M, 256 });
+        const rad_weight w_norm = decl_w(&b, "blk.0.attn_norm.weight", RAD_F32, { 256 },
+                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        Exl3DenseWeight wt{};
+        assert(decl_exl3_weight(&b, "blk.0.attn_q.weight", 256, 256, RAD_SHARD_NONE, grp_layer(0), 0, nullptr, &wt) == RAD_OK);
+        /* Force a8g128 path for Exl3Aq without metadata file */
+        std::snprintf(wt.act, sizeof wt.act, "a8g128");
+        Exl3AqBuf ab{};
+        ab.name = "aq";
+        ab.rows = M;
+        ab.width = exl3_aq_row_width({ { 256, 1 } });
+        ab.name_xb = "aq_xb";
+        ab.rows_xb = EXL3I_AQ_XB_ISSUE_ROWS;
+        ab.width_xb = exl3_aq_xb_row_width({ { 256, 1 } });
+
+        Exl3Aq aq{};
+        assert(aq.declare(nullptr, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab, x, 0, w_norm, 0) == RAD_E_INVAL);
+        assert(aq.declare(&b, 0, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab, x, 0, w_norm, 0) == RAD_E_INVAL);
+        assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab, x, 0, 0, 0) == RAD_E_INVAL);
+        Exl3AqBuf ab_small = ab;
+        ab_small.rows = M - 1;
+        assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab_small, x, 0, w_norm, 0) == RAD_E_INVAL);
+        ab_small = ab;
+        ab_small.width = 1;
+        assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab_small, x, 0, w_norm, 0) == RAD_E_INVAL);
+        ab_small = ab;
+        ab_small.width_xb = 1;
+        assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab_small, x, 0, w_norm, 0) == RAD_E_INVAL);
+
+        assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab, x, 0, w_norm, 0) == RAD_OK);
+        assert(aq.op != 0);
+        assert(!aq.xb_at(0) && !aq.xb_at(-1));
+        assert(!aq.takes(0) && !aq.takes(-1));
+        assert(!aq.res_at(0) && !aq.res_at(-1));
+        assert(aq.xb_at(1) && aq.takes(1) && aq.takes(M));
+        assert(decl_exl3_proj(&b, M, 256, 256, "bf16", wt, x, y, &aq, -1) == 0);
+        assert(decl_exl3_proj(&b, M, 256, 256, "bf16", wt, x, y, &aq, 1) == 0);
+        const rad_op proj = decl_exl3_proj(&b, M, 256, 256, "bf16", wt, x, y, &aq, 0);
+        assert(proj != 0);
+
+        RadCtx c{};
+        auto k = rad_fake::kit(b, { (int)M }, {});
+        c.b = &b; c.batch = &k->b;
+        /* declare_res not yet called -> add=true must return nullptr instead of issuing op=0 */
+        assert(aq.issue(&c, 0, false) == nullptr);
+        assert(aq.issue(&c, -1, false) == nullptr);
+        assert(aq.issue(&c, M, true) == nullptr);
+        assert(aq.issue(&c, 1, true) == nullptr);
+        assert(c.issues.empty());
+        aq.declare_res(&b, res);
+        assert(!aq.res_at(0) && aq.res_at(1) && aq.res_at(M));
+        const Exl3Aq* used = aq.issue(&c, M, true);
+        assert(used == &aq);
+        assert(c.issues.size() == 1 && c.issues[0].n == M);
+        issue_exl3_proj_rows(&c, proj, M, 0, wt, x, 256, y, 256, used);
+        assert(c.issues.size() == 2 && c.issues[1].n == M);
+        const Exl3Aq* used_xb = aq.issue(&c, 1, true);
+        assert(used_xb == &aq);
+        assert(c.issues.size() == 3 && c.issues[2].n == 1);
+
+        /* R16 + world > 1 shape check must validate declared shape before replication override */
+        RadEncoding enc_r16{};
+        assert(exl3i_encoding_make_r16(48, EXL3I_CB_MAD, 0, 512, 256, &enc_r16) == RAD_OK);
+        RadBuilder b_r16{};
+        b_r16.encs.push_back({ "output.weight", enc_r16 });
+        Exl3DenseWeight wt_r16{};
+        assert(decl_exl3_weight(&b_r16, "output.weight", 256, 128, RAD_SHARD_ROW, grp_model(),
+                                0, nullptr, &wt_r16, 2) == RAD_E_SHAPE);
+        assert(decl_exl3_weight(&b_r16, "output.weight", 128, 256, RAD_SHARD_ROW, grp_model(),
+                                0, nullptr, &wt_r16, 2) == RAD_E_SHAPE);
+        assert(decl_exl3_weight(&b_r16, "output.weight", 256, 256, RAD_SHARD_ROW, grp_model(),
+                                0, nullptr, &wt_r16, 2) == RAD_OK);
+        assert(wt_r16.r16 == 1 && wt_r16.replicated);
+    }
+
+    /* 2. exl3_fuse.h hoisted helpers and RAD_ISSUE_N band sizing */
+    {
+        RadBuilder b{};
+        Geom g{};
+        g.n_embd = 256; g.max_tok = 8; g.world = 2; g.dtype = "bf16"; g.eps = 1e-6; g.wadd = 0.0;
+        const rad_buf x = decl_b(&b, "x", RAD_BF16, { 8, 256 });
+        const rad_buf h = decl_b(&b, "h", RAD_BF16, { 8, 256 });
+        const rad_buf dst = decl_b(&b, "dst", RAD_BF16, { 8, 256 });
+        const rad_weight w_n = decl_w(&b, "norm.w", RAD_F32, { 256 },
+                                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        assert(decl_addnorm_to(&b, g, 0.0, w_n, x, h, dst) != 0);
+        assert(decl_ar_rmsnorm(&b, g, w_n, h, x, dst) != 0);
+        Geom g1 = g; g1.world = 1;
+        assert(decl_ar_rmsnorm(&b, g1, w_n, h, x, dst) == 0);
+        b.undeclared.insert("ar_rmsnorm");
+        assert(decl_ar_rmsnorm(&b, g, w_n, h, x, dst) == 0);
+
+        const rad_op op_norm = rw(&b, RAD_OP(&b, "rmsnorm", RAD_PARAMS(RAD_RANGE("M", 1, 8), RAD_INT("n", 256), RAD_F64("eps", 1e-6), RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16")), RAD_WEIGHTS(w_n)), { x }, { h });
+        const rad_op op_add = rw(&b, RAD_OP(&b, "add", RAD_PARAMS(RAD_RANGE("M", 1, 8), RAD_INT("n", 256), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), { x, h }, { x });
+        const rad_op op_an = decl_addnorm(&b, g, 0.0, w_n, x, h);
+        RadCtx c{};
+        auto k = rad_fake::kit(b, { 8 }, {});
+        c.b = &b; c.batch = &k->b;
+        const Exl3Aq no_aq{};
+        issue_in_norm(&c, 3, true, op_add, op_an, op_norm, no_aq, x, h, w_n);
+        assert(c.issues.size() == 1 && c.issues[0].n == 3);
+    }
+
+    /* 3. MlpEXL3 declare null check, pre-AR Beside prefetch, and lint_step == 0 */
+    {
+        RadBuilder b_bad{};
+        b_bad.refuse.insert("silu_mul");
+        Names nm;
+        Geom g{};
+        g.n_embd = 256; g.n_ff = 512; g.max_tok = 8; g.world = 2; g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-6;
+        MlpEXL3::Wire mw{};
+        mw.x = decl_b(&b_bad, "x", RAD_BF16, { 8, 256 });
+        mw.h = decl_b(&b_bad, "h", RAD_BF16, { 8, 256 });
+        mw.gate_up = decl_b(&b_bad, "gu", RAD_BF16, { 8, 1024 });
+        mw.ffn = decl_b(&b_bad, "ffn", RAD_BF16, { 8, 512 });
+        MlpEXL3::Src ms{ "n.w", "g.w", "u.w", "d.w" };
+        MlpEXL3 mlp_bad{};
+        assert(mlp_bad.declare(&b_bad, nm, g, 0, mw, ms) == RAD_E_INVAL);
+
+        RadBuilder b{};
+        MlpEXL3::Wire w{};
+        w.x = decl_b(&b, "x", RAD_BF16, { 8, 256 });
+        w.h = decl_b(&b, "h", RAD_BF16, { 8, 256 });
+        w.gate_up = decl_b(&b, "gu", RAD_BF16, { 8, 1024 });
+        w.ffn = decl_b(&b, "ffn", RAD_BF16, { 8, 512 });
+        const rad_op op_seed = rw(&b, RAD_OP(&b, "fill",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, 8), RAD_INT("n", 256),
+                                                        RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                             RAD_NOWEIGHTS),
+                                  {}, { w.x });
+        MlpEXL3 mlp{};
+        assert(mlp.declare(&b, nm, g, 0, w, ms) == RAD_OK);
+        mlp.pf_w = mlp.wt_gate_up.pf_weight();
+        mlp.op_pf = decl_prefetch(&b, mlp.pf_w, 4096);
+        assert(mlp.op_pf != 0);
+
+        auto k = rad_fake::kit(b, { 5 }, {});
+        RadCtx c{};
+        c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 2;
+        RAD_ISSUE_N(&c, op_seed, 5, brows(w.x, 5));
+        mlp.step(&c, &k->b, false, false);
+        const int i_pf = find_issue_idx(b, c, "prefetch");
+        const int i_ar = find_issue_idx(b, c, "all_reduce");
+        assert(i_pf >= 0 && i_ar == i_pf + 1);
+        assert(c.issues[(size_t)find_issue_idx(b, c, "silu_mul")].n == 5);
+        assert(c.issues[(size_t)find_issue_idx(b, c, "add")].n == 5);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+
+        RadCtx c_rows{};
+        c_rows.b = &b; c_rows.batch = &k->b; c_rows.rank = 0; c_rows.world = 2;
+        RAD_ISSUE_N(&c_rows, op_seed, 3, brows(w.x, 3));
+        const MlpEXL3::Beside bs{ mlp.op_pf, mlp.pf_w, 1 };
+        mlp.step_rows(&c_rows, 3, false, false, &bs);
+        assert(c_rows.issues[(size_t)find_issue_idx(b, c_rows, "silu_mul")].n == 3);
+        assert(c_rows.issues[(size_t)find_issue_idx(b, c_rows, "add")].n == 3);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c_rows })) == 0);
+    }
+
+    /* 4. Exl3iMoeBank bounds + issue null guard */
+    {
+        RadEncoding enc_gu{}, enc_dn{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 512, 256, &enc_gu) == RAD_OK);
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 0, 256, 256, &enc_dn) == RAD_OK);
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.ffn_gate_up_exps.", enc_gu });
+        b.encs.push_back({ "blk.0.ffn_down_exps.", enc_dn });
+        Names nm;
+        Exl3iMoeBank bank{};
+        auto gid = [](int64_t e) { return e; };
+        assert(bank.probe(&b, nm, 0, 2, 256, 256, false, gid) == RAD_OK);
+        const rad_buf x = decl_b(&b, "x", RAD_BF16, { 4, 256 });
+        const rad_buf s = decl_b(&b, "s", RAD_I32, { 8 });
+        const rad_buf o = decl_b(&b, "o", RAD_I32, { 3 });
+        const rad_buf h = decl_b(&b, "h", RAD_BF16, { 8, 256 });
+        const rad_buf d = decl_b(&b, "d", RAD_BF16, { 8, 256 });
+        assert(bank.declare(&b, nm, 0, 1, false, 2, 0, 4, 256, 256, false, 0.0, "", gid, x, s, o, h, d) == RAD_E_INVAL);
+        assert(bank.declare(&b, nm, 0, 1, false, 2, 2, 0, 256, 256, false, 0.0, "", gid, x, s, o, h, d) == RAD_E_INVAL);
+        assert(bank.declare(&b, nm, 0, 0, false, 2, 2, 4, 256, 256, false, 0.0, "", gid, x, s, o, h, d) == RAD_E_INVAL);
+        assert(bank.declare(&b, nm, 0, 1, false, 2, 2, 4, 64, 256, false, 0.0, "", gid, x, s, o, h, d) == RAD_E_INVAL);
+        assert(bank.declare(&b, nm, 0, 1, false, 2, 2, 4, 256, 64, false, 0.0, "", gid, x, s, o, h, d) == RAD_E_INVAL);
+        assert(bank.declare(&b, nm, 0, 1, false, 2, 2, 4, 256, 256, false, 0.0, "", gid, x, s, o, h, d) == RAD_OK);
+        RadCtx c{};
+        c.b = &b;
+        bank.issue(&c, bank.op_gu, 999, 2, 2, 4, brows(x, 4), s, o, brows(h, 4));
+        assert(c.issues.empty());
+    }
+
+    /* 5. MoeQEXL3 w.sgate == 0 (shared_ungated && shared_fp32_combine), pre-AR prefetch, 4-arg ckpt_cut */
+    {
+        RadEncoding enc_gu{}, enc_dn{};
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 1024, 256, &enc_gu) == RAD_OK);
+        assert(exl3i_encoding_make(48, EXL3I_CB_MAD, 0, 256, 512, &enc_dn) == RAD_OK);
+        RadBuilder b{};
+        b.encs.push_back({ "blk.0.ffn_gate_up_exps.", enc_gu });
+        b.encs.push_back({ "blk.0.ffn_down_exps.", enc_dn });
+        Names nm;
+        Geom g{};
+        g.n_embd = 256; g.max_tok = 24; g.world = 2; g.dtype = "bf16"; g.w_bf16 = true; g.eps = 1e-6;
+        MoeQEXL3::Src src{};
+        src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = 256; src.cfg.n_ff_shared = 256;
+        src.cfg.shared_ungated = 1; src.cfg.shared_fp32_combine = 1;
+        src.cfg.rows = 16; src.cfg.sigmoid_router = 1;
+        src.norm = "blk.0.ffn_norm.weight";
+        src.router = "blk.0.ffn_gate_inp.weight";
+        src.router_bias = "blk.0.exp_probs_b.bias";
+        src.experts = "blk.0.experts";
+        src.shared = "blk.0.shared_expert";
+        src.shared_gate = nullptr;
+
+        assert(MoeQEXL3::probe(&b, nm, 0, src, &src.cfg) == RAD_OK);
+        assert(src.cfg.expert_exl3i == 1);
+
+        MoeQEXL3::Wire w{};
+        w.x = decl_b(&b, "x", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.h.x = decl_b(&b, "hx", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.logits = decl_b(&b, "logits", RAD_F32, { g.max_tok, src.cfg.n_expert_all });
+        w.ids = decl_b(&b, "ids", RAD_I32, { g.max_tok, src.cfg.top_k });
+        w.ew = decl_b(&b, "ew", RAD_F32, { g.max_tok, src.cfg.top_k });
+        w.eoff = decl_b(&b, "eoff", RAD_I32, { src.cfg.n_expert + 1 });
+        w.ecnt = decl_b(&b, "ecnt", RAD_I32, { src.cfg.n_expert });
+        w.sorted = decl_b(&b, "sorted", RAD_I32, { src.cfg.rows * src.cfg.top_k });
+        w.inv = decl_b(&b, "inv", RAD_I32, { src.cfg.rows * src.cfg.top_k });
+        w.edn = decl_b(&b, "edn", RAD_BF16, { src.cfg.rows * src.cfg.top_k, g.n_embd });
+        w.moe = decl_b(&b, "moe", RAD_BF16, { g.max_tok, g.n_embd });
+        w.sgu = decl_b(&b, "sgu", RAD_BF16, { g.max_tok, 2 * src.cfg.n_ff_shared });
+        w.sff.x = decl_b(&b, "sff", RAD_BF16, { g.max_tok, src.cfg.n_ff_shared });
+        w.sout = decl_b(&b, "sout", RAD_BF16, { g.max_tok, g.n_embd });
+        w.sgate = 0;
+        const rad_op op_seed = rw(&b, RAD_OP(&b, "fill",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                                        RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                                             RAD_NOWEIGHTS),
+                                  {}, { w.x });
+
+        MoeQEXL3 moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.has_shared && moe.op_sgate == 0);
+        for (const rad_buf cb : b.concurrent) assert(cb != 0);
+
+        moe.pf_w = moe.w_router;
+        moe.op_pf = decl_prefetch(&b, moe.pf_w, 4096);
+        assert(moe.op_pf != 0);
+
+        {
+            auto k = rad_fake::kit(b, { 4 }, {});
+            RadCtx c{};
+            c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 2;
+            RAD_ISSUE_N(&c, op_seed, 4, brows(w.x, 4));
+            const MoeQEXL3::Beside bs{ nullptr, nullptr, moe.op_pf, moe.pf_w, 1 };
+            moe.step(&c, &k->b, &bs, nullptr);
+            const int i_pf = find_issue_idx(b, c, "prefetch");
+            const int i_ar = find_issue_idx(b, c, "all_reduce");
+            assert(i_pf >= 0 && i_ar == i_pf + 1);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+        }
+        {
+            auto k = rad_fake::kit(b, {}, { 24 });
+            int32_t ckpt_cu[3] = { 0, 12, 24 };
+            k->b.ckpt_cut = 12;
+            k->b.ckpt_cu = ckpt_cu;
+            RadCtx c{};
+            c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 2;
+            RAD_ISSUE_N(&c, op_seed, 24, brows(w.x, 24));
+            const MoeQEXL3::Beside bs{};
+            moe.step(&c, &k->b, &bs, nullptr);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+        }
+    }
+
+    std::printf("  -> OK\n");
+}
+
 int main() {
     test_decl_exl3_weight_span_col();
     test_decl_exl3_weight_span_row_parts();
@@ -1425,6 +1740,7 @@ int main() {
     test_hyv4flash_ffn_shared_side();
     test_moe_exl3i_width_sharded();
     test_moe_gather_q8();
+    test_m1_hardening_contracts();
     std::printf("PASS\n");
     return 0;
 }
