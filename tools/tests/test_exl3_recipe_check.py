@@ -1529,6 +1529,138 @@ class Exl3RecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
+    def test_hy4_layout_auto_and_strict_json(self):
+        hy4_recipe = REPO_ROOT / "plugins" / "exl3quant" / "recipes" / "hy4-flash-exl3.recipe"
+        hy4_level = [
+            "model.layers.1.mlp.experts.0.gate_proj.trellis",
+            "model.layers.1.mlp.experts.0.gate_proj.suh",
+            "model.layers.1.mlp.experts.0.gate_proj.svh",
+            "model.layers.1.mlp.experts.0.up_proj.trellis",
+            "model.layers.1.mlp.experts.0.up_proj.suh",
+            "model.layers.1.mlp.experts.0.up_proj.svh",
+            "model.layers.1.mlp.experts.0.down_proj.trellis",
+            "model.layers.1.mlp.experts.0.down_proj.suh",
+            "model.layers.1.mlp.experts.0.down_proj.svh",
+        ]
+        hy4_ckpt = [
+            "model.layers.0.self_attn.q_a_proj.weight",
+            "model.layers.0.self_attn.q_b_proj.weight",
+            "model.layers.0.self_attn.linear_gate.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.1.mlp.shared_experts.gate_proj.weight",
+            "model.layers.1.mlp.shared_experts.up_proj.weight",
+            "model.layers.1.mlp.shared_experts.down_proj.weight",
+            "model.layers.1.mlp.routed_expert_down_proj.weight",
+            "model.layers.1.mlp.routed_expert_up_proj.weight",
+            "model.layers.1.engram_layer.multi_head_embedding.embedding.weight",
+            "lm_head.weight",
+            "model.dfly_layers.0.self_attn.q_a_proj.weight",
+            "model.dfly_layers.0.self_attn.q_b_proj.weight",
+            "model.dfly_layers.0.self_attn.linear_gate.weight",
+            "model.dfly_layers.0.self_attn.o_proj.weight",
+            "model.dfly_layers.0.mlp.gate_proj.weight",
+            "model.dfly_layers.0.mlp.up_proj.weight",
+            "model.dfly_layers.0.mlp.down_proj.weight",
+            "model.dfly_layers.mtp_fusion.eh_proj.weight",
+            "model.dfly_layers.hidden_correction.gate_proj.weight",
+            "model.dfly_layers.hidden_correction.up_proj.weight",
+            "model.dfly_layers.hidden_correction.down_proj.weight",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, hy4_level, hy4_ckpt)
+            res_auto = _run_cli("--strict", "--json", "--recipe", str(hy4_recipe), lvl, ckpt)
+            res_exp = _run_cli("--arch", "hy4", "--strict", "--json", "--recipe", str(hy4_recipe), lvl, ckpt)
+        for res in (res_auto, res_exp):
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["layout"], "hy4")
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["untaken_level"], [])
+            self.assertEqual(data["untaken_ckpt"], [])
+            self.assertEqual(data["skipped_rules"], [])
+
+    def test_qwen35_dense_mlp_mtp_stems_strict_and_option_validation(self):
+        recipe_text = "\n".join([
+            "blk.*.ffn_gate_up.weight exl3i src=lvl codebook=mad rate=4.0",
+            "blk.*.ffn_down.weight    exl3i src=lvl codebook=mad rate=4.25",
+            "mtp.mlp_gate.weight      exl3i src=lvl codebook=mad",
+            "mtp.mlp_up.weight        exl3i src=lvl codebook=mad",
+            "mtp.mlp_down.weight      exl3i src=lvl codebook=mad",
+            "mtp.fc.weight            exl3i src=lvl codebook=mad",
+            "output_norm.weight       cast  dtype=f32",
+        ]) + "\n"
+        level = [
+            "model.language_model.layers.0.mlp.gate_proj.trellis",
+            "model.language_model.layers.0.mlp.gate_proj.suh",
+            "model.language_model.layers.0.mlp.gate_proj.svh",
+            "model.language_model.layers.0.mlp.up_proj.trellis",
+            "model.language_model.layers.0.mlp.up_proj.suh",
+            "model.language_model.layers.0.mlp.up_proj.svh",
+            "model.language_model.layers.0.mlp.down_proj.trellis",
+            "model.language_model.layers.0.mlp.down_proj.suh",
+            "model.language_model.layers.0.mlp.down_proj.svh",
+            "mtp.layers.0.mlp.gate_proj.trellis",
+            "mtp.layers.0.mlp.gate_proj.suh",
+            "mtp.layers.0.mlp.gate_proj.svh",
+            "mtp.layers.0.mlp.up_proj.trellis",
+            "mtp.layers.0.mlp.up_proj.suh",
+            "mtp.layers.0.mlp.up_proj.svh",
+            "mtp.layers.0.mlp.down_proj.trellis",
+            "mtp.layers.0.mlp.down_proj.suh",
+            "mtp.layers.0.mlp.down_proj.svh",
+            "mtp.fc.trellis",
+            "mtp.fc.suh",
+            "mtp.fc.svh",
+        ]
+        ckpt = ["model.language_model.norm.weight"]
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / "dense.recipe"
+            rec.write_text(recipe_text, encoding="utf-8")
+            lvl, ckpt_dir = _write_pair(tmp, level, ckpt)
+
+            res_ok = _run_cli("--arch", "qwen35", "--strict", "--json", "--recipe", str(rec), lvl, ckpt_dir)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            data = json.loads(res_ok.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["untaken_level"], [])
+            self.assertEqual(data["untaken_ckpt"], [])
+
+            # Untaken checkpoint tensor must fail under --strict.
+            strict_dir = Path(tmp) / "strict_fail"
+            strict_dir.mkdir()
+            lvl2, ckpt_dir2 = _write_pair(str(strict_dir), level, ckpt + ["extra.unmapped.weight"])
+            res_strict = _run_cli("--arch", "qwen35", "--strict", "--json", "--recipe", str(rec), lvl2, ckpt_dir2)
+            self.assertEqual(res_strict.returncode, 1)
+            fail_data = json.loads(res_strict.stdout)
+            self.assertFalse(fail_data["ok"])
+            self.assertEqual(fail_data["untaken_ckpt"], ["extra.unmapped.weight"])
+
+            # Invalid rate (not a 1/8 step), invalid rows, and invalid strict_stamp are refused.
+            for bad_line in (
+                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad rate=4.1\n",
+                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad rows=bad\n",
+                "blk.*.ffn_down.weight exl3i src=lvl codebook=mad strict_stamp=2\n",
+            ):
+                bad_rec = Path(tmp) / "bad.recipe"
+                bad_rec.write_text(bad_line, encoding="utf-8")
+                res_bad = _run_cli("--validate-only", str(bad_rec))
+                self.assertNotEqual(res_bad.returncode, 0, f"expected refusal for {bad_line!r}")
+
+    def test_all_checked_in_recipes_validate_cleanly(self):
+        recipes = sorted((REPO_ROOT / "plugins" / "exl3quant" / "recipes").glob("*.recipe"))
+        self.assertGreaterEqual(len(recipes), 10)
+        res = _run_cli("--validate-only", "--json", *[str(p) for p in recipes])
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["recipes"]), len(recipes))
+        for item in data["recipes"]:
+            self.assertGreater(item["rules"], 0)
+            self.assertGreater(item["exl3i_rules"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

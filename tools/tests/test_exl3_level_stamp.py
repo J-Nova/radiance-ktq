@@ -132,6 +132,21 @@ class Exl3LevelStampTest(unittest.TestCase):
             self.assertEqual(res_nocfg.returncode, 0, res_nocfg.stderr + res_nocfg.stdout)
             self.assertTrue(stamp_path.is_file())
 
+            # Refuses corrupt stamp.json without overwriting it.
+            stamp_path.write_text("{not valid json", encoding="utf-8")
+            res_bad_stamp = _run_cli(str(lvl))
+            self.assertNotEqual(res_bad_stamp.returncode, 0)
+
+            # Refuses corrupt config.json.
+            stamp_path.unlink()
+            (lvl / "config.json").write_text("{not valid json", encoding="utf-8")
+            res_bad_cfg = _run_cli(str(lvl))
+            self.assertNotEqual(res_bad_cfg.returncode, 0)
+
+            # Refuses nonexistent directory.
+            res_missing = _run_cli(str(Path(tmp) / "does-not-exist"))
+            self.assertNotEqual(res_missing.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
