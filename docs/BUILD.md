@@ -117,7 +117,24 @@ bash tools/verify_oot.sh <sdk-prefix> <work-dir>
 Package built `.so` plugins into a drop-in release tarball with `SHA256SUMS`:
 
 ```bash
-bash tools/package_release.sh <radiance-home-overlay> exl3-2.4.1-r3.1 linux-x86_64-gfx1201 <out-dir>
+bash tools/package_release.sh <radiance-home-overlay> exl3-2.5.0-r0.6.0 linux-x86_64-gfx1201 <out-dir>
+```
+
+Or run the automated end-to-end release pipeline (`verify_oot.sh` -> `package_release.sh` -> `smoke_docker_oot.sh --tarball` -> contributor attribution and release notes draft via `release_notes_draft.py`, without pushing tags or publishing):
+
+```bash
+# Dry-run on CPU (prints planned commands and release notes preview)
+bash tools/release_oot.sh --dry-run --version exl3-2.5.0-r0.6.0
+
+# Full build, verify, package, and Docker smoke run
+bash tools/release_oot.sh --version exl3-2.5.0-r0.6.0 --prefix <sdk-prefix> --work-dir <work-dir>
+```
+
+Run the CPU CI config, workflow, and recipe checks locally:
+
+```bash
+python3 -B tools/validate_ci_configs.py
+python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 ```
 
 ## Recipe and Level Tools

@@ -8,11 +8,13 @@ on:
 
 jobs:
   checks:
-    name: Unit Tests, Script Syntax, and YAML Validation
+    name: Unit Tests, Script Syntax, Dry-Runs, and Config/Recipe Validation
     runs-on: codeberg-tiny
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run Python unit tests
         run: |
@@ -20,30 +22,19 @@ jobs:
 
       - name: Check Python and shell script syntax
         run: |
-          python3 -m py_compile tools/*.py tools/tests/*.py
+          python3 -B -m py_compile tools/*.py tools/tests/*.py
           bash -n install.sh tools/*.sh
 
-      - name: Dry-run OOT Docker smoke script
+      - name: Dry-run OOT smoke, release, and GPU gate scripts
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
+          bash tools/release_oot.sh --dry-run --version exl3-2.5.0-r0.6.0-ci
+          if [ -f tools/gpu_gate_oot.sh ]; then
+            bash tools/gpu_gate_oot.sh --dry-run
+          fi
 
-      - name: Validate YAML files
+      - name: Validate example YAML configs, workflows, and EXL3 recipes
         run: |
-          python3 - <<'PY'
-          import glob, subprocess, sys
-          try:
-              import yaml
-          except ImportError:
-              subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--break-system-packages", "pyyaml"])
-              import yaml
-
-          files = sorted(
-              glob.glob("examples/*.yaml")
-              + glob.glob("examples/*.yml")
-              + glob.glob(".forgejo/workflows/*.yml")
-          )
-          for path in files:
-              with open(path, "r", encoding="utf-8") as fh:
-                  yaml.safe_load(fh)
-              print(f"YAML OK: {path}")
-          PY
+          python3 -B -c 'import yaml' 2>/dev/null || \
+            python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 -B tools/validate_ci_configs.py

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""validate_ci_configs.py -- CPU CI validation for serving YAML configs and EXL3 recipes.
+
+Validates:
+1. examples/*.yaml and examples/*.yml against stock Radiance v2.5.0 allowed YAML keys.
+2. .forgejo/workflows/*.yml YAML syntax.
+3. plugins/exl3quant/recipes/*.recipe rule syntax, quantizers, and exl3i option validity.
+"""
+
+import glob
+import os
+import sys
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError as exc:
+    sys.exit(f"PyYAML is required: {exc}")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ALLOWED_TOP_KEYS = {"cards", "groups", "memory", "models", "server"}
+
+ALLOWED_SERVER_KEYS = {
+    "allow-host", "api-key", "api-key-env", "debug-accept-reference-kernels",
+    "download-dir", "host", "http-threads", "keep-alive-timeout", "kernels",
+    "live", "log", "max-body-mib", "no-cors", "port",
+    "proceed-with-incompatible-configuration", "radiance-home", "read-timeout",
+    "retry-after", "trusted-proxy", "write-timeout",
+}
+
+ALLOWED_MEMORY_KEYS = {
+    "disk-tier", "drain-timeout", "gpu-headroom-mib", "gpu-memory-mib",
+    "host-headroom-mib", "host-mib", "keepalive", "load-timeout",
+    "max-in-flight", "pinned-numa-node", "queue-reserve", "stuck-exit",
+    "swap-hold", "warm-up",
+}
+
+ALLOWED_MODEL_KEYS = {
+    "aliases", "busy-prefill-chunk", "calib-corpus", "calib-dir", "calib-layers",
+    "cards", "chat-template-kwargs", "checkpoint-draft-window",
+    "checkpoint-interval", "checkpoint-policy", "checkpoint-slots",
+    "control-vector", "control-vector-slots", "control-vector-variant",
+    "debug-draft-oracle", "debug-graph", "debug-placement", "debug-selection",
+    "default-max-tokens", "deterministic", "diagnose", "diagnose-baseline",
+    "diagnose-concurrency", "diagnose-corpus", "diagnose-prefill",
+    "diagnose-runs", "diagnose-tokens", "draft-coupling", "draft-depth",
+    "draft-depth-lag", "draft-depth-load", "draft-depth-load-calib",
+    "draft-depth-load-from", "draft-depth-load-jump-ms",
+    "draft-depth-load-late", "draft-depth-load-min", "draft-depth-load-round-ms",
+    "draft-depth-load-row-ms", "draft-depth-load-tok-ms", "draft-depth-max",
+    "draft-depth-min", "draft-depth-stat", "draft-depth-stop", "draft-depth0",
+    "draft-expert-placement", "draft-hybrid", "draft-hybrid-match",
+    "draft-max-lanes", "draft-min-accept", "draft-model", "draft-probe",
+    "draft-probe-backoff", "draft-short-from", "draft-suffix",
+    "draft-suffix-max", "draft-suffix-min-match", "draft-suffix-min-score",
+    "draft-verify", "draft-window", "dry-allowed-length", "dry-base",
+    "dry-multiplier", "dry-penalty-last-n", "dry-sequence-breakers",
+    "dspark-walk", "embedding-placement", "expert-pin-top", "expert-profile",
+    "expert-split", "expert-stats", "flex", "frequency-penalty",
+    "generation-config", "host-pool-mib", "image-gen-max-pixels",
+    "image-gen-max-refs", "image-max-pixels", "image-min-pixels",
+    "image-tokens", "kld-corpus", "kld-lora", "kld-lora-sources", "kld-out",
+    "kld-record", "kld-ref", "kld-top", "kv-cache-dtype", "kv-host-tokens",
+    "kv-resident", "long-prefill-token-threshold", "lora", "lora-dir",
+    "lora-target-modules", "max-lora-rank", "max-loras", "max-model-len",
+    "max-n", "max-num-batched-tokens", "max-num-seqs", "max-queued-requests",
+    "max-source-pixels", "max-stop-bytes", "max-stop-strings",
+    "max-tokens-cap", "min-p", "mixed-step-target-ms", "mm-max-patches",
+    "model", "model-revision", "ngram-placement", "no-prefix-cache",
+    "num-speculative-tokens", "override-chat-template", "p2p", "park", "pin",
+    "placement", "pool", "preempt-wait-ms", "prefill-interleave",
+    "prefill-room-gate", "prefill-span", "prefill-span-first",
+    "prefill-span-min", "prefill-span-pass", "prefill-tail-snapshot",
+    "prefix-cache-mib", "prefix-cache-ttl", "prefix-resume",
+    "presence-penalty", "priority", "profile-ops", "reasoning-effort",
+    "reasoning-effort-map", "reasoning-format", "repeat-last-n",
+    "repetition-penalty", "rope-scaling", "spec-ngram", "spec-ngram-max",
+    "spec-ngram-min", "state-cache-dtype", "temp", "thinking-token-budget",
+    "top-k", "top-p", "tp", "tp-attn-split", "tp-wire", "tp-wire-min-kb",
+    "ttl", "typical-p", "video-fps", "video-max-frame-tokens",
+    "video-max-frames", "video-max-pixels", "video-min-frames",
+    "video-min-pixels", "vision-tower-placement", "weight-prefetch",
+    "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
+}
+
+KNOWN_QUANTIZERS = {"exl3i", "rtn", "cast", "gptq", "awq", "copy"}
+VALID_EXL3I_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+
+
+def validate_example_yaml(path: Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        return [f"{path}: YAML parse error: {exc}"]
+    if not isinstance(data, dict):
+        return [f"{path}: top-level YAML value must be a mapping"]
+
+    for key in data:
+        if key.startswith("x-"):
+            continue
+        if key not in ALLOWED_TOP_KEYS:
+            errors.append(f"{path}: unknown top-level key {key!r}")
+
+    if "server" in data:
+        srv = data["server"]
+        if not isinstance(srv, dict):
+            errors.append(f"{path}: 'server' must be a mapping")
+        else:
+            for key in srv:
+                if key not in ALLOWED_SERVER_KEYS:
+                    errors.append(f"{path}: unknown server key {key!r}")
+            if "kernels" in srv and not isinstance(srv["kernels"], str):
+                errors.append(f"{path}: 'server.kernels' must be a string")
+
+    if "memory" in data:
+        mem = data["memory"]
+        if not isinstance(mem, dict):
+            errors.append(f"{path}: 'memory' must be a mapping")
+        else:
+            for key in mem:
+                if key not in ALLOWED_MEMORY_KEYS:
+                    errors.append(f"{path}: unknown memory key {key!r}")
+
+    if "models" not in data or not isinstance(data["models"], dict) or not data["models"]:
+        errors.append(f"{path}: 'models' must be a non-empty mapping")
+    else:
+        for model_name, mcfg in data["models"].items():
+            if not isinstance(mcfg, dict):
+                errors.append(f"{path}: models.{model_name} must be a mapping")
+                continue
+            if "model" not in mcfg:
+                errors.append(f"{path}: models.{model_name} is missing required 'model' key")
+            for key in mcfg:
+                if key not in ALLOWED_MODEL_KEYS:
+                    errors.append(f"{path}: models.{model_name}: unknown key {key!r}")
+
+    return errors
+
+
+def validate_recipe_file(path: Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"{path}: cannot read recipe: {exc}"]
+
+    rule_count = 0
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        rule_count += 1
+        fields = line.split()
+        if len(fields) < 2:
+            errors.append(f"{path}:{no}: expected 'pattern quantizer [key=value ...]'")
+            continue
+        quant = fields[1]
+        if quant not in KNOWN_QUANTIZERS:
+            errors.append(f"{path}:{no}: unknown quantizer {quant!r}")
+        opts: dict[str, str] = {}
+        for tok in fields[2:]:
+            if "=" not in tok:
+                errors.append(f"{path}:{no}: option {tok!r} is missing '='")
+                continue
+            k, v = tok.split("=", 1)
+            opts[k] = v
+        if quant == "exl3i":
+            if not opts.get("src"):
+                errors.append(f"{path}:{no}: exl3i rule requires non-empty src=")
+            if opts.get("codebook") != "mad":
+                errors.append(f"{path}:{no}: exl3i rule requires codebook=mad")
+            unknown = sorted(set(opts) - VALID_EXL3I_OPTS)
+            if unknown:
+                errors.append(f"{path}:{no}: unknown exl3i option(s): {', '.join(unknown)}")
+            if "rate" in opts:
+                try:
+                    rval = float(opts["rate"])
+                    if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
+                        errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+                except ValueError:
+                    errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+            if "rows" in opts and opts["rows"] not in ("natural", "r16"):
+                errors.append(f"{path}:{no}: invalid exl3i rows={opts['rows']!r}")
+            if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
+                errors.append(f"{path}:{no}: invalid exl3i strict_stamp={opts['strict_stamp']!r}")
+
+    if rule_count == 0:
+        errors.append(f"{path}: recipe contains no rules")
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    root = Path(argv[1]).resolve() if len(argv) > 1 else REPO_ROOT
+    errors: list[str] = []
+
+    example_files = sorted(
+        list(root.glob("examples/*.yaml")) + list(root.glob("examples/*.yml"))
+    )
+    for path in example_files:
+        errs = validate_example_yaml(path)
+        if errs:
+            errors.extend(errs)
+        else:
+            print(f"EXAMPLE YAML OK: {path.relative_to(root)}")
+
+    workflow_files = sorted(root.glob(".forgejo/workflows/*.yml"))
+    for path in workflow_files:
+        try:
+            yaml.safe_load(path.read_text(encoding="utf-8"))
+            print(f"WORKFLOW YAML OK: {path.relative_to(root)}")
+        except (OSError, yaml.YAMLError) as exc:
+            errors.append(f"{path}: YAML parse error: {exc}")
+
+    recipe_files = sorted(root.glob("plugins/exl3quant/recipes/*.recipe"))
+    for path in recipe_files:
+        errs = validate_recipe_file(path)
+        if errs:
+            errors.extend(errs)
+        else:
+            print(f"RECIPE OK: {path.relative_to(root)}")
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"CI CONFIG CHECK OK: {len(example_files)} example(s), "
+        f"{len(workflow_files)} workflow(s), {len(recipe_files)} recipe(s)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
