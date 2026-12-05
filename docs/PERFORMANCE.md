@@ -264,6 +264,75 @@ yet); MoE without NT ran x0.93-0.98 at 2048 tokens and x0.78-0.96 at 1..64 token
 weights, so it wants a cold-weight bench first; the sub-1 decode in nt_pass; integer K3 / K5 MoE at 16 tokens run 20-30 %
 slower than K2 / K4. Data and scripts: rad-exl3-mix `experiments/291-frac-allk/`.
 
+## Two R9700s (TP2)
+
+Qwen3.8-27B EXL3-V3 (host-embed files) at TP2 on two R9700s at the 210 W cap (box2: PCIe 4.0 x16 upstream links, the two cards
+on different root complexes of an EPYC 7443, peer to peer, chained launches on), radiance 2.5.0. Before this pass TP2's step was
+x0.65-0.71 of TP1's at batch 1 and 4 (2.00 batch 1: 20.16 -> 14.32 ms), prefill tok/s x1.60-1.70.
+
+After this pass (`b6048be` vs `d7ae507`; bench61 rows, medians of 3 timed runs, mean of two interleaved passes; step = server ms a
+decode step, prefill tok/s = prompt / ttft):
+
+| file | TP | DFlash2 | step b1 ms | b1 tok/s | step b4 ms | b4 aggregate tok/s | prefill 2k / 8k tok/s |
+|---|---|---|---|---|---|---|---|
+| 2.00 | 2 | off | 14.21 -> 12.73 (x0.896) | 70.4 -> 78.5 | 18.82 -> 17.37 (x0.923) | 209 -> 226 | 4242 / 4174 -> 4201 / 4164 |
+| 2.00 | 2 | on | 22.02 -> 20.01 (x0.909) | (acceptance-bound) | 28.54 -> 27.06 (x0.948) | | |
+| 2.50 | 2 | off | 14.91 -> 13.31 (x0.893) | 67.0 -> 75.1 | 19.31 -> 17.72 (x0.918) | 203 -> 222 | 4199 / 4122 -> 4202 / 4122 |
+| 2.50 | 2 | on | 22.48 -> 20.25 (x0.901) | | 28.70 -> 27.11 (x0.945) | | |
+| 4.00 | 2 | off | 17.18 -> 16.08 (x0.936) | 58.2 -> 62.2 | 20.47 -> 18.58 (x0.908) | 192 -> 211 | 4157 / 4111 -> 4159 / 4112 |
+| 4.00 | 2 | on | 23.93 -> 21.51 (x0.899) | | 31.13 -> 28.84 (x0.926) | | |
+| 2.00 | 1 | off | 20.40 -> 19.87 (x0.974) | 49.0 -> 50.3 | 28.73 -> 28.27 (x0.984) | 136 -> 139 | 2573 / 2464 -> 2561 / 2457 |
+| 2.00 | 1 | on | 31.91 -> 31.27 (x0.980) | | 41.78 -> 40.66 (x0.973) | | |
+| 4.00 | 1 | off | 26.46 -> 26.07 (x0.985) | 37.8 -> 38.3 | 31.42 -> 31.14 (x0.991) | 125 -> 126 | 2545 / 2446 -> 2529 / 2446 |
+| 4.00 | 1 | on | 36.20 -> 35.67 (x0.985) | | 45.08 -> 44.89 (x0.996) | | |
+
+TP2 / TP1 step at 2.00, batch 1 / 4: x0.696 / 0.655 -> x0.641 / 0.614 (DFlash2 off), x0.690 / 0.683 -> x0.640 / 0.666 (on); at 4.00
+x0.649 / 0.652 -> x0.617 / 0.597. Prefill moves within its run-to-run spread (+-1 %): nothing here touches the A8 path.
+
+Where a TP2 step went (profile-ops, 2.00; rank 0 and rank 1 alike -- one rate a tensor and even splits give every rank the same
+bytes): at batch-1 decode the GEMVs (ktqi_dense 9.7 ms of a profiled step, TP1 16.5), the weight reads beside the collectives
+(153 a step), 128 all-reduces of a 10 KB row (~16 us each, latency), the replicated norm + quant sites (actq, not halved); at a
+2048-row prefill chunk the all-reduce is ~120 of ~490 ms (21 MB a reduction at ~23 GB/s). After the pass a profiled TP2 batch-1
+step is the GEMVs 69 %, the all-reduces 12 % (128 of ~16 us), the replicated norm + quant sites 12 %.
+
+The changes, each measured on its own (TP2, 2.00, step time):
+
+| change | DFlash2 off b1 / b4 | DFlash2 on b1 / b4 | numerics |
+|---|---|---|---|
+| no weight reads beside the collectives in the dense build (trunk, GDN out projection, drafter) | 14.31 -> 13.01 / 18.81 -> 17.43 ms | 21.77 -> 19.76 / 28.43 -> 26.90 ms | exact |
+| decode K split: at least six 128-blocks a slice (first form, every shape; measured with the reads still on) | x0.966 / x0.964 | x0.950 / ~1 | rounding-level |
+| all-reduce + add + next norm as one `ar_rmsnorm` where the AQ site does not take the rows | x1.000 / x0.991 | x0.988 / x0.978 | exact |
+
+- **The weight reads beside the collectives** (radiance's `prefetch_beside`, 12 MB of the next GEMM's weight beside each decode
+  all-reduce, the delta net's out projection's 8 MB beside its recurrent update, the drafter's beside its own) cost the trunk's
+  GEMVs time and bought none back: by bytes, 0 / 1 / 4 / 12 / 24 MB beside each all-reduce gave 13.37 / 13.36 / 13.56 / 14.31 / 14.35
+  ms (so the reads, not the second lane, cost); the out projection's read +0.36 ms at TP2 and +0.43 at TP1 (20.37 -> 19.94 ms, the
+  one read declared at one rank); the drafter's +0.12 ms at DFlash2 b1. The dense build declares none (`weight-prefetch: off`
+  gave the same step). The trunk's decode GEMVs load their weights nontemporally (`KTQR4D_NT`), which may be why a line read ahead
+  does not help them; the routed build keeps its reads (not measured).
+- **K split:** at TP2's rank extents most trunk shapes are narrow in K (out / o 3072) or N (z 3072, qkv 5120, qg 6144), and the rule's
+  ~512 workgroups gave 11-20 slices of 2-4 blocks; slices of at least six blocks are 5-8 % faster on those (bench_twopass --cold,
+  K2 / K4, 1 and 8 rows; ms a token over the trunk GEMVs: TP2 x0.979 / 0.972 at K2, x0.985 / 0.967 at K4; TP1 x0.995 / 0.978,
+  x0.999 / 0.998). attn_k / v (N 512 / 1024) want the slices (x1.03-1.14 slower with six) and keep two. The partial sums add in
+  another grouping, so the decode rows move by rounding: radiance cannot read a KL there (it needs 64-row chunks on this model), so
+  the 1-row steps' own top-20 distributions were compared over 150 prompts x 24 tokens (`lp293.py`, up to the first differing
+  token): against the old rule KL median 4.6e-5, p90 4.7e-4, p99 1.9e-3 (TP2, 3119 positions; TP1 alike), below what TP2 itself
+  does to TP1's (1.1e-4 / 1.0e-3 / 6.6e-3); the other changes are bit-equal there. test_ks holds the split to the unsplit form.
+  jc228 KL of the whole pass, which reaches the rule only in a read's short chunk tails: TP2 2.00 0.094530 -> 0.094530 (+0.0002 %),
+  TP1 0.094569 -> 0.094570 (+0.0008 %), identical rows 0.9999 both.
+- **ar_rmsnorm:** libr4d's fused all-reduce + residual add + RMS norm (byte-identical to the three) takes the block before's
+  reduction at 2..16 rows (DFlash2's verify, small batches) and at the final norm; the 1-row band keeps the AQ site's fused norm +
+  quant (xb) and the A8 rows theirs, each after a separate all-reduce. jc228 KL rows identical at 2.00 and 4.00, greedy texts
+  identical (2.00 / 4.00, DFlash2 on / off).
+- TP2 vs TP1, jc228 (scored rows, paired per document): 2.00 -0.04 % [0.994, 1.005]; 4.00 -1.05 % [0.978, 0.999], -0.19 % [0.994,
+  1.002] without the top 3 documents.
+
+Tried and dropped at TP2: a pipelined prefill (each per-row op -- AQ sites, projections -- in two row pieces, each piece's
+all-reduce on lane 1 beside the next piece's projections; the delta net's and the attention's cores whole; bit-exact by
+construction): x0.98 prefill tok/s (2.00 / 4.00, 2k / 8k), x0.96 with the plain all-reduce instead of the `overlap` 1 form. With
+an all-reduce running beside them on lane 1 the GEMMs ran 22 % slower and the AQ sites 2.3x per row. Patch and data: rad-exl3-mix
+`experiments/293-tp2-perf/`.
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
@@ -306,3 +375,5 @@ cap, same bits (every `bench_twopass` digest equal):
   bit-exact host reference.
 - the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
 - TP4 dense sweeps and a separate `ktqi_moe` benchmark report remain open (R9700 TP1/TP2 across 2.00 to 6.00 bpw up to 128k context are measured in the R9700 section above).
+- TP2: 4.00-6.00 bpw past the K-split rows above, contexts past 14k, the routed build's weight reads beside its collectives (kept;
+  the dense build's cost time on R9700s): to measure. TP2's prefill all-reduce (~a fifth of a 2048-row chunk) has nothing beside it.
