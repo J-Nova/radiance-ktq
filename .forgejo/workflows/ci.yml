@@ -40,3 +40,7 @@ jobs:
           python3 -B -c 'import yaml' 2>/dev/null || \
             python3 -m pip install --quiet --break-system-packages pyyaml
           python3 -B tools/validate_ci_configs.py
+
+      - name: Lint Markdown, ASCII hygiene, and script syntax
+        run: |
+          python3 -B tools/lint_repo.py

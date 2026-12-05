@@ -4,6 +4,7 @@
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -181,6 +182,130 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(res_missing.returncode, 0)
+
+    def test_release_notes_maps_hero_reported_by_and_chore(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git binary not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env_base = {
+                "GIT_AUTHOR_DATE": "2026-12-05T12:00:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-05T12:00:00Z",
+                "GIT_COMMITTER_NAME": "keptn42",
+                "GIT_COMMITTER_EMAIL": "keptn42@noreply.invalid",
+            }
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            def commit(name: str, email: str, fname: str, msg: str) -> None:
+                (repo / fname).write_text(fname + "\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", fname], check=True)
+                env = dict(env_base)
+                env["GIT_AUTHOR_NAME"] = name
+                env["GIT_AUTHOR_EMAIL"] = email
+                subprocess.run(
+                    ["git", "-C", str(repo), "commit", "-q", "-m", msg],
+                    env=env,
+                    check=True,
+                )
+
+            commit("keptn42", "keptn42@noreply.invalid", "a.txt", "feat(ktqi): initial")
+            subprocess.run(["git", "-C", str(repo), "tag", "exl3-2.5.0-r0.5.1"], check=True)
+            commit("Hero", "hero@noreply.invalid", "b.txt", "perf(ktqi): faster kernel")
+            commit(
+                "keptn42",
+                "keptn42@noreply.invalid",
+                "c.txt",
+                "chore(cleanup): tidy headers\n\nReported-by: rkcth <https://codeberg.org/rkcth>\n",
+            )
+
+            text = release_notes_draft.render_notes(
+                repo=repo,
+                version="ktq-2.5.0-r0.6.0-test",
+                prev_tag="exl3-2.5.0-r0.5.1",
+                head_ref="HEAD",
+            )
+            self.assertIn("## Maintenance", text)
+            self.assertIn("chore(cleanup): tidy headers", text)
+            self.assertNotIn("## Other", text)
+            self.assertIn("[@Hero422](https://codeberg.org/Hero422) (1 commit)", text)
+            self.assertIn("[@keptn42](https://codeberg.org/keptn42) (1 commit)", text)
+            self.assertIn("[@rkcth](https://codeberg.org/rkcth) (reported)", text)
+
+        # Also verify real commit 34a576e credits rkcth from its Reported-by trailer when present.
+        if (REPO_ROOT / ".git").exists():
+            chk = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "34a576e^{commit}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if chk.returncode == 0:
+                contribs = release_notes_draft.collect_contributors(REPO_ROOT, "34a576e~1..34a576e")
+                md_links = [md for _disp, _cnt, md in contribs]
+                self.assertIn("[@rkcth](https://codeberg.org/rkcth)", md_links)
+
+    def test_package_release_includes_changelog_docs_and_licenses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            out = Path(tmp) / "out"
+            plugins = [
+                "kernels/ktqi.so",
+                "kernels/libr4d_hy4flash.so",
+                "kernels/libr4d_ricursive.so",
+                "kernels/libr4d_qwen4moe.so",
+                "quantizers/ktqquant.so",
+                "architectures/qwen35_ktq.so",
+                "architectures/qwen4_ktq.so",
+                "architectures/gemma4_ktq.so",
+                "architectures/bailing_ktq.so",
+                "architectures/nemotronh_ktq.so",
+                "architectures/hyv4flash.so",
+                "architectures/ricursive_ktq.so",
+            ]
+            for rel_path in plugins:
+                p = home / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ELF-TEST")
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(TOOLS_DIR / "package_release.sh"),
+                    str(home),
+                    "ktq-2.5.0-r0.6.0-test",
+                    "linux-x86_64-gfx1201",
+                    str(out),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+            pkg = "radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
+            tarball = out / f"{pkg}.tar.gz"
+            sha_file = out / f"{pkg}.tar.gz.sha256"
+            self.assertTrue(tarball.is_file())
+            self.assertTrue(sha_file.is_file())
+
+            with tarfile.open(tarball, "r:gz") as tf:
+                names = set(tf.getnames())
+
+            for required in (
+                f"{pkg}/README.md",
+                f"{pkg}/CHANGELOG.md",
+                f"{pkg}/LICENSE",
+                f"{pkg}/NOTICE",
+                f"{pkg}/LICENSES/MIT-exllamav3.txt",
+                f"{pkg}/docs/BUILD.md",
+                f"{pkg}/docs/FEATURE_PARITY.md",
+                f"{pkg}/docs/PERFORMANCE.md",
+                f"{pkg}/docs/CLEANUP_AND_OWNERSHIP.md",
+                f"{pkg}/examples/README.md",
+            ):
+                self.assertIn(required, names, f"Missing {required} in release tarball")
 
 
 if __name__ == "__main__":

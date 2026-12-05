@@ -1,10 +1,10 @@
-# ktqi performance notes and tuning
+# Historical: ktqi Dense Kernel Performance Notes (PR #53, Radiance 2.4.1)
 
-> **Naming note (`r0.6.0`):** Starting in `ktq-2.5.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.0`). Historical benchmark labels below reflect the original `r2.4.1` measurement run.
+> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.5.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.x`). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
 
-What the `hero/performance-optimizations` branch changed, which path a launch takes, the measured speed / quality, and the
-one tuning switch. Numbers: Qwen3.8-27B EXL3-V3 (host-embed files), one RX 9070 XT (gfx1201, 16 GB), radiance 2.4.1,
-medians of two interleaved passes; ratios vs keptn's `main` (6e3f284). R9700, TP2 / TP4 and 4.00+ bpw are not measured yet.
+This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the `KTQI_INT8_VERIFY` tuning switch.
+The RX 9070 XT section below measures Qwen3.8-27B EXL3-V3 (host-embed files) on one RX 9070 XT (`gfx1201`, 16 GB) at 2.00 and 3.00 bpw (`radiance 2.4.1`, medians of two interleaved passes vs `main` `6e3f284`).
+The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 and TP2 across 2.00 to 6.00 bpw up to 128k context; TP4 dense sweeps remain unmeasured here.
 
 ## Which kernel a launch uses (mad `a8g128`, by the launch's rows)
 
@@ -33,8 +33,8 @@ both builds, so the ratio shrinks slowly with context. Prefill's ratio shrinks w
 
 ## Speed on the R9700 (radiance's target card)
 
-Qwen3.8-27B EXL3-V3 (host-embed files), Radeon AI PRO R9700 32 GB at the 210 W cap, radiance 2.4.1; branch at d1bc028 vs `main`
-6e3f284; medians of 2-3 timed runs, one pass (a reversed second pass is pending). Ratios are branch / main: below 1 = faster for
+Qwen3.8-27B EXL3-V3 (host-embed files), Radeon AI PRO R9700 32 GB at the 210 W cap, radiance 2.4.1; [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) vs `main`
+`6e3f284`; medians of 2-3 timed runs, one pass (a reversed second pass is pending). Ratios are PR #53 / main: below 1 = faster for
 step time and TTFT, above 1 = faster for prefill tok/s. "DF" = DFlash2 speculative decoding.
 
 Decode step (batch 1), DF off, by bpw and context:
@@ -101,10 +101,10 @@ grows with bpw because the int8 activations' error stops hiding under the weight
 ## Tried and dropped
 Exact fold in the A8 prefill GEMM (7-10 % slower, no quality gain), int8 at 2..16 rows (not faster), K-split retune for the
 int8 kernel, b128 row loads, the 3-tile form at 25..32 rows, dual accumulator chains in the f16 decode form, zero-padding
-missing rows. Patches and data: rad-exl3-mix `v3/bench/w256/`, `data/w256/`.
+missing rows. Patches and data: [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix) (`v3/bench/w256/`, `data/w256/`).
 
 ## Open
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
   bit-exact host reference.
 - the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
-- R9700 / TP2 / TP4 / 4.00-6.00 bpw / contexts past 14k / the MoE path: to measure.
+- TP4 dense sweeps and a separate `ktqi_moe` benchmark report remain open (R9700 TP1/TP2 across 2.00 to 6.00 bpw up to 128k context are measured in the R9700 section above).

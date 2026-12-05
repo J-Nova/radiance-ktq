@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# package_release.sh -- package built radiance-ktq-oot plugins into a drop-in release tarball + SHA256SUMS.
+# package_release.sh -- package built radiance-ktq-oot plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
 #
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir>
@@ -24,7 +24,7 @@ PKG="radiance-ktq-oot-${VER}-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples}
+mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
 # Copy only our 12 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
@@ -49,9 +49,15 @@ for rel in \
   cp -aL "$HOME_IN/$rel" "$STAGE/$PKG/$rel"
 done
 
-cp -a "$SRC/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"
+cp -a "$SRC/README.md" "$SRC/CHANGELOG.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"
 if [ -d "$SRC/examples" ]; then
   cp -a "$SRC/examples/." "$STAGE/$PKG/examples/"
+fi
+if [ -d "$SRC/docs" ]; then
+  cp -a "$SRC/docs/." "$STAGE/$PKG/docs/"
+fi
+if [ -d "$SRC/LICENSES" ]; then
+  cp -a "$SRC/LICENSES/." "$STAGE/$PKG/LICENSES/"
 fi
 
 TARBALL="$OUT/${PKG}.tar.gz"

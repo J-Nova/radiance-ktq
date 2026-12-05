@@ -32,19 +32,25 @@ rad-convert <checkpoint> \
 
 To pack `RadixArk/Qwen4-35B-A3B-Dflash2` in place of native MTP (MXFP4 draft linears + 2-bit draft head + `ktqi_rerank`), pass `--draft-model <dflash2-checkpoint>` with `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk/PLE/vision weights without re-quantizing).
 
+For the v2 hybrid layout (KTQ `mad` routed MoE experts + rotated `i8` `fwht128` dense trunk, PLE key/value, and DFlash2 layers + unrotated `i8` `output.weight` for direct stock `logit_rerank` + FP8 E4M3 HyperConn and PLE + BF16 vision tower), use `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe`. This activates stock `libr4d` fused `i8a8h` ops while keeping KTQ routed experts.
+
 ## Serving notes (`Qwen/Qwen4-35B-A3B`)
 
 See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
 
 - **Kernel order:** Stock Radiance `v2.5.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) and sliding-window DFlash2 attention (`head_dim=128`, `block_size=16`, `gqa=8`), so `Qwen4-35B-A3B` uses stock `"libr4d,libavx,ktqi,spechub"` directly. Prepend `libr4d_qwen4moe` ahead of `libr4d` only for Qwen4 dense models with `indexer_n_heads > 8` (`qsa_score_bf16_h16`).
 - **PLE n-gram table:** The shipped recipes quantize `blk.*.ple_ngram.weight` to FP8 E4M3 (`19.07 GiB`, fixed Alibaba global scale `0.005126953125`, lossless on full-vocab KL), so `ngram-placement: ram` stays resident in pinned host RAM without HDD page faults. For BF16 PLE containers (`38.15 GiB`), set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM.
+- **DFlash2 layer replication (`RADIANCE_DF2_REPL`) and short-block drafting (`draft-short-from`):** On multi-GPU runs (`world > 1`) with `n_embd <= 2048`, DFlash2 drafter layers replicate across ranks by default (`repl_layers`, removing per-layer all-reduces). Set `RADIANCE_DF2_REPL=0` to disable replication and shard drafter layers across ranks instead. In `examples/qwen4-35b-a3b-tp2.yaml`, `draft-short-from: 4` shortens the DFlash2 block under `c >= 4` load.
+- **GDN recurrent state cache (`state_f16`):** Pass `--state-cache-dtype f16` (or `state-cache-dtype: f16` in YAML) to halve GDN recurrent state cache VRAM compared to `f32` (`out->state_f16_ok = 1`).
+- **Sparse KV streaming (`kv_stream_ok`):** Pass `--kv-resident` (or `kv-resident:` in YAML) to enable QSA sparse KV streaming (`out->kv_stream_ok = 1`; requires QSA attention).
 - **TP wire:** Use `tp-wire: exact` (fuses P2P all-reduce into HyperConn write; faster than `wht6` at `n_embd=2048`).
 - **Docker flags:** Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host pools lock cleanly and `libavx` uses `io_uring` instead of synchronous `pread`.
 
 ## Status
 
 - **Maturity tier:** `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4moe`); `Early Preview` for `qwen4exp` and `qwen4` (all served by `qwen4_ktq.so`; see [Plugin and Model Maturity Policy](../../CONTRIBUTING.md#plugin-and-model-maturity-policy)).
-- Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with converted `Qwen/Qwen4-35B-A3B` KTQ K4 `.rad` containers (`kv-cache-dtype: i8`, `tp-wire: exact`, `chained launches: on`):
+- **Radiance `v2.5.0` (2026-12-04, `exl3-2.5.0-r0.5.1`):** Live 2x R9700 TP2 smoke on unmodified `stilldeadcode/radiance:2.5.0` with `Qwen/Qwen4-35B-A3B` EXL3-V3 K5.5 + DFlash2 + FP8 E4M3 PLE (`ngram-placement: ram`, `kv-cache-dtype: i8`, `tp-wire: exact`, stock `"libr4d,libavx,ktqi,spechub"`): `0` warnings, `chained launches: on`, `537.7 tok/s` Code, `585.2 tok/s` Math, and `238.8 tok/s` OpenAI tool call PASS.
+- **Radiance `v2.4.1` baseline (2026-12-04, `exl3-2.4.1-r0.5.0`):** Verified live on R9700 (`gfx1201`) against unmodified stock `stilldeadcode/radiance:2.4.1` with converted `Qwen/Qwen4-35B-A3B` EXL3-V3 K4 `.rad` containers (`kv-cache-dtype: i8`, `tp-wire: exact`, `chained launches: on`):
   - Native MTP (`blk.40` K4): TP1 (`19.70 GiB` VRAM), TP2 (`11.56 GiB/card`, `229-247 tok/s` at 230 W), QSA 5.8K long-context needle, OpenAI tool calls, and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`).
   - DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `num-speculative-tokens: 7`, `draft-coupling: on`, `KTQI_INT8_VERIFY=1`): TP1 (`20.54 GiB` VRAM) and TP2 (`AL = 5.24`, `92.1%` pos-0 acceptance, `320.7 tok/s` code and `374.2 tok/s` GSM8K thinking at 230 W), Vision (`red`), and OpenAI tool calls.
   - FP8 E4M3 PLE (`19.07 GiB` PLE, `38.39 GiB` total `.rad`, `ngram-placement: ram`): `-0.00031` mean KL delta vs BF16 PLE across 204K `gen+asst` positions (`0.03426` vs `0.03457`).
