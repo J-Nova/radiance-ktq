@@ -754,8 +754,11 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
   }
 }
 
+// Waves a SIMD: 6, but 5 for the four-tile instance at the three-word rates (K7, K5.125-7.875), which spilled at 6
+// (240 VGPRs, 44-96 B of scratch read in the K loop).
 template <class R, int NPW, int MT, bool KS, bool XL, class CH = R4dUnchained>
-__global__ void __launch_bounds__(KTQR4D_NT_LB) __attribute__((amdgpu_waves_per_eu(6, 6)))
+__global__ void __launch_bounds__(KTQR4D_NT_LB)
+__attribute__((amdgpu_waves_per_eu(MT == 4 && R::NW == 3 ? 5 : 6, MT == 4 && R::NW == 3 ? 5 : 6)))
 ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
