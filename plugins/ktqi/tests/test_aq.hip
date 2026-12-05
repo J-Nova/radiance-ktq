@@ -17,6 +17,7 @@
 #include "ktqi_abi.h"
 #include "ktqi_pin.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -481,12 +482,15 @@ static int test_xb() {
 
 // ---- --bench (w295): the decode band's producer sites timed back to back (us a launch over `reps` launches, null stream),
 // beside an empty kernel's launch (the floor): pre rmsnorm + res at K 5120 with 3 / 2 planes (the GDN / attention and
-// MLP norms), silu_mul at K 17408 (down's), form xb, 1 row.
+// MLP norms), silu_mul at K 17408 (down's), form xb at 1 row; the same at 2048 rows (a prefill chunk, int8 planes) with the
+// bytes moved once (x, res and xo, the planes) over the time.
 __global__ static void bench_empty_kernel() {}
 static void bench_sites(int reps) {
     struct C { const char* name; const char* pre; int K, planes, res, M; };
     const C cs[] = { { "rms3res", "rmsnorm", 5120, 3, 1, 1 }, { "rms2res", "rmsnorm", 5120, 2, 1, 1 },
-                     { "rms3", "rmsnorm", 5120, 3, 0, 1 }, { "silu1", "silu_mul", 17408, 1, 0, 1 } };
+                     { "rms3", "rmsnorm", 5120, 3, 0, 1 }, { "silu1", "silu_mul", 17408, 1, 0, 1 },
+                     { "rms3res", "rmsnorm", 5120, 3, 1, 2048 }, { "rms2res", "rmsnorm", 5120, 2, 1, 2048 },
+                     { "silu1", "silu_mul", 17408, 1, 0, 2048 } };
     hipEvent_t e0, e1;
     HIPCHECK(hipEventCreate(&e0)); HIPCHECK(hipEventCreate(&e1));
     {
@@ -499,7 +503,6 @@ static void bench_sites(int reps) {
     }
     for (const C& c : cs) {
         const int K = c.K, np = c.planes, T = c.M, xw = std::strcmp(c.pre, "silu_mul") ? K : 2 * K;
-        const int64_t rb = ktqi_aq_xb_row_bytes(K, np);
         std::vector<uint16_t> xh((size_t)T * xw), rh((size_t)T * K);
         for (auto& q : xh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
         for (auto& q : rh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 1e9f);   // tiny: x stays bounded over the reps
@@ -509,10 +512,12 @@ static void bench_sites(int reps) {
         for (auto& q : sv) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
         void *dx = dput(xh.data(), xh.size() * 2), *dr = dput(rh.data(), rh.size() * 2), *dg = dput(gain.data(), (size_t)K * 4);
         void* ds = dput(sv.data(), (size_t)K * 2);
+        const bool xb = T <= 8;   // the decode band's form xb, else the int8 planes (prefill)
+        const int64_t rb = xb ? ktqi_aq_xb_row_bytes(K, np) : ktqi_aq_row_bytes(K, np);
         void* dq;
         HIPCHECK(hipMalloc(&dq, (size_t)T * rb));
-        RadParam p[8] = { RAD_INT("M", 8), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("pre", c.pre), f64p("eps", 1e-6),
-                          f64p("wadd", 1.0), RAD_STR("form", "xb"), RAD_INT("res", 1) };
+        RadParam p[8] = { RAD_INT("M", xb ? 8 : 2048), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("pre", c.pre),
+                          f64p("eps", 1e-6), f64p("wadd", 1.0), RAD_STR("form", xb ? "xb" : "int8"), RAD_INT("res", 1) };
         RadTensor t[KTQI_AQ_N_OPD]{};
         t[KTQI_AQ_X] = tensor(dx, RAD_BF16, T, xw);
         for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds, RAD_F16, 1, K);
@@ -522,13 +527,16 @@ static void bench_sites(int reps) {
         RadArgs a{};
         a.p = p; a.n_p = c.res ? 8 : 7; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
         int rc = 0;
-        for (int i = 0; i < 100; ++i) rc |= RQ->launch(&a, nullptr);
+        const int nr = T > 8 ? std::max(reps / 20, 20) : reps;
+        for (int i = 0; i < (T > 8 ? 10 : 100); ++i) rc |= RQ->launch(&a, nullptr);
         HIPCHECK(hipEventRecord(e0, nullptr));
-        for (int i = 0; i < reps; ++i) rc |= RQ->launch(&a, nullptr);
+        for (int i = 0; i < nr; ++i) rc |= RQ->launch(&a, nullptr);
         HIPCHECK(hipEventRecord(e1, nullptr)); HIPCHECK(hipEventSynchronize(e1));
         float ms = 0; HIPCHECK(hipEventElapsedTime(&ms, e0, e1));
-        std::printf("bench %-8s K %5d planes %d res %d M %d: %.3f us a launch%s\n", c.name, K, np, c.res, T, 1e3 * ms / reps,
-                    rc ? "  (launch failed)" : "");
+        const double us = 1e3 * ms / nr;
+        const double bytes = (double)T * (2.0 * xw + (c.res ? 4.0 * K : 0.0) + (double)rb);   // x (+ res, xo) read / written once, the planes
+        std::printf("bench %-8s K %5d planes %d res %d M %4d: %.3f us a launch, %.0f GB/s (x%s, planes)%s\n", c.name, K, np, c.res, T, us,
+                    bytes / us * 1e-3, c.res ? " + res + xo" : "", rc ? "  (launch failed)" : "");
         HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dr)); HIPCHECK(hipFree(dg)); HIPCHECK(hipFree(ds)); HIPCHECK(hipFree(dq));
     }
 }
