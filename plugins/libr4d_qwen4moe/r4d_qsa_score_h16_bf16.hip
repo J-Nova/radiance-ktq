@@ -2,7 +2,7 @@
 // Copyright 2026 keptn42
 // r4d_qsa_score_h16_bf16.hip -- QSA indexer block score for 9..16 query heads on RDNA4 (gfx12xx).
 //
-// Stock Radiance v2.5.0 libr4d's qsa_score_bf16 caps `heads` at 8 (kMaxH = 8). Qwen4 dense
+// Stock Radiance v2.6.0 libr4d's qsa_score_bf16 caps `heads` at 8 (kMaxH = 8). Qwen4 dense
 // (`Qwen4TextConfig` in huggingface/transformers#51678) sets `indexer_n_heads = 16` and
 // `indexer_head_dim = 256`. This delta kernel serves `heads` in [9, 16] and `n` in {32..256}
 // (multiples of 32), staging the kQT query rows in LDS so block keys are read once per tile

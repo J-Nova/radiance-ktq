@@ -6,7 +6,7 @@
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_hy4flash LANGUAGES CXX HIP)
-  find_package(radiance 47 REQUIRED)
+  find_package(radiance 48 REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
   if(KTQ_BUILD_TESTS)

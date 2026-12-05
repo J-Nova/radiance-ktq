@@ -1,4 +1,4 @@
-# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 47).
+# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 48).
 
 find_library(KTQI_LIBM m)
 find_library(KTQI_DL dl)

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# KtqOotHelpers.cmake -- shared ABI 47 guard, C99 decoder contract and OOT test helpers.
+# KtqOotHelpers.cmake -- shared ABI 48 guard, C99 decoder contract and OOT test helpers.
 
 include_guard(GLOBAL)
 
-function(ktq_require_abi47)
+function(ktq_require_abi48)
   if(NOT DEFINED RADIANCE_ABI_VERSION)
-    message(FATAL_ERROR "RADIANCE_ABI_VERSION is not defined; call find_package(radiance 47 REQUIRED) first")
+    message(FATAL_ERROR "RADIANCE_ABI_VERSION is not defined; call find_package(radiance 48 REQUIRED) first")
   endif()
-  if(NOT RADIANCE_ABI_VERSION EQUAL 47)
+  if(NOT RADIANCE_ABI_VERSION EQUAL 48)
     message(FATAL_ERROR
-      "radiance-ktq-oot requires Radiance plugin ABI 47; found ABI ${RADIANCE_ABI_VERSION}. "
-      "Point CMAKE_PREFIX_PATH at a Radiance v2.5.x install prefix.")
+      "radiance-ktq-oot requires Radiance plugin ABI 48; found ABI ${RADIANCE_ABI_VERSION}. "
+      "Point CMAKE_PREFIX_PATH at a Radiance v2.6.x install prefix.")
   endif()
 endfunction()
 

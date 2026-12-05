@@ -1,6 +1,6 @@
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *
- * Implements Plugin ABI 47 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 48 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
  *   - Heterogeneous 88-layer Puzzle trunk (`layers_block_type`, per-layer `block_configs`):
  *       Mamba-2 (40 layers): KTQ `ssm_in_z` and `ssm_in_xbc` (row-mapped from `in_proj.weight`)
  *         sharing a 2-plane `KtqAq` (`h_buf = w.h` for BF16 `ssm_dt`), `ple_conv_bias`,
@@ -1344,7 +1344,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (ctx->draft_coupling != 0) {
                 fprintf(stderr, "radiance: nemotronh_ktq: --draft-coupling on is unsupported; "
                                 "LiLiCorr lattice correlator has no coupled walk in Radiance "
-                                "v2.5.0\n");
+                                "v2.6.0\n");
                 return RAD_E_UNSUPPORTED;
             }
             const char* tids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",

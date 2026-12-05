@@ -1,4 +1,4 @@
-# plugins/gemma4_ktq/CMakeLists.txt -- Gemma 4 dense and MoE KTQ architecture plugin (ABI 47).
+# plugins/gemma4_ktq/CMakeLists.txt -- Gemma 4 dense and MoE KTQ architecture plugin (ABI 48).
 
 rad_add_plugin(gemma4_ktq architectures
   SOURCES gemma4_ktq.cpp

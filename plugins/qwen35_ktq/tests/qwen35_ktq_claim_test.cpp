@@ -1,4 +1,4 @@
-/* qwen35_ktq_claim_test.cpp -- verify ABI 47 multi-claim exports for qwen35_ktq.so via dlopen. */
+/* qwen35_ktq_claim_test.cpp -- verify ABI 48 multi-claim exports for qwen35_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
         dlsym(h, "rad_arch_probe"));
 
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 48");
     check(dlsym(h, "rad_plugin_abi_layout") != nullptr, "rad_plugin_abi_layout");
     check(info != nullptr && info->name != nullptr && std::string(info->name) == "qwen35_ktq",
           "rad_plugin_info->name == qwen35_ktq");

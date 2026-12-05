@@ -724,7 +724,7 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     if (i8 && !sliding) {
         if (L <= 0 || L % 128 != 0 || R <= 0 || (R & 1) != 0) return 0;
         const int64_t rb = x07_row_bytes(L, R);
-        /* Stock Radiance v2.5.0 (ABI 47) computes rad_kv_row_elems(RAD_I8, head_dim) =
+        /* Stock Radiance v2.6.0 (ABI 48) computes rad_kv_row_elems(RAD_I8, head_dim) =
          * 2 * head_dim + 4 across pool sizing, host mirror pitch, prefix cache, and kvbind.
          * Since rb - 4 is even whenever L % 128 == 0 and R % 2 == 0, setting head_dim to
          * (rb - 4) / 2 allocates and binds exact 656 B X-07 rows without core patches. */

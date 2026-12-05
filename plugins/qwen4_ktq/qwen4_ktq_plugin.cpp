@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* qwen4_ktq_plugin.cpp -- multi-claim ABI 47 architecture plugin for Qwen4-Exp (`qwen4exp`),
+/* qwen4_ktq_plugin.cpp -- multi-claim ABI 48 architecture plugin for Qwen4-Exp (`qwen4exp`),
  * Qwen4-MoE (`qwen4moe`), and Qwen4 dense (`qwen4`) KTQ containers.
  *
  * One .so exports all three `(arch_id, "ktq")` claims via RAD_ARCH_PLUGIN_CLAIMS_NAMED with

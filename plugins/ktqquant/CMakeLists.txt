@@ -1,4 +1,4 @@
-# plugins/ktqquant/CMakeLists.txt -- KTQ quantiser importer plugin (host only, ABI 47).
+# plugins/ktqquant/CMakeLists.txt -- KTQ quantiser importer plugin (host only, ABI 48).
 
 find_library(KTQQUANT_LIBM m)
 find_package(Threads REQUIRED)

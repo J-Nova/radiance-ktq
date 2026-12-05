@@ -31,7 +31,7 @@ typedef struct KtqiGemm {
     const unsigned char* xq;
     int64_t     xq_ld;
     int32_t     xq_plane;
-    int32_t     chain; /* ABI 47 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    int32_t     chain; /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     int32_t     i8;    /* INT8 VERIFY (opt-in, nt.c): nt_pass_i8 on the A8 path's int8 rows (a8g128 mad, KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows) */
     /* ... its rows: matrix 0's int8 row t at i8x + t i8_ld, matrix 1's (a stacked weight's second half) i8_mx on, the f32
      * scales of matrix i at i8_so + i i8_ms from matrix 0's int8 row. A producer's (AQ, the int8 form: nt.c) or, i8x null,

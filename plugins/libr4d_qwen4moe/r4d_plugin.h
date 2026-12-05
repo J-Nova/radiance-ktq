@@ -1,4 +1,4 @@
-/* r4d_plugin.h -- host declarations shared by libr4d_qwen4moe translation units (ABI 47).
+/* r4d_plugin.h -- host declarations shared by libr4d_qwen4moe translation units (ABI 48).
  *
  * r4d_rows.cpp and r4d_shapes.cpp are pure host C++ and include only this header and the
  * Radiance ABI headers (no r4d.h or <hip/hip_runtime.h>), so host tests and schema checks
