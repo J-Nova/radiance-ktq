@@ -1,4 +1,4 @@
-/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 46).
+/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 47).
  *
  * One source builds three architecture plugins (mirroring plugins/qwen35_ktq/):
  *   - qwen4exp_ktq.so  ("qwen4exp", "ktq")  model_type: "qwen4_exp"

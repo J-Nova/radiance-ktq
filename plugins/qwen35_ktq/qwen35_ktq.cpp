@@ -1,6 +1,6 @@
 /* qwen35_ktq.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ weights.
  *
- * Implements out-of-tree architecture plugin for plugin ABI 46.
+ * Implements out-of-tree architecture plugin for plugin ABI 47.
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
  * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h),
  * replacing projection gemm_nt declarations with the dense KTQ op (ktqi_dense).

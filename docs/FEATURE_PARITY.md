@@ -16,8 +16,9 @@ Legend:
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
 | ABI 47 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
-| KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
+| KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`) | YES (`bf16`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | NEXT | N/A | N/A | N/A | YES | N/A |
+| Mid-Chunk State Checkpoint | `ckpt_snap_ok` (`--prefill-tail-snapshot`) | NEXT | NEXT | YES | N/A | NEXT | NEXT | N/A | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
@@ -25,8 +26,8 @@ Legend:
 | Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | NEXT | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES (MTP / DFlash2) | YES | YES | YES | YES | YES (DFlash2) |
 | Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (MTP / DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
-| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | N/A | YES | N/A | N/A | YES | YES |
-| Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | N/A | YES | N/A | N/A | N/A | N/A |
+| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES (DFlash2) | YES | N/A | N/A | YES | YES |
+| Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES (opt-in; `tree_pays = 0`) | N/A | YES | N/A | N/A | N/A | N/A |
 | KTQ Rerank at TP2 / TP4 | `ktqi_rerank` (`vocab_off`) | YES | YES | YES (DFlash2) | N/A | N/A | N/A | N/A | YES |
 | Disk-Backed N-gram / Engram Tables | `--ngram-placement disk` (`RowScale`) | N/A | N/A | YES (FP8 PLE / mapped) | N/A | N/A | N/A | YES | N/A |
 | Multimodal Towers (Vision / Audio) | `max_enc_patches`, `max_audio_frames` | YES | YES | YES (ViT BF16) | YES | YES | YES (RADIO) | CORE (vis proc) | N/A |
@@ -34,6 +35,9 @@ Legend:
 
 Notes on Section 1:
 - `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`hyv4flash` today; `qwen4_ktq` currently sets `kv_stream_ok = 0` and is tracked as `NEXT`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
+- `ckpt_snap_ok` (`--prefill-tail-snapshot`) applies to architectures with recurrent linear state (GDN, KDA, Mamba2). `qwen4_ktq` sets `ckpt_snap_ok = 1`; `qwen35_ktq`, `bailing_ktq`, and `nemotronh_ktq` currently leave `ckpt_snap_ok = 0` (`NEXT`); pure-attention architectures (`gemma4_ktq`, `hyv4flash`, `ricursive_ktq`) are `N/A`.
+- `qwen35_ktq` (`qwen35moe`) reports `tree_pays = 0` in `probe()` because linear verification is the default on routed MoE; passing explicit `--draft-tree` (`ctx->draft_tree = 1`) still enables DFlash2 tree verification on MoE.
+- Full `i4r` / `i6r` KV cache quantization (`rad_kv_cache_dtype_i4r`) is supported in `qwen35_ktq` and `qwen4_ktq`. `gemma4_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq` support `bf16` / `i8` only (`rad_kv_cache_dtype`), and `bailing_ktq` supports `bf16` only.
 - All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 47 claims through `r0.8.0` so existing EXL3-V3 containers load unchanged (compat removal tracked in #71 for `r0.9.0`).
 - `qwen4_ktq` (`qwen4moe`) is at `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4exp` and `qwen4` at `Early Preview`), live-verified on R9700 (`gfx1201`) with DFlash2, native MTP, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls.
 - On `--draft-coupling on`, `qwen35_ktq` (`DFlash1`), `gemma4_ktq` (`DFlash1` and assistant head), and `nemotronh_ktq` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock Radiance.
