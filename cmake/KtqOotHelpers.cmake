@@ -10,7 +10,7 @@ function(ktq_require_abi48)
   endif()
   if(NOT RADIANCE_ABI_VERSION EQUAL 48)
     message(FATAL_ERROR
-      "radiance-ktq-oot requires Radiance plugin ABI 48; found ABI ${RADIANCE_ABI_VERSION}. "
+      "radiance-ktq requires Radiance plugin ABI 48; found ABI ${RADIANCE_ABI_VERSION}. "
       "Point CMAKE_PREFIX_PATH at a Radiance v2.6.x install prefix.")
   endif()
 endfunction()

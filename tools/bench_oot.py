@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-"""bench_oot.py -- reproducible microbench, serving (c1..c8), and KL runner for radiance-ktq-oot.
+"""bench_oot.py -- reproducible microbench, serving (c1..c8), and KL runner for radiance-ktq.
 
 Subcommands:
   micro    Run ktqi dense (bench_twopass), MoE (test_moe --bench), and optional delta kernel
@@ -922,7 +922,7 @@ def run_serving(args: argparse.Namespace, repo: Path) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Reproducible microbench, serving (c1..c8), and KL runner for radiance-ktq-oot."
+        description="Reproducible microbench, serving (c1..c8), and KL runner for radiance-ktq."
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# Dockerfile.build -- compile radiance-ktq-oot from source inside a Radiance v2.6.0
+# Dockerfile.build -- compile radiance-ktq from source inside a Radiance v2.6.0
 # SDK builder image (CMake, ROCm/HIP, bash, radianceConfig.cmake) and layer the built
 # plugins onto the minimal stock stilldeadcode/radiance:2.6.0 runtime image.
 #
@@ -21,7 +21,7 @@ ARG RADIANCE_PREFIX=/usr/local
 ARG GPU_TARGETS=gfx1201
 ARG JOBS=12
 
-WORKDIR /src/radiance-ktq-oot
+WORKDIR /src/radiance-ktq
 COPY . .
 
 RUN ./install.sh \

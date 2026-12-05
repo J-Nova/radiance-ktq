@@ -30,7 +30,7 @@ usage() {
   cat <<'EOF'
 Usage: release_oot.sh --version <tag> [options] [-- <extra-cmake-args...>]
 
-Prepare and verify a radiance-ktq-oot release tarball without pushing tags or publishing.
+Prepare and verify a radiance-ktq release tarball without pushing tags or publishing.
 
 Options:
   --version TAG      Release version tag (e.g. ktq-2.6.0-r0.6.0) [required]
@@ -116,7 +116,7 @@ if [ -z "$NOTES_OUT" ]; then
   NOTES_OUT="${OUT_DIR}/RELEASE_NOTES_${VERSION}.md"
 fi
 
-PKG="radiance-ktq-oot-${VERSION}-${ARCH}"
+PKG="radiance-ktq-${VERSION}-${ARCH}"
 TARBALL="${OUT_DIR}/${PKG}.tar.gz"
 
 if [ "$DRY_RUN" -eq 1 ]; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq-oot.
+# gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq.
 #
 # Orchestrates:
 #   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe)
@@ -55,7 +55,7 @@ usage() {
   cat <<'EOF'
 Usage: gpu_gate_oot.sh [options]
 
-Run the unified RDNA 4 (gfx12) GPU verification gate for radiance-ktq-oot and
+Run the unified RDNA 4 (gfx12) GPU verification gate for radiance-ktq and
 emit structured JSON and Markdown reports with clean PASS/FAIL exit codes.
 Note: --cards (2,3), --cpuset-cpus (8-19), and --lock-cmd are maintainer defaults;
 override them on other hosts.

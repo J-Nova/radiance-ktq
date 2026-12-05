@@ -1,4 +1,4 @@
-# Building and Verifying `radiance-ktq-oot`
+# Building and Verifying `radiance-ktq`
 
 This guide covers manual CMake builds, per-plugin toggles, host and GPU test suites, release packaging, and recipe tools.
 For a one-command install, see [`install.sh`](../install.sh) in the [root README](../README.md).

@@ -137,7 +137,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             head_ref="HEAD",
         )
         self.assertIn("# ktq-2.6.0-r0.6.0-test", text)
-        self.assertIn("radiance-ktq-oot-ktq-2.6.0-r0.6.0-test-", text)
+        self.assertIn("radiance-ktq-ktq-2.6.0-r0.6.0-test-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
         # Strict ASCII hygiene.
@@ -284,7 +284,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-            pkg = "radiance-ktq-oot-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
             tarball = out / f"{pkg}.tar.gz"
             sha_file = out / f"{pkg}.tar.gz.sha256"
             self.assertTrue(tarball.is_file())

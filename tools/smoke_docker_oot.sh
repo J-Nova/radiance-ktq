@@ -119,8 +119,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  docker run --rm --network none -v $DISP_HOME:/plugins:ro --entrypoint /bin/sh $IMAGE -c '/opt/radiance/bin/rad-schemas /plugins/kernels/*.so <stock-kernels>'"
   echo "  docker run --rm --network none --entrypoint /opt/radiance/bin/radiance $IMAGE --help"
   echo "[dry-run] Planned Dockerfile.overlay build & runtime checks:"
-  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins -t radiance-ktq-oot-smoke:dir <staged-ctx>"
-  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins.tar.gz -t radiance-ktq-oot-smoke:tar <staged-ctx>"
+  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins -t radiance-ktq-smoke:dir <staged-ctx>"
+  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins.tar.gz -t radiance-ktq-smoke:tar <staged-ctx>"
   echo "  (from $DISP_TAR and $DISP_HOME, checking default uid and --user 1000:1000 with rad-info --plugins, rad-schemas, radiance --help)"
   exit 0
 fi
@@ -278,7 +278,7 @@ build_and_verify_overlay() {
   local ctx_dir="$1"
   local plugin_src_arg="$2"
   local label="$3"
-  local tag="radiance-ktq-oot-smoke:$$-${label}"
+  local tag="radiance-ktq-smoke:$$-${label}"
   TEMP_TAGS+=("$tag")
 
   echo "=== [$label] Building Dockerfile.overlay (PLUGIN_SRC=$plugin_src_arg) ==="

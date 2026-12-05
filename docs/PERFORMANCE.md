@@ -1,8 +1,8 @@
 # Historical: ktqi Dense Kernel Performance Notes (PR #53, Radiance 2.4.1)
 
-> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.x`). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
+> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.x`). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
 
-This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the `KTQI_INT8_VERIFY` tuning switch.
+This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the `KTQI_INT8_VERIFY` tuning switch.
 The RX 9070 XT section below measures Qwen3.8-27B EXL3-V3 (host-embed files) on one RX 9070 XT (`gfx1201`, 16 GB) at 2.00 and 3.00 bpw (`radiance 2.4.1`, medians of two interleaved passes vs `main` `6e3f284`).
 The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 and TP2 across 2.00 to 6.00 bpw up to 128k context; TP4 dense sweeps remain unmeasured here.
 
@@ -33,7 +33,7 @@ both builds, so the ratio shrinks slowly with context. Prefill's ratio shrinks w
 
 ## Speed on the R9700 (radiance's target card)
 
-Qwen3.8-27B EXL3-V3 (host-embed files), Radeon AI PRO R9700 32 GB at the 210 W cap, radiance 2.4.1; [PR #53](https://codeberg.org/keptn42/radiance-exl3-oot/pulls/53) vs `main`
+Qwen3.8-27B EXL3-V3 (host-embed files), Radeon AI PRO R9700 32 GB at the 210 W cap, radiance 2.4.1; [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) vs `main`
 `6e3f284`; medians of 2-3 timed runs, one pass (a reversed second pass is pending). Ratios are PR #53 / main: below 1 = faster for
 step time and TTFT, above 1 = faster for prefill tok/s. "DF" = DFlash2 speculative decoding.
 

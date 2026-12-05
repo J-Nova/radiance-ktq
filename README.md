@@ -1,8 +1,8 @@
-# radiance-ktq-oot (`radiance-exl3-oot`)
+# radiance-ktq
 
 Out-of-tree KTQ (and legacy EXL3-V3 compatible) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on RDNA 4 (`gfx12`) GPUs.
 Load prebuilt `.so` plugins directly on top of stock `stilldeadcode/radiance`, or build from source against an installed Radiance SDK prefix with zero core patches.
-See the [Releases](https://codeberg.org/keptn42/radiance-exl3-oot/releases) page for the exact stock Radiance version and Plugin ABI targeted by each release.
+See the [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) page for the exact stock Radiance version and Plugin ABI targeted by each release.
 
 ## Goal and Policy
 
@@ -50,16 +50,16 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 ## Quick Start
 
-> **Release note:** `main` targets the upcoming `ktq-2.6.0-r0.6.0` release (`radiance-ktq-oot-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
-> If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-exl3-oot/src/tag/exl3-2.5.0-r0.5.1/README.md).
+> **Release note:** `main` targets the upcoming `ktq-2.6.0-r0.6.0` release (`radiance-ktq-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
+> If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-ktq/src/tag/exl3-2.5.0-r0.5.1/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
 
-Download the latest release tarball (`radiance-ktq-oot-<release-tag>-linux-x86_64-gfx1201.tar.gz`) from the [Releases](https://codeberg.org/keptn42/radiance-exl3-oot/releases) page and match `<radiance-version>` to the Radiance release noted there:
+Download the latest release tarball (`radiance-ktq-<release-tag>-linux-x86_64-gfx1201.tar.gz`) from the [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) page and match `<radiance-version>` to the Radiance release noted there:
 
 ```bash
 mkdir -p ./oot-plugins
-tar -xzf radiance-ktq-oot-<release-tag>-linux-x86_64-gfx1201.tar.gz \
+tar -xzf radiance-ktq-<release-tag>-linux-x86_64-gfx1201.tar.gz \
   --strip-components=1 -C ./oot-plugins
 ```
 
@@ -88,7 +88,7 @@ The stock `stilldeadcode/radiance` image is a minimal runtime-only container (no
 ```bash
 # Build directly from the downloaded release tarball
 docker build -f Dockerfile.overlay \
-  --build-arg PLUGIN_SRC=radiance-ktq-oot-<release-tag>-linux-x86_64-gfx1201.tar.gz \
+  --build-arg PLUGIN_SRC=radiance-ktq-<release-tag>-linux-x86_64-gfx1201.tar.gz \
   -t radiance-ktq:latest .
 
 # Or build from an unpacked ./oot-plugins directory

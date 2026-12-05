@@ -1,6 +1,6 @@
 # libr4d_ricursive -- minimal RDNA4 (gfx12xx) kernel library for Ricursive models.
 #
-# Built in radiance-ktq-oot, or standalone against an installed Radiance ABI 48 SDK:
+# Built in radiance-ktq, or standalone against an installed Radiance ABI 48 SDK:
 #   cmake -S plugins/libr4d_ricursive -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
