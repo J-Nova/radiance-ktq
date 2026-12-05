@@ -32,7 +32,6 @@
  * routed norm itself (ext_in: Src::norm null, the block reads h already normed).
  */
 
-#include "qwen35_ktq.h"
 #ifndef QWEN35_KTQ_MOE
 #define QWEN35_KTQ_MOE 0
 #endif
@@ -1641,76 +1640,3 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 } /* namespace QWEN35_KTQ_NS */
-
-#ifndef QWEN35_KTQ_PLUGIN_NAME
-#define QWEN35_KTQ_PLUGIN_NAME "qwen35_ktq"
-#endif
-#ifndef QWEN35_KTQ_ARCH_ID
-#define QWEN35_KTQ_ARCH_ID "qwen35"
-#endif
-#ifndef QWEN35_KTQ_VERSION
-#define QWEN35_KTQ_VERSION "1.13.0"
-#endif
-#ifndef QWEN35_KTQ_DESC
-#define QWEN35_KTQ_DESC "Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ block code"
-#endif
-
-#ifndef RAD_ARCH_NO_EXPORTS
-static const RadPluginInfo kPluginInfo = {
-    RAD_PLUGIN_ARCH,
-    QWEN35_KTQ_PLUGIN_NAME,
-    QWEN35_KTQ_VERSION,
-    QWEN35_KTQ_DESC,
-    ""
-};
-
-#include "rad_abi_layout.h"
-RAD_PLUGIN_ABI_LAYOUT_EXPORT
-
-extern "C" {
-
-uint32_t rad_plugin_abi_version(void) {
-    return RAD_ABI_VERSION;
-}
-
-const RadPluginInfo* rad_plugin_info(void) {
-    return &kPluginInfo;
-}
-
-const char* rad_arch_id(void) {
-    return QWEN35_KTQ_ARCH_ID;
-}
-
-const char* rad_arch_quant(void) {
-    return "ktq";
-}
-
-/* Reads only ktq containers: a checkpoint whose quantisation was imported weight by weight is
- * qwen35_fp8's, and a second taker for one would have the engine refuse it
- * (rad_arch_serves_imports, rad_builder.h). */
-int rad_arch_serves_imports(void) {
-    return 0;
-}
-
-/* Multi-instance, as gemma4_ktq: every per-instance state is in Model, indexed by slot (g_model,
- * above). The one piece outside it, ktq_act_meta (ktq_dense_op.h), is thread_local and held only
- * while a declare runs; ktq_test_pins is a test-only switch set before any engine starts. So
- * several engines may serve this plugin at once. */
-int rad_arch_multi_instance(void) {
-    return 1;
-}
-
-int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    return QWEN35_KTQ_NS::declare(b, meta, ctx);
-}
-
-void rad_arch_step(RadCtx* c, const RadBatch* batch) {
-    QWEN35_KTQ_NS::step(c, batch);
-}
-
-int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return QWEN35_KTQ_NS::probe(meta, out);
-}
-
-} /* extern "C" */
-#endif

@@ -1857,7 +1857,7 @@ int main(int argc, char** argv) {
     check(QI && !std::strcmp(QI->name, "ktqi") && QI->decode, "rad_quant_at(0) is ktqi, with a decoder");
     const RadQuantizerInfo* q_leg = at(1);
     check(q_leg && !std::strcmp(q_leg->name, "exl3i") && q_leg->decode == QI->decode &&
-              q_leg->encoding == QI->encoding && q_leg->quantize == QI->quantize,
+              q_leg->encoding && q_leg->quantize && q_leg->row_block == QI->row_block,
           "rad_quant_at(1) is legacy exl3i alias forwarding to ktqi");
     check(at(2) == nullptr, "no third quantiser");
     {
@@ -1877,6 +1877,17 @@ int main(int argc, char** argv) {
     }
 
     test_ktqi();
+    {
+        /* Legacy exl3i alias forwards encoding/quantize identically to ktqi (with one-shot notice). */
+        Opts op = base(DIRI);
+        op.s("codebook", "mad");
+        RadQuantWeight qw = weight("blk.0.ffn_down.weight", 128, 256);
+        RadEncoding e_ktq{}, e_leg{};
+        check(QI->encoding(op.data(), op.n(), &qw, &e_ktq) == RAD_OK &&
+              q_leg->encoding(op.data(), op.n(), &qw, &e_leg) == RAD_OK &&
+              std::memcmp(&e_ktq, &e_leg, sizeof e_ktq) == 0,
+              "legacy exl3i alias encoding matches ktqi");
+    }
     test_ktqi_mad();
     test_ktqi_moe();
     test_ktqi_moe_gemma4();

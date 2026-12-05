@@ -1142,6 +1142,26 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     }
 }
 
+void warn_legacy_exl3i_alias() {
+    static int warned = 0;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0) {
+        std::fprintf(stderr,
+                     "radiance: ktqquant: deprecation notice: recipe quantizer alias 'exl3i' is "
+                     "deprecated and will be removed in r0.9.0; migrate recipes to 'ktqi'\n");
+    }
+}
+
+int encoding_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
+    warn_legacy_exl3i_alias();
+    return encoding_i(o, n_o, w, out);
+}
+
+int quantize_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
+                      int64_t row0, int64_t rows, void* const* planes) {
+    warn_legacy_exl3i_alias();
+    return quantize_i(o, n_o, w, src, row0, rows, planes);
+}
+
 const RadQuantizerInfo kQuant[] = {
     {
         kNameI,
@@ -1155,7 +1175,7 @@ const RadQuantizerInfo kQuant[] = {
         "deprecated recipe alias for ktqi (removed in r0.9.0): imports trellises from src=DIR "
         "into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
         kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
-        encoding_i, row_block, quantize_i, decode_i,
+        encoding_legacy_i, row_block, quantize_legacy_i, decode_i,
     },
 };
 

@@ -1173,6 +1173,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     KtqActScope act_scope(meta, "bailing_ktq");
     m.nm = Names(ctx->scope);
     auto& g = m.g;

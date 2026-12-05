@@ -103,7 +103,7 @@ static int table(const RadTensor* t, int p, int64_t N, int64_t K, int64_t y_cols
     const size_t align = rec ? 4 : (p == KTQI_MP_SVH ? 16 : 8);
     if (t->stride[0] != 0) {   /* the stacked form's entries: the alignment the kernels read at */
         if (!rad_ptr_aligned(t->data, align) || *s0 % (int64_t)align) return RAD_E_ALIGN;
-    } else if (!rad_ptr_aligned(t->data, p == KTQI_MP_SVH ? 16 : 8)) {
+    } else if (!rad_ptr_aligned(t->data, 8)) {   /* pointer array (const void* const*): 8-byte aligned */
         return RAD_E_ALIGN;
     }
     return RAD_OK;

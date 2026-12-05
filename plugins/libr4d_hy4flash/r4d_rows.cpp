@@ -3867,12 +3867,7 @@ extern "C" int rad_kernel_concurrent(int i) {
     if (!k) return 0;
     if (k->family && std::strcmp(k->family, "ar") == 0) return 0;
     static const char* const kStateful[] = {
-        "hc_", "mtp_enter", "ar_", "gemm_w4a8_tiled", "gemm_w8a8_tiled", "lora_",
-        /* The residency map's epoch, hand, heat counters and counters live across launches. */
-        "kv_resolve",
-        // Each model-local entry validates metadata before its dependent data launch.
-        "position_scale_", "ministral_rope_", "pixtral_rope_", "pixtral_merge_", "embed_attn_",
-        "seg_mean_bf16_sum",
+        "ar_",
     };
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;
