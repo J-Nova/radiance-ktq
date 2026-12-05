@@ -58,14 +58,14 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         return RAD_OK;
     };
     auto ret_w8h = [&](int64_t rows, int64_t cols) -> int {
-        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
         std::strncpy(out->transform, "fwht128", RAD_ENC_STR - 1);
         if (shape) { shape[0] = rows; shape[1] = cols; }
         if (rank) *rank = 2;
         return RAD_OK;
     };
     auto ret_w8 = [&](int64_t rows, int64_t cols) -> int {
-        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
         if (shape) { shape[0] = rows; shape[1] = cols; }
         if (rank) *rank = 2;
         return RAD_OK;
