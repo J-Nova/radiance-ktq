@@ -75,7 +75,8 @@ struct AttnQsaKTQ {
     int64_t qk_rows  = 0;
     rad_op  op_sigmoid = 0, op_gate = 0, op_gate_act = 0;
     rad_op  op_o = 0, op_ar = 0;
-    rad_op  op_pf_o = 0;
+    rad_op  op_pf_o = 0, op_pf_o_v = 0;
+    int64_t pf_o_v_rows = 0;
     int64_t kv_first_rows = 0;
 
     int64_t qsa_reach(const RadBatch* batch) const {
@@ -294,7 +295,8 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k);
         issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v);
     }
-    prefetch_beside(c, op_pf_o, wt_o.pf_weight(), T);
+    prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o,
+                    wt_o.pf_weight(), T);
 
     if (op_qk_kv && T <= qk_rows && !rope_mixed(batch)) {
         RAD_ISSUE_N(c, op_qk_kv, T,
@@ -365,6 +367,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
     }
 
+    if (side) side->at(1);
     if (op_gate_act) {
         RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
@@ -373,6 +376,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
         RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
     }
+    if (side) side->at(2);
 
     issue_ktq_proj(c, op_o, T, wt_o, w.attn, w.h);
     if (own_ar && op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);

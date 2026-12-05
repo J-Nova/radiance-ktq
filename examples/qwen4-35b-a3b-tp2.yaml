@@ -39,9 +39,12 @@ models:
     ngram-placement: ram
     # Speculation:
     #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
-    #     set `num-speculative-tokens: 7` and `draft-coupling: on`
-    #     (and `-e KTQI_INT8_VERIFY=1` for faster 8-token verify).
+    #     set `num-speculative-tokens: 7`, `draft-coupling: on`, and
+    #     `draft-short-from: 4` (shortens the DFlash2 block under c >= 4 load;
+    #     also pass `-e KTQI_INT8_VERIFY=1` for faster 8-token verify).
     #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
     num-speculative-tokens: 7
     draft-coupling: on
-    # GDN linear-attention state cache stays in default f32 (`state_f16_ok` is tracked as NEXT for qwen4_ktq).
+    draft-short-from: 4
+    # Optional: set `state-cache-dtype: f16` to halve GDN recurrent state cache VRAM vs f32.
+    # state-cache-dtype: f16

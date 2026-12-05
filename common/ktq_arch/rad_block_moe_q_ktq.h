@@ -1303,7 +1303,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const int64_t sdiv = rowscale ? 1 : RAD_SCALE_GROUP;
     /* The dtype string per projection selects the grouped GEMM; its layout hook then accepts the
      * experts' encoding or the kernel is not a candidate. */
-    gu_trellis = fmt[0] == 11;
+    gu_trellis = (fmt[0] == 11 || fmt[0] == 15);
     const char* const edtype[2] = { a8 ? kServed8[fmt[0]] : kServed[fmt[0]],
                                     a8 && !down_codebook_fp8 ? kServed8[fmt[1]] : kServed[fmt[1]] };
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
