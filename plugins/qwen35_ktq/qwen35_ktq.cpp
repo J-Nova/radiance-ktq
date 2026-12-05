@@ -503,10 +503,15 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
  * is refused by name. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->state_f16_ok = 1;
     out->control_vector_ok = 1;
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0) out->enc_merge = k * k;
+    }
     const int kind = dflash_kind(meta);
     if (kind == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
@@ -522,9 +527,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #if !QWEN35_KTQ_MOE
         out->tree_pays = 1;
 #endif
-        return RAD_OK;
-    }
-    if (kind == 1) {
+    } else if (kind == 1) {
         const char* bs_val = meta_val(meta, "draft.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.dflash_config.block_size");
         const long long bs = dflash_block(meta);
@@ -535,10 +538,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
-        return RAD_OK;
-    }
-    if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)
+    } else if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0) {
         out->draft_depth = 3;
+    }
     return RAD_OK;
 }
 

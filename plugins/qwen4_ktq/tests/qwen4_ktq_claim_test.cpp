@@ -27,7 +27,16 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*), const char*
     check(p.chain_pays == RAD_CHAIN_ALWAYS, "probe: chain_pays == RAD_CHAIN_ALWAYS");
     check(p.control_vector_ok == 1, "probe: control_vector_ok == 1");
     check(p.ckpt_snap_ok == 1, "probe: ckpt_snap_ok == 1");
-    check(p.draft_depth == 0, "probe(bare): draft_depth == 0");
+    check(p.draft_depth == 0 && p.enc_merge == 0, "probe(bare): draft_depth == 0, enc_merge == 0");
+
+    const char* vk[] = { "vision_config.depth", "vision_config.spatial_merge_size" };
+    const char* vv[] = { "27", "2" };
+    meta.n_kv = 2;
+    meta.kv_key = vk;
+    meta.kv_val = vv;
+    RadArchProbe pv{};
+    check(probe_fn(&meta, &pv) == RAD_OK && pv.enc_merge == 4 && pv.draft_depth == 0,
+          "probe(vision): enc_merge == 4");
 
     const char* mk[] = { "mtp_num_hidden_layers" };
     const char* mv[] = { "1" };
@@ -35,17 +44,21 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*), const char*
     meta.kv_key = mk;
     meta.kv_val = mv;
     RadArchProbe pm{};
-    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3,
+    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3 && pm.enc_merge == 0,
           "probe(mtp): draft_depth == 3");
 
-    const char* dk[] = { "draft.architectures", "draft.dflash_config.block_size" };
-    const char* dv[] = { "DFlash2DraftModel", "8" };
-    meta.n_kv = 2;
+    const char* dk[] = {
+        "draft.architectures", "draft.dflash_config.block_size",
+        "vision_config.depth", "vision_config.spatial_merge_size"
+    };
+    const char* dv[] = { "DFlash2DraftModel", "8", "27", "2" };
+    meta.n_kv = 4;
     meta.kv_key = dk;
     meta.kv_val = dv;
     RadArchProbe pd{};
-    check(probe_fn(&meta, &pd) == RAD_OK && pd.draft_depth == 7 && pd.draft_depth_fixed == 1,
-          "probe(dflash2): draft_depth == 7, fixed");
+    check(probe_fn(&meta, &pd) == RAD_OK && pd.draft_depth == 7 && pd.draft_depth_fixed == 1 &&
+          pd.enc_merge == 4,
+          "probe(dflash2+vision): draft_depth == 7, fixed, enc_merge == 4");
 }
 
 }  /* namespace */

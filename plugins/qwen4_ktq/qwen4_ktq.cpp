@@ -1751,12 +1751,17 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_m
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->kv_stream_ok      = 0;
     out->draft_depth       = 0;
     out->shape_probe_ok    = 1;
     out->control_vector_ok = 1;
     out->chain_pays        = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok      = 1;
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0) out->enc_merge = k * k;
+    }
     if (dflash_kind(meta) == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
@@ -1769,10 +1774,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
-        return RAD_OK;
-    }
-    if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0)
+    } else if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0) {
         out->draft_depth   = 3;
+    }
     return RAD_OK;
 }
 
