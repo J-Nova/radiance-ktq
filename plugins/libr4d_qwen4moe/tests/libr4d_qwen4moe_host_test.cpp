@@ -209,7 +209,7 @@ TEST(chained_hc_rows_outrank_stock_on_decode_verify_band) {
                 k->constraints[i].op == RAD_C_LE)
                 m_hi = k->constraints[i].ival;
         }
-        CHECK_EQ(m_hi, 32LL);
+        CHECK_EQ(m_hi, 64LL);
     }
     const RadKernelInfo* hcr = find_kernel("hc_read_bf16_chain");
     REQUIRE(hcr != nullptr);

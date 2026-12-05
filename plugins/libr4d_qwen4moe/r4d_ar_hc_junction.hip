@@ -2,10 +2,12 @@
 // Copyright 2026 keptn42
 // r4d_ar_hc_junction.hip -- TP2 exact-wire (wire=0) chained 100% lossless BF16 HyperConn
 // write-read junctions:
-//   - ar_hc_write_read        (2-rank exact AR -> hc_write -> BF16 round+store h -> next hc_read)
-//   - ar_gather_hc_write_read (moe_gather -> 2-rank exact AR -> hc_write -> BF16 round+store h -> next hc_read)
+//   - ar_hc_write_read        (2-rank exact AR -> hc_write -> fast chained BF16 hc_read)
+//   - ar_gather_hc_write_read (moe_gather -> 2-rank exact AR -> hc_write -> fast chained BF16 hc_read)
 //
 // Both P2P (device.p2p == 1) and pinned-host mailbox (device.p2p == 0) transports are supported.
+// P2P uses the fast register-preloaded word handshake (r4d_ar_link_wake + preloaded h/inj +
+// r4d_ar_word_handshake) when n <= 2048 and hc <= 4, with zero dynamic LDS and zero norm overhead.
 #include <hip/hip_runtime.h>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,7 @@
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_gdn_wmma.h"
 #include "r4d_hc_common.h"
 #include "r4d_plugin.h"
 
@@ -34,7 +37,7 @@ namespace {
 
 using namespace r4d_hc;
 
-constexpr int  kArMaxBlocks = 64; /* covers M <= 32 with room to spare */
+constexpr int  kArMaxBlocks = 64; /* covers M <= 64 */
 constexpr long kWakeBytes   = 64;
 
 inline long align16(long v) { return (v + 15L) & ~15L; }
@@ -276,7 +279,7 @@ __device__ __forceinline__ int4 fold2_bf16(const int4 a, const int4 b) {
 template <bool F32W>
 __device__ __forceinline__ float ar_load_ew(const void* ew, uint64_t idx) {
     if constexpr (F32W) return ((const float*)ew)[idx];
-    else return bf16_to_f32(((const uint16_t*)ew)[idx]);
+    else return bf2f(((const uint16_t*)ew)[idx]);
 }
 
 template <bool F32W>
@@ -285,7 +288,6 @@ __device__ __forceinline__ float ar_gather_mac(float wj, float x, float acc) {
     else return acc + wj * x;
 }
 
-/* Passed by value (no implicit padding so recorded-pass tape audits match byte-for-byte). */
 struct ArGatherDesc {
     const uint16_t* ye;
     const void*     ew;
@@ -301,44 +303,213 @@ struct ArGatherDesc {
 };
 static_assert(sizeof(ArGatherDesc) == 9 * 8 + 2 * 4, "ArGatherDesc carries no padding");
 
-/* 2-rank exact all-reduce (+ optional MoE gather) -> hc_write -> BF16 round+store h ->
- * grouped RMSNorm -> N_out. One block of 256 threads per token row (M <= 32). */
+template <bool F32W>
+__device__ __forceinline__ int4 ar_gather_word8(
+    const ArGatherDesc& gd, const int32_t* s_i, const float* s_w,
+    const uint16_t* __restrict__ sh_row, float gate, uint32_t q) {
+    const uint32_t c = 8u * q;
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    constexpr uint32_t kU = 4;
+    for (uint32_t j0 = 0; j0 < gd.top_k; j0 += kU) {
+        uint4 v[kU];
+        int32_t ii[kU];
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) {
+            ii[u] = (j0 + u < gd.top_k) ? s_i[j0 + u] : -1;
+            const uint64_t r = (uint64_t)(ii[u] < 0 ? 0 : ii[u]);
+            v[u] = *(const uint4*)(gd.ye + r * gd.ye_ld + c);
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < kU; ++u) {
+            if (ii[u] < 0) continue;
+            const float wj = s_w[j0 + u];
+            float ev[8];
+            unpack8(v[u], ev);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[e] = ar_gather_mac<F32W>(wj, ev[e], acc[e]);
+        }
+    }
+    uint16_t o[8];
+    if (sh_row) {
+        float sv[8];
+        unpack8(*(const uint4*)(sh_row + c), sv);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const uint16_t g = f32_to_bf16(acc[e]);
+            const uint16_t p = f32_to_bf16(sv[e] * gate);
+            o[e] = f32_to_bf16(bf2f(p) + bf2f(g));
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) o[e] = f32_to_bf16(acc[e]);
+    }
+    const uint4 pk = pack8(o);
+    return make_int4((int)pk.x, (int)pk.y, (int)pk.z, (int)pk.w);
+}
+
+/* Fast P2P register-preloaded 2-rank AR (+ optional MoE gather) + hc_write (n <= 2048, hc <= 4):
+ * packs up to 4 rows per 1024-thread block (matching stock tAr block counts: 1 block at M<=4,
+ * 2 blocks at M=8, 8 blocks at M=32) so PCIe handshakes drop 4x while every thread still owns one
+ * 16B word with h[0..hc-1] and inj preloaded ahead of r4d_ar_word_handshake. */
+constexpr uint32_t kArRegMaxRows = 4;
+
 template <bool GATHER, bool F32W>
-__device__ __forceinline__ void ar_hc_write_norm_2rank_body(
+__device__ __forceinline__ void ar_hc_write_2rank_reg_body(
     uint16_t* __restrict__ y, const uint16_t* __restrict__ inj_in,
-    uint16_t* __restrict__ h, const float* __restrict__ w_norm,
-    uint16_t* __restrict__ n_out, uint32_t M, uint32_t n, uint32_t hc,
-    uint64_t inj_ld, uint64_t h_ld, float eps, float wadd,
+    uint16_t* __restrict__ h, uint32_t M, uint32_t n, uint32_t hc, uint32_t rpb,
+    uint64_t inj_ld, uint64_t h_ld,
+    int4* peer_base, const int4* my_base, unsigned int* peer_flags,
+    unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16,
+    unsigned int nbw, ArGatherDesc gd) {
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ float        s_inj[kArRegMaxRows * 4];
+    __shared__ int32_t      s_i[GATHER ? (kArRegMaxRows * kHcGatherMaxK) : 1];
+    __shared__ float        s_w[GATHER ? (kArRegMaxRows * kHcGatherMaxK) : 1];
+    __shared__ float        s_g[GATHER ? kArRegMaxRows : 1];
+
+    const uint32_t bk   = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t nt   = blockDim.x;
+    const uint32_t wpr  = n >> 3;
+    const uint32_t row0 = bk * rpb;
+    if (row0 >= M) return;
+    const uint32_t nrow = (M - row0 < rpb) ? (M - row0) : rpb;
+
+    const uint32_t local_r = tid / wpr;
+    const uint32_t q       = tid - local_r * wpr;
+    const bool     live    = (local_r < nrow);
+    const uint32_t lr_ok   = live ? local_r : 0u;
+    const uint32_t row     = row0 + lr_ok;
+    const uint32_t qq      = live ? q : 0u;
+    const uint32_t k       = row * wpr + qq;
+
+    int4* const y4 = reinterpret_cast<int4*>(y);
+    uint16_t* __restrict__ hr = h + (uint64_t)row * h_ld;
+
+    /* Preload inj, y (non-gather), and all hc streams of h before the PCIe handshake. */
+    if (tid < nrow * hc) {
+        const uint32_t rr = tid / hc;
+        const uint32_t ss = tid - rr * hc;
+        s_inj[rr * 4u + ss] = bf2f(inj_in[(uint64_t)(row0 + rr) * inj_ld + ss]);
+    }
+    int4 v = make_int4(0, 0, 0, 0);
+    if constexpr (!GATHER) v = y4[k];
+    uint4 h_pre[4];
+#pragma unroll
+    for (uint32_t s = 0; s < 4u; ++s) {
+        if (s < hc) h_pre[s] = *(const uint4*)(hr + (uint64_t)s * n + 8u * qq);
+    }
+
+    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
+    const int4* const ms = my_base + (size_t)s_slot * slot_stride16;
+
+    if constexpr (GATHER) {
+        const uint32_t K = gd.top_k;
+        const uint32_t nk = nrow * K;
+        for (uint32_t j = tid; j < nk; j += nt) s_i[j] = -1;
+        r4d_lds_barrier();
+        const int32_t lo = (int32_t)(row0 * K);
+        const int32_t hi = lo + (int32_t)nk;
+        const uint32_t total = M * K;
+        for (uint32_t idx = tid; idx < total; idx += nt) {
+            const int32_t f = gd.sorted[idx];
+            if (f >= lo && f < hi) s_i[f - lo] = (int32_t)idx;
+        }
+        for (uint32_t j = tid; j < nk; j += nt) {
+            const uint32_t rr = j / K;
+            const uint32_t jj = j - rr * K;
+            s_w[j] = ar_load_ew<F32W>(gd.ew, (uint64_t)(row0 + rr) * gd.ew_ld + jj);
+        }
+        if (gd.sh && gd.sg && tid < nrow) {
+            const float v0 = bf2f(gd.sg[(uint64_t)(row0 + tid) * gd.sg_ld]);
+            s_g[tid] = gd.sig ? sigmoid(v0) : v0;
+        }
+        r4d_lds_barrier();
+        if (live) {
+            const uint16_t* __restrict__ sh_row =
+                (gd.sh && gd.sg) ? (gd.sh + (uint64_t)row * gd.sh_ld) : nullptr;
+            const float gate = (gd.sh && gd.sg) ? s_g[lr_ok] : 0.0f;
+            v = ar_gather_word8<F32W>(gd, s_i + lr_ok * K, s_w + lr_ok * K, sh_row, gate, qq);
+        }
+    }
+
+    int4 m = make_int4(0, 0, 0, 0);
+    r4d_ar_word_handshake(
+        peer_flags, my_flags, nbw, s_slot, bk, sq,
+        [&](unsigned int& hh) {
+            if (live) { ps[k] = v; hh = r4d_archk_u4(v, 4u * k); }
+        },
+        [&](unsigned int& hh) {
+            if (live) { m = ms[k]; hh += r4d_archk_u4(m, 4u * k); }
+        });
+
+    if (live) {
+        const int4 sum = fold2_bf16(v, m);
+        y4[k] = sum;
+        float yf[8];
+        unpack8(make_uint4((uint32_t)sum.x, (uint32_t)sum.y, (uint32_t)sum.z, (uint32_t)sum.w), yf);
+#pragma unroll
+        for (uint32_t s = 0; s < 4u; ++s) {
+            if (s >= hc) break;
+            const float p = s_inj[lr_ok * 4u + s];
+            float hf[8];
+            unpack8(h_pre[s], hf);
+            uint16_t b[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) b[e] = f2bf(hf[e] + p * yf[e]);
+            *(uint4*)(hr + (uint64_t)s * n + 8u * qq) = pack8(b);
+        }
+    }
+}
+
+template <bool GATHER, bool F32W, class CH>
+__global__ __launch_bounds__(1024) void ar_hc_write_2rank_reg_kernel(
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ inj_in,
+    uint16_t* __restrict__ h, uint32_t M, uint32_t n, uint32_t hc, uint32_t rpb,
+    uint64_t inj_ld, uint64_t h_ld,
+    int4* peer_base, const int4* my_base, unsigned int* peer_flags,
+    unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16,
+    unsigned int nbw, ArGatherDesc gd) {
+    r4d_ar_link_wake(peer_flags, nbw);
+    if constexpr (CH::on) r4d_chain_wait();
+    ar_hc_write_2rank_reg_body<GATHER, F32W>(
+        y, inj_in, h, M, n, hc, rpb, inj_ld, h_ld,
+        peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, gd);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* General 2-rank AR (+ optional MoE gather) + hc_write for host-mailbox (stage != 0) or wide
+ * n > 2048 / hc > 4: zero dynamic LDS, zero norm stage, exact BF16 fold + hc_write. */
+template <bool GATHER, bool F32W>
+__device__ __forceinline__ void ar_hc_write_2rank_loop_body(
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ inj_in,
+    uint16_t* __restrict__ h, uint32_t M, uint32_t n, uint32_t hc,
+    uint64_t inj_ld, uint64_t h_ld,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16,
     unsigned int nbw, long stage, ArGatherDesc gd) {
-    extern __shared__ uint4 s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float        s_inj[8];
-    __shared__ float        s_wave[kHcWaves];
-    __shared__ int32_t      s_i[kHcGatherMaxK];
-    __shared__ float        s_w[kHcGatherMaxK];
+    __shared__ int32_t      s_i[GATHER ? kHcGatherMaxK : 1];
+    __shared__ float        s_w[GATHER ? kHcGatherMaxK : 1];
 
     const uint32_t bk  = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wpr = n >> 3;
-    const uint32_t hn  = hc * n;
     const uint32_t row = bk;
+    const uint32_t k0  = row * wpr;
+    const uint32_t k1  = k0 + wpr;
 
-    uint4* const s_y = s_dyn;
-    uint4* const s_h = s_dyn + wpr;
-    int4*  const y4  = reinterpret_cast<int4*>(y);
-
-    if (tid < hc) s_inj[tid] = bf16_to_f32(inj_in[(uint64_t)row * inj_ld + tid]);
+    int4* const y4 = reinterpret_cast<int4*>(y);
+    if (tid < hc) s_inj[tid] = bf2f(inj_in[(uint64_t)row * inj_ld + tid]);
 
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
     const unsigned int sq = s_seq;
     int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
     const int4*       ms = my_base + (size_t)s_slot * slot_stride16;
     const long        md = r4d_archk_md(stage, my_base);
-
-    const uint32_t k0 = row * wpr;
-    const uint32_t k1 = k0 + wpr;
 
     float gate = 0.0f;
     const uint16_t* __restrict__ sh_row = nullptr;
@@ -352,49 +523,21 @@ __device__ __forceinline__ void ar_hc_write_norm_2rank_body(
             const int32_t f = gd.sorted[idx];
             if (f >= lo && f < hi) s_i[f - lo] = (int32_t)idx;
         }
-        for (uint32_t j = tid; j < gd.top_k; j += kHcThreads) {
+        for (uint32_t j = tid; j < gd.top_k; j += kHcThreads)
             s_w[j] = ar_load_ew<F32W>(gd.ew, (uint64_t)row * gd.ew_ld + j);
-        }
         __syncthreads();
         if (gd.sh && gd.sg) {
             sh_row = gd.sh + (uint64_t)row * gd.sh_ld;
-            const float v0 = bf16_to_f32(gd.sg[(uint64_t)row * gd.sg_ld]);
+            const float v0 = bf2f(gd.sg[(uint64_t)row * gd.sg_ld]);
             gate = gd.sig ? sigmoid(v0) : v0;
         }
     }
 
-    /* Push local partial sum (or freshly gathered MoE output) to peer. */
     unsigned int hck = 0u;
     for (uint32_t q = tid; q < wpr; q += kHcThreads) {
         int4 v;
         if constexpr (GATHER) {
-            const uint32_t c = 8u * q;
-            float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-            for (uint32_t j = 0; j < gd.top_k; ++j) {
-                const int32_t idx = s_i[j];
-                if (idx < 0) continue;
-                const float wj = s_w[j];
-                float ev[8];
-                unpack8(*(const uint4*)(gd.ye + (uint64_t)idx * gd.ye_ld + c), ev);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) acc[e] = ar_gather_mac<F32W>(wj, ev[e], acc[e]);
-            }
-            uint16_t o[8];
-            if (sh_row) {
-                float sv[8];
-                unpack8(*(const uint4*)(sh_row + c), sv);
-#pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const uint16_t g = f32_to_bf16(acc[e]);
-                    const uint16_t p = f32_to_bf16(sv[e] * gate);
-                    o[e] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
-                }
-            } else {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) o[e] = f32_to_bf16(acc[e]);
-            }
-            const uint4 pk = pack8(o);
-            v = make_int4((int)pk.x, (int)pk.y, (int)pk.z, (int)pk.w);
+            v = ar_gather_word8<F32W>(gd, s_i, s_w, sh_row, gate, q);
             y4[k0 + q] = v;
         } else {
             v = y4[k0 + q];
@@ -423,78 +566,36 @@ __device__ __forceinline__ void ar_hc_write_norm_2rank_body(
     });
     ms = r4d_archk_moved(ms, md);
 
-    /* Exact BF16 fold into y and LDS s_y. */
+    uint16_t* __restrict__ hr = h + (uint64_t)row * h_ld;
     for (uint32_t q = tid; q < wpr; q += kHcThreads) {
         const uint32_t k = k0 + q;
         const int4 sum = fold2_bf16(y4[k], ms[k]);
-        y4[k]  = sum;
-        s_y[q] = make_uint4((uint32_t)sum.x, (uint32_t)sum.y, (uint32_t)sum.z, (uint32_t)sum.w);
-    }
-    __syncthreads();
-
-    /* hc_write + grouped RMSNorm into N_out scratch. */
-    uint16_t* __restrict__ hr = h + (uint64_t)row * h_ld;
-    uint16_t* __restrict__ nr = n_out + (uint64_t)row * hn;
-
-    for (uint32_t s = 0; s < hc; ++s) {
-        const float p = s_inj[s];
-        uint16_t*    __restrict__ hrs = hr + (uint64_t)s * n;
-        const float* __restrict__ wr  = w_norm + (uint64_t)s * n;
-        uint16_t*    __restrict__ nrs = nr + (uint64_t)s * n;
-
-        float ss = 0.0f;
-        for (uint32_t q = tid; q < wpr; q += kHcThreads) {
-            float yf[8], hf[8];
-            unpack8(s_y[q], yf);
-            unpack8(*(const uint4*)(hrs + 8u * q), hf);
+        y4[k] = sum;
+        float yf[8];
+        unpack8(make_uint4((uint32_t)sum.x, (uint32_t)sum.y, (uint32_t)sum.z, (uint32_t)sum.w), yf);
+        for (uint32_t s = 0; s < hc; ++s) {
+            const float p = s_inj[s];
+            float hf[8];
+            unpack8(*(const uint4*)(hr + (uint64_t)s * n + 8u * q), hf);
             uint16_t b[8];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                b[e] = f32_to_bf16(__fadd_rn(__fmul_rn(p, yf[e]), hf[e]));
-                const float f = bf16_to_f32(b[e]);
-                ss += f * f;
-            }
-            const uint4 pk = pack8(b);
-            *(uint4*)(hrs + 8u * q) = pk;
-            s_h[q] = pk;
+            for (int e = 0; e < 8; ++e) b[e] = f2bf(hf[e] + p * yf[e]);
+            *(uint4*)(hr + (uint64_t)s * n + 8u * q) = pack8(b);
         }
-        ss = block_sum_256(ss, s_wave);
-        const float inv = rsqrtf(ss / (float)n + eps);
-
-        const bool w_aligned = (((uintptr_t)wr & 15u) == 0u);
-        for (uint32_t q = tid; q < wpr; q += kHcThreads) {
-            float f[8], gv[8];
-            unpack8(s_h[q], f);
-            if (w_aligned) {
-                const float4 g0 = *(const float4*)(wr + 8u * q);
-                const float4 g1 = *(const float4*)(wr + 8u * q + 4u);
-                gv[0] = g0.x; gv[1] = g0.y; gv[2] = g0.z; gv[3] = g0.w;
-                gv[4] = g1.x; gv[5] = g1.y; gv[6] = g1.z; gv[7] = g1.w;
-            } else {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) gv[e] = wr[8u * q + e];
-            }
-            uint16_t b[8];
-#pragma unroll
-            for (int e = 0; e < 8; ++e) b[e] = f32_to_bf16(f[e] * inv * (gv[e] + wadd));
-            *(uint4*)(nrs + 8u * q) = pack8(b);
-        }
-        __syncthreads();
     }
 }
 
 template <bool GATHER, bool F32W, class CH>
-__global__ __launch_bounds__(kHcThreads) void ar_hc_write_norm_2rank_kernel(
+__global__ __launch_bounds__(kHcThreads) void ar_hc_write_2rank_loop_kernel(
     uint16_t* __restrict__ y, const uint16_t* __restrict__ inj_in,
-    uint16_t* __restrict__ h, const float* __restrict__ w_norm,
-    uint16_t* __restrict__ n_out, uint32_t M, uint32_t n, uint32_t hc,
-    uint64_t inj_ld, uint64_t h_ld, float eps, float wadd,
+    uint16_t* __restrict__ h, uint32_t M, uint32_t n, uint32_t hc,
+    uint64_t inj_ld, uint64_t h_ld,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16,
     unsigned int nbw, long stage, ArGatherDesc gd) {
     if constexpr (CH::on) r4d_chain_wait();
-    ar_hc_write_norm_2rank_body<GATHER, F32W>(
-        y, inj_in, h, w_norm, n_out, M, n, hc, inj_ld, h_ld, eps, wadd,
+    ar_hc_write_2rank_loop_body<GATHER, F32W>(
+        y, inj_in, h, M, n, hc, inj_ld, h_ld,
         peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage, gd);
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -561,38 +662,45 @@ extern "C" int r4d_rad_ar_hc_write_read(const RadArgs* a, RadStream s) {
     if (!vec16_ok(y->data, (uint64_t)y_ld) || !vec16_ok(h->data, (uint64_t)h_ld))
         return R4D_NO(RAD_E_ALIGN);
 
-    ReadTailArgs t;
-    const int rc = parse_read_tail(a, 3, M, n, hc, &t);
-    if (rc != RAD_OK) return R4D_NO(rc);
-
     ArGatherDesc gd{};
     std::memset(&gd, 0, sizeof(gd));
 
-    const uint32_t lds = 2u * t.n * (uint32_t)sizeof(uint16_t);
-    const dim3 grid(t.M);
-    const int rc1 = t.chain
-        ? R4D_EMIT(s, (ar_hc_write_norm_2rank_kernel<false, false, r4dchain>),
-                   grid, dim3(kHcThreads), lds,
-                   (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,
-                   t.w_norm, t.n_buf, t.M, t.n, t.hc, (uint64_t)inj_ld, (uint64_t)h_ld,
-                   t.eps, t.wadd, (int4*)(uintptr_t)in->peer_scratch,
-                   (const int4*)(uintptr_t)in->my_scratch,
-                   (unsigned int*)(uintptr_t)in->peer_flags,
-                   (unsigned int*)(uintptr_t)in->my_flags,
-                   (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,
-                   (unsigned int)in->max_blocks, in->my_stage, gd)
-        : R4D_EMIT(s, (ar_hc_write_norm_2rank_kernel<false, false, R4dUnchained>),
-                   grid, dim3(kHcThreads), lds,
-                   (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,
-                   t.w_norm, t.n_buf, t.M, t.n, t.hc, (uint64_t)inj_ld, (uint64_t)h_ld,
-                   t.eps, t.wadd, (int4*)(uintptr_t)in->peer_scratch,
-                   (const int4*)(uintptr_t)in->my_scratch,
-                   (unsigned int*)(uintptr_t)in->peer_flags,
-                   (unsigned int*)(uintptr_t)in->my_flags,
-                   (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,
-                   (unsigned int)in->max_blocks, in->my_stage, gd);
+    const bool chain   = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t wpr = (uint32_t)(n >> 3);
+    const bool use_reg = (in->my_stage == 0) && (wpr <= kHcThreads) && (hc <= 4);
+    int rc1 = RAD_OK;
+    if (use_reg) {
+        uint32_t rpb = 1024u / wpr;
+        if (rpb > kArRegMaxRows) rpb = kArRegMaxRows;
+        if (rpb > (uint32_t)M)   rpb = (uint32_t)M;
+        if (rpb < 1u)            rpb = 1u;
+        const uint32_t nt = ((rpb * wpr + 31u) / 32u) * 32u;
+        const dim3 grid(((uint32_t)M + rpb - 1u) / rpb);
+#define EMIT_AR_REG(C_)                                                                           \
+    R4D_EMIT(s, (ar_hc_write_2rank_reg_kernel<false, false, C_>), grid, dim3(nt), 0,              \
+             (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,               \
+             (uint32_t)M, (uint32_t)n, (uint32_t)hc, rpb, (uint64_t)inj_ld, (uint64_t)h_ld,       \
+             (int4*)(uintptr_t)in->peer_scratch, (const int4*)(uintptr_t)in->my_scratch,          \
+             (unsigned int*)(uintptr_t)in->peer_flags, (unsigned int*)(uintptr_t)in->my_flags,    \
+             (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,                               \
+             (unsigned int)in->max_blocks, gd)
+        rc1 = chain ? EMIT_AR_REG(r4dchain) : EMIT_AR_REG(R4dUnchained);
+#undef EMIT_AR_REG
+    } else {
+        const dim3 grid((uint32_t)M);
+#define EMIT_AR_LOOP(C_)                                                                          \
+    R4D_EMIT(s, (ar_hc_write_2rank_loop_kernel<false, false, C_>), grid, dim3(kHcThreads), 0,     \
+             (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,               \
+             (uint32_t)M, (uint32_t)n, (uint32_t)hc, (uint64_t)inj_ld, (uint64_t)h_ld,            \
+             (int4*)(uintptr_t)in->peer_scratch, (const int4*)(uintptr_t)in->my_scratch,          \
+             (unsigned int*)(uintptr_t)in->peer_flags, (unsigned int*)(uintptr_t)in->my_flags,    \
+             (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,                               \
+             (unsigned int)in->max_blocks, in->my_stage, gd)
+        rc1 = chain ? EMIT_AR_LOOP(r4dchain) : EMIT_AR_LOOP(R4dUnchained);
+#undef EMIT_AR_LOOP
+    }
     if (rc1 != RAD_OK) return rc1;
-    return launch_read_tail(t, s);
+    return hc_read_bf16_exec(a, 3, h, nullptr, s);
 }
 
 extern "C" int r4d_rad_ar_gather_hc_write_read(const RadArgs* a, RadStream s) {
@@ -662,10 +770,6 @@ extern "C" int r4d_rad_ar_gather_hc_write_read(const RadArgs* a, RadStream s) {
         !vec16_ok(h->data, (uint64_t)h_ld))
         return R4D_NO(RAD_E_ALIGN);
 
-    ReadTailArgs t;
-    const int rc = parse_read_tail(a, 8, M, n, hc, &t);
-    if (rc != RAD_OK) return R4D_NO(rc);
-
     ArGatherDesc gd{};
     std::memset(&gd, 0, sizeof(gd));
     gd.ye     = (const uint16_t*)ye->data;
@@ -680,24 +784,45 @@ extern "C" int r4d_rad_ar_gather_hc_write_read(const RadArgs* a, RadStream s) {
     gd.top_k  = (uint32_t)top_k;
     gd.sig    = sig;
 
+    const bool chain   = r4d_geti_or(a, "chain", 0) != 0;
     const bool f32_w   = (ew->dtype == RAD_F32);
-    const uint32_t lds = 2u * t.n * (uint32_t)sizeof(uint16_t);
-    const dim3 grid(t.M);
-#define EMIT_AR_G(F_, C_)                                                                         \
-    R4D_EMIT(s, (ar_hc_write_norm_2rank_kernel<true, F_, C_>),                                    \
-             grid, dim3(kHcThreads), lds,                                                         \
+    const uint32_t wpr = (uint32_t)(n >> 3);
+    const bool use_reg = (in->my_stage == 0) && (wpr <= kHcThreads) && (hc <= 4);
+    int rc1 = RAD_OK;
+    if (use_reg) {
+        uint32_t rpb = 1024u / wpr;
+        if (rpb > kArRegMaxRows) rpb = kArRegMaxRows;
+        if (rpb > (uint32_t)M)   rpb = (uint32_t)M;
+        if (rpb < 1u)            rpb = 1u;
+        const uint32_t nt = ((rpb * wpr + 31u) / 32u) * 32u;
+        const dim3 grid(((uint32_t)M + rpb - 1u) / rpb);
+#define EMIT_ARG_REG(F_, C_)                                                                      \
+    R4D_EMIT(s, (ar_hc_write_2rank_reg_kernel<true, F_, C_>), grid, dim3(nt), 0,                  \
              (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,               \
-             t.w_norm, t.n_buf, t.M, t.n, t.hc, (uint64_t)inj_ld, (uint64_t)h_ld,                 \
-             t.eps, t.wadd, (int4*)(uintptr_t)in->peer_scratch,                                   \
-             (const int4*)(uintptr_t)in->my_scratch,                                              \
-             (unsigned int*)(uintptr_t)in->peer_flags,                                            \
-             (unsigned int*)(uintptr_t)in->my_flags,                                              \
+             (uint32_t)M, (uint32_t)n, (uint32_t)hc, rpb, (uint64_t)inj_ld, (uint64_t)h_ld,       \
+             (int4*)(uintptr_t)in->peer_scratch, (const int4*)(uintptr_t)in->my_scratch,          \
+             (unsigned int*)(uintptr_t)in->peer_flags, (unsigned int*)(uintptr_t)in->my_flags,    \
+             (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,                               \
+             (unsigned int)in->max_blocks, gd)
+        rc1 = chain
+            ? (f32_w ? EMIT_ARG_REG(true, r4dchain) : EMIT_ARG_REG(false, r4dchain))
+            : (f32_w ? EMIT_ARG_REG(true, R4dUnchained) : EMIT_ARG_REG(false, R4dUnchained));
+#undef EMIT_ARG_REG
+    } else {
+        const dim3 grid((uint32_t)M);
+#define EMIT_ARG_LOOP(F_, C_)                                                                     \
+    R4D_EMIT(s, (ar_hc_write_2rank_loop_kernel<true, F_, C_>), grid, dim3(kHcThreads), 0,         \
+             (uint16_t*)y->data, (const uint16_t*)inj_in->data, (uint16_t*)h->data,               \
+             (uint32_t)M, (uint32_t)n, (uint32_t)hc, (uint64_t)inj_ld, (uint64_t)h_ld,            \
+             (int4*)(uintptr_t)in->peer_scratch, (const int4*)(uintptr_t)in->my_scratch,          \
+             (unsigned int*)(uintptr_t)in->peer_flags, (unsigned int*)(uintptr_t)in->my_flags,    \
              (unsigned int*)(uintptr_t)in->my_seq, (int)in->slot16,                               \
              (unsigned int)in->max_blocks, in->my_stage, gd)
-    const int rc1 = t.chain
-        ? (f32_w ? EMIT_AR_G(true, r4dchain) : EMIT_AR_G(false, r4dchain))
-        : (f32_w ? EMIT_AR_G(true, R4dUnchained) : EMIT_AR_G(false, R4dUnchained));
-#undef EMIT_AR_G
+        rc1 = chain
+            ? (f32_w ? EMIT_ARG_LOOP(true, r4dchain) : EMIT_ARG_LOOP(false, r4dchain))
+            : (f32_w ? EMIT_ARG_LOOP(true, R4dUnchained) : EMIT_ARG_LOOP(false, R4dUnchained));
+#undef EMIT_ARG_LOOP
+    }
     if (rc1 != RAD_OK) return rc1;
-    return launch_read_tail(t, s);
+    return hc_read_bf16_exec(a, 8, h, nullptr, s);
 }

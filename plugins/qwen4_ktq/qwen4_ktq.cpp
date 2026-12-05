@@ -285,7 +285,8 @@ struct Model {
     /* Working buffers. */
     rad_buf          b_h = 0;         /* [T, hc * n_embd] wide residual stream */
     ActQ             a_x{};           /* [T, n_embd] narrow block input / output (+ i8a8h codes) */
-    rad_buf          b_inj = 0;       /* [T, hc] HyperConn write gains */
+    rad_buf          b_inj = 0;       /* [T, hc] HyperConn write gains (attn/GDN) */
+    rad_buf          b_inj2 = 0;      /* [T, hc] HyperConn write gains (FFN, disjoint for aw fusion) */
     rad_buf          b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0;
     ActQ             a_attn{};
     rad_buf          b_rope_cs = 0;
@@ -626,7 +627,7 @@ static int64_t ngram_table_rows(int64_t base, int64_t heads, int64_t divisor) {
 }
 #endif
 
-constexpr int64_t kHcJunctionMaxRows = 32;
+constexpr int64_t kHcJunctionMaxRows = 64;
 
 static bool qwen4_fuse_hc_junction_on() {
     const char* v = std::getenv("KTQ_FUSE_HC_JUNCTION");
@@ -1410,11 +1411,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.a_x.q8_rot = m.trunk_rot;
     }
     m.b_inj    = decl_b(b, nm.f("hc_inj"),    g.act_dtype, {T, m.hccfg.hc});
+    m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   g.act_dtype, {T, m.hccfg.hc});
     m.b_hout   = decl_b(b, nm.f("hout"),      g.act_dtype, {g.max_logit_rows, g.n_embd});
     const int64_t lcols = (m.wt_lm_head.is_ktq && m.wt_lm_head.replicated)
                               ? g.n_vocab_all : g.n_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, lcols});
-    if (!m.b_h || !m.a_x.x || !m.b_inj || !m.b_hout || !m.b_logits) return RAD_E_INVAL;
+    if (!m.b_h || !m.a_x.x || !m.b_inj || !m.b_inj2 || !m.b_hout || !m.b_logits) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- DFlash2 trunk taps (declared before layers so dflash_src stays live across taps). */
@@ -1832,8 +1834,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 pre, (long long)l);
         ffns.inject_w = nm.ckpt("%s.%lld.mlp_hyper_connection.block_inject_weight.weight",
                                 pre, (long long)l);
+        HyperConn::Wire fw = hw;
+        fw.inj = m.b_inj2;
         RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
-                                        m.hccfg, hw, ffns));
+                                        m.hccfg, fw, ffns));
 
         /* Fused BF16 HyperConn junction from this layer's attn/GDN into this layer's FFN. */
         if (g.world == 1 || g.world == 2) {

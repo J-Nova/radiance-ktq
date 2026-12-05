@@ -8,7 +8,7 @@
  *   - dflash_conv_add_rmsnorm_bf16:    fused DFlash2 finish conv + residual add + RMSNorm
  *   - qsa_work_bkey_tail_bf16:         fused Qwen4 QSA work + block_key + bounded tail store
  *   - hc_write_bf16_chain / hc_read_bf16_chain:
- *       chained 100% lossless BF16 HyperConn rows outranking stock unchained BF16 HC on M <= 32
+ *       chained 100% lossless BF16 HyperConn rows outranking stock unchained BF16 HC on M <= 64
  *   - hc_write_read_bf16 / gather_hc_write_bf16 / gather_hc_write_read_bf16:
  *       chained TP1 100% lossless BF16 HyperConn junctions
  *   - ar_hc_write_read_bf16[_host] / ar_gather_hc_write_read_bf16[_host]:
@@ -330,14 +330,14 @@ static const RadConstraint cQsaWorkBkeyTail[] = {
 };
 
 static const RadConstraint cHcWriteChain[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_GE("n", 1), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8),
     C_IN("dtype", "bf16"),
 };
 
 static const RadConstraint cHcReadChain[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("lowrank", 1),
@@ -348,7 +348,7 @@ static const RadConstraint cHcReadChain[] = {
 };
 
 static const RadConstraint cGatherHcWrite[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 8), C_GE("n", 8), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("top_k", 1), C_LE("top_k", 64),
@@ -356,7 +356,7 @@ static const RadConstraint cGatherHcWrite[] = {
 };
 
 static const RadConstraint cGatherHcWriteRead[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("top_k", 1), C_LE("top_k", 64),
@@ -368,7 +368,7 @@ static const RadConstraint cGatherHcWriteRead[] = {
 };
 
 static const RadConstraint cArHcWriteReadP2p[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("lowrank", 1),
@@ -382,7 +382,7 @@ static const RadConstraint cArHcWriteReadP2p[] = {
 };
 
 static const RadConstraint cArHcWriteReadHost[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("lowrank", 1),
@@ -396,7 +396,7 @@ static const RadConstraint cArHcWriteReadHost[] = {
 };
 
 static const RadConstraint cArGatherHcWriteReadP2p[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("top_k", 1), C_LE("top_k", 64),
@@ -411,7 +411,7 @@ static const RadConstraint cArGatherHcWriteReadP2p[] = {
 };
 
 static const RadConstraint cArGatherHcWriteReadHost[] = {
-    C_GE("M", 1), C_LE("M", 32),
+    C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
     C_GE("hc", 2), C_LE("hc", 8),
     C_GE("top_k", 1), C_LE("top_k", 64),
@@ -461,7 +461,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "hc_write_bf16_chain", "hc_write", "norm",
       "Chained BF16 HyperConn write: h[s] += inj[s] * y in place across hc streams",
-      "M <= 32, n up to 16384, hc 2..8",
+      "M <= 64, n up to 16384, hc 2..8",
       "bf16 y, inj, and h; f32 product/add with BF16 round",
       RAD_DOMAIN_DEVICE, R4D_PRIO_HC_CHAIN,
       ROW(cHcWriteChain), NOTUNE,
@@ -470,7 +470,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "hc_read_bf16_chain", "hc_read", "norm",
       "Chained 100% BF16 HyperConn read: grouped RMSNorm, BF16 low-rank mixer, stream mean, optional inject and quant",
-      "M <= 32, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
+      "M <= 64, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
       "bf16 h and mixing weights, f32 norm gain, bf16 x and inj, optional fp8/i8 plain and rotated codes",
       RAD_DOMAIN_DEVICE, R4D_PRIO_HC_CHAIN,
       ROW(cHcReadChain), NOTUNE,
@@ -479,7 +479,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "hc_write_read_bf16", "hc_write_read", "norm",
       "Chained TP1 fused BF16 HyperConn write-read junction: hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
+      "M <= 64, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
       "bf16 residual stream, mixing weights, inputs and outputs; f32 norm gain; optional fp8/i8 codes",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cHcReadChain), NOTUNE,
@@ -488,7 +488,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "gather_hc_write_bf16", "gather_hc_write", "norm",
       "Chained TP1 fused MoE gather (+ optional sigmoid shared arm) and HyperConn write",
-      "M <= 32, n multiple of 8 up to 16384, hc 2..8, top_k 1..64",
+      "M <= 64, n multiple of 8 up to 16384, hc 2..8, top_k 1..64",
       "bf16 expert outputs, shared arm, y, inj, h; bf16 or f32 expert weights; i32 sorted_tok",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cGatherHcWrite), NOTUNE,
@@ -497,7 +497,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "gather_hc_write_read_bf16", "gather_hc_write_read", "norm",
       "Chained TP1 fused MoE gather -> hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16",
+      "M <= 64, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16",
       "bf16 experts, shared arm, residual stream, mixing weights, and outputs; f32 norm gain",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cGatherHcWriteRead), NOTUNE,
@@ -506,7 +506,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "ar_hc_write_read_bf16", "ar_hc_write_read", "norm",
       "Chained TP2 exact-wire P2P fused all-reduce -> hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, mix=bf16, P2P on",
+      "M <= 64, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, mix=bf16, P2P on",
       "bf16 partial y, residual stream, mixing weights, and outputs; f32 norm gain",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cArHcWriteReadP2p), NOTUNE,
@@ -515,7 +515,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "ar_hc_write_read_bf16_host", "ar_hc_write_read", "norm",
       "Chained TP2 exact-wire host-mailbox fused all-reduce -> hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, mix=bf16, P2P off",
+      "M <= 64, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, mix=bf16, P2P off",
       "bf16 partial y, residual stream, mixing weights, and outputs; f32 norm gain",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cArHcWriteReadHost), NOTUNE,
@@ -524,7 +524,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "ar_gather_hc_write_read_bf16", "ar_gather_hc_write_read", "norm",
       "Chained TP2 exact-wire P2P fused MoE gather -> all-reduce -> hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16, P2P on",
+      "M <= 64, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16, P2P on",
       "bf16 experts, shared arm, residual stream, mixing weights, and outputs; f32 norm gain",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cArGatherHcWriteReadP2p), NOTUNE,
@@ -533,7 +533,7 @@ static const RadKernelInfo kKernels[] = {
 
     { "ar_gather_hc_write_read_bf16_host", "ar_gather_hc_write_read", "norm",
       "Chained TP2 exact-wire host-mailbox fused MoE gather -> all-reduce -> hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 32, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16, P2P off",
+      "M <= 64, world_size=2, wire=0, n multiple of 128 up to 7552, hc 2..8, top_k 1..64, mix=bf16, P2P off",
       "bf16 experts, shared arm, residual stream, mixing weights, and outputs; f32 norm gain",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
       ROW(cArGatherHcWriteReadHost), NOTUNE,
