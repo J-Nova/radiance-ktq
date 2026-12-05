@@ -1,4 +1,4 @@
-# Qwen3.5 MoE / Ornith EXL3-V3 on 2x RDNA 4 with stock Radiance v2.4.1.
+# Qwen3.5 MoE / Ornith KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.5.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/qwen35-moe-tp2.yaml
 #
@@ -12,7 +12,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
   qwen35-moe-exl3:

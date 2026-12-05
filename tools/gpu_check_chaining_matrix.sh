@@ -427,7 +427,7 @@ run_matrix_point() {
     echo "server:"
     echo "  host: 127.0.0.1"
     echo "  port: $PORT"
-    echo "  kernels: \"libr4d,libavx,exl3i\""
+    echo "  kernels: \"libr4d,libavx,ktqi\""
     echo "models:"
     echo "  chain-check:"
     echo "    model: $model_path"

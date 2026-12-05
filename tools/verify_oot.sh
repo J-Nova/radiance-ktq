@@ -25,7 +25,7 @@ fi
 EXPECT_HIP=1
 for arg in "${EXTRA_ARGS[@]}"; do
   case "$arg" in
-    -DEXL3_BUILD_HIP=OFF|-DEXL3_BUILD_HIP=0|-DEXL3_BUILD_HIP=FALSE|-DEXL3_BUILD_HIP=NO)
+    -DKTQ_BUILD_HIP=OFF|-DKTQ_BUILD_HIP=0|-DKTQ_BUILD_HIP=FALSE|-DKTQ_BUILD_HIP=NO)
       EXPECT_HIP=0 ;;
   esac
 done
@@ -52,28 +52,28 @@ ctest --test-dir "$FULL_B" -L host --output-on-failure -j"$JOBS"
 echo "=== 3. Install plugins into clean overlay RADIANCE_HOME ==="
 cmake --install "$FULL_B"
 for rel in \
-  quantizers/exl3quant.so \
-  architectures/qwen35_exl3.so \
-  architectures/qwen4_exl3.so \
-  architectures/gemma4_exl3.so \
-  architectures/bailing_exl3.so \
-  architectures/nemotronh_exl3.so \
+  quantizers/ktqquant.so \
+  architectures/qwen35_ktq.so \
+  architectures/qwen4_ktq.so \
+  architectures/gemma4_ktq.so \
+  architectures/bailing_ktq.so \
+  architectures/nemotronh_ktq.so \
   architectures/hyv4flash.so \
-  architectures/ricursive_exl3.so; do
+  architectures/ricursive_ktq.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
     exit 1
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/exl3i.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -95,16 +95,16 @@ if [ -x "$PREFIX/bin/rad-info" ]; then
   RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins
 fi
 
-if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
+if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
   echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
-  "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/exl3i.so" > "$WORK/schemas.txt"
-  grep -E 'exl3i_|moe_exl3_|embed_exl3i|embed_tq' "$WORK/schemas.txt" > "$WORK/exl3_schemas.txt" || true
-  if [ ! -s "$WORK/exl3_schemas.txt" ]; then
-    echo "ERROR: no EXL3 schemas registered by rad-schemas" >&2
+  "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/ktqi.so" > "$WORK/schemas.txt"
+  grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' "$WORK/schemas.txt" > "$WORK/ktq_schemas.txt" || true
+  if [ ! -s "$WORK/ktq_schemas.txt" ]; then
+    echo "ERROR: no KTQ schemas registered by rad-schemas" >&2
     exit 1
   fi
-  head -n 30 "$WORK/exl3_schemas.txt"
-  SCHEMA_LIBS=("$HOME_OUT/kernels/exl3i.so")
+  head -n 30 "$WORK/ktq_schemas.txt"
+  SCHEMA_LIBS=("$HOME_OUT/kernels/ktqi.so")
   if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
     SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_hy4flash.so")
   fi
@@ -118,7 +118,7 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/exl3i.so" ]; then
     for stock_so in "$STOCK_KERNELS"/*.so; do
       [ -f "$stock_so" ] || continue
       base="$(basename "$stock_so")"
-      if [ "$base" = "exl3i.so" ]; then
+      if [ "$base" = "ktqi.so" ]; then
         continue
       fi
       SCHEMA_LIBS+=("$stock_so")
@@ -135,9 +135,9 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
 fi
 if command -v python3 >/dev/null 2>&1; then
-  echo "=== 5c. Smoke-check exl3_recipe_check.py ==="
+  echo "=== 5c. Smoke-check ktq_recipe_check.py ==="
   python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
-    "$SRC/tools/exl3_recipe_check.py" "$WORK/exl3_recipe_check.pyc"
+    "$SRC/tools/ktq_recipe_check.py" "$WORK/ktq_recipe_check.pyc"
 fi
 
 echo "=== 6. Per-plugin isolated configure & build checks ==="
@@ -148,16 +148,16 @@ for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$PREFIX" \
     -DRAD_PLUGIN_INSTALL_HOME="$WORK/home-$p" \
-    -DEXL3_BUILD_KERNELS=OFF \
-    -DEXL3_BUILD_QUANT=OFF \
-    -DEXL3_BUILD_QWEN35=OFF \
-    -DEXL3_BUILD_GEMMA4=OFF \
-    -DEXL3_BUILD_BAILING=OFF \
-    -DEXL3_BUILD_NEMOTRONH=OFF \
-    -DEXL3_BUILD_HY4=OFF \
-    -DEXL3_BUILD_RICURSIVE=OFF \
-    -DEXL3_BUILD_QWEN4=OFF \
-    "-DEXL3_BUILD_${p}=ON" \
+    -DKTQ_BUILD_KERNELS=OFF \
+    -DKTQ_BUILD_QUANT=OFF \
+    -DKTQ_BUILD_QWEN35=OFF \
+    -DKTQ_BUILD_GEMMA4=OFF \
+    -DKTQ_BUILD_BAILING=OFF \
+    -DKTQ_BUILD_NEMOTRONH=OFF \
+    -DKTQ_BUILD_HY4=OFF \
+    -DKTQ_BUILD_RICURSIVE=OFF \
+    -DKTQ_BUILD_QWEN4=OFF \
+    "-DKTQ_BUILD_${p}=ON" \
     "${EXTRA_ARGS[@]}"
   cmake --build "$PB" -j"$JOBS"
   ctest --test-dir "$PB" -L host --output-on-failure -j"$JOBS"

@@ -45,7 +45,19 @@ def _git(repo: Path, *args: str) -> str:
 
 def detect_prev_tag(repo: Path, head_ref: str = "HEAD") -> str:
     res = subprocess.run(
-        ["git", "-C", str(repo), "describe", "--tags", "--abbrev=0", "--match", "exl3-*", head_ref],
+        [
+            "git",
+            "-C",
+            str(repo),
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--match",
+            "ktq-*",
+            "--match",
+            "exl3-*",
+            head_ref,
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -127,7 +139,7 @@ def render_notes(
         f"# {version}",
         "",
         f"Target stock Radiance runtime: `{radiance_image}`.",
-        f"Release artifact: `radiance-exl3-oot-{version}-{arch_tag}.tar.gz` (plus `.sha256`).",
+        f"Release artifact: `radiance-ktq-oot-{version}-{arch_tag}.tar.gz` (plus `.sha256`).",
         "",
     ]
     if prev_tag:

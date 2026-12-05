@@ -1,4 +1,4 @@
-# Dockerfile.build -- compile radiance-exl3-oot from source inside a Radiance v2.5.0
+# Dockerfile.build -- compile radiance-ktq-oot from source inside a Radiance v2.5.0
 # SDK builder image (CMake, ROCm/HIP, bash, radianceConfig.cmake) and layer the built
 # plugins onto the minimal stock stilldeadcode/radiance:2.5.0 runtime image.
 #
@@ -8,7 +8,7 @@
 #     --build-arg RADIANCE_PREFIX=/usr/local \
 #     --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.5.0 \
 #     --build-arg GPU_TARGETS=gfx1201 \
-#     -t radiance-exl3:2.5.0 .
+#     -t radiance-ktq:2.5.0 .
 
 ARG BUILDER_IMAGE=radiance-sdk:v2.5.0
 ARG RADIANCE_IMAGE=stilldeadcode/radiance:2.5.0
@@ -19,12 +19,12 @@ ARG RADIANCE_PREFIX=/usr/local
 ARG GPU_TARGETS=gfx1201
 ARG JOBS=12
 
-WORKDIR /src/radiance-exl3-oot
+WORKDIR /src/radiance-ktq-oot
 COPY . .
 
 RUN ./install.sh \
       --prefix "${RADIANCE_PREFIX}" \
-      --home /opt/radiance-exl3-home \
+      --home /opt/radiance-ktq-home \
       --gpu-targets "${GPU_TARGETS}" \
       --jobs "${JOBS}" \
       --no-stock-links \
@@ -33,5 +33,5 @@ RUN ./install.sh \
 
 FROM ${RADIANCE_IMAGE}
 
-COPY --from=builder /opt/radiance-exl3-home /opt/radiance-exl3-home
-ENV RADIANCE_HOME=/opt/radiance-exl3-home:/opt/radiance/share/radiance
+COPY --from=builder /opt/radiance-ktq-home /opt/radiance-ktq-home
+ENV RADIANCE_HOME=/opt/radiance-ktq-home:/opt/radiance/share/radiance

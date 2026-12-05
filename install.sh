@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh -- one-command build and install for radiance-exl3-oot against stock Radiance v2.5.x (ABI 47).
+# install.sh -- one-command build and install for radiance-ktq-oot against stock Radiance v2.5.x (ABI 47).
 #
 # Usage:
 #   ./install.sh [--prefix <radiance-sdk-prefix>] [--home <radiance-home>]
@@ -10,7 +10,7 @@ SRC="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${RADIANCE_PREFIX:-}"
 HOME_OUT="${RADIANCE_HOME:-}"
 HOME_EXPLICIT=0
-GPU_TARGETS="${EXL3_OOT_GFX12_TARGETS:-}"
+GPU_TARGETS="${KTQ_OOT_GFX12_TARGETS:-}"
 HOST_ONLY=0
 SKIP_TESTS=0
 LINK_STOCK=1
@@ -106,22 +106,22 @@ if command -v ninja >/dev/null 2>&1; then
 fi
 
 if [ "$SKIP_TESTS" -eq 1 ]; then
-  CMAKE_ARGS+=(-DEXL3_BUILD_TESTS=OFF)
+  CMAKE_ARGS+=(-DKTQ_BUILD_TESTS=OFF)
 fi
 
 if [ "$HOST_ONLY" -eq 1 ]; then
-  CMAKE_ARGS+=(-DEXL3_BUILD_HIP=OFF)
+  CMAKE_ARGS+=(-DKTQ_BUILD_HIP=OFF)
 else
-  CMAKE_ARGS+=(-DEXL3_BUILD_HIP=ON)
+  CMAKE_ARGS+=(-DKTQ_BUILD_HIP=ON)
   if [ -z "$GPU_TARGETS" ] && command -v rocm_agent_enumerator >/dev/null 2>&1; then
     GPU_TARGETS="$(rocm_agent_enumerator 2>/dev/null | grep -E '^gfx12' | sort -u | paste -sd ';' - || true)"
   fi
   if [ -n "$GPU_TARGETS" ]; then
-    CMAKE_ARGS+=(-DEXL3_OOT_GFX12_TARGETS="$GPU_TARGETS" -DCMAKE_HIP_ARCHITECTURES="$GPU_TARGETS")
+    CMAKE_ARGS+=(-DKTQ_OOT_GFX12_TARGETS="$GPU_TARGETS" -DCMAKE_HIP_ARCHITECTURES="$GPU_TARGETS")
   fi
 fi
 
-echo "==> Configuring radiance-exl3-oot"
+echo "==> Configuring radiance-ktq-oot"
 echo "    SDK prefix   : $PREFIX"
 echo "    RADIANCE_HOME: $HOME_OUT"
 echo "    HIP targets  : ${GPU_TARGETS:-auto (host-only=$HOST_ONLY)}"

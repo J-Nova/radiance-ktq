@@ -13,18 +13,18 @@ TOOLS_DIR = REPO_ROOT / "tools"
 PACKAGE_RELEASE = TOOLS_DIR / "package_release.sh"
 
 EXPECTED_PLUGINS = [
-    "kernels/exl3i.so",
+    "kernels/ktqi.so",
     "kernels/libr4d_hy4flash.so",
     "kernels/libr4d_ricursive.so",
     "kernels/libr4d_qwen4moe.so",
-    "quantizers/exl3quant.so",
-    "architectures/qwen35_exl3.so",
-    "architectures/qwen4_exl3.so",
-    "architectures/gemma4_exl3.so",
-    "architectures/bailing_exl3.so",
-    "architectures/nemotronh_exl3.so",
+    "quantizers/ktqquant.so",
+    "architectures/qwen35_ktq.so",
+    "architectures/qwen4_ktq.so",
+    "architectures/gemma4_ktq.so",
+    "architectures/bailing_ktq.so",
+    "architectures/nemotronh_ktq.so",
     "architectures/hyv4flash.so",
-    "architectures/ricursive_exl3.so",
+    "architectures/ricursive_ktq.so",
 ]
 
 
@@ -49,7 +49,7 @@ class TestReleaseTools(unittest.TestCase):
                     "bash",
                     str(PACKAGE_RELEASE),
                     str(home_in),
-                    "exl3-2.5.0-r0.6.0-test",
+                    "ktq-2.5.0-r0.6.0-test",
                     "linux-x86_64-gfx1201",
                     str(out_dir),
                 ],
@@ -60,7 +60,7 @@ class TestReleaseTools(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-            pkg = "radiance-exl3-oot-exl3-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
             tarball = out_dir / f"{pkg}.tar.gz"
             sha_file = out_dir / f"{pkg}.tar.gz.sha256"
             self.assertTrue(tarball.is_file())
@@ -93,7 +93,7 @@ class TestReleaseTools(unittest.TestCase):
                     "bash",
                     str(PACKAGE_RELEASE),
                     str(home_in),
-                    "exl3-2.5.0-r0.6.0-test",
+                    "ktq-2.5.0-r0.6.0-test",
                     "linux-x86_64-gfx1201",
                     str(out_dir),
                 ],

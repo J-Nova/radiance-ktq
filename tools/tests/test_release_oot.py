@@ -44,7 +44,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             good = Path(tmp) / "good.yaml"
             good.write_text(
                 "x-custom-note: ok\n"
-                "server:\n  host: 0.0.0.0\n  port: 8080\n  kernels: \"libr4d,libavx,exl3i,spechub\"\n"
+                "server:\n  host: 0.0.0.0\n  port: 8080\n  kernels: \"libr4d,libavx,ktqi,spechub\"\n"
                 "memory:\n  host-mib: 65536\n"
                 "models:\n  q4:\n    model: qwen4.rad\n    tp: 2\n    kv-cache-dtype: i6r\n",
                 encoding="utf-8",
@@ -64,26 +64,28 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             finally:
                 validate_ci_configs.yaml = saved_yaml
 
-    def test_validate_recipe_rejects_bad_exl3i_options(self) -> None:
+    def test_validate_recipe_rejects_bad_ktqi_and_legacy_exl3i_options(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            bad = Path(tmp) / "bad.recipe"
-            bad.write_text(
-                "blk.*.attn_k.weight exl3i src=lvl codebook=wrong rate=4.1 rows=bad\n",
-                encoding="utf-8",
-            )
-            errs = validate_ci_configs.validate_recipe_file(bad)
-            self.assertTrue(any("codebook=mad" in e for e in errs), errs)
-            self.assertTrue(any("rate=" in e for e in errs), errs)
-            self.assertTrue(any("rows=" in e for e in errs), errs)
+            for kw in ("ktqi", "exl3i"):
+                bad = Path(tmp) / f"bad_{kw}.recipe"
+                bad.write_text(
+                    f"blk.*.attn_k.weight {kw} src=lvl codebook=wrong rate=4.1 rows=bad\n",
+                    encoding="utf-8",
+                )
+                errs = validate_ci_configs.validate_recipe_file(bad)
+                self.assertTrue(any("codebook=mad" in e for e in errs), errs)
+                self.assertTrue(any("rate=" in e for e in errs), errs)
+                self.assertTrue(any("rows=" in e for e in errs), errs)
 
     def test_release_notes_draft_lists_contributors(self) -> None:
         text = release_notes_draft.render_notes(
             repo=REPO_ROOT,
-            version="exl3-2.5.0-r0.6.0-test",
+            version="ktq-2.5.0-r0.6.0-test",
             prev_tag="exl3-2.5.0-r0.5.1",
             head_ref="HEAD",
         )
-        self.assertIn("# exl3-2.5.0-r0.6.0-test", text)
+        self.assertIn("# ktq-2.5.0-r0.6.0-test", text)
+        self.assertIn("radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
         # Strict ASCII hygiene.
@@ -99,7 +101,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                     str(TOOLS_DIR / "release_oot.sh"),
                     "--dry-run",
                     "--version",
-                    "exl3-2.5.0-r0.6.0-test",
+                    "ktq-2.5.0-r0.6.0-test",
                     "--prev-tag",
                     "exl3-2.5.0-r0.5.1",
                     "--notes-out",
