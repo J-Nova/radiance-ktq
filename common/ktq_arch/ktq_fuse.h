@@ -29,7 +29,14 @@
 
 namespace rad::ktq {
 
-enum { KTQ_FUSE_ADDNORM = 1, KTQ_FUSE_GDN = 2, KTQ_FUSE_QK = 4, KTQ_FUSE_GATE = 8 };
+enum {
+    KTQ_FUSE_ADDNORM     = 1,
+    KTQ_FUSE_GDN         = 2,
+    KTQ_FUSE_QK          = 4,
+    KTQ_FUSE_GATE        = 8,
+    KTQ_FUSE_DFLASH_CONV = 16,
+    KTQ_FUSE_QSA_WPT     = 32,
+};
 
 inline bool ktq_fuse_on(int which) { return !(ktq_test_pins().fuse_off & which); }
 
@@ -38,6 +45,14 @@ inline bool ktq_fuse_on(int which) { return !(ktq_test_pins().fuse_off & which);
 inline bool ktq_fuse_multi_gemm_on() {
     const char* v = std::getenv("KTQ_FUSE_MULTI_GEMM");
     return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Runtime env + test-pin toggle for optional OOT delta-kernel fusions (default ON; "=0" disables). */
+inline bool ktq_fuse_env_on(const char* env, int which) {
+    if (!ktq_fuse_on(which)) return false;
+    if (const char* v = std::getenv(env); v && *v)
+        return std::strcmp(v, "0") != 0;
+    return true;
 }
 
 /* qk: the fused prologue's row band, shared by the attention blocks, the rope table's fill and the step deciding
