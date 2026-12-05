@@ -29,7 +29,7 @@ usage() {
   cat <<'EOF'
 Usage: gpu_check_chaining_matrix.sh [options]
 
-Run RDNA 4 ABI 46 kernel chaining GPU checks:
+Run RDNA 4 ABI 47 kernel chaining GPU checks:
   1. ctest --test-dir <build-dir> -L gpu --output-on-failure
   2. c1/c8 decode A/B speed and greedy exactness across configured models
 
@@ -259,7 +259,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     DISP_MODELS="<model-1.rad> [<model-2.rad> ...]"
   fi
-  echo "[dry-run] Validated ABI 46 chaining matrix parameters:"
+  echo "[dry-run] Validated ABI 47 chaining matrix parameters:"
   echo "  image=$IMAGE ctest-image=$CTEST_IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, min_locks=$MIN_LOCKS, locks=$DISP_LOCKS)"
   echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
   if [ -n "$WORK_ROOT" ]; then

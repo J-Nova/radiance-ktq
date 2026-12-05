@@ -51,10 +51,21 @@ Verify registration against stock Radiance:
 RADIANCE_HOME=<radiance-home> <sdk-prefix>/bin/rad-info --plugins
 ```
 
-On a machine with a `gfx12` GPU, run the device selftests:
+On a machine with a `gfx12` GPU, run the device selftests or the unified GPU gate runner (`--suite quick|full`, emits JSON and Markdown reports):
 
 ```bash
 ctest --test-dir build-hip -L gpu --output-on-failure
+
+# Dry-run on CPU-only machines
+bash tools/gpu_gate_oot.sh --dry-run
+
+# Unified RDNA 4 GPU gate (quick or full suite)
+bash tools/gpu_gate_oot.sh \
+  --suite full \
+  --build-dir build-hip \
+  --home <radiance-home> \
+  --cards 2,3 \
+  --work-dir <work-dir>
 ```
 
 ### Single-plugin iteration
