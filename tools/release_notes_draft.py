@@ -196,7 +196,7 @@ def render_notes(
         f"# {version}",
         "",
         f"Target stock Radiance runtime: `{radiance_image}`.",
-        f"Release artifact: `radiance-ktq-oot-{version}-{arch_tag}.tar.gz` (plus `.sha256`).",
+        f"Release artifact: `radiance-ktq-{version}-{arch_tag}.tar.gz` (plus `.sha256`).",
         "",
     ]
     if prev_tag:

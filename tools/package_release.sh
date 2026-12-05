@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# package_release.sh -- package built radiance-ktq-oot plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
+# package_release.sh -- package built radiance-ktq plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
 #
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir>
@@ -20,7 +20,7 @@ ARCH="$3"
 OUT="$4"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
-PKG="radiance-ktq-oot-${VER}-${ARCH}"
+PKG="radiance-ktq-${VER}-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 

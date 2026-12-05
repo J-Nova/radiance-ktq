@@ -1,4 +1,4 @@
-# Contributing to `radiance-exl3-oot`
+# Contributing to `radiance-ktq`
 
 ## Development & Release Workflow
 

@@ -1,6 +1,6 @@
 # Stock Radiance v2.6.0 (ABI 48) Feature Parity Matrix
 
-This document tracks feature parity between unmodified stock Radiance `v2.6.0` (Plugin ABI 48) and the out-of-tree plugins in `radiance-ktq-oot` (`radiance-exl3-oot`).
+This document tracks feature parity between unmodified stock Radiance `v2.6.0` (Plugin ABI 48) and the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
 - `YES`: Supported and verified on stock Radiance `v2.6.0` (ABI 48).

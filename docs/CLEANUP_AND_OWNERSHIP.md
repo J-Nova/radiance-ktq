@@ -1,6 +1,6 @@
 # Legacy Debt Cleanup and Long-Term Ownership Plan
 
-This document audits legacy baggage across `radiance-ktq-oot` (`radiance-exl3-oot`) and defines the long-term maintenance plan for `ktqi`, shared MoE blocks, and architecture plugins.
+This document audits legacy baggage across `radiance-ktq` and defines the long-term maintenance plan for `ktqi`, shared MoE blocks, and architecture plugins.
 
 ## 1. `plugins/libr4d_hy4flash`: Pruning Duplicated Stock `libr4d.so` Units
 

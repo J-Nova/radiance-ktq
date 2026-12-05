@@ -1,4 +1,4 @@
-# radiance-exl3-oot
+# radiance-ktq
 
 > Out-of-tree KTQ / EXL3-V3 (`mad` codebook) kernel, importer, and model architecture plugins for the Radiance inference engine on AMD RDNA 4 (`gfx1201`).
 

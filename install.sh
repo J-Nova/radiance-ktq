@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# install.sh -- one-command build and install for radiance-ktq-oot against stock Radiance v2.6.x (ABI 48).
+# install.sh -- one-command build and install for radiance-ktq against stock Radiance v2.6.x (ABI 48).
 #
 # Usage:
 #   ./install.sh [--prefix <radiance-sdk-prefix>] [--home <radiance-home>]
@@ -130,7 +130,7 @@ else
   fi
 fi
 
-echo "==> Configuring radiance-ktq-oot"
+echo "==> Configuring radiance-ktq"
 echo "    SDK prefix   : $PREFIX"
 echo "    RADIANCE_HOME: $HOME_OUT"
 echo "    HIP targets  : ${GPU_TARGETS:-auto (host-only=$HOST_ONLY)}"
