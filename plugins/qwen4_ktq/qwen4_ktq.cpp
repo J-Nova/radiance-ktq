@@ -336,20 +336,26 @@ static long long dflash_block(const RadModelMeta* meta) {
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer, const char* lm_src) {
     Names nm;
-    Geom  dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
-
     Dflash2::Config dc{};
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
-        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
-            dc.repl_layers = true;
-            dg.n_head      = dg.n_head_all;
-            dg.n_head_kv   = dg.n_head_kv_all;
-            dg.n_ff        = dg.n_ff_all;
-            dg.kv_off      = 0;
-        }
+        dc.repl_layers = repl_ok && m.g.world > 1 && m.g.n_embd <= 2048;
+    }
+
+    Geom dg{};
+    if (dc.repl_layers) {
+        /* Replicated drafter layers keep full unsharded heads and FFN even when world does not
+         * divide draft head or FFN counts; preserve world/rank/vocab split for sharded embed
+         * and draft_head. */
+        Geom repl_target = m.g;
+        repl_target.world = 1;
+        repl_target.rank  = 0;
+        RAD_ARCH_TRY(drafter_geom(dg, repl_target, meta, "DFlash2", /*kv_repl_ok=*/true));
+        dg.world = m.g.world;
+        dg.rank  = m.g.rank;
+    } else {
+        RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
     }
     dc.short_block = 1;
     dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kMlpPrefetchBytes : 0;
@@ -406,6 +412,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
 
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
