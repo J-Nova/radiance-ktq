@@ -333,6 +333,64 @@ construction): x0.98 prefill tok/s (2.00 / 4.00, 2k / 8k), x0.96 with the plain 
 an all-reduce running beside them on lane 1 the GEMMs ran 22 % slower and the AQ sites 2.3x per row. Patch and data: rad-exl3-mix
 `experiments/293-tp2-perf/`.
 
+## General pass (pass 5c): where a step goes on the R9700
+
+w291's and w293's branches merged (digests and jc228 KL at TP1 / TP2 identical to w293's final), then a step profile at 2.00 / 2.50 / 4.00,
+TP1 / TP2, batch 1 / 4, DFlash2 off / on and an 8k prefill: radiance's per-op profiler (`profile-ops`; a sync an op, so small ops read long;
+rocprofv3 cannot trace the server: traced from launch the load fails, attached after load the first decode step fails), kernel-only times from
+`bench_twopass` under rocprofv3. Share of the profiled step (rank 0, %):
+
+| file, TP | unit | trunk ktqi_dense | head | ktqi_actq | all-reduce | delta net | attention | DFlash2 drafter | other | idle before launches |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2.00, 1 | decode b1 | 73.8 | 2.9 | 8.1 | - | 3.3 | 1.7 | - | 0.5 | 9.6 |
+| 2.00, 1 | b4 | 74.3 | 2.9 | - | - | 7.6 | 1.9 | - | 6.1 | 7.3 |
+| 2.00, 1 | DFlash2 b1 | 63.8 | 2.5 | - | - | 5.3 | 2.3 | 11.4 | 6.3 | 8.4 |
+| 2.00, 1 | prefill 8k | 80.4 | - | 7.4 | - | 4.7 | 6.2 | - | 0.9 | 0.4 |
+| 2.00, 2 | decode b1 | 55.3 | 3.5 | 10.1 | 10.5 | 3.2 | 1.9 | - | 0.6 | 14.8 |
+| 2.00, 2 | b4 | 62.3 | 3.8 | - | 11.8 | 6.4 | 2.2 | - | 2.6 | 10.9 |
+| 2.00, 2 | prefill 8k | 57.7 | - | 7.8 | 25.0 | 3.5 | 4.6 | - | 0.7 | 0.8 |
+| 4.00, 1 | decode b1 | 79.1 | 3.2 | 6.1 | - | 2.5 | 1.3 | - | 0.4 | 7.4 |
+| 4.00, 2 | decode b1 | 62.0 | 4.2 | 8.0 | 9.3 | 2.5 | 1.5 | - | 0.5 | 12.0 |
+
+- **The 1-row GEMV** reaches 35-65 % of the 644.6 GB/s weight roofline at 2.00 (gate_up 418 GB/s, down 345, gdn_qkv 319, gdn_z 260, the
+  5120 x 6144 outputs 225) and 57-87 % at 4.00. Kernel-only, gdn_z (6144 x 5120, K2) runs 21.7 us (362 GB/s) in 288 workgroups: too few weight
+  bytes in flight for the memory latency. A launch alone adds ~9 us, back to back ~3-5 us (attn_k / v 17.0 -> 12.3 us in bursts of 16).
+- **ktqi_actq**: 8 % of a 1-row step (10-11 us a site), 7.4 % of prefill at 54-65 % of the bandwidth roofline (the rmsnorm site keeps
+  rmsnorm_body's summation order, so its loads stay as they are).
+- **Prefill A8 GEMM** 151-161 int8 TOPS in a TP1 chunk, 174-181 in TP2's slices; alone, full and half N run 184-192: a TP1 prefill holds the
+  card at the 210 W cap at sclk ~1.87 GHz (TP2 ~2.2-2.3 GHz), so it is power-bound.
+- **TP2**: the head is computed whole on both ranks (3.5-4.4 % of a step); the all-reduce is 10-12 % of decode (latency) and 25 % of prefill.
+- The idle time before launches (7-15 %), the delta net's recurrent update (3-9 %), the drafter and the 2..16-row norms are radiance core's.
+
+Changes (each with digests identical to its base; R9700, `bench_twopass --cold`, steady state, two interleaved rounds):
+
+| change | effect |
+|---|---|
+| w291's plain loads at fractional K (`5f19a8b`), measured on the R9700 | decode form 16 rows K3.25 x0.959, K3.5 x0.969, K4.25 x0.954, K4.5 x0.970; K1.5-2.5 at 4..32 rows x0.98-0.99. E2e TP1 DFlash2 on: 4.00 two sequences x0.960, one x0.999; 2.00 / 2.50 x0.996-0.999. The slab at 33..64 rows K6.5 / K7.5 is x1.02-1.03 slower plain here (x0.94-0.99 at 65..128): left as is |
+| INT8 VERIFY: five waves for the four-tile instance at the three-word rates (`d697066`, the spill) | 49..64 rows x0.89-0.90 at K5.125 / 5.5, x0.94-0.97 at K6.5-7.875; 128 rows x0.90-0.98 (K7 x1.015); 96 rows unchanged |
+| MoE int8 tile: plain weight loads (`ad171aa`) | cold experts (`test_moe --bench --cold 32`): gate_up + down x0.88-0.97 at 64 tokens and x0.94-0.99 at 2048 (K4: x1.01 / x0.97-0.99); integer K at 16 tokens x1.00-1.02. Gemma-4-26B-A4B TP1 prefill 2k / 8k +3.3 / +3.1 %, decode x0.998. With hot experts the f16 / dot forms also looked faster without NT at 1..4 tokens (x0.89-0.96); cold they do not move (x0.97-1.015), so they keep NT |
+| byte-sum GEMV: four load stages at the two-word fractional rates (`0de0d0d`, `KTQI_MAD_PF_FRAC`) | 1 row x0.96-0.99 at K0.5-4.75 (K2.5 x0.961, K2.25 x0.971, K1.5 x0.968, K3.25 x0.972), the same in bursts of 16; the 2-row GEMV at K <= 2 x0.97-0.99. Integer K3 / K5 / K6 lost at four (x1.04-1.18) and K5.5+ (x0.99-1.02, x1.08 at 2 rows): they keep two |
+
+E2e, this pass's tree against w293's final (`b6048be`), TP1, server ms a decode step (prefill: tok/s), two interleaved passes:
+
+| file | decode b1 | b4 | DFlash2 b1 | DFlash2 b2 | DFlash2 b4 | prefill 2k / 8k tok/s |
+|---|---|---|---|---|---|---|
+| 2.00 | 19.91 -> 19.74 (x0.992) | x1.007 | x0.998 | x1.002 | x0.976 | x0.993 / 0.993 |
+| 2.50 | 20.90 -> 20.57 (x0.984) | x1.005 | x0.996 | x1.003 | x0.994 | x1.001 / 1.004 |
+| 4.00 | 26.13 -> 25.87 (x0.990) | x1.003 | x0.998 | x0.959 | x0.991 | x0.995 / 0.990 |
+
+Greedy texts identical (the three files, DFlash2 off and on). Batch 4 without DFlash2 reads x1.003-1.007 in every pass (the 2..8-row decode
+form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99); prefill moves within its +-1 % spread.
+
+The routed build's weight reads beside the collectives (Gemma-4-26B-A4B m475, TP2, `weight-prefetch: off` against on, two passes): decode
+step 6.50 -> 6.01 ms (x0.926), prefill 2k x0.998 / 8k x1.011 tok/s -- the same story as the dense build's (w293); gemma4_ktq and
+qwen35moe_ktq still declare them (a plugin change for keptn's routed builds; not made here).
+
+Not done (proposals): FV-A3, the last layer on every prefill row (~1.5 % of a serving prefill: layer 63's q half, attention, o, MLP and two
+AQ sites run for rows whose logits nobody reads; needs a mid-layer gather in qwen35_ktq); sharding the TP2 head (~0.3 ms a TP2 step);
+fusing AQ sites into GEMV / GEMM epilogues (an ABI change); HIP graphs (core); TP4 (no four cards free).
+Patch and data: rad-exl3-mix `experiments/292-general-perf/`.
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
