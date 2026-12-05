@@ -83,6 +83,7 @@ using qwen4exp_ktq::MtpHcKTQ;
 
 constexpr int64_t kPrefetchRows        = 16;
 constexpr int64_t kVerifyRows          = 2;
+constexpr int64_t kPrefetchBlocksVerify = 32;
 constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kGdnOutPrefetchSeqs  = 4;
 constexpr int64_t kAttnOutPrefetchBytes = (int64_t)8 << 20;
@@ -222,10 +223,10 @@ struct Layer {
     GdnHcKTQ   gdn;
 #if QWEN4_KTQ_DENSE
     MlpHcKTQ   mlp;
-    rad_op      op_pf_gu = 0;
+    rad_op      op_pf_gu = 0, op_pf_gu_v = 0;
 #else
     MoeQKTQ    mlp;
-    rad_op      op_pf_router = 0;
+    rad_op      op_pf_router = 0, op_pf_router_v = 0;
 #endif
     HcProject   proj;
 };
@@ -247,6 +248,7 @@ struct Model {
     QsaIndexer::Config qsacfg{};
     int64_t           n_rot = 0;
     bool              has_qsa = false;
+    bool              qsa_defer = false;
     bool              media = false;
     bool              have_mtp = false;
     bool              have_df = false;
@@ -338,6 +340,17 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
 
     Dflash2::Config dc{};
+    {
+        const char* re = std::getenv("RADIANCE_DF2_REPL");
+        const bool repl_ok = !(re && re[0] == '0' && !re[1]);
+        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
+            dc.repl_layers = true;
+            dg.n_head      = dg.n_head_all;
+            dg.n_head_kv   = dg.n_head_kv_all;
+            dg.n_ff        = dg.n_ff_all;
+            dg.kv_off      = 0;
+        }
+    }
     dc.short_block = 1;
     dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kMlpPrefetchBytes : 0;
     dc.n_taps      = m.n_taps;
@@ -515,8 +528,10 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         }
         if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
             dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
-            rad_note(b, "%s: --draft-coupling on: DFlash2 coupled walk exceeds limits",
-                     QWEN4_KTQ_ARCH_ID);
+            rad_note(b, "%s: --draft-coupling on: DFlash2 coupled walk takes at most %d drafts, "
+                        "%d candidates, and selector rank multiple of %d up to %d",
+                     QWEN4_KTQ_ARCH_ID, RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K,
+                     RAD_DFLASH_EDGE_PARTS, RAD_DFLASH_COUPLE_MAX_R);
             return RAD_E_UNSUPPORTED;
         }
         dc.q_temp = 0.6;
@@ -526,6 +541,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                                  {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
                                  RAD_BUF_PERSIST);
         if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
+        rad_note(b, "%s: DFlash2 coupled walk enabled (q_temp=%g, steps=%lld)",
+                 QWEN4_KTQ_ARCH_ID, dc.q_temp, (long long)dc.steps());
     }
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
@@ -551,11 +568,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
     if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
 
-    rad_note(b, "%s: DFlash2 drafter: %lld layers at %d..%d, %lldQ/%lldKV x %lld, ffn %lld, "
+    rad_note(b, "%s: DFlash2 drafter: %lld layers at %d..%d%s, %lldQ/%lldKV x %lld, ffn %lld, "
                 "%s window %lld, %d HyperConn stream-mean tap(s); block %lld (%lld drafts); "
                 "%s head, %s",
              QWEN4_KTQ_ARCH_ID, (long long)dg.n_layer, base_layer,
-             base_layer + (int)dg.n_layer - 1, (long long)dg.n_head, (long long)dg.n_head_kv,
+             base_layer + (int)dg.n_layer - 1, dc.repl_layers ? " (replicated)" : "",
+             (long long)dg.n_head, (long long)dg.n_head_kv,
              (long long)dg.head_dim, (long long)dg.n_ff, dc.causal ? "causal" : "non-causal",
              (long long)dc.window, m.n_taps, (long long)dc.block, (long long)dc.steps(),
              m.df.head_i8 ? "int8" : "2-bit",
@@ -946,7 +964,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (n_linear > 0) {
         RadKVGroupDecl sd{};
         sd.kind         = RAD_KV_LINEAR;
-        sd.dtype        = RAD_F32;
+        sd.dtype        = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+        if (sd.dtype == RAD_F16)
+            rad_note(b, "%s: GDN state cache f16 (--state-cache-dtype f16)", QWEN4_KTQ_ARCH_ID);
         sd.n_head_kv    = m.gcfg.n_head_v;
         sd.state_dim[0] = m.gcfg.head_v;
         sd.state_dim[1] = m.gcfg.head_k;
@@ -1079,6 +1099,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.qsaw.qk || !m.qsaw.q || !m.qsaw.stage || !m.qsaw.page || !m.qsaw.bpos ||
                 !m.qsaw.nc || !m.qsaw.score || !m.qsaw.sel || !m.qsaw.nsel || !m.qsaw.sequ)
                 return RAD_E_INVAL;
+            /* Exclude QSA store_keys scratch buffers from arena sharing so deferred SideOps
+             * stages can run behind attention launches safely. */
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.qk));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.stage));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.page));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.bpos));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.qsaw.nc));
+            m.qsa_defer = true;
         }
     }
 
@@ -1384,25 +1412,42 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 #endif
 
-    /* ---- Weight prefetch on TP > 1 when supported. */
-    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+    /* ---- Weight prefetch when supported (GDN out_proj on TP1+ during recurrent update, plus
+     * TP > 1 beside-AR prefetches with verify-band workgroup counts). */
+    if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
-            if (lay.full) {
-                lay.attn.op_pf_o = decl_prefetch(b, lay.attn.wt_o.pf_weight(),
-                                                 kAttnOutPrefetchBytes);
-            } else {
-                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(),
-                                                    kGdnOutPrefetchBytes);
-                lay.gdn.pf_out_rows = kPrefetchRows;
-                lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
+            if (!lay.full) {
+                lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.wt_out.pf_weight(),
+                                                      kGdnOutPrefetchBytes);
+                lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(),
+                                                      kGdnOutPrefetchBytes,
+                                                      kPrefetchBlocksVerify);
+                lay.gdn.pf_out_rows   = kPrefetchRows;
+                lay.gdn.pf_out_seqs   = kGdnOutPrefetchSeqs;
+                lay.gdn.pf_out_v_rows = kVerifyRows;
             }
+            if (g.world > 1) {
+                if (lay.full) {
+                    lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.wt_o.pf_weight(),
+                                                         kAttnOutPrefetchBytes);
+                    lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.wt_o.pf_weight(),
+                                                         kAttnOutPrefetchBytes,
+                                                         kPrefetchBlocksVerify);
+                    lay.attn.pf_o_v_rows = kVerifyRows;
+                }
 #if QWEN4_KTQ_DENSE
-            lay.op_pf_gu = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), kMlpPrefetchBytes);
+                lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(),
+                                               kMlpPrefetchBytes);
+                lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(),
+                                               kMlpPrefetchBytes, kPrefetchBlocksVerify);
 #else
-            if (lay.mlp.w_router) {
-                lay.op_pf_router = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
-            }
+                if (lay.mlp.w_router) {
+                    lay.op_pf_router   = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
+                    lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
+                                                       kPrefetchBlocksVerify);
+                }
 #endif
+            }
         }
     }
 
@@ -1574,6 +1619,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     return RAD_OK;
 }
 
+struct QsaSide {
+    RadCtx*           c = nullptr;
+    const QsaIndexer* q = nullptr;
+    const RadBatch*   batch = nullptr;
+    int               next = 1;
+    void one() { if (next <= 3) q->step_part(c, batch, next++); }
+    void flush() { while (next <= 3) one(); }
+    static void at(void* u, int) { static_cast<QsaSide*>(u)->one(); }
+};
+
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
     const Geom& g = m.g;
@@ -1644,19 +1699,34 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 const int use = l.attn.qsa_use(batch);
                 ActQ qin{};
                 qin.x = m.b_x;
-                l.qsa.step(c, qin, batch, nullptr, use, qsa_first);
+                if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
+                    l.qsa.deferrable(batch, use, qsa_first)) {
+                    QsaSide sd{c, &l.qsa, batch};
+                    const SideOps so{QsaSide::at, &sd};
+                    l.qsa.step_proj(c, qin, batch);
+                    l.attn.step(c, batch, !l.hc_mix.takes_ar(T), &so);
+                    sd.flush();
+                } else {
+                    l.qsa.step(c, qin, batch, nullptr, use, qsa_first);
+                    l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
+                }
                 qsa_first = false;
+            } else {
+                l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
             }
-            l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
         } else {
             l.gdn.step(c, batch, !l.hc_mix.takes_ar(T));
         }
 #if QWEN4_KTQ_DENSE
         if (batch->phase == RAD_PHASE_DECODE && l.op_pf_gu)
-            prefetch_beside(c, l.op_pf_gu, l.mlp.wt_gate_up.pf_weight(), T);
+            prefetch_beside(c, l.op_pf_gu_v && T >= kVerifyRows ? l.op_pf_gu_v : l.op_pf_gu,
+                            l.mlp.wt_gate_up.pf_weight(), T);
 #else
         if (batch->phase == RAD_PHASE_DECODE && l.op_pf_router && l.mlp.w_router)
-            prefetch_beside(c, l.op_pf_router, l.mlp.w_router, T);
+            prefetch_beside(c,
+                            l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
+                                                                 : l.op_pf_router,
+                            l.mlp.w_router, T);
 #endif
         l.hc_mix.write(c, T, 0, T);
 
@@ -1755,6 +1825,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->draft_depth       = 0;
     out->shape_probe_ok    = 1;
     out->control_vector_ok = 1;
+    out->state_f16_ok      = 1;
     out->chain_pays        = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok      = 1;
     if (dflash_kind(meta) == 2) {

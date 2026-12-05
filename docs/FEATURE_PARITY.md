@@ -21,11 +21,11 @@ Legend:
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
-| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | NEXT | N/A | N/A | N/A | N/A | N/A |
+| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | YES | N/A | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | NEXT | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES (MTP / DFlash2) | YES | YES | YES | YES | YES (DFlash2) |
 | Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (MTP / DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
-| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | N/A | YES | N/A | N/A | YES | YES |
+| Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES (DFlash2) | YES | N/A | N/A | YES | YES |
 | Tree Verification (`draft_tree`) | `tree_pays`, `--draft-tree` | YES | YES | N/A | YES | N/A | N/A | N/A | N/A |
 | KTQ Rerank at TP2 / TP4 | `ktqi_rerank` (`vocab_off`) | YES | YES | YES (DFlash2) | N/A | N/A | N/A | N/A | YES |
 | Disk-Backed N-gram / Engram Tables | `--ngram-placement disk` (`RowScale`) | N/A | N/A | YES (FP8 PLE / mapped) | N/A | N/A | N/A | YES | N/A |

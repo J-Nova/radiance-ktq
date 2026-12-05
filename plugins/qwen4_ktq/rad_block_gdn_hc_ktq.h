@@ -88,8 +88,8 @@ struct GdnHcKTQ {
     rad_op  op_conv_update = 0, op_recur = 0, op_cr = 0;
     int64_t cr_rows = 0;
     rad_op  op_out = 0, op_ar = 0;
-    rad_op  op_pf_out = 0;
-    int64_t pf_out_rows = 0, pf_out_seqs = 0;
+    rad_op  op_pf_out = 0, op_pf_out_v = 0;
+    int64_t pf_out_rows = 0, pf_out_seqs = 0, pf_out_v_rows = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
@@ -308,7 +308,8 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const 
     const int64_t PT = T - DT;
 
     if (op_pf_out && D > 0 && D <= pf_out_seqs && P == 0 && T <= pf_out_rows) {
-        prefetch_beside(c, op_pf_out, wt_out.pf_weight(), T);
+        const rad_op pf = op_pf_out_v && T >= pf_out_v_rows ? op_pf_out_v : op_pf_out;
+        prefetch_beside(c, pf, wt_out.pf_weight(), T);
     }
 
     if (D > 0 && op_cr && qd <= cr_rows) {

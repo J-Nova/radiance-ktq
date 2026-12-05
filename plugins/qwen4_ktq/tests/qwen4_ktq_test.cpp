@@ -40,6 +40,8 @@ int64_t TEST_GDN_NV        = 32;
 int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                          int64_t* shape, uint32_t* rank) {
     if (!source) return rad_weight_encoding(b, source, out, shape, rank);
+    if (std::strncmp(source, "dflash.", 7) == 0)
+        return rad_weight_encoding(b, source, out, shape, rank);
 
     auto ret_ktq = [&](int64_t rows, int64_t cols, int stacked, int m) -> int {
         if (shape) { shape[0] = rows; shape[1] = cols; }
@@ -1274,6 +1276,181 @@ TEST(qwen4_35b_a3b_dflash2_tp1_tp2) {
         CHECK(rc_q.step_fail.empty());
         CHECK(!rc_q.issues.empty());
     }
+    TEST_HEAD_KTQ = 0;
+}
+
+TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_HEAD_KTQ      = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("draft.architectures", "DFlash2DraftModel");
+    mv.add("draft.num_hidden_layers", "2");
+    mv.add("draft.head_dim", "128");
+    mv.add("draft.num_attention_heads", "16");
+    mv.add("draft.num_key_value_heads", "2");
+    mv.add("draft.intermediate_size", "6144");
+    mv.add("draft.rms_norm_eps", "1e-06");
+    mv.add("draft.rope_theta", "10000000");
+    mv.add("draft.vocab_size", "248320");
+    mv.add("draft.is_causal", "1");
+    mv.add("draft.use_sliding_window", "1");
+    mv.add("draft.sliding_window", "2048");
+    mv.add("draft.dflash_config.target_layer_ids", "1 3");
+    mv.add("draft.dflash_config.block_size", "8");
+    mv.add("draft.dflash_config.mask_token_id", "248077");
+    mv.add("draft.dflash_config.selector_rank", "256");
+    mv.add("draft.dflash_config.selector_top_k", "16");
+    mv.add("draft.dflash_config.conv_kernel_size", "2");
+    mv.add("draft.dflash_config.conv_group_size", "16");
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    RadArchProbe pr{};
+    CHECK_EQ(qwen4moe_ktq::probe(&meta, &pr), RAD_OK);
+    CHECK_EQ(pr.state_f16_ok, 1);
+
+    RadEncoding w8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    std::strncpy(w8h.transform, "fwht128", RAD_ENC_STR - 1);
+
+    /* 1. TP4 with RADIANCE_DF2_REPL=0 and w8h DFlash2 (#89): ranks 2..3 span [128, 256) on both
+     *    weight and scale planes when world (4) > n_head_kv_all (2). */
+    setenv("RADIANCE_DF2_REPL", "0", 1);
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/2, /*world=*/4, /*max_spec=*/7);
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[2];
+        CHECK(!m.df.cfg.repl_layers);
+        CHECK(m.df.op_ar != 0);
+        const RecWeight* kw = find_w(fb, "dflash.blk.0.attn_k.weight");
+        const RecWeight* ks = find_w(fb, "dflash.blk.0.attn_k.scale");
+        const RecWeight* vw = find_w(fb, "dflash.blk.0.attn_v.weight");
+        const RecWeight* vs = find_w(fb, "dflash.blk.0.attn_v.scale");
+        CHECK(kw && ks && vw && vs);
+        CHECK(kw->span_set && kw->span_lo == 128 && kw->span_hi == 256);
+        CHECK(ks->span_set && ks->span_lo == 128 && ks->span_hi == 256);
+        CHECK(vw->span_set && vw->span_lo == 128 && vw->span_hi == 256);
+        CHECK(vs->span_set && vs->span_lo == 128 && vs->span_hi == 256);
+        CHECK_EQ(ks->d.shape[0], 128);
+        CHECK_EQ(vs->d.shape[0], 128);
+    }
+    unsetenv("RADIANCE_DF2_REPL");
+
+    /* 2. Default TP4 (repl_layers=true) + w8h fused ops + draft-coupling + state_dtype=RAD_F16
+     *    + gu_trellis + verify-band prefetch + QSA SideOps deferral (#98, #105). */
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/2, /*world=*/4, /*max_spec=*/7);
+        ctx.draft_coupling = 1;
+        ctx.state_dtype    = RAD_F16;
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[2];
+        CHECK(m.df.cfg.repl_layers);
+        CHECK_EQ(m.df.op_ar, (rad_op)0);
+        CHECK(m.df.op_act_q != 0);
+        CHECK(m.df.op_qkr[0] != 0);
+        CHECK(m.df.op_couple != 0);
+        CHECK(has_op(fb, "gated_had_quant_i8g"));
+        CHECK(has_op(fb, "qkv_norm_rope_kv_store"));
+        CHECK(has_op(fb, "dflash_couple_propose"));
+        CHECK(find_b(fb, "mtp_couple_draws") != nullptr);
+        CHECK(find_b(fb, "mtp_couple_state") != nullptr);
+        const RecWeight* qw = find_w(fb, "dflash.blk.0.attn_q.weight");
+        CHECK(qw && qw->d.shard == RAD_SHARD_NONE);
+        CHECK(m.layers[0].mlp.gu_trellis);
+        CHECK(m.layers[0].gdn.op_pf_out != 0 && m.layers[0].gdn.op_pf_out_v != 0);
+        CHECK(m.layers[3].attn.op_pf_o != 0 && m.layers[3].attn.op_pf_o_v != 0);
+        CHECK(m.layers[0].op_pf_router != 0 && m.layers[0].op_pf_router_v != 0);
+        CHECK(m.qsa_defer);
+        CHECK(fb.concurrent.size() >= 5);
+        bool found_f16_state = false;
+        for (const auto& kvg : fb.kv_groups) {
+            if (kvg.name == "kv_gdn_state") {
+                CHECK_EQ(kvg.d.dtype, RAD_F16);
+                found_f16_state = true;
+            }
+        }
+        CHECK(found_f16_state);
+    }
+
+    /* 3. TP1 enables GDN out_proj prefetch + verify-band prefetch and runs deferred QSA SideOps. */
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/0, /*world=*/1, /*max_spec=*/7);
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(m.layers[0].gdn.op_pf_out != 0);
+        CHECK(m.layers[0].gdn.op_pf_out_v != 0);
+        CHECK_EQ(m.layers[0].gdn.pf_out_v_rows, 2);
+
+        RadBatch b{};
+        int32_t tids[1] = {10}, pos[1] = {5}, sids[1] = {0}, oids[1] = {0};
+        int32_t cu[2] = {0, 1}, used[1] = {6}, pt[1] = {0}, sl[1] = {5}, cl[1] = {5};
+        std::vector<RadKVGroupBatch> kvs;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.block_table = pt; kb.block_table_pitch = 1;
+            kb.slot_mapping = sl; kb.seqused = used;
+            kb.state_index = sids; kb.state_index_pitch = 1;
+            kvs.push_back(kb);
+        }
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = 1; b.n_tok = 1; b.n_out = 1; b.n_spec = 0;
+        b.n_seq_decode = 1; b.n_tok_decode = 1;
+        b.token_ids = tids; b.positions = pos; b.seq_ids = sids; b.out_ids = oids;
+        b.ctx_lens = cl; b.cu_seqlens = cu; b.max_q_len = 1; b.max_ctx_len = 5;
+        b.kv = kvs.data(); b.n_kv_groups = (int)kvs.size();
+
+        RadCtx rc{};
+        rc.b = &fb; rc.rank = 0; rc.world = 1; rc.slot_base = 0;
+        qwen4moe_ktq::step(&rc, &b);
+        CHECK(rc.step_fail.empty());
+        /* Under exactness bound (reach 6 <= 2051), QSA keys must defer behind attention. */
+        int attn_idx = -1, qsa_bkey_idx = -1, qsa_tail_idx = -1;
+        for (int i = 0; i < (int)rc.issues.size(); ++i) {
+            const auto* op = fb.op_of(rc.issues[i].op);
+            if (!op) continue;
+            if (op->op == "attn_paged") attn_idx = i;
+            if (op->op == "qsa_block_key") qsa_bkey_idx = i;
+            if (op->op == "qsa_tail_store") qsa_tail_idx = i;
+        }
+        CHECK(attn_idx >= 0 && qsa_bkey_idx > attn_idx && qsa_tail_idx > qsa_bkey_idx);
+    }
+
     TEST_HEAD_KTQ = 0;
 }
 
