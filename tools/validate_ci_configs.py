@@ -14,8 +14,92 @@ from pathlib import Path
 
 try:
     import yaml
-except ImportError as exc:
-    sys.exit(f"PyYAML is required: {exc}")
+except ImportError:
+    yaml = None  # type: ignore[assignment]
+
+
+class _SimpleYamlError(ValueError):
+    """Minimal YAML parse error used when PyYAML is not installed."""
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def _parse_simple_scalar(raw: str):
+    val = raw.strip()
+    if not val:
+        return None
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1]
+    low = val.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("null", "~"):
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        pass
+    return val
+
+
+def _simple_yaml_load(text: str):
+    """Minimal stdlib YAML mapping parser for flat/nested example configs."""
+    root: dict = {}
+    stack: list[tuple[int, dict]] = [(-1, root)]
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        cleaned = _strip_yaml_comment(raw).rstrip()
+        if not cleaned.strip():
+            continue
+        if "\t" in cleaned[: len(cleaned) - len(cleaned.lstrip())]:
+            raise _SimpleYamlError(f"line {lineno}: tab indentation is not allowed in YAML")
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        content = cleaned[indent:]
+        if content.startswith("- "):
+            # Skip sequence items inside nested sections not validated by key allow-lists.
+            continue
+        if ":" not in content:
+            raise _SimpleYamlError(f"line {lineno}: expected 'key: value'")
+        key, rest = content.split(":", 1)
+        key = key.strip().strip("'\"")
+        if not key:
+            raise _SimpleYamlError(f"line {lineno}: empty mapping key")
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        rest = rest.strip()
+        if not rest:
+            child: dict = {}
+            parent[key] = child
+            stack.append((indent, child))
+        else:
+            parent[key] = _parse_simple_scalar(rest)
+    return root
+
+
+def _load_yaml(text: str):
+    if yaml is not None:
+        try:
+            return yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise _SimpleYamlError(str(exc)) from exc
+    return _simple_yaml_load(text)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,8 +175,8 @@ VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 def validate_example_yaml(path: Path) -> list[str]:
     errors: list[str] = []
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        data = _load_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, _SimpleYamlError) as exc:
         return [f"{path}: YAML parse error: {exc}"]
     if not isinstance(data, dict):
         return [f"{path}: top-level YAML value must be a mapping"]
@@ -208,10 +292,21 @@ def main(argv: list[str]) -> int:
     workflow_files = sorted(root.glob(".forgejo/workflows/*.yml"))
     for path in workflow_files:
         try:
-            yaml.safe_load(path.read_text(encoding="utf-8"))
-            print(f"WORKFLOW YAML OK: {path.relative_to(root)}")
-        except (OSError, yaml.YAMLError) as exc:
+            if yaml is not None:
+                yaml.safe_load(path.read_text(encoding="utf-8"))
+                print(f"WORKFLOW YAML OK: {path.relative_to(root)}")
+            else:
+                text = path.read_text(encoding="utf-8")
+                if not text.strip():
+                    raise _SimpleYamlError("empty workflow file")
+                print(f"WORKFLOW YAML SKIP (no PyYAML, readable): {path.relative_to(root)}")
+        except (OSError, _SimpleYamlError) as exc:
             errors.append(f"{path}: YAML parse error: {exc}")
+        except Exception as exc:
+            if yaml is not None and isinstance(exc, yaml.YAMLError):
+                errors.append(f"{path}: YAML parse error: {exc}")
+            else:
+                raise
 
     recipe_files = sorted(
         list(root.glob("plugins/ktqquant/recipes/*.recipe"))

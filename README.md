@@ -138,7 +138,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 - [Stock Radiance Feature Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md)
 - [Legacy Debt Cleanup and Ownership Plan (`docs/CLEANUP_AND_OWNERSHIP.md`)](docs/CLEANUP_AND_OWNERSHIP.md)
 - [Ready-to-Use Serving Examples (`examples/README.md`)](examples/README.md)
-- Plugin guides: [`exl3i`](plugins/exl3i/README.md), [`ktqquant`](plugins/ktqquant/README.md), [`hyv4flash`](plugins/hyv4flash_exl3/README.md), [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md), [`ricursive_exl3`](plugins/ricursive_exl3/README.md), [`libr4d_ricursive`](plugins/libr4d_ricursive/README.md), [`qwen4exp_exl3`](plugins/qwen4exp_exl3/README.md), [`libr4d_qwen4moe`](plugins/libr4d_qwen4moe/README.md), [`qwen35_exl3`](plugins/qwen35_exl3/README.md), [`gemma4_exl3`](plugins/gemma4_exl3/README.md), [`bailing_exl3`](plugins/bailing_exl3/README.md), [`nemotronh_exl3`](plugins/nemotronh_exl3/README.md)
+- Plugin guides: [`ktqi`](plugins/ktqi/README.md), [`ktqquant`](plugins/ktqquant/README.md), [`hyv4flash`](plugins/hyv4flash_exl3/README.md), [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md), [`ricursive_exl3`](plugins/ricursive_exl3/README.md), [`libr4d_ricursive`](plugins/libr4d_ricursive/README.md), [`qwen4exp_exl3`](plugins/qwen4exp_exl3/README.md), [`libr4d_qwen4moe`](plugins/libr4d_qwen4moe/README.md), [`qwen35_exl3`](plugins/qwen35_exl3/README.md), [`gemma4_exl3`](plugins/gemma4_exl3/README.md), [`bailing_exl3`](plugins/bailing_exl3/README.md), [`nemotronh_exl3`](plugins/nemotronh_exl3/README.md)
 
 ## Credits and Acknowledgments
 
