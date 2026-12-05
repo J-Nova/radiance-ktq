@@ -95,7 +95,10 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 
 /* KS (ktqi_dev.h): K slices across workgroups for a launch of T <= KTQI_KS_MAX_ROWS rows, from the weight's shape and
  * T's band alone (so the scratch hook and the launch agree): enough slices that the grid has about KTQI_KS_WG
- * workgroups (N / 128 a slice; 0 = off), each slice at least two 128-feature blocks, at most 32 slices. Past 16 rows (the
+ * workgroups (N / 128 a slice; 0 = off), each slice at least KTQI_KS_DEC_BLOCKS 128-feature blocks (two below
+ * KTQI_KS_DEC_WIDE column blocks, where the grid needs the slices: attn_k / v), at most 32 slices (gfx1201, 1 / 8 rows,
+ * K2 / K4, Qwen3.8-27B's trunk shapes at TP1 and at TP2's rank extents: two blocks a slice over-split out / o / z / qkv,
+ * x0.93-0.96 at TP2 with six, TP1's out / o x0.95-0.97; w293). Past 16 rows (the
  * staged-slab form, the speculative verify's rows) about KTQI_KS_WG_MT workgroups of at least KTQI_KS_MT_BLOCKS blocks
  * (gfx1201, T 24..64, K2, slices swept per shape: within 5 % of each shape's best; down 290 -> 164 us, attn_k / v
  * 75 -> 31, gate_up's two slices 302 -> 272). The test pin KTQI_PIN_KSPLIT forces n slices (1: off). The partial
@@ -103,13 +106,16 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
 #define KTQI_KS_WG 512
 #define KTQI_KS_WG_MT 320
 #define KTQI_KS_MT_BLOCKS 5
+#define KTQI_KS_DEC_BLOCKS 6
+#define KTQI_KS_DEC_WIDE 16
 static int ks_slices(int64_t T, int64_t N, int64_t K) {
     const int64_t force = ktqi_pins[KTQI_PIN_KSPLIT], wg = T > 16 ? KTQI_KS_WG_MT : KTQI_KS_WG;
     if (T > KTQI_KS_MAX_ROWS || T < 1) return 1;
     /* the workgroups of one slice: the column blocks, x the slab form's workgroup rows */
     const int64_t nkb = K / 128, cbs = N / 128 * (T > 16 ? (T + KTQI_KS_SLAB_ROWS - 1) / KTQI_KS_SLAB_ROWS : 1);
     int64_t s = force > 0 ? force : cbs > 0 ? (wg + cbs - 1) / cbs : 1;
-    if (s > nkb / (T > 16 ? KTQI_KS_MT_BLOCKS : 2)) s = nkb / (T > 16 ? KTQI_KS_MT_BLOCKS : 2);
+    const int64_t min_blocks = T > 16 ? KTQI_KS_MT_BLOCKS : N / 128 >= KTQI_KS_DEC_WIDE ? KTQI_KS_DEC_BLOCKS : 2;
+    if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;
     return s < 2 ? 1 : (int)s;
 }
