@@ -1,11 +1,11 @@
 # gemma4_ktq -- Gemma 4 (26B-A4B MoE and dense) with KTQ trunk linears
 
-Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 47, registers `(gemma4, ktq)`).
+Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 48, registers `(gemma4, ktq)`).
 
 One codebook for the ktqi weights: **mad**.
 
 The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
-linears are KTQ trellis weights (plugin `ktqi`). Radiance at plugin ABI 47. It declares
+linears are KTQ trellis weights (plugin `ktqi`). Radiance at plugin ABI 48. It declares
 the model's graph and does not run kernels itself: a container's KTQ trunk linear is the
 `ktqi_dense` op through `common/ktq_arch/ktq_dense_op.h`, and everything else is
 `gemma4_bf16`'s path. It registers as `(gemma4, ktq)`; a checkpoint with experts
@@ -70,7 +70,7 @@ container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`se
   shared KV head's row span across rank pairs.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
-  above; a step's decode and verify rows chain via ABI 47 kernel chaining, including the KTQ
+  above; a step's decode and verify rows chain via ABI 48 kernel chaining, including the KTQ
   linears and MoE kernels in `plugins/ktqi`. A DFlash drafter's taps read the rows the junctions leave whole.
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
@@ -78,7 +78,7 @@ container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`se
 ## Upstream reference
 
 `gemma4_ktq.cpp` derives from Radiance's `arch/gemma4_bf16/gemma4_bf16.cpp`. Because an out-of-tree plugin compiles
-against the installed ABI 47 headers alone and cannot include engine sources, `gemma4_ktq.cpp` carries the Gemma 4
+against the installed ABI 48 headers alone and cannot include engine sources, `gemma4_ktq.cpp` carries the Gemma 4
 graph beside its KTQ additions (`G4Linear`, `G4TokTable`, `G4EmbedScale`, `Gemma4Moe`, AQ overlap, KTQ weight
 prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` refusal). When fixes land in upstream
 `gemma4_bf16.cpp`, port them into `plugins/gemma4_ktq/gemma4_ktq.cpp`.
@@ -87,7 +87,7 @@ prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` ref
 
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 48> \
   -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF

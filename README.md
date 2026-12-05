@@ -24,7 +24,7 @@ This repository provides out-of-tree KTQ kernels, quantizer support, and archite
 The tables below separate **Plugin Maturity** (ABI, kernel, and architecture code path) from **Reference Model / Quant Status** (whether a quantized checkpoint has completed live Beta or Stable model verification).
 See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-maturity-policy) for full entry, promotion, and demotion criteria:
 
-- **Early Preview:** Compiles and loads cleanly on stock Radiance ABI 47 (`verify_oot.sh`, `smoke_docker_oot.sh`, `chain_scalar_audit_oot.py`); synthetic host test weights allowed.
+- **Early Preview:** Compiles and loads cleanly on stock Radiance ABI 48 (`verify_oot.sh`, `smoke_docker_oot.sh`, `chain_scalar_audit_oot.py`); synthetic host test weights allowed.
 - **Beta / WIP:** Checked-in recipe (`ktq_recipe_check.py`, `mad` stamp), live RDNA 4 parity, full-vocab KL and `c1`/`c8` speed numbers, complete towers and speculation (or documented core limit), and verified `examples/` YAML.
 - **Stable:** Full release gate passed on unmodified stock `stilldeadcode/radiance` (model-card KL, near-full-context needle, thinking, tool calls, system role, media, draft on/off consistency, TP1/2/4 up to `c=8`, zero open P0/P1 regressions).
 
@@ -39,7 +39,7 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 | Model Line | Models and Hugging Face | Plugin Maturity | Reference Model / Quant Status | Plugins Used |
 |---|---|---|---|---|
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`) | Beta / WIP | Live RDNA 4 verified; HF release in progress | `qwen4_ktq.so` (`qwen4moe`), `ktqi.so` |
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; uses stock `v2.6.0` `libr4d.so` with optional `libr4d_qwen4moe.so` fusions) | Beta / WIP | Live RDNA 4 verified; HF release in progress | `qwen4_ktq.so` (`qwen4moe`), `libr4d_qwen4moe.so`, `ktqi.so` |
 | **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B | Beta / WIP | In progress (live RDNA 4 verified; HF quant release pending) | `qwen35_ktq.so` (`qwen35moe`), `ktqi.so` (MoE path) |
 | **Gemma 4 26B-A4B MoE (+ DFlash)** | [keptn/gemma-4-26b-a4b-exl3](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3) with BF16 Vision/Video and DFlash | Beta / WIP | Published (Beta / WIP) | `gemma4_ktq.so` (MoE path), `ktqi.so` (MoE path) |
 | **Tencent Hy4-flash (+ Dragonfly-2)** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) with BF16 Vision/Video and Dragonfly-2 | Beta / WIP | Published (Beta / WIP) | `hyv4flash.so`, `libr4d_hy4flash.so`, `ktqi.so` (MoE path) |
@@ -50,7 +50,7 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 ## Quick Start
 
-> **Release note:** `main` targets the upcoming `ktq-2.5.0-r0.6.0` release (`radiance-ktq-oot-*` tarballs and `kernels/ktqi.so`).
+> **Release note:** `main` targets the upcoming `ktq-2.6.0-r0.6.0` release (`radiance-ktq-oot-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
 > If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-exl3-oot/src/tag/exl3-2.5.0-r0.5.1/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
@@ -123,7 +123,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 | `kernels/ktqi.so` | RDNA 4 (`gfx12`) KTQ dense (**Stable**, 129-row A8/AQ v7, KS slab, opt-in `KTQI_INT8_VERIFY`, 0-spill `gemmd` `(6,6)`), MoE (`moe_ktq_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, rerank, embeddings, and dual-read support for legacy `exl3i` containers | Dense (Stable), MoE (Beta / WIP) |
 | `kernels/libr4d_hy4flash.so` | RDNA 4 (`gfx12`) Hy4-flash delta kernel plugin (`29 MB` / `9.16 MiB` gz; MLA sink, sparse QSA/DSA, Engram, iHC, DFly2, host disk-backed `embed_lookup_q` with per-row scales) | Hy4-flash (Beta / WIP) |
 | `kernels/libr4d_ricursive.so` | **Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`attn_paged` / `attn_paged_qrow` `h128_gqa10`, `dflash_conv` `t4_g16_bf16`, `valres_lerp`, chained vectorized `swiglu_clamped_bf16`) | Ripple 65B Preview (Early Preview) |
-| `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 dense delta kernel plugin (`392 KB`, `1` kernel: `qsa_score_bf16_h16` for `9..16` indexer heads; Qwen4-35B-A3B QSA and DFlash2 attention are served natively by stock `v2.5.0` `libr4d.so`) | Qwen4 dense (Early Preview) |
+| `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 delta kernel plugin (`qsa_score_bf16_h16` for `9..16` indexer heads and upcoming lossless BF16-HC / DFlash2 / QSA fusions; stock `v2.6.0` `libr4d.so` serves base Qwen4-35B-A3B QSA and DFlash2 attention) | Qwen4 dense / MoE (Early Preview) |
 | `quantizers/ktqquant.so` | `ktqi` (plus legacy `exl3i` alias) importer for `rad-convert`, codebook stamp checks, and model recipes | All KTQ and EXL3-V3 models |
 | `architectures/qwen35_ktq.so` | Multi-claim Qwen3.5 / 3.6 / 3.8 dense (`qwen35`) and routed MoE (`qwen35moe`) KTQ plugin with MTP / DFlash / DFlash2, F16 GDN state, tree verify, TP2/TP4 rerank, control vectors, and vision tower | Qwen3.5 to 3.8 dense, Ornith 1.5 9B (Stable); Qwen3.5 MoE, Ornith 1.5 35B-A3B (Beta / WIP) |
 | `architectures/gemma4_ktq.so` | Gemma 4 dense, E2B/E4B (Stable), and 26B-A4B MoE (Beta / WIP, width-sharded TP + `SideOps`) KTQ with control vectors, vision, and audio towers | Gemma 4 dense / E2B / E4B, Bolt E4B (Stable); 26B-A4B MoE (Beta / WIP) |

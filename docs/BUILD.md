@@ -5,12 +5,12 @@ For a one-command install, see [`install.sh`](../install.sh) in the [root README
 
 ## Prerequisites
 
-Install stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.5.0` (Plugin ABI 47) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`.
+Install stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` (Plugin ABI 48) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`.
 No Radiance core source tree is required at build time.
 
 ## Repository Layout
 
-- `cmake/`: Shared ABI 47 guard (`KtqOotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
+- `cmake/`: Shared ABI 48 guard (`KtqOotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
 - `common/ktqimport/`: KTQ wire format (with dual-read `exl3i` compatibility through `r0.8.0`), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 7`, `KTQI_MOE_IFACE_VERSION = 6`).
 - `common/ktq_arch/`: Shared C++20 KTQ architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
@@ -112,16 +112,16 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 
 ## Docker Builds
 
-- **Runtime overlay (`Dockerfile.overlay`):** Layers a prebuilt release `.tar.gz` or locally built plugin directory onto the minimal `stilldeadcode/radiance:2.5.0` runtime image (`RADIANCE_HOME=/opt/radiance-ktq-home:/opt/radiance/share/radiance`).
-- **Source build (`Dockerfile.build`):** Compiles all plugins inside a Radiance `v2.5.0` SDK builder image (`CMake` + `ROCm/HIP` + `radianceConfig.cmake`) using `./install.sh --no-stock-links`, then copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.5.0`:
+- **Runtime overlay (`Dockerfile.overlay`):** Layers a prebuilt release `.tar.gz` or locally built plugin directory onto the minimal `stilldeadcode/radiance:2.6.0` runtime image (`RADIANCE_HOME=/opt/radiance-ktq-home:/opt/radiance/share/radiance`).
+- **Source build (`Dockerfile.build`):** Compiles all plugins inside a Radiance `v2.6.0` SDK builder image (`CMake` + `ROCm/HIP` + `radianceConfig.cmake`) using `./install.sh --no-stock-links`, then copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.6.0`:
 
 ```bash
 docker build -f Dockerfile.build \
-  --build-arg BUILDER_IMAGE=<your-radiance-v2.5.0-sdk-image> \
+  --build-arg BUILDER_IMAGE=<your-radiance-v2.6.0-sdk-image> \
   --build-arg RADIANCE_PREFIX=/usr/local \
-  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.5.0 \
+  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.6.0 \
   --build-arg GPU_TARGETS=gfx1201 \
-  -t radiance-ktq:2.5.0 .
+  -t radiance-ktq:2.6.0 .
 ```
 
 ## End-to-End Verification and Release Packaging
@@ -135,17 +135,17 @@ bash tools/verify_oot.sh <sdk-prefix> <work-dir>
 Package built `.so` plugins into a drop-in release tarball with `<pkg>.tar.gz.sha256`:
 
 ```bash
-bash tools/package_release.sh <radiance-home-overlay> ktq-2.5.0-r0.6.0 linux-x86_64-gfx1201 <out-dir>
+bash tools/package_release.sh <radiance-home-overlay> ktq-2.6.0-r0.6.0 linux-x86_64-gfx1201 <out-dir>
 ```
 
 Or run the automated end-to-end release pipeline (`verify_oot.sh` -> `package_release.sh` -> `smoke_docker_oot.sh --tarball` -> contributor attribution and release notes draft via `release_notes_draft.py`, without pushing tags or publishing):
 
 ```bash
 # Dry-run on CPU (prints planned commands and release notes preview)
-bash tools/release_oot.sh --dry-run --version ktq-2.5.0-r0.6.0
+bash tools/release_oot.sh --dry-run --version ktq-2.6.0-r0.6.0
 
 # Full build, verify, package, and Docker smoke run
-bash tools/release_oot.sh --version ktq-2.5.0-r0.6.0 --prefix <sdk-prefix> --work-dir <work-dir>
+bash tools/release_oot.sh --version ktq-2.6.0-r0.6.0 --prefix <sdk-prefix> --work-dir <work-dir>
 ```
 
 Run the CPU CI config, workflow, and recipe checks locally:

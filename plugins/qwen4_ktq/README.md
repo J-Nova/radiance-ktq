@@ -1,6 +1,6 @@
 # qwen4_ktq (qwen4exp, qwen4moe, and qwen4)
 
-Out-of-tree Radiance ABI 47 multi-claim KTQ architecture plugin (`architectures/qwen4_ktq.so`) for the Qwen4 family:
+Out-of-tree Radiance ABI 48 multi-claim KTQ architecture plugin (`architectures/qwen4_ktq.so`) for the Qwen4 family:
 
 - `("qwen4exp", "ktq")`: `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118 from sgl-amd-mono#227).
 - `("qwen4moe", "ktq")`: `model_type: "qwen4_moe"` (Qwen4 MoE from huggingface/transformers#51678).
@@ -32,13 +32,13 @@ rad-convert <checkpoint> \
 
 To pack `RadixArk/Qwen4-35B-A3B-Dflash2` in place of native MTP (MXFP4 draft linears + 2-bit draft head + `ktqi_rerank`), pass `--draft-model <dflash2-checkpoint>` with `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk/PLE/vision weights without re-quantizing).
 
-For the v2 hybrid layout (KTQ `mad` routed MoE experts + rotated `i8` `fwht128` dense trunk, PLE key/value, and DFlash2 layers + unrotated `i8` `output.weight` for direct stock `logit_rerank` + FP8 E4M3 HyperConn and PLE + BF16 vision tower), use `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe`. This activates stock `libr4d` fused `i8a8h` ops while keeping KTQ routed experts.
+For the v2 hybrid layout (KTQ `mad` routed MoE experts + rotated `i8` `fwht128` dense trunk, PLE key/value, and DFlash2 layers + unrotated `i8` `output.weight` for direct stock `logit_rerank` + 100% BF16 HyperConn + FP8 E4M3 PLE + BF16 vision tower), use `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe`. This activates stock `libr4d` fused `i8a8h` ops while keeping KTQ routed experts.
 
 ## Serving notes (`Qwen/Qwen4-35B-A3B`)
 
 See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
 
-- **Kernel order:** Stock Radiance `v2.5.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim=256`, `block_size=4`, `gqa=8/4`) and sliding-window DFlash2 attention (`head_dim=128`, `block_size=16`, `gqa=8`), so `Qwen4-35B-A3B` uses stock `"libr4d,libavx,ktqi,spechub"` directly. Prepend `libr4d_qwen4moe` ahead of `libr4d` only for Qwen4 dense models with `indexer_n_heads > 8` (`qsa_score_bf16_h16`).
+- **Kernel order:** Prepend `libr4d_qwen4moe` ahead of `libr4d` (`"libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"`) to enable OOT Qwen4 lossless fusions (BF16-HC, DFlash2, QSA) and 16-head QSA dense support (`qsa_score_bf16_h16`) while falling back to stock Radiance `v2.6.0` `libr4d.so` for all other ops.
 - **PLE n-gram table:** The shipped recipes quantize `blk.*.ple_ngram.weight` to FP8 E4M3 (`19.07 GiB`, fixed Alibaba global scale `0.005126953125`, lossless on full-vocab KL), so `ngram-placement: ram` stays resident in pinned host RAM without HDD page faults. For BF16 PLE containers (`38.15 GiB`), set `ngram-placement: disk` when co-hosting another model or on hosts with `< 128 GiB` free TTM/pinned RAM.
 - **DFlash2 layer replication (`RADIANCE_DF2_REPL`) and short-block drafting (`draft-short-from`):** On multi-GPU runs (`world > 1`) with `n_embd <= 2048`, DFlash2 drafter layers replicate across ranks by default (`repl_layers`, removing per-layer all-reduces). Set `RADIANCE_DF2_REPL=0` to disable replication and shard drafter layers across ranks instead. In `examples/qwen4-35b-a3b-tp2.yaml`, `draft-short-from: 4` shortens the DFlash2 block under `c >= 4` load.
 - **GDN recurrent state cache (`state_f16`):** Pass `--state-cache-dtype f16` (or `state-cache-dtype: f16` in YAML) to halve GDN recurrent state cache VRAM compared to `f32` (`out->state_f16_ok = 1`).

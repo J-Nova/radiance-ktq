@@ -1,10 +1,10 @@
 # libr4d_qwen4moe
 
-Minimal RDNA 4 (`gfx1201`) delta kernel plugin for Radiance ABI 47.
+Minimal RDNA 4 (`gfx1201`) delta kernel plugin for Radiance ABI 48.
 
 ## Purpose
 
-Stock Radiance `v2.5.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches) and DFlash2 sliding-window attention (`head_dim = 128`, `gqa = 8`, `block_size = 16`, `window >= 1`).
+Stock Radiance `v2.6.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches) and DFlash2 sliding-window attention (`head_dim = 128`, `gqa = 8`, `block_size = 16`, `window >= 1`).
 
 Stock `libr4d.so` `qsa_score` supports up to 8 indexer query heads. This delta plugin supplies the single missing kernel row for Qwen4 dense models (`indexer_n_heads = 16`):
 

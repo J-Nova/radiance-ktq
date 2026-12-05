@@ -1,8 +1,8 @@
-# Tencent Hy4-flash KTQ (or legacy EXL3-V3) on 4x RDNA 4 (32 GiB VRAM each, 100% VRAM) with stock Radiance v2.5.0.
+# Tencent Hy4-flash KTQ (or legacy EXL3-V3) on 4x RDNA 4 (32 GiB VRAM each, 100% VRAM) with stock Radiance v2.6.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/hy4-flash-tp4.yaml
 #
-# Notes on stock Radiance v2.5.0:
+# Notes on stock Radiance v2.6.0:
 #   - `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` (1.19e-7) in `hyv4flash`, so no env override is needed.
 #   - See `examples/hy4-flash-tp2.yaml` and `examples/README.md` for details on `mm-max-patches: 0`
 #     (disables vision until upstream Hy4 vision processor lands) and `override-chat-template`

@@ -1,11 +1,11 @@
 # qwen35_ktq -- the Qwen3.5 / 3.6 / 3.8 dense and routed architectures with KTQ weights
 
-Output plugin: `architectures/qwen35_ktq.so` (multi-claim Plugin ABI 47: `(qwen35, ktq)` and `(qwen35moe, ktq)`).
+Output plugin: `architectures/qwen35_ktq.so` (multi-claim Plugin ABI 48: `(qwen35, ktq)` and `(qwen35moe, ktq)`).
 
 One codebook for the ktqi weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
-KTQ weights (plugin `ktqi`). Radiance at plugin ABI 47. It declares the model's graph (the names map, the
+KTQ weights (plugin `ktqi`). Radiance at plugin ABI 48. It declares the model's graph (the names map, the
 blocks, the ops) and does not run kernels itself; the linears are `ktqi_dense` and the token table is `embed_ktqi`.
 
 ## What it serves
@@ -75,7 +75,7 @@ family -- Ornith-1.5-35B-A3B and Qwen 3.5 MoE: arch `qwen35moe`, quant `ktq`.
 
 ## Files
 
-- `qwen35_ktq_plugin.cpp`: multi-claim ABI 47 entry points for `qwen35` and `qwen35moe` (`ktq` + legacy `exl3`).
+- `qwen35_ktq_plugin.cpp`: multi-claim ABI 48 entry points for `qwen35` and `qwen35moe` (`ktq` + legacy `exl3`).
 - `qwen35_ktq.cpp`: the architecture: the names map, the declaration of the graph, the step's ops (compiled twice via `QWEN35_KTQ_MOE` for dense and routed claims).
 - `qwen35_ktq.h`: internal declarations between `qwen35_ktq.cpp` and `qwen35_ktq_plugin.cpp`.
 - `rad_block_attn_gated_ktq.h`, `rad_block_gdn_ktq.h`, `rad_block_mtp_ktq.h`, `rad_block_dflash1_ktq.h`: Qwen3.5 attention, GDN, MTP, and DFlash1 blocks.
@@ -85,7 +85,7 @@ family -- Ornith-1.5-35B-A3B and Qwen 3.5 MoE: arch `qwen35moe`, quant `ktq`.
 
 ```bash
 cmake -S . -B build-qwen35 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 48> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=ON -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF

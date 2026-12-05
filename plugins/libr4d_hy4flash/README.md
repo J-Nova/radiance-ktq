@@ -1,11 +1,11 @@
 # libr4d_hy4flash
 
-Minimal RDNA4 (`gfx12`) out-of-tree kernel plugin for Tencent Hy4-flash on stock Radiance `v2.5.0` (plugin ABI 47).
+Minimal RDNA4 (`gfx12`) out-of-tree kernel plugin for Tencent Hy4-flash on stock Radiance `v2.6.0` (plugin ABI 48).
 
 ## Role
 
-Stock Radiance `v2.5.0` does not ship the Hy4-flash MLA sink, sparse QSA/DSA indexer, Engram, iHC, DFly2, or chained quantisation kernels.
-`libr4d_hy4flash.so` packages those kernels cleanly as an out-of-tree plugin built against the stock Radiance `v2.5.0` SDK. It coexists with `ktqi.so` and stock `libr4d.so` and `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
+Stock Radiance `v2.6.0` does not ship the Hy4-flash MLA sink, sparse QSA/DSA indexer, Engram, iHC, DFly2, or chained quantisation kernels.
+`libr4d_hy4flash.so` packages those kernels cleanly as an out-of-tree plugin built against the stock Radiance `v2.6.0` SDK. It coexists with `ktqi.so` and stock `libr4d.so` and `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Usage
 
@@ -18,4 +18,4 @@ server:
 
 ## Provenance
 
-Derived from Code000's [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash) kernel set and upstream Radiance `libr4d`, pruned to Hy4-flash units and schema-aligned to stock Radiance `v2.5.0` ABI 47 by keptn42.
+Derived from Code000's [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash) kernel set and upstream Radiance `libr4d`, pruned to Hy4-flash units and schema-aligned to stock Radiance `v2.6.0` ABI 48 by keptn42.

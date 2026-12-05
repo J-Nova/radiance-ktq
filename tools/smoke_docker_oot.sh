@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# smoke_docker_oot.sh -- verify OOT plugins on stock stilldeadcode/radiance:2.5.0
+# smoke_docker_oot.sh -- verify OOT plugins on stock stilldeadcode/radiance:2.6.0
 # in both bind-mount mode and Dockerfile.overlay build/runtime mode.
 set -euo pipefail
 
-IMAGE="stilldeadcode/radiance:2.5.0"
+IMAGE="stilldeadcode/radiance:2.6.0"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 HOME_DIR=""
 TARBALL=""
@@ -16,13 +16,13 @@ usage() {
   cat <<'EOF'
 Usage: smoke_docker_oot.sh [options]
 
-Verify OOT plugins on stock stilldeadcode/radiance:2.5.0 using --network none.
+Verify OOT plugins on stock stilldeadcode/radiance:2.6.0 using --network none.
 At least one of --home or --tarball is required for live execution.
 
 Options:
   --home DIR         Installed OOT RADIANCE_HOME directory to test
   --tarball FILE     Release .tar.gz archive to test (overlay build + unpacked bind-mount)
-  --image IMAGE      Stock Radiance runtime image (default: stilldeadcode/radiance:2.5.0)
+  --image IMAGE      Stock Radiance runtime image (default: stilldeadcode/radiance:2.6.0)
   --src DIR          Repository root containing Dockerfile.overlay (default: parent of tools/)
   --work-dir DIR     Parent directory for temporary staging files (default: $TMPDIR or /tmp)
   --dry-run          Validate options and Dockerfile.overlay and print planned commands
@@ -102,7 +102,7 @@ STOCK_RETAINED=(
   "/opt/radiance/share/radiance/kernels/spechub.so"
 )
 
-# Stock Radiance v2.5.0 ships no in-tree KTQ plugins; OOT plugins load standalone without shadowing.
+# Stock Radiance v2.6.0 ships no in-tree KTQ plugins; OOT plugins load standalone without shadowing.
 SHADOWED_EXPECTED=()
 
 if [ "$DRY_RUN" -eq 1 ]; then

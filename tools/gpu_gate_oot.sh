@@ -27,7 +27,7 @@ KDA_QKVFG_MODEL=""
 TP=2
 CARDS="2,3"
 PORT=18093
-IMAGE="stilldeadcode/radiance:2.5.0"
+IMAGE="stilldeadcode/radiance:2.6.0"
 CTEST_IMAGE=""
 CPUSET_CPUS="8-19"
 DIAG_TOKENS=128
@@ -73,7 +73,7 @@ Options:
   --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 2)
   --cards SPEC               GPU card list/pair, e.g. 0,1, 2,3, k01, k23 (default: 2,3)
   --port N                   Base validation port in 1024..65534 (default: 18093; KDA uses port+1)
-  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.5.0)
+  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.6.0)
   --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
   --cpuset-cpus SPEC         CPU affinity capped at <= 12 cores (default: 8-19)
   --diagnose-tokens N        Decode tokens per diagnose stream (default: 128)
@@ -667,7 +667,7 @@ else
   skip_stage "plugin_smoke_docker" "no --home or --tarball supplied"
 fi
 
-# 4. ABI 47 chaining matrix check (always --skip-ctest-gpu since Stage 1 owns ctest -L gpu)
+# 4. ABI 48 chaining matrix check (always --skip-ctest-gpu since Stage 1 owns ctest -L gpu)
 if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
   CHAIN_ARGS=(
     bash "$SRC/tools/gpu_check_chaining_matrix.sh"
@@ -693,7 +693,7 @@ if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
   for m in "${MODELS[@]}"; do
     CHAIN_ARGS+=(--model "$m")
   done
-  run_stage_cmd "gpu_check_chaining_matrix" "ABI 47 chaining c1/c8 A/B and greedy parity matrix" "${CHAIN_ARGS[*]}" "${CHAIN_ARGS[@]}"
+  run_stage_cmd "gpu_check_chaining_matrix" "ABI 48 chaining c1/c8 A/B and greedy parity matrix" "${CHAIN_ARGS[*]}" "${CHAIN_ARGS[@]}"
 else
   skip_stage "gpu_check_chaining_matrix" "requires --home and at least one --model"
 fi
