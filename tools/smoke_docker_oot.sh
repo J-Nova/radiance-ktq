@@ -78,18 +78,18 @@ if [ -n "$TARBALL" ] && [ "$DRY_RUN" -eq 0 ] && [ ! -f "$TARBALL" ]; then
 fi
 
 OOT_PLUGINS=(
-  "kernels/exl3i.so"
+  "kernels/ktqi.so"
   "kernels/libr4d_hy4flash.so"
   "kernels/libr4d_ricursive.so"
   "kernels/libr4d_qwen4moe.so"
-  "quantizers/exl3quant.so"
-  "architectures/qwen35_exl3.so"
-  "architectures/qwen4_exl3.so"
-  "architectures/gemma4_exl3.so"
-  "architectures/bailing_exl3.so"
-  "architectures/nemotronh_exl3.so"
+  "quantizers/ktqquant.so"
+  "architectures/qwen35_ktq.so"
+  "architectures/qwen4_ktq.so"
+  "architectures/gemma4_ktq.so"
+  "architectures/bailing_ktq.so"
+  "architectures/nemotronh_ktq.so"
   "architectures/hyv4flash.so"
-  "architectures/ricursive_exl3.so"
+  "architectures/ricursive_ktq.so"
 )
 
 STOCK_RETAINED=(
@@ -100,7 +100,7 @@ STOCK_RETAINED=(
   "/opt/radiance/share/radiance/kernels/spechub.so"
 )
 
-# Stock Radiance v2.5.0 ships no in-tree EXL3 plugins; OOT plugins load standalone without shadowing.
+# Stock Radiance v2.5.0 ships no in-tree KTQ plugins; OOT plugins load standalone without shadowing.
 SHADOWED_EXPECTED=()
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -114,11 +114,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] Planned bind-mount checks (if --home or unpacked --tarball):"
   echo "  docker run --rm --network none -v $DISP_HOME:/plugins:ro -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance --entrypoint /opt/radiance/bin/rad-info $IMAGE --plugins"
   echo "  docker run --rm --network none --user 1000:1000 -v $DISP_HOME:/plugins:ro -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance --entrypoint /opt/radiance/bin/rad-info $IMAGE --plugins"
-  echo "  docker run --rm --network none -v $DISP_HOME:/plugins:ro --entrypoint /bin/sh $IMAGE -c '/opt/radiance/bin/rad-schemas /plugins/kernels/*.so <stock-kernels-without-exl3i>'"
+  echo "  docker run --rm --network none -v $DISP_HOME:/plugins:ro --entrypoint /bin/sh $IMAGE -c '/opt/radiance/bin/rad-schemas /plugins/kernels/*.so <stock-kernels>'"
   echo "  docker run --rm --network none --entrypoint /opt/radiance/bin/radiance $IMAGE --help"
   echo "[dry-run] Planned Dockerfile.overlay build & runtime checks:"
-  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins -t radiance-exl3-oot-smoke:dir <staged-ctx>"
-  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins.tar.gz -t radiance-exl3-oot-smoke:tar <staged-ctx>"
+  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins -t radiance-ktq-oot-smoke:dir <staged-ctx>"
+  echo "  docker build --network=none -f $SRC/Dockerfile.overlay --build-arg RADIANCE_IMAGE=$IMAGE --build-arg PLUGIN_SRC=oot-plugins.tar.gz -t radiance-ktq-oot-smoke:tar <staged-ctx>"
   echo "  (from $DISP_TAR and $DISP_HOME, checking default uid and --user 1000:1000 with rad-info --plugins, rad-schemas, radiance --help)"
   exit 0
 fi
@@ -217,7 +217,7 @@ verify_container_runtime() {
       for so in /opt/radiance/share/radiance/kernels/*.so; do
         [ -e "$so" ] || continue
         base="$(basename "$so")"
-        [ "$base" = "exl3i.so" ] && continue
+        [ "$base" = "ktqi.so" ] && continue
         LIBS="$LIBS $so"
       done
       /opt/radiance/bin/rad-schemas $LIBS
@@ -234,7 +234,7 @@ verify_container_runtime() {
 
   local readable_1000=0
   if docker run --rm --network none --user 1000:1000 "${vol_args[@]}" \
-    --entrypoint /bin/sh "$img" -c "test -r '$plugin_root/kernels/exl3i.so'" >/dev/null 2>&1; then
+    --entrypoint /bin/sh "$img" -c "test -r '$plugin_root/kernels/ktqi.so'" >/dev/null 2>&1; then
     readable_1000=1
   fi
 
@@ -257,7 +257,7 @@ verify_container_runtime() {
         for so in /opt/radiance/share/radiance/kernels/*.so; do
           [ -e "$so" ] || continue
           base="$(basename "$so")"
-          [ "$base" = "exl3i.so" ] && continue
+          [ "$base" = "ktqi.so" ] && continue
           LIBS="$LIBS $so"
         done
         /opt/radiance/bin/rad-schemas $LIBS >/dev/null
@@ -276,7 +276,7 @@ build_and_verify_overlay() {
   local ctx_dir="$1"
   local plugin_src_arg="$2"
   local label="$3"
-  local tag="radiance-exl3-oot-smoke:$$-${label}"
+  local tag="radiance-ktq-oot-smoke:$$-${label}"
   TEMP_TAGS+=("$tag")
 
   echo "=== [$label] Building Dockerfile.overlay (PLUGIN_SRC=$plugin_src_arg) ==="
@@ -289,8 +289,8 @@ build_and_verify_overlay() {
 
   verify_container_runtime \
     "$tag" \
-    "/opt/radiance-exl3-home" \
-    "/opt/radiance-exl3-home:/opt/radiance/share/radiance" \
+    "/opt/radiance-ktq-home" \
+    "/opt/radiance-ktq-home:/opt/radiance/share/radiance" \
     "" \
     "overlay-${label}" \
     1

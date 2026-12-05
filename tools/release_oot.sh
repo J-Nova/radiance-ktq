@@ -27,16 +27,16 @@ usage() {
   cat <<'EOF'
 Usage: release_oot.sh --version <tag> [options] [-- <extra-cmake-args...>]
 
-Prepare and verify a radiance-exl3-oot release tarball without pushing tags or publishing.
+Prepare and verify a radiance-ktq-oot release tarball without pushing tags or publishing.
 
 Options:
-  --version TAG      Release version tag (e.g. exl3-2.5.0-r0.6.0) [required]
+  --version TAG      Release version tag (e.g. ktq-2.5.0-r0.6.0) [required]
   --prefix DIR       Installed Radiance ABI 47 SDK prefix [required for live run]
   --arch TAG         Release archive arch tag (default: linux-x86_64-gfx1201)
   --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.5.0)
   --work-dir DIR     Temporary build/staging directory (default: ${TMPDIR:-/tmp}/release-oot-<version>)
   --out-dir DIR      Output directory for tarball, .sha256, and notes draft (default: <work-dir>/out)
-  --prev-tag TAG     Previous git tag for contributor/changelog range (default: latest exl3-* tag)
+  --prev-tag TAG     Previous git tag for contributor/changelog range (default: latest ktq-* or exl3-* tag)
   --notes-out FILE   Path for generated release notes draft (default: <out-dir>/RELEASE_NOTES_<version>.md)
   --jobs N           Parallel build jobs (default: min(nproc, 12))
   --dry-run          Validate options, print planned commands, and generate notes draft without building
@@ -89,7 +89,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. exl3-2.5.0-r0.6.0)" >&2
+  echo "ERROR: --version is required (e.g. ktq-2.5.0-r0.6.0)" >&2
   usage >&2
   exit 2
 fi
@@ -113,7 +113,7 @@ if [ -z "$NOTES_OUT" ]; then
   NOTES_OUT="${OUT_DIR}/RELEASE_NOTES_${VERSION}.md"
 fi
 
-PKG="radiance-exl3-oot-${VERSION}-${ARCH}"
+PKG="radiance-ktq-oot-${VERSION}-${ARCH}"
 TARBALL="${OUT_DIR}/${PKG}.tar.gz"
 
 if [ "$DRY_RUN" -eq 1 ]; then

@@ -29,10 +29,10 @@ Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Co
 
 ### Release Cadence and Tags
 
-- `exl3-<radiance>-r<MAJOR>.<MINOR>.<PATCH>` (starting from `exl3-2.4.1-r0.4.0`):
-  - Planned feature, model, and optimization releases bump `MINOR` (for example `exl3-2.4.1-r0.4.0`, `exl3-2.4.1-r0.5.0`, `exl3-2.5.0-r0.6.0`).
-  - Targeted bug-fix patches and Radiance ABI / compatibility ports between feature milestones bump `PATCH` (for example `exl3-2.4.1-r0.4.1`, `exl3-2.5.0-r0.5.1`) so planned `MINOR` milestones stay intact and tags stay strictly monotonic.
-  - Only an unchanged source rebuild for a newer patch Radiance release keeps the same OOT SemVer (for example `exl3-2.4.2-r0.4.1`).
+- `ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>` (starting from `ktq-2.5.0-r0.6.0`; historical tags through `exl3-2.5.0-r0.5.1` remain intact):
+  - Planned feature, model, and optimization releases bump `MINOR` (for example `exl3-2.4.1-r0.4.0`, `exl3-2.4.1-r0.5.0`, `ktq-2.5.0-r0.6.0`).
+  - Targeted bug-fix patches and Radiance ABI / compatibility ports between feature milestones bump `PATCH` (for example `exl3-2.4.1-r0.4.1`, `exl3-2.5.0-r0.5.1`, `ktq-2.5.0-r0.6.1`) so planned `MINOR` milestones stay intact and tags stay strictly monotonic.
+  - Only an unchanged source rebuild for a newer patch Radiance release keeps the same OOT SemVer (for example `ktq-2.5.1-r0.6.0`).
   - `r1.0.0` marks 1.0 stability of the OOT plugin suite.
 - Every release lists and links all contributing authors in `CHANGELOG.md` and release notes based on git commit authorship.
 - When upstream Radiance moves to a new ABI (for example `v2.5.0`), the previous line can keep an optional `release/<radiance>` maintenance branch while `main` tracks the new Radiance release.
@@ -63,7 +63,7 @@ Mark breaking or config-migration changes with `!` after the scope (for example,
 
 ### Scopes
 Use the plugin or top-level area name:
-`exl3i`, `exl3quant`, `hyv4flash`, `libr4d_hy4flash`, `ricursive_exl3`, `libr4d_ricursive`, `qwen35_exl3`, `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
+`ktqi`, `ktqquant`, `hyv4flash`, `libr4d_hy4flash`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
 
 ## Required Verification Before Merging
 
@@ -90,14 +90,14 @@ Entry criteria for a new plugin or experimental model line:
 - Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.5.0`.
 - Passes `tools/chain_scalar_audit_oot.py --check` with `0` scalar-load violations and `0` VGPR spills (for HIP kernel plugins).
 - Included in `tools/package_release.sh`, plugin documentation, and `NOTICE`.
-- Synthetic host test weights are acceptable when no public EXL3 checkpoint exists yet.
+- Synthetic host test weights are acceptable when no public KTQ checkpoint exists yet.
 
 ### Beta / WIP
 
 Promotion criteria from `Early Preview` to `Beta / WIP`:
 
 - Meets all `Early Preview` requirements.
-- Includes a checked-in recipe under `plugins/exl3quant/recipes/` that passes `tools/exl3_recipe_check.py` and `mad` codebook stamp verification (`tools/exl3_level_stamp.py`).
+- Includes a checked-in recipe under `plugins/ktqquant/recipes/` that passes `tools/ktq_recipe_check.py` and `mad` codebook stamp verification (`tools/ktq_level_stamp.py`).
 - Verified with live RDNA 4 GPU runs against the BF16 reference (greedy parity, full-vocab KL divergence, and top-1 agreement) plus `c1` and `c8` speed numbers.
 - Keeps all available multimodal towers in BF16 and keeps the best available speculation, or documents any stock Radiance `CORE` limit explicitly.
 - Includes a verified serving configuration under `examples/`.

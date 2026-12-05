@@ -5,7 +5,7 @@ A chained wait ends with an acquire: the agent-scope fence for the vector caches
 kernel's wait leaves it out, `s_dcache_inv` for the scalar data cache. A kernel may use the
 vector-only wait only when nothing it reads behind the wait goes through a scalar load.
 
-This audit compiles every OOT HIP unit under /plugins/exl3i/ or /plugins/libr4d_*/ to gfx1201
+This audit compiles every OOT HIP unit under /plugins/ktqi/ or /plugins/libr4d_*/ to gfx1201
 assembly using compile_commands.json and checks each chained (`r4dchain`) kernel: one that has no
 `s_dcache_inv` must have no scalar load from a base other than the kernel argument segment (s[0:1])
 behind its in-kernel acquire (`global_inv` at device or system scope).
@@ -97,12 +97,11 @@ def main():
         if e["file"].endswith(".hip")
         and (
             "/plugins/ktqi/" in e["file"]
-            or "/plugins/exl3i/" in e["file"]
             or "/plugins/libr4d_" in e["file"]
         )
     ]
     if not units:
-        print("ERROR: no OOT HIP translation units found under /plugins/ktqi/, /plugins/exl3i/, or /plugins/libr4d_*/ "
+        print("ERROR: no OOT HIP translation units found under /plugins/ktqi/ or /plugins/libr4d_*/ "
               "in %s" % os.path.join(bd, "compile_commands.json"), file=sys.stderr)
         return 1 if check else 0
 

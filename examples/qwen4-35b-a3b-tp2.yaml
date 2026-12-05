@@ -1,4 +1,4 @@
-# Qwen/Qwen4-35B-A3B EXL3-V3 on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
+# Qwen/Qwen4-35B-A3B KTQ (or legacy EXL3-V3) on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
 # with unmodified stock Radiance v2.5.0.
 #
 # Run with:
@@ -24,7 +24,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
   qwen4-35b-a3b-exl3:
@@ -40,7 +40,7 @@ models:
     # Speculation:
     #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
     #     set `num-speculative-tokens: 7` and `draft-coupling: on`
-    #     (and `-e EXL3I_INT8_VERIFY=1` for faster 8-token verify).
+    #     (and `-e KTQI_INT8_VERIFY=1` for faster 8-token verify).
     #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
     num-speculative-tokens: 7
     draft-coupling: on

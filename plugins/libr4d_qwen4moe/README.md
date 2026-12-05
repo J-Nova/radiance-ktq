@@ -10,4 +10,4 @@ Stock `libr4d.so` `qsa_score` supports up to 8 indexer query heads. This delta p
 
 - `qsa_score_bf16_h16` (`1` kernel, `1` schema, level-2 GPU kernel chaining): QSA indexer block scoring for `9..16` query heads.
 
-Qwen4-35B-A3B runs directly on stock `libr4d,libavx,exl3i,spechub` without loading `libr4d_qwen4moe`. Prepend `libr4d_qwen4moe` ahead of `libr4d` only when serving a Qwen4 dense checkpoint with `indexer_n_heads > 8`.
+Qwen4-35B-A3B runs directly on stock `libr4d,libavx,ktqi,spechub` without loading `libr4d_qwen4moe`. Prepend `libr4d_qwen4moe` ahead of `libr4d` only when serving a Qwen4 dense checkpoint with `indexer_n_heads > 8`.

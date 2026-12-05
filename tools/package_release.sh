@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# package_release.sh -- package built radiance-exl3-oot plugins into a drop-in release tarball + SHA256SUMS.
+# package_release.sh -- package built radiance-ktq-oot plugins into a drop-in release tarball + SHA256SUMS.
 #
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir>
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home exl3-2.4.1-r1 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.5.0-r0.6.0 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
@@ -18,7 +18,7 @@ ARCH="$3"
 OUT="$4"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
-PKG="radiance-exl3-oot-${VER}-${ARCH}"
+PKG="radiance-ktq-oot-${VER}-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -28,18 +28,18 @@ mkdir -p "$OUT"
 # Copy only our 12 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
-  kernels/exl3i.so \
+  kernels/ktqi.so \
   kernels/libr4d_hy4flash.so \
   kernels/libr4d_ricursive.so \
   kernels/libr4d_qwen4moe.so \
-  quantizers/exl3quant.so \
-  architectures/qwen35_exl3.so \
-  architectures/qwen4_exl3.so \
-  architectures/gemma4_exl3.so \
-  architectures/bailing_exl3.so \
-  architectures/nemotronh_exl3.so \
+  quantizers/ktqquant.so \
+  architectures/qwen35_ktq.so \
+  architectures/qwen4_ktq.so \
+  architectures/gemma4_ktq.so \
+  architectures/bailing_ktq.so \
+  architectures/nemotronh_ktq.so \
   architectures/hyv4flash.so \
-  architectures/ricursive_exl3.so; do
+  architectures/ricursive_ktq.so; do
   if [ ! -f "$HOME_IN/$rel" ]; then
     echo "ERROR: required OOT plugin missing from $HOME_IN: $rel" >&2
     exit 1

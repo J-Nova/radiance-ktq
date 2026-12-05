@@ -5,7 +5,7 @@ Minimal RDNA4 (`gfx12`) out-of-tree kernel plugin for Ricursive models on stock 
 ## Role
 
 Stock Radiance `v2.4.1` does not ship `head_dim = 128`, `gqa = 10` paged and windowed attention kernels, 4-tap `dflash_conv`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
-`libr4d_ricursive.so` packages these kernels as an out-of-tree plugin built against the stock Radiance `v2.4.1` SDK so it coexists with `exl3i.so` and stock `libref.so` / `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
+`libr4d_ricursive.so` packages these kernels as an out-of-tree plugin built against the stock Radiance `v2.5.0` SDK so it coexists with `ktqi.so` and stock `libref.so` / `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Implemented Ops
 
@@ -16,9 +16,9 @@ Stock Radiance `v2.4.1` does not ship `head_dim = 128`, `gqa = 10` paged and win
 
 ## Usage
 
-Load `libr4d_ricursive` ahead of stock `libr4d`, `libavx`, `exl3i`, and `spechub`:
+Load `libr4d_ricursive` ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_ricursive,libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
 ```

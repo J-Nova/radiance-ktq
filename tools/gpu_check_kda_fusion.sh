@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # gpu_check_kda_fusion.sh -- parameterized RDNA 4 GPU host parity and A/B speed check
-# for bailing_exl3 KDA projection fusion modes (Unfused / Fg / QkvFg).
+# for bailing_ktq KDA projection fusion modes (Unfused / Fg / QkvFg).
 set -euo pipefail
 
 MODEL=""
@@ -30,7 +30,7 @@ usage() {
 Usage: gpu_check_kda_fusion.sh [options]
 
 Run parameterized RDNA 4 GPU parity and decode/prefill A/B checks across
-bailing_exl3 KDA projection modes (Unfused, 2-way Fg, 3-way QkvFg).
+bailing_ktq KDA projection modes (Unfused, 2-way Fg, 3-way QkvFg).
 
 Options:
   --model PATH             Primary .rad model path (baseline, typically Unfused)
@@ -388,7 +388,7 @@ run_variant() {
     echo "server:"
     echo "  host: 127.0.0.1"
     echo "  port: $PORT"
-    echo "  kernels: \"libr4d,libavx,exl3i\""
+    echo "  kernels: \"libr4d,libavx,ktqi\""
     echo "models:"
     echo "  bailing-check:"
     echo "    model: $model_path"
@@ -430,7 +430,7 @@ run_variant() {
     --entrypoint /opt/radiance/bin/radiance \
     "$IMAGE" --config "$yaml_path" 2>&1 | tee "$log_path"
 
-  grep -E "kda_fusion|bailing_exl3" "$log_path" | head -n 5 || true
+  grep -E "kda_fusion|bailing_ktq" "$log_path" | head -n 5 || true
 }
 
 BASE_TAG="base"

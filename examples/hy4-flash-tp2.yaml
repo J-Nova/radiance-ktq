@@ -1,8 +1,8 @@
-# Tencent Hy4-flash EXL3-V3 on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.4.1.
+# Tencent Hy4-flash KTQ (or legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.5.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/hy4-flash-tp2.yaml
 #
-# Notes on stock Radiance v2.4.1:
+# Notes on stock Radiance v2.5.0:
 #   - `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` (1.19e-7) in `hyv4flash`, so no env override is needed.
 #   - `override-chat-template` uses `examples/hy4-chat-template.jinja` (replaces str.format() with Jinja ~).
 #     Relative paths work from the repo root or unpacked release tarball; use `/path/to/hy4-chat-template.jinja`
@@ -16,7 +16,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_hy4flash,libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d_hy4flash,libr4d,libavx,ktqi,spechub"
 
 memory:
   gpu-headroom-mib: 128

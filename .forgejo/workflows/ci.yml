@@ -28,12 +28,12 @@ jobs:
       - name: Dry-run OOT smoke, release, and GPU gate scripts
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
-          bash tools/release_oot.sh --dry-run --version exl3-2.5.0-r0.6.0-ci
+          bash tools/release_oot.sh --dry-run --version ktq-2.5.0-r0.6.0-ci
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
 
-      - name: Validate example YAML configs, workflows, and EXL3 recipes
+      - name: Validate example YAML configs, workflows, and KTQ recipes
         run: |
           python3 -B -c 'import yaml' 2>/dev/null || \
             python3 -m pip install --quiet --break-system-packages pyyaml

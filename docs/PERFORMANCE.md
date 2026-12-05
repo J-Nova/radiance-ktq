@@ -1,4 +1,6 @@
-# exl3i performance notes and tuning
+# ktqi performance notes and tuning
+
+> **Naming note (`r0.6.0`):** Starting in `ktq-2.5.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.0`). Historical benchmark labels below reflect the original `r2.4.1` measurement run.
 
 What the `hero/performance-optimizations` branch changed, which path a launch takes, the measured speed / quality, and the
 one tuning switch. Numbers: Qwen3.8-27B EXL3-V3 (host-embed files), one RX 9070 XT (gfx1201, 16 GB), radiance 2.4.1,
@@ -12,7 +14,7 @@ medians of two interleaved passes; ratios vs keptn's `main` (6e3f284). R9700, TP
 | 17..128 | staged-slab form, K-split (f16 rows; one workgroup row to 64 rows, two above; 2 / 3 tiles a row at 17..48) | DFlash2 verify at 3+ sequences, short prompts |
 | 129+ | A8 path (int8 activations, fused two-pass GEMM) | prefill (was 512+ on main) |
 
-`EXL3I_INT8_VERIFY=1` moves the 17..128-row launches onto int8 rows (below). Nothing else is configurable.
+`KTQI_INT8_VERIFY=1` (legacy fallback: `EXL3I_INT8_VERIFY=1`) moves the 17..128-row launches onto int8 rows (below). Nothing else is configurable.
 
 ## Speed on the RX 9070 XT (V3 2.00 unless noted; step time ratio, lower = faster)
 
@@ -82,7 +84,7 @@ Measured as whole-model KL vs bf16 on 642 documents (737,597 scored positions), 
 - Regression probes (image prompt, 8k / 14k needle, DFlash2 fixed probe, greedy decode) pass; greedy texts diverge only at
   near-ties (top-2 logprob gap <= 0.09), as `main` does between DFlash2 on and off.
 
-## `EXL3I_INT8_VERIFY` (opt-in, default off)
+## `KTQI_INT8_VERIFY` (opt-in, default off; legacy alias `EXL3I_INT8_VERIFY`)
 
 Runs the 17..128-row launches (speculative verify at 3+ sequences) on int8 activations, folded exactly per 128-feature block.
 Unset, outputs are byte-identical to the default path (`test_ks` checks both).
@@ -104,5 +106,5 @@ missing rows. Patches and data: rad-exl3-mix `v3/bench/w256/`, `data/w256/`.
 ## Open
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
   bit-exact host reference.
-- the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `exl3i_abi.h` (ABI change).
+- the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
 - R9700 / TP2 / TP4 / 4.00-6.00 bpw / contexts past 14k / the MoE path: to measure.

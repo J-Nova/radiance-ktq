@@ -1,4 +1,4 @@
-# Gemma 4 EXL3-V3 (dense or 26B-A4B MoE) on 2x RDNA 4 with stock Radiance v2.4.1.
+# Gemma 4 KTQ (or legacy EXL3-V3) (dense or 26B-A4B MoE) on 2x RDNA 4 with stock Radiance v2.5.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/gemma4-tp2.yaml
 #
@@ -14,7 +14,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,exl3i,spechub"
+  kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
   gemma4-exl3:

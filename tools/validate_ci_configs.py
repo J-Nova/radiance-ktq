@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""validate_ci_configs.py -- CPU CI validation for serving YAML configs and EXL3 recipes.
+"""validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
 1. examples/*.yaml and examples/*.yml against stock Radiance v2.5.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
-3. plugins/exl3quant/recipes/*.recipe rule syntax, quantizers, and exl3i option validity.
+3. plugins/ktqquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
 
 import glob
@@ -308,10 +308,7 @@ def main(argv: list[str]) -> int:
             else:
                 raise
 
-    recipe_files = sorted(
-        list(root.glob("plugins/ktqquant/recipes/*.recipe"))
-        + list(root.glob("plugins/exl3quant/recipes/*.recipe"))
-    )
+    recipe_files = sorted(root.glob("plugins/ktqquant/recipes/*.recipe"))
     for path in recipe_files:
         errs = validate_recipe_file(path)
         if errs:
