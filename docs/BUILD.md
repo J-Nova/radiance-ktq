@@ -16,7 +16,7 @@ No Radiance core source tree is required at build time.
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
 - `plugins/`: One directory per plugin (`ktqi`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash_ktq`, `ricursive_ktq`).
 - `examples/`: Copy-paste serving configs and `hy4-chat-template.jinja`.
-- `tools/`: Recipe checker (`ktq_recipe_check.py`), level stamp helper (`ktq_level_stamp.py`), release packager (`package_release.sh`), release pipeline (`release_oot.sh`), Docker smoke check (`smoke_docker_oot.sh`), unified GPU gate (`gpu_gate_oot.sh`), and end-to-end verification (`verify_oot.sh`).
+- `tools/`: Recipe checker (`ktq_recipe_check.py`), level stamp helper (`ktq_level_stamp.py`), release packager (`package_release.sh`), release pipeline (`release_oot.sh`), Docker smoke check (`smoke_docker_oot.sh`), unified GPU gate (`gpu_gate_oot.sh`), benchmark/KL runner and A/B comparator (`bench_oot.py`, `bench_compare.py`), and end-to-end verification (`verify_oot.sh`).
 
 ## Manual CMake Builds
 
@@ -66,6 +66,11 @@ bash tools/gpu_gate_oot.sh \
   --home <radiance-home> \
   --cards 2,3 \
   --work-dir <work-dir>
+
+# Reproducible microbench, BetterBench c1..c8 + KL runner, and A/B comparator
+python3 -B tools/bench_oot.py micro --dry-run
+python3 -B tools/bench_oot.py serving --dry-run
+python3 -B tools/bench_compare.py --baseline base.json --candidate cand.json --fail-on-regress
 ```
 
 ### Single-plugin iteration
