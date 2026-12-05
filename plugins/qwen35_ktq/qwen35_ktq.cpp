@@ -218,7 +218,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     Dflash2::Config dc{};
     dc.short_block = 1;   /* rad_drafter_short_block below */
-    dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
+    /* the reads beside the query pass's collectives: not in the dense build (as its trunk's, below; at TP2, 2.00,
+     * DFlash2 b1 19.91 -> 19.79 ms a step without them, b4 even; w293) */
+    dc.prefetch    = (QWEN35_KTQ_MOE && m.g.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
     {
