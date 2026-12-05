@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 """bench_compare.py -- A/B comparator and regression detector for bench_oot.py JSON reports.
 
 Diffs candidate JSON against baseline JSON (microbench or serving/KL), flags speed

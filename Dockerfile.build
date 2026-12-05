@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 # Dockerfile.build -- compile radiance-ktq-oot from source inside a Radiance v2.5.0
 # SDK builder image (CMake, ROCm/HIP, bash, radianceConfig.cmake) and layer the built
 # plugins onto the minimal stock stilldeadcode/radiance:2.5.0 runtime image.

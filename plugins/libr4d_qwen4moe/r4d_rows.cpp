@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
 /* r4d_rows.cpp -- op schema, kernel row, and ABI 47 exports for libr4d_qwen4moe.
  *
  * Minimal delta kernel library providing 16-head QSA indexer block scoring (`qsa_score_bf16_h16`)

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 """bench_oot.py -- reproducible microbench, serving (c1..c8), and KL runner for radiance-ktq-oot.
 
 Subcommands:

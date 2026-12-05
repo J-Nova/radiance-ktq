@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Hero422 and keptn42
 """ktq_recipe_check.py -- check an ktq recipe against a level directory and a checkpoint.
 
 Reads the level's and the checkpoint's model.safetensors.index.json, expands each recipe rule to
