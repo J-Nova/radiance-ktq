@@ -2381,7 +2381,7 @@ void test_dflash2_draft_coupling() {
     {
         struct Bad { int max_spec; const char *bs, *rank, *top_k; };
         const Bad bads[] = {
-            { 15, "16", "256", "16" },   /* steps 15 > RAD_MTP_COUPLE_MAX_ROUNDS (8) */
+            { 31, "32", "256", "16" },   /* steps 31 > RAD_MTP_COUPLE_MAX_ROUNDS (15) */
             { 7,  "8",  "256", "64" },   /* sel_topk 64 > RAD_DFLASH_COUPLE_MAX_K (32) */
             { 7,  "8",  "12",  "16" },   /* sel_rank 12 % RAD_DFLASH_EDGE_PARTS (8) != 0 */
             { 7,  "8",  "1024", "16" },  /* sel_rank 1024 > RAD_DFLASH_COUPLE_MAX_R (512) */

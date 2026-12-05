@@ -1330,6 +1330,7 @@ static void test_moe_ktqi_width_sharded() {
         MoeQKTQ moe{};
         assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
         moe.c.n_ff_exp = 192;
+        b.seen_bufs.erase("blk.0.moe_ktqi_h");
         assert(moe.declare_ktqi(&b, nm, 0) == RAD_E_SHAPE);
     }
 
