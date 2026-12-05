@@ -976,6 +976,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         RadKVGroupDecl kw{};
         kw.kind      = RAD_KV_WINDOW;
         kw.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (kw.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         kw.window    = d_swa_win;
         kw.n_head_kv = dg.n_head_kv;
         kw.head_dim  = dg.head_dim;
@@ -1253,6 +1254,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             any_full = any_full || (f != 0);
         }
         const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         g.kv_dtype = rad_dtype_name(kvdt);
         if (any_swa) {
             RadKVGroupDecl sd{};

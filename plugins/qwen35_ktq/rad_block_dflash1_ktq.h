@@ -372,6 +372,7 @@ inline int Dflash1KTQ::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
         const uint32_t d_kv = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
                                   ? (uint32_t)RAD_I8
                                   : rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (d_kv == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         pg.kv_dtype = rad_dtype_name(d_kv);
         if (qrow_serves(b, pg, dc)) {
             dc.kv_rep = 1;
