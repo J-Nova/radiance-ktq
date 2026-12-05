@@ -24,10 +24,10 @@ gate_up,10240,5120,2048,a8,910.00,900.00,235.90,0,0x5678
 """
 
 SAMPLE_MOE_STDOUT = """\
-qwen4_35b | gu K4 dn K4 | E=256 k=8 [gu 1024x2048, dn 2048x512] h_rot=1 limit=0.0
+Hy4-flash TP2 width-shard (gu K3.0 / dn K4.0) | gu K3 dn K4 | E=512 k=16 [gu 1536x512, dn 512x768] h_rot=1 limit=10.0
    M  rows live |   ch0_gu   ch0_dn ch0_pair ch0_tok/s |   ch1_gu   ch1_dn ch1_pair ch1_tok/s
-   1     8    8 |     45.2     38.1     83.3     12005 |     40.1     34.0     74.1     13495
- 256  2048  256 |    610.0    520.0   1130.0    226549 |      n/a      n/a      n/a       n/a
+   1    16   16 |     45.2     38.1     83.3     12005 |     40.1     34.0     74.1     13495
+ 256  4096  511 |    610.0    520.0   1130.0    226549 |      n/a      n/a      n/a       n/a
 """
 
 
@@ -42,12 +42,30 @@ class TestBenchOotAndCompare(unittest.TestCase):
 
         moe = bench_oot.parse_test_moe_bench_stdout(SAMPLE_MOE_STDOUT, moe_mode="auto")
         self.assertEqual(len(moe), 2)
-        self.assertEqual(moe[0]["shape"], "qwen4_35b")
+        self.assertEqual(moe[0]["shape"], "Hy4-flash TP2 width-shard (gu K3.0 / dn K4.0)")
         self.assertEqual(moe[0]["M"], 1)
         self.assertAlmostEqual(moe[0]["ch1_pair_us"], 74.1)
         self.assertEqual(moe[1]["M"], 256)
         self.assertIsNone(moe[1]["ch1_pair_us"])
         self.assertAlmostEqual(moe[1]["ch0_pair_us"], 1130.0)
+
+    def test_extract_serving_metrics_radiance_v250_schema(self) -> None:
+        v250_diag = {
+            "concurrency": [
+                {"streams": 1, "summary": {"requests.aggregate_tok_s": {"median": 369.066}}},
+                {"streams": 8, "summary": {"requests.aggregate_tok_s": {"median": 1245.5}}},
+            ],
+            "prefill": [
+                {"requested_tokens": 1024, "summary": {"requests.prefill_tok_s.p50": {"median": 11714.5}}},
+                {"requested_tokens": 4096, "summary": {"requests.prefill_tok_s.p50": {"median": 14820.2}}},
+            ],
+            "parity": {"compared": 23, "identical": 23, "differing": [], "missing": []},
+        }
+        m = bench_oot.extract_serving_metrics(v250_diag)
+        self.assertAlmostEqual(m["c1_tok_s"], 369.066)
+        self.assertAlmostEqual(m["c8_tok_s"], 1245.5)
+        self.assertAlmostEqual(m["prefill"]["4096"], 14820.2)
+        self.assertIs(m["greedy_match"], True)
 
     def test_bench_oot_dry_run_and_guardrails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
