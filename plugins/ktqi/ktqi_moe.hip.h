@@ -805,7 +805,9 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
   [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
-  constexpr int kAux = KTQR4D_NT ? 1 : 0;
+  // Plain weight loads (no nontemporal hint): with cold weights the int8 tile ran x0.88-0.97 a pass at 64 and 2048 tokens
+  // (gate_up + down, Gemma-4-26B-A4B / Qwen3.5 expert shapes, K2-K5) without it, ~1 % slower at 16 tokens of integer K.
+  constexpr int kAux = 0;
 
   auto loadw = [&](int kstep, int j, unsigned (&W)[2][NW]) {
     const unsigned so = bso + (unsigned)kstep * kbytes;
