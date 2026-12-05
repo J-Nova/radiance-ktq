@@ -29,31 +29,45 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*),
     check(p.state_f16_ok == 1, "probe: state_f16_ok == 1");
     check(p.control_vector_ok == 1, "probe: control_vector_ok == 1");
     check(p.kv_stream_ok == 0, "probe: kv_stream_ok == 0");
-    check(p.draft_depth == 0 && p.draft_depth_fixed == 0 && p.tree_pays == 0,
-          "probe(bare): no drafter");
+    check(p.draft_depth == 0 && p.draft_depth_fixed == 0 && p.tree_pays == 0 && p.enc_merge == 0,
+          "probe(bare): no drafter, enc_merge == 0");
+
+    const char* vk[] = { "vision_config.depth", "vision_config.spatial_merge_size" };
+    const char* vv[] = { "27", "2" };
+    meta.n_kv = 2; meta.kv_key = vk; meta.kv_val = vv;
+    RadArchProbe pv{};
+    check(probe_fn(&meta, &pv) == RAD_OK && pv.enc_merge == 4 && pv.draft_depth == 0,
+          "probe(vision): enc_merge == 4");
 
     const char* mk[] = { "mtp_num_hidden_layers" };
     const char* mv[] = { "1" };
     meta.n_kv = 1; meta.kv_key = mk; meta.kv_val = mv;
     RadArchProbe pm{};
-    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3 && pm.draft_depth_fixed == 0,
+    check(probe_fn(&meta, &pm) == RAD_OK && pm.draft_depth == 3 && pm.draft_depth_fixed == 0 &&
+          pm.enc_merge == 0,
           "probe(mtp): draft_depth == 3");
 
-    const char* d2k[] = { "draft.architectures", "draft.dflash_config.block_size" };
-    const char* d2v[] = { "DFlash2DraftModel", "8" };
-    meta.n_kv = 2; meta.kv_key = d2k; meta.kv_val = d2v;
+    const char* d2k[] = {
+        "draft.architectures", "draft.dflash_config.block_size",
+        "vision_config.depth", "vision_config.spatial_merge_size"
+    };
+    const char* d2v[] = { "DFlash2DraftModel", "8", "27", "2" };
+    meta.n_kv = 4; meta.kv_key = d2k; meta.kv_val = d2v;
     RadArchProbe pd2{};
     check(probe_fn(&meta, &pd2) == RAD_OK && pd2.draft_depth == 7 &&
-          pd2.draft_depth_fixed == 1 && pd2.tree_pays == (is_moe ? 0 : 1),
-          "probe(dflash2): draft_depth == 7, fixed, tree_pays");
+          pd2.draft_depth_fixed == 1 && pd2.tree_pays == (is_moe ? 0 : 1) && pd2.enc_merge == 4,
+          "probe(dflash2+vision): draft_depth == 7, fixed, tree_pays, enc_merge == 4");
 
-    const char* d1k[] = { "draft.architectures", "draft.block_size" };
-    const char* d1v[] = { "DFlashDraftModel", "16" };
-    meta.n_kv = 2; meta.kv_key = d1k; meta.kv_val = d1v;
+    const char* d1k[] = {
+        "draft.architectures", "draft.block_size",
+        "vision_config.depth", "vision_config.spatial_merge_size"
+    };
+    const char* d1v[] = { "DFlashDraftModel", "16", "27", "2" };
+    meta.n_kv = 4; meta.kv_key = d1k; meta.kv_val = d1v;
     RadArchProbe pd1{};
     check(probe_fn(&meta, &pd1) == RAD_OK && pd1.draft_depth == 15 &&
-          pd1.draft_depth_fixed == 1,
-          "probe(dflash1): draft_depth == 15, fixed");
+          pd1.draft_depth_fixed == 1 && pd1.enc_merge == 4,
+          "probe(dflash1+vision): draft_depth == 15, fixed, enc_merge == 4");
 }
 
 }  /* namespace */
