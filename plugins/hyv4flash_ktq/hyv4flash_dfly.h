@@ -135,12 +135,19 @@ struct Dfly {
         ids("dfly_target_kv_layers", kv);
         ids("dfly_target_index_layer", idx);
         const char* e = std::getenv("RADIANCE_HY4_DFLY");
+#ifdef KTQ_TEST_HOOKS
         const char* sb = std::getenv("RADIANCE_HY4_DFLY_SABOTAGE");
         sabotage = sb && *sb && std::strcmp(sb, "0") != 0;
         const char* br = std::getenv("RADIANCE_HY4_DFLY_TEST_BREAK");
         break_store_late = br && std::strstr(br, "store_late");
         break_nsel_keep = br && std::strstr(br, "nsel_keep");
         break_chain_rows = br && std::strstr(br, "chain_rows");
+#else
+        sabotage = false;
+        break_store_late = false;
+        break_nsel_keep = false;
+        break_chain_rows = false;
+#endif
         char buf[256];
         why.clear();
         auto no = [&](const char* fmt, auto... a) {

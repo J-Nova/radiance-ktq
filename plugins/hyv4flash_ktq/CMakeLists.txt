@@ -8,6 +8,7 @@ rad_add_plugin(hyv4flash architectures
 
 if(KTQ_BUILD_TESTS)
   add_executable(hyv4flash_test tests/hyv4flash_test.cpp)
+  target_compile_definitions(hyv4flash_test PRIVATE KTQ_TEST_HOOKS=1)
   target_include_directories(hyv4flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(hyv4flash_test PRIVATE ktq_arch_common ktq_test_headers)
   add_test(NAME hyv4flash_test COMMAND hyv4flash_test)
