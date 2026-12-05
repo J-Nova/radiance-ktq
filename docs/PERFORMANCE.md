@@ -386,7 +386,7 @@ form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.9
 within its +-1 % spread.
 
 The routed build's weight reads beside the collectives (Gemma-4-26B-A4B m475, TP2, `weight-prefetch: off` against on, two passes): decode
-step 6.50 -> 6.01 ms (x0.926), prefill 2k x0.998 / 8k x1.011 tok/s -- the same story as the dense build's (w293); gemma4_ktq and
+step 6.50 -> 6.01 ms (x0.926), batch 4 x0.915, prefill 2k x0.998 / 8k x1.011 tok/s -- the same story as the dense build's (w293); gemma4_ktq and
 qwen35moe_ktq still declare them (a plugin change for keptn's routed builds; not made here).
 
 Not done (proposals): FV-A3, the last layer on every prefill row (~1.5 % of a serving prefill: layer 63's q half, attention, o, MLP and two
