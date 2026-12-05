@@ -91,11 +91,6 @@ struct Layer {
 };
 
 #if QWEN35_KTQ_MOE
-static inline bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && std::strcmp(e, "1") == 0;
-}
-
 /* the routed layer's own norm leg, the block's ext_in contract (Src::norm null: the
  * architecture prepared the input): the ffn weight, the plain rmsnorm into h, the ktq_fuse
  * addnorm / ar_rmsnorm that folds the previous block's residual add / TP2 AR, the plain add
@@ -359,20 +354,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
      * (include/ktqi_rerank.h). Only where a kernel serves it (TP1, or TP2/TP4 when the draft head is
      * vocab-sharded); the test pin rerank_off (KtqTestPins) keeps the coarse head's own scores. */
     const bool dh_shard = Dflash2::head_sharded(dg);
-    if (!m.df.w_lm && m.wt_head.is_ktqi && (dh_shard || dg.world <= 1) && rad_op_declared(b, KTQI_OP_RERANK)) {
-        if (!ktq_test_pins().rerank_off) {
-            const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
-            RadParam rp[7] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2::kRerankR),
-                               RAD_INT("N", m.wt_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
-                               RAD_INT("K", m.g.n_embd), RAD_STR("rate", m.wt_head.rate),
-                               RAD_STR("codebook", m.wt_head.cb_name),
-                               RAD_INT("vocab_off", m.wt_head.replicated ? 0 : m.g.vocab_off) };
-            const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
-            if (o && rad_op_resolved(b, o)) {
-                m.df.op_rr_ext = o;
-                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
-                m.df.top_w = Dflash2::kRerankR;
-            }
+    if (!m.df.w_lm) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2::kRerankR,
+                                          dh_shard, m.df.rr_w);
+        if (o) {
+            m.df.op_rr_ext = o;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
     /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through

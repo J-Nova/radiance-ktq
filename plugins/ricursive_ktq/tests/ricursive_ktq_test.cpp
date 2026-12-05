@@ -693,7 +693,7 @@ void test_dflash2_ricursive() {
             CHECK_PASSES(b, vp);
         }
 
-        /* 4. Replicated R16 output.weight skips KTQI_OP_RERANK at TP2/TP4. */
+        /* 4. Replicated R16 output.weight wires KTQI_OP_RERANK at TP2/TP4 with N=n_vocab_all, vocab_off=0. */
         {
             reg_ktq_trunk(mrr, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true,
                            /*r16_head=*/true);
@@ -701,7 +701,16 @@ void test_dflash2_ricursive() {
             b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
             RadBuildCtx c = make_ctx(1, 2, 128, 15);
             assert(ricursive_ktq::declare(&b, mrr.refresh(), &c) == RAD_OK);
-            assert(count_op(b, KTQI_OP_RERANK) == 0);
+            assert(count_op(b, KTQI_OP_RERANK) == 1);
+            bool saw_rr = false;
+            for (const auto& o : b.ops) {
+                if (o.op != KTQI_OP_RERANK) continue;
+                saw_rr = true;
+                const RecParam* pn = param_of(o, "N");
+                const RecParam* po = param_of(o, "vocab_off");
+                assert(pn && pn->ival == vocab && po && po->ival == 0);
+            }
+            assert(saw_rr);
             const auto ver_p = rad_fake::kit(b, std::vector<int>(2, 16), {});
             const auto cx_p = rad_fake::context_pass(b, *ver_p);
             const auto qp_p = rad_fake::query_pass(b, 2, 16, 15);

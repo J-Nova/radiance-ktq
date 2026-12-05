@@ -458,27 +458,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             m.df.top_w = Dflash2::kRerankR;
         }
     }
-    if (!m.df.w_lm && m.wt_lm_head.is_ktqi && (dh_shard || dg.world <= 1) &&
-        rad_op_declared(b, KTQI_OP_RERANK)) {
-        if (!ktq_test_pins().rerank_off) {
-            const rad_weight hw[3] = {
-                m.wt_lm_head.w_codes, m.wt_lm_head.w_suh, m.wt_lm_head.w_svh
-            };
-            RadParam rp[7] = {
-                RAD_RANGE("M", 1, sr),
-                RAD_INT("R", Dflash2::kRerankR),
-                RAD_INT("N", m.wt_lm_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
-                RAD_INT("K", m.g.n_embd),
-                RAD_STR("rate", m.wt_lm_head.rate),
-                RAD_STR("codebook", m.wt_lm_head.cb_name),
-                RAD_INT("vocab_off", m.wt_lm_head.replicated ? 0 : m.g.vocab_off),
-            };
-            const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
-            if (o && rad_op_resolved(b, o)) {
-                m.df.op_rr_ext = o;
-                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
-                m.df.top_w = Dflash2::kRerankR;
-            }
+    if (!m.df.w_lm) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_lm_head, m.g, sr, Dflash2::kRerankR,
+                                          dh_shard, m.df.rr_w);
+        if (o) {
+            m.df.op_rr_ext = o;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
 
@@ -849,10 +834,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          *    zero routing load imbalance across ranks.
          * 3. Whole-expert EP fallback when F_all does not divide by 128 * world (640 on TP2/TP4)
          *    and E divides evenly by world. */
+        const bool whole_env = experts_whole_env();
         if (g.world == 1) {
             mc.n_ff_exp    = g.n_ff_all;
             mc.expert_base = 0;
-        } else if ((g.n_ff_all % (128 * g.world)) == 0) {
+        } else if ((g.n_ff_all % (128 * g.world)) == 0 && !whole_env) {
             mc.n_ff_exp    = g.n_ff_all / g.world;
             mc.expert_base = 0;
             mc.n_expert    = mc.n_expert_all;
@@ -860,7 +846,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "(full %lld)",
                      QWEN4_KTQ_ARCH_ID, g.world, (long long)mc.n_expert,
                      (long long)mc.n_ff_exp, (long long)g.n_ff_all);
-        } else if ((mc.n_expert_all % g.world) == 0) {
+        } else if ((mc.n_expert_all % g.world) == 0 && ((mc.n_expert_all / g.world) % 2) == 0) {
             const int64_t per = mc.n_expert_all / g.world;
             mc.n_ff_exp    = g.n_ff_all;
             mc.n_expert    = per;
@@ -872,7 +858,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)mc.n_ff_exp);
         } else {
             std::fprintf(stderr,
-                         "radiance: %s: TP%d cannot split %lld experts of width %lld evenly\n",
+                         "radiance: %s: TP%d cannot split %lld experts of width %lld evenly "
+                         "(EP requires an even expert count per rank)\n",
                          QWEN4_KTQ_ARCH_ID, g.world, (long long)mc.n_expert_all,
                          (long long)g.n_ff_all);
             return RAD_E_INVAL;
