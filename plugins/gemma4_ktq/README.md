@@ -1,11 +1,11 @@
 # gemma4_ktq -- Gemma 4 (26B-A4B MoE and dense) with KTQ trunk linears
 
-Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 46, registers `(gemma4, ktq)`).
+Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 47, registers `(gemma4, ktq)`).
 
 One codebook for the ktqi weights: **mad**.
 
 The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
-linears are KTQ trellis weights (plugin `ktqi`). Radiance at plugin ABI 46. It declares
+linears are KTQ trellis weights (plugin `ktqi`). Radiance at plugin ABI 47. It declares
 the model's graph and does not run kernels itself: a container's KTQ trunk linear is the
 `ktqi_dense` op through `common/ktq_arch/ktq_dense_op.h`, and everything else is
 `gemma4_bf16`'s path. It registers as `(gemma4, ktq)`; a checkpoint with experts
@@ -34,7 +34,7 @@ container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`se
 - **The token table**: the checkpoint's bf16 (`embed_lookup`, sharded by vocabulary rows), or
   quantised in one of the two forms `qwen35_ktq` serves: codebook-quantised under fwht128
   (`embed_tq`; recipe `token_embd.weight rtn table=w4nl group=128 scale=bf16 transform=fwht128
-  rule=search`, any 2^B values up to 8 bits) or an ktqi trellis (`embed_ktqi`; recipe
+  rule=search`, any 2^B values up to 8 bits) or a ktqi trellis (`embed_ktqi`; recipe
   `token_embd.weight ktqi src=<level> codebook=mad`). Every rank holds a quantised table whole.
   Neither gather scales its row, so rank 0 gathers and then multiplies by one row filled with
   bf16(sqrt(n_embd)) (`fill`, `mul`): the bits `embed_lookup` gives with that `mult`. The other
@@ -70,7 +70,7 @@ container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`se
   shared KV head's row span across rank pairs.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
-  above; a step's decode and verify rows chain via ABI 46 kernel chaining, including the KTQ
+  above; a step's decode and verify rows chain via ABI 47 kernel chaining, including the KTQ
   linears and MoE kernels in `plugins/ktqi`. A DFlash drafter's taps read the rows the junctions leave whole.
 - **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
   indexed by slot, so two engines in one process serve their own.
@@ -78,7 +78,7 @@ container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`se
 ## Upstream reference
 
 `gemma4_ktq.cpp` derives from Radiance's `arch/gemma4_bf16/gemma4_bf16.cpp`. Because an out-of-tree plugin compiles
-against the installed ABI 46 headers alone and cannot include engine sources, `gemma4_ktq.cpp` carries the Gemma 4
+against the installed ABI 47 headers alone and cannot include engine sources, `gemma4_ktq.cpp` carries the Gemma 4
 graph beside its KTQ additions (`G4Linear`, `G4TokTable`, `G4EmbedScale`, `Gemma4Moe`, AQ overlap, KTQ weight
 prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` refusal). When fixes land in upstream
 `gemma4_bf16.cpp`, port them into `plugins/gemma4_ktq/gemma4_ktq.cpp`.
@@ -87,8 +87,8 @@ prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` ref
 
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> \
+  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-gemma4-ktq -j
@@ -97,7 +97,7 @@ ctest --test-dir build-gemma4-ktq -L host --output-on-failure
 
 The host suite runs `gemma4_ktq_test`, `gemma4_ktq_embed_test`, and `gemma4_ktq_claim_test` (`dlopen(RTLD_NOW)` ABI
 verification). `tests/gemma4_ktq_test.cpp` declares the architecture on fake
-containers -- an KTQ container, where the fakes of `common/tests/arch_fakes.h` answer ktqi encodings
+containers -- a KTQ container, where the fakes of `common/tests/arch_fakes.h` answer ktqi encodings
 for the weights the container carries -- and checks the declared graph without a card: every trunk
 linear an `ktqi_dense` op fed by the junctions, each rank's shares at tp 2 and 4, a KV head no
 rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 row, the act modes,
@@ -120,7 +120,7 @@ KV-shared layers) declares at tp 1, 2, 4 and 8, every KTQ width a multiple of 12
 refused.
 
 The second test (`tests/gemma4_ktq_embed_test.cpp`) runs the token-table path in numbers: a tq
-table (4 and 5 bits) and an ktqi one (natural and R16 rows) are gathered by their host rows
+table (4 and 5 bits) and a ktqi one (natural and R16 rows) are gathered by their host rows
 (`plugins/ktqi`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
 the same `mult` over the table the gather decodes, in every bit, for one token and a short batch
 with a padding id; the same at E4B's per-layer width (10752, scale 16) for 4, 5 and 8 bits. A last

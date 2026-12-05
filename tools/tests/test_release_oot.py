@@ -62,6 +62,34 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 self.assertEqual(validate_ci_configs.validate_example_yaml(good), [])
                 for ex in sorted((REPO_ROOT / "examples").glob("*.yaml")):
                     self.assertEqual(validate_ci_configs.validate_example_yaml(ex), [], str(ex))
+
+                # Edge cases: document markers, colons in model keys, escaped quotes, multiline scalars, bad indent.
+                edge_ok = Path(tmp) / "edge_ok.yaml"
+                edge_ok.write_text(
+                    "---\n"
+                    "x-note: |\n"
+                    "  multiline text: with colons\n"
+                    "server:\n"
+                    "  host: \"127.0.0.1 \\\" # not a comment\"\n"
+                    "  port: 8080\n"
+                    "models:\n"
+                    "  qwen4:35b:\n"
+                    "    model: qwen4.rad\n"
+                    "    tp: 2\n"
+                    "...\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(validate_ci_configs.validate_example_yaml(edge_ok), [])
+
+                edge_bad_indent = Path(tmp) / "edge_bad_indent.yaml"
+                edge_bad_indent.write_text(
+                    "server:\n"
+                    "  host: 0.0.0.0\n"
+                    "   port: 8080\n",
+                    encoding="utf-8",
+                )
+                errs_ind = validate_ci_configs.validate_example_yaml(edge_bad_indent)
+                self.assertTrue(any("inconsistent indentation" in e for e in errs_ind), errs_ind)
             finally:
                 validate_ci_configs.yaml = saved_yaml
 

@@ -1735,6 +1735,21 @@ void test_m1_quant_and_src_hardening() {
               "ktqi m1: stamp_num rejects leading whitespace");
     }
 
+    /* 2b. Dual-compat: legacy quant_method "exl3" in config.json is accepted identically to "ktq" */
+    {
+        std::string dir_leg = make_dir_raw(
+            "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
+            "[{\"stamp\": \"leg\", \"args\": {\"codebook\": \"mad\"}}]");
+        proj_i("lm_head", 128, 128, 32, 6003);
+        write_st_file(dir_leg);
+        DIRNH_BAD.push_back(dir_leg);
+        Opts ol = base(dir_leg);
+        ol.s("codebook", "mad");
+        RadEncoding el{};
+        check(enc_i("output.weight", 128, 128, ol, &el) == RAD_OK,
+              "ktqi dual-compat: legacy quant_method='exl3' in config.json accepted");
+    }
+
     /* 3. ktq_src: reject "", ".", ".." in weight_map, and reject 2D/0D .npy shapes */
     for (const char* bad_sh : { "", ".", ".." }) {
         std::string dir_wm = make_dir_raw(

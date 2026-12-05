@@ -79,6 +79,25 @@ def compile_unit(entry, out_dir, reuse):
     return out_s, True
 
 
+def select_audit_units(cc):
+    """Select unique non-test OOT HIP translation units, preferring shared-library (-fPIC) entries."""
+    by_file = {}
+    for e in cc:
+        f = os.path.normpath(e.get("file", "")).replace("\\", "/")
+        if not f.endswith(".hip"):
+            continue
+        if "/tests/" in f:
+            continue
+        if "/plugins/ktqi/" not in f and "/plugins/libr4d_" not in f:
+            continue
+        cmd = e.get("command", "")
+        is_pic = ("-fPIC" in cmd) or ("-fpic" in cmd)
+        prev = by_file.get(f)
+        if prev is None or (is_pic and not prev[1]):
+            by_file[f] = (e, is_pic)
+    return [by_file[k][0] for k in sorted(by_file)]
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if len(args) < 2:
@@ -92,14 +111,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(bd, "compile_commands.json"), "r", encoding="utf-8") as fh:
         cc = json.load(fh)
-    units = [
-        e for e in cc
-        if e["file"].endswith(".hip")
-        and (
-            "/plugins/ktqi/" in e["file"]
-            or "/plugins/libr4d_" in e["file"]
-        )
-    ]
+    units = select_audit_units(cc)
     if not units:
         print("ERROR: no OOT HIP translation units found under /plugins/ktqi/ or /plugins/libr4d_*/ "
               "in %s" % os.path.join(bd, "compile_commands.json"), file=sys.stderr)

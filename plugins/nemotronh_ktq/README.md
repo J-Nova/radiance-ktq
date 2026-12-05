@@ -1,6 +1,6 @@
 # nemotronh_ktq
 
-Output plugin: architectures/nemotronh_ktq.so (Plugin ABI 46, registers (nemotronh, ktq)).
+Output plugin: architectures/nemotronh_ktq.so (Plugin ABI 47, registers (nemotronh, ktq)).
 
 Out-of-tree Radiance architecture plugin for Nemotron-H (`nemotron_h_omni` / `nemotron_h_puzzle`) KTQ containers.
 
@@ -31,12 +31,12 @@ Coverage rules:
 
 ## Building
 
-Build from the monorepo root against an installed Radiance ABI 46 SDK prefix:
+Build from the monorepo root against an installed Radiance ABI 47 SDK prefix:
 
 ```bash
 cmake -S . -B build-nemotronh -G Ninja \
   -DCMAKE_PREFIX_PATH=<sdk-prefix> \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
+  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
   -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=ON \
   -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF

@@ -1704,6 +1704,28 @@ static void test_dual_read_compat(void) {
         if (had_e) setenv("EXL3I_MOE_MODE", sv_e, 1); else unsetenv("EXL3I_MOE_MODE");
     }
 
+    /* 4. Legacy EXL3I_MOE_FORM fallback and KTQI_MOE_FORM precedence */
+    {
+        extern int ktqi_moe_form_rw_for_test(int64_t T, int64_t top_k, int gate_up);
+        const char* prev_k = getenv("KTQI_MOE_FORM");
+        const char* prev_e = getenv("EXL3I_MOE_FORM");
+        char sv_k[64] = "", sv_e[64] = "";
+        int had_k = prev_k != NULL, had_e = prev_e != NULL;
+        if (had_k) snprintf(sv_k, sizeof sv_k, "%s", prev_k);
+        if (had_e) snprintf(sv_e, sizeof sv_e, "%s", prev_e);
+
+        unsetenv("KTQI_MOE_FORM");
+        setenv("EXL3I_MOE_FORM", "decode", 1);
+        check(ktqi_moe_form_rw_for_test(64, 4, 1) == 16, "Q: legacy EXL3I_MOE_FORM=decode selects rw=16");
+        setenv("EXL3I_MOE_FORM", "prefill", 1);
+        check(ktqi_moe_form_rw_for_test(1, 4, 1) > 16, "Q: legacy EXL3I_MOE_FORM=prefill selects prefill rw");
+        setenv("KTQI_MOE_FORM", "decode", 1);
+        check(ktqi_moe_form_rw_for_test(1, 4, 1) == 16, "Q: KTQI_MOE_FORM overrides EXL3I_MOE_FORM");
+
+        if (had_k) setenv("KTQI_MOE_FORM", sv_k, 1); else unsetenv("KTQI_MOE_FORM");
+        if (had_e) setenv("EXL3I_MOE_FORM", sv_e, 1); else unsetenv("EXL3I_MOE_FORM");
+    }
+
     printf("Q Dual-read compat: %d checks\n", CHECKS - n0);
 }
 

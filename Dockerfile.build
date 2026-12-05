@@ -29,6 +29,8 @@ RUN ./install.sh \
       --jobs "${JOBS}" \
       --no-stock-links \
       --build-dir /tmp/oot-build && \
+    chmod -R a+rX /opt/radiance-ktq-home && \
+    test -f /opt/radiance-ktq-home/kernels/ktqi.so && \
     rm -rf /tmp/oot-build
 
 FROM ${RADIANCE_IMAGE}

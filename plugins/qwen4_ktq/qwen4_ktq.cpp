@@ -835,7 +835,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!mc.expert_ktqi) {
             std::fprintf(stderr,
                          "radiance: %s: layer 0 routed experts are not ktqi records (format 15); "
-                         "convert routed experts with an KTQ mad recipe\n",
+                         "convert routed experts with a KTQ mad recipe\n",
                          QWEN4_KTQ_ARCH_ID);
             return RAD_E_DTYPE;
         }

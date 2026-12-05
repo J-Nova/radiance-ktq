@@ -4,7 +4,7 @@ This document audits legacy baggage across `radiance-ktq-oot` (`radiance-exl3-oo
 
 ## 1. `plugins/libr4d_hy4flash`: Pruning Duplicated Stock `libr4d.so` Units
 
-### Current State (Measured on `v2.4.1`)
+### Historical Baseline (Measured on `v2.4.1`, before Phase A/B cleanup below)
 - `plugins/libr4d_hy4flash/` contains **53 `.hip` files** (74,151 LOC) and produces a **114 MB** `libr4d_hy4flash.so`.
 - Of its **160 registered ops**, **124 ops already exist in stock `libr4d.so`**.
 - Only **36 ops** are unique to Hy4-flash:

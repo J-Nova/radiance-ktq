@@ -1,19 +1,17 @@
-# ktqquant -- the `ktqi` quantiser plugin (plugin ABI 46)
+# ktqquant -- the `ktqi` quantiser plugin (plugin ABI 47)
 
-Output plugin: `quantizers/ktqquant.so` (Plugin ABI 46).
+Output plugin: `quantizers/ktqquant.so` (Plugin ABI 47).
 
 One codebook: **mad**.
 
-The quantiser called by KTQ recipes for `qwen35_ktq`, `qwen35moe_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, and `ricursive_ktq`. It
-does not quantise: it IMPORTS. An KTQ quantiser writes a level directory of fractional-rate trellises in
+The quantiser called by KTQ recipes for `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq`. It
+does not quantise: it IMPORTS. A KTQ quantiser writes a level directory of fractional-rate trellises in
 exllamav3's layout, plus an optional `stamp.json`. This plugin reads a level from `src=DIR` into the `ktqi` encoding
 (`common/ktqimport/include/ktqi_encoding.h`), bit for bit. What it adds over the source is the container: the name
 map, the rate, the planes, the stacked gate_up's `suh.1`, the R16 row order of the head, and the decode hook the oracle
 (and `rad-kbench`) uses. Model recipes live in `plugins/ktqquant/recipes/`.
 
-Containers of the older `ktq` export have no importer in this tree.
-
-## `rad_quant_at(0)`: `ktqi` (KTQ)
+## `rad_quant_at(0)`: `ktqi` (and `rad_quant_at(1)`: legacy `exl3i` alias through `r0.8.0`)
 
 Recipe form: `blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5]`.
 

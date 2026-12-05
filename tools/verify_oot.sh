@@ -24,13 +24,15 @@ fi
 
 EXPECT_HIP=1
 for arg in "${EXTRA_ARGS[@]}"; do
-  case "$arg" in
-    -DKTQ_BUILD_HIP=OFF|-DKTQ_BUILD_HIP=0|-DKTQ_BUILD_HIP=FALSE|-DKTQ_BUILD_HIP=NO)
+  case "${arg^^}" in
+    -DKTQ_BUILD_HIP=OFF|-DKTQ_BUILD_HIP=0|-DKTQ_BUILD_HIP=FALSE|-DKTQ_BUILD_HIP=NO|-DKTQ_BUILD_HIP:BOOL=OFF|-DKTQ_BUILD_HIP:BOOL=0|-DKTQ_BUILD_HIP:BOOL=FALSE|-DKTQ_BUILD_HIP:BOOL=NO)
       EXPECT_HIP=0 ;;
   esac
 done
 
 mkdir -p "$WORK"
+WORK="$(cd "$WORK" && pwd)"
+PREFIX="$(cd "$PREFIX" && pwd)"
 FULL_B="$WORK/full"
 HOME_OUT="$WORK/home"
 rm -rf "$FULL_B" "$HOME_OUT"
@@ -84,7 +86,11 @@ STOCK_KERNELS="${RADIANCE_STOCK_KERNELS:-$PREFIX/share/radiance/kernels}"
 
 if [ -x "$PREFIX/bin/rad-info" ]; then
   echo "=== 4a. Verify combined overlay RADIANCE_HOME=<oot>:<stock> with rad-info ==="
-  RADIANCE_HOME="$HOME_OUT:$PREFIX/share/radiance" "$PREFIX/bin/rad-info" --plugins
+  RADIANCE_HOME="$HOME_OUT:$PREFIX/share/radiance" "$PREFIX/bin/rad-info" --plugins | tee "$WORK/rad_info_overlay.txt"
+  if grep -qiE "ABI mismatch|wrong ABI|incompatible ABI|failed to load" "$WORK/rad_info_overlay.txt"; then
+    echo "ERROR: plugin load failure or ABI mismatch detected in overlay rad-info" >&2
+    exit 1
+  fi
 fi
 
 cp -a "$PREFIX/share/radiance/kernels/libref.so" "$HOME_OUT/kernels/" 2>/dev/null || true
@@ -92,7 +98,11 @@ cp -a "$PREFIX/share/radiance/quantizers/libquant.so" "$HOME_OUT/quantizers/" 2>
 
 if [ -x "$PREFIX/bin/rad-info" ]; then
   echo "=== 4b. Verify standalone RADIANCE_HOME with rad-info ==="
-  RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins
+  RADIANCE_HOME="$HOME_OUT" "$PREFIX/bin/rad-info" --plugins | tee "$WORK/rad_info_standalone.txt"
+  if grep -qiE "ABI mismatch|wrong ABI|incompatible ABI|failed to load" "$WORK/rad_info_standalone.txt"; then
+    echo "ERROR: plugin load failure or ABI mismatch detected in standalone rad-info" >&2
+    exit 1
+  fi
 fi
 
 if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
@@ -126,7 +136,11 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
   fi
   if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
     echo "--- rad-schemas compatibility diff against stock kernels ---"
-    "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}"
+    "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}" | tee "$WORK/rad_schemas_diff.txt"
+    if ! grep -q "0 disagree" "$WORK/rad_schemas_diff.txt"; then
+      echo "ERROR: rad-schemas did not report 0 disagree" >&2
+      exit 1
+    fi
   fi
 fi
 

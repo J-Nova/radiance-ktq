@@ -8,10 +8,10 @@ labels:
 
 ## Environment
 
-- Radiance version: (for example `v2.4.1`, ABI 46)
-- `radiance-exl3-oot` release or commit: (for example `exl3-2.4.1-r3.2`)
+- Radiance version: (for example `v2.5.0`, ABI 47)
+- `radiance-ktq-oot` release or commit: (for example `ktq-2.5.0-r0.6.0`)
 - Hardware and topology: (for example `2x R9700 gfx1201`, TP2, Docker or native)
-- Model and quant: (for example `hy4-flash-exl3-v3-m350.rad`)
+- Model and quant: (for example `hy4-flash-exl3-v3-m350.rad` or `*-ktq.rad`)
 
 ## Problem
 

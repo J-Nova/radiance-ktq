@@ -1,6 +1,6 @@
-/* ktq_src.h -- reading an KTQ checkpoint directory (turboderp's exllamav3 conversion) one tensor at a time.
+/* ktq_src.h -- reading a KTQ (or legacy EXL3) checkpoint directory (turboderp's exllamav3 conversion) one tensor at a time.
  *
- * A directory is config.json (whose quantization_config.quant_method must be "ktq") and safetensors shards,
+ * A directory is config.json (whose quantization_config.quant_method must be "ktq" or legacy "exl3") and safetensors shards,
  * named by model.safetensors.index.json, or one model.safetensors. The index and each shard's header are
  * parsed once and kept (names, dtypes, shapes, offsets: metadata only); a tensor's bytes are read on demand
  * into the caller's buffer and nothing of them is kept. Every call is safe from several threads at once --

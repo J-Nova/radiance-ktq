@@ -114,6 +114,21 @@ class TestOotPluginLists(unittest.TestCase):
         self.assertEqual(hy4_s, "libr4d_hy4flash_r4d_rows.hip.s")
         self.assertEqual(ric_s, "libr4d_ricursive_r4d_rows.hip.s")
 
+    def test_chain_scalar_audit_deduplicates_and_excludes_tests(self) -> None:
+        cc = [
+            {"file": "/src/plugins/ktqi/embed_ktqi.hip", "command": "clang++ -O3 embed_ktqi.hip"},
+            {"file": "/src/plugins/ktqi/embed_ktqi.hip", "command": "clang++ -O3 -fPIC embed_ktqi.hip"},
+            {"file": "/src/plugins/ktqi/tests/test_moe.hip", "command": "clang++ -O3 test_moe.hip"},
+            {"file": "/src/plugins/libr4d_ricursive/tests/gpu_test.hip", "command": "clang++ -O3 gpu_test.hip"},
+            {"file": "/src/plugins/libr4d_ricursive/r4d_rows.hip", "command": "clang++ -O3 -fPIC r4d_rows.hip"},
+        ]
+        units = chain_scalar_audit_oot.select_audit_units(cc)
+        self.assertEqual(
+            [u["file"] for u in units],
+            ["/src/plugins/ktqi/embed_ktqi.hip", "/src/plugins/libr4d_ricursive/r4d_rows.hip"],
+        )
+        self.assertIn("-fPIC", units[0]["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

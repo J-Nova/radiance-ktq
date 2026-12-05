@@ -11,7 +11,7 @@ No Radiance core source tree is required at build time.
 ## Repository Layout
 
 - `cmake/`: Shared ABI 47 guard (`KtqOotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
-- `common/ktqimport/`: KTQ wire format (with dual-read `exl3i` compatibility through `r0.8.0`), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 7`, `KTQI_MOE_IFACE_VERSION = 5`).
+- `common/ktqimport/`: KTQ wire format (with dual-read `exl3i` compatibility through `r0.8.0`), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 7`, `KTQI_MOE_IFACE_VERSION = 6`).
 - `common/ktq_arch/`: Shared C++20 KTQ architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
 - `plugins/`: One directory per plugin (`ktqi`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash_ktq`, `ricursive_ktq`).
@@ -87,7 +87,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_BAILING` | `ON` | Build `plugins/bailing_ktq` (`bailing_ktq.so`) |
 | `KTQ_BUILD_NEMOTRONH` | `ON` | Build `plugins/nemotronh_ktq` (`nemotronh_ktq.so`) |
 | `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` (`hyv4flash.so`) and `plugins/libr4d_hy4flash` (`libr4d_hy4flash.so`) |
-| `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` (`ricursive_ktq.so`) and `plugins/libr4d_ricursive` (`libr4d_ricursive.so`) (Experimental / Early Preview) |
+| `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` (`ricursive_ktq.so`) and `plugins/libr4d_ricursive` (`libr4d_ricursive.so`) (Early Preview) |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` HIP device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |

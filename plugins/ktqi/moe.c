@@ -1,7 +1,7 @@
 /* moe.c -- the host side of ktqi's routed-expert rows (moe_ktq_gate_up / moe_ktq_down, include/ktqi_moe_abi.h): the
  * operand checks, the argument block, the scratch (the unit table, then the rotated rows) and the tables' layout hooks.
  *
- * After radiance-exl3's kernels/ktqr4d/launch.c + layout.c (Dylan Johnston, Apache-2.0; its two-dispatch path: a prep
+ * After radiance-exl3's kernels/exl3r4d/launch.c + layout.c (Dylan Johnston, Apache-2.0; its two-dispatch path: a prep
  * kernel and the GEMM, no counters), on ktqi's record.
  *
  * THE STORED TABLES. An expert's planes are stored exactly as ktqi_dense stores a trunk weight's (nt.c): the record's
@@ -53,6 +53,11 @@ static int form_rw(int64_t T, int64_t top_k, int gate_up) {
     if (f && !strcmp(f, "prefill")) return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
     return ktqi_moe_rw_for(T, top_k, gate_up);
 }
+#ifdef KTQI_NO_LIBR4D
+int ktqi_moe_form_rw_for_test(int64_t T, int64_t top_k, int gate_up) {
+    return form_rw(T, top_k, gate_up);
+}
+#endif
 
 static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;

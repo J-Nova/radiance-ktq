@@ -8,7 +8,7 @@
 #   - Speculation (`--draft-coupling`):
 #     * DFlash2 drafters support `num-speculative-tokens: auto`, `draft-window: adaptive`,
 #       and `draft-coupling: on`.
-#     * DFlash1 drafters and the assistant head refuse `draft-coupling: on` in stock v2.4.1
+#     * DFlash1 drafters and the assistant head refuse `draft-coupling: on` in stock v2.5.0
 #       (omit `draft-coupling` or use `draft-coupling: off`).
 
 server:

@@ -44,7 +44,7 @@ for rel in \
     echo "ERROR: required OOT plugin missing from $HOME_IN: $rel" >&2
     exit 1
   fi
-  cp -a "$HOME_IN/$rel" "$STAGE/$PKG/$rel"
+  cp -aL "$HOME_IN/$rel" "$STAGE/$PKG/$rel"
 done
 
 cp -a "$SRC/README.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"

@@ -17,11 +17,11 @@ Legend:
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
 | ABI 47 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES | YES (`bf16`) | YES | YES (`i8` / `bf16`) | YES |
-| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES (QSA) | N/A | N/A | N/A | YES | N/A |
+| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | NEXT | N/A | N/A | N/A | YES | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
-| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | YES | N/A | N/A | N/A | N/A | N/A |
+| GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | NEXT | N/A | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | NEXT | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES (MTP / DFlash2) | YES | YES | YES | YES | YES (DFlash2) |
 | Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (MTP / DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 8) |
@@ -33,7 +33,7 @@ Legend:
 | Runtime LoRA Adapters | `--lora` (`core/lora/lora.cpp`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) |
 
 Notes on Section 1:
-- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`QSA`/`DSA`, `hyv4flash`, `qwen4*_ktq`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
+- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`hyv4flash` today; `qwen4_ktq` currently sets `kv_stream_ok = 0` and is tracked as `NEXT`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
 - All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 47 claims through `r0.8.0` so existing EXL3-V3 containers load unchanged (compat removal tracked in #71 for `r0.9.0`).
 - `qwen4_ktq` (`qwen4moe`) is at `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4exp` and `qwen4` at `Early Preview`), live-verified on R9700 (`gfx1201`) with DFlash2, native MTP, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls.
 - On `--draft-coupling on`, `qwen35_ktq` (`DFlash1`), `gemma4_ktq` (`DFlash1` and assistant head), and `nemotronh_ktq` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock Radiance.

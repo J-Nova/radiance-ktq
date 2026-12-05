@@ -7,11 +7,11 @@
 #   - `override-chat-template` uses `examples/hy4-chat-template.jinja` (replaces str.format() with Jinja ~).
 #     Relative paths work from the repo root or unpacked release tarball; use `/path/to/hy4-chat-template.jinja`
 #     if launching from another directory.
-#   - `mm-max-patches: 0` disables vision on stock v2.4.1 until upstream Radiance adds the Hy4 vision processor.
+#   - `mm-max-patches: 0` disables vision on stock v2.5.0 until upstream Radiance adds the Hy4 vision processor.
 #   - Remove `mm-max-patches: 0` when running on a Radiance binary with the Hy4 vision processor enabled.
 #   - `ngram-placement: disk` is supported starting with exl3-2.4.1-r3 (OOT per-row RowScale embed_lookup_q).
 #   - Stock v2.4.1 DFly2 supports `draft-window: fixed`, `draft-coupling: on`, and `draft-verify: traversal`
-#     (`draft-window: adaptive` and `draft-suffix: on` are serial-drafter-only on stock v2.4.1).
+#     (`draft-window: adaptive` and `draft-suffix: on` are serial-drafter-only on stock v2.5.0).
 
 server:
   host: 127.0.0.1
