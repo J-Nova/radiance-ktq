@@ -106,6 +106,26 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 self.assertTrue(any("rate=" in e for e in errs), errs)
                 self.assertTrue(any("rows=" in e for e in errs), errs)
 
+            # Sub-1 canonical rates are accepted; non-canonical spellings such as 4.0 are rejected.
+            good_rates = Path(tmp) / "good_rates.recipe"
+            good_rates.write_text(
+                "blk.*.attn_k.weight ktqi src=lvl codebook=mad rate=0.125\n"
+                "blk.*.attn_v.weight ktqi src=lvl codebook=mad rate=0.875\n"
+                "blk.*.attn_q.weight ktqi src=lvl codebook=mad rate=4\n"
+                "blk.*.attn_o.weight ktqi src=lvl codebook=mad rate=8\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_ci_configs.validate_recipe_file(good_rates), [])
+
+            for bad_rate in ("4.0", "1.0", "8.0", "0.0625", "0", "8.125", "4.250"):
+                non_canon = Path(tmp) / f"bad_rate_{bad_rate}.recipe"
+                non_canon.write_text(
+                    f"blk.*.attn_k.weight ktqi src=lvl codebook=mad rate={bad_rate}\n",
+                    encoding="utf-8",
+                )
+                errs_r = validate_ci_configs.validate_recipe_file(non_canon)
+                self.assertTrue(any("rate=" in e for e in errs_r), (bad_rate, errs_r))
+
     def test_release_notes_draft_lists_contributors(self) -> None:
         if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
             self.skipTest("git binary or .git metadata not available in minimal build environment")

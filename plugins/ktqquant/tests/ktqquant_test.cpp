@@ -1837,6 +1837,69 @@ void test_m7_ple_token_embd() {
           "ktqi m7: missing ple_token_embd.weight returns RAD_E_NOTFOUND");
 }
 
+void test_gemma4_ple_and_mtp_stems() {
+    std::string dir = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"ktq\" }, \"text_config\": { \"num_hidden_layers\": 1 } }",
+        "[{\"stamp\": \"p\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_pg = proj_i("model.language_model.layers.0.per_layer_input_gate", 256, 128, 64, 7101);
+    std::vector<char> tr_pp = proj_i("model.language_model.layers.0.per_layer_projection", 128, 256, 64, 7102);
+    std::vector<char> tr_mp = proj_i("model.language_model.per_layer_model_projection", 256, 128, 48, 7103);
+    std::vector<char> tr_mg = proj_i("mtp.layers.0.mlp.gate_proj", 256, 128, 64, 7104);
+    std::vector<char> tr_mu = proj_i("mtp.layers.0.mlp.up_proj", 256, 128, 64, 7105);
+    write_st_file(dir);
+    DIRNH_BAD.push_back(dir);
+
+    Opts op = base(dir);
+    op.s("codebook", "mad");
+
+    struct Case {
+        const char* wname;
+        int64_t rows;
+        int64_t cols;
+        int want_m;
+        const std::vector<char>* src;
+        const char* label;
+    } cases[] = {
+        { "blk.0.ple_gate.weight", 128, 256, 64, &tr_pg, "gemma4 ple_gate" },
+        { "blk.0.ple_proj.weight", 256, 128, 64, &tr_pp, "gemma4 ple_proj" },
+        { "ple_model_proj.weight", 128, 256, 48, &tr_mp, "gemma4 ple_model_proj" },
+        { "mtp.mlp_gate.weight",   128, 256, 64, &tr_mg, "mtp mlp_gate" },
+        { "mtp.mlp_up.weight",     128, 256, 64, &tr_mu, "mtp mlp_up" },
+    };
+
+    for (const auto& c : cases) {
+        RadEncoding e{};
+        int m = 0, cb = 0, stk = 0;
+        int64_t r = 0, col = 0;
+        check(enc_i(c.wname, c.rows, c.cols, op, &e) == RAD_OK &&
+              ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+              m == c.want_m && cb == KTQI_CB_MAD && !stk && r == c.rows && col == c.cols,
+              (std::string("ktqi: ") + c.label + " encodes").c_str());
+
+        std::vector<std::vector<char>> pl;
+        check(quant_i(e, c.wname, c.rows, c.cols, op, &pl) == RAD_OK,
+              (std::string("ktqi: ") + c.label + " quantizes").c_str());
+
+        KtqiView v{};
+        v.rows = c.rows; v.cols = c.cols; v.m = c.want_m; v.cb = KTQI_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl[KTQI_PLANE_RECORD].data());
+        std::vector<float> got((size_t)(c.rows * c.cols));
+        check(ktqi_decode_what_rows(&v, 0, c.rows, got.data()) == 0 &&
+              got == what_from_source(*c.src, c.cols, c.rows, c.want_m, KTQI_CB_MAD),
+              (std::string("ktqi: ") + c.label + " W_hat matches source tiles").c_str());
+    }
+
+    Opts missing = base(DIRI);
+    missing.s("codebook", "mad");
+    RadEncoding e{};
+    check(enc_i("ple_model_proj.weight", 128, 256, missing, &e) == RAD_E_NOTFOUND,
+          "ktqi: missing ple_model_proj.weight returns RAD_E_NOTFOUND");
+    check(enc_i("blk.0.ple_gate.weight", 128, 256, missing, &e) == RAD_E_NOTFOUND,
+          "ktqi: missing blk.0.ple_gate.weight returns RAD_E_NOTFOUND");
+    check(enc_i("mtp.mlp_gate.weight", 128, 256, missing, &e) == RAD_E_NOTFOUND,
+          "ktqi: missing mtp.mlp_gate.weight returns RAD_E_NOTFOUND");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1886,6 +1949,7 @@ int main(int argc, char** argv) {
     test_ktqi_ricursive();
     test_m1_quant_and_src_hardening();
     test_m7_ple_token_embd();
+    test_gemma4_ple_and_mtp_stems();
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,
