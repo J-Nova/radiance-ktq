@@ -82,7 +82,8 @@ struct AttnQsaKTQ {
     rad_op  op_qg = 0, op_kp = 0, op_vp = 0;
     rad_op  op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op  op_attn = 0, op_attn_gq = 0, op_kv_store = 0;
-    rad_op  op_qk_kv = 0;
+    rad_op  op_kv_stream = 0, op_resolve = 0;
+    rad_op  op_qk_kv = 0, op_qk_stream = 0;
     int64_t qk_rows  = 0;
     rad_op  op_sigmoid = 0, op_gate = 0, op_gate_act = 0, op_gq = 0;
     rad_op  op_o = 0, op_ar = 0;
@@ -118,6 +119,8 @@ struct AttnQsaKTQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src);
+    void store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T) const;
+    void store_cache(RadCtx* c, const RadKVGroupBatch* kvb, const int32_t* slot, int64_t T) const;
     void store_kv(RadCtx* c, const RadBatch* batch) const;
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               const SideOps* side = nullptr) const;
@@ -223,10 +226,14 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                 RAD_INT("max_ctx", g.max_ctx),
                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                      RAD_NOWEIGHTS);
-    if (qsa_sel && qsa_sequ)
-        op_attn = rw(b, op_attn, {w.q, qsa_sel, qsa_sequ}, {w.attn.x});
-    else
-        op_attn = rw(b, op_attn, {w.q}, {w.attn.x});
+    if (op_attn) {
+        const rad_buf rd[4] = { w.q, qsa_sel, qsa_sequ, qsa_nsel };
+        rad_op_reads(b, op_attn, rd, (qsa_sel && qsa_sequ) ? (qsa_nsel ? 4 : 3) : 1);
+        rad_op_writes(b, op_attn, &w.attn.x, 1);
+    }
+
+    if (qsa_sel && qsa_nsel)
+        op_resolve = kv_resolve_declare(b, g, kv, qsa_sel, qsa_nsel, qsa_topk + 1);
 
     const int64_t bound_bs = rad_kv_block_size(b, kv);
     const int64_t store_bs = bound_bs > 0 ? bound_bs : kv_block;
@@ -237,6 +244,18 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                     RAD_STR("kv_dtype", g.kv_dtype)),
                          RAD_NOWEIGHTS),
                      {w.k, w.v}, {});
+
+    if (rad_op_declared(b, "kv_store_streamed")) {
+        const rad_op o = RAD_OP(b, "kv_store_streamed",
+                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                           RAD_INT("head_dim", g.head_dim),
+                                           RAD_INT("n_head_kv", g.n_head_kv),
+                                           RAD_INT("block_size", store_bs),
+                                           RAD_STR("kv_dtype", g.kv_dtype)),
+                                RAD_NOWEIGHTS);
+        if (o && rad_op_resolved(b, o))
+            op_kv_stream = rw(b, o, {w.k, w.v}, {});
+    }
 
     const bool rope_neox = !std::strcmp(mode, "neox") || !std::strcmp(mode, "mrope") || g.rope_mc;
     if (w.cos_sin && rope_neox && ktq_fuse_on(KTQ_FUSE_QK) &&
@@ -254,6 +273,21 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         if (o && rad_op_resolved(b, o)) {
             op_qk_kv = rw(b, o, {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
             qk_rows = rows;
+        }
+        if (op_qk_kv && rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed")) {
+            const rad_op os = RAD_OP(b, "qk_norm_rope_gate_kv_store_streamed",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, rows),
+                                                RAD_INT("head_dim", g.head_dim),
+                                                RAD_INT("n_head", g.n_head),
+                                                RAD_INT("n_head_kv", g.n_head_kv),
+                                                RAD_INT("rot", n_rot), RAD_STR("q_dtype", g.dtype),
+                                                RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk),
+                                                RAD_INT("cs_f32", 1),
+                                                RAD_INT("block_size", store_bs),
+                                                RAD_STR("kv_dtype", g.kv_dtype)),
+                                     RAD_WEIGHTS(w_q_norm, w_k_norm));
+            if (os && rad_op_resolved(b, os))
+                op_qk_stream = rw(b, os, {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
         }
     }
 
@@ -343,7 +377,10 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             if (op_qk_kv) {
                 RAD_ARCH_TRY(aq_o_sig.declare(b, qk_rows, q_dim, "sigmoid_mul", 0.0, 0.0,
                                               g.act_dtype, {&wt_o}, w.aq, w.attn.x, w.gate, 0, 0));
-                if (aq_o_sig.op) RAD_ARCH_TRY(rad_op_writes(b, op_qk_kv, &w.gate, 1));
+                if (aq_o_sig.op) {
+                    RAD_ARCH_TRY(rad_op_writes(b, op_qk_kv, &w.gate, 1));
+                    if (op_qk_stream) RAD_ARCH_TRY(rad_op_writes(b, op_qk_stream, &w.gate, 1));
+                }
             }
         }
         const KtqAq* aq_site = aq_o.op ? &aq_o : (aq_o_sig.op ? &aq_o_sig : nullptr);
@@ -369,6 +406,31 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                : RAD_E_INVAL;
 }
 
+inline void AttnQsaKTQ::store_stage_identity(RadCtx* c, const int32_t* slot, int64_t T) const {
+    RAD_ISSUE_N(c, op_kv_store, T, brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
+                kv_cache(kv, layer));
+}
+
+inline void AttnQsaKTQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
+                                    const int32_t* slot, int64_t T) const {
+    if (!kvb || !kvb->stream) {
+        RAD_ISSUE(c, op_kv_store,
+                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+        return;
+    }
+    const bool staged = kv_stage_wait(c, kv, kvb, layer);
+    const KVStreamLayer L = kv_stream_layer(c, kv, layer, kvb);
+    if (!op_kv_stream || !L.host || L.blocks <= 0) {
+        rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
+                         "kv_store_streamed row to write its host mirror with");
+        return;
+    }
+    RAD_ISSUE(c, op_kv_stream,
+              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+              praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
+    if (staged) store_stage_identity(c, slot, T);
+}
+
 inline void AttnQsaKTQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
@@ -384,8 +446,7 @@ inline void AttnQsaKTQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     }
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
-    RAD_ISSUE(c, op_kv_store,
-              brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+    store_cache(c, kvb, slot, T);
 }
 
 inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
@@ -422,8 +483,24 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o,
                     pf_o_weight(), T);
 
-    const bool used_qk_kv = op_qk_kv && T <= qk_rows && !rope_mixed(batch);
-    if (used_qk_kv) {
+    const bool fuse_ok       = T <= qk_rows && !rope_mixed(batch);
+    const bool streamed      = kvb && kvb->stream;
+    const bool fused_kv      = op_qk_kv && fuse_ok && !streamed;
+    const KVStreamLayer L    = (streamed && op_qk_stream && fuse_ok)
+                                   ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
+    const bool folded_stream = L.host && L.blocks > 0;
+    const bool used_qk_kv    = folded_stream || fused_kv;
+    if (folded_stream) {
+        const bool staged = kv_stage_wait(c, kv, kvb, layer);
+        const RadOperand gate_out = (!trunk_i8 && aq_o_sig.op) ? brows(w.gate, T) : RAD_NONE;
+        RAD_ISSUE_N(c, op_qk_stream, T,
+                    brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
+                    RAD_W(w_q_norm), RAD_W(w_k_norm),
+                    brows(w.q, T), brows(w.k, T), gate_out,
+                    brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+                    praw(L.res, RAD_I32, L.blocks), praw2(L.host, RAD_U8, L.blocks, L.bbytes));
+        if (staged) store_stage_identity(c, slot, T);
+    } else if (fused_kv) {
         const RadOperand gate_out = (!trunk_i8 && aq_o_sig.op) ? brows(w.gate, T) : RAD_NONE;
         RAD_ISSUE_N(c, op_qk_kv, T,
                     brows(w.qg, T), brows(w.k, T), RAD_B(w.cos_sin), rope_pos1(batch, T),
@@ -437,16 +514,29 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
         RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
-        RAD_ISSUE(c, op_kv_store,
-                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T), kv_cache(kv, layer));
+        store_cache(c, kvb, slot, T);
     }
     if (side) side->at(0);
 
     const int64_t reach    = qsa_reach(batch);
-    const bool    sparse   = qsa_sel && qsa_sequ &&
-                             (T == batch->n_seq || qsa_exact_to <= 0 || reach > qsa_exact_to);
-    const bool    by_table = sparse && T == batch->n_seq && qsa_use(batch) == kQsaUnread;
-    const bool    gated    = trunk_i8 && sparse && op_attn_gq != 0;
+    const RadKVStream* st  = kvb ? kvb->stream : nullptr;
+    const int64_t st_blocks =
+        (st && st->block_bytes > 0) ? st->host_layer_stride / st->block_bytes : 0;
+    const bool ring_addressed = st && st->slots > 0 && st_blocks > 0 && st->slots < st_blocks;
+    const bool ring_bound     = ring_addressed && !kv_stage_layer(c, kv, kvb, layer);
+    const bool sparse         = qsa_sel && qsa_sequ &&
+                                (ring_bound || T == batch->n_seq || qsa_exact_to <= 0 ||
+                                 reach > qsa_exact_to);
+    const bool by_table = sparse && T == batch->n_seq && qsa_use(batch) == kQsaUnread;
+    const bool gated    = trunk_i8 && sparse && op_attn_gq != 0;
+    const KVStreamLayer res_l = op_resolve ? kv_stream_layer(c, kv, layer, kvb) : KVStreamLayer{};
+    auto resolve_sel = [&](int64_t off, int64_t rows) {
+        if (by_table) return;
+        if (kv_stage_layer(c, kv, kvb, layer)) return;
+        if (!res_l.host || res_l.blocks <= 0 || res_l.slots <= 0 || rows <= 0) return;
+        kv_resolve_issue(c, op_resolve, res_l, brow_slice(qsa_sel, off, rows, qsa_topk + 1),
+                         brow_slice(qsa_nsel, off, rows, 1), kv, layer, rows);
+    };
 
     if (gated) {
         const int64_t chunk = qsa_gq_rows();
@@ -454,6 +544,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         const int64_t hd    = g.head_dim;
         for (int64_t off = 0; off < T; off += chunk) {
             const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
+            resolve_sel(off, rows);
             const RadOperand sel = by_table
                 ? praw2(table + off * pitch, RAD_I32, rows, pitch)
                 : brow_slice(qsa_sel, off, rows, qsa_topk + 1);
@@ -473,6 +564,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         const int64_t qw    = g.q_dim();
         for (int64_t off = 0; off < T; off += chunk) {
             const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
+            resolve_sel(off, rows);
             const RadOperand sel = by_table
                 ? praw2(table + off * pitch, RAD_I32, rows, pitch)
                 : brow_slice(qsa_sel, off, rows, qsa_topk + 1);
@@ -485,6 +577,12 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         brow_slice(w.attn.x, off, rows, qw));
         }
     } else {
+        if (ring_bound) {
+            rad_step_fail(c, "kv streaming: a pass on the streamed group's ring has no selection "
+                             "to resolve, so its block ids are not pool addresses");
+        } else if (streamed) {
+            (void)kv_stage_layer(c, kv, kvb, layer);
+        }
         int64_t D = 0, DT = 0;
         batch_split(batch, &D, &DT);
         const int32_t qp = batch->max_q_len_prefill > 0
@@ -514,6 +612,7 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         }
     }
 
+    if (streamed) kv_stage_next(c, kv, layer);
     if (side) side->at(1);
     if (trunk_i8) {
         if (!gated) {
