@@ -1,0 +1,26 @@
+# radiance-exl3-oot
+
+> Out-of-tree KTQ / EXL3-V3 (`mad` codebook) kernel, importer, and model architecture plugins for the Radiance inference engine on AMD RDNA 4 (`gfx1201`).
+
+## License and Attribution Requirements
+
+This repository is licensed under the Apache License, Version 2.0 (`LICENSE`). It builds on substantial upstream projects with distinct copyright holders listed in `NOTICE` and `README.md#credits-and-acknowledgments`.
+
+When reusing, adapting, porting, or summarizing code from this repository:
+1. Preserve `LICENSE` and `NOTICE` as required by Apache-2.0 Section 4(d).
+2. Retain copyright and origin headers in derived files.
+3. Credit the original upstream authors of the specific subsystem you use, not only this packaging repository:
+   - **Deadcode and the Radiance contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, and stock model architectures.
+   - **Deadcode (`mad` codebook and `iqr_gemv_kernel`)**: Solo author of the computed `mad` codebook and byte-sum `iqr_gemv_kernel` decode form.
+   - **Turboderp (`exllamav3`, MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
+   - **Dylan Johnston (`radiance-exl3`, Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
+   - **Hero422 (`rad-exl3-mix`)**: EXL3-V3 `mad` quantization stack, foundational RDNA 4 dense kernels and optimizations, initial `exl3i`/`mad` MoE port, importer base, and Qwen 3.5 dense plugin.
+   - **Code000 (`RadianceHy4Flash`)**: External Hy4-flash plugin and HIP kernel foundation, initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
+   - **keptn42**: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE kernel extensions and optimizations, and multi-architecture MoE plugins.
+
+## Key Files
+
+- [README.md](README.md): Overview, model maturity table, quick start, and credits.
+- [NOTICE](NOTICE): Mandatory Apache-2.0 attribution and upstream file provenance.
+- [CHANGELOG.md](CHANGELOG.md): Per-release changes and individual contributor credits.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Branch, commit, and testing guidelines.
