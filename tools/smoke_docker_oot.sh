@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 # smoke_docker_oot.sh -- verify OOT plugins on stock stilldeadcode/radiance:2.5.0
 # in both bind-mount mode and Dockerfile.overlay build/runtime mode.
 set -euo pipefail

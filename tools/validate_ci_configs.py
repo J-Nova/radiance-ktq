@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:

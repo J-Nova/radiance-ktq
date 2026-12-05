@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 """release_notes_draft.py -- generate a structured release-notes draft and contributor list.
 
 Reads git history between <prev-tag> and <head-ref> and produces an ASCII-clean Markdown

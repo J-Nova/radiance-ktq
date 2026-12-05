@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode and the radiance contributors; KTQ/OOT adaptations Copyright 2026 keptn42
 /* rad_block_mtp_hc_ktq.h -- KTQ multi-token-prediction head for wide gated-residual
  * (HyperConn) streams in Qwen4-Exp / Qwen4-MoE.
  *

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Hero422 and keptn42
 """ktq_level_stamp.py -- write an exllamav3 level's stamp.json so ktqquant's codebook check bites.
 
 exllamav3's output level carries no stamp.json: the ktqi reader takes codebook=mad from the recipe and

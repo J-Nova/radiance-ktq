@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
 """chain_scalar_audit_oot.py BUILD_DIR OUT_DIR [--check] [--list] [--reuse]
 
 A chained wait ends with an acquire: the agent-scope fence for the vector caches and, unless the

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 """Optional maintainer linter for Markdown-only docs, STE01 plain-ASCII hygiene, and scripts.
 
 Zero external dependencies. Intended as a local maintainer check before releases

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 # gpu_check_kda_fusion.sh -- parameterized RDNA 4 GPU host parity and A/B speed check
 # for bailing_ktq KDA projection fusion modes (Unfused / Fg / QkvFg).
 set -euo pipefail

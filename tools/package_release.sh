@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 # package_release.sh -- package built radiance-ktq-oot plugins into a drop-in release tarball + SHA256SUMS.
 #
 # Usage:

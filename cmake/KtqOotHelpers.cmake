@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
 # KtqOotHelpers.cmake -- shared ABI 47 guard, C99 decoder contract and OOT test helpers.
 
 include_guard(GLOBAL)
