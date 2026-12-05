@@ -8,7 +8,7 @@
 #   gdn_conv_recurrent_update_had, attn_paged_gate_had_quant, and fused ssm_inz + ssm_ab.
 # - Output head (output.weight): unrotated int8 (no transform=fwht128) so DFlash2 rescores top-32
 #   candidates directly via stock logit_rerank without a separate rerank_head copy.
-# - HyperConn mixers (*_hc_down, *_hc_up): FP8 E4M3 with f32 scales.
+# - HyperConn mixers (*_hc_down, *_hc_up): 100% BF16 (lossless; matches BF16-HC fused kernels).
 # - PLE n-gram table (layer 1): FP8 E4M3 with fixed scale 0.005126953125 (19.07 GiB in RAM).
 # - Vision/video tower (27 blocks), QSA indexers, norms, and small GDN/router weights: BF16/F32.
 #
@@ -49,10 +49,10 @@ blk.*.ffn_down_shexp.weight      rtn    codes=i8 group=128 scale=bf16 transform=
 # -- Output head (unrotated int8 so stock logit_rerank scores candidate rows directly).
 output.weight                    rtn    codes=i8 group=128 scale=bf16 clamp=sym rule=search
 
-# -- HyperConn (GatedResidual) mixers: FP8 E4M3 with f32 scales.
+# -- HyperConn (GatedResidual) mixers: 100% BF16.
 *_hc_norm.weight                 cast   dtype=f32
-*_hc_down.weight                 rtn    codes=fp8_e4m3 group=128 scale=f32
-*_hc_up.weight                   rtn    codes=fp8_e4m3 group=64 scale=f32
+*_hc_down.weight                 cast   dtype=bf16
+*_hc_up.weight                   cast   dtype=bf16
 *_hc_inject.weight               cast   dtype=bf16
 
 # -- QSA sparse block indexers (trunk full-attention layers).

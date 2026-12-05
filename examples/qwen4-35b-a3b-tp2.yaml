@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ (or legacy EXL3-V3) on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
-# with unmodified stock Radiance v2.5.0.
+# with unmodified stock Radiance v2.6.0.
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
@@ -13,10 +13,9 @@
 #     keeps the full table resident in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
-#   - Stock Radiance v2.5.0 `libr4d` natively provides QSA (`head_dim=256`, `block_size=4`,
-#     `gqa=8/4`) and sliding-window DFlash2 (`head_dim=128`, `block_size=16`, `gqa=8`)
-#     attention, so Qwen4-35B-A3B needs no delta kernel plugin. (For Qwen4 dense models
-#     with `indexer_n_heads > 8`, prepend `libr4d_qwen4moe` ahead of `libr4d`.)
+#   - Prepend `libr4d_qwen4moe` ahead of `libr4d` to enable OOT Qwen4 lossless fusions
+#     (BF16-HC, DFlash2, QSA) and 16-head QSA dense support while falling back to stock
+#     Radiance v2.6.0 `libr4d` for all other ops.
 #   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
 #     faster than `wht6` at n_embd=2048).
 #   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
@@ -24,27 +23,32 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
 
 models:
-  qwen4-35b-a3b-exl3:
-    model: /path/to/qwen4-35b-a3b-exl3.rad
+  qwen4-35b-a3b-ktq:
+    model: /path/to/qwen4-35b-a3b-ktq.rad
     tp: 2
     p2p: on
     tp-wire: exact
-    max-model-len: 65536
-    max-num-batched-tokens: 2048
+    max-model-len: 1048576
+    max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
     ngram-placement: ram
     # Speculation:
     #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
-    #     set `num-speculative-tokens: 7`, `draft-coupling: on`, and
-    #     `draft-short-from: 4` (shortens the DFlash2 block under c >= 4 load;
-    #     also pass `-e KTQI_INT8_VERIFY=1` for faster 8-token verify).
+    #     uses explicit DFlash2 settings below (also pass `-e KTQI_INT8_VERIFY=1`
+    #     on pure-KTQ containers for faster 8-token verify).
     #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
     num-speculative-tokens: 7
     draft-coupling: on
     draft-short-from: 4
+    draft-window: adaptive
+    draft-verify: traversal
+    draft-depth0: on
     # Optional: set `state-cache-dtype: f16` to halve GDN recurrent state cache VRAM vs f32.
     # state-cache-dtype: f16
+    # Optional: stream cold KV blocks to pinned host RAM at very long context (up to 1M):
+    # kv-resident: 16384
+    # kv-host-tokens: 1048576
