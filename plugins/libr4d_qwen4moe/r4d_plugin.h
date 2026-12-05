@@ -14,7 +14,7 @@
 enum {
     R4D_PRIO_ONLY     = 50,
     /* Chained BF16 HyperConn rows outrank stock unchained hc_read_bf16 / hc_write_bf16 (prio 50)
-     * on decode and verify bands (M <= 32). */
+     * on decode and verify bands (M <= 64). */
     R4D_PRIO_HC_CHAIN = 60,
 };
 

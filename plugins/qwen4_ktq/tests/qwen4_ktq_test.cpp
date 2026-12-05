@@ -2918,7 +2918,8 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
     {
         unsetenv("KTQ_FUSE_HC_JUNCTION");
         RadBuilder fb;
-        const RadBuildCtx ctx = make_ctx(0, 1, 0);
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 128;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4exp_ktq::g_model[0];
         CHECK(m.layers[0].op_mix_to_ffn != 0);
@@ -2978,8 +2979,12 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK_EQ(count_issued(c_cv, fb, "gather_hc_write"), 4);
         CHECK_EQ(count_issued(c_cv, fb, "gather_hc_write_read"), 0);
 
-        /* Prefill T = 64 > 32: zero junctions issued. */
-        const RadCtx c_pf = run_t(64, RAD_PHASE_PREFILL, 0);
+        /* Verify T = 64 <= 64: junctions still active (WMMA tiled path). */
+        const RadCtx c_v64 = run_t(64, RAD_PHASE_DECODE, 0);
+        CHECK_EQ(count_issued(c_v64, fb, "hc_write_read"), 4);
+
+        /* Prefill T = 128 > 64: zero junctions issued (falls back to stock prefill). */
+        const RadCtx c_pf = run_t(128, RAD_PHASE_PREFILL, 0);
         CHECK_EQ(count_issued(c_pf, fb, "hc_write_read"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write_read"), 0);
@@ -3003,7 +3008,8 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
     {
         setenv("KTQ_FUSE_HC_JUNCTION", "0", 1);
         RadBuilder fb;
-        const RadBuildCtx ctx = make_ctx(0, 1, 0);
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 128;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         CHECK(!has_op(fb, "hc_write_read"));
         CHECK(!has_op(fb, "gather_hc_write"));

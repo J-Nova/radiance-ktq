@@ -96,13 +96,13 @@ void claims(const std::string& so) {
                 check(k->scratch != nullptr, "hc_read_bf16_chain has scratch hook");
                 if (k->scratch) {
                     RadParam ps[] = {
-                        RAD_RANGE("M", 1, 32), RAD_INT("n", 2048),
+                        RAD_RANGE("M", 1, 64), RAD_INT("n", 2048),
                         RAD_INT("hc", 4), RAD_INT("lowrank", 320),
                     };
                     RadArgs a{ nullptr, 0, ps, 4, nullptr, 0 };
                     const int64_t sb = k->scratch(&a);
-                    check(sb >= 32LL * 8192LL * 2LL + 32LL * 320LL * 4LL,
-                          "hc_read_bf16_chain scratch covers M=32 n=2048 hc=4 lowrank=320");
+                    check(sb >= 64LL * 8192LL * 2LL + 64LL * 320LL * 2LL,
+                          "hc_read_bf16_chain scratch covers M=64 n=2048 hc=4 lowrank=320");
                 }
             }
             if (std::strcmp(k->name, "hc_write_read_bf16") == 0) {
