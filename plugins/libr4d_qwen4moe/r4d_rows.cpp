@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schema, kernel row, and ABI 47 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schema, kernel row, and ABI 48 exports for libr4d_qwen4moe.
  *
  * Minimal delta kernel library providing 16-head QSA indexer block scoring (`qsa_score_bf16_h16`)
- * for Qwen4 dense models (`indexer_n_heads` 9..16). Stock Radiance v2.5.0 `libr4d.so` natively
+ * for Qwen4 dense models (`indexer_n_heads` 9..16). Stock Radiance v2.6.0 `libr4d.so` natively
  * serves Qwen4-35B-A3B QSA (`head_dim 256`, `block_size 4`, `gqa 4/8`) and DFlash2
  * (`head_dim 128`, `gqa 8`, `block_size 16`, sliding window) paged attention.
  */

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# gpu_check_chaining_matrix.sh -- parameterized RDNA 4 GPU host ABI 47 chaining matrix check
+# gpu_check_chaining_matrix.sh -- parameterized RDNA 4 GPU host ABI 48 chaining matrix check
 # (ctest -L gpu + c1/c8 decode A/B and greedy exactness across models/arches).
 set -euo pipefail
 
@@ -15,7 +15,7 @@ CARDS="2,3"
 LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
-IMAGE="stilldeadcode/radiance:2.5.0"
+IMAGE="stilldeadcode/radiance:2.6.0"
 CTEST_IMAGE=""
 CPUSET_CPUS="8-19"
 WORK_DIR=""
@@ -32,7 +32,7 @@ usage() {
   cat <<'EOF'
 Usage: gpu_check_chaining_matrix.sh [options]
 
-Run RDNA 4 ABI 47 kernel chaining GPU checks:
+Run RDNA 4 ABI 48 kernel chaining GPU checks:
   1. ctest --test-dir <build-dir> -L gpu --output-on-failure
   2. c1/c8 decode A/B speed and greedy exactness across configured models
 
@@ -47,7 +47,7 @@ Options:
   --lock-cmd PATH          Card lock script supporting zeig, nimm, gib
   --lock-names CSV         Comma-separated lock names to acquire/release (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH        Optional flock lock file for serialization
-  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.5.0)
+  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.6.0)
   --ctest-image IMAGE      Container image for ctest -L gpu (default: --image)
   --cpuset-cpus SPEC       CPU affinity capped at <= 12 cores (default: 8-19)
   --work-dir DIR           Output and temp directory (default: $RAD_GPU_WORK_DIR or $TMPDIR/rad-oot-gpu-check)
@@ -265,7 +265,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     DISP_MODELS="<model-1.rad> [<model-2.rad> ...]"
   fi
-  echo "[dry-run] Validated ABI 47 chaining matrix parameters:"
+  echo "[dry-run] Validated ABI 48 chaining matrix parameters:"
   echo "  image=$IMAGE ctest-image=$CTEST_IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, min_locks=$MIN_LOCKS, locks=$DISP_LOCKS)"
   echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
   if [ -n "$WORK_ROOT" ]; then
@@ -276,11 +276,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  bash $DISP_LOCK zeig"
   if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
     for _ln in "${LOCK_LIST[@]}"; do
-      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"abi47 chaining matrix\""
+      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"abi48 chaining matrix\""
     done
     echo "  trap (EXIT): release acquired locks in reverse order: ${LOCK_LIST[*]}"
   else
-    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"abi47 chaining matrix\""
+    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"abi48 chaining matrix\""
     echo "  trap (EXIT): release all acquired locks in reverse order"
   fi
   if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
@@ -353,7 +353,7 @@ trap cleanup EXIT
 echo "=== Checking card locks ==="
 bash "$LOCK_CMD" zeig
 for _ln in "${LOCK_LIST[@]}"; do
-  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "abi47 chaining matrix gpu check"
+  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "abi48 chaining matrix gpu check"
   LOCK_HELD+=("$_ln")
 done
 

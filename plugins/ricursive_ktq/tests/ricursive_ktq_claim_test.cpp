@@ -1,4 +1,4 @@
-/* ricursive_ktq_claim_test.cpp -- verify ABI 47 claim exports and probe contract for ricursive_ktq.so via dlopen. */
+/* ricursive_ktq_claim_test.cpp -- verify ABI 48 claim exports and probe contract for ricursive_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -75,7 +75,7 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
     const auto ver_fn = reinterpret_cast<uint32_t (*)()>(dlsym(h, "rad_plugin_abi_version"));
     const auto claims_fn = reinterpret_cast<const RadArchClaim* (*)(int*)>(dlsym(h, "rad_arch_claims"));
     const auto mi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 48");
     check(claims_fn != nullptr, "rad_arch_claims");
     if (claims_fn) {
         int n = 0;

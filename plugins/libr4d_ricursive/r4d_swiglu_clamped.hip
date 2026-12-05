@@ -7,7 +7,7 @@
 // in FP32 with RTNE rounding. Note: fminf/fmaxf follow IEEE minNum/maxNum semantics (a NaN
 // input clamps to limit/-limit), matching stock libr4d/r4d_glm.hip:566-568 verbatim.
 // Provides chained (M <= 128) and vectorized 16-byte (vec8) paths so Ricursive MLP layers
-// avoid AQL chain breaks on stock Radiance v2.5.0.
+// avoid AQL chain breaks on stock Radiance v2.6.0.
 #include <hip/hip_runtime.h>
 #include <climits>
 #include <cmath>

@@ -1,4 +1,4 @@
-/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 47 kernel plugin exports for libr4d_qwen4moe.so. */
+/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -34,7 +34,7 @@ void claims(const std::string& so) {
     const auto ka_fn  = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
     const auto chn_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
 
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 47");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 48");
     check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches");
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
     check(info != nullptr && info->kind == RAD_PLUGIN_KERNEL, "kind == RAD_PLUGIN_KERNEL");

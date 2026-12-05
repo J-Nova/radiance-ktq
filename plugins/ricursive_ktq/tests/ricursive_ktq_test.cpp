@@ -1282,7 +1282,8 @@ void test_dflash2_draft_coupling() {
         assert(count_issued(v[3], "dflash_couple_propose") == 1);
     }
 
-    /* Refusals: max_spec > 8, sel_topk > 32, bad sel_rank, undeclared dflash_couple_propose. */
+    /* Refusals: max_spec > 15, sel_topk > 32, bad sel_rank, undeclared dflash_couple_propose.
+     * Radiance v2.6.0 raised RAD_MTP_COUPLE_MAX_ROUNDS to 15, so depth 15 now succeeds. */
     auto try_couple = [&](MetaBuild& m_in, int max_spec, bool undecl_couple) {
         RadBuilder br{};
         br.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
@@ -1294,7 +1295,12 @@ void test_dflash2_draft_coupling() {
         });
     };
 
-    assert(try_couple(mb, 15, false) == RAD_E_UNSUPPORTED);
+    assert(try_couple(mb, 15, false) == RAD_OK);
+    {
+        MetaBuild bad_bs = mb;
+        bad_bs.set("draft.dflash_config.block_size", "32");
+        assert(try_couple(bad_bs, 31, false) == RAD_E_UNSUPPORTED);
+    }
     assert(try_couple(mb, 7, true) == RAD_E_UNSUPPORTED);
 
     {

@@ -49,7 +49,7 @@ class TestReleaseTools(unittest.TestCase):
                     "bash",
                     str(PACKAGE_RELEASE),
                     str(home_in),
-                    "ktq-2.5.0-r0.6.0-test",
+                    "ktq-2.6.0-r0.6.0-test",
                     "linux-x86_64-gfx1201",
                     str(out_dir),
                 ],
@@ -60,7 +60,7 @@ class TestReleaseTools(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-            pkg = "radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-oot-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
             tarball = out_dir / f"{pkg}.tar.gz"
             sha_file = out_dir / f"{pkg}.tar.gz.sha256"
             self.assertTrue(tarball.is_file())
@@ -93,7 +93,7 @@ class TestReleaseTools(unittest.TestCase):
                     "bash",
                     str(PACKAGE_RELEASE),
                     str(home_in),
-                    "ktq-2.5.0-r0.6.0-test",
+                    "ktq-2.6.0-r0.6.0-test",
                     "linux-x86_64-gfx1201",
                     str(out_dir),
                 ],

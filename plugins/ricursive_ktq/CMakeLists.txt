@@ -1,4 +1,4 @@
-# plugins/ricursive_ktq/CMakeLists.txt -- Ricursive (Ripple-65B-Preview) KTQ architecture plugin (ABI 47).
+# plugins/ricursive_ktq/CMakeLists.txt -- Ricursive (Ripple-65B-Preview) KTQ architecture plugin (ABI 48).
 
 rad_add_plugin(ricursive_ktq architectures
   SOURCES ricursive_ktq.cpp

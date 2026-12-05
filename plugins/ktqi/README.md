@@ -1,6 +1,6 @@
 # ktqi -- KTQ linears and token embeddings on RDNA4 (gfx12)
 
-Output plugin: `kernels/ktqi.so` (Plugin ABI 47, interface version 7, `common/ktqimport/include/ktqi_abi.h`).
+Output plugin: `kernels/ktqi.so` (Plugin ABI 48, interface version 7, `common/ktqimport/include/ktqi_abi.h`).
 
 One codebook: **mad**.
 
@@ -35,7 +35,7 @@ Per-weight activation modes come from the container's `ktq.act.<weight>` key (`c
 
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
-ABI 47 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
+ABI 48 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
 
 ## Load guard (`rad_plugin_open`)
 
@@ -113,7 +113,7 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 ## Build
 
 ```
-cmake -S . -B build-ktqi -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
+cmake -S . -B build-ktqi -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 48> -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-ktqi -j
 ```
 

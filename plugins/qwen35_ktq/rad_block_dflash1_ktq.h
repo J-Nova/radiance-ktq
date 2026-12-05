@@ -47,7 +47,7 @@ inline bool df1_head_u2(const RadEncoding& e) {
     return rad_enc_equal(&e, &expected);
 }
 
-/* dflash_kind() and dflash_block() come from <arch/rad_block_dflash_common.h> in Radiance ABI 47. */
+/* dflash_kind() and dflash_block() come from <arch/rad_block_dflash_common.h> in Radiance ABI 48. */
 
 struct Dflash1KTQ {
     enum { MAX_LAYERS = 8, MAX_TAPS = 8 };

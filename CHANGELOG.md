@@ -4,12 +4,16 @@ All notable changes to `radiance-ktq-oot` (repository `radiance-exl3-oot`) are d
 
 ## [Unreleased]
 
-> **Target release:** `ktq-2.5.0-r0.6.0` (unmodified stock `stilldeadcode/radiance:2.5.0`, Plugin ABI 47).
+> **Target release:** `ktq-2.6.0-r0.6.0` (unmodified stock `stilldeadcode/radiance:2.6.0`, Plugin ABI 48).
 
 ### Breaking
+- **Radiance `v2.6.0` (Plugin ABI 48) upgrade (Ref #142):**
+  - Upgraded CMake (`find_package(radiance 48 REQUIRED)`, `ktq_require_abi48()`), `common/tests/arch_fakes.h` (ABI 48 builder/runtime fakes, duplicate buffer detection, `rad_decl_op_optional`, `rad_weight_alias`, `rad_cpu_tail_*`, `rad_deterministic_*`), Dockerfiles, `install.sh`, `tools/`, and documentation to target stock Radiance `v2.6.0` (Plugin ABI 48).
+  - Updated `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` so `*_hc_down.weight` and `*_hc_up.weight` stay in 100% BF16 (`cast dtype=bf16`).
+  - Updated `examples/qwen4-35b-a3b-tp2.yaml` for full 1M context (`max-model-len: 1048576`, `max-num-batched-tokens: 4096`), `libr4d_qwen4moe` ahead of `libr4d`, `qwen4-35b-a3b-ktq` naming, and explicit DFlash2 options (`draft-window: adaptive`, `draft-verify: traversal`, `draft-depth0: on`).
 - **KTQ migration (`exl3 -> ktq`, PRs #66, #77, #80, #81, #82, #83):**
   - Renamed kernel, quantizer, and architecture plugins (`exl3i.so -> ktqi.so`, `exl3quant.so -> ktqquant.so`, `*_exl3.so -> *_ktq.so`), ops (`exl3i_* -> ktqi_*`, `moe_exl3_* -> moe_ktq_*`), environment variables (`EXL3I_* -> KTQI_*`), release tags (`ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`), and tarball names (`radiance-ktq-oot-*`).
-  - Consolidated Qwen 3.5 (`qwen35_ktq.so`) and Qwen 4 (`qwen4_ktq.so`) into ABI 47 multi-claim plugins.
+  - Consolidated Qwen 3.5 (`qwen35_ktq.so`) and Qwen 4 (`qwen4_ktq.so`) into ABI 48 multi-claim plugins.
   - **Dual-read compatibility window ([#71](https://codeberg.org/keptn42/radiance-exl3-oot/issues/71)):** Existing published EXL3-V3 `.rad` containers, legacy `exl3` / `exl3i` claims and quantizer names, and `EXL3I_*` environment aliases remain accepted through `r0.8.x` and are scheduled for removal in `r0.9.0`.
 
 ### Added

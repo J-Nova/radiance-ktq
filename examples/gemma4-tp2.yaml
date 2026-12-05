@@ -1,4 +1,4 @@
-# Gemma 4 KTQ (or legacy EXL3-V3) (dense or 26B-A4B MoE) on 2x RDNA 4 with stock Radiance v2.5.0.
+# Gemma 4 KTQ (or legacy EXL3-V3) (dense or 26B-A4B MoE) on 2x RDNA 4 with stock Radiance v2.6.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/gemma4-tp2.yaml
 #
@@ -8,7 +8,7 @@
 #   - Speculation (`--draft-coupling`):
 #     * DFlash2 drafters support `num-speculative-tokens: auto`, `draft-window: adaptive`,
 #       and `draft-coupling: on`.
-#     * DFlash1 drafters and the assistant head refuse `draft-coupling: on` in stock v2.5.0
+#     * DFlash1 drafters and the assistant head refuse `draft-coupling: on` in stock v2.6.0
 #       (omit `draft-coupling` or use `draft-coupling: off`).
 
 server:

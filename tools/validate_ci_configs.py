@@ -4,7 +4,7 @@
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
-1. examples/*.yaml and examples/*.yml against stock Radiance v2.5.0 allowed YAML keys.
+1. examples/*.yaml and examples/*.yml against stock Radiance v2.6.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
 3. plugins/ktqquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
@@ -204,10 +204,11 @@ ALLOWED_MEMORY_KEYS = {
 }
 
 ALLOWED_MODEL_KEYS = {
-    "aliases", "busy-prefill-chunk", "calib-corpus", "calib-dir", "calib-layers",
-    "cards", "chat-template-kwargs", "checkpoint-draft-window",
-    "checkpoint-interval", "checkpoint-policy", "checkpoint-slots",
-    "control-vector", "control-vector-slots", "control-vector-variant",
+    "aliases", "autodiagnose", "busy-prefill-chunk", "calib-corpus", "calib-dir",
+    "calib-layers", "cards", "chat-template-kwargs", "checkpoint-dir",
+    "checkpoint-draft-window", "checkpoint-dtype", "checkpoint-interval",
+    "checkpoint-io", "checkpoint-policy", "checkpoint-slots", "control-vector",
+    "control-vector-slots", "control-vector-variant", "copyless-residents",
     "debug-draft-oracle", "debug-graph", "debug-placement", "debug-selection",
     "default-max-tokens", "deterministic", "diagnose", "diagnose-baseline",
     "diagnose-concurrency", "diagnose-corpus", "diagnose-prefill",
@@ -225,11 +226,13 @@ ALLOWED_MODEL_KEYS = {
     "dry-multiplier", "dry-penalty-last-n", "dry-sequence-breakers",
     "dspark-walk", "embedding-placement", "expert-pin-top", "expert-profile",
     "expert-split", "expert-stats", "flex", "frequency-penalty",
-    "generation-config", "host-pool-mib", "image-gen-max-pixels",
-    "image-gen-max-refs", "image-max-pixels", "image-min-pixels",
-    "image-tokens", "kld-corpus", "kld-lora", "kld-lora-sources", "kld-out",
-    "kld-record", "kld-ref", "kld-top", "kv-cache-dtype", "kv-host-tokens",
-    "kv-resident", "long-prefill-token-threshold", "lora", "lora-dir",
+    "generation-config", "handoff-min-tokens", "handoff-mixed-quant",
+    "handoff-p2p-mib", "handoff-pool-mib", "host-pool-mib",
+    "image-gen-max-pixels", "image-gen-max-refs", "image-max-pixels",
+    "image-min-pixels", "image-tokens", "kld-corpus", "kld-lora",
+    "kld-lora-sources", "kld-out", "kld-record", "kld-ref", "kld-top",
+    "kv-cache-dtype", "kv-host-tokens", "kv-resident",
+    "long-prefill-token-threshold", "lora", "lora-dir",
     "lora-target-modules", "max-lora-rank", "max-loras", "max-model-len",
     "max-n", "max-num-batched-tokens", "max-num-seqs", "max-queued-requests",
     "max-source-pixels", "max-stop-bytes", "max-stop-strings",
@@ -237,12 +240,13 @@ ALLOWED_MODEL_KEYS = {
     "model", "model-revision", "ngram-placement", "no-prefix-cache",
     "num-speculative-tokens", "override-chat-template", "p2p", "park", "pin",
     "placement", "pool", "preempt-wait-ms", "prefill-interleave",
-    "prefill-room-gate", "prefill-span", "prefill-span-first",
+    "prefill-model", "prefill-room-gate", "prefill-span", "prefill-span-first",
     "prefill-span-min", "prefill-span-pass", "prefill-tail-snapshot",
-    "prefix-cache-mib", "prefix-cache-ttl", "prefix-resume",
+    "prefix-cache-mib", "prefix-cache-save", "prefix-cache-ttl", "prefix-resume",
     "presence-penalty", "priority", "profile-ops", "reasoning-effort",
     "reasoning-effort-map", "reasoning-format", "repeat-last-n",
-    "repetition-penalty", "rope-scaling", "spec-ngram", "spec-ngram-max",
+    "repetition-penalty", "rope-scaling", "sched-max-wait-ms", "sched-policy",
+    "shard-attn", "shard-trunk", "spec-ngram", "spec-ngram-max",
     "spec-ngram-min", "state-cache-dtype", "temp", "thinking-token-budget",
     "top-k", "top-p", "tp", "tp-attn-split", "tp-wire", "tp-wire-min-kb",
     "ttl", "typical-p", "video-fps", "video-max-frame-tokens",

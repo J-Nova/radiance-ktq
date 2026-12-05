@@ -1,4 +1,4 @@
-/* ktqi_chain.hip.h -- ABI 47 kernel chaining wait and completion for ktqi (RadKernelChainFn,
+/* ktqi_chain.hip.h -- ABI 48 kernel chaining wait and completion for ktqi (RadKernelChainFn,
  * rad_abi.h).
  *
  * A chained launch drops the AQL barrier bit. The engine writes a 32-byte record at

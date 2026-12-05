@@ -1,6 +1,6 @@
-# ktqquant -- the `ktqi` quantiser plugin (plugin ABI 47)
+# ktqquant -- the `ktqi` quantiser plugin (plugin ABI 48)
 
-Output plugin: `quantizers/ktqquant.so` (Plugin ABI 47).
+Output plugin: `quantizers/ktqquant.so` (Plugin ABI 48).
 
 One codebook: **mad**.
 

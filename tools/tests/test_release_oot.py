@@ -132,12 +132,12 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             self.skipTest("git binary or .git metadata not available in minimal build environment")
         text = release_notes_draft.render_notes(
             repo=REPO_ROOT,
-            version="ktq-2.5.0-r0.6.0-test",
+            version="ktq-2.6.0-r0.6.0-test",
             prev_tag="exl3-2.5.0-r0.5.1",
             head_ref="HEAD",
         )
-        self.assertIn("# ktq-2.5.0-r0.6.0-test", text)
-        self.assertIn("radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-", text)
+        self.assertIn("# ktq-2.6.0-r0.6.0-test", text)
+        self.assertIn("radiance-ktq-oot-ktq-2.6.0-r0.6.0-test-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
         # Strict ASCII hygiene.
@@ -155,7 +155,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                     str(TOOLS_DIR / "release_oot.sh"),
                     "--dry-run",
                     "--version",
-                    "ktq-2.5.0-r0.6.0-test",
+                    "ktq-2.6.0-r0.6.0-test",
                     "--prev-tag",
                     "exl3-2.5.0-r0.5.1",
                     "--notes-out",
@@ -221,7 +221,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
 
             text = release_notes_draft.render_notes(
                 repo=repo,
-                version="ktq-2.5.0-r0.6.0-test",
+                version="ktq-2.6.0-r0.6.0-test",
                 prev_tag="exl3-2.5.0-r0.5.1",
                 head_ref="HEAD",
             )
@@ -273,7 +273,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                     "bash",
                     str(TOOLS_DIR / "package_release.sh"),
                     str(home),
-                    "ktq-2.5.0-r0.6.0-test",
+                    "ktq-2.6.0-r0.6.0-test",
                     "linux-x86_64-gfx1201",
                     str(out),
                 ],
@@ -284,7 +284,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
-            pkg = "radiance-ktq-oot-ktq-2.5.0-r0.6.0-test-linux-x86_64-gfx1201"
+            pkg = "radiance-ktq-oot-ktq-2.6.0-r0.6.0-test-linux-x86_64-gfx1201"
             tarball = out / f"{pkg}.tar.gz"
             sha_file = out / f"{pkg}.tar.gz.sha256"
             self.assertTrue(tarball.is_file())
