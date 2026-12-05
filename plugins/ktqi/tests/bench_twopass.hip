@@ -4,6 +4,7 @@
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
 //                          [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
 //                          [--dims NAME:N:K[:s],...]   (another model's shapes instead of the trunk list; s: stacked)
+//                          [--soff B]   (the scratch B bytes into its allocation: placement sensitivity)
 // Modes (each a row of the output):
 //   f16     row ktqi_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
 //   a8      row ktqi_gemm_nt_a8, act a8g128: the A8 path from 129 rows, nt_pass below (what serving runs)
@@ -98,6 +99,7 @@ struct Params {
 struct DevW { void *rec = nullptr, *suh = nullptr, *suh1 = nullptr, *svh = nullptr; std::vector<void*> cold; };
 static bool COLD = false;
 static int BURST = 0;   // --burst N: the time of N back-to-back launches / N instead of each alone
+static int64_t SOFF = 0;   // --soff B: the op's scratch starts B bytes into its allocation (placement sensitivity)
 
 static DevW store(const Shape& s, int m) {
     DevW d;
@@ -188,6 +190,7 @@ int main(int argc, char** argv) {
         else if (a == "--csv") csvp = val();
         else if (a == "--cold") COLD = true;
         else if (a == "--burst") BURST = std::atoi(val().c_str());
+        else if (a == "--soff") SOFF = std::atoll(val().c_str());   // scratch placement: B bytes into the allocation (a multiple of 256)
         else if (a == "--ksplit") KSPLIT = std::atoi(val().c_str());   // the KTQI_PIN_KSPLIT pin: n K slices below 65 rows (1: unsplit)
         else if (a == "--decprep") DECPREP = std::atoi(val().c_str());   // the KTQI_PIN_DEC_PREP pin: 1 GSCR, 2 rows rotated once
         else if (a == "--fuseoff") FUSEOFF = 1;   // the KTQI_PIN_A8_FUSE_OFF pin: the A8 path's two passes (wdec8, then the GEMM)
@@ -272,8 +275,8 @@ int main(int argc, char** argv) {
                 a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = 6; a.world_size = 1;
                 const int64_t sb = row->scratch(&a);
                 void* sc = nullptr;
-                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
-                a.scratch = sc; a.scratch_bytes = sb;
+                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)(sb + SOFF)));
+                a.scratch = sc ? (char*)sc + SOFF : nullptr; a.scratch_bytes = sb;
                 size_t ci = 0;
                 const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return row->launch(&a, nullptr) != RAD_OK; }, reps);
                 t[1].data = d.rec;
@@ -313,8 +316,8 @@ int main(int argc, char** argv) {
                 a.t = t; a.n_t = 7; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
                 const int64_t sb = RA->scratch(&a);
                 void* sc = nullptr;
-                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
-                a.scratch = sc; a.scratch_bytes = sb;
+                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)(sb + SOFF)));
+                a.scratch = sc ? (char*)sc + SOFF : nullptr; a.scratch_bytes = sb;
                 size_t ci = 0;
                 const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return RA->launch(&a, nullptr) != RAD_OK; }, reps);
                 t[1].data = d.rec;

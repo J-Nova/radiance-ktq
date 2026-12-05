@@ -3,8 +3,9 @@
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]]
-//     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths)
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K]
+//     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
+//      --rate: both projections of every bench shape at rate K instead of the shape's own)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -1512,6 +1513,7 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
 
 static std::vector<std::string> BENCH_SHAPES;   // --shapes: name substrings (empty: every shape)
 static std::vector<int64_t> BENCH_TOKENS;       // --tokens (empty: the default lengths)
+static int BENCH_RATE = 0;                       // --rate: m (16 K) for both projections (0: the shape's own)
 
 static void bench_shape(const BenchShape& sh) {
     Arena war;
@@ -1650,13 +1652,16 @@ static void run_bench() {
     for (const BenchShape& sh : shapes) {
         bool take = BENCH_SHAPES.empty();
         for (const std::string& f : BENCH_SHAPES) take = take || std::strstr(sh.name, f.c_str()) != nullptr;
-        if (take) bench_shape(sh);
+        if (!take) continue;
+        BenchShape s2 = sh;
+        if (BENCH_RATE) s2.m_gu = s2.m_dn = BENCH_RATE;
+        bench_shape(s2);
     }
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..]] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;
@@ -1679,6 +1684,9 @@ int main(int argc, char** argv) {
             BENCH_SHAPES = split(argv[++i]);
         } else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) {
             for (const std::string& t : split(argv[++i])) BENCH_TOKENS.push_back(std::atoll(t.c_str()));
+        } else if (!std::strcmp(argv[i], "--rate") && i + 1 < argc) {
+            BENCH_RATE = ktqi_rate_parse(argv[++i]);
+            if (BENCH_RATE < 0) { std::fprintf(stderr, "--rate %s: not a ktqi rate\n", argv[i]); return 2; }
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
