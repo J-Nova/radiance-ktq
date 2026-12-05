@@ -381,7 +381,7 @@ E2e, this pass's tree against w293's final (`b6048be`), TP1, server ms a decode 
 | 2.00, TP2 | 12.79 -> 12.56 (x0.982) | x1.006 | - | - | - | x1.001 / 0.998 |
 
 Greedy texts identical (the three files, DFlash2 off and on; TP2 2.00). Batch 4 without DFlash2 reads x1.003-1.007 in every pass (the 2..8-row decode
-form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99). NT kept at 2..8 rows (`pl9`) gave batch 4 x0.996-0.997
+form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99). NT kept at 2..8 rows (`pl9`) gave batch 4 x0.997-0.998
 (2.00 / 2.50, two passes) while the 8-row DFlash2 verify gained x0.996-0.997 from plain loads: a wash, left as w291 set it. Prefill moves
 within its +-1 % spread.
 
