@@ -5,7 +5,7 @@
 # Notes:
 #   - `tp-wire: exact` matches gated KLD and BetterBench baselines; `tp-wire: wht6` trades
 #     6-bit WHT all-reduce quantization for lower TP2 wire bandwidth.
-#   - Stock v2.4.1 `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` OpenAI
+#   - Stock v2.5.0 `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` OpenAI
 #     `tools=[...]` parsing (`<think>` / `</think>` reasoning tags work via `ricursive_ktq`).
 
 server:

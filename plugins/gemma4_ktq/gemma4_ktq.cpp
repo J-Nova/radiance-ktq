@@ -40,6 +40,8 @@
 namespace gemma4_ktq {
 
 using namespace rad::arch;
+using rad::ktq::Dflash2;
+using rad::ktq::experts_whole_env;
 
 /* Residual junctions as one op each. A w4a8 block opens with rmsnorm -> quant_act_i8 and closes
  * with rmsnorm (post) -> add -> [scale], so between two blocks the stream runs five single-row
@@ -2336,11 +2338,6 @@ static_assert(kOverlapRows > G4Linear::kA4Split, "a prefill slice inside an a4 d
  * otherwise. Every rank replicates the router and reads the same residual, so all ranks route
  * identically without a collective. KTQ expert ops take two parity tables (expert e at
  * entry e / 2 of class e % 2), so each rank must hold an even number of experts. */
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && *e && std::strcmp(e, "1") == 0;
-}
-
 struct MoeGeom {
     int64_t n_expert = 0;       /* the model's */
     int64_t n_local = 0;        /* this rank's: all experts (width-sharded) or whole experts (EP) */
@@ -3383,6 +3380,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the two KV groups. */
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
     RadKVGroupDecl sd{};
     sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
     sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;
@@ -4481,6 +4479,7 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
  * trained at, fixed. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->control_vector_ok = 1;
     const bool is_moe = meta->n_expert > 0 || meta_text_geti(meta, "num_experts", 0) > 0;

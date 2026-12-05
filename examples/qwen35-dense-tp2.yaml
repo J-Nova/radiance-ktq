@@ -1,0 +1,34 @@
+# Qwen 3.5 / 3.8 Dense (27B, 9B) / Ornith 1.5 9B KTQ (or legacy EXL3-V3) on RDNA 4 with stock Radiance v2.5.0.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/qwen35-dense-tp2.yaml
+#
+# Notes:
+#   - Use `tp: 1` for 9B models (or 27B at <= 4.5 bpw) on a single 32 GiB R9700.
+#   - Use `tp: 2` for 27B at higher bitrates or long context (up to 262144 tokens).
+#   - Preserves the BF16 vision and video tower when present in the .rad container.
+#   - Set `state-cache-dtype: f16` to halve GDN linear-attention state memory vs the f32 default.
+#   - Speculation hints:
+#     * Both native MTP and DFlash2 support `num-speculative-tokens: auto` and `draft-coupling: on`.
+#     * DFlash1 drafters refuse `draft-coupling: on` in stock v2.5.0.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d,libavx,ktqi,spechub"
+
+models:
+  qwen35-dense-ktq:
+    model: /path/to/qwen35-27b-ktq.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    max-model-len: 131072
+    # max-model-len: 262144
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    # state-cache-dtype: f16
+    # Optional MTP or DFlash2 speculation:
+    # num-speculative-tokens: auto
+    # draft-window: adaptive
+    # draft-coupling: on

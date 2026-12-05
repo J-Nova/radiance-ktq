@@ -4,8 +4,8 @@
 #
 # Notes:
 #   - `kv-cache-dtype`: use `bf16` for full-precision NoPE attention KV or `i8` to save KV VRAM
-#     on longer contexts (`nemotronh_ktq` supports `bf16`, `i8`, and `i4r`).
-#   - LiLiCorr speculation: keep `draft-coupling` disabled (`off` or omitted). Stock v2.4.1
+#     on longer contexts (`nemotronh_ktq` supports `bf16` and `i8`).
+#   - LiLiCorr speculation: keep `draft-coupling` disabled (`off` or omitted). Stock v2.5.0
 #     has no coupled walk for LiLiCorr and refuses `draft-coupling: on` (`RAD_E_UNSUPPORTED`).
 
 server:

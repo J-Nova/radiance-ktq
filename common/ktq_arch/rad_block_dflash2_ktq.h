@@ -104,8 +104,8 @@
  * 2048-token prefill chunk). The attention window is 2048 tokens, so context rows further back
  * are never read and the scheduler need not compute them.
  */
-#ifndef RAD_BLOCK_DFLASH2_H
-#define RAD_BLOCK_DFLASH2_H
+#ifndef RAD_BLOCK_DFLASH2_KTQ_H
+#define RAD_BLOCK_DFLASH2_KTQ_H
 
 #include <arch/rad_block_dflash_common.h>
 #include <rad_spechub.h>   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
@@ -113,8 +113,9 @@
 #include <algorithm>
 #include <climits>
 
-namespace rad {
-namespace arch {
+namespace rad::ktq {
+
+using namespace rad::arch;
 
 struct Dflash2 {
     enum { MAX_LAYERS = 8 };
@@ -1560,7 +1561,6 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     return RAD_OK;
 }
 
-}  /* namespace arch */
-}  /* namespace rad */
+}  /* namespace rad::ktq */
 
-#endif /* RAD_BLOCK_DFLASH2_H */
+#endif /* RAD_BLOCK_DFLASH2_KTQ_H */

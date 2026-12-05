@@ -1,6 +1,6 @@
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *
- * Implements Plugin ABI 46 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 47 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
  *   - Heterogeneous 88-layer Puzzle trunk (`layers_block_type`, per-layer `block_configs`):
  *       Mamba-2 (40 layers): KTQ `ssm_in_z` and `ssm_in_xbc` (row-mapped from `in_proj.weight`)
  *         sharing a 2-plane `KtqAq` (`h_buf = w.h` for BF16 `ssm_dt`), `ple_conv_bias`,
@@ -112,11 +112,6 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     const int64_t base = blocks / world, extra = blocks % world;
     *lo = p * base + std::min<int64_t>(p, extra);
     *hi = *lo + base + (p < extra ? 1 : 0);
-}
-
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && std::strcmp(e, "1") == 0;
 }
 
 static rad_op decl_ar(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
@@ -1018,6 +1013,7 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;

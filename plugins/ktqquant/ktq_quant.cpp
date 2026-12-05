@@ -33,6 +33,9 @@
  *   adds
  *   blk.<L>.attn_q.weight     ->  self_attn.q_proj            (q alone: Gemma 4 has no output gate)
  *   blk.<L>.attn_o.weight     ->  self_attn.o_proj
+ *   blk.<L>.ple_gate.weight   ->  per_layer_input_gate        (Gemma 4 E-series PLE gate)
+ *   blk.<L>.ple_proj.weight   ->  per_layer_projection        (Gemma 4 E-series PLE projection)
+ *   ple_model_proj.weight     ->  model.language_model.per_layer_model_projection
  *   blk.<L>.ffn_gate_up.weight stacks mlp.gate_proj | mlp.up_proj as for Qwen's MLP. A Gemma 4
  *   global layer (k == v) has no v_proj, hence no blk.<L>.attn_v.weight. Gemma 4 26B-A4B places
  *   routed experts directly under the layer at model.language_model.layers.<L>.experts.<E>
@@ -111,7 +114,7 @@ void say(const char* weight, const std::string& why) {
  * blk.<L>.ffn_down_exps.<E>.weight) stay kMoE: one expert's projections, imported by front_i,
  * never rows=r16. */
 struct Name {
-    enum Kind { kMoE, kDense, kMtp, kHead, kEmbed } kind = kMoE;
+    enum Kind { kMoE, kDense, kMtp, kHead, kEmbed, kTop } kind = kMoE;
     int layer = -1;
     long long expert = -1;
     bool stacked = false;
@@ -169,10 +172,14 @@ const DenseRule kDense[] = {
     { "ssm_in_z", { "in_proj_z", nullptr }, false, { nullptr, nullptr, nullptr }, 1 },                   /* nemotronh mamba-2 */
     { "ssm_in_xbc", { "in_proj_xbc", nullptr }, false, { nullptr, nullptr, nullptr }, 2 },
     { "ssm_dt", { "in_proj_dt", nullptr }, false, { nullptr, nullptr, nullptr }, 3 },
+    { "ple_gate", { "per_layer_input_gate", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },       /* gemma4 E-series PLE */
+    { "ple_proj", { "per_layer_projection", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
 };
 
 const DenseRule kMtpRules[] = {
     { "mlp_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr, nullptr, nullptr }, 0 },
+    { "mlp_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
+    { "mlp_up", { "mlp.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "mlp_down", { "mlp.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "fc", { "fc", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "eh_proj", { "eh_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
@@ -212,6 +219,12 @@ bool parse_name(const char* s, Name* out) {
     if (std::strcmp(s, "ple_token_embd.weight") == 0) {
         out->kind = Name::kEmbed;
         out->part[0] = "model.language_model.embed_tokens_per_layer";
+        return true;
+    }
+    if (std::strcmp(s, "ple_model_proj.weight") == 0) {
+        out->kind = Name::kTop;
+        out->part[0] = "model.language_model.per_layer_model_projection";
+        out->alt[0] = "model.per_layer_model_projection";
         return true;
     }
     if (std::sscanf(s, "blk.%d.ffn_gate_up_exps.%lld.weight%n", &out->layer, &out->expert,
@@ -269,19 +282,8 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
         if (f < 0) { say(weight, why); err = RAD_E_IO; return false; }
         return f == 1;
     };
-    if (nm->kind == Name::kHead) {
-        prefix[0] = 0;
-        if (!has_trellis(nm->part[0]) && !err) {
-            for (const char* al : nm->alt) {
-                if (!al) continue;
-                if (has_trellis(al)) { nm->part[0] = al; break; }
-                if (err) break;
-            }
-        }
-        return err ? err : RAD_OK;
-    }
-    if (nm->kind == Name::kEmbed) {
-        prefix[0] = 0;   /* top-level tensors: full embed_tokens / word_embeddings / backbone.embeddings name */
+    if (nm->kind == Name::kHead || nm->kind == Name::kEmbed || nm->kind == Name::kTop) {
+        prefix[0] = 0;   /* top-level tensors: full head / embed / ple_model_proj name */
         if (!has_trellis(nm->part[0]) && !err) {
             for (const char* al : nm->alt) {
                 if (!al) continue;
@@ -1142,6 +1144,26 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     }
 }
 
+void warn_legacy_exl3i_alias() {
+    static int warned = 0;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0) {
+        std::fprintf(stderr,
+                     "radiance: ktqquant: deprecation notice: recipe quantizer alias 'exl3i' is "
+                     "deprecated and will be removed in r0.9.0; migrate recipes to 'ktqi'\n");
+    }
+}
+
+int encoding_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
+    warn_legacy_exl3i_alias();
+    return encoding_i(o, n_o, w, out);
+}
+
+int quantize_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
+                      int64_t row0, int64_t rows, void* const* planes) {
+    warn_legacy_exl3i_alias();
+    return quantize_i(o, n_o, w, src, row0, rows, planes);
+}
+
 const RadQuantizerInfo kQuant[] = {
     {
         kNameI,
@@ -1155,7 +1177,7 @@ const RadQuantizerInfo kQuant[] = {
         "deprecated recipe alias for ktqi (removed in r0.9.0): imports trellises from src=DIR "
         "into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
         kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
-        encoding_i, row_block, quantize_i, decode_i,
+        encoding_legacy_i, row_block, quantize_legacy_i, decode_i,
     },
 };
 

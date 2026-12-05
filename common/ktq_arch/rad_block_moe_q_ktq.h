@@ -2118,7 +2118,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  * in the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
  * clamp are the op's (the shared stock schema's `limit` slot, gate_up only).
  *
- * Stock Radiance v2.4.1 loader and tiering behavior for width-sharded views (RAD_ACCESS_CONDITIONAL +
+ * Stock Radiance v2.5.0 loader and tiering behavior for width-sharded views (RAD_ACCESS_CONDITIONAL +
  * RAD_SHARD_ROW / RAD_SHARD_COL):
  *   1. Single-plane decl_view declarations slice cleanly in share.cpp in element units: gate_up record and svh
  *      use RAD_SHARD_ROW with 2 row_parts ({F/16, F/16} and {F, F} when !ep && world > 1) so each half slices

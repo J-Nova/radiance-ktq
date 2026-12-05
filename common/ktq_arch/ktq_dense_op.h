@@ -4,6 +4,7 @@
 #include "ktqi_encoding.h"
 #include "ktq_act.h"
 #include "ktqi_abi.h"   /* AQ: ktqi_actq's operands, KTQI_AQ_* */
+#include "ktqi_rerank.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -681,6 +682,32 @@ inline void issue_ktq_proj_rows(RadCtx* c, rad_op op, int64_t rows, int64_t r0,
         RAD_ISSUE_N(c, op, rows, brow_slice(in_act, r0, rows, in_w),
                     RAD_W(wt.w_bf16), brow_slice(out_act, r0, rows, out_w));
     }
+}
+
+/* Declare ktqi_rerank against a KTQ trunk head (natural or replicated R16) for DFlash2 candidate
+ * rescoring. Returns the resolved op handle (0 if not applicable or unresolved) and fills
+ * rr_w[0..2] with {w_codes, w_suh, w_svh}. */
+inline rad_op decl_ktqi_rerank(RadBuilder* b, const KtqDenseWeight& head, const rad::arch::Geom& g,
+                               int64_t sr, int64_t rerank_r, bool dh_shard, rad_weight rr_w[3]) {
+    if (!head.is_ktqi || (!dh_shard && g.world > 1) || !rad_op_declared(b, KTQI_OP_RERANK))
+        return 0;
+    if (ktq_test_pins().rerank_off) return 0;
+    const rad_weight hw[3] = { head.w_codes, head.w_suh, head.w_svh };
+    RadParam rp[7] = {
+        RAD_RANGE("M", 1, sr),
+        RAD_INT("R", rerank_r),
+        RAD_INT("N", head.replicated ? g.n_vocab_all : g.n_vocab),
+        RAD_INT("K", g.n_embd),
+        RAD_STR("rate", head.rate),
+        RAD_STR("codebook", head.cb_name),
+        RAD_INT("vocab_off", head.replicated ? 0 : g.vocab_off),
+    };
+    const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
+    if (!o || !rad_op_resolved(b, o)) return 0;
+    if (rr_w) {
+        for (int i = 0; i < 3; ++i) rr_w[i] = hw[i];
+    }
+    return o;
 }
 
 } /* namespace rad::ktq */

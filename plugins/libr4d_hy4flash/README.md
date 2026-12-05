@@ -18,4 +18,4 @@ server:
 
 ## Provenance
 
-Derived from Code000's [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash) kernel set and upstream Radiance `libr4d`, pruned to Hy4-flash units and schema-aligned to stock Radiance `v2.4.1` ABI 46 by keptn42.
+Derived from Code000's [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash) kernel set and upstream Radiance `libr4d`, pruned to Hy4-flash units and schema-aligned to stock Radiance `v2.5.0` ABI 47 by keptn42.

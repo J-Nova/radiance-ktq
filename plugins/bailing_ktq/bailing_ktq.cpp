@@ -1,6 +1,6 @@
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements plugin ABI 46 for (bailinghybrid, ktq):
+ * Implements plugin ABI 47 for (bailinghybrid, ktq):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers + 7 dense MLA layers
  *     (groups of 6 by default), layers 0..dense_layers-1 dense SwiGLU MLP (MlpKTQ), and
  *     routed layers dense_layers..n_layer-1 using MoeQKTQ (KTQ routed experts with
@@ -82,11 +82,6 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     const int64_t base = blocks / world, extra = blocks % world;
     *lo = p * base + std::min<int64_t>(p, extra);
     *hi = *lo + base + (p < extra ? 1 : 0);
-}
-
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && *e && std::strcmp(e, "1") == 0;
 }
 
 static int read_shape(const RadModelMeta* meta, Shape& s) {
@@ -1178,6 +1173,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     KtqActScope act_scope(meta, "bailing_ktq");
     m.nm = Names(ctx->scope);
     auto& g = m.g;
