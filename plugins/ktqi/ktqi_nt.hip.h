@@ -144,7 +144,7 @@ static __host__ __device__ constexpr int ktqi_nt_lds_bytes(int mt, int rg) {
 template <class R, int NPW, int MT, bool PREP, int RG, bool KS = false, bool DOT = false, bool PL = false>
 static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
                                                int m, int ksn = 1, float* kpart = nullptr,
-                                               unsigned* kctr = nullptr, int r16 = 0) {
+                                               unsigned* kctr = nullptr, int r16 = 0, int cnt = 0) {
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
   constexpr int PF = MT == 1 ? KTQI_DEC_PF : KTQR4D_NT_PF;
@@ -160,7 +160,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes
   const int col_local = wc / SK, ksplit = wc % SK;
   const int h = lane >> 4, nl = lane & 15;
   const int width = w.rows;              // [N, K]: one matrix, no gate/up split
-  const int ntiles = width / 16, ksteps = w.cols / 16;
+  const int ntiles = cnt > 0 ? cnt : width / 16, ksteps = w.cols / 16;   // cnt: a row span's record stride
   // The seam (above): this workgroup's half of the region, and its scale vector.
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= width / 2) ? 1 : 0;
   const R plan(lane, m);
@@ -499,7 +499,7 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
   const int rc = (int)blockIdx.y * KTQ_BLOCK * MT * RG;
   if (rc < p.T)
     nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, (int)blockIdx.x, rc, min(rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
-                                      q.part, q.kctr, q.r16);
+                                      q.part, q.kctr, q.r16, q.cnt);
   if constexpr (CH::on) r4d_chain_done();
 }
 

@@ -44,14 +44,16 @@ static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape
  * words are a valid trellis), suh / suh.1 [K], svh [N], y [M, N] f16. */
 static int nt_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     KtqiGeom g;
+    int64_t row0, rec;
     if (ktqi_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_UNSUPPORTED;
+    if (ktqi_span_parse(p, n_p, g.N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (operand < 0 || operand >= KTQI_N_OPD || !out) return RAD_E_SHAPE;
     RadOpdDesc v[KTQI_N_OPD];
     desc(&v[KTQI_OPD_A], RAD_F16, 2, (int64_t[]){ g.M, g.K }, RAD_FILL_NORMAL);
-    desc(&v[KTQI_OPD_RECORD], RAD_U32, 2, (int64_t[]){ g.N / 16, ktqi_row_words(g.K, g.m) }, RAD_FILL_INDEX);
+    desc(&v[KTQI_OPD_RECORD], RAD_U32, 2, (int64_t[]){ rec / 16, ktqi_row_words(g.K, g.m) }, RAD_FILL_INDEX);
     v[KTQI_OPD_RECORD].idx_max = (int64_t)1 << 32;
     desc(&v[KTQI_OPD_SUH], RAD_F16, 1, (int64_t[]){ g.K }, RAD_FILL_NORMAL);
-    desc(&v[KTQI_OPD_SVH], RAD_F16, 1, (int64_t[]){ g.N }, RAD_FILL_NORMAL);
+    desc(&v[KTQI_OPD_SVH], RAD_F16, 1, (int64_t[]){ rec }, RAD_FILL_NORMAL);
     desc(&v[KTQI_OPD_SUH1], RAD_F16, 1, (int64_t[]){ g.K }, RAD_FILL_NORMAL);
     desc(&v[KTQI_OPD_Y], RAD_F16, 2, (int64_t[]){ g.M, g.N }, RAD_FILL_NORMAL);
     desc(&v[KTQI_OPD_AQ], RAD_U8, 2, (int64_t[]){ g.M, ktqi_aq_row_bytes(g.K, 1) }, RAD_FILL_INDEX);   /* read only with aq_planes */

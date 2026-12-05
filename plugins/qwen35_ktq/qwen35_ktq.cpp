@@ -186,6 +186,12 @@ struct Model {
     rad_weight      w_out_norm = 0;
     KtqDenseWeight wt_head{};
     rad_op          op_final_norm = 0, op_gather = 0, op_logits = 0;
+    /* A replicated R16 head split over the ranks (world > 1) up to head_span_rows rows: each rank computes its span of the
+     * stored rows (ktqi_abi.h version 9) into b_logits_span, and a row-interleaved all_gather lays the spans out as the
+     * whole-vocab logits, bit for bit the replicated head's. 0: every rank computes the whole head. */
+    rad_buf         b_logits_span = 0;
+    rad_op          op_logits_span = 0, op_logits_gather = 0;
+    int64_t         head_span_rows = 0;
     /* ktq_fuse.h addnorm: each block leaves its residual add to the next norm (the last one's to op_final_addnorm);
      * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
     bool            defer_add = false;
@@ -1379,6 +1385,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          {m.b_hout}, {m.b_logits});
     if (!m.op_final_norm || !m.op_gather || !m.op_logits || (m.defer_add && !m.op_final_add))
         return RAD_E_INVAL;
+    /* The replicated R16 head split over the ranks at decode heights: rank r takes stored rows [r V / world, (r + 1) V /
+     * world) (whole 128-row column blocks), an R16 weight of its own -- its outputs are runs of V / 8 / world vocabulary
+     * rows, one in each eighth of the vocabulary -- and all_gather (row = the run) interleaves the ranks' runs into
+     * the natural order. The same column blocks and sums as the whole head, so the same logits. */
+    if (m.wt_head.is_ktqi && m.wt_head.replicated && m.wt_head.r16 && g.world > 1) {
+        const int64_t V = g.n_vocab_all, Vr = V / g.world;
+        if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
+            const int64_t rows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+            m.b_logits_span = decl_b(b, nm.f("logits_span"), RAD_F32, {rows, Vr});
+            if (!m.b_logits_span) return RAD_E_INVAL;
+            m.op_logits_span = decl_ktq_proj_span(b, rows, Vr, g.n_embd, m.wt_head, g.rank * Vr, V,
+                                                  m.b_hout, m.b_logits_span);
+            m.op_logits_gather = rw(b, RAD_OP(b, "all_gather",
+                                        RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                   RAD_RANGE("numel", Vr, rows * Vr),
+                                                   RAD_STR("dtype", "f32"), RAD_INT("row", Vr / 8)),
+                                        RAD_NOWEIGHTS),
+                                    {m.b_logits_span}, {m.b_logits});
+            /* optional: without a served span or gather every rank computes the whole head, as before */
+            if (m.op_logits_span && m.op_logits_gather && rad_op_resolved(b, m.op_logits_span) &&
+                rad_op_resolved(b, m.op_logits_gather))
+                m.head_span_rows = rows;
+            else
+                m.op_logits_span = m.op_logits_gather = 0;
+        }
+    }
 
     /* The DFlash / DFlash2 drafter at absolute layers n_main.. of its own KV group (n_taps > 0 only when the container
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
@@ -1668,7 +1700,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_h, batch->n_tok),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
-        issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+        if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
+            issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout, m.b_logits_span);
+            RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * (m.g.n_vocab_all / m.g.world),
+                        brows(m.b_logits_span, batch->n_out), brows(m.b_logits, batch->n_out));
+        } else {
+            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+        }
     }
 }
 

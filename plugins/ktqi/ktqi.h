@@ -7,8 +7,8 @@
 
 #include "ktqi_abi.h"
 
-#if KTQI_IFACE_VERSION != 8
-#error "ktqi is written against KTQI_IFACE_VERSION 8 (include/ktqi_abi.h: int8_verify parameter, 129-row AQ threshold, 6-plane ktqi_actq, codebook mad)"
+#if KTQI_IFACE_VERSION != 9
+#error "ktqi is written against KTQI_IFACE_VERSION 9 (include/ktqi_abi.h: row spans, int8_verify parameter, 129-row AQ threshold, 6-plane ktqi_actq, codebook mad)"
 #endif
 #if KTQI_DECODE_API_VERSION != 4 || KTQI_ENCODING_VERSION != 4
 #error "ktqi is written against KTQI_DECODE_API_VERSION 4 and KTQI_ENCODING_VERSION 4"

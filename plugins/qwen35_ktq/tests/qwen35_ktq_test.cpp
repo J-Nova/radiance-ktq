@@ -133,6 +133,34 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 
 namespace {
 
+/* qwen35_ktq's head split (a replicated R16 head over the ranks, ktqi_abi.h version 9) gathers into the logits buffer;
+ * the drafters' all_gathers write their own buffers. These count / find the drafters' alone. */
+bool head_gather(const RadBuilder& b, const RecOp* o) {
+    if (!o || o->op != "all_gather") return false;
+    for (size_t i = 0; i < b.bufs.size(); ++i)   /* a buffer's id is its index + 1 */
+        if (b.bufs[i].name == "logits")
+            for (rad_buf w : o->writes) if (w == (rad_buf)(i + 1)) return true;
+    return false;
+}
+int n_drafter_gathers(const RadBuilder& b) {
+    int n = 0;
+    for (const auto& o : b.ops) n += o.op == "all_gather" && !head_gather(b, &o);
+    return n;
+}
+const RecOp* drafter_gather(const RadBuilder& b) {
+    for (const auto& o : b.ops) if (o.op == "all_gather" && !head_gather(b, &o)) return &o;
+    return nullptr;
+}
+int n_drafter_gathers_issued(const RadBuilder& b, const RadCtx& c) {
+    int n = 0;
+    for (const auto& i : c.issues) { const RecOp* o = b.op_of(i.op); n += o && o->op == "all_gather" && !head_gather(b, o); }
+    return n;
+}
+const RecIssue* drafter_gather_issue(const RadBuilder& b, const RadCtx& c) {
+    for (const auto& i : c.issues) { const RecOp* o = b.op_of(i.op); if (o && o->op == "all_gather" && !head_gather(b, o)) return &i; }
+    return nullptr;
+}
+
 RadModelMeta make_qwen35_meta(int64_t n_layers = 64) {
     RadModelMeta m{};
     m.arch_id = "qwen35";
@@ -3792,7 +3820,7 @@ void test_mtp_draft_coupling() {
             }
 
             assert(n_op(b, "row_topk") == 1);
-            assert(n_op(b, "all_gather") == (sharded ? 1 : 0));
+            assert(n_drafter_gathers(b) == (sharded ? 1 : 0));
             assert(n_op(b, "row_topk_merge") == (sharded ? 1 : 0));
             assert(n_op(b, "mtp_couple_propose") == 3);
 
@@ -3831,7 +3859,7 @@ void test_mtp_draft_coupling() {
             assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
             for (int pi : { 1, 2, 3 }) {
                 assert(count_issued_op(b, *v[(size_t)pi], "row_topk") == 1);
-                assert(count_issued_op(b, *v[(size_t)pi], "all_gather") == (sharded ? 1 : 0));
+                assert(n_drafter_gathers_issued(b, *v[(size_t)pi]) == (sharded ? 1 : 0));
                 assert(count_issued_op(b, *v[(size_t)pi], "row_topk_merge") == (sharded ? 1 : 0));
                 assert(count_issued_op(b, *v[(size_t)pi], "mtp_couple_propose") == 1);
                 const RecIssue* ci = issue_of(b, *v[(size_t)pi], "mtp_couple_propose");
@@ -4326,7 +4354,7 @@ void test_m6_hardening_and_perf() {
             if (op.op == "gather_rows") op_dsel = &op;
             if (op.op == "cast")        op_dback = &op;
             if (op.op == qwen35_ktq::kKtqiDenseOp) op_lm = &op;
-            if (op.op == "all_gather")  op_dgath = &op;
+            if (op.op == "all_gather" && !head_gather(b, &op)) op_dgath = &op;
         }
         long long lo = -1, hi = -1;
         assert(op_dsel && param_range(*op_dsel, "M", &lo, &hi) && lo == 1 && hi == 64);
@@ -4345,7 +4373,7 @@ void test_m6_hardening_and_perf() {
         const auto v1 = run_passes(b, qwen35_ktq::step, { ver1.get(), his1.get(), r2_1.get() }, 0, 2);
         assert(steps_ok(v1) && report_lint(lint_step(b, view(v1))) == 0);
         for (size_t pi : { (size_t)1, (size_t)2 }) {
-            const RecIssue* gi = issue_of(b, *v1[pi], "all_gather");
+            const RecIssue* gi = drafter_gather_issue(b, *v1[pi]);
             assert(gi && gi->n == 1 * qwen35_ktq::MtpDenseKTQ::kCoupleTopR * 2);
         }
 
@@ -4449,7 +4477,7 @@ void test_m6_hardening_and_perf() {
             for (const auto& rp : op.p) if (rp.key == k) { *lo = rp.ival; *hi = rp.ihi; return true; }
             return false;
         };
-        const RecOp* op_dgath = find_op(b, "all_gather");
+        const RecOp* op_dgath = drafter_gather(b);
         long long lo = -1, hi = -1;
         assert(op_dgath && param_range(*op_dgath, "numel", &lo, &hi) &&
                lo == qwen35moe_ktq::Dflash1KTQ::kTopR * 2 &&
@@ -4460,7 +4488,7 @@ void test_m6_hardening_and_perf() {
         const auto qp  = query_pass(b, 1, 4, 3);
         const auto v = run_passes(b, qwen35moe_ktq::step, { ver.get(), cx.get(), qp.get() }, 0, 2);
         assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
-        const RecIssue* gi = issue_of(b, *v[2], "all_gather");
+        const RecIssue* gi = drafter_gather_issue(b, *v[2]);
         assert(gi && gi->n == 3 * qwen35moe_ktq::Dflash1KTQ::kTopR * 2);
         TEST_N_EMBD = 5120; TEST_N_HEAD_V = 48; TEST_N_FF_EXP = 1024; TEST_N_FF_SHEXP = 512;
     }
