@@ -251,6 +251,8 @@ ALLOWED_MODEL_KEYS = {
 
 KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+# Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h.
+VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
 
 
 def validate_example_yaml(path: Path) -> list[str]:
@@ -339,13 +341,11 @@ def validate_recipe_file(path: Path) -> list[str]:
             unknown = sorted(set(opts) - VALID_KTQI_OPTS)
             if unknown:
                 errors.append(f"{path}:{no}: unknown {quant} option(s): {', '.join(unknown)}")
-            if "rate" in opts:
-                try:
-                    rval = float(opts["rate"])
-                    if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
-                        errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
-                except ValueError:
-                    errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
+            if "rate" in opts and opts["rate"] not in VALID_KTQI_RATES:
+                errors.append(
+                    f"{path}:{no}: invalid {quant} rate={opts['rate']!r} "
+                    f"(expected canonical 1/8-step value in 0.125..8)"
+                )
             if "rows" in opts and opts["rows"] not in ("natural", "r16"):
                 errors.append(f"{path}:{no}: invalid {quant} rows={opts['rows']!r}")
             if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
