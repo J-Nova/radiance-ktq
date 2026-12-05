@@ -142,29 +142,35 @@ void check_one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
     HIPCHECK(hipMemcpy(xd.data(), dx, xd.size() * 2, hipMemcpyDeviceToHost));
     int64_t diff = 0;
     for (size_t i = 0; i < xd.size(); ++i) diff += xd[i] != xh[i];
-    /* the small-batch grid (M < 64: a workgroup a token and 128 columns) on the first 40 tokens,
-     * checked for both chain=0 and chain=1 bit-exact parity. */
-    std::vector<uint16_t> xs((size_t)(40 * ne), 0xDDDD), xsc((size_t)(40 * ne), 0xCCCC);
-    uint16_t* dxs = dev_copy(xs);
-    uint16_t* dxsc = dev_copy(xsc);
-    Bound sb, sbc;
-    bind(sb, T, dtok, 40, drec, dsuh, dsvh, dxs, 0);
-    bind(sbc, T, dtok, 40, drec, dsuh, dsvh, dxsc, 1);
-    const int rc2 = embed_ktqi_device_launch(&sb.a, nullptr);
-    const int rc3 = embed_ktqi_device_launch(&sbc.a, nullptr);
-    HIPCHECK(hipDeviceSynchronize());
-    HIPCHECK(hipMemcpy(xs.data(), dxs, xs.size() * 2, hipMemcpyDeviceToHost));
-    HIPCHECK(hipMemcpy(xsc.data(), dxsc, xsc.size() * 2, hipMemcpyDeviceToHost));
-    int64_t diff2 = 0, diff3 = 0;
-    for (size_t i = 0; i < xs.size(); ++i) {
-        diff2 += xs[i] != xh[i];
-        diff3 += xsc[i] != xs[i];
+    /* Small-batch single-launch grid (M <= 64: a workgroup a token and 128 columns) at both M = 40
+     * and the M = 64 boundary, checked for chain=0 vs host and chain=1 vs chain=0 bit-exact parity. */
+    int rc2 = RAD_OK, rc3 = RAD_OK;
+    int64_t diff2 = 0, diff3 = 0, small_elems = 0;
+    for (int64_t ms : { 40LL, 64LL }) {
+        std::vector<uint16_t> xs((size_t)(ms * ne), 0xDDDD), xsc((size_t)(ms * ne), 0xCCCC);
+        uint16_t* dxs = dev_copy(xs);
+        uint16_t* dxsc = dev_copy(xsc);
+        Bound sb, sbc;
+        bind(sb, T, dtok, ms, drec, dsuh, dsvh, dxs, 0);
+        bind(sbc, T, dtok, ms, drec, dsuh, dsvh, dxsc, 1);
+        const int r0 = embed_ktqi_device_launch(&sb.a, nullptr);
+        const int r1 = embed_ktqi_device_launch(&sbc.a, nullptr);
+        if (r0 != RAD_OK) rc2 = r0;
+        if (r1 != RAD_OK) rc3 = r1;
+        HIPCHECK(hipDeviceSynchronize());
+        HIPCHECK(hipMemcpy(xs.data(), dxs, xs.size() * 2, hipMemcpyDeviceToHost));
+        HIPCHECK(hipMemcpy(xsc.data(), dxsc, xsc.size() * 2, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < xs.size(); ++i) {
+            diff2 += xs[i] != xh[i];
+            diff3 += xsc[i] != xs[i];
+        }
+        small_elems += (int64_t)xs.size();
+        (void)hipFree(dxs);
+        (void)hipFree(dxsc);
     }
-    (void)hipFree(dxs);
-    (void)hipFree(dxsc);
-    std::printf("m=%3d %-6s r16=%d: device rc %d / %d / %d, %lld of %lld (M %lld), %lld of %lld (M 40), "
+    std::printf("m=%3d %-6s r16=%d: device rc %d / %d / %d, %lld of %lld (M %lld), %lld of %lld (M 40+64), "
                 "%lld chain1!=chain0\n", m, ktqi_codebook_name(cb), r16, rc, rc2, rc3, (long long)diff,
-                (long long)xd.size(), (long long)M, (long long)diff2, (long long)xs.size(), (long long)diff3);
+                (long long)xd.size(), (long long)M, (long long)diff2, (long long)small_elems, (long long)diff3);
     if (rc != RAD_OK || rc2 != RAD_OK || rc3 != RAD_OK || diff || diff2 || diff3) ++failures;
     (void)hipFree(dtok); (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh); (void)hipFree(dx);
 }
