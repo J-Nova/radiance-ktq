@@ -577,6 +577,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     Names nm;
 
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16,
@@ -1769,44 +1773,3 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }
 
 }  /* namespace QWEN4_KTQ_NS */
-
-#ifndef RAD_ARCH_NO_EXPORTS
-#include "rad_abi_layout.h"
-
-static const RadPluginInfo kPluginInfo = {
-    RAD_PLUGIN_ARCH,
-    QWEN4_KTQ_PLUGIN_NAME,
-    "0.1.0",
-    QWEN4_KTQ_DESC,
-    ""
-};
-
-RAD_PLUGIN_ABI_LAYOUT_EXPORT
-
-extern "C" {
-
-uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
-const RadPluginInfo* rad_plugin_info(void) { return &kPluginInfo; }
-const char* rad_arch_id(void) { return QWEN4_KTQ_ARCH_ID; }
-const char* rad_arch_quant(void) { return "ktq"; }
-int rad_arch_serves_imports(void) { return 0; }
-int rad_arch_multi_instance(void) { return 1; }
-
-int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    return QWEN4_KTQ_NS::declare(b, meta, ctx);
-}
-
-void rad_arch_step(RadCtx* c, const RadBatch* batch) {
-    QWEN4_KTQ_NS::step(c, batch);
-}
-
-int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return QWEN4_KTQ_NS::probe(meta, out);
-}
-
-uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
-    return QWEN4_KTQ_NS::pass_key(c, batch, used_max_h);
-}
-
-}  /* extern "C" */
-#endif

@@ -4479,6 +4479,7 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
  * trained at, fixed. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->control_vector_ok = 1;
     const bool is_moe = meta->n_expert > 0 || meta_text_geti(meta, "num_experts", 0) > 0;

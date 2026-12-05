@@ -1322,6 +1322,20 @@ static void test_row_flags(void) {
             n_moe = 0;
             check(rm->launch(&a, 0) == RAD_OK && n_moe == 1 && last_moe.chain == 0,
                   "N: chain=0 forwarded to ktqi_launch_moe_mad");
+            {
+                /* Pointer-array SVH (stride[0] == 0) requires 8-byte alignment, not 16-byte. */
+                void* svh_ptrs_buf[8];
+                void** p8 = (void**)((uintptr_t)svh_ptrs_buf % 16 == 0 ? (char*)svh_ptrs_buf + 8 : (char*)svh_ptrs_buf);
+                p8[0] = svh; p8[1] = svh;
+                t[at->plane[0][KTQI_MP_SVH]].data = p8;
+                t[at->plane[0][KTQI_MP_SVH]].stride[0] = 0;
+                n_moe = 0;
+                check(rm->launch(&a, 0) == RAD_OK && n_moe == 1,
+                      "N: pointer-array KTQI_MP_SVH accepts 8-byte alignment");
+                t[at->plane[0][KTQI_MP_SVH]].data = (char*)p8 + 4;
+                check(rm->launch(&a, 0) == RAD_E_ALIGN,
+                      "N: pointer-array KTQI_MP_SVH rejects 4-byte alignment");
+            }
             free(x); free(y); free(sorted); free(off); free(rec); free(suh); free(suh1); free(svh); free(sc);
         }
     }
