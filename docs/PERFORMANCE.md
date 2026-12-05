@@ -216,6 +216,54 @@ in a range (below K2) where the GEMV is VALU-bound. nt_pass's decode form keeps 
 penalty at 9..16 rows (DFlash2 verify at 2+ sequences): +2 % at K2.125, +4-5 % at K3.25-3.5, +6-9 % at K4.25-4.5 at 16 rows;
 <= 2.5 % at 8 rows. Patch and data: rad-exl3-mix `experiments/286-frac-decode/`.
 
+## Fractional K across the kernels (pass 5)
+
+A survey of every kernel that reads fractional-K weights against the linear mix of its integer neighbours (RX 9070 XT,
+`bench_twopass --cold`, the 48 : 16 layer; MoE `test_moe --bench --rate`), then the fixes. Measured in a process's steady
+state: the first launches of a process run in another memory state (at 16 rows gate_up K3 156 -> 147 us and K3.25
+160 -> 168 us over the first ~100 launches), so every bench row is taken after a warm-up.
+
+| kernel (rows) | fractional penalty before | cause | fix |
+|---|---|---|---|
+| decode form, 16 rows (DFlash2 at two sequences) | +5-10 % at K3.25-4.75, +5 % K7.5 | nontemporal weight loads | plain loads (below): K3.25 +4.9 -> +0.7 %, K4.25 +8.5 -> +4.5 %, K4.5 +5.8 -> +3.0 % |
+| decode form, 2..8 rows | <= 1.7 % above K3; K1.5-2.5 +0.5-2.6 % | (NT) | plain loads below K3.5: x0.97-0.99 |
+| GEMV, 1 row (producer rows) | +4.5-6 % below K2, sub-1 +19-28 % vs K1 | open (w286's three loads + a select below K2) | JOIN at sub-1: no gain (below) |
+| slab / INT8 VERIFY, 17..128 rows | K5.5 +4 % / +13 %, K6.5 i8 +6 %, K7.5 +3.6 / 7.6 % | INT8 VERIFY's 4-tile form spills at K7 and K5.125-7.875 | open (below) |
+| prefill (A8), 512 / 2048 rows | <= 1.6 % | - | - |
+| TP2 / TP4 slices | TP2 16 rows +2.4-4.3 % at K3.25-4.5; TP4 <= 2 % but K5.5 / 6.5 +2-4 % at 1-4 rows | as TP1 | as TP1 |
+| MoE experts | 64 tokens +4-13 % at K3.25-5.5; 2048 +1-4 % (K5.5 +7 %) | open | open |
+| sub-1 rates in nt_pass | K0.5 +12-21 % over K1 itself (fewer bytes, slower) | the salted decode | open |
+| rerank, embed | none by construction: one rate-generic code path (run-time m) | - | - |
+
+**Plain loads where NT loses** (`ktqi_plain_loads`, nt_pass's PL flag): the decode form's K loop at K3 and K3.25 is the same
+instructions and schedule (24 b32 + 6 b64 loads, 234 VALU, 7 waits a 3-step iteration, occupancy 8); under rocprofv3 the two
+take the same cycles. Without the nontemporal hint (`-DKTQR4D_NT=0`) gate_up at 16 rows went K3.25 168.9 -> 155.3 us,
+K4.25 206 -> 191, while integer K4 lost (173 -> 181) and fractional K >= 3.5 lost 0.5-2 % at 1..8 and 17..32 rows. So
+the loads are plain for fractional K below 3.5 at every row count and, from K3.5, at 9..16 rows (KA 3..4) and past 32 rows.
+Same bits (digests below). The whole-layer effect per cell (no-NT / NT where the policy loads plainly, s2):
+
+| K | 4 rows | 8 | 16 | 32 | 64 | 128 |
+|---|---|---|---|---|---|---|
+| 1.5 | x0.991 | x0.985 | x0.975 | x0.976 | x0.987 | x0.987 |
+| 2.25 | x0.982 | x0.975 | x0.964 | x0.970 | x0.974 | x0.984 |
+| 2.5 | x0.980 | x0.972 | x0.966 | x0.978 | x0.983 | x0.980 |
+| 3.25 | x1.003 | x0.998 | x0.960 | x0.987 | x0.987 | x0.990 |
+| 4.25 / 4.5 | NT | NT | x0.963 / 0.974 | NT | x0.988 / 0.987 | x0.986 / 0.980 |
+
+E2e (9070 XT, TP1, radiance 2.5.0, server ms a decode step, two interleaved passes; every load plain at fractional K in
+nt_pass, which is the committed policy for these files' rates below K3.5): 2.50 bpw DFlash2 on, one sequence x0.979, two
+sequences x0.970; 3.00 bpw DFlash2 off x0.996. Greedy texts identical.
+
+Tried and dropped: JOIN at sub-1 in the byte-sum GEMV (at KA 0 a lane's runs end at most 8 bits apart, so the KA 1..3 JOIN's
+invariant holds at m 2..14 too; three loads a tile: K0.25 / K0.5 at 1 row x1.024 / 1.013, 2 rows x1.003 / 0.996); the plan computed in registers instead of the table (`ktqi_plan.h` arithmetic: no change at 16 rows);
+the scratch's placement (offsets 0..32 MB: no change); INT8 VERIFY's spilling rates on two tiles a workgroup row
+instead of four (no spill, but the weight decoded twice as often: K5.5 at 49 / 128 rows x1.18 / 1.34 slower); plain loads
+in the GEMV (fractional K >= 3.5 x1.005-1.009). Open: INT8 VERIFY's four-tile instance at the three-word rates spills
+(240 VGPRs, 44-96 B of scratch in the K loop; `amdgpu_waves_per_eu(5, 5)` for those instances removes it, not measured
+yet); MoE without NT ran x0.93-0.98 at 2048 tokens and x0.78-0.96 at 1..64 tokens, but `test_moe --bench` re-reads hot
+weights, so it wants a cold-weight bench first; the sub-1 decode in nt_pass; integer K3 / K5 MoE at 16 tokens run 20-30 %
+slower than K2 / K4. Data and scripts: rad-exl3-mix `experiments/291-frac-allk/`.
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
