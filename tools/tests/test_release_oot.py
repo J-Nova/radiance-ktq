@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CPU unit tests for CI config/recipe validator, release_notes_draft.py, and release_oot.sh."""
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 self.assertTrue(any("rows=" in e for e in errs), errs)
 
     def test_release_notes_draft_lists_contributors(self) -> None:
+        if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+            self.skipTest("git binary or .git metadata not available in minimal build environment")
         text = release_notes_draft.render_notes(
             repo=REPO_ROOT,
             version="ktq-2.5.0-r0.6.0-test",
@@ -93,6 +96,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             self.assertNotIn(bad_ch, text)
 
     def test_release_oot_dry_run_and_notes_output(self) -> None:
+        if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
+            self.skipTest("git binary or .git metadata not available in minimal build environment")
         with tempfile.TemporaryDirectory() as tmp:
             notes = Path(tmp) / "notes.md"
             res = subprocess.run(
