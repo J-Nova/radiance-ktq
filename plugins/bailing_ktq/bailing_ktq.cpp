@@ -1,6 +1,6 @@
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements plugin ABI 46 for (bailinghybrid, ktq):
+ * Implements plugin ABI 47 for (bailinghybrid, ktq):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers + 7 dense MLA layers
  *     (groups of 6 by default), layers 0..dense_layers-1 dense SwiGLU MLP (MlpKTQ), and
  *     routed layers dense_layers..n_layer-1 using MoeQKTQ (KTQ routed experts with

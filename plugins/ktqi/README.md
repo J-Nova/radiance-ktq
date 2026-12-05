@@ -37,50 +37,31 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 ABI 47 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
 
-## MoE: routed experts (`moe_ktq_gate_up`, `moe_ktq_down`)
+## MoE: routed experts (`moe_ktq_gate_up`, `moe_ktq_up`, `moe_ktq_down`)
 
-The gate/up and the down projection of a routed mixture of experts whose weights are ktqi records -- the same record,
-`suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `ktqquant` / `ktqimport` make an expert exactly as they
-make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`common/ktqimport/include/ktqi_moe_abi.h` (interface version 6): radiance-exl3's two ops (routing by `sorted_tok` /
-`expert_offset`, one weight TABLE a plane a parity class, `h_rot`) -- the `dtype` slot carries the format's rate (ktqi_rate_parse; a stock value is refused),
-`codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the ktqi libraries load into one registry.
+The gate/up, ungated up, and down projections of a routed mixture of experts whose weights are `ktqi` records -- the same record,
+`suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `ktqquant` / `ktqimport` import an expert the same way they
+import a trunk linear (`gate_up` stacked: gate rows then up rows with `suh.1`; `up` and `down` plain). The contract is
+`common/ktqimport/include/ktqi_moe_abi.h` (interface version 6): routing by `sorted_tok` / `expert_offset`, parity-class
+weight tables, `h_rot`, and `dtype` carrying the format's rate (`ktqi_rate_parse`; stock values are refused), with
+`codebook` `mad`, `a_rot = 0`, and `bi` / `xring = 0`, so stock and `ktqi` libraries load cleanly into one registry.
 
 | row | domain | what it does |
 |-----|--------|--------------|
-| `ktqi_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(glu(gate) * up)` (`silu` default or `gelu_tanh` via `glu`), both sides clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
-| `ktqi_moe_down` | device | the same over the sorted `h` rows (read as given with `h_rot = 1`), bf16 `y` |
-| `ref_moe_ktqi_gate_up`, `ref_moe_ktqi_down` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
+| `ktqi_moe_gate_up` | device | units pass, then workgroups per `(unit, 128 output columns)`: gathers token rows, rotates by `suh` / `suh.1`, decodes both halves in registers, computes gated MLP (`silu` default or `gelu_tanh` via `glu`, optional `limit`), and rotates by down's `suh` when `h_rot = 1` |
+| `ktqi_moe_up` | device | ungated routed projection (`relu2`, used by `nemotronh_ktq`): single weight plane without `suh.1`, optional `h_rot = 1` |
+| `ktqi_moe_down` | device | down projection over sorted `h` rows (read as given when `h_rot = 1`), writing bf16 `y` |
+| `ref_moe_ktqi_gate_up`, `ref_moe_ktqi_up`, `ref_moe_ktqi_down` | host | host references (`moe_ref.c`): step-for-step contract check against the oracle decode |
 
-- **Forms.** DECODE (a pass of at most 16 tokens: one 16-row tile a workgroup, the workgroup rotates its own rows, two
-  dispatches an op) and PREFILL (4 tiles = 64 rows a workgroup, a prep dispatch rotates the rows, three dispatches). Both
-  give the same bits for a row (`test_moe` B). `KTQI_MOE_FORM=decode|prefill` forces one (tests, benches).
-- **Units.** `ktqi_moe_units_kernel` turns `expert_offset` into (expert, row range) units once a launch and zeroes the
-  rows no expert owns; an empty expert costs nothing, a long run is several units. The scratch holds the unit table and
-  the rotated rows; nothing persists between launches (no counters).
-- **Activations: f16** (the input rotated to fp16, f16 WMMA) -- the shared stock schema carries no activation key; the
-  dense op's A8 path starts at 129 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts
-  is its own design (open).
-- **Numerics.** A row's arithmetic is the dense linear's (`rotate128`, one WMMA a 16 k ascending, `epilogue_block`).
-  Against the host reference the device is within rounding, not byte-identical (the rotation's single rounding, WMMA sum
-  order): `test_moe` bounds `h` at max |ref| / 256 and `y` at one bf16 ulp of the largest output (max |ref| / 128).
-- **Not carried over from the exl3r4d MoE library** (each would be its own port): the `a_rot = 1` form
-  (`moe_ktq_prep_gu` writes it; the rows refuse `a_rot = 1`), the fused `moe_ktq_gate_up_down`, the `_mod4` four-class
-  forms and classes of different width (the intra-expert width split for TP2 / TP4), the persistent / counter launches,
-  the staged K loops, and the T2 two-pass form for long runs. `bi` and `xring` exist in the shared schema; the rows refuse a nonzero value.
-- **Tensor parallelism: experts whole on their rank.** At W ranks the routed block gives rank r the experts
-  `[r E / W, (r + 1) E / W)` whole (expert parallel; E / W must be even for the two parity tables), each rank runs these
-  ops over its own tables, and the block's all-reduce sums the ranks' gathered outputs; no rank holds a slice of an
-  expert. Declared and stepped under the test fakes at TP1 and TP2 (`arch_test`); TP4 is the same split (32 of 128 a
-  rank) and has not been run. An architecture that slices every expert
-  (qwen4exp's parity split) is refused for ktqi experts until the two-width / `_mod4` forms exist.
-- **Architecture.** `common/ktq_arch/rad_block_moe_q_ktq.h` (the shared `MoeQKTQ` block) reads an expert in the `ktqi` scheme as format 15
-  (`Config::expert_ktqi`) and declares / issues these ops (`declare_ktqi`, `issue_ktqi`): two parity tables a plane,
-  `h_rot = 1`, `a_rot = 0`, each projection at its own rate (the `dtype` slot), the block's `swiglu_limit` as the op's
-  `limit`. The op names and the schema match the core-KTQ family's, so the stock and the ktqi kernel libraries load
-  together; the rows are separated by their constraints (codebook `mad`, `a_rot` = 0) and refuse a `dtype` value they do
-  not decode, by name. Both `qwen35moe_ktq` and `bailing_ktq` build on `MoeQKTQ`; `gemma4_ktq` issues the same ops
-  directly in `Gemma4Moe`.
+- **Dispatch modes (`KTQI_MOE_MODE`).** `auto` (default), `f16` (f16 WMMA), `dot` (`sudot4` byte-sum `dot_run` for narrow decode/verify), and `i8` (INT8 WMMA `wmma_i32_16x16x16_iu8` for wider batches; legacy `EXL3I_MOE_MODE` fallback through `r0.8.0`). `auto` selects empirically from `(W_moe, T, m)`.
+- **Forms (`KTQI_MOE_FORM`).** `decode` (up to 16 tokens per workgroup tile, rotating in-workgroup) and `prefill` (multi-tile with a prep rotation dispatch; legacy `EXL3I_MOE_FORM` fallback through `r0.8.0`). `TH_LOAD_NT` non-temporal loads keep streaming expert weights out of L2.
+- **Units.** `ktqi_moe_units_kernel` turns `expert_offset` into `(expert, row range)` units once per launch and zeroes rows owned by no expert; empty experts cost nothing and long runs split across multiple units.
+- **Numerics.** Against the host reference, device outputs stay within rounding (`test_moe` bounds `h` at `max |ref| / 256` and `y` at one bf16 ulp `max |ref| / 128`).
+- **Tensor parallelism: width-sharded TP and whole-expert EP.** `common/ktq_arch/ktqi_moe_bank.h` supports both modes across TP1, TP2, and TP4:
+  - **Width-sharded TP (default when `moe_intermediate_size % (128 * world) == 0`):** every rank shards every expert along the intermediate dimension (`N / world`) using `RAD_SHARD_ROW_PARTS` (for `gate_up`) and `RAD_SHARD_COL` (for `down`), balancing load across all cards without expert skew.
+  - **Whole-expert EP (fallback, or forced via `RADIANCE_EXPERTS_WHOLE=1`):** rank `r` owns experts `[r E / W, (r + 1) E / W)` whole (`E / W` even for the two parity tables), with a single all-reduce summing rank outputs.
+- **Architecture wiring.** `common/ktq_arch/rad_block_moe_q_ktq.h` (`MoeQKTQ`, format 15, `Config::expert_ktqi`) and `common/ktq_arch/ktqi_moe_bank.h` drive all six routed KTQ MoE plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, and `hyv4flash`), including `SideOps` (`shared_side`) overlap with parallel dense/shared arms.
+- **Not in this plugin:** `a_rot = 1`, fused `moe_ktq_gate_up_down`, persistent counter launches, and nonzero `bi` / `xring` (refused cleanly at parse/launch).
 
 ### The codebook hook
 

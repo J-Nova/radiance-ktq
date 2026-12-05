@@ -44,24 +44,27 @@ The `qwen35_ktq` architecture's (this tree) container names, mapped to the check
 | `output.weight` | `lm_head` (the embed fallback stays plain) |
 | `token_embd.weight` | `model.language_model.embed_tokens` (or `model.embed_tokens`), a trellis token table (served by the ktqi plugin's embedding gather from the stored record) |
 
-The `gemma4_ktq` architecture (Gemma 4 dense, same checkpoint layer prefix `model.language_model.layers.<L>`)
-uses the same table where the names meet, and these two beside it:
+The `gemma4_ktq` architecture (Gemma 4 dense, E2B/E4B, and 26B-A4B MoE, same checkpoint layer prefix `model.language_model.layers.<L>`)
+uses the same table where the names meet, and adds:
 
 | container | source |
 |-----------|--------|
 | `blk.<L>.attn_q.weight` / `attn_k` / `attn_v` / `attn_o` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
-| `blk.<L>.ffn_gate_up.weight` (stacked) / `ffn_down` | `mlp.gate_proj` \| `up_proj` (gate rows first, up second, suh and suh.1) / `mlp.down_proj` |
+| `blk.<L>.ffn_gate_up.weight` (stacked) / `ffn_down` | `mlp.gate_proj` \| `up_proj` (gate rows first, up second, `suh` and `suh.1`) / `mlp.down_proj` |
+| `blk.<L>.ple_gate.weight` / `ple_proj` | `per_layer_input_gate` / `per_layer_projection` (E-series PLE) |
+| `ple_token_embd.weight` / `ple_model_proj.weight` | `model.language_model.embed_tokens_per_layer` / `per_layer_model_projection` (E-series PLE) |
 
-A Gemma 4 global layer reads V from K and has no `v_proj`: no `blk.<L>.attn_v.weight` there. Embedding, head,
-norms, the assistant head and the vision tower are not KTQ weights and stay on their stock paths.
+A Gemma 4 global layer reads V from K and has no `v_proj`: no `blk.<L>.attn_v.weight` there. Norms, the assistant head,
+and vision/audio towers stay on their stock BF16 / RTN paths.
 
 `blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not in 128s, so the
 architecture serves `ssm_qkv` (ktq) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
 instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight ktqi src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
-again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe` and `qwen4exp`.
+again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe`, `qwen4moe`, `qwen4exp`, and `hyv4flash`.
 For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level.
 For `qwen35moe_ktq`, shared experts (`blk.<L>.ffn_gate_up_shexp.weight` stacked from `mlp.shared_expert.gate_proj` | `up_proj`,
 and `blk.<L>.ffn_down_shexp.weight` from `mlp.shared_expert.down_proj`) also support `ktqi` (default recipes keep them BF16).
+MTP dense stems support `mtp.fc.weight`, `mtp.mlp_gate_up.weight`, `mtp.mlp_gate.weight`, `mtp.mlp_up.weight`, and `mtp.mlp_down.weight`.
 
 The `bailing_ktq` architecture (Ling-3.0 / LingSante, under `model.layers.<L>` and `model.word_embeddings`) maps:
 
@@ -123,9 +126,10 @@ the weight's, a `rate=` that disagrees with the trellis, a stacked weight whose 
 ```bash
 cmake -S . -B build-ktqquant -G Ninja \
   -DCMAKE_PREFIX_PATH=/path/to/radiance-install \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF \
-  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF
+  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=ON \
+  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF \
+  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
+  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-ktqquant -j
 ctest --test-dir build-ktqquant -L host --output-on-failure
 ```

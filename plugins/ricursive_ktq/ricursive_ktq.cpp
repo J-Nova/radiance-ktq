@@ -1,6 +1,6 @@
 /* ricursive_ktq.cpp -- Ricursive (Ripple-65B-Preview / RicursiveForCausalLM) KTQ plugin.
  *
- * Implements Plugin ABI 46 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 47 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
  *   - Dense PeriNorm Transformer trunk (BF16 and KTQ mad across TP1, TP2, TP4):
  *       embed_lookup scaled by embed_scale before seeding value_residual;
  *       4 PeriNorm RMSNorm weights per layer (wadd = 0.0, eps = 1e-6);

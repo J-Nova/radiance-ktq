@@ -52,7 +52,7 @@ typedef struct KtqiMoe {
     int32_t   rw;        /* rows a unit: 16 (decode form) or 16 KTQI_MOE_MT (prefill form) */
     int32_t   max_units; /* grid.y */
     int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    int32_t   chain;     /* ABI 46 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    int32_t   chain;     /* ABI 47 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint32_t  inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
     int32_t   moe_mode;  /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint32_t  xr_stride; /* per-row byte stride in p.xr */
