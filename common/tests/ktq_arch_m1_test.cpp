@@ -17,6 +17,7 @@
 #include "ktq_fuse.h"
 #include "rad_block_mlp_ktq.h"
 #include "rad_block_moe_q_ktq.h"
+#include "../../plugins/hyv4flash_ktq/hyv4flash_moe.h"
 
 #include <cassert>
 #include <climits>
@@ -796,6 +797,281 @@ static void test_moe_side_ops_tp_and_multipass() {
             assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
         }
     }
+    std::printf("  -> OK\n");
+}
+
+static void test_hyv4flash_ffn_shared_side() {
+    std::printf("[TEST] Checking hyv4flash::Ffn shared_side wiring, writes_own_only, and mark_concurrent...\n");
+    using hyv4flash::Codes;
+    using hyv4flash::CodesScope;
+    using hyv4flash::Ffn;
+    using hyv4flash::MoeWire;
+    using hyv4flash::Shape;
+    using rad::arch::Geom;
+    using rad::arch::Names;
+    using rad::ktq::MoeQKTQ;
+
+    auto make_shape = [](int world, int rank, int64_t n_embd = 512, int64_t sh_ff = 1024) {
+        Shape s{};
+        s.n_layer = 2;
+        s.n_embd = n_embd;
+        s.latent = 256;
+        s.n_ff = 1024;
+        s.n_expert = 8;
+        s.n_ff_exp = 256;
+        s.n_ff_shared = sh_ff;
+        s.top_k = 4;
+        s.route_scale = 1.0;
+        s.norm_topk = 1;
+        s.is_moe = { 0, 1 };
+        s.is_sliding = { 0, 0 };
+        s.world = world;
+        s.rank = rank;
+        s.n_ff_r = s.n_ff / world;
+        s.n_ff_shared_r = s.n_ff_shared / world;
+        s.n_expert_r = s.n_expert / world;
+        s.expert_base = (int64_t)rank * s.n_expert_r;
+        s.n_ff_exp_r = s.n_ff_exp;
+        s.experts_whole = true;
+        return s;
+    };
+
+    auto add_routed_ktq = [](RadBuilder& b, int64_t ne, int64_t ff_exp, int64_t latent) {
+        RadEncoding enc_gu{}, enc_dn{};
+        assert(ktqi_encoding_make(64, KTQI_CB_MAD, 1, 2 * ff_exp, latent, &enc_gu) == RAD_OK);
+        assert(ktqi_encoding_make(64, KTQI_CB_MAD, 0, latent, ff_exp, &enc_dn) == RAD_OK);
+        for (int64_t e = 0; e < ne; ++e) {
+            const std::string gun = "blk.1.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+            const std::string dnn = "blk.1.ffn_down_exps." + std::to_string(e) + ".weight";
+            b.encs.push_back({ gun, enc_gu });
+            b.encs.push_back({ dnn, enc_dn });
+            b.shapes[gun] = { 2 * ff_exp, latent };
+            b.shapes[dnn] = { latent, ff_exp };
+        }
+    };
+
+    auto has_conc = [](const RadBuilder& b, rad_buf buf) {
+        for (rad_buf v : b.concurrent) if (v == buf) return true;
+        return false;
+    };
+
+    const char* prev_env = std::getenv("RADIANCE_HY4_SHARED_SIDE");
+    const bool had_env = prev_env != nullptr;
+    const std::string saved_env = had_env ? prev_env : "";
+
+    /* 1. TP1 / TP2 / TP4 with BF16 shared expert: shared_side == true, buffers concurrent, lint_step == 0. */
+    unsetenv("RADIANCE_HY4_SHARED_SIDE");
+    const int worlds[] = { 1, 2, 4 };
+    for (int world : worlds) {
+        RadBuilder b{};
+        Names nm;
+        Shape s = make_shape(world, 0);
+        add_routed_ktq(b, s.n_expert, s.n_ff_exp, s.latent);
+
+        Geom g{};
+        g.n_embd = s.n_embd;
+        g.max_tok = 32;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        g.world = world;
+        g.rank = 0;
+
+        Codes codes{ &b, &nm, g.max_tok };
+        CodesScope cscope(&codes);
+
+        MoeQKTQ::Src src{};
+        assert(Ffn::probe(&b, nm, s, 1, &src) == RAD_OK);
+        Ffn::apply(s, src.cfg);
+        MoeWire mw{};
+        assert(mw.declare(&b, nm, s, g, Ffn::arm(src)) == RAD_OK);
+
+        const rad_buf xf = rad::arch::decl_b(&b, "xf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        const rad_buf yf = rad::arch::decl_b(&b, "yf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        Ffn ffn{};
+        assert(ffn.declare(&b, nm, s, g, 1, xf, yf, mw, 0, nullptr, 0, &src, nullptr, &mw.sff) == RAD_OK);
+        assert(ffn.shared.writes_own_only());
+        assert(ffn.shared_side);
+        assert(has_conc(b, ffn.w.sgu));
+        assert(has_conc(b, ffn.w.sout));
+        assert(has_conc(b, mw.sff));
+
+        auto k = rad_fake::kit(b, { 4 }, {});
+        RadCtx c{};
+        c.b = &b; c.batch = &k->b; c.rank = 0; c.world = world;
+        assert(ffn.step(&c, &k->b));
+
+        /* Shared gate_up (gemm_nt) is issued after moe_ktq_gate_up and before lat_out (gemm_nt);
+         * GlmRouter issues gemm_nt_f32. */
+        const int i_exp_gu = find_issue_idx(b, c, KTQI_OP_MOE_GU);
+        const int i_exp_dn = find_issue_idx(b, c, KTQI_OP_MOE_DN);
+        const int i_sh_gu = find_issue_idx(b, c, "gemm_nt", 1); /* 0: lat_in, 1: sh_gu */
+        const int i_sh_act = find_issue_idx(b, c, "silu_mul");
+        const int i_sh_dn = find_issue_idx(b, c, "gemm_nt", 2); /* 2: sh_dn */
+        const int i_lat_out = find_issue_idx(b, c, "gemm_nt", 3); /* 3: lat_out */
+        assert(i_exp_gu >= 0 && i_sh_gu > i_exp_gu && i_sh_act > i_sh_gu && i_exp_dn > i_sh_act);
+        assert(i_sh_dn > i_exp_dn && i_lat_out > i_sh_dn);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+
+        /* Ffn::body stays sequential (side == nullptr) and lint-clean. */
+        RadCtx cb{};
+        cb.b = &b; cb.batch = &k->b; cb.rank = 0; cb.world = world;
+        ffn.body(&cb, k->b.n_tok, 0, k->b.n_tok);
+        const int ib_exp_dn = find_issue_idx(b, cb, KTQI_OP_MOE_DN);
+        const int ib_lat_out = find_issue_idx(b, cb, "gemm_nt", 1); /* 0: lat_in, 1: lat_out */
+        const int ib_sh_gu = find_issue_idx(b, cb, "gemm_nt", 2);   /* 2: sh_gu */
+        assert(ib_exp_dn >= 0 && ib_lat_out > ib_exp_dn && ib_sh_gu > ib_lat_out);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &cb })) == 0);
+    }
+
+    /* 2. IQR fed shared expert (folded M <= 16 and unfolded M > 16): shared_side == true. */
+    {
+        RadBuilder b{};
+        Names nm;
+        Shape s = make_shape(2, 0, 512, 1024);
+        add_routed_ktq(b, s.n_expert, s.n_ff_exp, s.latent);
+        const RadEncoding enc_iqr = make_iqr_trellis_enc();
+        b.encs.push_back({ "blk.1.ffn_latent_in.weight", enc_iqr });
+        b.encs.push_back({ "blk.1.ffn_gate_up_shexp.weight", enc_iqr });
+        b.encs.push_back({ "blk.1.ffn_down_shexp.weight", enc_iqr });
+
+        Geom g{};
+        g.n_embd = s.n_embd;
+        g.max_tok = 32;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        g.world = 2;
+        g.rank = 0;
+
+        Codes codes{ &b, &nm, g.max_tok };
+        CodesScope cscope(&codes);
+
+        MoeQKTQ::Src src{};
+        assert(Ffn::probe(&b, nm, s, 1, &src) == RAD_OK);
+        Ffn::apply(s, src.cfg);
+        MoeWire mw{};
+        assert(mw.declare(&b, nm, s, g, Ffn::arm(src)) == RAD_OK);
+
+        const rad_buf xf = rad::arch::decl_b(&b, "xf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        const rad_buf yf = rad::arch::decl_b(&b, "yf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        Ffn ffn{};
+        assert(ffn.declare(&b, nm, s, g, 1, xf, yf, mw, 0, nullptr, 0, &src, nullptr, &mw.sff) == RAD_OK);
+        assert(!mw.sff);
+        assert(ffn.shared.gate_up.fed && ffn.shared.down.fed);
+        assert(ffn.shared.writes_own_only());
+        assert(ffn.shared_side);
+        assert(has_conc(b, ffn.w.sgu));
+        assert(has_conc(b, ffn.w.sout));
+        assert(has_conc(b, ffn.shared.ff.q8));
+        assert(has_conc(b, ffn.shared.ff.s8));
+
+        /* Folded path (T = 4 <= gated_rows): stage 0 runs gemm_nt_q_gated, stage 1 is no-op, stage 2 runs down. */
+        {
+            auto k = rad_fake::kit(b, { 4 }, {});
+            RadCtx c{};
+            c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 2;
+            assert(ffn.step(&c, &k->b));
+            const int i_exp_gu = find_issue_idx(b, c, KTQI_OP_MOE_GU);
+            const int i_folded = find_issue_idx(b, c, "gemm_nt_q_gated");
+            const int i_exp_dn = find_issue_idx(b, c, KTQI_OP_MOE_DN);
+            const int i_sh_dn = find_issue_idx(b, c, "gemm_nt_q", 1); /* 0: lat_in, 1: sh_dn */
+            const int i_lat_out = find_issue_idx(b, c, "gemm_nt", 0); /* 0: lat_out */
+            assert(i_exp_gu >= 0 && i_folded > i_exp_gu && i_exp_dn > i_folded);
+            assert(i_sh_dn > i_exp_dn && i_lat_out > i_sh_dn);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+        }
+
+        /* Unfolded path (T = 20 > gated_rows): stage 0 gate_up, stage 1 gated_had_quant_i8g, stage 2 down. */
+        {
+            auto k = rad_fake::kit(b, {}, { 20 });
+            RadCtx c{};
+            c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 2;
+            assert(ffn.step(&c, &k->b));
+            const int i_exp_gu = find_issue_idx(b, c, KTQI_OP_MOE_GU);
+            const int i_sh_gu = find_issue_idx(b, c, "gemm_nt_q", 1); /* 0: lat_in, 1: sh_gu */
+            const int i_act = find_issue_idx(b, c, "gated_had_quant_i8g");
+            const int i_exp_dn = find_issue_idx(b, c, KTQI_OP_MOE_DN);
+            const int i_sh_dn = find_issue_idx(b, c, "gemm_nt_q", 2); /* 2: sh_dn */
+            assert(i_exp_gu >= 0 && i_sh_gu > i_exp_gu && i_act > i_sh_gu && i_exp_dn > i_act);
+            assert(i_sh_dn > i_exp_dn);
+            assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+        }
+    }
+
+    /* 3. Unfed IQR gate_up (lat_in BF16, shared IQR): writes_own_only() == false -> shared_side == false. */
+    {
+        RadBuilder b{};
+        Names nm;
+        Shape s = make_shape(1, 0);
+        add_routed_ktq(b, s.n_expert, s.n_ff_exp, s.latent);
+        const RadEncoding enc_iqr = make_iqr_trellis_enc();
+        b.encs.push_back({ "blk.1.ffn_gate_up_shexp.weight", enc_iqr });
+        b.encs.push_back({ "blk.1.ffn_down_shexp.weight", enc_iqr });
+
+        Geom g{};
+        g.n_embd = s.n_embd;
+        g.max_tok = 16;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        Codes codes{ &b, &nm, g.max_tok };
+        CodesScope cscope(&codes);
+
+        MoeQKTQ::Src src{};
+        assert(Ffn::probe(&b, nm, s, 1, &src) == RAD_OK);
+        Ffn::apply(s, src.cfg);
+        MoeWire mw{};
+        assert(mw.declare(&b, nm, s, g, Ffn::arm(src)) == RAD_OK);
+
+        const rad_buf xf = rad::arch::decl_b(&b, "xf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        const rad_buf yf = rad::arch::decl_b(&b, "yf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        Ffn ffn{};
+        assert(ffn.declare(&b, nm, s, g, 1, xf, yf, mw, 0, nullptr, 0, &src, nullptr, &mw.sff) == RAD_OK);
+        assert(!ffn.shared.writes_own_only());
+        assert(!ffn.shared_side);
+        assert(!has_conc(b, ffn.w.sout));
+    }
+
+    /* 4. RADIANCE_HY4_SHARED_SIDE=0 disables shared_side even when writes_own_only() is true. */
+    {
+        setenv("RADIANCE_HY4_SHARED_SIDE", "0", 1);
+        RadBuilder b{};
+        Names nm;
+        Shape s = make_shape(1, 0);
+        add_routed_ktq(b, s.n_expert, s.n_ff_exp, s.latent);
+
+        Geom g{};
+        g.n_embd = s.n_embd;
+        g.max_tok = 16;
+        g.dtype = "bf16";
+        g.w_bf16 = true;
+        Codes codes{ &b, &nm, g.max_tok };
+        CodesScope cscope(&codes);
+
+        MoeQKTQ::Src src{};
+        assert(Ffn::probe(&b, nm, s, 1, &src) == RAD_OK);
+        Ffn::apply(s, src.cfg);
+        MoeWire mw{};
+        assert(mw.declare(&b, nm, s, g, Ffn::arm(src)) == RAD_OK);
+
+        const rad_buf xf = rad::arch::decl_b(&b, "xf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        const rad_buf yf = rad::arch::decl_b(&b, "yf", RAD_BF16, { g.max_tok, s.n_embd }, RAD_BUF_PERSIST);
+        Ffn ffn{};
+        assert(ffn.declare(&b, nm, s, g, 1, xf, yf, mw, 0, nullptr, 0, &src, nullptr, &mw.sff) == RAD_OK);
+        assert(ffn.shared.writes_own_only());
+        assert(!ffn.shared_side);
+        assert(!has_conc(b, ffn.w.sout));
+
+        auto k = rad_fake::kit(b, { 4 }, {});
+        RadCtx c{};
+        c.b = &b; c.batch = &k->b; c.rank = 0; c.world = 1;
+        assert(ffn.step(&c, &k->b));
+        const int i_lat_out = find_issue_idx(b, c, "gemm_nt", 1); /* 0: lat_in, 1: lat_out */
+        const int i_sh_gu = find_issue_idx(b, c, "gemm_nt", 2);   /* 2: sh_gu */
+        assert(i_lat_out >= 0 && i_sh_gu > i_lat_out);
+        assert(rad_fake::report_lint(rad_fake::lint_step(b, { &c })) == 0);
+    }
+
+    if (had_env) setenv("RADIANCE_HY4_SHARED_SIDE", saved_env.c_str(), 1);
+    else unsetenv("RADIANCE_HY4_SHARED_SIDE");
     std::printf("  -> OK\n");
 }
 
@@ -1670,6 +1946,7 @@ int main() {
     test_decl_ktq_weight_span_row_parts();
     test_moe_ktqi_ungated();
     test_moe_side_ops_tp_and_multipass();
+    test_hyv4flash_ffn_shared_side();
     test_moe_ktqi_width_sharded();
     test_moe_gather_q8();
     test_m1_hardening_contracts();
