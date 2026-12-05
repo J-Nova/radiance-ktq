@@ -3383,6 +3383,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the two KV groups. */
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
     RadKVGroupDecl sd{};
     sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
     sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;

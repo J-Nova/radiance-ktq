@@ -904,6 +904,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadKVGroupDecl fd{};
         fd.kind      = RAD_KV_FULL;
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         rotated_kv   = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
         if (rotated_kv) {
             const int64_t gqa = g.gqa();
