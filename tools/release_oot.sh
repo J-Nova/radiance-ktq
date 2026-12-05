@@ -19,6 +19,7 @@ WORK_DIR=""
 OUT_DIR=""
 PREV_TAG=""
 NOTES_OUT=""
+NOTES_OUT_EXPLICIT=0
 JOBS=""
 DRY_RUN=0
 EXTRA_CMAKE=()
@@ -69,7 +70,7 @@ while [ "$#" -gt 0 ]; do
       PREV_TAG="$2"; shift 2 ;;
     --notes-out)
       [ "$#" -ge 2 ] || { echo "ERROR: --notes-out requires a value" >&2; exit 2; }
-      NOTES_OUT="$2"; shift 2 ;;
+      NOTES_OUT="$2"; NOTES_OUT_EXPLICIT=1; shift 2 ;;
     --jobs)
       [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }
       JOBS="$2"; shift 2 ;;
@@ -129,7 +130,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  2. bash $SRC/tools/package_release.sh $WORK_DIR/verify/home $VERSION $ARCH $OUT_DIR"
   echo "  3. bash $SRC/tools/smoke_docker_oot.sh --tarball $TARBALL --image $IMAGE --work-dir $WORK_DIR/smoke"
   echo "  4. python3 -B $SRC/tools/release_notes_draft.py --repo $SRC --version $VERSION --arch $ARCH --image $IMAGE ${PREV_TAG:+--prev-tag $PREV_TAG}"
-  if [ -n "$NOTES_OUT" ] && [ "$NOTES_OUT" != "${WORK_DIR}/out/RELEASE_NOTES_${VERSION}.md" ]; then
+  if [ "$NOTES_OUT_EXPLICIT" -eq 1 ]; then
     python3 -B "$SRC/tools/release_notes_draft.py" \
       --repo "$SRC" --version "$VERSION" --arch "$ARCH" --image "$IMAGE" \
       ${PREV_TAG:+--prev-tag "$PREV_TAG"} --out "$NOTES_OUT"

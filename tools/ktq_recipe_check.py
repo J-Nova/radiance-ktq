@@ -698,7 +698,7 @@ def parse_recipe(path):
 
 
 def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
-    """Return the level tensor-name globs that an ktqi rule reads."""
+    """Return the level tensor-name globs that a ktqi rule reads."""
     def roles(base):
         return [base + r for r in ROLES]
 
@@ -930,9 +930,9 @@ VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 
 def validate_ktqi_opts(recipe, no, opts):
     if not opts.get("src"):
-        sys.exit("%s:%d: an ktqi rule needs src=" % (recipe, no))
+        sys.exit("%s:%d: a ktqi rule needs src=" % (recipe, no))
     if opts.get("codebook") != "mad":
-        sys.exit("%s:%d: an ktqi rule needs codebook=mad" % (recipe, no))
+        sys.exit("%s:%d: a ktqi rule needs codebook=mad" % (recipe, no))
     unknown = set(opts) - VALID_KTQI_OPTS
     if unknown:
         sys.exit("%s:%d: unknown ktqi option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
@@ -1085,7 +1085,7 @@ def main(argv):
                 print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
             continue
         count = 0
-        # In Ling mode, KDA layers store attention.g_proj as an KTQ level tensor (blk.*.attn_gate)
+        # In Ling mode, KDA layers store attention.g_proj as a KTQ level tensor (blk.*.attn_gate)
         # while MLA layers keep BF16 attention.g_proj (blk.*.attn_head_gate); exclude KDA layers
         # from the BF16 attn_head_gate checkpoint match so they are not double-counted.
         skip_head_gate = set()

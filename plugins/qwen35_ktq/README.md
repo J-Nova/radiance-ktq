@@ -5,7 +5,7 @@ Output plugin: `architectures/qwen35_ktq.so` (multi-claim Plugin ABI 47: `(qwen3
 One codebook for the ktqi weights: **mad**.
 
 The radiance architecture plugin for the dense text models of the Qwen3.5 / 3.6 / 3.8 family whose linear layers are
-KTQ weights (plugin `ktqi`). Radiance at plugin ABI 46. It declares the model's graph (the names map, the
+KTQ weights (plugin `ktqi`). Radiance at plugin ABI 47. It declares the model's graph (the names map, the
 blocks, the ops) and does not run kernels itself; the linears are `ktqi_dense` and the token table is `embed_ktqi`.
 
 ## What it serves
@@ -16,9 +16,9 @@ blocks, the ops) and does not run kernels itself; the linears are `ktqi_dense` a
 - **The linears**: each KTQ weight is served through `ktqi_dense` at the rate its container carries (any rate in
   1/8 steps), with codebook mad (the one codebook), and the activation mode of its `ktq.act.<weight>` key (f16, a8t, a8g<N>).
   `ktq_dense_op.h` checks each weight's encoding and picks its mode; a mode no kernel serves fails the load by name.
-- **The token embedding**: `token_embd.weight` as an ktqi trellis table (`embed_ktqi`, codebook mad, rows
+- **The token embedding**: `token_embd.weight` as a ktqi trellis table (`embed_ktqi`, codebook mad, rows
   natural or R16), as a table-quantised fwht128 table (`embed_tq`), or as a plain bf16 table.
-- **The head**: `output.weight` as an ktqi head in R16 row order (the rows of the head are stored permuted), and the
+- **The head**: `output.weight` as a ktqi head in R16 row order (the rows of the head are stored permuted), and the
   drafter's candidates rescored against it by `ktqi_rerank` (at TP1, TP2, and TP4).
 - **The drafter**: DFlash (`rad_block_dflash1_ktq.h`) or DFlash2 (Radiance SDK `rad_block_dflash2.h`) when the
   container carries a `draft.` block, fed by the trunk's taps. DFlash2 logits are rescored against the trunk's head
@@ -58,7 +58,7 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
   `moe_ktq_down` (the interface of `common/ktqimport/include/ktqi_moe_abi.h`): the stock op
   names and schema, the format's rate in the `dtype` slot, `codebook` mad, `a_rot` = 0.
 - **The shared expert**: the block's own dense arm over plain bf16 weights (the block's bf16
-  rails: every linear of this build is an ktqi expert or a plain bf16 weight, so the geometry
+  rails: every linear of this build is a ktqi expert or a plain bf16 weight, so the geometry
   reads `w_bf16`, no activation code pair).
 - **Tensor parallelism: width-sharded or expert-parallel.** When `moe_intermediate_size` divides `world * 128`
   (unless `RADIANCE_EXPERTS_WHOLE=1`), each rank shards every expert by width (`N / world`); otherwise each rank owns a
@@ -88,8 +88,8 @@ serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, q
 
 ```bash
 cmake -S . -B build-qwen35 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
+  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> \
+  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=ON -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-qwen35 -j

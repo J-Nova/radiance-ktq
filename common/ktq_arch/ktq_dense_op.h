@@ -85,9 +85,8 @@ inline int ktq_act_of(const char* name, char* out) {
             v = rad_meta_gets(m, legacy_key, nullptr);
             if (v) {
                 std::snprintf(key, sizeof key, "%s", legacy_key);
-                static bool warned_legacy_act = false;
-                if (!warned_legacy_act) {
-                    warned_legacy_act = true;
+                static int warned_legacy_act = 0;
+                if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
                     std::fprintf(stderr,
                                  "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
                                  "(compatibility alias; will be removed in r0.9.0)\n",

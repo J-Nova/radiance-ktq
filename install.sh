@@ -58,6 +58,10 @@ if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 if [ -z "$HOME_OUT" ]; then
+  if [ -z "${HOME:-}" ]; then
+    echo "ERROR: HOME is unset and neither --home nor RADIANCE_HOME was provided." >&2
+    exit 2
+  fi
   HOME_OUT="${HOME}/.local/share/radiance"
 fi
 
@@ -72,14 +76,17 @@ case "$HOME_OUT" in
     ;;
 esac
 
+mkdir -p "$HOME_OUT"
+HOME_OUT="$(cd "$HOME_OUT" && pwd)"
+
 # Auto-detect installed Radiance SDK prefix if not provided.
 if [ -z "$PREFIX" ]; then
   for cand in \
     /usr/local \
     /opt/radiance \
-    "${HOME}/.local" \
+    "${HOME:-}/.local" \
     "$(command -v rad-info >/dev/null 2>&1 && dirname "$(dirname "$(command -v rad-info)")" || true)"; do
-    if [ -n "$cand" ] && [ -f "$cand/lib/cmake/radiance/radianceConfig.cmake" -o -f "$cand/share/cmake/radiance/radianceConfig.cmake" ]; then
+    if [ -n "$cand" ] && [ -f "$cand/lib/cmake/radiance/radianceConfig.cmake" -o -f "$cand/lib64/cmake/radiance/radianceConfig.cmake" -o -f "$cand/share/cmake/radiance/radianceConfig.cmake" ]; then
       PREFIX="$cand"
       break
     fi

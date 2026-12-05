@@ -3,9 +3,9 @@
 // (ktqi_rate.hip.h) -- THE CODEBOOK HOOK: nothing in this file knows a codebook. Included by a codebook's translation
 // unit (ktqi_moe_mad.hip), which instantiates it and exports the launch.
 //
-// LINEAGE. radiance-exl3's ktqr4d MoE library (Dylan Johnston, Apache-2.0; skeleton tcclaviger's libr4d fork), as this
+// LINEAGE. radiance-exl3's exl3r4d MoE library (Dylan Johnston, Apache-2.0; skeleton tcclaviger's libr4d fork), as this
 // fork carried it until 9ddc84aa cut it to the dense linear, and as mikoskinen/r9700-exact-serving and
-// Dad_Vibes/radiance-ds4.1-vibes (ktq/kernels/ktqr4d) continued it. Kept, function for function, through the device
+// Dad_Vibes/radiance-ds4.1-vibes (exl3/kernels/exl3r4d) continued it. Kept, function for function, through the device
 // code that survived the cut (ktqr4d_common.hip.h): rotate128, the transposed wmma(weight, activation) with decode in
 // registers, the 128-point output rotation (had16_lane, had_tiles), EPI 1 (h = f16(silu(gate) * up), and its h_rot
 // rotation by down's suh), EPI 2 (bf16 y), WTAB addressing (planes_of: a pointer an expert a plane, two parity

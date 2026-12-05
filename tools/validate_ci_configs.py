@@ -25,7 +25,14 @@ class _SimpleYamlError(ValueError):
 def _strip_yaml_comment(line: str) -> str:
     in_sq = False
     in_dq = False
+    escaped = False
     for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_dq and ch == "\\":
+            escaped = True
+            continue
         if ch == "'" and not in_dq:
             in_sq = not in_sq
         elif ch == '"' and not in_sq:
@@ -35,12 +42,61 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
+def _split_yaml_kv(content: str) -> tuple[str, str]:
+    """Split a YAML mapping line into (key, value_str), respecting quotes and colons inside keys."""
+    in_sq = False
+    in_dq = False
+    escaped = False
+    n = len(content)
+    for i, ch in enumerate(content):
+        if escaped:
+            escaped = False
+            continue
+        if in_dq and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == ":" and not in_sq and not in_dq:
+            if i + 1 == n or content[i + 1].isspace():
+                return content[:i], content[i + 1 :]
+    raise _SimpleYamlError("expected 'key: value'")
+
+
+def _unquote_yaml_str(raw: str) -> str:
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        inner = raw[1:-1]
+        if "'" in inner.replace("''", ""):
+            raise _SimpleYamlError(f"malformed single-quoted string: {raw!r}")
+        return inner.replace("''", "'")
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                esc = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(nxt, nxt)
+                out.append(esc)
+                i += 2
+                continue
+            if ch == '"':
+                raise _SimpleYamlError(f"unescaped quote inside double-quoted string: {raw!r}")
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    return raw
+
+
 def _parse_simple_scalar(raw: str):
     val = raw.strip()
     if not val:
         return None
     if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-        return val[1:-1]
+        return _unquote_yaml_str(val)
     low = val.lower()
     if low in ("true", "yes", "on"):
         return True
@@ -62,32 +118,57 @@ def _parse_simple_scalar(raw: str):
 def _simple_yaml_load(text: str):
     """Minimal stdlib YAML mapping parser for flat/nested example configs."""
     root: dict = {}
-    stack: list[tuple[int, dict]] = [(-1, root)]
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    # Stack entries: (parent_indent, child_indent_or_None, mapping_dict)
+    stack: list[list] = [[-1, None, root]]
+    block_scalar_indent: int | None = None
+    lines = text.splitlines()
+    for lineno, raw in enumerate(lines, 1):
+        if block_scalar_indent is not None:
+            if not raw.strip():
+                continue
+            cur_ind = len(raw) - len(raw.lstrip(" "))
+            if cur_ind > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+
         cleaned = _strip_yaml_comment(raw).rstrip()
-        if not cleaned.strip():
+        stripped = cleaned.strip()
+        if not stripped or stripped in ("---", "..."):
             continue
         if "\t" in cleaned[: len(cleaned) - len(cleaned.lstrip())]:
             raise _SimpleYamlError(f"line {lineno}: tab indentation is not allowed in YAML")
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         content = cleaned[indent:]
-        if content.startswith("- "):
+        if content == "-" or content.startswith("- "):
             # Skip sequence items inside nested sections not validated by key allow-lists.
             continue
-        if ":" not in content:
-            raise _SimpleYamlError(f"line {lineno}: expected 'key: value'")
-        key, rest = content.split(":", 1)
-        key = key.strip().strip("'\"")
+        try:
+            key_raw, rest = _split_yaml_kv(content)
+        except _SimpleYamlError as exc:
+            raise _SimpleYamlError(f"line {lineno}: {exc}") from exc
+        key = _unquote_yaml_str(key_raw.strip())
         if not key:
             raise _SimpleYamlError(f"line {lineno}: empty mapping key")
+
         while len(stack) > 1 and indent <= stack[-1][0]:
             stack.pop()
-        parent = stack[-1][1]
+        top = stack[-1]
+        if top[1] is None:
+            top[1] = indent
+        elif indent != top[1]:
+            raise _SimpleYamlError(
+                f"line {lineno}: inconsistent indentation (expected {top[1]}, got {indent})"
+            )
+
+        parent = top[2]
         rest = rest.strip()
-        if not rest:
+        if rest in ("|", ">", "|-", ">-", "|+", ">+"):
+            parent[key] = ""
+            block_scalar_indent = indent
+        elif not rest:
             child: dict = {}
             parent[key] = child
-            stack.append((indent, child))
+            stack.append([indent, None, child])
         else:
             parent[key] = _parse_simple_scalar(rest)
     return root

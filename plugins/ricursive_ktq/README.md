@@ -1,6 +1,6 @@
-# ricursive_ktq -- Ricursive (`RicursiveForCausalLM`) KTQ architecture plugin (ABI 46)
+# ricursive_ktq -- Ricursive (`RicursiveForCausalLM`) KTQ architecture plugin (ABI 47)
 
-Output plugin: `architectures/ricursive_ktq.so` (Plugin ABI 46).
+Output plugin: `architectures/ricursive_ktq.so` (Plugin ABI 47).
 
 Serves `RicursiveForCausalLM` (`ricursiveAI/Ripple-65B-Preview`) and its `DFlash2DraftModel` drafter in BF16 and KTQ (`mad`) across TP1, TP2, and TP4:
 

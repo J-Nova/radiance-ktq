@@ -4,13 +4,24 @@
 # Built in radiance's tree, or standalone against an installed radiance:
 #   cmake -S libr4d_hy4flash -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 if(NOT COMMAND rad_add_plugin)
-  cmake_minimum_required(VERSION 3.21)
+  cmake_minimum_required(VERSION 3.24)
   project(libr4d_hy4flash LANGUAGES CXX HIP)
-  find_package(radiance REQUIRED)
+  find_package(radiance 47 REQUIRED)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
+if(DEFINED KTQ_OOT_GFX12_TARGETS AND KTQ_OOT_GFX12_TARGETS)
+  set(R4D_GPU_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
+else()
+  rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
+  if(NOT R4D_GPU_TARGETS AND DEFINED CMAKE_HIP_ARCHITECTURES AND CMAKE_HIP_ARCHITECTURES)
+    foreach(_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+      if(_arch MATCHES "^gfx12")
+        list(APPEND R4D_GPU_TARGETS "${_arch}")
+      endif()
+    endforeach()
+  endif()
+endif()
 if(NOT R4D_GPU_TARGETS)
   message(STATUS
     "libr4d_hy4flash: RDNA4 (gfx12xx) only, and this build targets ${RAD_GPU_TARGETS} -- not built")

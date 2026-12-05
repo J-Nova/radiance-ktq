@@ -1,0 +1,7 @@
+.git
+build
+build-*
+oot-plugins
+__pycache__
+*.pyc
+.pytest_cache

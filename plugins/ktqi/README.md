@@ -1,6 +1,6 @@
 # ktqi -- KTQ linears and token embeddings on RDNA4 (gfx12)
 
-Output plugin: `kernels/ktqi.so` (Plugin ABI 46, interface version 6, `common/ktqimport/include/ktqi_abi.h`).
+Output plugin: `kernels/ktqi.so` (Plugin ABI 47, interface version 7, `common/ktqimport/include/ktqi_abi.h`).
 
 One codebook: **mad**.
 
@@ -16,9 +16,9 @@ Rows of the op `ktqi_dense` (radiance picks the path by the launch's real rows a
 |-----|-----|--------------|
 | `ktqi_gemm_nt` | f16 / bf16 | the f16 WMMA kernel. Below 512 rows it is the whole linear; from 512 rows a two-pass prefill (T2: the decoded plane once per launch). |
 | `ktqi_gemm_nt_a8` | `a8t`, `a8g128`, `a8g256`, `a8g512`, `a8g1024` | the A8 path from 129 real rows: rows rotated and quantised to int8 once (actq), the trellis decoded once per column chunk into an int8 plane (wdec8), then radiance's i8a8 GEMM. Below 129 rows it falls back to the f16 row. mad at `a8g128` with 1 to 8 rows takes the byte-sum GEMV (`ktqi_mad.hip.h`). |
-| `ktqi_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 6): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
-| `ktqi_rerank` | (head) | logit rerank against an ktqi head for the drafter's candidates (up to 256 a row). |
-| `embed_ktqi_gather` / `ref_embed_ktqi` | (token table) | the token embedding gathered from an ktqi trellis table: device row and host row (the reference). |
+| `ktqi_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 7): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
+| `ktqi_rerank` | (head) | logit rerank against a ktqi head for the drafter's candidates (up to 256 a row). |
+| `embed_ktqi_gather` / `ref_embed_ktqi` | (token table) | the token embedding gathered from a ktqi trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
 INT8 VERIFY (opt-in, default off; tuning notes and measurements: `docs/PERFORMANCE.md`): with `KTQI_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
@@ -35,16 +35,15 @@ Per-weight activation modes come from the container's `ktq.act.<weight>` key (`c
 
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
-ABI 46 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
+ABI 47 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
 
 ## MoE: routed experts (`moe_ktq_gate_up`, `moe_ktq_down`)
 
 The gate/up and the down projection of a routed mixture of experts whose weights are ktqi records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `ktqquant` / `ktqimport` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`common/ktqimport/include/ktqi_moe_abi.h` (interface version 5): radiance-exl3's two ops (routing by `sorted_tok` /
-`expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
-(ktq/include/ktq_abi.h) -- the `dtype` slot carries the format's rate (ktqi_rate_parse; a stock value is refused),
+`common/ktqimport/include/ktqi_moe_abi.h` (interface version 6): radiance-exl3's two ops (routing by `sorted_tok` /
+`expert_offset`, one weight TABLE a plane a parity class, `h_rot`) -- the `dtype` slot carries the format's rate (ktqi_rate_parse; a stock value is refused),
 `codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the ktqi libraries load into one registry.
 
 | row | domain | what it does |
@@ -65,7 +64,7 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
 - **Numerics.** A row's arithmetic is the dense linear's (`rotate128`, one WMMA a 16 k ascending, `epilogue_block`).
   Against the host reference the device is within rounding, not byte-identical (the rotation's single rounding, WMMA sum
   order): `test_moe` bounds `h` at max |ref| / 256 and `y` at one bf16 ulp of the largest output (max |ref| / 128).
-- **Not carried over from the ktqr4d MoE library** (each would be its own port): the `a_rot = 1` form
+- **Not carried over from the exl3r4d MoE library** (each would be its own port): the `a_rot = 1` form
   (`moe_ktq_prep_gu` writes it; the rows refuse `a_rot = 1`), the fused `moe_ktq_gate_up_down`, the `_mod4` four-class
   forms and classes of different width (the intra-expert width split for TP2 / TP4), the persistent / counter launches,
   the staged K loops, and the T2 two-pass form for long runs. `bi` and `xring` exist in the shared schema; the rows refuse a nonzero value.
@@ -125,7 +124,7 @@ then needs no change (its cases name the codebook once, in `moe_fixture.h`).
 ## Build
 
 ```
-cmake -S . -B build-ktqi -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 46> -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF
+cmake -S . -B build-ktqi -G Ninja -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-ktqi -j
 ```
 
@@ -138,8 +137,7 @@ left out and the host tests still build. `KTQI_BUILD_ID` sets the build id the p
   `ktqi_slot_test`, `ktqi_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers
   stubbed), `ktqi_rerank_host_test`, `embed_ktqi_test` (the embedding host rows against the oracle, bit for bit, mad),
   `ktqi_moe_host_test` (the routed-expert reference against the oracle's whole-weight decode in double; table forms,
-  classes, the `h_rot` pair, the zero rule; the limit; the refusals), and `ktqi_moe_schema_test` (built automatically
-  when the installed SDK prefix provides `ref-headers/ktq_abi.h`).
+  classes, the `h_rot` pair, the zero rule; the limit; the refusals), and `ktqi_moe_schema_test`.
 - Device (a gfx12 card): `ctest --test-dir build-ktqi -L gpu --output-on-failure` -- `ktqi_gpu_test`, `ktqi_twopass`
   (and `ktqi_twopass_nofuse`, the A8 path's two passes), `ktqi_ks`, `ktqi_r16`, `ktqi_aq`, `ktqi_rerank`,
   `embed_ktqi_gpu_test`, `ktqi_moe` (the routed-expert rows against the host reference on synthetic experts:

@@ -43,7 +43,15 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-def detect_prev_tag(repo: Path, head_ref: str = "HEAD") -> str:
+def detect_prev_tag(repo: Path, head_ref: str = "HEAD", exclude_tag: str = "") -> str:
+    # Check if head_ref itself already carries a matching tag; if so, walk from its parent.
+    exact = subprocess.run(
+        ["git", "-C", str(repo), "describe", "--tags", "--exact-match", head_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    search_ref = f"{head_ref}^" if (exact.returncode == 0 and (not exclude_tag or exact.stdout.strip() == exclude_tag)) else head_ref
     res = subprocess.run(
         [
             "git",
@@ -56,7 +64,7 @@ def detect_prev_tag(repo: Path, head_ref: str = "HEAD") -> str:
             "ktq-*",
             "--match",
             "exl3-*",
-            head_ref,
+            search_ref,
         ],
         capture_output=True,
         text=True,
@@ -179,7 +187,7 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv[1:])
 
     repo = Path(args.repo).resolve()
-    prev_tag = args.prev_tag or detect_prev_tag(repo, args.head)
+    prev_tag = args.prev_tag or detect_prev_tag(repo, args.head, exclude_tag=args.version)
     text = render_notes(
         repo=repo,
         version=args.version,
