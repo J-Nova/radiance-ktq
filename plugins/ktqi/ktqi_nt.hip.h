@@ -503,7 +503,7 @@ ktqi_gemm_nt_kernel(KtqiGemm q) {
 }
 
 
-// INT8 VERIFY (opt-in, KTQI_INT8_VERIFY=1; nt.c): a8g128 launches of KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows
+// INT8 VERIFY (the declaration's int8_verify parameter; nt.c): a8g128 launches of KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows
 // (17 .. 128: the slab form's grid, MT 2 .. 4) on the A8 path's int8 rows instead of nt_pass's f16 rows. Each row
 // quantised once a 128-feature block as ktqi_a8_actq does (rotate128 with suh / suh.1, the block's absmax, int8): a
 // producer's AQ planes (the int8 form), else ktqi_nt_prep8_kernel's (rows of KTQI_A8_ROW_BYTES(K) in the region). The

@@ -1890,31 +1890,6 @@ static void test_ktq_dual_read_compat() {
         assert(rad_fake::count_op(b, KTQI_OP_NT) == 2);
     }
 
-    /* 4. Environment fallback: KTQI_INT8_VERIFY > EXL3I_INT8_VERIFY */
-    {
-        const char* prev_k = std::getenv("KTQI_INT8_VERIFY");
-        const char* prev_e = std::getenv("EXL3I_INT8_VERIFY");
-        const bool had_k = prev_k != nullptr, had_e = prev_e != nullptr;
-        const std::string sv_k = had_k ? prev_k : "", sv_e = had_e ? prev_e : "";
-
-        unsetenv("KTQI_INT8_VERIFY");
-        unsetenv("EXL3I_INT8_VERIFY");
-        assert(ktqi_int8_verify_env() == 0);
-
-        setenv("EXL3I_INT8_VERIFY", "1", 1);
-        assert(ktqi_int8_verify_env() == 1);
-
-        setenv("KTQI_INT8_VERIFY", "0", 1);
-        assert(ktqi_int8_verify_env() == 0);
-
-        setenv("KTQI_INT8_VERIFY", "1", 1);
-        unsetenv("EXL3I_INT8_VERIFY");
-        assert(ktqi_int8_verify_env() == 1);
-
-        if (had_k) setenv("KTQI_INT8_VERIFY", sv_k.c_str(), 1); else unsetenv("KTQI_INT8_VERIFY");
-        if (had_e) setenv("EXL3I_INT8_VERIFY", sv_e.c_str(), 1); else unsetenv("EXL3I_INT8_VERIFY");
-    }
-
     /* 5. C99 decoder oracle (ktq_decode.c + ktqi_decode.c) basic invariants */
     {
         assert(ktq_half_to_float(ktq_half_from_double(1.5)) == 1.5f);
@@ -1943,7 +1918,51 @@ static void test_ktq_dual_read_compat() {
     std::printf("  -> OK\n");
 }
 
+/* ktq_kernel_opts.h: the rules behind the model's kernel options -- the survey's mean rate, qwen35_ktq's automatic
+ * int8_verify (on to its row's bpw), qwen4_ktq's default (on), every other plugin's (off), and the options a declare
+ * without a scope reads. */
+static void test_kernel_opts_rules() {
+    using namespace rad::ktq;
+    KtqKoptSurvey sv;
+    assert(sv.weights == 0 && sv.bpw() == 0.0);
+    KtqKernelOpts o = ktq_kernel_opts_from(sv, "qwen35_ktq");
+    assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* nothing surveyed: the default, off */
+    sv.add(64, 1024, 512);    /* K4 */
+    sv.add(96, 1024, 512);    /* K6: mean 5.0 */
+    assert(sv.weights == 2 && sv.bpw() == 5.0);
+    const double cap = ktq_kopt_defaults("qwen35_ktq").int8_verify_max_bpw;
+    assert(cap > 5.0 && cap < 6.0);
+    o = ktq_kernel_opts_from(sv, "qwen35_ktq");
+    assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* 5.00 bpw: on */
+    o = ktq_kernel_opts_from(sv, "gemma4_ktq");
+    assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* the "*" row: no rule, off */
+    o = ktq_kernel_opts_from(sv, "qwen4_ktq");
+    assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* qwen4_ktq: on, whatever the rates */
+    sv.add(96, 4096, 512);    /* more K6: mean 5.67 */
+    assert(sv.bpw() > cap);
+    o = ktq_kernel_opts_from(sv, "qwen35_ktq");
+    assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* past the cap: off */
+    assert(ktq_kernel_opts_from(sv, "qwen4_ktq").int8_verify == 1);
+    assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "qwen4_ktq").int8_verify == 1);
+    /* the scope: the helpers read the scoped options, and the "*" row's outside it */
+    KtqKernelOpts on;
+    on.int8_verify = 1;
+    {
+        KtqKernelOptsScope scope(&on);
+        assert(ktq_kernel_opts().int8_verify == 1 && ktq_aq_min_rows() == KTQI_AQ_I8V_MIN_ROWS);
+    }
+    assert(ktq_kernel_opts().int8_verify == 0 && ktq_aq_min_rows() == KTQI_AQ_MIN_ROWS);
+    /* no environment variable moves it any more */
+    setenv("KTQI_INT8_VERIFY", "1", 1);
+    setenv("EXL3I_INT8_VERIFY", "1", 1);
+    assert(ktq_kernel_opts().int8_verify == 0 && ktq_kernel_opts_from(sv, "qwen35_ktq").int8_verify == 0);
+    unsetenv("KTQI_INT8_VERIFY");
+    unsetenv("EXL3I_INT8_VERIFY");
+    std::printf("kernel options rules: ok\n");
+}
+
 int main() {
+    test_kernel_opts_rules();
     test_decl_ktq_weight_span_col();
     test_decl_ktq_weight_span_row_parts();
     test_moe_ktqi_ungated();

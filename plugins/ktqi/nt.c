@@ -273,21 +273,15 @@ static int act_a8g128(const RadArgs* a) {
 static int mad_gemv_on(const RadArgs* a) {
     return act_a8g128(a) && ktqi_pins[KTQI_PIN_MAD_GEMV_OFF] == 0;
 }
-/* INT8 VERIFY (opt-in, default off): KTQI_INT8_VERIFY=1 takes a mad a8g128 launch of KTQI_AQ_I8V_MIN_ROWS ..
- * KTQI_KS_MAX_ROWS rows (the speculative verify past 16 rows: nt_pass's staged-slab form) onto the A8 path's int8 rows
- * (ktqi_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: int8 activations, so another output than off. At 2 ..
- * 16 rows nt_pass's decode form stays (nt_pass_i8 at one tile was no faster there: ktqi_nt.hip.h). Read once; the test
- * pin KTQI_PIN_INT8_VERIFY overrides it (1 on, 2 off). */
+/* INT8 VERIFY: a declaration with int8_verify = 1 (ktqi_abi.h version 8: the architecture's choice for the model) takes
+ * a mad a8g128 launch of KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows (the speculative verify past 16 rows: nt_pass's
+ * staged-slab form) onto the A8 path's int8 rows (ktqi_nt.hip.h nt_pass_i8) instead of nt_pass's f16 rows: int8
+ * activations, so another output than with 0. At 2 .. 16 rows nt_pass's decode form stays (nt_pass_i8 at one tile was
+ * no faster there: ktqi_nt.hip.h). The test pin KTQI_PIN_INT8_VERIFY overrides the parameter (1 on, 2 off). */
 _Static_assert(KTQI_AQ_I8V_MIN_ROWS > KTQI_AQ_XB_MAX_ROWS, "INT8 VERIFY's rows start past the decode band's (form xb)");
-static int int8_verify_on(void) {
-    static int env = -1;
-    int v = __atomic_load_n(&env, __ATOMIC_RELAXED);
-    if (v < 0) {
-        v = ktqi_int8_verify_env();
-        __atomic_store_n(&env, v, __ATOMIC_RELAXED);
-    }
+static int int8_verify_on(const RadArgs* a) {
     const int64_t pin = ktqi_pins[KTQI_PIN_INT8_VERIFY];
-    return pin == 1 ? 1 : pin == 2 ? 0 : v;
+    return pin == 1 ? 1 : pin == 2 ? 0 : rad_param_geti(a->p, a->n_p, "int8_verify", 0) != 0;
 }
 /* The most rows the GEMV takes by itself (no producer's rows: it quantises them in a pre-pass, a second launch) at rate
  * m / 16 on N output rows; 0: nt_pass. Past K2 a trunk shape's pre-pass costs more than the GEMV saves over nt_pass's DOT
@@ -319,7 +313,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     /* version 4: a mad a8g128 launch of 1 .. KTQI_AQ_XB_MAX_ROWS rows reads aq in form xb (the GEMV's rows) */
     const int aq_xb = aq_on && cb == KTQI_CB_MAD && kind == KTQ_ACT_A8G && q.g.T <= KTQI_AQ_XB_MAX_ROWS;
     /* INT8 VERIFY: from KTQI_AQ_I8V_MIN_ROWS rows below the A8 threshold aq is the int8 form, read by nt_pass_i8 */
-    const int aq_i8 = aq_on && !aq_xb && int8_verify_on() && cb == KTQI_CB_MAD && act_a8g128(a) && !q.r16 &&
+    const int aq_i8 = aq_on && !aq_xb && int8_verify_on(a) && cb == KTQI_CB_MAD && act_a8g128(a) && !q.r16 &&
                       q.g.T >= KTQI_AQ_I8V_MIN_ROWS && q.g.T < a8_min_rows() && q.g.T <= KTQI_KS_MAX_ROWS;
     if (aq_on && !aq_xb && !aq_i8 && (kind != KTQ_ACT_A8G || q.g.T < a8_min_rows() || q.r16))   /* R16: no A8 path to read it */
         return RAD_E_SHAPE;
@@ -398,7 +392,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         }
     }
     if (!q.g.xr) return RAD_E_INVAL;
-    q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on() && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
+    q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on(a) && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
            q.g.T <= KTQI_KS_MAX_ROWS;
     if (cb == KTQI_CB_MAD) return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
     return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */

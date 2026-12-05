@@ -895,6 +895,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     KtqActScope act_scope(meta, QWEN4_KTQ_ARCH_ID);
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
+    /* the model's kernel options (ktq_kernel_opts.h): qwen4_ktq's row for every build of this source (int8_verify on),
+     * read by the shared helpers below */
+    const KtqKernelOpts kopts = ktq_kernel_opts_build(b, "qwen4_ktq", !ctx->shape_probe && ctx->rank == 0);
+    KtqKernelOptsScope kopts_scope(&kopts);
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};

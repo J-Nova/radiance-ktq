@@ -577,6 +577,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
     Geom&  g  = m.g;
     Names& nm = m.nm;
+    /* the model's kernel options (ktq_kernel_opts.h), from the trunk's dense weights: read by the shared helpers below */
+    const KtqKernelOpts kopts = ktq_kernel_opts_build(
+        b, QWEN35_KTQ_TAG, (int)g.n_layer,
+        { "blk.%d.attn_qg.weight", "blk.%d.attn_k.weight", "blk.%d.attn_v.weight", "blk.%d.attn_output.weight",
+          "blk.%d.ssm_qkv.weight", "blk.%d.ssm_z.weight", "blk.%d.ssm_ab.weight", "blk.%d.ssm_out.weight",
+          "blk.%d.ffn_gate_up.weight", "blk.%d.ffn_down.weight" },
+        [&](const char* pattern, int l) { return nm.f(pattern, l); }, !ctx->shape_probe && ctx->rank == 0);
+    KtqKernelOptsScope kopts_scope(&kopts);
 
 #if QWEN35_KTQ_MOE
     /* ---- the routed build: a qwen35moe container whose experts the block reads at

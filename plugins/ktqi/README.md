@@ -1,6 +1,6 @@
 # ktqi -- KTQ linears and token embeddings on RDNA4 (gfx12)
 
-Output plugin: `kernels/ktqi.so` (Plugin ABI 48, interface version 7, `common/ktqimport/include/ktqi_abi.h`).
+Output plugin: `kernels/ktqi.so` (Plugin ABI 48, interface version 8, `common/ktqimport/include/ktqi_abi.h`).
 
 One codebook: **mad**.
 
@@ -16,15 +16,15 @@ Rows of the op `ktqi_dense` (radiance picks the path by the launch's real rows a
 |-----|-----|--------------|
 | `ktqi_gemm_nt` | f16 / bf16 | the f16 WMMA kernel. Below 512 rows it is the whole linear; from 512 rows a two-pass prefill (T2: the decoded plane once per launch). |
 | `ktqi_gemm_nt_a8` | `a8t`, `a8g128`, `a8g256`, `a8g512`, `a8g1024` | the A8 path from 129 real rows: rows rotated and quantised to int8 once (actq), the trellis decoded once per column chunk into an int8 plane (wdec8), then radiance's i8a8 GEMM. Below 129 rows it falls back to the f16 row. mad at `a8g128` with 1 to 8 rows takes the byte-sum GEMV (`ktqi_mad.hip.h`). |
-| `ktqi_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 7): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
+| `ktqi_actq` | (producer side) | the A8 quantiser for up to six consumers of one x (AQ, interface version 8): optional pre stage (rmsnorm, silu_mul, gelu_mul, mul, sigmoid_mul), residual add, packed rows. |
 | `ktqi_rerank` | (head) | logit rerank against a ktqi head for the drafter's candidates (up to 256 a row). |
 | `embed_ktqi_gather` / `ref_embed_ktqi` | (token table) | the token embedding gathered from a ktqi trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
-INT8 VERIFY (opt-in, default off; tuning notes and measurements: [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)): with `KTQI_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
+INT8 VERIFY (the declaration's `int8_verify` parameter, chosen per model by the architecture plugin: `common/ktq_arch/ktq_kernel_opts.h`; tuning notes and measurements: [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)): with it on a mad `a8g128` launch of 17 to 128 rows
 (the speculative verify at 3..16 sequences, short prompts) runs on the A8 path's int8 rows (`nt_pass_i8`: iu8 WMMA, the A8
 path's int sums, folded exactly a 128-feature block; the producers' AQ planes from 17 rows) instead of the f16 row -- int8
-activations, so another output. Unset, nothing changes (`test_ks` checks both).
+activations, so another output. Off, nothing changes (`test_ks` checks both).
 
 Codebook: **mad** (IQR's computed code on the int8 grid, byte-sum form; the linears, the A8 path and the token table). Any other
 codebook name is refused by name (`RAD_E_DTYPE` at the op's parse, `RAD_E_FORMAT` at the encoding

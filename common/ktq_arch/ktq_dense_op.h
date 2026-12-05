@@ -5,6 +5,7 @@
 #include "ktq_act.h"
 #include "ktqi_abi.h"   /* AQ: ktqi_actq's operands, KTQI_AQ_* */
 #include "ktqi_rerank.h"
+#include "ktq_kernel_opts.h"   /* the model's kernel options (int8_verify) */
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -398,11 +399,10 @@ inline bool ktq_aq_weight(const KtqDenseWeight& w) {
 inline bool ktq_aq_enabled() { return !ktq_test_pins().aq_off; }
 /* The decode band's AQ (form xb, mad consumers). */
 inline bool ktq_aq_xb_enabled() { return !ktq_test_pins().aq_xb_off; }
-/* ktqi's A8 threshold (ktqi_abi.h); under INT8 VERIFY (KTQI_INT8_VERIFY, opt-in) ktqi reads the int8 form from
- * KTQI_AQ_I8V_MIN_ROWS rows, so the sites issue from there */
+/* ktqi's A8 threshold (ktqi_abi.h); with the model's int8_verify option (ktq_kernel_opts.h) ktqi reads the int8 form
+ * from KTQI_AQ_I8V_MIN_ROWS rows, so the sites issue from there -- the same option decl_ktq_proj gives every consumer */
 inline int64_t ktq_aq_min_rows() {
-    static const bool i8v = ktqi_int8_verify_env() != 0;
-    return i8v ? KTQI_AQ_I8V_MIN_ROWS : KTQI_AQ_MIN_ROWS;
+    return ktq_kernel_opts().int8_verify ? KTQI_AQ_I8V_MIN_ROWS : KTQI_AQ_MIN_ROWS;
 }
 
 /* The row buffer every site shares (u8 [max_tok, width]), declared by the first site that turns on: a container AQ
@@ -610,10 +610,11 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
             RAD_STR("rate", wt.rate),
             RAD_STR("codebook", wt.cb_name),
             RAD_STR("act", wt.act),         /* ktqi_abi.h: every declaration, f16 included */
+            RAD_INT("int8_verify", ktq_kernel_opts().int8_verify),   /* version 8: the model's kernel options */
             RAD_INT("aq_plane", aq_plane),
             RAD_INT("aq_planes", aq ? site->planes : 0)
         };
-        rad_op op = rad_decl_op(b, kKtqiDenseOp, params, aq ? 8 : 6, wts.data(), (int)wts.size());
+        rad_op op = rad_decl_op(b, kKtqiDenseOp, params, aq ? 9 : 7, wts.data(), (int)wts.size());
         if (!op) return 0;
         /* with aq the rows `a` names are the site's input (KtqAq::rows): read for its row count only */
         if (aq && site->aq_xb) return rad::arch::rw(b, op, { in_act, site->aq, site->aq_xb, site->x }, { out_act });
