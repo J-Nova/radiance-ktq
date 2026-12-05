@@ -38,8 +38,9 @@ models:
     ngram-placement: ram
     # Speculation:
     #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
-    #     uses explicit DFlash2 settings below (also pass `-e KTQI_INT8_VERIFY=1`
-    #     on pure-KTQ containers for faster 8-token verify).
+    #     uses explicit DFlash2 settings below (INT8 VERIFY, the faster 8-token
+    #     verify, is on by default for Qwen4; configurable through radiance
+    #     plugin-options once they land).
     #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
     num-speculative-tokens: 7
     draft-coupling: on

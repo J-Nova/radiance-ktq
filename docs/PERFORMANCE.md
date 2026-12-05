@@ -1,8 +1,8 @@
 # Historical: ktqi Dense Kernel Performance Notes (PR #53, Radiance 2.4.1)
 
-> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.x`). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
+> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` accepted as a fallback); since `KTQI_IFACE_VERSION` 8 neither variable is read: the architecture plugin chooses INT8 VERIFY per model (kernel options, below). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
 
-This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the `KTQI_INT8_VERIFY` tuning switch.
+This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the INT8 VERIFY tuning switch.
 The RX 9070 XT section below measures Qwen3.8-27B EXL3-V3 (host-embed files) on one RX 9070 XT (`gfx1201`, 16 GB) at 2.00 and 3.00 bpw (`radiance 2.4.1`, medians of two interleaved passes vs `main` `6e3f284`).
 The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 and TP2 across 2.00 to 6.00 bpw up to 128k context; TP4 dense sweeps remain unmeasured here.
 
@@ -14,7 +14,8 @@ The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 a
 | 17..128 | staged-slab form, K-split (f16 rows; one workgroup row to 64 rows, two above; 2 / 3 tiles a row at 17..48) | DFlash2 verify at 3+ sequences, short prompts |
 | 129+ | A8 path (int8 activations, fused two-pass GEMM) | prefill (was 512+ on main) |
 
-`KTQI_INT8_VERIFY=1` (legacy fallback: `EXL3I_INT8_VERIFY=1`) moves the 17..128-row launches onto int8 rows (below). Nothing else is configurable.
+INT8 VERIFY moves the 17..128-row launches onto int8 rows; the architecture plugin chooses it per model (below). Nothing
+is configurable from the environment.
 
 ## Speed on the RX 9070 XT (V3 2.00 unless noted; step time ratio, lower = faster)
 
@@ -84,10 +85,27 @@ Measured as whole-model KL vs bf16 on 642 documents (737,597 scored positions), 
 - Regression probes (image prompt, 8k / 14k needle, DFlash2 fixed probe, greedy decode) pass; greedy texts diverge only at
   near-ties (top-2 logprob gap <= 0.09), as `main` does between DFlash2 on and off.
 
-## `KTQI_INT8_VERIFY` (opt-in, default off; legacy alias `EXL3I_INT8_VERIFY`)
+## INT8 VERIFY (chosen per model: kernel options)
 
 Runs the 17..128-row launches (speculative verify at 3+ sequences) on int8 activations, folded exactly per 128-feature block.
-Unset, outputs are byte-identical to the default path (`test_ks` checks both).
+Off, outputs are byte-identical to the f16 verify rows (`test_ks` checks both).
+
+It is a kernel option of the model (`common/ktq_arch/ktq_kernel_opts.h`), one row a plugin in its defaults table:
+
+| plugin | INT8 VERIFY |
+|---|---|
+| `qwen35_ktq` (Qwen3.5 / 3.6 / 3.8 dense) | automatic: on when the mean rate of the container's dense trunk weights is at most 5.1 bpw (the measurements below) |
+| `qwen4_ktq` (qwen4exp / qwen4moe / qwen4) | on (the DFlash2 serving configuration of Qwen4-35B-A3B) |
+| every other plugin | off |
+
+At load the plugin surveys the rates from the entries' own encodings (nothing is stored in the file) and notes the outcome
+on stderr (`radiance: qwen35_ktq: note: kernel options: 4.xxx bpw over N surveyed weight(s); int8_verify on (automatic; on to
+5.10 bpw)`). The
+choice reaches `ktqi_dense` as the `int8_verify` parameter of every declaration and sets the row count the AQ producers
+issue from, so producer and consumers agree (`KTQI_IFACE_VERSION` 8). **`KTQI_INT8_VERIFY` / `EXL3I_INT8_VERIFY` are gone:**
+no environment variable moves it; per-model values will come from radiance's plugin options (`plugin-options:` in
+radiance.yaml) once radiance has them. The same struct is where later per-model kernel settings (K split, slab tiles,
+routed-expert scheduling) get their value and defaults row.
 
 Quality: whole-model KL vs bf16 on 642 documents (737,597 scored positions), switch on vs the default f16 verify rows, every
 row pushed through the 17..64-row (T 64) or 65..128-row (T 128) verify kernels. Qwen3.8-27B EXL3-V3, host-embed files.
@@ -127,7 +145,7 @@ pays.
 | 5 | 1.01 | 0.98 | 0.95 | 0.87 | 0.81 | 32 rows (worth it from 64) |
 | 6 | 1.00 | 0.99 | 0.99 | 0.93 | 0.88 | 32 rows (worth it from 64) |
 
-Guidance: **set it for files up to 5.00 bpw, leave it unset at 6.00.** At 2.00 .. 3.00 the switch is free or nearly (<= +0.4 %
+Guidance, and qwen35_ktq's automatic rule: **on for files up to 5.00 bpw, off at 6.00.** At 2.00 .. 3.00 the switch is free or nearly (<= +0.4 %
 KL for x0.85-0.88 steps); at 4.00 it trades ~+1 % KL for x0.87-0.91; at 5.00 +4-5 % relative KL, which is ~1e-4 absolute, for
 x0.85-0.94; at 6.00 it costs +13-15 % relative KL for x0.92-0.99.
 
