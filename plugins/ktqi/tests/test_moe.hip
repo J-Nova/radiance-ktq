@@ -3,9 +3,10 @@
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K]
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
 //     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
-//      --rate: both projections of every bench shape at rate K instead of the shape's own)
+//      --rate: both projections of every bench shape at rate K instead of the shape's own;
+//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -1514,6 +1515,7 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
 static std::vector<std::string> BENCH_SHAPES;   // --shapes: name substrings (empty: every shape)
 static std::vector<int64_t> BENCH_TOKENS;       // --tokens (empty: the default lengths)
 static int BENCH_RATE = 0;                       // --rate: m (16 K) for both projections (0: the shape's own)
+static int BENCH_COLD = 1;                       // --cold: routings a timed loop cycles through (1: the same experts every launch)
 
 static void bench_shape(const BenchShape& sh) {
     Arena war;
@@ -1539,6 +1541,8 @@ static void bench_shape(const BenchShape& sh) {
         RNG = 0x1234567ull + (uint64_t)ntok;
         const Routing rt = make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0);
         const int64_t T = rt.T;
+        std::vector<Routing> rts;   // --cold: the other routings (same T: every token routes top_k rows)
+        for (int c = 1; c < BENCH_COLD; ++c) rts.push_back(make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0));
         std::vector<uint16_t> a((size_t)(ntok * sh.D));
         for (auto& x : a) x = f2bf(rndn());
 
@@ -1587,11 +1591,22 @@ static void bench_shape(const BenchShape& sh) {
         for (int64_t e = 0; e < sh.ne; ++e) live += rt.off[(size_t)e + 1] > rt.off[(size_t)e];
         const int it = ntok <= 16 ? 200 : ntok <= 64 ? 60 : ntok <= 256 ? 30 : 6;
 
-        const double tg0 = time_us([&] { if (launch(PI.gu, g) != RAD_OK) std::exit(3); }, it);
-        const double td0 = time_us([&] { if (launch(PI.dn, d) != RAD_OK) std::exit(3); }, it);
-        const double tp0 = time_us([&] { if (launch(PI.gu, g) != RAD_OK || launch(PI.dn, d) != RAD_OK) std::exit(3); }, it);
+        std::vector<DevOp> gs{g}, ds{d};   // one op pair a routing; the timed loops cycle through them
+        for (const Routing& r2 : rts) {
+            DevOp g2 = g, d2 = d;
+            const RadTensor ts2 = vec_t(ar.up(r2.sorted.data(), (size_t)T * 4), RAD_I32, T);
+            const RadTensor to2 = vec_t(ar.up(r2.off.data(), (size_t)(sh.ne + 1) * 4), RAD_I32, sh.ne + 1);
+            g2.t[(size_t)at_gu->sorted] = ts2; g2.t[(size_t)at_gu->offset] = to2;
+            d2.t[(size_t)at_dn->sorted] = ts2; d2.t[(size_t)at_dn->offset] = to2;
+            gs.push_back(g2); ds.push_back(d2);
+        }
+        size_t ci = 0;
+        auto nxt = [&] { const size_t c = ci; ci = (ci + 1) % gs.size(); return c; };
+        const double tg0 = time_us([&] { if (launch(PI.gu, gs[nxt()]) != RAD_OK) std::exit(3); }, it);
+        const double td0 = time_us([&] { if (launch(PI.dn, ds[nxt()]) != RAD_OK) std::exit(3); }, it);
+        const double tp0 = time_us([&] { const size_t c = nxt(); if (launch(PI.gu, gs[c]) != RAD_OK || launch(PI.dn, ds[c]) != RAD_OK) std::exit(3); }, it);
 
-        if (ntok <= 64) {
+        if (ntok <= 64 && BENCH_COLD == 1) {
             DevOp g1 = g, d1 = d;
             g1.p.push_back(RAD_INT("chain", 1));
             d1.p.push_back(RAD_INT("chain", 1));
@@ -1605,7 +1620,7 @@ static void bench_shape(const BenchShape& sh) {
             std::snprintf(c1t, sizeof c1t, "%.0f", ntok * 1e6 / tp1);
             std::printf("%4lld %5lld %4d | %8.1f %8.1f %8.1f %9.0f | %8s %8s %8s %9s\n",
                         (long long)ntok, (long long)T, live, tg0, td0, tp0, ntok * 1e6 / tp0, c1g, c1d, c1p, c1t);
-        } else {
+        } else {   // chained timings: hot routing only (n/a with --cold)
             std::printf("%4lld %5lld %4d | %8.1f %8.1f %8.1f %9.0f | %8s %8s %8s %9s\n",
                         (long long)ntok, (long long)T, live, tg0, td0, tp0, ntok * 1e6 / tp0, "n/a", "n/a", "n/a", "n/a");
         }
@@ -1621,6 +1636,7 @@ static void run_bench() {
     std::printf("KTQI_MOE_MODE: %s\n", (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
     std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
+    std::printf("routings cycled a timed loop: %d%s\n", BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "");
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
@@ -1661,7 +1677,7 @@ static void run_bench() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K]] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;
@@ -1687,6 +1703,9 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--rate") && i + 1 < argc) {
             BENCH_RATE = ktqi_rate_parse(argv[++i]);
             if (BENCH_RATE < 0) { std::fprintf(stderr, "--rate %s: not a ktqi rate\n", argv[i]); return 2; }
+        } else if (!std::strcmp(argv[i], "--cold") && i + 1 < argc) {
+            BENCH_COLD = std::atoi(argv[++i]);
+            if (BENCH_COLD < 1) { std::fprintf(stderr, "--cold %s: want N >= 1\n", argv[i]); return 2; }
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
