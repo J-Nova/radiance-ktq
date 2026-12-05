@@ -1584,12 +1584,12 @@ class KtqRecipeCheckTest(unittest.TestCase):
 
     def test_qwen35_dense_mlp_mtp_stems_strict_and_option_validation(self):
         recipe_text = "\n".join([
-            "blk.*.ffn_gate_up.weight ktqi src=lvl codebook=mad rate=4.0",
+            "blk.*.ffn_gate_up.weight ktqi src=lvl codebook=mad rate=4",
             "blk.*.ffn_down.weight    ktqi src=lvl codebook=mad rate=4.25",
-            "mtp.mlp_gate.weight      ktqi src=lvl codebook=mad",
-            "mtp.mlp_up.weight        ktqi src=lvl codebook=mad",
-            "mtp.mlp_down.weight      ktqi src=lvl codebook=mad",
-            "mtp.fc.weight            ktqi src=lvl codebook=mad",
+            "mtp.mlp_gate.weight      ktqi src=lvl codebook=mad rate=0.5",
+            "mtp.mlp_up.weight        ktqi src=lvl codebook=mad rate=0.125",
+            "mtp.mlp_down.weight      ktqi src=lvl codebook=mad rate=8",
+            "mtp.fc.weight            ktqi src=lvl codebook=mad rate=0.875",
             "output_norm.weight       cast  dtype=f32",
         ]) + "\n"
         level = [
@@ -1638,8 +1638,16 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertFalse(fail_data["ok"])
             self.assertEqual(fail_data["untaken_ckpt"], ["extra.unmapped.weight"])
 
-            # Invalid rate (not a 1/8 step), invalid rows, and invalid strict_stamp are refused.
+            # Invalid rate (non-canonical spelling, out of range, or not a 1/8 step),
+            # invalid rows, and invalid strict_stamp are refused.
             for bad_line in (
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=4.0\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=1.0\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=8.0\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=4.250\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=0\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=0.0625\n",
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=8.125\n",
                 "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=4.1\n",
                 "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rows=bad\n",
                 "blk.*.ffn_down.weight ktqi src=lvl codebook=mad strict_stamp=2\n",
@@ -1648,6 +1656,158 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 bad_rec.write_text(bad_line, encoding="utf-8")
                 res_bad = _run_cli("--validate-only", str(bad_rec))
                 self.assertNotEqual(res_bad.returncode, 0, f"expected refusal for {bad_line!r}")
+
+    def test_qwen4exp_arch_hy4_ktq_stems_and_gemma4_ple_model_proj(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. --arch qwen4exp resolves to qwen35 layout.
+            q4_rec = Path(tmp) / "q4exp.recipe"
+            q4_rec.write_text("blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=0.5\n", encoding="utf-8")
+            lvl, ckpt = _write_pair(
+                tmp,
+                [
+                    "model.language_model.layers.0.mlp.down_proj.trellis",
+                    "model.language_model.layers.0.mlp.down_proj.suh",
+                    "model.language_model.layers.0.mlp.down_proj.svh",
+                ],
+                [],
+            )
+            res_q4 = _run_cli("--arch", "qwen4exp", "--strict", "--json", "--recipe", str(q4_rec), lvl, ckpt)
+            self.assertEqual(res_q4.returncode, 0, res_q4.stderr + res_q4.stdout)
+            self.assertEqual(json.loads(res_q4.stdout)["layout"], "qwen35")
+
+            # 2. hy4 refuses trunk dense ktqi stems (only routed experts use ktqi in hyv4flash).
+            hy4_bad = Path(tmp) / "hy4_bad_ktqi.recipe"
+            hy4_bad.write_text("blk.*.attn_q_a.weight ktqi src=lvl codebook=mad\n", encoding="utf-8")
+            hy4_dir = Path(tmp) / "hy4_case"
+            hy4_dir.mkdir()
+            h_lvl, h_ckpt = _write_pair(str(hy4_dir), [], [])
+            res_hy4 = _run_cli("--arch", "hy4", "--recipe", str(hy4_bad), h_lvl, h_ckpt)
+            self.assertNotEqual(res_hy4.returncode, 0)
+            self.assertIn("not one the mapping knows", res_hy4.stderr)
+
+            # 3. gemma4 accepts ple_gate, ple_proj, and ple_model_proj under ktqi.
+            g4_rec = Path(tmp) / "g4_ple.recipe"
+            g4_rec.write_text(
+                "blk.*.ple_gate.weight   ktqi src=lvl codebook=mad rate=0.75\n"
+                "blk.*.ple_proj.weight   ktqi src=lvl codebook=mad rate=0.75\n"
+                "ple_model_proj.weight   ktqi src=lvl codebook=mad rate=4\n",
+                encoding="utf-8",
+            )
+            g4_dir = Path(tmp) / "g4_case"
+            g4_dir.mkdir()
+            g_lvl, g_ckpt = _write_pair(
+                str(g4_dir),
+                [
+                    "model.language_model.layers.0.per_layer_input_gate.trellis",
+                    "model.language_model.layers.0.per_layer_input_gate.suh",
+                    "model.language_model.layers.0.per_layer_input_gate.svh",
+                    "model.language_model.layers.0.per_layer_projection.trellis",
+                    "model.language_model.layers.0.per_layer_projection.suh",
+                    "model.language_model.layers.0.per_layer_projection.svh",
+                    "model.language_model.per_layer_model_projection.trellis",
+                    "model.language_model.per_layer_model_projection.suh",
+                    "model.language_model.per_layer_model_projection.svh",
+                ],
+                [],
+            )
+            res_g4 = _run_cli("--arch", "gemma4", "--strict", "--json", "--recipe", str(g4_rec), g_lvl, g_ckpt)
+            self.assertEqual(res_g4.returncode, 0, res_g4.stderr + res_g4.stdout)
+            self.assertTrue(json.loads(res_g4.stdout)["ok"])
+
+    def test_stable_dense_gemma4_and_qwen35_recipes_strict(self):
+        recipes_dir = REPO_ROOT / "plugins" / "ktqquant" / "recipes"
+        g4_dense_level = [
+            f"model.language_model.layers.0.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ]
+        g4_dense_ckpt = [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.post_feedforward_layernorm.weight",
+            "model.language_model.layers.0.layer_scalar",
+            "model.vision_tower.patch_embedder.input_proj.weight",
+        ]
+        g4_e4b_ckpt = g4_dense_ckpt + [
+            "model.language_model.embed_tokens_per_layer.weight",
+            "model.language_model.per_layer_model_projection.weight",
+            "model.language_model.per_layer_projection_norm.weight",
+            "model.language_model.layers.0.per_layer_input_gate.weight",
+            "model.language_model.layers.0.per_layer_projection.weight",
+            "model.language_model.layers.0.post_per_layer_input_norm.weight",
+        ]
+        q35_dense_level = [
+            f"model.language_model.layers.0.{p}{r}"
+            for p in (
+                "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"model.language_model.layers.3.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"mtp.layers.0.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"{base}{r}" for base in ("lm_head", "mtp.fc") for r in (".trellis", ".suh", ".svh")
+        ]
+        q35_dense_ckpt = [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            "model.language_model.layers.0.linear_attn.A_log",
+            "model.language_model.layers.0.linear_attn.dt_bias",
+            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.3.self_attn.q_norm.weight",
+            "model.language_model.layers.3.self_attn.k_norm.weight",
+            "mtp.norm.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "model.visual.patch_embed.proj.weight",
+        ]
+
+        cases = [
+            ("gemma4-31b-ktq.recipe", "gemma4", g4_dense_level, g4_dense_ckpt),
+            ("gemma4-12b-ktq.recipe", "gemma4", g4_dense_level, g4_dense_ckpt),
+            ("gemma4-e4b-ktq.recipe", "gemma4", g4_dense_level, g4_e4b_ckpt),
+            ("qwen35-27b-ktq.recipe", "qwen35", q35_dense_level, q35_dense_ckpt),
+            ("qwen35-9b-ktq.recipe", "qwen35", q35_dense_level, q35_dense_ckpt),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for rname, arch, lvl_names, ckpt_names in cases:
+                case_dir = Path(tmp) / rname
+                case_dir.mkdir()
+                lvl, ckpt = _write_pair(str(case_dir), lvl_names, ckpt_names)
+                res = _run_cli(
+                    "--arch", arch, "--strict", "--json",
+                    "--recipe", str(recipes_dir / rname), lvl, ckpt,
+                )
+                self.assertEqual(res.returncode, 0, f"{rname}: {res.stderr}\n{res.stdout}")
+                data = json.loads(res.stdout)
+                self.assertTrue(data["ok"], f"{rname}: {data}")
+                self.assertEqual(data["untaken_level"], [], rname)
+                self.assertEqual(data["untaken_ckpt"], [], rname)
 
     def test_all_checked_in_recipes_validate_cleanly(self):
         recipes = sorted((REPO_ROOT / "plugins" / "ktqquant" / "recipes").glob("*.recipe"))

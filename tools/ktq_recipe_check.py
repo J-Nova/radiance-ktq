@@ -61,7 +61,11 @@ MTP_MLP_PROJS = {
     "mtp.mlp_down.weight":    ["mtp.layers.0.mlp.down_proj"],
 }
 
-KTQ_STEMS_HY4 = {
+# hyv4flash quantizes routed experts (ffn_gate_up_exps / ffn_down_exps) via ktqi;
+# trunk dense projections stay on checkpoint quantizers (gptq / rtn / cast).
+KTQ_STEMS_HY4 = {}
+
+CKPT_STEMS_HY4 = {
     "attn_q_a":          ["self_attn.q_a_proj"],
     "attn_q_b":          ["self_attn.q_b_proj"],
     "attn_q_nope":       ["self_attn.q_b_proj"],
@@ -555,7 +559,7 @@ ROLES = (".trellis", ".suh", ".svh")
 
 def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
-    if arch in ("qwen4", "qwen4moe"):
+    if arch in ("qwen4", "qwen4moe", "qwen4exp"):
         layout = "qwen35"
     elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4"):
         layout = arch
@@ -758,6 +762,8 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
         return roles("%s.%d.eh_proj" % (LING_PRE, mtp_layer)) if mtp_layer is not None else []
     if pattern == "ple_token_embd.weight" and layout == "gemma4":
         return roles("model.language_model.embed_tokens_per_layer")
+    if pattern == "ple_model_proj.weight" and layout == "gemma4":
+        return roles("model.language_model.per_layer_model_projection")
     if pattern == "token_embd.weight":
         if layout == "nemotronh":
             return [g for base in NH_BASE_PRES for g in roles(base + ".embeddings")]
@@ -844,8 +850,8 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
                     return list(CKPT_MAP_HY4[stem])
                 return [g.replace(HY4_PRE + ".*.", "%s.%s." % (HY4_PRE, sel))
                         for g in CKPT_MAP_HY4[stem]]
-            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_HY4:
-                projs = KTQ_STEMS_HY4[stem[:-7]]
+            if stem.endswith(".weight") and stem[:-7] in CKPT_STEMS_HY4:
+                projs = CKPT_STEMS_HY4[stem[:-7]]
                 if sel == "*":
                     return [HY4_PRE + ".*." + p + ".weight" for p in projs]
                 return ["%s.%s.%s.weight" % (HY4_PRE, sel, p) for p in projs]
@@ -922,10 +928,13 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+# Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h:
+# m even in [2, 128], formatted with "%g" (0.125 .. 8 in 1/8 steps; "4" ok, "4.0" refused).
+VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
 
 
 def validate_ktqi_opts(recipe, no, opts):
@@ -938,12 +947,11 @@ def validate_ktqi_opts(recipe, no, opts):
         sys.exit("%s:%d: unknown ktqi option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
     if "rate" in opts:
         raw_rate = opts["rate"]
-        try:
-            rval = float(raw_rate)
-        except ValueError:
-            sys.exit("%s:%d: invalid ktqi rate=%r" % (recipe, no, raw_rate))
-        if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
-            sys.exit("%s:%d: invalid ktqi rate=%r (expected 1/8-step value in [1.0, 8.0])" % (recipe, no, raw_rate))
+        if raw_rate not in VALID_KTQI_RATES:
+            sys.exit(
+                "%s:%d: invalid ktqi rate=%r (expected canonical 1/8-step value in 0.125..8, e.g. 0.5, 4, 4.25)"
+                % (recipe, no, raw_rate)
+            )
     if "rows" in opts and opts["rows"] not in ("natural", "r16"):
         sys.exit("%s:%d: invalid ktqi rows=%r (expected natural or r16)" % (recipe, no, opts["rows"]))
     if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):

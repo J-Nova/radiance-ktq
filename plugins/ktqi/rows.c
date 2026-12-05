@@ -198,7 +198,7 @@ static const RadKernelInfo k_rows[] = {
         .layout = ktqi_aq_layout, .relayout = ktqi_aq_relayout, .unrelayout = ktqi_aq_unrelayout,
     },
     {
-        .name = "ktqi_rerank", .op = KTQI_OP_RERANK, .family = "moe",
+        .name = "ktqi_rerank", .op = KTQI_OP_RERANK, .family = "select",
         .computes = "logit_rerank against an ktqi head (include/ktqi_rerank.h): per row, x x suh rotated to f16 "
                     "(the dense op's rotation), each candidate's 128-row output-Hadamard block of the stored trellis decoded "
                     "(grid indices x the step for mad, as the decode form's DQ) and dotted in f32, its element of the "

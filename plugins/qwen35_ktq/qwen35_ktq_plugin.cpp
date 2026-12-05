@@ -5,19 +5,12 @@
  * RAD_ARCH_CLAIM_NO_IMPORTS and dispatches per instance slot to the dense or routed
  * implementation compiled from qwen35_ktq.cpp.
  */
-#define RAD_ARCH_NO_EXPORTS 1
 #include "qwen35_ktq.cpp"
 
 #undef QWEN35_KTQ_MOE
 #undef QWEN35_KTQ_NS
-#undef QWEN35_KTQ_PLUGIN_NAME
-#undef QWEN35_KTQ_ARCH_ID
-#undef QWEN35_KTQ_DESC
 #define QWEN35_KTQ_MOE 1
 #define QWEN35_KTQ_NS qwen35moe_ktq
-#define QWEN35_KTQ_PLUGIN_NAME "qwen35_ktq"
-#define QWEN35_KTQ_ARCH_ID "qwen35moe"
-#define QWEN35_KTQ_DESC "Qwen3.5 / 3.6 / 3.8 dense and routed MoE architecture plugin with KTQ block code"
 #include "qwen35_ktq.cpp"
 
 namespace qwen35_dispatch {
@@ -79,7 +72,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     qwen35_dispatch,
     "qwen35_ktq",
-    QWEN35_KTQ_VERSION,
+    "1.13.0",
     "Qwen3.5 / 3.6 / 3.8 dense and routed MoE (Ornith) architecture plugin with KTQ block code",
     {"qwen35",    "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
     {"qwen35moe", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},

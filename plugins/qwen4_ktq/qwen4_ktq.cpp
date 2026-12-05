@@ -1,4 +1,4 @@
-/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 46).
+/* qwen4_ktq.cpp -- Qwen4-Exp / Qwen4-MoE / Qwen4 dense KTQ architecture plugin (ABI 47).
  *
  * One source builds three architecture plugins (mirroring plugins/qwen35_ktq/):
  *   - qwen4exp_ktq.so  ("qwen4exp", "ktq")  model_type: "qwen4_exp"
@@ -471,27 +471,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             m.df.top_w = Dflash2::kRerankR;
         }
     }
-    if (!m.df.w_lm && m.wt_lm_head.is_ktqi && (dh_shard || dg.world <= 1) &&
-        rad_op_declared(b, KTQI_OP_RERANK)) {
-        if (!ktq_test_pins().rerank_off) {
-            const rad_weight hw[3] = {
-                m.wt_lm_head.w_codes, m.wt_lm_head.w_suh, m.wt_lm_head.w_svh
-            };
-            RadParam rp[7] = {
-                RAD_RANGE("M", 1, sr),
-                RAD_INT("R", Dflash2::kRerankR),
-                RAD_INT("N", m.wt_lm_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
-                RAD_INT("K", m.g.n_embd),
-                RAD_STR("rate", m.wt_lm_head.rate),
-                RAD_STR("codebook", m.wt_lm_head.cb_name),
-                RAD_INT("vocab_off", m.wt_lm_head.replicated ? 0 : m.g.vocab_off),
-            };
-            const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
-            if (o && rad_op_resolved(b, o)) {
-                m.df.op_rr_ext = o;
-                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
-                m.df.top_w = Dflash2::kRerankR;
-            }
+    if (!m.df.w_lm) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_lm_head, m.g, sr, Dflash2::kRerankR,
+                                          dh_shard, m.df.rr_w);
+        if (o) {
+            m.df.op_rr_ext = o;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
 
@@ -610,6 +595,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     m = Model{};
+    struct ProbeReset {
+        Model* pm;
+        ~ProbeReset() { if (pm) *pm = Model{}; }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     Names nm;
 
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16,
@@ -867,10 +856,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          *    zero routing load imbalance across ranks.
          * 3. Whole-expert EP fallback when F_all does not divide by 128 * world (640 on TP2/TP4)
          *    and E divides evenly by world. */
+        const bool whole_env = experts_whole_env();
         if (g.world == 1) {
             mc.n_ff_exp    = g.n_ff_all;
             mc.expert_base = 0;
-        } else if ((g.n_ff_all % (128 * g.world)) == 0) {
+        } else if ((g.n_ff_all % (128 * g.world)) == 0 && !whole_env) {
             mc.n_ff_exp    = g.n_ff_all / g.world;
             mc.expert_base = 0;
             mc.n_expert    = mc.n_expert_all;
@@ -878,7 +868,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "(full %lld)",
                      QWEN4_KTQ_ARCH_ID, g.world, (long long)mc.n_expert,
                      (long long)mc.n_ff_exp, (long long)g.n_ff_all);
-        } else if ((mc.n_expert_all % g.world) == 0) {
+        } else if ((mc.n_expert_all % g.world) == 0 && ((mc.n_expert_all / g.world) % 2) == 0) {
             const int64_t per = mc.n_expert_all / g.world;
             mc.n_ff_exp    = g.n_ff_all;
             mc.n_expert    = per;
@@ -890,7 +880,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)mc.n_ff_exp);
         } else {
             std::fprintf(stderr,
-                         "radiance: %s: TP%d cannot split %lld experts of width %lld evenly\n",
+                         "radiance: %s: TP%d cannot split %lld experts of width %lld evenly "
+                         "(EP requires an even expert count per rank)\n",
                          QWEN4_KTQ_ARCH_ID, g.world, (long long)mc.n_expert_all,
                          (long long)g.n_ff_all);
             return RAD_E_INVAL;
@@ -922,6 +913,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadKVGroupDecl fd{};
         fd.kind      = RAD_KV_FULL;
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         rotated_kv   = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
         if (rotated_kv) {
             const int64_t gqa = g.gqa();
@@ -1821,6 +1813,7 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_m
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->kv_stream_ok      = 0;
     out->draft_depth       = 0;
     out->shape_probe_ok    = 1;
@@ -1828,6 +1821,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->state_f16_ok      = 1;
     out->chain_pays        = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok      = 1;
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0) out->enc_merge = k * k;
+    }
     if (dflash_kind(meta) == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.block_size");
@@ -1840,52 +1837,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth       = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
-        return RAD_OK;
-    }
-    if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0)
+    } else if (meta_int_q4(meta, "mtp_num_hidden_layers", 0) > 0) {
         out->draft_depth   = 3;
+    }
     return RAD_OK;
 }
 
 }  /* namespace QWEN4_KTQ_NS */
-
-#ifndef RAD_ARCH_NO_EXPORTS
-#include "rad_abi_layout.h"
-
-static const RadPluginInfo kPluginInfo = {
-    RAD_PLUGIN_ARCH,
-    QWEN4_KTQ_PLUGIN_NAME,
-    "0.1.0",
-    QWEN4_KTQ_DESC,
-    ""
-};
-
-RAD_PLUGIN_ABI_LAYOUT_EXPORT
-
-extern "C" {
-
-uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
-const RadPluginInfo* rad_plugin_info(void) { return &kPluginInfo; }
-const char* rad_arch_id(void) { return QWEN4_KTQ_ARCH_ID; }
-const char* rad_arch_quant(void) { return "ktq"; }
-int rad_arch_serves_imports(void) { return 0; }
-int rad_arch_multi_instance(void) { return 1; }
-
-int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    return QWEN4_KTQ_NS::declare(b, meta, ctx);
-}
-
-void rad_arch_step(RadCtx* c, const RadBatch* batch) {
-    QWEN4_KTQ_NS::step(c, batch);
-}
-
-int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return QWEN4_KTQ_NS::probe(meta, out);
-}
-
-uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
-    return QWEN4_KTQ_NS::pass_key(c, batch, used_max_h);
-}
-
-}  /* extern "C" */
-#endif

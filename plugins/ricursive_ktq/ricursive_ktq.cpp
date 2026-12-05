@@ -1,6 +1,6 @@
 /* ricursive_ktq.cpp -- Ricursive (Ripple-65B-Preview / RicursiveForCausalLM) KTQ plugin.
  *
- * Implements Plugin ABI 46 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 47 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
  *   - Dense PeriNorm Transformer trunk (BF16 and KTQ mad across TP1, TP2, TP4):
  *       embed_lookup scaled by embed_scale before seeding value_residual;
  *       4 PeriNorm RMSNorm weights per layer (wadd = 0.0, eps = 1e-6);
@@ -976,6 +976,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         RadKVGroupDecl kw{};
         kw.kind      = RAD_KV_WINDOW;
         kw.dtype     = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (kw.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         kw.window    = d_swa_win;
         kw.n_head_kv = dg.n_head_kv;
         kw.head_dim  = dg.head_dim;
@@ -1077,22 +1078,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         }
     }
     const bool dh_shard = Dflash2Ricursive::head_sharded(dg);
-    if (!m.df.w_lm && m.wt_head.is_ktqi && !m.wt_head.replicated &&
-        (dh_shard || dg.world <= 1) && rad_op_declared(b, KTQI_OP_RERANK)) {
-        if (!ktq_test_pins().rerank_off) {
-            const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
-            RadParam rp[7] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2Ricursive::kRerankR),
-                               RAD_INT("N", m.g.n_vocab), RAD_INT("K", m.g.n_embd),
-                               RAD_STR("rate", m.wt_head.rate),
-                               RAD_STR("codebook", m.wt_head.cb_name),
-                               RAD_INT("vocab_off", m.g.vocab_off) };
-            const int n_rp = dh_shard ? 7 : 6;
-            const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, n_rp, hw, 3);
-            if (o && rad_op_resolved(b, o)) {
-                m.df.op_rr_ext = o;
-                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
-                m.df.top_w = Dflash2Ricursive::kRerankR;
-            }
+    if (!m.df.w_lm) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2Ricursive::kRerankR,
+                                          dh_shard, m.df.rr_w);
+        if (o) {
+            m.df.op_rr_ext = o;
+            m.df.top_w = Dflash2Ricursive::kRerankR;
         }
     }
 
@@ -1170,6 +1161,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
@@ -1253,6 +1245,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             any_full = any_full || (f != 0);
         }
         const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+        if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
         g.kv_dtype = rad_dtype_name(kvdt);
         if (any_swa) {
             RadKVGroupDecl sd{};

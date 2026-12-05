@@ -1079,7 +1079,7 @@ void test_width_sharded_moe_placement_and_fallbacks() {
 }
 
 void test_x07_i8_latent_kv() {
-    std::printf("[TEST] X-07 i8 latent KV via ABI 46 head_dim sizing (656 B sparse, bf16 sliding, DFly2)...\n");
+    std::printf("[TEST] X-07 i8 latent KV via ABI 47 head_dim sizing (656 B sparse, bf16 sliding, DFly2)...\n");
     Hy4Meta hm;
     RadModelMeta* meta = hm.build(true, true, false); /* 4 layers (sparse + sliding) + DFly2 */
 

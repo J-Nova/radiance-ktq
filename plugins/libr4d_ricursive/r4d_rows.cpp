@@ -1,4 +1,4 @@
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 46 exports for libr4d_ricursive.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 47 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or
  * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the five

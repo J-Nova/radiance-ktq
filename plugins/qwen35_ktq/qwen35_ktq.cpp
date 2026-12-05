@@ -1,6 +1,6 @@
 /* qwen35_ktq.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ weights.
  *
- * Implements out-of-tree architecture plugin for plugin ABI 46.
+ * Implements out-of-tree architecture plugin for plugin ABI 47.
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
  * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h),
  * replacing projection gemm_nt declarations with the dense KTQ op (ktqi_dense).
@@ -32,7 +32,6 @@
  * routed norm itself (ext_in: Src::norm null, the block reads h already normed).
  */
 
-#include "qwen35_ktq.h"
 #ifndef QWEN35_KTQ_MOE
 #define QWEN35_KTQ_MOE 0
 #endif
@@ -91,11 +90,6 @@ struct Layer {
 };
 
 #if QWEN35_KTQ_MOE
-static inline bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && std::strcmp(e, "1") == 0;
-}
-
 /* the routed layer's own norm leg, the block's ext_in contract (Src::norm null: the
  * architecture prepared the input): the ffn weight, the plain rmsnorm into h, the ktq_fuse
  * addnorm / ar_rmsnorm that folds the previous block's residual add / TP2 AR, the plain add
@@ -359,20 +353,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
      * (include/ktqi_rerank.h). Only where a kernel serves it (TP1, or TP2/TP4 when the draft head is
      * vocab-sharded); the test pin rerank_off (KtqTestPins) keeps the coarse head's own scores. */
     const bool dh_shard = Dflash2::head_sharded(dg);
-    if (!m.df.w_lm && m.wt_head.is_ktqi && (dh_shard || dg.world <= 1) && rad_op_declared(b, KTQI_OP_RERANK)) {
-        if (!ktq_test_pins().rerank_off) {
-            const rad_weight hw[3] = { m.wt_head.w_codes, m.wt_head.w_suh, m.wt_head.w_svh };
-            RadParam rp[7] = { RAD_RANGE("M", 1, sr), RAD_INT("R", Dflash2::kRerankR),
-                               RAD_INT("N", m.wt_head.replicated ? m.g.n_vocab_all : m.g.n_vocab),
-                               RAD_INT("K", m.g.n_embd), RAD_STR("rate", m.wt_head.rate),
-                               RAD_STR("codebook", m.wt_head.cb_name),
-                               RAD_INT("vocab_off", m.wt_head.replicated ? 0 : m.g.vocab_off) };
-            const rad_op o = rad_decl_op(b, KTQI_OP_RERANK, rp, dh_shard ? 7 : 6, hw, 3);
-            if (o && rad_op_resolved(b, o)) {
-                m.df.op_rr_ext = o;
-                for (int i = 0; i < 3; ++i) m.df.rr_w[i] = hw[i];
-                m.df.top_w = Dflash2::kRerankR;
-            }
+    if (!m.df.w_lm) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2::kRerankR,
+                                          dh_shard, m.df.rr_w);
+        if (o) {
+            m.df.op_rr_ext = o;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
     /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through
@@ -503,10 +489,15 @@ static const char* meta_val(const RadModelMeta* m, const char* key) {
  * is refused by name. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    *out = RadArchProbe{};
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->state_f16_ok = 1;
     out->control_vector_ok = 1;
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0) out->enc_merge = k * k;
+    }
     const int kind = dflash_kind(meta);
     if (kind == 2) {
         const char* bs_val = meta_val(meta, "draft.dflash_config.block_size");
@@ -522,9 +513,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #if !QWEN35_KTQ_MOE
         out->tree_pays = 1;
 #endif
-        return RAD_OK;
-    }
-    if (kind == 1) {
+    } else if (kind == 1) {
         const char* bs_val = meta_val(meta, "draft.block_size");
         if (!bs_val) bs_val = meta_val(meta, "draft.dflash_config.block_size");
         const long long bs = dflash_block(meta);
@@ -535,10 +524,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         }
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
-        return RAD_OK;
-    }
-    if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)
+    } else if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0) {
         out->draft_depth = 3;
+    }
     return RAD_OK;
 }
 
@@ -1652,76 +1640,3 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 } /* namespace QWEN35_KTQ_NS */
-
-#ifndef QWEN35_KTQ_PLUGIN_NAME
-#define QWEN35_KTQ_PLUGIN_NAME "qwen35_ktq"
-#endif
-#ifndef QWEN35_KTQ_ARCH_ID
-#define QWEN35_KTQ_ARCH_ID "qwen35"
-#endif
-#ifndef QWEN35_KTQ_VERSION
-#define QWEN35_KTQ_VERSION "1.13.0"
-#endif
-#ifndef QWEN35_KTQ_DESC
-#define QWEN35_KTQ_DESC "Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ block code"
-#endif
-
-#ifndef RAD_ARCH_NO_EXPORTS
-static const RadPluginInfo kPluginInfo = {
-    RAD_PLUGIN_ARCH,
-    QWEN35_KTQ_PLUGIN_NAME,
-    QWEN35_KTQ_VERSION,
-    QWEN35_KTQ_DESC,
-    ""
-};
-
-#include "rad_abi_layout.h"
-RAD_PLUGIN_ABI_LAYOUT_EXPORT
-
-extern "C" {
-
-uint32_t rad_plugin_abi_version(void) {
-    return RAD_ABI_VERSION;
-}
-
-const RadPluginInfo* rad_plugin_info(void) {
-    return &kPluginInfo;
-}
-
-const char* rad_arch_id(void) {
-    return QWEN35_KTQ_ARCH_ID;
-}
-
-const char* rad_arch_quant(void) {
-    return "ktq";
-}
-
-/* Reads only ktq containers: a checkpoint whose quantisation was imported weight by weight is
- * qwen35_fp8's, and a second taker for one would have the engine refuse it
- * (rad_arch_serves_imports, rad_builder.h). */
-int rad_arch_serves_imports(void) {
-    return 0;
-}
-
-/* Multi-instance, as gemma4_ktq: every per-instance state is in Model, indexed by slot (g_model,
- * above). The one piece outside it, ktq_act_meta (ktq_dense_op.h), is thread_local and held only
- * while a declare runs; ktq_test_pins is a test-only switch set before any engine starts. So
- * several engines may serve this plugin at once. */
-int rad_arch_multi_instance(void) {
-    return 1;
-}
-
-int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    return QWEN35_KTQ_NS::declare(b, meta, ctx);
-}
-
-void rad_arch_step(RadCtx* c, const RadBatch* batch) {
-    QWEN35_KTQ_NS::step(c, batch);
-}
-
-int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return QWEN35_KTQ_NS::probe(meta, out);
-}
-
-} /* extern "C" */
-#endif

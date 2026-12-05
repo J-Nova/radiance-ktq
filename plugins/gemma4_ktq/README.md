@@ -88,7 +88,7 @@ prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` ref
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 47> \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4=OFF \
+  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
 cmake --build build-gemma4-ktq -j

@@ -2721,8 +2721,9 @@ void test_m7_hardening_and_coverage() {
                 if (op.op == "attn_paged" && pstr(&op, "kv_dtype") == kdt.name) ++saw_attn_kv;
             assert(saw_attn_kv > 0);
         } else {
+            assert(rc == RAD_E_UNSUPPORTED);
             assert(err.find("rotated int4 cache") != std::string::npos);
-            for (const auto& kg : b.kv_groups) assert(kg.d.dtype == (uint32_t)RAD_DT_INVALID);
+            assert(b.kv_groups.empty());
         }
     }
 
