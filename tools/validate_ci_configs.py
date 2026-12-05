@@ -14,8 +14,92 @@ from pathlib import Path
 
 try:
     import yaml
-except ImportError as exc:
-    sys.exit(f"PyYAML is required: {exc}")
+except ImportError:
+    yaml = None  # type: ignore[assignment]
+
+
+class _SimpleYamlError(ValueError):
+    """Minimal YAML parse error used when PyYAML is not installed."""
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
+def _parse_simple_scalar(raw: str):
+    val = raw.strip()
+    if not val:
+        return None
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1]
+    low = val.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("null", "~"):
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        pass
+    return val
+
+
+def _simple_yaml_load(text: str):
+    """Minimal stdlib YAML mapping parser for flat/nested example configs."""
+    root: dict = {}
+    stack: list[tuple[int, dict]] = [(-1, root)]
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        cleaned = _strip_yaml_comment(raw).rstrip()
+        if not cleaned.strip():
+            continue
+        if "\t" in cleaned[: len(cleaned) - len(cleaned.lstrip())]:
+            raise _SimpleYamlError(f"line {lineno}: tab indentation is not allowed in YAML")
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        content = cleaned[indent:]
+        if content.startswith("- "):
+            # Skip sequence items inside nested sections not validated by key allow-lists.
+            continue
+        if ":" not in content:
+            raise _SimpleYamlError(f"line {lineno}: expected 'key: value'")
+        key, rest = content.split(":", 1)
+        key = key.strip().strip("'\"")
+        if not key:
+            raise _SimpleYamlError(f"line {lineno}: empty mapping key")
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        rest = rest.strip()
+        if not rest:
+            child: dict = {}
+            parent[key] = child
+            stack.append((indent, child))
+        else:
+            parent[key] = _parse_simple_scalar(rest)
+    return root
+
+
+def _load_yaml(text: str):
+    if yaml is not None:
+        try:
+            return yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise _SimpleYamlError(str(exc)) from exc
+    return _simple_yaml_load(text)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,15 +168,15 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"exl3i", "rtn", "cast", "gptq", "awq", "copy"}
-VALID_EXL3I_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
+VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 
 
 def validate_example_yaml(path: Path) -> list[str]:
     errors: list[str] = []
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        data = _load_yaml(path.read_text(encoding="utf-8"))
+    except (OSError, _SimpleYamlError) as exc:
         return [f"{path}: YAML parse error: {exc}"]
     if not isinstance(data, dict):
         return [f"{path}: top-level YAML value must be a mapping"]
@@ -166,25 +250,25 @@ def validate_recipe_file(path: Path) -> list[str]:
                 continue
             k, v = tok.split("=", 1)
             opts[k] = v
-        if quant == "exl3i":
+        if quant in ("ktqi", "exl3i"):
             if not opts.get("src"):
-                errors.append(f"{path}:{no}: exl3i rule requires non-empty src=")
+                errors.append(f"{path}:{no}: {quant} rule requires non-empty src=")
             if opts.get("codebook") != "mad":
-                errors.append(f"{path}:{no}: exl3i rule requires codebook=mad")
-            unknown = sorted(set(opts) - VALID_EXL3I_OPTS)
+                errors.append(f"{path}:{no}: {quant} rule requires codebook=mad")
+            unknown = sorted(set(opts) - VALID_KTQI_OPTS)
             if unknown:
-                errors.append(f"{path}:{no}: unknown exl3i option(s): {', '.join(unknown)}")
+                errors.append(f"{path}:{no}: unknown {quant} option(s): {', '.join(unknown)}")
             if "rate" in opts:
                 try:
                     rval = float(opts["rate"])
                     if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
-                        errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+                        errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
                 except ValueError:
-                    errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+                    errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
             if "rows" in opts and opts["rows"] not in ("natural", "r16"):
-                errors.append(f"{path}:{no}: invalid exl3i rows={opts['rows']!r}")
+                errors.append(f"{path}:{no}: invalid {quant} rows={opts['rows']!r}")
             if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
-                errors.append(f"{path}:{no}: invalid exl3i strict_stamp={opts['strict_stamp']!r}")
+                errors.append(f"{path}:{no}: invalid {quant} strict_stamp={opts['strict_stamp']!r}")
 
     if rule_count == 0:
         errors.append(f"{path}: recipe contains no rules")
@@ -208,12 +292,26 @@ def main(argv: list[str]) -> int:
     workflow_files = sorted(root.glob(".forgejo/workflows/*.yml"))
     for path in workflow_files:
         try:
-            yaml.safe_load(path.read_text(encoding="utf-8"))
-            print(f"WORKFLOW YAML OK: {path.relative_to(root)}")
-        except (OSError, yaml.YAMLError) as exc:
+            if yaml is not None:
+                yaml.safe_load(path.read_text(encoding="utf-8"))
+                print(f"WORKFLOW YAML OK: {path.relative_to(root)}")
+            else:
+                text = path.read_text(encoding="utf-8")
+                if not text.strip():
+                    raise _SimpleYamlError("empty workflow file")
+                print(f"WORKFLOW YAML SKIP (no PyYAML, readable): {path.relative_to(root)}")
+        except (OSError, _SimpleYamlError) as exc:
             errors.append(f"{path}: YAML parse error: {exc}")
+        except Exception as exc:
+            if yaml is not None and isinstance(exc, yaml.YAMLError):
+                errors.append(f"{path}: YAML parse error: {exc}")
+            else:
+                raise
 
-    recipe_files = sorted(root.glob("plugins/exl3quant/recipes/*.recipe"))
+    recipe_files = sorted(
+        list(root.glob("plugins/ktqquant/recipes/*.recipe"))
+        + list(root.glob("plugins/exl3quant/recipes/*.recipe"))
+    )
     for path in recipe_files:
         errs = validate_recipe_file(path)
         if errs:

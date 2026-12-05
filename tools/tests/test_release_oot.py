@@ -51,6 +51,19 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             )
             self.assertEqual(validate_ci_configs.validate_example_yaml(good), [])
 
+            # Exercise stdlib fallback parser directly (minimal containers without PyYAML).
+            saved_yaml = validate_ci_configs.yaml
+            try:
+                validate_ci_configs.yaml = None
+                errs_fb = validate_ci_configs.validate_example_yaml(bad)
+                self.assertTrue(any("bogus-server-key" in e for e in errs_fb), errs_fb)
+                self.assertTrue(any("typo-model-key" in e for e in errs_fb), errs_fb)
+                self.assertEqual(validate_ci_configs.validate_example_yaml(good), [])
+                for ex in sorted((REPO_ROOT / "examples").glob("*.yaml")):
+                    self.assertEqual(validate_ci_configs.validate_example_yaml(ex), [], str(ex))
+            finally:
+                validate_ci_configs.yaml = saved_yaml
+
     def test_validate_recipe_rejects_bad_exl3i_options(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "bad.recipe"

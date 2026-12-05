@@ -95,10 +95,14 @@ def main():
     units = [
         e for e in cc
         if e["file"].endswith(".hip")
-        and ("/plugins/exl3i/" in e["file"] or "/plugins/libr4d_" in e["file"])
+        and (
+            "/plugins/ktqi/" in e["file"]
+            or "/plugins/exl3i/" in e["file"]
+            or "/plugins/libr4d_" in e["file"]
+        )
     ]
     if not units:
-        print("ERROR: no OOT HIP translation units found under /plugins/exl3i/ or /plugins/libr4d_*/ "
+        print("ERROR: no OOT HIP translation units found under /plugins/ktqi/, /plugins/exl3i/, or /plugins/libr4d_*/ "
               "in %s" % os.path.join(bd, "compile_commands.json"), file=sys.stderr)
         return 1 if check else 0
 
