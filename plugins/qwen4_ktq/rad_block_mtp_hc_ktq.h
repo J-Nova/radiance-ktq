@@ -12,7 +12,7 @@
 
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_vit.h>
-#include <arch/rad_qsa.h>
+#include "rad_qsa_ktq.h"
 #include "rad_block_attn_qsa_ktq.h"
 #include "rad_block_mlp_hc_ktq.h"
 #include "rad_block_moe_q_ktq.h"
@@ -64,7 +64,7 @@ struct MtpHcKTQ {
 
     HyperConn        hc_attn{}, hc_mlp{}, mixer{};
     AttnQsaKTQ      attn{};
-    QsaIndexer       qsa{};
+    QsaIndexerKTQ   qsa{};
     MoeQKTQ         mlp{};
     const int32_t*   qsa_win_cu = nullptr;
 
@@ -359,7 +359,7 @@ struct MtpHcDenseKTQ {
 
     HyperConn        hc_attn{}, hc_mlp{}, mixer{};
     AttnQsaKTQ      attn{};
-    QsaIndexer       qsa{};
+    QsaIndexerKTQ   qsa{};
     MlpHcKTQ        mlp{};
     const int32_t*   qsa_win_cu = nullptr;
 

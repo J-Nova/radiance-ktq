@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
 /* libr4d_qwen4moe_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
@@ -41,13 +43,23 @@ void claims(const std::string& so) {
     check(info != nullptr && info->name != nullptr &&
           std::strcmp(info->name, "libr4d_qwen4moe") == 0, "name == libr4d_qwen4moe");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn != nullptr && sc_fn() == 1, "rad_kernel_schema_count == 1");
-    check(kc_fn != nullptr && kc_fn() == 1, "rad_kernel_count == 1");
-    if (ka_fn && kc_fn && chn_fn && kc_fn() == 1) {
-        check(chn_fn(0) == 2, "qsa_score_bf16_h16 row 0 chain == 2");
-        check(ka_fn(0)->launch != nullptr &&
-              std::strcmp(ka_fn(0)->name, "qsa_score_bf16_h16") == 0,
-              "row 0 is qsa_score_bf16_h16 with non-null launch");
+    check(sc_fn != nullptr && sc_fn() == 4, "rad_kernel_schema_count == 4");
+    check(kc_fn != nullptr && kc_fn() == 4, "rad_kernel_count == 4");
+    if (ka_fn && kc_fn && chn_fn && kc_fn() == 4) {
+        bool seen_qsa = false, seen_dfcq = false, seen_dfcan = false, seen_qbt = false;
+        for (int i = 0; i < 4; ++i) {
+            const RadKernelInfo* k = ka_fn(i);
+            check(k != nullptr && k->name != nullptr && k->launch != nullptr &&
+                  k->opd_shape != nullptr, "kernel row has valid name, launch, and opd_shape");
+            check(chn_fn(i) == 2, "kernel row exports level-2 chaining");
+            if (!k || !k->name) continue;
+            if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) seen_qsa = true;
+            if (std::strcmp(k->name, "dflash_conv_had_quant_i8g_bf16") == 0) seen_dfcq = true;
+            if (std::strcmp(k->name, "dflash_conv_add_rmsnorm_bf16") == 0) seen_dfcan = true;
+            if (std::strcmp(k->name, "qsa_work_bkey_tail_bf16") == 0) seen_qbt = true;
+        }
+        check(seen_qsa && seen_dfcq && seen_dfcan && seen_qbt,
+              "all four delta kernel rows exported");
     }
     dlclose(h);
 }

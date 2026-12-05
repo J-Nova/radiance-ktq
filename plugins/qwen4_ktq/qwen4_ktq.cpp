@@ -42,7 +42,7 @@
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_ple.h>
 #include <arch/rad_block_vit.h>
-#include <arch/rad_qsa.h>
+#include "rad_qsa_ktq.h"
 
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
@@ -82,6 +82,7 @@ using qwen4exp_ktq::GdnHcKTQ;
 using qwen4exp_ktq::MlpHcKTQ;
 using qwen4exp_ktq::MtpHcDenseKTQ;
 using qwen4exp_ktq::MtpHcKTQ;
+using qwen4exp_ktq::QsaIndexerKTQ;
 
 constexpr int64_t kPrefetchRows        = 16;
 constexpr int64_t kVerifyRows          = 2;
@@ -220,8 +221,8 @@ struct Layer {
     int         full = 0;
     HyperConn   hc_mix;
     HyperConn   hc_ffn;
-    AttnQsaKTQ attn;
-    QsaIndexer  qsa;
+    AttnQsaKTQ    attn;
+    QsaIndexerKTQ qsa;
     GdnHcKTQ   gdn;
 #if QWEN4_KTQ_DENSE
     MlpHcKTQ   mlp;
@@ -1789,8 +1790,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 struct QsaSide {
-    RadCtx*           c = nullptr;
-    const QsaIndexer* q = nullptr;
+    RadCtx*              c = nullptr;
+    const QsaIndexerKTQ* q = nullptr;
     const RadBatch*   batch = nullptr;
     int               next = 1;
     void one() { if (next <= 3) q->step_part(c, batch, next++); }

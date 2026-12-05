@@ -1599,16 +1599,112 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
         rc.b = &fb; rc.rank = 0; rc.world = 1; rc.slot_base = 0;
         qwen4moe_ktq::step(&rc, &b);
         CHECK(rc.step_fail.empty());
-        /* Under exactness bound (reach 6 <= 2051), QSA keys must defer behind attention. */
-        int attn_idx = -1, qsa_bkey_idx = -1, qsa_tail_idx = -1;
+        /* Under exactness bound (reach 6 <= 2051), fused QSA key op defers behind attention and
+         * skips standalone qsa_tail_store at T = 1 (T - S = 0 <= ring - ratio). */
+        int attn_idx = -1, qsa_wpt_idx = -1, qsa_tail_cnt = 0;
+        for (int i = 0; i < (int)rc.issues.size(); ++i) {
+            const auto* op = fb.op_of(rc.issues[i].op);
+            if (!op) continue;
+            if (op->op == "attn_paged") attn_idx = i;
+            if (op->op == "qsa_work_bkey_tail") qsa_wpt_idx = i;
+            if (op->op == "qsa_tail_store") ++qsa_tail_cnt;
+        }
+        CHECK(attn_idx >= 0 && qsa_wpt_idx > attn_idx);
+        CHECK_EQ(qsa_tail_cnt, 0);
+
+        /* Verify DFlash2 query pass issues fused dflash_conv_had_quant_i8g and
+         * dflash_conv_add_rmsnorm when KTQ_FUSE_DFLASH_CONV is ON. */
+        RadBatch dfb = b;
+        int32_t dtids[8] = {1, 2, 3, 4, 5, 6, 7, 8}, dpos[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t dcu[2] = {0, 8}, droids[7] = {1, 2, 3, 4, 5, 6, 7};
+        dfb.draft_pass = 1;
+        dfb.n_seq = 1; dfb.n_tok = 8; dfb.n_out = 7; dfb.max_q_len = 8;
+        dfb.token_ids = dtids; dfb.positions = dpos; dfb.cu_seqlens = dcu; dfb.out_ids = droids;
+        RadCtx drc{};
+        drc.b = &fb; drc.rank = 0; drc.world = 1; drc.slot_base = 0;
+        qwen4moe_ktq::step(&drc, &dfb);
+        CHECK(drc.step_fail.empty());
+        int n_dfcq = 0, n_dfcan = 0, n_dfconv = 0, n_addnorm = 0;
+        for (const auto& iss : drc.issues) {
+            const auto* op = fb.op_of(iss.op);
+            if (!op) continue;
+            if (op->op == "dflash_conv_had_quant_i8g") ++n_dfcq;
+            if (op->op == "dflash_conv_add_rmsnorm")   ++n_dfcan;
+            if (op->op == "dflash_conv")               ++n_dfconv;
+            if (op->op == "add_rmsnorm")               ++n_addnorm;
+        }
+        CHECK(n_dfcq > 0 && n_dfcan > 0);
+        CHECK_EQ(n_dfconv, 0);
+        CHECK_EQ(n_addnorm, 0);
+    }
+
+    /* 3b. A/B toggles KTQ_FUSE_QSA_WPT=0 and KTQ_FUSE_DFLASH_CONV=0 cleanly revert to unfused. */
+    {
+        setenv("KTQ_FUSE_QSA_WPT", "0", 1);
+        setenv("KTQ_FUSE_DFLASH_CONV", "0", 1);
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/0, /*world=*/1, /*max_spec=*/7);
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+
+        RadBatch b{};
+        int32_t tids[1] = {10}, pos[1] = {5}, sids[1] = {0}, oids[1] = {0};
+        int32_t cu[2] = {0, 1}, used[1] = {6}, pt[1] = {0}, sl[1] = {5}, cl[1] = {5};
+        std::vector<RadKVGroupBatch> kvs;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.block_table = pt; kb.block_table_pitch = 1;
+            kb.slot_mapping = sl; kb.seqused = used;
+            kb.state_index = sids; kb.state_index_pitch = 1;
+            kvs.push_back(kb);
+        }
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = 1; b.n_tok = 1; b.n_out = 1; b.n_spec = 0;
+        b.n_seq_decode = 1; b.n_tok_decode = 1;
+        b.token_ids = tids; b.positions = pos; b.seq_ids = sids; b.out_ids = oids;
+        b.ctx_lens = cl; b.cu_seqlens = cu; b.max_q_len = 1; b.max_ctx_len = 5;
+        b.kv = kvs.data(); b.n_kv_groups = (int)kvs.size();
+
+        RadCtx rc{};
+        rc.b = &fb; rc.rank = 0; rc.world = 1; rc.slot_base = 0;
+        qwen4moe_ktq::step(&rc, &b);
+        CHECK(rc.step_fail.empty());
+        int attn_idx = -1, qsa_bkey_idx = -1, qsa_tail_idx = -1, qsa_wpt_cnt = 0;
         for (int i = 0; i < (int)rc.issues.size(); ++i) {
             const auto* op = fb.op_of(rc.issues[i].op);
             if (!op) continue;
             if (op->op == "attn_paged") attn_idx = i;
             if (op->op == "qsa_block_key") qsa_bkey_idx = i;
             if (op->op == "qsa_tail_store") qsa_tail_idx = i;
+            if (op->op == "qsa_work_bkey_tail") ++qsa_wpt_cnt;
         }
         CHECK(attn_idx >= 0 && qsa_bkey_idx > attn_idx && qsa_tail_idx > qsa_bkey_idx);
+        CHECK_EQ(qsa_wpt_cnt, 0);
+
+        RadBatch dfb = b;
+        int32_t dtids[8] = {1, 2, 3, 4, 5, 6, 7, 8}, dpos[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t dcu[2] = {0, 8}, droids[7] = {1, 2, 3, 4, 5, 6, 7};
+        dfb.draft_pass = 1;
+        dfb.n_seq = 1; dfb.n_tok = 8; dfb.n_out = 7; dfb.max_q_len = 8;
+        dfb.token_ids = dtids; dfb.positions = dpos; dfb.cu_seqlens = dcu; dfb.out_ids = droids;
+        RadCtx drc{};
+        drc.b = &fb; drc.rank = 0; drc.world = 1; drc.slot_base = 0;
+        qwen4moe_ktq::step(&drc, &dfb);
+        CHECK(drc.step_fail.empty());
+        int n_dfcq = 0, n_dfcan = 0, n_dfconv = 0;
+        for (const auto& iss : drc.issues) {
+            const auto* op = fb.op_of(iss.op);
+            if (!op) continue;
+            if (op->op == "dflash_conv_had_quant_i8g") ++n_dfcq;
+            if (op->op == "dflash_conv_add_rmsnorm")   ++n_dfcan;
+            if (op->op == "dflash_conv")               ++n_dfconv;
+        }
+        CHECK_EQ(n_dfcq, 0);
+        CHECK_EQ(n_dfcan, 0);
+        CHECK(n_dfconv > 0);
+        unsetenv("KTQ_FUSE_QSA_WPT");
+        unsetenv("KTQ_FUSE_DFLASH_CONV");
     }
 
     TEST_HEAD_KTQ = 0;

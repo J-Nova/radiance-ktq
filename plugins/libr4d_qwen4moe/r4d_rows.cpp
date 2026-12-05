@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schema, kernel row, and ABI 48 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_qwen4moe.
  *
- * Minimal delta kernel library providing 16-head QSA indexer block scoring (`qsa_score_bf16_h16`)
- * for Qwen4 dense models (`indexer_n_heads` 9..16). Stock Radiance v2.6.0 `libr4d.so` natively
- * serves Qwen4-35B-A3B QSA (`head_dim 256`, `block_size 4`, `gqa 4/8`) and DFlash2
- * (`head_dim 128`, `gqa 8`, `block_size 16`, sliding window) paged attention.
+ * RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.6.0:
+ *   - qsa_score_bf16_h16:              16-head QSA indexer block score (heads 9..16)
+ *   - dflash_conv_had_quant_i8g_bf16:  fused DFlash2 prepare conv + FWHT128 + i8g quant
+ *   - dflash_conv_add_rmsnorm_bf16:    fused DFlash2 finish conv + residual add + RMSNorm
+ *   - qsa_work_bkey_tail_bf16:         fused Qwen4 QSA work + block_key + bounded tail store
+ *
+ * Stock Radiance v2.6.0 `libr4d.so` natively serves Qwen4-35B-A3B QSA (`head_dim 256`,
+ * `block_size 4`, `gqa 4/8`) and DFlash2 (`head_dim 128`, `gqa 8`, `block_size 16`, sliding
+ * window) paged attention. All exported kernels provide level-2 kernel chaining
+ * (rad_kernel_chain == 2).
  */
 
 #include "r4d_plugin.h"
@@ -23,14 +29,18 @@
 #define NOTUNE nullptr, 0, nullptr
 
 #define P_INT(k)   { (k), RAD_P_INT, RAD_REQUIRED }
+#define P_INTO(k)  { (k), RAD_P_INT, RAD_OPTIONAL }
+#define P_F64(k)   { (k), RAD_P_F64, RAD_REQUIRED }
+#define P_F64O(k)  { (k), RAD_P_F64, RAD_OPTIONAL }
 #define P_STR(k)   { (k), RAD_P_STR, RAD_REQUIRED }
+#define P_STRO(k)  { (k), RAD_P_STR, RAD_OPTIONAL }
 
 #define C_GE(k, v)  { (k), RAD_C_GE,  (long long)(v), nullptr }
 #define C_LE(k, v)  { (k), RAD_C_LE,  (long long)(v), nullptr }
 #define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
 #define C_IN(k, s)  { (k), RAD_C_IN,  0, (s) }
 
-/* ==================================================================================== schema */
+/* ==================================================================================== schemas */
 
 static const RadParamSpec pQsaScore[] = {
     P_INT("M"),
@@ -49,9 +59,96 @@ static const RadOperandSpec oQsaScore[] = {
     { "score", RAD_OPD_OUT, 0 },
 };
 
+static const RadParamSpec pDflashConvHadQuantI8g[] = {
+    P_INT("T"),
+    P_INT("hidden_size"),
+    P_INT("taps"),
+    P_INT("group_size"),
+    P_INT("NG"),
+    P_INT("block_size"),
+    P_INT("group"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oDflashConvHadQuantI8g[] = {
+    { "x",     RAD_OPD_IN,     0 },
+    { "delta", RAD_OPD_IN,     0 },
+    { "base",  RAD_OPD_WEIGHT, 0 },
+    { "q",     RAD_OPD_OUT,    0 },
+    { "scale", RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pDflashConvAddRmsNorm[] = {
+    P_INT("T"),
+    P_INT("hidden_size"),
+    P_INT("taps"),
+    P_INT("group_size"),
+    P_INT("NG"),
+    P_INT("block_size"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_F64O("wadd"),
+    P_F64O("mult"),
+};
+static const RadOperandSpec oDflashConvAddRmsNorm[] = {
+    { "src",   RAD_OPD_IN,     0 },
+    { "delta", RAD_OPD_IN,     0 },
+    { "base",  RAD_OPD_WEIGHT, 0 },
+    { "x",     RAD_OPD_INOUT,  0 },
+    { "w",     RAD_OPD_WEIGHT, 0 },
+    { "y",     RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pQsaWorkBkeyTail[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("ratio"),
+    P_INT("ring"),
+    P_INT("seqs"),
+    P_INT("rotary_dim"),
+    P_F64("eps"),
+    P_F64("theta"),
+    P_F64O("scale"),
+    P_F64O("wadd"),
+    P_INTO("block_size"),
+    P_STR("dtype"),
+    P_STRO("mode"),
+    P_STRO("sections"),
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_magnitude"),
+    { "work", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
+};
+static const RadOperandSpec oQsaWorkBkeyTail[] = {
+    { "k",     RAD_OPD_IN,     0 },
+    { "pos",   RAD_OPD_IN,     0 },
+    { "cu",    RAD_OPD_IN,     0 },
+    { "state", RAD_OPD_INOUT,  0 },
+    { "sidx",  RAD_OPD_IN,     0 },
+    { "bt",    RAD_OPD_IN,     0 },
+    { "w",     RAD_OPD_WEIGHT, 0 },
+    { "rope",  RAD_OPD_IN,     1 },
+    { "page",  RAD_OPD_OUT,    0 },
+    { "bpos",  RAD_OPD_OUT,    0 },
+    { "nc",    RAD_OPD_OUT,    0 },
+    { "cache", RAD_OPD_INOUT,  1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("qsa_score", pQsaScore, oQsaScore,
            "QSA indexer block score: sum over heads of relu(q . bk) / sqrt(n)"),
+    SCHEMA("dflash_conv_had_quant_i8g", pDflashConvHadQuantI8g, oDflashConvHadQuantI8g,
+           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + 128-wide FWHT + "
+           "symmetric int8 per-group quantization (group 128 or 256). Byte-identical to "
+           "dflash_conv followed by had_quant_act_i8g."),
+    SCHEMA("dflash_conv_add_rmsnorm", pDflashConvAddRmsNorm, oDflashConvAddRmsNorm,
+           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + in-place residual "
+           "add x = bf16(x + h2) + RMSNorm y = bf16(x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult). "
+           "Byte-identical to dflash_conv followed by add_rmsnorm; src, x, and y must not alias."),
+    SCHEMA("qsa_work_bkey_tail", pQsaWorkBkeyTail, oQsaWorkBkeyTail,
+           "Fused Qwen4 QSA key side: qsa_work + qsa_block_key (mean -> BF16, RMSNorm with "
+           "w + wadd -> BF16, NeoX/M-RoPE/IM-RoPE with optional YaRN) + bounded qsa_tail_store "
+           "for sequences with t1 - t0 <= ring - ratio + 1."),
 };
 
 /* ==================================================================================== kernels */
@@ -59,6 +156,27 @@ static const RadOpSchema kSchemas[] = {
 static const RadConstraint cQsaScoreH16[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256),
     C_GE("heads", 9), C_LE("heads", 16),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cDflashConvHadQuantI8g[] = {
+    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
+    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cDflashConvAddRmsNorm[] = {
+    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
+    C_GE("taps", 2), C_LE("taps", 4),
+    C_GE("group_size", 1), C_LE("group_size", 256),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cQsaWorkBkeyTail[] = {
+    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256),
+    C_GE("ratio", 4), C_LE("ratio", 4),
     C_IN("dtype", "bf16"),
 };
 
@@ -71,6 +189,30 @@ static const RadKernelInfo kKernels[] = {
       ROW(cQsaScoreH16), NOTUNE,
       nullptr, nullptr, r4d_rad_qsa_score_h16, nullptr, nullptr, nullptr,
       r4d_shape_qsa_score },
+    { "dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
+      "Fused DFlash2 prepare conv + 128-wide FWHT + symmetric int8 activation quantization",
+      "hidden_size multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
+      "bf16 x/delta/base in, int8 codes and f32 per-group scales out",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cDflashConvHadQuantI8g), NOTUNE,
+      nullptr, nullptr, r4d_rad_dflash_conv_had_quant_i8g, nullptr, nullptr, nullptr,
+      r4d_shape_dflash_conv_had_quant_i8g },
+    { "dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
+      "Fused DFlash2 finish conv + in-place residual add + RMSNorm",
+      "hidden_size multiple of 32, taps 2 or 4, pow2 group_size 1..256, disjoint src/x/y",
+      "bf16 src/delta/base in, bf16 x inout, f32/bf16 w in, bf16 y out",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cDflashConvAddRmsNorm), NOTUNE,
+      nullptr, nullptr, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr,
+      r4d_shape_dflash_conv_add_rmsnorm },
+    { "qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
+      "Fused Qwen4 QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
+      "n 128 or 256, ratio 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
+      "bf16 raw keys and tail state, f32/bf16 k_norm gain, i32 tables, bf16 block-key cache",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cQsaWorkBkeyTail), NOTUNE,
+      nullptr, nullptr, r4d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr,
+      r4d_shape_qsa_work_bkey_tail },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h (disabled at runtime unless set by a test). */
@@ -83,8 +225,8 @@ int          r4d_dispatch_cap = 0;
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_qwen4moe",
-    "0.2.0",
-    "RDNA4 (gfx1201) Qwen4 delta kernel: 16-head QSA indexer score (qsa_score_bf16_h16)",
+    "0.3.0",
+    "RDNA4 (gfx1201) Qwen4 delta kernels: QSA score h16, QSA work/bkey/tail, and DFlash2 fused conv",
     "gfx1201",
 };
 
@@ -141,8 +283,7 @@ extern "C" int rad_kernel_concurrent(int i) {
 
 extern "C" int rad_kernel_chain(int i) {
     if (i < 0 || i >= rad_kernel_count()) return 0;
-    if (std::strcmp(kKernels[i].name, "qsa_score_bf16_h16") == 0) return 2;
-    return 0;
+    return 2;
 }
 
 extern "C" int rad_kernel_collective(int) {
