@@ -57,6 +57,8 @@ Usage: gpu_gate_oot.sh [options]
 
 Run the unified RDNA 4 (gfx12) GPU verification gate for radiance-ktq-oot and
 emit structured JSON and Markdown reports with clean PASS/FAIL exit codes.
+Note: --cards (2,3), --cpuset-cpus (8-19), and --lock-cmd are maintainer defaults;
+override them on other hosts.
 
 Options:
   --suite quick|full         Gate suite to run (default: quick)

@@ -15,6 +15,7 @@ from pathlib import Path
 
 KNOWN_HANDLES = {
     "keptn42": ("keptn42", "https://codeberg.org/keptn42"),
+    "hero": ("Hero422", "https://codeberg.org/Hero422"),
     "hero422": ("Hero422", "https://codeberg.org/Hero422"),
     "theherobrine422": ("Hero422", "https://codeberg.org/Hero422"),
     "rkcth": ("rkcth", "https://codeberg.org/rkcth"),
@@ -32,7 +33,10 @@ COMMIT_TYPES = [
     ("ci", "CI and Tooling"),
     ("test", "Testing"),
     ("docs", "Documentation"),
+    ("chore", "Maintenance"),
 ]
+
+REPORTED_BY_RE = re.compile(r"^\s*Reported-by:\s*(.+?)\s*$", re.IGNORECASE)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -77,33 +81,76 @@ def detect_prev_tag(repo: Path, head_ref: str = "HEAD", exclude_tag: str = "") -
     return ""
 
 
+def _normalize_contributor(raw_name: str, fallback_url: str = "") -> tuple[str, str, str]:
+    cleaned = raw_name.strip().lstrip("@").strip()
+    key = cleaned.lower()
+    if key in KNOWN_HANDLES:
+        disp, url = KNOWN_HANDLES[key]
+        return disp.lower(), disp, url
+    return key, cleaned, fallback_url
+
+
+def _parse_reported_by_value(value: str) -> tuple[str, str]:
+    fallback_url = ""
+    name = value.strip()
+    m = re.search(r"<([^>]+)>", name)
+    if m:
+        inner = m.group(1).strip()
+        if inner.startswith(("http://", "https://")):
+            fallback_url = inner
+        name = name[: m.start()].strip()
+    return name, fallback_url
+
+
 def collect_contributors(repo: Path, rev_range: str) -> list[tuple[str, int, str]]:
     """Return sorted list of (display_name, commit_count, markdown_link)."""
-    raw = _git(repo, "log", "--no-merges", "--format=%an", rev_range)
+    raw = _git(repo, "log", "--no-merges", "--format=%an%x1f%B%x1e", rev_range)
     counts: dict[str, int] = {}
+    reported_counts: dict[str, int] = {}
     display_for: dict[str, str] = {}
     url_for: dict[str, str] = {}
 
-    for line in raw.splitlines():
-        name = line.strip()
-        if not name:
+    for rec in raw.split("\x1e"):
+        rec = rec.strip()
+        if not rec:
             continue
-        key = name.lower()
-        if key in KNOWN_HANDLES:
-            disp, url = KNOWN_HANDLES[key]
-            canon = disp.lower()
+        if "\x1f" in rec:
+            author_name, body = rec.split("\x1f", 1)
+        else:
+            author_name, body = rec, ""
+
+        author_name = author_name.strip()
+        if author_name:
+            canon, disp, url = _normalize_contributor(author_name)
             counts[canon] = counts.get(canon, 0) + 1
             display_for[canon] = disp
-            url_for[canon] = url
-        else:
-            counts[key] = counts.get(key, 0) + 1
-            display_for[key] = name
-            url_for[key] = ""
+            if url or canon not in url_for:
+                url_for[canon] = url
+
+        for line in body.splitlines():
+            m = REPORTED_BY_RE.match(line)
+            if not m:
+                continue
+            rname, rurl = _parse_reported_by_value(m.group(1))
+            if not rname:
+                continue
+            canon, disp, url = _normalize_contributor(rname, rurl)
+            counts.setdefault(canon, 0)
+            reported_counts[canon] = reported_counts.get(canon, 0) + 1
+            display_for.setdefault(canon, disp)
+            if url and not url_for.get(canon):
+                url_for[canon] = url
+            else:
+                url_for.setdefault(canon, url)
 
     items = []
-    for k, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], display_for[kv[0]].lower())):
+    for k in sorted(
+        display_for.keys(),
+        key=lambda key: (-counts.get(key, 0), -reported_counts.get(key, 0), display_for[key].lower()),
+    ):
         disp = display_for[k]
-        url = url_for[k]
+        cnt = counts.get(k, 0)
+        url = url_for.get(k, "")
         md = f"[@{disp}]({url})" if url and "codeberg.org" in url else (
             f"[{disp}]({url})" if url else disp
         )
@@ -169,8 +216,11 @@ def render_notes(
     lines.append("")
     if contributors:
         for _disp, cnt, md in contributors:
-            unit = "commit" if cnt == 1 else "commits"
-            lines.append(f"- {md} ({cnt} {unit})")
+            if cnt > 0:
+                unit = "commit" if cnt == 1 else "commits"
+                lines.append(f"- {md} ({cnt} {unit})")
+            else:
+                lines.append(f"- {md} (reported)")
     else:
         lines.append("- None recorded in this range.")
     lines.append("")
