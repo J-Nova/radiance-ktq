@@ -17,32 +17,32 @@ repository derive from Radiance's plugin ABI and reference architectures
 (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, rad_block_moe_q,
 rad_block_dflash2), with upstream EXL3 foundations contributed by:
 
-- Deadcode: Radiance core, Plugin ABI 47, out-of-tree SDK, and base
-  architectures
-- mad codebook & EXL3-V3 (Deadcode, Hero422): Deadcode solo designed the
-  computed mad codebook (tcq_code=mad on the rotated int8 grid) and byte-sum
-  iqr_gemv_kernel form for Radiance IQR (docs/IQR.md); Hero422 adapted and
-  improved it for EXL3-V3 (rad-exl3-mix)
-- Hero422: EXL3 dense RDNA 4 kernels (exl3i / exl3r4d fast dense and prefill
-  forms, 129-row A8/AQ threshold, KS slab verify, opt-in EXL3I_INT8_VERIFY,
-  DEC_PREP single-rotation decode, mad GEMV spill removal,
-  docs/PERFORMANCE.md), qwen35_exl3 tensor parallelism and multi-instance
-  serving, table-quantised token embeddings (embed_tq), and gfx12-generic
-  support
+- Deadcode and the Radiance contributors: Radiance core, Plugin ABI 47,
+  out-of-tree SDK, and base architectures
+- Deadcode (mad codebook and iqr_gemv_kernel): Solo author of the computed
+  mad codebook (tcq_code=mad on the rotated int8 grid) and byte-sum
+  iqr_gemv_kernel decode form designed for Radiance IQR (docs/IQR.md)
+- Hero422: EXL3-V3 mad adaptation (rad-exl3-mix), foundational exl3i RDNA 4
+  dense kernels, initial exl3i/mad MoE port (op interface, host reference,
+  initial device rows, test_moe), dense performance optimizations (129-row
+  A8/AQ threshold, KS slab verify, opt-in EXL3I_INT8_VERIFY, DEC_PREP
+  single-rotation decode, mad GEMV spill removal, docs/PERFORMANCE.md),
+  qwen35 tensor parallelism and multi-instance serving, table-quantised token
+  embeddings (embed_tq), and gfx12-generic support
 - Code000: Original Hy4-flash architecture and kernel foundation
   (RadianceHy4Flash: hyv4flash, libr4d_hy4flash, Engram, iHC, DFly2) and
   qwen35_exl3 plugin skeleton and host test infrastructure
-- rkcth: Ripple-65B / DFlash2 fixes (vocab_real masking, split hybrid drafter
-  KV pools, think chat format, r4d_valres FP32 contract, recipe cleanup)
-- krisf: Hy4-flash i8 latent KV report and diagnosis
-- keptn42: Gemma 4 dense/E-series/MoE EXL3 support (gemma4_exl3), Qwen3.5 MoE
-  EXL3 integration (qwen35moe_exl3), Qwen 4 MoE/dense EXL3 plugins, DFlash2
-  wiring, FP8 PLE recipes, and delta kernels (qwen4moe_exl3, qwen4exp_exl3,
-  qwen4_exl3, libr4d_qwen4moe), Ling-3.0 / LingSante EXL3 support
-  (bailing_exl3), Nemotron-H EXL3 support (nemotronh_exl3), Hy4-flash EXL3-V3
-  integration and ABI 46 OOT adaptation (hyv4flash_exl3, libr4d_hy4flash),
-  exl3i ABI v7 review hardening and zero-spill gemmd (6, 6) tuning, EXL3-V3
-  importer extensions (exl3quant), and out-of-tree plugin packaging
+- keptn42: Out-of-tree monorepo packaging and ktqi migration, RDNA 4 MoE
+  kernel engine and optimizations (mad sudot4 dot_run GEMV, INT8 WMMA MoE
+  tile, unified auto-dispatch, width-sharded TP experts and gather_q8,
+  ABI 46/47 GPU kernel chaining, ungated relu2 moe_exl3_up, zero-spill gemmd
+  (6, 6) tuning, upstream Radiance PR #685), 6 MoE architecture plugins
+  (qwen4_ktq, qwen35_ktq, gemma4_ktq, hyv4flash_ktq, bailing_ktq,
+  nemotronh_ktq, plus libr4d_qwen4moe, DFlash2 wiring, and FP8 PLE recipes),
+  and ktqquant importer extensions
+
+For individual per-release fixes, kernel optimizations, and bug reports, see
+CHANGELOG.md.
 
 radiance-exl3
 -------------
@@ -50,12 +50,12 @@ radiance-exl3
 Copyright 2026 Dylan Johnston
 Licensed under the Apache License, Version 2.0.
 
-The routed-expert EXL3 rows (moe_exl3_gate_up / moe_exl3_down) derive from
+The routed-expert MoE rows (moe_exl3_gate_up / moe_exl3_down) derive from
 radiance-exl3:
-- common/exl3import/include/exl3i_moe_abi.h (op contract)
-- plugins/exl3i/moe_ref.c (host reference)
-- plugins/exl3i/exl3i_moe.hip.h and plugins/exl3i/moe.c (device rows)
-- common/exl3_arch/rad_block_moe_q_exl3.h (declare_exl3i / issue_exl3i wiring)
+- common/ktqimport/include/ktqi_moe_abi.h (op contract)
+- plugins/ktqi/moe_ref.c (host reference)
+- plugins/ktqi/ktqi_moe.hip.h and plugins/ktqi/moe.c (device rows)
+- common/ktq_arch/rad_block_moe_q_ktq.h (declare_ktqi / issue_ktqi wiring)
 
 exllamav3
 ---------
@@ -64,6 +64,6 @@ Copyright (c) 2025 Turboderp
 Licensed under the MIT License.
 
 The EXL3 trellis wire format and Hadamard decode algorithms in
-common/exl3import/common/exl3_decode.c,
-common/exl3import/common/exl3i_decode.c, and plugins/exl3i/ are a clean-room
+common/ktqimport/common/ktq_decode.c,
+common/ktqimport/common/ktqi_decode.c, and plugins/ktqi/ are a clean-room
 C/HIP transcription of exllamav3's EXL3 decoding specification.
