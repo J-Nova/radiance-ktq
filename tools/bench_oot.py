@@ -30,10 +30,10 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 DEFAULT_IMAGE = "stilldeadcode/radiance:2.5.0"
-DEFAULT_KERNELS = "libr4d,libavx,ktqi,spechub"
+DEFAULT_KERNELS = "libr4d,libavx,ktqi"
 
 _MOE_HDR_RE = re.compile(
-    r"^(?P<shape>\S+)\s*\|\s*gu\s+K(?P<rate_gu>\S+)\s+dn\s+K(?P<rate_dn>\S+)\s*\|\s*"
+    r"^(?P<shape>[^|]+?)\s*\|\s*gu\s+K(?P<rate_gu>\S+)\s+dn\s+K(?P<rate_dn>\S+)\s*\|\s*"
     r"E=(?P<ne>\d+)\s+k=(?P<topk>\d+)\s+\[gu\s+(?P<gu_n>\d+)x(?P<gu_k>\d+),\s*"
     r"dn\s+(?P<dn_n>\d+)x(?P<dn_k>\d+)\]\s+h_rot=(?P<h_rot>\d+)\s+limit=(?P<limit>[0-9.+-]+)"
 )
@@ -153,7 +153,7 @@ def parse_test_moe_bench_stdout(text: str, moe_mode: str = "auto") -> list[dict[
         mh = _MOE_HDR_RE.match(line.strip())
         if mh:
             cur = {
-                "shape": mh.group("shape"),
+                "shape": mh.group("shape").strip(),
                 "rate_gu": mh.group("rate_gu"),
                 "rate_dn": mh.group("rate_dn"),
                 "n_expert": int(mh.group("ne")),
@@ -237,6 +237,18 @@ def extract_kl_metrics(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summary_median(summary: dict[str, Any], *keys: str) -> float | None:
+    for k in keys:
+        val = summary.get(k)
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, dict):
+            med = _pick_num(val, "median", "mean", "p50", "value")
+            if med is not None:
+                return med
+    return None
+
+
 def extract_serving_metrics(diag: dict[str, Any]) -> dict[str, Any]:
     """Normalize BetterBench / radiance diagnose JSON metrics (c1..c8, pp8k, greedy parity)."""
     conc_map: dict[str, float] = {}
@@ -251,6 +263,22 @@ def extract_serving_metrics(diag: dict[str, Any]) -> dict[str, Any]:
                 tps = _pick_num(v, "tok_s", "tok_per_s", "decode_tok_s", "aggregate_tok_s", "tps")
                 if tps is not None:
                     conc_map[str(k)] = tps
+    elif isinstance(diag.get("concurrency"), list):
+        # Format A2: Radiance v2.5.x diagnose.json list of {"streams": N, "summary": {...}}
+        for item in diag["concurrency"]:
+            if not isinstance(item, dict) or "streams" not in item:
+                continue
+            summary = item.get("summary") if isinstance(item.get("summary"), dict) else item
+            tps = _summary_median(
+                summary,
+                "requests.aggregate_tok_s",
+                "requests.stream_tok_s.p50",
+                "aggregate_tok_s",
+                "tok_s",
+            )
+            if tps is not None:
+                conc_map[str(int(item["streams"]))] = tps
+
     if isinstance(diag.get("prefill"), dict):
         for k, v in diag["prefill"].items():
             if isinstance(v, (int, float)):
@@ -259,8 +287,25 @@ def extract_serving_metrics(diag: dict[str, Any]) -> dict[str, Any]:
                 tps = _pick_num(v, "tok_s", "tok_per_s", "prefill_tok_s", "tps")
                 if tps is not None:
                     prefill_map[str(k)] = tps
+    elif isinstance(diag.get("prefill"), list):
+        # Format A2: Radiance v2.5.x diagnose.json list of {"requested_tokens": N, "summary": {...}}
+        for item in diag["prefill"]:
+            if not isinstance(item, dict):
+                continue
+            plen = item.get("requested_tokens", item.get("prompt_tokens"))
+            if plen is None:
+                continue
+            summary = item.get("summary") if isinstance(item.get("summary"), dict) else item
+            tps = _summary_median(
+                summary,
+                "requests.prefill_tok_s.p50",
+                "prefill_tok_s",
+                "tok_s",
+            )
+            if tps is not None:
+                prefill_map[str(int(plen))] = tps
 
-    # Format B: radiance diagnose list of points [{"concurrency": 1, "tok_s": ...}, {"prefill": 8192, ...}]
+    # Format B: generic list of points [{"concurrency": 1, "tok_s": ...}, {"prefill_tokens": 8192, ...}]
     for list_key in ("decode", "points", "runs", "results"):
         items = diag.get(list_key)
         if not isinstance(items, list):
@@ -291,7 +336,16 @@ def extract_serving_metrics(diag: dict[str, Any]) -> dict[str, Any]:
 
     greedy = diag.get("greedy_match")
     if greedy is None and "parity" in diag and isinstance(diag["parity"], dict):
-        greedy = diag["parity"].get("greedy_match")
+        par = diag["parity"]
+        if "greedy_match" in par:
+            greedy = par.get("greedy_match")
+        elif "compared" in par and "identical" in par:
+            comp = int(par["compared"])
+            ident = int(par["identical"])
+            diff_list = par.get("differing") or []
+            miss_list = par.get("missing") or []
+            if comp > 0:
+                greedy = (ident == comp) and (len(diff_list) == 0) and (len(miss_list) == 0)
 
     return {
         "c1_tok_s": c1,
@@ -773,13 +827,13 @@ def run_serving(args: argparse.Namespace, repo: Path) -> int:
         f"    model: {Path(model_str).resolve()}\n"
         f"    tp: {args.tp}\n"
         "    p2p: on\n"
+        "    tp-wire: exact\n"
         f"    kv-cache-dtype: {args.kv_cache_dtype}\n"
         f"    max-model-len: {max(args.prefill_len + args.decode_tokens + 512, 8192)}\n"
         f"    max-num-seqs: {args.max_num_seqs}\n"
         f"    diagnose: {diag_dir}\n"
         f"    diagnose-tokens: {args.decode_tokens}\n"
         f"    diagnose-concurrency: {args.concurrency}\n"
-        f"    diagnose-prefill: {args.prefill_len}\n"
         f"    diagnose-runs: {args.runs}\n"
     )
     yaml_path.write_text(yaml_text, encoding="utf-8")

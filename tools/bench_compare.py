@@ -190,6 +190,14 @@ def compare_serving(
     add_speed_row("decode c1", bs.get("c1_tok_s"), cs.get("c1_tok_s"))
     add_speed_row("decode c8", bs.get("c8_tok_s"), cs.get("c8_tok_s"))
     add_speed_row("prefill pp8k", bs.get("pp8k_tok_s"), cs.get("pp8k_tok_s"))
+    b_pref = bs.get("prefill") if isinstance(bs.get("prefill"), dict) else {}
+    c_pref = cs.get("prefill") if isinstance(cs.get("prefill"), dict) else {}
+    extra_plens = sorted(
+        {k for k in set(b_pref.keys()) | set(c_pref.keys()) if str(k) != "8192"},
+        key=lambda x: (int(x) if str(x).isdigit() else 0, str(x)),
+    )
+    for plen in extra_plens:
+        add_speed_row(f"prefill pp{plen}", b_pref.get(plen), c_pref.get(plen))
 
     # Greedy parity check
     bg = bs.get("greedy_match")
