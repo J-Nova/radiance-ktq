@@ -708,7 +708,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);
     op_qff = dflash_decl_quant(b, qop, qrows, g.n_ff,   qgr, g.dtype, w.ffn,  w.ffq, w.ffs);
-    if (cfg.act_i8 && rad_op_declared(b, "gated_had_quant_i8g")) {
+    if (cfg.act_i8 && (qgr == 128 || qgr == 256) && !std::strcmp(g.dtype, "bf16") &&
+        g.n_ff % qgr == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
         const rad_op o = RAD_OP(b, "gated_had_quant_i8g",
                                 RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
                                            RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
@@ -807,12 +808,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     {
         /* Only for a shape a library serves: an op declared for one that resolves to no device
          * kernel is a hole that refuses startup (Program::device_holes), whether or not it is
-         * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
-         * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
-         * the chain. */
+         * issued, so the block asks within libr4d's span for the fold (head_dim 128, 256, or 512;
+         * bf16 rows; bf16 or i8 KV cache). */
+        const bool kv_ok = !std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8");
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
-                                !std::strcmp(g.dtype, "bf16");
+                                !std::strcmp(g.dtype, "bf16") && kv_ok;
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);
