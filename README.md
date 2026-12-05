@@ -1,6 +1,6 @@
 # radiance-ktq
 
-Out-of-tree KTQ (and legacy EXL3-V3 compatible) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on RDNA 4 (`gfx12`) GPUs.
+Out-of-tree **KTQ** (**Knapsack Trellis Quant**, knapsack DP mixed-bitrate layer allocation + trellis-coded quantization, legacy EXL3-V3 compatible) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on RDNA 4 (`gfx12`) GPUs.
 Load prebuilt `.so` plugins directly on top of stock `stilldeadcode/radiance`, or build from source against an installed Radiance SDK prefix with zero core patches.
 See the [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) page for the exact stock Radiance version and Plugin ABI targeted by each release.
 
