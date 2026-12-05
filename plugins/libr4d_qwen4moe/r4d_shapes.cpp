@@ -2,7 +2,8 @@
 // Copyright 2026 keptn42
 /* r4d_shapes.cpp -- operand shape and content descriptions for libr4d_qwen4moe.
  *
- * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>).
+ * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), covering qsa_score, DFlash2 fused convs,
+ * qsa_work_bkey_tail, hc_write, hc_read, and the fused BF16 HyperConn write-read junctions.
  */
 
 #include <cstdlib>
@@ -21,6 +22,13 @@ RadOpdDesc opd(uint32_t dt, int64_t d0, int64_t d1 = 0, int64_t d2 = 0, int64_t 
     return d;
 }
 
+RadOpdDesc opd_absent() {
+    RadOpdDesc d{};
+    d.idx_const = -1;
+    d.flags     = RAD_OPD_F_ABSENT;
+    return d;
+}
+
 RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max, int64_t konst = -1,
                    uint32_t flags = 0) {
     RadOpdDesc d = opd((uint32_t)RAD_I32, d0, d1);
@@ -28,12 +36,6 @@ RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max, int64_t konst = -1,
     d.idx_max   = idx_max;
     d.idx_const = konst;
     d.flags     = flags;
-    return d;
-}
-
-RadOpdDesc opd_absent() {
-    RadOpdDesc d{};
-    d.flags = RAD_OPD_F_ABSENT;
     return d;
 }
 
@@ -59,6 +61,26 @@ int64_t pi(const RadParam* p, int n_p, const char* k, int64_t dflt = 0) {
 uint32_t dt_act(const RadParam* p, int n_p, const char* key) {
     const uint32_t dt = rad_dtype_parse(r4d_pgets(p, n_p, key));
     return dt == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt;
+}
+
+void fill_hc_read_tail(const RadParam* p, int n_p, int64_t M, int64_t n, int64_t hc,
+                       int64_t lr, uint32_t D, RadOpdDesc* tail) {
+    const int64_t hn  = hc * n;
+    const int64_t inj = pi(p, n_p, "inject", 1);
+    const int64_t grp = pi(p, n_p, "group", 0);
+    const int64_t rot = pi(p, n_p, "rotate", 0);
+    const int64_t ng  = (grp > 0) ? (n / grp) : 0;
+
+    tail[0] = opd((uint32_t)RAD_F32, hn);
+    tail[1] = opd(D, lr, hn);
+    tail[2] = opd(D, hn, lr);
+    tail[3] = inj ? opd(D, hc, hn) : opd_absent();
+    tail[4] = opd(D, M, n);
+    tail[5] = inj ? opd(D, M, hc) : opd_absent();
+    tail[6] = (grp > 0 && ng > 0) ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_absent();
+    tail[7] = (grp > 0 && ng > 0) ? opd((uint32_t)RAD_F32, M, ng) : opd_absent();
+    tail[8] = (rot && grp > 0 && ng > 0) ? opd((uint32_t)RAD_F8E4M3, M, n) : opd_absent();
+    tail[9] = (rot && grp > 0 && ng > 0) ? opd((uint32_t)RAD_F32, M, ng) : opd_absent();
 }
 
 }  /* namespace */
@@ -157,5 +179,118 @@ extern "C" int r4d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int oper
         opd_idx(seqs, 0, blocks + 1),
         opd(D, blocks, n),
     };
+    R4D_PICK(l);
+}
+
+/* hc_write: y [M, n], inj [M, hc], h [M, hc*n]. */
+extern "C" int r4d_shape_hc_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    if (M <= 0 || n <= 0 || hc <= 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, hc),
+        opd(D, M, hc * n),
+    };
+    R4D_PICK(l);
+}
+
+/* hc_read: h, w, mix_down, mix_up, inject_w?, x, inj?, q?, scale?, rq?, rscale?. */
+extern "C" int r4d_shape_hc_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    if (M <= 0 || n <= 0 || hc <= 1 || lr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    RadOpdDesc l[11];
+    l[0] = opd(D, M, hc * n);
+    fill_hc_read_tail(p, n_p, M, n, hc, lr, D, l + 1);
+    R4D_PICK(l);
+}
+
+/* hc_write_read (stock v2.6.0 kRadSo_295, 12 operands):
+ * h (INOUT), w, mix_down, mix_up, inject_w?, x (INOUT: y on entry, x on exit),
+ * inj?, q?, scale?, rq?, rscale?, inj_prev. */
+extern "C" int r4d_shape_hc_write_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    if (M <= 0 || n <= 0 || hc <= 1 || lr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    RadOpdDesc l[12];
+    l[0] = opd(D, M, hc * n);
+    fill_hc_read_tail(p, n_p, M, n, hc, lr, D, l + 1);
+    l[11] = opd(D, M, hc);
+    R4D_PICK(l);
+}
+
+/* ar_hc_write_read (13 operands): y, inj_in, h, w, mix_down, mix_up, inject_w?,
+ * x, inj?, q?, scale?, rq?, rscale?. */
+extern "C" int r4d_shape_ar_hc_write_read(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    if (M <= 0 || n <= 0 || hc <= 1 || lr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    RadOpdDesc l[13];
+    l[0] = opd(D, M, n);
+    l[1] = opd(D, M, hc);
+    l[2] = opd(D, M, hc * n);
+    fill_hc_read_tail(p, n_p, M, n, hc, lr, D, l + 3);
+    R4D_PICK(l);
+}
+
+/* gather_hc_write: ye, ew, sorted_tok, shared?, shared_gate?, y, inj, h. */
+extern "C" int r4d_shape_gather_hc_write(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || n <= 0 || hc <= 1 || k <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const char* act = r4d_pgets(p, n_p, "act");
+    const bool has_shared = (act && std::strcmp(act, "sigmoid") == 0);
+    const RadOpdDesc l[] = {
+        opd(D, M * k, n),
+        opd(D, M, k),
+        opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        has_shared ? opd(D, M, n) : opd_absent(),
+        has_shared ? opd(D, M) : opd_absent(),
+        opd(D, M, n),
+        opd(D, M, hc),
+        opd(D, M, hc * n),
+    };
+    R4D_PICK(l);
+}
+
+/* gather_hc_write_read / ar_gather_hc_write_read: gather_hc_write's 8 + hc_read tail's 10. */
+extern "C" int r4d_shape_gather_hc_write_read(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t n  = pi(p, n_p, "n");
+    const int64_t hc = pi(p, n_p, "hc");
+    const int64_t k  = pi(p, n_p, "top_k");
+    const int64_t lr = pi(p, n_p, "lowrank");
+    if (M <= 0 || n <= 0 || hc <= 1 || k <= 0 || lr <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const char* act = r4d_pgets(p, n_p, "act");
+    const bool has_shared = (act && std::strcmp(act, "sigmoid") == 0);
+    RadOpdDesc l[18];
+    l[0] = opd(D, M * k, n);
+    l[1] = opd(D, M, k);
+    l[2] = opd_idx(M * k, 0, M * k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);
+    l[3] = has_shared ? opd(D, M, n) : opd_absent();
+    l[4] = has_shared ? opd(D, M) : opd_absent();
+    l[5] = opd(D, M, n);
+    l[6] = opd(D, M, hc);
+    l[7] = opd(D, M, hc * n);
+    fill_hc_read_tail(p, n_p, M, n, hc, lr, D, l + 8);
     R4D_PICK(l);
 }

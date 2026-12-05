@@ -2761,12 +2761,14 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         CHECK(!m.has_tail_tap);
         CHECK(m.op_gather_h != 0);
 
-        /* Decode verify T=8, n_out=8: bypasses op_gather, passes m.a_x.x directly to op_logits. */
+        /* Decode verify T=8, n_out=8: bypasses op_gather, passes m.a_x.x directly to op_logits.
+         * Final output_hc is either standalone m.mixer.op_read or fused into layers.back().op_ffn_to_next. */
         RadCtx rc_dec = run_step(fb, 8, 8, RAD_PHASE_DECODE);
         int n_mix = 0, n_gh = 0, n_g = 0, n_log = 0;
         rad_buf log_buf = 0;
         for (const auto& is : rc_dec.issues) {
-            if (is.op == m.mixer.op_read) ++n_mix;
+            if (is.op == m.mixer.op_read ||
+                (m.layers.back().op_ffn_to_next && is.op == m.layers.back().op_ffn_to_next)) ++n_mix;
             if (is.op == m.op_gather_h)   ++n_gh;
             if (is.op == m.op_gather)     ++n_g;
             if (is.op == m.op_logits) { ++n_log; log_buf = is.opd[0].handle; }
@@ -2781,7 +2783,8 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         RadCtx rc_mid = run_step(fb, 32, 0, RAD_PHASE_PREFILL);
         n_mix = n_gh = n_g = n_log = 0;
         for (const auto& is : rc_mid.issues) {
-            if (is.op == m.mixer.op_read) ++n_mix;
+            if (is.op == m.mixer.op_read ||
+                (m.layers.back().op_ffn_to_next && is.op == m.layers.back().op_ffn_to_next)) ++n_mix;
             if (is.op == m.op_gather_h)   ++n_gh;
             if (is.op == m.op_gather)     ++n_g;
             if (is.op == m.op_logits)     ++n_log;
@@ -2819,7 +2822,8 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         n_mix = n_gh = n_g = n_log = 0;
         log_buf = 0;
         for (const auto& is : rc_all.issues) {
-            if (is.op == m.mixer.op_read) ++n_mix;
+            if (is.op == m.mixer.op_read ||
+                (m.layers.back().op_ffn_to_next && is.op == m.layers.back().op_ffn_to_next)) ++n_mix;
             if (is.op == m.op_gather_h)   ++n_gh;
             if (is.op == m.op_gather)     ++n_g;
             if (is.op == m.op_logits) { ++n_log; log_buf = is.opd[0].handle; }
@@ -2849,12 +2853,162 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         int n_mix = 0, n_g = 0;
         int64_t mix_n = 0;
         for (const auto& is : rc_pre.issues) {
-            if (is.op == m.mixer.op_read) { ++n_mix; mix_n = is.n; }
+            if (is.op == m.mixer.op_read ||
+                (m.layers.back().op_ffn_to_next && is.op == m.layers.back().op_ffn_to_next)) {
+                ++n_mix; mix_n = is.n;
+            }
             if (is.op == m.op_gather)     ++n_g;
         }
         CHECK_EQ(n_mix, 1);
         CHECK_EQ(mix_n, (int64_t)16);
         CHECK_EQ(n_g, 1);
+    }
+}
+
+TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "320");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("full_attention_interval", "4");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "[2]");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("eos_token_id", "151645");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("split_ngram_parts", "512");
+    mv.add("ple_conv_kernel_size", "4");
+
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+    auto count_issued = [](const RadCtx& c, const RadBuilder& fb, const char* op) {
+        int n = 0;
+        for (const auto& rec : c.issues) {
+            if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == op) ++n;
+        }
+        return n;
+    };
+
+    /* TP1: hc_write_read, gather_hc_write (layer 0 before PLE), gather_hc_write_read (layers 1..3). */
+    {
+        unsetenv("KTQ_FUSE_HC_JUNCTION");
+        RadBuilder fb;
+        const RadBuildCtx ctx = make_ctx(0, 1, 0);
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.layers[0].op_mix_to_ffn != 0);
+        CHECK(m.layers[0].op_gather_write != 0);
+        CHECK(m.layers[0].op_ffn_to_next == 0);   /* PLE on layer 1 blocks fusion across 0 -> 1 */
+        CHECK(m.layers[1].op_ffn_to_next != 0);
+        CHECK(m.layers[2].op_ffn_to_next != 0);
+        CHECK(m.layers[3].op_ffn_to_next != 0);   /* fuses into output_hc */
+
+        auto run_t = [&](int T, int phase, int cvec) {
+            RadCtx dc{};
+            dc.b = &fb;
+            dc.rank = 0;
+            dc.world = 1;
+            dc.slot_base = 0;
+            std::vector<int32_t> tids((size_t)T, 1), pos((size_t)T, 0), slots((size_t)T, 0);
+            for (int i = 0; i < T; ++i) { pos[i] = i; slots[i] = i; }
+            int32_t cu[2] = { 0, T }, cl[1] = { T }, sq[1] = { T };
+            int32_t bt[16] = { 0 }, sidx[1] = { 0 }, oids[1] = { T - 1 }, nacc[1] = { 0 };
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(i + 1);
+                kb.slot_mapping = slots.data();
+                kb.block_table = bt;
+                kb.block_table_pitch = 16;
+                kb.seqused = sq;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 1;
+                kvb.push_back(kb);
+            }
+            RadBatch b{};
+            b.phase = phase; b.n_tok = T; b.n_seq = 1; b.n_out = 1;
+            b.max_q_len = T; b.max_ctx_len = T;
+            b.control_vector = cvec;
+            b.token_ids = tids.data(); b.positions = pos.data();
+            b.cu_seqlens = cu; b.ctx_lens = cl; b.num_accepted = nacc; b.out_ids = oids;
+            b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+            qwen4exp_ktq::step(&dc, &b);
+            CHECK(dc.step_fail.empty());
+            return dc;
+        };
+
+        const RadCtx c_dec = run_t(1, RAD_PHASE_DECODE, 0);
+        CHECK_EQ(count_issued(c_dec, fb, "hc_write_read"), 4);
+        CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write"), 1);
+        CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write_read"), 3);
+        /* Verify hc_write_read issues exact 12-operand v2.6.0 kRadSo_295 layout. */
+        for (const auto& rec : c_dec.issues) {
+            if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == "hc_write_read")
+                CHECK_EQ((int)rec.opd.size(), 12);
+        }
+
+        /* Control vector active: FFN -> next layer falls back to gather_hc_write + hc_read. */
+        const RadCtx c_cv = run_t(1, RAD_PHASE_DECODE, 1);
+        CHECK_EQ(count_issued(c_cv, fb, "hc_write_read"), 4);
+        CHECK_EQ(count_issued(c_cv, fb, "gather_hc_write"), 4);
+        CHECK_EQ(count_issued(c_cv, fb, "gather_hc_write_read"), 0);
+
+        /* Prefill T = 64 > 32: zero junctions issued. */
+        const RadCtx c_pf = run_t(64, RAD_PHASE_PREFILL, 0);
+        CHECK_EQ(count_issued(c_pf, fb, "hc_write_read"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write_read"), 0);
+    }
+
+    /* TP2: ar_hc_write_read + ar_gather_hc_write_read (skipping layer 0 -> 1 across PLE). */
+    {
+        RadBuilder fb;
+        const RadBuildCtx ctx = make_ctx(0, 2, 0);
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.layers[0].op_mix_to_ffn != 0 && m.layers[0].mix_ffn_ar);
+        CHECK(m.layers[0].op_ffn_to_next == 0);
+        CHECK(m.layers[1].op_ffn_to_next != 0 && m.layers[1].ffn_next_ar &&
+              m.layers[1].ffn_next_gather);
+        CHECK(has_op(fb, "ar_hc_write_read"));
+        CHECK(has_op(fb, "ar_gather_hc_write_read"));
+    }
+
+    /* KTQ_FUSE_HC_JUNCTION=0 disables all fused HyperConn junctions cleanly. */
+    {
+        setenv("KTQ_FUSE_HC_JUNCTION", "0", 1);
+        RadBuilder fb;
+        const RadBuildCtx ctx = make_ctx(0, 1, 0);
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK(!has_op(fb, "hc_write_read"));
+        CHECK(!has_op(fb, "gather_hc_write"));
+        CHECK(!has_op(fb, "gather_hc_write_read"));
+        unsetenv("KTQ_FUSE_HC_JUNCTION");
     }
 }
 
