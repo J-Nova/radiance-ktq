@@ -72,7 +72,7 @@ Use the plugin or top-level area name:
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.5.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: Python unit tests, script syntax, dry-runs, and `tools/validate_ci_configs.py`).
-6. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths.
+6. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths. Use `tools/gpu_gate_oot.sh --suite quick|full` on RDNA 4 hardware to run the GPU ctest suite, chaining/KDA checks, and emit structured JSON/Markdown gate reports (`--dry-run` works on CPU-only machines).
 7. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
 
 For release preparation, run `tools/release_oot.sh --version <tag> --prefix <sdk-prefix>` (or `--dry-run` on CPU) to orchestrate `verify_oot.sh`, `package_release.sh`, `smoke_docker_oot.sh --tarball`, and `release_notes_draft.py` before tagging or publishing.
