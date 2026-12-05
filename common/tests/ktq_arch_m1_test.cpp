@@ -1488,6 +1488,7 @@ static void test_m1_hardening_contracts() {
         ab_small.width = 1;
         assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab_small, x, 0, w_norm, 0) == RAD_E_INVAL);
         ab_small = ab;
+        ab_small.name = "aq_bad_xb";
         ab_small.width_xb = 1;
         assert(aq.declare(&b, M, 256, "rmsnorm", 1e-6, 0.0, RAD_BF16, { &wt }, &ab_small, x, 0, w_norm, 0) == RAD_E_INVAL);
 
