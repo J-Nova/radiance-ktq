@@ -1174,6 +1174,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.attn.pf_rows = kPrefetchStepRows;
         lay.gdn.pf_rows = kPrefetchStepRows;
         const bool want_arn = QWEN35_KTQ_MOE != 0 && m.defer_add && l > 0;
+        /* the dense trunk at TP2: each block's input norm takes the block before's all-reduce and add as one
+         * ar_rmsnorm at the rows its AQ site does not take (arn_at; issued by step) */
+        const bool dense_arn = QWEN35_KTQ_MOE == 0 && m.defer_add && g.world == 2;
 
         const char* pre = "model.language_model.layers";
         if (lay.full) {
@@ -1186,7 +1189,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
-            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as, want_arn));
+            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
+                                          want_arn || (dense_arn && l > 0), dense_arn));
         } else {
             GdnKTQ::Src gs{};
             gs.norm     = nm.ckpt("%s.%lld.input_layernorm.weight",           pre, (long long)l);
@@ -1201,7 +1205,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             GdnKTQ::Config lc = gc;
             lc.ab_rows = m.ab_rows[(size_t)l];
-            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs, want_arn));
+            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs,
+                                         want_arn || (dense_arn && l > 0), dense_arn));
         }
         if (tree_want && !(lay.full ? lay.attn.op_attn_tree : lay.gdn.op_cr_tree))
             tree_all = false;
@@ -1260,7 +1265,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
         ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
-        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
+        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, dense_arn));
 #endif
     }
     if (tree_want && !tree_all)
@@ -1298,6 +1303,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers.back().moe.ar_out_take = rad::ktq::kArOutExact;
         }
     }
+#else
+    if (m.defer_add && g.world == 2 && final_wadd == g.wadd)   /* the last block's all-reduce and add (step) */
+        m.op_final_arn = decl_ar_rmsnorm(b, g, m.w_out_norm, m.b_h, m.b_x, m.b_h);
 #endif
 
     if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
@@ -1608,16 +1616,26 @@ static void step(RadCtx* c, const RadBatch* batch) {
         pend = (l.moe.op_add == 0);
         pend_ar = pend && l.moe.ar_out && ar_wire_is_exact(m.g, T);
 #else
-        if (l.full) l.attn.step(c, batch, pend, m.defer_add);
-        else        l.gdn.step(c, batch, pend, m.defer_add);
+        /* TP2: an all-reduce goes into the next norm's ar_rmsnorm at the rows that norm takes it (arn_at) */
+        const bool ar_mlp = m.defer_add && l.mlp.arn_at(T);
+        if (l.full) l.attn.step(c, batch, pend, m.defer_add, pend_ar, ar_mlp);
+        else        l.gdn.step(c, batch, pend, m.defer_add, pend_ar, ar_mlp);
         /* a tapped or steered layer finishes x itself: the tap or projection reads it */
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
         const bool defer_here = m.defer_add && !tap && !l.proj.steered();
+        bool ar_next = false;
+        if (defer_here && li + 1 < (int64_t)m.layers.size()) {
+            const Layer& nx = m.layers[(size_t)li + 1];
+            ar_next = nx.full ? nx.attn.arn_at(T) : nx.gdn.arn_at(T);
+        } else if (defer_here) {
+            ar_next = m.op_final_arn && ar_wire_is_exact(m.g, T);
+        }
         const MlpKTQ::Beside pf{ l.op_pf_next, l.pf_next_w, pf_h };
-        l.mlp.step(c, batch, m.defer_add, defer_here, &pf);
+        l.mlp.step(c, batch, m.defer_add, defer_here, &pf, ar_mlp, ar_next);
         l.proj.step(c, batch, 0, T);
         pend = defer_here;
+        pend_ar = ar_next;
 #endif
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
         for (int t = 0; t < m.n_taps; ++t) {

@@ -11,6 +11,7 @@
 #define RAD_BLOCK_MLP_KTQ_H
 
 #include <arch/rad_arch.h>
+#include <arch/rad_linear.h>
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
 
@@ -44,6 +45,11 @@ struct MlpKTQ {
 
     rad_op op_norm = 0, op_gate_up = 0, op_act = 0, op_down = 0, op_ar = 0, op_add = 0;
     rad_op op_addnorm = 0;   /* ktq_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
+    /* TP2 exact-wire fused all_reduce + add + rmsnorm (ktq_fuse.h ar_rmsnorm) for the previous block's all-reduce,
+     * declared with declare's want_arn; 0 if not served */
+    rad_op op_arn = 0;
+    /* this step's rows take op_arn: the rows the AQ site does not take, on the exact wire */
+    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
     /* Optional pre-AR weight prefetch (decl_prefetch, rad_arch.h) issued immediately before op_ar. */
     rad_op     op_pf = 0;
     rad_weight pf_w  = 0;
@@ -55,18 +61,20 @@ struct MlpKTQ {
     };
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                 const Src& src);
-    /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
+                 const Src& src, bool want_arn = false);
+    /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next;
+     * pend_ar: the previous block left its all-reduce too (the caller asked arn_at); skip_ar: leave this block's
+     * all-reduce to the next block's op_arn (needs defer) */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
-              const Beside* beside = nullptr) const;
+              const Beside* beside = nullptr, bool pend_ar = false, bool skip_ar = false) const;
     /* the same over the stream's first `rows` rows: a trunk layer runs the batch's every token, the dense MTP head's
      * leg only its draft rows (rad_block_mtp_ktq.h; MoeQKTQ::step_rows is the routed twin) */
     void step_rows(RadCtx* c, int64_t rows, bool pend = false, bool defer = false,
-                   const Beside* beside = nullptr) const;
+                   const Beside* beside = nullptr, bool pend_ar = false, bool skip_ar = false) const;
 };
 
 inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                           const Src& src) {
+                           const Src& src, bool want_arn) {
     g = geom; w = wire; layer = l;
 
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", l), src.norm));
@@ -98,6 +106,7 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_gate_up}, w.aq, w.x,
                                0, w_norm, 0));
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+    if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h, w.gate_up, &aq_in, 0);
 
     op_act = rw(b, RAD_OP(b, "silu_mul",
@@ -133,21 +142,25 @@ inline int MlpKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, co
 }
 
 inline void MlpKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
-                         const Beside* beside) const {
+                         const Beside* beside, bool pend_ar, bool skip_ar) const {
     if (!beside && op_pf && pf_w) {
         const int64_t pf_h =
             (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= 32) ? 1 : INT64_MAX;
         const Beside auto_b{ op_pf, pf_w, pf_h };
-        step_rows(c, batch->n_tok, pend, defer, &auto_b);
+        step_rows(c, batch->n_tok, pend, defer, &auto_b, pend_ar, skip_ar);
         return;
     }
-    step_rows(c, batch->n_tok, pend, defer, beside);
+    step_rows(c, batch->n_tok, pend, defer, beside, pend_ar, skip_ar);
 }
 
 inline void MlpKTQ::step_rows(RadCtx* c, int64_t T, bool pend, bool defer,
-                              const Beside* beside) const {
+                              const Beside* beside, bool pend_ar, bool skip_ar) const {
     /* AQ: from KTQI_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
-    const KtqAq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    const KtqAq* aqi = nullptr;
+    if (pend && pend_ar && arn_at(T))
+        RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    else
+        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
     const KtqAq* aqd = aq_down.issue(c, T);
     if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
@@ -157,7 +170,7 @@ inline void MlpKTQ::step_rows(RadCtx* c, int64_t T, bool pend, bool defer,
             prefetch_beside(c, beside->op_pf, beside->w, beside->pf_h);
         else if (!beside && op_pf && pf_w)
             prefetch_beside(c, op_pf, pf_w, T);
-        RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
+        if (!skip_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     }
     if (!defer) RAD_ISSUE_N(c, op_add, T, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }

@@ -199,6 +199,9 @@ struct AttnGatedKTQ {
     rad_weight pf_w = 0;
     int64_t pf_rows = 32;
     bool ar_out = false;
+    /* this step's rows take op_arn: the previous block's all-reduce, add and this norm in one launch. With declare's
+     * arn_aq (the dense trunk) op_arn is declared beside the AQ site and serves the rows the site does not take. */
+    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
     /* ktq_fuse.h qk: q / k norms, rotary and kv_store in one launch up to qk_rows rows, 0 if not served */
     rad_op  op_qk_kv = 0;
     int64_t qk_rows = 0;
@@ -207,7 +210,7 @@ struct AttnGatedKTQ {
     rad_op  op_attn_tree = 0;  /* rad_drafter_tree: verify decode rows as trees */
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
-                 int64_t rotary_dim, const Wire& wire, const Src& src, bool want_arn = false);
+                 int64_t rotary_dim, const Wire& wire, const Src& src, bool want_arn = false, bool arn_aq = false);
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
               bool pend_ar = false, bool skip_ar = false) const;
@@ -217,7 +220,7 @@ struct AttnGatedKTQ {
 
 inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                   rad_kvgroup group, int64_t rotary_dim, const Wire& wire,
-                                  const Src& src, bool want_arn) {
+                                  const Src& src, bool want_arn, bool arn_aq) {
     g = geom; w = wire; layer = l; kv = group; n_rot = rotary_dim;
     if (!w.x || !w.h || !w.qg || !w.k || !w.v || !w.q || !w.gate || !w.attn)
         return RAD_E_INVAL;
@@ -276,7 +279,7 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
 
     RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_qg, &wt_k, &wt_v},
                                w.aq, w.x, 0, w_norm, 0));
-    if (want_arn && !aq_in.op) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+    if (want_arn && (!aq_in.op || arn_aq)) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
     op_qg = decl_ktq_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
                            KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
@@ -430,7 +433,7 @@ inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool
 
     /* AQ: from KTQI_AQ_MIN_ROWS rows the norm writes q / k / v's planes, not h */
     const KtqAq* aqi = nullptr;
-    if (pend && pend_ar && op_arn && ar_wire_is_exact(g, T)) {
+    if (pend && pend_ar && arn_at(T)) {
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
     } else {
         aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
@@ -514,7 +517,9 @@ inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool
 
     issue_ktq_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
-    if (!ar_folded) {
+    /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the
+     * fused op, which waits for the peer as the all-reduce does */
+    if (!ar_folded || !ar_out) {
         const int64_t pf_h =
             (batch->phase == RAD_PHASE_DECODE && T <= pf_rows) ? 1 : INT64_MAX;
         prefetch_beside(c, op_pf, pf_w, pf_h);

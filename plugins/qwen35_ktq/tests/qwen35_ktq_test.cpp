@@ -723,6 +723,41 @@ void test_aq() {
         printf("  -> OK (mad, with the fusions: 1 row 7 xb sites with the add + 1 add_rmsnorm, no add alone, the gate's "
                "sigmoid then o's site; 2 rows 8 add_rmsnorm, 1 act_mul)\n");
     }
+    {   /* TP2 (ktq_fuse.h ar_rmsnorm): at rows no AQ site takes (2) each trunk all-reduce goes into the next norm, the
+         * add and the norm as one ar_rmsnorm, the last one into the final norm's; where the sites take the rows (1 row:
+         * xb, 1024: A8) the blocks' all-reduces stay alone and only the final norm's folds */
+        V3_WEIGHTS = v3.data();
+        RadBuilder b6{};
+        RadBuildCtx ctx2 = make_ctx(0, 2, 4096, 262144);
+        assert(qwen35_ktq::declare(&b6, &m, &ctx2) == RAD_OK);
+        auto n6 = [&](const RadCtx& c, const char* opn) {
+            int n = 0;
+            for (const auto& is : c.issues) { const auto* d = b6.op_of(is.op); n += d && d->op == opn; }
+            return n;
+        };
+        for (int64_t T : { (int64_t)1, (int64_t)2, (int64_t)1024 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0;
+            c.world = 2;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            qwen35_ktq::step(&c, &batch);
+            const int n_ar = n6(c, "all_reduce"), n_arn = n6(c, "ar_rmsnorm");
+            /* + the embedding's own all-reduce (the vocab-sharded table), which no norm takes */
+            if (T == 2) assert(n_ar == 1 && n_arn == 8);
+            else        assert(n_ar == 1 + 7 && n_arn == 1);
+            assert(n6(c, "add") == 0 && n6(c, "add_rmsnorm") == 0);
+            assert(report_lint(lint_step(b6, { &c })) == 0);
+        }
+        printf("  -> OK (TP2: 2 rows 8 ar_rmsnorm, only the embedding's all_reduce alone; 1 / 1024 rows 7 trunk all_reduce "
+               "+ the final norm's ar_rmsnorm)\n");
+    }
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
@@ -4116,10 +4151,15 @@ void test_m6_hardening_and_perf() {
                 assert(count_issued(b, *v_txt[0], em_name) == 1);
                 assert(count_issued(b, *v_txt[0], "fill") == 0);
                 assert(count_issued(b, *v_txt[0], "scatter_rows") == 0);
-                assert(count_issued(b, *v_txt[0], "all_reduce") == 4 * 2);
+                /* TP2: below the AQ sites' rows every trunk all-reduce goes into the next norm's ar_rmsnorm (the last
+                 * one into the final norm's); the embedding's stays alone */
+                const int n_fold = world == 2 ? 4 * 2 : 0;
+                assert(count_issued(b, *v_txt[0], "all_reduce") == 4 * 2 - n_fold);
+                assert(count_issued(b, *v_txt[0], "ar_rmsnorm") == n_fold);
 
                 assert(count_issued(b, *v_mm[0], "scatter_rows") == 1);
-                assert(count_issued(b, *v_mm[0], "all_reduce") == 1 + 4 * 2);
+                assert(count_issued(b, *v_mm[0], "all_reduce") == 1 + 4 * 2 - n_fold);
+                assert(count_issued(b, *v_mm[0], "ar_rmsnorm") == n_fold);
                 if (rnk == 0) {
                     assert(count_issued(b, *v_mm[0], em_name) == 1);
                     assert(count_issued(b, *v_mm[0], "fill") == 0);
