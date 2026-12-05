@@ -1714,6 +1714,101 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertEqual(res_g4.returncode, 0, res_g4.stderr + res_g4.stdout)
             self.assertTrue(json.loads(res_g4.stdout)["ok"])
 
+    def test_stable_dense_gemma4_and_qwen35_recipes_strict(self):
+        recipes_dir = REPO_ROOT / "plugins" / "ktqquant" / "recipes"
+        g4_dense_level = [
+            f"model.language_model.layers.0.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ]
+        g4_dense_ckpt = [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.post_feedforward_layernorm.weight",
+            "model.language_model.layers.0.layer_scalar",
+            "model.vision_tower.patch_embedder.input_proj.weight",
+        ]
+        g4_e4b_ckpt = g4_dense_ckpt + [
+            "model.language_model.embed_tokens_per_layer.weight",
+            "model.language_model.per_layer_model_projection.weight",
+            "model.language_model.per_layer_projection_norm.weight",
+            "model.language_model.layers.0.per_layer_input_gate.weight",
+            "model.language_model.layers.0.per_layer_projection.weight",
+            "model.language_model.layers.0.post_per_layer_input_norm.weight",
+        ]
+        q35_dense_level = [
+            f"model.language_model.layers.0.{p}{r}"
+            for p in (
+                "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"model.language_model.layers.3.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"mtp.layers.0.{p}{r}"
+            for p in (
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            )
+            for r in (".trellis", ".suh", ".svh")
+        ] + [
+            f"{base}{r}" for base in ("lm_head", "mtp.fc") for r in (".trellis", ".suh", ".svh")
+        ]
+        q35_dense_ckpt = [
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            "model.language_model.layers.0.linear_attn.A_log",
+            "model.language_model.layers.0.linear_attn.dt_bias",
+            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.3.self_attn.q_norm.weight",
+            "model.language_model.layers.3.self_attn.k_norm.weight",
+            "mtp.norm.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "model.visual.patch_embed.proj.weight",
+        ]
+
+        cases = [
+            ("gemma4-31b-ktq.recipe", "gemma4", g4_dense_level, g4_dense_ckpt),
+            ("gemma4-12b-ktq.recipe", "gemma4", g4_dense_level, g4_dense_ckpt),
+            ("gemma4-e4b-ktq.recipe", "gemma4", g4_dense_level, g4_e4b_ckpt),
+            ("qwen35-27b-ktq.recipe", "qwen35", q35_dense_level, q35_dense_ckpt),
+            ("qwen35-9b-ktq.recipe", "qwen35", q35_dense_level, q35_dense_ckpt),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for rname, arch, lvl_names, ckpt_names in cases:
+                case_dir = Path(tmp) / rname
+                case_dir.mkdir()
+                lvl, ckpt = _write_pair(str(case_dir), lvl_names, ckpt_names)
+                res = _run_cli(
+                    "--arch", arch, "--strict", "--json",
+                    "--recipe", str(recipes_dir / rname), lvl, ckpt,
+                )
+                self.assertEqual(res.returncode, 0, f"{rname}: {res.stderr}\n{res.stdout}")
+                data = json.loads(res.stdout)
+                self.assertTrue(data["ok"], f"{rname}: {data}")
+                self.assertEqual(data["untaken_level"], [], rname)
+                self.assertEqual(data["untaken_ckpt"], [], rname)
+
     def test_all_checked_in_recipes_validate_cleanly(self):
         recipes = sorted((REPO_ROOT / "plugins" / "ktqquant" / "recipes").glob("*.recipe"))
         self.assertGreaterEqual(len(recipes), 10)
