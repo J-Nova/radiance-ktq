@@ -21,7 +21,7 @@ Rows of the op `ktqi_dense` (radiance picks the path by the launch's real rows a
 | `embed_ktqi_gather` / `ref_embed_ktqi` | (token table) | the token embedding gathered from a ktqi trellis table: device row and host row (the reference). |
 | `embed_tq_gather` / `ref_embed_tq` | (token table) | the token embedding from a table-quantised fwht128 table: device and host rows. |
 
-INT8 VERIFY (opt-in, default off; tuning notes and measurements: `docs/PERFORMANCE.md`): with `KTQI_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
+INT8 VERIFY (opt-in, default off; tuning notes and measurements: [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)): with `KTQI_INT8_VERIFY=1` in the environment a mad `a8g128` launch of 17 to 128 rows
 (the speculative verify at 3..16 sequences, short prompts) runs on the A8 path's int8 rows (`nt_pass_i8`: iu8 WMMA, the A8
 path's int sums, folded exactly a 128-feature block; the producers' AQ planes from 17 rows) instead of the f16 row -- int8
 activations, so another output. Unset, nothing changes (`test_ks` checks both).
@@ -36,6 +36,12 @@ Per-weight activation modes come from the container's `ktq.act.<weight>` key (`c
 Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 
 ABI 47 kernel chaining: `ktqi` exports `rad_kernel_chain` (returning 2 for all 9 device rows) with `r4dchain` decode/verify kernel forms for `M <= 64`, wave-uniform buffer descriptors (`ktqi_uniform_ptr`), and `TH_LOAD_NT` non-temporal loads for streaming MoE weights. Prefill paths (`M > 64`, T2, A8) remain unchained.
+
+## Load guard (`rad_plugin_open`)
+
+`ktqi.so` exports `rad_plugin_open()` (`rows.c`) to check `/sys/class/kfd/kfd/topology/nodes/*/properties` at load time:
+- If no KFD GPU node exists (CPU-only host tools and build checks) or at least one `gfx12` GPU node (`gfx_target_version` in `120000..129999`) is present, `ktqi.so` loads normally (`RAD_OK`).
+- If KFD lists GPU nodes and none is `gfx12`, `rad_plugin_open()` refuses load with `RAD_E_UNSUPPORTED`.
 
 ## MoE: routed experts (`moe_ktq_gate_up`, `moe_ktq_up`, `moe_ktq_down`)
 
@@ -53,8 +59,10 @@ weight tables, `h_rot`, and `dtype` carrying the format's rate (`ktqi_rate_parse
 | `ktqi_moe_down` | device | down projection over sorted `h` rows (read as given when `h_rot = 1`), writing bf16 `y` |
 | `ref_moe_ktqi_gate_up`, `ref_moe_ktqi_up`, `ref_moe_ktqi_down` | host | host references (`moe_ref.c`): step-for-step contract check against the oracle decode |
 
-- **Dispatch modes (`KTQI_MOE_MODE`).** `auto` (default), `f16` (f16 WMMA), `dot` (`sudot4` byte-sum `dot_run` for narrow decode/verify), and `i8` (INT8 WMMA `wmma_i32_16x16x16_iu8` for wider batches; legacy `EXL3I_MOE_MODE` fallback through `r0.8.0`). `auto` selects empirically from `(W_moe, T, m)`.
-- **Forms (`KTQI_MOE_FORM`).** `decode` (up to 16 tokens per workgroup tile, rotating in-workgroup) and `prefill` (multi-tile with a prep rotation dispatch; legacy `EXL3I_MOE_FORM` fallback through `r0.8.0`). `TH_LOAD_NT` non-temporal loads keep streaming expert weights out of L2.
+- **Dispatch modes (`KTQI_MOE_MODE` and `moe_auto_pick`).** `auto` (default), `f16` (f16 WMMA), `dot` (`sudot4` byte-sum `dot_run` for narrow decode/verify), and `i8` (INT8 WMMA `wmma_i32_16x16x16_iu8` for wider batches; legacy `EXL3I_MOE_MODE` fallback through `r0.8.x`). `moe_auto_pick()` selects by per-expert row density independent of rate `m`: when `T <= KTQI_MOE_DOT_ROWS * n_expert`, it uses `AUTO` (`dot_run` for `nrows <= 2` plus `i8` WMMA for longer runs in one decode launch); above that density, it uses `I8` from `T >= 128` (`W_moe < 1024`) or `T >= 512` (`W_moe >= 1024`), and `F16` below. Keeping the choice independent of `m` keeps `gate_up`/`up` and `down` matched on mixed-rate layers.
+- **Forms (`KTQI_MOE_FORM`) and sparse decode threshold.** `decode` (up to `16` rows per workgroup tile for dense MoEs, or up to `64` rows for sparse MoEs with `n_expert >= 128`, rotating in-workgroup) and `prefill` (multi-tile with a prep rotation dispatch; legacy `EXL3I_MOE_FORM` fallback through `r0.8.x`). `TH_LOAD_NT` non-temporal loads keep streaming expert weights out of L2.
+- **Decode K-split (`KTQI_MOE_KSN`).** Optional benchmark/tuning override (`0`, `1`, `2`, or `4`; default auto heuristic) controlling the K-split slice count on `gate_up`/`up` `dot_run` decode launches when `grid.x * max_units < 64` and `K / 128 >= 2 * ksn`.
+- **Experimental fused `a8g128` epilogue (`KTQI_MOE_H_A8`).** Default `0` (off). When set to `1` under `KTQI_MOE_MODE_I8` with `h_rot = 1`, `ktqi_moe_gate_up` and `ktqi_moe_up` write quantized `a8g128` (`aq` + `sa`) in-place into `h` so `ktqi_moe_down` reads `h` directly and skips `moe_prep`. This is an off-contract, process-coupled mode between `gate_up`/`up` and `down` in the same process; do not use it with host reference `ref_moe_ktqi_*` or other `f16` consumers of `h` (see `common/ktqimport/include/ktqi_moe_abi.h`).
 - **Units.** `ktqi_moe_units_kernel` turns `expert_offset` into `(expert, row range)` units once per launch and zeroes rows owned by no expert; empty experts cost nothing and long runs split across multiple units.
 - **Numerics.** Against the host reference, device outputs stay within rounding (`test_moe` bounds `h` at `max |ref| / 256` and `y` at one bf16 ulp `max |ref| / 128`).
 - **Tensor parallelism: width-sharded TP and whole-expert EP.** `common/ktq_arch/ktqi_moe_bank.h` supports both modes across TP1, TP2, and TP4:

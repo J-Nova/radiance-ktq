@@ -4,6 +4,13 @@
 
 Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Codeberg through branches, issues, milestones, and pull requests.
 
+### Check and Claim the Issue Before Starting
+
+1. Before you start work on an issue, check whether it already has an assignee or an open Draft or Ready pull request.
+2. Maintainers assign themselves to the issue immediately as the first step before creating a branch or editing code.
+3. External contributors without assign permission post a short comment on the issue (for example, `Picking this up`) and open a Draft PR early once work starts.
+4. If you pause or stop work on an issue, unassign yourself (or leave a short note on the issue) so others can pick it up.
+
 ### Branches
 
 - `main`: Always buildable and release-ready. Force-pushes and branch deletion are disabled.
@@ -68,7 +75,7 @@ Use the plugin or top-level area name:
 ## Required Verification Before Merging
 
 1. Keep stock Radiance `v2.5.0` (Plugin ABI 47) compatibility with zero core patches.
-2. Keep every decode/verify GPU kernel ABI 47 chain-safe (`r4dchain` wrappers, `0` scalar loads behind acquire, `0` VGPR spills) and pass `tools/chain_scalar_audit_oot.py --check`.
+2. Keep every decode/verify GPU kernel ABI 47 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills separately from compiler or ELF metadata (not checked by `chain_scalar_audit_oot.py`).
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.5.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: Python unit tests, script syntax, dry-runs, and `tools/validate_ci_configs.py`).
@@ -88,7 +95,7 @@ Entry criteria for a new plugin or experimental model line:
 - Builds against unmodified stock Radiance `v2.5.0` (Plugin ABI 47) with zero core patches.
 - Passes `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated per-plugin builds).
 - Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.5.0`.
-- Passes `tools/chain_scalar_audit_oot.py --check` with `0` scalar-load violations and `0` VGPR spills (for HIP kernel plugins).
+- Passes `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check` with `0` scalar-load violations after chain acquire (for HIP kernel plugins). Verify `0` VGPR spills separately via compiler or ELF metadata.
 - Included in `tools/package_release.sh`, plugin documentation, and `NOTICE`.
 - Synthetic host test weights are acceptable when no public KTQ checkpoint exists yet.
 

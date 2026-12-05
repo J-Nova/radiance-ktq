@@ -42,6 +42,12 @@
  * gather does it). gate_up's and up's `a` is f16 or bf16, one row a TOKEN; down's h is f16, one row a sorted row;
  * gate_up writes f16 [T, N / 2], up writes f16 [T, N], down writes bf16 [T, N].
  *
+ * EXPERIMENTAL OFF-CONTRACT MODE (KTQI_MOE_H_A8=1, default 0): When KTQI_MOE_H_A8=1 is set in the environment and
+ * ktqi runs in KTQI_MOE_MODE_I8 with h_rot = 1, ktqi_moe_gate_up and ktqi_moe_up write quantized a8g128 data (int8 aq
+ * plus f32 sa scales) in-place into h instead of f16. This mode is process-coupled between ktqi_moe_gate_up/up and
+ * ktqi_moe_down in the same process (both must observe the same env var and mode). Other h readers (such as host
+ * references ref_moe_ktqi_* or f16 dumps) are incompatible with KTQI_MOE_H_A8=1.
+ *
  * Both sides check KTQI_MOE_IFACE_VERSION; bump it on any change below. */
 #ifndef KTQI_MOE_ABI_H
 #define KTQI_MOE_ABI_H

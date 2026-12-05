@@ -21,6 +21,7 @@ This repository provides out-of-tree KTQ kernels, quantizer support, and archite
 
 ## Model Support and Roadmap
 
+The tables below separate **Plugin Maturity** (ABI, kernel, and architecture code path) from **Reference Model / Quant Status** (whether a quantized checkpoint has completed live Beta or Stable model verification).
 See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-maturity-policy) for full entry, promotion, and demotion criteria:
 
 - **Early Preview:** Compiles and loads cleanly on stock Radiance ABI 47 (`verify_oot.sh`, `smoke_docker_oot.sh`, `chain_scalar_audit_oot.py`); synthetic host test weights allowed.
@@ -29,25 +30,28 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 ### Stable
 
-| Model Line | Models and Hugging Face | Status | Plugins Used |
-|---|---|---|---|
-| **Qwen dense line** | [Hero422/qwen3.8-27b-exl3-v3-rad](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [keptn/ornith-1.5-9b-exl3](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5 / 3.6 / 3.8 dense | Stable | `qwen35_ktq.so`, `ktqi.so` (dense path) |
-| **Gemma 4 dense / edge** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3), [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3), [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) (Gemma 4 arch; excludes 26B-A4B MoE) | Stable | `gemma4_ktq.so` (dense path), `ktqi.so` (dense path) |
+| Model Line | Models and Hugging Face | Plugin Maturity | Reference Model / Quant Status | Plugins Used |
+|---|---|---|---|---|
+| **Qwen dense line** | [Hero422/qwen3.8-27b-exl3-v3-rad](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [keptn/ornith-1.5-9b-exl3](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5 / 3.6 / 3.8 dense | Stable | Published (Stable) | `qwen35_ktq.so`, `ktqi.so` (dense path) |
+| **Gemma 4 dense / edge** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3), [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3), [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) (Gemma 4 arch; excludes 26B-A4B MoE) | Stable | Published (Stable) | `gemma4_ktq.so` (dense path), `ktqi.so` (dense path) |
 
 ### Beta / WIP and Early Preview
 
-| Model Line | Models and Hugging Face | Status | Plugins Used |
-|---|---|---|---|
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`; Hugging Face quant release in progress) | Beta / WIP | `qwen4_ktq.so` (`qwen4moe`), `ktqi.so` |
-| **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B (in progress) | Beta / WIP | `qwen35_ktq.so` (`qwen35moe`), `ktqi.so` (MoE path) |
-| **Gemma 4 26B-A4B MoE (+ DFlash)** | [keptn/gemma-4-26b-a4b-exl3](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3) with BF16 Vision/Video and DFlash | Beta / WIP | `gemma4_ktq.so` (MoE path), `ktqi.so` (MoE path) |
-| **Tencent Hy4-flash (+ Dragonfly-2)** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) with BF16 Vision/Video and Dragonfly-2 | Beta / WIP | `hyv4flash.so`, `libr4d_hy4flash.so`, `ktqi.so` (MoE path) |
-| **Ling / Bailing MoE** | [keptn/ling-3.0-flash-sante-exl3](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3) (live) | Beta / WIP | `bailing_ktq.so`, `ktqi.so` (MoE path) |
-| **Nemotron (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (in quantization; note: Bolt E4B is Gemma 4 dense/edge arch under Stable above) | Beta / WIP | `nemotronh_ktq.so`, `ktqi.so` (MoE path) |
-| **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview (model in work) | Early Preview | `ricursive_ktq.so`, `libr4d_ricursive.so`, `ktqi.so` (dense path) |
-| **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | `qwen4_ktq.so` (`qwen4exp`, `qwen4`), `libr4d_qwen4moe.so`, `ktqi.so` |
+| Model Line | Models and Hugging Face | Plugin Maturity | Reference Model / Quant Status | Plugins Used |
+|---|---|---|---|---|
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2 with DFlash2, native MTP, lossless FP8 PLE in RAM, and BF16 Vision/Video; runs natively on stock `v2.5.0` `libr4d.so`) | Beta / WIP | Live RDNA 4 verified; HF release in progress | `qwen4_ktq.so` (`qwen4moe`), `ktqi.so` |
+| **Qwen 3.5 MoE / Ornith MoE** | Qwen 3.5 MoE, Ornith 1.5 35B-A3B | Beta / WIP | In progress (live RDNA 4 verified; HF quant release pending) | `qwen35_ktq.so` (`qwen35moe`), `ktqi.so` (MoE path) |
+| **Gemma 4 26B-A4B MoE (+ DFlash)** | [keptn/gemma-4-26b-a4b-exl3](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3) with BF16 Vision/Video and DFlash | Beta / WIP | Published (Beta / WIP) | `gemma4_ktq.so` (MoE path), `ktqi.so` (MoE path) |
+| **Tencent Hy4-flash (+ Dragonfly-2)** | [keptn/hy4-flash-exl3](https://huggingface.co/keptn/hy4-flash-exl3) with BF16 Vision/Video and Dragonfly-2 | Beta / WIP | Published (Beta / WIP) | `hyv4flash.so`, `libr4d_hy4flash.so`, `ktqi.so` (MoE path) |
+| **Ling / Bailing MoE** | [keptn/ling-3.0-flash-sante-exl3](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3) (live) | Beta / WIP | Published (Beta / WIP) | `bailing_ktq.so`, `ktqi.so` (MoE path) |
+| **Nemotron (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (note: Bolt E4B is Gemma 4 dense/edge arch under Stable above) | Beta / WIP | In quantization (not yet Beta-verified) | `nemotronh_ktq.so`, `ktqi.so` (MoE path) |
+| **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview | Early Preview | Model in work (Early Preview) | `ricursive_ktq.so`, `libr4d_ricursive.so`, `ktqi.so` (dense path) |
+| **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4_exp`), Qwen 4 dense (`qwen4`) | Early Preview | No public KTQ checkpoint yet (Early Preview) | `qwen4_ktq.so` (`qwen4exp`, `qwen4`), `libr4d_qwen4moe.so`, `ktqi.so` |
 
 ## Quick Start
+
+> **Release note:** `main` targets the upcoming `ktq-2.5.0-r0.6.0` release (`radiance-ktq-oot-*` tarballs and `kernels/ktqi.so`).
+> If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-exl3-oot/src/tag/exl3-2.5.0-r0.5.1/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
 
@@ -134,7 +138,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 ## Documentation
 
 - [Build, CMake Options, Tests, and Packaging (`docs/BUILD.md`)](docs/BUILD.md)
-- [KTQ Dense Kernel Performance Notes (`docs/PERFORMANCE.md`)](docs/PERFORMANCE.md)
+- [Historical KTQ Dense Kernel Performance Notes (PR #53, `docs/PERFORMANCE.md`)](docs/PERFORMANCE.md)
 - [Stock Radiance Feature Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md)
 - [Legacy Debt Cleanup and Ownership Plan (`docs/CLEANUP_AND_OWNERSHIP.md`)](docs/CLEANUP_AND_OWNERSHIP.md)
 - [Ready-to-Use Serving Examples (`examples/README.md`)](examples/README.md)

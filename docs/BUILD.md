@@ -51,7 +51,8 @@ Verify registration against stock Radiance:
 RADIANCE_HOME=<radiance-home> <sdk-prefix>/bin/rad-info --plugins
 ```
 
-On a machine with a `gfx12` GPU, run the device selftests or the unified GPU gate runner (`--suite quick|full`, emits JSON and Markdown reports):
+On a machine with a `gfx12` GPU, run the device selftests or the unified GPU gate runner (`--suite quick|full`, emits JSON and Markdown reports).
+Note: The default `--cards` (`2,3`), `--cpuset-cpus` (`8-19`), and `--lock-cmd` options in `tools/gpu_gate_oot.sh` are maintainer defaults; override them on other hosts.
 
 ```bash
 ctest --test-dir build-hip -L gpu --output-on-failure
@@ -131,7 +132,7 @@ Run the full out-of-tree gate (full build, host and `dlopen(RTLD_NOW)` claim tes
 bash tools/verify_oot.sh <sdk-prefix> <work-dir>
 ```
 
-Package built `.so` plugins into a drop-in release tarball with `SHA256SUMS`:
+Package built `.so` plugins into a drop-in release tarball with `<pkg>.tar.gz.sha256`:
 
 ```bash
 bash tools/package_release.sh <radiance-home-overlay> ktq-2.5.0-r0.6.0 linux-x86_64-gfx1201 <out-dir>
