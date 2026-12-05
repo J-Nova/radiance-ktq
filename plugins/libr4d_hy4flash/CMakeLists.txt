@@ -8,6 +8,10 @@ if(NOT COMMAND rad_add_plugin)
   project(libr4d_hy4flash LANGUAGES CXX HIP)
   find_package(radiance 47 REQUIRED)
   rad_plugin_defaults()
+  option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
+  if(KTQ_BUILD_TESTS)
+    enable_testing()
+  endif()
 endif()
 
 if(DEFINED KTQ_OOT_GFX12_TARGETS AND KTQ_OOT_GFX12_TARGETS)
@@ -92,6 +96,26 @@ rad_add_plugin(libr4d_hy4flash kernels
 
 
 set_target_properties(libr4d_hy4flash PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+
+if(KTQ_BUILD_TESTS)
+  add_executable(libr4d_hy4flash_gpu_test tests/libr4d_hy4flash_gpu_test.hip)
+  set_source_files_properties(tests/libr4d_hy4flash_gpu_test.hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(libr4d_hy4flash_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  if(TARGET ktq_test_headers)
+    target_link_libraries(libr4d_hy4flash_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
+  else()
+    target_include_directories(libr4d_hy4flash_gpu_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
+    target_link_libraries(libr4d_hy4flash_gpu_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+  endif()
+  set_target_properties(libr4d_hy4flash_gpu_test PROPERTIES
+    HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON
+    HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
+  add_test(NAME libr4d_hy4flash_gpu_test
+    COMMAND libr4d_hy4flash_gpu_test $<TARGET_FILE:libr4d_hy4flash>)
+  set_tests_properties(libr4d_hy4flash_gpu_test PROPERTIES
+    LABELS "gpu" RESOURCE_LOCK card TIMEOUT 300)
+endif()
 
 set(R4D_OVERRIDE_UNITS "" CACHE STRING
     "units of libr4d_hy4flash (as in R4D_UNITS, ';'-separated) to build as an override")

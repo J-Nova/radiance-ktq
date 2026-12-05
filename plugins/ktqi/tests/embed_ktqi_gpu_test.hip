@@ -106,9 +106,9 @@ struct Bound {
 };
 
 void bind(Bound& b, const Table& T, int32_t* tok, int64_t M, const uint32_t* rec, const uint16_t* suh, const uint16_t* svh,
-          uint16_t* x) {
+          uint16_t* x, int chain = 0) {
     b.p = { RAD_INT("M", M), RAD_INT("n_embd", T.ne), RAD_INT("n_vocab", T.nv), RAD_INT("m", T.m),
-            RAD_STR("codebook", ktqi_codebook_name(T.cb)), RAD_INT("r16", T.r16) };
+            RAD_STR("codebook", ktqi_codebook_name(T.cb)), RAD_INT("r16", T.r16), RAD_INT("chain", chain) };
     b.t = { tensor(tok, RAD_I32, {M}), tensor((void*)rec, RAD_U32, {T.nv / 16, ktqi_row_words(T.ne, T.m)}),
             tensor((void*)suh, RAD_F16, {1, T.ne}), tensor((void*)svh, RAD_F16, {T.nv, 1}), tensor(x, RAD_BF16, {M, T.ne}) };
     b.a.t = b.t.data();
@@ -142,21 +142,30 @@ void check_one(int64_t nv, int64_t ne, int m, int cb, int r16, unsigned seed) {
     HIPCHECK(hipMemcpy(xd.data(), dx, xd.size() * 2, hipMemcpyDeviceToHost));
     int64_t diff = 0;
     for (size_t i = 0; i < xd.size(); ++i) diff += xd[i] != xh[i];
-    /* the small-batch grid (M < 64: a workgroup a token and 128 columns) on the first 40 tokens */
-    std::vector<uint16_t> xs((size_t)(40 * ne), 0xDDDD);
+    /* the small-batch grid (M < 64: a workgroup a token and 128 columns) on the first 40 tokens,
+     * checked for both chain=0 and chain=1 bit-exact parity. */
+    std::vector<uint16_t> xs((size_t)(40 * ne), 0xDDDD), xsc((size_t)(40 * ne), 0xCCCC);
     uint16_t* dxs = dev_copy(xs);
-    Bound sb;
-    bind(sb, T, dtok, 40, drec, dsuh, dsvh, dxs);
+    uint16_t* dxsc = dev_copy(xsc);
+    Bound sb, sbc;
+    bind(sb, T, dtok, 40, drec, dsuh, dsvh, dxs, 0);
+    bind(sbc, T, dtok, 40, drec, dsuh, dsvh, dxsc, 1);
     const int rc2 = embed_ktqi_device_launch(&sb.a, nullptr);
+    const int rc3 = embed_ktqi_device_launch(&sbc.a, nullptr);
     HIPCHECK(hipDeviceSynchronize());
     HIPCHECK(hipMemcpy(xs.data(), dxs, xs.size() * 2, hipMemcpyDeviceToHost));
-    int64_t diff2 = 0;
-    for (size_t i = 0; i < xs.size(); ++i) diff2 += xs[i] != xh[i];
+    HIPCHECK(hipMemcpy(xsc.data(), dxsc, xsc.size() * 2, hipMemcpyDeviceToHost));
+    int64_t diff2 = 0, diff3 = 0;
+    for (size_t i = 0; i < xs.size(); ++i) {
+        diff2 += xs[i] != xh[i];
+        diff3 += xsc[i] != xs[i];
+    }
     (void)hipFree(dxs);
-    std::printf("m=%3d %-6s r16=%d: device rc %d / %d, %lld of %lld (M %lld) and %lld of %lld (M 40) bf16 values differ "
-                "from the host row\n", m, ktqi_codebook_name(cb), r16, rc, rc2, (long long)diff, (long long)xd.size(),
-                (long long)M, (long long)diff2, (long long)xs.size());
-    if (rc != RAD_OK || rc2 != RAD_OK || diff || diff2) ++failures;
+    (void)hipFree(dxsc);
+    std::printf("m=%3d %-6s r16=%d: device rc %d / %d / %d, %lld of %lld (M %lld), %lld of %lld (M 40), "
+                "%lld chain1!=chain0\n", m, ktqi_codebook_name(cb), r16, rc, rc2, rc3, (long long)diff,
+                (long long)xd.size(), (long long)M, (long long)diff2, (long long)xs.size(), (long long)diff3);
+    if (rc != RAD_OK || rc2 != RAD_OK || rc3 != RAD_OK || diff || diff2 || diff3) ++failures;
     (void)hipFree(dtok); (void)hipFree(drec); (void)hipFree(dsuh); (void)hipFree(dsvh); (void)hipFree(dx);
 }
 
@@ -248,10 +257,12 @@ void bench(int64_t ids, const char* tokfile) {
 
 int main(int argc, char** argv) {
     bool bench_only = false;
+    bool check_only = false;
     int64_t ids = 248320;
     const char* tokfile = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench-only")) bench_only = true;
+        else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
         else if (!std::strcmp(argv[i], "--ids") && i + 1 < argc) ids = std::atoll(argv[++i]);
         else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) tokfile = argv[++i];
         else if (!std::strcmp(argv[i], "--host")) g_host = true;
@@ -261,8 +272,8 @@ int main(int argc, char** argv) {
         for (int cb : { KTQI_CB_MAD })
             for (int m : { 2, 8, 36, 40, 64, 104, 112, 128 })
                 for (int r16 = 0; r16 < 2; ++r16) check_one(512, 256, m, cb, r16, seed++);
-        std::printf(failures ? "%d FAILURES\n" : "embed_ktqi device == host: all bit-exact\n", failures);
+        std::printf(failures ? "%d FAILURES\n" : "embed_ktqi device == host (chain=0/1): all bit-exact\n", failures);
     }
-    bench(ids, tokfile);
+    if (!check_only) bench(ids, tokfile);
     return failures ? 1 : 0;
 }

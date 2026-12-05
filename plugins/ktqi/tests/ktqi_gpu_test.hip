@@ -136,6 +136,7 @@ static void test_decode() {
 struct Plugin {
     void* h = nullptr;
     const RadKernelInfo* row = nullptr;
+    const RadKernelInfo* row_a8 = nullptr;
     const RadPluginInfo* info = nullptr;
 };
 
@@ -147,11 +148,24 @@ static Plugin open_plugin(const char* path, const char* op) {
     auto inf = (const RadPluginInfo* (*)())dlsym(P.h, "rad_plugin_info");
     auto cnt = (int (*)())dlsym(P.h, "rad_kernel_count");
     auto at = (const RadKernelInfo* (*)(int))dlsym(P.h, "rad_kernel_at");
-    if (!ver || !inf || !cnt || !at || ver() != RAD_ABI_VERSION) { std::fprintf(stderr, "%s: not an ABI %d plugin\n", path, RAD_ABI_VERSION); std::exit(2); }
+    auto ch = (int (*)(int))dlsym(P.h, "rad_kernel_chain");
+    if (!ver || !inf || !cnt || !at || !ch || ver() != RAD_ABI_VERSION) {
+        std::fprintf(stderr, "%s: not an ABI %d plugin\n", path, RAD_ABI_VERSION);
+        std::exit(2);
+    }
     P.info = inf();
-    for (int i = 0; i < cnt(); ++i)   // the first row of the op: ktqi's f16 row (ktqi_gemm_nt_a8 follows it)
-        if (!std::strcmp(at(i)->op, op) && !P.row) P.row = at(i);
-    if (!P.row) { std::fprintf(stderr, "%s: no row for %s\n", path, op); std::exit(2); }
+    for (int i = 0; i < cnt(); ++i) {
+        const RadKernelInfo* r = at(i);
+        const int want_ch = r->domain == RAD_DOMAIN_DEVICE ? 2 : 0;
+        if (ch(i) != want_ch) {
+            fail(std::string("rad_kernel_chain mismatch on row ") + (r->name ? r->name : "?"));
+        }
+        if (!std::strcmp(r->op, op)) {
+            if (!P.row) P.row = r;
+            else if (!P.row_a8) P.row_a8 = r;
+        }
+    }
+    if (!P.row || !P.row_a8) { std::fprintf(stderr, "%s: missing f16/a8 rows for %s\n", path, op); std::exit(2); }
     return P;
 }
 
@@ -587,6 +601,61 @@ static void test_refusals() {
     std::printf("F refusals: %d, %d wrong\n", n, bad);
 }
 
+// ============================================================================= H: chain=0 vs chain=1 parity
+static void test_chain_parity() {
+    int n = 0, bad = 0;
+    const int N = 256, K = 512;
+    const int rates[] = { 32, 40, 64 };
+    const int heights[] = { 1, 4, 16, 64, 65, 128 };
+    const struct { uint32_t xdt, ydt; } dtypes[] = {
+        { RAD_BF16, RAD_BF16 },
+        { RAD_F16,  RAD_F16  },
+        { RAD_BF16, RAD_F32  },
+    };
+
+    for (int m : rates) {
+        Weight w = make_weight(m, KTQI_CB_MAD, N, K, false, false);
+        Params base_f16(1, N, K, rate_s(m).c_str(), "mad", "f16");
+        Dev d;
+        if (store_weight(w, base_f16, &d) != RAD_OK) {
+            fail("H store_weight failed");
+            ++bad;
+            continue;
+        }
+        for (int use_a8 : { 0, 1 }) {
+            Plugin P_sel = PI;
+            P_sel.row = use_a8 ? PI.row_a8 : PI.row;
+            const char* act = use_a8 ? "a8g128" : "f16";
+            for (int M : heights) {
+                for (auto dt : dtypes) {
+                    Run r{ M, dt.xdt, dt.ydt, 0, false };
+                    void* dx = nullptr;
+                    make_x(r, K, &dx);
+                    Params p0(M, N, K, rate_s(m).c_str(), "mad", act);
+                    p0.p.push_back(RAD_INT("chain", 0));
+                    Params p1(M, N, K, rate_s(m).c_str(), "mad", act);
+                    p1.p.push_back(RAD_INT("chain", 1));
+                    std::vector<char> y0, y1;
+                    const int rc0 = launch(P_sel, p0, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y0,
+                                           KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+                    const int rc1 = launch(P_sel, p1, w, d.rec, d.suh, nullptr, d.svh, r, dx, &y1,
+                                           KTQI_DT_TILES, N / 16, ktqi_row_words(K, m));
+                    dfree(dx);
+                    ++n;
+                    if (rc0 != RAD_OK || rc1 != RAD_OK || y0 != y1) {
+                        char buf[160];
+                        std::snprintf(buf, sizeof buf, "H chain parity %s m=%d M=%d %s->%s rc=%d/%d",
+                                      act, m, M, dtn(dt.xdt), dtn(dt.ydt), rc0, rc1);
+                        fail(buf);
+                        ++bad;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("H chain parity (f16 + a8g128, M=1..128): %d cases, %d failed\n", n, bad);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ktqi_gpu_test KTQI.so\n"); return 2; }
     PI = open_plugin(argv[1], KTQI_OP_NT);
@@ -602,6 +671,7 @@ int main(int argc, char** argv) {
     test_t2();
     test_tp_slices();
     test_refusals();
+    test_chain_parity();
     std::printf("KTQI GPU TEST %s", FAILS ? "FAIL" : "PASS");
     if (FAILS) std::printf(" (%d)", FAILS);
     std::printf("\n");

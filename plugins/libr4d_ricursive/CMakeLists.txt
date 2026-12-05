@@ -125,6 +125,7 @@ if(R4D_BUILD_HIP)
       HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
     add_test(NAME libr4d_ricursive_gpu_test
       COMMAND libr4d_ricursive_gpu_test $<TARGET_FILE:libr4d_ricursive>)
-    set_tests_properties(libr4d_ricursive_gpu_test PROPERTIES LABELS "gpu" RESOURCE_LOCK card)
+    set_tests_properties(libr4d_ricursive_gpu_test PROPERTIES
+      LABELS "gpu" RESOURCE_LOCK card TIMEOUT 300)
   endif()
 endif()
