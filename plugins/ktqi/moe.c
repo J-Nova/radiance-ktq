@@ -34,30 +34,76 @@ static int moe_mode(void) {
     return KTQI_MOE_MODE_AUTO;
 }
 
-/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, m), independent of rw. */
-static int moe_auto_pick(int64_t W_moe, int64_t T, int m) {
-    if (W_moe >= 1024) {
-        if (T <= 64) return KTQI_MOE_MODE_AUTO;
-        if (T < 512) return KTQI_MOE_MODE_F16;
-        return (m % 16 == 0) ? KTQI_MOE_MODE_I8 : KTQI_MOE_MODE_AUTO;
+/* KTQI_MOE_H_A8=1 (opt-in, default 0): fuse a8g128 activation quantization into gate_up/up's
+ * h_rot=1 epilogue when running KTQI_MOE_MODE_I8 so down reads (aq, sa) directly from h and skips
+ * moe_prep. Default stays 0 to preserve ktqi_moe_abi.h v6's fp16 h contract for existing callers. */
+static int moe_h_a8(void) {
+    const char* s = getenv("KTQI_MOE_H_A8");
+    return s && s[0] == '1' && !s[1];
+}
+
+/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert, m), independent of rw.
+ * Low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert) uses AUTO (sudot4 dot_run for
+ * nrows <= 2 plus i8 WMMA for longer runs in one decode launch) regardless of W_moe. Above that
+ * density, allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024) for both integer and
+ * fractional rates. Keeping the choice independent of m ensures gate_up/up and down pick the same
+ * mode on mixed-rate layers. */
+static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
+    (void)m;
+    if (T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert) return KTQI_MOE_MODE_AUTO;
+    if (W_moe >= 1024) return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
+    return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
+}
+
+/* Decode K-split slice count (1, 2, or 4) for gate_up/up dot_run when grid.x * max_units < 64.
+ * Requires >= 2 128-K blocks per slice and bounds total split workgroups to KTQI_MOE_KS_MAX_WGS.
+ * Optional KTQI_MOE_KSN=0|1|2|4 overrides the heuristic for benchmarking. */
+static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
+    const int64_t nkb = K / 128;
+    const int64_t base_wgs = ncb * max_units;
+    if (base_wgs <= 0 || base_wgs > KTQI_MOE_KS_MAX_WGS || nkb < 4) return 1;
+    const char* s = getenv("KTQI_MOE_KSN");
+    if (s && *s) {
+        const int v = atoi(s);
+        if (v <= 1) return 1;
+        if ((v == 2 || v == 4) && nkb >= 2 * v && base_wgs * v <= KTQI_MOE_KS_MAX_WGS) return v;
+        return 1;
     }
-    if (m % 16 == 0) return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
-    return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
+    if (base_wgs >= KTQI_MOE_KS_MAX_WGS) return 1;
+    if (base_wgs <= 16 && nkb >= 8) return 4;
+    if (base_wgs <= 32) return 2;
+    return 1;
 }
 
 /* KTQI_MOE_FORM=decode|prefill (tests, benches; legacy EXL3I_MOE_FORM fallback until r0.9.0, issue #71). */
-static int form_rw(int64_t T, int64_t top_k, int gate_up) {
+static int form_rw(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
     const char* f = getenv("KTQI_MOE_FORM");
     if (!f || !*f) f = getenv("EXL3I_MOE_FORM");
     if (f && !strcmp(f, "decode")) return 16;
     if (f && !strcmp(f, "prefill")) return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
-    return ktqi_moe_rw_for(T, top_k, gate_up);
+    return ktqi_moe_rw_for_exp(T, top_k, n_expert, gate_up);
 }
 #ifdef KTQI_NO_LIBR4D
 int ktqi_moe_form_rw_for_test(int64_t T, int64_t top_k, int gate_up) {
-    return form_rw(T, top_k, gate_up);
+    return form_rw(T, top_k, 0, gate_up);
+}
+int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
+    return form_rw(T, top_k, n_expert, gate_up);
+}
+int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
+    return moe_auto_pick(W_moe, T, n_expert, m);
+}
+int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
+    return moe_ks_slices(ncb, max_units, K);
 }
 #endif
+
+static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
+    if (g->op == KTQI_MOE_DOWN || g->K < 512) return 0;
+    if (mode != KTQI_MOE_MODE_AUTO && mode != KTQI_MOE_MODE_DOT) return 0;
+    const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;
+    return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
+}
 
 static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;
@@ -73,7 +119,8 @@ static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T) {
     const int pre_mt = g->op == KTQI_MOE_GATE_UP ? KTQI_MOE_GU_MT : KTQI_MOE_MT;
     const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
-    return (u16 > upre ? u16 : upre) + region_bytes(g, T, moe_mode());
+    const int mode = moe_mode();
+    return (u16 > upre ? u16 : upre) + region_bytes(g, T, mode) + ks_scratch_bytes(g, mode);
 }
 static int64_t op_scratch(const RadArgs* a, int op) {
     KtqiMoeGeom g;
@@ -173,28 +220,43 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     }
     const int raw_mode = moe_mode();
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
-    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.m) : raw_mode;
+    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert, g.m) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
-    const int rw = form_rw(T, g.top_k, gate_up);
-    const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw), need = ub + region_bytes(&g, T, mode);
+    const int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
+    const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
+    const int ksn = (tok_in && rw == 16 && can_dot) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
+    const int64_t part_b = ksn > 1 ? KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn) : 0;
+    const int h_a8 = moe_h_a8() && g.h_rot && mode == KTQI_MOE_MODE_I8;
+    const int down_h_a8 = h_a8 && op == KTQI_MOE_DOWN;
+    const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
+    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, mode);
+    const int64_t need = ub + reg_b + part_b;
     if (!a->scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
     if (!rad_ptr_aligned(a->scratch, 256)) return RAD_E_ALIGN;
     q->units = (int32_t*)a->scratch;
     q->gate_up = gate_up;
     q->up = is_up;
     q->rw = rw;
-    q->max_units = (int32_t)ktqi_moe_max_units(T, g.n_expert, rw);
+    q->max_units = (int32_t)max_u;
     q->rot = !(op == KTQI_MOE_DOWN && g.h_rot);
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) / (uint32_t)g.top_k) + 1u) : 0u;
     q->moe_mode = mode;
+    q->h_a8 = down_h_a8;
     d->x = x->data;
     d->y = y->data;
     d->sorted = (const int32_t*)ts->data;
     d->off = (const int32_t*)to->data;
     d->x_pitch = xp;
     d->y_pitch = yp;
-    if (can_dot || mode == KTQI_MOE_MODE_I8) {
+    if (down_h_a8) {
+        if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
+        const int64_t xrs = xp * 2;
+        if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        q->xr_stride = (uint32_t)xrs;
+        d->xr = (void*)x->data;
+        d->xr_pitch = xp;
+    } else if (can_dot || mode == KTQI_MOE_MODE_I8) {
         const int64_t xrs = mats * (can_dot ? KTQI_MAD_ROW_BYTES(g.K) : KTQI_A8_ROW_BYTES(g.K));
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
         q->xr_stride = (uint32_t)xrs;
@@ -228,12 +290,13 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     d->sk = 1;
     d->chunk = 16;
     d->nslot = q->max_units;
-    d->h_rot = tok_in ? g.h_rot : 0;   /* the epilogue's flag is gate_up's / up's; down's is `rot` */
+    d->h_rot = tok_in ? (h_a8 ? 2 : g.h_rot) : 0;   /* the epilogue's flag is gate_up's / up's; down's is `rot` */
     d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
     d->glu = gate_up ? g.glu : 0;
     q->q.m = g.m;
     q->q.cb = g.cb;
-    q->q.ksn = 1;
+    q->q.ksn = ksn;
+    q->q.part = ksn > 1 ? (float*)((char*)a->scratch + ub + reg_b) : 0;
     q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     return RAD_OK;
 }
