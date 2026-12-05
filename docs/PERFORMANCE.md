@@ -428,7 +428,8 @@ the launch reads from tile row0 / 16 at the whole weight's tile stride; decode b
 with a replicated R16 head and up to 16 output rows, has rank r compute its span and a row-interleaved `all_gather` (f32, row =
 V / 8 / w) lay the spans out as the whole-vocab logits on every rank. The same column blocks and sums, so the same logits: TP2
 decode-band top-20 logprobs bit-equal at 3600 positions (lp293: 150 prompts x 24 tokens, prefill and decode rows), greedy texts
-identical (DFlash2 off / on), bench_twopass digests of every unsplit launch identical (2064 cells). TP2 on two R9700s, two
+identical (DFlash2 off / on), bench_twopass digests of every unsplit launch identical (2064 cells), jc228 KL TP2 2.00 rows identical
+(1.0000; a read's chunk tails of <= 16 rows take the split). TP2 on two R9700s, two
 interleaved pairs:
 
 | file | decode b1, DFlash2 off | batch 4 | DFlash2 on, b1 | DFlash2 on, b2 |
@@ -437,6 +438,16 @@ interleaved pairs:
 | 4.00 | 16.00 -> 15.53 (x0.970) | 18.65 -> 18.15 (x0.973) | - | - |
 
 TP1 is untouched (world 1 declares nothing new); TP4 not measured (no four cards free).
+
+**Decode K split, narrow shapes: four blocks a slice** (`29c49db`). Below 16 column blocks (attn_k / v, ssm_ab) the rule gave two
+blocks a slice (20 slices at K 5120). A forced sweep (`bench_twopass --ksplit N`, 1 row a8q and 2 / 4 / 8 rows a8, K2 / K2.25 / K4,
+3 rounds) has attn_k / v fastest at 8-10 slices at every rate and row count: 1024 x 5120 (TP1) x0.94-0.96 at 1 row, x0.93-0.94 at 8
+rows; 512 x 5120 (TP2's slice) x0.96-0.99 / 0.96-0.98; ssm_ab within +-1 %. Now four blocks a slice minimum there (10 slices).
+Rounding-level: jc228 KL TP1 2.00 0.094570 -> 0.094570 (-0.0002 %, rows 0.9999 identical: KL reads reach the decode band only in a
+chunk's tail); the 1-row steps' top-20 distributions against the old rule KL median 4.1e-5 / p90 4.5e-4 / p99 1.7e-3 (2.00 TP1, lp293,
+3263 positions), below TP2 against TP1 (9.5e-5 / 1.1e-3 / 5.6e-3). E2e TP1 DFlash2 on, batch 1 (8-row verify): 2.00 31.34 -> 31.26 ms
+(x0.997, 4 pairs, 3 lower), 4.00 x0.997 (2 pairs); DFlash2 off x1.000. The wide shapes' rule stays: forced values beat it in single
+cells only (down K4 at 4 slices x0.96, ssm_out K2 at 8 x0.97, gdn_z K2.25 / K4 at 4 x0.97), none at every rate.
 
 ## Routed experts (MoE)
 
