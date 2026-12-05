@@ -1,48 +1,60 @@
 # Changelog
 
-All notable changes to `radiance-ktq-oot` (repository `radiance-exl3-oot`) are documented in this file.
+All notable changes to `radiance-ktq` are documented in this file.
 
-## [Unreleased]
+## ktq-2.6.0-r0.6.0 (2026-12-06)
 
-> **Target release:** `ktq-2.6.0-r0.6.0` (unmodified stock `stilldeadcode/radiance:2.6.0`, Plugin ABI 48).
+> **Upgrade note (Radiance `v2.6.0` / Plugin ABI 48 and repository rename):** This release targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) and is the first release under the renamed `keptn42/radiance-ktq` repository with `radiance-ktq-ktq-2.6.0-r0.6.0-linux-x86_64-gfx1201.tar.gz` tarballs and `kernels/ktqi.so`.
+> **Dual-read compatibility window ([#71](https://codeberg.org/keptn42/radiance-ktq/issues/71)):** All existing published `EXL3-V3` (`ktq-v1`) `.rad` containers, legacy `exl3` / `exl3i` claims and quantizer names, and `EXL3I_*` environment aliases remain accepted through `r0.8.x` and are scheduled for removal in `r0.9.0`.
 
 ### Breaking
-- **Radiance `v2.6.0` (Plugin ABI 48) upgrade (Ref #142):**
-  - Upgraded CMake (`find_package(radiance 48 REQUIRED)`, `ktq_require_abi48()`), `common/tests/arch_fakes.h` (ABI 48 builder/runtime fakes, duplicate buffer detection, `rad_decl_op_optional`, `rad_weight_alias`, `rad_cpu_tail_*`, `rad_deterministic_*`), Dockerfiles, `install.sh`, `tools/`, and documentation to target stock Radiance `v2.6.0` (Plugin ABI 48).
+- **Radiance `v2.6.0` (Plugin ABI 48) upgrade (PR #143, Closes #142):**
+  - Upgraded CMake (`find_package(radiance 48 REQUIRED)`, `ktq_require_abi48()`), `common/tests/arch_fakes.h` (ABI 48 builder/runtime fakes, `RAD_MTP_COUPLE_MAX_ROUNDS=15`, `RAD_OP_OPT`, `seen_bufs`), Dockerfiles, `install.sh`, `tools/`, and documentation to target stock Radiance `v2.6.0` (Plugin ABI 48).
   - Updated `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` so `*_hc_down.weight` and `*_hc_up.weight` stay in 100% BF16 (`cast dtype=bf16`).
-  - Updated `examples/qwen4-35b-a3b-tp2.yaml` for full 1M context (`max-model-len: 1048576`, `max-num-batched-tokens: 4096`), `libr4d_qwen4moe` ahead of `libr4d`, `qwen4-35b-a3b-ktq` naming, and explicit DFlash2 options (`draft-window: adaptive`, `draft-verify: traversal`, `draft-depth0: on`).
-- **KTQ migration (`exl3 -> ktq`, PRs #66, #77, #80, #81, #82, #83):**
-  - Renamed kernel, quantizer, and architecture plugins (`exl3i.so -> ktqi.so`, `exl3quant.so -> ktqquant.so`, `*_exl3.so -> *_ktq.so`), ops (`exl3i_* -> ktqi_*`, `moe_exl3_* -> moe_ktq_*`), environment variables (`EXL3I_* -> KTQI_*`), release tags (`ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`), and tarball names (`radiance-ktq-oot-*`).
-  - Consolidated Qwen 3.5 (`qwen35_ktq.so`) and Qwen 4 (`qwen4_ktq.so`) into ABI 48 multi-claim plugins.
-  - **Dual-read compatibility window ([#71](https://codeberg.org/keptn42/radiance-exl3-oot/issues/71)):** Existing published EXL3-V3 `.rad` containers, legacy `exl3` / `exl3i` claims and quantizer names, and `EXL3I_*` environment aliases remain accepted through `r0.8.x` and are scheduled for removal in `r0.9.0`.
+  - Updated `examples/qwen4-35b-a3b-tp2.yaml` for full 1M context (`max-model-len: 1048576`, `max-num-batched-tokens: 4096`), `libr4d_qwen4moe` ahead of `libr4d`, `qwen4-35b-a3b-ktq` naming, and explicit DFlash2 options (`draft-window: adaptive`, `draft-verify: traversal`, `draft-depth0: on`, `draft-short-from: 4`).
+- **KTQ migration and repository rename (`radiance-exl3-oot -> radiance-ktq`, PRs #66, #77, #80, #81, #82, #83, #145):**
+  - Renamed kernel, quantizer, and architecture plugins (`exl3i.so -> ktqi.so`, `exl3quant.so -> ktqquant.so`, `*_exl3.so -> *_ktq.so`), ops (`exl3i_* -> ktqi_*`, `moe_exl3_* -> moe_ktq_*`), environment variables (`EXL3I_* -> KTQI_*`), release tags (`ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`), and tarball names (`radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz`).
+  - Consolidated Qwen 3.5 (`qwen35_ktq.so`) and Qwen 4 (`qwen4_ktq.so`) into ABI 48 multi-claim plugins (`12` total OOT plugins).
 
 ### Added
-- **Qwen4 v2 hybrid KTQ support and ABI 47 capabilities (PRs #119, #120, #127):**
-  - Added hybrid rotated int8 (`i8a8h`) dense trunk and unrotated int8 `output.weight` support alongside KTQ routed MoE experts (`plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe`), plus shared `KtqAq` activation quantization fusion across `GdnHcKTQ`, `AttnQsaKTQ`, and `MoeQKTQ` shared experts.
-  - Enabled `state_f16_ok` (`--state-cache-dtype f16`), `kv_stream_ok` (`--kv-resident`) for QSA attention, DFlash2 `repl_layers` (`RADIANCE_DF2_REPL`, on by default at `world > 1` and `n_embd <= 2048`), QSA `SideOps` deferral, and `draft-short-from: 4` in `examples/qwen4-35b-a3b-tp2.yaml`.
+- **Qwen 4 hybrid `i8a8h` trunk + `ktq-v1` routed experts and ABI 47/48 capabilities (PRs #119, #120, #127):**
+  - Added hybrid rotated int8 (`i8a8h`) dense trunk and unrotated int8 `output.weight` support alongside `ktq-v1` (`mad`) routed MoE experts (`plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe`), plus shared `KtqAq` activation quantization fusion across `GdnHcKTQ`, `AttnQsaKTQ`, and `MoeQKTQ` shared experts.
+  - Enabled `state_f16_ok` (`--state-cache-dtype f16`), `kv_stream_ok` (`--kv-resident`) for QSA attention, DFlash2 `repl_layers` (`RADIANCE_DF2_REPL`, on by default at `world > 1` and `n_embd <= 2048`), QSA `SideOps` deferral, and `draft-coupling`.
 - **Rotated KV cache and stable dense recipes (PRs #65, #68, #113):** Added rotated `i6r` and `i4r` KV cache support in `qwen35_ktq`, set `kv_block=4` and GQA validation in `qwen4_ktq`, and added stable dense recipes and serving examples for Gemma 4 and Qwen 3.5 / 3.8.
-- **GPU gate, benchmarking, and release tooling (PRs #69, #70, #79, #84, #87, #88, #90):** Added `tools/gpu_gate_oot.sh`, `tools/bench_oot.py`, `tools/bench_compare.py`, `tools/release_oot.sh`, `tools/release_notes_draft.py`, stdlib YAML fallback in `tools/validate_ci_configs.py`, and GPU ctest suites for `libr4d_hy4flash`, `libr4d_qwen4moe`, and `ktqi` chain parity.
-- **Repository licensing and metadata (PRs #128, #129):** Added `AGENTS.md`, `llms.txt`, Apache-2.0 SPDX/copyright headers on OOT tools and Qwen4 sources, `LICENSES/MIT-exllamav3.txt`, and `.mailmap`.
+- **GPU gate, benchmarking, and release tooling (PRs #69, #70, #79, #84, #87, #88, #90):** Added `tools/gpu_gate_oot.sh`, `tools/bench_oot.py`, `tools/bench_compare.py`, `tools/release_oot.sh`, `tools/release_notes_draft.py`, stdlib YAML fallback in `tools/validate_ci_configs.py`, and GPU CTest suites for `libr4d_hy4flash`, `libr4d_qwen4moe`, and `ktqi` chain parity.
+- **Repository licensing and metadata (PRs #128, #129, #135):** Added `AGENTS.md`, `llms.txt`, Apache-2.0 SPDX/copyright headers on OOT tools and Qwen4 sources, `LICENSES/MIT-exllamav3.txt`, and `.mailmap`.
 
 ### Performance
-- **`ktqi_moe` dispatch, decode K-split, and `h_a8` epilogue (PR #110):** Updated `moe_auto_pick` to dispatch by per-expert row density independent of rate, raised the sparse MoE decode threshold to `64` rows for `n_expert >= 128`, added decode K-split (`KTQI_MOE_KSN`), and added opt-in experimental `KTQI_MOE_H_A8=1` fused `a8g128` epilogue.
+- **Qwen 4 lossless graph fusions, DFlash2/QSA delta kernels, and chained 100% BF16 HyperConn (PRs #139, #140, #141, #146; Closes #136, #137):**
+  - Wave 1 (PR #139): Wired stock `gemm_nt_q_multi` (`M <= 16`, `chain=2`) for DFlash2 query/context and QSA `QG+K+V`, fused DFlash2 context norm+quant, concatenated pure-KTQ `ssm_ab`, and added tail `gather_rows` / sparse `output_hc` bypasses.
+  - Wave 3 (PR #140): Added chained `dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`, and `qsa_work_pool_tail` in `libr4d_qwen4moe` (`0` spills, `0` scalar-audit violations).
+  - Wave 2 + WMMA fix (PRs #141, #146): Added chained 100% lossless BF16 HyperConn kernels (`hc_write_bf16_chain`, 2-launch `hc_read_a`/`hc_read_aw` + `hc_up_mix` for `M <= 8`, 2-launch WMMA `16x16x16` tiled `hc_norm_down_tiled` + `hc_up_mix_tiled` for `M in 9..64`, `hc_write_read_bf16` aligned to stock `v2.6.0` `kRadSp_102`/`kRadSo_295`, and 4-row 1024-thread P2P AR write-read junctions).
+- **`ktqi_moe` dispatch, decode K-split, and `h_a8` epilogue (PR #110, Closes #107):** Updated `moe_auto_pick` to dispatch by per-expert row density independent of rate, raised the sparse MoE decode threshold to `64` rows for `n_expert >= 128`, added decode K-split (`KTQI_MOE_KSN`: `+21.2%` TP1, `+47.2%` TP2, `+56.3%` TP4 in `test_moe --bench`), and added opt-in `KTQI_MOE_H_A8=1` fused `a8g128` epilogue.
 - **`ricursive_ktq` / `libr4d_ricursive` RDNA 4 fusions (PR #58):** Added chained vectorized `swiglu_clamped` and trunk / DFlash2 fusions.
 
 ### Fixed
-- **`ktqi.so` gfx12 load guard and kernel ABI guards (PR #123, #95):** Added `rad_plugin_open()` KFD gfx12 guard in `ktqi.so` (returns `RAD_E_UNSUPPORTED` when KFD lists GPUs and none is `gfx12`), kept `embed_ktqi` `M == 64` chainable, restored 4 missing `kChained` rows, and added a null guard in `libr4d_hy4flash` `rad_plugin_freed()`.
+- **`ktqi.so` gfx12 load guard and kernel ABI guards (PR #123, Closes #95):** Added `rad_plugin_open()` KFD gfx12 guard in `ktqi.so`, kept `embed_ktqi` `M == 64` chainable, restored 4 missing `kChained` rows, and added a null guard in `libr4d_hy4flash` `rad_plugin_freed()`.
 - **Wave 1 hardening (#92 to #96, #102 to #104; PRs #86, #112, #114 to #118):**
   - Set `out->enc_merge` in `qwen35_ktq` and `qwen4_ktq` `probe()` (#92).
   - Aligned `ktqquant` Gemma 4 PLE/MTP stems and recipe validation (#93).
   - Guarded `RAD_DT_INVALID` after `rad_kv_cache_dtype` in `qwen4_ktq`, `gemma4_ktq`, and `ricursive_ktq` (#94).
   - Fixed `ricursive_ktq` R16 rerank TP check, `qwen4_ktq` `RADIANCE_EXPERTS_WHOLE`, and DFlash2 header guard (#96).
   - Removed dead headers and unbuilt export blocks, hardened probe RAII and `ktqi` edge checks (#102), and synced parity docs and plugin READMEs (#104).
-- **Qwen4 DFlash2 TP4 and review hardening (PR #119, commit `34a576e`):** Fixed rotated `i8` (`w8h`) KV scale spans when `world > n_head_kv_all` (#89), guarded `gated_had_quant_i8g` and `qkv_norm_rope_kv_store`, replicated `kv_draft` when `repl_layers` is active, and decided `repl_layers` before `drafter_geom()`.
-- **Pre-`r0.6.0` audit fixes (Ref #111):** Gated Hy4 fault-injection env hooks (`RADIANCE_HY4_DFLY_SABOTAGE`, `RADIANCE_HY4_DFLY_TEST_BREAK`, `RADIANCE_HY4_TEST_RING`) behind `KTQ_TEST_HOOKS` (test targets only), added `tools/lint_repo.py` to CI, fixed `tools/release_notes_draft.py` contributor mapping (`Hero` -> `Hero422`, `Reported-by:` trailers, `chore` commits), packaged `CHANGELOG.md` / `docs/` / `LICENSES/` in release tarballs, and resolved documentation contradictions.
+- **Qwen 4 DFlash2 TP4 and review hardening (PR #119, commit `34a576e`, reported by [@rkcth](https://codeberg.org/rkcth)):** Fixed rotated `i8` (`w8h`) KV scale spans when `world > n_head_kv_all`, guarded `gated_had_quant_i8g` and `qkv_norm_rope_kv_store`, replicated `kv_draft` when `repl_layers` is active, and decided `repl_layers` before `drafter_geom()`.
+- **Pre-`r0.6.0` audit fixes (PR #135, Closes #111):** Gated Hy4 fault-injection env hooks (`RADIANCE_HY4_DFLY_SABOTAGE`, `RADIANCE_HY4_DFLY_TEST_BREAK`, `RADIANCE_HY4_TEST_RING`) behind `KTQ_TEST_HOOKS` (test targets only), added `tools/lint_repo.py` to CI, fixed `tools/release_notes_draft.py` contributor mapping (`Hero -> Hero422`, `Reported-by:`, `chore`), packaged `CHANGELOG.md` / `docs/` / `LICENSES/` in release tarballs, and resolved documentation contradictions.
+
+### Verified
+- Clean-room `-DCMAKE_BUILD_TYPE=Release` build against unmodified stock Radiance `v2.6.0` SDK (ABI 48, `gfx1201`): `198/198` targets, `31/31` host unit and ABI 48 claim tests, `9/9` isolated per-plugin `Release` builds PASS, `12/12` live R9700 GPU `ctest` checks (`ktqi`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`), `12/12` OOT plugins via `rad-info --plugins` (overlay and standalone), `rad-schemas` `338` shared / `0` disagree across all stock `v2.6.0` + OOT kernel plugins, `chain_scalar_audit_oot.py` `1,299` chained kernels (`1,209` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `0` VGPR spills across all `168` compiled device kernels in `libr4d_qwen4moe`, `54/54` Python tool tests, `tools/validate_ci_configs.py`, and `tools/lint_repo.py` PASS.
+- `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.6.0`: bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `12` OOT plugins active, stock retained, `0` schema disagreements, `radiance --help` OK, tarball verified via `sha256sum -c`).
+- Live 2x R9700 (`300 W`, TP2 P2P exact, `i8` KV) `Qwen/Qwen4-35B-A3B` `ktq-v1` `m464` (100% BF16 HyperConn, hybrid `i8a8h` trunk, unrotated `i8` head, BF16 Vision/Video, DFlash2, lossless FP8 PLE in RAM, `41.65 GiB` on disk) on unmodified `stilldeadcode/radiance:2.6.0`:
+  - Exact KLD vs BF16 ref (`bf16` KV): `eval160_v2` `gen+asst` mean **`0.02113`** (`Top-1 94.60%`, `p99.9 1.0373`), full `eval160_v2` mean **`0.12963`** (`Top-1 91.53%`, `PPLx 1.0035x`), `wikitext2` mean **`0.03950`** (`Top-1 91.96%`, `PPLx 1.0007x`).
+  - Controlled 5-trial A/B on `493a8fc` (`max-num-seqs: 8`, 100% identical greedy output across all configs): pure `v2.6.0` baseline `c=1 code 343.1 / prose 246.7 / c=8 agg 987.5 t/s` -> `libr4d_qwen4moe` full **`c=1 code 351.6 / prose 289.3 (+17.5%) / c=8 agg 1123.3 t/s (+13.8%)`**.
 
 ### Contributors
-- [@keptn42](https://codeberg.org/keptn42)
-- [@Hero422](https://codeberg.org/Hero422)
-- [@rkcth](https://codeberg.org/rkcth)
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.6.0` (ABI 48) port, KTQ migration and `radiance-ktq` rename, Qwen 4 hybrid `i8a8h` + `ktq-v1` MoE and `libr4d_qwen4moe` chained RDNA 4 fusions, `ktqi_moe` dispatch/K-split optimizations, GPU gate and release tooling, and R9700 verification.
+- [@rkcth](https://codeberg.org/rkcth): Hardening review catches on DFlash2 `repl_layers` / `kv_draft` / optional op guards (`34a576e`) and Qwen vision `enc_merge` / `RAD_DT_INVALID` fixes.
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0
 
 ## exl3-2.5.0-r0.5.1 (2026-12-04)
 
