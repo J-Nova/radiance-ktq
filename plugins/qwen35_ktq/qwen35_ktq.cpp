@@ -1308,7 +1308,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.op_final_arn = decl_ar_rmsnorm(b, g, m.w_out_norm, m.b_h, m.b_x, m.b_h);
 #endif
 
-    if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+    /* The weight reads beside the decode collectives and the delta net's out projection. The dense trunk declares none:
+     * on R9700s (2.00 file, w293) every byte read there cost its GEMVs time and bought none back -- at TP2 12 MB beside
+     * each all-reduce +0.94 ms a batch-1 step (+1.4 ms with DFlash2), 4 MB +0.19, 1 MB +-0, the out projection's 8 MB
+     * +0.36; at TP1 the out projection's +0.43 ms. (The trunk's decode GEMVs read their weights nontemporally,
+     * KTQR4D_NT, which may be why a line read ahead does not help them.) */
+    if (QWEN35_KTQ_MOE && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
             if (!lay.full) {

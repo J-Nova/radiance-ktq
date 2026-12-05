@@ -3558,9 +3558,13 @@ void test_parity_state_cvec_tree_prefetch() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(rc == RAD_OK);
 
-        /* 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches (+ DFlash2). */
+        /* MoE, 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches. The dense trunk
+         * declares none (qwen35_ktq.cpp: they cost its GEMVs time), so only its drafter's are declared. */
         const int n_pf = has_op_name(bp, "prefetch");
-        assert(is_moe ? n_pf == 10 : n_pf >= 10);
+        assert(is_moe ? n_pf == 10 : n_pf >= 0);
+        if (!is_moe)
+            for (const auto& o : bp.ops)
+                if (o.op == "prefetch") assert(!o.w.empty() && bp.weights[o.w[0] - 1].name.rfind("blk.", 0) != 0);
 
         auto fn = is_moe ? qwen35moe_ktq::step : qwen35_ktq::step;
         /* Decode 2 seqs (<= 4) -> prefetches on lane 1 when ChainOn(0), lane 0 when ChainOn(1). */
@@ -3568,13 +3572,13 @@ void test_parity_state_cvec_tree_prefetch() {
         const auto v0 = run_passes(bp, fn, { k_dec.get() }, 0, 2);
         assert(steps_ok(v0) && report_lint(lint_step(bp, view(v0))) == 0);
         const int got_pf0 = count_issued_op(bp, *v0[0], "prefetch");
-        assert(got_pf0 == 10);
+        assert(got_pf0 == (is_moe ? 10 : 0));
         int lane1_pf = 0;
         for (const auto& is : v0[0]->issues) {
             const RecOp* o = bp.op_of(is.op);
             if (o && o->op == "prefetch" && is.lane == 1) ++lane1_pf;
         }
-        assert(lane1_pf == got_pf0 && !v0[0]->joins.empty());
+        assert(lane1_pf == got_pf0 && (!is_moe || !v0[0]->joins.empty()));
 
         {
             ChainOn ch(1);
