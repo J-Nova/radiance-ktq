@@ -151,17 +151,21 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
 
     HyperConn::Config hcc = hc;
     hcc.quant = 0;
+    hcc.codes_i8 = 0;
+    Geom gm = g;
+    gm.w_bf16 = true;
     HyperConn::Wire hwa{};
     hwa.h = w.hw;
     hwa.x.x = w.x;
     hwa.inj = w.inj;
-    RAD_ARCH_TRY(hc_attn.declare(b, nm, g, nm.f("mtp.attn_hc"), hcc, hwa, src.hc_attn));
+    RAD_ARCH_TRY(hc_attn.declare(b, nm, gm, nm.f("mtp.attn_hc"), hcc, hwa, src.hc_attn));
 
-    RAD_ARCH_TRY(attn.declare(b, nm, g, l, kv, rotary_dim, w.attn, src.attn));
+    attn.trunk_i8 = false;
+    RAD_ARCH_TRY(attn.declare(b, nm, gm, l, kv, rotary_dim, w.attn, src.attn));
     if (src.qsa.qk_proj) {
         ActQ qin{};
         qin.x = w.x;
-        RAD_ARCH_TRY(qsa.declare(b, nm, g, l, src.qsa, w.qsa, qin, qsa_bk));
+        RAD_ARCH_TRY(qsa.declare(b, nm, gm, l, src.qsa, w.qsa, qin, qsa_bk));
     }
 
     op_dsel = rw(b, RAD_OP(b, "gather_rows",
@@ -441,17 +445,21 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
 
     HyperConn::Config hcc = hc;
     hcc.quant = 0;
+    hcc.codes_i8 = 0;
+    Geom gm = g;
+    gm.w_bf16 = true;
     HyperConn::Wire hwa{};
     hwa.h = w.hw;
     hwa.x.x = w.x;
     hwa.inj = w.inj;
-    RAD_ARCH_TRY(hc_attn.declare(b, nm, g, nm.f("mtp.attn_hc"), hcc, hwa, src.hc_attn));
+    RAD_ARCH_TRY(hc_attn.declare(b, nm, gm, nm.f("mtp.attn_hc"), hcc, hwa, src.hc_attn));
 
-    RAD_ARCH_TRY(attn.declare(b, nm, g, l, kv, rotary_dim, w.attn, src.attn));
+    attn.trunk_i8 = false;
+    RAD_ARCH_TRY(attn.declare(b, nm, gm, l, kv, rotary_dim, w.attn, src.attn));
     if (src.qsa.qk_proj) {
         ActQ qin{};
         qin.x = w.x;
-        RAD_ARCH_TRY(qsa.declare(b, nm, g, l, src.qsa, w.qsa, qin, qsa_bk));
+        RAD_ARCH_TRY(qsa.declare(b, nm, gm, l, src.qsa, w.qsa, qin, qsa_bk));
     }
 
     op_dsel = rw(b, RAD_OP(b, "gather_rows",

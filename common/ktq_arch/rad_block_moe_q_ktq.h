@@ -385,6 +385,7 @@ struct MoeQKTQ {
         ActQ  sff{};         /* [max_tok, n_ff_shared] */
         rad_buf sout    = 0;   /* [max_tok, n_embd]           bf16 */
         rad_buf sgate   = 0;   /* [max_tok, 1]                bf16 */
+        KtqAqBuf* aq    = nullptr; /* optional shared KTQ AQ row buffer for KTQ shared experts */
     };
 
     /* Checkpoint names. `experts` is a prefix ("....mlp.experts") from which per-expert names are
@@ -460,6 +461,7 @@ struct MoeQKTQ {
     int64_t    sh_down_first_lo = 0, sh_down_first_hi = 0;
     LinearQ         sh_gate_up{}, sh_down{};
     KtqDenseWeight wt_sh_gu{}, wt_sh_dn{};
+    KtqAq           aq_sh_dn{};
     rad_op          op_sh_gu = 0, op_sh_dn = 0;
     bool            sh_gu_ktq = false, sh_dn_ktq = false;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
@@ -1909,8 +1911,14 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(decl_ktq_weight_span(b, down_wn, g.n_embd, c.n_ff_shared,
                                                RAD_SHARD_COL, grp_layer(l), 0, nullptr, &wt_sh_dn,
                                                g.world, sh_lo, sh_hi, sh_tot));
+            if (!c.situ && sh_limit <= 0 && w.aq) {
+                RAD_ARCH_TRY(aq_sh_dn.declare(b, c.rows, c.n_ff_shared, "silu_mul", 0.0, 0.0,
+                                              g.act_dtype, {&wt_sh_dn}, w.aq, w.sgu, 0, 0, 0));
+                if (aq_sh_dn.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq));
+                if (aq_sh_dn.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_xb));
+            }
             op_sh_dn = decl_ktq_proj(b, c.rows, g.n_embd, c.n_ff_shared, g.dtype,
-                                      wt_sh_dn, w.sff.x, w.sout);
+                                      wt_sh_dn, w.sff.x, w.sout, &aq_sh_dn, 0);
             if (!op_sh_dn) return RAD_E_INVAL;
         } else {
             RAD_ARCH_TRY(sh_down.declare(b, nm, sh_dn_g, down_base,
@@ -2333,7 +2341,13 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     if (side && !side_first) side->at(0);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_ktqi) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
-    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
+    const KtqAq* aq_sh = nullptr;
+    if (shared && !(op_sh_gated && rows <= sh_gated_rows)) {
+        if (sh_dn_ktq && aq_sh_dn.op) {
+            aq_sh = (r0 == 0) ? aq_sh_dn.issue(c_, rows) : aq_sh_dn.issue_rows(c_, r0, rows);
+        }
+        if (!aq_sh) gq_sh.step(c_, w.sgu, T, r0, rows);
+    }
     if (side) side->at(1);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
@@ -2348,7 +2362,8 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     auto issue_sh_dn = [&]() {
         if (sh_dn_ktq)
-            issue_ktq_proj_rows(c_, op_sh_dn, rows, r0, wt_sh_dn, w.sff.x, c.n_ff_shared, w.sout, g.n_embd);
+            issue_ktq_proj_rows(c_, op_sh_dn, rows, r0, wt_sh_dn, w.sff.x, c.n_ff_shared,
+                                w.sout, g.n_embd, aq_sh);
         else
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
