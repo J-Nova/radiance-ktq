@@ -26,7 +26,10 @@ namespace {
 int     TEST_EXPERTS_PLAIN = 0;
 int     TEST_MTP_PLAIN     = 0;
 int     TEST_DENSE_KTQ    = 1;
+int     TEST_SHARED_KTQ   = 0;
+int     TEST_TRUNK_I8     = 0;   /* 1: w8h fused ssm_inz; 2: w8h split ssm_qkv/z */
 int     TEST_HEAD_KTQ     = 0;
+int     TEST_HEAD_I8      = 0;
 int64_t TEST_N_EMBD        = 2048;
 int64_t TEST_N_FF_EXP      = 512;
 int64_t TEST_N_FF_SHEXP    = 512;
@@ -54,6 +57,25 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         if (rank) *rank = 2;
         return RAD_OK;
     };
+    auto ret_w8h = [&](int64_t rows, int64_t cols) -> int {
+        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        std::strncpy(out->transform, "fwht128", RAD_ENC_STR - 1);
+        if (shape) { shape[0] = rows; shape[1] = cols; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    };
+    auto ret_w8 = [&](int64_t rows, int64_t cols) -> int {
+        *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        if (shape) { shape[0] = rows; shape[1] = cols; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    };
+    auto ret_fp8 = [&](int64_t rows, int64_t cols, int64_t grp) -> int {
+        *out = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, grp);
+        if (shape) { shape[0] = rows; shape[1] = cols; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    };
 
     const bool is_mtp_layer = TEST_MTP_PLAIN && std::strncmp(source, "blk.4.", 6) == 0;
 
@@ -69,11 +91,50 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                    : ret_ktq(TEST_N_EMBD, TEST_N_FF_EXP, 0, 64);
     }
 
-    /* Shared expert: BF16 or KTQ. */
+    /* Hybrid rotated int8 trunk (TEST_TRUNK_I8 == 1 fused ssm_inz, 2 split ssm_qkv/z). */
+    if (TEST_TRUNK_I8 && !is_mtp_layer) {
+        if (std::strstr(source, "_hc_down.weight")) return ret_fp8(256, 4 * TEST_N_EMBD, 128);
+        if (std::strstr(source, "_hc_up.weight"))   return ret_fp8(4 * TEST_N_EMBD, 256, 64);
+        if (std::strstr(source, ".ple_key.weight"))   return ret_w8h(4 * TEST_N_EMBD, TEST_N_EMBD);
+        if (std::strstr(source, ".ple_value.weight")) return ret_w8h(TEST_N_EMBD, TEST_N_EMBD);
+        if (std::strstr(source, ".attn_qg.weight"))   return ret_w8h(2 * TEST_Q_DIM, TEST_N_EMBD);
+        if (std::strstr(source, ".attn_k.weight") || std::strstr(source, ".attn_v.weight"))
+            return ret_w8h(TEST_KV_DIM, TEST_N_EMBD);
+        if (std::strstr(source, ".attn_output.weight")) return ret_w8h(TEST_N_EMBD, TEST_Q_DIM);
+        if (std::strstr(source, ".ssm_inz.weight")) {
+            if (TEST_TRUNK_I8 == 1)
+                return ret_w8h(TEST_GDN_CONV_DIM + TEST_GDN_V_DIM, TEST_N_EMBD);
+            return RAD_E_NOTFOUND;
+        }
+        if (std::strstr(source, ".ssm_qkv.weight")) {
+            if (TEST_TRUNK_I8 == 2) return ret_w8h(TEST_GDN_CONV_DIM, TEST_N_EMBD);
+            return RAD_E_NOTFOUND;
+        }
+        if (std::strstr(source, ".ssm_z.weight")) {
+            if (TEST_TRUNK_I8 == 2) return ret_w8h(TEST_GDN_V_DIM, TEST_N_EMBD);
+            return RAD_E_NOTFOUND;
+        }
+        if (std::strstr(source, ".ssm_ab.weight"))
+            return ret_bf16(2 * TEST_GDN_NV, TEST_N_EMBD);
+        if (std::strstr(source, ".ssm_out.weight"))
+            return ret_w8h(TEST_N_EMBD, TEST_GDN_V_DIM);
+        if (std::strstr(source, ".ffn_gate_up_shexp.weight"))
+            return ret_w8h(2 * TEST_N_FF_SHEXP, TEST_N_EMBD);
+        if (std::strstr(source, ".ffn_down_shexp.weight"))
+            return ret_w8h(TEST_N_EMBD, TEST_N_FF_SHEXP);
+        if (std::strstr(source, ".ffn_gate_shexp"))
+            return ret_bf16(1, TEST_N_EMBD);
+        if (std::strstr(source, ".qsa_qk.weight"))
+            return ret_bf16(5 * 128, TEST_N_EMBD);
+    }
+
+    /* Shared expert: KTQ when TEST_SHARED_KTQ, else BF16. */
     if (std::strstr(source, ".ffn_gate_up_shexp"))
-        return ret_bf16(2 * TEST_N_FF_SHEXP, TEST_N_EMBD);
+        return TEST_SHARED_KTQ ? ret_ktq(2 * TEST_N_FF_SHEXP, TEST_N_EMBD, 1, 64)
+                               : ret_bf16(2 * TEST_N_FF_SHEXP, TEST_N_EMBD);
     if (std::strstr(source, ".ffn_down_shexp"))
-        return ret_bf16(TEST_N_EMBD, TEST_N_FF_SHEXP);
+        return TEST_SHARED_KTQ ? ret_ktq(TEST_N_EMBD, TEST_N_FF_SHEXP, 0, 64)
+                               : ret_bf16(TEST_N_EMBD, TEST_N_FF_SHEXP);
     if (std::strstr(source, ".ffn_gate_shexp"))
         return ret_bf16(1, TEST_N_EMBD);
 
@@ -100,6 +161,8 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         return ret_bf16(TEST_GDN_NV, TEST_N_EMBD);
     if (TEST_HEAD_KTQ && std::strcmp(source, "output.weight") == 0)
         return ret_ktq(248320, TEST_N_EMBD, 0, 128);
+    if (TEST_HEAD_I8 && std::strcmp(source, "output.weight") == 0)
+        return ret_w8(248320, TEST_N_EMBD);
 
     return rad_weight_encoding(b, source, out, shape, rank);
 }
@@ -1540,6 +1603,368 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
     }
 
     TEST_HEAD_KTQ = 0;
+}
+
+/* Verify hybrid rotated int8 (i8a8h) trunk + FP8 HyperConn + unrotated i8 output.weight +
+ * KTQ routed experts + w8h DFlash2 across TP1, TP2, TP4 (both fused ssm_inz and split ssm_qkv/z). */
+TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 0;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 1;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "2");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "4");
+    mv.add("eos_token_id", "248044");
+    mv.add("draft.architectures", "DFlash2DraftModel");
+    mv.add("draft.num_hidden_layers", "2");
+    mv.add("draft.head_dim", "128");
+    mv.add("draft.num_attention_heads", "16");
+    mv.add("draft.num_key_value_heads", "2");
+    mv.add("draft.intermediate_size", "6144");
+    mv.add("draft.rms_norm_eps", "1e-06");
+    mv.add("draft.rope_theta", "10000000");
+    mv.add("draft.vocab_size", "248320");
+    mv.add("draft.is_causal", "1");
+    mv.add("draft.use_sliding_window", "1");
+    mv.add("draft.sliding_window", "2048");
+    mv.add("draft.dflash_config.target_layer_ids", "1 3");
+    mv.add("draft.dflash_config.block_size", "8");
+    mv.add("draft.dflash_config.mask_token_id", "248077");
+    mv.add("draft.dflash_config.selector_rank", "256");
+    mv.add("draft.dflash_config.selector_top_k", "16");
+    mv.add("draft.dflash_config.conv_kernel_size", "2");
+    mv.add("draft.dflash_config.conv_group_size", "16");
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    RadEncoding w8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    std::strncpy(w8h.transform, "fwht128", RAD_ENC_STR - 1);
+
+    /* 1. Fused ssm_inz + ssm_ab hybrid i8a8h across TP1, TP2, TP4. */
+    for (int world : {1, 2, 4}) {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/7);
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(m.trunk_rot);
+        CHECK(m.gcfg.trunk_i8);
+        CHECK(m.gcfg.fused_inz);
+        CHECK(!m.g.w_bf16);
+        CHECK_EQ(m.hccfg.quant, 1);
+        CHECK_EQ(m.hccfg.codes_i8, 1);
+        CHECK(m.a_x.q8_fed && m.a_x.q8_rot && m.a_x.q8 != 0 && m.a_x.q == 0);
+        CHECK(m.a_attn.q8_fed && m.a_attn.q8_rot && m.a_attn.q8 != 0 && m.a_attn.q == 0);
+        CHECK(m.a_go.q8_fed && m.a_go.q8_rot && m.a_go.q8 != 0 && m.a_go.q == 0);
+        CHECK(m.a_sff.q8_fed && m.a_sff.q8_rot && m.a_sff.q8 != 0 && m.a_sff.q == 0);
+
+        CHECK(m.layers[0].hc_mix.mix_e4m3);
+        CHECK(m.layers[0].hc_mix.xrot);
+        CHECK(m.layers[0].gdn.in_lin.i8);
+        CHECK(m.layers[0].gdn.out_lin.i8);
+        CHECK(m.layers[0].gdn.cr_codes);
+        CHECK(m.layers[3].attn.trunk_i8);
+        CHECK(m.layers[3].attn.qg_lin.i8);
+        CHECK(m.layers[3].attn.o_lin.i8);
+        CHECK(m.layers[0].mlp.sh_gate_up.i8);
+        CHECK(m.layers[0].mlp.sh_down.i8);
+        CHECK(!m.layers[0].mlp.sh_gu_ktq);
+        CHECK(!m.layers[0].mlp.sh_dn_ktq);
+        REQUIRE_EQ(m.ples.size(), (size_t)1);
+        CHECK(m.ples[0].ple.key.i8);
+        CHECK(m.ples[0].ple.value.i8);
+
+        /* Stock fused ops active alongside KTQ routed experts. */
+        CHECK(has_op(fb, "gdn_conv_recurrent_update_had"));
+        CHECK(has_op(fb, "attn_paged_gate_had_quant"));
+        CHECK(has_op(fb, "gate_had_quant_i8g"));
+        CHECK(has_op(fb, "gated_had_quant_i8g"));
+        CHECK(has_op(fb, "moe_ktq_gate_up"));
+        CHECK(has_op(fb, "moe_ktq_down"));
+        CHECK_EQ(count_op(fb, "ktqi_dense"), 0);
+
+        /* Unrotated i8 output.weight shared directly with DFlash2 logit_rerank. */
+        CHECK(!m.wt_lm_head.is_ktq);
+        CHECK_EQ(m.lm_head_dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(m.df.w_lm, m.wt_lm_head.w_bf16);
+        CHECK_EQ(m.df.op_rr_ext, (rad_op)0);
+        CHECK(has_op(fb, "logit_rerank"));
+        CHECK(!has_op(fb, "ktqi_rerank"));
+
+        /* Exercise decode, prefill, DFlash2 context, and DFlash2 query passes. */
+        run_dummy_step(fb, 1, RAD_PHASE_DECODE, 64, qwen4moe_ktq::step);
+        run_dummy_step(fb, 16, RAD_PHASE_PREFILL, 0, qwen4moe_ktq::step);
+
+        RadBatch b{};
+        int32_t tids[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+        int32_t pos[8]  = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t sids[1] = {0};
+        int32_t oids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t cu[2]   = {0, 8};
+        int32_t used[1] = {8};
+        int32_t pt[1]   = {0};
+        int32_t sl[8]   = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t cl[1]   = {8};
+        std::vector<RadKVGroupBatch> kvs;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.block_table = pt; kb.block_table_pitch = 1;
+            kb.slot_mapping = sl; kb.seqused = used;
+            kb.state_index = sids; kb.state_index_pitch = 1;
+            kvs.push_back(kb);
+        }
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = 1; b.n_tok = 8; b.n_out = 8; b.n_spec = 7;
+        b.n_seq_decode = 1; b.n_tok_decode = 8;
+        b.token_ids = tids; b.positions = pos; b.seq_ids = sids; b.out_ids = oids;
+        b.ctx_lens = cl; b.cu_seqlens = cu; b.max_q_len = 8; b.max_ctx_len = 16;
+        b.kv = kvs.data(); b.n_kv_groups = (int)kvs.size();
+
+        RadCtx rc_trunk{};
+        rc_trunk.b = &fb; rc_trunk.rank = 0; rc_trunk.world = world; rc_trunk.slot_base = 0;
+        qwen4moe_ktq::step(&rc_trunk, &b);
+        CHECK(rc_trunk.step_fail.empty());
+
+        RadBatch bc = b;
+        bc.draft_pass = -1;
+        RadCtx rc_ctx{};
+        rc_ctx.b = &fb; rc_ctx.rank = 0; rc_ctx.world = world; rc_ctx.slot_base = 0;
+        qwen4moe_ktq::step(&rc_ctx, &bc);
+        CHECK(rc_ctx.step_fail.empty());
+
+        RadBatch bq = b;
+        int32_t qids[8] = {17, 248077, 248077, 248077, 248077, 248077, 248077, 248077};
+        bq.draft_pass = 1; bq.token_ids = qids; bq.n_out = 7; bq.out_ids = oids + 1;
+        RadCtx rc_q{};
+        rc_q.b = &fb; rc_q.rank = 0; rc_q.world = world; rc_q.slot_base = 0;
+        qwen4moe_ktq::step(&rc_q, &bq);
+        CHECK(rc_q.step_fail.empty());
+    }
+
+    /* 2. Split ssm_qkv / ssm_z hybrid i8a8h fallback at TP2 when ssm_inz is absent. */
+    TEST_TRUNK_I8 = 2;
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(0, 2, /*max_spec=*/7);
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(m.trunk_i8);
+        CHECK(!m.gcfg.fused_inz);
+        CHECK(m.layers[0].gdn.in_lin.i8);
+        CHECK(m.layers[0].gdn.z_lin.i8);
+        CHECK(m.layers[0].gdn.out_lin.i8);
+        run_dummy_step(fb, 1, RAD_PHASE_DECODE, 64, qwen4moe_ktq::step);
+        run_dummy_step(fb, 16, RAD_PHASE_PREFILL, 0, qwen4moe_ktq::step);
+    }
+
+    TEST_TRUNK_I8 = 0;
+    TEST_HEAD_I8  = 0;
+    TEST_DENSE_KTQ = 1;
+}
+
+/* Verify KtqAq input sharing and PRE_SIGMOID_MUL / PRE_MUL / PRE_SILU_MUL fusion on pure-KTQ
+ * containers with ktq.act.*=a8g128 metadata (#100). */
+TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 1;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 1;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    for (int l = 0; l < 4; ++l) {
+        const std::string p = "ktq.act.blk." + std::to_string(l) + ".";
+        mv.add((p + "ffn_gate_up_shexp.weight").c_str(), "a8g128");
+        mv.add((p + "ffn_down_shexp.weight").c_str(), "a8g128");
+        if (l == 3) {
+            mv.add((p + "attn_qg.weight").c_str(), "a8g128");
+            mv.add((p + "attn_k.weight").c_str(), "a8g128");
+            mv.add((p + "attn_v.weight").c_str(), "a8g128");
+            mv.add((p + "attn_output.weight").c_str(), "a8g128");
+        } else {
+            mv.add((p + "ssm_qkv.weight").c_str(), "a8g128");
+            mv.add((p + "ssm_z.weight").c_str(), "a8g128");
+            mv.add((p + "ssm_out.weight").c_str(), "a8g128");
+        }
+    }
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    RadBuilder fb;
+    RadBuildCtx ctx = make_ctx(0, 2, /*max_spec=*/0);
+    ctx.max_tok = 256;
+    REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+
+    const auto& m = qwen4moe_ktq::g_model[0];
+    CHECK(!m.trunk_i8);
+    CHECK(m.layers[0].gdn.aq_in.op != 0);
+    CHECK(m.layers[3].attn.aq_in.op != 0);
+    CHECK(m.layers[3].attn.aq_o.op != 0);
+    CHECK(m.layers[3].attn.aq_o_sig.op != 0);
+    CHECK(m.layers[0].mlp.aq_sh_dn.op != 0);
+
+    auto has_aq_pre = [&](const char* pre_val) -> bool {
+        for (const auto& op : fb.ops) {
+            if (op.op != KTQI_OP_ACTQ) continue;
+            for (const auto& pp : op.p)
+                if (pp.key == "pre" && pp.sval == pre_val) return true;
+        }
+        return false;
+    };
+    CHECK(has_aq_pre("none"));
+    CHECK(has_aq_pre("mul"));
+    CHECK(has_aq_pre("sigmoid_mul"));
+    CHECK(has_aq_pre("silu_mul"));
+
+    /* Decode (T=1 <= 64): attn uses aq_o_sig (sigmoid_mul, xb form) without standalone
+     * sigmoid/mul; shared expert uses aq_sh_dn (silu_mul, xb form) without standalone silu_mul. */
+    {
+        RadCtx dc{};
+        dc.b = &fb; dc.rank = 0; dc.world = 2; dc.slot_base = 0;
+        int32_t tids[1] = {42}, pos[1] = {10}, slots[1] = {10}, cu[2] = {0, 1};
+        int32_t cl[1] = {10}, sq[1] = {11}, bt[4] = {0, 1, 2, 3}, sidx[1] = {0};
+        int32_t nacc[1] = {1}, oids[1] = {0};
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = slots; kb.block_table = bt; kb.block_table_pitch = 4;
+            kb.seqused = sq; kb.state_index = sidx; kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.n_tok = 1; b.n_seq = 1; b.n_out = 1; b.phase = RAD_PHASE_DECODE;
+        b.max_q_len = 1; b.max_ctx_len = 10;
+        b.token_ids = tids; b.positions = pos; b.cu_seqlens = cu; b.ctx_lens = cl;
+        b.num_accepted = nacc; b.out_ids = oids;
+        b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+        qwen4moe_ktq::step(&dc, &b);
+        CHECK(dc.step_fail.empty());
+        bool saw_aq_sig = false, saw_aq_silu = false, saw_attn_sigmoid = false;
+        for (const auto& is : dc.issues) {
+            if (is.op == m.layers[3].attn.aq_o_sig.op || is.op == m.layers[3].attn.aq_o_sig.op_xb)
+                saw_aq_sig = true;
+            if (is.op == m.layers[0].mlp.aq_sh_dn.op || is.op == m.layers[0].mlp.aq_sh_dn.op_xb)
+                saw_aq_silu = true;
+            if (is.op == m.layers[3].attn.op_sigmoid)
+                saw_attn_sigmoid = true;
+        }
+        CHECK(saw_aq_sig);
+        CHECK(saw_aq_silu);
+        CHECK(!saw_attn_sigmoid);
+    }
+
+    /* Prefill (T=160 >= KTQI_AQ_MIN_ROWS=129 and > qk_rows=64): attn uses sigmoid + aq_o
+     * (pre=mul) and skips standalone mul. */
+    {
+        RadCtx pc{};
+        pc.b = &fb; pc.rank = 0; pc.world = 2; pc.slot_base = 0;
+        const int64_t NT = 160;
+        std::vector<int32_t> tids((size_t)NT, 42), pos((size_t)NT), slots((size_t)NT);
+        for (int64_t i = 0; i < NT; ++i) { pos[(size_t)i] = (int32_t)i; slots[(size_t)i] = (int32_t)i; }
+        int32_t cu[2] = {0, (int32_t)NT}, cl[1] = {0}, sq[1] = {(int32_t)NT};
+        int32_t bt[64] = {}; for (int i = 0; i < 64; ++i) bt[i] = i;
+        int32_t sidx[1] = {0}, nacc[1] = {1}, oids[1] = {(int32_t)(NT - 1)};
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = slots.data(); kb.block_table = bt; kb.block_table_pitch = 64;
+            kb.seqused = sq; kb.state_index = sidx; kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.n_tok = NT; b.n_seq = 1; b.n_out = 1; b.phase = RAD_PHASE_PREFILL;
+        b.max_q_len = (int32_t)NT; b.max_ctx_len = 0;
+        b.token_ids = tids.data(); b.positions = pos.data(); b.cu_seqlens = cu; b.ctx_lens = cl;
+        b.num_accepted = nacc; b.out_ids = oids;
+        b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+        qwen4moe_ktq::step(&pc, &b);
+        CHECK(pc.step_fail.empty());
+        bool saw_aq_mul = false, saw_attn_sigmoid = false, saw_attn_mul = false;
+        for (const auto& is : pc.issues) {
+            if (is.op == m.layers[3].attn.aq_o.op)    saw_aq_mul = true;
+            if (is.op == m.layers[3].attn.op_sigmoid) saw_attn_sigmoid = true;
+            if (is.op == m.layers[3].attn.op_gate)    saw_attn_mul = true;
+        }
+        CHECK(saw_aq_mul);
+        CHECK(saw_attn_sigmoid);
+        CHECK(!saw_attn_mul);
+    }
+
+    TEST_SHARED_KTQ = 0;
+    TEST_HEAD_KTQ   = 0;
 }
 
 RAD_TEST_MAIN()
