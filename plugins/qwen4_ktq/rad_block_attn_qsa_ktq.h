@@ -81,7 +81,8 @@ struct AttnQsaKTQ {
     KtqAq          aq_in{}, aq_o{}, aq_o_sig{};
     QuantAct       q_gate{};
 
-    rad_op  op_qg = 0, op_kp = 0, op_vp = 0;
+    rad_op  op_qg = 0, op_kp = 0, op_vp = 0, op_qkv_multi = 0;
+    static constexpr int64_t kMultiMaxM = 16;
     rad_op  op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op  op_attn = 0, op_attn_gq = 0, op_kv_store = 0;
     rad_op  op_kv_stream = 0, op_resolve = 0;
@@ -165,6 +166,31 @@ inline int AttnQsaKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         RAD_ARCH_TRY(v_lin.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                                    RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v,
                                    0, {}, kv_lo, kv_hi));
+        if (ktq_fuse_multi_gemm_on() && w.h.q8_fed && w.h.q8_rot &&
+            w.h.g8 == RAD_SCALE_GROUP && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
+            (qg_dim % 16) == 0 && (kv_dim % 16) == 0 &&
+            qg_lin.i8_rot && !qg_lin.iqr && !qg_lin.op_q &&
+            k_lin.i8_rot  && !k_lin.iqr  && !k_lin.op_q  &&
+            v_lin.i8_rot  && !v_lin.iqr  && !v_lin.op_q  &&
+            rad_op_declared(b, "gemm_nt_q_multi")) {
+            RadEncoding eq{}, ek{}, ev{};
+            const bool plain_i8h =
+                weight_enc(b, nm.f("blk.%d.attn_qg.weight", l), &eq) && lora_plain_view_enc(eq) &&
+                weight_enc(b, nm.f("blk.%d.attn_k.weight", l),  &ek) && lora_plain_view_enc(ek) &&
+                weight_enc(b, nm.f("blk.%d.attn_v.weight", l),  &ev) && lora_plain_view_enc(ev);
+            if (plain_i8h) {
+                const int64_t m_hi = g.max_tok < kMultiMaxM ? g.max_tok : kMultiMaxM;
+                const rad_op o = RAD_OP(
+                    b, "gemm_nt_q_multi",
+                    RAD_PARAMS(RAD_RANGE("M", 1, m_hi), RAD_INT("K", g.n_embd),
+                               RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                               RAD_INT("N0", qg_dim), RAD_INT("N1", kv_dim), RAD_INT("N2", kv_dim),
+                               RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                    RAD_WEIGHTS(qg_lin.w, qg_lin.ws, k_lin.w, k_lin.ws, v_lin.w, v_lin.ws));
+                if (o && rad_op_resolved(b, o))
+                    op_qkv_multi = rw(b, o, { w.h.q8, w.h.s8 }, { w.qg, w.k, w.v });
+            }
+        }
     } else {
         if (!qg_lin.mapped)
             RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_qg.weight", l), src.qg));
@@ -461,7 +487,17 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     const int64_t  T     = batch->n_tok;
 
     if (trunk_i8) {
-        if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
+        if (op_qkv_multi && T <= kMultiMaxM) {
+            RAD_ISSUE_N(c, op_qkv_multi, T,
+                        brows(w.h.q8, T), brows(w.h.s8, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(qg_lin.w), RAD_W(qg_lin.ws),
+                        RAD_W(k_lin.w),  RAD_W(k_lin.ws),
+                        RAD_W(v_lin.w),  RAD_W(v_lin.ws),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.qg, T), brows(w.k, T), brows(w.v, T),
+                        RAD_NONE, RAD_NONE);
+        } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
             k_lin.step(c, w.h, w.k, T);
             v_lin.step(c, w.h, w.v, T);
             qg_lin.step(c, w.h, w.qg, T);

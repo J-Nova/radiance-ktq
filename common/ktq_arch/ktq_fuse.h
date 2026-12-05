@@ -33,6 +33,13 @@ enum { KTQ_FUSE_ADDNORM = 1, KTQ_FUSE_GDN = 2, KTQ_FUSE_QK = 4, KTQ_FUSE_GATE = 
 
 inline bool ktq_fuse_on(int which) { return !(ktq_test_pins().fuse_off & which); }
 
+/* Stock gemm_nt_q_multi (M <= 16, plain rotated i8a8h, group 128) toggle: enabled by default;
+ * KTQ_FUSE_MULTI_GEMM=0 disables it cleanly for A/B testing. */
+inline bool ktq_fuse_multi_gemm_on() {
+    const char* v = std::getenv("KTQ_FUSE_MULTI_GEMM");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 /* qk: the fused prologue's row band, shared by the attention blocks, the rope table's fill and the step deciding
  * whether to fill it (qwen35_fp8's qk_fuse_rows: at a prefill chunk the separate kernels already fill the device) */
 inline int64_t ktq_qk_rows(const rad::arch::Geom& g) { return g.max_tok < 64 ? g.max_tok : 64; }
