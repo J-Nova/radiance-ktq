@@ -1729,6 +1729,140 @@ static void test_dual_read_compat(void) {
     printf("Q Dual-read compat: %d checks\n", CHECKS - n0);
 }
 
+/* R: Qwen4 / 256-expert MoE host dispatch heuristics (moe_auto_pick, form_rw, moe_ks_slices, scratch). */
+static void test_moe_qwen4_dispatch(void) {
+    extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
+    extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int m);
+    extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
+    const int n0 = CHECKS;
+
+    /* Save and clear env overrides that affect dispatch. */
+    const char* prev_form = getenv("KTQI_MOE_FORM");
+    const char* prev_eform = getenv("EXL3I_MOE_FORM");
+    const char* prev_mode = getenv("KTQI_MOE_MODE");
+    const char* prev_emode = getenv("EXL3I_MOE_MODE");
+    const char* prev_ksn = getenv("KTQI_MOE_KSN");
+    char sv_form[64] = "", sv_eform[64] = "", sv_mode[64] = "", sv_emode[64] = "", sv_ksn[64] = "";
+    int h_form = prev_form != NULL, h_eform = prev_eform != NULL, h_mode = prev_mode != NULL,
+        h_emode = prev_emode != NULL, h_ksn = prev_ksn != NULL;
+    if (h_form) snprintf(sv_form, sizeof sv_form, "%s", prev_form);
+    if (h_eform) snprintf(sv_eform, sizeof sv_eform, "%s", prev_eform);
+    if (h_mode) snprintf(sv_mode, sizeof sv_mode, "%s", prev_mode);
+    if (h_emode) snprintf(sv_emode, sizeof sv_emode, "%s", prev_emode);
+    if (h_ksn) snprintf(sv_ksn, sizeof sv_ksn, "%s", prev_ksn);
+    unsetenv("KTQI_MOE_FORM");
+    unsetenv("EXL3I_MOE_FORM");
+    unsetenv("KTQI_MOE_MODE");
+    unsetenv("EXL3I_MOE_MODE");
+    unsetenv("KTQI_MOE_KSN");
+
+    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to AUTO for all W_moe. */
+    const int64_t q4_ws[] = { 512, 256, 128 };
+    const int q4_ms[] = { 64, 72, 84, 92 }; /* 4.0, 4.5, 5.25, 5.75 */
+    for (int wi = 0; wi < 3; ++wi) {
+        for (int mi = 0; mi < 4; ++mi) {
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
+                  "R: Qwen4 M=1 (T=8, ne=256) picks AUTO");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
+                  "R: Qwen4 M=8 (T=64, ne=256) picks AUTO");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
+                  "R: Qwen4 M=24 (T=192, ne=256) picks AUTO");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
+                  "R: Qwen4 M=64 (T=512, ne=256) picks AUTO");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256, q4_ms[mi]) == KTQI_MOE_MODE_I8,
+                  "R: Qwen4 M=128 (T=1024, ne=256) picks I8 for int and frac rates");
+        }
+    }
+    /* High density small-expert fractional rate at T >= 128 picks I8; T < 128 stays F16. */
+    check(ktqi_moe_auto_pick_for_test(256, 32, 8, 72) == KTQI_MOE_MODE_F16,
+          "R: small-expert dense T=32 (< 128) picks F16");
+    check(ktqi_moe_auto_pick_for_test(256, 128, 8, 72) == KTQI_MOE_MODE_I8,
+          "R: small-expert dense fractional T=128 picks I8");
+    check(ktqi_moe_auto_pick_for_test(1536, 256, 256, 56) == KTQI_MOE_MODE_AUTO,
+          "R: W=1536 sparse T=256 (<= 2*256) picks AUTO");
+    check(ktqi_moe_auto_pick_for_test(1536, 1024, 256, 56) == KTQI_MOE_MODE_I8,
+          "R: W=1536 dense fractional T=1024 picks I8");
+    check(ktqi_moe_auto_pick_for_test(1536, 256, 32, 64) == KTQI_MOE_MODE_F16,
+          "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
+
+    /* 2. Decode-to-prefill threshold: n_expert >= 128 stays rw=16 up to rows=64; < 128 switches at 17. */
+    check(ktqi_moe_form_rw_exp_for_test(16 * 8, 8, 256, 1) == 16, "R: ne=256 rows=16 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(24 * 8, 8, 256, 1) == 16, "R: ne=256 rows=24 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 256, 1) == 16, "R: ne=256 rows=64 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 256, 0) == 16, "R: ne=256 down rows=64 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 256, 1) == 16 * KTQI_MOE_GU_MT,
+          "R: ne=256 rows=65 -> prefill gu rw");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 256, 0) == 16 * KTQI_MOE_MT,
+          "R: ne=256 rows=65 -> prefill down rw");
+    check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 128, 1) == 16, "R: ne=128 rows=64 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(16 * 8, 8, 64, 1) == 16, "R: ne=64 rows=16 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(17 * 8, 8, 64, 1) == 16 * KTQI_MOE_GU_MT,
+          "R: ne=64 rows=17 -> prefill gu rw");
+
+    /* 3. Decode K-split slice selection for Qwen4 TP4 (ncb=1), TP2 (ncb=2), TP1 (ncb=4), K=2048. */
+    check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 4, "R: Qwen4 TP4 b=1 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 4, "R: Qwen4 TP4 b=2 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 2, "R: Qwen4 TP4 b=4 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 1, "R: Qwen4 TP4 b=8 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 4, "R: Qwen4 TP2 b=1 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 2, "R: Qwen4 TP2 b=2 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 1, "R: Qwen4 TP2 b=4 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 2, "R: Qwen4 TP1 b=1 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 1, "R: Qwen4 TP1 b=2 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
+    setenv("KTQI_MOE_KSN", "1", 1);
+    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 1, "R: KTQI_MOE_KSN=1 disables K-split");
+    setenv("KTQI_MOE_KSN", "2", 1);
+    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 2, "R: KTQI_MOE_KSN=2 forces ksn=2");
+    unsetenv("KTQI_MOE_KSN");
+
+    /* 4. Scratch includes K-split partials for gate_up in auto mode, not for down. */
+    {
+        const RadKernelInfo* rgu = NULL;
+        const RadKernelInfo* rdn = NULL;
+        for (int i = 0; i < rad_kernel_count(); ++i) {
+            const RadKernelInfo* k = rad_kernel_at(i);
+            if (k && k->domain == RAD_DOMAIN_DEVICE && strcmp(k->op, KTQI_OP_MOE_GU) == 0) rgu = k;
+            if (k && k->domain == RAD_DOMAIN_DEVICE && strcmp(k->op, KTQI_OP_MOE_DN) == 0) rdn = k;
+        }
+        check(rgu != NULL && rdn != NULL, "R: found moe_ktq_gate_up and moe_ktq_down rows");
+        if (rgu && rdn) {
+            RadParam pgu[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 512), RAD_INT("K", 2048),
+                RAD_INT("n_expert", 256), RAD_INT("top_k", 8), RAD_STR("dtype", "4.5"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+            };
+            RadParam pdn[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 2048), RAD_INT("K", 256),
+                RAD_INT("n_expert", 256), RAD_INT("top_k", 8), RAD_STR("dtype", "5.25"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs agu, adn;
+            memset(&agu, 0, sizeof agu);
+            memset(&adn, 0, sizeof adn);
+            agu.p = pgu; agu.n_p = 9;
+            adn.p = pdn; adn.n_p = 8;
+            const int64_t s_gu = rgu->scratch(&agu);
+            const int64_t want_gu = ktqi_moe_unit_bytes(8, 256, 16) +
+                                    (8 * 2 * KTQI_MAD_ROW_BYTES(2048) + 255) / 256 * 256 +
+                                    KTQI_MOE_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS);
+            check(s_gu == want_gu, "R: Qwen4 TP2 gate_up scratch includes KS partials");
+            const int64_t s_dn = rdn->scratch(&adn);
+            const int64_t want_dn = ktqi_moe_unit_bytes(8, 256, 16) +
+                                    (8 * KTQI_MAD_ROW_BYTES(256) + 255) / 256 * 256;
+            check(s_dn == want_dn, "R: Qwen4 TP2 down scratch excludes KS partials");
+        }
+    }
+
+    if (h_form) setenv("KTQI_MOE_FORM", sv_form, 1); else unsetenv("KTQI_MOE_FORM");
+    if (h_eform) setenv("EXL3I_MOE_FORM", sv_eform, 1); else unsetenv("EXL3I_MOE_FORM");
+    if (h_mode) setenv("KTQI_MOE_MODE", sv_mode, 1); else unsetenv("KTQI_MOE_MODE");
+    if (h_emode) setenv("EXL3I_MOE_MODE", sv_emode, 1); else unsetenv("EXL3I_MOE_MODE");
+    if (h_ksn) setenv("KTQI_MOE_KSN", sv_ksn, 1); else unsetenv("KTQI_MOE_KSN");
+
+    printf("R Qwen4 MoE dispatch: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -1744,6 +1878,7 @@ int main(void) {
     test_nt_uneven_spans();
     test_moe_width_sharded();
     test_dual_read_compat();
+    test_moe_qwen4_dispatch();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

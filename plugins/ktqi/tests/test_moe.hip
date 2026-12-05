@@ -736,8 +736,8 @@ static void test_multimode_suite() {
             }
         }
         // Cross-check auto vs i8 when auto routes to an a8g128 path (same quantization).
-        const bool auto_uses_a8 = (c.W >= 1024 && (c.rt.T <= 64 || c.rt.T >= 512)) ||
-                                  (c.W < 1024 && ((c.m % 16 == 0 && c.rt.T >= 128) || (c.m % 16 != 0 && c.rt.T >= 512)));
+        const bool auto_uses_a8 = (c.rt.T <= (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) ||
+                                  (c.W >= 1024 ? c.rt.T >= 512 : c.rt.T >= 128);
         if (auto_uses_a8 && i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
             m_b[0].rc == RAD_OK && m_b[2].rc == RAD_OK) {
             const Err ah = cmp(m_a[0].h, m_a[2].h, c, c.W, false);
@@ -980,6 +980,147 @@ static void test_multimode_suite() {
         }
     }
     set_env_opt("KTQI_MOE_MODE", nullptr);
+}
+
+// Qwen4-35B-A3B shape verification: W_moe in {512, 256, 128}, K = 2048, n_exp = 256, top_k = 8,
+// fractional rates 4.5 (72), 5.25 (84), 5.75 (92), rows in {1, 8, 24, 64}, K-split, chain=0 vs chain=1
+// bit-exact parity, and opt-in KTQI_MOE_H_A8=1 fused epilogue bit-exact parity.
+static void test_qwen4_suite() {
+    Stats st;
+    long n_chain = 0, n_ks = 0, n_ha8 = 0;
+
+    auto check_q4 = [&](const char* name, int m, int64_t W, int64_t D, int64_t ne, int64_t k, int64_t ntok,
+                        bool check_ref, bool check_ks) {
+        RNG = 0x44040000ull ^ (uint64_t)(m * 131 + W * 17 + ntok * 31 + ne);
+        Case c = make_case(m, W, D, ne, k, ntok, 1, 1, 2, 16, 2);
+
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        set_env_opt("KTQI_MOE_FORM", nullptr);
+        set_env_opt("KTQI_MOE_KSN", nullptr);
+        set_env_opt("KTQI_MOE_H_A8", nullptr);
+
+        const DevRun c0 = run_dev(c, false, false, nullptr, false);
+        const DevRun c1 = run_dev(c, false, false, nullptr, true);
+        if (c0.rc != RAD_OK || c1.rc != RAD_OK) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: auto launch rc=%d/%d", name, c0.rc, c1.rc);
+            fail(s);
+            return;
+        }
+        ++n_chain;
+        if (c0.h != c1.h || c0.y != c1.y) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: chain=0 vs chain=1 mismatch", name);
+            fail(s);
+        }
+        ++st.n_cases;
+        st.n_rows += c.rt.T;
+
+        if (check_ks) {
+            const DevRun rep = run_dev(c, false, false, nullptr, true);
+            set_env_opt("KTQI_MOE_KSN", "1");
+            const DevRun k1 = run_dev(c, false, false, nullptr, true);
+            set_env_opt("KTQI_MOE_KSN", nullptr);
+            ++n_ks;
+            if (rep.rc != RAD_OK || k1.rc != RAD_OK) {
+                char s[192];
+                std::snprintf(s, sizeof s, "%s: KS check launch rc=%d/%d", name, rep.rc, k1.rc);
+                fail(s);
+            } else {
+                if (rep.h != c1.h || rep.y != c1.y) {
+                    char s[192];
+                    std::snprintf(s, sizeof s, "%s: KS repeated launch non-deterministic", name);
+                    fail(s);
+                }
+                const Err kh = cmp(c1.h, k1.h, c, c.W, false);
+                const Err ky = cmp(c1.y, k1.y, c, c.D, true);
+                if (kh.nbad || ky.nbad || kh.zbad || ky.zbad || kh.rel_rms() >= 1.5e-3 || ky.rel_rms() >= 4.0e-3) {
+                    char s[224];
+                    std::snprintf(s, sizeof s, "%s: KS vs ksn=1 rel_rms h %.3g y %.3g", name, kh.rel_rms(), ky.rel_rms());
+                    fail(s);
+                }
+            }
+        }
+
+        if (check_ref) {
+            std::vector<uint16_t> h0, y0, h1, y1;
+            Case cr = c;
+            cr.h_rot = 0;
+            if (ref_pair(cr, false, false, &h0, &y0) != RAD_OK) { fail(std::string(name) + ": ref0 failed"); return; }
+            cr.h_rot = 1;
+            if (ref_pair(cr, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail(std::string(name) + ": ref1 failed"); return; }
+            c.h_rot = 0;
+            const DevRun a0 = run_dev(c, false, false, &h0, true);
+            if (a0.rc != RAD_OK) { fail(std::string(name) + ": h_rot=0 launch failed"); return; }
+            check_rel_rms(name, c, a0, c1, h0, y0, h1, nullptr, nullptr, &st);
+        } else {
+            set_env_opt("KTQI_MOE_MODE", "f16");
+            const DevRun f1 = run_dev(c, false, false, nullptr, true);
+            set_env_opt("KTQI_MOE_MODE", nullptr);
+            if (f1.rc != RAD_OK) { fail(std::string(name) + ": f16 baseline failed"); return; }
+            const Err fh = cmp(c1.h, f1.h, c, c.W, false);
+            const Err fy = cmp(c1.y, f1.y, c, c.D, true);
+            st.worst_h_rms = std::max(st.worst_h_rms, fh.rel_rms());
+            st.worst_p_rms = std::max(st.worst_p_rms, fy.rel_rms());
+            if (fh.nbad || fy.nbad || fh.zbad || fy.zbad || fh.rel_rms() >= 3.5e-2 || fy.rel_rms() >= 3.5e-2) {
+                char s[224];
+                std::snprintf(s, sizeof s, "%s [auto vs f16]: rel_rms h %.3g pair y %.3g", name, fh.rel_rms(), fy.rel_rms());
+                fail(s);
+            }
+        }
+    };
+
+    // Qwen4 TP1 (W=512), TP2 (W=256), TP4 (W=128), K=2048, 256e/top8 across fractional rates & rows 1,8,24,64.
+    check_q4("Q4 TP1 W512 m72(4.5) tok1",  72, 512, 2048, 256, 8,  1, true,  true);
+    check_q4("Q4 TP2 W256 m84(5.25) tok1", 84, 256, 2048, 256, 8,  1, true,  true);
+    check_q4("Q4 TP4 W128 m92(5.75) tok1", 92, 128, 2048, 256, 8,  1, true,  true);
+    check_q4("Q4 TP2 W256 m72(4.5) tok8",  72, 256, 2048, 256, 8,  8, true,  false);
+    check_q4("Q4 TP4 W128 m84(5.25) tok24",84, 128, 2048, 256, 8, 24, true,  false);
+    check_q4("Q4 TP4 W128 m92(5.75) tok64",92, 128, 2048, 256, 8, 64, true,  false);
+    check_q4("Q4 TP1 W512 m84(5.25) tok24",84, 512, 2048, 256, 8, 24, false, false);
+    check_q4("Q4 TP2 W256 m92(5.75) tok64",92, 256, 2048, 256, 8, 64, false, false);
+    check_q4("Q4 TP1 W512 m72(4.5) tok64", 72, 512, 2048, 256, 8, 64, false, false);
+
+    // Fused gate_up/up h_rot=1 -> INT8 epilogue (KTQI_MOE_H_A8=1) bit-exact pair y parity vs unfused I8.
+    auto check_ha8 = [&](const char* name, Case c, const char* mode_str, const char* form_str, bool chain) {
+        c.h_rot = 1;
+        set_env_opt("KTQI_MOE_MODE", mode_str);
+        set_env_opt("KTQI_MOE_FORM", form_str);
+        set_env_opt("KTQI_MOE_H_A8", "0");
+        const DevRun ref_i8 = run_dev(c, false, false, nullptr, chain);
+        set_env_opt("KTQI_MOE_H_A8", "1");
+        const DevRun fused = run_dev(c, false, false, nullptr, chain);
+        const DevRun fused_c0 = chain ? run_dev(c, false, false, nullptr, false) : fused;
+        set_env_opt("KTQI_MOE_H_A8", nullptr);
+        set_env_opt("KTQI_MOE_FORM", nullptr);
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        ++n_ha8;
+        if (ref_i8.rc != RAD_OK || fused.rc != RAD_OK || fused_c0.rc != RAD_OK) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: h_a8 launch rc=%d/%d/%d", name, ref_i8.rc, fused.rc, fused_c0.rc);
+            fail(s);
+            return;
+        }
+        if (fused.y != ref_i8.y) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: KTQI_MOE_H_A8=1 pair y != unfused I8 pair y", name);
+            fail(s);
+        }
+        if (chain && fused.y != fused_c0.y) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: KTQI_MOE_H_A8=1 chain=0 vs chain=1 mismatch", name);
+            fail(s);
+        }
+    };
+    check_ha8("Q4 h_a8 gu W512 K2048 m72 dec", make_case(72, 512, 2048, 16, 4,  4, 1, 1, 2, 16, 2), "i8", "decode", true);
+    check_ha8("Q4 h_a8 gu W256 K2048 m84 pre", make_case(84, 256, 2048, 16, 4, 20, 1, 1, 2, 16, 2), "i8", "prefill", true);
+    check_ha8("Q4 h_a8 gu W128 K2048 m92 pre", make_case(92, 128, 2048, 16, 4, 20, 1, 1, 2, 16, 2), "i8", "prefill", false);
+    check_ha8("Q4 h_a8 up W384 K256 m64 pre",  make_case(64, 384,  256,  8, 4, 20, 1, 1, 2, 16, 2, true, true), "i8", "prefill", true);
+    check_ha8("Q4 h_a8 auto->i8 W256 m72 T128",make_case(72, 256,  256,  8, 4, 32, 1, 1, 2, 16, 2), nullptr, "prefill", true);
+
+    std::printf("Q Qwen4 suite: %ld cases (%ld rows), %ld chain=0==chain=1, %ld KS checks, %ld h_a8 bit-exact checks; "
+                "worst rel_rms h %.3g pair %.3g\n",
+                st.n_cases, st.n_rows, n_chain, n_ks, n_ha8, st.worst_h_rms, st.worst_p_rms);
 }
 
 static void test_refusals() {
@@ -1458,6 +1599,11 @@ static void run_bench() {
         { "Qwen3.5/Ornith TP1 (K4.0)",         64, 64,  512, 2048, 256,  8, 1,  0.0 },
         { "Qwen3.5/Ornith TP2 (K4.5)",         72, 72,  512, 2048, 128,  8, 1,  0.0 },
         { "Qwen3.5/Ornith TP2 (K4.0)",         64, 64,  512, 2048, 128,  8, 1,  0.0 },
+        { "Qwen4-35B-A3B TP1 (K4.5)",          72, 72,  512, 2048, 256,  8, 1,  0.0 },
+        { "Qwen4-35B-A3B TP2 (K4.5)",          72, 72,  256, 2048, 256,  8, 1,  0.0 },
+        { "Qwen4-35B-A3B TP2 (K5.25)",         84, 84,  256, 2048, 256,  8, 1,  0.0 },
+        { "Qwen4-35B-A3B TP4 (K4.5)",          72, 72,  128, 2048, 256,  8, 1,  0.0 },
+        { "Qwen4-35B-A3B TP4 (K5.25)",         84, 84,  128, 2048, 256,  8, 1,  0.0 },
     };
     for (const BenchShape& sh : shapes) bench_shape(sh);
 }
@@ -1514,6 +1660,7 @@ int main(int argc, char** argv) {
         test_refusals();
         set_env_opt("KTQI_MOE_MODE", nullptr);
         test_multimode_suite();
+        test_qwen4_suite();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

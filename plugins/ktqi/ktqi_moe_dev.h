@@ -21,18 +21,32 @@ static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t r
     return ((KTQI_MOE_UNIT_HEAD + 4 * ktqi_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
 }
 /* rows a unit: the decode form (one 16-row tile a workgroup, direct LDS run resolution without a units launch) up to
- * KTQI_MOE_DEC_TOK tokens a pass -- a run is at most the pass's tokens --, the prefill form past it. gate_up uses
- * KTQI_MOE_GU_MT = 2 tiles to stay inside the gfx1201 VGPR budget with 0 spills and <= 64 KiB LDS; down keeps
- * KTQI_MOE_MT = 4. */
+ * KTQI_MOE_DEC_TOK tokens a pass (or KTQI_MOE_DEC_TOK_SPARSE for high-expert-count MoEs with n_expert >=
+ * KTQI_MOE_SPARSE_EXPERTS where average rows per expert stays low across verify batches), the prefill form past it.
+ * gate_up uses KTQI_MOE_GU_MT = 2 tiles to stay inside the gfx1201 VGPR budget with 0 spills and <= 64 KiB LDS;
+ * down keeps KTQI_MOE_MT = 4. */
 #define KTQI_MOE_DEC_TOK 16
+#define KTQI_MOE_DEC_TOK_SPARSE 64
+#define KTQI_MOE_SPARSE_EXPERTS 128
 #define KTQI_MOE_MT 4
 #define KTQI_MOE_GU_MT 2
-static inline int ktqi_moe_rw_for(int64_t T, int64_t top_k, int gate_up) {
-    if ((T + top_k - 1) / top_k <= KTQI_MOE_DEC_TOK) return 16;
+#ifndef KTQI_MOE_DOT_ROWS
+#define KTQI_MOE_DOT_ROWS 2
+#endif
+#define KTQI_MOE_KS_MAX_WGS 64
+#define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
+    ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
+static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
+    const int64_t rows = (T + top_k - 1) / top_k;
+    const int64_t dec_tok = n_expert >= KTQI_MOE_SPARSE_EXPERTS ? KTQI_MOE_DEC_TOK_SPARSE : KTQI_MOE_DEC_TOK;
+    if (rows <= dec_tok) return 16;
     return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
 }
+static inline int ktqi_moe_rw_for(int64_t T, int64_t top_k, int gate_up) {
+    return ktqi_moe_rw_for_exp(T, top_k, 0, gate_up);
+}
 static inline int ktqi_moe_rw(int64_t T, int64_t top_k) {
-    return ktqi_moe_rw_for(T, top_k, 0);
+    return ktqi_moe_rw_for_exp(T, top_k, 0, 0);
 }
 
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)
@@ -56,6 +70,7 @@ typedef struct KtqiMoe {
     uint32_t  inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
     int32_t   moe_mode;  /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint32_t  xr_stride; /* per-row byte stride in p.xr */
+    int32_t   h_a8;      /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
 } KtqiMoe;
 
 /* The launch (mad, the one codebook; ktqi_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
