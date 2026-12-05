@@ -32,6 +32,8 @@ jobs:
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
+          python3 -B tools/bench_oot.py micro --dry-run
+          python3 -B tools/bench_oot.py serving --dry-run
 
       - name: Validate example YAML configs, workflows, and KTQ recipes
         run: |
