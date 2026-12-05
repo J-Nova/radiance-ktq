@@ -195,10 +195,7 @@ inline bool shared_side_on() {
 
 /* Force whole-expert EP placement over width-sharding when either env toggle is "1". */
 inline bool experts_whole_env() {
-    const char* hy4 = std::getenv("RADIANCE_HY4_EXPERTS_WHOLE");
-    if (hy4 && std::strcmp(hy4, "1") == 0) return true;
-    const char* gen = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return gen && std::strcmp(gen, "1") == 0;
+    return rad::ktq::experts_whole_env("RADIANCE_HY4_EXPERTS_WHOLE");
 }
 
 /* The shared arm's stages for MoeFP8's `side` (SideOps): through stage k at at(k), whatever is

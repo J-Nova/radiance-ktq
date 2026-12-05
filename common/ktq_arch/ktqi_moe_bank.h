@@ -20,11 +20,23 @@
 #include "ktqi_moe_abi.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 namespace rad::ktq {
+
+/* Force whole-expert EP placement over width-sharding when RADIANCE_EXPERTS_WHOLE=1
+ * (or optional arch-specific env override such as RADIANCE_HY4_EXPERTS_WHOLE=1). */
+inline bool experts_whole_env(const char* extra_env = nullptr) {
+    if (extra_env && *extra_env) {
+        const char* s = std::getenv(extra_env);
+        if (s && std::strcmp(s, "1") == 0) return true;
+    }
+    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
+    return e && std::strcmp(e, "1") == 0;
+}
 
 struct KtqiMoeBank {
     int                     m[2] = { 0, 0 };

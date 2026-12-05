@@ -114,11 +114,6 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     *hi = *lo + base + (p < extra ? 1 : 0);
 }
 
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && std::strcmp(e, "1") == 0;
-}
-
 static rad_op decl_ar(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false) {
     if (g.world <= 1) return 0;
     return exact ? decl_all_reduce_exact(b, g, x, g.n_embd, g.max_tok, g.dtype)

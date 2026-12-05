@@ -84,11 +84,6 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
     *hi = *lo + base + (p < extra ? 1 : 0);
 }
 
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && *e && std::strcmp(e, "1") == 0;
-}
-
 static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.n_embd       = meta->n_embd;
     s.n_layer      = meta->n_layers;

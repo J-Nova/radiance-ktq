@@ -40,6 +40,8 @@
 namespace gemma4_ktq {
 
 using namespace rad::arch;
+using rad::ktq::Dflash2;
+using rad::ktq::experts_whole_env;
 
 /* Residual junctions as one op each. A w4a8 block opens with rmsnorm -> quant_act_i8 and closes
  * with rmsnorm (post) -> add -> [scale], so between two blocks the stream runs five single-row
@@ -2336,11 +2338,6 @@ static_assert(kOverlapRows > G4Linear::kA4Split, "a prefill slice inside an a4 d
  * otherwise. Every rank replicates the router and reads the same residual, so all ranks route
  * identically without a collective. KTQ expert ops take two parity tables (expert e at
  * entry e / 2 of class e % 2), so each rank must hold an even number of experts. */
-static bool experts_whole_env() {
-    const char* e = std::getenv("RADIANCE_EXPERTS_WHOLE");
-    return e && *e && std::strcmp(e, "1") == 0;
-}
-
 struct MoeGeom {
     int64_t n_expert = 0;       /* the model's */
     int64_t n_local = 0;        /* this rank's: all experts (width-sharded) or whole experts (EP) */

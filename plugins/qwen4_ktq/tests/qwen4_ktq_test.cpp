@@ -456,6 +456,60 @@ TEST(qwen4exp_flash_next_ep_fallback_at_tp2) {
     CHECK_EQ(m.moecfg.expert_base, 256LL);
     CHECK_EQ(m.moecfg.n_ff_exp, 640LL);
     CHECK_EQ(m.g.gqa(), 12LL);
+
+    /* RADIANCE_EXPERTS_WHOLE=1 forces whole-expert EP even when width divides 128 * world. */
+    {
+        TEST_N_FF_EXP = 512;
+        TEST_N_FF_SHEXP = 512;
+        MetaVec mv2;
+        mv2.add("hc_count", "4");
+        mv2.add("hc_lowrank", "320");
+        mv2.add("partial_rotary_factor", "0.25");
+        mv2.add("full_attention_interval", "4");
+        mv2.add("linear_num_key_heads", "16");
+        mv2.add("linear_num_value_heads", "48");
+        mv2.add("linear_key_head_dim", "128");
+        mv2.add("linear_value_head_dim", "128");
+        mv2.add("linear_conv_kernel_dim", "4");
+        mv2.add("output_gate_type", "sigmoid");
+        mv2.add("num_experts", "16");
+        mv2.add("num_experts_per_tok", "4");
+        mv2.add("shared_expert_intermediate_size", "512");
+        const RadModelMeta meta_w = mv2.build("qwen4exp", /*n_layer=*/4, 2560, 24, 2, 256, 512);
+        setenv("RADIANCE_EXPERTS_WHOLE", "1", 1);
+        RadBuilder fb_w;
+        const int rc_w = qwen4exp_ktq::declare(&fb_w, &meta_w, &ctx);
+        unsetenv("RADIANCE_EXPERTS_WHOLE");
+        REQUIRE_EQ(rc_w, RAD_OK);
+        const auto& mw = qwen4exp_ktq::g_model[1];
+        CHECK_EQ(mw.moecfg.n_expert, 8LL);
+        CHECK_EQ(mw.moecfg.expert_base, 8LL);
+        CHECK_EQ(mw.moecfg.n_ff_exp, 512LL);
+    }
+
+    /* Odd experts per rank under EP is refused upfront with RAD_E_INVAL. */
+    {
+        TEST_N_FF_EXP = 640;
+        TEST_N_FF_SHEXP = 640;
+        MetaVec mv3;
+        mv3.add("hc_count", "4");
+        mv3.add("hc_lowrank", "320");
+        mv3.add("partial_rotary_factor", "0.25");
+        mv3.add("full_attention_interval", "4");
+        mv3.add("linear_num_key_heads", "16");
+        mv3.add("linear_num_value_heads", "48");
+        mv3.add("linear_key_head_dim", "128");
+        mv3.add("linear_value_head_dim", "128");
+        mv3.add("linear_conv_kernel_dim", "4");
+        mv3.add("output_gate_type", "sigmoid");
+        mv3.add("num_experts", "6");
+        mv3.add("num_experts_per_tok", "2");
+        mv3.add("shared_expert_intermediate_size", "640");
+        const RadModelMeta meta_odd = mv3.build("qwen4exp", /*n_layer=*/4, 2560, 24, 2, 256, 640);
+        RadBuilder fb_odd;
+        const int rc_odd = qwen4exp_ktq::declare(&fb_odd, &meta_odd, &ctx);
+        CHECK_EQ(rc_odd, RAD_E_INVAL);
+    }
 }
 
 /* 4. Qwen4-Exp with QSA fields omitted: dense attention with kv_block=16 and no QSA ops. */
