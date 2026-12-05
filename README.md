@@ -142,15 +142,15 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 ## Credits and Acknowledgments
 
-- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance core, Plugin ABI 47, out-of-tree SDK, and stock architectures.
-- **`mad` codebook and EXL3-V3 ([Deadcode](https://codeberg.org/StillDeadcode), [Hero422](https://codeberg.org/Hero422))**: The computed `mad` codebook (`tcq_code=mad` on the rotated int8 grid) and byte-sum `iqr_gemv_kernel` decode form were designed solo by Deadcode for Radiance IQR (`docs/IQR.md`), and adapted and improved for EXL3-V3 (`rad-exl3-mix`) by Hero422.
+- **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, and stock model architectures.
+- **[Deadcode](https://codeberg.org/StillDeadcode) (`mad` codebook and `iqr_gemv_kernel`)**: Solo author of the computed `mad` codebook and byte-sum `iqr_gemv_kernel` decode form designed for Radiance IQR.
 - **[Turboderp](https://github.com/turboderp-org) ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT)**: EXL3 trellis wire format and Hadamard reference decoding specification.
-- **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: Foundational `exl3i` RDNA 4 dense kernels, dense performance optimizations (PR #53: 129-row A8/AQ, KS slab verify, opt-in `EXL3I_INT8_VERIFY`, `DEC_PREP`, `exl3i_mad_gemv` spill removal, `docs/PERFORMANCE.md`), `exl3quant` base, and `qwen35_exl3` dense plugin.
-- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernels, and `MoeQ` wiring.
-- **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: Original Hy4-flash architecture and kernel foundation (`hyv4flash`, `libr4d_hy4flash`), initial `qwen35_exl3` skeleton, and upstream Radiance cooperative draft coupling and GPU kernel-chaining safety foundations.
-- **[rkcth](https://codeberg.org/rkcth)**: Ripple-65B / DFlash2 fixes (PR #3: padded vocab masking, split hybrid drafter KV pools, `<think>` chat format, `r4d_valres` FP32 contract, and `ripple-65b-preview` recipe cleanup).
-- **[krisf](https://codeberg.org/krisf)**: Hy4-flash `i8` latent KV report and diagnosis (Issue #4).
-- **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree monorepo packaging, `exl3i` ABI v7 hardening and zero-spill `gemmd` `(6, 6)` tuning (PR #57), Qwen4 MoE/Exp/dense EXL3 plugins (`qwen4moe_exl3`, `qwen4exp_exl3`, `qwen4_exl3`, `libr4d_qwen4moe`, DFlash2 `hcread_+1`, lossless FP8 PLE, PR #54 / PR #56), `gemma4_exl3`, `bailing_exl3`, `nemotronh_exl3`, `qwen35moe_exl3` fixes and optimizations, and Hy4-flash EXL3-V3 integration.
+- **[Dylan Johnston](https://github.com/Dyluhn) ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0)**: Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
+- **[Hero422](https://codeberg.org/Hero422) ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix))**: EXL3-V3 `mad` quantization stack (`rad-exl3-mix`), foundational RDNA 4 dense kernels and performance optimizations, initial `exl3i`/`mad` MoE port, `exl3quant` importer base, and Qwen 3.5 dense plugin.
+- **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
+- **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE kernel extensions and optimizations, and multi-architecture MoE plugins (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Nemotron-H).
+
+For individual fixes, kernel optimizations, and bug reports per release, see [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
