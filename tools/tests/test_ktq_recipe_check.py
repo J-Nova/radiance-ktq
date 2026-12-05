@@ -1529,6 +1529,111 @@ class KtqRecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
+    def test_qwen4_35b_a3b_hybrid_df2_recipe(self):
+        hybrid_recipe = RECIPES_DIR / "qwen4-35b-a3b-ktq-hybrid-df2.recipe"
+        self.assertTrue(hybrid_recipe.is_file(), f"missing {hybrid_recipe}")
+        text = hybrid_recipe.read_text(encoding="utf-8")
+        self.assertFalse(
+            any(line.lstrip().startswith("dflash.rerank_head.weight") for line in text.splitlines()),
+            "hybrid recipe should share unrotated i8 output.weight directly with logit_rerank",
+        )
+        self.assertTrue(
+            any(line.lstrip().startswith("blk.*.ssm_inz.weight") and "transform=fwht128" in line
+                for line in text.splitlines()),
+            "hybrid recipe should fuse GDN in_proj_qkv + in_proj_z into rotated i8 ssm_inz",
+        )
+        self.assertTrue(
+            any(line.lstrip().startswith("output.weight") and "codes=i8" in line and "transform=" not in line
+                for line in text.splitlines()),
+            "hybrid recipe output.weight must be unrotated i8 for stock logit_rerank",
+        )
+        level_bases = [
+            "model.language_model.layers.0.mlp.experts.0.gate_proj",
+            "model.language_model.layers.0.mlp.experts.0.up_proj",
+            "model.language_model.layers.0.mlp.experts.0.down_proj",
+        ]
+        q4_level = [t for b in level_bases for t in _roles(b)]
+        q4_ckpt = [
+            "lm_head.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.hyper_connection_mixer.hc_norm.weight",
+            "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+            "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+            "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+            "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight",
+            "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+            "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+            "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight",
+            "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+            "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+            "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+            "model.language_model.layers.0.linear_attn.out_proj.weight",
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            "model.language_model.layers.0.linear_attn.conv1d.weight",
+            "model.language_model.layers.0.linear_attn.A_log",
+            "model.language_model.layers.0.linear_attn.dt_bias",
+            "model.language_model.layers.0.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.0.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.0.mlp.gate.weight",
+            "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+            "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+            "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+            "model.language_model.layers.1.ple.key_proj.weight",
+            "model.language_model.layers.1.ple.value_proj.weight",
+            "model.language_model.layers.1.ple.norm_key.weight",
+            "model.language_model.layers.1.ple.norm_query.weight",
+            "model.language_model.layers.1.ple.norm_conv.weight",
+            "model.language_model.layers.1.ple.conv1d.weight",
+            "model.language_model.layers.3.self_attn.q_proj.weight",
+            "model.language_model.layers.3.self_attn.k_proj.weight",
+            "model.language_model.layers.3.self_attn.v_proj.weight",
+            "model.language_model.layers.3.self_attn.o_proj.weight",
+            "model.language_model.layers.3.self_attn.q_norm.weight",
+            "model.language_model.layers.3.self_attn.k_norm.weight",
+            "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+            "model.language_model.layers.3.self_attn.indexer.q_layernorm.weight",
+            "model.language_model.layers.3.self_attn.indexer.k_layernorm.weight",
+            "draft.fc.weight",
+            "draft.layers.0.self_attn.q_proj.weight",
+            "draft.layers.0.self_attn.k_proj.weight",
+            "draft.layers.0.self_attn.v_proj.weight",
+            "draft.layers.0.self_attn.o_proj.weight",
+            "draft.layers.0.mlp.gate_proj.weight",
+            "draft.layers.0.mlp.up_proj.weight",
+            "draft.layers.0.mlp.down_proj.weight",
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.patch_embed.proj.bias",
+            "model.visual.pos_embed.weight",
+            "model.visual.blocks.0.norm1.weight",
+            "model.visual.blocks.0.norm1.bias",
+            "model.visual.blocks.0.attn.qkv.weight",
+            "model.visual.blocks.0.attn.qkv.bias",
+            "model.visual.blocks.0.attn.proj.weight",
+            "model.visual.blocks.0.attn.proj.bias",
+            "model.visual.blocks.0.norm2.weight",
+            "model.visual.blocks.0.norm2.bias",
+            "model.visual.blocks.0.mlp.linear_fc1.weight",
+            "model.visual.blocks.0.mlp.linear_fc1.bias",
+            "model.visual.blocks.0.mlp.linear_fc2.weight",
+            "model.visual.blocks.0.mlp.linear_fc2.bias",
+            "model.visual.merger.norm.weight",
+            "model.visual.merger.norm.bias",
+            "model.visual.merger.linear_fc1.weight",
+            "model.visual.merger.linear_fc1.bias",
+            "model.visual.merger.linear_fc2.weight",
+            "model.visual.merger.linear_fc2.bias",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, q4_level, q4_ckpt)
+            res = _run_cli("--arch", "qwen4moe", "--recipe", str(hybrid_recipe), lvl, ckpt)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+
     def test_hy4_layout_auto_and_strict_json(self):
         hy4_recipe = REPO_ROOT / "plugins" / "ktqquant" / "recipes" / "hy4-flash-ktq.recipe"
         hy4_level = [

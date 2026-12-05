@@ -163,6 +163,7 @@ KTQ_EXPERTS_NEMOTRONH = {
 CKPT_MAP = {
     "token_embd.weight":         ["model.language_model.embed_tokens.weight"],
     "output_norm.weight":        ["model.language_model.norm.weight"],
+    "output.weight":             ["lm_head.weight"],
     "attn_norm.weight":          [PRE + ".*.input_layernorm.weight"],
     "ffn_norm.weight":           [PRE + ".*.post_attention_layernorm.weight"],
     "ssm_norm.weight":           [PRE + ".*.linear_attn.norm.weight"],
@@ -171,6 +172,10 @@ CKPT_MAP = {
     "ssm_conv1d.weight":         [PRE + ".*.linear_attn.conv1d.weight"],
     "ssm_a_log":                 [PRE + ".*.linear_attn.A_log"],
     "ssm_dt.bias":               [PRE + ".*.linear_attn.dt_bias"],
+    "ssm_inz.weight":            [PRE + ".*.linear_attn.in_proj_qkv.weight",
+                                  PRE + ".*.linear_attn.in_proj_z.weight"],
+    "ssm_ab.weight":             [PRE + ".*.linear_attn.in_proj_a.weight",
+                                  PRE + ".*.linear_attn.in_proj_b.weight"],
     "ssm_a.weight":              [PRE + ".*.linear_attn.in_proj_a.weight"],
     "ssm_b.weight":              [PRE + ".*.linear_attn.in_proj_b.weight"],
     "ffn_gate_inp.weight":       [PRE + ".*.mlp.gate.weight"],
