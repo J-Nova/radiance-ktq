@@ -32,12 +32,16 @@
 #ifndef KTQI_MAD_NPW  // column tiles a wave
 #define KTQI_MAD_NPW 2
 #endif
+#ifndef KTQI_MAD_PF_FRAC  // the same at the two-word fractional rates (RateFrac MODE 0 / 1: below K5), whose lane plan is a table
+#define KTQI_MAD_PF_FRAC 4  // read: 4 in flight ran 1 row x0.96-0.99 there (R9700); integer K3 / K5 / K6 and K5.5+ lost at 4
+#endif
 static_assert(8 % KTQI_MAD_PF == 0, "KTQI_MAD_PF divides a block's 8 k steps");
+static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k steps");
 
 template <class R, int NPW, int TT, bool KS>
 static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
-  constexpr int NW = R::NW, WV = 8 / NPW, PF = KTQI_MAD_PF;
+  constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
   constexpr int PFX = KTQI_MAD_PFX;
 #else
