@@ -140,7 +140,7 @@ form for all its consumers, and e2e the rule is slower than the plain switch at 
 4 / 8 / 16 sequences, rule against switch: 4.00 x0.96 / 0.92 / 0.89 against x0.92 / 0.90 / 0.89; 5.00 x1.00 / 0.88 / 0.88
 against x0.94 / 0.85 / 0.85; 6.00 x1.00 / 0.94 against x0.96 / 0.92). It removes KL cost only where it removes the gain: with
 int8 rows on the rates up to K4 alone (the rule's launches of 17..32 rows) the cost is -0.3 % at 5.00 and +0.8 % at 6.00
-(both CIs cover 1; +0.1 % at 6.00 with the rates up to K5) against +5 % / +15 %, while launches from 49 rows are the plain
+(both CIs cover 1; with the rates up to K5 +1.4 % [0.997, 1.030] at 5.00 and +0.1 % at 6.00) against +5 % / +15 %, while launches from 49 rows are the plain
 switch's bytes. The cost at 5.00 / 6.00
 sits in the tensors above K4, which is also where the 8- and 16-sequence gain comes from: choose the switch by the file's
 bpw. Patch and data: rad-exl3-mix `experiments/271-oot-perf-pass-3/`, `data/w271/`.
