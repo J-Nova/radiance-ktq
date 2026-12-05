@@ -163,6 +163,59 @@ switch's bytes. The cost at 5.00 / 6.00
 sits in the tensors above K4, which is also where the 8- and 16-sequence gain comes from: choose the switch by the file's
 bpw. Patch and data: rad-exl3-mix `experiments/271-oot-perf-pass-3/`, `data/w271/`.
 
+## Fractional K in the decode GEMV
+
+The byte-sum GEMV (mad `a8g128`; in serving the 1-row launches reading the producer's xb rows, and 2 rows by itself at
+K <= 2) ran slower at fractional K than the linear mix of its integer neighbours: 5-11 % at 1 row from K1.25 to K2.25 (+3 %
+at K2.5), 12-21 % at 4 rows at every fractional K. The decode VALU is the same; the weight loads were not: four b32 loads a tile a k step at
+fractional K, two at integer K1 / K2. A lane decodes two runs of four positions 8 positions apart; at integer K the compiler
+folds their shared words from `Plan<BITS>`'s lane arithmetic, at fractional K the word indices come from the plan table and it
+cannot (a test build where run 1 reuses run 0's offsets ran fractional K at integer speed).
+
+- **`RateFrac` JOIN** (KA 1..3, m 18..62): run 1's window ends at most 32 bits after run 0's, so the two runs touch three words,
+  run 1's pair and run 0's first; `madh` takes run 0's second word from run 1's pair (one `v_cndmask` a tile a k step, at use).
+  Same words, same bits. `ktqi_plan_tab_test` checks the invariant for every lane (it fails at KA 4, where the runs can be 40
+  bits apart).
+- **A scheduling fence** (`__builtin_amdgcn_sched_barrier(0)`) after each k step's loads in every fractional GEMV instance:
+  without it the scheduler sank the loads toward their use and at 2+ rows the two-stage prefetch drained every k step (JOIN
+  alone ran 4 rows 15 % slower; at KA 4..7 the fence alone removes most of the 2..8-row penalty). Integer K keeps its schedule
+  (same ISA).
+
+R9700, `bench_twopass --cold`, ms a token over the trunk GEMVs (64 layers, 48 GDN : 16 attention), median of 4 interleaved
+rounds; 1 row = producer rows (`a8q`), 2 rows = the GEMV's own rows (`a8`, K <= 2), 4 rows = producer rows through the
+`MAD_GEMV_T` pin (not a serving path):
+
+| K | 1 row before -> after | 2 rows | 4 rows (pin) |
+|---|---|---|---|
+| 1.25 / 1.5 / 1.875 | 17.46 -> 16.64 / 17.63 -> 16.82 / 17.78 -> 16.90 (x0.95) | 22.10 -> 21.93 / 22.17 -> 21.96 / 22.52 -> 22.14 | 34.5 -> 30.7 (x0.89) |
+| 2 (integer) | 16.05 / 16.12 | 20.91 / 20.85 | 30.9 / 30.8 |
+| 2.125 / 2.25 / 2.5 / 2.75 | 18.14 -> 17.03 / 18.25 -> 17.33 / 19.10 -> 18.35 / 20.01 -> 19.35 (x0.94-0.97) | - | 34.9-35.7 -> 31.2-31.6 |
+| 3.25 / 3.5 | 21.97 -> 21.49 / 22.86 -> 22.48 (x0.98) | - | 36.5-36.8 -> 32.2 |
+| 4.25 / 4.5 / 5.5 / 6.5 | x0.989 / 0.988 / 0.989 / 0.994 | - | 37.2-45.2 -> 33.0-39.6 (x0.84-0.89) |
+
+Left over at 1 row: ~6 % below K2 against the K1 / K2 mix (three loads and a select against two), within +-2 % from K2.125
+up. Outputs byte-identical: `bench_twopass` digests at every rate from K1 to K7.875 (incl. integers) x 9 shapes x 1 / 2 / 4
+/ 8 / 16 rows; jc228 KL at 2.00 / 4.00 identical rows (KL reads run prefill / verify batches: radiance needs >= 64 tokens a
+chunk on this model); greedy texts identical at 2.00 / 2.50 / 4.00 with DFlash2 off and on.
+
+E2e, batch-1 decode step (server ms a step; R9700 at 210 W, TP1, two interleaved passes, radiance 2.5.0):
+
+| file | DFlash2 off, ctx 0 | ctx 8k | decode tok/s, ctx 0 | DFlash2 on, ctx 0 |
+|---|---|---|---|---|
+| 2.00 | 21.31 -> 20.54 (x0.964) | 22.51 -> 21.68 (x0.963) | 46.9 -> 48.7 (+3.7 %) | 31.96 -> 32.00 (x1.001) |
+| 2.50 | 22.33 -> 21.49 (x0.962) | 23.46 -> 22.59 (x0.963) | 44.8 -> 46.5 (+3.9 %) | 32.76 -> 32.75 (x1.000) |
+| 4.00 | 26.76 -> 26.39 (x0.986) | 27.84 -> 27.47 (x0.987) | 37.4 -> 37.9 (+1.4 %) | 36.12 -> 36.10 (x1.000) |
+
+With DFlash2 on the verify launches are 8 rows (nt_pass's decode form, unchanged), so the step does not move.
+
+Tried and dropped: the same JOIN (with or without the fence) in nt_pass's decode form at 3..16 rows (x0.99-1.02: its WMMA
+decode does more work a load); selecting run 0's word at load time, or loading the rows before the weights (neither stops the
+loads sinking). Not attempted: one b64 load a run (two loads a tile, the integer count) -- a gfx12 raw buffer load with a
+negative offset returns 0 for every dword, so the lanes whose window wraps the tile's ring would need 2-3 more selects a run,
+in a range (below K2) where the GEMV is VALU-bound. nt_pass's decode form keeps a smaller fractional
+penalty at 9..16 rows (DFlash2 verify at 2+ sequences): +2 % at K2.125, +4-5 % at K3.25-3.5, +6-9 % at K4.25-4.5 at 16 rows;
+<= 2.5 % at 8 rows. Patch and data: rad-exl3-mix `experiments/286-frac-decode/`.
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
