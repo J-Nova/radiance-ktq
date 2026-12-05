@@ -1481,6 +1481,10 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
         CHECK(vs->span_set && vs->span_lo == 128 && vs->span_hi == 256);
         CHECK_EQ(ks->d.shape[0], 128);
         CHECK_EQ(vs->d.shape[0], 128);
+        bool draft_kv_replicated = true;
+        for (const auto& kvg : fb.kv_groups)
+            if (kvg.name == "kv_draft") draft_kv_replicated = kvg.replicated;
+        CHECK(!draft_kv_replicated);
     }
     unsetenv("RADIANCE_DF2_REPL");
 
@@ -1513,13 +1517,43 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
         CHECK(m.qsa_defer);
         CHECK(fb.concurrent.size() >= 5);
         bool found_f16_state = false;
+        bool draft_kv_replicated = false;
         for (const auto& kvg : fb.kv_groups) {
             if (kvg.name == "kv_gdn_state") {
                 CHECK_EQ(kvg.d.dtype, RAD_F16);
                 found_f16_state = true;
             }
+            if (kvg.name == "kv_draft") draft_kv_replicated = kvg.replicated;
         }
         CHECK(found_f16_state);
+        CHECK(draft_kv_replicated);
+    }
+
+    /* 2b. Replicated drafter layers bypass world-divisibility on draft heads/FFN before
+     *     drafter_geom(), while RADIANCE_DF2_REPL=0 still refuses non-divisible draft heads. */
+    {
+        MetaVec mv_nd = mv;
+        for (size_t i = 0; i < mv_nd.keys.size(); ++i) {
+            if (mv_nd.keys[i] == "draft.num_attention_heads") mv_nd.vals[i] = "10";
+            if (mv_nd.keys[i] == "draft.intermediate_size")   mv_nd.vals[i] = "6016";
+        }
+        const RadModelMeta meta_nd = mv_nd.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(/*rank=*/2, /*world=*/4, /*max_spec=*/7);
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta_nd, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[2];
+        CHECK(m.df.cfg.repl_layers);
+        CHECK_EQ(m.df.g.n_head, 10LL);
+        CHECK_EQ(m.df.g.n_ff, 6016LL);
+        CHECK_EQ(m.df.g.world, 4);
+        CHECK_EQ(m.df.g.rank, 2);
+
+        setenv("RADIANCE_DF2_REPL", "0", 1);
+        RadBuilder fb_sharded;
+        fb_sharded.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        CHECK(qwen4moe_ktq::declare(&fb_sharded, &meta_nd, &ctx) != RAD_OK);
+        unsetenv("RADIANCE_DF2_REPL");
     }
 
     /* 3. TP1 enables GDN out_proj prefetch + verify-band prefetch and runs deferred QSA SideOps. */
