@@ -124,6 +124,8 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
             return ret_w8h(TEST_N_EMBD, TEST_N_FF_SHEXP);
         if (std::strstr(source, ".ffn_gate_shexp"))
             return ret_bf16(1, TEST_N_EMBD);
+        if (std::strstr(source, ".qsa_qk.weight"))
+            return ret_bf16(5 * 128, TEST_N_EMBD);
     }
 
     /* Shared expert: KTQ when TEST_SHARED_KTQ, else BF16. */
@@ -1827,7 +1829,7 @@ TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
 
     RadBuilder fb;
     RadBuildCtx ctx = make_ctx(0, 2, /*max_spec=*/0);
-    ctx.max_tok = 128;
+    ctx.max_tok = 256;
     REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
 
     const auto& m = qwen4moe_ktq::g_model[0];
@@ -1840,7 +1842,7 @@ TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
 
     auto has_aq_pre = [&](const char* pre_val) -> bool {
         for (const auto& op : fb.ops) {
-            if (op.op != "ktqi_a8_prep") continue;
+            if (op.op != KTQI_OP_ACTQ) continue;
             for (const auto& pp : op.p)
                 if (pp.key == "pre" && pp.sval == pre_val) return true;
         }
@@ -1851,8 +1853,8 @@ TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
     CHECK(has_aq_pre("sigmoid_mul"));
     CHECK(has_aq_pre("silu_mul"));
 
-    /* Decode (T=1 <= 64): attn uses aq_o_sig (sigmoid_mul) without standalone sigmoid/mul;
-     * shared expert uses aq_sh_dn (silu_mul) without standalone silu_mul. */
+    /* Decode (T=1 <= 64): attn uses aq_o_sig (sigmoid_mul, xb form) without standalone
+     * sigmoid/mul; shared expert uses aq_sh_dn (silu_mul, xb form) without standalone silu_mul. */
     {
         RadCtx dc{};
         dc.b = &fb; dc.rank = 0; dc.world = 2; dc.slot_base = 0;
@@ -1877,30 +1879,34 @@ TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
         CHECK(dc.step_fail.empty());
         bool saw_aq_sig = false, saw_aq_silu = false, saw_attn_sigmoid = false;
         for (const auto& is : dc.issues) {
-            if (is.op == m.layers[3].attn.aq_o_sig.op) saw_aq_sig = true;
-            if (is.op == m.layers[0].mlp.aq_sh_dn.op)  saw_aq_silu = true;
-            if (is.op == m.layers[3].attn.op_sigmoid)  saw_attn_sigmoid = true;
+            if (is.op == m.layers[3].attn.aq_o_sig.op || is.op == m.layers[3].attn.aq_o_sig.op_xb)
+                saw_aq_sig = true;
+            if (is.op == m.layers[0].mlp.aq_sh_dn.op || is.op == m.layers[0].mlp.aq_sh_dn.op_xb)
+                saw_aq_silu = true;
+            if (is.op == m.layers[3].attn.op_sigmoid)
+                saw_attn_sigmoid = true;
         }
         CHECK(saw_aq_sig);
         CHECK(saw_aq_silu);
         CHECK(!saw_attn_sigmoid);
     }
 
-    /* Prefill (T=96 > qk_rows=64): attn falls back to sigmoid + aq_o (pre=mul). */
+    /* Prefill (T=160 >= KTQI_AQ_MIN_ROWS=129 and > qk_rows=64): attn uses sigmoid + aq_o
+     * (pre=mul) and skips standalone mul. */
     {
         RadCtx pc{};
         pc.b = &fb; pc.rank = 0; pc.world = 2; pc.slot_base = 0;
-        const int64_t NT = 96;
+        const int64_t NT = 160;
         std::vector<int32_t> tids((size_t)NT, 42), pos((size_t)NT), slots((size_t)NT);
         for (int64_t i = 0; i < NT; ++i) { pos[(size_t)i] = (int32_t)i; slots[(size_t)i] = (int32_t)i; }
         int32_t cu[2] = {0, (int32_t)NT}, cl[1] = {0}, sq[1] = {(int32_t)NT};
-        int32_t bt[32] = {}; for (int i = 0; i < 32; ++i) bt[i] = i;
+        int32_t bt[64] = {}; for (int i = 0; i < 64; ++i) bt[i] = i;
         int32_t sidx[1] = {0}, nacc[1] = {1}, oids[1] = {(int32_t)(NT - 1)};
         std::vector<RadKVGroupBatch> kvb;
         for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
             RadKVGroupBatch kb{};
             kb.group = (rad_kvgroup)(gi + 1);
-            kb.slot_mapping = slots.data(); kb.block_table = bt; kb.block_table_pitch = 32;
+            kb.slot_mapping = slots.data(); kb.block_table = bt; kb.block_table_pitch = 64;
             kb.seqused = sq; kb.state_index = sidx; kb.state_index_pitch = 1;
             kvb.push_back(kb);
         }
