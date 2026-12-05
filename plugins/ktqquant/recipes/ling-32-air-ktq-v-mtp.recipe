@@ -1,33 +1,33 @@
-# ling-32-air-exl3-v-mtp.recipe -- inclusionAI/Ling-3.2-air (bailinghybrid) with native
+# ling-32-air-ktq-v-mtp.recipe -- inclusionAI/Ling-3.2-air (bailinghybrid) with native
 # 1-layer MTP (blk.42.*) and complete BF16 vision/video tower (v.*) over an exllamav3
-# EXL3-V3 output level <level>.
+# KTQ output level <level>.
 #
-#   tools/exl3_level_stamp.py <level>
-#   tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/ling-32-air-exl3-v-mtp.recipe <level> <checkpoint>
+#   tools/ktq_level_stamp.py <level>
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/ling-32-air-ktq-v-mtp.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> --arch bailinghybrid \
-#       --recipe plugins/exl3quant/recipes/ling-32-air-exl3-v-mtp.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       -o ling-32-air-exl3-v-mtp.rad
+#       --recipe plugins/ktqquant/recipes/ling-32-air-ktq-v-mtp.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ling-32-air-ktq-v-mtp.rad
 #
-# Note: For BF16 trunk (trunk_mode=bf16), replace the trunk exl3i rules (attn_qkv, attn_q,
+# Note: For BF16 trunk (trunk_mode=bf16), replace the trunk ktqi rules (attn_qkv, attn_q,
 # attn_forget, attn_gate, attn_output, ffn_gate_up, ffn_down, output.weight) with cast dtype=bf16.
-# For K8.0 or K6.0 trunk (default), keep exl3i pointing to the K8.0/K6.0 trunk level.
+# For K8.0 or K6.0 trunk (default), keep ktqi pointing to the K8.0/K6.0 trunk level.
 
-# -- EXL3-V3 trunk, routed experts, and virtual MTP layer 42 (from <level>)
-blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
-blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
-blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
-blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_down.weight            exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
-output.weight                    exl3i  src=<level> codebook=mad
+# -- KTQ trunk, routed experts, and virtual MTP layer 42 (from <level>)
+blk.*.attn_qkv.weight            ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_forget.weight         ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight           ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+output.weight                    ktqi  src=<level> codebook=mad
 
 # -- MTP head root weights (virtual layer blk.42.* rides the wildcards above)
-mtp.eh_proj.weight               exl3i  src=<level> codebook=mad
+mtp.eh_proj.weight               ktqi  src=<level> codebook=mad
 mtp.enorm.weight                 cast   dtype=f32
 mtp.hnorm.weight                 cast   dtype=f32
 mtp.output_norm.weight           cast   dtype=f32

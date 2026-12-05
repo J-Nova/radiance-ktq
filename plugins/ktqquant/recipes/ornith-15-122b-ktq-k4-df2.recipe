@@ -1,34 +1,38 @@
-# ornith-15-35b-a3b-exl3-k4-df2.recipe -- Ornith 1.5 35B-A3B with a DFlash2 drafter in place
-# of the MTP head, served by qwen35moe_exl3 over exllamav3's output level <level>.
+# ornith-15-122b-ktq-k4-df2.recipe -- Ornith 1.5 122B with a DFlash2 drafter in place of the
+# MTP head, served by qwen35moe_ktq over exllamav3's output level <level>.
 #
-#   python3 -B -I tools/exl3_level_stamp.py <level>        # once, before converting
-#   python3 -B -I tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df2.recipe <level> <checkpoint>
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/ornith-15-122b-ktq-k4-df2.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> --draft-model <dflash2-checkpoint> \
-#       --recipe plugins/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4-df2.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       -o ornith-15-35b-a3b-exl3-k4-df2.rad
+#       --recipe plugins/ktqquant/recipes/ornith-15-122b-ktq-k4-df2.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ornith-15-122b-ktq-k4-df2.rad
 #
-# Trunk linears and routed experts import EXL3-V3 trellises (codebook mad) as exl3i planes. The
-# vision tower (v.*) stays in BF16. The DFlash2 drafter's linears use MXFP4
-# (codes=fp4_e2m1 group=32 scale=e8m0), its draft_head uses 2-bit u2 codes, and exl3i_rerank
-# rescores candidates directly against output.weight at TP1/TP2/TP4 without a separate rerank_head copy.
+# Ornith 1.5 122B (hidden_size 3072, 48 layers, 256 experts, moe_intermediate_size 1024,
+# shared_expert_intermediate_size 1024, num_attention_heads 32, num_key_value_heads 2,
+# linear_num_key_heads 16, linear_num_value_heads 64). Every quantized trunk and expert projection
+# is a multiple of 128. GDN in_proj_a/b (64 rows) and the vision tower (v.*) stay plain bf16.
+#
+# The DFlash2 drafter's linears use MXFP4 (codes=fp4_e2m1 group=32 scale=e8m0), its draft_head
+# uses 2-bit u2 codes, and ktqi_rerank rescores candidates directly against output.weight at
+# TP1/TP2/TP4 without a separate rerank_head copy.
 
 # -- trunk linears (all dimensions are multiples of 128)
-blk.*.attn_qg.weight             exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
-blk.*.ssm_qkv.weight             exl3i  src=<level> codebook=mad
-blk.*.ssm_z.weight               exl3i  src=<level> codebook=mad
-blk.*.ssm_out.weight             exl3i  src=<level> codebook=mad
+blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ssm_qkv.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_z.weight               ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight             ktqi  src=<level> codebook=mad
 
-# -- routed experts (256 experts, moe_intermediate_size 512)
-blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
+# -- routed experts (256 experts, moe_intermediate_size 1024)
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
 
-# -- lm_head as exl3i
-output.weight                    exl3i  src=<level> codebook=mad
+# -- lm_head as ktqi
+output.weight                    ktqi  src=<level> codebook=mad
 
 # -- plain trunk weights and embeddings
 blk.*.attn_norm.weight           cast   dtype=f32

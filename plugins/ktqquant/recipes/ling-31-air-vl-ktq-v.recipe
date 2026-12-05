@@ -1,37 +1,37 @@
-# ling-31-air-vl-exl3-v.recipe -- LingSante-3.1-air-VL with BF16 vision tower rows over an
-# exllamav3 EXL3-V3 output level <level>.
+# ling-31-air-vl-ktq-v.recipe -- LingSante-3.1-air-VL with BF16 vision tower rows over an
+# exllamav3 KTQ output level <level>.
 #
-#   tools/exl3_level_stamp.py <level>        # once, before converting
-#   tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe <level> <checkpoint>
+#   tools/ktq_level_stamp.py <level>        # once, before converting
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/ling-31-air-vl-ktq-v.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> --arch bailinghybrid \
-#       --recipe plugins/exl3quant/recipes/ling-31-air-vl-exl3-v.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       -o ling-31-air-vl-exl3-v.rad
+#       --recipe plugins/ktqquant/recipes/ling-31-air-vl-ktq-v.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ling-31-air-vl-ktq-v.rad
 #
-# The text trunk and routed experts match ling-31-air-vl-exl3.recipe. The 21 v.* rows copy
+# The text trunk and routed experts match ling-31-air-vl-ktq.recipe. The 21 v.* rows copy
 # the complete LingSante-3.1-air-VL BF16 vision tower (model.visual.* and linear_proj.{0,2}.*).
-# Note: EXL3I MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# Note: KTQI MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
 
-# -- EXL3-V3 trunk and routed experts (from <level>)
+# -- KTQ trunk and routed experts (from <level>)
 # Optional KDA fusions (default below keeps attn_qkv + attn_forget + attn_gate unfused):
 # - 2-way stacked f|g: replace attn_forget + attn_gate with
-#   blk.*.attn_fg.weight exl3i src=<level> codebook=mad
+#   blk.*.attn_fg.weight ktqi src=<level> codebook=mad
 # - 3-way fused qkv|f|g: replace attn_qkv + attn_forget + attn_gate with
-#   blk.*.attn_qkvfg.weight exl3i src=<level> codebook=mad
+#   blk.*.attn_qkvfg.weight ktqi src=<level> codebook=mad
 #   (requires attention.qkvfg_proj or identical suh across qkv_proj, f_proj, and g_proj).
-blk.*.attn_qkv.weight            exl3i  src=<level> codebook=mad
-blk.*.attn_q.weight              exl3i  src=<level> codebook=mad
-blk.*.attn_forget.weight         exl3i  src=<level> codebook=mad
-blk.*.attn_gate.weight           exl3i  src=<level> codebook=mad
-blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up.weight         exl3i  src=<level> codebook=mad
-blk.*.ffn_down.weight            exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
-output.weight                    exl3i  src=<level> codebook=mad
+blk.*.attn_qkv.weight            ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_forget.weight         ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight           ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+output.weight                    ktqi  src=<level> codebook=mad
 
 # -- Plain BF16 / F32 weights from the checkpoint
 blk.*.attn_norm.weight           cast   dtype=f32
@@ -47,8 +47,8 @@ blk.*.attn_kv_b.weight           cast   dtype=bf16
 blk.*.attn_head_gate.weight      cast   dtype=bf16
 blk.*.glm_router.weight          cast   dtype=f32
 blk.*.glm_router.correction      cast   dtype=f32
-# Optional EXL3 shared experts: set ffn_gate_up_shexp / ffn_down_shexp to
-# exl3i src=<level> codebook=mad (supports mlp.shared_experts.* and mlp.shared_expert.*).
+# Optional KTQ shared experts: set ffn_gate_up_shexp / ffn_down_shexp to
+# ktqi src=<level> codebook=mad (supports mlp.shared_experts.* and mlp.shared_expert.*).
 blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
 blk.*.ffn_down_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16

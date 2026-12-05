@@ -1,12 +1,12 @@
-/* exl3_quant.cpp -- the `exl3i` quantiser: IMPORTS EXL3-V3 trellises (any rate m / 16 in 1/8 steps,
- * codebook mad) from one exllamav3-layout level directory (src=DIR) into the exl3i encoding
- * (exl3import/include/exl3i_encoding.h) for the qwen35_exl3 architecture of this tree. Nothing is
- * quantised here: the trellis is the level's (the EXL3-V3 quantizer writes it).
+/* ktq_quant.cpp -- the `ktqi` quantiser: IMPORTS KTQ trellises (any rate m / 16 in 1/8 steps,
+ * codebook mad) from one exllamav3-layout level directory (src=DIR) into the ktqi encoding
+ * (ktqimport/include/ktqi_encoding.h) for the qwen35_ktq architecture of this tree. Nothing is
+ * quantised here: the trellis is the level's (the KTQ quantizer writes it).
  *
  * A name that is not one of the mapped weights is DECLINED (RAD_E_UNSUPPORTED) and the next recipe
  * rule decides it.
  *
- * WHICH NAMES (the qwen35_exl3 architecture of this tree):
+ * WHICH NAMES (the qwen35_ktq architecture of this tree):
  *   blk.<L>.attn_qg.weight    ->  self_attn.q_proj            (query AND gate, one tensor)
  *   blk.<L>.attn_k.weight     ->  self_attn.k_proj
  *   blk.<L>.attn_v.weight     ->  self_attn.v_proj
@@ -24,12 +24,12 @@
  *   blk.<L>.ssm_out.weight    ->  linear_attn.out_proj
  *   blk.<L>.ssm_ab.weight     ->  linear_attn.in_proj_ab      (a | b | padding to 128 rows, as one
  *                                                              trellis: the quantizer's fused key;
- *                                                              qwen35_exl3 maps it)
+ *                                                              qwen35_ktq maps it)
  *   output.weight             ->  lm_head                     (top-level; the embed fallback is
  *                                                              plain)
- *   token_embd.weight         ->  model.language_model.embed_tokens   (exl3i only: a trellis token
- *                                 table, served by exl3i's embed_exl3i from the stored record)
- *   gemma4_exl3 (Gemma 4 dense) shares the checkpoint's layer prefix and the ffn / k / v names; it
+ *   token_embd.weight         ->  model.language_model.embed_tokens   (ktqi only: a trellis token
+ *                                 table, served by ktqi's embed_ktqi from the stored record)
+ *   gemma4_ktq (Gemma 4 dense) shares the checkpoint's layer prefix and the ffn / k / v names; it
  *   adds
  *   blk.<L>.attn_q.weight     ->  self_attn.q_proj            (q alone: Gemma 4 has no output gate)
  *   blk.<L>.attn_o.weight     ->  self_attn.o_proj
@@ -39,12 +39,12 @@
  *   (no mlp.). exllamav3 keeps each model's names, so prefix_for selects the form from the level
  *   index.
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
- *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
+ *   architecture serves ssm_qkv ktq beside plain a/b (the GDN ops' optional gate/beta operands).
  *   blk.<L>.ffn_down_exps.<E>.weight
  *                            ->  mlp.experts.<E>.down_proj   (one expert, K at the expert's width; the
  *                                 qwen4exp architecture's declared MoE containers, the row rule of design
- *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
- *   Ling-3.0 / LingSante (bailing_exl3, under model.layers.<L> and model.word_embeddings):
+ *                                 3.1: per expert ktqi planes, imported whole like the dense twin)
+ *   Ling-3.0 / LingSante (bailing_ktq, under model.layers.<L> and model.word_embeddings):
  *   blk.<L>.attn_qkvfg.weight->  attention.qkvfg_proj (or qkv_proj|f_proj|g_proj with equal suh)
  *   blk.<L>.attn_qkv.weight   ->  attention.qkv_proj          (fused KDA q|k|v)
  *   blk.<L>.attn_fg.weight    ->  attention.f_proj | attention.g_proj (stacked KDA f|g)
@@ -59,7 +59,7 @@
  *   blk.<L>.ffn_gate_up_shexp.weight -> mlp.shared_experts.{gate,up}_proj (or mlp.shared_expert.{gate,up}_proj)
  *   blk.<L>.ffn_down_shexp.weight    -> shared_experts.down_proj | mlp.shared_experts.down_proj | mlp.shared_expert.down_proj
  *   mtp.eh_proj.weight        ->  model.layers.<n_layers>.eh_proj
- *   Nemotron-H (nemotronh_exl3, under language_model.backbone.layers.<L>.mixer):
+ *   Nemotron-H (nemotronh_ktq, under language_model.backbone.layers.<L>.mixer):
  *   blk.<L>.ssm_in_z.weight   ->  in_proj_z   (or in_proj[0..Wa))
  *   blk.<L>.ssm_in_xbc.weight ->  in_proj_xbc (or in_proj[Wa..Wa+xbc))
  *   blk.<L>.ssm_dt.weight     ->  in_proj_dt  (or in_proj[Wa+xbc..Wa+xbc+dt))
@@ -71,7 +71,7 @@
  *   blk.<L>.ffn_down_exps.<E>.weight   -> mixer.experts.<E>.down_proj
  *   token_embd.weight                  -> language_model.backbone.embeddings
  *   output.weight                      -> language_model.lm_head
- *   Ricursive (ricursive_exl3, under model.layers.<L>):
+ *   Ricursive (ricursive_ktq, under model.layers.<L>):
  *   blk.<L>.attn_{q,k,v,output}.weight -> self_attn.{q,k,v,o}_proj
  *   blk.<L>.attn_gate.weight           -> self_attn.g_proj            (attn_g alias supported)
  *   blk.<L>.ffn_gate_up.weight         -> mlp.gate_proj | mlp.up_proj
@@ -87,9 +87,9 @@
  */
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
-#include "exl3_decode.h"
-#include "exl3_src.h"
-#include "exl3i_encoding.h"
+#include "ktq_decode.h"
+#include "ktq_src.h"
+#include "ktqi_encoding.h"
 
 #include <cctype>
 #include <cerrno>
@@ -104,7 +104,7 @@
 namespace {
 
 void say(const char* weight, const std::string& why) {
-    std::fprintf(stderr, "radiance: exl3: '%s': %s\n", weight ? weight : "?", why.c_str());
+    std::fprintf(stderr, "radiance: ktq: '%s': %s\n", weight ? weight : "?", why.c_str());
 }
 
 /* A parsed weight name. The MoE forms (blk.<L>.ffn_gate_up_exps.<E>.weight and
@@ -151,7 +151,7 @@ const DenseRule kDense[] = {
     { "attn_gate", { "self_attn.g_proj", nullptr }, false, { "attention.g_proj", "g_proj", nullptr }, 0 }, /* ricursive, ling kda */
     { "attn_g", { "self_attn.g_proj", nullptr }, false, { "g_proj", nullptr, nullptr }, 0 },               /* ricursive alias */
     { "ffn_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr, nullptr, nullptr }, 0 },
-    { "ffn_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },               /* qwen35_exl3's name */
+    { "ffn_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },               /* qwen35_ktq's name */
     { "ffn_up", { "mlp.up_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "ffn_down", { "mlp.down_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "ffn_latent_in", { "fc1_latent_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },        /* nemotronh latent moe */
@@ -260,10 +260,10 @@ bool parse_name(const char* s, Name* out) {
 }
 
 /* The prefix a dense/mtp weight's projections live under, and its source layer bound. */
-int prefix_for(const char* weight, Name* nm, exl3::Source* s, char* prefix, size_t n) {
+int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_t n) {
     int err = 0;
     auto has_trellis = [&](const std::string& base) -> bool {
-        exl3::Tensor t;
+        ktq::Tensor t;
         std::string why;
         const int f = s->find(base + ".trellis", &t, &why);
         if (f < 0) { say(weight, why); err = RAD_E_IO; return false; }
@@ -440,9 +440,9 @@ uint64_t dtype_elem_bytes(const char* dtype) {
 }
 
 /* One tensor, checked for dtype, shape, and exact byte length, read into dst. */
-int fetch(exl3::Source* s, const std::string& name, const char* dtype,
+int fetch(ktq::Source* s, const std::string& name, const char* dtype,
           const std::vector<int64_t>& shape, void* dst, std::string* why) {
-    exl3::Tensor t;
+    ktq::Tensor t;
     const int f = s->find(name, &t, why);
     if (f < 0) return RAD_E_IO;
     if (f == 0) { *why = name + " is not in the source"; return RAD_E_NOTFOUND; }
@@ -471,13 +471,13 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype,
     return s->read(t, dst, why) ? RAD_OK : RAD_E_IO;
 }
 
-/* ============================================================ exl3i: EXL3-V3's weights (m / 16)
+/* ============================================================ ktqi: KTQ's weights (m / 16)
  *
- *   blk.*.ffn_down.weight    exl3i src=$LEVEL_DIR codebook=mad
+ *   blk.*.ffn_down.weight    ktqi src=$LEVEL_DIR codebook=mad
  *
- * IMPORTS a trellis written by the EXL3-V3 quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's
- * layout, one level a directory, fractional K included) or by exllamav3 into the exl3i encoding
- * (include/exl3i_encoding.h). Nothing is quantised. The rate comes from the trellis' last
+ * IMPORTS a trellis written by the KTQ quantizer (rad-exl3-mix quantize/ourq.py: exllamav3's
+ * layout, one level a directory, fractional K included) or by exllamav3 into the ktqi encoding
+ * (include/ktqi_encoding.h). Nothing is quantised. The rate comes from the trellis' last
  * dimension, 16 K = m (even, 2..128; a stacked weight's parts must agree; rate= checks it when
  * given).
  *
@@ -485,27 +485,29 @@ int fetch(exl3::Source* s, const std::string& name, const char* dtype,
  * so codebook= is required (mad: the one codebook) and checked against the level's stamp.json
  * when the directory has one (ourq's settings):
  *   mad  = mad (rxq / ourq --codebook mad); the a / b the stamp records (args.mad or
- *          args.mad_a / mad_b) must be exl3i's;
+ *          args.mad_a / mad_b) must be ktqi's;
  *   hash = mad (the stage-3 levels: ourq / rxq --codebook hash, the default A and B with no
  *          output map); ourq's args.hash tag, when there, must say so;
- *   any other value has no exl3i codebook here and is refused.
+ *   any other value has no ktqi codebook here and is refused.
  * A level's `<name>.mul1` file (the exllamav3 layout's marker, written by the exporter) is not
  * read: codebook= and the stamp are authoritative.
  *
  * The weight names are those listed above, plus token_embd.weight (the source's
  * model.language_model.embed_tokens trellis, e.g. ourq's head path run on the token table with an
- * identity input Hessian and its keys renamed): served by exl3i's embed_exl3i, which decodes the
+ * identity input Hessian and its keys renamed): served by ktqi's embed_ktqi, which decodes the
  * token's 128-row block from the stored record (no load-time expansion). */
 
 struct OptsI {
     std::string src;
     int m = -1;            /* rate=: m / 16, or -1 (the source's) */
     int cb = -1;           /* codebook=, required */
-    int r16 = 0;           /* rows=r16: rows stored in R16 order (the head; exl3i_encoding.h, /r16) */
+    int r16 = 0;           /* rows=r16: rows stored in R16 order (the head; ktqi_encoding.h, /r16) */
     int strict_stamp = 0;  /* strict_stamp=1: refuse levels without stamp.json (off by default) */
 };
 
-const char kNameI[] = "exl3i";
+const char kNameI[] = "ktqi";
+/* Legacy EXL3 recipe keyword alias (removed in r0.9.0, issue #71). */
+const char kLegacyNameI[] = "exl3i";
 const RadQuantOption kOptionsI[] = {
     {"src", RAD_P_STR, nullptr,
      "the level directory the planes are imported from: ourq.py's output (or any exllamav3 "
@@ -531,13 +533,13 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
         const bool str = o[i].kind == RAD_P_STR && o[i].sval;
         if (!std::strcmp(k, "src") && str) out->src = o[i].sval;
         else if (!std::strcmp(k, "codebook") && str) {
-            out->cb = exl3i_codebook_from_name(o[i].sval);
+            out->cb = ktqi_codebook_from_name(o[i].sval);
             if (out->cb < 0) {
                 *why = std::string("codebook=") + o[i].sval + " is not mad (the one codebook)";
                 return false;
             }
         } else if (!std::strcmp(k, "rate") && str) {
-            out->m = exl3i_rate_parse(o[i].sval);
+            out->m = ktqi_rate_parse(o[i].sval);
             if (out->m < 0) {
                 *why = std::string("rate=") + o[i].sval +
                        " is not a rate (1/8 steps, 0.125 .. 8)";
@@ -574,7 +576,7 @@ bool read_opts_i(const RadParam* o, int n, OptsI* out, std::string* why) {
 /* The last run's args of the level's stamp.json (ourq.py: a list of runs), read through Source's
  * stat-validated cache. 1 with `hold` keeping the parsed JSON alive and *args that object; 0 when
  * the directory has no stamp; -1 with `why` when the file is not a stamp list. */
-int read_stamp(exl3::Source* s, std::shared_ptr<const exl3::Json>* hold, const exl3::Json** args,
+int read_stamp(ktq::Source* s, std::shared_ptr<const ktq::Json>* hold, const ktq::Json** args,
                std::string* why) {
     std::string err;
     const int st = s->read_stamp_cached(hold, &err);
@@ -582,8 +584,8 @@ int read_stamp(exl3::Source* s, std::shared_ptr<const exl3::Json>* hold, const e
         if (st < 0) *why = err;
         return st;
     }
-    const exl3::Json* j = hold->get();
-    if (!j || j->kind != exl3::Json::Arr || j->arr.empty()) {
+    const ktq::Json* j = hold->get();
+    if (!j || j->kind != ktq::Json::Arr || j->arr.empty()) {
         *why = s->dir() + "/stamp.json: not ourq's stamp list";
         return -1;
     }
@@ -592,16 +594,16 @@ int read_stamp(exl3::Source* s, std::shared_ptr<const exl3::Json>* hold, const e
 }
 
 /* A stamp number: a JSON integer in uint64 range, or a non-negative string strtoull reads. */
-bool stamp_num(const exl3::Json* j, unsigned long long* v) {
+bool stamp_num(const ktq::Json* j, unsigned long long* v) {
     if (!j) return false;
-    if (j->kind == exl3::Json::Num) {
+    if (j->kind == ktq::Json::Num) {
         if (!(j->num >= 0.0 && j->num < 18446744073709551616.0)) return false;
         const unsigned long long u = (unsigned long long)j->num;
         if ((double)u != j->num) return false;
         *v = u;
         return true;
     }
-    if (j->kind != exl3::Json::Str || j->str.empty() || j->str[0] == '-' ||
+    if (j->kind != ktq::Json::Str || j->str.empty() || j->str[0] == '-' ||
         std::isspace((unsigned char)j->str[0]))
         return false;
     char* e = nullptr;
@@ -613,9 +615,9 @@ bool stamp_num(const exl3::Json* j, unsigned long long* v) {
 /* The level's own record of its codebook (stamp.json, the last run's args.codebook): true when it
  * agrees with cb or the directory has no stamp (unless strict_stamp is set); false with `why`
  * otherwise. */
-bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
-    std::shared_ptr<const exl3::Json> hold;
-    const exl3::Json* args = nullptr;
+bool stamp_agrees(ktq::Source* s, int cb, int strict_stamp, std::string* why) {
+    std::shared_ptr<const ktq::Json> hold;
+    const ktq::Json* args = nullptr;
     const int st = read_stamp(s, &hold, &args, why);
     if (st < 0) return false;
     if (st == 0) {
@@ -626,32 +628,32 @@ bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
         return true;
     }
     const std::string& dir = s->dir();
-    const exl3::Json* c = args ? args->get("codebook") : nullptr;
-    const std::string have = c && c->kind == exl3::Json::Str ? c->str : std::string();
+    const ktq::Json* c = args ? args->get("codebook") : nullptr;
+    const std::string have = c && c->kind == ktq::Json::Str ? c->str : std::string();
     if (have.empty()) {
         *why = dir + "/stamp.json: the last run records no codebook (the level's codebook is not "
                      "readable)";
         return false;
     }
-    const int hc = have == "mad" || have == "hash" ? EXL3I_CB_MAD : -1;   /* else: none here */
-    if (hc == EXL3I_CB_MAD && args) {
+    const int hc = have == "mad" || have == "hash" ? KTQI_CB_MAD : -1;   /* else: none here */
+    if (hc == KTQI_CB_MAD && args) {
         /* The code's constants where the level records them -- rxq: args.mad {a, b} as hex text;
          * ourq --codebook mad: args.mad_a / mad_b; ourq --codebook hash: args.hash "A-B[-map]" --
-         * must be exl3i's (no output map). */
+         * must be ktqi's (no output map). */
         char want[32];
-        std::snprintf(want, sizeof want, "%06x-%08x", (unsigned)EXL3I_MAD_A,
-                      (unsigned)EXL3I_MAD_B);
-        const exl3::Json* t = args->get("hash");
-        const exl3::Json* m = args->get("mad");
-        unsigned long long a = EXL3I_MAD_A, b = EXL3I_MAD_B;
+        std::snprintf(want, sizeof want, "%06x-%08x", (unsigned)KTQI_MAD_A,
+                      (unsigned)KTQI_MAD_B);
+        const ktq::Json* t = args->get("hash");
+        const ktq::Json* m = args->get("mad");
+        unsigned long long a = KTQI_MAD_A, b = KTQI_MAD_B;
         bool ok = true;
         if (have == "hash" && !t) ok = false;
-        if (ok && t) ok = t->kind == exl3::Json::Str && t->str == want;
-        if (ok && m) ok = m->kind == exl3::Json::Obj && stamp_num(m->get("a"), &a) &&
+        if (ok && t) ok = t->kind == ktq::Json::Str && t->str == want;
+        if (ok && m) ok = m->kind == ktq::Json::Obj && stamp_num(m->get("a"), &a) &&
                           stamp_num(m->get("b"), &b);
         if (ok && args->get("mad_a")) ok = stamp_num(args->get("mad_a"), &a);
         if (ok && args->get("mad_b")) ok = stamp_num(args->get("mad_b"), &b);
-        if (!ok || a != EXL3I_MAD_A || b != EXL3I_MAD_B) {
+        if (!ok || a != KTQI_MAD_A || b != KTQI_MAD_B) {
             *why = dir + " was quantized with another mad / hash code (stamp.json's a, b or hash "
                          "tag); codebook=mad is " + want;
             return false;
@@ -659,7 +661,7 @@ bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
     }
     if (hc != cb) {
         *why = dir + " was quantized with codebook " + have + " (stamp.json); the recipe says "
-               "codebook=" + exl3i_codebook_name(cb);
+               "codebook=" + ktqi_codebook_name(cb);
         return false;
     }
     return true;
@@ -668,10 +670,10 @@ bool stamp_agrees(exl3::Source* s, int cb, int strict_stamp, std::string* why) {
 /* The level's record of a row permutation (ourq.py --head-perm: stamp.json's last run,
  * args.head_perm, the .npy path; stored row j = natural row perm[j]) against rows=: r16 wants one
  * whose file, when readable directly or beside stamp.json (<src_dir>/<basename>), is exactly the
- * R16 closed form (exl3i_r16_row) for `rows` rows; natural wants none. */
-bool perm_agrees(exl3::Source* s, int r16, int64_t rows, std::string* why) {
-    std::shared_ptr<const exl3::Json> hold;
-    const exl3::Json* args = nullptr;
+ * R16 closed form (ktqi_r16_row) for `rows` rows; natural wants none. */
+bool perm_agrees(ktq::Source* s, int r16, int64_t rows, std::string* why) {
+    std::shared_ptr<const ktq::Json> hold;
+    const ktq::Json* args = nullptr;
     const int st = read_stamp(s, &hold, &args, why);
     if (st < 0) return false;
     const std::string& dir = s->dir();
@@ -683,8 +685,8 @@ bool perm_agrees(exl3::Source* s, int r16, int64_t rows, std::string* why) {
         }
         return true;
     }
-    const exl3::Json* hp = args ? args->get("head_perm") : nullptr;
-    const bool has = hp && hp->kind == exl3::Json::Str && !hp->str.empty();
+    const ktq::Json* hp = args ? args->get("head_perm") : nullptr;
+    const bool has = hp && hp->kind == ktq::Json::Str && !hp->str.empty();
     if (!r16) {
         if (has) {
             *why = dir + " was quantized with head_perm " + hp->str + " (stamp.json): give "
@@ -715,17 +717,17 @@ bool perm_agrees(exl3::Source* s, int r16, int64_t rows, std::string* why) {
         return false;
     }
     for (int64_t row = 0; row < rows; ++row)
-        if ((*p)[(size_t)row] != exl3i_r16_row(row, rows)) {
+        if ((*p)[(size_t)row] != ktqi_r16_row(row, rows)) {
             *why = resolved + " is not the R16 order (stored row " + std::to_string(row) +
                    " = natural row " + std::to_string((*p)[(size_t)row]) + ", R16 says " +
-                   std::to_string(exl3i_r16_row(row, rows)) + ")";
+                   std::to_string(ktqi_r16_row(row, rows)) + ")";
             return false;
         }
     return true;
 }
 
 /* m of one projection's trellis (I16 [k/16, n/16, m]). */
-int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, exl3::Tensor* t,
+int trellis_m(ktq::Source* s, const std::string& base, int64_t k, int64_t n, ktq::Tensor* t,
               std::string* why) {
     const int f = s->find(base + ".trellis", t, why);
     if (f < 0) return RAD_E_IO;
@@ -736,7 +738,7 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
         return RAD_E_FORMAT;
     }
     const int64_t m = t->shape[2];
-    if (m > 1000 || !exl3i_rate_ok((int)m)) {
+    if (m > 1000 || !ktqi_rate_ok((int)m)) {
         *why = base + ".trellis has a last dimension of " + std::to_string(m) +
                ": not 16 K for a rate in 1/8 steps up to 8";
         return RAD_E_FORMAT;
@@ -751,10 +753,10 @@ int trellis_m(exl3::Source* s, const std::string& base, int64_t k, int64_t n, ex
 }
 
 /* m of one row-sliced projection's trellis (I16 [k/16, n_src/16, m], covering [row_lo, row_lo + n)). */
-int trellis_m_slice(exl3::Source* s, const std::string& base, int64_t k, int64_t row_lo,
-                    int64_t n, int64_t expect_rows, exl3::Tensor* t, std::string* why) {
+int trellis_m_slice(ktq::Source* s, const std::string& base, int64_t k, int64_t row_lo,
+                    int64_t n, int64_t expect_rows, ktq::Tensor* t, std::string* why) {
     if (row_lo < 0 || n <= 0 || row_lo > std::numeric_limits<int64_t>::max() - n ||
-        row_lo % EXL3_HAD != 0 || n % EXL3_HAD != 0 || k <= 0 || k % 16 != 0) {
+        row_lo % KTQ_HAD != 0 || n % KTQ_HAD != 0 || k <= 0 || k % 16 != 0) {
         *why = base + ": invalid row slice [" + std::to_string(row_lo) + ", +" +
                std::to_string(n) + ") for k=" + std::to_string(k);
         return RAD_E_SHAPE;
@@ -773,7 +775,7 @@ int trellis_m_slice(exl3::Source* s, const std::string& base, int64_t k, int64_t
         return RAD_E_FORMAT;
     }
     const int64_t m = t->shape[2];
-    if (m > 1000 || !exl3i_rate_ok((int)m)) {
+    if (m > 1000 || !ktqi_rate_ok((int)m)) {
         *why = base + ".trellis has a last dimension of " + std::to_string(m) +
                ": not 16 K for a rate in 1/8 steps up to 8";
         return RAD_E_FORMAT;
@@ -801,12 +803,12 @@ std::string part_base(const char* prefix, const Name& nm, int i) {
  * expert, so the cross-expert half holds exactly when the recipe names rate=: the op.m check below
  * then turns any expert off the recipe's rate into a refusal. Without rate= the source's rates pass
  * expert by expert, mixed across experts as they please. */
-int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::Source* s,
+int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, ktq::Source* s,
               const char* prefix, int* m, std::string* why) {
     const int n_part = nm.part[1] ? 2 : 1;
     *m = -1;
     if (nm.qkvfg_split) {
-        if (w->rows % (5 * EXL3_HAD) != 0) {
+        if (w->rows % (5 * KTQ_HAD) != 0) {
             *why = "attn_qkvfg needs rows divisible by 5 * 128";
             return RAD_E_SHAPE;
         }
@@ -816,34 +818,34 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
         for (int i = 0; i < 3; ++i) {
             const std::string base = prefix[0] ? std::string(prefix) + "." + pnames[i]
                                                : std::string(pnames[i]);
-            exl3::Tensor t;
+            ktq::Tensor t;
             const int mm = trellis_m(s, base, w->cols, prows[i], &t, why);
             if (mm < 0) return mm;
             if (*m >= 0 && *m != mm) {
                 char a[16], b[16];
                 *why = "attn_qkvfg parts have mismatched rates K=" +
-                       std::string(exl3i_rate_str(*m, a)) + " and K=" + exl3i_rate_str(mm, b);
+                       std::string(ktqi_rate_str(*m, a)) + " and K=" + ktqi_rate_str(mm, b);
                 return RAD_E_DTYPE;
             }
             *m = mm;
         }
     } else if (nm.slice) {
         if (n_part != 1) return RAD_E_INVAL;
-        exl3::Tensor t;
+        ktq::Tensor t;
         const int mm = trellis_m_slice(s, part_base(prefix, nm, 0), w->cols,
                                        nm.row_lo, w->rows, nm.expect_rows, &t, why);
         if (mm < 0) return mm;
         *m = mm;
     } else {
         for (int i = 0; i < n_part; ++i) {
-            exl3::Tensor t;
+            ktq::Tensor t;
             const int mm = trellis_m(s, part_base(prefix, nm, i), w->cols,
                                      n_part == 2 ? w->rows / 2 : w->rows, &t, why);
             if (mm < 0) return mm;
             if (*m >= 0 && *m != mm) {
                 char a[16], b[16];
-                *why = "a stacked weight's parts are K=" + std::string(exl3i_rate_str(*m, a)) +
-                       " and K=" + exl3i_rate_str(mm, b);
+                *why = "a stacked weight's parts are K=" + std::string(ktqi_rate_str(*m, a)) +
+                       " and K=" + ktqi_rate_str(mm, b);
                 return RAD_E_DTYPE;
             }
             *m = mm;
@@ -851,8 +853,8 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
     }
     if (op.m > 0 && op.m != *m) {
         char a[16], b[16];
-        *why = std::string("is K=") + exl3i_rate_str(*m, a) + " in the source; the recipe says "
-               "rate=" + exl3i_rate_str(op.m, b);
+        *why = std::string("is K=") + ktqi_rate_str(*m, a) + " in the source; the recipe says "
+               "rate=" + ktqi_rate_str(op.m, b);
         return RAD_E_DTYPE;
     }
     return RAD_OK;
@@ -860,7 +862,7 @@ int resolve_i(const RadQuantWeight* w, const Name& nm, const OptsI& op, exl3::So
 
 /* The shared front of encoding / quantize: name, options, source, stamp, prefix, rate. */
 int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI* op,
-            exl3::Source** s, char* prefix, size_t np, int* m) {
+            ktq::Source** s, char* prefix, size_t np, int* m) {
     if (!w || !nm || !op || !s || !prefix || !m) return RAD_E_INVAL;
     std::string why;
     if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
@@ -873,14 +875,14 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
         say(w->name, "rows=r16: the experts' rows are natural (the R16 order is the output head's)");
         return RAD_E_UNSUPPORTED;
     }
-    if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % EXL3_HAD ||
-        w->cols % EXL3_HAD || (nm->stacked && w->rows % (2 * EXL3_HAD))) {
+    if (w->rank != 2 || w->rows <= 0 || w->cols <= 0 || w->rows % KTQ_HAD ||
+        w->cols % KTQ_HAD || (nm->stacked && w->rows % (2 * KTQ_HAD))) {
         say(w->name, "a [" + std::to_string(w->rows) + ", " + std::to_string(w->cols) +
-                     "] weight: EXL3 needs rows and columns in 128s (both rotations), a stacked "
+                     "] weight: KTQ needs rows and columns in 128s (both rotations), a stacked "
                      "gate_up's halves too");
         return RAD_E_SHAPE;
     }
-    *s = exl3::Source::open(op->src, &why);
+    *s = ktq::Source::open(op->src, &why);
     if (!*s) { say(w->name, why); return RAD_E_FORMAT; }
     if (!stamp_agrees(*s, op->cb, op->strict_stamp, &why)) { say(w->name, why); return RAD_E_DTYPE; }
     if (op->r16 && (nm->stacked || w->rows % 128)) {
@@ -906,13 +908,13 @@ int encoding_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding*
     try {
         Name nm;
         OptsI op;
-        exl3::Source* s = nullptr;
+        ktq::Source* s = nullptr;
         char prefix[192];
         int m = -1;
         const int st = front_i(o, n_o, w, &nm, &op, &s, prefix, sizeof prefix, &m);
         if (st != RAD_OK) return st;
-        return op.r16 ? exl3i_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
-                      : exl3i_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
+        return op.r16 ? ktqi_encoding_make_r16(m, op.cb, nm.stacked, w->rows, w->cols, out)
+                      : ktqi_encoding_make(m, op.cb, nm.stacked, w->rows, w->cols, out);
     } catch (const std::bad_alloc&) {
         return RAD_E_NOMEM;
     }
@@ -923,7 +925,7 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     try {
     Name nm;
     OptsI op;
-    exl3::Source* s = nullptr;
+    ktq::Source* s = nullptr;
     char prefix[192];
     int m = -1;
     std::string why;
@@ -936,38 +938,38 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     if (st != RAD_OK) return st;
     const int n_part = nm.part[1] ? 2 : 1;
     if (nm.slice && n_part != 1) return RAD_E_INVAL;
-    if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
-        !planes[EXL3I_PLANE_SVH] || (n_part == 2 && !planes[EXL3I_PLANE_SUH1]))
+    if (!planes || !planes[KTQI_PLANE_RECORD] || !planes[KTQI_PLANE_SUH] ||
+        !planes[KTQI_PLANE_SVH] || (n_part == 2 && !planes[KTQI_PLANE_SUH1]))
         return RAD_E_INVAL;
     if (nm.qkvfg_split) {
-        if (w->rows % (5 * EXL3_HAD) != 0) return RAD_E_SHAPE;
+        if (w->rows % (5 * KTQ_HAD) != 0) return RAD_E_SHAPE;
         const int64_t u = w->rows / 5;
-        const int64_t k = w->cols, rw = exl3i_row_words(k, m), tw = m / 2;
+        const int64_t k = w->cols, rw = ktqi_row_words(k, m), tw = m / 2;
         const char* const pnames[3] = { nm.alt[0], nm.alt[1], nm.alt[2] };
         const int64_t prows[3] = { 3 * u, u, u };
         const int64_t row_offs[3] = { 0, 3 * u, 4 * u };
-        uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
-        uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
+        uint32_t* rec = static_cast<uint32_t*>(planes[KTQI_PLANE_RECORD]);
+        uint16_t* svh = static_cast<uint16_t*>(planes[KTQI_PLANE_SVH]);
         std::vector<uint16_t> suh_tmp((size_t)k);
         for (int i = 0; i < 3; ++i) {
             const std::string base = prefix[0] ? std::string(prefix) + "." + pnames[i]
                                                : std::string(pnames[i]);
-            exl3::Tensor t;
+            ktq::Tensor t;
             const int tm = trellis_m(s, base, k, prows[i], &t, &why);
             if (tm != m) { say(w->name, why); return tm < 0 ? tm : RAD_E_FORMAT; }
-            exl3::Tensor b;
+            ktq::Tensor b;
             const int bf = s->find(base + ".bias", &b, &why);
             if (bf != 0) {
-                say(w->name, bf < 0 ? why : base + " has a .bias; the EXL3 linears have none");
+                say(w->name, bf < 0 ? why : base + " has a .bias; the KTQ linears have none");
                 return bf < 0 ? RAD_E_IO : RAD_E_UNSUPPORTED;
             }
             if (i == 0) {
-                const int fs = fetch(s, base + ".suh", "F16", {k}, planes[EXL3I_PLANE_SUH], &why);
+                const int fs = fetch(s, base + ".suh", "F16", {k}, planes[KTQI_PLANE_SUH], &why);
                 if (fs != RAD_OK) { say(w->name, why); return fs; }
             } else {
                 const int fs = fetch(s, base + ".suh", "F16", {k}, suh_tmp.data(), &why);
                 if (fs != RAD_OK) { say(w->name, why); return fs; }
-                if (std::memcmp(suh_tmp.data(), planes[EXL3I_PLANE_SUH],
+                if (std::memcmp(suh_tmp.data(), planes[KTQI_PLANE_SUH],
                                 (size_t)k * sizeof(uint16_t)) != 0) {
                     say(w->name, "qkv_proj, f_proj, and g_proj have different suh scales; "
                                  "use attn_qkv + attn_fg or re-quantize attention.qkvfg_proj with one suh");
@@ -1003,23 +1005,23 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         }
         return RAD_OK;
     }
-    const int64_t k = w->cols, n = w->rows / n_part, rw = exl3i_row_words(k, m), tw = m / 2;
-    uint32_t* rec = static_cast<uint32_t*>(planes[EXL3I_PLANE_RECORD]);
-    uint16_t* svh = static_cast<uint16_t*>(planes[EXL3I_PLANE_SVH]);
+    const int64_t k = w->cols, n = w->rows / n_part, rw = ktqi_row_words(k, m), tw = m / 2;
+    uint32_t* rec = static_cast<uint32_t*>(planes[KTQI_PLANE_RECORD]);
+    uint16_t* svh = static_cast<uint16_t*>(planes[KTQI_PLANE_SVH]);
     for (int i = 0; i < n_part; ++i) {
         const std::string base = part_base(prefix, nm, i);
-        exl3::Tensor t;
+        ktq::Tensor t;
         const int tm = nm.slice
             ? trellis_m_slice(s, base, k, nm.row_lo, n, nm.expect_rows, &t, &why)
             : trellis_m(s, base, k, n, &t, &why);   /* a failed lookup keeps its own class, so the caller sees it */
         if (tm != m) { say(w->name, why); return tm < 0 ? tm : RAD_E_FORMAT; }
-        exl3::Tensor b;
+        ktq::Tensor b;
         const int bf = s->find(base + ".bias", &b, &why);
         if (bf != 0) {
-            say(w->name, bf < 0 ? why : base + " has a .bias; the EXL3 linears have none");
+            say(w->name, bf < 0 ? why : base + " has a .bias; the KTQ linears have none");
             return bf < 0 ? RAD_E_IO : RAD_E_UNSUPPORTED;
         }
-        void* suh = planes[i == 0 ? EXL3I_PLANE_SUH : EXL3I_PLANE_SUH1];
+        void* suh = planes[i == 0 ? KTQI_PLANE_SUH : KTQI_PLANE_SUH1];
         const int fs = fetch(s, base + ".suh", "F16", {k}, suh, &why);
         if (fs != RAD_OK) { say(w->name, why); return fs; }
         const int64_t nt_src = t.shape[1];
@@ -1066,7 +1068,7 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
     }
 }
 
-/* exl3i_decode_rows' status (0, -2 shape, -3 memory) as a RadStatus. */
+/* ktqi_decode_rows' status (0, -2 shape, -3 memory) as a RadStatus. */
 int decode_status(int rc) {
     switch (rc) {
         case 0: return RAD_OK;
@@ -1082,25 +1084,25 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     if (!e) return RAD_E_INVAL;
     int m = 0, cb = 0, stacked = 0, r16 = 0;
     int64_t r = 0, c = 0;
-    const int st = exl3i_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
+    const int st = ktqi_encoding_read_r16(e, &m, &cb, &stacked, &r, &c, &r16);
     if (st != RAD_OK) return st;
     if (w && (w->rows != r || w->cols != c)) return RAD_E_SHAPE;
-    if (!planes || !planes[EXL3I_PLANE_RECORD] || !planes[EXL3I_PLANE_SUH] ||
-        !planes[EXL3I_PLANE_SVH] || (stacked && !planes[EXL3I_PLANE_SUH1]))
+    if (!planes || !planes[KTQI_PLANE_RECORD] || !planes[KTQI_PLANE_SUH] ||
+        !planes[KTQI_PLANE_SVH] || (stacked && !planes[KTQI_PLANE_SUH1]))
         return RAD_E_INVAL;
     if (r <= 0 || c <= 0 || r % 128 != 0 || c % 128 != 0 || (stacked && r % 256 != 0) ||
         row0 < 0 || rows < 0 || rows > r || row0 > r - rows)
         return RAD_E_SHAPE;
     if (rows == 0) return RAD_OK;
     if (!out) return RAD_E_INVAL;
-    Exl3iView v;
+    KtqiView v;
     std::memset(&v, 0, sizeof v);
     v.rows = r; v.cols = c; v.m = m; v.cb = cb;
-    v.record = static_cast<const uint32_t*>(planes[EXL3I_PLANE_RECORD]);
-    v.suh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH]);
-    v.svh = static_cast<const uint16_t*>(planes[EXL3I_PLANE_SVH]);
-    v.suh1 = stacked ? static_cast<const uint16_t*>(planes[EXL3I_PLANE_SUH1]) : nullptr;
-    if (!r16) return decode_status(exl3i_decode_rows(&v, row0, rows, out));
+    v.record = static_cast<const uint32_t*>(planes[KTQI_PLANE_RECORD]);
+    v.suh = static_cast<const uint16_t*>(planes[KTQI_PLANE_SUH]);
+    v.svh = static_cast<const uint16_t*>(planes[KTQI_PLANE_SVH]);
+    v.suh1 = stacked ? static_cast<const uint16_t*>(planes[KTQI_PLANE_SUH1]) : nullptr;
+    if (!r16) return decode_status(ktqi_decode_rows(&v, row0, rows, out));
     /* Logical (vocabulary) row lv is stored row
      * s = (lv % e8) / 16 * 128 + (lv / e8) * 16 + (lv % 16) with e8 = r / 8.
      * Iterate stored 128-row blocks b = 0..r/128-1 so every needed block is decoded once
@@ -1119,7 +1121,7 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
             if (lo < row_end && lo + 16 > row0) { need = true; break; }
         }
         if (!need) continue;
-        const int rc = decode_status(exl3i_decode_rows(&v, b * 128, 128, blk.data()));
+        const int rc = decode_status(ktqi_decode_rows(&v, b * 128, 128, blk.data()));
         if (rc != RAD_OK) return rc;
         for (int64_t stripe = 0; stripe < 8; ++stripe) {
             const int64_t lo = stripe * e8 + b * 16;
@@ -1140,17 +1142,26 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     }
 }
 
-const RadQuantizerInfo kQuant[] = {{
-    kNameI,
-    "imports EXL3-V3 trellises (any rate in 1/8 steps, mad) from src=DIR (an EXL3-V3 quantizer "
-    "level, exllamav3's layout) into the exl3i encoding; decodes for the oracle",
-    kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
-    encoding_i, row_block, quantize_i, decode_i,
-}};
+const RadQuantizerInfo kQuant[] = {
+    {
+        kNameI,
+        "imports KTQ trellises (any rate in 1/8 steps, mad) from src=DIR (an exllamav3-layout "
+        "level directory) into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
+        kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
+        encoding_i, row_block, quantize_i, decode_i,
+    },
+    {
+        kLegacyNameI,
+        "deprecated recipe alias for ktqi (removed in r0.9.0): imports trellises from src=DIR "
+        "into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
+        kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
+        encoding_i, row_block, quantize_i, decode_i,
+    },
+};
 
 const RadPluginInfo kInfo = {
-    RAD_PLUGIN_QUANT, "exl3quant", "0.3.0",
-    "the exl3i quantiser: EXL3-V3 levels imported from an exllamav3-layout directory (any rate in "
+    RAD_PLUGIN_QUANT, "ktqquant", "0.4.0",
+    "the ktqi quantiser: KTQ levels imported from an exllamav3-layout directory (any rate in "
     "1/8 steps, codebook mad)", "host",
 };
 
@@ -1159,5 +1170,7 @@ const RadPluginInfo kInfo = {
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
-extern "C" int rad_quant_count(void) { return 1; }
-extern "C" const RadQuantizerInfo* rad_quant_at(int i) { return i == 0 ? &kQuant[0] : nullptr; }
+extern "C" int rad_quant_count(void) { return (int)(sizeof kQuant / sizeof kQuant[0]); }
+extern "C" const RadQuantizerInfo* rad_quant_at(int i) {
+    return i >= 0 && i < rad_quant_count() ? &kQuant[i] : nullptr;
+}

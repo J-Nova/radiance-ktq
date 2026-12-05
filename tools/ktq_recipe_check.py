@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""exl3_recipe_check.py -- check an exl3 recipe against a level directory and a checkpoint.
+"""ktq_recipe_check.py -- check an ktq recipe against a level directory and a checkpoint.
 
 Reads the level's and the checkpoint's model.safetensors.index.json, expands each recipe rule to
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
@@ -34,8 +34,8 @@ NH_BASE_PRES = ("language_model.backbone", "backbone")
 NH_HEADS = ("language_model.lm_head", "lm_head")
 RICURSIVE_PRE = "model.layers"
 
-# exl3i stems -> level projection names (plugins/exl3quant/exl3_quant.cpp).
-EXL3_STEMS = {
+# ktqi stems -> level projection names (plugins/ktqquant/ktq_quant.cpp).
+KTQ_STEMS = {
     "attn_qg":           ["self_attn.q_proj"],
     "attn_k":            ["self_attn.k_proj"],
     "attn_v":            ["self_attn.v_proj"],
@@ -51,7 +51,7 @@ EXL3_STEMS = {
     "ssm_out":           ["linear_attn.out_proj"],
     "ssm_ab":            ["linear_attn.in_proj_ab"],
 }
-EXL3_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output",
+KTQ_STEMS_MTP = ("attn_qg", "attn_k", "attn_v", "attn_output",
                   "ffn_gate_up", "ffn_gate", "ffn_up", "ffn_down",
                   "ffn_gate_up_shexp", "ffn_down_shexp")
 MTP_MLP_PROJS = {
@@ -61,7 +61,7 @@ MTP_MLP_PROJS = {
     "mtp.mlp_down.weight":    ["mtp.layers.0.mlp.down_proj"],
 }
 
-EXL3_STEMS_HY4 = {
+KTQ_STEMS_HY4 = {
     "attn_q_a":          ["self_attn.q_a_proj"],
     "attn_q_b":          ["self_attn.q_b_proj"],
     "attn_q_nope":       ["self_attn.q_b_proj"],
@@ -80,7 +80,7 @@ EXL3_STEMS_HY4 = {
     "ffn_latent_out":    ["mlp.routed_expert_up_proj"],
 }
 
-EXL3_STEMS_LING = {
+KTQ_STEMS_LING = {
     "attn_qkvfg":        ["attention.qkvfg_proj", "attention.qkv_proj",
                           "attention.f_proj", "attention.g_proj"],
     "attn_qkv":          ["attention.qkv_proj"],
@@ -98,7 +98,7 @@ EXL3_STEMS_LING = {
     "ffn_down_shexp":    ["mlp.shared_experts.down_proj", "mlp.shared_expert.down_proj"],
 }
 
-EXL3_STEMS_NEMOTRONH = {
+KTQ_STEMS_NEMOTRONH = {
     "ssm_in_z":       ["mixer.in_proj_z", "mixer.in_proj"],
     "ssm_in_xbc":     ["mixer.in_proj_xbc", "mixer.in_proj"],
     "ssm_dt":         ["mixer.in_proj_dt", "mixer.in_proj"],
@@ -115,7 +115,7 @@ EXL3_STEMS_NEMOTRONH = {
     "ffn_down_shexp": ["mixer.shared_experts.down_proj"],
 }
 
-EXL3_STEMS_RICURSIVE = {
+KTQ_STEMS_RICURSIVE = {
     "attn_q":      ["self_attn.q_proj"],
     "attn_k":      ["self_attn.k_proj"],
     "attn_v":      ["self_attn.v_proj"],
@@ -129,7 +129,7 @@ EXL3_STEMS_RICURSIVE = {
     "ffn_down":    ["mlp.down_proj"],
 }
 
-EXL3_STEMS_GEMMA4 = {
+KTQ_STEMS_GEMMA4 = {
     "attn_q":      ["self_attn.q_proj"],
     "attn_k":      ["self_attn.k_proj"],
     "attn_v":      ["self_attn.v_proj"],
@@ -144,22 +144,22 @@ EXL3_STEMS_GEMMA4 = {
     "ple_proj":    ["per_layer_projection"],
 }
 
-EXL3_EXPERTS = {
+KTQ_EXPERTS = {
     "ffn_gate_up_exps": ["mlp.experts.*.gate_proj", "mlp.experts.*.up_proj"],
     "ffn_down_exps":    ["mlp.experts.*.down_proj"],
 }
 
-EXL3_EXPERTS_GEMMA4 = {
+KTQ_EXPERTS_GEMMA4 = {
     "ffn_gate_up_exps": ["experts.*.gate_proj", "experts.*.up_proj"],
     "ffn_down_exps":    ["experts.*.down_proj"],
 }
 
-EXL3_EXPERTS_NEMOTRONH = {
+KTQ_EXPERTS_NEMOTRONH = {
     "ffn_up_exps":   ["mixer.experts.*.up_proj"],
     "ffn_down_exps": ["mixer.experts.*.down_proj"],
 }
 
-# rtn / cast mappings -> checkpoint tensor names (qwen35_exl3, bailing_exl3, nemotronh_exl3).
+# rtn / cast mappings -> checkpoint tensor names (qwen35_ktq, bailing_ktq, nemotronh_ktq).
 CKPT_MAP = {
     "token_embd.weight":         ["model.language_model.embed_tokens.weight"],
     "output_norm.weight":        ["model.language_model.norm.weight"],
@@ -412,7 +412,7 @@ CKPT_MAP_MTP = {
     "mtp.pre_fc_norm_embedding.weight": ["mtp.pre_fc_norm_embedding.weight"],
 }
 
-# DFlash / DFlash2 drafter weights (rad_block_dflash2.h, rad_block_dflash1_exl3.h).
+# DFlash / DFlash2 drafter weights (rad_block_dflash2.h, rad_block_dflash1_ktq.h).
 CKPT_MAP_DFLASH = {
     "dflash.fc.weight":          ["draft.fc.weight"],
     "dflash.hidden_norm.weight": ["draft.hidden_norm.weight"],
@@ -481,7 +481,7 @@ CKPT_MAP_VIT_DS = {
     "fc2.bias":    ["model.visual.deepstack_merger_list.*.linear_fc2.bias"],
 }
 
-# C-RADIO vision/video tower weights (plugins/nemotronh_exl3/radio.h).
+# C-RADIO vision/video tower weights (plugins/nemotronh_ktq/radio.h).
 CKPT_MAP_RADIO = {
     "v.patch.weight": [
         "vision_model.radio_model.model.patch_generator.video_embedder.weight",
@@ -508,7 +508,7 @@ CKPT_MAP_RADIO_BLK = {
     "fc2.bias":     ["vision_model.radio_model.model.blocks.*.mlp.fc2.bias"],
 }
 
-# LiLiCorr correlator weights (plugins/nemotronh_exl3/rad_block_lilicorr_exl3.h).
+# LiLiCorr correlator weights (plugins/nemotronh_ktq/rad_block_lilicorr_ktq.h).
 CKPT_MAP_LILICORR = {
     "dflash.lili.token_proj.weight":   ["draft.lilicorr.token_proj.weight"],
     "dflash.lili.token_proj.bias":     ["draft.lilicorr.token_proj.bias"],
@@ -697,35 +697,35 @@ def parse_recipe(path):
     return lines
 
 
-def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
-    """Return the level tensor-name globs that an exl3i rule reads."""
+def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
+    """Return the level tensor-name globs that an ktqi rule reads."""
     def roles(base):
         return [base + r for r in ROLES]
 
     if layout == "nemotronh":
-        experts_map = EXL3_EXPERTS_NEMOTRONH
+        experts_map = KTQ_EXPERTS_NEMOTRONH
     elif layout == "gemma4":
-        experts_map = EXL3_EXPERTS_GEMMA4
+        experts_map = KTQ_EXPERTS_GEMMA4
     else:
-        experts_map = EXL3_EXPERTS
+        experts_map = KTQ_EXPERTS
     if layout == "nemotronh":
         pres = NH_PRES
-        stems = EXL3_STEMS_NEMOTRONH
+        stems = KTQ_STEMS_NEMOTRONH
     elif layout == "gemma4":
         pres = (PRE,)
-        stems = EXL3_STEMS_GEMMA4
+        stems = KTQ_STEMS_GEMMA4
     elif layout == "hy4":
         pres = (HY4_PRE,)
-        stems = EXL3_STEMS_HY4
+        stems = KTQ_STEMS_HY4
     elif layout == "ricursive":
         pres = (RICURSIVE_PRE,)
-        stems = EXL3_STEMS_RICURSIVE
+        stems = KTQ_STEMS_RICURSIVE
     elif layout == "ling":
         pres = (LING_PRE,)
-        stems = EXL3_STEMS_LING
+        stems = KTQ_STEMS_LING
     else:
         pres = (PRE,)
-        stems = EXL3_STEMS
+        stems = KTQ_STEMS
 
     m = re.fullmatch(r"blk\.(\*|\d+)\.ffn_(gate_up|up|down)_exps\.\*\.weight", pattern)
     if m and ("ffn_%s_exps" % m.group(2)) in experts_map:
@@ -744,7 +744,7 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         sel, stem = m.group(1), m.group(2)
         if sel == "*":
             globs = [g for pr in pres for p in stems[stem] for g in roles(pr + ".*." + p)]
-            if layout == "qwen35" and stem in EXL3_STEMS_MTP:
+            if layout == "qwen35" and stem in KTQ_STEMS_MTP:
                 globs += [g for p in stems[stem] for g in roles("mtp.layers.0." + p)]
             return globs
         if layout == "qwen35" and mtp_layer is not None and int(sel) == mtp_layer:
@@ -768,7 +768,7 @@ def exl3_globs(pattern, layout="qwen35", mtp_layer=None):
         if layout == "nemotronh":
             return [g for h in NH_HEADS for g in roles(h)]
         return roles("lm_head")
-    sys.exit("the exl3i pattern %r is not one the mapping knows" % pattern)
+    sys.exit("the ktqi pattern %r is not one the mapping knows" % pattern)
 
 
 def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
@@ -844,8 +844,8 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
                     return list(CKPT_MAP_HY4[stem])
                 return [g.replace(HY4_PRE + ".*.", "%s.%s." % (HY4_PRE, sel))
                         for g in CKPT_MAP_HY4[stem]]
-            if stem.endswith(".weight") and stem[:-7] in EXL3_STEMS_HY4:
-                projs = EXL3_STEMS_HY4[stem[:-7]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_HY4:
+                projs = KTQ_STEMS_HY4[stem[:-7]]
                 if sel == "*":
                     return [HY4_PRE + ".*." + p + ".weight" for p in projs]
                 return ["%s.%s.%s.weight" % (HY4_PRE, sel, p) for p in projs]
@@ -909,11 +909,11 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
             if mtp_layer is not None and int(sel) == mtp_layer:
                 return list(CKPT_MAP_MTP.get(stem, []))
             return [g.replace(PRE + ".*.", "%s.%s." % (PRE, sel)) for g in CKPT_MAP[stem]]
-        if stem.endswith(".weight") and stem[:-7] in EXL3_STEMS:
-            projs = EXL3_STEMS[stem[:-7]]
+        if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS:
+            projs = KTQ_STEMS[stem[:-7]]
             if sel == "*":
                 globs = [PRE + ".*." + p + ".weight" for p in projs]
-                if stem[:-7] in EXL3_STEMS_MTP:
+                if stem[:-7] in KTQ_STEMS_MTP:
                     globs += ["mtp.layers.0." + p + ".weight" for p in projs]
                 return globs
             if mtp_layer is not None and int(sel) == mtp_layer:
@@ -923,46 +923,47 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
 
 VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe")
-KNOWN_QUANTIZERS = ("exl3i", "rtn", "cast", "gptq", "awq", "copy")
-VALID_EXL3I_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
+KNOWN_QUANTIZERS = ("ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy")
+VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 
 
-def validate_exl3i_opts(recipe, no, opts):
+def validate_ktqi_opts(recipe, no, opts):
     if not opts.get("src"):
-        sys.exit("%s:%d: an exl3i rule needs src=" % (recipe, no))
+        sys.exit("%s:%d: an ktqi rule needs src=" % (recipe, no))
     if opts.get("codebook") != "mad":
-        sys.exit("%s:%d: an exl3i rule needs codebook=mad" % (recipe, no))
-    unknown = set(opts) - VALID_EXL3I_OPTS
+        sys.exit("%s:%d: an ktqi rule needs codebook=mad" % (recipe, no))
+    unknown = set(opts) - VALID_KTQI_OPTS
     if unknown:
-        sys.exit("%s:%d: unknown exl3i option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
+        sys.exit("%s:%d: unknown ktqi option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
     if "rate" in opts:
         raw_rate = opts["rate"]
         try:
             rval = float(raw_rate)
         except ValueError:
-            sys.exit("%s:%d: invalid exl3i rate=%r" % (recipe, no, raw_rate))
+            sys.exit("%s:%d: invalid ktqi rate=%r" % (recipe, no, raw_rate))
         if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
-            sys.exit("%s:%d: invalid exl3i rate=%r (expected 1/8-step value in [1.0, 8.0])" % (recipe, no, raw_rate))
+            sys.exit("%s:%d: invalid ktqi rate=%r (expected 1/8-step value in [1.0, 8.0])" % (recipe, no, raw_rate))
     if "rows" in opts and opts["rows"] not in ("natural", "r16"):
-        sys.exit("%s:%d: invalid exl3i rows=%r (expected natural or r16)" % (recipe, no, opts["rows"]))
+        sys.exit("%s:%d: invalid ktqi rows=%r (expected natural or r16)" % (recipe, no, opts["rows"]))
     if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
-        sys.exit("%s:%d: invalid exl3i strict_stamp=%r (expected 0 or 1)" % (recipe, no, opts["strict_stamp"]))
+        sys.exit("%s:%d: invalid ktqi strict_stamp=%r (expected 0 or 1)" % (recipe, no, opts["strict_stamp"]))
 
 
 def validate_recipe_file(path):
-    """Parse and statically validate syntax, quantizers, and exl3i options in a recipe file."""
+    """Parse and statically validate syntax, quantizers, and ktqi options in a recipe file."""
     rules = parse_recipe(path)
     for no, _pattern, quant, opts in rules:
         if quant not in KNOWN_QUANTIZERS:
             sys.exit("%s:%d: unknown quantizer %r" % (path, no, quant))
-        if quant == "exl3i":
-            validate_exl3i_opts(path, no, opts)
+        if quant in KTQI_QUANTIZERS:
+            validate_ktqi_opts(path, no, opts)
     return rules
 
 
 def parse_cli(argv):
-    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "exl3quant",
-                          "recipes", "ornith-15-35b-a3b-exl3-k4.recipe")
+    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "ktqquant",
+                          "recipes", "ornith-15-35b-a3b-ktq-k4.recipe")
     arch = "auto"
     strict = False
     as_json = False
@@ -997,10 +998,10 @@ def parse_cli(argv):
             validate_only = True
             i += 1
         elif arg in ("-h", "--help"):
-            sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
+            sys.exit("usage: ktq_recipe_check.py [--recipe <recipe>] "
                      "[--arch %s] [--strict] [--json] "
                      "<level directory> <checkpoint directory>\n"
-                     "       exl3_recipe_check.py --validate-only [--json] <recipe>..."
+                     "       ktq_recipe_check.py --validate-only [--json] <recipe>..."
                      % "|".join(VALID_ARCHES))
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
@@ -1023,7 +1024,7 @@ def parse_cli(argv):
             "ckpt": None,
         }
     if len(pos) != 2:
-        sys.exit("usage: exl3_recipe_check.py [--recipe <recipe>] "
+        sys.exit("usage: ktq_recipe_check.py [--recipe <recipe>] "
                  "[--arch %s] [--strict] [--json] "
                  "<level directory> <checkpoint directory>" % "|".join(VALID_ARCHES))
     return {
@@ -1049,10 +1050,10 @@ def main(argv):
         results = []
         for path in cfg["recipes"]:
             rules = validate_recipe_file(path)
-            exl3_rules = sum(1 for _, _, q, _ in rules if q == "exl3i")
-            results.append({"recipe": path, "rules": len(rules), "exl3i_rules": exl3_rules, "ok": True})
+            ktq_rules = sum(1 for _, _, q, _ in rules if q in KTQI_QUANTIZERS)
+            results.append({"recipe": path, "rules": len(rules), "ktqi_rules": ktq_rules, "ok": True})
             if not cfg["as_json"]:
-                print("RECIPE OK: %s (%d rules, %d exl3i)" % (path, len(rules), exl3_rules))
+                print("RECIPE OK: %s (%d rules, %d ktqi)" % (path, len(rules), ktq_rules))
         if cfg["as_json"]:
             print(json.dumps({"ok": True, "recipes": results}, indent=2))
         return 0
@@ -1073,9 +1074,9 @@ def main(argv):
         print("level:      %s (%d tensors)" % (level, len(level_names)))
         print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
     for no, pattern, quant, opts in rules:
-        if quant == "exl3i":
-            validate_exl3i_opts(recipe, no, opts)
-            globs, names, taken, which = exl3_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
+        if quant in KTQI_QUANTIZERS:
+            validate_ktqi_opts(recipe, no, opts)
+            globs, names, taken, which = ktq_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
         elif quant in ("rtn", "cast") or (quant == "gptq" and layout == "hy4"):
             globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
         else:
@@ -1084,7 +1085,7 @@ def main(argv):
                 print("%s:%d: SKIP %s: quantiser %s is not mapped here" % (recipe, no, pattern, quant))
             continue
         count = 0
-        # In Ling mode, KDA layers store attention.g_proj as an EXL3 level tensor (blk.*.attn_gate)
+        # In Ling mode, KDA layers store attention.g_proj as an KTQ level tensor (blk.*.attn_gate)
         # while MLA layers keep BF16 attention.g_proj (blk.*.attn_head_gate); exclude KDA layers
         # from the BF16 attn_head_gate checkpoint match so they are not double-counted.
         skip_head_gate = set()

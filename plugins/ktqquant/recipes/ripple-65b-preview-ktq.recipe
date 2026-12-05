@@ -1,30 +1,30 @@
-# ripple-65b-preview-exl3.recipe -- Ricursive Ripple-65B-Preview (RicursiveForCausalLM)
-# served by ricursive_exl3 over an EXL3-V3 output level <level>.
+# ripple-65b-preview-ktq.recipe -- Ricursive Ripple-65B-Preview (RicursiveForCausalLM)
+# served by ricursive_ktq over an KTQ output level <level>.
 #
-#   tools/exl3_level_stamp.py <level>        # once, if stamp.json is absent
-#   tools/exl3_recipe_check.py \
-#       --recipe plugins/exl3quant/recipes/ripple-65b-preview-exl3.recipe <level> <checkpoint>
+#   tools/ktq_level_stamp.py <level>        # once, if stamp.json is absent
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktqquant/recipes/ripple-65b-preview-ktq.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> [--draft-model <dflash2-checkpoint>] \
-#       --recipe plugins/exl3quant/recipes/ripple-65b-preview-exl3.recipe \
-#       --set quantization_config.quant_method=exl3 \
-#       -o ripple-65b-preview-exl3.rad
+#       --recipe plugins/ktqquant/recipes/ripple-65b-preview-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ripple-65b-preview-ktq.rad
 #
-# Trunk linears and lm_head import EXL3-V3 trellises (codebook mad, natural rows) from <level>.
+# Trunk linears and lm_head import KTQ trellises (codebook mad, natural rows) from <level>.
 # PeriNorms, Q/K head norms, and valres lambda scalars are kept in F32; embeddings stay BF16.
 # When --draft-model is passed, DFlash2 linears use MXFP4 (group=32, scale=e8m0), draft_head uses
-# 2-bit u2 codes, candidate rescoring uses exl3i_rerank directly against EXL3 output.weight at
+# 2-bit u2 codes, candidate rescoring uses ktqi_rerank directly against KTQ output.weight at
 # TP1/TP2/TP4 (saving ~514 MiB vs a duplicate int8 rerank_head), and drafter norms/convs/selectors
 # stay F32/BF16.
 
-# -- EXL3-V3 trunk linears and output head (from <level>, all dims multiples of 128)
-blk.*.attn_q.weight                exl3i  src=<level> codebook=mad
-blk.*.attn_k.weight                exl3i  src=<level> codebook=mad
-blk.*.attn_v.weight                exl3i  src=<level> codebook=mad
-blk.*.attn_gate.weight             exl3i  src=<level> codebook=mad
-blk.*.attn_output.weight           exl3i  src=<level> codebook=mad
-blk.*.ffn_gate_up.weight           exl3i  src=<level> codebook=mad
-blk.*.ffn_down.weight              exl3i  src=<level> codebook=mad
-output.weight                      exl3i  src=<level> codebook=mad
+# -- KTQ trunk linears and output head (from <level>, all dims multiples of 128)
+blk.*.attn_q.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight           ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight           ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight              ktqi  src=<level> codebook=mad
+output.weight                      ktqi  src=<level> codebook=mad
 
 # -- Plain trunk PeriNorms, Q/K norms, valres lambda, and embeddings
 blk.*.attn_norm.weight             cast   dtype=f32

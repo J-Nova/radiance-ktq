@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""exl3_level_stamp.py -- write an exllamav3 level's stamp.json so exl3quant's codebook check bites.
+"""ktq_level_stamp.py -- write an exllamav3 level's stamp.json so ktqquant's codebook check bites.
 
-exllamav3's output level carries no stamp.json: the exl3i reader takes codebook=mad from the recipe and
-cannot tell a level of another codebook from noise (plugins/exl3quant/exl3_quant.cpp, stamp_agrees
+exllamav3's output level carries no stamp.json: the ktqi reader takes codebook=mad from the recipe and
+cannot tell a level of another codebook from noise (plugins/ktqquant/ktq_quant.cpp, stamp_agrees
 returns true when the directory has no stamp). This writes the smallest stamp the reader accepts for
-exl3i's mad, the ourq form -- the last run's args must name codebook "mad" and the constants exl3i's
-(common/exl3import/common/exl3i_decode.h: EXL3I_MAD_A 0xD0474B, EXL3I_MAD_B 0x2545F491) -- so a
+ktqi's mad, the ourq form -- the last run's args must name codebook "mad" and the constants ktqi's
+(common/ktqimport/common/ktqi_decode.h: KTQI_MAD_A 0xD0474B, KTQI_MAD_B 0x2545F491) -- so a
 level stamped otherwise is refused with the stamp's own numbers instead of read. Standard library only,
 CPU only; run it with `python3 -I`.
 """
@@ -40,7 +40,7 @@ def _stamp_num(val):
 
 
 def agrees(stamp):
-    """True when `stamp` is a list whose last run names codebook mad/hash at exl3i's constants."""
+    """True when `stamp` is a list whose last run names codebook mad/hash at ktqi's constants."""
     if not isinstance(stamp, list) or not stamp or not isinstance(stamp[-1], dict):
         return False
     args = stamp[-1].get("args")
@@ -88,9 +88,9 @@ def _check_config(level_dir):
         sys.exit("refusing to stamp %s: config.json is not a JSON object" % level_dir)
     qc = cfg.get("quantization_config")
     qm = qc.get("quant_method") if isinstance(qc, dict) else None
-    if qm != "exl3":
+    if qm not in ("exl3", "ktq"):
         sys.exit(
-            "refusing to stamp %s: config.json quantization_config.quant_method is %r, not 'exl3'"
+            "refusing to stamp %s: config.json quantization_config.quant_method is %r, not 'exl3' or 'ktq'"
             % (level_dir, qm)
         )
 
@@ -119,7 +119,7 @@ def _write_atomic(path, payload):
 
 def main(argv):
     if len(argv) != 2 or not os.path.isdir(argv[1]):
-        sys.exit("usage: exl3_level_stamp.py <exllamav3 level directory>")
+        sys.exit("usage: ktq_level_stamp.py <exllamav3 level directory>")
     level_dir = argv[1]
     _check_config(level_dir)
     path = os.path.join(level_dir, "stamp.json")
@@ -127,15 +127,15 @@ def main(argv):
         try:
             with open(path, encoding="utf-8") as f:
                 if agrees(json.load(f)):
-                    print("exl3_level_stamp: %s already carries the mad stamp" % path)
+                    print("ktq_level_stamp: %s already carries the mad stamp" % path)
                     return 0
         except (OSError, ValueError):
             pass
         sys.exit("refusing to overwrite %s: edit it by hand if it is not the stamp another tool wrote"
                  % path)
-    payload = [{"stamp": "exl3i-mad", "args": {"codebook": "mad", "mad_a": MAD_A, "mad_b": MAD_B}}]
+    payload = [{"stamp": "ktqi-mad", "args": {"codebook": "mad", "mad_a": MAD_A, "mad_b": MAD_B}}]
     _write_atomic(path, payload)
-    print("exl3_level_stamp: wrote %s (codebook mad, a = %d, b = %d, exl3i's)" % (path, MAD_A, MAD_B))
+    print("ktq_level_stamp: wrote %s (codebook mad, a = %d, b = %d, ktqi's)" % (path, MAD_A, MAD_B))
     return 0
 
 

@@ -1,9 +1,9 @@
-# hy4-flash-exl3.recipe -- Tencent Hy4-flash EXL3-V3 routed experts over an exllamav3
-# EXL3-V3 output level <level> and calibration Grams <grams>.
+# hy4-flash-ktq.recipe -- Tencent Hy4-flash KTQ routed experts over an exllamav3
+# KTQ output level <level> and calibration Grams <grams>.
 #
-#   python3 -I tools/exl3_level_stamp.py <level>        # once, before converting
-#   rad-convert <checkpoint> --recipe plugins/exl3quant/recipes/hy4-flash-exl3.recipe \
-#       -o hy4-flash-exl3.rad
+#   python3 -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   rad-convert <checkpoint> --recipe plugins/ktqquant/recipes/hy4-flash-ktq.recipe \
+#       -o hy4-flash-ktq.rad
 #
 # Replace <grams> and <level> with your local paths before running rad-convert.
 
@@ -33,6 +33,6 @@ dfly.correct_gate.weight     rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2
 dfly.correct_up.weight       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 dfly.correct_down.weight     rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
 
-# Routed experts as EXL3-V3 (mad codebook) from <level>
-blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
+# Routed experts as KTQ (mad codebook) from <level>
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad

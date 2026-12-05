@@ -168,8 +168,8 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"exl3i", "rtn", "cast", "gptq", "awq", "copy"}
-VALID_EXL3I_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
+VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 
 
 def validate_example_yaml(path: Path) -> list[str]:
@@ -250,25 +250,25 @@ def validate_recipe_file(path: Path) -> list[str]:
                 continue
             k, v = tok.split("=", 1)
             opts[k] = v
-        if quant == "exl3i":
+        if quant in ("ktqi", "exl3i"):
             if not opts.get("src"):
-                errors.append(f"{path}:{no}: exl3i rule requires non-empty src=")
+                errors.append(f"{path}:{no}: {quant} rule requires non-empty src=")
             if opts.get("codebook") != "mad":
-                errors.append(f"{path}:{no}: exl3i rule requires codebook=mad")
-            unknown = sorted(set(opts) - VALID_EXL3I_OPTS)
+                errors.append(f"{path}:{no}: {quant} rule requires codebook=mad")
+            unknown = sorted(set(opts) - VALID_KTQI_OPTS)
             if unknown:
-                errors.append(f"{path}:{no}: unknown exl3i option(s): {', '.join(unknown)}")
+                errors.append(f"{path}:{no}: unknown {quant} option(s): {', '.join(unknown)}")
             if "rate" in opts:
                 try:
                     rval = float(opts["rate"])
                     if not (1.0 <= rval <= 8.0) or abs(rval * 8.0 - round(rval * 8.0)) > 1e-9:
-                        errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+                        errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
                 except ValueError:
-                    errors.append(f"{path}:{no}: invalid exl3i rate={opts['rate']!r}")
+                    errors.append(f"{path}:{no}: invalid {quant} rate={opts['rate']!r}")
             if "rows" in opts and opts["rows"] not in ("natural", "r16"):
-                errors.append(f"{path}:{no}: invalid exl3i rows={opts['rows']!r}")
+                errors.append(f"{path}:{no}: invalid {quant} rows={opts['rows']!r}")
             if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
-                errors.append(f"{path}:{no}: invalid exl3i strict_stamp={opts['strict_stamp']!r}")
+                errors.append(f"{path}:{no}: invalid {quant} strict_stamp={opts['strict_stamp']!r}")
 
     if rule_count == 0:
         errors.append(f"{path}: recipe contains no rules")
@@ -308,7 +308,10 @@ def main(argv: list[str]) -> int:
             else:
                 raise
 
-    recipe_files = sorted(root.glob("plugins/exl3quant/recipes/*.recipe"))
+    recipe_files = sorted(
+        list(root.glob("plugins/ktqquant/recipes/*.recipe"))
+        + list(root.glob("plugins/exl3quant/recipes/*.recipe"))
+    )
     for path in recipe_files:
         errs = validate_recipe_file(path)
         if errs:
