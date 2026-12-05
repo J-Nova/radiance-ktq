@@ -49,6 +49,7 @@ struct GdnHcKTQ {
         const char* act          = "sigmoid";
         bool        trunk_i8     = false;   /* true: LinearQ (i8a8h); false: KtqDenseWeight / BF16 */
         bool        fused_inz    = false;   /* true: fused ssm_inz [q|k|v|z] + fused BF16 ssm_ab */
+        bool        fused_ab_bf16 = false;  /* pure-KTQ: fused BF16 ssm_ab via map_concat(a, b) */
 
         int64_t k_dim()    const { return n_head_k * head_k; }
         int64_t v_dim()    const { return n_head_v * head_v; }
@@ -129,8 +130,9 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
 
     if (!w.h.x || !w.in || !w.q || !w.k || !w.v || !w.gdec || !w.beta || !w.kkt || !w.o.x)
         return RAD_E_INVAL;
+    const bool bf16_fused_ab = !cfg.trunk_i8 && cfg.ab_rows == 0 && cfg.fused_ab_bf16;
     if (!cfg.fused_inz && !w.z) return RAD_E_INVAL;
-    if (cfg.fused_inz && (!w.ab || !src.in_a || !src.in_b)) return RAD_E_INVAL;
+    if ((cfg.fused_inz || bf16_fused_ab) && (!w.ab || !src.in_a || !src.in_b)) return RAD_E_INVAL;
     if (cfg.n_head_k <= 0 || cfg.head_k <= 0 || cfg.n_head_v <= 0 || cfg.head_v <= 0 ||
         cfg.conv_width <= 0 || cfg.chunk <= 0)
         return RAD_E_INVAL;
@@ -152,7 +154,7 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     const double  q_scale  = 1.0 / std::sqrt((double)cfg.head_k);
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
-    const bool    fused_ab = cfg.ab_rows > 0 || cfg.fused_inz;
+    const bool    fused_ab = cfg.ab_rows > 0 || cfg.fused_inz || bf16_fused_ab;
     const rad_buf z_buf    = cfg.fused_inz ? w.in : w.z;
 
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_conv1d.weight", l), src.conv1d));
@@ -204,10 +206,14 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_qkv.weight", l), src.in_qkv));
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_z.weight", l),   src.in_z));
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_out.weight", l), src.out));
-        if (src.in_a && cfg.ab_rows == 0)
-            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_a.weight", l), src.in_a));
-        if (src.in_b && cfg.ab_rows == 0)
-            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_b.weight", l), src.in_b));
+        if (bf16_fused_ab) {
+            RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l), { src.in_a, src.in_b }));
+        } else {
+            if (src.in_a && cfg.ab_rows == 0)
+                RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_a.weight", l), src.in_a));
+            if (src.in_b && cfg.ab_rows == 0)
+                RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ssm_b.weight", l), src.in_b));
+        }
 
         int64_t qkv_parts[3] = {cfg.k_dim(), cfg.k_dim(), cfg.v_dim()};
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("blk.%d.ssm_qkv.weight", l), conv_dim, g.n_embd,
@@ -219,6 +225,11 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                 std::fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an ktqi weight\n", l);
                 return RAD_E_FORMAT;
             }
+        } else if (bf16_fused_ab) {
+            w_ab = decl_w(b, nm.f("blk.%d.ssm_ab.weight", l), RAD_BF16,
+                          { cfg.ab_dim(), g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
+                          grp_layer(l), 0, { cfg.a_rows, cfg.b_rows });
+            if (!w_ab) return RAD_E_INVAL;
         } else {
             w_a = decl_w(b, nm.f("blk.%d.ssm_a.weight", l), RAD_BF16, {cfg.a_rows, g.n_embd},
                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, grp_layer(l));
@@ -248,16 +259,25 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                                        {&wt_in, &wt_z}, w.aq, w.h.x, 0, 0, 0));
             op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h.x, w.in,
                                   &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
-            op_a = rw(b, RAD_OP(b, "gemm_nt",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.a_rows),
-                                           RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                                RAD_WEIGHTS(w_a)),
-                      {w.h.x}, {w.a});
-            op_b = rw(b, RAD_OP(b, "gemm_nt",
-                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.b_rows),
-                                           RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
-                                RAD_WEIGHTS(w_b)),
-                      {w.h.x}, {w.b});
+            if (bf16_fused_ab) {
+                op_ab = rw(b, RAD_OP(b, "gemm_nt",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("N", cfg.ab_dim()),
+                                                RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                                     RAD_WEIGHTS(w_ab)),
+                           {w.h.x}, {w.ab});
+            } else {
+                op_a = rw(b, RAD_OP(b, "gemm_nt",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.a_rows),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                                    RAD_WEIGHTS(w_a)),
+                          {w.h.x}, {w.a});
+                op_b = rw(b, RAD_OP(b, "gemm_nt",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", cfg.b_rows),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype)),
+                                    RAD_WEIGHTS(w_b)),
+                          {w.h.x}, {w.b});
+            }
             op_z  = decl_ktq_proj(b, g.max_tok, v_dim, g.n_embd, g.dtype, wt_z, w.h.x, w.z,
                                   &aq_in, KtqAq::plane_of({&wt_in, &wt_z}, &wt_z));
         }
@@ -376,7 +396,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     const bool proj_ok = cfg.trunk_i8
                              ? (in_lin.op && out_lin.op &&
                                 (cfg.fused_inz ? (op_ab != 0) : (z_lin.op && op_a && op_b)))
-                             : (op_in && (cfg.ab_rows > 0 ? op_ab != 0 : (op_a && op_b)) &&
+                             : (op_in &&
+                                ((cfg.ab_rows > 0 || bf16_fused_ab) ? op_ab != 0 : (op_a && op_b)) &&
                                 op_z && op_out);
     return (proj_ok && w_conv && w_a_log && w_dt_bias && w_out_norm && op_conv_prep && op_kkt &&
             op_scan && op_gnorm && op_conv_update && op_recur)
@@ -412,6 +433,8 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const 
         issue_ktq_proj(c, op_in, T, wt_in, w.h.x, w.in, aqi);
         if (cfg.ab_rows > 0) {
             issue_ktq_proj(c, op_ab, T, wt_ab, w.h.x, w.ab, aqi);
+        } else if (cfg.fused_ab_bf16) {
+            RAD_ISSUE(c, op_ab, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
         } else {
             RAD_ISSUE(c, op_a, brows(w.h.x, T), RAD_W(w_a), brows(w.a, T));
             RAD_ISSUE(c, op_b, brows(w.h.x, T), RAD_W(w_b), brows(w.b, T));
@@ -429,9 +452,10 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const 
         return cfg.fused_inz ? bcol_at(w.in, r0, in_w, conv_dim, v_dim, rn)
                              : brow_slice(w.z, r0, rn, v_dim);
     };
-    const int64_t av0 = cfg.fused_inz ? 0 : g.rank * cfg.a_rows;
-    const int64_t bv0 = cfg.fused_inz ? cfg.a_rows : cfg.n_head_v_all + g.rank * cfg.b_rows;
-    const bool    fused_ab = cfg.ab_rows > 0 || cfg.fused_inz;
+    const bool    sharded_ab = cfg.fused_inz || (!cfg.trunk_i8 && cfg.ab_rows == 0 && cfg.fused_ab_bf16);
+    const int64_t av0 = sharded_ab ? 0 : g.rank * cfg.a_rows;
+    const int64_t bv0 = sharded_ab ? cfg.a_rows : cfg.n_head_v_all + g.rank * cfg.b_rows;
+    const bool    fused_ab = cfg.ab_rows > 0 || sharded_ab;
     auto ga = [&](int64_t n) {
         return fused_ab ? bcol(w.ab, av0, cfg.a_rows, n) : brows(w.a, n);
     };

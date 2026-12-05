@@ -288,7 +288,7 @@ struct Model {
     ActQ             a_eff{}, a_sff{};
     rad_buf          b_sgate = 0, b_sgu = 0, b_sout = 0;
 #endif
-    rad_buf          b_hout = 0, b_logits = 0;
+    rad_buf          b_h_out = 0, b_hout = 0, b_logits = 0;
     rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_hout = 0;
 
     /* DFlash2 block-diffusion drafter state and trunk stream taps. */
@@ -297,6 +297,7 @@ struct Model {
     enum { MAX_TAPS = 8 };
     int              n_taps = 0;
     int              tap_layer[MAX_TAPS] = {};
+    bool             has_tail_tap = false;
     rad_buf          b_dfsrc = 0;          /* [T, n_taps * n_embd] */
     rad_op           op_tap = 0;           /* cast copy into column slice of b_dfsrc */
 
@@ -313,7 +314,7 @@ struct Model {
     std::vector<Layer>    layers;
 
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
-    rad_op op_gather = 0, op_logits = 0;
+    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
 };
 
 static Model g_model[MAX_SLOTS];
@@ -365,6 +366,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
     }
     dc.short_block = 1;
+    dc.fuse_norm_q = ktq_fuse_on(KTQ_FUSE_ADDNORM);
     dc.prefetch    = (m.g.world > 1 && !ctx->weight_prefetch_off) ? kMlpPrefetchBytes : 0;
     dc.n_taps      = m.n_taps;
     dc.block       = ctx->max_spec + 1;
@@ -1054,6 +1056,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 #endif
+    /* Pure-KTQ GDN BF16 ssm_ab concat probe:
+     * - Existing container with blk.<l>.ssm_ab.weight (plain BF16): use fused BF16 ssm_ab.
+     * - Existing container with blk.<l>.ssm_a.weight (split): stay split for backward compat.
+     * - New conversion (rad-convert, neither present): default to fused BF16 ssm_ab. */
+    if (!m.trunk_i8 && n_linear > 0) {
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            if (is_full[(size_t)l]) continue;
+            const char* ab_wn = nm.f("blk.%lld.ssm_ab.weight", (long long)l);
+            const char* a_wn  = nm.f("blk.%lld.ssm_a.weight",  (long long)l);
+            RadEncoding enc{};
+            if (weight_enc(b, ab_wn, &enc)) {
+                m.gcfg.fused_ab_bf16 = !ktqi_encoding_is(&enc);
+            } else if (weight_enc(b, a_wn, &enc)) {
+                m.gcfg.fused_ab_bf16 = false;
+            } else {
+                m.gcfg.fused_ab_bf16 = true;
+            }
+            break;
+        }
+    }
 
     /* ---- Embeddings and LM head. */
     const bool tied = meta_int_q4(meta, "tie_word_embeddings", 0) != 0;
@@ -1139,6 +1161,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.n_taps = parse_layer_ids(ids, g.n_layer, m.tap_layer, Model::MAX_TAPS);
         }
         if (m.n_taps > 0) {
+            for (int t = 0; t < m.n_taps; ++t)
+                if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
             m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                {T, (int64_t)m.n_taps * g.n_embd});
             m.op_tap = rw(b, RAD_OP(b, "cast",
@@ -1209,14 +1233,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     if (n_linear > 0) {
         const int64_t in_cols = m.gcfg.fused_inz ? (conv_dim + v_dim) : conv_dim;
+        const bool fused_ab   = m.gcfg.fused_inz || m.gcfg.fused_ab_bf16;
         m.b_gin   = decl_b(b, nm.f("gdn_in"),   g.act_dtype, {T, in_cols});
-        if (m.gcfg.fused_inz) {
+        if (fused_ab) {
             m.b_gab = decl_b(b, nm.f("gdn_ab"), g.act_dtype, {T, m.gcfg.ab_dim()});
         } else {
             m.b_ga = decl_b(b, nm.f("gdn_a"), g.act_dtype, {T, m.gcfg.a_rows});
             m.b_gb = decl_b(b, nm.f("gdn_b"), g.act_dtype, {T, m.gcfg.b_rows});
-            m.b_gz = decl_b(b, nm.f("gdn_z"), g.act_dtype, {T, v_dim});
         }
+        if (!m.gcfg.fused_inz)
+            m.b_gz = decl_b(b, nm.f("gdn_z"), g.act_dtype, {T, v_dim});
         m.b_gq    = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
         m.b_gk    = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
         m.b_gv    = decl_b(b, nm.f("gdn_v"),    g.act_dtype, {T, m.gcfg.n_head_v, m.gcfg.head_v});
@@ -1229,7 +1255,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.a_go.q8_fed = true;
             m.a_go.q8_rot = m.trunk_rot;
         }
-        if (!m.b_gin || (m.gcfg.fused_inz ? !m.b_gab : (!m.b_ga || !m.b_gb || !m.b_gz)) ||
+        if (!m.b_gin || (!m.gcfg.fused_inz && !m.b_gz) ||
+            (fused_ab ? !m.b_gab : (!m.b_ga || !m.b_gb)) ||
             !m.b_gq || !m.b_gk || !m.b_gv || !m.b_gdec || !m.b_gbeta || !m.b_gkkt || !m.a_go.x)
             return RAD_E_INVAL;
     }
@@ -1568,6 +1595,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* ---- Sparse prefill gather of wide stream before output_hc (when no tail tap). */
+    if (!m.has_tail_tap) {
+        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
+        if (!m.b_h_out) return RAD_E_INVAL;
+        m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                           {m.b_h}, {m.b_h_out});
+        if (!m.op_gather_h) return RAD_E_INVAL;
+    }
+
     /* ---- Final hyper_connection_mixer (collapses wide stream into [T, n_embd]). */
     {
         HyperConn::Config mc = m.hccfg;
@@ -1585,6 +1624,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mixs.mix_up   = nm.ckpt("model.language_model.hyper_connection_mixer."
                                 "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+    }
+    if (m.op_gather_h) {
+        RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
+        RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
     }
 
     m.op_gather = rw(b, RAD_OP(b, "gather_rows",
@@ -1604,6 +1647,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         {m.b_hout}, {m.b_logits});
     }
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
+    /* op_logits reads m.a_x.x directly when op_gather is bypassed on identity decode steps. */
+    RAD_ARCH_TRY(rad_op_reads(b, m.op_logits, &m.a_x.x, 1));
 
     /* ---- Optional DFlash2 block-diffusion drafter (replaces native MTP when packed). */
     if (m.n_taps > 0) {
@@ -1862,22 +1907,54 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.proj.step(c, batch, 0, T);
     }
 
-    m.mixer.read_pieces(c, T);
-    for (int t = 0; t < m.n_taps; ++t) {
-        if (m.tap_layer[t] + 1 != (int)m.layers.size()) continue;
-        RAD_ISSUE(c, m.op_tap, brows(m.a_x.x, T),
-                  bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+    const bool sparse_tail =
+        !m.has_tail_tap && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
+    const bool skip_mixer = !m.has_tail_tap && batch->n_out <= 0;
+    const bool tail_identity =
+        batch->n_out == T && !batch->score_only &&
+        (T == 1 || batch->phase == RAD_PHASE_DECODE);
+
+    rad_buf logits_in = m.b_hout;
+    if (sparse_tail) {
+        const int64_t HN = m.hccfg.hc * g.n_embd;
+        RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_h_out, batch->n_out));
+        const int64_t piece  = m.mixer.c.read_rows;
+        const int64_t step_n = (piece > 0 && batch->n_out > piece) ? piece : batch->n_out;
+        for (int64_t r0 = 0; r0 < batch->n_out; r0 += step_n) {
+            const int64_t rn = (batch->n_out - r0) < step_n ? (batch->n_out - r0) : step_n;
+            RAD_ISSUE_N(c, m.mixer.op_read, rn,
+                        brow_slice(m.b_h_out, r0, rn, HN),
+                        RAD_W(m.mixer.w_norm), RAD_W(m.mixer.w_down), RAD_W(m.mixer.w_up),
+                        RAD_NONE,
+                        brow_slice(m.b_hout, r0, rn, g.n_embd),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        }
+    } else if (!skip_mixer) {
+        m.mixer.read_pieces(c, T);
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] + 1 != (int)m.layers.size()) continue;
+            RAD_ISSUE(c, m.op_tap, brows(m.a_x.x, T),
+                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+        }
+        if (batch->n_out > 0) {
+            if (tail_identity) {
+                logits_in = m.a_x.x;
+            } else {
+                RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                            brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                            brows(m.b_hout, batch->n_out));
+            }
+        }
     }
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
         if (m.wt_lm_head.is_ktq) {
-            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_lm_head, m.b_hout, m.b_logits);
+            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_lm_head, logits_in, m.b_logits);
         } else {
             RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                        brows(m.b_hout, batch->n_out), RAD_W(m.wt_lm_head.w_bf16),
+                        brows(logits_in, batch->n_out), RAD_W(m.wt_lm_head.w_bf16),
                         brows(m.b_logits, batch->n_out));
         }
     }
