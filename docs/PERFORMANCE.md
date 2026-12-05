@@ -378,9 +378,12 @@ E2e, this pass's tree against w293's final (`b6048be`), TP1, server ms a decode 
 | 2.00 | 19.91 -> 19.74 (x0.992) | x1.007 | x0.998 | x1.002 | x0.976 | x0.993 / 0.993 |
 | 2.50 | 20.90 -> 20.57 (x0.984) | x1.005 | x0.996 | x1.003 | x0.994 | x1.001 / 1.004 |
 | 4.00 | 26.13 -> 25.87 (x0.990) | x1.003 | x0.998 | x0.959 | x0.991 | x0.995 / 0.990 |
+| 2.00, TP2 | 12.79 -> 12.56 (x0.982) | x1.006 | - | - | - | x1.001 / 0.998 |
 
-Greedy texts identical (the three files, DFlash2 off and on). Batch 4 without DFlash2 reads x1.003-1.007 in every pass (the 2..8-row decode
-form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99); prefill moves within its +-1 % spread.
+Greedy texts identical (the three files, DFlash2 off and on; TP2 2.00). Batch 4 without DFlash2 reads x1.003-1.007 in every pass (the 2..8-row decode
+form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99). NT kept at 2..8 rows (`pl9`) gave batch 4 x0.996-0.997
+(2.00 / 2.50, two passes) while the 8-row DFlash2 verify gained x0.996-0.997 from plain loads: a wash, left as w291 set it. Prefill moves
+within its +-1 % spread.
 
 The routed build's weight reads beside the collectives (Gemma-4-26B-A4B m475, TP2, `weight-prefetch: off` against on, two passes): decode
 step 6.50 -> 6.01 ms (x0.926), prefill 2k x0.998 / 8k x1.011 tok/s -- the same story as the dense build's (w293); gemma4_ktq and
