@@ -43,6 +43,7 @@ class TestGpuGateOot(unittest.TestCase):
             work = Path(tmp) / "gate"
             json_out = work / "report.json"
             md_out = work / "report.md"
+            multiline_parity = "echo line1\techo line2\necho line3"
             res = subprocess.run(
                 [
                     "bash",
@@ -58,8 +59,10 @@ class TestGpuGateOot(unittest.TestCase):
                     "/tmp/m1.rad",
                     "--kda-model",
                     "/tmp/ling.rad",
+                    "--cpuset-cpus",
+                    "08-09",
                     "--parity-cmd",
-                    "echo parity-ok",
+                    multiline_parity,
                     "--work-dir",
                     str(work),
                     "--json-out",
@@ -93,7 +96,12 @@ class TestGpuGateOot(unittest.TestCase):
                     "plugin_parity_hook",
                 ],
             )
+            by_name = {s["name"]: s for s in data["stages"]}
             self.assertTrue(all(s["status"] == "DRY_RUN" for s in data["stages"]))
+            # Chaining matrix must be invoked with --skip-ctest-gpu (Stage 1 owns ctest -L gpu).
+            self.assertIn("--skip-ctest-gpu", by_name["gpu_check_chaining_matrix"]["command"])
+            # Multiline/tab parity commands must survive JSON serialization intact.
+            self.assertEqual(by_name["plugin_parity_hook"]["command"], multiline_parity)
 
             md = md_out.read_text(encoding="utf-8")
             self.assertIn("# GPU Gate Report (`full`: DRY_RUN)", md)
@@ -106,11 +114,18 @@ class TestGpuGateOot(unittest.TestCase):
         bad_cases = [
             (["--dry-run", "--suite", "bogus"], "--suite must be"),
             (["--dry-run", "--tp", "3"], "--tp must be"),
+            (["--dry-run", "--tp", "4", "--cards", "2,3"], "exceeds available cards"),
+            (["--dry-run", "--port", "80"], "1024..65534"),
+            (["--dry-run", "--diagnose-concurrency", ""], "integers in 1..8"),
+            (["--dry-run", "--diagnose-concurrency", "1,"], "integers in 1..8"),
             (["--dry-run", "--diagnose-concurrency", "1,16"], "integers in 1..8"),
             (["--dry-run", "--cpuset-cpus", "0-15"], "1..12 cores"),
             (["--dry-run", "--cards", "badcard"], "unsupported --cards"),
-            (["--dry-run", "--port", "8081", "--forbid-ports", "8081,8091"], "forbidden port"),
-            (["--work-dir", "/tmp/other", "--work-root", "/mnt/work", "--dry-run"], "must be under"),
+            (["--dry-run", "--port", "19082", "--forbid-ports", "19081, 19082"], "forbidden port"),
+            (["--dry-run", "--forbid-names", "prodsvc", "--home", "/srv/prodsvc"], "forbidden substring"),
+            (["--dry-run", "--lock-cmd", "/tmp/lock.sh"], "--lock-names <csv> is required"),
+            (["--work-dir", "/tmp/other", "--work-root", "/mnt/work/", "--dry-run"], "must be under"),
+            (["--work-dir", "/mnt/work/../tmp/other", "--work-root", "/mnt/work", "--dry-run"], "must be under"),
         ]
         for args, err_substr in bad_cases:
             res = subprocess.run(
@@ -122,6 +137,27 @@ class TestGpuGateOot(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 2, (args, res.stdout, res.stderr))
             self.assertIn(err_substr, res.stderr)
+
+    def test_work_root_trailing_slash_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            work = root / "gate"
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(GPU_GATE),
+                    "--dry-run",
+                    "--work-root",
+                    f"{root}/",
+                    "--work-dir",
+                    str(work),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
     def test_live_mode_pass_and_fail_exit_codes_and_reports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,7 +199,9 @@ class TestGpuGateOot(unittest.TestCase):
             self.assertEqual(rep_ok["status"], "PASS")
             by_name = {s["name"]: s for s in rep_ok["stages"]}
             self.assertEqual(by_name["ctest_gpu_quick"]["status"], "PASS")
+            self.assertIn("ctest --test-dir", by_name["ctest_gpu_quick"]["command"])
             self.assertEqual(by_name["plugin_parity_hook"]["status"], "PASS")
+            self.assertIn("parity-pass", by_name["plugin_parity_hook"]["command"])
 
             # 2. FAIL path (failing parity hook returns exit code 1 and records FAIL in report)
             work_fail = tmp_path / "work-fail"

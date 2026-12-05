@@ -5,7 +5,7 @@
 #   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe)
 #   2. tools/chain_scalar_audit_oot.py --check (in --suite full when compile_commands.json is present)
 #   3. tools/smoke_docker_oot.sh (optional, when --home or --tarball is provided)
-#   4. tools/gpu_check_chaining_matrix.sh (optional, when --model and --home are provided)
+#   4. tools/gpu_check_chaining_matrix.sh --skip-ctest-gpu (optional, when --model and --home are provided)
 #   5. tools/gpu_check_kda_fusion.sh (optional, in --suite full when --kda-model and --home are provided)
 #   6. Optional plugin smoke parity hook (--parity-cmd)
 #
@@ -35,6 +35,7 @@ LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
 WORK_DIR=""
+WORK_DIR_EXPLICIT=0
 WORK_ROOT="${RAD_GPU_WORK_ROOT:-}"
 FORBID_PORTS="${RAD_GPU_FORBID_PORTS:-}"
 FORBID_NAMES="${RAD_GPU_FORBID_NAMES:-}"
@@ -66,10 +67,10 @@ Options:
   --kda-fg-model PATH        Optional 2-way Fg .rad model for gpu_check_kda_fusion.sh
   --kda-qkvfg-model PATH     Optional 3-way QkvFg .rad model for gpu_check_kda_fusion.sh
   --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 2)
-  --cards SPEC               GPU card list/pair, e.g. 0,1 or 2,3 (default: 2,3)
-  --port N                   Base validation port (default: 18093; KDA uses port+1)
+  --cards SPEC               GPU card list/pair, e.g. 0,1, 2,3, k01, k23 (default: 2,3)
+  --port N                   Base validation port in 1024..65534 (default: 18093; KDA uses port+1)
   --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.5.0)
-  --ctest-image IMAGE        Optional container image for ctest -L gpu (host ctest if unset)
+  --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
   --cpuset-cpus SPEC         CPU affinity capped at <= 12 cores (default: 8-19)
   --diagnose-tokens N        Decode tokens per diagnose stream (default: 128)
   --diagnose-concurrency L   Concurrency list capped at <= 8 (default: 1,8)
@@ -157,7 +158,7 @@ while [ "$#" -gt 0 ]; do
       BUILD_LOCK="$2"; shift 2 ;;
     --work-dir)
       [ "$#" -ge 2 ] || { echo "ERROR: --work-dir requires a value" >&2; exit 2; }
-      WORK_DIR="$2"; WRITE_DRY_REPORT=1; shift 2 ;;
+      WORK_DIR="$2"; WORK_DIR_EXPLICIT=1; WRITE_DRY_REPORT=1; shift 2 ;;
     --work-root)
       [ "$#" -ge 2 ] || { echo "ERROR: --work-root requires a value" >&2; exit 2; }
       WORK_ROOT="$2"; shift 2 ;;
@@ -203,8 +204,8 @@ case "$TP" in
     exit 2 ;;
 esac
 
-if ! [[ "$PORT" =~ ^[1-9][0-9]*$ ]] || [ "$PORT" -gt 65534 ]; then
-  echo "ERROR: --port must be an integer in 1..65534 (got '$PORT')" >&2
+if ! [[ "$PORT" =~ ^[1-9][0-9]*$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65534 ]; then
+  echo "ERROR: --port must be an integer in 1024..65534 (got '$PORT')" >&2
   exit 2
 fi
 
@@ -218,29 +219,35 @@ if ! [[ "$DIAG_RUNS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
-# Enforce c <= 8 concurrency cap across gate sweeps.
+# Enforce non-empty c <= 8 concurrency cap across gate sweeps (rejects empty and trailing commas).
+if [ -z "$DIAG_CONC" ] || [[ "$DIAG_CONC" == *, ]] || [[ "$DIAG_CONC" == ,* ]] || [[ "$DIAG_CONC" == *,,* ]]; then
+  echo "ERROR: --diagnose-concurrency must be a comma-separated list of integers in 1..8 (got '$DIAG_CONC')" >&2
+  exit 2
+fi
 IFS=',' read -r -a _CONC_ITEMS <<< "$DIAG_CONC"
 for c in "${_CONC_ITEMS[@]}"; do
+  c="${c//[[:space:]]/}"
   if ! [[ "$c" =~ ^[1-9][0-9]*$ ]] || [ "$c" -gt 8 ]; then
     echo "ERROR: --diagnose-concurrency values must be integers in 1..8 (got '$c' in '$DIAG_CONC')" >&2
     exit 2
   fi
 done
 
-# Validate --cpuset-cpus count <= 12 cores to protect co-located inference services.
+# Validate --cpuset-cpus count <= 12 cores (base-10 arithmetic avoids leading-zero octal bugs).
 count_cpuset_cores() {
   local spec="$1"
   local total=0
   local part a b
   IFS=',' read -r -a _parts <<< "$spec"
   for part in "${_parts[@]}"; do
+    part="${part//[[:space:]]/}"
     if [[ "$part" =~ ^[0-9]+-[0-9]+$ ]]; then
       a="${part%-*}"
       b="${part#*-}"
-      if [ "$b" -lt "$a" ]; then
+      if [ "$((10#$b))" -lt "$((10#$a))" ]; then
         return 1
       fi
-      total=$((total + b - a + 1))
+      total=$((total + 10#$b - 10#$a + 1))
     elif [[ "$part" =~ ^[0-9]+$ ]]; then
       total=$((total + 1))
     else
@@ -274,10 +281,36 @@ case "$CARDS" in
     ;;
 esac
 FIRST_DEV="${ROCR_DEVS%%,*}"
+IFS=',' read -r -a _DEV_ARR <<< "$ROCR_DEVS"
+NUM_CARDS="${#_DEV_ARR[@]}"
+MIN_LOCKS=$(( (NUM_CARDS + 1) / 2 ))
+
+if [ "$TP" -gt "$NUM_CARDS" ]; then
+  echo "ERROR: --tp $TP exceeds available cards in --cards '$CARDS' ($NUM_CARDS card(s))" >&2
+  exit 2
+fi
+
+LOCK_LIST=()
+if [ -n "$LOCK_NAMES" ]; then
+  IFS=',' read -r -a _raw_locks <<< "$LOCK_NAMES"
+  for _ln in "${_raw_locks[@]}"; do
+    _ln="${_ln//[[:space:]]/}"
+    [ -n "$_ln" ] && LOCK_LIST+=("$_ln")
+  done
+  if [ "${#LOCK_LIST[@]}" -lt "$MIN_LOCKS" ]; then
+    echo "ERROR: --cards '$CARDS' ($NUM_CARDS card(s)) requires at least $MIN_LOCKS lock name(s) in --lock-names (got ${#LOCK_LIST[@]})" >&2
+    exit 2
+  fi
+elif [ -n "$LOCK_CMD" ]; then
+  echo "ERROR: --lock-names <csv> is required when --lock-cmd is set (need at least $MIN_LOCKS lock name(s))" >&2
+  exit 2
+fi
 
 if [ -n "$FORBID_PORTS" ]; then
   IFS=',' read -r -a _FPORTS <<< "$FORBID_PORTS"
   for fp in "${_FPORTS[@]}"; do
+    fp="${fp//[[:space:]]/}"
+    [ -n "$fp" ] || continue
     if [ "$PORT" = "$fp" ] || [ "$((PORT + 1))" = "$fp" ]; then
       echo "ERROR: --port $PORT (or $((PORT + 1))) collides with forbidden port $fp" >&2
       exit 2
@@ -285,24 +318,60 @@ if [ -n "$FORBID_PORTS" ]; then
   done
 fi
 
+check_forbid_names() {
+  [ -n "$FORBID_NAMES" ] || return 0
+  local needle val
+  IFS=',' read -r -a _FNAMES <<< "$FORBID_NAMES"
+  for needle in "${_FNAMES[@]}"; do
+    needle="${needle#"${needle%%[![:space:]]*}"}"
+    needle="${needle%"${needle##*[![:space:]]}"}"
+    [ -n "$needle" ] || continue
+    for val in "$BUILD_DIR" "$HOME_DIR" "$UNCHAINED_HOME" "$TARBALL" "$KDA_MODEL" "$KDA_FG_MODEL" "$KDA_QKVFG_MODEL" "$WORK_DIR" "$JSON_OUT" "$MD_OUT" "$PARITY_CMD" "${MODELS[@]:-}"; do
+      if [ -n "$val" ] && [[ "$val" == *"$needle"* ]]; then
+        echo "ERROR: argument '$val' matches forbidden substring '$needle' (--forbid-names)" >&2
+        exit 2
+      fi
+    done
+  done
+}
+check_forbid_names
+
+norm_abs_path() {
+  python3 -B -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$1"
+}
+
 if [ -z "$WORK_DIR" ]; then
-  WORK_DIR="${TMPDIR:-/tmp}/ktq-gpu-gate"
+  if [ -n "$WORK_ROOT" ]; then
+    WORK_DIR="${WORK_ROOT%/}/ktq-gpu-gate"
+  else
+    WORK_DIR="${TMPDIR:-/tmp}/ktq-gpu-gate"
+  fi
 fi
 
+WORK_DIR="$(norm_abs_path "$WORK_DIR")"
 if [ -n "$WORK_ROOT" ]; then
-  case "$WORK_DIR" in
-    "$WORK_ROOT"|"$WORK_ROOT"/*) ;;
-    *)
-      echo "ERROR: --work-dir '$WORK_DIR' must be under --work-root '$WORK_ROOT'" >&2
-      exit 2 ;;
-  esac
+  WORK_ROOT_NORM="$(norm_abs_path "$WORK_ROOT")"
+  if [ "$DRY_RUN" -eq 0 ] || [ "$WORK_DIR_EXPLICIT" -eq 1 ]; then
+    case "$WORK_DIR" in
+      "$WORK_ROOT_NORM"|"$WORK_ROOT_NORM"/*) ;;
+      *)
+        echo "ERROR: --work-dir '$WORK_DIR' must be under --work-root '$WORK_ROOT_NORM'" >&2
+        exit 2 ;;
+    esac
+  fi
+else
+  WORK_ROOT_NORM=""
 fi
 
 if [ -z "$JSON_OUT" ]; then
   JSON_OUT="${WORK_DIR}/gpu_gate_report.json"
+else
+  JSON_OUT="$(norm_abs_path "$JSON_OUT")"
 fi
 if [ -z "$MD_OUT" ]; then
   MD_OUT="${WORK_DIR}/gpu_gate_report.md"
+else
+  MD_OUT="$(norm_abs_path "$MD_OUT")"
 fi
 
 if [ "$DRY_RUN" -eq 0 ]; then
@@ -310,32 +379,71 @@ if [ "$DRY_RUN" -eq 0 ]; then
     echo "ERROR: --build-dir is required for live execution (or pass --skip-ctest-gpu / --dry-run)" >&2
     exit 2
   fi
-  if [ -n "$BUILD_DIR" ] && [ ! -d "$BUILD_DIR" ]; then
-    echo "ERROR: --build-dir does not exist: $BUILD_DIR" >&2
-    exit 1
+  if [ -n "$BUILD_DIR" ]; then
+    [ -d "$BUILD_DIR" ] || { echo "ERROR: --build-dir does not exist: $BUILD_DIR" >&2; exit 1; }
+    BUILD_DIR="$(norm_abs_path "$BUILD_DIR")"
   fi
-  if [ -n "$HOME_DIR" ] && [ ! -d "$HOME_DIR" ]; then
-    echo "ERROR: --home directory does not exist: $HOME_DIR" >&2
-    exit 1
+  if [ -n "$HOME_DIR" ]; then
+    [ -d "$HOME_DIR" ] || { echo "ERROR: --home directory does not exist: $HOME_DIR" >&2; exit 1; }
+    HOME_DIR="$(norm_abs_path "$HOME_DIR")"
   fi
-  if [ -n "$TARBALL" ] && [ ! -f "$TARBALL" ]; then
-    echo "ERROR: --tarball file does not exist: $TARBALL" >&2
-    exit 1
+  if [ -n "$UNCHAINED_HOME" ]; then
+    [ -d "$UNCHAINED_HOME" ] || { echo "ERROR: --unchained-home directory does not exist: $UNCHAINED_HOME" >&2; exit 1; }
+    UNCHAINED_HOME="$(norm_abs_path "$UNCHAINED_HOME")"
+  fi
+  if [ -n "$TARBALL" ]; then
+    [ -f "$TARBALL" ] || { echo "ERROR: --tarball file does not exist: $TARBALL" >&2; exit 1; }
+    TARBALL="$(norm_abs_path "$TARBALL")"
+  fi
+  if [ -n "$LOCK_CMD" ]; then
+    [ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
+    LOCK_CMD="$(norm_abs_path "$LOCK_CMD")"
+  fi
+  if [ "${#MODELS[@]}" -gt 0 ]; then
+    NORM_MODELS=()
+    for m in "${MODELS[@]}"; do
+      [ -f "$m" ] || { echo "ERROR: --model not found: $m" >&2; exit 1; }
+      NORM_MODELS+=("$(norm_abs_path "$m")")
+    done
+    MODELS=("${NORM_MODELS[@]}")
+  fi
+  if [ -n "$KDA_MODEL" ]; then
+    [ -f "$KDA_MODEL" ] || { echo "ERROR: --kda-model not found: $KDA_MODEL" >&2; exit 1; }
+    KDA_MODEL="$(norm_abs_path "$KDA_MODEL")"
+  fi
+  if [ -n "$KDA_FG_MODEL" ]; then
+    [ -f "$KDA_FG_MODEL" ] || { echo "ERROR: --kda-fg-model not found: $KDA_FG_MODEL" >&2; exit 1; }
+    KDA_FG_MODEL="$(norm_abs_path "$KDA_FG_MODEL")"
+  fi
+  if [ -n "$KDA_QKVFG_MODEL" ]; then
+    [ -f "$KDA_QKVFG_MODEL" ] || { echo "ERROR: --kda-qkvfg-model not found: $KDA_QKVFG_MODEL" >&2; exit 1; }
+    KDA_QKVFG_MODEL="$(norm_abs_path "$KDA_QKVFG_MODEL")"
+  fi
+  # Fail fast if Stages 4 or 5 will execute without required --lock-cmd.
+  if { [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; } || { [ "$SUITE" = "full" ] && [ -n "$KDA_MODEL" ] && [ -n "$HOME_DIR" ]; }; then
+    if [ -z "$LOCK_CMD" ]; then
+      echo "ERROR: --lock-cmd and --lock-names are required for live chaining matrix or KDA fusion stages" >&2
+      exit 2
+    fi
   fi
 fi
 
-# Track stage results as tab-separated lines: name \t status \t exit_code \t duration_sec \t command \t note
-STAGE_LOG=""
+# JSON-lines stage log avoids TSV/newline injection completely.
+STAGE_JSONL=""
 if [ "$DRY_RUN" -eq 0 ] || [ "$WRITE_DRY_REPORT" -eq 1 ]; then
-  mkdir -p "$WORK_DIR" "$(dirname "$JSON_OUT")" "$(dirname "$MD_OUT")"
-  STAGE_LOG="${WORK_DIR}/stages.tsv"
-  : > "$STAGE_LOG"
+  mkdir -p "$WORK_DIR" "$WORK_DIR/tmp" "$WORK_DIR/hf" "$(dirname "$JSON_OUT")" "$(dirname "$MD_OUT")"
+  STAGE_JSONL="${WORK_DIR}/stages.jsonl"
+  : > "$STAGE_JSONL"
+  export TMPDIR="${WORK_DIR}/tmp"
+  export HF_HOME="${WORK_DIR}/hf"
 fi
 
 LOCK_OWNER="${OWNER:-${USER:-oot}}"
+CTEST_CONT_NAME="rad-oot-gpu-gate-ctest-$$"
 LOCK_HELD=()
 cleanup() {
   local rc=$?
+  docker rm -f "$CTEST_CONT_NAME" >/dev/null 2>&1 || true
   local i
   if [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ]; then
     for ((i=${#LOCK_HELD[@]} - 1; i >= 0; i--)); do
@@ -347,13 +455,9 @@ cleanup() {
 trap cleanup EXIT
 
 acquire_locks() {
-  if [ -z "$LOCK_CMD" ] || [ -z "$LOCK_NAMES" ]; then
-    return 0
-  fi
-  IFS=',' read -r -a _lnames <<< "$LOCK_NAMES"
-  for ln in "${_lnames[@]}"; do
-    ln="${ln//[[:space:]]/}"
-    [ -n "$ln" ] || continue
+  [ -n "$LOCK_CMD" ] && [ "${#LOCK_LIST[@]}" -gt 0 ] || return 0
+  local ln
+  for ln in "${LOCK_LIST[@]}"; do
     OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$ln" "gpu_gate_oot (${SUITE})"
     LOCK_HELD+=("$ln")
   done
@@ -361,9 +465,7 @@ acquire_locks() {
 
 release_locks() {
   local i
-  if [ "${#LOCK_HELD[@]}" -eq 0 ] || [ -z "$LOCK_CMD" ]; then
-    return 0
-  fi
+  [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ] || return 0
   for ((i=${#LOCK_HELD[@]} - 1; i >= 0; i--)); do
     OWNER="$LOCK_OWNER" bash "$LOCK_CMD" gib "${LOCK_HELD[$i]}" || true
   done
@@ -377,22 +479,35 @@ record_stage() {
   local dur="$4"
   local cmd="$5"
   local note="$6"
-  if [ -n "$STAGE_LOG" ]; then
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$rc" "$dur" "$cmd" "$note" >> "$STAGE_LOG"
+  if [ -n "$STAGE_JSONL" ]; then
+    python3 -B - "$STAGE_JSONL" "$name" "$status" "$rc" "$dur" "$cmd" "$note" <<'PY'
+import json, sys
+path, name, status, rc, dur, cmd, note = sys.argv[1:8]
+rec = {
+    "name": name,
+    "status": status,
+    "exit_code": int(rc),
+    "duration_sec": float(dur),
+    "command": cmd,
+    "note": note,
+}
+with open(path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(rec) + "\n")
+PY
   fi
 }
 
 FAILURES=0
 
-run_stage() {
+run_stage_cmd() {
   local name="$1"
   local note="$2"
-  shift 2
-  local cmd_str="$*"
+  local disp_cmd="$3"
+  shift 3
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] stage=${name}: ${cmd_str}"
-    record_stage "$name" "DRY_RUN" "0" "0.00" "$cmd_str" "$note"
+    echo "[dry-run] stage=${name}: ${disp_cmd}"
+    record_stage "$name" "DRY_RUN" "0" "0.00" "$disp_cmd" "$note"
     return 0
   fi
 
@@ -404,13 +519,13 @@ run_stage() {
   rc=$?
   set -e
   t1="$(python3 -B -c 'import time; print(f"{time.monotonic():.6f}")')"
-  dur="$(python3 -B -c "print(f'{float(${t1}) - float(${t0}):.2f}')")"
+  dur="$(python3 -B -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$t0" "$t1")"
   if [ "$rc" -eq 0 ]; then
     echo "=== [${name}] PASS (${dur}s) ==="
-    record_stage "$name" "PASS" "0" "$dur" "$cmd_str" "$note"
+    record_stage "$name" "PASS" "0" "$dur" "$disp_cmd" "$note"
   else
     echo "=== [${name}] FAIL (rc=${rc}, ${dur}s) ===" >&2
-    record_stage "$name" "FAIL" "$rc" "$dur" "$cmd_str" "$note"
+    record_stage "$name" "FAIL" "$rc" "$dur" "$disp_cmd" "$note"
     FAILURES=$((FAILURES + 1))
   fi
 }
@@ -426,31 +541,55 @@ skip_stage() {
   record_stage "$name" "SKIP" "0" "0.00" "" "$reason"
 }
 
-run_ctest_gpu() {
-  local -a ctest_args=(ctest --test-dir "$BUILD_DIR" -L gpu --output-on-failure)
-  if [ "$SUITE" = "quick" ]; then
-    ctest_args+=(-R "$QUICK_GPU_REGEX")
+build_ctest_cmd() {
+  local bdir="$1"
+  CTEST_CMD=()
+  if [ -n "$BUILD_LOCK" ]; then
+    CTEST_CMD+=(flock "$BUILD_LOCK")
   fi
   if [ -n "$CTEST_IMAGE" ]; then
-    local -a dargs=(
-      docker run --rm --network none --init
+    CTEST_CMD+=(
+      docker run --rm --name "$CTEST_CONT_NAME" --network none --init
       -u "$(id -u):$(id -g)" --group-add 44 --group-add 992
       --cpuset-cpus "$CPUSET_CPUS"
       --device=/dev/kfd --device=/dev/dri
       --security-opt seccomp=unconfined --ulimit memlock=-1:-1
-      -v "$BUILD_DIR:$BUILD_DIR"
+      -v "$bdir:$bdir"
+      -v "${WORK_DIR}/tmp:${WORK_DIR}/tmp"
       -e "ROCR_VISIBLE_DEVICES=$FIRST_DEV"
-      -e "TMPDIR=$WORK_DIR/tmp"
+      -e "TMPDIR=${WORK_DIR}/tmp"
       --entrypoint ctest "$CTEST_IMAGE"
-      --test-dir "$BUILD_DIR" -L gpu --output-on-failure
+      --test-dir "$bdir" -L gpu --output-on-failure
     )
-    if [ "$SUITE" = "quick" ]; then
-      dargs+=(-R "$QUICK_GPU_REGEX")
-    fi
-    mkdir -p "$WORK_DIR/tmp"
-    "${dargs[@]}"
   else
-    ROCR_VISIBLE_DEVICES="$FIRST_DEV" "${ctest_args[@]}"
+    CTEST_CMD+=(env "ROCR_VISIBLE_DEVICES=$FIRST_DEV" ctest --test-dir "$bdir" -L gpu --output-on-failure)
+  fi
+  if [ "$SUITE" = "quick" ]; then
+    CTEST_CMD+=(-R "$QUICK_GPU_REGEX")
+  fi
+}
+
+build_audit_cmd() {
+  local bdir="$1"
+  AUDIT_CMD=()
+  if [ -n "$BUILD_LOCK" ]; then
+    AUDIT_CMD+=(flock "$BUILD_LOCK")
+  fi
+  if [ -n "$CTEST_IMAGE" ]; then
+    AUDIT_CMD+=(
+      docker run --rm --network none
+      -u "$(id -u):$(id -g)"
+      --cpuset-cpus "$CPUSET_CPUS"
+      -v "$SRC:$SRC:ro"
+      -v "$bdir:$bdir:ro"
+      -v "${WORK_DIR}:${WORK_DIR}"
+      -e "J=$CPU_COUNT"
+      -e "TMPDIR=${WORK_DIR}/tmp"
+      --entrypoint python3 "$CTEST_IMAGE"
+      -B "$SRC/tools/chain_scalar_audit_oot.py" "$bdir" "${WORK_DIR}/chain-audit" --check
+    )
+  else
+    AUDIT_CMD+=(env "J=$CPU_COUNT" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$bdir" "${WORK_DIR}/chain-audit" --check)
   fi
 }
 
@@ -462,14 +601,19 @@ run_parity_hook() {
   KTQ_GATE_TP="$TP" \
   KTQ_GATE_PORT="$PORT" \
   KTQ_GATE_WORK_DIR="$WORK_DIR" \
+  KTQ_GATE_LOCK_CMD="$LOCK_CMD" \
+  KTQ_GATE_LOCK_NAMES="$LOCK_NAMES" \
     bash -lc "$PARITY_CMD"
 }
 
 GATE_T0="$(python3 -B -c 'import time; print(f"{time.monotonic():.6f}")')"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] gpu_gate_oot.sh suite=${SUITE} cards=${CARDS} tp=${TP} cpuset=${CPUSET_CPUS} conc=${DIAG_CONC}"
-  echo "[dry-run] target image: ${IMAGE}"
+  echo "[dry-run] gpu_gate_oot.sh suite=${SUITE} cards=${CARDS} (devs=${ROCR_DEVS}) tp=${TP} cpuset=${CPUSET_CPUS} conc=${DIAG_CONC}"
+  echo "[dry-run] target image: ${IMAGE} (ctest_image=${CTEST_IMAGE:-host})"
+  if [ -n "$LOCK_CMD" ]; then
+    echo "[dry-run] card locks: cmd=${LOCK_CMD} names=${LOCK_LIST[*]}"
+  fi
   echo "[dry-run] reports: json=${JSON_OUT} md=${MD_OUT}"
 fi
 
@@ -478,20 +622,19 @@ if [ "$SKIP_CTEST_GPU" -eq 1 ]; then
   skip_stage "ctest_gpu_${SUITE}" "skipped via --skip-ctest-gpu"
 else
   DISP_BUILD="${BUILD_DIR:-<build-dir>}"
+  build_ctest_cmd "$DISP_BUILD"
   if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SUITE" = "quick" ]; then
-      run_stage "ctest_gpu_quick" "fast GPU ctest subset (ktqi + libr4d_*)" \
-        ctest --test-dir "$DISP_BUILD" -L gpu -R "$QUICK_GPU_REGEX" --output-on-failure
+      run_stage_cmd "ctest_gpu_quick" "fast GPU ctest subset (ktqi + libr4d_*)" "${CTEST_CMD[*]}" "${CTEST_CMD[@]}"
     else
-      run_stage "ctest_gpu_full" "full GPU ctest matrix (all -L gpu targets)" \
-        ctest --test-dir "$DISP_BUILD" -L gpu --output-on-failure
+      run_stage_cmd "ctest_gpu_full" "full GPU ctest matrix (all -L gpu targets)" "${CTEST_CMD[*]}" "${CTEST_CMD[@]}"
     fi
   else
     acquire_locks
     if [ "$SUITE" = "quick" ]; then
-      run_stage "ctest_gpu_quick" "fast GPU ctest subset (ktqi + libr4d_*)" run_ctest_gpu
+      run_stage_cmd "ctest_gpu_quick" "fast GPU ctest subset (ktqi + libr4d_*)" "${CTEST_CMD[*]}" "${CTEST_CMD[@]}"
     else
-      run_stage "ctest_gpu_full" "full GPU ctest matrix (all -L gpu targets)" run_ctest_gpu
+      run_stage_cmd "ctest_gpu_full" "full GPU ctest matrix (all -L gpu targets)" "${CTEST_CMD[*]}" "${CTEST_CMD[@]}"
     fi
     release_locks
   fi
@@ -500,11 +643,11 @@ fi
 # 2. Chained scalar-load ISA audit (full suite when compile_commands.json is available)
 if [ "$SUITE" = "full" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
-    run_stage "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" \
-      python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "${BUILD_DIR:-<build-dir>}" "${WORK_DIR}/chain-audit" --check
+    build_audit_cmd "${BUILD_DIR:-<build-dir>}"
+    run_stage_cmd "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" "${AUDIT_CMD[*]}" "${AUDIT_CMD[@]}"
   elif [ -n "$BUILD_DIR" ] && [ -f "$BUILD_DIR/compile_commands.json" ]; then
-    run_stage "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" \
-      env J="$CPU_COUNT" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$BUILD_DIR" "${WORK_DIR}/chain-audit" --check
+    build_audit_cmd "$BUILD_DIR"
+    run_stage_cmd "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" "${AUDIT_CMD[*]}" "${AUDIT_CMD[@]}"
   else
     skip_stage "chain_scalar_audit" "compile_commands.json not present in --build-dir"
   fi
@@ -515,15 +658,16 @@ if [ -n "$HOME_DIR" ] || [ -n "$TARBALL" ]; then
   SMOKE_ARGS=(bash "$SRC/tools/smoke_docker_oot.sh" --image "$IMAGE" --src "$SRC" --work-dir "${WORK_DIR}/smoke")
   [ -n "$HOME_DIR" ] && SMOKE_ARGS+=(--home "$HOME_DIR")
   [ -n "$TARBALL" ] && SMOKE_ARGS+=(--tarball "$TARBALL")
-  run_stage "plugin_smoke_docker" "stock container rad-info, rad-schemas, and overlay smoke" "${SMOKE_ARGS[@]}"
+  run_stage_cmd "plugin_smoke_docker" "stock container rad-info, rad-schemas, and overlay smoke" "${SMOKE_ARGS[*]}" "${SMOKE_ARGS[@]}"
 else
   skip_stage "plugin_smoke_docker" "no --home or --tarball supplied"
 fi
 
-# 4. ABI 47 chaining matrix check (when --model and --home are provided)
+# 4. ABI 47 chaining matrix check (always --skip-ctest-gpu since Stage 1 owns ctest -L gpu)
 if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
   CHAIN_ARGS=(
     bash "$SRC/tools/gpu_check_chaining_matrix.sh"
+    --skip-ctest-gpu
     --home "$HOME_DIR"
     --tp "$TP"
     --cards "$CARDS"
@@ -535,19 +679,17 @@ if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
     --diagnose-runs "$DIAG_RUNS"
     --work-dir "${WORK_DIR}/chaining-matrix"
   )
-  [ -n "$BUILD_DIR" ] && CHAIN_ARGS+=(--build-dir "$BUILD_DIR")
   [ -n "$UNCHAINED_HOME" ] && CHAIN_ARGS+=(--unchained-home "$UNCHAINED_HOME")
-  [ -n "$CTEST_IMAGE" ] && CHAIN_ARGS+=(--ctest-image "$CTEST_IMAGE")
   [ -n "$LOCK_CMD" ] && CHAIN_ARGS+=(--lock-cmd "$LOCK_CMD")
   [ -n "$LOCK_NAMES" ] && CHAIN_ARGS+=(--lock-names "$LOCK_NAMES")
   [ -n "$BUILD_LOCK" ] && CHAIN_ARGS+=(--build-lock "$BUILD_LOCK")
-  [ -n "$WORK_ROOT" ] && CHAIN_ARGS+=(--work-root "$WORK_ROOT")
+  [ -n "$WORK_ROOT_NORM" ] && CHAIN_ARGS+=(--work-root "$WORK_ROOT_NORM")
   [ -n "$FORBID_PORTS" ] && CHAIN_ARGS+=(--forbid-ports "$FORBID_PORTS")
   [ -n "$FORBID_NAMES" ] && CHAIN_ARGS+=(--forbid-names "$FORBID_NAMES")
   for m in "${MODELS[@]}"; do
     CHAIN_ARGS+=(--model "$m")
   done
-  run_stage "gpu_check_chaining_matrix" "ABI 47 chaining c1/c8 A/B and greedy parity matrix" "${CHAIN_ARGS[@]}"
+  run_stage_cmd "gpu_check_chaining_matrix" "ABI 47 chaining c1/c8 A/B and greedy parity matrix" "${CHAIN_ARGS[*]}" "${CHAIN_ARGS[@]}"
 else
   skip_stage "gpu_check_chaining_matrix" "requires --home and at least one --model"
 fi
@@ -574,10 +716,10 @@ if [ "$SUITE" = "full" ]; then
     [ -n "$LOCK_CMD" ] && KDA_ARGS+=(--lock-cmd "$LOCK_CMD")
     [ -n "$LOCK_NAMES" ] && KDA_ARGS+=(--lock-names "$LOCK_NAMES")
     [ -n "$BUILD_LOCK" ] && KDA_ARGS+=(--build-lock "$BUILD_LOCK")
-    [ -n "$WORK_ROOT" ] && KDA_ARGS+=(--work-root "$WORK_ROOT")
+    [ -n "$WORK_ROOT_NORM" ] && KDA_ARGS+=(--work-root "$WORK_ROOT_NORM")
     [ -n "$FORBID_PORTS" ] && KDA_ARGS+=(--forbid-ports "$FORBID_PORTS")
     [ -n "$FORBID_NAMES" ] && KDA_ARGS+=(--forbid-names "$FORBID_NAMES")
-    run_stage "gpu_check_kda_fusion" "bailing_ktq KDA fusion parity and A/B speed check" "${KDA_ARGS[@]}"
+    run_stage_cmd "gpu_check_kda_fusion" "bailing_ktq KDA fusion parity and A/B speed check" "${KDA_ARGS[*]}" "${KDA_ARGS[@]}"
   else
     skip_stage "gpu_check_kda_fusion" "requires --home and --kda-model"
   fi
@@ -586,16 +728,16 @@ fi
 # 6. Optional plugin smoke parity hook
 if [ -n "$PARITY_CMD" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
-    run_stage "plugin_parity_hook" "custom plugin smoke parity hook" bash -lc "$PARITY_CMD"
+    run_stage_cmd "plugin_parity_hook" "custom plugin smoke parity hook" "$PARITY_CMD" bash -lc "$PARITY_CMD"
   else
-    run_stage "plugin_parity_hook" "custom plugin smoke parity hook" run_parity_hook
+    run_stage_cmd "plugin_parity_hook" "custom plugin smoke parity hook" "$PARITY_CMD" run_parity_hook
   fi
 else
   skip_stage "plugin_parity_hook" "no --parity-cmd supplied"
 fi
 
 GATE_T1="$(python3 -B -c 'import time; print(f"{time.monotonic():.6f}")')"
-GATE_DUR="$(python3 -B -c "print(f'{float(${GATE_T1}) - float(${GATE_T0}):.2f}')")"
+GATE_DUR="$(python3 -B -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$GATE_T0" "$GATE_T1")"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   OVERALL_STATUS="DRY_RUN"
@@ -605,15 +747,15 @@ else
   OVERALL_STATUS="FAIL"
 fi
 
-if [ -n "$STAGE_LOG" ]; then
-  python3 -B - "$STAGE_LOG" "$JSON_OUT" "$MD_OUT" "$SUITE" "$OVERALL_STATUS" "$DRY_RUN" "$IMAGE" "$CARDS" "$TP" "$CPUSET_CPUS" "$DIAG_CONC" "$GATE_DUR" <<'PY'
+if [ -n "$STAGE_JSONL" ]; then
+  python3 -B - "$STAGE_JSONL" "$JSON_OUT" "$MD_OUT" "$SUITE" "$OVERALL_STATUS" "$DRY_RUN" "$IMAGE" "$CARDS" "$TP" "$CPUSET_CPUS" "$DIAG_CONC" "$GATE_DUR" <<'PY'
 import datetime
 import json
 import sys
 from pathlib import Path
 
 (
-    stage_log,
+    stage_jsonl,
     json_out,
     md_out,
     suite,
@@ -628,23 +770,10 @@ from pathlib import Path
 ) = sys.argv[1:13]
 
 stages = []
-for raw in Path(stage_log).read_text(encoding="utf-8").splitlines():
+for raw in Path(stage_jsonl).read_text(encoding="utf-8").splitlines():
     if not raw.strip():
         continue
-    parts = raw.split("\t")
-    while len(parts) < 6:
-        parts.append("")
-    name, status, rc, sdur, cmd, note = parts[:6]
-    stages.append(
-        {
-            "name": name,
-            "status": status,
-            "exit_code": int(rc),
-            "duration_sec": float(sdur),
-            "command": cmd,
-            "note": note,
-        }
-    )
+    stages.append(json.loads(raw))
 
 ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 report = {
@@ -680,7 +809,7 @@ md_lines = [
     "|---|---|---:|---:|---|",
 ]
 for st in stages:
-    note_clean = st["note"].replace("|", "/")
+    note_clean = st["note"].replace("|", "/").replace("\n", " ")
     md_lines.append(
         f"| `{st['name']}` | **{st['status']}** | {st['exit_code']} | {st['duration_sec']:.2f} | {note_clean} |"
     )

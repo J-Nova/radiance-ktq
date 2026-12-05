@@ -23,6 +23,7 @@ FORBID_NAMES="${RAD_GPU_FORBID_NAMES:-}"
 DIAG_TOKENS=128
 DIAG_CONC="1,8"
 DIAG_RUNS=2
+SKIP_CTEST_GPU=0
 DRY_RUN=0
 
 usage() {
@@ -54,6 +55,7 @@ Options:
   --diagnose-tokens N      Decode tokens per diagnose stream (default: 128)
   --diagnose-concurrency L Concurrency sweep (default: 1,8)
   --diagnose-runs N        Measured diagnose runs (default: 2)
+  --skip-ctest-gpu         Skip Step 1 ctest -L gpu (for callers that already ran ctest)
   --dry-run                Validate inputs and print planned commands without running GPU work
   -h, --help               Show this help
 EOF
@@ -121,6 +123,8 @@ while [ "$#" -gt 0 ]; do
     --diagnose-runs)
       [ "$#" -ge 2 ] || { echo "ERROR: --diagnose-runs requires a value" >&2; exit 2; }
       DIAG_RUNS="$2"; shift 2 ;;
+    --skip-ctest-gpu)
+      SKIP_CTEST_GPU=1; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
     -h|--help)
@@ -183,10 +187,10 @@ count_cpuset() {
     if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
       lo="${BASH_REMATCH[1]}"
       hi="${BASH_REMATCH[2]}"
-      if [ "$hi" -lt "$lo" ]; then
+      if [ "$((10#$hi))" -lt "$((10#$lo))" ]; then
         return 1
       fi
-      total=$((total + hi - lo + 1))
+      total=$((total + 10#$hi - 10#$lo + 1))
     elif [[ "$part" =~ ^[0-9]+$ ]]; then
       total=$((total + 1))
     else
@@ -270,22 +274,26 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  bash $DISP_LOCK zeig"
   if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
     for _ln in "${LOCK_LIST[@]}"; do
-      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"abi46 chaining matrix\""
+      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"abi47 chaining matrix\""
     done
     echo "  trap (EXIT): release acquired locks in reverse order: ${LOCK_LIST[*]}"
   else
-    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"abi46 chaining matrix\""
+    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"abi47 chaining matrix\""
     echo "  trap (EXIT): release all acquired locks in reverse order"
   fi
-  echo "[dry-run] Planned GPU ctest command:"
-  echo "  docker run --rm --network none --init --user 1000:1000 --group-add 44 --group-add 992 \\"
-  echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
-  echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$FIRST_DEV -e TMPDIR=$DISP_WORK/tmp \\"
-  echo "    --entrypoint ctest $CTEST_IMAGE --test-dir $DISP_BUILD -L gpu --output-on-failure"
+  if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
+    echo "[dry-run] Planned GPU ctest command:"
+    echo "  docker run --rm --network none --init --user $(id -u):$(id -g) --group-add 44 --group-add 992 \\"
+    echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
+    echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$FIRST_DEV -e TMPDIR=$DISP_WORK/tmp \\"
+    echo "    --entrypoint ctest $CTEST_IMAGE --test-dir $DISP_BUILD -L gpu --output-on-failure"
+  else
+    echo "[dry-run] Planned GPU ctest command: SKIP (--skip-ctest-gpu)"
+  fi
   echo "[dry-run] Planned c1/c8 decode A/B and greedy exactness matrix ($DIAG_CONC):"
   echo "  1. unchained baseline ($DISP_UNCHAINED): diagnose -> $DISP_WORK/<model>/diag-unchained/diagnose.json"
   echo "  2. chained ($DISP_HOME): diagnose + diagnose-baseline=$DISP_WORK/<model>/diag-unchained/diagnose.json"
-  echo "  docker run --rm --network host --init --user 1000:1000 --group-add 44 --group-add 992 \\"
+  echo "  docker run --rm --network host --init --user $(id -u):$(id -g) --group-add 44 --group-add 992 \\"
   echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
   echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$ROCR_DEVS -e HSA_ENABLE_IPC_MODE_LEGACY=1 \\"
   echo "    -e RADIANCE_HOME=$DISP_HOME:/opt/radiance/share/radiance -e TMPDIR=$DISP_WORK/tmp \\"
@@ -293,10 +301,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-[ -n "$BUILD_DIR" ] || { echo "ERROR: --build-dir is required" >&2; exit 2; }
+if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
+  [ -n "$BUILD_DIR" ] || { echo "ERROR: --build-dir is required unless --skip-ctest-gpu is set" >&2; exit 2; }
+  [ -d "$BUILD_DIR" ] || { echo "ERROR: --build-dir not found: $BUILD_DIR" >&2; exit 1; }
+  BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
+fi
 [ -n "$HOME_DIR" ] || { echo "ERROR: --home is required" >&2; exit 2; }
 [ -n "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd is required for live GPU runs" >&2; exit 2; }
-[ -d "$BUILD_DIR" ] || { echo "ERROR: --build-dir not found: $BUILD_DIR" >&2; exit 1; }
 [ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
 if [ "${#MODELS[@]}" -gt 0 ]; then
   for m in "${MODELS[@]}"; do
@@ -340,15 +351,19 @@ trap cleanup EXIT
 echo "=== Checking card locks ==="
 bash "$LOCK_CMD" zeig
 for _ln in "${LOCK_LIST[@]}"; do
-  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "abi46 chaining matrix gpu check"
+  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "abi47 chaining matrix gpu check"
   LOCK_HELD+=("$_ln")
 done
 
+HOST_UID_GID="$(id -u):$(id -g)"
 VOL_ARGS=()
 add_mount() {
   local p="$1"
   local ro="${2:-0}"
   [ -n "$p" ] || return 0
+  if [ -d "$p" ]; then
+    p="$(cd "$p" && pwd)"
+  fi
   local spec="$p:$p"
   if [ "$ro" -eq 1 ]; then
     spec="$spec:ro"
@@ -364,7 +379,7 @@ add_mount() {
 
 add_mount "$RUN_DIR" 0
 add_mount "$TMPDIR" 0
-add_mount "$BUILD_DIR" 0
+[ -n "$BUILD_DIR" ] && add_mount "$BUILD_DIR" 0
 if [ -n "$WORK_ROOT" ]; then
   add_mount "${WORK_ROOT%/}" 0
 fi
@@ -386,18 +401,22 @@ if [ -n "$BUILD_LOCK" ]; then
   lock_prefix=(flock "$BUILD_LOCK")
 fi
 
-echo "=== Step 1: ctest -L gpu in $BUILD_DIR ==="
-"${lock_prefix[@]}" docker run --rm --name "$CONT_NAME" --network none --init \
-  --user 1000:1000 --group-add 44 --group-add 992 \
-  --device /dev/kfd --device /dev/dri \
-  --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-  --cpuset-cpus "$CPUSET_CPUS" \
-  -e "ROCR_VISIBLE_DEVICES=$FIRST_DEV" \
-  -e "HOME=$RUN_DIR/home" \
-  -e "TMPDIR=$TMPDIR" \
-  "${VOL_ARGS[@]}" \
-  --entrypoint ctest "$CTEST_IMAGE" --test-dir "$BUILD_DIR" -L gpu --output-on-failure \
-  2>&1 | tee "$RUN_DIR/gpu_ctest.log"
+if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
+  echo "=== Step 1: ctest -L gpu in $BUILD_DIR ==="
+  "${lock_prefix[@]}" docker run --rm --name "$CONT_NAME" --network none --init \
+    --user "$HOST_UID_GID" --group-add 44 --group-add 992 \
+    --device /dev/kfd --device /dev/dri \
+    --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
+    --cpuset-cpus "$CPUSET_CPUS" \
+    -e "ROCR_VISIBLE_DEVICES=$FIRST_DEV" \
+    -e "HOME=$RUN_DIR/home" \
+    -e "TMPDIR=$TMPDIR" \
+    "${VOL_ARGS[@]}" \
+    --entrypoint ctest "$CTEST_IMAGE" --test-dir "$BUILD_DIR" -L gpu --output-on-failure \
+    2>&1 | tee "$RUN_DIR/gpu_ctest.log"
+else
+  echo "=== Step 1: ctest -L gpu skipped (--skip-ctest-gpu) ==="
+fi
 
 with_stock_home() {
   local h="$1"
@@ -454,7 +473,7 @@ run_matrix_point() {
 
   echo "=== Step 2[$idx/$mode]: $model_path ==="
   "${lock_prefix[@]}" docker run --rm --name "$CONT_NAME" --network host --init \
-    --user 1000:1000 --group-add 44 --group-add 992 \
+    --user "$HOST_UID_GID" --group-add 44 --group-add 992 \
     --device /dev/kfd --device /dev/dri \
     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
     --cpuset-cpus "$CPUSET_CPUS" \
