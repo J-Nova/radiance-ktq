@@ -1935,7 +1935,7 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_m
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     *out = RadArchProbe{};
-    out->kv_stream_ok      = 0;
+    out->kv_stream_ok      = 1;
     out->draft_depth       = 0;
     out->shape_probe_ok    = 1;
     out->control_vector_ok = 1;

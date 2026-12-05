@@ -17,7 +17,7 @@ Legend:
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
 | ABI 47 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`) | YES (`bf16`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) |
-| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | NEXT | N/A | N/A | N/A | YES | N/A |
+| KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` (`--prefill-tail-snapshot`) | NEXT | NEXT | YES | N/A | NEXT | NEXT | N/A | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
@@ -34,7 +34,7 @@ Legend:
 | Runtime LoRA Adapters | `--lora` (`core/lora/lora.cpp`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) | CORE (`ktqi`) |
 
 Notes on Section 1:
-- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`hyv4flash` today; `qwen4_ktq` currently sets `kv_stream_ok = 0` and is tracked as `NEXT`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
+- `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`qwen4_ktq` and `hyv4flash`, both `kv_stream_ok = 1`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
 - `ckpt_snap_ok` (`--prefill-tail-snapshot`) applies to architectures with recurrent linear state (GDN, KDA, Mamba2). `qwen4_ktq` sets `ckpt_snap_ok = 1`; `qwen35_ktq`, `bailing_ktq`, and `nemotronh_ktq` currently leave `ckpt_snap_ok = 0` (`NEXT`); pure-attention architectures (`gemma4_ktq`, `hyv4flash`, `ricursive_ktq`) are `N/A`.
 - `qwen35_ktq` (`qwen35moe`) reports `tree_pays = 0` in `probe()` because linear verification is the default on routed MoE; passing explicit `--draft-tree` (`ctx->draft_tree = 1`) still enables DFlash2 tree verification on MoE.
 - Full `i4r` / `i6r` KV cache quantization (`rad_kv_cache_dtype_i4r`) is supported in `qwen35_ktq` and `qwen4_ktq`. `gemma4_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq` support `bf16` / `i8` only (`rad_kv_cache_dtype`), and `bailing_ktq` supports `bf16` only.

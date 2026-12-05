@@ -24,6 +24,7 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*), const char*
     RadArchProbe p{};
     check(probe_fn(&meta, &p) == RAD_OK, "probe(bare) == RAD_OK");
     check(p.shape_probe_ok == 1, "probe: shape_probe_ok == 1");
+    check(p.kv_stream_ok == 1, "probe: kv_stream_ok == 1");
     check(p.chain_pays == RAD_CHAIN_ALWAYS, "probe: chain_pays == RAD_CHAIN_ALWAYS");
     check(p.control_vector_ok == 1, "probe: control_vector_ok == 1");
     check(p.state_f16_ok == 1, "probe: state_f16_ok == 1");
