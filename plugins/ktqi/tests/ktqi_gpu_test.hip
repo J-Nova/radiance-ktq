@@ -659,6 +659,9 @@ static void test_chain_parity() {
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ktqi_gpu_test KTQI.so\n"); return 2; }
     PI = open_plugin(argv[1], KTQI_OP_NT);
+    auto open_fn = (int (*)(void))dlsym(PI.h, "rad_plugin_open");
+    if (!open_fn) fail("rad_plugin_open symbol missing");
+    else if (open_fn() != RAD_OK) fail("rad_plugin_open != RAD_OK on gfx12");
     PIN = (void (*)(int, int64_t))dlsym(PI.h, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "%s: no ktqi_test_pin\n", argv[1]); return 2; }
     hipDeviceProp_t prop;

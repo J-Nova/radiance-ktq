@@ -53,8 +53,9 @@ __device__ __forceinline__ unsigned embed_index(unsigned state) {
     return __builtin_amdgcn_sad_u8(((state * KTQI_MAD_A) + KTQI_MAD_B) & 0x3F3F3F3Fu, 0u, 0u);
 }
 
-/* From this many tokens a launch takes a token a workgroup and decodes each distinct id once (below it, a (token,
- * 128 columns) grid: decode steps need the 40-way parallelism of one token's row). */
+/* Above this many tokens a launch takes a token a workgroup and decodes each distinct id once
+ * (at or below it, a (token, 128 columns) grid: decode and verify batches up to M = 64 stay
+ * single-launch and chainable). */
 constexpr long long EMBED_KTQI_DEDUP_M = 64;
 
 struct Lds {
@@ -197,7 +198,7 @@ __global__ __launch_bounds__(256) void embed_ktqi_cols(EmbedKtqiCall c) {
 }
 
 /* Large batches (prefill): gridDim.y workgroups split a token's 128-column chunks to keep CUs busy at
- * M = 64..255; a token whose id occurs earlier in the batch returns at once (embed_ktqi_copy writes its row). */
+ * M = 65..255; a token whose id occurs earlier in the batch returns at once (embed_ktqi_copy writes its row). */
 template <int CB>
 __global__ __launch_bounds__(256) void embed_ktqi_rows(EmbedKtqiCall c) {
     __shared__ Lds L;
@@ -239,8 +240,8 @@ extern "C" int embed_ktqi_device_launch(const RadArgs* a, RadStream stream) {
     if (c.M > 0x7fffffffLL || c.n_embd / 128 > 65535) return RAD_E_SHAPE;
     const hipStream_t st = (hipStream_t)stream;
     const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 &&
-                           c.M < EMBED_KTQI_DEDUP_M && c.M <= KTQI_CHAIN_MAX_M;
-    if (c.M < EMBED_KTQI_DEDUP_M) {
+                           c.M <= EMBED_KTQI_DEDUP_M && c.M <= KTQI_CHAIN_MAX_M;
+    if (c.M <= EMBED_KTQI_DEDUP_M) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
         switch (c.cb) {
         case KTQI_CB_MAD:

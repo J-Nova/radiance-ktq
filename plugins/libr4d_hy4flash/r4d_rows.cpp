@@ -3890,7 +3890,9 @@ extern "C" int rad_kernel_chain(int i) {
     if (!k) return 0;
     static const char* const kChained[] = {
         "ihc_pre_bf16", "rmsnorm_ihc_junction_bf16", "ar_rmsnorm_ihc_junction",
-        "ar_rmsnorm_ihc_junction_4rank", "quant_act_i8g", "quant_act_fp8",
+        "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_ihc_junction_4rank_lane",
+        "ar_rmsnorm_ihc_junction_host", "ar_rmsnorm_ihc_junction_4rank_host",
+        "ar_rmsnorm_ihc_junction_4rank_lane_host", "quant_act_i8g", "quant_act_fp8",
         "rmsnorm_bf16", "add_rmsnorm_bf16", "had_quant_act_iq8r",
         "embed_lookup_bf16", "gather_rows_bf16", "logit_softcap_bf16",
         "logit_softcap_f32", "rowtopk_bf16", "rowtopk_merge",

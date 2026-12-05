@@ -1125,6 +1125,12 @@ static void test_row_flags(void) {
         if (!strcmp(name, "ktqi_moe_up")) up = i;
     }
     check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rad_kernel_chain bounds");
+    {
+        extern int rad_plugin_open(void);
+        const int open_rc = rad_plugin_open();
+        check(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED,
+              "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
+    }
     check(u == 8 && d == 9 && up == 10, "the device MoE rows sit at table indices 8, 9 and 10");
     check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up),
           "the device MoE rows are concurrent");

@@ -27,6 +27,8 @@
 #include "ktqi_a8_dev.h"
 #include "rad_abi_layout.h"
 
+#include <dirent.h>
+#include <stdio.h>
 #include <string.h>
 
 static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape, uint32_t fill) {
@@ -336,6 +338,34 @@ static const RadPluginInfo k_info = {
 uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
+
+/* Stay loaded when no KFD GPU node exists (host tools and build checks) or when at least one
+ * gfx12 GPU node is present; refuse only when KFD lists GPUs and none is gfx12. */
+int rad_plugin_open(void) {
+    const char* root = "/sys/class/kfd/kfd/topology/nodes";
+    DIR* d = opendir(root);
+    if (!d) return RAD_OK;
+    int card = 0, gfx12 = 0;
+    const struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char path[384];
+        const int n = snprintf(path, sizeof path, "%s/%s/properties", root, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof path) continue;
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        char key[64];
+        unsigned long long v = 0;
+        while (fscanf(f, "%63s %llu", key, &v) == 2) {
+            if (strcmp(key, "gfx_target_version") != 0 || v == 0) continue; /* 0: a CPU node */
+            card = 1;
+            if (v >= 120000ull && v < 130000ull) gfx12 = 1;
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
+}
 
 int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 3 + ktqi_moe_schema_count(); }
 const RadOpSchema* rad_kernel_schema_at(int i) {

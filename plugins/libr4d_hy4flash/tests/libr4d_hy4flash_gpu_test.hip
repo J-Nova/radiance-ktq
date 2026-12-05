@@ -183,8 +183,16 @@ Hy4Kernels load_plugin(const char* path) {
     auto ka = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(k.handle, "rad_kernel_at"));
     auto ch = reinterpret_cast<int (*)(int)>(dlsym(k.handle, "rad_kernel_chain"));
     auto open_fn = reinterpret_cast<int (*)()>(dlsym(k.handle, "rad_plugin_open"));
-    check(kc && ka && ch && open_fn, "required ABI symbols present");
+    auto freed_fn = reinterpret_cast<void (*)(const void*, int64_t)>(dlsym(k.handle, "rad_plugin_freed"));
+    check(kc && ka && ch && open_fn && freed_fn, "required ABI symbols present");
     if (open_fn) check(open_fn() == RAD_OK, "rad_plugin_open == RAD_OK on gfx12");
+    if (freed_fn) {
+        freed_fn(nullptr, 0);
+        freed_fn(nullptr, 1024);
+        freed_fn(reinterpret_cast<const void*>(0x1000), 0);
+        freed_fn(reinterpret_cast<const void*>(0x1000), -64);
+        freed_fn(reinterpret_cast<const void*>(0x1000), 64);
+    }
 
     auto check_bind = [&](const RadKernelInfo* row, int idx, const char* name,
                           const RadKernelInfo*& dst) {
@@ -193,6 +201,16 @@ Hy4Kernels load_plugin(const char* path) {
             check(ch(idx) == 2, "rad_kernel_chain == 2 for Hy4 kernel");
         }
     };
+
+    const char* const ar_chained_names[] = {
+        "ar_rmsnorm_ihc_junction",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_lane",
+        "ar_rmsnorm_ihc_junction_host",
+        "ar_rmsnorm_ihc_junction_4rank_host",
+        "ar_rmsnorm_ihc_junction_4rank_lane_host",
+    };
+    int ar_chained_found = 0;
 
     const int n = kc ? kc() : 0;
     for (int i = 0; i < n; ++i) {
@@ -211,7 +229,15 @@ Hy4Kernels load_plugin(const char* path) {
         check_bind(row, i, "mla_attn_paged_sink_bf16", k.mla_attn_paged_sink);
         check_bind(row, i, "mla_attn_sel_sink_bf16", k.mla_attn_sel_sink);
         check_bind(row, i, "qsa_work_pool_tail_bf16", k.qsa_work_pool_tail);
+        for (const char* ar_name : ar_chained_names) {
+            if (std::strcmp(row->name, ar_name) == 0) {
+                ++ar_chained_found;
+                check(ch(i) == 2, "rad_kernel_chain == 2 for ar_rmsnorm_ihc_junction row");
+            }
+        }
     }
+
+    check(ar_chained_found == 6, "all 6 ar_rmsnorm_ihc_junction rows (P2P + host twins) report chain == 2");
 
     check(k.engram_ids && k.engram_ids_multi && k.engram_norm && k.engram_gate &&
               k.engram_gate_ihc_attn && k.ihc_pre && k.ihc_post && k.rmsnorm_ihc_junction &&
