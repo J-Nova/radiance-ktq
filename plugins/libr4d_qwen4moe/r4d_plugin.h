@@ -12,7 +12,10 @@
 #include "r4d_args.h"
 
 enum {
-    R4D_PRIO_ONLY = 50,
+    R4D_PRIO_ONLY     = 50,
+    /* Chained BF16 HyperConn rows outrank stock unchained hc_read_bf16 / hc_write_bf16 (prio 50)
+     * on decode and verify bands (M <= 32). */
+    R4D_PRIO_HC_CHAIN = 60,
 };
 
 extern "C" {
@@ -29,11 +32,34 @@ int r4d_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
 /* Fused Qwen4 QSA key-side op: work list + block-key mean/norm/rope + bounded tail store. */
 int r4d_rad_qsa_work_bkey_tail(const RadArgs*, RadStream);
 
+/* Chained 100% lossless BF16 HyperConn kernels (r4d_hc_bf16.hip). */
+int     r4d_rad_hc_write(const RadArgs*, RadStream);
+int     r4d_rad_hc_read(const RadArgs*, RadStream);
+int64_t r4d_rad_hc_read_scratch(const RadArgs*);
+
+/* TP1 fused BF16 HyperConn junctions (r4d_hc_junction_bf16.hip). */
+int r4d_rad_hc_write_read(const RadArgs*, RadStream);
+int r4d_rad_gather_hc_write(const RadArgs*, RadStream);
+int r4d_rad_gather_hc_write_read(const RadArgs*, RadStream);
+
+/* TP2 exact-wire BF16 HyperConn junctions (r4d_ar_hc_junction.hip). */
+int  r4d_rad_q4_ar_init(const RadParam*, int, int, int, void**);
+int  r4d_rad_q4_ar_host_init(const RadParam*, int, int, int, void**);
+void r4d_rad_q4_ar_fini(void*);
+int  r4d_rad_ar_hc_write_read(const RadArgs*, RadStream);
+int  r4d_rad_ar_gather_hc_write_read(const RadArgs*, RadStream);
+
 /* Shape hooks (r4d_shapes.cpp). */
 int r4d_shape_qsa_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_dflash_conv_add_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_qsa_work_bkey_tail(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_write(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_read(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_ar_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gather_hc_write(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gather_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

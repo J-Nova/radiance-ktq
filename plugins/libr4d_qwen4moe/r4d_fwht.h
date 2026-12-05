@@ -20,6 +20,7 @@ __device__ __forceinline__ void r4d_fwht_xstage(float* v, int lane) {
     }
 }
 
+/* Unnormalized in-register FWHT of a HAD-wide block held VPL = HAD / 32 values per lane. */
 template <int HAD>
 __device__ __forceinline__ void r4d_fwht_wave(float* v, int lane) {
     constexpr int VPL = HAD / 32;
