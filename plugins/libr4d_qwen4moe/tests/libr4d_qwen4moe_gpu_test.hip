@@ -1547,11 +1547,13 @@ void run_ar_hc_write_read_case(const RadKernelInfo* ki, const char* tag,
     const auto h0 = d_h[0][0].to_host(), h1 = d_h[0][1].to_host(), hr1 = d_h[1][0].to_host();
     const auto x0 = d_x[0][0].to_host(), x1 = d_x[0][1].to_host(), xr1 = d_x[1][0].to_host();
     const bool h_exact = (h0 == ref_h && h0 == h1 && h0 == hr1);
-    const bool chain_exact = (x0 == x1 && x0 == xr1);
+    const bool ch_eq   = (x0 == x1);
+    const bool rk_eq   = (x0 == xr1);
+    const bool chain_exact = (ch_eq && rk_eq);
     const float dx = max_bf16_diff(x0, ref_x);
     if (!h_exact || !chain_exact || dx > 2e-2f) {
-        std::fprintf(stderr, "FAIL [%s]: h_exact=%d chain_exact=%d dx=%g\n",
-                     tag, (int)h_exact, (int)chain_exact, dx);
+        std::fprintf(stderr, "FAIL [%s]: h_exact=%d chain_exact=%d (ch=%d rk=%d) dx=%g\n",
+                     tag, (int)h_exact, (int)chain_exact, (int)ch_eq, (int)rk_eq, dx);
         ++g_fails;
     } else {
         std::printf("  ok %-36s M=%2d n=%4d lr=%3d h_exact=1 dx=%.5f chain_exact=1\n",
