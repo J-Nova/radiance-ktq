@@ -2346,11 +2346,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     }
 
-    const bool tail_identity =
-        batch->n_out == T && !batch->score_only &&
-        (T == 1 || batch->phase == RAD_PHASE_DECODE);
-
-    rad_buf logits_in = m.b_hout;
     if (sparse_tail) {
         const int64_t HN = m.hccfg.hc * g.n_embd;
         RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
@@ -2375,22 +2370,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
         }
         if (batch->n_out > 0) {
-            if (tail_identity) {
-                logits_in = m.a_x.x;
-            } else {
-                RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                            brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                            brows(m.b_hout, batch->n_out));
-            }
+            /* Always gather into the declared logits input buffer m.b_hout so core consumers
+             * reading prog_.logits_hidden_buf always observe live decode and verify rows. */
+            RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                        brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(m.b_hout, batch->n_out));
         }
     }
 
     if (batch->n_out > 0) {
         if (m.wt_lm_head.is_ktq) {
-            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_lm_head, logits_in, m.b_logits);
+            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_lm_head, m.b_hout, m.b_logits);
         } else {
             RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                        brows(logits_in, batch->n_out), RAD_W(m.wt_lm_head.w_bf16),
+                        brows(m.b_hout, batch->n_out), RAD_W(m.wt_lm_head.w_bf16),
                         brows(m.b_logits, batch->n_out));
         }
     }
