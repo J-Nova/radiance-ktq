@@ -120,6 +120,7 @@ struct RateInt {
   static constexpr bool K4 = BITS == 4;
   static constexpr bool JOIN = false;
   static constexpr bool FRAC = false;
+  static constexpr bool SUB1 = false;
   static __device__ __forceinline__ constexpr int words(int) { return Plan<BITS>::WORDS; }
   int woff[2][NW];
   unsigned shift[2];
@@ -184,6 +185,7 @@ struct RateFrac {
   static constexpr bool K4 = false;
   static constexpr bool JOIN = JOIN_;
   static constexpr bool FRAC = true;
+  static constexpr bool SUB1 = MODE == 1;   // the sub-1 plan (K0.125-0.875): salts, two words a run
   static __device__ __forceinline__ int words(int m) { return m / 2; }
   // off[r][i]: state i's offset below e3 (i 0..2; state 3 ends at e3, offset 0); xp[r]: the run's salts as the packed
   // pairs (0, 1), (2, 3) (MODE 1; 0 otherwise)

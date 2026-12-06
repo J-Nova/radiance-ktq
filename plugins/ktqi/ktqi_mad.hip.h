@@ -158,7 +158,9 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
       // Fractional K: a fence keeps the k step's loads ahead of its decode. Without it the scheduler sinks the loads toward
       // their use (at 2+ rows the stages then drain every k step: T 4 ran 12-19 % slower than integer K); at 1 row it gains
       // ~1 % at K >= 2.125 and costs ~1 % below K2. Integer K is left as scheduled.
-      if constexpr (R::FRAC) __builtin_amdgcn_sched_barrier(0);
+      // Not at sub-1 with 8 rows (only the KTQI_PIN_MAD_GEMV_T pin reaches it: the serving GEMV takes up to 2 rows): with the
+      // fence and four stages that instance spilled 15-20 VGPRs (the salts' registers); without it, none.
+      if constexpr (R::FRAC && !(R::SUB1 && TT == 8)) __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
         unsigned hh[8];
