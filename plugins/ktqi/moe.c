@@ -49,14 +49,15 @@ static int moe_h_a8(void) {
 }
 
 /* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert, m), independent of rw.
- * Low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert) uses AUTO (sudot4 dot_run for
- * nrows <= 2 plus i8 WMMA for longer runs in one decode launch) regardless of W_moe. Above that
- * density, allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024) for both integer and
- * fractional rates. Keeping the choice independent of m ensures gate_up/up and down pick the same
- * mode on mixed-rate layers. */
+ * Low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert) uses F16 WMMA (moe_pass), which
+ * skips down moe_prep when h_rot=1, halves gate_up prep traffic, avoids int8 activation quantization
+ * error in decode/verify, and uses deterministic K-split at low workgroup counts. Above that density,
+ * allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024) for both integer and fractional
+ * rates. Keeping the choice independent of m ensures gate_up/up and down pick the same mode on
+ * mixed-rate layers. */
 static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
     (void)m;
-    if (T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert) return KTQI_MOE_MODE_AUTO;
+    if (T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert) return KTQI_MOE_MODE_F16;
     if (W_moe >= 1024) return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
@@ -106,9 +107,12 @@ int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
 
 static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
     if (g->op == KTQI_MOE_DOWN || g->K < 512) return 0;
-    if (mode != KTQI_MOE_MODE_AUTO && mode != KTQI_MOE_MODE_DOT) return 0;
     const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;
-    return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
+    if (mode == KTQI_MOE_MODE_AUTO || (mode == KTQI_MOE_MODE_F16 && getenv("KTQI_MOE_KSN") != NULL))
+        return KTQI_MOE_F16_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
+    if (mode == KTQI_MOE_MODE_DOT)
+        return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
+    return 0;
 }
 
 static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
@@ -235,8 +239,13 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     if (rw != 16 && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
         rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
-    const int ksn = (tok_in && rw == 16 && can_dot) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
-    const int64_t part_b = ksn > 1 ? KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn) : 0;
+    /* In explicit F16 mode, keep unsplit unless KTQI_MOE_KSN is set so decode==prefill stays bit-exact. */
+    const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) && (raw_mode == KTQI_MOE_MODE_AUTO || getenv("KTQI_MOE_KSN") != NULL);
+    const int ksn = (tok_in && rw == 16 && (can_dot || allow_f16_ks)) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
+    const int64_t part_b = ksn > 1
+        ? (mode == KTQI_MOE_MODE_F16 ? KTQI_MOE_F16_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn)
+                                     : KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn))
+        : 0;
     const int h_a8 = moe_h_a8() && g.h_rot && mode == KTQI_MOE_MODE_I8;
     const int down_h_a8 = h_a8 && op == KTQI_MOE_DOWN;
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);

@@ -768,8 +768,8 @@ static void test_multimode_suite() {
                 fail(s);
             }
         }
-        // Cross-check auto vs i8 when auto routes to an a8g128 path (same quantization).
-        const bool auto_uses_a8 = (c.rt.T <= (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) ||
+        // Cross-check auto vs i8 when auto routes to i8, and auto vs f16 when auto routes to f16.
+        const bool auto_uses_a8 = (c.rt.T > (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) &&
                                   (c.W >= 1024 ? c.rt.T >= 512 : c.rt.T >= 128);
         if (auto_uses_a8 && i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
             m_b[0].rc == RAD_OK && m_b[2].rc == RAD_OK) {
@@ -780,6 +780,18 @@ static void test_multimode_suite() {
                 ay.rel_rms() >= 4.0e-3 || ap.rel_rms() >= 8.0e-3) {
                 char s[256];
                 std::snprintf(s, sizeof s, "%s [auto vs i8]: rel_rms h %.3g, y %.3g, pair %.3g",
+                              name, ah.rel_rms(), ay.rel_rms(), ap.rel_rms());
+                fail(s);
+            }
+        } else if (!auto_uses_a8 && m_a[0].rc == RAD_OK && f16_a.rc == RAD_OK &&
+                   m_b[0].rc == RAD_OK && f16_b.rc == RAD_OK) {
+            const Err ah = cmp(m_a[0].h, f16_a.h, c, c.W, false);
+            const Err ay = cmp(m_a[0].y, f16_a.y, c, c.D, true);
+            const Err ap = cmp(m_b[0].y, f16_b.y, c, c.D, true);
+            if (ah.nbad || ay.nbad || ap.nbad || ah.rel_rms() >= 1.5e-3 ||
+                ay.rel_rms() >= 4.0e-3 || ap.rel_rms() >= 4.0e-3) {
+                char s[256];
+                std::snprintf(s, sizeof s, "%s [auto vs f16]: rel_rms h %.3g, y %.3g, pair %.3g",
                               name, ah.rel_rms(), ay.rel_rms(), ap.rel_rms());
                 fail(s);
             }
@@ -1103,9 +1115,10 @@ static void test_qwen4_suite() {
         }
     };
 
-    // Qwen4 TP1 (W=512), TP2 (W=256), TP4 (W=128), K=2048, 256e/top8 across fractional rates & rows 1,8,24,64.
+    // Qwen4 TP1 (W=512), TP2 (W=256), TP4 (W=128), K=2048, 256e/top8 across integer/fractional rates & rows 1,8,24,64.
     check_q4("Q4 TP1 W512 m72(4.5) tok1",  72, 512, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP2 W256 m84(5.25) tok1", 84, 256, 2048, 256, 8,  1, true,  true);
+    check_q4("Q4 TP2 W256 m96(6.0) tok1",  96, 256, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP4 W128 m92(5.75) tok1", 92, 128, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP2 W256 m72(4.5) tok8",  72, 256, 2048, 256, 8,  8, true,  false);
     check_q4("Q4 TP4 W128 m84(5.25) tok24",84, 128, 2048, 256, 8, 24, true,  false);
