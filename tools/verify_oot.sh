@@ -5,19 +5,72 @@
 # Radiance ABI 48 SDK prefix, run all host tests, and verify plugin loading with rad-info.
 set -euo pipefail
 
-if [ "$#" -lt 2 ]; then
-  echo "usage: $0 <radiance-sdk-prefix> <build-root> [extra-cmake-args...]" >&2
+usage() {
+  cat >&2 <<EOF
+usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [extra-cmake-args...]
+
+Options:
+  --skip-isolated   Run steps 1-5c (full build, host tests, install, rad-info, rad-schemas,
+                    chain ISA audit, recipe compile) and skip step 6 (9 isolated plugin builds).
+  --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
+  -h, --help        Show this help message.
+
+Environment:
+  JOBS                     Parallel build/test jobs (default: min(nproc, 24)).
+  VERIFY_OOT_SKIP_ISOLATED Set to 1 to skip step 6 (same as --skip-isolated).
+  VERIFY_OOT_NO_CCACHE     Set to 1 to disable ccache auto-detection (same as --no-ccache).
+EOF
+}
+
+SKIP_ISOLATED="${VERIFY_OOT_SKIP_ISOLATED:-0}"
+NO_CCACHE="${VERIFY_OOT_NO_CCACHE:-0}"
+POSITIONAL=()
+EXTRA_ARGS=()
+PARSING_OPTS=1
+
+while [ "$#" -gt 0 ]; do
+  if [ "$PARSING_OPTS" -eq 1 ]; then
+    case "$1" in
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --skip-isolated)
+        SKIP_ISOLATED=1
+        shift
+        continue
+        ;;
+      --no-ccache)
+        NO_CCACHE=1
+        shift
+        continue
+        ;;
+      --)
+        PARSING_OPTS=0
+        shift
+        continue
+        ;;
+    esac
+  fi
+  if [ "${#POSITIONAL[@]}" -lt 2 ]; then
+    POSITIONAL+=("$1")
+  else
+    EXTRA_ARGS+=("$1")
+  fi
+  shift
+done
+
+if [ "${#POSITIONAL[@]}" -lt 2 ]; then
+  usage
   exit 2
 fi
 
-PREFIX="$1"
-WORK="$2"
-shift 2
-EXTRA_ARGS=("$@")
+PREFIX="${POSITIONAL[0]}"
+WORK="${POSITIONAL[1]}"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${JOBS:-}" ]; then
   JOBS="$(nproc 2>/dev/null || echo 4)"
-  if [ "$JOBS" -gt 12 ]; then JOBS=12; fi
+  if [ "$JOBS" -gt 24 ]; then JOBS=24; fi
 fi
 if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: JOBS must be a positive integer (got '$JOBS')" >&2
@@ -25,12 +78,35 @@ if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 EXPECT_HIP=1
+HAS_C_LAUNCHER=0
+HAS_CXX_LAUNCHER=0
+HAS_HIP_LAUNCHER=0
 for arg in "${EXTRA_ARGS[@]}"; do
   case "${arg^^}" in
     -DKTQ_BUILD_HIP=OFF|-DKTQ_BUILD_HIP=0|-DKTQ_BUILD_HIP=FALSE|-DKTQ_BUILD_HIP=NO|-DKTQ_BUILD_HIP:BOOL=OFF|-DKTQ_BUILD_HIP:BOOL=0|-DKTQ_BUILD_HIP:BOOL=FALSE|-DKTQ_BUILD_HIP:BOOL=NO)
       EXPECT_HIP=0 ;;
   esac
+  case "$arg" in
+    -DCMAKE_C_COMPILER_LAUNCHER=*|-DCMAKE_C_COMPILER_LAUNCHER:*=*)
+      HAS_C_LAUNCHER=1 ;;
+    -DCMAKE_CXX_COMPILER_LAUNCHER=*|-DCMAKE_CXX_COMPILER_LAUNCHER:*=*)
+      HAS_CXX_LAUNCHER=1 ;;
+    -DCMAKE_HIP_COMPILER_LAUNCHER=*|-DCMAKE_HIP_COMPILER_LAUNCHER:*=*)
+      HAS_HIP_LAUNCHER=1 ;;
+  esac
 done
+
+CCACHE_ARGS=()
+if [ "$NO_CCACHE" -eq 1 ]; then
+  echo "ccache: disabled (--no-ccache)"
+elif CCACHE_BIN="$(command -v ccache 2>/dev/null)"; then
+  [ "$HAS_C_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE_BIN}")
+  [ "$HAS_CXX_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE_BIN}")
+  [ "$HAS_HIP_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_HIP_COMPILER_LAUNCHER=${CCACHE_BIN}")
+  echo "ccache: enabled (${CCACHE_BIN}, launchers=${#CCACHE_ARGS[@]})"
+else
+  echo "ccache: not found on PATH (continuing without compiler cache)"
+fi
 
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
@@ -47,6 +123,7 @@ cmake -S "$SRC" -B "$FULL_B" -G Ninja \
   -DCMAKE_INSTALL_PREFIX="$WORK/install" \
   -DRAD_PLUGIN_INSTALL_HOME="$HOME_OUT" \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  "${CCACHE_ARGS[@]}" \
   "${EXTRA_ARGS[@]}"
 cmake --build "$FULL_B" -j"$JOBS"
 
@@ -156,28 +233,33 @@ if command -v python3 >/dev/null 2>&1; then
     "$SRC/tools/ktq_recipe_check.py" "$WORK/ktq_recipe_check.pyc"
 fi
 
-echo "=== 6. Per-plugin isolated configure & build checks ==="
-for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
-  PB="$WORK/only-$p"
-  rm -rf "$PB"
-  cmake -S "$SRC" -B "$PB" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$PREFIX" \
-    -DRAD_PLUGIN_INSTALL_HOME="$WORK/home-$p" \
-    -DKTQ_BUILD_KERNELS=OFF \
-    -DKTQ_BUILD_QUANT=OFF \
-    -DKTQ_BUILD_QWEN35=OFF \
-    -DKTQ_BUILD_GEMMA4=OFF \
-    -DKTQ_BUILD_BAILING=OFF \
-    -DKTQ_BUILD_NEMOTRONH=OFF \
-    -DKTQ_BUILD_HY4=OFF \
-    -DKTQ_BUILD_RICURSIVE=OFF \
-    -DKTQ_BUILD_QWEN4=OFF \
-    "-DKTQ_BUILD_${p}=ON" \
-    "${EXTRA_ARGS[@]}"
-  cmake --build "$PB" -j"$JOBS"
-  ctest --test-dir "$PB" -L host --output-on-failure -j"$JOBS"
-  rm -rf "$PB" "$WORK/home-$p"
-done
+if [ "$SKIP_ISOLATED" -eq 1 ]; then
+  echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
+else
+  echo "=== 6. Per-plugin isolated configure & build checks ==="
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
+    PB="$WORK/only-$p"
+    rm -rf "$PB"
+    cmake -S "$SRC" -B "$PB" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH="$PREFIX" \
+      -DRAD_PLUGIN_INSTALL_HOME="$WORK/home-$p" \
+      -DKTQ_BUILD_KERNELS=OFF \
+      -DKTQ_BUILD_QUANT=OFF \
+      -DKTQ_BUILD_QWEN35=OFF \
+      -DKTQ_BUILD_GEMMA4=OFF \
+      -DKTQ_BUILD_BAILING=OFF \
+      -DKTQ_BUILD_NEMOTRONH=OFF \
+      -DKTQ_BUILD_HY4=OFF \
+      -DKTQ_BUILD_RICURSIVE=OFF \
+      -DKTQ_BUILD_QWEN4=OFF \
+      "-DKTQ_BUILD_${p}=ON" \
+      "${CCACHE_ARGS[@]}" \
+      "${EXTRA_ARGS[@]}"
+    cmake --build "$PB" -j"$JOBS"
+    ctest --test-dir "$PB" -L host --output-on-failure -j"$JOBS"
+    rm -rf "$PB" "$WORK/home-$p"
+  done
+fi
 
 echo "=== ALL OOT CHECKS PASSED ==="
