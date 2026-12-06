@@ -196,6 +196,18 @@ struct Model {
      * a block whose norm is not served takes it as a plain add first, so `defer_add` needs only the switch */
     bool            defer_add = false;
     rad_op          op_final_add = 0, op_final_addnorm = 0, op_final_arn = 0;
+#if !QWEN35_KTQ_MOE
+    /* FV-A3: a step with fewer output rows than rows runs the last layer (full attention) past its K / V on the output
+     * rows only. Every row's K / V and attention as before; then the output rows of the residual (x) and the gated
+     * attention move to the front of their buffers (gather_rows into b_fv_*, cast back) and o, the feed-forward and the
+     * final norm run on those rows; the head's input is a copy of them (op_fv_ch: a gather's indices must be a batch
+     * field, which the engine stages on the card). No output rows: K / V only (store_kv).
+     * 0 when not served; off with an MTP or DFlash1 drafter (they read the trunk's final rows) or a tapped / steered
+     * last layer. */
+    rad_buf              b_fv_x = 0, b_fv_attn = 0;
+    rad_op               op_fv_gx = 0, op_fv_ga = 0, op_fv_cx = 0, op_fv_ca = 0, op_fv_ch = 0;
+    bool                 fv_on = false;
+#endif
 
     std::vector<Layer> layers;
 };
@@ -1370,6 +1382,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                     RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                          RAD_NOWEIGHTS),
                      {m.b_h}, {m.b_hout});
+#if !QWEN35_KTQ_MOE
+    if (!m.layers.empty() && m.layers.back().full) {
+        const int64_t R = g.max_logit_rows, qd = g.q_dim();
+        m.b_fv_x    = decl_b(b, nm.f("fv_x"),    g.act_dtype, {R, g.n_embd});
+        m.b_fv_attn = decl_b(b, nm.f("fv_attn"), g.act_dtype, {R, qd});
+        if (!m.b_fv_x || !m.b_fv_attn) return RAD_E_INVAL;
+        auto gather = [&](int64_t n, rad_buf src, rad_buf dst) {
+            return rw(b, RAD_OP(b, "gather_rows",
+                            RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", n), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS),
+                      {src}, {dst});
+        };
+        auto copy = [&](int64_t n, rad_buf src, rad_buf dst) {
+            return rw(b, RAD_OP(b, "cast",
+                            RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", n),
+                                       RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                            RAD_NOWEIGHTS),
+                      {src}, {dst});
+        };
+        m.op_fv_gx = gather(g.n_embd, m.b_x, m.b_fv_x);
+        m.op_fv_ga = gather(qd, m.b_attn, m.b_fv_attn);
+        m.op_fv_cx = copy(g.n_embd, m.b_fv_x, m.b_x);
+        m.op_fv_ca = copy(qd, m.b_fv_attn, m.b_attn);
+        m.op_fv_ch = copy(g.n_embd, m.b_h, m.b_hout);
+        const int last = (int)m.layers.size() - 1;
+        bool tapped = false;
+        for (int t = 0; t < m.n_taps; ++t) tapped = tapped || m.tap_layer[t] == last;
+        m.fv_on = m.op_fv_gx && m.op_fv_ga && m.op_fv_cx && m.op_fv_ca && m.op_fv_ch &&
+                  rad_op_resolved(b, m.op_fv_gx) && rad_op_resolved(b, m.op_fv_ga) && rad_op_resolved(b, m.op_fv_cx) &&
+                  rad_op_resolved(b, m.op_fv_ca) && rad_op_resolved(b, m.op_fv_ch) && !tapped &&
+                  !m.layers.back().proj.steered();
+    }
+#endif
 
     /* LM Head projection */
     /* An unquantized head writes the f32 logits buffer: logits_gemm, as in the bf16 arch (gemm_nt's output is the
@@ -1549,9 +1594,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     qk_any = qk_any || m.mtp.attn.op_qk_kv;
     if (!qk_any) m.op_rope_cs = 0;
 
+#if !QWEN35_KTQ_MOE
+    m.fv_on = m.fv_on && !m.have_mtp && !m.have_df1;   /* both drafters read the trunk's final rows */
+    if (m.fv_on) rad_note(b, QWEN35_KTQ_TAG ": FV-A3: past its K / V the last layer runs on a step's output rows only");
+#endif
 
     return RAD_OK;
 }
+
+#if !QWEN35_KTQ_MOE
+/* The host test's FV-A3 switch (qwen35_ktq_test.cpp: its step counts assume every row through the last layer). Its own
+ * internal-linkage flag, not a KtqTestPins field: ktq_test_pins() is one process-wide object shared by every loaded
+ * plugin build, so a field one build adds reads past an older build's object. */
+static bool& fv_test_off() {
+    static bool off = false;
+    return off;
+}
+
+/* FV-A3 (Model::fv_on): this step runs its last layer past K / V on its output rows only. Without output rows the
+ * layer stores K / V by store_kv, which takes the unfused rotary path: the step's fused qk_kv rows keep the whole layer. */
+static bool fv_takes(const Model& m, const Layer& l, const RadBatch* batch) {
+    if (!m.fv_on || !l.full || fv_test_off()) return false;
+    const int64_t T = batch->n_tok, R = batch->n_out;
+    if (R >= T || R > m.g.max_logit_rows || (R > 0 && !batch->out_ids)) return false;
+    if (R == 0 && l.attn.op_qk_kv && T <= l.attn.qk_rows && !rope_mixed(batch)) return false;
+    return true;
+}
+#endif
 
 static void step(RadCtx* c, const RadBatch* batch) {
     if (!c || !batch) return;
@@ -1634,6 +1703,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
     bool pend = false;
     bool pend_ar = false;
+    /* FV-A3: the rows past the last layer (the output rows, in order, when it ran on those alone) */
+    int64_t T_out = T;
+    bool    fv    = false;
     for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
         const Layer& l = m.layers[(size_t)li];
 #if QWEN35_KTQ_MOE
@@ -1655,6 +1727,32 @@ static void step(RadCtx* c, const RadBatch* batch) {
         pend = (l.moe.op_add == 0);
         pend_ar = pend && l.moe.ar_out && ar_wire_is_exact(m.g, T);
 #else
+        if (li + 1 == (int64_t)m.layers.size() && fv_takes(m, l, batch)) {
+            const int64_t R = batch->n_out;
+            fv = true;
+            T_out = R;
+            if (R == 0) {   /* no output rows: the layer's K / V, nothing past them */
+                l.attn.store_kv(c, batch, pend, pend_ar);
+                pend = false;
+                break;
+            }
+            l.attn.step_front(c, batch, pend, pend_ar, true);
+            RAD_ISSUE_N(c, m.op_fv_gx, R, brows(m.b_x, T), praw(batch->out_ids, RAD_I32, R), brows(m.b_fv_x, R));
+            RAD_ISSUE_N(c, m.op_fv_ga, R, brows(m.b_attn, T), praw(batch->out_ids, RAD_I32, R),
+                        brows(m.b_fv_attn, R));
+            RAD_ISSUE_N(c, m.op_fv_cx, R, brows(m.b_fv_x, R), brows(m.b_x, R));
+            RAD_ISSUE_N(c, m.op_fv_ca, R, brows(m.b_fv_attn, R), brows(m.b_attn, R));
+            const bool ar_mlp = m.defer_add && l.mlp.arn_at(R);
+            l.attn.step_back(c, batch, R, nullptr, m.defer_add, ar_mlp);
+            const bool defer_here = m.defer_add;   /* fv_takes: the last layer is neither tapped nor steered */
+            const bool ar_next = defer_here && m.op_final_arn && ar_wire_is_exact(m.g, R);
+            const MlpKTQ::Beside pf{ l.op_pf_next, l.pf_next_w, pf_h };
+            l.mlp.step_rows(c, R, m.defer_add, defer_here, &pf, ar_mlp, ar_next);
+            l.proj.step(c, batch, 0, R);
+            pend = defer_here;
+            pend_ar = ar_next;
+            break;
+        }
         /* TP2: an all-reduce goes into the next norm's ar_rmsnorm at the rows that norm takes it (arn_at) */
         const bool ar_mlp = m.defer_add && l.mlp.arn_at(T);
         if (l.full) l.attn.step(c, batch, pend, m.defer_add, pend_ar, ar_mlp);
@@ -1684,22 +1782,30 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     }
 
-    if (pend && pend_ar && m.op_final_arn && ar_wire_is_exact(m.g, T)) {
-        RAD_ISSUE_N(c, m.op_final_arn, T, brows(m.b_h, T), brows(m.b_x, T), RAD_W(m.w_out_norm),
-                    brows(m.b_h, T));
+    if (fv && T_out == 0) {
+        /* FV-A3 without output rows: no final norm, no head */
+    } else if (pend && pend_ar && m.op_final_arn && ar_wire_is_exact(m.g, T_out)) {
+        RAD_ISSUE_N(c, m.op_final_arn, T_out, brows(m.b_h, T_out), brows(m.b_x, T_out), RAD_W(m.w_out_norm),
+                    brows(m.b_h, T_out));
     } else if (pend && m.op_final_addnorm) {
-        RAD_ISSUE(c, m.op_final_addnorm, brows(m.b_x, T), brows(m.b_h, T), RAD_W(m.w_out_norm),
-                  brows(m.b_h, T));
+        RAD_ISSUE_N(c, m.op_final_addnorm, T_out, brows(m.b_x, T_out), brows(m.b_h, T_out), RAD_W(m.w_out_norm),
+                    brows(m.b_h, T_out));
     } else {
-        if (pend) RAD_ISSUE(c, m.op_final_add, brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
-        RAD_ISSUE(c, m.op_final_norm, brows(m.b_x, T), RAD_W(m.w_out_norm), brows(m.b_h, T));
+        if (pend)
+            RAD_ISSUE_N(c, m.op_final_add, T_out, brows(m.b_x, T_out), brows(m.b_h, T_out), brows(m.b_x, T_out));
+        RAD_ISSUE_N(c, m.op_final_norm, T_out, brows(m.b_x, T_out), RAD_W(m.w_out_norm), brows(m.b_h, T_out));
     }
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.b_h, batch->n_tok),
-                    praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
+#if !QWEN35_KTQ_MOE
+        if (fv)   /* the output rows are b_h's first, in order */
+            RAD_ISSUE_N(c, m.op_fv_ch, batch->n_out, brows(m.b_h, batch->n_out), brows(m.b_hout, batch->n_out));
+        else
+#endif
+            RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                        brows(m.b_h, batch->n_tok),
+                        praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(m.b_hout, batch->n_out));
         if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
             issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout, m.b_logits_span);
             RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * (m.g.n_vocab_all / m.g.world),

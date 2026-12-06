@@ -1345,7 +1345,8 @@ void test_media_and_dflash2() {
     assert(b.drafter.kind == RAD_DRAFT_BLOCK && b.drafter.depth == 7 && b.drafter.block == 8 && b.drafter.mask_token == 248070);
     int n_cast = 0, n_sel = 0, n_scatter = 0;
     for (const auto& o : b.ops) {
-        n_cast += o.op == "cast";
+        /* the taps' cast into dflash_src (FV-A3 declares two casts of its own) */
+        n_cast += o.op == "cast" && o.writes.size() == 1 && b.bufs[o.writes[0] - 1].name == "dflash_src";
         n_sel += o.op == "dflash_select";
         n_scatter += o.op == "scatter_rows";
     }
@@ -4498,7 +4499,144 @@ void test_m6_hardening_and_perf() {
            "Gate2 Challenger guards)\n");
 }
 
+/* FV-A3 (qwen35_ktq.cpp Model::fv_on): a step with fewer output rows than rows runs its last layer (full attention)
+ * past K / V on the output rows only. test_aq's trunk (every weight ktqi a8g128 mad, layer 3 the attention layer), the
+ * step's fusions on, TP1 and TP2, 16 and 1024 rows: against the fv_test_off step the R output rows' o / gate_up /
+ * down issue at R rows (the other trunk projections at T), the residual and the gated attention move by two
+ * gather_rows + two casts, the head's input is a cast of b_h's first R rows (no index gather), every issue past the
+ * move names its rows (RAD_ISSUE_N), every all_reduce past layer 3's attention is R rows tall; no output row: no q
+ * projection, no attention, o / feed-forward / final norm for layer 3 (its K / V still stored), except at the fused
+ * qk_kv rows (<= 64: the whole layer). The step lint is clean throughout. */
+void test_fv() {
+    printf("[TEST] Checking FV-A3: the last layer on the output rows only...\n");
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+    names.reserve(64);
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    std::vector<const Sh*> sh;
+    for (int l = 0; l < 4; ++l) {
+        if (l == 3) for (const Sh& x : att) { sh.push_back(&x); }
+        else for (const Sh& x : gdn) { sh.push_back(&x); }
+        for (const Sh& x : mlp) sh.push_back(&x);
+    }
+    for (size_t i = 0; i < sh.size(); ++i) {
+        const int l = i < 15 ? (int)(i / 5) : 3;
+        char nm[96];
+        std::snprintf(nm, sizeof nm, sh[i]->fmt, l);
+        names.push_back(nm);
+        keys_s.push_back(std::string("ktq.act.") + nm);
+    }
+    for (size_t i = 0; i < sh.size(); ++i) {
+        v3.push_back({ names[i].c_str(), 64, KTQI_CB_MAD, sh[i]->stacked, sh[i]->rows, sh[i]->cols });
+        keys.push_back(keys_s[i].c_str());
+        vals.push_back("a8g128");
+    }
+    V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+    RadModelMeta m = make_qwen35_meta(4);
+    m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+
+    for (int world : { 1, 2 }) {
+        RadBuildCtx ctx = make_ctx(0, world, 4096, 262144);
+        ctx.max_seqs = 4;   /* max_logit_rows 4: room for the 3-output-row steps */
+        RadBuilder b{};
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        auto run = [&](int64_t T, int64_t R, const int32_t* ids, RadCtx& c) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            c.rank = 0;
+            c.world = world;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = R;
+            batch.token_ids = toks.data(); batch.out_ids = R > 0 ? ids : nullptr; batch.cu_seqlens = cu;
+            qwen35_ktq::step(&c, &batch);
+        };
+        auto count = [&](const RadCtx& c, const char* opn, int64_t n = -1) {
+            int k = 0;
+            for (const auto& is : c.issues) {
+                const auto* d = b.op_of(is.op);
+                k += d && d->op == opn && (n < 0 || is.n == n);
+            }
+            return k;
+        };
+        auto dense_rows = [&](const RadCtx& c, int64_t n) {
+            int k = 0;
+            for (const auto& is : c.issues) {
+                const auto* d = b.op_of(is.op);
+                k += d && d->op == qwen35_ktq::kKtqiDenseOp && is.n == n;
+            }
+            return k;
+        };
+        static const int32_t ids1[1] = { 0 };
+        for (int64_t T : { (int64_t)16, (int64_t)1024 }) {
+            const int32_t idsN[3] = { 2, 7, (int32_t)T - 1 };
+            for (int64_t R : { (int64_t)0, (int64_t)1, (int64_t)3 }) {
+                const int32_t* ids = R == 1 ? ids1 : idsN;
+                RadCtx c0{}, c1{};
+                qwen35_ktq::fv_test_off() = true;
+                run(T, R, ids, c0);
+                qwen35_ktq::fv_test_off() = false;
+                run(T, R, ids, c1);
+                assert(report_lint(lint_step(b, { &c1 })) == 0);
+                const int d0 = dense_rows(c0, T);
+                if (R > 0) {
+                    assert(dense_rows(c1, T) == d0 - 3 && dense_rows(c1, R) == 3);   /* o, gate_up, down */
+                    /* two gathers in, the head's gather replaced by a copy (its indices would not be a batch field) */
+                    assert(count(c1, "gather_rows") == count(c0, "gather_rows") + 1);
+                    assert(count(c1, "cast") == count(c0, "cast") + 3);
+                    /* past the move every issue names its rows (RAD_ISSUE_N): the step's band (RAD_N_BATCH) is n_tok's */
+                    bool moved = false;
+                    for (const auto& is : c1.issues) {
+                        const auto* d = b.op_of(is.op);
+                        moved = moved || (d && d->op == "gather_rows" && is.n == R && !d->reads.empty() &&
+                                          b.bufs[d->reads[0] - 1].name == "attn_out");
+                        if (moved) assert(is.n != RAD_N_BATCH);
+                    }
+                    assert(moved);
+                    /* the head's input: b_h's first R rows copied into h_out */
+                    int heads = 0;
+                    for (const auto& is : c1.issues) {
+                        const auto* d = b.op_of(is.op);
+                        heads += d && d->op == "cast" && is.n == R && d->writes.size() == 1 &&
+                                 b.bufs[d->writes[0] - 1].name == "h_out";
+                    }
+                    assert(heads == 1);
+                    if (world == 2) {
+                        /* past layer 3's attention every all-reduce is the R rows' */
+                        int n_ar_r = 0;
+                        for (const auto& is : c1.issues) {
+                            const auto* d = b.op_of(is.op);
+                            n_ar_r += d && d->op == "all_reduce" && is.n == R * m.n_embd;
+                        }
+                        assert(n_ar_r + count(c1, "ar_rmsnorm", R) >= 1);
+                    }
+                } else if (T <= 64) {
+                    /* the step's fused qk_kv rows (ktq_qk_rows): the whole layer, as with the pin */
+                    assert(c1.issues.size() == c0.issues.size());
+                } else {
+                    /* layer 3: K / V only -- no qg, o, gate_up, down; no attention; no final norm, no head */
+                    assert(dense_rows(c1, T) == d0 - 4);
+                    assert(c1.issues.size() < c0.issues.size());
+                    assert(count(c1, "gather_rows") == 0);
+                }
+            }
+        }
+        printf("  -> OK (TP%d: 16 / 1024 rows, 0 / 1 / 3 output rows; lint clean)\n", world);
+    }
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
 int main() {
+    qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
+                                                  * the last layer; test_fv has FV-A3 on */
     test_64_layers_declare_and_blocks();
     test_step_execution_and_ordering();
     test_act_modes();
@@ -4525,6 +4663,8 @@ int main() {
     test_tp2_n_ff_shared_all();
     test_mtp_draft_coupling();
     test_m6_hardening_and_perf();
+    qwen35_ktq::fv_test_off() = false;
+    test_fv();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
