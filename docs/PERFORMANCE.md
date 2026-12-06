@@ -1,8 +1,8 @@
 # Historical: ktqi Dense Kernel Performance Notes (PR #53, Radiance 2.4.1)
 
-> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` remains accepted as a fallback through `r0.8.x`). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
+> **Historical note (2026-12-04, Radiance `v2.4.1` / ABI 46):** This document records the dense-kernel optimizations merged in [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) (`exl3-2.4.1-r0.5.0`) against `main` (`6e3f284`). Starting in `ktq-2.6.0-r0.6.0`, the kernel plugin was renamed from `exl3i` to `ktqi` and the opt-in verify switch from `EXL3I_INT8_VERIFY` to `KTQI_INT8_VERIFY` (`EXL3I_INT8_VERIFY` accepted as a fallback); since `KTQI_IFACE_VERSION` 8 neither variable is read: the architecture plugin chooses INT8 VERIFY per model (kernel options, below). Historical benchmark labels below reflect the original Radiance `v2.4.1` measurement run.
 
-This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the `KTQI_INT8_VERIFY` tuning switch.
+This report summarizes what [PR #53](https://codeberg.org/keptn42/radiance-ktq/pulls/53) changed for dense KTQ / EXL3-V3 linears, which path each launch takes, measured speed and quality, and the INT8 VERIFY tuning switch.
 The RX 9070 XT section below measures Qwen3.8-27B EXL3-V3 (host-embed files) on one RX 9070 XT (`gfx1201`, 16 GB) at 2.00 and 3.00 bpw (`radiance 2.4.1`, medians of two interleaved passes vs `main` `6e3f284`).
 The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 and TP2 across 2.00 to 6.00 bpw up to 128k context; TP4 dense sweeps remain unmeasured here.
 
@@ -14,7 +14,8 @@ The R9700 section below extends coverage to Radeon AI PRO R9700 (32 GB) at TP1 a
 | 17..128 | staged-slab form, K-split (f16 rows; one workgroup row to 64 rows, two above; 2 / 3 tiles a row at 17..48) | DFlash2 verify at 3+ sequences, short prompts |
 | 129+ | A8 path (int8 activations, fused two-pass GEMM) | prefill (was 512+ on main) |
 
-`KTQI_INT8_VERIFY=1` (legacy fallback: `EXL3I_INT8_VERIFY=1`) moves the 17..128-row launches onto int8 rows (below). Nothing else is configurable.
+INT8 VERIFY moves the 17..128-row launches onto int8 rows; the architecture plugin chooses it per model (below). Nothing
+is configurable from the environment.
 
 ## Speed on the RX 9070 XT (V3 2.00 unless noted; step time ratio, lower = faster)
 
@@ -84,27 +85,356 @@ Measured as whole-model KL vs bf16 on 642 documents (737,597 scored positions), 
 - Regression probes (image prompt, 8k / 14k needle, DFlash2 fixed probe, greedy decode) pass; greedy texts diverge only at
   near-ties (top-2 logprob gap <= 0.09), as `main` does between DFlash2 on and off.
 
-## `KTQI_INT8_VERIFY` (opt-in, default off; legacy alias `EXL3I_INT8_VERIFY`)
+## INT8 VERIFY (chosen per model: kernel options)
 
 Runs the 17..128-row launches (speculative verify at 3+ sequences) on int8 activations, folded exactly per 128-feature block.
-Unset, outputs are byte-identical to the default path (`test_ks` checks both).
+Off, outputs are byte-identical to the f16 verify rows (`test_ks` checks both).
 
-| bpw | KL vs the default (f16-row) verify | verdict |
-|---|---|---|
-| 2.00 (T 64) | -0.23 % (~ 0 without the top 3 documents) | free: turn it on |
-| 3.00 (T 128) | +0.44 % | a quality-for-speed trade; off by default |
+It is a kernel option of the model (`common/ktq_arch/ktq_kernel_opts.h`), one row a plugin in its defaults table:
 
-Speed with it on: DFlash2 b4 / b8 / b12 step x0.92 / 0.87 / 0.87 vs the default path (+12-14 % aggregate tok/s);
-no gain at 1..2 sequences (int8 is not used below 17 rows). Between 2.00 and 3.00 and above 3.00 it is unmeasured; the cost
-grows with bpw because the int8 activations' error stops hiding under the weight error.
+| plugin | INT8 VERIFY |
+|---|---|
+| `qwen35_ktq` (Qwen3.5 / 3.6 / 3.8 dense) | automatic: on when the mean rate of the container's dense trunk weights is at most 5.1 bpw (the measurements below) |
+| `qwen4_ktq` (qwen4exp / qwen4moe / qwen4) | on (the DFlash2 serving configuration of Qwen4-35B-A3B) |
+| every other plugin | off |
+
+At load the plugin surveys the rates from the entries' own encodings (nothing is stored in the file) and notes the outcome
+on stderr (`radiance: qwen35_ktq: note: kernel options: 4.xxx bpw over N surveyed weight(s); int8_verify on (automatic; on to
+5.10 bpw)`). The
+choice reaches `ktqi_dense` as the `int8_verify` parameter of every declaration and sets the row count the AQ producers
+issue from, so producer and consumers agree (`KTQI_IFACE_VERSION` 8). **`KTQI_INT8_VERIFY` / `EXL3I_INT8_VERIFY` are gone:**
+no environment variable moves it; per-model values will come from radiance's plugin options (`plugin-options:` in
+radiance.yaml) once radiance has them. The same struct is where later per-model kernel settings (K split, slab tiles,
+routed-expert scheduling) get their value and defaults row.
+
+Quality: whole-model KL vs bf16 on 642 documents (737,597 scored positions), switch on vs the default f16 verify rows, every
+row pushed through the 17..64-row (T 64) or 65..128-row (T 128) verify kernels. Qwen3.8-27B EXL3-V3, host-embed files.
+
+| bpw | KL, f16 rows | T 64: on vs off (95 % CI) | T 128: on vs off | the default prefill path (int8 rows from 129 rows) vs f16 rows |
+|---|---|---|---|---|
+| 2.00 | 0.0945 | -0.23 % (~ 0 without the top 3 documents) | +0.11 % (biased fold) | +0.24 % |
+| 3.00 | 0.0219 | +0.35 % (biased fold) | +0.44 % | +0.41 % |
+| 4.00 | 0.00607 | +0.88 % [0.997, 1.020] | +1.45 % [1.008, 1.022] | +1.41 % |
+| 5.00 | 0.00185 | +4.95 % [1.038, 1.062] | +4.19 % [1.026, 1.056] | +5.34 % |
+| 6.00 | 0.00066 | +14.9 % [1.123, 1.180] | +15.4 % [1.109, 1.202] | +12.6 % |
+
+The int8 rows cost a roughly constant 5e-5 .. 1e-4 of absolute KL, so the relative cost climbs as the file's own KL falls.
+The last column is the reference: prefill already runs on the same int8 rows and pays the same; the switch gives the verify
+rows the prefill's numerics.
+
+Speed, R9700 (210 W cap), TP1, DFlash2 on, step time with the switch on / off (two interleaved passes; acceptance moves
+within its run-to-run spread at every size):
+
+| bpw | 4 sequences | 8 | 16 |
+|---|---|---|---|
+| 2.00 | x0.88 | x0.86 | x0.85 |
+| 3.00 | x0.88 | x0.86 | x0.86 |
+| 4.00 | x0.91 | x0.88 | x0.87 |
+| 5.00 | x0.94 | x0.92 | x0.89 |
+| 6.00 | x0.99 | x0.96 | x0.92 |
+
+No gain at 1..2 sequences (int8 is not used below 17 rows). Kernel bench (`bench_twopass --cold`, the layer's dense ops,
+switch on / off) by the tensor's rate K: the higher the rate, the more the weight read bounds the launch and the later int8
+pays.
+
+| K | 17 rows | 32 | 48 | 64 | 128 | pays from |
+|---|---|---|---|---|---|---|
+| 2 | 0.86 | 0.88 | 0.85 | 0.84 | 0.79 | 17 rows |
+| 3 | 0.86 | 0.87 | 0.86 | 0.85 | 0.80 | 17 rows |
+| 4 | 0.93 | 0.95 | 0.87 | 0.85 | 0.81 | 17 rows |
+| 5 | 1.01 | 0.98 | 0.95 | 0.87 | 0.81 | 32 rows (worth it from 64) |
+| 6 | 1.00 | 0.99 | 0.99 | 0.93 | 0.88 | 32 rows (worth it from 64) |
+
+Guidance, and qwen35_ktq's automatic rule: **on for files up to 5.00 bpw, off at 6.00.** At 2.00 .. 3.00 the switch is free or nearly (<= +0.4 %
+KL for x0.85-0.88 steps); at 4.00 it trades ~+1 % KL for x0.87-0.91; at 5.00 +4-5 % relative KL, which is ~1e-4 absolute, for
+x0.85-0.94; at 6.00 it costs +13-15 % relative KL for x0.92-0.99.
+
+A start row by the tensor's rate (int8 rows from 17 rows to K4, 33 to K5, 49 to K6, 65 above; a producer site issuing AQ
+from the largest of its consumers' rows) was built and measured, and is not adopted. Consumers quantising their own rows
+do pay later at higher rates (R9700 layer bench, int8 / f16 rows at 17..32 / 33..48 / 49..64 / 65..128 rows: K2-K3.5
+x0.87-0.92 / 0.86 / 0.84 / 0.81, K4 x0.95 / 0.86 / 0.84 / 0.80, K4.5 x1.04 / 0.89 / 0.84 / 0.81, K5 x1.01 / 0.94 / 0.86 /
+0.84, K6 x1.01 / 0.99 / 0.93 / 0.90, K6.5-K8 x1.02-1.06 / 1.00 / 0.99-1.01 / 0.93), but in serving the producer writes one
+form for all its consumers, and e2e the rule is slower than the plain switch at every size (DFlash2 step / switch off at
+4 / 8 / 16 sequences, rule against switch: 4.00 x0.96 / 0.92 / 0.89 against x0.92 / 0.90 / 0.89; 5.00 x1.00 / 0.88 / 0.88
+against x0.94 / 0.85 / 0.85; 6.00 x1.00 / 0.94 against x0.96 / 0.92). It removes KL cost only where it removes the gain: with
+int8 rows on the rates up to K4 alone (the rule's launches of 17..32 rows) the cost is -0.3 % at 5.00 and +0.8 % at 6.00
+(both CIs cover 1; with the rates up to K5 +1.4 % [0.997, 1.030] at 5.00 and +0.1 % at 6.00) against +5 % / +15 %, while launches from 49 rows are the plain
+switch's bytes. The cost at 5.00 / 6.00
+sits in the tensors above K4, which is also where the 8- and 16-sequence gain comes from: choose the switch by the file's
+bpw. Patch and data: rad-exl3-mix `experiments/271-oot-perf-pass-3/`, `data/w271/`.
+
+## Fractional K in the decode GEMV
+
+The byte-sum GEMV (mad `a8g128`; in serving the 1-row launches reading the producer's xb rows, and 2 rows by itself at
+K <= 2) ran slower at fractional K than the linear mix of its integer neighbours: 5-11 % at 1 row from K1.25 to K2.25 (+3 %
+at K2.5), 12-21 % at 4 rows at every fractional K. The decode VALU is the same; the weight loads were not: four b32 loads a tile a k step at
+fractional K, two at integer K1 / K2. A lane decodes two runs of four positions 8 positions apart; at integer K the compiler
+folds their shared words from `Plan<BITS>`'s lane arithmetic, at fractional K the word indices come from the plan table and it
+cannot (a test build where run 1 reuses run 0's offsets ran fractional K at integer speed).
+
+- **`RateFrac` JOIN** (KA 1..3, m 18..62): run 1's window ends at most 32 bits after run 0's, so the two runs touch three words,
+  run 1's pair and run 0's first; `madh` takes run 0's second word from run 1's pair (one `v_cndmask` a tile a k step, at use).
+  Same words, same bits. `ktqi_plan_tab_test` checks the invariant for every lane (it fails at KA 4, where the runs can be 40
+  bits apart).
+- **A scheduling fence** (`__builtin_amdgcn_sched_barrier(0)`) after each k step's loads in every fractional GEMV instance:
+  without it the scheduler sank the loads toward their use and at 2+ rows the two-stage prefetch drained every k step (JOIN
+  alone ran 4 rows 15 % slower; at KA 4..7 the fence alone removes most of the 2..8-row penalty). Integer K keeps its schedule
+  (same ISA).
+
+R9700, `bench_twopass --cold`, ms a token over the trunk GEMVs (64 layers, 48 GDN : 16 attention), median of 4 interleaved
+rounds; 1 row = producer rows (`a8q`), 2 rows = the GEMV's own rows (`a8`, K <= 2), 4 rows = producer rows through the
+`MAD_GEMV_T` pin (not a serving path):
+
+| K | 1 row before -> after | 2 rows | 4 rows (pin) |
+|---|---|---|---|
+| 1.25 / 1.5 / 1.875 | 17.46 -> 16.64 / 17.63 -> 16.82 / 17.78 -> 16.90 (x0.95) | 22.10 -> 21.93 / 22.17 -> 21.96 / 22.52 -> 22.14 | 34.5 -> 30.7 (x0.89) |
+| 2 (integer) | 16.05 / 16.12 | 20.91 / 20.85 | 30.9 / 30.8 |
+| 2.125 / 2.25 / 2.5 / 2.75 | 18.14 -> 17.03 / 18.25 -> 17.33 / 19.10 -> 18.35 / 20.01 -> 19.35 (x0.94-0.97) | - | 34.9-35.7 -> 31.2-31.6 |
+| 3.25 / 3.5 | 21.97 -> 21.49 / 22.86 -> 22.48 (x0.98) | - | 36.5-36.8 -> 32.2 |
+| 4.25 / 4.5 / 5.5 / 6.5 | x0.989 / 0.988 / 0.989 / 0.994 | - | 37.2-45.2 -> 33.0-39.6 (x0.84-0.89) |
+
+Left over at 1 row: ~6 % below K2 against the K1 / K2 mix (three loads and a select against two), within +-2 % from K2.125
+up. Outputs byte-identical: `bench_twopass` digests at every rate from K1 to K7.875 (incl. integers) x 9 shapes x 1 / 2 / 4
+/ 8 / 16 rows; jc228 KL at 2.00 / 4.00 identical rows (KL reads run prefill / verify batches: radiance needs >= 64 tokens a
+chunk on this model); greedy texts identical at 2.00 / 2.50 / 4.00 with DFlash2 off and on.
+
+E2e, batch-1 decode step (server ms a step; R9700 at 210 W, TP1, two interleaved passes, radiance 2.5.0):
+
+| file | DFlash2 off, ctx 0 | ctx 8k | decode tok/s, ctx 0 | DFlash2 on, ctx 0 |
+|---|---|---|---|---|
+| 2.00 | 21.31 -> 20.54 (x0.964) | 22.51 -> 21.68 (x0.963) | 46.9 -> 48.7 (+3.7 %) | 31.96 -> 32.00 (x1.001) |
+| 2.50 | 22.33 -> 21.49 (x0.962) | 23.46 -> 22.59 (x0.963) | 44.8 -> 46.5 (+3.9 %) | 32.76 -> 32.75 (x1.000) |
+| 4.00 | 26.76 -> 26.39 (x0.986) | 27.84 -> 27.47 (x0.987) | 37.4 -> 37.9 (+1.4 %) | 36.12 -> 36.10 (x1.000) |
+
+With DFlash2 on the verify launches are 8 rows (nt_pass's decode form, unchanged), so the step does not move.
+
+Tried and dropped: the same JOIN (with or without the fence) in nt_pass's decode form at 3..16 rows (x0.99-1.02: its WMMA
+decode does more work a load); selecting run 0's word at load time, or loading the rows before the weights (neither stops the
+loads sinking). Not attempted: one b64 load a run (two loads a tile, the integer count) -- a gfx12 raw buffer load with a
+negative offset returns 0 for every dword, so the lanes whose window wraps the tile's ring would need 2-3 more selects a run,
+in a range (below K2) where the GEMV is VALU-bound. nt_pass's decode form keeps a smaller fractional
+penalty at 9..16 rows (DFlash2 verify at 2+ sequences): +2 % at K2.125, +4-5 % at K3.25-3.5, +6-9 % at K4.25-4.5 at 16 rows;
+<= 2.5 % at 8 rows. Patch and data: rad-exl3-mix `experiments/286-frac-decode/`.
+
+## Fractional K across the kernels (pass 5)
+
+A survey of every kernel that reads fractional-K weights against the linear mix of its integer neighbours (RX 9070 XT,
+`bench_twopass --cold`, the 48 : 16 layer; MoE `test_moe --bench --rate`), then the fixes. Measured in a process's steady
+state: the first launches of a process run in another memory state (at 16 rows gate_up K3 156 -> 147 us and K3.25
+160 -> 168 us over the first ~100 launches), so every bench row is taken after a warm-up.
+
+| kernel (rows) | fractional penalty before | cause | fix |
+|---|---|---|---|
+| decode form, 16 rows (DFlash2 at two sequences) | +5-10 % at K3.25-4.75, +5 % K7.5 | nontemporal weight loads | plain loads (below): K3.25 +4.9 -> +0.7 %, K4.25 +8.5 -> +4.5 %, K4.5 +5.8 -> +3.0 % |
+| decode form, 2..8 rows | <= 1.7 % above K3; K1.5-2.5 +0.5-2.6 % | (NT) | plain loads below K3.5: x0.97-0.99 |
+| GEMV, 1 row (producer rows) | +4.5-6 % below K2, sub-1 +19-28 % vs K1 | open (w286's three loads + a select below K2) | JOIN at sub-1: no gain (below) |
+| slab / INT8 VERIFY, 17..128 rows | K5.5 +4 % / +13 %, K6.5 i8 +6 %, K7.5 +3.6 / 7.6 % | INT8 VERIFY's 4-tile form spills at K7 and K5.125-7.875 | open (below) |
+| prefill (A8), 512 / 2048 rows | <= 1.6 % | - | - |
+| TP2 / TP4 slices | TP2 16 rows +2.4-4.3 % at K3.25-4.5; TP4 <= 2 % but K5.5 / 6.5 +2-4 % at 1-4 rows | as TP1 | as TP1 |
+| MoE experts | 64 tokens +4-13 % at K3.25-5.5; 2048 +1-4 % (K5.5 +7 %) | open | open |
+| sub-1 rates in nt_pass | K0.5 +12-21 % over K1 itself (fewer bytes, slower) | the salted decode | open |
+| rerank, embed | none by construction: one rate-generic code path (run-time m) | - | - |
+
+**Plain loads where NT loses** (`ktqi_plain_loads`, nt_pass's PL flag): the decode form's K loop at K3 and K3.25 is the same
+instructions and schedule (24 b32 + 6 b64 loads, 234 VALU, 7 waits a 3-step iteration, occupancy 8); under rocprofv3 the two
+take the same cycles. Without the nontemporal hint (`-DKTQR4D_NT=0`) gate_up at 16 rows went K3.25 168.9 -> 155.3 us,
+K4.25 206 -> 191, while integer K4 lost (173 -> 181) and fractional K >= 3.5 lost 0.5-2 % at 1..8 and 17..32 rows. So
+the loads are plain for fractional K below 3.5 at every row count and, from K3.5, at 9..16 rows (KA 3..4) and past 32 rows.
+Same bits (digests below). The whole-layer effect per cell (no-NT / NT where the policy loads plainly, s2):
+
+| K | 4 rows | 8 | 16 | 32 | 64 | 128 |
+|---|---|---|---|---|---|---|
+| 1.5 | x0.991 | x0.985 | x0.975 | x0.976 | x0.987 | x0.987 |
+| 2.25 | x0.982 | x0.975 | x0.964 | x0.970 | x0.974 | x0.984 |
+| 2.5 | x0.980 | x0.972 | x0.966 | x0.978 | x0.983 | x0.980 |
+| 3.25 | x1.003 | x0.998 | x0.960 | x0.987 | x0.987 | x0.990 |
+| 4.25 / 4.5 | NT | NT | x0.963 / 0.974 | NT | x0.988 / 0.987 | x0.986 / 0.980 |
+
+E2e (9070 XT, TP1, radiance 2.5.0, server ms a decode step, two interleaved passes; every load plain at fractional K in
+nt_pass, which is the committed policy for these files' rates below K3.5): 2.50 bpw DFlash2 on, one sequence x0.979, two
+sequences x0.970; 3.00 bpw DFlash2 off x0.996. Greedy texts identical.
+
+Tried and dropped: JOIN at sub-1 in the byte-sum GEMV (at KA 0 a lane's runs end at most 8 bits apart, so the KA 1..3 JOIN's
+invariant holds at m 2..14 too; three loads a tile: K0.25 / K0.5 at 1 row x1.024 / 1.013, 2 rows x1.003 / 0.996); the plan computed in registers instead of the table (`ktqi_plan.h` arithmetic: no change at 16 rows);
+the scratch's placement (offsets 0..32 MB: no change); INT8 VERIFY's spilling rates on two tiles a workgroup row
+instead of four (no spill, but the weight decoded twice as often: K5.5 at 49 / 128 rows x1.18 / 1.34 slower); plain loads
+in the GEMV (fractional K >= 3.5 x1.005-1.009). Open: INT8 VERIFY's four-tile instance at the three-word rates spills
+(240 VGPRs, 44-96 B of scratch in the K loop; `amdgpu_waves_per_eu(5, 5)` for those instances removes it, not measured
+yet); MoE without NT ran x0.93-0.98 at 2048 tokens and x0.78-0.96 at 1..64 tokens, but `test_moe --bench` re-reads hot
+weights, so it wants a cold-weight bench first; the sub-1 decode in nt_pass; integer K3 / K5 MoE at 16 tokens run 20-30 %
+slower than K2 / K4. Data and scripts: rad-exl3-mix `experiments/291-frac-allk/`.
+
+## Two R9700s (TP2)
+
+Qwen3.8-27B EXL3-V3 (host-embed files) at TP2 on two R9700s at the 210 W cap (box2: PCIe 4.0 x16 upstream links, the two cards
+on different root complexes of an EPYC 7443, peer to peer, chained launches on), radiance 2.5.0. Before this pass TP2's step was
+x0.65-0.71 of TP1's at batch 1 and 4 (2.00 batch 1: 20.16 -> 14.32 ms), prefill tok/s x1.60-1.70.
+
+After this pass (`b6048be` vs `d7ae507`; bench61 rows, medians of 3 timed runs, mean of two interleaved passes; step = server ms a
+decode step, prefill tok/s = prompt / ttft):
+
+| file | TP | DFlash2 | step b1 ms | b1 tok/s | step b4 ms | b4 aggregate tok/s | prefill 2k / 8k tok/s |
+|---|---|---|---|---|---|---|---|
+| 2.00 | 2 | off | 14.21 -> 12.73 (x0.896) | 70.4 -> 78.5 | 18.82 -> 17.37 (x0.923) | 209 -> 226 | 4242 / 4174 -> 4201 / 4164 |
+| 2.00 | 2 | on | 22.02 -> 20.01 (x0.909) | (acceptance-bound) | 28.54 -> 27.06 (x0.948) | | |
+| 2.50 | 2 | off | 14.91 -> 13.31 (x0.893) | 67.0 -> 75.1 | 19.31 -> 17.72 (x0.918) | 203 -> 222 | 4199 / 4122 -> 4202 / 4122 |
+| 2.50 | 2 | on | 22.48 -> 20.25 (x0.901) | | 28.70 -> 27.11 (x0.945) | | |
+| 4.00 | 2 | off | 17.18 -> 16.08 (x0.936) | 58.2 -> 62.2 | 20.47 -> 18.58 (x0.908) | 192 -> 211 | 4157 / 4111 -> 4159 / 4112 |
+| 4.00 | 2 | on | 23.93 -> 21.51 (x0.899) | | 31.13 -> 28.84 (x0.926) | | |
+| 2.00 | 1 | off | 20.40 -> 19.87 (x0.974) | 49.0 -> 50.3 | 28.73 -> 28.27 (x0.984) | 136 -> 139 | 2573 / 2464 -> 2561 / 2457 |
+| 2.00 | 1 | on | 31.91 -> 31.27 (x0.980) | | 41.78 -> 40.66 (x0.973) | | |
+| 4.00 | 1 | off | 26.46 -> 26.07 (x0.985) | 37.8 -> 38.3 | 31.42 -> 31.14 (x0.991) | 125 -> 126 | 2545 / 2446 -> 2529 / 2446 |
+| 4.00 | 1 | on | 36.20 -> 35.67 (x0.985) | | 45.08 -> 44.89 (x0.996) | | |
+
+TP2 / TP1 step at 2.00, batch 1 / 4: x0.696 / 0.655 -> x0.641 / 0.614 (DFlash2 off), x0.690 / 0.683 -> x0.640 / 0.666 (on); at 4.00
+x0.649 / 0.652 -> x0.617 / 0.597. Prefill moves within its run-to-run spread (+-1 %): nothing here touches the A8 path.
+
+Where a TP2 step went (profile-ops, 2.00; rank 0 and rank 1 alike -- one rate a tensor and even splits give every rank the same
+bytes): at batch-1 decode the GEMVs (ktqi_dense 9.7 ms of a profiled step, TP1 16.5), the weight reads beside the collectives
+(153 a step), 128 all-reduces of a 10 KB row (~16 us each, latency), the replicated norm + quant sites (actq, not halved); at a
+2048-row prefill chunk the all-reduce is ~120 of ~490 ms (21 MB a reduction at ~23 GB/s). After the pass a profiled TP2 batch-1
+step is the GEMVs 69 %, the all-reduces 12 % (128 of ~16 us), the replicated norm + quant sites 12 %.
+
+The changes, each measured on its own (TP2, 2.00, step time):
+
+| change | DFlash2 off b1 / b4 | DFlash2 on b1 / b4 | numerics |
+|---|---|---|---|
+| no weight reads beside the collectives in the dense build (trunk, GDN out projection, drafter) | 14.31 -> 13.01 / 18.81 -> 17.43 ms | 21.77 -> 19.76 / 28.43 -> 26.90 ms | exact |
+| decode K split: at least six 128-blocks a slice (first form, every shape; measured with the reads still on) | x0.966 / x0.964 | x0.950 / ~1 | rounding-level |
+| all-reduce + add + next norm as one `ar_rmsnorm` where the AQ site does not take the rows | x1.000 / x0.991 | x0.988 / x0.978 | exact |
+
+- **The weight reads beside the collectives** (radiance's `prefetch_beside`, 12 MB of the next GEMM's weight beside each decode
+  all-reduce, the delta net's out projection's 8 MB beside its recurrent update, the drafter's beside its own) cost the trunk's
+  GEMVs time and bought none back: by bytes, 0 / 1 / 4 / 12 / 24 MB beside each all-reduce gave 13.37 / 13.36 / 13.56 / 14.31 / 14.35
+  ms (so the reads, not the second lane, cost); the out projection's read +0.36 ms at TP2 and +0.43 at TP1 (20.37 -> 19.94 ms, the
+  one read declared at one rank); the drafter's +0.12 ms at DFlash2 b1. The dense build declares none (`weight-prefetch: off`
+  gave the same step). The trunk's decode GEMVs load their weights nontemporally (`KTQR4D_NT`), which may be why a line read ahead
+  does not help them; the routed build keeps its reads (not measured).
+- **K split:** at TP2's rank extents most trunk shapes are narrow in K (out / o 3072) or N (z 3072, qkv 5120, qg 6144), and the rule's
+  ~512 workgroups gave 11-20 slices of 2-4 blocks; slices of at least six blocks are 5-8 % faster on those (bench_twopass --cold,
+  K2 / K4, 1 and 8 rows; ms a token over the trunk GEMVs: TP2 x0.979 / 0.972 at K2, x0.985 / 0.967 at K4; TP1 x0.995 / 0.978,
+  x0.999 / 0.998). attn_k / v (N 512 / 1024) want the slices (x1.03-1.14 slower with six) and keep two. The partial sums add in
+  another grouping, so the decode rows move by rounding: radiance cannot read a KL there (it needs 64-row chunks on this model), so
+  the 1-row steps' own top-20 distributions were compared over 150 prompts x 24 tokens (`lp293.py`, up to the first differing
+  token): against the old rule KL median 4.6e-5, p90 4.7e-4, p99 1.9e-3 (TP2, 3119 positions; TP1 alike), below what TP2 itself
+  does to TP1's (1.1e-4 / 1.0e-3 / 6.6e-3); the other changes are bit-equal there. test_ks holds the split to the unsplit form.
+  jc228 KL of the whole pass, which reaches the rule only in a read's short chunk tails: TP2 2.00 0.094530 -> 0.094530 (+0.0002 %),
+  TP1 0.094569 -> 0.094570 (+0.0008 %), identical rows 0.9999 both.
+- **ar_rmsnorm:** libr4d's fused all-reduce + residual add + RMS norm (byte-identical to the three) takes the block before's
+  reduction at 2..16 rows (DFlash2's verify, small batches) and at the final norm; the 1-row band keeps the AQ site's fused norm +
+  quant (xb) and the A8 rows theirs, each after a separate all-reduce. jc228 KL rows identical at 2.00 and 4.00, greedy texts
+  identical (2.00 / 4.00, DFlash2 on / off).
+- TP2 vs TP1, jc228 (scored rows, paired per document): 2.00 -0.04 % [0.994, 1.005]; 4.00 -1.05 % [0.978, 0.999], -0.19 % [0.994,
+  1.002] without the top 3 documents.
+
+Tried and dropped at TP2: a pipelined prefill (each per-row op -- AQ sites, projections -- in two row pieces, each piece's
+all-reduce on lane 1 beside the next piece's projections; the delta net's and the attention's cores whole; bit-exact by
+construction): x0.98 prefill tok/s (2.00 / 4.00, 2k / 8k), x0.96 with the plain all-reduce instead of the `overlap` 1 form. With
+an all-reduce running beside them on lane 1 the GEMMs ran 22 % slower and the AQ sites 2.3x per row. Patch and data: rad-exl3-mix
+`experiments/293-tp2-perf/`.
+
+## General pass (pass 5c): where a step goes on the R9700
+
+w291's and w293's branches merged (digests and jc228 KL at TP1 / TP2 identical to w293's final), then a step profile at 2.00 / 2.50 / 4.00,
+TP1 / TP2, batch 1 / 4, DFlash2 off / on and an 8k prefill: radiance's per-op profiler (`profile-ops`; a sync an op, so small ops read long;
+rocprofv3 cannot trace the server: traced from launch the load fails, attached after load the first decode step fails), kernel-only times from
+`bench_twopass` under rocprofv3. Share of the profiled step (rank 0, %):
+
+| file, TP | unit | trunk ktqi_dense | head | ktqi_actq | all-reduce | delta net | attention | DFlash2 drafter | other | idle before launches |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2.00, 1 | decode b1 | 73.8 | 2.9 | 8.1 | - | 3.3 | 1.7 | - | 0.5 | 9.6 |
+| 2.00, 1 | b4 | 74.3 | 2.9 | - | - | 7.6 | 1.9 | - | 6.1 | 7.3 |
+| 2.00, 1 | DFlash2 b1 | 63.8 | 2.5 | - | - | 5.3 | 2.3 | 11.4 | 6.3 | 8.4 |
+| 2.00, 1 | prefill 8k | 80.4 | - | 7.4 | - | 4.7 | 6.2 | - | 0.9 | 0.4 |
+| 2.00, 2 | decode b1 | 55.3 | 3.5 | 10.1 | 10.5 | 3.2 | 1.9 | - | 0.6 | 14.8 |
+| 2.00, 2 | b4 | 62.3 | 3.8 | - | 11.8 | 6.4 | 2.2 | - | 2.6 | 10.9 |
+| 2.00, 2 | prefill 8k | 57.7 | - | 7.8 | 25.0 | 3.5 | 4.6 | - | 0.7 | 0.8 |
+| 4.00, 1 | decode b1 | 79.1 | 3.2 | 6.1 | - | 2.5 | 1.3 | - | 0.4 | 7.4 |
+| 4.00, 2 | decode b1 | 62.0 | 4.2 | 8.0 | 9.3 | 2.5 | 1.5 | - | 0.5 | 12.0 |
+
+- **The 1-row GEMV** reaches 35-65 % of the 644.6 GB/s weight roofline at 2.00 (gate_up 418 GB/s, down 345, gdn_qkv 319, gdn_z 260, the
+  5120 x 6144 outputs 225) and 57-87 % at 4.00. Kernel-only, gdn_z (6144 x 5120, K2) runs 21.7 us (362 GB/s) in 288 workgroups: too few weight
+  bytes in flight for the memory latency. A launch alone adds ~9 us, back to back ~3-5 us (attn_k / v 17.0 -> 12.3 us in bursts of 16).
+- **ktqi_actq**: 8 % of a 1-row step (10-11 us a site), 7.4 % of prefill at 54-65 % of the bandwidth roofline (the rmsnorm site keeps
+  rmsnorm_body's summation order, so its loads stay as they are).
+- **Prefill A8 GEMM** 151-161 int8 TOPS in a TP1 chunk, 174-181 in TP2's slices; alone, full and half N run 184-192: a TP1 prefill holds the
+  card at the 210 W cap at sclk ~1.87 GHz (TP2 ~2.2-2.3 GHz), so it is power-bound.
+- **TP2**: the head is computed whole on both ranks (3.5-4.4 % of a step); the all-reduce is 10-12 % of decode (latency) and 25 % of prefill.
+- The idle time before launches (7-15 %), the delta net's recurrent update (3-9 %), the drafter and the 2..16-row norms are radiance core's.
+
+Changes (each with digests identical to its base; R9700, `bench_twopass --cold`, steady state, two interleaved rounds):
+
+| change | effect |
+|---|---|
+| w291's plain loads at fractional K (`5f19a8b`), measured on the R9700 | decode form 16 rows K3.25 x0.959, K3.5 x0.969, K4.25 x0.954, K4.5 x0.970; K1.5-2.5 at 4..32 rows x0.98-0.99. E2e TP1 DFlash2 on: 4.00 two sequences x0.960, one x0.999; 2.00 / 2.50 x0.996-0.999. The slab at 33..64 rows K6.5 / K7.5 is x1.02-1.03 slower plain here (x0.94-0.99 at 65..128): left as is |
+| INT8 VERIFY: five waves for the four-tile instance at the three-word rates (`d697066`, the spill) | 49..64 rows x0.89-0.90 at K5.125 / 5.5, x0.94-0.97 at K6.5-7.875; 128 rows x0.90-0.98 (K7 x1.015); 96 rows unchanged |
+| MoE int8 tile: plain weight loads (`ad171aa`) | cold experts (`test_moe --bench --cold 32`): gate_up + down x0.88-0.97 at 64 tokens and x0.94-0.99 at 2048 (K4: x1.01 / x0.97-0.99); integer K at 16 tokens x1.00-1.02. Gemma-4-26B-A4B TP1 prefill 2k / 8k +3.3 / +3.1 %, decode x0.998. With hot experts the f16 / dot forms also looked faster without NT at 1..4 tokens (x0.89-0.96); cold they do not move (x0.97-1.015), so they keep NT |
+| byte-sum GEMV: four load stages at the two-word fractional rates (`0de0d0d`, `KTQI_MAD_PF_FRAC`) | 1 row x0.96-0.99 at K0.5-4.75 (K2.5 x0.961, K2.25 x0.971, K1.5 x0.968, K3.25 x0.972), the same in bursts of 16; the 2-row GEMV at K <= 2 x0.97-0.99. Integer K3 / K5 / K6 lost at four (x1.04-1.18) and K5.5+ (x0.99-1.02, x1.08 at 2 rows): they keep two |
+
+E2e, this pass's tree against w293's final (`b6048be`), TP1, server ms a decode step (prefill: tok/s), two interleaved passes:
+
+| file | decode b1 | b4 | DFlash2 b1 | DFlash2 b2 | DFlash2 b4 | prefill 2k / 8k tok/s |
+|---|---|---|---|---|---|---|
+| 2.00 | 19.91 -> 19.74 (x0.992) | x1.007 | x0.998 | x1.002 | x0.976 | x0.993 / 0.993 |
+| 2.50 | 20.90 -> 20.57 (x0.984) | x1.005 | x0.996 | x1.003 | x0.994 | x1.001 / 1.004 |
+| 4.00 | 26.13 -> 25.87 (x0.990) | x1.003 | x0.998 | x0.959 | x0.991 | x0.995 / 0.990 |
+| 2.00, TP2 | 12.79 -> 12.56 (x0.982) | x1.006 | - | - | - | x1.001 / 0.998 |
+
+Greedy texts identical (the three files, DFlash2 off and on; TP2 2.00). Batch 4 without DFlash2 reads x1.003-1.007 in every pass (the 2..8-row decode
+form: w291's plain loads below K3.5; alone the kernel is faster plain, x0.98-0.99). NT kept at 2..8 rows (`pl9`) gave batch 4 x0.997-0.998
+(2.00 / 2.50, two passes) while the 8-row DFlash2 verify gained x0.996-0.997 from plain loads: a wash, left as w291 set it. Prefill moves
+within its +-1 % spread.
+
+The routed build's weight reads beside the collectives (Gemma-4-26B-A4B m475, TP2, `weight-prefetch: off` against on, two passes): decode
+step 6.50 -> 6.01 ms (x0.926), batch 4 x0.915, prefill 2k x0.998 / 8k x1.011 tok/s -- the same story as the dense build's (w293); gemma4_ktq and
+qwen35moe_ktq still declare them (a plugin change for keptn's routed builds; not made here).
+
+Not done (proposals): FV-A3, the last layer on every prefill row (~1.5 % of a serving prefill: layer 63's q half, attention, o, MLP and two
+AQ sites run for rows whose logits nobody reads; needs a mid-layer gather in qwen35_ktq); sharding the TP2 head (~0.3 ms a TP2 step);
+fusing AQ sites into GEMV / GEMM epilogues (an ABI change); HIP graphs (core); TP4 (no four cards free).
+Patch and data: rad-exl3-mix `experiments/292-general-perf/`.
+
+## Routed experts (MoE)
+
+The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
+expert on average: a unit decodes the expert's weight once for all its tiles. Same bits (`test_moe` W). R9700:
+`test_moe --bench` gate_up at 2048 tokens x0.77-0.85 (Gemma-4-26B-A4B, Hy4-flash expert-parallel, Ling shapes), x0.87-0.93
+(Qwen3.5-MoE, width-sharded Hy4); e2e Gemma-4-26B-A4B prefill 8k +6 %, 32k +5 %; decode unchanged.
+The int8 prefill tile is double-buffered: the next 128-K block's activation rows are loaded under the current block's decode
+and WMMAs and stored into a second LDS tile, one barrier a block instead of two; the code words are loaded two k-steps ahead
+across column tiles and blocks; the epilogue's svh is read once a unit. Same bits (`test_moe` B, W). R9700 `test_moe --bench`
+at 2048 tokens: gate_up x0.93-0.95, down x0.96-1.00; e2e Gemma-4-26B-A4B prefill 8k +2 %, 32k +1.6 %; decode unchanged.
+Parts of the tile compiled out (R9700, Gemma shapes, 2048 tokens): the weight decode is 30-33 % of gate_up and 42-47 % of
+down, the WMMAs 10 % / 17-20 %, the epilogue 10 % / 25-30 %. A decode-once int8 plane an expert (the dense A8 path's scheme)
+ran x1.10-1.13 slower at ~128 rows an expert (the plane is more bytes than the codes it replaces) and x0.91-0.95 at ~256:
+it would pay only for experts a pass routes 250+ rows to. Open: the cross-tile code prefetch in the decode forms -- at 8-16
+tokens it ran x0.80-0.86 at K3 and x0.92-0.96 at K5 but x1.01-1.02 at K4 (9070 XT), so it wants a per-rate choice.
+Where a Gemma-4-26B-A4B step goes (m475, TP1): decode b1 is launch-bound (~780 launches a 12 ms step; the experts' gate_up +
+down 2.3 ms); a 2048-token prefill chunk is experts' gate_up 32 %, attention 24 %, the dense trunk 22 %, experts' down 10 %.
 
 ## Tried and dropped
 Exact fold in the A8 prefill GEMM (7-10 % slower, no quality gain), int8 at 2..16 rows (not faster), K-split retune for the
 int8 kernel, b128 row loads, the 3-tile form at 25..32 rows, dual accumulator chains in the f16 decode form, zero-padding
 missing rows. Patches and data: [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix) (`v3/bench/w256/`, `data/w256/`).
+Pass 2 (R9700): the slab form at 65..128 rows as one workgroup row of 8 tiles (same bits; x0.90-0.95 at 72-80 rows but
+x1.09-1.18 slower at 128: twice the LDS fragment loads a WMMA); the fused A8 GEMM's decode hook fetching code words a
+supertile ahead, as IQR-V4's does (x1.00); 8-tile units for the MoE int8 forms (spills, slower); (5,5) waves per EU for the
+fused A8 GEMM (below).
+
+The fused A8 GEMM (`ktqi_a8_gemmd_kernel`) at `amdgpu_waves_per_eu(6, 6)` without spills against (5,5), R9700 at the 210 W
+cap, same bits (every `bench_twopass` digest equal):
+
+| | (5,5) | (6,6) |
+|---|---|---|
+| compiler resource usage, 11 instances (`-Rpass-analysis=kernel-resource-usage`) | 247 VGPRs, 0 spills, occupancy 5 | 238 VGPRs, 0 VGPR / SGPR spills, 0 B scratch, occupancy 6 |
+| `bench_twopass --modes a8 --cold`, layer mean, (6,6) / (5,5) at 129 / 256 / 512 / 1024 / 2048 / 4096 rows | | K2 x0.940 / 0.941 / 0.933 / 0.926 / 0.939 / 0.953, K4 x0.976 / 0.976 / 0.936 / 0.930 / 0.940 / 0.948, K6 x0.950 / 0.955 / 0.948 / 0.936 / 0.941 / 0.952 |
+| e2e prefill tok/s at 2k / 8k / 32k, TP1, DFlash2 off, two interleaved passes, 2.00 | 2467 / 2386 / 2112 | 2536 / 2446 / 2144 (+2.8 / +2.5 / +1.5 %) |
+| same, 6.00 | 2415 / 2343 / 2082 | 2455 / 2374 / 2102 (+1.7 / +1.3 / +1.0 %) |
 
 ## Open
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
   bit-exact host reference.
 - the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
 - TP4 dense sweeps and a separate `ktqi_moe` benchmark report remain open (R9700 TP1/TP2 across 2.00 to 6.00 bpw up to 128k context are measured in the R9700 section above).
+- TP2: 4.00-6.00 bpw past the K-split rows above, contexts past 14k, the routed build's weight reads beside its collectives (kept;
+  the dense build's cost time on R9700s): to measure. TP2's prefill all-reduce (~a fifth of a 2048-row chunk) has nothing beside it.

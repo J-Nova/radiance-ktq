@@ -23,7 +23,8 @@ static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int EXPERTS_PLAIN = 0;   /* the routed build's refusal class: the experts' encoding answers plain bf16 */
 static int PLAIN_AB = 0;   /* test_ab's refusal case: with it set, an ssm_ab's second encoding read answers plain */
-static int AB_READS = 0;   /* ssm_ab reads since PLAIN_AB was set: the first is the geometry pre-pass, the second the block's */
+static int AB_READS = 0;   /* ssm_ab reads since PLAIN_AB was set: the first two are the kernel options' survey (layers 0
+                            * and 2, ktq_kernel_opts.h), the third the geometry pre-pass, then the block's */
 static int64_t TEST_N_EMBD = 5120;
 static int64_t TEST_N_HEAD_V = 48;
 static int64_t TEST_N_FF_EXP = 1024;
@@ -31,7 +32,7 @@ static int64_t TEST_N_FF_SHEXP = 512;
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     for (int i = 0; source && i < N_V3; ++i)
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
-            if (PLAIN_AB && std::strstr(source, ".ssm_ab.") && ++AB_READS > 1) {
+            if (PLAIN_AB && std::strstr(source, ".ssm_ab.") && ++AB_READS > 3) {
                 /* the pre-pass mapped the layer from an ktqi answer, this read (the block's) is not one */
                 *out = rad_enc_plain(RAD_BF16);
                 if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
@@ -722,7 +723,143 @@ void test_aq() {
         printf("  -> OK (mad, with the fusions: 1 row 7 xb sites with the add + 1 add_rmsnorm, no add alone, the gate's "
                "sigmoid then o's site; 2 rows 8 add_rmsnorm, 1 act_mul)\n");
     }
+    {   /* TP2 (ktq_fuse.h ar_rmsnorm): at rows no AQ site takes (2) each trunk all-reduce goes into the next norm, the
+         * add and the norm as one ar_rmsnorm, the last one into the final norm's; where the sites take the rows (1 row:
+         * xb, 1024: A8) the blocks' all-reduces stay alone and only the final norm's folds */
+        V3_WEIGHTS = v3.data();
+        RadBuilder b6{};
+        RadBuildCtx ctx2 = make_ctx(0, 2, 4096, 262144);
+        assert(qwen35_ktq::declare(&b6, &m, &ctx2) == RAD_OK);
+        auto n6 = [&](const RadCtx& c, const char* opn) {
+            int n = 0;
+            for (const auto& is : c.issues) { const auto* d = b6.op_of(is.op); n += d && d->op == opn; }
+            return n;
+        };
+        for (int64_t T : { (int64_t)1, (int64_t)2, (int64_t)1024 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0;
+            c.world = 2;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            qwen35_ktq::step(&c, &batch);
+            const int n_ar = n6(c, "all_reduce"), n_arn = n6(c, "ar_rmsnorm");
+            /* + the embedding's own all-reduce (the vocab-sharded table), which no norm takes */
+            if (T == 2) assert(n_ar == 1 && n_arn == 8);
+            else        assert(n_ar == 1 + 7 && n_arn == 1);
+            assert(n6(c, "add") == 0 && n6(c, "add_rmsnorm") == 0);
+            assert(report_lint(lint_step(b6, { &c })) == 0);
+        }
+        printf("  -> OK (TP2: 2 rows 8 ar_rmsnorm, only the embedding's all_reduce alone; 1 / 1024 rows 7 trunk all_reduce "
+               "+ the final norm's ar_rmsnorm)\n");
+    }
     V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
+/* The model's kernel options (ktq_kernel_opts.h) at declare: test_aq's trunk (every weight ktqi a8g128 mad) at K4 and
+ * at K6. K4 (4.00 bpw surveyed, under qwen35_ktq's 5.1): every ktqi_dense declaration carries int8_verify 1 and a
+ * 17-row step issues the 13 AQ sites (from KTQI_AQ_I8V_MIN_ROWS rows) with 18 consumers on aq; 16 rows none. K6: every
+ * declaration int8_verify 0, no site below KTQI_AQ_MIN_ROWS (17 and 128 rows), the sites at 129. The environment does
+ * not move it (KTQI_INT8_VERIFY=1 set at K6). The fusions are off (the fuse_off pin), as in test_aq. */
+void test_kernel_opts() {
+    printf("[TEST] Checking the kernel options: int8_verify by the surveyed rate, the AQ sites' rows...\n");
+    qwen35_ktq::ktq_test_pins().fuse_off = 0xF;
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    auto pint = [](const RecOp& op, const char* k, long long dflt) {
+        for (const auto& p : op.p) if (p.key == k) return (long long)p.ival;
+        return dflt;
+    };
+    auto pstr = [](const RecOp& op, const char* k) {
+        for (const auto& p : op.p) if (p.key == k) return p.sval;
+        return std::string();
+    };
+    for (const int rate : { 64, 96 }) {
+        v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+        names.reserve(64);
+        std::vector<std::pair<const Sh*, int>> all;
+        for (int l = 0; l < 4; ++l) {
+            if (l == 3) for (const Sh& x : att) all.push_back({ &x, l });
+            else for (const Sh& x : gdn) all.push_back({ &x, l });
+            for (const Sh& x : mlp) all.push_back({ &x, l });
+        }
+        for (auto& e : all) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, e.first->fmt, e.second);
+            names.push_back(nm);
+            keys_s.push_back(std::string("ktq.act.") + nm);
+        }
+        for (size_t i = 0; i < all.size(); ++i) {
+            const Sh& x = *all[i].first;
+            v3.push_back({ names[i].c_str(), rate, KTQI_CB_MAD, x.stacked, x.rows, x.cols });
+            keys.push_back(keys_s[i].c_str());
+            vals.push_back("a8g128");
+        }
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+        RadModelMeta m = make_qwen35_meta(4);
+        m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+        RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
+        {
+            const int want = rate == 64;
+            if (!want) setenv("KTQI_INT8_VERIFY", "1", 1);
+            RadBuilder b{};
+            assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+            unsetenv("KTQI_INT8_VERIFY");
+            int n_dense = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != qwen35_ktq::kKtqiDenseOp) continue;
+                ++n_dense;
+                assert(pint(op, "int8_verify", -1) == want);
+            }
+            assert(n_dense == 21);
+            auto run = [&](int64_t T, int* n_actq, int* with_aq) {
+                static std::vector<int32_t> toks;
+                toks.assign((size_t)T, 0);
+                static int32_t out1[1] = { 0 };
+                static int32_t cu[3];
+                cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+                RadCtx c{};
+                c.rank = 0;
+                RadBatch batch{};
+                batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+                batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+                qwen35_ktq::step(&c, &batch);
+                *n_actq = 0; *with_aq = 0;
+                for (const auto& is : c.issues) {
+                    const auto* d = b.op_of(is.op);
+                    if (!d) continue;
+                    if (d->op == KTQI_OP_ACTQ && pstr(*d, "form") != "xb") ++*n_actq;
+                    if (d->op == qwen35_ktq::kKtqiDenseOp && is.opd.size() > 6 && is.opd[6].kind == RAD_OPK_BUF) ++*with_aq;
+                }
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            };
+            int na = 0, wa = 0;
+            run(16, &na, &wa);
+            assert(na == 0 && wa == 0);
+            for (int64_t T : { (int64_t)KTQI_AQ_I8V_MIN_ROWS, (int64_t)KTQI_AQ_MIN_ROWS - 1 }) {
+                run(T, &na, &wa);
+                assert(want ? (na == 13 && wa == 18) : (na == 0 && wa == 0));
+            }
+            run(KTQI_AQ_MIN_ROWS, &na, &wa);
+            assert(na == 13 && wa == 18);
+        }
+    }
+    qwen35_ktq::ktq_test_pins().fuse_off = 0;
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+    printf("  -> OK (K4: int8_verify 1 on all 21 declarations, AQ sites from 17 rows; K6: 0, sites from 129, "
+           "KTQI_INT8_VERIFY ignored)\n");
 }
 
 /* The step's fusions (ktq_fuse.h): a 4-layer trunk (GDN 0-2, attention 3), TP1. Declared: an add_rmsnorm a block
@@ -3421,9 +3558,13 @@ void test_parity_state_cvec_tree_prefetch() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(rc == RAD_OK);
 
-        /* 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches (+ DFlash2). */
+        /* MoE, 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches. The dense trunk
+         * declares none (qwen35_ktq.cpp: they cost its GEMVs time), so only its drafter's are declared. */
         const int n_pf = has_op_name(bp, "prefetch");
-        assert(is_moe ? n_pf == 10 : n_pf >= 10);
+        assert(is_moe ? n_pf == 10 : n_pf >= 0);
+        if (!is_moe)
+            for (const auto& o : bp.ops)
+                if (o.op == "prefetch") assert(!o.w.empty() && bp.weights[o.w[0] - 1].name.rfind("blk.", 0) != 0);
 
         auto fn = is_moe ? qwen35moe_ktq::step : qwen35_ktq::step;
         /* Decode 2 seqs (<= 4) -> prefetches on lane 1 when ChainOn(0), lane 0 when ChainOn(1). */
@@ -3431,13 +3572,13 @@ void test_parity_state_cvec_tree_prefetch() {
         const auto v0 = run_passes(bp, fn, { k_dec.get() }, 0, 2);
         assert(steps_ok(v0) && report_lint(lint_step(bp, view(v0))) == 0);
         const int got_pf0 = count_issued_op(bp, *v0[0], "prefetch");
-        assert(got_pf0 == 10);
+        assert(got_pf0 == (is_moe ? 10 : 0));
         int lane1_pf = 0;
         for (const auto& is : v0[0]->issues) {
             const RecOp* o = bp.op_of(is.op);
             if (o && o->op == "prefetch" && is.lane == 1) ++lane1_pf;
         }
-        assert(lane1_pf == got_pf0 && !v0[0]->joins.empty());
+        assert(lane1_pf == got_pf0 && (!is_moe || !v0[0]->joins.empty()));
 
         {
             ChainOn ch(1);
@@ -4014,10 +4155,15 @@ void test_m6_hardening_and_perf() {
                 assert(count_issued(b, *v_txt[0], em_name) == 1);
                 assert(count_issued(b, *v_txt[0], "fill") == 0);
                 assert(count_issued(b, *v_txt[0], "scatter_rows") == 0);
-                assert(count_issued(b, *v_txt[0], "all_reduce") == 4 * 2);
+                /* TP2: below the AQ sites' rows every trunk all-reduce goes into the next norm's ar_rmsnorm (the last
+                 * one into the final norm's); the embedding's stays alone */
+                const int n_fold = world == 2 ? 4 * 2 : 0;
+                assert(count_issued(b, *v_txt[0], "all_reduce") == 4 * 2 - n_fold);
+                assert(count_issued(b, *v_txt[0], "ar_rmsnorm") == n_fold);
 
                 assert(count_issued(b, *v_mm[0], "scatter_rows") == 1);
-                assert(count_issued(b, *v_mm[0], "all_reduce") == 1 + 4 * 2);
+                assert(count_issued(b, *v_mm[0], "all_reduce") == 1 + 4 * 2 - n_fold);
+                assert(count_issued(b, *v_mm[0], "ar_rmsnorm") == n_fold);
                 if (rnk == 0) {
                     assert(count_issued(b, *v_mm[0], em_name) == 1);
                     assert(count_issued(b, *v_mm[0], "fill") == 0);
@@ -4330,6 +4476,7 @@ int main() {
     test_act_modes();
     test_ktqi();
     test_aq();
+    test_kernel_opts();
     test_fuse();
     test_ab();
     test_tp();

@@ -46,7 +46,9 @@
  * h to it.
  *
  * Both sides check KTQI_IFACE_VERSION; bump it on any change below.
- * Version 7: KTQI_AQ_MIN_ROWS lowered from 512 to 129 and opt-in KTQI_INT8_VERIFY (17..128 rows). */
+ * Version 7: KTQI_AQ_MIN_ROWS lowered from 512 to 129 and opt-in INT8 VERIFY (17..128 rows).
+ * Version 8: INT8 VERIFY is the declaration's `int8_verify` parameter (the architecture's kernel options,
+ * common/ktq_arch/ktq_kernel_opts.h); no environment variable sets it (KTQI_INT8_VERIFY / EXL3I_INT8_VERIFY are gone). */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -63,7 +65,7 @@ extern "C" {
 #endif
 
 #ifndef KTQI_IFACE_VERSION
-#define KTQI_IFACE_VERSION 7
+#define KTQI_IFACE_VERSION 8
 #endif
 
 #define KTQI_OP_NT "ktqi_dense"
@@ -92,17 +94,12 @@ static inline int64_t ktqi_aq_row_bytes(int64_t K, int planes) { return (int64_t
  * takes the GEMV with the producer's rows at any T <= KTQI_AQ_XB_MAX_ROWS, but by itself only at 1 (2 below K4) row --
  * past that its nt_pass needs the bf16 rows. */
 #define KTQI_AQ_XB_ISSUE_ROWS 1
-/* INT8 VERIFY (opt-in, default off; ktqi nt.c): with KTQI_INT8_VERIFY (or legacy EXL3I_INT8_VERIFY until r0.9.0,
- * issue #71) set in the environment (non-empty, not "0": ktqi_int8_verify_env) ktqi_dense takes a mad a8g128 launch of
+/* INT8 VERIFY (ktqi nt.c): a declaration with `int8_verify` = 1 has ktqi_dense take a mad a8g128 launch of
  * KTQI_AQ_I8V_MIN_ROWS .. KTQI_AQ_MIN_ROWS - 1 rows (the speculative verify past 16 rows) on the A8 path's int8 rows
- * (another output than without the variable) and reads aq there in the int8 form, so a producer may issue AQ from
- * KTQI_AQ_I8V_MIN_ROWS rows. Both sides read the one variable; without it nothing here changes. */
+ * (another output than with 0, the default) and read aq there in the int8 form, so a producer of such consumers issues
+ * AQ from KTQI_AQ_I8V_MIN_ROWS rows. The architecture chooses the value for the whole model (its kernel options) and
+ * gives the producer site and every consumer the one choice; ktqi itself reads no environment for it. */
 #define KTQI_AQ_I8V_MIN_ROWS 17
-static inline int ktqi_int8_verify_env(void) {
-    const char* s = getenv("KTQI_INT8_VERIFY");
-    if (!s || !*s) s = getenv("EXL3I_INT8_VERIFY"); /* legacy compat; removed in r0.9.0 (#71) */
-    return s && *s && strcmp(s, "0") != 0;
-}
 enum { KTQI_AQ_FORM_I8 = 0, KTQI_AQ_FORM_XB = 1 };
 #define KTQI_AQ_XB_PLANE_BYTES(K) ((4 * (int64_t)(K) + 12 * ((int64_t)(K) / 128) + 255) / 256 * 256)   /* device code too */
 static inline int64_t ktqi_aq_xb_plane_bytes(int64_t K) { return KTQI_AQ_XB_PLANE_BYTES(K); }
@@ -125,6 +122,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "act",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "aq_plane", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "aq_planes", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "int8_verify", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 8: absent = 0 */
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },

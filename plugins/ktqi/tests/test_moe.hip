@@ -3,7 +3,10 @@
 //
 // Usage:
 //   test_moe KTQI.so [--mode <f16|auto|dot|i8>]
-//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>]
+//   test_moe KTQI.so --bench [--mode <f16|auto|dot|i8>] [--shapes SUBSTR[,SUBSTR..]] [--tokens N[,N..]] [--rate K] [--cold N]
+//     (--shapes: only the bench shapes whose name contains one of the substrings; --tokens: those pass lengths;
+//      --rate: both projections of every bench shape at rate K instead of the shape's own;
+//      --cold N: consecutive launches cycle through N routings, so short passes read experts the cache does not hold)
 //
 // Modes:
 //   When KTQI_MOE_MODE is unset and --mode is omitted (ctest default), test_moe runs:
@@ -663,6 +666,36 @@ static void test_invariants_suite(bool strict, const char* mode_label) {
         std::printf("B invariants [%s]: %ld checks (per-mode bit-exact; decode vs prefill worst rel_rms h %.3g, y %.3g)\n",
                     mode_label, n, worst_form_h, worst_form_y);
     }
+}
+
+// The int8 prefill form's wider units (ktqi_moe_rw_i8: gate_up 4 tiles a unit from a pass of 32 rows an expert on average)
+// against ktqi_moe_rw_for's (KTQI_MOE_I8_WIDE=0): bit for bit -- a row's sums do not depend on the unit it lands in.
+static void test_i8_wide_units() {
+    const char* env_mode_raw = std::getenv("KTQI_MOE_MODE");
+    const std::string keep = env_mode_raw ? env_mode_raw : "";
+    set_env_opt("KTQI_MOE_MODE", "i8");
+    long n = 0;
+    for (int m : {48, 64, 80, 40, 104}) {
+        for (bool ungated : {false, true}) {
+            for (int ntok : {120, 301}) {   // 480 / 1204 rows over 9 experts: runs of ~50 / ~130 rows
+                const Case c = make_case(m, ungated ? 384 : 256, 256, 9, 4, ntok, 1, 1, 2, 24, 2, true, ungated);
+                set_env_opt("KTQI_MOE_FORM", "prefill");
+                const DevRun wide = run_dev(c, false, false);
+                set_env_opt("KTQI_MOE_I8_WIDE", "0");
+                const DevRun narrow = run_dev(c, false, false);
+                set_env_opt("KTQI_MOE_I8_WIDE", nullptr);
+                set_env_opt("KTQI_MOE_FORM", nullptr);
+                ++n;
+                if (wide.rc != RAD_OK || narrow.rc != RAD_OK || wide.h != narrow.h || wide.y != narrow.y) {
+                    char s[160];
+                    std::snprintf(s, sizeof s, "W [i8] %s m%d tok%d: wide units != ktqi_moe_rw_for's units", ungated ? "up" : "gu", m, ntok);
+                    fail(s);
+                }
+            }
+        }
+    }
+    set_env_opt("KTQI_MOE_MODE", keep.empty() ? nullptr : keep.c_str());
+    std::printf("W int8 prefill units [i8] (bit-exact): %ld checks over 5 rates x {120, 301} tokens x {gu, up}\n", n);
 }
 
 // Multi-mode cross-check: runs each case across f16, auto (unset), dot, and i8 once per CPU reference.
@@ -1479,6 +1512,11 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
            upload_op_tabs(KTQI_MOE_DOWN, bw->dn_p, &bw->dn_tabs);
 }
 
+static std::vector<std::string> BENCH_SHAPES;   // --shapes: name substrings (empty: every shape)
+static std::vector<int64_t> BENCH_TOKENS;       // --tokens (empty: the default lengths)
+static int BENCH_RATE = 0;                       // --rate: m (16 K) for both projections (0: the shape's own)
+static int BENCH_COLD = 1;                       // --cold: routings a timed loop cycles through (1: the same experts every launch)
+
 static void bench_shape(const BenchShape& sh) {
     Arena war;
     BenchWeights bw;
@@ -1498,10 +1536,13 @@ static void bench_shape(const BenchShape& sh) {
 
     const KtqiMoePos* at_gu = ktqi_moe_positions(KTQI_MOE_GATE_UP);
     const KtqiMoePos* at_dn = ktqi_moe_positions(KTQI_MOE_DOWN);
-    for (int64_t ntok : {1, 2, 4, 6, 8, 16, 64, 256}) {
+    const std::vector<int64_t> toks = BENCH_TOKENS.empty() ? std::vector<int64_t>{1, 2, 4, 6, 8, 16, 64, 256, 2048} : BENCH_TOKENS;
+    for (int64_t ntok : toks) {   // 2048: a prefill chunk (~128 rows an expert at top_k 8 of 128)
         RNG = 0x1234567ull + (uint64_t)ntok;
         const Routing rt = make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0);
         const int64_t T = rt.T;
+        std::vector<Routing> rts;   // --cold: the other routings (same T: every token routes top_k rows)
+        for (int c = 1; c < BENCH_COLD; ++c) rts.push_back(make_routing(ntok, sh.k, sh.ne, 1, 0, 0, 0));
         std::vector<uint16_t> a((size_t)(ntok * sh.D));
         for (auto& x : a) x = f2bf(rndn());
 
@@ -1548,13 +1589,24 @@ static void bench_shape(const BenchShape& sh) {
 
         int live = 0;
         for (int64_t e = 0; e < sh.ne; ++e) live += rt.off[(size_t)e + 1] > rt.off[(size_t)e];
-        const int it = ntok <= 16 ? 200 : ntok <= 64 ? 60 : 30;
+        const int it = ntok <= 16 ? 200 : ntok <= 64 ? 60 : ntok <= 256 ? 30 : 6;
 
-        const double tg0 = time_us([&] { if (launch(PI.gu, g) != RAD_OK) std::exit(3); }, it);
-        const double td0 = time_us([&] { if (launch(PI.dn, d) != RAD_OK) std::exit(3); }, it);
-        const double tp0 = time_us([&] { if (launch(PI.gu, g) != RAD_OK || launch(PI.dn, d) != RAD_OK) std::exit(3); }, it);
+        std::vector<DevOp> gs{g}, ds{d};   // one op pair a routing; the timed loops cycle through them
+        for (const Routing& r2 : rts) {
+            DevOp g2 = g, d2 = d;
+            const RadTensor ts2 = vec_t(ar.up(r2.sorted.data(), (size_t)T * 4), RAD_I32, T);
+            const RadTensor to2 = vec_t(ar.up(r2.off.data(), (size_t)(sh.ne + 1) * 4), RAD_I32, sh.ne + 1);
+            g2.t[(size_t)at_gu->sorted] = ts2; g2.t[(size_t)at_gu->offset] = to2;
+            d2.t[(size_t)at_dn->sorted] = ts2; d2.t[(size_t)at_dn->offset] = to2;
+            gs.push_back(g2); ds.push_back(d2);
+        }
+        size_t ci = 0;
+        auto nxt = [&] { const size_t c = ci; ci = (ci + 1) % gs.size(); return c; };
+        const double tg0 = time_us([&] { if (launch(PI.gu, gs[nxt()]) != RAD_OK) std::exit(3); }, it);
+        const double td0 = time_us([&] { if (launch(PI.dn, ds[nxt()]) != RAD_OK) std::exit(3); }, it);
+        const double tp0 = time_us([&] { const size_t c = nxt(); if (launch(PI.gu, gs[c]) != RAD_OK || launch(PI.dn, ds[c]) != RAD_OK) std::exit(3); }, it);
 
-        if (ntok <= 64) {
+        if (ntok <= 64 && BENCH_COLD == 1) {
             DevOp g1 = g, d1 = d;
             g1.p.push_back(RAD_INT("chain", 1));
             d1.p.push_back(RAD_INT("chain", 1));
@@ -1568,7 +1620,7 @@ static void bench_shape(const BenchShape& sh) {
             std::snprintf(c1t, sizeof c1t, "%.0f", ntok * 1e6 / tp1);
             std::printf("%4lld %5lld %4d | %8.1f %8.1f %8.1f %9.0f | %8s %8s %8s %9s\n",
                         (long long)ntok, (long long)T, live, tg0, td0, tp0, ntok * 1e6 / tp0, c1g, c1d, c1p, c1t);
-        } else {
+        } else {   // chained timings: hot routing only (n/a with --cold)
             std::printf("%4lld %5lld %4d | %8.1f %8.1f %8.1f %9.0f | %8s %8s %8s %9s\n",
                         (long long)ntok, (long long)T, live, tg0, td0, tp0, ntok * 1e6 / tp0, "n/a", "n/a", "n/a", "n/a");
         }
@@ -1583,7 +1635,8 @@ static void run_bench() {
     std::printf("device: %s (%s)\n", prop.name, prop.gcnArchName);
     std::printf("KTQI_MOE_MODE: %s\n", (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
-    std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30), min rep (us)\n");
+    std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
+    std::printf("routings cycled a timed loop: %d%s\n", BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "");
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
@@ -1604,22 +1657,55 @@ static void run_bench() {
         { "Qwen4-35B-A3B TP2 (K5.25)",         84, 84,  256, 2048, 256,  8, 1,  0.0 },
         { "Qwen4-35B-A3B TP4 (K4.5)",          72, 72,  128, 2048, 256,  8, 1,  0.0 },
         { "Qwen4-35B-A3B TP4 (K5.25)",         84, 84,  128, 2048, 256,  8, 1,  0.0 },
+        // Gemma-4-26B-A4B (hidden 2816, moe_intermediate 768, 128 experts, top_k 8): the m300 .. m475 containers' expert rates
+        { "Gemma-4 26B-A4B TP1 (K3.0)",        48, 48,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP1 (K4.0)",        64, 64,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP1 (K5.0)",        80, 80,  768, 2816, 128,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K3.0)",        48, 48,  768, 2816,  64,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K4.0)",        64, 64,  768, 2816,  64,  8, 1,  0.0 },
+        { "Gemma-4 26B-A4B TP2 (K5.0)",        80, 80,  768, 2816,  64,  8, 1,  0.0 },
     };
-    for (const BenchShape& sh : shapes) bench_shape(sh);
+    for (const BenchShape& sh : shapes) {
+        bool take = BENCH_SHAPES.empty();
+        for (const std::string& f : BENCH_SHAPES) take = take || std::strstr(sh.name, f.c_str()) != nullptr;
+        if (!take) continue;
+        BenchShape s2 = sh;
+        if (BENCH_RATE) s2.m_gu = s2.m_dn = BENCH_RATE;
+        bench_shape(s2);
+    }
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench] [--mode <f16|auto|dot|i8>]\n");
+        std::fprintf(stderr, "usage: test_moe KTQI.so [--bench [--shapes SUBSTR,..] [--tokens N,..] [--rate K] [--cold N]] [--mode <f16|auto|dot|i8>]\n");
         return 2;
     }
     bool bench_mode = false;
     std::string cli_mode;
+    auto split = [](const char* v) {
+        std::vector<std::string> out;
+        for (const char* p = v; *p;) {
+            const char* e = std::strchr(p, ',');
+            out.emplace_back(p, e ? (size_t)(e - p) : std::strlen(p));
+            p = e ? e + 1 : p + std::strlen(p);
+        }
+        return out;
+    };
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) {
             bench_mode = true;
         } else if (!std::strcmp(argv[i], "--mode") && i + 1 < argc) {
             cli_mode = argv[++i];
+        } else if (!std::strcmp(argv[i], "--shapes") && i + 1 < argc) {
+            BENCH_SHAPES = split(argv[++i]);
+        } else if (!std::strcmp(argv[i], "--tokens") && i + 1 < argc) {
+            for (const std::string& t : split(argv[++i])) BENCH_TOKENS.push_back(std::atoll(t.c_str()));
+        } else if (!std::strcmp(argv[i], "--rate") && i + 1 < argc) {
+            BENCH_RATE = ktqi_rate_parse(argv[++i]);
+            if (BENCH_RATE < 0) { std::fprintf(stderr, "--rate %s: not a ktqi rate\n", argv[i]); return 2; }
+        } else if (!std::strcmp(argv[i], "--cold") && i + 1 < argc) {
+            BENCH_COLD = std::atoi(argv[++i]);
+            if (BENCH_COLD < 1) { std::fprintf(stderr, "--cold %s: want N >= 1\n", argv[i]); return 2; }
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -1651,6 +1737,7 @@ int main(int argc, char** argv) {
         test_edge_cases_suite(strict, active_mode.c_str());
         test_invariants_suite(strict, active_mode.c_str());
         test_refusals();
+        if (active_mode == "i8") test_i8_wide_units();
     } else {
         std::printf("mode: default multi-mode (f16 strict + auto/dot/i8 rel_rms)\n");
         set_env_opt("KTQI_MOE_MODE", "f16");
@@ -1661,6 +1748,7 @@ int main(int argc, char** argv) {
         set_env_opt("KTQI_MOE_MODE", nullptr);
         test_multimode_suite();
         test_qwen4_suite();
+        test_i8_wide_units();
     }
 
     set_env_opt("KTQI_MOE_MODE", orig_mode.empty() ? nullptr : orig_mode.c_str());

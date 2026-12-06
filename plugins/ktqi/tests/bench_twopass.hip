@@ -2,7 +2,9 @@
 // through its plugin ABI, f16 row against A8 row, and the A8 path's three passes alone. Usage:
 //   bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes gate_up,down,...,head]
 //                          [--m 2048[,M2...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE]
-//                          [--cold] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
+//                          [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]
+//                          [--dims NAME:N:K[:s],...]   (another model's shapes instead of the trunk list; s: stacked)
+//                          [--soff B]   (the scratch B bytes into its allocation: placement sensitivity)
 // Modes (each a row of the output):
 //   f16     row ktqi_gemm_nt, act f16: nt_pass below 512 rows, T2 (two-pass f16 plane) from 512
 //   a8      row ktqi_gemm_nt_a8, act a8g128: the A8 path from 129 rows, nt_pass below (what serving runs)
@@ -46,6 +48,9 @@ static const Shape SHAPES[] = {
     { "attn_v", 1024, 5120, false }, { "attn_o", 5120, 6144, false }, { "ssm_out", 5120, 6144, false },
     { "head", 248320, 5120, false },   // the LM head (row order aside); only when --shapes names it
 };
+
+static std::vector<Shape> DIMS;   // --dims: shapes given on the command line (their names in DIM_NAMES)
+static std::vector<std::string> DIM_NAMES;
 
 static uint64_t RNG = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd() { RNG ^= RNG << 13; RNG ^= RNG >> 7; RNG ^= RNG << 17; return (uint32_t)(RNG >> 16); }
@@ -94,6 +99,7 @@ struct Params {
 struct DevW { void *rec = nullptr, *suh = nullptr, *suh1 = nullptr, *svh = nullptr; std::vector<void*> cold; };
 static bool COLD = false;
 static int BURST = 0;   // --burst N: the time of N back-to-back launches / N instead of each alone
+static int64_t SOFF = 0;   // --soff B: the op's scratch starts B bytes into its allocation (placement sensitivity)
 
 static DevW store(const Shape& s, int m) {
     DevW d;
@@ -155,7 +161,8 @@ static Stat time_it(F&& f, int reps) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,phases,a8q] [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: bench_twopass KTQI.so [--rate 4] [--codebook mad] [--reps 20] [--shapes a,b] [--m M[,M...] | --sweep] [--modes f16,a8,a8x,a8q,phases]\n"
+                                   "       [--csv FILE] [--cold] [--burst N] [--ksplit N] [--decprep 1|2] [--fuseoff] [--i8v 1|2] [--dims NAME:N:K[:s],...]\n"); return 2; }
     std::string rate = "4", shapes = "", modes = "f16,a8,a8x,phases", csvp = "";
     int reps = 20, KSPLIT = 0, DECPREP = 0, FUSEOFF = 0, I8V = 0;
     std::vector<int> Ms = { 2048 };
@@ -166,10 +173,24 @@ int main(int argc, char** argv) {
         else if (a == "--codebook") CB = val();
         else if (a == "--reps") reps = std::atoi(val().c_str());
         else if (a == "--shapes") shapes = val();
+        else if (a == "--dims") {   // another model's shapes: NAME:N:K[:s] (s: stacked gate_up), comma-separated; replaces the trunk list
+            std::string v = val();
+            for (size_t p0 = 0; p0 <= v.size();) {
+                const size_t p1 = std::min(v.find(',', p0), v.size());
+                const std::string it = v.substr(p0, p1 - p0);
+                char nm[32]; int N = 0, K = 0; char st = 0;
+                if (std::sscanf(it.c_str(), "%31[^:]:%d:%d:%c", nm, &N, &K, &st) >= 3 && N % 128 == 0 && K % 128 == 0 && N > 0 && K > 0) {
+                    DIM_NAMES.push_back(nm);
+                    DIMS.push_back(Shape{ nullptr, N, K, st == 's' });
+                } else { std::fprintf(stderr, "--dims: bad item '%s' (NAME:N:K[:s], N and K multiples of 128)\n", it.c_str()); return 2; }
+                p0 = p1 + 1;
+            }
+        }
         else if (a == "--modes") modes = val();
         else if (a == "--csv") csvp = val();
         else if (a == "--cold") COLD = true;
         else if (a == "--burst") BURST = std::atoi(val().c_str());
+        else if (a == "--soff") SOFF = std::atoll(val().c_str());   // scratch placement: B bytes into the allocation (a multiple of 256)
         else if (a == "--ksplit") KSPLIT = std::atoi(val().c_str());   // the KTQI_PIN_KSPLIT pin: n K slices below 65 rows (1: unsplit)
         else if (a == "--decprep") DECPREP = std::atoi(val().c_str());   // the KTQI_PIN_DEC_PREP pin: 1 GSCR, 2 rows rotated once
         else if (a == "--fuseoff") FUSEOFF = 1;   // the KTQI_PIN_A8_FUSE_OFF pin: the A8 path's two passes (wdec8, then the GEMM)
@@ -206,8 +227,14 @@ int main(int argc, char** argv) {
     std::printf("%-8s %6s %6s %5s  %-7s %10s %10s %7s\n", "shape", "N", "K", "M", "mode", "us_med", "us_min", "TFLOP/s");
     const int Mmax = *std::max_element(Ms.begin(), Ms.end());
     std::map<std::string, std::map<int, std::map<std::string, double>>> T;   // shape -> M -> mode -> us
-    for (const Shape& s : SHAPES) {
-        if (!has(shapes, s.name) || (shapes.empty() && !std::strcmp(s.name, "head"))) continue;
+    std::vector<Shape> list;
+    if (!DIMS.empty()) {
+        for (size_t i = 0; i < DIMS.size(); ++i) { DIMS[i].name = DIM_NAMES[i].c_str(); list.push_back(DIMS[i]); }
+    } else {
+        for (const Shape& s : SHAPES)
+            if (has(shapes, s.name) && !(shapes.empty() && !std::strcmp(s.name, "head"))) list.push_back(s);
+    }
+    for (const Shape& s : list) {
         DevW d = store(s, m);
         void *x, *y;
         HIPCHECK(hipMalloc(&x, (size_t)Mmax * s.K * 2));
@@ -248,8 +275,8 @@ int main(int argc, char** argv) {
                 a.t = t; a.n_t = 6; a.p = pa.p.data(); a.n_p = 6; a.world_size = 1;
                 const int64_t sb = row->scratch(&a);
                 void* sc = nullptr;
-                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
-                a.scratch = sc; a.scratch_bytes = sb;
+                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)(sb + SOFF)));
+                a.scratch = sc ? (char*)sc + SOFF : nullptr; a.scratch_bytes = sb;
                 size_t ci = 0;
                 const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return row->launch(&a, nullptr) != RAD_OK; }, reps);
                 t[1].data = d.rec;
@@ -289,8 +316,8 @@ int main(int argc, char** argv) {
                 a.t = t; a.n_t = 7; a.p = pa.p.data(); a.n_p = (int)pa.p.size(); a.world_size = 1;
                 const int64_t sb = RA->scratch(&a);
                 void* sc = nullptr;
-                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)sb));
-                a.scratch = sc; a.scratch_bytes = sb;
+                if (sb > 0) HIPCHECK(hipMalloc(&sc, (size_t)(sb + SOFF)));
+                a.scratch = sc ? (char*)sc + SOFF : nullptr; a.scratch_bytes = sb;
                 size_t ci = 0;
                 const Stat st = time_it([&]() { t[1].data = d.cold[ci++ % d.cold.size()]; return RA->launch(&a, nullptr) != RAD_OK; }, reps);
                 t[1].data = d.rec;
@@ -329,6 +356,16 @@ int main(int argc, char** argv) {
         HIPCHECK(hipFree(x)); HIPCHECK(hipFree(y));
         for (size_t i = 1; i < d.cold.size(); ++i) (void)hipFree(d.cold[i]);
         hipFree(d.rec); hipFree(d.suh); hipFree(d.svh); if (d.suh1) hipFree(d.suh1);
+    }
+    if (!DIMS.empty()) {   // --dims: no Qwen3.8-27B layer to sum; the timed shapes' total per (M, mode)
+        for (int M : Ms)
+            for (const char* mode : { "f16", "a8", "a8q", "a8x" }) {
+                double t = 0; bool all = true;
+                for (const Shape& sh : list) { if (!T[sh.name][M].count(mode)) { all = false; break; } t += T[sh.name][M][mode]; }
+                if (all) std::printf("sum   M %5d %-4s: %8.1f us over %zu shapes\n", M, mode, t, list.size());
+            }
+        if (csv) std::fclose(csv);
+        return 0;
     }
     // the decoder layer at each M every shape was timed at
     const char* gdn[] = { "gdn_qkv", "gdn_z", "ssm_out", "gate_up", "down" };

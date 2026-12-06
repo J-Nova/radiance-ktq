@@ -14,7 +14,8 @@
 //     sa   f32   [K / 128]    the block's scale
 //     bias int32 [K / 128][2] 126 x (sum of the block's columns of lane half h: k % 16 in 4h .. 4h + 3, 8 + 4h ..)
 // THE WEIGHT. ktqi's stored tiles and nt_pass's lane plan (ktqi_rate.hip.h madh: lane (n = lane % 16, h) decodes the
-// eight positions of the decode fragment, column n, k = ktqi_frag16_k(lane, e)), the same buffer loads; a wave
+// eight positions of the decode fragment, column n, k = ktqi_frag16_k(lane, e)), the same buffer loads (fractional K at
+// KA 1..3: three a tile, the plan's JOIN, ktqi_rate.hip.h); a wave
 // NPW tiles (16 NPW output columns) of the workgroup's 128, the K loop over its slice's 128-feature blocks (KS: the K
 // split across workgroups, nt_pass's scheme and counters). Per block and row: an exact int32 sum a lane (its 64
 // columns), minus its bias, folded into f32 with the row's scale; the lane pair added, x the grid step (4 K_INV),
@@ -31,12 +32,16 @@
 #ifndef KTQI_MAD_NPW  // column tiles a wave
 #define KTQI_MAD_NPW 2
 #endif
+#ifndef KTQI_MAD_PF_FRAC  // the same at the two-word fractional rates (RateFrac MODE 0 / 1: below K5), whose lane plan is a table
+#define KTQI_MAD_PF_FRAC 4  // read: 4 in flight ran 1 row x0.96-0.99 there (R9700); integer K3 / K5 / K6 and K5.5+ lost at 4
+#endif
 static_assert(8 % KTQI_MAD_PF == 0, "KTQI_MAD_PF divides a block's 8 k steps");
+static_assert(8 % KTQI_MAD_PF_FRAC == 0, "KTQI_MAD_PF_FRAC divides a block's 8 k steps");
 
 template <class R, int NPW, int TT, bool KS>
 static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, float* lds) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "the byte-sum GEMV is mad's");
-  constexpr int NW = R::NW, WV = 8 / NPW, PF = KTQI_MAD_PF;
+  constexpr int NW = R::NW, WV = 8 / NPW, PF = (R::FRAC && NW == 2) ? KTQI_MAD_PF_FRAC : KTQI_MAD_PF;
 #ifdef KTQI_MAD_PFX
   constexpr int PFX = KTQI_MAD_PFX;
 #else
@@ -91,8 +96,12 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 #pragma unroll
         for (int r = 0; r < 2; r++)
 #pragma unroll
-          for (int x = 0; x < NW; x++)
+          for (int x = 0; x < NW; x++) {
+            if constexpr (R::JOIN) {   // run 0's second word is one of run 1's (madh picks it): three loads, not four
+              if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
+            }
             W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+          }
       }
     }
   };
@@ -146,6 +155,12 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
       loadw(ks + PF - 1 < kps ? ks + PF - 1 : kps - 1, wb[(u + PF - 1) % PF]);
       if constexpr (PFX > 1) loadx(ks + PFX - 1 < kps ? ks + PFX - 1 : kps - 1, xr[(u + PFX - 1) % PFX]);
       else loadx(ks, xr[0]);
+      // Fractional K: a fence keeps the k step's loads ahead of its decode. Without it the scheduler sinks the loads toward
+      // their use (at 2+ rows the stages then drain every k step: T 4 ran 12-19 % slower than integer K); at 1 row it gains
+      // ~1 % at K >= 2.125 and costs ~1 % below K2. Integer K is left as scheduled.
+      // Not at sub-1 with 8 rows (only the KTQI_PIN_MAD_GEMV_T pin reaches it: the serving GEMV takes up to 2 rows): with the
+      // fence and four stages that instance spilled 15-20 VGPRs (the salts' registers); without it, none.
+      if constexpr (R::FRAC && !(R::SUB1 && TT == 8)) __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
         unsigned hh[8];
@@ -344,6 +359,7 @@ static int ktqi_mad_launch_frac(const KtqiGemm* a, int npw, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_mad_launch_t<RateFrac<CB, 1>>(a, npw, stream);
+  if (m < 64) return ktqi_mad_launch_t<RateFrac<CB, 0, true>>(a, npw, stream);   // KA 1..3: the runs share words
   if (m < 80) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);
   return ktqi_mad_launch_t<RateFrac<CB, 2>>(a, npw, stream);
 }
