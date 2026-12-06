@@ -473,7 +473,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
+    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
                                                         in_run[t], true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
   }
 }

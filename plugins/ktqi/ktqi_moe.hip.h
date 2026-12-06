@@ -525,7 +525,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 
 #pragma unroll
   for (int t = 0; t < MT; t++)
-    epilogue_block<NPW, MATS, false, false, true, RELU2>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds);
+    epilogue_block<NPW, MATS, false, false, true, RELU2, (MT > 1)>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds);
 }
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false>
@@ -708,7 +708,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
       for (int t = 0; t < TT; t++)
         if (t < nrows) {
-          const float c = (accf[j][t] + __shfl_xor(accf[j][t], 16, WAVE32)) * step;
+          const float c = (accf[j][t] + x16_f(accf[j][t])) * step;
           if (h == 0) pz[((wave * NPW + j) * TT + t) * 16 + nl] = c;
         }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -739,7 +739,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
       for (int t = 0; t < TT; t++)
         if (t < nrows) {
-          const float c = (accf[j][t] + __shfl_xor(accf[j][t], 16, WAVE32)) * step;
+          const float c = (accf[j][t] + x16_f(accf[j][t])) * step;
           if (h == 0) tr[(j * TT + t) * 16 + nl] = c;
         }
   }
@@ -756,7 +756,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   const int row = rc + nl;
   const bool in_run = nl < nrows;
   const bool live = in_run && sorted[in_run ? row : rc] >= 0;
-  epilogue_block<NPW, MATS, false, false, true, RELU2>(p, w, acc, wave, 0, lane, cb, row, in_run, live, lds);
+  epilogue_block<NPW, MATS, false, false, true, RELU2, false>(p, w, acc, wave, 0, lane, cb, row, in_run, live, lds);
 }
 
 // ----------------------------------------------------------------------------- INT8 WMMA tile (moe_i8_pass)
@@ -906,12 +906,10 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
           const int j2 = (j + 1) % NPW, kb2 = kb + (j + 1) / NPW;
           if (kb2 < nkb) loadw(kb2 * 8 + ks - 6, j2, wb[ks & 1]);
         }
-        const unsigned send = ktqi_wdec8_send(lane, d[0], d[1]);
-        const unsigned recv = (unsigned)__shfl_xor((int)send, 16, WAVE32);
-        unsigned lo, hi;
-        ktqi_wdec8_frag(lane, d[0], d[1], recv, &lo, &hi);
-        wf[ks][0] = (int)lo;
-        wf[ks][1] = (int)hi;
+        /* Keep plan.decode8's native k-order ({4h..4h+3}, {8+4h..8+4h+3}) and read the matching
+         * two dwords from LDS below (zero ds_bpermute shuffles; int32 WMMA sum is exact). */
+        wf[ks][0] = (int)d[0];
+        wf[ks][1] = (int)d[1];
       }
 #pragma unroll
       for (int t = 0; t < MT; t++) {
@@ -919,8 +917,8 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
           v8f raw = __builtin_bit_cast(v8f, (i8v)(kRbBias));
 #pragma unroll
           for (int ks = 0; ks < 8; ks++) {
-            const uint2 av = *(const uint2*)(c_a + (size_t)(t * 16 + nl) * P + ks * 16 + h * 8);
-            const i2v bf = {(int)av.x, (int)av.y};
+            const uint8_t* const ap = c_a + (size_t)(t * 16 + nl) * P + ks * 16 + h * 4;
+            const i2v bf = {*(const int*)ap, *(const int*)(ap + 8)};
             raw = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                                               true, wf[ks], true, bf, __builtin_bit_cast(i8v, raw), false));
           }
@@ -978,7 +976,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
       const int row = rc + KTQ_BLOCK * t + nl;
       const bool in_run = row < r1;
       const bool live = in_run && sorted[in_run ? row : rc] >= 0;
-      epilogue_block<NPW, MATS, true, false, true, RELU2>(p, w, out[t], wave, 0, lane, cb, row, in_run, live, lds, svp);
+      epilogue_block<NPW, MATS, true, false, true, RELU2, (MT > 1)>(p, w, out[t], wave, 0, lane, cb, row, in_run, live, lds, svp);
     }
   }
 }

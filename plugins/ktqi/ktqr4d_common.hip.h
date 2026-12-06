@@ -92,9 +92,10 @@ static __device__ __forceinline__ void lds_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-// lane ^ 16 for the epilogue's 16-point stage (__shfl_xor: ds_bpermute_b32, an LDS-crossbar round trip per value).
+// lane ^ 16 for the epilogue's 16-point stage (v_permlanex16_b32: VALU op, zero LDS-crossbar traffic).
 static __device__ __forceinline__ float swap16(float x) {
-  return __shfl_xor(x, 16, 32);
+  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, x), __builtin_bit_cast(int, x),
+                                                                0x76543210, (int)0xFEDCBA98, false, false));
 }
 
 static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
@@ -383,7 +384,7 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // yr16 (ktqi, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (ktqi_encoding.h); svh stays
 // indexed by s. 0: n0.
-template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false>
+template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false, bool LAST_BAR = true>
 static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
@@ -446,7 +447,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         }
       }
-      lds_barrier();  // the exchange buffers are rewritten next pass
+      if constexpr (LAST_BAR) lds_barrier();  // the exchange buffers are rewritten next pass
       return;
     }
   }
@@ -618,7 +619,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
       }
     }
   }
-  lds_barrier();  // xs (and, next pass, the rotated rows) are rewritten
+  if constexpr (LAST_BAR) lds_barrier();  // xs (and, next pass, the rotated rows) are rewritten
 }
 
 #endif  // KTQR4D_COMMON_HIP_H
