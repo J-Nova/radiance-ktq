@@ -280,6 +280,18 @@ int count_op(const RadBuilder& fb, const char* op_name) {
     return n;
 }
 
+/* ktqi_dense declarations whose int8_verify parameter (ktq_kernel_opts.h: qwen4_ktq's default, on) is not `want` */
+int count_ktqi_dense_int8_verify_not(const RadBuilder& fb, long long want) {
+    int n = 0;
+    for (const auto& o : fb.ops) {
+        if (o.op != "ktqi_dense") continue;
+        long long v = -1;
+        for (const auto& p : o.p) if (p.key == "int8_verify") v = p.ival;
+        n += v != want;
+    }
+    return n;
+}
+
 void run_dummy_step(RadBuilder& fb, int64_t n_tok, int phase, int max_ctx_len,
                     void (*step_fn)(RadCtx*, const RadBatch*),
                     uint64_t (*pk_fn)(RadCtx*, const RadBatch*, const int32_t*) = nullptr,
@@ -398,6 +410,7 @@ TEST(qwen4moe_pr51678_defaults_declare_and_step_tp1_tp2_tp4) {
         CHECK(has_op(fb, "hc_read"));
         CHECK(has_op(fb, "hc_write"));
         CHECK(has_op(fb, "ktqi_dense"));
+        CHECK_EQ(count_ktqi_dense_int8_verify_not(fb, 1), 0);   /* INT8 VERIFY on by default for Qwen4 */
         CHECK(has_op(fb, "moe_ktq_gate_up"));
         CHECK(has_op(fb, "moe_ktq_down"));
         CHECK(has_op(fb, "qsa_score"));
@@ -803,6 +816,7 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
 
         /* Dense SwiGLU MLP + trunk projections use ktqi_dense; zero routed MoE ops. */
         CHECK(count_op(fb, "ktqi_dense") > 0);
+        CHECK_EQ(count_ktqi_dense_int8_verify_not(fb, 1), 0);
         CHECK_EQ(count_op(fb, "moe_ktq_gate_up"), 0);
         CHECK_EQ(count_op(fb, "moe_ktq_down"), 0);
         CHECK_EQ(count_op(fb, "silu_mul"), 5); /* 4 trunk layers + 1 MTP layer */

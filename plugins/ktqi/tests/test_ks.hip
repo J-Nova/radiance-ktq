@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
             for (int T : { 1, 4, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 80, 96, 97, 128 }) {
                 const int wgs = cbs_ * (T > 16 ? (T + 63) / 64 : 1);   // a slice's workgroups (the slab form's rows of 64)
                 int ksn = ((T > 16 ? 320 : 512) + wgs - 1) / wgs;   // nt.c KTQI_KS_WG_MT / KTQI_KS_WG
-                ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : 2)), 32);   // KTQI_KS_MT_BLOCKS
+                ksn = std::min(std::min(ksn, nkb / (T > 16 ? 5 : cbs_ >= 16 ? 6 : 2)), 32);   // KTQI_KS_MT_BLOCKS / KTQI_KS_DEC_BLOCKS
                 if (ksn < 2) ksn = 1;
                 const auto off = run(T, 1, 1)[0];
                 const auto on = run(T, 0, 20);

@@ -760,10 +760,17 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 }
 
 // ----------------------------------------------------------------------------- INT8 WMMA tile (moe_i8_pass)
-// Single-buffered 128-K activation tile in LDS (s_a[MATS][16*MT][136], s_as[MATS][16*MT]),
+// 128-K activation tile in LDS (s_a[MATS][16*MT][136], s_as[MATS][16*MT]),
 // inline register weight decode (plan.decode8 + __shfl_xor 16 + ktqi_wdec8_frag), kRbBias / kRbFlush=8 fold,
 // KTQI_A8_WS scaling, and shared epilogue_block.
-template <class R, int NPW, int MATS, int MT, bool RELU2 = false>
+// DBUF (the prefill forms, MT > 1): two such tiles (KTQI_MOE_I8_LDS). Block kb + 1's rows and scales are loaded into
+// registers before block kb's decode and WMMAs (their latency runs under them), stored into the other tile after them,
+// and one barrier a block separates the stores from the next block's reads: the tile block kb + 1 goes to was last
+// read in block kb - 1, which every wave left through the barrier before. Without DBUF (the decode forms, one 16-row
+// tile): load, store, barrier, compute, barrier a block. The same bytes reach the same WMMAs either way.
+// DBUF also loads the weight's code words two k-steps ahead of their decode across column tiles and blocks (the decode
+// forms within a column tile, as before), and both take the epilogue's svh once a unit, under the K loop.
+template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = (MT > 1)>
 static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                    uint32_t xr_stride, float* lds, int m, int moe_mode) {
   constexpr int NW = R::NW;
@@ -787,6 +794,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   const float* const sa0 = (const float*)ktqi_uniform_ptr(reg + (size_t)K);
   const size_t xsd4 = (size_t)xr_stride / 4;
 
+  constexpr int BUFB = MATS * RBLK * (P + 4);   // one tile: [MATS][RBLK][P] B, then [MATS][RBLK] f32
   uint8_t* const s_a = (uint8_t*)lds + (size_t)mat * (RBLK * P);
   float* const s_as = (float*)((uint8_t*)lds + (size_t)MATS * (RBLK * P)) + (size_t)mat * RBLK;
 
@@ -797,7 +805,9 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
   [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
-  constexpr int kAux = KTQR4D_NT ? 1 : 0;
+  // Plain weight loads (no nontemporal hint): with cold weights the int8 tile ran x0.88-0.97 a pass at 64 and 2048 tokens
+  // (gate_up + down, Gemma-4-26B-A4B / Qwen3.5 expert shapes, K2-K5) without it, ~1 % slower at 16 tokens of integer K.
+  constexpr int kAux = 0;
 
   auto loadw = [&](int kstep, int j, unsigned (&W)[2][NW]) {
     const unsigned so = bso + (unsigned)kstep * kbytes;
@@ -827,34 +837,75 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
     for (int j = 0; j < NPW; j++) out[t][j] = (v8f)(0.0f);
   }
 
+  // A thread's share of a block's tile: 16 bytes of every 16th row (8 threads a row), and the row's scale.
+  constexpr int NR = RBLK / 16;
   const int sr0 = tid_mat / 8, sc = (tid_mat % 8) * 16;
-  for (int kb = 0; kb < nkb; kb++) {
+  v4u nv[NR];
+  float nas = 0.0f;
+  auto a_load = [&](int kb) {
 #pragma unroll
-    for (int rs_off = 0; rs_off < RBLK; rs_off += 16) {
-      const int sr = rs_off + sr0;
-      if (sr < nrows) {
-        const v4u v = *(const __attribute__((address_space(1))) v4u*)(
-            reg + (size_t)(rc + sr) * xr_stride + (size_t)kb * 128 + sc);
-        *(v4u*)(s_a + (size_t)sr * P + sc) = v;
-      }
+    for (int i = 0; i < NR; i++) {
+      const int sr = i * 16 + sr0;
+      if (sr < nrows)
+        nv[i] = *(const __attribute__((address_space(1))) v4u*)(reg + (size_t)(rc + sr) * xr_stride + (size_t)kb * 128 + sc);
     }
     if (tid_mat < RBLK) {
       const int rr = tid_mat < nrows ? tid_mat : 0;
-      s_as[tid_mat] = sa0[(size_t)(rc + rr) * xsd4 + kb];
+      nas = sa0[(size_t)(rc + rr) * xsd4 + kb];
     }
+  };
+  auto a_store = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < NR; i++) {
+      const int sr = i * 16 + sr0;
+      if (sr < nrows) *(v4u*)(s_a + (size_t)buf * BUFB + (size_t)sr * P + sc) = nv[i];
+    }
+    if (tid_mat < RBLK) *(float*)((uint8_t*)(s_as + tid_mat) + (size_t)buf * BUFB) = nas;
+  };
+  if constexpr (DBUF) {
+    a_load(0);
+    a_store(0);
+    if (nkb > 1) a_load(1);
     lds_barrier();
+  }
+  unsigned wb[2][2][NW];   // the codes of the next two k-steps (DBUF: carried across the column tiles and blocks)
+  if constexpr (DBUF) {
+    loadw(0, 0, wb[0]);
+    loadw(1, 0, wb[1]);
+  }
+  // The epilogue's svh, once a unit and under the K loop (KTQR4D_SVH_EARLY's form) instead of a global round trip
+  // behind the reduction barrier of every tile of the unit.
+  v8h svp[epi_opw<NPW, MATS>()][MATS];
+  svh_early<NPW, MATS>(w, wave, lane, cb, svp);
+  for (int kb = 0; kb < nkb; kb++) {
+    const int buf = DBUF ? (kb & 1) : 0;
+    if constexpr (!DBUF) {
+      a_load(kb);
+      a_store(0);
+      lds_barrier();
+    }
+    const uint8_t* const c_a = s_a + (size_t)buf * BUFB;
+    const float* const c_as = (const float*)((const uint8_t*)s_as + (size_t)buf * BUFB);
 
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
-      unsigned wb[2][2][NW];
-      loadw(kb * 8 + 0, j, wb[0]);
-      loadw(kb * 8 + 1, j, wb[1]);
       i2v wf[8];
+      if constexpr (!DBUF) {
+        loadw(kb * 8 + 0, j, wb[0]);
+        loadw(kb * 8 + 1, j, wb[1]);
+      }
 #pragma unroll
       for (int ks = 0; ks < 8; ks++) {
         unsigned d[2];
         plan.decode8(wb[ks & 1], d);
-        if (ks + 2 < 8) loadw(kb * 8 + ks + 2, j, wb[(ks + 2) & 1]);
+        // the codes two k-steps ahead; DBUF: from k-step 6 those are the next column tile's (or the next block's)
+        // first two, loaded under this tile's WMMAs
+        if (ks + 2 < 8) {
+          loadw(kb * 8 + ks + 2, j, wb[ks & 1]);
+        } else if constexpr (DBUF) {
+          const int j2 = (j + 1) % NPW, kb2 = kb + (j + 1) / NPW;
+          if (kb2 < nkb) loadw(kb2 * 8 + ks - 6, j2, wb[ks & 1]);
+        }
         const unsigned send = ktqi_wdec8_send(lane, d[0], d[1]);
         const unsigned recv = (unsigned)__shfl_xor((int)send, 16, WAVE32);
         unsigned lo, hi;
@@ -868,12 +919,12 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
           v8f raw = __builtin_bit_cast(v8f, (i8v)(kRbBias));
 #pragma unroll
           for (int ks = 0; ks < 8; ks++) {
-            const uint2 av = *(const uint2*)(s_a + (size_t)(t * 16 + nl) * P + ks * 16 + h * 8);
+            const uint2 av = *(const uint2*)(c_a + (size_t)(t * 16 + nl) * P + ks * 16 + h * 8);
             const i2v bf = {(int)av.x, (int)av.y};
             raw = __builtin_bit_cast(v8f, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                                               true, wf[ks], true, bf, __builtin_bit_cast(i8v, raw), false));
           }
-          const float as = s_as[t * 16 + nl];
+          const float as = c_as[t * 16 + nl];
           if (j == 0) corr[t] += as;
 #pragma unroll
           for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(raw[e], as, out[t][j][e]);
@@ -890,6 +941,12 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
             for (int e = 0; e < 8; e++) out[t][j][e] = fmaf(-kRbBiasF, corr[t], out[t][j][e]);
           corr[t] = 0.0f;
         }
+      }
+    }
+    if constexpr (DBUF) {
+      if (kb + 1 < nkb) {
+        a_store(buf ^ 1);
+        if (kb + 2 < nkb) a_load(kb + 2);
       }
     }
     lds_barrier();
@@ -921,7 +978,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
       const int row = rc + KTQ_BLOCK * t + nl;
       const bool in_run = row < r1;
       const bool live = in_run && sorted[in_run ? row : rc] >= 0;
-      epilogue_block<NPW, MATS, false, false, true, RELU2>(p, w, out[t], wave, 0, lane, cb, row, in_run, live, lds);
+      epilogue_block<NPW, MATS, true, false, true, RELU2>(p, w, out[t], wave, 0, lane, cb, row, in_run, live, lds, svp);
     }
   }
 }
@@ -1047,9 +1104,16 @@ static const void* moe_dot_fn(bool gate_up, bool up, bool decode, bool chain, bo
                : moe_dot_fn_ch<R, R4dUnchained>(gate_up, up, decode, ks);
 }
 
+// wide: the int8 tile alone (KTQI_MOE_MODE_I8, prefill form): ktqi_moe_rw_i8's tiles a unit (ktqi_moe_dev.h)
 template <class R, class CH>
-static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode) {
+static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide) {
   constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, GU_MT = KTQI_MOE_GU_MT;
+  constexpr int WMT = KTQI_MOE_I8_MT, WGU_MT = KTQI_MOE_I8_GU_MT;
+  if (wide && !decode) {
+    if (gate_up) return (const void*)ktqi_moe_i8_kernel<R, NPW, 2, WGU_MT, false, false, CH>;
+    if (up) return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, true, CH>;
+    return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, false, CH>;
+  }
   if (gate_up) return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 2, 1, true, false, CH>
                              : (const void*)ktqi_moe_i8_kernel<R, NPW, 2, GU_MT, false, false, CH>;
   if (up) return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, true, CH>
@@ -1059,9 +1123,9 @@ static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode) {
 }
 
 template <class R>
-static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain) {
-  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode)
-               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode);
+static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain, bool wide = false) {
+  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode, wide)
+               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode, wide);
 }
 
 template <class R, class CH>
@@ -1120,7 +1184,8 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   if (gate_up && up) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
   const int pre_rw = 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
-  if (a->rw != 16 && a->rw != pre_rw) return RAD_E_INVAL;
+  const bool wide = is_i8 && !decode && a->rw == ktqi_moe_rw_i8(gate_up);   // moe.c: the int8 tile alone, its own tiles a unit
+  if (a->rw != 16 && a->rw != pre_rw && !wide) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
   if (g.cls[0].cols % 128 || g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
   if ((can_dot || use_i8) && a->xr_stride == 0) return RAD_E_SHAPE;
@@ -1135,7 +1200,11 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
   const size_t min_down_smem = (!decode && use_i8) ? (size_t)9216 : (size_t)8 * 256 * 4;
-  const size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : min_down_smem;
+  size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : min_down_smem;
+  if (use_i8 && !decode) {   // moe_i8_pass's two tiles of staged rows and scales (the epilogue reuses the region)
+    const size_t need = KTQI_MOE_I8_LDS(mats, wide ? a->rw : pre_rw);
+    if (need > smem) smem = need;
+  }
   const dim3 grid1((unsigned)ncb, (unsigned)a->max_units, 1u);
   const dim3 grid_ks((unsigned)ncb, (unsigned)a->max_units, ks ? (unsigned)q.q.ksn : 1u);
   const dim3 block((unsigned)(8 * mats / KTQI_MOE_NPW * WAVE32));
@@ -1156,7 +1225,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     return RAD_OK;
   }
   if (is_i8) {
-    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain), grid1, block, args, smem, st) != hipSuccess)
+    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain, wide), grid1, block, args, smem, st) != hipSuccess)
       return RAD_E_DEVICE;
     return RAD_OK;
   }

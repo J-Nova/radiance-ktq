@@ -120,7 +120,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
 
 | Plugin | Role | Models and Status |
 |---|---|---|
-| `kernels/ktqi.so` | RDNA 4 (`gfx12`) KTQ dense (**Stable**, 129-row A8/AQ v7, KS slab, opt-in `KTQI_INT8_VERIFY`, 0-spill `gemmd` `(6,6)`), MoE (`moe_ktq_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, rerank, embeddings, and dual-read support for legacy `exl3i` containers | Dense (Stable), MoE (Beta / WIP) |
+| `kernels/ktqi.so` | RDNA 4 (`gfx12`) KTQ dense (**Stable**, 129-row A8/AQ v8, KS slab, INT8 VERIFY per model (kernel options), 0-spill `gemmd` `(6,6)`), MoE (`moe_ktq_gate_up` / `up` / `down`, **Beta / WIP**), GPU kernel chaining, rerank, embeddings, and dual-read support for legacy `exl3i` containers | Dense (Stable), MoE (Beta / WIP) |
 | `kernels/libr4d_hy4flash.so` | RDNA 4 (`gfx12`) Hy4-flash delta kernel plugin (`29 MB` / `9.16 MiB` gz; MLA sink, sparse QSA/DSA, Engram, iHC, DFly2, host disk-backed `embed_lookup_q` with per-row scales) | Hy4-flash (Beta / WIP) |
 | `kernels/libr4d_ricursive.so` | **Early Preview (model in work):** minimal RDNA 4 (`gfx12`) Ripple-65B delta kernel plugin (`attn_paged` / `attn_paged_qrow` `h128_gqa10`, `dflash_conv` `t4_g16_bf16`, `valres_lerp`, chained vectorized `swiglu_clamped_bf16`) | Ripple 65B Preview (Early Preview) |
 | `kernels/libr4d_qwen4moe.so` | Minimal RDNA 4 (`gfx12`) Qwen4 delta kernel plugin (`qsa_score_bf16_h16` for `9..16` indexer heads and upcoming lossless BF16-HC / DFlash2 / QSA fusions; stock `v2.6.0` `libr4d.so` serves base Qwen4-35B-A3B QSA and DFlash2 attention) | Qwen4 dense / MoE (Early Preview) |
