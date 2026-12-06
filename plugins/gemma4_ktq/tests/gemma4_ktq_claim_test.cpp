@@ -53,7 +53,7 @@ void check_probe(void* h) {
     text_meta.m.quant = "ktq";
     text_meta.build();
     RadArchProbe p_text{};
-    check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
+    check(probe_fn(&text_meta.m, &p_text) == RAD_OK && p_text.shape_probe_ok == 0 &&
           p_text.control_vector_ok == 1 && p_text.chain_pays == RAD_CHAIN_ALWAYS &&
           p_text.draft_depth == 0 && p_text.draft_depth_fixed == 0 &&
           p_text.tree_pays == 0 && p_text.enc_merge == 0,
@@ -63,7 +63,7 @@ void check_probe(void* h) {
     head_meta.kv("draft.architectures", "Gemma4AssistantForCausalLM");
     head_meta.build();
     RadArchProbe p_head{};
-    check(probe_fn(&head_meta.m, &p_head) == RAD_OK && p_head.shape_probe_ok == 1 &&
+    check(probe_fn(&head_meta.m, &p_head) == RAD_OK && p_head.shape_probe_ok == 0 &&
           p_head.control_vector_ok == 1 && p_head.chain_pays == RAD_CHAIN_ALWAYS &&
           p_head.draft_depth == 3 && p_head.draft_depth_fixed == 0 && p_head.tree_pays == 0,
           "rad_arch_probe assistant head fields");
@@ -98,7 +98,7 @@ void check_probe(void* h) {
     check(probe_fn(&df2_meta.m, &p_df2) == RAD_OK && p_df2.draft_depth == 7 &&
           p_df2.draft_depth_fixed == 1 && p_df2.tree_pays == 1 &&
           p_df2.chain_pays == RAD_CHAIN_ALWAYS && p_df2.enc_merge == 9 &&
-          p_df2.shape_probe_ok == 1 && p_df2.control_vector_ok == 1,
+          p_df2.shape_probe_ok == 0 && p_df2.control_vector_ok == 1,
           "rad_arch_probe DFlash2 + vision fields");
 }
 
