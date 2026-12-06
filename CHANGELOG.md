@@ -2,6 +2,36 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.6.0-r0.6.1 (Unreleased)
+
+> **Patch release note (Radiance `v2.6.0` / Plugin ABI 48):** Targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) with `radiance-ktq-ktq-2.6.0-r0.6.1-linux-x86_64-gfx1201.tar.gz` tarballs.
+
+### Changed
+- **Per-model INT8 VERIFY selection via kernel options (PR #150, `KTQI_IFACE_VERSION` 8):** Switched `ktqi` INT8 VERIFY selection from environment variables (`KTQI_INT8_VERIFY` / `EXL3I_INT8_VERIFY`) to per-model kernel options so each architecture plugin selects its verified default (enabled by default for Qwen 4).
+
+### Performance
+- **`ktqi` and `qwen35_ktq` RDNA 4 kernel optimizations part 2 (PR #150):**
+  - Double-buffered the MoE `int8` prefill tile and expanded `gate_up` to 4-tile units, with five-wave tuning for spilling four-tile INT8 VERIFY instances and plain weight loads on the MoE `int8` tile.
+  - Added four-stage loads and zero-VGPR-spill byte-sum GEMV at sub-1 rates, three-load tiled fractional-K decode GEMV with load fences and plain weight loads where NT loses, and a six-block minimum per slice in decode K-split.
+  - Fused `qwen35_ktq` TP2 dense trunk all-reduce directly into the following RMSNorm and removed redundant weight reads beside trunk and drafter collectives.
+  - Extended `test_moe` and `bench_twopass` microbench filters (`--cold`, `--rate`, `--shapes`, `--tokens`, `--dims`, `--soff`) and R9700 benchmark notes.
+- **Fast PR verification and `ccache` support (PR #151, Closes #147):** Added `--skip-isolated` / `SKIP_ISOLATED=1` and automatic `ccache` compiler-launcher detection to `tools/verify_oot.sh`, raised the auto-detected `JOBS` cap to `24`, documented NVMe + `TMPDIR=/dev/shm` + `ccache` in `docs/BUILD.md`, and added unit tests in `tools/tests/test_verify_oot.py`.
+
+### Fixed
+- **`gemma4_ktq` Radiance `v2.6.0` shape-probe compatibility (PR #155, Closes #154):** Disabled `out->shape_probe_ok` (`0`, matching stock `arch/gemma4` and `arch/gemma4_bf16`) in `plugins/gemma4_ktq/gemma4_ktq.cpp` so Gemma 4 31B EXL3 models load cleanly on `stilldeadcode/radiance:2.6.0` without `rad_arch_declare returned invalid argument` sizing failures.
+- **Documentation clarity (PR #149):** Defined KTQ (Knapsack Trellis Quant) in the `README.md` intro.
+
+### Verified
+- Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.6.0` SDK (Plugin ABI 48, `gfx1201`): `198/198` targets, `31/31` host unit and ABI 48 claim tests (including `60/60` Python tool tests), `9/9` isolated per-plugin `Release` builds PASS, `12/12` OOT plugins active via `rad-info --plugins` (overlay and standalone, stock retained), `rad-schemas` `338` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,368` chained kernels (`1,278` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `tools/ktq_recipe_check.py`, and `tools/lint_repo.py` (`0` errors) PASS.
+- `tools/package_release.sh` + `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.6.0`: `radiance-ktq-ktq-2.6.0-r0.6.1-linux-x86_64-gfx1201.tar.gz` (`47 MiB`, `sha256sum -c` OK), bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `12` OOT plugins active, stock retained, `338` shared / `0` schema disagreements, `radiance --help` OK).
+- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all packaged `gfx1201` kernel libraries (`ktqi.so`, `libr4d_qwen4moe.so`, `libr4d_hy4flash.so`, `libr4d_ricursive.so`): `36` unique `gfx1201` objects, `2,855/2,855` kernels fully decoded (`53,791,480/53,791,480` bytes = `100.0%`), `0` ISA errors.
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): `ktqi` and `qwen35_ktq` RDNA 4 kernel optimizations part 2 (PR #150, 31 commits: `KTQI_IFACE_VERSION` 8 per-model INT8 VERIFY, double-buffered 4-tile MoE `int8` prefill, fractional-K / sub-1 zero-spill GEMV, TP2 all-reduce norm fusion, and R9700 microbench tooling).
+- [@keptn42](https://codeberg.org/keptn42): `gemma4_ktq` `shape_probe_ok` fix (PR #155), `verify_oot.sh` `--skip-isolated` + `ccache` fast verification mode (PR #151), KTQ intro docs (PR #149), and release verification.
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.6.0-r0.6.0...ktq-2.6.0-r0.6.1
+
 ## ktq-2.6.0-r0.6.0 (2026-12-06)
 
 > **Upgrade note (Radiance `v2.6.0` / Plugin ABI 48 and repository rename):** This release targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) and is the first release under the renamed `keptn42/radiance-ktq` repository with `radiance-ktq-ktq-2.6.0-r0.6.0-linux-x86_64-gfx1201.tar.gz` tarballs and `kernels/ktqi.so`.
