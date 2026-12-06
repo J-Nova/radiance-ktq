@@ -30,9 +30,26 @@ def _make_exec(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _exec_tempdir() -> str | None:
+    """Return a temp base directory that permits executing stub scripts (handles noexec TMPDIR=/dev/shm)."""
+    for cand in (tempfile.gettempdir(), "/tmp"):
+        if not cand or not os.path.isdir(cand):
+            continue
+        try:
+            with tempfile.TemporaryDirectory(dir=cand) as probe:
+                sh = Path(probe) / "probe.sh"
+                _make_exec(sh, "#!/usr/bin/env bash\nexit 0\n")
+                res = subprocess.run([str(sh)], capture_output=True, check=False)
+                if res.returncode == 0:
+                    return cand
+        except OSError:
+            continue
+    return None
+
+
 class TestVerifyOot(unittest.TestCase):
     def _run_verify(self, args: list[str], *, with_ccache: bool, env_extra: dict[str, str] | None = None):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=_exec_tempdir()) as tmp:
             root = Path(tmp)
             bin_dir = root / "bin"
             bin_dir.mkdir()
