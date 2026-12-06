@@ -132,6 +132,25 @@ Run the full out-of-tree gate (full build, host and `dlopen(RTLD_NOW)` claim tes
 bash tools/verify_oot.sh <sdk-prefix> <work-dir>
 ```
 
+### Fast PR Verification, `ccache`, and RAM Temp Files
+
+For day-to-day PR iteration, pass `--skip-isolated` to run steps 1 to 5c (full build, host tests, `cmake --install`, `rad-info`, `rad-schemas`, chained scalar-load ISA audit, and recipe compile) while skipping step 6 (the 9 isolated per-plugin rebuilds). Run the full `verify_oot.sh` (without `--skip-isolated`) before releases or after editing shared headers or CMake files.
+
+```bash
+# Fast PR check (skips step 6 isolated rebuilds)
+JOBS=24 bash tools/verify_oot.sh --skip-isolated <sdk-prefix> <work-dir>
+
+# Disable automatic ccache launcher wiring if needed
+bash tools/verify_oot.sh --no-ccache <sdk-prefix> <work-dir>
+```
+
+Build-time tips for ROCm/HIP (`gfx1201`) builds:
+
+- **`ccache` auto-detection:** `tools/verify_oot.sh` automatically enables `ccache` via `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, and `CMAKE_HIP_COMPILER_LAUNCHER` whenever `ccache` is on `PATH` (unless `--no-ccache` or an explicit launcher flag is passed). Point `CCACHE_DIR` to fast local NVMe storage so cached objects persist across clean-room runs and container restarts.
+- **Keep active build trees on NVMe:** Place `<work-dir>` and `CCACHE_DIR` on local NVMe storage instead of spinning disks; HIP device compilation generates many intermediate objects and link files.
+- **Compiler temp files in RAM (`TMPDIR=/dev/shm`):** Inside Docker build containers, mount sufficient shared memory (`--shm-size=8g`) and set `-e TMPDIR=/dev/shm` so `clang` and `lld` keep temporary files in RAM.
+- **Thread budget (`JOBS`):** `tools/verify_oot.sh` defaults to `min(nproc, 24)`. Override with `JOBS=<N>` (and `--cpuset-cpus` in Docker) on shared hosts to leave cores free for serving workloads.
+
 Package built `.so` plugins into a drop-in release tarball with `<pkg>.tar.gz.sha256`:
 
 ```bash
