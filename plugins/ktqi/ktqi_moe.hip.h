@@ -478,16 +478,31 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   const __amdgpu_buffer_rsrc_t ars =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)((size_t)nt0 * WORDS * 4);
+  [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
+  [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
+  [[maybe_unused]] const unsigned bwp = 4u * (unsigned)plan.woff[1][NW - 1];
 
   constexpr int kAux = KTQR4D_NT ? 1 : 0;
 
 #define MOE_LOAD(ks, W_, A_)                                                       \
   do {                                                                               \
     const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                    \
-    _Pragma("unroll") for (int j = 0; j < NPW; j++)                                  \
-      _Pragma("unroll") for (int r = 0; r < 2; r++)                                  \
-        _Pragma("unroll") for (int x = 0; x < NW; x++)                               \
-          W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
+    _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
+      if constexpr (R::K4) {                                                         \
+        const unsigned m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * WORDS * 4, so_, kAux); \
+        const unsigned z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * WORDS * 4, so_, kAux); \
+        const unsigned q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * WORDS * 4, so_, kAux); \
+        W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;      \
+      } else {                                                                       \
+        _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
+          _Pragma("unroll") for (int x = 0; x < NW; x++) {                           \
+            if constexpr (R::JOIN3) {                                                \
+              if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
+            }                                                                        \
+            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
+          }                                                                          \
+      }                                                                              \
+    }                                                                                \
     _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
       const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);       \
       const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
@@ -613,8 +628,12 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
         for (int r = 0; r < 2; r++)
 #pragma unroll
-          for (int x = 0; x < NW; x++)
+          for (int x = 0; x < NW; x++) {
+            if constexpr (R::JOIN3) {
+              if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
+            }
             W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+          }
       }
     }
   };
@@ -820,8 +839,12 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
 #pragma unroll
       for (int r = 0; r < 2; r++)
 #pragma unroll
-        for (int x = 0; x < NW; x++)
+        for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN3) {
+            if (r == 0 && x == 2) { W[0][2] = 0u; continue; }
+          }
           W[r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+        }
     }
   };
 
@@ -1258,7 +1281,7 @@ static int ktqi_moe_launch_cb_frac(const KtqiMoe* a, void* stream) {
   const int m = a->q.m;
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_moe_launch_t<RateFrac<CB, 1>>(a, stream);
-  if (m < 80) return ktqi_moe_launch_t<RateFrac<CB, 0>>(a, stream);
-  return ktqi_moe_launch_t<RateFrac<CB, 2>>(a, stream);
+  if (m < 86) return ktqi_moe_launch_t<RateFrac<CB, 0>>(a, stream);   // K1.125..K5.25: max_off0 <= 16 (NW=2)
+  return ktqi_moe_launch_t<RateFrac<CB, 2, true>>(a, stream);        // K5.375..K7.875: JOIN3 (5 loads/tile)
 }
 

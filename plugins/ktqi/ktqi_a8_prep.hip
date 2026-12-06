@@ -487,7 +487,7 @@ static int wdec8_cb(const KtqiA8Args* a, void* stream) {
     default: return wdec8_go<RateInt<8, CB>>(a, stream);
   }
   if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
-  if (m < 80) return wdec8_go<RateFrac<CB, 0>>(a, stream);
+  if (m < 86) return wdec8_go<RateFrac<CB, 0>>(a, stream);
   return wdec8_go<RateFrac<CB, 2>>(a, stream);
 }
 
@@ -646,6 +646,6 @@ static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream) {
     default: return gemmd_go<RateInt<8, CB>>(a, ctl, stream);
   }
   if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
-  if (m < 80) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
+  if (m < 86) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
   return gemmd_go<RateFrac<CB, 2>>(a, ctl, stream);
 }

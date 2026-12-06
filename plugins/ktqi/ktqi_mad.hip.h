@@ -360,6 +360,6 @@ static int ktqi_mad_launch_frac(const KtqiGemm* a, int npw, void* stream) {
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_mad_launch_t<RateFrac<CB, 1>>(a, npw, stream);
   if (m < 64) return ktqi_mad_launch_t<RateFrac<CB, 0, true>>(a, npw, stream);   // KA 1..3: the runs share words
-  if (m < 80) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);
+  if (m < 86) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K4.125..K5.25: max_off0 <= 16 (NW=2)
   return ktqi_mad_launch_t<RateFrac<CB, 2>>(a, npw, stream);
 }
