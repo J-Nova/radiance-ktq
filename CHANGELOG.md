@@ -2,7 +2,7 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
-## ktq-2.6.0-r0.6.1 (Unreleased)
+## ktq-2.6.0-r0.6.1 (2026-12-06)
 
 > **Patch release note (Radiance `v2.6.0` / Plugin ABI 48):** Targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) with `radiance-ktq-ktq-2.6.0-r0.6.1-linux-x86_64-gfx1201.tar.gz` tarballs.
 
@@ -19,16 +19,23 @@ All notable changes to `radiance-ktq` are documented in this file.
 
 ### Fixed
 - **`gemma4_ktq` Radiance `v2.6.0` shape-probe compatibility (PR #155, Closes #154):** Disabled `out->shape_probe_ok` (`0`, matching stock `arch/gemma4` and `arch/gemma4_bf16`) in `plugins/gemma4_ktq/gemma4_ktq.cpp` so Gemma 4 31B EXL3 models load cleanly on `stilldeadcode/radiance:2.6.0` without `rad_arch_declare returned invalid argument` sizing failures.
+- **`libr4d_qwen4moe` `hc_mix_ctr` null-stream lookup and 4-slot exhaustion (PR #158, Closes #157):** Published `ctr` with release-acquire ordering after storing `key`, checked `ctr != nullptr` before comparing `key == s` (fixing stream `0` falling back out of the WMMA tiled path), and expanded the per-device stream table from 4 to 64 slots so multi-stream callers and P2P tests never silently split ranks between tiled and untiled paths.
+- **`qwen4_ktq` declared `b_hout` logits-input buffer contract (PR #160, Closes #159):** Removed the `tail_identity` decode/verify bypass in `plugins/qwen4_ktq/qwen4_ktq.cpp` so `m.op_gather` always populates `m.b_hout` before `m.op_logits` (matching stock `arch/qwen4exp_fp8`), keeping `prog_.logits_hidden_buf` live for Radiance core features (such as `--multilingual-guard`).
 - **Documentation clarity (PR #149):** Defined KTQ (Knapsack Trellis Quant) in the `README.md` intro.
 
 ### Verified
 - Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.6.0` SDK (Plugin ABI 48, `gfx1201`): `198/198` targets, `31/31` host unit and ABI 48 claim tests (including `60/60` Python tool tests), `9/9` isolated per-plugin `Release` builds PASS, `12/12` OOT plugins active via `rad-info --plugins` (overlay and standalone, stock retained), `rad-schemas` `338` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,368` chained kernels (`1,278` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `tools/ktq_recipe_check.py`, and `tools/lint_repo.py` (`0` errors) PASS.
 - `tools/package_release.sh` + `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.6.0`: `radiance-ktq-ktq-2.6.0-r0.6.1-linux-x86_64-gfx1201.tar.gz` (`47 MiB`, `sha256sum -c` OK), bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `12` OOT plugins active, stock retained, `338` shared / `0` schema disagreements, `radiance --help` OK).
-- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all packaged `gfx1201` kernel libraries (`ktqi.so`, `libr4d_qwen4moe.so`, `libr4d_hy4flash.so`, `libr4d_ricursive.so`): `36` unique `gfx1201` objects, `2,855/2,855` kernels fully decoded (`53,791,480/53,791,480` bytes = `100.0%`), `0` ISA errors.
+- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all packaged `gfx1201` kernel libraries (`ktqi.so`, `libr4d_qwen4moe.so`, `libr4d_hy4flash.so`, `libr4d_ricursive.so`): `36` unique `gfx1201` objects, `2,855/2,855` kernels fully decoded (`100.0%`), `0` ISA errors.
+- Live R9700 (`gfx1201`) GPU CTests (`ctest -L gpu`): `12/12` PASS (`ktqi_gpu_test`, `ktqi_twopass`, `ktqi_twopass_nofuse`, `ktqi_ks`, `ktqi_r16`, `ktqi_aq`, `ktqi_rerank`, `ktqi_moe`, `embed_ktqi_gpu_test`, `libr4d_hy4flash_gpu_test`, `libr4d_ricursive_gpu_test`, `libr4d_qwen4moe_gpu_test`).
+- Live 2x R9700 (`230 W` cap, TP2 P2P, `i8` KV) serving regression checks on unmodified `stilldeadcode/radiance:2.6.0`:
+  - **Gemma 4 31B EXL3-V3 K4.0 (PR #155):** Loads cleanly on TP2 with zero sizing errors (`c=1` `114.0 t/s`, `c=8` `373.4 t/s`).
+  - **Qwen 3.8 27B Dense EXL3-V3 (`r0.6.0` vs `r0.6.1`, PR #150 TP2 AR->Norm fusion):** `c=1` median `135.4 -> 146.1 t/s` (`+7.9%`), `c=8` avg `477.3 -> 531.4 t/s` (`+11.3%`).
+  - **Qwen4-35B-A3B `ktq-v1` `m594` + DFlash2 (`r0.6.0` vs `r0.6.1`):** `c=1` median `230.2 -> 231.9 t/s`, `c=8` avg `830.7 -> 814.4 t/s`; exact `eval160_v2` KLD (`bf16` KV, 246,639 positions vs `Qwen/Qwen4-35B-A3B` BF16): mean `0.118454` (vs `0.117477`), median `0.005762` (vs `0.005778`), p99 `2.6451` (vs `2.6851`), top-1 `92.212%` (vs `92.204%`), PPL ratio `x1.0051`.
 
 ### Contributors
 - [@Hero422](https://codeberg.org/Hero422): `ktqi` and `qwen35_ktq` RDNA 4 kernel optimizations part 2 (PR #150, 31 commits: `KTQI_IFACE_VERSION` 8 per-model INT8 VERIFY, double-buffered 4-tile MoE `int8` prefill, fractional-K / sub-1 zero-spill GEMV, TP2 all-reduce norm fusion, and R9700 microbench tooling).
-- [@keptn42](https://codeberg.org/keptn42): `gemma4_ktq` `shape_probe_ok` fix (PR #155), `verify_oot.sh` `--skip-isolated` + `ccache` fast verification mode (PR #151), KTQ intro docs (PR #149), and release verification.
+- [@keptn42](https://codeberg.org/keptn42): `gemma4_ktq` `shape_probe_ok` fix (PR #155), `libr4d_qwen4moe` `hc_mix_ctr` fix (PR #158), `qwen4_ktq` `b_hout` live buffer fix (PR #160), `verify_oot.sh` `--skip-isolated` + `ccache` fast verification mode (PR #151), KTQ intro docs (PR #149), and release verification.
 
 Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.6.0-r0.6.0...ktq-2.6.0-r0.6.1
 
