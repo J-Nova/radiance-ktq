@@ -461,6 +461,49 @@ x0.997-1.006), R9700, two interleaved passes, server ms a decode step / prefill 
 | 2.00 | 2 | 12.56 -> 12.15 (x0.967) | x0.974 | x0.973 | x0.985 | x1.000 |
 | 4.00 | 2 | 16.02 -> 15.49 (x0.967) | x0.971 | - | - | x1.000 |
 
+## Pass 6b (w296): the last layer on a step's output rows (FV-A3); the head split on radiance 2.6.0
+
+Qwen3.8-27B EXL3-V3 (host-embed files), R9700s at the 210 W cap (box2, cards 2-3), stock radiance v2.6.0, this branch rebased onto
+PR #150 (`afe284d`). Server ms a decode step / prefill tok/s, interleaved pairs.
+
+**The head split on 2.6.0** (w295's `6d28b8e` replayed, `423e238` against `afe284d`): TP2 2.00 decode b1 x0.971, batch 4 x0.977,
+DFlash2 b1 / b2 x0.979 / 0.989, 4.00 b1 / b4 x0.967 / 0.974 (two pairs; prefill x1.000), TP2 top-20 logprobs bit-equal at all 3600
+lp293 positions, greedy texts identical: as on 2.5.0.
+
+**FV-A3: the last layer runs past its K / V on the output rows only** (qwen35_ktq, dense build). A prefill step computes layer 63
+(full attention) for every row, though only its K / V are needed for rows whose logits nobody reads:
+- a step without output rows (every chunk of a long prompt but its last) now stores layer 63's K / V and stops: no q projection,
+  attention, o, feed-forward, final norm or head (`AttnGatedKTQ::store_kv`, which now takes the previous block's pending add /
+  all-reduce). At the fused qk_kv rows (<= 64) the whole layer runs as before (store_kv takes the unfused rotary path).
+- a step with fewer output rows than rows (the prompt's last chunk; a mixed step) computes every row's K / V and attention, then moves
+  the output rows of the residual and of the gated attention to the front of their buffers (`gather_rows` by the batch's out_ids into
+  two small buffers, `cast` back) and runs o, the feed-forward and the final norm on those rows; the head reads a copy of them.
+  `AttnGatedKTQ::step` is split into `step_front` / `step_back` for it (the same issues). Every issue past the move names its rows:
+  `RAD_ISSUE` takes the step's band (n_tok), which is out of an op declared for the output rows' range.
+- Off with an MTP or DFlash1 drafter (both read the trunk's final rows), a tapped (DFlash2 taps 5 / 19 / 33 / 47 / 61 here) or
+  steered last layer. The routed build (qwen35moe_ktq) is unchanged.
+
+Numerics: every K / V byte is the same, so every decode row is; the output rows run o / MLP in the decode band instead of the
+prefill GEMM, so the prompt's first sampled distribution moves by rounding. lp293 (150 prompts x 24 tokens, TP1 2.00): position 0
+top-20 KL mean 3.9e-5, median 3.2e-5, p99 1.8e-4, max 2.2e-4 (TP1 against TP2 at the same positions: mean 3.1e-3); the 3450 decode
+positions bit-equal and every greedy token identical, at 2048-row chunks and at 128 (a 218-token prompt as 128 + 90 rows: the
+store_kv path, then the output-row path). KL reads are not touched (every row an output row).
+
+E2e, TP1 (one R9700), DFlash2 off, prefill tok/s (bench61: a fresh 8k / 32k prompt, median of 5) and the batch-1 decode step, `423e238`
+-> FV-A3, interleaved pairs (`fv / h6` > 1 = faster prefill):
+
+| file | prefill 8k | prefill 32k | decode b1 |
+|---|---|---|---|
+| 2.00 (5 pairs) | 2411 -> 2453 tok/s, **x1.018** [1.012, 1.021] | 2130 -> 2179, **x1.023** [1.020, 1.025] | 19.87 -> 19.87 ms, x1.000 |
+| 4.00 (1 pair) | 2417 -> 2432, x1.006 | 2132 -> 2176, x1.020 | 25.68 -> 25.69, x1.000 |
+| 2.00, DFlash2 on (1 pair; its taps are layers 5 / 19 / 33 / 47 / 61) | 2416 -> 2446, x1.012 | - | 31.46 -> 31.47 (batch 2 34.31 -> 34.11) |
+
+As expected from the step profile (layer 63's q projection, attention, o, MLP and two AQ sites are ~1.7 % of a 2048-row chunk, and the
+attention's share grows with the context): 8k is four chunks, three without output rows. Decode is untouched (every row an output row).
+Pairs of the same tree (an A/A queue that ran with the change off by mistake, 3 runs a row) read x0.997-1.015 at 8k and x1.003 /
+1.012 / 1.014 / 1.061 at 32k: four of the five 8k pairs above (x1.018-1.021; the fifth x1.012) are outside that spread, the 32k
+ones (x1.020-1.025) against three of its four.
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
@@ -499,6 +542,8 @@ cap, same bits (every `bench_twopass` digest equal):
 | same, 6.00 | 2415 / 2343 / 2082 | 2455 / 2374 / 2102 (+1.7 / +1.3 / +1.0 %) |
 
 ## Open
+- FV-A3 for the routed build (qwen35moe_ktq) and for the output-row chunk's q projection / attention (a prompt's last chunk still
+  computes them over every row: ~0.15 % of an 8k prefill, more of a one-chunk prompt).
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
   bit-exact host reference.
 - the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
