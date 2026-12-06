@@ -50,7 +50,7 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 ## Quick Start
 
-> **Release note:** `main` targets the `ktq-2.6.0-r0.6.0` release line (`radiance-ktq-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
+> **Release note:** `main` targets the `ktq-2.6.0-r0.6.x` release line (`radiance-ktq-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
 > If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-ktq/src/tag/exl3-2.5.0-r0.5.1/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
