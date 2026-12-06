@@ -2775,7 +2775,8 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         CHECK(!m.has_tail_tap);
         CHECK(m.op_gather_h != 0);
 
-        /* Decode verify T=8, n_out=8: bypasses op_gather, passes m.a_x.x directly to op_logits.
+        /* Decode verify T=8, n_out=8: gathers m.a_x.x into declared m.b_hout before op_logits
+         * so core consumers reading prog_.logits_hidden_buf always observe live hidden rows.
          * Final output_hc is either standalone m.mixer.op_read or fused into layers.back().op_ffn_to_next. */
         RadCtx rc_dec = run_step(fb, 8, 8, RAD_PHASE_DECODE);
         int n_mix = 0, n_gh = 0, n_g = 0, n_log = 0;
@@ -2789,9 +2790,9 @@ TEST(qwen4_wave1_tail_identity_and_sparse_output_hc) {
         }
         CHECK_EQ(n_mix, 1);
         CHECK_EQ(n_gh, 0);
-        CHECK_EQ(n_g, 0);
+        CHECK_EQ(n_g, 1);
         CHECK_EQ(n_log, 1);
-        CHECK_EQ(log_buf, m.a_x.x);
+        CHECK_EQ(log_buf, m.b_hout);
 
         /* Middle prefill chunk T=32, n_out=0: skips output_hc, op_gather_h, op_gather, op_logits. */
         RadCtx rc_mid = run_step(fb, 32, 0, RAD_PHASE_PREFILL);
