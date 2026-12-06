@@ -2231,12 +2231,12 @@ void test_control_vector() {
 }
 
 void test_shape_probe_preserves_live_slot() {
-    printf("[TEST] probe reports shape_probe_ok=1 and shape_probe declare does not clobber live g_model[0]...\n");
+    printf("[TEST] probe reports shape_probe_ok=0 (matching stock gemma4) and shape_probe declare does not clobber live g_model[0]...\n");
     fill_container(0, 12, 40);
     RadModelMeta meta = base_meta();
     RadArchProbe p{};
     assert(gemma4_ktq::probe(&meta, &p) == RAD_OK);
-    assert(p.shape_probe_ok == 1);
+    assert(p.shape_probe_ok == 0);
 
     RadBuilder b0{};
     RadBuildCtx c0 = build_ctx();

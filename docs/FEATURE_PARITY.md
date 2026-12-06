@@ -14,7 +14,7 @@ Legend:
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
-| Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | YES | YES | YES | YES | YES |
+| Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock parity) | YES | YES | YES | YES |
 | ABI 48 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`) | YES (`bf16`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A |

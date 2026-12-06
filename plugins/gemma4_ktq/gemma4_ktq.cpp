@@ -4480,7 +4480,10 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     *out = RadArchProbe{};
-    out->shape_probe_ok = 1;
+    /* Keep shape_probe_ok = 0 (matching stock arch/gemma4 and arch/gemma4_bf16): declare()
+     * conditionally emits extra overlap all_reduce ops (g.max_tok >= 2 * kOverlapRows) and
+     * TP4 split AR ops (top >= kArSpMinRows), so a smaller sizing declare has a different op graph. */
+    out->shape_probe_ok = 0;
     out->control_vector_ok = 1;
     const bool is_moe = meta->n_expert > 0 || meta_text_geti(meta, "num_experts", 0) > 0;
     if (has_assistant(meta) && !is_moe) {
