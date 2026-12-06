@@ -439,15 +439,27 @@ interleaved pairs:
 
 TP1 is untouched (world 1 declares nothing new); TP4 not measured (no four cards free).
 
-**Decode K split, narrow shapes: four blocks a slice** (`29c49db`). Below 16 column blocks (attn_k / v, ssm_ab) the rule gave two
-blocks a slice (20 slices at K 5120). A forced sweep (`bench_twopass --ksplit N`, 1 row a8q and 2 / 4 / 8 rows a8, K2 / K2.25 / K4,
-3 rounds) has attn_k / v fastest at 8-10 slices at every rate and row count: 1024 x 5120 (TP1) x0.94-0.96 at 1 row, x0.93-0.94 at 8
-rows; 512 x 5120 (TP2's slice) x0.96-0.99 / 0.96-0.98; ssm_ab within +-1 %. Now four blocks a slice minimum there (10 slices).
-Rounding-level: jc228 KL TP1 2.00 0.094570 -> 0.094570 (-0.0002 %, rows 0.9999 identical: KL reads reach the decode band only in a
-chunk's tail); the 1-row steps' top-20 distributions against the old rule KL median 4.1e-5 / p90 4.5e-4 / p99 1.7e-3 (2.00 TP1, lp293,
-3263 positions), below TP2 against TP1 (9.5e-5 / 1.1e-3 / 5.6e-3). E2e TP1 DFlash2 on, batch 1 (8-row verify): 2.00 31.34 -> 31.26 ms
-(x0.997, 4 pairs, 3 lower), 4.00 x0.997 (2 pairs); DFlash2 off x1.000. The wide shapes' rule stays: forced values beat it in single
-cells only (down K4 at 4 slices x0.96, ssm_out K2 at 8 x0.97, gdn_z K2.25 / K4 at 4 x0.97), none at every rate.
+**Decode K split, narrow shapes: four blocks a slice -- committed (`29c49db`), measured e2e, reverted (`4bf21f4`).** Below 16 column
+blocks (attn_k / v, ssm_ab) the rule gives two blocks a slice (20 slices at K 5120). A forced sweep (`bench_twopass --ksplit N`, a8q 1
+row and a8 2..16 rows, K2 / K2.25 / K4, 3 rounds) has 1024 x 5120 (TP1 attn_k / v) fastest at 8-10 slices at every rate and row count
+(x0.93-0.96 at 1..12 rows, x0.98-0.99 at 16), 512 x 5120 (TP2's slice) x0.96-0.99 to 12 rows but x1.02-1.04 at 16, 128 x 5120 even to
+12 rows and x1.03-1.06 at 16. Rounding-level (jc228 KL TP1 2.00 -0.0002 %, rows 0.9999 identical; the 1-row distributions against the
+old rule KL median 4.1e-5 / p90 4.5e-4 / p99 1.7e-3, below TP2 against TP1's 9.5e-5 / 1.1e-3 / 5.6e-3). But e2e it does not pay: TP1
+DFlash2 on b1 x0.997 (4 pairs) and x1.004 (2 more, with 13..16 rows of the narrowest shapes back at two blocks), b2 x1.001-1.006, TP2
+DFlash2 on b1 / b2 x1.003 / 1.013, DFlash2 off x0.998-1.000 -- so it was reverted (exact commits only on the branch).
+The wide shapes' rule stays: forced values beat it in single cells only (down K4 at 4 slices x0.96, ssm_out K2 at 8 x0.97, gdn_z
+K2.25 / K4 at 4 x0.97), none at every rate. Tried and dropped: one column tile a wave in the byte-sum GEMV (`KTQI_MAD_NPW` 1: 1 row
+x0.98-1.08 by rate, K3 x1.08; 2 rows x1.02-1.15; other sums).
+
+**This pass's tree against `ed1935f`** (head split + AQ planes; the K split was in this run and is reverted since -- it moved TP1 by
+x0.997-1.006), R9700, two interleaved passes, server ms a decode step / prefill tok/s:
+
+| file | TP | decode b1 | batch 4 | DFlash2 b1 | DFlash2 b2 | prefill 2k |
+|---|---|---|---|---|---|---|
+| 2.00 | 1 | 19.86 -> 19.86 (x1.000) | x0.997 | x0.999 | x1.006 | x0.989 (ttft quantised) |
+| 4.00 | 1 | 25.71 -> 25.69 (x0.999) | x0.999 | - | - | x0.999 |
+| 2.00 | 2 | 12.56 -> 12.15 (x0.967) | x0.974 | x0.973 | x0.985 | x1.000 |
+| 4.00 | 2 | 16.02 -> 15.49 (x0.967) | x0.971 | - | - | x1.000 |
 
 ## Routed experts (MoE)
 
