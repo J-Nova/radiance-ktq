@@ -1157,7 +1157,7 @@ static void test_qwen4_suite() {
         }
         if (fused.y != ref_i8.y) {
             char s[192];
-            std::snprintf(s, sizeof s, "%s: KTQI_MOE_H_A8=1 pair y != unfused I8 pair y", name);
+            std::snprintf(s, sizeof s, "%s: KTQI_MOE_H_A8=1 pair y != unfused pair y", name);
             fail(s);
         }
         if (chain && fused.y != fused_c0.y) {
@@ -1171,6 +1171,16 @@ static void test_qwen4_suite() {
     check_ha8("Q4 h_a8 gu W128 K2048 m92 pre", make_case(92, 128, 2048, 16, 4, 20, 1, 1, 2, 16, 2), "i8", "prefill", false);
     check_ha8("Q4 h_a8 up W384 K256 m64 pre",  make_case(64, 384,  256,  8, 4, 20, 1, 1, 2, 16, 2, true, true), "i8", "prefill", true);
     check_ha8("Q4 h_a8 auto->i8 W256 m72 T128",make_case(72, 256,  256,  8, 4, 32, 1, 1, 2, 16, 2), nullptr, "prefill", true);
+    // AUTO decode/verify (dot_run + i8 WMMA mixed runs) and prefill bit-exact parity.
+    check_ha8("Q4 h_a8 auto dec W1024 K2048 m72 tok1", make_case(72, 1024, 2048,  64, 8,  1, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto dec W1024 K2048 m72 tok8", make_case(72, 1024, 2048,  64, 8,  8, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto dec W512 K2048 m72 tok1",  make_case(72,  512, 2048, 256, 8,  1, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto dec W256 K2048 m72 tok8",  make_case(72,  256, 2048, 256, 8,  8, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto dec W128 K2048 m92 tok24", make_case(92,  128, 2048, 256, 8, 24, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto dec W256 K2048 m84 tok32", make_case(84,  256, 2048, 256, 8, 32, 1, 1, 2, 16, 2), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto pre W256 K2048 m72 tok20", make_case(72,  256, 2048, 256, 8, 20, 1, 1, 2, 16, 2), "auto", "prefill", true);
+    check_ha8("Q4 h_a8 auto up W1024 K256 m64 dec",    make_case(64, 1024,  256,  32, 4,  4, 1, 1, 2, 16, 2, true, true), "auto", "decode", true);
+    check_ha8("Q4 h_a8 auto up W384 K256 m64 dec",     make_case(64,  384,  256,  32, 4,  4, 1, 1, 2, 16, 2, true, true), "auto", "decode", true);
 
     std::printf("Q Qwen4 suite: %ld cases (%ld rows), %ld chain=0==chain=1, %ld KS checks, %ld h_a8 bit-exact checks; "
                 "worst rel_rms h %.3g pair %.3g\n",
@@ -1884,8 +1894,11 @@ static void run_bench() {
     hipDeviceProp_t prop{};
     HIPCHECK(hipGetDeviceProperties(&prop, 0));
     const char* mode_env = std::getenv("KTQI_MOE_MODE");
+    const char* ha8_env = std::getenv("KTQI_MOE_H_A8");
     std::printf("device: %s (%s)\n", prop.name, prop.gcnArchName);
-    std::printf("KTQI_MOE_MODE: %s\n", (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>");
+    std::printf("KTQI_MOE_MODE: %s, KTQI_MOE_H_A8: %s\n",
+                (mode_env && *mode_env) ? mode_env : "<unset (plugin default)>",
+                (ha8_env && *ha8_env) ? ha8_env : "<unset (0)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
     std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
     std::printf("routings cycled a timed loop: %d%s\n", BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "");

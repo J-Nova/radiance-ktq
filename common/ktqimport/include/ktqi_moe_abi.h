@@ -43,10 +43,11 @@
  * gate_up writes f16 [T, N / 2], up writes f16 [T, N], down writes bf16 [T, N].
  *
  * EXPERIMENTAL OFF-CONTRACT MODE (KTQI_MOE_H_A8=1, default 0): When KTQI_MOE_H_A8=1 is set in the environment and
- * ktqi runs in KTQI_MOE_MODE_I8 with h_rot = 1, ktqi_moe_gate_up and ktqi_moe_up write quantized a8g128 data (int8 aq
- * plus f32 sa scales) in-place into h instead of f16. This mode is process-coupled between ktqi_moe_gate_up/up and
- * ktqi_moe_down in the same process (both must observe the same env var and mode). Other h readers (such as host
- * references ref_moe_ktqi_* or f16 dumps) are incompatible with KTQI_MOE_H_A8=1.
+ * ktqi runs in KTQI_MOE_MODE_AUTO or KTQI_MOE_MODE_I8 with h_rot = 1, ktqi_moe_gate_up and ktqi_moe_up write compact
+ * quantized a8g128 + MAD byte-sum bias data (int8 aq, f32 sa scales, and i32 MAD biases) in-place into h instead of
+ * f16 so ktqi_moe_down skips moe_prep in both dot_run and i8 WMMA paths. This mode is process-coupled between
+ * ktqi_moe_gate_up/up and ktqi_moe_down in the same process (both must observe the same env var and mode). Other h
+ * readers (such as host references ref_moe_ktqi_* or f16 dumps) are incompatible with KTQI_MOE_H_A8=1.
  *
  * Both sides check KTQI_MOE_IFACE_VERSION; bump it on any change below. */
 #ifndef KTQI_MOE_ABI_H

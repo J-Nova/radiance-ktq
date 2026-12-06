@@ -642,8 +642,9 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
       // v3 EPI 1 (h_rot): the block's h rows, staged above, rotated with DOWN's suh -- exactly down's step 1
       // (prep_rotate for down: x = h f16, suh = down's, rotate128's rounding), so the pair is bit-identical to the
       // h_rot = 0 pair. With p.h_rot == 2 (opt-in fused h_a8), quantize each rotated 128-feature block directly to
-      // a8g128 (int8 aq[y_cols] + f32 sa[y_cols / 128]) in-place in the row's 2 * y_pitch bytes so down skips
-      // moe_prep. One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.
+      // compact a8g128 + MAD byte-sum biases (int8 aq[y_cols] + f32 sa[ncb] + i32 bs[2*ncb]) in-place in the row's
+      // 2 * y_pitch bytes so down skips moe_prep in both AUTO (dot_run + i8 WMMA) and I8 modes.
+      // One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.
       lds_barrier();
       if (!ksplit && writer && in_run) {
 #pragma unroll
@@ -665,6 +666,7 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         const v2u o = li ? rotate128_math(xr, sr, true, lane) : (v2u)(0u);
         if (p.h_rot == 2) {
           const int h_w = MATS == 2 ? w.rows / 2 : w.rows;
+          const int ncb_h = h_w / 128;
           unsigned char* const rb = (unsigned char*)p.y + (size_t)(rc + i) * (size_t)p.y_pitch * 2;
           if (li) {
             const unsigned w0 = o[0], w1 = o[1];
@@ -682,10 +684,17 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
                                 ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
                                 ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
+            int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+            s4 += __shfl_xor(s4, 2, WAVE32);
+            s4 += __shfl_xor(s4, 4, WAVE32);
+            s4 += __shfl_xor(s4, 8, WAVE32);
+            s4 += __shfl_xor(s4, 16, WAVE32);
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
+            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
           } else {
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
+            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
           }
         } else {
           st_row<kStH>((_Float16*)p.y + (size_t)(rc + i) * p.y_pitch + cb * 128 + 4 * lane, o);

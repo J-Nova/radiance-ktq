@@ -57,9 +57,9 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     out->i8_wide = !(w && w[0] == '0' && !w[1]);
 
     /* KTQI_MOE_H_A8=1 (benchmark-only opt-in, default 0; not part of the supported serving contract):
-     * fuse a8g128 activation quantization into gate_up/up's h_rot=1 epilogue when running KTQI_MOE_MODE_I8
-     * so down reads (aq, sa) directly from h and skips moe_prep. Default stays 0 to preserve
-     * ktqi_moe_abi.h v6's fp16 h contract for all serving callers and host references. */
+     * fuse compact a8g128 + MAD byte-sum quantization into gate_up/up's h_rot=1 epilogue when running
+     * KTQI_MOE_MODE_AUTO or KTQI_MOE_MODE_I8 so down reads (aq, sa, bs) directly from h and skips
+     * moe_prep. Default stays 0 to preserve ktqi_moe_abi.h's fp16 h contract for serving callers. */
     const char* ha = getenv("KTQI_MOE_H_A8");
     out->h_a8 = (ha && ha[0] == '1' && !ha[1]) ? 1 : 0;
 
@@ -356,7 +356,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         ? (mode == KTQI_MOE_MODE_F16 ? KTQI_MOE_F16_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn)
                                      : KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn))
         : 0;
-    const int h_a8 = moe_h_a8() && g.h_rot && mode == KTQI_MOE_MODE_I8;
+    const int h_a8 = moe_h_a8() && g.h_rot && (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_I8);
     const int down_h_a8 = h_a8 && is_dn;
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, mode);
@@ -382,6 +382,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
         const int64_t xrs = xp * 2;
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* buffer_rsrc num_records is 0x7fffffff */
         q->xr_stride = (uint32_t)xrs;
         d->xr = (void*)x->data;
         d->xr_pitch = xp;

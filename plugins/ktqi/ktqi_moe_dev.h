@@ -131,7 +131,7 @@ typedef struct KtqiMoe {
     uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
     uint8_t     chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
-    uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
+    uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
     uint8_t     ew_f32;     /* 1: expert weights are f32, 0: bf16 */
     const void* ew;         /* routing weights [M, top_k] for down_gather */
