@@ -1933,7 +1933,8 @@ void test_r063_audit_edge_cases() {
         btp4.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctp4 = make_ctx(0, 4, 256, 15, RAD_I8);
         assert(ricursive_ktq::declare(&btp4, mb.refresh(), &ctp4) == RAD_OK);
-        assert(ricursive_ktq::g_models[0]->df.g.kv_repl == 2);
+        assert(ricursive_ktq::g_models[0]->df.g.n_head_kv == 1 &&
+               ricursive_ktq::g_models[0]->df.g.n_head_kv_all == 2);
 
         mb.set("draft.num_key_value_heads", "3");
         RadBuilder btp4_bad{};
