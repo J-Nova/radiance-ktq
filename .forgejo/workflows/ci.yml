@@ -44,3 +44,59 @@ jobs:
       - name: Lint Markdown, ASCII hygiene, and script syntax
         run: |
           python3 -B tools/lint_repo.py
+
+  host-build:
+    name: Host Build and CTest (Radiance v2.6.0 ABI 48, HIP=OFF)
+    runs-on: codeberg-medium
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure C++ build toolchain is installed
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+            if command -v sudo >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends cmake ninja-build g++
+            else
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends cmake ninja-build g++
+            fi
+          fi
+          python3 -B -c 'import yaml' 2>/dev/null || \
+            python3 -m pip install --quiet --break-system-packages pyyaml
+          cmake --version
+          g++ --version | head -n 1
+
+      - name: Stage Radiance v2.6.0 ABI 48 header-only SDK
+        run: |
+          git clone --depth 1 --branch v2.6.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
+          cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
+            -DRAD_WITH_HIP=OFF \
+            -DRAD_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX=/tmp/radiance-sdk
+          mkdir -p /tmp/radiance-sdk/include/radiance/arch \
+                   /tmp/radiance-sdk/lib/cmake/radiance \
+                   /tmp/radiance-sdk/share/radiance
+          cp -a /tmp/radiance-src/abi/*.h /tmp/radiance-sdk/include/radiance/
+          cp -a /tmp/radiance-src/arch/common/*.h /tmp/radiance-sdk/include/radiance/arch/
+          cp -a /tmp/radiance-cfg/radiance-config.cmake \
+                /tmp/radiance-cfg/radiance-config-version.cmake \
+                /tmp/radiance-src/cmake/RadAddPlugin.cmake \
+                /tmp/radiance-sdk/lib/cmake/radiance/
+          cp -a /tmp/radiance-cfg/CMakeFiles/Export/*/radianceTargets.cmake \
+                /tmp/radiance-sdk/lib/cmake/radiance/
+
+      - name: Configure and build (HIP=OFF)
+        run: |
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
+            -DKTQ_BUILD_HIP=OFF
+          cmake --build build-host -j"$(nproc)"
+
+      - name: Run host CTests
+        run: |
+          ctest --test-dir build-host -L host --output-on-failure -j"$(nproc)"

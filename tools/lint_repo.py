@@ -16,6 +16,7 @@ import py_compile
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -279,11 +280,13 @@ def check_scripts(root: str, errors: list[str]) -> None:
             errors.append(f"{rel(p, root)}: bash syntax error: {res.stderr.strip()}")
 
     py_files = collect(["tools/*.py", "tools/tests/*.py"], root)
-    for p in py_files:
-        try:
-            py_compile.compile(p, doraise=True)
-        except py_compile.PyCompileError as exc:
-            errors.append(f"{rel(p, root)}: python syntax error: {exc}")
+    with tempfile.TemporaryDirectory() as td:
+        pyc_out = os.path.join(td, "check.pyc")
+        for p in py_files:
+            try:
+                py_compile.compile(p, cfile=pyc_out, doraise=True)
+            except py_compile.PyCompileError as exc:
+                errors.append(f"{rel(p, root)}: python syntax error: {exc}")
 
 
 def run_lint(
