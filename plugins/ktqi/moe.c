@@ -18,37 +18,90 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto; legacy EXL3I_MOE_MODE fallback until r0.9.0, issue #71). */
-static int moe_mode(void) {
+typedef struct {
+    int mode;
+    int form;     /* 0 = auto, 1 = decode, 2 = prefill */
+    int i8_wide;
+    int h_a8;     /* benchmark-only opt-in (default 0) */
+    int ksn_set;
+    int ksn_val;
+} KtqiMoeEnv;
+
+static KtqiMoeEnv g_moe_env;
+static int g_moe_env_ready = 0;
+
+static void moe_env_load_now(KtqiMoeEnv* out) {
+    /* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto; legacy EXL3I_MOE_MODE fallback until r0.9.0, issue #71). */
     const char* s = getenv("KTQI_MOE_MODE");
     if (!s || !*s) s = getenv("EXL3I_MOE_MODE");
-    if (!s || !*s || !strcmp(s, "auto")) return KTQI_MOE_MODE_AUTO;
-    if (!strcmp(s, "f16")) return KTQI_MOE_MODE_F16;
-    if (!strcmp(s, "dot")) return KTQI_MOE_MODE_DOT;
-    if (!strcmp(s, "i8")) return KTQI_MOE_MODE_I8;
-    {
+    if (!s || !*s || !strcmp(s, "auto")) out->mode = KTQI_MOE_MODE_AUTO;
+    else if (!strcmp(s, "f16")) out->mode = KTQI_MOE_MODE_F16;
+    else if (!strcmp(s, "dot")) out->mode = KTQI_MOE_MODE_DOT;
+    else if (!strcmp(s, "i8")) out->mode = KTQI_MOE_MODE_I8;
+    else {
         static int warned = 0;
         if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0)
             fprintf(stderr, "ktqi: unknown KTQI_MOE_MODE='%s', falling back to auto\n", s);
+        out->mode = KTQI_MOE_MODE_AUTO;
     }
-    return KTQI_MOE_MODE_AUTO;
+
+    /* KTQI_MOE_FORM=decode|prefill (tests, benches; legacy EXL3I_MOE_FORM fallback until r0.9.0, issue #71). */
+    const char* f = getenv("KTQI_MOE_FORM");
+    if (!f || !*f) f = getenv("EXL3I_MOE_FORM");
+    if (f && !strcmp(f, "decode")) out->form = 1;
+    else if (f && !strcmp(f, "prefill")) out->form = 2;
+    else out->form = 0;
+
+    /* KTQI_MOE_I8_WIDE=0 (tests, benches): keep ktqi_moe_rw_for_exp's tiles a unit (default: ktqi_moe_rw_i8's). */
+    const char* w = getenv("KTQI_MOE_I8_WIDE");
+    out->i8_wide = !(w && w[0] == '0' && !w[1]);
+
+    /* KTQI_MOE_H_A8=1 (benchmark-only opt-in, default 0; not part of the supported serving contract):
+     * fuse a8g128 activation quantization into gate_up/up's h_rot=1 epilogue when running KTQI_MOE_MODE_I8
+     * so down reads (aq, sa) directly from h and skips moe_prep. Default stays 0 to preserve
+     * ktqi_moe_abi.h v6's fp16 h contract for all serving callers and host references. */
+    const char* ha = getenv("KTQI_MOE_H_A8");
+    out->h_a8 = (ha && ha[0] == '1' && !ha[1]) ? 1 : 0;
+
+    /* KTQI_MOE_KSN=0|1|2|4: optional decode K-split slice override for benchmarking. */
+    const char* ks = getenv("KTQI_MOE_KSN");
+    if (ks && *ks) {
+        out->ksn_set = 1;
+        out->ksn_val = atoi(ks);
+    } else {
+        out->ksn_set = 0;
+        out->ksn_val = 0;
+    }
 }
 
-/* KTQI_MOE_I8_WIDE=0 (tests, benches): the int8 prefill form keeps ktqi_moe_rw_for's tiles a unit (default: ktqi_moe_rw_i8's) */
-static int moe_i8_wide(void) {
-    const char* s = getenv("KTQI_MOE_I8_WIDE");
-    return !(s && s[0] == '0' && !s[1]);
+void ktqi_moe_env_init(void) {
+    if (__atomic_load_n(&g_moe_env_ready, __ATOMIC_ACQUIRE) != 0) return;
+    KtqiMoeEnv tmp;
+    moe_env_load_now(&tmp);
+    g_moe_env = tmp;
+    __atomic_store_n(&g_moe_env_ready, 1, __ATOMIC_RELEASE);
 }
 
-/* KTQI_MOE_H_A8=1 (opt-in, default 0): fuse a8g128 activation quantization into gate_up/up's
- * h_rot=1 epilogue when running KTQI_MOE_MODE_I8 so down reads (aq, sa) directly from h and skips
- * moe_prep. Default stays 0 to preserve ktqi_moe_abi.h v6's fp16 h contract for existing callers. */
-static int moe_h_a8(void) {
-    const char* s = getenv("KTQI_MOE_H_A8");
-    return s && s[0] == '1' && !s[1];
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
+void ktqi_moe_env_reload(void) {
+    KtqiMoeEnv tmp;
+    moe_env_load_now(&tmp);
+    g_moe_env = tmp;
+    __atomic_store_n(&g_moe_env_ready, 1, __ATOMIC_RELEASE);
 }
 
-/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert, m), independent of rw.
+static const KtqiMoeEnv* moe_env(void) {
+    if (__atomic_load_n(&g_moe_env_ready, __ATOMIC_ACQUIRE) == 0) ktqi_moe_env_init();
+    return &g_moe_env;
+}
+
+static int moe_mode(void) { return moe_env()->mode; }
+static int moe_i8_wide(void) { return moe_env()->i8_wide; }
+static int moe_h_a8(void) { return moe_env()->h_a8; }
+
+/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert), independent of rw and rate m.
  * Low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert): use F16 WMMA (moe_pass with fused
  * decode rotate128 + deterministic K-split) when W_moe <= 512 (ncb <= 4), which skips gate_up/down
  * moe_prep and cuts decode latency by 12-31% while avoiding int8 activation quantization error.
@@ -56,29 +109,23 @@ static int moe_h_a8(void) {
  * per token. Above that density, allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024)
  * for both integer and fractional rates. Keeping the choice independent of m ensures gate_up/up and
  * down pick the same mode on mixed-rate layers. */
-static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
-    (void)m;
+static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert) {
     if (T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert)
         return W_moe <= 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_AUTO;
     if (W_moe >= 1024) return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
 
-static int env_nonempty(const char* name) {
-    const char* s = getenv(name);
-    return s && *s;
-}
-
 /* Decode K-split slice count (1, 2, or 4) for gate_up/up moe_pass/dot_run when grid.x * max_units < 64.
  * Requires >= 2 128-K blocks per slice and bounds total split workgroups to KTQI_MOE_KS_MAX_WGS.
  * Optional KTQI_MOE_KSN=0|1|2|4 overrides the heuristic for benchmarking. */
 static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
+    const KtqiMoeEnv* env = moe_env();
     const int64_t nkb = K / 128;
     const int64_t base_wgs = ncb * max_units;
     if (base_wgs <= 0 || base_wgs > KTQI_MOE_KS_MAX_WGS || nkb < 4) return 1;
-    const char* s = getenv("KTQI_MOE_KSN");
-    if (s && *s) {
-        const int v = atoi(s);
+    if (env->ksn_set) {
+        const int v = env->ksn_val;
         if (v <= 1) return 1;
         if ((v == 2 || v == 4) && nkb >= 2 * v && base_wgs * v <= KTQI_MOE_KS_MAX_WGS) return v;
         return 1;
@@ -89,12 +136,10 @@ static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
     return 1;
 }
 
-/* KTQI_MOE_FORM=decode|prefill (tests, benches; legacy EXL3I_MOE_FORM fallback until r0.9.0, issue #71). */
 static int form_rw(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
-    const char* f = getenv("KTQI_MOE_FORM");
-    if (!f || !*f) f = getenv("EXL3I_MOE_FORM");
-    if (f && !strcmp(f, "decode")) return 16;
-    if (f && !strcmp(f, "prefill")) return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
+    const int f = moe_env()->form;
+    if (f == 1) return 16;
+    if (f == 2) return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
     return ktqi_moe_rw_for_exp(T, top_k, n_expert, gate_up);
 }
 #ifdef KTQI_NO_LIBR4D
@@ -104,8 +149,8 @@ int ktqi_moe_form_rw_for_test(int64_t T, int64_t top_k, int gate_up) {
 int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
     return form_rw(T, top_k, n_expert, gate_up);
 }
-int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
-    return moe_auto_pick(W_moe, T, n_expert, m);
+int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert) {
+    return moe_auto_pick(W_moe, T, n_expert);
 }
 int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     return moe_ks_slices(ncb, max_units, K);
@@ -114,10 +159,11 @@ int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
 
 static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
     if (g->op == KTQI_MOE_DOWN || g->K < 512) return 0;
+    const int ksn_set = moe_env()->ksn_set;
     const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;
     const int64_t W_moe = g->op == KTQI_MOE_GATE_UP ? g->N / 2 : g->N;
-    if ((mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || env_nonempty("KTQI_MOE_KSN"))) ||
-        (mode == KTQI_MOE_MODE_F16 && env_nonempty("KTQI_MOE_KSN")))
+    if ((mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || ksn_set)) ||
+        (mode == KTQI_MOE_MODE_F16 && ksn_set))
         return KTQI_MOE_F16_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
     if (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT)
         return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
@@ -239,18 +285,18 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     }
     const int raw_mode = moe_mode();
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
-    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert, g.m) : raw_mode;
+    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
     int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
-    /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for's rows to an expert on average
-     * (KTQI_MOE_I8_WIDE=0, tests and benches: ktqi_moe_rw_for's tiles; the same bits) */
+    /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for_exp's rows to an expert on average
+     * (KTQI_MOE_I8_WIDE=0, tests and benches: ktqi_moe_rw_for_exp's tiles; the same bits) */
     if (rw != 16 && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
         rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* In explicit F16 mode, keep unsplit unless KTQI_MOE_KSN is set so decode==prefill stays bit-exact. */
     const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) &&
-        ((raw_mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) || env_nonempty("KTQI_MOE_KSN"));
+        ((raw_mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) || moe_env()->ksn_set);
     const int ksn = (tok_in && rw == 16 && (can_dot || allow_f16_ks)) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
     const int64_t part_b = ksn > 1
         ? (mode == KTQI_MOE_MODE_F16 ? KTQI_MOE_F16_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn)

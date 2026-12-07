@@ -43,6 +43,7 @@ int     ktqi_rerank_launch(const RadArgs* a, RadStream s);                 /* kt
 int     ktqi_rerank_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 void    ktqi_rows_to_tiles(const uint32_t* rec, int64_t rows, int64_t cols, int m, uint32_t* out);
 void    ktqi_tiles_to_rows(const uint32_t* tiles, int64_t rows, int64_t cols, int m, uint32_t* out);
+int     ktqi_check_kfd_topology(const char* root);
 
 #ifdef __cplusplus
 }  /* extern "C" */

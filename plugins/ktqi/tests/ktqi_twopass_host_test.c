@@ -35,6 +35,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int FAILS = 0, CHECKS = 0;
 static void check(int ok, const char* what) {
@@ -89,10 +91,8 @@ int ktqi_a8_gemmd(const KtqiA8Args* a, void* s) { int rc = ktqi_a8_wdec8(a, s); 
 void ktqi_nt_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 void ktqi_a8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 
-#ifndef KTQI_NO_LIBR4D
-void ktqi_test_frag_src(int64_t rt, int64_t ks, int64_t lane, int64_t t, int64_t j, int64_t* row, int64_t* k);
-int ktqi_test_frag_consts(void);   /* kSuperK, kTileBytes, kLaneBytes as 64 / 1024 / 32 */
-#endif
+/* Standalone OOT build has no access to upstream Radiance's private libr4d/r4d_fp8_frag.h;
+ * section B verifies ktqi_i8plane_off and wdec8 lane arithmetic directly against ktqi_decode_what_rows. */
 
 typedef struct { int m, cb; int64_t N, K; int stacked; uint32_t* rec; uint16_t *suh, *suh1, *svh; } Wt;
 
@@ -140,7 +140,7 @@ static int lane_pos(int lane, int e) {
 
 /* ================================================================ B: the int8 plane */
 static void test_i8plane(void) {
-    int m, bad_ref = 0, bad_frag = 0, bad_emu = 0, bad_map = 0, rates = 0;
+    int m, bad_ref = 0, bad_emu = 0, bad_map = 0, rates = 0;
     const int64_t N = 256, K = 256, c0 = 128, nc = 128;   /* a chunk that does not start at 0 */
     {   /* the element map the emulation relies on: position of (lane, e) is W_hat[frag16_k(lane, e)][lane & 15] */
         int lane, e;
@@ -148,9 +148,6 @@ static void test_i8plane(void) {
             for (e = 0; e < 8; ++e) { int r, c; ktq_pos_to_tile(lane_pos(lane, e), &r, &c); bad_map += r != ktqi_frag16_k(lane, e) || c != (lane & 15); }
         check(bad_map == 0, "B: the fragment's element map = ktq_pos_to_tile");
     }
-#ifndef KTQI_NO_LIBR4D
-    check(ktqi_test_frag_consts() == 1, "B: r4d_fp8_frag.h's kSuperK / kTileBytes / kLaneBytes are 64 / 1024 / 32");
-#endif
     for (m = 2; m <= 128; m += 2, ++rates) {
         Wt w = make_w(m, KTQI_CB_MAD, N, K, 0);
         KtqiView v = view_of(&w);
@@ -162,21 +159,6 @@ static void test_i8plane(void) {
         ktqi_decode_what_rows(&v, 0, N, what);
         for (n = 0; n < nc; ++n)   /* every byte where ktqi_i8plane_off puts W_hat[c0 + n][k] */
             for (k = 0; k < K; ++k) bad_ref += pl[ktqi_i8plane_off(n, k, K)] != ktqi_a8_wq(what[(c0 + n) * K + k]);
-#ifndef KTQI_NO_LIBR4D
-        {   /* radiance's own definition, walked forwards */
-            int64_t rt, ks, lane, t, j;
-            for (rt = 0; rt < nc / 16; ++rt)
-                for (ks = 0; ks < K / 64; ++ks)
-                    for (lane = 0; lane < 32; ++lane)
-                        for (t = 0; t < 4; ++t)
-                            for (j = 0; j < 8; ++j) {
-                                int64_t row, kk;
-                                ktqi_test_frag_src(rt, ks, lane, t, j, &row, &kk);
-                                bad_frag += pl[(rt * (K / 64) + ks) * 1024 + lane * 32 + 8 * t + j] !=
-                                            ktqi_a8_wq(what[(c0 + row) * K + kk]);
-                            }
-        }
-#endif
         {   /* wdec8, lane by lane: tile (4 ks + t, c0/16 + rt) decoded, int8, the exchange, the 32-byte store */
             int64_t rt, ks;
             const int64_t rw = ktqi_row_words(K, m);
@@ -207,15 +189,9 @@ static void test_i8plane(void) {
         free(pl); free(emu); free(what); free_w(&w);
     }
     check(bad_ref == 0, "B: the int8 plane holds W_hat's int8 index where ktqi_i8plane_off says");
-    check(bad_frag == 0, "B: the int8 plane = r4d_fp8::frag_src's permutation");
     check(bad_emu == 0, "B: wdec8's lane arithmetic gives the reference plane");
-#ifndef KTQI_NO_LIBR4D
-    printf("B int8 plane: %d rates x [%lld..%lld) x %lld, %d bytes off W_hat, %d off r4d_fp8::frag_src, %d rates' wdec8 "
-           "emulation differ\n", rates, (long long)c0, (long long)(c0 + nc), (long long)K, bad_ref, bad_frag, bad_emu);
-#else
-    printf("B int8 plane: %d rates, %d bytes off W_hat, frag_src cross-check skipped (no libr4d), %d rates' wdec8 "
-           "emulation differ\n", rates, bad_ref, bad_emu);
-#endif
+    printf("B int8 plane: %d rates, %d bytes off W_hat, %d rates' wdec8 emulation differ\n",
+           rates, bad_ref, bad_emu);
 }
 
 /* ================================================================ C: the f16 plane (T2) */
@@ -1711,17 +1687,21 @@ static void test_dual_read_compat(void) {
 
         unsetenv("KTQI_MOE_MODE");
         setenv("EXL3I_MOE_MODE", "f16", 1);
+        ktqi_moe_env_reload();
         const int64_t sc_leg_f16 = rgu->scratch(&a);
         setenv("EXL3I_MOE_MODE", "dot", 1);
+        ktqi_moe_env_reload();
         const int64_t sc_leg_dot = rgu->scratch(&a);
         check(sc_leg_dot > sc_leg_f16, "Q: legacy EXL3I_MOE_MODE fallback selects dot vs f16 scratch");
 
         setenv("KTQI_MOE_MODE", "f16", 1);
+        ktqi_moe_env_reload();
         const int64_t sc_override = rgu->scratch(&a);
         check(sc_override == sc_leg_f16, "Q: KTQI_MOE_MODE overrides EXL3I_MOE_MODE");
 
         if (had_k) setenv("KTQI_MOE_MODE", sv_k, 1); else unsetenv("KTQI_MOE_MODE");
         if (had_e) setenv("EXL3I_MOE_MODE", sv_e, 1); else unsetenv("EXL3I_MOE_MODE");
+        ktqi_moe_env_reload();
     }
 
     /* 4. Legacy EXL3I_MOE_FORM fallback and KTQI_MOE_FORM precedence */
@@ -1736,14 +1716,18 @@ static void test_dual_read_compat(void) {
 
         unsetenv("KTQI_MOE_FORM");
         setenv("EXL3I_MOE_FORM", "decode", 1);
+        ktqi_moe_env_reload();
         check(ktqi_moe_form_rw_for_test(64, 4, 1) == 16, "Q: legacy EXL3I_MOE_FORM=decode selects rw=16");
         setenv("EXL3I_MOE_FORM", "prefill", 1);
+        ktqi_moe_env_reload();
         check(ktqi_moe_form_rw_for_test(1, 4, 1) > 16, "Q: legacy EXL3I_MOE_FORM=prefill selects prefill rw");
         setenv("KTQI_MOE_FORM", "decode", 1);
+        ktqi_moe_env_reload();
         check(ktqi_moe_form_rw_for_test(1, 4, 1) == 16, "Q: KTQI_MOE_FORM overrides EXL3I_MOE_FORM");
 
         if (had_k) setenv("KTQI_MOE_FORM", sv_k, 1); else unsetenv("KTQI_MOE_FORM");
         if (had_e) setenv("EXL3I_MOE_FORM", sv_e, 1); else unsetenv("EXL3I_MOE_FORM");
+        ktqi_moe_env_reload();
     }
 
     printf("Q Dual-read compat: %d checks\n", CHECKS - n0);
@@ -1752,7 +1736,7 @@ static void test_dual_read_compat(void) {
 /* R: Qwen4 / 256-expert MoE host dispatch heuristics (moe_auto_pick, form_rw, moe_ks_slices, scratch). */
 static void test_moe_qwen4_dispatch(void) {
     extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
-    extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int m);
+    extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
@@ -1775,36 +1759,34 @@ static void test_moe_qwen4_dispatch(void) {
     unsetenv("KTQI_MOE_MODE");
     unsetenv("EXL3I_MOE_MODE");
     unsetenv("KTQI_MOE_KSN");
+    ktqi_moe_env_reload();
 
-    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to F16 WMMA for all W_moe. */
+    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to F16 WMMA for W_moe <= 512. */
     const int64_t q4_ws[] = { 512, 256, 128 };
-    const int q4_ms[] = { 64, 72, 84, 92 }; /* 4.0, 4.5, 5.25, 5.75 */
     for (int wi = 0; wi < 3; ++wi) {
-        for (int mi = 0; mi < 4; ++mi) {
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
-                  "R: Qwen4 M=1 (T=8, ne=256) picks F16");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
-                  "R: Qwen4 M=8 (T=64, ne=256) picks F16");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
-                  "R: Qwen4 M=24 (T=192, ne=256) picks F16");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
-                  "R: Qwen4 M=64 (T=512, ne=256) picks F16");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256, q4_ms[mi]) == KTQI_MOE_MODE_I8,
-                  "R: Qwen4 M=128 (T=1024, ne=256) picks I8 for int and frac rates");
-        }
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=1 (T=8, ne=256) picks F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=8 (T=64, ne=256) picks F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=24 (T=192, ne=256) picks F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=64 (T=512, ne=256) picks F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256) == KTQI_MOE_MODE_I8,
+              "R: Qwen4 M=128 (T=1024, ne=256) picks I8");
     }
-    /* High density small-expert fractional rate at T >= 128 picks I8; T < 128 stays F16. */
-    check(ktqi_moe_auto_pick_for_test(256, 32, 8, 72) == KTQI_MOE_MODE_F16,
+    /* High density small-expert at T >= 128 picks I8; T < 128 stays F16. */
+    check(ktqi_moe_auto_pick_for_test(256, 32, 8) == KTQI_MOE_MODE_F16,
           "R: small-expert dense T=32 (< 128) picks F16");
-    check(ktqi_moe_auto_pick_for_test(256, 128, 8, 72) == KTQI_MOE_MODE_I8,
-          "R: small-expert dense fractional T=128 picks I8");
-    check(ktqi_moe_auto_pick_for_test(1536, 256, 256, 56) == KTQI_MOE_MODE_AUTO,
+    check(ktqi_moe_auto_pick_for_test(256, 128, 8) == KTQI_MOE_MODE_I8,
+          "R: small-expert dense T=128 picks I8");
+    check(ktqi_moe_auto_pick_for_test(1536, 256, 256) == KTQI_MOE_MODE_AUTO,
           "R: W=1536 sparse T=256 (<= 2*256, W_moe > 512) keeps AUTO");
-    check(ktqi_moe_auto_pick_for_test(768, 64, 256, 64) == KTQI_MOE_MODE_AUTO,
+    check(ktqi_moe_auto_pick_for_test(768, 64, 256) == KTQI_MOE_MODE_AUTO,
           "R: W=768 sparse T=64 (<= 2*256, W_moe > 512) keeps AUTO");
-    check(ktqi_moe_auto_pick_for_test(1536, 1024, 256, 56) == KTQI_MOE_MODE_I8,
-          "R: W=1536 dense fractional T=1024 picks I8");
-    check(ktqi_moe_auto_pick_for_test(1536, 256, 32, 64) == KTQI_MOE_MODE_F16,
+    check(ktqi_moe_auto_pick_for_test(1536, 1024, 256) == KTQI_MOE_MODE_I8,
+          "R: W=1536 dense T=1024 picks I8");
+    check(ktqi_moe_auto_pick_for_test(1536, 256, 32) == KTQI_MOE_MODE_F16,
           "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
 
     /* 2. Decode-to-prefill threshold: n_expert >= 128 stays rw=16 up to rows=64; < 128 switches at 17. */
@@ -1833,10 +1815,13 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 1, "R: Qwen4 TP1 b=2 -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
     setenv("KTQI_MOE_KSN", "1", 1);
+    ktqi_moe_env_reload();
     check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 1, "R: KTQI_MOE_KSN=1 disables K-split");
     setenv("KTQI_MOE_KSN", "2", 1);
+    ktqi_moe_env_reload();
     check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 2, "R: KTQI_MOE_KSN=2 forces ksn=2");
     unsetenv("KTQI_MOE_KSN");
+    ktqi_moe_env_reload();
 
     /* 4. Scratch includes K-split partials for gate_up in auto mode, not for down. */
     {
@@ -1881,8 +1866,136 @@ static void test_moe_qwen4_dispatch(void) {
     if (h_mode) setenv("KTQI_MOE_MODE", sv_mode, 1); else unsetenv("KTQI_MOE_MODE");
     if (h_emode) setenv("EXL3I_MOE_MODE", sv_emode, 1); else unsetenv("EXL3I_MOE_MODE");
     if (h_ksn) setenv("KTQI_MOE_KSN", sv_ksn, 1); else unsetenv("KTQI_MOE_KSN");
+    ktqi_moe_env_reload();
 
     printf("R Qwen4 MoE dispatch: %d checks\n", CHECKS - n0);
+}
+
+/* S: KFD sysfs load-guard unit tests (mkdtemp fixtures) and cached MoE env consistency. */
+static void write_kfd_node(const char* root, const char* node, const char* content) {
+    char dpath[512], ppath[512];
+    snprintf(dpath, sizeof dpath, "%s/%s", root, node);
+    mkdir(dpath, 0700);
+    snprintf(ppath, sizeof ppath, "%s/%s/properties", root, node);
+    FILE* f = fopen(ppath, "w");
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+    }
+}
+
+static void rm_kfd_node(const char* root, const char* node) {
+    char dpath[512], ppath[512];
+    snprintf(ppath, sizeof ppath, "%s/%s/properties", root, node);
+    unlink(ppath);
+    snprintf(dpath, sizeof dpath, "%s/%s", root, node);
+    rmdir(dpath);
+}
+
+static void test_kfd_guard_and_env_cache(void) {
+    const int n0 = CHECKS;
+
+    /* 1. Missing KFD root stays loaded (RAD_OK). */
+    check(ktqi_check_kfd_topology("/nonexistent/ktqi_kfd_test_path") == RAD_OK,
+          "S: missing KFD directory returns RAD_OK");
+
+    /* 2. CPU-only nodes with non-numeric lines (proves fgets+sscanf does not desync). */
+    {
+        char tmpl[] = "/tmp/ktqi_kfd_cpu_XXXXXX";
+        char* dir = mkdtemp(tmpl);
+        check(dir != NULL, "S: mkdtemp CPU-only fixture");
+        if (dir) {
+            write_kfd_node(dir, "0", "cpu_cores_count 16\nname host_cpu\ngfx_target_version 0\n");
+            check(ktqi_check_kfd_topology(dir) == RAD_OK,
+                  "S: CPU-only KFD nodes return RAD_OK");
+            rm_kfd_node(dir, "0");
+            rmdir(dir);
+        }
+    }
+
+    /* 3. Mixed GPUs (CPU + non-gfx12 + gfx12) stays loaded (RAD_OK). */
+    {
+        char tmpl[] = "/tmp/ktqi_kfd_mix_XXXXXX";
+        char* dir = mkdtemp(tmpl);
+        check(dir != NULL, "S: mkdtemp mixed-GPU fixture");
+        if (dir) {
+            write_kfd_node(dir, "0", "name host_cpu\ngfx_target_version 0\n");
+            write_kfd_node(dir, "1", "name rdna3\ngfx_target_version 110000\n");
+            write_kfd_node(dir, "2", "name rdna4\ngfx_target_version 120100\n");
+            check(ktqi_check_kfd_topology(dir) == RAD_OK,
+                  "S: mixed GPUs with at least one gfx12 return RAD_OK");
+            rm_kfd_node(dir, "0");
+            rm_kfd_node(dir, "1");
+            rm_kfd_node(dir, "2");
+            rmdir(dir);
+        }
+    }
+
+    /* 4. Non-gfx12-only GPUs (CPU + RDNA3 + CDNA) refuses cleanly (RAD_E_UNSUPPORTED). */
+    {
+        char tmpl[] = "/tmp/ktqi_kfd_old_XXXXXX";
+        char* dir = mkdtemp(tmpl);
+        check(dir != NULL, "S: mkdtemp non-gfx12 fixture");
+        if (dir) {
+            write_kfd_node(dir, "0", "name host_cpu\ngfx_target_version 0\n");
+            write_kfd_node(dir, "1", "name rdna3\ngfx_target_version 110000\n");
+            write_kfd_node(dir, "2", "name cdna3\ngfx_target_version 90402\n");
+            check(ktqi_check_kfd_topology(dir) == RAD_E_UNSUPPORTED,
+                  "S: non-gfx12-only GPUs return RAD_E_UNSUPPORTED");
+            rm_kfd_node(dir, "0");
+            rm_kfd_node(dir, "1");
+            rm_kfd_node(dir, "2");
+            rmdir(dir);
+        }
+    }
+
+    /* 5. Cached MoE env stays stable across late setenv() until ktqi_moe_env_reload(). */
+    {
+        const RadKernelInfo* rgu = NULL;
+        for (int i = 0; i < rad_kernel_count(); ++i) {
+            const RadKernelInfo* k = rad_kernel_at(i);
+            if (k && k->domain == RAD_DOMAIN_DEVICE && strcmp(k->op, KTQI_OP_MOE_GU) == 0) rgu = k;
+        }
+        check(rgu != NULL, "S: found moe_ktq_gate_up row for env-cache test");
+        if (rgu) {
+            const char* prev_k = getenv("KTQI_MOE_MODE");
+            const char* prev_e = getenv("EXL3I_MOE_MODE");
+            char sv_k[64] = "", sv_e[64] = "";
+            int had_k = prev_k != NULL, had_e = prev_e != NULL;
+            if (had_k) snprintf(sv_k, sizeof sv_k, "%s", prev_k);
+            if (had_e) snprintf(sv_e, sizeof sv_e, "%s", prev_e);
+
+            RadParam p[] = {
+                RAD_RANGE("M", 1, 16), RAD_INT("N", 512), RAD_INT("K", 512),
+                RAD_INT("n_expert", 4), RAD_INT("top_k", 2), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+            };
+            RadArgs a;
+            memset(&a, 0, sizeof a);
+            a.p = p; a.n_p = 9;
+
+            unsetenv("EXL3I_MOE_MODE");
+            setenv("KTQI_MOE_MODE", "f16", 1);
+            ktqi_moe_env_reload();
+            const int64_t sc_f16 = rgu->scratch(&a);
+
+            /* Mutate env without reload: cached snapshot keeps scratch consistent. */
+            setenv("KTQI_MOE_MODE", "dot", 1);
+            const int64_t sc_cached = rgu->scratch(&a);
+            check(sc_cached == sc_f16, "S: cached KTQI_MOE_MODE ignores late setenv without reload");
+
+            /* Explicit reload picks up the updated env var. */
+            ktqi_moe_env_reload();
+            const int64_t sc_dot = rgu->scratch(&a);
+            check(sc_dot > sc_f16, "S: ktqi_moe_env_reload refreshes cached KTQI_MOE_MODE");
+
+            if (had_k) setenv("KTQI_MOE_MODE", sv_k, 1); else unsetenv("KTQI_MOE_MODE");
+            if (had_e) setenv("EXL3I_MOE_MODE", sv_e, 1); else unsetenv("EXL3I_MOE_MODE");
+            ktqi_moe_env_reload();
+        }
+    }
+
+    printf("S KFD guard & env cache: %d checks\n", CHECKS - n0);
 }
 
 int main(void) {
@@ -1901,6 +2014,7 @@ int main(void) {
     test_moe_width_sharded();
     test_dual_read_compat();
     test_moe_qwen4_dispatch();
+    test_kfd_guard_and_env_cache();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);
