@@ -14,7 +14,11 @@
 
 typedef unsigned int   r4d_u32;
 typedef unsigned short r4d_u16;
+#ifdef __clang__
 typedef r4d_u32 r4d_u32x4 __attribute__((ext_vector_type(4)));
+#else
+typedef r4d_u32 r4d_u32x4 __attribute__((vector_size(16)));
+#endif
 
 // A 16-byte load addressed both ways. Subscript the union member, never a bit-cast vector:
 // bit-casting a vector subscript silently yields element 0's bits.
@@ -25,7 +29,7 @@ union R4dV8 { r4d_u32x4 v; r4d_u16 h[8]; };
 #ifdef __HIP__
 #define R4D_DEV __device__ __forceinline__
 #else
-#define R4D_DEV static __attribute__((always_inline))
+#define R4D_DEV static inline __attribute__((always_inline))
 #endif
 #endif
 
