@@ -17,7 +17,7 @@
  *   vision: a 27-layer ViT (1152 wide, patch 16) and a two-convolution projector with a newline
  *     row closing each merged row (hyv4flash_vision.h); the trunk then rotates at M-RoPE positions
  *
- * ============================== THE GRAPH (PLAN §1.2) ==============================
+ * ============================== THE GRAPH (PLAN sec. 1.2) ==============================
  *
  * A step: the token embedding copied into every stream; per layer the Engram add in front of
  * layers 1, 11, 21 and 31 (hyv4flash_engram.h), the attention connection (ihc_pre, attn_norm),
@@ -25,7 +25,7 @@
  * feed-forward connection, the feed-forward (hyv4flash_moe.h), ihc_post; at the end the head's
  * collapse (ihc_pre over hc_head), the final norm and the lm_head into the declared logits.
  *
- * Served: one, two or four ranks (PLAN §1.5: whole heads a rank, the dense and shared widths
+ * Served: one, two or four ranks (PLAN sec. 1.5: whole heads a rank, the dense and shared widths
  * split, KTQ routed experts sliced by width across ranks by default with whole-expert EP
  * fallback, the lm_head by vocabulary, two exact all-reduces a layer, the rest replicated;
  * split_ranks, Ffn::place), the text trunk, bf16 or quantised (PLAN Section 4.3): the routed experts in
@@ -40,7 +40,7 @@
  * dfly_num_hidden_layers > 0, and declaration skips DFly2 cleanly if its weights are absent
  * from the container or checkpoint); elsewhere it says why it is not served.
  *
- * The caches (PLAN §1.3): the sliding layers' latent rows in a window group (block 16), the sparse
+ * The caches (PLAN sec. 1.3): the sliding layers' latent rows in a window group (block 16), the sparse
  * layers' in a full group of block 4 (a page is one indexer group, so the indexer's table is the
  * attention's), the indexer's pooled keys (block 4, one rotated key a page) and its raw-key tail
  * (a linear state of ratio + speculation rows), and each Engram layer's token history (a CONV
@@ -417,7 +417,7 @@ struct Decl {
      * them); null records nothing. */
     std::map<std::string, rad_weight>* rec = nullptr;
     /* The ranks a RAD_SHARD_ROW / RAD_SHARD_COL weight splits over (the drafter at TP,
-     * kernels/dfly2.md §3.6). At one rank every weight is declared whole and unsharded, as the
+     * kernels/dfly2.md sec. 3.6). At one rank every weight is declared whole and unsharded, as the
      * container holds it. */
     int world = 1;
     /* A drafter linear stored quantised in a form the trunk's `Lin` reads is not declared here: the
@@ -969,7 +969,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     return RAD_OK;
 }
 
-/* This rank's share of the model (PLAN §1.5, Shape's comment): whole heads a rank on both
+/* This rank's share of the model (PLAN sec. 1.5, Shape's comment): whole heads a rank on both
  * attention kinds, the dense MLP's and the shared expert's widths evenly. 1, 2 or 4 ranks. The
  * routed experts' placement follows their format (Ffn::place). */
 static int split_ranks(Shape& s, int world, int rank) {
@@ -1161,7 +1161,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                    RAD_STR("dtype", "bf16") },
                  { m.token }, {}, { m.x0 });
     if (vit) {
-        /* The encoder's rows replace their placeholders' lookups (spec §11). */
+        /* The encoder's rows replace their placeholders' lookups (spec sec. 11). */
         m.mm_rows = decl_b(b, nm.f("mm_rows"), RAD_BF16, { T, E });
         if (!m.mm_rows) return RAD_E_INVAL;
         /* The core's rows (a raw operand) into a buffer the reduction may write. */

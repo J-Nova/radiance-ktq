@@ -83,7 +83,7 @@ struct Shape {
      * indexer, tail, and Engram groups stay bf16. */
     bool kv_i8 = false;
 
-    /* This rank's share (PLAN §1.5, set by split_ranks; at one rank the whole). The attention's
+    /* This rank's share (PLAN sec. 1.5, set by split_ranks; at one rank the whole). The attention's
      * heads are whole and contiguous a rank (q_nope, q_rope, kv_b, attn_gate and the sinks by
      * rows, attn_output by columns); the dense MLP and the shared expert split their width evenly;
      * the routed experts are whole a rank (`experts_whole`: experts [expert_base,
@@ -151,7 +151,7 @@ inline rad_weight decl_f32(RadBuilder* b, const char* name, const char* src,
 /* The all-reduce of a rank's partial [rows, n] in place, before a norm that needs the full sum:
  * exact bf16 (summed in f32 in rank order, rounded once), whatever wire the deployment allows,
  * because the norm behind it reads the sum. 0 at one rank. At more ranks a
- * library that serves no exact reduction is a refusal (PLAN §1.5), returned in `*rc`. */
+ * library that serves no exact reduction is a refusal (PLAN sec. 1.5), returned in `*rc`. */
 inline rad_op decl_all_reduce(RadBuilder* b, const Geom& g, int64_t n, rad_buf x, int* rc,
                               int overlap = 0) {
     *rc = RAD_OK;

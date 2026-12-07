@@ -43,12 +43,12 @@
 // through the same chain.
 //
 // Chained forms (r4d_chain.h): the aligned path at NC 1, chosen at decode heights (M <= 64).
-// `kv_rot` (X-07, design note §3): `wht128` says the KV cache's latent rows are stored in the
+// `kv_rot` (X-07, design note sec. 3): `wht128` says the KV cache's latent rows are stored in the
 // rotated frame (r4d_row_i8.h), so the query has to be read in that frame too: the absorb's
 // epilogue rotates each (token, head) row's four 128-column blocks by the same WHT and
 // r4d_row_i8::kRotScale the store folds into its scales, before the one rounding at the store. The
 // scores are then the plain ones, (R q)(R x) = q x. `none` (the default, and `kv_rot` absent) is
-// today's bytes. The expansion reads a latent the sink already un-rotated after the fold (§5), so
+// today's bytes. The expansion reads a latent the sink already un-rotated after the fold (sec. 5), so
 // the flag cannot change its bytes: it is accepted and inert there.
 //
 // mla_kv_split is a copy: k[i,h,0:kd] = kvb[i, h*(kd+vd) : +kd], k[i,h,kd:kd+r] = k_rope[i],

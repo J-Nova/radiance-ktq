@@ -16,7 +16,7 @@
  * 16 for every L the latent group uses (512 + 16 + 128 = 656), so the readers' uint4 loads land
  * whole. Hy4-flash's latent cache is one KV head: the row is the group.
  *
- * A block has two scales (design note X-07 §2). The quantiser's is its absmax / 127, the
+ * A block has two scales (design note X-07 sec. 2). The quantiser's is its absmax / 127, the
  * activation path's (r4d_q8.h:18's q8_top), and the codes are the rotated block over it; it is
  * not the stored one. The stored scale also carries the rotation's 1 / sqrt(128), so a decoded
  * column is `scale * code ~= WHT(x_b) / sqrt(128)`, the rotated value itself. Folding the
@@ -39,7 +39,7 @@
 namespace r4d_row_i8 {
 
 /* Whether a block has any code worth writing: a finite, positive absmax. An all-zero block and a
- * block whose absmax is inf or NaN are stored as scale 1 / codes 0 (design note X-07 §2), and the
+ * block whose absmax is inf or NaN are stored as scale 1 / codes 0 (design note X-07 sec. 2), and the
  * absmax is a wave maximum, so the answer is the same in every lane of the wave. */
 __device__ __forceinline__ bool block_live(float amax) {
     return amax > 0.0f && amax < 3.402823466e38f;   /* FLT_MAX: false for an inf too */

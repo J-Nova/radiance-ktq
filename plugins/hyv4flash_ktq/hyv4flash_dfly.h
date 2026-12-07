@@ -27,11 +27,11 @@
  * (`dfly.sel_snap.<l>`, `dfly.nsel_snap.<l>`, nsel 0 for a row that attended densely), taken right
  * after qsa_select and before a streamed group's kv_resolve rewrites it into ring slots.
  *
- * Rollback (kernels/dfly2.md §6): the query pass writes latent rows a..a+depth of layers Lkv only,
+ * Rollback (kernels/dfly2.md sec. 6): the query pass writes latent rows a..a+depth of layers Lkv only,
  * every one before any row reads it, and nothing else of the trunk's state (no indexer key, tail,
  * Engram history); the next trunk step rewrites whatever positions it carries before reading them.
  *
- * Tensor parallelism (kernels/dfly2.md §3.6): as the trunk's sparse layers, whole heads a rank
+ * Tensor parallelism (kernels/dfly2.md sec. 3.6): as the trunk's sparse layers, whole heads a rank
  * (q_b, kv_b, the gate and the sinks by rows, the output projection by columns) and the MLP's width
  * evenly (gate_up's rows of each half, down's columns), each followed by an exact all_reduce before
  * the norm or residual that reads it; q_a, kv_a, the norms, fusion, correction, the embedding and
@@ -86,11 +86,11 @@ struct Dfly {
      * default) is the shortlist's own law. Exact for any value: the verify couples against the Q the
      * state plane records; only the acceptance moves (WP13.8 open item, G-5a). */
     double q_temp = 1.0;
-    /* --draft-coupling on (kernels/dfly2.md §8.2): each chain step samples its proposal from the
+    /* --draft-coupling on (kernels/dfly2.md sec. 8.2): each chain step samples its proposal from the
      * law of its top-8 shortlist (mtp_couple_propose, round k + 1) and stores that law for the
      * coupled verify. */
     bool coupled = false;
-    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only, kernels/dfly2.md §6.4): `store_late` stores the
+    /* RADIANCE_HY4_DFLY_TEST_BREAK (tests only, kernels/dfly2.md sec. 6.4): `store_late` stores the
      * draft rows after the attention, `nsel_keep` leaves the selection snapshot uncleared on a
      * step that does not select. Each must be caught by the parity check; neither changes text.
      * `chain_rows` (D-02) makes every chain round read round 0's rows of the hoisted gather and
@@ -107,7 +107,7 @@ struct Dfly {
     }
     std::map<std::string, rad_weight> w;   /* the manifest's single-plane handles, by name */
 
-    /* Reads the drafter's config (top level, kernels/dfly2.md §1.1) and decides whether to serve.
+    /* Reads the drafter's config (top level, kernels/dfly2.md sec. 1.1) and decides whether to serve.
      * Never fails: a drafter that cannot be served is declared as the manifest and says why. */
     void configure(RadBuilder* b, const RadModelMeta* m, const Shape& s, const RadBuildCtx* ctx) {
         layers = s.dfly_layers;
@@ -1129,7 +1129,7 @@ struct Dfly {
         dd.mask_token = mask;
         /* No cache of its own, so no floor: 1 rather than 0, because the core reads a window of 0
          * after a prefix hit as "the hole never closes" and would never draft (kernels/dfly2.md
-         * §3.5). The refill this asks for ends a hit one token early, which costs one row. */
+         * sec. 3.5). The refill this asks for ends a hit one token early, which costs one row. */
         dd.window = 1;
         dd.block = block;
         RAD_ARCH_TRY(rad_declare_drafter(b, &dd));

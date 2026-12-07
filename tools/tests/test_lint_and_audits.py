@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
+"""Unit tests for lint_repo.py, spill_audit_oot.py, chain_scalar_audit_oot.py, and validate_ci_configs.py."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import chain_scalar_audit_oot as csa  # noqa: E402
+import lint_repo as lr  # noqa: E402
+import spill_audit_oot as sao  # noqa: E402
+import validate_ci_configs as vcc  # noqa: E402
+
+
+class TestLintAndAudits(unittest.TestCase):
+    def test_lint_repo_passes_clean_on_monorepo(self) -> None:
+        errors, n_md, n_ascii = lr.run_lint(str(REPO_ROOT), privacy=True)
+        self.assertEqual(errors, [], "\n".join(errors))
+        self.assertGreaterEqual(n_md, 20)
+        self.assertGreaterEqual(n_ascii, 100)
+
+    def test_lint_repo_anchor_and_ref_link_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text(
+                "# Title\n\n## Good Heading\n\n"
+                "See [ok](#good-heading) and [bad](#missing-heading) and [ref][r1] and [undef][r2].\n\n"
+                "[r1]: other.md#target-sec\n",
+                encoding="utf-8",
+            )
+            (root / "other.md").write_text("# Other\n\n## Target Sec\n", encoding="utf-8")
+            errors: list[str] = []
+            cache: dict[str, set[str]] = {}
+            lr.check_markdown(str(root / "README.md"), errors, cache, str(root))
+            self.assertTrue(any("missing-heading" in e for e in errors), errors)
+            self.assertTrue(any("undefined reference link '[r2]'" in e for e in errors), errors)
+            self.assertFalse(any("good-heading" in e for e in errors), errors)
+            self.assertFalse(any("target-sec" in e for e in errors), errors)
+
+    def test_lint_repo_privacy_and_legacy_scans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "doc.md"
+            sample.write_text("Host vm125 uses /mnt/archiv/x and exl3i.\n", encoding="utf-8")
+            p_errs: list[str] = []
+            lr.check_privacy([str(sample)], p_errs, str(root))
+            self.assertEqual(len(p_errs), 2, p_errs)
+
+            l_errs: list[str] = []
+            lr.check_legacy_names([str(sample)], l_errs, str(root))
+            self.assertEqual(len(l_errs), 1, l_errs)
+
+    def test_spill_audit_note_parser_and_waterfall(self) -> None:
+        sample_notes = """
+amdhsa.kernels:
+  - .name: clean_kernel
+    .private_segment_fixed_size: 0
+    .vgpr_count: 64
+    .sgpr_count: 40
+    .vgpr_spill_count: 0
+    .sgpr_spill_count: 0
+  - .name: spilling_kernel
+    .private_segment_fixed_size: 32
+    .vgpr_count: 256
+    .sgpr_count: 80
+    .vgpr_spill_count: 4
+    .sgpr_spill_count: 0
+"""
+        parsed = sao.parse_amdhsa_notes(sample_notes)
+        self.assertEqual(set(parsed), {"clean_kernel", "spilling_kernel"})
+        self.assertFalse(sao.is_spilling(parsed["clean_kernel"]))
+        self.assertTrue(sao.is_spilling(parsed["spilling_kernel"]))
+
+        disasm = """
+0000000000000000 <kern_a>:
+    s_nop 0
+    v_cmpx_eq_u64 v[0:1], s[2:3]
+    v_cmpx_eq_u64 v[0:1], s[2:3]
+0000000000000100 <kern_b>:
+    s_endpgm
+"""
+        wf = sao.count_waterfall_loops(disasm)
+        self.assertEqual(wf, {"kern_a": 2})
+
+    def test_chain_scalar_audit_detects_scalar_load_behind_acquire(self) -> None:
+        self.assertEqual(csa.sregs("s[4:7]"), [4, 5, 6, 7])
+        self.assertEqual(csa.sregs("s12"), [12])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bd = root / "build"
+            out = root / "out"
+            bd.mkdir()
+            out.mkdir()
+            src_file = "/repo/plugins/ktqi/demo.hip"
+            cc = [{"file": src_file, "directory": str(bd), "command": f"hipcc -c {src_file}"}]
+            (bd / "compile_commands.json").write_text(json.dumps(cc), encoding="utf-8")
+            asm_path = out / csa.unit_asm_name(src_file)
+
+            # Bad case: no s_dcache_inv and s_load from non-kernarg register s[4:5] after global_inv SCOPE_DEV
+            asm_path.write_text(
+                "_Z4bad_I8r4dchainEvv: ; @bad\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_load_b32 s6, s[4:5], 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_bad = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+            self.assertIn("behind the acquire 1", r_bad.stdout)
+
+            # Good case: keeps s_dcache_inv
+            asm_path.write_text(
+                "_Z5good_I8r4dchainEvv: ; @good\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_dcache_inv\n"
+                "\ts_load_b32 s6, s[4:5], 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_good = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
+            self.assertIn("behind the acquire 0", r_good.stdout)
+
+    def test_validate_ci_configs_kernels_order_and_placeholder_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad.yaml"
+            p.write_text(
+                "server:\n"
+                "  host: 127.0.0.1\n"
+                "  port: 8080\n"
+                "  kernels: \"libr4d,libr4d_hy4flash,bogus_kern\"\n"
+                "models:\n"
+                "  demo:\n"
+                "    model: /mnt/archiv/local.rad\n",
+                encoding="utf-8",
+            )
+            errs = vcc.validate_example_yaml(p)
+            self.assertTrue(any("unknown kernel plugin 'bogus_kern'" in e for e in errs), errs)
+            self.assertTrue(any("must precede 'libr4d'" in e for e in errs), errs)
+            self.assertTrue(any("placeholder path" in e for e in errs), errs)
+
+
+if __name__ == "__main__":
+    unittest.main()

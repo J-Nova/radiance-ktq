@@ -92,7 +92,7 @@ constexpr int kSpanPages = 160;
 struct SinkMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
     /* rot: not a stride -- the cache's latent columns are the rotated ones (`kv_rot wht128`), so
-     * the out columns leave the epilogue un-rotated (X-07 §3), 0 when they are not. It sits with
+     * the out columns leave the epilogue un-rotated (X-07 sec. 3), 0 when they are not. It sits with
      * the longs only so that the struct stays a multiple of 8 bytes (the ints and floats below are
      * 92 bytes together); nothing else reads it as an offset. */
     long rot;

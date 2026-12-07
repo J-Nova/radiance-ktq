@@ -8,7 +8,7 @@
 //   A source of -1 or outside `sel`, a table past `blocks`, a recalled count past `blocks_in` or a
 //   page past bt's pitch: the row is -1 and len (count) 0. Rows no sequence holds likewise.
 //
-// libref/ref_dfly.cpp is the oracle (byte for byte), kernels/dfly2.md §4 the design; written for
+// libref/ref_dfly.cpp is the oracle (byte for byte), kernels/dfly2.md sec. 4 the design; written for
 // this repository.
 //
 // One workgroup of 64 threads a (row, 64-column chunk): every thread recomputes the row's scalars

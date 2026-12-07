@@ -256,6 +256,18 @@ ALLOWED_MODEL_KEYS = {
 }
 
 KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
+KNOWN_DELTA_KERNELS = frozenset({"libr4d_hy4flash", "libr4d_qwen4moe", "libr4d_ricursive"})
+KNOWN_KERNELS = frozenset({
+    "ktqi",
+    "libr4d",
+    "libavx",
+    "spechub",
+    "libref",
+    "libhalo",
+    "libr3d",
+    "glm",
+}) | KNOWN_DELTA_KERNELS
+DISALLOWED_MODEL_PATH_PREFIXES = ("/mnt/", "/home/", "/data/", "/srv/", "/var/", "/opt/", "/root/")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 # Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h.
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
@@ -284,8 +296,23 @@ def validate_example_yaml(path: Path) -> list[str]:
             for key in srv:
                 if key not in ALLOWED_SERVER_KEYS:
                     errors.append(f"{path}: unknown server key {key!r}")
-            if "kernels" in srv and not isinstance(srv["kernels"], str):
-                errors.append(f"{path}: 'server.kernels' must be a string")
+            if "kernels" in srv:
+                if not isinstance(srv["kernels"], str):
+                    errors.append(f"{path}: 'server.kernels' must be a string")
+                else:
+                    klist = [k.strip() for k in srv["kernels"].split(",") if k.strip()]
+                    if not klist:
+                        errors.append(f"{path}: 'server.kernels' must not be empty")
+                    for kname in klist:
+                        if kname not in KNOWN_KERNELS:
+                            errors.append(f"{path}: unknown kernel plugin {kname!r} in server.kernels")
+                    if "libr4d" in klist:
+                        libr4d_idx = klist.index("libr4d")
+                        for delta in KNOWN_DELTA_KERNELS:
+                            if delta in klist and klist.index(delta) > libr4d_idx:
+                                errors.append(
+                                    f"{path}: delta kernel {delta!r} must precede 'libr4d' in server.kernels"
+                                )
 
     if "memory" in data:
         mem = data["memory"]
@@ -305,6 +332,13 @@ def validate_example_yaml(path: Path) -> list[str]:
                 continue
             if "model" not in mcfg:
                 errors.append(f"{path}: models.{model_name} is missing required 'model' key")
+            elif isinstance(mcfg["model"], str):
+                mval = mcfg["model"].strip()
+                if mval.startswith(DISALLOWED_MODEL_PATH_PREFIXES):
+                    errors.append(
+                        f"{path}: models.{model_name}.model must use a placeholder path "
+                        f"(for example /path/to/...), got {mval!r}"
+                    )
             for key in mcfg:
                 if key not in ALLOWED_MODEL_KEYS:
                     errors.append(f"{path}: models.{model_name}: unknown key {key!r}")
