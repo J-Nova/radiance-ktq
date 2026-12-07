@@ -8,8 +8,11 @@
 #
 # Notes:
 #   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
-#   - DFlash1 keeps `draft-coupling` unset and `num-speculative-tokens: 7` (<= PipeTokens::kDraft = 8).
-#   - Set `num-speculative-tokens: 0` on both stages if serving without a DFlash drafter.
+#   - DFlash1 (`block_size = 16`, 15 draft tokens) does not support short-block denoising
+#     and rejects `num-speculative-tokens: 7` with `RAD_E_UNSUPPORTED`, while `auto` (15)
+#     exceeds `hugypufy/radiance:pp2xtp2` `PipeTokens::kDraft = 8`. Set
+#     `num-speculative-tokens: 0` on unmodified `pp2xtp2` core (DFlash2 containers support
+#     `num-speculative-tokens: 7` via short-block denoising).
 
 server:
   host: 127.0.0.1
@@ -25,5 +28,4 @@ models:
     max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
-    num-speculative-tokens: 7
-    draft-window: adaptive
+    num-speculative-tokens: 0

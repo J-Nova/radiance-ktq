@@ -9,6 +9,8 @@
 # Notes:
 #   - Stage 1 skips vision/audio encoders (`mm-max-patches: 0` required; no vision-tower-placement).
 #   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
+#   - `num-speculative-tokens: 0` matches gemma4-26b-a4b-stage0.yaml (DFlash1 fixed
+#     `block_size = 16` exceeds `PipeTokens::kDraft = 8` on unmodified `pp2xtp2` core).
 
 server:
   host: 127.0.0.1
@@ -25,5 +27,4 @@ models:
     max-num-seqs: 8
     kv-cache-dtype: i8
     mm-max-patches: 0
-    num-speculative-tokens: 7
-    draft-window: adaptive
+    num-speculative-tokens: 0
