@@ -34,8 +34,10 @@ R4D_DEV float r4d_bf2f(r4d_u16 v) {
 }
 
 // f32 -> bf16 RTNE in software: gfx1201 has no bf16 convert instruction.
+// Quiet NaNs rather than wrapping payload bits into +-0.0 or +-Inf.
 R4D_DEV r4d_u16 r4d_f2bf(float f) {
     r4d_u32 u = __builtin_bit_cast(r4d_u32, f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (r4d_u16)((u >> 16) | 0x40u);
     return (r4d_u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 

@@ -670,6 +670,53 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
         check(launch_dc(mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch), T, 4, 4, d_o.ptr,
                         16, 0x100000008LL) == RAD_E_INVAL,
               "dflash_conv 64-bit truncated NG=0x100000008LL refused");
+        {
+            /* H > 8,388,608 (20-bit saddr wrap bound) refused with RAD_E_SHAPE. */
+            const int64_t big_H = 8388608LL + 128LL;
+            const int64_t big_NG = big_H / 16;
+            RadTensor big_ts[4] = {
+                mk_t(d_x.ptr, RAD_BF16, { 1, big_H }),
+                mk_t_pitch2(d_d.ptr, RAD_BF16, 1, 4 * big_NG, 2 * 4 * big_NG),
+                mk_t(d_b.ptr, RAD_BF16, { 4, big_H }),
+                mk_t(d_o.ptr, RAD_BF16, { 1, big_H }),
+            };
+            RadParam big_ps[] = {
+                RAD_INT("T", 1), RAD_INT("hidden_size", big_H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", big_NG), RAD_INT("block_size", 4),
+                RAD_STR("dtype", "bf16"),
+            };
+            RadArgs big_a{ big_ts, 4, big_ps, 7, nullptr, 0 };
+            check(pk.dflash_conv->launch(&big_a, nullptr) == RAD_E_SHAPE,
+                  "dflash_conv H > 8388608 refused");
+        }
+        {
+            /* NaN input in dflash_conv must remain a BF16 NaN (never corrupt to +-0 or +-Inf). */
+            std::vector<uint16_t> hx((size_t)T * H, f2bf(1.0f));
+            std::vector<uint16_t> hd((size_t)T * dpitch, f2bf(0.0f));
+            std::vector<uint16_t> hb(4 * H, f2bf(1.0f));
+            hx[0] = 0x7fffu;
+            hx[1] = 0xffffu;
+            hx[2] = 0x7f81u;
+            DevBuf<uint16_t> d_nx(hx), d_nd(hd), d_nb(hb), d_no((size_t)T * H);
+            RadTensor nts[4] = {
+                mk_t(d_nx.ptr, RAD_BF16, { T, H }),
+                mk_t_pitch2(d_nd.ptr, RAD_BF16, T, 4 * NG, dpitch),
+                mk_t(d_nb.ptr, RAD_BF16, { 4, H }),
+                mk_t(d_no.ptr, RAD_BF16, { T, H }),
+            };
+            RadParam nps[] = {
+                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 4),
+                RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
+            };
+            RadArgs na{ nts, 4, nps, 8, nullptr, 0 };
+            check(pk.dflash_conv->launch(&na, nullptr) == RAD_OK, "dflash_conv NaN launch");
+            HIPCHECK(hipDeviceSynchronize());
+            const auto got = d_no.to_host();
+            check((got[0] & 0x7fffu) > 0x7f80u && (got[1] & 0x7fffu) > 0x7f80u &&
+                  (got[2] & 0x7fffu) > 0x7f80u,
+                  "dflash_conv preserves BF16 NaN bit patterns");
+        }
     }
     {
         const int M = 4, H = 128;
