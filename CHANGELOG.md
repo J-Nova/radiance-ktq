@@ -2,6 +2,46 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.6.0-r0.6.2 (2026-12-07)
+
+> **Patch release note (Radiance `v2.6.0` / Plugin ABI 48):** Targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) with `radiance-ktq-ktq-2.6.0-r0.6.2-linux-x86_64-gfx1201.tar.gz` tarballs.
+
+### Performance
+- **`ktqi` RDNA 4 MoE decode and prefill optimizations (PR #167):**
+  - Fused `rotate128` directly into `ktqi` decode `moe_pass` via double-buffered XOR-swizzled bank-conflict-free LDS with next-K-block `x`/`suh` prefetch and idle-wave guards, eliminating the `gate_up`/`down` `moe_prep` round-trip at sparse decode widths.
+  - Reduced decode `gate_up` LDS footprint to `16 KiB` and raised decode `gate_up`, `down`, and `up` occupancy to `8` waves/SIMD on `gfx1201`.
+  - Routed sparse MoE decode (`T <= 2 * n_expert`, `W_moe <= 512`) in `moe_auto_pick()` to F16 WMMA with deterministic K-split and 3-stage prefetch, cutting Qwen 4 TP2 `test_moe --bench --cold 16` pair latency by `23.0-30.5%` at `M=1` and `14.4-22.4%` at `M=8` across `K4.5..K6.5`.
+  - Eliminated `ds_bpermute` shuffles in `moe_i8_pass` and its epilogue, and reduced bit-exact trellis word loads across `K=5` and fractional `RateFrac` `MODE=2` rates.
+
+### Added
+- **CI `host-build`, register-spill auditor, and expanded repo/config checks (PRs #170, #173, #174; Closes #131):**
+  - Added the `host-build` Codeberg Actions CI job (`-DKTQ_BUILD_HIP=OFF`, `ctest -L host -j$(nproc)`) against the Radiance `v2.6.0` ABI 48 header-only SDK.
+  - Added `tools/spill_audit_oot.py` (separating VGPR/SGPR register spills `--check` from fixed private scratch `--check-scratch` and optional `v_cmpx_eq_u64` waterfall checks), wired into `tools/verify_oot.sh` Step `5d` (`0` spills and `0` scratch across pure OOT kernel plugins).
+  - Expanded `tools/lint_repo.py` (`git ls-files`, Markdown heading anchors, reference links, source ASCII hygiene, `--privacy`, `--legacy-names`, read-only-safe `py_compile`) and `tools/validate_ci_configs.py` (`server.kernels` delta-first order and placeholder `model:` checks), with unit tests in `tools/tests/test_lint_and_audits.py`.
+- **Onboarding, security, and contributor docs (PRs #161, #162, #163, #164, #169; Closes #134):**
+  - Added `SECURITY.md`, `docs/ENVIRONMENT.md`, `docs/GLOSSARY.md`, and `plugins/ktqquant/recipes/README.md` (documenting all 21 checked-in recipes).
+  - Split Gemma 4 serving configs into `examples/gemma4-31b-tp2.yaml` and `examples/gemma4-26b-a4b-tp2.yaml`, aligned example model IDs to `-ktq`, updated `docs/BUILD.md` prerequisites for Radiance `v2.6.0` ABI 48, and documented maintainer self-service workflow and the zero-open-issues milestone release gate in `CONTRIBUTING.md`.
+
+### Fixed
+- **`ktqi` KFD load-guard hardening, MoE env caching, and dead-file cleanup (PR #175, Closes #133):**
+  - Removed unused `cmake/RadSimdLevels.cmake` and orphaned `plugins/ktqi/tests/ktqi_twopass_frag.cpp`, and cleaned up dead `#ifndef KTQI_NO_LIBR4D` stubs in `ktqi_twopass_host_test.c`.
+  - Parameterized `ktqi_check_kfd_topology(root)` in `plugins/ktqi/rows.c` with line-oriented `fgets` + `sscanf` and added `mkdtemp()` host unit tests covering missing KFD, CPU-only nodes, mixed GPUs, and non-gfx12-only GPUs.
+  - Removed unused `m` from `moe_auto_pick()`, removed dead `ktqi_moe_rw_for`/`ktqi_moe_rw` wrappers, cached MoE environment flags in a single `KtqiMoeEnv` snapshot initialized at `rad_plugin_open()` (`ktqi_moe_env_reload()` for test harnesses) so scratch sizing and launch stay consistent, and formally marked `KTQI_MOE_H_A8` benchmark-only (default `0`).
+- **Neutral GPU gate tooling defaults (PR #168, Closes #130):** Neutralized lock verbs (`status`, `acquire`, `release`), made `--lock-cmd` optional with single-host defaults (`--cards 0 --tp 1`, no forced CPU pinning), and documented single-host usage in `docs/BUILD.md`.
+
+### Verified
+- Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.6.0` SDK (Plugin ABI 48, `gfx1201`): `198/198` targets, `31/31` host unit and ABI 48 claim tests (including `67/67` Python tool tests), `9/9` isolated per-plugin `Release` builds PASS, `12/12` OOT plugins active via `rad-info --plugins` (overlay and standalone, stock retained), `rad-schemas` `338` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,390` chained kernels (`1,300` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch` `1,717` kernels across pure OOT kernel plugins (`ktqi.so` `1,531`, `libr4d_qwen4moe.so` `168`, `libr4d_ricursive.so` `18`; `0` spills, `0` private scratch), `libr4d/isa/res.sh` on `plugins/ktqi` (`1,746` kernels, `max_spill=0`, `max_scratch=0`), `tools/ktq_recipe_check.py`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all `gfx1201` kernel libraries (`ktqi.so`, `libr4d_qwen4moe.so`, `libr4d_hy4flash.so`, `libr4d_ricursive.so`): `36` unique `gfx1201` objects, `2,899/2,899` kernels fully decoded (`100.0%`, `55,400,944` bytes), `0` ISA errors.
+- Live R9700 (`gfx1201`) GPU CTests (`ctest -L gpu`): `12/12` PASS (`371.83 s`, including `ktqi_gpu_test`, `ktqi_twopass`, `ktqi_twopass_nofuse`, `ktqi_ks`, `ktqi_r16`, `ktqi_aq`, `ktqi_rerank`, `ktqi_moe`, `embed_ktqi_gpu_test`, `libr4d_hy4flash_gpu_test`, `libr4d_ricursive_gpu_test`, `libr4d_qwen4moe_gpu_test`).
+- Live 2x R9700 (TP2 P2P, `i8` KV, `ngram-placement: ram`) serving A/B and smoke on unmodified `stilldeadcode/radiance:2.6.0`:
+  - **Qwen4-35B-A3B `ktq-v1` `m594` + DFlash2 (`r0.6.1` vs `r0.6.2`, `d=7` adaptive):** `c=1` decode median `212.50 -> 220.68 tok/s` (`+3.85%`), `c=4` aggregate decode `559.84 -> 670.24 tok/s` (`+19.72%`), `c=8` aggregate decode `841.31 -> 901.26 tok/s` (`+7.13%`), `pp8k` (`8,291` tok) prefill `11,058.2 -> 11,156.7 tok/s` (`+0.89%`); final `main` smoke PASS (`216.69 tok/s`).
+
+### Contributors
+- [@rkcth](https://codeberg.org/rkcth): `ktqi` RDNA 4 MoE decode and prefill optimizations (PR #167, 10 commits: fused decode `rotate128` via double-buffered XOR-swizzled LDS, 16 KiB LDS 8-waves/SIMD decode occupancy, sparse `W_moe <= 512` F16 WMMA + deterministic K-split, zero-`ds_bpermute` `moe_i8_pass`, and bit-exact trellis load reductions across `K=5` and fractional rates).
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.6.0` ABI 48 `host-build` CI job (PR #174), `spill_audit_oot.py` and expanded lint/config validation (PRs #170, #173), `ktqi` KFD load-guard hardening, MoE env caching, and dead-file cleanup (PR #175), neutral GPU gate defaults (PR #168), security/environment/glossary/recipe onboarding docs and Gemma 4 example split (PRs #161, #162, #163, #164, #169), and release verification.
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.6.0-r0.6.1...ktq-2.6.0-r0.6.2
+
 ## ktq-2.6.0-r0.6.1 (2026-12-06)
 
 > **Patch release note (Radiance `v2.6.0` / Plugin ABI 48):** Targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) with `radiance-ktq-ktq-2.6.0-r0.6.1-linux-x86_64-gfx1201.tar.gz` tarballs.
