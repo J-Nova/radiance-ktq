@@ -440,7 +440,8 @@ static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R&
       for (int x = 0; x < NW; x++) wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
     unsigned d[2];
     plan.decode8(wd, d);
-    const unsigned recv = (unsigned)__shfl_xor((int)ktqi_wdec8_send(lane, d[0], d[1]), 16, WAVE32);
+    const int send = (int)ktqi_wdec8_send(lane, d[0], d[1]);
+    const unsigned recv = (unsigned)__builtin_amdgcn_permlanex16(send, send, 0x76543210, (int)0xFEDCBA98, false, false);
     unsigned lo, hi;
     ktqi_wdec8_frag(lane, d[0], d[1], recv, &lo, &hi);
     o[2 * t] = lo;
@@ -486,7 +487,7 @@ static int wdec8_cb(const KtqiA8Args* a, void* stream) {
     default: return wdec8_go<RateInt<8, CB>>(a, stream);
   }
   if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
-  if (m < 80) return wdec8_go<RateFrac<CB, 0>>(a, stream);
+  if (m < 86) return wdec8_go<RateFrac<CB, 0>>(a, stream);
   return wdec8_go<RateFrac<CB, 2>>(a, stream);
 }
 
@@ -645,6 +646,6 @@ static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream) {
     default: return gemmd_go<RateInt<8, CB>>(a, ctl, stream);
   }
   if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
-  if (m < 80) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
+  if (m < 86) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
   return gemmd_go<RateFrac<CB, 2>>(a, ctl, stream);
 }

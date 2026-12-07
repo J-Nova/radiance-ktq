@@ -185,7 +185,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   for (int j = 0; j < NPW; j++)
 #pragma unroll
     for (int t = 0; t < TT; t++) {
-      const float c = (accf[j][t] + __shfl_xor(accf[j][t], 16, WAVE32)) * step;
+      const float c = (accf[j][t] + x16_f(accf[j][t])) * step;
       if (h == 0) tr[(j * TT + t) * 16 + nl] = c;
     }
   __syncthreads();
@@ -228,7 +228,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
     }
   }
   [[maybe_unused]] v8h svp[epi_opw<NPW, 1>()][1];
-  epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc, wave, 0, lane, cb, nl, nl < T, true, lds, svp, q.r16);
+  epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, false>(p, w, acc, wave, 0, lane, cb, nl, nl < T, true, lds, svp, q.r16);
 }
 
 template <class R, int NPW, int TT, bool KS, class CH = R4dUnchained>
@@ -360,6 +360,6 @@ static int ktqi_mad_launch_frac(const KtqiGemm* a, int npw, void* stream) {
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_mad_launch_t<RateFrac<CB, 1>>(a, npw, stream);
   if (m < 64) return ktqi_mad_launch_t<RateFrac<CB, 0, true>>(a, npw, stream);   // KA 1..3: the runs share words
-  if (m < 80) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);
+  if (m < 86) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K4.125..K5.25: max_off0 <= 16 (NW=2)
   return ktqi_mad_launch_t<RateFrac<CB, 2>>(a, npw, stream);
 }

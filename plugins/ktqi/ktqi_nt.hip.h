@@ -266,9 +266,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
         if constexpr (R::K4) {                                                       \
           unsigned m_, z_, q_;                                                       \
-          m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * 128, so_, kAux);  \
-          z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * 128, so_, kAux);  \
-          q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * 128, so_, kAux);  \
+          m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * WORDS * 4, so_, kAux); \
+          z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * WORDS * 4, so_, kAux); \
+          q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * WORDS * 4, so_, kAux); \
           W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
         } else {                                                                     \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
@@ -345,9 +345,9 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
         if constexpr (kBuf && R::K4) {                                               \
           unsigned m_, z_, q_;                                                       \
-          m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * 128, so_, kAux);  \
-          z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * 128, so_, kAux);  \
-          q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * 128, so_, kAux);  \
+          m_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwm + j * WORDS * 4, so_, kAux); \
+          z_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bw0 + j * WORDS * 4, so_, kAux); \
+          q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * WORDS * 4, so_, kAux); \
           W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
         } else if constexpr (kBuf) {                                                 \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
@@ -473,7 +473,7 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dGemm& p, const Planes
 #pragma unroll
   for (int t = 0; t < MT; t++) {
     if (SK > 1) splitk_reduce<NPW>(acc[t], lds, col_local, ksplit, SK, lane);
-    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
+    epilogue_block<NPW, 1, false, false, KTQR4D_NT_EPIC, false, (MT > 1)>(p, w, acc[t], col_local, ksplit, lane, cb, row[t],
                                                         in_run[t], true, lds + rg * 4096, nullptr, r16);   // 16 KB a group
   }
 }
@@ -1250,6 +1250,6 @@ static int ktqi_launch_cb_frac(const KtqiGemm* a, int npw, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_launch_t<RateFrac<CB, 1>>(a, npw, stream);
-  if (m < 80) return ktqi_launch_t<RateFrac<CB, 0>>(a, npw, stream);
+  if (m < 86) return ktqi_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K1.125..K5.25: max_off0 <= 16 (NW=2)
   return ktqi_launch_t<RateFrac<CB, 2>>(a, npw, stream);
 }

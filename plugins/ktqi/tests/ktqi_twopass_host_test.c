@@ -1776,19 +1776,19 @@ static void test_moe_qwen4_dispatch(void) {
     unsetenv("EXL3I_MOE_MODE");
     unsetenv("KTQI_MOE_KSN");
 
-    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to AUTO for all W_moe. */
+    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to F16 WMMA for all W_moe. */
     const int64_t q4_ws[] = { 512, 256, 128 };
     const int q4_ms[] = { 64, 72, 84, 92 }; /* 4.0, 4.5, 5.25, 5.75 */
     for (int wi = 0; wi < 3; ++wi) {
         for (int mi = 0; mi < 4; ++mi) {
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
-                  "R: Qwen4 M=1 (T=8, ne=256) picks AUTO");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
-                  "R: Qwen4 M=8 (T=64, ne=256) picks AUTO");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
-                  "R: Qwen4 M=24 (T=192, ne=256) picks AUTO");
-            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256, q4_ms[mi]) == KTQI_MOE_MODE_AUTO,
-                  "R: Qwen4 M=64 (T=512, ne=256) picks AUTO");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
+                  "R: Qwen4 M=1 (T=8, ne=256) picks F16");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
+                  "R: Qwen4 M=8 (T=64, ne=256) picks F16");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
+                  "R: Qwen4 M=24 (T=192, ne=256) picks F16");
+            check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256, q4_ms[mi]) == KTQI_MOE_MODE_F16,
+                  "R: Qwen4 M=64 (T=512, ne=256) picks F16");
             check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256, q4_ms[mi]) == KTQI_MOE_MODE_I8,
                   "R: Qwen4 M=128 (T=1024, ne=256) picks I8 for int and frac rates");
         }
@@ -1799,7 +1799,9 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_auto_pick_for_test(256, 128, 8, 72) == KTQI_MOE_MODE_I8,
           "R: small-expert dense fractional T=128 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 256, 56) == KTQI_MOE_MODE_AUTO,
-          "R: W=1536 sparse T=256 (<= 2*256) picks AUTO");
+          "R: W=1536 sparse T=256 (<= 2*256, W_moe > 512) keeps AUTO");
+    check(ktqi_moe_auto_pick_for_test(768, 64, 256, 64) == KTQI_MOE_MODE_AUTO,
+          "R: W=768 sparse T=64 (<= 2*256, W_moe > 512) keeps AUTO");
     check(ktqi_moe_auto_pick_for_test(1536, 1024, 256, 56) == KTQI_MOE_MODE_I8,
           "R: W=1536 dense fractional T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32, 64) == KTQI_MOE_MODE_F16,
@@ -1865,7 +1867,7 @@ static void test_moe_qwen4_dispatch(void) {
             const int64_t s_gu = rgu->scratch(&agu);
             const int64_t want_gu = ktqi_moe_unit_bytes(8, 256, 16) +
                                     (8 * 2 * KTQI_MAD_ROW_BYTES(2048) + 255) / 256 * 256 +
-                                    KTQI_MOE_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS);
+                                    KTQI_MOE_F16_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS);
             check(s_gu == want_gu, "R: Qwen4 TP2 gate_up scratch includes KS partials");
             const int64_t s_dn = rdn->scratch(&adn);
             const int64_t want_dn = ktqi_moe_unit_bytes(8, 256, 16) +

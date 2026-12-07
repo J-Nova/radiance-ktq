@@ -36,6 +36,8 @@ static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t r
 #define KTQI_MOE_KS_MAX_WGS 64
 #define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
     ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
+#define KTQI_MOE_F16_KS_PART_BYTES(mats, wgs) \
+    ((((int64_t)(wgs) * (int64_t)(mats) * 16 * 128 * 4) + 255) / 256 * 256)
 static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert, int gate_up) {
     const int64_t rows = (T + top_k - 1) / top_k;
     const int64_t dec_tok = n_expert >= KTQI_MOE_SPARSE_EXPERTS ? KTQI_MOE_DEC_TOK_SPARSE : KTQI_MOE_DEC_TOK;

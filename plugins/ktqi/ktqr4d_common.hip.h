@@ -92,9 +92,10 @@ static __device__ __forceinline__ void lds_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-// lane ^ 16 for the epilogue's 16-point stage (__shfl_xor: ds_bpermute_b32, an LDS-crossbar round trip per value).
+// lane ^ 16 for the epilogue's 16-point stage (v_permlanex16_b32: VALU op, zero LDS-crossbar traffic).
 static __device__ __forceinline__ float swap16(float x) {
-  return __shfl_xor(x, 16, 32);
+  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, x), __builtin_bit_cast(int, x),
+                                                                0x76543210, (int)0xFEDCBA98, false, false));
 }
 
 static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
@@ -342,8 +343,8 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
 // a dropped row in the run is written as zeros, rows past the run are not written. Workgroup-wide (two barriers).
 // (epilogue_block follows svh_early below.)
 //
-// v3 EPI 1: gate_up's h block staged at this LDS byte offset (16 rows x 128 f16 = 4 KB, past the epilogue's 16 KB
-// of tiles; the launcher allocates kHrotStage + 4096 at least).
+// Epilogue LDS footprint for gate_up (16 KiB: 2 matrices x 8 tiles x 256 floats). When p.h_rot != 0,
+// epilogue_block reuses lds[0..4096) after a barrier to stage the 16 x 128 f16 rotated h block.
 constexpr int kHrotStage = 16384;
 
 // Output tiles t (0..7 of a 128-column block) a wave writes in the epilogue: 8 / WV, or one for the first 8 waves when
@@ -383,7 +384,7 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // yr16 (ktqi, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (ktqi_encoding.h); svh stays
 // indexed by s. 0: n0.
-template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false>
+template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false, bool LAST_BAR = true>
 static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
@@ -446,7 +447,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         }
       }
-      lds_barrier();  // the exchange buffers are rewritten next pass
+      if constexpr (LAST_BAR) lds_barrier();  // the exchange buffers are rewritten next pass
       return;
     }
   }
@@ -462,6 +463,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
   }
   lds_barrier();
   [[maybe_unused]] float epc_e[8], epc_o[8];  // EPIC: the even / odd tiles' sums
+  [[maybe_unused]] v4u hrot_u[OPW];
   if (!ksplit && writer && in_run) {
 #pragma unroll
     for (int o = 0; o < OPW; o++) {
@@ -494,8 +496,8 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           out_hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
         }
         const v4u out_u = __builtin_bit_cast(v4u, out_hv);
-        if (p.h_rot)  // v3 EPI 1: staged, rotated below with down's suh before it is stored
-          *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
+        if (p.h_rot)  // v3 EPI 1: staged into lds[0..4096) after xs reads finish below
+          hrot_u[o] = out_u;
         else
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
@@ -538,7 +540,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           }
           const v4u out_u = __builtin_bit_cast(v4u, out_hv);
           if (p.h_rot)
-            *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
+            hrot_u[o] = out_u;
           else
             st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
         } else {
@@ -579,8 +581,16 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
       // a8g128 (int8 aq[y_cols] + f32 sa[y_cols / 128]) in-place in the row's 2 * y_pitch bytes so down skips
       // moe_prep. One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.
       lds_barrier();
+      if (!ksplit && writer && in_run) {
+#pragma unroll
+        for (int o = 0; o < OPW; o++) {
+          const int t = col_local * OPW + o;
+          *(v4u*)((_Float16*)lds + (lane & 15) * 128 + 16 * t + 8 * h) = hrot_u[o];
+        }
+      }
+      lds_barrier();
       typedef const __attribute__((address_space(1))) v2u* gv2;
-      const _Float16* hst = (const _Float16*)((const unsigned char*)lds + kHrotStage);
+      const _Float16* hst = (const _Float16*)lds;
       const int nwv = (int)KTQR4D_BDIM / WAVE32, wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32));
       const int rc = row - (lane & 15);
       const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
@@ -618,7 +628,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
       }
     }
   }
-  lds_barrier();  // xs (and, next pass, the rotated rows) are rewritten
+  if constexpr (LAST_BAR) lds_barrier();  // xs (and, next pass, the rotated rows) are rewritten
 }
 
 #endif  // KTQR4D_COMMON_HIP_H
