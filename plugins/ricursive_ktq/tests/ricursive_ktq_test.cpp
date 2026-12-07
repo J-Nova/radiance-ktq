@@ -1904,7 +1904,7 @@ void test_r063_audit_edge_cases() {
         RadBuildCtx cm = make_ctx(0, 1, 256, 0, RAD_BF16);
         cm.max_out_rows = 32;
         assert(ricursive_ktq::declare(&bm, mb.refresh(), &cm) == RAD_OK);
-        const RecBuf* hout = find_buf(bm, "hout");
+        const RecBuf* hout = find_buf(bm, "logit_input");
         const RecBuf* logits = find_buf(bm, "logits");
         assert(hout && hout->d.shape[0] == 32);
         assert(logits && logits->d.shape[0] == 32);
