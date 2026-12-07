@@ -559,9 +559,10 @@ TEST(pipe_relay_staged_helper_order_and_monotonic_freed) {
             std::memset(prod.pin_slot((uint64_t)p), tag, (size_t)rows * (size_t)rowb);
             CHECK(rad::ktq::pipe_produce(&c_prod, prod, 0, 0, src_buf, rows));
             if (p == 1) {
-                std::lock_guard<std::mutex> lk(sync_mu);
+                std::unique_lock<std::mutex> lk(sync_mu);
                 k1_produced = true;
                 sync_cv.notify_all();
+                sync_cv.wait(lk, [&] { return release_ev0; });
             }
         }
         prod_done.store(true, std::memory_order_release);
