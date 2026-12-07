@@ -1,6 +1,6 @@
 /* hyv4flash -- Tencent Hy4-flash (`model_type: hy_v4_flash`, HYV4FlashForConditionalGeneration)
  * from its bf16 checkpoint: the text trunk's serving graph at 1, 2 or 4 ranks, and the weight
- * manifest and checkpoint name map rad-convert needs. docs/ARCHITECTURES.md describes the model and its traps.
+ * manifest and checkpoint name map rad-convert needs. radiance:docs/ARCHITECTURES.md describes the model and its traps.
  *
  *   42 layers over four hyper-connection streams (iHC: a read gate and a write gate a block, no
  *     mixing matrix), hidden 3072, vocab 120832, embedding and lm_head separate
@@ -69,7 +69,7 @@ namespace hyv4flash {
 /* ------------------------------------------------------------------ the pipelined prefill
  * A prefill chunk wider than two shape bands runs as two row pieces: one piece's junction (join,
  * exact all-reduce, sandwich norm) is issued on the second lane and the other piece's arms run
- * beside it, so half of the two reductions a layer pays rides under GEMMs (docs/TP4.md). It is the
+ * beside it, so half of the two reductions a layer pays rides under GEMMs (radiance:docs/TP4.md). It is the
  * same trade qwen35_fp8's step_pipelined makes at two ranks; here the layer's whole collective is
  * already one Junction, so nothing but that junction and Ffn::body has to know about pieces.
  *
@@ -214,7 +214,7 @@ struct Model {
     rad_buf proj_on = 0;   /* [T] int32: 1 = project this row this step */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
-    /* The pipelined prefill (docs/TP4.md, "the pipelined prefill"): a chunk wider than two shape
+    /* The pipelined prefill (radiance:docs/TP4.md, "the pipelined prefill"): a chunk wider than two shape
      * bands runs as two row pieces, so the layer's junction (join, reduction, sandwich norm) of one
      * piece rides the second lane beside the other piece's GEMMs. `pipe_on` is the declare-time
      * half (the junction's narrow reduction exists, the buffers are concurrent); the step adds the

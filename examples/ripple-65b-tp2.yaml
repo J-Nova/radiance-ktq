@@ -14,7 +14,7 @@ server:
   kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
 
 models:
-  ripple-65b-exl3:
+  ripple-65b-ktq:
     model: /path/to/ripple-65b-preview-exl3.rad
     tp: 2
     p2p: on

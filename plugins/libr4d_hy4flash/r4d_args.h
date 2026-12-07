@@ -37,7 +37,7 @@ static inline const char* r4d_gets(const RadArgs* a, const char* k) {
     return rad_args_gets(a, k);
 }
 
-/* A float parameter is RAD_P_F64 (rad_types.h, docs/OPS.md "The four rules"), so `dval` arrives
+/* A float parameter is RAD_P_F64 (rad_types.h, radiance:docs/OPS.md "The four rules"), so `dval` arrives
  * and the step path runs no strtod. Deliberately laxer than rad_args_getf_or: string and integer
  * spellings are still read, because a tool or selftest may call a launch directly with no declare
  * to enforce the type. */

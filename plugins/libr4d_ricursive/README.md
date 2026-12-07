@@ -22,3 +22,9 @@ Load `libr4d_ricursive` ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`
 server:
   kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
 ```
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

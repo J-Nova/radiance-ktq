@@ -14,7 +14,7 @@ server:
   kernels: "libr4d_hy4flash,libr4d,libavx,ktqi,spechub"
 
 models:
-  hy4-flash-exl3:
+  hy4-flash-ktq:
     model: /path/to/hy4-flash-exl3-v3-m410.rad
     tp: 4
     p2p: on

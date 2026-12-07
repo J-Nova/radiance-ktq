@@ -375,7 +375,7 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         }
         if (!q8 || !s8) return RAD_E_INVAL;
         /* quant_act_i8, not quant_act_i8g: the w4a8 and w8a8 GEMMs read codes in the int8 WMMA's
-         * step order with one f32 scale a row (docs/OPS.md). quant_act_i8g writes row-major codes
+         * step order with one f32 scale a row (radiance:docs/OPS.md). quant_act_i8g writes row-major codes
          * with a scale per (row, group) for i8a8; paired with these GEMMs it produces NaN logits.
          * `group` only sizes the optional code sums, which this symmetric grid does not take. */
         if (!shared_in)
@@ -2638,7 +2638,7 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                               RAD_NOWEIGHTS),
                     {w.ids}, {w.sorted, w.eoff, w.ecnt});
     /* The router, its top-k and the sort in one launch at decode heights, as arch/gemma4: both are
-     * byte-identical to the separate launches (docs/OPS.md). Declared after every buffer they name;
+     * byte-identical to the separate launches (radiance:docs/OPS.md). Declared after every buffer they name;
      * a late declaration only lengthens a buffer's planned life. */
     {
         static const int64_t kSortRows = 1024, kRouterFusedRows = 64;

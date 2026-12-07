@@ -16,7 +16,7 @@ server:
   kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
-  ling-air-vl-exl3:
+  ling-air-vl-ktq:
     model: /path/to/ling-air-vl-exl3.rad
     tp: 2
     p2p: on

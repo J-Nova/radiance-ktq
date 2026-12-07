@@ -1,0 +1,70 @@
+# `ktqquant` Conversion Recipes
+
+This directory holds validated `rad-convert` recipes for converting KTQ / EXL3-V3 (`mad` codebook) quantization levels into Radiance `.rad` containers using `plugins/ktqquant` (`ktqquant.so`).
+
+## Standard Conversion Workflow
+
+Run these three steps in order for every recipe:
+
+```bash
+# 1. Stamp the quantized level directory once (writes stamp.json with codebook and rate metadata)
+python3 -B -I tools/ktq_level_stamp.py <level-dir>
+
+# 2. Validate recipe coverage against the level directory and source checkpoint
+python3 -B -I tools/ktq_recipe_check.py \
+  --recipe plugins/ktqquant/recipes/<recipe-file>.recipe \
+  <level-dir> <hf-checkpoint-dir>
+
+# 3. Build the .rad container with stock rad-convert + radiance-ktq overlay
+RADIANCE_HOME=<oot-home>:/opt/radiance/share/radiance \
+  rad-convert <hf-checkpoint-dir> \
+    --recipe plugins/ktqquant/recipes/<recipe-file>.recipe \
+    -o <output>.rad
+```
+
+Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes an external DFlash, DFlash2, or LiLiCorr drafter.
+
+## Variant Suffix Meanings
+
+| Suffix | Meaning |
+|---|---|
+| `-ktq` | Standard KTQ container using `ktqi` (`mad`) weights (native MTP included when present in the base checkpoint). |
+| `-k4` | Uniform 4.0 bpw baseline recipe (text-only trunk + native MTP). |
+| `-k4v` | Same as `-k4` plus BF16 vision/video tower weights. |
+| `-v` | Includes full BF16 vision/video tower rows (`v.*`). |
+| `-mtp` | Explicitly includes native Multi-Token Prediction (MTP) draft layer rows. |
+| `-df` | Replaces native MTP with an external DFlash (v1) drafter. |
+| `-df2` | Replaces native MTP with an external DFlash2 drafter. |
+| `-hybrid-df2` | Hybrid precision layout: KTQ (`mad`) routed MoE experts + rotated `i8` (`a8g128`) dense trunk + BF16 HyperConn/QSA/Vision + DFlash2. |
+
+## Recipe Index
+
+| Recipe | Architecture Plugin | Target Checkpoint / Family | Speculation | Vision / Media | Status |
+|---|---|---|---|---|---|
+| `gemma4-12b-ktq.recipe` | `gemma4_ktq` | Gemma 4 12B Dense (48L) | Optional DFlash | BF16 Vision | Stable |
+| `gemma4-26b-a4b-ktq.recipe` | `gemma4_ktq` | Gemma 4 26B-A4B MoE (padded `768` / `2560`) | Optional DFlash | BF16 Vision | Beta |
+| `gemma4-31b-ktq.recipe` | `gemma4_ktq` | Gemma 4 31B Dense (60L) | Optional DFlash / MTP | BF16 Vision | Stable |
+| `gemma4-e4b-ktq.recipe` | `gemma4_ktq` | Gemma 4 E4B / Nemotron 3.5 Bolt E4B (42L, PLE) | None | BF16 Vision + Audio | Stable |
+| `hy4-flash-ktq.recipe` | `hyv4flash_ktq` | Tencent Hy4-flash (42L MoE, Engram) | DFly2 | Text (vision pending upstream ABI) | Beta |
+| `ling-30-flash-sante-ktq.recipe` | `bailing_ktq` | Ling 3.0 Flash Sante (`bailinghybrid`) | Native MTP | Text | Beta |
+| `ling-31-air-vl-ktq.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (text-only build) | None | Text-only | Beta |
+| `ling-31-air-vl-ktq-v.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (full multimodal) | None | BF16 Vision/Video | Beta |
+| `ling-32-air-ktq-v-mtp.recipe` | `bailing_ktq` | inclusionAI Ling-3.2-air (42L + MTP `blk.42`) | Native MTP | BF16 Vision/Video | Beta |
+| `nemotron-3.5-bolt-74b-a9b-ktq.recipe` | `nemotronh_ktq` | NVIDIA Nemotron-3.5-Bolt-74B-A9B (88L Puzzle) | DFlash2 + LiLiCorr | BF16 C-RADIO Vision/Video | Beta |
+| `ornith-15-35b-a3b-ktq-k4.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (text-only) | Native MTP | Text-only | Beta |
+| `ornith-15-35b-a3b-ktq-k4v.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (multimodal) | Native MTP | BF16 Vision/Video | Beta |
+| `ornith-15-35b-a3b-ktq-k4-df.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B | DFlash v1 | Text-only | Beta |
+| `ornith-15-35b-a3b-ktq-k4-df2.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B | DFlash2 | Text-only | Beta |
+| `ornith-15-122b-ktq-k4-df2.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 122B MoE | DFlash2 | Text-only | Beta |
+| `qwen35-9b-ktq.recipe` | `qwen35_ktq` (`qwen35`) | Qwen 3.5 / 3.8 9B / Ornith 1.5 9B Dense (32L) | Optional MTP / DFlash2 | BF16 Vision/Video | Stable |
+| `qwen35-27b-ktq.recipe` | `qwen35_ktq` (`qwen35`) | Qwen 3.5 / 3.8 27B Dense (64L) | Optional MTP / DFlash2 | BF16 Vision/Video | Stable |
+| `qwen4-35b-a3b-ktq.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (40L + MTP `blk.40`) | Native MTP | BF16 Vision/Video | Stable |
+| `qwen4-35b-a3b-ktq-df2.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (pure KTQ + DFlash2) | DFlash2 (`fp4_e2m1` / `i8`) | BF16 Vision/Video | Stable |
+| `qwen4-35b-a3b-ktq-hybrid-df2.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (hybrid KTQ experts + `i8` trunk) | DFlash2 (`i8`) | BF16 Vision/Video | Stable |
+| `ripple-65b-preview-ktq.recipe` | `ricursive_ktq` | Ricursive Ripple-65B-Preview | DFlash2 | Text | Early Preview |
+
+## See Also
+
+- [plugins/ktqquant/README.md](../README.md): Quantizer plugin options and validation rules.
+- [docs/GLOSSARY.md](../../../docs/GLOSSARY.md): Definitions of KTQ, `mad`, `a8g128`, `R16`, and K-notation.
+- [examples/README.md](../../../examples/README.md): Serving YAML templates for converted `.rad` containers.

@@ -6,7 +6,7 @@
  * A row's constraints restate its entry point's rules, and each row says where its band came from.
  * Three things differ from the kernel side's spelling, each marked at the row:
  *
- *   1. Key names. Op schemas use docs/OPS.md's vocabulary (what architecture plugins write and
+ *   1. Key names. Op schemas use radiance:docs/OPS.md's vocabulary (what architecture plugins write and
  *      libref implements). Where the kernel's select() differs, the predicate and value are the
  *      kernel's and only the key is renamed, with the kernel-side key in a comment: `K` -> `n` in
  *      the quantiser family, `had` -> `group` for the rotation width, and `q_dtype`/`kv_dtype` ->
@@ -38,7 +38,7 @@
 #define NELEM(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* Parameter kinds. Real-valued parameters (eps, scale, theta, softplus_thr, l2_eps, wadd) are
- * RAD_P_F64 (docs/OPS.md, "The four rules"). RAD_DERIVED is a value the kernel supplies, not the
+ * RAD_P_F64 (radiance:docs/OPS.md, "The four rules"). RAD_DERIVED is a value the kernel supplies, not the
  * caller (`block_size`, `chunk`); a constraint on one is skipped during matching and read back off
  * the winner (spec §7.2). */
 #define P_INT(k)   { (k), RAD_P_INT, RAD_REQUIRED }
@@ -86,7 +86,7 @@
 /* ==================================================================================== schemas
  *
  * The first plugin in hierarchy order to declare an op fixes its schema (spec §2.3), and this
- * plugin sits ahead of `libref`. An operand or parameter that docs/OPS.md does not list is a
+ * plugin sits ahead of `libref`. An operand or parameter that radiance:docs/OPS.md does not list is a
  * vocabulary change and is called out at the schema: ref must grow the same one, or the two
  * plugins are refused against each other at load.
  */
@@ -104,7 +104,7 @@
 /* Unlimited-OCR's SAM tower (r4d_sam_attn_bf16.hip): windowed attention with a decomposed relative
  * position. The two tables are weights, [2*L-1, head_dim] with L the window or the grid. */
 
-/* Not docs/OPS.md's `qk_norm_rope` (qkv in place, `theta`): this kernel splits a packed [q|gate]
+/* Not radiance:docs/OPS.md's `qk_norm_rope` (qkv in place, `theta`): this kernel splits a packed [q|gate]
  * projection per head, writes q, k and the gate to three destinations, and takes a precomputed
  * cos/sin table. Hence its own op name. */
 /* The q half is optional (the k-only form): with `n_head` 0 there is no `q_gate`, `q_w` or
@@ -144,7 +144,7 @@
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
  * consumer wants bf16. Both default on, as every trunk connection uses both. */
 /* ---- Hy4-flash's small ops (r4d_ihc_bf16.hip, r4d_engram_bf16.hip, r4d_mla_kv_bf16.hip). The
- * lists are libref's (libref/ref_registry.cpp) and docs/OPS.md "Hy4-flash". */
+ * lists are libref's (libref/ref_registry.cpp) and radiance:docs/OPS.md "Hy4-flash". */
 static const RadParamSpec pIhcPre[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("rows"), P_F64("eps"), P_F64("hc_eps"),
     P_F64O("post_mag"), P_STR("dtype"),
@@ -281,7 +281,7 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
  * per sub-stream, or one over the whole row) is not in the checkpoint, so it is a parameter; it
  * defaults to the grouped form every gated residual here uses. */
 
-/* Not in docs/OPS.md: the DFlash2 drafter's grouped dynamic depthwise convolution. It has no
+/* Not in radiance:docs/OPS.md: the DFlash2 drafter's grouped dynamic depthwise convolution. It has no
  * unfused equivalent and no ref implementation, so the drafter has no fallback (spec §17). */
 
 /* DFlash2's candidate selector, also without an equivalent in the vocabulary. A block-diffusion
@@ -297,7 +297,7 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
 /* dflash_tree: dflash_select's, plus the node count, the softmax temperature and the parents. */
 
 /* ------------------------------------------------------------------------------ collectives */
-/* docs/OPS.md has `x` -> `x` (inout). Every kernel here is safe in place: the thread that
+/* radiance:docs/OPS.md has `x` -> `x` (inout). Every kernel here is safe in place: the thread that
  * overwrites a word of the input is the one that read it (r4d_ar_entry.hip). `y` is an optional
  * second destination; absent means in place. */
 
@@ -309,7 +309,7 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
 
 /* ------------------------------------------------------------------------------------- GEMM */
 
-/* `add_rmsnorm` is `add` (x += a) followed by `rmsnorm` of the x it wrote (docs/OPS.md). */
+/* `add_rmsnorm` is `add` (x += a) followed by `rmsnorm` of the x it wrote (radiance:docs/OPS.md). */
 static const RadParamSpec pAddRmsNorm[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "n",     RAD_P_INT, RAD_REQUIRED },
@@ -324,15 +324,15 @@ static const RadOperandSpec oAddRmsNorm[] = {
     { "w", RAD_OPD_WEIGHT, 0 },
     { "y", RAD_OPD_OUT,    0 },
 };
-/* `kv_len_trim`: a batch's per-sequence context lengths less `trim` (docs/OPS.md). */
+/* `kv_len_trim`: a batch's per-sequence context lengths less `trim` (radiance:docs/OPS.md). */
 /* `tail` is the rows past the slice (their positions); its extent is the trim, its values unread.
  * A launch's `trim` is the band's upper bound, not the issued count (RadArgs.p). */
-/* `prefetch` reads a weight's leading `bytes` into the cache and writes nothing (docs/OPS.md). */
+/* `prefetch` reads a weight's leading `bytes` into the cache and writes nothing (radiance:docs/OPS.md). */
 /* `pb1` and `pb2` are ParoQuant's, read by the mxfp4a8 rows and the 4- and 5-bit asymmetric rows
  * (w5a16, w4a16_asym, w4a8i8_asym, w5a8i8): weight rows [0, pb1), [pb1, pb2) and [pb2, N) each
  * meet their own copy of the activation, side by side in a row of `a` ([M, parts * K]). 0 leaves a
  * bound out. Absent on other grids, where a fused projection has one activation. */
-/* docs/OPS.md's `gemm_nt_q` is `a`, `a_scale`, `b`w, `b_scale`w -> `y`. Two of libr4d's six
+/* radiance:docs/OPS.md's `gemm_nt_q` is `a`, `a_scale`, `b`w, `b_scale`w -> `y`. Two of libr4d's six
  * quantised GEMMs need a seventh operand. RadLayout can declare aux streams beside a weight, but
  * RadArgs cannot deliver them to a launch (an ABI gap), so both are operands:
  *
@@ -344,20 +344,20 @@ static const RadOperandSpec oAddRmsNorm[] = {
  *
  * Both follow `y`, so OPS.md's list stays a positional prefix and ref is unaffected until it
  * implements a grid that needs them. */
-/* docs/OPS.md's `gemm_nt_q_bias`, ref's spelling: gemm_nt_q's first four operands, a per-column
+/* radiance:docs/OPS.md's `gemm_nt_q_bias`, ref's spelling: gemm_nt_q's first four operands, a per-column
  * bias, then `y`. No parts and no aux operands. */
 
-/* docs/OPS.md's `dequant` is activation-shaped (`M`(range) `n` `group` `dtype`). libr4d's
+/* radiance:docs/OPS.md's `dequant` is activation-shaped (`M`(range) `n` `group` `dtype`). libr4d's
  * dequant_w4_bf16 unpacks a weight from WMMA fragment order to row-major bf16, for the prefill
  * path where W4A8 gains nothing. It is its own op with N/K keys, so a ref implementation of
  * `dequant` is never mistaken for the fragment-order inverse.
  *
- * libref declares `dequant`, not `dequant_w4`, so this schema is libr4d's alone (docs/OPS.md,
+ * libref declares `dequant`, not `dequant_w4`, so this schema is libr4d's alone (radiance:docs/OPS.md,
  * "Quantisation and rotation"). */
 
 /* ---- the routed mixture of experts ------------------------------------------------------------
  *
- * `moe_gemm_q` is a separate op from docs/OPS.md's `moe_gemm`, as `gemm_nt_q` is from `gemm_nt`:
+ * `moe_gemm_q` is a separate op from radiance:docs/OPS.md's `moe_gemm`, as `gemm_nt_q` is from `gemm_nt`:
  * it adds an activation scale stream and a per-expert weight scale plane, and an operand count must
  * not depend on a dtype string. libref declares both.
  *
@@ -466,12 +466,12 @@ static const RadOperandSpec oRowTopkMerge[] = {
 };
 
 /* ------------------------------------------------------- quantisation, norms and the fusions */
-/* docs/OPS.md gives `x` -> `q`, `scale`. The optional third output selects libr4d's `_asum` form,
+/* radiance:docs/OPS.md gives `x` -> `q`, `scale`. The optional third output selects libr4d's `_asum` form,
  * which also emits the [K/group][Mpad] group-major row sums the asymmetric weight grids subtract.
  * Whether the sums are wanted is a property of the call, so it is an operand of one op (spec
  * §2.1). */
 
-/* `quant_act_fp8`, a new op whose schema this plugin fixes. Shaped on docs/OPS.md's
+/* `quant_act_fp8`, a new op whose schema this plugin fixes. Shaped on radiance:docs/OPS.md's
  * `quant_act_i8` (same params, same first three operands), so switching activation format changes
  * only the op name. No `asum`: fp8 grids are symmetric. libref implements it (ref_quant.cpp), which
  * gives the block-scaled fp8 family an oracle (spec §17). */
@@ -504,7 +504,7 @@ static const RadOperandSpec oQuantActFp8[] = {
     { "scale", RAD_OPD_OUT, 0 },
 };
 
-/* `dequant`, libref's schema copied field for field (docs/OPS.md, "Quantisation and rotation"):
+/* `dequant`, libref's schema copied field for field (radiance:docs/OPS.md, "Quantisation and rotation"):
  * activation-shaped, q and its scale in, y out. libr4d serves the E4M3 codes (Hy4-flash's Engram
  * round trip), not the int8 ones libref also reads. */
 static const RadParamSpec pDequant[] = {
@@ -579,7 +579,7 @@ static const RadOperandSpec oQsaSelect[] = {
     { "nc",      RAD_OPD_IN,  0 },
     { "pos",     RAD_OPD_IN,  0 },
     /* `M` counts queries while `bt`/`nc` are per sequence; `cu` joins them. At prefill a chunk's
-     * queries share one history and each selects its own set (docs/QSA.md, "Per-query selection"). */
+     * queries share one history and each selects its own set (radiance:docs/QSA.md, "Per-query selection"). */
     { "cu",      RAD_OPD_IN,  0 },
     { "sel",     RAD_OPD_OUT, 0 },
     { "nsel",    RAD_OPD_OUT, 0 },
@@ -589,7 +589,7 @@ static const RadOperandSpec oQsaSelect[] = {
     { "seqused", RAD_OPD_OUT, 0 },
 };
 
-/* `dfly_sel`, DFly2's draft table (libref/ref_dfly.cpp, docs/OPS.md; kernel r4d_dfly.hip). */
+/* `dfly_sel`, DFly2's draft table (libref/ref_dfly.cpp, radiance:docs/OPS.md; kernel r4d_dfly.hip). */
 static const RadParamSpec pDflySel[] = {
     { "M",         RAD_P_INT, RAD_REQUIRED },
     { "blocks_in", RAD_P_INT, RAD_REQUIRED },
@@ -610,7 +610,7 @@ static const RadOperandSpec oDflySel[] = {
 };
 
 /* `kv_resolve`: the residency map of a streamed KV group, between `qsa_select` and the attention
- * (docs/OPS.md). `sel` is block ids in, ring slots out; the maps and `ctl` are state kept between
+ * (radiance:docs/OPS.md). `sel` is block ids in, ring slots out; the maps and `ctl` are state kept between
  * calls, so the row is not concurrent. The miss list is the row's scratch. `block_bytes`, not
  * `block_size`, so the op does not become the KV group's consumer (libref/ref_kvstream.cpp). */
 
@@ -619,7 +619,7 @@ static const RadOperandSpec oDflySel[] = {
  *
  * `bt` holds page ids, not block indices. The attention KV group is paged at the compress ratio,
  * so a block is a page, the sequence's block table is the list scored, and the top-k over the
- * output is the block table the attention reads (docs/QSA.md). */
+ * output is the block table the attention reads (radiance:docs/QSA.md). */
 
 /* `idx_pool_gated` and `idx_score`, the Hy4-flash compressed indexer's two ops: libref's spelling,
  * field for field (libref/ref_registry.cpp). */
@@ -732,7 +732,7 @@ static const RadOperandSpec oIdxScore[] = {
  * parameters `rmsnorm`'s; byte-identical to rmsnorm_p + rmsnorm + rmsnorm + rope + rope. */
 /* `qkv_norm_rope_kv_store` is qkv_norm_rope followed by kv_store in one launch: the prologue's
  * operands, then kv_store's slot mapping and paged cache; every parameter is one of the two ops'.
- * Byte-identical to the pair (docs/OPS.md). */
+ * Byte-identical to the pair (radiance:docs/OPS.md). */
 
 /* `gelu_mul_quant_i8` is `gelu_mul` with quant_act_i8's quantiser on its pass: the down projection
  * input of a GELU-gated feed-forward on the w4a8 grid, byte-identical to the pair. */
@@ -765,7 +765,7 @@ static const RadOperandSpec oIdxScore[] = {
  * (token, head) pair, so both sources are a fixed stride apart and the scale plane lands where the
  * out projection reads it. */
 
-/* `sample_chain`, a new op, distinct from docs/OPS.md's eight-op sampler chain (`sample_penalties`,
+/* `sample_chain`, a new op, distinct from radiance:docs/OPS.md's eight-op sampler chain (`sample_penalties`,
  * `sample_temp`, `sample_topk`, `sample_topp`, `sample_minp`, `sample_mask`, `sample_pick`,
  * `sample_argmax`), which would be eight launches over a 248K-entry row per position. libr4d's is
  * one kernel walking the vocabulary several times inside one workgroup, L2-resident after the first
@@ -774,7 +774,7 @@ static const RadOperandSpec oIdxScore[] = {
  *
  * top_k, top_p, min_p and temperature change per request, so they are launch-time parameters,
  * never constraints (a constraint would rebuild the bucket table on every setting change). The
- * float ones are RAD_P_F64 per docs/OPS.md.
+ * float ones are RAD_P_F64 per radiance:docs/OPS.md.
  *
  * `query` is the drafted token per position and `u` two uniforms per position. The three outputs
  * are a draw, a draw with `query` excluded and renormalised, and `query`'s filtered probability:
@@ -785,10 +785,10 @@ static const RadOperandSpec oIdxScore[] = {
 /* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's.
  * `mode` is libr4d's optional integer spelling of the same choice; `act` wins if both are given. */
 
-/* Not in docs/OPS.md. Like `rmsnorm_had_quant_i8`, a fusion with no unfused equivalent: the GDN
+/* Not in radiance:docs/OPS.md. Like `rmsnorm_had_quant_i8`, a fusion with no unfused equivalent: the GDN
  * gated RMS norm is per head while the rotation and the int8 scale are per token. */
 
-/* Not in docs/OPS.md; spec §2.3's example of a fused op a plugin asks for first. Every
+/* Not in radiance:docs/OPS.md; spec §2.3's example of a fused op a plugin asks for first. Every
  * row-parallel linear's output is all-reduced and then normalised; fused, the all-reduce's bf16
  * output never exists. The unfused fallback is `all_reduce` then `rmsnorm_had_quant_i8`. */
 
@@ -897,7 +897,7 @@ static const RadParamSpec pAdd[] = {
     P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("div"),
 };
 /* `M` is the step's token count and bands the op; the segment count is cu_seqlens' length. */
-/* docs/OPS.md's `qk_norm_rope`: a fused [q | k | v] row in place, theta and not a table. */
+/* radiance:docs/OPS.md's `qk_norm_rope`: a fused [q | k | v] row in place, theta and not a table. */
 /* `M` is the input row count, a multiple of `k`. */
 /* `n` is the point's values; y has n (2 freqs + 1) columns. */
 /* `positions` may be absent at `rotary_dim` 0 (the norm alone), and an absent gain is a unit
@@ -1154,7 +1154,7 @@ static const RadOperandSpec oLogits[] = {
  * pair_argmax is libref's schema restated. The other four ops, and attn_paged_qrow (attn_paged's
  * schema), are this library's own; libref deliberately has no row for them, so that where libr4d
  * is not loaded (CPU-only, a --kernels list without it) the architecture falls back to the chain
- * each replaces. docs/OPS.md lists all six (checked by the ops_doc test). */
+ * each replaces. radiance:docs/OPS.md lists all six (checked by the ops_doc test). */
 /* LiLiCorr's correlator (r4d_lili.hip; libref/ref_lili.cpp has the contracts). */
 
 /* ------------------------------------------------------------------------------- runtime LoRA
@@ -1722,7 +1722,7 @@ static const RadConstraint cAttnPrefillH256G6Bs4Bf16[] = {
  * holds 64 (query, head) rows, so q_len <= 32 at gqa 2. */
 /* Sixteen queries per KV head at head_dim 128 (Nemotron-H's 32 over 2): q_len <= 8 at decode, eight
  * waves, so a verify of LiLiCorr's 7 drafts runs the decode kernel a plain decode runs. */
-/* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
+/* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); radiance:docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
  *
  * No constraint on `window`: it is optional and vision towers omit it, and a constraint on an
@@ -1754,7 +1754,7 @@ static const RadConstraint cCastI32[] = {
  * bidirectional with any window, or a text encoder's causal prompt. gqa 1 at 256 and 512 is
  * attn_dense_small_h256's and the wide kernel's. */
 /* Causal or not at head_dim 64: a vision tower's heads, and a codec's sliding causal layers. */
-/* KEY RENAME. libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
+/* KEY RENAME. libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); radiance:docs/OPS.md's
  * `attn_dense` has one `dtype` because nothing about a dense bf16 tower is mixed-precision. The
  * predicate -- "bf16, and nothing else" -- is unchanged. */
 /* head_dim 80 without GQA: C-RADIO's ViT heads (Nemotron-3.5-Bolt's vision tower), bidirectional. */
@@ -2030,7 +2030,7 @@ static const RadConstraint cLogitRerank[] = {
 /* ---- block-scaled fp8 -------------------------------------------------------------------------
  *
  * The `group` predicate has no kernel-side counterpart (the kernel's quantised GEMMs take the
- * group from a build flag), but docs/OPS.md's `gemm_nt_q` schema carries one and this family's
+ * group from a build flag), but radiance:docs/OPS.md's `gemm_nt_q` schema carries one and this family's
  * block belongs to the checkpoint. Any other group gets no kernel rather than a silent 128. */
 /* K DIV 128, not 256: the entry serves a K that is a multiple of 128 by staging a 128-byte tile
  * instead of a 256-byte one (narrow_fk). The resolver offers shapes by declared constraints, so the
@@ -2058,7 +2058,7 @@ static const RadConstraint cLogitRerank[] = {
  * columns up, where that launch's block is two tiles and the two halves of a block are its. The
  * constraint below holds the 16 every N needs; a wide part's 32 is the launch's, which refuses a
  * pair outside its block before it emits (`dual_launch`). */
-/* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
+/* libr4d's `K DIV 4`, renamed to radiance:docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
 };
@@ -3496,7 +3496,7 @@ static const RadKernelInfo kKernels[] = {
   ROW(cHadQuantActIq8r), NOTUNE,
   nullptr, nullptr, r4d_rad_had_quant_act_i8g },
 
-/* QSA (docs/QSA.md). The work list: one workgroup per potential block. */
+/* QSA (radiance:docs/QSA.md). The work list: one workgroup per potential block. */
 
 /* One workgroup per token; most exit on the second compare. */
 

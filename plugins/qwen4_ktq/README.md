@@ -54,3 +54,9 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
   - Native MTP (`blk.40` K4): TP1 (`19.70 GiB` VRAM), TP2 (`11.56 GiB/card`, `229-247 tok/s` at 230 W), QSA 5.8K long-context needle, OpenAI tool calls, and 27-block BF16 vision tower + M-RoPE (`mrope_section=[11,11,10]`).
   - DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `num-speculative-tokens: 7`, `draft-coupling: on`, INT8 VERIFY on -- the default for Qwen4 since the kernel options, configurable through radiance plugin-options once they land): TP1 (`20.54 GiB` VRAM) and TP2 (`AL = 5.24`, `92.1%` pos-0 acceptance, `320.7 tok/s` code and `374.2 tok/s` GSM8K thinking at 230 W), Vision (`red`), and OpenAI tool calls.
   - FP8 E4M3 PLE (`19.07 GiB` PLE, `38.39 GiB` total `.rad`, `ngram-placement: ram`): `-0.00031` mean KL delta vs BF16 PLE across 204K `gen+asst` positions (`0.03426` vs `0.03457`).
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

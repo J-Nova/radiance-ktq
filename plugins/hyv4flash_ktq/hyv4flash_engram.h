@@ -50,7 +50,7 @@ inline double engram_eps() {
  * host arena is mapped, so a device gather (vram, ram) and the norm behind it read and write them
  * over the link instead (3 KiB of rows and 64 bytes of ids a token).
  *
- * The read-ahead (RadBatch::n_ahead, docs/OPS.md "ahead_ids and ahead"): a prefill chunk's
+ * The read-ahead (RadBatch::n_ahead, radiance:docs/OPS.md "ahead_ids and ahead"): a prefill chunk's
  * engram_ids also hashes up to kAheadChunks steps of the prompt that follows it into `ahead`, and
  * the gather hands those ids to libavx's reader thread, which fills its row cache while the chunk
  * runs. With the table on a drive a fresh prompt's chunks otherwise wait on their row reads. No

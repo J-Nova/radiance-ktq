@@ -1,6 +1,6 @@
 # nemotronh_ktq
 
-Output plugin: architectures/nemotronh_ktq.so (Plugin ABI 48, registers (nemotronh, ktq)).
+Output plugin: `architectures/nemotronh_ktq.so` (Plugin ABI 48, registers `(nemotronh, ktq)`).
 
 Out-of-tree Radiance architecture plugin for Nemotron-H (`nemotron_h_omni` / `nemotron_h_puzzle`) KTQ containers.
 
@@ -43,3 +43,13 @@ cmake -S . -B build-nemotronh -G Ninja \
 cmake --build build-nemotronh
 ctest --test-dir build-nemotronh -L host --output-on-failure
 ```
+
+## Serving Example
+
+See [`examples/nemotronh-tp2.yaml`](../../examples/nemotronh-tp2.yaml) for a ready-to-use TP2 serving configuration, and [`plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe`](../ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe) for conversion.
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

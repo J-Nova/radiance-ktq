@@ -367,7 +367,7 @@ extern "C" int r4d_rad_gate_mul(const RadArgs* a, RadStream s) {
 #undef R4D_GM_K
 }
 
-/* ---- rmsnorm_ihc_junction. Operands (docs/OPS.md):
+/* ---- rmsnorm_ihc_junction. Operands (radiance:docs/OPS.md):
  *   [0] a:inout  [1] b?  [2] w_post w  [3] post:inout  [4] h:inout  [5] fn w?  [6] scale w?
  *   [7] base w?  [8] w_next w?  [9] xn?  [10] y?  [11] x?
  * `tail` 1 needs fn, scale, base, w_next and xn; `rows` 2 hc (post_mag given) writes the next

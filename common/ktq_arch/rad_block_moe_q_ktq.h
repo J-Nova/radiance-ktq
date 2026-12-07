@@ -23,7 +23,7 @@
  * Qwen3.5-MoE runs a dense expert beside the routed ones on every token, gated by a one-output
  * projection: `y = routed(x) + sigmoid(shared_gate(x)) * shared(x)` (`mlp.shared_expert.*` and
  * `mlp.shared_expert_gate.weight`). `moe_gather` applies the gate to the scalar and multiplies as
- * it sums the routed slots (docs/OPS.md's `scale_rows` says why `mul` cannot). A family without
+ * it sums the routed slots (radiance:docs/OPS.md's `scale_rows` says why `mul` cannot). A family without
  * one passes `Src::shared` null and the arm, buffers included, is not declared.
  *
  * ============================== ROW SLICING ==============================
@@ -503,7 +503,7 @@ struct MoeQKTQ {
     rad_buf gin_q = 0, gin_s = 0;
     int64_t gin_g = RAD_SCALE_GROUP;
     /* Protected experts: local experts a quantised layer keeps bf16, the few whose output dwarfs
-     * the rest (docs/MOE-W4.md). The scatter sorts them last (`protect`, `prot_list`), the
+     * the rest (radiance:docs/MOE-W4.md). The scatter sorts them last (`protect`, `prot_list`), the
      * quantised GEMMs serve the other `n_reg`, and a bf16 grouped GEMM pair serves these over the
      * trailing offsets: gate_up into `b_pgu`, the gate into `pff`, down into the `edn` rows the
      * quantised down left zero. */
@@ -903,7 +903,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * none; the probed experts' gate_up is already mapped), and from their encodings the experts
      * this layer protects. One table takes one encoding, but a quantised layer may keep a few
      * whole experts bf16: those whose output dwarfs the rest, where the same relative rounding
-     * error is large in absolute terms (docs/MOE-W4.md). They are sorted last and served by their
+     * error is large in absolute terms (radiance:docs/MOE-W4.md). They are sorted last and served by their
      * own bf16 GEMM pair, so they must be known before the sort is declared. */
     const int64_t ne = c.n_expert;
     const char* const gu_stem = c.ungated ? "ffn_up_exps" : "ffn_gate_up_exps";

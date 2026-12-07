@@ -115,9 +115,9 @@ extern "C" {
 /* The same kernels under attn_paged_sink (a sink logit a query head). */
 /* attn_kv_sink at head_dim 256 (Hy4-flash's non-absorbed prefill, r4d_attn_kv_sink_h256.hip) */
 int     r4d_rad_attn_kv_sink_h256(const RadArgs*, RadStream);
-/* attn_paged_qrow_tree (docs/OPS.md): the h256/gqa2 split-KV decode and the windowed kernels with a
+/* attn_paged_qrow_tree (radiance:docs/OPS.md): the h256/gqa2 split-KV decode and the windowed kernels with a
  * tree verify's mask from operand 8, `spec_parent`. */
-/* attn_paged_ahead and attn_paged_qrow_ahead (docs/OPS.md): the windowed kernels with a non-causal
+/* attn_paged_ahead and attn_paged_qrow_ahead (radiance:docs/OPS.md): the windowed kernels with a non-causal
  * window that bounds the keys behind only. */
 /* dflash_tree (r4d_dflash_tree_bf16.hip): dflash_select's lattice grown best-first into a tree. */
 /* The top-1 of a row of all-gathered (id, value) pairs, written one id a row: the vocab-sharded
@@ -370,7 +370,7 @@ int r4d_rad_logits_gemm_cols(const RadArgs*, RadStream);
 
 /* -- the decomposed sampler chain (r4d_sample_stages_f32.hip) --
  *
- * docs/OPS.md's eleven ops, beside r4d_rad_sample_chain's fused form. The fused one suits a
+ * radiance:docs/OPS.md's eleven ops, beside r4d_rad_sample_chain's fused form. The fused one suits a
  * speculative verify; these let an engine compose the chain per request and carry the stages the
  * fused one lacks. */
 /* The windowed no-repeat-ngram ban (r4d_sample_ngram_f32.hip): the row's history, one -infinity

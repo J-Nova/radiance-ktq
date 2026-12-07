@@ -141,3 +141,9 @@ The path a launch takes follows from its shape and act mode alone. The device te
 form with the form it replaces through test pins (`ktqi_pin.h`, `ktqi_test_pin`, reached by `dlsym`): the A8
 threshold and chunk, the decode form's K split, the mad GEMV, the one-row DOT form, the two-pass prefill form, the
 residual rmsnorm's split and the fused A8 GEMM. A served engine never sets them.
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

@@ -1,4 +1,4 @@
-// The compressed indexer group key's arithmetic (Hy4-flash, docs/OPS.md "idx_pool_gated",
+// The compressed indexer group key's arithmetic (Hy4-flash, radiance:docs/OPS.md "idx_pool_gated",
 // "qsa_work_pool_tail"): one source for the two kernels that produce the key, so both write the
 // same bytes.
 //

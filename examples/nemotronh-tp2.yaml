@@ -14,7 +14,7 @@ server:
   kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
-  nemotronh-exl3:
+  nemotronh-ktq:
     model: /path/to/nemotronh-exl3.rad
     tp: 2
     p2p: on

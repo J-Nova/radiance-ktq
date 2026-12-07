@@ -1,4 +1,4 @@
-// The compressed indexer's group score (Hy4-flash, docs/OPS.md "idx_score"): how much one query
+// The compressed indexer's group score (Hy4-flash, radiance:docs/OPS.md "idx_score"): how much one query
 // wants each closed group of key history.
 //
 //   w_h      = gate[m][h] * (heads * n)^-0.5
@@ -26,7 +26,7 @@
 // head sums is. A key past `nc[seq]`, without a page, or with a page outside the cache scores
 // -inf, as does every column past the table. The op does no causal work (qsa_select does): a
 // causal skip would leave future columns unscored, which libref and the other backends score, so
-// it needs the op's contract changed first (docs/OPS.md).
+// it needs the op's contract changed first (radiance:docs/OPS.md).
 //
 // Returns a RAD status rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
 

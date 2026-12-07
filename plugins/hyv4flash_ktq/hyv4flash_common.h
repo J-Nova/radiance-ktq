@@ -157,7 +157,7 @@ inline rad_op decl_all_reduce(RadBuilder* b, const Geom& g, int64_t n, rad_buf x
     *rc = RAD_OK;
     if (g.world <= 1) return 0;
     /* `overlap` 1 declares the twin the second lane may issue: the library picks a launch narrow
-     * enough that the GEMM beside it loses nothing (docs/TP4.md, the pipelined prefill). It is a
+     * enough that the GEMM beside it loses nothing (radiance:docs/TP4.md, the pipelined prefill). It is a
      * separate op because the row a step resolves to is the whole launch's shape. */
     const rad_op h = overlap
         ? mk(b, "all_reduce",
@@ -329,7 +329,7 @@ inline bool share_codes_on() {
 }
 /* The int8 producers that write a linear's codes in their own pass (rmsnorm_had_quant_i8g for the
  * normed q residual, gated_had_quant_i8g for the dense and shared MLPs' down projection), where
- * libr4d serves them. Byte-identical to the producer followed by had_quant_act_i8g (docs/OPS.md).
+ * libr4d serves them. Byte-identical to the producer followed by had_quant_act_i8g (radiance:docs/OPS.md).
  * Off: RADIANCE_HY4_FUSED_QUANT=0. */
 inline bool fused_quant_on() {
     const char* e = std::getenv("RADIANCE_HY4_FUSED_QUANT");
@@ -707,7 +707,7 @@ struct Trunk {
 /* ------------------------------------------------------------------ the iHC junction (WP16.2)
  * Between two blocks the graph runs `[add] -> [all_reduce] -> rmsnorm(block's post norm) ->
  * ihc_post -> ihc_pre(next connection) -> rmsnorm(next block's input norm)`, five to seven short
- * dependent launches. rmsnorm_ihc_junction is the chain in one (byte-identical to it, docs/OPS.md),
+ * dependent launches. rmsnorm_ihc_junction is the chain in one (byte-identical to it, radiance:docs/OPS.md),
  * ar_rmsnorm_ihc_junction the same behind the exact all-reduce (two ranks at every height, four at
  * decode and verify heights). `tail` false stops behind ihc_post (an Engram sits in front of the
  * next layer and writes h between); `next` the head's collapse makes the last one end in the final

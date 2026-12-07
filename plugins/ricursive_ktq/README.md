@@ -20,3 +20,9 @@ cmake -S . -B build-ricursive -G Ninja \
 cmake --build build-ricursive -j
 ctest --test-dir build-ricursive -R ricursive_ktq --output-on-failure
 ```
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
