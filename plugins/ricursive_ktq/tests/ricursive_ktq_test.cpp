@@ -1418,7 +1418,9 @@ void test_m8_hardening_and_edge_cases() {
                     dg = &o;
             assert(dg != nullptr);
             const RecParam* np = param_of(*dg, "numel");
-            assert(np != nullptr && np->kind == RAD_P_RANGE && np->ival < np->ihi);
+            /* Shared rad::ktq::Dflash2 delegates to rad_draft_head.h declare_gather_merge
+             * (RAD_INT numel = srows * top_w * 2 = 28 * 32 * 2). */
+            assert(np != nullptr && np->kind == RAD_P_INT && np->ival == 28 * 32 * 2);
 
             /* --draft-coupling on at TP2/TP4 */
             RadBuilder bc{};
