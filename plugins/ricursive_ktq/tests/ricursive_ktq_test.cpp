@@ -1924,14 +1924,21 @@ void test_r063_audit_edge_cases() {
         assert(count_op(bf8, "kv_store") == 5);
         assert(bf8.kv_groups[0].d.dtype == RAD_F8E4M3);
 
-        /* TP4 with draft.num_key_value_heads = 2 (< world 4) is refused. */
+        /* TP4 with draft.num_key_value_heads = 2 replicates KV heads (kv_repl = 2);
+         * non-dividing draft.num_key_value_heads = 3 is refused. */
         add_dflash2_meta(mb, 512);
         mb.set("draft.num_key_value_heads", "2");
         reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
         RadBuilder btp4{};
         btp4.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctp4 = make_ctx(0, 4, 256, 15, RAD_I8);
-        assert(ricursive_ktq::declare(&btp4, mb.refresh(), &ctp4) == RAD_E_UNSUPPORTED);
+        assert(ricursive_ktq::declare(&btp4, mb.refresh(), &ctp4) == RAD_OK);
+        assert(ricursive_ktq::g_models[0]->df.g.kv_repl == 2);
+
+        mb.set("draft.num_key_value_heads", "3");
+        RadBuilder btp4_bad{};
+        btp4_bad.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        assert(ricursive_ktq::declare(&btp4_bad, mb.refresh(), &ctp4) != RAD_OK);
     }
 
     /* 7. step() invalid slot/rank and draft_pass != 0 without drafter guards. */
