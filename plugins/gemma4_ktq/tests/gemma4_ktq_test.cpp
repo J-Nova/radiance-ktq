@@ -3007,6 +3007,16 @@ void test_pp2xtp2_26b_moe_dflash_packed_taps() {
         assert(trunk_binds == 15 && draft_binds == 5);
         assert(count_op(b1[rank], "prefetch") == 45);
         assert(m1.layers[15].attn.w.aq_norm_pre);
+        bool saw_df1_kdraft = false;
+        for (const std::string& n : b1[rank].notes) {
+            if (n.find("PipeTokens::kDraft") != std::string::npos) {
+                assert(n.find("fixed-block DFlash1") != std::string::npos);
+                assert(n.find("num-speculative-tokens: 0") != std::string::npos);
+                assert(n.find("<= 7") == std::string::npos);
+                saw_df1_kdraft = true;
+            }
+        }
+        assert(saw_df1_kdraft);
     }
 
     /* Run decode + DFlash context + DFlash query passes across Stage 0 and Stage 1. */
@@ -3088,7 +3098,8 @@ void test_pp2xtp2_dflash2_tree_disabled_and_assistant_head() {
         bool saw_tree_note = false, saw_kdraft_note = false;
         for (const std::string& n : b.notes) {
             if (has(n, "DFlash2 tree:") && has(n, "disabled")) saw_tree_note = true;
-            if (has(n, "PipeTokens::kDraft")) saw_kdraft_note = true;
+            if (has(n, "PipeTokens::kDraft") && has(n, "DFlash2") && has(n, "<= 7"))
+                saw_kdraft_note = true;
         }
         assert(saw_tree_note && saw_kdraft_note);
         gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
@@ -3241,6 +3252,98 @@ void test_pp2xtp2_guards_and_shape_probe() {
     printf("  -> OK (shape_probe no-shm, E4B RAD_E_UNSUPPORTED, world=4/S=3 refusals, range & mm notes)\n");
 }
 
+void test_pp2xtp2_owned_only_kv_groups() {
+    printf("[TEST] PP2xTP2 declares only KV groups used by owned layers (sliding-only omits kv_global, and vice versa)...\n");
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    const std::string shm = radtest::tmp_path("gemma4_kv_only_pp.bin");
+    ::unlink(shm.c_str());
+    g_shm.set(shm.c_str());
+    g_sync.set("1");
+
+    /* 1. Sliding-only stage (0:4 on 12-layer 31B with global at 5, 11): omits kv_global. */
+    {
+        fill_container(0, 12, 40);
+        RadModelMeta meta = base_meta();
+        g_stage.set("0:4");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(b.kv_groups.size() == 1 && b.kv_groups[0].name == "kv_sliding");
+        assert(gemma4_ktq::g_model[0].kv_s != 0 && gemma4_ktq::g_model[0].kv_g == 0);
+        assert(b.binds.size() == 4);
+        for (const auto& bd : b.binds) assert(bd.second == gemma4_ktq::g_model[0].kv_s);
+
+        RadBatch bd = decode_batch();
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &bd;
+        gemma4_ktq::step(&c, &bd);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
+    }
+
+    /* 2. 0..5 sliding and 6..11 global: Stage 0 (0/2) omits kv_global, Stage 1 (1/2) omits kv_sliding. */
+    ::unlink(shm.c_str());
+    {
+        g_v3.clear();
+        for (int l = 0; l < 12; ++l) {
+            const bool global = l >= 6;
+            const int64_t qd = k31.heads * (global ? k31.hd_g : k31.hd_s);
+            const int64_t kvd = global ? kKvG * k31.hd_g : k31.kv_s * k31.hd_s;
+            auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
+                g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", 40, KTQI_CB_MAD, stacked, rows, cols });
+            };
+            add("attn_q", 0, qd, k31.embd);
+            add("attn_k", 0, kvd, k31.embd);
+            if (!global) add("attn_v", 0, kvd, k31.embd);
+            add("attn_o", 0, k31.embd, qd);
+            add("ffn_gate_up", 1, 2 * k31.ff, k31.embd);
+            add("ffn_down", 0, k31.embd, k31.ff);
+        }
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        keys.push_back("layer_types");
+        vals.push_back("sliding_attention sliding_attention sliding_attention "
+                       "sliding_attention sliding_attention sliding_attention "
+                       "full_attention full_attention full_attention "
+                       "full_attention full_attention full_attention");
+        RadModelMeta meta = make_meta(keys, vals);
+
+        g_stage.set("0/2");
+        RadBuilder b0;
+        RadBuildCtx ctx0 = build_ctx(0, 2);
+        ctx0.slot_base = 0;
+        assert(gemma4_ktq::declare(&b0, &meta, &ctx0) == RAD_OK);
+        assert(b0.kv_groups.size() == 1 && b0.kv_groups[0].name == "kv_sliding");
+        assert(gemma4_ktq::g_model[0].kv_s != 0 && gemma4_ktq::g_model[0].kv_g == 0);
+        assert(b0.binds.size() == 6);
+        for (const auto& bd : b0.binds) assert(bd.second == gemma4_ktq::g_model[0].kv_s);
+
+        g_stage.set("1/2");
+        RadBuilder b1;
+        RadBuildCtx ctx1 = build_ctx(0, 2);
+        ctx1.slot_base = 2;
+        assert(gemma4_ktq::declare(&b1, &meta, &ctx1) == RAD_OK);
+        assert(b1.kv_groups.size() == 1 && b1.kv_groups[0].name == "kv_global");
+        assert(gemma4_ktq::g_model[2].kv_g != 0 && gemma4_ktq::g_model[2].kv_s == 0);
+        assert(b1.binds.size() == 6);
+        for (const auto& bd : b1.binds) assert(bd.second == gemma4_ktq::g_model[2].kv_g);
+
+        RadBatch bd = decode_batch();
+        RadCtx c0; c0.b = &b0; c0.rank = 0; c0.world = 2; c0.slot_base = 0; c0.batch = &bd;
+        gemma4_ktq::step(&c0, &bd);
+        assert(c0.step_fail.empty() && report_lint(lint_step(b0, { &c0 })) == 0);
+
+        RadCtx c1; c1.b = &b1; c1.rank = 0; c1.world = 2; c1.slot_base = 2; c1.batch = &bd;
+        gemma4_ktq::step(&c1, &bd);
+        assert(c1.step_fail.empty() && report_lint(lint_step(b1, { &c1 })) == 0);
+        for (int s : { 0, 2 }) gemma4_ktq::g_model[s] = gemma4_ktq::Model{};
+    }
+
+    ::unlink(shm.c_str());
+    printf("  -> OK (sliding-only omits kv_global; global-only omits kv_sliding; both step & lint clean)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -3282,6 +3385,7 @@ int main() {
     test_pp2xtp2_26b_moe_dflash_packed_taps();
     test_pp2xtp2_dflash2_tree_disabled_and_assistant_head();
     test_pp2xtp2_guards_and_shape_probe();
+    test_pp2xtp2_owned_only_kv_groups();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
