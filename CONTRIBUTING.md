@@ -20,12 +20,16 @@ Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Co
   - `perf/<scope>-<topic>`: measured speed or memory optimization
   - `docs/<topic>`: documentation, examples, or templates
   - `r<radiance>/<topic>`: larger ABI-tied ports or multi-commit feature tracks (for example `r2.4.1/hy4-trunk-fusions`)
+  - `<maintainer>/<topic>` (for example `hero/performance-optimizations-3`): personal multi-commit maintainer tracks. Other maintainers do not edit, rebase, or open PRs from personal track branches unless asked.
 - Delete merged topic branches on the remote after merge to keep the branch list clean.
 
 ### Issues, Labels, and Milestones
 
-- Track planned release work under Radiance-agnostic milestones (`r0.6.0`, `r0.7.0`, `r1.0.0`, `backlog`); the concrete Radiance version is bound at tag time.
-- Open a Draft PR early for larger changes so contributors can see active work and avoid duplicate effort.
+- Track planned release work under Radiance-agnostic milestones (`r0.7.0`, `r0.9.0`, `r1.0.0`, `backlog`); the concrete Radiance version is bound at tag time.
+- Maintainers (`Hero422`, `keptn42`) can self-service issues and milestones directly:
+  1. Open a new issue (or pick any unassigned issue under `r0.7.0` / `backlog`) and assign yourself immediately before editing code.
+  2. Link commits and PRs with `Ref: #<N>` while work is in progress; switch to `Closes #<N>` once every acceptance checkbox on the issue is verified and ticked.
+  3. Open a Draft PR (`WIP: ...`) early for larger tracks so both sides can see active work and avoid duplicate effort.
 - Use the Markdown issue templates in `.gitea/ISSUE_TEMPLATE/` for bug reports and feature requests.
 
 ### Pull Requests and Merge Policy
@@ -76,7 +80,7 @@ Use the plugin or top-level area name:
 
 1. Keep stock Radiance `v2.6.0` (Plugin ABI 48) compatibility with zero core patches.
 2. Keep every decode/verify GPU kernel ABI 48 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills separately from compiler or ELF metadata (not checked by `chain_scalar_audit_oot.py`).
-3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds).
+3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds). For fast PR iteration with automatic `ccache`, run `tools/verify_oot.sh --skip-isolated <sdk-prefix> <build-root>` first and run the full pass (including isolated builds) before release tagging.
 4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.6.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: Python unit tests, script syntax, dry-runs, and `tools/validate_ci_configs.py`).
 6. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths. Use `tools/gpu_gate_oot.sh --suite quick|full` on RDNA 4 hardware to run the GPU ctest suite, chaining/KDA checks, and emit structured JSON/Markdown gate reports (`--dry-run` works on CPU-only machines).
