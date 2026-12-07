@@ -963,11 +963,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- Hybrid layer schedule (linear_attention vs full/QSA/indexed attention). */
     std::vector<int> is_full;
     RAD_ARCH_TRY(build_layer_schedule(meta, g.n_layer, &is_full));
-    int64_t n_full = 0, n_linear = 0;
-    for (int f : is_full) {
-        if (f) ++n_full;
-        else   ++n_linear;
-    }
 
     /* ---- Pipeline parallel stage configuration (RADIANCE_PIPE_STAGE). */
     {
@@ -996,6 +991,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "mm-max-patches: 0 on stage 1)",
                      QWEN4_KTQ_ARCH_ID, m.pipe.stage);
         }
+    }
+
+    int64_t n_full = 0, n_linear = 0;
+    for (int64_t l = 0; l < g.n_layer; ++l) {
+        if (!m.pipe.owns_layer(l)) continue;
+        if (is_full[(size_t)l]) ++n_full;
+        else                    ++n_linear;
     }
 
     /* ---- Gated DeltaNet geometry. */
@@ -1257,9 +1259,49 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              m.has_qsa ? "on" : "off", ple_layers.size());
 #endif
 
-    /* ---- KV cache groups. */
+    /* ---- DFlash2 tap schedule and native MTP flags (needed before KV groups, token_embd,
+     * and PipeRelay). */
+    if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
+        const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
+        if (aux) {
+            int raw[Model::MAX_TAPS];
+            const int m_aux = parse_layer_ids(aux, g.n_layer + 1, raw, Model::MAX_TAPS);
+            m.n_taps = 0;
+            for (int i = 0; i < m_aux; ++i) {
+                if (raw[i] < 1) {
+                    std::fprintf(stderr,
+                                 "radiance: %s: DFlash2 drafter taps aux hidden state 0 "
+                                 "before layer 0\n", QWEN4_KTQ_ARCH_ID);
+                    return RAD_E_UNSUPPORTED;
+                }
+                m.tap_layer[m.n_taps++] = raw[i] - 1;
+            }
+        } else {
+            const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
+            if (!ids) ids = rad_meta_gets(meta, "draft.target_layer_ids", nullptr);
+            m.n_taps = parse_layer_ids(ids, g.n_layer, m.tap_layer, Model::MAX_TAPS);
+        }
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
+        }
+        if (m.pipe.pipe_active() && m.n_taps > 0) {
+            const int64_t split_layer =
+                m.pipe.is_first_stage() ? m.pipe.layer_hi : m.pipe.layer_lo;
+            for (int t = 0; t < m.n_taps; ++t) {
+                if ((int64_t)m.tap_layer[t] + 1 < split_layer)
+                    m.stage0_tap_idx[m.n_stage0_taps++] = t;
+            }
+        }
+    }
+    const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
+    const bool want_df  = m.pipe.is_last_stage() && m.n_taps > 0;
+    const bool mtp_want =
+        m.pipe.is_last_stage() && nextn > 0 && rad_ctx_draft_head(ctx) && m.n_taps == 0;
+    const bool need_kv_full = (n_full > 0) || mtp_want;
+
+    /* ---- KV cache groups (only for layer kinds owned by this stage, plus MTP on last stage). */
     bool rotated_kv = false;
-    if (n_full > 0) {
+    if (need_kv_full) {
         RadKVGroupDecl fd{};
         fd.kind      = RAD_KV_FULL;
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
@@ -1434,43 +1476,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* ---- DFlash2 tap schedule and native MTP flags (needed before token_embd and PipeRelay). */
-    if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
-        const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
-        if (aux) {
-            int raw[Model::MAX_TAPS];
-            const int m_aux = parse_layer_ids(aux, g.n_layer + 1, raw, Model::MAX_TAPS);
-            m.n_taps = 0;
-            for (int i = 0; i < m_aux; ++i) {
-                if (raw[i] < 1) {
-                    std::fprintf(stderr,
-                                 "radiance: %s: DFlash2 drafter taps aux hidden state 0 "
-                                 "before layer 0\n", QWEN4_KTQ_ARCH_ID);
-                    return RAD_E_UNSUPPORTED;
-                }
-                m.tap_layer[m.n_taps++] = raw[i] - 1;
-            }
-        } else {
-            const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
-            if (!ids) ids = rad_meta_gets(meta, "draft.target_layer_ids", nullptr);
-            m.n_taps = parse_layer_ids(ids, g.n_layer, m.tap_layer, Model::MAX_TAPS);
-        }
-        for (int t = 0; t < m.n_taps; ++t) {
-            if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
-        }
-        if (m.pipe.pipe_active() && m.n_taps > 0) {
-            const int64_t split_layer =
-                m.pipe.is_first_stage() ? m.pipe.layer_hi : m.pipe.layer_lo;
-            for (int t = 0; t < m.n_taps; ++t) {
-                if ((int64_t)m.tap_layer[t] + 1 < split_layer)
-                    m.stage0_tap_idx[m.n_stage0_taps++] = t;
-            }
-        }
-    }
-    const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
-    const bool want_df  = m.pipe.is_last_stage() && m.n_taps > 0;
-    const bool want_mtp =
-        m.pipe.is_last_stage() && nextn > 0 && rad_ctx_draft_head(ctx) && m.kv_full && m.n_taps == 0;
+    const bool want_mtp = mtp_want && m.kv_full;
     const bool need_tok = m.pipe.is_first_stage() || want_df || want_mtp;
 
     m.pipe_pack.stream_cols   = HN;
@@ -1583,7 +1589,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.op_tap) return RAD_E_INVAL;
     }
 
-    if (n_full > 0) {
+    if (need_kv_full) {
         m.b_qg     = decl_b(b, nm.f("attn_qg"),   g.act_dtype, {T, g.n_head, 2 * g.head_dim});
         m.b_k      = decl_b(b, nm.f("attn_k"),    g.act_dtype, {T, kv_dim});
         m.b_v      = decl_b(b, nm.f("attn_v"),    g.act_dtype, {T, kv_dim});

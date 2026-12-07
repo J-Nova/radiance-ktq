@@ -3284,7 +3284,7 @@ TEST(qwen4exp_pp2xtp2_dflash2_stage0_stage1_i8a8h_and_ktq_trunk) {
                 sl[(size_t)i] = (int32_t)i;
             }
             int32_t cu[2] = { 0, (int32_t)n_tok }, cl[1] = { 0 }, sq[1] = { (int32_t)n_tok };
-            int32_t bt[16] = {}, sidx[1] = { 0 }, nacc[1] = { 1 };
+            int32_t bt[16] = {}, sidx[1] = { 0 }, sids[1] = { 0 }, nacc[1] = { 1 };
             std::vector<int32_t> oids((size_t)n_tok);
             for (int64_t i = 0; i < n_tok; ++i) oids[(size_t)i] = (int32_t)i;
             std::vector<RadKVGroupBatch> kvb;
@@ -3305,10 +3305,14 @@ TEST(qwen4exp_pp2xtp2_dflash2_stage0_stage1_i8a8h_and_ktq_trunk) {
             b.n_seq = 1;
             b.n_tok = n_tok;
             b.n_out = (draft_pass > 0) ? (n_tok - 1) : (phase == RAD_PHASE_DECODE ? n_tok : 1);
+            b.n_spec = 7;
+            b.n_seq_decode = 1;
+            b.n_tok_decode = (int32_t)n_tok;
             b.max_q_len = (int32_t)n_tok;
             b.max_ctx_len = 0;
             b.token_ids = tids.data();
             b.positions = pos.data();
+            b.seq_ids = sids;
             b.cu_seqlens = cu;
             b.ctx_lens = cl;
             b.num_accepted = nacc;
@@ -3326,6 +3330,7 @@ TEST(qwen4exp_pp2xtp2_dflash2_stage0_stage1_i8a8h_and_ktq_trunk) {
         CHECK_EQ(m0.relay->slot(0)->rows, 8LL);
         CHECK(count_issued(rad_fake::issued_ops(fb0, rc0), "embed_lookup") == 1);
         CHECK(count_issued(rad_fake::issued_ops(fb0, rc0), "logits_gemm") == 0);
+        CHECK_LINT(fb0, &rc0);
 
         const RadCtx rc1 = run_stage_step(fb1, 2, 8, RAD_PHASE_DECODE, 0);
         CHECK(rc1.step_fail.empty());
@@ -3340,6 +3345,7 @@ TEST(qwen4exp_pp2xtp2_dflash2_stage0_stage1_i8a8h_and_ktq_trunk) {
         CHECK(rc1_df_ctx.step_fail.empty());
         const RadCtx rc1_df_q = run_stage_step(fb1, 2, 8, RAD_PHASE_DECODE, 1);
         CHECK(rc1_df_q.step_fail.empty());
+        CHECK_LINT(fb1, &rc1, &rc1_df_ctx, &rc1_df_q);
 
         qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
         qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
@@ -3432,47 +3438,68 @@ TEST(qwen4_pp2xtp2_native_mtp_stage1_only_and_dense_variant) {
         CHECK(bound_blk40);
         check_no_unowned_layer_touches(fb1, 40, 20, 40);
 
-        /* Step MTP history pass on Stage 1. */
-        RadCtx rc_mtp{};
-        rc_mtp.b = &fb1;
-        rc_mtp.rank = 0;
-        rc_mtp.world = 2;
-        rc_mtp.slot_base = 2;
-        int32_t tids[4] = { 1, 2, 3, 4 }, pos[4] = { 0, 1, 2, 3 }, sl[4] = { 0, 1, 2, 3 };
-        int32_t cu[2] = { 0, 4 }, cl[1] = { 0 }, sq[1] = { 4 }, bt[4] = {}, sidx[1] = { 0 };
-        int32_t nacc[1] = { 1 }, oids[4] = { 0, 1, 2, 3 }, doids[1] = { 3 };
-        std::vector<RadKVGroupBatch> kvb;
-        for (size_t gi = 0; gi < fb1.kv_groups.size(); ++gi) {
-            RadKVGroupBatch kb{};
-            kb.group = (rad_kvgroup)(gi + 1);
-            kb.slot_mapping = sl;
-            kb.block_table = bt;
-            kb.block_table_pitch = 4;
-            kb.seqused = sq;
-            kb.state_index = sidx;
-            kb.state_index_pitch = 1;
-            kvb.push_back(kb);
-        }
-        RadBatch bm{};
-        bm.phase = RAD_PHASE_DECODE;
-        bm.draft_pass = -1;
-        bm.n_seq = 1;
-        bm.n_tok = 4;
-        bm.n_out = 4;
-        bm.n_draft_out = 1;
-        bm.max_q_len = 4;
-        bm.max_ctx_len = 0;
-        bm.token_ids = tids;
-        bm.positions = pos;
-        bm.cu_seqlens = cu;
-        bm.ctx_lens = cl;
-        bm.num_accepted = nacc;
-        bm.out_ids = oids;
-        bm.draft_out_ids = doids;
-        bm.kv = kvb.data();
-        bm.n_kv_groups = (int)kvb.size();
-        qwen4exp_ktq::step(&rc_mtp, &bm);
+        /* Step Stage 0 decode, Stage 1 trunk decode, and Stage 1 MTP history pass. */
+        auto run_mtp_stage = [&](RadBuilder& fb, int slot_base, int draft_pass, int n_draft_out) {
+            RadCtx rc{};
+            rc.b = &fb;
+            rc.rank = 0;
+            rc.world = 2;
+            rc.slot_base = slot_base;
+            int32_t tids[4] = { 1, 2, 3, 4 }, pos[4] = { 0, 1, 2, 3 }, sl[4] = { 0, 1, 2, 3 };
+            int32_t cu[2] = { 0, 4 }, cl[1] = { 0 }, sq[1] = { 4 }, bt[4] = {};
+            int32_t sidx[1] = { 0 }, sids[1] = { 0 };
+            int32_t nacc[1] = { 1 }, oids[4] = { 0, 1, 2, 3 }, doids[1] = { 3 };
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(gi + 1);
+                kb.slot_mapping = sl;
+                kb.block_table = bt;
+                kb.block_table_pitch = 4;
+                kb.seqused = sq;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 1;
+                kvb.push_back(kb);
+            }
+            RadBatch bm{};
+            bm.phase = RAD_PHASE_DECODE;
+            bm.draft_pass = draft_pass;
+            bm.n_seq = 1;
+            bm.n_tok = 4;
+            bm.n_out = 4;
+            bm.n_draft_out = n_draft_out;
+            bm.n_spec = 3;
+            bm.n_seq_decode = 1;
+            bm.n_tok_decode = 4;
+            bm.max_q_len = 4;
+            bm.max_ctx_len = 0;
+            bm.token_ids = tids;
+            bm.positions = pos;
+            bm.seq_ids = sids;
+            bm.cu_seqlens = cu;
+            bm.ctx_lens = cl;
+            bm.num_accepted = nacc;
+            bm.out_ids = oids;
+            bm.draft_out_ids = n_draft_out > 0 ? doids : nullptr;
+            bm.kv = kvb.data();
+            bm.n_kv_groups = (int)kvb.size();
+            qwen4exp_ktq::step(&rc, &bm);
+            return rc;
+        };
+
+        const RadCtx rc0 = run_mtp_stage(fb0, 0, 0, 0);
+        CHECK(rc0.step_fail.empty());
+        CHECK_LINT(fb0, &rc0);
+
+        const RadCtx rc1 = run_mtp_stage(fb1, 2, 0, 0);
+        CHECK(rc1.step_fail.empty());
+
+        const RadCtx rc_mtp = run_mtp_stage(fb1, 2, -1, 1);
         CHECK(rc_mtp.step_fail.empty());
+        CHECK_LINT(fb1, &rc1, &rc_mtp);
+
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
 
         /* Stage 1 with max_spec = 0 skips w_tok entirely. */
         RadBuilder fb1_nodraft;
@@ -3687,7 +3714,7 @@ TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
     CHECK(m1.op_tap != 0);
     CHECK(m1.has_tail_tap);
 
-    auto run_step = [&](RadBuilder& fb, int slot_base) {
+    auto run_step = [&](RadBuilder& fb, int slot_base, int draft_pass = 0) {
         const int64_t NT = 8;
         RadCtx rc{};
         rc.b = &fb;
@@ -3701,7 +3728,7 @@ TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
             oids[i] = (int32_t)i;
         }
         int32_t cu[2] = { 0, (int32_t)NT }, cl[1] = { 0 }, sq[1] = { (int32_t)NT };
-        int32_t bt[16] = {}, sidx[1] = { 0 }, nacc[1] = { 1 };
+        int32_t bt[16] = {}, sidx[1] = { 0 }, sids[1] = { 0 }, nacc[1] = { 1 };
         std::vector<RadKVGroupBatch> kvb;
         for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
             RadKVGroupBatch kb{};
@@ -3716,17 +3743,22 @@ TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
         }
         RadBatch b{};
         b.phase = RAD_PHASE_DECODE;
+        b.draft_pass = draft_pass;
         b.n_seq = 1;
         b.n_tok = NT;
-        b.n_out = NT;
+        b.n_out = (draft_pass > 0) ? (NT - 1) : NT;
+        b.n_spec = 7;
+        b.n_seq_decode = 1;
+        b.n_tok_decode = (int32_t)NT;
         b.max_q_len = (int32_t)NT;
         b.max_ctx_len = 0;
         b.token_ids = tids.data();
         b.positions = pos.data();
+        b.seq_ids = sids;
         b.cu_seqlens = cu;
         b.ctx_lens = cl;
         b.num_accepted = nacc;
-        b.out_ids = oids.data();
+        b.out_ids = (draft_pass > 0) ? (oids.data() + 1) : oids.data();
         b.kv = kvb.data();
         b.n_kv_groups = (int)kvb.size();
         qwen4exp_ktq::step(&rc, &b);
@@ -3772,10 +3804,247 @@ TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
     CHECK(saw_s1_tap1);
     CHECK(saw_s1_tap2);
 
+    const RadCtx rc1_df_ctx = run_step(fb1, 2, -1);
+    CHECK(rc1_df_ctx.step_fail.empty());
+    const RadCtx rc1_df_q = run_step(fb1, 2, 1);
+    CHECK(rc1_df_q.step_fail.empty());
+    CHECK_LINT(fb1, &rc1, &rc1_df_ctx, &rc1_df_q);
+
     qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
     qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
     ::unlink(shm_pack.c_str());
     ::unlink(shm_probe.c_str());
+}
+
+/* Regression test: homogeneous start:end splits must only declare KV groups for owned layers
+ * (plus m.kv_full on the last stage when native MTP blk.n_layer needs full-attention KV). */
+TEST(qwen4exp_pp2xtp2_homogeneous_start_end_kv_groups) {
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    g_sync.set("1");
+
+    const std::string shm_path = radtest::tmp_path("qwen4_pp_homog_kv.bin");
+    ::unlink(shm_path.c_str());
+    g_shm.set(shm_path.c_str());
+
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_N_FF_DENSE    = 12288;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    auto all_kv_groups_bound = [&](const RadBuilder& fb) {
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            if (fb.kv_groups[gi].zero) continue;
+            const rad_kvgroup grp = (rad_kvgroup)(gi + 1);
+            bool found = false;
+            for (const auto& bd : fb.binds)
+                if (bd.second == grp) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    };
+
+    auto run_homog_step = [&](RadBuilder& fb, int slot_base, int draft_pass, int n_draft_out) {
+        RadCtx rc{};
+        rc.b = &fb;
+        rc.rank = 0;
+        rc.world = 2;
+        rc.slot_base = slot_base;
+        int32_t tids[4] = { 1, 2, 3, 4 }, pos[4] = { 0, 1, 2, 3 }, sl[4] = { 0, 1, 2, 3 };
+        int32_t cu[2] = { 0, 4 }, cl[1] = { 0 }, sq[1] = { 4 }, bt[4] = {};
+        int32_t sidx[1] = { 0 }, sids[1] = { 0 };
+        int32_t nacc[1] = { 1 }, oids[4] = { 0, 1, 2, 3 }, doids[1] = { 3 };
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = sl;
+            kb.block_table = bt;
+            kb.block_table_pitch = 4;
+            kb.seqused = sq;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.phase = RAD_PHASE_DECODE;
+        b.draft_pass = draft_pass;
+        b.n_seq = 1;
+        b.n_tok = 4;
+        b.n_out = 4;
+        b.n_draft_out = n_draft_out;
+        b.n_spec = 3;
+        b.n_seq_decode = 1;
+        b.n_tok_decode = 4;
+        b.max_q_len = 4;
+        b.max_ctx_len = 0;
+        b.token_ids = tids;
+        b.positions = pos;
+        b.seq_ids = sids;
+        b.cu_seqlens = cu;
+        b.ctx_lens = cl;
+        b.num_accepted = nacc;
+        b.out_ids = oids;
+        b.draft_out_ids = n_draft_out > 0 ? doids : nullptr;
+        b.kv = kvb.data();
+        b.n_kv_groups = (int)kvb.size();
+        qwen4exp_ktq::step(&rc, &b);
+        return rc;
+    };
+
+    /* 1. [linear, linear, full, full]: Stage 0 (0:2) skips kv_full/kv_qsa_tail; Stage 1 (2:4) skips kv_state/kv_conv. */
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types", "[\"linear_attention\", \"linear_attention\", \"full_attention\", \"full_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("indexer_n_heads", "4");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+        g_stage.set("0:2");
+        RadBuilder fb0;
+        RadBuildCtx ctx0 = make_ctx(0, 2, 0);
+        ctx0.slot_base = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+        const auto& m0 = qwen4exp_ktq::g_model[0];
+        CHECK(m0.kv_state != 0);
+        CHECK(m0.kv_conv != 0);
+        CHECK_EQ(m0.kv_full, (rad_kvgroup)0);
+        CHECK_EQ(m0.kv_qsa_tail, (rad_kvgroup)0);
+        CHECK_EQ(m0.b_qg, (rad_buf)0);
+        CHECK_EQ(m0.b_rope_cs, (rad_buf)0);
+        CHECK_EQ(m0.qsaw.qk, (rad_buf)0);
+        CHECK(m0.b_gin != 0);
+        CHECK(all_kv_groups_bound(fb0));
+
+        g_stage.set("2:4");
+        RadBuilder fb1;
+        RadBuildCtx ctx1 = make_ctx(0, 2, 0);
+        ctx1.slot_base = 2;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+        const auto& m1 = qwen4exp_ktq::g_model[2];
+        CHECK_EQ(m1.kv_state, (rad_kvgroup)0);
+        CHECK_EQ(m1.kv_conv, (rad_kvgroup)0);
+        CHECK(m1.kv_full != 0);
+        CHECK_EQ(m1.b_gin, (rad_buf)0);
+        CHECK(m1.b_qg != 0);
+        CHECK(m1.b_rope_cs != 0);
+        CHECK(all_kv_groups_bound(fb1));
+
+        const RadCtx rc0 = run_homog_step(fb0, 0, 0, 0);
+        CHECK(rc0.step_fail.empty());
+        CHECK_LINT(fb0, &rc0);
+
+        const RadCtx rc1 = run_homog_step(fb1, 2, 0, 0);
+        CHECK(rc1.step_fail.empty());
+        CHECK_LINT(fb1, &rc1);
+
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
+        ::unlink(shm_path.c_str());
+    }
+
+    /* 2. [full, full, linear, linear] with MTP blk.4: Stage 1 (2:4) declares kv_full for MTP. */
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types", "[\"full_attention\", \"full_attention\", \"linear_attention\", \"linear_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("indexer_n_heads", "4");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        mv.add("mtp_num_hidden_layers", "1");
+        const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+        g_stage.set("0:2");
+        RadBuilder fb0;
+        RadBuildCtx ctx0 = make_ctx(0, 2, 3);
+        ctx0.slot_base = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+        const auto& m0 = qwen4exp_ktq::g_model[0];
+        CHECK_EQ(m0.kv_state, (rad_kvgroup)0);
+        CHECK_EQ(m0.kv_conv, (rad_kvgroup)0);
+        CHECK(m0.kv_full != 0);
+        CHECK(!m0.have_mtp);
+        CHECK(all_kv_groups_bound(fb0));
+
+        g_stage.set("2:4");
+        RadBuilder fb1;
+        RadBuildCtx ctx1 = make_ctx(0, 2, 3);
+        ctx1.slot_base = 2;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+        const auto& m1 = qwen4exp_ktq::g_model[2];
+        CHECK(m1.kv_state != 0);
+        CHECK(m1.kv_conv != 0);
+        CHECK(m1.kv_full != 0);
+        CHECK(m1.kv_qsa_tail != 0);
+        CHECK(m1.have_mtp);
+        CHECK(m1.b_qg != 0);
+        CHECK(m1.b_rope_cs != 0);
+        CHECK(m1.b_gin != 0);
+        bool bound_blk4 = false, bound_blk4_qsa = false;
+        for (const auto& bd : fb1.binds) {
+            if (bd.first == 4 && bd.second == m1.kv_full) bound_blk4 = true;
+            if (bd.first == 4 && bd.second == m1.kv_qsa_tail) bound_blk4_qsa = true;
+        }
+        CHECK(bound_blk4);
+        CHECK(bound_blk4_qsa);
+        CHECK(all_kv_groups_bound(fb1));
+
+        const RadCtx rc0 = run_homog_step(fb0, 0, 0, 0);
+        CHECK(rc0.step_fail.empty());
+        CHECK_LINT(fb0, &rc0);
+
+        const RadCtx rc1 = run_homog_step(fb1, 2, 0, 0);
+        CHECK(rc1.step_fail.empty());
+
+        const RadCtx rc_mtp = run_homog_step(fb1, 2, -1, 1);
+        CHECK(rc_mtp.step_fail.empty());
+        CHECK_LINT(fb1, &rc1, &rc_mtp);
+
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
+        ::unlink(shm_path.c_str());
+    }
 }
 
 RAD_TEST_MAIN()
