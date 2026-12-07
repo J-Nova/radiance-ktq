@@ -256,9 +256,12 @@ struct RateFrac {
       const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
       unsigned st[4];
       if constexpr (MODE == 2) {
+        // For m=86..126, off[1] <= 16 and off[2] <= 8 across all 32 lanes (off+16 <= 32), so st[1] and st[2]
+        // extract directly from lo via single-instruction v_bfe_u32 without waiting on hi or 0xFFFF masks.
         const unsigned hi = __builtin_amdgcn_alignbit(w[0], w[1], shift[r]);
-#pragma unroll
-        for (int i = 0; i < 3; i++) st[i] = __builtin_amdgcn_alignbit(hi, lo, off[r][i]) & 0xFFFFu;
+        st[0] = __builtin_amdgcn_ubfe(__builtin_amdgcn_alignbit(hi, lo, off[r][0]), 0, 16);
+        st[1] = __builtin_amdgcn_ubfe(lo, off[r][1], 16);
+        st[2] = __builtin_amdgcn_ubfe(lo, off[r][2], 16);
       } else {
 #pragma unroll
         for (int i = 0; i < 3; i++) st[i] = __builtin_amdgcn_ubfe(lo, off[r][i], 16);
