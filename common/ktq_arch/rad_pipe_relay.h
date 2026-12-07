@@ -17,11 +17,13 @@
 #include <rad_runtime.h>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <condition_variable>
@@ -323,19 +325,28 @@ struct PipeRelay {
             std::snprintf(why, sizeof why, "cannot open %s", path);
             return RAD_E_IO;
         }
+        while (::flock(fd, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            std::snprintf(why, sizeof why, "cannot lock %s", path);
+            return RAD_E_IO;
+        }
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
+            ::flock(fd, LOCK_UN);
             ::close(fd);
             std::snprintf(why, sizeof why, "cannot stat %s", path);
             return RAD_E_IO;
         }
         if (st.st_size == 0) {
             if (::ftruncate(fd, (off_t)bytes) != 0) {
+                ::flock(fd, LOCK_UN);
                 ::close(fd);
                 std::snprintf(why, sizeof why, "cannot size %s", path);
                 return RAD_E_IO;
             }
         } else if ((size_t)st.st_size != bytes) {
+            bool can_resize = true;
             if (st.st_size >= (off_t)sizeof(Header)) {
                 Header existing{};
                 const ssize_t nread = ::pread(fd, &existing, sizeof(existing), 0);
@@ -344,6 +355,7 @@ struct PipeRelay {
                         existing.rowb != (uint64_t)rowb || existing.max_rows != (uint64_t)max_rows ||
                         existing.slot_bytes != (uint64_t)slot_bytes ||
                         existing.readers != (uint64_t)kReaders) {
+                        ::flock(fd, LOCK_UN);
                         ::close(fd);
                         std::snprintf(why, sizeof why,
                                       "%s holds another layout (ring %llu, row %llu, rows %llu)",
@@ -352,9 +364,11 @@ struct PipeRelay {
                                       (unsigned long long)existing.max_rows);
                         return RAD_E_STATE;
                     }
+                    can_resize = (st.st_size < (off_t)bytes);
                 }
             }
-            if (::ftruncate(fd, (off_t)bytes) != 0) {
+            if (can_resize && ::ftruncate(fd, (off_t)bytes) != 0) {
+                ::flock(fd, LOCK_UN);
                 ::close(fd);
                 std::snprintf(why, sizeof why, "cannot resize %s", path);
                 return RAD_E_IO;
@@ -362,8 +376,9 @@ struct PipeRelay {
         }
 
         void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        ::close(fd);
         if (m == MAP_FAILED) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
             std::snprintf(why, sizeof why, "cannot map %s", path);
             return RAD_E_IO;
         }
@@ -385,10 +400,14 @@ struct PipeRelay {
                           path, (unsigned long long)hdr->ring, (unsigned long long)hdr->rowb,
                           (unsigned long long)hdr->max_rows);
             ::munmap(m, bytes);
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
             bytes = 0;
             return RAD_E_STATE;
         }
 
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
         base = (uint8_t*)m;
         h    = hdr;
         return RAD_OK;
@@ -628,11 +647,14 @@ inline bool pipe_produce(RadCtx* c, PipeRelay& r, int stage, int rank, rad_buf s
                              (unsigned long long)k, err ? err : "");
             return false;
         }
-        if (q == 1) {
+        const uint64_t qd = r.queued.load(std::memory_order_acquire);
+        const uint64_t fr = r.freed.load(std::memory_order_acquire);
+        if (q == 1 && qd == fr && fr == k) {
             std::memcpy(r.data(k), r.pin_slot(k), nbytes);
             s->rows = T;
             __atomic_store_n(&s->ready, k + 1, __ATOMIC_RELEASE);
             r.freed.store(k + 1, std::memory_order_release);
+            r.queued.store(k + 1, std::memory_order_release);
             if (pipe_debug()) {
                 std::fprintf(stderr,
                              "PP pipe: stage %d rank %d gives piece %llu (%lld rows) from its step "
