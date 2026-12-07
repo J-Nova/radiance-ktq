@@ -403,7 +403,8 @@ extern "C" int ktqi_moe_units_prep_go(const KtqiMoe* a, void* stream) {
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
   const bool can_dot = a->moe_mode == KTQI_MOE_MODE_AUTO || a->moe_mode == KTQI_MOE_MODE_DOT;
   const bool use_i8 = a->moe_mode == KTQI_MOE_MODE_AUTO || a->moe_mode == KTQI_MOE_MODE_I8;
-  const bool skip_prep = !rot && a->h_a8 != 0 && a->moe_mode == KTQI_MOE_MODE_I8;
+  const bool skip_prep = (!rot && a->h_a8 != 0 && a->moe_mode == KTQI_MOE_MODE_I8) ||
+                         (decode && (gate_up || up) && a->moe_mode == KTQI_MOE_MODE_F16);
   const bool need_prep = !skip_prep && (can_dot || use_i8 || rot);
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
   if (decode && !need_prep) return RAD_OK;
@@ -432,11 +433,12 @@ extern "C" int ktqi_moe_units_prep_go(const KtqiMoe* a, void* stream) {
 // 8, then up's 8); MT 16-row tiles of the unit's rows [rc, r1).
 template <class R, int NPW, int MATS, int MT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false>
 static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
-                                                int m, bool rot_in, int unit_id = 0, int ksn = 1,
+                                                int m, bool rot_in, uint32_t inv_k = 0u, int unit_id = 0, int ksn = 1,
                                                 float* kpart = nullptr, unsigned* kctr = nullptr) {
   static_assert(!KS || MT == 1, "moe_pass K-split is decode (MT=1) only");
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
+  constexpr bool FUSE_ROT = (MT == 1 && TOK_X);
   constexpr int PF = (MT == 1) ? 3 : KTQI_MOE_PF;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
@@ -484,8 +486,6 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 
   const __amdgpu_buffer_rsrc_t wrs =
       __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr(wexp), (short)0, 0x7fffffff, 0x31004000);
-  const __amdgpu_buffer_rsrc_t ars =
-      __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
   const unsigned bso = (unsigned)(((size_t)ks0 * ntiles + nt0) * WORDS * 4);
   [[maybe_unused]] const unsigned bwm = 4u * (unsigned)plan.woff[0][0];
   [[maybe_unused]] const unsigned bw0 = 4u * (unsigned)plan.woff[0][1];
@@ -497,7 +497,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   v8h svp[epi_opw<NPW, MATS>()][MATS];
   svh_early<NPW, MATS>(w, col_local, lane, cb, svp);
 
-#define MOE_LOAD(ks, W_, A_)                                                       \
+#define MOE_LOAD_W(ks, W_)                                                           \
   do {                                                                               \
     const unsigned so_ = bso + (unsigned)(ks) * (unsigned)kbytes;                    \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
@@ -516,6 +516,64 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
           }                                                                          \
       }                                                                              \
     }                                                                                \
+  } while (0)
+
+  if constexpr (FUSE_ROT) {
+    // Fuse rotate128 cooperatively into double-buffered LDS (2 stages x MATS x 16 x 132 halfs <= 16,896 B <= smem 20,480 B).
+    // Eliminates ktqi_moe_prep_kernel and p.xr global memory round-trips for decode gate_up / up.
+    constexpr int kFusedStr = 132;
+    constexpr int kMatHalfs = 16 * kFusedStr;
+    constexpr int kStageHalfs = MATS * kMatHalfs;
+    const int nkb_s = kb1 - kb0;
+    const int nrows = r1 - rc;
+    const int w_mat = wave & 3;
+    const int lrow = in_run[0] ? nl : 0;
+    typedef const __attribute__((address_space(1))) v2u* gv2;
+    const gu8 xb = (gu8)ktqi_uniform_ptr(p.x);
+    const gu8 suh_ptr = (gu8)(const unsigned char*)ktqi_uniform_ptr(mat ? w.suh1 : w.suh);
+    auto stage_rot = [&](int kb, int st) {
+      _Float16* const dst_mat = ((_Float16*)lds) + st * kStageHalfs + mat * kMatHalfs;
+      const v2u sv = *(gv2)(suh_ptr + (size_t)(kb * 128 + 4 * lane) * 2);
+      for (int bi = w_mat; bi < nrows; bi += 4) {
+        const int bt = sorted[rc + bi];
+        v2u o = (v2u)(0u);
+        if (bt >= 0) {
+          const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
+          const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + kb * 128 + 4 * lane) * 2);
+          o = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+        }
+        *(v2u*)(dst_mat + bi * kFusedStr + 4 * lane) = o;
+      }
+    };
+    unsigned wb[2][NPW][2][NW];
+    stage_rot(kb0, 0);
+    MOE_LOAD_W(0, wb[0]);
+    if (1 < kps) MOE_LOAD_W(1, wb[1]);
+    lds_barrier();
+    for (int g = 0; g < nkb_s; g++) {
+      const int cur = g & 1, nxt = cur ^ 1;
+      const _Float16* const src_row = ((const _Float16*)lds) + cur * kStageHalfs + mat * kMatHalfs + lrow * kFusedStr;
+      if (g + 1 < nkb_s) stage_rot(kb0 + g + 1, nxt);
+#pragma unroll
+      for (int u = 0; u < 8; u++) {
+        const int ks = g * 8 + u;
+        const v8h af = frag_lds(src_row + u * 16 + 4 * h);
+        v8h wf[NPW];
+#pragma unroll
+        for (int j = 0; j < NPW; j++) wf[j] = plan.decode(wb[u & 1][j]);
+        if (ks + 2 < kps) MOE_LOAD_W(ks + 2, wb[u & 1]);
+#pragma unroll
+        for (int j = 0; j < NPW; j++) acc[0][j] = mma(wf[j], af, acc[0][j]);
+      }
+      if (g + 1 < nkb_s) lds_barrier();
+    }
+    lds_barrier();
+  } else {
+    const __amdgpu_buffer_rsrc_t ars =
+        __builtin_amdgcn_make_buffer_rsrc((void*)ktqi_uniform_ptr((const void*)abase), (short)0, 0x7fffffff, 0x31004000);
+#define MOE_LOAD(ks, W_, A_)                                                         \
+  do {                                                                               \
+    MOE_LOAD_W(ks, W_);                                                              \
     _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
       const v2u x0_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t], (unsigned)(ks) * 32u, 0);       \
       const v2u x1_ = __builtin_amdgcn_raw_buffer_load_b64(ars, avo[t] + 16u, (unsigned)(ks) * 32u, 0); \
@@ -523,7 +581,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
       A_[t] = __builtin_bit_cast(v8h, x4_);                                          \
     }                                                                                \
   } while (0)
-#define MOE_COMPUTE(W_, A_)                                                        \
+#define MOE_COMPUTE(W_, A_)                                                          \
   do {                                                                               \
     _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
       const v8h wf = plan.decode(W_[j]);   /* THE CODEBOOK HOOK */                   \
@@ -531,25 +589,27 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     }                                                                                \
   } while (0)
 
-  // The loads are unconditional (the step index clamps to the last one).
-  unsigned wb[PF][NPW][2][NW];
-  v8h ab[PF][MT];
+    // The loads are unconditional (the step index clamps to the last one).
+    unsigned wb[PF][NPW][2][NW];
+    v8h ab[PF][MT];
 #pragma unroll
-  for (int u = 0; u < PF - 1; u++) MOE_LOAD(u < kps ? u : kps - 1, wb[u], ab[u]);
-  int ks = 0;
-  for (; ks + PF <= kps; ks += PF) {
+    for (int u = 0; u < PF - 1; u++) MOE_LOAD(u < kps ? u : kps - 1, wb[u], ab[u]);
+    int ks = 0;
+    for (; ks + PF <= kps; ks += PF) {
 #pragma unroll
-    for (int u = 0; u < PF; u++) {
-      const int ls = ks + u + PF - 1 < kps ? ks + u + PF - 1 : kps - 1;
-      MOE_LOAD(ls, wb[(u + PF - 1) % PF], ab[(u + PF - 1) % PF]);
-      MOE_COMPUTE(wb[u], ab[u]);
+      for (int u = 0; u < PF; u++) {
+        const int ls = ks + u + PF - 1 < kps ? ks + u + PF - 1 : kps - 1;
+        MOE_LOAD(ls, wb[(u + PF - 1) % PF], ab[(u + PF - 1) % PF]);
+        MOE_COMPUTE(wb[u], ab[u]);
+      }
     }
-  }
 #pragma unroll
-  for (int u = 0; u < PF - 1; u++)
-    if (ks + u < kps) MOE_COMPUTE(wb[u], ab[u]);
+    for (int u = 0; u < PF - 1; u++)
+      if (ks + u < kps) MOE_COMPUTE(wb[u], ab[u]);
 #undef MOE_LOAD
 #undef MOE_COMPUTE
+  }
+#undef MOE_LOAD_W
 
   if constexpr (KS) {
     // Deterministic K-split reduction: each slice writes MATS * 16 * 128 floats to kpart; the last
@@ -618,7 +678,7 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
   if (can_dot && (r1 - rc) <= KTQI_MOE_DOT_ROWS) return;
   const Planes w = planes_of(p, e);
   moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m, q.rot != 0,
-                                               u, q.q.ksn, q.q.part, q.q.kctr);
+                                               q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
 }
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false>
