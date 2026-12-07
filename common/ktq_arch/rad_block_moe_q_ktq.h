@@ -613,7 +613,7 @@ struct MoeQKTQ {
     /* Shared KTQ expert bank (ktqi_moe_bank.h): rates, codebooks, parity weight tables, ops. */
     KtqiMoeBank ktq_bank{};
     rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
-    int declare_ktqi(RadBuilder* b, Names& nm, int l);
+    int declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg);
     void issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
     /* bf16, GGUF-block and KTQ experts all read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml || c.expert_ktqi; }
@@ -989,11 +989,35 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         (long long)c.n_ff_exp, (long long)g.n_embd, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
                 return RAD_E_INVAL;
             }
+            std::vector<int64_t> reg_probe;
+            reg_probe.reserve((size_t)ne);
+            for (int64_t e = 0; e < ne; ++e) {
+                RadEncoding enc[2]{};
+                int fe[2];
+                const char* names[2];
+                fmt_of(e, enc, fe, names);
+                if (fe[0] == 3 && fe[1] == 3) {
+                    prot.push_back(e);
+                    continue;
+                }
+                if (fe[0] == 3 || fe[1] == 3) {
+                    const int i = fe[0] == 3 ? 0 : 1;
+                    fprintf(stderr, "radiance: '%s' is plain bf16 while the expert's other projection is not; "
+                                    "only a whole expert kept plain bf16 is served beside KTQ experts\n",
+                            names[i]);
+                    return RAD_E_DTYPE;
+                }
+                reg_probe.push_back(e);
+            }
+            if (reg_probe.empty()) {
+                fprintf(stderr, "radiance: layer %d has no KTQ experts left after protected bf16 experts\n", l);
+                return RAD_E_DTYPE;
+            }
             const bool ep_probe = c.n_expert != c.n_expert_all;
             if (!ep_probe && g.world > 1 && c.n_ff_exp > INT64_MAX / g.world) return RAD_E_INVAL;
             const int64_t F_full = ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world;
-            RAD_ARCH_TRY(ktq_bank.probe(b, nm, l, ne, g.n_embd, F_full, c.ungated != 0,
-                                         [this](int64_t e) { return gid(e); }));
+            RAD_ARCH_TRY(ktq_bank.probe(b, nm, l, (int64_t)reg_probe.size(), g.n_embd, F_full, c.ungated != 0,
+                                         [this, &reg_probe](int64_t i) { return gid(reg_probe[(size_t)i]); }));
         } else {
         for (int64_t e = 0; e < ne; ++e) {
             RadEncoding enc[2]{};
@@ -1024,7 +1048,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               (fmt[1] != 11 || enc[1].plane[0].dtype == fenc[1].plane[0].dtype);
             if (same) continue;
             /* A whole expert kept bf16 is served beside quantised ones, not beside llama.cpp's
-             * blocks or KTQ experts: those are one table of whole experts already. */
+             * blocks: those are one table of whole experts already (KTQ experts are handled above). */
             if (want != 3 && want != 13 && want != 15 && fe[0] == 3 && fe[1] == 3) {
                 prot.push_back(e); continue;
             }
@@ -1329,7 +1353,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     };
     const bool rot = c.expert_rot != 0;
     if (c.expert_ktqi) {
-        RAD_ARCH_TRY(declare_ktqi(b, nm, l));
+        RAD_ARCH_TRY(declare_ktqi(b, nm, l, reg));
     } else if (act_bf16()) {
         /* ---- Plain bf16 experts: one table per projection of whole experts in expert order
          * (`moe_gemm`, expert e at entry e), so the two loops must not be merged. Each expert is
@@ -1587,19 +1611,23 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                           tab.data(), (int)tab.size());
         op_dn = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
-    /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
-     * expert slots: each container expert unit has a fixed size and these are four times larger, so
-     * they are static and resident with the router. One run per projection, a table of
-     * `prot.size()`; the GEMMs take the trailing offsets, the rows the quantised down GEMM left
-     * zero.
+    }
+    /* ---- The protected experts' own GEMM pair. Shared by quantised and KTQ routed layers. Their
+     * weights belong to the layer group, not to expert slots: each container expert unit has a
+     * fixed size and these are larger, so they are static and resident with the router. One run
+     * per projection, a table of `prot.size()`; the GEMMs take the trailing offsets, the rows the
+     * quantised or KTQ down GEMM left zero.
      *
      * When every rank holds a slice of every expert, it holds a slice of these too. A bf16 expert
      * has no scale blocks, so the slice is even where possible (rank r takes intermediate units
      * [r*w, (r+1)*w)), and the all-reduce sums the partials as for the other experts. */
     if (!prot.empty()) {
         const int64_t np = (int64_t)prot.size();
+        const bool shard_w = !ep && g.world > 1;
         int64_t wp = c.n_ff_exp;
-        int     psh_row = RAD_SHARD_NONE, psh_col = RAD_SHARD_NONE, pparts = 0;
+        int     psh_row = shard_w ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        int     psh_col = shard_w ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        int     pparts  = (shard_w && !c.ungated) ? 2 : 0;
         /* This rank's range within one plain expert, in model numbering; `phi` 0 is the even split,
          * which the loader divides itself. */
         int64_t plo = 0, phi = 0;
@@ -1616,7 +1644,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
              * the plain even split with no span. */
             psh_row = RAD_SHARD_ROW;
             psh_col = RAD_SHARD_COL;
-            pparts  = (int)gu;
+            pparts  = c.ungated ? 0 : 2;
             if (full % g.world == 0 && (full / g.world) % 64 == 0) {
                 wp = full / g.world;
             } else if (full % 64 || full / 64 < g.world) {
@@ -1665,7 +1693,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.h.x, w.sorted, w.eoff}, {b_pgu});
         Geom gx = g;
         gx.w_bf16 = true;
-        RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, gact, c.rows * c.top_k, true,
+        const char* const pgact = (!c.ungated && c.glu && *c.glu) ? c.glu : gact;
+        RAD_ARCH_TRY(gq_prot.declare(b, gx, b_pgu, pff, wp, pgact, c.rows * c.top_k, true,
                                      false, c.swiglu_limit, c.swiglu_step != 0));
         op_pdn = rw(b, rad_decl_op(b, "moe_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", g.n_embd),
@@ -1675,7 +1704,11 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            w_pdn.data(), (int)np),
                     {pff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_pgu || !op_pdn) return RAD_E_INVAL;
-    }
+        if (c.expert_ktqi) {
+            rad_note(b, "layer %d: %lld protected bf16 expert(s) beside %lld KTQ experts (%s)",
+                     l, (long long)np, (long long)n_reg,
+                     shard_w ? "width-sharded" : "whole");
+        }
     }
     /* ---- the calibration tap, declared after the routed arm. Its PERSIST buffers would not be
      * aliased anyway, but declaration order is the buffer plan, so keep it last. */
@@ -2144,24 +2177,24 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  *      on all ranks and matches route_report's n_expert_all counts.
  *   3. weight_file_direct() in planner.cpp returns false for sharded weights at world > 1 (and for non-identity
  *      ktqi records), so Tier::SSD (--weights-disk-tier) stays unsupported, the same as EP. */
-inline int MoeQKTQ::declare_ktqi(RadBuilder* b, Names& nm, int l) {
+inline int MoeQKTQ::declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg) {
     const bool ep = c.n_expert != c.n_expert_all;
     if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
         fprintf(stderr, "radiance: layer %d's KTQ experts require even width shards or whole experts; "
                         "uneven column slices are unsupported\n", l);
         return RAD_E_UNSUPPORTED;
     }
-    if (!prot.empty() || c.calib || c.expert_rot || c.expert_w4) {
-        fprintf(stderr, "radiance: layer %d: KTQ experts take no protected bf16 experts, calibration tap or "
+    if (c.calib || c.expert_rot || c.expert_w4) {
+        fprintf(stderr, "radiance: layer %d: KTQ experts take no calibration tap or "
                         "rotated/four-bit form\n", l);
         return RAD_E_UNSUPPORTED;
     }
     b_xih = decl_b(b, nm.f("blk.%d.moe_ktqi_h", l), RAD_F16, {c.rows * c.top_k, c.n_ff_exp});
     if (!b_xih) return RAD_E_INVAL;
     const int rc = ktq_bank.declare(
-        b, nm, l, g.world, ep, c.n_expert, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
-        c.swiglu_limit, c.glu, [this](int64_t e) { return gid(e); }, w.h.x, w.sorted, w.eoff,
-        b_xih, w.edn);
+        b, nm, l, g.world, ep, n_reg, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
+        c.swiglu_limit, c.glu, [this, &reg](int64_t s) { return gid(reg[(size_t)s]); }, w.h.x,
+        w.sorted, w.eoff, b_xih, w.edn);
     if (rc != RAD_OK) return rc;
     op_gu = ktq_bank.op_gu;
     op_dn = ktq_bank.op_dn;
@@ -2171,7 +2204,7 @@ inline int MoeQKTQ::declare_ktqi(RadBuilder* b, Names& nm, int l) {
 /* One KTQ op over this rank's tables, each operand where ktqi_moe_positions() puts it. */
 inline void MoeQKTQ::issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
                                RadOperand out) const {
-    ktq_bank.issue(c_, op_h, op, c.n_expert, c.top_k, rows, in, w.sorted, w.eoff, out);
+    ktq_bank.issue(c_, op_h, op, n_reg, c.top_k, rows, in, w.sorted, w.eoff, out);
 }
 
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
