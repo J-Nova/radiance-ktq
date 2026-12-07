@@ -768,9 +768,11 @@ static void test_multimode_suite() {
                 fail(s);
             }
         }
-        // Cross-check auto vs i8 when auto routes to i8, and auto vs f16 when auto routes to f16.
-        const bool auto_uses_a8 = (c.rt.T > (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) &&
-                                  (c.W >= 1024 ? c.rt.T >= 512 : c.rt.T >= 128);
+        // Cross-check auto vs i8/dot when auto uses a8 (sparse W > 512 or dense I8), else auto vs f16.
+        const bool sparse_wide_auto = (c.rt.T <= (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) && (c.W > 512);
+        const bool auto_uses_a8 = sparse_wide_auto ||
+                                  ((c.rt.T > (int64_t)KTQI_MOE_DOT_ROWS * c.rt.n_expert) &&
+                                   (c.W >= 1024 ? c.rt.T >= 512 : c.rt.T >= 128));
         if (auto_uses_a8 && i8_differs_from_f16 && m_a[0].rc == RAD_OK && m_a[2].rc == RAD_OK &&
             m_b[0].rc == RAD_OK && m_b[2].rc == RAD_OK) {
             const Err ah = cmp(m_a[0].h, m_a[2].h, c, c.W, false);

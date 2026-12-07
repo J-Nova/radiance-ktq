@@ -1798,8 +1798,10 @@ static void test_moe_qwen4_dispatch(void) {
           "R: small-expert dense T=32 (< 128) picks F16");
     check(ktqi_moe_auto_pick_for_test(256, 128, 8, 72) == KTQI_MOE_MODE_I8,
           "R: small-expert dense fractional T=128 picks I8");
-    check(ktqi_moe_auto_pick_for_test(1536, 256, 256, 56) == KTQI_MOE_MODE_F16,
-          "R: W=1536 sparse T=256 (<= 2*256) picks F16");
+    check(ktqi_moe_auto_pick_for_test(1536, 256, 256, 56) == KTQI_MOE_MODE_AUTO,
+          "R: W=1536 sparse T=256 (<= 2*256, W_moe > 512) keeps AUTO");
+    check(ktqi_moe_auto_pick_for_test(768, 64, 256, 64) == KTQI_MOE_MODE_AUTO,
+          "R: W=768 sparse T=64 (<= 2*256, W_moe > 512) keeps AUTO");
     check(ktqi_moe_auto_pick_for_test(1536, 1024, 256, 56) == KTQI_MOE_MODE_I8,
           "R: W=1536 dense fractional T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32, 64) == KTQI_MOE_MODE_F16,
