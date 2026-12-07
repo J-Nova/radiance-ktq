@@ -47,7 +47,7 @@ jobs:
 
   host-build:
     name: Host Build and CTest (Radiance v2.6.0 ABI 48, HIP=OFF)
-    runs-on: codeberg-small
+    runs-on: codeberg-medium
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,11 +85,14 @@ jobs:
           cp -a /tmp/radiance-cfg/CMakeFiles/Export/*/radianceTargets.cmake \
                 /tmp/radiance-sdk/lib/cmake/radiance/
 
-      - name: Configure, build, and run host CTests (HIP=OFF)
+      - name: Configure and build (HIP=OFF)
         run: |
           cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
             -DKTQ_BUILD_HIP=OFF
           cmake --build build-host -j"$(nproc)"
-          ctest --test-dir build-host -L host --output-on-failure
+
+      - name: Run host CTests
+        run: |
+          ctest --test-dir build-host -L host --output-on-failure -j"$(nproc)"
