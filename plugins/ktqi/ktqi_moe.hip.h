@@ -533,6 +533,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     const gu8 xb = (gu8)ktqi_uniform_ptr(p.x);
     const gu8 suh_ptr = (gu8)(const unsigned char*)ktqi_uniform_ptr(mat ? w.suh1 : w.suh);
     auto stage_rot = [&](int kb, int st) {
+      if (w_mat >= nrows) return;
       _Float16* const dst_mat = ((_Float16*)lds) + st * kStageHalfs + mat * kMatHalfs;
       const v2u sv = *(gv2)(suh_ptr + (size_t)(kb * 128 + 4 * lane) * 2);
       for (int bi = w_mat; bi < nrows; bi += 4) {
@@ -555,7 +556,18 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     for (int g = 0; g < nkb_s; g++) {
       const int cur = g & 1, nxt = cur ^ 1;
       const _Float16* const src_row = ((const _Float16*)lds) + cur * kStageHalfs + mat * kMatHalfs + lrow * 128;
-      if (g + 1 < nkb_s) stage_rot(kb0 + g + 1, nxt);
+      // Prefetch next 128-K block's suh + first row's x into VGPRs so global latency hides behind all 8 WMMA steps.
+      v2u nxv = (v2u)(0u), nsv = (v2u)(0u);
+      int nbt = -1;
+      if (g + 1 < nkb_s && w_mat < nrows) {
+        const int nkb_i = kb0 + g + 1;
+        nsv = *(gv2)(suh_ptr + (size_t)(nkb_i * 128 + 4 * lane) * 2);
+        nbt = sorted[rc + w_mat];
+        if (nbt >= 0) {
+          const int xrow = (int)min(moe_slot_token((uint32_t)nbt, inv_k), (uint32_t)(p.n_tok - 1));
+          nxv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + nkb_i * 128 + 4 * lane) * 2);
+        }
+      }
 #pragma unroll
       for (int u = 0; u < 8; u++) {
         const int ks = g * 8 + u;
@@ -570,7 +582,25 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 #pragma unroll
         for (int j = 0; j < NPW; j++) acc[0][j] = mma(wf[j], af, acc[0][j]);
       }
-      if (g + 1 < nkb_s) lds_barrier();
+      if (g + 1 < nkb_s) {
+        if (w_mat < nrows) {
+          const int nkb_i = kb0 + g + 1;
+          _Float16* const dst_mat = ((_Float16*)lds) + nxt * kStageHalfs + mat * kMatHalfs;
+          const v2u o0 = nbt >= 0 ? rotate128_math(nxv, nsv, p.x_bf16 == 0, lane) : (v2u)(0u);
+          *(v2u*)(dst_mat + w_mat * 128 + 4 * (lane ^ ((w_mat & 15) << 1))) = o0;
+          for (int bi = w_mat + 4; bi < nrows; bi += 4) {
+            const int bt = sorted[rc + bi];
+            v2u o = (v2u)(0u);
+            if (bt >= 0) {
+              const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
+              const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + nkb_i * 128 + 4 * lane) * 2);
+              o = rotate128_math(xv, nsv, p.x_bf16 == 0, lane);
+            }
+            *(v2u*)(dst_mat + bi * 128 + 4 * (lane ^ ((bi & 15) << 1))) = o;
+          }
+        }
+        lds_barrier();
+      }
     }
     lds_barrier();
   } else {
