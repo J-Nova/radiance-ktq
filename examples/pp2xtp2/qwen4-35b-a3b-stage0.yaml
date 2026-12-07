@@ -1,0 +1,35 @@
+# Qwen/Qwen4-35B-A3B KTQ PP2xTP2 Stage 0 (layers 0..19) on 2x RDNA 4
+# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+#
+# Run Stage 0 (GPUs 0,1) alongside qwen4-35b-a3b-stage1.yaml (GPUs 2,3):
+#   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage0.yaml
+#
+# Notes:
+#   - Uses DFlash2 (`num-speculative-tokens: 7`, block 8 <= PipeTokens::kDraft = 8).
+#   - Unmodified pp2xtp2 core does not forward serial MTP (`RAD_DRAFT_SERIAL`); set
+#     `num-speculative-tokens: 0` on both stages if serving an MTP-only container.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+
+models:
+  qwen4-35b-a3b-ktq:
+    model: /path/to/qwen4-35b-a3b-ktq.rad
+    tp: 2
+    p2p: on
+    tp-wire: exact
+    max-model-len: 1048576
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    ngram-placement: ram
+    num-speculative-tokens: 7
+    draft-coupling: on
+    draft-short-from: 4
+    draft-window: adaptive
+    draft-verify: traversal
+    draft-depth0: on

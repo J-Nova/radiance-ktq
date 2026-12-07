@@ -1,0 +1,29 @@
+# Gemma 4 26B-A4B MoE KTQ (or EXL3-V3) PP2xTP2 Stage 0 (layers 0..14) on 2x RDNA 4
+# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+#
+# Run Stage 0 (GPUs 0,1) alongside gemma4-26b-a4b-stage1.yaml (GPUs 2,3):
+#   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/pp2xtp2/gemma4-26b-a4b-stage0.yaml
+#
+# Notes:
+#   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
+#   - DFlash1 keeps `draft-coupling` unset and `num-speculative-tokens: 7` (<= PipeTokens::kDraft = 8).
+#   - Set `num-speculative-tokens: 0` on both stages if serving without a DFlash drafter.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  gemma4-26b-a4b-ktq:
+    model: /path/to/gemma-4-26b-a4b-exl3.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    max-model-len: 262144
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    num-speculative-tokens: 7
+    draft-window: adaptive
