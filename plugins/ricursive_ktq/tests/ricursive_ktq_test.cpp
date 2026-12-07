@@ -1772,7 +1772,16 @@ void test_r063_dflash2_consolidation_and_fusions() {
     std::printf("[TEST] r0.6.3 DFlash2 consolidation (BF16 rerank, RADIANCE_DF2_REPL, "
                 "gemm_nt_q_multi, dflash_conv fusions)...\n");
 
-    const RadEncoding mx = rad_enc_affine(RAD_F4E2M1, RAD_E8M0, 1, 32);
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
 
     /* 1. Pure BF16 trunk + DFlash2 reuses trunk BF16 output.weight for logit_rerank (TP1 & TP2). */
     for (int world : { 1, 2 }) {
