@@ -898,8 +898,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 32);
     dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
     if (ctx->draft_tree != 0) {
-        fprintf(stderr, "radiance: ricursive_ktq: --draft-tree is unsupported\n");
-        return RAD_E_UNSUPPORTED;
+        if (!ctx->draft_coupling) {
+            fprintf(stderr, "radiance: ricursive_ktq: --draft-tree is unsupported\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        rad_note(b, "DFlash2 tree: --draft-coupling on uses chain verification");
     }
     dc.tree        = false;
     dc.window      = 0; /* Per-layer windows use split kv_draft_win and kv_draft_full pools. */
