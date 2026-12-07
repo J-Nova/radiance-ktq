@@ -66,6 +66,12 @@ amdhsa.kernels:
     .sgpr_count: 40
     .vgpr_spill_count: 0
     .sgpr_spill_count: 0
+  - .name: scratch_only_kernel
+    .private_segment_fixed_size: 16
+    .vgpr_count: 96
+    .sgpr_count: 48
+    .vgpr_spill_count: 0
+    .sgpr_spill_count: 0
   - .name: spilling_kernel
     .private_segment_fixed_size: 32
     .vgpr_count: 256
@@ -74,9 +80,13 @@ amdhsa.kernels:
     .sgpr_spill_count: 0
 """
         parsed = sao.parse_amdhsa_notes(sample_notes)
-        self.assertEqual(set(parsed), {"clean_kernel", "spilling_kernel"})
+        self.assertEqual(set(parsed), {"clean_kernel", "scratch_only_kernel", "spilling_kernel"})
         self.assertFalse(sao.is_spilling(parsed["clean_kernel"]))
+        self.assertFalse(sao.has_scratch(parsed["clean_kernel"]))
+        self.assertFalse(sao.is_spilling(parsed["scratch_only_kernel"]))
+        self.assertTrue(sao.has_scratch(parsed["scratch_only_kernel"]))
         self.assertTrue(sao.is_spilling(parsed["spilling_kernel"]))
+        self.assertTrue(sao.has_scratch(parsed["spilling_kernel"]))
 
         disasm = """
 0000000000000000 <kern_a>:
