@@ -17,8 +17,10 @@
 #include "ktqi_encoding.h"
 #include "rad_test.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -3031,6 +3033,749 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK(!has_op(fb, "gather_hc_write_read"));
         unsetenv("KTQ_FUSE_HC_JUNCTION");
     }
+}
+
+namespace {
+
+struct PipeEnvGuard {
+    std::string key;
+    bool        had = false;
+    std::string old;
+    explicit PipeEnvGuard(const char* k) : key(k) {
+        if (const char* v = std::getenv(k)) {
+            had = true;
+            old = v;
+        }
+    }
+    ~PipeEnvGuard() {
+        if (had) ::setenv(key.c_str(), old.c_str(), 1);
+        else ::unsetenv(key.c_str());
+    }
+    void set(const char* v) { ::setenv(key.c_str(), v, 1); }
+    void unset() { ::unsetenv(key.c_str()); }
+};
+
+bool contains_layer_ref(const std::string& s, int64_t l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    const std::string m = "model.language_model.layers." + std::to_string(l) + ".";
+    return s.rfind(b, 0) == 0 || s.find(m) != std::string::npos;
+}
+
+void check_no_unowned_layer_touches(const RadBuilder& fb, int64_t n_layer,
+                                    int64_t owned_lo, int64_t owned_hi) {
+    for (int64_t l = 0; l < n_layer; ++l) {
+        if (l >= owned_lo && l < owned_hi) continue;
+        for (const auto& w : fb.weights) {
+            CHECK(!contains_layer_ref(w.name, l));
+            CHECK(!contains_layer_ref(w.d.source ? w.d.source : "", l));
+        }
+        for (const auto& mp : fb.maps) {
+            CHECK(!contains_layer_ref(mp.declared, l));
+            for (const auto& src : mp.src) CHECK(!contains_layer_ref(src, l));
+        }
+        for (const auto& bd : fb.binds) {
+            CHECK(bd.first != (int)l);
+        }
+    }
+}
+
+}  /* namespace */
+
+/* Verify PP2xTP2 Stage 0 (0/2) and Stage 1 (1/2) declarations, PLE ownership (blk.1 on Stage 0
+ * only), zero probing of unowned layers, and pipe_produce/pipe_consume step round-trip for
+ * DFlash2 across both i8a8h and pure-KTQ/BF16 dense trunks. */
+TEST(qwen4exp_pp2xtp2_dflash2_stage0_stage1_i8a8h_and_ktq_trunk) {
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    PipeEnvGuard g_ring("RADIANCE_PIPE_RING");
+    g_ring.unset();
+
+    const std::string shm_path = radtest::tmp_path("qwen4_pp_df2.bin");
+    ::unlink(shm_path.c_str());
+    g_shm.set(shm_path.c_str());
+
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_SHARED_KTQ    = 0;
+    TEST_PURE_SSM_AB   = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("full_attention_interval", "4");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "[2]");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "4");
+    mv.add("eos_token_id", "248044");
+    mv.add("vision_config.depth", "2");
+    mv.add("vision_config.hidden_size", "1152");
+    mv.add("vision_config.num_heads", "16");
+    mv.add("vision_config.intermediate_size", "4304");
+    mv.add("vision_config.patch_size", "16");
+    mv.add("vision_config.temporal_patch_size", "2");
+    mv.add("vision_config.in_channels", "3");
+    mv.add("vision_config.spatial_merge_size", "2");
+    mv.add("vision_config.out_hidden_size", "2048");
+    mv.add("vision_config.num_position_embeddings", "2304");
+    mv.add("vision_config.hidden_act", "gelu_pytorch_tanh");
+    mv.add("draft.architectures", "DFlash2DraftModel");
+    mv.add("draft.num_hidden_layers", "2");
+    mv.add("draft.head_dim", "128");
+    mv.add("draft.num_attention_heads", "16");
+    mv.add("draft.num_key_value_heads", "2");
+    mv.add("draft.intermediate_size", "6144");
+    mv.add("draft.rms_norm_eps", "1e-06");
+    mv.add("draft.rope_theta", "10000000");
+    mv.add("draft.vocab_size", "248320");
+    mv.add("draft.is_causal", "1");
+    mv.add("draft.dflash_config.target_layer_ids", "19 23 27 31 35");
+    mv.add("draft.dflash_config.block_size", "8");
+    mv.add("draft.dflash_config.mask_token_id", "248077");
+    mv.add("draft.dflash_config.selector_rank", "256");
+    mv.add("draft.dflash_config.selector_top_k", "16");
+    mv.add("draft.dflash_config.conv_kernel_size", "2");
+    mv.add("draft.dflash_config.conv_group_size", "16");
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/40, 2048, 16, 2, 256, 512);
+
+    const RadEncoding w8h = [] {
+        RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+        std::strncpy(e.transform, "fwht128", RAD_ENC_STR - 1);
+        return e;
+    }();
+
+    for (int mode : {0, 1}) {
+        ::unlink(shm_path.c_str());
+        if (mode == 0) {
+            TEST_TRUNK_I8  = 1;
+            TEST_HEAD_I8   = 1;
+            TEST_DENSE_KTQ = 0;
+            TEST_HEAD_KTQ  = 0;
+            g_sync.set("1");
+        } else {
+            TEST_TRUNK_I8  = 0;
+            TEST_HEAD_I8   = 0;
+            TEST_DENSE_KTQ = 1;
+            TEST_HEAD_KTQ  = 1;
+            g_sync.unset();
+        }
+
+        /* Stage 0: layers 0..19, TP2 (slot_base = 0, rank = 0). */
+        g_stage.set("0/2");
+        RadBuilder fb0;
+        if (mode == 0) {
+            fb0.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        } else {
+            fb0.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        }
+        RadBuildCtx ctx0 = make_ctx(0, 2, /*max_spec=*/7);
+        ctx0.slot_base = 0;
+        ctx0.max_enc_patches = 64;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+        const auto& m0 = qwen4exp_ktq::g_model[0];
+        CHECK(m0.pipe.pipe_active());
+        CHECK(m0.pipe.is_first_stage());
+        CHECK(!m0.pipe.is_last_stage());
+        CHECK_EQ(m0.pipe.layer_lo, 0LL);
+        CHECK_EQ(m0.pipe.layer_hi, 20LL);
+        CHECK_EQ(m0.n_stage0_taps, 0);
+        CHECK_EQ(m0.b_pipe_pack, (rad_buf)0);
+        CHECK_EQ(m0.pipe_pack.row_bytes(), 4LL * 2048LL * 2LL);
+        CHECK(m0.relay != nullptr);
+        CHECK_EQ(m0.trunk_i8, (mode == 0));
+        CHECK_EQ(m0.ples.size(), (size_t)1);
+        CHECK_EQ(m0.ples[0].layer, 1LL);
+        CHECK(m0.w_tok != 0);
+        CHECK(m0.op_embed != 0);
+        CHECK(m0.media);
+        CHECK(!fb0.encoder_name.empty());
+        CHECK(m0.wt_lm_head.w_bf16 == 0 && !m0.wt_lm_head.is_ktq);
+        CHECK_EQ(m0.op_gather_h, (rad_op)0);
+        CHECK_EQ(m0.op_gather, (rad_op)0);
+        CHECK_EQ(m0.op_logits, (rad_op)0);
+        CHECK_EQ(m0.mixer.op_read, (rad_op)0);
+        CHECK(!m0.have_df);
+        CHECK(!m0.have_mtp);
+        CHECK(fb0.drafter_name.empty());
+        CHECK(m0.b_logits != 0);
+        CHECK_EQ(fb0.logits, m0.b_logits);
+        CHECK_EQ(m0.layers[19].op_ffn_to_next, (rad_op)0);
+        CHECK(m0.layers[19].mlp.xp_next == nullptr);
+        for (int64_t l = 0; l < 40; ++l) {
+            CHECK_EQ(m0.layers[(size_t)l].owned, (l < 20));
+        }
+        check_no_unowned_layer_touches(fb0, 40, 0, 20);
+
+        /* Stage 1: layers 20..39, TP2 (slot_base = 2, rank = 0). */
+        g_stage.set("1/2");
+        RadBuilder fb1;
+        fb1.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx1 = make_ctx(0, 2, /*max_spec=*/7);
+        ctx1.slot_base = 2;
+        ctx1.max_enc_patches = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+        const auto& m1 = qwen4exp_ktq::g_model[2];
+        CHECK(m1.pipe.pipe_active());
+        CHECK(!m1.pipe.is_first_stage());
+        CHECK(m1.pipe.is_last_stage());
+        CHECK_EQ(m1.pipe.layer_lo, 20LL);
+        CHECK_EQ(m1.pipe.layer_hi, 40LL);
+        CHECK_EQ(m1.n_stage0_taps, 0);
+        CHECK_EQ(m1.b_pipe_pack, (rad_buf)0);
+        CHECK(m1.relay != nullptr);
+        CHECK_EQ(m1.trunk_i8, (mode == 0));
+        CHECK(m1.ples.empty());
+        CHECK_EQ(m1.op_embed, (rad_op)0);
+        CHECK_EQ(m1.op_embed_ar, (rad_op)0);
+        CHECK(!m1.media);
+        CHECK(fb1.encoder_name.empty());
+        CHECK(m1.w_tok != 0);
+        CHECK(m1.mixer.op_read != 0);
+        CHECK(m1.op_gather != 0);
+        CHECK(m1.op_logits != 0);
+        CHECK(m1.have_df);
+        CHECK_EQ(fb1.drafter_name, std::string("dflash2"));
+        CHECK_EQ(m1.layers[19].op_ffn_to_next, (rad_op)0);
+        CHECK_EQ(m1.layers[20].op_ffn_to_next != 0, (mode == 1));
+        for (int64_t l = 0; l < 40; ++l) {
+            CHECK_EQ(m1.layers[(size_t)l].owned, (l >= 20));
+        }
+        check_no_unowned_layer_touches(fb1, 40, 20, 40);
+
+        /* Step round-trip: Stage 0 produces piece 0, Stage 1 consumes piece 0 and runs trunk + DF2. */
+        auto run_stage_step = [&](RadBuilder& fb, int slot_base, int64_t n_tok, int phase,
+                                  int draft_pass) {
+            RadCtx rc{};
+            rc.b = &fb;
+            rc.rank = 0;
+            rc.world = 2;
+            rc.slot_base = slot_base;
+            std::vector<int32_t> tids((size_t)n_tok, 42), pos((size_t)n_tok), sl((size_t)n_tok);
+            for (int64_t i = 0; i < n_tok; ++i) {
+                pos[(size_t)i] = (int32_t)i;
+                sl[(size_t)i] = (int32_t)i;
+            }
+            int32_t cu[2] = { 0, (int32_t)n_tok }, cl[1] = { 0 }, sq[1] = { (int32_t)n_tok };
+            int32_t bt[16] = {}, sidx[1] = { 0 }, nacc[1] = { 1 };
+            std::vector<int32_t> oids((size_t)n_tok);
+            for (int64_t i = 0; i < n_tok; ++i) oids[(size_t)i] = (int32_t)i;
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(gi + 1);
+                kb.slot_mapping = sl.data();
+                kb.block_table = bt;
+                kb.block_table_pitch = 16;
+                kb.seqused = sq;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 1;
+                kvb.push_back(kb);
+            }
+            RadBatch b{};
+            b.phase = phase;
+            b.draft_pass = draft_pass;
+            b.n_seq = 1;
+            b.n_tok = n_tok;
+            b.n_out = (draft_pass > 0) ? (n_tok - 1) : (phase == RAD_PHASE_DECODE ? n_tok : 1);
+            b.max_q_len = (int32_t)n_tok;
+            b.max_ctx_len = 0;
+            b.token_ids = tids.data();
+            b.positions = pos.data();
+            b.cu_seqlens = cu;
+            b.ctx_lens = cl;
+            b.num_accepted = nacc;
+            b.out_ids = (draft_pass > 0) ? (oids.data() + 1) : oids.data();
+            b.kv = kvb.data();
+            b.n_kv_groups = (int)kvb.size();
+            qwen4exp_ktq::step(&rc, &b);
+            return rc;
+        };
+
+        const RadCtx rc0 = run_stage_step(fb0, 0, 8, RAD_PHASE_DECODE, 0);
+        CHECK(rc0.step_fail.empty());
+        CHECK_EQ(m0.relay->pieces, 1ULL);
+        CHECK_EQ(__atomic_load_n(&m0.relay->slot(0)->ready, __ATOMIC_ACQUIRE), 1ULL);
+        CHECK_EQ(m0.relay->slot(0)->rows, 8LL);
+        CHECK(count_issued(rad_fake::issued_ops(fb0, rc0), "embed_lookup") == 1);
+        CHECK(count_issued(rad_fake::issued_ops(fb0, rc0), "logits_gemm") == 0);
+
+        const RadCtx rc1 = run_stage_step(fb1, 2, 8, RAD_PHASE_DECODE, 0);
+        CHECK(rc1.step_fail.empty());
+        CHECK_EQ(m1.relay->pieces, 1ULL);
+        CHECK(!rc1.copies.empty());
+        CHECK_EQ(rc1.copies[0].second, m1.b_h);
+        CHECK(count_issued(rad_fake::issued_ops(fb1, rc1), "embed_lookup") == 0);
+        CHECK(count_issued(rad_fake::issued_ops(fb1, rc1), "gather_rows") >= 1);
+        CHECK_LINT(fb1, &rc1);
+
+        const RadCtx rc1_df_ctx = run_stage_step(fb1, 2, 8, RAD_PHASE_DECODE, -1);
+        CHECK(rc1_df_ctx.step_fail.empty());
+        const RadCtx rc1_df_q = run_stage_step(fb1, 2, 8, RAD_PHASE_DECODE, 1);
+        CHECK(rc1_df_q.step_fail.empty());
+
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
+        ::unlink(shm_path.c_str());
+    }
+
+    TEST_TRUNK_I8  = 0;
+    TEST_HEAD_I8   = 0;
+    TEST_HEAD_KTQ  = 0;
+    TEST_DENSE_KTQ = 1;
+}
+
+/* Verify native MTP (blk.40 on Stage 1 only) for both MoE (qwen4exp_ktq) and dense (qwen4_ktq),
+ * plus Stage 1 w_tok skipping when no drafter is requested. */
+TEST(qwen4_pp2xtp2_native_mtp_stage1_only_and_dense_variant) {
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    g_sync.set("1");
+
+    const std::string shm_path = radtest::tmp_path("qwen4_pp_mtp.bin");
+    ::unlink(shm_path.c_str());
+    g_shm.set(shm_path.c_str());
+
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_N_FF_DENSE    = 12288;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    /* 1. MoE (qwen4exp_ktq) with 40 layers + native MTP (blk.40). */
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("full_attention_interval", "4");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("indexer_n_heads", "4");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        mv.add("mtp_num_hidden_layers", "1");
+        const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/40, 2048, 16, 2, 256, 512);
+
+        g_stage.set("0/2");
+        RadBuilder fb0;
+        RadBuildCtx ctx0 = make_ctx(0, 2, /*max_spec=*/3);
+        ctx0.slot_base = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+        const auto& m0 = qwen4exp_ktq::g_model[0];
+        CHECK(!m0.have_mtp);
+        CHECK(fb0.drafter_name.empty());
+        CHECK(!has_op(fb0, "mtp_enter"));
+        check_no_unowned_layer_touches(fb0, 41, 0, 20);
+
+        g_stage.set("1/2");
+        RadBuilder fb1;
+        RadBuildCtx ctx1 = make_ctx(0, 2, /*max_spec=*/3);
+        ctx1.slot_base = 2;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+        const auto& m1 = qwen4exp_ktq::g_model[2];
+        CHECK(m1.have_mtp);
+        CHECK_EQ(fb1.drafter_name, std::string("mtp"));
+        CHECK(m1.w_tok != 0);
+        CHECK(has_op(fb1, "mtp_enter"));
+        bool bound_blk40 = false;
+        for (const auto& bd : fb1.binds)
+            if (bd.first == 40 && bd.second == m1.kv_full) bound_blk40 = true;
+        CHECK(bound_blk40);
+        check_no_unowned_layer_touches(fb1, 40, 20, 40);
+
+        /* Step MTP history pass on Stage 1. */
+        RadCtx rc_mtp{};
+        rc_mtp.b = &fb1;
+        rc_mtp.rank = 0;
+        rc_mtp.world = 2;
+        rc_mtp.slot_base = 2;
+        int32_t tids[4] = { 1, 2, 3, 4 }, pos[4] = { 0, 1, 2, 3 }, sl[4] = { 0, 1, 2, 3 };
+        int32_t cu[2] = { 0, 4 }, cl[1] = { 0 }, sq[1] = { 4 }, bt[4] = {}, sidx[1] = { 0 };
+        int32_t nacc[1] = { 1 }, oids[4] = { 0, 1, 2, 3 }, doids[1] = { 3 };
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb1.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = sl;
+            kb.block_table = bt;
+            kb.block_table_pitch = 4;
+            kb.seqused = sq;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch bm{};
+        bm.phase = RAD_PHASE_DECODE;
+        bm.draft_pass = -1;
+        bm.n_seq = 1;
+        bm.n_tok = 4;
+        bm.n_out = 4;
+        bm.n_draft_out = 1;
+        bm.max_q_len = 4;
+        bm.max_ctx_len = 0;
+        bm.token_ids = tids;
+        bm.positions = pos;
+        bm.cu_seqlens = cu;
+        bm.ctx_lens = cl;
+        bm.num_accepted = nacc;
+        bm.out_ids = oids;
+        bm.draft_out_ids = doids;
+        bm.kv = kvb.data();
+        bm.n_kv_groups = (int)kvb.size();
+        qwen4exp_ktq::step(&rc_mtp, &bm);
+        CHECK(rc_mtp.step_fail.empty());
+
+        /* Stage 1 with max_spec = 0 skips w_tok entirely. */
+        RadBuilder fb1_nodraft;
+        RadBuildCtx ctx1_nd = make_ctx(0, 2, /*max_spec=*/0);
+        ctx1_nd.slot_base = 2;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb1_nodraft, &meta, &ctx1_nd), RAD_OK);
+        CHECK_EQ(qwen4exp_ktq::g_model[2].w_tok, (rad_weight)0);
+        CHECK(!qwen4exp_ktq::g_model[2].have_mtp);
+
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
+        ::unlink(shm_path.c_str());
+    }
+
+    /* 2. Dense Qwen4 (qwen4_ktq) with 8 layers + native MTP (blk.8 on Stage 1 only). */
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "320");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("full_attention_interval", "4");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "silu");
+        mv.add("indexer_n_heads", "16");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "256");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        mv.add("mtp_num_hidden_layers", "1");
+        const RadModelMeta meta = mv.build("qwen4", /*n_layer=*/8, 2048, 16, 2, 256, 12288);
+
+        g_stage.set("0/2");
+        RadBuilder fb0;
+        RadBuildCtx ctx0 = make_ctx(0, 2, /*max_spec=*/3);
+        ctx0.slot_base = 0;
+        REQUIRE_EQ(qwen4_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+        CHECK(!qwen4_ktq::g_model[0].have_mtp);
+        CHECK_EQ(qwen4_ktq::g_model[0].op_logits, (rad_op)0);
+        check_no_unowned_layer_touches(fb0, 9, 0, 4);
+
+        g_stage.set("1/2");
+        RadBuilder fb1;
+        RadBuildCtx ctx1 = make_ctx(0, 2, /*max_spec=*/3);
+        ctx1.slot_base = 2;
+        REQUIRE_EQ(qwen4_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+        CHECK(qwen4_ktq::g_model[2].have_mtp);
+        CHECK(qwen4_ktq::g_model[2].w_tok != 0);
+        CHECK(has_op(fb1, "mtp_enter"));
+        check_no_unowned_layer_touches(fb1, 8, 4, 8);
+
+        qwen4_ktq::g_model[0] = qwen4_ktq::Model{};
+        qwen4_ktq::g_model[2] = qwen4_ktq::Model{};
+        ::unlink(shm_path.c_str());
+    }
+}
+
+/* Verify packed Stage-0 DFlash2 taps (b_h + stage0_taps), shape_probe relay file guard,
+ * world > kReaders refusal, range-syntax rad_note, and Stage-1 max_enc_patches rad_note. */
+TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    g_sync.set("1");
+
+    const std::string shm_probe = radtest::tmp_path("qwen4_pp_probe_unused.bin");
+    const std::string shm_pack  = radtest::tmp_path("qwen4_pp_pack.bin");
+    ::unlink(shm_probe.c_str());
+    ::unlink(shm_pack.c_str());
+
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("full_attention_interval", "4");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("draft.architectures", "DFlash2DraftModel");
+    mv.add("draft.num_hidden_layers", "1");
+    mv.add("draft.head_dim", "128");
+    mv.add("draft.num_attention_heads", "16");
+    mv.add("draft.num_key_value_heads", "2");
+    mv.add("draft.intermediate_size", "6144");
+    mv.add("draft.rms_norm_eps", "1e-06");
+    mv.add("draft.rope_theta", "10000000");
+    mv.add("draft.vocab_size", "248320");
+    mv.add("draft.is_causal", "1");
+    /* 8 layers split at 4: tap 1 (capture at 2 < 4) on Stage 0; taps 5, 7 (6, 8 >= 4) on Stage 1. */
+    mv.add("draft.dflash_config.target_layer_ids", "1 5 7");
+    mv.add("draft.dflash_config.block_size", "8");
+    mv.add("draft.dflash_config.mask_token_id", "248077");
+    mv.add("draft.dflash_config.selector_rank", "256");
+    mv.add("draft.dflash_config.selector_top_k", "16");
+    mv.add("draft.dflash_config.conv_kernel_size", "2");
+    mv.add("draft.dflash_config.conv_group_size", "16");
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/8, 2048, 16, 2, 256, 512);
+
+    const RadEncoding w8h = [] {
+        RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+        std::strncpy(e.transform, "fwht128", RAD_ENC_STR - 1);
+        return e;
+    }();
+
+    /* 1. shape_probe leaves relay file untouched. */
+    g_shm.set(shm_probe.c_str());
+    g_stage.set("0/2");
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(0, 2, 7);
+        ctx.shape_probe = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK(::access(shm_probe.c_str(), F_OK) != 0);
+    }
+
+    /* 2. world > PipeRelay::kReaders (TP4) refused cleanly with RAD_E_UNSUPPORTED. */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 4, 0);
+        CHECK_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. start:end range syntax emits rad_note warning. */
+    g_stage.set("0:4");
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 2, 7);
+        ctx.shape_probe = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        bool saw_note = false;
+        for (const auto& n : fb.notes)
+            if (n.find("PipeTokens") != std::string::npos) saw_note = true;
+        CHECK(saw_note);
+    }
+
+    /* 4. Stage 1 with max_enc_patches > 0 emits rad_note and skips vit. */
+    g_stage.set("1/2");
+    {
+        RadBuilder fb;
+        fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx = make_ctx(0, 2, 7);
+        ctx.shape_probe = 1;
+        ctx.max_enc_patches = 16;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK(fb.encoder_name.empty());
+        bool saw_note = false;
+        for (const auto& n : fb.notes)
+            if (n.find("mm-max-patches") != std::string::npos) saw_note = true;
+        CHECK(saw_note);
+    }
+
+    /* 5. Packed Stage-0 taps round-trip (b_h + 1 Stage-0 tap = 5 * 2048 bf16 cols). */
+    g_shm.set(shm_pack.c_str());
+    g_stage.set("0/2");
+    RadBuilder fb0;
+    fb0.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+    RadBuildCtx ctx0 = make_ctx(0, 2, 7);
+    ctx0.slot_base = 0;
+    REQUIRE_EQ(qwen4exp_ktq::declare(&fb0, &meta, &ctx0), RAD_OK);
+    const auto& m0 = qwen4exp_ktq::g_model[0];
+    CHECK_EQ(m0.n_stage0_taps, 1);
+    CHECK_EQ(m0.stage0_tap_idx[0], 0);
+    CHECK(m0.b_pipe_pack != 0);
+    CHECK_EQ(m0.b_dfsrc, (rad_buf)0);
+    CHECK(m0.op_tap != 0);
+    CHECK(m0.op_pipe_pack != 0);
+    CHECK_EQ(m0.pipe_pack.row_bytes(), 5LL * 2048LL * 2LL);
+
+    g_stage.set("1/2");
+    RadBuilder fb1;
+    fb1.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+    RadBuildCtx ctx1 = make_ctx(0, 2, 7);
+    ctx1.slot_base = 2;
+    REQUIRE_EQ(qwen4exp_ktq::declare(&fb1, &meta, &ctx1), RAD_OK);
+    const auto& m1 = qwen4exp_ktq::g_model[2];
+    CHECK_EQ(m1.n_stage0_taps, 1);
+    CHECK(m1.b_pipe_pack != 0);
+    CHECK(m1.b_dfsrc != 0);
+    CHECK(m1.op_pipe_pack != 0);
+    CHECK(m1.op_pipe_unpack_tap != 0);
+    CHECK(m1.op_tap != 0);
+    CHECK(m1.has_tail_tap);
+
+    auto run_step = [&](RadBuilder& fb, int slot_base) {
+        const int64_t NT = 8;
+        RadCtx rc{};
+        rc.b = &fb;
+        rc.rank = 0;
+        rc.world = 2;
+        rc.slot_base = slot_base;
+        std::vector<int32_t> tids(NT, 7), pos(NT), sl(NT), oids(NT);
+        for (int64_t i = 0; i < NT; ++i) {
+            pos[i] = (int32_t)i;
+            sl[i] = (int32_t)i;
+            oids[i] = (int32_t)i;
+        }
+        int32_t cu[2] = { 0, (int32_t)NT }, cl[1] = { 0 }, sq[1] = { (int32_t)NT };
+        int32_t bt[16] = {}, sidx[1] = { 0 }, nacc[1] = { 1 };
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = sl.data();
+            kb.block_table = bt;
+            kb.block_table_pitch = 16;
+            kb.seqused = sq;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.phase = RAD_PHASE_DECODE;
+        b.n_seq = 1;
+        b.n_tok = NT;
+        b.n_out = NT;
+        b.max_q_len = (int32_t)NT;
+        b.max_ctx_len = 0;
+        b.token_ids = tids.data();
+        b.positions = pos.data();
+        b.cu_seqlens = cu;
+        b.ctx_lens = cl;
+        b.num_accepted = nacc;
+        b.out_ids = oids.data();
+        b.kv = kvb.data();
+        b.n_kv_groups = (int)kvb.size();
+        qwen4exp_ktq::step(&rc, &b);
+        return rc;
+    };
+
+    const RadCtx rc0 = run_step(fb0, 0);
+    CHECK(rc0.step_fail.empty());
+    CHECK_LINT(fb0, &rc0);
+    bool saw_pack_tap = false, saw_pack_stream = false;
+    for (const auto& is : rc0.issues) {
+        if (is.op == m0.op_tap && is.opd.size() == 2 && is.opd[1].handle == m0.b_pipe_pack &&
+            is.opd[1].offset == 4LL * 2048LL)
+            saw_pack_tap = true;
+        if (is.op == m0.op_pipe_pack && is.opd.size() == 2 &&
+            is.opd[1].handle == m0.b_pipe_pack && is.opd[1].offset == 0)
+            saw_pack_stream = true;
+    }
+    CHECK(saw_pack_tap);
+    CHECK(saw_pack_stream);
+
+    const RadCtx rc1 = run_step(fb1, 2);
+    CHECK(rc1.step_fail.empty());
+    CHECK(!rc1.copies.empty());
+    CHECK_EQ(rc1.copies[0].second, m1.b_pipe_pack);
+    CHECK_LINT(fb1, &rc1);
+    bool saw_unpack_stream = false, saw_unpack_tap0 = false, saw_s1_tap1 = false, saw_s1_tap2 = false;
+    for (const auto& is : rc1.issues) {
+        if (is.op == m1.op_pipe_pack && is.opd.size() == 2 &&
+            is.opd[0].handle == m1.b_pipe_pack && is.opd[1].handle == m1.b_h)
+            saw_unpack_stream = true;
+        if (is.op == m1.op_pipe_unpack_tap && is.opd.size() == 2 &&
+            is.opd[0].handle == m1.b_pipe_pack && is.opd[0].offset == 4LL * 2048LL &&
+            is.opd[1].handle == m1.b_dfsrc && is.opd[1].offset == 0)
+            saw_unpack_tap0 = true;
+        if (is.op == m1.op_tap && is.opd.size() == 2 && is.opd[1].handle == m1.b_dfsrc) {
+            if (is.opd[1].offset == 2048LL) saw_s1_tap1 = true;
+            if (is.opd[1].offset == 4096LL) saw_s1_tap2 = true;
+        }
+    }
+    CHECK(saw_unpack_stream);
+    CHECK(saw_unpack_tap0);
+    CHECK(saw_s1_tap1);
+    CHECK(saw_s1_tap2);
+
+    qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+    qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
+    ::unlink(shm_pack.c_str());
+    ::unlink(shm_probe.c_str());
 }
 
 RAD_TEST_MAIN()
