@@ -17,7 +17,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 
 ## Serving Configs
 
-Delta kernel plugins (`libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`) always come first in `server.kernels`, ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`. All `*_ktq.so` architecture plugins and `ktqi.so` serve both new KTQ containers and existing published EXL3-V3 containers through `r0.8.0`.
+Delta kernel plugins (`libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`) always come first in `server.kernels`, ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`. All `*_ktq.so` architecture plugins and `ktqi.so` serve both new KTQ containers and existing published EXL3-V3 containers.
 
 | File | Model Family | Kernel Order | Defaults and Notes |
 |---|---|---|---|

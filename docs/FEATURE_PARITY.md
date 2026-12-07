@@ -38,7 +38,7 @@ Notes on Section 1:
 - `ckpt_snap_ok` (`--prefill-tail-snapshot`) applies to architectures with recurrent linear state (GDN, KDA, Mamba2). `qwen4_ktq` sets `ckpt_snap_ok = 1`; `qwen35_ktq`, `bailing_ktq`, and `nemotronh_ktq` currently leave `ckpt_snap_ok = 0` (`NEXT`); pure-attention architectures (`gemma4_ktq`, `hyv4flash`, `ricursive_ktq`) are `N/A`.
 - `qwen35_ktq` (`qwen35moe`) reports `tree_pays = 0` in `probe()` because linear verification is the default on routed MoE; passing explicit `--draft-tree` (`ctx->draft_tree = 1`) still enables DFlash2 tree verification on MoE.
 - Full `i4r` / `i6r` KV cache quantization (`rad_kv_cache_dtype_i4r`) is supported in `qwen35_ktq` and `qwen4_ktq`. `gemma4_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq` support `bf16` / `i8` only (`rad_kv_cache_dtype`), and `bailing_ktq` supports `bf16` only.
-- All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 48 claims through `r0.8.0` so existing EXL3-V3 containers load unchanged (compat removal tracked in #71 for `r0.9.0`).
+- All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 48 claims so existing EXL3-V3 containers load unchanged.
 - `qwen4_ktq` (`qwen4moe`) is at `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4exp` and `qwen4` at `Early Preview`), live-verified on R9700 (`gfx1201`) with DFlash2, native MTP, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls.
 - On `--draft-coupling on`, `qwen35_ktq` (`DFlash1`), `gemma4_ktq` (`DFlash1` and assistant head), and `nemotronh_ktq` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock Radiance.
 

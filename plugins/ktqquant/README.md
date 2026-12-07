@@ -11,7 +11,7 @@ exllamav3's layout, plus an optional `stamp.json`. This plugin reads a level fro
 map, the rate, the planes, the stacked gate_up's `suh.1`, the R16 row order of the head, and the decode hook the oracle
 (and `rad-kbench`) uses. Model recipes live in `plugins/ktqquant/recipes/`.
 
-## `rad_quant_at(0)`: `ktqi` (and `rad_quant_at(1)`: legacy `exl3i` alias through `r0.8.0`)
+## `rad_quant_at(0)`: `ktqi` (and `rad_quant_at(1)`: legacy `exl3i` alias)
 
 Recipe form: `blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5]`.
 
