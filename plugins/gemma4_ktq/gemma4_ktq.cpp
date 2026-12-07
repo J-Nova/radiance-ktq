@@ -3413,19 +3413,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cg.kv_rep = g.world > kv_g_all;         m.cg.kv_off = kv_off_g;
     m.cg.n_head_kv_all = kv_g_all;
 
-    /* ---- the two KV groups. */
+    /* ---- the owned KV groups. */
     const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
     if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-    RadKVGroupDecl sd{};
-    sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
-    sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;
-    m.kv_s = rad_decl_kv_group(b, nm.f("kv_sliding"), &sd);
-    RadKVGroupDecl gd{};
-    gd.kind = RAD_KV_FULL;    gd.dtype = kvdt;  gd.window = 0;
-    gd.n_head_kv = kv_g;      gd.head_dim = head_g;
-    m.kv_g = rad_decl_kv_group(b, nm.f("kv_global"), &gd);
+    bool has_sliding = false, has_global = false;
+    for (int64_t l = 0; l < g.n_layer; ++l) {
+        if (!m.pipe_cfg.owns_layer(l)) continue;
+        if (is_global[(size_t)l]) has_global = true;
+        else                      has_sliding = true;
+    }
+    if (has_sliding) {
+        RadKVGroupDecl sd{};
+        sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
+        sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;
+        m.kv_s = rad_decl_kv_group(b, nm.f("kv_sliding"), &sd);
+        if (m.kv_s == 0) {
+            fprintf(stderr, "radiance: gemma4: kv_sliding KV group failed to declare\n");
+            return RAD_E_INVAL;
+        }
+    }
+    if (has_global) {
+        RadKVGroupDecl gd{};
+        gd.kind = RAD_KV_FULL;    gd.dtype = kvdt;  gd.window = 0;
+        gd.n_head_kv = kv_g;      gd.head_dim = head_g;
+        m.kv_g = rad_decl_kv_group(b, nm.f("kv_global"), &gd);
+        if (m.kv_g == 0) {
+            fprintf(stderr, "radiance: gemma4: kv_global KV group failed to declare\n");
+            return RAD_E_INVAL;
+        }
+    }
     g.kv_dtype = rad_dtype_name(kvdt);
-    if (m.kv_s == 0 || m.kv_g == 0) { fprintf(stderr, "radiance: gemma4: a KV group failed to declare\n"); return RAD_E_INVAL; }
 
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
@@ -3512,8 +3529,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.b_pipe_pack) return RAD_E_INVAL;
         }
         if (m.pipe_cfg.pipe_active() && n > 0 && ctx->max_spec > 8) {
-            rad_note(b, "PP2xTP2: max_spec %d exceeds PipeTokens::kDraft (8); use num-speculative-tokens <= 7 "
-                        "on hugypufy/radiance:pp2xtp2", ctx->max_spec);
+            if (dflash_kind(meta) == 2) {
+                rad_note(b, "PP2xTP2: max_spec %d exceeds PipeTokens::kDraft (8); use "
+                            "num-speculative-tokens <= 7 for DFlash2 on hugypufy/radiance:pp2xtp2",
+                         ctx->max_spec);
+            } else {
+                rad_note(b, "PP2xTP2: max_spec %d exceeds PipeTokens::kDraft (8); fixed-block "
+                            "DFlash1 with block_size > 8 requires num-speculative-tokens: 0 unless "
+                            "core PipeTokens::kDraft is raised",
+                         ctx->max_spec);
+            }
         }
     }
 
