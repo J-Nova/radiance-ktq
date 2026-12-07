@@ -967,7 +967,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
             }
         } else {
             int64_t max_special = meta_text_geti(meta, "pad_token_id", -1);
-            max_special = std::max(max_special, meta_text_geti(meta, "bos_token_id", -1));
+            max_special = std::max(
+                max_special, static_cast<int64_t>(meta_text_geti(meta, "bos_token_id", -1)));
             const char* eos_s = meta_text_gets(meta, "eos_token_id", nullptr);
             if (eos_s && *eos_s && std::strcmp(eos_s, "null") != 0) {
                 const char* p = eos_s;

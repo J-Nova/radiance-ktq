@@ -1765,7 +1765,7 @@ void test_r063_audit_edge_cases() {
     std::printf("[TEST] r0.6.3 edge cases (draft_head_off, draft_tree, shape_probe<block, "
                 "hybrid_layer_pattern, vocab_real, KV dtypes, max_out_rows, step guards)...\n");
 
-    const RadEncoding mx = rad_enc_affine(RAD_F4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     auto find_buf = [](const RadBuilder& b, const char* name) -> const RecBuf* {
         for (const auto& buf : b.bufs)
             if (buf.name == name) return &buf;
