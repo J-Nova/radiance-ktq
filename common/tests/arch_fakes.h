@@ -765,6 +765,8 @@ extern "C" int  rad_event_create(RadEvent* out) { if (out) *out = (RadEvent)out;
 extern "C" void rad_event_destroy(RadEvent e)   { (void)e; }
 extern "C" int  rad_event_record(RadEvent e, RadStream s) { (void)e; (void)s; return RAD_OK; }
 extern "C" int  rad_event_sync(RadEvent e)      { (void)e; return RAD_OK; }
+extern "C" int  rad_event_query(RadEvent e)     { (void)e; return 1; }
+extern "C" const char* rad_dev_last_error(void) { return ""; }
 
 /* ==================================================================== fixtures and helpers */
 namespace rad_fake {

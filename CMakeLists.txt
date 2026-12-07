@@ -91,11 +91,12 @@ target_compile_options(ktq_import_c PRIVATE -ffp-contract=off -Wall -Wextra)
 target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 
 # 2. Shared KTQ architecture helpers (single source for *_ktq architecture plugins).
+find_package(Threads REQUIRED)
 add_library(ktq_arch_common INTERFACE)
 target_include_directories(ktq_arch_common INTERFACE
   ${KTQ_OOT_ROOT}/common/ktq_arch
 )
-target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers)
+target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
 
 # 3. Standalone OOT host test headers (rad_test.h, arch_fakes.h).
 add_library(ktq_test_headers INTERFACE)
@@ -116,6 +117,13 @@ if(KTQ_BUILD_TESTS)
   endif()
   add_test(NAME ktq_arch_m1_test COMMAND ktq_arch_m1_test)
   set_tests_properties(ktq_arch_m1_test PROPERTIES LABELS "host;unit;fast")
+
+  add_executable(pipe_relay_test
+    common/tests/pipe_relay_test.cpp
+  )
+  target_link_libraries(pipe_relay_test PRIVATE ktq_arch_common ktq_test_headers Threads::Threads)
+  add_test(NAME pipe_relay_test COMMAND pipe_relay_test)
+  set_tests_properties(pipe_relay_test PROPERTIES LABELS "host;unit;fast")
 
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(
