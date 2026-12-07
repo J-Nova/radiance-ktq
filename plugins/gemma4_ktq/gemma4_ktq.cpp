@@ -1226,7 +1226,7 @@ void Gemma4Attn::attend(RadCtx* c, const RadBatch* batch) const {
      * only that row's ancestors (RadBatch::spec_parent), so the decode rows go through the tree
      * form. On a step of decode rows alone that is the step's attention; beside a prefill chunk the
      * ordinary form runs over every row first and the tree form then rewrites the decode rows,
-     * which come first (spec §8). */
+     * which come first (spec sec. 8). */
     const bool tree_step = op_attn_tree && batch->spec_parent && batch->draft_pass == 0 &&
                            batch->n_seq_decode > 0;
     bool q_dense = true;

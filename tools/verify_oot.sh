@@ -227,6 +227,12 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
 fi
+if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
+  if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
+    echo "=== 5d. Verify zero register spills across installed OOT kernels ==="
+    python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels" --check
+  fi
+fi
 if command -v python3 >/dev/null 2>&1; then
   echo "=== 5c. Smoke-check ktq_recipe_check.py ==="
   python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \

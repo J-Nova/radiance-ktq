@@ -2612,7 +2612,7 @@ inline void MoeQKTQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside,
 inline void MoeQKTQ::route_report(RadCtx* c_) const {
     /* ---- Hand the routing to the heat engine. `rad_route_report` copies the histogram back
      * asynchronously and the engine consumes it next step, so the compute stream is not blocked
-     * (spec §5.5). Without it, expert-tiered placement has nothing to promote on.
+     * (spec sec. 5.5). Without it, expert-tiered placement has nothing to promote on.
      *
      * It reports the last pass, which is the whole step by default (`c.rows` is the prefill
      * chunk). With more passes it is a sample, adequate for a popularity estimate.

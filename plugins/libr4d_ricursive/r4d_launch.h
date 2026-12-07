@@ -5,7 +5,7 @@
  * R4D_KNAME wraps a template kernel name containing commas, as HIP_KERNEL_NAME does for
  * hipLaunchKernelGGL. A test may define R4D_KLAUNCH to drive the same sources through a host SIMT
  * emulator; a build does not, and gets the triple-chevron launch, which the engine services via
- * hipLaunchKernel on its own queues (radiance:docs/PLUGIN.md §5).
+ * hipLaunchKernel on its own queues (radiance:docs/PLUGIN.md sec. 5).
  *
  * R4D_DYN_LDS declares a kernel's dynamic LDS, sized by the launch: `extern __shared__` in a
  * build. The emulator has no such storage class and defines its own. */

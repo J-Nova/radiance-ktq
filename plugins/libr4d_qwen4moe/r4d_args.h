@@ -124,7 +124,7 @@ static inline int r4d_rows_of(const RadTensor* t, long long* M, long long* K) {
 
 /* Dense row-major over the whole tensor. libr4d's entry points take at most one pitch, so
  * everything else must be tight, and the shim checks it. This is the "necessary condition only"
- * boundary of spec §2.1: the constraint table settles geometry, contiguity is a property of the
+ * boundary of spec sec. 2.1: the constraint table settles geometry, contiguity is a property of the
  * call. */
 static inline int r4d_contig(const RadTensor* t) { return rad_tensor_is_contiguous(t); }
 
@@ -366,11 +366,11 @@ static inline R4dX12Regions r4d_x12_regions(long long N, long long K, long long 
 /* ================================================================== skinny-GEMM variants
  *
  * libr4d's five skinny-GEMM knobs, exposed as RadVariant.config so `rad-tune` can walk them and
- * `--debug-graph` can name the pick (spec §15). The best setting depends on (N, K) and the M band.
+ * `--debug-graph` can name the pick (spec sec. 15). The best setting depends on (N, K) and the M band.
  *
  * sk == 0 means "choose the largest legal split count at issue". Split-K requires
  * K % (SK * group) == 0, so no fixed default is legal at every shape, and an illegal default would
- * make an untuned install fail rather than run slowly (spec §15). The sentinel is resolved in one
+ * make an untuned install fail rather than run slowly (spec sec. 15). The sentinel is resolved in one
  * place, r4d_gemm_args.h:pick_sk.
  */
 struct R4dGemmCfg { int wv, sk, mb, npw, nt; };

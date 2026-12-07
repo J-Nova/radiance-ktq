@@ -53,7 +53,7 @@ static inline int gemm_caught(const char* who, const char* what) {
  *
  * The skinny GEMMs split K inside the workgroup: SK k-splits per column tile, reduced in LDS, to
  * fill a 64-CU part at M=1. Legality is K % (SK * unit) == 0, so no single SK is legal at every K,
- * and an illegal default would make an untuned install fail instead of run slowly (spec §15).
+ * and an illegal default would make an untuned install fail instead of run slowly (spec sec. 15).
  * The `sk` axis therefore defaults to 0, meaning "the largest legal split for this K" from a
  * descending ladder of split counts tuned configurations use. A 0 in --debug-graph means the law
  * decided, not a literal split.

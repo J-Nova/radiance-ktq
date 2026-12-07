@@ -14,7 +14,7 @@
 
 /* ================================================================== the priority ladder
  *
- * The selector ranks candidate rows by an integer priority (spec §2.1); where two rows of one op
+ * The selector ranks candidate rows by an integer priority (spec sec. 2.1); where two rows of one op
  * can match a geometry, it decides which serves. Each group states the reason for its order.
  * Values are spaced by ten so a row can be slipped between two without renumbering.
  */
@@ -70,7 +70,7 @@ enum {
     R4D_PRIO_GEMM_FP8_M16   = 60,
     R4D_PRIO_GEMM_FP8_TILED = 40,
     /* The lm_head at fp8 (and int8), above the bf16 projection, which reads twice the bytes.
-     * The head's encoding, fixed at conversion, decides which rows are candidates (spec §4.3):
+     * The head's encoding, fixed at conversion, decides which rows are candidates (spec sec. 4.3):
      * these rows' layout hooks refuse a bf16 head, and the bf16 row has no hook for a scaled
      * one. */
     R4D_PRIO_LOGITS_FP8     = 60,
@@ -274,7 +274,7 @@ int r4d_rad_idx_score       (const RadArgs*, RadStream);
 
 /* -- what each weight-reading kernel stores, from a weight's canonical planes --
  *
- * RadLayoutFn / RadRelayoutFn / RadUnrelayoutFn (rad_abi.h, spec §4.3). r4d_fp8_layout.cpp holds
+ * RadLayoutFn / RadRelayoutFn / RadUnrelayoutFn (rad_abi.h, spec sec. 4.3). r4d_fp8_layout.cpp holds
  * the fp8 families (block-fp8 codes in fragment order; the lm_head, hyper-connection and MTP rows
  * with scales in each row's tail), r4d_layout.cpp the packed integer ones. Each refuses an
  * encoding its kernel does not read. A family whose kernel reads the canonical plane unchanged

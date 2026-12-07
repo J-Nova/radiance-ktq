@@ -47,7 +47,7 @@
  * max_ctx); each workgroup divides its own key range, so a split with no keys writes (0, -inf, 0)
  * and the merge needs no device-side context.
  *
- * Nothing here allocates, synchronises, or uses anything but hipLaunchKernel (radiance:docs/PLUGIN.md §5).
+ * Nothing here allocates, synchronises, or uses anything but hipLaunchKernel (radiance:docs/PLUGIN.md sec. 5).
  * Wave32 (RDNA): the shuffles and the reduce-scatter are written for 32 lanes.
  */
 #include <hip/hip_runtime.h>

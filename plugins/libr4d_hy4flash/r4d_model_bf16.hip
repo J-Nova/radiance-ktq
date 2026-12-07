@@ -2,7 +2,7 @@
 // ops, rope, KV stores. Every op in a step needs a device launch, because the engine's buffers
 // live in VRAM and `rad_issue` refuses an op with no launch for its operands' domain.
 //
-// The arithmetic is libref's (the oracle, spec §17); each kernel names the ref function it must
+// The arithmetic is libref's (the oracle, spec sec. 17); each kernel names the ref function it must
 // equal, rounding in the same places:
 //
 //   * every reduction accumulates in f32 and only the store narrows to bf16;
@@ -18,7 +18,7 @@
 // reach 262144, beyond __sincosf's argument reduction, and libref uses libm. None is on a hot path.
 //
 // No fusion: fused forms such as `rmsnorm_add` are separate entry points the architecture plugin
-// selects (spec §2.3).
+// selects (spec sec. 2.3).
 //
 // Entry points return a negative code rather than throwing, as in r4d_gemm_fp8a8.hip.
 
@@ -925,7 +925,7 @@ __global__ __launch_bounds__(kThreads) void mla_row_front_kernel(MlaRowFront p) 
         }
         if (c8) {
             /* Not quantised: the rope columns go in as the row holds them, the values written
-             * above (design note X-07 §2). */
+             * above (design note X-07 sec. 2). */
             uint8_t* __restrict__ d = c8 + r4d_row_i8::rope_offset((int)p.L);
             *(uint16_t*)(d + 2u * i0) = y0;
             *(uint16_t*)(d + 2u * i1) = y1;

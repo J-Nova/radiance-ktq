@@ -19,7 +19,7 @@ namespace r4d_row_i8 {
 constexpr int kBlock = 128;
 
 /* 1 / sqrt(kBlock): the rotation's normaliser, folded into the block's scale so the reader's
- * dequantisation is one multiply (design note X-07 §2). */
+ * dequantisation is one multiply (design note X-07 sec. 2). */
 constexpr float kRotScale = 0.08838834764831845f;
 
 /* The row's byte count at L latent columns and R rotary ones. */

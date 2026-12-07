@@ -1,7 +1,7 @@
 /* arch_fakes.h -- the recording builder, the run-phase fakes, the step lint and the fixtures the
  * architecture tests share (arch_test.cpp, glm5next_test.cpp).
  *
- * No GPU, no model file, no core. With two-phase construction (spec §3) the whole model is known
+ * No GPU, no model file, no core. With two-phase construction (spec sec. 3) the whole model is known
  * between declare and plan, so a unit test can check what a plugin declares. The fake builder
  * records every decl_weight, decl_buffer, decl_op, buffer use and name-map call, and the fake RadCtx
  * records every issue, so the run phase's order and operands are checked too.

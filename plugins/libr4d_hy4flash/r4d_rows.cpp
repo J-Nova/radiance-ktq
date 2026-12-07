@@ -40,7 +40,7 @@
 /* Parameter kinds. Real-valued parameters (eps, scale, theta, softplus_thr, l2_eps, wadd) are
  * RAD_P_F64 (radiance:docs/OPS.md, "The four rules"). RAD_DERIVED is a value the kernel supplies, not the
  * caller (`block_size`, `chunk`); a constraint on one is skipped during matching and read back off
- * the winner (spec §7.2). */
+ * the winner (spec sec. 7.2). */
 #define P_INT(k)   { (k), RAD_P_INT, RAD_REQUIRED }
 #define P_INTO(k)  { (k), RAD_P_INT, RAD_OPTIONAL }
 #define P_INTD(k)  { (k), RAD_P_INT, RAD_DERIVED }
@@ -85,7 +85,7 @@
 
 /* ==================================================================================== schemas
  *
- * The first plugin in hierarchy order to declare an op fixes its schema (spec §2.3), and this
+ * The first plugin in hierarchy order to declare an op fixes its schema (spec sec. 2.3), and this
  * plugin sits ahead of `libref`. An operand or parameter that radiance:docs/OPS.md does not list is a
  * vocabulary change and is called out at the schema: ref must grow the same one, or the two
  * plugins are refused against each other at load.
@@ -282,7 +282,7 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
  * defaults to the grouped form every gated residual here uses. */
 
 /* Not in radiance:docs/OPS.md: the DFlash2 drafter's grouped dynamic depthwise convolution. It has no
- * unfused equivalent and no ref implementation, so the drafter has no fallback (spec §17). */
+ * unfused equivalent and no ref implementation, so the drafter has no fallback (spec sec. 17). */
 
 /* DFlash2's candidate selector, also without an equivalent in the vocabulary. A block-diffusion
  * drafter computes every position of a block in one pass, so position l+1 cannot condition on the
@@ -290,7 +290,7 @@ static const RadOperandSpec oEngramGateIhcAttn[] = {
  * edge between consecutive positions and a greedy walk over the scores.
  *
  * `M` is ranged and counts sequences; `steps`, the draft depth, is fixed by the checkpoint's
- * trained block length. No ref implementation, so no host fallback (spec §17). */
+ * trained block length. No ref implementation, so no host fallback (spec sec. 17). */
 /* DSpark's exact, vocabulary-wide greedy Markov walk. Per-tile score/id planes are explicit
  * outputs so the device implementation can parallelize each full-vocabulary step and reduce it
  * before the next autoregressive step. */
@@ -469,12 +469,12 @@ static const RadOperandSpec oRowTopkMerge[] = {
 /* radiance:docs/OPS.md gives `x` -> `q`, `scale`. The optional third output selects libr4d's `_asum` form,
  * which also emits the [K/group][Mpad] group-major row sums the asymmetric weight grids subtract.
  * Whether the sums are wanted is a property of the call, so it is an operand of one op (spec
- * §2.1). */
+ * sec. 2.1). */
 
 /* `quant_act_fp8`, a new op whose schema this plugin fixes. Shaped on radiance:docs/OPS.md's
  * `quant_act_i8` (same params, same first three operands), so switching activation format changes
  * only the op name. No `asum`: fp8 grids are symmetric. libref implements it (ref_quant.cpp), which
- * gives the block-scaled fp8 family an oracle (spec §17). */
+ * gives the block-scaled fp8 family an oracle (spec sec. 17). */
 static const RadParamSpec pQuantActFp8[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "n",     RAD_P_INT, RAD_REQUIRED },
@@ -769,7 +769,7 @@ static const RadOperandSpec oIdxScore[] = {
  * `sample_temp`, `sample_topk`, `sample_topp`, `sample_minp`, `sample_mask`, `sample_pick`,
  * `sample_argmax`), which would be eight launches over a 248K-entry row per position. libr4d's is
  * one kernel walking the vocabulary several times inside one workgroup, L2-resident after the first
- * pass. The core does not fuse ("fusion is a selection, not a compiler pass", spec §2.3), so the
+ * pass. The core does not fuse ("fusion is a selection, not a compiler pass", spec sec. 2.3), so the
  * plugin declares the fused op.
  *
  * top_k, top_p, min_p and temperature change per request, so they are launch-time parameters,
@@ -778,9 +778,9 @@ static const RadOperandSpec oIdxScore[] = {
  *
  * `query` is the drafted token per position and `u` two uniforms per position. The three outputs
  * are a draw, a draw with `query` excluded and renormalised, and `query`'s filtered probability:
- * everything a rejection-sampling verify needs in one pass (spec §10).
+ * everything a rejection-sampling verify needs in one pass (spec sec. 10).
  *
- * libref does not implement it; its oracle is llama.cpp's host sampler (spec §13). */
+ * libref does not implement it; its oracle is llama.cpp's host sampler (spec sec. 13). */
 
 /* `act` names the gate: "silu" for down_proj's input, "sigmoid" for a gated-attention o_proj's.
  * `mode` is libr4d's optional integer spelling of the same choice; `act` wins if both are given. */
@@ -788,7 +788,7 @@ static const RadOperandSpec oIdxScore[] = {
 /* Not in radiance:docs/OPS.md. Like `rmsnorm_had_quant_i8`, a fusion with no unfused equivalent: the GDN
  * gated RMS norm is per head while the rotation and the int8 scale are per token. */
 
-/* Not in radiance:docs/OPS.md; spec §2.3's example of a fused op a plugin asks for first. Every
+/* Not in radiance:docs/OPS.md; spec sec. 2.3's example of a fused op a plugin asks for first. Every
  * row-parallel linear's output is all-reduced and then normalised; fused, the all-reduce's bf16
  * output never exists. The unfused fallback is `all_reduce` then `rmsnorm_had_quant_i8`. */
 
@@ -878,7 +878,7 @@ static const RadOperandSpec oDsaPool[] = {
 };
 /* router_sigmoid_topk and moe_scatter as one op, with `ids` named once, and the `fill` of an
  * ungated shared arm's gate with 1 as an optional output. */
-/* `logit_softcap`'s, matching ref's `pMnCap` (spec §2.3). `cap` must be > 0; the op refuses a
+/* `logit_softcap`'s, matching ref's `pMnCap` (spec sec. 2.3). `cap` must be > 0; the op refuses a
  * non-positive cap (a division by zero in every lane). */
 static const RadParamSpec pMnCap[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
@@ -1583,7 +1583,7 @@ static const RadOpSchema kSchemas[] = {
  * `causal` is a constraint: the paged prefill kernels are causal and the vision kernel dense, and
  * neither serves the other's masking. */
 /* q_len <= 10 is q_len*gqa <= 64 at the gqa 6 this kernel is compiled for. It is also the bucket
- * boundary splitting `attn_paged` into decode and prefill bands (spec §2.2). */
+ * boundary splitting `attn_paged` into decode and prefill bands (spec sec. 2.2). */
 /* The int8 cache (int8 K and V, one f16 scale each per token and head; abi/rad_builder.h). */
 /* The DFlash2 drafter: head_dim 128, 4 queries per kv head, and a sliding window, which this
  * kernel supports and the h256 pair above does not. */
@@ -1603,13 +1603,13 @@ static const RadConstraint cAttnQrowH128G8I8[] = {
 /* Gemma 4 dense sliding-window prefill (r4d_attn_paged_h256_gqa2.hip): the decode leg's geometry
  * without a q_len bound, serving q_len > 32. The kernel's WIN bit masks the window and skips tiles
  * below it. Without this row the prefill band would have no device kernel, which is fatal (spec
- * §17: libref is an opt-in fallback). */
+ * sec. 17: libref is an opt-in fallback). */
 /* Gemma 3 sliding window: head_dim 128, 2 queries per kv head (r4d_attn_paged_h128_gqa2w.hip).
  * window >= 1 only: window 0 at this geometry is the tuned full-attention pair above. Decode is
  * q_len <= 32 (q_len*gqa <= 64), prefill takes the rest. */
 /* Eight queries per KV head, at both head widths (r4d_attn_paged_gqa8.hip). q_len <= 8 is
  * `q_len * gqa <= 64` at gqa 8: a decode workgroup holds 64 rows, each query position claims gqa
- * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec §2.2). */
+ * of them. As on the gqa6 leg, it is also the decode/prefill bucket boundary (spec sec. 2.2). */
 /* The decode pair at gqa 8, head_dim 256. */
 /* Four queries per KV head, head_dim 256 (r4d_attn_paged_h256_gqa4.hip): Qwen3.5-0.8B, 8 query
  * heads over 2. `q_len <= 16` is the same `q_len * gqa <= 64` bound, so every legal speculation
@@ -2245,11 +2245,11 @@ static const RadConstraint cAddRmsNorm[] = {
  * `w8a8_asym` is absent from the dtype set. */
 /* r4d_gemm_w4a8_prefill. Entry point: N % BN and K % group, BN being the variant's block width
  * (256 except for the two 1024-thread arms). N % 256 is the default's condition; the shim refuses
- * a variant whose BN does not divide N (the per-call half of spec §2.1). */
+ * a variant whose BN does not divide N (the per-call half of spec sec. 2.1). */
 
 /* =================================================================================== tunables
  *
- * spec §15: constraint matching finds a kernel that is correct for a geometry; the tile
+ * spec sec. 15: constraint matching finds a kernel that is correct for a geometry; the tile
  * configuration depends on the shape and the machine. Below is the space each kernel can be
  * instantiated over, one axis at a time, plus cross-axis legality tests a product of independent
  * lists cannot express. Each axis carries the value an untuned install runs.
@@ -2501,12 +2501,12 @@ static const RadTunable tRmsQ8[] = {
 
 /* ------------------------------------------- the small model ops and the sampler chain -------
  *
- * A constraint is a necessary condition on the geometry (spec §2.1), and these ops have almost
+ * A constraint is a necessary condition on the geometry (spec sec. 2.1), and these ops have almost
  * none. The kernels require the activation width (they read through a uint16_t), so `dtype` is
  * the row; the shims also check operand dtypes per call.
  *
  * kv_store's `block_size >= 1`, as in ref, admits every value and refuses only a query that names
- * none. The paged block size is derived from the resolved attention kernel (spec §7.2): 16.
+ * none. The paged block size is derived from the resolved attention kernel (spec sec. 7.2): 16.
  *
  * The sampler rows constrain only the extent, so they cannot match a query that named nothing (as
  * cSampleChain). n_cand is bounded because the top-k's bitonic sort runs in LDS over a
@@ -2620,7 +2620,7 @@ static const RadConstraint cQuantCols[] = { C_DIV("n", 8), C_IN("dtype", "bf16")
  * at window 512 the share read and masked falls from 20 % to 11 % with 64 rows; the narrower
  * workgroup moves a row's key tile grid with it, so the axis trades a little arithmetic for time
  * rather than time alone. Both points stay inside this op's prefill bound against libref, which is
- * why the axis is legal (perf.md §1, E4); tests/r4d_emu/test_attn_kv_sink.cpp runs both and the two
+ * why the axis is legal (perf.md sec. 1, E4); tests/r4d_emu/test_attn_kv_sink.cpp runs both and the two
  * against each other. The default is the 128-row tile: on one lane (iks, one R9700 at the 210 W cap,
  * gfx1201, `--perfkvsink 20` in both orders) 64 rows is 4.4-8.8 % faster at window 512 (8.0 % at
  * 64 heads M 1024, 4.4 % at M 2048) and 2.7-5.3 % slower where every row's mask is the same (window
@@ -3150,7 +3150,7 @@ static const RadKernelInfo kKernels[] = {
  * Distinct from sample_chain, which fuses temperature, softmax, top_k, top_p, min_p and the draw
  * in vLLM's fixed order and produces the speculative verify's outputs. These are the ops the core
  * composes per request, including stages the fused form lacks: penalties, DRY, a grammar bitmask,
- * locally-typical, XTC (spec §2.3: fusion is a selection).
+ * locally-typical, XTC (spec sec. 2.3: fusion is a selection).
  */
 
 /* ---------------------------------------------------------------------------------- attention */
