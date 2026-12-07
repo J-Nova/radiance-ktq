@@ -8,11 +8,15 @@
 #include "rad_pipe_relay.h"
 #include "rad_test.h"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -451,6 +455,275 @@ TEST(pipe_relay_env_unset_and_shape_probe_noop) {
                                            std::chrono::milliseconds(5)));
     });
     CHECK(has(msg, "test-timeout"));
+}
+
+TEST(pipe_relay_staged_helper_order_and_monotonic_freed) {
+    EnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    g_sync.unset();
+
+    const std::string path = radtest::tmp_path("relay_helper_order.bin");
+    ::unlink(path.c_str());
+
+    const int64_t rowb = 64;
+    const int64_t max_rows = 8;
+    const int ring = 4;
+
+    RadBuilder fb;
+    RadBufDecl bd{};
+    bd.dtype = RAD_BF16;
+    bd.rank = 2;
+    bd.kind = RAD_BUF_TRANSIENT;
+    bd.domain = RAD_DOMAIN_DEVICE;
+    bd.shape[0] = max_rows;
+    bd.shape[1] = 32;
+    const rad_buf src_buf = rad_decl_buffer(&fb, "src_ord", &bd);
+    const rad_buf dst_buf = rad_decl_buffer(&fb, "dst_ord", &bd);
+
+    rad::ktq::PipeRelay prod, con;
+    REQUIRE_OK(prod.open(path.c_str(), 0, 0, rowb, max_rows, ring));
+    REQUIRE_OK(con.open(path.c_str(), 1, 0, rowb, max_rows, ring));
+
+    struct HookGuard {
+        ~HookGuard() {
+            rad_fake::fake_event_query_hook() = nullptr;
+            rad_fake::fake_event_sync_hook() = nullptr;
+        }
+    } hook_guard;
+
+    std::mutex sync_mu;
+    std::condition_variable sync_cv;
+    bool ev0_in_sync = false;
+    bool release_ev0 = false;
+    bool k1_produced = false;
+
+    /* Piece 0 (ev[0]) and piece 4 (ev[0]) stay pending (q == 0 -> helper);
+     * pieces 1, 2, 3, 5 complete inline (q == 1). */
+    rad_fake::fake_event_query_hook() = [&](RadEvent e) -> int {
+        return (e == prod.ev[0]) ? 0 : 1;
+    };
+    rad_fake::fake_event_sync_hook() = [&](RadEvent e) -> int {
+        if (e == prod.ev[0]) {
+            std::unique_lock<std::mutex> lk(sync_mu);
+            ev0_in_sync = true;
+            sync_cv.notify_all();
+            sync_cv.wait(lk, [&] { return release_ev0; });
+        }
+        return RAD_OK;
+    };
+
+    RadCtx c_prod{};
+    c_prod.b = &fb;
+    c_prod.rank = 0;
+    c_prod.world = 1;
+
+    RadCtx c_con{};
+    c_con.b = &fb;
+    c_con.rank = 0;
+    c_con.world = 1;
+    c_con.capture_copies = true;
+
+    CHECK(rad::ktq::pipe_staged_ready(prod, 0, 0));
+    CHECK(prod.helper.joinable());
+
+    struct JoinGuard {
+        std::thread& t;
+        ~JoinGuard() { if (t.joinable()) t.join(); }
+    };
+
+    std::atomic<bool> saw_regression{false};
+    std::atomic<bool> prod_done{false};
+    std::thread mon_thr([&] {
+        uint64_t prev = 0;
+        while (!prod_done.load(std::memory_order_acquire) && prev < 6) {
+            const uint64_t cur = prod.freed.load(std::memory_order_acquire);
+            if (cur < prev) {
+                saw_regression.store(true, std::memory_order_release);
+                break;
+            }
+            prev = cur;
+            std::this_thread::yield();
+        }
+    });
+    JoinGuard jg_mon{mon_thr};
+
+    std::thread prod_thr([&] {
+        for (int p = 0; p < 6; ++p) {
+            const int64_t rows = 2 + (p % 3);
+            const uint8_t tag = (uint8_t)(0x30 + p);
+            if (p >= ring) {
+                const uint64_t need = (uint64_t)(p - ring + 1);
+                CHECK(rad::ktq::pipe_wait_bounded(
+                    [&] { return prod.freed.load(std::memory_order_acquire) >= need; },
+                    "producer pinned slot freed", need - 1));
+            }
+            std::memset(prod.pin_slot((uint64_t)p), tag, (size_t)rows * (size_t)rowb);
+            CHECK(rad::ktq::pipe_produce(&c_prod, prod, 0, 0, src_buf, rows));
+            if (p == 1) {
+                std::lock_guard<std::mutex> lk(sync_mu);
+                k1_produced = true;
+                sync_cv.notify_all();
+            }
+        }
+        prod_done.store(true, std::memory_order_release);
+    });
+    JoinGuard jg_prod{prod_thr};
+
+    /* Wait until k = 0 is blocked in helper sync AND k = 1 has finished pipe_produce. */
+    {
+        std::unique_lock<std::mutex> lk(sync_mu);
+        sync_cv.wait(lk, [&] { return ev0_in_sync && k1_produced; });
+        /* k = 1 must NOT jump ahead of queued k = 0 or advance freed past 0. */
+        CHECK_EQ(prod.queued.load(std::memory_order_acquire), 2ULL);
+        CHECK_EQ(prod.freed.load(std::memory_order_acquire), 0ULL);
+        CHECK_EQ(__atomic_load_n(&prod.slot(0)->ready, __ATOMIC_ACQUIRE), 0ULL);
+        CHECK_EQ(__atomic_load_n(&prod.slot(1)->ready, __ATOMIC_ACQUIRE), 0ULL);
+        release_ev0 = true;
+    }
+    sync_cv.notify_all();
+
+    for (int p = 0; p < 6; ++p) {
+        const int64_t rows = 2 + (p % 3);
+        const uint8_t tag = (uint8_t)(0x30 + p);
+        CHECK(rad::ktq::pipe_consume(&c_con, con, 1, 0, dst_buf, rows));
+        CHECK(c_con.step_fail.empty());
+        CHECK_EQ(c_con.copy_data.size(), (size_t)(p + 1));
+        if (c_con.copy_data.size() == (size_t)(p + 1)) {
+            CHECK_EQ(c_con.copy_data.back().data.size(), (size_t)rows * (size_t)rowb);
+            CHECK_EQ(c_con.copy_data.back().data[0], tag);
+            CHECK_EQ(c_con.copy_data.back().data.back(), tag);
+        }
+    }
+
+    prod_thr.join();
+    mon_thr.join();
+    CHECK(!saw_regression.load(std::memory_order_acquire));
+    CHECK(c_prod.step_fail.empty());
+    CHECK_EQ(prod.freed.load(std::memory_order_acquire), 6ULL);
+    CHECK_EQ(prod.queued.load(std::memory_order_acquire), 6ULL);
+
+    con.close();
+    prod.close();
+    ::unlink(path.c_str());
+}
+
+TEST(pipe_relay_concurrent_open_race) {
+    /* Part A: 4 concurrent rank threads open the same fresh shm path with matching layout. */
+    {
+        const std::string path = radtest::tmp_path("relay_race_match.bin");
+        ::unlink(path.c_str());
+
+        rad::ktq::PipeRelay r[4];
+        int rc[4] = {-1, -1, -1, -1};
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::thread thr[4];
+        for (int i = 0; i < 4; ++i) {
+            thr[i] = std::thread([&, i] {
+                const int role = i < 2 ? 0 : 1;
+                const int rank = i & 1;
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                rc[i] = r[i].open(path.c_str(), role, rank, 64, 8, 4);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (int i = 0; i < 4; ++i) thr[i].join();
+
+        for (int i = 0; i < 4; ++i) {
+            CHECK_EQ(rc[i], RAD_OK);
+            CHECK(r[i].base != nullptr);
+            CHECK(r[i].h != nullptr);
+            if (r[i].h) {
+                CHECK_EQ(r[i].h->magic, rad::ktq::PipeRelay::kMagic);
+                CHECK_EQ(r[i].h->ring, 4ULL);
+                CHECK_EQ(r[i].h->rowb, 64ULL);
+                CHECK_EQ(r[i].h->max_rows, 8ULL);
+                CHECK_EQ(r[i].h->readers, 2ULL);
+            }
+        }
+        for (int i = 0; i < 4; ++i) r[i].close();
+        ::unlink(path.c_str());
+    }
+
+    /* Part B: mismatched opens concurrent with active ranks must fail without truncating shm. */
+    {
+        const std::string path = radtest::tmp_path("relay_race_mismatch_active.bin");
+        ::unlink(path.c_str());
+
+        rad::ktq::PipeRelay anchor;
+        REQUIRE_OK(anchor.open(path.c_str(), 0, 0, 64, 8, 4));
+        const size_t expected_bytes = anchor.bytes;
+
+        rad::ktq::PipeRelay r[4];
+        int rc[4] = {0, 0, 0, 0};
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::thread thr[4];
+        for (int i = 0; i < 4; ++i) {
+            thr[i] = std::thread([&, i] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                if (i == 0)      rc[i] = r[i].open(path.c_str(), 0, 1, 64, 8, 4);   /* match */
+                else if (i == 1) rc[i] = r[i].open(path.c_str(), 1, 0, 64, 8, 4);   /* match */
+                else if (i == 2) rc[i] = r[i].open(path.c_str(), 1, 0, 64, 4, 4);   /* smaller */
+                else             rc[i] = r[i].open(path.c_str(), 1, 1, 128, 16, 4); /* larger */
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (int i = 0; i < 4; ++i) thr[i].join();
+
+        CHECK_EQ(rc[0], RAD_OK);
+        CHECK_EQ(rc[1], RAD_OK);
+        CHECK_EQ(rc[2], RAD_E_STATE);
+        CHECK_EQ(rc[3], RAD_E_STATE);
+        CHECK(r[2].base == nullptr);
+        CHECK(r[3].base == nullptr);
+
+        struct stat st{};
+        REQUIRE_EQ(::stat(path.c_str(), &st), 0);
+        CHECK_EQ((size_t)st.st_size, expected_bytes);
+        CHECK_EQ(anchor.h->rowb, 64ULL);
+        CHECK_EQ(anchor.h->max_rows, 8ULL);
+
+        for (int i = 0; i < 4; ++i) r[i].close();
+        anchor.close();
+        ::unlink(path.c_str());
+    }
+
+    /* Part C: fresh file race between two distinct layouts (A vs B) resolves cleanly. */
+    {
+        const std::string path = radtest::tmp_path("relay_race_split.bin");
+        ::unlink(path.c_str());
+
+        rad::ktq::PipeRelay r[4];
+        int rc[4] = {-1, -1, -1, -1};
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::thread thr[4];
+        for (int i = 0; i < 4; ++i) {
+            thr[i] = std::thread([&, i] {
+                const int64_t rowb = (i < 2) ? 64 : 128;
+                const int64_t rows = (i < 2) ? 8 : 16;
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                rc[i] = r[i].open(path.c_str(), i & 1, i & 1, rowb, rows, 4);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (int i = 0; i < 4; ++i) thr[i].join();
+
+        const bool a_won = (rc[0] == RAD_OK && rc[1] == RAD_OK &&
+                            rc[2] == RAD_E_STATE && rc[3] == RAD_E_STATE);
+        const bool b_won = (rc[2] == RAD_OK && rc[3] == RAD_OK &&
+                            rc[0] == RAD_E_STATE && rc[1] == RAD_E_STATE);
+        CHECK(a_won || b_won);
+
+        for (int i = 0; i < 4; ++i) r[i].close();
+        ::unlink(path.c_str());
+    }
 }
 
 }  // namespace
