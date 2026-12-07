@@ -9,15 +9,15 @@ BUILD_DIR=""
 HOME_DIR=""
 UNCHAINED_HOME=""
 MODELS=()
-TP=2
+TP=1
 PORT=18093
-CARDS="2,3"
+CARDS="0"
 LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
 IMAGE="stilldeadcode/radiance:2.6.0"
 CTEST_IMAGE=""
-CPUSET_CPUS="8-19"
+CPUSET_CPUS=""
 WORK_DIR=""
 WORK_ROOT="${RAD_GPU_WORK_ROOT:-}"
 FORBID_PORTS="${RAD_GPU_FORBID_PORTS:-}"
@@ -41,15 +41,15 @@ Options:
   --home DIR               Chained OOT RADIANCE_HOME directory
   --unchained-home DIR     Optional unchained OOT RADIANCE_HOME for A/B baseline
   --model PATH             Model .rad path to benchmark (repeatable)
-  --tp N                   Tensor-parallel world size: 1, 2, or 4 (default: 2)
+  --tp N                   Tensor-parallel world size: 1, 2, or 4 (default: 1)
   --port N                 Validation port (default: 18093)
-  --cards SPEC             Card list or pair: 0,1, 2,3, 0,1,2,3, k01, k23, etc. (default: 2,3)
-  --lock-cmd PATH          Card lock script supporting zeig, nimm, gib
+  --cards SPEC             Comma-separated GPU device indices, e.g. 0, 0,1, 0,1,2,3 (default: 0)
+  --lock-cmd PATH          Optional card lock script supporting: status, acquire <name> <reason>, release <name>
   --lock-names CSV         Comma-separated lock names to acquire/release (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH        Optional flock lock file for serialization
   --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.6.0)
   --ctest-image IMAGE      Container image for ctest -L gpu (default: --image)
-  --cpuset-cpus SPEC       CPU affinity capped at <= 12 cores (default: 8-19)
+  --cpuset-cpus SPEC       Optional CPU affinity capped at <= 12 cores (unset by default)
   --work-dir DIR           Output and temp directory (default: $RAD_GPU_WORK_DIR or $TMPDIR/rad-oot-gpu-check)
   --work-root DIR          Optional required prefix for work/TMPDIR (env: RAD_GPU_WORK_ROOT)
   --forbid-ports CSV       Comma-separated forbidden ports (env: RAD_GPU_FORBID_PORTS)
@@ -202,34 +202,31 @@ count_cpuset() {
   echo "$total"
 }
 
-CPU_COUNT="$(count_cpuset "$CPUSET_CPUS" || echo 0)"
-if [ "$CPU_COUNT" -le 0 ] || [ "$CPU_COUNT" -gt 12 ]; then
-  echo "ERROR: --cpuset-cpus must select 1..12 cores (got '$CPUSET_CPUS' -> $CPU_COUNT cores)" >&2
-  exit 2
+CPU_COUNT=0
+if [ -n "$CPUSET_CPUS" ]; then
+  CPU_COUNT="$(count_cpuset "$CPUSET_CPUS" || echo 0)"
+  if [ "$CPU_COUNT" -le 0 ] || [ "$CPU_COUNT" -gt 12 ]; then
+    echo "ERROR: --cpuset-cpus must select 1..12 cores (got '$CPUSET_CPUS' -> $CPU_COUNT cores)" >&2
+    exit 2
+  fi
 fi
 
-ROCR_DEVS=""
-case "$CARDS" in
-  k01) ROCR_DEVS="0,1" ;;
-  k23) ROCR_DEVS="2,3" ;;
-  k0)  ROCR_DEVS="0" ;;
-  k1)  ROCR_DEVS="1" ;;
-  k2)  ROCR_DEVS="2" ;;
-  k3)  ROCR_DEVS="3" ;;
-  *)
-    if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-      ROCR_DEVS="$CARDS"
-    else
-      echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, k01, k23, or k0..k3)" >&2
-      exit 2
-    fi
-    ;;
-esac
+if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+  ROCR_DEVS="$CARDS"
+else
+  echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, e.g. 0 or 0,1)" >&2
+  exit 2
+fi
 FIRST_DEV="${ROCR_DEVS%%,*}"
 
 IFS=',' read -ra _dev_arr <<< "$ROCR_DEVS"
 NUM_CARDS="${#_dev_arr[@]}"
 MIN_LOCKS=$(( (NUM_CARDS + 1) / 2 ))
+
+if [ "$TP" -gt "$NUM_CARDS" ]; then
+  echo "ERROR: --tp $TP exceeds available cards in --cards '$CARDS' ($NUM_CARDS card(s))" >&2
+  exit 2
+fi
 
 LOCK_LIST=()
 if [ -n "$LOCK_NAMES" ]; then
@@ -244,7 +241,7 @@ if [ -n "$LOCK_NAMES" ]; then
     echo "ERROR: --cards $ROCR_DEVS ($NUM_CARDS card(s)) requires at least $MIN_LOCKS lock name(s) in --lock-names, got ${#LOCK_LIST[@]}" >&2
     exit 2
   fi
-elif [ "$DRY_RUN" -eq 0 ] && [ -n "$LOCK_CMD" ]; then
+elif [ -n "$LOCK_CMD" ]; then
   echo "ERROR: --lock-names <csv> is required when --lock-cmd is set (need at least $MIN_LOCKS lock name(s) for --cards $ROCR_DEVS)" >&2
   exit 2
 fi
@@ -253,12 +250,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   DISP_BUILD="${BUILD_DIR:-<build-dir>}"
   DISP_HOME="${HOME_DIR:-<oot-home>}"
   DISP_UNCHAINED="${UNCHAINED_HOME:-<unchained-home-or-fence>}"
-  DISP_LOCK="${LOCK_CMD:-<lock.sh>}"
   DISP_WORK="$WORK_DIR"
+  DISP_CPUSET="${CPUSET_CPUS:+--cpuset-cpus $CPUSET_CPUS }"
   if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
     DISP_LOCKS="${LOCK_LIST[*]}"
   else
-    DISP_LOCKS="<lock-names (min $MIN_LOCKS)>"
+    DISP_LOCKS="none"
   fi
   if [ "${#MODELS[@]}" -gt 0 ]; then
     DISP_MODELS="${MODELS[*]}"
@@ -266,28 +263,31 @@ if [ "$DRY_RUN" -eq 1 ]; then
     DISP_MODELS="<model-1.rad> [<model-2.rad> ...]"
   fi
   echo "[dry-run] Validated ABI 48 chaining matrix parameters:"
-  echo "  image=$IMAGE ctest-image=$CTEST_IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, min_locks=$MIN_LOCKS, locks=$DISP_LOCKS)"
-  echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
+  echo "  image=$IMAGE ctest-image=$CTEST_IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, locks=$DISP_LOCKS)"
+  if [ -n "$CPUSET_CPUS" ]; then
+    echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
+  else
+    echo "  cpuset-cpus=unset work-dir=$DISP_WORK"
+  fi
   if [ -n "$WORK_ROOT" ]; then
     echo "  work-root=$WORK_ROOT"
   fi
   echo "  models=$DISP_MODELS"
   echo "[dry-run] Planned lock sequence:"
-  echo "  bash $DISP_LOCK zeig"
-  if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
+  if [ -n "$LOCK_CMD" ]; then
+    echo "  bash $LOCK_CMD status"
     for _ln in "${LOCK_LIST[@]}"; do
-      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"abi48 chaining matrix\""
+      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $LOCK_CMD acquire $_ln \"abi48 chaining matrix\""
     done
     echo "  trap (EXIT): release acquired locks in reverse order: ${LOCK_LIST[*]}"
   else
-    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"abi48 chaining matrix\""
-    echo "  trap (EXIT): release all acquired locks in reverse order"
+    echo "  none (dedicated host mode; pass --lock-cmd and --lock-names on shared hosts)"
   fi
   if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
     echo "[dry-run] Planned GPU ctest command:"
     echo "  docker run --rm --network none --init --user $(id -u):$(id -g) --group-add 44 --group-add 992 \\"
     echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
-    echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$FIRST_DEV -e TMPDIR=$DISP_WORK/tmp \\"
+    echo "    ${DISP_CPUSET}-e ROCR_VISIBLE_DEVICES=$FIRST_DEV -e TMPDIR=$DISP_WORK/tmp \\"
     echo "    --entrypoint ctest $CTEST_IMAGE --test-dir $DISP_BUILD -L gpu --output-on-failure"
   else
     echo "[dry-run] Planned GPU ctest command: SKIP (--skip-ctest-gpu)"
@@ -297,7 +297,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  2. chained ($DISP_HOME): diagnose + diagnose-baseline=$DISP_WORK/<model>/diag-unchained/diagnose.json"
   echo "  docker run --rm --network host --init --user $(id -u):$(id -g) --group-add 44 --group-add 992 \\"
   echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
-  echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$ROCR_DEVS -e HSA_ENABLE_IPC_MODE_LEGACY=1 \\"
+  echo "    ${DISP_CPUSET}-e ROCR_VISIBLE_DEVICES=$ROCR_DEVS -e HSA_ENABLE_IPC_MODE_LEGACY=1 \\"
   echo "    -e RADIANCE_HOME=$DISP_HOME:/opt/radiance/share/radiance -e TMPDIR=$DISP_WORK/tmp \\"
   echo "    --entrypoint /opt/radiance/bin/radiance $IMAGE --config $DISP_WORK/<model>/<mode>.yaml"
   exit 0
@@ -309,8 +309,11 @@ if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
   BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
 fi
 [ -n "$HOME_DIR" ] || { echo "ERROR: --home is required" >&2; exit 2; }
-[ -n "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd is required for live GPU runs" >&2; exit 2; }
-[ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
+if [ -n "$LOCK_CMD" ]; then
+  [ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
+else
+  echo "WARNING: --lock-cmd not set; running without external card locks (dedicated host mode)" >&2
+fi
 if [ "${#MODELS[@]}" -gt 0 ]; then
   for m in "${MODELS[@]}"; do
     [ -f "$m" ] || { echo "ERROR: --model not found: $m" >&2; exit 1; }
@@ -343,19 +346,23 @@ cleanup() {
   local rc=$?
   docker rm -f "$CONT_NAME" >/dev/null 2>&1 || true
   local i
-  for ((i = ${#LOCK_HELD[@]} - 1; i >= 0; --i)); do
-    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" gib "${LOCK_HELD[$i]}" || true
-  done
+  if [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ]; then
+    for ((i = ${#LOCK_HELD[@]} - 1; i >= 0; --i)); do
+      OWNER="$LOCK_OWNER" bash "$LOCK_CMD" release "${LOCK_HELD[$i]}" || true
+    done
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
 
-echo "=== Checking card locks ==="
-bash "$LOCK_CMD" zeig
-for _ln in "${LOCK_LIST[@]}"; do
-  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "abi48 chaining matrix gpu check"
-  LOCK_HELD+=("$_ln")
-done
+if [ -n "$LOCK_CMD" ]; then
+  echo "=== Checking card locks ==="
+  bash "$LOCK_CMD" status
+  for _ln in "${LOCK_LIST[@]}"; do
+    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" acquire "$_ln" "abi48 chaining matrix gpu check"
+    LOCK_HELD+=("$_ln")
+  done
+fi
 
 HOST_UID_GID="$(id -u):$(id -g)"
 VOL_ARGS=()
@@ -403,13 +410,18 @@ if [ -n "$BUILD_LOCK" ]; then
   lock_prefix=(flock "$BUILD_LOCK")
 fi
 
+cpuset_args=()
+if [ -n "$CPUSET_CPUS" ]; then
+  cpuset_args=(--cpuset-cpus "$CPUSET_CPUS")
+fi
+
 if [ "$SKIP_CTEST_GPU" -eq 0 ]; then
   echo "=== Step 1: ctest -L gpu in $BUILD_DIR ==="
   "${lock_prefix[@]}" docker run --rm --name "$CONT_NAME" --network none --init \
     --user "$HOST_UID_GID" --group-add 44 --group-add 992 \
     --device /dev/kfd --device /dev/dri \
     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-    --cpuset-cpus "$CPUSET_CPUS" \
+    "${cpuset_args[@]}" \
     -e "ROCR_VISIBLE_DEVICES=$FIRST_DEV" \
     -e "HOME=$RUN_DIR/home" \
     -e "TMPDIR=$TMPDIR" \
@@ -453,8 +465,10 @@ run_matrix_point() {
     echo "  chain-check:"
     echo "    model: $model_path"
     echo "    tp: $TP"
-    echo "    p2p: on"
-    echo "    tp-wire: exact"
+    if [ "$TP" -gt 1 ]; then
+      echo "    p2p: on"
+      echo "    tp-wire: exact"
+    fi
     echo "    kv-cache-dtype: bf16"
     echo "    max-model-len: 8192"
     echo "    max-num-seqs: 8"
@@ -478,7 +492,7 @@ run_matrix_point() {
     --user "$HOST_UID_GID" --group-add 44 --group-add 992 \
     --device /dev/kfd --device /dev/dri \
     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-    --cpuset-cpus "$CPUSET_CPUS" \
+    "${cpuset_args[@]}" \
     -e "ROCR_VISIBLE_DEVICES=$ROCR_DEVS" \
     -e HSA_ENABLE_IPC_MODE_LEGACY=1 \
     -e "HOME=$RUN_DIR/home" \

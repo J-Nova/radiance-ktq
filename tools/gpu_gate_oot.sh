@@ -24,12 +24,12 @@ MODELS=()
 KDA_MODEL=""
 KDA_FG_MODEL=""
 KDA_QKVFG_MODEL=""
-TP=2
-CARDS="2,3"
+TP=1
+CARDS="0"
 PORT=18093
 IMAGE="stilldeadcode/radiance:2.6.0"
 CTEST_IMAGE=""
-CPUSET_CPUS="8-19"
+CPUSET_CPUS=""
 DIAG_TOKENS=128
 DIAG_CONC="1,8"
 DIAG_RUNS=2
@@ -57,8 +57,8 @@ Usage: gpu_gate_oot.sh [options]
 
 Run the unified RDNA 4 (gfx12) GPU verification gate for radiance-ktq and
 emit structured JSON and Markdown reports with clean PASS/FAIL exit codes.
-Note: --cards (2,3), --cpuset-cpus (8-19), and --lock-cmd are maintainer defaults;
-override them on other hosts.
+Defaults target a dedicated single-GPU host (--cards 0 --tp 1, no CPU pinning,
+no external card lock). Pass --lock-cmd and --lock-names on shared hosts.
 
 Options:
   --suite quick|full         Gate suite to run (default: quick)
@@ -70,16 +70,16 @@ Options:
   --kda-model PATH           Primary bailing_ktq .rad model for gpu_check_kda_fusion.sh (full suite)
   --kda-fg-model PATH        Optional 2-way Fg .rad model for gpu_check_kda_fusion.sh
   --kda-qkvfg-model PATH     Optional 3-way QkvFg .rad model for gpu_check_kda_fusion.sh
-  --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 2)
-  --cards SPEC               GPU card list/pair, e.g. 0,1, 2,3, k01, k23 (default: 2,3)
+  --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 1)
+  --cards SPEC               Comma-separated GPU device indices, e.g. 0 or 0,1 (default: 0)
   --port N                   Base validation port in 1024..65534 (default: 18093; KDA uses port+1)
   --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.6.0)
   --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
-  --cpuset-cpus SPEC         CPU affinity capped at <= 12 cores (default: 8-19)
+  --cpuset-cpus SPEC         Optional CPU affinity capped at <= 12 cores (unset by default)
   --diagnose-tokens N        Decode tokens per diagnose stream (default: 128)
   --diagnose-concurrency L   Concurrency list capped at <= 8 (default: 1,8)
   --diagnose-runs N          Measured diagnose runs (default: 2)
-  --lock-cmd PATH            Card lock script supporting zeig, nimm, gib
+  --lock-cmd PATH            Optional card lock script supporting: status, acquire <name> <reason>, release <name>
   --lock-names CSV           Comma-separated card lock names (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH          Optional flock lock file for serialization
   --work-dir DIR             Work/staging directory (default: ${TMPDIR:-/tmp}/ktq-gpu-gate)
@@ -261,29 +261,29 @@ count_cpuset_cores() {
   echo "$total"
 }
 
-CPU_COUNT="$(count_cpuset_cores "$CPUSET_CPUS" || echo 0)"
-if [ "$CPU_COUNT" -lt 1 ] || [ "$CPU_COUNT" -gt 12 ]; then
-  echo "ERROR: --cpuset-cpus must specify 1..12 cores (got '$CPUSET_CPUS' = $CPU_COUNT cores)" >&2
-  exit 2
+CPU_COUNT=0
+if [ -n "$CPUSET_CPUS" ]; then
+  CPU_COUNT="$(count_cpuset_cores "$CPUSET_CPUS" || echo 0)"
+  if [ "$CPU_COUNT" -lt 1 ] || [ "$CPU_COUNT" -gt 12 ]; then
+    echo "ERROR: --cpuset-cpus must specify 1..12 cores (got '$CPUSET_CPUS' = $CPU_COUNT cores)" >&2
+    exit 2
+  fi
 fi
 
-ROCR_DEVS=""
-case "$CARDS" in
-  k01) ROCR_DEVS="0,1" ;;
-  k23) ROCR_DEVS="2,3" ;;
-  k0)  ROCR_DEVS="0" ;;
-  k1)  ROCR_DEVS="1" ;;
-  k2)  ROCR_DEVS="2" ;;
-  k3)  ROCR_DEVS="3" ;;
-  *)
-    if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-      ROCR_DEVS="$CARDS"
-    else
-      echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, k01, k23, or k0..k3)" >&2
-      exit 2
-    fi
-    ;;
-esac
+AUDIT_JOBS="$CPU_COUNT"
+if [ "$AUDIT_JOBS" -lt 1 ]; then
+  AUDIT_JOBS="$(nproc 2>/dev/null || echo 4)"
+  if [ "$AUDIT_JOBS" -gt 12 ]; then
+    AUDIT_JOBS=12
+  fi
+fi
+
+if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+  ROCR_DEVS="$CARDS"
+else
+  echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, e.g. 0 or 0,1)" >&2
+  exit 2
+fi
 FIRST_DEV="${ROCR_DEVS%%,*}"
 IFS=',' read -r -a _DEV_ARR <<< "$ROCR_DEVS"
 NUM_CARDS="${#_DEV_ARR[@]}"
@@ -423,12 +423,8 @@ if [ "$DRY_RUN" -eq 0 ]; then
     [ -f "$KDA_QKVFG_MODEL" ] || { echo "ERROR: --kda-qkvfg-model not found: $KDA_QKVFG_MODEL" >&2; exit 1; }
     KDA_QKVFG_MODEL="$(norm_abs_path "$KDA_QKVFG_MODEL")"
   fi
-  # Fail fast if Stages 4 or 5 will execute without required --lock-cmd.
-  if { [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; } || { [ "$SUITE" = "full" ] && [ -n "$KDA_MODEL" ] && [ -n "$HOME_DIR" ]; }; then
-    if [ -z "$LOCK_CMD" ]; then
-      echo "ERROR: --lock-cmd and --lock-names are required for live chaining matrix or KDA fusion stages" >&2
-      exit 2
-    fi
+  if [ -z "$LOCK_CMD" ]; then
+    echo "WARNING: --lock-cmd not set; running live GPU stages without external card locks (dedicated host mode)" >&2
   fi
 fi
 
@@ -451,7 +447,7 @@ cleanup() {
   local i
   if [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ]; then
     for ((i=${#LOCK_HELD[@]} - 1; i >= 0; i--)); do
-      OWNER="$LOCK_OWNER" bash "$LOCK_CMD" gib "${LOCK_HELD[$i]}" >/dev/null 2>&1 || true
+      OWNER="$LOCK_OWNER" bash "$LOCK_CMD" release "${LOCK_HELD[$i]}" >/dev/null 2>&1 || true
     done
   fi
   exit "$rc"
@@ -460,9 +456,10 @@ trap cleanup EXIT
 
 acquire_locks() {
   [ -n "$LOCK_CMD" ] && [ "${#LOCK_LIST[@]}" -gt 0 ] || return 0
+  bash "$LOCK_CMD" status
   local ln
   for ln in "${LOCK_LIST[@]}"; do
-    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$ln" "gpu_gate_oot (${SUITE})"
+    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" acquire "$ln" "gpu_gate_oot (${SUITE})"
     LOCK_HELD+=("$ln")
   done
 }
@@ -471,7 +468,7 @@ release_locks() {
   local i
   [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ] || return 0
   for ((i=${#LOCK_HELD[@]} - 1; i >= 0; i--)); do
-    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" gib "${LOCK_HELD[$i]}" || true
+    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" release "${LOCK_HELD[$i]}" || true
   done
   LOCK_HELD=()
 }
@@ -555,7 +552,9 @@ build_ctest_cmd() {
     CTEST_CMD+=(
       docker run --rm --name "$CTEST_CONT_NAME" --network none --init
       -u "$(id -u):$(id -g)" --group-add 44 --group-add 992
-      --cpuset-cpus "$CPUSET_CPUS"
+    )
+    [ -n "$CPUSET_CPUS" ] && CTEST_CMD+=(--cpuset-cpus "$CPUSET_CPUS")
+    CTEST_CMD+=(
       --device=/dev/kfd --device=/dev/dri
       --security-opt seccomp=unconfined --ulimit memlock=-1:-1
       -v "$bdir:$bdir"
@@ -583,17 +582,19 @@ build_audit_cmd() {
     AUDIT_CMD+=(
       docker run --rm --network none
       -u "$(id -u):$(id -g)"
-      --cpuset-cpus "$CPUSET_CPUS"
+    )
+    [ -n "$CPUSET_CPUS" ] && AUDIT_CMD+=(--cpuset-cpus "$CPUSET_CPUS")
+    AUDIT_CMD+=(
       -v "$SRC:$SRC:ro"
       -v "$bdir:$bdir:ro"
       -v "${WORK_DIR}:${WORK_DIR}"
-      -e "J=$CPU_COUNT"
+      -e "J=$AUDIT_JOBS"
       -e "TMPDIR=${WORK_DIR}/tmp"
       --entrypoint python3 "$CTEST_IMAGE"
       -B "$SRC/tools/chain_scalar_audit_oot.py" "$bdir" "${WORK_DIR}/chain-audit" --check
     )
   else
-    AUDIT_CMD+=(env "J=$CPU_COUNT" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$bdir" "${WORK_DIR}/chain-audit" --check)
+    AUDIT_CMD+=(env "J=$AUDIT_JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$bdir" "${WORK_DIR}/chain-audit" --check)
   fi
 }
 
@@ -613,10 +614,12 @@ run_parity_hook() {
 GATE_T0="$(python3 -B -c 'import time; print(f"{time.monotonic():.6f}")')"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] gpu_gate_oot.sh suite=${SUITE} cards=${CARDS} (devs=${ROCR_DEVS}) tp=${TP} cpuset=${CPUSET_CPUS} conc=${DIAG_CONC}"
+  echo "[dry-run] gpu_gate_oot.sh suite=${SUITE} cards=${CARDS} (devs=${ROCR_DEVS}) tp=${TP} cpuset=${CPUSET_CPUS:-unset} conc=${DIAG_CONC}"
   echo "[dry-run] target image: ${IMAGE} (ctest_image=${CTEST_IMAGE:-host})"
   if [ -n "$LOCK_CMD" ]; then
-    echo "[dry-run] card locks: cmd=${LOCK_CMD} names=${LOCK_LIST[*]}"
+    echo "[dry-run] card locks: cmd=${LOCK_CMD} names=${LOCK_LIST[*]} verbs=status/acquire/release"
+  else
+    echo "[dry-run] card locks: none (dedicated host mode)"
   fi
   echo "[dry-run] reports: json=${JSON_OUT} md=${MD_OUT}"
 fi
@@ -677,12 +680,12 @@ if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
     --cards "$CARDS"
     --port "$PORT"
     --image "$IMAGE"
-    --cpuset-cpus "$CPUSET_CPUS"
     --diagnose-tokens "$DIAG_TOKENS"
     --diagnose-concurrency "$DIAG_CONC"
     --diagnose-runs "$DIAG_RUNS"
     --work-dir "${WORK_DIR}/chaining-matrix"
   )
+  [ -n "$CPUSET_CPUS" ] && CHAIN_ARGS+=(--cpuset-cpus "$CPUSET_CPUS")
   [ -n "$UNCHAINED_HOME" ] && CHAIN_ARGS+=(--unchained-home "$UNCHAINED_HOME")
   [ -n "$LOCK_CMD" ] && CHAIN_ARGS+=(--lock-cmd "$LOCK_CMD")
   [ -n "$LOCK_NAMES" ] && CHAIN_ARGS+=(--lock-names "$LOCK_NAMES")
@@ -709,12 +712,12 @@ if [ "$SUITE" = "full" ]; then
       --cards "$CARDS"
       --port "$((PORT + 1))"
       --image "$IMAGE"
-      --cpuset-cpus "$CPUSET_CPUS"
       --diagnose-tokens "$DIAG_TOKENS"
       --diagnose-concurrency "1"
       --diagnose-runs "$DIAG_RUNS"
       --work-dir "${WORK_DIR}/kda-fusion"
     )
+    [ -n "$CPUSET_CPUS" ] && KDA_ARGS+=(--cpuset-cpus "$CPUSET_CPUS")
     [ -n "$KDA_FG_MODEL" ] && KDA_ARGS+=(--fg-model "$KDA_FG_MODEL")
     [ -n "$KDA_QKVFG_MODEL" ] && KDA_ARGS+=(--qkvfg-model "$KDA_QKVFG_MODEL")
     [ -n "$LOCK_CMD" ] && KDA_ARGS+=(--lock-cmd "$LOCK_CMD")
@@ -792,7 +795,7 @@ report = {
         "image": image,
         "cards": cards,
         "tp": int(tp),
-        "cpuset_cpus": cpuset,
+        "cpuset_cpus": cpuset or None,
         "diagnose_concurrency": conc,
     },
     "stages": stages,
@@ -806,7 +809,7 @@ md_lines = [
     f"- Timestamp (UTC): `{ts}`",
     f"- Mode: `{report['mode']}`",
     f"- Image: `{image}`",
-    f"- Cards / TP: `{cards}` / `TP{tp}` (cpuset `{cpuset}`, conc `{conc}`)",
+    f"- Cards / TP: `{cards}` / `TP{tp}` (cpuset `{cpuset or 'unset'}`, conc `{conc}`)",
     f"- Total duration: `{float(dur):.2f}s`",
     "",
     "| Stage | Status | Exit | Duration (s) | Notes |",
