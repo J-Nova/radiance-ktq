@@ -519,15 +519,16 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   } while (0)
 
   if constexpr (FUSE_ROT) {
-    // Fuse rotate128 cooperatively into double-buffered LDS (2 stages x MATS x 16 x 132 halfs <= 16,896 B <= smem 20,480 B).
-    // Eliminates ktqi_moe_prep_kernel and p.xr global memory round-trips for decode gate_up / up.
-    constexpr int kFusedStr = 132;
-    constexpr int kMatHalfs = 16 * kFusedStr;
+    // Fuse rotate128 cooperatively into double-buffered XOR-swizzled LDS (2 stages x MATS x 16 x 128 halfs = 16 KiB
+    // for MATS=2, 8 KiB for MATS=1). Swizzle chunk ^ ((row & 15) << 1) is bank-conflict-free on both 8-B stores
+    // and 8-B frag_lds reads, keeping gate_up within 16 KiB (4 WGs/CU = 8 waves/SIMD on gfx1201).
+    constexpr int kMatHalfs = 16 * 128;
     constexpr int kStageHalfs = MATS * kMatHalfs;
     const int nkb_s = kb1 - kb0;
     const int nrows = r1 - rc;
     const int w_mat = wave & 3;
     const int lrow = in_run[0] ? nl : 0;
+    const int rsw = (lrow & 15) << 1;
     typedef const __attribute__((address_space(1))) v2u* gv2;
     const gu8 xb = (gu8)ktqi_uniform_ptr(p.x);
     const gu8 suh_ptr = (gu8)(const unsigned char*)ktqi_uniform_ptr(mat ? w.suh1 : w.suh);
@@ -542,7 +543,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
           const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + kb * 128 + 4 * lane) * 2);
           o = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
         }
-        *(v2u*)(dst_mat + bi * kFusedStr + 4 * lane) = o;
+        const int sc = lane ^ ((bi & 15) << 1);
+        *(v2u*)(dst_mat + bi * 128 + 4 * sc) = o;
       }
     };
     unsigned wb[2][NPW][2][NW];
@@ -552,12 +554,15 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     lds_barrier();
     for (int g = 0; g < nkb_s; g++) {
       const int cur = g & 1, nxt = cur ^ 1;
-      const _Float16* const src_row = ((const _Float16*)lds) + cur * kStageHalfs + mat * kMatHalfs + lrow * kFusedStr;
+      const _Float16* const src_row = ((const _Float16*)lds) + cur * kStageHalfs + mat * kMatHalfs + lrow * 128;
       if (g + 1 < nkb_s) stage_rot(kb0 + g + 1, nxt);
 #pragma unroll
       for (int u = 0; u < 8; u++) {
         const int ks = g * 8 + u;
-        const v8h af = frag_lds(src_row + u * 16 + 4 * h);
+        const int c0 = (4 * u + h) ^ rsw, c1 = (4 * u + h + 2) ^ rsw;
+        const v2ull ax = {*(const unsigned long long*)(src_row + 4 * c0),
+                          *(const unsigned long long*)(src_row + 4 * c1)};
+        const v8h af = __builtin_bit_cast(v8h, ax);
         v8h wf[NPW];
 #pragma unroll
         for (int j = 0; j < NPW; j++) wf[j] = plan.decode(wb[u & 1][j]);
@@ -683,7 +688,7 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
-__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : ((MATS == 1 && MT == 1) ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : ((MATS == 1 && MT == 1) ? 8 : 6))))
+__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6))))
 ktqi_moe_gemm_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
@@ -1343,7 +1348,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
   const size_t min_down_smem = (!decode && use_i8) ? (size_t)9216 : (size_t)8 * 256 * 4;
-  size_t smem = (gate_up || up) ? (size_t)kHrotStage + 4096 : min_down_smem;
+  size_t smem = gate_up ? (size_t)kHrotStage : min_down_smem;
   if (use_i8 && !decode) {   // moe_i8_pass's two tiles of staged rows and scales (the epilogue reuses the region)
     const size_t need = KTQI_MOE_I8_LDS(mats, wide ? a->rw : pre_rw);
     if (need > smem) smem = need;

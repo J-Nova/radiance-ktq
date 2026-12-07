@@ -463,6 +463,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
   }
   lds_barrier();
   [[maybe_unused]] float epc_e[8], epc_o[8];  // EPIC: the even / odd tiles' sums
+  [[maybe_unused]] v4u hrot_u[OPW];
   if (!ksplit && writer && in_run) {
 #pragma unroll
     for (int o = 0; o < OPW; o++) {
@@ -495,8 +496,8 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           out_hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
         }
         const v4u out_u = __builtin_bit_cast(v4u, out_hv);
-        if (p.h_rot)  // v3 EPI 1: staged, rotated below with down's suh before it is stored
-          *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
+        if (p.h_rot)  // v3 EPI 1: staged into lds[0..4096) after xs reads finish below
+          hrot_u[o] = out_u;
         else
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
@@ -539,7 +540,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
           }
           const v4u out_u = __builtin_bit_cast(v4u, out_hv);
           if (p.h_rot)
-            *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out_u;
+            hrot_u[o] = out_u;
           else
             st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
         } else {
@@ -580,8 +581,16 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
       // a8g128 (int8 aq[y_cols] + f32 sa[y_cols / 128]) in-place in the row's 2 * y_pitch bytes so down skips
       // moe_prep. One wave a row of the pass; a row not in the run is not written, a dropped row is zeros.
       lds_barrier();
+      if (!ksplit && writer && in_run) {
+#pragma unroll
+        for (int o = 0; o < OPW; o++) {
+          const int t = col_local * OPW + o;
+          *(v4u*)((_Float16*)lds + (lane & 15) * 128 + 16 * t + 8 * h) = hrot_u[o];
+        }
+      }
+      lds_barrier();
       typedef const __attribute__((address_space(1))) v2u* gv2;
-      const _Float16* hst = (const _Float16*)((const unsigned char*)lds + kHrotStage);
+      const _Float16* hst = (const _Float16*)lds;
       const int nwv = (int)KTQR4D_BDIM / WAVE32, wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32));
       const int rc = row - (lane & 15);
       const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
