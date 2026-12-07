@@ -1841,7 +1841,7 @@ void test_r063_dflash2_consolidation_and_fusions() {
 
     /* 3. Plain rotated i8a8h DFlash2 enables gemm_nt_q_multi for M <= 16. */
     {
-        RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_F32, 1, 128);
+        RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
         rad_enc_copy_str(i8h.transform, "fwht128");
 
         MetaBuild mb;
