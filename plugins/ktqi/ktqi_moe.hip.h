@@ -439,6 +439,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
   constexpr bool FUSE_ROT = (MT == 1 && TOK_X);
+  static_assert(!FUSE_ROT || NPW == 2, "FUSE_ROT assumes 4 waves/matrix (NPW == 2)");
   constexpr int PF = (MT == 1) ? 3 : KTQI_MOE_PF;
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
@@ -520,15 +521,15 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 
   if constexpr (FUSE_ROT) {
     // Fuse rotate128 cooperatively into double-buffered XOR-swizzled LDS (2 stages x MATS x 16 x 128 halfs = 16 KiB
-    // for MATS=2, 8 KiB for MATS=1). Swizzle chunk ^ ((row & 15) << 1) is bank-conflict-free on both 8-B stores
-    // and 8-B frag_lds reads, keeping gate_up within 16 KiB (4 WGs/CU = 8 waves/SIMD on gfx1201).
+    // for MATS=2, 8 KiB for MATS=1). Swizzle chunk ^ (row & 15) is bank-conflict-free on both 8-B stores
+    // and 8-B frag_lds reads across all nrows 1..16, keeping gate_up within 16 KiB (4 WGs/CU = 8 waves/SIMD).
     constexpr int kMatHalfs = 16 * 128;
     constexpr int kStageHalfs = MATS * kMatHalfs;
     const int nkb_s = kb1 - kb0;
     const int nrows = r1 - rc;
     const int w_mat = wave & 3;
     const int lrow = in_run[0] ? nl : 0;
-    const int rsw = (lrow & 15) << 1;
+    const int rsw = lrow & 15;
     typedef const __attribute__((address_space(1))) v2u* gv2;
     const gu8 xb = (gu8)ktqi_uniform_ptr(p.x);
     const gu8 suh_ptr = (gu8)(const unsigned char*)ktqi_uniform_ptr(mat ? w.suh1 : w.suh);
@@ -537,14 +538,14 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
       _Float16* const dst_mat = ((_Float16*)lds) + st * kStageHalfs + mat * kMatHalfs;
       const v2u sv = *(gv2)(suh_ptr + (size_t)(kb * 128 + 4 * lane) * 2);
       for (int bi = w_mat; bi < nrows; bi += 4) {
-        const int bt = sorted[rc + bi];
+        const int bt = __builtin_amdgcn_readfirstlane(sorted[rc + bi]);
         v2u o = (v2u)(0u);
         if (bt >= 0) {
           const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
           const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + kb * 128 + 4 * lane) * 2);
           o = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
         }
-        const int sc = lane ^ ((bi & 15) << 1);
+        const int sc = lane ^ (bi & 15);
         *(v2u*)(dst_mat + bi * 128 + 4 * sc) = o;
       }
     };
@@ -562,7 +563,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
       if (g + 1 < nkb_s && w_mat < nrows) {
         const int nkb_i = kb0 + g + 1;
         nsv = *(gv2)(suh_ptr + (size_t)(nkb_i * 128 + 4 * lane) * 2);
-        nbt = sorted[rc + w_mat];
+        nbt = __builtin_amdgcn_readfirstlane(sorted[rc + w_mat]);
         if (nbt >= 0) {
           const int xrow = (int)min(moe_slot_token((uint32_t)nbt, inv_k), (uint32_t)(p.n_tok - 1));
           nxv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + nkb_i * 128 + 4 * lane) * 2);
@@ -587,16 +588,16 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
           const int nkb_i = kb0 + g + 1;
           _Float16* const dst_mat = ((_Float16*)lds) + nxt * kStageHalfs + mat * kMatHalfs;
           const v2u o0 = nbt >= 0 ? rotate128_math(nxv, nsv, p.x_bf16 == 0, lane) : (v2u)(0u);
-          *(v2u*)(dst_mat + w_mat * 128 + 4 * (lane ^ ((w_mat & 15) << 1))) = o0;
+          *(v2u*)(dst_mat + w_mat * 128 + 4 * (lane ^ (w_mat & 15))) = o0;
           for (int bi = w_mat + 4; bi < nrows; bi += 4) {
-            const int bt = sorted[rc + bi];
+            const int bt = __builtin_amdgcn_readfirstlane(sorted[rc + bi]);
             v2u o = (v2u)(0u);
             if (bt >= 0) {
               const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
               const v2u xv = *(gv2)(xb + ((size_t)xrow * p.x_pitch + nkb_i * 128 + 4 * lane) * 2);
               o = rotate128_math(xv, nsv, p.x_bf16 == 0, lane);
             }
-            *(v2u*)(dst_mat + bi * 128 + 4 * (lane ^ ((bi & 15) << 1))) = o;
+            *(v2u*)(dst_mat + bi * 128 + 4 * (lane ^ (bi & 15))) = o;
           }
         }
         lds_barrier();
@@ -931,7 +932,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 
 // ----------------------------------------------------------------------------- INT8 WMMA tile (moe_i8_pass)
 // 128-K activation tile in LDS (s_a[MATS][16*MT][136], s_as[MATS][16*MT]),
-// inline register weight decode (plan.decode8 + __shfl_xor 16 + ktqi_wdec8_frag), kRbBias / kRbFlush=8 fold,
+// inline register weight decode (plan.decode8 in native k-order, ds_load_2addr_b32 activations), kRbBias / kRbFlush=8 fold,
 // KTQI_A8_WS scaling, and shared epilogue_block.
 // DBUF (the prefill forms, MT > 1): two such tiles (KTQI_MOE_I8_LDS). Block kb + 1's rows and scales are loaded into
 // registers before block kb's decode and WMMAs (their latency runs under them), stored into the other tile after them,
@@ -1344,11 +1345,11 @@ static const void* moe_fn(bool gate_up, bool up, bool decode, bool chain, bool k
 }
 
 // One op at rate policy R:
-//   auto: decode uses single unified launch (ktqi_moe_auto_kernel when T > DOT_ROWS, else dot_run);
-//         prefill uses dot_run + i8 WMMA.
+//   auto: host moe_auto_pick() resolves to f16 (sparse decode / small T) or i8 (dense prefill);
+//         direct AUTO launches retain the unified dot_run/auto_kernel path.
 //   dot:  dot_run + f16 WMMA.
 //   i8:   i8 WMMA.
-//   f16:  f16 WMMA.
+//   f16:  f16 WMMA (with fused decode rotate128 and optional K-split on gate_up/up).
 template <class R>
 static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const Ktqr4dGemm& g = a->q.g;
@@ -1360,6 +1361,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const bool use_i8 = is_auto || is_i8;
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
   if (gate_up && up) return RAD_E_INVAL;
+  if ((gate_up || up) && !a->rot) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
   const int pre_rw = 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
   const bool wide = is_i8 && !decode && a->rw == ktqi_moe_rw_i8(gate_up);   // moe.c: the int8 tile alone, its own tiles a unit
@@ -1371,8 +1373,9 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   if (prc != RAD_OK) return prc;
   KtqiMoe q = *a;
   const int ncb = g.y_cols / 128;
+  const int nkb = g.cls[0].cols / 128;
   bool ks = decode && (gate_up || up) && (can_dot || a->moe_mode == KTQI_MOE_MODE_F16) &&
-            q.q.ksn > 1 && q.q.part && (int64_t)ncb * a->max_units <= KTQI_MOE_KCTR_N;
+            q.q.ksn > 1 && q.q.ksn <= nkb && q.q.part && (int64_t)ncb * a->max_units <= KTQI_MOE_KCTR_N;
   if (ks && !(q.q.kctr = ktqi_kctr_for_shared(stream, g.y))) ks = false;
   if (!ks) q.q.ksn = 1;
   void* args[] = {&q};

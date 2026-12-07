@@ -62,9 +62,14 @@ static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int m) {
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
 
-/* Decode K-split slice count (1, 2, or 4) for gate_up/up dot_run when grid.x * max_units < 64.
+/* Decode K-split slice count (1, 2, or 4) for gate_up/up moe_pass/dot_run when grid.x * max_units < 64.
  * Requires >= 2 128-K blocks per slice and bounds total split workgroups to KTQI_MOE_KS_MAX_WGS.
  * Optional KTQI_MOE_KSN=0|1|2|4 overrides the heuristic for benchmarking. */
+static int env_nonempty(const char* name) {
+    const char* s = getenv(name);
+    return s && *s;
+}
+
 static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
     const int64_t nkb = K / 128;
     const int64_t base_wgs = ncb * max_units;
@@ -108,7 +113,7 @@ int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
 static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
     if (g->op == KTQI_MOE_DOWN || g->K < 512) return 0;
     const int64_t mats = g->op == KTQI_MOE_GATE_UP ? 2 : 1;
-    if (mode == KTQI_MOE_MODE_AUTO || (mode == KTQI_MOE_MODE_F16 && getenv("KTQI_MOE_KSN") != NULL))
+    if (mode == KTQI_MOE_MODE_AUTO || (mode == KTQI_MOE_MODE_F16 && env_nonempty("KTQI_MOE_KSN")))
         return KTQI_MOE_F16_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
     if (mode == KTQI_MOE_MODE_DOT)
         return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
@@ -240,7 +245,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* In explicit F16 mode, keep unsplit unless KTQI_MOE_KSN is set so decode==prefill stays bit-exact. */
-    const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) && (raw_mode == KTQI_MOE_MODE_AUTO || getenv("KTQI_MOE_KSN") != NULL);
+    const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) && (raw_mode == KTQI_MOE_MODE_AUTO || env_nonempty("KTQI_MOE_KSN"));
     const int ksn = (tok_in && rw == 16 && (can_dot || allow_f16_ks)) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
     const int64_t part_b = ksn > 1
         ? (mode == KTQI_MOE_MODE_F16 ? KTQI_MOE_F16_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn)

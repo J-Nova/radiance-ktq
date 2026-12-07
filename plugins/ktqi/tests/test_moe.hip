@@ -1035,9 +1035,9 @@ static void test_qwen4_suite() {
     long n_chain = 0, n_ks = 0, n_ha8 = 0;
 
     auto check_q4 = [&](const char* name, int m, int64_t W, int64_t D, int64_t ne, int64_t k, int64_t ntok,
-                        bool check_ref, bool check_ks) {
-        RNG = 0x44040000ull ^ (uint64_t)(m * 131 + W * 17 + ntok * 31 + ne);
-        Case c = make_case(m, W, D, ne, k, ntok, 1, 1, 2, 16, 2);
+                        bool check_ref, bool check_ks, bool is_up = false) {
+        RNG = 0x44040000ull ^ (uint64_t)(m * 131 + W * 17 + ntok * 31 + ne) ^ (is_up ? 0x5555ull : 0ull);
+        Case c = make_case(m, W, D, ne, k, ntok, 1, 1, 2, 16, 2, true, is_up);
 
         set_env_opt("KTQI_MOE_MODE", nullptr);
         set_env_opt("KTQI_MOE_FORM", nullptr);
@@ -1119,6 +1119,8 @@ static void test_qwen4_suite() {
     check_q4("Q4 TP1 W512 m72(4.5) tok1",  72, 512, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP2 W256 m84(5.25) tok1", 84, 256, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP2 W256 m96(6.0) tok1",  96, 256, 2048, 256, 8,  1, true,  true);
+    check_q4("Q4 TP2 W256 m96(6.0) up KS", 96, 256, 2048, 256, 8,  1, true,  true,  true);
+    check_q4("Q4 TP2 W256 m100(6.25) up KS", 100, 256, 2048, 256, 8, 1, true, true, true);
     check_q4("Q4 TP4 W128 m92(5.75) tok1", 92, 128, 2048, 256, 8,  1, true,  true);
     check_q4("Q4 TP2 W256 m72(4.5) tok8",  72, 256, 2048, 256, 8,  8, true,  false);
     check_q4("Q4 TP4 W128 m84(5.25) tok24",84, 128, 2048, 256, 8, 24, true,  false);

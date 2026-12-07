@@ -2,7 +2,7 @@
 // rate m / 16 in codebook CB. The kernels (ktqi_nt.hip.h) take one as a template parameter R:
 //   R::CBV              the codebook (the rate-free kernels are instantiated once a codebook translation unit)
 //   R::NW               words a run of four positions reads (2 or 3)
-//   R::K4               the K = 4 three-load form applies (integer K 4 only)
+//   R::K4               the three-load shared-word form applies (integer K = 4 and K = 5)
 //   R::words(m)         u32 a tile (a constant for integer K, so the addressing folds)
 //   R(lane, m)          the lane's plan: woff[2][NW] (word indices), the decode's state
 //   decode(w)           the lane's v8h A fragment from its words w[run][x] = tile word woff[run][x]
@@ -256,8 +256,8 @@ struct RateFrac {
       const unsigned lo = __builtin_amdgcn_alignbit(w[NW - 2], w[NW - 1], shift[r]);
       unsigned st[4];
       if constexpr (MODE == 2) {
-        // For m=86..126, off[1] <= 16 and off[2] <= 8 across all 32 lanes (off+16 <= 32), so st[1] and st[2]
-        // extract directly from lo via single-instruction v_bfe_u32 without waiting on hi or 0xFFFF masks.
+        // For m=86..126, off[1] <= 16 and off[2] <= 16 across all 32 lanes (host-checked in ktqi_plan_tab_test.cpp),
+        // so st[1] and st[2] extract directly from lo via single-instruction v_bfe_u32 without waiting on hi.
         const unsigned hi = __builtin_amdgcn_alignbit(w[0], w[1], shift[r]);
         st[0] = __builtin_amdgcn_ubfe(__builtin_amdgcn_alignbit(hi, lo, off[r][0]), 0, 16);
         st[1] = __builtin_amdgcn_ubfe(lo, off[r][1], 16);

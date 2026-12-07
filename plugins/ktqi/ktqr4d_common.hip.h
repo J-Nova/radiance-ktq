@@ -343,8 +343,8 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
 // a dropped row in the run is written as zeros, rows past the run are not written. Workgroup-wide (two barriers).
 // (epilogue_block follows svh_early below.)
 //
-// v3 EPI 1: gate_up's h block staged at this LDS byte offset (16 rows x 128 f16 = 4 KB, past the epilogue's 16 KB
-// of tiles; the launcher allocates kHrotStage + 4096 at least).
+// Epilogue LDS footprint for gate_up (16 KiB: 2 matrices x 8 tiles x 256 floats). When p.h_rot != 0,
+// epilogue_block reuses lds[0..4096) after a barrier to stage the 16 x 128 f16 rotated h block.
 constexpr int kHrotStage = 16384;
 
 // Output tiles t (0..7 of a 128-column block) a wave writes in the epilogue: 8 / WV, or one for the first 8 waves when
