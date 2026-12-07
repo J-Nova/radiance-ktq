@@ -12,18 +12,21 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
 GPU_GATE = TOOLS_DIR / "gpu_gate_oot.sh"
+CHAIN_CHECK = TOOLS_DIR / "gpu_check_chaining_matrix.sh"
+KDA_CHECK = TOOLS_DIR / "gpu_check_kda_fusion.sh"
 
 
 class TestGpuGateOot(unittest.TestCase):
     def test_bash_syntax_clean(self) -> None:
-        res = subprocess.run(
-            ["bash", "-n", str(GPU_GATE)],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
+        for script in (GPU_GATE, CHAIN_CHECK, KDA_CHECK):
+            res = subprocess.run(
+                ["bash", "-n", str(script)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr}")
 
     def test_dry_run_default_zero_args(self) -> None:
         res = subprocess.run(
@@ -35,8 +38,53 @@ class TestGpuGateOot(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("suite=quick", res.stdout)
+        self.assertIn("cards=0 (devs=0) tp=1 cpuset=unset", res.stdout)
+        self.assertIn("card locks: none (dedicated host mode)", res.stdout)
         self.assertIn("stage=ctest_gpu_quick", res.stdout)
         self.assertIn("GPU GATE DRY-RUN OK", res.stdout)
+
+    def test_helper_scripts_dry_run_neutral_defaults_and_locks(self) -> None:
+        for script in (CHAIN_CHECK, KDA_CHECK):
+            res = subprocess.run(
+                ["bash", str(script), "--dry-run"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr + res.stdout}")
+            self.assertIn("tp=1", res.stdout)
+            self.assertIn("cards=0 (devs=0, locks=none)", res.stdout)
+            self.assertIn("cpuset-cpus=unset", res.stdout)
+            self.assertIn("dedicated host mode", res.stdout)
+            for legacy in ("zeig", "nimm", "gib", "k01", "k23", "8-19"):
+                self.assertNotIn(legacy, res.stdout)
+
+            res_locked = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "--dry-run",
+                    "--cards",
+                    "0,1",
+                    "--tp",
+                    "2",
+                    "--cpuset-cpus",
+                    "0-7",
+                    "--lock-cmd",
+                    "/tmp/card-lock.sh",
+                    "--lock-names",
+                    "pair01",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_locked.returncode, 0, f"{script.name}: {res_locked.stderr + res_locked.stdout}")
+            self.assertIn("bash /tmp/card-lock.sh status", res_locked.stdout)
+            self.assertIn("bash /tmp/card-lock.sh acquire pair01", res_locked.stdout)
+            self.assertIn("--cpuset-cpus 0-7", res_locked.stdout)
 
     def test_dry_run_full_emits_structured_json_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,6 +169,8 @@ class TestGpuGateOot(unittest.TestCase):
             (["--dry-run", "--diagnose-concurrency", "1,16"], "integers in 1..8"),
             (["--dry-run", "--cpuset-cpus", "0-15"], "1..12 cores"),
             (["--dry-run", "--cards", "badcard"], "unsupported --cards"),
+            (["--dry-run", "--cards", "k01"], "unsupported --cards"),
+            (["--dry-run", "--cards", "k23"], "unsupported --cards"),
             (["--dry-run", "--port", "19082", "--forbid-ports", "19081, 19082"], "forbidden port"),
             (["--dry-run", "--forbid-names", "prodsvc", "--home", "/srv/prodsvc"], "forbidden substring"),
             (["--dry-run", "--lock-cmd", "/tmp/lock.sh"], "--lock-names <csv> is required"),
@@ -174,7 +224,7 @@ class TestGpuGateOot(unittest.TestCase):
             env = dict(os.environ)
             env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
 
-            # 1. PASS path (mock ctest + passing parity hook)
+            # 1. PASS path (mock ctest + passing parity hook, dedicated host mode without --lock-cmd)
             res_ok = subprocess.run(
                 [
                     "bash",
@@ -195,15 +245,67 @@ class TestGpuGateOot(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+            self.assertIn("WARNING: --lock-cmd not set", res_ok.stderr)
             rep_ok = json.loads((work_pass / "gpu_gate_report.json").read_text(encoding="utf-8"))
             self.assertEqual(rep_ok["status"], "PASS")
+            self.assertEqual(rep_ok["config"]["cards"], "0")
+            self.assertEqual(rep_ok["config"]["tp"], 1)
+            self.assertIsNone(rep_ok["config"]["cpuset_cpus"])
             by_name = {s["name"]: s for s in rep_ok["stages"]}
             self.assertEqual(by_name["ctest_gpu_quick"]["status"], "PASS")
             self.assertIn("ctest --test-dir", by_name["ctest_gpu_quick"]["command"])
             self.assertEqual(by_name["plugin_parity_hook"]["status"], "PASS")
             self.assertIn("parity-pass", by_name["plugin_parity_hook"]["command"])
 
-            # 2. FAIL path (failing parity hook returns exit code 1 and records FAIL in report)
+            # 2. Neutral --lock-cmd protocol (status / acquire / release in reverse order)
+            lock_log = tmp_path / "lock.log"
+            mock_lock = tmp_path / "card-lock.sh"
+            mock_lock.write_text(
+                f"#!/usr/bin/env bash\necho \"$*\" >> \"{lock_log}\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            mock_lock.chmod(mock_lock.stat().st_mode | stat.S_IXUSR)
+            work_locked = tmp_path / "work-locked"
+            res_locked = subprocess.run(
+                [
+                    "bash",
+                    str(GPU_GATE),
+                    "--suite",
+                    "quick",
+                    "--build-dir",
+                    str(build_dir),
+                    "--cards",
+                    "0,1,2,3",
+                    "--tp",
+                    "4",
+                    "--lock-cmd",
+                    str(mock_lock),
+                    "--lock-names",
+                    "pair01,pair23",
+                    "--work-dir",
+                    str(work_locked),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_locked.returncode, 0, res_locked.stderr + res_locked.stdout)
+            self.assertNotIn("WARNING: --lock-cmd not set", res_locked.stderr)
+            lock_calls = lock_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                lock_calls,
+                [
+                    "status",
+                    "acquire pair01 gpu_gate_oot (quick)",
+                    "acquire pair23 gpu_gate_oot (quick)",
+                    "release pair23",
+                    "release pair01",
+                ],
+            )
+
+            # 3. FAIL path (failing parity hook returns exit code 1 and records FAIL in report)
             work_fail = tmp_path / "work-fail"
             res_fail = subprocess.run(
                 [

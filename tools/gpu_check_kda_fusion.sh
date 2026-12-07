@@ -9,14 +9,14 @@ MODEL=""
 FG_MODEL=""
 QKVFG_MODEL=""
 HOME_DIR=""
-TP=2
+TP=1
 PORT=18092
-CARDS="2,3"
+CARDS="0"
 LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
 IMAGE="stilldeadcode/radiance:2.6.0"
-CPUSET_CPUS="8-19"
+CPUSET_CPUS=""
 WORK_DIR=""
 WORK_ROOT="${RAD_GPU_WORK_ROOT:-}"
 FORBID_PORTS="${RAD_GPU_FORBID_PORTS:-}"
@@ -39,14 +39,14 @@ Options:
   --fg-model PATH          Optional 2-way attn_fg .rad model path for A/B parity
   --qkvfg-model PATH       Optional 3-way attn_qkvfg .rad model path for A/B parity
   --home DIR               OOT RADIANCE_HOME directory (or colon-separated search path)
-  --tp N                   Tensor-parallel world size: 1, 2, or 4 (default: 2)
+  --tp N                   Tensor-parallel world size: 1, 2, or 4 (default: 1)
   --port N                 Validation port (default: 18092)
-  --cards SPEC             Card list or pair: 0,1, 2,3, 0,1,2,3, k01, k23, etc. (default: 2,3)
-  --lock-cmd PATH          Card lock script supporting zeig, nimm, gib
+  --cards SPEC             Comma-separated GPU device indices, e.g. 0, 0,1, 0,1,2,3 (default: 0)
+  --lock-cmd PATH          Optional card lock script supporting: status, acquire <name> <reason>, release <name>
   --lock-names CSV         Comma-separated lock names to acquire/release (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH        Optional flock lock file for serialization
   --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.6.0)
-  --cpuset-cpus SPEC       CPU affinity capped at <= 12 cores (default: 8-19)
+  --cpuset-cpus SPEC       Optional CPU affinity capped at <= 12 cores (unset by default)
   --work-dir DIR           Output and temp directory (default: $RAD_GPU_WORK_DIR or $TMPDIR/rad-oot-gpu-check)
   --work-root DIR          Optional required prefix for work/TMPDIR/HF_HOME (env: RAD_GPU_WORK_ROOT)
   --forbid-ports CSV       Comma-separated forbidden ports (env: RAD_GPU_FORBID_PORTS)
@@ -180,10 +180,10 @@ count_cpuset() {
     if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
       lo="${BASH_REMATCH[1]}"
       hi="${BASH_REMATCH[2]}"
-      if [ "$hi" -lt "$lo" ]; then
+      if [ "$((10#$hi))" -lt "$((10#$lo))" ]; then
         return 1
       fi
-      total=$((total + hi - lo + 1))
+      total=$((total + 10#$hi - 10#$lo + 1))
     elif [[ "$part" =~ ^[0-9]+$ ]]; then
       total=$((total + 1))
     else
@@ -193,33 +193,30 @@ count_cpuset() {
   echo "$total"
 }
 
-CPU_COUNT="$(count_cpuset "$CPUSET_CPUS" || echo 0)"
-if [ "$CPU_COUNT" -le 0 ] || [ "$CPU_COUNT" -gt 12 ]; then
-  echo "ERROR: --cpuset-cpus must select 1..12 cores (got '$CPUSET_CPUS' -> $CPU_COUNT cores)" >&2
-  exit 2
+CPU_COUNT=0
+if [ -n "$CPUSET_CPUS" ]; then
+  CPU_COUNT="$(count_cpuset "$CPUSET_CPUS" || echo 0)"
+  if [ "$CPU_COUNT" -le 0 ] || [ "$CPU_COUNT" -gt 12 ]; then
+    echo "ERROR: --cpuset-cpus must select 1..12 cores (got '$CPUSET_CPUS' -> $CPU_COUNT cores)" >&2
+    exit 2
+  fi
 fi
 
-ROCR_DEVS=""
-case "$CARDS" in
-  k01) ROCR_DEVS="0,1" ;;
-  k23) ROCR_DEVS="2,3" ;;
-  k0)  ROCR_DEVS="0" ;;
-  k1)  ROCR_DEVS="1" ;;
-  k2)  ROCR_DEVS="2" ;;
-  k3)  ROCR_DEVS="3" ;;
-  *)
-    if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-      ROCR_DEVS="$CARDS"
-    else
-      echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, k01, k23, or k0..k3)" >&2
-      exit 2
-    fi
-    ;;
-esac
+if [[ "$CARDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+  ROCR_DEVS="$CARDS"
+else
+  echo "ERROR: unsupported --cards '$CARDS' (expected comma-separated device indices, e.g. 0 or 0,1)" >&2
+  exit 2
+fi
 
 IFS=',' read -ra _dev_arr <<< "$ROCR_DEVS"
 NUM_CARDS="${#_dev_arr[@]}"
 MIN_LOCKS=$(( (NUM_CARDS + 1) / 2 ))
+
+if [ "$TP" -gt "$NUM_CARDS" ]; then
+  echo "ERROR: --tp $TP exceeds available cards in --cards '$CARDS' ($NUM_CARDS card(s))" >&2
+  exit 2
+fi
 
 LOCK_LIST=()
 if [ -n "$LOCK_NAMES" ]; then
@@ -234,7 +231,7 @@ if [ -n "$LOCK_NAMES" ]; then
     echo "ERROR: --cards $ROCR_DEVS ($NUM_CARDS card(s)) requires at least $MIN_LOCKS lock name(s) in --lock-names, got ${#LOCK_LIST[@]}" >&2
     exit 2
   fi
-elif [ "$DRY_RUN" -eq 0 ] && [ -n "$LOCK_CMD" ]; then
+elif [ -n "$LOCK_CMD" ]; then
   echo "ERROR: --lock-names <csv> is required when --lock-cmd is set (need at least $MIN_LOCKS lock name(s) for --cards $ROCR_DEVS)" >&2
   exit 2
 fi
@@ -244,38 +241,41 @@ if [ "$DRY_RUN" -eq 1 ]; then
   DISP_FG="${FG_MODEL:-<optional-model-fg.rad>}"
   DISP_QKVFG="${QKVFG_MODEL:-<optional-model-qkvfg.rad>}"
   DISP_HOME="${HOME_DIR:-<oot-home>}"
-  DISP_LOCK="${LOCK_CMD:-<lock.sh>}"
   DISP_WORK="$WORK_DIR"
+  DISP_CPUSET="${CPUSET_CPUS:+--cpuset-cpus $CPUSET_CPUS }"
   if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
     DISP_LOCKS="${LOCK_LIST[*]}"
   else
-    DISP_LOCKS="<lock-names (min $MIN_LOCKS)>"
+    DISP_LOCKS="none"
   fi
   echo "[dry-run] Validated KDA fusion GPU check parameters:"
-  echo "  image=$IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, min_locks=$MIN_LOCKS, locks=$DISP_LOCKS)"
-  echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
+  echo "  image=$IMAGE tp=$TP port=$PORT cards=$CARDS (devs=$ROCR_DEVS, locks=$DISP_LOCKS)"
+  if [ -n "$CPUSET_CPUS" ]; then
+    echo "  cpuset-cpus=$CPUSET_CPUS ($CPU_COUNT cores <= 12) work-dir=$DISP_WORK"
+  else
+    echo "  cpuset-cpus=unset work-dir=$DISP_WORK"
+  fi
   if [ -n "$WORK_ROOT" ]; then
     echo "  work-root=$WORK_ROOT"
   fi
   echo "[dry-run] Planned lock sequence:"
-  echo "  bash $DISP_LOCK zeig"
-  if [ "${#LOCK_LIST[@]}" -gt 0 ]; then
+  if [ -n "$LOCK_CMD" ]; then
+    echo "  bash $LOCK_CMD status"
     for _ln in "${LOCK_LIST[@]}"; do
-      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm $_ln \"kda_fusion gpu check\""
+      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $LOCK_CMD acquire $_ln \"kda_fusion gpu check\""
     done
     echo "  trap (EXIT): release acquired locks in reverse order: ${LOCK_LIST[*]}"
   else
-    echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $DISP_LOCK nimm <lock-name> \"kda_fusion gpu check\""
-    echo "  trap (EXIT): release all acquired locks in reverse order"
+    echo "  none (dedicated host mode; pass --lock-cmd and --lock-names on shared hosts)"
   fi
   echo "[dry-run] Planned model runs (Unfused / Fg / QkvFg):"
   echo "  1. baseline ($DISP_MODEL): diagnose -> $DISP_WORK/diag-base/diagnose.json"
   echo "  2. fg ($DISP_FG): diagnose + diagnose-baseline=$DISP_WORK/diag-base/diagnose.json"
   echo "  3. qkvfg ($DISP_QKVFG): diagnose + diagnose-baseline=$DISP_WORK/diag-base/diagnose.json"
   echo "[dry-run] Planned docker invocation template:"
-  echo "  docker run --rm --network host --init --user 1000:1000 --group-add 44 --group-add 992 \\"
+  echo "  docker run --rm --network host --init --user $(id -u):$(id -g) --group-add 44 --group-add 992 \\"
   echo "    --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \\"
-  echo "    --cpuset-cpus $CPUSET_CPUS -e ROCR_VISIBLE_DEVICES=$ROCR_DEVS -e HSA_ENABLE_IPC_MODE_LEGACY=1 \\"
+  echo "    ${DISP_CPUSET}-e ROCR_VISIBLE_DEVICES=$ROCR_DEVS -e HSA_ENABLE_IPC_MODE_LEGACY=1 \\"
   echo "    -e RADIANCE_HOME=$DISP_HOME:/opt/radiance/share/radiance \\"
   echo "    -e TMPDIR=$DISP_WORK/tmp -e HF_HOME=$DISP_WORK/hf \\"
   echo "    --entrypoint /opt/radiance/bin/radiance $IMAGE --config $DISP_WORK/<tag>.yaml"
@@ -284,9 +284,12 @@ fi
 
 [ -n "$MODEL" ] || { echo "ERROR: --model is required" >&2; exit 2; }
 [ -n "$HOME_DIR" ] || { echo "ERROR: --home is required" >&2; exit 2; }
-[ -n "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd is required for live GPU runs" >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "ERROR: --model not found: $MODEL" >&2; exit 1; }
-[ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
+if [ -n "$LOCK_CMD" ]; then
+  [ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
+else
+  echo "WARNING: --lock-cmd not set; running without external card locks (dedicated host mode)" >&2
+fi
 if [ -n "$FG_MODEL" ] && [ ! -f "$FG_MODEL" ]; then
   echo "ERROR: --fg-model not found: $FG_MODEL" >&2; exit 1
 fi
@@ -325,19 +328,25 @@ cleanup() {
   local rc=$?
   docker rm -f "$CONT_NAME" >/dev/null 2>&1 || true
   local i
-  for ((i = ${#LOCK_HELD[@]} - 1; i >= 0; --i)); do
-    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" gib "${LOCK_HELD[$i]}" || true
-  done
+  if [ "${#LOCK_HELD[@]}" -gt 0 ] && [ -n "$LOCK_CMD" ]; then
+    for ((i = ${#LOCK_HELD[@]} - 1; i >= 0; --i)); do
+      OWNER="$LOCK_OWNER" bash "$LOCK_CMD" release "${LOCK_HELD[$i]}" || true
+    done
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
 
-echo "=== Checking card locks ==="
-bash "$LOCK_CMD" zeig
-for _ln in "${LOCK_LIST[@]}"; do
-  OWNER="$LOCK_OWNER" bash "$LOCK_CMD" nimm "$_ln" "kda_fusion gpu parity and A/B"
-  LOCK_HELD+=("$_ln")
-done
+if [ -n "$LOCK_CMD" ]; then
+  echo "=== Checking card locks ==="
+  bash "$LOCK_CMD" status
+  for _ln in "${LOCK_LIST[@]}"; do
+    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" acquire "$_ln" "kda_fusion gpu parity and A/B"
+    LOCK_HELD+=("$_ln")
+  done
+fi
+
+HOST_UID_GID="$(id -u):$(id -g)"
 
 RAD_HOME_CONT="$HOME_DIR"
 case "$RAD_HOME_CONT" in
@@ -395,8 +404,10 @@ run_variant() {
     echo "  bailing-check:"
     echo "    model: $model_path"
     echo "    tp: $TP"
-    echo "    p2p: on"
-    echo "    tp-wire: exact"
+    if [ "$TP" -gt 1 ]; then
+      echo "    p2p: on"
+      echo "    tp-wire: exact"
+    fi
     echo "    kv-cache-dtype: bf16"
     echo "    max-model-len: 8192"
     echo "    max-num-seqs: 4"
@@ -416,12 +427,17 @@ run_variant() {
     lock_prefix=(flock "$BUILD_LOCK")
   fi
 
+  local -a cpuset_args=()
+  if [ -n "$CPUSET_CPUS" ]; then
+    cpuset_args=(--cpuset-cpus "$CPUSET_CPUS")
+  fi
+
   echo "=== Running KDA variant [$tag]: $model_path ==="
   "${lock_prefix[@]}" docker run --rm --name "$CONT_NAME" --network host --init \
-    --user 1000:1000 --group-add 44 --group-add 992 \
+    --user "$HOST_UID_GID" --group-add 44 --group-add 992 \
     --device /dev/kfd --device /dev/dri \
     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-    --cpuset-cpus "$CPUSET_CPUS" \
+    "${cpuset_args[@]}" \
     -e "ROCR_VISIBLE_DEVICES=$ROCR_DEVS" \
     -e HSA_ENABLE_IPC_MODE_LEGACY=1 \
     -e "HOME=$RUN_DIR/home" \

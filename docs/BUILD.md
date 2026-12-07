@@ -52,7 +52,7 @@ RADIANCE_HOME=<radiance-home> <sdk-prefix>/bin/rad-info --plugins
 ```
 
 On a machine with a `gfx12` GPU, run the device selftests or the unified GPU gate runner (`--suite quick|full`, emits JSON and Markdown reports).
-Note: The default `--cards` (`2,3`), `--cpuset-cpus` (`8-19`), and `--lock-cmd` options in `tools/gpu_gate_oot.sh` are maintainer defaults; override them on other hosts.
+Defaults target a dedicated single-GPU host (`--cards 0 --tp 1`, no CPU pinning, no external card lock):
 
 ```bash
 ctest --test-dir build-hip -L gpu --output-on-failure
@@ -60,18 +60,46 @@ ctest --test-dir build-hip -L gpu --output-on-failure
 # Dry-run on CPU-only machines
 bash tools/gpu_gate_oot.sh --dry-run
 
-# Unified RDNA 4 GPU gate (quick or full suite)
+# Unified RDNA 4 GPU gate on a dedicated single-GPU host
 bash tools/gpu_gate_oot.sh \
   --suite full \
   --build-dir build-hip \
   --home <radiance-home> \
-  --cards 2,3 \
+  --cards 0 \
+  --tp 1 \
   --work-dir <work-dir>
 
 # Reproducible microbench, BetterBench c1..c8 + KL runner, and A/B comparator
 python3 -B tools/bench_oot.py micro --dry-run
 python3 -B tools/bench_oot.py serving --dry-run
 python3 -B tools/bench_compare.py --baseline base.json --candidate cand.json --fail-on-regress
+```
+
+### GPU gate on your own host
+
+`tools/gpu_gate_oot.sh`, `tools/gpu_check_chaining_matrix.sh`, and `tools/gpu_check_kda_fusion.sh` run on any dedicated single- or multi-GPU RDNA 4 host without a custom lock script:
+
+- **Dedicated single-GPU host (default):** pass `--build-dir` (and optionally `--home` / `--model`). `--cards` defaults to `0`, `--tp` defaults to `1`, `--cpuset-cpus` is unset, and `--lock-cmd` is optional (the script prints a warning when running live without external card locks).
+- **Dedicated multi-GPU host (TP2 or TP4):** pass explicit comma-separated ROCm device indices and matching `--tp`, for example `--cards 0,1 --tp 2` (or `--cards 0,1,2,3 --tp 4`). Add `--cpuset-cpus 0-7` if you want to pin Docker containers to specific CPU cores (up to 12 cores).
+- **Shared multi-tenant host (`--lock-cmd`):** pass `--lock-cmd <script>` and `--lock-names <csv>` (at least `ceil(num_cards / 2)` lock names) to coordinate GPU access. The lock script must accept three neutral subcommands:
+  - `<lock-cmd> status` (inspect current lock state)
+  - `OWNER=<user> <lock-cmd> acquire <name> "<reason>"` (claim `<name>`)
+  - `OWNER=<user> <lock-cmd> release <name>` (release `<name>`, also called in reverse order on exit)
+
+Example TP2 run with a custom lock wrapper on a shared host:
+
+```bash
+bash tools/gpu_gate_oot.sh \
+  --suite full \
+  --build-dir build-hip \
+  --home <radiance-home> \
+  --model /path/to/model.rad \
+  --cards 0,1 \
+  --tp 2 \
+  --cpuset-cpus 0-7 \
+  --lock-cmd /path/to/card-lock.sh \
+  --lock-names pair01 \
+  --work-dir /tmp/ktq-gpu-gate
 ```
 
 ### Single-plugin iteration
