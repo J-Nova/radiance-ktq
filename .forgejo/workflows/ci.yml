@@ -51,6 +51,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Ensure C++ build toolchain is installed
         run: |
@@ -63,6 +65,8 @@ jobs:
               apt-get install -y -qq --no-install-recommends cmake ninja-build g++
             fi
           fi
+          python3 -B -c 'import yaml' 2>/dev/null || \
+            python3 -m pip install --quiet --break-system-packages pyyaml
           cmake --version
           g++ --version | head -n 1
 
