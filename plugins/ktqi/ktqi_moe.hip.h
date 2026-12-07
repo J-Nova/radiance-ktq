@@ -683,7 +683,7 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
-__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
+__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : ((MATS == 1 && MT == 1) ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : ((MATS == 1 && MT == 1) ? 8 : 6))))
 ktqi_moe_gemm_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
