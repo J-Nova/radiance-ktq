@@ -45,6 +45,7 @@ Starting from `exl3-2.4.1-r0.4.0`, all plugin development happens publicly on Co
   - Targeted bug-fix patches and Radiance ABI / compatibility ports between feature milestones bump `PATCH` (for example `exl3-2.4.1-r0.4.1`, `exl3-2.5.0-r0.5.1`, `ktq-2.6.0-r0.6.1`) so planned `MINOR` milestones stay intact and tags stay strictly monotonic.
   - Only an unchanged source rebuild for a newer patch Radiance release keeps the same OOT SemVer (for example `ktq-2.6.1-r0.6.0`).
   - `r1.0.0` marks 1.0 stability of the OOT plugin suite.
+- **Zero open issues on release milestone (hard gate):** Never cut or publish a release while open issues remain attached to its Codeberg milestone. Before tagging, every issue on the target milestone must either have all verified acceptance checkboxes ticked and be closed, or be explicitly moved to a later milestone (`r0.7.0`, `backlog`) with a short rationale comment. Close the milestone (`open_issues == 0`) as part of publishing the release.
 - Every release lists and links all contributing authors in `CHANGELOG.md` and release notes based on git commit authorship.
 - When upstream Radiance moves to a new ABI (for example `v2.6.0`), the previous line can keep an optional `release/<radiance>` maintenance branch while `main` tracks the new Radiance release.
 
