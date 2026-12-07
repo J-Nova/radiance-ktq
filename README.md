@@ -77,7 +77,7 @@ For a local Radiance installation, prepend `./oot-plugins` to your stock `RADIAN
 
 ```bash
 RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
-  radiance --config examples/gemma4-tp2.yaml
+  radiance --config examples/gemma4-31b-tp2.yaml
 ```
 
 ### Option B: Docker overlay image on `stilldeadcode/radiance`
@@ -113,7 +113,7 @@ To compile from source inside a Radiance SDK builder image instead, use [`Docker
 Copy a serving config from [`examples/`](examples/README.md) and launch stock `radiance`:
 
 ```bash
-RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-tp2.yaml
+RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.yaml
 ```
 
 ## Plugins
