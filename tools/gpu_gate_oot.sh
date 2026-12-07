@@ -598,6 +598,32 @@ build_audit_cmd() {
   fi
 }
 
+build_spill_audit_cmd() {
+  local kdir="$1"
+  shift
+  SPILL_CMD=()
+  if [ -n "$BUILD_LOCK" ]; then
+    SPILL_CMD+=(flock "$BUILD_LOCK")
+  fi
+  if [ -n "$CTEST_IMAGE" ]; then
+    SPILL_CMD+=(
+      docker run --rm --network none
+      -u "$(id -u):$(id -g)"
+    )
+    [ -n "$CPUSET_CPUS" ] && SPILL_CMD+=(--cpuset-cpus "$CPUSET_CPUS")
+    SPILL_CMD+=(
+      -v "$SRC:$SRC:ro"
+      -v "$kdir:$kdir:ro"
+      -e "TMPDIR=${WORK_DIR}/tmp"
+      -v "${WORK_DIR}/tmp:${WORK_DIR}/tmp"
+      --entrypoint python3 "$CTEST_IMAGE"
+      -B "$SRC/tools/spill_audit_oot.py" "$@" --check --check-scratch --check-waterfall
+    )
+  else
+    SPILL_CMD+=(python3 -B "$SRC/tools/spill_audit_oot.py" "$@" --check --check-scratch --check-waterfall)
+  fi
+}
+
 run_parity_hook() {
   KTQ_GATE_SUITE="$SUITE" \
   KTQ_GATE_HOME="$HOME_DIR" \
@@ -657,6 +683,29 @@ if [ "$SUITE" = "full" ]; then
     run_stage_cmd "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" "${AUDIT_CMD[*]}" "${AUDIT_CMD[@]}"
   else
     skip_stage "chain_scalar_audit" "compile_commands.json not present in --build-dir"
+  fi
+fi
+
+# 2b. Register spill, private scratch, and waterfall audit (full suite when kernel plugins are available)
+if [ "$SUITE" = "full" ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    DISP_KDIR="${HOME_DIR:-<home-dir>}/kernels"
+    build_spill_audit_cmd "$DISP_KDIR" \
+      "${DISP_KDIR}/ktqi.so" "${DISP_KDIR}/libr4d_qwen4moe.so" "${DISP_KDIR}/libr4d_ricursive.so"
+    run_stage_cmd "spill_audit" "register spill, scratch, and waterfall audit across strict OOT kernel plugins" "${SPILL_CMD[*]}" "${SPILL_CMD[@]}"
+  elif [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR/kernels" ]; then
+    SPILL_TARGETS=()
+    for kso in ktqi.so libr4d_qwen4moe.so libr4d_ricursive.so; do
+      [ -f "$HOME_DIR/kernels/$kso" ] && SPILL_TARGETS+=("$HOME_DIR/kernels/$kso")
+    done
+    if [ "${#SPILL_TARGETS[@]}" -gt 0 ]; then
+      build_spill_audit_cmd "$HOME_DIR/kernels" "${SPILL_TARGETS[@]}"
+      run_stage_cmd "spill_audit" "register spill, scratch, and waterfall audit across strict OOT kernel plugins" "${SPILL_CMD[*]}" "${SPILL_CMD[@]}"
+    else
+      skip_stage "spill_audit" "no strict OOT kernel plugins found under --home/kernels"
+    fi
+  else
+    skip_stage "spill_audit" "no --home/kernels directory supplied"
   fi
 fi
 

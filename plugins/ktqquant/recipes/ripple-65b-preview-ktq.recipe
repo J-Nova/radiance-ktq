@@ -1,5 +1,5 @@
 # ripple-65b-preview-ktq.recipe -- Ricursive Ripple-65B-Preview (RicursiveForCausalLM)
-# served by ricursive_ktq over an KTQ output level <level>.
+# served by ricursive_ktq over a KTQ output level <level>.
 #
 #   tools/ktq_level_stamp.py <level>        # once, if stamp.json is absent
 #   tools/ktq_recipe_check.py \
