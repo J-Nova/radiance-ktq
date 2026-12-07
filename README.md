@@ -8,7 +8,7 @@ See the [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) page for 
 
 This repository provides out-of-tree KTQ kernels, quantizer support, and architecture plugins for stock Radiance on consumer RDNA 4 hardware (R9700 / RX 9070):
 
-- **KTQ (`mad`) first (with EXL3-V3 dual-read compat through `r0.8.0`):** High BF16 logit accuracy per byte on Deadcode's IQR `mad` computed codebook with 1/8-step fractional bitrates, verified with full-vocabulary KL divergence and top-1 agreement against BF16. All existing published EXL3-V3 `.rad` containers continue to load unmodified through `r0.8.0` (compatibility removal tracked in #71 for `r0.9.0`).
+- **KTQ (`mad`) first:** High BF16 logit accuracy per byte on Deadcode's IQR `mad` computed codebook with 1/8-step fractional bitrates, verified with full-vocabulary KL divergence and top-1 agreement against BF16.
 - **Complete models:** Every published model keeps all available multimodal towers (vision, video, audio) in BF16 and keeps the best available speculation (native MTP/NextN, DFlash/DFlash2, Dragonfly-2, or N-gram).
 - **100% upstream compatibility:** All plugins run cleanly alongside unmodified stock Radiance with fused RDNA 4 kernels and GPU kernel chaining. Every other model supported by mainline Radiance continues to work in its existing quantizations.
 - **Stability and focus over feature creep:** Stability, performance for a curated set of supported model families, and upstream compatibility come first. We do not aim to support every model family out there. If you want to request a new model family, open an issue describing the concrete use case and what gap KTQ quantization and plugin support solve.
@@ -50,8 +50,8 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 
 ## Quick Start
 
-> **Release note:** `main` targets the `ktq-2.6.0-r0.6.x` release line (`radiance-ktq-*` tarballs and `kernels/ktqi.so`, Radiance `v2.6.0`, Plugin ABI 48).
-> If you are using the latest published `exl3-2.5.0-r0.5.1` release (`radiance-exl3-oot-*` and `kernels/exl3i.so`), follow the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-ktq/src/tag/exl3-2.5.0-r0.5.1/README.md).
+> **Release note:** `main` targets stock Radiance `v2.6.0` (Plugin ABI 48, `radiance-ktq-*` tarballs and `kernels/ktqi.so`).
+> If you stay on Radiance `v2.5.0` (Plugin ABI 47), see the [README at tag `exl3-2.5.0-r0.5.1`](https://codeberg.org/keptn42/radiance-ktq/src/tag/exl3-2.5.0-r0.5.1/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
 

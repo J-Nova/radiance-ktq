@@ -46,7 +46,7 @@ TP1, TP2, and TP4.
 ## The routed claim (`qwen35moe`)
 
 The same `qwen35_ktq.so` multi-claim plugin compiles a second translation unit (`qwen35_ktq_plugin.cpp` dispatching
-both `qwen35_ktq` and `qwen35moe_ktq`, plus legacy `exl3` compat claims through `r0.8.0`) that serves the routed
+both `qwen35_ktq` and `qwen35moe_ktq`, plus legacy `exl3` compat claims) that serves the routed
 family -- Ornith-1.5-35B-A3B and Qwen 3.5 MoE: arch `qwen35moe`, quant `ktq`.
 
 - **The trunk**: the dense claim's trunk as above (gated attention with `bf16`/`i8`/`i4r`/`i6r` KV cache, GDN with optional `state-cache-dtype: f16`, `ktqi_dense` linears, `embed_ktqi`, the R16 head, and `control_vector_ok`). The dense MLP is not served.
