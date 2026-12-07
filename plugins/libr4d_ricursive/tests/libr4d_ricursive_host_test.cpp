@@ -545,9 +545,9 @@ TEST(swiglu_clamped_reference_matches_asymmetric_clamp) {
     CHECK_EQ(swiglu_ref(40.0f, 35.0f, limit), swiglu_ref(limit, limit, limit));
     CHECK_EQ(swiglu_ref(-40.0f, -35.0f, limit), swiglu_ref(-40.0f, -limit, limit));
     CHECK_EQ(swiglu_ref(0.0f, 5.0f, limit), f32_to_bf16_rtne_ref(0.0f));
-    /* IEEE minNum/maxNum semantics match stock libr4d/r4d_glm.hip: NaN clamps to limit. */
+    /* IEEE minNum/maxNum semantics match stock libr4d/r4d_glm.hip: g=NaN -> +limit, u=NaN -> -limit. */
     CHECK_EQ(swiglu_ref(NAN, 2.0f, limit), swiglu_ref(limit, 2.0f, limit));
-    CHECK_EQ(swiglu_ref(2.0f, NAN, limit), swiglu_ref(2.0f, limit, limit));
+    CHECK_EQ(swiglu_ref(2.0f, NAN, limit), swiglu_ref(2.0f, -limit, limit));
 }
 
 RAD_TEST_MAIN()
