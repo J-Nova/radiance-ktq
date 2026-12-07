@@ -3,7 +3,7 @@
 // Device math is in r4d_dflash_conv_body.h.
 #include <hip/hip_runtime.h>
 #include <cstring>
-#include "r4d_gdn_args.h"
+#include "r4d_args.h"
 #include "r4d_dflash_conv_body.h"
 #include "r4d_chain.h"
 

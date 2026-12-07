@@ -53,21 +53,42 @@ void claims(const std::string& so) {
           "rad_kernel_schema_at bounds");
     check(kc_fn != nullptr && kc_fn() == 7, "rad_kernel_count == 7");
     if (ka_fn && kc_fn && kc_fn() == 7) {
-        const RadKernelInfo* k0 = ka_fn(0);
-        check(k0 != nullptr && k0->launch != nullptr && k0->scratch != nullptr,
-              "kernel 0 launch and scratch present");
-        if (k0 && k0->scratch) {
-            check(k0->scratch(nullptr) == 4056064LL, "h128_gqa10 scratch == 4056064");
+        struct WantRow {
+            const char* name;
+            const char* op;
+            bool has_scratch;
+            bool has_shape;
+        };
+        const WantRow want[7] = {
+            { "attn_window_h128_gqa10_bf16kv", "attn_paged",      true,  true  },
+            { "attn_window_h128_gqa10_i8kv",   "attn_paged",      true,  true  },
+            { "attn_qrow_h128_gqa10_bf16kv",   "attn_paged_qrow", true,  false },
+            { "attn_qrow_h128_gqa10_i8kv",     "attn_paged_qrow", true,  false },
+            { "dflash_conv_t4_g16_bf16",       "dflash_conv",     false, true  },
+            { "valres_lerp_bf16",              "valres_lerp",     false, true  },
+            { "swiglu_clamped_bf16",           "swiglu_clamped",  false, true  },
+        };
+        for (int i = 0; i < 7; ++i) {
+            const RadKernelInfo* k = ka_fn(i);
+            check(k != nullptr && k->name != nullptr && k->op != nullptr &&
+                  std::strcmp(k->name, want[i].name) == 0 &&
+                  std::strcmp(k->op, want[i].op) == 0 &&
+                  k->launch != nullptr,
+                  "kernel row name, op, and launch present");
+            check(k != nullptr && ((k->scratch != nullptr) == want[i].has_scratch),
+                  "kernel row scratch presence");
+            check(k != nullptr && ((k->opd_shape != nullptr) == want[i].has_shape),
+                  "kernel row opd_shape presence");
+            if (k && want[i].has_scratch && k->scratch) {
+                check(k->scratch(nullptr) == 4056064LL, "h128_gqa10 scratch == 4056064");
+            }
+            check(con_fn != nullptr && con_fn(i) == 1, "rad_kernel_concurrent row == 1");
+            check(chn_fn != nullptr && chn_fn(i) == 2, "rad_kernel_chain row == 2");
+            check(col_fn != nullptr && col_fn(i) == 0, "rad_kernel_collective row == 0");
         }
-        const RadKernelInfo* k6 = ka_fn(6);
-        check(k6 != nullptr && k6->name != nullptr &&
-              std::strcmp(k6->name, "swiglu_clamped_bf16") == 0 && k6->launch != nullptr,
-              "kernel 6 swiglu_clamped_bf16 launch present");
     }
-    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(6) == 1 && con_fn(7) == 0,
-          "rad_kernel_concurrent");
-    check(chn_fn != nullptr && chn_fn(0) == 2 && chn_fn(6) == 2 && chn_fn(7) == 0,
-          "rad_kernel_chain == 2");
+    check(con_fn != nullptr && con_fn(-1) == 0 && con_fn(7) == 0, "rad_kernel_concurrent bounds");
+    check(chn_fn != nullptr && chn_fn(-1) == 0 && chn_fn(7) == 0, "rad_kernel_chain bounds");
     check(col_fn != nullptr && col_fn(0) == 0, "rad_kernel_collective == 0");
     dlclose(h);
 }

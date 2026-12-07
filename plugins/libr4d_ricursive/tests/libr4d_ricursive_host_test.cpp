@@ -299,6 +299,25 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
     CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(d.shape[3], 260LL);
 
+    /* attn_paged edge cases: omitted n_head -> RAD_E_UNSUPPORTED, omitted ctx -> q_len clamp,
+     * out-of-range operand index -> RAD_E_SHAPE. */
+    RadParam ap_no_nh[] = {
+        p_int("q_len", 8), p_int("head_dim", 128), p_int("gqa", 10), p_int("block_size", 16),
+        p_int("ctx", 64), p_str("q_dtype", "bf16"), p_str("kv_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_nh, 7, 0, &d), RAD_E_UNSUPPORTED);
+
+    RadParam ap_no_ctx[] = {
+        p_int("q_len", 20), p_int("head_dim", 128), p_int("gqa", 10), p_int("block_size", 16),
+        p_int("n_head", 20), p_str("q_dtype", "bf16"), p_str("kv_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 1, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 2LL); /* ceil(20 / 16) */
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 3, &d), RAD_OK);
+    CHECK_EQ(d.idx_const, 20LL);
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, -1, &d), RAD_E_SHAPE);
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 8, &d), RAD_E_SHAPE);
+
     /* dflash_conv with taps=4, group_size=16, H=5120, NG=320. */
     RadParam dc_p[] = {
         p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4),
@@ -513,6 +532,22 @@ TEST(r4d_f2bf_preserves_nans_and_kfd_topology_parses_non_decimal_lines) {
     CHECK_EQ(run_kfd_case("name CPU\ngfx_target_version 0\n"), RAD_OK);
     const int open_rc = rad_plugin_open();
     CHECK(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED);
+}
+
+TEST(swiglu_clamped_reference_matches_asymmetric_clamp) {
+    auto swiglu_ref = [](float g_in, float u_in, float limit) -> uint16_t {
+        const float g = std::fmin(g_in, limit);
+        const float u = std::fmin(std::fmax(u_in, -limit), limit);
+        return f32_to_bf16_rtne_ref((g / (1.0f + std::exp(-g))) * u);
+    };
+    const float limit = 20.0f;
+    /* Gate is clamped only from above (+limit), up is clamped symmetrically to [-limit, +limit]. */
+    CHECK_EQ(swiglu_ref(40.0f, 35.0f, limit), swiglu_ref(limit, limit, limit));
+    CHECK_EQ(swiglu_ref(-40.0f, -35.0f, limit), swiglu_ref(-40.0f, -limit, limit));
+    CHECK_EQ(swiglu_ref(0.0f, 5.0f, limit), f32_to_bf16_rtne_ref(0.0f));
+    /* IEEE minNum/maxNum semantics match stock libr4d/r4d_glm.hip: NaN clamps to limit. */
+    CHECK_EQ(swiglu_ref(NAN, 2.0f, limit), swiglu_ref(limit, 2.0f, limit));
+    CHECK_EQ(swiglu_ref(2.0f, NAN, limit), swiglu_ref(2.0f, limit, limit));
 }
 
 RAD_TEST_MAIN()
