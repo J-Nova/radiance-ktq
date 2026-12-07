@@ -127,3 +127,9 @@ with a padding id; the same at E4B's per-layer width (10752, scale 16) for 4, 5 
 case gathers from a table that holds inf and NaN and checks that a rank past 0 writes +0 over its
 rows, where the rows times 0 would be NaN. `fill`, `mul` and `embed_lookup` are libref's, loaded
 from `$RADIANCE_HOME/kernels` (CMake sets it); without libref the test is skipped (exit 77).
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

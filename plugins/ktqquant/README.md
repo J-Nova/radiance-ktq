@@ -142,3 +142,10 @@ refusal's status.
 
 `ktq_decode.c`'s and `ktqi_decode.c`'s orderings are bit-exact: the build compiles them (and the test links them)
 with `-ffp-contract=off`, or an FMA that fused a multiply into a Hadamard sum would move the oracle.
+
+## See Also
+
+- [Conversion Recipe Index (`recipes/README.md`)](recipes/README.md)
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

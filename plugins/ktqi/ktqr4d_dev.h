@@ -3,7 +3,7 @@
  * this line except RadStream (an opaque pointer), so the .hip file needs nothing of rad_plugin.h.
  *
  * The struct is the kernel's argument block, passed by value: it has to stay under the engine's
- * 768-byte kernel-argument limit (docs/PLUGIN.md §5). Today it is about 240 bytes. */
+ * 768-byte kernel-argument limit (radiance:docs/PLUGIN.md §5). Today it is about 240 bytes. */
 #ifndef KTQR4D_DEV_H
 #define KTQR4D_DEV_H
 

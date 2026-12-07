@@ -1,6 +1,6 @@
 // The QSA indexer's selection: the `topk` highest-scoring blocks of a query's key history, as a
 // page-id table the paged attention reads directly, so attention reads at most `topk + 1` pages
-// at any context length (docs/QSA.md).
+// at any context length (radiance:docs/QSA.md).
 //
 // The output is page ids: the KV group is paged at the compress ratio, so a selected block is a
 // page and the table is the attention's block table as is.

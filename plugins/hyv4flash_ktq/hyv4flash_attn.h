@@ -23,7 +23,7 @@
  * The sparse layers' indexer (hyv4flash_indexer.h) runs between the cache store and the
  * attention.
  *
- * Streamed KV (docs/KV-STREAMING.md, --kv-resident): the sparse latent group may stream, as GLM's
+ * Streamed KV (radiance:docs/KV-STREAMING.md, --kv-resident): the sparse latent group may stream, as GLM's
  * MLA does (rad_block_glm_mla.h). Its store writes the host mirror always and the ring slot where
  * the block is resident (kv_store_streamed), and on a pass bound to the ring (a decode or verify
  * pass) the selection is resolved between qsa_select and the attention (kv_resolve: misses copied

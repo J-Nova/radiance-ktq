@@ -15,7 +15,7 @@ server:
   kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
-  qwen35-moe-exl3:
+  qwen35-moe-ktq:
     model: /path/to/qwen35-moe-exl3.rad
     tp: 2
     p2p: on

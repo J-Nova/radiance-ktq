@@ -532,7 +532,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      *
      * When sharded, each rank's `row_topk` reports global ids, an all_gather moves R pairs a row,
      * and `row_topk_merge` reduces them to exactly the unsharded global top-R, ties included
-     * (docs/OPS.md). This runs before the selector, so every rank holds the same candidates for
+     * (radiance:docs/OPS.md). This runs before the selector, so every rank holds the same candidates for
      * the replicated codebooks. The all_gather is `world * R` pairs a row (2 KiB at R = 16).
      *
      * LiLiCorr has neither the selector nor this head (its correlator reads the target's). */
@@ -885,7 +885,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_store = dflash_decl_kv_store(b, g, kv, qrows, g.n_head_kv, w.k, w.v);
     /* The query pass's q/k norms, rotaries and store as one launch a layer where a library
      * serves it: qkv_norm_rope_kv_store with v_norm 0 (v stored as it is), byte-identical to the
-     * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
+     * two rmsnorms, the two ropes and kv_store (radiance:docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
         /* Only for a shape a library serves: an op declared for one that resolves to no device

@@ -22,7 +22,7 @@ memory:
   gpu-headroom-mib: 128
 
 models:
-  hy4-flash-exl3:
+  hy4-flash-ktq:
     model: /path/to/hy4-flash-exl3-v3-m350.rad
     tp: 2
     p2p: on

@@ -5,8 +5,43 @@ For a one-command install, see [`install.sh`](../install.sh) in the [root README
 
 ## Prerequisites
 
-Install stock [Radiance](https://codeberg.org/StillDeadcode/radiance) `v2.6.0` (Plugin ABI 48) into `<sdk-prefix>` so CMake finds `radianceConfig.cmake`.
-No Radiance core source tree is required at build time.
+### Build Tools
+
+| Tool | Minimum Version | Notes |
+|---|---|---|
+| CMake | `>= 3.24` | Required by root `CMakeLists.txt` |
+| Ninja | any recent | Recommended generator (`-G Ninja`) |
+| C / C++ compiler | GCC `>= 12` or Clang `>= 16` | C11 and C++20 support required |
+| Python | `>= 3.10` | Used for recipe validation, level stamping, and host tool tests |
+| ROCm / `hipcc` | `>= 6.4` (RDNA 4 `gfx1201`) | Required only when `-DKTQ_BUILD_HIP=ON` (host-only builds work without ROCm) |
+
+### Radiance `v2.6.0` (Plugin ABI 48) SDK Prefix
+
+No Radiance core source tree is required at build time. CMake only needs `<sdk-prefix>` containing `radianceConfig.cmake` and the ABI 48 headers.
+
+**Option A: Extract `/opt/radiance` from the official Docker image (fastest):**
+
+```bash
+mkdir -p /path/to/radiance-sdk
+docker create --name rad-sdk-tmp stilldeadcode/radiance:2.6.0
+docker cp rad-sdk-tmp:/opt/radiance/. /path/to/radiance-sdk/
+docker rm rad-sdk-tmp
+```
+
+**Option B: Install from upstream [Radiance](https://codeberg.org/StillDeadcode/radiance) source (`v2.6.0`):**
+
+```bash
+git clone --branch v2.6.0 https://codeberg.org/StillDeadcode/radiance.git
+cmake -S radiance -B radiance/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/path/to/radiance-sdk
+cmake --build radiance/build -j
+cmake --install radiance/build
+```
+
+Then pass `-DCMAKE_PREFIX_PATH=/path/to/radiance-sdk` when configuring `radiance-ktq`.
+
+See also [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime environment variables and [docs/GLOSSARY.md](GLOSSARY.md) for KTQ and Radiance terminology.
 
 ## Repository Layout
 

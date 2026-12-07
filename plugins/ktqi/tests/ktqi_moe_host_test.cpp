@@ -235,7 +235,7 @@ static void test_m_axis(int m) {
 }
 
 // E  the clip of the gated product (`limit`, the shared stock schema). The gate is clipped above and the up side on both
-//    sides BEFORE the activation, as `swiglu_clamped` does (docs/OPS.md:267-270, libref/ref_glm.cpp:157-175). One case
+//    sides BEFORE the activation, as `swiglu_clamped` does (radiance:docs/OPS.md:267-270, libref/ref_glm.cpp:157-175). One case
 //    a rate runs twice: without the key, and with a limit; the key at 0 must give the first run's bits. The limit is
 //    half the largest |gate| the oracle measured in that case, so the clip bites in every case: measured here
 //    max |gate| is 56.4 at rate 4 and 47.8 at rate 2.5 (the printed line carries the number), so Hy4's own value of 10

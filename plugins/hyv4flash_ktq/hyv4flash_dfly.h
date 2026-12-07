@@ -339,7 +339,7 @@ struct Dfly {
                op_expand = 0, op_gmul = 0, op_post = 0, op_add1 = 0, op_ffn_norm = 0,
                op_silu = 0, op_add2 = 0;
         /* D-01: the trunk's fused producers, each byte-identical to the chain of separate
-         * launches it replaces (docs/OPS.md), hence 0 where the pair is kept: the norm that
+         * launches it replaces (radiance:docs/OPS.md), hence 0 where the pair is kept: the norm that
          * writes its readers' codes (rmsnorm_had_quant_i8g), the expansion with the gate and the
          * o_proj quantiser (mla_expand_gate_had_quant_i8g), the MLP's activation with the down
          * quantiser (gated_had_quant_i8g), the cache row's norm, key rotary and store
@@ -552,7 +552,7 @@ struct Dfly {
         logits = decl_b(b, nm.f("dfly.logits"), RAD_F32, { S, Vr });
         lbf = bf("logits_bf16", { S, Vr });
         cidx = i32("cand_idx", { S, R });
-        /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (docs/OPS.md,
+        /* f32: row_topk's and row_topk_merge's `val` is f32 by the op's contract (radiance:docs/OPS.md,
          * libref's shape hook), whatever the logits' dtype; libr4d's kernels write f32 there. A bf16
          * plane here took the card's 4-byte values in 2-byte slots (rows overlapping, the last ones
          * past the buffer): harmless to greedy proposals (ids only), fatal to a coupled law. */
@@ -719,7 +719,7 @@ struct Dfly {
             RAD_ARCH_TRY(d.t_in.declare(b, nm, Md, "dfly.attn_in_norm", li, RAD_BF16, E, xn));
             const std::string ln = nm.f("dfly.blk.%lld", (long long)i);
             const int gi = (int)(s.n_layer + i);
-            /* D-01: the trunk's fused producers (docs/OPS.md), each byte-identical to the chain of
+            /* D-01: the trunk's fused producers (radiance:docs/OPS.md), each byte-identical to the chain of
              * separate launches it replaces, so a draft layer issues fewer launches for the same
              * bytes. A producer writes the codes its reader's own quantiser would have written and
              * the reader then issues none: the norm of the attention's input (read by q_a, kv_a
@@ -941,7 +941,7 @@ struct Dfly {
             }
         }
         /* E: the final norm. The last layer's residual add is folded into it where a library
-         * serves add_rmsnorm (byte-identical to the add and the norm on both outputs, docs/OPS.md):
+         * serves add_rmsnorm (byte-identical to the add and the norm on both outputs, radiance:docs/OPS.md):
          * this norm feeds no quantiser, so nothing else can take it in. */
         if (!taps_on() && rad_op_declared(b, "add_rmsnorm")) {
             op_final_add = mk(b, "add_rmsnorm",

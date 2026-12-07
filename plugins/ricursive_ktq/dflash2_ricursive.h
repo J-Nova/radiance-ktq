@@ -427,7 +427,7 @@ inline int Dflash2Ricursive::declare(RadBuilder* b, Names& nm, const Geom& geom,
      *
      * When sharded, each rank's `row_topk` reports global ids, an all_gather moves R pairs a row,
      * and `row_topk_merge` reduces them to exactly the unsharded global top-R, ties included
-     * (docs/OPS.md). This runs before the selector, so every rank holds the same candidates for
+     * (radiance:docs/OPS.md). This runs before the selector, so every rank holds the same candidates for
      * the replicated codebooks. The all_gather is `world * R` pairs a row (2 KiB at R = 16).
      *
      * LiLiCorr has neither the selector nor this head (its correlator reads the target's). */

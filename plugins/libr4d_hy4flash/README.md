@@ -19,3 +19,9 @@ server:
 ## Provenance
 
 Derived from Code000's [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash) kernel set and upstream Radiance `libr4d`, pruned to Hy4-flash units and schema-aligned to stock Radiance `v2.6.0` ABI 48 by keptn42.
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

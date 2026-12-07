@@ -107,3 +107,9 @@ routed container -- the two builds' mutual refusals, plain bf16 experts, a codeb
 read refuses, an uneven expert-parallel split, a shared width that does not divide over the
 ranks, the full 64-layer declaration (64 routed expert pairs, 48 GDN, 16 full attention) and
 the step (the plugin's norm leg, the routed ops, the shared gate).
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

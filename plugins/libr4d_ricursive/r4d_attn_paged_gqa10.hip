@@ -47,7 +47,7 @@
  * max_ctx); each workgroup divides its own key range, so a split with no keys writes (0, -inf, 0)
  * and the merge needs no device-side context.
  *
- * Nothing here allocates, synchronises, or uses anything but hipLaunchKernel (docs/PLUGIN.md §5).
+ * Nothing here allocates, synchronises, or uses anything but hipLaunchKernel (radiance:docs/PLUGIN.md §5).
  * Wave32 (RDNA): the shuffles and the reduce-scatter are written for 32 lanes.
  */
 #include <hip/hip_runtime.h>
@@ -1151,7 +1151,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     if (!a || a->n_t < (TREE || sink ? 9 : 8)) return RAD_E_INVAL;
     /* attn_paged_sink keeps its output where the tree operand would be: never both. */
     if (TREE && sink) return RAD_E_INVAL;
-    /* attn_paged_qrow_tree's ninth operand: one int32 a query row (docs/OPS.md). Causal only. */
+    /* attn_paged_qrow_tree's ninth operand: one int32 a query row (radiance:docs/OPS.md). Causal only. */
     const RadTensor* tp = TREE ? rad_arg_in(a, 8) : nullptr;
     if (TREE && (!tp || !tp->data)) return RAD_E_INVAL;
     if (TREE && tp->dtype != RAD_I32) return RAD_E_DTYPE;

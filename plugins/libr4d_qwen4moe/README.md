@@ -12,3 +12,9 @@ All exported kernels support level-2 ABI kernel chaining (`rad_kernel_chain == 2
 - `dflash_conv_had_quant_i8g_bf16` (`dflash_conv_had_quant_i8g`): fused DFlash2 prepare convolution (BF16 rounded) + 128-wide FWHT + symmetric int8 activation quantization (group 128 or 256).
 - `dflash_conv_add_rmsnorm_bf16` (`dflash_conv_add_rmsnorm`): fused DFlash2 finish convolution (BF16 rounded) + in-place residual add + RMSNorm.
 - `qsa_work_bkey_tail_bf16` (`qsa_work_bkey_tail`): fused Qwen4 QSA indexer key side (`qsa_work` + `qsa_block_key` + alias-free bounded `qsa_tail_store`).
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

@@ -1,7 +1,7 @@
 /* r4d_attn_kv_sink_h256.hip -- attn_kv_sink at head_dim 256: Hy4-flash's non-absorbed prefill.
  *
  * Dense causal attention over separate key and value rows (kv_b's expansion of the latent, split
- * by mla_kv_split), a sliding window or none, and a learned sink logit a head (docs/OPS.md,
+ * by mla_kv_split), a sliding window or none, and a learned sink logit a head (radiance:docs/OPS.md,
  * libref's ref_attn_kv_sink):
  *
  *   sequence s: m_s = cu_q[s+1] - cu_q[s] query rows, n_s = cu_k[s+1] - cu_k[s] >= m_s key rows

@@ -83,7 +83,7 @@ struct R4DArgs {
     // The engine's chained launch (RadKernelChainFn, r4d_chain.h): the decode path launches its
     // chained forms. fill_paged sets it from the resolved `chain` parameter.
     int  chain;
-    // A tree verify (attn_paged_qrow_tree, docs/OPS.md): RadBatch::spec_parent, one int32 a query
+    // A tree verify (attn_paged_qrow_tree, radiance:docs/OPS.md): RadBatch::spec_parent, one int32 a query
     // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
     // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
     const int* spec_parent;
@@ -1075,7 +1075,7 @@ int r4d_gelu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long s
 // exponent divides by `rot`, so the rotated prefix is a complete rotary of its own width.
 int r4d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot, int gptj,
                   float theta, float rscale, int row_pitch, long stream);
-// The multi-component rotary (docs/OPS.md, `rope`): `mode` 2 mrope, 3 imrope, 4 axial over
+// The multi-component rotary (radiance:docs/OPS.md, `rope`): `mode` 2 mrope, 3 imrope, 4 axial over
 // `sec[0..n_sec)`, component c of token m at pos[c * plane + m]. plane 0 is the call above.
 // `den` is the width the base ladder's exponent divides by: `rot` (the `rotary` ladder, the
 // default) or `head_dim` (the `head` ladder, the proportional variant). The `rope` row resolves it
@@ -1105,7 +1105,7 @@ int r4d_kv_store_fp8(long k, long v, long slot, long kv, int M, int head_dim, in
 
 // ---- the decomposed sampler chain (r4d_sample_stages_f32.hip) -----------------------------------
 //
-// docs/OPS.md's eleven ops, one entry point each, beside r4d_sample_chain_f32's fused form. The
+// radiance:docs/OPS.md's eleven ops, one entry point each, beside r4d_sample_chain_f32's fused form. The
 // fused one suits a fixed order and a speculative verify; these let an engine compose the chain
 // per request and add the stages the fused one lacks: penalties, DRY, a grammar bitmask,
 // locally-typical, XTC.

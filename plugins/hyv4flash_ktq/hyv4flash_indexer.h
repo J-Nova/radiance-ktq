@@ -182,7 +182,7 @@ struct Indexer {
          * A tapped program keeps them too, since its tap reads qsa_work's `stage`. A kernel library
          * that does not carry this row -- libref, libavx, a libr4d older than it -- keeps them as
          * well: `rad_op_declared` says whether one does, so the architecture still declares there
-         * (the three ops are the reference path, docs/OPS.md). */
+         * (the three ops are the reference path, radiance:docs/OPS.md). */
         const bool fused_key_side =
             !s.ix_fp8 && !taps_on() && rad_op_declared(b, "qsa_work_pool_tail");
         if (fused_key_side) {

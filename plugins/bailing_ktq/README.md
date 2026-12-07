@@ -29,3 +29,13 @@ cmake -S . -B build-bailing -G Ninja \
 cmake --build build-bailing
 ctest --test-dir build-bailing -L host --output-on-failure
 ```
+
+## Serving Example
+
+See [`examples/ling-air-vl-tp2.yaml`](../../examples/ling-air-vl-tp2.yaml) for a ready-to-use TP2 serving configuration, and [`plugins/ktqquant/recipes/README.md`](../ktqquant/recipes/README.md) for Ling-3.0 / LingSante-3.1 / Ling-3.2 conversion recipes.
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

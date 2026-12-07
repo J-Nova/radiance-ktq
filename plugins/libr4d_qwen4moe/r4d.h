@@ -79,7 +79,7 @@ struct R4DArgs {
     // The engine's chained launch (RadKernelChainFn, r4d_chain.h): the decode path launches its
     // chained forms. fill_paged sets it from the resolved `chain` parameter.
     int  chain;
-    // A tree verify (attn_paged_qrow_tree, docs/OPS.md): RadBatch::spec_parent, one int32 a query
+    // A tree verify (attn_paged_qrow_tree, radiance:docs/OPS.md): RadBatch::spec_parent, one int32 a query
     // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
     // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
     const int* spec_parent;
@@ -971,7 +971,7 @@ int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a
 
 // ---- the decomposed sampler chain (r4d_sample_stages_f32.hip) -----------------------------------
 //
-// docs/OPS.md's eleven ops, one entry point each, beside r4d_sample_chain_f32's fused form. The
+// radiance:docs/OPS.md's eleven ops, one entry point each, beside r4d_sample_chain_f32's fused form. The
 // fused one suits a fixed order and a speculative verify; these let an engine compose the chain
 // per request and add the stages the fused one lacks: penalties, DRY, a grammar bitmask,
 // locally-typical, XTC.

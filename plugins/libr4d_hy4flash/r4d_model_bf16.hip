@@ -980,7 +980,7 @@ __global__ __launch_bounds__(kThreads) void kv_store_fp8_kernel(
     }
 }
 
-// The store of a streamed KV group (docs/OPS.md "kv_store_streamed"): kv_store into the group's
+// The store of a streamed KV group (radiance:docs/OPS.md "kv_store_streamed"): kv_store into the group's
 // two copies. A token's k and v go to its block's row of the host mirror always, and to the ring at
 // `res[block]` only when that block is resident; both planes have the same row pitch, so one offset
 // serves both. libref refuses a slot past the id space or a map entry outside [-1, slots); a kernel
@@ -2817,7 +2817,7 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
 
     /* The mode sets how many components a position has. With [M] positions, mrope and imrope are
      * neox. With [C, M] positions and `sections`, each frequency reads its section's component
-     * (docs/OPS.md, `rope`). */
+     * (radiance:docs/OPS.md, `rope`). */
     const char* mode = r4d_gets(a, "mode");
     int gptj = 0, mc = 0;
     if (mode) {
@@ -2954,7 +2954,7 @@ extern "C" int r4d_rad_kv_store(const RadArgs* a, RadStream s) {
 /* mla_row_norm_rope_store: operands row [M, L + R] (inout, the rows at one pitch), w (L), positions,
  * slot_mapping, kv_cache [blocks, 1, block_size, L + R]. The chain it replaces is rmsnorm over the row's
  * first L columns, rope (gptj or imrope_gptj) over its last R, kv_store of the row's halves
- * (docs/OPS.md); there is no `replaces` hook, since the chain's operands are column slices of one
+ * (radiance:docs/OPS.md); there is no `replaces` hook, since the chain's operands are column slices of one
  * buffer, which a hook's wiring cannot name. r4d_selftest compares it with the three rows. */
 extern "C" int r4d_rad_mla_row_norm_rope_store(const RadArgs* a, RadStream s) {
     const RadTensor* row = r4d_opt(a, 0);

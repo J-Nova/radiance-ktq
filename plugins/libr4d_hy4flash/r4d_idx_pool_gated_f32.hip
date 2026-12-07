@@ -1,4 +1,4 @@
-// The compressed indexer's group key (Hy4-flash, docs/OPS.md "idx_pool_gated"): every `ratio` (4)
+// The compressed indexer's group key (Hy4-flash, radiance:docs/OPS.md "idx_pool_gated"): every `ratio` (4)
 // consecutive raw token keys pool into one key, in f32, then are normed, rotated at the group's
 // first position and rounded to bf16 as HF does. The arithmetic is r4d_idx_pool_body.h's, shared
 // with qsa_work_pool_tail, which gathers the same keys in place instead of reading `k`.

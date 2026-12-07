@@ -25,3 +25,9 @@ RADIANCE_HOME=/path/to/radiance_home \
 
 Original Hy4-flash architecture plugin and kernel foundation by **Code000** ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash)).
 KTQ integration, whole-expert placement, and stock Radiance `v2.6.0` ABI 48 out-of-tree adaptation by **keptn42**.
+
+## See Also
+
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
+- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

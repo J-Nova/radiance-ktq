@@ -37,7 +37,7 @@ struct GatedMlp {
      * gate_up GEMM's epilogue writes the codes the pair's gated_had_quant_i8g writes, for the rows
      * that row serves (M <= 16, `gated_rows`), and the pair stays for the longer ones. Declared
      * over an IQR gate_up weight only: gemm_iqr_gated decodes that layout. Byte-identical to the
-     * pair (docs/OPS.md, "gemm_nt_q_gated"; K-23). It writes the codes only, like the fused gate
+     * pair (radiance:docs/OPS.md, "gemm_nt_q_gated"; K-23). It writes the codes only, like the fused gate
      * it replaces. */
     rad_op  op_gated = 0;
     int64_t gated_rows = 0;

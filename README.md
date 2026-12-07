@@ -138,6 +138,10 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 ## Documentation
 
 - [Build, CMake Options, Tests, and Packaging (`docs/BUILD.md`)](docs/BUILD.md)
+- [Runtime and Tuning Environment Variables (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
+- [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md)
+- [Security Policy (`SECURITY.md`)](SECURITY.md)
+- [Conversion Recipe Index (`plugins/ktqquant/recipes/README.md`)](plugins/ktqquant/recipes/README.md)
 - [Historical KTQ Dense Kernel Performance Notes (PR #53, `docs/PERFORMANCE.md`)](docs/PERFORMANCE.md)
 - [Stock Radiance Feature Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md)
 - [Legacy Debt Cleanup and Ownership Plan (`docs/CLEANUP_AND_OWNERSHIP.md`)](docs/CLEANUP_AND_OWNERSHIP.md)

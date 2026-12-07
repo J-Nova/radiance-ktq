@@ -17,7 +17,7 @@ server:
   kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
-  gemma4-26b-a4b-exl3:
+  gemma4-26b-a4b-ktq:
     model: /path/to/gemma-4-26b-a4b-exl3.rad
     tp: 2
     p2p: on
