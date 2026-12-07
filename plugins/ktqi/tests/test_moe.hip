@@ -49,6 +49,7 @@ struct Plugin {
     void* h = nullptr;
     const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *dense = nullptr;
     const RadPluginInfo* info = nullptr;
+    void (*env_reload)() = nullptr;
 };
 static Plugin PI;
 
@@ -64,6 +65,7 @@ static void open_plugin(const char* path, bool bench_mode) {
         std::exit(2);
     }
     PI.info = inf();
+    PI.env_reload = (void (*)())dlsym(PI.h, "ktqi_moe_env_reload");
     for (int i = 0; i < cnt(); ++i) {
         const RadKernelInfo* r = at(i);
         if (r->domain != RAD_DOMAIN_DEVICE) continue;
@@ -81,6 +83,7 @@ static void open_plugin(const char* path, bool bench_mode) {
 static void set_env_opt(const char* name, const char* val) {
     if (val && *val) setenv(name, val, 1);
     else unsetenv(name);
+    if (PI.env_reload) PI.env_reload();
 }
 
 // Device memory owned by a case.

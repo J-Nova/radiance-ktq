@@ -18,7 +18,7 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 | `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c` (legacy alias: `EXL3I_MOE_MODE`). |
 | `KTQI_MOE_FORM` | auto | `a8g128`, `bf16` | Tuning | Override MoE input activation form (legacy alias: `EXL3I_MOE_FORM`). |
 | `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider row tiles for prefill INT8 MoE units (`moe_i8_pass`). |
-| `KTQI_MOE_H_A8` | `1` | `0`, `1` | Tuning | Fuse `h` activation quantization into the `gate_up` epilogue so `down` skips `moe_prep` in INT8 MoE mode. |
+| `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Benchmark-only opt-in: fuse `h` activation quantization into the `gate_up`/`up` epilogue so `down` skips `moe_prep` in INT8 MoE mode with `h_rot=1`. Process-coupled and off-contract for `f16` `h` consumers; not supported for serving. |
 | `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). |
 
 ## Shared Architecture Helpers (`common/ktq_arch/`)

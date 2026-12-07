@@ -45,7 +45,7 @@ See also [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime environment variables
 
 ## Repository Layout
 
-- `cmake/`: Shared ABI 48 guard (`KtqOotHelpers.cmake`) and host SIMD helper (`RadSimdLevels.cmake`).
+- `cmake/`: Shared ABI 48 guard (`KtqOotHelpers.cmake`).
 - `common/ktqimport/`: KTQ wire format (with legacy `exl3i` compatibility), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 8`, `KTQI_MOE_IFACE_VERSION = 6`).
 - `common/ktq_arch/`: Shared C++20 KTQ architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).

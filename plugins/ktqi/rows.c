@@ -339,24 +339,27 @@ uint32_t             rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
-/* Stay loaded when no KFD GPU node exists (host tools and build checks) or when at least one
+/* Check KFD topology under `root` using line-oriented fgets + sscanf.
+ * Stay loaded when no KFD GPU node exists (host tools and build checks) or when at least one
  * gfx12 GPU node is present; refuse only when KFD lists GPUs and none is gfx12. */
-int rad_plugin_open(void) {
-    const char* root = "/sys/class/kfd/kfd/topology/nodes";
+int ktqi_check_kfd_topology(const char* root) {
+    if (!root || !*root) return RAD_OK;
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
     int card = 0, gfx12 = 0;
     const struct dirent* e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char path[384];
+        char path[512];
         const int n = snprintf(path, sizeof path, "%s/%s/properties", root, e->d_name);
         if (n <= 0 || (size_t)n >= sizeof path) continue;
         FILE* f = fopen(path, "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (fscanf(f, "%63s %llu", key, &v) == 2) {
+        char line[256];
+        while (fgets(line, sizeof line, f) != NULL) {
+            char key[64];
+            unsigned long long v = 0;
+            if (sscanf(line, "%63s %llu", key, &v) != 2) continue;
             if (strcmp(key, "gfx_target_version") != 0 || v == 0) continue; /* 0: a CPU node */
             card = 1;
             if (v >= 120000ull && v < 130000ull) gfx12 = 1;
@@ -365,6 +368,11 @@ int rad_plugin_open(void) {
     }
     closedir(d);
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
+}
+
+int rad_plugin_open(void) {
+    ktqi_moe_env_init();
+    return ktqi_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
 }
 
 int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 3 + ktqi_moe_schema_count(); }
