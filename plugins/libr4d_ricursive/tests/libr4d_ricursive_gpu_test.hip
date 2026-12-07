@@ -739,12 +739,16 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
             return got;
         };
 
-        /* Deterministic host-ref checks across vec8, odd scalar, M=128 chain boundary, M=129. */
+        /* Deterministic host-ref checks across vec8, odd scalar, M=32 chain boundary, M=33 unchained,
+         * and M=65535 / M=65537 grid-stride rows (vec8 + scalar). */
         run_sc(16, 2048, 4096, 2048, 20.0f, 0, "swiglu_clamped vec8 M=16 chain=0");
         run_sc(16, 2048, 4096, 2048, 20.0f, 1, "swiglu_clamped vec8 M=16 chain=1");
-        run_sc(128, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=128 chain=1");
+        run_sc(32, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=32 chain=1");
+        run_sc(33, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=33 unchained fallback");
         run_sc(5, 131, 272, 144, 7.0f, 1, "swiglu_clamped scalar odd n pitched chain=1");
-        run_sc(129, 256, 512, 256, 20.0f, 1, "swiglu_clamped M=129 unchained fallback");
+        run_sc(65535, 16, 32, 16, 20.0f, 0, "swiglu_clamped vec8 M=65535 cliff guard");
+        run_sc(65537, 16, 32, 16, 20.0f, 0, "swiglu_clamped vec8 M=65537 grid-stride");
+        run_sc(65537, 13, 26, 13, 20.0f, 0, "swiglu_clamped scalar M=65537 grid-stride");
 
         /* Bit-exact 0-diff parity: chain=0 vs chain=1, vec8 vs +2B misaligned scalar,
          * in-place (y == gu), and partially overlapping slice (y == gu + n at M=1, n%8==0). */

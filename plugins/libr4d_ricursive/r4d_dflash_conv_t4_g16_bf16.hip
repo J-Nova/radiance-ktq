@@ -114,7 +114,7 @@ extern "C" int r4d_rad_dflash_conv_t4(const RadArgs* a, RadStream s) {
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(bs->data, 16) || !r4d_aligned(o->data, 16))
         return R4D_NO(RAD_E_ALIGN);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T);
     return R4D_RAW(dflash_conv_t4_launch(x->data, d->data, bs->data, o->data, (int)T,
                                          (int)H, (int)dpitch, NG, taps, group, bsz, s, chain));
 }

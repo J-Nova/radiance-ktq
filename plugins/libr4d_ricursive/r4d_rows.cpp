@@ -195,7 +195,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr,
       nullptr, nullptr, r4d_shape_valres_lerp },
     { "swiglu_clamped_bf16", "swiglu_clamped", "elem",
-      "asymmetrically clipped SwiGLU (chained at M <= 128, vectorized vec8 fast path)",
+      "asymmetrically clipped SwiGLU (chained at M <= 32, vectorized vec8 fast path)",
       "positive finite limit; pitched rows",
       "bf16 in and out, fp32 arithmetic",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,

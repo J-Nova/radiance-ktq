@@ -161,7 +161,7 @@ extern "C" int r4d_rad_valres_lerp(const RadArgs* a, RadStream s) {
     if (M_o > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
     if (M_o == 0) return RAD_OK;
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M_o <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M_o);
     const bool vec8 = (hidden % 8 == 0) &&
                       r4d_aligned(vr->data, 16) && r4d_aligned(nm->data, 16) &&
                       r4d_aligned(out->data, 16) &&

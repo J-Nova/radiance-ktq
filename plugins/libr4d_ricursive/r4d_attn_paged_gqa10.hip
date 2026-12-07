@@ -1340,7 +1340,7 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     hipStream_t s = (hipStream_t)stream;
     /* The chained forms where the row resolved with `chain` (launches chain), at decode heights
      * only: the 31B's full layers at a verify. */
-    const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && rows <= 128;
+    const bool chain = rad_args_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
     if (chain)
         R4D_KLAUNCH(R4D_KNAME(r4dchain_attn_window<HD, GQA, KV8, TREE>),
                    dim3((unsigned)nt, (unsigned)kvh, (unsigned)ns), dim3(kThreads), s, A);
