@@ -1206,12 +1206,13 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
         if (bt->stride[bt->rank - 1] != 1) return RAD_E_STRIDE;
         max_blocks = bt->shape[bt->rank - 1];
         bt_rs = bt->stride[bt->rank - 2];
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return RAD_E_SHAPE;
         if (rad_tensor_numel(bt) / max_blocks < n_seq) return RAD_E_SHAPE;
     } else {
         max_blocks = rad_tensor_numel(bt) / n_seq;
         bt_rs = max_blocks;
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return RAD_E_SHAPE;
     }
-    if (max_blocks <= 0 || max_blocks > (1 << 26)) return RAD_E_SHAPE;
     if ((kd && rad_tensor_numel(kd) < n_seq * kvh) || (vd && rad_tensor_numel(vd) < n_seq * kvh))
         return RAD_E_SHAPE;
 

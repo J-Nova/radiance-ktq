@@ -1,5 +1,6 @@
 /* libr4d_ricursive_host_test.cpp -- host unit tests for libr4d_ricursive schemas, rows,
  * shape hooks, and FP32 reference arithmetic (builds and runs without ROCm). */
+#include "r4d_args.h"
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
 #include "rad_test.h"
@@ -436,6 +437,32 @@ TEST(dflash_conv_t4_g16_reference_matches_block_mask) {
         sum3 += (bt + dt) * xt;
     }
     CHECK_EQ(out[3 * H], f32_to_bf16_rtne_ref(sum3));
+}
+
+TEST(r4d_rows_pitch_enforces_rank3_contiguity) {
+    auto mk3 = [](int64_t d0, int64_t d1, int64_t d2, int64_t s0, int64_t s1, int64_t s2) {
+        RadTensor t{};
+        t.dtype = RAD_BF16;
+        t.rank = 3;
+        t.shape[0] = d0; t.shape[1] = d1; t.shape[2] = d2;
+        t.stride[0] = s0; t.stride[1] = s1; t.stride[2] = s2;
+        return t;
+    };
+    long long rows = 0;
+    RadTensor contig = mk3(2, 3, 128, 384, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&contig, 128, &rows), 128LL);
+    CHECK_EQ(rows, 6LL);
+
+    RadTensor pitched = mk3(2, 3, 128, 432, 144, 1);
+    CHECK_EQ(r4d_rows_pitch(&pitched, 128, &rows), 144LL);
+    CHECK_EQ(rows, 6LL);
+
+    RadTensor size1_outer = mk3(1, 3, 128, 999, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&size1_outer, 128, &rows), 128LL);
+    CHECK_EQ(rows, 3LL);
+
+    RadTensor noncontig = mk3(2, 3, 128, 1000, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&noncontig, 128, &rows), -1LL);
 }
 
 RAD_TEST_MAIN()

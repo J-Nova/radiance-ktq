@@ -683,6 +683,80 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
         ts[2] = mk_t(d_bad_lam.ptr, RAD_F32, { 1 });
         ts[0] = mk_t(d_vr.ptr, RAD_BF16, { M - 1, H });
         check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_SHAPE, "valres_lerp M_vr < M_o refused");
+
+        /* Misaligned RAD_F32 lambda (+2B) refused with RAD_E_ALIGN. */
+        DevBuf<uint16_t> d_lam_buf(4);
+        ts[0] = mk_t(d_vr.ptr, RAD_BF16, { M, H });
+        ts[2] = mk_t(d_lam_buf.ptr + 1, RAD_F32, { 1 });
+        check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_ALIGN,
+              "valres_lerp misaligned f32 lambda refused");
+
+        /* Non-contiguous 3D tensor refused with RAD_E_STRIDE. */
+        RadTensor nc3{};
+        nc3.data = d_vr.ptr; nc3.dtype = RAD_BF16; nc3.rank = 3;
+        nc3.shape[0] = 2; nc3.shape[1] = 2; nc3.shape[2] = H;
+        nc3.stride[0] = 1000; nc3.stride[1] = H; nc3.stride[2] = 1;
+        ts[0] = nc3;
+        ts[2] = mk_t(d_bad_lam.ptr, RAD_F32, { 1 });
+        check(pk.valres_lerp->launch(&a, nullptr) == RAD_E_STRIDE,
+              "valres_lerp non-contiguous 3D tensor refused");
+
+        /* In-place out == vr and out == nm match out-of-place bit-for-bit. */
+        std::vector<uint16_t> h_vr(M * H), h_nm(M * H);
+        for (auto& v : h_vr) v = f2bf(rndf(-1.5f, 1.5f));
+        for (auto& v : h_nm) v = f2bf(rndf(-1.5f, 1.5f));
+        std::vector<float> h_lf{ -0.75f };
+        DevBuf<float> d_lf(h_lf);
+        DevBuf<uint16_t> d_vr0(h_vr), d_nm0(h_nm), d_ref(M * H);
+        DevBuf<uint16_t> d_vr_ip(h_vr), d_nm_ip(h_nm);
+        RadTensor tref[4] = { mk_t(d_vr0.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_nm0.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_lf.ptr, RAD_F32, { 1 }),
+                              mk_t(d_ref.ptr, RAD_BF16, { M, H }) };
+        RadArgs aref{ tref, 4, ps, 3, nullptr, 0 };
+        check(pk.valres_lerp->launch(&aref, nullptr) == RAD_OK, "valres_lerp ref launch");
+        RadTensor tip1[4] = { mk_t(d_vr_ip.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_nm0.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_lf.ptr, RAD_F32, { 1 }),
+                              mk_t(d_vr_ip.ptr, RAD_BF16, { M, H }) };
+        RadArgs aip1{ tip1, 4, ps, 3, nullptr, 0 };
+        check(pk.valres_lerp->launch(&aip1, nullptr) == RAD_OK, "valres_lerp in-place out==vr");
+        RadTensor tip2[4] = { mk_t(d_vr0.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_nm_ip.ptr, RAD_BF16, { M, H }),
+                              mk_t(d_lf.ptr, RAD_F32, { 1 }),
+                              mk_t(d_nm_ip.ptr, RAD_BF16, { M, H }) };
+        RadArgs aip2{ tip2, 4, ps, 3, nullptr, 0 };
+        check(pk.valres_lerp->launch(&aip2, nullptr) == RAD_OK, "valres_lerp in-place out==nm");
+        HIPCHECK(hipDeviceSynchronize());
+        const auto vref = d_ref.to_host();
+        check(d_vr_ip.to_host() == vref, "valres_lerp in-place out==vr bit-exact");
+        check(d_nm_ip.to_host() == vref, "valres_lerp in-place out==nm bit-exact");
+    }
+    {
+        /* attn_paged [n_seq, 0] block_table refused cleanly with RAD_E_SHAPE (no SIGFPE). */
+        const int hd = 128, kvh = 1, n_head = 10;
+        DevBuf<uint16_t> d_q(n_head * hd), d_kv(kvh * 16 * 2 * hd), d_o(n_head * hd);
+        DevBuf<int32_t> d_bt(1), d_su(1);
+        RadTensor bt0{};
+        bt0.data = d_bt.ptr; bt0.dtype = RAD_I32; bt0.rank = 2;
+        bt0.shape[0] = 1; bt0.shape[1] = 0;
+        bt0.stride[0] = 0; bt0.stride[1] = 1;
+        RadTensor ts[8] = {
+            mk_t(d_q.ptr, RAD_BF16, { 1, n_head, hd }),
+            mk_t(d_kv.ptr, RAD_BF16, { 1, kvh, 16, 2 * hd }),
+            bt0,
+            mk_t(d_su.ptr, RAD_I32, { 1 }),
+            RadTensor{}, RadTensor{}, RadTensor{},
+            mk_t(d_o.ptr, RAD_BF16, { 1, n_head, hd }),
+        };
+        RadParam ps[] = {
+            RAD_INT("q_len", 1), RAD_INT("head_dim", hd), RAD_INT("gqa", 10),
+            RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "bf16"),
+        };
+        RadArgs a{ ts, 8, ps, 8, nullptr, 0 };
+        check(pk.attn_bf16->launch(&a, nullptr) == RAD_E_SHAPE,
+              "attn_paged [n_seq, 0] block_table refused");
     }
 
     /* swiglu_clamped: vec8, scalar odd n, pitched rows, exact-limit/NaN clamping, chain=0 vs

@@ -9,6 +9,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -59,7 +60,17 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < n) return -1;
+        if (nel > 0) {
+            long long expected = pitch;
+            for (int i = (int)t->rank - 2; i >= 1; --i) {
+                if (t->shape[i] <= 0 || expected > LLONG_MAX / t->shape[i]) return -1;
+                expected *= t->shape[i];
+                if (t->shape[i - 1] != 1 && t->stride[i - 1] != expected) return -1;
+            }
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
