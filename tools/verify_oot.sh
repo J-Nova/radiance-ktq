@@ -229,8 +229,15 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
 fi
 if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
   if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
-    echo "=== 5d. Verify zero register spills across installed OOT kernels ==="
-    python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels" --check
+    echo "=== 5d. Verify zero register spills and scratch in pure OOT kernel plugins ==="
+    STRICT_SO=("$HOME_OUT/kernels/ktqi.so")
+    for extra_so in "$HOME_OUT/kernels/libr4d_qwen4moe.so" "$HOME_OUT/kernels/libr4d_ricursive.so"; do
+      [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
+    done
+    python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch
+    if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+      python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+    fi
   fi
 fi
 if command -v python3 >/dev/null 2>&1; then

@@ -92,11 +92,16 @@ def count_waterfall_loops(disasm_text: str) -> dict[str, int]:
 
 
 def is_spilling(meta: dict[str, int]) -> bool:
+    """Return True when a kernel has real VGPR or SGPR register spills."""
     return (
-        meta.get(".private_segment_fixed_size", 0) > 0
-        or meta.get(".vgpr_spill_count", 0) > 0
+        meta.get(".vgpr_spill_count", 0) > 0
         or meta.get(".sgpr_spill_count", 0) > 0
     )
+
+
+def has_scratch(meta: dict[str, int]) -> bool:
+    """Return True when a kernel allocates fixed private scratch memory."""
+    return meta.get(".private_segment_fixed_size", 0) > 0
 
 
 def extract_amdgpu_elfs(raw: bytes) -> list[bytes]:
@@ -169,12 +174,15 @@ def audit_binary(
                         waterfalls[sym] = waterfalls.get(sym, 0) + cnt
 
     spilling = {k: v for k, v in kernels.items() if is_spilling(v)}
+    scratch = {k: v for k, v in kernels.items() if has_scratch(v)}
     return {
         "binary": str(path),
         "code_objects": len(code_objects),
         "kernel_count": len(kernels),
         "spilling_count": len(spilling),
         "spilling": spilling,
+        "scratch_count": len(scratch),
+        "scratch": scratch,
         "waterfall_count": len(waterfalls),
         "waterfalls": waterfalls,
     }
@@ -183,7 +191,12 @@ def audit_binary(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Audit gfx12 OOT binaries for register spills and waterfall loops.")
     ap.add_argument("targets", nargs="+", help="Binary files (.so/.hip.o) or directories to scan")
-    ap.add_argument("--check", action="store_true", help="Exit 1 if any spilling kernel is found")
+    ap.add_argument("--check", action="store_true", help="Exit 1 if any VGPR/SGPR spilling kernel is found")
+    ap.add_argument(
+        "--check-scratch",
+        action="store_true",
+        help="Exit 1 if any kernel allocates fixed private scratch memory (.private_segment_fixed_size > 0)",
+    )
     ap.add_argument("--check-waterfall", action="store_true", help="Also scan disassembly for v_cmpx_eq_u64 loops")
     ap.add_argument("--json-out", default="", help="Optional path to write JSON audit summary")
     args = ap.parse_args(argv)
@@ -205,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     results = [audit_binary(b, readobj, objdump, args.check_waterfall) for b in bins]
     total_kernels = sum(r["kernel_count"] for r in results)
     total_spilling = sum(r["spilling_count"] for r in results)
+    total_scratch = sum(r["scratch_count"] for r in results)
     total_waterfalls = sum(r["waterfall_count"] for r in results)
 
     for r in results:
@@ -214,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"SPILL AUDIT {os.path.basename(r['binary'])}: "
             f"objects={r['code_objects']}, kernels={r['kernel_count']}, "
-            f"spilling={r['spilling_count']}{extra}"
+            f"spilling={r['spilling_count']}, scratch={r['scratch_count']}{extra}"
         )
         for k, meta in sorted(r["spilling"].items()):
             print(
@@ -222,11 +236,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"vgpr_spill={meta.get('.vgpr_spill_count', 0)} "
                 f"sgpr_spill={meta.get('.sgpr_spill_count', 0)}"
             )
+        if args.check_scratch:
+            for k, meta in sorted(r["scratch"].items()):
+                if k in r["spilling"]:
+                    continue
+                print(
+                    f"  SCRATCH: {k} private={meta.get('.private_segment_fixed_size', 0)} "
+                    f"vgpr_spill={meta.get('.vgpr_spill_count', 0)} "
+                    f"sgpr_spill={meta.get('.sgpr_spill_count', 0)}"
+                )
 
     summary = {
         "total_binaries": len(results),
         "total_kernels": total_kernels,
         "total_spilling": total_spilling,
+        "total_scratch": total_scratch,
         "total_waterfalls": total_waterfalls,
         "binaries": results,
     }
@@ -235,10 +259,12 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"SPILL AUDIT SUMMARY: {total_kernels} kernel(s) across {len(results)} binary(ies), "
-        f"{total_spilling} spilling"
+        f"{total_spilling} spilling, {total_scratch} with private scratch"
         + (f", {total_waterfalls} waterfall symbol(s)" if args.check_waterfall else "")
     )
     if args.check and total_spilling > 0:
+        return 1
+    if args.check_scratch and total_scratch > 0:
         return 1
     return 0
 
