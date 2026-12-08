@@ -1649,6 +1649,69 @@ void test_ktqi_ricursive() {
               "ktqi ricursive: output.weight W_hat matches natural lm_head");
     }
 
+    /* Head with rows=r16 under Ricursive layout (replicate-16 row order + head_perm stamp). */
+    {
+        const int64_t HN = 256, HK = 128;
+        std::vector<int64_t> r16_perm(HN);
+        for (int64_t s = 0; s < HN; ++s) r16_perm[s] = ktqi_r16_row(s, HN);
+        std::string dir_r16 = make_temp_dir();
+        DIRNH_BAD.push_back(dir_r16);
+        std::string save = DIR;
+        DIR = dir_r16;
+        put_str("config.json", cfg);
+        put_str("stamp.json",
+                "[{\"stamp\": \"h\", \"args\": {\"codebook\": \"mad\", \"head_perm\": \"" +
+                    dir_r16 + "/R16.npy\"}}]");
+        put_npy_i64(dir_r16 + "/R16.npy", r16_perm);
+        std::vector<std::pair<std::string, std::string>> wmap_r16;
+        std::vector<std::string> sh_r16;
+        proj_i_ric("lm_head", HK, HN, 96, 5021, &sh_r16);
+        write_st_named(dir_r16, "q-head.safetensors", sh_r16, &wmap_r16);
+        std::string idx_r16 = "{\"metadata\": {}, \"weight_map\": {";
+        for (size_t i = 0; i < wmap_r16.size(); ++i) {
+            if (i) idx_r16 += ",";
+            idx_r16 += "\"" + wmap_r16[i].first + "\": \"" + wmap_r16[i].second + "\"";
+        }
+        idx_r16 += "}}";
+        put_str("model.safetensors.index.json", idx_r16);
+        DIR = save;
+
+        Opts or16 = base(dir_r16);
+        or16.s("codebook", "mad").s("rows", "r16");
+        RadEncoding er16{};
+        int mr = 0, cbr = 0, stkr = 0, is_r16 = 0;
+        int64_t rr = 0, cr = 0;
+        check(enc_i("output.weight", HN, HK, or16, &er16) == RAD_OK &&
+              ktqi_encoding_read_r16(&er16, &mr, &cbr, &stkr, &rr, &cr, &is_r16) == RAD_OK &&
+              mr == 96 && cbr == KTQI_CB_MAD && stkr == 0 && rr == HN && cr == HK && is_r16 == 1,
+              "ktqi ricursive: output.weight rows=r16 encoding");
+        std::vector<std::vector<char>> pl_r16;
+        check(quant_i(er16, "output.weight", HN, HK, or16, &pl_r16) == RAD_OK,
+              "ktqi ricursive: output.weight rows=r16 quantize");
+        KtqiView vr16{};
+        vr16.rows = HN; vr16.cols = HK; vr16.m = 96; vr16.cb = KTQI_CB_MAD;
+        vr16.record = reinterpret_cast<const uint32_t*>(pl_r16[KTQI_PLANE_RECORD].data());
+        vr16.suh    = reinterpret_cast<const uint16_t*>(pl_r16[KTQI_PLANE_SUH].data());
+        vr16.svh    = reinterpret_cast<const uint16_t*>(pl_r16[KTQI_PLANE_SVH].data());
+        std::vector<float> stored((size_t)HN * HK), logical((size_t)HN * HK);
+        check(ktqi_decode_rows(&vr16, 0, HN, stored.data()) == 0,
+              "ktqi ricursive: output.weight rows=r16 stored rows decode");
+        std::vector<const void*> cp;
+        for (auto& p : pl_r16) cp.push_back(p.data());
+        RadQuantWeight qw = weight("output.weight", HN, HK);
+        check(QI->decode(&er16, &qw, cp.data(), 0, HN, logical.data()) == RAD_OK,
+              "ktqi ricursive: output.weight rows=r16 decode hook");
+        bool r16_ok = true;
+        for (int64_t s = 0; s < HN; ++s) {
+            if (std::memcmp(&logical[(size_t)ktqi_r16_row(s, HN) * HK],
+                            &stored[(size_t)s * HK], (size_t)HK * sizeof(float)) != 0) {
+                r16_ok = false;
+                break;
+            }
+        }
+        check(r16_ok, "ktqi ricursive: output.weight rows=r16 logical matches stored permutation");
+    }
+
     /* Non-KTQ weights are declined with RAD_E_UNSUPPORTED; out-of-range layer is RAD_E_NOTFOUND. */
     check(enc_i("blk.0.attn_valres_lambda", 128, 128, o, &e) == RAD_E_UNSUPPORTED,
           "ktqi ricursive: attn_valres_lambda declined");

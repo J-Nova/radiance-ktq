@@ -47,6 +47,7 @@ def unit_asm_name(path):
 def compile_unit(entry, out_dir, reuse):
     args = shlex.split(entry["command"])
     cmd = []
+    has_gfx1201 = False
     i = 0
     while i < len(args):
         if args[i] == "-o":
@@ -55,7 +56,10 @@ def compile_unit(entry, out_dir, reuse):
         if args[i] == "-c":
             i += 1
             continue
-        if args[i].startswith("--offload-arch=") and args[i] != "--offload-arch=gfx1201":
+        if args[i].startswith("--offload-arch="):
+            if args[i] == "--offload-arch=gfx1201":
+                has_gfx1201 = True
+                cmd.append(args[i])
             i += 1
             continue
         if args[i] == "--no-offload-compress":
@@ -63,6 +67,8 @@ def compile_unit(entry, out_dir, reuse):
             continue
         cmd.append(args[i])
         i += 1
+    if not has_gfx1201:
+        cmd.append("--offload-arch=gfx1201")
     out_s = os.path.join(out_dir, unit_asm_name(entry["file"]))
     cmd += shlex.split(os.environ.get("AUDIT_FLAGS", ""))
     if reuse and os.path.exists(out_s):

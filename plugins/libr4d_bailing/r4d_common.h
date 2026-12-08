@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
+/* r4d_common.h -- shared RDNA 4 (gfx1201) device helpers for libr4d_bailing. */
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <cstdint>
+
+/* Native register vectors (promoted to VGPRs, avoiding HIP uint4 scratch spills). */
+typedef short        v8s       __attribute__((ext_vector_type(8)));
+typedef float        v8f       __attribute__((ext_vector_type(8)));
+typedef unsigned int r4d_u32x4 __attribute__((ext_vector_type(4)));
+
+/* f32 -> bf16 RTNE keeping NaNs quieted, in the high 16 bits of a 32-bit word. */
+__device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t r = u + 0x7fffu + ((u >> 16) & 1u);
+    const uint32_t q = u | 0x400000u;
+    return f != f ? q : r;
+}
+
+/* Pack two bf16 values from the high halves of lo and hi into one 32-bit word (lo in low half). */
+__device__ __forceinline__ uint32_t bf16_pack_hi(uint32_t lo, uint32_t hi) {
+    return __builtin_amdgcn_perm(hi, lo, 0x07060302u);
+}
+
+__device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
+    return bf16_pack_hi(bf16_hi_rne_nan(lo), bf16_hi_rne_nan(hi));
+}
+
+/* Workgroup barrier scoped to LDS only, avoiding gfx12 global_inv L0/L1 invalidates. */
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}

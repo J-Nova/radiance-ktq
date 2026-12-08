@@ -17,6 +17,7 @@
 #include "ktqi_abi.h"
 #include "ktqi_pin.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,8 +53,10 @@ static __device__ __forceinline__ uint16_t ref_f2bf(float f) {
     u += 0x7FFFu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
 }
+static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
+
 __global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint16_t* x2, uint16_t* y,
-                                         int T, int K) {
+                                         int T, int K, float limit) {
     const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     if (idx >= T * K) return;
     const int row = idx / K, col = idx % K;
@@ -62,6 +65,12 @@ __global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint
         const float uf = ref_bf2f(x[(size_t)row * (2 * K) + K + col]);
         const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
         y[idx] = ref_f2bf(av * uf);
+    } else if (mode == 2) {   // swiglu_clamped: x [T, 2K] -> y [T, K]
+        const float gf = ref_bf2f(x[(size_t)row * (2 * K) + col]);
+        const float uf = ref_bf2f(x[(size_t)row * (2 * K) + K + col]);
+        const float gc = fminf(gf, limit);
+        const float uc = fminf(fmaxf(uf, -limit), limit);
+        y[idx] = ref_f2bf((gc / (1.0f + expf(-gc))) * uc);
     } else {           // sigmoid_mul: x [T, K], x2 [T, K] -> y [T, K]
         const float gf = ref_bf2f(x[idx]);
         const float uf = ref_bf2f(x2[idx]);
@@ -75,24 +84,30 @@ __global__ static void ref_scale_bf16_kernel(uint16_t* x, const uint16_t* scl, i
     if (idx < n) x[idx] = ref_f2bf(ref_bf2f(x[idx]) * ref_bf2f(scl[0]));
 }
 
-// Standalone GPU parity for ABI v6 pre-ops (gelu_mul, sigmoid_mul) across i8 and xb forms, no libr4d.so needed.
+// Standalone GPU parity for pre-ops (gelu_mul, sigmoid_mul, swiglu_clamped) across i8 and xb forms, no libr4d.so needed.
 static int test_pre_v6() {
-    struct Case { const char* pre; int mode; int K, planes; bool hout; };
+    struct Case { const char* pre; int mode; int K, planes; bool hout; double limit; };
     const Case cases[] = {
-        { "gelu_mul",    0, 2560, 1, false },
-        { "gelu_mul",    0, 2560, 2, true  },
-        { "sigmoid_mul", 1, 2560, 1, false },
-        { "sigmoid_mul", 1, 2560, 5, true  },
+        { "gelu_mul",       0, 2560, 1, false,  0.0 },
+        { "gelu_mul",       0, 2560, 2, true,   0.0 },
+        { "sigmoid_mul",    1, 2560, 1, false,  0.0 },
+        { "sigmoid_mul",    1, 2560, 5, true,   0.0 },
+        { "swiglu_clamped", 2, 2560, 1, false, 20.0 },
+        { "swiglu_clamped", 2, 2560, 2, true,   1.5 },
     };
     int n = 0;
     for (const Case& c : cases)
         for (int T : { 1, 3, 8, 129, 255, 512 })
             for (int form : { KTQI_AQ_FORM_I8, KTQI_AQ_FORM_XB }) {
                 if (T > 8 && form == KTQI_AQ_FORM_XB) continue;
-                const int K = c.K, np = c.planes, xw = c.mode == 0 ? 2 * K : K;
+                const int K = c.K, np = c.planes, xw = (c.mode == 0 || c.mode == 2) ? 2 * K : K;
                 const int64_t rb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, np) : ktqi_aq_row_bytes(K, np);
                 std::vector<uint16_t> xh((size_t)T * xw), x2h((size_t)T * K);
-                for (auto& q : xh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
+                for (auto& q : xh) {
+                    float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f;
+                    if (c.mode == 2 && (rnd() & 15) == 0) f *= 16.0f;   // exercise both positive and negative clamps
+                    q = f2bf(f);
+                }
                 for (auto& q : x2h) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
                 std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
                 for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
@@ -108,10 +123,13 @@ static int test_pre_v6() {
                 HIPCHECK(hipMemset(dq1, 0, (size_t)T * rb));
                 HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
                 hipLaunchKernelGGL(ref_pre_v6_kernel, dim3((unsigned)((T * K + 255) / 256)), dim3(256), 0, nullptr,
-                                   c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K);
+                                   c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K,
+                                   (float)c.limit);
                 auto actq = [&](const char* pre, void* x, int w, void* out, bool hout) {
-                    RadParam p[5] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
-                                      RAD_STR("pre", pre), RAD_STR("form", form == KTQI_AQ_FORM_XB ? "xb" : "int8") };
+                    RadParam p[6] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
+                                      RAD_STR("pre", pre), RAD_STR("form", form == KTQI_AQ_FORM_XB ? "xb" : "int8"),
+                                      f64p("limit", c.limit) };
+                    const int np_p = !std::strcmp(pre, "swiglu_clamped") ? 6 : 5;
                     RadTensor t[KTQI_AQ_N_OPD]{};
                     t[KTQI_AQ_X] = tensor(x, RAD_BF16, T, w);
                     for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
@@ -119,7 +137,7 @@ static int test_pre_v6() {
                     t[KTQI_AQ_X2] = tensor(!std::strcmp(pre, "sigmoid_mul") ? dx2 : nullptr, RAD_BF16, T, K);
                     t[KTQI_AQ_H] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
                     RadArgs a{};
-                    a.p = p; a.n_p = 5; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+                    a.p = p; a.n_p = np_p; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
                     return RQ->launch(&a, nullptr);
                 };
                 const int r0 = actq("none", dy, K, dq0, false), r1 = actq(c.pre, dx, xw, dq1, c.hout);
@@ -147,7 +165,6 @@ static int test_pre_v6() {
 }
 
 // ---- the producer stages against libr4d's unfused rows
-static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
 
 static int test_pre(const char* r4d) {
     if (!r4d) { std::printf("pre stages: SKIP (no libr4d.so given)\n"); return 0; }
@@ -625,8 +642,70 @@ static int test_xb() {
     return n;
 }
 
+
+// ---- --bench (w295): the decode band's producer sites timed back to back (us a launch over `reps` launches, null stream),
+// beside an empty kernel's launch (the floor): pre rmsnorm + res at K 5120 with 3 / 2 planes (the GDN / attention and
+// MLP norms), silu_mul at K 17408 (down's), form xb at 1 row; the same at 2048 rows (a prefill chunk, int8 planes) with the
+// bytes moved once (x, res and xo, the planes) over the time.
+__global__ static void bench_empty_kernel() {}
+static void bench_sites(int reps) {
+    struct C { const char* name; const char* pre; int K, planes, res, M; };
+    const C cs[] = { { "rms3res", "rmsnorm", 5120, 3, 1, 1 }, { "rms2res", "rmsnorm", 5120, 2, 1, 1 },
+                     { "rms3", "rmsnorm", 5120, 3, 0, 1 }, { "silu1", "silu_mul", 17408, 1, 0, 1 },
+                     { "rms3res", "rmsnorm", 5120, 3, 1, 2048 }, { "rms2res", "rmsnorm", 5120, 2, 1, 2048 },
+                     { "silu1", "silu_mul", 17408, 1, 0, 2048 } };
+    hipEvent_t e0, e1;
+    HIPCHECK(hipEventCreate(&e0)); HIPCHECK(hipEventCreate(&e1));
+    {
+        for (int i = 0; i < 100; ++i) bench_empty_kernel<<<1, 64>>>();
+        HIPCHECK(hipEventRecord(e0, nullptr));
+        for (int i = 0; i < reps; ++i) bench_empty_kernel<<<1, 64>>>();
+        HIPCHECK(hipEventRecord(e1, nullptr)); HIPCHECK(hipEventSynchronize(e1));
+        float ms = 0; HIPCHECK(hipEventElapsedTime(&ms, e0, e1));
+        std::printf("bench empty: %.3f us a launch\n", 1e3 * ms / reps);
+    }
+    for (const C& c : cs) {
+        const int K = c.K, np = c.planes, T = c.M, xw = std::strcmp(c.pre, "silu_mul") ? K : 2 * K;
+        std::vector<uint16_t> xh((size_t)T * xw), rh((size_t)T * K);
+        for (auto& q : xh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
+        for (auto& q : rh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 1e9f);   // tiny: x stays bounded over the reps
+        std::vector<float> gain(K);
+        for (auto& g : gain) g = ((int)(rnd() & 0xFFFF) - 32768) / 65536.0f;
+        std::vector<uint16_t> sv(K);
+        for (auto& q : sv) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
+        void *dx = dput(xh.data(), xh.size() * 2), *dr = dput(rh.data(), rh.size() * 2), *dg = dput(gain.data(), (size_t)K * 4);
+        void* ds = dput(sv.data(), (size_t)K * 2);
+        const bool xb = T <= 8;   // the decode band's form xb, else the int8 planes (prefill)
+        const int64_t rb = xb ? ktqi_aq_xb_row_bytes(K, np) : ktqi_aq_row_bytes(K, np);
+        void* dq;
+        HIPCHECK(hipMalloc(&dq, (size_t)T * rb));
+        RadParam p[8] = { RAD_INT("M", xb ? 8 : 2048), RAD_INT("K", K), RAD_INT("planes", np), RAD_STR("pre", c.pre),
+                          f64p("eps", 1e-6), f64p("wadd", 1.0), RAD_STR("form", xb ? "xb" : "int8"), RAD_INT("res", 1) };
+        RadTensor t[KTQI_AQ_N_OPD]{};
+        t[KTQI_AQ_X] = tensor(dx, RAD_BF16, T, xw);
+        for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds, RAD_F16, 1, K);
+        t[KTQI_AQ_OUT] = tensor(dq, RAD_U8, T, rb);
+        if (!std::strcmp(c.pre, "rmsnorm")) t[KTQI_AQ_G] = tensor(dg, RAD_F32, 1, K);
+        if (c.res) { t[KTQI_AQ_RES] = tensor(dr, RAD_BF16, T, K); t[KTQI_AQ_XO] = tensor(dx, RAD_BF16, T, K); }
+        RadArgs a{};
+        a.p = p; a.n_p = c.res ? 8 : 7; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+        int rc = 0;
+        const int nr = T > 8 ? std::max(reps / 20, 20) : reps;
+        for (int i = 0; i < (T > 8 ? 10 : 100); ++i) rc |= RQ->launch(&a, nullptr);
+        HIPCHECK(hipEventRecord(e0, nullptr));
+        for (int i = 0; i < nr; ++i) rc |= RQ->launch(&a, nullptr);
+        HIPCHECK(hipEventRecord(e1, nullptr)); HIPCHECK(hipEventSynchronize(e1));
+        float ms = 0; HIPCHECK(hipEventElapsedTime(&ms, e0, e1));
+        const double us = 1e3 * ms / nr;
+        const double bytes = (double)T * (2.0 * xw + (c.res ? 4.0 * K : 0.0) + (double)rb);   // x (+ res, xo) read / written once, the planes
+        std::printf("bench %-8s K %5d planes %d res %d M %4d: %.3f us a launch, %.0f GB/s (x%s, planes)%s\n", c.name, K, np, c.res, T, us,
+                    bytes / us * 1e-3, c.res ? " + res + xo" : "", rc ? "  (launch failed)" : "");
+        HIPCHECK(hipFree(dx)); HIPCHECK(hipFree(dr)); HIPCHECK(hipFree(dg)); HIPCHECK(hipFree(ds)); HIPCHECK(hipFree(dq));
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: test_aq KTQI.so [LIBR4D.so]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: test_aq KTQI.so [LIBR4D.so] | test_aq KTQI.so --bench [REPS]\n"); return 2; }
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
     auto inf = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
@@ -640,6 +719,8 @@ int main(int argc, char** argv) {
     PIN = (void (*)(int, int64_t))dlsym(h, "ktqi_test_pin");
     if (!PIN) { std::fprintf(stderr, "no ktqi_test_pin\n"); return 2; }
     std::printf("ktqi %s -- test_aq\n", inf()->version);
+    for (int i = 2; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--bench")) { bench_sites(i + 1 < argc ? std::atoi(argv[i + 1]) : 2000); return 0; }
     struct Case { const char* name; int N, K; bool stacked; int plane, planes; };
     const Case cases[] = { { "gate_up", 34816, 5120, true, 1, 3 }, { "gdn_qkv", 10240, 5120, false, 0, 2 },
                            { "attn_k", 1024, 5120, false, 2, 3 }, { "down", 5120, 17408, false, 0, 1 },

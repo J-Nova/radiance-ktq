@@ -413,12 +413,17 @@ static void test_plan(void) {
                        hook != p.total ? "  (hook: both halves)" : "");
         }
     }
-    {   /* the head's shape (f16 in serving; the plan still chunks it): 248320 x 5120 -> 192 MB chunks */
+    {   /* the head's shape (f16 in serving; the plan still chunks it): 248320 x 5120 -> 208 MiB chunks */
         KtqiA8Plan p;
         ktqi_a8_plan(2048, 248320, 5120, 0, 128, KTQI_A8_CHUNK_BYTES, KTQI_A8_MIN_ROWS, &p);
-        bad += p.chunk != 39296 || (248320 + p.chunk - 1) / p.chunk != 7;
+        bad += p.chunk != 42496 || (248320 + p.chunk - 1) / p.chunk != 6;
         printf("  head-shaped [248320, 5120] at M 2048: chunk %lld columns, %lld chunks, plane %.1f MB\n", (long long)p.chunk,
                (long long)((248320 + p.chunk - 1) / p.chunk), p.w_bytes / 1048576.0);
+        /* 200 MiB trunk weights (Ripple-65B TP2 gate_up 40960x5120 and TP1 down 5120x40960) fit in one 208 MiB chunk */
+        ktqi_a8_plan(512, 40960, 5120, 1, 128, KTQI_A8_CHUNK_BYTES, KTQI_A8_MIN_ROWS, &p);
+        bad += p.chunk != 40960;
+        ktqi_a8_plan(512, 5120, 40960, 0, 128, KTQI_A8_CHUNK_BYTES, KTQI_A8_MIN_ROWS, &p);
+        bad += p.chunk != 5120;
     }
     {   /* the f16 row's answer is unchanged (the region + T2's chunk) */
         RadArgs a;
@@ -890,16 +895,43 @@ static void test_aq(void) {
         t[KTQI_AQ_G].data = gain; t[KTQI_AQ_X].dtype = RAD_F16;
         bad += rq->launch(&a, 0) != RAD_E_DTYPE; ++n;
         t[KTQI_AQ_X].dtype = RAD_BF16;
-        /* pre silu_mul and gelu_mul: x [M, 2K] wanted; [M, K] refused */
+        /* pre silu_mul, gelu_mul, and swiglu_clamped: x [M, 2K] wanted; [M, K] refused */
         pq[3] = (RadParam)RAD_STR("pre", "silu_mul");
         bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
         pq[3] = (RadParam)RAD_STR("pre", "gelu_mul");
+        bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
+        pq[3] = (RadParam)RAD_STR("pre", "swiglu_clamped");
         bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
         t[KTQI_AQ_X].data = gu; t[KTQI_AQ_X].shape[1] = 2 * K; t[KTQI_AQ_X].stride[0] = 2 * K;
         pq[3] = (RadParam)RAD_STR("pre", "silu_mul"); n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != KTQI_AQ_PRE_SILU_MUL || last_aq.x_pitch != 2 * K; ++n;
         pq[3] = (RadParam)RAD_STR("pre", "gelu_mul"); n_aq = 0;
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != KTQI_AQ_PRE_GELU_MUL || last_aq.x_pitch != 2 * K; ++n;
+        /* pre swiglu_clamped: default limit 20.0, explicit limit forwarded, non-positive/NaN refused, shape 2*K */
+        pq[3] = (RadParam)RAD_STR("pre", "swiglu_clamped"); n_aq = 0;
+        bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.pre != KTQI_AQ_PRE_SWIGLU_CLAMPED ||
+               last_aq.x_pitch != 2 * K || last_aq.limit != 20.0f; ++n;
+        {
+            RadParam plim[5] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 3),
+                                 RAD_STR("pre", "swiglu_clamped"), { "limit", RAD_P_F64, 0, 0, 0, 7.5 } };
+            RadArgs al = a;
+            RadOpdDesc d;
+            al.p = plim; al.n_p = 5;
+            n_aq = 0;
+            bad += rq->launch(&al, 0) != RAD_OK || n_aq != 1 || last_aq.pre != KTQI_AQ_PRE_SWIGLU_CLAMPED ||
+                   last_aq.limit != 7.5f; ++n;
+            plim[4].dval = 0.0;
+            bad += rq->launch(&al, 0) != RAD_E_SHAPE; ++n;
+            plim[4].dval = -4.0;
+            bad += rq->launch(&al, 0) != RAD_E_SHAPE; ++n;
+            plim[4].dval = NAN;
+            bad += rq->launch(&al, 0) != RAD_E_SHAPE; ++n;
+            plim[4].dval = 20.0;
+            bad += rq->opd_shape(plim, 5, KTQI_AQ_X, &d) != RAD_OK || d.dtype != RAD_BF16 ||
+                   d.shape[0] != 2048 || d.shape[1] != 2 * K; ++n;
+            bad += rq->opd_shape(plim, 5, KTQI_AQ_X2, &d) != RAD_OK || !(d.flags & RAD_OPD_F_ABSENT); ++n;
+            bad += rq->opd_shape(plim, 5, KTQI_AQ_G, &d) != RAD_OK || !(d.flags & RAD_OPD_F_ABSENT); ++n;
+        }
         /* pre mul and sigmoid_mul: x2 wanted */
         t[KTQI_AQ_X].data = x; t[KTQI_AQ_X].shape[1] = K; t[KTQI_AQ_X].stride[0] = K;
         pq[3] = (RadParam)RAD_STR("pre", "mul");
@@ -1766,6 +1798,7 @@ static void test_dual_read_compat(void) {
 static void test_moe_qwen4_dispatch(void) {
     extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
     extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
+    extern int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
@@ -1817,6 +1850,31 @@ static void test_moe_qwen4_dispatch(void) {
           "R: W=1536 dense T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32) == KTQI_MOE_MODE_F16,
           "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
+    /* 1b. 512-expert MoE prefill form (is_prefill=1, M=65..128) selects I8 instead of unfused F16 (issue #207). */
+    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_F16,
+          "R: 512-expert decode M=64 (T=512, W=384, is_prefill=0) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(768, 64 * 8, 512, 0) == KTQI_MOE_MODE_AUTO,
+          "R: 512-expert decode M=64 (T=512, W=768, is_prefill=0) keeps AUTO");
+    check(ktqi_moe_auto_pick_form_for_test(384, 65 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=65 (T=520, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 96 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=96 (T=768, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 128 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=128 (T=1024, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(768, 96 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=96 (T=768, W=768, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 64, 512, 1) == KTQI_MOE_MODE_F16,
+          "R: 512-expert forced prefill T=64 (< 128) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(1536, 256, 512, 1) == KTQI_MOE_MODE_F16,
+          "R: W=1536 forced prefill T=256 (< 512) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(1536, 512, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: W=1536 prefill T=512 picks I8");
+    check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 512, 1) == 16,
+          "R: ne=512 rows=64 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 1) == 16 * KTQI_MOE_GU_MT,
+          "R: ne=512 rows=65 -> prefill gu rw");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 0) == 16 * KTQI_MOE_MT,
+          "R: ne=512 rows=65 -> prefill down rw");
 
     /* 2. Decode-to-prefill threshold: n_expert >= 128 stays rw=16 up to rows=64; < 128 switches at 17. */
     check(ktqi_moe_form_rw_exp_for_test(16 * 8, 8, 256, 1) == 16, "R: ne=256 rows=16 -> decode rw=16");

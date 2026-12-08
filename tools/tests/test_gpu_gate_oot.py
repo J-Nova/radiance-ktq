@@ -138,6 +138,7 @@ class TestGpuGateOot(unittest.TestCase):
                 [
                     "ctest_gpu_full",
                     "chain_scalar_audit",
+                    "spill_audit",
                     "plugin_smoke_docker",
                     "gpu_check_chaining_matrix",
                     "gpu_check_kda_fusion",
@@ -146,6 +147,8 @@ class TestGpuGateOot(unittest.TestCase):
             )
             by_name = {s["name"]: s for s in data["stages"]}
             self.assertTrue(all(s["status"] == "DRY_RUN" for s in data["stages"]))
+            self.assertIn("spill_audit_oot.py", by_name["spill_audit"]["command"])
+            self.assertIn("--check-waterfall", by_name["spill_audit"]["command"])
             # Chaining matrix must be invoked with --skip-ctest-gpu (Stage 1 owns ctest -L gpu).
             self.assertIn("--skip-ctest-gpu", by_name["gpu_check_chaining_matrix"]["command"])
             # Multiline/tab parity commands must survive JSON serialization intact.

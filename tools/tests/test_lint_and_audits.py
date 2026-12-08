@@ -99,6 +99,70 @@ amdhsa.kernels:
         wf = sao.count_waterfall_loops(disasm)
         self.assertEqual(wf, {"kern_a": 2})
 
+        # CLI --check-waterfall must print offending symbols and exit 1 when waterfalls > 0.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_so = root / "fake.so"
+            fake_so.write_bytes(b"stub")
+            orig_find = sao.find_llvm_tool
+            orig_audit = sao.audit_binary
+            try:
+                sao.find_llvm_tool = lambda name: f"/fake/{name}"
+                sao.audit_binary = lambda path, readobj, objdump=None, check_waterfall=False: {
+                    "binary": str(path),
+                    "code_objects": 1,
+                    "kernel_count": 2,
+                    "spilling_count": 0,
+                    "spilling": {},
+                    "scratch_count": 0,
+                    "scratch": {},
+                    "waterfall_count": 1 if check_waterfall else 0,
+                    "waterfalls": {"kern_a": 2} if check_waterfall else {},
+                }
+                import io
+                from contextlib import redirect_stdout
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sao.main([str(fake_so), "--check-waterfall"])
+                out = buf.getvalue()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("WATERFALL: kern_a loops=2", out)
+            finally:
+                sao.find_llvm_tool = orig_find
+                sao.audit_binary = orig_audit
+
+    def test_chain_scalar_audit_substitutes_gfx1201_offload_arch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            recorded: list[list[str]] = []
+
+            class _Res:
+                returncode = 0
+                stderr = ""
+
+            orig_run = csa.subprocess.run
+            try:
+                def _fake_run(cmd, cwd=None, capture_output=True, text=True):
+                    recorded.append(list(cmd))
+                    return _Res()
+
+                csa.subprocess.run = _fake_run
+                entry = {
+                    "file": "/repo/plugins/libr4d_ricursive/demo.hip",
+                    "directory": str(root),
+                    "command": "hipcc --offload-arch=gfx1100 -c /repo/plugins/libr4d_ricursive/demo.hip -o demo.o",
+                }
+                out_s, ok = csa.compile_unit(entry, str(out), reuse=False)
+                self.assertTrue(ok)
+                self.assertIsNotNone(out_s)
+                self.assertEqual(len(recorded), 1)
+                self.assertIn("--offload-arch=gfx1201", recorded[0])
+                self.assertNotIn("--offload-arch=gfx1100", recorded[0])
+            finally:
+                csa.subprocess.run = orig_run
+
     def test_chain_scalar_audit_detects_scalar_load_behind_acquire(self) -> None:
         self.assertEqual(csa.sregs("s[4:7]"), [4, 5, 6, 7])
         self.assertEqual(csa.sregs("s12"), [12])

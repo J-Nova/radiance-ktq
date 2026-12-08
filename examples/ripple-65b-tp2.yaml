@@ -15,7 +15,7 @@ server:
 
 models:
   ripple-65b-ktq:
-    model: /path/to/ripple-65b-preview-exl3.rad
+    model: /path/to/ripple-65b-preview-ktq.rad
     tp: 2
     p2p: on
     tp-wire: exact

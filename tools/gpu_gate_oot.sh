@@ -4,7 +4,7 @@
 # gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq.
 #
 # Orchestrates:
-#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe)
+#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe, libr4d_bailing)
 #   2. tools/chain_scalar_audit_oot.py --check (in --suite full when compile_commands.json is present)
 #   3. tools/smoke_docker_oot.sh (optional, when --home or --tarball is provided)
 #   4. tools/gpu_check_chaining_matrix.sh --skip-ctest-gpu (optional, when --model and --home are provided)
@@ -49,7 +49,7 @@ DRY_RUN=0
 WRITE_DRY_REPORT=0
 
 # Quick GPU ctest filter: fast kernel correctness checks (~1-2 min). Full runs all -L gpu tests.
-QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*)$'
+QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*|libr4d_bailing_.*gpu.*)$'
 
 usage() {
   cat <<'EOF'
@@ -598,6 +598,32 @@ build_audit_cmd() {
   fi
 }
 
+build_spill_audit_cmd() {
+  local kdir="$1"
+  shift
+  SPILL_CMD=()
+  if [ -n "$BUILD_LOCK" ]; then
+    SPILL_CMD+=(flock "$BUILD_LOCK")
+  fi
+  if [ -n "$CTEST_IMAGE" ]; then
+    SPILL_CMD+=(
+      docker run --rm --network none
+      -u "$(id -u):$(id -g)"
+    )
+    [ -n "$CPUSET_CPUS" ] && SPILL_CMD+=(--cpuset-cpus "$CPUSET_CPUS")
+    SPILL_CMD+=(
+      -v "$SRC:$SRC:ro"
+      -v "$kdir:$kdir:ro"
+      -e "TMPDIR=${WORK_DIR}/tmp"
+      -v "${WORK_DIR}/tmp:${WORK_DIR}/tmp"
+      --entrypoint python3 "$CTEST_IMAGE"
+      -B "$SRC/tools/spill_audit_oot.py" "$@" --check --check-scratch --check-waterfall
+    )
+  else
+    SPILL_CMD+=(python3 -B "$SRC/tools/spill_audit_oot.py" "$@" --check --check-scratch --check-waterfall)
+  fi
+}
+
 run_parity_hook() {
   KTQ_GATE_SUITE="$SUITE" \
   KTQ_GATE_HOME="$HOME_DIR" \
@@ -624,7 +650,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] reports: json=${JSON_OUT} md=${MD_OUT}"
 fi
 
-# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe)
+# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe + libr4d_bailing)
 if [ "$SKIP_CTEST_GPU" -eq 1 ]; then
   skip_stage "ctest_gpu_${SUITE}" "skipped via --skip-ctest-gpu"
 else
@@ -657,6 +683,29 @@ if [ "$SUITE" = "full" ]; then
     run_stage_cmd "chain_scalar_audit" "ISA scalar-load audit across all OOT HIP units" "${AUDIT_CMD[*]}" "${AUDIT_CMD[@]}"
   else
     skip_stage "chain_scalar_audit" "compile_commands.json not present in --build-dir"
+  fi
+fi
+
+# 2b. Register spill, private scratch, and waterfall audit (full suite when kernel plugins are available)
+if [ "$SUITE" = "full" ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    DISP_KDIR="${HOME_DIR:-<home-dir>}/kernels"
+    build_spill_audit_cmd "$DISP_KDIR" \
+      "${DISP_KDIR}/ktqi.so" "${DISP_KDIR}/libr4d_qwen4moe.so" "${DISP_KDIR}/libr4d_ricursive.so"
+    run_stage_cmd "spill_audit" "register spill, scratch, and waterfall audit across strict OOT kernel plugins" "${SPILL_CMD[*]}" "${SPILL_CMD[@]}"
+  elif [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR/kernels" ]; then
+    SPILL_TARGETS=()
+    for kso in ktqi.so libr4d_qwen4moe.so libr4d_ricursive.so; do
+      [ -f "$HOME_DIR/kernels/$kso" ] && SPILL_TARGETS+=("$HOME_DIR/kernels/$kso")
+    done
+    if [ "${#SPILL_TARGETS[@]}" -gt 0 ]; then
+      build_spill_audit_cmd "$HOME_DIR/kernels" "${SPILL_TARGETS[@]}"
+      run_stage_cmd "spill_audit" "register spill, scratch, and waterfall audit across strict OOT kernel plugins" "${SPILL_CMD[*]}" "${SPILL_CMD[@]}"
+    else
+      skip_stage "spill_audit" "no strict OOT kernel plugins found under --home/kernels"
+    fi
+  else
+    skip_stage "spill_audit" "no --home/kernels directory supplied"
   fi
 fi
 

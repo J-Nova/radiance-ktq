@@ -9,8 +9,10 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 /* Parameter access over RadArgs and RadParam. */
 static inline long long r4d_geti_or(const RadArgs* a, const char* k, long long dflt) {
@@ -19,6 +21,22 @@ static inline long long r4d_geti_or(const RadArgs* a, const char* k, long long d
 
 static inline const char* r4d_gets(const RadArgs* a, const char* k) {
     return rad_args_gets(a, k);
+}
+
+static inline double r4d_getf(const RadArgs* a, const char* k, double dflt) {
+    if (!a || !k) return dflt;
+    for (int i = 0; i < a->n_p; ++i) {
+        if (!a->p[i].key || std::strcmp(a->p[i].key, k) != 0) continue;
+        if (a->p[i].kind == RAD_P_F64) return a->p[i].dval;
+        if (a->p[i].kind == RAD_P_INT) return (double)a->p[i].ival;
+        if (a->p[i].kind == RAD_P_STR && a->p[i].sval && a->p[i].sval[0]) {
+            char* end = nullptr;
+            const double v = std::strtod(a->p[i].sval, &end);
+            return (end && end != a->p[i].sval) ? v : dflt;
+        }
+        return dflt;
+    }
+    return dflt;
 }
 
 static inline const char* r4d_pgets(const RadParam* p, int n_p, const char* k) {
@@ -59,7 +77,17 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < n) return -1;
+        if (nel > 0) {
+            long long expected = pitch;
+            for (int i = (int)t->rank - 2; i >= 1; --i) {
+                if (t->shape[i] <= 0 || expected > LLONG_MAX / t->shape[i]) return -1;
+                expected *= t->shape[i];
+                if (t->shape[i - 1] != 1 && t->stride[i - 1] != expected) return -1;
+            }
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -84,5 +112,20 @@ static inline int r4d_refused(int code, const char* file, int line) {
     return code;
 }
 #define R4D_NO(code) r4d_refused((code), __FILE__, __LINE__)
+
+/* Check an operand's dtype (an absent optional operand passes). */
+static inline int r4d_dt(const RadTensor* t, uint32_t want) {
+    if (!t) return RAD_OK;
+    return t->dtype == want ? RAD_OK : RAD_E_DTYPE;
+}
+#define R4D_DT(t, want) \
+    do { const int _d = r4d_dt((t), (want)); if (_d != RAD_OK) return R4D_NO(_d); } while (0)
+
+/* Map a raw launch return code (0 ok, <0 geometry error, >0 hipError_t) to a RAD status. */
+static inline int r4d_raw_status(int rc, const char* file, int line) {
+    if (rc == 0) return RAD_OK;
+    return r4d_refused(rc < 0 ? RAD_E_SHAPE : RAD_E_DEVICE, file, line);
+}
+#define R4D_RAW(rc) r4d_raw_status((rc), __FILE__, __LINE__)
 
 #endif  /* R4D_ARGS_H */

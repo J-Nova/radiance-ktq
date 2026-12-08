@@ -958,15 +958,21 @@ void test_tp2_prime_and_tp4_optimizations() {
         return idx_sh < idx_dn;
     };
 
-    /* 1. TP2 prime (exact wire): 81 fused ar_rmsnorm + 4 standalone all_reduce = 85 collectives,
-     * zero standalone add, moe_scatter_inv/moe_gather_inv, sh_down_first on T=2..32, all
-     * all_reduce numel bounds start at 2560 (not 4096), and fused MTP draft rounds. */
+    /* 1. TP2 prime (exact wire): 85 fused ar_rmsnorm + 0 standalone all_reduce = 85 collectives
+     * (including L0..L1 dense MlpKTQ), zero standalone add, moe_scatter_inv/moe_gather_inv,
+     * sh_down_first on T=2..32, all all_reduce numel bounds start at 2560 (not 4096), and fused
+     * MTP draft rounds. */
     {
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 256, 3);
         ctx.max_seqs = 4;
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        assert(!b.notes.empty() && b.notes.back().find("ar_rmsnorm 85+2") != std::string::npos);
+        assert(bailing_ktq::g_model[0].layers[0].mlp.op_arn != 0);
+        assert(bailing_ktq::g_model[0].layers[1].mlp.op_arn != 0);
+        assert(bailing_ktq::g_model[0].layers[1].kda.op_arn != 0);
+        assert(bailing_ktq::g_model[0].layers[2].kda.op_arn != 0);
 
         for (const auto& op : b.ops) {
             if (op.op != "all_reduce") continue;
@@ -989,10 +995,10 @@ void test_tp2_prime_and_tp4_optimizations() {
         CHECK_PASSES(b, v);
 
         for (int idx : { 0, 1 }) {
-            assert(count_issued(b, v[(size_t)idx].get(), "ar_rmsnorm") == 81);
-            assert(count_issued(b, v[(size_t)idx].get(), "all_reduce") == 4);
+            assert(count_issued(b, v[(size_t)idx].get(), "ar_rmsnorm") == 85);
+            assert(count_issued(b, v[(size_t)idx].get(), "all_reduce") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "add") == 0);
-            assert(count_issued(b, v[(size_t)idx].get(), "add_rmsnorm") == 4);
+            assert(count_issued(b, v[(size_t)idx].get(), "add_rmsnorm") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter_inv") == 40);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_gather_inv") == 40);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter") == 0);
@@ -1037,8 +1043,8 @@ void test_tp2_prime_and_tp4_optimizations() {
                                       { pf25.get(), pf26.get(), pf256.get() }, 0, 2);
         CHECK_PASSES(b, v);
 
-        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 81);
-        assert(count_issued(b, v[0].get(), "all_reduce") == 4);
+        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 85);
+        assert(count_issued(b, v[0].get(), "all_reduce") == 0);
 
         assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 0);
         assert(count_issued(b, v[1].get(), "all_reduce") == 85);
@@ -1051,7 +1057,7 @@ void test_tp2_prime_and_tp4_optimizations() {
     }
 
     /* 2b. Multi-pass MoE (T = 4096 > mc.rows = 2048) on TP2 exact and lossy wire: exact wire
-     * still folds all 81 ar_rmsnorm over full T=4096 (0 per-pass MoE all_reduce); lossy wire
+     * still folds all 85 ar_rmsnorm over full T=4096 (0 per-pass MoE all_reduce); lossy wire
      * issues 2 per-pass all_reduce per MoE layer (80 + 45 = 125) and 84 add_rmsnorm. */
     for (int lossy : { 0, 1 }) {
         RadBuilder b{};
@@ -1064,8 +1070,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         auto v = rad_fake::run_passes(b, bailing_ktq::step, { pf4k.get() }, 0, 2);
         CHECK_PASSES(b, v);
         if (!lossy) {
-            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 81);
-            assert(count_issued(b, v[0].get(), "all_reduce") == 4);
+            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 85);
+            assert(count_issued(b, v[0].get(), "all_reduce") == 0);
         } else {
             assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 0);
             /* 1 embed + 42 attn + 2 dense MLP + 40 MoE * 2 passes = 125 */
@@ -1145,9 +1151,10 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[1].get(), "all_reduce") == 3);
     }
 
-    /* 4. TP2 with a8g128 AQ active on trunk attention weights: MoeNorm and final_norm still
-     * fuse via ar_rmsnorm (41 ops), while AQ-fed KDA/MLA inputs keep standalone all_reduce (44)
-     * so ar_rmsnorm never collides with ktqi_actq (41 + 44 == 85). */
+    /* 4. TP2 with a8g128 AQ active on trunk attention weights: at T=1 (form=xb), L0..L1 dense
+     * MLP (f16), MoeNorm, and final_norm fuse via ar_rmsnorm (43 ops) while AQ-fed KDA/MLA
+     * inputs keep standalone all_reduce (42 ops, 43 + 42 == 85) and 42 ktqi_actq; at T=4
+     * (!aq_in.takes(4)), all 85 collectives fuse via ar_rmsnorm with 0 standalone all_reduce. */
     {
         MetaBuild mb_aq;
         RadModelMeta* m_aq = mb_aq.finish(42, false, false);
@@ -1182,11 +1189,12 @@ void test_tp2_prime_and_tp4_optimizations() {
         auto pf4 = rad_fake::kit(b, {}, { 4 });
         auto v = rad_fake::run_passes(b, bailing_ktq::step, { dc1.get(), pf4.get() }, 0, 2);
         CHECK_PASSES(b, v);
-        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 41);
-        assert(count_issued(b, v[0].get(), "all_reduce") == 44);
+        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 43);
+        assert(count_issued(b, v[0].get(), "all_reduce") == 42);
         assert(count_issued(b, v[0].get(), "ktqi_actq") == 42);
-        assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 41);
-        assert(count_issued(b, v[1].get(), "all_reduce") == 44);
+        assert(count_issued(b, v[1].get(), "ar_rmsnorm") == 85);
+        assert(count_issued(b, v[1].get(), "all_reduce") == 0);
+        assert(count_issued(b, v[1].get(), "ktqi_actq") == 0);
     }
 
     /* 5. TP4 secondary (ranks 0 and 3): 0 ar_rmsnorm, 85 all_reduce with numel.lo == 2560,
@@ -1956,8 +1964,8 @@ void test_control_vector() {
          * (1: dense, 5: MoE) close their residual in place before hc_project. */
         assert(count_issued(b, v[0].get(), "add") == 2);
         if (world == 2) {
-            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 80);
-            assert(count_issued(b, v[0].get(), "all_reduce") == 5);
+            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 83);
+            assert(count_issued(b, v[0].get(), "all_reduce") == 2);
         } else {
             assert(count_issued(b, v[0].get(), "add_rmsnorm") == 82);
         }
@@ -1982,8 +1990,8 @@ void test_control_vector() {
                                       { dc.get(), his.get(), r2.get() }, 0, 2);
         CHECK_PASSES(b, v);
         assert(count_issued(b, v[0].get(), "hc_project") == 3);
-        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 79);
-        assert(count_issued(b, v[0].get(), "all_reduce") == 6);
+        assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 82);
+        assert(count_issued(b, v[0].get(), "all_reduce") == 3);
         assert(count_issued(b, v[0].get(), "add") == 3);
     }
 }
@@ -2029,15 +2037,16 @@ void test_prefetch_beside() {
         assert(bund.asked_undeclared.empty());
     }
 
-    /* 2. TP2 exact wire: 4 prefetch ops declared (2 dense KDA + 2 dense MLP; 80 unissued MoE
-     * prefetches skipped); decode (T <= 32) issues 4; lane 1 vs ChainOn(1) lane 0; T=33 and prefill issue 0. */
+    /* 2. TP2 exact wire (f16): all 85 collectives fuse into ar_rmsnorm (0 pre-AR prefetches),
+     * while 35 KDA op_pf_out prefetches overlap wt_output before ple_conv + kda_update; decode
+     * (T <= 32, D <= 4) issues 35; lane 1 vs ChainOn(1) lane 0; T=33 and prefill issue 0. */
     {
         RadBuilder b{};
         undeclare_decomp(b);
         RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
         ctx.max_seqs = 33;
         assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
-        assert(rad_fake::count_op(b, "prefetch") == 4);
+        assert(rad_fake::count_op(b, "prefetch") == 35);
 
         auto dc1 = rad_fake::kit(b, { 1 }, {});
         auto dc4 = rad_fake::kit(b, { 4 }, {});
@@ -2046,39 +2055,39 @@ void test_prefetch_beside() {
         auto v = rad_fake::run_passes(b, bailing_ktq::step,
                                       { dc1.get(), dc4.get(), dc33.get(), pf64.get() }, 0, 2);
         CHECK_PASSES(b, v);
-        assert(count_issued(b, v[0].get(), "prefetch") == 4);
-        assert(count_issued(b, v[1].get(), "prefetch") == 4);
+        assert(count_issued(b, v[0].get(), "prefetch") == 35);
+        assert(count_issued(b, v[1].get(), "prefetch") == 35);
         assert(count_issued(b, v[2].get(), "prefetch") == 0);
         assert(count_issued(b, v[3].get(), "prefetch") == 0);
-        /* Verify each prefetch is issued immediately before its all_reduce. */
+        /* Verify each KDA op_pf_out is issued immediately before ple_conv (ahead of kda_update). */
         for (size_t i = 0; i < v[0]->issues.size(); ++i) {
             const auto* o = b.op_of(v[0]->issues[i].op);
             if (!o || o->op != "prefetch") continue;
             assert(i + 1 < v[0]->issues.size());
             const auto* nx = b.op_of(v[0]->issues[i + 1].op);
-            assert(nx && nx->op == "all_reduce");
+            assert(nx && nx->op == "ple_conv");
         }
         int lane1_pf = 0;
         for (const auto& is : v[0]->issues) {
             const auto* o = b.op_of(is.op);
             if (o && o->op == "prefetch" && is.lane == 1) ++lane1_pf;
         }
-        assert(lane1_pf == 4 && !v[0]->joins.empty());
+        assert(lane1_pf == 35 && !v[0]->joins.empty());
 
         ChainOn ch(1);
         auto v_ch = rad_fake::run_passes(b, bailing_ktq::step, { dc4.get() }, 0, 2);
         CHECK_PASSES(b, v_ch);
-        assert(count_issued(b, v_ch[0].get(), "prefetch") == 4);
+        assert(count_issued(b, v_ch[0].get(), "prefetch") == 35);
         int lane0_pf = 0;
         for (const auto& is : v_ch[0]->issues) {
             const auto* o = b.op_of(is.op);
             if (o && o->op == "prefetch" && is.lane == 0) ++lane0_pf;
         }
-        assert(lane0_pf == 4 && v_ch[0]->joins.empty());
+        assert(lane0_pf == 35 && v_ch[0]->joins.empty());
     }
 
     /* 3. TP2 lossy wire & non-P2P fallback & TP4: routed MoE fallback + KDA + MLA + dense MLP +
-     * last layer wt_head prefetch on decode. */
+     * last layer wt_head prefetch on decode, plus KDA op_pf_out prefetches. */
     {
         RadBuilder b_ref{};
         undeclare_decomp(b_ref);
@@ -2089,14 +2098,18 @@ void test_prefetch_beside() {
         auto dc4 = rad_fake::kit(b_ref, { 4 }, {});
         auto v = rad_fake::run_passes(b_ref, bailing_ktq::step, { dc4.get() }, 0, 2);
         CHECK_PASSES(b_ref, v);
-        assert(count_issued(b_ref, v[0].get(), "prefetch") == 84);
+        assert(count_issued(b_ref, v[0].get(), "prefetch") == 119);   /* 84 pre-AR + 35 KDA out */
+        int pf_ar = 0, pf_kda = 0;
         for (size_t i = 0; i < v[0]->issues.size(); ++i) {
             const auto* o = b_ref.op_of(v[0]->issues[i].op);
             if (!o || o->op != "prefetch") continue;
             assert(i + 1 < v[0]->issues.size());
             const auto* nx = b_ref.op_of(v[0]->issues[i + 1].op);
-            assert(nx && nx->op == "all_reduce");
+            assert(nx && (nx->op == "all_reduce" || nx->op == "ple_conv"));
+            if (nx->op == "all_reduce") ++pf_ar;
+            else                        ++pf_kda;
         }
+        assert(pf_ar == 84 && pf_kda == 35);
 
         auto has_pf_weight = [&](const std::string& wname) {
             for (const auto& is : v[0]->issues) {
@@ -2108,6 +2121,7 @@ void test_prefetch_beside() {
             }
             return false;
         };
+        assert(has_pf_weight("blk.0.attn_output.weight.record"));   /* KDA op_pf_out */
         assert(has_pf_weight("blk.0.ffn_gate_up.weight.record"));   /* dense KDA -> dense MLP */
         assert(has_pf_weight("blk.1.attn_qkv.weight.record"));      /* dense MLP -> next KDA */
         assert(has_pf_weight("blk.2.ffn_gate_up_shexp.weight"));    /* MoE KDA -> shared expert */
@@ -2127,12 +2141,12 @@ void test_prefetch_beside() {
         auto dc26 = rad_fake::kit(b_lossy, { 26 }, {});
         auto v = rad_fake::run_passes(b_lossy, bailing_ktq::step, { dc25.get(), dc26.get() }, 0, 2);
         CHECK_PASSES(b_lossy, v);
-        assert(count_issued(b_lossy, v[0].get(), "prefetch") == 4);
-        assert(count_issued(b_lossy, v[1].get(), "prefetch") == 84);
+        assert(count_issued(b_lossy, v[0].get(), "prefetch") == 35);    /* 0 pre-AR + 35 KDA out */
+        assert(count_issued(b_lossy, v[1].get(), "prefetch") == 119);   /* 84 pre-AR + 35 KDA out */
     }
     {
         /* TP4 with q_lora=256, QkvFg, and KTQ shared expert gate_up: verifies wt_q_a / wt_qkvfg /
-         * wt_sh_gu / wt_head prefetch weights across all 6 layers (12 prefetches). */
+         * wt_sh_gu / wt_head + KDA wt_output prefetch weights across all 6 layers (12 + 5 = 17). */
         MetaBuild mb_q;
         RadModelMeta* m_q = mb_q.finish(6, false, false);
         for (size_t i = 0; i < mb_q.keys.size(); ++i)
@@ -2181,14 +2195,18 @@ void test_prefetch_beside() {
         auto dc4 = rad_fake::kit(b4, { 4 }, {});
         auto v4 = rad_fake::run_passes(b4, bailing_ktq::step, { dc4.get() }, 0, 4);
         CHECK_PASSES(b4, v4);
-        assert(count_issued(b4, v4[0].get(), "prefetch") == 12);
+        assert(count_issued(b4, v4[0].get(), "prefetch") == 17);   /* 12 pre-AR + 5 KDA out */
+        int pf4_ar = 0, pf4_kda = 0;
         for (size_t i = 0; i < v4[0]->issues.size(); ++i) {
             const auto* o = b4.op_of(v4[0]->issues[i].op);
             if (!o || o->op != "prefetch") continue;
             assert(i + 1 < v4[0]->issues.size());
             const auto* nx = b4.op_of(v4[0]->issues[i + 1].op);
-            assert(nx && nx->op == "all_reduce");
+            assert(nx && (nx->op == "all_reduce" || nx->op == "ple_conv"));
+            if (nx->op == "all_reduce") ++pf4_ar;
+            else                        ++pf4_kda;
         }
+        assert(pf4_ar == 12 && pf4_kda == 5);
         auto has_pf4 = [&](const std::string& wname) {
             for (const auto& is : v4[0]->issues) {
                 const auto* o = b4.op_of(is.op);
@@ -2199,6 +2217,7 @@ void test_prefetch_beside() {
             }
             return false;
         };
+        assert(has_pf4("blk.0.attn_output.weight.record"));
         assert(has_pf4("blk.1.attn_qkvfg.weight.record"));
         assert(has_pf4("blk.2.ffn_gate_up_shexp.weight.record"));
         assert(has_pf4("blk.5.attn_q_a.weight.record"));
@@ -2823,6 +2842,257 @@ void test_m5_hardening_and_ling32() {
     reg_ling_ktqi(42, true, true);
 }
 
+void test_prefill_hardening() {
+    EXPERTS_PLAIN = 0;
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    FORCE_BETA_KTQI = 0;
+    FORCE_TOK_KTQI = 0;
+    FORCE_TOK_TQ = 0;
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx* c, const char* name) {
+        int n = 0;
+        for (const auto& is : c->issues)
+            if (const auto* o = b.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+
+    /* (a)+(b)+(d) TP2 with a8g128 on all trunk dense projections (attention + L0..L1 dense MLP):
+     * verify int8_verify == 1 on every ktqi_dense op, L0..L1 dense ar_rmsnorm wiring, bounded
+     * MoeQKTQ ar_out_min_rows / ar_out_max_rows, and zero missing/double all_reduce across
+     * T = 1, 4, 16, 17, 32, 64, 512 (both ranks, plus aq_xb_off pin). */
+    {
+        reg_ling_ktqi(42, false, true);
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        for (int l = 0; l < 42; ++l) {
+            char k[128];
+            if ((l + 1) % 6 == 0) {
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.attn_q.weight", l);
+                mb.kv(k, "a8g128");
+            } else {
+                for (const char* sfx : { "attn_qkv", "attn_forget", "attn_gate" }) {
+                    std::snprintf(k, sizeof k, "ktq.act.blk.%d.%s.weight", l, sfx);
+                    mb.kv(k, "a8g128");
+                }
+            }
+            std::snprintf(k, sizeof k, "ktq.act.blk.%d.attn_output.weight", l);
+            mb.kv(k, "a8g128");
+            if (l < 2) {
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.ffn_gate_up.weight", l);
+                mb.kv(k, "a8g128");
+                std::snprintf(k, sizeof k, "ktq.act.blk.%d.ffn_down.weight", l);
+                mb.kv(k, "a8g128");
+            }
+        }
+        mb.kp.clear();
+        mb.vp.clear();
+        for (size_t i = 0; i < mb.keys.size(); ++i) {
+            mb.kp.push_back(mb.keys[i].c_str());
+            mb.vp.push_back(mb.vals[i].c_str());
+        }
+        m->n_kv = (int)mb.keys.size();
+        m->kv_key = mb.kp.data();
+        m->kv_val = mb.vp.data();
+
+        for (int rank : { 0, 1 }) {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(rank, 2, 512, 0);
+            ctx.max_seqs = 32;
+            assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+            /* (d) Every ktqi_dense declaration must carry int8_verify == 1 via ktq_kernel_opts. */
+            int n_dense = 0;
+            for (const auto& op : b.ops) {
+                if (op.op != "ktqi_dense") continue;
+                ++n_dense;
+                const RecParam* iv = rad_fake::param(&op, "int8_verify");
+                assert(iv && iv->ival == 1);
+            }
+            assert(n_dense > 0);
+
+            /* (b) L0..L1 dense MLP + L1/L2 KDA op_arn declared alongside AQ, and MoE producers
+             * carry exact [2, 16] row bounds matching !nx.aq_in.takes(T). */
+            const auto& mdl = bailing_ktq::g_model[rank];
+            assert(mdl.layers[0].kda.op_arn_embed != 0 && mdl.layers[0].kda.aq_in.min_rows == KTQI_AQ_I8V_MIN_ROWS);
+            assert(mdl.layers[0].mlp.op_arn != 0 && mdl.layers[0].mlp.aq_in.min_rows == KTQI_AQ_I8V_MIN_ROWS);
+            assert(mdl.layers[1].kda.op_arn != 0 && mdl.layers[1].mlp.op_arn != 0);
+            assert(mdl.layers[2].kda.op_arn != 0);
+            for (size_t l = 2; l + 1 < mdl.layers.size(); ++l) {
+                assert(mdl.layers[l].moe.ar_out);
+                assert(mdl.layers[l].moe.ar_out_min_rows == KTQI_AQ_XB_ISSUE_ROWS + 1);
+                assert(mdl.layers[l].moe.ar_out_max_rows == KTQI_AQ_I8V_MIN_ROWS - 1);
+            }
+            assert(mdl.layers.back().moe.ar_out &&
+                   mdl.layers.back().moe.ar_out_min_rows == 0 &&
+                   mdl.layers.back().moe.ar_out_max_rows == 0);
+
+            auto dc1   = rad_fake::kit(b, { 1 }, {});
+            auto ver4  = rad_fake::kit(b, { 4 }, {});
+            auto ver16 = rad_fake::kit(b, { 16 }, {});
+            auto ver17 = rad_fake::kit(b, { 17 }, {});
+            auto ver32 = rad_fake::kit(b, { 32 }, {});
+            auto pf64  = rad_fake::kit(b, {}, { 64 }, 64);
+            auto pf512 = rad_fake::kit(b, {}, { 512 }, 512);
+            auto v = rad_fake::run_passes(
+                b, bailing_ktq::step,
+                { dc1.get(), ver4.get(), ver16.get(), ver17.get(), ver32.get(),
+                  pf64.get(), pf512.get() },
+                rank, 2);
+            CHECK_PASSES(b, v);
+
+            /* T=1 (form=xb): 41 ar_rmsnorm (40 MoeNorm + 1 final) + 44 all_reduce == 85;
+             * 46 ktqi_actq (42 attn + 2 dense MLP in + 2 dense MLP down), 0 standalone add. */
+            assert(count_issued(b, v[0].get(), "ar_rmsnorm") == 41);
+            assert(count_issued(b, v[0].get(), "all_reduce") == 44);
+            assert(count_issued(b, v[0].get(), "ktqi_actq") == 46);
+            assert(count_issued(b, v[0].get(), "add") == 0);
+
+            /* T=4 and T=16 (!aq_in.takes(T)): all 85 collectives fuse into ar_rmsnorm! */
+            for (int pi : { 1, 2 }) {
+                assert(count_issued(b, v[(size_t)pi].get(), "ar_rmsnorm") == 85);
+                assert(count_issued(b, v[(size_t)pi].get(), "all_reduce") == 0);
+                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_actq") == 0);
+                assert(count_issued(b, v[(size_t)pi].get(), "add") == 0);
+            }
+
+            /* T=17, 32, 64, 512 (int8_verify / prefill): 41 ar_rmsnorm + 44 all_reduce == 85,
+             * 46 ktqi_actq, 0 standalone add. */
+            for (int pi : { 3, 4, 5, 6 }) {
+                assert(count_issued(b, v[(size_t)pi].get(), "ar_rmsnorm") == 41);
+                assert(count_issued(b, v[(size_t)pi].get(), "all_reduce") == 44);
+                assert(count_issued(b, v[(size_t)pi].get(), "ktqi_actq") == 46);
+                assert(count_issued(b, v[(size_t)pi].get(), "add") == 0);
+            }
+        }
+
+        /* With aq_xb_off pin: T=1 no longer runs form=xb, so ar_out_min_rows == 0 and T=1 fuses
+         * all 85 ar_rmsnorm cleanly while T=32 stays on 41 ar_rmsnorm + 44 all_reduce. */
+        rad::ktq::ktq_test_pins().aq_xb_off = true;
+        {
+            RadBuilder bx{};
+            undeclare_decomp(bx);
+            RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+            ctx.max_seqs = 32;
+            assert(bailing_ktq::declare(&bx, m, &ctx) == RAD_OK);
+            assert(bailing_ktq::g_model[0].layers[2].moe.ar_out_min_rows == 0);
+            assert(bailing_ktq::g_model[0].layers[2].moe.ar_out_max_rows == KTQI_AQ_I8V_MIN_ROWS - 1);
+            auto dc1 = rad_fake::kit(bx, { 1 }, {});
+            auto ver32 = rad_fake::kit(bx, { 32 }, {});
+            auto v = rad_fake::run_passes(bx, bailing_ktq::step, { dc1.get(), ver32.get() }, 0, 2);
+            CHECK_PASSES(bx, v);
+            assert(count_issued(bx, v[0].get(), "ar_rmsnorm") == 85);
+            assert(count_issued(bx, v[0].get(), "all_reduce") == 0);
+            assert(count_issued(bx, v[0].get(), "ktqi_actq") == 0);
+            assert(count_issued(bx, v[1].get(), "ar_rmsnorm") == 41);
+            assert(count_issued(bx, v[1].get(), "all_reduce") == 44);
+            assert(count_issued(bx, v[1].get(), "ktqi_actq") == 46);
+        }
+        rad::ktq::ktq_test_pins().aq_xb_off = false;
+    }
+
+    /* (c) mow.aq (aq_sh_dn) when shared experts are KTQ a8g128: activates on all 32 unclamped
+     * trunk MoE layers (L2..L33) plus MTP layer 42, while clamped layers (L34..L41) keep
+     * swiglu_step. */
+    {
+        reg_ling_ktqi(42, true, true);
+        for (int l = 2; l <= 42; ++l) {
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "blk.%d.ffn_gate_up_shexp.weight", l);
+            V3_ALL_NAMES.push_back(nm);
+            V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, KTQI_CB_MAD, 1, 1536, 2560, 0 });
+            std::snprintf(nm, sizeof nm, "blk.%d.ffn_down_shexp.weight", l);
+            V3_ALL_NAMES.push_back(nm);
+            V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 96, KTQI_CB_MAD, 0, 2560, 768, 0 });
+        }
+        V3_WEIGHTS = V3_ALL.data();
+        N_V3 = (int)V3_ALL.size();
+
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, true, false);
+        for (int l = 2; l <= 42; ++l) {
+            char k[128];
+            std::snprintf(k, sizeof k, "ktq.act.blk.%d.ffn_down_shexp.weight", l);
+            mb.kv(k, "a8g128");
+        }
+        mb.kp.clear();
+        mb.vp.clear();
+        for (size_t i = 0; i < mb.keys.size(); ++i) {
+            mb.kp.push_back(mb.keys[i].c_str());
+            mb.vp.push_back(mb.vals[i].c_str());
+        }
+        m->n_kv = (int)mb.keys.size();
+        m->kv_key = mb.kp.data();
+        m->kv_val = mb.vp.data();
+
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 512, 3);
+        ctx.max_seqs = 8;
+        assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+        const auto& mdl = bailing_ktq::g_model[0];
+        for (int l = 2; l <= 33; ++l) {
+            assert(mdl.layers[(size_t)l].moe.aq_sh_dn.op != 0);
+            assert(mdl.layers[(size_t)l].moe.aq_sh_dn.op_xb != 0);
+        }
+        for (int l = 34; l <= 41; ++l) {
+            assert(mdl.layers[(size_t)l].moe.aq_sh_dn.op == 0);
+        }
+        assert(mdl.draft.moe.aq_sh_dn.op != 0);
+        assert(mdl.draft.moe.aq_sh_dn.op_xb != 0);
+
+        auto dc1   = rad_fake::kit(b, { 1 }, {});
+        auto ver4  = rad_fake::kit(b, { 4 }, {});
+        auto ver32 = rad_fake::kit(b, { 32 }, {});
+        auto pf512 = rad_fake::kit(b, {}, { 512 }, 512);
+        auto r2_1  = rad_fake::round_pass(b, 1, 2);
+        auto r2_3  = rad_fake::round_pass(b, 3, 2);
+        auto v = rad_fake::run_passes(
+            b, bailing_ktq::step,
+            { dc1.get(), ver4.get(), ver32.get(), pf512.get(), r2_1.get(), r2_3.get() },
+            0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "ktqi_actq") == 32);
+        assert(count_issued(b, v[1].get(), "ktqi_actq") == 0);
+        assert(count_issued(b, v[2].get(), "ktqi_actq") == 32);
+        assert(count_issued(b, v[3].get(), "ktqi_actq") == 32);
+        assert(count_issued(b, v[4].get(), "ktqi_actq") == 1);
+        assert(count_issued(b, v[5].get(), "ktqi_actq") == 0);
+    }
+
+    /* (e) LingKdaKtq op_pf_out bytes clamp and sequence/mixed-batch gating (D <= 4, P == 0,
+     * T <= 32). */
+    {
+        reg_ling_ktqi(42, false, true);
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(42, false, false);
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+        ctx.max_seqs = 8;
+        assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+        /* At m=64, E=2560, TP2 width=2048: record is 160 * 4096 * 4 = 2621440 bytes (< 8 MiB). */
+        const auto& kda0 = bailing_ktq::g_model[0].layers[0].kda;
+        assert(kda0.op_pf_out != 0);
+        const RecOp* pf0 = b.op_of(kda0.op_pf_out);
+        assert(pf0 && pf0->op == "prefetch" && rad_fake::pint(pf0, "bytes") == 2621440LL);
+
+        auto dc4s  = rad_fake::kit(b, { 1, 1, 1, 1 }, {});
+        auto dc5s  = rad_fake::kit(b, { 1, 1, 1, 1, 1 }, {});
+        auto mix   = rad_fake::kit(b, { 1 }, { 16 }, 32);
+        auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                      { dc4s.get(), dc5s.get(), mix.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, v[0].get(), "prefetch") == 35);
+        assert(count_issued(b, v[1].get(), "prefetch") == 0);
+        assert(count_issued(b, v[2].get(), "prefetch") == 0);
+    }
+    reg_ling_ktqi(42, true, true);
+}
+
 }  /* namespace */
 
 int main() {
@@ -2837,6 +3107,7 @@ int main() {
     test_prefetch_beside();
     test_draft_coupling();
     test_m5_hardening_and_ling32();
+    test_prefill_hardening();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

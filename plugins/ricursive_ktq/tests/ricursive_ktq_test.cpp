@@ -265,7 +265,11 @@ void test_bf16_declare_and_step() {
             } else if (o.op == "act_mul") {
                 ++n_actmul;
                 const RecParam* act = param_of(o, "act");
+                const RecParam* mp  = param_of(o, "M");
+                const RecParam* np  = param_of(o, "n");
                 assert(act && act->sval == "sigmoid");
+                assert(mp && mp->ival == 1 && mp->ihi == 256);
+                assert(np && np->ival == 20 * 128);
             }
         }
         assert(n_embed == 1 && n_valres == 5 && n_rope == 8 && n_swa == 4 && n_full == 1 &&
@@ -277,6 +281,15 @@ void test_bf16_declare_and_step() {
         for (const auto* k : { dec.get(), pre.get(), mix.get() }) {
             const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { k });
             CHECK_PASSES(b, v);
+            int am_n = 0;
+            for (const auto& is : v[0]->issues) {
+                const auto* o = b.op_of(is.op);
+                if (o && o->op == "act_mul") {
+                    assert(is.n == k->b.n_tok);
+                    ++am_n;
+                }
+            }
+            assert(am_n == 5);
         }
     }
 
@@ -301,7 +314,7 @@ void test_bf16_declare_and_step() {
 }
 
 void test_ktq_v3_aq_and_fuse() {
-    std::printf("[TEST] KTQ AQ (3-plane aq_in + h_buf, sigmoid_mul aq_o, no silu_mul AQ on clamp)...\n");
+    std::printf("[TEST] KTQ AQ (3-plane aq_in + h_buf, sigmoid_mul aq_o, swiglu_clamped aq_down, int8_verify)...\n");
     FORCE_TOK_KTQI = 0;
     MetaBuild mb;
     mb.build(5, 256, 20, 2, 512, 512);
@@ -311,8 +324,15 @@ void test_ktq_v3_aq_and_fuse() {
     RadBuildCtx ctx = make_ctx(0, 1, 1024);
     assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
 
-    int aq_rmsnorm = 0, aq_rmsnorm_res = 0, aq_sigmul = 0, aq_silumul = 0;
+    int aq_rmsnorm = 0, aq_rmsnorm_res = 0, aq_sigmul = 0, aq_clamp = 0, aq_silumul = 0;
+    int dense_total = 0, dense_i8v = 0;
     for (const auto& o : b.ops) {
+        if (o.op == "ktqi_dense" && o.resolved) {
+            ++dense_total;
+            const RecParam* iv = param_of(o, "int8_verify");
+            assert(iv != nullptr);
+            if (iv->ival == 1) ++dense_i8v;
+        }
         if (o.op != "ktqi_actq" || !o.resolved) continue;
         const RecParam* pre = param_of(o, "pre");
         const RecParam* pls = param_of(o, "planes");
@@ -336,11 +356,18 @@ void test_ktq_v3_aq_and_fuse() {
         } else if (pre->sval == "sigmoid_mul") {
             ++aq_sigmul;
             assert(pls->ival == 1);
+        } else if (pre->sval == "swiglu_clamped") {
+            ++aq_clamp;
+            assert(pls->ival == 1);
+            const RecParam* lim = param_of(o, "limit");
+            assert(lim && std::fabs(lim->dval - 20.0) < 1e-9);
         } else if (pre->sval == "silu_mul") {
             ++aq_silumul;
         }
     }
-    assert(aq_rmsnorm == 10 && aq_rmsnorm_res == 10 && aq_sigmul == 5 && aq_silumul == 0);
+    assert(dense_total > 0 && dense_i8v == dense_total);
+    assert(aq_rmsnorm == 10 && aq_rmsnorm_res == 10 && aq_sigmul == 5 &&
+           aq_clamp == 5 && aq_silumul == 0);
 
     /* Ensure wt_v does NOT take an AQ operand (reads valres_in). */
     int v_with_valres = 0;
@@ -354,23 +381,67 @@ void test_ktq_v3_aq_and_fuse() {
     }
     assert(v_with_valres == 5);
 
-    /* Run T=1 (xb decode), T=32 (f16 prefill), and T=512 (a8g128 AQ prefill). */
-    const auto dec = rad_fake::kit(b, { 1 }, {});
-    const auto p32 = rad_fake::kit(b, {}, { 32 });
+    auto check_counts = [&](const RadBuilder& rb, const RadCtx& c, int want_aq, int want_clamp) {
+        int issued_aq = 0, issued_clamp = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = rb.op_of(is.op);
+            if (o && o->op == "ktqi_actq") ++issued_aq;
+            if (o && o->op == "swiglu_clamped") ++issued_clamp;
+        }
+        assert(issued_aq == want_aq && issued_clamp == want_clamp);
+    };
+
+    /* T=1 (xb decode), T=8 (f16 band, no AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
+    const auto dec1 = rad_fake::kit(b, { 1 }, {});
+    const auto v8   = rad_fake::kit(b, {}, { 8 });
+    const auto p32  = rad_fake::kit(b, {}, { 32 });
+    const auto p64  = rad_fake::kit(b, {}, { 64 });
+    const auto p128 = rad_fake::kit(b, {}, { 128 });
     const auto p512 = rad_fake::kit(b, {}, { 512 });
-    for (const auto* k : { dec.get(), p32.get(), p512.get() }) {
-        const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { k });
-        CHECK_PASSES(b, v);
+    const auto v = rad_fake::run_passes(b, ricursive_ktq::step,
+                                        { dec1.get(), v8.get(), p32.get(), p64.get(), p128.get(), p512.get() });
+    CHECK_PASSES(b, v);
+    check_counts(b, *v[0], 20, 0); /* T=1 xb */
+    check_counts(b, *v[1],  0, 5); /* T=8 f16 fallback */
+    check_counts(b, *v[2], 20, 0); /* T=32 int8_verify */
+    check_counts(b, *v[3], 20, 0); /* T=64 int8_verify */
+    check_counts(b, *v[4], 20, 0); /* T=128 int8_verify */
+    check_counts(b, *v[5], 20, 0); /* T=512 prefill */
+
+    /* High-rate (> 5.1 bpw, m=96 = 6.0 bpw): int8_verify stays off at T=32/64/128, AQ on at T=512. */
+    {
+        for (auto& kv : V3_MAP) kv.second.m = 96;
+        RadBuilder bhi{};
+        assert(ricursive_ktq::declare(&bhi, mb.refresh(), &ctx) == RAD_OK);
+        for (const auto& o : bhi.ops) {
+            if (o.op == "ktqi_dense" && o.resolved) {
+                const RecParam* iv = param_of(o, "int8_verify");
+                assert(iv && iv->ival == 0);
+            }
+        }
+        const auto h32  = rad_fake::kit(bhi, {}, { 32 });
+        const auto h128 = rad_fake::kit(bhi, {}, { 128 });
+        const auto h512 = rad_fake::kit(bhi, {}, { 512 });
+        const auto vh = rad_fake::run_passes(bhi, ricursive_ktq::step,
+                                             { h32.get(), h128.get(), h512.get() });
+        CHECK_PASSES(bhi, vh);
+        check_counts(bhi, *vh[0],  0, 5);
+        check_counts(bhi, *vh[1],  0, 5);
+        check_counts(bhi, *vh[2], 20, 0);
+        for (auto& kv : V3_MAP) kv.second.m = 64;
     }
 
-    const auto v512 = rad_fake::run_passes(b, ricursive_ktq::step, { p512.get() });
-    int issued_aq = 0, issued_clamp = 0;
-    for (const auto& is : v512[0]->issues) {
-        const auto* o = b.op_of(is.op);
-        if (o && o->op == "ktqi_actq") ++issued_aq;
-        if (o && o->op == "swiglu_clamped") ++issued_clamp;
+    /* Refusing ktqi_actq cleanly falls back to standalone swiglu_clamped at T=512. */
+    {
+        RadBuilder bref{};
+        bref.refuse.insert("ktqi_actq");
+        assert(ricursive_ktq::declare(&bref, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(bref, "ktqi_actq") == 0);
+        const auto r512 = rad_fake::kit(bref, {}, { 512 });
+        const auto vr = rad_fake::run_passes(bref, ricursive_ktq::step, { r512.get() });
+        CHECK_PASSES(bref, vr);
+        check_counts(bref, *vr[0], 0, 5);
     }
-    assert(issued_aq == 15 && issued_clamp == 5);
 }
 
 void test_tp1_tp2_tp4_sharding() {
@@ -1144,11 +1215,21 @@ void test_prefetch_beside_and_off() {
         for (const auto& o : b.ops) {
             if (o.op != "prefetch" || !o.resolved || o.w.empty()) continue;
             const std::string& wn = b.weights[o.w[0] - 1].name;
-            if (wn.find("ffn_gate_up.weight.record") != std::string::npos) ++pf_gu;
-            if (wn.find("attn_q.weight.record") != std::string::npos) ++pf_q;
-            if (wn == "output.weight.record") ++pf_head;
             const RecParam* bp = param_of(o, "bytes");
-            assert(bp && bp->ival == ricursive_ktq::kPrefetchBytes);
+            assert(bp && bp->ival > 0 && bp->ival <= ricursive_ktq::kPrefetchBytes);
+            if (wn.find("ffn_gate_up.weight.record") != std::string::npos) {
+                ++pf_gu;
+                /* TP2: rows=2*(1024/2)=1024, cols=512, m=64 -> 64 * 1024 * 4 = 262144 B. */
+                assert(bp->ival == 262144);
+            } else if (wn.find("attn_q.weight.record") != std::string::npos) {
+                ++pf_q;
+                /* TP2: rows=40*128=5120, cols=512, m=64 -> 320 * 1024 * 4 = 1310720 B. */
+                assert(bp->ival == 1310720);
+            } else if (wn == "output.weight.record") {
+                ++pf_head;
+                /* TP2: rows=512, cols=512, m=64 -> 32 * 1024 * 4 = 131072 B. */
+                assert(bp->ival == 131072);
+            }
         }
         assert(pf_gu == 5 && pf_q == 4 && pf_head == 1);
 
@@ -1212,6 +1293,34 @@ void test_prefetch_beside_and_off() {
         RadBuildCtx ctx = make_ctx(0, 1, 256, 7);
         assert(ricursive_ktq::declare(&btp1, mb.refresh(), &ctx) == RAD_OK);
         assert(count_op(btp1, "prefetch") == 0);
+    }
+
+    /* Large trunk weights (> 12 MiB) cap prefetch bytes at kPrefetchBytes, while small weights
+     * clamp to their exact codes_bytes (no past-end read). */
+    {
+        MetaBuild ml;
+        ml.build(5, 5120, 80, 8, 16384, 1024);
+        reg_ktq_trunk(ml, 5, 5120, 80 * 128, 8 * 128, 16384, 1024, /*a8=*/true, false);
+        RadBuilder bl{};
+        RadBuildCtx ctx = make_ctx(0, 2, 64, 0);
+        assert(ricursive_ktq::declare(&bl, ml.refresh(), &ctx) == RAD_OK);
+        int capped = 0, clamped = 0;
+        for (const auto& o : bl.ops) {
+            if (o.op != "prefetch" || !o.resolved || o.w.empty()) continue;
+            const std::string& wn = bl.weights[o.w[0] - 1].name;
+            const RecParam* bp = param_of(o, "bytes");
+            assert(bp != nullptr);
+            if (wn.find("ffn_gate_up.weight.record") != std::string::npos ||
+                wn.find("attn_q.weight.record") != std::string::npos) {
+                assert(bp->ival == ricursive_ktq::kPrefetchBytes);
+                ++capped;
+            } else if (wn == "output.weight.record") {
+                /* TP2: rows=512, cols=5120, m=64 -> 32 * 10240 * 4 = 1310720 B < 12 MiB. */
+                assert(bp->ival == 1310720);
+                ++clamped;
+            }
+        }
+        assert(capped == 9 && clamped == 1);
     }
 }
 
@@ -1418,7 +1527,9 @@ void test_m8_hardening_and_edge_cases() {
                     dg = &o;
             assert(dg != nullptr);
             const RecParam* np = param_of(*dg, "numel");
-            assert(np != nullptr && np->kind == RAD_P_RANGE && np->ival < np->ihi);
+            /* Shared rad::ktq::Dflash2 delegates to rad_draft_head.h declare_gather_merge
+             * (RAD_INT numel = srows * top_w * 2 = 28 * 32 * 2). */
+            assert(np != nullptr && np->kind == RAD_P_INT && np->ival == 28 * 32 * 2);
 
             /* --draft-coupling on at TP2/TP4 */
             RadBuilder bc{};
@@ -1595,10 +1706,17 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
         assert(count_issued(b, *v[1], "rope") == 0);
         assert(count_issued(b, *v[1], "kv_store") == 0);
 
-        /* DFlash2 query: 5 fused qkv_norm_rope_kv_store (0 rope, 0 kv_store). */
+        /* DFlash2 query: 5 fused qkv_norm_rope_kv_store (0 rope, 0 kv_store), plus MXFP4
+         * gated_quant_fp8 (5), dflash_conv_quant_fp8 (10), and dflash_conv_add_rmsnorm (10). */
         assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 5);
         assert(count_issued(b, *v[2], "rope") == 0);
         assert(count_issued(b, *v[2], "kv_store") == 0);
+        assert(count_issued(b, *v[2], "gated_quant_fp8") == 5);
+        assert(count_issued(b, *v[2], "silu_mul") == 0);
+        assert(count_issued(b, *v[2], "dflash_conv_quant_fp8") == 10);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 10);
+        assert(count_issued(b, *v[2], "dflash_conv") == 0);
+        assert(count_issued(b, *v[2], "quant_act_fp8") == 5); /* op_qat only */
 
         /* Shape probe invariance at TP2 with smaller max_tok: identical op sequence. */
         RadBuilder bp{};
@@ -1628,13 +1746,17 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
         assert(count_issued(b, *v[1], "ar_rmsnorm") == 0  && count_issued(b, *v[1], "all_reduce") == 11);
     }
 
-    /* 3. Refusal fallbacks: refusing qkv_norm_rope_kv_store, ar_rmsnorm, and rmsnorm_quant_fp8 restores unfused ops. */
+    /* 3. Refusal fallbacks: refusing qkv_norm_rope_kv_store, ar_rmsnorm, rmsnorm_quant_fp8,
+     *    gated_quant_fp8, dflash_conv_quant_fp8, and dflash_conv_add_rmsnorm restores unfused ops. */
     {
         RadBuilder b{};
         b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         b.refuse.insert("qkv_norm_rope_kv_store");
         b.refuse.insert("ar_rmsnorm");
         b.refuse.insert("rmsnorm_quant_fp8");
+        b.refuse.insert("gated_quant_fp8");
+        b.refuse.insert("dflash_conv_quant_fp8");
+        b.refuse.insert("dflash_conv_add_rmsnorm");
         RadBuildCtx ctx = make_ctx(0, 2, 256, 15, RAD_BF16);
         assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
 
@@ -1651,6 +1773,11 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
         assert(count_issued(b, *v[1], "rope") == 4 && count_issued(b, *v[1], "kv_store") == 5);
         assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 0);
         assert(count_issued(b, *v[2], "rope") == 8 && count_issued(b, *v[2], "kv_store") == 5);
+        assert(count_issued(b, *v[2], "gated_quant_fp8") == 0 && count_issued(b, *v[2], "silu_mul") == 5);
+        assert(count_issued(b, *v[2], "dflash_conv_quant_fp8") == 0);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 0);
+        assert(count_issued(b, *v[2], "dflash_conv") == 20);
+        assert(count_issued(b, *v[2], "quant_act_fp8") == 20);
     }
 
     /* 4. Rotated IQR DFlash2: rmsnorm_had_quant_i8g context fold, decl_gated_fold_iqr query fold,
@@ -1676,8 +1803,11 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
         assert(count_issued(b, *v[1], "rmsnorm_had_quant_i8g") == 1);
         assert(count_issued(b, *v[2], "gemm_nt_q_gated") == 5);
         assert(count_issued(b, *v[2], "silu_mul") == 0);
+        assert(count_issued(b, *v[2], "dflash_conv_had_quant_i8g") == 10);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 10);
         assert(count_issued(b, *v[3], "gemm_nt_q_gated") == 0);
-        assert(count_issued(b, *v[3], "silu_mul") == 5);
+        assert(count_issued(b, *v[3], "gated_had_quant_i8g") == 5);
+        assert(count_issued(b, *v[3], "silu_mul") == 0);
 
         /* Unscoped shape_probe invariance on IQR weights (real engine arena sizing path). */
         {
@@ -1712,11 +1842,14 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
             assert(n_gug == 5);
         }
 
-        /* Refusing gemm_nt_q_gated and rmsnorm_had_quant_i8g restores unfused IQR ops. */
+        /* Refusing gemm_nt_q_gated, gated_had_quant_i8g, and rmsnorm_had_quant_i8g restores unfused IQR ops. */
         RadBuilder br{};
         br.encs = b.encs;
         br.refuse.insert("gemm_nt_q_gated");
+        br.refuse.insert("gated_had_quant_i8g");
         br.refuse.insert("rmsnorm_had_quant_i8g");
+        br.refuse.insert("dflash_conv_had_quant_i8g");
+        br.refuse.insert("dflash_conv_add_rmsnorm");
         assert(ricursive_ktq::declare(&br, mb.refresh(), &ctx) == RAD_OK);
         const auto vr  = rad_fake::kit(br, { 16 }, {});
         const auto cxr = rad_fake::context_pass(br, *vr);
@@ -1757,7 +1890,317 @@ void test_trunk_and_dflash2_fusions_and_fallbacks() {
         assert(count_issued(b, *v[1], "qkv_norm_rope_kv_store") == 0);
         assert(count_issued(b, *v[2], "qkv_norm_rope_kv_store") == 0);
         assert(count_issued(b, *v[2], "gemm_nt_q_gated") == 0);
-        assert(count_issued(b, *v[2], "silu_mul") == 5);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 0);
+        assert(count_issued(b, *v[2], "gated_had_quant_i8g") == 5);
+    }
+}
+
+void test_r063_dflash2_consolidation_and_fusions() {
+    std::printf("[TEST] r0.6.3 DFlash2 consolidation (BF16 rerank, RADIANCE_DF2_REPL, "
+                "gemm_nt_q_multi, dflash_conv fusions)...\n");
+
+    auto count_issued = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    /* 1. Pure BF16 trunk + DFlash2 reuses trunk BF16 output.weight for logit_rerank (TP1 & TP2). */
+    for (int world : { 1, 2 }) {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        V3_MAP.clear();
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, world, 256, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        assert(count_op(b, "logit_rerank") == 1);
+        assert(count_op(b, KTQI_OP_RERANK) == 0);
+        assert(ricursive_ktq::g_models[0]->df.w_lm == ricursive_ktq::g_models[0]->wt_head.w_bf16);
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_ktq::step,
+                                              { ver.get(), cx.get(), qp.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[2], "logit_rerank") == 1);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 10);
+    }
+
+    /* 2. RADIANCE_DF2_REPL=1 replicates drafter layers and split KV pools on TP2 (0 layer ARs). */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        setenv("RADIANCE_DF2_REPL", "1", 1);
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(1, 2, 256, 15, RAD_I8);
+        const int rc = ricursive_ktq::declare(&b, mb.refresh(), &ctx);
+        unsetenv("RADIANCE_DF2_REPL");
+        assert(rc == RAD_OK);
+        assert(ricursive_ktq::g_models[1]->df.cfg.repl_layers);
+        assert(ricursive_ktq::g_models[1]->df.op_ar == 0);
+        assert(b.kv_groups.size() == 4);
+        assert(b.kv_groups[2].replicated && b.kv_groups[3].replicated);
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_ktq::step,
+                                              { ver.get(), cx.get(), qp.get() }, 1, 2);
+        CHECK_PASSES(b, v);
+        /* Only op_embed_ar runs on the query pass (1 all_reduce instead of 11). */
+        assert(count_issued(b, *v[2], "all_reduce") == 1);
+    }
+
+    /* 3. Plain rotated i8a8h DFlash2 enables gemm_nt_q_multi for M <= 16. */
+    {
+        RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(i8h.transform, "fwht128");
+
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", i8h } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const auto ver = rad_fake::kit(b, { 16 }, {});
+        const auto cx  = rad_fake::context_pass(b, *ver);
+        const auto qp  = rad_fake::query_pass(b, 1, 16, 15);
+        const auto v   = rad_fake::run_passes(b, ricursive_ktq::step,
+                                              { ver.get(), cx.get(), qp.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        assert(count_issued(b, *v[1], "gemm_nt_q_multi") == 5);
+        assert(count_issued(b, *v[2], "gemm_nt_q_multi") == 5);
+        assert(count_issued(b, *v[2], "dflash_conv_had_quant_i8g") == 10);
+        assert(count_issued(b, *v[2], "dflash_conv_add_rmsnorm") == 10);
+    }
+}
+
+void test_r063_audit_edge_cases() {
+    std::printf("[TEST] r0.6.3 edge cases (draft_head_off, draft_tree, shape_probe<block, "
+                "hybrid_layer_pattern, vocab_real, KV dtypes, max_out_rows, step guards)...\n");
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    auto find_buf = [](const RadBuilder& b, const char* name) -> const RecBuf* {
+        for (const auto& buf : b.bufs)
+            if (buf.name == name) return &buf;
+        return nullptr;
+    };
+
+    /* 1. ctx.draft_head_off = 1 (--spec-ngram fallback): no DFlash2 tap or drafter declared. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 15, RAD_I8);
+        ctx.draft_head_off = 1;
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        assert(b.drafter_name.empty());
+        assert(count_op(b, "dflash_conv") == 0);
+        assert(!find_buf(b, "dflash_src"));
+        assert(!ricursive_ktq::g_models[0]->have_df);
+        assert(ricursive_ktq::g_models[0]->n_taps == 0);
+
+        const auto dec = rad_fake::kit(b, { 1 }, {});
+        const auto v = rad_fake::run_passes(b, ricursive_ktq::step, { dec.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+    }
+
+    /* 2. ctx.draft_tree = 1 on DFlash2 returns RAD_E_UNSUPPORTED instead of being ignored. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 15, RAD_I8);
+        ctx.draft_tree = 1;
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_E_UNSUPPORTED);
+    }
+
+    /* 3. shape_probe with max_tok < dc.block succeeds with invariant op graph; real declare fails. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        RadBuilder bref{};
+        bref.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx cref = make_ctx(0, 1, 256, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&bref, mb.refresh(), &cref) == RAD_OK);
+
+        RadBuilder bsmall{};
+        bsmall.encs = bref.encs;
+        RadBuildCtx csmall = make_ctx(0, 1, 8, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&bsmall, mb.refresh(), &csmall) == RAD_E_INVAL);
+
+        RadBuilder bprobe{};
+        bprobe.encs = bref.encs;
+        RadBuildCtx cprobe = make_ctx(0, 1, 8, 15, RAD_I8);
+        cprobe.shape_probe = 1;
+        assert(ricursive_ktq::declare(&bprobe, mb.refresh(), &cprobe) == RAD_OK);
+        assert(bprobe.ops.size() == bref.ops.size());
+        for (size_t i = 0; i < bref.ops.size(); ++i)
+            assert(bprobe.ops[i].op == bref.ops[i].op);
+    }
+
+    /* 4. hybrid_layer_pattern fallback (1=SWA, 0=full) and invalid entry/length refusal. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 2, 512, 512);
+        mb.set("layer_types", "");
+        mb.set("hybrid_layer_pattern", "[0, 1, 0, 1, 1]");
+        V3_MAP.clear();
+
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 64, 0, RAD_BF16);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        assert(b.kv_groups.size() == 2);
+        /* layers 0 and 2 are full (group 2), layers 1, 3, 4 are SWA (group 1). */
+        assert(b.binds[0].second == 2 && b.binds[1].second == 1 && b.binds[2].second == 2 &&
+               b.binds[3].second == 1 && b.binds[4].second == 1);
+
+        mb.set("hybrid_layer_pattern", "1 1 2 1 0");
+        RadBuilder bad1{};
+        assert(ricursive_ktq::declare(&bad1, mb.refresh(), &ctx) == RAD_E_INVAL);
+
+        mb.set("hybrid_layer_pattern", "1 1 0");
+        RadBuilder bad2{};
+        assert(ricursive_ktq::declare(&bad2, mb.refresh(), &ctx) == RAD_E_INVAL);
+    }
+
+    /* 5. vocab_real explicit bounds validation and eos/bos special-token inference guard. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        add_dflash2_meta(mb, 512);
+        mb.set("draft.dflash_config.mask_token_id", "400");
+        mb.set("pad_token_id", "10");
+        mb.set("bos_token_id", "11");
+        mb.set("eos_token_id", "[12, 450]");
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+
+        RadBuilder b{};
+        b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+        /* eos_token_id 450 >= mask_token 400 -> do not mask 400..511. */
+        assert(ricursive_ktq::g_models[0]->df.cfg.vocab_real == 0);
+
+        /* Explicit out-of-range unpadded_vocab_size fails with RAD_E_INVAL. */
+        mb.set("unpadded_vocab_size", "600");
+        RadBuilder bbad{};
+        bbad.encs = b.encs;
+        assert(ricursive_ktq::declare(&bbad, mb.refresh(), &ctx) == RAD_E_INVAL);
+
+        mb.set("unpadded_vocab_size", "480");
+        RadBuilder bok{};
+        bok.encs = b.encs;
+        assert(ricursive_ktq::declare(&bok, mb.refresh(), &ctx) == RAD_OK);
+        assert(ricursive_ktq::g_models[0]->df.cfg.vocab_real == 480);
+    }
+
+    /* 6. max_out_rows > 0, RAD_I4R / RAD_I6R refusal, RAD_F8E4M3 non-fused KV path,
+     *    and TP4 world > draft.num_key_value_heads refusal. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 4, 512, 512);
+        V3_MAP.clear();
+
+        /* max_out_rows > 0 caps b_hout / b_logits rows. */
+        RadBuilder bm{};
+        RadBuildCtx cm = make_ctx(0, 1, 256, 0, RAD_BF16);
+        cm.max_out_rows = 32;
+        assert(ricursive_ktq::declare(&bm, mb.refresh(), &cm) == RAD_OK);
+        const RecBuf* hout = find_buf(bm, "logit_input");
+        const RecBuf* logits = find_buf(bm, "logits");
+        assert(hout && hout->d.shape[0] == 32);
+        assert(logits && logits->d.shape[0] == 32);
+
+        /* RAD_I4R and RAD_I6R KV dtypes are refused. */
+        for (uint32_t bad_kv : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+            RadBuilder bkv{};
+            RadBuildCtx ckv = make_ctx(0, 1, 128, 0, bad_kv);
+            assert(ricursive_ktq::declare(&bkv, mb.refresh(), &ckv) == RAD_E_UNSUPPORTED);
+        }
+
+        /* RAD_F8E4M3 KV dtype uses non-fused rope + kv_store path. */
+        RadBuilder bf8{};
+        RadBuildCtx cf8 = make_ctx(0, 1, 128, 0, RAD_F8E4M3);
+        assert(ricursive_ktq::declare(&bf8, mb.refresh(), &cf8) == RAD_OK);
+        assert(count_op(bf8, "qkv_norm_rope_kv_store") == 0);
+        assert(count_op(bf8, "kv_store") == 5);
+        assert(bf8.kv_groups[0].d.dtype == RAD_F8E4M3);
+
+        /* TP4 with draft.num_key_value_heads = 2 replicates KV heads (kv_repl = 2);
+         * non-dividing draft.num_key_value_heads = 3 is refused. */
+        add_dflash2_meta(mb, 512);
+        mb.set("draft.num_key_value_heads", "2");
+        reg_ktq_trunk(mb, 5, 256, 20 * 128, 4 * 128, 512, 512);
+        RadBuilder btp4{};
+        btp4.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctp4 = make_ctx(0, 4, 256, 15, RAD_I8);
+        assert(ricursive_ktq::declare(&btp4, mb.refresh(), &ctp4) == RAD_OK);
+        assert(ricursive_ktq::g_models[0]->df.g.n_head_kv == 1 &&
+               ricursive_ktq::g_models[0]->df.g.n_head_kv_all == 2);
+
+        mb.set("draft.num_key_value_heads", "3");
+        RadBuilder btp4_bad{};
+        btp4_bad.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        assert(ricursive_ktq::declare(&btp4_bad, mb.refresh(), &ctp4) != RAD_OK);
+    }
+
+    /* 7. step() invalid slot/rank and draft_pass != 0 without drafter guards. */
+    {
+        MetaBuild mb;
+        mb.build(5, 256, 20, 2, 512, 512);
+        V3_MAP.clear();
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 64, 0, RAD_BF16);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        RadBatch batch{};
+        batch.n_tok = 1;
+        batch.draft_pass = 1;
+        RadCtx c{};
+        c.b = &b;
+        c.rank = 0;
+        c.world = 1;
+        c.slot_base = 0;
+        ricursive_ktq::step(&c, &batch);
+        assert(!c.step_fail.empty());
+
+        RadCtx cbad{};
+        cbad.b = &b;
+        cbad.rank = 0;
+        cbad.world = 1;
+        cbad.slot_base = 99;
+        batch.draft_pass = 0;
+        ricursive_ktq::step(&cbad, &batch);
+        assert(!cbad.step_fail.empty());
     }
 }
 
@@ -1776,6 +2219,8 @@ int main() {
     test_dflash2_draft_coupling();
     test_m8_hardening_and_edge_cases();
     test_trunk_and_dflash2_fusions_and_fallbacks();
+    test_r063_audit_edge_cases();
+    test_r063_dflash2_consolidation_and_fusions();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;

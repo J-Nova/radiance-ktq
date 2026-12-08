@@ -83,6 +83,7 @@ using qwen4exp_ktq::MlpHcKTQ;
 using qwen4exp_ktq::MtpHcDenseKTQ;
 using qwen4exp_ktq::MtpHcKTQ;
 using qwen4exp_ktq::QsaIndexerKTQ;
+using qwen4exp_ktq::kMtpDraftTopR;
 
 constexpr int64_t kPrefetchRows        = 16;
 constexpr int64_t kVerifyRows          = 2;
@@ -305,6 +306,10 @@ struct Model {
 #endif
     rad_buf          b_h_out = 0, b_hout = 0, b_logits = 0;
     rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_hout = 0;
+    rad_buf          b_mtp_dq = 0, b_mtp_ds = 0, b_mtp_dsum = 0;
+    rad_buf          b_mtp_dlog = 0, b_mtp_didx = 0, b_mtp_dval = 0;
+    rad_buf          b_mtp_dpair = 0, b_mtp_dgath = 0;
+    rad_buf          b_mtp_couple_draws = 0, b_mtp_couple_state = 0;
 
     /* DFlash2 block-diffusion drafter state and trunk stream taps. */
     Dflash2          df{};
@@ -2063,11 +2068,64 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t nextn = meta_int_q4(meta, "mtp_num_hidden_layers", 0);
     if (nextn > 0 && rad_ctx_draft_head(ctx) && m.kv_full && m.n_taps == 0) {
         const char* mpre = "mtp";
+        const int   ml   = (int)g.n_layer;
         m.b_mtp_hin  = decl_b(b, nm.f("mtp_hin"),  g.act_dtype, {T, HN});
         m.b_mtp_hw   = decl_b(b, nm.f("mtp_hw"),   g.act_dtype, {T, HN});
         m.b_mtp_e    = decl_b(b, nm.f("mtp_e"),    g.act_dtype, {T, g.n_embd});
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         if (!m.b_mtp_hin || !m.b_mtp_hw || !m.b_mtp_e || !m.b_mtp_hout) return RAD_E_INVAL;
+
+        /* Optional 2-bit MTP draft head (u2 shortlist + top-8 rerank + --draft-coupling). */
+        const char* mtp_dh_name = MtpHcKTQ::head_name(nm);
+        if (mtp_draft_head_q2(b, mtp_dh_name, lm_src)) {
+            const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
+            m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
+            m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
+            m.b_mtp_dsum = decl_b(b, nm.f("mtp_dsum"), RAD_F32, {g.n_embd / 128, dmpad});
+            m.b_mtp_dlog = decl_b(b, nm.f("mtp_dlog"), g.act_dtype,
+                                  {g.max_logit_rows, vocab_head_rows(g)});
+            if (vocab_head_sharded(g)) {
+                m.b_mtp_dpair = decl_b(b, nm.f("mtp_dpair"), RAD_F32,
+                                       {g.max_logit_rows, kMtpDraftTopR, 2});
+                m.b_mtp_dgath = decl_b(b, nm.f("mtp_dgath"), RAD_F32,
+                                       {g.max_logit_rows, (int64_t)g.world * kMtpDraftTopR, 2});
+                if (!m.b_mtp_dpair || !m.b_mtp_dgath) return RAD_E_INVAL;
+            }
+            m.b_mtp_didx = decl_b(b, nm.f("mtp_didx"), RAD_I32, {g.max_logit_rows, kMtpDraftTopR});
+            m.b_mtp_dval = decl_b(b, nm.f("mtp_dval"), RAD_F32, {g.max_logit_rows, kMtpDraftTopR});
+            if (!m.b_mtp_dq || !m.b_mtp_ds || !m.b_mtp_dsum || !m.b_mtp_dlog ||
+                !m.b_mtp_didx || !m.b_mtp_dval)
+                return RAD_E_INVAL;
+
+            if (ctx->draft_coupling) {
+                if (!rad_op_declared(b, "mtp_couple_propose")) {
+                    std::fprintf(stderr,
+                                 "radiance: %s: --draft-coupling on with MTP requires "
+                                 "mtp_couple_propose\n", QWEN4_KTQ_ARCH_ID);
+                    return RAD_E_UNSUPPORTED;
+                }
+                if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                    rad_note(b, "%s: --draft-coupling on requires max_spec 1..%d",
+                             QWEN4_KTQ_ARCH_ID, RAD_MTP_COUPLE_MAX_ROUNDS);
+                    return RAD_E_UNSUPPORTED;
+                }
+                m.b_mtp_couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                              {g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS},
+                                              RAD_BUF_PERSIST);
+                m.b_mtp_couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                              {g.max_spec, g.max_seqs,
+                                               RAD_MTP_COUPLE_STATE_WORDS},
+                                              RAD_BUF_PERSIST);
+                if (!m.b_mtp_couple_draws || !m.b_mtp_couple_state) return RAD_E_INVAL;
+                rad_note(b, "%s: MTP coupled: 2-bit candidate head reranked top8 (%lld round(s))",
+                         QWEN4_KTQ_ARCH_ID, (long long)g.max_spec);
+            }
+        } else if (ctx->draft_coupling) {
+            rad_note(b, "%s: --draft-coupling on requires mtp.draft_head.weight (2-bit candidate "
+                        "head with reranked top8) and max_spec 1..%d",
+                     QWEN4_KTQ_ARCH_ID, RAD_MTP_COUPLE_MAX_ROUNDS);
+            return RAD_E_UNSUPPORTED;
+        }
 
 #if QWEN4_KTQ_DENSE
         MtpHcDenseKTQ::Wire tw{};
@@ -2078,7 +2136,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.inj    = m.b_inj;
         tw.hout   = m.b_mtp_hout;
         tw.logits = m.b_logits;
-        tw.x      = m.a_x.x;
+        tw.x      = ActQ{}; tw.x.x = m.a_x.x;
+        tw.dq     = m.b_mtp_dq;    tw.ds   = m.b_mtp_ds;    tw.dsum = m.b_mtp_dsum;
+        tw.dlog   = m.b_mtp_dlog;  tw.didx = m.b_mtp_didx;  tw.dval = m.b_mtp_dval;
+        tw.dpair  = m.b_mtp_dpair; tw.dgath = m.b_mtp_dgath;
+        tw.couple_draws = m.b_mtp_couple_draws;
+        tw.couple_state = m.b_mtp_couple_state;
         tw.attn   = aw;
         tw.attn.h = ActQ{}; tw.attn.h.x = m.a_x.x;
         tw.attn.attn = ActQ{}; tw.attn.attn.x = m.a_attn.x;
@@ -2095,13 +2158,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.inj    = m.b_inj;
         tw.hout   = m.b_mtp_hout;
         tw.logits = m.b_logits;
-        tw.x      = m.a_x.x;
+        tw.x      = m.a_x;
+        tw.dq     = m.b_mtp_dq;    tw.ds   = m.b_mtp_ds;    tw.dsum = m.b_mtp_dsum;
+        tw.dlog   = m.b_mtp_dlog;  tw.didx = m.b_mtp_didx;  tw.dval = m.b_mtp_dval;
+        tw.dpair  = m.b_mtp_dpair; tw.dgath = m.b_mtp_dgath;
+        tw.couple_draws = m.b_mtp_couple_draws;
+        tw.couple_state = m.b_mtp_couple_state;
         tw.attn   = aw;
-        tw.attn.h = ActQ{}; tw.attn.h.x = m.a_x.x;
-        tw.attn.attn = ActQ{}; tw.attn.attn.x = m.a_attn.x;
         tw.mlp    = mw;
-        tw.mlp.h  = ActQ{}; tw.mlp.h.x = m.a_x.x;
-        tw.mlp.sff = ActQ{}; tw.mlp.sff.x = m.a_sff.x;
         tw.qsa    = m.qsaw;
 
         MtpHcKTQ::Src ts{};
@@ -2144,6 +2208,75 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
             ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
         }
+
+        /* Probe MTP blk.<n_layer> attention, shared expert, and routed experts before declaring
+         * optional rotated i8 activation buffers (eff.q8/s8, plus x/attn/sff on pure-KTQ trunks). */
+        bool mtp_attn_i8 = false;
+        {
+            const char* qg_wn = nm.f("blk.%d.attn_qg.weight", ml);
+            RAD_ARCH_TRY(map_copy(b, qg_wn, ts.attn.qg));
+            m.mtp.attn.qg_lin.mapped = true;
+            RadEncoding qg_enc{};
+            mtp_attn_i8 = weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
+                          (linear_is_w8h(qg_enc) || linear_is_wnh(qg_enc));
+        }
+        bool mtp_sh_i8 = false;
+        if (m.moecfg.n_ff_shared > 0 && ts.mlp.shared) {
+            const char* gu_wn = nm.f("blk.%d.ffn_gate_up_shexp.weight", ml);
+            const char* sh_g  = nm.ckpt("%s.gate_proj.weight", ts.mlp.shared);
+            const char* sh_u  = nm.ckpt("%s.up_proj.weight", ts.mlp.shared);
+            RAD_ARCH_TRY(map_linear(b, gu_wn, { sh_g, sh_u }));
+            m.mtp.mlp.sh_gate_up.mapped = true;
+            RadEncoding sh_enc{};
+            mtp_sh_i8 = weight_enc(b, gu_wn, &sh_enc) && !ktqi_encoding_is(&sh_enc) &&
+                        (linear_is_w8h(sh_enc) || linear_is_wnh(sh_enc));
+        }
+        MoeQKTQ::Config mtp_moecfg = m.moecfg;
+        mtp_moecfg.rows          = m.moecfg.rows > 0 ? m.moecfg.rows : T;
+        mtp_moecfg.probed_layer  = -1;
+        mtp_moecfg.probed_expert = mtp_moecfg.expert_base;
+        mtp_moecfg.probed_count  = 0;
+        mtp_moecfg.expert_ktqi   = 0;
+        mtp_moecfg.expert_bf16   = 0;
+        mtp_moecfg.expert_i8     = 0;
+        mtp_moecfg.expert_iqr    = 0;
+        mtp_moecfg.expert_w4     = 0;
+        mtp_moecfg.expert_rot    = 0;
+        mtp_moecfg.expert_nl     = 0;
+        mtp_moecfg.expert_g64    = 0;
+        mtp_moecfg.expert_w5     = 0;
+        mtp_moecfg.expert_w6     = 0;
+        mtp_moecfg.expert_ggml   = 0;
+        mtp_moecfg.expert_mx     = 0;
+        mtp_moecfg.expert_f32_scale = 0;
+        RAD_ARCH_TRY(MoeQKTQ::probe(b, nm, ml, ts.mlp, &mtp_moecfg));
+
+        Geom g_i8 = g;
+        g_i8.w_bf16 = false;
+        if ((mtp_attn_i8 || mtp_sh_i8 || mtp_moecfg.expert_rot) &&
+            (!tw.x.q8 || !tw.x.s8 || !tw.x.q8_rot)) {
+            RAD_ARCH_TRY(tw.x.declare_qs(b, nm, g_i8, "mtp_x", g.n_embd, 0, true, false));
+            tw.x.q8_fed = true;
+            tw.x.q8_rot = true;
+        }
+        if (mtp_attn_i8 && (!tw.attn.attn.q8 || !tw.attn.attn.s8 || !tw.attn.attn.q8_rot)) {
+            RAD_ARCH_TRY(tw.attn.attn.declare_qs(b, nm, g_i8, "mtp_attn_out", q_dim, 0,
+                                                 true, false));
+            tw.attn.attn.q8_fed = true;
+            tw.attn.attn.q8_rot = true;
+        }
+        if (mtp_sh_i8 && (!tw.mlp.sff.q8 || !tw.mlp.sff.s8 || !tw.mlp.sff.q8_rot)) {
+            RAD_ARCH_TRY(tw.mlp.sff.declare_qs(b, nm, g_i8, "mtp_sff", m.moecfg.n_ff_shared, 0,
+                                               true, false));
+            tw.mlp.sff.q8_fed = true;
+            tw.mlp.sff.q8_rot = true;
+        }
+        if (mtp_moecfg.expert_rot && (!tw.mlp.eff.q8 || !tw.mlp.eff.s8 || !tw.mlp.eff.q8_rot)) {
+            RAD_ARCH_TRY(tw.mlp.eff.declare_qs(b, nm, g_i8, "mtp_eff", m.moecfg.n_ff_exp, ER,
+                                               true, false));
+            tw.mlp.eff.q8_fed = true;
+            tw.mlp.eff.q8_rot = true;
+        }
 #endif
 
         m.mtp.attn.kv_block      = m.has_qsa ? m.qsacfg.ratio : (rotated_kv ? 4 : RAD_KV_BLOCK);
@@ -2165,24 +2298,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.qsa.emit_sel = true;
         }
 
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)g.n_layer, m.kv_full));
+        RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.kv_full));
         m.mtp.media = m.media;
 #if QWEN4_KTQ_DENSE
-        RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
+        RAD_ARCH_TRY(m.mtp.declare(b, nm, g, ml, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, &m.wt_lm_head, m.hccfg, g.max_spec, tw, ts));
 #else
-        RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
-                                   m.w_tok, &m.wt_lm_head, m.hccfg, m.moecfg, g.max_spec, tw, ts));
+        RAD_ARCH_TRY(m.mtp.declare(b, nm, g, ml, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
+                                   m.w_tok, &m.wt_lm_head, m.hccfg, mtp_moecfg, g.max_spec, tw,
+                                   ts));
 #endif
         if (m.op_rope_cs && rad_op_writes(b, m.mtp.op_gather, &m.b_rope_cs, 1) < 0)
             return RAD_E_INVAL;
         m.have_mtp = true;
 
         RadDrafterDecl dd{};
-        dd.name       = "mtp";
-        dd.kind       = RAD_DRAFT_SERIAL;
-        dd.depth      = g.max_spec;
-        dd.mask_token = -1;
+        dd.name           = "mtp";
+        dd.kind           = RAD_DRAFT_SERIAL;
+        dd.depth          = g.max_spec;
+        dd.proposal       = m.b_mtp_didx;
+        dd.proposal_pitch = m.b_mtp_didx ? kMtpDraftTopR : 0;
+        dd.mask_token     = -1;
         if (rad_declare_drafter(b, &dd) < 0) return RAD_E_INVAL;
     }
 

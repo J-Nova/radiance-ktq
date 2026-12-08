@@ -256,7 +256,7 @@ ALLOWED_MODEL_KEYS = {
 }
 
 KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
-KNOWN_DELTA_KERNELS = frozenset({"libr4d_hy4flash", "libr4d_qwen4moe", "libr4d_ricursive"})
+KNOWN_DELTA_KERNELS = frozenset({"libr4d_bailing", "libr4d_hy4flash", "libr4d_qwen4moe", "libr4d_ricursive"})
 KNOWN_KERNELS = frozenset({
     "ktqi",
     "libr4d",

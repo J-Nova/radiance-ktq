@@ -1540,7 +1540,7 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
         } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
             RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, g.n_embd, "none", 0.0, 0.0, g.act_dtype,
                                        { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
-                                       /*allow_xb=*/false, /*reserve_xb=*/true));
+                                       /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
         }
     }
     RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
@@ -4092,7 +4092,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(m.j_last.declare_raw(b, g, m.b_h, m.b_x, m.w_out, last_l.mlp.w_post,
                                                   last_l.w_scalar, /*grp=*/false, jq8, js8, 1,
                                                   m.b_h, g.max_tok, /*full_res=*/true));
-                /* Fuse Gemma 4 sandwich norms directly into ktqi_actq (KTQI_IFACE_VERSION 9):
+                /* Fuse Gemma 4 sandwich norms directly into ktqi_actq (KTQI_IFACE_VERSION 10):
                  * replaces rmsnorm_quant_i8 + ktqi_actq(pre="none") at TP1 and non-AR-fused
                  * TP2/TP4 steps (prefill, int8_verify, overlap slices), eliminating dead
                  * junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks. */
