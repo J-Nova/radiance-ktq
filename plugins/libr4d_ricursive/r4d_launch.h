@@ -1,14 +1,7 @@
-/* r4d_launch.h -- the kernel-launch spelling for the libr4d units tests/r4d_emu runs on the host:
- * the windowed paged attention, pair_argmax, the sandwich-norm joins, expert_scale and the QSA
- * block selection.
+/* r4d_launch.h -- kernel-launch macros for libr4d_ricursive HIP units.
  *
- * R4D_KNAME wraps a template kernel name containing commas, as HIP_KERNEL_NAME does for
- * hipLaunchKernelGGL. A test may define R4D_KLAUNCH to drive the same sources through a host SIMT
- * emulator; a build does not, and gets the triple-chevron launch, which the engine services via
- * hipLaunchKernel on its own queues (radiance:docs/PLUGIN.md sec. 5).
- *
- * R4D_DYN_LDS declares a kernel's dynamic LDS, sized by the launch: `extern __shared__` in a
- * build. The emulator has no such storage class and defines its own. */
+ * R4D_KNAME wraps a template kernel name containing commas. A build expands R4D_KLAUNCH to a
+ * triple-chevron launch on the engine's stream, and R4D_DYN_LDS to extern __shared__. */
 #ifndef R4D_LAUNCH_H
 #define R4D_LAUNCH_H
 #define R4D_KNAME(...) __VA_ARGS__

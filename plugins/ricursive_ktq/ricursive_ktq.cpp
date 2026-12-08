@@ -12,7 +12,7 @@
  *         or act_mul / sigmoid + mul;
  *       clamped SwiGLU (swiglu_clamped with limit = ffn_clamp_threshold, no silu_mul AQ bypass);
  *       untied lm_head (BF16 or KTQ natural/R16).
- *   - Official DFlash2 drafter (dflash2_ricursive.h): 5 layers (4 sliding + 1 full NoPE),
+ *   - Official DFlash2 drafter (rad_block_dflash2_ktq.h): 5 layers (4 sliding + 1 full NoPE),
  *       split RAD_KV_WINDOW / RAD_KV_FULL KV pools, 4-tap grouped conv, block_size = 16,
  *       selector_rank = 256, selector_top_k = 32, and drafter query embed_scale = 1.0.
  */
@@ -34,7 +34,7 @@
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
 #include "ktqi_rerank.h"
-#include "dflash2_ricursive.h"
+#include "rad_block_dflash2_ktq.h"
 
 namespace ricursive_ktq {
 
@@ -173,6 +173,39 @@ static int parse_opt_double(const RadModelMeta* m, const char* key, double dflt,
     return RAD_OK;
 }
 
+static int parse_hybrid_layer_pattern(const char* s, int64_t n_layers, std::vector<int>* is_full) {
+    is_full->clear();
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',' || *p == '[' || *p == ']') {
+            ++p;
+        }
+        if (!*p) break;
+        const char* tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+               *p != ',' && *p != '[' && *p != ']') {
+            ++p;
+        }
+        const size_t len = (size_t)(p - tok);
+        if (len == 1 && tok[0] == '1') {
+            is_full->push_back(0); /* 1 = sliding_attention */
+        } else if (len == 1 && tok[0] == '0') {
+            is_full->push_back(1); /* 0 = full_attention */
+        } else {
+            fprintf(stderr, "radiance: ricursive_ktq: hybrid_layer_pattern contains invalid "
+                            "entry '%.*s' (expected 0 or 1)\n", (int)len, tok);
+            return RAD_E_INVAL;
+        }
+    }
+    if ((int64_t)is_full->size() != n_layers) {
+        fprintf(stderr, "radiance: ricursive_ktq: hybrid_layer_pattern names %zu layers, "
+                        "model has %lld\n", is_full->size(), (long long)n_layers);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
     if (!meta || meta->n_layers <= 0) return RAD_E_INVAL;
 
@@ -209,6 +242,7 @@ static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
 
     s.sliding_window = meta_text_geti(meta, "sliding_window", 1024);
     const char* lt = meta_text_gets(meta, "layer_types", nullptr);
+    const char* hlp = meta_text_gets(meta, "hybrid_layer_pattern", nullptr);
     if (lt && *lt) {
         RAD_ARCH_TRY(parse_layer_kinds("ricursive", lt, {"full_attention"}, "sliding_attention",
                                        &s.is_full));
@@ -217,6 +251,8 @@ static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
                     s.is_full.size(), (long long)meta->n_layers);
             return RAD_E_INVAL;
         }
+    } else if (hlp && *hlp && std::strcmp(hlp, "null") != 0) {
+        RAD_ARCH_TRY(parse_hybrid_layer_pattern(hlp, meta->n_layers, &s.is_full));
     } else {
         s.is_full.resize((size_t)meta->n_layers);
         for (int64_t l = 0; l < meta->n_layers; ++l)
@@ -787,8 +823,8 @@ struct Model {
     rad_op op_tap = 0;
     bool have_df = false;
     rad_kvgroup kv_draft = 0, kv_draft_full = 0;
-    Dflash2Ricursive df{};
-    Dflash2Ricursive::Wire dfw{};
+    Dflash2 df{};
+    Dflash2::Wire dfw{};
 };
 
 static std::unique_ptr<Model> g_models[MAX_SLOTS];
@@ -797,20 +833,37 @@ static thread_local std::unique_ptr<Model> g_probe_model;
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer) {
     Names& nm = m.nm;
+    Dflash2::Config dc{};
+    {
+        const char* re = std::getenv("RADIANCE_DF2_REPL");
+        dc.repl_layers = (m.g.world > 1) && (re && re[0] == '1' && !re[1]);
+    }
     Geom dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
-    if (dg.n_layer <= 0 || dg.n_layer > Dflash2Ricursive::MAX_LAYERS) {
+    if (dc.repl_layers) {
+        Geom repl_target = m.g;
+        repl_target.world = 1;
+        repl_target.rank  = 0;
+        RAD_ARCH_TRY(drafter_geom(dg, repl_target, meta, "DFlash2", /*kv_repl_ok=*/true));
+        dg.world     = m.g.world;
+        dg.rank      = m.g.rank;
+        dg.n_vocab   = m.g.n_vocab;
+        dg.vocab_off = m.g.vocab_off;
+    } else {
+        RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
+    }
+    if (dg.n_layer <= 0 || dg.n_layer > Dflash2::MAX_LAYERS) {
         fprintf(stderr, "radiance: ricursive_ktq: DFlash2 has %lld layers; supports 1..%d\n",
-                (long long)dg.n_layer, Dflash2Ricursive::MAX_LAYERS);
+                (long long)dg.n_layer, Dflash2::MAX_LAYERS);
         return RAD_E_UNSUPPORTED;
     }
 
-    Dflash2Ricursive::Config dc{};
-    dc.short_block = 1;
-    dc.fuse_qk     = ktq_fuse_on(KTQ_FUSE_QK);
-    dc.fuse_norm_q = ktq_fuse_on(KTQ_FUSE_ADDNORM);
-    dc.fuse_gated  = ktq_fuse_on(KTQ_FUSE_GATE);
-    dc.prefetch    = (dg.world > 1 && !ctx->weight_prefetch_off) ? kPrefetchBytes : 0;
+    dc.short_block  = 1;
+    dc.fuse_qk      = ktq_fuse_on(KTQ_FUSE_QK);
+    dc.fuse_addnorm = ktq_fuse_on(KTQ_FUSE_ADDNORM);
+    dc.fuse_norm_q  = ktq_fuse_on(KTQ_FUSE_ADDNORM);
+    dc.fuse_gated   = ktq_fuse_on(KTQ_FUSE_GATE);
+    dc.prefetch     = (dg.world > 1 && !dc.repl_layers && !ctx->weight_prefetch_off)
+        ? kPrefetchBytes : 0;
     dc.n_taps      = m.n_taps;
     dc.block       = ctx->max_spec + 1;
     {
@@ -861,6 +914,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 256);
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 32);
     dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
+    if (ctx->draft_tree != 0) {
+        if (!ctx->draft_coupling) {
+            fprintf(stderr, "radiance: ricursive_ktq: --draft-tree is unsupported\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        rad_note(b, "DFlash2 tree: --draft-coupling on uses chain verification");
+    }
     dc.tree        = false;
     dc.window      = 0; /* Per-layer windows use split kv_draft_win and kv_draft_full pools. */
     dc.escale      = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
@@ -872,11 +932,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                         "top_k %lld)\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
         return RAD_E_INVAL;
     }
-    if (dc.sel_topk > Dflash2Ricursive::kRerankR || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
+    if (dc.sel_topk > Dflash2::kRerankR || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
         fprintf(stderr, "radiance: ricursive_ktq: DFlash2 selector geometry (rank %lld, "
                         "top_k %lld) exceeds limits (rank <= %d, top_k <= %lld)\n",
                 (long long)dc.sel_rank, (long long)dc.sel_topk,
-                RAD_DFLASH_COUPLE_MAX_R, (long long)Dflash2Ricursive::kRerankR);
+                RAD_DFLASH_COUPLE_MAX_R, (long long)Dflash2::kRerankR);
         return RAD_E_UNSUPPORTED;
     }
     int64_t trained = 0;
@@ -904,14 +964,53 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     /* Mask padded vocabulary rows (e.g. Ripple-65B-Preview: 100278..100351) out of the coarse
      * draft head's top-k so quantization noise cannot propose non-token IDs. Keep mask_token
-     * itself valid for embed_lookup, and guard against checkpoints where pad_token_id >= mask. */
+     * itself valid for embed_lookup, and guard against checkpoints where pad/bos/eos >= mask. */
     {
-        int64_t vocab_real = meta_text_geti(meta, "unpadded_vocab_size", 0);
-        if (vocab_real <= 0) vocab_real = meta_text_geti(meta, "vocab_real", 0);
-        const int64_t pad_id = meta_text_geti(meta, "pad_token_id", -1);
-        if (vocab_real <= 0 && mask_token > 0 && (int64_t)mask_token > pad_id &&
-            (int64_t)mask_token < dg.n_vocab_all)
-            vocab_real = (int64_t)mask_token;
+        const char* uv_s = meta_text_gets(meta, "unpadded_vocab_size", nullptr);
+        const char* vr_s = meta_text_gets(meta, "vocab_real", nullptr);
+        const char* explicit_key = nullptr;
+        const char* explicit_val = nullptr;
+        if (uv_s && *uv_s && std::strcmp(uv_s, "null") != 0) {
+            explicit_key = "unpadded_vocab_size";
+            explicit_val = uv_s;
+        } else if (vr_s && *vr_s && std::strcmp(vr_s, "null") != 0) {
+            explicit_key = "vocab_real";
+            explicit_val = vr_s;
+        }
+        int64_t vocab_real = 0;
+        if (explicit_key) {
+            if (!parse_strict_i64(explicit_val, &vocab_real) ||
+                vocab_real <= 0 || vocab_real > dg.n_vocab_all) {
+                fprintf(stderr, "radiance: ricursive_ktq: %s '%s' must be in (0, %lld]\n",
+                        explicit_key, explicit_val, (long long)dg.n_vocab_all);
+                return RAD_E_INVAL;
+            }
+        } else {
+            int64_t max_special = meta_text_geti(meta, "pad_token_id", -1);
+            max_special = std::max(
+                max_special, static_cast<int64_t>(meta_text_geti(meta, "bos_token_id", -1)));
+            const char* eos_s = meta_text_gets(meta, "eos_token_id", nullptr);
+            if (eos_s && *eos_s && std::strcmp(eos_s, "null") != 0) {
+                const char* p = eos_s;
+                while (*p) {
+                    while (*p && (*p == ' ' || *p == '\t' || *p == ',' || *p == '[' || *p == ']'))
+                        ++p;
+                    if (!*p) break;
+                    char* end = nullptr;
+                    const long long v = std::strtoll(p, &end, 10);
+                    if (end == p) {
+                        ++p;
+                        continue;
+                    }
+                    if (v > max_special) max_special = (int64_t)v;
+                    p = end;
+                }
+            }
+            if (mask_token > 0 && (int64_t)mask_token > max_special &&
+                (int64_t)mask_token < dg.n_vocab_all) {
+                vocab_real = (int64_t)mask_token;
+            }
+        }
         if (vocab_real > 0 && vocab_real < dg.n_vocab_all) dc.vocab_real = vocab_real;
     }
 
@@ -946,10 +1045,10 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     const char* nrl = meta_text_gets(meta, "no_rope_layers", nullptr, "draft.");
     if (nrl && *nrl && std::strcmp(nrl, "null") != 0) {
-        int ids[Dflash2Ricursive::MAX_LAYERS] = {};
+        int ids[Dflash2::MAX_LAYERS] = {};
         int n_nr = 0;
         RAD_ARCH_TRY(parse_strict_layer_ids("draft.no_rope_layers", nrl, dg.n_layer, ids,
-                                            Dflash2Ricursive::MAX_LAYERS, &n_nr));
+                                            Dflash2::MAX_LAYERS, &n_nr));
         if (n_nr <= 0) {
             fprintf(stderr, "radiance: ricursive_ktq: draft.no_rope_layers yields no valid "
                             "layer IDs\n");
@@ -1003,15 +1102,22 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         dc.full_window = kv_win;
         drf_window     = kv_win;
     }
+    if (dc.repl_layers) {
+        RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
+        if (m.kv_draft_full) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft_full));
+    }
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
     if (dg.max_tok < dc.block) {
-        fprintf(stderr, "radiance: ricursive_ktq: max_tok %lld is smaller than DFlash2 "
-                        "block_size %lld\n", (long long)dg.max_tok, (long long)dc.block);
-        return RAD_E_INVAL;
+        if (!ctx->shape_probe) {
+            fprintf(stderr, "radiance: ricursive_ktq: max_tok %lld is smaller than DFlash2 "
+                            "block_size %lld\n", (long long)dg.max_tok, (long long)dc.block);
+            return RAD_E_INVAL;
+        }
+        dg.max_tok = dc.block;
     }
-    const int64_t lo_rows = dc.short_rows > 0 ? dc.short_rows : Dflash2Ricursive::kShortBlock;
+    const int64_t lo_rows = dc.short_rows > 0 ? dc.short_rows : Dflash2::kShortBlock;
     const int64_t block_lo = dc.short_block && lo_rows >= 2 && dc.block > lo_rows ? lo_rows : 0;
     const int64_t qr = std::min<int64_t>(dg.max_seqs * dc.block, dg.max_tok);
     const int64_t sr_full = std::min<int64_t>(dg.max_seqs, qr / dc.block) * dc.steps();
@@ -1021,7 +1127,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     const int64_t sr = std::max(sr_full, sr_lo);
     const int64_t spad = ((sr + 15) / 16) * 16;
 
-    Dflash2Ricursive::Wire& dw = m.dfw;
+    Dflash2::Wire& dw = m.dfw;
     dw.src     = m.b_dfsrc;
     dw.c       = decl_b(b, nm.f("df_c"),       dg.act_dtype, { dg.max_tok, dg.n_embd });
     dw.ck      = decl_b(b, nm.f("df_ck"),      dg.act_dtype, { dg.max_tok, kvd });
@@ -1037,7 +1143,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, { qr, 2 * dg.n_ff });
     dw.ffn     = decl_b(b, nm.f("df_ffn"),     dg.act_dtype, { qr, dg.n_ff });
 
-    RAD_ARCH_TRY(Dflash2Ricursive::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
+    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
     dc.fc_mapped = true;
     const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
     const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
@@ -1063,27 +1169,34 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dw.dq    = decl_b(b, nm.f("df_dq"),   RAD_I8,       { sr, dg.n_embd });
     dw.ds    = decl_b(b, nm.f("df_ds"),   RAD_F32,      { sr, 1 });
     dw.dsum  = decl_b(b, nm.f("df_dsum"), RAD_F32,      { dg.n_embd / 128, spad });
-    dw.dlog  = decl_b(b, nm.f("df_dlog"), dg.act_dtype, { sr, Dflash2Ricursive::head_rows(dg) });
+    dw.dlog  = decl_b(b, nm.f("df_dlog"), dg.act_dtype, { sr, Dflash2::head_rows(dg) });
 
+    const bool dh_shard = Dflash2::head_sharded(dg);
     {
         const char* rn = nm.f("dflash.rerank_head.weight");
         RAD_ARCH_TRY(map_copy(b, rn, nm.ckpt("lm_head.weight")));
         const uint32_t hd = weight_codes_dtype(b, rn, RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) &&
-            (Dflash2Ricursive::head_sharded(dg) || dg.world <= 1)) {
+        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (dh_shard || dg.world <= 1)) {
             m.df.w_lm = decl_w(b, rn, hd, { dg.n_vocab, dg.n_embd }, RAD_ACCESS_VOCAB,
                                RAD_SHARD_ROW, grp_model());
             if (!m.df.w_lm) return RAD_E_INVAL;
-            m.df.top_w = Dflash2Ricursive::kRerankR;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
-    const bool dh_shard = Dflash2Ricursive::head_sharded(dg);
-    if (!m.df.w_lm) {
-        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2Ricursive::kRerankR,
+    if (!m.df.w_lm && m.wt_head.is_ktq) {
+        const rad_op o = decl_ktqi_rerank(b, m.wt_head, m.g, sr, Dflash2::kRerankR,
                                           dh_shard, m.df.rr_w);
         if (o) {
             m.df.op_rr_ext = o;
-            m.df.top_w = Dflash2Ricursive::kRerankR;
+            m.df.top_w = Dflash2::kRerankR;
+        }
+    }
+    if (!m.df.w_lm && !m.df.op_rr_ext && !m.wt_head.is_ktq && m.wt_head.w_bf16 &&
+        (dh_shard || dg.world <= 1)) {
+        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        if (hd == RAD_BF16) {
+            m.df.w_lm = m.wt_head.w_bf16;
+            m.df.top_w = Dflash2::kRerankR;
         }
     }
 
@@ -1355,7 +1468,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.op_embed || (world > 1 && !m.op_embed_ar) || (s.use_valres && !m.op_vr_seed))
         return RAD_E_INVAL;
 
-    if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
+    if (rad_ctx_draft_head(ctx) && dflash_kind(meta) == 2) {
         const char* key = "draft.dflash_config.target_layer_ids";
         const char* tids = rad_meta_gets(meta, key, nullptr);
         if (!tids) {

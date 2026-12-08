@@ -195,7 +195,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr,
       nullptr, nullptr, r4d_shape_valres_lerp },
     { "swiglu_clamped_bf16", "swiglu_clamped", "elem",
-      "asymmetrically clipped SwiGLU (chained at M <= 128, vectorized vec8 fast path)",
+      "asymmetrically clipped SwiGLU (chained at M <= 32, vectorized vec8 fast path)",
       "positive finite limit; pitched rows",
       "bf16 in and out, fp32 arithmetic",
       RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
@@ -222,8 +222,8 @@ extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
 /* Stay loaded when no KFD GPU node exists (host tools and build checks) or when at least one
  * gfx12 GPU node is present; refuse only when KFD lists GPUs and none is gfx12. */
-extern "C" int rad_plugin_open(void) {
-    const char* root = "/sys/class/kfd/kfd/topology/nodes";
+extern "C" int r4d_check_kfd_topology(const char* root) {
+    if (!root || !*root) return RAD_OK;
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
     bool card = false, gfx12 = false;
@@ -232,10 +232,12 @@ extern "C" int rad_plugin_open(void) {
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2) {
-            if (std::strcmp(key, "gfx_target_version") || v == 0) continue;
+        char line[256];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            char key[64];
+            unsigned long long v = 0;
+            if (std::sscanf(line, "%63s %llu", key, &v) != 2) continue;
+            if (std::strcmp(key, "gfx_target_version") != 0 || v == 0) continue;
             card = true;
             if (v >= 120000ull && v < 130000ull) gfx12 = true;
         }
@@ -243,6 +245,10 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
+}
+
+extern "C" int rad_plugin_open(void) {
+    return r4d_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
 }
 
 extern "C" int rad_kernel_schema_count(void) {

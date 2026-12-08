@@ -1,12 +1,19 @@
 /* libr4d_ricursive_host_test.cpp -- host unit tests for libr4d_ricursive schemas, rows,
  * shape hooks, and FP32 reference arithmetic (builds and runs without ROCm). */
+#include "r4d_args.h"
+#include "r4d_dflash_conv_body.h"
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
 #include "rad_test.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 /* ABI exports from r4d_rows.cpp (no ROCm dependency). */
@@ -14,6 +21,8 @@ extern "C" {
 uint32_t             rad_plugin_abi_version(void);
 uint64_t             rad_plugin_abi_layout(void);
 const RadPluginInfo* rad_plugin_info(void);
+int                  rad_plugin_open(void);
+int                  r4d_check_kfd_topology(const char* root);
 int                  rad_kernel_schema_count(void);
 const RadOpSchema*   rad_kernel_schema_at(int);
 int                  rad_kernel_count(void);
@@ -290,6 +299,25 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
     CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(d.shape[3], 260LL);
 
+    /* attn_paged edge cases: omitted n_head -> RAD_E_UNSUPPORTED, omitted ctx -> q_len clamp,
+     * out-of-range operand index -> RAD_E_SHAPE. */
+    RadParam ap_no_nh[] = {
+        p_int("q_len", 8), p_int("head_dim", 128), p_int("gqa", 10), p_int("block_size", 16),
+        p_int("ctx", 64), p_str("q_dtype", "bf16"), p_str("kv_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_nh, 7, 0, &d), RAD_E_UNSUPPORTED);
+
+    RadParam ap_no_ctx[] = {
+        p_int("q_len", 20), p_int("head_dim", 128), p_int("gqa", 10), p_int("block_size", 16),
+        p_int("n_head", 20), p_str("q_dtype", "bf16"), p_str("kv_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 1, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 2LL); /* ceil(20 / 16) */
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 3, &d), RAD_OK);
+    CHECK_EQ(d.idx_const, 20LL);
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, -1, &d), RAD_E_SHAPE);
+    CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 8, &d), RAD_E_SHAPE);
+
     /* dflash_conv with taps=4, group_size=16, H=5120, NG=320. */
     RadParam dc_p[] = {
         p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4),
@@ -436,6 +464,90 @@ TEST(dflash_conv_t4_g16_reference_matches_block_mask) {
         sum3 += (bt + dt) * xt;
     }
     CHECK_EQ(out[3 * H], f32_to_bf16_rtne_ref(sum3));
+}
+
+TEST(r4d_rows_pitch_enforces_rank3_contiguity) {
+    auto mk3 = [](int64_t d0, int64_t d1, int64_t d2, int64_t s0, int64_t s1, int64_t s2) {
+        RadTensor t{};
+        t.dtype = RAD_BF16;
+        t.rank = 3;
+        t.shape[0] = d0; t.shape[1] = d1; t.shape[2] = d2;
+        t.stride[0] = s0; t.stride[1] = s1; t.stride[2] = s2;
+        return t;
+    };
+    long long rows = 0;
+    RadTensor contig = mk3(2, 3, 128, 384, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&contig, 128, &rows), 128LL);
+    CHECK_EQ(rows, 6LL);
+
+    RadTensor pitched = mk3(2, 3, 128, 432, 144, 1);
+    CHECK_EQ(r4d_rows_pitch(&pitched, 128, &rows), 144LL);
+    CHECK_EQ(rows, 6LL);
+
+    RadTensor size1_outer = mk3(1, 3, 128, 999, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&size1_outer, 128, &rows), 128LL);
+    CHECK_EQ(rows, 3LL);
+
+    RadTensor noncontig = mk3(2, 3, 128, 1000, 128, 1);
+    CHECK_EQ(r4d_rows_pitch(&noncontig, 128, &rows), -1LL);
+}
+
+TEST(r4d_f2bf_preserves_nans_and_kfd_topology_parses_non_decimal_lines) {
+    /* 1. All 7 NaN bit patterns must quiet to BF16 NaN (exponent 0x7f80, non-zero mantissa). */
+    const uint32_t nan_bits[] = {
+        0x7fffffffu, 0x7fff8000u, 0xffffffffu, 0xffff8000u,
+        0x7f800001u, 0x7f807fffu, 0x7f808000u,
+    };
+    for (uint32_t u : nan_bits) {
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        const uint16_t bf = r4d_f2bf(f);
+        CHECK((bf & 0x7fffu) > 0x7f80u);
+    }
+
+    /* 2. Synthetic KFD topology directories with non-decimal lines before gfx_target_version. */
+    auto run_kfd_case = [](const char* props) -> int {
+        char tmpl[] = "/tmp/r4d_kfd_XXXXXX";
+        char* dir = mkdtemp(tmpl);
+        if (!dir) return -999;
+        const std::string n0 = std::string(dir) + "/0";
+        const std::string p0 = n0 + "/properties";
+        mkdir(n0.c_str(), 0700);
+        FILE* f = std::fopen(p0.c_str(), "w");
+        if (f) {
+            std::fputs(props, f);
+            std::fclose(f);
+        }
+        const int rc = r4d_check_kfd_topology(dir);
+        unlink(p0.c_str());
+        rmdir(n0.c_str());
+        rmdir(dir);
+        return rc;
+    };
+
+    CHECK_EQ(run_kfd_case("name Carrizo\nvendor_id 0x1002\nkey_only\ngfx_target_version 120001\n"),
+             RAD_OK);
+    CHECK_EQ(run_kfd_case("name Carrizo\nvendor_id 0x1002\nkey_only\ngfx_target_version 110000\n"),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(run_kfd_case("name CPU\ngfx_target_version 0\n"), RAD_OK);
+    const int open_rc = rad_plugin_open();
+    CHECK(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED);
+}
+
+TEST(swiglu_clamped_reference_matches_asymmetric_clamp) {
+    auto swiglu_ref = [](float g_in, float u_in, float limit) -> uint16_t {
+        const float g = std::fmin(g_in, limit);
+        const float u = std::fmin(std::fmax(u_in, -limit), limit);
+        return f32_to_bf16_rtne_ref((g / (1.0f + std::exp(-g))) * u);
+    };
+    const float limit = 20.0f;
+    /* Gate is clamped only from above (+limit), up is clamped symmetrically to [-limit, +limit]. */
+    CHECK_EQ(swiglu_ref(40.0f, 35.0f, limit), swiglu_ref(limit, limit, limit));
+    CHECK_EQ(swiglu_ref(-40.0f, -35.0f, limit), swiglu_ref(-40.0f, -limit, limit));
+    CHECK_EQ(swiglu_ref(0.0f, 5.0f, limit), f32_to_bf16_rtne_ref(0.0f));
+    /* IEEE minNum/maxNum semantics match stock libr4d/r4d_glm.hip: g=NaN -> +limit, u=NaN -> -limit. */
+    CHECK_EQ(swiglu_ref(NAN, 2.0f, limit), swiglu_ref(limit, 2.0f, limit));
+    CHECK_EQ(swiglu_ref(2.0f, NAN, limit), swiglu_ref(2.0f, -limit, limit));
 }
 
 RAD_TEST_MAIN()

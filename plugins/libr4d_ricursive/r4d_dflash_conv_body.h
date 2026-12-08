@@ -14,7 +14,11 @@
 
 typedef unsigned int   r4d_u32;
 typedef unsigned short r4d_u16;
+#ifdef __clang__
 typedef r4d_u32 r4d_u32x4 __attribute__((ext_vector_type(4)));
+#else
+typedef r4d_u32 r4d_u32x4 __attribute__((vector_size(16)));
+#endif
 
 // A 16-byte load addressed both ways. Subscript the union member, never a bit-cast vector:
 // bit-casting a vector subscript silently yields element 0's bits.
@@ -25,7 +29,7 @@ union R4dV8 { r4d_u32x4 v; r4d_u16 h[8]; };
 #ifdef __HIP__
 #define R4D_DEV __device__ __forceinline__
 #else
-#define R4D_DEV static __attribute__((always_inline))
+#define R4D_DEV static inline __attribute__((always_inline))
 #endif
 #endif
 
@@ -34,8 +38,10 @@ R4D_DEV float r4d_bf2f(r4d_u16 v) {
 }
 
 // f32 -> bf16 RTNE in software: gfx1201 has no bf16 convert instruction.
+// Quiet NaNs rather than wrapping payload bits into +-0.0 or +-Inf.
 R4D_DEV r4d_u16 r4d_f2bf(float f) {
     r4d_u32 u = __builtin_bit_cast(r4d_u32, f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (r4d_u16)((u >> 16) | 0x40u);
     return (r4d_u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 

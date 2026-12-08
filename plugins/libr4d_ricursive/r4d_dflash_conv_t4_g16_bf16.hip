@@ -3,12 +3,14 @@
 // Device math is in r4d_dflash_conv_body.h.
 #include <hip/hip_runtime.h>
 #include <cstring>
-#include "r4d_gdn_args.h"
+#include "r4d_args.h"
 #include "r4d_dflash_conv_body.h"
 #include "r4d_chain.h"
 
 #define DFC_THREADS 128
 #define DFC_VEC     8
+/* Matches the 20-bit saddr vector-channel mask ((unsigned)hv & 0xFFFFFu) * 8u. */
+#define DFC_MAX_H   (0x100000LL * DFC_VEC)
 
 template <int TAPS, int GROUP>
 __global__ __launch_bounds__(DFC_THREADS) void r4d_dflash_conv_kernel(
@@ -39,7 +41,7 @@ static int dflash_conv_t4_launch(const void* x, const void* delta, const void* b
                                  int block_size, void* stream, bool chain)
 {
     if (taps != 4 || group != 16) return -1;
-    if (H <= 0 || H % (group * DFC_VEC) || NG != H / group) return -1;
+    if (H <= 0 || H > DFC_MAX_H || H % (group * DFC_VEC) || NG != H / group) return -1;
     if (block_size < 1 || (block_size & (block_size - 1))) return -1;
     if (T <= 0) return 0;
 
@@ -86,7 +88,7 @@ extern "C" int r4d_rad_dflash_conv_t4(const RadArgs* a, RadStream s) {
     const long long T = x->shape[0];
     const long long H = x->shape[1];
     if (o->shape[0] != T || o->shape[1] != H) return R4D_NO(RAD_E_SHAPE);
-    if (T < 0 || T > 65535 || H <= 0 || H > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    if (T < 0 || T > 65535 || H <= 0 || H > DFC_MAX_H) return R4D_NO(RAD_E_SHAPE);
     if (d->shape[0] < T) return R4D_NO(RAD_E_SHAPE);
 
     const long long dpitch = r4d_row_pitch(d);
@@ -114,7 +116,7 @@ extern "C" int r4d_rad_dflash_conv_t4(const RadArgs* a, RadStream s) {
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(bs->data, 16) || !r4d_aligned(o->data, 16))
         return R4D_NO(RAD_E_ALIGN);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 128;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T);
     return R4D_RAW(dflash_conv_t4_launch(x->data, d->data, bs->data, o->data, (int)T,
                                          (int)H, (int)dpitch, NG, taps, group, bsz, s, chain));
 }
