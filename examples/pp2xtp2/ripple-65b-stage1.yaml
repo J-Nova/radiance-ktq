@@ -8,7 +8,8 @@
 #
 # Notes:
 #   - Prepend `libr4d_ricursive` ahead of `libr4d` for Ricursive delta kernels.
-#   - `num-speculative-tokens: 7` matches ripple-65b-stage0.yaml (PipeTokens::kDraft = 8 cap).
+#   - Fixed `num-speculative-tokens: 7` matches ripple-65b-stage0.yaml (`PipeTokens::kDraft = 8`
+#     cap; omit `draft-window: adaptive` so both stages plan identical `n_draft`).
 
 server:
   host: 127.0.0.1
@@ -26,4 +27,3 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     num-speculative-tokens: 7
-    draft-window: adaptive

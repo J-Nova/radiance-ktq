@@ -9,7 +9,8 @@
 # Notes:
 #   - Prepend `libr4d_ricursive` ahead of `libr4d` for Ricursive delta kernels.
 #   - DFlash2 trained block is 16 (depth 15), and pp2xtp2 core caps PipeTokens::kDraft = 8:
-#     set `num-speculative-tokens: 7` (avoid `auto`, which causes an 8 vs 15 mismatch).
+#     use fixed `num-speculative-tokens: 7` (omit `draft-window: adaptive` and avoid `auto`,
+#     because Stage 0 omits the drafter and `pipe_plan_step` requires identical `n_draft`).
 
 server:
   host: 127.0.0.1
@@ -27,4 +28,3 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 4096
     num-speculative-tokens: 7
-    draft-window: adaptive
