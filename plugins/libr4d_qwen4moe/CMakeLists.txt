@@ -1,9 +1,9 @@
 # libr4d_qwen4moe -- RDNA4 (gfx12xx) delta kernel library for Qwen4-35B-A3B and Qwen4 dense.
 #
-# Stock Radiance v2.6.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8) and DFlash2
-# (h128/gqa8w) attention; this delta plugin provides 16-head qsa_score_bf16_h16, chained DFlash2
-# fused conv kernels (dflash_conv_had_quant_i8g, dflash_conv_add_rmsnorm), chained QSA key-side
-# fusion (qsa_work_bkey_tail), and chained 100% lossless BF16 HyperConn / TP1+TP2 junction kernels.
+# Stock Radiance v2.7.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
+# (h128/gqa8w + fused convs), qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read,
+# hc_write_read). This pure OOT delta plugin provides only the ops not present in stock v2.7.0:
+# 16-head qsa_score_bf16_h16 and chained TP1/TP2 BF16 HyperConn MoE-gather/AR junctions.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
@@ -69,8 +69,6 @@ endif()
 if(R4D_BUILD_HIP)
   set(R4D_UNITS
     r4d_qsa_score_h16_bf16
-    r4d_dflash_conv_fused
-    r4d_qsa_work_pool_tail_bf16
     r4d_hc_bf16
     r4d_hc_junction_bf16
     r4d_ar_hc_junction
