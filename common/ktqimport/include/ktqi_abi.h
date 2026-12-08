@@ -48,7 +48,10 @@
  * Both sides check KTQI_IFACE_VERSION; bump it on any change below.
  * Version 7: KTQI_AQ_MIN_ROWS lowered from 512 to 129 and opt-in INT8 VERIFY (17..128 rows).
  * Version 8: INT8 VERIFY is the declaration's `int8_verify` parameter (the architecture's kernel options,
- * common/ktq_arch/ktq_kernel_opts.h); no environment variable sets it (KTQI_INT8_VERIFY / EXL3I_INT8_VERIFY are gone). */
+ * common/ktq_arch/ktq_kernel_opts.h); no environment variable sets it (KTQI_INT8_VERIFY / EXL3I_INT8_VERIFY are gone).
+ * Version 9: ktqi_actq sandwich norm (pre = "rmsnorm", res = 1): optional post = 1 (weight w_post [K], bf16|f32:
+ * post-norm of branch `res` before adding to `x`) and scale = 1 (weight scalar [1], bf16|f32: layer scalar applied to
+ * the residual sum before storing `xo` and computing the second rmsnorm). */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -65,7 +68,7 @@ extern "C" {
 #endif
 
 #ifndef KTQI_IFACE_VERSION
-#define KTQI_IFACE_VERSION 8
+#define KTQI_IFACE_VERSION 9
 #endif
 
 #define KTQI_OP_NT "ktqi_dense"
@@ -74,10 +77,11 @@ extern "C" {
 /* operand positions; a launch from before version 3 carries the first KTQI_N_OPD_MIN */
 enum { KTQI_OPD_A = 0, KTQI_OPD_RECORD = 1, KTQI_OPD_SUH = 2, KTQI_OPD_SVH = 3, KTQI_OPD_SUH1 = 4,
        KTQI_OPD_Y = 5, KTQI_OPD_AQ = 6, KTQI_N_OPD = 7, KTQI_N_OPD_MIN = 6 };
-/* ktqi_actq's operands (version 6: up to 6 consumer planes s0..s5) */
+/* ktqi_actq's operands (version 6: up to 6 consumer planes s0..s5; version 9: w_post, scalar) */
 enum { KTQI_AQ_X = 0, KTQI_AQ_S0 = 1, KTQI_AQ_OUT = 7, KTQI_AQ_X2 = 8, KTQI_AQ_G = 9, KTQI_AQ_H = 10,
        KTQI_AQ_RES = 11, KTQI_AQ_XO = 12,   /* version 5: the residual add (param res = 1) */
-       KTQI_AQ_N_OPD = 13, KTQI_AQ_N_OPD_MIN = 8, KTQI_AQ_MAX_PLANES = 6 };
+       KTQI_AQ_WPOST = 13, KTQI_AQ_SCALAR = 14,   /* version 9: sandwich post-norm gain and layer scalar */
+       KTQI_AQ_N_OPD = 15, KTQI_AQ_N_OPD_MIN = 8, KTQI_AQ_MAX_PLANES = 6 };
 /* ktqi_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul) */
 enum { KTQI_AQ_PRE_NONE = 0, KTQI_AQ_PRE_RMSNORM = 1, KTQI_AQ_PRE_SILU_MUL = 2, KTQI_AQ_PRE_MUL = 3,
        KTQI_AQ_PRE_GELU_MUL = 4, KTQI_AQ_PRE_SIGMOID_MUL = 5 };
@@ -142,21 +146,25 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "form",     RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "res",      RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "post",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "scale",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[KTQI_AQ_N_OPD] = {
-        { "x",   RAD_OPD_IN,     0 },
-        { "s0",  RAD_OPD_WEIGHT, 0 },
-        { "s1",  RAD_OPD_WEIGHT, 1 },
-        { "s2",  RAD_OPD_WEIGHT, 1 },
-        { "s3",  RAD_OPD_WEIGHT, 1 },
-        { "s4",  RAD_OPD_WEIGHT, 1 },
-        { "s5",  RAD_OPD_WEIGHT, 1 },
-        { "out", RAD_OPD_OUT,    0 },
-        { "x2",  RAD_OPD_IN,     1 },
-        { "g",   RAD_OPD_WEIGHT, 1 },
-        { "h",   RAD_OPD_OUT,    1 },
-        { "res", RAD_OPD_IN,     1 },
-        { "xo",  RAD_OPD_OUT,    1 },
+        { "x",      RAD_OPD_IN,     0 },
+        { "s0",     RAD_OPD_WEIGHT, 0 },
+        { "s1",     RAD_OPD_WEIGHT, 1 },
+        { "s2",     RAD_OPD_WEIGHT, 1 },
+        { "s3",     RAD_OPD_WEIGHT, 1 },
+        { "s4",     RAD_OPD_WEIGHT, 1 },
+        { "s5",     RAD_OPD_WEIGHT, 1 },
+        { "out",    RAD_OPD_OUT,    0 },
+        { "x2",     RAD_OPD_IN,     1 },
+        { "g",      RAD_OPD_WEIGHT, 1 },
+        { "h",      RAD_OPD_OUT,    1 },
+        { "res",    RAD_OPD_IN,     1 },
+        { "xo",     RAD_OPD_OUT,    1 },
+        { "w_post", RAD_OPD_WEIGHT, 1 },
+        { "scalar", RAD_OPD_WEIGHT, 1 },
     };
     static const RadOpSchema s[2] = {
         { KTQI_OP_NT, p_nt, (int)(sizeof p_nt / sizeof p_nt[0]), nt_opd, KTQI_N_OPD,
@@ -190,9 +198,19 @@ static inline int ktqi_aq_res(const RadParam* p, int n_p) {
     const int64_t r = rad_param_geti(p, n_p, "res", 0);
     return r == 0 || r == 1 ? (int)r : -1;
 }
+/* ktqi_actq's sandwich post-norm (version 9): 1 with w_post on branch `res`, 0 without, -1 invalid */
+static inline int ktqi_aq_post(const RadParam* p, int n_p) {
+    const int64_t r = rad_param_geti(p, n_p, "post", 0);
+    return r == 0 || r == 1 ? (int)r : -1;
+}
+/* ktqi_actq's sandwich layer scalar (version 9): 1 with scalar [1] on sum, 0 without, -1 invalid */
+static inline int ktqi_aq_scale(const RadParam* p, int n_p) {
+    const int64_t r = rad_param_geti(p, n_p, "scale", 0);
+    return r == 0 || r == 1 ? (int)r : -1;
+}
 
 /* ktqi_actq's geometry: M, K (a positive multiple of 128), planes 1 .. KTQI_AQ_MAX_PLANES, pre (may be 0); res only
- * with pre rmsnorm. */
+ * with pre rmsnorm; post / scale only with res = 1. */
 static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t* K, int* planes, int* pre) {
     if (!rad_param_find(p, n_p, "M") || !rad_param_find(p, n_p, "K") || !rad_param_find(p, n_p, "planes"))
         return RAD_E_SCHEMA;
@@ -203,7 +221,10 @@ static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t*
     const int pr = ktqi_aq_pre_parse(rad_param_gets(p, n_p, "pre", 0));
     if (pr < 0) return RAD_E_SCHEMA;
     if (ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0)) < 0) return RAD_E_SCHEMA;
-    if (ktqi_aq_res(p, n_p) < 0 || (ktqi_aq_res(p, n_p) && pr != KTQI_AQ_PRE_RMSNORM)) return RAD_E_SCHEMA;
+    const int r = ktqi_aq_res(p, n_p), po = ktqi_aq_post(p, n_p), sc = ktqi_aq_scale(p, n_p);
+    if (r < 0 || po < 0 || sc < 0) return RAD_E_SCHEMA;
+    if (r && pr != KTQI_AQ_PRE_RMSNORM) return RAD_E_SCHEMA;
+    if ((po || sc) && !r) return RAD_E_SCHEMA;
     if (pre) *pre = pr;
     return RAD_OK;
 }

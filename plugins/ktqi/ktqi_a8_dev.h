@@ -58,6 +58,12 @@ typedef struct KtqiAqArgs {
     void*        xo;
     int64_t      res_pitch, xo_pitch;
     unsigned*    rctr;
+    /* version 9, pre rmsnorm + res = 1: optional post-norm gain gp ([K] bf16 | f32) applied to res before adding
+     * to x, and optional layer scalar scl ([1] bf16 | f32) applied to the residual sum before storing xo and norming. */
+    const void*  gp;
+    const void*  scl;
+    int32_t      gp_f32;
+    int32_t      scl_f32;
 } KtqiAqArgs;
 int ktqi_aq_actq(const KtqiAqArgs* a, void* stream);
 

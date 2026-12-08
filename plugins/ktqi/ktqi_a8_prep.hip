@@ -212,6 +212,11 @@ static __device__ __forceinline__ unsigned short aq_add(unsigned short x, unsign
 // ktqi_abi.h). One workgroup a row writes xo and h block by block, its reads of the sum of squares behind the barrier;
 // over several, each reads the whole row, so the row's last workgroup to finish (rctr[row], reset by it) writes xo and h
 // whole once every one of them has read x and res.
+static __device__ __forceinline__ float aq_gain_at(const void* g, size_t idx, int f32) {
+  return f32 ? ((const float*)g)[idx] : aq_bf2f(((const unsigned short*)g)[idx]);
+}
+
+template <bool SANDWICH>
 static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a) {
   __shared__ float lds[8];
   __shared__ unsigned s_arrived;
@@ -221,11 +226,64 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   if (row >= a.M) return;   /* padded grid avoids the gfx1201 wave cliff at 253..255 workgroups */
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
+  float s1 = 1.0f;
+  float scl_f = 1.0f;
+  if constexpr (SANDWICH) {
+    if (a.scl) scl_f = a.scl_f32 ? *(const float*)a.scl : aq_bf2f(*(const unsigned short*)a.scl);
+    if (a.gp) {
+      float ss1 = 0.0f;
+      unsigned i = threadIdx.x;
+      const unsigned n = (unsigned)a.K;
+      for (; i + 7 * 256 < n; i += 8 * 256) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = aq_bf2f(rr[i + k * 256]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss1 += v[k] * v[k];
+      }
+      for (; i < n; i += 256) { const float v = aq_bf2f(rr[i]); ss1 += v * v; }
+      ss1 += __shfl_xor(ss1, 16, WAVE32);
+      ss1 += __shfl_xor(ss1, 8, WAVE32);
+      ss1 += __shfl_xor(ss1, 4, WAVE32);
+      ss1 += __shfl_xor(ss1, 2, WAVE32);
+      ss1 += __shfl_xor(ss1, 1, WAVE32);
+      if (lane == 0) lds[wave] = ss1;
+      __syncthreads();
+      float tot1 = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) tot1 += lds[w];
+      s1 = rsqrtf(tot1 / (float)a.K + a.eps);
+      __syncthreads();
+    }
+  }
+  auto sw_comb = [&](unsigned short xh, unsigned short rh, size_t idx) -> unsigned short {
+    unsigned short bh = rh;
+    if constexpr (SANDWICH) {
+      if (a.gp) bh = aq_f2bf(aq_bf2f(rh) * s1 * (aq_gain_at(a.gp, idx, a.gp_f32) + a.wadd));
+    }
+    unsigned short v = aq_add(xh, bh);
+    if constexpr (SANDWICH) {
+      if (a.scl) v = aq_f2bf(aq_bf2f(v) * scl_f);
+    }
+    return v;
+  };
   float ss = 0.0f;
   {
     unsigned i = threadIdx.x;
     const unsigned n = (unsigned)a.K;
-    if (rr) {
+    if constexpr (SANDWICH) {
+      for (; i + 3 * 256 < n; i += 4 * 256) {
+        float v[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const size_t idx = (size_t)(i + k * 256);
+          v[k] = aq_bf2f(sw_comb(xr[idx], rr[idx], idx));
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) ss += v[k] * v[k];
+      }
+      for (; i < n; i += 256) { const float v = aq_bf2f(sw_comb(xr[i], rr[i], i)); ss += v * v; }
+    } else if (rr) {
       for (; i + 7 * 256 < n; i += 8 * 256) {
         float v[8];
 #pragma unroll
@@ -266,15 +324,18 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
       const v2u rv = *(const v2u*)(rr + c);
       unsigned short sv[4];
 #pragma unroll
-      for (int j = 0; j < 4; j++)
-        sv[j] = aq_add((unsigned short)(xv[j >> 1] >> (16 * (j & 1))), (unsigned short)(rv[j >> 1] >> (16 * (j & 1))));
+      for (int j = 0; j < 4; j++) {
+        const unsigned short xh = (unsigned short)(xv[j >> 1] >> (16 * (j & 1)));
+        const unsigned short rh = (unsigned short)(rv[j >> 1] >> (16 * (j & 1)));
+        sv[j] = sw_comb(xh, rh, c + j);
+      }
       xv = aq_pack4(sv);
       if (!late) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
     }
     unsigned short hv[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      const float g = a.g_f32 ? ((const float*)a.g)[c + j] : aq_bf2f(((const unsigned short*)a.g)[c + j]);
+      const float g = aq_gain_at(a.g, c + j, a.g_f32);
       hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
     }
     const v2u x = aq_pack4(hv);
@@ -289,12 +350,33 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   __syncthreads();
   if (s_arrived != gridDim.y - 1u) return;   // workgroup-uniform
   if (threadIdx.x == 0) __hip_atomic_store(&a.rctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  // Each thread its 4-element groups q = threadIdx.x + 256 j, a batch of eight loaded before any of their stores: an
-  // element is read and written by one thread only, so xo over x and h over res stay right, and the loads are not left
-  // behind each store (the compiler must assume xo / h may alias the next group's x / res).
+  // Each thread its 4-element groups q = threadIdx.x + 256 j.
   unsigned short* const xo = (unsigned short*)a.xo + (size_t)row * a.xo_pitch;
   unsigned short* const hr = a.h ? (unsigned short*)a.h + (size_t)row * a.h_pitch : nullptr;
   const int ng = a.K / 4;
+  if constexpr (SANDWICH) {
+#pragma unroll 1
+    for (int q = (int)threadIdx.x; q < ng; q += 256) {
+      const v2u xv = *(const v2u*)(xr + 4 * q);
+      const v2u rv = *(const v2u*)(rr + 4 * q);
+      unsigned short sv[4];
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const unsigned short xh = (unsigned short)(xv[e >> 1] >> (16 * (e & 1)));
+        const unsigned short rh = (unsigned short)(rv[e >> 1] >> (16 * (e & 1)));
+        sv[e] = sw_comb(xh, rh, (size_t)(4 * q + e));
+      }
+      if (hr) {
+        unsigned short hv[4];
+#pragma unroll
+        for (int e = 0; e < 4; e++)
+          hv[e] = aq_f2bf(aq_bf2f(sv[e]) * sc * (aq_gain_at(a.g, (size_t)(4 * q + e), a.g_f32) + a.wadd));
+        *(v2u*)(hr + 4 * q) = aq_pack4(hv);
+      }
+      *(v2u*)(xo + 4 * q) = aq_pack4(sv);
+    }
+    return;
+  }
 #pragma unroll 1
   for (int q0 = (int)threadIdx.x; q0 < ng; q0 += 8 * 256) {
     v2u xv[8], rv[8];
@@ -329,10 +411,10 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   }
 }
 
-template <class CH = R4dUnchained>
+template <bool SANDWICH, class CH = R4dUnchained>
 __global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a) {
   if constexpr (CH::on) r4d_chain_wait();
-  ktqi_aq_rmsnorm_body(a);
+  ktqi_aq_rmsnorm_body<SANDWICH>(a);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -370,6 +452,7 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   const bool need_x2 = (a->pre == KTQI_AQ_PRE_MUL || a->pre == KTQI_AQ_PRE_SIGMOID_MUL);
   if ((a->pre == KTQI_AQ_PRE_RMSNORM && !a->g) || (need_x2 && !a->x2)) return RAD_E_INVAL;
   if (a->res && (a->pre != KTQI_AQ_PRE_RMSNORM || !a->xo)) return RAD_E_INVAL;
+  if ((a->gp || a->scl) && !a->res) return RAD_E_INVAL;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   KtqiAqArgs q = *a;
@@ -400,8 +483,13 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
                      : (const void*)ktqi_aq_actq_kernel<KTQI_AQ_PRE_SIGMOID_MUL, R4dUnchained>;
       break;
     case KTQI_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups up to KTQI_AQ_SPLIT_MAX_ROWS rows
-      fn = use_chain ? (const void*)ktqi_aq_rmsnorm_kernel<r4dchain>
-                     : (const void*)ktqi_aq_rmsnorm_kernel<R4dUnchained>;
+      if (a->gp || a->scl) {
+        fn = use_chain ? (const void*)ktqi_aq_rmsnorm_kernel<true, r4dchain>
+                       : (const void*)ktqi_aq_rmsnorm_kernel<true, R4dUnchained>;
+      } else {
+        fn = use_chain ? (const void*)ktqi_aq_rmsnorm_kernel<false, r4dchain>
+                       : (const void*)ktqi_aq_rmsnorm_kernel<false, R4dUnchained>;
+      }
       {
         const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
         grid = dim3(gx, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
