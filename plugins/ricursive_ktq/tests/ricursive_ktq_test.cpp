@@ -268,7 +268,7 @@ void test_bf16_declare_and_step() {
                 const RecParam* mp  = param_of(o, "M");
                 const RecParam* np  = param_of(o, "n");
                 assert(act && act->sval == "sigmoid");
-                assert(mp && mp->ival == 1 && mp->ihi == 128);
+                assert(mp && mp->ival == 1 && mp->ihi == 256);
                 assert(np && np->ival == 20 * 128);
             }
         }
