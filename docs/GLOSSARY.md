@@ -14,10 +14,10 @@ Definitions of quantization, kernel, and architecture terms used across `radianc
 ## RDNA 4 (`gfx12`) Kernel and Activation Terms
 
 - **`a8g128`:** Per-group-128 symmetric INT8 activation quantization (`128` elements per `f32` scale, Hadamard-rotated). Used on prefill and INT8 verify paths so `ktqi` executes native RDNA 4 `wmma_i32_16x16x16_iu8` and `sudot4` instructions.
-- **`AQ` / `AQ v7` (`ktqi_actq`):** Shared activation-quantization producer interface in `ktqi` (`KtqiAq`, ABI `KTQI_IFACE_VERSION`). Performs RMSNorm + 128-point Hadamard rotation + `a8g128` quantization once into up to 3 output planes so sibling projections (such as Q/K/V or gate/up) reuse the rotated codes without redundant reads.
+- **`AQ` (`ktqi_actq`):** Shared activation-quantization producer interface in `ktqi` (`KtqiAq`, ABI `KTQI_IFACE_VERSION = 10`). Performs RMSNorm (or Gemma 4 sandwich norm / clamped SwiGLU pre-op) + 128-point Hadamard rotation + `a8g128` quantization once into up to 3 output planes so sibling projections (such as Q/K/V or gate/up) reuse the rotated codes without redundant reads.
 - **`KS slab` (K-split slab):** Scratch buffer holding FP32 partial sums when a GEMM or GEMV splits its reduction dimension (`K`) across multiple workgroups (`blockIdx.z`) to increase CU occupancy at low batch sizes (`M = 1..8`).
 - **`R16`:** 16-row interleaved tile layout (`r16` encoding flag) used for replicated vocabulary `lm_head` weights (`output.weight`) so `ktqi` GEMV and `ktqi_rerank` read contiguous 16-row blocks without strided gather overhead.
-- **ABI 48 / `rad_kernel_chain`:** Stock Radiance `v2.6.0` plugin ABI (version `48`) with GPU-side AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`), removing host round-trips between consecutive decode and verify kernel launches.
+- **ABI 49 / `rad_kernel_chain`:** Stock Radiance `v2.7.0` plugin ABI (version `49`) with GPU-side AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`), removing host round-trips between consecutive decode and verify kernel launches.
 
 ## Model Architecture and Speculation Terms
 

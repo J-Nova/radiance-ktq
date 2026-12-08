@@ -2,6 +2,55 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.7.0-r0.6.3 (2026-12-08)
+
+> **Upgrade note (Radiance `v2.7.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.7.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.7.0-r0.6.3-linux-x86_64-gfx1201.tar.gz` tarballs (`13` OOT plugins, including new `kernels/libr4d_bailing.so`).
+
+### Breaking
+- **Radiance `v2.7.0` (Plugin ABI 49) port and `libr4d_qwen4moe` delta cleanup (PRs #219, #220):**
+  - Upgraded CMake (`find_package(radiance 49 REQUIRED)`, `ktq_require_abi49()`), standalone `libr4d_*` builds, ABI claim/host tests, Forgejo CI, Dockerfiles, and helper script defaults to target unmodified stock Radiance `v2.7.0` (Plugin ABI 49).
+  - Adapted `common/ktq_arch/rad_block_moe_q_ktq.h` to ABI 49's 5-argument `CalibExperts::write`, simplified `plugins/qwen4_ktq/rad_qsa_ktq.h` to delegate `qsa_work_bkey_tail` to stock `v2.7.0` `QsaIndexer::op_wpt`, and aligned `libr4d_hy4flash` `mla_project_kv` operand names (`rad-schemas`: `381` shared ops, `0` disagree).
+  - Pruned `libr4d_qwen4moe.so` (`0.4.0`, PR #220, `-1,530` lines) to a 100% pure OOT delta (`5` schemas, `7` kernel rows, `0` stock overrides), removing the DFlash2 fused conv, `qsa_work_bkey_tail`, and standalone `hc_write`/`hc_read`/`hc_write_read` duplicates now natively merged into stock `v2.7.0` `libr4d.so`.
+
+### Added
+- **`libr4d_bailing.so` RDNA 4 BF16 WMMA MLA prefill expansion plugin (PR #208, Closes #206):**
+  - Added standalone RDNA 4 (`gfx1201`) kernel plugin `plugins/libr4d_bailing` implementing BF16 WMMA `mla_expand_paged` and `mla_expand_rows` (`0` VGPR/SGPR spills, `0` private scratch, level-2 ABI chaining), lifting Ling-3.0-flash-Sante long-context prefill by up to `2.38x` at `116k` context (`848 -> 2,021 tok/s`, `144.47s -> 60.59s`).
+- **`qwen4_ktq` Radiance MTP parity (PR #211, Closes #200):**
+  - Ported 2-bit `DraftHeadQ2`, coupled draft walk (`--draft-coupling on`), and `i8a8h` `blk.40` parity for Qwen 4 native MTP.
+- **PR label CI gate (PR #197):** Added `.forgejo/workflows/pr-labels.yml` requiring at least one type label on pull requests.
+
+### Performance
+- **`ktqi` and `qwen35_ktq` Pass 6: TP2+ head split, FV-A3, and decode-band AQ (PR #166, Closes #165):**
+  - Split the replicated R16 `lm_head` over ranks at TP2+ (`exact`), added FV-A3 last-layer prefill elision for `qwen35_ktq` dense (`8k x1.018` / `32k x1.023` TP1, `8k x1.011` / `32k x1.019` TP2), tuned the decode-band RMSNorm AQ site to one wave per `(block, plane)`, and extended `test_aq --bench` to decode-band and 2048-row GB/s timings.
+- **`ktqi` and `gemma4_ktq` RDNA 4 optimizations and AQ v10 sandwich norm fusion (PRs #212, #213, #214, #215; Closes #198, #199, #201, #202):**
+  - Bumped `KTQI_IFACE_VERSION = 10` and fused Gemma 4's post-attention/FFN sandwich norm and `layer_scalar` directly into `ktqi_actq`, unlocking `aq_gu`, `mad_gemv`, and `psplit`.
+  - Dropped redundant KTQ prefetches, fused `wht6`/TP4 junctions and layer 59 tail, enabled `h512` chaining, added FV-A3 last-layer prefill elision and `int8_verify` wiring, and fused Assistant Head junctions.
+- **`bailing_ktq` and `ktqi` 512-expert MoE prefill optimizations (PRs #209, #218; Closes #205, #207):**
+  - Fixed `a8g128` + `ar_rmsnorm` coexistence, enabled `int8_verify`, L0-L1 ARN, shared-expert AQ, and KDA prefetch, and updated Ling TP2 serving docs/recipes.
+  - Restricted `moe_auto_pick()`'s `T <= KTQI_MOE_DOT_ROWS * n_expert` decode-density guard to `!is_prefill`, routing 512-expert MoE prefill `M = 65..128` directly to `KTQI_MOE_MODE_I8` (`M = 96` `-28.1%`..`-33.2%`, `M = 128` `-28.5%`..`-33.4%` with `M <= 64` decode and 128/256-expert models unchanged).
+- **`ricursive_ktq` and `libr4d_ricursive` wave-2 optimizations (PRs #196, #210; Closes #187, #204):**
+  - Consolidated DFlash2 into the shared header with MXFP4 conv/actq fusions and BF16 rerank, fixed the SWA interior fast path, raised `libr4d_ricursive` chain cap to `64`, enabled `int8_verify`, clamped weight prefetch, raised `ktqi` A8 chunk cap to `208 MiB`, and added fused `swiglu_clamped` pre-op to `ktqi_actq`.
+
+### Fixed
+- **`bailing_ktq` MTP `op_prev` capacity (PR #219):** Declared `BailingMtpKtq::op_prev` `gather_rows` up to `g.max_tok` instead of `head_max`, fixing an abort on prompts longer than `head_max` (`32` tokens) with MTP enabled, with serving-geometry regression coverage.
+- **`gemma4_ktq` head edge cases (PR #213, Closes #202):** Honored `draft_head_off` and guarded `T <= 0`.
+- **`ricursive_ktq`, `libr4d_ricursive`, and tooling hardening (PRs #193, #194, #195; Closes #186, #188, #189, #190, #191, #192):** Honored `draft_head_off`, allowed `draft_coupling` to override `draft_tree`, preserved NaNs in `r4d_f2bf`, fixed `valres_lerp` aliasing, `rank >= 3` contiguity, `attn` `max_blocks` divide-by-zero, KFD parsing, GCC host warnings, and Ricursive recipe stems/audit scripts.
+
+### Verified
+- Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.7.0` SDK (Plugin ABI 49, `gfx1201`): `209/209` targets, `33/33` host unit and ABI 49 claim tests (including `76/76` Python tool tests), `10/10` isolated per-plugin `Release` builds PASS, `13/13` OOT + `57` stock plugins active via `rad-info --plugins` in unmodified `stilldeadcode/radiance:2.7.0`, `rad-schemas` `381` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,377` chained kernels (`1,287` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch` `1,698` kernels across all 4 pure OOT kernel plugins (`ktqi.so` `1,535`, `libr4d_bailing.so` `7`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`; `0` spills, `0` private scratch), `tools/validate_ci_configs.py`, and `tools/lint_repo.py` (`0` errors) PASS.
+- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all `5` compiled `gfx1201` kernel libraries (`ktqi.so`, `libr4d_bailing.so`, `libr4d_qwen4moe.so`, `libr4d_ricursive.so`, `libr4d_hy4flash.so`): `45` unique `gfx1201` objects, `3,005/3,005` kernels fully decoded (`100.0%`, `56,045,556` bytes), `0` ISA errors.
+- Live R9700 (`gfx1201`) GPU CTests (`ctest -L gpu`): `13/13` PASS (`370.44 s`, including `ktqi_gpu_test`, `ktqi_twopass`, `ktqi_twopass_nofuse`, `ktqi_ks`, `ktqi_r16`, `ktqi_aq`, `ktqi_rerank`, `ktqi_moe`, `embed_ktqi_gpu_test`, `libr4d_bailing_gpu_test`, `libr4d_hy4flash_gpu_test`, `libr4d_ricursive_gpu_test`, `libr4d_qwen4moe_gpu_test`) plus explicit `test_aq` `429/429` checks PASS (`0` failures across dense, `psplit`, `swiglu_clamped`, and Gemma 4 sandwich norm).
+- Packaging and offline Docker smoke (`tools/package_release.sh` + `tools/smoke_docker_oot.sh --tarball`) against unmodified `stilldeadcode/radiance:2.7.0`: `radiance-ktq-ktq-2.7.0-r0.6.3-linux-x86_64-gfx1201.tar.gz` (`48 MiB`, `sha256sum -c` OK), bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `13` OOT plugins active, stock retained, `381` shared / `0` schema disagreements, `radiance --help` OK).
+- Live 2x R9700 (`230 W` cap, TP2 `exact`, `bf16` KV) serving and KLD on unmodified `stilldeadcode/radiance:2.7.0`:
+  - **Ling-3.0-flash-Sante `m350` (`54.73 GiB`, MTP-3 + `draft-coupling: on`, `max-model-len: 131072`, `libr4d_bailing` + `a8g128`):** `c=1` `202.5 tok/s`, `c=4` `459.8 tok/s`, `c=8` `706.7 tok/s` (`+6.8%`), `pp2k` `4,592 -> 5,655 tok/s` (`+23.2%`), `pp8k` `3,972 -> 5,589 tok/s` (`+40.7%`), `pp16k` `3,183 -> 5,042 tok/s` (`+58.4%`), `pp32k` `2,253 -> 4,115 tok/s` (`+82.6%`), `pp64k` `1,349 -> 2,907 tok/s` (`+115.6%` / `2.16x`), `pp116k` (`122,451` tok) `848 -> 2,021 tok/s` (`+138.4%` / `2.38x`); full-vocab `wikitext-2` KLD (`25,500` positions vs HF BF16/FP32 ref, `ref_ppl=3.9168`): mean `0.02875` (`max 1.362`, `top-1 93.51%`, `ppl 4.0168`) vs `0.02908` without `a8g128`.
+  - **Ling 3.1 Air VL `K4.0` (`60.5 GiB`, `host-pool-mib: 16384`, 3-run mirrored A/B, `6/6` bit-exact):** `c=1` `126.1 -> 133.1 tok/s` (`+5.6%`), `c=4` `326.9 -> 347.7 tok/s` (`+6.4%`), `c=8` `477.7 -> 494.7 tok/s` (`+3.5%`), `pp2k` `4,577 -> 5,793 tok/s` (`+26.6%`), `pp8k` `4,370 -> 6,136 tok/s` (`+40.4%`), `pp24k` `2,647 -> 5,622 tok/s` (`+112.4%` / `2.12x`).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): `ktqi` and `qwen35_ktq` Pass 6 optimizations (PR #166, 10 commits: TP2+ replicated R16 `lm_head` split, FV-A3 last-layer prefill elision, decode-band RMSNorm AQ producer optimization, and `test_aq --bench` decode-band + 2048-row GB/s benchmark).
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.7.0` (ABI 49) port and `libr4d_qwen4moe` pure-delta cleanup (PRs #219, #220), `libr4d_bailing` BF16 WMMA MLA prefill plugin and `bailing_ktq`/`ktqi` 512-expert MoE prefill + MTP fixes (PRs #208, #209, #218, #219), Gemma 4 AQ v10 sandwich norm fusion and optimizations (PRs #212, #213, #214, #215), Ricursive / `libr4d_ricursive` hardening and wave-2 optimizations (PRs #193, #194, #195, #196, #210), Qwen 4 MTP parity (PR #211), PR label CI gate (PR #197), and release verification.
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.6.0-r0.6.2...ktq-2.7.0-r0.6.3
+
 ## ktq-2.6.0-r0.6.2 (2026-12-07)
 
 > **Patch release note (Radiance `v2.6.0` / Plugin ABI 48):** Targets unmodified stock `stilldeadcode/radiance:2.6.0` (Plugin ABI 48) with `radiance-ktq-ktq-2.6.0-r0.6.2-linux-x86_64-gfx1201.tar.gz` tarballs.
