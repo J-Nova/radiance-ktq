@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 49 exports for libr4d_qwen4moe.
  *
- * RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.6.0:
+ * Pure RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.7.0.
+ * Stock Radiance v2.7.0 libr4d.so natively serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
+ * qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read, hc_write_read).
+ * This plugin exports only ops absent from stock v2.7.0:
  *   - qsa_score_bf16_h16:              16-head QSA indexer block score (heads 9..16)
- *   - dflash_conv_had_quant_i8g_bf16:  fused DFlash2 prepare conv + FWHT128 + i8g quant
- *   - dflash_conv_add_rmsnorm_bf16:    fused DFlash2 finish conv + residual add + RMSNorm
- *   - qsa_work_bkey_tail_bf16:         fused Qwen4 QSA work + block_key + bounded tail store
- *   - hc_write_bf16_chain / hc_read_bf16_chain:
- *       chained 100% lossless BF16 HyperConn rows outranking stock unchained BF16 HC on M <= 64
- *   - hc_write_read_bf16 / gather_hc_write_bf16 / gather_hc_write_read_bf16:
- *       chained TP1 100% lossless BF16 HyperConn junctions
+ *   - gather_hc_write_bf16 / gather_hc_write_read_bf16:
+ *       chained TP1 100% lossless BF16 HyperConn MoE-gather junctions
  *   - ar_hc_write_read_bf16[_host] / ar_gather_hc_write_read_bf16[_host]:
  *       chained TP2 exact-wire 100% lossless BF16 HyperConn junctions (P2P + host mailbox)
  *
@@ -58,127 +56,6 @@ static const RadOperandSpec oQsaScore[] = {
     { "cu",    RAD_OPD_IN,  0 },
     { "nc",    RAD_OPD_IN,  0 },
     { "score", RAD_OPD_OUT, 0 },
-};
-
-static const RadParamSpec pDflashConvHadQuantI8g[] = {
-    P_INT("T"),
-    P_INT("hidden_size"),
-    P_INT("taps"),
-    P_INT("group_size"),
-    P_INT("NG"),
-    P_INT("block_size"),
-    P_INT("group"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oDflashConvHadQuantI8g[] = {
-    { "x",     RAD_OPD_IN,     0 },
-    { "delta", RAD_OPD_IN,     0 },
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "q",     RAD_OPD_OUT,    0 },
-    { "scale", RAD_OPD_OUT,    0 },
-};
-
-static const RadParamSpec pDflashConvAddRmsNorm[] = {
-    P_INT("T"),
-    P_INT("hidden_size"),
-    P_INT("taps"),
-    P_INT("group_size"),
-    P_INT("NG"),
-    P_INT("block_size"),
-    P_F64("eps"),
-    P_STR("dtype"),
-    P_F64O("wadd"),
-    P_F64O("mult"),
-};
-static const RadOperandSpec oDflashConvAddRmsNorm[] = {
-    { "src",   RAD_OPD_IN,     0 },
-    { "delta", RAD_OPD_IN,     0 },
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "x",     RAD_OPD_INOUT,  0 },
-    { "w",     RAD_OPD_WEIGHT, 0 },
-    { "y",     RAD_OPD_OUT,    0 },
-};
-
-static const RadParamSpec pQsaWorkBkeyTail[] = {
-    P_INT("M"),
-    P_INT("n"),
-    P_INT("ratio"),
-    P_INT("ring"),
-    P_INT("seqs"),
-    { "work", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_CAPACITY },
-    P_INT("rotary_dim"),
-    P_F64("eps"),
-    P_F64("theta"),
-    P_F64O("scale"),
-    P_F64O("wadd"),
-    P_STR("dtype"),
-    P_STRO("mode"),
-    P_STRO("sections"),
-    P_F64O("yarn_factor"),
-    P_F64O("yarn_low"),
-    P_F64O("yarn_high"),
-    P_F64O("yarn_magnitude"),
-};
-static const RadOperandSpec oQsaWorkBkeyTail[] = {
-    { "k",     RAD_OPD_IN,     0 },
-    { "pos",   RAD_OPD_IN,     0 },
-    { "cu",    RAD_OPD_IN,     0 },
-    { "state", RAD_OPD_INOUT,  0 },
-    { "sidx",  RAD_OPD_IN,     0 },
-    { "bt",    RAD_OPD_IN,     0 },
-    { "w",     RAD_OPD_WEIGHT, 0 },
-    { "rope",  RAD_OPD_IN,     1 },
-    { "page",  RAD_OPD_OUT,    0 },
-    { "bpos",  RAD_OPD_OUT,    0 },
-    { "nc",    RAD_OPD_OUT,    0 },
-    { "cache", RAD_OPD_INOUT,  0 },
-};
-
-static const RadParamSpec pHcWrite[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_STR("dtype"),
-};
-static const RadOperandSpec oHcWrite[] = {
-    { "y",   RAD_OPD_IN, 0 },
-    { "inj", RAD_OPD_IN, 0 },
-    { "h",   RAD_OPD_INOUT, 0 },
-};
-
-static const RadParamSpec pHcRead[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix"),
-};
-static const RadOperandSpec oHcRead[] = {
-    { "h",        RAD_OPD_IN,     0 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "mix_down", RAD_OPD_WEIGHT, 0 },
-    { "mix_up",   RAD_OPD_WEIGHT, 0 },
-    { "inject_w", RAD_OPD_WEIGHT, 1 },
-    { "x",        RAD_OPD_OUT,    0 },
-    { "inj",      RAD_OPD_OUT,    1 },
-    { "q",        RAD_OPD_OUT,    1 },
-    { "scale",    RAD_OPD_OUT,    1 },
-    { "rq",       RAD_OPD_OUT,    1 },
-    { "rscale",   RAD_OPD_OUT,    1 },
-};
-
-/* Exact match to stock Radiance v2.6.0 hc_write_read (kRadSp_102 + kRadSo_295, 12 operands). */
-static const RadParamSpec pHcWriteRead[] = {
-    P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix"),
-};
-static const RadOperandSpec oHcWriteRead[] = {
-    { "h",        RAD_OPD_INOUT,  0 },
-    { "w",        RAD_OPD_WEIGHT, 0 },
-    { "mix_down", RAD_OPD_WEIGHT, 0 },
-    { "mix_up",   RAD_OPD_WEIGHT, 0 },
-    { "inject_w", RAD_OPD_WEIGHT, 1 },
-    { "x",        RAD_OPD_INOUT,  0 },
-    { "inj",      RAD_OPD_OUT,    1 },
-    { "q",        RAD_OPD_OUT,    1 },
-    { "scale",    RAD_OPD_OUT,    1 },
-    { "rq",       RAD_OPD_OUT,    1 },
-    { "rscale",   RAD_OPD_OUT,    1 },
-    { "inj_prev", RAD_OPD_IN,     0 },
 };
 
 static const RadParamSpec pGatherHcWrite[] = {
@@ -271,24 +148,6 @@ static const RadOperandSpec oArGatherHcWriteRead[] = {
 static const RadOpSchema kSchemas[] = {
     SCHEMA("qsa_score", pQsaScore, oQsaScore,
            "QSA indexer block score: sum over heads of relu(q . bk) / sqrt(n)"),
-    SCHEMA("dflash_conv_had_quant_i8g", pDflashConvHadQuantI8g, oDflashConvHadQuantI8g,
-           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + 128-wide FWHT + "
-           "symmetric int8 per-group quantization (group 128 or 256). Byte-identical to "
-           "dflash_conv followed by had_quant_act_i8g."),
-    SCHEMA("dflash_conv_add_rmsnorm", pDflashConvAddRmsNorm, oDflashConvAddRmsNorm,
-           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + in-place residual "
-           "add x = bf16(x + h2) + RMSNorm y = bf16(x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult). "
-           "Byte-identical to dflash_conv followed by add_rmsnorm; src, x, and y must not alias."),
-    SCHEMA("qsa_work_bkey_tail", pQsaWorkBkeyTail, oQsaWorkBkeyTail,
-           "Fused Qwen4 QSA key side: qsa_work + qsa_block_key (mean -> BF16, RMSNorm with "
-           "w + wadd -> BF16, NeoX/M-RoPE/IM-RoPE with optional YaRN) + bounded qsa_tail_store "
-           "for sequences with t1 - t0 <= ring - ratio + 1."),
-    SCHEMA("hc_write", pHcWrite, oHcWrite,
-           "HyperConn write half: h[s] += inj[s] * y in place over hc streams"),
-    SCHEMA("hc_read", pHcRead, oHcRead,
-           "HyperConn read half: grouped RMSNorm, low-rank BF16 mixer, stream mean, optional inject and quant"),
-    SCHEMA("hc_write_read", pHcWriteRead, oHcWriteRead,
-           "Fused BF16 HyperConn write-read junction: hc_write -> BF16 round+store h -> next hc_read"),
     SCHEMA("gather_hc_write", pGatherHcWrite, oGatherHcWrite,
            "TP1 fused MoE gather (+ optional shared arm) and HyperConn write into h"),
     SCHEMA("gather_hc_write_read", pGatherHcWriteRead, oGatherHcWriteRead,
@@ -305,45 +164,6 @@ static const RadConstraint cQsaScoreH16[] = {
     C_DIV("n", 32), C_GE("n", 32), C_LE("n", 256),
     C_GE("heads", 9), C_LE("heads", 16),
     C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cDflashConvHadQuantI8g[] = {
-    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
-    C_GE("taps", 2), C_LE("taps", 4),
-    C_DIV("group_size", 4), C_GE("group_size", 4), C_LE("group_size", 128),
-    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cDflashConvAddRmsNorm[] = {
-    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
-    C_GE("taps", 2), C_LE("taps", 4),
-    C_GE("group_size", 1), C_LE("group_size", 256),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cQsaWorkBkeyTail[] = {
-    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 256),
-    C_GE("ratio", 4), C_LE("ratio", 4),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cHcWriteChain[] = {
-    C_GE("M", 1), C_LE("M", 64),
-    C_GE("n", 1), C_LE("n", 16384),
-    C_GE("hc", 2), C_LE("hc", 8),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cHcReadChain[] = {
-    C_GE("M", 1), C_LE("M", 64),
-    C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
-    C_GE("hc", 2), C_LE("hc", 8),
-    C_GE("lowrank", 1),
-    C_LE("group", 128),
-    C_LE("inject", 1),
-    C_IN("dtype", "bf16"),
-    C_IN("mix", "bf16"),
 };
 
 static const RadConstraint cGatherHcWrite[] = {
@@ -433,57 +253,6 @@ static const RadKernelInfo kKernels[] = {
       ROW(cQsaScoreH16), NOTUNE,
       nullptr, nullptr, r4d_rad_qsa_score_h16, nullptr, nullptr, nullptr,
       r4d_shape_qsa_score },
-    { "dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
-      "Fused DFlash2 prepare conv + 128-wide FWHT + symmetric int8 activation quantization",
-      "hidden_size multiple of 128, taps 2 or 4, pow2 group_size 4..128, quant group 128 or 256",
-      "bf16 x/delta/base in, int8 codes and f32 per-group scales out",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cDflashConvHadQuantI8g), NOTUNE,
-      nullptr, nullptr, r4d_rad_dflash_conv_had_quant_i8g, nullptr, nullptr, nullptr,
-      r4d_shape_dflash_conv_had_quant_i8g },
-    { "dflash_conv_add_rmsnorm_bf16", "dflash_conv_add_rmsnorm", "dflash",
-      "Fused DFlash2 finish conv + in-place residual add + RMSNorm",
-      "hidden_size multiple of 32, taps 2 or 4, pow2 group_size 1..256, disjoint src/x/y",
-      "bf16 src/delta/base in, bf16 x inout, f32/bf16 w in, bf16 y out",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cDflashConvAddRmsNorm), NOTUNE,
-      nullptr, nullptr, r4d_rad_dflash_conv_add_rmsnorm, nullptr, nullptr, nullptr,
-      r4d_shape_dflash_conv_add_rmsnorm },
-    { "qsa_work_bkey_tail_bf16", "qsa_work_bkey_tail", "attn",
-      "Fused Qwen4 QSA indexer key side: work list, mean/RMSNorm/RoPE block key, and bounded tail store",
-      "n 128 or 256, ratio 4, even rotary_dim <= n, mode neox/mrope/imrope, optional YaRN",
-      "bf16 raw keys and tail state, f32/bf16 k_norm gain, i32 tables, bf16 block-key cache",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cQsaWorkBkeyTail), NOTUNE,
-      nullptr, nullptr, r4d_rad_qsa_work_bkey_tail, nullptr, nullptr, nullptr,
-      r4d_shape_qsa_work_bkey_tail },
-
-    { "hc_write_bf16_chain", "hc_write", "norm",
-      "Chained BF16 HyperConn write: h[s] += inj[s] * y in place across hc streams",
-      "M <= 64, n up to 16384, hc 2..8",
-      "bf16 y, inj, and h; f32 product/add with BF16 round",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_HC_CHAIN,
-      ROW(cHcWriteChain), NOTUNE,
-      nullptr, nullptr, r4d_rad_hc_write, nullptr, nullptr, nullptr,
-      r4d_shape_hc_write },
-
-    { "hc_read_bf16_chain", "hc_read", "norm",
-      "Chained 100% BF16 HyperConn read: grouped RMSNorm, BF16 low-rank mixer, stream mean, optional inject and quant",
-      "M <= 64, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
-      "bf16 h and mixing weights, f32 norm gain, bf16 x and inj, optional fp8/i8 plain and rotated codes",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_HC_CHAIN,
-      ROW(cHcReadChain), NOTUNE,
-      nullptr, nullptr, r4d_rad_hc_read, r4d_rad_hc_read_scratch, nullptr, nullptr,
-      r4d_shape_hc_read },
-
-    { "hc_write_read_bf16", "hc_write_read", "norm",
-      "Chained TP1 fused BF16 HyperConn write-read junction: hc_write -> BF16 round+store h -> next hc_read",
-      "M <= 64, n multiple of 128 up to 7552, hc 2..8, mix=bf16",
-      "bf16 residual stream, mixing weights, inputs and outputs; f32 norm gain; optional fp8/i8 codes",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cHcReadChain), NOTUNE,
-      nullptr, nullptr, r4d_rad_hc_write_read, r4d_rad_hc_read_scratch, nullptr, nullptr,
-      r4d_shape_hc_write_read },
 
     { "gather_hc_write_bf16", "gather_hc_write", "norm",
       "Chained TP1 fused MoE gather (+ optional sigmoid shared arm) and HyperConn write",
@@ -550,8 +319,8 @@ int          r4d_dispatch_cap = 0;
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_qwen4moe",
-    "0.3.0",
-    "RDNA4 (gfx1201) Qwen4 kernels: QSA score h16, QSA work/bkey/tail, DFlash2 fused conv, and chained BF16 HC junctions",
+    "0.4.0",
+    "RDNA4 (gfx1201) Qwen4 delta kernels: QSA score h16 and chained TP1/TP2 BF16 HyperConn junctions",
     "gfx1201",
 };
 

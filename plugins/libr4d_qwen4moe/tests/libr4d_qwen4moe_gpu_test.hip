@@ -1602,23 +1602,16 @@ int main(int argc, char** argv) {
     };
 
     const int n = kc ? kc() : 0;
-    check(n == 13, "13 kernel rows exported");
+    check(n == 7, "7 kernel rows exported");
     for (int i = 0; i < n; ++i) check(ch(i) == 2, "rad_kernel_chain == 2");
 
     const RadKernelInfo* qsa_h16 = find_k("qsa_score_bf16_h16");
-    const RadKernelInfo* dfcq    = find_k("dflash_conv_had_quant_i8g_bf16");
-    const RadKernelInfo* dfcan   = find_k("dflash_conv_add_rmsnorm_bf16");
-    const RadKernelInfo* qbt     = find_k("qsa_work_bkey_tail_bf16");
-    const RadKernelInfo* k_hcw   = find_k("hc_write_bf16_chain");
-    const RadKernelInfo* k_hcr   = find_k("hc_read_bf16_chain");
-    const RadKernelInfo* k_wr    = find_k("hc_write_read_bf16");
     const RadKernelInfo* k_gw    = find_k("gather_hc_write_bf16");
     const RadKernelInfo* k_gwr   = find_k("gather_hc_write_read_bf16");
     const RadKernelInfo* k_arwr  = find_k("ar_hc_write_read_bf16");
     const RadKernelInfo* k_arwrh = find_k("ar_hc_write_read_bf16_host");
-    check(qsa_h16 && dfcq && dfcan && qbt && k_hcw && k_hcr && k_wr && k_gw && k_gwr &&
-          k_arwr && k_arwrh,
-          "all single-rank and AR kernels resolved");
+    check(qsa_h16 && k_gw && k_gwr && k_arwr && k_arwrh,
+          "all pure delta single-rank and AR kernels resolved");
 
     if (qsa_h16) {
         std::printf("[GPU] qsa_score_bf16_h16 parity & chain suite...\n");
@@ -1629,70 +1622,6 @@ int main(int argc, char** argv) {
         run_qsa_case(qsa_h16, "M65_H13_n192_kvec2",    13, 192, 40, 32, { 31, 34 },     { 40, 21 },       0, 0, 0, 0);
         run_qsa_case(qsa_h16, "M128_H16_n256_wide",    16, 256, 72, 64, { 40, 44, 44 }, { 72, 55, 68 },   0, 0, 0, 0);
         test_qsa_score_refusals(qsa_h16);
-    }
-
-    if (dfcq) {
-        std::printf("[GPU] dflash_conv_had_quant_i8g_bf16 parity & chain suite...\n");
-        run_dfcq_case(dfcq, "qwen4_T8_H2048_t2_b8_g128",   8, 2048, 2, 16,  8, 128, false);
-        run_dfcq_case(dfcq, "qwen4_T16_H2048_t2_b4_lo",   16, 2048, 2, 16,  4, 128, false);
-        run_dfcq_case(dfcq, "qwen4_T64_H2048_t2_b8_g128", 64, 2048, 2, 16,  8, 128, false);
-        run_dfcq_case(dfcq, "wide_T16_H512_t2_b8_g256",   16,  512, 2, 16,  8, 256, false);
-        run_dfcq_case(dfcq, "taps4_T32_H512_t4_b8_g128",  32,  512, 4, 16,  8, 128, false);
-        run_dfcq_case(dfcq, "zero_row_T9_H256_t2_b8",      9,  256, 2, 16,  8, 128, true);
-        test_dfcq_refusals(dfcq);
-    }
-
-    if (dfcan) {
-        std::printf("[GPU] dflash_conv_add_rmsnorm_bf16 parity & chain suite...\n");
-        run_dfcan_case(dfcan, "thr1024_T8_H2048_t2_b8",    8, 2048, 2, 16, 8, 1e-6f, 0.0f, 1.0f,  false);
-        run_dfcan_case(dfcan, "thr1024_T16_H2048_t2_b4",  16, 2048, 2, 16, 4, 1e-6f, 1.0f, 0.75f, false);
-        run_dfcan_case(dfcan, "thr512_T40_H2048_t2_b8",   40, 2048, 2, 16, 8, 1e-6f, 0.0f, 1.0f,  true);
-        run_dfcan_case(dfcan, "thr256_T80_H2048_t2_b8",   80, 2048, 2, 16, 8, 1e-6f, 0.0f, 1.0f,  false);
-        run_dfcan_case(dfcan, "taps4_T12_H512_t4_b4",     12,  512, 4, 16, 4, 1e-6f, 0.0f, 1.0f,  false);
-        test_dfcan_refusals(dfcan);
-    }
-
-    if (qbt) {
-        std::printf("[GPU] qsa_work_bkey_tail_bf16 parity & chain suite...\n");
-        RadYarn no_yarn{};
-        RadYarn with_yarn{ 2.0f, 8.0f, 24.0f, 1.07f };
-        run_qbt_case(qbt, "decode_straddle_n128_neox",  128, 64, 11, { 7 },        { 1 },      2, 32, "neox",   "",         false, 1.0f, 1.0f, no_yarn,   true);
-        run_qbt_case(qbt, "verify_T8_n128_neox_r5",     128, 64, 11, { 5 },        { 8 },      4, 32, "neox",   "",         false, 1.0f, 1.0f, no_yarn,   true);
-        run_qbt_case(qbt, "multi_seq_n128_imrope",      128, 64, 11, { 3, 6, 12 }, { 4, 3, 5 },6, 48, "imrope", "11 11 10", true,  1.0f, 1.0f, no_yarn,   true);
-        run_qbt_case(qbt, "dense_n256_mrope_yarn",      256, 64, 11, { 2, 9 },     { 6, 5 },   6, 48, "mrope",  "11 11 10", true,  1.0f, 1.0f, with_yarn, false);
-        run_qbt_case(qbt, "wide_W20_gpw4_alias_guard",  128, 64, 11, { 2, 6 },     { 10, 4 }, 20, 64, "neox",   "",         false, 1.0f, 1.0f, no_yarn,   true);
-        test_qbt_refusals(qbt);
-    }
-
-    if (k_hcw) {
-        std::printf("[GPU] hc_write_bf16_chain parity & chain suite...\n");
-        run_hc_write_case(k_hcw, "hcw_M1_n2048_hc4",  1, 2048, 4);
-        run_hc_write_case(k_hcw, "hcw_M8_n2048_hc4",  8, 2048, 4);
-        run_hc_write_case(k_hcw, "hcw_M32_n128_hc4", 32,  128, 4);
-        run_hc_write_case(k_hcw, "hcw_M64_n2048_hc4", 64, 2048, 4);
-    }
-
-    if (k_hcr) {
-        std::printf("[GPU] hc_read_bf16_chain parity & chain suite (per-row + WMMA tiled)...\n");
-        run_hc_read_case(k_hcr, "hcr_M1_n2048_lr320_bf16",      1, 2048, 4, 320, 1,   0, 0);
-        run_hc_read_case(k_hcr, "hcr_M4_n2048_lr256_mixer",     4, 2048, 4, 256, 0,   0, 0);
-        run_hc_read_case(k_hcr, "hcr_M8_n2048_lr320_i8rot",     8, 2048, 4, 320, 1, 128, 1);
-        run_hc_read_case(k_hcr, "hcr_M16_n2048_lr320_wmma",    16, 2048, 4, 320, 1, 128, 1);
-        run_hc_read_case(k_hcr, "hcr_M32_n2048_lr320_wmma",    32, 2048, 4, 320, 1,   0, 0);
-        run_hc_read_case(k_hcr, "hcr_M32_n128_lr256_i8plain",  32,  128, 4, 256, 1, 128, 0);
-        run_hc_read_case(k_hcr, "hcr_M48_n2048_lr320_wmma48",  48, 2048, 4, 320, 1, 128, 1);
-        run_hc_read_case(k_hcr, "hcr_M64_n2048_lr320_wmma64",  64, 2048, 4, 320, 1, 128, 0);
-    }
-
-    if (k_wr) {
-        std::printf("[GPU] hc_write_read_bf16 junction parity & chain suite...\n");
-        run_hc_write_read_case(k_wr, "hcwr_M1_n2048_lr320_aw",      1, 2048, 4, 320, 1,   0, 0, false);
-        run_hc_write_read_case(k_wr, "hcwr_M8_n2048_lr320_aw_rot",  8, 2048, 4, 320, 1, 128, 1, false);
-        run_hc_write_read_case(k_wr, "hcwr_M8_n2048_lr320_alias",   8, 2048, 4, 320, 1, 128, 1, true);
-        run_hc_write_read_case(k_wr, "hcwr_M4_n2048_lr256_mixer",   4, 2048, 4, 256, 0,   0, 0, false);
-        run_hc_write_read_case(k_wr, "hcwr_M16_n2048_lr320_wmma",  16, 2048, 4, 320, 1,   0, 0, false);
-        run_hc_write_read_case(k_wr, "hcwr_M32_n2048_lr320_wmma",  32, 2048, 4, 320, 1, 128, 1, false);
-        run_hc_write_read_case(k_wr, "hcwr_M64_n2048_lr320_wmma",  64, 2048, 4, 320, 1,   0, 0, false);
     }
 
     if (k_gw || k_gwr) {

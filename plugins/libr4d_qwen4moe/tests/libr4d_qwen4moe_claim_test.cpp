@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_qwen4moe.so. */
+/* libr4d_qwen4moe_claim_test.cpp -- verify ABI 49 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -46,27 +46,24 @@ void claims(const std::string& so) {
     check(info != nullptr && info->name != nullptr &&
           std::strcmp(info->name, "libr4d_qwen4moe") == 0, "name == libr4d_qwen4moe");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn != nullptr && sc_fn() == 11, "rad_kernel_schema_count == 11");
+    check(sc_fn != nullptr && sc_fn() == 5, "rad_kernel_schema_count == 5");
     if (sc_fn && sa_fn) {
-        bool saw_hwr_schema = false;
         for (int i = 0; i < sc_fn(); ++i) {
             const RadOpSchema* s = sa_fn(i);
-            if (!s || !s->op || std::strcmp(s->op, "hc_write_read") != 0) continue;
-            saw_hwr_schema = true;
-            check(s->n_params == 11 && s->n_operands == 12,
-                  "hc_write_read schema matches v2.6.0 (11 params, 12 operands)");
-            check(s->n_operands == 12 &&
-                  std::strcmp(s->operands[0].name, "h") == 0 &&
-                  std::strcmp(s->operands[5].name, "x") == 0 &&
-                  std::strcmp(s->operands[11].name, "inj_prev") == 0,
-                  "hc_write_read operands match kRadSo_295 order");
+            check(s != nullptr && s->op != nullptr, "schema valid");
+            if (!s || !s->op) continue;
+            check(std::strcmp(s->op, "hc_write") != 0 &&
+                  std::strcmp(s->op, "hc_read") != 0 &&
+                  std::strcmp(s->op, "hc_write_read") != 0 &&
+                  std::strcmp(s->op, "qsa_work_bkey_tail") != 0 &&
+                  std::strcmp(s->op, "dflash_conv_had_quant_i8g") != 0 &&
+                  std::strcmp(s->op, "dflash_conv_add_rmsnorm") != 0,
+                  "no stock v2.7.0 op shadowed");
         }
-        check(saw_hwr_schema, "hc_write_read schema exported");
     }
-    check(kc_fn != nullptr && kc_fn() == 13, "rad_kernel_count == 13");
+    check(kc_fn != nullptr && kc_fn() == 7, "rad_kernel_count == 7");
 
-    bool saw_qsa = false, saw_dfcq = false, saw_dfcan = false, saw_qbt = false;
-    bool saw_hcw = false, saw_hcr = false, saw_wr = false;
+    bool saw_qsa = false;
     bool saw_gw = false, saw_gwr = false, saw_ar_wr = false, saw_ar_gwr = false;
 
     if (ka_fn && kc_fn && chn_fn && conc_fn && coll_fn) {
@@ -83,17 +80,10 @@ void claims(const std::string& so) {
             if (is_ar) check(k->init != nullptr && k->fini != nullptr, "AR row has init and fini");
 
             if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) saw_qsa = true;
-            if (std::strcmp(k->name, "dflash_conv_had_quant_i8g_bf16") == 0) saw_dfcq = true;
-            if (std::strcmp(k->name, "dflash_conv_add_rmsnorm_bf16") == 0) saw_dfcan = true;
-            if (std::strcmp(k->name, "qsa_work_bkey_tail_bf16") == 0) saw_qbt = true;
-            if (std::strcmp(k->name, "hc_write_bf16_chain") == 0) {
-                saw_hcw = true;
-                check(k->priority == 60, "hc_write_bf16_chain priority == 60");
-            }
-            if (std::strcmp(k->name, "hc_read_bf16_chain") == 0) {
-                saw_hcr = true;
-                check(k->priority == 60, "hc_read_bf16_chain priority == 60");
-                check(k->scratch != nullptr, "hc_read_bf16_chain has scratch hook");
+            if (std::strcmp(k->name, "gather_hc_write_bf16") == 0) saw_gw = true;
+            if (std::strcmp(k->name, "gather_hc_write_read_bf16") == 0) {
+                saw_gwr = true;
+                check(k->scratch != nullptr, "gather_hc_write_read_bf16 has scratch hook");
                 if (k->scratch) {
                     RadParam ps[] = {
                         RAD_RANGE("M", 1, 64), RAD_INT("n", 2048),
@@ -102,29 +92,14 @@ void claims(const std::string& so) {
                     RadArgs a{ nullptr, 0, ps, 4, nullptr, 0 };
                     const int64_t sb = k->scratch(&a);
                     check(sb >= 64LL * 8192LL * 2LL + 64LL * 320LL * 2LL,
-                          "hc_read_bf16_chain scratch covers M=64 n=2048 hc=4 lowrank=320");
+                          "gather_hc_write_read_bf16 scratch covers M=64 n=2048 hc=4 lowrank=320");
                 }
-            }
-            if (std::strcmp(k->name, "hc_write_read_bf16") == 0) {
-                saw_wr = true;
-                check(k->scratch != nullptr, "hc_write_read_bf16 has scratch hook");
-            }
-            if (std::strcmp(k->name, "gather_hc_write_bf16") == 0) saw_gw = true;
-            if (std::strcmp(k->name, "gather_hc_write_read_bf16") == 0) {
-                saw_gwr = true;
-                check(k->scratch != nullptr, "gather_hc_write_read_bf16 has scratch hook");
             }
             if (std::strcmp(k->name, "ar_hc_write_read_bf16") == 0) saw_ar_wr = true;
             if (std::strcmp(k->name, "ar_gather_hc_write_read_bf16") == 0) saw_ar_gwr = true;
         }
     }
     check(saw_qsa, "saw qsa_score_bf16_h16");
-    check(saw_dfcq, "saw dflash_conv_had_quant_i8g_bf16");
-    check(saw_dfcan, "saw dflash_conv_add_rmsnorm_bf16");
-    check(saw_qbt, "saw qsa_work_bkey_tail_bf16");
-    check(saw_hcw, "saw hc_write_bf16_chain");
-    check(saw_hcr, "saw hc_read_bf16_chain");
-    check(saw_wr, "saw hc_write_read_bf16");
     check(saw_gw, "saw gather_hc_write_bf16");
     check(saw_gwr, "saw gather_hc_write_read_bf16");
     check(saw_ar_wr, "saw ar_hc_write_read_bf16");
