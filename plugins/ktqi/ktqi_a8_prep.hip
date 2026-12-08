@@ -113,13 +113,13 @@ static __device__ __forceinline__ v2u aq_pack4(const unsigned short* h) {
 // One wave's 128 values (lane: features 4 lane .. 4 lane + 3 of block kb) into every consumer's plane of row `row`.
 // Form xb (version 4, ktqi_abi.h): the same q as x 0x01010101 int32, the scale, and the block's two -126 x bias sums
 // (lane l holds k % 16 = 4 (l % 4) .. + 3 of k step l / 4: half l & 1) -- ktqi_mad.hip.h's own quantiser's bytes.
-static __device__ __forceinline__ void aq_planes(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16) {
+// aq_plane: consumer plane i alone (the rmsnorm site's decode band spreads a block's planes over waves).
+static __device__ __forceinline__ void aq_plane(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16, int i) {
   const int nkb = a.K / 128;
   uint8_t* const o = a.out + (size_t)row * a.out_ld;
   float* const so = (float*)(o + (size_t)a.planes * a.K);
   const size_t xbp = (size_t)KTQI_AQ_XB_PLANE_BYTES(a.K);
-#pragma unroll 1
-  for (int i = 0; i < a.planes; i++) {
+  {
     const v2u sv = *(const v2u*)((const _Float16*)a.s[i] + (size_t)kb * 128 + 4 * lane);
     const v2u v = rotate128_math(x, sv, f16, lane);
     float m = 0.0f;   // ktqi_a8_actq_kernel<1>'s fold, step for step (a NaN block included)
@@ -145,6 +145,10 @@ static __device__ __forceinline__ void aq_planes(const KtqiAqArgs& a, v2u x, int
       if (lane == 0) so[i * nkb + kb] = sc;
     }
   }
+}
+static __device__ __forceinline__ void aq_planes(const KtqiAqArgs& a, v2u x, int row, int kb, int lane, bool f16) {
+#pragma unroll 1
+  for (int i = 0; i < a.planes; i++) aq_plane(a, x, row, kb, lane, f16, i);
 }
 
 // none / silu_mul / gelu_mul / mul / sigmoid_mul: one wave a (row, 128-feature block), read once for every consumer.
@@ -265,8 +269,12 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   const float sc = rsqrtf(tot / (float)a.K + a.eps);
   const int nkb = a.K / 128;
   const bool late = rr && gridDim.y > 1;   // xo and h left to the row's last workgroup
+  // a wave's task: block kb with every plane, or with psplit (the decode band) one (block, plane i): plane 0's writes xo / h
+  const int ntask = a.psplit ? nkb * a.planes : nkb;
 #pragma unroll 1
-  for (int kb = (int)blockIdx.y * 8 + wave; kb < nkb; kb += 8 * (int)gridDim.y) {
+  for (int task = (int)blockIdx.y * 8 + wave; task < ntask; task += 8 * (int)gridDim.y) {
+    const int kb = task % nkb, pi = task / nkb;
+    const bool w0 = pi == 0;
     const size_t c = (size_t)kb * 128 + 4 * lane;
     v2u xv = *(const v2u*)(xr + c);
     if (rr) {
@@ -276,7 +284,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
       for (int j = 0; j < 4; j++)
         sv[j] = aq_add((unsigned short)(xv[j >> 1] >> (16 * (j & 1))), (unsigned short)(rv[j >> 1] >> (16 * (j & 1))));
       xv = aq_pack4(sv);
-      if (!late) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
+      if (!late && w0) *(v2u*)((unsigned short*)a.xo + (size_t)row * a.xo_pitch + c) = xv;
     }
     unsigned short hv[4];
 #pragma unroll
@@ -285,8 +293,9 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
       hv[j] = aq_f2bf(aq_bf2f((unsigned short)(xv[j >> 1] >> (16 * (j & 1)))) * sc * (g + a.wadd));
     }
     const v2u x = aq_pack4(hv);
-    if (a.h && !late) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
-    aq_planes(a, x, row, kb, lane, false);
+    if (a.h && !late && w0) *(v2u*)((unsigned short*)a.h + (size_t)row * a.h_pitch + c) = x;
+    if (a.psplit) aq_plane(a, x, row, kb, lane, false, pi);
+    else aq_planes(a, x, row, kb, lane, false);
   }
   if (!late) return;
   // KS's last-arriver scheme (ktqi_nt.hip.h): the arrivals after each workgroup's last read of x and res
@@ -349,6 +358,13 @@ __global__ void __launch_bounds__(256) ktqi_aq_rmsnorm_kernel(KtqiAqArgs a) {
 // speculative verify's 17..128 rows under INT8 VERIFY (one workgroup a row there ran a 3-plane site at ~17 us against the
 // split's ~6; the same sums and order, so the same bytes). From 129 rows (prefill) one workgroup a row fills the card.
 #define KTQI_AQ_SPLIT_MAX_ROWS 128
+// Up to KTQI_AQ_PSPLIT_MAX_ROWS rows (the decode band) a wave takes one (block, plane) instead of a block's every plane:
+// the planes' rotations and folds run side by side (R9700, 1 row, K 5120, kernel time: res + 3 planes 5.63 -> 4.99 us,
+// res + 2 planes 5.26 -> 4.99, 3 planes 4.33 -> 3.66; test_aq --bench). Not where one workgroup takes a row with res: it
+// writes xo block by block, so a block's planes stay in the wave that read x.
+#ifndef KTQI_AQ_PSPLIT_MAX_ROWS
+#define KTQI_AQ_PSPLIT_MAX_ROWS 8
+#endif
 // The residual arrival counters (version 5): KTQI_AQ_SPLIT_MAX_ROWS a (device, stream, xo), zero from module load, reset
 // by each row's last workgroup. Keyed by xo too: the engine may run two launches at once only where their operands do not
 // overlap (rad_kernel_concurrent), so two such launches write two xo.
@@ -383,6 +399,7 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
   KtqiAqArgs q = *a;
   q.rctr = nullptr;
+  q.psplit = 0;
   void* args[] = {&q};
   const bool use_chain = a->chain != 0 && a->M <= KTQI_CHAIN_MAX_M;
   const void* fn;
@@ -417,11 +434,13 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
                      : (const void*)ktqi_aq_rmsnorm_kernel<R4dUnchained>;
       {
         const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
-        grid = dim3(gx, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 + 7) / 8) : 1u);
+        q.psplit = a->M <= KTQI_AQ_PSPLIT_MAX_ROWS && a->planes > 1;
+        grid = dim3(gx, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
       }
       if (a->res && grid.y > 1) {   // no counters (or the test pin KTQI_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (ktqi_pins[KTQI_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = ktqi_aq_rctr_for(stream, a->xo))) grid.y = 1;
       }
+      if (a->res && grid.y == 1) q.psplit = 0;   // one workgroup writes xo block by block: a block's planes in one wave
       break;
     default: return RAD_E_INVAL;
   }

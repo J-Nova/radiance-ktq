@@ -11,7 +11,7 @@ usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [ex
 
 Options:
   --skip-isolated   Run steps 1-5c (full build, host tests, install, rad-info, rad-schemas,
-                    chain ISA audit, recipe compile) and skip step 6 (9 isolated plugin builds).
+                    chain ISA audit, recipe compile) and skip step 6 (10 isolated plugin builds).
   --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
   -h, --help        Show this help message.
 
@@ -147,14 +147,14 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_bailing.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_bailing.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -184,41 +184,44 @@ if [ -x "$PREFIX/bin/rad-info" ]; then
   fi
 fi
 
-if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
-  echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
-  "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/ktqi.so" > "$WORK/schemas.txt"
-  grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' "$WORK/schemas.txt" > "$WORK/ktq_schemas.txt" || true
-  if [ ! -s "$WORK/ktq_schemas.txt" ]; then
-    echo "ERROR: no KTQ schemas registered by rad-schemas" >&2
-    exit 1
-  fi
-  head -n 30 "$WORK/ktq_schemas.txt"
-  SCHEMA_LIBS=("$HOME_OUT/kernels/ktqi.so")
-  if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_hy4flash.so")
-  fi
-  if [ -f "$HOME_OUT/kernels/libr4d_ricursive.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_ricursive.so")
-  fi
-  if [ -f "$HOME_OUT/kernels/libr4d_qwen4moe.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_qwen4moe.so")
-  fi
-  if [ -d "$STOCK_KERNELS" ]; then
-    for stock_so in "$STOCK_KERNELS"/*.so; do
-      [ -f "$stock_so" ] || continue
-      base="$(basename "$stock_so")"
-      if [ "$base" = "ktqi.so" ]; then
-        continue
+if [ -x "$PREFIX/bin/rad-schemas" ]; then
+  SCHEMA_LIBS=()
+  for oot_so in \
+    "$HOME_OUT/kernels/ktqi.so" \
+    "$HOME_OUT/kernels/libr4d_hy4flash.so" \
+    "$HOME_OUT/kernels/libr4d_ricursive.so" \
+    "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
+    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    [ -f "$oot_so" ] && SCHEMA_LIBS+=("$oot_so")
+  done
+  if [ "${#SCHEMA_LIBS[@]}" -gt 0 ]; then
+    echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
+    if [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
+      "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/ktqi.so" > "$WORK/schemas.txt"
+      grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' "$WORK/schemas.txt" > "$WORK/ktq_schemas.txt" || true
+      if [ ! -s "$WORK/ktq_schemas.txt" ]; then
+        echo "ERROR: no KTQ schemas registered by rad-schemas" >&2
+        exit 1
       fi
-      SCHEMA_LIBS+=("$stock_so")
-    done
-  fi
-  if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
-    echo "--- rad-schemas compatibility diff against stock kernels ---"
-    "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}" | tee "$WORK/rad_schemas_diff.txt"
-    if ! grep -q "0 disagree" "$WORK/rad_schemas_diff.txt"; then
-      echo "ERROR: rad-schemas did not report 0 disagree" >&2
-      exit 1
+      head -n 30 "$WORK/ktq_schemas.txt"
+    fi
+    if [ -d "$STOCK_KERNELS" ]; then
+      for stock_so in "$STOCK_KERNELS"/*.so; do
+        [ -f "$stock_so" ] || continue
+        base="$(basename "$stock_so")"
+        if [ "$base" = "ktqi.so" ]; then
+          continue
+        fi
+        SCHEMA_LIBS+=("$stock_so")
+      done
+    fi
+    if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
+      echo "--- rad-schemas compatibility diff against stock kernels ---"
+      "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}" | tee "$WORK/rad_schemas_diff.txt"
+      if ! grep -q "0 disagree" "$WORK/rad_schemas_diff.txt"; then
+        echo "ERROR: rad-schemas did not report 0 disagree" >&2
+        exit 1
+      fi
     fi
   fi
 fi
@@ -227,16 +230,28 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
 fi
-if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
-  if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
-    echo "=== 5d. Verify zero register spills and scratch in pure OOT kernel plugins ==="
-    STRICT_SO=("$HOME_OUT/kernels/ktqi.so")
-    for extra_so in "$HOME_OUT/kernels/libr4d_qwen4moe.so" "$HOME_OUT/kernels/libr4d_ricursive.so"; do
-      [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
-    done
-    python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch
-    if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-      python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+if [ "$EXPECT_HIP" -eq 1 ]; then
+  STRICT_SO=()
+  for extra_so in \
+    "$HOME_OUT/kernels/ktqi.so" \
+    "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
+    "$HOME_OUT/kernels/libr4d_ricursive.so" \
+    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
+  done
+  if [ "${#STRICT_SO[@]}" -gt 0 ] || [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+    if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
+      echo "=== 5d. Verify zero register spills, scratch, and waterfalls in pure OOT kernel plugins ==="
+      if [ "${#STRICT_SO[@]}" -gt 0 ]; then
+        WATERFALL_ARGS=()
+        if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-objdump') else 1)" 2>/dev/null; then
+          WATERFALL_ARGS=(--check-waterfall)
+        fi
+        python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch "${WATERFALL_ARGS[@]}"
+      fi
+      if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+        python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+      fi
     fi
   fi
 fi
@@ -250,7 +265,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -262,6 +277,7 @@ else
       -DKTQ_BUILD_QWEN35=OFF \
       -DKTQ_BUILD_GEMMA4=OFF \
       -DKTQ_BUILD_BAILING=OFF \
+      -DKTQ_BUILD_BAILING_KERNELS=OFF \
       -DKTQ_BUILD_NEMOTRONH=OFF \
       -DKTQ_BUILD_HY4=OFF \
       -DKTQ_BUILD_RICURSIVE=OFF \

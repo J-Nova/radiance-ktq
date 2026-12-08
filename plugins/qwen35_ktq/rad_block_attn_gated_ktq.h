@@ -214,8 +214,15 @@ struct AttnGatedKTQ {
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
               bool pend_ar = false, bool skip_ar = false) const;
-    /* MTP chunked history passes without drafting rows need only K and V in the cache. */
-    void store_kv(RadCtx* c, const RadBatch* batch) const;
+    /* step's two halves. front: the norm, q / k / v, K and V into the cache, the attention and its gate over every row
+     * of the step (plain_gate: the gated rows into attn, never o's AQ plane); returns o's AQ plane when the gate wrote it.
+     * back: o's projection, its all-reduce and the residual add over the first T rows of attn (the last layer's output
+     * rows, gathered there by the model; qwen35_ktq.cpp FV-A3). */
+    const KtqAq* step_front(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar, bool plain_gate) const;
+    void step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer, bool skip_ar) const;
+    /* K and V into the cache only: MTP chunked history passes without drafting rows, and the last layer of a step
+     * with no output rows (pend / pend_ar: the previous block's residual add / all-reduce, as step takes them) */
+    void store_kv(RadCtx* c, const RadBatch* batch, bool pend = false, bool pend_ar = false) const;
 };
 
 inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -407,12 +414,16 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     return RAD_OK;
 }
 
-inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch) const {
+inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     const int64_t T = batch->n_tok;
 
-    const KtqAq* aqi = issue_in_norm(c, T, false, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    const KtqAq* aqi = nullptr;
+    if (pend && pend_ar && arn_at(T))
+        RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+    else
+        aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_ktq_proj(c, op_kp, T, wt_k, w.h, w.k, aqi);
     issue_ktq_proj(c, op_vp, T, wt_v, w.h, w.v, aqi);
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
@@ -424,6 +435,12 @@ inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch) const {
 
 inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer,
                                 bool pend_ar, bool skip_ar) const {
+    const KtqAq* aqo = step_front(c, batch, pend, pend_ar, false);
+    step_back(c, batch, batch->n_tok, aqo, defer, skip_ar);
+}
+
+inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, bool pend, bool pend_ar,
+                                             bool plain_gate) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
@@ -505,16 +522,20 @@ inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool
 
     /* AQ: the gate's product goes straight to o's plane; else one act_mul where served, else sigmoid then mul */
     const KtqAq* aqo = nullptr;
-    if (op_gate_act && !aq_o.takes(T)) {
+    if (op_gate_act && (plain_gate || !aq_o.takes(T))) {
         RAD_ISSUE_N(c, op_gate_act, T * g.n_head,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn, T), brows(w.attn, T));
     } else {
         RAD_ISSUE_N(c, op_sigmoid, T * g.n_head,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.gate, T));
-        aqo = aq_o.issue(c, T);
+        if (!plain_gate) aqo = aq_o.issue(c, T);
         if (!aqo) RAD_ISSUE(c, op_gate, brows(w.attn, T), brows(w.gate, T), brows(w.attn, T));
     }
+    return aqo;
+}
 
+inline void AttnGatedKTQ::step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer,
+                                    bool skip_ar) const {
     issue_ktq_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
     /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the
@@ -525,7 +546,7 @@ inline void AttnGatedKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool
         prefetch_beside(c, op_pf, pf_w, pf_h);
     }
     if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-    if (!defer && !ar_folded) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+    if (!defer && !ar_folded) RAD_ISSUE_N(c, op_add, T, brows(w.x, T), brows(w.h, T), brows(w.x, T));
 }
 
 }  /* namespace qwen35_ktq */

@@ -575,6 +575,12 @@ struct MoeQKTQ {
     /* Which wires the consumer of this block's all-reduce takes. Set before declare; see
      * AttnGatedQ::ar_out_take. */
     int    ar_out_take = kArOutNorm;
+    /* Optional row bounds on folding all_reduce into the next block's op_arn (0 = unbounded):
+     * when set, the consumer folds this block's all_reduce only for [ar_out_min_rows, ar_out_max_rows]
+     * (e.g. skipping T=1 when the next block runs ktqi_actq form=xb, and T >= aq.min_rows when it
+     * runs int8 ktqi_actq); outside that band this block issues its own op_ar. */
+    int64_t ar_out_min_rows = 0;
+    int64_t ar_out_max_rows = 0;
 
     /* Reads the stored expert format from layer `l`'s first expert's gate_up encoding into `cfg`
      * (expert_w4, expert_rot, ...). That name map is declared here and skipped by declare(). Called
@@ -652,8 +658,15 @@ struct MoeQKTQ {
               const int32_t* split_tok = nullptr, const SideOps* side = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
+    bool ar_folded(int64_t T, int64_t rows) const {
+        const int64_t n = ar_out_take != kArOutNorm ? T : rows;
+        if (!ar_taken(g, n, ar_out, ar_out_take)) return false;
+        if (ar_out_min_rows > 0 && n < ar_out_min_rows) return false;
+        if (ar_out_max_rows > 0 && n > ar_out_max_rows) return false;
+        return true;
+    }
     bool issues_ar(int64_t T, int64_t rows) const {
-        return op_ar && !ar_taken(g, ar_out_take != kArOutNorm ? T : rows, ar_out, ar_out_take);
+        return op_ar && !ar_folded(T, rows);
     }
     /* `beside` false: the collective runs on its own (a pass that owns it), so it takes the
      * size-chosen block count and not the overlap cap, which only pays beside other work. */

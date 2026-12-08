@@ -25,6 +25,7 @@ namespace {
 
 int     TEST_EXPERTS_PLAIN = 0;
 int     TEST_MTP_PLAIN     = 0;
+int     TEST_MTP_I8        = 0;
 int     TEST_DENSE_KTQ    = 1;
 int     TEST_SHARED_KTQ   = 0;
 int     TEST_TRUNK_I8     = 0;   /* 1: w8h fused ssm_inz; 2: w8h split ssm_qkv/z */
@@ -79,6 +80,28 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
     };
 
     const bool is_mtp_layer = TEST_MTP_PLAIN && std::strncmp(source, "blk.4.", 6) == 0;
+    const bool is_mtp_i8    = TEST_MTP_I8 && std::strncmp(source, "blk.4.", 6) == 0;
+
+    if (is_mtp_i8) {
+        if (std::strstr(source, ".ffn_gate_up_exps."))
+            return ret_w8h(2 * TEST_N_FF_EXP, TEST_N_EMBD);
+        if (std::strstr(source, ".ffn_down_exps."))
+            return ret_w8h(TEST_N_EMBD, TEST_N_FF_EXP);
+        if (std::strstr(source, ".attn_qg.weight"))
+            return ret_w8h(2 * TEST_Q_DIM, TEST_N_EMBD);
+        if (std::strstr(source, ".attn_k.weight") || std::strstr(source, ".attn_v.weight"))
+            return ret_w8h(TEST_KV_DIM, TEST_N_EMBD);
+        if (std::strstr(source, ".attn_output.weight"))
+            return ret_w8h(TEST_N_EMBD, TEST_Q_DIM);
+        if (std::strstr(source, ".ffn_gate_up_shexp.weight"))
+            return ret_w8h(2 * TEST_N_FF_SHEXP, TEST_N_EMBD);
+        if (std::strstr(source, ".ffn_down_shexp.weight"))
+            return ret_w8h(TEST_N_EMBD, TEST_N_FF_SHEXP);
+        if (std::strstr(source, ".ffn_gate_shexp"))
+            return ret_bf16(1, TEST_N_EMBD);
+        if (std::strstr(source, ".qsa_qk.weight"))
+            return ret_bf16(5 * 128, TEST_N_EMBD);
+    }
 
     /* Routed experts: KTQ (format 15) unless refusal or BF16-MTP test asks for plain BF16. */
     if (std::strstr(source, ".ffn_gate_up_exps.")) {
@@ -3031,6 +3054,319 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK(!has_op(fb, "gather_hc_write_read"));
         unsetenv("KTQ_FUSE_HC_JUNCTION");
     }
+}
+
+/* Radiance 2.6.0 MTP parity: 2-bit draft head + logit_rerank + --draft-coupling on +
+ * rotated i8a8h blk.40 attention, shared expert, and routed experts at TP1 and TP2 (#200). */
+TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 1;
+    TEST_DENSE_KTQ     = 0;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 1;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("norm_topk_prob", "1");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "2");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "4");
+    mv.add("eos_token_id", "248044");
+    mv.add("mtp_num_hidden_layers", "1");
+
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    RadEncoding fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 1, 128);
+
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        fb.encs = {
+            { "mtp.draft_head.weight", u2 },
+            { "mtp.fc_hidden.weight", fp8 },
+            { "mtp.fc_embedding.weight", fp8 },
+        };
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/6);
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.have_mtp);
+        CHECK(m.mtp.q2);
+        CHECK(m.mtp.mtp_attn_i8);
+        CHECK(m.mtp.mtp_sh_i8);
+        CHECK_EQ(m.mtp.mlp.c.expert_i8, 1);
+        CHECK_EQ(m.mtp.mlp.c.expert_rot, 1);
+        CHECK(m.mtp.dhead.op_drerank != 0);
+        CHECK_EQ(m.mtp.op_rr_ext, (rad_op)0);
+        CHECK(m.mtp.op_couple[0] != 0 && m.mtp.op_couple[5] != 0);
+        CHECK(has_op(fb, "logit_rerank"));
+        CHECK(has_op(fb, "row_topk"));
+        CHECK(has_op(fb, "mtp_couple_propose"));
+        CHECK(has_op(fb, "moe_gemm_q"));
+        CHECK(has_op(fb, "moe_ktq_gate_up"));
+        CHECK(find_b(fb, "mtp_couple_draws") != nullptr);
+        CHECK(find_b(fb, "mtp_couple_state") != nullptr);
+        CHECK_EQ(fb.drafter_name, std::string("mtp"));
+        CHECK_EQ(fb.drafter.kind, RAD_DRAFT_SERIAL);
+        CHECK_EQ(fb.drafter.depth, 6);
+        CHECK_EQ(fb.drafter.proposal, m.b_mtp_didx);
+        CHECK_EQ(fb.drafter.proposal_pitch, (int64_t)8);
+        if (world == 2) {
+            CHECK(has_op(fb, "all_gather"));
+            CHECK(has_op(fb, "row_topk_merge"));
+        }
+
+        /* Step smoke: drafting history pass (r=-1), mid round (r=2), final round (r=6). */
+        auto run_mtp = [&](int pass, int n_tok, int n_draft_out) {
+            RadCtx dc{};
+            dc.b = &fb;
+            dc.rank = 0;
+            dc.world = world;
+            dc.slot_base = 0;
+            std::vector<int32_t> tids((size_t)n_tok, 42);
+            std::vector<int32_t> pos((size_t)n_tok, 0);
+            std::vector<int32_t> slots((size_t)n_tok, 0);
+            for (int i = 0; i < n_tok; ++i) { pos[i] = i; slots[i] = i; }
+            int32_t cu[2] = {0, n_tok}, cl[1] = {n_tok}, nacc[1] = {1};
+            int32_t oids[2] = {0, n_tok > 1 ? 1 : 0};
+            int32_t doids[1] = {n_tok - 1};
+            int32_t seqids[1] = {0};
+            int32_t bt[16] = {};
+            int32_t sq[1] = {n_tok};
+            int32_t sidx[1] = {0};
+            std::vector<RadKVGroupBatch> kvb;
+            for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+                RadKVGroupBatch kb{};
+                kb.group = (rad_kvgroup)(i + 1);
+                kb.slot_mapping = slots.data();
+                kb.block_table = bt;
+                kb.block_table_pitch = 16;
+                kb.seqused = sq;
+                kb.state_index = sidx;
+                kb.state_index_pitch = 1;
+                kvb.push_back(kb);
+            }
+            RadBatch b{};
+            b.phase = RAD_PHASE_DECODE;
+            b.draft_pass = pass;
+            b.n_tok = n_tok;
+            b.n_seq = 1;
+            b.n_out = n_tok;
+            b.n_draft_out = n_draft_out;
+            b.max_q_len = n_tok;
+            b.max_ctx_len = n_tok;
+            b.token_ids = tids.data();
+            b.positions = pos.data();
+            b.cu_seqlens = cu;
+            b.ctx_lens = cl;
+            b.num_accepted = nacc;
+            b.out_ids = oids;
+            b.draft_out_ids = doids;
+            b.seq_ids = seqids;
+            b.kv = kvb.data();
+            b.n_kv_groups = (int)kvb.size();
+            qwen4exp_ktq::step(&dc, &b);
+            CHECK(dc.step_fail.empty());
+            return dc;
+        };
+
+        auto count_op = [&](const RadCtx& c, const std::string& name) {
+            int n = 0;
+            for (const auto& i : c.issues) {
+                const RecOp* o = fb.op_of(i.op);
+                if (o && o->op == name) ++n;
+            }
+            return n;
+        };
+
+        const RadCtx c_h = run_mtp(-1, 2, 1);
+        CHECK_EQ(count_op(c_h, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_h, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_h, "cast"), 2); /* op_dback + op_carry */
+
+        const RadCtx c_r2 = run_mtp(2, 1, 1);
+        CHECK_EQ(count_op(c_r2, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_r2, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r2, "cast"), 1); /* op_carry */
+
+        const RadCtx c_r6 = run_mtp(6, 1, 1);
+        CHECK_EQ(count_op(c_r6, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_r6, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r6, "cast"), 0); /* final round skips carry */
+    }
+
+    TEST_MTP_I8   = 0;
+    TEST_TRUNK_I8 = 0;
+    TEST_HEAD_I8  = 0;
+}
+
+/* Pure-KTQ trunk + ktqi output.weight + u2 MTP draft head (ktqi_rerank) + coupling refusal
+ * when mtp.draft_head.weight is absent (#200). */
+TEST(qwen4exp_mtp_260_q2_ktqi_rerank_and_refusal) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 1;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 1;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("norm_topk_prob", "1");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("mtp_num_hidden_layers", "1");
+
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        fb.encs = { { "mtp.draft_head.weight", u2 } };
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/4);
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.mtp.q2);
+        CHECK(m.mtp.op_rr_ext != 0);
+        CHECK_EQ(m.mtp.dhead.op_drerank, (rad_op)0);
+        CHECK(m.mtp.mtp_attn_i8 && m.mtp.mtp_sh_i8 && m.mtp.mlp.c.expert_i8 == 1);
+        CHECK(has_op(fb, "ktqi_rerank"));
+        CHECK(has_op(fb, "mtp_couple_propose"));
+        CHECK(find_b(fb, "mtp_x.q8") != nullptr);
+        CHECK(find_b(fb, "mtp_eff.q8") != nullptr);
+    }
+
+    /* Coupling without mtp.draft_head.weight must refuse cleanly with RAD_E_UNSUPPORTED. */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, /*max_spec=*/4);
+        ctx.draft_coupling = 1;
+        CHECK_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_E_UNSUPPORTED);
+    }
+
+    TEST_MTP_I8   = 0;
+    TEST_HEAD_KTQ = 0;
+}
+
+/* Dense Qwen4 (MtpHcDenseKTQ) with 2-bit draft head + logit_rerank + --draft-coupling on (#200). */
+TEST(qwen4_dense_mtp_260_q2_coupling) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_DENSE    = 12288;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("mtp_num_hidden_layers", "1");
+
+    const RadModelMeta meta = mv.build("qwen4", /*n_layer=*/4, 2048, 16, 2, 256, 12288, 248320);
+
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        fb.encs = { { "mtp.draft_head.weight", u2 } };
+        RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/4);
+        ctx.draft_coupling = 1;
+        REQUIRE_EQ(qwen4_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4_ktq::g_model[0];
+        CHECK(m.have_mtp && m.mtp.q2);
+        CHECK(m.mtp.dhead.op_drerank != 0);
+        CHECK(has_op(fb, "logit_rerank"));
+        CHECK(has_op(fb, "mtp_couple_propose"));
+        CHECK_EQ(fb.drafter.proposal, m.b_mtp_didx);
+        CHECK_EQ(fb.drafter.proposal_pitch, (int64_t)8);
+    }
+
+    TEST_HEAD_I8 = 0;
 }
 
 RAD_TEST_MAIN()

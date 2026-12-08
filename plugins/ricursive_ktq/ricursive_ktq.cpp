@@ -736,7 +736,7 @@ struct MlpRicursive {
                         { w.gate_up }, { w.ffn });
             RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "swiglu_clamped", 0.0, 0.0,
                                          g.act_dtype, { &wt_down }, w.aq, w.gate_up, 0, 0, 0,
-                                         clamp_limit));
+                                         /*allow_xb=*/true, clamp_limit));
         } else {
             op_act = rw(b, RAD_OP(b, "silu_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_ff),

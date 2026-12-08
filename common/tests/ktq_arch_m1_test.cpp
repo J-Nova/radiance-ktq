@@ -1937,6 +1937,8 @@ static void test_kernel_opts_rules() {
     o = ktq_kernel_opts_from(sv, "ricursive_ktq");
     assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* ricursive_ktq 5.00 bpw: on */
     o = ktq_kernel_opts_from(sv, "gemma4_ktq");
+    assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* gemma4_ktq: 5.00 bpw -> on */
+    o = ktq_kernel_opts_from(sv, "other_ktq");
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* the "*" row: no rule, off */
     o = ktq_kernel_opts_from(sv, "qwen4_ktq");
     assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* qwen4_ktq: on, whatever the rates */
@@ -1946,8 +1948,12 @@ static void test_kernel_opts_rules() {
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* past the cap: off */
     o = ktq_kernel_opts_from(sv, "ricursive_ktq");
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* past the cap: off */
+    o = ktq_kernel_opts_from(sv, "gemma4_ktq");
+    assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* gemma4_ktq past cap: off */
     assert(ktq_kernel_opts_from(sv, "qwen4_ktq").int8_verify == 1);
     assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "qwen4_ktq").int8_verify == 1);
+    assert(ktq_kernel_opts_from(sv, "bailing_ktq").int8_verify == 1);
+    assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "bailing_ktq").int8_verify == 1);
     /* the scope: the helpers read the scoped options, and the "*" row's outside it */
     KtqKernelOpts on;
     on.int8_verify = 1;

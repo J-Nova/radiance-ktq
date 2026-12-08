@@ -55,6 +55,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
     if (!*x || !*y || !*tr || !*ts || !*tv) return RAD_E_INVAL;
     const int rc = ktqi_geom_parse(a->p, a->n_p, g);
     if (rc != RAD_OK) return rc;
+    int64_t row0, rec;
+    if (ktqi_span_parse(a->p, a->n_p, g->N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
     if (g->act.kind != KTQ_ACT_F16) {
         if (g->cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
         if (!ktqi_a8_group(g->act.kind, g->act.group, g->K)) return RAD_E_SHAPE;
@@ -78,14 +80,14 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
         ((g->act.kind != KTQ_ACT_F16 && !mad_a8g128) || *ts1 || g->N % 128))
         return RAD_E_UNSUPPORTED;
     if (((*tr)->dtype != KTQI_DT_TILES && (*tr)->dtype != KTQI_DT_TILES_R16) ||
-        (*tr)->rank != 2 || (*tr)->shape[0] != g->N / 16 ||
+        (*tr)->rank != 2 || (*tr)->shape[0] != rec / 16 ||
         (*tr)->shape[1] != ktqi_row_words(g->K, g->m))
         return RAD_E_SHAPE;
     if (!rad_ptr_aligned((*tr)->data, 256)) return RAD_E_ALIGN;
     const RadTensor* v[3] = { *ts, *ts1, *tv };
     for (int i = 0; i < 3; ++i) {
         if (!v[i]) continue;
-        const int64_t want = i == 2 ? g->N : g->K;
+        const int64_t want = i == 2 ? rec : g->K;
         if (v[i]->dtype != RAD_F16) return RAD_E_DTYPE;
         if (rad_tensor_numel(v[i]) != want) return RAD_E_SHAPE;
         if (!rad_ptr_aligned(v[i]->data, i == 2 ? 16 : 8)) return RAD_E_ALIGN;
@@ -149,11 +151,15 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     const int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
     if (rc != RAD_OK) return rc;
     memset(q, 0, sizeof *q);
+    int64_t row0, rec;
+    ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);   /* checked by geom */
     Ktqr4dGemm* d = &q->g;
-    d->cls[0].codes = tr->data;
+    /* a row span (version 9): tile (0, row0 / 16) of the k-major record (W = m / 2 words a tile), svh from row0 */
+    d->cls[0].codes = (const char*)tr->data + row0 / 16 * (g.m / 2) * 4;
     d->cls[0].suh = ts->data;
     d->cls[0].suh1 = ts1 ? ts1->data : 0;
-    d->cls[0].svh = tv->data;
+    d->cls[0].svh = (const char*)tv->data + row0 * 2;
+    q->cnt = rec != g.N ? (int32_t)(rec / 16) : 0;
     d->cls[0].codes_s0 = 1;
     d->cls[0].suh_s0 = 1;
     d->cls[0].suh1_s0 = ts1 ? 1 : 0;
@@ -313,6 +319,10 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     const int rc = fill(a, &q, &cb);
     if (rc != RAD_OK) return rc;
     const int kind = act_kind(a);
+    if (q.cnt) {   /* a row span (version 9): the decode band's forms only (nt_pass's decode form, the byte-sum GEMV) */
+        if (q.g.T > KTQI_SPAN_MAX_ROWS) return RAD_E_SHAPE;
+        q.g.raw = 0;
+    }
     /* AQ: a producer that wrote the planes may have left `a` stale (ktqi_abi.h), so aq is never passed over here */
     const RadTensor* aq = a->n_t > KTQI_OPD_AQ ? rad_arg_in(a, KTQI_OPD_AQ) : 0;
     const int aq_on = aq && aq->data && rad_param_geti(a->p, a->n_p, "aq_planes", 0) > 0;
@@ -399,7 +409,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
     }
     if (!q.g.xr) return RAD_E_INVAL;
     q.i8 = kind == KTQ_ACT_A8G && act_a8g128(a) && int8_verify_on(a) && !q.r16 && q.g.T >= KTQI_AQ_I8V_MIN_ROWS &&
-           q.g.T <= KTQI_KS_MAX_ROWS;
+           q.g.T <= KTQI_KS_MAX_ROWS && !q.cnt;
     if (cb == KTQI_CB_MAD) return ktqi_launch_nt_mad(&q, KTQI_NPW, s);
     return RAD_E_UNSUPPORTED;   /* mad is the one codebook (rows.c's constraint refuses the rest at selection) */
 }
@@ -471,7 +481,10 @@ static int check(int operand, const RadParam* p, int n_p, const RadEncoding* enc
     if (ktqi_encoding_read_r16(enc, &em, &ecb, &stacked, &er, &ec, &o16) != RAD_OK) return RAD_E_DTYPE;
     if (r16) *r16 = o16;
     KtqiGeom g;
+    int64_t row0, rec;
     if (ktqi_geom_parse(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
+    if (ktqi_span_parse(p, n_p, g.N, &row0, &rec) != RAD_OK) return RAD_E_SHAPE;
+    g.N = rec;   /* a row span's planes are the whole weight's (version 9) */
     if (g.m != em || g.cb != ecb) return RAD_E_DTYPE;
     if (g.N > er || g.K > ec || er % 128 || ec % 128) return RAD_E_SHAPE;
     if (operand == KTQI_OPD_SUH1 && !stacked) return RAD_E_SHAPE;

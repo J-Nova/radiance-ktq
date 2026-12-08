@@ -21,14 +21,25 @@
 # Note: KTQI MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
 # 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
 # against the BF16 reference on layers 35..41.
+#
+# Recommended performance tuning at conversion time:
+# - Stamp `a8g128` activation metadata (`--set ktq.act.<weight>=a8g128`) on every KTQ dense trunk
+#   weight (matching each shared-input group: `attn_qkvfg`, or `attn_qkv` + `attn_fg`, or
+#   `attn_qkv` + `attn_forget` + `attn_gate`; plus `attn_output`, `attn_q`, dense L0..L1
+#   `ffn_gate_up` / `ffn_down`, `mtp.eh_proj`, and optional KTQ `ffn_*_shexp`). Without `a8g128`,
+#   dense KTQ GEMMs fall back to two-pass F16 `nt_pass` (25-45% slower short/medium prefill).
+#   `bailing_ktq` enables `int8_verify = 1` (M >= 17) and coexists with TP2 `ar_rmsnorm` on M = 2..16.
+# - Fuse KDA input projections into 3-way `attn_qkvfg` where the level provides `attention.qkvfg_proj`
+#   (or identical `suh` across qkv/f/g) to eliminate 70 extra dense GEMM launches per step across the
+#   35 KDA layers.
 
 # -- KTQ trunk and routed experts (from <level>)
 # Optional KDA fusions (default below keeps attn_qkv + attn_forget + attn_gate unfused):
-# - 2-way stacked f|g: replace attn_forget + attn_gate with
-#   blk.*.attn_fg.weight ktqi src=<level> codebook=mad
-# - 3-way fused qkv|f|g: replace attn_qkv + attn_forget + attn_gate with
+# - 3-way fused qkv|f|g (recommended): replace attn_qkv + attn_forget + attn_gate with
 #   blk.*.attn_qkvfg.weight ktqi src=<level> codebook=mad
 #   (requires attention.qkvfg_proj or identical suh across qkv_proj, f_proj, and g_proj).
+# - 2-way stacked f|g: replace attn_forget + attn_gate with
+#   blk.*.attn_fg.weight ktqi src=<level> codebook=mad
 blk.*.attn_qkv.weight            ktqi  src=<level> codebook=mad
 blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
 blk.*.attn_forget.weight         ktqi  src=<level> codebook=mad

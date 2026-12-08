@@ -457,7 +457,7 @@ struct KtqAq {
      * its consumers without aq). */
     int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqAqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf, double limit = 0.0) {
+                rad_weight gain, rad_buf h_buf, bool allow_xb = true, double limit = 0.0) {
         *this = KtqAq{};
         if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
         const bool norm = std::strcmp(pre, "rmsnorm") == 0;
@@ -498,7 +498,7 @@ struct KtqAq {
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
         bool all_mad = true;
         for (const KtqDenseWeight* w : ws) all_mad = all_mad && w->codebook == KTQI_CB_MAD;
-        if (all_mad && ktq_aq_xb_enabled()) {
+        if (allow_xb && all_mad && ktq_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS);
             RadParam px[7] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                                RAD_STR("form", "xb") };
@@ -642,6 +642,29 @@ inline rad_op decl_ktq_proj(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K
         if (!op) return 0;
         return rad::arch::rw(b, op, { in_act }, { out_act });
     }
+}
+
+/* A row span of a ktqi weight (ktqi_abi.h version 9): output rows [row0, row0 + N) of the weight's rec_rows, the planes
+ * the whole weight's (the replicated R16 head split over the ranks); no AQ. Issued as issue_ktq_proj issues the whole. */
+inline rad_op decl_ktq_proj_span(RadBuilder* b, int64_t max_tok, int64_t N, int64_t K, const KtqDenseWeight& wt,
+                                 int64_t row0, int64_t rec_rows, rad_buf in_act, rad_buf out_act) {
+    if (!wt.is_ktqi) return 0;
+    std::vector<rad_weight> wts = { wt.w_codes, wt.w_suh, wt.w_svh };
+    if (wt.w_suh1) wts.push_back(wt.w_suh1);
+    RadParam params[] = {
+        RAD_RANGE("M", 1, max_tok),
+        RAD_INT("N", N),
+        RAD_INT("K", K),
+        RAD_STR("rate", wt.rate),
+        RAD_STR("codebook", wt.cb_name),
+        RAD_STR("act", wt.act),
+        RAD_INT("int8_verify", ktq_kernel_opts().int8_verify),
+        RAD_INT("row0", row0),
+        RAD_INT("rec_rows", rec_rows)
+    };
+    rad_op op = rad_decl_op(b, kKtqiDenseOp, params, 9, wts.data(), (int)wts.size());
+    if (!op) return 0;
+    return rad::arch::rw(b, op, { in_act }, { out_act });
 }
 
 /* Helper to issue projection at step time. aq: the site quantised this step's rows (KtqAq::issue returned true), the op

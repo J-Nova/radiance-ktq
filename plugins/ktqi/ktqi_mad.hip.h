@@ -54,7 +54,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
   const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
   const int h = lane >> 4, nl = lane & 15;
   const int cb = (int)blockIdx.x, T = p.T;
-  const int N = w.rows, K = w.cols, ntiles = N / 16, nkb = K / 128;
+  const int N = w.rows, K = w.cols, ntiles = q.cnt > 0 ? q.cnt : N / 16, nkb = K / 128;   // cnt: a row span's stride
   const int mat_a = (w.suh1 != w.suh && cb * 128 >= N / 2) ? 1 : 0;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
