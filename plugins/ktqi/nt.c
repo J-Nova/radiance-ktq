@@ -585,6 +585,8 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     const RadTensor* h = a->n_t > KTQI_AQ_H ? rad_arg_in(a, KTQI_AQ_H) : 0;
     const RadTensor* res = a->n_t > KTQI_AQ_RES ? rad_arg_in(a, KTQI_AQ_RES) : 0;
     const RadTensor* xo = a->n_t > KTQI_AQ_XO ? rad_arg_in(a, KTQI_AQ_XO) : 0;
+    const RadTensor* wp = a->n_t > KTQI_AQ_WPOST ? rad_arg_in(a, KTQI_AQ_WPOST) : 0;
+    const RadTensor* sc = a->n_t > KTQI_AQ_SCALAR ? rad_arg_in(a, KTQI_AQ_SCALAR) : 0;
     if (!x || !o || !x->data || !o->data) return RAD_E_INVAL;
     if (x->dtype != RAD_BF16 && x->dtype != RAD_F16) return RAD_E_DTYPE;
     if (pre != KTQI_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -647,6 +649,18 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
         q.res_pitch = res->stride[0];
         q.xo = xo->data;
         q.xo_pitch = xo->stride[0];
+        if (ktqi_aq_post(a->p, a->n_p)) {
+            if (!wp || !wp->data || (wp->dtype != RAD_F32 && wp->dtype != RAD_BF16)) return RAD_E_INVAL;
+            if (rad_tensor_numel(wp) != K) return RAD_E_SHAPE;
+            q.gp = wp->data;
+            q.gp_f32 = wp->dtype == RAD_F32;
+        }
+        if (ktqi_aq_scale(a->p, a->n_p)) {
+            if (!sc || !sc->data || (sc->dtype != RAD_F32 && sc->dtype != RAD_BF16)) return RAD_E_INVAL;
+            if (rad_tensor_numel(sc) != 1) return RAD_E_SHAPE;
+            q.scl = sc->data;
+            q.scl_f32 = sc->dtype == RAD_F32;
+        }
     }
     q.x = x->data;
     q.out = (uint8_t*)o->data;
@@ -745,6 +759,14 @@ int ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     else if (operand == KTQI_AQ_G) {
         out->dtype = RAD_F32; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;
         if (pre != KTQI_AQ_PRE_RMSNORM) out->flags = RAD_OPD_F_ABSENT;
+    }
+    else if (operand == KTQI_AQ_WPOST) {
+        out->dtype = RAD_BF16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;
+        if (!ktqi_aq_post(p, n_p)) out->flags = RAD_OPD_F_ABSENT;
+    }
+    else if (operand == KTQI_AQ_SCALAR) {
+        out->dtype = RAD_BF16; out->rank = 1; out->shape[0] = 1; out->fill = RAD_FILL_NORMAL;
+        if (!ktqi_aq_scale(p, n_p)) out->flags = RAD_OPD_F_ABSENT;
     }
     else if (operand == KTQI_AQ_OUT) {
         const int form = ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0));

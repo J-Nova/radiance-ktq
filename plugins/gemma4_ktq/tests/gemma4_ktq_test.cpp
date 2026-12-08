@@ -1986,14 +1986,15 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
 
-        /* 12 layers x (aq_qkv [int8+xb] + aq_down [int8+xb] + aq_o [int8] + aq_gu [int8]) = 72 ktqi_actq
-         * (K2.5 -> int8_verify=1). Layer 0 skips m.j0 and folds rmsnorm into aq_qkv. */
-        assert(count_op(b, KTQI_OP_ACTQ) == 72);
+        /* 12 layers x (aq_qkv [int8+xb] + aq_down [int8+xb] + aq_o [int8] + aq_gu [int8]) = 72
+         * + sandwich ops: 12 aq_gu [sw+sw_xb] + 11 aq_qkv [sw+sw_xb] = 46 -> 118 ktqi_actq. */
+        assert(count_op(b, KTQI_OP_ACTQ) == 118);
         assert(gemma4_ktq::g_model[0].j0.op == 0);
-        int gelu_sites = 0, norm_sites = 0, p3 = 0, p2 = 0, p1_none = 0;
+        int gelu_sites = 0, norm_sites = 0, sw_sites = 0, p3 = 0, p2 = 0, p1_none = 0;
         for (const auto& op : b.ops) {
             if (op.op != KTQI_OP_ACTQ || param_s(op, "form") == "xb") continue;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
+            else if (param_i(op, "post") == 1) ++sw_sites;
             else {
                 if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
                 if (param_i(op, "planes") == 3) ++p3;
@@ -2001,13 +2002,14 @@ void test_aq_sites_in_dense_and_moe() {
                 else if (param_i(op, "planes") == 1) ++p1_none;
             }
         }
-        /* 10 sliding aq_qkv (3p), 2 global aq_qkv (2p) + 12 aq_gu (2p), 12 aq_o (1p), 12 gelu_mul */
-        assert(norm_sites == 1 && p3 == 10 && p2 == 14 && p1_none == 12 && gelu_sites == 12);
+        /* 10 sliding aq_qkv (3p), 2 global aq_qkv (2p) + 12 aq_gu (2p), 12 aq_o (1p), 12 gelu_mul, 23 sandwich */
+        assert(norm_sites == 1 && sw_sites == 23 && p3 == 10 && p2 == 14 && p1_none == 12 && gelu_sites == 12);
 
-        /* T=1 (xb): 24 actq (aq_o and aq_gu skip xb so zero extra decode launches);
-         * T=8 (2..16 band, n_out=8): 0 actq, 12 standalone gelu_mul;
+        /* T=1 (xb): 36 actq (layer 0 aq_qkv + 23 sandwich junctions + 12 aq_down), only 1 rmsnorm_quant_i8 (j_last);
+         * T=8 (2..16 band, n_out=8): 0 actq, 12 standalone gelu_mul, 24 rmsnorm_quant_i8;
          * T=64 (int8_verify 17..128) and T=512 (prefill >= 129) with FV-A3 n_out=2 (prefill_batch):
-         * 11 full layers x 4 + last layer (aq_qkv at T, standalone gelu_mul at R=2) = 45 actq, 1 gelu_mul. */
+         * 11 full layers x 4 + last layer (sandwich aq_qkv at T, standalone j_am + gelu_mul + j_last at R=2)
+         * = 45 actq, 1 gelu_mul, 2 rmsnorm_quant_i8. */
         for (int T : { 1, 8, 64, 512 }) {
             RadBatch batch = T <= 8 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
@@ -2015,14 +2017,15 @@ void test_aq_sites_in_dense_and_moe() {
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
             gemma4_ktq::step(&c, &batch);
             assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
-            int n_aq = 0, n_gelu = 0;
+            int n_aq = 0, n_gelu = 0, n_rq = 0;
             for (const std::string& o : issued_ops(b, c)) {
                 n_aq += o == KTQI_OP_ACTQ;
                 n_gelu += o == "gelu_mul";
+                n_rq += o == "rmsnorm_quant_i8";
             }
-            if (T == 1)      assert(n_aq == 24 && n_gelu == 0);
-            else if (T == 8) assert(n_aq == 0 && n_gelu == 12);
-            else             assert(n_aq == 45 && n_gelu == 1);
+            if (T == 1)      assert(n_aq == 36 && n_gelu == 0 && n_rq == 1);
+            else if (T == 8) assert(n_aq == 0 && n_gelu == 12 && n_rq == 24);
+            else             assert(n_aq == 45 && n_gelu == 1 && n_rq == 2);
         }
 
         /* TP2 prefill overlap (T=2048, n_out=1 with FV-A3): 11 overlap layers x 2 slices x 4 sites (88)
@@ -3136,6 +3139,62 @@ void test_issue_199_fva3_and_int8_verify() {
     printf("  -> OK (int8_verify auto K4/K6, FV-A3 R==0 KV-only, R<T TP1/TP2 overlap + Assistant Head scatter)\n");
 }
 
+/* Issue #201: sandwich-norm ktqi_actq eliminates dead rmsnorm_quant_i8 junctions at TP1 (all T
+ * in AQ bands) and non-AR-fused TP2 steps (prefill, int8_verify, overlap slices), while keeping
+ * single-launch ar_rmsnorm_quant_i8 when TP2 AR folds at T <= 12. */
+void test_issue_201_sandwich_aq() {
+    printf("[TEST] Issue #201: sandwich-norm ktqi_actq on TP1 and TP2 wht6...\n");
+    fill_container(0, 12, 64);
+    std::vector<std::string> akeys;
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    for (const auto& w : g_v3) akeys.push_back("ktq.act." + w.name);
+    for (const auto& k : akeys) { keys.push_back(k.c_str()); vals.push_back("a8g128"); }
+    RadModelMeta meta = make_meta(keys, vals);
+
+    /* TP2 wht6: T = 1 keeps 24 ar_rmsnorm_quant_i8 and 0 rmsnorm_quant_i8 (no extra aq_gu xb);
+     * T = 64 (!far, int8_verify, n_out = 1) eliminates all 22 non-AR rmsnorm_quant_i8 via sandwich ktqi_actq. */
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.tp_wire_lossy = 1;
+    ctx.tp_wire_min_bytes = 131072;
+    assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+
+    {
+        RadBatch b1 = decode_batch();
+        b1.n_tok = 1; b1.n_out = 1;
+        RadCtx c1; c1.b = &b; c1.rank = 0; c1.world = 2; c1.batch = &b1;
+        gemma4_ktq::step(&c1, &b1);
+        assert(c1.step_fail.empty() && report_lint(lint_step(b, { &c1 })) == 0);
+        int n_ar_j = 0, n_rq = 0, n_aq = 0;
+        for (const std::string& o : issued_ops(b, c1)) {
+            n_ar_j += o == "ar_rmsnorm_quant_i8";
+            n_rq   += o == "rmsnorm_quant_i8";
+            n_aq   += o == KTQI_OP_ACTQ;
+        }
+        assert(n_ar_j == 24 && n_rq == 0 && n_aq == 24);
+    }
+    {
+        RadBatch b64 = prefill_batch();
+        b64.n_tok = 64; b64.n_out = 1;
+        RadCtx c64; c64.b = &b; c64.rank = 0; c64.world = 2; c64.batch = &b64;
+        gemma4_ktq::step(&c64, &b64);
+        assert(c64.step_fail.empty() && report_lint(lint_step(b, { &c64 })) == 0);
+        int n_ar_j = 0, n_rq = 0, n_sw = 0;
+        for (const auto& is : c64.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            n_ar_j += o->op == "ar_rmsnorm_quant_i8";
+            n_rq   += o->op == "rmsnorm_quant_i8";
+            n_sw   += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
+        }
+        /* Layers 0..10: 11 j_am + 11 j_ma (into layer 11) = 22 sandwich ktqi_actq, 0 plain rmsnorm_quant_i8;
+         * layer 11 FV-A3 at R = 1 uses ar_rmsnorm_quant_i8 for j_am and j_last (2). */
+        assert(n_rq == 0 && n_sw == 22 && n_ar_j == 2);
+    }
+    printf("  -> OK (TP2 wht6 T=1 keeps 24 AR-fused junctions; T=64 fuses all 22 non-AR junctions into sandwich ktqi_actq)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -3176,6 +3235,7 @@ int main() {
     test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last();
     test_issue_202_draft_head_off_zero_tok_and_head_junctions();
     test_issue_199_fva3_and_int8_verify();
+    test_issue_201_sandwich_aq();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

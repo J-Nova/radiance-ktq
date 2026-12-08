@@ -962,6 +962,35 @@ static void test_aq(void) {
         bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
         a.n_p = 6; n_aq = 0;   /* res absent: res / xo not read */
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != 0 || last_aq.xo != 0; ++n;
+        /* version 9: sandwich norm post=1, scale=1 with w_post [K] and scalar [1] */
+        {
+            RadParam psw[9] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 2),
+                                RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-6), RAD_F64("wadd", 0.0),
+                                RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1) };
+            uint16_t scl_v = 0x3f80;
+            RadTensor tsw[KTQI_AQ_N_OPD];
+            memcpy(tsw, t, sizeof tsw);
+            tsw[KTQI_AQ_G].dtype = RAD_BF16; tsw[KTQI_AQ_G].data = gain;
+            tsw[KTQI_AQ_RES] = tsw[KTQI_AQ_X]; tsw[KTQI_AQ_RES].data = hb;
+            tsw[KTQI_AQ_XO] = tsw[KTQI_AQ_X];
+            tsw[KTQI_AQ_H].data = 0;
+            tsw[KTQI_AQ_WPOST] = tsw[KTQI_AQ_G]; tsw[KTQI_AQ_WPOST].data = gain;
+            memset(&tsw[KTQI_AQ_SCALAR], 0, sizeof(RadTensor));
+            tsw[KTQI_AQ_SCALAR].dtype = RAD_BF16; tsw[KTQI_AQ_SCALAR].rank = 1;
+            tsw[KTQI_AQ_SCALAR].shape[0] = 1; tsw[KTQI_AQ_SCALAR].stride[0] = 1; tsw[KTQI_AQ_SCALAR].data = &scl_v;
+            a.p = psw; a.n_p = 9; a.t = tsw; a.n_t = KTQI_AQ_N_OPD;
+            n_aq = 0;
+            bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.gp != gain || last_aq.scl != &scl_v ||
+                   last_aq.gp_f32 != 0 || last_aq.scl_f32 != 0; ++n;
+            /* post=1 without w_post: refused */
+            tsw[KTQI_AQ_WPOST].data = 0;
+            bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;
+            tsw[KTQI_AQ_WPOST].data = gain;
+            /* post=1 without res=1: schema error */
+            psw[6] = (RadParam)RAD_INT("res", 0);
+            bad += rq->launch(&a, 0) != RAD_E_SCHEMA; ++n;
+            a.p = pq; a.t = t;
+        }
         free(x); free(out); free(gain); free(hb); free(gu); for (i = 0; i < 6; ++i) free(sv[i]);
     }
     {   /* layout: a suh plane through ktqi_actq's hook is stored as ktqi_dense stores it; g (operand 7) as it is */
