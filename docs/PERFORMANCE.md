@@ -394,6 +394,117 @@ AQ sites run for rows whose logits nobody reads; needs a mid-layer gather in qwe
 fusing AQ sites into GEMV / GEMM epilogues (an ABI change); HIP graphs (core); TP4 (no four cards free).
 Patch and data: rad-exl3-mix `experiments/292-general-perf/`.
 
+## Pass 6 (w295): what the small launches cost; the TP2 head split over the ranks
+
+Qwen3.8-27B EXL3-V3 (host-embed files), R9700s at the 210 W cap (box2), radiance 2.5.0, server ms a decode step, interleaved pairs.
+
+**Where a 1-row step's time is not.** Two timing builds (outputs garbage, time only; rad-exl3-mix `experiments/295-perf6/patches/`):
+- *The host is not on the critical path:* a busy-wait of 1 / 3 / 10 us on the host in every ktqi_dense / ktqi_actq launch function
+  (~550 a step, up to +5.5 ms of host time a step) moved the TP1 2.00 step by -0.2..+0.3 ms (noise). The engine queues far enough
+  ahead; host-side launch cost (parameter parsing, hipLaunchKernel) is hidden, and profile-ops' "idle wait before launches" (7-15 %) is
+  its per-op sync, not idle time of a serving step. Only kernel time and the GPU's gap between kernels count.
+- *The 1-row AQ sites:* skipping every rmsnorm site (111 a step: the norm + residual add + 2-3 planes before each trunk input group)
+  saved 0.86-1.22 ms of a 19.3 ms step (~8-10 us a site); skipping the 56 silu_mul sites saved nothing measurable (+0.10 / -0.08 ms);
+  skipping the 128-row ssm_ab GEMV or attn k / v did not save time (inconclusive: the garbage they leave changes other work). Kernel
+  times (`test_aq --bench`, rocprofv3, 1 row, K 5120): rmsnorm + res, 3 planes 5.63 us, 2 planes 5.26; silu_mul (K 17408) 2.29;
+  an empty launch 0.9 (back to back 2.5 us a launch). At 2048 rows the sites run at 78-94 % of the 644.6 GB/s roofline alone
+  (rmsnorm + res 3 planes 190 us = 503 GB/s, 2 planes 604 GB/s, silu_mul 544 GB/s): the prefill profile's slower sites are the
+  power-capped chunk, not the kernels.
+
+**The rmsnorm site, decode band: a wave a (block, plane)** (`f8ca103`). Up to 8 rows each wave takes one (128-block, consumer plane)
+instead of a block's every plane in turn (15 workgroups a row for 3 planes; plane 0's task writes xo / h; one workgroup a row with res
+keeps the old form, which writes xo block by block). Same bytes (test_aq: res / split / one-workgroup, 1 / 3 / 8 rows, int8 and xb,
+against libgeneric's add_rmsnorm + actq). Kernel at 1 row: res + 3 planes 5.63 -> 4.99 us, res + 2 planes 5.26 -> 4.99, 3 planes
+without res 4.33 -> 3.66. E2e it is below the resolution (~0.05 ms expected): TP1 batch 1 DFlash2 off 2.00 / 2.50 / 4.00 x1.000 /
+1.001 / 0.999, TP2 2.00 / 4.00 x1.002 / 0.998 (4 / 2 interleaved pairs); greedy texts identical. Tried and dropped: keeping the row
+(x + res) in LDS from the sum of squares on, for the blocks and the residual's late write (same bytes, but res + 3 planes 4.99 ->
+7.86 us).
+
+**TP2+: the replicated R16 head split over the ranks** (`6d28b8e`). The release heads are R16, so at world > 1 the head served whole
+on every rank. R16 stores vocabulary row ((s >> 4) & 7) V / 8 + (s >> 7) 16 + (s & 15) at stored row s, so a span of whole 128-row
+column blocks [r V / w, (r + 1) V / w) is an R16 weight of V / w rows of its own: one run of V / 8 / w vocabulary rows in each eighth.
+`ktqi_dense` takes such a span (KTQI_IFACE_VERSION 9: params `row0`, `rec_rows`; the record and svh operands stay the whole weight's,
+the launch reads from tile row0 / 16 at the whole weight's tile stride; decode band only, <= 16 rows), and qwen35_ktq, at world > 1
+with a replicated R16 head and up to 16 output rows, has rank r compute its span and a row-interleaved `all_gather` (f32, row =
+V / 8 / w) lay the spans out as the whole-vocab logits on every rank. The same column blocks and sums, so the same logits: TP2
+decode-band top-20 logprobs bit-equal at 3600 positions (lp293: 150 prompts x 24 tokens, prefill and decode rows), greedy texts
+identical (DFlash2 off / on), bench_twopass digests of every unsplit launch identical (2064 cells), jc228 KL TP2 2.00 rows identical
+(1.0000; a read's chunk tails of <= 16 rows take the split). TP2 on two R9700s, two
+interleaved pairs:
+
+| file | decode b1, DFlash2 off | batch 4 | DFlash2 on, b1 | DFlash2 on, b2 |
+|---|---|---|---|---|
+| 2.00 | 12.49 -> 12.13 ms (x0.971; 80.1 -> 82.4 tok/s) | 17.49 -> 17.07 (x0.976) | 20.04 -> 19.66 (x0.981) | 21.75 -> 21.29 (x0.979) |
+| 4.00 | 16.00 -> 15.53 (x0.970) | 18.65 -> 18.15 (x0.973) | - | - |
+
+TP1 is untouched (world 1 declares nothing new); TP4 not measured (no four cards free).
+
+**Decode K split, narrow shapes: four blocks a slice -- committed (`29c49db`), measured e2e, reverted (`4bf21f4`).** Below 16 column
+blocks (attn_k / v, ssm_ab) the rule gives two blocks a slice (20 slices at K 5120). A forced sweep (`bench_twopass --ksplit N`, a8q 1
+row and a8 2..16 rows, K2 / K2.25 / K4, 3 rounds) has 1024 x 5120 (TP1 attn_k / v) fastest at 8-10 slices at every rate and row count
+(x0.93-0.96 at 1..12 rows, x0.98-0.99 at 16), 512 x 5120 (TP2's slice) x0.96-0.99 to 12 rows but x1.02-1.04 at 16, 128 x 5120 even to
+12 rows and x1.03-1.06 at 16. Rounding-level (jc228 KL TP1 2.00 -0.0002 %, rows 0.9999 identical; the 1-row distributions against the
+old rule KL median 4.1e-5 / p90 4.5e-4 / p99 1.7e-3, below TP2 against TP1's 9.5e-5 / 1.1e-3 / 5.6e-3). But e2e it does not pay: TP1
+DFlash2 on b1 x0.997 (4 pairs) and x1.004 (2 more, with 13..16 rows of the narrowest shapes back at two blocks), b2 x1.001-1.006, TP2
+DFlash2 on b1 / b2 x1.003 / 1.013, DFlash2 off x0.998-1.000 -- so it was reverted (exact commits only on the branch).
+The wide shapes' rule stays: forced values beat it in single cells only (down K4 at 4 slices x0.96, ssm_out K2 at 8 x0.97, gdn_z
+K2.25 / K4 at 4 x0.97), none at every rate. Tried and dropped: one column tile a wave in the byte-sum GEMV (`KTQI_MAD_NPW` 1: 1 row
+x0.98-1.08 by rate, K3 x1.08; 2 rows x1.02-1.15; other sums).
+
+**This pass's tree against `ed1935f`** (head split + AQ planes; the K split was in this run and is reverted since -- it moved TP1 by
+x0.997-1.006), R9700, two interleaved passes, server ms a decode step / prefill tok/s:
+
+| file | TP | decode b1 | batch 4 | DFlash2 b1 | DFlash2 b2 | prefill 2k |
+|---|---|---|---|---|---|---|
+| 2.00 | 1 | 19.86 -> 19.86 (x1.000) | x0.997 | x0.999 | x1.006 | x0.989 (ttft quantised) |
+| 4.00 | 1 | 25.71 -> 25.69 (x0.999) | x0.999 | - | - | x0.999 |
+| 2.00 | 2 | 12.56 -> 12.15 (x0.967) | x0.974 | x0.973 | x0.985 | x1.000 |
+| 4.00 | 2 | 16.02 -> 15.49 (x0.967) | x0.971 | - | - | x1.000 |
+
+## Pass 6b (w296): the last layer on a step's output rows (FV-A3); the head split on radiance 2.6.0
+
+Qwen3.8-27B EXL3-V3 (host-embed files), R9700s at the 210 W cap (box2, cards 2-3), stock radiance v2.6.0, this branch rebased onto
+PR #150 (`afe284d`). Server ms a decode step / prefill tok/s, interleaved pairs.
+
+**The head split on 2.6.0** (w295's `6d28b8e` replayed, `423e238` against `afe284d`): TP2 2.00 decode b1 x0.971, batch 4 x0.977,
+DFlash2 b1 / b2 x0.979 / 0.989, 4.00 b1 / b4 x0.967 / 0.974 (two pairs; prefill x1.000), TP2 top-20 logprobs bit-equal at all 3600
+lp293 positions, greedy texts identical: as on 2.5.0.
+
+**FV-A3: the last layer runs past its K / V on the output rows only** (qwen35_ktq, dense build). A prefill step computes layer 63
+(full attention) for every row, though only its K / V are needed for rows whose logits nobody reads:
+- a step without output rows (every chunk of a long prompt but its last) now stores layer 63's K / V and stops: no q projection,
+  attention, o, feed-forward, final norm or head (`AttnGatedKTQ::store_kv`, which now takes the previous block's pending add /
+  all-reduce). At the fused qk_kv rows (<= 64) the whole layer runs as before (store_kv takes the unfused rotary path).
+- a step with fewer output rows than rows (the prompt's last chunk; a mixed step) computes every row's K / V and attention, then moves
+  the output rows of the residual and of the gated attention to the front of their buffers (`gather_rows` by the batch's out_ids into
+  two small buffers, `cast` back) and runs o, the feed-forward and the final norm on those rows; the head reads a copy of them.
+  `AttnGatedKTQ::step` is split into `step_front` / `step_back` for it (the same issues). Every issue past the move names its rows:
+  `RAD_ISSUE` takes the step's band (n_tok), which is out of an op declared for the output rows' range.
+- Off with an MTP or DFlash1 drafter (both read the trunk's final rows), a tapped (DFlash2 taps 5 / 19 / 33 / 47 / 61 here) or
+  steered last layer. The routed build (qwen35moe_ktq) is unchanged.
+
+Numerics: every K / V byte is the same, so every decode row is; the output rows run o / MLP in the decode band instead of the
+prefill GEMM, so the prompt's first sampled distribution moves by rounding. lp293 (150 prompts x 24 tokens, TP1 2.00): position 0
+top-20 KL mean 3.9e-5, median 3.2e-5, p99 1.8e-4, max 2.2e-4 (TP1 against TP2 at the same positions: mean 3.1e-3); the 3450 decode
+positions bit-equal and every greedy token identical, at 2048-row chunks and at 128 (a 218-token prompt as 128 + 90 rows: the
+store_kv path, then the output-row path). KL reads are not touched (every row an output row).
+
+E2e, TP1 (one R9700) unless noted, DFlash2 off, prefill tok/s (bench61: a fresh 8k / 32k prompt, median of 5) and the batch-1 decode step, `423e238`
+-> FV-A3, interleaved pairs (`fv / h6` > 1 = faster prefill):
+
+| file | prefill 8k | prefill 32k | decode b1 |
+|---|---|---|---|
+| 2.00 (6 pairs) | 2414 -> 2458 tok/s, **x1.018** [1.012, 1.021] | 2134 -> 2185, **x1.024** [1.020, 1.030] | 19.86 -> 19.84 ms, x0.999 |
+| 4.00 (1 pair) | 2417 -> 2432, x1.006 | 2132 -> 2176, x1.020 | 25.68 -> 25.69, x1.000 |
+| 2.00, DFlash2 on (1 pair; its taps are layers 5 / 19 / 33 / 47 / 61) | 2416 -> 2446, x1.012 | - | 31.46 -> 31.47 (batch 2 34.31 -> 34.11) |
+| 2.00, TP2 (two R9700s, 2 pairs) | 4183 -> 4229, **x1.011** [1.011, 1.011] | 3777 -> 3847, **x1.019** [1.018, 1.020] | 12.16 -> 12.18, x1.002 |
+
+As expected from the step profile (layer 63's q projection, attention, o, MLP and two AQ sites are ~1.7 % of a 2048-row chunk, and the
+attention's share grows with the context): 8k is four chunks, three without output rows. Decode is untouched (every row an output row).
+Pairs of the same tree (an A/A queue that ran with the change off by mistake, 3 runs a row) read x0.997-1.015 at 8k and x1.003 /
+1.012 / 1.014 / 1.061 at 32k: five of the six TP1 8k pairs above (x1.018-1.021; the sixth x1.012) are outside that spread, the 32k
+ones (x1.020-1.030) against three of its four. TP2 gains less (not analysed).
+
 ## Routed experts (MoE)
 
 The int8 prefill form of `moe_ktq_gate_up` takes 4 tiles (64 rows) a unit instead of 2 once a pass routes 32 rows to an
@@ -432,9 +543,11 @@ cap, same bits (every `bench_twopass` digest equal):
 | same, 6.00 | 2415 / 2343 / 2082 | 2455 / 2374 / 2102 (+1.7 / +1.3 / +1.0 %) |
 
 ## Open
+- FV-A3 for the routed build (qwen35moe_ktq) and for the output-row chunk's q projection / attention (a prompt's last chunk still
+  computes them over every row: ~0.15 % of an 8k prefill, more of a one-chunk prompt).
 - rerank: full head + gather beats the per-candidate kernel above ~20 rows (~1-1.5 % of a DFlash2 b8 step) but breaks the
   bit-exact host reference.
 - the prep launch before 2..16-row launches (2-4 % of those steps) needs a new producer form in `ktqi_abi.h` (ABI change).
-- TP4 dense sweeps and a separate `ktqi_moe` benchmark report remain open (R9700 TP1/TP2 across 2.00 to 6.00 bpw up to 128k context are measured in the R9700 section above).
+- TP4 dense sweeps (incl. the head split) and a separate `ktqi_moe` benchmark report remain open (R9700 TP1/TP2 across 2.00 to 6.00 bpw up to 128k context are measured in the R9700 section above).
 - TP2: 4.00-6.00 bpw past the K-split rows above, contexts past 14k, the routed build's weight reads beside its collectives (kept;
   the dense build's cost time on R9700s): to measure. TP2's prefill all-reduce (~a fifth of a 2048-row chunk) has nothing beside it.

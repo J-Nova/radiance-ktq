@@ -58,6 +58,7 @@ typedef struct KtqiAqArgs {
     void*        xo;
     int64_t      res_pitch, xo_pitch;
     unsigned*    rctr;
+    int32_t      psplit;     /* pre rmsnorm: a wave a (block, plane) instead of a block's every plane (set by ktqi_aq_actq) */
 } KtqiAqArgs;
 int ktqi_aq_actq(const KtqiAqArgs* a, void* stream);
 

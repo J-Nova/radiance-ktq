@@ -48,7 +48,13 @@
  * Both sides check KTQI_IFACE_VERSION; bump it on any change below.
  * Version 7: KTQI_AQ_MIN_ROWS lowered from 512 to 129 and opt-in INT8 VERIFY (17..128 rows).
  * Version 8: INT8 VERIFY is the declaration's `int8_verify` parameter (the architecture's kernel options,
- * common/ktq_arch/ktq_kernel_opts.h); no environment variable sets it (KTQI_INT8_VERIFY / EXL3I_INT8_VERIFY are gone). */
+ * common/ktq_arch/ktq_kernel_opts.h); no environment variable sets it (KTQI_INT8_VERIFY / EXL3I_INT8_VERIFY are gone).
+ * Version 9: a row span of the weight (params row0, rec_rows; ktqi_span_parse below): the launch computes the N output
+ * rows [row0, row0 + N) of a weight of rec_rows rows, whose record and svh operands are the whole weight's (the planes
+ * as declared; nothing is sliced or copied). Output s of the span lands where the N-row weight's output s would: an
+ * R16 weight's at ktqi_r16_row(s, N), so each span is an R16 weight of its own (a replicated head split over the
+ * ranks: the spans' rows are interleaved runs of the vocabulary, rec_rows / 8 / spans long). Rows past 16 (the f16
+ * path's T2 form, the A8 path, INT8 VERIFY) are refused with a span. */
 #ifndef KTQI_ABI_H
 #define KTQI_ABI_H
 
@@ -65,7 +71,7 @@ extern "C" {
 #endif
 
 #ifndef KTQI_IFACE_VERSION
-#define KTQI_IFACE_VERSION 8
+#define KTQI_IFACE_VERSION 9
 #endif
 
 #define KTQI_OP_NT "ktqi_dense"
@@ -123,6 +129,8 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "aq_plane", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "aq_planes", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "int8_verify", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 8: absent = 0 */
+        { "row0",     RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },   /* version 9: a row span (ktqi_span_parse) */
+        { "rec_rows", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec nt_opd[KTQI_N_OPD] = {
         { "a",      RAD_OPD_IN,     0 },
@@ -205,6 +213,16 @@ static inline int ktqi_aq_parse(const RadParam* p, int n_p, int64_t* M, int64_t*
     if (ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0)) < 0) return RAD_E_SCHEMA;
     if (ktqi_aq_res(p, n_p) < 0 || (ktqi_aq_res(p, n_p) && pr != KTQI_AQ_PRE_RMSNORM)) return RAD_E_SCHEMA;
     if (pre) *pre = pr;
+    return RAD_OK;
+}
+
+/* Version 9's row span: row0 (default 0) and rec_rows (default N), both multiples of 128, row0 + N <= rec_rows. RAD_OK
+ * or RAD_E_SHAPE. */
+#define KTQI_SPAN_MAX_ROWS 16
+static inline int ktqi_span_parse(const RadParam* p, int n_p, int64_t N, int64_t* row0, int64_t* rec_rows) {
+    *row0 = rad_param_geti(p, n_p, "row0", 0);
+    *rec_rows = rad_param_geti(p, n_p, "rec_rows", N);
+    if (*row0 < 0 || *row0 % 128 || *rec_rows % 128 || *row0 + N > *rec_rows) return RAD_E_SHAPE;
     return RAD_OK;
 }
 
