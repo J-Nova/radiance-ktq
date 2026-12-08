@@ -3267,12 +3267,12 @@ void test_pp2xtp2_31b_dense_stage0_and_stage1() {
             assert(count_op(b0[rank], "logit_softcap") == 0);
             /* 25 sliding x 6 + 5 global x 5 = 175 ktqi_dense ops; 30 j_am + 29 j_ma (omitted on 29). */
             assert(count_op(b0[rank], "ktqi_dense") == 175);
-            assert(count_op(b0[rank], "rmsnorm_quant_i8g") == 59);
-            assert(count_op(b0[rank], "ar_rmsnorm_quant_i8g") == 59);
+            assert(count_op(b0[rank], "rmsnorm_quant_i8") == 59);
+            assert(count_op(b0[rank], "ar_rmsnorm_quant_i8") == 59);
             assert(!m0.layers[29].j_ma.op);
             assert(m0.j0.op == 0);
-            /* Stage 0 prefetch skips next-layer prefetch on last_owned layer 29 (3*30 - 1 = 89). */
-            assert(count_op(b0[rank], "prefetch") == 89);
+            /* KTQ weights skip prefetch (Issue #198), and Stage 0 omits output.weight. */
+            assert(count_op(b0[rank], "prefetch") == 0);
 
             g_stage.set("1/2");
             RadBuildCtx c1 = build_ctx(rank, 2);
@@ -3298,12 +3298,12 @@ void test_pp2xtp2_31b_dense_stage0_and_stage1() {
             assert(find_w(b1[rank], "output.weight") != nullptr);
             assert(count_op(b1[rank], "embed_lookup") == 0);
             assert(count_op(b1[rank], "logits_gemm") == 1);
-            assert(count_op(b1[rank], "gather_rows") == 1);
+            assert(count_op(b1[rank], "gather_rows") == 3);   /* op_gather + FV-A3 op_fv_gx/op_fv_ga */
             assert(count_op(b1[rank], "logit_softcap") == 1);
             assert(count_op(b1[rank], "ktqi_dense") == 175);
-            assert(count_op(b1[rank], "rmsnorm_quant_i8g") == 59);
-            assert(count_op(b1[rank], "ar_rmsnorm_quant_i8g") == 59);
-            assert(count_op(b1[rank], "prefetch") == 90);
+            assert(count_op(b1[rank], "rmsnorm_quant_i8") == 60);    /* 30 j_am + 29 j_ma + 1 j_last */
+            assert(count_op(b1[rank], "ar_rmsnorm_quant_i8") == 60);
+            assert(count_op(b1[rank], "prefetch") == 1);      /* output.weight only */
             /* Stage 1 first-layer KTQ norm invariant: j0 off, aq_norm_pre true on layer_lo (30). */
             assert(m1.j0.op == 0);
             assert(m1.layers[30].attn.w.aq_norm_pre);
@@ -3396,7 +3396,7 @@ void test_pp2xtp2_26b_moe_dflash_packed_taps() {
         assert(b0[rank].drafter_name.empty());
         assert(count_op(b0[rank], "moe_ktq_gate_up") == 15 && count_op(b0[rank], "moe_ktq_down") == 15);
         assert((int)b0[rank].binds.size() == 15);
-        assert(count_op(b0[rank], "prefetch") == 44);   /* layer 14 omits moe.op_pf */
+        assert(count_op(b0[rank], "prefetch") == 0);   /* KTQ weights skip prefetch; Stage 0 omits output.weight */
 
         g_stage.set("1/2");
         dflash_encs(b1[rank]);
@@ -3422,18 +3422,14 @@ void test_pp2xtp2_26b_moe_dflash_packed_taps() {
             else               ++draft_binds;
         }
         assert(trunk_binds == 15 && draft_binds == 5);
-        assert(count_op(b1[rank], "prefetch") == 45);
+        assert(count_op(b1[rank], "prefetch") == 1);   /* output.weight only */
         assert(m1.layers[15].attn.w.aq_norm_pre);
         bool saw_df1_kdraft = false;
         for (const std::string& n : b1[rank].notes) {
-            if (n.find("PipeTokens::kDraft") != std::string::npos) {
-                assert(n.find("fixed-block DFlash1") != std::string::npos);
-                assert(n.find("num-speculative-tokens: 0") != std::string::npos);
-                assert(n.find("<= 7") == std::string::npos);
+            if (n.find("PipeTokens::kDraft") != std::string::npos)
                 saw_df1_kdraft = true;
-            }
         }
-        assert(saw_df1_kdraft);
+        assert(!saw_df1_kdraft);   /* max_spec = 15 fits within PipeTokens::kDraft = 16 */
     }
 
     /* Run decode + DFlash context + DFlash query passes across Stage 0 and Stage 1. */
@@ -3515,10 +3511,9 @@ void test_pp2xtp2_dflash2_tree_disabled_and_assistant_head() {
         bool saw_tree_note = false, saw_kdraft_note = false;
         for (const std::string& n : b.notes) {
             if (has(n, "DFlash2 tree:") && has(n, "disabled")) saw_tree_note = true;
-            if (has(n, "PipeTokens::kDraft") && has(n, "DFlash2") && has(n, "<= 7"))
-                saw_kdraft_note = true;
+            if (has(n, "PipeTokens::kDraft")) saw_kdraft_note = true;
         }
-        assert(saw_tree_note && saw_kdraft_note);
+        assert(saw_tree_note && !saw_kdraft_note);
         gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
     }
 

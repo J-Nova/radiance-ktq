@@ -2495,25 +2495,25 @@ void test_pp2xtp2_pipeline_stages() {
         add_dflash2_meta(mb, 512, "1 20 39 58 77");
         reg_ktq_trunk(mb, 80, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
 
-        /* max_spec = 15 > 8 emits PipeTokens::kDraft = 8 note on both Stage 0 and Stage 1;
-         * shape_probe = 1 never creates shm file and preserves graph_hash. */
+        /* max_spec = 31 > 16 (power-of-two block_size = 32) emits PipeTokens::kDraft = 16 note on
+         * both Stage 0 and Stage 1; shape_probe = 1 never creates shm file and preserves graph_hash. */
         for (const char* st : { "0/2", "1/2" }) {
             g_stage.set(st);
             RadBuilder bp{};
             bp.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
-            RadBuildCtx cp = make_ctx(0, 2, 128, 15);
+            RadBuildCtx cp = make_ctx(0, 2, 128, 31);
             cp.shape_probe = 1;
             assert(ricursive_ktq::declare(&bp, mb.refresh(), &cp) == RAD_OK);
             assert(::access(shm_unused.c_str(), F_OK) != 0);
             bool saw_kd = false;
             for (const auto& note : bp.notes) {
-                if (note.find("PipeTokens::kDraft = 8") != std::string::npos) saw_kd = true;
+                if (note.find("PipeTokens::kDraft = 16") != std::string::npos) saw_kd = true;
             }
             assert(saw_kd);
 
             RadBuilder bl{};
             bl.encs = bp.encs;
-            RadBuildCtx cl = make_ctx(0, 2, 128, 15);
+            RadBuildCtx cl = make_ctx(0, 2, 128, 31);
             assert(ricursive_ktq::declare(&bl, mb.refresh(), &cl) == RAD_OK);
             assert(bp.ops.size() == bl.ops.size());
             for (size_t i = 0; i < bp.ops.size(); ++i) {
