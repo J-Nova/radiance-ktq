@@ -9,6 +9,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -59,7 +60,17 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        const long long pitch = t->stride[t->rank - 2];
+        if (pitch < n) return -1;
+        if (nel > 0) {
+            long long expected = pitch;
+            for (int i = (int)t->rank - 2; i >= 1; --i) {
+                if (t->shape[i] <= 0 || expected > LLONG_MAX / t->shape[i]) return -1;
+                expected *= t->shape[i];
+                if (t->shape[i - 1] != 1 && t->stride[i - 1] != expected) return -1;
+            }
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;
@@ -84,5 +95,20 @@ static inline int r4d_refused(int code, const char* file, int line) {
     return code;
 }
 #define R4D_NO(code) r4d_refused((code), __FILE__, __LINE__)
+
+/* Check an operand's dtype (an absent optional operand passes). */
+static inline int r4d_dt(const RadTensor* t, uint32_t want) {
+    if (!t) return RAD_OK;
+    return t->dtype == want ? RAD_OK : RAD_E_DTYPE;
+}
+#define R4D_DT(t, want) \
+    do { const int _d = r4d_dt((t), (want)); if (_d != RAD_OK) return R4D_NO(_d); } while (0)
+
+/* Map a raw launch return code (0 ok, <0 geometry error, >0 hipError_t) to a RAD status. */
+static inline int r4d_raw_status(int rc, const char* file, int line) {
+    if (rc == 0) return RAD_OK;
+    return r4d_refused(rc < 0 ? RAD_E_SHAPE : RAD_E_DEVICE, file, line);
+}
+#define R4D_RAW(rc) r4d_raw_status((rc), __FILE__, __LINE__)
 
 #endif  /* R4D_ARGS_H */

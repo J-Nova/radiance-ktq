@@ -31,19 +31,19 @@ __device__ __forceinline__ uint16_t bf16_rtne_quiet(float f) {
 }
 
 __device__ __forceinline__ void valres_lerp_body(
-    const uint16_t* __restrict__ vr, long long vr_ld,
-    const uint16_t* __restrict__ nm, long long nm_ld,
-    const void*     __restrict__ lam, uint32_t lam_dt,
-    uint16_t*       __restrict__ out, long long o_ld,
+    const uint16_t* vr, long long vr_ld,
+    const uint16_t* nm, long long nm_ld,
+    const void*     lam, uint32_t lam_dt,
+    uint16_t*       out, long long o_ld,
     uint32_t M_o, uint32_t hidden)
 {
     const uint32_t m = blockIdx.x;
     if (m >= M_o) return;
     const float lv = load_lambda(lam, lam_dt);
     const float blend = 1.0f / (1.0f + expf(-lv));
-    const uint16_t* __restrict__ vr_row = vr + (size_t)m * (size_t)vr_ld;
-    const uint16_t* __restrict__ nm_row = nm + (size_t)m * (size_t)nm_ld;
-    uint16_t*       __restrict__ o_row  = out + (size_t)m * (size_t)o_ld;
+    const uint16_t* vr_row = vr + (size_t)m * (size_t)vr_ld;
+    const uint16_t* nm_row = nm + (size_t)m * (size_t)nm_ld;
+    uint16_t*       o_row  = out + (size_t)m * (size_t)o_ld;
 
     for (uint32_t i = threadIdx.x; i < hidden; i += kValresThreads) {
         const float a = bf16_to_f32(vr_row[i]);
@@ -84,20 +84,20 @@ __device__ __forceinline__ void valres_lerp_vec8_body(
 }
 
 __global__ __launch_bounds__(kValresThreads) void valres_lerp_kernel(
-    const uint16_t* __restrict__ vr, long long vr_ld,
-    const uint16_t* __restrict__ nm, long long nm_ld,
-    const void*     __restrict__ lam, uint32_t lam_dt,
-    uint16_t*       __restrict__ out, long long o_ld,
+    const uint16_t* vr, long long vr_ld,
+    const uint16_t* nm, long long nm_ld,
+    const void*     lam, uint32_t lam_dt,
+    uint16_t*       out, long long o_ld,
     uint32_t M_o, uint32_t hidden)
 {
     valres_lerp_body(vr, vr_ld, nm, nm_ld, lam, lam_dt, out, o_ld, M_o, hidden);
 }
 
 __global__ __launch_bounds__(kValresThreads) void r4dchain_valres_lerp(
-    const uint16_t* __restrict__ vr, long long vr_ld,
-    const uint16_t* __restrict__ nm, long long nm_ld,
-    const void*     __restrict__ lam, uint32_t lam_dt,
-    uint16_t*       __restrict__ out, long long o_ld,
+    const uint16_t* vr, long long vr_ld,
+    const uint16_t* nm, long long nm_ld,
+    const void*     lam, uint32_t lam_dt,
+    uint16_t*       out, long long o_ld,
     uint32_t M_o, uint32_t hidden)
 {
     r4d_chain_wait();
@@ -146,6 +146,8 @@ extern "C" int r4d_rad_valres_lerp(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_DTYPE);
     if (lam->dtype != RAD_BF16 && lam->dtype != RAD_F32)
         return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_aligned(lam->data, lam->dtype == RAD_F32 ? 4u : 2u))
+        return R4D_NO(RAD_E_ALIGN);
     if (r4d_numel(lam) < 1) return R4D_NO(RAD_E_SHAPE);
     if (out->rank < 1) return R4D_NO(RAD_E_SHAPE);
 
@@ -161,8 +163,31 @@ extern "C" int r4d_rad_valres_lerp(const RadArgs* a, RadStream s) {
     if (M_o > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
     if (M_o == 0) return RAD_OK;
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M_o <= 128;
-    const bool vec8 = (hidden % 8 == 0) &&
+    auto span_disjoint = [](const void* a_ptr, size_t a_bytes,
+                            const void* b_ptr, size_t b_bytes) -> bool {
+        const uintptr_t a_lo = reinterpret_cast<uintptr_t>(a_ptr);
+        const uintptr_t b_lo = reinterpret_cast<uintptr_t>(b_ptr);
+        return (a_lo <= UINTPTR_MAX - a_bytes) &&
+               (b_lo <= UINTPTR_MAX - b_bytes) &&
+               (a_lo + a_bytes <= b_lo || b_lo + b_bytes <= a_lo);
+    };
+    auto row_span_bytes = [](long long rows, long long ld, long long width, size_t* out_bytes) {
+        size_t elems = 0;
+        if (__builtin_mul_overflow((size_t)(rows - 1), (size_t)ld, &elems)) return false;
+        if (__builtin_add_overflow(elems, (size_t)width, &elems)) return false;
+        return !__builtin_mul_overflow(elems, sizeof(uint16_t), out_bytes);
+    };
+    size_t vr_bytes = 0, nm_bytes = 0, o_bytes = 0;
+    const size_t lam_bytes = lam->dtype == RAD_F32 ? sizeof(float) : sizeof(uint16_t);
+    const bool disjoint = row_span_bytes(M_o, vr_ld, hidden, &vr_bytes) &&
+                          row_span_bytes(M_o, nm_ld, hidden, &nm_bytes) &&
+                          row_span_bytes(M_o, o_ld, hidden, &o_bytes) &&
+                          span_disjoint(out->data, o_bytes, vr->data, vr_bytes) &&
+                          span_disjoint(out->data, o_bytes, nm->data, nm_bytes) &&
+                          span_disjoint(out->data, o_bytes, lam->data, lam_bytes);
+
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M_o);
+    const bool vec8 = (hidden % 8 == 0) && disjoint &&
                       r4d_aligned(vr->data, 16) && r4d_aligned(nm->data, 16) &&
                       r4d_aligned(out->data, 16) &&
                       (vr_ld % 8 == 0) && (nm_ld % 8 == 0) && (o_ld % 8 == 0);

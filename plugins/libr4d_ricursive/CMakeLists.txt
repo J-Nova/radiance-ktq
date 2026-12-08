@@ -49,6 +49,7 @@ if(KTQ_BUILD_TESTS)
     r4d_rows.cpp
     r4d_shapes.cpp
   )
+  target_compile_options(libr4d_ricursive_host_test PRIVATE -ffp-contract=off)
   target_include_directories(libr4d_ricursive_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_ricursive_host_test PRIVATE ktq_test_headers)
@@ -111,7 +112,9 @@ if(R4D_BUILD_HIP)
     set_tests_properties(libr4d_ricursive_claim_test PROPERTIES LABELS "host;unit;fast")
 
     add_executable(libr4d_ricursive_gpu_test tests/libr4d_ricursive_gpu_test.hip)
-    set_source_files_properties(tests/libr4d_ricursive_gpu_test.hip PROPERTIES LANGUAGE HIP)
+    set_source_files_properties(tests/libr4d_ricursive_gpu_test.hip PROPERTIES
+      LANGUAGE HIP
+      COMPILE_OPTIONS "-ffp-contract=off")
     target_include_directories(libr4d_ricursive_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_ricursive_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
