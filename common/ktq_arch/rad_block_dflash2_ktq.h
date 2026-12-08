@@ -858,6 +858,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                 RAD_NOWEIGHTS);
         if (o && rad_op_resolved(b, o))
             op_act_q = rw(b, o, {w.gate_up}, {w.ffq, w.ffs});
+    } else if (!cfg.act_i8 && qgr == RAD_SCALE_GROUP && !std::strcmp(g.dtype, "bf16") &&
+               (g.n_ff % 4) == 0 && rad_op_declared(b, "gated_quant_fp8")) {
+        const rad_op o = RAD_OP(b, "gated_quant_fp8",
+                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
+                                           RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
+                                           RAD_STR("act", "silu")),
+                                RAD_NOWEIGHTS);
+        if (o && rad_op_resolved(b, o))
+            op_act_q = rw(b, o, {w.gate_up}, {w.ffq, w.ffs});
     }
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
@@ -1080,9 +1089,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                       RAD_NOWEIGHTS),
                   {w.h}, {w.sel_h});
 
-    /* Fused DFlash2 conv delta ops (dflash_conv_had_quant_i8g, dflash_conv_add_rmsnorm).
-     * Controlled by KTQ_FUSE_DFLASH_CONV (default ON; =0 reverts to unfused dflash_conv +
-     * op_qh2 / add_rmsnorm). */
+    /* Fused DFlash2 conv delta ops (dflash_conv_had_quant_i8g, dflash_conv_quant_fp8,
+     * dflash_conv_add_rmsnorm). Controlled by KTQ_FUSE_DFLASH_CONV (default ON; =0 reverts to
+     * unfused dflash_conv + op_qh2 / add_rmsnorm). */
     if (ktq_fuse_env_on("KTQ_FUSE_DFLASH_CONV", KTQ_FUSE_DFLASH_CONV)) {
         const bool conv_shape_ok =
             !std::strcmp(g.dtype, "bf16") && (cfg.taps == 2 || cfg.taps == 4) &&
@@ -1091,10 +1100,12 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             cfg.block > 0 && (cfg.block & (cfg.block - 1)) == 0 &&
             (!block_lo || (block_lo > 0 && (block_lo & (block_lo - 1)) == 0));
 
-        if (conv_shape_ok && cfg.act_i8 && (qgr == 128 || qgr == 256) &&
-            (g.n_embd % qgr) == 0 && rad_op_declared(b, "dflash_conv_had_quant_i8g")) {
+        const char* const cq_op = cfg.act_i8 ? "dflash_conv_had_quant_i8g"
+                                             : "dflash_conv_quant_fp8";
+        const bool cq_grp_ok = cfg.act_i8 ? (qgr == 128 || qgr == 256) : (qgr == RAD_SCALE_GROUP);
+        if (conv_shape_ok && cq_grp_ok && (g.n_embd % qgr) == 0 && rad_op_declared(b, cq_op)) {
             auto decl_cq = [&](int64_t bsz, rad_weight base_w) -> rad_op {
-                const rad_op h = RAD_OP(b, "dflash_conv_had_quant_i8g",
+                const rad_op h = RAD_OP(b, cq_op,
                                         RAD_PARAMS(RAD_RANGE("T", 1, qrows),
                                                    RAD_INT("hidden_size", g.n_embd),
                                                    RAD_INT("taps", cfg.taps),

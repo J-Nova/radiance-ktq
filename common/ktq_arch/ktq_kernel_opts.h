@@ -67,6 +67,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "qwen35_ktq", 0, 5.1 },
         /* the qwen4exp / qwen4moe / qwen4 builds: on (keptn's DFlash2 serving configuration for Qwen4-35B-A3B) */
         { "qwen4_ktq", 1, 0.0 },
+        /* Ripple-65B (RicursiveForCausalLM): automatic int8_verify on dense KTQ tiers up to 5.1 bpw */
+        { "ricursive_ktq", 0, 5.1 },
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

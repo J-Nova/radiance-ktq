@@ -1934,6 +1934,8 @@ static void test_kernel_opts_rules() {
     assert(cap > 5.0 && cap < 6.0);
     o = ktq_kernel_opts_from(sv, "qwen35_ktq");
     assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* 5.00 bpw: on */
+    o = ktq_kernel_opts_from(sv, "ricursive_ktq");
+    assert(o.int8_verify == 1 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* ricursive_ktq 5.00 bpw: on */
     o = ktq_kernel_opts_from(sv, "gemma4_ktq");
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_DEFAULT);   /* the "*" row: no rule, off */
     o = ktq_kernel_opts_from(sv, "qwen4_ktq");
@@ -1941,6 +1943,8 @@ static void test_kernel_opts_rules() {
     sv.add(96, 4096, 512);    /* more K6: mean 5.67 */
     assert(sv.bpw() > cap);
     o = ktq_kernel_opts_from(sv, "qwen35_ktq");
+    assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* past the cap: off */
+    o = ktq_kernel_opts_from(sv, "ricursive_ktq");
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* past the cap: off */
     assert(ktq_kernel_opts_from(sv, "qwen4_ktq").int8_verify == 1);
     assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "qwen4_ktq").int8_verify == 1);
