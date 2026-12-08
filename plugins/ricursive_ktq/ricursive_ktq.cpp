@@ -173,6 +173,39 @@ static int parse_opt_double(const RadModelMeta* m, const char* key, double dflt,
     return RAD_OK;
 }
 
+static int parse_hybrid_layer_pattern(const char* s, int64_t n_layers, std::vector<int>* is_full) {
+    is_full->clear();
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+               *p == ',' || *p == '[' || *p == ']') {
+            ++p;
+        }
+        if (!*p) break;
+        const char* tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+               *p != ',' && *p != '[' && *p != ']') {
+            ++p;
+        }
+        const size_t len = (size_t)(p - tok);
+        if (len == 1 && tok[0] == '1') {
+            is_full->push_back(0); /* 1 = sliding_attention */
+        } else if (len == 1 && tok[0] == '0') {
+            is_full->push_back(1); /* 0 = full_attention */
+        } else {
+            fprintf(stderr, "radiance: ricursive_ktq: hybrid_layer_pattern contains invalid "
+                            "entry '%.*s' (expected 0 or 1)\n", (int)len, tok);
+            return RAD_E_INVAL;
+        }
+    }
+    if ((int64_t)is_full->size() != n_layers) {
+        fprintf(stderr, "radiance: ricursive_ktq: hybrid_layer_pattern names %zu layers, "
+                        "model has %lld\n", is_full->size(), (long long)n_layers);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
 static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
     if (!meta || meta->n_layers <= 0) return RAD_E_INVAL;
 
@@ -209,6 +242,7 @@ static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
 
     s.sliding_window = meta_text_geti(meta, "sliding_window", 1024);
     const char* lt = meta_text_gets(meta, "layer_types", nullptr);
+    const char* hlp = meta_text_gets(meta, "hybrid_layer_pattern", nullptr);
     if (lt && *lt) {
         RAD_ARCH_TRY(parse_layer_kinds("ricursive", lt, {"full_attention"}, "sliding_attention",
                                        &s.is_full));
@@ -217,6 +251,8 @@ static int read_spec(const RadModelMeta* meta, RicursiveSpec& s) {
                     s.is_full.size(), (long long)meta->n_layers);
             return RAD_E_INVAL;
         }
+    } else if (hlp && *hlp && std::strcmp(hlp, "null") != 0) {
+        RAD_ARCH_TRY(parse_hybrid_layer_pattern(hlp, meta->n_layers, &s.is_full));
     } else {
         s.is_full.resize((size_t)meta->n_layers);
         for (int64_t l = 0; l < meta->n_layers; ++l)
@@ -861,6 +897,13 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 256);
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 32);
     dc.causal      = meta_text_getb(meta, "is_causal", false, "draft.") ? 1 : 0;
+    if (ctx->draft_tree != 0) {
+        if (!ctx->draft_coupling) {
+            fprintf(stderr, "radiance: ricursive_ktq: --draft-tree is unsupported\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        rad_note(b, "DFlash2 tree: --draft-coupling on uses chain verification");
+    }
     dc.tree        = false;
     dc.window      = 0; /* Per-layer windows use split kv_draft_win and kv_draft_full pools. */
     dc.escale      = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
@@ -904,14 +947,53 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     /* Mask padded vocabulary rows (e.g. Ripple-65B-Preview: 100278..100351) out of the coarse
      * draft head's top-k so quantization noise cannot propose non-token IDs. Keep mask_token
-     * itself valid for embed_lookup, and guard against checkpoints where pad_token_id >= mask. */
+     * itself valid for embed_lookup, and guard against checkpoints where pad/bos/eos >= mask. */
     {
-        int64_t vocab_real = meta_text_geti(meta, "unpadded_vocab_size", 0);
-        if (vocab_real <= 0) vocab_real = meta_text_geti(meta, "vocab_real", 0);
-        const int64_t pad_id = meta_text_geti(meta, "pad_token_id", -1);
-        if (vocab_real <= 0 && mask_token > 0 && (int64_t)mask_token > pad_id &&
-            (int64_t)mask_token < dg.n_vocab_all)
-            vocab_real = (int64_t)mask_token;
+        const char* uv_s = meta_text_gets(meta, "unpadded_vocab_size", nullptr);
+        const char* vr_s = meta_text_gets(meta, "vocab_real", nullptr);
+        const char* explicit_key = nullptr;
+        const char* explicit_val = nullptr;
+        if (uv_s && *uv_s && std::strcmp(uv_s, "null") != 0) {
+            explicit_key = "unpadded_vocab_size";
+            explicit_val = uv_s;
+        } else if (vr_s && *vr_s && std::strcmp(vr_s, "null") != 0) {
+            explicit_key = "vocab_real";
+            explicit_val = vr_s;
+        }
+        int64_t vocab_real = 0;
+        if (explicit_key) {
+            if (!parse_strict_i64(explicit_val, &vocab_real) ||
+                vocab_real <= 0 || vocab_real > dg.n_vocab_all) {
+                fprintf(stderr, "radiance: ricursive_ktq: %s '%s' must be in (0, %lld]\n",
+                        explicit_key, explicit_val, (long long)dg.n_vocab_all);
+                return RAD_E_INVAL;
+            }
+        } else {
+            int64_t max_special = meta_text_geti(meta, "pad_token_id", -1);
+            max_special = std::max(
+                max_special, static_cast<int64_t>(meta_text_geti(meta, "bos_token_id", -1)));
+            const char* eos_s = meta_text_gets(meta, "eos_token_id", nullptr);
+            if (eos_s && *eos_s && std::strcmp(eos_s, "null") != 0) {
+                const char* p = eos_s;
+                while (*p) {
+                    while (*p && (*p == ' ' || *p == '\t' || *p == ',' || *p == '[' || *p == ']'))
+                        ++p;
+                    if (!*p) break;
+                    char* end = nullptr;
+                    const long long v = std::strtoll(p, &end, 10);
+                    if (end == p) {
+                        ++p;
+                        continue;
+                    }
+                    if (v > max_special) max_special = (int64_t)v;
+                    p = end;
+                }
+            }
+            if (mask_token > 0 && (int64_t)mask_token > max_special &&
+                (int64_t)mask_token < dg.n_vocab_all) {
+                vocab_real = (int64_t)mask_token;
+            }
+        }
         if (vocab_real > 0 && vocab_real < dg.n_vocab_all) dc.vocab_real = vocab_real;
     }
 
@@ -1007,9 +1089,12 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
     if (dg.max_tok < dc.block) {
-        fprintf(stderr, "radiance: ricursive_ktq: max_tok %lld is smaller than DFlash2 "
-                        "block_size %lld\n", (long long)dg.max_tok, (long long)dc.block);
-        return RAD_E_INVAL;
+        if (!ctx->shape_probe) {
+            fprintf(stderr, "radiance: ricursive_ktq: max_tok %lld is smaller than DFlash2 "
+                            "block_size %lld\n", (long long)dg.max_tok, (long long)dc.block);
+            return RAD_E_INVAL;
+        }
+        dg.max_tok = dc.block;
     }
     const int64_t lo_rows = dc.short_rows > 0 ? dc.short_rows : Dflash2Ricursive::kShortBlock;
     const int64_t block_lo = dc.short_block && lo_rows >= 2 && dc.block > lo_rows ? lo_rows : 0;
@@ -1355,7 +1440,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.op_embed || (world > 1 && !m.op_embed_ar) || (s.use_valres && !m.op_vr_seed))
         return RAD_E_INVAL;
 
-    if (ctx->max_spec > 0 && dflash_kind(meta) == 2) {
+    if (rad_ctx_draft_head(ctx) && dflash_kind(meta) == 2) {
         const char* key = "draft.dflash_config.target_layer_ids";
         const char* tids = rad_meta_gets(meta, key, nullptr);
         if (!tids) {
