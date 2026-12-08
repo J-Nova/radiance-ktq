@@ -157,7 +157,7 @@ __device__ __forceinline__ void r4d_chain_done() {
 }
 #endif  /* __HIP__ */
 
-/* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
+/* A chained launch only at steps of up to 64 token rows: above that the waiting blocks hold room
  * a wide predecessor needs. */
-constexpr long long kR4dChainMaxRows = 32;
+constexpr long long kR4dChainMaxRows = 64;
 inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }

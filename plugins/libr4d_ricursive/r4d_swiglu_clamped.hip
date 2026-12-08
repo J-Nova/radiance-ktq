@@ -6,7 +6,7 @@
 //   y[r, i] = bf16((g / (1.0f + expf(-g))) * u)
 // in FP32 with RTNE rounding. Note: fminf/fmaxf follow IEEE minNum/maxNum semantics (a NaN
 // input clamps to limit/-limit), matching stock libr4d/r4d_glm.hip:566-568 verbatim.
-// Provides chained (M <= 32) and vectorized 16-byte (vec8) paths so Ricursive MLP layers
+// Provides chained (M <= 64) and vectorized 16-byte (vec8) paths so Ricursive MLP layers
 // avoid AQL chain breaks on stock Radiance v2.6.0.
 #include <hip/hip_runtime.h>
 #include <climits>

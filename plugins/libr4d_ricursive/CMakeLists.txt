@@ -69,6 +69,7 @@ if(R4D_BUILD_HIP)
   set(R4D_UNITS
     r4d_attn_paged_gqa10
     r4d_dflash_conv_t4_g16_bf16
+    r4d_dflash_conv_fused
     r4d_valres
     r4d_swiglu_clamped
   )
@@ -82,6 +83,7 @@ if(R4D_BUILD_HIP)
   endforeach()
 
   set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_dflash_conv_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_valres.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_swiglu_clamped.hip
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

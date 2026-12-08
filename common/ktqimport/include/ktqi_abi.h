@@ -29,14 +29,16 @@
  * (KTQI_AQ_MIN_ROWS, the dense op's own KTQI_A8_MIN_ROWS) with it is refused: a producer that wrote planes
  * instead of `a` (`pre` below) has left `a` stale, so the caller issues AQ only from that many rows.
  *
- * ktqi_actq parameters: M (rows), K, planes (1..6), pre (optional, "none"), eps / wadd (f64, pre rmsnorm); operands: x
- * (f16 | bf16 [M, K]; [M, 2K] for silu_mul / gelu_mul), s0 (weight, f16 [K]), s1 .. s5 (weights, optional: planes > 1),
- * out (u8 [M, ktqi_aq_row_bytes(K, planes)]), x2 (optional, bf16 [M, K]: mul / sigmoid_mul second factor), g (optional
- * weight, f32 | bf16 [K]: rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
+ * ktqi_actq parameters: M (rows), K, planes (1..6), pre (optional, "none"), eps / wadd (f64, pre rmsnorm), limit
+ * (f64, optional, default 20.0, pre swiglu_clamped); operands: x (f16 | bf16 [M, K]; [M, 2K] for silu_mul / gelu_mul /
+ * swiglu_clamped), s0 (weight, f16 [K]), s1 .. s5 (weights, optional: planes > 1), out (u8 [M, ktqi_aq_row_bytes(K,
+ * planes)]), x2 (optional, bf16 [M, K]: mul / sigmoid_mul second factor), g (optional weight, f32 | bf16 [K]:
+ * rmsnorm's gain), h (optional out, bf16 [M, K]: the pre stage's value, written when given).
  * `pre` folds the producer into the quantiser, the value quantised being radiance's unfused op's bf16 output byte for
  * byte (libr4d r4d_model_bf16.hip, its arithmetic copied): "rmsnorm" bf16(x rsqrt(mean(x^2) + eps)
  * (g + wadd)), the sum of squares in rmsnorm_kernel's kR4dSumLanes partition and wave order; "silu_mul" bf16(silu(x[:,
- * :K]) x[:, K:]); "gelu_mul" bf16(gelu_tanh(x[:, :K]) x[:, K:]); "mul" bf16(x x2); "sigmoid_mul" bf16(x bf16(sigmoid(x2))).
+ * :K]) x[:, K:]); "gelu_mul" bf16(gelu_tanh(x[:, :K]) x[:, K:]); "swiglu_clamped" bf16(silu(min(x[:, :K], limit))
+ * clamp(x[:, K:], -limit, limit)); "mul" bf16(x x2); "sigmoid_mul" bf16(x bf16(sigmoid(x2))).
  * x is bf16 for every pre but "none".
  *
  * Residual (version 5, pre "rmsnorm" only): param res = 1 and operands res (bf16 [M, K]) and xo (out, bf16 [M, K]): the
@@ -84,9 +86,9 @@ enum { KTQI_OPD_A = 0, KTQI_OPD_RECORD = 1, KTQI_OPD_SUH = 2, KTQI_OPD_SVH = 3, 
 enum { KTQI_AQ_X = 0, KTQI_AQ_S0 = 1, KTQI_AQ_OUT = 7, KTQI_AQ_X2 = 8, KTQI_AQ_G = 9, KTQI_AQ_H = 10,
        KTQI_AQ_RES = 11, KTQI_AQ_XO = 12,   /* version 5: the residual add (param res = 1) */
        KTQI_AQ_N_OPD = 13, KTQI_AQ_N_OPD_MIN = 8, KTQI_AQ_MAX_PLANES = 6 };
-/* ktqi_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul) */
+/* ktqi_actq's producer stage (`pre`; version 6 adds gelu_mul and sigmoid_mul, r0.6.3 adds swiglu_clamped) */
 enum { KTQI_AQ_PRE_NONE = 0, KTQI_AQ_PRE_RMSNORM = 1, KTQI_AQ_PRE_SILU_MUL = 2, KTQI_AQ_PRE_MUL = 3,
-       KTQI_AQ_PRE_GELU_MUL = 4, KTQI_AQ_PRE_SIGMOID_MUL = 5 };
+       KTQI_AQ_PRE_GELU_MUL = 4, KTQI_AQ_PRE_SIGMOID_MUL = 5, KTQI_AQ_PRE_SWIGLU_CLAMPED = 6 };
 /* the fewest real rows a dense launch reads aq at: the A8 path's threshold (ktqi_a8.h KTQI_A8_MIN_ROWS, 129 since the A8
  * path took the 129..511-row launches; a ktqi whose threshold is higher refuses aq below it) */
 #define KTQI_AQ_MIN_ROWS 129
@@ -150,6 +152,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
         { "wadd",     RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "form",     RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "res",      RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
     };
     static const RadOperandSpec aq_opd[KTQI_AQ_N_OPD] = {
         { "x",   RAD_OPD_IN,     0 },
@@ -176,7 +179,7 @@ static inline const RadOpSchema* ktqi_schema_at(int i) {
           "KTQ's activation quantiser for the A8 path, one x for up to six consumers: per row and consumer i, x scaled "
           "by s_i, rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own a8g128 planes, packed per "
           "row as [planes][K] int8 then [planes][K / 128] f32 (form xb, version 4: the mad GEMV's broadcast form); `pre` "
-          "folds the producer (rmsnorm, silu_mul, mul, gelu_mul, sigmoid_mul) in; with res (version 5) rmsnorm's residual "
+          "folds the producer (rmsnorm, silu_mul, mul, gelu_mul, sigmoid_mul, swiglu_clamped) in; with res (version 5) rmsnorm's residual "
           "add x = x + res too. include/ktqi_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
@@ -190,6 +193,7 @@ static inline int ktqi_aq_pre_parse(const char* s) {
     if (!strcmp(s, "mul")) return KTQI_AQ_PRE_MUL;
     if (!strcmp(s, "gelu_mul")) return KTQI_AQ_PRE_GELU_MUL;
     if (!strcmp(s, "sigmoid_mul")) return KTQI_AQ_PRE_SIGMOID_MUL;
+    if (!strcmp(s, "swiglu_clamped")) return KTQI_AQ_PRE_SWIGLU_CLAMPED;
     return -1;
 }
 

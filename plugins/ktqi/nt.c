@@ -566,9 +566,10 @@ int ktqi_nt_unrelayout(const RadParam* p, int n_p, int operand, const RadEncodin
 
 /* ------------------------------------------------------------------ ktqi_actq (AQ, ktqi_abi.h version 3) */
 
-/* x [M, K] f16 | bf16 ([M, 2K] bf16 for silu_mul), s0 .. s(planes - 1) f16 [K], out u8 [>= M, >= ktqi_aq_row_bytes(K,
- * planes)], pitch % 4; pre rmsnorm: g f32 | bf16 [K]; pre mul: x2 bf16 [M, K]; h (optional) bf16 [M, K]; res = 1 (pre
- * rmsnorm, version 5): res and xo bf16 [M, K]. */
+/* x [M, K] f16 | bf16 ([M, 2K] bf16 for silu_mul / gelu_mul / swiglu_clamped), s0 .. s(planes - 1) f16 [K], out u8
+ * [>= M, >= ktqi_aq_row_bytes(K, planes)], pitch % 4; pre rmsnorm: g f32 | bf16 [K]; pre mul / sigmoid_mul: x2 bf16
+ * [M, K]; pre swiglu_clamped: limit > 0 (default 20.0); h (optional) bf16 [M, K]; res = 1 (pre rmsnorm, version 5):
+ * res and xo bf16 [M, K]. */
 int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     int64_t M, K;
     int planes, pre;
@@ -589,7 +590,8 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
     if (pre != KTQI_AQ_PRE_NONE && x->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (rad_dtype_bytes(o->dtype, 1) != 1) return RAD_E_DTYPE;
     const int64_t xw = flat_width(x), T = x->shape[0];
-    const int stacked_pre = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL);
+    const int stacked_pre = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL ||
+                             pre == KTQI_AQ_PRE_SWIGLU_CLAMPED);
     const int x2_pre = (pre == KTQI_AQ_PRE_MUL || pre == KTQI_AQ_PRE_SIGMOID_MUL);
     if (xw < (stacked_pre ? 2 * K : K) || T < 1 || o->rank != 2 || o->shape[0] < T ||
         o->stride[0] < rowb || o->stride[0] % (form == KTQI_AQ_FORM_XB ? 256 : 4) ||
@@ -619,6 +621,12 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
         q.g_f32 = gn->dtype == RAD_F32;
         q.eps = (float)rad_param_getf(a->p, a->n_p, "eps", 1e-6);
         q.wadd = (float)rad_param_getf(a->p, a->n_p, "wadd", 0.0);
+    }
+    if (pre == KTQI_AQ_PRE_SWIGLU_CLAMPED) {
+        const double lim = rad_param_getf(a->p, a->n_p, "limit", 20.0);
+        const float flim = (float)lim;
+        if (!isfinite(lim) || !isfinite(flim) || flim <= 0.0f) return RAD_E_SHAPE;
+        q.limit = flim;
     }
     if (h && h->data) {
         if (pre == KTQI_AQ_PRE_NONE || h->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -721,7 +729,8 @@ int ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     out->idx_const = -1;
     if (operand == KTQI_AQ_X) {
         out->dtype = pre ? RAD_BF16 : RAD_F16; out->rank = 2; out->shape[0] = M;
-        out->shape[1] = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL) ? 2 * K : K;
+        out->shape[1] = (pre == KTQI_AQ_PRE_SILU_MUL || pre == KTQI_AQ_PRE_GELU_MUL ||
+                         pre == KTQI_AQ_PRE_SWIGLU_CLAMPED) ? 2 * K : K;
         out->fill = RAD_FILL_NORMAL;
     }
     else if (operand == KTQI_AQ_X2 || operand == KTQI_AQ_H) {   /* absent unless the pre stage reads / writes it */

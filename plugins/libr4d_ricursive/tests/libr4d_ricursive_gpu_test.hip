@@ -140,6 +140,9 @@ struct PluginKernels {
     const RadKernelInfo* attn_qrow_bf16 = nullptr;
     const RadKernelInfo* attn_qrow_i8 = nullptr;
     const RadKernelInfo* dflash_conv = nullptr;
+    const RadKernelInfo* dflash_conv_had_quant_i8g = nullptr;
+    const RadKernelInfo* dflash_conv_add_rmsnorm = nullptr;
+    const RadKernelInfo* dflash_conv_quant_fp8 = nullptr;
     const RadKernelInfo* valres_lerp = nullptr;
     const RadKernelInfo* swiglu_clamped = nullptr;
 };
@@ -168,12 +171,19 @@ PluginKernels load_plugin(const char* path) {
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_bf16kv") == 0) pk.attn_qrow_bf16 = k;
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_i8kv") == 0) pk.attn_qrow_i8 = k;
         else if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) pk.dflash_conv = k;
+        else if (std::strcmp(k->name, "dflash_conv_had_quant_i8g_t4_g16_bf16") == 0)
+            pk.dflash_conv_had_quant_i8g = k;
+        else if (std::strcmp(k->name, "dflash_conv_add_rmsnorm_t4_g16_bf16") == 0)
+            pk.dflash_conv_add_rmsnorm = k;
+        else if (std::strcmp(k->name, "dflash_conv_quant_fp8_t4_g16_bf16") == 0)
+            pk.dflash_conv_quant_fp8 = k;
         else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
         else if (std::strcmp(k->name, "swiglu_clamped_bf16") == 0) pk.swiglu_clamped = k;
     }
     check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
-              pk.dflash_conv && pk.valres_lerp && pk.swiglu_clamped,
-          "all 7 kernel rows resolved");
+              pk.dflash_conv && pk.dflash_conv_had_quant_i8g && pk.dflash_conv_add_rmsnorm &&
+              pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
+          "all 10 kernel rows resolved");
     return pk;
 }
 
@@ -286,6 +296,49 @@ void ref_valres_lerp(const uint16_t* vr, const uint16_t* nm, float lam, uint16_t
             out[(size_t)m * o_ld + i] = f2bf(a + blend * (b - a));
         }
     }
+}
+
+void ref_fwht128(float* v) {
+    for (int h = 1; h < 128; h <<= 1) {
+        for (int i = 0; i < 128; i += 2 * h) {
+            for (int j = 0; j < h; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + h];
+                v[i + j]     = a + b;
+                v[i + j + h] = a - b;
+            }
+        }
+    }
+}
+
+uint8_t ref_f32_to_e4m3_rtne(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    const uint8_t sign = (uint8_t)((u >> 24) & 0x80u);
+    const float ax = std::fabs(x);
+    if (ax == 0.0f) return sign;
+    if (ax >= 448.0f) return sign | 0x7Eu;
+    if (ax < 0.015625f) {
+        const float scaled = ax * 512.0f;
+        const float fl = std::floor(scaled);
+        const float rem = scaled - fl;
+        int m = (int)fl;
+        if (rem > 0.5f || (rem == 0.5f && (m & 1))) ++m;
+        if (m >= 8) return sign | 0x08u;
+        return sign | (uint8_t)m;
+    }
+    const int f32_exp = (int)((u >> 23) & 0xFFu) - 127;
+    const uint32_t f32_man = u & 0x7FFFFFu;
+    int e4 = f32_exp + 7;
+    const uint32_t lsb = (f32_man >> 20) & 1u;
+    const uint32_t rounded = f32_man + 0x7FFFFu + lsb;
+    uint32_t m3 = rounded >> 20;
+    if (m3 >= 8u) {
+        m3 = 0;
+        ++e4;
+    }
+    if (e4 > 15 || (e4 == 15 && m3 >= 7u)) return sign | 0x7Eu;
+    return sign | (uint8_t)((e4 << 3) | m3);
 }
 
 /* ================================================================ Device Tests */
@@ -474,6 +527,15 @@ void test_attn_suite(const PluginKernels& pk) {
                         3, { 2, 3, 1 }, { 24, 40, 12 }, 2, 0, 16, 1, 0.01f });
     run_attn_case(pk, { "partial_neg_pos_valid_blocks", false, false, true, false, false, false, false,
                         1, { 4 }, { 2 }, 2, 1, 1, 0, 0.01f });
+    /* SWA interior fast-path parity across WMMA prefill tiles (q_len=96, ctx=192, window=64). */
+    run_attn_case(pk, { "wmma_bf16_prefill_swa64_causal", false, false, false, false, false, false, false,
+                        1, { 96 }, { 192 }, 2, 1, 64, 0, 0.02f });
+    run_attn_case(pk, { "wmma_i8_prefill_swa64_causal", true, false, false, false, true, false, false,
+                        1, { 96 }, { 192 }, 2, 1, 64, 0, 0.025f });
+    run_attn_case(pk, { "wmma_bf16_prefill_swa64_noncausal", false, false, false, false, false, false, false,
+                        1, { 96 }, { 192 }, 2, 0, 64, 0, 0.02f });
+    run_attn_case(pk, { "wmma_i8_prefill_swa64_noncausal", true, false, false, false, true, false, false,
+                        1, { 96 }, { 192 }, 2, 0, 64, 0, 0.025f });
 }
 
 void test_dflash_conv_suite(const PluginKernels& pk) {
@@ -482,8 +544,8 @@ void test_dflash_conv_suite(const PluginKernels& pk) {
                                   std::tuple<int,int,int,int>{3, 256, 16, 1},
                                   std::tuple<int,int,int,int>{8, 256, 1, 1},
                                   std::tuple<int,int,int,int>{16, 5120, 16, 1},
-                                  std::tuple<int,int,int,int>{32, 512, 16, 1},
-                                  std::tuple<int,int,int,int>{33, 512, 16, 1},
+                                  std::tuple<int,int,int,int>{64, 512, 16, 1},
+                                  std::tuple<int,int,int,int>{65, 512, 16, 1},
                                   std::tuple<int,int,int,int>{200, 256, 16, 0} }) {
         const int NG = H / 16, dpitch = 2 * 4 * NG;
         std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), ref((size_t)T * H, 0);
@@ -561,8 +623,8 @@ void test_valres_suite(const PluginKernels& pk) {
     std::printf("[GPU] valres_lerp vec8/scalar suite...\n");
     for (auto [M, H, f32_lam, ch] : { std::tuple<int,int,bool,int>{1, 5120, false, 1},
                                       std::tuple<int,int,bool,int>{16, 5120, true, 1},
-                                      std::tuple<int,int,bool,int>{32, 5120, true, 1},
-                                      std::tuple<int,int,bool,int>{33, 5120, true, 1},
+                                      std::tuple<int,int,bool,int>{64, 5120, true, 1},
+                                      std::tuple<int,int,bool,int>{65, 5120, true, 1},
                                       std::tuple<int,int,bool,int>{256, 5120, true, 0},
                                       std::tuple<int,int,bool,int>{257, 5120, false, 0},
                                       std::tuple<int,int,bool,int>{5, 132, true, 1} }) {
@@ -645,12 +707,281 @@ void test_valres_suite(const PluginKernels& pk) {
     }
 }
 
+void test_dflash_conv_fused_suite(const PluginKernels& pk) {
+    std::printf("[GPU] dflash_conv fused suite (had_quant_i8g, quant_fp8, add_rmsnorm)...\n");
+
+    /* 1. dflash_conv_had_quant_i8g: group=128 & 256, T=16, 64 (chained), 65 (unchained). */
+    for (auto [T, H, bsz, qgrp] : { std::tuple<int,int,int,int>{16, 5120, 16, 128},
+                                    std::tuple<int,int,int,int>{64, 512, 16, 128},
+                                    std::tuple<int,int,int,int>{65, 512, 4, 256} }) {
+        const int NG = H / 16, dpitch = 2 * 4 * NG, nkb = H / qgrp;
+        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), h2((size_t)T * H);
+        for (auto& v : x) v = f2bf(rndf(-1.2f, 1.2f));
+        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
+        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
+        ref_dflash_conv(x.data(), delta.data(), base.data(), h2.data(), T, H, dpitch, NG, bsz);
+
+        std::vector<int8_t> ref_q((size_t)T * H, 0);
+        std::vector<float> ref_s((size_t)T * nkb, 0.0f);
+        const int sub_n = qgrp / 128;
+        for (int t = 0; t < T; ++t) {
+            for (int kb = 0; kb < nkb; ++kb) {
+                float rot[256];
+                float mx = 0.0f;
+                for (int sub = 0; sub < sub_n; ++sub) {
+                    const int c0 = (kb * sub_n + sub) * 128;
+                    for (int j = 0; j < 128; ++j) rot[sub * 128 + j] = bf2f(h2[(size_t)t * H + c0 + j]);
+                    ref_fwht128(rot + sub * 128);
+                    for (int j = 0; j < 128; ++j) mx = std::max(mx, std::fabs(rot[sub * 128 + j]));
+                }
+                const float sc = mx > 0.0f ? mx * (1.0f / 127.0f) : 1.0f;
+                ref_s[(size_t)t * nkb + kb] = sc;
+                const float inv = 1.0f / sc;
+                for (int j = 0; j < qgrp; ++j) {
+                    const float cl = std::min(std::max(rot[j] * inv, -127.0f), 127.0f);
+                    ref_q[(size_t)t * H + kb * qgrp + j] = (int8_t)(int)std::rintf(cl);
+                }
+            }
+        }
+
+        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base);
+        DevBuf<int8_t> d_q0((size_t)T * H), d_q1((size_t)T * H);
+        DevBuf<float> d_s0((size_t)T * nkb), d_s1((size_t)T * nkb);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[5] = {
+                mk_t(d_x.ptr, RAD_BF16, { T, H }),
+                mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+                mk_t(ch ? d_q1.ptr : d_q0.ptr, RAD_I8, { T, H }),
+                mk_t(ch ? d_s1.ptr : d_s0.ptr, RAD_F32, { T, nkb }),
+            };
+            RadParam ps[] = {
+                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
+                RAD_INT("group", qgrp), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 5, ps, 9, nullptr, 0 };
+            check(pk.dflash_conv_had_quant_i8g->launch(&a, nullptr) == RAD_OK,
+                  "dflash_conv_had_quant_i8g launch ok");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        const auto q0 = d_q0.to_host(), q1 = d_q1.to_host();
+        const auto s0 = d_s0.to_host(), s1 = d_s1.to_host();
+        check(q0 == q1 && s0 == s1, "dflash_conv_had_quant_i8g chain=0 == chain=1 bit-exact");
+        int q_bad = 0;
+        float s_err = 0.0f;
+        for (size_t i = 0; i < ref_q.size(); ++i)
+            if (std::abs((int)q0[i] - (int)ref_q[i]) > 1) ++q_bad;
+        for (size_t i = 0; i < ref_s.size(); ++i)
+            s_err = std::max(s_err, std::fabs(s0[i] - ref_s[i]) / std::max(ref_s[i], 1e-6f));
+        check(q_bad == 0 && s_err < 1e-5f, "dflash_conv_had_quant_i8g matches host ref");
+        std::printf("  ok dflash_conv_had_quant_i8g T=%d H=%d bsz=%d qgrp=%d q_bad=%d s_err=%g\n",
+                    T, H, bsz, qgrp, q_bad, s_err);
+    }
+
+    /* 2. dflash_conv_quant_fp8: T=16, 64 (chained), 65 (unchained), plus zero-row scale==1.0f check. */
+    for (auto [T, H, bsz] : { std::tuple<int,int,int>{16, 5120, 16},
+                              std::tuple<int,int,int>{64, 512, 16},
+                              std::tuple<int,int,int>{65, 512, 4} }) {
+        const int NG = H / 16, dpitch = 2 * 4 * NG, nkb = H / 128;
+        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), h2((size_t)T * H);
+        for (auto& v : x) v = f2bf(rndf(-1.5f, 1.5f));
+        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
+        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
+        /* Force row 0 (start of block 0) to exact zero to verify zero-group scale == 1.0f. */
+        for (int h = 0; h < H; ++h) x[h] = 0;
+        ref_dflash_conv(x.data(), delta.data(), base.data(), h2.data(), T, H, dpitch, NG, bsz);
+
+        std::vector<uint8_t> ref_q((size_t)T * H, 0);
+        std::vector<float> ref_s((size_t)T * nkb, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int kb = 0; kb < nkb; ++kb) {
+                float mx = 0.0f;
+                for (int j = 0; j < 128; ++j)
+                    mx = std::max(mx, std::fabs(bf2f(h2[(size_t)t * H + kb * 128 + j])));
+                const float sc = mx > 0.0f ? mx * (1.0f / 448.0f) : 1.0f;
+                ref_s[(size_t)t * nkb + kb] = sc;
+                const float inv = 1.0f / sc;
+                for (int j = 0; j < 128; ++j) {
+                    const float v = bf2f(h2[(size_t)t * H + kb * 128 + j]);
+                    const float cl = std::min(std::max(v * inv, -448.0f), 448.0f);
+                    ref_q[(size_t)t * H + kb * 128 + j] = ref_f32_to_e4m3_rtne(cl);
+                }
+            }
+        }
+
+        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base);
+        DevBuf<uint8_t> d_q0((size_t)T * H), d_q1((size_t)T * H);
+        DevBuf<float> d_s0((size_t)T * nkb), d_s1((size_t)T * nkb);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[5] = {
+                mk_t(d_x.ptr, RAD_BF16, { T, H }),
+                mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+                mk_t(ch ? d_q1.ptr : d_q0.ptr, RAD_F8E4M3, { T, H }),
+                mk_t(ch ? d_s1.ptr : d_s0.ptr, RAD_F32, { T, nkb }),
+            };
+            RadParam ps[] = {
+                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
+                RAD_INT("group", 128), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 5, ps, 9, nullptr, 0 };
+            check(pk.dflash_conv_quant_fp8->launch(&a, nullptr) == RAD_OK,
+                  "dflash_conv_quant_fp8 launch ok");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        const auto q0 = d_q0.to_host(), q1 = d_q1.to_host();
+        const auto s0 = d_s0.to_host(), s1 = d_s1.to_host();
+        check(q0 == q1 && s0 == s1, "dflash_conv_quant_fp8 chain=0 == chain=1 bit-exact");
+        int fp8_bad = 0;
+        for (size_t i = 0; i < ref_q.size(); ++i) {
+            const uint8_t a = q0[i], b = ref_q[i];
+            if (a == b) continue;
+            if ((a & 0x7Fu) == 0u && (b & 0x7Fu) == 0u) continue;
+            if ((a & 0x80u) != (b & 0x80u) ||
+                std::abs((int)(a & 0x7Fu) - (int)(b & 0x7Fu)) > 1)
+                ++fp8_bad;
+        }
+        check(fp8_bad == 0 && s0 == ref_s, "dflash_conv_quant_fp8 matches host E4M3 ref");
+        check(s0[0] == 1.0f && (q0[0] & 0x7Fu) == 0u,
+              "dflash_conv_quant_fp8 zero row scale == 1.0");
+        std::printf("  ok dflash_conv_quant_fp8 T=%d H=%d bsz=%d bad=%d\n",
+                    T, H, bsz, fp8_bad);
+    }
+
+    /* 3. dflash_conv_add_rmsnorm: THR 1024/512/256 (T=16, 64, 65, 128), f32 & bf16 gain, finish slice. */
+    for (auto [T, H, bsz, wf32] : { std::tuple<int,int,int,bool>{16, 5120, 16, true},
+                                    std::tuple<int,int,int,bool>{64, 512, 16, false},
+                                    std::tuple<int,int,int,bool>{65, 512, 16, true},
+                                    std::tuple<int,int,int,bool>{128, 512, 4, true} }) {
+        const int NG = H / 16, dpitch = 2 * 4 * NG, half = 4 * NG;
+        const float eps = 1e-6f, wadd = wf32 ? 0.0f : 1.0f, mult = wf32 ? 1.0f : 0.5f;
+        std::vector<uint16_t> src((size_t)T * H), delta((size_t)T * dpitch), base(4 * H),
+                              x_in((size_t)T * H), h2((size_t)T * H),
+                              ref_x((size_t)T * H), ref_y((size_t)T * H);
+        std::vector<float> wf(H);
+        std::vector<uint16_t> wb(H);
+        for (auto& v : src) v = f2bf(rndf(-1.0f, 1.0f));
+        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
+        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
+        for (auto& v : x_in) v = f2bf(rndf(-1.0f, 1.0f));
+        for (int i = 0; i < H; ++i) {
+            wf[i] = rndf(0.5f, 1.5f);
+            wb[i] = f2bf(wf[i]);
+        }
+        ref_dflash_conv(src.data(), delta.data() + half, base.data(), h2.data(), T, H, dpitch, NG, bsz);
+        for (int t = 0; t < T; ++t) {
+            double ss = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const uint16_t xn = f2bf(bf2f(x_in[(size_t)t * H + i]) + bf2f(h2[(size_t)t * H + i]));
+                ref_x[(size_t)t * H + i] = xn;
+                const float fv = bf2f(xn);
+                ss += (double)fv * (double)fv;
+            }
+            const float inv_rms = 1.0f / std::sqrt((float)(ss / (double)H) + eps);
+            for (int i = 0; i < H; ++i) {
+                const float gw = wf32 ? wf[i] : bf2f(wb[i]);
+                ref_y[(size_t)t * H + i] =
+                    f2bf(bf2f(ref_x[(size_t)t * H + i]) * inv_rms * (gw + wadd) * mult);
+            }
+        }
+
+        DevBuf<uint16_t> d_src(src), d_d(delta), d_b(base);
+        DevBuf<uint16_t> d_x0(x_in), d_x1(x_in), d_y0((size_t)T * H), d_y1((size_t)T * H);
+        DevBuf<float> d_wf(wf);
+        DevBuf<uint16_t> d_wb(wb);
+        for (int ch : { 0, 1 }) {
+            RadTensor ts[6] = {
+                mk_t(d_src.ptr, RAD_BF16, { T, H }),
+                mk_t_pitch2(d_d.ptr + half, RAD_BF16, T, 4 * NG, dpitch),
+                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+                mk_t(ch ? d_x1.ptr : d_x0.ptr, RAD_BF16, { T, H }),
+                wf32 ? mk_t(d_wf.ptr, RAD_F32, { H }) : mk_t(d_wb.ptr, RAD_BF16, { H }),
+                mk_t(ch ? d_y1.ptr : d_y0.ptr, RAD_BF16, { T, H }),
+            };
+            RadParam ps[] = {
+                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
+                RAD_F64("eps", eps), RAD_STR("dtype", "bf16"),
+                RAD_F64("wadd", wadd), RAD_F64("mult", mult), RAD_INT("chain", ch),
+            };
+            RadArgs a{ ts, 6, ps, 11, nullptr, 0 };
+            check(pk.dflash_conv_add_rmsnorm->launch(&a, nullptr) == RAD_OK,
+                  "dflash_conv_add_rmsnorm launch ok");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        const auto x0 = d_x0.to_host(), x1 = d_x1.to_host();
+        const auto y0 = d_y0.to_host(), y1 = d_y1.to_host();
+        check(x0 == x1 && y0 == y1, "dflash_conv_add_rmsnorm chain=0 == chain=1 bit-exact");
+        check(x0 == ref_x, "dflash_conv_add_rmsnorm residual x bit-exact");
+        int32_t max_ulp = 0;
+        for (size_t i = 0; i < ref_y.size(); ++i)
+            max_ulp = std::max(max_ulp, bf16_ulp_diff_u(y0[i], ref_y[i]));
+        check(max_ulp <= 1, "dflash_conv_add_rmsnorm y matches host FP32 ref within 1 ULP");
+        std::printf("  ok dflash_conv_add_rmsnorm T=%d H=%d bsz=%d wf32=%d max_ulp=%d\n",
+                    T, H, bsz, (int)wf32, max_ulp);
+    }
+
+    /* 4. Launch-shim refusals for fused DFlash2 kernels. */
+    {
+        const int T = 4, H = 256, NG = H / 16, dpitch = 2 * 4 * NG;
+        DevBuf<uint16_t> d_x((size_t)T * H), d_d((size_t)T * dpitch), d_b(4 * H), d_y((size_t)T * H);
+        DevBuf<uint8_t> d_q((size_t)T * H);
+        DevBuf<float> d_s((size_t)T * (H / 128)), d_w(H);
+
+        /* dflash_conv_quant_fp8 refuses group=256 and wrong q dtype. */
+        RadTensor ts_fp8[5] = {
+            mk_t(d_x.ptr, RAD_BF16, { T, H }),
+            mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+            mk_t(d_q.ptr, RAD_F8E4M3, { T, H }),
+            mk_t(d_s.ptr, RAD_F32, { T, H / 128 }),
+        };
+        RadParam ps_bad_grp[] = {
+            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
+            RAD_INT("group", 256), RAD_STR("dtype", "bf16"),
+        };
+        RadArgs a_bg{ ts_fp8, 5, ps_bad_grp, 8, nullptr, 0 };
+        check(pk.dflash_conv_quant_fp8->launch(&a_bg, nullptr) == RAD_E_SHAPE,
+              "dflash_conv_quant_fp8 group=256 refused");
+        ts_fp8[3].dtype = RAD_I8;
+        RadParam ps_ok[] = {
+            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
+            RAD_INT("group", 128), RAD_STR("dtype", "bf16"),
+        };
+        RadArgs a_dt{ ts_fp8, 5, ps_ok, 8, nullptr, 0 };
+        check(pk.dflash_conv_quant_fp8->launch(&a_dt, nullptr) == RAD_E_DTYPE,
+              "dflash_conv_quant_fp8 i8 q dtype refused");
+
+        /* dflash_conv_add_rmsnorm refuses aliasing src==x or x==y. */
+        RadTensor ts_an[6] = {
+            mk_t(d_x.ptr, RAD_BF16, { T, H }),
+            mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
+            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
+            mk_t(d_x.ptr, RAD_BF16, { T, H }),
+            mk_t(d_w.ptr, RAD_F32, { H }),
+            mk_t(d_y.ptr, RAD_BF16, { T, H }),
+        };
+        RadParam ps_an[] = {
+            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
+            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
+            RAD_F64("eps", 1e-6), RAD_STR("dtype", "bf16"),
+        };
+        RadArgs a_an{ ts_an, 6, ps_an, 8, nullptr, 0 };
+        check(pk.dflash_conv_add_rmsnorm->launch(&a_an, nullptr) == RAD_E_INVAL,
+              "dflash_conv_add_rmsnorm src==x alias refused");
+    }
+}
+
 void test_chain_parity_and_refusals(const PluginKernels& pk) {
     std::printf("[GPU] chain=0 vs chain=1 parity & launch-shim refusals...\n");
-    /* 1. Chained vs unchained bit-identical parity at M <= 32 (vec8 + scalar) and M = 33 fallback */
+    /* 1. Chained vs unchained bit-identical parity at M <= 64 (vec8 + scalar) and M = 65 fallback */
     for (auto [M, H, unalign] : { std::tuple<int,int,bool>{16, 5120, false},
-                                  std::tuple<int,int,bool>{32, 5120, false},
-                                  std::tuple<int,int,bool>{33, 5120, false},
+                                  std::tuple<int,int,bool>{64, 5120, false},
+                                  std::tuple<int,int,bool>{65, 5120, false},
                                   std::tuple<int,int,bool>{16, 132, false},
                                   std::tuple<int,int,bool>{16, 128, true} }) {
         std::vector<uint16_t> vr((size_t)M * H + 2), nm((size_t)M * H + 2);
@@ -677,7 +1008,7 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
               "valres_lerp chain=0 == chain=1 bit-exact");
     }
     {
-        const int T = 32, H = 256, NG = 16, dpitch = 2 * 4 * NG;
+        const int T = 64, H = 256, NG = 16, dpitch = 2 * 4 * NG;
         std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H);
         for (auto& v : x) v = f2bf(rndf(-1.0f, 1.0f));
         for (auto& v : delta) v = f2bf(rndf(-0.2f, 0.2f));
@@ -701,10 +1032,10 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
         HIPCHECK(hipDeviceSynchronize());
         check(d_o0.to_host() == d_o1.to_host(), "dflash_conv chain=0 == chain=1 bit-exact");
     }
-    /* attn_paged and attn_paged_qrow (bf16 + i8) chain=0 == chain=1 at M = 32 (2 seqs x 16) */
+    /* attn_paged and attn_paged_qrow (bf16 + i8) chain=0 == chain=1 at M = 64 (4 seqs x 16) */
     for (bool is_i8 : { false, true }) {
         for (bool is_qrow : { false, true }) {
-            const int hd = 128, gqa = 10, kvh = 2, n_head = 20, n_seq = 2, q_len = 16, ctx = 128;
+            const int hd = 128, gqa = 10, kvh = 2, n_head = 20, n_seq = 4, q_len = 16, ctx = 128;
             const int total_q = n_seq * q_len, max_blocks = ctx / 16, total_blocks = n_seq * max_blocks;
             const int64_t q_rs = (int64_t)(is_qrow ? 3 : 1) * n_head * hd;
             std::vector<uint16_t> q((size_t)total_q * q_rs, 0);
@@ -1006,12 +1337,12 @@ void test_chain_parity_and_refusals(const PluginKernels& pk) {
             return got;
         };
 
-        /* Deterministic host-ref checks across vec8, odd scalar, M=32 chain boundary, M=33 unchained,
+        /* Deterministic host-ref checks across vec8, odd scalar, M=64 chain boundary, M=65 unchained,
          * and M=65535 / M=65537 grid-stride rows (vec8 + scalar). */
         run_sc(16, 2048, 4096, 2048, 20.0f, 0, "swiglu_clamped vec8 M=16 chain=0");
         run_sc(16, 2048, 4096, 2048, 20.0f, 1, "swiglu_clamped vec8 M=16 chain=1");
-        run_sc(32, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=32 chain=1");
-        run_sc(33, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=33 unchained fallback");
+        run_sc(64, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=64 chain=1");
+        run_sc(65, 256, 512, 256, 20.0f, 1, "swiglu_clamped vec8 M=65 unchained fallback");
         run_sc(5, 131, 272, 144, 7.0f, 1, "swiglu_clamped scalar odd n pitched chain=1");
         {
             const int M = 5, n = 131, gp = 272, yp = 144;
@@ -1240,6 +1571,7 @@ int main(int argc, char** argv) {
     const PluginKernels pk = load_plugin(argv[1]);
     test_attn_suite(pk);
     test_dflash_conv_suite(pk);
+    test_dflash_conv_fused_suite(pk);
     test_valres_suite(pk);
     test_chain_parity_and_refusals(pk);
     if (do_bench) run_bench(pk);
