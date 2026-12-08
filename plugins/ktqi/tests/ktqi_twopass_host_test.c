@@ -1143,9 +1143,9 @@ extern int rad_kernel_reference(int i);
 extern int rad_kernel_chain(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
-    int i, u = -1, d = -1, up = -1;
+    int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1;
     const int n = rad_kernel_count();
-    check(n == 14, "rows.c: the table's count");
+    check(n == 18, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -1160,6 +1160,8 @@ static void test_row_flags(void) {
         if (!strcmp(name, "ktqi_moe_gate_up")) u = i;
         if (!strcmp(name, "ktqi_moe_down")) d = i;
         if (!strcmp(name, "ktqi_moe_up")) up = i;
+        if (!strcmp(name, "ktqi_moe_gate_up_mod4")) u4 = i;
+        if (!strcmp(name, "ktqi_moe_down_mod4")) d4 = i;
     }
     check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rad_kernel_chain bounds");
     {
@@ -1168,12 +1170,16 @@ static void test_row_flags(void) {
         check(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED,
               "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(u == 8 && d == 9 && up == 10, "the device MoE rows sit at table indices 8, 9 and 10");
-    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up),
+    check(u == 8 && d == 9 && up == 10 && u4 == 11 && d4 == 12,
+          "the device MoE rows sit at table indices 8..12");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up) &&
+              rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4),
           "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(11) && !rad_kernel_concurrent(12) && !rad_kernel_concurrent(13),
+    check(!rad_kernel_concurrent(13) && !rad_kernel_concurrent(14) && !rad_kernel_concurrent(15) &&
+              !rad_kernel_concurrent(16) && !rad_kernel_concurrent(17),
           "the host MoE references stay ordered");
-    check(rad_kernel_reference(11) && rad_kernel_reference(12) && rad_kernel_reference(13),
+    check(rad_kernel_reference(13) && rad_kernel_reference(14) && rad_kernel_reference(15) &&
+              rad_kernel_reference(16) && rad_kernel_reference(17),
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {
@@ -1830,10 +1836,12 @@ static void test_moe_qwen4_dispatch(void) {
               "R: Qwen4 M=1 (T=8, ne=256) picks F16");
         check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256) == KTQI_MOE_MODE_F16,
               "R: Qwen4 M=8 (T=64, ne=256) picks F16");
-        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256) == KTQI_MOE_MODE_F16,
-              "R: Qwen4 M=24 (T=192, ne=256) picks F16");
-        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256) == KTQI_MOE_MODE_F16,
-              "R: Qwen4 M=64 (T=512, ne=256) picks F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 96, 256) == KTQI_MOE_MODE_I8,
+              "R: Qwen4 T=96 (ne=256) picks I8");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256) == KTQI_MOE_MODE_I8,
+              "R: Qwen4 M=24 (T=192, ne=256) picks I8");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256) == KTQI_MOE_MODE_I8,
+              "R: Qwen4 M=64 (T=512, ne=256) picks I8");
         check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256) == KTQI_MOE_MODE_I8,
               "R: Qwen4 M=128 (T=1024, ne=256) picks I8");
     }
@@ -1890,16 +1898,19 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_form_rw_exp_for_test(17 * 8, 8, 64, 1) == 16 * KTQI_MOE_GU_MT,
           "R: ne=64 rows=17 -> prefill gu rw");
 
-    /* 3. Decode K-split slice selection for Qwen4 TP4 (ncb=1), TP2 (ncb=2), TP1 (ncb=4), K=2048. */
-    check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 4, "R: Qwen4 TP4 b=1 -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 4, "R: Qwen4 TP4 b=2 -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 2, "R: Qwen4 TP4 b=4 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 1, "R: Qwen4 TP4 b=8 -> ksn=1");
-    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 4, "R: Qwen4 TP2 b=1 -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 2, "R: Qwen4 TP2 b=2 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 1, "R: Qwen4 TP2 b=4 -> ksn=1");
-    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 2, "R: Qwen4 TP1 b=1 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 1, "R: Qwen4 TP1 b=2 -> ksn=1");
+    /* 3. Decode K-split slice selection for Qwen4 TP4 (ncb=1), TP2 (ncb=2), TP1 (ncb=4), K=2048 (nkb=16). */
+    check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 8, "R: Qwen4 TP4 b=1 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 8, "R: Qwen4 TP4 b=2 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 8, "R: Qwen4 TP4 b=4 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 8, "R: Qwen4 TP4 b=8 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 8, "R: Qwen4 TP2 b=1 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 8, "R: Qwen4 TP2 b=2 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 8, "R: Qwen4 TP2 b=4 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 8, "R: Qwen4 TP1 b=1 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 8, "R: Qwen4 TP1 b=2 -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(4, 32, 2048) == 4, "R: Qwen4 TP1 b=4 (128 wgs) -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(4, 64, 2048) == 2, "R: Qwen4 TP1 b=8 (256 wgs) -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(4, 128, 2048) == 1, "R: Qwen4 TP1 b=16 (512 wgs) -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
     setenv("KTQI_MOE_KSN", "1", 1);
     ktqi_moe_env_reload();
@@ -1937,13 +1948,15 @@ static void test_moe_qwen4_dispatch(void) {
             agu.p = pgu; agu.n_p = 9;
             adn.p = pdn; adn.n_p = 8;
             const int64_t s_gu = rgu->scratch(&agu);
+            const int64_t gu_f16 = (8 * 2 * 2048 * 2 + 255) / 256 * 256;
+            const int64_t gu_i8 = (8 * 2 * KTQI_A8_ROW_BYTES(2048) + 255) / 256 * 256;
             const int64_t want_gu = ktqi_moe_unit_bytes(8, 256, 16) +
-                                    (8 * 2 * KTQI_MAD_ROW_BYTES(2048) + 255) / 256 * 256 +
+                                    (gu_f16 > gu_i8 ? gu_f16 : gu_i8) +
                                     KTQI_MOE_F16_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS);
             check(s_gu == want_gu, "R: Qwen4 TP2 gate_up scratch includes KS partials");
             const int64_t s_dn = rdn->scratch(&adn);
             const int64_t want_dn = ktqi_moe_unit_bytes(8, 256, 16) +
-                                    (8 * KTQI_MAD_ROW_BYTES(256) + 255) / 256 * 256;
+                                    (8 * KTQI_A8_ROW_BYTES(256) + 255) / 256 * 256;
             check(s_dn == want_dn, "R: Qwen4 TP2 down scratch excludes KS partials");
         }
     }
