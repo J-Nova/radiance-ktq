@@ -3077,25 +3077,27 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
     TEST_GDN_NV        = 32;
 
     MetaVec mv;
-    mv.add("layer_types", "linear_attention,linear_attention,linear_attention,full_attention");
-    mv.add("hyper_connection_size", "4");
-    mv.add("hyper_connection_lowrank", "256");
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
     mv.add("linear_num_key_heads", "16");
     mv.add("linear_num_value_heads", "32");
     mv.add("linear_key_head_dim", "128");
     mv.add("linear_value_head_dim", "128");
     mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
     mv.add("shared_expert_intermediate_size", "512");
     mv.add("num_experts_per_tok", "8");
     mv.add("norm_topk_prob", "1");
     mv.add("partial_rotary_factor", "0.25");
-    mv.add("indexer_heads", "4");
+    mv.add("indexer_n_heads", "4");
     mv.add("indexer_kv_heads", "1");
     mv.add("indexer_head_dim", "128");
     mv.add("indexer_budget", "2048");
     mv.add("indexer_compress_ratio", "4");
     mv.add("ple_layer_ids", "2");
-    mv.add("ple_embed_dim", "128");
+    mv.add("ple_embed_dim", "2048");
     mv.add("ple_conv_kernel_size", "4");
     mv.add("ngram_size", "3");
     mv.add("heads_per_ngram", "8");
@@ -3152,7 +3154,10 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
         /* Step smoke: drafting history pass (r=-1), mid round (r=2), final round (r=6). */
         auto run_mtp = [&](int pass, int n_tok, int n_draft_out) {
             RadCtx dc{};
-            dc.slot = 0;
+            dc.b = &fb;
+            dc.rank = 0;
+            dc.world = world;
+            dc.slot_base = 0;
             std::vector<int32_t> tids((size_t)n_tok, 42);
             std::vector<int32_t> pos((size_t)n_tok, 0);
             std::vector<int32_t> slots((size_t)n_tok, 0);
@@ -3164,9 +3169,9 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
             int32_t bt[16] = {};
             int32_t sq[1] = {n_tok};
             int32_t sidx[1] = {0};
-            std::vector<RadKVBatch> kvb;
+            std::vector<RadKVGroupBatch> kvb;
             for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
-                RadKVBatch kb{};
+                RadKVGroupBatch kb{};
                 kb.group = (rad_kvgroup)(i + 1);
                 kb.slot_mapping = slots.data();
                 kb.block_table = bt;
@@ -3200,20 +3205,29 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
             return dc;
         };
 
+        auto count_op = [&](const RadCtx& c, const std::string& name) {
+            int n = 0;
+            for (const auto& i : c.issues) {
+                const RecOp* o = fb.op_of(i.op);
+                if (o && o->op == name) ++n;
+            }
+            return n;
+        };
+
         const RadCtx c_h = run_mtp(-1, 2, 1);
-        CHECK_EQ(count_issued(c_h, fb, "logit_rerank"), 1);
-        CHECK_EQ(count_issued(c_h, fb, "mtp_couple_propose"), 1);
-        CHECK_EQ(count_issued(c_h, fb, "cast"), 2); /* op_dback + op_carry */
+        CHECK_EQ(count_op(c_h, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_h, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_h, "cast"), 2); /* op_dback + op_carry */
 
         const RadCtx c_r2 = run_mtp(2, 1, 1);
-        CHECK_EQ(count_issued(c_r2, fb, "logit_rerank"), 1);
-        CHECK_EQ(count_issued(c_r2, fb, "mtp_couple_propose"), 1);
-        CHECK_EQ(count_issued(c_r2, fb, "cast"), 1); /* op_carry */
+        CHECK_EQ(count_op(c_r2, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_r2, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r2, "cast"), 1); /* op_carry */
 
         const RadCtx c_r6 = run_mtp(6, 1, 1);
-        CHECK_EQ(count_issued(c_r6, fb, "logit_rerank"), 1);
-        CHECK_EQ(count_issued(c_r6, fb, "mtp_couple_propose"), 1);
-        CHECK_EQ(count_issued(c_r6, fb, "cast"), 0); /* final round skips carry */
+        CHECK_EQ(count_op(c_r6, "logit_rerank"), 1);
+        CHECK_EQ(count_op(c_r6, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r6, "cast"), 0); /* final round skips carry */
     }
 
     TEST_MTP_I8   = 0;
@@ -3242,19 +3256,21 @@ TEST(qwen4exp_mtp_260_q2_ktqi_rerank_and_refusal) {
     TEST_GDN_NV        = 32;
 
     MetaVec mv;
-    mv.add("layer_types", "linear_attention,linear_attention,linear_attention,full_attention");
-    mv.add("hyper_connection_size", "4");
-    mv.add("hyper_connection_lowrank", "256");
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
     mv.add("linear_num_key_heads", "16");
     mv.add("linear_num_value_heads", "32");
     mv.add("linear_key_head_dim", "128");
     mv.add("linear_value_head_dim", "128");
     mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
     mv.add("shared_expert_intermediate_size", "512");
     mv.add("num_experts_per_tok", "8");
     mv.add("norm_topk_prob", "1");
     mv.add("partial_rotary_factor", "0.25");
-    mv.add("indexer_heads", "4");
+    mv.add("indexer_n_heads", "4");
     mv.add("indexer_kv_heads", "1");
     mv.add("indexer_head_dim", "128");
     mv.add("indexer_budget", "2048");
@@ -3313,23 +3329,24 @@ TEST(qwen4_dense_mtp_260_q2_coupling) {
     TEST_GDN_NV        = 32;
 
     MetaVec mv;
-    mv.add("layer_types", "linear_attention,linear_attention,linear_attention,full_attention");
-    mv.add("hyper_connection_size", "4");
-    mv.add("hyper_connection_lowrank", "256");
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
     mv.add("linear_num_key_heads", "16");
     mv.add("linear_num_value_heads", "32");
     mv.add("linear_key_head_dim", "128");
     mv.add("linear_value_head_dim", "128");
     mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
     mv.add("partial_rotary_factor", "0.25");
-    mv.add("indexer_heads", "4");
+    mv.add("indexer_n_heads", "4");
     mv.add("indexer_kv_heads", "1");
     mv.add("indexer_head_dim", "128");
     mv.add("indexer_budget", "2048");
     mv.add("indexer_compress_ratio", "4");
     mv.add("mtp_num_hidden_layers", "1");
 
-    const RadModelMeta meta = mv.build("qwen4", /*n_layer=*/4, 2048, 16, 2, 0, 12288, 248320);
+    const RadModelMeta meta = mv.build("qwen4", /*n_layer=*/4, 2048, 16, 2, 256, 12288, 248320);
 
     RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
     rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
