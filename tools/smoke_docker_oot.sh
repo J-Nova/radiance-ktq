@@ -103,7 +103,7 @@ STOCK_RETAINED=(
   "/opt/radiance/share/radiance/kernels/spechub.so"
 )
 
-# Stock Radiance v2.6.0 ships no in-tree KTQ plugins; OOT plugins load standalone without shadowing.
+# Stock Radiance v2.7.0 ships no in-tree KTQ plugins; OOT plugins load standalone without shadowing.
 SHADOWED_EXPECTED=()
 
 if [ "$DRY_RUN" -eq 1 ]; then

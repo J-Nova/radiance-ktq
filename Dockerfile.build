@@ -6,7 +6,7 @@
 #
 # Example:
 #   docker build -f Dockerfile.build \
-#     --build-arg BUILDER_IMAGE=<your-radiance-v2.6.0-sdk-image> \
+#     --build-arg BUILDER_IMAGE=<your-radiance-v2.7.0-sdk-image> \
 #     --build-arg RADIANCE_PREFIX=/usr/local \
 #     --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.7.0 \
 #     --build-arg GPU_TARGETS=gfx1201 \
