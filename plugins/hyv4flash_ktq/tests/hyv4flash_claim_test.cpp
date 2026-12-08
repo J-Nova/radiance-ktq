@@ -167,7 +167,7 @@ void claims(const std::string& so, const char* want_id, const char* want_quant) 
     const auto mi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
     const char* id = id_fn ? id_fn() : nullptr;
     const char* quant = q_fn ? q_fn() : nullptr;
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 48");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 49");
     check(id != nullptr && std::string(id) == want_id, "rad_arch_id");
     check(quant != nullptr && std::string(quant) == want_quant, "rad_arch_quant");
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");

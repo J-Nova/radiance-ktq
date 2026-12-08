@@ -1,4 +1,4 @@
-# plugins/nemotronh_ktq/CMakeLists.txt -- Nemotron-H (nemotron_h_omni/puzzle) KTQ architecture plugin (ABI 48).
+# plugins/nemotronh_ktq/CMakeLists.txt -- Nemotron-H (nemotron_h_omni/puzzle) KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(nemotronh_ktq architectures
   SOURCES nemotronh_ktq.cpp

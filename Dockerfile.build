@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# Dockerfile.build -- compile radiance-ktq from source inside a Radiance v2.6.0
+# Dockerfile.build -- compile radiance-ktq from source inside a Radiance v2.7.0
 # SDK builder image (CMake, ROCm/HIP, bash, radianceConfig.cmake) and layer the built
-# plugins onto the minimal stock stilldeadcode/radiance:2.6.0 runtime image.
+# plugins onto the minimal stock stilldeadcode/radiance:2.7.0 runtime image.
 #
 # Example:
 #   docker build -f Dockerfile.build \
 #     --build-arg BUILDER_IMAGE=<your-radiance-v2.6.0-sdk-image> \
 #     --build-arg RADIANCE_PREFIX=/usr/local \
-#     --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.6.0 \
+#     --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.7.0 \
 #     --build-arg GPU_TARGETS=gfx1201 \
-#     -t radiance-ktq:2.6.0 .
+#     -t radiance-ktq:2.7.0 .
 
-ARG BUILDER_IMAGE=radiance-sdk:v2.6.0
-ARG RADIANCE_IMAGE=stilldeadcode/radiance:2.6.0
+ARG BUILDER_IMAGE=radiance-sdk:v2.7.0
+ARG RADIANCE_IMAGE=stilldeadcode/radiance:2.7.0
 
 FROM ${BUILDER_IMAGE} AS builder
 

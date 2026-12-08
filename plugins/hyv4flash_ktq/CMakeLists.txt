@@ -1,4 +1,4 @@
-# plugins/hyv4flash_ktq/CMakeLists.txt -- Tencent Hy4-flash KTQ architecture plugin (ABI 48).
+# plugins/hyv4flash_ktq/CMakeLists.txt -- Tencent Hy4-flash KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(hyv4flash architectures
   SOURCES hyv4flash.cpp
