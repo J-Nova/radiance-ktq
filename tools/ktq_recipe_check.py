@@ -421,6 +421,7 @@ CKPT_MAP_MTP = {
     "mtp.fc_embedding.weight":   ["mtp.fc_embedding.weight"],
     "mtp.pre_fc_norm_hidden.weight":    ["mtp.pre_fc_norm_hidden.weight"],
     "mtp.pre_fc_norm_embedding.weight": ["mtp.pre_fc_norm_embedding.weight"],
+    "mtp.draft_head.weight":            ["lm_head.weight"],
 }
 
 # DFlash / DFlash2 drafter weights (rad_block_dflash2.h, rad_block_dflash1_ktq.h).
