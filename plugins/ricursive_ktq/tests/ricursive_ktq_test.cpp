@@ -393,7 +393,7 @@ void test_ktq_v3_aq_and_fuse() {
 
     /* T=1 (xb decode), T=8 (f16 band, no AQ), T=32/64/128 (int8_verify AQ), T=512 (prefill AQ). */
     const auto dec1 = rad_fake::kit(b, { 1 }, {});
-    const auto v8   = rad_fake::kit(b, { 8 }, {});
+    const auto v8   = rad_fake::kit(b, {}, { 8 });
     const auto p32  = rad_fake::kit(b, {}, { 32 });
     const auto p64  = rad_fake::kit(b, {}, { 64 });
     const auto p128 = rad_fake::kit(b, {}, { 128 });
