@@ -1737,6 +1737,7 @@ static void test_dual_read_compat(void) {
 static void test_moe_qwen4_dispatch(void) {
     extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
     extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
+    extern int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
@@ -1788,6 +1789,31 @@ static void test_moe_qwen4_dispatch(void) {
           "R: W=1536 dense T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32) == KTQI_MOE_MODE_F16,
           "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
+    /* 1b. 512-expert MoE prefill form (is_prefill=1, M=65..128) selects I8 instead of unfused F16 (issue #207). */
+    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_F16,
+          "R: 512-expert decode M=64 (T=512, W=384, is_prefill=0) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(768, 64 * 8, 512, 0) == KTQI_MOE_MODE_AUTO,
+          "R: 512-expert decode M=64 (T=512, W=768, is_prefill=0) keeps AUTO");
+    check(ktqi_moe_auto_pick_form_for_test(384, 65 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=65 (T=520, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 96 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=96 (T=768, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 128 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=128 (T=1024, W=384, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(768, 96 * 8, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: 512-expert prefill M=96 (T=768, W=768, is_prefill=1) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 64, 512, 1) == KTQI_MOE_MODE_F16,
+          "R: 512-expert forced prefill T=64 (< 128) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(1536, 256, 512, 1) == KTQI_MOE_MODE_F16,
+          "R: W=1536 forced prefill T=256 (< 512) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(1536, 512, 512, 1) == KTQI_MOE_MODE_I8,
+          "R: W=1536 prefill T=512 picks I8");
+    check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 512, 1) == 16,
+          "R: ne=512 rows=64 -> decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 1) == 16 * KTQI_MOE_GU_MT,
+          "R: ne=512 rows=65 -> prefill gu rw");
+    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 0) == 16 * KTQI_MOE_MT,
+          "R: ne=512 rows=65 -> prefill down rw");
 
     /* 2. Decode-to-prefill threshold: n_expert >= 128 stays rw=16 up to rows=64; < 128 switches at 17. */
     check(ktqi_moe_form_rw_exp_for_test(16 * 8, 8, 256, 1) == 16, "R: ne=256 rows=16 -> decode rw=16");
