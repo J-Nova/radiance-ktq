@@ -11,7 +11,7 @@ usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [ex
 
 Options:
   --skip-isolated   Run steps 1-5c (full build, host tests, install, rad-info, rad-schemas,
-                    chain ISA audit, recipe compile) and skip step 6 (9 isolated plugin builds).
+                    chain ISA audit, recipe compile) and skip step 6 (10 isolated plugin builds).
   --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
   -h, --help        Show this help message.
 
@@ -147,14 +147,14 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_bailing.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_bailing.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -203,6 +203,9 @@ if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
   if [ -f "$HOME_OUT/kernels/libr4d_qwen4moe.so" ]; then
     SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_qwen4moe.so")
   fi
+  if [ -f "$HOME_OUT/kernels/libr4d_bailing.so" ]; then
+    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_bailing.so")
+  fi
   if [ -d "$STOCK_KERNELS" ]; then
     for stock_so in "$STOCK_KERNELS"/*.so; do
       [ -f "$stock_so" ] || continue
@@ -229,12 +232,16 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
 fi
 if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
   if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
-    echo "=== 5d. Verify zero register spills and scratch in pure OOT kernel plugins ==="
+    echo "=== 5d. Verify zero register spills, scratch, and waterfalls in pure OOT kernel plugins ==="
     STRICT_SO=("$HOME_OUT/kernels/ktqi.so")
-    for extra_so in "$HOME_OUT/kernels/libr4d_qwen4moe.so" "$HOME_OUT/kernels/libr4d_ricursive.so"; do
+    for extra_so in "$HOME_OUT/kernels/libr4d_qwen4moe.so" "$HOME_OUT/kernels/libr4d_ricursive.so" "$HOME_OUT/kernels/libr4d_bailing.so"; do
       [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
     done
     python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch
+    if [ -f "$HOME_OUT/kernels/libr4d_bailing.so" ] && python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-objdump') else 1)" 2>/dev/null; then
+      python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_bailing.so" --check --check-scratch --check-waterfall --json-out "$WORK/bailing_spill_audit.json"
+      python3 -B -c "import json, sys; d = json.load(open(sys.argv[1])); sys.exit(1 if d.get('total_waterfalls', 0) > 0 else 0)" "$WORK/bailing_spill_audit.json"
+    fi
     if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
       python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
     fi
@@ -250,7 +257,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING NEMOTRONH HY4 RICURSIVE QWEN4; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -262,6 +269,7 @@ else
       -DKTQ_BUILD_QWEN35=OFF \
       -DKTQ_BUILD_GEMMA4=OFF \
       -DKTQ_BUILD_BAILING=OFF \
+      -DKTQ_BUILD_BAILING_KERNELS=OFF \
       -DKTQ_BUILD_NEMOTRONH=OFF \
       -DKTQ_BUILD_HY4=OFF \
       -DKTQ_BUILD_RICURSIVE=OFF \

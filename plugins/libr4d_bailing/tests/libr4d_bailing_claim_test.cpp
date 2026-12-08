@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
+/* libr4d_bailing_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_bailing.so via dlopen. */
+#include <rad_abi.h>
+#include <rad_abi_layout.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+
+namespace {
+
+int g_fails = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        ++g_fails;
+        std::fprintf(stderr, "FAIL: %s\n", what);
+    }
+}
+
+void claims(const std::string& so) {
+    void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        std::fprintf(stderr, "%s: %s\n", so.c_str(), dlerror());
+        std::exit(2);
+    }
+    const auto ver_fn = reinterpret_cast<uint32_t (*)()>(dlsym(h, "rad_plugin_abi_version"));
+    const auto lay_fn = reinterpret_cast<uint64_t (*)()>(dlsym(h, "rad_plugin_abi_layout"));
+    const auto inf_fn = reinterpret_cast<const RadPluginInfo* (*)()>(dlsym(h, "rad_plugin_info"));
+    const auto opn_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_plugin_open"));
+    const auto sc_fn  = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_schema_count"));
+    const auto sa_fn  = reinterpret_cast<const RadOpSchema* (*)(int)>(dlsym(h, "rad_kernel_schema_at"));
+    const auto kc_fn  = reinterpret_cast<int (*)()>(dlsym(h, "rad_kernel_count"));
+    const auto ka_fn  = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
+    const auto con_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_concurrent"));
+    const auto chn_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
+    const auto col_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_collective"));
+
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 48");
+    check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches host");
+
+    const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
+    check(info != nullptr && info->kind == RAD_PLUGIN_KERNEL, "rad_plugin_info kind == RAD_PLUGIN_KERNEL");
+    check(info != nullptr && info->name != nullptr &&
+              std::strcmp(info->name, "libr4d_bailing") == 0,
+          "rad_plugin_info name == libr4d_bailing");
+    check(opn_fn != nullptr, "rad_plugin_open present");
+    if (opn_fn) {
+        const int rc = opn_fn();
+        check(rc == RAD_OK || rc == RAD_E_UNSUPPORTED,
+              "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
+    }
+
+    check(sc_fn != nullptr && sc_fn() == 2, "rad_kernel_schema_count == 2");
+    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(1) != nullptr && sa_fn(2) == nullptr,
+          "rad_kernel_schema_at bounds");
+
+    check(kc_fn != nullptr && kc_fn() == 2, "rad_kernel_count == 2");
+    if (ka_fn && kc_fn && kc_fn() == 2) {
+        const RadKernelInfo* k0 = ka_fn(0);
+        const RadKernelInfo* k1 = ka_fn(1);
+        check(k0 != nullptr && k0->name != nullptr &&
+                  std::strcmp(k0->name, "mla_expand_paged_wmma_bf16") == 0 &&
+                  std::strcmp(k0->op, "mla_expand_paged") == 0 && k0->priority == 250 &&
+                  k0->launch != nullptr && k0->opd_shape != nullptr,
+              "kernel 0 mla_expand_paged_wmma_bf16 row valid");
+        check(k1 != nullptr && k1->name != nullptr &&
+                  std::strcmp(k1->name, "mla_expand_rows_wmma_bf16") == 0 &&
+                  std::strcmp(k1->op, "mla_expand_rows") == 0 && k1->priority == 250 &&
+                  k1->launch != nullptr && k1->opd_shape != nullptr,
+              "kernel 1 mla_expand_rows_wmma_bf16 row valid");
+    }
+
+    check(con_fn != nullptr && con_fn(0) == 1 && con_fn(1) == 1 && con_fn(2) == 0,
+          "rad_kernel_concurrent == 1");
+    check(chn_fn != nullptr && chn_fn(0) == 0 && chn_fn(1) == 0, "rad_kernel_chain == 0");
+    check(col_fn != nullptr && col_fn(0) == 0 && col_fn(1) == 0, "rad_kernel_collective == 0");
+    dlclose(h);
+}
+
+} /* namespace */
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::fprintf(stderr, "usage: %s libr4d_bailing.so\n", argv[0]);
+        return 2;
+    }
+    claims(argv[1]);
+    if (g_fails) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_fails);
+        return 1;
+    }
+    return 0;
+}
