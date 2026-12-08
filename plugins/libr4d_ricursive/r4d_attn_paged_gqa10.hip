@@ -805,9 +805,11 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
         }
         /* ---- online softmax, row n: eight keys here, eight in lane ^ 16 */
         float sv[8], mx = -__builtin_inff();
-        /* A tile wholly inside [lo, hi) and, causal, at or before the block's first position
-         * (every row's pos >= qbase) is visible to every valid row: the same scores, unmasked. */
-        const bool interior = window <= 0 && k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase);
+        /* A tile wholly inside [lo, hi) and inside every valid row's causal and sliding-window
+         * span (qbase <= pos <= plast, k0 <= kk <= k0 + 15) is visible to every valid row. */
+        const bool win_ok = (window <= 0) ||
+            (causal ? (plast - k0 < window) : (plast - k0 < window && k0 + 15 - qbase < window));
+        const bool interior = win_ok && k0 >= lo && k0 + 16 <= hi && (!causal || k0 + 15 <= qbase);
         if (interior) {
             const bool vis = rval && tok;
 #pragma unroll

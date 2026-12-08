@@ -18,6 +18,13 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t h) {
     return __builtin_bit_cast(float, (uint32_t)h << 16);
 }
 
+/* f32 -> bf16 RTNE keeping NaNs quieted. */
+__device__ __forceinline__ uint16_t f32_to_bf16_quiet(float f) {
+    const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
 /* f32 -> bf16 RTNE keeping NaNs quieted, in the high 16 bits of a 32-bit word. */
 __device__ __forceinline__ uint32_t bf16_hi_rne_nan(float f) {
     const uint32_t u = __float_as_uint(f);
@@ -88,6 +95,32 @@ __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+/* Workgroup width selection for row-wise activation/norm kernels (matches libr4d). */
+__host__ __device__ __forceinline__ int r4d_act_threads(int M, int K) {
+    if (M <= 32) return 1024;
+    const int lim = K >= 8192 ? (1 << 24) : (K >= 4096 ? 120 : 72);
+    return M <= lim ? 512 : 256;
+}
+
+/* Canonical 256-lane sum-of-squares partition matching stock libr4d rmsnorm / add_rmsnorm. */
+constexpr uint32_t kR4dSumLanes = 256;
+
+template <typename T, typename F>
+__device__ __forceinline__ float r4d_lanes_sumsq(const T* row, uint32_t n, F f) {
+    float ss = 0.0f;
+    if (threadIdx.x >= kR4dSumLanes) return ss;
+    uint32_t i = threadIdx.x;
+    for (; i + 7 * kR4dSumLanes < n; i += 8 * kR4dSumLanes) {
+        float v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = f(row[i + k * kR4dSumLanes]);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+    }
+    for (; i < n; i += kR4dSumLanes) { const float v = f(row[i]); ss += v * v; }
+    return ss;
 }
 
 /* Pad row grids out of the R9700 (64 CUs x 2 SIMDs x 16 = 2048 waves) full-card residency cliff. */

@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 /* Parameter access over RadArgs and RadParam. */
 static inline long long r4d_geti_or(const RadArgs* a, const char* k, long long dflt) {
@@ -20,6 +21,22 @@ static inline long long r4d_geti_or(const RadArgs* a, const char* k, long long d
 
 static inline const char* r4d_gets(const RadArgs* a, const char* k) {
     return rad_args_gets(a, k);
+}
+
+static inline double r4d_getf(const RadArgs* a, const char* k, double dflt) {
+    if (!a || !k) return dflt;
+    for (int i = 0; i < a->n_p; ++i) {
+        if (!a->p[i].key || std::strcmp(a->p[i].key, k) != 0) continue;
+        if (a->p[i].kind == RAD_P_F64) return a->p[i].dval;
+        if (a->p[i].kind == RAD_P_INT) return (double)a->p[i].ival;
+        if (a->p[i].kind == RAD_P_STR && a->p[i].sval && a->p[i].sval[0]) {
+            char* end = nullptr;
+            const double v = std::strtod(a->p[i].sval, &end);
+            return (end && end != a->p[i].sval) ? v : dflt;
+        }
+        return dflt;
+    }
+    return dflt;
 }
 
 static inline const char* r4d_pgets(const RadParam* p, int n_p, const char* k) {

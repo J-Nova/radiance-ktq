@@ -110,6 +110,78 @@ extern "C" int r4d_shape_dflash_conv(const RadParam* p, int n_p, int operand, Ra
     R4D_PICK(l);
 }
 
+/* dflash_conv_had_quant_i8g: x [T, H], delta [T, taps*NG], base [taps, H], q [T, H] i8,
+ * scale [T, H/group] f32. */
+extern "C" int r4d_shape_dflash_conv_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t T    = pi(p, n_p, "T");
+    const int64_t H    = pi(p, n_p, "hidden_size");
+    const int64_t taps = pi(p, n_p, "taps");
+    const int64_t cgrp = pi(p, n_p, "group_size");
+    const int64_t NG   = pi(p, n_p, "NG");
+    const int64_t grp  = pi(p, n_p, "group", 128);
+    if (T <= 0 || H <= 0 || taps != 4 || cgrp != 16 || NG <= 0 ||
+        (grp != 128 && grp != 256) || (H % grp) != 0 || NG != H / cgrp)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd((uint32_t)RAD_I8, T, H),
+        opd((uint32_t)RAD_F32, T, H / grp),
+    };
+    R4D_PICK(l);
+}
+
+/* dflash_conv_add_rmsnorm: src [T, H], delta [T, taps*NG], base [taps, H], x [T, H],
+ * w [H] f32, y [T, H]. */
+extern "C" int r4d_shape_dflash_conv_add_rmsnorm(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t T    = pi(p, n_p, "T");
+    const int64_t H    = pi(p, n_p, "hidden_size");
+    const int64_t taps = pi(p, n_p, "taps");
+    const int64_t cgrp = pi(p, n_p, "group_size");
+    const int64_t NG   = pi(p, n_p, "NG");
+    if (T <= 0 || H <= 0 || taps != 4 || cgrp != 16 || NG <= 0 ||
+        (H % 32) != 0 || NG != H / cgrp)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd(D, T, H),
+        opd((uint32_t)RAD_F32, H),
+        opd(D, T, H),
+    };
+    R4D_PICK(l);
+}
+
+/* dflash_conv_quant_fp8: x [T, H], delta [T, taps*NG], base [taps, H], q [T, H] f8e4m3,
+ * scale [T, H/group] f32. */
+extern "C" int r4d_shape_dflash_conv_quant_fp8(const RadParam* p, int n_p, int operand,
+                                               RadOpdDesc* out) {
+    const int64_t T    = pi(p, n_p, "T");
+    const int64_t H    = pi(p, n_p, "hidden_size");
+    const int64_t taps = pi(p, n_p, "taps");
+    const int64_t cgrp = pi(p, n_p, "group_size");
+    const int64_t NG   = pi(p, n_p, "NG");
+    const int64_t grp  = pi(p, n_p, "group", 128);
+    if (T <= 0 || H <= 0 || taps != 4 || cgrp != 16 || NG <= 0 ||
+        grp != 128 || (H % 128) != 0 || NG != H / cgrp)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = {
+        opd(D, T, H),
+        opd(D, T, taps * NG),
+        opd(D, taps, H),
+        opd((uint32_t)RAD_F8E4M3, T, H),
+        opd((uint32_t)RAD_F32, T, H / grp),
+    };
+    R4D_PICK(l);
+}
+
 /* valres_lerp: valres [M, hidden], normed [M, hidden], lambda [1], out [M, hidden]. */
 extern "C" int r4d_shape_valres_lerp(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M      = pi(p, n_p, "M");
