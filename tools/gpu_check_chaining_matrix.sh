@@ -15,7 +15,7 @@ CARDS="0"
 LOCK_CMD=""
 LOCK_NAMES="${RAD_GPU_LOCK_NAMES:-}"
 BUILD_LOCK=""
-IMAGE="stilldeadcode/radiance:2.6.0"
+IMAGE="stilldeadcode/radiance:2.7.0"
 CTEST_IMAGE=""
 CPUSET_CPUS=""
 WORK_DIR=""
@@ -47,7 +47,7 @@ Options:
   --lock-cmd PATH          Optional card lock script supporting: status, acquire <name> <reason>, release <name>
   --lock-names CSV         Comma-separated lock names to acquire/release (env: RAD_GPU_LOCK_NAMES)
   --build-lock PATH        Optional flock lock file for serialization
-  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.6.0)
+  --image IMAGE            Runtime container image (default: stilldeadcode/radiance:2.7.0)
   --ctest-image IMAGE      Container image for ctest -L gpu (default: --image)
   --cpuset-cpus SPEC       Optional CPU affinity capped at <= 12 cores (unset by default)
   --work-dir DIR           Output and temp directory (default: $RAD_GPU_WORK_DIR or $TMPDIR/rad-oot-gpu-check)
@@ -277,7 +277,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$LOCK_CMD" ]; then
     echo "  bash $LOCK_CMD status"
     for _ln in "${LOCK_LIST[@]}"; do
-      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $LOCK_CMD acquire $_ln \"abi48 chaining matrix\""
+      echo "  OWNER=\${OWNER:-\${USER:-oot}} bash $LOCK_CMD acquire $_ln \"abi49 chaining matrix\""
     done
     echo "  trap (EXIT): release acquired locks in reverse order: ${LOCK_LIST[*]}"
   else
@@ -359,7 +359,7 @@ if [ -n "$LOCK_CMD" ]; then
   echo "=== Checking card locks ==="
   bash "$LOCK_CMD" status
   for _ln in "${LOCK_LIST[@]}"; do
-    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" acquire "$_ln" "abi48 chaining matrix gpu check"
+    OWNER="$LOCK_OWNER" bash "$LOCK_CMD" acquire "$_ln" "abi49 chaining matrix gpu check"
     LOCK_HELD+=("$_ln")
   done
 fi

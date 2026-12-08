@@ -2678,6 +2678,26 @@ void test_m5_hardening_and_ling32() {
                                           { dc.get(), his.get(), r2.get() }, 0, 2);
             CHECK_PASSES(b, v);
         }
+        /* Serving geometry (max_tok > max_logit_rows): mtp.op_prev must cover max_tok so
+         * prefill history passes with n_out > max_logit_rows stay within its declared M band. */
+        {
+            RadBuilder b{};
+            undeclare_decomp(b);
+            RadBuildCtx ctx = make_ctx(0, 2, 256, 3);
+            ctx.max_seqs = 2; /* max_logit_rows = 2 * (3 + 1) = 8 < max_tok = 256 */
+            assert(bailing_ktq::declare(&b, m_mtp, &ctx) == RAD_OK);
+            const auto& mtp = bailing_ktq::g_model[0].mtp;
+            const RecOp* op_p = b.op_of(mtp.op_prev);
+            assert(op_p != nullptr);
+            const RecParam* mp_p = rad_fake::param(op_p, "M");
+            assert(mp_p && mp_p->ihi == 256);
+            for (rad_op h : { mtp.op_select, mtp.op_back, mtp.op_head }) {
+                const RecOp* o = b.op_of(h);
+                assert(o != nullptr);
+                const RecParam* mp = rad_fake::param(o, "M");
+                assert(mp && mp->ihi == 8);
+            }
+        }
     }
 
     /* 5. embed_tq: vision TP>1 refusal, MTP refusal, text-only pass, and BailingMtpKtq media guard. */

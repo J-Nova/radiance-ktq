@@ -57,7 +57,7 @@ struct BailingMtpKtq {
         if (!b || !w.final_hidden || !w.logits || !w.token || !w.head || w.head_vocab <= 0 ||
             g.max_spec < 1 || g.max_tok < 1 || g.max_logit_rows < 1)
             return RAD_E_INVAL;
-        const int64_t E = width, head_max = std::min(g.max_logit_rows, g.max_tok);
+        const int64_t E = width;
         x = decl_b(b, nm.f("mtp.x"), RAD_BF16, { g.max_tok, E });
         hidden = decl_b(b, nm.f("mtp.hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("mtp.embedding"), RAD_BF16, { g.max_tok, E });
@@ -79,7 +79,7 @@ struct BailingMtpKtq {
             return RAD_E_INVAL;
         op_prev = rw(b,
                      RAD_OP(b, "gather_rows",
-                            RAD_PARAMS(RAD_RANGE("M", 1, head_max), RAD_INT("n", E),
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", E),
                                        RAD_STR("dtype", g.dtype)),
                             RAD_NOWEIGHTS),
                      { w.final_hidden }, { hidden });

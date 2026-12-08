@@ -1,4 +1,4 @@
-# plugins/qwen35_ktq/CMakeLists.txt -- Qwen3.5 dense and MoE KTQ multi-claim plugin (ABI 48).
+# plugins/qwen35_ktq/CMakeLists.txt -- Qwen3.5 dense and MoE KTQ multi-claim plugin (ABI 49).
 
 rad_add_plugin(qwen35_ktq architectures
   SOURCES qwen35_ktq_plugin.cpp

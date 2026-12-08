@@ -87,7 +87,7 @@ int find_kernel_idx(const char* name) {
 
 TEST(exports_match_abi_48_and_plugin_info) {
     CHECK_EQ(rad_plugin_abi_version(), (uint32_t)RAD_ABI_VERSION);
-    CHECK_EQ(rad_plugin_abi_version(), 48u);
+    CHECK_EQ(rad_plugin_abi_version(), 49u);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     const RadPluginInfo* info = rad_plugin_info();
     REQUIRE(info != nullptr);
@@ -114,7 +114,7 @@ TEST(exports_match_abi_48_and_plugin_info) {
 
     const RadOpSchema* qbt = find_schema("qsa_work_bkey_tail");
     REQUIRE(qbt != nullptr);
-    CHECK_EQ(qbt->n_params, 19);
+    CHECK_EQ(qbt->n_params, 18);
     CHECK_EQ(qbt->n_operands, 12);
 
     CHECK(find_schema("hc_write") != nullptr);

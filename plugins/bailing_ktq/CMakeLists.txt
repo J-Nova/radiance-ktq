@@ -1,4 +1,4 @@
-# plugins/bailing_ktq/CMakeLists.txt -- Ling-3.0 / LingSante KTQ architecture plugin (ABI 48).
+# plugins/bailing_ktq/CMakeLists.txt -- Ling-3.0 / LingSante KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(bailing_ktq architectures
   SOURCES bailing_ktq.cpp

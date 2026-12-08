@@ -1,6 +1,6 @@
 # libr4d_ricursive -- minimal RDNA4 (gfx12xx) kernel library for Ricursive models.
 #
-# Built in radiance-ktq, or standalone against an installed Radiance ABI 48 SDK:
+# Built in radiance-ktq, or standalone against an installed Radiance ABI 49 SDK:
 #   cmake -S plugins/libr4d_ricursive -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -8,7 +8,7 @@ set(R4D_GPU_TARGETS "")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_ricursive LANGUAGES CXX)
-  find_package(radiance 48 REQUIRED)
+  find_package(radiance 49 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)

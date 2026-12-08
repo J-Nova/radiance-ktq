@@ -105,12 +105,12 @@ static const RadParamSpec pQsaWorkBkeyTail[] = {
     P_INT("ratio"),
     P_INT("ring"),
     P_INT("seqs"),
+    { "work", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_CAPACITY },
     P_INT("rotary_dim"),
     P_F64("eps"),
     P_F64("theta"),
     P_F64O("scale"),
     P_F64O("wadd"),
-    P_INTO("block_size"),
     P_STR("dtype"),
     P_STRO("mode"),
     P_STRO("sections"),
@@ -118,7 +118,6 @@ static const RadParamSpec pQsaWorkBkeyTail[] = {
     P_F64O("yarn_low"),
     P_F64O("yarn_high"),
     P_F64O("yarn_magnitude"),
-    { "work", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY },
 };
 static const RadOperandSpec oQsaWorkBkeyTail[] = {
     { "k",     RAD_OPD_IN,     0 },
@@ -132,7 +131,7 @@ static const RadOperandSpec oQsaWorkBkeyTail[] = {
     { "page",  RAD_OPD_OUT,    0 },
     { "bpos",  RAD_OPD_OUT,    0 },
     { "nc",    RAD_OPD_OUT,    0 },
-    { "cache", RAD_OPD_INOUT,  1 },
+    { "cache", RAD_OPD_INOUT,  0 },
 };
 
 static const RadParamSpec pHcWrite[] = {
