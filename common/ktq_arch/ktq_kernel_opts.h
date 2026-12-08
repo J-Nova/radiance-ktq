@@ -65,6 +65,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         /* Qwen3.8-27B EXL3-V3 (jc228): the int8 rows cost <= +1 % KL to 4.00 bpw and ~1e-4 absolute at 5.00 for 6-15 %
          * faster verify steps, +13-15 % relative at 6.00 (docs/PERFORMANCE.md) */
         { "qwen35_ktq", 0, 5.1 },
+        /* Gemma 4 dense/MoE KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        { "gemma4_ktq", 0, 5.1 },
         /* the qwen4exp / qwen4moe / qwen4 builds: on (keptn's DFlash2 serving configuration for Qwen4-35B-A3B) */
         { "qwen4_ktq", 1, 0.0 },
         { "*", 0, 0.0 },
