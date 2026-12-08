@@ -108,7 +108,7 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     /* CPU-only node with non-numeric tokens must not desync fgets+sscanf. */
     const std::string cpu_dir = radtest::make_tmp_dir("kfd-cpu");
     fs::create_directories(cpu_dir + "/0");
-    radtest::write_file(cpu_dir + "/0/properties",
+    write_file(cpu_dir + "/0/properties",
                         "cpu_cores_count 32\n"
                         "vendor_name AuthenticAMD extra_token\n"
                         "gfx_target_version 0\n");
@@ -118,8 +118,8 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     const std::string gfx11_dir = radtest::make_tmp_dir("kfd-gfx11");
     fs::create_directories(gfx11_dir + "/0");
     fs::create_directories(gfx11_dir + "/1");
-    radtest::write_file(gfx11_dir + "/0/properties", "gfx_target_version 0\n");
-    radtest::write_file(gfx11_dir + "/1/properties",
+    write_file(gfx11_dir + "/0/properties", "gfx_target_version 0\n");
+    write_file(gfx11_dir + "/1/properties",
                         "marketing_name Radeon RX 7900\n"
                         "gfx_target_version 110000\n");
     CHECK_EQ(r4d_bailing_check_kfd_topology(gfx11_dir.c_str()), RAD_E_UNSUPPORTED);
@@ -129,9 +129,9 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     fs::create_directories(gfx12_dir + "/0");
     fs::create_directories(gfx12_dir + "/1");
     fs::create_directories(gfx12_dir + "/2");
-    radtest::write_file(gfx12_dir + "/0/properties", "gfx_target_version 0\n");
-    radtest::write_file(gfx12_dir + "/1/properties", "gfx_target_version 110000\n");
-    radtest::write_file(gfx12_dir + "/2/properties",
+    write_file(gfx12_dir + "/0/properties", "gfx_target_version 0\n");
+    write_file(gfx12_dir + "/1/properties", "gfx_target_version 110000\n");
+    write_file(gfx12_dir + "/2/properties",
                         "name_with_spaces foo bar baz\n"
                         "gfx_target_version 120001\n");
     CHECK_EQ(r4d_bailing_check_kfd_topology(gfx12_dir.c_str()), RAD_OK);
