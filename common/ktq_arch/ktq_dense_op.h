@@ -453,7 +453,7 @@ struct KtqAq {
      * its consumers without aq). */
     int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqAqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf) {
+                rad_weight gain, rad_buf h_buf, bool allow_xb = true) {
         *this = KtqAq{};
         if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
         const bool norm = std::strcmp(pre, "rmsnorm") == 0;
@@ -490,7 +490,7 @@ struct KtqAq {
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
         bool all_mad = true;
         for (const KtqDenseWeight* w : ws) all_mad = all_mad && w->codebook == KTQI_CB_MAD;
-        if (all_mad && ktq_aq_xb_enabled()) {
+        if (allow_xb && all_mad && ktq_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS);
             RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
                               RAD_STR("form", "xb"), RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
