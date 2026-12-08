@@ -1105,6 +1105,43 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertNotEqual(res_empty_src.returncode, 0)
             self.assertIn("src=", res_empty_src.stderr)
 
+    def test_ricursive_stems_and_numeric_layer_ckpt_globs(self):
+        # ricursive_ktq declares attn_output and stacked ffn_gate_up, not attn_o / ffn_gate / ffn_up.
+        self.assertEqual(
+            ktq_recipe_check.ktq_globs("blk.*.attn_output.weight", layout="ricursive"),
+            _roles("model.layers.*.self_attn.o_proj"),
+        )
+        self.assertEqual(
+            ktq_recipe_check.ktq_globs("blk.*.ffn_gate_up.weight", layout="ricursive"),
+            _roles("model.layers.*.mlp.gate_proj") + _roles("model.layers.*.mlp.up_proj"),
+        )
+        for bad_pat in (
+            "blk.*.attn_o.weight",
+            "blk.*.attn_g.weight",
+            "blk.*.ffn_gate.weight",
+            "blk.*.ffn_up.weight",
+        ):
+            with self.assertRaises(SystemExit, msg=f"expected refusal for {bad_pat}"):
+                ktq_recipe_check.ktq_globs(bad_pat, layout="ricursive")
+
+        # Numeric per-layer cast/rtn rules must map to the specific layer index.
+        self.assertEqual(
+            ktq_recipe_check.ckpt_globs("blk.0.attn_valres_lambda", layout="ricursive"),
+            ["model.layers.0.self_attn.value_res_lambda"],
+        )
+        self.assertEqual(
+            ktq_recipe_check.ckpt_globs("blk.79.attn_norm.weight", layout="ricursive"),
+            ["model.layers.79.input_layernorm.weight"],
+        )
+        self.assertEqual(
+            ktq_recipe_check.ckpt_globs("blk.0.ffn_gate_up.weight", layout="ricursive"),
+            ["model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight"],
+        )
+        self.assertEqual(
+            ktq_recipe_check.ckpt_globs("blk.*.attn_valres_lambda", layout="ricursive"),
+            ["model.layers.*.self_attn.value_res_lambda"],
+        )
+
 
     def test_gemma4_detect_arch_and_26b_recipe(self):
         self.assertEqual(

@@ -13,6 +13,8 @@ Serves `RicursiveForCausalLM` (`ricursiveAI/Ripple-65B-Preview`) and its `DFlash
 
 ## Build and test
 
+This configure command builds all default-ON host plugins and tests (including `ricursive_ktq`) and omits the `libr4d_ricursive.so` HIP kernels:
+
 ```bash
 cmake -S . -B build-ricursive -G Ninja \
   -DCMAKE_PREFIX_PATH=/path/to/radiance-install \
@@ -20,6 +22,8 @@ cmake -S . -B build-ricursive -G Ninja \
 cmake --build build-ricursive -j
 ctest --test-dir build-ricursive -R ricursive_ktq --output-on-failure
 ```
+
+To build only `ricursive_ktq` and its host tests, pass `--target ricursive_ktq ricursive_ktq_test ricursive_ktq_claim_test` to `cmake --build`.
 
 ## See Also
 
