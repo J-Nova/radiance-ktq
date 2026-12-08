@@ -1948,6 +1948,8 @@ static void test_kernel_opts_rules() {
     assert(o.int8_verify == 0 && o.int8_verify_src == KTQ_KOPT_AUTO);      /* gemma4_ktq past cap: off */
     assert(ktq_kernel_opts_from(sv, "qwen4_ktq").int8_verify == 1);
     assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "qwen4_ktq").int8_verify == 1);
+    assert(ktq_kernel_opts_from(sv, "bailing_ktq").int8_verify == 1);
+    assert(ktq_kernel_opts_from(KtqKoptSurvey{}, "bailing_ktq").int8_verify == 1);
     /* the scope: the helpers read the scoped options, and the "*" row's outside it */
     KtqKernelOpts on;
     on.int8_verify = 1;

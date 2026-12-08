@@ -69,6 +69,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "gemma4_ktq", 0, 5.1 },
         /* the qwen4exp / qwen4moe / qwen4 builds: on (keptn's DFlash2 serving configuration for Qwen4-35B-A3B) */
         { "qwen4_ktq", 1, 0.0 },
+        /* Ling-3.0 / LingSante (bailing_ktq): on for multi-sequence MTP verify and short prefill chunks (17..128 rows) */
+        { "bailing_ktq", 1, 0.0 },
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;
