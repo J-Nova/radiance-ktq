@@ -854,7 +854,12 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     };
 
     if (!fused) {
-        op_attn = attn("attn_paged", {w.q});
+        /* Global layers (head_dim > 256) use attn_paged_qrow even when unfused: libr4d only
+         * lists attn_qrow_h512_* in rad_kernel_chain (same windowed kernel as attn_paged, reading
+         * dense w.q with pitch q_dim), avoiding 10 AQL chain breaks per decode step on 31B. */
+        if (cls.head_dim > 256 && rad_op_declared(b, "attn_paged_qrow"))
+            op_attn_row = attn("attn_paged_qrow", {w.q});
+        if (!op_attn_row) op_attn = attn("attn_paged", {w.q});
         decl_qnr();
     } else {
         /* The prologue first: what attention reads depends on it. Without it the unfused five read
@@ -886,7 +891,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
         }
     }
     if (want_bidi) {
-        if (op_attn_row) {
+        if (op_attn_row && fused) {
             op_bidi_row  = attn("attn_paged_qrow", {w.qkv}, 0, 0);
             op_ahead_row = attn("attn_paged_qrow_ahead", {w.qkv}, 0, 0);
         } else {
@@ -897,12 +902,15 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
 
     /* The tree form over the decode rows: a verify block of 1 + n_spec rows a sequence, so the
      * split-KV band (q_len * gqa <= 64) covers it at every class here. In the row where the
-     * prologue leaves q there, else dense after a copy. */
+     * prologue leaves q there, or directly over dense w.q on unfused KTQ layers (libr4d only
+     * registers h512 and h256_gqa2 tree kernels under attn_paged_qrow_tree). */
     if (tree) {
         const int64_t thi = std::min<int64_t>(
             g.max_tok, std::max<int64_t>({ (int64_t)1, 64 / cls.gqa(), (int64_t)g.max_spec + 1 }));
         if (fused && op_qnr && rad_op_declared(b, "attn_paged_qrow_tree"))
             op_attn_tree = attn("attn_paged_qrow_tree", {w.qkv}, thi);
+        else if (!fused && rad_op_declared(b, "attn_paged_qrow_tree"))
+            op_attn_tree = attn("attn_paged_qrow_tree", {w.q}, thi);
         if (!op_attn_tree && rad_op_declared(b, "attn_paged_tree")) {
             op_attn_tree = attn("attn_paged_tree", {w.q}, thi);
             if (op_attn_tree && fused && op_qnr) op_tree_lift = lift(qd, w.q);
@@ -1021,7 +1029,9 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                             RAD_STR("ladder", cls.head_ladder ? "head" : "rotary")),
                  RAD_NOWEIGHTS),
                 {w.q}, {w.q});
-    op_attn = rw(b, RAD_OP(b, "attn_paged",
+    const char* shared_attn_op =
+        (cls.head_dim > 256 && rad_op_declared(b, "attn_paged_qrow")) ? "attn_paged_qrow" : "attn_paged";
+    op_attn = rw(b, RAD_OP(b, shared_attn_op,
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
                                 RAD_INT("head_dim", cls.head_dim),
                                 RAD_INT("gqa", cls.gqa()), RAD_INT("causal", 1),
@@ -1535,6 +1545,21 @@ static constexpr int64_t kAr4FoldRows = 16;
 static constexpr int64_t kArSpMinRows = 4;
 static constexpr int64_t kArSpMaxRows = 16;
 
+/* Whether the exact fused AR+junction kernel can absorb the all-reduce at T rows:
+ * always on --tp-wire exact, and under lossy wires (e.g. wht6) whenever the standalone
+ * all_reduce would take the exact wire anyway (message under min_bytes or untiled). */
+static bool g4_junc_ar_exact(const Geom& g, int64_t T) {
+    if (g.world == 2) return ar_wire_is_exact(g, T);
+    if (g.world == 4) {
+        const int64_t numel = T * g.n_embd;
+        if (numel <= 0) return false;
+        if (g.wire_exact) return true;
+        if (numel % 128) return true;
+        return numel * 2 < g.wire_min_bytes;
+    }
+    return false;
+}
+
 struct G4Junction {
     rad_op     op = 0;
     rad_op     op_ar = 0;   /* the same with the exact all-reduce of `x` in front, or 0 */
@@ -1544,36 +1569,15 @@ struct G4Junction {
     rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
     rad_weight w = 0, wp = 0, sc = 0;
     int64_t    sw = 1;      /* the pair's scales a row (G4Linear::scale_w) */
-    rad_buf    y = 0;       /* an a4 linear's input row, written in its decode band, or 0 */
+    rad_buf    y = 0;       /* bf16 norm output (KTQ always, a4 in decode band), or 0 */
     int64_t    y_hi = 0;    /* ...that band's most rows */
 
-    /* `full_res`: something besides the next junction reads the residual stream after this one,
-     * so the split form must leave it on every row. `jq8` / `js8`: the model's scratch pair for a
-     * junction into an KTQ linear, which reads the bf16 norm row and no pair: the op still writes
-     * its int8 codes, there, and nothing reads them. Writing them costs a row of bytes a token;
-     * leaving the junction out costs the unfused chain's five dispatches between two blocks. */
-    int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
-                rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false,
-                rad_buf jq8 = 0, rad_buf js8 = 0) {
-        x = x_; res = res_; w = w_; wp = wp_; sc = sc_; q8 = into.q8; s8 = into.s8;
-        sw = into.scale_w();
-        if (into.ktq) {
-            q8 = jq8; s8 = js8;
-            sw = g.n_embd / RAD_SCALE_GROUP;
-            y = into.in;
-            y_hi = g.max_tok;
-            if (!y) return RAD_E_INVAL;
-        } else if (!into.pair()) {
-            return RAD_E_INVAL;
-        }
-        if (into.shared_in || !q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res))
-            return RAD_E_INVAL;
-        if (into.a4) {
-            y = into.in;
-            y_hi = into.a4_split;
-            if (!y) return RAD_E_INVAL;
-        }
-        const bool grp = into.grouped() || into.ktq;
+    int declare_raw(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
+                    rad_weight wp_, rad_weight sc_, bool grp, rad_buf q8_, rad_buf s8_,
+                    int64_t sw_, rad_buf y_, int64_t y_hi_, bool full_res = false) {
+        x = x_; res = res_; w = w_; wp = wp_; sc = sc_; q8 = q8_; s8 = s8_;
+        sw = sw_; y = y_; y_hi = y_hi_;
+        if (!q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res)) return RAD_E_INVAL;
         const char* rq  = grp ? "rmsnorm_quant_i8g" : "rmsnorm_quant_i8";
         const char* arq = grp ? "ar_rmsnorm_quant_i8g" : "ar_rmsnorm_quant_i8";
         const RadParam p[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -1593,30 +1597,27 @@ struct G4Junction {
         if (y)   wr[nwr++] = y;
         rad_op_reads (b, op, rd, res ? 2 : 1);
         rad_op_writes(b, op, wr, nwr);
-        /* With the all-reduce in front, at two or four ranks on the exact wire: `x` is then a
-         * rank's partial sum of a column-sharded linear. With the lossy wire allowed, the
-         * standalone all-reduce is kept, since it may choose that wire. At four ranks the fold
-         * serves steps of up to kAr4FoldRows rows; the i8a8 grid has no four-rank fold, so there the
-         * standalone all-reduce stays. */
+        /* Declare op_ar whenever the 2-rank or 4-rank exact kernel exists; step() gates its use
+         * on g4_junc_ar_exact(g, T) so lossy wires (e.g. wht6) still fuse small decode/verify
+         * messages that run exact anyway while keeping compressed all_reduce for larger steps. */
         const bool four = g.world == 4;
         const int64_t hi = four ? std::min<int64_t>(kAr4FoldRows, g.max_tok) : g.max_tok;
-        if (res && g.wire_exact && (g.world == 2 || (four && !grp)) && hi >= 1 &&
-            rad_op_declared(b, arq)) {
+        if (res && (g.world == 2 || (four && !grp)) && hi >= 1 && rad_op_declared(b, arq)) {
             const RadParam pa[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
                                     RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
                                     RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
             op_ar = rad_decl_op(b, arq, pa, (int)(sizeof pa / sizeof pa[0]), ws, nw);
             if (op_ar) {
+                const bool y_distinct = y && y != x;
                 const rad_buf wa[5] = { x, q8, s8, res, y };
                 rad_op_reads (b, op_ar, rd, 2);
-                rad_op_writes(b, op_ar, wa, y ? 5 : 4);
+                rad_op_writes(b, op_ar, wa, y_distinct ? 5 : 4);
                 ar_rows = hi;
             }
-            /* The split form from kArSpMinRows to kArSpMaxRows rows. It needs the post-norm, as
-             * every trunk junction past the first has; `x` is declared written, as the fold's.
-             * Not at quant_act_i8g's grid, whose fold has no split form. */
+            /* The split form from kArSpMinRows to kArSpMaxRows rows (only when y == 0, because
+             * ar_rmsnorm_quant_i8_sp_kernel does not write out_bf16). */
             const int64_t top = std::min<int64_t>(g.max_tok, kArSpMaxRows);
-            if (op_ar && four && wp && !grp && top >= kArSpMinRows) {
+            if (op_ar && four && wp && !grp && !y && top >= kArSpMinRows) {
                 const RadParam ps[] = { RAD_RANGE("M", 1, top), RAD_INT("n", g.n_embd),
                                         RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
                                         RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd),
@@ -1632,6 +1633,32 @@ struct G4Junction {
             }
         }
         return RAD_OK;
+    }
+
+    /* `full_res`: something besides the next junction reads the residual stream after this one,
+     * so the split form must leave it on every row. `jq8` / `js8`: the model's scratch pair for a
+     * junction into an KTQ linear, which reads the bf16 norm row and no pair. Using non-grouped
+     * rmsnorm_quant_i8 (grp = false) for KTQ unlocks 4-rank ar_rmsnorm_quant_i8_4rank at TP4
+     * and shrinks junction.s8 to [max_tok, 1]. */
+    int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
+                rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false,
+                rad_buf jq8 = 0, rad_buf js8 = 0) {
+        rad_buf q8_ = into.q8, s8_ = into.s8, y_ = 0;
+        int64_t sw_ = into.scale_w(), y_hi_ = 0;
+        if (into.ktq) {
+            q8_ = jq8; s8_ = js8; sw_ = 1;
+            y_ = into.in; y_hi_ = g.max_tok;
+            if (!y_) return RAD_E_INVAL;
+        } else if (!into.pair()) {
+            return RAD_E_INVAL;
+        }
+        if (into.shared_in) return RAD_E_INVAL;
+        if (into.a4) {
+            y_ = into.in; y_hi_ = into.a4_split;
+            if (!y_) return RAD_E_INVAL;
+        }
+        const bool grp = into.grouped();
+        return declare_raw(b, g, x_, res_, w_, wp_, sc_, grp, q8_, s8_, sw_, y_, y_hi_, full_res);
     }
     /* The most rows a step may have for step(..., true): the fold's band, and the split form's. */
     int64_t ar_top() const { return op_sp ? std::max(ar_rows, sp_hi) : ar_rows; }
@@ -2909,6 +2936,7 @@ struct Model {
     bool         bidi = false;
 
     G4Junction j0{};       /* the first block's entry: norm + quantiser of the embedding stream */
+    G4Junction j_last{};   /* the last layer's close + scalar + final norm (non-MoE, non-PLE) */
     bool       fuse = false;
     bool       fuse_ar = false;   /* every junction also carries the all-reduce in front of it */
     int64_t    ar_rows = 0;       /* ...in a step of at most this many rows (G4Junction::ar_rows) */
@@ -3675,7 +3703,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.moe) moew.aq = &m.aq;
 
     /* ---- the layers. */
-    const bool aq_norm_pre = m.b_proj_on != 0 || !rad_op_declared(b, "rmsnorm_quant_i8g");
+    const bool aq_norm_pre = m.b_proj_on != 0 ||
+                             (!rad_op_declared(b, "rmsnorm_quant_i8") &&
+                              !rad_op_declared(b, "rmsnorm_quant_i8g"));
     if (m.moe) moew.aq_norm_pre = aq_norm_pre;
     Gemma4Attn::Wire sw{}; sw.x = m.b_x; sw.h = m.b_h; sw.q = m.b_qs; sw.k = m.b_ks; sw.v = m.b_vs;        sw.attn = m.b_attns; sw.aq = &m.aq; sw.aq_norm_pre = aq_norm_pre;
     Gemma4Attn::Wire gw{}; gw.x = m.b_x; gw.h = m.b_h; gw.q = m.b_qg; gw.k = m.b_kg; gw.v = m.b_vg;        gw.attn = m.b_atting; gw.aq = &m.aq; gw.aq_norm_pre = aq_norm_pre;
@@ -3818,13 +3848,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        (m.moe ? lay.moe.ln_gu.ktq : lay.mlp.ln_gu.ktq);
         if (ok && any_ktq) {
             jq8 = decl_b(b, nm.f("junction.q8"), RAD_I8,  { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
-            js8 = decl_b(b, nm.f("junction.s8"), RAD_F32, { g.max_tok, g.n_embd / RAD_SCALE_GROUP },
-                         RAD_BUF_PERSIST);
+            js8 = decl_b(b, nm.f("junction.s8"), RAD_F32, { g.max_tok, 1 }, RAD_BUF_PERSIST);
             ok = jq8 && js8;
         }
         if (ok) {
             /* KTQ layer 0 has no prior residual or all-reduce: skipping m.j0 avoids a dead
-             * rmsnorm_quant_i8g write to junction.q8/s8 and lets layer 0 fold rmsnorm into aq_qkv. */
+             * rmsnorm_quant_i8 write to junction.q8/s8 and lets layer 0 fold rmsnorm into aq_qkv. */
             if (!m.layers[0].attn.ln_in().ktq) {
                 RAD_ARCH_TRY(m.j0.declare(b, g, m.b_x, 0, m.layers[0].attn.w_norm, 0, 0,
                                           m.layers[0].attn.ln_in(), false, jq8, js8));
@@ -3856,6 +3885,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     ok = lay.j_ma.op != 0;
                 }
             }
+            /* Fuse the last layer's close (all-reduce, post-norm, residual add, layer_scalar) with
+             * the final output norm into m.b_h when the trunk is dense KTQ without PLE. */
+            if (ok && any_ktq && !m.moe && m.n_ple == 0) {
+                const Layer& last_l = m.layers.back();
+                RAD_ARCH_TRY(m.j_last.declare_raw(b, g, m.b_h, m.b_x, m.w_out, last_l.mlp.w_post,
+                                                  last_l.w_scalar, /*grp=*/false, jq8, js8, 1,
+                                                  m.b_h, g.max_tok, /*full_res=*/true));
+            }
         }
         m.fuse = ok;
         bool ar = ok && (g.world == 2 || g.world == 4);
@@ -3866,39 +3903,52 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (ar) rows = std::min(rows, lay.j_am.ar_top());
             if (ar && !m.moe && l + 1 < m.n_main) rows = std::min(rows, lay.j_ma.ar_top());
         }
+        if (ar && m.j_last.op) {
+            ar = m.j_last.op_ar != 0;
+            if (ar) rows = std::min(rows, m.j_last.ar_top());
+        }
         m.fuse_ar = ar;
         m.ar_rows = ar ? rows : 0;
     }
 
-    /* ---- prefetch beside the reductions (see prefetch_beside): gate_up's first 20 MB beside the
-     * attention block's all-reduce and the next layer's q|k|v's (q alone, unfused; after the last
-     * layer, the lm_head's) beside the feed-forward's (gemma4::kPrefetchBytes), then down_proj's
-     * first 9 MB beside the attention (gemma4::kPrefetchDownBytes). Only at more than one rank,
-     * where there are reductions to sit beside, and not under --weight-prefetch off. */
+    /* ---- prefetch beside the reductions (see prefetch_beside): skip KTQ weights because ktqi
+     * decode kernels use nontemporal loads (KTQR4D_NT=1) that bypass the 64 MB MALL cache, so
+     * prefetching 49 MB/layer of KTQ codes wastes HBM bandwidth and evicts live activations and KV.
+     * Keep prefetch for non-KTQ weights (such as output.weight after the last layer, or BF16/w4a8
+     * layers in mixed containers). */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (size_t l = 0; l < m.layers.size(); ++l) {
             Layer& lay = m.layers[l];
-            lay.attn.pf_w  = (m.moe ? lay.moe.ln_gu : lay.mlp.ln_gu).pf_weight();
-            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, gemma4::kPrefetchBytes);
+            const G4Linear& gu = m.moe ? lay.moe.ln_gu : lay.mlp.ln_gu;
+            if (!gu.ktq) {
+                lay.attn.pf_w  = gu.pf_weight();
+                lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, gemma4::kPrefetchBytes);
+            }
             /* after the last layer the lm_head is the next weight streamed */
             rad_weight pf_next_w = 0;
             if (l + 1 < m.layers.size()) {
                 const Gemma4Attn& nx = m.layers[l + 1].attn;
-                pf_next_w = nx.fused ? nx.ln_qkv.pf_weight() : nx.ln_q.pf_weight();
+                const G4Linear& nxl = nx.fused ? nx.ln_qkv : nx.ln_q;
+                if (!nxl.ktq) pf_next_w = nxl.pf_weight();
             } else {
                 pf_next_w = m.w_lm;
             }
-            if (m.moe) {
-                lay.moe.pf_w  = pf_next_w;
-                lay.moe.op_pf = decl_prefetch(b, lay.moe.pf_w, gemma4::kPrefetchBytes);
-            } else {
-                lay.mlp.pf_w  = pf_next_w;
-                lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, gemma4::kPrefetchBytes);
+            if (pf_next_w) {
+                if (m.moe) {
+                    lay.moe.pf_w  = pf_next_w;
+                    lay.moe.op_pf = decl_prefetch(b, lay.moe.pf_w, gemma4::kPrefetchBytes);
+                } else {
+                    lay.mlp.pf_w  = pf_next_w;
+                    lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, gemma4::kPrefetchBytes);
+                }
             }
         }
         for (Layer& lay : m.layers) {
-            lay.attn.pfd_w  = (m.moe ? lay.moe.ln_down : lay.mlp.ln_down).pf_weight();
-            lay.attn.op_pfd = decl_prefetch(b, lay.attn.pfd_w, gemma4::kPrefetchDownBytes);
+            const G4Linear& dn = m.moe ? lay.moe.ln_down : lay.mlp.ln_down;
+            if (!dn.ktq) {
+                lay.attn.pfd_w  = dn.pf_weight();
+                lay.attn.op_pfd = decl_prefetch(b, lay.attn.pfd_w, gemma4::kPrefetchDownBytes);
+            }
         }
     }
 
@@ -4211,6 +4261,8 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
         const Layer& y = m.layers[li];
         if (li + 1 < m.layers.size()) {
             y.j_ma.step_rows(c, E, r0, n);
+        } else if (m.j_last.op) {
+            m.j_last.step_rows(c, E, r0, n);
         } else {
             y.mlp.tail(c, r0, n);
             RAD_ISSUE_N(c, y.op_scale, n, brow_slice(m.b_x, r0, n, E), RAD_W(y.w_scalar),
@@ -4411,8 +4463,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t cut = split_at(m, T);
     if (cut > 0) trunk_overlap(c, m, batch, cut);
     else if (m.fuse && m.j0.op) m.j0.step(c, T);
-    /* the junctions carry the reductions in front of them in a step their fold serves */
-    const bool far = m.fuse_ar && T <= m.ar_rows;
+    /* the junctions carry the reductions in front of them when the exact wire runs */
+    const bool far = m.fuse_ar && T <= m.ar_rows && g4_junc_ar_exact(m.g, T);
+    const bool use_jlast = m.fuse && m.j_last.op != 0;
     for (size_t li = 0; cut == 0 && li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const bool last = li + 1 == m.layers.size();
@@ -4420,8 +4473,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.attn.step(c, batch, attn_entry, m.fuse, far);
         if (m.fuse) l.j_am.step(c, T, far);
         const bool ple = m.n_ple > 0;
+        const bool mlp_tail_fused = m.fuse && !ple && (!last || use_jlast);
         if (m.moe) l.moe.step(c, batch, m.fuse, m.fuse && !last && !ple);
-        else       l.mlp.step(c, batch, m.fuse, m.fuse && !last && !ple, far);
+        else       l.mlp.step(c, batch, m.fuse, mlp_tail_fused, far);
         if (ple) {
             l.ln_pg.step(c, m.b_x, m.b_pg, T);
             RAD_ISSUE(c, l.op_ple_act, brows(m.b_pg, T),
@@ -4437,6 +4491,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
              * With per-layer embeddings or routed MoE, the output is already whole on every rank
              * (the feed-forward's reduction ran above): no all-reduce in front. */
             l.j_ma.step(c, T, far && !ple && !m.moe);
+        } else if (last && use_jlast) {
+            /* [all-reduce,] last layer post-norm, add, layer scalar, and final output norm into m.b_h. */
+            m.j_last.step(c, T, far);
         } else {
             /* The per-layer scalar, `cur = cur * scalar` over the residual stream, applied after
              * the mlp add, as vLLM's `hidden_states = hidden_states * self.layer_scalar`. The
@@ -4454,8 +4511,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
                           bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
     }
 
-    RAD_ISSUE(c, m.op_final,
-              brows(m.b_x, batch->n_tok), RAD_W(m.w_out), brows(m.b_h, batch->n_tok));
+    if (!use_jlast)
+        RAD_ISSUE(c, m.op_final,
+                  brows(m.b_x, batch->n_tok), RAD_W(m.w_out), brows(m.b_h, batch->n_tok));
 
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out,
