@@ -45,8 +45,10 @@ namespace bailing_ktq {
 using namespace rad::arch;
 using namespace rad::ktq;
 
-constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
-constexpr int64_t kPrefetchStepRows = 32;
+constexpr int64_t kPrefetchBytes       = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows    = 32;
+constexpr int64_t kKdaOutPrefetchBytes = (int64_t)8 << 20;
+constexpr int64_t kKdaOutPrefetchSeqs  = 4;
 
 struct Shape {
     int64_t n_embd = 0, n_layer = 0, heads = 0, head_dim = 0, nope = 0, rope = 0, v_dim = 0,
@@ -324,14 +326,28 @@ struct LingKdaKtq {
     KtqDenseWeight wt_qkvfg{}, wt_qkv{}, wt_fg{}, wt_forget{}, wt_gate{}, wt_output{};
     KtqAq aq_in{};
     rad_op op_norm = 0, op_addnorm = 0, op_arn = 0, op_arn_embed = 0, op_add = 0, op_ar = 0,
-           op_pf = 0;
+           op_pf = 0, op_pf_out = 0;
     rad_weight pf_w = 0;
+    int64_t pf_out_rows = 0, pf_out_seqs = 0;
     rad_op op_qkvfg = 0, op_qkv = 0, op_fg = 0, op_forget = 0, op_gate = 0, op_beta = 0,
            op_output = 0;
     bool ar_out = false;
 
+    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
+    bool arn_embed_at(int64_t T) const {
+        return op_arn_embed && ar_wire_is_exact(g, T) && !aq_in.takes(T);
+    }
+
     rad_weight pf_weight() const {
         return mode == Mode::QkvFg ? wt_qkvfg.pf_weight() : wt_qkv.pf_weight();
+    }
+
+    int64_t pf_out_bytes() const {
+        if (g.n_embd <= 0 || width <= 0) return 0;
+        const int64_t raw = wt_output.is_ktq
+            ? (g.n_embd / 16) * ktqi_row_words(width, wt_output.bits) * 4
+            : g.n_embd * width * 2;
+        return std::min<int64_t>(kKdaOutPrefetchBytes, raw);
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& sh, int l,
@@ -464,12 +480,10 @@ struct LingKdaKtq {
                                        0, w_norm, w.h));
         }
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
-        /* TP2 exact-wire ar_rmsnorm only when AQ is inactive at this site so producer and consumer
-         * never disagree on whether all_reduce was folded. */
-        if (!aq_in.op) {
-            if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
-            if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
-        }
+        /* Declare TP2 exact-wire ar_rmsnorm alongside AQ; step() switches per step on arn_at(T)
+         * when !aq_in.takes(T) and falls back to standalone all_reduce + ktqi_actq otherwise. */
+        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+        if (want_arn_embed) op_arn_embed = decl_ar_rmsnorm(b, g, w_norm, w.x, 0, w.h);
 
         if (mode == Mode::QkvFg) {
             op_qkvfg = decl_ktq_proj(b, g.max_tok, 5 * width, g.n_embd, g.dtype, wt_qkvfg, w.h,
@@ -533,12 +547,12 @@ struct LingKdaKtq {
     }
 
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
-              bool skip_ar = false, bool embed_ar = false) const {
+              bool pend_ar = false, bool skip_ar = false, bool embed_ar = false) const {
         const int64_t T = batch->n_tok;
         const KtqAq* aqi = nullptr;
         if (embed_ar) {
             RAD_ISSUE_N(c, op_arn_embed, T, brows(w.x, T), RAD_NONE, RAD_W(w_norm), brows(w.h, T));
-        } else if (pend && op_arn && ar_wire_is_exact(g, T)) {
+        } else if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
         } else {
             aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
@@ -554,6 +568,13 @@ struct LingKdaKtq {
             issue_ktq_proj(c, op_gate, T, wt_gate, w.h, w.core.gate, aqi);
         }
         RAD_ISSUE_N(c, op_beta, T, brows(w.h, T), RAD_W(w_beta), brows(w.core.beta, T));
+        if (op_pf_out && T <= pf_out_rows) {
+            int64_t D = 0, DT = 0;
+            batch_split(batch, &D, &DT);
+            const int64_t P = batch->n_seq - D;
+            if (D > 0 && D <= pf_out_seqs && P == 0)
+                prefetch_beside(c, op_pf_out, wt_output.pf_weight(), 1);
+        }
         core.step(c, batch);
         issue_ktq_proj(c, op_output, T, wt_output, w.core.out, w.h);
         const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
@@ -615,6 +636,8 @@ struct LingMlaKtq {
            op_combine = 0, op_gate_slice = 0;
     mutable std::vector<int32_t> block_args;   /* persistent [offset, rows] pairs for op_expand_paged */
     bool ar_out = false;
+
+    bool arn_at(int64_t T) const { return op_arn && ar_wire_is_exact(g, T) && !aq_in.takes(T); }
 
     rad_weight pf_weight() const {
         return s.q_lora ? wt_q_a.pf_weight() : wt_q.pf_weight();
@@ -701,8 +724,7 @@ struct LingMlaKtq {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_in }, w.aq, w.x, 0, w_norm, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
-        if (!aq_in.op && want_arn)
-            op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
+        if (want_arn) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
 
         if (s.q_lora) {
             op_q_a = decl_ktq_proj(b, g.max_tok, s.q_lora, g.n_embd, g.dtype, wt_q_a, w.h, w.qa,
@@ -961,7 +983,7 @@ struct LingMlaKtq {
     }
 
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
-              bool skip_ar = false) const {
+              bool pend_ar = false, bool skip_ar = false) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_ktq MLA requires the latent cache's slot mapping, block "
@@ -971,7 +993,7 @@ struct LingMlaKtq {
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
         const KtqAq* aqi = nullptr;
-        if (pend && op_arn && ar_wire_is_exact(g, T)) {
+        if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
         } else {
             aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
@@ -1178,6 +1200,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ~ProbeReset() { if (pm) *pm = Model{}; }
     } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     KtqActScope act_scope(meta, "bailing_ktq");
+    const KtqKernelOpts kopts =
+        ktq_kernel_opts_build(b, "bailing_ktq", !ctx->shape_probe && ctx->rank == 0);
+    KtqKernelOptsScope kopts_scope(&kopts);
     m.nm = Names(ctx->scope);
     auto& g = m.g;
     auto& s = m.s;
@@ -1397,12 +1422,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    const int64_t sh_k = mc.n_ff_shared > 0 ? mc.n_ff_shared : E;
     m.aq.name     = nm.f("aq");
     m.aq.rows     = T;
-    m.aq.width    = ktq_aq_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
+    m.aq.width    = ktq_aq_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 }, { sh_k, 1 } });
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
-    m.aq.width_xb = ktq_aq_xb_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 } });
+    m.aq.width_xb = ktq_aq_xb_row_width({ { E, 3 }, { g.n_ff > 0 ? g.n_ff : E, 1 }, { sh_k, 1 } });
 
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
     if ((need_qkvfg && !m.b_kda_qkvfg) || (need_qkv && !m.b_kda_qkv) ||
@@ -1573,11 +1599,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mow.sorted = m.b_sorted; mow.inv = m.b_inv;
     mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt; mow.edn = m.b_edn;
     mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
+    mow.aq = &m.aq;
 
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
-        const bool prev_moe = l > 0 && !m.layers[(size_t)(l - 1)].dense && !is_steered(l - 1);
-        const bool want_arn = m.defer_add && prev_moe;
+        const bool prev_ok = l > 0 && !is_steered(l - 1);
+        const bool want_arn = m.defer_add && prev_ok;
         const bool want_arn_embed = l == 0 && m.op_embed_ar != 0;
         const char* pre = nm.ckpt("model.layers.%d", l);
         const char* ap = nm.ckpt("%s.attention", pre);
@@ -1592,10 +1619,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              nm.ckpt("%s.mlp.gate_proj.weight", pre),
                              nm.ckpt("%s.mlp.up_proj.weight", pre),
                              nm.ckpt("%s.mlp.down_proj.weight", pre) };
-            RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, dw, ds));
+            RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, l, dw, ds, /*want_arn*/ m.defer_add));
         } else {
             RAD_ARCH_TRY(lay.moe_norm.declare(b, nm, g, l, pre, m.b_x, m.b_h));
-            if (lay.moe_norm.op_arn) {
+            if (m.defer_add && lay.moe_norm.op_arn) {
                 if (lay.mla) lay.attn.ar_out = true;
                 else         lay.kda.ar_out = true;
             }
@@ -1631,9 +1658,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.layers[l].dense || is_steered((int)l)) continue;
         const Layer& nx = m.layers[l + 1];
         const rad_op nx_arn = nx.mla ? nx.attn.op_arn : nx.kda.op_arn;
+        const KtqAq& nx_aq  = nx.mla ? nx.attn.aq_in  : nx.kda.aq_in;
         if (nx_arn) {
             m.layers[l].moe.ar_out = true;
             m.layers[l].moe.ar_out_take = kArOutExact;
+            if (nx_aq.op) {
+                /* Fold AR into next block's ar_rmsnorm only for rows where !nx_aq.takes(T). */
+                m.layers[l].moe.ar_out_max_rows = nx_aq.min_rows > 1 ? nx_aq.min_rows - 1 : 0;
+                if (nx_aq.op_xb)
+                    m.layers[l].moe.ar_out_min_rows = KTQI_AQ_XB_ISSUE_ROWS + 1;
+                if (m.layers[l].moe.ar_out_max_rows == 0 ||
+                    (m.layers[l].moe.ar_out_min_rows > 0 &&
+                     m.layers[l].moe.ar_out_min_rows > m.layers[l].moe.ar_out_max_rows)) {
+                    m.layers[l].moe.ar_out = false;
+                }
+            }
         }
     }
 
@@ -1647,10 +1686,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 RAD_WEIGHTS(m.w_out_norm)),
                          { m.b_x }, { final_target });
     m.op_final_addnorm = decl_addnorm_to(b, g, g.wadd, m.w_out_norm, m.b_x, m.b_h, final_target);
-    if (m.defer_add && !m.layers.empty() && !m.layers.back().dense &&
-        !is_steered((int)m.layers.size() - 1)) {
+    if (m.defer_add && !m.layers.empty() && !is_steered((int)m.layers.size() - 1)) {
         m.op_final_arn = decl_ar_rmsnorm(b, g, m.w_out_norm, m.b_h, m.b_x, final_target);
-        if (m.op_final_arn) {
+        if (m.op_final_arn && !m.layers.back().dense) {
             m.layers.back().moe.ar_out = true;
             m.layers.back().moe.ar_out_take = kArOutExact;
         }
@@ -1658,7 +1696,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (size_t l = 0; l < m.layers.size(); ++l) {
             Layer& lay = m.layers[l];
-            const bool attn_folded = (lay.mla ? lay.attn.ar_out : lay.kda.ar_out) && g.wire_exact;
+            if (!lay.mla) {
+                const int64_t pf_bytes = lay.kda.pf_out_bytes();
+                if (pf_bytes > 0) {
+                    lay.kda.op_pf_out = decl_prefetch(b, lay.kda.wt_output.pf_weight(), pf_bytes);
+                    lay.kda.pf_out_rows = kPrefetchStepRows;
+                    lay.kda.pf_out_seqs = kKdaOutPrefetchSeqs;
+                }
+            }
+            const bool attn_folded = lay.dense
+                ? (m.defer_add && lay.mlp.op_arn && !lay.mlp.aq_in.op && g.wire_exact)
+                : ((lay.mla ? lay.attn.ar_out : lay.kda.ar_out) && g.wire_exact);
             if (!attn_folded) {
                 const rad_weight ffn_w = lay.dense
                     ? lay.mlp.wt_gate_up.pf_weight()
@@ -1671,7 +1719,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.kda.op_pf = decl_prefetch(b, lay.kda.pf_w, kPrefetchBytes);
                 }
             }
-            const bool ffn_folded = !lay.dense && lay.moe.ar_out && g.wire_exact;
+            bool ffn_folded = false;
+            if (lay.dense) {
+                if (m.defer_add && !is_steered((int)l) && g.wire_exact) {
+                    if (l + 1 < m.layers.size()) {
+                        const Layer& nx = m.layers[l + 1];
+                        const rad_op nx_arn = nx.mla ? nx.attn.op_arn : nx.kda.op_arn;
+                        const KtqAq& nx_aq  = nx.mla ? nx.attn.aq_in  : nx.kda.aq_in;
+                        ffn_folded = nx_arn && !nx_aq.op;
+                    } else {
+                        ffn_folded = m.op_final_arn != 0;
+                    }
+                }
+            } else {
+                ffn_folded = lay.moe.ar_out && lay.moe.ar_out_min_rows == 0 &&
+                             lay.moe.ar_out_max_rows == 0 && g.wire_exact;
+            }
             if (!ffn_folded) {
                 if (l + 1 < m.layers.size()) {
                     const Layer& nx = m.layers[l + 1];
@@ -1790,7 +1853,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             else ++n_kda_unfused;
         }
         if ((lay.mla ? lay.attn.op_arn : lay.kda.op_arn) != 0) ++n_arn_trunk;
-        if (lay.moe_norm.op_arn) ++n_arn_trunk;
+        if ((lay.dense ? lay.mlp.op_arn : lay.moe_norm.op_arn) != 0) ++n_arn_trunk;
         if (lay.mla && lay.attn.prefill_decomp) mla_slots = lay.attn.slots;
     }
     char exp_note[64];
@@ -1825,7 +1888,8 @@ static void draft_pass(RadCtx* c, const Model& m, const RadBatch* batch) {
         batch->draft_pass > 0 && d.moe_norm.op_arn && ar_wire_is_exact(m.g, T);
     const bool round_add_fused =
         batch->draft_pass > 0 && !round_ar_fused && m.defer_add && d.moe_norm.op_addnorm;
-    d.attn.step(c, batch, /*pend*/ false, /*defer*/ true, /*skip_ar*/ round_ar_fused);
+    d.attn.step(c, batch, /*pend*/ false, /*defer*/ true, /*pend_ar*/ false,
+                /*skip_ar*/ round_ar_fused);
     if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
     const int64_t L = BailingMtpKtq::head_rows(batch);
     if (m.op_shared_one) RAD_ISSUE_N(c, m.op_shared_one, L, brows(m.b_sgate, L));
@@ -1885,24 +1949,42 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
                     brows(m.b_x, T));
     m.mrows.step(c, batch, m.b_x, T);
-    const bool embed_ar_taken = m.embed_ar_fused && ar_wire_is_exact(m.g, T);
+    const bool embed_ar_taken =
+        m.embed_ar_fused && !m.layers.empty() && m.layers[0].kda.arn_embed_at(T);
     if (m.op_embed_ar && !embed_ar_taken)
         RAD_ISSUE_N(c, m.op_embed_ar, T * E, brows(m.b_x, T), RAD_NONE);
 
     const int64_t pf_h =
         (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
     bool pend = false;
+    bool pend_ar = false;
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const Layer& l = m.layers[i];
         const bool l0_embed_ar = (i == 0) && embed_ar_taken;
         const bool defer_here = m.defer_add && !l.proj.steered();
-        if (l.mla) l.attn.step(c, batch, pend, m.defer_add);
-        else       l.kda.step(c, batch, pend, m.defer_add, /*skip_ar*/ false, l0_embed_ar);
+        const bool skip_attn_ar = l.dense
+            ? (m.defer_add && l.mlp.arn_at(T))
+            : (m.defer_add && l.moe_norm.op_arn && ar_wire_is_exact(m.g, T));
+        if (l.mla) l.attn.step(c, batch, pend, m.defer_add, pend_ar, skip_attn_ar);
+        else       l.kda.step(c, batch, pend, m.defer_add, pend_ar, skip_attn_ar, l0_embed_ar);
         if (l.dense) {
+            bool ar_next = false;
+            if (defer_here) {
+                if (i + 1 < m.layers.size()) {
+                    const Layer& nx = m.layers[i + 1];
+                    ar_next = nx.mla ? nx.attn.arn_at(T) : nx.kda.arn_at(T);
+                } else {
+                    ar_next = m.op_final_arn && ar_wire_is_exact(m.g, T);
+                }
+            }
             const MlpKTQ::Beside pf{ l.op_pf_next, l.pf_next_w, pf_h };
-            l.mlp.step(c, batch, m.defer_add, defer_here, &pf);
+            l.mlp.step(c, batch, m.defer_add, defer_here, ar_next ? nullptr : &pf,
+                       skip_attn_ar, ar_next);
+            l.proj.step(c, batch, 0, T);
+            pend = defer_here;
+            pend_ar = ar_next;
         } else {
-            if (l.moe_norm.op_arn && ar_wire_is_exact(m.g, T)) {
+            if (skip_attn_ar) {
                 RAD_ISSUE_N(c, l.moe_norm.op_arn, T, brows(m.b_h, T), brows(m.b_x, T),
                             RAD_W(l.moe_norm.w), brows(m.b_h, T));
             } else {
@@ -1912,13 +1994,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
             }
             const MoeQKTQ::Beside pf{ nullptr, nullptr, l.op_pf_next, l.pf_next_w, pf_h };
             l.moe.step(c, batch, pf);
+            l.proj.step(c, batch, 0, T);
+            pend = defer_here;
+            pend_ar = defer_here && l.moe.ar_folded(T, T);
         }
-        l.proj.step(c, batch, 0, T);
-        pend = defer_here;
     }
 
     const rad_buf final_target = m.have_mtp ? m.b_final_hidden : m.b_h;
-    if (m.op_final_arn && ar_wire_is_exact(m.g, T)) {
+    if (pend && pend_ar && m.op_final_arn && ar_wire_is_exact(m.g, T)) {
         RAD_ISSUE_N(c, m.op_final_arn, T, brows(m.b_h, T), brows(m.b_x, T), RAD_W(m.w_out_norm),
                     brows(final_target, T));
     } else if (pend && m.op_final_addnorm) {
