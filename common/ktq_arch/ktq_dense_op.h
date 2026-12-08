@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <cstdint>
 #include <climits>
 #include <algorithm>
@@ -47,6 +48,7 @@ struct KtqDenseWeight {
     int codebook = KTQI_CB_MAD;
     const char* cb_name = "mad";
     char act[KTQ_ACT_STR] = "f16";   /* the activation mode (ktq_act.h), from the container's metadata */
+    int64_t codes_bytes = 0;         /* exact byte size of pf_weight() on this rank (for prefetch clamping) */
 
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
     rad_weight pf_weight() const { return is_ktq ? w_codes : w_bf16; }
@@ -277,6 +279,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         char wname[256];
         if (!fmt_plane(wname, sizeof wname, "record")) return RAD_E_INVAL;
         out->w_codes = rad_decl_weight(b, wname, &dc);
+        out->codes_bytes = (rows / 16) * ktqi_row_words(cols, m) * 4;
 
         /* 2. suh [1, K] */
         RadWeightDecl dsuh{};
@@ -355,6 +358,7 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
                                             RAD_ACCESS_PER_TOKEN, shard, grp);
         }
         if (!out->w_bf16) return RAD_E_INVAL;
+        out->codes_bytes = rows * cols * 2;
         if (spanned && world > 1) {
             if (shard == RAD_SHARD_ROW && n_parts >= 2) {
                 RAD_ARCH_TRY(apply_row_span(out->w_bf16, 1));
@@ -453,11 +457,13 @@ struct KtqAq {
      * its consumers without aq). */
     int declare(RadBuilder* b, int64_t max_tok, int64_t K, const char* pre, double eps, double wadd, uint32_t act_dtype,
                 std::initializer_list<const KtqDenseWeight*> ws, KtqAqBuf* ab, rad_buf x_buf, rad_buf x2_buf,
-                rad_weight gain, rad_buf h_buf) {
+                rad_weight gain, rad_buf h_buf, double limit = 0.0) {
         *this = KtqAq{};
         if (!b || !pre || !x_buf || max_tok <= 0 || K <= 0) return RAD_E_INVAL;
         const bool norm = std::strcmp(pre, "rmsnorm") == 0;
+        const bool clamped = std::strcmp(pre, "swiglu_clamped") == 0;
         if (norm && !gain) return RAD_E_INVAL;
+        if (clamped && (!std::isfinite(limit) || !(limit > 0.0))) return RAD_E_INVAL;
         if (!ktq_aq_enabled() || !ab || act_dtype != RAD_BF16 || K % 128) return RAD_OK;
         if (!rad_op_declared(b, KTQI_OP_ACTQ)) return RAD_OK;   /* a ktqi from before version 3 */
         int n = 0;
@@ -470,11 +476,13 @@ struct KtqAq {
         if (n == 0) return RAD_OK;
         if (ab->rows < max_tok || ab->width < ktqi_aq_row_bytes(K, n)) return RAD_E_INVAL;
         for (int i = n; i < KTQI_AQ_MAX_PLANES; ++i) s[i] = s[0];   /* weights fill their slots in order: s0 stands in */
-        RadParam p[] = { RAD_RANGE("M", 1, max_tok), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
-                         RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
+        RadParam p[6] = { RAD_RANGE("M", 1, max_tok), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre) };
+        int np = 4;
+        if (norm) { p[np++] = RAD_F64("eps", eps); p[np++] = RAD_F64("wadd", wadd); }
+        else if (clamped) { p[np++] = RAD_F64("limit", limit); }
         std::vector<rad_weight> wts(s, s + KTQI_AQ_MAX_PLANES);
         if (norm) wts.push_back(gain);
-        rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, norm ? 6 : 4, wts.data(), (int)wts.size());
+        rad_op o = rad_decl_op(b, KTQI_OP_ACTQ, p, np, wts.data(), (int)wts.size());
         if (!o || !rad_op_resolved(b, o)) return RAD_OK;   /* no kernel: the site stays off */
         const rad_buf aq_buf = ab->get(b);
         if (!aq_buf) return RAD_E_INVAL;
@@ -484,7 +492,7 @@ struct KtqAq {
         else                 rad::arch::rw(b, o, { x_buf }, { aq_buf });
         op = o; aq = aq_buf; x = x_buf; x2 = x2_buf; h = h_buf; g = norm ? gain : 0; planes = n;
         min_rows = ktq_aq_min_rows();
-        const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0;
+        const bool pair_x = std::strcmp(pre, "silu_mul") == 0 || std::strcmp(pre, "gelu_mul") == 0 || clamped;
         this->max_tok = max_tok; this->K = K; this->x_width = pair_x ? 2 * K : K;
         this->eps = eps; this->wadd = wadd;
         /* version 4: the decode band's rows in the mad GEMV's form, when every consumer is mad */
@@ -492,9 +500,12 @@ struct KtqAq {
         for (const KtqDenseWeight* w : ws) all_mad = all_mad && w->codebook == KTQI_CB_MAD;
         if (all_mad && ktq_aq_xb_enabled()) {
             const int64_t mx = std::min<int64_t>(max_tok, KTQI_AQ_XB_ISSUE_ROWS);
-            RadParam px[] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
-                              RAD_STR("form", "xb"), RAD_F64("eps", eps), RAD_F64("wadd", wadd) };
-            rad_op ox = rad_decl_op(b, KTQI_OP_ACTQ, px, norm ? 7 : 5, wts.data(), (int)wts.size());
+            RadParam px[7] = { RAD_RANGE("M", 1, mx), RAD_INT("K", K), RAD_INT("planes", n), RAD_STR("pre", pre),
+                               RAD_STR("form", "xb") };
+            int npx = 5;
+            if (norm) { px[npx++] = RAD_F64("eps", eps); px[npx++] = RAD_F64("wadd", wadd); }
+            else if (clamped) { px[npx++] = RAD_F64("limit", limit); }
+            rad_op ox = rad_decl_op(b, KTQI_OP_ACTQ, px, npx, wts.data(), (int)wts.size());
             if (ox && rad_op_resolved(b, ox) && ab->name_xb) {
                 if (ab->rows_xb < mx || ab->width_xb < ktqi_aq_xb_row_bytes(K, n)) return RAD_E_INVAL;
                 const rad_buf xb_buf = ab->get_xb(b);

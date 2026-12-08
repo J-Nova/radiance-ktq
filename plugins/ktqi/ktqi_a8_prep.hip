@@ -6,6 +6,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <mutex>
 
@@ -161,7 +162,8 @@ static __device__ __forceinline__ void ktqi_aq_actq_body(const KtqiAqArgs& a) {
   if constexpr (PRE == KTQI_AQ_PRE_NONE) {
     x = *(const v2u*)(xr + c);
   } else {
-    constexpr bool kStacked = (PRE == KTQI_AQ_PRE_SILU_MUL || PRE == KTQI_AQ_PRE_GELU_MUL);
+    constexpr bool kStacked = (PRE == KTQI_AQ_PRE_SILU_MUL || PRE == KTQI_AQ_PRE_GELU_MUL ||
+                               PRE == KTQI_AQ_PRE_SWIGLU_CLAMPED);
     const v2u g = *(const v2u*)(xr + c);
     const v2u u = kStacked ? *(const v2u*)(xr + a.K + c)
                            : *(const v2u*)((const unsigned short*)a.x2 + (size_t)row * a.x2_pitch + c);
@@ -176,6 +178,11 @@ static __device__ __forceinline__ void ktqi_aq_actq_body(const KtqiAqArgs& a) {
         /* Matches libr4d gelu_mul_quant_i8: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3))) * u. */
         const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
         hv[j] = aq_f2bf(av * uf);
+      } else if constexpr (PRE == KTQI_AQ_PRE_SWIGLU_CLAMPED) {
+        /* Matches libr4d_ricursive r4d_swiglu_clamped.hip: silu(min(gate, limit)) * clamp(up, -limit, limit). */
+        const float gc = fminf(gf, a.limit);
+        const float uc = fminf(fmaxf(uf, -a.limit), a.limit);
+        hv[j] = aq_f2bf((gc / (1.0f + expf(-gc))) * uc);
       } else if constexpr (PRE == KTQI_AQ_PRE_SIGMOID_MUL) {
         /* Matches libr4d r4d_fused_quant.hip: round sigmoid(x2) to bf16 before multiplying by x. */
         const unsigned short sb = aq_f2bf(1.0f / (1.0f + expf(-uf)));
@@ -369,6 +376,8 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
   if (a->pre != KTQI_AQ_PRE_NONE && !a->x_bf16) return RAD_E_DTYPE;
   const bool need_x2 = (a->pre == KTQI_AQ_PRE_MUL || a->pre == KTQI_AQ_PRE_SIGMOID_MUL);
   if ((a->pre == KTQI_AQ_PRE_RMSNORM && !a->g) || (need_x2 && !a->x2)) return RAD_E_INVAL;
+  if (a->pre == KTQI_AQ_PRE_SWIGLU_CLAMPED && (!std::isfinite(a->limit) || a->limit <= 0.0f))
+    return RAD_E_SHAPE;
   if (a->res && (a->pre != KTQI_AQ_PRE_RMSNORM || !a->xo)) return RAD_E_INVAL;
   const long long tasks = (long long)a->M * (a->K / 128);
   if ((tasks + 7) / 8 > 0x7FFFFFFFLL) return RAD_E_SHAPE;
@@ -398,6 +407,10 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
     case KTQI_AQ_PRE_SIGMOID_MUL:
       fn = use_chain ? (const void*)ktqi_aq_actq_kernel<KTQI_AQ_PRE_SIGMOID_MUL, r4dchain>
                      : (const void*)ktqi_aq_actq_kernel<KTQI_AQ_PRE_SIGMOID_MUL, R4dUnchained>;
+      break;
+    case KTQI_AQ_PRE_SWIGLU_CLAMPED:
+      fn = use_chain ? (const void*)ktqi_aq_actq_kernel<KTQI_AQ_PRE_SWIGLU_CLAMPED, r4dchain>
+                     : (const void*)ktqi_aq_actq_kernel<KTQI_AQ_PRE_SWIGLU_CLAMPED, R4dUnchained>;
       break;
     case KTQI_AQ_PRE_RMSNORM:   // a row's blocks over several workgroups up to KTQI_AQ_SPLIT_MAX_ROWS rows
       fn = use_chain ? (const void*)ktqi_aq_rmsnorm_kernel<r4dchain>

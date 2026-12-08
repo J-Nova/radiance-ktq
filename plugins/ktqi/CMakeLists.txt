@@ -115,6 +115,7 @@ endif()
 
 if(KTQ_OOT_HIP)
   set(KTQI_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
+  set_source_files_properties(ktqi_a8_prep.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   rad_add_plugin(ktqi kernels
     SOURCES
       rows.c nt.c rerank.c pin.c moe.c moe_ref.c
@@ -179,7 +180,7 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
   target_include_directories(test_r16 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
   add_executable(test_aq tests/test_aq.hip tests/ktqi_twopass_ref.c $<TARGET_OBJECTS:ktq_import_c>)
-  set_source_files_properties(tests/test_aq.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(tests/test_aq.hip PROPERTIES LANGUAGE HIP COMPILE_OPTIONS "-ffp-contract=off")
   set_source_files_properties(tests/ktqi_twopass_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_aq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 

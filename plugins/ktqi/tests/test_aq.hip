@@ -52,8 +52,10 @@ static __device__ __forceinline__ uint16_t ref_f2bf(float f) {
     u += 0x7FFFu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
 }
+static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
+
 __global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint16_t* x2, uint16_t* y,
-                                         int T, int K) {
+                                         int T, int K, float limit) {
     const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     if (idx >= T * K) return;
     const int row = idx / K, col = idx % K;
@@ -62,6 +64,12 @@ __global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint
         const float uf = ref_bf2f(x[(size_t)row * (2 * K) + K + col]);
         const float av = 0.5f * gf * (1.0f + tanhf(0.7978845608028654f * (gf + 0.044715f * gf * gf * gf)));
         y[idx] = ref_f2bf(av * uf);
+    } else if (mode == 2) {   // swiglu_clamped: x [T, 2K] -> y [T, K]
+        const float gf = ref_bf2f(x[(size_t)row * (2 * K) + col]);
+        const float uf = ref_bf2f(x[(size_t)row * (2 * K) + K + col]);
+        const float gc = fminf(gf, limit);
+        const float uc = fminf(fmaxf(uf, -limit), limit);
+        y[idx] = ref_f2bf((gc / (1.0f + expf(-gc))) * uc);
     } else {           // sigmoid_mul: x [T, K], x2 [T, K] -> y [T, K]
         const float gf = ref_bf2f(x[idx]);
         const float uf = ref_bf2f(x2[idx]);
@@ -70,24 +78,30 @@ __global__ static void ref_pre_v6_kernel(int mode, const uint16_t* x, const uint
     }
 }
 
-// Standalone GPU parity for ABI v6 pre-ops (gelu_mul, sigmoid_mul) across i8 and xb forms, no libr4d.so needed.
+// Standalone GPU parity for pre-ops (gelu_mul, sigmoid_mul, swiglu_clamped) across i8 and xb forms, no libr4d.so needed.
 static int test_pre_v6() {
-    struct Case { const char* pre; int mode; int K, planes; bool hout; };
+    struct Case { const char* pre; int mode; int K, planes; bool hout; double limit; };
     const Case cases[] = {
-        { "gelu_mul",    0, 2560, 1, false },
-        { "gelu_mul",    0, 2560, 2, true  },
-        { "sigmoid_mul", 1, 2560, 1, false },
-        { "sigmoid_mul", 1, 2560, 5, true  },
+        { "gelu_mul",       0, 2560, 1, false,  0.0 },
+        { "gelu_mul",       0, 2560, 2, true,   0.0 },
+        { "sigmoid_mul",    1, 2560, 1, false,  0.0 },
+        { "sigmoid_mul",    1, 2560, 5, true,   0.0 },
+        { "swiglu_clamped", 2, 2560, 1, false, 20.0 },
+        { "swiglu_clamped", 2, 2560, 2, true,   1.5 },
     };
     int n = 0;
     for (const Case& c : cases)
         for (int T : { 1, 3, 8, 129, 255, 512 })
             for (int form : { KTQI_AQ_FORM_I8, KTQI_AQ_FORM_XB }) {
                 if (T > 8 && form == KTQI_AQ_FORM_XB) continue;
-                const int K = c.K, np = c.planes, xw = c.mode == 0 ? 2 * K : K;
+                const int K = c.K, np = c.planes, xw = (c.mode == 0 || c.mode == 2) ? 2 * K : K;
                 const int64_t rb = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, np) : ktqi_aq_row_bytes(K, np);
                 std::vector<uint16_t> xh((size_t)T * xw), x2h((size_t)T * K);
-                for (auto& q : xh) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
+                for (auto& q : xh) {
+                    float f = ((int)(rnd() & 0xFFFF) - 32768) / 16384.0f;
+                    if (c.mode == 2 && (rnd() & 15) == 0) f *= 16.0f;   // exercise both positive and negative clamps
+                    q = f2bf(f);
+                }
                 for (auto& q : x2h) q = f2bf(((int)(rnd() & 0xFFFF) - 32768) / 16384.0f);
                 std::vector<std::vector<uint16_t>> sv(np, std::vector<uint16_t>(K));
                 for (auto& v : sv) for (auto& q : v) q = f2h((rnd() & 1 ? -1.f : 1.f) * (0.5f + (rnd() & 1023) / 1024.f));
@@ -103,10 +117,13 @@ static int test_pre_v6() {
                 HIPCHECK(hipMemset(dq1, 0, (size_t)T * rb));
                 HIPCHECK(hipMemset(dh, 0xA5, (size_t)T * K * 2));
                 hipLaunchKernelGGL(ref_pre_v6_kernel, dim3((unsigned)((T * K + 255) / 256)), dim3(256), 0, nullptr,
-                                   c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K);
+                                   c.mode, (const uint16_t*)dx, (const uint16_t*)dx2, (uint16_t*)dy, T, K,
+                                   (float)c.limit);
                 auto actq = [&](const char* pre, void* x, int w, void* out, bool hout) {
-                    RadParam p[5] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
-                                      RAD_STR("pre", pre), RAD_STR("form", form == KTQI_AQ_FORM_XB ? "xb" : "int8") };
+                    RadParam p[6] = { RAD_INT("M", 512), RAD_INT("K", K), RAD_INT("planes", np),
+                                      RAD_STR("pre", pre), RAD_STR("form", form == KTQI_AQ_FORM_XB ? "xb" : "int8"),
+                                      f64p("limit", c.limit) };
+                    const int np_p = !std::strcmp(pre, "swiglu_clamped") ? 6 : 5;
                     RadTensor t[KTQI_AQ_N_OPD]{};
                     t[KTQI_AQ_X] = tensor(x, RAD_BF16, T, w);
                     for (int i = 0; i < np; ++i) t[KTQI_AQ_S0 + i] = tensor(ds[i], RAD_F16, 1, K);
@@ -114,7 +131,7 @@ static int test_pre_v6() {
                     t[KTQI_AQ_X2] = tensor(!std::strcmp(pre, "sigmoid_mul") ? dx2 : nullptr, RAD_BF16, T, K);
                     t[KTQI_AQ_H] = tensor(hout ? dh : nullptr, RAD_BF16, T, K);
                     RadArgs a{};
-                    a.p = p; a.n_p = 5; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
+                    a.p = p; a.n_p = np_p; a.t = t; a.n_t = KTQI_AQ_N_OPD; a.world_size = 1;
                     return RQ->launch(&a, nullptr);
                 };
                 const int r0 = actq("none", dy, K, dq0, false), r1 = actq(c.pre, dx, xw, dq1, c.hout);
@@ -142,7 +159,6 @@ static int test_pre_v6() {
 }
 
 // ---- the producer stages against libr4d's unfused rows
-static RadParam f64p(const char* k, double v) { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
 
 static int test_pre(const char* r4d) {
     if (!r4d) { std::printf("pre stages: SKIP (no libr4d.so given)\n"); return 0; }
