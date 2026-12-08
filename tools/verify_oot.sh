@@ -184,44 +184,44 @@ if [ -x "$PREFIX/bin/rad-info" ]; then
   fi
 fi
 
-if [ -x "$PREFIX/bin/rad-schemas" ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
-  echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
-  "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/ktqi.so" > "$WORK/schemas.txt"
-  grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' "$WORK/schemas.txt" > "$WORK/ktq_schemas.txt" || true
-  if [ ! -s "$WORK/ktq_schemas.txt" ]; then
-    echo "ERROR: no KTQ schemas registered by rad-schemas" >&2
-    exit 1
-  fi
-  head -n 30 "$WORK/ktq_schemas.txt"
-  SCHEMA_LIBS=("$HOME_OUT/kernels/ktqi.so")
-  if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_hy4flash.so")
-  fi
-  if [ -f "$HOME_OUT/kernels/libr4d_ricursive.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_ricursive.so")
-  fi
-  if [ -f "$HOME_OUT/kernels/libr4d_qwen4moe.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_qwen4moe.so")
-  fi
-  if [ -f "$HOME_OUT/kernels/libr4d_bailing.so" ]; then
-    SCHEMA_LIBS+=("$HOME_OUT/kernels/libr4d_bailing.so")
-  fi
-  if [ -d "$STOCK_KERNELS" ]; then
-    for stock_so in "$STOCK_KERNELS"/*.so; do
-      [ -f "$stock_so" ] || continue
-      base="$(basename "$stock_so")"
-      if [ "$base" = "ktqi.so" ]; then
-        continue
+if [ -x "$PREFIX/bin/rad-schemas" ]; then
+  SCHEMA_LIBS=()
+  for oot_so in \
+    "$HOME_OUT/kernels/ktqi.so" \
+    "$HOME_OUT/kernels/libr4d_hy4flash.so" \
+    "$HOME_OUT/kernels/libr4d_ricursive.so" \
+    "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
+    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    [ -f "$oot_so" ] && SCHEMA_LIBS+=("$oot_so")
+  done
+  if [ "${#SCHEMA_LIBS[@]}" -gt 0 ]; then
+    echo "=== 5. Verify schema registration and compatibility with rad-schemas ==="
+    if [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
+      "$PREFIX/bin/rad-schemas" "$HOME_OUT/kernels/ktqi.so" > "$WORK/schemas.txt"
+      grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' "$WORK/schemas.txt" > "$WORK/ktq_schemas.txt" || true
+      if [ ! -s "$WORK/ktq_schemas.txt" ]; then
+        echo "ERROR: no KTQ schemas registered by rad-schemas" >&2
+        exit 1
       fi
-      SCHEMA_LIBS+=("$stock_so")
-    done
-  fi
-  if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
-    echo "--- rad-schemas compatibility diff against stock kernels ---"
-    "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}" | tee "$WORK/rad_schemas_diff.txt"
-    if ! grep -q "0 disagree" "$WORK/rad_schemas_diff.txt"; then
-      echo "ERROR: rad-schemas did not report 0 disagree" >&2
-      exit 1
+      head -n 30 "$WORK/ktq_schemas.txt"
+    fi
+    if [ -d "$STOCK_KERNELS" ]; then
+      for stock_so in "$STOCK_KERNELS"/*.so; do
+        [ -f "$stock_so" ] || continue
+        base="$(basename "$stock_so")"
+        if [ "$base" = "ktqi.so" ]; then
+          continue
+        fi
+        SCHEMA_LIBS+=("$stock_so")
+      done
+    fi
+    if [ "${#SCHEMA_LIBS[@]}" -gt 1 ]; then
+      echo "--- rad-schemas compatibility diff against stock kernels ---"
+      "$PREFIX/bin/rad-schemas" "${SCHEMA_LIBS[@]}" | tee "$WORK/rad_schemas_diff.txt"
+      if ! grep -q "0 disagree" "$WORK/rad_schemas_diff.txt"; then
+        echo "ERROR: rad-schemas did not report 0 disagree" >&2
+        exit 1
+      fi
     fi
   fi
 fi
@@ -230,20 +230,28 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
 fi
-if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$HOME_OUT/kernels/ktqi.so" ]; then
-  if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
-    echo "=== 5d. Verify zero register spills, scratch, and waterfalls in pure OOT kernel plugins ==="
-    STRICT_SO=("$HOME_OUT/kernels/ktqi.so")
-    for extra_so in "$HOME_OUT/kernels/libr4d_qwen4moe.so" "$HOME_OUT/kernels/libr4d_ricursive.so" "$HOME_OUT/kernels/libr4d_bailing.so"; do
-      [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
-    done
-    python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch
-    if [ -f "$HOME_OUT/kernels/libr4d_bailing.so" ] && python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-objdump') else 1)" 2>/dev/null; then
-      python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_bailing.so" --check --check-scratch --check-waterfall --json-out "$WORK/bailing_spill_audit.json"
-      python3 -B -c "import json, sys; d = json.load(open(sys.argv[1])); sys.exit(1 if d.get('total_waterfalls', 0) > 0 else 0)" "$WORK/bailing_spill_audit.json"
-    fi
-    if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-      python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+if [ "$EXPECT_HIP" -eq 1 ]; then
+  STRICT_SO=()
+  for extra_so in \
+    "$HOME_OUT/kernels/ktqi.so" \
+    "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
+    "$HOME_OUT/kernels/libr4d_ricursive.so" \
+    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
+  done
+  if [ "${#STRICT_SO[@]}" -gt 0 ] || [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+    if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
+      echo "=== 5d. Verify zero register spills, scratch, and waterfalls in pure OOT kernel plugins ==="
+      if [ "${#STRICT_SO[@]}" -gt 0 ]; then
+        WATERFALL_ARGS=()
+        if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-objdump') else 1)" 2>/dev/null; then
+          WATERFALL_ARGS=(--check-waterfall)
+        fi
+        python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch "${WATERFALL_ARGS[@]}"
+      fi
+      if [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
+        python3 -B "$SRC/tools/spill_audit_oot.py" "$HOME_OUT/kernels/libr4d_hy4flash.so"
+      fi
     fi
   fi
 fi

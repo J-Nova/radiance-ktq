@@ -152,11 +152,11 @@ void test_container_declares_ktqi_ops() {
     assert(count_op(b, "ktq_dense") == 0);
     /* nothing quantises an activation for an ktq linear: they read bf16. KTQ layer 0 skips the
      * entry junction (no prior residual; folds rmsnorm directly), leaving attention -> feed-forward
-     * in 12 layers and feed-forward -> attention in 11 (23 junctions total), each writing the bf16
-     * norm row (out_bf16) the next block's linears read. */
+     * in 12 layers, feed-forward -> attention in 11, and j_last fusing layer 11 tail + op_final
+     * (24 non-grouped rmsnorm_quant_i8 junctions total). */
     assert(count_prefix(b, "quant_act") == 0);
-    assert(count_op(b, "rmsnorm_quant_i8g") == 23);
-    assert(count_op(b, "rmsnorm_quant_i8") == 0);
+    assert(count_op(b, "rmsnorm_quant_i8") == 24);
+    assert(count_op(b, "rmsnorm_quant_i8g") == 0);
     assert(count_prefix(b, "ar_rmsnorm_quant") == 0);
     assert(count_prefix(b, "gelu_mul_quant") == 0);
     assert(count_op(b, "gelu_mul") == 12);
@@ -304,7 +304,7 @@ void test_overlap_slices_write_the_bf16_row() {
     int slices = 0, without = 0;
     for (const auto& i : c.issues) {
         const RecOp* o = b.op_of(i.op);
-        if (!o || o->op != "rmsnorm_quant_i8g" || i.n < 0 || i.n >= T) continue;
+        if (!o || o->op != "rmsnorm_quant_i8" || i.n < 0 || i.n >= T) continue;
         ++slices;
         if (i.opd.size() < 6 || i.opd[5].kind != RAD_OPK_BUF || i.opd[5].handle == 0) ++without;
     }
@@ -422,14 +422,14 @@ void test_step_issues_the_ktq_ops() {
         gemma4_ktq::step(&c, &batch);
         int junc = 0, add = 0, scale = 0;
         for (const std::string& o : issued_ops(b, c)) {
-            junc  += o == "rmsnorm_quant_i8g";
+            junc  += o == "rmsnorm_quant_i8";
             add   += o == "add";
             scale += o == "scale";
         }
-        assert(junc == 23);
-        assert(add == 1 && scale == 1);   /* the last layer closes on its own: one add, one scalar */
+        assert(junc == 24);
+        assert(add == 0 && scale == 0);   /* j_last folds the last layer's post-norm, add, scalar, and op_final */
     }
-    printf("  -> OK (prefill and decode steps, 23 junctions)\n");
+    printf("  -> OK (prefill and decode steps, 24 junctions including j_last)\n");
 }
 
 void test_mixed_container() {
@@ -816,7 +816,7 @@ void test_the_e4b_s_shared_layers_hold_no_k_or_v_and_its_per_layer_branch_stays_
     std::vector<int64_t> src;
     for (const auto& i : c.issues) {
         const RecOp* o = b.op_of(i.op);
-        if (!o || o->op != "attn_paged") continue;
+        if (!o || (o->op != "attn_paged" && o->op != "attn_paged_qrow")) continue;
         assert(i.opd.size() > 1 && i.opd[1].kind == RAD_OPK_KV);
         src.push_back(i.opd[1].offset);
     }
@@ -1342,9 +1342,10 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(count_op(b, "act_mul") == 0 && count_op(b, "moe_gemm") == 0 && count_op(b, "moe_gemm_q") == 0);
         /* 25 sliding layers x (q, k, v, o, gate_up, down) and 5 full x (q, k, o, gate_up, down), none of the experts */
         assert(count_op(b, "ktqi_dense") == 25 * 6 + 5 * 5);
-        assert(count_op(b, "rmsnorm_quant_i8g") == 2 * kMoeLayers - 1);
-        assert(count_op(b, "ar_rmsnorm_quant_i8g") == (world == 2 ? 2 * kMoeLayers - 1 : 0));
-        assert(count_op(b, "prefetch") == (world > 1 ? 3 * kMoeLayers : 0));
+        assert(count_op(b, "rmsnorm_quant_i8") == 2 * kMoeLayers - 1);
+        assert(count_op(b, "rmsnorm_quant_i8g") == 0);
+        assert(count_op(b, "ar_rmsnorm_quant_i8") == (world == 2 || world == 4 ? 2 * kMoeLayers - 1 : 0));
+        assert(count_op(b, "prefetch") == (world > 1 ? 1 : 0));   /* output.weight only; KTQ weights skip prefetch */
         assert(count_op(b, "logits_gemm") == 1);
         /* the post-norms of the join: the two arms', the sum's, in every layer */
         for (const char* w : { "ffn_post_norm1", "ffn_post_norm2", "ffn_post_norm", "ffn_norm_exps", "ffn_norm" })
@@ -1485,9 +1486,10 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
             assert(n[9] == kMoeLayers);
-            /* At TP2 exact with j_am, attention's all_reduce is folded into ar_rmsnorm_quant_i8g;
-             * at TP4, quant_act_i8g's grid has no four-rank fold so both reductions run apart. */
-            assert(n[10] == (cs.world == 2 ? kMoeLayers + 1 : cs.world > 1 ? 2 * kMoeLayers + 1 : 0));
+            /* At TP2 exact and TP4 (T <= kAr4FoldRows=16), j_am folds attention's all_reduce into
+             * ar_rmsnorm_quant_i8; above kAr4FoldRows at TP4 both reductions run apart. */
+            const bool j_am_ar = (cs.world == 2) || (cs.world == 4 && p.n_tok <= 16);
+            assert(n[10] == (j_am_ar ? kMoeLayers + 1 : cs.world > 1 ? 2 * kMoeLayers + 1 : 0));
             assert(n[11] == (p.n_tok > 0 ? 1 : 0));   /* j_ma folds the first 29 layer scalars; only layer 29 emits scale */
             assert(n[14] == 25 * 6 + 5 * 5);
             /* SideOps dense-arm interleaving on layer 0:
@@ -1984,11 +1986,11 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
 
-        /* 12 layers x 2 sites (aq_qkv + gelu_mul aq_down; single-consumer pre=none aq_gu is off),
-         * each with int8 + xb op = 48 ktqi_actq. Layer 0 skips m.j0 and folds rmsnorm into aq_qkv. */
-        assert(count_op(b, KTQI_OP_ACTQ) == 48);
+        /* 12 layers x (aq_qkv [int8+xb] + aq_down [int8+xb] + aq_o [int8] + aq_gu [int8]) = 72 ktqi_actq
+         * (K2.5 -> int8_verify=1). Layer 0 skips m.j0 and folds rmsnorm into aq_qkv. */
+        assert(count_op(b, KTQI_OP_ACTQ) == 72);
         assert(gemma4_ktq::g_model[0].j0.op == 0);
-        int gelu_sites = 0, norm_sites = 0, p3 = 0, p2 = 0;
+        int gelu_sites = 0, norm_sites = 0, p3 = 0, p2 = 0, p1_none = 0;
         for (const auto& op : b.ops) {
             if (op.op != KTQI_OP_ACTQ || param_s(op, "form") == "xb") continue;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
@@ -1996,16 +1998,20 @@ void test_aq_sites_in_dense_and_moe() {
                 if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
                 if (param_i(op, "planes") == 3) ++p3;
                 else if (param_i(op, "planes") == 2) ++p2;
+                else if (param_i(op, "planes") == 1) ++p1_none;
             }
         }
-        /* 10 sliding aq_qkv (3 planes, layer 0 pre=rmsnorm), 2 global aq_qkv (2 planes), 12 gelu_mul */
-        assert(norm_sites == 1 && p3 == 10 && p2 == 2 && gelu_sites == 12);
+        /* 10 sliding aq_qkv (3p), 2 global aq_qkv (2p) + 12 aq_gu (2p), 12 aq_o (1p), 12 gelu_mul */
+        assert(norm_sites == 1 && p3 == 10 && p2 == 14 && p1_none == 12 && gelu_sites == 12);
 
-        /* Decode T=1 (xb) and prefill T=512 (KTQI_AQ_MIN_ROWS): every site issues ktqi_actq;
-         * mid-band T=64 falls back to standalone gelu_mul with zero AQ dispatches. */
-        for (int T : { 1, 64, 512 }) {
-            RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
+        /* T=1 (xb): 24 actq (aq_o and aq_gu skip xb so zero extra decode launches);
+         * T=8 (2..16 band, n_out=8): 0 actq, 12 standalone gelu_mul;
+         * T=64 (int8_verify 17..128) and T=512 (prefill >= 129) with FV-A3 n_out=2 (prefill_batch):
+         * 11 full layers x 4 + last layer (aq_qkv at T, standalone gelu_mul at R=2) = 45 actq, 1 gelu_mul. */
+        for (int T : { 1, 8, 64, 512 }) {
+            RadBatch batch = T <= 8 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
+            if (T == 8) batch.n_out = 8;
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
             gemma4_ktq::step(&c, &batch);
             assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
@@ -2014,22 +2020,24 @@ void test_aq_sites_in_dense_and_moe() {
                 n_aq += o == KTQI_OP_ACTQ;
                 n_gelu += o == "gelu_mul";
             }
-            if (T == 64) assert(n_aq == 0 && n_gelu == 12);
-            else         assert(n_aq == 24 && n_gelu == 0);
+            if (T == 1)      assert(n_aq == 24 && n_gelu == 0);
+            else if (T == 8) assert(n_aq == 0 && n_gelu == 12);
+            else             assert(n_aq == 45 && n_gelu == 1);
         }
 
-        /* TP2 prefill overlap (T=2048): row slices issue KTQ AQ per slice and declare prefetch on w_codes */
+        /* TP2 prefill overlap (T=2048, n_out=1 with FV-A3): 11 overlap layers x 2 slices x 4 sites (88)
+         * + last layer (aq_qkv at T + aq_down xb at R=1 = 2) = 90 actq; only output.weight prefetches. */
         RadBuilder btp;
         RadBuildCtx ctp = build_ctx(0, 2);
         ctp.max_tok = 4096;
         assert(gemma4_ktq::declare(&btp, &meta, &ctp) == RAD_OK);
-        assert(count_op(btp, "prefetch") == 36);
+        assert(count_op(btp, "prefetch") == 1);
         int pf_ktq = 0;
         for (const auto& op : btp.ops) {
             if (op.op != "prefetch") continue;
             if (btp.weights[op.w[0] - 1].name.find(".record") != std::string::npos) ++pf_ktq;
         }
-        assert(pf_ktq == 35);   /* 12 gate_up + 11 next q + 12 down (last layer prefetches output.weight) */
+        assert(pf_ktq == 0);   /* KTQ weights use NT loads; only output.weight prefetches */
         std::vector<int32_t> ov_pos(2048);
         for (int i = 0; i < 2048; ++i) ov_pos[(size_t)i] = i;
         const int32_t out[1] = { 2047 };
@@ -2046,7 +2054,7 @@ void test_aq_sites_in_dense_and_moe() {
             if (o->op == KTQI_OP_ACTQ) ++ov_aq;
             if (o->op == "ktqi_dense" && is.opd.size() == 7) ++ov_dense_aq;
         }
-        assert(ov_aq == 48 && ov_dense_aq == 92);   /* 2 slices x (24 actq, 10*3 + 2*2 + 12 = 46 AQ consumers) */
+        assert(ov_aq == 90 && ov_dense_aq == 133);
 
         /* Mixed act modes in layer 0 (q=a8g128, k/v=f16) keep aq_qkv off cleanly on that layer. */
         {
@@ -2090,9 +2098,10 @@ void test_aq_sites_in_dense_and_moe() {
         assert(norm_sites == 1 && gelu_sites == kMoeLayers);
 
         int32_t fake_counts[kMoeExperts] = {};
-        for (int T : { 1, 64, 512 }) {
-            RadBatch batch = T == 1 ? decode_batch() : prefill_batch();
+        for (int T : { 1, 8, 64, 512 }) {
+            RadBatch batch = T <= 8 ? decode_batch() : prefill_batch();
             batch.n_tok = T;
+            if (T == 8) batch.n_out = 8;
             RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &batch;
             c.route_counts_ptr = fake_counts;
             gemma4_ktq::step(&c, &batch);
@@ -2115,8 +2124,9 @@ void test_aq_sites_in_dense_and_moe() {
                 }
             }
             assert(n_ecnt_buf == kMoeLayers);
-            if (T == 64) assert(n_aq == 0 && n_gelu == kMoeLayers);
-            else         assert(n_aq == 2 * kMoeLayers && n_gelu == 0);
+            if (T == 1)      assert(n_aq == 2 * kMoeLayers && n_gelu == 0);
+            else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers);
+            else             assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
         }
 
         /* probe() must not advertise assistant draft_depth on routed MoE checkpoints. */
@@ -2588,7 +2598,7 @@ void test_m7_moe_dflash1_and_whole_ep() {
             RadBuildCtx ctx = spec_ctx(rank, world, 15);
             assert(declare_moe(b, mm, ctx) == RAD_OK);
             assert(b.drafter_name == "dflash" && gemma4_ktq::g_model[0].n_taps == 3);
-            assert(count_op(b, "prefetch") == (world > 1 ? 3 * kMoeLayers : 0));
+            assert(count_op(b, "prefetch") == (world > 1 ? 1 : 0));   /* output.weight only */
             assert(dflash_step_and_passes(b, rank, world) == 3);
         }
     }
@@ -2778,6 +2788,354 @@ void test_m7_hardening_and_coverage() {
     printf("  -> OK (draft_tree, bidirectional vision, max_out_rows, i8/i4r KV, audio, unified vision)\n");
 }
 
+/* Issue #198 fast wins: skip KTQ prefetches, gate junction op_ar on exact wire (wht6),
+ * unlock TP4 4-rank ar_rmsnorm_quant_i8, use attn_paged_qrow for global h512 layers (and
+ * attn_paged_qrow_tree when unfused), and fuse layer L-1 tail + op_final via j_last. */
+void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
+    printf("[TEST] Issue #198: KTQ prefetch off, TP2 wht6 & TP4 AR junctions, h512 qrow, j_last...\n");
+    fill_container(0, 12, 64);
+    RadModelMeta meta = base_meta();
+
+    /* 1. Unfused global h512 layers use attn_paged_qrow (2 global, 10 sliding attn_paged). */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(count_op(b, "attn_paged_qrow") == 2);
+        assert(count_op(b, "attn_paged") == 10);
+        const RecBuf* js = find_b(b, "junction.s8");
+        assert(js && js->d.shape[1] == 1);
+        RadBatch bt = decode_batch();
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+        gemma4_ktq::step(&c, &bt);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        int n_qrow = 0, n_junc = 0, n_final_norm = 0, n_scale = 0;
+        for (const std::string& o : issued_ops(b, c)) {
+            n_qrow       += (o == "attn_paged_qrow");
+            n_junc       += (o == "rmsnorm_quant_i8");
+            n_final_norm += (o == "rmsnorm");
+            n_scale      += (o == "scale");
+        }
+        /* Only layer 0 entry rmsnorm runs standalone (j_last folds layer 11 post_norm + op_final). */
+        assert(n_qrow == 2 && n_junc == 24 && n_final_norm == 1 && n_scale == 0);
+    }
+
+    /* 2. TP2 with tp-wire: wht6 (tp_wire_exact = 0, tp_wire_min_bytes = 131072):
+     *    T = 1 (10,752 B < 131,072 B) fuses all 24 ARs into ar_rmsnorm_quant_i8;
+     *    T = 16 (172,032 B >= 131,072 B) keeps standalone all_reduce (25 total: embed + 24). */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.tp_wire_lossy = 1;
+        ctx.tp_wire_min_bytes = 131072;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(count_op(b, "ar_rmsnorm_quant_i8") == 24);
+        assert(count_op(b, "prefetch") == 1);   /* output.weight only */
+
+        RadBatch b1 = decode_batch();
+        b1.n_tok = 1; b1.n_out = 1;
+        RadCtx c1; c1.b = &b; c1.rank = 0; c1.world = 2; c1.batch = &b1;
+        gemma4_ktq::step(&c1, &b1);
+        assert(c1.step_fail.empty() && report_lint(lint_step(b, { &c1 })) == 0);
+        int ar1 = 0, arq1 = 0, jq1 = 0;
+        for (const std::string& o : issued_ops(b, c1)) {
+            ar1  += (o == "all_reduce");
+            arq1 += (o == "ar_rmsnorm_quant_i8");
+            jq1  += (o == "rmsnorm_quant_i8");
+        }
+        assert(ar1 == 1 && arq1 == 24 && jq1 == 0);
+
+        RadBatch b16 = prefill_batch();
+        b16.n_tok = 16; b16.n_out = 1;
+        gemma4_ktq::fv_test_off() = true;
+        RadCtx c16; c16.b = &b; c16.rank = 0; c16.world = 2; c16.batch = &b16;
+        gemma4_ktq::step(&c16, &b16);
+        gemma4_ktq::fv_test_off() = false;
+        assert(c16.step_fail.empty() && report_lint(lint_step(b, { &c16 })) == 0);
+        int ar16 = 0, arq16 = 0, jq16 = 0;
+        for (const std::string& o : issued_ops(b, c16)) {
+            ar16  += (o == "all_reduce");
+            arq16 += (o == "ar_rmsnorm_quant_i8");
+            jq16  += (o == "rmsnorm_quant_i8");
+        }
+        assert(ar16 == 25 && arq16 == 0 && jq16 == 24);
+    }
+
+    /* 3. TP4 exact: T = 4 fuses all 24 ARs into ar_rmsnorm_quant_i8; T = 32 (> 16) runs apart. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 4);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(count_op(b, "ar_rmsnorm_quant_i8") == 24);
+        assert(count_op(b, "prefetch") == 1);
+
+        RadBatch b4 = decode_batch();
+        b4.n_tok = 4; b4.n_out = 4;
+        RadCtx c4; c4.b = &b; c4.rank = 0; c4.world = 4; c4.batch = &b4;
+        gemma4_ktq::step(&c4, &b4);
+        assert(c4.step_fail.empty() && report_lint(lint_step(b, { &c4 })) == 0);
+        int ar4 = 0, arq4 = 0;
+        for (const std::string& o : issued_ops(b, c4)) {
+            ar4  += (o == "all_reduce");
+            arq4 += (o == "ar_rmsnorm_quant_i8");
+        }
+        assert(ar4 == 1 && arq4 == 24);
+
+        RadBatch b32 = prefill_batch();
+        b32.n_tok = 32; b32.n_out = 1;
+        gemma4_ktq::fv_test_off() = true;
+        RadCtx c32; c32.b = &b; c32.rank = 0; c32.world = 4; c32.batch = &b32;
+        gemma4_ktq::step(&c32, &b32);
+        gemma4_ktq::fv_test_off() = false;
+        assert(c32.step_fail.empty() && report_lint(lint_step(b, { &c32 })) == 0);
+        int ar32 = 0, arq32 = 0;
+        for (const std::string& o : issued_ops(b, c32)) {
+            ar32  += (o == "all_reduce");
+            arq32 += (o == "ar_rmsnorm_quant_i8");
+        }
+        assert(ar32 == 25 && arq32 == 0);
+    }
+
+    printf("  -> OK (KTQ prefetch off, TP2 wht6 & TP4 AR junctions, h512 qrow, j_last)\n");
+}
+
+/* Issue #202: honor draft_head_off for --spec-ngram, guard T <= 0, and fuse Assistant Head
+ * per-layer residual junctions (plus h512 attn_paged_qrow on head layer 3). */
+void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
+    printf("[TEST] Issue #202: draft_head_off, T <= 0 guard, and Assistant Head junctions...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                         "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                         "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                         "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                         "draft.rope_parameters.sliding_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+    const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                         "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                         "sliding_attention sliding_attention sliding_attention full_attention" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    RadModelMeta meta = make_meta(keys, vals);
+
+    /* 1. --spec-ngram sets max_spec > 0 and draft_head_off = 1: must NOT declare Gemma4Head. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 2, 3);
+        ctx.draft_head_off = 1;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(!gemma4_ktq::g_model[0].have_head);
+        assert(b.drafter_name.empty());
+    }
+
+    /* 2. T <= 0 guard: step() emits 0 ops without failing. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        RadBatch b0 = decode_batch();
+        b0.n_tok = 0; b0.n_out = 0;
+        RadCtx c0; c0.b = &b; c0.rank = 0; c0.world = 1; c0.batch = &b0;
+        gemma4_ktq::step(&c0, &b0);
+        assert(c0.step_fail.empty() && c0.issues.empty());
+    }
+
+    /* 3. Assistant Head fuses all 8 junctions + global h512 attn_paged_qrow across TP1, TP2 wht6, TP4. */
+    for (int world : { 1, 2, 4 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, world, 3);
+        if (world == 2) { ctx.tp_wire_lossy = 1; ctx.tp_wire_min_bytes = 131072; }
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(gemma4_ktq::g_model[0].have_head);
+        assert(gemma4_ktq::g_model[0].head.fuse);
+        if (world > 1) assert(gemma4_ktq::g_model[0].head.fuse_ar);
+
+        RadBatch tb = decode_batch(), hb = decode_batch(), rb = decode_batch();
+        hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+        rb.draft_pass = 1;
+        RadCtx ct; ct.b = &b; ct.rank = 0; ct.world = world; ct.batch = &tb;
+        RadCtx ch; ch.b = &b; ch.rank = 0; ch.world = world; ch.batch = &hb;
+        RadCtx cr; cr.b = &b; cr.rank = 0; cr.world = world; cr.batch = &rb;
+        gemma4_ktq::step(&ct, &tb);
+        gemma4_ktq::step(&ch, &hb);
+        gemma4_ktq::step(&cr, &rb);
+        assert(ct.step_fail.empty() && ch.step_fail.empty() && cr.step_fail.empty());
+        assert(report_lint(lint_step(b, { &ct, &ch, &cr })) == 0);
+
+        int h_junc = 0, h_ar_junc = 0, h_ar = 0, h_add = 0, h_scale = 0, h_qrow = 0;
+        for (const std::string& o : issued_ops(b, cr)) {
+            h_junc    += (o == "rmsnorm_quant_i8");
+            h_ar_junc += (o == "ar_rmsnorm_quant_i8");
+            h_ar      += (o == "all_reduce");
+            h_add     += (o == "add");
+            h_scale   += (o == "scale");
+            h_qrow    += (o == "attn_paged_qrow");
+        }
+        assert(h_qrow == 1);      /* layer 3 (full_attention h512) uses chained attn_paged_qrow */
+        assert(h_add == 0 && h_scale == 0);
+        if (world == 1) {
+            assert(h_junc == 8 && h_ar_junc == 0 && h_ar == 0);
+        } else {
+            /* Only embed_lookup's all_reduce (BF16 tok table) runs standalone; all 8 head ARs fold. */
+            assert(h_junc == 0 && h_ar_junc == 8 && h_ar == 1);
+        }
+    }
+
+    printf("  -> OK (draft_head_off, T <= 0 guard, Assistant Head 8 fused junctions + h512 qrow)\n");
+}
+
+/* Issue #199: FV-A3 last-layer output-rows-only prefill elision (R == 0 KV-only, 0 < R < T
+ * sparse output rows, trunk_overlap, Assistant Head scatter-back, tapped/steered disable)
+ * and automatic int8_verify wiring via ktq_kernel_opts_build. */
+void test_issue_199_fva3_and_int8_verify() {
+    printf("[TEST] Issue #199: FV-A3 last-layer prefill elision + int8_verify wiring...\n");
+    RadModelMeta meta = base_meta();
+
+    /* 1. ktq_kernel_opts_build: K4 (4.0 bpw <= 5.1) -> int8_verify=1; K6 (6.0 bpw > 5.1) -> 0. */
+    for (int m_rate : { 64, 96 }) {
+        fill_container(0, 12, m_rate);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const int want = (m_rate == 64) ? 1 : 0;
+        int n_ktqi = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op != "ktqi_dense") continue;
+            ++n_ktqi;
+            const RecParam* p = param(&o, "int8_verify");
+            assert(p && p->ival == want);
+        }
+        assert(n_ktqi == 70);
+    }
+
+    /* 2. FV-A3 on TP1 and TP2 trunk_overlap (T = 64 and T = 2048): R == 0 KV-only and R = 1 / 3. */
+    fill_container(0, 12, 64);
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 4096;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(gemma4_ktq::g_model[0].fv_kv_only);
+        assert(gemma4_ktq::g_model[0].fv_on);
+
+        const int64_t T = world == 1 ? 64 : 2048;
+        std::vector<int32_t> pos((size_t)T);
+        for (int64_t i = 0; i < T; ++i) pos[(size_t)i] = (int32_t)i;
+
+        /* 2a. R == 0 (mid-prefill chunk): skips last-layer Q, attention, o_proj, MLP, final norm, head. */
+        {
+            RadBatch b0 = prefill_batch();
+            b0.n_seq = 1; b0.n_tok = T; b0.max_q_len = T; b0.max_ctx_len = T;
+            b0.positions = pos.data(); b0.n_out = 0; b0.out_ids = nullptr;
+            RadCtx c0; c0.b = &b; c0.rank = 0; c0.world = world; c0.batch = &b0;
+            gemma4_ktq::step(&c0, &b0);
+            assert(c0.step_fail.empty() && report_lint(lint_step(b, { &c0 })) == 0);
+            int n_logits = 0, n_kv = 0, n_qrow = 0, n_jlast = 0;
+            for (const auto& is : c0.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_logits += (o->op == "logits_gemm");
+                n_kv     += (o->op == "kv_store");
+                n_qrow   += (o->op == "attn_paged_qrow");
+                n_jlast  += (is.op == gemma4_ktq::g_model[0].j_last.op ||
+                             is.op == gemma4_ktq::g_model[0].j_last.op_ar);
+            }
+            /* Last layer (layer 11) is global k_eq_v (2 global layers total: 5 and 11).
+             * On R == 0, layer 11 runs store_kv (1 kv_store) and skips attn_paged_qrow, j_last, logits. */
+            assert(n_logits == 0 && n_jlast == 0 && n_kv == 1);
+            if (world == 1) assert(n_qrow == 1);   /* only layer 5 ran global attention */
+            else            assert(n_qrow == 2);   /* layer 5 ran 2 overlap slices; layer 11 ran 0 */
+        }
+
+        /* 2b. 0 < R < T (R = 3): gathers R rows, runs last-layer o_proj/j_am/MLP/j_last at R rows. */
+        {
+            const int32_t out3[3] = { 0, (int32_t)(T / 2), (int32_t)(T - 1) };
+            RadBatch br = prefill_batch();
+            br.n_seq = 1; br.n_tok = T; br.max_q_len = T; br.max_ctx_len = T;
+            br.positions = pos.data(); br.n_out = 3; br.out_ids = out3;
+            RadCtx cr; cr.b = &b; cr.rank = 0; cr.world = world; cr.batch = &br;
+            gemma4_ktq::step(&cr, &br);
+            assert(cr.step_fail.empty() && report_lint(lint_step(b, { &cr })) == 0);
+            int n_gather = 0, n_fv_ch = 0, n_jlast_r3 = 0;
+            bool past_ca = false;
+            int tail_wrong_rows = 0;
+            for (const auto& is : cr.issues) {
+                if (is.op == gemma4_ktq::g_model[0].op_gather) ++n_gather;
+                if (is.op == gemma4_ktq::g_model[0].op_fv_ch) ++n_fv_ch;
+                if (is.op == gemma4_ktq::g_model[0].j_last.op ||
+                    is.op == gemma4_ktq::g_model[0].j_last.op_ar) {
+                    assert(is.n == 3);
+                    ++n_jlast_r3;
+                }
+                if (past_ca) {
+                    const RecOp* o = b.op_of(is.op);
+                    if (o && (o->op == "ktqi_dense" || o->op == "rmsnorm_quant_i8" ||
+                              o->op == "ar_rmsnorm_quant_i8" || o->op == "logits_gemm")) {
+                        if (is.n != 3) ++tail_wrong_rows;
+                    }
+                }
+                if (is.op == gemma4_ktq::g_model[0].op_fv_ca) past_ca = true;
+            }
+            assert(past_ca && n_gather == 0 && n_fv_ch == 1 && n_jlast_r3 == 1 && tail_wrong_rows == 0);
+        }
+    }
+
+    /* 3. Assistant Head + FV-A3: R == 0 skips last layer; R = 1 scatters b_hout back into b_h for head. */
+    {
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                             "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                             "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                             "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                             "draft.rope_parameters.sliding_attention.rope_theta",
+                             "draft.rope_parameters.full_attention.rope_theta",
+                             "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+        const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                             "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                             "sliding_attention sliding_attention sliding_attention full_attention" };
+        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+        RadModelMeta hmeta = make_meta(keys, vals);
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 2, 3);
+        ctx.tp_wire_lossy = 1; ctx.tp_wire_min_bytes = 131072;
+        assert(gemma4_ktq::declare(&b, &hmeta, &ctx) == RAD_OK);
+        assert(gemma4_ktq::g_model[0].have_head);
+        assert(gemma4_ktq::g_model[0].fv_kv_only && gemma4_ktq::g_model[0].fv_on);
+
+        RadBatch bp = prefill_batch();   /* T = 64, n_out = 1 */
+        RadBatch hb = decode_batch();
+        hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+        RadCtx cp; cp.b = &b; cp.rank = 0; cp.world = 2; cp.batch = &bp;
+        RadCtx ch; ch.b = &b; ch.rank = 0; ch.world = 2; ch.batch = &hb;
+        gemma4_ktq::step(&cp, &bp);
+        gemma4_ktq::step(&ch, &hb);
+        assert(cp.step_fail.empty() && ch.step_fail.empty());
+        assert(report_lint(lint_step(b, { &cp, &ch })) == 0);
+        int n_sh = 0;
+        for (const auto& is : cp.issues) n_sh += (is.op == gemma4_ktq::g_model[0].op_fv_sh);
+        assert(n_sh == 1);
+    }
+
+    /* 4. Steering on the last layer disables FV-A3. */
+    {
+        std::vector<float> dirs((size_t)(meta.n_layers * meta.n_embd), 0.125f);
+        std::vector<float> scales((size_t)meta.n_layers, 0.0f);
+        scales[meta.n_layers - 1] = 1.0f;
+        RadControlVector cv{};
+        cv.dir = dirs.data(); cv.scales = scales.data();
+        cv.n_layers = meta.n_layers; cv.n_embd = meta.n_embd;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(!gemma4_ktq::g_model[0].fv_kv_only && !gemma4_ktq::g_model[0].fv_on);
+    }
+
+    printf("  -> OK (int8_verify auto K4/K6, FV-A3 R==0 KV-only, R<T TP1/TP2 overlap + Assistant Head scatter)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -2815,6 +3173,9 @@ int main() {
     test_m7_moe_non_ktq_dense_arm_concurrent();
     test_m7_moe_dflash1_and_whole_ep();
     test_m7_hardening_and_coverage();
+    test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last();
+    test_issue_202_draft_head_off_zero_tok_and_head_junctions();
+    test_issue_199_fva3_and_int8_verify();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

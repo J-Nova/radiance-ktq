@@ -245,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"vgpr_spill={meta.get('.vgpr_spill_count', 0)} "
                     f"sgpr_spill={meta.get('.sgpr_spill_count', 0)}"
                 )
+        if args.check_waterfall:
+            for sym, cnt in sorted(r["waterfalls"].items()):
+                print(f"  WATERFALL: {sym} loops={cnt}")
 
     summary = {
         "total_binaries": len(results),
@@ -265,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.check and total_spilling > 0:
         return 1
     if args.check_scratch and total_scratch > 0:
+        return 1
+    if args.check_waterfall and total_waterfalls > 0:
         return 1
     return 0
 

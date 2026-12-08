@@ -126,12 +126,8 @@ KTQ_STEMS_RICURSIVE = {
     "attn_k":      ["self_attn.k_proj"],
     "attn_v":      ["self_attn.v_proj"],
     "attn_gate":   ["self_attn.g_proj"],
-    "attn_g":      ["self_attn.g_proj"],
     "attn_output": ["self_attn.o_proj"],
-    "attn_o":      ["self_attn.o_proj"],
     "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
-    "ffn_gate":    ["mlp.gate_proj"],
-    "ffn_up":      ["mlp.up_proj"],
     "ffn_down":    ["mlp.down_proj"],
 }
 
@@ -421,6 +417,7 @@ CKPT_MAP_MTP = {
     "mtp.fc_embedding.weight":   ["mtp.fc_embedding.weight"],
     "mtp.pre_fc_norm_hidden.weight":    ["mtp.pre_fc_norm_hidden.weight"],
     "mtp.pre_fc_norm_embedding.weight": ["mtp.pre_fc_norm_embedding.weight"],
+    "mtp.draft_head.weight":            ["lm_head.weight"],
 }
 
 # DFlash / DFlash2 drafter weights (rad_block_dflash2.h, rad_block_dflash1_ktq.h).
@@ -867,9 +864,19 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     if layout == "ricursive":
         if pattern in CKPT_MAP_RICURSIVE:
             return list(CKPT_MAP_RICURSIVE[pattern])
-        m = re.fullmatch(r"blk\.\*\.([a-z_0-9.]+)", pattern)
-        if m and m.group(1) in CKPT_MAP_RICURSIVE:
-            return list(CKPT_MAP_RICURSIVE[m.group(1)])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_RICURSIVE:
+                if sel == "*":
+                    return list(CKPT_MAP_RICURSIVE[stem])
+                return [g.replace(RICURSIVE_PRE + ".*.", "%s.%s." % (RICURSIVE_PRE, sel))
+                        for g in CKPT_MAP_RICURSIVE[stem]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_RICURSIVE:
+                projs = KTQ_STEMS_RICURSIVE[stem[:-7]]
+                if sel == "*":
+                    return [RICURSIVE_PRE + ".*." + p + ".weight" for p in projs]
+                return ["%s.%s.%s.weight" % (RICURSIVE_PRE, sel, p) for p in projs]
         sys.exit("the pattern %r is not one the Ricursive mapping knows (rtn / cast read the checkpoint)" % pattern)
     if layout == "ling":
         if mtp_layer is not None:
