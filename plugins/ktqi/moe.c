@@ -101,16 +101,17 @@ static int moe_mode(void) { return moe_env()->mode; }
 static int moe_i8_wide(void) { return moe_env()->i8_wide; }
 static int moe_h_a8(void) { return moe_env()->h_a8; }
 
-/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert), independent of rw and rate m.
- * Low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert): use F16 WMMA (moe_pass with fused
- * decode rotate128 + deterministic K-split) when W_moe <= 512 (ncb <= 4), which skips gate_up/down
- * moe_prep and cuts decode latency by 12-31% while avoiding int8 activation quantization error.
- * Wider experts (W_moe > 512, ncb >= 6) keep AUTO/dot_run so decode does not repeat rotate128 >= 6x
- * per token. Above that density, allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024)
- * for both integer and fractional rates. Keeping the choice independent of m ensures gate_up/up and
- * down pick the same mode on mixed-rate layers. */
-static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert) {
-    if (T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert)
+/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert, is_prefill), independent of gate_up and rate m.
+ * On the decode form (!is_prefill, rw == 16) at low per-expert row density (T <= KTQI_MOE_DOT_ROWS * n_expert):
+ * use F16 WMMA (moe_pass with fused decode rotate128 + deterministic K-split) when W_moe <= 512 (ncb <= 4), which
+ * skips gate_up/down moe_prep and cuts decode latency by 12-31% while avoiding int8 activation quantization error.
+ * Wider experts (W_moe > 512, ncb >= 6) keep AUTO/dot_run so decode does not repeat rotate128 >= 6x per token.
+ * Once the prefill form is selected (is_prefill != 0, rw > 16, no fused rotate128 or dot_run) or density rises
+ * above the decode threshold, allow I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024) for both integer
+ * and fractional rates. Keeping the choice independent of gate_up and m ensures gate_up/up and down pick the
+ * same mode on mixed-rate layers. */
+static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill) {
+    if (!is_prefill && T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert)
         return W_moe <= 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_AUTO;
     if (W_moe >= 1024) return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
@@ -150,7 +151,10 @@ int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, in
     return form_rw(T, top_k, n_expert, gate_up);
 }
 int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert) {
-    return moe_auto_pick(W_moe, T, n_expert);
+    return moe_auto_pick(W_moe, T, n_expert, 0);
+}
+int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill) {
+    return moe_auto_pick(W_moe, T, n_expert, is_prefill);
 }
 int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     return moe_ks_slices(ncb, max_units, K);
@@ -285,13 +289,14 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     }
     const int raw_mode = moe_mode();
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
-    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert) : raw_mode;
+    int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
+    const int is_prefill = rw != 16;
+    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert, is_prefill) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
-    int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
     /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for_exp's rows to an expert on average
      * (KTQI_MOE_I8_WIDE=0, tests and benches: ktqi_moe_rw_for_exp's tiles; the same bits) */
-    if (rw != 16 && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+    if (is_prefill && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
         rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* In explicit F16 mode, keep unsplit unless KTQI_MOE_KSN is set so decode==prefill stays bit-exact. */
