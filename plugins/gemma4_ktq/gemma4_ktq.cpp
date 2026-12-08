@@ -1895,15 +1895,21 @@ struct Gemma4Head {
         rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_attn = 0, op_ar = 0, op_post = 0,
                     op_add = 0, op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0,
                     op_scale = 0;
+        G4Junction  j_am{}, j_ma{};
     };
 
     Geom    g{};            /* the trunk's, with max_tok cut to the head's rows */
+    Geom    hg{};           /* head-width Geom (n_embd = n, wadd = 0) for G4Junction */
     int64_t n = 0;          /* the head's width (1024 on the 31B) */
     int64_t n_trunk = 0;    /* the trunk's width, which the two projections join */
     int64_t n_ff = 0;       /* this rank's share of the feed-forward */
     int64_t rows = 0;       /* the most rows one pass carries: one per drafting sequence */
     double  softcap = 0.0;  /* 0: none, which is what the 31B's head says */
     std::vector<HLayer> layers;
+    G4Junction j_last{};
+    bool       fuse = false;
+    bool       fuse_ar = false;
+    int64_t    ar_rows = 0;
 
     rad_buf src = 0;        /* the trunk's final-normed hidden state, [max_tok, n_trunk] */
     rad_buf logits = 0;     /* the trunk's logits plane: the sampler reads the head's from it */
@@ -2185,10 +2191,11 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                                   RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary")),
                        RAD_NOWEIGHTS),
                      {L.q}, {L.q});
-        /* One query row per sequence over the trunk's cache, at scale 1 like the trunk. The
-         * context is the committed positions (rad_drafter_shared_kv), so only the decode band
-         * exists. */
-        L.op_attn = rw(b, RAD_OP(b, "attn_paged",
+        /* One query row per sequence over the trunk's cache, at scale 1 like the trunk. Global
+         * h512 layers use attn_paged_qrow so libr4d chains them (matching the trunk). */
+        const char* head_attn_op =
+            (L.cls.head_dim > 256 && rad_op_declared(b, "attn_paged_qrow")) ? "attn_paged_qrow" : "attn_paged";
+        L.op_attn = rw(b, RAD_OP(b, head_attn_op,
                          RAD_PARAMS(RAD_RANGE("q_len", 1, 1), RAD_INT("head_dim", L.cls.head_dim),
                                     RAD_INT("gqa", L.cls.gqa()), RAD_INT("causal", 1),
                                     RAD_INT("window", L.cls.window), RAD_INT("n_head", L.cls.n_head),
@@ -2238,6 +2245,52 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     w_lm = decl_w(b, nm.f("mtp.output.weight"), weight_codes_dtype(b, nm.f("mtp.output.weight"), RAD_BF16),
                   {g.n_vocab, n}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_layer((int)(base + n_l)));
     op_norm = norm(w_norm, b_x, b_hd);
+    /* Fuse the assistant head's per-layer residual junctions (all-reduce, post-norm, residual add,
+     * [layer_scalar], next norm) via non-grouped rmsnorm_quant_i8 / ar_rmsnorm_quant_i8 when
+     * served: saves 28 launches per draft round at TP2/TP4 (20 at TP1) with bit-identical math. */
+    hg = g;
+    hg.n_embd = n;
+    hg.eps = (float)eps;
+    hg.wadd = 0.0f;
+    if (!layers.empty() && (n % 16) == 0 && rad_op_declared(b, "rmsnorm_quant_i8")) {
+        const rad_buf jq8 = decl_b(b, nm.f("mtp.junction.q8"), RAD_I8,  { rows, n }, RAD_BUF_PERSIST);
+        const rad_buf js8 = decl_b(b, nm.f("mtp.junction.s8"), RAD_F32, { rows, 1 }, RAD_BUF_PERSIST);
+        bool ok = jq8 && js8;
+        for (size_t l = 0; ok && l < layers.size(); ++l) {
+            HLayer& L = layers[l];
+            RAD_ARCH_TRY(L.j_am.declare_raw(b, hg, b_h, b_x, L.w_fnorm, L.w_post, 0,
+                                            /*grp=*/false, jq8, js8, 1, b_h, rows, /*full_res=*/true));
+            ok = L.j_am.op != 0;
+            if (ok && l + 1 < layers.size()) {
+                RAD_ARCH_TRY(L.j_ma.declare_raw(b, hg, b_h, b_x, layers[l + 1].w_norm, L.w_fpost,
+                                                L.w_scalar, /*grp=*/false, jq8, js8, 1, b_h, rows,
+                                                /*full_res=*/true));
+                ok = L.j_ma.op != 0;
+            }
+        }
+        if (ok) {
+            const HLayer& last_l = layers.back();
+            RAD_ARCH_TRY(j_last.declare_raw(b, hg, b_h, b_x, w_norm, last_l.w_fpost,
+                                            last_l.w_scalar, /*grp=*/false, jq8, js8, 1, b_hd,
+                                            rows, /*full_res=*/true));
+            ok = j_last.op != 0;
+        }
+        fuse = ok;
+        bool ar = ok && (g.world == 2 || g.world == 4);
+        int64_t rlim = rows;
+        for (size_t l = 0; ar && l < layers.size(); ++l) {
+            const HLayer& L = layers[l];
+            ar = L.j_am.op_ar != 0 && (l + 1 >= layers.size() || L.j_ma.op_ar != 0);
+            if (ar) rlim = std::min(rlim, L.j_am.ar_top());
+            if (ar && l + 1 < layers.size()) rlim = std::min(rlim, L.j_ma.ar_top());
+        }
+        if (ar) {
+            ar = j_last.op_ar != 0;
+            if (ar) rlim = std::min(rlim, j_last.ar_top());
+        }
+        fuse_ar = ar;
+        ar_rows = ar ? rlim : 0;
+    }
     op_logits = rw(b, RAD_OP(b, "logits_gemm",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", g.n_vocab),
                                 RAD_INT("n_embd", n), RAD_STR("dtype", g.dtype)),
@@ -2294,9 +2347,13 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_ecopy, T, brows(b_e, T), bcol(b_c, 0, n_trunk, T));
     ln_pre.step(c, b_c, b_x, T);
 
-    for (const HLayer& L : layers) {
+    const bool far = fuse_ar && T <= ar_rows && g4_junc_ar_exact(hg, T);
+    for (size_t li = 0; li < layers.size(); ++li) {
+        const HLayer& L = layers[li];
+        const bool last = li + 1 == layers.size();
         const RadKVGroupBatch* kvb = kv_batch(batch, L.kv);
-        RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
+        if (!fuse || li == 0)
+            RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
         L.ln_q.step(c, b_h, L.q, T);
         RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
         RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
@@ -2309,21 +2366,31 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(L.attn, T));
         L.ln_o.step(c, L.attn, b_h, T);
-        if (L.op_ar) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_post, T, brows(b_h, T), RAD_W(L.w_post), brows(b_h, T));
-        RAD_ISSUE(c, L.op_add, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-
-        RAD_ISSUE(c, L.op_fnorm, brows(b_x, T), RAD_W(L.w_fnorm), brows(b_h, T));
+        if (fuse) {
+            if (L.op_ar && !far) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
+            L.j_am.step(c, T, far);
+        } else {
+            if (L.op_ar) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
+            RAD_ISSUE_N(c, L.op_post, T, brows(b_h, T), RAD_W(L.w_post), brows(b_h, T));
+            RAD_ISSUE(c, L.op_add, brows(b_x, T), brows(b_h, T), brows(b_x, T));
+            RAD_ISSUE(c, L.op_fnorm, brows(b_x, T), RAD_W(L.w_fnorm), brows(b_h, T));
+        }
         L.ln_gu.step(c, b_h, b_gu, T);
         RAD_ISSUE(c, L.op_act, brows(b_gu, T), brows(b_ffn, T));
         L.ln_down.step(c, b_ffn, b_h, T);
-        if (L.op_far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_fpost, T, brows(b_h, T), RAD_W(L.w_fpost), brows(b_h, T));
-        RAD_ISSUE(c, L.op_fadd, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-        RAD_ISSUE(c, L.op_scale, brows(b_x, T), RAD_W(L.w_scalar), brows(b_x, T));
+        if (fuse) {
+            if (L.op_far && !far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
+            if (!last) L.j_ma.step(c, T, far);
+            else       j_last.step(c, T, far);
+        } else {
+            if (L.op_far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
+            RAD_ISSUE_N(c, L.op_fpost, T, brows(b_h, T), RAD_W(L.w_fpost), brows(b_h, T));
+            RAD_ISSUE(c, L.op_fadd, brows(b_x, T), brows(b_h, T), brows(b_x, T));
+            RAD_ISSUE(c, L.op_scale, brows(b_x, T), RAD_W(L.w_scalar), brows(b_x, T));
+        }
     }
 
-    RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
+    if (!fuse) RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
     RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
     if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
     ln_post.step(c, b_hd, b_hn, T);
@@ -2435,7 +2502,7 @@ static int g4_moe_geometry(const RadModelMeta* meta, const RadBuildCtx* ctx, con
     }
     /* The assistant head reads trunk planes only, so it may well work over this trunk; it has not
      * been tried, and a head declared over an arm it does not know would sample fluent nonsense. */
-    if (ctx->max_spec > 0 && has_assistant(meta)) {
+    if (rad_ctx_draft_head(ctx) && has_assistant(meta)) {
         fprintf(stderr, "radiance: gemma4_ktq: the container carries an assistant (MTP) head (`draft.`) "
                         "and this serve speculates (max_spec %d); the head is not served over a "
                         "routed-expert trunk yet. Serve without speculation\n", ctx->max_spec);
@@ -3715,7 +3782,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
      * the drafter, and used only if every layer has it. Not where a layer reads another layer's
      * cache (KV sharing, Gemma 4 E2B/E4B): untested there. */
-    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && dflash_kind(meta) == 2 &&
+    const bool tree_want = rad_ctx_draft_head(ctx) && m.n_taps > 0 && dflash_kind(meta) == 2 &&
                            kv_shared == 0 && ctx->draft_tree != 0;
     bool tree_all = tree_want;
 
@@ -4047,7 +4114,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the assistant head, when the container carries one (`rad-convert --draft-model`) and
      * the deployment speculates; otherwise its ~0.5 GB of weights stay off the card. */
-    if (ctx->max_spec > 0 && has_assistant(meta)) {
+    if (rad_ctx_draft_head(ctx) && has_assistant(meta)) {
         if (ctx->draft_coupling) {
             fprintf(stderr, "radiance: gemma4: --draft-coupling on is not supported with the "
                             "assistant head; use a DFlash2 drafter or omit --draft-coupling\n");
@@ -4414,6 +4481,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.head.step(c, batch);
         return;
     }
+    if (batch->n_tok <= 0) return;
     if (!m.tok.quantised()) {
         RAD_ISSUE(c, m.op_embed,
                   praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),

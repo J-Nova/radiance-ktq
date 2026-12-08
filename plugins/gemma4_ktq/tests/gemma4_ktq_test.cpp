@@ -2887,6 +2887,92 @@ void test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last() {
     printf("  -> OK (KTQ prefetch off, TP2 wht6 & TP4 AR junctions, h512 qrow, j_last)\n");
 }
 
+/* Issue #202: honor draft_head_off for --spec-ngram, guard T <= 0, and fuse Assistant Head
+ * per-layer residual junctions (plus h512 attn_paged_qrow on head layer 3). */
+void test_issue_202_draft_head_off_zero_tok_and_head_junctions() {
+    printf("[TEST] Issue #202: draft_head_off, T <= 0 guard, and Assistant Head junctions...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                         "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                         "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                         "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                         "draft.rope_parameters.sliding_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+    const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                         "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                         "sliding_attention sliding_attention sliding_attention full_attention" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    RadModelMeta meta = make_meta(keys, vals);
+
+    /* 1. --spec-ngram sets max_spec > 0 and draft_head_off = 1: must NOT declare Gemma4Head. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 2, 3);
+        ctx.draft_head_off = 1;
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(!gemma4_ktq::g_model[0].have_head);
+        assert(b.drafter_name.empty());
+    }
+
+    /* 2. T <= 0 guard: step() emits 0 ops without failing. */
+    {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        RadBatch b0 = decode_batch();
+        b0.n_tok = 0; b0.n_out = 0;
+        RadCtx c0; c0.b = &b; c0.rank = 0; c0.world = 1; c0.batch = &b0;
+        gemma4_ktq::step(&c0, &b0);
+        assert(c0.step_fail.empty() && c0.issues.empty());
+    }
+
+    /* 3. Assistant Head fuses all 8 junctions + global h512 attn_paged_qrow across TP1, TP2 wht6, TP4. */
+    for (int world : { 1, 2, 4 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, world, 3);
+        if (world == 2) { ctx.tp_wire_lossy = 1; ctx.tp_wire_min_bytes = 131072; }
+        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(gemma4_ktq::g_model[0].have_head);
+        assert(gemma4_ktq::g_model[0].head.fuse);
+        if (world > 1) assert(gemma4_ktq::g_model[0].head.fuse_ar);
+
+        RadBatch tb = decode_batch(), hb = decode_batch(), rb = decode_batch();
+        hb.draft_pass = -1; hb.n_draft_out = hb.n_tok;
+        rb.draft_pass = 1;
+        RadCtx ct; ct.b = &b; ct.rank = 0; ct.world = world; ct.batch = &tb;
+        RadCtx ch; ch.b = &b; ch.rank = 0; ch.world = world; ch.batch = &hb;
+        RadCtx cr; cr.b = &b; cr.rank = 0; cr.world = world; cr.batch = &rb;
+        gemma4_ktq::step(&ct, &tb);
+        gemma4_ktq::step(&ch, &hb);
+        gemma4_ktq::step(&cr, &rb);
+        assert(ct.step_fail.empty() && ch.step_fail.empty() && cr.step_fail.empty());
+        assert(report_lint(lint_step(b, { &ct, &ch, &cr })) == 0);
+
+        int h_junc = 0, h_ar_junc = 0, h_ar = 0, h_add = 0, h_scale = 0, h_qrow = 0;
+        for (const std::string& o : issued_ops(b, cr)) {
+            h_junc    += (o == "rmsnorm_quant_i8");
+            h_ar_junc += (o == "ar_rmsnorm_quant_i8");
+            h_ar      += (o == "all_reduce");
+            h_add     += (o == "add");
+            h_scale   += (o == "scale");
+            h_qrow    += (o == "attn_paged_qrow");
+        }
+        assert(h_qrow == 1);      /* layer 3 (full_attention h512) uses chained attn_paged_qrow */
+        assert(h_add == 0 && h_scale == 0);
+        if (world == 1) {
+            assert(h_junc == 8 && h_ar_junc == 0 && h_ar == 0);
+        } else {
+            /* Only embed_lookup's all_reduce (BF16 tok table) runs standalone; all 8 head ARs fold. */
+            assert(h_junc == 0 && h_ar_junc == 8 && h_ar == 1);
+        }
+    }
+
+    printf("  -> OK (draft_head_off, T <= 0 guard, Assistant Head 8 fused junctions + h512 qrow)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -2925,6 +3011,7 @@ int main() {
     test_m7_moe_dflash1_and_whole_ep();
     test_m7_hardening_and_coverage();
     test_fast_wins_tp2_wht6_tp4_h512_qrow_and_j_last();
+    test_issue_202_draft_head_off_zero_tok_and_head_junctions();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
