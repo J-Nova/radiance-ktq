@@ -3308,12 +3308,15 @@ void test_pp2xtp2_31b_dense_stage0_and_stage1() {
             assert(m1.j0.op == 0);
             assert(m1.layers[30].attn.w.aq_norm_pre);
             if (with_aq) {
-                int s1_rmsnorm_aq = 0;
-                for (const auto& op : b1[rank].ops)
+                int s1_rmsnorm_aq = 0, s1_sandwich_aq = 0;
+                for (const auto& op : b1[rank].ops) {
                     if (op.op == KTQI_OP_ACTQ && param_s(op, "form") != "xb" &&
-                        param_s(op, "pre") == "rmsnorm")
-                        ++s1_rmsnorm_aq;
-                assert(s1_rmsnorm_aq == 1);
+                        param_s(op, "pre") == "rmsnorm") {
+                        if (param_i(op, "post") == 1) ++s1_sandwich_aq;
+                        else                          ++s1_rmsnorm_aq;
+                    }
+                }
+                assert(s1_rmsnorm_aq == 1 && s1_sandwich_aq == 59);
             }
         }
 
