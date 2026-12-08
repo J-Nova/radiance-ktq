@@ -2204,6 +2204,394 @@ void test_r063_audit_edge_cases() {
     }
 }
 
+void test_pp2xtp2_pipeline_stages() {
+    std::printf("[TEST] PP2xTP2 pipeline stages (80L 0/2+1/2, DFlash2 packed taps, local valres, "
+                "defer_mlp boundary, kDraft=8 note, shape_probe)...\n");
+    V3_MAP.clear();
+    FORCE_TOK_KTQI = 0;
+
+    struct EnvGuard {
+        std::string key;
+        bool had = false;
+        std::string old;
+        explicit EnvGuard(const char* k) : key(k) {
+            if (const char* v = std::getenv(k)) {
+                had = true;
+                old = v;
+            }
+        }
+        ~EnvGuard() {
+            if (had) ::setenv(key.c_str(), old.c_str(), 1);
+            else ::unsetenv(key.c_str());
+        }
+        void set(const char* v) { ::setenv(key.c_str(), v, 1); }
+        void unset() { ::unsetenv(key.c_str()); }
+    };
+
+    EnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    EnvGuard g_shm("RADIANCE_PIPE_SHM");
+    EnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    EnvGuard g_ring("RADIANCE_PIPE_RING");
+
+    const std::string shm_80 = radtest::tmp_path("ricursive_pp80.bin");
+    ::unlink(shm_80.c_str());
+    g_shm.set(shm_80.c_str());
+    g_sync.set("1");
+    g_ring.set("4");
+
+    auto count_issued_op = [](const RadBuilder& b, const RadCtx& c, const char* name) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const auto* o = b.op_of(is.op);
+            if (o && o->op == name) ++n;
+        }
+        return n;
+    };
+
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+
+    /* 1. 80-layer Ripple-65B PP2xTP2 (0/2 + 1/2) with DFlash2 taps [1, 20, 39, 58, 77] and max_spec=7. */
+    {
+        const int64_t n_layers = 80, E = 256, n_head = 20, n_kv = 2, ff = 512, vocab = 512;
+        MetaBuild mb;
+        mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+        add_dflash2_meta(mb, vocab, "1 20 39 58 77");
+        mb.set("draft.dflash_config.block_size", "8");
+        reg_ktq_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, false);
+
+        /* Stage 0 (0/2, TP2, slots 0..1) */
+        g_stage.set("0/2");
+        RadBuilder b0_r0{}, b0_r1{};
+        RadBuildCtx c0_r0 = make_ctx(0, 2, 128, 7);
+        RadBuildCtx c0_r1 = make_ctx(1, 2, 128, 7);
+        assert(ricursive_ktq::declare(&b0_r0, mb.refresh(), &c0_r0) == RAD_OK);
+        assert(ricursive_ktq::declare(&b0_r1, mb.refresh(), &c0_r1) == RAD_OK);
+
+        const auto& m0 = *ricursive_ktq::g_models[0];
+        assert(m0.pipe.pipe_active() && m0.pipe.stage == 0 && m0.pipe.stages == 2);
+        assert(m0.pipe.layer_lo == 0 && m0.pipe.layer_hi == 40);
+        assert(m0.pipe.is_first_stage() && !m0.pipe.is_last_stage());
+        assert(m0.pipe_relay != nullptr);
+        assert(m0.n_stage0_taps == 3);
+        assert(m0.pipe_pack.total_cols() == 4 * E);
+        assert(m0.pipe_pack.row_bytes() == 4 * E * 2);
+        assert(!m0.have_df && b0_r0.drafter.kind == 0);
+        for (int l = 0; l < 80; ++l) assert(m0.layers[(size_t)l].owned == (l < 40));
+        assert(m0.layers[39].mlp.pf_w == 0 && m0.layers[39].mlp.op_pf == 0);
+        assert(b0_r0.binds.size() == 40);
+        for (const auto& kv : b0_r0.binds) assert(kv.first >= 0 && kv.first < 40);
+        assert(rad_fake::find_w(b0_r0, "blk.39.attn_q.weight.record") != nullptr);
+        assert(rad_fake::find_w(b0_r0, "blk.40.attn_q.weight.record") == nullptr);
+        assert(rad_fake::find_w(b0_r0, "output_norm.weight") == nullptr);
+        assert(rad_fake::find_w(b0_r0, "output.weight.record") == nullptr);
+        assert(rad_fake::find_b(b0_r0, "logit_input") == nullptr);
+        assert(rad_fake::find_b(b0_r0, "dflash_src") == nullptr);
+        assert(b0_r0.logits != 0 && rad_fake::find_b(b0_r0, "logits") != nullptr);
+        const RecBuf* pp0 = rad_fake::find_b(b0_r0, "pipe_pack");
+        assert(pp0 != nullptr && pp0->d.rank == 2 && pp0->d.shape[0] == 128 &&
+               pp0->d.shape[1] == 4 * E);
+        assert(count_op(b0_r0, "prefetch") == 79); /* 40 attn + 39 mlp (layer 39 skips mlp prefetch) */
+        assert(count_op(b0_r0, "gather_rows") == 0);
+        assert(count_op(b0_r0, "logits_gemm") == 0);
+        for (const auto& note : b0_r0.notes)
+            assert(note.find("PipeTokens::kDraft") == std::string::npos);
+
+        /* Stage 1 (1/2, TP2, slots 2..3 via slot_base=2) */
+        g_stage.set("1/2");
+        RadBuilder b1_r0{}, b1_r1{};
+        b1_r0.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        b1_r1.encs = b1_r0.encs;
+        RadBuildCtx c1_r0 = make_ctx(0, 2, 128, 7);
+        RadBuildCtx c1_r1 = make_ctx(1, 2, 128, 7);
+        c1_r0.slot_base = 2;
+        c1_r1.slot_base = 2;
+        assert(ricursive_ktq::declare(&b1_r0, mb.refresh(), &c1_r0) == RAD_OK);
+        assert(ricursive_ktq::declare(&b1_r1, mb.refresh(), &c1_r1) == RAD_OK);
+
+        const auto& m1 = *ricursive_ktq::g_models[2];
+        assert(m1.pipe.pipe_active() && m1.pipe.stage == 1 && m1.pipe.stages == 2);
+        assert(m1.pipe.layer_lo == 40 && m1.pipe.layer_hi == 80);
+        assert(!m1.pipe.is_first_stage() && m1.pipe.is_last_stage());
+        assert(m1.pipe_relay != nullptr);
+        assert(m1.n_stage0_taps == 3);
+        assert(m1.pipe_pack.total_cols() == 4 * E);
+        assert(m1.pipe_pack.row_bytes() == 4 * E * 2);
+        assert(m1.have_df && b1_r0.drafter.kind == RAD_DRAFT_BLOCK);
+        assert(m1.op_embed != 0 && m1.op_embed_ar != 0 && m1.op_vr_seed != 0);
+        for (int l = 0; l < 80; ++l) assert(m1.layers[(size_t)l].owned == (l >= 40));
+        assert(m1.layers[79].mlp.pf_w == m1.wt_head.pf_weight() && m1.layers[79].mlp.op_pf != 0);
+        assert(b1_r0.binds.size() == 45);
+        assert(rad_fake::find_w(b1_r0, "token_embd.weight") != nullptr);
+        assert(rad_fake::find_w(b1_r0, "blk.39.attn_q.weight.record") == nullptr);
+        assert(rad_fake::find_w(b1_r0, "blk.40.attn_q.weight.record") != nullptr);
+        assert(rad_fake::find_w(b1_r0, "blk.79.attn_q.weight.record") != nullptr);
+        assert(rad_fake::find_w(b1_r0, "output_norm.weight") != nullptr);
+        assert(rad_fake::find_w(b1_r0, "output.weight.record") != nullptr);
+        assert(rad_fake::find_b(b1_r0, "logit_input") != nullptr);
+        const RecBuf* df1 = rad_fake::find_b(b1_r0, "dflash_src");
+        const RecBuf* pp1 = rad_fake::find_b(b1_r0, "pipe_pack");
+        assert(df1 != nullptr && df1->d.shape[1] == 5 * E);
+        assert(pp1 != nullptr && pp1->d.shape[1] == 4 * E);
+        for (const auto& note : b1_r0.notes)
+            assert(note.find("PipeTokens::kDraft") == std::string::npos);
+
+        /* Run Stage 0 (TP2 rank 0 & 1) -> Stage 1 (TP2 rank 0 & 1) verify + DFlash2 passes. */
+        const auto ver0 = rad_fake::kit(b0_r0, { 8 }, {});
+        const auto v0_r0 = rad_fake::run_passes(b0_r0, ricursive_ktq::step, { ver0.get() }, 0, 2);
+        {
+            RadCtx r1{};
+            r1.b = &b0_r1; r1.rank = 1; r1.world = 2; r1.slot_base = 0; r1.batch = &ver0->b;
+            ricursive_ktq::step(&r1, &ver0->b);
+            assert(r1.step_fail.empty());
+            assert(report_lint(lint_step(b0_r1, { &r1 })) == 0);
+        }
+        CHECK_PASSES(b0_r0, v0_r0);
+        assert(m0.pipe_relay->pieces == 1ULL);
+        assert(ricursive_ktq::g_models[1]->pipe_relay->pieces == 1ULL);
+
+        /* Check Stage 0 issues: embed + embed_ar + vr_seed, 3 tap casts + 1 pack cast into pipe_pack,
+         * add before layer 39 tap cast (defer_mlp=false), and 0 gather_rows. */
+        assert(count_issued_op(b0_r0, *v0_r0[0], "embed_lookup") == 1);
+        assert(count_issued_op(b0_r0, *v0_r0[0], "gather_rows") == 0);
+        int s0_pack_casts = 0, s0_tap_casts = 0;
+        size_t last_tap_idx = 0;
+        for (size_t i = 0; i < v0_r0[0]->issues.size(); ++i) {
+            const RecIssue& is = v0_r0[0]->issues[i];
+            const auto* o = b0_r0.op_of(is.op);
+            if (!o || o->op != "cast" || is.opd.size() < 2) continue;
+            if (is.opd[1].kind == RAD_OPK_BUF && is.opd[1].handle == m0.b_pipe_pack) {
+                if (is.opd[1].offset == 0) ++s0_pack_casts;
+                else {
+                    assert(is.opd[1].offset == E || is.opd[1].offset == 2 * E ||
+                           is.opd[1].offset == 3 * E);
+                    ++s0_tap_casts;
+                    last_tap_idx = i;
+                }
+            }
+        }
+        assert(s0_tap_casts == 3 && s0_pack_casts == 1);
+        assert(last_tap_idx > 0 && b0_r0.op_of(v0_r0[0]->issues[last_tap_idx - 1].op)->op == "add");
+
+        /* Run Stage 1 (rank 0 & 1) consuming the relay piece from Stage 0. */
+        const auto ver1 = rad_fake::kit(b1_r0, { 8 }, {});
+        const auto cx1 = rad_fake::context_pass(b1_r0, *ver1);
+        const auto qp1 = rad_fake::query_pass(b1_r0, 1, 8, 7);
+        auto run_s1_rank = [&](RadBuilder& bld, int rank) {
+            std::vector<std::unique_ptr<RadCtx>> res;
+            for (const auto* k : { ver1.get(), cx1.get(), qp1.get() }) {
+                res.push_back(std::make_unique<RadCtx>());
+                RadCtx& c = *res.back();
+                c.b = &bld;
+                c.batch = &k->b;
+                c.rank = rank;
+                c.world = 2;
+                c.slot_base = 2;
+                ricursive_ktq::step(&c, &k->b);
+            }
+            CHECK_PASSES(bld, res);
+            return res;
+        };
+        const auto v1_r0 = run_s1_rank(b1_r0, 0);
+        const auto v1_r1 = run_s1_rank(b1_r1, 1);
+        (void)v1_r1;
+
+        /* Verify local valres seeding ran BEFORE pipe_consume overwrote b_pipe_pack / b_x. */
+        assert(v1_r0[0]->copies.size() == 1);
+        assert(v1_r0[0]->copies[0].second == m1.b_pipe_pack);
+        assert(v1_r0[0]->copies[0].first == 3); /* 0: embed_lookup, 1: all_reduce, 2: cast(valres_seed) */
+        assert(b1_r0.op_of(v1_r0[0]->issues[0].op)->op == "embed_lookup");
+        assert(b1_r0.op_of(v1_r0[0]->issues[1].op)->op == "all_reduce");
+        assert(b1_r0.op_of(v1_r0[0]->issues[2].op)->op == "cast");
+        assert(v1_r0[0]->issues[2].opd[1].handle == m1.b_vr_seed);
+        /* Next 4 issues: unpack x (col 0 -> residual) + 3 Stage-0 taps (cols 1..3*E -> dfsrc cols 0..2*E). */
+        assert(b1_r0.op_of(v1_r0[0]->issues[3].op)->op == "cast");
+        assert(v1_r0[0]->issues[3].opd[0].handle == m1.b_pipe_pack &&
+               v1_r0[0]->issues[3].opd[0].offset == 0);
+        assert(v1_r0[0]->issues[3].opd[1].handle == m1.b_x);
+        for (int t = 0; t < 3; ++t) {
+            const RecIssue& ti = v1_r0[0]->issues[(size_t)(4 + t)];
+            assert(b1_r0.op_of(ti.op)->op == "cast");
+            assert(ti.opd[0].handle == m1.b_pipe_pack && ti.opd[0].offset == (int64_t)(1 + t) * E);
+            assert(ti.opd[1].handle == m1.b_dfsrc && ti.opd[1].offset == (int64_t)t * E);
+        }
+        /* Layer 40 starts with pend=false: at T=8 issue 7 must be rmsnorm (not add_rmsnorm or add). */
+        {
+            const RecOp* first_l40 = b1_r0.op_of(v1_r0[0]->issues[7].op);
+            assert(first_l40 && first_l40->op == "rmsnorm");
+        }
+        assert(count_issued_op(b1_r0, *v1_r0[0], "gather_rows") == 1);
+        assert(count_issued_op(b1_r0, *v1_r0[0], "ktqi_dense") > 0);
+    }
+
+    /* 2. Defer-add boundary on untapped layer_hi - 1, and non-DFlash2 Stage 1 (use_valres=1 vs 0). */
+    for (int use_vr : { 1, 0 }) {
+        const std::string shm_6 = radtest::tmp_path("ricursive_pp6.bin");
+        ::unlink(shm_6.c_str());
+        g_shm.set(shm_6.c_str());
+
+        MetaBuild mb;
+        mb.build(6, 256, 20, 2, 512, 512);
+        mb.set("use_valres", use_vr ? "1" : "0");
+        reg_ktq_trunk(mb, 6, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+
+        g_stage.set("0/2");
+        RadBuilder b0{};
+        RadBuildCtx c0 = make_ctx(0, 1, 64, 0);
+        assert(ricursive_ktq::declare(&b0, mb.refresh(), &c0) == RAD_OK);
+        const auto& m0 = *ricursive_ktq::g_models[0];
+        assert(m0.n_stage0_taps == 0 && m0.b_pipe_pack == 0);
+
+        g_stage.set("1/2");
+        RadBuilder b1{};
+        RadBuildCtx c1 = make_ctx(0, 1, 64, 0);
+        c1.slot_base = 1;
+        assert(ricursive_ktq::declare(&b1, mb.refresh(), &c1) == RAD_OK);
+        const auto& m1 = *ricursive_ktq::g_models[1];
+        if (use_vr) {
+            assert(rad_fake::find_w(b1, "token_embd.weight") != nullptr);
+            assert(m1.op_embed != 0 && m1.op_vr_seed != 0);
+        } else {
+            assert(rad_fake::find_w(b1, "token_embd.weight") == nullptr);
+            assert(m1.op_embed == 0 && m1.op_vr_seed == 0);
+        }
+
+        const auto k0 = rad_fake::kit(b0, { 4 }, {});
+        const auto v0 = rad_fake::run_passes(b0, ricursive_ktq::step, { k0.get() }, 0, 1);
+        CHECK_PASSES(b0, v0);
+        /* Stage 0 last owned layer (layer 2) is untapped, yet MUST flush add into residual before relay. */
+        assert(!v0[0]->issues.empty());
+        assert(b0.op_of(v0[0]->issues.back().op)->op == "add");
+
+        const auto k1 = rad_fake::kit(b1, { 4 }, {});
+        RadCtx rc1{};
+        rc1.b = &b1; rc1.batch = &k1->b; rc1.rank = 0; rc1.world = 1; rc1.slot_base = 1;
+        ricursive_ktq::step(&rc1, &k1->b);
+        assert(rc1.step_fail.empty());
+        assert(report_lint(lint_step(b1, { &rc1 })) == 0);
+        assert(rc1.copies.size() == 1 && rc1.copies[0].second == m1.b_x);
+        if (use_vr) {
+            assert(rc1.copies[0].first == 2); /* embed_lookup + cast(valres_seed) before pipe_consume */
+        } else {
+            assert(rc1.copies[0].first == 0); /* pipe_consume directly before layer 3 */
+        }
+        /* First op of Stage 1 layer 3 at T=4 must be rmsnorm (pend starts false, not add_rmsnorm). */
+        const size_t first_l3_idx = rc1.copies[0].first;
+        const RecOp* first_l3 = b1.op_of(rc1.issues[first_l3_idx].op);
+        assert(first_l3 && first_l3->op == "rmsnorm");
+
+        ricursive_ktq::g_models[0].reset();
+        ricursive_ktq::g_models[1].reset();
+        ::unlink(shm_6.c_str());
+    }
+
+    /* 3. kDraft=8 note (max_spec > 8), range syntax note, shape_probe guard, and PP error refusals. */
+    {
+        const std::string shm_unused = radtest::tmp_path("ricursive_unused.bin");
+        ::unlink(shm_unused.c_str());
+        g_shm.set(shm_unused.c_str());
+
+        MetaBuild mb;
+        mb.build(80, 256, 20, 2, 512, 512);
+        add_dflash2_meta(mb, 512, "1 20 39 58 77");
+        reg_ktq_trunk(mb, 80, 256, 20 * 128, 2 * 128, 512, 512, /*a8=*/true, false);
+
+        /* max_spec = 15 > 8 emits PipeTokens::kDraft = 8 note on both Stage 0 and Stage 1;
+         * shape_probe = 1 never creates shm file and preserves graph_hash. */
+        for (const char* st : { "0/2", "1/2" }) {
+            g_stage.set(st);
+            RadBuilder bp{};
+            bp.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+            RadBuildCtx cp = make_ctx(0, 2, 128, 15);
+            cp.shape_probe = 1;
+            assert(ricursive_ktq::declare(&bp, mb.refresh(), &cp) == RAD_OK);
+            assert(::access(shm_unused.c_str(), F_OK) != 0);
+            bool saw_kd = false;
+            for (const auto& note : bp.notes) {
+                if (note.find("PipeTokens::kDraft = 8") != std::string::npos) saw_kd = true;
+            }
+            assert(saw_kd);
+
+            RadBuilder bl{};
+            bl.encs = bp.encs;
+            RadBuildCtx cl = make_ctx(0, 2, 128, 15);
+            assert(ricursive_ktq::declare(&bl, mb.refresh(), &cl) == RAD_OK);
+            assert(bp.ops.size() == bl.ops.size());
+            for (size_t i = 0; i < bp.ops.size(); ++i) {
+                assert(bp.ops[i].op == bl.ops[i].op);
+                assert(bp.ops[i].resolved == bl.ops[i].resolved);
+                assert(bp.ops[i].reads == bl.ops[i].reads);
+                assert(bp.ops[i].writes == bl.ops[i].writes);
+            }
+            assert(bp.bufs.size() == bl.bufs.size());
+            for (size_t i = 0; i < bp.bufs.size(); ++i) {
+                assert(bp.bufs[i].name == bl.bufs[i].name);
+                assert(bp.bufs[i].d.dtype == bl.bufs[i].d.dtype);
+                assert(bp.bufs[i].d.rank == bl.bufs[i].d.rank);
+                for (uint32_t d = 0; d < bp.bufs[i].d.rank; ++d)
+                    assert(bp.bufs[i].d.shape[d] == bl.bufs[i].d.shape[d]);
+            }
+            assert(bp.weights.size() == bl.weights.size());
+            for (size_t i = 0; i < bp.weights.size(); ++i) {
+                assert(bp.weights[i].name == bl.weights[i].name);
+                assert(bp.weights[i].d.dtype == bl.weights[i].d.dtype);
+            }
+            assert(bp.kv_groups.size() == bl.kv_groups.size());
+            assert(bp.binds == bl.binds);
+            assert(bp.logits == bl.logits);
+            assert(bp.drafter.kind == bl.drafter.kind);
+            ricursive_ktq::g_models[0].reset();
+            ::unlink(shm_unused.c_str());
+        }
+
+        /* Range syntax emits rad_note. */
+        {
+            g_stage.set("0:40");
+            RadBuilder br{};
+            RadBuildCtx cr = make_ctx(0, 2, 128, 7);
+            cr.shape_probe = 1;
+            assert(ricursive_ktq::declare(&br, mb.refresh(), &cr) == RAD_OK);
+            bool saw_rng = false;
+            for (const auto& note : br.notes) {
+                if (note.find("range syntax") != std::string::npos) saw_rng = true;
+            }
+            assert(saw_rng);
+        }
+
+        /* World > 2, S > 2, and malformed env return expected error codes cleanly. */
+        {
+            g_stage.set("0/2");
+            RadBuilder b4{};
+            RadBuildCtx c4 = make_ctx(0, 4, 128, 7);
+            c4.shape_probe = 1;
+            assert(rad_fake::stderr_of_rc([&] {
+                return ricursive_ktq::declare(&b4, mb.refresh(), &c4);
+            }) == RAD_E_UNSUPPORTED);
+        }
+        {
+            g_stage.set("0/3");
+            RadBuilder b3{};
+            RadBuildCtx c3 = make_ctx(0, 2, 128, 7);
+            c3.shape_probe = 1;
+            assert(rad_fake::stderr_of_rc([&] {
+                return ricursive_ktq::declare(&b3, mb.refresh(), &c3);
+            }) == RAD_E_UNSUPPORTED);
+        }
+        {
+            g_stage.set("bad");
+            RadBuilder bi{};
+            RadBuildCtx ci = make_ctx(0, 2, 128, 7);
+            ci.shape_probe = 1;
+            assert(rad_fake::stderr_of_rc([&] {
+                return ricursive_ktq::declare(&bi, mb.refresh(), &ci);
+            }) == RAD_E_INVAL);
+        }
+        ::unlink(shm_unused.c_str());
+    }
+
+    for (auto& sl : ricursive_ktq::g_models) sl.reset();
+    ::unlink(shm_80.c_str());
+}
+
 }  /* namespace */
 
 int main() {
@@ -2221,6 +2609,7 @@ int main() {
     test_trunk_and_dflash2_fusions_and_fallbacks();
     test_r063_audit_edge_cases();
     test_r063_dflash2_consolidation_and_fusions();
+    test_pp2xtp2_pipeline_stages();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;

@@ -1,0 +1,32 @@
+# Gemma 4 31B Dense KTQ (or EXL3-V3) PP2xTP2 Stage 1 (layers 30..59) on 2x RDNA 4
+# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+#
+# Run Stage 1 (GPUs 2,3) alongside gemma4-31b-stage0.yaml (GPUs 0,1):
+#   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_PIPE_STAGE=1/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/pp2xtp2/gemma4-31b-stage1.yaml
+#
+# Notes:
+#   - Stage 1 skips the vision encoder (`mm-max-patches: 0` required; no vision-tower-placement).
+#   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
+#   - `num-speculative-tokens: 0` matches gemma4-31b-stage0.yaml (`RAD_DRAFT_SERIAL` gap).
+
+server:
+  host: 127.0.0.1
+  port: 8081
+
+models:
+  gemma4-31b-ktq:
+    model: /path/to/gemma4-31b-exl3-4.07bpw.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    kv-cache-dtype: i8
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    mm-max-patches: 0
+    num-speculative-tokens: 0
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64
