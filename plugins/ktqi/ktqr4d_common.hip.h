@@ -288,21 +288,31 @@ struct Planes {
 
 #define KTQR4D_KARG_PREFETCH() ((void)0)
 
+typedef const __attribute__((address_space(4))) Ktqr4dCls KargKtqr4dCls;
+static __device__ __forceinline__ const KargKtqr4dCls& ktqi_karg_cls(int c) {
+  typedef const __attribute__((address_space(4))) char KargByte;
+  return ((const KargKtqr4dCls*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(Ktqr4dGemm, cls)))[c];
+}
+
 static __device__ __forceinline__ Planes planes_of(const Ktqr4dGemm& p, int e) {
-  // A class picked field by field: indexing the argument block by a runtime index would copy it to the stack.
+  // Read class record straight from the constant kernarg segment (address_space(4)) at a uniform index so LLVM
+  // never folds a 4-way select into a dynamic address on the by-value argument block (which would spill the entire
+  // 496-B KtqiMoe struct into per-lane private scratch memory). Every kernel calling planes_of takes Ktqr4dGemm,
+  // KtqiGemm, or KtqiMoe as its first parameter, with cls[4] at byte offset 0 of the kernarg segment.
   Planes q;
-  const int c = e % p.n_class, j = e / p.n_class;
-  const Ktqr4dCls& C0 = p.cls[0];
-  const Ktqr4dCls& C1 = p.cls[1];
-  q.codes = (const unsigned*)entry_at(c ? C1.codes : C0.codes, c ? C1.codes_s0 : C0.codes_s0, j);
-  q.suh = (const _Float16*)entry_at(c ? C1.suh : C0.suh, c ? C1.suh_s0 : C0.suh_s0, j);
-  const void* s1 = c ? C1.suh1 : C0.suh1;
-  q.suh1 = s1 ? (const _Float16*)entry_at(s1, c ? C1.suh1_s0 : C0.suh1_s0, j) : q.suh;
-  q.svh = (const _Float16*)entry_at(c ? C1.svh : C0.svh, c ? C1.svh_s0 : C0.svh_s0, j);
-  const void* dn = c ? C1.dn_suh : C0.dn_suh;
-  q.dn_suh = p.h_rot && dn ? (const _Float16*)entry_at(dn, c ? C1.dn_suh_s0 : C0.dn_suh_s0, j) : nullptr;
-  q.rows = c ? C1.rows : C0.rows;
-  q.cols = c ? C1.cols : C0.cols;
+  const int nc = p.n_class;
+  const int c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
+  const int j = (nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e);
+  const KargKtqr4dCls& C = ktqi_karg_cls(__builtin_amdgcn_readfirstlane(c));
+  q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, j);
+  q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, j);
+  const void* s1 = C.suh1;
+  q.suh1 = s1 ? (const _Float16*)entry_at(s1, C.suh1_s0, j) : q.suh;
+  q.svh = (const _Float16*)entry_at(C.svh, C.svh_s0, j);
+  const void* dn = C.dn_suh;
+  q.dn_suh = p.h_rot && dn ? (const _Float16*)entry_at(dn, C.dn_suh_s0, j) : nullptr;
+  q.rows = C.rows;
+  q.cols = C.cols;
   return q;
 }
 
@@ -600,6 +610,7 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
         const v2u xr = *(const v2u*)(hst + i * 128 + 4 * lane);
         const v2u o = li ? rotate128_math(xr, sr, true, lane) : (v2u)(0u);
         if (p.h_rot == 2) {
+          const int h_w = MATS == 2 ? w.rows / 2 : w.rows;
           unsigned char* const rb = (unsigned char*)p.y + (size_t)(rc + i) * (size_t)p.y_pitch * 2;
           if (li) {
             const unsigned w0 = o[0], w1 = o[1];
@@ -617,10 +628,10 @@ static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const
                                 ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
                                 ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
-            if (lane == 0) ((float*)(rb + (size_t)p.y_cols))[cb] = sc;
+            if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
           } else {
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
-            if (lane == 0) ((float*)(rb + (size_t)p.y_cols))[cb] = 0.0f;
+            if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
           }
         } else {
           st_row<kStH>((_Float16*)p.y + (size_t)(rc + i) * p.y_pitch + cb * 128 + 4 * lane, o);

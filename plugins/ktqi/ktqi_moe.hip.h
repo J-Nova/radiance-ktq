@@ -31,6 +31,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "ktqr4d_common.hip.h"
 #include "ktqi_rate.hip.h"
@@ -42,7 +43,7 @@
 #define KTQR4D_NT 1
 #endif
 
-static_assert(sizeof(KtqiMoe) <= RAD_CHAIN_KARG_OFF, "KtqiMoe must fit before RAD_CHAIN_KARG_OFF");
+static_assert(sizeof(KtqiMoe) <= 504, "KtqiMoe + implicit kernargs must fit in 768 B AQL slot");
 
 #ifndef KTQI_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
 #define KTQI_MOE_NPW 2
@@ -446,6 +447,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   const int col_local = wave;
   const int h = lane >> 4, nl = lane & 15;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;   // the output's columns
+  if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, ksteps = w.cols / 16, nkb = w.cols / 128;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
@@ -510,6 +512,9 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
       } else {                                                                       \
         _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
           _Pragma("unroll") for (int x = 0; x < NW; x++) {                           \
+            if constexpr (R::JOIN) {                                                 \
+              if (r == 0 && x == 1) { W_[j][0][1] = 0u; continue; }                  \
+            }                                                                        \
             if constexpr (R::JOIN3) {                                                \
               if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
             }                                                                        \
@@ -694,15 +699,25 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     epilogue_block<NPW, MATS, true, false, true, RELU2, (MT > 1)>(p, w, acc[t], col_local, 0, lane, cb, row[t], in_run[t], live[t], lds, svp);
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false, int DNG = 1>
 static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, float* lds) {
   const Ktqr4dGemm& p = q.q.g;
   const int u = (int)blockIdx.y;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
+  const int ncb = p.y_cols / 128;
+  const int cb0 = (int)blockIdx.x * DNG;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
-    if (!can_dot && blockIdx.y == 0 && (!KS || blockIdx.z == 0)) ktqi_moe_zero_unowned<NTH>(p, (int)blockIdx.x);
+    if (!can_dot && blockIdx.y == 0 && (!KS || blockIdx.z == 0)) {
+      if constexpr (DNG == 1) {
+        ktqi_moe_zero_unowned<NTH>(p, cb0);
+      } else {
+#pragma unroll
+        for (int g = 0; g < DNG; ++g)
+          if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+      }
+    }
     if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
   } else {
     if (u >= __builtin_amdgcn_readfirstlane(q.units[0])) return;
@@ -713,17 +728,26 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
   }
   if (can_dot && (r1 - rc) <= KTQI_MOE_DOT_ROWS) return;
   const Planes w = planes_of(p, e);
-  moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, (int)blockIdx.x, rc, r1, lds, q.q.m, q.rot != 0,
-                                               q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
+  if constexpr (DNG == 1) {
+    moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0, rc, r1, lds, q.q.m, q.rot != 0,
+                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
+  } else {
+    for (int g = 0; g < DNG; ++g) {
+      if (cb0 + g >= ncb) break;
+      moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0 + g, rc, r1, lds, q.q.m, q.rot != 0,
+                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
+      if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
+    }
+  }
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, class CH = R4dUnchained, bool KS = false, int DNG = 1>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6))))
 ktqi_moe_gemm_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
-  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS>(q, lds);
+  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS, DNG>(q, lds);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -741,6 +765,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   const int h = lane >> 4, nl = lane & 15;
   const int nrows = r1 - rc;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
+  if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
@@ -781,6 +806,9 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
         for (int r = 0; r < 2; r++)
 #pragma unroll
           for (int x = 0; x < NW; x++) {
+            if constexpr (R::JOIN) {
+              if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
+            }
             if constexpr (R::JOIN3) {
               if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
             }
@@ -955,6 +983,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   const int h = lane >> 4, nl = lane & 15;
   const int nrows = r1 - rc;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
+  if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128;
   const int vl = wave * NPW, mat = vl / 8, w_mat = wave & 3;
   const int tid_mat = w_mat * WAVE32 + lane;
@@ -992,6 +1021,9 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
       for (int r = 0; r < 2; r++)
 #pragma unroll
         for (int x = 0; x < NW; x++) {
+          if constexpr (R::JOIN) {
+            if (r == 0 && x == 1) { W[0][1] = 0u; continue; }
+          }
           if constexpr (R::JOIN3) {
             if (r == 0 && x == 2) { W[0][2] = 0u; continue; }
           }
@@ -1189,15 +1221,25 @@ ktqi_moe_dot_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_done();
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, int DNG = 1>
 static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float* lds) {
   const Ktqr4dGemm& p = q.q.g;
   const int u = (int)blockIdx.y;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
+  const int ncb = p.y_cols / 128;
+  const int cb0 = (int)blockIdx.x * DNG;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
-    if (!can_dot && blockIdx.y == 0) ktqi_moe_zero_unowned<NTH>(p, (int)blockIdx.x);
+    if (!can_dot && blockIdx.y == 0) {
+      if constexpr (DNG == 1) {
+        ktqi_moe_zero_unowned<NTH>(p, cb0);
+      } else {
+#pragma unroll
+        for (int g = 0; g < DNG; ++g)
+          if (cb0 + g < ncb) ktqi_moe_zero_unowned<NTH>(p, cb0 + g);
+      }
+    }
     if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
   } else {
     if (u >= __builtin_amdgcn_readfirstlane(q.units[0])) return;
@@ -1209,16 +1251,24 @@ static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float*
   const int nrows = r1 - rc;
   if (nrows <= 0 || (can_dot && nrows <= KTQI_MOE_DOT_ROWS)) return;
   const Planes w = planes_of(p, e);
-  moe_i8_pass<R, NPW, MATS, MT, RELU2>(p, w, (int)blockIdx.x, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+  if constexpr (DNG == 1) {
+    moe_i8_pass<R, NPW, MATS, MT, RELU2>(p, w, cb0, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+  } else {
+    for (int g = 0; g < DNG; ++g) {
+      if (cb0 + g >= ncb) break;
+      moe_i8_pass<R, NPW, MATS, MT, RELU2>(p, w, cb0 + g, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+      if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
+    }
+  }
 }
 
-template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, class CH = R4dUnchained>
+template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, class CH = R4dUnchained, int DNG = 1>
 __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
 ktqi_moe_i8_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   extern __shared__ float lds[];
-  ktqi_moe_i8_body<R, NPW, MATS, MT, DIRECT, RELU2>(q, lds);
+  ktqi_moe_i8_body<R, NPW, MATS, MT, DIRECT, RELU2, DNG>(q, lds);
   if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -1279,7 +1329,7 @@ static const void* moe_dot_fn(bool gate_up, bool up, bool decode, bool chain, bo
 
 // wide: the int8 tile alone (KTQI_MOE_MODE_I8, prefill form): ktqi_moe_rw_i8's tiles a unit (ktqi_moe_dev.h)
 template <class R, class CH>
-static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide) {
+static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide = false, int dng = 1) {
   constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, GU_MT = KTQI_MOE_GU_MT;
   constexpr int WMT = KTQI_MOE_I8_MT, WGU_MT = KTQI_MOE_I8_GU_MT;
   if (wide && !decode) {
@@ -1291,14 +1341,16 @@ static const void* moe_i8_fn_ch(bool gate_up, bool up, bool decode, bool wide) {
                              : (const void*)ktqi_moe_i8_kernel<R, NPW, 2, GU_MT, false, false, CH>;
   if (up) return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, true, CH>
                         : (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, true, CH>;
-  return decode ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, false, CH>
-                : (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, false, CH>;
+  if (!decode) return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, false, CH>;
+  if (dng == 4) return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, false, CH, 4>;
+  if (dng == 2) return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, false, CH, 2>;
+  return (const void*)ktqi_moe_i8_kernel<R, NPW, 1, 1, true, false, CH, 1>;
 }
 
 template <class R>
-static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain, bool wide = false) {
-  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode, wide)
-               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode, wide);
+static const void* moe_i8_fn(bool gate_up, bool up, bool decode, bool chain, bool wide = false, int dng = 1) {
+  return chain ? moe_i8_fn_ch<R, r4dchain>(gate_up, up, decode, wide, dng)
+               : moe_i8_fn_ch<R, R4dUnchained>(gate_up, up, decode, wide, dng);
 }
 
 template <class R, class CH>
@@ -1322,7 +1374,7 @@ static const void* moe_auto_fn(bool gate_up, bool up, bool chain, bool ks = fals
 }
 
 template <class R, class CH>
-static const void* moe_fn_ch(bool gate_up, bool up, bool decode, bool ks) {
+static const void* moe_fn_ch(bool gate_up, bool up, bool decode, bool ks, int dng = 1) {
   constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, GU_MT = KTQI_MOE_GU_MT;
   if (gate_up) {
     if (!decode) return (const void*)ktqi_moe_gemm_kernel<R, NPW, 2, GU_MT, false, true, false, CH, false>;
@@ -1334,14 +1386,16 @@ static const void* moe_fn_ch(bool gate_up, bool up, bool decode, bool ks) {
     return ks ? (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, true, true, CH, true>
               : (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, true, true, CH, false>;
   }
-  return decode ? (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, false, false, CH, false>
-                : (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, MT, false, false, false, CH, false>;
+  if (!decode) return (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, MT, false, false, false, CH, false>;
+  if (dng == 4) return (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, false, false, CH, false, 4>;
+  if (dng == 2) return (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, false, false, CH, false, 2>;
+  return (const void*)ktqi_moe_gemm_kernel<R, NPW, 1, 1, true, false, false, CH, false, 1>;
 }
 
 template <class R>
-static const void* moe_fn(bool gate_up, bool up, bool decode, bool chain, bool ks = false) {
-  return chain ? moe_fn_ch<R, r4dchain>(gate_up, up, decode, ks)
-               : moe_fn_ch<R, R4dUnchained>(gate_up, up, decode, ks);
+static const void* moe_fn(bool gate_up, bool up, bool decode, bool chain, bool ks = false, int dng = 1) {
+  return chain ? moe_fn_ch<R, r4dchain>(gate_up, up, decode, ks, dng)
+               : moe_fn_ch<R, R4dUnchained>(gate_up, up, decode, ks, dng);
 }
 
 // One op at rate policy R:
@@ -1367,13 +1421,19 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const bool wide = is_i8 && !decode && a->rw == ktqi_moe_rw_i8(gate_up);   // moe.c: the int8 tile alone, its own tiles a unit
   if (a->rw != 16 && a->rw != pre_rw && !wide) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
-  if (g.cls[0].cols % 128 || g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
+  if (g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
+  const int nc = g.n_class > 0 && g.n_class <= 4 ? g.n_class : 1;
+  int min_cols = g.cls[0].cols;
+  for (int c = 0; c < nc; ++c) {
+    if (g.cls[c].cols < 128 || g.cls[c].cols % 128) return RAD_E_SHAPE;
+    if (g.cls[c].cols < min_cols) min_cols = g.cls[c].cols;
+  }
   if ((can_dot || use_i8) && a->xr_stride == 0) return RAD_E_SHAPE;
   const int prc = ktqi_moe_units_prep_go(a, stream);
   if (prc != RAD_OK) return prc;
   KtqiMoe q = *a;
   const int ncb = g.y_cols / 128;
-  const int nkb = g.cls[0].cols / 128;
+  const int nkb = min_cols / 128;
   bool ks = decode && (gate_up || up) && (can_dot || a->moe_mode == KTQI_MOE_MODE_F16) &&
             q.q.ksn > 1 && q.q.ksn <= nkb && q.q.part && (int64_t)ncb * a->max_units <= KTQI_MOE_KCTR_N;
   if (ks && !(q.q.kctr = ktqi_kctr_for_shared(stream, g.y))) ks = false;
@@ -1386,7 +1446,14 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     const size_t need = KTQI_MOE_I8_LDS(mats, wide ? a->rw : pre_rw);
     if (need > smem) smem = need;
   }
+  int dng = 1;
+  if (!gate_up && !up && decode && !can_dot) {
+    const int64_t total_wgs = (int64_t)ncb * a->max_units;
+    if (ncb >= 8 && total_wgs >= 1024) dng = 4;
+    else if (ncb >= 4 && total_wgs >= 512) dng = 2;
+  }
   const dim3 grid1((unsigned)ncb, (unsigned)a->max_units, 1u);
+  const dim3 grid_dn((unsigned)((ncb + dng - 1) / dng), (unsigned)a->max_units, 1u);
   const dim3 grid_ks((unsigned)ncb, (unsigned)a->max_units, ks ? (unsigned)q.q.ksn : 1u);
   const dim3 block((unsigned)(8 * mats / KTQI_MOE_NPW * WAVE32));
   if (is_auto) {
@@ -1406,7 +1473,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     return RAD_OK;
   }
   if (is_i8) {
-    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain, wide), grid1, block, args, smem, st) != hipSuccess)
+    if (hipLaunchKernel(moe_i8_fn<R>(gate_up, up, decode, use_chain, wide, dng), dng > 1 ? grid_dn : grid1, block, args, smem, st) != hipSuccess)
       return RAD_E_DEVICE;
     return RAD_OK;
   }
@@ -1416,7 +1483,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     if (g.T <= KTQI_MOE_DOT_ROWS) return RAD_OK;
   }
   const bool f16_ks = !can_dot && ks;
-  if (hipLaunchKernel(moe_fn<R>(gate_up, up, decode, use_chain, f16_ks), f16_ks ? grid_ks : grid1, block, args, smem, st) != hipSuccess)
+  if (hipLaunchKernel(moe_fn<R>(gate_up, up, decode, use_chain, f16_ks, dng), f16_ks ? grid_ks : (dng > 1 ? grid_dn : grid1), block, args, smem, st) != hipSuccess)
     return RAD_E_DEVICE;
   return RAD_OK;
 }
@@ -1442,7 +1509,8 @@ static int ktqi_moe_launch_cb_frac(const KtqiMoe* a, void* stream) {
   const int m = a->q.m;
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_moe_launch_t<RateFrac<CB, 1>>(a, stream);
-  if (m < 86) return ktqi_moe_launch_t<RateFrac<CB, 0>>(a, stream);   // K1.125..K5.25: max_off0 <= 16 (NW=2)
+  if (m < 64) return ktqi_moe_launch_t<RateFrac<CB, 0, true>>(a, stream);   // K1.125..K3.875: JOIN (3 loads/tile)
+  if (m < 86) return ktqi_moe_launch_t<RateFrac<CB, 0, false>>(a, stream);  // K4.125..K5.25: 4 loads/tile
   return ktqi_moe_launch_t<RateFrac<CB, 2, true>>(a, stream);        // K5.375..K7.875: JOIN3 (5 loads/tile)
 }
 

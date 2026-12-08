@@ -19,6 +19,8 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op);
 int ktqi_moe_ref_gate_up(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_down(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_up(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_gate_up4(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);
@@ -26,12 +28,18 @@ void    ktqi_moe_env_reload(void);
 int     ktqi_moe_gu_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dn_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_up_launch(const RadArgs* a, RadStream s);
+int     ktqi_moe_gu4_launch(const RadArgs* a, RadStream s);
+int     ktqi_moe_dn4_launch(const RadArgs* a, RadStream s);
 int64_t ktqi_moe_gu_scratch(const RadArgs* a);
 int64_t ktqi_moe_dn_scratch(const RadArgs* a);
 int64_t ktqi_moe_up_scratch(const RadArgs* a);
+int64_t ktqi_moe_gu4_scratch(const RadArgs* a);
+int64_t ktqi_moe_dn4_scratch(const RadArgs* a);
 int     ktqi_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_moe_gu4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_moe_dn4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 #define KTQI_MOE_HOOKS(tag)                                                                                            \
     int ktqi_moe_##tag##_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,       \
                                  const RadTensor* planes, int n_planes, RadLayout* out);                               \
@@ -42,6 +50,8 @@ int     ktqi_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* o
 KTQI_MOE_HOOKS(gu)
 KTQI_MOE_HOOKS(dn)
 KTQI_MOE_HOOKS(up)
+KTQI_MOE_HOOKS(gu4)
+KTQI_MOE_HOOKS(dn4)
 #undef KTQI_MOE_HOOKS
 
 #ifdef __cplusplus

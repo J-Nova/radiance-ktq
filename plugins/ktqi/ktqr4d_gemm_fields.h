@@ -7,7 +7,7 @@
     const int32_t* off;      /* [n_expert + 1] expert e's rows are [off[e], off[e+1]) */
     void*          xr;       /* the prep kernel's rotated rows, f16 [T][xr_pitch] (scratch); null
                               * when the GEMM rotates its own rows (fused prep) */
-    int64_t        x_pitch, y_pitch, xr_pitch;   /* elements */
+    int32_t        x_pitch, y_pitch, xr_pitch;   /* elements */
     int32_t        T;        /* sorted rows = the output's rows */
     int32_t        n_tok;    /* rows of x (gate_up: tokens; down: >= T) */
     int32_t        n_expert, top_k, n_class;

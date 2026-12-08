@@ -31,12 +31,12 @@ typedef struct Ktqr4dCls {
     const void* suh1;       /* f16 [cols], gate_up only (the up half's input scales) */
     const void* svh;        /* f16 [rows] */
     const void* dn_suh;     /* f16 [rows / 2], gate_up with h_rot only: DOWN's suh of the same experts (v3 EPI 1) */
-    int64_t     codes_s0, suh_s0, suh1_s0, svh_s0, dn_suh_s0;
+    uint32_t    codes_s0, suh_s0, suh1_s0, svh_s0, dn_suh_s0;
     int32_t     rows, cols; /* this class's [N, K]; gate_up rows = 2 * width (gate then up) */
 } Ktqr4dCls;
 
 typedef struct Ktqr4dGemm {
-    Ktqr4dCls     cls[2];
+    Ktqr4dCls     cls[4];
 #include "ktqr4d_gemm_fields.h"
 } Ktqr4dGemm;
 

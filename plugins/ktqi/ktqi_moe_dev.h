@@ -33,7 +33,7 @@ static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t r
 #ifndef KTQI_MOE_DOT_ROWS
 #define KTQI_MOE_DOT_ROWS 2
 #endif
-#define KTQI_MOE_KS_MAX_WGS 64
+#define KTQI_MOE_KS_MAX_WGS 512
 #define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
     ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
 #define KTQI_MOE_F16_KS_PART_BYTES(mats, wgs) \
@@ -72,19 +72,28 @@ enum {
     KTQI_MOE_MODE_I8   = 3
 };
 
+typedef struct KtqiMoeBase {
+    Ktqr4dGemm g;        /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
+    int32_t    m;        /* rate m / 16 */
+    int32_t    cb;       /* KTQI_CB_* */
+    int32_t    ksn;      /* K-split slices */
+    float*     part;     /* K-split partial sums */
+    unsigned*  kctr;     /* K-split arrival counters */
+} KtqiMoeBase;
+
 typedef struct KtqiMoe {
-    KtqiGemm q;         /* g.cls[c]: class c's tables (codes = the records, tiles k-major); g.xr the rotated rows */
-    int32_t*  units;     /* the unit table (prefill scratch) */
-    int32_t   gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
-    int32_t   up;        /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
-    int32_t   rw;        /* rows a unit: 16 (decode form) or 16 KTQI_MOE_MT (prefill form) */
-    int32_t   max_units; /* grid.y */
-    int32_t   rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    int32_t   chain;     /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
-    uint32_t  inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
-    int32_t   moe_mode;  /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
-    uint32_t  xr_stride; /* per-row byte stride in p.xr */
-    int32_t   h_a8;      /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
+    KtqiMoeBase q;
+    int32_t*    units;     /* the unit table (prefill scratch) */
+    int32_t     rw;        /* rows a unit: 16 (decode form) or 16 KTQI_MOE_MT (prefill form) */
+    int32_t     max_units; /* grid.y */
+    uint32_t    inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
+    uint32_t    xr_stride; /* per-row byte stride in p.xr */
+    uint8_t     gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
+    uint8_t     up;        /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
+    uint8_t     rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
+    uint8_t     chain;     /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint8_t     moe_mode;  /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
+    uint8_t     h_a8;      /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
 } KtqiMoe;
 
 /* The launch (mad, the one codebook; ktqi_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
