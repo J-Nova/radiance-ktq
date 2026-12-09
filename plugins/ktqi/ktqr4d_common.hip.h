@@ -416,11 +416,14 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (ktqi_encoding.h); svh stays
 // indexed by s. 0: n0.
 template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false,
-          bool LAST_BAR = true, class G>
+          bool LAST_BAR = true, bool ACC_OUT = false, class G>
 static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
-                                                      const v8h (*svp)[MATS] = nullptr, int yr16 = 0) {
+                                                      const v8h (*svp)[MATS] = nullptr, int yr16 = 0,
+                                                      const void* ew = nullptr, int64_t ew_pitch = 0, int ew_f32 = 1,
+                                                      int32_t* acc_i32 = nullptr, void* ovf = nullptr,
+                                                      uint32_t inv_k = 0u, int M_tok = 0, int slot = -1) {
   constexpr int WV = 8 * MATS / NPW;
   constexpr float RS = 0.08838834764831845f;  // 1 / sqrt(128)
   constexpr int OPW = epi_opw<NPW, MATS>();
@@ -575,6 +578,35 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
             hrot_u[o] = out_u;
           else
             st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
+        } else if constexpr (ACC_OUT) {
+          if (live && slot >= 0) {
+            const uint32_t tok = inv_k
+                ? (uint32_t)min((uint32_t)__umulhi((uint32_t)slot, inv_k), (uint32_t)(M_tok - 1))
+                : (uint32_t)min(slot, M_tok - 1);
+            const uint32_t kj = (uint32_t)slot - tok * (uint32_t)p.top_k;
+            const float ew_v = ew_f32
+                ? ((const float*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj]
+                : __builtin_bit_cast(float, (unsigned)((const uint16_t*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj] << 16);
+            int32_t* const dst = (int32_t*)ktqi_uniform_ptr(acc_i32) + (size_t)tok * (size_t)p.y_cols + n0;
+            unsigned* const ovf_cnt = (unsigned*)ktqi_uniform_ptr(ovf);
+            int32_t* const ovf_rec = (int32_t*)((unsigned char*)ovf_cnt + 256);
+            const float w_rs = RS * ew_v;
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+              const float val = (r[e] * w_rs) * sv[e];
+              if (fabsf(val) < 8192.0f) {
+                const int qv = __float2int_rn(val * 32768.0f);
+                if (qv != 0) atomicAdd(dst + e, qv);
+              } else {
+                const unsigned idx = atomicAdd(ovf_cnt, 1u);
+                if (idx < 65536u) {
+                  ovf_rec[3u * idx + 0u] = (int32_t)tok;
+                  ovf_rec[3u * idx + 1u] = (int32_t)(n0 + e);
+                  ovf_rec[3u * idx + 2u] = __builtin_bit_cast(int32_t, val);
+                }
+              }
+            }
+          }
         } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
         if (p.y_dt == 2) {  // the dense GEMM's f16 y

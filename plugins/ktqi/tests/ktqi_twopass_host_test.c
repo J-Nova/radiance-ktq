@@ -61,6 +61,7 @@ int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void
 static int n_moe;
 static KtqiMoe last_moe;
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* s) { (void)s; ++n_moe; last_moe = *a; return RAD_OK; }
+int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* s) { (void)f; (void)s; return RAD_OK; }
 /* ktqi_rerank's (rows.c lists its row; rerank.c is compiled in) */
 static int n_rr;
 static KtqiRerankCall last_rr;
@@ -1145,7 +1146,7 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1;
     const int n = rad_kernel_count();
-    check(n == 18, "rows.c: the table's count");
+    check(n == 19, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -1155,7 +1156,8 @@ static void test_row_flags(void) {
         if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4))
             check(!ok, "the gathers and the host references stay ordered");
         check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
-        if (ki->domain == RAD_DOMAIN_DEVICE) check(ch == 2, "device row reports chain level 2");
+        if (!strcmp(name, "ktqi_moe_down_gather")) check(ch == 0, "prefill-only down_gather reports chain level 0");
+        else if (ki->domain == RAD_DOMAIN_DEVICE) check(ch == 2, "device row reports chain level 2");
         else check(ch == 0, "host reference row reports chain level 0");
         if (!strcmp(name, "ktqi_moe_gate_up")) u = i;
         if (!strcmp(name, "ktqi_moe_down")) d = i;

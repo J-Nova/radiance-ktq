@@ -1916,6 +1916,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.mlp.sh_down_first_hi = kPrefetchRows;
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
+        if (lay.mlp.c.expert_ktqi) {
+            if (g.world == 1 && lay.hc_ffn.op_write != 0)
+                lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
+            else if (g.world > 1)
+                lay.mlp.declare_ktqi_down_gather(b);
+        }
         {
             HyperConn::GatherSrc gs{};
             gs.ye     = lay.mlp.w.edn;
@@ -2535,7 +2541,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
             mix_read_done = true;
         } else {
 #if !QWEN4_KTQ_DENSE
-            if (l.op_gather_write != 0 && T >= 1 && T <= l.gather_write_rows)
+            if (l.mlp.dng_writes_hc() && l.mlp.use_dn_gather(T)) {
+                /* moe_ktq_down_gather already updated m.b_h directly across all passes of T */
+            } else if (l.op_gather_write != 0 && T >= 1 && T <= l.gather_write_rows)
                 issue_gather_hc_write(c, l.op_gather_write, T, l.hc_ffn);
             else
 #endif

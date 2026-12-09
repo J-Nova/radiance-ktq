@@ -344,6 +344,18 @@ static const RadKernelInfo k_rows[] = {
         .unrelayout = ktqi_moe_dn4_unrelayout,
     },
     {
+        .name = "ktqi_moe_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
+        .computes = "routed experts' down + deterministic int32 fixed-point gather + optional shared expert and "
+                    "HyperConn write over ktqi records (eliminates [T, N] intermediate expert buffer)",
+        .shape = "any M; K % 128, N % 128; hc 0..8; experts whole, two parity tables or one; rates 0.125 .. 8",
+        .dtypes = "ktqi (rate in dtype, codebook= mad); h f16; ew f32/bf16; y/sh/sg/inj/hc_h bf16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
+        .launch = ktqi_moe_dng_launch, .scratch = ktqi_moe_dng_scratch,
+        .layout = ktqi_moe_dng_layout, .relayout = ktqi_moe_dng_relayout, .opd_shape = ktqi_moe_dng_shape,
+        .unrelayout = ktqi_moe_dng_unrelayout,
+    },
+    {
         .name = "ref_moe_ktqi_gate_up", .op = KTQI_OP_MOE_GU, .family = "moe",
         .computes = "the host reference (moe_ref.c): include/ktqi_moe_abi.h step for step, the oracle's decode",
         .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
@@ -463,23 +475,26 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
  * are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels keep no
  * __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
-    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4 */
-    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 4));
+    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _down_gather */
+    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 5));
 }
 
-/* Chaining (RadKernelChainFn, rad_abi.h): every device row (dense, actq, rerank, embed, and
- * routed-expert rows) emits r4dchain forms at decode/verify heights (M <= 64) when `chain` = 1.
+/* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,
+ * and base routed-expert rows) emits r4dchain forms at decode/verify heights (M <= 64) when `chain` = 1.
  * Returns 2 because every chained form invalidates the scalar data cache behind its agent-scope
- * acquire, so the engine can omit the packet processor's acquire. Host reference rows stay 0. */
+ * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather and
+ * host reference rows stay 0. */
 int rad_kernel_chain(int i) {
+    const int dng_row = KTQI_N_DENSE_ROWS + 9; /* ktqi_moe_down_gather */
     if (i < 0 || i >= rad_kernel_count()) return 0;
+    if (i == dng_row) return 0;
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (13 .. 17) are their
+/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (14 .. 18) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {
-    const int ref0 = KTQI_N_DENSE_ROWS + 9;
+    const int ref0 = KTQI_N_DENSE_ROWS + 10;
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
            (i >= ref0 && i <= ref0 + 4);
 }

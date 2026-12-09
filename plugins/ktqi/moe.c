@@ -182,7 +182,7 @@ static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
 
 static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
-    const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4;
+    const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4 || g->op == KTQI_MOE_DOWN_GATHER;
     const int64_t mats = is_gu ? 2 : 1;
     const int64_t W_moe = is_gu ? g->N / 2 : (g->op == KTQI_MOE_UP ? g->N : g->K);
     const int64_t hidden = is_dn ? g->N : g->K;
@@ -220,6 +220,10 @@ static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T) {
     const int pre_mt = is_gu ? KTQI_MOE_GU_MT : KTQI_MOE_MT;
     const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
+    if (g->op == KTQI_MOE_DOWN_GATHER) {
+        const int64_t reg_b = (g->h_rot && moe_h_a8()) ? 0 : region_bytes(g, T, KTQI_MOE_MODE_I8);
+        return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
+    }
     const int mode = moe_mode();
     return (u16 > upre ? u16 : upre) + region_bytes(g, T, mode) + ks_scratch_bytes(g, mode);
 }
@@ -233,6 +237,7 @@ int64_t ktqi_moe_dn_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_DO
 int64_t ktqi_moe_up_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_UP); }
 int64_t ktqi_moe_gu4_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_GATE_UP4); }
 int64_t ktqi_moe_dn4_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_DOWN4); }
+int64_t ktqi_moe_dng_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_DOWN_GATHER); }
 
 /* One table: `need` entries of plane p of an [N, K] weight as the layout hooks store it. *s0: 0 for the pointer table,
  * else the stacked form's bytes an entry. */
@@ -425,6 +430,195 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     return RAD_OK;
 }
 
+static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
+    KtqiMoeGeom g;
+    const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_DOWN_GATHER);
+    int rc = ktqi_moe_geom_parse(KTQI_MOE_DOWN_GATHER, a->p, a->n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (a->n_t < KTQI_DNG_EW + 1) return RAD_E_INVAL;
+    const RadTensor* x   = rad_arg_in(a, KTQI_DNG_H);
+    const RadTensor* ts  = rad_arg_in(a, KTQI_DNG_SORTED);
+    const RadTensor* to  = rad_arg_in(a, KTQI_DNG_OFFSET);
+    const RadTensor* ew  = rad_arg_in(a, KTQI_DNG_EW);
+    const RadTensor* y   = a->n_t > KTQI_DNG_Y ? rad_arg_in(a, KTQI_DNG_Y) : 0;
+    const RadTensor* sh  = a->n_t > KTQI_DNG_SH ? rad_arg_in(a, KTQI_DNG_SH) : 0;
+    const RadTensor* sg  = a->n_t > KTQI_DNG_SG ? rad_arg_in(a, KTQI_DNG_SG) : 0;
+    const RadTensor* inj = a->n_t > KTQI_DNG_INJ ? rad_arg_in(a, KTQI_DNG_INJ) : 0;
+    const RadTensor* hch = a->n_t > KTQI_DNG_HC_H ? rad_arg_in(a, KTQI_DNG_HC_H) : 0;
+    if (!x || !ts || !to || !ew) return RAD_E_INVAL;
+    if (!y && !(g.hc > 0 && inj && hch)) return RAD_E_INVAL;
+    if ((sh != 0) != (sg != 0)) return RAD_E_INVAL;
+    if (g.hc > 0 && (!inj || !hch)) return RAD_E_INVAL;
+    if (g.hc == 0 && (inj || hch)) return RAD_E_INVAL;
+
+    const RadTensor* tab[2][KTQI_MP_N];
+    int n_odd = 0, n_want = 0;
+    for (int c = 0; c < 2; ++c)
+        for (int p = 0; p < KTQI_MP_N; ++p) {
+            tab[c][p] = at->plane[c][p] >= 0 ? rad_arg_in(a, at->plane[c][p]) : 0;
+            if (at->plane[c][p] < 0 || p == KTQI_MP_DN_SUH) continue;
+            if (c == 0 && !tab[c][p]) return RAD_E_INVAL;
+            if (c == 1) { ++n_want; n_odd += tab[c][p] != 0; }
+        }
+    if (n_odd != 0 && n_odd != n_want) return RAD_E_INVAL;
+    const int n_class = n_odd ? 2 : 1;
+
+    if (x->dtype != RAD_F16 || ts->dtype != RAD_I32 || to->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (ew->dtype != RAD_F32 && ew->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (y && y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (sh && (sh->dtype != RAD_BF16 || sg->dtype != RAD_BF16)) return RAD_E_DTYPE;
+    if (inj && (inj->dtype != RAD_BF16 || hch->dtype != RAD_BF16)) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(ts) || !rad_tensor_is_contiguous(to)) return RAD_E_STRIDE;
+    if (x->rank < 2 || ew->rank < 2 || x->stride[x->rank - 1] != 1 || ew->stride[ew->rank - 1] != 1) return RAD_E_STRIDE;
+
+    const int64_t M = rad_tensor_rows(ew);
+    const int64_t T = M * g.top_k;
+    const int64_t xrows = rad_tensor_rows(x);
+    const int64_t xp = rad_tensor_row_pitch(x);
+    const int64_t ewp = rad_tensor_row_pitch(ew);
+    if (M < 1 || M > 0x7FFFFFFF || T < 1 || T > 0x7FFFFFFF / 2 || xrows < T || ewp > 0x7FFFFFFF) return RAD_E_SHAPE;
+    if (rad_tensor_lastdim(x) < g.K || rad_tensor_lastdim(ew) < g.top_k) return RAD_E_SHAPE;
+    if (rad_tensor_numel(ts) < T || rad_tensor_numel(to) < g.n_expert + 1) return RAD_E_SHAPE;
+    if (!rad_ptr_aligned(x->data, 8) || (xp * 2) % 8 || !rad_ptr_aligned(ts->data, 4) || !rad_ptr_aligned(to->data, 4))
+        return RAD_E_ALIGN;
+
+    int64_t yp = 0, shp = 0, sgp = 0, injp = 0, hcp = 0;
+    if (y) {
+        if (y->rank < 2 || y->stride[y->rank - 1] != 1) return RAD_E_STRIDE;
+        if (rad_tensor_rows(y) < M || rad_tensor_lastdim(y) != g.y_cols) return RAD_E_SHAPE;
+        yp = rad_tensor_row_pitch(y);
+        if (!rad_ptr_aligned(y->data, 16) || (yp * 2) % 16) return RAD_E_ALIGN;
+    }
+    if (sh) {
+        if (sh->rank < 2 || sh->stride[sh->rank - 1] != 1 || sg->rank < 1 || sg->stride[sg->rank - 1] != 1)
+            return RAD_E_STRIDE;
+        if (rad_tensor_rows(sh) < M || rad_tensor_lastdim(sh) != g.y_cols || rad_tensor_rows(sg) < M) return RAD_E_SHAPE;
+        shp = rad_tensor_row_pitch(sh);
+        sgp = sg->rank >= 2 ? rad_tensor_row_pitch(sg) : 1;
+        if (!rad_ptr_aligned(sh->data, 16) || (shp * 2) % 16) return RAD_E_ALIGN;
+    }
+    if (inj) {
+        if (inj->rank < 2 || inj->stride[inj->rank - 1] != 1 || hch->rank < 2 || hch->stride[hch->rank - 1] != 1)
+            return RAD_E_STRIDE;
+        if (rad_tensor_rows(inj) < M || rad_tensor_lastdim(inj) < g.hc ||
+            rad_tensor_rows(hch) < M || rad_tensor_lastdim(hch) != (int64_t)g.hc * g.y_cols)
+            return RAD_E_SHAPE;
+        injp = rad_tensor_row_pitch(inj);
+        hcp = rad_tensor_row_pitch(hch);
+        if (!rad_ptr_aligned(hch->data, 16) || (hcp * 2) % 16) return RAD_E_ALIGN;
+    }
+
+    memset(q, 0, sizeof *q);
+    memset(fin, 0, sizeof *fin);
+    Ktqr4dGemm* d = &q->q.g;
+    for (int c = 0; c < 4; ++c) {
+        const int cs = c < n_class ? c : 0;
+        Ktqr4dCls* k = &d->cls[c];
+        const int64_t need = ktqi_moe_class_entries(g.n_expert, n_class, cs);
+        const void** ptr[KTQI_MP_N] = { &k->codes, &k->suh, &k->suh1, &k->svh, &k->dn_suh };
+        uint32_t* s0[KTQI_MP_N] = { &k->codes_s0, &k->suh_s0, &k->suh1_s0, &k->svh_s0, &k->dn_suh_s0 };
+        for (int p = 0; p < KTQI_MP_N; ++p) {
+            const RadTensor* t = tab[cs][p];
+            if (!t || p == KTQI_MP_DN_SUH || need == 0) continue;
+            rc = table(t, p, g.N, g.K, g.y_cols, g.m, need, s0[p]);
+            if (rc != RAD_OK) return rc;
+            *ptr[p] = t->data;
+        }
+        k->rows = (int32_t)g.N;
+        k->cols = (int32_t)g.K;
+    }
+
+    int rw = form_rw(T, g.top_k, g.n_expert, 0);
+    if (rw != 16 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+        rw = ktqi_moe_rw_i8(0);
+    const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
+    const int down_h_a8 = moe_h_a8() && g.h_rot;
+    const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
+    const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, KTQI_MOE_MODE_I8);
+    const int64_t acc_b = ktqi_moe_acc_bytes(M, g.y_cols);
+    const int64_t ovf_b = ktqi_moe_ovf_bytes();
+    const int64_t need = ub + reg_b + acc_b + ovf_b;
+    if (!a->scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
+    if (!rad_ptr_aligned(a->scratch, 256)) return RAD_E_ALIGN;
+
+    int32_t* const acc_i32 = (int32_t*)((char*)a->scratch + ub + reg_b);
+    void* const ovf = (void*)((char*)a->scratch + ub + reg_b + acc_b);
+
+    q->units = (int32_t*)a->scratch;
+    q->gate_up = 0;
+    q->up = 0;
+    q->rw = rw;
+    q->max_units = (int32_t)max_u;
+    q->rot = !g.h_rot;
+    q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) / (uint32_t)g.top_k) + 1u) : 0u;
+    q->moe_mode = KTQI_MOE_MODE_I8;
+    q->h_a8 = down_h_a8;
+
+    d->x = x->data;
+    d->y = y ? y->data : (void*)acc_i32;
+    d->sorted = (const int32_t*)ts->data;
+    d->off = (const int32_t*)to->data;
+    d->x_pitch = xp;
+    d->y_pitch = y ? yp : g.y_cols;
+    if (down_h_a8) {
+        if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
+        const int64_t xrs = xp * 2;
+        if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        q->xr_stride = (uint32_t)xrs;
+        d->xr = (void*)x->data;
+        d->xr_pitch = xp;
+    } else {
+        const int64_t xrs = KTQI_A8_ROW_BYTES(g.K);
+        q->xr_stride = (uint32_t)xrs;
+        d->xr = (char*)a->scratch + ub;
+        d->xr_pitch = xrs / 2;
+        if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;
+    }
+    d->T = (int32_t)T;
+    d->n_tok = (int32_t)xrows;
+    d->n_expert = (int32_t)g.n_expert;
+    d->top_k = (int32_t)g.top_k;
+    d->n_class = n_class;
+    d->y_cols = (int32_t)g.y_cols;
+    d->x_bf16 = 0;
+    d->y_dt = 0;
+    d->sk = 1;
+    d->chunk = 16;
+    d->nslot = q->max_units;
+    d->h_rot = 0;
+    d->limit = 0.0f;
+    d->glu = 0;
+    q->q.m = g.m;
+    q->q.cb = g.cb;
+    q->q.ksn = 1;
+    q->q.kctr = (unsigned*)acc_i32;
+    q->q.part = (float*)ovf;
+    q->acc_gather = 1;
+    q->ew_f32 = ew->dtype == RAD_F32 ? 1 : 0;
+    q->ew = ew->data;
+    q->ew_pitch = (int32_t)ewp;
+    q->M_tok = (int32_t)M;
+    q->chain = 0;
+
+    fin->acc_i32 = acc_i32;
+    fin->ovf = ovf;
+    fin->sh = sh ? (const uint16_t*)sh->data : 0;
+    fin->sg = sg ? (const uint16_t*)sg->data : 0;
+    fin->y = y ? (uint16_t*)y->data : 0;
+    fin->inj = inj ? (const uint16_t*)inj->data : 0;
+    fin->hc_h = hch ? (uint16_t*)hch->data : 0;
+    fin->sh_pitch = shp;
+    fin->sg_pitch = sgp;
+    fin->y_pitch = yp;
+    fin->inj_pitch = injp;
+    fin->hc_pitch = hcp;
+    fin->M = (int32_t)M;
+    fin->N = (int32_t)g.y_cols;
+    fin->hc = g.hc;
+    fin->sig = g.sig;
+    return RAD_OK;
+}
+
 static int op_launch(const RadArgs* a, RadStream s, int op) {
     KtqiMoe q;
     const int rc = fill(a, op, &q);
@@ -437,6 +631,16 @@ int ktqi_moe_dn_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, K
 int ktqi_moe_up_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_UP); }
 int ktqi_moe_gu4_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_GATE_UP4); }
 int ktqi_moe_dn4_launch(const RadArgs* a, RadStream s) { return op_launch(a, s, KTQI_MOE_DOWN4); }
+int ktqi_moe_dng_launch(const RadArgs* a, RadStream s) {
+    KtqiMoe q;
+    KtqiMoeFinalize fin;
+    const int rc = fill_dng(a, &q, &fin);
+    if (rc != RAD_OK) return rc;
+    if (q.q.cb != KTQI_CB_MAD) return RAD_E_UNSUPPORTED;
+    const int lrc = ktqi_launch_moe_mad(&q, s);
+    if (lrc != RAD_OK) return lrc;
+    return ktqi_launch_moe_finalize(&fin, s);
+}
 
 /* ------------------------------------------------------------------ the layout hooks (one table entry = one plane of
  * one expert's ktqi encoding) */
@@ -558,6 +762,7 @@ KTQI_MOE_HOOKS(dn, KTQI_MOE_DOWN)
 KTQI_MOE_HOOKS(up, KTQI_MOE_UP)
 KTQI_MOE_HOOKS(gu4, KTQI_MOE_GATE_UP4)
 KTQI_MOE_HOOKS(dn4, KTQI_MOE_DOWN4)
+KTQI_MOE_HOOKS(dng, KTQI_MOE_DOWN_GATHER)
 #undef KTQI_MOE_HOOKS
 
 /* ------------------------------------------------------------------ the shape hook: the operands as a tool
@@ -583,13 +788,27 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
     if (operand == at->x) {
         desc(out, RAD_F16, 2, (int64_t[]){ tok_in ? g.M : T, g.K }, RAD_FILL_NORMAL);
     } else if (operand == at->y) {
-        desc(out, tok_in ? RAD_F16 : RAD_BF16, 2, (int64_t[]){ T, g.y_cols }, RAD_FILL_NORMAL);
+        desc(out, tok_in ? RAD_F16 : RAD_BF16, 2, (int64_t[]){ op == KTQI_MOE_DOWN_GATHER ? g.M : T, g.y_cols }, RAD_FILL_NORMAL);
     } else if (operand == at->sorted) {
         desc(out, RAD_I32, 1, (int64_t[]){ T }, RAD_FILL_INDEX);
         out->idx_max = T;
     } else if (operand == at->offset) {
         desc(out, RAD_I32, 1, (int64_t[]){ g.n_expert + 1 }, RAD_FILL_INDEX);
         out->idx_max = T + 1;
+    } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_EW) {
+        desc(out, RAD_F32, 2, (int64_t[]){ g.M, g.top_k }, RAD_FILL_NORMAL);
+    } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_SH) {
+        desc(out, RAD_BF16, 2, (int64_t[]){ g.M, g.y_cols }, RAD_FILL_NORMAL);
+        out->flags = RAD_OPD_F_ABSENT;
+    } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_SG) {
+        desc(out, RAD_BF16, 2, (int64_t[]){ g.M, 1 }, RAD_FILL_NORMAL);
+        out->flags = RAD_OPD_F_ABSENT;
+    } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_INJ) {
+        desc(out, RAD_BF16, 2, (int64_t[]){ g.M, g.hc > 0 ? g.hc : 1 }, RAD_FILL_NORMAL);
+        if (g.hc <= 0) out->flags = RAD_OPD_F_ABSENT;
+    } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_HC_H) {
+        desc(out, RAD_BF16, 2, (int64_t[]){ g.M, (g.hc > 0 ? g.hc : 1) * g.y_cols }, RAD_FILL_NORMAL);
+        if (g.hc <= 0) out->flags = RAD_OPD_F_ABSENT;
     } else if (pl >= 0) {
         const int64_t ent = ktqi_moe_class_entries(g.n_expert, g.n_class, cls);
         const int64_t Nc = g.N_q[cls], Kc = g.K_q[cls], yc = gate_up ? Nc / 2 : Nc;
@@ -620,4 +839,7 @@ int ktqi_moe_gu4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
 }
 int ktqi_moe_dn4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return op_shape(KTQI_MOE_DOWN4, p, n_p, operand, out);
+}
+int ktqi_moe_dng_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return op_shape(KTQI_MOE_DOWN_GATHER, p, n_p, operand, out);
 }

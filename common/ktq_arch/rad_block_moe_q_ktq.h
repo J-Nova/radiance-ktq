@@ -614,6 +614,33 @@ struct MoeQKTQ {
     KtqiMoeBank ktq_bank{};
     rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
     int declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg);
+    /* Optional prefill fused down + deterministic int32 gather + optional shared/HyperConn write. */
+    rad_op      op_dn_gather = 0;
+    rad_buf     dng_hc_inj = 0;
+    rad_buf     dng_hc_h = 0;
+    int64_t     dng_hc_n = 0;
+    int64_t     dng_min_rows = 65;
+    bool dng_writes_hc() const { return op_dn_gather != 0 && dng_hc_n > 0 && dng_hc_h != 0; }
+    bool use_dn_gather(int64_t step_rows) const {
+        return c.expert_ktqi && op_dn_gather != 0 && step_rows >= dng_min_rows &&
+               !op_pgu && !gather_q8 && !op_combine;
+    }
+    void declare_ktqi_down_gather(RadBuilder* b, rad_buf hc_inj = 0, rad_buf hc_h = 0, int64_t hc_n = 0) {
+        if (!c.expert_ktqi || op_pgu || gather_q8 || op_combine) return;
+        const bool with_hc = hc_n > 0 && hc_inj != 0 && hc_h != 0;
+        const rad_buf y_out = with_hc ? (rad_buf)0 : w.h.x;
+        const rad_op op = ktq_bank.declare_down_gather(
+            b, n_reg, c.top_k, c.rows, g.n_embd, c.n_ff_exp, with_hc ? hc_n : 0,
+            gfold && !c.shared_ungated, b_xih, w.sorted, w.eoff, w.ew, y_out,
+            gfold ? w.sout : (rad_buf)0, gfold ? w.sgate : (rad_buf)0,
+            with_hc ? hc_inj : (rad_buf)0, with_hc ? hc_h : (rad_buf)0);
+        if (op) {
+            op_dn_gather = op;
+            dng_hc_inj = with_hc ? hc_inj : 0;
+            dng_hc_h = with_hc ? hc_h : 0;
+            dng_hc_n = with_hc ? hc_n : 0;
+        }
+    }
     void issue_ktqi(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
     /* bf16, GGUF-block and KTQ experts all read the bf16 activation, whole on their rank. */
     bool act_bf16() const { return c.expert_bf16 || c.expert_ggml || c.expert_ktqi; }
@@ -2413,11 +2440,23 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         else
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
-    const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
+    const bool do_dng = use_dn_gather(T);
+    const bool sh_dn_first = shared && ((T >= sh_down_first_lo && T <= sh_down_first_hi) || (do_dng && gfold));
     if (sh_dn_first) issue_sh_dn();
     const bool side_dn_first = side && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (side_dn_first) side->at(2);
-    if (c.expert_ktqi)
+    if (do_dng) {
+        const bool with_hc = dng_writes_hc();
+        ktq_bank.issue_down_gather(
+            c_, op_dn_gather, c.n_expert, c.top_k, rows,
+            brows(b_xih, rows * k), w.sorted, w.eoff,
+            brow_slice(w.ew, r0, rows, k),
+            with_hc ? RAD_NONE : brow_slice(w.h.x, r0, rows, g.n_embd),
+            gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+            gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+            with_hc ? brow_slice(dng_hc_inj, r0, rows, dng_hc_n) : RAD_NONE,
+            with_hc ? brow_slice(dng_hc_h, r0, rows, dng_hc_n * g.n_embd) : RAD_NONE);
+    } else if (c.expert_ktqi)
         issue_ktqi(c_, op_dn, KTQI_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
     else if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
@@ -2508,8 +2547,8 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     }
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
-     * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6)) {
+     * the block's delta into `h.x`. Skipped when `moe_ktq_down_gather` already ran. */
+    if (!do_dng && (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))) {
         if (gather_q8)
             RAD_ISSUE_N(c_, op_gather, rows,
                         brows(w.edn, rows * k),

@@ -77,29 +77,89 @@ typedef struct KtqiMoeBase {
     int32_t    m;        /* rate m / 16 */
     int32_t    cb;       /* KTQI_CB_* */
     int32_t    ksn;      /* K-split slices */
-    float*     part;     /* K-split partial sums */
-    unsigned*  kctr;     /* K-split arrival counters */
+    float*     part;     /* K-split partial sums (aliased as ovf for down_gather) */
+    unsigned*  kctr;     /* K-split arrival counters (aliased as acc_i32 for down_gather) */
 } KtqiMoeBase;
+
+#define KTQI_MOE_ACC_SCALE 32768.0f
+#define KTQI_MOE_ACC_INV_SCALE (1.0f / 32768.0f)
+#define KTQI_MOE_ACC_LIMIT 8192.0f
+#define KTQI_MOE_OVF_MAX 65536u
+#define KTQI_MOE_OVF_HDR_BYTES 256u
+
+typedef struct KtqiMoeOvf {
+    int32_t tok;
+    int32_t col;
+    float   val;
+} KtqiMoeOvf;
+
+static inline int64_t ktqi_moe_acc_bytes(int64_t M, int64_t N) {
+    return (M * N * 4 + 255) / 256 * 256;
+}
+static inline int64_t ktqi_moe_ovf_bytes(void) {
+    return (int64_t)KTQI_MOE_OVF_HDR_BYTES + (int64_t)KTQI_MOE_OVF_MAX * (int64_t)sizeof(KtqiMoeOvf);
+}
+
+typedef struct KtqiMoeFinalize {
+    const int32_t*  acc_i32;
+    const void*     ovf;
+    const uint16_t* sh;
+    const uint16_t* sg;
+    uint16_t*       y;
+    const uint16_t* inj;
+    uint16_t*       hc_h;
+    int64_t         sh_pitch;
+    int64_t         sg_pitch;
+    int64_t         y_pitch;
+    int64_t         inj_pitch;
+    int64_t         hc_pitch;
+    int32_t         M;
+    int32_t         N;
+    int32_t         hc;
+    int32_t         sig;
+} KtqiMoeFinalize;
 
 typedef struct KtqiMoe {
     KtqiMoeBase q;
-    int32_t*    units;     /* the unit table (prefill scratch) */
-    int32_t     rw;        /* rows a unit: 16 (decode form) or 16 KTQI_MOE_MT (prefill form) */
-    int32_t     max_units; /* grid.y */
-    uint32_t    inv_k;     /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
-    uint32_t    xr_stride; /* per-row byte stride in p.xr */
-    uint8_t     gate_up;   /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
-    uint8_t     up;        /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
-    uint8_t     rot;       /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    uint8_t     chain;     /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
-    uint8_t     moe_mode;  /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
-    uint8_t     h_a8;      /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
+    int32_t*    units;      /* the unit table (prefill scratch) */
+    int32_t     rw;         /* rows a unit: 16 (decode form) or 16 KTQI_MOE_MT (prefill form) */
+    int32_t     max_units;  /* grid.y */
+    uint32_t    inv_k;      /* precomputed reciprocal for slot / top_k via __umulhi (0 when top_k == 1) */
+    uint32_t    xr_stride;  /* per-row byte stride in p.xr */
+    uint8_t     gate_up;    /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
+    uint8_t     up;         /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
+    uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
+    uint8_t     chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
+    uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa) directly from h and skips moe_prep */
+    uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
+    uint8_t     ew_f32;     /* 1: expert weights are f32, 0: bf16 */
+    const void* ew;         /* routing weights [M, top_k] for down_gather */
+    int32_t     ew_pitch;   /* row pitch of ew in elements */
+    int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
+
+/* moe_ktq_down_gather aliases kctr/part (ksn == 1 on down_gather) and keeps sizeof(KtqiMoe) <= 512 B
+ * so explicit + 256 B ROCm implicit kernargs fit inside the 768-byte AQL HSA kernarg limit. */
+#if defined(__HIP__) || defined(__HIPCC__)
+#define KTQI_MOE_HD __host__ __device__
+#else
+#define KTQI_MOE_HD
+#endif
+static KTQI_MOE_HD inline int ktqi_moe_acc_gather(const KtqiMoe* a) { return a->acc_gather != 0; }
+static KTQI_MOE_HD inline const void* ktqi_moe_ew(const KtqiMoe* a) { return a->ew; }
+static KTQI_MOE_HD inline int64_t ktqi_moe_ew_pitch(const KtqiMoe* a) { return (int64_t)a->ew_pitch; }
+static KTQI_MOE_HD inline int ktqi_moe_ew_f32(const KtqiMoe* a) { return a->ew_f32 != 0; }
+static KTQI_MOE_HD inline int32_t* ktqi_moe_acc_i32(const KtqiMoe* a) { return (int32_t*)a->q.kctr; }
+static KTQI_MOE_HD inline void* ktqi_moe_ovf(const KtqiMoe* a) { return (void*)a->q.part; }
+static KTQI_MOE_HD inline int32_t ktqi_moe_M_tok(const KtqiMoe* a) { return a->M_tok; }
+#undef KTQI_MOE_HD
 
 /* The launch (mad, the one codebook; ktqi_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
  * direct LDS run resolution; prefill runs units + prep + GEMM. RAD_OK or a negative RAD_E_*; never allocates or
  * synchronises. */
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* stream);
+int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream);
 
 #ifdef __cplusplus
 }  /* extern "C" */

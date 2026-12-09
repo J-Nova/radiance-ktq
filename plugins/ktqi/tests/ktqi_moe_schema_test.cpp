@@ -8,18 +8,24 @@
 static int fails = 0;
 
 int main() {
-    if (ktqi_moe_schema_count() != 5) {
-        std::printf("FAIL: ktqi declares %d moe ops, want 5\n", ktqi_moe_schema_count());
+    if (ktqi_moe_schema_count() != 6) {
+        std::printf("FAIL: ktqi declares %d moe ops, want 6\n", ktqi_moe_schema_count());
         return 1;
     }
     const RadOpSchema* g = ktqi_moe_schema_at(0), *d = ktqi_moe_schema_at(1), *u = ktqi_moe_schema_at(2);
-    const RadOpSchema* g4 = ktqi_moe_schema_at(3), *d4 = ktqi_moe_schema_at(4);
-    if (!g || !d || !u || !g4 || !d4 || std::strcmp(g->op, "moe_ktq_gate_up") != 0 ||
+    const RadOpSchema* g4 = ktqi_moe_schema_at(3), *d4 = ktqi_moe_schema_at(4), *dg = ktqi_moe_schema_at(5);
+    if (!g || !d || !u || !g4 || !d4 || !dg || std::strcmp(g->op, "moe_ktq_gate_up") != 0 ||
         std::strcmp(d->op, "moe_ktq_down") != 0 || std::strcmp(u->op, "moe_ktq_up") != 0 ||
         std::strcmp(g4->op, "moe_ktq_gate_up_mod4") != 0 ||
-        std::strcmp(d4->op, "moe_ktq_down_mod4") != 0) {
+        std::strcmp(d4->op, "moe_ktq_down_mod4") != 0 ||
+        std::strcmp(dg->op, "moe_ktq_down_gather") != 0) {
         std::printf("FAIL: unexpected op names\n");
         return 1;
+    }
+    if (dg->n_params != 12 || dg->n_operands != KTQI_DNG_N_OPD ||
+        std::strcmp(dg->params[10].key, "hc") != 0 || std::strcmp(dg->params[11].key, "act") != 0) {
+        std::printf("FAIL: moe_ktq_down_gather param or operand count mismatch\n");
+        ++fails;
     }
     if (g->n_params != 15 || g->n_operands != KTQI_GU_N_OPD || std::strcmp(g->params[14].key, "glu") != 0) {
         std::printf("FAIL: gate_up slot 14 or operand count mismatch\n");

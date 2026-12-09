@@ -3005,6 +3005,7 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK_EQ(count_issued(c_dec, fb, "hc_write_read"), 4);
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write"), 1);
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write_read"), 3);
+        CHECK_EQ(count_issued(c_dec, fb, "moe_ktq_down_gather"), 0);
         /* Verify hc_write_read issues exact 12-operand v2.6.0 kRadSo_295 layout. */
         for (const auto& rec : c_dec.issues) {
             if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == "hc_write_read")
@@ -3020,12 +3021,17 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         /* Verify T = 64 <= 64: junctions still active (WMMA tiled path). */
         const RadCtx c_v64 = run_t(64, RAD_PHASE_DECODE, 0);
         CHECK_EQ(count_issued(c_v64, fb, "hc_write_read"), 4);
+        CHECK_EQ(count_issued(c_v64, fb, "moe_ktq_down_gather"), 0);
 
-        /* Prefill T = 128 > 64: zero junctions issued (falls back to stock prefill). */
+        /* Prefill T = 128 > 64: zero junctions issued; moe_ktq_down_gather fuses down+gather+FFN hc_write. */
         const RadCtx c_pf = run_t(128, RAD_PHASE_PREFILL, 0);
         CHECK_EQ(count_issued(c_pf, fb, "hc_write_read"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write_read"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "moe_ktq_down_gather"), 4);
+        CHECK_EQ(count_issued(c_pf, fb, "moe_ktq_down"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "moe_gather"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "hc_write"), 4);
     }
 
     /* TP2: ar_hc_write_read + ar_gather_hc_write_read (skipping layer 0 -> 1 across PLE). */
@@ -3053,6 +3059,17 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK(!has_op(fb, "gather_hc_write"));
         CHECK(!has_op(fb, "gather_hc_write_read"));
         unsetenv("KTQ_FUSE_HC_JUNCTION");
+    }
+
+    /* RADIANCE_KTQ_DOWN_GATHER=0 disables moe_ktq_down_gather cleanly. */
+    {
+        setenv("RADIANCE_KTQ_DOWN_GATHER", "0", 1);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 128;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK(!has_op(fb, "moe_ktq_down_gather"));
+        unsetenv("RADIANCE_KTQ_DOWN_GATHER");
     }
 }
 
