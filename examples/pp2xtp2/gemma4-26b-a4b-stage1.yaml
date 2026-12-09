@@ -1,5 +1,5 @@
 # Gemma 4 26B-A4B MoE KTQ (or EXL3-V3) PP2xTP2 Stage 1 (layers 15..29) on 2x RDNA 4
-# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+# Requires patched hugypufy/radiance (v2.7.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 1 (GPUs 2,3) alongside gemma4-26b-a4b-stage0.yaml (GPUs 0,1):
 #   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_PIPE_STAGE=1/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
@@ -9,7 +9,7 @@
 # Notes:
 #   - Stage 1 skips vision/audio encoders (`mm-max-patches: 0` required; no vision-tower-placement).
 #   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
-#   - `num-speculative-tokens: 0` matches gemma4-26b-a4b-stage0.yaml (DFlash1 fixed
+#   - `num-speculative-tokens: 15` matches gemma4-26b-a4b-stage0.yaml (DFlash1 fixed
 #     `block_size = 16` exceeds `PipeTokens::kDraft = 8` on unmodified `pp2xtp2` core).
 
 server:
@@ -27,4 +27,4 @@ models:
     max-num-seqs: 8
     kv-cache-dtype: i8
     mm-max-patches: 0
-    num-speculative-tokens: 0
+    num-speculative-tokens: 15

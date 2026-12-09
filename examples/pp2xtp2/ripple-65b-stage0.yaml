@@ -1,5 +1,5 @@
 # Ricursive Ripple-65B-Preview KTQ (or EXL3-V3) PP2xTP2 Stage 0 (layers 0..39) on 2x RDNA 4
-# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+# Requires patched hugypufy/radiance (v2.7.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 0 (GPUs 0,1) alongside ripple-65b-stage1.yaml (GPUs 2,3):
 #   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
@@ -9,7 +9,7 @@
 # Notes:
 #   - Prepend `libr4d_ricursive` ahead of `libr4d` for Ricursive delta kernels.
 #   - DFlash2 trained block is 16 (depth 15), and pp2xtp2 core caps PipeTokens::kDraft = 8:
-#     use fixed `num-speculative-tokens: 7` (omit `draft-window: adaptive` and avoid `auto`,
+#     use fixed `num-speculative-tokens: 15` (omit `draft-window: adaptive` and avoid `auto`,
 #     because Stage 0 omits the drafter and `pipe_plan_step` requires identical `n_draft`).
 
 server:
@@ -27,4 +27,4 @@ models:
     max-model-len: 131072
     max-num-seqs: 8
     max-num-batched-tokens: 4096
-    num-speculative-tokens: 7
+    num-speculative-tokens: 15

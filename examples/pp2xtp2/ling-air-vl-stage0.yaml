@@ -1,0 +1,31 @@
+# Ling-3.0 / LingSante-3.1-air-VL / Ling-3.2-air KTQ PP2xTP2 Stage 0 (layers 0..20) on 2x RDNA 4
+# Requires patched hugypufy/radiance (v2.7.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
+#
+# Run Stage 0 (GPUs 0,1) alongside ling-air-vl-stage1.yaml (GPUs 2,3):
+#   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/pp2xtp2/ling-air-vl-stage0.yaml
+#
+# Notes:
+#   - `libr4d_bailing` accelerates long-context MLA prefill on RDNA 4; drop it if not built.
+#   - `kv-cache-dtype: bf16` is required by Bailing MLA/KDA caches.
+#   - Serial MTP (`num-speculative-tokens: 3`, `draft-coupling: on`) works on patched
+#     `pp2xtp2-2.7.0-draft16` core (Stage 0 skips drafter/coupling and enables batch split).
+#     Set `num-speculative-tokens: 0` on containers without `num_nextn_predict_layers: 1`.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d_bailing,libr4d,libavx,ktqi,spechub"
+
+models:
+  ling-air-vl-ktq:
+    model: /path/to/ling-air-vl-ktq.rad
+    tp: 2
+    p2p: on
+    tp-wire: exact
+    max-model-len: 65536
+    max-num-batched-tokens: 2048
+    max-num-seqs: 8
+    kv-cache-dtype: bf16
+    num-speculative-tokens: 0

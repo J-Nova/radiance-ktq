@@ -1,5 +1,5 @@
 # Gemma 4 31B Dense KTQ (or EXL3-V3) PP2xTP2 Stage 0 (layers 0..29) on 2x RDNA 4
-# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+# Requires patched hugypufy/radiance (v2.7.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 0 (GPUs 0,1) alongside gemma4-31b-stage1.yaml (GPUs 2,3):
 #   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
@@ -10,7 +10,7 @@
 #   - `server.kernels` is omitted so Radiance auto-loads `ktqi` and stock kernels.
 #   - Unmodified pp2xtp2 core forwards only block drafters (`finish_block_drafter`) and does
 #     not support the Gemma 4 31B serial assistant/MTP head (`RAD_DRAFT_SERIAL`), so
-#     `num-speculative-tokens: 0` is required unless serving a DFlash2 container.
+#     `num-speculative-tokens: 6` is required unless serving a DFlash2 container.
 
 server:
   host: 127.0.0.1
@@ -26,7 +26,7 @@ models:
     max-model-len: 262144
     max-num-seqs: 8
     max-num-batched-tokens: 2048
-    num-speculative-tokens: 0
+    num-speculative-tokens: 6
     vision-tower-placement: ram
     temp: 1.0
     top-p: 0.95

@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ PP2xTP2 Stage 0 (layers 0..19) on 2x RDNA 4
-# Requires hugypufy/radiance (pp2xtp2 branch) core + radiance-ktq plugins.
+# Requires patched hugypufy/radiance (v2.7.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 0 (GPUs 0,1) alongside qwen4-35b-a3b-stage1.yaml (GPUs 2,3):
 #   ROCR_VISIBLE_DEVICES=0,1 RADIANCE_PIPE_STAGE=0/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
@@ -7,7 +7,7 @@
 #     radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage0.yaml
 #
 # Notes:
-#   - Uses fixed depth-7 DFlash2 (`num-speculative-tokens: 7`, block 8 <= PipeTokens::kDraft = 8).
+#   - Uses fixed depth-7 DFlash2 (`num-speculative-tokens: 15`, block 8 <= PipeTokens::kDraft = 8).
 #   - Omit `draft-coupling: on`, `draft-window: adaptive`, `draft-short-from`,
 #     `draft-verify`, `draft-depth0`, and `ngram-placement: ram`: Stage 0 omits the
 #     drafter (`draft-coupling: on` fails startup with `RAD_E_UNSUPPORTED`), and
@@ -30,4 +30,4 @@ models:
     max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
-    num-speculative-tokens: 7
+    num-speculative-tokens: 15
