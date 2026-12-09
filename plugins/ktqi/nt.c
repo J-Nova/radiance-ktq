@@ -153,7 +153,7 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     memset(q, 0, sizeof *q);
     int64_t row0, rec;
     ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);   /* checked by geom */
-    Ktqr4dGemm* d = &q->g;
+    Ktqr4dDenseGemm* d = &q->g;
     /* a row span (version 9): tile (0, row0 / 16) of the k-major record (W = m / 2 words a tile), svh from row0 */
     d->cls[0].codes = (const char*)tr->data + row0 / 16 * (g.m / 2) * 4;
     d->cls[0].suh = ts->data;
@@ -166,7 +166,6 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->cls[0].svh_s0 = 1;
     d->cls[0].rows = (int32_t)g.N;
     d->cls[0].cols = (int32_t)g.K;
-    d->cls[1] = d->cls[0];
     d->x = x->data;
     d->y = y->data;
     d->xr = a->scratch;
@@ -183,7 +182,7 @@ static int fill(const RadArgs* a, KtqiGemm* q, int* cb) {
     d->n_tok = d->T;
     d->n_expert = 1;
     d->top_k = 1;
-    d->n_class = 2;
+    d->n_class = 1;
     d->y_cols = (int32_t)g.N;
     d->x_bf16 = x->dtype == RAD_BF16;
     d->y_dt = y->dtype == RAD_F32 ? 1 : y->dtype == RAD_F16 ? 2 : 0;

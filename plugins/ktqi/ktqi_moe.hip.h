@@ -43,7 +43,8 @@
 #define KTQR4D_NT 1
 #endif
 
-static_assert(sizeof(KtqiMoe) <= 504, "KtqiMoe + implicit kernargs must fit in 768 B AQL slot");
+static_assert(sizeof(KtqiMoe) <= RAD_CHAIN_KARG_OFF, "KtqiMoe must fit before RAD_CHAIN_KARG_OFF");
+static_assert(sizeof(KtqiMoe) <= 512, "KtqiMoe + implicit kernargs must fit in 768 B AQL slot");
 
 #ifndef KTQI_MOE_NPW     // column tiles a wave: gate_up 16 waves a workgroup (two matrices), down 4
 #define KTQI_MOE_NPW 2

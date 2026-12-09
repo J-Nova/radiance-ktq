@@ -47,7 +47,7 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 #else
   constexpr int PFX = TT <= 2 ? PF : 1;   // activation stages: with the weights' at 1 / 2 rows, else at use
 #endif
-  const Ktqr4dGemm& p = q.g;
+  const Ktqr4dDenseGemm& p = q.g;
   const Planes w = planes_of(p, 0);
   const int WORDS = R::words(q.m);
   const int tid = (int)threadIdx.x, lane = tid % WAVE32;
@@ -245,7 +245,7 @@ ktqi_mad_gemv_kernel(KtqiGemm q) {
 // (row t at xr + t mats RB, matrix i's plane at i RB), which the GEMV then reads as q.xq.
 #ifdef KTQI_NT_SHARED_IMPL
 static __device__ __forceinline__ void ktqi_mad_rows_body(const KtqiGemm& q) {
-  const Ktqr4dGemm& p = q.g;
+  const Ktqr4dDenseGemm& p = q.g;
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
   const int K = w.cols, nkb = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
@@ -310,7 +310,7 @@ static const void* mad_fn(int npw, bool ks, bool chain) {
 
 template <class R>
 static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
-  const Ktqr4dGemm* a = &qa->g;
+  const Ktqr4dDenseGemm* a = &qa->g;
   const int T = a->T;
   if (T < 1 || T > 8) return RAD_E_SHAPE;
   if (a->cls[0].cols % 128 || a->y_cols % 128 || (!qa->xq && !a->xr)) return RAD_E_SHAPE;

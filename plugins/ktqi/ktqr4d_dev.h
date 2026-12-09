@@ -35,6 +35,13 @@ typedef struct Ktqr4dCls {
     int32_t     rows, cols; /* this class's [N, K]; gate_up rows = 2 * width (gate then up) */
 } Ktqr4dCls;
 
+/* Dense GEMM header (1 class record, cls[0] only): keeps KtqiGemm well under the 768 B AQL kernarg cap. */
+typedef struct Ktqr4dDenseGemm {
+    Ktqr4dCls     cls[1];
+#include "ktqr4d_gemm_fields.h"
+} Ktqr4dDenseGemm;
+
+/* Routed MoE header (up to 4 classes for _mod4 ETP). */
 typedef struct Ktqr4dGemm {
     Ktqr4dCls     cls[4];
 #include "ktqr4d_gemm_fields.h"

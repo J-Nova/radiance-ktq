@@ -1858,9 +1858,11 @@ static void test_moe_qwen4_dispatch(void) {
           "R: W=1536 dense T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32) == KTQI_MOE_MODE_F16,
           "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
-    /* 1b. 512-expert MoE prefill form (is_prefill=1, M=65..128) selects I8 instead of unfused F16 (issue #207). */
-    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_F16,
-          "R: 512-expert decode M=64 (T=512, W=384, is_prefill=0) keeps F16");
+    /* 1b. 512-expert MoE: W_moe <= 512 uses F16 below T=96 and I8 from T >= 96; W_moe > 512 keeps AUTO on decode. */
+    check(ktqi_moe_auto_pick_form_for_test(384, 64, 512, 0) == KTQI_MOE_MODE_F16,
+          "R: 512-expert decode T=64 (< 96, W=384, is_prefill=0) keeps F16");
+    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_I8,
+          "R: 512-expert decode M=64 (T=512 >= 96, W=384, is_prefill=0) picks I8");
     check(ktqi_moe_auto_pick_form_for_test(768, 64 * 8, 512, 0) == KTQI_MOE_MODE_AUTO,
           "R: 512-expert decode M=64 (T=512, W=768, is_prefill=0) keeps AUTO");
     check(ktqi_moe_auto_pick_form_for_test(384, 65 * 8, 512, 1) == KTQI_MOE_MODE_I8,

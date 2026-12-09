@@ -289,21 +289,28 @@ struct Planes {
 #define KTQR4D_KARG_PREFETCH() ((void)0)
 
 typedef const __attribute__((address_space(4))) Ktqr4dCls KargKtqr4dCls;
+template <class G>
 static __device__ __forceinline__ const KargKtqr4dCls& ktqi_karg_cls(int c) {
+  static_assert(offsetof(G, cls) == 0, "cls must sit at byte offset 0 of the kernarg block");
   typedef const __attribute__((address_space(4))) char KargByte;
-  return ((const KargKtqr4dCls*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(Ktqr4dGemm, cls)))[c];
+  return ((const KargKtqr4dCls*)((KargByte*)__builtin_amdgcn_kernarg_segment_ptr() + offsetof(G, cls)))[c];
 }
 
-static __device__ __forceinline__ Planes planes_of(const Ktqr4dGemm& p, int e) {
+template <class G>
+static __device__ __forceinline__ Planes planes_of(const G& p, int e) {
   // Read class record straight from the constant kernarg segment (address_space(4)) at a uniform index so LLVM
   // never folds a 4-way select into a dynamic address on the by-value argument block (which would spill the entire
-  // 496-B KtqiMoe struct into per-lane private scratch memory). Every kernel calling planes_of takes Ktqr4dGemm,
-  // KtqiGemm, or KtqiMoe as its first parameter, with cls[4] at byte offset 0 of the kernarg segment.
+  // 496-B KtqiMoe struct into per-lane private scratch memory). Every kernel calling planes_of takes Ktqr4dDenseGemm,
+  // Ktqr4dGemm, KtqiGemm, or KtqiMoe as its first parameter, with cls[] at byte offset 0 of the kernarg segment.
   Planes q;
-  const int nc = p.n_class;
-  const int c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
-  const int j = (nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e);
-  const KargKtqr4dCls& C = ktqi_karg_cls(__builtin_amdgcn_readfirstlane(c));
+  constexpr int kMaxCls = (int)(sizeof(p.cls) / sizeof(p.cls[0]));
+  int c = 0, j = e;
+  if constexpr (kMaxCls > 1) {
+    const int nc = p.n_class;
+    c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
+    j = (nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e);
+  }
+  const KargKtqr4dCls& C = ktqi_karg_cls<G>(__builtin_amdgcn_readfirstlane(c));
   q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, j);
   q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, j);
   const void* s1 = C.suh1;
@@ -394,8 +401,9 @@ static __device__ __forceinline__ void svh_early(const Planes& w, int col_local,
 // yr16 (ktqi, EPI 2 without EPIB): the weight's rows are in R16 order -- output s = n0 + e is stored at column
 // ((s >> 4) & 7) width / 8 + (s >> 7) 16 + (s & 15) = t width / 8 + cb 16 + 8 h + e (ktqi_encoding.h); svh stays
 // indexed by s. 0: n0.
-template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false, bool LAST_BAR = true>
-static __device__ __forceinline__ void epilogue_block(const Ktqr4dGemm& p, const Planes& w, const v8f (&acc)[NPW],
+template <int NPW, int MATS, bool PRE = false, bool EPIB = false, bool EPIC = false, bool RELU2 = false,
+          bool LAST_BAR = true, class G>
+static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& w, const v8f (&acc)[NPW],
                                                       int col_local, int ksplit, int lane, int cb, int row,
                                                       bool in_run, bool live, float* lds,
                                                       const v8h (*svp)[MATS] = nullptr, int yr16 = 0) {

@@ -15,7 +15,7 @@ extern "C" {
 #define KTQI_KS_SLAB_ROWS 64   /* the staged-slab form's rows a workgroup (16 KTQR4D_NT_MT, ktqi_nt.hip.h) */
 
 typedef struct KtqiGemm {
-    Ktqr4dGemm g;   /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
+    Ktqr4dDenseGemm g; /* cls[0] the weight: codes = the record in tile order (k-major, nt.c's relayout) */
     int32_t     m;   /* rate m / 16 */
     int32_t     cb;  /* KTQI_CB_* */
     /* KS (T <= KTQI_KS_MAX_ROWS): the K split across workgroups. ksn slices (1: off), grid.z the slice; each workgroup
