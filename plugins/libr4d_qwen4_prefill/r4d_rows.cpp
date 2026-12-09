@@ -84,6 +84,19 @@ static const RadConstraint cAttnQsaPairGhQ[] = {
     C_IN("act", "sigmoid"),
 };
 
+static const RadConstraint cAttnQsaQuadGhQ[] = {
+    C_EQ("window", 0),
+    C_EQ("head_dim", 256),
+    C_EQ("gqa", 4),
+    C_EQ("block_size", 4),
+    C_GE("causal", 0),
+    C_EQ("q_len", 1),
+    C_IN("q_dtype", "bf16"),
+    C_IN("kv_dtype", "i8"),
+    C_EQ("group", 128),
+    C_IN("act", "sigmoid"),
+};
+
 static const RadKernelInfo kKernels[] = {
     { "attn_qsa_pair_ghq_h256_gqa8_bs4_i8", "attn_paged_gate_had_quant", "attn",
       "Zero-LDS BQ=2 paired-row sparse QSA prefill attention with symmetric lockstep block-table "
@@ -95,6 +108,16 @@ static const RadKernelInfo kKernels[] = {
       ROW(cAttnQsaPairGhQ), NOTUNE,
       nullptr, nullptr, r4d_rad_attn_qsa_pair_ghq_i8, r4d_rad_attn_qsa_pair_ghq_i8_scratch,
       nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, nullptr, 0 },
+    { "attn_qsa_quad_ghq_h256_gqa4_bs4_i8", "attn_paged_gate_had_quant", "attn",
+      "Zero-LDS BQ=4 quad-row sparse QSA prefill attention for TP4 (gqa=4) with 4-way register-"
+      "cached lockstep block-table merge, load_tr_b128 int8 V, and fused sigmoid gate + FWHT128 "
+      "+ int8 quant epilogue (split-KV fallback for num_seqs < 32)",
+      "head_dim=256, gqa=4, block_size=4, q_len=1, window=0, kv_dtype=i8, group=128, act=sigmoid",
+      "bf16 query/gate/out, i8 KV cache (516 B/tok), int8 rotated codes with f32 group scales",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_QWEN4_PREFILL,
+      ROW(cAttnQsaQuadGhQ), NOTUNE,
+      nullptr, nullptr, r4d_rad_attn_qsa_pair_ghq_i8, r4d_rad_attn_qsa_pair_ghq_i8_scratch,
+      nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */
@@ -103,7 +126,7 @@ static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_qwen4_prefill",
     "0.1.0",
-    "RDNA4 (gfx1201) Qwen4 prefill kernel library: zero-LDS BQ=2 sparse QSA attention",
+    "RDNA4 (gfx1201) Qwen4 prefill kernel library: zero-LDS BQ=2/BQ=4 sparse QSA attention",
     "gfx1201",
 };
 

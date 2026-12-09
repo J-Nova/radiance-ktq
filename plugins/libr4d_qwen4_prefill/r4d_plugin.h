@@ -16,8 +16,8 @@ enum {
 
 extern "C" {
 
-/* Zero-LDS BQ=2 paired-row sparse QSA attention + sigmoid gate + FWHT128 + int8 quant
- * (head_dim=256, gqa=8, block_size=4, q_len=1, kv_dtype=i8, group=128, act=sigmoid). */
+/* Zero-LDS BQ=2 (gqa=8) / BQ=4 (gqa=4) sparse QSA attention + sigmoid gate + FWHT128 + int8 quant
+ * (head_dim=256, gqa in {4, 8}, block_size=4, q_len=1, kv_dtype=i8, group=128, act=sigmoid). */
 int     r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_qsa_pair_ghq_i8_scratch(const RadArgs*);
 

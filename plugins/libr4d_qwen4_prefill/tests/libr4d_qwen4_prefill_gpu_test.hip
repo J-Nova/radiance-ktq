@@ -2,16 +2,16 @@
 // Copyright 2026 keptn42
 /* libr4d_qwen4_prefill_gpu_test.hip -- RDNA4 GPU correctness + microbenchmark tests for
  * libr4d_qwen4_prefill.so:
- *   1. attn_qsa_pair_ghq_h256_gqa8_bs4_i8:
+ *   1. attn_qsa_pair_ghq_h256_gqa8_bs4_i8 (TP1 n_head=16, TP2 n_head=8):
  *      - BQ=2 paired-row sparse QSA prefill (odd num_seqs=37, scrambled physical page IDs,
  *        partial tail pages tail=0..3, zero-context padded slot, strided gate view g_ld=512).
- *      - Split-KV decode fallback (num_seqs=5, splits > 1, TP1 n_head=16 and TP2 n_head=8).
- *      - Exact FP64 host reference verification of bf16 out, f32 q8_scale, and int8 FWHT128 q8.
- *   2. hc_read_prefill_bf16:
- *      - Multi-tile tail rows (M=160, n=2048, hc=4, lr=256, inject=1, group=128, rotate=1, i8).
- *      - Multi-stripe L3 path (M=2304 > 2048).
- *      - Exact FP64 host reference verification of bf16 x, bf16 inj, int8 q/qs, int8 rq/rqs.
- *   3. --bench mode: Qwen4-35B-A3B exact prefill shapes (2048 & 8192 rows).
+ *      - Split-KV decode fallback (num_seqs < 32).
+ *   2. attn_qsa_quad_ghq_h256_gqa4_bs4_i8 (TP4 n_head=4, kv_heads=1):
+ *      - BQ=4 quad-row sparse QSA prefill (non-multiple-of-4 num_seqs=35/37/39, 4-way divergent
+ *        and re-syncing block tables, 4 distinct NaN-poisoned partial tail pages, zero-context slot).
+ *      - Split-KV decode fallback (num_seqs < 32).
+ *   3. Exact FP64 host reference verification of bf16 out, f32 q8_scale, and int8 FWHT128 q8.
+ *   4. --bench mode: Qwen4-35B-A3B exact prefill shapes for TP1 (gqa=8), TP2 (gqa=8), TP4 (gqa=4).
  */
 #include <hip/hip_runtime.h>
 #include <rad_abi.h>
@@ -103,15 +103,14 @@ RadTensor make_t(void* data, uint32_t dt, std::initializer_list<int64_t> sh) {
 }
 
 /* ============================================================================
- * Test 1: attn_qsa_pair_ghq_h256_gqa8_bs4_i8
+ * Test 1 & 2: attn_qsa_pair_ghq (gqa=8) and attn_qsa_quad_ghq (gqa=4)
  * ============================================================================ */
-void test_attn_qsa(const RadKernelInfo* k, int num_seqs, int n_head, int n_pool_blocks,
+void test_attn_qsa(const RadKernelInfo* k, int gqa, int num_seqs, int n_head, int n_pool_blocks,
                    int max_blocks, uint32_t seed, const char* tag) {
     constexpr int HD   = 256;
-    constexpr int GQA  = 8;
     constexpr int BS   = 4;
     constexpr int ROWB = 2 * HD + 4;
-    const int kv_heads = n_head / GQA;
+    const int kv_heads = n_head / gqa;
     const float scale  = 1.0f / std::sqrt((float)HD);
 
     std::mt19937 rng(seed);
@@ -176,21 +175,22 @@ void test_attn_qsa(const RadKernelInfo* k, int num_seqs, int n_head, int n_pool_
         const int nb_full = std::min(max_blocks - 1, 6 + (s % 11));
         h_seq[s] = nb_full * 4 + tail;
         /* Pick ascending logical indices in perm[], including a wide 12-block divergent span
-         * on pairs (s >= 20) followed by shared blocks to exercise lockstep re-sync. */
+         * (with 4-way divergence for gqa=4 quads) followed by shared blocks to exercise re-sync. */
         int cur = 0;
         for (int i = 0; i < nb_full; ++i) {
             if (s >= 20 && i < 12) {
-                h_bt[(size_t)s * max_blocks + i] = perm[(i * 2 + (s & 1)) % n_full_pool];
+                h_bt[(size_t)s * max_blocks + i] = perm[(i * 4 + (s & 3)) % n_full_pool];
             } else {
-                cur += 1 + ((i + (s / 2)) % 3 == 0 ? 1 : 0);
+                cur += 1 + ((i + (s / 4)) % 3 == 0 ? 1 : 0);
                 if ((s & 1) && (i % 5 == 0)) cur += 1;
-                h_bt[(size_t)s * max_blocks + i] = perm[(24 + cur) % n_full_pool];
+                if ((s & 2) && (i % 7 == 0)) cur += 1;
+                h_bt[(size_t)s * max_blocks + i] = perm[(48 + cur) % n_full_pool];
             }
         }
         if (tail > 0) {
-            /* Dedicated partial-tail page (distinct per tail length 1..3 so slots >= tail
-             * are genuinely unallocated for every sequence referencing this page). */
-            const int tb = n_full_pool + (tail - 1) * 8 + ((s / 4) % 8);
+            /* Dedicated partial-tail page (distinct per tail length 1..3 and quad lane so
+             * 4 distinct NaN-poisoned tail pages and shared tail pages are both exercised). */
+            const int tb = n_full_pool + (tail - 1) * 8 + ((s >= 16 ? s : (s / 4)) % 8);
             h_bt[(size_t)s * max_blocks + nb_full] = tb;
             for (int kh = 0; kh < kv_heads; ++kh) {
                 for (int sl = tail; sl < BS; ++sl) {
@@ -239,7 +239,7 @@ void test_attn_qsa(const RadKernelInfo* k, int num_seqs, int n_head, int n_pool_
     ops[10] = make_t(d_q8s, RAD_F32, { num_seqs * n_head, 2 });
 
     RadParam ps[] = {
-        RAD_INT("q_len", 1), RAD_INT("head_dim", HD), RAD_INT("gqa", GQA),
+        RAD_INT("q_len", 1), RAD_INT("head_dim", HD), RAD_INT("gqa", gqa),
         RAD_INT("block_size", BS), RAD_INT("causal", 1), RAD_INT("window", 0),
         RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
         RAD_F64("scale", (double)scale), RAD_INT("max_ctx", max_blocks * BS),
@@ -275,7 +275,7 @@ void test_attn_qsa(const RadKernelInfo* k, int num_seqs, int n_head, int n_pool_
     for (int s = 0; s < num_seqs; ++s) {
         const int ctx = h_seq[s];
         for (int qh = 0; qh < n_head; ++qh) {
-            const int kh = qh / GQA;
+            const int kh = qh / gqa;
             const size_t job = (size_t)s * n_head + qh;
             double ref_o[HD]{};
             if (ctx > 0) {
@@ -358,14 +358,11 @@ void test_attn_qsa(const RadKernelInfo* k, int num_seqs, int n_head, int n_pool_
 /* ============================================================================
  * Microbenchmarks (--bench)
  * ============================================================================ */
-void bench_all(const RadKernelInfo* ka) {
-    hipEvent_t e0, e1;
-    hip_ok(hipEventCreate(&e0), "ev0");
-    hip_ok(hipEventCreate(&e1), "ev1");
-
-    /* Bench QSA pair attention at exact Qwen4-35B-A3B prefill & decode shapes */
+void bench_qsa_cfg(hipEvent_t e0, hipEvent_t e1, const RadKernelInfo* ka,
+                   int gqa, int n_head, const char* label) {
+    constexpr int HD = 256, BS = 4, ROWB = 516;
+    const int kv_heads = n_head / gqa;
     for (int num_seqs : { 1, 2048, 8192 }) {
-        constexpr int HD = 256, GQA = 8, BS = 4, ROWB = 516, n_head = 16, kv_heads = 2;
         const int max_blocks = 513;
         const int n_pool = 4096;
         std::vector<int32_t> h_bt((size_t)num_seqs * max_blocks);
@@ -376,7 +373,7 @@ void bench_all(const RadKernelInfo* ka) {
             const int base = (s / 8) * 4;
             for (int b = 0; b < 512; ++b) {
                 const bool div = (b >= 64 && b < 76) || (b % 6 == 0);
-                h_bt[(size_t)s * max_blocks + b] = (base + b * 3 + ((s & 1) && div ? 1 : 0)) % n_pool;
+                h_bt[(size_t)s * max_blocks + b] = (base + b * 3 + (div ? (s & 3) : 0)) % n_pool;
             }
         }
         void *dq=0, *dkv=0, *dbt=0, *dseq=0, *dqg=0, *dout=0, *dq8=0, *dq8s=0, *dscr=0;
@@ -405,7 +402,7 @@ void bench_all(const RadKernelInfo* ka) {
         ops[9]  = make_t(dq8,  RAD_I8,  { num_seqs * n_head, HD });
         ops[10] = make_t(dq8s, RAD_F32, { num_seqs * n_head, 2 });
         RadParam ps[] = {
-            RAD_INT("q_len", 1), RAD_INT("head_dim", HD), RAD_INT("gqa", GQA),
+            RAD_INT("q_len", 1), RAD_INT("head_dim", HD), RAD_INT("gqa", gqa),
             RAD_INT("block_size", BS), RAD_INT("causal", 1), RAD_INT("window", 0),
             RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
             RAD_F64("scale", 1.0 / 16.0), RAD_INT("max_ctx", 2048),
@@ -424,13 +421,21 @@ void bench_all(const RadKernelInfo* ka) {
         hip_ok(hipEventSynchronize(e1), "s1");
         float ms = 0.0f;
         hip_ok(hipEventElapsedTime(&ms, e0, e1), "et");
-        std::printf("[BENCH attn_qsa_pair_ghq] num_seqs=%d ctx=2048: %.1f us/call\n",
-                    num_seqs, (ms * 1000.0f) / iters);
+        std::printf("[BENCH %s] num_seqs=%d n_head=%d gqa=%d ctx=2048: %.1f us/call\n",
+                    label, num_seqs, n_head, gqa, (ms * 1000.0f) / iters);
         (void)hipFree(dq); (void)hipFree(dkv); (void)hipFree(dbt); (void)hipFree(dseq);
         (void)hipFree(dqg); (void)hipFree(dout); (void)hipFree(dq8); (void)hipFree(dq8s);
         if (dscr) (void)hipFree(dscr);
     }
+}
 
+void bench_all(const RadKernelInfo* k8, const RadKernelInfo* k4) {
+    hipEvent_t e0, e1;
+    hip_ok(hipEventCreate(&e0), "ev0");
+    hip_ok(hipEventCreate(&e1), "ev1");
+    bench_qsa_cfg(e0, e1, k8, 8, 16, "attn_qsa_pair_tp1");
+    bench_qsa_cfg(e0, e1, k8, 8,  8, "attn_qsa_pair_tp2");
+    bench_qsa_cfg(e0, e1, k4, 4,  4, "attn_qsa_quad_tp4");
     (void)hipEventDestroy(e0);
     (void)hipEventDestroy(e1);
 }
@@ -448,18 +453,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "dlopen(%s): %s\n", argv[1], dlerror());
         return 2;
     }
-    const RadKernelInfo* ka = find_row(lib, "attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
-    if (!ka) {
-        std::fprintf(stderr, "missing expected kernel row in %s\n", argv[1]);
+    const RadKernelInfo* k8 = find_row(lib, "attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
+    const RadKernelInfo* k4 = find_row(lib, "attn_qsa_quad_ghq_h256_gqa4_bs4_i8");
+    if (!k8 || !k4) {
+        std::fprintf(stderr, "missing expected kernel row(s) in %s\n", argv[1]);
         return 2;
     }
 
-    test_attn_qsa(ka, 37, 16, 160, 24, 101u, "attn_pair_tp1_odd37");
-    test_attn_qsa(ka, 34, 8,  160, 24, 202u, "attn_pair_tp2_34");
-    test_attn_qsa(ka, 5,  16, 160, 24, 303u, "attn_split_tp1_5");
-    test_attn_qsa(ka, 3,  8,  160, 24, 404u, "attn_split_tp2_3");
+    test_attn_qsa(k8, 8, 37, 16, 160, 24, 101u, "attn_pair_tp1_odd37");
+    test_attn_qsa(k8, 8, 34, 8,  160, 24, 202u, "attn_pair_tp2_34");
+    test_attn_qsa(k8, 8, 5,  16, 160, 24, 303u, "attn_split_tp1_5");
+    test_attn_qsa(k8, 8, 3,  8,  160, 24, 404u, "attn_split_tp2_3");
 
-    if (do_bench) bench_all(ka);
+    test_attn_qsa(k4, 4, 37, 4,  160, 24, 505u, "attn_quad_tp4_37_rem1");
+    test_attn_qsa(k4, 4, 38, 4,  160, 24, 606u, "attn_quad_tp4_38_rem2");
+    test_attn_qsa(k4, 4, 39, 4,  160, 24, 707u, "attn_quad_tp4_39_rem3");
+    test_attn_qsa(k4, 4, 64, 4,  160, 24, 808u, "attn_quad_tp4_64");
+    test_attn_qsa(k4, 4, 5,  4,  160, 24, 909u, "attn_split_tp4_5");
+    test_attn_qsa(k4, 4, 1,  4,  160, 24, 950u, "attn_split_tp4_1");
+
+    if (do_bench) bench_all(k8, k4);
 
     dlclose(lib);
     if (FAILS) {

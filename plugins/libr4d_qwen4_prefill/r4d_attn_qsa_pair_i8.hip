@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_attn_qsa_pair_i8.hip -- Zero-LDS BQ=2 paired-row sparse QSA attention with fused sigmoid
+/* r4d_attn_qsa_pair_i8.hip -- Zero-LDS multi-row sparse QSA attention with fused sigmoid
  * output gate, 128-wide FWHT, and symmetric int8 quantization (attn_paged_gate_had_quant) for
- * RDNA 4 (gfx1201): head_dim=256, gqa=8, block_size=4, q_len=1, kv_dtype=i8, group=128.
+ * RDNA 4 (gfx1201): head_dim=256, gqa in {4, 8}, block_size=4, q_len=1, kv_dtype=i8, group=128.
  *
  * Sparse QSA prefill (num_seqs >= 32):
- *   - Pairs consecutive query rows (r0 = 2*p, r1 = 2*p+1) across 8 GQA heads = 16 Q rows per
- *     wave32 (100% 16x16x16 WMMA fill, vs 50% in stock M=1 split-KV decode).
- *   - Inline SALU 8-wide lookahead window merge over block_table[r0] and block_table[r1]
+ *   - gqa=8 (TP1/TP2): BQ=2 pairs consecutive query rows (r0, r1) across 8 GQA heads = 16 Q rows
+ *     per wave32 (100% 16x16x16 WMMA fill, vs 50% in stock M=1 split-KV decode).
+ *   - gqa=4 (TP4): BQ=4 packs 4 consecutive query rows (r0..r3) across 4 GQA heads = 16 Q rows
+ *     per wave32 (100% 16x16x16 WMMA fill, vs 25% in stock M=1 split-KV decode, 4x KV HBM reuse).
+ *   - Inline wave32 register-cached lockstep merge (__ballot over 32 cached block IDs per list)
  *     deduplicates shared 4-token KV pages for any physical page ID ordering with 0 B LDS
  *     and 0 extra launches.
  *   - Zero-LDS int8 K/V path: K unpacks int8 -> f16 without per-dim scale muls (k_scale folded
@@ -64,6 +66,7 @@ struct QsaAttnArgs {
     int             num_seqs;
     int             q_heads;
     int             kv_heads;
+    int             gqa;
     int             max_blocks;
     int             max_ctx;
     unsigned        g_ld;
@@ -532,6 +535,232 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
 }
 
 /* ============================================================================
+ * Kernel 1b: Zero-LDS BQ=4 quad-row sparse QSA prefill kernel (gqa=4, num_seqs >= 32)
+ * Grid: (ceil(ceil(num_seqs / 4) / kPairWaves), kv_heads, 1), Block: kPairWaves * 32
+ * ============================================================================ */
+__global__ __launch_bounds__(kPairWaves * 32)
+void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
+    constexpr int kGqa4 = 4;
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c     = lane & 15;
+    const int h     = lane >> 4;
+    const int kvh   = __builtin_amdgcn_readfirstlane((int)blockIdx.y);
+    const int quad  = __builtin_amdgcn_readfirstlane((int)blockIdx.x * kPairWaves + warp);
+    const int r0    = 4 * quad;
+    if (r0 >= a.num_seqs) return;
+
+    const int rem_seqs = a.num_seqs - r0;
+    const bool has1 = (rem_seqs > 1);
+    const bool has2 = (rem_seqs > 2);
+    const bool has3 = (rem_seqs > 3);
+    const int ctx0  = __builtin_amdgcn_readfirstlane(a.seqused[r0]);
+    const int ctx1  = has1 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 1]) : 0;
+    const int ctx2  = has2 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 2]) : 0;
+    const int ctx3  = has3 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 3]) : 0;
+
+    const int qi    = c >> 2;           /* 0..3 query row within quad */
+    const int hi    = c & 3;            /* 0..3 GQA head index */
+    const int qhead = kvh * kGqa4 + hi;
+    const bool valid_row = (qi < rem_seqs);
+    const int tok   = valid_row ? (r0 + qi) : r0;
+
+    /* Load Q into 16 f16x8 WMMA fragments (64 VGPRs). */
+    v8hf qf[16];
+    {
+        const uint16_t* qp = a.q + ((size_t)tok * a.q_heads + qhead) * kHeadDim;
+#pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const uint4 u = *(const uint4*)(qp + 16 * t + 8 * h);
+            qf[t] = DT16<1>::mk(
+                make_uint2(DT16<1>::from_bf16w(u.x), DT16<1>::from_bf16w(u.y)),
+                make_uint2(DT16<1>::from_bf16w(u.z), DT16<1>::from_bf16w(u.w)));
+        }
+    }
+
+    v8f acc[16];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt)
+        acc[dt] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_ref = -3.0e38f;
+    float l_i   = 0.0f;
+
+    const int nb0   = (ctx0 > 0) ? (ctx0 >> 2) : 0;
+    const int tail0 = (ctx0 > 0) ? (ctx0 & 3)  : 0;
+    const int nb1   = (ctx1 > 0) ? (ctx1 >> 2) : 0;
+    const int tail1 = (ctx1 > 0) ? (ctx1 & 3)  : 0;
+    const int nb2   = (ctx2 > 0) ? (ctx2 >> 2) : 0;
+    const int tail2 = (ctx2 > 0) ? (ctx2 & 3)  : 0;
+    const int nb3   = (ctx3 > 0) ? (ctx3 >> 2) : 0;
+    const int tail3 = (ctx3 > 0) ? (ctx3 & 3)  : 0;
+
+    if (nb0 > 0 || nb1 > 0 || nb2 > 0 || nb3 > 0 ||
+        tail0 > 0 || tail1 > 0 || tail2 > 0 || tail3 > 0) {
+        const int32_t* bt0 = a.bt + (size_t)r0 * a.max_blocks;
+        const int32_t* bt1 = has1 ? (a.bt + (size_t)(r0 + 1) * a.max_blocks) : bt0;
+        const int32_t* bt2 = has2 ? (a.bt + (size_t)(r0 + 2) * a.max_blocks) : bt0;
+        const int32_t* bt3 = has3 ? (a.bt + (size_t)(r0 + 3) * a.max_blocks) : bt0;
+        const uint8_t* kv_head = a.kv + (size_t)kvh * a.kv_head_stride;
+
+        const float kdesc = a.k_descale ? a.k_descale[tok * a.kv_heads + kvh] : 1.0f;
+        const float vdesc = a.v_descale ? a.v_descale[tok * a.kv_heads + kvh] : 1.0f;
+        const float mul    = a.scale * kdesc * kLog2E;
+        const float vboost = kVBoost * vdesc;
+
+        /* Wave32 register-cached 4-way lockstep merge over complete 4-token blocks.
+         * Caches 32 upcoming block IDs per query row across the 32 lanes (4 VGPRs total),
+         * refilling once every >= 16 consumed blocks. Fast path handles 4-way equal pages in
+         * SALU; divergent steps use __ballot lookahead to re-sync shared pages across all 4 rows. */
+        int i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+        int base0 = 0, base1 = 0, base2 = 0, base3 = 0;
+        int w0 = (lane < nb0) ? bt0[lane] : -1;
+        int w1 = (lane < nb1) ? bt1[lane] : -2;
+        int w2 = (lane < nb2) ? bt2[lane] : -3;
+        int w3 = (lane < nb3) ? bt3[lane] : -4;
+
+        while (i0 < nb0 || i1 < nb1 || i2 < nb2 || i3 < nb3) {
+            if (i0 - base0 >= 16 && i0 < nb0) {
+                base0 = i0;
+                w0 = (base0 + lane < nb0) ? bt0[base0 + lane] : -1;
+            }
+            if (i1 - base1 >= 16 && i1 < nb1) {
+                base1 = i1;
+                w1 = (base1 + lane < nb1) ? bt1[base1 + lane] : -2;
+            }
+            if (i2 - base2 >= 16 && i2 < nb2) {
+                base2 = i2;
+                w2 = (base2 + lane < nb2) ? bt2[base2 + lane] : -3;
+            }
+            if (i3 - base3 >= 16 && i3 < nb3) {
+                base3 = i3;
+                w3 = (base3 + lane < nb3) ? bt3[base3 + lane] : -4;
+            }
+
+            int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+            uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+#pragma nounroll
+            for (int b = 0; b < 4; ++b) {
+                const bool a0 = (i0 < nb0);
+                const bool a1 = (i1 < nb1);
+                const bool a2 = (i2 < nb2);
+                const bool a3 = (i3 < nb3);
+                int chosen = b0;
+                if (a0 || a1 || a2 || a3) {
+                    const int off0 = i0 - base0;
+                    const int off1 = i1 - base1;
+                    const int off2 = i2 - base2;
+                    const int off3 = i3 - base3;
+                    const int p0 = a0 ? __builtin_amdgcn_readlane(w0, off0) : -1;
+                    const int p1 = a1 ? __builtin_amdgcn_readlane(w1, off1) : -2;
+                    const int p2 = a2 ? __builtin_amdgcn_readlane(w2, off2) : -3;
+                    const int p3 = a3 ? __builtin_amdgcn_readlane(w3, off3) : -4;
+                    const uint32_t mb = 0xFu << (4 * b);
+
+                    if (a0 && a1 && a2 && a3 && p0 == p1 && p0 == p2 && p0 == p3) {
+                        chosen = p0;
+                        m0 |= mb; m1 |= mb; m2 |= mb; m3 |= mb;
+                        ++i0; ++i1; ++i2; ++i3;
+                    } else {
+                        /* Deduplicate current heads and pick an unblocked candidate in at most
+                         * one combined __ballot per unique head (typically 1 __ballot total). */
+                        const int cnt0 = a0 ? (1 + (a1 && p1 == p0) + (a2 && p2 == p0) + (a3 && p3 == p0)) : 0;
+                        const int cnt1 = (a1 && (!a0 || p1 != p0)) ? (1 + (a2 && p2 == p1) + (a3 && p3 == p1)) : 0;
+                        const int cnt2 = (a2 && (!a0 || p2 != p0) && (!a1 || p2 != p1)) ? (1 + (a3 && p3 == p2)) : 0;
+                        const int cnt3 = (a3 && (!a0 || p3 != p0) && (!a1 || p3 != p1) && (!a2 || p3 != p2)) ? 1 : 0;
+                        const int n_uniq = (cnt0 > 0) + (cnt1 > 0) + (cnt2 > 0) + (cnt3 > 0);
+
+                        if (n_uniq == 1) {
+                            chosen = (cnt0 > 0) ? p0 : (cnt1 > 0) ? p1 : (cnt2 > 0) ? p2 : p3;
+                        } else {
+                            auto is_blocked = [&](int cand) -> bool {
+                                const bool hit =
+                                    (a0 && p0 != cand && lane > off0 && (base0 + lane) < nb0 && w0 == cand) ||
+                                    (a1 && p1 != cand && lane > off1 && (base1 + lane) < nb1 && w1 == cand) ||
+                                    (a2 && p2 != cand && lane > off2 && (base2 + lane) < nb2 && w2 == cand) ||
+                                    (a3 && p3 != cand && lane > off3 && (base3 + lane) < nb3 && w3 == cand);
+                                return __ballot(hit) != 0;
+                            };
+                            /* Check minority/divergent heads (cnt == 1) first so a single diverged
+                             * list catches up in 1 __ballot and re-syncs all 4 lists immediately. */
+                            bool found = false;
+                            if (!found && cnt0 == 1 && !is_blocked(p0)) { chosen = p0; found = true; }
+                            if (!found && cnt1 == 1 && !is_blocked(p1)) { chosen = p1; found = true; }
+                            if (!found && cnt2 == 1 && !is_blocked(p2)) { chosen = p2; found = true; }
+                            if (!found && cnt3 == 1 && !is_blocked(p3)) { chosen = p3; found = true; }
+                            if (!found && cnt0 > 1  && !is_blocked(p0)) { chosen = p0; found = true; }
+                            if (!found && cnt1 > 1  && !is_blocked(p1)) { chosen = p1; found = true; }
+                            if (!found && cnt2 > 1  && !is_blocked(p2)) { chosen = p2; found = true; }
+                            if (!found) {
+                                /* Cycle fallback: advance the active list furthest behind. */
+                                int best_idx = 0x7fffffff;
+                                if (a0 && i0 < best_idx) { best_idx = i0; chosen = p0; }
+                                if (a1 && i1 < best_idx) { best_idx = i1; chosen = p1; }
+                                if (a2 && i2 < best_idx) { best_idx = i2; chosen = p2; }
+                                if (a3 && i3 < best_idx) { best_idx = i3; chosen = p3; }
+                            }
+                        }
+                        if (a0 && p0 == chosen) { m0 |= mb; ++i0; }
+                        if (a1 && p1 == chosen) { m1 |= mb; ++i1; }
+                        if (a2 && p2 == chosen) { m2 |= mb; ++i2; }
+                        if (a3 && p3 == chosen) { m3 |= mb; ++i3; }
+                    }
+                }
+                if (b == 0)      b0 = chosen;
+                else if (b == 1) b1 = chosen;
+                else if (b == 2) b2 = chosen;
+                else             b3 = chosen;
+            }
+            const int blk_id[4] = { b0, b1, b2, b3 };
+
+            const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
+            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+        }
+
+        /* Optional partial tail pages (0..3 valid slots each): up to 4 unique tail pages fit
+         * in a single 16-key step without dynamic array indexing. */
+        if (tail0 > 0 || tail1 > 0 || tail2 > 0 || tail3 > 0) {
+            int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+            int u_cnt = 0;
+            uint32_t m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+            auto add_tail = [&](int tail, const int32_t* bt, int nb, uint32_t& mq) {
+                if (tail <= 0) return;
+                const int tp = __builtin_amdgcn_readfirstlane(bt[nb]);
+                int slot;
+                if (u_cnt > 0 && b0 == tp)      slot = 0;
+                else if (u_cnt > 1 && b1 == tp) slot = 1;
+                else if (u_cnt > 2 && b2 == tp) slot = 2;
+                else if (u_cnt > 3 && b3 == tp) slot = 3;
+                else {
+                    slot = u_cnt++;
+                    if (slot == 0)      b0 = tp;
+                    else if (slot == 1) b1 = tp;
+                    else if (slot == 2) b2 = tp;
+                    else                b3 = tp;
+                }
+                mq = ((1u << tail) - 1u) << (4 * slot);
+            };
+            add_tail(tail0, bt0, nb0, m0);
+            add_tail(tail1, bt1, nb1, m1);
+            add_tail(tail2, bt2, nb2, m2);
+            add_tail(tail3, bt3, nb3, m3);
+            const int blk_id[4] = {
+                b0,
+                (u_cnt > 1) ? b1 : b0,
+                (u_cnt > 2) ? b2 : b0,
+                (u_cnt > 3) ? b3 : b0,
+            };
+            const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
+            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+                            mul, vboost, qf, acc, m_ref, l_i, c, h);
+        }
+    }
+
+    qsa_pair_epilogue(a, acc, l_i, tok, qhead, valid_row, h);
+}
+
+/* ============================================================================
  * Kernel 2 + 3: Zero-LDS Split-KV Decode Fallback (num_seqs < 32, q_len == 1)
  * ============================================================================ */
 static int qsa_decode_splits(int num_seqs, int kv_heads, int max_ctx) {
@@ -551,6 +780,7 @@ static int64_t qsa_decode_scratch_bytes(int num_seqs, int q_heads, int splits) {
     return rows * ((int64_t)kHeadDim * 4 + 8);
 }
 
+template <int GQA>
 __global__ __launch_bounds__(32)
 void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     const int lane = threadIdx.x & 31;
@@ -572,16 +802,16 @@ void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     float* sl = sm + nrow;
 
     if (ctx <= 0 || t0 >= ntl) {
-        if (c < kGqa && h == 0) {
-            const size_t idx = ((size_t)seq * a.q_heads + kvh * kGqa + c) * splits + sp;
+        if (c < GQA && h == 0) {
+            const size_t idx = ((size_t)seq * a.q_heads + kvh * GQA + c) * splits + sp;
             sm[idx] = -INFINITY;
             sl[idx] = 0.0f;
         }
         return;
     }
 
-    const int hi    = c & 7;
-    const int qhead = kvh * kGqa + hi;
+    const int hi    = c & (GQA - 1);
+    const int qhead = kvh * GQA + hi;
 
     v8hf qf[16];
     {
@@ -631,7 +861,7 @@ void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     }
 
     const float l_tot = l_i + swap16(l_i);
-    if (c < kGqa) {
+    if (c < GQA) {
         const size_t idx = ((size_t)seq * a.q_heads + qhead) * splits + sp;
         float* op = so + idx * kHeadDim;
         const float inv_boost = 1.0f / kVBoost;
@@ -796,7 +1026,11 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
     if (r4d_numel(q) % (total_q * kHeadDim) != 0) return RAD_E_SHAPE;
     const long long q_heads  = r4d_numel(q) / (total_q * kHeadDim);
     const long long kv_heads = kv->shape[1];
-    if (kv_heads <= 0 || q_heads != kv_heads * kGqa) return RAD_E_SHAPE;
+    if (kv_heads <= 0 || q_heads <= 0 || (q_heads % kv_heads) != 0) return RAD_E_SHAPE;
+    const long long gqa = q_heads / kv_heads;
+    if (gqa != 4 && gqa != 8) return RAD_E_SHAPE;
+    const long long gqa_p = r4d_geti_or(a, "gqa", 0);
+    if (gqa_p > 0 && gqa_p != gqa) return RAD_E_SHAPE;
     if (kv->shape[2] != kBlockSize || kv->shape[3] != kRowBytes) return RAD_E_SHAPE;
     if (kv->stride[3] != 1 || kv->stride[2] != kRowBytes) return RAD_E_STRIDE;
     if (!r4d_contig(q) || !r4d_contig(o) || !r4d_contig(bt) || !r4d_contig(su))
@@ -842,6 +1076,7 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
     out->num_seqs        = (int)num_seqs;
     out->q_heads         = (int)q_heads;
     out->kv_heads        = (int)kv_heads;
+    out->gqa             = (int)gqa;
     out->max_blocks      = (int)bt->shape[1];
     const long long mc   = r4d_geti_or(a, "max_ctx", 0);
     out->max_ctx         = (int)(mc > 0 ? mc : (long long)out->max_blocks * kBlockSize);
@@ -858,8 +1093,9 @@ extern "C" int64_t r4d_rad_attn_qsa_pair_ghq_i8_scratch(const RadArgs* a) {
     const long long n_head   = rad_param_getdim(a->p, a->n_p, "n_head", 0);
     const long long max_seqs = rad_param_getdim(a->p, a->n_p, "max_seqs", 0);
     const long long max_ctx  = rad_param_getdim(a->p, a->n_p, "max_ctx", 0);
-    if (n_head > 0 && max_seqs > 0 && max_ctx > 0) {
-        const int kv_heads = (int)(n_head / kGqa);
+    const long long gqa      = rad_param_getdim(a->p, a->n_p, "gqa", kGqa);
+    if (n_head > 0 && max_seqs > 0 && max_ctx > 0 && (gqa == 4 || gqa == 8) && (n_head % gqa) == 0) {
+        const int kv_heads = (int)(n_head / gqa);
         const int lim = (int)((max_seqs < (kPairMinSeqs - 1)) ? max_seqs : (kPairMinSeqs - 1));
         int64_t worst = 0;
         for (int n = 1; n <= lim; ++n) {
@@ -883,11 +1119,19 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     if (rc != RAD_OK) return rc;
 
     if (r.num_seqs >= kPairMinSeqs) {
-        const unsigned pairs = (unsigned)((r.num_seqs + 1) / 2);
-        const unsigned gx    = (pairs + kPairWaves - 1) / kPairWaves;
-        hipLaunchKernelGGL(r4d_attn_qsa_pair_ghq_i8_kernel,
-                           dim3(gx, (unsigned)r.kv_heads, 1),
-                           dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+        if (r.gqa == 4) {
+            const unsigned quads = (unsigned)((r.num_seqs + 3) / 4);
+            const unsigned gx    = (quads + kPairWaves - 1) / kPairWaves;
+            hipLaunchKernelGGL(r4d_attn_qsa_quad_ghq_i8_kernel,
+                               dim3(gx, (unsigned)r.kv_heads, 1),
+                               dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+        } else {
+            const unsigned pairs = (unsigned)((r.num_seqs + 1) / 2);
+            const unsigned gx    = (pairs + kPairWaves - 1) / kPairWaves;
+            hipLaunchKernelGGL(r4d_attn_qsa_pair_ghq_i8_kernel,
+                               dim3(gx, (unsigned)r.kv_heads, 1),
+                               dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
+        }
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
 
@@ -896,9 +1140,15 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const int64_t need = qsa_decode_scratch_bytes(r.num_seqs, r.q_heads, sp);
     if (!r.scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
 
-    hipLaunchKernelGGL(r4d_attn_qsa_split_i8_kernel,
-                       dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                       dim3(32), 0, (hipStream_t)stream, r, sp);
+    if (r.gqa == 4) {
+        hipLaunchKernelGGL(r4d_attn_qsa_split_i8_kernel<4>,
+                           dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                           dim3(32), 0, (hipStream_t)stream, r, sp);
+    } else {
+        hipLaunchKernelGGL(r4d_attn_qsa_split_i8_kernel<8>,
+                           dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                           dim3(32), 0, (hipStream_t)stream, r, sp);
+    }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
 
     const unsigned njob = (unsigned)(r.num_seqs * r.q_heads);

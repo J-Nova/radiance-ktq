@@ -76,18 +76,24 @@ TEST(exports_and_schema_match_abi49) {
 }
 
 TEST(kernel_row_priority_and_flags) {
-    CHECK_EQ(rad_kernel_count(), 1);
-    const RadKernelInfo* ka = find_kernel("attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
-    REQUIRE(ka != nullptr);
-    CHECK(std::strcmp(ka->op, "attn_paged_gate_had_quant") == 0);
-    CHECK_EQ(ka->domain, (int)RAD_DOMAIN_DEVICE);
-    CHECK_EQ(ka->priority, (int)R4D_PRIO_QWEN4_PREFILL);
-    CHECK(ka->launch != nullptr);
-    CHECK(ka->scratch != nullptr);
-    CHECK(ka->opd_shape != nullptr);
-    CHECK_EQ(rad_kernel_concurrent(0), 1);
-    CHECK_EQ(rad_kernel_chain(0), 0);
-    CHECK_EQ(rad_kernel_collective(0), 0);
+    CHECK_EQ(rad_kernel_count(), 2);
+    const char* names[2] = {
+        "attn_qsa_pair_ghq_h256_gqa8_bs4_i8",
+        "attn_qsa_quad_ghq_h256_gqa4_bs4_i8",
+    };
+    for (int i = 0; i < 2; ++i) {
+        const RadKernelInfo* ka = find_kernel(names[i]);
+        REQUIRE(ka != nullptr);
+        CHECK(std::strcmp(ka->op, "attn_paged_gate_had_quant") == 0);
+        CHECK_EQ(ka->domain, (int)RAD_DOMAIN_DEVICE);
+        CHECK_EQ(ka->priority, (int)R4D_PRIO_QWEN4_PREFILL);
+        CHECK(ka->launch != nullptr);
+        CHECK(ka->scratch != nullptr);
+        CHECK(ka->opd_shape != nullptr);
+        CHECK_EQ(rad_kernel_concurrent(i), 1);
+        CHECK_EQ(rad_kernel_chain(i), 0);
+        CHECK_EQ(rad_kernel_collective(i), 0);
+    }
 }
 
 TEST(opd_shape_works) {
@@ -105,6 +111,22 @@ TEST(opd_shape_works) {
     CHECK_EQ(r4d_shape_attn_qsa_ghq(pa, 9, 9, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
     CHECK_EQ(d.shape[0], 1024LL);
+    CHECK_EQ(d.shape[1], 256LL);
+
+    /* TP4 shape (gqa=4, n_head=4, kv_heads=1) */
+    RadParam p4[] = {
+        p_int("q_len", 1), p_int("head_dim", 256), p_int("gqa", 4), p_int("block_size", 4),
+        p_int("n_head", 4), p_int("max_seqs", 64), p_int("max_ctx", 2048), p_int("group", 128),
+        p_str("q_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_attn_qsa_ghq(p4, 9, 0, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 64LL);
+    CHECK_EQ(d.shape[1], 4LL);
+    CHECK_EQ(d.shape[2], 256LL);
+    CHECK_EQ(r4d_shape_attn_qsa_ghq(p4, 9, 1, &d), RAD_OK);
+    CHECK_EQ(d.shape[1], 1LL);
+    CHECK_EQ(r4d_shape_attn_qsa_ghq(p4, 9, 9, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 256LL);
     CHECK_EQ(d.shape[1], 256LL);
 }
 

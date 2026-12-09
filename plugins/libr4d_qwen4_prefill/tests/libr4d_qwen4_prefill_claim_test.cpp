@@ -46,9 +46,10 @@ void claims(const std::string& so) {
           std::strcmp(info->name, "libr4d_qwen4_prefill") == 0, "name == libr4d_qwen4_prefill");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(sc_fn != nullptr && sc_fn() == 1, "rad_kernel_schema_count == 1");
-    check(kc_fn != nullptr && kc_fn() == 1, "rad_kernel_count == 1");
+    check(kc_fn != nullptr && kc_fn() == 2, "rad_kernel_count == 2");
 
-    bool saw_attn = false;
+    bool saw_gqa8 = false;
+    bool saw_gqa4 = false;
     if (ka_fn && kc_fn && chn_fn && conc_fn && coll_fn) {
         for (int i = 0; i < kc_fn(); ++i) {
             const RadKernelInfo* k = ka_fn(i);
@@ -61,18 +62,31 @@ void claims(const std::string& so) {
             check(coll_fn(i) == 0, "rad_kernel_collective == 0");
             check(k->priority == 250, "priority == 250");
             if (std::strcmp(k->name, "attn_qsa_pair_ghq_h256_gqa8_bs4_i8") == 0) {
-                saw_attn = true;
+                saw_gqa8 = true;
                 RadParam ps[] = {
-                    RAD_INT("n_head", 16), RAD_INT("max_seqs", 8192), RAD_INT("max_ctx", 40960),
+                    RAD_INT("n_head", 16), RAD_INT("gqa", 8),
+                    RAD_INT("max_seqs", 8192), RAD_INT("max_ctx", 40960),
                 };
-                RadArgs a{ nullptr, 0, ps, 3, nullptr, 0 };
+                RadArgs a{ nullptr, 0, ps, 4, nullptr, 0 };
                 const int64_t sb = k->scratch(&a);
                 check(sb > 0 && sb <= 18LL * 1024LL * 1024LL,
-                      "attn scratch bounded to <= 18 MiB even at max_seqs=8192");
+                      "gqa8 scratch bounded to <= 18 MiB even at max_seqs=8192");
+            }
+            if (std::strcmp(k->name, "attn_qsa_quad_ghq_h256_gqa4_bs4_i8") == 0) {
+                saw_gqa4 = true;
+                RadParam ps[] = {
+                    RAD_INT("n_head", 4), RAD_INT("gqa", 4),
+                    RAD_INT("max_seqs", 8192), RAD_INT("max_ctx", 40960),
+                };
+                RadArgs a{ nullptr, 0, ps, 4, nullptr, 0 };
+                const int64_t sb = k->scratch(&a);
+                check(sb > 0 && sb <= 18LL * 1024LL * 1024LL,
+                      "gqa4 scratch bounded to <= 18 MiB even at max_seqs=8192");
             }
         }
     }
-    check(saw_attn, "saw attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
+    check(saw_gqa8, "saw attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
+    check(saw_gqa4, "saw attn_qsa_quad_ghq_h256_gqa4_bs4_i8");
     dlclose(h);
 }
 
