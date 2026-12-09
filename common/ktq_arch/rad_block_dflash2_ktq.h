@@ -1746,7 +1746,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
 
     Dflash2::Config dc{};
     dc.short_block = o.short_block ? 1 : 0;
-    dc.prefetch    = o.prefetch;
+    dc.prefetch    = ctx->weight_prefetch_off ? 0 : o.prefetch;
     dc.n_taps      = o.n_taps;
     dc.block       = ctx->max_spec + 1;
     const long long trained = o.trained_blk > 0

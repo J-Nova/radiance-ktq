@@ -51,7 +51,9 @@ __device__ __forceinline__ void qsa_score_h16_body(
                    : ((VPL & 1) == 0 && (bk_ld & 1) == 0) ? 2 : 1;
     const int m0 = (int)blockIdx.y * kQT;
 
-    for (int m = m0; m < m0 + kQT; ) {
+    if (nseq <= 0) return;
+    const int cu0 = cu[0];
+    for (int m = m0 < cu0 ? cu0 : m0; m < m0 + kQT; ) {
         if (threadIdx.x == 0) sh_seq = -1;
         __syncthreads();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)

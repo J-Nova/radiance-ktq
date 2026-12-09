@@ -9,7 +9,7 @@
 #ifndef RAD_QSA_KTQ_H
 #define RAD_QSA_KTQ_H
 
-#include <arch/rad_qsa.h>
+#include "rad_qsa.h"
 #include "ktq_fuse.h"
 
 namespace qwen4exp_ktq {
