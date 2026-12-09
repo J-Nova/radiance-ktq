@@ -3046,6 +3046,7 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
               m.layers[1].ffn_next_gather);
         CHECK(has_op(fb, "ar_hc_write_read"));
         CHECK(has_op(fb, "ar_gather_hc_write_read"));
+        CHECK(!has_op(fb, "moe_ktq_down_gather"));
     }
 
     /* KTQ_FUSE_HC_JUNCTION=0 disables all fused HyperConn junctions cleanly. */
