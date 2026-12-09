@@ -2,6 +2,32 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.8.0-r0.6.5 (2026-12-10)
+
+> **Upgrade note (Radiance `v2.8.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.8.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.8.0-r0.6.5-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).
+
+### Added
+- **4-bit per-group affine PLE n-gram table support in `qwen4_ktq` (PR #234):**
+  - Added `embed_lookup_planes` support in `plugins/qwen4_ktq/rad_block_ple.h` for per-group affine PLE encodings (`u4`/`i4`/`u8`/`i8` codes + per-group scale + optional LUT, e.g. `w4nl` `group=32` `scale=bf16`), keeping existing BF16 and global FP8 E4M3 PLE containers unchanged.
+  - Cuts `Qwen4-35B-A3B` PLE n-gram table size from `19.07 GiB` (FP8 E4M3) to `10.73 GiB` (`-8.34 GiB` pinned host RAM and `.rad` disk size for 32 GB RAM hosts).
+  - Live RDNA 4 verified on `stilldeadcode/radiance:2.8.0` (`eval160_v2` `KL mean = 0.02252`, `Top-1 = 94.47%`; `wikitext-2-raw-v1` `KL mean = 0.04245`, `Top-1 = 91.72%`; 1x R9700 262K serving smoke) with host unit test coverage (`qwen4exp_ple_4bit_planes_declare_and_step`).
+- **Phase 1 CPU CI expansion (PR #233, Closes #223):**
+  - Enabled `lint_repo.py --privacy`, `CHANGELOG.md` structure/duplicate validation (`validate_ci_configs.py`), and `release_notes_draft.py` dry-run ASCII checks in `.forgejo/workflows/ci.yml`.
+  - Expanded `host-build` to a GCC + Clang dual-compiler matrix (`31` host CTests per compiler) with `ccache`, test-only host `*_schema_probe` modules diffed against stock Radiance `v2.8.0` `libref.so` via `rad-schemas` (`0 disagree`), and 11 isolated `HIP=OFF` per-plugin builds.
+
+### Verified
+- **Live R9700 (`stilldeadcode/radiance:2.8.0`, `230 W`) milestone gates closed:**
+  - `#89` (`Qwen4-35B-A3B` `m594` + rotated `i8` `fwht128` DFlash2, `num-speculative-tokens: 7`): clean `TP4` startup across all 4 ranks (`10.68 GiB/card`, `0` `DenseQ::span` errors), `287.2 tok/s` aggregate greedy decode (peak `397.3 tok/s`), exact next-token parity across `TP1`/`TP2`/`TP4` (`2K/8K/16K/32K/64K`).
+  - `#152` (`KTQI_MOE_H_A8=1` vs `0` on Qwen4 `m594` TP2): 100% exact SHA-256 greedy parity across decode, speculative verify, and `2K`/`8K`/`32K` prefill; steady speed flat (`-1.2%` to `+0.6%`, remains opt-in default `0`).
+  - `#171` (Protected BF16 outlier experts in `MoeQKTQ`): TP1 + TP2 live RDNA 4 smoke and 1-variable KLD A/B verified (`m650-i8a8h` and `m325`, `eval160_v2` and `wikitext-2-raw-v1`, 38 protected BF16 experts).
+  - `#222` (Standardized power-of-two `Qwen4-35B-A3B` prefill ladder + `--profile-ops` on `v2.8.0`): `TP2` `12,310.6` (`2K`), `12,407.2` (`16K`), `12,244.6` (`32K`), `12,073.7` (`64K`), `11,824.6 tok/s` (`128K`); `TP4` `10,982.4` (`2K`) to `10,453.0 tok/s` (`64K`).
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.8.0` SDK (Plugin ABI 49, `gfx1201`):**
+  - `239/239` targets, `35/35` host unit and ABI 49 claim tests (`77/77` Python tool tests), `11/11` isolated per-plugin `Release` builds PASS, `rad-schemas` `381` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,453` chained kernels (`1,363` keep `s_dcache_inv`, `90` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `1,880` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,712`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`10` examples, `2` workflows, `21` recipes, `CHANGELOG.md`), and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `37` unique `gfx1201` objects, `3,062/3,062` kernels decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42)
+
 ## ktq-2.8.0-r0.6.4 (2026-12-09)
 
 > **Upgrade note (Radiance `v2.8.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.8.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.8.0-r0.6.4-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins, including new `kernels/libr4d_qwen4_prefill.so`).

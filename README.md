@@ -34,7 +34,7 @@ See the [Plugin and Model Maturity Policy](CONTRIBUTING.md#plugin-and-model-matu
 | Model Family | Models and Hugging Face | Status Today / 1.0 Aim | Plugins Used |
 |---|---|---|---|
 | **Core KTQ Runtime** | All KTQ / legacy EXL3-V3 containers (`ktqi` dense + MoE, `ktqi_rerank`, `embed_ktqi`/`embed_tq`, `ktqquant`) | Tier 1 -> Tier 1 | `ktqi.so`, `ktqquant.so` |
-| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2/TP4 with DFlash2, native MTP, lossless FP8 PLE in RAM, BF16 Vision/Video, `libr4d_qwen4_prefill.so`, and `libr4d_qwen4moe.so`) | Tier 1 (HF release in progress) -> Tier 1 | `qwen4_ktq.so` (`qwen4moe`), `libr4d_qwen4_prefill.so`, `libr4d_qwen4moe.so`, `ktqi.so` |
+| **Qwen 4 MoE (`Qwen4-35B-A3B` + DFlash2)** | `Qwen/Qwen4-35B-A3B` (live RDNA 4 TP1/TP2/TP4 with DFlash2, native MTP, FP8 or 4-bit per-group affine PLE in RAM, BF16 Vision/Video, `libr4d_qwen4_prefill.so`, and `libr4d_qwen4moe.so`) | Tier 1 (HF release in progress) -> Tier 1 | `qwen4_ktq.so` (`qwen4moe`), `libr4d_qwen4_prefill.so`, `libr4d_qwen4moe.so`, `ktqi.so` |
 | **Qwen 3.8 Dense / 27B / Ornith 9B** | [Hero422/qwen3.8-27b-exl3-v3-rad](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [keptn/ornith-1.5-9b-exl3](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5 / 3.6 / 3.8 dense | Tier 1 (Published) -> Tier 1 | `qwen35_ktq.so` (`qwen35`), `ktqi.so` |
 | **Gemma 4 Dense / Edge** | [keptn/gemma4-31b-exl3](https://huggingface.co/keptn/gemma4-31b-exl3), [keptn/gemma4-12b-exl3](https://huggingface.co/keptn/gemma4-12b-exl3), Gemma 4 E4B, [keptn/nemotron-3.5-bolt-e4b-exl3](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | Tier 1 (Published) -> Tier 1 | `gemma4_ktq.so` (dense/edge), `ktqi.so` |
 

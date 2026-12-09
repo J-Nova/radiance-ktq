@@ -219,17 +219,17 @@ Build-time tips for ROCm/HIP (`gfx1201`) builds:
 Package built `.so` plugins into a drop-in release tarball with `<pkg>.tar.gz.sha256`:
 
 ```bash
-bash tools/package_release.sh <radiance-home-overlay> ktq-2.8.0-r0.6.4 linux-x86_64-gfx1201 <out-dir>
+bash tools/package_release.sh <radiance-home-overlay> ktq-2.8.0-r0.6.5 linux-x86_64-gfx1201 <out-dir>
 ```
 
 Or run the automated end-to-end release pipeline (`verify_oot.sh` -> `package_release.sh` -> `smoke_docker_oot.sh --tarball` -> contributor attribution and release notes draft via `release_notes_draft.py`, without pushing tags or publishing):
 
 ```bash
 # Dry-run on CPU (prints planned commands and release notes preview)
-bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.4
+bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.5
 
 # Full build, verify, package, and Docker smoke run
-bash tools/release_oot.sh --version ktq-2.8.0-r0.6.4 --prefix <sdk-prefix> --work-dir <work-dir>
+bash tools/release_oot.sh --version ktq-2.8.0-r0.6.5 --prefix <sdk-prefix> --work-dir <work-dir>
 ```
 
 Run the CPU CI config, workflow, and recipe checks locally:
