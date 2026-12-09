@@ -75,7 +75,7 @@ Mark breaking or config-migration changes with `!` after the scope (for example,
 
 ### Scopes
 Use the plugin or top-level area name:
-`ktqi`, `ktqquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
+`ktqi`, `ktqquant`, `hyv4flash`, `libr4d_hy4flash`, `libr4d_bailing`, `ricursive_ktq`, `libr4d_ricursive`, `qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `docker`, `tools`, `examples`, `docs`, `release`, `repo`.
 
 ## Required Verification Before Merging
 

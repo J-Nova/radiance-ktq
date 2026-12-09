@@ -254,6 +254,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 "kernels/libr4d_hy4flash.so",
                 "kernels/libr4d_ricursive.so",
                 "kernels/libr4d_qwen4moe.so",
+                "kernels/libr4d_qwen4_prefill.so",
                 "kernels/libr4d_bailing.so",
                 "quantizers/ktqquant.so",
                 "architectures/qwen35_ktq.so",

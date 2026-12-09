@@ -13,9 +13,9 @@
 #     keeps the full table resident in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
-#   - Prepend `libr4d_qwen4moe` ahead of `libr4d` to enable OOT Qwen4 lossless fusions
-#     (BF16-HC, DFlash2, QSA) and 16-head QSA dense support while falling back to stock
-#     Radiance v2.6.0 `libr4d` for all other ops.
+#   - Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of `libr4d` to enable the RDNA 4
+#     zero-LDS paired-row sparse QSA prefill kernel and OOT Qwen4 lossless BF16-HC / 16-head
+#     QSA deltas while falling back to stock Radiance v2.7.0 `libr4d` for all other ops.
 #   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
 #     faster than `wht6` at n_embd=2048).
 #   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
@@ -23,7 +23,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
 
 models:
   qwen4-35b-a3b-ktq:

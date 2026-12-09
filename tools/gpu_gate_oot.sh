@@ -4,7 +4,7 @@
 # gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq.
 #
 # Orchestrates:
-#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe, libr4d_bailing)
+#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe, libr4d_qwen4_prefill, libr4d_bailing)
 #   2. tools/chain_scalar_audit_oot.py --check (in --suite full when compile_commands.json is present)
 #   3. tools/smoke_docker_oot.sh (optional, when --home or --tarball is provided)
 #   4. tools/gpu_check_chaining_matrix.sh --skip-ctest-gpu (optional, when --model and --home are provided)
@@ -49,7 +49,7 @@ DRY_RUN=0
 WRITE_DRY_REPORT=0
 
 # Quick GPU ctest filter: fast kernel correctness checks (~1-2 min). Full runs all -L gpu tests.
-QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*|libr4d_bailing_.*gpu.*)$'
+QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*|libr4d_qwen4_prefill_.*gpu.*|libr4d_bailing_.*gpu.*)$'
 
 usage() {
   cat <<'EOF'
@@ -650,7 +650,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] reports: json=${JSON_OUT} md=${MD_OUT}"
 fi
 
-# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe + libr4d_bailing)
+# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe + libr4d_qwen4_prefill + libr4d_bailing)
 if [ "$SKIP_CTEST_GPU" -eq 1 ]; then
   skip_stage "ctest_gpu_${SUITE}" "skipped via --skip-ctest-gpu"
 else
