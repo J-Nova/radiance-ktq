@@ -1144,7 +1144,7 @@ extern int rad_kernel_reference(int i);
 extern int rad_kernel_chain(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
-    int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1;
+    int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, dg = -1;
     const int n = rad_kernel_count();
     check(n == 19, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
@@ -1164,6 +1164,7 @@ static void test_row_flags(void) {
         if (!strcmp(name, "ktqi_moe_up")) up = i;
         if (!strcmp(name, "ktqi_moe_gate_up_mod4")) u4 = i;
         if (!strcmp(name, "ktqi_moe_down_mod4")) d4 = i;
+        if (!strcmp(name, "ktqi_moe_down_gather")) dg = i;
     }
     check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rad_kernel_chain bounds");
     {
@@ -1172,16 +1173,16 @@ static void test_row_flags(void) {
         check(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED,
               "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(u == 8 && d == 9 && up == 10 && u4 == 11 && d4 == 12,
-          "the device MoE rows sit at table indices 8..12");
+    check(u == 8 && d == 9 && up == 10 && u4 == 11 && d4 == 12 && dg == 13,
+          "the device MoE rows sit at table indices 8..13");
     check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up) &&
-              rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4),
+              rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4) && rad_kernel_concurrent(dg),
           "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(13) && !rad_kernel_concurrent(14) && !rad_kernel_concurrent(15) &&
-              !rad_kernel_concurrent(16) && !rad_kernel_concurrent(17),
+    check(!rad_kernel_concurrent(14) && !rad_kernel_concurrent(15) && !rad_kernel_concurrent(16) &&
+              !rad_kernel_concurrent(17) && !rad_kernel_concurrent(18),
           "the host MoE references stay ordered");
-    check(rad_kernel_reference(13) && rad_kernel_reference(14) && rad_kernel_reference(15) &&
-              rad_kernel_reference(16) && rad_kernel_reference(17),
+    check(rad_kernel_reference(14) && rad_kernel_reference(15) && rad_kernel_reference(16) &&
+              rad_kernel_reference(17) && rad_kernel_reference(18),
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {

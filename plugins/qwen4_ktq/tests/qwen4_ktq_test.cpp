@@ -3521,7 +3521,8 @@ TEST(qwen4exp_prefill_span_pass_step) {
 
         const RadCtx c = run_prefill(fb, 8192);
         CHECK_EQ(count_issued(c, fb, "moe_ktq_gate_up"), 16);
-        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 16);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down_gather"), 16);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 0);
         CHECK_EQ(count_issued(c, fb, "qsa_score"), 4);
         CHECK_EQ(count_issued(c, fb, "qsa_select"), 4);
     }
@@ -3545,7 +3546,8 @@ TEST(qwen4exp_prefill_span_pass_step) {
 
         const RadCtx c = run_prefill(fb, 8192);
         CHECK_EQ(count_issued(c, fb, "moe_ktq_gate_up"), 4);
-        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 4);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down_gather"), 4);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 0);
         CHECK_EQ(count_issued(c, fb, "qsa_score"), 4);
         CHECK_EQ(count_issued(c, fb, "qsa_select"), 4);
 
