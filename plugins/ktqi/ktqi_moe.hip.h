@@ -1448,10 +1448,10 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     if (need > smem) smem = need;
   }
   int dng = 1;
-  if (!gate_up && !up && decode && !can_dot) {
+  if (!gate_up && !up && decode && !can_dot && ncb >= 20) {
     const int64_t total_wgs = (int64_t)ncb * a->max_units;
-    if (ncb >= 8 && total_wgs >= 1024) dng = 4;
-    else if (ncb >= 4 && total_wgs >= 512) dng = 2;
+    if (total_wgs >= 1024) dng = 4;
+    else if (total_wgs >= 512) dng = 2;
   }
   const dim3 grid1((unsigned)ncb, (unsigned)a->max_units, 1u);
   const dim3 grid_dn((unsigned)((ncb + dng - 1) / dng), (unsigned)a->max_units, 1u);

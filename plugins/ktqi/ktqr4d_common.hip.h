@@ -304,23 +304,37 @@ static __device__ __forceinline__ Planes planes_of(const G& p, int e) {
   // Ktqr4dGemm, KtqiGemm, or KtqiMoe as its first parameter, with cls[] at byte offset 0 of the kernarg segment.
   Planes q;
   constexpr int kMaxCls = (int)(sizeof(p.cls) / sizeof(p.cls[0]));
-  int c = 0, j = e;
-  if constexpr (kMaxCls > 1) {
+  if constexpr (kMaxCls == 1) {
+    const Ktqr4dCls& C = p.cls[0];
+    q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, e);
+    q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, e);
+    q.suh1 = C.suh1 ? (const _Float16*)entry_at(C.suh1, C.suh1_s0, e) : q.suh;
+    q.svh = (const _Float16*)entry_at(C.svh, C.svh_s0, e);
+    q.dn_suh = p.h_rot && C.dn_suh ? (const _Float16*)entry_at(C.dn_suh, C.dn_suh_s0, e) : nullptr;
+    q.rows = C.rows;
+    q.cols = C.cols;
+    return q;
+  } else {
     const int nc = p.n_class;
-    c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
-    j = (nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e);
+    const int c = (nc == 4) ? (e & 3) : (nc == 2 ? (e & 1) : 0);
+    const int j = __builtin_amdgcn_readfirstlane((nc == 4) ? (e >> 2) : (nc == 2 ? (e >> 1) : e));
+    const KargKtqr4dCls& C = ktqi_karg_cls<G>(__builtin_amdgcn_readfirstlane(c));
+    const uint32_t cs0 = (uint32_t)__builtin_amdgcn_readfirstlane((int)C.codes_s0);
+    const uint32_t ss0 = (uint32_t)__builtin_amdgcn_readfirstlane((int)C.suh_s0);
+    const uint32_t s10 = (uint32_t)__builtin_amdgcn_readfirstlane((int)C.suh1_s0);
+    const uint32_t vs0 = (uint32_t)__builtin_amdgcn_readfirstlane((int)C.svh_s0);
+    const uint32_t ds0 = (uint32_t)__builtin_amdgcn_readfirstlane((int)C.dn_suh_s0);
+    q.codes = (const unsigned*)entry_at(ktqi_uniform_ptr(C.codes), cs0, j);
+    q.suh = (const _Float16*)entry_at(ktqi_uniform_ptr(C.suh), ss0, j);
+    const void* s1 = ktqi_uniform_ptr(C.suh1);
+    q.suh1 = s1 ? (const _Float16*)entry_at(s1, s10, j) : q.suh;
+    q.svh = (const _Float16*)entry_at(ktqi_uniform_ptr(C.svh), vs0, j);
+    const void* dn = ktqi_uniform_ptr(C.dn_suh);
+    q.dn_suh = p.h_rot && dn ? (const _Float16*)entry_at(dn, ds0, j) : nullptr;
+    q.rows = __builtin_amdgcn_readfirstlane(C.rows);
+    q.cols = __builtin_amdgcn_readfirstlane(C.cols);
+    return q;
   }
-  const KargKtqr4dCls& C = ktqi_karg_cls<G>(__builtin_amdgcn_readfirstlane(c));
-  q.codes = (const unsigned*)entry_at(C.codes, C.codes_s0, j);
-  q.suh = (const _Float16*)entry_at(C.suh, C.suh_s0, j);
-  const void* s1 = C.suh1;
-  q.suh1 = s1 ? (const _Float16*)entry_at(s1, C.suh1_s0, j) : q.suh;
-  q.svh = (const _Float16*)entry_at(C.svh, C.svh_s0, j);
-  const void* dn = C.dn_suh;
-  q.dn_suh = p.h_rot && dn ? (const _Float16*)entry_at(dn, C.dn_suh_s0, j) : nullptr;
-  q.rows = C.rows;
-  q.cols = C.cols;
-  return q;
 }
 
 // LDS split-K: the partials of waves ksplit > 0 through LDS into the ksplit-0 waves, summed in wave order

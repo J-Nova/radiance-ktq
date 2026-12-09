@@ -1805,6 +1805,8 @@ static void test_moe_qwen4_dispatch(void) {
     extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
     extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
     extern int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill);
+    extern int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert,
+                                                  int is_prefill);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
@@ -1829,21 +1831,24 @@ static void test_moe_qwen4_dispatch(void) {
     unsetenv("KTQI_MOE_KSN");
     ktqi_moe_env_reload();
 
-    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to F16 WMMA for W_moe <= 512. */
+    /* 1. moe_auto_pick: low per-expert density (T <= 2 * n_expert) routes to F16 WMMA for W_moe <= 512 when
+     * hidden < 2560 (Qwen4 / Hy4); large hidden >= 2560 (Ling / DeepSeek-V4.1) switches to I8 from T >= 96. */
     const int64_t q4_ws[] = { 512, 256, 128 };
     for (int wi = 0; wi < 3; ++wi) {
         check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 8, 256) == KTQI_MOE_MODE_F16,
               "R: Qwen4 M=1 (T=8, ne=256) picks F16");
         check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 64, 256) == KTQI_MOE_MODE_F16,
               "R: Qwen4 M=8 (T=64, ne=256) picks F16");
-        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 96, 256) == KTQI_MOE_MODE_I8,
-              "R: Qwen4 T=96 (ne=256) picks I8");
-        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256) == KTQI_MOE_MODE_I8,
-              "R: Qwen4 M=24 (T=192, ne=256) picks I8");
-        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256) == KTQI_MOE_MODE_I8,
-              "R: Qwen4 M=64 (T=512, ne=256) picks I8");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 192, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=24 (T=192, ne=256, hidden=2048) stays F16");
+        check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 512, 256) == KTQI_MOE_MODE_F16,
+              "R: Qwen4 M=64 (T=512, ne=256, hidden=2048) stays F16");
         check(ktqi_moe_auto_pick_for_test(q4_ws[wi], 1024, 256) == KTQI_MOE_MODE_I8,
               "R: Qwen4 M=128 (T=1024, ne=256) picks I8");
+        check(ktqi_moe_auto_pick_hidden_for_test(q4_ws[wi], 4096, 64, 256, 0) == KTQI_MOE_MODE_F16,
+              "R: hidden=4096 W<=512 T=64 (< 96) stays F16");
+        check(ktqi_moe_auto_pick_hidden_for_test(q4_ws[wi], 4096, 96, 256, 0) == KTQI_MOE_MODE_I8,
+              "R: hidden=4096 W<=512 T=96 (>= 96) picks I8");
     }
     /* High density small-expert at T >= 128 picks I8; T < 128 stays F16. */
     check(ktqi_moe_auto_pick_for_test(256, 32, 8) == KTQI_MOE_MODE_F16,
@@ -1858,11 +1863,13 @@ static void test_moe_qwen4_dispatch(void) {
           "R: W=1536 dense T=1024 picks I8");
     check(ktqi_moe_auto_pick_for_test(1536, 256, 32) == KTQI_MOE_MODE_F16,
           "R: W=1536 mid-T dense (T=256, ne=32) stays F16");
-    /* 1b. 512-expert MoE: W_moe <= 512 uses F16 below T=96 and I8 from T >= 96; W_moe > 512 keeps AUTO on decode. */
-    check(ktqi_moe_auto_pick_form_for_test(384, 64, 512, 0) == KTQI_MOE_MODE_F16,
-          "R: 512-expert decode T=64 (< 96, W=384, is_prefill=0) keeps F16");
-    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_I8,
-          "R: 512-expert decode M=64 (T=512 >= 96, W=384, is_prefill=0) picks I8");
+    /* 1b. 512-expert MoE: Ling (hidden=2560) switches at T >= 96; hidden=2048 stays F16 on decode, I8 on prefill. */
+    check(ktqi_moe_auto_pick_hidden_for_test(384, 2560, 64, 512, 0) == KTQI_MOE_MODE_F16,
+          "R: Ling 512-expert decode T=64 (< 96, W=384, hidden=2560) keeps F16");
+    check(ktqi_moe_auto_pick_hidden_for_test(384, 2560, 96, 512, 0) == KTQI_MOE_MODE_I8,
+          "R: Ling 512-expert decode T=96 (>= 96, W=384, hidden=2560) picks I8");
+    check(ktqi_moe_auto_pick_form_for_test(384, 64 * 8, 512, 0) == KTQI_MOE_MODE_F16,
+          "R: 512-expert decode M=64 (T=512, W=384, hidden=2048, is_prefill=0) keeps F16");
     check(ktqi_moe_auto_pick_form_for_test(768, 64 * 8, 512, 0) == KTQI_MOE_MODE_AUTO,
           "R: 512-expert decode M=64 (T=512, W=768, is_prefill=0) keeps AUTO");
     check(ktqi_moe_auto_pick_form_for_test(384, 65 * 8, 512, 1) == KTQI_MOE_MODE_I8,
@@ -1900,19 +1907,20 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_form_rw_exp_for_test(17 * 8, 8, 64, 1) == 16 * KTQI_MOE_GU_MT,
           "R: ne=64 rows=17 -> prefill gu rw");
 
-    /* 3. Decode K-split slice selection for Qwen4 TP4 (ncb=1), TP2 (ncb=2), TP1 (ncb=4), K=2048 (nkb=16). */
-    check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 8, "R: Qwen4 TP4 b=1 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 8, "R: Qwen4 TP4 b=2 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 8, "R: Qwen4 TP4 b=4 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 8, "R: Qwen4 TP4 b=8 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 8, "R: Qwen4 TP2 b=1 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 8, "R: Qwen4 TP2 b=2 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 8, "R: Qwen4 TP2 b=4 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 8, "R: Qwen4 TP1 b=1 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 8, "R: Qwen4 TP1 b=2 -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(4, 32, 2048) == 4, "R: Qwen4 TP1 b=4 (128 wgs) -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(4, 64, 2048) == 2, "R: Qwen4 TP1 b=8 (256 wgs) -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(4, 128, 2048) == 1, "R: Qwen4 TP1 b=16 (512 wgs) -> ksn=1");
+    /* 3. Decode K-split slice selection: Qwen4 (K=2048, nkb=16) keeps ksn=4/2/1; Ling/DS4.1 (K=4096, nkb=32) gets ksn=8. */
+    check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 4, "R: Qwen4 TP4 b=1 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 4, "R: Qwen4 TP4 b=2 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 2, "R: Qwen4 TP4 b=4 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 1, "R: Qwen4 TP4 b=8 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 4, "R: Qwen4 TP2 b=1 -> ksn=4");
+    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 2, "R: Qwen4 TP2 b=2 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 1, "R: Qwen4 TP2 b=4 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 2, "R: Qwen4 TP1 b=1 -> ksn=2");
+    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 1, "R: Qwen4 TP1 b=2 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(6, 8, 2560) == 8, "R: Ling TP2 b=1 (48 wgs, K=2560) -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(3, 8, 2560) == 8, "R: Ling W384 TP2 b=1 (24 wgs, K=2560) -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(3, 16, 2560) == 8, "R: Ling W384 TP2 b=2 (48 wgs, K=2560) -> ksn=8");
+    check(ktqi_moe_ks_slices_for_test(6, 16, 2560) == 1, "R: Ling TP2 b=2 (96 wgs, K=2560) -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
     setenv("KTQI_MOE_KSN", "1", 1);
     ktqi_moe_env_reload();

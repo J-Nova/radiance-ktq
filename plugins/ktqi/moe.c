@@ -101,27 +101,25 @@ static int moe_mode(void) { return moe_env()->mode; }
 static int moe_i8_wide(void) { return moe_env()->i8_wide; }
 static int moe_h_a8(void) { return moe_env()->h_a8; }
 
-/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, T, n_expert, is_prefill), independent of gate_up and rate m.
- * Narrow experts (W_moe <= 512, ncb <= 4): use F16 WMMA (moe_pass with fused decode rotate128 + deterministic
- * K-split) for T < 96, which skips gate_up/down moe_prep and avoids int8 activation quantization error on
- * decode/verify, and switch to I8 from T >= 96.
- * Wider experts (W_moe > 512, ncb >= 6): on the decode form (!is_prefill, rw == 16) at low per-expert row density
- * (T <= KTQI_MOE_DOT_ROWS * n_expert), keep AUTO/dot_run so decode does not repeat rotate128 >= 6x per token;
- * on the prefill form (is_prefill != 0, rw > 16) or above that density, allow I8 at T >= 128 (W_moe < 1024) or
- * T >= 512 (W_moe >= 1024). Keeping the choice independent of gate_up and m ensures gate_up/up and down pick
- * the same mode on mixed-rate layers. */
-static int moe_auto_pick(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill) {
-    if (W_moe <= 512)
+/* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, hidden, T, n_expert, is_prefill), independent of gate_up and m.
+ * Narrow experts with large hidden (W_moe <= 512 && hidden >= 2560, e.g. Ling / DeepSeek-V4.1): use F16 WMMA below
+ * T = 96 and switch to I8 from T >= 96 (-17%..-21% on Ling M=16..64 and -368 MiB/card arena scratch).
+ * Smaller hidden (hidden < 2560, e.g. Qwen4 / Hy4) and wider experts (W_moe > 512): on the decode form (!is_prefill)
+ * at low per-expert density (T <= KTQI_MOE_DOT_ROWS * n_expert), use F16 WMMA for W_moe <= 512 (keeps down h_rot=1
+ * zero-prep fast) and AUTO/dot_run for W_moe > 512; on the prefill form (is_prefill != 0) or above that density, allow
+ * I8 at T >= 128 (W_moe < 1024) or T >= 512 (W_moe >= 1024). */
+static int moe_auto_pick(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert, int is_prefill) {
+    if (W_moe <= 512 && hidden >= 2560)
         return T >= 96 ? KTQI_MOE_MODE_I8 : KTQI_MOE_MODE_F16;
     if (!is_prefill && T <= (int64_t)KTQI_MOE_DOT_ROWS * n_expert)
-        return KTQI_MOE_MODE_AUTO;
+        return W_moe <= 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_AUTO;
     if (W_moe >= 1024) return T < 512 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
 
-/* Decode K-split slice count (1, 2, or 4) for gate_up/up moe_pass/dot_run when grid.x * max_units < 64.
- * Requires >= 2 128-K blocks per slice and bounds total split workgroups to KTQI_MOE_KS_MAX_WGS.
- * Optional KTQI_MOE_KSN=0|1|2|4 overrides the heuristic for benchmarking. */
+/* Decode K-split slice count (1, 2, 4, or 8) for gate_up/up moe_pass/dot_run.
+ * ksn = 8 requires nkb >= 20 (K >= 2560, e.g. Ling / DeepSeek-V4.1) so M=1..2 gain without regressing K <= 2048
+ * shapes (Qwen4 / Hy4). Optional KTQI_MOE_KSN=0|1|2|4|8 overrides for benchmarking. */
 static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
     const KtqiMoeEnv* env = moe_env();
     const int64_t nkb = K / 128;
@@ -134,9 +132,9 @@ static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
         return 1;
     }
     if (base_wgs >= KTQI_MOE_KS_MAX_WGS) return 1;
-    if (base_wgs <= 64 && nkb >= 16) return 8;
-    if (base_wgs <= 128 && nkb >= 8) return 4;
-    if (base_wgs <= 256) return 2;
+    if (base_wgs <= 48 && nkb >= 20) return 8;
+    if (base_wgs <= 16 && nkb >= 8) return 4;
+    if (base_wgs <= 32) return 2;
     return 1;
 }
 
@@ -154,10 +152,13 @@ int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, in
     return form_rw(T, top_k, n_expert, gate_up);
 }
 int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert) {
-    return moe_auto_pick(W_moe, T, n_expert, 0);
+    return moe_auto_pick(W_moe, 2048, T, n_expert, 0);
 }
 int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill) {
-    return moe_auto_pick(W_moe, T, n_expert, is_prefill);
+    return moe_auto_pick(W_moe, 2048, T, n_expert, is_prefill);
+}
+int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert, int is_prefill) {
+    return moe_auto_pick(W_moe, hidden, T, n_expert, is_prefill);
 }
 int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
     return moe_ks_slices(ncb, max_units, K);
@@ -184,8 +185,9 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4;
     const int64_t mats = is_gu ? 2 : 1;
     const int64_t W_moe = is_gu ? g->N / 2 : (g->op == KTQI_MOE_UP ? g->N : g->K);
+    const int64_t hidden = is_dn ? g->N : g->K;
     if (mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) {
-        int64_t T_f16 = 95;
+        const int64_t T_f16 = hidden >= 2560 ? 95 : (int64_t)KTQI_MOE_DOT_ROWS * g->n_expert;
         const int64_t t_eff = T < T_f16 ? T : T_f16;
         const int64_t f16_b = (is_dn && g->h_rot) ? 0 : ((t_eff * mats * g->K * 2 + 255) / 256 * 256);
         const int64_t i8_b = (T * mats * KTQI_A8_ROW_BYTES(g->K) + 255) / 256 * 256;
@@ -316,9 +318,10 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     }
     const int raw_mode = moe_mode();
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
+    const int64_t hidden = is_dn ? g.N : g.K;
     int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
     const int is_prefill = rw != 16;
-    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, T, g.n_expert, is_prefill) : raw_mode;
+    const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
     /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for_exp's rows to an expert on average
