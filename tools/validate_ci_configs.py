@@ -11,6 +11,7 @@ Validates:
 
 import glob
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -396,6 +397,46 @@ def validate_recipe_file(path: Path) -> list[str]:
     return errors
 
 
+CHANGELOG_VERSION_RE = re.compile(
+    r"^##\s+(?:(Unreleased)|((?:ktq|exl3)-\d+\.\d+\.\d+-r\d+(?:\.\d+)*)\s+\((\d{4}-\d{2}-\d{2})\))\s*$"
+)
+
+
+def validate_changelog(path: Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"{path}: cannot read changelog: {exc}"]
+
+    lines = text.splitlines()
+    if not any(line.strip() == "# Changelog" for line in lines[:5]):
+        errors.append(f"{path}: missing '# Changelog' top-level heading")
+
+    seen: set[str] = set()
+    releases = 0
+    for no, line in enumerate(lines, 1):
+        if not line.startswith("## "):
+            continue
+        m = CHANGELOG_VERSION_RE.match(line)
+        if not m:
+            errors.append(
+                f"{path}:{no}: malformed release heading {line!r} "
+                "(expected '## ktq-<ver>-r<rel> (YYYY-MM-DD)' or '## Unreleased')"
+            )
+            continue
+        key = m.group(1) or m.group(2)
+        if key in seen:
+            errors.append(f"{path}:{no}: duplicate changelog heading for {key!r}")
+        seen.add(key)
+        if m.group(2):
+            releases += 1
+
+    if releases == 0:
+        errors.append(f"{path}: no versioned release headings found")
+    return errors
+
+
 def main(argv: list[str]) -> int:
     root = Path(argv[1]).resolve() if len(argv) > 1 else REPO_ROOT
     errors: list[str] = []
@@ -436,6 +477,14 @@ def main(argv: list[str]) -> int:
             errors.extend(errs)
         else:
             print(f"RECIPE OK: {path.relative_to(root)}")
+
+    changelog_path = root / "CHANGELOG.md"
+    if changelog_path.is_file():
+        errs = validate_changelog(changelog_path)
+        if errs:
+            errors.extend(errs)
+        else:
+            print(f"CHANGELOG OK: {changelog_path.relative_to(root)}")
 
     if errors:
         for err in errors:

@@ -231,6 +231,21 @@ amdhsa.kernels:
             self.assertTrue(any("must precede 'libr4d'" in e for e in errs), errs)
             self.assertTrue(any("placeholder path" in e for e in errs), errs)
 
+    def test_validate_changelog_format_and_duplicates(self) -> None:
+        self.assertEqual(vcc.validate_changelog(REPO_ROOT / "CHANGELOG.md"), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "CHANGELOG.md"
+            p.write_text(
+                "# Changelog\n\n"
+                "## ktq-2.8.0-r0.6.4 (2026-12-09)\n\n- Entry\n\n"
+                "## ktq-2.8.0-r0.6.4 (2026-12-09)\n\n- Dup\n\n"
+                "## Bad Heading\n",
+                encoding="utf-8",
+            )
+            errs = vcc.validate_changelog(p)
+            self.assertTrue(any("duplicate changelog heading" in e for e in errs), errs)
+            self.assertTrue(any("malformed release heading" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

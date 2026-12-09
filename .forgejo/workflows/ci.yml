@@ -8,7 +8,7 @@ on:
 
 jobs:
   checks:
-    name: Unit Tests, Script Syntax, Dry-Runs, and Config/Recipe Validation
+    name: Unit Tests, Script Syntax, Dry-Runs, Privacy Lint, and Config/Recipe Validation
     runs-on: codeberg-tiny
     steps:
       - name: Checkout repository
@@ -28,26 +28,55 @@ jobs:
       - name: Dry-run OOT smoke, release, and GPU gate scripts
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
-          bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.4-ci
+          bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.5-ci
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
           python3 -B tools/bench_oot.py micro --dry-run
           python3 -B tools/bench_oot.py serving --dry-run
 
-      - name: Validate example YAML configs, workflows, and KTQ recipes
+      - name: Validate example YAML configs, workflows, KTQ recipes, and CHANGELOG.md
         run: |
           python3 -B -c 'import yaml' 2>/dev/null || \
             python3 -m pip install --quiet --break-system-packages pyyaml
           python3 -B tools/validate_ci_configs.py
 
-      - name: Lint Markdown, ASCII hygiene, and script syntax
+      - name: Validate release_notes_draft.py dry-run
         run: |
-          python3 -B tools/lint_repo.py
+          python3 -B tools/release_notes_draft.py \
+            --version ktq-2.8.0-r0.6.5-ci \
+            --out /tmp/release-notes-ci.md
+          python3 -B -c '
+          from pathlib import Path
+          text = Path("/tmp/release-notes-ci.md").read_text(encoding="utf-8")
+          assert "# ktq-2.8.0-r0.6.5-ci" in text, "missing version heading"
+          assert "## Contributors" in text, "missing Contributors section"
+          bad = [ch for ch in text if ord(ch) > 127]
+          assert not bad, f"non-ASCII characters in release notes draft: {bad[:10]!r}"
+          print(f"RELEASE NOTES DRAFT OK: {len(text.splitlines())} lines, pure ASCII")
+          '
+
+      - name: Lint Markdown, ASCII hygiene, privacy, and script syntax
+        run: |
+          python3 -B tools/lint_repo.py --privacy
 
   host-build:
-    name: Host Build and CTest (Radiance v2.8.0 ABI 49, HIP=OFF)
+    name: Host Build and CTest (${{ matrix.name }}, Radiance v2.8.0 ABI 49, HIP=OFF)
     runs-on: codeberg-medium
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+            pkg: g++
+            run_extra: "true"
+          - name: clang
+            cc: clang
+            cxx: clang++
+            pkg: clang
+            run_extra: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,24 +85,26 @@ jobs:
 
       - name: Ensure C++ build toolchain is installed
         run: |
-          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v ${{ matrix.cxx }} >/dev/null 2>&1; then
             if command -v sudo >/dev/null 2>&1; then
               sudo apt-get update -qq
-              sudo apt-get install -y -qq --no-install-recommends cmake ninja-build g++
+              sudo apt-get install -y -qq --no-install-recommends cmake ninja-build ${{ matrix.pkg }}
             else
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends cmake ninja-build g++
+              apt-get install -y -qq --no-install-recommends cmake ninja-build ${{ matrix.pkg }}
             fi
           fi
           python3 -B -c 'import yaml' 2>/dev/null || \
             python3 -m pip install --quiet --break-system-packages pyyaml
           cmake --version
-          g++ --version | head -n 1
+          ${{ matrix.cxx }} --version | head -n 1
 
       - name: Stage Radiance v2.8.0 ABI 49 header-only SDK
         run: |
           git clone --depth 1 --branch v2.8.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DRAD_WITH_HIP=OFF \
             -DRAD_BUILD_TESTS=OFF \
             -DCMAKE_INSTALL_PREFIX=/tmp/radiance-sdk
@@ -93,10 +124,59 @@ jobs:
         run: |
           cmake -S . -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
-            -DKTQ_BUILD_HIP=OFF
+            -DKTQ_BUILD_HIP=OFF \
+            -DKTQ_BUILD_BAILING_KERNELS=ON \
+            -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON
           cmake --build build-host -j"$(nproc)"
 
       - name: Run host CTests
         run: |
           ctest --test-dir build-host -L host --output-on-failure -j"$(nproc)"
+
+      - name: Validate OOT kernel op schemas against stock Radiance v2.8.0 via rad-schemas
+        if: matrix.run_extra == 'true'
+        run: |
+          cmake --build /tmp/radiance-cfg --target rad-schemas libref -j"$(nproc)"
+          /tmp/radiance-cfg/bin/rad-schemas build-host/plugins/ktqi/ktqi_schema_probe.so > /tmp/oot-schemas.txt
+          grep -E 'ktqi_|moe_ktq_|embed_ktqi|embed_tq' /tmp/oot-schemas.txt
+          /tmp/radiance-cfg/bin/rad-schemas \
+            build-host/plugins/ktqi/ktqi_schema_probe.so \
+            build-host/plugins/libr4d_bailing/libr4d_bailing_schema_probe.so \
+            build-host/plugins/libr4d_qwen4moe/libr4d_qwen4moe_schema_probe.so \
+            build-host/plugins/libr4d_qwen4_prefill/libr4d_qwen4_prefill_schema_probe.so \
+            build-host/plugins/libr4d_ricursive/libr4d_ricursive_schema_probe.so \
+            /tmp/radiance-cfg/radiance_home/kernels/libref.so | tee /tmp/rad-schemas-diff.txt
+          grep -q "0 disagree" /tmp/rad-schemas-diff.txt
+
+      - name: Run isolated HIP=OFF per-plugin builds and host CTests
+        if: matrix.run_extra == 'true'
+        run: |
+          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS; do
+            echo "=== Isolated HIP=OFF build: KTQ_BUILD_${p}=ON ==="
+            PB="/tmp/build-only-${p}"
+            rm -rf "$PB"
+            cmake -S . -B "$PB" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+              -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+              -DCMAKE_PREFIX_PATH=/tmp/radiance-sdk \
+              -DKTQ_BUILD_HIP=OFF \
+              -DKTQ_BUILD_KERNELS=OFF \
+              -DKTQ_BUILD_QUANT=OFF \
+              -DKTQ_BUILD_QWEN35=OFF \
+              -DKTQ_BUILD_GEMMA4=OFF \
+              -DKTQ_BUILD_BAILING=OFF \
+              -DKTQ_BUILD_BAILING_KERNELS=OFF \
+              -DKTQ_BUILD_NEMOTRONH=OFF \
+              -DKTQ_BUILD_HY4=OFF \
+              -DKTQ_BUILD_RICURSIVE=OFF \
+              -DKTQ_BUILD_QWEN4=OFF \
+              -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
+              "-DKTQ_BUILD_${p}=ON"
+            cmake --build "$PB" -j"$(nproc)"
+            ctest --test-dir "$PB" -L host --output-on-failure -j"$(nproc)"
+            rm -rf "$PB"
+          done

@@ -64,6 +64,18 @@ if(KTQ_BUILD_TESTS)
   endif()
   add_test(NAME libr4d_bailing_host_test COMMAND libr4d_bailing_host_test)
   set_tests_properties(libr4d_bailing_host_test PROPERTIES LABELS "host;unit;fast")
+
+  add_library(libr4d_bailing_schema_probe MODULE
+    tests/libr4d_bailing_schema_probe.cpp
+    r4d_rows.cpp
+    r4d_shapes.cpp
+  )
+  set_target_properties(libr4d_bailing_schema_probe PROPERTIES PREFIX "")
+  target_include_directories(libr4d_bailing_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(libr4d_bailing_schema_probe PRIVATE radiance::abi)
+  if(R4D_BAILING_LIBM)
+    target_link_libraries(libr4d_bailing_schema_probe PRIVATE ${R4D_BAILING_LIBM})
+  endif()
 endif()
 
 if(R4D_BUILD_HIP)

@@ -111,6 +111,18 @@ if(KTQ_BUILD_TESTS)
   target_link_libraries(ktqi_moe_schema_test PRIVATE ktq_import_headers)
   add_test(NAME ktqi_moe_schema_test COMMAND ktqi_moe_schema_test)
   set_tests_properties(ktqi_moe_schema_test PROPERTIES LABELS "host;unit;fast")
+
+  add_library(ktqi_schema_probe MODULE
+    tests/ktqi_schema_probe.c
+    $<TARGET_OBJECTS:ktq_embed_host>
+    $<TARGET_OBJECTS:ktq_import_c>
+  )
+  set_target_properties(ktqi_schema_probe PROPERTIES PREFIX "" C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  target_include_directories(ktqi_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(ktqi_schema_probe PRIVATE ktq_import_headers)
+  if(KTQI_LIBM)
+    target_link_libraries(ktqi_schema_probe PRIVATE ${KTQI_LIBM})
+  endif()
 endif()
 
 if(KTQ_OOT_HIP)
