@@ -193,8 +193,22 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
         const int64_t i8_b = (T * mats * KTQI_A8_ROW_BYTES(g->K) + 255) / 256 * 256;
         return f16_b > i8_b ? f16_b : i8_b;
     }
-    if (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT)
+    if (mode == KTQI_MOE_MODE_DOT)
         return (T * mats * KTQI_MAD_ROW_BYTES(g->K) + 255) / 256 * 256;
+    if (mode == KTQI_MOE_MODE_AUTO) {
+        /* AUTO only uses dot_run when T <= KTQI_MOE_DOT_ROWS * n_expert and f16 when T < f16_cap; larger
+         * passes always resolve to I8 (KTQI_A8_ROW_BYTES), avoiding a 4x dot_run over-reservation at high M. */
+        const int64_t t_dot = (int64_t)KTQI_MOE_DOT_ROWS * g->n_expert;
+        const int64_t td = T < t_dot ? T : t_dot;
+        const int64_t f16_cap = W_moe >= 1024 ? 512 : 128;
+        const int64_t tf = T < f16_cap ? T : f16_cap;
+        const int64_t b_dot = td * mats * KTQI_MAD_ROW_BYTES(g->K);
+        const int64_t b_f16 = (is_dn && g->h_rot) ? 0 : tf * mats * g->K * 2;
+        const int64_t b_i8 = T * mats * KTQI_A8_ROW_BYTES(g->K);
+        int64_t b = b_i8 > b_dot ? b_i8 : b_dot;
+        if (b_f16 > b) b = b_f16;
+        return (b + 255) / 256 * 256;
+    }
     if (mode == KTQI_MOE_MODE_I8)
         return (T * mats * KTQI_A8_ROW_BYTES(g->K) + 255) / 256 * 256;
     if (mode == KTQI_MOE_MODE_F16 && is_dn && g->h_rot) return 0;

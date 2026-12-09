@@ -306,6 +306,45 @@ static __device__ __forceinline__ void ktqi_moe_prep_body(const KtqiMoe& q, floa
     const gu8 xb = (gu8)ktqi_uniform_ptr(p.x);
     const gi32 sorted = (gi32)ktqi_uniform_ptr(p.sorted);
     unsigned char* const xr_base = (unsigned char*)ktqi_uniform_ptr(p.xr);
+    if constexpr (USE_I8 && ROT && MATS == 2) {
+      if (!do_dot && nrows >= 8) {
+        for (int bi = wave; bi < nrows; bi += 256 / WAVE32) {
+          const int row = rc + bi;
+          const int bt = __builtin_amdgcn_readfirstlane(sorted[row]);
+          unsigned char* const rb0 = xr_base + (size_t)row * q.xr_stride;
+          unsigned char* const rb1 = rb0 + RB;
+          if (bt < 0) {
+            for (int kb = 0; kb < nkb; kb++) {
+              *(unsigned*)(rb0 + (size_t)(kb * 128 + 4 * lane)) = 0u;
+              *(unsigned*)(rb1 + (size_t)(kb * 128 + 4 * lane)) = 0u;
+              if (lane == 0) {
+                ((float*)(rb0 + (size_t)K))[kb] = 0.0f;
+                ((float*)(rb1 + (size_t)K))[kb] = 0.0f;
+              }
+            }
+            continue;
+          }
+          const int xrow = TOK_X ? (int)min(moe_slot_token((uint32_t)bt, q.inv_k), (uint32_t)(p.n_tok - 1)) : row;
+          const gu8 xrow_p = xb + (size_t)xrow * p.x_pitch * 2;
+          v2u xv = *(gv2)(xrow_p + (size_t)(4 * lane) * 2);
+          for (int kb = 0; kb < nkb; kb++) {
+            const v2u xv_cur = xv;
+            if (kb + 1 < nkb) xv = *(gv2)(xrow_p + (size_t)((kb + 1) * 128 + 4 * lane) * 2);
+            const v2u sv0 = *(gv2)((gu8)(const unsigned char*)w.suh + (size_t)(kb * 128 + 4 * lane) * 2);
+            const v2u sv1 = *(gv2)((gu8)(const unsigned char*)w.suh1 + (size_t)(kb * 128 + 4 * lane) * 2);
+            const v2u v0 = rotate128_math(xv_cur, sv0, p.x_bf16 == 0, lane);
+            const float m0 = wave_max(amax4(v0));
+            *(unsigned*)(rb0 + (size_t)(kb * 128 + 4 * lane)) = quant4(v0, ktqi_a8_inv(m0));
+            if (lane == 0) ((float*)(rb0 + (size_t)K))[kb] = ktqi_a8_scale(m0);
+            const v2u v1 = rotate128_math(xv_cur, sv1, p.x_bf16 == 0, lane);
+            const float m1 = wave_max(amax4(v1));
+            *(unsigned*)(rb1 + (size_t)(kb * 128 + 4 * lane)) = quant4(v1, ktqi_a8_inv(m1));
+            if (lane == 0) ((float*)(rb1 + (size_t)K))[kb] = ktqi_a8_scale(m1);
+          }
+        }
+        return;
+      }
+    }
     for (int t = wave; t < tasks; t += 256 / WAVE32) {
       const int bi = t / per_row;
       const int rem = t - bi * per_row;
