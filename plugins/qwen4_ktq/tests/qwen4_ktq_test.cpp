@@ -3369,4 +3369,178 @@ TEST(qwen4_dense_mtp_260_q2_coupling) {
     TEST_HEAD_I8 = 0;
 }
 
+/* Prefill-span and --prefill-span-pass step support (Ref: #222).
+ * Verifies:
+ *   1. Default 2048 deployment keeps span_on=false, pass_step=false, moecfg.rows=2048.
+ *   2. Spanned 8192 (max_mixed_tok=2048, span_pass_step=0) keeps piece-sized HC/QSA buffers
+ *      (read_rows=2048, plane_rows=2048) and runs 4 MoE passes per layer at T=8192.
+ *   3. Spanned 8192 with span_pass_step=1 widens moecfg.rows to 8192 (1 MoE pass per layer
+ *      at T=8192) while keeping HC/QSA buffers bounded at 2048 rows and QSA score windowed. */
+TEST(qwen4exp_prefill_span_pass_step) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 0;
+    TEST_DENSE_KTQ     = 0;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 1;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("layer_types", "linear_attention linear_attention linear_attention full_attention");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("norm_topk_prob", "1");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "2");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ngram_size", "3");
+    mv.add("ple_num_heads_per_ngram", "4");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "2");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("eos_token_id", "2");
+
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    auto count_issued = [](const RadCtx& c, const RadBuilder& fb, const char* op) {
+        int n = 0;
+        for (const auto& rec : c.issues) {
+            if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == op) ++n;
+        }
+        return n;
+    };
+
+    auto run_prefill = [&](RadBuilder& fb, int T) {
+        RadCtx dc{};
+        dc.b = &fb;
+        dc.rank = 0;
+        dc.world = 1;
+        dc.slot_base = 0;
+        std::vector<int32_t> tids((size_t)T, 1), pos((size_t)T, 0), slots((size_t)T, 0);
+        for (int i = 0; i < T; ++i) { pos[i] = i; slots[i] = i; }
+        int32_t cu[2] = { 0, T }, cl[1] = { T }, sq[1] = { T };
+        std::vector<int32_t> bt((size_t)(T / 4 + 4), 0);
+        int32_t sidx[1] = { 0 }, oids[1] = { T - 1 }, nacc[1] = { 0 };
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(i + 1);
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = (int32_t)bt.size();
+            kb.seqused = sq;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.phase = RAD_PHASE_PREFILL; b.n_tok = T; b.n_seq = 1; b.n_out = 1;
+        b.max_q_len = T; b.max_ctx_len = T;
+        b.token_ids = tids.data(); b.positions = pos.data();
+        b.cu_seqlens = cu; b.ctx_lens = cl; b.num_accepted = nacc; b.out_ids = oids;
+        b.kv = kvb.data(); b.n_kv_groups = (int)kvb.size();
+        qwen4exp_ktq::step(&dc, &b);
+        CHECK(dc.step_fail.empty());
+        return dc;
+    };
+
+    /* 1. Default non-spanned 2048 deployment. */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 2048;
+        ctx.max_mixed_tok = 2048;
+        ctx.span_pass_step = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(!m.span_on && !m.pass_step);
+        CHECK_EQ(m.moecfg.rows, (int64_t)2048);
+        CHECK_EQ(m.hccfg.read_rows, (int64_t)0);
+        CHECK_EQ(m.qsacfg.plane_rows, (int64_t)0);
+        CHECK_EQ(m.b_pipe_cu, (rad_buf)0);
+    }
+
+    /* 2. Spanned 8192 without --prefill-span-pass step (4 MoE passes per layer). */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.span_pass_step = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.span_on && !m.pass_step);
+        CHECK_EQ(m.piece_rows, (int64_t)2048);
+        CHECK_EQ(m.moecfg.rows, (int64_t)2048);
+        CHECK_EQ(m.hccfg.read_rows, (int64_t)2048);
+        CHECK_EQ(m.qsacfg.plane_rows, (int64_t)2048);
+        CHECK(m.b_pipe_cu != 0);
+
+        const RadCtx c = run_prefill(fb, 8192);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_gate_up"), 16);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 16);
+        CHECK_EQ(count_issued(c, fb, "qsa_score"), 4);
+        CHECK_EQ(count_issued(c, fb, "qsa_select"), 4);
+    }
+
+    /* 3. Spanned 8192 with --prefill-span-pass step (1 MoE pass per layer, 4x expert reuse). */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 8192;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.span_pass_step = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.span_on && m.pass_step);
+        CHECK_EQ(m.piece_rows, (int64_t)2048);
+        CHECK_EQ(m.moecfg.rows, (int64_t)8192);
+        CHECK_EQ(m.hccfg.read_rows, (int64_t)2048);
+        CHECK_EQ(m.qsacfg.plane_rows, (int64_t)2048);
+        CHECK(m.b_pipe_cu != 0);
+
+        const RadCtx c = run_prefill(fb, 8192);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_gate_up"), 4);
+        CHECK_EQ(count_issued(c, fb, "moe_ktq_down"), 4);
+        CHECK_EQ(count_issued(c, fb, "qsa_score"), 4);
+        CHECK_EQ(count_issued(c, fb, "qsa_select"), 4);
+
+        /* Shape probe inherits span_on and pass_step cleanly. */
+        RadBuilder fb_probe;
+        RadBuildCtx pctx = ctx;
+        pctx.max_tok = 2048;
+        pctx.shape_probe = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb_probe, &meta, &pctx), RAD_OK);
+    }
+
+    TEST_TRUNK_I8 = 0;
+    TEST_HEAD_I8  = 0;
+}
+
 RAD_TEST_MAIN()

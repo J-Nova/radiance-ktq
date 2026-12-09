@@ -37,6 +37,7 @@
 #include <vector>
 
 #include <arch/rad_arch.h>
+#include <rad_device.h>
 #include <rad_prefill_split.h>
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
@@ -271,6 +272,12 @@ struct Model {
     bool              media = false;
     bool              have_mtp = false;
     bool              have_df = false;
+    bool              span_on = false;
+    bool              pass_step = false;
+    int64_t           piece_rows = 0;
+    rad_buf           b_pipe_cu = 0;
+    int32_t*          pipe_cu_h = nullptr;
+    bool              pipe_cu_tried = false;
 
     rad_kvgroup kv_full     = 0;
     rad_kvgroup kv_state    = 0;
@@ -906,6 +913,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     KtqKernelOptsScope kopts_scope(&kopts);
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    if (!ctx->shape_probe && m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
     m = Model{};
     struct ProbeReset {
         Model* pm;
@@ -1404,9 +1412,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Working buffers. */
     const int64_t T  = g.max_tok;
+    m.piece_rows     = g.max_tok < 2048 ? g.max_tok : 2048;
+    if (ctx->shape_probe) {
+        m.span_on   = g_model[rad_build_slot(ctx)].span_on;
+        m.pass_step = g_model[rad_build_slot(ctx)].pass_step;
+    } else {
+        m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
+                    g.max_tok > m.piece_rows;
 #if !QWEN4_KTQ_DENSE
+        m.pass_step = ctx->span_pass_step != 0 && m.span_on;
+        if (ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
+            rad_note(b, "--prefill-span-pass step: routed pass stays one checkpoint interval "
+                        "(this deployment has no step wider than an interval)");
+        if (m.pass_step && g.rank == 0)
+            rad_note(b, "%s: --prefill-span-pass step: routed MoE pass widened to %lld rows "
+                        "(piece %lld)", QWEN4_KTQ_ARCH_ID, (long long)g.max_tok,
+                     (long long)m.piece_rows);
+#endif
+    }
+#if !QWEN4_KTQ_DENSE
+    if (m.pass_step) m.moecfg.rows = g.max_tok;
     const int64_t ER = m.moecfg.rows * m.moecfg.top_k;
 #endif
+    if (m.span_on) {
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        if (!m.b_pipe_cu) return RAD_E_INVAL;
+        m.hccfg.read_rows = m.piece_rows;
+    }
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
     const int64_t conv_dim = m.gcfg.conv_dim();
@@ -1501,7 +1533,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 ? decl_b(b, nm.f("qsa_bpos"), RAD_I32, {m.qsacfg.max_work, 3})
                 : decl_b(b, nm.f("qsa_bpos"), RAD_I32, {m.qsacfg.max_work});
             m.qsaw.nc    = decl_b(b, nm.f("qsa_nc"),    RAD_I32, {g.max_seqs});
-            m.qsaw.score = decl_b(b, nm.f("qsa_score"), RAD_F32, {T, m.qsacfg.max_blocks});
+            const int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
+                                         ? m.piece_rows : T;
+            m.qsacfg.plane_rows = qsa_rows < T ? qsa_rows : 0;
+            m.qsaw.score = decl_b(b, nm.f("qsa_score"), RAD_F32, {qsa_rows, m.qsacfg.max_blocks});
             m.qsaw.sel   = decl_b(b, nm.f("qsa_sel"),   RAD_I32, {T, m.qsacfg.topk + 1});
             m.qsaw.nsel  = decl_b(b, nm.f("qsa_nsel"),  RAD_I32, {T});
             m.qsaw.sequ  = decl_b(b, nm.f("qsa_sequ"),  RAD_I32, {T});
@@ -2338,6 +2373,31 @@ struct QsaSide {
     static void at(void* u, int) { static_cast<QsaSide*>(u)->one(); }
 };
 
+/* Window bounds {0, piece_rows, T} for QSA score windowing under --prefill-span. */
+static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
+    if (!m.b_pipe_cu) return nullptr;
+    if (!m.pipe_cu_tried) {
+        m.pipe_cu_tried = true;
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.pipe_cu_h) {
+            m.pipe_cu_h[0] = 0;
+            m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+        } else if (m.g.rank == 0) {
+            std::fprintf(stderr, "radiance: %s: no pinned host memory for prefill-span window "
+                                 "bounds\n", QWEN4_KTQ_ARCH_ID);
+        }
+    }
+    if (!m.pipe_cu_h) return nullptr;
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
+        const RadStream s = rad_stream(c);
+        if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
+            rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+    }
+    return d;
+}
+
 static void step(RadCtx* c, const RadBatch* batch) {
     Model& m = g_model[rad_slot(c)];
     const Geom& g = m.g;
@@ -2363,6 +2423,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #if !QWEN4_KTQ_DENSE
         for (const PleEntry& pe : m.ples) pe.ple.hint_ids(c, batch);
 #endif
+        m.mtp.qsa_win_cu = pipe_bounds(c, batch, m);
         m.mtp.step(c, batch);
 #if !QWEN4_KTQ_DENSE
         for (const PleEntry& pe : m.ples) pe.ple.hint_fetch(c, batch);
@@ -2382,6 +2443,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
+    const int32_t* pcu = pipe_bounds(c, batch, m);
     bool qsa_first = true;
     bool mix_read_done = false;
     const bool no_ckpt_cut = (batch->ckpt_cut <= 0 || batch->ckpt_cut >= T);
@@ -2420,7 +2482,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     l.attn.step(c, batch, !l.hc_mix.takes_ar(T), &so);
                     sd.flush();
                 } else {
-                    l.qsa.step(c, m.a_x, batch, nullptr, use, qsa_first);
+                    l.qsa.step(c, m.a_x, batch, pcu, use, qsa_first);
                     l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
                 }
                 qsa_first = false;
