@@ -319,8 +319,8 @@ def run_lint(
             set(md_files)
             | set(collect([
                 "NOTICE",
-                "examples/*.yaml",
-                "examples/*.yml",
+                "examples/**/*.yaml",
+                "examples/**/*.yml",
                 ".gitea/**/*.yml",
                 ".forgejo/workflows/*.yml",
                 "install.sh",

@@ -50,6 +50,42 @@ All notable changes to `radiance-ktq` are documented in this file.
 
 Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.7.0-r0.6.3...ktq-2.8.0-r0.6.4
 
+## ktq-2.7.0-r0.6.3-exp-pp2xtp2 (2026-12-09)
+
+> **Experimental Pre-Release (PP2xTP2 on Radiance `v2.7.0` / Plugin ABI 49):** Built from branch `r2.7.0/pp2xtp2` on top of `ktq-2.7.0-r0.6.3`. When `RADIANCE_PIPE_STAGE` is unset, all `13` OOT plugins behave identically to stable `ktq-2.7.0-r0.6.3` on unmodified `stilldeadcode/radiance:2.7.0`. Live two-stage `PP2xTP2` serving (`RADIANCE_PIPE_STAGE=0/2` and `1/2`) requires a patched `hugypufy/radiance:pp2xtp2` (`v2.7.0`) core build with `PipeTokens::kDraft = 16`, serial drafter relay, Stage-0 coupling guard, and `pipe_remote_drafter` (`batch split ON`).
+
+### Added
+- **Shared out-of-tree pipeline relay (`common/ktq_arch/rad_pipe_relay.h`, #176):**
+  - Derived from `hugypufy/radiance` (`pp2xtp2` branch) with credit to `@hugypufy` and `@CyberMonkey`.
+  - Adds `PipeStageConfig` (`0/2`, `1/2`, plus unit-test `start:end` range syntax), packed multi-tensor Stage-0 drafter tap layout, serialized `PipeRelay::open`, bounded waits, clean helper-thread shutdown, and host unit test suite `pipe_relay_test`.
+- **PP2xTP2 support across four KTQ architecture plugins (#177, #178, #179, #180):**
+  - `qwen4_ktq` (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` / `qwen4exp`): splits trunk layers across Stage 0 (`0..19` / `0..23`) and Stage 1 (`20..39` / `24..47`), declares owned-only KV groups, runs BF16 vision tower on Stage 0 only, and supports both DFlash2 (`num-speculative-tokens: 15`) and native serial MTP (`num-speculative-tokens: 6`, `draft-coupling: on`) on Stage 1.
+  - `gemma4_ktq` (`Gemma 4 31B` Dense and `Gemma 4 26B-A4B` MoE): splits layers (`0..29`/`30..59` and `0..14`/`15..29`), packs Stage-0 DFlash taps `[1, 6, 11]` on 26B-A4B, runs full depth-15 DFlash1 and depth-6 serial assistant head on Stage 1, and explicitly rejects `E2B`/`E4B` (`num_kv_shared_layers > 0`) with `RAD_E_UNSUPPORTED`.
+  - `ricursive_ktq` (`Ripple-65B-Preview`, 80 layers): splits `0..39`/`40..79`, packs Stage-0 DFlash2 taps `[1, 20, 39]`, seeds `value_residual` locally on Stage 1, and supports full depth-15 DFlash2.
+  - `bailing_ktq` (`Ling-3.0-flash-Sante`, `LingSante-3.1-air-VL`, `Ling-3.2-air`, 42 layers): splits `0..20`/`21..41`, closes Stage-0 exit residual in place before `pipe_produce(b_x)`, keeps BF16 vision tower on Stage 0, and runs native serial MTP (`draft-coupling: on`) on Stage 1.
+- **Docs and serving examples (`docs/PP2XTP2.md`, `examples/pp2xtp2/`):**
+  - Added Stage 0 and Stage 1 example YAMLs for all five model families (`qwen4-35b-a3b`, `gemma4-26b-a4b`, `gemma4-31b`, `ripple-65b`, `ling-air-vl`) and extended `tools/validate_ci_configs.py` to validate nested `examples/` directories recursively.
+
+### Verified
+- Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.7.0` SDK (Plugin ABI 49, `gfx1201`): `211/211` targets, `34/34` host unit and ABI 49 claim tests (including `pipe_relay_test`, `qwen4_ktq_test`, `gemma4_ktq_test`, `ricursive_ktq_test`, `bailing_ktq_test`, and `76/76` Python tool tests), `10/10` isolated per-plugin `Release` builds PASS, `rad-schemas` `381` shared / `0` disagree, `chain_scalar_audit_oot.py --check` `1,377` chained kernels (`1,287` keep `s_dcache_inv`, `90` skip it, `0` bad), `spill_audit_oot.py --check --check-scratch` `1,698` kernels across all 4 pure OOT kernel plugins (`0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`20` examples, `2` workflows, `21` recipes), and `tools/lint_repo.py` (`0` errors) PASS.
+- RDNA 4 binary ISA audit (`radisa` `run.sh`) across all `5` compiled `gfx1201` kernel libraries (`ktqi.so`, `libr4d_bailing.so`, `libr4d_qwen4moe.so`, `libr4d_ricursive.so`, `libr4d_hy4flash.so`): `36` unique `gfx1201` objects, `2,880/2,880` kernels fully decoded (`100.0%`, `55,222,160` bytes), `0` ISA errors.
+- Drop-in tarball packaging (`tools/package_release.sh`) and offline Docker smoke (`tools/smoke_docker_oot.sh --tarball`) PASS against both unmodified `stilldeadcode/radiance:2.7.0` and patched `pp2xtp2` (`v2.7.0`, `kDraft=16`, `batch split ON`) core images (default uid and `--user 1000:1000`, `13` OOT plugins active, stock retained, `381` shared / `0` disagree).
+- Live 4x RDNA 4 (`300 W` cap, `TP4` vs. `PP2xTP2` with `batch split ON`, greedy parity + BetterBench prefill `2k..64k` + concurrency):
+  - **Qwen4-35B-A3B KTQ-v1 `m594` (`DFlash2 15`, `6/6` exact parity):** `c=8` `689.3` vs. `612.0 tok/s` (`+12.6%`), `c=32` `1,042.3` vs. `972.4 tok/s` (`+7.2%`, TTFT p50 `85.0` vs. `247.9 ms` `-66%`), `pp16k/32k/64k` `19,168 / 20,681 / 21,556 tok/s` (`+83% / +99% / +108%` vs. `TP4`).
+  - **Qwen4-35B-A3B KTQ-v1 `m594` (`MTP 6` + `draft-coupling: on`):** `c=32` `1,488.8` vs. `1,559.8 tok/s` (TTFT p50 `65.8` vs. `120.7 ms` `-46%`), `pp16k/32k/64k` `19,017 / 20,456 / 21,246 tok/s` (`+82% / +97% / +106%` vs. `TP4`).
+  - **Gemma 4 26B-A4B `K4` (`DFlash1 15`):** `c=8` `1,090.4` vs. `1,037.2 tok/s` (`+5.1%`, TTFT `96.2` vs. `130.0 ms`), `c=32` `1,665.5` vs. `1,660.1 tok/s` (TTFT `205.5` vs. `304.1 ms` `-32%`), `pp16k/32k/64k` `16,427 / 16,077 / 13,874 tok/s` (`+37% / +41% / +35%` vs. `TP4`).
+  - **Gemma 4 31B Dense `K4` (`MTP 6`):** `c=32` `1,158.9` vs. `1,203.4 tok/s` (per-req `60.4` vs. `55.9 tok/s`, TTFT `349.8` vs. `431.6 ms` `-19%`), `pp16k/32k/64k` `5,892 / 5,583 / 4,666 tok/s` (`+30% / +32% / +27%` vs. `TP4`).
+  - **Ripple-65B-Preview KTQ-v1 `m410` (`DFlash2 15`, `6/6` exact parity):** `c=32` `214.3` vs. `209.3 tok/s` (`+2.4%`, TTFT `484.5` vs. `1,272.1 ms` `-62%`), `pp16k/32k/64k` `1,869 / 1,939 / 1,883 tok/s` (`+3% / +11% / +16%` vs. `TP4`).
+  - **LingSante-3.1-air-VL `K4.0-v` (Vision on Stage 0, no MTP):** `c=8` `494.6` vs. `526.1 tok/s` (`32/32` OK), `pp8k/16k/32k/64k` `9,493 / 10,687 / 10,946 / 10,313 tok/s` (`+26% / +44% / +52% / +52%` vs. `TP4`).
+  - **Ling-3.0-flash-Sante `m350-a8` (`MTP 3` + `draft-coupling: on`, `a8g128`):** `c=8` `660.6` vs. `744.8 tok/s` (`32/32` OK), `pp8k/16k/32k/64k` `9,351 / 9,181 / 7,492 / 5,164 tok/s` (`+21% / +26% / +16% / -4%` vs. `TP4`).
+
+### Contributors
+- [@hugypufy](https://codeberg.org/hugypufy): upstream `hugypufy/radiance` (`pp2xtp2` branch) core scheduler, `PipeTokens`, and `PipeRelay` prototype that `common/ktq_arch/rad_pipe_relay.h` derives from.
+- [@CyberMonkey](https://codeberg.org/CyberMonkey): `pp2xtp2` pipeline-parallelism design and relay collaboration on `hugypufy/radiance`.
+- [@keptn42](https://codeberg.org/keptn42): out-of-tree `rad_pipe_relay.h` port and hardening (#176), `qwen4_ktq` (#177), `gemma4_ktq` (#178), `ricursive_ktq` (#179), and `bailing_ktq` PP2xTP2 support, `v2.7.0` core patches (`kDraft=16`, serial drafter relay, Stage-0 coupling guard, `pipe_remote_drafter` / `batch split ON`, #216), 4x RDNA 4 verification, docs, and packaging (#180).
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.7.0-r0.6.3...ktq-2.7.0-r0.6.3-exp-pp2xtp2
+
 ## ktq-2.7.0-r0.6.3 (2026-12-08)
 
 > **Upgrade note (Radiance `v2.7.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.7.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.7.0-r0.6.3-linux-x86_64-gfx1201.tar.gz` tarballs (`13` OOT plugins, including new `kernels/libr4d_bailing.so`).
