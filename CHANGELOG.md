@@ -2,6 +2,54 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.8.0-r0.6.4 (2026-12-09)
+
+> **Upgrade note (Radiance `v2.8.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.8.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.8.0-r0.6.4-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins, including new `kernels/libr4d_qwen4_prefill.so`).
+
+### Added
+- **`libr4d_qwen4_prefill.so` zero-LDS RDNA 4 sparse QSA prefill plugin (PR #226):**
+  - Added standalone RDNA 4 (`gfx1201`) kernel plugin `plugins/libr4d_qwen4_prefill` implementing zero-LDS `BQ=2` (`gqa=8`, TP1/TP2) and `BQ=4` (`gqa=4`, TP4) sparse QSA `attn_paged_gate_had_quant` with symmetric lockstep block-table merge, `global_load_tr_b128` transposed int8 V loads, and fused sigmoid gate + FWHT128 + int8 quant epilogue (`0` VGPR/SGPR spills, `0` private scratch, `0` waterfalls).
+  - Delivered `2.06x` kernel speedup and `+6.0%..+7.6%` end-to-end Qwen4-35B-A3B prefill speedup across TP1, TP2, and TP4.
+- **`ktqi` 4-class `_mod4` ETP MoE ops and `KTQI_MOE_IFACE_VERSION = 7` (PR #228, rebased from PR #217):**
+  - Added 4-class `_mod4` expert-tensor-parallel MoE ops (`moe_ktq_gate_up_mod4`, `moe_ktq_up_mod4`, `moe_ktq_down_mod4`), zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` perf improvements (scoped to `hidden >= 2560` to prevent Qwen 4 / Hy4 decode regressions).
+- **Protected BF16 outlier experts in `MoeQKTQ` (PR #172, Ref #171):**
+  - Added opt-in support for keeping protected BF16 outlier experts alongside KTQ routed experts in `common/ktq_arch/rad_block_moe_q_ktq.h` (experimental engine feature).
+- **`qwen4_ktq` `--prefill-span` and TP1 `moe_ktq_down_gather` (PRs #224, #227):**
+  - Added `--prefill-span` and `--prefill-span-pass step` support in `qwen4_ktq.cpp`.
+  - Added TP1-gated deterministic int32 `moe_ktq_down_gather` in `ktqi` and `qwen4_ktq`, eliminating the standalone `moe_gather` launch on TP1 prefill.
+- **4-tier model classification (`README.md`, `CONTRIBUTING.md`):**
+  - Replaced the previous Stable / Beta / Early Preview split with a 4-tier model classification (Tier 1 First Citizen, Tier 2 Second Lane, Tier 3 Good Support, Tier 4 WIP Incubator) and separated Maintenance/Legacy (`qwen35moe`), Experimental Engine Features (`PP2xTP2`, Protected BF16 Experts, `KTQI_MOE_H_A8=1`), and Out of Scope standalone embedders/rerankers.
+
+### Performance
+- **`ktqi` MoE prefill I8 fusion and scratch tightening (PRs #224, #227):**
+  - Tightened `W_moe > 512` `AUTO` MoE scratch sizing and fused `gate_up` prefill activation preparation across both wave-per-row (`nrows >= 8`) and flat (`nrows < 8`) dispatch paths (`sizeof(KtqiMoe) == 512 B`, max HSA kernarg `768 B <= 768 B`).
+- **`ktqi` `KTQI_MOE_H_A8=1` extended to `AUTO`/`dot_run` (PR #153, Ref #152):**
+  - Extended benchmark-only `KTQI_MOE_H_A8=1` (default `0`) from `I8`-only to `AUTO`/`dot_run` with bit-exact `W1024` coverage in `test_moe` (`14/14` bit-exact checks; `M=1` `down` `-12.2%..-19.8%`, pair `-3.8%..-5.8%`; Qwen 4 `M=256` `down` `-3.6%..-5.7%`, pair `-0.8%..-1.3%`).
+
+### Fixed
+- **Radiance `v2.8.0` (Plugin ABI 49) compatibility port and mirrored upstream bugfixes (PR #231):**
+  - Vendored 3 headers moved out of `<arch/...>` in Radiance `v2.8.0` (`plugins/gemma4_ktq/rad_block_gemma4_unified.h`, `plugins/qwen4_ktq/rad_block_ple.h`, `plugins/qwen4_ktq/rad_qsa.h`).
+  - Mirrored `v2.8.0` bugfixes across OOT plugins: `libr4d_qwen4moe/r4d_qsa_score_h16_bf16.hip` (`cu[0] > 0` mixed-step clobber guard), `gemma4_ktq.cpp` (`rad_op_declared("attn_paged_*_ahead")` and `rad_step_fail`), `hyv4flash.cpp` (`cvec` `j_end` `!proj.steered()` guard), `rad_block_moe_q_ktq.h` (parity count guards), and `rad_block_dflash2_ktq.h` (`ctx->weight_prefetch_off`).
+- **`ktqi` AQL `768 B` kernarg compliance (PR #228):**
+  - Split `Ktqr4dDenseGemm` (`cls[1]`) so all compiled `gfx1201` kernels fit within the `768 B` AQL kernarg limit.
+- **`ktqi_gpu_test` `ktqi_moe_down_gather` chain expectation (PR #153):**
+  - Updated `plugins/ktqi/tests/ktqi_gpu_test.hip` to expect chain level `0` on prefill-only `ktqi_moe_down_gather`.
+
+### Verified
+- Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.8.0` SDK (Plugin ABI 49, `gfx1201`): `221/221` targets, `35/35` host unit and ABI 49 claim tests (including `76/76` Python tool tests), `11/11` isolated per-plugin `Release` builds PASS, `14/14` OOT + `58` stock plugins active via `rad-info --plugins` in unmodified `stilldeadcode/radiance:2.8.0`, `rad-schemas` `381` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,453` chained kernels (`1,363` keep `s_dcache_inv`, `90` skip it, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `1,880` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,712`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), max HSA kernarg size `768 B <= 768 B` across `3,808` compiled kernels, `tools/validate_ci_configs.py` (`10` examples, `2` workflows, `21` recipes), and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries (`ktqi.so`, `libr4d_bailing.so`, `libr4d_qwen4_prefill.so`, `libr4d_qwen4moe.so`, `libr4d_ricursive.so`, `libr4d_hy4flash.so`): `37` unique `gfx1201` objects, `3,062/3,062` kernels fully decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
+- Packaging and offline Docker smoke (`tools/package_release.sh` + `tools/smoke_docker_oot.sh --tarball`) against unmodified `stilldeadcode/radiance:2.8.0`: `radiance-ktq-ktq-2.8.0-r0.6.4-linux-x86_64-gfx1201.tar.gz` (`50 MiB`, `sha256sum -c` OK), bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `14` OOT plugins active, stock retained, `381` shared / `0` schema disagreements, `radiance --help` OK).
+- Live R9700 (`gfx1201`) GPU verification on combined `v2.8.0` `main`:
+  - `ktqi_gpu_test`: PASS (`64` rates, `128` GEMMs, `48` shapes, T2, TP slices, `18` refusals, `108/108` chain parity).
+  - `test_moe` multi-mode: PASS (`14/14` `h_a8` bit-exact checks including `W1024` `AUTO`/`dot_run`, `7/7` `down_gather` cases, `20` I8 prefill checks, `64` rate sweeps across `auto`/`dot`/`i8`).
+  - `libr4d_qwen4_prefill` (`BQ=2` `gqa=8` + `BQ=4` `gqa=4`): `2.06x` kernel speedup and `+6.0%..+7.6%` end-to-end Qwen4-35B-A3B prefill speedup across TP1, TP2, and TP4 (`0` spills, `0` scratch, `0` waterfalls).
+
+### Contributors
+- [@Nunze](https://codeberg.org/Nunze): `ktqi` 4-class `_mod4` ETP MoE ops, zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` perf improvements (PR #217 / #228, original authorship preserved).
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.8.0` port and mirrored bugfixes (PR #231), `libr4d_qwen4_prefill` zero-LDS `BQ=2`/`BQ=4` sparse QSA prefill plugin (PR #226), `qwen4_ktq` `--prefill-span` and TP1 `moe_ktq_down_gather` + fused `gate_up` I8 prep (PRs #224, #227), protected BF16 outlier experts (PR #172), `KTQI_MOE_H_A8=1` `AUTO`/`dot_run` extension and `ktqi_gpu_test` fix (PR #153), `Ktqr4dDenseGemm` `768 B` kernarg split and `hidden >= 2560` scoping (PR #228), 4-tier model policy, and release verification.
+
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.7.0-r0.6.3...ktq-2.8.0-r0.6.4
+
 ## ktq-2.7.0-r0.6.3 (2026-12-08)
 
 > **Upgrade note (Radiance `v2.7.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.7.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.7.0-r0.6.3-linux-x86_64-gfx1201.tar.gz` tarballs (`13` OOT plugins, including new `kernels/libr4d_bailing.so`).

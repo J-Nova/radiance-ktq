@@ -11,7 +11,7 @@ usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [ex
 
 Options:
   --skip-isolated   Run steps 1-5c (full build, host tests, install, rad-info, rad-schemas,
-                    chain ISA audit, recipe compile) and skip step 6 (10 isolated plugin builds).
+                    chain ISA audit, recipe compile) and skip step 6 (11 isolated plugin builds).
   --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
   -h, --help        Show this help message.
 

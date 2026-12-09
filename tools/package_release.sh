@@ -6,7 +6,7 @@
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir>
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home ktq-2.7.0-r0.6.3 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.8.0-r0.6.4 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
@@ -27,7 +27,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
-# Copy only our 13 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 14 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/ktqi.so \

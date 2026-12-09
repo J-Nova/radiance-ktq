@@ -1,16 +1,16 @@
-# Stock Radiance v2.7.0 (ABI 49) Feature Parity Matrix
+# Stock Radiance v2.8.0 (ABI 49) Feature Parity Matrix
 
-This document tracks feature parity between unmodified stock Radiance `v2.7.0` (Plugin ABI 49) and the out-of-tree plugins in `radiance-ktq`.
+This document tracks feature parity between unmodified stock Radiance `v2.8.0` (Plugin ABI 49) and the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.7.0` (ABI 49).
+- `YES`: Supported and verified on stock Radiance `v2.8.0` (ABI 49).
 - `NEXT`: Tracked for a follow-up release.
-- `CORE`: Requires upstream Radiance core support (no ABI 49 plugin hook in stock `v2.7.0`).
+- `CORE`: Requires upstream Radiance core support (no ABI 49 plugin hook in stock `v2.8.0`).
 - `N/A`: Feature does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.7.0` Feature | ABI 49 Hook / CLI Flag | `qwen35_ktq` (`qwen35`) | `qwen35_ktq` (`qwen35moe`) | `qwen4_ktq` (`qwen4*`) | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` |
+| Stock `v2.8.0` Feature | ABI 49 Hook / CLI Flag | `qwen35_ktq` (`qwen35`) | `qwen35_ktq` (`qwen35moe`) | `qwen4_ktq` (`qwen4*`) | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
@@ -39,22 +39,22 @@ Notes on Section 1:
 - `qwen35_ktq` (`qwen35moe`) reports `tree_pays = 0` in `probe()` because linear verification is the default on routed MoE; passing explicit `--draft-tree` (`ctx->draft_tree = 1`) still enables DFlash2 tree verification on MoE.
 - Full `i4r` / `i6r` KV cache quantization (`rad_kv_cache_dtype_i4r`) is supported in `qwen35_ktq` and `qwen4_ktq`. `gemma4_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq` support `bf16` / `i8` only (`rad_kv_cache_dtype`), and `bailing_ktq` supports `bf16` only.
 - All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 49 claims so existing EXL3-V3 containers load unchanged.
-- `qwen4_ktq` (`qwen4moe`) is at `Beta / WIP` for `Qwen/Qwen4-35B-A3B` (`qwen4exp` and `qwen4` at `Early Preview`), live-verified on R9700 (`gfx1201`) with DFlash2, native MTP, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls.
+- `qwen4_ktq` (`qwen4moe`) is Tier 1 (`First Citizen`) for `Qwen/Qwen4-35B-A3B` (`qwen4exp` and `qwen4` at Tier 4 `WIP`), live-verified on R9700 (`gfx1201`) with DFlash2, native MTP, `--prefill-span`, lossless FP8 E4M3 PLE resident in RAM, QSA 5.8K needle, 27-block BF16 vision tower, and OpenAI tool calls.
 - On `--draft-coupling on`, `qwen35_ktq` (`DFlash1`), `gemma4_ktq` (`DFlash1` and assistant head), and `nemotronh_ktq` (`LiLiCorr`) return `RAD_E_UNSUPPORTED` because those drafters have no coupled walk in stock Radiance.
 
-## 2. Kernel Plugin Parity (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`)
+## 2. Kernel Plugin Parity (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`)
 
-| Kernel Capability | Stock `v2.7.0` Reference | OOT Status | Notes |
+| Kernel Capability | Stock `v2.8.0` Reference | OOT Status | Notes |
 |---|---|---|---|
 | KTQ Dense (`mad`, 1/8 steps) | Standalone OOT (`exl3i` removed from stock since `v2.5.0`) | YES | Includes AQ v10 (`KTQI_IFACE_VERSION = 10`, 129-row A8/AQ threshold, 208 MiB A8 chunk cap, `psplit` TP2+ head split, fused `swiglu_clamped`, fused Gemma 4 sandwich norm), KS slab verify (17..128 rows), INT8 VERIFY chosen per model by the architecture plugin (`common/ktq_arch/ktq_kernel_opts.h`: `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `ricursive_ktq` wired cleanly), `DEC_PREP` single-rotation decode, 0-spill `ktqi_mad_gemv_kernel`, and 0-spill `waves_per_eu(6, 6)` on `ktqi_a8_gemm_kernel` and all 11 `ktqi_a8_gemmd_kernel` specializations |
-| KTQ MoE (`gate_up`, `down`, `up`) | Standalone OOT | YES | Extended with ungated `moe_ktq_up` (`relu2`), width-sharded TP2/TP4 experts, `sudot4` byte-sum `dot_run` + INT8 WMMA (`wmma_i32_16x16x16_iu8`) + empirical `auto` dispatch (including 512-expert I8 WMMA prefill routing for `M=65..128`), `SideOps` (`shared_side`), `TH_LOAD_NT`, KTQ shared experts |
-| ABI 49 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, and `libr4d_qwen4moe` (`0` bad) |
+| KTQ MoE (`gate_up`, `down`, `up`, `down_gather`, `_mod4`) | Standalone OOT | YES | Extended with ungated `moe_ktq_up` (`relu2`), TP1 deterministic int32 `moe_ktq_down_gather`, 4-class `_mod4` ETP ops, fused `gate_up` I8 prefill prep, width-sharded TP2/TP4 experts, `sudot4` byte-sum `dot_run` + INT8 WMMA (`wmma_i32_16x16x16_iu8`) + empirical `auto` dispatch (including 512-expert I8 WMMA prefill routing for `M=65..128`), `SideOps` (`shared_side`), optional protected BF16 outlier experts, `TH_LOAD_NT`, KTQ shared experts |
+| ABI 49 Chaining (`rad_kernel_chain`) | `libr4d` (`r4dchain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` in `verify_oot.sh` covers `ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, and `libr4d_qwen4_prefill` (`0` bad) |
 | KTQ Token Embeddings & Rerank | `embed_ktqi`, `embed_tq`, `ktqi_rerank` | YES | Chained decode/verify forms, `vocab_off` supported for TP2/TP4, dual-read `exl3i` encoding compat |
 | Hy4 Disk-Backed `embed_lookup_q` | `libavx` (scalar scale only) | YES | OOT host row in `libr4d_hy4flash` adds per-row `RowScale` + `O_DIRECT` / `pread` without touching stock core |
-| Minimal Kernel Footprint | `libr4d_bailing` (2 ops / 2 kernel rows), `libr4d_ricursive` (8 ops / 10 kernel rows), `libr4d_qwen4moe` (5 ops / 7 kernel rows, 0 stock overrides) | YES | `libr4d_bailing.so` provides BF16 WMMA `mla_expand_paged` and `mla_expand_rows` (`0` spills, `0` scratch), giving up to `2.38x` long-context Ling MLA prefill speedup. Stock `v2.7.0` `libr4d.so` natively includes Qwen4-35B-A3B QSA, `qsa_work_bkey_tail`, DFlash2 fused convs, and chained BF16-HC (`hc_write`, `hc_read`, `hc_write_read`); `libr4d_qwen4moe.so` is pruned to pure OOT-only deltas (`qsa_score_bf16_h16` and chained TP1/TP2 BF16-HC MoE-gather/AR junctions, `0` stock overrides). `libr4d_ricursive` ships Ricursive delta ops, SWA interior fast path, fused MXFP4 DFlash2 conv/actq, and chained `swiglu_clamped_bf16` (chain cap 64). `libr4d_hy4flash` delegates all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` and `libgeneric.so` |
+| Minimal Kernel Footprint | `libr4d_bailing` (2 ops / 2 rows), `libr4d_qwen4_prefill` (1 op / 2 rows), `libr4d_ricursive` (8 ops / 10 rows), `libr4d_qwen4moe` (5 ops / 7 rows, 0 stock overrides) | YES | `libr4d_bailing.so` provides BF16 WMMA `mla_expand_paged` and `mla_expand_rows` (`0` spills, `0` scratch), giving up to `2.38x` long-context Ling MLA prefill speedup. `libr4d_qwen4_prefill.so` provides zero-LDS `BQ=2` (`gqa=8`) and `BQ=4` (`gqa=4`) sparse QSA prefill (`0` spills, `0` scratch, `0` waterfalls). Stock `v2.8.0` `libr4d.so` natively includes Qwen4-35B-A3B QSA, `qsa_work_bkey_tail`, DFlash2 fused convs, and chained BF16-HC (`hc_write`, `hc_read`, `hc_write_read`); `libr4d_qwen4moe.so` is pruned to pure OOT-only deltas (`qsa_score_bf16_h16` and chained TP1/TP2 BF16-HC MoE-gather/AR junctions, `0` stock overrides). `libr4d_ricursive` ships Ricursive delta ops, SWA interior fast path, fused MXFP4 DFlash2 conv/actq, and chained `swiglu_clamped_bf16` (chain cap 64). `libr4d_hy4flash` delegates all stock GEMM, MoE, AR, and sampler ops to stock `libr4d.so` and `libgeneric.so` |
 
-## 3. Known Upstream Core Boundaries (Stock `v2.7.0`)
+## 3. Known Upstream Core Boundaries (Stock `v2.8.0`)
 
 1. **Runtime LoRA on `ktqi_dense`:** Stock `core/lora/lora.cpp` binds `lora_shrink`/`lora_expand` only to `gemm_nt`, `gemm_nt_bias`, `gemm_nt_q`, and `gemm_nt_q_bias`. Plain BF16 projections (such as BF16 `shared_expert.down_proj` guarded by `rad_lora_source_targeted`) remain compatible, while LoRA directly on `ktqi_dense` weights requires an upstream `core/lora` update.
-2. **Hy4 Vision Processor and Jinja `str.format()`:** Stock `v2.7.0` `core/mm/processor.cpp` does not yet include the Hy4 vision processor (and ABI 49 has no vision-processor plugin hook). Use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` on unmodified stock `v2.7.0`.
-3. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.7.0` `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` (`<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`) in `RadChatFormat` or template auto-detection. `kRicursiveChatFormat` declares `<think>`/`</think>` reasoning tags cleanly; OpenAI `tools=[...]` support for Ripple-65B awaits upstream `core/text/chatfmt.cpp` Hermes JSON-in-tag support.
+2. **Hy4 Vision Processor and Jinja `str.format()`:** Stock `v2.8.0` `core/mm/processor.cpp` does not yet include the Hy4 vision processor (and ABI 49 has no vision-processor plugin hook). Use `mm-max-patches: 0` and `override-chat-template: examples/hy4-chat-template.jinja` on unmodified stock `v2.8.0`.
+3. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.8.0` `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` (`<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`) in `RadChatFormat` or template auto-detection. `kRicursiveChatFormat` declares `<think>`/`</think>` reasoning tags cleanly; OpenAI `tools=[...]` support for Ripple-65B awaits upstream `core/text/chatfmt.cpp` Hermes JSON-in-tag support.

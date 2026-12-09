@@ -28,7 +28,7 @@ jobs:
       - name: Dry-run OOT smoke, release, and GPU gate scripts
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
-          bash tools/release_oot.sh --dry-run --version ktq-2.7.0-r0.6.3-ci
+          bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.4-ci
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
@@ -46,7 +46,7 @@ jobs:
           python3 -B tools/lint_repo.py
 
   host-build:
-    name: Host Build and CTest (Radiance v2.7.0 ABI 49, HIP=OFF)
+    name: Host Build and CTest (Radiance v2.8.0 ABI 49, HIP=OFF)
     runs-on: codeberg-medium
     steps:
       - name: Checkout repository
@@ -70,9 +70,9 @@ jobs:
           cmake --version
           g++ --version | head -n 1
 
-      - name: Stage Radiance v2.7.0 ABI 49 header-only SDK
+      - name: Stage Radiance v2.8.0 ABI 49 header-only SDK
         run: |
-          git clone --depth 1 --branch v2.7.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
+          git clone --depth 1 --branch v2.8.0 https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-src
           cmake -S /tmp/radiance-src -B /tmp/radiance-cfg -G Ninja \
             -DRAD_WITH_HIP=OFF \
             -DRAD_BUILD_TESTS=OFF \

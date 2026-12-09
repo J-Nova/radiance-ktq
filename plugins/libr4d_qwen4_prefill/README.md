@@ -1,6 +1,6 @@
 # libr4d_qwen4_prefill
 
-RDNA 4 (`gfx1201`) out-of-tree prefill kernel plugin for Qwen4-35B-A3B on stock Radiance `v2.7.0` (plugin ABI 49).
+RDNA 4 (`gfx1201`) out-of-tree prefill kernel plugin for Qwen4-35B-A3B on stock Radiance `v2.8.0` (plugin ABI 49).
 This plugin incubates verified RDNA 4 prefill optimizations in `radiance-ktq` before upstreaming generic `libr4d` winners to `StillDeadcode/radiance`.
 
 ## Implemented Op
