@@ -32,6 +32,7 @@ int     TEST_TRUNK_I8     = 0;   /* 1: w8h fused ssm_inz; 2: w8h split ssm_qkv/z
 int     TEST_PURE_SSM_AB  = 0;   /* 0: split ssm_a/b; 1: fused BF16 ssm_ab; 2: rad-convert (neither) */
 int     TEST_HEAD_KTQ     = 0;
 int     TEST_HEAD_I8      = 0;
+int     TEST_PLE_PLANES   = 0;   /* 1: u4+w4nl LUT g=32; 2: i4 no-LUT g=64 */
 int64_t TEST_N_EMBD        = 2048;
 int64_t TEST_N_FF_EXP      = 512;
 int64_t TEST_N_FF_SHEXP    = 512;
@@ -78,6 +79,23 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         if (rank) *rank = 2;
         return RAD_OK;
     };
+
+    if (TEST_PLE_PLANES && std::strstr(source, ".ple_ngram.weight")) {
+        if (TEST_PLE_PLANES == 1) {
+            *out = rad_enc_affine(RAD_U4, RAD_BF16, 1, 32);
+            RadEncPlane& tp = out->plane[out->n_planes++];
+            std::strncpy(tp.role, "table", RAD_ENC_STR - 1);
+            tp.dtype = RAD_F32;
+            tp.kind = RAD_PLANE_TABLE;
+            tp.extent[0] = 1;
+            tp.extent[1] = 16;
+        } else {
+            *out = rad_enc_affine(RAD_I4, RAD_BF16, 1, 64);
+        }
+        if (shape) { shape[0] = 16384; shape[1] = 128; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
 
     const bool is_mtp_layer = TEST_MTP_PLAIN && std::strncmp(source, "blk.4.", 6) == 0;
     const bool is_mtp_i8    = TEST_MTP_I8 && std::strncmp(source, "blk.4.", 6) == 0;
@@ -3561,6 +3579,72 @@ TEST(qwen4exp_prefill_span_pass_step) {
 
     TEST_TRUNK_I8 = 0;
     TEST_HEAD_I8  = 0;
+}
+
+TEST(qwen4exp_ple_4bit_planes_declare_and_step) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_DENSE_KTQ    = 1;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("full_attention_interval", "4");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "[2]");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "4");
+    mv.add("eos_token_id", "248044");
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+    for (int mode : {1, 2}) {
+        TEST_PLE_PLANES = mode;
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_spec = 4;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        REQUIRE_EQ(m.ples.size(), (size_t)1);
+        const auto& ple = m.ples[0].ple;
+        CHECK(!ple.table_bf16);
+        CHECK_EQ(ple.table_group, mode == 1 ? 32LL : 64LL);
+        CHECK(ple.w_table != 0);
+        CHECK(ple.w_scale != 0);
+        CHECK_EQ(ple.w_lut != 0, mode == 1);
+        CHECK_EQ(ple.op_hint_gather, (rad_op)0);
+        CHECK(has_op(fb, "embed_lookup_planes"));
+        CHECK(!has_op(fb, "embed_lookup_q"));
+
+        run_dummy_step(fb, 1, RAD_PHASE_DECODE, 64, qwen4exp_ktq::step, nullptr, nullptr);
+        run_dummy_step(fb, 8, RAD_PHASE_PREFILL, 0, qwen4exp_ktq::step, nullptr, nullptr);
+    }
+    TEST_PLE_PLANES = 0;
 }
 
 RAD_TEST_MAIN()

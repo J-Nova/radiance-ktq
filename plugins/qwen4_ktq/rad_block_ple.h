@@ -98,9 +98,12 @@ struct PleLayer {
     Wire   w{};
     int    layer_ = 0;
 
-    rad_weight w_table = 0, w_scale = 0, w_mult = 0, w_vsz = 0, w_off = 0;
+    rad_weight w_table = 0, w_scale = 0, w_lut = 0, w_mult = 0, w_vsz = 0, w_off = 0;
     /* The table is plain bf16 as shipped (no scale weight) rather than E4M3. */
     bool       table_bf16 = false;
+    /* Per-group affine planes (u4/i4/u8/i8 codes + per-group scale + optional LUT): gathered in
+     * place by embed_lookup_planes (same pattern as arch/deepseek41). 0 for bf16 or global E4M3. */
+    int64_t    table_group = 0;
     rad_weight w_nk = 0, w_nq = 0, w_nc = 0, w_conv = 0;
     /* The two projections of the gathered embedding, each in the encoding its container stores:
      * plain bf16 as the checkpoint ships them, or rotated int8 (or a narrower rotated form), which
@@ -209,14 +212,40 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     if (src.table) RAD_ARCH_TRY(map_copy(b, tn, src.table));
     else RAD_ARCH_TRY(map_concat_shards(b, tn, src.shard_prefix, src.shard_suffix,
                                         (int)c.shards, 0));
-    /* Or the checkpoint's own bf16 table (102 GB) when the container holds it as shipped: the same
-     * op with no scale (an absent scale means 1), still a host gather over the mapping. */
+    /* Or the checkpoint's own bf16 table (102 GB) when the container holds it as shipped, or
+     * per-group affine planes (such as 4-bit u4 + LUT + bf16 scale) gathered in place by
+     * embed_lookup_planes. */
     RadEncoding te{};
-    table_bf16 = weight_enc(b, tn, &te) && rad_enc_is(&te, "plain") && te.n_planes == 1 &&
+    const bool known = weight_enc(b, tn, &te);
+    table_bf16 = known && rad_enc_is(&te, "plain") && te.n_planes == 1 &&
                  te.plane[0].dtype == RAD_BF16;
+    table_group = 0;
+    w_lut = 0;
+    const RadEncPlane* cp = known ? rad_enc_plane(&te, "codes") : nullptr;
+    const RadEncPlane* sp = known ? rad_enc_plane(&te, "scale") : nullptr;
+    const RadEncPlane* tp = known ? rad_enc_plane(&te, "table") : nullptr;
+    const bool is_planes = known && rad_enc_is(&te, "affine") && !te.transform[0] &&
+                           cp && sp &&
+                           (cp->dtype == RAD_U4 || cp->dtype == RAD_I4 ||
+                            cp->dtype == RAD_U8 || cp->dtype == RAD_I8) &&
+                           cp->block[0] == 1 && cp->block[1] == 1 &&
+                           sp->block[0] == 1 && sp->block[1] > 0 &&
+                           (HD % sp->block[1] == 0) &&
+                           te.n_planes == 2 + (tp ? 1 : 0);
     if (table_bf16) {
         w_table = decl_w(b, tn, RAD_BF16, {c.rows, HD}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                          grp_model());
+    } else if (is_planes) {
+        table_group = sp->block[1];
+        w_table = decl_view(b, tn, nullptr, "codes", cp->dtype, {c.rows, HD},
+                            RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_scale = decl_view(b, nm.f("blk.%d.ple_ngram.scale", layer), tn, "scale", sp->dtype,
+                            {c.rows, HD / table_group}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
+                            grp_model());
+        if (tp)
+            w_lut = decl_view(b, nm.f("blk.%d.ple_ngram.table", layer), tn, "table", tp->dtype,
+                              {tp->extent[0], tp->extent[1]}, RAD_ACCESS_PER_TOKEN,
+                              RAD_SHARD_NONE, grp_model());
     } else {
         w_table = decl_view(b, tn, nullptr, "codes", RAD_F8E4M3, {c.rows, HD},
                             RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
@@ -260,8 +289,8 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     w_conv = decl_w(b, nm.f("blk.%d.ple_conv.weight", layer), RAD_BF16, {HN, c.conv_width},
                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
 
-    if (!w_table || (!table_bf16 && !w_scale) || !w_mult || !w_vsz || !w_off ||
-        !w_nk || !w_nq || !w_nc || !w_conv) return RAD_E_INVAL;
+    if (!w_table || (!table_bf16 && !w_scale) || (is_planes && tp && !w_lut) || !w_mult ||
+        !w_vsz || !w_off || !w_nk || !w_nq || !w_nc || !w_conv) return RAD_E_INVAL;
 
     /* ---- the two rolling windows ------------------------------------------------------------ */
     /* RAD_KV_CONV is a per-sequence rolling window of width-1 + num_spec entries. The token
@@ -352,7 +381,15 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
 
     /* M is T * heads: the gather fetches one table row per head per token, and the band resolves
      * on that count. */
-    {
+    if (table_group > 0) {
+        const rad_weight wt[3] = { w_table, w_scale, w_lut };
+        op_gather = rw(b, RAD_OP(b, "embed_lookup_planes",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
+                                     RAD_INT("n_vocab", c.rows), RAD_INT("group", table_group),
+                                     RAD_STR("dtype", g.dtype)),
+                          wt, w_lut ? 3 : 2),
+                      {b_ids}, {b_emb});
+    } else {
         const rad_weight wt[2] = { w_table, w_scale };   /* a bf16 table has no scale plane */
         op_gather = rw(b, RAD_OP(b, "embed_lookup_q",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
@@ -367,8 +404,10 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * gathers those rows through the same row source, which for a table on a drive reads them
      * into its row cache; the verify step's gather then waits for the last proposal's rows
      * only. All three ops or none: without a drafter, or where no library hashes the hint,
-     * nothing is declared and the verify step reads every row itself, as before. */
-    if (g.max_spec > 0 && rad_op_declared(b, "ngram_hint")) {
+     * nothing is declared and the verify step reads every row itself, as before.
+     * Skipped for embed_lookup_planes (read in place via mapping/RAM prefetch, keeping every
+     * plane read_only_by("embed_lookup_planes") for the placement planner). */
+    if (table_group == 0 && g.max_spec > 0 && rad_op_declared(b, "ngram_hint")) {
         const int64_t ctx = c.ngram - 1;
         b_tail = decl_b(b, nm.f("ple_hint_tail"), RAD_I32, {g.max_seqs, 2 * ctx}, RAD_BUF_PERSIST);
         RadBufDecl hi{};
@@ -570,13 +609,20 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
     const int64_t P = S - D;
 
     /* Operands are T rows (the gather derives its per-head rows from numel); the op's M band is
-     * T * heads. The trailing operand is the following prompt's ids, which the gather's reader
-     * prefetches for the next step. */
-    const int64_t A = P > 0 ? ahead_rows(batch) : 0;
-    RAD_ISSUE_N(c_, op_gather, T * c.heads,
-                brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
-                brows(b_emb, T),
-                A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+     * T * heads. For embed_lookup_q, the trailing operand is the following prompt's ids, which
+     * the gather's reader prefetches for the next step. */
+    if (table_group > 0) {
+        RAD_ISSUE_N(c_, op_gather, T * c.heads,
+                    brows(b_ids, T), RAD_W(w_table), RAD_W(w_scale),
+                    w_lut ? RAD_W(w_lut) : RAD_NONE,
+                    brows(b_emb, T));
+    } else {
+        const int64_t A = P > 0 ? ahead_rows(batch) : 0;
+        RAD_ISSUE_N(c_, op_gather, T * c.heads,
+                    brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
+                    brows(b_emb, T),
+                    A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+    }
 
     RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
     key.step(c_, a_embd, b_k, T, 0, T);
