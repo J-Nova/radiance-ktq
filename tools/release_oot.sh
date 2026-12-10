@@ -16,7 +16,7 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 PREFIX=""
 VERSION=""
 ARCH="linux-x86_64-gfx1201"
-IMAGE="stilldeadcode/radiance:2.8.0"
+IMAGE="stilldeadcode/radiance:2.9.0"
 WORK_DIR=""
 OUT_DIR=""
 PREV_TAG=""
@@ -34,9 +34,9 @@ Prepare and verify a radiance-ktq release tarball without pushing tags or publis
 
 Options:
   --version TAG      Release version tag (e.g. ktq-2.8.0-r0.6.5) [required]
-  --prefix DIR       Installed Radiance ABI 49 SDK prefix [required for live run]
+  --prefix DIR       Installed Radiance ABI 50 SDK prefix [required for live run]
   --arch TAG         Release archive arch tag (default: linux-x86_64-gfx1201)
-  --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.8.0)
+  --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.9.0)
   --work-dir DIR     Temporary build/staging directory (default: ${TMPDIR:-/tmp}/release-oot-<version>)
   --out-dir DIR      Output directory for tarball, .sha256, and notes draft (default: <work-dir>/out)
   --prev-tag TAG     Previous git tag for contributor/changelog range (default: latest ktq-* or exl3-* tag)

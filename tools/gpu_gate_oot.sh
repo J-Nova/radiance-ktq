@@ -27,7 +27,7 @@ KDA_QKVFG_MODEL=""
 TP=1
 CARDS="0"
 PORT=18093
-IMAGE="stilldeadcode/radiance:2.8.0"
+IMAGE="stilldeadcode/radiance:2.9.0"
 CTEST_IMAGE=""
 CPUSET_CPUS=""
 DIAG_TOKENS=128
@@ -73,7 +73,7 @@ Options:
   --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 1)
   --cards SPEC               Comma-separated GPU device indices, e.g. 0 or 0,1 (default: 0)
   --port N                   Base validation port in 1024..65534 (default: 18093; KDA uses port+1)
-  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.8.0)
+  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.9.0)
   --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
   --cpuset-cpus SPEC         Optional CPU affinity capped at <= 12 cores (unset by default)
   --diagnose-tokens N        Decode tokens per diagnose stream (default: 128)

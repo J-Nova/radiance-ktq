@@ -2,7 +2,7 @@
 # Copyright 2026 keptn42
 # libr4d_bailing -- RDNA 4 (gfx1201) BF16 WMMA MLA prefill expansion kernel plugin.
 #
-# Built in radiance-ktq, or standalone against an installed Radiance ABI 49 SDK:
+# Built in radiance-ktq, or standalone against an installed Radiance ABI 50 SDK:
 #   cmake -S plugins/libr4d_bailing -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -10,7 +10,7 @@ set(R4D_GPU_TARGETS "")
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_bailing LANGUAGES CXX)
-  find_package(radiance 49 REQUIRED)
+  find_package(radiance 50 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# libr4d_qwen4_prefill -- RDNA4 (gfx12xx) Qwen4 prefill accelerator kernels (ABI 49).
+# libr4d_qwen4_prefill -- RDNA4 (gfx12xx) Qwen4 prefill accelerator kernels (ABI 50).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_qwen4_prefill LANGUAGES CXX)
-  find_package(radiance 49 REQUIRED)
+  find_package(radiance 50 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)

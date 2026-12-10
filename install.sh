@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# install.sh -- one-command build and install for radiance-ktq against stock Radiance v2.8.0 (ABI 49).
+# install.sh -- one-command build and install for radiance-ktq against stock Radiance v2.9.0 (ABI 50).
 #
 # Usage:
 #   ./install.sh [--prefix <radiance-sdk-prefix>] [--home <radiance-home>]
@@ -27,7 +27,7 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --prefix DIR        Installed Radiance v2.8.0 SDK prefix containing radianceConfig.cmake
+  --prefix DIR        Installed Radiance v2.9.0 SDK prefix containing radianceConfig.cmake
   --home DIR          Destination RADIANCE_HOME for built .so plugins (default: $RADIANCE_HOME or ~/.local/share/radiance)
   --gpu-targets LIST  Semicolon-separated gfx12 targets (default: auto-detected from SDK / rocm_agent_enumerator)
   --host-only         Build architecture and quantizer plugins without HIP device kernels
