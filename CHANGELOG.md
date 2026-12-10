@@ -2,6 +2,34 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.6 (2026-12-10)
+
+> **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).
+
+### Breaking
+- **Radiance `v2.9.0` (Plugin ABI 50) compatibility port (PR #241, Closes #240):**
+  - Updated CMake (`find_package(radiance 50 REQUIRED)`, `ktq_require_abi(50)`), `radiance-target.json`, Dockerfiles, `install.sh`, Forgejo CI, and helper scripts to target unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50).
+  - Aligned `plugins/libr4d_hy4flash/r4d_rows.cpp` `kv_store` and `kv_store_streamed` parameter schemas with stock `v2.9.0` (`rope_dim` optional int parameter; `rad-schemas` `390` shared ops / `0` disagree).
+  - Removed redundant hardcoded `49u` ABI checks from the four `libr4d_*` host tests (all already assert `RAD_ABI_VERSION` directly) and added `v2.9.0` model config keys (`checkpoint-staging-slots`, `voice-dir`) to `tools/validate_ci_configs.py`.
+
+### Added
+- **Dedicated `CONTRIBUTORS.md` and enforced per-contributor release credits (PR #236):**
+  - Added `CONTRIBUTORS.md` listing maintainers, code/review contributors, bug reporters, and upstream foundations, packaged it in `tools/package_release.sh`, and updated `tools/release_notes_draft.py` and `tools/validate_ci_configs.py` to enforce per-contributor summaries and `CONTRIBUTORS.md` / `Full Changelog` links in every release.
+- **Automated upstream release tracking, target ABI sync, and release gate tooling (PR #237):**
+  - Added `radiance-target.json` as single source of truth, `tools/bump_radiance_version.py` (`--version`/`--abi` and CI `--check`), generic `ktq_require_abi()` in `cmake/KtqOotHelpers.cmake`, `tools/upstream_watch.py` (`check`/`report`/`sync`), scheduled `.forgejo/workflows/upstream-watch.yml`, and portable `tools/auto_release_gate.sh` (using `docker export | tar` for minimal distroless stock images).
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `239/239` targets, `35/35` host unit and ABI 50 claim tests (`81/81` Python tool tests), `11/11` isolated per-plugin `Release` builds PASS, `rad-schemas` `390` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,453` chained kernels (`1,363` keep `s_dcache_inv`, `90` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `1,880` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,712`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`10` examples, `3` workflows, `21` recipes, `CHANGELOG.md`, `CONTRIBUTORS.md`), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `37` unique `gfx1201` objects, `3,062/3,062` kernels decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.9.0`):** bind-mount and `Dockerfile.overlay` checks PASS under default uid and `--user 1000:1000` (`14` OOT plugins active, stock retained, `390` shared ops / `0` disagree, `radiance --help` OK).
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.9.0` (Plugin ABI 50) port, `libr4d_hy4flash` `kv_store` `rope_dim` schema alignment, and ABI-agnostic host test cleanup (PR #241, Closes #240), `CONTRIBUTORS.md` and enforced per-contributor release credits (PR #236), upstream release watcher, `radiance-target.json` ABI sync, and `auto_release_gate.sh` (PR #237), and full `v2.9.0` release verification.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.8.0-r0.6.5...ktq-2.9.0-r0.6.6
+
 ## ktq-2.8.0-r0.6.5 (2026-12-10)
 
 > **Upgrade note (Radiance `v2.8.0` / Plugin ABI 49):** Targets unmodified stock `stilldeadcode/radiance:2.8.0` (Plugin ABI 49) with `radiance-ktq-ktq-2.8.0-r0.6.5-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).
