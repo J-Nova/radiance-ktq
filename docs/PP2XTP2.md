@@ -1,25 +1,25 @@
-# Experimental PP2xTP2 Pipeline Parallelism (`r2.8.0/pp2xtp2`)
+# Experimental PP2xTP2 Pipeline Parallelism (`r2.9.0/pp2xtp2`)
 
 `PP2xTP2` splits a model into two 2-GPU tensor-parallel (`TP2`) stages across four GPUs:
 
 - **Stage 0 (`0/2`):** Runs on two GPUs (for example `ROCR_VISIBLE_DEVICES=0,1`), owns embeddings, any multimodal encoders, and the first half of trunk layers, then writes hidden states (plus optional Stage-0 drafter taps) to shared memory.
 - **Stage 1 (`1/2`):** Runs on two GPUs (for example `ROCR_VISIBLE_DEVICES=2,3`), reads Stage-0 hidden states from shared memory, runs the second half of trunk layers, final norm, logits, and any drafter (DFlash, DFlash2, or serial MTP/assistant head), and returns output tokens.
 
-`radiance-ktq` implements `PP2xTP2` through `common/ktq_arch/rad_pipe_relay.h`, derived from the upstream `hugypufy/radiance` (`pp2xtp2` branch) prototype by `@hugypufy` and `@CyberMonkey`, rebased onto Radiance `v2.8.0` (Plugin ABI 49).
+`radiance-ktq` implements `PP2xTP2` through `common/ktq_arch/rad_pipe_relay.h`, derived from the upstream `hugypufy/radiance` (`pp2xtp2` branch) prototype by `@hugypufy` and `@CyberMonkey`, rebased onto Radiance `v2.9.0` (Plugin ABI 50).
 
 ## Supported Plugins and Models
 
 | Plugin | Targets | Layer Split (`0/2` / `1/2`) | Stage-0 DFlash Tap Relay | Notes |
 |---|---|---|---|---|
 | `qwen4_ktq` | `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` (`qwen4exp`) | `0..19` / `20..39` (40L), `0..23` / `24..47` (48L) | `0` Stage-0 taps (`[19,23,27,31,35]` all on Stage 1) | Supports both `i8a8h` dense trunk and BF16/KTQ dense trunk, DFlash2 (`num-speculative-tokens: 15`) and native serial MTP (`num-speculative-tokens: 6`, `draft-coupling: on`), `mm-max-patches: 0` on Stage 1. |
-| `gemma4_ktq` | `Gemma 4 31B` Dense, `Gemma 4 26B-A4B` MoE | `0..29` / `30..59` (31B), `0..14` / `15..29` (26B) | Packed `x` + Stage-0 taps `[1, 6, 11]` on 26B-A4B DFlash | Explicitly rejects `E2B`/`E4B` (`num_kv_shared_layers > 0`) with `RAD_E_UNSUPPORTED`. Supports 26B-A4B DFlash1 (`num-speculative-tokens: 15`) and 31B serial assistant head (`num-speculative-tokens: 6`) on patched `pp2xtp2-2.8.0-draft16` core. Stage 1 sets `mm-max-patches: 0`. |
-| `ricursive_ktq` | `Ripple-65B-Preview` (80 layers) | `0..39` / `40..79` | Packed `x` + Stage-0 taps `[1, 20, 39]` | Seeds `value_residual` locally on Stage 1 before consuming Stage 0 hidden states; supports full DFlash2 (`num-speculative-tokens: 15`) on patched `pp2xtp2-2.8.0-draft16` core. |
+| `gemma4_ktq` | `Gemma 4 31B` Dense, `Gemma 4 26B-A4B` MoE | `0..29` / `30..59` (31B), `0..14` / `15..29` (26B) | Packed `x` + Stage-0 taps `[1, 6, 11]` on 26B-A4B DFlash | Explicitly rejects `E2B`/`E4B` (`num_kv_shared_layers > 0`) with `RAD_E_UNSUPPORTED`. Supports 26B-A4B DFlash1 (`num-speculative-tokens: 15`) and 31B serial assistant head (`num-speculative-tokens: 6`) on patched `pp2xtp2-2.9.0-draft16` core. Stage 1 sets `mm-max-patches: 0`. |
+| `ricursive_ktq` | `Ripple-65B-Preview` (80 layers) | `0..39` / `40..79` | Packed `x` + Stage-0 taps `[1, 20, 39]` | Seeds `value_residual` locally on Stage 1 before consuming Stage 0 hidden states; supports full DFlash2 (`num-speculative-tokens: 15`) on patched `pp2xtp2-2.9.0-draft16` core. |
 | `bailing_ktq` | `Ling-3.0-flash-Sante`, `LingSante-3.1-air-VL`, `Ling-3.2-air` | `0..20` / `21..41` (42L) | None (native serial MTP on Stage 1) | Closes Stage 0 exit residual in place before `pipe_produce(b_x)`. Vision tower runs on Stage 0 only (`mm-max-patches: 0` on Stage 1); native serial MTP runs on Stage 1 (`kv-cache-dtype: bf16`). |
 
-## Core Requirements and Patched `v2.8.0` Core Fixes
+## Core Requirements and Patched `v2.9.0` Core Fixes
 
-1. **Patched `hugypufy/radiance:pp2xtp2` (`v2.8.0`, ABI 49) core required for live serving:**
-   Live `PP2xTP2` runs two separate `radiance` processes (Stage 0 and Stage 1) coordinated by shared `PipeTokens` (`<RADIANCE_PIPE_SHM>.tok`) and `PipeRelay` (`<RADIANCE_PIPE_SHM>`) behind an HTTP proxy that forwards identical requests to both stages and returns Stage 1's responses. Unmodified stock Radiance `v2.8.0` ignores `RADIANCE_PIPE_STAGE`. When `RADIANCE_PIPE_STAGE` is unset, all `radiance-ktq` plugins preserve 100% identical stock `v2.8.0` (`ktq-2.8.0-r0.6.4`) behavior with zero shared-memory, pinned-memory, or thread overhead.
+1. **Patched `hugypufy/radiance:pp2xtp2` (`v2.9.0`, ABI 50) core required for live serving:**
+   Live `PP2xTP2` runs two separate `radiance` processes (Stage 0 and Stage 1) coordinated by shared `PipeTokens` (`<RADIANCE_PIPE_SHM>.tok`) and `PipeRelay` (`<RADIANCE_PIPE_SHM>`) behind an HTTP proxy that forwards identical requests to both stages and returns Stage 1's responses. Unmodified stock Radiance `v2.9.0` ignores `RADIANCE_PIPE_STAGE`. When `RADIANCE_PIPE_STAGE` is unset, all `radiance-ktq` plugins preserve 100% identical stock `v2.9.0` (`ktq-2.9.0`) behavior with zero shared-memory, pinned-memory, or thread overhead.
 2. **Core patch 1 (`kDraft = 16`, serial drafter relay, Stage-0 coupling guard):**
    Raises `PipeTokens::kDraft` from `8` to `16` (with header layout check), relays `RAD_DRAFT_SERIAL` drafters (`finish_serial_drafter`) alongside block drafters (`finish_block_drafter`), and clears `draft_coupling` on Stage 0 where no drafter is declared. This unlocks full depth-15 DFlash1/DFlash2 (`num-speculative-tokens: 15`) and serial MTP/assistant heads (`num-speculative-tokens: 6` with `draft-coupling: on`) across all plugins. On an unpatched `kDraft = 8` core, cap DFlash2 at `num-speculative-tokens: 7` and set `num-speculative-tokens: 0` for DFlash1 and serial MTP.
 3. **Core patch 2 (`pipe_remote_drafter` -> `batch split ON` with speculation):**

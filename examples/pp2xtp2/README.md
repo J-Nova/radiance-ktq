@@ -1,13 +1,13 @@
-# Experimental PP2xTP2 Serving Examples (`v2.8.0` / `r2.8.0/pp2xtp2`)
+# Experimental PP2xTP2 Serving Examples (`v2.9.0` / `r2.9.0/pp2xtp2`)
 
-These configs run experimental 2-stage pipeline parallelism (`PP2xTP2`) across 4 GPUs (2 GPUs per stage, `TP2`) using the patched `hugypufy/radiance` (`v2.8.0` + `pp2xtp2` + `draft16` + `batch split ON`) core build and `radiance-ktq` plugins.
+These configs run experimental 2-stage pipeline parallelism (`PP2xTP2`) across 4 GPUs (2 GPUs per stage, `TP2`) using the patched `hugypufy/radiance` (`v2.9.0` + `pp2xtp2` + `draft16` + `batch split ON`) core build and `radiance-ktq` plugins.
 
 Read [`docs/PP2XTP2.md`](../../docs/PP2XTP2.md) before launching. Key requirements:
 
 - Launch Stage 0 (`RADIANCE_PIPE_STAGE=0/2`, `ROCR_VISIBLE_DEVICES=0,1`, port `8080`) and Stage 1 (`RADIANCE_PIPE_STAGE=1/2`, `ROCR_VISIBLE_DEVICES=2,3`, port `8081`) as two separate processes sharing the same `RADIANCE_PIPE_SHM` path, fronted by a dual-stage proxy (listen backlog `>= 128` for `c=32`).
-- Unmodified stock Radiance `v2.8.0` ignores `RADIANCE_PIPE_STAGE`; use the single-process `examples/*-tp2.yaml` configs on stock `v2.8.0`.
+- Unmodified stock Radiance `v2.9.0` ignores `RADIANCE_PIPE_STAGE`; use the single-process `examples/*-tp2.yaml` configs on stock `v2.9.0`.
 - Stage 1 configs for multimodal models set `mm-max-patches: 0` and omit `vision-tower-placement: ram` (text-only PP on Stage 1).
-- On the patched `pp2xtp2-2.8.0-draft16` core (`PipeTokens::kDraft = 16`, serial drafter relay, `pipe_remote_drafter`), full depth-15 DFlash1/DFlash2 (`num-speculative-tokens: 15`) and serial MTP/assistant heads (`num-speculative-tokens: 6` with `draft-coupling: on`) run with `batch split ON`. On an unpatched `kDraft = 8` core, cap DFlash2 at `7` and set `0` for DFlash1 and serial MTP.
+- On the patched `pp2xtp2-2.9.0-draft16` core (`PipeTokens::kDraft = 16`, serial drafter relay, `pipe_remote_drafter`), full depth-15 DFlash1/DFlash2 (`num-speculative-tokens: 15`) and serial MTP/assistant heads (`num-speculative-tokens: 6` with `draft-coupling: on`) run with `batch split ON`. On an unpatched `kDraft = 8` core, cap DFlash2 at `7` and set `0` for DFlash1 and serial MTP.
 
 ## Stage Config Pairs
 

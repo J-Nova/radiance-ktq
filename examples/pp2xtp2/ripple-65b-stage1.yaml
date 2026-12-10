@@ -1,5 +1,5 @@
 # Ricursive Ripple-65B-Preview KTQ (or EXL3-V3) PP2xTP2 Stage 1 (layers 40..79) on 2x RDNA 4
-# Requires patched hugypufy/radiance (v2.8.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
+# Requires patched hugypufy/radiance (v2.9.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 1 (GPUs 2,3) alongside ripple-65b-stage0.yaml (GPUs 0,1):
 #   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_PIPE_STAGE=1/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
