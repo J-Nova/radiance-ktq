@@ -142,7 +142,7 @@ extract_sdk() {
   local cname="ktq-sdk-extract-${RADIANCE_VER}-$$"
   trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' RETURN
   docker create --name "$cname" "$IMAGE" >/dev/null
-  docker cp "${cname}:/opt/radiance/." "$SDK_DIR/"
+  docker export "$cname" | tar -xC "$SDK_DIR" --strip-components=2 opt/radiance
   docker rm -f "$cname" >/dev/null
 }
 

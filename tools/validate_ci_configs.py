@@ -208,7 +208,8 @@ ALLOWED_MODEL_KEYS = {
     "aliases", "autodiagnose", "busy-prefill-chunk", "calib-corpus", "calib-dir",
     "calib-layers", "cards", "chat-template-kwargs", "checkpoint-dir",
     "checkpoint-draft-window", "checkpoint-dtype", "checkpoint-interval",
-    "checkpoint-io", "checkpoint-policy", "checkpoint-slots", "control-vector",
+    "checkpoint-io", "checkpoint-policy", "checkpoint-slots",
+    "checkpoint-staging-slots", "control-vector",
     "control-vector-slots", "control-vector-variant", "copyless-residents",
     "debug-draft-oracle", "debug-graph", "debug-placement", "debug-selection",
     "default-max-tokens", "deterministic", "diagnose", "diagnose-baseline",
@@ -252,7 +253,7 @@ ALLOWED_MODEL_KEYS = {
     "top-k", "top-p", "tp", "tp-attn-split", "tp-wire", "tp-wire-min-kb",
     "ttl", "typical-p", "video-fps", "video-max-frame-tokens",
     "video-max-frames", "video-max-pixels", "video-min-frames",
-    "video-min-pixels", "vision-tower-placement", "weight-prefetch",
+    "video-min-pixels", "vision-tower-placement", "voice-dir", "weight-prefetch",
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 

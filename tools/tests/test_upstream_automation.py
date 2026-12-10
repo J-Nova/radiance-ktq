@@ -51,26 +51,26 @@ class TestUpstreamAutomation(unittest.TestCase):
                     out.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, out)
 
-            # Dry-run bump to 2.9.0 / ABI 50 reports changes without modifying files.
-            dr = bump_radiance_version.apply_bump(dst, "2.9.0", 50, dry_run=True)
+            # Dry-run bump to synthetic future version reports changes without modifying files.
+            dr = bump_radiance_version.apply_bump(dst, "99.0.0", 999, dry_run=True)
             self.assertIn("radiance-target.json", dr)
             self.assertIn("CMakeLists.txt", dr)
             self.assertIn(".forgejo/workflows/ci.yml", dr)
             self.assertEqual(bump_radiance_version.load_target(dst)["radiance_abi"], int(target["radiance_abi"]))
 
             # Live bump updates all files and --check passes on the bumped repo.
-            changed = bump_radiance_version.apply_bump(dst, "2.9.0", 50, dry_run=False)
+            changed = bump_radiance_version.apply_bump(dst, "99.0.0", 999, dry_run=False)
             self.assertGreaterEqual(len(changed), 15)
-            self.assertEqual(bump_radiance_version.load_target(dst)["radiance_version"], "2.9.0")
-            self.assertEqual(bump_radiance_version.load_target(dst)["radiance_abi"], 50)
-            self.assertEqual(bump_radiance_version.apply_bump(dst, "2.9.0", 50, check_only=True), [])
+            self.assertEqual(bump_radiance_version.load_target(dst)["radiance_version"], "99.0.0")
+            self.assertEqual(bump_radiance_version.load_target(dst)["radiance_abi"], 999)
+            self.assertEqual(bump_radiance_version.apply_bump(dst, "99.0.0", 999, check_only=True), [])
 
             cmake_txt = (dst / "CMakeLists.txt").read_text(encoding="utf-8")
-            self.assertIn("find_package(radiance 50 REQUIRED)", cmake_txt)
-            self.assertIn("ktq_require_abi(50)", cmake_txt)
+            self.assertIn("find_package(radiance 999 REQUIRED)", cmake_txt)
+            self.assertIn("ktq_require_abi(999)", cmake_txt)
             ci_txt = (dst / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
-            self.assertIn("--branch v2.9.0", ci_txt)
-            self.assertIn("Radiance v2.9.0 ABI 50", ci_txt)
+            self.assertIn("--branch v99.0.0", ci_txt)
+            self.assertIn("Radiance v99.0.0 ABI 999", ci_txt)
 
     def test_upstream_watch_report_detects_abi_vendored_and_config_changes(self) -> None:
         if shutil.which("git") is None:
@@ -108,7 +108,7 @@ class TestUpstreamAutomation(unittest.TestCase):
                 "ABI_FIELD(RadGeneratorDecl, rope_scheme)\n",
             )
             write_rel("arch/qwen4exp_fp8/rad_qsa.h", "// v2.9.0 fix\n")
-            write_rel("core/config.cpp", 'flag("--tp");\nflag("--checkpoint-staging-slots");\n')
+            write_rel("core/config.cpp", 'flag("--tp");\nflag("--synthetic-future-flag");\n')
             subprocess.run(["git", "-C", str(up), "add", "-A"], check=True)
             subprocess.run(["git", "-C", str(up), "commit", "-q", "-m", "Radiance 2.9.0"], env=env, check=True)
             subprocess.run(["git", "-C", str(up), "tag", "v2.9.0"], check=True)
@@ -122,12 +122,12 @@ class TestUpstreamAutomation(unittest.TestCase):
             self.assertTrue(analysis["abi_bumped"])
             self.assertEqual(len(analysis["added_abi_rows"]), 1)
             self.assertEqual(len(analysis["vendored_hits"]), 1)
-            self.assertIn("checkpoint-staging-slots", analysis["new_config_flags"])
+            self.assertIn("synthetic-future-flag", analysis["new_config_flags"])
 
             md = upstream_watch.render_impact_report(analysis, target_version="2.9.0", docker_image_ready=False)
             self.assertIn("ABI `49` -> **`50`**", md)
             self.assertIn("plugins/qwen4_ktq/rad_qsa.h", md)
-            self.assertIn("`checkpoint-staging-slots`", md)
+            self.assertIn("`synthetic-future-flag`", md)
             self.assertIn("not yet published", md)
             self.assertTrue(all(ord(c) < 128 for c in md))
 
