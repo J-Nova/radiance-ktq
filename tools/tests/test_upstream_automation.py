@@ -178,7 +178,9 @@ class TestUpstreamAutomation(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("stilldeadcode/radiance:2.9.0", res.stdout)
-        self.assertIn("tools/release_oot.sh", res.stdout)
+        self.assertIn("tools/verify_oot.sh", res.stdout)
+        self.assertIn("tools/package_release.sh", res.stdout)
+        self.assertIn("[unlocked, parallel]", res.stdout)
         self.assertIn("never tags or publishes", res.stdout)
 
 

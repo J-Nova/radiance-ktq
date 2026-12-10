@@ -6,15 +6,38 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
     name: Unit Tests, Script Syntax, Dry-Runs, Privacy Lint, and Config/Recipe Validation
     runs-on: codeberg-tiny
+    outputs:
+      needs_cpp: ${{ steps.changes.outputs.needs_cpp }}
+      docs_only: ${{ steps.changes.outputs.docs_only }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Detect changed files for docs-only fast path
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 -B tools/ci_change_filter.py \
+              --base "origin/${{ github.base_ref }}" \
+              --head HEAD \
+              --three-dot \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/ci_change_filter.py \
+              --base "${{ github.event.before }}" \
+              --head "${{ github.sha }}" \
+              --github-output "$GITHUB_OUTPUT"
+          fi
 
       - name: Run Python unit tests
         run: |
@@ -30,6 +53,8 @@ jobs:
           bash tools/smoke_docker_oot.sh --dry-run
           bash tools/release_oot.sh --dry-run --version ktq-2.9.0-r0.6.5-ci
           bash tools/auto_release_gate.sh --dry-run --version ktq-2.9.0-r0.6.5-ci
+          python3 -B tools/check_release_ready.py --version ktq-2.9.0-r0.6.6 --offline --skip-artifact-check
+          python3 -B tools/create_draft_release.py --version ktq-2.9.0-r0.6.6 --dry-run --offline --skip-artifact-check
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
@@ -65,6 +90,8 @@ jobs:
 
   host-build:
     name: Host Build and CTest (${{ matrix.name }}, Radiance v2.9.0 ABI 50, HIP=OFF)
+    needs: [ checks ]
+    if: needs.checks.outputs.needs_cpp == 'true'
     runs-on: codeberg-medium
     strategy:
       fail-fast: false

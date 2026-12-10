@@ -4,17 +4,18 @@
 # auto_release_gate.sh -- portable end-to-end SDK extraction + release gate pipeline.
 #
 # Automates the post-merge / pre-tag verification loop on a ROCm gfx1201 build host:
-#   1. Pulls (or checks) stock stilldeadcode/radiance:<ver> and extracts /opt/radiance SDK.
-#   2. Optionally serializes via flock on --lock-file.
-#   3. Runs tools/release_oot.sh (verify_oot.sh, package_release.sh, smoke_docker_oot.sh, notes draft).
-#   4. Optionally runs radisa binary ISA audit on packaged gfx1201 kernel plugins.
-#   5. Writes a structured Markdown gate summary without creating tags or publishing releases.
+#   1. Pulls (or checks) stock stilldeadcode/radiance:<ver> and extracts /opt/radiance SDK (unlocked).
+#   2. Acquires optional --lock-file ONLY for tools/verify_oot.sh + tools/package_release.sh.
+#   3. Releases the build lock and runs smoke_docker_oot.sh --tarball, optional radisa ISA audit
+#      (parsed via coverage.json so review-only findings do not falsely fail), and release_notes_draft.py
+#      in parallel.
+#   4. Writes structured Markdown and JSON gate reports without creating tags or publishing releases.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_JSON="${SRC}/radiance-target.json"
 
-DEFAULT_VER="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.8.0")"
+DEFAULT_VER="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.9.0")"
 VERSION=""
 RADIANCE_VER="$DEFAULT_VER"
 IMAGE=""
@@ -26,6 +27,7 @@ LOCK_FILE=""
 RADISA_DIR=""
 JOBS=""
 PULL_IMAGE=1
+SKIP_ISOLATED=0
 DRY_RUN=0
 
 usage() {
@@ -33,19 +35,20 @@ usage() {
 Usage: auto_release_gate.sh --version <tag> [options]
 
 Extract the stock Radiance SDK from Docker and run the full OOT verification,
-packaging, Docker smoke, and optional radisa ISA audit pipeline without tagging.
+packaging, parallel Docker smoke + optional radisa ISA audit pipeline without tagging.
 
 Options:
-  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.6.6) [required]
+  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.6.7) [required]
   --radiance-ver VER    Stock Radiance SemVer (default from radiance-target.json: ${DEFAULT_VER})
   --image IMAGE         Stock Radiance image (default: stilldeadcode/radiance:<radiance-ver>)
   --arch TAG            Archive arch tag (default: linux-x86_64-gfx1201)
   --sdk-dir DIR         Target directory for extracted /opt/radiance SDK
   --work-dir DIR        Build and staging work directory
-  --out-dir DIR         Output directory for tarball, .sha256, notes, and gate report
-  --lock-file PATH      Optional flock path to serialize concurrent builds
-  --radisa-dir DIR      Optional path to radisa checkout containing run.sh for ISA audit
+  --out-dir DIR         Output directory for tarball, .sha256, notes, and gate reports
+  --lock-file PATH      Optional flock path scoped strictly to verify_oot.sh + package_release.sh
+  --radisa-dir DIR      Optional path to radisa checkout containing run.sh for parallel ISA audit
   --jobs N              Parallel build jobs (default: min(nproc, 24))
+  --skip-isolated       Pass --skip-isolated to tools/verify_oot.sh (fast PR check only)
   --no-pull             Skip docker pull and use an already-local stock image
   --dry-run             Print planned commands without modifying files or running Docker
   -h, --help            Show this help
@@ -54,25 +57,26 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version)      [ "$#" -ge 2 ] || { echo "ERROR: --version requires a value" >&2; exit 2; }; VERSION="$2"; shift 2 ;;
-    --radiance-ver) [ "$#" -ge 2 ] || { echo "ERROR: --radiance-ver requires a value" >&2; exit 2; }; RADIANCE_VER="$2"; shift 2 ;;
-    --image)        [ "$#" -ge 2 ] || { echo "ERROR: --image requires a value" >&2; exit 2; }; IMAGE="$2"; shift 2 ;;
-    --arch)         [ "$#" -ge 2 ] || { echo "ERROR: --arch requires a value" >&2; exit 2; }; ARCH="$2"; shift 2 ;;
-    --sdk-dir)      [ "$#" -ge 2 ] || { echo "ERROR: --sdk-dir requires a value" >&2; exit 2; }; SDK_DIR="$2"; shift 2 ;;
-    --work-dir)     [ "$#" -ge 2 ] || { echo "ERROR: --work-dir requires a value" >&2; exit 2; }; WORK_DIR="$2"; shift 2 ;;
-    --out-dir)      [ "$#" -ge 2 ] || { echo "ERROR: --out-dir requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
-    --lock-file)    [ "$#" -ge 2 ] || { echo "ERROR: --lock-file requires a value" >&2; exit 2; }; LOCK_FILE="$2"; shift 2 ;;
-    --radisa-dir)   [ "$#" -ge 2 ] || { echo "ERROR: --radisa-dir requires a value" >&2; exit 2; }; RADISA_DIR="$2"; shift 2 ;;
-    --jobs)         [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }; JOBS="$2"; shift 2 ;;
-    --no-pull)      PULL_IMAGE=0; shift ;;
-    --dry-run)      DRY_RUN=1; shift ;;
-    -h|--help)      usage; exit 0 ;;
-    *)              echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    --version)       [ "$#" -ge 2 ] || { echo "ERROR: --version requires a value" >&2; exit 2; }; VERSION="$2"; shift 2 ;;
+    --radiance-ver)  [ "$#" -ge 2 ] || { echo "ERROR: --radiance-ver requires a value" >&2; exit 2; }; RADIANCE_VER="$2"; shift 2 ;;
+    --image)         [ "$#" -ge 2 ] || { echo "ERROR: --image requires a value" >&2; exit 2; }; IMAGE="$2"; shift 2 ;;
+    --arch)          [ "$#" -ge 2 ] || { echo "ERROR: --arch requires a value" >&2; exit 2; }; ARCH="$2"; shift 2 ;;
+    --sdk-dir)       [ "$#" -ge 2 ] || { echo "ERROR: --sdk-dir requires a value" >&2; exit 2; }; SDK_DIR="$2"; shift 2 ;;
+    --work-dir)      [ "$#" -ge 2 ] || { echo "ERROR: --work-dir requires a value" >&2; exit 2; }; WORK_DIR="$2"; shift 2 ;;
+    --out-dir)       [ "$#" -ge 2 ] || { echo "ERROR: --out-dir requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
+    --lock-file)     [ "$#" -ge 2 ] || { echo "ERROR: --lock-file requires a value" >&2; exit 2; }; LOCK_FILE="$2"; shift 2 ;;
+    --radisa-dir)    [ "$#" -ge 2 ] || { echo "ERROR: --radisa-dir requires a value" >&2; exit 2; }; RADISA_DIR="$2"; shift 2 ;;
+    --jobs)          [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }; JOBS="$2"; shift 2 ;;
+    --skip-isolated) SKIP_ISOLATED=1; shift ;;
+    --no-pull)       PULL_IMAGE=0; shift ;;
+    --dry-run)       DRY_RUN=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    *)               echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.6.6)" >&2
+  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.6.7)" >&2
   exit 2
 fi
 
@@ -101,7 +105,14 @@ fi
 
 PKG="radiance-ktq-${VERSION}-${ARCH}"
 TARBALL="${OUT_DIR}/${PKG}.tar.gz"
+NOTES_OUT="${OUT_DIR}/RELEASE_NOTES_${VERSION}.md"
 REPORT="${OUT_DIR}/GATE_REPORT_${VERSION}.md"
+REPORT_JSON="${OUT_DIR}/GATE_REPORT_${VERSION}.json"
+
+VERIFY_FLAGS=()
+if [ "$SKIP_ISOLATED" -eq 1 ]; then
+  VERIFY_FLAGS+=(--skip-isolated)
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] Release tag   : $VERSION"
@@ -110,18 +121,22 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] Work dir      : $WORK_DIR"
   echo "[dry-run] Output dir    : $OUT_DIR"
   echo "[dry-run] Build jobs    : $JOBS"
-  echo "[dry-run] Lock file     : ${LOCK_FILE:-none}"
+  echo "[dry-run] Skip isolated : $SKIP_ISOLATED"
+  echo "[dry-run] Lock file     : ${LOCK_FILE:-none} (build/package only)"
   echo "[dry-run] radisa dir    : ${RADISA_DIR:-none}"
   echo "[dry-run] Planned steps:"
   if [ "$PULL_IMAGE" -eq 1 ]; then
-    echo "  1. docker pull $IMAGE"
+    echo "  1. [unlocked] docker pull $IMAGE"
   fi
-  echo "  2. Extract /opt/radiance from $IMAGE into $SDK_DIR (unique container name)"
-  echo "  3. ${LOCK_FILE:+flock $LOCK_FILE }bash $SRC/tools/release_oot.sh --version $VERSION --prefix $SDK_DIR --image $IMAGE --arch $ARCH --jobs $JOBS --work-dir $WORK_DIR/release --out-dir $OUT_DIR"
+  echo "  2. [unlocked] Extract /opt/radiance from $IMAGE into $SDK_DIR via docker export | tar"
+  echo "  3. [${LOCK_FILE:+flock $LOCK_FILE / }build] JOBS=$JOBS bash $SRC/tools/verify_oot.sh $SDK_DIR $WORK_DIR/verify ${VERIFY_FLAGS[*]:-}"
+  echo "  4. [${LOCK_FILE:+flock $LOCK_FILE / }package] bash $SRC/tools/package_release.sh $WORK_DIR/verify/home $VERSION $ARCH $OUT_DIR"
+  echo "  5a. [unlocked, parallel] bash $SRC/tools/smoke_docker_oot.sh --tarball $TARBALL --image $IMAGE --work-dir $WORK_DIR/smoke"
   if [ -n "$RADISA_DIR" ]; then
-    echo "  4. Unpack $TARBALL and run bash $RADISA_DIR/run.sh <unpacked/kernels> $SRC $WORK_DIR/radisa-out"
+    echo "  5b. [unlocked, parallel] Unpack $TARBALL, run bash $RADISA_DIR/run.sh, and verify coverage.json (error=0, incomplete=0, 100% decoded)"
   fi
-  echo "  5. Write structured gate summary to $REPORT (never tags or publishes)"
+  echo "  5c. [unlocked, parallel] python3 -B $SRC/tools/release_notes_draft.py --repo $SRC --version $VERSION --arch $ARCH --image $IMAGE --out $NOTES_OUT"
+  echo "  6. Write structured gate reports to $REPORT and $REPORT_JSON (never tags or publishes)"
   exit 0
 fi
 
@@ -146,58 +161,213 @@ extract_sdk() {
   docker rm -f "$cname" >/dev/null
 }
 
-run_pipeline() {
-  extract_sdk
+run_build_and_package() {
+  echo "=== 3. Running tools/verify_oot.sh (JOBS=$JOBS) ==="
+  JOBS="$JOBS" bash "$SRC/tools/verify_oot.sh" "$SDK_DIR" "$WORK_DIR/verify" "${VERIFY_FLAGS[@]}"
 
-  echo "=== 3. Running tools/release_oot.sh (verify, package, Docker smoke, notes draft) ==="
-  bash "$SRC/tools/release_oot.sh" \
-    --version "$VERSION" \
-    --prefix "$SDK_DIR" \
-    --image "$IMAGE" \
-    --arch "$ARCH" \
-    --jobs "$JOBS" \
-    --work-dir "$WORK_DIR/release" \
-    --out-dir "$OUT_DIR"
-
-  local radisa_status="skipped (--radisa-dir not provided)"
-  if [ -n "$RADISA_DIR" ]; then
-    echo "=== 4. Running radisa ISA audit on packaged gfx1201 kernels ==="
-    local unpack="$WORK_DIR/radisa-unpack"
-    local r_out="$WORK_DIR/radisa-out"
-    rm -rf "$unpack" "$r_out"
-    mkdir -p "$unpack"
-    tar -xzf "$TARBALL" --strip-components=1 -C "$unpack"
-    bash "$RADISA_DIR/run.sh" "$unpack/kernels" "$SRC" "$r_out"
-    radisa_status="PASS (report in $r_out)"
-  fi
-
-  local sha
-  sha="$(awk '{print $1}' "${TARBALL}.sha256")"
-  local size_bytes
-  size_bytes="$(stat -c '%s' "$TARBALL")"
-  cat > "$REPORT" <<EOF
-# Automated Release Gate Report: ${VERSION}
-
-- **Stock Radiance image:** \`${IMAGE}\`
-- **Arch tag:** \`${ARCH}\`
-- **Tarball:** \`$(basename "$TARBALL")\` (\`${size_bytes}\` bytes)
-- **SHA-256:** \`${sha}\`
-- **verify_oot.sh + package_release.sh + smoke_docker_oot.sh:** PASS
-- **radisa ISA audit:** ${radisa_status}
-- **Release notes draft:** \`${OUT_DIR}/RELEASE_NOTES_${VERSION}.md\`
-
-Ready for maintainer review and approval before tagging and publishing.
-EOF
-  echo "=== GATE REPORT WRITTEN: $REPORT ==="
-  cat "$REPORT"
+  echo "=== 4. Running tools/package_release.sh ==="
+  bash "$SRC/tools/package_release.sh" "$WORK_DIR/verify/home" "$VERSION" "$ARCH" "$OUT_DIR"
 }
 
+run_radisa_and_check() {
+  local unpack="$WORK_DIR/radisa-unpack"
+  local r_out="$WORK_DIR/radisa-out"
+  local summary_json="$WORK_DIR/radisa-summary.json"
+  rm -rf "$unpack" "$r_out" "$summary_json"
+  mkdir -p "$unpack"
+  tar -xzf "$TARBALL" --strip-components=1 -C "$unpack"
+  # radisa/run.sh returns exit code 2 when review > 0 even if error == 0 and incomplete == 0.
+  set +e
+  bash "$RADISA_DIR/run.sh" "$unpack/kernels" "$SRC" "$r_out"
+  local rc=$?
+  set -e
+  python3 -B - "$r_out/coverage.json" "$summary_json" "$rc" <<'PY'
+import json, pathlib, sys
+
+cov_path = pathlib.Path(sys.argv[1])
+out_path = pathlib.Path(sys.argv[2])
+rc = int(sys.argv[3])
+if not cov_path.is_file():
+    print(f"ERROR: radisa coverage.json missing at {cov_path} (rc={rc})", file=sys.stderr)
+    sys.exit(1)
+
+cov = json.loads(cov_path.read_text(encoding="utf-8"))
+findings = cov.get("findings") or {}
+errors = int(findings.get("error", -1))
+incomplete = int(findings.get("incomplete", -1))
+review = int(findings.get("review", 0))
+info = int(findings.get("info", 0))
+exp_k = int(cov.get("expected_kernels", 0))
+dec_k = int(cov.get("fully_decoded_kernels", 0))
+exp_b = int(cov.get("expected_bytes", 0))
+dec_b = int(cov.get("decoded_bytes", 0))
+objs = int(cov.get("unique_objects", 0))
+
+ok = (exp_k > 0 and dec_k == exp_k and dec_b == exp_b and errors == 0 and incomplete == 0)
+summary = {
+    "status": "PASS" if ok else "FAIL",
+    "raw_exit_code": rc,
+    "unique_objects": objs,
+    "fully_decoded_kernels": dec_k,
+    "expected_kernels": exp_k,
+    "decoded_bytes": dec_b,
+    "expected_bytes": exp_b,
+    "errors": errors,
+    "incomplete": incomplete,
+    "review": review,
+    "info": info,
+}
+out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+print(
+    f"RADISA COVERAGE: status={summary['status']} objects={objs} "
+    f"kernels={dec_k}/{exp_k} bytes={dec_b}/{exp_b} "
+    f"error={errors} incomplete={incomplete} review={review}"
+)
+sys.exit(0 if ok else 1)
+PY
+}
+
+# Stage A: Unlocked SDK extraction
+extract_sdk
+
+# Stage B: Build and package under optional flock (released immediately after packaging)
 if [ -n "$LOCK_FILE" ]; then
   mkdir -p "$(dirname "$LOCK_FILE")"
-  exec 9>"$LOCK_FILE"
   echo "Waiting for build lock: $LOCK_FILE"
-  flock 9
-  run_pipeline
+  (
+    exec 9>"$LOCK_FILE"
+    flock 9
+    run_build_and_package
+  )
+  echo "=== Released build lock: $LOCK_FILE ==="
 else
-  run_pipeline
+  run_build_and_package
 fi
+
+# Stage C: Unlocked parallel verification (Docker smoke + optional radisa + notes draft)
+echo "=== 5. Running Docker smoke, notes draft, and optional radisa ISA audit in parallel ==="
+mkdir -p "$WORK_DIR/smoke"
+SMOKE_LOG="$WORK_DIR/smoke.log"
+RADISA_LOG="$WORK_DIR/radisa.log"
+NOTES_LOG="$WORK_DIR/notes.log"
+
+bash "$SRC/tools/smoke_docker_oot.sh" \
+  --tarball "$TARBALL" \
+  --image "$IMAGE" \
+  --work-dir "$WORK_DIR/smoke" >"$SMOKE_LOG" 2>&1 &
+PID_SMOKE=$!
+
+python3 -B "$SRC/tools/release_notes_draft.py" \
+  --repo "$SRC" \
+  --version "$VERSION" \
+  --arch "$ARCH" \
+  --image "$IMAGE" \
+  --out "$NOTES_OUT" >"$NOTES_LOG" 2>&1 &
+PID_NOTES=$!
+
+PID_RADISA=""
+if [ -n "$RADISA_DIR" ]; then
+  run_radisa_and_check >"$RADISA_LOG" 2>&1 &
+  PID_RADISA=$!
+fi
+
+FAIL=0
+if ! wait "$PID_SMOKE"; then
+  echo "ERROR: smoke_docker_oot.sh failed; see $SMOKE_LOG" >&2
+  tail -n 40 "$SMOKE_LOG" >&2 || true
+  FAIL=1
+else
+  echo "--- Docker smoke PASS ---"
+fi
+
+if ! wait "$PID_NOTES"; then
+  echo "ERROR: release_notes_draft.py failed; see $NOTES_LOG" >&2
+  tail -n 40 "$NOTES_LOG" >&2 || true
+  FAIL=1
+else
+  echo "--- Release notes draft PASS ---"
+fi
+
+RADISA_STATUS="skipped"
+if [ -n "$PID_RADISA" ]; then
+  if ! wait "$PID_RADISA"; then
+    echo "ERROR: radisa ISA audit failed; see $RADISA_LOG" >&2
+    tail -n 40 "$RADISA_LOG" >&2 || true
+    FAIL=1
+    RADISA_STATUS="FAIL"
+  else
+    echo "--- radisa ISA audit PASS ---"
+    RADISA_STATUS="PASS"
+  fi
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+SHA="$(awk '{print $1}' "${TARBALL}.sha256")"
+SIZE_BYTES="$(stat -c '%s' "$TARBALL")"
+GIT_SHA="$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+python3 -B - "$REPORT" "$REPORT_JSON" "$VERSION" "$IMAGE" "$ARCH" "$(basename "$TARBALL")" "$SIZE_BYTES" "$SHA" "$GIT_SHA" "$NOTES_OUT" "$RADISA_STATUS" "$WORK_DIR/radisa-summary.json" "$SKIP_ISOLATED" <<'PY'
+import json, pathlib, sys
+
+md_path = pathlib.Path(sys.argv[1])
+json_path = pathlib.Path(sys.argv[2])
+version, image, arch, tarball_name = sys.argv[3:7]
+size_bytes = int(sys.argv[7])
+sha, git_sha, notes_out, radisa_status = sys.argv[8:12]
+radisa_json_path = pathlib.Path(sys.argv[12])
+skip_isolated = sys.argv[13] == "1"
+
+radisa_data = None
+if radisa_json_path.is_file():
+    radisa_data = json.loads(radisa_json_path.read_text(encoding="utf-8"))
+
+payload = {
+    "version": version,
+    "git_sha": git_sha,
+    "stock_image": image,
+    "arch": arch,
+    "tarball_name": tarball_name,
+    "size_bytes": size_bytes,
+    "sha256": sha,
+    "verify_oot": "PASS",
+    "isolated_builds": "skipped" if skip_isolated else "PASS",
+    "smoke_docker": "PASS",
+    "radisa_status": radisa_status,
+    "radisa": radisa_data,
+    "notes_draft": notes_out,
+    "overall_pass": (radisa_status in ("PASS", "skipped")),
+}
+json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+radisa_line = radisa_status
+if radisa_data:
+    radisa_line = (
+        f"{radisa_status} ({radisa_data['unique_objects']} unique objects, "
+        f"{radisa_data['fully_decoded_kernels']}/{radisa_data['expected_kernels']} kernels decoded, "
+        f"{radisa_data['decoded_bytes']} bytes, {radisa_data['errors']} ISA errors)"
+    )
+
+md = f"""# Automated Release Gate Report: {version}
+
+- **Commit:** `{git_sha}`
+- **Stock Radiance image:** `{image}`
+- **Arch tag:** `{arch}`
+- **Tarball:** `{tarball_name}` (`{size_bytes}` bytes)
+- **SHA-256:** `{sha}`
+- **verify_oot.sh:** PASS (isolated builds: `{payload['isolated_builds']}`)
+- **smoke_docker_oot.sh --tarball:** PASS
+- **radisa ISA audit:** {radisa_line}
+- **Release notes draft:** `{notes_out}`
+
+Ready for maintainer review and Draft release staging before publishing.
+"""
+md_path.write_text(md, encoding="utf-8")
+PY
+
+echo "=== GATE REPORTS WRITTEN ==="
+echo "Markdown: $REPORT"
+echo "JSON    : $REPORT_JSON"
+cat "$REPORT"
