@@ -1035,6 +1035,7 @@ static const RadParamSpec pKvStore[] = {
      * be derived from the tokens written. */
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    P_INTO("rope_dim"),
 };
 static const RadParamSpec pHy4KvStore[] = {
     { "M", RAD_P_INT, RAD_REQUIRED }, { "head_dim", RAD_P_INT, RAD_REQUIRED },
@@ -1057,6 +1058,7 @@ static const RadParamSpec pKvStoreStreamed[] = {
     { "kv_dtype",   RAD_P_STR, RAD_REQUIRED },
     P_F64O("k_scale"),
     P_F64O("v_scale"),
+    P_INTO("rope_dim"),
 };
 static const RadOperandSpec oKvStoreStreamed[] = {
     { "k",            RAD_OPD_IN,    0 },
