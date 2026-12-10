@@ -234,6 +234,49 @@ def analyze_upstream_diff(
     }
 
 
+def classify_risk(analysis: dict) -> dict:
+    """Classify upstream Radiance update risk for Modus-1/2 release automation.
+
+    Returns {"level": "low"|"medium"|"high", "reasons": list[str]}.
+      - high: vendored headers touched, removed ABI layout rows, or unknown ABI
+      - medium: ABI bumped, new config flags, or core abi/arch/libr4d changes
+      - low: none of the above (pure upstream maintenance/runtime update)
+    """
+    high_reasons: list[str] = []
+    med_reasons: list[str] = []
+
+    if analysis.get("new_abi") is None:
+        high_reasons.append("unable to parse RAD_ABI_VERSION in upstream tag")
+    if analysis.get("vendored_hits"):
+        names = ", ".join(h["local"] for h in analysis["vendored_hits"])
+        high_reasons.append(f"vendored headers changed upstream ({names})")
+    if analysis.get("removed_abi_rows"):
+        high_reasons.append(
+            f"{len(analysis['removed_abi_rows'])} ABI layout row(s) removed in rad_abi_layout_rows.h"
+        )
+
+    if analysis.get("abi_bumped"):
+        med_reasons.append(
+            f"Plugin ABI bumped ({analysis.get('old_abi')} -> {analysis.get('new_abi')})"
+        )
+    if analysis.get("abi_files"):
+        med_reasons.append(f"{len(analysis['abi_files'])} abi/ file(s) changed")
+    if analysis.get("arch_common_files"):
+        med_reasons.append(f"{len(analysis['arch_common_files'])} arch/common/ file(s) changed")
+    if analysis.get("arch_files"):
+        med_reasons.append(f"{len(analysis['arch_files'])} tracked reference arch file(s) changed")
+    if analysis.get("libr4d_files"):
+        med_reasons.append(f"{len(analysis['libr4d_files'])} libr4d/ file(s) changed")
+    if analysis.get("new_config_flags"):
+        med_reasons.append(f"{len(analysis['new_config_flags'])} new config key(s) detected")
+
+    if high_reasons:
+        return {"level": "high", "reasons": high_reasons + med_reasons}
+    if med_reasons:
+        return {"level": "medium", "reasons": med_reasons}
+    return {"level": "low", "reasons": ["no ABI, vendored header, schema, or tracked arch changes detected"]}
+
+
 def render_impact_report(
     analysis: dict,
     *,
@@ -242,6 +285,8 @@ def render_impact_report(
 ) -> str:
     old_abi = analysis["old_abi"]
     new_abi = analysis["new_abi"]
+    risk = classify_risk(analysis)
+    risk_badge = risk["level"].upper()
     abi_line = (
         f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 14 OOT plugins)"
         if analysis["abi_bumped"]
@@ -252,6 +297,7 @@ def render_impact_report(
         f"Automated upstream impact report for **Radiance `v{target_version}`** (`{analysis['from_ref']}..{analysis['to_ref']}`).",
         "",
         "## Summary",
+        f"- **Risk level:** **`{risk_badge}`** ({'; '.join(risk['reasons'])})",
         f"- **Plugin ABI:** {abi_line}",
         f"- **Changed upstream files:** `{analysis['total_changed_files']}`",
         f"- **Commits in range:** `{len(analysis['commits'])}`",
@@ -424,10 +470,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(md)
 
-    if args.github_output and analysis["new_abi"]:
+    if args.github_output:
+        risk = classify_risk(analysis)
         with open(args.github_output, "a", encoding="utf-8") as fh:
-            fh.write(f"new_abi={analysis['new_abi']}\n")
-            fh.write(f"abi_bumped={'true' if analysis['abi_bumped'] else 'false'}\n")
+            if analysis["new_abi"]:
+                fh.write(f"new_abi={analysis['new_abi']}\n")
+                fh.write(f"abi_bumped={'true' if analysis['abi_bumped'] else 'false'}\n")
+            fh.write(f"risk_level={risk['level']}\n")
     return 0
 
 
@@ -456,10 +505,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     pr_title = f"WIP: build(abi): port radiance-ktq to Radiance v{target_ver} (ABI {new_abi})"
 
     if args.dry_run:
+        risk = classify_risk(analysis)
         print(f"[dry-run] Issue title : {issue_title}")
         print(f"[dry-run] Port branch : {branch_name}")
         print(f"[dry-run] Draft PR    : {pr_title}")
         print(f"[dry-run] Detected ABI: {cur_abi} -> {new_abi}")
+        print(f"[dry-run] Risk level  : {risk['level'].upper()} ({'; '.join(risk['reasons'])})")
         print("\n--- IMPACT REPORT PREVIEW ---\n")
         sys.stdout.write(report_md)
         return 0
@@ -498,15 +549,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
         if existing_pr is not None:
             print(f"Draft PR #{existing_pr} already open for branch {branch_name}")
             return 0
+        risk = classify_risk(analysis)
         pr_body = (
             "## Summary\n\n"
             f"Automated initial version/ABI bump to Radiance `v{target_ver}` (Plugin ABI `{new_abi}`) "
             f"to run CPU CI (`HIP=OFF` GCC + Clang, `rad-schemas`, isolated builds) immediately.\n\n"
-            f"Ref: #{issue_num}\n\n"
+            f"- **Automated risk classification:** **`{risk['level'].upper()}`** ({'; '.join(risk['reasons'])})\n"
+            f"- Ref: #{issue_num}\n\n"
             "## Changes\n\n"
             f"- Ran `python3 tools/bump_radiance_version.py --version {target_ver} --abi {new_abi}`.\n\n"
             "## Verification\n\n"
-            "- Pending automated CPU CI and RDNA 4 GPU release gate.\n\n"
+            "- Pending automated CPU CI and RDNA 4 GPU release gate (`tools/auto_release_gate.sh` -> "
+            "`tools/check_release_ready.py` -> `tools/create_draft_release.py`).\n\n"
             "## Breaking or Config Changes\n\n"
             f"- Targets stock `stilldeadcode/radiance:{target_ver}` (Plugin ABI `{new_abi}`).\n"
         )
