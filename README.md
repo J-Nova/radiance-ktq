@@ -66,8 +66,8 @@ New or unfinished models incubate in **Tier 4 (WIP)** ("it works", on-demand sup
 
 ## Quick Start
 
-> **Release note:** `main` targets stock Radiance `v2.8.0` (Plugin ABI 49, `radiance-ktq-*` tarballs and `kernels/ktqi.so`).
-> If you stay on Radiance `v2.7.0`, see the [README at tag `ktq-2.7.0-r0.6.3`](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.7.0-r0.6.3/README.md).
+> **Release note:** `main` targets stock Radiance `v2.9.0` (Plugin ABI 50, `radiance-ktq-*` tarballs and `kernels/ktqi.so`).
+> If you stay on Radiance `v2.8.0`, see the [README at tag `ktq-2.8.0-r0.6.5`](https://codeberg.org/keptn42/radiance-ktq/src/tag/ktq-2.8.0-r0.6.5/README.md).
 
 ### Option A: Prebuilt release tarball (`gfx1201`) with stock Docker or local Radiance
 

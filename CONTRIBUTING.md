@@ -79,10 +79,10 @@ Use the plugin or top-level area name:
 
 ## Required Verification Before Merging
 
-1. Keep stock Radiance `v2.8.0` (Plugin ABI 49) compatibility with zero core patches.
-2. Keep every decode/verify GPU kernel ABI 49 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills separately from compiler or ELF metadata (not checked by `chain_scalar_audit_oot.py`).
+1. Keep stock Radiance `v2.9.0` (Plugin ABI 50) compatibility with zero core patches.
+2. Keep every decode/verify GPU kernel ABI 50 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills separately from compiler or ELF metadata (not checked by `chain_scalar_audit_oot.py`).
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds). For fast PR iteration with automatic `ccache`, run `tools/verify_oot.sh --skip-isolated <sdk-prefix> <build-root>` first and run the full pass (including isolated builds) before release tagging.
-4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.8.0` when changing packaging, Dockerfiles, or schemas.
+4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.9.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: Python unit tests, script syntax, dry-runs, and `tools/validate_ci_configs.py`).
 6. Include greedy parity, full-vocab KL, and short A/B speed numbers when changing kernels or architecture hot paths. Use `tools/gpu_gate_oot.sh --suite quick|full` on RDNA 4 hardware to run the GPU ctest suite, chaining/KDA checks, and emit structured JSON/Markdown gate reports (`--dry-run` works on CPU-only machines).
 7. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
@@ -100,9 +100,9 @@ Maintenance/Legacy plugins, experimental engine features, and out-of-scope workl
 
 Entry criteria for a new or unfinished model line ("it works", on-demand support):
 
-- Builds against unmodified stock Radiance `v2.8.0` (Plugin ABI 49) with zero core patches.
+- Builds against unmodified stock Radiance `v2.9.0` (Plugin ABI 50) with zero core patches.
 - Passes `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated per-plugin builds).
-- Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.8.0`.
+- Passes `tools/smoke_docker_oot.sh` on unmodified `stilldeadcode/radiance:2.9.0`.
 - Passes `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check` with `0` scalar-load violations after chain acquire (for HIP kernel plugins). Verify `0` VGPR spills separately via `tools/spill_audit_oot.py` or ELF metadata.
 - Included in `tools/package_release.sh`, plugin documentation, and `NOTICE`.
 - Synthetic host test weights are acceptable while a public KTQ checkpoint is still in progress.
