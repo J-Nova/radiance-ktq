@@ -233,11 +233,14 @@ amdhsa.kernels:
 
     def test_validate_changelog_format_and_duplicates(self) -> None:
         self.assertEqual(vcc.validate_changelog(REPO_ROOT / "CHANGELOG.md"), [])
+        self.assertEqual(vcc.validate_contributors_doc(REPO_ROOT / "CONTRIBUTORS.md"), [])
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "CHANGELOG.md"
             p.write_text(
                 "# Changelog\n\n"
-                "## ktq-2.8.0-r0.6.4 (2026-12-09)\n\n- Entry\n\n"
+                "## ktq-2.8.0-r0.6.4 (2026-12-09)\n\n"
+                "### Contributors\n"
+                "- [@keptn42](https://codeberg.org/keptn42)\n\n"
                 "## ktq-2.8.0-r0.6.4 (2026-12-09)\n\n- Dup\n\n"
                 "## Bad Heading\n",
                 encoding="utf-8",
@@ -245,6 +248,8 @@ amdhsa.kernels:
             errs = vcc.validate_changelog(p)
             self.assertTrue(any("duplicate changelog heading" in e for e in errs), errs)
             self.assertTrue(any("malformed release heading" in e for e in errs), errs)
+            self.assertTrue(any("short contribution summary" in e for e in errs), errs)
+            self.assertTrue(any("must link CONTRIBUTORS.md" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

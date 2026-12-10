@@ -26,7 +26,10 @@ All notable changes to `radiance-ktq` are documented in this file.
 - **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `37` unique `gfx1201` objects, `3,062/3,062` kernels decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
 
 ### Contributors
-- [@keptn42](https://codeberg.org/keptn42)
+- [@keptn42](https://codeberg.org/keptn42): 4-bit per-group affine PLE n-gram table support in `qwen4_ktq` (`embed_lookup_planes`, PR #234), Phase 1 CPU CI expansion (privacy lint, GCC + Clang dual-compiler host matrix, `rad-schemas` diff, and 11 isolated `HIP=OFF` builds with `ccache`, PR #233 / Closes #223), live R9700 milestone gates (#89, #152, #171, #222), and release verification.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.8.0-r0.6.4...ktq-2.8.0-r0.6.5
 
 ## ktq-2.8.0-r0.6.4 (2026-12-09)
 
@@ -345,7 +348,7 @@ First release using the 3-part SemVer tag scheme (`exl3-<radiance>-r<MAJOR>.<MIN
 - `tools/smoke_docker_oot.sh --tarball` against unmodified `stilldeadcode/radiance:2.4.1`: bind-mount and `Dockerfile.overlay` checks PASS (default uid and `--user 1000:1000`, `11` OOT plugins active, stock retained, shadowed clean, `rad-schemas` `0` disagree, `radiance --help` OK).
 
 ### Contributors
-- [@keptn42](https://codeberg.org/keptn42)
+- [@keptn42](https://codeberg.org/keptn42): `libr4d_hy4flash` Phase A + Phase B delta plugin pruning (Issue #8), `gemma4_exl3` shared `Exl3iMoeBank` alignment (Issue #10), Hy4-flash trunk fusions, public Codeberg CI and `lint_repo.py` workflow, and release verification.
 
 ## exl3-2.4.1-r3.2 (2026-12-03)
 

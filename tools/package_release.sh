@@ -51,7 +51,7 @@ for rel in \
   cp -aL "$HOME_IN/$rel" "$STAGE/$PKG/$rel"
 done
 
-cp -a "$SRC/README.md" "$SRC/CHANGELOG.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"
+cp -a "$SRC/README.md" "$SRC/CHANGELOG.md" "$SRC/CONTRIBUTORS.md" "$SRC/LICENSE" "$SRC/NOTICE" "$STAGE/$PKG/"
 if [ -d "$SRC/examples" ]; then
   cp -a "$SRC/examples/." "$STAGE/$PKG/examples/"
 fi

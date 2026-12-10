@@ -76,7 +76,7 @@ class TestReleaseTools(unittest.TestCase):
                 names = set(tf.getnames())
             for rel in EXPECTED_PLUGINS:
                 self.assertIn(f"{pkg}/{rel}", names)
-            for doc in ("README.md", "LICENSE", "NOTICE"):
+            for doc in ("README.md", "CHANGELOG.md", "CONTRIBUTORS.md", "LICENSE", "NOTICE"):
                 self.assertIn(f"{pkg}/{doc}", names)
             for stock in ("kernels/libr4d.so", "kernels/libref.so", "quantizers/libquant.so"):
                 self.assertNotIn(f"{pkg}/{stock}", names)

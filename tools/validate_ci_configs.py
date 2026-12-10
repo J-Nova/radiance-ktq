@@ -400,6 +400,7 @@ def validate_recipe_file(path: Path) -> list[str]:
 CHANGELOG_VERSION_RE = re.compile(
     r"^##\s+(?:(Unreleased)|((?:ktq|exl3)-\d+\.\d+\.\d+-r\d+(?:\.\d+)*)\s+\((\d{4}-\d{2}-\d{2})\))\s*$"
 )
+CONTRIBUTOR_LINE_WITH_SUMMARY_RE = re.compile(r"^-\s+\S.*:\s+\S")
 
 
 def validate_changelog(path: Path) -> list[str]:
@@ -415,26 +416,67 @@ def validate_changelog(path: Path) -> list[str]:
 
     seen: set[str] = set()
     releases = 0
+    in_contributors = False
+    first_release_key: str | None = None
+    first_release_has_contributors_link = False
+    current_release_key: str | None = None
     for no, line in enumerate(lines, 1):
-        if not line.startswith("## "):
+        if line.startswith("## "):
+            in_contributors = False
+            m = CHANGELOG_VERSION_RE.match(line)
+            if not m:
+                errors.append(
+                    f"{path}:{no}: malformed release heading {line!r} "
+                    "(expected '## ktq-<ver>-r<rel> (YYYY-MM-DD)' or '## Unreleased')"
+                )
+                current_release_key = None
+                continue
+            key = m.group(1) or m.group(2)
+            if key in seen:
+                errors.append(f"{path}:{no}: duplicate changelog heading for {key!r}")
+            seen.add(key)
+            current_release_key = key
+            if m.group(2):
+                releases += 1
+                if first_release_key is None:
+                    first_release_key = key
             continue
-        m = CHANGELOG_VERSION_RE.match(line)
-        if not m:
-            errors.append(
-                f"{path}:{no}: malformed release heading {line!r} "
-                "(expected '## ktq-<ver>-r<rel> (YYYY-MM-DD)' or '## Unreleased')"
-            )
+        if line.startswith("### "):
+            in_contributors = line.strip() == "### Contributors"
             continue
-        key = m.group(1) or m.group(2)
-        if key in seen:
-            errors.append(f"{path}:{no}: duplicate changelog heading for {key!r}")
-        seen.add(key)
-        if m.group(2):
-            releases += 1
+        if in_contributors:
+            stripped = line.strip()
+            if stripped.startswith("- ") and not CONTRIBUTOR_LINE_WITH_SUMMARY_RE.match(stripped):
+                errors.append(
+                    f"{path}:{no}: contributor entry must include a short contribution summary "
+                    f"after ': ' (got {stripped!r})"
+                )
+            if current_release_key == first_release_key and "CONTRIBUTORS.md" in line:
+                first_release_has_contributors_link = True
 
     if releases == 0:
         errors.append(f"{path}: no versioned release headings found")
+    elif first_release_key and not first_release_has_contributors_link:
+        errors.append(
+            f"{path}: latest release {first_release_key!r} must link CONTRIBUTORS.md "
+            "under '### Contributors'"
+        )
     return errors
+
+
+def validate_contributors_doc(path: Path) -> list[str]:
+    if not path.is_file():
+        return [f"{path}: missing CONTRIBUTORS.md"]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"{path}: cannot read CONTRIBUTORS.md: {exc}"]
+    lines = text.splitlines()
+    if not any(line.strip() == "# Contributors" for line in lines[:5]):
+        return [f"{path}: missing '# Contributors' top-level heading"]
+    if not any(line.strip().startswith("- ") for line in lines):
+        return [f"{path}: contains no contributor entries"]
+    return []
 
 
 def main(argv: list[str]) -> int:
@@ -485,6 +527,13 @@ def main(argv: list[str]) -> int:
             errors.extend(errs)
         else:
             print(f"CHANGELOG OK: {changelog_path.relative_to(root)}")
+
+    contributors_path = root / "CONTRIBUTORS.md"
+    errs = validate_contributors_doc(contributors_path)
+    if errs:
+        errors.extend(errs)
+    else:
+        print(f"CONTRIBUTORS OK: {contributors_path.relative_to(root)}")
 
     if errors:
         for err in errors:

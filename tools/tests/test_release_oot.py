@@ -140,6 +140,8 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
         self.assertIn("radiance-ktq-ktq-2.6.0-r0.6.0-test-", text)
         self.assertIn("## Contributors", text)
         self.assertIn("[@keptn42](https://codeberg.org/keptn42)", text)
+        self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://codeberg.org/keptn42/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
+        self.assertIn("Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
         # Strict ASCII hygiene.
         for bad_ch in ("\u2014", "\u2013", "\u00b7", "\u2022", "\u2026"):
             self.assertNotIn(bad_ch, text)
@@ -228,9 +230,11 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             self.assertIn("## Maintenance", text)
             self.assertIn("chore(cleanup): tidy headers", text)
             self.assertNotIn("## Other", text)
-            self.assertIn("[@Hero422](https://codeberg.org/Hero422) (1 commit)", text)
-            self.assertIn("[@keptn42](https://codeberg.org/keptn42) (1 commit)", text)
-            self.assertIn("[@rkcth](https://codeberg.org/rkcth) (reported)", text)
+            self.assertIn("[@Hero422](https://codeberg.org/Hero422) (1 commit): perf(ktqi): faster kernel", text)
+            self.assertIn("[@keptn42](https://codeberg.org/keptn42) (1 commit): chore(cleanup): tidy headers", text)
+            self.assertIn("[@rkcth](https://codeberg.org/rkcth) (reported): chore(cleanup): tidy headers", text)
+            self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://codeberg.org/keptn42/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)
+            self.assertIn("Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/exl3-2.5.0-r0.5.1...ktq-2.6.0-r0.6.0-test", text)
 
         # Also verify real commit 34a576e credits rkcth from its Reported-by trailer when present.
         if (REPO_ROOT / ".git").exists():
@@ -298,6 +302,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             for required in (
                 f"{pkg}/README.md",
                 f"{pkg}/CHANGELOG.md",
+                f"{pkg}/CONTRIBUTORS.md",
                 f"{pkg}/LICENSE",
                 f"{pkg}/NOTICE",
                 f"{pkg}/LICENSES/MIT-exllamav3.txt",

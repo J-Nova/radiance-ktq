@@ -22,9 +22,13 @@ KNOWN_HANDLES = {
     "nunze": ("Nunze", "https://codeberg.org/Nunze"),
     "lorenz lamping": ("Nunze", "https://codeberg.org/Nunze"),
     "krisf": ("krisf", "https://codeberg.org/krisf"),
+    "corndog2000": ("corndog2000", "https://codeberg.org/corndog2000"),
     "code000": ("Code000", "https://github.com/Code000-211"),
     "dylan johnston": ("Dylan Johnston", "https://github.com/Dyluhn"),
 }
+
+REPO_WEB_URL = "https://codeberg.org/keptn42/radiance-ktq"
+CONTRIBUTORS_DOC_URL = f"{REPO_WEB_URL}/src/branch/main/CONTRIBUTORS.md"
 
 COMMIT_TYPES = [
     ("feat", "Added"),
@@ -104,30 +108,32 @@ def _parse_reported_by_value(value: str) -> tuple[str, str]:
     return name, fallback_url
 
 
-def collect_contributors(repo: Path, rev_range: str) -> list[tuple[str, int, str]]:
-    """Return sorted list of (display_name, commit_count, markdown_link)."""
-    raw = _git(repo, "log", "--no-merges", "--format=%an%x1f%B%x1e", rev_range)
+def collect_contributor_details(repo: Path, rev_range: str) -> list[tuple[str, int, str, list[str]]]:
+    """Return sorted list of (display_name, commit_count, markdown_link, summary_subjects)."""
+    raw = _git(repo, "log", "--no-merges", "--format=%an%x1f%s%x1f%B%x1e", rev_range)
     counts: dict[str, int] = {}
     reported_counts: dict[str, int] = {}
     display_for: dict[str, str] = {}
     url_for: dict[str, str] = {}
+    subjects_for: dict[str, list[str]] = {}
 
     for rec in raw.split("\x1e"):
         rec = rec.strip()
         if not rec:
             continue
-        if "\x1f" in rec:
-            author_name, body = rec.split("\x1f", 1)
-        else:
-            author_name, body = rec, ""
+        parts = rec.split("\x1f", 2)
+        author_name = parts[0].strip() if len(parts) >= 1 else ""
+        subject = parts[1].strip() if len(parts) >= 2 else ""
+        body = parts[2] if len(parts) >= 3 else ""
 
-        author_name = author_name.strip()
         if author_name:
             canon, disp, url = _normalize_contributor(author_name)
             counts[canon] = counts.get(canon, 0) + 1
             display_for[canon] = disp
             if url or canon not in url_for:
                 url_for[canon] = url
+            if subject and subject not in subjects_for.setdefault(canon, []):
+                subjects_for[canon].append(subject)
 
         for line in body.splitlines():
             m = REPORTED_BY_RE.match(line)
@@ -144,6 +150,8 @@ def collect_contributors(repo: Path, rev_range: str) -> list[tuple[str, int, str
                 url_for[canon] = url
             else:
                 url_for.setdefault(canon, url)
+            if subject and subject not in subjects_for.setdefault(canon, []):
+                subjects_for[canon].append(subject)
 
     items = []
     for k in sorted(
@@ -156,8 +164,16 @@ def collect_contributors(repo: Path, rev_range: str) -> list[tuple[str, int, str
         md = f"[@{disp}]({url})" if url and "codeberg.org" in url else (
             f"[{disp}]({url})" if url else disp
         )
-        items.append((disp, cnt, md))
+        items.append((disp, cnt, md, subjects_for.get(k, [])))
     return items
+
+
+def collect_contributors(repo: Path, rev_range: str) -> list[tuple[str, int, str]]:
+    """Return sorted list of (display_name, commit_count, markdown_link)."""
+    return [
+        (disp, cnt, md)
+        for disp, cnt, md, _subjects in collect_contributor_details(repo, rev_range)
+    ]
 
 
 def collect_commits(repo: Path, rev_range: str) -> dict[str, list[str]]:
@@ -191,7 +207,7 @@ def render_notes(
     radiance_image: str = "stilldeadcode/radiance:2.8.0",
 ) -> str:
     rev_range = f"{prev_tag}..{head_ref}" if prev_tag else head_ref
-    contributors = collect_contributors(repo, rev_range)
+    contributors = collect_contributor_details(repo, rev_range)
     groups = collect_commits(repo, rev_range)
 
     lines = [
@@ -217,14 +233,28 @@ def render_notes(
     lines.append("## Contributors")
     lines.append("")
     if contributors:
-        for _disp, cnt, md in contributors:
+        for _disp, cnt, md, subjects in contributors:
+            shown = subjects[:5]
+            summary = "; ".join(shown)
+            if len(subjects) > 5:
+                summary += f" (+{len(subjects) - 5} more)"
             if cnt > 0:
                 unit = "commit" if cnt == 1 else "commits"
-                lines.append(f"- {md} ({cnt} {unit})")
+                if summary:
+                    lines.append(f"- {md} ({cnt} {unit}): {summary}")
+                else:
+                    lines.append(f"- {md} ({cnt} {unit}): release maintenance")
             else:
-                lines.append(f"- {md} (reported)")
+                if summary:
+                    lines.append(f"- {md} (reported): {summary}")
+                else:
+                    lines.append(f"- {md} (reported): issue report and review")
     else:
         lines.append("- None recorded in this range.")
+    lines.append("")
+    lines.append(f"Full contributors list: [CONTRIBUTORS.md]({CONTRIBUTORS_DOC_URL})")
+    if prev_tag:
+        lines.append(f"Full Changelog: {REPO_WEB_URL}/compare/{prev_tag}...{version}")
     lines.append("")
     return "\n".join(lines)
 

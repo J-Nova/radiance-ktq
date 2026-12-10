@@ -52,6 +52,7 @@ PRIVACY_PATTERNS = (
 LEGACY_NAME_RE = re.compile(r"\b(exl3i|exl3quant|radiance-exl3-oot)\b")
 LEGACY_ALLOW_PREFIXES = (
     "CHANGELOG.md",
+    "CONTRIBUTORS.md",
     "NOTICE",
     "docs/",
     "plugins/ktqi/tests/",

@@ -32,12 +32,17 @@ rad_block_dflash2), with upstream EXL3 foundations contributed by:
 - keptn42: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE
   kernel extensions and optimizations, and multi-architecture MoE plugins
   (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Nemotron-H)
-- rkcth: Ripple-65B / DFlash2 fixes (PR #3) and Qwen4 DFlash2 review and
-  hardening feedback
+- Nunze: ktqi 4-class _mod4 ETP MoE ops, zero-spill kernarg planes_of,
+  RateFrac JOIN 3-load path, and gfx1201 perf improvements (PR #217 / #228)
+- rkcth: ktqi RDNA 4 MoE decode/prefill optimizations (PR #167), Ripple-65B /
+  DFlash2 fixes and libr4d_ricursive fusions (PRs #3, #58), multi-architecture
+  hardening patches (PRs #121-#126), and Qwen4 DFlash2 review catches
+- corndog2000: Stock Radiance schema-compatibility and Dockerfile.overlay build
+  reports (Issues #1, #2)
 - krisf: Hy4-flash i8 latent KV cache report and diagnosis (Issue #4)
 
-For individual per-release fixes, kernel optimizations, and bug reports, see
-CHANGELOG.md.
+For the full contributor list, see CONTRIBUTORS.md. For individual per-release
+fixes, kernel optimizations, and bug reports, see CHANGELOG.md.
 
 radiance-exl3
 -------------
