@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 struct V3Weight {
@@ -3113,6 +3114,160 @@ void test_prefill_hardening() {
     reg_ling_ktqi(42, true, true);
 }
 
+struct PipeEnvGuard {
+    std::string key;
+    bool had = false;
+    std::string old;
+    explicit PipeEnvGuard(const char* k) : key(k) {
+        if (const char* v = std::getenv(k)) { had = true; old = v; }
+    }
+    ~PipeEnvGuard() {
+        if (had) ::setenv(key.c_str(), old.c_str(), 1);
+        else     ::unsetenv(key.c_str());
+    }
+    void set(const char* v) { ::setenv(key.c_str(), v, 1); }
+    void unset() { ::unsetenv(key.c_str()); }
+};
+
+static bool has_bailing_layer(const std::string& s, int l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    const std::string m = "model.layers." + std::to_string(l) + ".";
+    return s.rfind(b, 0) == 0 || s.find(m) != std::string::npos;
+}
+
+static void test_pp2xtp2_pipeline_stages() {
+    printf("[TEST] bailing_ktq PP2xTP2: Stage 0/1 (42L -> 0..20 / 21..41) + vision + MTP + relay...\n");
+    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
+    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
+    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
+    PipeEnvGuard g_ring("RADIANCE_PIPE_RING");
+    g_ring.unset();
+    g_sync.set("1");
+
+    const std::string shm = "/tmp/bailing_ktq_pp2_test_" + std::to_string((long)::getpid()) + ".bin";
+    ::unlink(shm.c_str());
+    g_shm.set(shm.c_str());
+
+    reg_ling_ktqi(42, true, true);
+    HAS_VIT_WEIGHTS = 1;
+    HAS_LINEAR_PROJ_WEIGHTS = 1;
+
+    /* 1. 42-layer LingSante-3.1-air-VL with MTP + vision: Stage 0 (0..20) and Stage 1 (21..41). */
+    {
+        MetaBuild mb;
+        RadModelMeta* meta = mb.finish(42, /*with_mtp=*/true, /*with_vl=*/true);
+
+        RadBuilder b0[2], b1[2];
+        for (int rank = 0; rank < 2; ++rank) {
+            g_stage.set("0/2");
+            undeclare_decomp(b0[rank]);
+            RadBuildCtx c0 = make_ctx(rank, 2, 128, 3);
+            c0.max_enc_patches = 64;
+            c0.slot_base = 0;
+            assert(bailing_ktq::declare(&b0[rank], meta, &c0) == RAD_OK);
+            const auto& m0 = bailing_ktq::g_model[rank];
+            assert(m0.pipe_cfg.pipe_active() && m0.pipe_cfg.is_first_stage() && !m0.pipe_cfg.is_last_stage());
+            assert(m0.pipe_cfg.layer_lo == 0 && m0.pipe_cfg.layer_hi == 21);
+            assert(m0.pipe != nullptr);
+            assert(m0.media && !m0.have_mtp);
+            assert(b0[rank].drafter_name.empty());
+            assert(m0.op_embed != 0 && m0.op_final_norm == 0 && m0.op_logits == 0);
+            /* Stage 0 exit layer 20 must close residual in-place (no deferred AR fold across stage). */
+            assert(!m0.layers[20].moe.ar_out);
+            /* Zero unowned layer touches (21..41 + MTP 42). */
+            for (const auto& w : b0[rank].weights) {
+                for (int l = 21; l <= 42; ++l) assert(!has_bailing_layer(w.name, l));
+            }
+            for (const auto& bd : b0[rank].binds) assert(bd.first >= 0 && bd.first < 21);
+
+            g_stage.set("1/2");
+            undeclare_decomp(b1[rank]);
+            RadBuildCtx c1 = make_ctx(rank, 2, 128, 3);
+            c1.max_enc_patches = 0;
+            c1.slot_base = 2;
+            assert(bailing_ktq::declare(&b1[rank], meta, &c1) == RAD_OK);
+            const auto& m1 = bailing_ktq::g_model[2 + rank];
+            assert(m1.pipe_cfg.pipe_active() && !m1.pipe_cfg.is_first_stage() && m1.pipe_cfg.is_last_stage());
+            assert(m1.pipe_cfg.layer_lo == 21 && m1.pipe_cfg.layer_hi == 42);
+            assert(m1.pipe != nullptr);
+            assert(!m1.media && m1.have_mtp);
+            assert(b1[rank].drafter_name == "mtp");
+            assert(m1.op_embed == 0 && m1.op_final_norm != 0 && m1.op_logits != 0);
+            /* Stage 1 entry layer 21 must not expect deferred AR from layer 20. */
+            assert(!m1.layers[21].kda.op_arn && !m1.layers[21].attn.op_arn);
+            for (const auto& w : b1[rank].weights) {
+                for (int l = 0; l < 21; ++l) assert(!has_bailing_layer(w.name, l));
+            }
+            for (const auto& bd : b1[rank].binds) assert(bd.first >= 21 && bd.first <= 42);
+        }
+
+        /* Step decode, prefill, and Stage-1 MTP draft passes across both stages and lint clean. */
+        auto dc0 = rad_fake::kit(b0[0], { 1 }, {});
+        auto pf0 = rad_fake::kit(b0[0], {}, { 16 }, 16);
+        auto dc1 = rad_fake::kit(b1[0], { 1 }, {});
+        auto pf1 = rad_fake::kit(b1[0], {}, { 16 }, 16);
+        auto r2  = rad_fake::round_pass(b1[0], 1, 2);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            RadBatch* bt0 = (pass == 0) ? &dc0->b : &pf0->b;
+            RadBatch* bt1 = (pass == 0) ? &dc1->b : &pf1->b;
+            for (int rank = 0; rank < 2; ++rank) {
+                RadCtx c0; c0.b = &b0[rank]; c0.rank = rank; c0.world = 2; c0.slot_base = 0; c0.batch = bt0;
+                bailing_ktq::step(&c0, bt0);
+                assert(c0.step_fail.empty() && report_lint(lint_step(b0[rank], { &c0 })) == 0);
+            }
+            for (int rank = 0; rank < 2; ++rank) {
+                RadCtx c1; c1.b = &b1[rank]; c1.rank = rank; c1.world = 2; c1.slot_base = 2; c1.batch = bt1;
+                c1.capture_copies = true;
+                bailing_ktq::step(&c1, bt1);
+                assert(c1.step_fail.empty() && report_lint(lint_step(b1[rank], { &c1 })) == 0);
+                assert(c1.copies.size() == 1);
+            }
+        }
+        /* Stage-1 MTP draft pass steps cleanly. */
+        {
+            RadCtx cm; cm.b = &b1[0]; cm.rank = 0; cm.world = 2; cm.slot_base = 2; cm.batch = &r2->b;
+            bailing_ktq::step(&cm, &r2->b);
+            assert(cm.step_fail.empty() && report_lint(lint_step(b1[0], { &cm })) == 0);
+        }
+
+        for (int s = 0; s < 4; ++s) bailing_ktq::g_model[s] = bailing_ktq::Model{};
+    }
+
+    /* 2. shape_probe does not open shm, and world > 2 / invalid stage are refused cleanly. */
+    {
+        const std::string shm_unused = "/tmp/bailing_ktq_pp2_unused_" + std::to_string((long)::getpid()) + ".bin";
+        ::unlink(shm_unused.c_str());
+        g_shm.set(shm_unused.c_str());
+
+        MetaBuild mb;
+        RadModelMeta* meta = mb.finish(42, true, false);
+        g_stage.set("0/2");
+        RadBuilder bp{};
+        undeclare_decomp(bp);
+        RadBuildCtx cp = make_ctx(0, 2, 128, 3);
+        cp.shape_probe = 1;
+        assert(bailing_ktq::declare(&bp, meta, &cp) == RAD_OK);
+        assert(::access(shm_unused.c_str(), F_OK) != 0);
+
+        RadBuilder b4{};
+        undeclare_decomp(b4);
+        RadBuildCtx c4 = make_ctx(0, 4, 128, 0);
+        assert(bailing_ktq::declare(&b4, meta, &c4) == RAD_E_UNSUPPORTED);
+
+        g_stage.set("1/3");
+        RadBuilder b3{};
+        undeclare_decomp(b3);
+        RadBuildCtx c3 = make_ctx(0, 2, 128, 0);
+        assert(bailing_ktq::declare(&b3, meta, &c3) == RAD_E_UNSUPPORTED);
+    }
+
+    HAS_VIT_WEIGHTS = 0;
+    HAS_LINEAR_PROJ_WEIGHTS = 0;
+    ::unlink(shm.c_str());
+    printf("  -> OK (bailing_ktq PP2xTP2 0/2 + 1/2, vision on S0, MTP on S1, relay + guards)\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3128,6 +3283,7 @@ int main() {
     test_draft_coupling();
     test_m5_hardening_and_ling32();
     test_prefill_hardening();
+    test_pp2xtp2_pipeline_stages();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

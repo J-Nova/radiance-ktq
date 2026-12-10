@@ -29,6 +29,18 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 | `RADIANCE_EXPERTS_WHOLE` | `0` | `0`, `1` | Supported | Keep routed MoE experts unsharded (expert-parallel instead of width-sharded) across TP ranks (`ktqi_moe_bank.h`). |
 | `RADIANCE_DEBUG_ROUTING` | unset | non-empty | Debug / Test | Emit MoE routing diagnostics from `rad_block_moe_q_ktq.h`. |
 
+## Experimental Pipeline Parallelism (`PP2xTP2`, `common/ktq_arch/rad_pipe_relay.h`)
+
+These variables configure experimental 2-stage pipeline parallelism (`PP2xTP2`) across `qwen4_ktq.so`, `gemma4_ktq.so`, `ricursive_ktq.so`, and the `hugypufy/radiance` (`pp2xtp2` branch) core build. Stock Radiance `v2.6.0` ignores `RADIANCE_PIPE_STAGE`; leave `RADIANCE_PIPE_STAGE` unset for standard single-process serving. See [docs/PP2XTP2.md](PP2XTP2.md) for setup and caveats.
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `RADIANCE_PIPE_STAGE` | unset | `0/2`, `1/2` (`start:end` test-only) | Tuning | Select pipeline stage (`0/2` producer, `1/2` consumer) in `rad_pipe_relay.h` and `pp2xtp2` core `Engine::pipe_role()`. Live serving requires `s/S` (`0/2`, `1/2`). |
+| `RADIANCE_PIPE_SHM` | `/dev/shm/radiance-pipe` | file path | Tuning | Shared memory mmap base path for `PipeRelay` hidden states (`<path>`) and `pp2xtp2` core `PipeTokens` (`<path>.tok`). |
+| `RADIANCE_PIPE_RING` | `4` | `2..16` | Tuning | Ring buffer slot depth in `PipeRelay` (`rad_pipe_relay.h`). |
+| `RADIANCE_PIPE_SYNC` | `0` | `0`, `1` | Tuning | Disable pinned host-memory staging and helper thread in `PipeRelay`, copying synchronously on the step stream. |
+| `RADIANCE_PIPE_DEBUG` | `0` | `0`, `1` | Debug / Test | Emit `PP pipe:` stage transfer timing logs to `stderr` (`rad_pipe_relay.h` and `pp2xtp2` core). |
+
 ## Qwen 4 Architecture Plugin (`qwen4_ktq.so`)
 
 | Variable | Default | Values | Stability | Description |
@@ -82,3 +94,4 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 - [docs/BUILD.md](BUILD.md): Build options, CMake toggles, and GPU gate usage.
 - [docs/GLOSSARY.md](GLOSSARY.md): Definitions of KTQ and Radiance terms.
 - [docs/PERFORMANCE.md](PERFORMANCE.md): Measured tuning notes and kernel pass history.
+- [docs/PP2XTP2.md](PP2XTP2.md): Experimental `PP2xTP2` setup, launch topology, and caveats.

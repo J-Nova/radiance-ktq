@@ -4,7 +4,7 @@
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
-1. examples/*.yaml and examples/*.yml against stock Radiance v2.9.0 allowed YAML keys.
+1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.9.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
 3. plugins/ktqquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
@@ -399,7 +399,7 @@ def validate_recipe_file(path: Path) -> list[str]:
 
 
 CHANGELOG_VERSION_RE = re.compile(
-    r"^##\s+(?:(Unreleased)|((?:ktq|exl3)-\d+\.\d+\.\d+-r\d+(?:\.\d+)*)\s+\((\d{4}-\d{2}-\d{2})\))\s*$"
+    r"^##\s+(?:(Unreleased)|((?:ktq|exl3)-\d+\.\d+\.\d+-r\d+(?:\.\d+)*(?:-[a-z0-9][a-z0-9-]*)?)\s+\((\d{4}-\d{2}-\d{2})\))\s*$"
 )
 CONTRIBUTOR_LINE_WITH_SUMMARY_RE = re.compile(r"^-\s+\S.*:\s+\S")
 
@@ -485,7 +485,7 @@ def main(argv: list[str]) -> int:
     errors: list[str] = []
 
     example_files = sorted(
-        list(root.glob("examples/*.yaml")) + list(root.glob("examples/*.yml"))
+        set(root.glob("examples/**/*.yaml")) | set(root.glob("examples/**/*.yml"))
     )
     for path in example_files:
         errs = validate_example_yaml(path)
