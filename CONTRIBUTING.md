@@ -88,6 +88,8 @@ Use the plugin or top-level area name:
 7. Clear technical English and plain Markdown are appreciated for docs, but never let formatting hold back a useful fix or PR. Maintainers can polish wording during review.
 
 For release preparation, run `tools/release_oot.sh --version <tag> --prefix <sdk-prefix>` (or `--dry-run` on CPU) to orchestrate `verify_oot.sh`, `package_release.sh`, `smoke_docker_oot.sh --tarball`, and `release_notes_draft.py` before tagging or publishing.
+To bump the target Radiance version and plugin ABI across the repository in one step, run `python3 tools/bump_radiance_version.py --version <X.Y.Z> --abi <N>` (verified in CI via `--check` against `radiance-target.json`).
+Automated upstream release checks and ABI/header impact reports run via `.forgejo/workflows/upstream-watch.yml` (`tools/upstream_watch.py`), and `tools/auto_release_gate.sh` extracts `/opt/radiance` from `stilldeadcode/radiance:<ver>` and runs the full verification, packaging, Docker smoke, and optional `radisa` ISA audit pipeline without tagging or publishing.
 
 ## Plugin and Model Maturity Policy
 

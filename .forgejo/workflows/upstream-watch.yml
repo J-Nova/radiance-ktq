@@ -1,0 +1,109 @@
+name: Upstream Radiance Watch
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_version:
+        description: 'Optional Radiance version (e.g. 2.9.0) to analyze or dry-run manually'
+        required: false
+        default: ''
+      open_draft_pr:
+        description: 'Push feat/radiance-<ver>-port branch and open Draft PR'
+        type: boolean
+        default: true
+
+jobs:
+  watch:
+    name: Check StillDeadcode/radiance for New Release
+    runs-on: codeberg-tiny
+    steps:
+      - name: Checkout radiance-ktq
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check latest upstream Radiance release
+        id: check
+        run: |
+          if [ -n "${{ inputs.force_version }}" ]; then
+            ver="${{ inputs.force_version }}"
+            ver="${ver#v}"
+            cur="$(python3 -B -c 'import json; print(json.load(open("radiance-target.json"))["radiance_version"])')"
+            echo "update_available=true" >> "$GITHUB_OUTPUT"
+            echo "current_version=${cur}" >> "$GITHUB_OUTPUT"
+            echo "latest_version=${ver}" >> "$GITHUB_OUTPUT"
+            echo "latest_tag=v${ver}" >> "$GITHUB_OUTPUT"
+          else
+            python3 -B tools/upstream_watch.py check \
+              --check-docker \
+              --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone upstream Radiance tags and generate impact report
+        if: steps.check.outputs.update_available == 'true'
+        id: impact
+        run: |
+          cur="v${{ steps.check.outputs.current_version }}"
+          tgt="${{ steps.check.outputs.latest_tag }}"
+          git clone --filter=blob:none --no-checkout \
+            https://codeberg.org/StillDeadcode/radiance.git /tmp/radiance-up
+          git -C /tmp/radiance-up fetch --depth=5 origin "refs/tags/${cur}:refs/tags/${cur}" "refs/tags/${tgt}:refs/tags/${tgt}"
+          python3 -B tools/upstream_watch.py report \
+            --upstream-dir /tmp/radiance-up \
+            --from-ref "${cur}" \
+            --to-ref "${tgt}" \
+            --target-version "${{ steps.check.outputs.latest_version }}" \
+            --check-docker \
+            --out /tmp/upstream-impact.md \
+            --github-output "$GITHUB_OUTPUT"
+          cat /tmp/upstream-impact.md
+
+      - name: Prepare automated port branch and push (when token is configured)
+        if: steps.check.outputs.update_available == 'true' && (github.event_name == 'schedule' || inputs.open_draft_pr == true)
+        id: branch
+        env:
+          CODEBERG_TOKEN: ${{ secrets.UPSTREAM_WATCH_TOKEN || github.token }}
+        run: |
+          ver="${{ steps.check.outputs.latest_version }}"
+          abi="${{ steps.impact.outputs.new_abi }}"
+          branch="feat/radiance-${ver}-port"
+          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+            echo "Branch ${branch} already exists on origin; skipping push."
+            echo "branch_ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -b "${branch}"
+          python3 -B tools/bump_radiance_version.py --version "${ver}" --abi "${abi}"
+          python3 -B tools/bump_radiance_version.py --check
+          git config user.name "keptn42"
+          git config user.email "keptn42@noreply.invalid"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No files changed for v${ver} (ABI ${abi})."
+            echo "branch_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "build(abi): bump target Radiance to v${ver} (ABI ${abi})"
+          git -c credential.helper= \
+              -c credential.helper='!f(){ echo username=keptn42; echo "password=${CODEBERG_TOKEN}"; }; f' \
+              push -u origin "${branch}"
+          echo "branch_ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open deduped tracking issue and Draft PR
+        if: steps.check.outputs.update_available == 'true'
+        env:
+          CODEBERG_TOKEN: ${{ secrets.UPSTREAM_WATCH_TOKEN || github.token }}
+        run: |
+          extra=""
+          if [ "${{ steps.branch.outputs.branch_ready }}" = "true" ]; then
+            extra="--open-draft-pr"
+          fi
+          python3 -B tools/upstream_watch.py sync \
+            --upstream-dir /tmp/radiance-up \
+            --from-ref "v${{ steps.check.outputs.current_version }}" \
+            --to-ref "${{ steps.check.outputs.latest_tag }}" \
+            --target-version "${{ steps.check.outputs.latest_version }}" \
+            --check-docker \
+            ${extra}

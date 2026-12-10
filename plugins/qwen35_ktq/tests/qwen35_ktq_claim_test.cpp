@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
         dlsym(h, "rad_arch_probe"));
 
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 49");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == RAD_ABI_VERSION");
     check(dlsym(h, "rad_plugin_abi_layout") != nullptr, "rad_plugin_abi_layout");
     check(info != nullptr && info->name != nullptr && std::string(info->name) == "qwen35_ktq",
           "rad_plugin_info->name == qwen35_ktq");

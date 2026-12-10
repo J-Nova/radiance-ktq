@@ -37,7 +37,7 @@ void claims(const std::string& so) {
     const auto chn_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_chain"));
     const auto col_fn = reinterpret_cast<int (*)(int)>(dlsym(h, "rad_kernel_collective"));
 
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 49");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == RAD_ABI_VERSION");
     check(lay_fn != nullptr && lay_fn() == rad_abi_layout(), "rad_plugin_abi_layout matches host");
     const RadPluginInfo* info = inf_fn ? inf_fn() : nullptr;
     check(info != nullptr && info->kind == RAD_PLUGIN_KERNEL, "rad_plugin_info kind == RAD_PLUGIN_KERNEL");

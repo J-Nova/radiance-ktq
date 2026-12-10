@@ -29,17 +29,19 @@ jobs:
         run: |
           bash tools/smoke_docker_oot.sh --dry-run
           bash tools/release_oot.sh --dry-run --version ktq-2.8.0-r0.6.5-ci
+          bash tools/auto_release_gate.sh --dry-run --version ktq-2.8.0-r0.6.5-ci
           if [ -f tools/gpu_gate_oot.sh ]; then
             bash tools/gpu_gate_oot.sh --dry-run
           fi
           python3 -B tools/bench_oot.py micro --dry-run
           python3 -B tools/bench_oot.py serving --dry-run
 
-      - name: Validate example YAML configs, workflows, KTQ recipes, and CHANGELOG.md
+      - name: Validate example YAML configs, workflows, KTQ recipes, target ABI sync, and CHANGELOG.md
         run: |
           python3 -B -c 'import yaml' 2>/dev/null || \
             python3 -m pip install --quiet --break-system-packages pyyaml
           python3 -B tools/validate_ci_configs.py
+          python3 -B tools/bump_radiance_version.py --check
 
       - name: Validate release_notes_draft.py dry-run
         run: |
