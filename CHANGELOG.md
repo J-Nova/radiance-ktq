@@ -2,6 +2,33 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.6-exp-pp2xtp2 (2026-12-10)
+
+> **Experimental Pre-Release (PP2xTP2 on Radiance `v2.9.0` / Plugin ABI 50):** Built from branch `r2.9.0/pp2xtp2` on top of stable `ktq-2.9.0-r0.6.6`.
+> - **Live two-stage `PP2xTP2` serving (`RADIANCE_PIPE_STAGE=0/2` and `1/2`):** Stock `stilldeadcode/radiance:2.9.0` ignores `RADIANCE_PIPE_STAGE`. Use BOTH release assets together: the `14`-plugin OOT tarball (`radiance-ktq-ktq-2.9.0-r0.6.6-exp-pp2xtp2-linux-x86_64-gfx1201.tar.gz`) AND the companion patched core bundle (`radiance-core-pp2xtp2-2.9.0-draft16-linux-x86_64-gfx1201.tar.gz`, containing patched `bin/radiance` rev `6cfb0947`, `qwen4exp_fp8.so`, `Dockerfile.pp2xtp2-core`, `pp2_proxy.py`, and source patches).
+> - **Stock `v2.9.0` compatibility:** When `RADIANCE_PIPE_STAGE` is unset, all `14` OOT plugins run identically to stable `ktq-2.9.0-r0.6.6` on unmodified `stilldeadcode/radiance:2.9.0` with zero shared-memory, pinned-memory, or thread overhead.
+
+### Added
+- **Radiance `v2.9.0` (Plugin ABI 50) experimental PP2xTP2 rebase and companion core bundle:**
+  - Rebased all four PP2xTP2-enabled KTQ architecture plugins (`qwen4_ktq`, `gemma4_ktq`, `ricursive_ktq`, `bailing_ktq`), shared `common/ktq_arch/rad_pipe_relay.h`, and `examples/pp2xtp2/` onto `ktq-2.9.0-r0.6.6` (Radiance `v2.9.0` / Plugin ABI 50), retaining all `r0.6.4` through `r0.6.6` features (`libr4d_qwen4_prefill`, 4-bit per-group affine PLE `embed_lookup_planes`, protected BF16 outlier experts, `libr4d_hy4flash` `kv_store` `rope_dim` schema alignment, and `CONTRIBUTORS.md`).
+  - Packaged a self-contained companion core override tarball (`radiance-core-pp2xtp2-2.9.0-draft16-linux-x86_64-gfx1201.tar.gz`) built on `StillDeadcode/radiance` `v2.9.0` with `hugypufy/radiance` `pp2xtp2` + `PipeTokens::kDraft = 16` / serial drafter relay / Stage-0 coupling guard + `pipe_remote_drafter` (`batch split ON`), `Dockerfile.pp2xtp2-core`, standalone `pp2_proxy.py`, and full `git format-patch` source patches.
+  - Extended `tools/validate_ci_configs.py` `CHANGELOG_VERSION_RE` to accept optional pre-release suffixes (such as `-exp-pp2xtp2`).
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` OOT verification against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `241/241` targets, `36/36` host unit and ABI 50 claim tests (including `pipe_relay_test`, `qwen4_ktq_test`, `gemma4_ktq_test`, `ricursive_ktq_test`, `bailing_ktq_test`, and `81/81` Python tool tests), `4/4` isolated `Release` builds of all PP2xTP2-modified plugins (`QWEN4`, `GEMMA4`, `RICURSIVE`, `BAILING`) PASS, `rad-schemas` `390` shared / `0` disagree, `chain_scalar_audit_oot.py --check` `1,453` chained kernels (`1,363` keep `s_dcache_inv`, `90` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `1,880` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,712`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py` (`20` examples, `3` workflows, `21` recipes, `CHANGELOG.md`, `CONTRIBUTORS.md`), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Patched `v2.9.0` core (`pp2xtp2-2.9.0-draft16`, rev `6cfb0947`):** `rad_suite_sched` (`sched_test`) PASS, `rad-info --plugins` and `radiance --help` PASS, direct bind-mount onto unmodified `stilldeadcode/radiance:2.9.0` and `Dockerfile.pp2xtp2-core` overlay build PASS.
+- **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `37` unique `gfx1201` objects, `3,062/3,062` kernels decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
+- **Dual-image tarball Docker smoke (`tools/smoke_docker_oot.sh --tarball`):** PASS on BOTH unmodified `stilldeadcode/radiance:2.9.0` and patched `pp2xtp2-2.9.0-draft16` core images (bind-mount + `Dockerfile.overlay`, default uid and `--user 1000:1000`, `14` OOT plugins active, stock retained, `390` shared / `0` disagree).
+
+### Contributors
+- [@hugypufy](https://codeberg.org/hugypufy): upstream `hugypufy/radiance` (`pp2xtp2` branch) core scheduler, `PipeTokens`, and `PipeRelay` prototype that `common/ktq_arch/rad_pipe_relay.h` and the companion `v2.9.0` core patches derive from.
+- [@CyberMonkey](https://codeberg.org/CyberMonkey): `pp2xtp2` pipeline-parallelism design and relay collaboration on `hugypufy/radiance`.
+- [@keptn42](https://codeberg.org/keptn42): Radiance `v2.9.0` (Plugin ABI 50) rebase of `r2.9.0/pp2xtp2` and `pp2xtp2-2.9.0-draft16` core patches (`6cfb0947`), companion core override bundle (`bin/radiance`, `Dockerfile.pp2xtp2-core`, `pp2_proxy.py`, source patches), `CHANGELOG_VERSION_RE` pre-release validator fix, `radisa` ISA audit, and dual-image verification.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.6...ktq-2.9.0-r0.6.6-exp-pp2xtp2
+
 ## ktq-2.9.0-r0.6.6 (2026-12-10)
 
 > **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).

@@ -8,10 +8,10 @@
 #
 # Notes:
 #   - Stage 1 skips the vision encoder (`mm-max-patches: 0` required; no vision-tower-placement).
-#   - Uses fixed depth-7 DFlash2 (`num-speculative-tokens: 15`) matching
+#   - Uses fixed depth-15 DFlash2 (`num-speculative-tokens: 15`) matching
 #     qwen4-35b-a3b-stage0.yaml (`pipe_plan_step` requires identical `n_draft` on both stages;
-#     omit `draft-coupling`, `draft-window: adaptive`, `draft-short-from`, `draft-verify`,
-#     `draft-depth0`, and `ngram-placement: ram`).
+#     omit `draft-window: adaptive`, `draft-short-from`, `draft-verify`, `draft-depth0`, and
+#     `ngram-placement: ram`).
 
 server:
   host: 127.0.0.1

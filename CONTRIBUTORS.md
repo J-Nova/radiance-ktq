@@ -22,6 +22,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 - **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, stock model architectures, and solo authorship of the computed `mad` codebook and byte-sum `iqr_gemv_kernel` decode form designed for Radiance IQR.
 - **[Code000](https://github.com/Code000-211)** ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash)): External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
 - **[Dylan Johnston](https://github.com/Dyluhn)** ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0): Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
+- **[@hugypufy](https://codeberg.org/hugypufy)** and **[@CyberMonkey](https://codeberg.org/CyberMonkey)**: Upstream `hugypufy/radiance` (`pp2xtp2` branch) pipeline-parallelism scheduler, `PipeTokens`, and `PipeRelay` prototype that `common/ktq_arch/rad_pipe_relay.h` derives from.
 - **[Turboderp](https://github.com/turboderp-org)** ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT): EXL3 trellis wire format and Hadamard reference decoding specification.
 
 ---

@@ -7,13 +7,13 @@
 #     radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage0.yaml
 #
 # Notes:
-#   - Uses fixed depth-7 DFlash2 (`num-speculative-tokens: 15`, block 8 <= PipeTokens::kDraft = 8).
-#   - Omit `draft-coupling: on`, `draft-window: adaptive`, `draft-short-from`,
-#     `draft-verify`, `draft-depth0`, and `ngram-placement: ram`: Stage 0 omits the
-#     drafter (`draft-coupling: on` fails startup with `RAD_E_UNSUPPORTED`), and
-#     adaptive or asymmetric n-gram settings cause `pipe_plan_step` `n_draft` divergence.
-#   - Unmodified pp2xtp2 core does not forward serial MTP (`RAD_DRAFT_SERIAL`); set
-#     `num-speculative-tokens: 0` on both stages if serving an MTP-only container.
+#   - Uses fixed depth-15 DFlash2 (`num-speculative-tokens: 15`, block 16 <= PipeTokens::kDraft = 16
+#     in the patched `pp2xtp2-2.9.0-draft16` core bundle).
+#   - Omit `draft-window: adaptive`, `draft-short-from`, `draft-verify`, `draft-depth0`, and
+#     `ngram-placement: ram`: adaptive or asymmetric n-gram settings cause `pipe_plan_step`
+#     `n_draft` divergence between stages.
+#   - For native serial MTP containers on the patched `pp2xtp2-2.9.0-draft16` core, set
+#     `num-speculative-tokens: 6` and `draft-coupling: on` on both stages.
 
 server:
   host: 127.0.0.1
