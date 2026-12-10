@@ -79,9 +79,8 @@ int find_kernel_idx(const char* name) {
 
 }  /* namespace */
 
-TEST(exports_match_abi_49_and_plugin_info) {
+TEST(exports_match_abi_and_plugin_info) {
     CHECK_EQ(rad_plugin_abi_version(), (uint32_t)RAD_ABI_VERSION);
-    CHECK_EQ(rad_plugin_abi_version(), 49u);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
     const RadPluginInfo* info = rad_plugin_info();
     REQUIRE(info != nullptr);

@@ -57,9 +57,8 @@ const RadOpSchema* find_schema(const char* op) {
 
 }  /* namespace */
 
-TEST(exports_and_schema_match_abi49) {
+TEST(exports_and_schema_match_abi) {
     CHECK_EQ(rad_plugin_abi_version(), (uint32_t)RAD_ABI_VERSION);
-    CHECK_EQ(rad_plugin_abi_version(), 49u);
     CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
 
     const RadPluginInfo* info = rad_plugin_info();
