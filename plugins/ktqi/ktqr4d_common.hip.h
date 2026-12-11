@@ -668,7 +668,7 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         const bool li = __builtin_amdgcn_readlane((int)live, i);
         const v2u xr = *(const v2u*)(hst + i * 128 + 4 * lane);
         const v2u o = li ? rotate128_math(xr, sr, true, lane) : (v2u)(0u);
-        if (p.h_rot == 2) {
+        if (p.h_rot >= 2) {
           const int h_w = MATS == 2 ? w.rows / 2 : w.rows;
           const int ncb_h = h_w / 128;
           unsigned char* const rb = (unsigned char*)p.y + (size_t)(rc + i) * (size_t)p.y_pitch * 2;
@@ -688,17 +688,22 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
                                 ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
                                 ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
-            int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-            s4 += __shfl_xor(s4, 2, WAVE32);
-            s4 += __shfl_xor(s4, 4, WAVE32);
-            s4 += __shfl_xor(s4, 8, WAVE32);
-            s4 += __shfl_xor(s4, 16, WAVE32);
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
-            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
+            if (p.h_rot == 2) {
+              /* MAD byte-sum biases only needed when down may run dot_run (AUTO/DOT).
+               * p.h_rot == 3 skips this reduction and store on pure I8 prefill. */
+              int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+              s4 += __shfl_xor(s4, 2, WAVE32);
+              s4 += __shfl_xor(s4, 4, WAVE32);
+              s4 += __shfl_xor(s4, 8, WAVE32);
+              s4 += __shfl_xor(s4, 16, WAVE32);
+              if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
+            }
           } else {
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
-            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
+            if (p.h_rot == 2 && lane < 2)
+              ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
           }
         } else {
           st_row<kStH>((_Float16*)p.y + (size_t)(rc + i) * p.y_pitch + cb * 128 + 4 * lane, o);

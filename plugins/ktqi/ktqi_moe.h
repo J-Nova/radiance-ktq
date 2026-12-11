@@ -25,6 +25,8 @@ int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);
 void    ktqi_moe_env_reload(void);
+int     ktqi_moe_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
+void    ktqi_moe_fini(void* inst);
 int     ktqi_moe_gu_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dn_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_up_launch(const RadArgs* a, RadStream s);

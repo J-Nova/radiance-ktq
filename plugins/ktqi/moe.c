@@ -97,9 +97,74 @@ static const KtqiMoeEnv* moe_env(void) {
     return &g_moe_env;
 }
 
-static int moe_mode(void) { return moe_env()->mode; }
-static int moe_i8_wide(void) { return moe_env()->i8_wide; }
-static int moe_h_a8(void) { return moe_env()->h_a8; }
+typedef struct {
+    int mode_set;     /* 1 if option.moe-mode != "auto" */
+    int mode;
+    int h_a8_set;     /* 1 if option.moe-h-a8 != "auto" */
+    int h_a8;
+    int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
+    int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
+    int ksn_set;      /* 1 if option.moe-ksn != "auto" */
+    int ksn_val;
+} KtqiMoeInst;
+
+int ktqi_moe_init(const RadParam* p, int n_p, int rank, int world_size, void** out) {
+    (void)rank; (void)world_size;
+    if (!out) return RAD_E_INVAL;
+    KtqiMoeInst* inst = (KtqiMoeInst*)calloc(1, sizeof *inst);
+    if (!inst) return RAD_E_NOMEM;
+    inst->i8_wide_mult = 16;
+    const char* opt_mode = rad_param_gets(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-mode", "auto");
+    if (opt_mode && strcmp(opt_mode, "auto") != 0) {
+        if (!strcmp(opt_mode, "f16"))      { inst->mode_set = 1; inst->mode = KTQI_MOE_MODE_F16; }
+        else if (!strcmp(opt_mode, "dot")) { inst->mode_set = 1; inst->mode = KTQI_MOE_MODE_DOT; }
+        else if (!strcmp(opt_mode, "i8"))  { inst->mode_set = 1; inst->mode = KTQI_MOE_MODE_I8; }
+        else { free(inst); return RAD_E_INVAL; }
+    }
+    const char* opt_ha = rad_param_gets(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-h-a8", "auto");
+    if (opt_ha && strcmp(opt_ha, "auto") != 0) {
+        if (!strcmp(opt_ha, "on"))       { inst->h_a8_set = 1; inst->h_a8 = 1; }
+        else if (!strcmp(opt_ha, "off")) { inst->h_a8_set = 1; inst->h_a8 = 0; }
+        else { free(inst); return RAD_E_INVAL; }
+    }
+    if (rad_param_find(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult")) {
+        const int64_t mult = rad_param_geti(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", 16);
+        if (mult < 0 || mult > 1024) { free(inst); return RAD_E_INVAL; }
+        inst->i8_wide_set = 1;
+        inst->i8_wide_mult = (int)mult;
+    }
+    const char* opt_ksn = rad_param_gets(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-ksn", "auto");
+    if (opt_ksn && strcmp(opt_ksn, "auto") != 0) {
+        const int v = atoi(opt_ksn);
+        if (v != 1 && v != 2 && v != 4 && v != 8) { free(inst); return RAD_E_INVAL; }
+        inst->ksn_set = 1;
+        inst->ksn_val = v;
+    }
+    *out = inst;
+    return RAD_OK;
+}
+
+void ktqi_moe_fini(void* inst) { free(inst); }
+
+static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
+    const KtqiMoeEnv* env = moe_env();
+    memset(out, 0, sizeof *out);
+    out->mode = env->mode;
+    out->h_a8 = env->h_a8;
+    out->i8_wide_mult = env->i8_wide ? 16 : 0;
+    out->ksn_set = env->ksn_set;
+    out->ksn_val = env->ksn_val;
+    const KtqiMoeInst* inst = a ? (const KtqiMoeInst*)a->instance : NULL;
+    if (!inst) return;
+    if (inst->mode_set) out->mode = inst->mode;
+    if (inst->h_a8_set) out->h_a8 = inst->h_a8;
+    if (inst->i8_wide_set && (inst->i8_wide_mult != 16 || env->i8_wide))
+        out->i8_wide_mult = inst->i8_wide_mult;
+    if (inst->ksn_set) {
+        out->ksn_set = 1;
+        out->ksn_val = inst->ksn_val;
+    }
+}
 
 /* Select the KTQI_MOE_MODE_AUTO backend from (W_moe, hidden, T, n_expert, is_prefill), independent of gate_up and m.
  * Narrow experts with large hidden (W_moe <= 512 && hidden >= 2560, e.g. Ling / DeepSeek-V4.1): use F16 WMMA below
@@ -117,24 +182,31 @@ static int moe_auto_pick(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_exp
     return T < 128 ? KTQI_MOE_MODE_F16 : KTQI_MOE_MODE_I8;
 }
 
-/* Decode K-split slice count (1, 2, 4, or 8) for gate_up/up moe_pass/dot_run.
- * ksn = 8 requires nkb >= 20 (K >= 2560, e.g. Ling / DeepSeek-V4.1) so M=1..2 gain without regressing K <= 2048
- * shapes (Qwen4 / Hy4). Optional KTQI_MOE_KSN=0|1|2|4|8 overrides for benchmarking. */
-static int moe_ks_slices(int64_t ncb, int64_t max_units, int64_t K) {
-    const KtqiMoeEnv* env = moe_env();
+/* Decode K-split slice count (1, 2, 4, or 8) for gate_up/up and narrow-N down moe_pass/dot_run.
+ * Keeps ksn = 8 for base_wgs <= 48 && nkb >= 20 (K >= 2560, e.g. Ling / Gemma 4) and smooths
+ * base_wgs = 49..96 -> ksn = 4 and 97..128 -> ksn = 2 instead of dropping directly to 1.
+ * Narrow-N down (N <= 1024, e.g. Nemotron-H 74B) also takes ksn = 2 for base_wgs <= 96 && nkb >= 12. */
+static int moe_ks_slices_opt(int64_t ncb, int64_t max_units, int64_t K, int ksn_set, int ksn_val,
+                             int is_dn_narrow) {
     const int64_t nkb = K / 128;
     const int64_t base_wgs = ncb * max_units;
     if (base_wgs <= 0 || base_wgs > KTQI_MOE_KS_MAX_WGS || nkb < 4) return 1;
-    if (env->ksn_set) {
-        const int v = env->ksn_val;
+    if (ksn_set) {
+        const int v = ksn_val;
         if (v <= 1) return 1;
         if ((v == 2 || v == 4 || v == 8) && nkb >= 2 * v && base_wgs * v <= KTQI_MOE_KS_MAX_WGS) return v;
         return 1;
     }
     if (base_wgs >= KTQI_MOE_KS_MAX_WGS) return 1;
-    if (base_wgs <= 48 && nkb >= 20) return 8;
+    if (nkb >= 20) {
+        if (base_wgs <= 48) return 8;
+        if (base_wgs <= 96) return 4;
+        if (base_wgs <= 128) return 2;
+        return 1;
+    }
     if (base_wgs <= 16 && nkb >= 8) return 4;
     if (base_wgs <= 32) return 2;
+    if (is_dn_narrow && base_wgs <= 96 && nkb >= 12) return 2;
     return 1;
 }
 
@@ -161,19 +233,24 @@ int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T,
     return moe_auto_pick(W_moe, hidden, T, n_expert, is_prefill);
 }
 int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K) {
-    return moe_ks_slices(ncb, max_units, K);
+    const KtqiMoeEnv* env = moe_env();
+    return moe_ks_slices_opt(ncb, max_units, K, env->ksn_set, env->ksn_val, 0);
+}
+int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K) {
+    const KtqiMoeEnv* env = moe_env();
+    return moe_ks_slices_opt(ncb, max_units, K, env->ksn_set, env->ksn_val, 1);
 }
 #endif
 
-static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode) {
+static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode, int ksn_set) {
     const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4;
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
-    if (is_dn || g->K < 512) return 0;
-    const int ksn_set = moe_env()->ksn_set;
+    const int dn_narrow = is_dn && g->y_cols <= 1024 && g->K >= 1024;
+    if ((is_dn && !dn_narrow) || g->K < 512) return 0;
     const int64_t mats = is_gu ? 2 : 1;
-    const int64_t W_moe = is_gu ? g->N / 2 : g->N;
-    if ((mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || ksn_set)) ||
-        (mode == KTQI_MOE_MODE_F16 && ksn_set))
+    const int64_t W_moe = is_gu ? g->N / 2 : (g->op == KTQI_MOE_UP ? g->N : g->K);
+    if ((mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || dn_narrow || ksn_set)) ||
+        (mode == KTQI_MOE_MODE_F16 && (ksn_set || dn_narrow)))
         return KTQI_MOE_F16_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
     if (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT)
         return KTQI_MOE_KS_PART_BYTES(mats, KTQI_MOE_KS_MAX_WGS);
@@ -215,25 +292,25 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     if (mode == KTQI_MOE_MODE_F16 && is_dn && g->h_rot) return 0;
     return (T * mats * g->K * 2 + 255) / 256 * 256;
 }
-static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T) {
+static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T, const KtqiMoeInst* opt) {
     /* either form's unit table (the form is the launch's: its T) */
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
     const int pre_mt = is_gu ? KTQI_MOE_GU_MT : KTQI_MOE_MT;
     const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
     if (g->op == KTQI_MOE_DOWN_GATHER) {
-        const int raw_mode = moe_mode();
-        const int guaranteed_h_a8 = g->h_rot && moe_h_a8() && raw_mode == KTQI_MOE_MODE_I8;
+        const int guaranteed_h_a8 = g->h_rot && opt->h_a8 && opt->mode == KTQI_MOE_MODE_I8;
         const int64_t reg_b = guaranteed_h_a8 ? 0 : region_bytes(g, T, KTQI_MOE_MODE_I8);
         return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
     }
-    const int mode = moe_mode();
-    return (u16 > upre ? u16 : upre) + region_bytes(g, T, mode) + ks_scratch_bytes(g, mode);
+    return (u16 > upre ? u16 : upre) + region_bytes(g, T, opt->mode) + ks_scratch_bytes(g, opt->mode, opt->ksn_set);
 }
 static int64_t op_scratch(const RadArgs* a, int op) {
     KtqiMoeGeom g;
     if (ktqi_moe_geom_parse(op, a->p, a->n_p, &g) != RAD_OK) return -1;
-    return scratch_bytes(&g, g.M * g.top_k);
+    KtqiMoeInst opt;
+    moe_resolve_opts(a, &opt);
+    return scratch_bytes(&g, g.M * g.top_k, &opt);
 }
 int64_t ktqi_moe_gu_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_GATE_UP); }
 int64_t ktqi_moe_dn_scratch(const RadArgs* a) { return op_scratch(a, KTQI_MOE_DOWN); }
@@ -338,7 +415,9 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         k->rows = (int32_t)Nc;
         k->cols = (int32_t)Kc;
     }
-    const int raw_mode = moe_mode();
+    KtqiMoeInst opt;
+    moe_resolve_opts(a, &opt);
+    const int raw_mode = opt.mode;
     const int64_t W_moe = gate_up ? g.N / 2 : (is_up ? g.N : g.K);
     const int64_t hidden = is_dn ? g.N : g.K;
     int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
@@ -346,20 +425,24 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     const int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill) : raw_mode;
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
-    /* the int8 tile alone: its own tiles a unit, once the pass routes ktqi_moe_rw_for_exp's rows to an expert on average
-     * (KTQI_MOE_I8_WIDE=0, tests and benches: ktqi_moe_rw_for_exp's tiles; the same bits) */
-    if (is_prefill && mode == KTQI_MOE_MODE_I8 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+    /* the int8 tile alone: wide rw=64 tiles when T >= moe-i8-wide-mult * n_expert (default 16;
+     * 0 or KTQI_MOE_I8_WIDE=0 disables). */
+    if (is_prefill && mode == KTQI_MOE_MODE_I8 && opt.i8_wide_mult > 0 &&
+        T >= (int64_t)opt.i8_wide_mult * g.n_expert)
         rw = ktqi_moe_rw_i8(gate_up);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
-    /* In explicit F16 mode, keep unsplit unless KTQI_MOE_KSN is set so decode==prefill stays bit-exact. */
+    const int allow_dn_ks = is_dn && g.y_cols <= 1024 && g.K >= 1024;
+    /* In explicit F16 mode, keep unsplit unless ksn is overridden so decode==prefill stays bit-exact. */
     const int allow_f16_ks = (mode == KTQI_MOE_MODE_F16) &&
-        ((raw_mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) || moe_env()->ksn_set);
-    const int ksn = (tok_in && rw == 16 && (can_dot || allow_f16_ks)) ? moe_ks_slices(g.y_cols / 128, max_u, g.K) : 1;
+        ((raw_mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || allow_dn_ks)) || opt.ksn_set);
+    const int ksn = ((tok_in || allow_dn_ks) && rw == 16 && (can_dot || allow_f16_ks))
+                        ? moe_ks_slices_opt(g.y_cols / 128, max_u, g.K, opt.ksn_set, opt.ksn_val, allow_dn_ks)
+                        : 1;
     const int64_t part_b = ksn > 1
         ? (mode == KTQI_MOE_MODE_F16 ? KTQI_MOE_F16_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn)
                                      : KTQI_MOE_KS_PART_BYTES(mats, (g.y_cols / 128) * max_u * ksn))
         : 0;
-    const int h_a8 = moe_h_a8() && g.h_rot && (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_I8);
+    const int h_a8 = opt.h_a8 && g.h_rot && (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_I8);
     const int down_h_a8 = h_a8 && is_dn;
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, mode);
@@ -423,7 +506,8 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     d->sk = 1;
     d->chunk = 16;
     d->nslot = q->max_units;
-    d->h_rot = tok_in ? (h_a8 ? 2 : g.h_rot) : 0;   /* the epilogue's flag is gate_up's / up's; down's is `rot` */
+    /* h_rot == 3 skips MAD byte-sum biases in epilogue_block when down runs pure I8 prefill. */
+    d->h_rot = tok_in ? (h_a8 ? (mode == KTQI_MOE_MODE_I8 ? 3 : 2) : g.h_rot) : 0;
     d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
     d->glu = gate_up ? g.glu : 0;
     q->q.m = g.m;
@@ -532,18 +616,20 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
         k->cols = (int32_t)g.K;
     }
 
+    KtqiMoeInst opt;
+    moe_resolve_opts(a, &opt);
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
     const int is_prefill = rw != 16;
-    if (is_prefill && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+    if (is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert)
         rw = ktqi_moe_rw_i8(0);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* Match fill()'s producer mode resolution: gate_up / up only wrote compact a8g128 into h
      * when it resolved to AUTO or I8 (never on F16 or DOT). */
-    const int raw_mode = moe_mode();
+    const int raw_mode = opt.mode;
     const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
         ? moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
         : raw_mode;
-    const int down_h_a8 = moe_h_a8() && g.h_rot &&
+    const int down_h_a8 = opt.h_a8 && g.h_rot &&
         (prod_mode == KTQI_MOE_MODE_AUTO || prod_mode == KTQI_MOE_MODE_I8);
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, KTQI_MOE_MODE_I8);

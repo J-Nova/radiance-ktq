@@ -1811,6 +1811,7 @@ static void test_moe_qwen4_dispatch(void) {
     extern int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert,
                                                   int is_prefill);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
+    extern int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
     /* Save and clear env overrides that affect dispatch. */
@@ -1891,10 +1892,12 @@ static void test_moe_qwen4_dispatch(void) {
           "R: W=1536 prefill T=512 picks I8");
     check(ktqi_moe_form_rw_exp_for_test(64 * 8, 8, 512, 1) == 16,
           "R: ne=512 rows=64 -> decode rw=16");
-    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 1) == 16 * KTQI_MOE_GU_MT,
-          "R: ne=512 rows=65 -> prefill gu rw");
-    check(ktqi_moe_form_rw_exp_for_test(65 * 8, 8, 512, 0) == 16 * KTQI_MOE_MT,
-          "R: ne=512 rows=65 -> prefill down rw");
+    check(ktqi_moe_form_rw_exp_for_test(128 * 8, 8, 512, 1) == 16,
+          "R: ne=512 rows=128 (avg 2.0 rows/exp) -> density-aware decode rw=16");
+    check(ktqi_moe_form_rw_exp_for_test(129 * 8, 8, 512, 1) == 16 * KTQI_MOE_GU_MT,
+          "R: ne=512 rows=129 -> prefill gu rw");
+    check(ktqi_moe_form_rw_exp_for_test(129 * 8, 8, 512, 0) == 16 * KTQI_MOE_MT,
+          "R: ne=512 rows=129 -> prefill down rw");
 
     /* 2. Decode-to-prefill threshold: n_expert >= 128 stays rw=16 up to rows=64; < 128 switches at 17. */
     check(ktqi_moe_form_rw_exp_for_test(16 * 8, 8, 256, 1) == 16, "R: ne=256 rows=16 -> decode rw=16");
@@ -1923,7 +1926,11 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_ks_slices_for_test(6, 8, 2560) == 8, "R: Ling TP2 b=1 (48 wgs, K=2560) -> ksn=8");
     check(ktqi_moe_ks_slices_for_test(3, 8, 2560) == 8, "R: Ling W384 TP2 b=1 (24 wgs, K=2560) -> ksn=8");
     check(ktqi_moe_ks_slices_for_test(3, 16, 2560) == 8, "R: Ling W384 TP2 b=2 (48 wgs, K=2560) -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(6, 16, 2560) == 1, "R: Ling TP2 b=2 (96 wgs, K=2560) -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(6, 16, 2560) == 4, "R: Ling TP2 b=2 (96 wgs, K=2560) -> smooth ksn=4");
+    check(ktqi_moe_ks_slices_for_test(8, 16, 2560) == 2, "R: K=2560 128 wgs -> smooth ksn=2");
+    check(ktqi_moe_ks_slices_for_test(10, 16, 2560) == 1, "R: K=2560 160 wgs -> ksn=1");
+    check(ktqi_moe_ks_slices_dn_for_test(8, 9, 1536) == 2, "R: Nemotron-H narrow down 72 wgs K=1536 -> ksn=2");
+    check(ktqi_moe_ks_slices_dn_for_test(8, 9, 2560) == 4, "R: Nemotron-H narrow down 72 wgs K=2560 -> ksn=4");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
     setenv("KTQI_MOE_KSN", "1", 1);
     ktqi_moe_env_reload();
@@ -2161,6 +2168,111 @@ static void test_kfd_guard_and_env_cache(void) {
     printf("S KFD guard & env cache: %d checks\n", CHECKS - n0);
 }
 
+static void test_issue_257_opts_ksplit_validation(void) {
+    extern int rad_plugin_option_count(void);
+    extern const RadOptionSpec* rad_plugin_option_at(int i);
+    const int n0 = CHECKS;
+
+    /* 1. ABI 50 plugin options exported and valid. */
+    check(rad_plugin_option_count() == 4, "T: rad_plugin_option_count == 4");
+    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(4) == NULL,
+          "T: rad_plugin_option_at out-of-range returns NULL");
+    const RadOptionSpec* o0 = rad_plugin_option_at(0);
+    const RadOptionSpec* o1 = rad_plugin_option_at(1);
+    const RadOptionSpec* o2 = rad_plugin_option_at(2);
+    const RadOptionSpec* o3 = rad_plugin_option_at(3);
+    check(o0 && strcmp(o0->key, "moe-h-a8") == 0 && o0->type == RAD_OPT_ENUM && strcmp(o0->deflt, "auto") == 0,
+          "T: option 0 is moe-h-a8 enum default auto");
+    check(o1 && strcmp(o1->key, "moe-mode") == 0 && o1->type == RAD_OPT_ENUM && strcmp(o1->deflt, "auto") == 0,
+          "T: option 1 is moe-mode enum default auto");
+    check(o2 && strcmp(o2->key, "moe-i8-wide-mult") == 0 && o2->type == RAD_OPT_INT && strcmp(o2->deflt, "16") == 0,
+          "T: option 2 is moe-i8-wide-mult int default 16");
+    check(o3 && strcmp(o3->key, "moe-ksn") == 0 && o3->type == RAD_OPT_ENUM && strcmp(o3->deflt, "auto") == 0,
+          "T: option 3 is moe-ksn enum default auto");
+
+    /* 2. ktqi_moe_init / fini parse valid options and reject invalid ones. */
+    {
+        RadParam ok_p[] = {
+            RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-h-a8", "on"),
+            RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-mode", "i8"),
+            RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", 16),
+            RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-ksn", "4"),
+        };
+        void* inst = NULL;
+        check(ktqi_moe_init(ok_p, 4, 0, 1, &inst) == RAD_OK && inst != NULL, "T: ktqi_moe_init accepts valid options");
+        ktqi_moe_fini(inst);
+
+        RadParam bad_p[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-h-a8", "bogus") };
+        inst = NULL;
+        check(ktqi_moe_init(bad_p, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
+              "T: ktqi_moe_init refuses invalid moe-h-a8");
+
+        RadParam bad_m[] = { RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", -1) };
+        inst = NULL;
+        check(ktqi_moe_init(bad_m, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
+              "T: ktqi_moe_init refuses negative moe-i8-wide-mult");
+    }
+
+    /* 3. Narrow-N down (N <= 1024, K >= 1024) reserves K-split scratch; wide-N down (N = 2048) does not. */
+    {
+        const RadKernelInfo* rdn = NULL;
+        for (int i = 0; i < rad_kernel_count(); ++i) {
+            const RadKernelInfo* k = rad_kernel_at(i);
+            if (k && k->domain == RAD_DOMAIN_DEVICE && strcmp(k->op, KTQI_OP_MOE_DN) == 0) rdn = k;
+        }
+        check(rdn != NULL && rdn->init == ktqi_moe_init && rdn->fini == ktqi_moe_fini,
+              "T: moe_ktq_down wires ktqi_moe_init / fini");
+        if (rdn) {
+            RadParam p_narrow[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 1024), RAD_INT("K", 1536),
+                RAD_INT("n_expert", 512), RAD_INT("top_k", 8), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs an;
+            memset(&an, 0, sizeof an);
+            an.p = p_narrow; an.n_p = 8;
+            const int64_t s_narrow = rdn->scratch(&an);
+            const int64_t min_ks = KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
+            check(s_narrow >= min_ks, "T: narrow-N down (N=1024, K=1536) reserves K-split scratch");
+        }
+    }
+
+    /* 4. ktqi_aq_shape pads non-XB output width to 16-byte alignment for K = 2816/2688/768 odd planes. */
+    {
+        const int64_t ks[] = { 768, 2688, 2816 };
+        const int pls[] = { 1, 3 };
+        for (int ki = 0; ki < 3; ++ki) {
+            for (int pi = 0; pi < 2; ++pi) {
+                RadParam p[] = {
+                    RAD_INT("M", 16), RAD_INT("K", ks[ki]), RAD_INT("planes", pls[pi]),
+                };
+                RadOpdDesc d;
+                check(ktqi_aq_shape(p, 3, KTQI_AQ_OUT, &d) == RAD_OK &&
+                      d.shape[1] >= ktqi_aq_row_bytes(ks[ki], pls[pi]) &&
+                      (d.shape[1] % 16) == 0,
+                      "T: ktqi_aq_shape pads row bytes to 16-byte alignment");
+            }
+        }
+    }
+
+    /* 5. rows.c enforces K >= 128 and N >= 128 (N >= 256 on gate_up). */
+    {
+        const RadKernelInfo* rnt = rad_kernel_at(0);
+        int has_k_ge = 0, has_n_ge = 0;
+        for (int i = 0; rnt && i < rnt->n_constraints; ++i) {
+            if (rnt->constraints[i].op == RAD_C_GE && strcmp(rnt->constraints[i].key, "K") == 0 &&
+                rnt->constraints[i].ival == 128)
+                has_k_ge = 1;
+            if (rnt->constraints[i].op == RAD_C_GE && strcmp(rnt->constraints[i].key, "N") == 0 &&
+                rnt->constraints[i].ival == 128)
+                has_n_ge = 1;
+        }
+        check(has_k_ge && has_n_ge, "T: ktqi_gemm_nt constraints include K >= 128 and N >= 128");
+    }
+
+    printf("T issue #257 opts, ksplit & validation: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -2178,6 +2290,7 @@ int main(void) {
     test_dual_read_compat();
     test_moe_qwen4_dispatch();
     test_kfd_guard_and_env_cache();
+    test_issue_257_opts_ksplit_validation();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

@@ -42,6 +42,10 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
     const int64_t rows = (T + top_k - 1) / top_k;
     const int64_t dec_tok = n_expert >= KTQI_MOE_SPARSE_EXPERTS ? KTQI_MOE_DEC_TOK_SPARSE : KTQI_MOE_DEC_TOK;
     if (rows <= dec_tok) return 16;
+    /* Density-aware guard for 128/256/512-expert MoEs: when average rows per expert stays <= 2
+     * (T <= 2 * n_expert, capped at 256 tokens), keep the rw=16 direct form instead of jumping
+     * prematurely to MT=4 prefill tiles with mostly empty rows. */
+    if (n_expert >= KTQI_MOE_SPARSE_EXPERTS && rows <= 256 && T <= 2 * n_expert) return 16;
     return 16 * (gate_up ? KTQI_MOE_GU_MT : KTQI_MOE_MT);
 }
 /* The prefill form on the int8 tile alone (KTQI_MOE_MODE_I8: moe_auto_pick's choice for long passes, no dot_run beside it):

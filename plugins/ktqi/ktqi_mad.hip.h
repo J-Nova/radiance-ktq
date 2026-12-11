@@ -100,6 +100,9 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
             if constexpr (R::JOIN) {   // run 0's second word is one of run 1's (madh picks it): three loads, not four
               if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
             }
+            if constexpr (R::JOIN3) {  // run 0's third word is one of run 1's: five loads, not six
+              if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
+            }
             W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
           }
       }
