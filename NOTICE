@@ -67,3 +67,14 @@ The EXL3 trellis wire format and Hadamard decode algorithms in
 common/ktqimport/common/ktq_decode.c,
 common/ktqimport/common/ktqi_decode.c, and plugins/ktqi/ are a clean-room
 C/HIP transcription of exllamav3's EXL3 decoding specification.
+
+ggml (llama.cpp)
+----------------
+
+Copyright (c) 2023-2026 The ggml authors
+Licensed under the MIT License (see LICENSES/MIT-ggml.txt).
+
+The GGUF block layout descriptions and I-quant lookup tables in
+plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp,
+lq_ggml_planes.h, lq_ggml_planes.cpp, lq_ggml_dequant.h) derive from
+llama.cpp's ggml library via Radiance's libquant.

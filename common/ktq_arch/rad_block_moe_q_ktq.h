@@ -75,6 +75,26 @@ namespace rad::ktq {
 
 using namespace rad::arch;
 
+/* Wide-world fused norm (ar_mhc_post_collapse_rmsnorm / ar_gather_mhc_post_collapse_rmsnorm)
+ * handoff tag and row caps for OOT architectures (matches stock ArOut values 0..2). */
+static constexpr int     kArOutWideNormKtq = 3;
+static constexpr int64_t kArWideNormRowsKtq = 32;
+static constexpr int64_t kAr8WideNormRowsKtq = 64;
+inline int64_t ar_wide_norm_max_rows_ktq(const Geom& g) {
+    return g.world == 8 ? kAr8WideNormRowsKtq : kArWideNormRowsKtq;
+}
+inline bool ar_wide_norm_takes_ktq(const Geom& g, int64_t T) {
+    if (g.world == 3) return g.wire_exact && T >= 1 && T <= ar_wide_norm_max_rows_ktq(g);
+    if (g.world != 4 && g.world != 8) return false;
+    if (T < 1 || T > ar_wide_norm_max_rows_ktq(g) || T > ar_wide_write_rows(g)) return false;
+    if (g.wire_exact) return true;
+    if (g.world == 8) return false;
+    const int64_t numel = T * g.n_embd;
+    if (numel <= 0) return false;
+    if (numel % kArWideWireTile) return true;
+    return numel * 2 < g.wire_min_bytes;
+}
+
 /* Most routing slots the sort serves in one workgroup, bounding `router_topk_scatter` (libr4d's
  * `kScatterSmall`). Fixed here so every rank decides identically at declare whether the op
  * exists. */
@@ -153,6 +173,7 @@ struct MoeQKTQ {
         const int32_t* expert_ids = nullptr;
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
+        int64_t n_ff_exp_full = 0;  /* full unsharded expert width when sliced (0 = n_ff_exp) */
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
          * scale blocks: expert e's intermediate columns [ff_lo[e % 2], ff_hi[e % 2]) in model
          * numbering, by parity. hi 0 is the even split (or none). `n_ff_exp` is then the wider
@@ -205,6 +226,7 @@ struct MoeQKTQ {
          * one launch (`router_sigmoid_topk_scatter`) wherever the pass fits the sort's one
          * workgroup; the separate ops otherwise. Byte-identical either way. */
         int     router_fuse = 0;
+        int64_t router_fuse_rows = 0;
         /* Block-fp8 experts whose scale plane is f32 (format 9, dtype fp8a8f32). */
         int     expert_f32_scale = 0;
         double  route_scale = 1.0;
@@ -543,6 +565,20 @@ struct MoeQKTQ {
      * not). Where gather_taken() agrees, the block leaves its routed rows unsummed. */
     int64_t gather_out_rows = 0;
     int64_t gather_out_rows6 = 0;
+    int64_t gather_norm_rows = 0;
+    bool selection_fused(int64_t rows, const int32_t* vl_mask) const {
+        return op_sigmoid_scatter && rows <= sigmoid_scatter_rows &&
+               !(glm_router.masked() && vl_mask);
+    }
+    bool selection_fills_gate(int64_t rows, const int32_t* vl_mask) const {
+        if (rows > c.rows) return false;
+        return (router_fused_gate && rows <= router_fused_rows) ||
+               (sigmoid_scatter_gate && selection_fused(rows, vl_mask));
+    }
+    bool gather_norm_takes(int64_t T) const {
+        return gather_norm_rows > 0 && T <= gather_norm_rows && T <= c.rows && !op_combine &&
+               ar_out && ar_out_take == kArOutWideNormKtq && ar_wide_norm_takes_ktq(g, T);
+    }
     /* The calibration tap's accumulators and ops; zero unless `Config::calib`. `calib_rows` and
      * `calib_done` are mutable because `pass` is const. The count is per block, so every block
      * reaches its target on the same pass. */
@@ -687,7 +723,10 @@ struct MoeQKTQ {
     void route_report(RadCtx* c) const;
     bool ar_folded(int64_t T, int64_t /*rows*/) const {
         /* A consumer that folds the all-reduce runs once for the whole step, deciding on T. */
-        if (!ar_taken(g, T, ar_out, ar_out_take)) return false;
+        const bool taken = ar_out_take == kArOutWideNormKtq
+                               ? (ar_out && ar_wide_norm_takes_ktq(g, T))
+                               : ar_taken(g, T, ar_out, ar_out_take);
+        if (!taken) return false;
         if (ar_out_min_rows > 0 && T < ar_out_min_rows) return false;
         if (ar_out_max_rows > 0 && T > ar_out_max_rows) return false;
         return true;
@@ -1006,9 +1045,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             break;
         }
         if (c.expert_ktqi) {
-            if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
-                fprintf(stderr, "radiance: layer %d's KTQ experts require even width shards or whole experts; "
-                                "uneven column slices are unsupported\n", l);
+            const bool mod4 = c.ff_hi4[0] > 0;
+            if (c.ff_hi[0] > 0 && !mod4) {
+                fprintf(stderr, "radiance: layer %d's KTQ experts require even width shards, whole experts, "
+                                "or four classes by mod 4 (Config::ff_lo4)\n", l);
                 return RAD_E_UNSUPPORTED;
             }
             if (c.n_ff_exp % RAD_SCALE_GROUP || g.n_embd % RAD_SCALE_GROUP) {
@@ -1043,7 +1083,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
             const bool ep_probe = c.n_expert != c.n_expert_all;
             if (!ep_probe && g.world > 1 && c.n_ff_exp > INT64_MAX / g.world) return RAD_E_INVAL;
-            const int64_t F_full = ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world;
+            const int64_t F_full = c.n_ff_exp_full > 0 ? c.n_ff_exp_full : (ep_probe ? c.n_ff_exp : c.n_ff_exp * g.world);
             RAD_ARCH_TRY(ktq_bank.probe(b, nm, l, (int64_t)reg_probe.size(), g.n_embd, F_full, c.ungated != 0,
                                          [this, &reg_probe](int64_t i) { return gid(reg_probe[(size_t)i]); }));
         } else {
@@ -1617,7 +1657,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
     if (down_codebook_fp8) down_eff.q8_fed = down_eff.q8_rot = false;
-    RAD_ARCH_TRY(gq_exp.declare(b, g, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
+    Geom g_exp = g;
+    if (!act_bf16()) g_exp.w_bf16 = false;
+    RAD_ARCH_TRY(gq_exp.declare(b, g_exp, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 false, rot && (!a8 || down_codebook_fp8), c.swiglu_limit,
                                 c.swiglu_step != 0));
     {
@@ -2093,12 +2135,16 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
      * Undeclared or unresolved, the separate ops serve. */
     if (c.sigmoid_router && c.router_fuse) {
-        if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
-            if (l == 0) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
-                                    "selection and the sort stay separate launches");
+        const char* const fop =
+            c.router_score ? "router_scored_topk_scatter" : "router_sigmoid_topk_scatter";
+        if (!rad_op_declared(b, fop)) {
+            if (l == 0) rad_note(b, "no loaded library declares %s; the selection and the sort "
+                                    "stay separate launches", fop);
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeQKTQSortRows
                                        ? c.rows : kMoeQKTQSortRows / c.top_k;
+            if (c.router_fuse_rows > 0 && c.router_fuse_rows < sigmoid_scatter_rows)
+                sigmoid_scatter_rows = c.router_fuse_rows;
             const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine;
             if (gate && !sgate_concurrent) {
                 fprintf(stderr, "radiance: layer %d: the fused selection writes the shared gate "
@@ -2106,16 +2152,17 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            const RadParam sp[] = {
+            RadParam sp[10] = {
                 RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
                 RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
                 RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
                 RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
             };
-            const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
-            op_sigmoid_scatter = rad_decl_op(b, "router_sigmoid_topk_scatter", sp, n_sp,
-                                             &glm_router.correction, 1);
+            int n_sp = 8;
+            if (c.router_score) sp[n_sp++] = RAD_STR("score", c.router_score);
+            if (prot_list) sp[n_sp++] = RAD_STR("protect", prot_list);
+            op_sigmoid_scatter = rad_decl_op_optional(b, fop, sp, n_sp,
+                                                      &glm_router.correction, 1);
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
                 rad_buf wr[7] = { w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
@@ -2212,9 +2259,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
  *      ktqi records), so Tier::SSD (--weights-disk-tier) stays unsupported, the same as EP. */
 inline int MoeQKTQ::declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vector<int64_t>& reg) {
     const bool ep = c.n_expert != c.n_expert_all;
-    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0) {
-        fprintf(stderr, "radiance: layer %d's KTQ experts require even width shards or whole experts; "
-                        "uneven column slices are unsupported\n", l);
+    const bool mod4 = c.ff_hi4[0] > 0;
+    if (c.ff_hi[0] > 0 && !mod4) {
+        fprintf(stderr, "radiance: layer %d's KTQ experts require even width shards, whole experts, "
+                        "or four classes by mod 4 (Config::ff_lo4)\n", l);
         return RAD_E_UNSUPPORTED;
     }
     if (c.calib || c.expert_rot || c.expert_w4) {
@@ -2224,10 +2272,15 @@ inline int MoeQKTQ::declare_ktqi(RadBuilder* b, Names& nm, int l, const std::vec
     }
     b_xih = decl_b(b, nm.f("blk.%d.moe_ktqi_h", l), RAD_F16, {c.rows * c.top_k, c.n_ff_exp});
     if (!b_xih) return RAD_E_INVAL;
-    const int rc = ktq_bank.declare(
-        b, nm, l, g.world, ep, n_reg, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
-        c.swiglu_limit, c.glu, [this, &reg](int64_t s) { return gid(reg[(size_t)s]); }, w.h.x,
-        w.sorted, w.eoff, b_xih, w.edn);
+    const int rc = mod4
+        ? ktq_bank.declare_mod4(
+            b, nm, l, n_reg, c.top_k, c.rows, g.n_embd, c.ff_lo4, c.ff_hi4,
+            c.swiglu_limit, c.glu, [this, &reg](int64_t s) { return gid(reg[(size_t)s]); },
+            w.h.x, w.sorted, w.eoff, b_xih, w.edn)
+        : ktq_bank.declare(
+            b, nm, l, g.world, ep, n_reg, c.top_k, c.rows, g.n_embd, c.n_ff_exp, c.ungated != 0,
+            c.swiglu_limit, c.glu, [this, &reg](int64_t s) { return gid(reg[(size_t)s]); }, w.h.x,
+            w.sorted, w.eoff, b_xih, w.edn);
     if (rc != RAD_OK) return rc;
     op_gu = ktq_bank.op_gu;
     op_dn = ktq_bank.op_dn;
@@ -2308,7 +2361,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
-    const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
+    const bool sfused = selection_fused(rows, vl_mask);
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2554,7 +2607,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. Skipped when `moe_ktq_down_gather` already ran. */
-    if (!do_dng && (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))) {
+    if (!do_dng && (op_combine || !(gather_taken(g, T, gather_out_rows, gather_out_rows6) || gather_norm_takes(T)))) {
         if (gather_q8)
             RAD_ISSUE_N(c_, op_gather, rows,
                         brows(w.edn, rows * k),

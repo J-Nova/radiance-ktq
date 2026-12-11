@@ -1285,7 +1285,8 @@ static void test_moe_ktqi_width_sharded() {
             assert(b.weights[moe.ktq_bank.dn[p][0] - 1].d.shard == RAD_SHARD_NONE);
     }
 
-    /* 4. Refusals: ff_hi > 0, ff_hi4 > 0, and n_ff_exp % 128 != 0. */
+    /* 4. Refusals: ff_hi > 0 (2-class without ff_hi4), and n_ff_exp % 128 != 0;
+     *    4-class _mod4 (ff_hi4 > 0) is supported via ktq_bank.declare_mod4(). */
     auto expect_refusal = [&](int64_t F, bool set_hi2, bool set_hi4, int want_rc) {
         const int64_t NE = 8, D = 512, TOPK = 4, ROWS = 16;
         RadBuilder b = make_gated_builder(NE, 768, D);
@@ -1299,6 +1300,7 @@ static void test_moe_ktqi_width_sharded() {
             src.cfg.ff_lo[1] = 0; src.cfg.ff_hi[1] = F;
         }
         if (set_hi4) {
+            src.cfg.n_ff_exp_full = 768;
             for (int q = 0; q < 4; ++q) { src.cfg.ff_lo4[q] = 0; src.cfg.ff_hi4[q] = F; }
         }
         src.cfg.sigmoid_router = 1; src.cfg.no_reduce = 1; src.cfg.rows = ROWS;
@@ -1313,7 +1315,7 @@ static void test_moe_ktqi_width_sharded() {
         assert(rc == want_rc);
     };
     expect_refusal(256, true, false, RAD_E_UNSUPPORTED);
-    expect_refusal(256, false, true, RAD_E_UNSUPPORTED);
+    expect_refusal(256, false, true, RAD_OK);
     expect_refusal(192, false, false, RAD_E_INVAL);
     {
         RadBuilder b = make_gated_builder(8, 1024, 512);
