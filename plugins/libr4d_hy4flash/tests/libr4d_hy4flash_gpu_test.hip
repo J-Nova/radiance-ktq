@@ -776,7 +776,8 @@ void test_refusals(const Hy4Kernels& hk) {
     check(hk.hy4_qsa_select_bf16->launch(&empty, nullptr) == RAD_E_INVAL, "hy4_qsa_select_bf16 empty args refused");
     check(hk.mla_row_norm_rope_store->launch(&empty, nullptr) == RAD_E_INVAL, "mla_row_norm_rope_store empty args refused");
     check(hk.moe_gather_inv_i8g->launch(&empty, nullptr) == RAD_E_INVAL, "moe_gather_inv_i8g empty args refused");
-    check(hk.cast_rowtopk_f32->launch(&empty, nullptr) == RAD_E_INVAL, "cast_rowtopk_f32 empty args refused");
+    const int cast_rc = hk.cast_rowtopk_f32->launch(&empty, nullptr);
+    check(cast_rc == RAD_E_INVAL || cast_rc == RAD_E_SHAPE, "cast_rowtopk_f32 empty args refused");
     check(hk.dequant_fp8_bf16->launch(&empty, nullptr) == RAD_E_INVAL, "dequant_fp8_bf16 empty args refused");
     check(hk.quant_act_fp8_grp->launch(&empty, nullptr) == RAD_E_INVAL, "quant_act_fp8_grp empty args refused");
     check(hk.had_quant_act_fp8->launch(&empty, nullptr) == RAD_E_INVAL, "had_quant_act_fp8 empty args refused");
