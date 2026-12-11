@@ -101,6 +101,7 @@ __device__ __forceinline__ void stage8_store(uint8_t* __restrict__ lds, uint32_t
 
 __device__ __forceinline__ uint32_t bf16_hi_rne(float f) {
     const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return u | 0x00400000u;
     return u + 0x7fffu + ((u >> 16) & 1u);
 }
 __device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {

@@ -188,7 +188,7 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
     }
     const int row = ((int)blockIdx.x - 1) * 8 + tid / WAVE32, l = tid % WAVE32;
     if (row >= p.T) return;
-    const int o0 = p.off[0], o1 = p.off[ne];
+    const int o0 = max(0, min(p.off[0], p.T)), o1 = max(o0, min(p.off[ne], p.T));
     if (row >= o0 && row < o1) return;
     unsigned short* yr = (unsigned short*)p.y + (size_t)row * p.y_pitch;
     for (int c = 0; c < p.y_cols; c += 128) *(v2u*)(yr + c + 4 * l) = (v2u)(0u);
@@ -200,7 +200,9 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
   for (int i = 0; i < C; i++) {
     const int e = tid * C + i;
     if (e < ne) {
-      const int len = p.off[e + 1] - p.off[e];
+      const int o = max(0, min(p.off[e], p.T));
+      const int o1 = max(o, min(p.off[e + 1], p.T));
+      const int len = o1 - o;
       if (len > 0) sum += (len + rw - 1) / rw;
     }
   }
@@ -223,7 +225,8 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
   for (int i = 0; i < C; i++) {
     const int e = tid * C + i;
     if (e >= ne) break;
-    const int o = p.off[e], o1 = p.off[e + 1];
+    const int o = max(0, min(p.off[e], p.T));
+    const int o1 = max(o, min(p.off[e + 1], p.T));
     for (int r = o; r < o1; r += rw) {
       if (base >= q.max_units) break;   // a malformed offset table: never past the scratch
       int* u = q.units + KTQI_MOE_UNIT_HEAD + 4 * base;

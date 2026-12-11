@@ -187,7 +187,8 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     const int64_t W_moe = is_gu ? g->N / 2 : (g->op == KTQI_MOE_UP ? g->N : g->K);
     const int64_t hidden = is_dn ? g->N : g->K;
     if (mode == KTQI_MOE_MODE_AUTO && W_moe <= 512) {
-        const int64_t T_f16 = hidden >= 2560 ? 95 : (int64_t)KTQI_MOE_DOT_ROWS * g->n_expert;
+        const int64_t t_dot = (int64_t)KTQI_MOE_DOT_ROWS * g->n_expert;
+        const int64_t T_f16 = hidden >= 2560 ? 95 : (t_dot > 127 ? t_dot : 127);
         const int64_t t_eff = T < T_f16 ? T : T_f16;
         const int64_t f16_b = (is_dn && g->h_rot) ? 0 : ((t_eff * mats * g->K * 2 + 255) / 256 * 256);
         const int64_t i8_b = (T * mats * KTQI_A8_ROW_BYTES(g->K) + 255) / 256 * 256;
@@ -221,7 +222,9 @@ static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T) {
     const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
     if (g->op == KTQI_MOE_DOWN_GATHER) {
-        const int64_t reg_b = (g->h_rot && moe_h_a8()) ? 0 : region_bytes(g, T, KTQI_MOE_MODE_I8);
+        const int raw_mode = moe_mode();
+        const int guaranteed_h_a8 = g->h_rot && moe_h_a8() && raw_mode == KTQI_MOE_MODE_I8;
+        const int64_t reg_b = guaranteed_h_a8 ? 0 : region_bytes(g, T, KTQI_MOE_MODE_I8);
         return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
     }
     const int mode = moe_mode();
@@ -530,10 +533,18 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     }
 
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
-    if (rw != 16 && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
+    const int is_prefill = rw != 16;
+    if (is_prefill && T >= (int64_t)rw * g.n_expert && moe_i8_wide())
         rw = ktqi_moe_rw_i8(0);
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
-    const int down_h_a8 = moe_h_a8() && g.h_rot;
+    /* Match fill()'s producer mode resolution: gate_up / up only wrote compact a8g128 into h
+     * when it resolved to AUTO or I8 (never on F16 or DOT). */
+    const int raw_mode = moe_mode();
+    const int prod_mode = raw_mode == KTQI_MOE_MODE_AUTO
+        ? moe_auto_pick(g.K, g.y_cols, T, g.n_expert, is_prefill)
+        : raw_mode;
+    const int down_h_a8 = moe_h_a8() && g.h_rot &&
+        (prod_mode == KTQI_MOE_MODE_AUTO || prod_mode == KTQI_MOE_MODE_I8);
     const int64_t ub = ktqi_moe_unit_bytes(T, g.n_expert, rw);
     const int64_t reg_b = down_h_a8 ? 0 : region_bytes(&g, T, KTQI_MOE_MODE_I8);
     const int64_t acc_b = ktqi_moe_acc_bytes(M, g.y_cols);

@@ -100,6 +100,7 @@ extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
 // f32_to_bf16 / bf16_to_f32 (round to nearest even in software; a shift back)
 static __device__ __forceinline__ unsigned short aq_f2bf(float f) {
   const unsigned u = __builtin_bit_cast(unsigned, f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x0040u);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 static __device__ __forceinline__ float aq_bf2f(unsigned short h) { return __builtin_bit_cast(float, (unsigned)h << 16); }

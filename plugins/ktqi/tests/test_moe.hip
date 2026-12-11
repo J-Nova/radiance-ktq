@@ -1733,6 +1733,7 @@ static void test_down_gather_suite() {
     run_dng_case("DNG qwen4 hc4 sig M129",   72, 512, 2048, 64, 8, 129, true,  true,  true,  4, false, 1.0f, 13);
     run_dng_case("DNG hc4+y both M70",       84, 256, 512,  16, 4,  70, false, true,  true,  4, true,  1.0f, 0);
     run_dng_case("DNG overflow replay M32",  64, 256, 512,   8, 4,  32, true,  true,  true,  4, true,  5e4f, 0);
+    run_dng_case("DNG top_k9 no int32 wrap", 64, 256, 512,  18, 9,  24, true,  false, false, 0, true,  8e3f, 0);
 
     set_env_opt("KTQI_MOE_MODE", nullptr);
     std::printf("D down_gather: %ld cases (incl. hc=4, shared, drops, overflow, bit-exact repeat); worst rel_rms y %.3g hc %.3g\n",
