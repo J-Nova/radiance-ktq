@@ -182,6 +182,14 @@ inline void issue_all_reduce(RadCtx* c, rad_op op, rad_buf x, int64_t rows, int6
     if (op && rows > 0) RAD_ISSUE_N(c, op, rows * n, brows(x, rows), RAD_NONE);
 }
 
+constexpr int64_t kPrefetchBytes    = (int64_t)12 << 20;
+constexpr int64_t kPrefetchStepRows = 32;
+
+inline int64_t prefetch_height(const RadBatch* batch) {
+    return (batch && batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows)
+        ? 1 : (kPrefetchRows + 1);
+}
+
 /* A plain bf16 weight that an op other than a linear reads (kv_b, the Engram table's bf16 form). */
 inline bool is_plain_bf16(RadBuilder* b, const char* name) {
     RadEncoding e{};
@@ -439,6 +447,7 @@ struct Lin : LinearFP8 {
      * both weights, so the two must be one encoding -- its planes' runs and row-blocks included,
      * which is what rad_enc_equal sees and what the fold needs to agree on. */
     RadEncoding wenc{};
+    rad_weight pf_weight() const { return w; }
     ActFP8 with_codes(const ActFP8& a) const {
         ActFP8 r = a;
         if (q8 && !r.q8) {
@@ -751,6 +760,8 @@ struct Junction {
     rad_op op = 0, op_ar = 0;           /* the plain row, the all-reduce twin */
     rad_op op_add = 0, op_reduce = 0;   /* the chain's add and all_reduce, for the fallback */
     rad_op op_reduce_ov = 0;            /* the same reduction at `overlap` 1, for the second lane */
+    rad_op op_pf = 0;                   /* optional next-weight prefetch beside the collective */
+    rad_weight pf_w = 0;
     int64_t ar_rows = 0, n = 0, hc = 0, hc_n = 0;
     int world = 1;
     bool tail = true;
@@ -859,7 +870,7 @@ struct Junction {
         }
         return RAD_OK;
     }
-    void step(RadCtx* c, int64_t T) const {
+    void step(RadCtx* c, int64_t T, int64_t pf_h = kPrefetchRows + 1) const {
         const RadOperand B = b ? brows(b, T) : RAD_NONE;
         auto issue = [&](rad_op o, RadOperand bb) {
             RAD_ISSUE_N(c, o, T, brows(a, T), bb, RAD_W(w_post), brows(post, T), brows(h, T),
@@ -869,9 +880,14 @@ struct Junction {
                         x ? brows(x, T) : RAD_NONE, codes.q8 ? brows(codes.q8, T) : RAD_NONE,
                         codes.s8 ? brows(codes.s8, T) : RAD_NONE);
         };
-        if (op_ar && T <= ar_rows) { issue(op_ar, B); return; }
+        if (op_ar && T <= ar_rows) {
+            prefetch_beside(c, op_pf, pf_w, pf_h);
+            issue(op_ar, B);
+            return;
+        }
         if (world > 1) {
             if (b) RAD_ISSUE_N(c, op_add, T, brows(a, T), brows(b, T), brows(a, T));
+            prefetch_beside(c, op_pf, pf_w, pf_h);
             issue_all_reduce(c, op_reduce, a, T, n);
             issue(op, RAD_NONE);
             return;

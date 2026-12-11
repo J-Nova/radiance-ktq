@@ -1301,6 +1301,96 @@ void test_pipe_tp2_and_max_out_rows() {
     CHECK_PASSES(b, v);
 }
 
+void test_prefetch_beside() {
+    std::printf("[TEST] Issue #101: prefetch_beside (TP1 vs TP2, weight_prefetch_off, lane 1 vs ChainOn, decode vs prefill, unfused fallback)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(false, false, false);
+    auto count_pf = [](const RadBuilder& b, const RadCtx& ctx, int want_lane = -1) {
+        int n = 0;
+        for (const RecIssue& is : ctx.issues) {
+            if (is.op > 0 && is.op <= b.ops.size() && b.ops[is.op - 1].op == "prefetch") {
+                if (want_lane < 0 || is.lane == want_lane) ++n;
+            }
+        }
+        return n;
+    };
+
+    /* 1. TP1 declares zero prefetch ops. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "prefetch") == 0);
+    }
+
+    /* 2. TP2 with weight_prefetch_off=1 declares zero prefetch ops. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+        ctx.weight_prefetch_off = 1;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "prefetch") == 0);
+    }
+
+    /* 3. TP2 with weight_prefetch_off=0: declares 2*n_layer prefetches; decode <= 32 issues on
+     *    lane 1 (ChainOn=0) and lane 0 (ChainOn=1); prefill, mixed, and decode > 32 issue 0. */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+        ctx.max_tok = 64;
+        ctx.max_seqs = 48;
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const int want = 2 * 4;  /* Hy4Meta has 2 layers: 2 collectives per layer */
+        assert(rad_fake::count_op(b, "prefetch") == want);
+
+        auto dec2 = rad_fake::kit(b, { 1, 1 }, {});
+        auto dec40 = rad_fake::kit(b, std::vector<int>(40, 1), {});
+        auto pf = rad_fake::kit(b, {}, { 8 }, 0);
+        auto mixed = rad_fake::kit(b, { 1 }, { 4 }, 0);
+        {
+            ChainOn ch(0);
+            auto v = rad_fake::run_passes(b, hyv4flash::step,
+                                          { dec2.get(), dec40.get(), pf.get(), mixed.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(count_pf(b, *v[0], 1) == want);
+            assert(count_pf(b, *v[0], 0) == 0);
+            assert(count_pf(b, *v[1]) == 0);
+            assert(count_pf(b, *v[2]) == 0);
+            assert(count_pf(b, *v[3]) == 0);
+        }
+        {
+            ChainOn ch(1);
+            auto v = rad_fake::run_passes(b, hyv4flash::step, { dec2.get() }, 0, 2);
+            CHECK_PASSES(b, v);
+            assert(count_pf(b, *v[0], 0) == want);
+            assert(count_pf(b, *v[0], 1) == 0);
+        }
+    }
+
+    /* 4. Unfused collective fallback (RADIANCE_HY4_JUNCTION=0) also issues prefetch_beside. */
+    {
+        ScopedEnv e_noj("RADIANCE_HY4_JUNCTION", "0");
+        RadBuilder b{};
+        b.kv_block = 4;
+        add_bf16_experts(b);
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 2);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        const int want = 2 * 4;
+        assert(rad_fake::count_op(b, "prefetch") == want);
+        auto dec2 = rad_fake::kit(b, { 1, 1 }, {});
+        ChainOn ch(1);
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec2.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        assert(count_pf(b, *v[0], 0) == want);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1319,6 +1409,7 @@ int main() {
     test_mixed_strided_sidx_and_engram();
     test_indexer_fp8_and_int8();
     test_pipe_tp2_and_max_out_rows();
+    test_prefetch_beside();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

@@ -167,7 +167,8 @@ struct Attn {
      * prefill rows ([DT, T)) with `stable 0`, the fast form. */
     rad_op op_absorb = 0, op_paged = 0, op_paged_pf = 0, op_sel = 0, op_sel_pf = 0, op_expand = 0;
     rad_op op_lat_copy = 0, op_kvb = 0, op_split = 0, op_qn_copy = 0, op_qr_copy = 0, op_dense = 0;
-    rad_op op_gate = 0, op_post_norm = 0, op_ar = 0;
+    rad_op op_gate = 0, op_post_norm = 0, op_ar = 0, op_pf = 0;
+    rad_weight pf_w = 0;
     rad_op op_expand_gate = 0;   /* the expansion with the gate folded in, where a library has it */
     /* G-3c: the expansion, the gate and the rotated int8 codes attn_output reads, in one launch, for
      * decode-class steps (at most kFuseRows rows, every row absorbed); `out` then issues no quantiser. */
@@ -828,6 +829,7 @@ struct Attn {
         }
         out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
         if (fused_tail) return;
+        prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
         t_o_proj.step(c, brows(w.o, T), T);
         RAD_ISSUE_N(c, op_post_norm, T, brows(w.o, T), RAD_W(post_gain), brows(ya, T));

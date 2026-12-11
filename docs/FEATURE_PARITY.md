@@ -23,7 +23,7 @@ Legend:
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
 | GDN / SSM F16 State Cache | `state_f16_ok`, `--state-cache-dtype f16` | YES | YES | YES | N/A | N/A | N/A | N/A | N/A |
-| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | NEXT | YES |
+| Weight Prefetch Control | `--weight-prefetch` (`pf_weight`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | Native Speculation (MTP / DFlash / DFly2) | `draft_depth`, `draft_depth_fixed` | YES | YES | YES (MTP / DFlash2) | YES | YES | YES | YES | YES (DFlash2) |
 | Coupled Draft Sampling | `--draft-coupling on` | YES (MTP/DFlash2) | YES (MTP/DFlash2) | YES (MTP / DFlash2) | YES (DFlash2) | YES | N/A (LiLiCorr) | YES | YES (depth <= 15) |
 | Short-Block Drafting Under Load | `--draft-short-from` | YES | YES | YES (DFlash2) | YES | N/A | N/A | YES | YES |

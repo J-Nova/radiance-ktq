@@ -1276,6 +1276,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
     }
     RAD_ARCH_TRY(m.t_final.declare(b, nm, T, "final_hidden", -1, RAD_BF16, E, m.final_hidden));
+    /* Prefetch the next block's first weight into the on-die cache beside each TP collective
+     * at decode/verify heights (rad_arch.h prefetch_beside; disabled by --no-weight-prefetch). */
+    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+        for (size_t l = 0; l < m.layers.size(); ++l) {
+            Layer& lay = m.layers[l];
+            const rad_weight ffn_w = lay.ffn.moe_layer
+                ? lay.ffn.lat_in.pf_weight()
+                : lay.ffn.mlp.gate_up.pf_weight();
+            const rad_op pf_mid = decl_prefetch(b, ffn_w, kPrefetchBytes);
+            lay.attn.pf_w = ffn_w;
+            lay.attn.op_pf = pf_mid;
+            lay.j_mid.pf_w = ffn_w;
+            lay.j_mid.op_pf = pf_mid;
+
+            const rad_weight next_w = (l + 1 < m.layers.size())
+                ? m.layers[l + 1].attn.q_a.pf_weight()
+                : m.head;
+            const rad_op pf_end = decl_prefetch(b, next_w, kPrefetchBytes);
+            lay.ffn.pf_w = next_w;
+            lay.ffn.op_pf = pf_end;
+            lay.j_end.pf_w = next_w;
+            lay.j_end.op_pf = pf_end;
+        }
+    }
     m.op_gather = mk(b, "gather_rows",
                      { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
                        RAD_STR("dtype", "bf16") },
@@ -1551,12 +1575,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
                         direct ? so.first : 0, direct ? so.first : 0);
         }
         const bool pipe_tail = pipe && jm && je;
+        const int64_t pf_h = prefetch_height(batch);
         auto junction = [&](const Junction& j) {
             if (pipe_tail) {
                 pipe_issue(c, [&] { j.step(c, 0, rows.n, pipe_lane()); });
                 pipe_join(c);
             } else {
-                j.step(c, rows.n);
+                j.step(c, rows.n, pf_h);
             }
         };
         if (jm) {

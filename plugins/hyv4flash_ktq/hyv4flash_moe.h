@@ -285,8 +285,8 @@ struct Ffn {
     /* The shared arm rides MoeFP8's pass (SharedSide, shared_side_on): its buffers are marked
      * concurrent at declare. */
     bool shared_side = false;
-    rad_op op_join = 0, op_ar = 0;
-    rad_weight post_gain = 0;
+    rad_op op_join = 0, op_ar = 0, op_pf = 0;
+    rad_weight post_gain = 0, pf_w = 0;
     rad_op op_post_norm = 0;
     Tap t_logits{}, t_ids{}, t_w{}, t_routed_in{}, t_experts_out{}, t_routed_out{}, t_shared{},
         t_out{};
@@ -590,6 +590,7 @@ struct Ffn {
             RAD_ISSUE_N(c, op_join, T, brows(w.routed, T), brows(w.sout, T), brows(w.routed, T));
             sum = w.routed;
         }
+        prefetch_beside(c, op_pf, pf_w, prefetch_height(batch));
         issue_all_reduce(c, op_ar, sum, T, n_embd);
         RAD_ISSUE_N(c, op_post_norm, T, brows(sum, T), RAD_W(post_gain), brows(yf, T));
         t_out.step(c, brows(yf, T), T);
