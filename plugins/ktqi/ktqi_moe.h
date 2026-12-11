@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_moe.h -- what the routed-expert ops' host files share (moe.c: the device rows' host side; moe_ref.c: the host
  * reference). The ops: include/ktqi_moe_abi.h. */
 #ifndef KTQI_MOE_H

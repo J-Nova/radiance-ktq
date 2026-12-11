@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Dylan Johnston, keptn42, and the radiance contributors
+ * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 /* moe.c -- the host side of ktqi's routed-expert rows (moe_ktq_gate_up / moe_ktq_down, include/ktqi_moe_abi.h): the
  * operand checks, the argument block, the scratch (the unit table, then the rotated rows) and the tables' layout hooks.
  *

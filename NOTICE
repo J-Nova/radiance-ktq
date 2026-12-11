@@ -4,7 +4,7 @@ Copyright 2026 keptn42 and the radiance contributors
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This repository packages out-of-tree KTQ (and legacy EXL3-V3 compatible)
-plugins targeting the Radiance Plugin ABI 48 SDK. It builds on software from
+plugins targeting the Radiance Plugin ABI 50 SDK. It builds on software from
 the following projects:
 
 Radiance

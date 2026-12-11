@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* gemma4_ktq_embed_test.cpp -- the token-table path of gemma4_ktq in numbers, on the host.
  *
  * A quantised table (tq at 4 and 5 bits, an ktqi trellis at rate 4 in both row orders) is gathered by its op's

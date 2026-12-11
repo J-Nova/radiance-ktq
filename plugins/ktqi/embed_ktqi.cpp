@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 /* embed_ktqi.cpp -- the embed_ktqi schema, shape and layout hooks, operand reader and host row (embed_ktqi.h). */
 #include "embed_ktqi.h"
 #include "ktq_decode.h"

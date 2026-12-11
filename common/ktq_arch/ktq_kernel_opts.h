@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 // ktq_kernel_opts.h -- the kernel options a KTQ architecture plugin serves one model with.
 //
 // Some kernel settings want a value by file rather than one constant for every container: which

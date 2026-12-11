@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Deadcode, keptn42, and the radiance contributors
 # libr4d_qwen4moe -- RDNA4 (gfx12xx) delta kernel library for Qwen4-35B-A3B and Qwen4 dense.
 #
 # Stock Radiance v2.7.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2

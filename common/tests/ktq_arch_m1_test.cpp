@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* ktq_arch_m1_test.cpp -- host unit tests for common/ktq_arch contracts:
  *   1. decl_ktq_weight_span with RAD_SHARD_COL (TP4 uneven spans, stacked suh.1, and 128-col alignment refusals).
  *   2. MoeQKTQ with ungated && expert_ktqi (probe, declare with src.norm == nullptr, moe_ktq_up + moe_ktq_down,

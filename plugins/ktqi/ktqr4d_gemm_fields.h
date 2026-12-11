@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqr4d_gemm_fields.h -- the fields of the dense GEMM's kernel argument block after its class records, included by
  * ktqr4d_dev.h into Ktqr4dGemm. No include guard: it is a struct body, included once a block. */
     const void*    x;        /* gate_up: a [n_tok][x_pitch] f16|bf16 (token order);

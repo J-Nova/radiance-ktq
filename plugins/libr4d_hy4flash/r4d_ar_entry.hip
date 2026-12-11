@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* All-reduce shims and IPC buffer init/fini for Hy4-flash iHC junctions
  * (ar_rmsnorm_ihc_junction at 2 and 4 ranks).
  *

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
 // Shared device-side machinery for R4D. The layout algebra here was verified on hardware with
 // targeted probes; do not "fix" it from a vendor doc.
 #pragma once

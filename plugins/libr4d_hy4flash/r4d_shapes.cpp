@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_shapes.cpp -- the extent and content domain of each operand of an op at a geometry.
  * Pure host code (no r4d.h, no HIP), like r4d_rows.cpp, so the tables compile without ROCm.
  */

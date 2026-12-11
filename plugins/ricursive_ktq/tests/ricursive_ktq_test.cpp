@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* ricursive_ktq_test.cpp -- host unit test for ricursive_ktq (RicursiveForCausalLM + DFlash2). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // R4D -- the RDNA4 (gfx1201) kernel library: attention, gated delta net, all-reduce, GEMMs and
 // the small model ops, compiled into one shared object. Plain C ABI: every entry point takes raw
 // device pointers and a stream, so a consumer needs no C++ ABI coupling. Nothing on the launch

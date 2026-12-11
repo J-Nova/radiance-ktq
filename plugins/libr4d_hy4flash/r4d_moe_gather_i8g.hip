@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // r4d_moe_gather_i8g.hip -- Hy4-flash fused MoE gather + rotated int8 quantiser
 // (moe_gather_inv_i8g, K-19). Uses the decode 16-slot kernel in r4d_moe_gather.h and
 // the wave-per-token prefill kernel below.

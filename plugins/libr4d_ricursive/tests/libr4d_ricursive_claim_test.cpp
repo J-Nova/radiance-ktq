@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* libr4d_ricursive_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_ricursive.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>

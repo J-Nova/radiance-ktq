@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Hero422, keptn42, and the radiance contributors
 /* ktqquant_test.cpp -- the `ktqi` quantiser (KTQ's imports) through its plugin ABI, the way rad-convert drives
  * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad

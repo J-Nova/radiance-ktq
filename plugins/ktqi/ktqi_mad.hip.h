@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_mad.hip.h -- the byte-sum GEMV: ktqi_dense on a mad weight with an int8 activation mode
 // (a8g128) at 1 .. 8 rows, the decode band of a step. mad's value is q = bytesum(h) - 126 with h = (s A + B) &
 // 0x3F3F3F3F the state's masked hash (ktqi_decode.h), so a weight times an int8 activation x is

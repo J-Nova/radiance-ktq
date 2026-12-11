@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_dev.h -- what ktqi's host side (nt.c) hands its device side (ktqi_nt_cb*.hip): the dense GEMM's argument
  * block (ktqr4d_dev.h: the dense op's fields) and the rate. Passed by value (< 768 B). */
 #ifndef KTQI_DEV_H
