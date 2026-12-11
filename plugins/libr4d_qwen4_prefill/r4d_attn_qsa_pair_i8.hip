@@ -63,6 +63,7 @@ struct QsaAttnArgs {
     void*           scratch;
     long            kv_block_stride;
     long            kv_head_stride;
+    int             n_blocks;
     int             num_seqs;
     int             q_heads;
     int             kv_heads;
@@ -122,14 +123,27 @@ __device__ __forceinline__ uint16_t qsa_gq_gate(uint16_t gb, uint16_t xb) {
  * and accumulate QK -> online softmax -> PV into acc[16], m_ref, l_i.
  * No LDS, no barriers. */
 __device__ __forceinline__ void qsa_step_16keys(
-    const uint8_t* __restrict__ kv_head, long kv_block_stride,
+    const uint8_t* __restrict__ kv_head, long kv_block_stride, int n_blocks,
     const int (&blk_id)[4], uint32_t my_mask,
     float mul, float vboost,
     const v8hf (&qf)[16], v8f (&acc)[16], float& m_ref, float& l_i,
     int c, int h)
 {
+    /* Guard block indices against negative sentinels or OOB block IDs: clamp invalid entries to
+     * block 0 and clear their 4-key mask bits so softmax ignores them with zero divergence. */
+    int safe_blk[4];
+    uint32_t valid_blks = 0u;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int bid = blk_id[b];
+        const bool ok = (bid >= 0 && bid < n_blocks);
+        safe_blk[b] = ok ? bid : 0;
+        if (ok) valid_blks |= (0xFu << (4 * b));
+    }
+    my_mask &= valid_blks;
+
     /* Key pointer for QK: lane (c, h) reads key c, dims 16*t + 8*h .. +7. */
-    const uint8_t* kptr = kv_head + (size_t)blk_id[c >> 2] * kv_block_stride
+    const uint8_t* kptr = kv_head + (size_t)safe_blk[c >> 2] * kv_block_stride
                         + (size_t)(c & 3) * kRowBytes;
 
     /* Load f16 k_scale and v_scale for key c (bytes 512..515, 4-byte aligned). */
@@ -389,8 +403,11 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
     if (r0 >= a.num_seqs) return;
 
     const bool has1 = (r1 < a.num_seqs);
-    const int ctx0  = __builtin_amdgcn_readfirstlane(a.seqused[r0]);
-    const int ctx1  = has1 ? __builtin_amdgcn_readfirstlane(a.seqused[r1]) : 0;
+    const int max_seq = a.max_blocks * kBlockSize;
+    const int raw0  = __builtin_amdgcn_readfirstlane(a.seqused[r0]);
+    const int raw1  = has1 ? __builtin_amdgcn_readfirstlane(a.seqused[r1]) : 0;
+    const int ctx0  = raw0 < 0 ? 0 : (raw0 > max_seq ? max_seq : raw0);
+    const int ctx1  = raw1 < 0 ? 0 : (raw1 > max_seq ? max_seq : raw1);
 
     const int qi    = c >> 3;           /* 0 for r0, 1 for r1 */
     const int hi    = c & 7;            /* 0..7 GQA head index */
@@ -496,7 +513,7 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
                 }
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
 
@@ -526,7 +543,7 @@ void r4d_attn_qsa_pair_ghq_i8_kernel(const QsaAttnArgs a) {
                 m1 = (1u << tail1) - 1u;
             }
             const uint32_t my_mask = (qi == 0) ? m0 : m1;
-            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
     }
@@ -555,10 +572,15 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
     const bool has1 = (rem_seqs > 1);
     const bool has2 = (rem_seqs > 2);
     const bool has3 = (rem_seqs > 3);
-    const int ctx0  = __builtin_amdgcn_readfirstlane(a.seqused[r0]);
-    const int ctx1  = has1 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 1]) : 0;
-    const int ctx2  = has2 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 2]) : 0;
-    const int ctx3  = has3 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 3]) : 0;
+    const int max_seq = a.max_blocks * kBlockSize;
+    const int raw0  = __builtin_amdgcn_readfirstlane(a.seqused[r0]);
+    const int raw1  = has1 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 1]) : 0;
+    const int raw2  = has2 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 2]) : 0;
+    const int raw3  = has3 ? __builtin_amdgcn_readfirstlane(a.seqused[r0 + 3]) : 0;
+    const int ctx0  = raw0 < 0 ? 0 : (raw0 > max_seq ? max_seq : raw0);
+    const int ctx1  = raw1 < 0 ? 0 : (raw1 > max_seq ? max_seq : raw1);
+    const int ctx2  = raw2 < 0 ? 0 : (raw2 > max_seq ? max_seq : raw2);
+    const int ctx3  = raw3 < 0 ? 0 : (raw3 > max_seq ? max_seq : raw3);
 
     const int qi    = c >> 2;           /* 0..3 query row within quad */
     const int hi    = c & 3;            /* 0..3 GQA head index */
@@ -714,7 +736,7 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
             const int blk_id[4] = { b0, b1, b2, b3 };
 
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
-            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
 
@@ -752,7 +774,7 @@ void r4d_attn_qsa_quad_ghq_i8_kernel(const QsaAttnArgs a) {
                 (u_cnt > 3) ? b3 : b0,
             };
             const uint32_t my_mask = (qi == 0) ? m0 : (qi == 1) ? m1 : (qi == 2) ? m2 : m3;
-            qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, my_mask,
+            qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, my_mask,
                             mul, vboost, qf, acc, m_ref, l_i, c, h);
         }
     }
@@ -790,7 +812,9 @@ void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     const int kvh  = blockIdx.y;
     const int seq  = blockIdx.z;
 
-    const int ctx = a.seqused[seq];
+    const int max_seq = a.max_blocks * kBlockSize;
+    const int raw_ctx = a.seqused[seq];
+    const int ctx = raw_ctx < 0 ? 0 : (raw_ctx > max_seq ? max_seq : raw_ctx);
     const int ntl = (ctx > 0) ? ((ctx + 15) >> 4) : 0;
     const int tps = (ntl > 0) ? ((ntl + splits - 1) / splits) : 0;
     const int t0  = sp * tps;
@@ -856,7 +880,7 @@ void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
                 blk_id[b] = blk_id[0];
             }
         }
-        qsa_step_16keys(kv_head, a.kv_block_stride, blk_id, mask,
+        qsa_step_16keys(kv_head, a.kv_block_stride, a.n_blocks, blk_id, mask,
                         mul, vboost, qf, acc, m_ref, l_i, c, h);
     }
 
@@ -893,7 +917,9 @@ void r4d_attn_qsa_combine_ghq_kernel(const QsaAttnArgs a, int splits) {
     if (job >= njob) return;
 
     const int seq = job / a.q_heads;
-    const int ctx = a.seqused[seq];
+    const int max_seq = a.max_blocks * kBlockSize;
+    const int raw_ctx = a.seqused[seq];
+    const int ctx = raw_ctx < 0 ? 0 : (raw_ctx > max_seq ? max_seq : raw_ctx);
 
     uint16_t ob[DPL];
     if (ctx <= 0) {
@@ -1031,6 +1057,7 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
     if (gqa != 4 && gqa != 8) return RAD_E_SHAPE;
     const long long gqa_p = r4d_geti_or(a, "gqa", 0);
     if (gqa_p > 0 && gqa_p != gqa) return RAD_E_SHAPE;
+    if (kv->shape[0] <= 0 || kv->shape[0] > 0x7FFFFFFFLL) return RAD_E_SHAPE;
     if (kv->shape[2] != kBlockSize || kv->shape[3] != kRowBytes) return RAD_E_SHAPE;
     if (kv->stride[3] != 1 || kv->stride[2] != kRowBytes) return RAD_E_STRIDE;
     if (!r4d_contig(q) || !r4d_contig(o) || !r4d_contig(bt) || !r4d_contig(su))
@@ -1058,6 +1085,16 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
 
     const RadTensor* kds = r4d_opt(a, AP_KDS);
     const RadTensor* vds = r4d_opt(a, AP_VDS);
+    if (kds && kds->data) {
+        if (kds->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (!r4d_contig(kds)) return RAD_E_STRIDE;
+        if (r4d_numel(kds) < num_seqs * kv_heads) return RAD_E_SHAPE;
+    }
+    if (vds && vds->data) {
+        if (vds->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (!r4d_contig(vds)) return RAD_E_STRIDE;
+        if (r4d_numel(vds) < num_seqs * kv_heads) return RAD_E_SHAPE;
+    }
 
     std::memset(out, 0, sizeof(*out));
     out->q               = (const uint16_t*)q->data;
@@ -1073,6 +1110,7 @@ static int parse_qsa_args(const RadArgs* a, QsaAttnArgs* out) {
     out->scratch         = a->scratch;
     out->kv_block_stride = (long)kv->stride[0];
     out->kv_head_stride  = (long)kv->stride[1];
+    out->n_blocks        = (int)kv->shape[0];
     out->num_seqs        = (int)num_seqs;
     out->q_heads         = (int)q_heads;
     out->kv_heads        = (int)kv_heads;

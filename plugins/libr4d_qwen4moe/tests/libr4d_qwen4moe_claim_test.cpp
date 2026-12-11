@@ -75,8 +75,9 @@ void claims(const std::string& so) {
             if (!k || !k->name) continue;
             check(chn_fn(i) == 2, "rad_kernel_chain == 2 for every row");
             const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
+            const bool is_gwr = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
             check(coll_fn(i) == (is_ar ? 1 : 0), "rad_kernel_collective matches ar_ prefix");
-            check(conc_fn(i) == (is_ar ? 0 : 1), "rad_kernel_concurrent matches stateless rows");
+            check(conc_fn(i) == ((is_ar || is_gwr) ? 0 : 1), "rad_kernel_concurrent matches stateless rows");
             if (is_ar) check(k->init != nullptr && k->fini != nullptr, "AR row has init and fini");
 
             if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) saw_qsa = true;

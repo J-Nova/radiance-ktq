@@ -193,7 +193,7 @@ struct AttnArgs {
     float*               part;                             /* split-KV partials, or null */
     int*                 tinfo;                            /* [tile] = (first row, positions) */
     float qscale;                                          /* softmax scale * log2(e) */
-    int   max_blocks, n_seq, q_len, tps, kv_heads, causal, window, n_split;
+    int   max_blocks, n_blocks, n_seq, q_len, tps, kv_heads, causal, window, n_split;
 };
 
 /* Tile `tile` of a ragged batch: its sequence and which BQ-position slice of that sequence's query
@@ -339,11 +339,11 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             const int lb = (k0 >> 4) + b;
             int blk = -1;
             if (lb < A.max_blocks && (lb << 4) < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
-            pre_ok[b] = blk >= 0;
+            pre_ok[b] = blk >= 0 && blk < A.n_blocks;
             /* Never null: selecting against null makes the pointer flat instead of global, and every
              * tile load a flat_load. A missing block points at the cache base; its value is
              * replaced by zeros below. */
-            src[b] = A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+            src[b] = A.kv + ((long long)(pre_ok[b] ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
         }
 #pragma unroll
         for (int i = 0; i < NPT; ++i) {
@@ -651,10 +651,10 @@ __global__ __launch_bounds__(WThreadsForGqa<GQA>::value) void attn_wmma_kernel(A
         const int k0 = lo_a + kt * 16, lb = k0 >> 4;
         int blk = -1;
         if (lb < A.max_blocks && k0 < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
-        pre_ok = blk >= 0;
+        pre_ok = blk >= 0 && blk < A.n_blocks;
         /* never a null: see the scalar kernel's fetch */
         const unsigned char* base =
-            A.kv + ((long long)(blk >= 0 ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+            A.kv + ((long long)(pre_ok ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
             const int idx = tid + j * kWThreads;
@@ -1173,6 +1173,7 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
             const double wscale = rad_args_getf_or(a, "scale", 1.0 / __builtin_sqrt((double)HD));
             W.qscale = (float)(wscale * 1.4426950408889634);
             W.max_blocks = (int)max_blocks;
+            W.n_blocks = (int)kv->shape[0];
             W.n_seq = (int)n_seq;
             W.q_len = (int)qlen_u;
             W.tps = (int)tpsw;
@@ -1215,6 +1216,7 @@ static int launch_attn(const RadArgs* a, RadStream stream) {
     const double scale = rad_args_getf_or(a, "scale", 1.0 / __builtin_sqrt((double)HD));
     A.qscale = (float)(scale * 1.4426950408889634);
     A.max_blocks = (int)max_blocks;
+    A.n_blocks = (int)kv->shape[0];
     A.n_seq = (int)n_seq;
     A.q_len = (int)qlen_u;
     A.tps = (int)tps;
