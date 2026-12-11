@@ -412,6 +412,124 @@ extern "C" void r4d_rad_ar_fini(void* instance) {
 
 /* ------------------------------------------------------------------ ar_rmsnorm_ihc_junction */
 
+namespace {
+inline bool ihc_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }
+inline bool ihc_f32(const RadTensor* t) { return t && t->dtype == RAD_F32; }
+inline bool ihc_vec(const void* p, uint64_t pitch) {
+    return ((uintptr_t)p & 15) == 0 && pitch % 8 == 0;
+}
+enum {
+    IJ_A = 0, IJ_B, IJ_WPOST, IJ_POST, IJ_H, IJ_FN, IJ_SCALE, IJ_BASE,
+    IJ_WNEXT, IJ_XN, IJ_Y, IJ_X, IJ_XQ, IJ_XS
+};
+}  // namespace
+
+int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o) {
+    using r4d_ihc::JuncRow;
+    using r4d_ihc::R4dIhcJunction;
+    *o = R4dIhcJunction{};
+    const RadTensor* t[14];
+    for (int i = 0; i < 14; ++i) t[i] = r4d_opt(a, i);
+    const long long n = r4d_geti_or(a, "n", 0), hc = r4d_geti_or(a, "hc", 0),
+                    rows = r4d_geti_or(a, "rows", 0), tail = r4d_geti_or(a, "tail", 1);
+    if (!t[IJ_A] || !t[IJ_WPOST] || !t[IJ_POST] || !t[IJ_H]) return RAD_E_INVAL;
+    if (tail != 0 && tail != 1) return RAD_E_INVAL;
+    if (tail && (!t[IJ_FN] || !t[IJ_SCALE] || !t[IJ_BASE] || !t[IJ_WNEXT] || !t[IJ_XN]))
+        return RAD_E_INVAL;
+    for (int i : { IJ_A, IJ_B, IJ_H, IJ_XN, IJ_Y, IJ_X })
+        if (t[i] && !ihc_bf16(t[i])) return RAD_E_DTYPE;
+    for (int i : { IJ_WPOST, IJ_POST, IJ_FN, IJ_SCALE, IJ_BASE, IJ_WNEXT })
+        if (t[i] && !ihc_f32(t[i])) return RAD_E_DTYPE;
+    if (n < 8 || n > 16384 || n % 8 || hc < 2 || hc > 8) return RAD_E_SHAPE;
+    const bool codes = t[IJ_XQ] != nullptr;
+    if (codes) {
+        if (!t[IJ_XS] || !tail || n % 128 || r4d_geti_or(a, "group", 128) != 128)
+            return RAD_E_SHAPE;
+        if (t[IJ_XQ]->dtype != RAD_I8 || t[IJ_XS]->dtype != RAD_F32) return RAD_E_DTYPE;
+    } else if (t[IJ_XS]) {
+        return RAD_E_INVAL;
+    }
+    const bool post = rows == 2 * hc;
+    if (tail && !post && rows != hc) return RAD_E_SHAPE;
+    const float eps = (float)r4d_getf(a, "eps", 0), ieps = (float)r4d_getf(a, "ihc_eps", 0),
+                heps = (float)r4d_getf(a, "hc_eps", 0);
+    if (!std::isfinite(eps) || eps <= 0) return RAD_E_SHAPE;
+    float pmag = 0.0f;
+    if (tail) {
+        if (!std::isfinite(ieps) || ieps <= 0 || !std::isfinite(heps) || heps < 0)
+            return RAD_E_SHAPE;
+        if (post) {
+            if (r4d_getf(a, "post_mag", -1e30) == -1e30) return RAD_E_INVAL;
+            pmag = (float)r4d_getf(a, "post_mag", 0);
+            if (!std::isfinite(pmag)) return RAD_E_SHAPE;
+        }
+    }
+    const long long W = hc * n;
+    long long M = 0, m2 = 0;
+    const long long ap = r4d_rows_pitch(t[IJ_A], n, &M);
+    if (ap < 0 || M < 1 || M > 65535) return ap < 0 ? RAD_E_STRIDE : RAD_E_SHAPE;
+    auto pitch = [&](int i, long long w, long long* out) {
+        if (!t[i]) { *out = 0; return true; }
+        *out = r4d_rows_pitch(t[i], w, &m2);
+        return *out >= 0 && m2 == M;
+    };
+    long long bp, pp, hp, xnp = 0, yp, xp;
+    if (!pitch(IJ_B, n, &bp) || !pitch(IJ_POST, hc, &pp) || !pitch(IJ_H, W, &hp) ||
+        !pitch(IJ_Y, n, &yp) || !pitch(IJ_X, n, &xp) || (tail && !pitch(IJ_XN, n, &xnp)))
+        return RAD_E_SHAPE;
+    for (int i : { IJ_A, IJ_B, IJ_H, IJ_XN, IJ_Y, IJ_X }) {
+        if (!t[i] || (i == IJ_XN && !tail)) continue;
+        long long pv = 0;
+        pitch(i, i == IJ_H ? W : n, &pv);
+        if (!ihc_vec(t[i]->data, (uint64_t)pv)) return RAD_E_ALIGN;
+    }
+    long long cqp = 0, csp = 0;
+    if (codes) {
+        long long mq = 0, ms = 0;
+        cqp = r4d_rows_pitch(t[IJ_XQ], n, &mq);
+        csp = r4d_rows_pitch(t[IJ_XS], n / 128, &ms);
+        if (cqp < 0 || csp < 0 || mq != M || ms != M) return RAD_E_SHAPE;
+        if (cqp % 4 || ((uintptr_t)t[IJ_XQ]->data & 3)) return RAD_E_ALIGN;
+    }
+    if (r4d_numel(t[IJ_WPOST]) != n || !r4d_contig(t[IJ_WPOST]) ||
+        ((uintptr_t)t[IJ_WPOST]->data & 15))
+        return RAD_E_SHAPE;
+    if (tail) {
+        const RadTensor* fn = t[IJ_FN];
+        if (fn->rank != 2 || fn->shape[0] != rows || fn->shape[1] != W || fn->stride[1] != 1 ||
+            fn->stride[0] % 4 || ((uintptr_t)fn->data & 15))
+            return RAD_E_SHAPE;
+        if (r4d_numel(t[IJ_SCALE]) != (post ? 2 : 1) || r4d_numel(t[IJ_BASE]) != rows ||
+            !r4d_contig(t[IJ_SCALE]) || !r4d_contig(t[IJ_BASE]))
+            return RAD_E_SHAPE;
+        if (r4d_numel(t[IJ_WNEXT]) != n || !r4d_contig(t[IJ_WNEXT]) ||
+            ((uintptr_t)t[IJ_WNEXT]->data & 15))
+            return RAD_E_SHAPE;
+    }
+    o->a = (uint16_t*)t[IJ_A]->data;
+    o->b = t[IJ_B] ? (const uint16_t*)t[IJ_B]->data : nullptr;
+    JuncRow& r = o->r;
+    r.n = (uint32_t)n;
+    r.eps = eps; r.ieps = ieps; r.heps = heps; r.pmag = pmag; r.wadd = 0.0f; r.mult = 1.0f;
+    r.w_post = (const float*)t[IJ_WPOST]->data;
+    r.post_row = (float*)t[IJ_POST]->data;
+    r.hr = (uint16_t*)t[IJ_H]->data;
+    r.fn = tail ? (const float*)t[IJ_FN]->data : nullptr;
+    r.fp = tail ? (uint64_t)t[IJ_FN]->stride[0] : 0;
+    r.scale = tail ? (const float*)t[IJ_SCALE]->data : nullptr;
+    r.base = tail ? (const float*)t[IJ_BASE]->data : nullptr;
+    r.w_next = tail ? (const float*)t[IJ_WNEXT]->data : nullptr;
+    r.xnr = tail ? (uint16_t*)t[IJ_XN]->data : nullptr;
+    r.yr = t[IJ_Y] ? (uint16_t*)t[IJ_Y]->data : nullptr;
+    r.xr = t[IJ_X] ? (uint16_t*)t[IJ_X]->data : nullptr;
+    r.cq = codes ? (signed char*)t[IJ_XQ]->data : nullptr;
+    r.cs = codes ? (float*)t[IJ_XS]->data : nullptr;
+    r.cqp = (uint64_t)cqp; r.csp = (uint64_t)csp;
+    o->M = M; o->hc = (int)hc; o->post = post; o->tail = tail != 0;
+    o->ap = ap; o->bp = bp; o->pp = pp; o->hp = hp; o->xnp = xnp; o->yp = yp; o->xp = xp;
+    return RAD_OK;
+}
+
 enum { R4D_AR_CODED_MIN_BYTES = 512 * 1024 };
 
 static long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
