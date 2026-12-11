@@ -1,95 +1,93 @@
-# ktqquant -- the `ktqi` quantiser plugin (plugin ABI 48)
+# ktqquant
 
-Output plugin: `quantizers/ktqquant.so` (Plugin ABI 48).
+Output plugin: `quantizers/ktqquant.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
 
-One codebook: **mad**.
+Codebook: **mad**.
 
-The quantiser called by KTQ recipes for `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq`. It
-does not quantise: it IMPORTS. A KTQ quantiser writes a level directory of fractional-rate trellises in
-exllamav3's layout, plus an optional `stamp.json`. This plugin reads a level from `src=DIR` into the `ktqi` encoding
-(`common/ktqimport/include/ktqi_encoding.h`), bit for bit. What it adds over the source is the container: the name
-map, the rate, the planes, the stacked gate_up's `suh.1`, the R16 row order of the head, and the decode hook the oracle
-(and `rad-kbench`) uses. Model recipes live in `plugins/ktqquant/recipes/`.
+`ktqquant.so` is the `rad-convert` quantizer importer plugin for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq`). It does not run quantization itself: it imports pre-quantized fractional-rate trellis level directories (written by `ourq` or `exllamav3`, plus an optional `stamp.json`) bit-for-bit into Radiance `.rad` containers using the `ktqi` encoding (`common/ktqimport/include/ktqi_encoding.h`). It handles checkpoint-to-container name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 reference decode hook used by `rad-kbench`.
 
-## `rad_quant_at(0)`: `ktqi` (and `rad_quant_at(1)`: legacy `exl3i` alias)
+Validated model recipes live in [`plugins/ktqquant/recipes/`](recipes/README.md).
 
-Recipe form: `blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5]`.
+## Registered Quantizers
 
-| option     | meaning |
-|------------|---------|
-| `src`      | the level directory: ourq's output (or any exllamav3 layout): `config.json`, `model.safetensors.index.json` (or single-shard `model.safetensors`) and the safetensors shards. Required. |
-| `codebook` | `mad` (IQR's computed code on the int8 grid): the one codebook. Required: the trellis does not say which; any other name is refused. |
-| `rate`     | K as text (`2.25`, `0.5`, `4`). Absent, K is the trellis' own. Given, every imported trellis must be at this rate. |
-| `rows`     | `natural` (default) or `r16`: the rows were quantized in R16 order (the head; `ourq --head-perm`), and stay so. |
-| `strict_stamp` | `0` (default) or `1`: refuse a source directory that has no `stamp.json`. |
+- `rad_quant_at(0)`: `ktqi` (canonical quantizer name).
+- `rad_quant_at(1)`: `exl3i` (legacy compatibility alias).
 
-`codebook` is checked against the level's `stamp.json` when there is one: its last run's `args.codebook` must name
-the same codebook (`mad`, or `hash` with the ktqi constants, = mad). Any other value has no codebook served
-here and is refused with `RAD_E_DTYPE`. A codebook name the plugin does not know
-at all is refused with `RAD_E_INVAL`.
+Recipe syntax:
 
-The rate is the trellis' own: its last dimension is 16 K, and `rate=` checks it.
+```text
+blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5] [rows=natural|r16] [strict_stamp=0|1]
+```
 
-## which names
+| Option | Values | Description |
+|---|---|---|
+| `src` | directory path | Required. Quantized level directory containing `config.json` and `model.safetensors.index.json` (or single-shard `model.safetensors`) plus safetensors shards. |
+| `codebook` | `mad` | Required. Must match the trellis codebook (`mad`). Any other name is refused. |
+| `rate` | decimal (`0.125..8.0`) | Optional. Enforces a fixed rate `K` (for example `2.25`, `4`). When omitted, uses each tensor's own rate from its trellis width (`16 * K`). |
+| `rows` | `natural` (default), `r16` | Row permutation of the source trellis. Use `r16` for heads quantized in R16 order (`ourq --head-perm`). |
+| `strict_stamp` | `0` (default), `1` | When `1`, refuses any `src` directory that lacks `stamp.json`. |
 
-The `qwen35_ktq` architecture's (this tree) container names, mapped to the checkpoint's:
+When `stamp.json` is present in `src`, `ktqquant` checks its last run's `args.codebook` against `codebook=` (`mad`, or `hash` with the `ktqi` constants). A mismatch fails with `RAD_E_DTYPE`; an unknown codebook name fails with `RAD_E_INVAL`.
 
-| container | source |
-|-----------|--------|
-| `blk.<L>.attn_qg.weight` | `self_attn.q_proj` (query and gate, one tensor) |
-| `blk.<L>.attn_k.weight` / `attn_v` / `attn_output` | `self_attn.k_proj` / `v_proj` / `o_proj` |
-| `blk.<L>.ffn_gate.weight` / `ffn_up` / `ffn_down` | `mlp.gate_proj` / `up_proj` / `down_proj` |
-| `blk.<L>.ssm_qkv.weight` / `ssm_z` / `ssm_out` | `linear_attn.in_proj_qkv` / `in_proj_z` / `out_proj` |
-| `blk.<L>.ssm_ab.weight` | `linear_attn.in_proj_ab`: the GDN's a \| b \| padding to 128 rows as one trellis (`qwen35_ktq` serves it in the qkv / z group) |
-| `output.weight` | `lm_head` (the embed fallback stays plain) |
-| `token_embd.weight` | `model.language_model.embed_tokens` (or `model.embed_tokens`), a trellis token table (served by the ktqi plugin's embedding gather from the stored record) |
+## Tensor Name Mappings
 
-The `gemma4_ktq` architecture (Gemma 4 dense, E2B/E4B, and 26B-A4B MoE, same checkpoint layer prefix `model.language_model.layers.<L>`)
-uses the same table where the names meet, and adds:
+### Qwen 3.5 / 3.6 / 3.8 and Qwen 4 (`qwen35_ktq`, `qwen4_ktq`)
 
-| container | source |
-|-----------|--------|
-| `blk.<L>.attn_q.weight` / `attn_k` / `attn_v` / `attn_o` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
-| `blk.<L>.ffn_gate_up.weight` (stacked) / `ffn_down` | `mlp.gate_proj` \| `up_proj` (gate rows first, up second, `suh` and `suh.1`) / `mlp.down_proj` |
-| `blk.<L>.ple_gate.weight` / `ple_proj` | `per_layer_input_gate` / `per_layer_projection` (E-series PLE) |
-| `ple_token_embd.weight` / `ple_model_proj.weight` | `model.language_model.embed_tokens_per_layer` / `per_layer_model_projection` (E-series PLE) |
+| Container Tensor | Checkpoint Source |
+|---|---|
+| `blk.<L>.attn_qg.weight` | `self_attn.q_proj` (query and gate combined) |
+| `blk.<L>.attn_k` / `attn_v` / `attn_output` | `self_attn.k_proj` / `v_proj` / `o_proj` |
+| `blk.<L>.ffn_gate` / `ffn_up` / `ffn_down` | `mlp.gate_proj` / `up_proj` / `down_proj` |
+| `blk.<L>.ffn_gate_up.weight` | `mlp.gate_proj` \| `mlp.up_proj` (stacked, `suh` and `suh.1`) |
+| `blk.<L>.ssm_qkv` / `ssm_z` / `ssm_out` | `linear_attn.in_proj_qkv` / `in_proj_z` / `out_proj` |
+| `blk.<L>.ssm_ab.weight` | `linear_attn.in_proj_ab` (`a \| b \| padding` to 128 rows as one trellis) |
+| `blk.<L>.ffn_gate_up_exps.<E>.weight` / `ffn_down_exps.<E>.weight` | `mlp.experts.<E>.{gate,up}_proj` (stacked) / `mlp.experts.<E>.down_proj` |
+| `blk.<L>.ffn_gate_up_shexp` / `ffn_down_shexp` | `mlp.shared_expert.{gate,up}_proj` (stacked) / `mlp.shared_expert.down_proj` |
+| `mtp.{fc,mlp_gate_up,mlp_gate,mlp_up,mlp_down}.weight` | MTP dense stem projections (plus routed MTP experts at `layer = n_layers`) |
+| `output.weight` | `lm_head` |
+| `token_embd.weight` | `model.language_model.embed_tokens` (or `model.embed_tokens`) |
 
-A Gemma 4 global layer reads V from K and has no `v_proj`: no `blk.<L>.attn_v.weight` there. Norms, the assistant head,
-and vision/audio towers stay on their stock BF16 / RTN paths.
+`blk.<L>.ssm_in.weight` is refused by name because its fused `q|k|v|a|b` row count (10,416) is not a multiple of 128; serve `ssm_qkv` as KTQ beside plain BF16 `ssm_a`/`ssm_b` (or use `ssm_ab`).
 
-`blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not in 128s, so the
-architecture serves `ssm_qkv` (ktq) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
-instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight ktqi src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
-again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe`, `qwen4moe`, `qwen4exp`, and `hyv4flash`.
-For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level.
-For `qwen35moe_ktq`, shared experts (`blk.<L>.ffn_gate_up_shexp.weight` stacked from `mlp.shared_expert.gate_proj` | `up_proj`,
-and `blk.<L>.ffn_down_shexp.weight` from `mlp.shared_expert.down_proj`) also support `ktqi` (default recipes keep them BF16).
-MTP dense stems support `mtp.fc.weight`, `mtp.mlp_gate_up.weight`, `mtp.mlp_gate.weight`, `mtp.mlp_up.weight`, and `mtp.mlp_down.weight`.
+### Gemma 4 (`gemma4_ktq`)
 
-The `bailing_ktq` architecture (Ling-3.0 / LingSante, under `model.layers.<L>` and `model.word_embeddings`) maps:
+Uses the shared `model.language_model.layers.<L>` mappings above and adds:
 
-| container | source |
-|-----------|--------|
+| Container Tensor | Checkpoint Source |
+|---|---|
+| `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_o` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
+| `blk.<L>.ffn_gate_up` / `ffn_down` | `mlp.gate_proj` \| `mlp.up_proj` (stacked) / `mlp.down_proj` |
+| `blk.<L>.ffn_gate_up_exps.<E>` / `ffn_down_exps.<E>` | `layers.<L>.experts.<E>` (or `mlp.experts.<E>`) for Gemma 4 26B-A4B |
+| `blk.<L>.ple_gate` / `ple_proj` | `per_layer_input_gate` / `per_layer_projection` (E-series PLE) |
+| `ple_token_embd.weight` / `ple_model_proj.weight` | `model.language_model.embed_tokens_per_layer` / `per_layer_model_projection` |
+
+Global Gemma 4 layers share V with K and have no `attn_v`. Norms, assistant heads, and vision/audio towers stay on stock BF16 or RTN paths.
+
+### Bailing / Ling (`bailing_ktq`)
+
+Maps under `model.layers.<L>` and `model.word_embeddings`:
+
+| Container Tensor | Checkpoint Source |
+|---|---|
 | `blk.<L>.attn_qkvfg.weight` | `attention.qkvfg_proj`, or 3-way concat `attention.qkv_proj` \| `f_proj` \| `g_proj` (`5 * W` rows, single `suh`) |
 | `blk.<L>.attn_qkv.weight` | `attention.qkv_proj` (fused KDA `q\|k\|v`) |
 | `blk.<L>.attn_fg.weight` | `attention.f_proj` \| `attention.g_proj` (2-way stacked KDA `f\|g`, `suh` and `suh.1`) |
 | `blk.<L>.attn_forget` / `attn_gate` | `attention.f_proj` / `attention.g_proj` (KDA 4096-row gate; MLA 32-row `g_proj` stays BF16) |
 | `blk.<L>.attn_q` / `attn_q_a` / `attn_q_b` / `attn_k` / `attn_v` / `attn_output` | `attention.q_proj` / `q_a_proj` / `q_b_proj` / `k_proj` / `v_proj` / (`o_proj` \| `dense`) |
-| `blk.<L>.ffn_gate_up.weight` / `ffn_down` | `mlp.gate_proj` \| `mlp.up_proj` (stacked) / `mlp.down_proj` |
-| `blk.<L>.ffn_gate_up_shexp` / `ffn_down_shexp` | `mlp.shared_experts.{gate,up,down}_proj` (or singular `mlp.shared_expert.*`; stacked `suh` and `suh.1` for `gate_up`) |
-| `blk.<L>.ffn_gate_up_exps.<E>.weight` / `ffn_down_exps.<E>.weight` | `mlp.experts.<E>.{gate,up}_proj` (stacked) / `mlp.experts.<E>.down_proj` |
+| `blk.<L>.ffn_gate_up` / `ffn_down` | `mlp.gate_proj` \| `mlp.up_proj` (stacked) / `mlp.down_proj` |
+| `blk.<L>.ffn_gate_up_shexp` / `ffn_down_shexp` | `mlp.shared_experts.{gate,up,down}_proj` (or singular `mlp.shared_expert.*`) |
+| `blk.<L>.ffn_gate_up_exps.<E>` / `ffn_down_exps.<E>` | `mlp.experts.<E>.{gate,up}_proj` (stacked) / `mlp.experts.<E>.down_proj` |
 | `mtp.eh_proj.weight` | `model.layers.<n_layers>.eh_proj` |
 
-When `blk.<L>.attn_qkvfg.weight` reads split `attention.qkv_proj`, `attention.f_proj`, and `attention.g_proj` tensors, all three
-parts must have the same rate and byte-identical `suh` vectors; if their `suh` vectors differ, `ktqquant` refuses with
-`RAD_E_DTYPE` (use `attn_qkv` + `attn_fg` or `attn_forget` + `attn_gate`, or re-quantize `attention.qkvfg_proj` with one `suh`).
+When `attn_qkvfg` reads split `qkv_proj`, `f_proj`, and `g_proj` tensors, all three parts must share one rate and byte-identical `suh` vectors; otherwise `ktqquant` refuses with `RAD_E_DTYPE`.
 
-The `nemotronh_ktq` architecture (Nemotron-H, `llm_config` with `layers_block_type` when `num_hidden_layers`
-is absent) maps under `language_model.backbone.layers.<L>.mixer` (and `backbone.layers.<L>.mixer`):
+### Nemotron-H (`nemotronh_ktq`)
 
-| container | source |
-|-----------|--------|
-| `blk.<L>.ssm_in_z.weight` / `ssm_in_xbc` / `ssm_dt` | `mixer.in_proj_z` / `in_proj_xbc` / `in_proj_dt`, or 128-row-aligned slices of fused `mixer.in_proj` |
+Maps under `language_model.backbone.layers.<L>.mixer` (or `backbone.layers.<L>.mixer`):
+
+| Container Tensor | Checkpoint Source |
+|---|---|
+| `blk.<L>.ssm_in_z` / `ssm_in_xbc` / `ssm_dt` | `mixer.in_proj_z` / `in_proj_xbc` / `in_proj_dt`, or 128-row-aligned slices of fused `mixer.in_proj` |
 | `blk.<L>.ssm_out.weight` | `mixer.out_proj` |
 | `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_output` | `mixer.q_proj` / `k_proj` / `v_proj` / `o_proj` |
 | `blk.<L>.ffn_latent_in` / `ffn_latent_out` | `mixer.fc1_latent_proj` / `fc2_latent_proj` |
@@ -98,34 +96,33 @@ is absent) maps under `language_model.backbone.layers.<L>.mixer` (and `backbone.
 | `blk.<L>.ffn_down_exps.<E>.weight` | `mixer.experts.<E>.down_proj` |
 | `token_embd.weight` / `output.weight` | `language_model.backbone.embeddings` / `language_model.lm_head` |
 
-See `recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe` for the full conversion recipe (keep `blk.*.ssm_dt.weight`
-in BF16 for TP2/TP4).
+Keep `blk.*.ssm_dt.weight` in BF16 for TP2/TP4 (see `recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe`).
 
-The `ricursive_ktq` architecture (Ricursive Ripple-65B-Preview) maps under `model.layers.<L>`:
+### Ricursive (`ricursive_ktq`) and Hy4-flash (`hyv4flash`)
 
-| container | source |
-|-----------|--------|
-| `blk.<L>.attn_q` / `attn_k` / `attn_v` / `attn_output` | `self_attn.q_proj` / `k_proj` / `v_proj` / `o_proj` |
-| `blk.<L>.attn_gate` (`attn_g`) | `self_attn.g_proj` |
-| `blk.<L>.ffn_gate_up` / `ffn_down` | `mlp.gate_proj` \| `up_proj` / `mlp.down_proj` |
-| `token_embd.weight` / `output.weight` | `model.embed_tokens` (if quantised) / `lm_head` |
+- **`ricursive_ktq` (`model.layers.<L>`):** Maps `attn_{q,k,v,output}` (`self_attn.{q,k,v,o}_proj`), `attn_gate` / `attn_g` (`self_attn.g_proj`), `ffn_gate_up` (`mlp.gate_proj | up_proj`), `ffn_down` (`mlp.down_proj`), `token_embd.weight` (`model.embed_tokens`), and `output.weight` (`lm_head`). PeriNorms, Q/K norms, `attn_valres_lambda`, and `token_embd.weight` stay F32/BF16 in `recipes/ripple-65b-preview-ktq.recipe`.
+- **`hyv4flash`:** Imports routed KTQ experts (`blk.<L>.ffn_gate_up_exps.<E>.weight` and `blk.<L>.ffn_down_exps.<E>.weight` from `mlp.experts.<E>`). Trunk linears, Engram tables, DFly2, and vision weights stay on their stock `rad-convert` rules in `recipes/hy4-flash-ktq.recipe`.
 
-See `recipes/ripple-65b-preview-ktq.recipe` for the full conversion recipe (PeriNorms, Q/K norms, `attn_valres_lambda`,
-and `token_embd.weight` stay F32/BF16). A name that maps to nothing declines with `RAD_E_UNSUPPORTED` and the next
-recipe rule decides it.
+Any tensor name that does not map to a KTQ rule declines with `RAD_E_UNSUPPORTED` so the next recipe rule handles it.
 
-## what it checks, and what it refuses
+## Validation Rules
 
-The import is exact, and everything that is not an ktqi projection is said so: a rate the format does not have
-(`RAD_E_FORMAT`: m even, 2..128), a codebook the marker or the stamp does not name, a trellis whose tile count is not
-the weight's, a `rate=` that disagrees with the trellis, a stacked weight whose two halves are not one rate, and a
-`.bias` on a projection. Decode (the oracle path) is the ktqi decoder, `ktqi_decode_rows`.
+`ktqquant` validates every imported tensor strictly and refuses:
 
-## build
+- Invalid rates (`RAD_E_FORMAT`: `m` must be even in `2..128`).
+- Unknown or mismatched codebooks in options or `stamp.json`.
+- Tile counts that do not match the tensor dimensions.
+- A `rate=` option that disagrees with the source trellis width.
+- Stacked `gate_up` halves with different rates.
+- Any `.bias` tensor.
+
+Oracle decoding uses `ktqi_decode_rows` (`common/ktqimport/common/ktq_decode.c` and `ktqi_decode.c`), compiled with `-ffp-contract=off` so FMA contraction never shifts Hadamard sums off the reference oracle.
+
+## Build and Test
 
 ```bash
 cmake -S . -B build-ktqquant -G Ninja \
-  -DCMAKE_PREFIX_PATH=/path/to/radiance-install \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=ON \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF \
   -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
@@ -134,18 +131,11 @@ cmake --build build-ktqquant -j
 ctest --test-dir build-ktqquant -L host --output-on-failure
 ```
 
-The test is self-contained: it builds an ourq-style level in a temp directory (fractional trellises at several rates,
-a stamp, a head level in R16 order) and drives the plugin through its ABI the way rad-convert does --
-`encoding` / `row_block` / `quantize` / `decode` -- holding it to the exact import (the codes plane is the source
-trellis through the layout, suh/svh verbatim, the decode equal to the oracle's on the same planes) and to every
-refusal's status.
-
-`ktq_decode.c`'s and `ktqi_decode.c`'s orderings are bit-exact: the build compiles them (and the test links them)
-with `-ffp-contract=off`, or an FMA that fused a multiply into a Hadamard sum would move the oracle.
+`ktqquant_test` builds a synthetic level directory (fractional rates, `stamp.json`, and R16 head), drives `encoding`, `row_block`, `quantize`, and `decode` through the ABI, verifies exact oracle parity, and checks every refusal status.
 
 ## See Also
 
 - [Conversion Recipe Index (`recipes/README.md`)](recipes/README.md)
 - [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
+- [Environment Variables and Plugin Options (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
 - [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

@@ -17,17 +17,17 @@ Definitions of quantization, kernel, and architecture terms used across `radianc
 - **`AQ` (`ktqi_actq`):** Shared activation-quantization producer interface in `ktqi` (`KtqiAq`, ABI `KTQI_IFACE_VERSION = 10`). Performs RMSNorm (or Gemma 4 sandwich norm / clamped SwiGLU pre-op) + 128-point Hadamard rotation + `a8g128` quantization once into up to 3 output planes so sibling projections (such as Q/K/V or gate/up) reuse the rotated codes without redundant reads.
 - **`KS slab` (K-split slab):** Scratch buffer holding FP32 partial sums when a GEMM or GEMV splits its reduction dimension (`K`) across multiple workgroups (`blockIdx.z`) to increase CU occupancy at low batch sizes (`M = 1..8`).
 - **`R16`:** 16-row interleaved tile layout (`r16` encoding flag) used for replicated vocabulary `lm_head` weights (`output.weight`) so `ktqi` GEMV and `ktqi_rerank` read contiguous 16-row blocks without strided gather overhead.
-- **ABI 49 / `rad_kernel_chain`:** Stock Radiance `v2.8.0` plugin ABI (version `49`) with GPU-side AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`), removing host round-trips between consecutive decode and verify kernel launches.
+- **ABI 50 / `rad_kernel_chain` / `plugin-options:`:** Stock Radiance `v2.9.0` plugin ABI (version `50`) supporting GPU-side AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`, removing host round-trips between consecutive decode and verify launches) and declarative per-model YAML `plugin-options:` (`rad_plugin_option_count` / `rad_plugin_option_at`).
 
 ## Model Architecture and Speculation Terms
 
 - **`DFly2`:** Dragonfly-2 sparse speculative draft architecture used by `hyv4flash_ktq` (`libr4d_hy4flash` `dfly_sel` kernels).
 - **`DFlash` / `DFlash2`:** Block-parallel speculative drafters that propose `K` draft tokens in a single forward pass conditioned on trunk hidden-state taps (`DFlash` v1 and improved `DFlash2` with grouped depthwise conv and QSA/attention blocks).
 - **`LiLiCorr`:** Lightweight Linear Correction drafter extension paired with `DFlash2` on Nemotron-H (`nemotronh_ktq`).
-- **`PLE` (Per-Layer Embeddings):** Token-indexed n-gram or per-layer embedding tables (used in Gemma 4 E2B/E4B and Qwen 4 MoE) that inject high-capacity lexical features per layer while keeping GPU weight footprint compact (`ngram-placement: ram` keeps the large table in pinned host RAM).
-- **`QSA` (Query-Sparse Attention):** Block-sparse full-attention layers in Qwen 4 (`qwen4_ktq`, `libr4d_qwen4moe`) that score compressed block keys (`kv_qsa_bkey`) and attend only to top-selected context blocks, enabling 1M-token context windows.
+- **`PLE` (Per-Layer Embeddings):** Token-indexed n-gram or per-layer embedding tables (used in Gemma 4 E2B/E4B and Qwen 4 MoE) that inject high-capacity lexical features per layer while keeping GPU weight footprint compact (`ngram-placement: ram` keeps FP8 E4M3 or 4-bit per-group affine PLE tables resident in pinned host RAM).
+- **`QSA` (Query-Sparse Attention):** Block-sparse full-attention layers in Qwen 4 (`qwen4_ktq`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`) that score compressed block keys (`kv_qsa_bkey`) and attend only to top-selected context blocks, enabling 1M-token context windows.
 - **`iHC` / `HyperConn` (Hyper-Connections):** Multi-stream residual mixing architecture (`hc_down` / `hc_up` / `hc_mix`) used in Hy4-flash (`hyv4flash_ktq`) and Qwen 4 (`qwen4_ktq`), served with fused BF16 junction kernels in `libr4d_hy4flash` and `libr4d_qwen4moe`.
-- **`SideOps`:** Multi-stage asynchronous overlap pattern in `MoeQKTQ` (`nemotronh_ktq`, `bailing_ktq`, `qwen4_ktq`) that runs shared-expert or residual work alongside routed MoE dispatch and all-reduce collectives.
+- **`SideOps`:** Multi-stage asynchronous overlap pattern in `MoeQKTQ` (`qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`) that runs shared-expert or residual work alongside routed MoE dispatch and all-reduce collectives.
 
 ## See Also
 

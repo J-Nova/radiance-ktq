@@ -1,21 +1,50 @@
 # libr4d_qwen4moe
 
-RDNA 4 (`gfx1201`) pure delta kernel plugin for Qwen4-35B-A3B and Qwen4 dense models on Radiance v2.8.0 (ABI 49).
+Output plugin: `kernels/libr4d_qwen4moe.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
 
-## Exported Kernels
+Pure RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Qwen4-35B-A3B and Qwen4 dense models.
 
-Stock Radiance `v2.8.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
+## Role
 
-`libr4d_qwen4moe.so` exports only the ops absent from stock `v2.8.0`, with zero stock kernel overrides and level-2 ABI kernel chaining (`rad_kernel_chain == 2`):
+Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
 
-- `qsa_score_bf16_h16` (`qsa_score`): 9..16 query-head QSA indexer block score for Qwen4 dense (`indexer_n_heads = 16`; stock caps at 8 heads).
-- `gather_hc_write_bf16` (`gather_hc_write`): TP1 fused MoE gather (+ optional sigmoid shared arm) and BF16 HyperConn write.
-- `gather_hc_write_read_bf16` (`gather_hc_write_read`): TP1 fused MoE gather -> BF16 HyperConn write-read junction.
-- `ar_hc_write_read_bf16` / `ar_hc_write_read_bf16_host` (`ar_hc_write_read`): TP2 exact-wire P2P and host-mailbox all-reduce -> BF16 HyperConn write-read junction.
-- `ar_gather_hc_write_read_bf16` / `ar_gather_hc_write_read_bf16_host` (`ar_gather_hc_write_read`): TP2 exact-wire P2P and host-mailbox MoE gather -> all-reduce -> BF16 HyperConn write-read junction.
+`libr4d_qwen4moe.so` exports only the **5 op schemas / 7 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
+
+## Implemented Ops
+
+| Kernel Row | Op | Role |
+|---|---|---|
+| `qsa_score_bf16_h16` | `qsa_score` | 9..16 query-head QSA indexer block score for Qwen4 dense (`indexer_n_heads = 16`; stock caps at 8 heads). |
+| `gather_hc_write_bf16` | `gather_hc_write` | TP1 fused MoE gather (plus optional sigmoid shared arm) and BF16 HyperConn write. |
+| `gather_hc_write_read_bf16` | `gather_hc_write_read` | TP1 fused MoE gather and BF16 HyperConn write-read junction. |
+| `ar_hc_write_read_bf16` / `ar_hc_write_read_bf16_host` | `ar_hc_write_read` | TP2 exact-wire P2P and host-mailbox all-reduce plus BF16 HyperConn write-read junction. |
+| `ar_gather_hc_write_read_bf16` / `ar_gather_hc_write_read_bf16_host` | `ar_gather_hc_write_read` | TP2 exact-wire P2P and host-mailbox MoE gather, all-reduce, and BF16 HyperConn write-read junction. |
+
+## Usage
+
+Load `libr4d_qwen4moe` (optionally after `libr4d_qwen4_prefill`) ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+
+```yaml
+server:
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+```
+
+## Build and Test
+
+```bash
+cmake -S . -B build-qwen4 -G Ninja \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
+  -DKTQ_BUILD_QWEN4=ON
+cmake --build build-qwen4 --target libr4d_qwen4moe libr4d_qwen4moe_host_test libr4d_qwen4moe_claim_test libr4d_qwen4moe_gpu_test -j
+ctest --test-dir build-qwen4 -R libr4d_qwen4moe -L host --output-on-failure
+ctest --test-dir build-qwen4 -R libr4d_qwen4moe_gpu_test --output-on-failure
+```
 
 ## See Also
 
+- [Qwen 4 Architecture Plugin (`plugins/qwen4_ktq/README.md`)](../qwen4_ktq/README.md)
+- [Qwen 4 Prefill Kernel Plugin (`plugins/libr4d_qwen4_prefill/README.md`)](../libr4d_qwen4_prefill/README.md)
 - [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
 - [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
 - [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
