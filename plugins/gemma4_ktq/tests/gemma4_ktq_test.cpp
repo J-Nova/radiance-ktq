@@ -1342,9 +1342,9 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(count_op(b, "act_mul") == 0 && count_op(b, "moe_gemm") == 0 && count_op(b, "moe_gemm_q") == 0);
         /* 25 sliding layers x (q, k, v, o, gate_up, down) and 5 full x (q, k, o, gate_up, down), none of the experts */
         assert(count_op(b, "ktqi_dense") == 25 * 6 + 5 * 5);
-        assert(count_op(b, "rmsnorm_quant_i8") == 2 * kMoeLayers - 1);
+        assert(count_op(b, "rmsnorm_quant_i8") == 2 * kMoeLayers);
         assert(count_op(b, "rmsnorm_quant_i8g") == 0);
-        assert(count_op(b, "ar_rmsnorm_quant_i8") == (world == 2 || world == 4 ? 2 * kMoeLayers - 1 : 0));
+        assert(count_op(b, "ar_rmsnorm_quant_i8") == (world == 2 || world == 4 ? kMoeLayers : 0));
         assert(count_op(b, "prefetch") == (world > 1 ? 1 : 0));   /* output.weight only; KTQ weights skip prefetch */
         assert(count_op(b, "logits_gemm") == 1);
         /* the post-norms of the join: the two arms', the sum's, in every layer */
@@ -1478,10 +1478,14 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             const char* names[] = { "moe_ktq_gate_up", "moe_ktq_down", "router_gemm_topk_scatter",
                                     "router_topk_scatter", "router_topk", "moe_scatter", "expert_scale",
                                     "moe_gather", "gemm_nt", "gelu_mul", "all_reduce", "scale", "rmsnorm",
-                                    "add", "ktqi_dense" };
+                                    "add", "ktqi_dense", "moe_ktq_down_gather" };
             for (const std::string& o : issued_ops(b, c))
                 for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) n[i] += o == names[i];
-            assert(n[0] == kMoeLayers && n[1] == kMoeLayers && n[6] == kMoeLayers && n[7] == kMoeLayers);
+            const bool fused_dng = p.n_tok >= 65;
+            assert(n[0] == kMoeLayers && n[6] == kMoeLayers);
+            assert(n[1] == (fused_dng ? 0 : kMoeLayers));
+            assert(n[7] == (fused_dng ? 0 : kMoeLayers));
+            assert(n[15] == (fused_dng ? kMoeLayers : 0));
             assert(n[2] == p.fused * kMoeLayers && n[3] == p.pair * kMoeLayers);
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
@@ -1490,7 +1494,7 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
              * ar_rmsnorm_quant_i8; above kAr4FoldRows at TP4 both reductions run apart. */
             const bool j_am_ar = (cs.world == 2) || (cs.world == 4 && p.n_tok <= 16);
             assert(n[10] == (j_am_ar ? kMoeLayers + 1 : cs.world > 1 ? 2 * kMoeLayers + 1 : 0));
-            assert(n[11] == (p.n_tok > 0 ? 1 : 0));   /* j_ma folds the first 29 layer scalars; only layer 29 emits scale */
+            assert(n[11] == 0);   /* j_ma folds layers 0..28 and j_last folds layer 29's scalar + final norm */
             assert(n[14] == 25 * 6 + 5 * 5);
             /* SideOps dense-arm interleaving on layer 0:
              * - T = 4 (4 * 8 = 32 < 100): dense gate_up runs after moe_ktq_gate_up, and sh_down_first
@@ -2098,7 +2102,7 @@ void test_aq_sites_in_dense_and_moe() {
             if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
         }
-        assert(norm_sites == 1 && gelu_sites == kMoeLayers);
+        assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
 
         int32_t fake_counts[kMoeExperts] = {};
         for (int T : { 1, 8, 64, 512 }) {
@@ -2127,9 +2131,9 @@ void test_aq_sites_in_dense_and_moe() {
                 }
             }
             assert(n_ecnt_buf == kMoeLayers);
-            if (T == 1)      assert(n_aq == 2 * kMoeLayers && n_gelu == 0);
+            if (T == 1)      assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
             else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers);
-            else             assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+            else             assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
         }
 
         /* probe() must not advertise assistant draft_depth on routed MoE checkpoints. */
@@ -3222,6 +3226,86 @@ void test_issue_201_sandwich_aq() {
     printf("  -> OK (TP2 wht6 T=1 keeps 24 AR-fused junctions; T=64 fuses all 22 non-AR junctions into sandwich ktqi_actq)\n");
 }
 
+void test_issue_254_moe_aq_sandwich_dng_overlap() {
+    printf("[TEST] Issue #254: MoE aq_gu + sandwich + j_last + down_gather + TP2 trunk_overlap + dead op_ar cleanup...\n");
+    fill_moe_container(40, 42, 26);
+    MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+    std::vector<std::string> akeys;
+    for (const auto& w : g_v3) {
+        if (w.name.find("_exps.") == std::string::npos)
+            akeys.push_back("ktq.act." + w.name);
+    }
+    for (const auto& k : akeys) { mm.keys.push_back(k.c_str()); mm.vals.push_back("a8g128"); }
+    mm.m.n_kv = (int)mm.keys.size();
+    mm.m.kv_key = mm.keys.data();
+    mm.m.kv_val = mm.vals.data();
+
+    /* 1. TP2 exact wire, max_tok=2048: verify overlap active, j_last active, zero dead j_ma op_ar,
+     * down_gather declared, and 2-slice prefill + decode + verify steps lint with 0 errors. */
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx(0, 2);
+    ctx.max_tok = 2048;
+    assert(declare_moe(b, mm, ctx) == RAD_OK);
+
+    const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+    assert(gm.moe && gm.fuse && gm.overlap);
+    assert(gm.j_last.op != 0 && gm.j_last.op_ar == 0);
+    for (int l = 0; l < kMoeLayers; ++l) {
+        const auto& lay = gm.layers[(size_t)l];
+        assert(lay.moe.aq_gu.op != 0);
+        assert(lay.moe.aq_gu.op_sw != 0);
+        assert(lay.moe.op_dn_gather != 0);
+        assert(lay.j_ma.op_ar == 0);   /* MoE j_ma never folds AR; no dead op_ar collective */
+        if (l + 1 < kMoeLayers) assert(gm.layers[(size_t)l + 1].attn.aq_qkv.op_sw != 0);
+    }
+
+    int32_t fake_counts[kMoeExperts] = {};
+    /* Decode T=1: uses op_dn + moe_gather (not down_gather), sandwich j_ma replaces rmsnorm_quant_i8. */
+    {
+        RadBatch batch = decode_batch();
+        batch.n_tok = 1;
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &batch;
+        c.route_counts_ptr = fake_counts;
+        gemma4_ktq::step(&c, &batch);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        int n_dng = 0, n_dn = 0, n_sw = 0, n_jlast = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            n_dng   += o->op == KTQI_OP_MOE_DNG;
+            n_dn    += o->op == KTQI_OP_MOE_DN;
+            n_sw    += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
+            n_jlast += (is.op == gm.j_last.op);
+        }
+        assert(n_dng == 0 && n_dn == kMoeLayers);
+        assert(n_sw == kMoeLayers - 1);   /* all inter-layer j_ma use sandwich ktqi_actq even at far=true */
+        assert(n_jlast == 1);
+    }
+    /* Prefill T=2048: 2-slice trunk_overlap runs both slices with down_gather and sandwich AQ. */
+    {
+        RadBatch batch = prefill_batch();
+        batch.n_tok = 2048;
+        batch.n_out = 1;
+        RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &batch;
+        c.route_counts_ptr = fake_counts;
+        gemma4_ktq::step(&c, &batch);
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        int n_dng = 0, n_dn = 0, n_sw = 0, n_jlast = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) continue;
+            n_dng   += o->op == KTQI_OP_MOE_DNG;
+            n_dn    += o->op == KTQI_OP_MOE_DN;
+            n_sw    += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
+            n_jlast += (is.op == gm.j_last.op);
+        }
+        assert(n_dng == 2 * kMoeLayers && n_dn == 0);
+        assert(n_sw == 2 * (2 * kMoeLayers - 1));
+        assert(n_jlast == 2);
+    }
+    printf("  -> OK (MoE aq_gu, sandwich, j_last, down_gather, 2-slice TP2 overlap, 0 dead j_ma op_ar)\n");
+}
+
 } /* namespace */
 
 int main() {
@@ -3263,6 +3347,7 @@ int main() {
     test_issue_202_draft_head_off_zero_tok_and_head_junctions();
     test_issue_199_fva3_and_int8_verify();
     test_issue_201_sandwich_aq();
+    test_issue_254_moe_aq_sandwich_dng_overlap();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }
