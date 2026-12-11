@@ -183,7 +183,9 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
 
   // ---- the lane pair's halves, x the step, into the WMMA accumulator layout (lane: row l % 16, columns 8 (l / 16) + e)
   const float step = (float)__builtin_bit_cast(_Float16, (unsigned short)KTQI_I8_STEP);
-  float* const tr = lds + 2048 + wave * (NPW * TT * 16);   // [NPW][TT][16] past the epilogue's tiles
+  /* tr [NPW][TT][16] (<= 4 KiB) is completely consumed before __syncthreads() below, so it
+   * reuses lds[0..] ahead of epilogue_block (8 KiB), halving shared memory from 16 KiB to 8 KiB. */
+  float* const tr = lds + wave * (NPW * TT * 16);
 #pragma unroll
   for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -338,7 +340,7 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   void* qargs[] = {&q};
   dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
   dim3 block((unsigned)(8 / npw * WAVE32));
-  return hipLaunchKernel(fn, grid, block, qargs, (size_t)16384, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  return hipLaunchKernel(fn, grid, block, qargs, (size_t)8192, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 static int ktqi_mad_launch_int(const KtqiGemm* a, int npw, void* stream) {

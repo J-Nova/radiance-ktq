@@ -98,8 +98,9 @@ static __device__ __forceinline__ float swap16(float x) {
                                                                 0x76543210, (int)0xFEDCBA98, false, false));
 }
 
-static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
+static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even, preserve NaN
   const unsigned u = __builtin_bit_cast(unsigned, f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x0040u);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
@@ -591,10 +592,13 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
             unsigned* const ovf_cnt = (unsigned*)ktqi_uniform_ptr(ovf);
             int32_t* const ovf_rec = (int32_t*)((unsigned char*)ovf_cnt + 256);
             const float w_rs = RS * ew_v;
+            /* Keep top_k * |qv| <= INT32_MAX (qv = round(val * 32768)) across any top_k >= 9
+             * (e.g. top_k = 9 on Nemotron-H 74B) while staying bit-identical at 8192.0f for top_k <= 8. */
+            const float acc_lim = p.top_k > 8 ? (65535.0f / (float)p.top_k) : 8192.0f;
 #pragma unroll
             for (int e = 0; e < 8; e++) {
               const float val = (r[e] * w_rs) * sv[e];
-              if (fabsf(val) < 8192.0f) {
+              if (fabsf(val) < acc_lim) {
                 const int qv = __float2int_rn(val * 32768.0f);
                 if (qv != 0) atomicAdd(dst + e, qv);
               } else {

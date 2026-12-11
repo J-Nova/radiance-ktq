@@ -1978,6 +1978,56 @@ static void test_moe_qwen4_dispatch(void) {
             const int64_t want_dn = ktqi_moe_unit_bytes(8, 256, 16) +
                                     (8 * KTQI_A8_ROW_BYTES(256) + 255) / 256 * 256;
             check(s_dn == want_dn, "R: Qwen4 TP2 down scratch excludes KS partials");
+
+            /* Regression: AUTO mode with n_expert < 64 and 2*n_expert < T < 128 resolves to F16;
+             * scratch_bytes() must reserve at least T_f16 = 127 rows of F16 region. */
+            RadParam pgu_small_e[] = {
+                RAD_RANGE("M", 1, 15), RAD_INT("N", 1024), RAD_INT("K", 2048),
+                RAD_INT("n_expert", 16), RAD_INT("top_k", 8), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_INT("a_rot", 0),
+            };
+            RadArgs agu_se;
+            memset(&agu_se, 0, sizeof agu_se);
+            agu_se.p = pgu_small_e;
+            agu_se.n_p = 9;
+            const int64_t s_gu_se = rgu->scratch(&agu_se);
+            const int64_t need_f16_120 = ktqi_moe_unit_bytes(120, 16, 16) +
+                                         (120 * 2 * 2048 * 2 + 255) / 256 * 256;
+            check(s_gu_se >= need_f16_120,
+                  "R: AUTO n_expert=16 M=15 (T=120) gate_up scratch covers F16 region");
+
+            /* Regression: down_gather with KTQI_MOE_H_A8=1 in AUTO mode still reserves I8 prep
+             * region because producer gate_up/up may pick F16 at lower T. */
+            const RadKernelInfo* rdng = NULL;
+            for (int i = 0; i < rad_kernel_count(); ++i) {
+                const RadKernelInfo* k = rad_kernel_at(i);
+                if (k && k->domain == RAD_DOMAIN_DEVICE && strcmp(k->op, KTQI_OP_MOE_DNG) == 0) rdng = k;
+            }
+            if (rdng) {
+                RadParam pdng[] = {
+                    RAD_RANGE("M", 1, 8), RAD_INT("N", 2048), RAD_INT("K", 512),
+                    RAD_INT("n_expert", 32), RAD_INT("top_k", 8), RAD_STR("dtype", "4"),
+                    RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                    RAD_INT("hc", 0), RAD_STR("act", "none"),
+                };
+                RadArgs adng;
+                memset(&adng, 0, sizeof adng);
+                adng.p = pdng;
+                adng.n_p = 10;
+                setenv("KTQI_MOE_H_A8", "1", 1);
+                unsetenv("KTQI_MOE_MODE");
+                ktqi_moe_env_reload();
+                const int64_t s_dng_auto = rdng->scratch(&adng);
+                setenv("KTQI_MOE_MODE", "i8", 1);
+                ktqi_moe_env_reload();
+                const int64_t s_dng_i8 = rdng->scratch(&adng);
+                unsetenv("KTQI_MOE_H_A8");
+                unsetenv("KTQI_MOE_MODE");
+                ktqi_moe_env_reload();
+                const int64_t reg_i8 = (64 * KTQI_A8_ROW_BYTES(512) + 255) / 256 * 256;
+                check(s_dng_auto >= s_dng_i8 + reg_i8,
+                      "R: down_gather H_A8=1 AUTO reserves I8 prep region for F16 producer fallback");
+            }
         }
     }
 

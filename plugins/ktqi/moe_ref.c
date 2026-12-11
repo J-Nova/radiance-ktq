@@ -19,6 +19,7 @@ static uint16_t f2h(float f)    { return rad_f32_to_f16(f); }
 static uint16_t f2bf(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 

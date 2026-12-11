@@ -188,7 +188,7 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
     }
     const int row = ((int)blockIdx.x - 1) * 8 + tid / WAVE32, l = tid % WAVE32;
     if (row >= p.T) return;
-    const int o0 = p.off[0], o1 = p.off[ne];
+    const int o0 = max(0, min(p.off[0], p.T)), o1 = max(o0, min(p.off[ne], p.T));
     if (row >= o0 && row < o1) return;
     unsigned short* yr = (unsigned short*)p.y + (size_t)row * p.y_pitch;
     for (int c = 0; c < p.y_cols; c += 128) *(v2u*)(yr + c + 4 * l) = (v2u)(0u);
@@ -200,7 +200,9 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
   for (int i = 0; i < C; i++) {
     const int e = tid * C + i;
     if (e < ne) {
-      const int len = p.off[e + 1] - p.off[e];
+      const int o = max(0, min(p.off[e], p.T));
+      const int o1 = max(o, min(p.off[e + 1], p.T));
+      const int len = o1 - o;
       if (len > 0) sum += (len + rw - 1) / rw;
     }
   }
@@ -223,7 +225,8 @@ static __device__ __forceinline__ void ktqi_moe_units_body(const KtqiMoe& q) {
   for (int i = 0; i < C; i++) {
     const int e = tid * C + i;
     if (e >= ne) break;
-    const int o = p.off[e], o1 = p.off[e + 1];
+    const int o = max(0, min(p.off[e], p.T));
+    const int o1 = max(o, min(p.off[e + 1], p.T));
     for (int r = o; r < o1; r += rw) {
       if (base >= q.max_units) break;   // a malformed offset table: never past the scratch
       int* u = q.units + KTQI_MOE_UNIT_HEAD + 4 * base;
@@ -1185,7 +1188,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 // tile): load, store, barrier, compute, barrier a block. The same bytes reach the same WMMAs either way.
 // DBUF also loads the weight's code words two k-steps ahead of their decode across column tiles and blocks (the decode
 // forms within a column tile, as before), and both take the epilogue's svh once a unit, under the K loop.
-template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = (MT > 1), bool ACC_OUT = false>
+template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = true, bool ACC_OUT = false>
 static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                    uint32_t xr_stride, float* lds, int m, int moe_mode,
                                                    uint32_t inv_k = 0u, const void* ew = nullptr, int64_t ew_pitch = 0,

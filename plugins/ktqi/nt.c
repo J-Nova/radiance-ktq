@@ -216,6 +216,9 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     KtqiGeom g;
     int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
     if (rc != RAD_OK) return rc;
+    int64_t row0, rec;
+    ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);   /* checked by geom */
+    if (rec != g.N || row0 != 0) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], group = ktqi_a8_group(g.act.kind, g.act.group, g.K);
     KtqiA8Plan pl;
     if (ktqi_a8_plan(T, g.N, g.K, ts1 != 0, group, a8_chunk_bytes(), a8_min_rows(), &pl) != 0) return RAD_E_SHAPE;
@@ -371,7 +374,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
     }
     if (kind != KTQ_ACT_F16) {
-        if (q.g.T >= a8_min_rows() && !q.r16) return a8_launch(a, s);
+        if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
         if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) {
             /* R16 weights have no A8 tile store, so launches at or above a8_min_rows() take nt_pass.
              * Slice the rows to fit the scratch arena without inflating trunk scratch budgets. */
