@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
 /* r4d_args.h -- how a libr4d entry point reads its arguments.
  *
  * There is no adapter layer. An entry point takes `(const RadArgs*, RadStream)` and returns a

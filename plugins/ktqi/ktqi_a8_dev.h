@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_a8_dev.h -- what ktqi's host side (nt.c) hands the two-pass paths' device side: the A8 path (ktqi_a8_prep.hip,
  * ktqi_a8_gemm.hip; ktqi_a8.h): one plain argument block, passed by value (< 768 B), and their launches. No radiance
  * types cross this line. */

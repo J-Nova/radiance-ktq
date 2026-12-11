@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Deadcode, keptn42, and the radiance contributors
 # plugins/bailing_ktq/CMakeLists.txt -- Ling-3.0 / LingSante KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(bailing_ktq architectures

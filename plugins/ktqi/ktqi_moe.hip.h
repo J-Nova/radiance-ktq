@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Dylan Johnston, keptn42, and the radiance contributors
+ * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 // ktqi_moe.hip.h -- the routed-expert GEMMs (moe_ktq_gate_up, moe_ktq_down; include/ktqi_moe_abi.h) over ktqi
 // experts on gfx1201's f16 matrix cores, with the trellis decode a template parameter R, a rate policy
 // (ktqi_rate.hip.h) -- THE CODEBOOK HOOK: nothing in this file knows a codebook. Included by a codebook's translation

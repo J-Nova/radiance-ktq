@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* r4d_plugin.h -- host declarations shared by libr4d_ricursive translation units.
  *
  * r4d_rows.cpp and r4d_shapes.cpp are pure host C++ and include only this header and the

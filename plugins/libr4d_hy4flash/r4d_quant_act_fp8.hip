@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // Per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation, the input to the fp8a8
 // GEMMs. The checkpoint's activation_scheme is "dynamic" (no stored activation scale), and a GEMM
 // cannot compute one without a reduction across every M block.

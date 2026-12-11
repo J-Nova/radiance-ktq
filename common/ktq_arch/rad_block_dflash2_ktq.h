@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* rad_block_dflash2.h -- the DFlash2 block-diffusion drafter, bf16.
  *
  * A small transformer that proposes a whole block of tokens in one forward pass. Compared with

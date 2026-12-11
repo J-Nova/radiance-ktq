@@ -38,3 +38,22 @@ Because `ktqi` (`mad` codebook, 1/8-step fractional rates, AQ v10, MoE `gate_up`
 1. **Single source of truth for MoE blocks:** All six routed KTQ MoE architectures (`qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, and `gemma4_ktq`) share `common/ktq_arch/ktqi_moe_bank.h` (probing, width-sharded TP2/TP4 and EP parity-table declaration, and issue), `common/ktq_arch/rad_block_moe_q_ktq.h`, and `common/ktq_arch/ktq_dense_op.h`, with `SideOps` overlap on parallel dense/shared arms.
 2. **Mandatory ABI 50 Chaining Gate:** Every `ktqi` and custom kernel change MUST pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check` (`0` scalar loads after chain acquire) wired directly into `tools/verify_oot.sh`, plus `tools/spill_audit_oot.py --check --check-scratch --check-waterfall` (`0` VGPR spills, `0` private scratch, `0` waterfall loops), and host and GPU ctests before merge.
 3. **Zero Silent Test Gaps:** `plugins/ktqquant/tests/ktqquant_test.cpp` uses `mkdtemp`, all 7 architecture plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, `ricursive_ktq`) assert `rad_arch_probe()` capability fields and ABI 50 claims in their host `dlopen` claim tests, all 5 `libr4d_*` delta plugins ship host, claim, and GPU tests, and `tools/tests/test_*.py` runs via `ctest -L host` in `tools/verify_oot.sh`.
+
+## 4. Upstream Sync Points
+
+Each derived plugin and shared helper tracks the stock Radiance release and upstream foundation listed below (synced to **Radiance `v2.9.0`, Plugin ABI 50**):
+
+| Component | Upstream Origin | Base Sync Revision | Notes |
+|---|---|---|---|
+| `common/r4d_chain.h` | `StillDeadcode/radiance` (`kernels/libr4d/r4d_chain.h`) | `v2.9.0` (ABI 50) | Single shared chain header included by `libr4d_hy4flash`, `libr4d_qwen4moe`, and `libr4d_ricursive` |
+| `common/ktq_arch/` | `StillDeadcode/radiance` (`arch/common/`), `Dyluhn/radiance-exl3` | `v2.9.0` (ABI 50) | Shared KTQ dense, MoE, fusion, and DFlash2 block helpers |
+| `common/ktqimport/` | `turboderp/exllamav3` (spec), `Dyluhn/radiance-exl3` | `v2.9.0` (ABI 50) | C99 reference oracle (`-ffp-contract=off`), `ktqi` ABI v10, MoE ABI v7 |
+| `plugins/ktqi/` | `StillDeadcode/radiance` (`mad`/`iqr`), `Hero422/rad-exl3-mix`, `Dyluhn/radiance-exl3` | `v2.9.0` (ABI 50) | Core KTQ dense, MoE, rerank, and embedding kernels; ABI 50 `plugin-options:` |
+| `plugins/ktqquant/` | `Hero422/rad-exl3-mix`, `StillDeadcode/radiance` (`quant/`) | `v2.9.0` (ABI 50) | `ktqi` (and legacy `exl3i`) container importer and recipes |
+| `plugins/qwen35_ktq/` | `StillDeadcode/radiance` (`arch/qwen35`, `arch/qwen35moe`) | `v2.9.0` (ABI 50) | Multi-claim Qwen 3.5/3.6/3.8 dense and legacy MoE |
+| `plugins/qwen4_ktq/`, `plugins/libr4d_qwen4moe/`, `plugins/libr4d_qwen4_prefill/` | `StillDeadcode/radiance` (`arch/qwen4*`, `kernels/libr4d/`) | `v2.9.0` (ABI 50) | Multi-claim Qwen 4 + pure OOT delta/prefill kernels |
+| `plugins/gemma4_ktq/` | `StillDeadcode/radiance` (`arch/gemma4_bf16`) | `v2.9.0` (ABI 50) | Gemma 4 dense, E2B/E4B, MedGemma 2, and 26B-A4B MoE |
+| `plugins/bailing_ktq/`, `plugins/libr4d_bailing/` | `StillDeadcode/radiance` (`arch/bailing_hybrid`, `kernels/libr4d/`) | `v2.9.0` (ABI 50) | Ling / Bailing hybrid KDA + MLA + MoE + WMMA MLA expand |
+| `plugins/nemotronh_ktq/` | `StillDeadcode/radiance` (`arch/nemotronh`) | `v2.9.0` (ABI 50) | Nemotron-H Mamba-2 + Latent MoE + NoPE Attention |
+| `plugins/hyv4flash_ktq/`, `plugins/libr4d_hy4flash/` | `Code000-211/RadianceHy4Flash`, `StillDeadcode/radiance` (`kernels/libr4d/`) | `v2.9.0` (ABI 50) | Hy4-flash arch + pruned 12-op / 19-row OOT delta plugin |
+| `plugins/ricursive_ktq/`, `plugins/libr4d_ricursive/` | `StillDeadcode/radiance` (`arch/common/`, `kernels/libr4d/`) | `v2.9.0` (ABI 50) | Ripple-65B-Preview arch + 8-op / 10-row delta plugin |

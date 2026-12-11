@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* ricursive_ktq.cpp -- Ricursive (Ripple-65B-Preview / RicursiveForCausalLM) KTQ plugin.
  *
  * Implements Plugin ABI 48 for (ricursive, ktq) with rad_arch_serves_imports() == 0:

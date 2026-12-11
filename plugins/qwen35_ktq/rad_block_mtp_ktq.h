@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
 /* rad_block_mtp_ktq.h -- the MTP head over this plugin's layers, after arch/common/rad_block_mtp_q.h
  * with the build's own attention and feed-forward: the head's attention is AttnGatedKTQ (the ktqi
  * records on mad, the same declares a trunk full-attention layer runs), fc an ktqi linear

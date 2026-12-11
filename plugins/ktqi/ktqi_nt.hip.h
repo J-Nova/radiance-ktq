@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_nt.hip.h -- ktqi's dense linear (ktqi_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
 // parameter R, a rate policy (ktqi_rate.hip.h): Plan at integer K, the run-time plan at fractional and sub-1 rates,
 // the codebook mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,

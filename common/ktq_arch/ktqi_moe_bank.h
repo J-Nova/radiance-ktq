@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* ktqi_moe_bank.h -- shared KTQ routed expert bank (probe, declare, issue).
  *
  * Single source of truth for KTQ routed MoE experts across all OOT architecture

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
 // test_moe.hip -- Device verification and microbenchmark for routed-expert ops
 // (moe_ktq_gate_up, moe_ktq_down, moe_ktq_up) against moe_ref.c through the plugin ABI.
 //

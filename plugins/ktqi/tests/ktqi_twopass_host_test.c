@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors */
 /* ktqi_twopass_host_test.c -- the two-pass prefill's host test: no device. The planes' layout byte for byte, the
  * device passes' index arithmetic emulated lane by lane, the arena plan at every trunk shape, the dispatch of the
  * real nt.c / rows.c (compiled in, the device launchers stubbed: they record their argument blocks), and the

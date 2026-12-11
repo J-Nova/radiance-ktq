@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* rerank.c -- ktqi_rerank's host side (include/ktqi_rerank.h): the operand checks, the argument block, the shape
  * hook. The weight planes are ktqi_dense's at ktqi_dense's operand positions, so its layout hooks serve this row
  * unchanged (rows.c): the same tags, one stored copy of the head. */

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
 /* hy4_ngram_host_test.cpp -- bit-exact host unit tests for hy4_rad_embed_lookup_q.
  *
  * Verifies parity against an independent scalar ram reference for single-scale FP8,

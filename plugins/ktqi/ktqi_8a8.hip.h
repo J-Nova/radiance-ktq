@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_8a8.hip.h -- the i8a8 prefill tile for ktqi's A8 path (ktqi_a8.h): a radiance tile copied here (Apache-2.0,
 // the repository's LICENSE), because a plugin links only the ABI headers. The tile's measurements and layout notes are in
 // the radiance source and are not repeated. What is the same, line for line: the block (128 weight rows x 128 activation rows, eight waves as 4

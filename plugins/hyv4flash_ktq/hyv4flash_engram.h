@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* hyv4flash_engram.h -- the Engram memory in front of a layer (HYV4FlashEngramLayer,
  * kernels/engram.md).
  *

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or

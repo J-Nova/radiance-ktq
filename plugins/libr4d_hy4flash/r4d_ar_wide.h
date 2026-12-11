@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_wide.h: shared transport of the wide (ws>2) all-reduce family. Every wide kernel
 // (one-shot exact, two-shot exact, two-shot ti8) publishes in the 2*seq flag space (the two-shots
