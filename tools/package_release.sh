@@ -69,6 +69,21 @@ tar -C "$STAGE" -czf "$TARBALL" "$PKG"
   sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 )
 
+MANIFEST="$OUT/plugin-manifest.json"
+MANIFEST_ARGS=(
+  --repo "$SRC"
+  --version "$VER"
+  --tarball "$TARBALL"
+  --sha256 "${TARBALL}.sha256"
+  --arch "$ARCH"
+  --out "$MANIFEST"
+)
+if [ -f "$MANIFEST" ]; then
+  MANIFEST_ARGS+=(--merge-into "$MANIFEST")
+fi
+python3 -B "$SRC/tools/generate_plugin_manifest.py" "${MANIFEST_ARGS[@]}"
+
 echo "Packaged: $TARBALL"
 tar -tzf "$TARBALL"
 cat "$OUT/${PKG}.tar.gz.sha256"
+echo "Manifest: $MANIFEST"
