@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ (or legacy EXL3-V3) on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
-# with unmodified stock Radiance v2.8.0.
+# with unmodified stock Radiance v2.9.0.
 #
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
@@ -9,13 +9,13 @@
 #   - Pass `--ulimit memlock=-1` so pinned host memory stays locked cleanly.
 #   - Pass `--security-opt seccomp=unconfined` so libavx uses io_uring instead of
 #     synchronous pread when `ngram-placement: disk` is active.
-#   - With FP8 E4M3 PLE (19.07 GiB, default in our Qwen4 recipes), `ngram-placement: ram`
+#   - With FP8 E4M3 (19.07 GiB) or 4-bit per-group affine (~10.7 GiB) PLE, `ngram-placement: ram`
 #     keeps the full table resident in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
 #   - Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of `libr4d` to enable the RDNA 4
 #     zero-LDS paired-row sparse QSA prefill kernel and OOT Qwen4 lossless BF16-HC / 16-head
-#     QSA deltas while falling back to stock Radiance v2.8.0 `libr4d` for all other ops.
+#     QSA deltas while falling back to stock Radiance v2.9.0 `libr4d` for all other ops.
 #   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
 #     faster than `wht6` at n_embd=2048).
 #   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
@@ -39,8 +39,8 @@ models:
     # Speculation:
     #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
     #     uses explicit DFlash2 settings below (INT8 VERIFY, the faster 8-token
-    #     verify, is on by default for Qwen4; configurable through radiance
-    #     plugin-options once they land).
+    #     verify, is on by default for Qwen4; MoE tuning knobs are configurable
+    #     per model under ABI 50 `plugin-options:` - see docs/ENVIRONMENT.md).
     #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
     num-speculative-tokens: 7
     draft-coupling: on
