@@ -608,8 +608,9 @@ void test_decomp_prefill_conditional() {
     /* Above kScratchRows (e.g. max_tok = 16384): decomp ops STILL declare with clamped heights so
      * shape_probe at a smaller max_tok produces the exact same op graph (required by Builder),
      * while steps with T <= 8192 use decomp and T > 8192 fall back to absorbed MLA.
-     * Above kMaxPrefillSeq (e.g. max_seqs = 16): caps slots at 4 so batches of 1..4 sequences
-     * still take decomp, while batches of >4 sequences fall back to absorbed MLA. */
+     * Above kMaxPrefillSeq (e.g. max_seqs = 16): adapts to 4096 x 8 slots (same VRAM budget),
+     * so batches of 1..8 sequences take decomp while batches of >8 sequences fall back to
+     * absorbed MLA. */
     {
         RadBuilder b_big{}, b_probe{};
         RadBuildCtx ctx_big = make_ctx(0, 2, 16384, 0);
@@ -644,10 +645,10 @@ void test_decomp_prefill_conditional() {
         RadBuildCtx ctx = make_ctx(0, world, 128, 0);
         ctx.max_seqs = 16;
         assert(bailing_ktq::declare(&b_cap, m, &ctx) == RAD_OK);
-        auto pf4 = rad_fake::kit(b_cap, {}, { 16, 16, 16, 16 }, 64);
-        auto pf5 = rad_fake::kit(b_cap, {}, { 16, 16, 16, 16, 16 }, 64);
+        auto pf8 = rad_fake::kit(b_cap, {}, { 8, 8, 8, 8, 8, 8, 8, 8 }, 64);
+        auto pf9 = rad_fake::kit(b_cap, {}, { 8, 8, 8, 8, 8, 8, 8, 8, 8 }, 64);
         auto v_cap = rad_fake::run_passes(b_cap, bailing_ktq::step,
-                                          { pf4.get(), pf5.get() }, 0, world);
+                                          { pf8.get(), pf9.get() }, 0, world);
         CHECK_PASSES(b_cap, v_cap);
         auto cnt = [&](const auto& pass, const char* name) {
             int n = 0;
@@ -760,8 +761,8 @@ void test_decomp_prefill_conditional() {
             if (o->op == "mla_expand_paged") ++ep2;
             if (o->op == "attn_partial_merge") ++pm2;
         }
-        /* 9000 history tokens -> 2 blocks of 8192 across 7 MLA layers = 14 each. */
-        assert(ep2 == 14 && pm2 == 14);
+        /* 9000 history tokens at max_seqs=8 (4096-row scratch blocks) -> 3 blocks across 7 MLA layers = 21 each. */
+        assert(ep2 == 21 && pm2 == 21);
     }
 }
 
@@ -999,7 +1000,8 @@ void test_tp2_prime_and_tp4_optimizations() {
             assert(count_issued(b, v[(size_t)idx].get(), "all_reduce") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "add") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "add_rmsnorm") == 0);
-            assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter_inv") == 40);
+            assert(count_issued(b, v[(size_t)idx].get(), "router_sigmoid_group_topk_scatter") == 40);
+            assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter_inv") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_gather_inv") == 40);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_scatter") == 0);
             assert(count_issued(b, v[(size_t)idx].get(), "moe_gather") == 0);
@@ -1013,7 +1015,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[3].get(), "all_reduce") == 1);
         assert(count_issued(b, v[3].get(), "add") == 0);
         assert(count_issued(b, v[3].get(), "cast") == 1);
-        assert(count_issued(b, v[3].get(), "moe_scatter_inv") == 1);
+        assert(count_issued(b, v[3].get(), "router_sigmoid_group_topk_scatter") == 1);
+        assert(count_issued(b, v[3].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[3].get(), "moe_gather_inv") == 1);
 
         /* shape_probe on TP2 must not clobber serving g_model[0]. */
@@ -1230,7 +1233,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "all_reduce") == 85);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
-        assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 40);
+        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[0].get(), "moe_gather_inv") == 40);
         assert(!sh_down_before_moe_down(b, v[0].get(), want_sh));
         assert(sh_down_before_moe_down(b, v[1].get(), want_sh));
@@ -1251,7 +1255,8 @@ void test_tp2_prime_and_tp4_optimizations() {
         assert(count_issued(b, v[0].get(), "fill") == 1);
         assert(count_issued(b, v[0].get(), "add") == 0);
         assert(count_issued(b, v[0].get(), "add_rmsnorm") == 84);
-        assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 40);
+        assert(count_issued(b, v[0].get(), "router_sigmoid_group_topk_scatter") == 40);
+        assert(count_issued(b, v[0].get(), "moe_scatter_inv") == 0);
         assert(count_issued(b, v[0].get(), "moe_gather_inv") == 40);
         assert(count_issued(b, v[1].get(), "fill") == 1);
         assert(count_issued(b, v[1].get(), "add") == 0);
@@ -3120,6 +3125,117 @@ void test_prefill_hardening() {
     reg_ling_ktqi(42, true, true);
 }
 
+void test_issue_255_router_f16_adaptive_mla() {
+    printf("[TEST] #255: grouped fused router+scatter, KDA f16 state, adaptive MLA c=8 slots...\n");
+    auto cnt_op = [](const RadBuilder& b_, const RadCtx* c_, const char* name) {
+        int n = 0;
+        for (const auto& is : c_->issues)
+            if (const auto* o = b_.op_of(is.op); o && o->op == name) ++n;
+        return n;
+    };
+    reg_ling_ktqi(42, true, true);
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(42, true, false);
+
+    /* 1. probe() advertises state_f16_ok = 1. */
+    RadArchProbe pr{};
+    assert(bailing_ktq::probe(m, &pr) == RAD_OK);
+    assert(pr.state_f16_ok == 1);
+
+    /* 2. KDA f16 state: kv_kda declares RAD_F16 and kda_update carries state_fp16=1;
+     * invalid state_dtype (e.g. RAD_BF16) is refused cleanly. */
+    {
+        RadBuilder b_bad{};
+        RadBuildCtx c_bad = make_ctx(0, 2, 128, 0);
+        c_bad.state_dtype = RAD_BF16;
+        assert(bailing_ktq::declare(&b_bad, m, &c_bad) == RAD_E_UNSUPPORTED);
+
+        RadBuilder b_f16{};
+        undeclare_decomp(b_f16);
+        RadBuildCtx c_f16 = make_ctx(0, 2, 128, 0);
+        c_f16.state_dtype = RAD_F16;
+        assert(bailing_ktq::declare(&b_f16, m, &c_f16) == RAD_OK);
+        bool saw_kv_f16 = false;
+        for (const auto& kv : b_f16.kv_groups) {
+            if (kv.name == "kv_kda") {
+                assert(kv.d.dtype == (uint32_t)RAD_F16);
+                saw_kv_f16 = true;
+            }
+        }
+        assert(saw_kv_f16);
+        int kda_ops = 0;
+        for (const auto& op : b_f16.ops) {
+            if (op.op == "kda_update") {
+                assert(rad_fake::pint(&op, "state_fp16") == 1);
+                ++kda_ops;
+            }
+        }
+        assert(kda_ops == 70);  /* 35 KDA layers * (prefill + verify) */
+    }
+
+    /* 3. Fused router_sigmoid_group_topk_scatter: issued for M <= 128 (M*8 <= 1024) on both
+     * TP1 (no redundant gate fill due to shared_one_external) and TP2 (fuses gate fill too),
+     * falling back cleanly to router_sigmoid_group_topk + moe_scatter_inv at M = 256 and when
+     * the op is undeclared. */
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        undeclare_decomp(b);
+        RadBuildCtx ctx = make_ctx(0, world, 256, 3);
+        ctx.max_seqs = 8;
+        assert(bailing_ktq::declare(&b, m, &ctx) == RAD_OK);
+        auto dc1   = rad_fake::kit(b, { 1 }, {});
+        auto ver32 = rad_fake::kit(b, { 32 }, {});
+        auto pf256 = rad_fake::kit(b, {}, { 256 }, 64);
+        auto v = rad_fake::run_passes(b, bailing_ktq::step,
+                                      { dc1.get(), ver32.get(), pf256.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        /* T=1 and T=32 take router_sigmoid_group_topk_scatter (40 routed layers). */
+        for (int idx : { 0, 1 }) {
+            assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk_scatter") == 40);
+            assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk") == 0);
+            assert(cnt_op(b, v[idx].get(), "moe_scatter_inv") == 0);
+            /* TP1 uses 1 external fill; TP2 fuses fill into router_sigmoid_group_topk_scatter. */
+            assert(cnt_op(b, v[idx].get(), "fill") == (world == 1 ? 1 : 0));
+        }
+        /* T=256 exceeds 1024 slots -> falls back to separate group router + moe_scatter_inv. */
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk") == 40);
+        assert(cnt_op(b, v[2].get(), "moe_scatter_inv") == 40);
+    }
+    {
+        RadBuilder b_nofuse{};
+        undeclare_decomp(b_nofuse);
+        b_nofuse.undeclared.insert("router_sigmoid_group_topk_scatter");
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 0);
+        assert(bailing_ktq::declare(&b_nofuse, m, &ctx) == RAD_OK);
+        auto dc1 = rad_fake::kit(b_nofuse, { 1 }, {});
+        auto v = rad_fake::run_passes(b_nofuse, bailing_ktq::step, { dc1.get() }, 0, 2);
+        CHECK_PASSES(b_nofuse, v);
+        assert(cnt_op(b_nofuse, v[0].get(), "router_sigmoid_group_topk_scatter") == 0);
+        assert(cnt_op(b_nofuse, v[0].get(), "router_sigmoid_group_topk") == 40);
+        assert(cnt_op(b_nofuse, v[0].get(), "moe_scatter_inv") == 40);
+    }
+
+    /* 4. Adaptive MLA prefill scratch geometry: max_seqs=4 -> 8192x4; max_seqs=8 -> 4096x8
+     * (identical 32768-row VRAM budget). */
+    {
+        RadBuilder b4{}, b8{};
+        RadBuildCtx c4 = make_ctx(0, 2, 8192, 0); c4.max_seqs = 4;
+        RadBuildCtx c8 = make_ctx(0, 2, 8192, 0); c8.max_seqs = 8;
+        assert(bailing_ktq::declare(&b4, m, &c4) == RAD_OK);
+        assert(bailing_ktq::declare(&b8, m, &c8) == RAD_OK);
+        int64_t pages4 = 0, pages8 = 0;
+        for (const auto& buf : b4.bufs)
+            if (buf.name == "blk.5.mla_scratch") pages4 = buf.d.shape[0];
+        for (const auto& buf : b8.bufs)
+            if (buf.name == "blk.5.mla_scratch") pages8 = buf.d.shape[0];
+        assert(pages4 == 4 * (8192 / 16));
+        assert(pages8 == 8 * (4096 / 16));
+        assert(pages4 == pages8);
+    }
+    printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -3135,6 +3251,7 @@ int main() {
     test_draft_coupling();
     test_m5_hardening_and_ling32();
     test_prefill_hardening();
+    test_issue_255_router_f16_adaptive_mla();
     assert(radtest::failures().load() == 0);
     printf("bailing_ktq_test: all checks passed\n");
     return 0;

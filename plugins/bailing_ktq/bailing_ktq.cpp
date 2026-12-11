@@ -19,8 +19,9 @@
  *     blocks plus linear_proj.{0,2} when vision_config.disable_merger_proj is true (or stock
  *     VisionTower when disable_merger_proj is false and out_hidden_size == hidden_size), and
  *     falls back cleanly to text-only serving when vision weights are absent from the container.
- *     MLA RoPE currently uses 1-D gptj positions (exact for text; Bailing 3-D video_rope
- *     mrope_section [8, 12, 12] is not yet in core/libr4d).
+ *     MLA RoPE currently uses 1-D gptj positions (exact for text; Bailing 3-D video_rope uses
+ *     contiguous mrope_section [8, 12, 12] with interleaved gptj pairs, whereas stock v2.9.0
+ *     imrope_gptj interleaves sections and requires s0 >= s1, s2).
  */
 #include <cmath>
 #include <cstdint>
@@ -178,6 +179,7 @@ struct KdaStateKtq {
     struct Config {
         int64_t heads = 16, dim = 128, width = 4;
         double lower = -5;
+        uint32_t state_dtype = RAD_F32;
     };
     struct Src {
         const char *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr, *alog = nullptr,
@@ -237,19 +239,20 @@ struct KdaStateKtq {
                             RAD_WEIGHTS(taps)),
                      { w.qkv }, { w.conv });
         for (int verify = 0; verify < 2; ++verify) {
-            const rad_op op = rw(
-                b,
-                RAD_OP(b, "kda_update",
-                       RAD_PARAMS(
-                           RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", c.heads),
-                           RAD_INT("head_k", c.dim), RAD_INT("head_v", c.dim),
-                           RAD_F64("lower_bound", c.lower),
-                           RAD_F64("scale", 1.0 / std::sqrt((double)c.dim)),
-                           RAD_F64("l2_eps", 1e-6), RAD_STR("mode", verify ? "verify" : "prefill"),
-                           RAD_STR("dtype", "bf16"),
-                           RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate")),
-                       RAD_WEIGHTS(alog, bias)),
-                { w.conv, w.a, w.beta }, { w.out });
+            const RadParam ps[] = {
+                RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", c.heads),
+                RAD_INT("head_k", c.dim), RAD_INT("head_v", c.dim),
+                RAD_F64("lower_bound", c.lower),
+                RAD_F64("scale", 1.0 / std::sqrt((double)c.dim)),
+                RAD_F64("l2_eps", 1e-6), RAD_STR("mode", verify ? "verify" : "prefill"),
+                RAD_STR("dtype", "bf16"),
+                RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                RAD_INT("state_fp16", 1),
+            };
+            const rad_weight ws[] = { alog, bias };
+            const int np = c.state_dtype == RAD_F16 ? 11 : 10;
+            const rad_op op = rw(b, rad_decl_op(b, "kda_update", ps, np, ws, 2),
+                                 { w.conv, w.a, w.beta }, { w.out });
             if (verify)
                 op_verify = op;
             else
@@ -378,7 +381,7 @@ struct LingKdaKtq {
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& sh, int l,
                 const Wire& wire, const char* layer_pre, const char* attn_pre,
                 rad_kvgroup state, rad_kvgroup history, bool want_arn = false,
-                bool want_arn_embed = false) {
+                bool want_arn_embed = false, uint32_t state_dtype = RAD_F32) {
         g = geom;
         s = sh;
         w = wire;
@@ -543,6 +546,7 @@ struct LingKdaKtq {
         kc.dim = s.head_dim;
         kc.width = s.conv;
         kc.lower = s.lower;
+        kc.state_dtype = state_dtype;
         KdaStateKtq::Src ks{ nm.ckpt("%s.q_conv1d.weight", attn_pre),
                               nm.ckpt("%s.k_conv1d.weight", attn_pre),
                               nm.ckpt("%s.v_conv1d.weight", attn_pre),
@@ -638,13 +642,15 @@ struct LingMlaKtq {
 
     static constexpr int64_t kBlock = 16;
     static constexpr int64_t kScratchRows = 8192;
+    static constexpr int64_t kScratchRowsWide = 4096;
     static constexpr int64_t kMaxPrefillSeq = 4;
+    static constexpr int64_t kMaxPrefillSeqWide = 8;
 
     Geom g{};
     Shape s{};
     Wire w{};
     int layer = 0;
-    int64_t heads = 0, qw = 0, cw = 0, block = 0, slots = 0;
+    int64_t heads = 0, qw = 0, cw = 0, block = 0, slots = 0, scratch_rows = 0;
     rad_kvgroup kv = 0;
     bool prefill_decomp = false;
 
@@ -841,11 +847,11 @@ struct LingMlaKtq {
         }
 
         /* Decompressed prefill ops: declared only when all 7 prefill ops and kernel limits match.
-         * Cap slots at kMaxPrefillSeq and clamp ranged M / buffer heights at kScratchRows so the
-         * declared op graph is invariant across shape_probe max_tok levels (even when max_tok >
-         * kScratchRows), and deployments with --max-seqs > 4 still use decompressed prefill for
-         * batches of 1..kMaxPrefillSeq sequences (536 MiB/rank on TP2, 268 MiB/rank on TP4). */
+         * Keep the same bounded scratch VRAM budget (32768 rows = 536 MiB/rank on TP2, 268 MiB on
+         * TP4) by choosing 8192 x slots for max_seqs <= 4 and 4096 x min(max_seqs, 8) for
+         * max_seqs > 4, so c=5..8 deployments keep decompressed WMMA prefill. */
         prefill_decomp = false;
+        scratch_rows = 0;
         const bool can_decomp =
             !std::strcmp(g.dtype, "bf16") && heads >= 1 && heads <= 64 && s.latent == 512 &&
             s.rope == 64 && s.nope == 128 && s.v_dim == 128 && block == kBlock &&
@@ -855,11 +861,13 @@ struct LingMlaKtq {
             rad_op_declared(b, "attn_partial_merge") && rad_op_declared(b, "attn_combine") &&
             rad_op_declared(b, "mla_gate_slice");
         if (can_decomp) {
-            const int64_t pages_slot = kScratchRows / kBlock;
-            const int64_t decomp_tok = std::min<int64_t>(g.max_tok, kScratchRows);
-            slots = std::min<int64_t>(g.max_seqs, kMaxPrefillSeq);
+            const bool wide_slots = g.max_seqs > kMaxPrefillSeq;
+            scratch_rows = wide_slots ? kScratchRowsWide : kScratchRows;
+            slots = wide_slots ? std::min<int64_t>(g.max_seqs, kMaxPrefillSeqWide) : g.max_seqs;
+            const int64_t pages_slot = scratch_rows / kBlock;
+            const int64_t decomp_tok = std::min<int64_t>(g.max_tok, scratch_rows);
             const int64_t worst_off =
-                g.max_ctx > 0 ? ((g.max_ctx + kScratchRows - 1) / kScratchRows - 1) * kScratchRows : 0;
+                g.max_ctx > 0 ? ((g.max_ctx + scratch_rows - 1) / scratch_rows - 1) * scratch_rows : 0;
 
             /* Probe the chain in issue order; declare scratch buffers and liveness only if every
              * op resolves cleanly. The q chain is declared before the expand ops so buffer
@@ -878,7 +886,7 @@ struct LingMlaKtq {
                                    RAD_NOWEIGHTS);
             if (resolved(op_q_pack))
                 op_expand_rows = RAD_OP(b, "mla_expand_rows",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                        RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                    RAD_INT("heads", heads),
                                                    RAD_INT("latent_dim", s.latent),
                                                    RAD_INT("rope_dim", s.rope),
@@ -888,7 +896,7 @@ struct LingMlaKtq {
                                         RAD_WEIGHTS(kv_b));
             if (resolved(op_expand_rows))
                 op_attn_partial_causal = RAD_OP(b, "attn_partial",
-                                                RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                            RAD_INT("heads", heads),
                                                            RAD_INT("head_dim", 256),
                                                            RAD_INT("block_size", kBlock),
@@ -899,7 +907,7 @@ struct LingMlaKtq {
                                                 RAD_NOWEIGHTS);
             if (resolved(op_attn_partial_causal))
                 op_expand_paged = RAD_OP(b, "mla_expand_paged",
-                                         RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                         RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                     RAD_INT("heads", heads),
                                                     RAD_INT("latent_dim", s.latent),
                                                     RAD_INT("rope_dim", s.rope),
@@ -911,7 +919,7 @@ struct LingMlaKtq {
                                          RAD_WEIGHTS(kv_b));
             if (resolved(op_expand_paged)) {
                 op_attn_partial_noncausal = RAD_OP(b, "attn_partial",
-                                                   RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                   RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                               RAD_INT("heads", heads),
                                                               RAD_INT("head_dim", 256),
                                                               RAD_INT("block_size", kBlock),
@@ -922,21 +930,21 @@ struct LingMlaKtq {
                                                    RAD_NOWEIGHTS);
                 if (resolved(op_attn_partial_noncausal))
                     op_partial_merge = RAD_OP(b, "attn_partial_merge",
-                                              RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                              RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                          RAD_INT("heads", heads),
                                                          RAD_INT("head_dim", 256),
                                                          RAD_STR("dtype", "f32")),
                                               RAD_NOWEIGHTS);
                 if (resolved(op_partial_merge))
                     op_combine = RAD_OP(b, "attn_combine",
-                                        RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                        RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                    RAD_INT("heads", heads),
                                                    RAD_INT("head_dim", 256),
                                                    RAD_STR("dtype", "bf16")),
                                         RAD_NOWEIGHTS);
                 if (resolved(op_combine))
                     op_gate_slice = RAD_OP(b, "mla_gate_slice",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                           RAD_PARAMS(RAD_RANGE("M", 1, scratch_rows),
                                                       RAD_INT("heads", heads),
                                                       RAD_INT("in_dim", 256),
                                                       RAD_STR("dtype", "bf16")),
@@ -978,15 +986,16 @@ struct LingMlaKtq {
                     !rw(b, op_combine, { w.mla_run }, { w.mla_out }) ||
                     !rw(b, op_gate_slice, { w.mla_out, w.gate }, { w.value }))
                     return RAD_E_INVAL;
-                const int64_t max_blks = std::max<int64_t>(1, (g.max_ctx + kScratchRows - 1) / kScratchRows);
+                const int64_t max_blks = std::max<int64_t>(1, (g.max_ctx + scratch_rows - 1) / scratch_rows);
                 block_args.assign((size_t)(2 * max_blks), 0);
                 for (int64_t i = 0; i < max_blks; ++i)
-                    block_args[(size_t)(2 * i)] = (int32_t)(i * kScratchRows);
+                    block_args[(size_t)(2 * i)] = (int32_t)(i * scratch_rows);
             } else {
                 op_q_nope_copy = op_q_pack = op_expand_rows = op_attn_partial_causal =
                     op_attn_partial_noncausal = op_expand_paged = op_partial_merge =
                     op_combine = op_gate_slice = 0;
                 slots = 0;
+                scratch_rows = 0;
             }
         }
 
@@ -1044,12 +1053,12 @@ struct LingMlaKtq {
         const int64_t cap = kb->block_table_pitch > 0 ? (int64_t)kb->block_table_pitch * block : 0;
         const int64_t raw_hist = batch->max_ctx_len > 0 ? (int64_t)batch->max_ctx_len : 0;
         const int64_t hist = cap > 0 ? std::min<int64_t>(raw_hist, cap) : raw_hist;
-        const int64_t max_hist = (int64_t)(block_args.size() / 2) * kScratchRows;
-        if (prefill_decomp && batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0 &&
-            !batch->spec_parent && batch->q_lens &&
+        const int64_t max_hist = (int64_t)(block_args.size() / 2) * scratch_rows;
+        if (prefill_decomp && scratch_rows > 0 && batch->phase != RAD_PHASE_DECODE &&
+            batch->n_spec == 0 && !batch->spec_parent && batch->q_lens &&
             (batch->max_ctx_len <= 0 || (batch->ctx_lens && kb->block_table_pitch > 0)) &&
-            hist <= max_hist && S <= slots && T >= 64 && T <= kScratchRows) {
-            const int64_t P = slots * (kScratchRows / kBlock);
+            hist <= max_hist && S <= slots && T >= 64 && T <= scratch_rows) {
+            const int64_t P = slots * (scratch_rows / kBlock);
             RAD_ISSUE_N(c, op_q_nope_copy, T * heads, bcol(w.q_full, 0, s.nope, T),
                         brows(w.q_nope, T));
             RAD_ISSUE_N(c, op_q_pack, T, brows(w.q_nope, T), brows(w.q_rope, T),
@@ -1060,10 +1069,10 @@ struct LingMlaKtq {
             RAD_ISSUE_N(c, op_attn_partial_causal, T, brows(w.q_padded, T), brows(w.scratch, P),
                         brows(w.mla_pages, S), praw(batch->q_lens, RAD_I32, S),
                         praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.mla_run, T));
-            const int64_t nblocks = (hist + kScratchRows - 1) / kScratchRows;
+            const int64_t nblocks = (hist + scratch_rows - 1) / scratch_rows;
             for (int64_t blk = nblocks - 1; blk >= 0; --blk) {
                 const int32_t block_off = block_args[(size_t)(2 * blk)];
-                const int64_t rows = std::min<int64_t>(kScratchRows, hist - block_off);
+                const int64_t rows = std::min<int64_t>(scratch_rows, hist - block_off);
                 block_args[(size_t)(2 * blk + 1)] = (int32_t)rows;
                 RAD_ISSUE_N(c, op_expand_paged, rows, kv_cache(kv, layer),
                             praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
@@ -1205,6 +1214,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->control_vector_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->ckpt_snap_ok = 1;
+    out->state_f16_ok = 1;
     return RAD_OK;
 }
 
@@ -1264,6 +1274,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "--kv-cache-dtype bf16\n");
         return RAD_E_UNSUPPORTED;
     }
+    if (ctx->state_dtype && ctx->state_dtype != RAD_F32 && ctx->state_dtype != RAD_F16) {
+        fprintf(stderr, "radiance: bailing_ktq: KDA recurrent state supports f32 or f16; run with "
+                        "--state-cache-dtype f32 or f16\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    const uint32_t state_dtype = ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
     g.head_dim = s.head_dim;
     if (g.n_embd % RAD_SCALE_GROUP != 0) {
@@ -1282,6 +1298,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.top_k = s.top_k;
     mc.n_ff_exp = shard_w ? (s.ff_exp / world) : s.ff_exp;
     mc.sigmoid_router = 1;
+    mc.router_fuse = 1;
     mc.route_scale = s.route_scale;
     mc.norm_topk = meta_text_getb(meta, "norm_topk_prob", true);
     mc.n_group = s.groups;
@@ -1477,7 +1494,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.latent = rad_decl_kv_group(b, nm.f("kv_latent"), &d);
         d = {};
         d.kind = RAD_KV_LINEAR;
-        d.dtype = RAD_F32;
+        d.dtype = state_dtype;
         d.n_head_kv = H;
         d.state_dim[0] = d.state_dim[1] = s.head_dim;
         m.state = rad_decl_kv_group(b, nm.f("kv_kda"), &d);
@@ -1638,7 +1655,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, aw, pre, ap, m.latent, want_arn));
         } else {
             RAD_ARCH_TRY(lay.kda.declare(b, nm, g, s, l, kw, pre, ap, m.state, m.conv,
-                                         want_arn, want_arn_embed));
+                                         want_arn, want_arn_embed, state_dtype));
         }
         if (lay.dense) {
             MlpKTQ::Src ds{ nm.ckpt("%s.post_attention_layernorm.weight", pre),

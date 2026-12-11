@@ -6,8 +6,6 @@
 #include "rad_abi_layout.h"
 #include "rad_test.h"
 
-#include <climits>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -29,10 +27,11 @@ int                  rad_kernel_chain(int);
 int                  rad_kernel_collective(int);
 }
 
-/* Minimal host link stubs for HIP launch symbols referenced by r4d_rows.cpp. */
+/* Minimal host link stub for the HIP launch symbol referenced by r4d_rows.cpp. */
 extern "C" {
-int r4d_rad_mla_expand_paged_wmma(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int r4d_rad_mla_expand_rows_wmma(const RadArgs*, RadStream)  { return RAD_E_UNSUPPORTED; }
+int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
 }
 
 namespace {
@@ -55,22 +54,19 @@ const RadKernelInfo* find_kernel(const char* name) {
     return nullptr;
 }
 
-const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key, int op) {
-    if (!k) return nullptr;
-    for (int i = 0; i < k->n_constraints; ++i) {
-        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0 &&
-            k->constraints[i].op == op) {
-            return &k->constraints[i];
-        }
-    }
-    return nullptr;
-}
-
 RadParam p_int(const char* k, long long v) {
     RadParam p{};
     p.key  = k;
     p.kind = RAD_P_INT;
     p.ival = v;
+    return p;
+}
+
+RadParam p_f64(const char* k, double v) {
+    RadParam p{};
+    p.key  = k;
+    p.kind = RAD_P_F64;
+    p.dval = v;
     return p;
 }
 
@@ -108,9 +104,9 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     const std::string cpu_dir = radtest::make_tmp_dir("kfd-cpu");
     fs::create_directories(cpu_dir + "/0");
     write_file(cpu_dir + "/0/properties",
-                        "cpu_cores_count 32\n"
-                        "vendor_name AuthenticAMD extra_token\n"
-                        "gfx_target_version 0\n");
+               "cpu_cores_count 32\n"
+               "vendor_name AuthenticAMD extra_token\n"
+               "gfx_target_version 0\n");
     CHECK_EQ(r4d_bailing_check_kfd_topology(cpu_dir.c_str()), RAD_OK);
 
     /* Non-gfx12 GPU node (e.g. gfx1100 = 110000) is refused. */
@@ -118,211 +114,97 @@ TEST(kfd_topology_line_parser_handles_cpu_gfx12_and_non_gfx12) {
     fs::create_directories(gfx11_dir + "/0");
     fs::create_directories(gfx11_dir + "/1");
     write_file(gfx11_dir + "/0/properties", "gfx_target_version 0\n");
-    write_file(gfx11_dir + "/1/properties",
-                        "marketing_name Radeon RX 7900\n"
-                        "gfx_target_version 110000\n");
+    write_file(gfx11_dir + "/1/properties", "gfx_target_version 110000\n");
     CHECK_EQ(r4d_bailing_check_kfd_topology(gfx11_dir.c_str()), RAD_E_UNSUPPORTED);
 
-    /* Mixed host with gfx11 + gfx1201 stays loaded. */
+    /* Mixed gfx11 + gfx12 stays loaded. */
     const std::string gfx12_dir = radtest::make_tmp_dir("kfd-gfx12");
     fs::create_directories(gfx12_dir + "/0");
     fs::create_directories(gfx12_dir + "/1");
-    fs::create_directories(gfx12_dir + "/2");
-    write_file(gfx12_dir + "/0/properties", "gfx_target_version 0\n");
-    write_file(gfx12_dir + "/1/properties", "gfx_target_version 110000\n");
-    write_file(gfx12_dir + "/2/properties",
-                        "name_with_spaces foo bar baz\n"
-                        "gfx_target_version 120001\n");
+    write_file(gfx12_dir + "/0/properties", "gfx_target_version 110000\n");
+    write_file(gfx12_dir + "/1/properties", "gfx_target_version 120001\n");
     CHECK_EQ(r4d_bailing_check_kfd_topology(gfx12_dir.c_str()), RAD_OK);
+
+    fs::remove_all(cpu_dir);
+    fs::remove_all(gfx11_dir);
+    fs::remove_all(gfx12_dir);
 }
 
-TEST(schemas_match_stock_mla_expand_contracts) {
-    CHECK_EQ(rad_kernel_schema_count(), 2);
+TEST(retires_stock_mla_expand_and_exports_group_router_scatter) {
+    CHECK_EQ(rad_kernel_schema_count(), 1);
+    CHECK_EQ(rad_kernel_count(), 1);
 
-    const RadOpSchema* ep = find_schema("mla_expand_paged");
-    const RadOpSchema* er = find_schema("mla_expand_rows");
-    REQUIRE(ep != nullptr && er != nullptr);
+    /* Stock v2.9.0 MLA expand rows must no longer be shadowed. */
+    CHECK(find_schema("mla_expand_paged") == nullptr);
+    CHECK(find_schema("mla_expand_rows") == nullptr);
+    CHECK(find_kernel("mla_expand_paged_wmma_bf16") == nullptr);
+    CHECK(find_kernel("mla_expand_rows_wmma_bf16") == nullptr);
 
-    /* mla_expand_paged: 9 params, 7 operands. */
-    CHECK_EQ(ep->n_params, 9);
-    CHECK_EQ(ep->n_operands, 7);
-    const char* ep_pkeys[9] = {
-        "M", "heads", "latent_dim", "rope_dim", "block_size",
-        "n_seq", "slots", "offset", "dtype",
-    };
-    for (int i = 0; i < 9; ++i) {
-        CHECK(std::strcmp(ep->params[i].key, ep_pkeys[i]) == 0);
-        CHECK_EQ(ep->params[i].role, 0);
-    }
-    CHECK_EQ(ep->params[7].required, (int)RAD_OPTIONAL);
-    CHECK_EQ(ep->params[8].type, (int)RAD_P_STR);
-    CHECK_EQ(ep->params[8].required, (int)RAD_REQUIRED);
+    const RadOpSchema* sc = find_schema("router_sigmoid_group_topk_scatter");
+    REQUIRE(sc != nullptr);
+    CHECK_EQ(sc->n_params, 11);
+    CHECK_EQ(sc->n_operands, 9);
+    CHECK(sc->operands[7].optional == 1);
+    CHECK(sc->operands[8].optional == 1);
 
-    const char* ep_onames[7] = {
-        "kv", "block_table", "seqused", "kv_b", "out", "offset", "extent",
-    };
-    const int ep_oroles[7] = {
-        RAD_OPD_IN, RAD_OPD_IN, RAD_OPD_IN, RAD_OPD_WEIGHT, RAD_OPD_OUT, RAD_OPD_IN, RAD_OPD_OUT,
-    };
-    for (int i = 0; i < 7; ++i) {
-        CHECK(std::strcmp(ep->operands[i].name, ep_onames[i]) == 0);
-        CHECK_EQ(ep->operands[i].role, ep_oroles[i]);
-        CHECK_EQ(ep->operands[i].optional, 0);
-    }
-
-    /* mla_expand_rows: 8 params, 5 operands. */
-    CHECK_EQ(er->n_params, 8);
-    CHECK_EQ(er->n_operands, 5);
-    const char* er_pkeys[8] = {
-        "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq", "slots", "dtype",
-    };
-    for (int i = 0; i < 8; ++i) {
-        CHECK(std::strcmp(er->params[i].key, er_pkeys[i]) == 0);
-        CHECK_EQ(er->params[i].required, (int)RAD_REQUIRED);
-        CHECK_EQ(er->params[i].role, 0);
-    }
-    CHECK_EQ(er->params[7].type, (int)RAD_P_STR);
-
-    const char* er_onames[5] = { "x", "kv_b", "cu", "out", "pages" };
-    const int er_oroles[5]   = {
-        RAD_OPD_IN, RAD_OPD_WEIGHT, RAD_OPD_IN, RAD_OPD_OUT, RAD_OPD_OUT,
-    };
-    const int er_oopt[5]     = { 0, 0, 0, 0, 1 };
-    for (int i = 0; i < 5; ++i) {
-        CHECK(std::strcmp(er->operands[i].name, er_onames[i]) == 0);
-        CHECK_EQ(er->operands[i].role, er_oroles[i]);
-        CHECK_EQ(er->operands[i].optional, er_oopt[i]);
-    }
-}
-
-TEST(kernel_rows_priority_and_constraints_are_valid) {
-    CHECK_EQ(rad_kernel_count(), 2);
-
-    const RadKernelInfo* kp = find_kernel("mla_expand_paged_wmma_bf16");
-    const RadKernelInfo* kr = find_kernel("mla_expand_rows_wmma_bf16");
-    REQUIRE(kp != nullptr && kr != nullptr);
-
-    CHECK(std::strcmp(kp->op, "mla_expand_paged") == 0);
-    CHECK(std::strcmp(kr->op, "mla_expand_rows") == 0);
-    CHECK_EQ(kp->domain, (int)RAD_DOMAIN_DEVICE);
-    CHECK_EQ(kr->domain, (int)RAD_DOMAIN_DEVICE);
-    CHECK_EQ(kp->priority, 250);
-    CHECK_EQ(kr->priority, 250);
-    CHECK(kp->launch != nullptr && kp->opd_shape != nullptr);
-    CHECK(kr->launch != nullptr && kr->opd_shape != nullptr);
+    const RadKernelInfo* k = find_kernel("router_sigmoid_group_topk_scatter_f32");
+    REQUIRE(k != nullptr);
+    CHECK(std::strcmp(k->op, "router_sigmoid_group_topk_scatter") == 0);
+    CHECK_EQ(k->priority, (int)R4D_PRIO_BAILING_ROUTER);
+    CHECK(k->launch != nullptr);
+    CHECK(k->opd_shape != nullptr);
 
     CHECK_EQ(rad_kernel_concurrent(0), 1);
-    CHECK_EQ(rad_kernel_concurrent(1), 1);
-    CHECK_EQ(rad_kernel_concurrent(2), 0);
-    CHECK_EQ(rad_kernel_chain(0), 0);
+    CHECK_EQ(rad_kernel_concurrent(1), 0);
+    CHECK_EQ(rad_kernel_chain(0), 2);
     CHECK_EQ(rad_kernel_chain(1), 0);
+    CHECK_EQ(rad_kernel_chain(-1), 0);
     CHECK_EQ(rad_kernel_collective(0), 0);
-    CHECK_EQ(rad_kernel_collective(1), 0);
-
-    REQUIRE(find_constraint(kp, "latent_dim", RAD_C_EQ) != nullptr);
-    CHECK_EQ(find_constraint(kp, "latent_dim", RAD_C_EQ)->ival, 512LL);
-    REQUIRE(find_constraint(kp, "rope_dim", RAD_C_EQ) != nullptr);
-    CHECK_EQ(find_constraint(kp, "rope_dim", RAD_C_EQ)->ival, 64LL);
-    REQUIRE(find_constraint(kp, "block_size", RAD_C_LE) != nullptr);
-    CHECK_EQ(find_constraint(kp, "block_size", RAD_C_LE)->ival, 256LL);
-    REQUIRE(find_constraint(kp, "dtype", RAD_C_IN) != nullptr);
-    CHECK(std::strcmp(find_constraint(kp, "dtype", RAD_C_IN)->sval, "bf16") == 0);
-
-    REQUIRE(find_constraint(kr, "latent_dim", RAD_C_EQ) != nullptr);
-    CHECK_EQ(find_constraint(kr, "latent_dim", RAD_C_EQ)->ival, 512LL);
-    REQUIRE(find_constraint(kr, "rope_dim", RAD_C_EQ) != nullptr);
-    CHECK_EQ(find_constraint(kr, "rope_dim", RAD_C_EQ)->ival, 64LL);
-    REQUIRE(find_constraint(kr, "heads", RAD_C_LE) != nullptr);
-    CHECK_EQ(find_constraint(kr, "heads", RAD_C_LE)->ival, 64LL);
 }
 
-TEST(shape_hooks_match_stock_libr4d_shapes) {
-    /* mla_expand_paged: M=2048, heads=16, L=512, R=64, bs=16, off=2048, ns=2. */
-    RadParam ep[] = {
-        p_int("M", 2048), p_int("heads", 16), p_int("latent_dim", 512), p_int("rope_dim", 64),
-        p_int("block_size", 16), p_int("offset", 2048), p_int("n_seq", 2), p_str("dtype", "bf16"),
+TEST(shape_hook_validates_group_router_scatter_geometry) {
+    const RadParam ok_p[] = {
+        p_int("M", 16), p_int("n_expert", 512), p_int("n_local", 256), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4), p_int("norm", 1),
+        p_f64("route_scale", 2.5), p_str("dtype", "f32"), p_int("expert_base", 256),
     };
+    const int n_ok = (int)(sizeof(ok_p) / sizeof(ok_p[0]));
     RadOpdDesc d{};
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 0, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d.rank, 4u);
-    CHECK_EQ(d.shape[0], 256LL); /* (2048 + 2048 + 15) / 16 */
-    CHECK_EQ(d.shape[1], 1LL);
-    CHECK_EQ(d.shape[2], 16LL);
-    CHECK_EQ(d.shape[3], 576LL);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[0], 16);
+    CHECK_EQ(d.shape[1], 512);
 
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 1, &d), RAD_OK);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 4, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
-    CHECK_EQ(d.rank, 2u);
-    CHECK_EQ(d.shape[0], 2LL);
-    CHECK_EQ(d.shape[1], 256LL);
+    CHECK_EQ(d.shape[0], 128);
 
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 2, &d), RAD_OK);
-    CHECK_EQ(d.rank, 1u);
-    CHECK_EQ(d.shape[0], 2LL);
-    CHECK_EQ(d.idx_const, 4096LL);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 5, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 257);
 
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 3, &d), RAD_OK);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 7, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d.rank, 2u);
-    CHECK_EQ(d.shape[0], 4096LL); /* 16 * 256 */
-    CHECK_EQ(d.shape[1], 512LL);
+    CHECK_EQ(d.shape[0], 16);
+    CHECK_EQ(d.shape[1], 1);
 
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 4, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d.rank, 4u);
-    CHECK_EQ(d.shape[0], 256LL); /* 2 * (2048 / 16) */
-    CHECK_EQ(d.shape[1], 16LL);
-    CHECK_EQ(d.shape[2], 16LL);
-    CHECK_EQ(d.shape[3], 512LL);
-
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 5, &d), RAD_OK);
-    CHECK_EQ(d.rank, 1u);
-    CHECK_EQ(d.shape[0], 2LL);
-
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 6, &d), RAD_OK);
-    CHECK_EQ(d.rank, 1u);
-    CHECK_EQ(d.shape[0], 2LL);
-    CHECK_EQ(d.idx_const, 2048LL);
-
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep, 8, 7, &d), RAD_E_SHAPE);
-
-    RadParam ep_bad[] = {
-        p_int("M", 16), p_int("heads", 16), p_int("latent_dim", 512), p_int("rope_dim", 64),
-        p_int("block_size", 16), p_int("offset", -1), p_int("n_seq", 1),
-    };
-    CHECK_EQ(r4d_shape_mla_expand_paged(ep_bad, 7, 0, &d), RAD_E_UNSUPPORTED);
-
-    /* mla_expand_rows: M=100, heads=16, L=512, R=64, bs=16, ns=3. */
-    RadParam er[] = {
-        p_int("M", 100), p_int("heads", 16), p_int("latent_dim", 512), p_int("rope_dim", 64),
-        p_int("block_size", 16), p_int("n_seq", 3), p_str("dtype", "bf16"),
-    };
-    CHECK_EQ(r4d_shape_mla_expand_rows(er, 7, 0, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d.rank, 2u);
-    CHECK_EQ(d.shape[0], 100LL);
-    CHECK_EQ(d.shape[1], 576LL);
-
-    CHECK_EQ(r4d_shape_mla_expand_rows(er, 7, 2, &d), RAD_OK);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 8, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
-    CHECK_EQ(d.rank, 1u);
-    CHECK_EQ(d.shape[0], 4LL);
-    CHECK_EQ(d.flags, (uint32_t)RAD_OPD_F_IDX_CU);
+    CHECK_EQ(d.shape[0], 128);
 
-    CHECK_EQ(r4d_shape_mla_expand_rows(er, 7, 3, &d), RAD_OK);
-    CHECK_EQ(d.rank, 4u);
-    CHECK_EQ(d.shape[0], 21LL); /* 3 * ceil(100 / 16) = 3 * 7 */
-    CHECK_EQ(d.shape[1], 16LL);
-    CHECK_EQ(d.shape[2], 16LL);
-    CHECK_EQ(d.shape[3], 512LL);
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(ok_p, n_ok, 9, &d), RAD_E_SHAPE);
 
-    CHECK_EQ(r4d_shape_mla_expand_rows(er, 7, 4, &d), RAD_OK);
-    CHECK_EQ(d.rank, 2u);
-    CHECK_EQ(d.shape[0], 3LL);
-    CHECK_EQ(d.shape[1], 21LL);
+    /* Reject M * top_k > 1024 and invalid group splits. */
+    const RadParam too_tall[] = {
+        p_int("M", 129), p_int("n_expert", 512), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(too_tall, 5, 0, &d), RAD_E_UNSUPPORTED);
 
-    CHECK_EQ(r4d_shape_mla_expand_rows(er, 7, 5, &d), RAD_E_SHAPE);
+    const RadParam bad_group[] = {
+        p_int("M", 4), p_int("n_expert", 100), p_int("top_k", 8),
+        p_int("n_group", 8), p_int("topk_group", 4),
+    };
+    CHECK_EQ(r4d_shape_router_sigmoid_group_topk_scatter(bad_group, 5, 0, &d), RAD_E_UNSUPPORTED);
 }
 
-RAD_TEST_MAIN()
+int main(int argc, char** argv) { return radtest::run_all(argc, argv); }

@@ -4,6 +4,7 @@
 #include "r4d_plugin.h"
 
 extern "C" {
-int r4d_rad_mla_expand_paged_wmma(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
-int r4d_rad_mla_expand_rows_wmma(const RadArgs*, RadStream)  { return RAD_E_UNSUPPORTED; }
+int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
 }

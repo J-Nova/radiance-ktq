@@ -875,7 +875,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            int ar_in, bool ar_out_) {
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
-    if (c.n_group > 1) c.router_fuse = 0;
+    /* Grouped sigmoid routers fuse via router_sigmoid_group_topk_scatter when declared. */
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
     if (c.n_expert_all <= 0) c.n_expert_all = c.n_expert;
@@ -2086,35 +2086,52 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         router_fused_gate = op_router_fused && gate;
     }
 
-    /* GLM's selection and the sort as one op, plus the ungated shared arm's gate fill. Declared
-     * here for the reason the fused router above is: it writes `w.sgate` ahead of `op_sgate`'s
-     * declared index, which is safe only with `sgate` out of the sharing pool. Its other outputs
-     * and its input are also declared by the ops it replaces, so their planned lifetimes cover it.
-     * Undeclared or unresolved, the separate ops serve. */
-    if (c.sigmoid_router && c.router_fuse) {
-        if (!rad_op_declared(b, "router_sigmoid_topk_scatter")) {
-            if (l == 0) rad_note(b, "no loaded library declares router_sigmoid_topk_scatter; the "
-                                    "selection and the sort stay separate launches");
+    /* GLM/Bailing sigmoid selection and the sort as one op, plus the ungated shared arm's gate fill.
+     * Supports both single-group (`router_sigmoid_topk_scatter`) and grouped (`n_group > 1`,
+     * `router_sigmoid_group_topk_scatter`). Declared here for the reason the fused router above is:
+     * it writes `w.sgate` ahead of `op_sgate`'s declared index, which is safe only with `sgate` out
+     * of the sharing pool. Its other outputs and its input are also declared by the ops it replaces,
+     * so their planned lifetimes cover it. Undeclared or unresolved, the separate ops serve. */
+    if (c.sigmoid_router && c.router_fuse && !c.router_score && !glm_router.masked()) {
+        const bool grouped = c.n_group > 1;
+        const char* op_name = grouped ? "router_sigmoid_group_topk_scatter"
+                                      : "router_sigmoid_topk_scatter";
+        if (!rad_op_declared(b, op_name)) {
+            if (l == 0) rad_note(b, "no loaded library declares %s; the "
+                                    "selection and the sort stay separate launches", op_name);
         } else {
             sigmoid_scatter_rows = (int64_t)c.rows * c.top_k <= kMoeQKTQSortRows
                                        ? c.rows : kMoeQKTQSortRows / c.top_k;
-            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine;
+            const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
+                              !c.shared_one_external;
             if (gate && !sgate_concurrent) {
                 fprintf(stderr, "radiance: layer %d: the fused selection writes the shared gate "
                                 "ahead of its declared writer, which needs `sgate` out of the "
                                 "sharing pool, and it is not\n", l);
                 return RAD_E_STATE;
             }
-            const RadParam sp[] = {
-                RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
-                RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
-                RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
-                RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
-                RAD_STR("protect", prot_list),
-            };
-            const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
-            op_sigmoid_scatter = rad_decl_op(b, "router_sigmoid_topk_scatter", sp, n_sp,
-                                             &glm_router.correction, 1);
+            if (grouped) {
+                const RadParam sp[] = {
+                    RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
+                    RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
+                    RAD_INT("n_group", c.n_group), RAD_INT("topk_group", c.topk_group),
+                    RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
+                    RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
+                    RAD_STR("protect", prot_list),
+                };
+                const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
+                op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
+            } else {
+                const RadParam sp[] = {
+                    RAD_RANGE("M", 1, sigmoid_scatter_rows), RAD_INT("n_expert", c.n_expert_all),
+                    RAD_INT("n_local", c.n_expert), RAD_INT("top_k", c.top_k),
+                    RAD_INT("norm", c.norm_topk), RAD_F64("route_scale", c.route_scale),
+                    RAD_STR("dtype", "f32"), RAD_INT("expert_base", c.expert_base),
+                    RAD_STR("protect", prot_list),
+                };
+                const int n_sp = (int)(sizeof(sp) / sizeof(sp[0])) - (prot_list ? 0 : 1);
+                op_sigmoid_scatter = rad_decl_op(b, op_name, sp, n_sp, &glm_router.correction, 1);
+            }
             if (op_sigmoid_scatter) {
                 const rad_buf rd[1] = { w.logits };
                 rad_buf wr[7] = { w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
