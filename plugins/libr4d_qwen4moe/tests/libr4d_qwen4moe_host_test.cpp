@@ -120,8 +120,9 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
         CHECK_EQ(rad_kernel_chain(i), 2);
         CHECK_EQ(k->priority, (int)R4D_PRIO_ONLY);
         const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
+        const bool is_gwr = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
         CHECK_EQ(rad_kernel_collective(i), is_ar ? 1 : 0);
-        CHECK_EQ(rad_kernel_concurrent(i), is_ar ? 0 : 1);
+        CHECK_EQ(rad_kernel_concurrent(i), (is_ar || is_gwr) ? 0 : 1);
         if (is_ar) {
             CHECK(k->init != nullptr);
             CHECK(k->fini != nullptr);
