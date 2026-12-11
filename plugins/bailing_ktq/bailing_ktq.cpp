@@ -341,6 +341,9 @@ struct LingKdaKtq {
     rad_weight pf_weight() const {
         return mode == Mode::QkvFg ? wt_qkvfg.pf_weight() : wt_qkv.pf_weight();
     }
+    int64_t pf_bytes(int64_t max_bytes) const {
+        return mode == Mode::QkvFg ? wt_qkvfg.pf_bytes(max_bytes) : wt_qkv.pf_bytes(max_bytes);
+    }
 
     int64_t pf_out_bytes() const {
         if (g.n_embd <= 0 || width <= 0) return 0;
@@ -641,6 +644,9 @@ struct LingMlaKtq {
 
     rad_weight pf_weight() const {
         return s.q_lora ? wt_q_a.pf_weight() : wt_q.pf_weight();
+    }
+    int64_t pf_bytes(int64_t max_bytes) const {
+        return s.q_lora ? wt_q_a.pf_bytes(max_bytes) : wt_q.pf_bytes(max_bytes);
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& shape, int l,
@@ -1017,12 +1023,11 @@ struct LingMlaKtq {
         RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
         const int64_t cap = kb->block_table_pitch > 0 ? (int64_t)kb->block_table_pitch * block : 0;
-        const int64_t raw_hist = batch->max_ctx_len > 0 ? (int64_t)batch->max_ctx_len : 0;
-        const int64_t hist = cap > 0 ? std::min<int64_t>(raw_hist, cap) : raw_hist;
+        const int64_t hist = batch->max_ctx_len > 0 ? (int64_t)batch->max_ctx_len : 0;
         const int64_t max_hist = (int64_t)(block_args.size() / 2) * kScratchRows;
         if (prefill_decomp && batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0 &&
             !batch->spec_parent && batch->q_lens &&
-            (batch->max_ctx_len <= 0 || (batch->ctx_lens && kb->block_table_pitch > 0)) &&
+            (batch->max_ctx_len <= 0 || (batch->ctx_lens && kb->block_table_pitch > 0 && hist <= cap)) &&
             hist <= max_hist && S <= slots && T >= 64 && T <= kScratchRows) {
             const int64_t P = slots * (kScratchRows / kBlock);
             RAD_ISSUE_N(c, op_q_nope_copy, T * heads, bcol(w.q_full, 0, s.nope, T),
@@ -1239,6 +1244,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     RAD_ARCH_TRY(geom_from(g, meta, ctx, "bf16", RAD_BF16));
+    /* bailing_ktq passes 1-D batch->positions to gptj RoPE; prevent rope_parameters.mrope_section
+     * from overriding decl_rope(..., "gptj") with NeoX mrope/imrope. */
+    g.rope_mc = false;
     g.head_dim = s.head_dim;
     if (g.n_embd % RAD_SCALE_GROUP != 0) {
         fprintf(stderr, "radiance: bailing_ktq: hidden_size %lld is not a multiple of 128\n",
@@ -1569,10 +1577,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * residual add into the next layer's norm (or final norm) across TP1, TP2, and TP4.
      * Steered layers close their residual in place before HcProject runs. */
     m.defer_add = ktq_fuse_on(KTQ_FUSE_ADDNORM) && rad_op_declared(b, "add_rmsnorm");
+    const rad_buf b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     auto is_steered = [&](int l) -> bool {
-        return m.b_proj_on && ctx->cvec && ctx->cvec->dir && ctx->cvec->scales &&
-               l > 0 && l < ctx->cvec->n_layers && l < g.n_layer &&
-               ctx->cvec->scales[(size_t)l] != 0.0f;
+        return m.b_proj_on && l < g.n_layer && HcProject::layer_active(ctx->cvec, l);
     };
 
     /* ---- Layer wires & declarations */
@@ -1647,7 +1654,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          /*add_out*/ !defer_here));
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec, m.b_proj_on,
-                                      m.b_x, 1));
+                                      m.b_x, 1, 0, b_row_gates));
     }
     RAD_ARCH_TRY(rad_kv_group_replicated(b, m.latent));
 
@@ -1711,12 +1718,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 const rad_weight ffn_w = lay.dense
                     ? lay.mlp.wt_gate_up.pf_weight()
                     : (lay.moe.sh_gu_ktq ? lay.moe.wt_sh_gu.pf_weight() : lay.moe.sh_gate_up.w);
+                const int64_t ffn_bytes = lay.dense
+                    ? lay.mlp.wt_gate_up.pf_bytes(kPrefetchBytes)
+                    : (lay.moe.sh_gu_ktq
+                           ? lay.moe.wt_sh_gu.pf_bytes(kPrefetchBytes)
+                           : std::min<int64_t>(kPrefetchBytes, 2 * mc.n_ff_shared * E * 2));
                 if (lay.mla) {
                     lay.attn.pf_w = ffn_w;
-                    lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, kPrefetchBytes);
+                    lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, ffn_bytes);
                 } else {
                     lay.kda.pf_w = ffn_w;
-                    lay.kda.op_pf = decl_prefetch(b, lay.kda.pf_w, kPrefetchBytes);
+                    lay.kda.op_pf = decl_prefetch(b, lay.kda.pf_w, ffn_bytes);
                 }
             }
             bool ffn_folded = false;
@@ -1736,13 +1748,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              lay.moe.ar_out_max_rows == 0 && g.wire_exact;
             }
             if (!ffn_folded) {
+                int64_t nx_bytes = kPrefetchBytes;
                 if (l + 1 < m.layers.size()) {
                     const Layer& nx = m.layers[l + 1];
                     lay.pf_next_w = nx.mla ? nx.attn.pf_weight() : nx.kda.pf_weight();
+                    nx_bytes = nx.mla ? nx.attn.pf_bytes(kPrefetchBytes)
+                                      : nx.kda.pf_bytes(kPrefetchBytes);
                 } else {
                     lay.pf_next_w = m.wt_head.pf_weight();
+                    nx_bytes = m.wt_head.pf_bytes(kPrefetchBytes);
                 }
-                lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
+                lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_bytes);
             }
         }
     }

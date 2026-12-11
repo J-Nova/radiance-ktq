@@ -95,6 +95,9 @@ struct AttnQsaKTQ {
     int64_t kv_first_rows = 0;
 
     rad_weight pf_o_weight() const { return trunk_i8 ? o_lin.w : wt_o.pf_weight(); }
+    int64_t pf_o_bytes(int64_t max_bytes) const {
+        return trunk_i8 ? max_bytes : wt_o.pf_bytes(max_bytes);
+    }
 
     int64_t qsa_reach(const RadBatch* batch) const {
         return (int64_t)batch->max_ctx_len + batch->max_q_len;
