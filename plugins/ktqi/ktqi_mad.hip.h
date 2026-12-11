@@ -100,6 +100,9 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
             if constexpr (R::JOIN) {   // run 0's second word is one of run 1's (madh picks it): three loads, not four
               if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
             }
+            if constexpr (R::JOIN3) {  // run 0's third word is one of run 1's: five loads, not six
+              if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
+            }
             W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
           }
       }
@@ -361,5 +364,5 @@ static int ktqi_mad_launch_frac(const KtqiGemm* a, int npw, void* stream) {
   if (m < 16) return ktqi_mad_launch_t<RateFrac<CB, 1>>(a, npw, stream);
   if (m < 64) return ktqi_mad_launch_t<RateFrac<CB, 0, true>>(a, npw, stream);   // KA 1..3: the runs share words
   if (m < 86) return ktqi_mad_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K4.125..K5.25: max_off0 <= 16 (NW=2)
-  return ktqi_mad_launch_t<RateFrac<CB, 2>>(a, npw, stream);
+  return ktqi_mad_launch_t<RateFrac<CB, 2, true>>(a, npw, stream);   // K5.375..K7.875: JOIN3 (5 loads/tile)
 }

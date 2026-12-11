@@ -239,9 +239,12 @@ __global__ __launch_bounds__(256) void rr_sort(KtqiRerankCall c) {
 }  // namespace
 
 extern "C" int ktqi_rerank_rotate_rows(const KtqiRerankCall* c, uint16_t* out, void* stream) {
-  if (!c || c->M < 1 || c->K % 128) return RAD_E_SHAPE;
-  hipLaunchKernelGGL(rr_rotate_only, dim3((unsigned)c->M), dim3(256), 0, (hipStream_t)stream, *c, out);
-  return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  if (!c || !out || c->M < 1 || c->K % 128) return RAD_E_SHAPE;
+  KtqiRerankCall arg = *c;
+  uint16_t* dst = out;
+  void* kargs[] = {&arg, &dst};
+  return hipLaunchKernel((const void*)rr_rotate_only, dim3((unsigned)c->M), dim3(256), kargs, 0,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
@@ -255,14 +258,20 @@ extern "C" int ktqi_launch_rerank(const KtqiRerankCall* c, void* stream) {
   if (lds > 65536) return RAD_E_SHAPE;
   const dim3 grid((unsigned)c->R, (unsigned)c->M);
   const bool use_chain = c->chain != 0 && c->M <= KTQI_CHAIN_MAX_M;
+  KtqiRerankCall arg = *c;
+  void* kargs[] = {&arg};
+  const void* score_fn = nullptr;
   switch (c->cb) {
   case KTQI_CB_MAD:
-    if (use_chain) hipLaunchKernelGGL((rr_score<KTQI_CB_MAD, r4dchain>), grid, dim3(256), lds, st, *c);
-    else hipLaunchKernelGGL((rr_score<KTQI_CB_MAD, R4dUnchained>), grid, dim3(256), lds, st, *c);
+    score_fn = use_chain ? (const void*)rr_score<KTQI_CB_MAD, r4dchain>
+                         : (const void*)rr_score<KTQI_CB_MAD, R4dUnchained>;
     break;
   default: return RAD_E_INVAL;
   }
-  if (use_chain) hipLaunchKernelGGL(rr_sort<r4dchain>, dim3((unsigned)c->M), dim3(256), 0, st, *c);
-  else hipLaunchKernelGGL(rr_sort<R4dUnchained>, dim3((unsigned)c->M), dim3(256), 0, st, *c);
-  return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  if (hipLaunchKernel(score_fn, grid, dim3(256), kargs, lds, st) != hipSuccess)
+    return RAD_E_DEVICE;
+  const void* sort_fn = use_chain ? (const void*)rr_sort<r4dchain>
+                                  : (const void*)rr_sort<R4dUnchained>;
+  return hipLaunchKernel(sort_fn, dim3((unsigned)c->M), dim3(256), kargs, 0, st) == hipSuccess
+             ? RAD_OK : RAD_E_DEVICE;
 }

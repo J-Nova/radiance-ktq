@@ -274,8 +274,15 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
           W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
         } else {                                                                     \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
-          _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
+          _Pragma("unroll") for (int x = 0; x < NW; x++) {                           \
+            if constexpr (R::JOIN) {                                                 \
+              if (r == 0 && x == 1) { W_[j][0][1] = 0u; continue; }                  \
+            }                                                                        \
+            if constexpr (R::JOIN3) {                                                \
+              if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
+            }                                                                        \
             W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
+          }                                                                          \
         }                                                                            \
       }                                                                              \
       _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
@@ -288,9 +295,16 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
       _Pragma("unroll") for (int j = 0; j < NPW; j++) {                                \
         const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                                 \
         _Pragma("unroll") for (int r = 0; r < 2; r++)                                \
-        _Pragma("unroll") for (int x = 0; x < NW; x++)                               \
+        _Pragma("unroll") for (int x = 0; x < NW; x++) {                             \
+          if constexpr (R::JOIN) {                                                   \
+            if (r == 0 && x == 1) { W_[j][0][1] = 0u; continue; }                    \
+          }                                                                          \
+          if constexpr (R::JOIN3) {                                                  \
+            if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                    \
+          }                                                                          \
           W_[j][r][x] = kAux ? __builtin_nontemporal_load((gu32)(tb_ + 4u * (unsigned)plan.woff[r][x])) \
                                    : *(gu32)(tb_ + 4u * (unsigned)plan.woff[r][x]);  \
+        }                                                                            \
       }                                                                              \
       _Pragma("unroll") for (int t = 0; t < MT; t++) {                                 \
         const unsigned char* ap_ = (const unsigned char*)abase + avo[t] + (unsigned)(ks) * 32u; \
@@ -583,8 +597,15 @@ static __device__ __forceinline__ void nt_pass_i8(const KtqiGemm& q, const Plane
 #pragma unroll
         for (int r = 0; r < 2; r++)
 #pragma unroll
-          for (int x = 0; x < NW; x++)
+          for (int x = 0; x < NW; x++) {
+            if constexpr (R::JOIN) {
+              if (r == 0 && x == 1) { W[j][0][1] = 0u; continue; }
+            }
+            if constexpr (R::JOIN3) {
+              if (r == 0 && x == 2) { W[j][0][2] = 0u; continue; }
+            }
             W[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * jbytes, so, kAux);
+          }
       }
     }
   };
@@ -874,7 +895,15 @@ __global__ void __launch_bounds__(256) ktqi_wdec_kernel(KtqiGemm q) {
 #pragma unroll
   for (int r = 0; r < 2; r++)
 #pragma unroll
-    for (int x = 0; x < NW; x++) wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
+    for (int x = 0; x < NW; x++) {
+      if constexpr (R::JOIN) {
+        if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+      }
+      if constexpr (R::JOIN3) {
+        if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+      }
+      wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
+    }
   ((v8h*)p.raw)[tile * WAVE32 + lane] = plan.decode(wd);
 }
 
@@ -1128,6 +1157,9 @@ static inline int nt_slab_mt(int64_t T) {
 #ifndef KTQI_DEC_PREP_MIN_WORK
 #define KTQI_DEC_PREP_MIN_WORK (1536LL * 1024)
 #endif
+#ifndef KTQI_DEC_PREP_MIN_WORK_CHAIN
+#define KTQI_DEC_PREP_MIN_WORK_CHAIN (768LL * 1024)
+#endif
 
 // The dense linear over one weight at rate policy R (any M, MT tiles past 16 rows, T2 from
 // KTQR4D_T2_MIN rows when the scratch holds the decoded chunk). The nt / wdec kernels take the KtqiGemm (the rate),
@@ -1163,8 +1195,9 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   const bool dot = !ktqi_pins[KTQI_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
   const bool use_chain = qa->chain != 0 && a->T <= KTQI_CHAIN_MAX_M;
   const int64_t pp = ktqi_pins[KTQI_PIN_DEC_PREP];
+  const int64_t prep_min = use_chain ? KTQI_DEC_PREP_MIN_WORK_CHAIN : KTQI_DEC_PREP_MIN_WORK;
   const bool pre1 = mt == 1 && npw == 2 &&
-                    (pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= KTQI_DEC_PREP_MIN_WORK));
+                    (pp == 2 || (pp != 1 && (long long)(a->y_cols / 128) * a->T * K >= prep_min));
   // INT8 VERIFY (nt.c sets q.i8): nt_pass_i8 over the rows quantised once (ktqi_nt_prep8_kernel), the grid as nt_pass's
   const bool i8 = qa->i8 && npw == 2 && rg == 1 && mt >= 2 && mt <= 4;
   if (qa->i8x && !i8) return RAD_E_SHAPE;   // a producer's int8 rows: no bf16 rows to fall back on
@@ -1252,6 +1285,7 @@ static int ktqi_launch_cb_frac(const KtqiGemm* a, int npw, void* stream) {
   const int m = a->m;
   if (m < 2 || m > 128 || m % 2 || m % 16 == 0) return RAD_E_DTYPE;
   if (m < 16) return ktqi_launch_t<RateFrac<CB, 1>>(a, npw, stream);
-  if (m < 86) return ktqi_launch_t<RateFrac<CB, 0>>(a, npw, stream);   // K1.125..K5.25: max_off0 <= 16 (NW=2)
-  return ktqi_launch_t<RateFrac<CB, 2>>(a, npw, stream);
+  if (m < 64) return ktqi_launch_t<RateFrac<CB, 0, true>>(a, npw, stream);   // K1.125..K3.875: JOIN (3 loads/tile)
+  if (m < 86) return ktqi_launch_t<RateFrac<CB, 0, false>>(a, npw, stream);  // K4.125..K5.25: 4 loads/tile
+  return ktqi_launch_t<RateFrac<CB, 2, true>>(a, npw, stream);               // K5.375..K7.875: JOIN3 (5 loads/tile)
 }
