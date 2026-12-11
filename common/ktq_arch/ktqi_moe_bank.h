@@ -49,6 +49,7 @@ struct KtqiMoeBank {
     std::vector<rad_weight> dn[3];
     rad_op                  op_gu = 0;
     rad_op                  op_dn = 0;
+    int                     ncls = 2;
 
     /* Inspect every local expert's two container encodings (`gate_up`/`up` and `down`).
      * `F_full` is the unsharded intermediate width stored in the container. `gid_fn(e)`
@@ -152,6 +153,7 @@ struct KtqiMoeBank {
         if (top_k < 1 || rows < 1 || world < 1 || D < 128 || F < 128) return RAD_E_INVAL;
         if (D % 128 || F % 128) return RAD_E_SHAPE;
 
+        ncls = 2;
         const int64_t half = n_local / 2;
         const int64_t gu_mult = ungated ? 1 : 2;
         const bool shard_w = !ep && world > 1;
@@ -266,6 +268,140 @@ struct KtqiMoeBank {
         return RAD_OK;
     }
 
+    /* Declare four-class (e mod 4) width-sharded weight plane views and _mod4 KTQ expert ops.
+     * Expert e gets intermediate columns [ff_lo4[e % 4], ff_hi4[e % 4]) (all multiples of 128). */
+    template <class GidFn>
+    int declare_mod4(RadBuilder* b, rad::arch::Names& nm, int l, int64_t n_local,
+                     int64_t top_k, int64_t rows, int64_t D, const int64_t ff_lo4[4],
+                     const int64_t ff_hi4[4], double swiglu_limit, const char* glu,
+                     GidFn&& gid_fn, rad_buf buf_in, rad_buf buf_sorted, rad_buf buf_eoff,
+                     rad_buf buf_h, rad_buf buf_edn) {
+        if (n_local < 4 || n_local % 4) {
+            std::fprintf(stderr,
+                         "radiance: layer %d slices %lld KTQ experts on this rank; the _mod4 ops "
+                         "take four equal class tables\n",
+                         l, (long long)n_local);
+            return RAD_E_INVAL;
+        }
+        if (!m[0] || !m[1] || !cb[0] || !cb[1] || std::strcmp(cb[0], cb[1]) != 0) {
+            std::fprintf(stderr,
+                         "radiance: layer %d's KTQ experts: encodings unknown or mismatched codebooks\n",
+                         l);
+            return RAD_E_DTYPE;
+        }
+        if (top_k < 1 || rows < 1 || D < 128 || D % 128) return RAD_E_SHAPE;
+        int64_t wq[4] = { 0, 0, 0, 0 };
+        for (int q = 0; q < 4; ++q) {
+            wq[q] = ff_hi4[q] - ff_lo4[q];
+            if (ff_lo4[q] < 0 || wq[q] < 128 || (ff_lo4[q] % 128) || (wq[q] % 128)) return RAD_E_SHAPE;
+        }
+
+        ncls = 4;
+        const int64_t per = n_local / 4;
+        static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
+        static const char* const dn_role[3] = { "record", "suh", "svh" };
+
+        for (int proj = 0; proj < 2; ++proj) {
+            const int np = proj == 0 ? 4 : 3;
+            const char* stem = proj == 0 ? "ffn_gate_up_exps" : "ffn_down_exps";
+            for (int p = 0; p < np; ++p) {
+                const char* role = proj == 0 ? gu_role[p] : dn_role[p];
+                const bool rec = p == 0;
+                const bool per_row = std::strcmp(role, "svh") == 0;
+                const bool cut = proj == 0 ? (rec || per_row) : !per_row;
+                const int shard = !cut ? RAD_SHARD_NONE : (proj == 0 ? RAD_SHARD_ROW : RAD_SHARD_COL);
+                std::vector<rad_weight>& run = proj == 0 ? gu[p] : dn[p];
+                run.clear();
+                run.reserve((size_t)n_local);
+                for (int q = 0; q < 4; ++q) {
+                    const int64_t R = proj == 0 ? 2 * wq[q] : D;
+                    const int64_t C = proj == 0 ? D : wq[q];
+                    const int64_t r_dim = rec ? R / 16 : per_row ? R : 1;
+                    const int64_t c_dim = rec ? ktqi_row_words(C, m[proj]) : per_row ? 1 : C;
+                    const int64_t parts[2] = { rec ? wq[q] / 16 : wq[q], rec ? wq[q] / 16 : wq[q] };
+                    const bool stacked = cut && proj == 0;
+                    const int64_t sp_lo = !cut ? 0
+                                        : proj == 0 ? (rec ? ff_lo4[q] / 16 : ff_lo4[q])
+                                                    : (rec ? ktqi_row_words(ff_lo4[q], m[1]) : ff_lo4[q]);
+                    const int64_t sp_hi = !cut ? 0
+                                        : proj == 0 ? (rec ? ff_hi4[q] / 16 : ff_hi4[q])
+                                                    : (rec ? ktqi_row_words(ff_hi4[q], m[1]) : ff_hi4[q]);
+                    for (int64_t e = q; e < n_local; e += 4) {
+                        const long long ge = (long long)gid_fn(e);
+                        const std::string weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
+                        const rad_weight h = rad::arch::decl_view(
+                            b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role),
+                            weight.c_str(), role, rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16,
+                            { r_dim, c_dim }, RAD_ACCESS_CONDITIONAL, shard,
+                            rad::arch::grp_expert_slot(l, (int)e, proj),
+                            stacked ? parts : nullptr, stacked ? 2 : 0);
+                        if (!h) return RAD_E_INVAL;
+                        if (cut) {
+                            const int rc = rad_weight_shard_span(b, h, sp_lo, sp_hi);
+                            if (rc != RAD_OK) return rc;
+                        }
+                        run.push_back(h);
+                    }
+                }
+            }
+        }
+
+        std::vector<rad_weight> tab;
+        const auto tables = [&](bool first_proj) {
+            tab.clear();
+            const int n_t = first_proj ? 5 : 3;
+            for (int q = 0; q < 4; ++q) {
+                for (int t = 0; t < n_t; ++t) {
+                    const std::vector<rad_weight>& run =
+                        first_proj ? (t < 4 ? gu[t] : dn[1]) : dn[t];
+                    for (int64_t i = 0; i < per; ++i)
+                        tab.push_back(run[(size_t)(q * per + i)]);
+                }
+            }
+        };
+
+        tables(true);
+        std::vector<RadParam> gp = {
+            RAD_RANGE("M", 1, rows), RAD_INT("N", 2 * wq[0]), RAD_INT("K", D),
+            RAD_INT("n_expert", n_local), RAD_INT("top_k", top_k),
+            RAD_STR("dtype", rate[0]), RAD_STR("codebook", cb[0]),
+            RAD_INT("N_1", 2 * wq[1]), RAD_INT("K_1", D),
+            RAD_INT("N_2", 2 * wq[2]), RAD_INT("K_2", D),
+            RAD_INT("N_3", 2 * wq[3]), RAD_INT("K_3", D),
+            RAD_INT("h_rot", 1), RAD_INT("a_rot", 0)
+        };
+        if (swiglu_limit > 0.0) gp.push_back(RAD_F64("limit", swiglu_limit));
+        if (glu && *glu) gp.push_back(RAD_STR("glu", glu));
+        op_gu = rad::arch::rw(
+            b, rad_decl_op(b, KTQI_OP_MOE_GU4, gp.data(), (int)gp.size(),
+                           tab.data(), (int)tab.size()),
+            { buf_in, buf_sorted, buf_eoff }, { buf_h });
+
+        tables(false);
+        std::vector<RadParam> dp = {
+            RAD_RANGE("M", 1, rows), RAD_INT("N", D), RAD_INT("K", wq[0]),
+            RAD_INT("n_expert", n_local), RAD_INT("top_k", top_k),
+            RAD_STR("dtype", rate[1]), RAD_STR("codebook", cb[1]),
+            RAD_INT("N_1", D), RAD_INT("K_1", wq[1]),
+            RAD_INT("N_2", D), RAD_INT("K_2", wq[2]),
+            RAD_INT("N_3", D), RAD_INT("K_3", wq[3]),
+            RAD_INT("h_rot", 1)
+        };
+        op_dn = rad::arch::rw(
+            b, rad_decl_op(b, KTQI_OP_MOE_DN4, dp.data(), (int)dp.size(),
+                           tab.data(), (int)tab.size()),
+            { buf_h, buf_sorted, buf_eoff }, { buf_edn });
+        if (!op_gu || !op_dn) return RAD_E_INVAL;
+
+        rad_note(b, "layer %d: KTQ experts gate_up k%s / down k%s (%s) as %s / %s, a slice of each of %lld: "
+                    "columns [%lld, %lld) [%lld, %lld) [%lld, %lld) [%lld, %lld) of experts mod 4, swiglu limit %g",
+                 l, rate[0], rate[1], cb[0], KTQI_OP_MOE_GU4, KTQI_OP_MOE_DN4, (long long)n_local,
+                 (long long)ff_lo4[0], (long long)ff_hi4[0], (long long)ff_lo4[1], (long long)ff_hi4[1],
+                 (long long)ff_lo4[2], (long long)ff_hi4[2], (long long)ff_lo4[3], (long long)ff_hi4[3],
+                 swiglu_limit);
+        return RAD_OK;
+    }
+
     /* Optional fused down + deterministic int32 fixed-point gather + shared/HyperConn write op
      * (`moe_ktq_down_gather`). Reuses the parity-ordered `dn[0..2]` tables declared above. */
     rad_op declare_down_gather(RadBuilder* b, int64_t n_local, int64_t top_k, int64_t rows,
@@ -275,7 +411,7 @@ struct KtqiMoeBank {
                                rad_buf buf_inj, rad_buf buf_hc_h) const {
         const char* env = std::getenv("RADIANCE_KTQ_DOWN_GATHER");
         if (env && env[0] == '0' && !env[1]) return 0;
-        if (!rad_op_declared(b, KTQI_OP_MOE_DNG) || n_local < 2 || n_local % 2) return 0;
+        if (ncls != 2 || !rad_op_declared(b, KTQI_OP_MOE_DNG) || n_local < 2 || n_local % 2) return 0;
         if (dn[0].empty() || dn[1].empty() || dn[2].empty()) return 0;
         const int64_t half = n_local / 2;
         std::vector<rad_weight> tab;
@@ -333,6 +469,10 @@ struct KtqiMoeBank {
 
     void issue(RadCtx* c, rad_op op_h, int op, int64_t n_local, int64_t top_k, int64_t rows,
                RadOperand in, rad_buf buf_sorted, rad_buf buf_eoff, RadOperand out) const {
+        if (ncls == 4) {
+            if (op == KTQI_MOE_GATE_UP) op = KTQI_MOE_GATE_UP4;
+            else if (op == KTQI_MOE_DOWN) op = KTQI_MOE_DOWN4;
+        }
         const KtqiMoePos* pos = ktqi_moe_positions(op);
         if (!pos) return;
         const KtqiMoePos& at = *pos;
@@ -341,25 +481,28 @@ struct KtqiMoeBank {
         static const int slot_up[4] = { KTQI_MP_RECORD, KTQI_MP_SUH,
                                         KTQI_MP_SVH, KTQI_MP_DN_SUH };
         static const int slot_dn[3] = { KTQI_MP_RECORD, KTQI_MP_SUH, KTQI_MP_SVH };
-        const bool gate_up = op == KTQI_MOE_GATE_UP;
+        const bool gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;
         const bool is_up = op == KTQI_MOE_UP;
         const int n_tabs = gate_up ? 5 : is_up ? 4 : 3;
         const int* slots = gate_up ? slot_gu : is_up ? slot_up : slot_dn;
-        const int64_t half = n_local / 2;
-        RadOperand opd[KTQI_GU_N_OPD];
-        static_assert((int)KTQI_GU_N_OPD >= (int)KTQI_UP_N_OPD &&
-                      (int)KTQI_GU_N_OPD >= (int)KTQI_DN_N_OPD,
+        const int nc = ncls;
+        const int64_t stride = n_local / nc;
+        RadOperand opd[KTQI_GU4_N_OPD];
+        static_assert((int)KTQI_GU4_N_OPD >= (int)KTQI_GU_N_OPD &&
+                      (int)KTQI_GU4_N_OPD >= (int)KTQI_DN4_N_OPD &&
+                      (int)KTQI_GU4_N_OPD >= (int)KTQI_UP_N_OPD &&
+                      (int)KTQI_GU4_N_OPD >= (int)KTQI_DN_N_OPD,
                       "opd buffer must hold every MoE KTQI op");
         for (RadOperand& o : opd) o = RAD_NONE;
         opd[at.x] = in;
         opd[at.sorted] = rad::arch::brows(buf_sorted, rows * top_k);
         opd[at.offset] = rad::arch::brows(buf_eoff, n_local + 1);
         opd[at.y] = out;
-        for (int q = 0; q < 2; ++q) {
+        for (int q = 0; q < nc; ++q) {
             for (int t = 0; t < n_tabs; ++t) {
                 const std::vector<rad_weight>& run =
                     (gate_up || is_up) ? (t < n_tabs - 1 ? gu[t] : dn[1]) : dn[t];
-                opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
+                opd[at.plane[q][slots[t]]] = RAD_WTAB(run[(size_t)(q * stride)], stride);
             }
         }
         rad_issue(c, op_h, opd, at.n_opd, rows);

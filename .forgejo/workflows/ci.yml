@@ -189,7 +189,7 @@ jobs:
         if: matrix.run_extra == 'true'
         run: |
           export CCACHE_DIR=/tmp/ccache-${{ matrix.name }}
-          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS; do
+          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
             echo "=== Isolated HIP=OFF build: KTQ_BUILD_${p}=ON ==="
             PB="/tmp/build-only-${p}"
             rm -rf "$PB"
@@ -212,6 +212,7 @@ jobs:
               -DKTQ_BUILD_RICURSIVE=OFF \
               -DKTQ_BUILD_QWEN4=OFF \
               -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
+              -DKTQ_BUILD_DEEPSEEK41=OFF \
               "-DKTQ_BUILD_${p}=ON"
             cmake --build "$PB" -j"$(nproc)"
             ctest --test-dir "$PB" -L host -E '^(ktq_tools_unit_test|bailing_ktq_test|nemotronh_ktq_test)$' --output-on-failure -j"$(nproc)"
