@@ -781,11 +781,11 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                          : (qgr == RAD_SCALE_GROUP && (g.n_embd % 4) == 0);
         if (!std::strcmp(g.dtype, "bf16") && group_ok && (cfg.act_i8 || g.wadd == 0.0f) &&
             rad_op_declared(b, cnop)) {
-            const rad_op h = RAD_OP(b, cnop,
-                                    RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
-                                               RAD_F64("eps", g.eps), RAD_INT("group", qgr),
-                                               RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
-                                    RAD_WEIGHTS(w_hnorm));
+            const rad_op h = RAD_OP_OPT(b, cnop,
+                                        RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                                                   RAD_F64("eps", g.eps), RAD_INT("group", qgr),
+                                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                                        RAD_WEIGHTS(w_hnorm));
             if (h && rad_op_resolved(b, h)) op_cnorm_q = rw(b, h, {w.c}, {w.cq, w.cs});
         }
     }
@@ -809,7 +809,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             is_plain_i8h(nm.f("dflash.blk.%d.attn_k.weight", i)) &&
             is_plain_i8h(nm.f("dflash.blk.%d.attn_v.weight", i))) {
             const int64_t chi = crows < kMultiMaxM ? crows : kMultiMaxM;
-            const rad_op hm = RAD_OP(
+            const rad_op hm = RAD_OP_OPT(
                 b, "gemm_nt_q_multi",
                 RAD_PARAMS(RAD_RANGE("M", 1, chi), RAD_INT("K", g.n_embd),
                            RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
@@ -851,20 +851,20 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qff = dflash_decl_quant(b, qop, qrows, g.n_ff,   qgr, g.dtype, w.ffn,  w.ffq, w.ffs);
     if (cfg.act_i8 && (qgr == 128 || qgr == 256) && !std::strcmp(g.dtype, "bf16") &&
         g.n_ff % qgr == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
-        const rad_op o = RAD_OP(b, "gated_had_quant_i8g",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
-                                           RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
-                                           RAD_STR("act", "silu")),
-                                RAD_NOWEIGHTS);
+        const rad_op o = RAD_OP_OPT(b, "gated_had_quant_i8g",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
+                                               RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
+                                               RAD_STR("act", "silu")),
+                                    RAD_NOWEIGHTS);
         if (o && rad_op_resolved(b, o))
             op_act_q = rw(b, o, {w.gate_up}, {w.ffq, w.ffs});
     } else if (!cfg.act_i8 && qgr == RAD_SCALE_GROUP && !std::strcmp(g.dtype, "bf16") &&
                (g.n_ff % 4) == 0 && rad_op_declared(b, "gated_quant_fp8")) {
-        const rad_op o = RAD_OP(b, "gated_quant_fp8",
-                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
-                                           RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
-                                           RAD_STR("act", "silu")),
-                                RAD_NOWEIGHTS);
+        const rad_op o = RAD_OP_OPT(b, "gated_quant_fp8",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
+                                               RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
+                                               RAD_STR("act", "silu")),
+                                    RAD_NOWEIGHTS);
         if (o && rad_op_resolved(b, o))
             op_act_q = rw(b, o, {w.gate_up}, {w.ffq, w.ffs});
     }
@@ -887,7 +887,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             is_plain_i8h(nm.f("dflash.blk.%d.attn_k.weight", i)) &&
             is_plain_i8h(nm.f("dflash.blk.%d.attn_v.weight", i))) {
             const int64_t qhi = qrows < kMultiMaxM ? qrows : kMultiMaxM;
-            const rad_op hm = RAD_OP(
+            const rad_op hm = RAD_OP_OPT(
                 b, "gemm_nt_q_multi",
                 RAD_PARAMS(RAD_RANGE("M", 1, qhi), RAD_INT("K", g.n_embd),
                            RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
@@ -1009,7 +1009,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                     RAD_STR("kv_dtype", g.kv_dtype), RAD_INT("rotary_dim", 0),
                 };
                 const rad_weight ws[2] = { wq, wk };
-                return rad_decl_op(b, "qkv_norm_rope_kv_store", ps, no_rope ? 14 : 13, ws, 2);
+                return rad_decl_op_optional(b, "qkv_norm_rope_kv_store", ps, no_rope ? 14 : 13, ws, 2);
             };
             for (int64_t l = 0; l < g.n_layer; ++l) {
                 const int i = (int)l;
@@ -1053,11 +1053,11 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * otherwise. */
     if (cfg.fuse_addnorm && rad_op_declared(b, "add_rmsnorm")) {
         auto an = [&](rad_weight wt) -> rad_op {
-            const rad_op h = RAD_OP(b, "add_rmsnorm",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_embd),
-                                               RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
-                                               RAD_STR("dtype", g.dtype)),
-                                    RAD_WEIGHTS(wt));
+            const rad_op h = RAD_OP_OPT(b, "add_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_embd),
+                                                   RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                                   RAD_STR("dtype", g.dtype)),
+                                        RAD_WEIGHTS(wt));
             return h && rad_op_resolved(b, h) ? rw(b, h, {w.x, w.h2}, {w.x, w.h}) : (rad_op)0;
         };
         bool all = true;
@@ -1105,16 +1105,16 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const bool cq_grp_ok = cfg.act_i8 ? (qgr == 128 || qgr == 256) : (qgr == RAD_SCALE_GROUP);
         if (conv_shape_ok && cq_grp_ok && (g.n_embd % qgr) == 0 && rad_op_declared(b, cq_op)) {
             auto decl_cq = [&](int64_t bsz, rad_weight base_w) -> rad_op {
-                const rad_op h = RAD_OP(b, cq_op,
-                                        RAD_PARAMS(RAD_RANGE("T", 1, qrows),
-                                                   RAD_INT("hidden_size", g.n_embd),
-                                                   RAD_INT("taps", cfg.taps),
-                                                   RAD_INT("group_size", cfg.group),
-                                                   RAD_INT("NG", NG),
-                                                   RAD_INT("block_size", bsz),
-                                                   RAD_INT("group", qgr),
-                                                   RAD_STR("dtype", g.dtype)),
-                                        RAD_WEIGHTS(base_w));
+                const rad_op h = RAD_OP_OPT(b, cq_op,
+                                            RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                                       RAD_INT("hidden_size", g.n_embd),
+                                                       RAD_INT("taps", cfg.taps),
+                                                       RAD_INT("group_size", cfg.group),
+                                                       RAD_INT("NG", NG),
+                                                       RAD_INT("block_size", bsz),
+                                                       RAD_INT("group", qgr),
+                                                       RAD_STR("dtype", g.dtype)),
+                                            RAD_WEIGHTS(base_w));
                 return h && rad_op_resolved(b, h)
                     ? rw(b, h, {w.h, w.h2, w.coef}, {w.h2q, w.h2s})
                     : (rad_op)0;
@@ -1142,29 +1142,29 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             auto decl_can = [&](int64_t bsz, rad_weight base_w, rad_weight norm_w,
                                 double mult) -> rad_op {
                 const rad_op h = (mult != 1.0)
-                    ? RAD_OP(b, "dflash_conv_add_rmsnorm",
-                             RAD_PARAMS(RAD_RANGE("T", 1, qrows),
-                                        RAD_INT("hidden_size", g.n_embd),
-                                        RAD_INT("taps", cfg.taps),
-                                        RAD_INT("group_size", cfg.group),
-                                        RAD_INT("NG", NG),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_F64("eps", g.eps),
-                                        RAD_STR("dtype", g.dtype),
-                                        RAD_F64("wadd", g.wadd),
-                                        RAD_F64("mult", mult)),
-                             RAD_WEIGHTS(base_w, norm_w))
-                    : RAD_OP(b, "dflash_conv_add_rmsnorm",
-                             RAD_PARAMS(RAD_RANGE("T", 1, qrows),
-                                        RAD_INT("hidden_size", g.n_embd),
-                                        RAD_INT("taps", cfg.taps),
-                                        RAD_INT("group_size", cfg.group),
-                                        RAD_INT("NG", NG),
-                                        RAD_INT("block_size", bsz),
-                                        RAD_F64("eps", g.eps),
-                                        RAD_STR("dtype", g.dtype),
-                                        RAD_F64("wadd", g.wadd)),
-                             RAD_WEIGHTS(base_w, norm_w));
+                    ? RAD_OP_OPT(b, "dflash_conv_add_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                            RAD_INT("hidden_size", g.n_embd),
+                                            RAD_INT("taps", cfg.taps),
+                                            RAD_INT("group_size", cfg.group),
+                                            RAD_INT("NG", NG),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_F64("eps", g.eps),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_F64("wadd", g.wadd),
+                                            RAD_F64("mult", mult)),
+                                 RAD_WEIGHTS(base_w, norm_w))
+                    : RAD_OP_OPT(b, "dflash_conv_add_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                            RAD_INT("hidden_size", g.n_embd),
+                                            RAD_INT("taps", cfg.taps),
+                                            RAD_INT("group_size", cfg.group),
+                                            RAD_INT("NG", NG),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_F64("eps", g.eps),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_F64("wadd", g.wadd)),
+                                 RAD_WEIGHTS(base_w, norm_w));
                 return h && rad_op_resolved(b, h)
                     ? rw(b, h, {w.h, w.coef, w.x}, {w.x, w.h2})
                     : (rad_op)0;

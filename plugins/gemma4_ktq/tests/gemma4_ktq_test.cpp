@@ -2410,7 +2410,34 @@ void test_dflash2_draft_coupling() {
             assert(rc == RAD_E_UNSUPPORTED && has(err, "--draft-coupling on"));
         }
     }
-    printf("  -> OK (DFlash2 coupled declare/step, --draft-tree override, missing op, and bounds refusals)\n");
+    /* 4. Optional DFlash2 fused probes (such as 4-tap-only dflash_conv_quant_fp8 refused on 2-tap
+     *    models) must use RAD_OP_OPT so refusal leaves zero non-optional unresolved device bands
+     *    and falls back to unfused dflash_conv cleanly. */
+    {
+        fill_container(0, 12, 64);
+        Df2Meta dfm("8", "256", "16");
+        RadBuilder b;
+        b.refuse.insert("dflash_conv_quant_fp8");
+        b.refuse.insert("dflash_conv_had_quant_i8g");
+        b.refuse.insert("dflash_conv_add_rmsnorm");
+        b.refuse.insert("add_rmsnorm");
+        b.refuse.insert("qkv_norm_rope_kv_store");
+        b.refuse.insert("rmsnorm_quant_fp8");
+        b.refuse.insert("gated_quant_fp8");
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        assert(gemma4_ktq::declare(&b, &dfm.m, &ctx) == RAD_OK);
+        bool saw_refused_conv = false;
+        for (const RecOp& r : b.ops) {
+            if (!r.resolved) {
+                assert(r.optional);
+                if (r.op == "dflash_conv_quant_fp8" || r.op == "dflash_conv_add_rmsnorm")
+                    saw_refused_conv = true;
+            }
+        }
+        assert(saw_refused_conv);
+        assert(count_op(b, "dflash_conv") > 0);
+    }
+    printf("  -> OK (DFlash2 coupled declare/step, --draft-tree override, missing op, bounds, and RAD_OP_OPT fallback)\n");
 }
 
 void test_draft_coupling_refused_on_assistant_and_dflash1() {

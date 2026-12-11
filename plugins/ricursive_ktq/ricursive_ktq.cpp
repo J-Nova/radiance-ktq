@@ -530,7 +530,7 @@ struct AttnRicursive {
                 RAD_STR("kv_dtype", g.kv_dtype), RAD_INT("rotary_dim", 0),
             };
             const rad_weight ws[2] = { w_qn, w_kn };
-            const rad_op o = rad_decl_op(b, "qkv_norm_rope_kv_store", ps, full ? 14 : 13, ws, 2);
+            const rad_op o = rad_decl_op_optional(b, "qkv_norm_rope_kv_store", ps, full ? 14 : 13, ws, 2);
             if (o && rad_op_resolved(b, o))
                 op_qkr_store = rw(b, o, { w.q, w.k, w.v }, { w.q, w.k });
         }

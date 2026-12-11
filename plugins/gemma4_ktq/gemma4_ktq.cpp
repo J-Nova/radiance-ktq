@@ -949,7 +949,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
      * since its block_size comes off the resolved attention kernel (rad_kv_block_size), and
      * issued in place of op_qnr and op_kv. */
     if (op_qnr && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
-        op_qnr_kv = RAD_OP(b, "qkv_norm_rope_kv_store",
+        op_qnr_kv = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cls.head_dim),
                                  RAD_INT("n_head", cls.n_head), RAD_INT("n_head_kv", cls.n_head_kv),
                                  RAD_F64("theta", cls.theta), RAD_F64("eps", g.eps),
