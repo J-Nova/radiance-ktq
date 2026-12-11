@@ -685,11 +685,11 @@ struct MoeQKTQ {
               const int32_t* split_tok = nullptr, const SideOps* side = nullptr) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
-    bool ar_folded(int64_t T, int64_t rows) const {
-        const int64_t n = ar_out_take != kArOutNorm ? T : rows;
-        if (!ar_taken(g, n, ar_out, ar_out_take)) return false;
-        if (ar_out_min_rows > 0 && n < ar_out_min_rows) return false;
-        if (ar_out_max_rows > 0 && n > ar_out_max_rows) return false;
+    bool ar_folded(int64_t T, int64_t /*rows*/) const {
+        /* A consumer that folds the all-reduce runs once for the whole step, deciding on T. */
+        if (!ar_taken(g, T, ar_out, ar_out_take)) return false;
+        if (ar_out_min_rows > 0 && T < ar_out_min_rows) return false;
+        if (ar_out_max_rows > 0 && T > ar_out_max_rows) return false;
         return true;
     }
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -875,6 +875,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            int ar_in, bool ar_out_) {
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
+    if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
     if (c.n_group > 1) c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
@@ -2445,7 +2446,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         else
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
-    const bool do_dng = use_dn_gather(T);
+    const bool do_dng = use_dn_gather(rows);
     const bool sh_dn_first = shared && ((T >= sh_down_first_lo && T <= sh_down_first_hi) || (do_dng && gfold));
     if (sh_dn_first) issue_sh_dn();
     const bool side_dn_first = side && T >= sh_down_first_lo && T <= sh_down_first_hi;
