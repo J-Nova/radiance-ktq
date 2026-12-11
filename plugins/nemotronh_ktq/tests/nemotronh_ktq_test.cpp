@@ -1733,8 +1733,8 @@ void test_moe_router_fuse_inv_and_sideops() {
         {
             auto kck = rad_fake::kit(b, {}, { 128 }, 0);
             int32_t ck_cu[3] = { 0, 64, 128 };
-            kck.b.ckpt_cut = 64;
-            kck.b.ckpt_cu = ck_cu;
+            kck->b.ckpt_cut = 64;
+            kck->b.ckpt_cu = ck_cu;
             auto vck = rad_fake::run_passes(b, nemotronh_ktq::step, { kck.get() }, 0, world);
             CHECK_PASSES(b, vck);
             const auto opsck = rad_fake::issued_ops(b, *vck[0]);

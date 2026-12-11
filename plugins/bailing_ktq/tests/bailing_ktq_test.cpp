@@ -3105,8 +3105,8 @@ void test_prefill_hardening() {
         auto mix   = rad_fake::kit(b, { 1 }, { 16 }, 32);
         auto preck = rad_fake::kit(b, {}, { 64 }, 0);
         int32_t ck_cu[3] = { 0, 32, 64 };
-        preck.b.ckpt_cut = 32;
-        preck.b.ckpt_cu = ck_cu;
+        preck->b.ckpt_cut = 32;
+        preck->b.ckpt_cu = ck_cu;
         auto v = rad_fake::run_passes(b, bailing_ktq::step,
                                       { dc4s.get(), dc5s.get(), mix.get(), preck.get() }, 0, 2);
         CHECK_PASSES(b, v);

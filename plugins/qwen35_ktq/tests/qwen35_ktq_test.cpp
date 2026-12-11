@@ -954,8 +954,8 @@ void test_fuse() {
         /* Mid-chunk checkpoint snapshot (ckpt_snap_ok): splits the 3 GDN layers at ckpt_cut and snaps state + conv. */
         auto pre_ck = kit(b, {}, { 512 });
         int32_t ck_cu[3] = { 0, 256, 512 };
-        pre_ck.b.ckpt_cut = 256;
-        pre_ck.b.ckpt_cu = ck_cu;
+        pre_ck->b.ckpt_cut = 256;
+        pre_ck->b.ckpt_cu = ck_cu;
         const auto vc = run_passes(b, qwen35_ktq::step, { pre_ck.get() });
         assert(steps_ok(vc) && report_lint(lint_step(b, view(vc))) == 0);
         assert(vc[0]->snaps.size() == 6);
