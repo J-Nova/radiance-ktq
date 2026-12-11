@@ -9,7 +9,8 @@ Claims `("deepseek41", "ktq")` and `("deepseek41", "exl3")` with `RAD_ARCH_CLAIM
 - **KTQ 4-class `_mod4` ETP (`RADIANCE_DS41_ETP=1`)**: wires DeepSeek-V4.1-Flash's 512 routed experts (`ff_exp = 512` at TP8) through `MoeQKTQ` / `KtqiMoeBank` using `moe_ktq_gate_up_mod4` / `moe_ktq_down_mod4` across 4 expert classes (`e % 4`), avoiding the 2-class rounding imbalance at TP8.
 - **Mixed GGUF + KTQ containers**: ships minimal MIT-attributed GGML plane recognition (`RAD_ARCH_HAVE_GGML=1`, see `NOTICE` and `LICENSES/MIT-ggml.txt`) so mixed containers (`q8_0` trunk, `iq4_nl` Engram table, KTQ routed experts, BF16 vision tower) run directly on stock Radiance.
 - **Native `mxfp4a8` DSpark drafter (`blk.40`)**: sets `allow_mxfp4 = 1`, allocates FP8 activation planes (`d.act.q/s`, `mw.eff.q/s`), and issues `quant_act_fp8` ahead of DSpark MoE so stock Radiance's native `mxfp4a8` kernel serves the MXFP4 drafter cleanly on BF16-trunk containers.
-- **Activation-arena lending fix**: declares `L.e_gather` with `RAD_RANGE("M", 1, T)` so Radiance's 256-token (`~808 MiB/card`) and 1024-token (`~514 MiB/card`) arena lending levels declare cleanly without `RAD_E_INVAL`.
+- **Activation-arena lending fix**: declares `L.e_gather` with `RAD_RANGE("numel", ...)` so Radiance's 256-token (`~808 MiB/card`) and 1024-token (`~514 MiB/card`) arena lending levels declare cleanly without `RAD_E_INVAL`.
+- **Radiance v2.9.0 parity (`#999`, `#1000`)**: includes per-row compressor op bounds (`PinRows`, `ceil(T / r) + S` work items) and schedules fused window-key norm (`kv_f`) after `q_b` so it overlaps with `q_b` instead of stalling it.
 - **ABI 50 optional fusion probing**: all optional fusions (`fused()`, `router_scored_topk_scatter`) use `rad_decl_op_optional` so unsupported backends fall back cleanly without recording unresolved device bands.
 
 ## Measured on 8x Radeon AI PRO R9700 (TP8, Radiance v2.8.0 + `ktq-2.8.0-r0.6.5`)
