@@ -1738,7 +1738,7 @@ void test_moe_router_fuse_inv_and_sideops() {
             auto vck = rad_fake::run_passes(b, nemotronh_ktq::step, { kck.get() }, 0, world);
             CHECK_PASSES(b, vck);
             const auto opsck = rad_fake::issued_ops(b, *vck[0]);
-            const int n_mamba_prefill = rad_fake::count_issued(opsck, "mamba2_prefill");
+            const int n_mamba_prefill = rad_fake::count_issued(opsck, "ssd_update");
             assert(n_mamba_prefill > 0 && (n_mamba_prefill % 2) == 0);
             assert((int)vck[0]->snaps.size() == n_mamba_prefill);
         }

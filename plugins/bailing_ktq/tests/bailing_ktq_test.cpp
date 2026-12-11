@@ -3115,7 +3115,7 @@ void test_prefill_hardening() {
         assert(count_issued(b, v[2].get(), "prefetch") == 0);
         assert(v[2]->snaps.empty());
         assert(v[3]->snaps.size() == 70);  /* 35 KDA layers * (state + history) */
-        assert(count_issued(b, v[3].get(), "kda_prefill") == 70);
+        assert(count_issued(b, v[3].get(), "kda_update") == 70);
     }
     reg_ling_ktqi(42, true, true);
 }

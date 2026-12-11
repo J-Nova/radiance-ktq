@@ -959,7 +959,7 @@ void test_fuse() {
         const auto vc = run_passes(b, qwen35_ktq::step, { pre_ck.get() });
         assert(steps_ok(vc) && report_lint(lint_step(b, view(vc))) == 0);
         assert(vc[0]->snaps.size() == 6);
-        assert(nis(b, *vc[0], "gdn_conv_prep") == 6 && nis(b, *vc[0], "gdn_scan") == 6);
+        assert(nis(b, *vc[0], "gdn_conv_prep") == 6 && nis(b, *vc[0], "gdn_chunk_scan") == 6);
         const auto vm = run_passes(b, qwen35_ktq::step, { mix.get() });
         assert(steps_ok(vm) && report_lint(lint_step(b, view(vm))) == 0);
         assert(nis(b, *vm[0], "gdn_conv_recurrent_update") == 3 && nis(b, *vm[0], "gdn_conv_prep") == 3);
