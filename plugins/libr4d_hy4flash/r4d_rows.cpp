@@ -1908,14 +1908,8 @@ static const RadConstraint cEngramGateIhcAttn[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("n", 8), C_LE("n", 16384), C_DIV("n", 8),
     C_GE("hc", 2), C_LE("hc", 8), C_GE("rows", 2), C_LE("rows", 16), C_IN("dtype", "bf16")
 };
-static const RadConstraint cDsaPool[] = { C_GE("M", 1), C_EQ("n", 128), C_EQ("ratio", 4),
-                                          C_IN("dtype", "bf16") };
 static const RadConstraint cDsaQuery[] = { C_GE("M", 1), C_LE("M", 2147483644), C_EQ("n", 128),
                                            C_IN("dtype", "bf16") };
-static const RadConstraint cDsaScore[] = {
-    C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 32),
-    C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
-};
 static const RadConstraint cDsaScore16[] = {
     C_GE("M", 1),      C_LE("M", 65535), C_EQ("n", 128),           C_EQ("heads", 16),
     C_GE("blocks", 1), C_GE("seqs", 1),  C_IN("dtype", "fp8_e4m3")
@@ -2936,11 +2930,6 @@ static const RadKernelInfo kKernels[] = {
    nullptr, nullptr, r4d_rad_scale, nullptr, nullptr, nullptr,
    r4d_shape_scale },
 
-{ "dsa_score_fp8", "dsa_score", "attn", "32-head FP8 WMMA index scoring over paged keys",
-  "n=128, heads=32; ragged sequences and pitched tensors", "E4M3 codes, f32 scales and gates",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaScore), NOTUNE,
-  nullptr, nullptr, r4d_rad_dsa_score, nullptr, nullptr, nullptr,
-  r4d_shape_dsa_score },
 { "dsa_score_fp8_h16", "dsa_score", "attn", "16-head FP8 WMMA index scoring over paged keys (Hy4-flash)",
   "n=128, heads=16; ragged sequences and pitched tensors", "E4M3 codes, f32 scales and gates",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaScore16), NOTUNE,
@@ -2975,21 +2964,14 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnSelSink), ROW(tMlaSink), nullptr,
   nullptr, nullptr, r4d_rad_mla_attn_sel_sink, r4d_rad_mla_attn_sel_sink_scratch, nullptr,
   nullptr, r4d_shape_mla_attn_sel_sink },
-{ "dsa_query_fp8", "dsa_query", "attn", "normalized index queries in wave-local registers",
-  "n=128; flattened heads and pitched rows", "bf16 input, E4M3 codes and power-of-two f32 scale",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,
-  nullptr, nullptr, r4d_rad_dsa_query, nullptr, nullptr, nullptr,
-  r4d_shape_dsa_query },
+/* Stock libgeneric.so owns dsa_query_fp8 (op "dsa_query") and dsa_pool_fp8 (op "dsa_pool"),
+ * and stock libr4d.so owns 32-head FP8 dsa_score_fp8. Keep only Hy4-unique INT8 dsa_query_i8
+ * here so stock architectures such as ernie55 and glm5next are never shadowed. */
 { "dsa_query_i8", "dsa_query_i8", "attn", "normalized index queries as int8 in wave-local registers",
   "n=128; flattened heads and pitched rows", "bf16 input, int8 codes and f32 scale amax / 127",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaQuery), NOTUNE,
   nullptr, nullptr, r4d_rad_dsa_query_i8, nullptr, nullptr, nullptr,
   r4d_shape_dsa_query_i8 },
-{ "dsa_pool_fp8", "dsa_pool", "attn", "learned compressed index keys in wave-local registers",
-  "n=128, ratio=4; pitched rows", "bf16 keys/gates, f32 position bias; FP8 codes and f32 scale",
-  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cDsaPool), NOTUNE,
-  nullptr, nullptr, r4d_rad_dsa_pool, nullptr, nullptr, nullptr,
-  r4d_shape_dsa_pool },
 { "silu_mul_bf16", "silu_mul", "elem",
   "silu-gated product over a fused [M, 2n] gate_up",
   "any n; the gate is the first half",

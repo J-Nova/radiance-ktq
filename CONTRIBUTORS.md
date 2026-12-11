@@ -14,6 +14,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 
 ## Bug Reports and Testing
 
+- **[@aex90832](https://codeberg.org/aex90832)**: `ERNIE-5.5-Flash` (`ernie55`) `dsa_query` band collision report and cross-release reproduction matrix against `libr4d_hy4flash` (Issue #244).
 - **[@corndog2000](https://codeberg.org/corndog2000)**: Stock `stilldeadcode/radiance:2.4.1` schema-compatibility and `Dockerfile.overlay` build reports (Issues #1, #2).
 - **[@krisf](https://codeberg.org/krisf)**: Hy4-flash X-07 `i8` latent KV cache ABI 46 row-sizing report and diagnosis (Issue #4).
 

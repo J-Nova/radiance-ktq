@@ -13,7 +13,7 @@ Stock Radiance `v2.6.0` does not ship the Hy4-flash MLA sink, sparse QSA/DSA ind
 
 ```yaml
 server:
-  kernels: "libr4d_hy4flash,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Provenance

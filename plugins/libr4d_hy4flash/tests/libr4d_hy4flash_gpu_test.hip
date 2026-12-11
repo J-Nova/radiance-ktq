@@ -170,6 +170,7 @@ struct Hy4Kernels {
     const RadKernelInfo* mla_attn_paged_sink = nullptr;
     const RadKernelInfo* mla_attn_sel_sink = nullptr;
     const RadKernelInfo* qsa_work_pool_tail = nullptr;
+    const RadKernelInfo* dsa_query_i8 = nullptr;
 };
 
 Hy4Kernels load_plugin(const char* path) {
@@ -213,9 +214,16 @@ Hy4Kernels load_plugin(const char* path) {
     int ar_chained_found = 0;
 
     const int n = kc ? kc() : 0;
+    int shadow_dsa_query = 0;
+    int shadow_dsa_pool = 0;
+    int shadow_dsa_score32 = 0;
     for (int i = 0; i < n; ++i) {
         const RadKernelInfo* row = ka(i);
         if (!row || !row->name) continue;
+        if (row->op && std::strcmp(row->op, "dsa_query") == 0) ++shadow_dsa_query;
+        if (row->op && std::strcmp(row->op, "dsa_pool") == 0) ++shadow_dsa_pool;
+        if (std::strcmp(row->name, "dsa_score_fp8") == 0) ++shadow_dsa_score32;
+        if (std::strcmp(row->name, "dsa_query_i8") == 0) k.dsa_query_i8 = row;
         check_bind(row, i, "engram_ids_i32", k.engram_ids);
         check_bind(row, i, "engram_ids_multi_i32", k.engram_ids_multi);
         check_bind(row, i, "engram_norm_bf16", k.engram_norm);
@@ -238,6 +246,10 @@ Hy4Kernels load_plugin(const char* path) {
     }
 
     check(ar_chained_found == 6, "all 6 ar_rmsnorm_ihc_junction rows (P2P + host twins) report chain == 2");
+    check(shadow_dsa_query == 0, "libr4d_hy4flash does not shadow stock libgeneric dsa_query");
+    check(shadow_dsa_pool == 0, "libr4d_hy4flash does not shadow stock libgeneric dsa_pool");
+    check(shadow_dsa_score32 == 0, "libr4d_hy4flash does not shadow stock libr4d 32-head dsa_score_fp8");
+    check(k.dsa_query_i8 != nullptr, "libr4d_hy4flash exports Hy4-unique dsa_query_i8");
 
     check(k.engram_ids && k.engram_ids_multi && k.engram_norm && k.engram_gate &&
               k.engram_gate_ihc_attn && k.ihc_pre && k.ihc_post && k.rmsnorm_ihc_junction &&
@@ -1664,6 +1676,65 @@ void test_ihc_and_engram_gate_suite(const Hy4Kernels& hk) {
     }
 }
 
+void test_dsa_query_i8_suite(const Hy4Kernels& hk) {
+    std::printf("[GPU] dsa_query_i8 (standard [M, 128] + multi-head [T, 64*128] flatten)...\n");
+    if (!hk.dsa_query_i8) return;
+    struct Case { int T; int H; };
+    const Case cases[] = { { 17, 1 }, { 6, 64 }, { 27, 64 } };
+    for (const Case& c : cases) {
+        const int M = c.T * c.H;
+        std::vector<uint16_t> h_x((size_t)M * 128);
+        for (auto& v : h_x) v = f2bf(rndf(-3.0f, 3.0f));
+        std::vector<int8_t> ref_q((size_t)M * 128);
+        std::vector<float> ref_s((size_t)M);
+        for (int r = 0; r < M; ++r) {
+            float v[128];
+            for (int d = 0; d < 128; ++d) v[d] = bf2f(h_x[(size_t)r * 128 + d]);
+            host_fwht_128(v);
+            float am = 1e-4f;
+            for (int d = 0; d < 128; ++d) {
+                v[d] *= 0.08838834764831845f;
+                am = std::max(am, std::fabs(v[d]));
+            }
+            const float sc = am * (1.0f / 127.0f);
+            ref_s[(size_t)r] = sc;
+            const float inv = 1.0f / sc;
+            for (int d = 0; d < 128; ++d) {
+                const float clamped = std::min(std::max(v[d] * inv, -127.0f), 127.0f);
+                ref_q[(size_t)r * 128 + d] = (int8_t)std::lrintf(clamped);
+            }
+        }
+        DevBuf<uint16_t> d_x(h_x);
+        DevBuf<int8_t> d_q((size_t)M * 128);
+        DevBuf<float> d_s((size_t)M);
+        RadTensor ts[] = {
+            mk_t(d_x.ptr, RAD_BF16, { c.T, c.H * 128 }),
+            mk_t(d_q.ptr, RAD_I8, { M, 128 }),
+            mk_t(d_s.ptr, RAD_F32, { M, 1 }),
+        };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 128), RAD_STR("dtype", "bf16") };
+        RadArgs a{ ts, 3, ps, 3, nullptr, 0 };
+        check(hk.dsa_query_i8->launch(&a, nullptr) == RAD_OK, "dsa_query_i8 launch ok");
+        HIPCHECK(hipDeviceSynchronize());
+        auto got_q = d_q.to_host();
+        auto got_s = d_s.to_host();
+        int max_qdiff = 0;
+        float max_srel = 0.0f;
+        for (int r = 0; r < M; ++r) {
+            const float rel = std::fabs(got_s[(size_t)r] - ref_s[(size_t)r]) /
+                              std::max(1e-6f, std::fabs(ref_s[(size_t)r]));
+            if (rel > max_srel) max_srel = rel;
+            for (int d = 0; d < 128; ++d) {
+                const int diff = std::abs((int)got_q[(size_t)r * 128 + d] - (int)ref_q[(size_t)r * 128 + d]);
+                if (diff > max_qdiff) max_qdiff = diff;
+            }
+        }
+        check(max_qdiff <= 1 && max_srel < 1e-4f, "dsa_query_i8 matches CPU FWHT+i8 reference");
+        std::printf("  ok dsa_query_i8 T=%d H=%d M=%d (max_qdiff=%d max_srel=%.2e)\n",
+                    c.T, c.H, M, max_qdiff, max_srel);
+    }
+}
+
 void test_refusals(const Hy4Kernels& hk) {
     std::printf("[GPU] libr4d_hy4flash launch-shim refusals...\n");
     RadArgs empty{};
@@ -1704,6 +1775,7 @@ int main(int argc, char** argv) {
     test_mla_suite(hk);
     test_qsa_work_pool_tail_suite(hk);
     test_ihc_and_engram_gate_suite(hk);
+    test_dsa_query_i8_suite(hk);
     test_refusals(hk);
 
     dlclose(hk.handle);

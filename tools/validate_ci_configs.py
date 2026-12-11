@@ -262,6 +262,7 @@ KNOWN_DELTA_KERNELS = frozenset({"libr4d_bailing", "libr4d_hy4flash", "libr4d_qw
 KNOWN_KERNELS = frozenset({
     "ktqi",
     "libr4d",
+    "libgeneric",
     "libavx",
     "spechub",
     "libref",
