@@ -2013,13 +2013,14 @@ void test_prefetch_beside() {
         return n;
     };
 
-    /* 1. TP1, weight_prefetch_off = 1, and undeclared("prefetch") declare 0 prefetch ops. */
+    /* 1. TP1 declares 35 KDA op_pf_out prefetches (0 beside-AR); weight_prefetch_off = 1 and
+     * undeclared("prefetch") declare 0 prefetch ops. */
     {
         RadBuilder b1{};
         undeclare_decomp(b1);
         RadBuildCtx c1 = make_ctx(0, 1, 128, 0);
         assert(bailing_ktq::declare(&b1, m, &c1) == RAD_OK);
-        assert(rad_fake::count_op(b1, "prefetch") == 0);
+        assert(rad_fake::count_op(b1, "prefetch") == 35);
 
         RadBuilder boff{};
         undeclare_decomp(boff);

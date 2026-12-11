@@ -983,7 +983,7 @@ struct LingMlaKtq {
     }
 
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
-              bool pend_ar = false, bool skip_ar = false) const {
+              bool pend_ar = false, bool skip_ar = false, bool kv_only = false) const {
         const auto* kb = kv_batch(batch, kv);
         if (!kb || !kb->slot_mapping || !kb->block_table || !kb->seqused) {
             rad_step_fail(c, "bailing_ktq MLA requires the latent cache's slot mapping, block "
@@ -992,6 +992,18 @@ struct LingMlaKtq {
         }
         const int64_t T = batch->n_tok, S = batch->n_seq;
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
+        if (kv_only) {
+            /* Intermediate MTP history chunks (draft_pass < 0 && n_draft_out <= 0) return
+             * immediately after d.attn.step(); only the latent KV cache write survives. */
+            RAD_ISSUE_N(c, op_norm, T, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
+            RAD_ISSUE_N(c, op_kv_a, T, brows(w.h, T), RAD_W(w_kv_a), brows(w.row, T));
+            RAD_ISSUE_N(c, op_kv_norm, T, bcol(w.row, 0, s.latent, T), RAD_W(kv_gain),
+                        bcol(w.row, 0, s.latent, T));
+            RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
+            RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
+                        praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
+            return;
+        }
         const KtqAq* aqi = nullptr;
         if (pend && pend_ar && arn_at(T)) {
             RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
@@ -1261,7 +1273,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     mc.n_group = s.groups;
     mc.topk_group = s.topk_groups;
     mc.shared_ungated = 1;
-    mc.shared_one_external = (world == 1 && s.ff_shared > 0) ? 1 : 0;
+    mc.shared_one_external = s.ff_shared > 0 ? 1 : 0;
     /* Post-SiLU swiglu_step applies to the BF16 shared expert; KTQI MoE ABI v5 routed experts
      * implement pre-SiLU swiglu_clamped (silu(min(gate, limit))) on clamped layers (e.g. 35..41,
      * limit=4.0; identical for gate <= 4.0 and <= 1.8% diff on clipped tail elements). */
@@ -1645,6 +1657,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const bool defer_here = m.defer_add && !is_steered(l);
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, l, mow, ms, /*fold*/ false,
                                          /*add_out*/ !defer_here));
+            lay.moe.declare_ktqi_down_gather(b);
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec, m.b_proj_on,
                                       m.b_x, 1));
@@ -1693,7 +1706,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers.back().moe.ar_out_take = kArOutExact;
         }
     }
-    if (world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+    if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (size_t l = 0; l < m.layers.size(); ++l) {
             Layer& lay = m.layers[l];
             if (!lay.mla) {
@@ -1704,6 +1717,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.kda.pf_out_seqs = kKdaOutPrefetchSeqs;
                 }
             }
+            if (world <= 1) continue;
             const bool attn_folded = lay.dense
                 ? (m.defer_add && lay.mlp.op_arn && !lay.mlp.aq_in.op && g.wire_exact)
                 : ((lay.mla ? lay.attn.ar_out : lay.kda.ar_out) && g.wire_exact);
@@ -1831,6 +1845,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(d.moe.declare(b, nm, g, l, dmow, dms, /*fold*/ false,
                                    /*add_out*/ !m.defer_add));
+        d.moe.declare_ktqi_down_gather(b);
         RAD_ARCH_TRY(mt.declare_head(b, nm, m.defer_add ? m.b_h : 0));
         if (mt.op_arn) {
             d.moe.ar_out = true;
@@ -1888,9 +1903,10 @@ static void draft_pass(RadCtx* c, const Model& m, const RadBatch* batch) {
         batch->draft_pass > 0 && d.moe_norm.op_arn && ar_wire_is_exact(m.g, T);
     const bool round_add_fused =
         batch->draft_pass > 0 && !round_ar_fused && m.defer_add && d.moe_norm.op_addnorm;
+    const bool kv_only = batch->draft_pass < 0 && batch->n_draft_out <= 0;
     d.attn.step(c, batch, /*pend*/ false, /*defer*/ true, /*pend_ar*/ false,
-                /*skip_ar*/ round_ar_fused);
-    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
+                /*skip_ar*/ round_ar_fused, kv_only);
+    if (kv_only) return;
     const int64_t L = BailingMtpKtq::head_rows(batch);
     if (m.op_shared_one) RAD_ISSUE_N(c, m.op_shared_one, L, brows(m.b_sgate, L));
     if (round_ar_fused) {
