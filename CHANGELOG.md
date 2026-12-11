@@ -2,6 +2,49 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.7 (2026-12-11)
+
+> **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).
+
+### Fixed
+- **Fix `libr4d_hy4flash` `dsa_query` shadowing crash on `ernie55` (PR #246, Closes #244):**
+  - Removed stale stock-shadowing `dsa_query_fp8`, `dsa_pool_fp8`, and 32-head FP8 `dsa_score_fp8` kernel rows from `plugins/libr4d_hy4flash/r4d_rows.cpp` so stock `libgeneric.so` and `libr4d.so` serve `ernie55` without `RAD_E_SHAPE` crashes at step 0, while keeping Hy4-unique `dsa_query_i8` and `h16` / `i8` scorer rows.
+  - Added multi-head `[T, H*128]` flattening to `plugins/libr4d_hy4flash/r4d_dsa.hip` (`r4d_dsa_query_i8`), added `libgeneric` to `examples/hy4-flash-tp{2,4}.yaml`, `plugins/libr4d_hy4flash/README.md`, and `tools/validate_ci_configs.py`, and added a GPU regression test in `libr4d_hy4flash_gpu_test.hip` (`6/6` RDNA 4 GPU CTests PASS, bit-exact `max_qdiff=0`).
+  - Credited `@aex90832` in `CONTRIBUTORS.md` for reporting and reproducing #244.
+- **Probe optional fused DFlash2 and trunk ops via `RAD_OP_OPT` (PR #248):**
+  - Switched optional fused op probes in `common/ktq_arch/rad_block_dflash2_ktq.h`, `common/ktq_arch/ktq_fuse.h`, `plugins/gemma4_ktq/gemma4_ktq.cpp`, and `plugins/ricursive_ktq/ricursive_ktq.cpp` from `RAD_OP` / `rad_decl_op` to `RAD_OP_OPT` / `rad_decl_op_optional` (matching stock Radiance `v2.9.0`).
+  - Fixes startup aborts (`Program::device_holes`) when serving 2-tap FP8-act DFlash2 models (such as Qwen 3.8 27B) with all 14 OOT plugins loaded (`libr4d_ricursive.so` declares 4-tap-only `dflash_conv_quant_fp8`).
+  - Added `optional` op tracking in `common/tests/arch_fakes.h` and a regression test in `gemma4_ktq_test`.
+
+### Added
+- **ABI 50 mid-prefill recurrent prefix checkpoints (`ckpt_snap_ok`) across `qwen35_ktq`, `bailing_ktq`, and `nemotronh_ktq` (PR #247, Ref #97):**
+  - Wired `out->ckpt_snap_ok = 1`, `batch->ckpt_cut` / `batch->ckpt_cu` 2-piece prefill splits, and `rad_ckpt_snap` in `plugins/qwen35_ktq/rad_block_gdn_ktq.h` (GDN), `plugins/bailing_ktq/bailing_ktq.cpp` (KDA), and `plugins/nemotronh_ktq/nemotronh_ktq.cpp` (Mamba2), plus claim and host step lint tests.
+  - Updated `docs/FEATURE_PARITY.md` to stock Radiance `v2.9.0` (Plugin ABI 50).
+  - Live RDNA 4 TP2 verification (`checkpoint-interval: 512`, `checkpoint-slots: 16`, `prefill-tail-snapshot: on`) against `--no-prefix-cache`: `bailing_ktq` (`Ling-3.0-Flash-Sante`, `3,584` cached tokens) hit **4/4 exact greedy match** (`0.514-0.551 s` cached vs `1.073-1.128 s` uncached, `2.08x` faster); `qwen35_ktq` (`Qwen3.8-27B`, `1,536` cached tokens) hit **3/4 exact + 4/4 factual parity** (`0.997-1.039 s` cached vs `1.193-1.215 s` uncached).
+- **`--weight-prefetch` (`prefetch_beside`) support in `hyv4flash` (PR #249, Closes #101):**
+  - Declared optional next-block weight prefetch ops (`12 MiB` cap, disabled at TP1 or under `--weight-prefetch off`) ahead of trunk TP collectives (both fused `Junction` and unfused `all_reduce` fallback) for decode/verify steps up to 32 tokens, with full host test coverage (`hyv4flash_test`).
+  - Flipped the final `NEXT` row in `docs/FEATURE_PARITY.md` (`hyv4flash` Weight Prefetch Control) to `YES`.
+  - Live RDNA 4 TP2 verification on `Hy4-Flash` (`tp-wire: exact`, DFly2 coupled depth 5, `i8` KV): **3/3 exact greedy parity** between `--weight-prefetch on` and `off` (`p1_math`: `124.5` vs `123.2 tok/s`, `p2_code`: `99.2` vs `97.8 tok/s`, `p3_fact`: `90.2` vs `89.1 tok/s`; `c=4`: `253.3` vs `257.6 tok/s`).
+- **CI and release automation improvements (PR #243, Closes #242):**
+  - Added PR concurrency cancellation, fail-safe docs-only fast path (`tools/ci_change_filter.py`), parallel unlocked Docker smoke + `radisa` `coverage.json` gate in `tools/auto_release_gate.sh`, risk classification in `tools/upstream_watch.py`, `tools/check_release_ready.py`, `tools/create_draft_release.py`, and `docs/AUTOMATION.md`.
+
+### Verified
+- **Live R9700 (`stilldeadcode/radiance:2.9.0`, `gfx1201`) promotion and feature gates closed:**
+  - `#23` (`qwen35_ktq` TP2 on `Qwen3.8-27B`): `chain=1` vs `RADIANCE_NO_CHAIN=1` **3/3 exact match** (`c1=68.7 tok/s` `+7.3%`, `c8=263.4 tok/s` `+2.5%`, `pp8k=1,255.1 tok/s`), OpenAI tool calls PASS, `14,275`-token needle PASS.
+  - `#37` (`gemma4_ktq` `Gemma 4 26B-A4B` MoE TP1/TP2): `tp1_df` `c1=154.8` / `c8=591.4 tok/s`, `tp2_ws` `c1=238.5` / `c8=727.8` / `pp8k=9,771.9 tok/s` (**3/3 exact match** vs `tp1_df`), `tp2_ep` (`RADIANCE_EXPERTS_WHOLE=1`) `c1=244.1` / `c8=742.8 tok/s`, tool calls PASS, thinking ON/OFF PASS, `16,299`-token needle PASS.
+  - `#101` (`hyv4flash` `--weight-prefetch` TP2) and `#97` (`qwen35_ktq` + `bailing_ktq` `ckpt_snap_ok` TP2) verified as detailed above; TP2 v2.9.0 live numbers also recorded on `#38` (`Ripple-65B-Preview`: DFlash2 coupled vs no-spec **3/3 exact match**, `c1=39.2`, `c8=140.7`, `pp8k=1,123.7 tok/s`, `11,240`-token needle PASS) and `#40` (`Ling-3.0-Flash-Sante`: `exact` vs `wht6` **3/3 exact match**, `c1=193.2` / `212.3`, `c8=967.6` / `937.4`, `pp8k=5,458.8 tok/s`, tool calls PASS, `13,859`-token needle PASS).
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `239/239` targets, `35/35` host unit and ABI 50 claim tests (`89/89` Python tool tests), `11/11` isolated per-plugin `Release` builds PASS, `rad-schemas` `390` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,453` chained kernels (`1,363` keep `s_dcache_inv`, `90` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `1,880` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,712`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `37` unique `gfx1201` objects, `3,062/3,062` kernels decoded (`100.0%`, `58,954,236` bytes), `0` ISA errors.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.9.0`):** bind-mount and `Dockerfile.overlay` checks PASS under default uid and `--user 1000:1000` (`14` OOT plugins active, stock retained, `390` shared ops / `0` disagree, `radiance --help` OK).
+
+### Contributors
+- [@aex90832](https://codeberg.org/aex90832): Reported and provided reproduction details for the `libr4d_hy4flash` `dsa_query` shadowing crash on `ernie55` (#244).
+- [@keptn42](https://codeberg.org/keptn42): Fixed `libr4d_hy4flash` `dsa_query`/`dsa_pool` shadowing and multi-head flatten (PR #246, Closes #244), switched optional DFlash2 and trunk fusion probes to `RAD_OP_OPT` (PR #248), wired ABI 50 `ckpt_snap_ok` recurrent checkpoints across `qwen35_ktq`/`bailing_ktq`/`nemotronh_ktq` (PR #247, Ref #97), added `hyv4flash` `--weight-prefetch` support (PR #249, Closes #101), expanded CI/release automation (PR #243, Closes #242), ran live RDNA 4 promotion gates (#23, #37, #38, #40), and verified the `ktq-2.9.0-r0.6.7` release.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.6...ktq-2.9.0-r0.6.7
+
 ## ktq-2.9.0-r0.6.6 (2026-12-10)
 
 > **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.6-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).
