@@ -1179,7 +1179,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 // tile): load, store, barrier, compute, barrier a block. The same bytes reach the same WMMAs either way.
 // DBUF also loads the weight's code words two k-steps ahead of their decode across column tiles and blocks (the decode
 // forms within a column tile, as before), and both take the epilogue's svh once a unit, under the K loop.
-template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = (MT > 1), bool ACC_OUT = false>
+template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = true, bool ACC_OUT = false>
 static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                    uint32_t xr_stride, float* lds, int m, int moe_mode,
                                                    uint32_t inv_k = 0u, const void* ew = nullptr, int64_t ew_pitch = 0,
