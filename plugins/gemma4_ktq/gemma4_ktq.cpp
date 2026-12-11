@@ -1062,19 +1062,22 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                             RAD_STR("ladder", cls.head_ladder ? "head" : "rotary")),
                  RAD_NOWEIGHTS),
                 {w.q}, {w.q});
-    const char* shared_attn_op =
-        (cls.head_dim > 256 && rad_op_declared(b, "attn_paged_qrow")) ? "attn_paged_qrow" : "attn_paged";
-    op_attn = rw(b, RAD_OP(b, shared_attn_op,
-                     RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
-                                RAD_INT("head_dim", cls.head_dim),
-                                RAD_INT("gqa", cls.gqa()), RAD_INT("causal", 1),
-                                RAD_INT("window", cls.window), RAD_INT("n_head", cls.n_head),
-                                RAD_INT("block_size", RAD_KV_BLOCK),
-                                RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
-                                RAD_F64("scale", 1.0),
-                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
-                     RAD_NOWEIGHTS),
+    auto decl_shared_attn = [&](const char* op) {
+        return rw(b, RAD_OP(b, op,
+                            RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                       RAD_INT("head_dim", cls.head_dim),
+                                       RAD_INT("gqa", cls.gqa()), RAD_INT("causal", 1),
+                                       RAD_INT("window", cls.window), RAD_INT("n_head", cls.n_head),
+                                       RAD_INT("block_size", RAD_KV_BLOCK),
+                                       RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
+                                       RAD_F64("scale", 1.0),
+                                       RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                            RAD_NOWEIGHTS),
                   {w.q}, {w.attn});
+    };
+    if (cls.head_dim > 256 && rad_op_declared(b, "attn_paged_qrow"))
+        op_attn = decl_shared_attn("attn_paged_qrow");
+    if (!op_attn) op_attn = decl_shared_attn("attn_paged");
     if (want_bidi) {
         auto bidi = [&](const char* op) {
             return rw(b, RAD_OP(b, op,
@@ -3629,6 +3632,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_h  = decl_b(b, nm.f("h"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_qs    = decl_b(b, nm.f("attn_qs"),   g.act_dtype, {g.max_tok, m.cs.q_dim()});
     m.b_ks    = decl_b(b, nm.f("attn_ks"),   g.act_dtype, {g.max_tok, m.cs.kv_dim()});
@@ -4013,7 +4017,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * trunk, `dflash_src` would look born at its end and free to share with what every layer
          * writes: the drafts would fail while the reply stays fluent. */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, b_row_gates));
         for (int t = 0; t < m.n_taps; ++t)
             if (m.tap_layer[t] == (int)l && !lay.op_tap) {
                 lay.op_tap = rw(b, RAD_OP(b, "cast",
@@ -4911,7 +4915,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The tower's pooling window, so a pass size the core picks itself is whole windows. */
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     if (Gemma4Audio::present(meta)) out->audio_frames = Gemma4Audio::frames_for(meta);
     /* The 12B's embedders: a patch and an audio frame are a row each. */

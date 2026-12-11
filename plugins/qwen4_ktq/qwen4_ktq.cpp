@@ -1961,10 +1961,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
             if (!lay.full) {
-                lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(),
-                                                      kGdnOutPrefetchBytes);
-                lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.pf_out_weight(),
-                                                      kGdnOutPrefetchBytes,
+                const int64_t gdn_pf_b = lay.gdn.pf_out_bytes(kGdnOutPrefetchBytes);
+                lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b);
+                lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b,
                                                       kPrefetchBlocksVerify);
                 lay.gdn.pf_out_rows   = kPrefetchRows;
                 lay.gdn.pf_out_seqs   = kGdnOutPrefetchSeqs;
@@ -1972,18 +1971,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             if (g.world > 1) {
                 if (lay.full) {
-                    lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.pf_o_weight(),
-                                                         kAttnOutPrefetchBytes);
-                    lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.pf_o_weight(),
-                                                         kAttnOutPrefetchBytes,
+                    const int64_t attn_pf_b = lay.attn.pf_o_bytes(kAttnOutPrefetchBytes);
+                    lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b);
+                    lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b,
                                                          kPrefetchBlocksVerify);
                     lay.attn.pf_o_v_rows = kVerifyRows;
                 }
 #if QWEN4_KTQ_DENSE
-                lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(),
-                                               kMlpPrefetchBytes);
-                lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(),
-                                               kMlpPrefetchBytes, kPrefetchBlocksVerify);
+                const int64_t mlp_pf_b = lay.mlp.wt_gate_up.pf_bytes(kMlpPrefetchBytes);
+                lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b);
+                lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b,
+                                               kPrefetchBlocksVerify);
 #else
                 if (lay.mlp.w_router) {
                     lay.op_pf_router   = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
