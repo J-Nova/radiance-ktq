@@ -26,3 +26,28 @@ Container: DeepSeek-V4.1-Flash KTQ 3.15 bpw (KLD 0.0222) + `iq4_nl` Engram + `mx
 | Cold prefill (4K / 30K, `cached=0`) | 3413 / 3265 tok/s |
 | KV cache (`headroom=96 MiB`) | 2.55 GiB (1.50M tok) |
 | Functional suite (chat, thinking, tools, vision) | 4/4 PASS |
+
+## Build and Test
+
+Host-only build (`HIP=OFF`):
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_PREFIX_PATH=/opt/radiance \
+  -DKTQ_BUILD_HIP=OFF \
+  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
+  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
+  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
+  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
+  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_QWEN4=OFF \
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_DEEPSEEK41=ON
+cmake --build build -j24
+ctest --test-dir build -L host --output-on-failure
+```
+
+## See Also
+
+- [Build Guide](../../docs/BUILD.md)
+- [Environment Variables](../../docs/ENVIRONMENT.md)
+- [Feature Parity Matrix](../../docs/FEATURE_PARITY.md)
+- [`ktqi` Kernel Plugin](../ktqi/README.md)

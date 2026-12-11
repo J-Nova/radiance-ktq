@@ -12,7 +12,7 @@ Draft-only releases for maintainer sign-off.
 - **Fail-Safe Docs-Only Fast Path (`tools/ci_change_filter.py`):** The `checks` job
   inspects the changed file list before `host-build` starts. If every changed file is
   pure documentation or license metadata (`*.md`, `LICENSE`, `NOTICE`, `LICENSES/**`,
-  `.gitea/**`), `host-build` (GCC + Clang `HIP=OFF`, `rad-schemas`, and 11 isolated
+  `.gitea/**`), `host-build` (GCC + Clang `HIP=OFF`, `rad-schemas`, and 12 isolated
   builds) is skipped while `checks` still validates unit tests, YAML/recipe syntax,
   `CHANGELOG.md`, `CONTRIBUTORS.md`, target ABI sync, and privacy/ASCII lint. Any
   code, CMake, script, config, recipe, workflow, or ambiguous/empty diff always runs

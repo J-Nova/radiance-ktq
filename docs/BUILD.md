@@ -49,7 +49,7 @@ See also [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime environment variables
 - `common/ktqimport/`: KTQ wire format (with legacy `exl3i` compatibility), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 10`, `KTQI_MOE_IFACE_VERSION = 7`).
 - `common/ktq_arch/`: Shared C++20 KTQ architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
 - `common/tests/`: Standalone host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
-- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash_ktq`, `ricursive_ktq`).
+- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`).
 - `examples/`: Copy-paste serving configs and legacy `hy4-chat-template.jinja`.
 - `tools/`: Recipe checker (`ktq_recipe_check.py`), level stamp helper (`ktq_level_stamp.py`), release packager (`package_release.sh`), release pipeline (`release_oot.sh`), Docker smoke check (`smoke_docker_oot.sh`), unified GPU gate (`gpu_gate_oot.sh`), benchmark/KL runner and A/B comparator (`bench_oot.py`, `bench_compare.py`), and end-to-end verification (`verify_oot.sh`).
 
@@ -170,6 +170,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_NEMOTRONH` | `ON` | Build `plugins/nemotronh_ktq` (`nemotronh_ktq.so`) |
 | `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` (`hyv4flash.so`) and `plugins/libr4d_hy4flash` (`libr4d_hy4flash.so`) |
 | `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` (`ricursive_ktq.so`) and `plugins/libr4d_ricursive` (`libr4d_ricursive.so`) |
+| `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` HIP device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |
@@ -199,7 +200,7 @@ bash tools/verify_oot.sh <sdk-prefix> <work-dir>
 
 ### Fast PR Verification, `ccache`, and RAM Temp Files
 
-For day-to-day PR iteration, pass `--skip-isolated` to run steps 1 to 5c (full build, host tests, `cmake --install`, `rad-info`, `rad-schemas`, chained scalar-load ISA audit, and recipe compile) while skipping step 6 (the 11 isolated per-plugin rebuilds). Run the full `verify_oot.sh` (without `--skip-isolated`) before releases or after editing shared headers or CMake files.
+For day-to-day PR iteration, pass `--skip-isolated` to run steps 1 to 5c (full build, host tests, `cmake --install`, `rad-info`, `rad-schemas`, chained scalar-load ISA audit, and recipe compile) while skipping step 6 (the 12 isolated per-plugin rebuilds). Run the full `verify_oot.sh` (without `--skip-isolated`) before releases or after editing shared headers or CMake files.
 
 ```bash
 # Fast PR check (skips step 6 isolated rebuilds)

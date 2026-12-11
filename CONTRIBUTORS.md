@@ -9,7 +9,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 
 ## Code and Review Contributors
 
-- **[@Nunze](https://codeberg.org/Nunze)**: `ktqi` 4-class `_mod4` expert-tensor-parallel MoE ops (`KTQI_MOE_IFACE_VERSION = 7`), zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` performance improvements (PR #217 / #228).
+- **[@Nunze](https://codeberg.org/Nunze)**: DeepSeek-V4.1-Flash KTQ architecture plugin (`deepseek41_ktq.so`, 4-class `_mod4` ETP, mixed GGUF + KTQ, native `mxfp4a8` DSpark, ABI 50 `#999`/`#1000` parity, PR #238), `ktqi` 4-class `_mod4` expert-tensor-parallel MoE ops (`KTQI_MOE_IFACE_VERSION = 7`), zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` performance improvements (PR #217 / #228).
 - **[@rkcth](https://codeberg.org/rkcth)**: `ktqi` RDNA 4 MoE decode and prefill optimizations (PR #167: fused decode `rotate128` via double-buffered XOR-swizzled LDS, 16 KiB LDS 8-waves/SIMD occupancy, sparse F16 WMMA with deterministic K-split, zero-`ds_bpermute` `moe_i8_pass`, and bit-exact trellis load reductions), Ripple-65B / DFlash2 fixes and `libr4d_ricursive` RDNA 4 fusions (PRs #3, #58), multi-architecture hardening patches (PRs #121, #122, #124, #125, #126), and Qwen 4 DFlash2 review catches (`34a576e`).
 
 ## Bug Reports and Testing
