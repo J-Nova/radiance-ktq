@@ -1,24 +1,24 @@
-# Stock Radiance v2.8.0 (ABI 49) Feature Parity Matrix
+# Stock Radiance v2.9.0 (ABI 50) Feature Parity Matrix
 
-This document tracks feature parity between unmodified stock Radiance `v2.8.0` (Plugin ABI 49) and the out-of-tree plugins in `radiance-ktq`.
+This document tracks feature parity between unmodified stock Radiance `v2.9.0` (Plugin ABI 50) and the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.8.0` (ABI 49).
+- `YES`: Supported and verified on stock Radiance `v2.9.0` (ABI 50).
 - `NEXT`: Tracked for a follow-up release.
-- `CORE`: Requires upstream Radiance core support (no ABI 49 plugin hook in stock `v2.8.0`).
+- `CORE`: Requires upstream Radiance core support (no ABI 50 plugin hook in stock `v2.9.0`).
 - `N/A`: Feature does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.8.0` Feature | ABI 49 Hook / CLI Flag | `qwen35_ktq` (`qwen35`) | `qwen35_ktq` (`qwen35moe`) | `qwen4_ktq` (`qwen4*`) | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` |
+| Stock `v2.9.0` Feature | ABI 50 Hook / CLI Flag | `qwen35_ktq` (`qwen35`) | `qwen35_ktq` (`qwen35moe`) | `qwen4_ktq` (`qwen4*`) | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism (TP1/2/4) | `--tp 1\|2\|4` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock parity) | YES | YES | YES | YES |
-| ABI 49 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
+| ABI 50 Kernel Chaining | `chain_pays = RAD_CHAIN_ALWAYS` | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization (`i8` / `i4r` / `i6r`) | `--kv-cache-dtype` | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`/`i4r`/`i6r`) | YES (`bf16`/`i8`) | YES (`bf16`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) | YES (`bf16`/`i8`) |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A |
-| Mid-Chunk State Checkpoint | `ckpt_snap_ok` (`--prefill-tail-snapshot`) | NEXT | NEXT | YES | N/A | NEXT | NEXT | N/A | N/A |
+| Mid-Chunk State Checkpoint | `ckpt_snap_ok` (`--prefill-tail-snapshot`) | YES | YES | YES | N/A | YES | YES | N/A | N/A |
 | Lossy TP All-Reduce Wire (`wht6`) | `--tp-wire wht6` (`geom_from`) | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode (`max_out_rows`) | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors (`HcProject`) | `control_vector_ok`, `--control-vector` | YES | YES | YES | YES | YES | YES | YES | YES |
@@ -35,7 +35,7 @@ Legend:
 
 Notes on Section 1:
 - `kv_stream_ok` (`--kv-resident`) applies only to sparse, block-addressed attention (`qwen4_ktq` and `hyv4flash`, both `kv_stream_ok = 1`). The dense `attn_paged` architectures report `kv_stream_ok = 0` (`N/A`).
-- `ckpt_snap_ok` (`--prefill-tail-snapshot`) applies to architectures with recurrent linear state (GDN, KDA, Mamba2). `qwen4_ktq` sets `ckpt_snap_ok = 1`; `qwen35_ktq`, `bailing_ktq`, and `nemotronh_ktq` currently leave `ckpt_snap_ok = 0` (`NEXT`); pure-attention architectures (`gemma4_ktq`, `hyv4flash`, `ricursive_ktq`) are `N/A`.
+- `ckpt_snap_ok` (`--prefill-tail-snapshot`) applies to architectures with recurrent linear state (GDN, KDA, Mamba2). `qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, and `nemotronh_ktq` all set `ckpt_snap_ok = 1` and emit `rad_ckpt_snap` at `ckpt_cut`; pure-attention architectures (`gemma4_ktq`, `hyv4flash`, `ricursive_ktq`) are `N/A`.
 - `qwen35_ktq` (`qwen35moe`) reports `tree_pays = 0` in `probe()` because linear verification is the default on routed MoE; passing explicit `--draft-tree` (`ctx->draft_tree = 1`) still enables DFlash2 tree verification on MoE.
 - Full `i4r` / `i6r` KV cache quantization (`rad_kv_cache_dtype_i4r`) is supported in `qwen35_ktq` and `qwen4_ktq`. `gemma4_ktq`, `nemotronh_ktq`, `hyv4flash`, and `ricursive_ktq` support `bf16` / `i8` only (`rad_kv_cache_dtype`), and `bailing_ktq` supports `bf16` only.
 - All 6 dual-claim `*_ktq.so` plugins register both canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` ABI 49 claims so existing EXL3-V3 containers load unchanged.

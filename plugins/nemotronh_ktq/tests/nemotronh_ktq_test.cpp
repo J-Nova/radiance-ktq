@@ -1717,6 +1717,7 @@ void test_moe_router_fuse_inv_and_sideops() {
             auto k4k = rad_fake::kit(b, {}, { 4096 }, 0);
             auto v4k = rad_fake::run_passes(b, nemotronh_ktq::step, { k4k.get() }, 0, world);
             CHECK_PASSES(b, v4k);
+            assert(v4k[0]->snaps.empty());
             const auto ops4k = rad_fake::issued_ops(b, *v4k[0]);
             assert(rad_fake::count_issued(ops4k, "router_sigmoid_topk_scatter") == 0);
             assert(rad_fake::count_issued(ops4k, "moe_scatter_inv") == 80);
@@ -1726,6 +1727,20 @@ void test_moe_router_fuse_inv_and_sideops() {
             const int i_sdn = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_down_shexp.weight.record");
             const int i_fc2 = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_latent_out.weight.record");
             assert(i_gat2 >= 0 && i_sup > i_gat2 && i_sdn > i_sup && i_fc2 > i_sdn);
+        }
+
+        /* 4. Mid-chunk checkpoint snapshot (ckpt_snap_ok) on Mamba-2 layers. */
+        {
+            auto kck = rad_fake::kit(b, {}, { 128 }, 0);
+            int32_t ck_cu[3] = { 0, 64, 128 };
+            kck.b.ckpt_cut = 64;
+            kck.b.ckpt_cu = ck_cu;
+            auto vck = rad_fake::run_passes(b, nemotronh_ktq::step, { kck.get() }, 0, world);
+            CHECK_PASSES(b, vck);
+            const auto opsck = rad_fake::issued_ops(b, *vck[0]);
+            const int n_mamba_prefill = rad_fake::count_issued(opsck, "mamba2_prefill");
+            assert(n_mamba_prefill > 0 && (n_mamba_prefill % 2) == 0);
+            assert((int)vck[0]->snaps.size() == n_mamba_prefill);
         }
     }
 }

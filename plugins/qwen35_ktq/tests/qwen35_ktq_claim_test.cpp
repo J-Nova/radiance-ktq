@@ -28,6 +28,7 @@ void probe_arch(int (*probe_fn)(const RadModelMeta*, RadArchProbe*),
     check(p.chain_pays == RAD_CHAIN_ALWAYS, "probe: chain_pays == RAD_CHAIN_ALWAYS");
     check(p.state_f16_ok == 1, "probe: state_f16_ok == 1");
     check(p.control_vector_ok == 1, "probe: control_vector_ok == 1");
+    check(p.ckpt_snap_ok == 1, "probe: ckpt_snap_ok == 1");
     check(p.kv_stream_ok == 0, "probe: kv_stream_ok == 0");
     check(p.draft_depth == 0 && p.draft_depth_fixed == 0 && p.tree_pays == 0 && p.enc_merge == 0,
           "probe(bare): no drafter, enc_merge == 0");

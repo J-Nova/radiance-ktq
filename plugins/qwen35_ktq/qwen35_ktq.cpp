@@ -514,6 +514,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->state_f16_ok = 1;
     out->control_vector_ok = 1;
+    out->ckpt_snap_ok = 1;
     if (VisionTower::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
         if (k > 0) out->enc_merge = k * k;

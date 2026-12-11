@@ -313,6 +313,30 @@ struct MambaKTQ {
         for (int verify = 1; verify >= 0; --verify) {
             const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
             if (!seqs) continue;
+            const int64_t ck = batch->ckpt_cut;
+            if (!verify && D == 0 && seqs == 1 && ck > 0 && ck < T && batch->ckpt_cu) {
+                for (int64_t p = 0; p < 2; ++p) {
+                    const int64_t n = p == 0 ? ck : T - ck;
+                    const RadOperand cu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                    const RadOperand init =
+                        praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1);
+                    RAD_ISSUE_N(c, op_conv, n, brows(w.xbc, T), RAD_W(taps),
+                                kv_cache(history, layer), cu, RAD_NONE,
+                                praw(cv->state_index, RAD_I32, 1), init, RAD_NONE,
+                                RAD_W(bias), brows(w.conv, T));
+                    RAD_ISSUE_N(c, op_prefill, n, bcol(w.conv, 0, W, T),
+                                bcol(w.conv, W, GN, T), bcol(w.conv, W + GN, GN, T),
+                                brows(w.dt, T), RAD_W(alog), RAD_W(dtb), RAD_W(dskip),
+                                kv_cache(state, layer),
+                                praw2(st->state_index, RAD_I32, 1, pitch), cu, RAD_NONE,
+                                init, brows(w.y, T));
+                    if (p == 0) {
+                        rad_ckpt_snap(c, state, layer);
+                        rad_ckpt_snap(c, history, layer);
+                    }
+                }
+                continue;
+            }
             const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
             const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
             const RadOperand accepted =
@@ -1017,6 +1041,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     out->chain_pays = RAD_CHAIN_ALWAYS;
     out->control_vector_ok = 1;
+    out->ckpt_snap_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "LiLiCorr")) {
         const long long bs = rad_meta_geti(

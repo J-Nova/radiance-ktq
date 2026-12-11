@@ -441,23 +441,53 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     }
 
     if (P > 0) {
-        RAD_ISSUE(c, op_conv_prep,
-                  brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                  kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  ga(T), gb(T),
-                  praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
-                  praw(batch->ctx_lens + D, RAD_I32, P),
-                  brows(w.q, T), brows(w.k, T), brows(w.v, T),
-                  brows(w.gdec, T), brows(w.beta, T));
-        RAD_ISSUE(c, op_kkt,
-                  brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
-                  praw(batch->cu_seqlens + D, RAD_I32, P + 1), brows(w.kkt, T));
-        RAD_ISSUE(c, op_scan,
-                  brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
-                  brows(w.gdec, T), brows(w.beta, T),
-                  kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                  brows(w.o, T), kv_cache(kv_state, layer),
-                  praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        const int64_t ck = batch->ckpt_cut;
+        const bool ck_split = P == 1 && D == 0 && ck > 0 && ck < T && batch->ckpt_cu;
+        if (ck_split) {
+            for (int64_t p = 0; p < 2; ++p) {
+                const int64_t n = p == 0 ? ck : T - ck;
+                const int32_t* cu = batch->ckpt_cu + p;
+                RAD_ISSUE_N(c, op_conv_prep, n,
+                            brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                            ga(T), gb(T),
+                            praw(cv_idx, RAD_I32, 1),
+                            praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                            brows(w.gdec, T), brows(w.beta, T));
+                RAD_ISSUE_N(c, op_kkt, n,
+                            brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                            praw(cu, RAD_I32, 2), brows(w.kkt, T));
+                RAD_ISSUE_N(c, op_scan, n,
+                            brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                            brows(w.gdec, T), brows(w.beta, T),
+                            kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                            brows(w.o, T), kv_cache(kv_state, layer),
+                            praw2(st_idx, RAD_I32, 1, st_w));
+                if (p == 0) {
+                    rad_ckpt_snap(c, kv_state, layer);
+                    rad_ckpt_snap(c, kv_conv, layer);
+                }
+            }
+        } else {
+            RAD_ISSUE(c, op_conv_prep,
+                      brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                      kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      ga(T), gb(T),
+                      praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
+                      praw(batch->ctx_lens + D, RAD_I32, P),
+                      brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                      brows(w.gdec, T), brows(w.beta, T));
+            RAD_ISSUE(c, op_kkt,
+                      brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                      praw(batch->cu_seqlens + D, RAD_I32, P + 1), brows(w.kkt, T));
+            RAD_ISSUE(c, op_scan,
+                      brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                      brows(w.gdec, T), brows(w.beta, T),
+                      kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                      brows(w.o, T), kv_cache(kv_state, layer),
+                      praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+        }
         RAD_ISSUE_N(c, op_gnorm, PT,
                     brow_slice(w.o, DT, PT, v_dim), brow_slice(w.z, DT, PT, v_dim),
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
