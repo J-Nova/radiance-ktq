@@ -57,6 +57,7 @@ New or unfinished models incubate in **Tier 4 (WIP)** ("it works", on-demand sup
 | **Ricursive / Ripple 65B** | Ricursive Ripple 65B Preview | Tier 4 (WIP) -> Tier 3 (Good Support) | `ricursive_ktq.so`, `libr4d_ricursive.so`, `ktqi.so` |
 | **Nemotron-H (Bolt 74B-A9B)** | Nemotron 3.5 Bolt 74B-A9B (note: Bolt E4B is Gemma 4 edge under Tier 1) | Tier 4 (WIP) -> Tier 3 (Good Support; optional Tier 2 if a clear long-context Mamba use case emerges) | `nemotronh_ktq.so`, `ktqi.so` |
 | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4exp`), Qwen 4 dense (`qwen4`) | Tier 4 (WIP, no public KTQ checkpoint yet) -> Tier 4 | `qwen4_ktq.so` (`qwen4exp`, `qwen4`), `libr4d_qwen4moe.so`, `ktqi.so` |
+| **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + `iq4_nl` Engram + `mxfp4` DSpark (community-contributed TP8 support by `@Nunze`) | Tier 4 (WIP) -> Tier 4 | `deepseek41_ktq.so`, `ktqi.so` |
 
 ### Outside the 4 Model Tiers
 
@@ -150,6 +151,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 | `architectures/hyv4flash.so` | Tencent Hy4-flash KTQ MoE (`shared_side` overlap), sparse MLA, Engram (RAM + disk), Dragonfly-2, control vectors, and vision tower | Hy4-flash (Tier 4 -> Tier 3) |
 | `architectures/ricursive_ktq.so` | Ricursive Ripple-65B-Preview KTQ dense (80-layer 4:1 hybrid sliding/full NoPE gated attention, PeriNorm, `valres_lerp`, clamped SwiGLU, DFlash2, TP2/TP4 rerank, control vectors) | Ripple 65B Preview (Tier 4 -> Tier 3) |
 | `architectures/qwen4_ktq.so` | Multi-claim Qwen4 MoE (`qwen4moe`), Qwen4-Exp (`qwen4exp`), and Qwen4 dense (`qwen4`) KTQ plugin (hybrid GDN/QSA, HyperConn, `--prefill-span`, FP8 or 4-bit per-group affine PLE in RAM, native MTP and DFlash2 with `ktqi_rerank`, BF16 vision/video tower, control vectors) | Qwen4-35B-A3B (Tier 1); Qwen3.8-Flash-Next, Qwen4 dense (Tier 4) |
+| `architectures/deepseek41_ktq.so` | DeepSeek-V4.1-Flash KTQ architecture plugin (4-class `_mod4` ETP MoE, mixed GGUF + KTQ container support, native `mxfp4a8` DSpark drafter, Engram, BF16 vision tower) | DeepSeek-V4.1-Flash (Tier 4 WIP, community) |
 
 > **Hy4-flash on stock Radiance `v2.9.0`:** `hyv4flash.so` and `libr4d_hy4flash.so` run Hy4-flash KTQ and legacy EXL3-V3 weights out of the box on unmodified stock Radiance `v2.9.0`, including BF16 vision, native Jinja chat template (`str.format()`, thinking, and tool calls), DFly2 speculation, and both `ngram-placement: ram` and `ngram-placement: disk` (stock `libavx.so` per-row `RowScale` direct I/O). See [`plugins/hyv4flash_ktq/README.md`](plugins/hyv4flash_ktq/README.md) and [`examples/hy4-flash-tp2.yaml`](examples/hy4-flash-tp2.yaml).
 
@@ -164,7 +166,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 - [Stock Radiance Feature Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md)
 - [Legacy Debt Cleanup and Ownership Plan (`docs/CLEANUP_AND_OWNERSHIP.md`)](docs/CLEANUP_AND_OWNERSHIP.md)
 - [Ready-to-Use Serving Examples (`examples/README.md`)](examples/README.md)
-- Plugin guides: [`ktqi`](plugins/ktqi/README.md), [`ktqquant`](plugins/ktqquant/README.md), [`libr4d_bailing`](plugins/libr4d_bailing/README.md), [`hyv4flash`](plugins/hyv4flash_ktq/README.md), [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md), [`ricursive_ktq`](plugins/ricursive_ktq/README.md), [`libr4d_ricursive`](plugins/libr4d_ricursive/README.md), [`qwen4_ktq`](plugins/qwen4_ktq/README.md), [`libr4d_qwen4moe`](plugins/libr4d_qwen4moe/README.md), [`libr4d_qwen4_prefill`](plugins/libr4d_qwen4_prefill/README.md), [`qwen35_ktq`](plugins/qwen35_ktq/README.md), [`gemma4_ktq`](plugins/gemma4_ktq/README.md), [`bailing_ktq`](plugins/bailing_ktq/README.md), [`nemotronh_ktq`](plugins/nemotronh_ktq/README.md)
+- Plugin guides: [`ktqi`](plugins/ktqi/README.md), [`ktqquant`](plugins/ktqquant/README.md), [`libr4d_bailing`](plugins/libr4d_bailing/README.md), [`hyv4flash`](plugins/hyv4flash_ktq/README.md), [`libr4d_hy4flash`](plugins/libr4d_hy4flash/README.md), [`ricursive_ktq`](plugins/ricursive_ktq/README.md), [`libr4d_ricursive`](plugins/libr4d_ricursive/README.md), [`qwen4_ktq`](plugins/qwen4_ktq/README.md), [`libr4d_qwen4moe`](plugins/libr4d_qwen4moe/README.md), [`libr4d_qwen4_prefill`](plugins/libr4d_qwen4_prefill/README.md), [`qwen35_ktq`](plugins/qwen35_ktq/README.md), [`gemma4_ktq`](plugins/gemma4_ktq/README.md), [`bailing_ktq`](plugins/bailing_ktq/README.md), [`nemotronh_ktq`](plugins/nemotronh_ktq/README.md), [`deepseek41_ktq`](plugins/deepseek41_ktq/README.md)
 
 ## Credits and Acknowledgments
 
