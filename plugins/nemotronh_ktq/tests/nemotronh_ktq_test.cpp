@@ -23,6 +23,8 @@ struct V3Weight {
 static std::unordered_map<std::string, V3Weight> V3_MAP;
 static std::vector<std::pair<int64_t, int64_t>> LAYER_EF;
 static int EXPERTS_PLAIN = 0;
+static int EXPERT_UP_M = 48;
+static int EXPERT_DN_M = 64;
 static int HAS_RADIO_WEIGHTS = 0;
 static int FORCE_SSM_DT_KTQI = 0;
 static int FORCE_TOK_KTQI = 0;
@@ -79,7 +81,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                                   ? LAYER_EF[(size_t)l].second
                                   : 2048;
             if (EXPERTS_PLAIN) *out = rad_enc_plain(RAD_BF16);
-            else ktqi_encoding_make(48, KTQI_CB_MAD, 0, F, 1024, out);
+            else ktqi_encoding_make(EXPERT_UP_M, KTQI_CB_MAD, 0, F, 1024, out);
             if (shape) { shape[0] = F; shape[1] = 1024; }
             if (rank) *rank = 2;
             return RAD_OK;
@@ -90,7 +92,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                                   ? LAYER_EF[(size_t)l].second
                                   : 2048;
             if (EXPERTS_PLAIN) *out = rad_enc_plain(RAD_BF16);
-            else ktqi_encoding_make(64, KTQI_CB_MAD, 0, 1024, F, out);
+            else ktqi_encoding_make(EXPERT_DN_M, KTQI_CB_MAD, 0, 1024, F, out);
             if (shape) { shape[0] = 1024; shape[1] = F; }
             if (rank) *rank = 2;
             return RAD_OK;
@@ -929,23 +931,32 @@ void test_prefetch_beside_and_draft_coupling() {
         assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == 0);
     }
 
-    /* TP2 with prefetch declared: 88 trunk prefetch ops targeting next layer's input (and head on
-     * last layer), plus dc.prefetch = 12 MiB. */
+    /* TP2 with prefetch declared: 88 next-layer trunk prefetch ops + 40 Mamba-2 op_pf_out
+     * prefetches (clamped <= 8 MiB), plus dc.prefetch = 12 MiB. */
     {
         RadBuilder bp{};
         RadBuildCtx ctxp = make_ctx(0, 2, 512, 7);
         ctxp.max_seqs = 40;
         assert(nemotronh_ktq::declare(&bp, m, &ctxp) == RAD_OK);
-        assert(rad_fake::count_op(bp, "prefetch") == 88);
+        assert(rad_fake::count_op(bp, "prefetch") == 88 + 40);
         assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == nemotronh_ktq::kPrefetchBytes);
 
-        std::vector<const RecOp*> pf_ops;
+        std::vector<const RecOp*> pf_next, pf_mamba;
         for (const auto& op : bp.ops) {
-            if (op.op == "prefetch") pf_ops.push_back(&op);
+            if (op.op != "prefetch") continue;
+            assert(op.w.size() == 1);
+            const std::string& wname = bp.weights[(size_t)op.w[0] - 1].name;
+            if (wname.find(".ssm_out.weight") != std::string::npos) pf_mamba.push_back(&op);
+            else                                                    pf_next.push_back(&op);
         }
-        assert(pf_ops.size() == 88);
+        assert(pf_mamba.size() == 40);
+        for (const RecOp* o : pf_mamba) {
+            const int64_t bytes = rad_fake::pint(o, "bytes");
+            assert(bytes > 0 && bytes <= nemotronh_ktq::kMambaOutPrefetchBytes);
+        }
+        assert(pf_next.size() == 88);
         for (size_t l = 0; l < 88; ++l) {
-            const RecOp* o = pf_ops[l];
+            const RecOp* o = pf_next[l];
             assert(rad_fake::pint(o, "bytes") == nemotronh_ktq::kPrefetchBytes);
             assert(o->w.size() == 1);
             const std::string& wname = bp.weights[(size_t)o->w[0] - 1].name;
@@ -961,12 +972,23 @@ void test_prefetch_beside_and_draft_coupling() {
             }
         }
 
-        /* Decode (n_tok <= 32, e.g. 2, 8, and 32): issued on lane 1 when ChainOn(0), lane 0 when
-         * ChainOn(1). */
+        /* Decode (n_tok <= 32, D <= 4):
+         * - T = 2 and T = 8: a8g128 AQ is inactive (xb is T=1 only, int8_verify starts at T=17),
+         *   so 83 non-tapped layers fold op_ar into ar_rmsnorm (skipping op_pf) while 5 tapped
+         *   layers (5, 19, 33, 47, 61) issue op_pf + 40 Mamba-2 op_pf_out = 45 prefetches.
+         * - T = 32: int8_verify AQ is active on layers 0..86 (87 op_pf + 40 op_pf_out = 127;
+         *   layer 87 folds into op_final_arn). */
         auto k_dec = rad_fake::kit(bp, { 1, 1 }, {});
         auto k_ver = rad_fake::kit(bp, { 8 }, {});
         auto k_dec32 = rad_fake::kit(bp, std::vector<int>(4, 8), {});
-        for (const auto* k : { k_dec.get(), k_ver.get(), k_dec32.get() }) {
+        const std::pair<const rad_fake::Kit*, int> dec_cases[] = {
+            { k_dec.get(), 45 },
+            { k_ver.get(), 45 },
+            { k_dec32.get(), 127 },
+        };
+        for (const auto& dc : dec_cases) {
+            const auto* k = dc.first;
+            const int want = dc.second;
             auto v0 = rad_fake::run_passes(bp, nemotronh_ktq::step, { k }, 0, 2);
             CHECK_PASSES(bp, v0);
             int pf0 = 0, lane1_pf = 0;
@@ -977,7 +999,7 @@ void test_prefetch_beside_and_draft_coupling() {
                     if (is.lane == 1) ++lane1_pf;
                 }
             }
-            assert(pf0 == 88 && lane1_pf == 88 && !v0[0]->joins.empty());
+            assert(pf0 == want && lane1_pf == want && !v0[0]->joins.empty());
 
             ChainOn ch(1);
             auto v1 = rad_fake::run_passes(bp, nemotronh_ktq::step, { k }, 0, 2);
@@ -990,7 +1012,15 @@ void test_prefetch_beside_and_draft_coupling() {
                     if (is.lane == 0) ++lane0_pf;
                 }
             }
-            assert(pf1 == 88 && lane0_pf == 88 && v1[0]->joins.empty());
+            assert(pf1 == want && lane0_pf == want && v1[0]->joins.empty());
+        }
+
+        /* Decode with D = 5 (> 4) and n_tok = 32 (<= 32): op_pf_out is skipped, 87 next-layer run. */
+        {
+            auto k_d5 = rad_fake::kit(bp, { 8, 6, 6, 6, 6 }, {});
+            auto vd5 = rad_fake::run_passes(bp, nemotronh_ktq::step, { k_d5.get() }, 0, 2);
+            CHECK_PASSES(bp, vd5);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(bp, *vd5[0]), "prefetch") == 87);
         }
 
         /* Decode with n_tok == 33 (> 32), prefill with n_tok == 16, and mixed with n_tok == 9:
@@ -1410,7 +1440,8 @@ void test_tp_multimodal_and_simultaneous_radio_lili() {
                 const RecOp* o = b.op_of(v[0]->issues[ii].op);
                 if (!o) continue;
                 if (o->op == "scatter_rows" && idx_scatter < 0) idx_scatter = (int)ii;
-                if (o->op == "all_reduce" && idx_ar < 0) idx_ar = (int)ii;
+                if ((o->op == "all_reduce" || o->op == "ar_rmsnorm") && idx_ar < 0)
+                    idx_ar = (int)ii;
             }
             assert(idx_scatter >= 0 && idx_ar >= 0 && idx_scatter < idx_ar);
         }
@@ -1721,8 +1752,9 @@ void test_moe_router_fuse_inv_and_sideops() {
             const auto ops4k = rad_fake::issued_ops(b, *v4k[0]);
             assert(rad_fake::count_issued(ops4k, "router_sigmoid_topk_scatter") == 0);
             assert(rad_fake::count_issued(ops4k, "moe_scatter_inv") == 80);
-            assert(rad_fake::count_issued(ops4k, "moe_gather_inv") == 80);
-            const int i_gat2 = find_issue(*v4k[0], "moe_gather_inv", "", 1);
+            assert(rad_fake::count_issued(ops4k, KTQI_OP_MOE_DNG) == 80);
+            assert(rad_fake::count_issued(ops4k, "moe_gather_inv") == 0);
+            const int i_gat2 = find_issue(*v4k[0], KTQI_OP_MOE_DNG, "", 1);
             const int i_sup = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_up_shexp.weight.record");
             const int i_sdn = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_down_shexp.weight.record");
             const int i_fc2 = find_issue(*v4k[0], rad::ktq::kKtqiDenseOp, p + "ffn_latent_out.weight.record");
@@ -1741,6 +1773,131 @@ void test_moe_router_fuse_inv_and_sideops() {
             const int n_mamba_prefill = rad_fake::count_issued(opsck, "ssd_update");
             assert(n_mamba_prefill > 0 && (n_mamba_prefill % 2) == 0);
             assert((int)vck[0]->snaps.size() == n_mamba_prefill);
+        }
+    }
+}
+
+void test_issue_256_arn_i8v_dng_span_p2() {
+    std::printf("[TEST] Issue #256: TP2 ar_rmsnorm + a8g128 coexistence, K4/K6 int8_verify, "
+                "down_gather, span_pass_step, final norm elision, R16 lm_head span...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+
+    /* 1. K4 (weighted avg <= 5.1 bpw) turns int8_verify on; K6 (> 5.1 bpw) turns it off. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, false);
+        EXPERT_UP_M = 48;
+        EXPERT_DN_M = 64;
+        RadBuilder bk4{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&bk4, m, &ctx) == RAD_OK);
+        bool saw_on = false;
+        for (const auto& op : bk4.ops) {
+            if (op.op == rad::ktq::kKtqiDenseOp && rad_fake::pint(&op, "int8_verify") == 1)
+                saw_on = true;
+        }
+        assert(saw_on);
+
+        for (auto& kv : V3_MAP) kv.second.m = 96;
+        EXPERT_UP_M = 96;
+        EXPERT_DN_M = 96;
+        RadBuilder bk6{};
+        assert(nemotronh_ktq::declare(&bk6, m, &ctx) == RAD_OK);
+        bool saw_k6_on = false;
+        for (const auto& op : bk6.ops) {
+            if (op.op == rad::ktq::kKtqiDenseOp && rad_fake::pint(&op, "int8_verify") == 1)
+                saw_k6_on = true;
+        }
+        assert(!saw_k6_on);
+
+        EXPERT_UP_M = 48;
+        EXPERT_DN_M = 64;
+        reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
+    }
+
+    /* 2. TP2 exact wire without a8g128: 89 ar_rmsnorm (embed + 87 inter-layer + final),
+     * 0 all_reduce, 0 add_rmsnorm, 0 add; n_out == 0 elides final norm/arn; R16 lm_head span
+     * uses all_gather for n_out <= 16 and falls back for n_out > 16. */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, false);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 4096, 0, 0);
+        ctx.max_seqs = 24;
+        ctx.span_pass_step = 1;
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+        assert(nemotronh_ktq::g_models[0]->op_logits_span != 0);
+        assert(nemotronh_ktq::g_models[0]->op_logits_gather != 0);
+
+        /* Decode with n_out = 4 (<= 16): 89 ar_rmsnorm, 0 all_reduce, 1 all_gather for lm_head. */
+        auto kd4 = rad_fake::kit(b, { 1, 1, 1, 1 }, {});
+        auto vd4 = rad_fake::run_passes(b, nemotronh_ktq::step, { kd4.get() }, 0, 2);
+        CHECK_PASSES(b, vd4);
+        const auto ops4 = rad_fake::issued_ops(b, *vd4[0]);
+        assert(rad_fake::count_issued(ops4, "ar_rmsnorm") == 89);
+        assert(rad_fake::count_issued(ops4, "all_reduce") == 0);
+        assert(rad_fake::count_issued(ops4, "add_rmsnorm") == 0);
+        assert(rad_fake::count_issued(ops4, "add") == 40); /* 40 MoE shared-arm op_join adds, 0 residual adds */
+        assert(rad_fake::count_issued(ops4, "all_gather") == 1);
+
+        /* Decode with n_out = 20 (> 16): lm_head falls back to full replicated op_logits. */
+        auto kd20 = rad_fake::kit(b, std::vector<int>(20, 1), {});
+        auto vd20 = rad_fake::run_passes(b, nemotronh_ktq::step, { kd20.get() }, 0, 2);
+        CHECK_PASSES(b, vd20);
+        const auto ops20 = rad_fake::issued_ops(b, *vd20[0]);
+        assert(rad_fake::count_issued(ops20, "ar_rmsnorm") == 89);
+        assert(rad_fake::count_issued(ops20, "all_gather") == 0);
+
+        /* Prefill T = 4096 with n_out == 0 and span_pass_step = 1:
+         * - 1 MoE pass instead of 2 (40 moe_scatter_inv + 40 moe_ktq_down_gather).
+         * - Final norm/add/ar_rmsnorm elided (88 ar_rmsnorm, 1 trailing layer all_reduce, 0 add). */
+        auto kpf = rad_fake::kit(b, {}, { 4096 }, 0);
+        kpf->b.n_out = 0;
+        auto vpf = rad_fake::run_passes(b, nemotronh_ktq::step, { kpf.get() }, 0, 2);
+        CHECK_PASSES(b, vpf);
+        const auto opspf = rad_fake::issued_ops(b, *vpf[0]);
+        assert(rad_fake::count_issued(opspf, "moe_scatter_inv") == 40);
+        assert(rad_fake::count_issued(opspf, KTQI_OP_MOE_DNG) == 40);
+        assert(rad_fake::count_issued(opspf, "moe_gather_inv") == 0);
+        assert(rad_fake::count_issued(opspf, "ar_rmsnorm") == 88);
+        assert(rad_fake::count_issued(opspf, "all_reduce") == 1);
+        assert(rad_fake::count_issued(opspf, "add") == 40); /* 40 MoE shared-arm op_join adds, 0 residual/final adds */
+        assert(rad_fake::count_issued(opspf, "add_rmsnorm") == 0);
+        assert(rad_fake::count_issued(opspf, "gather_rows") == 0);
+        assert(rad_fake::count_issued(opspf, "all_gather") == 40); /* 40 MoE router all_gather, 0 lm_head */
+    }
+
+    /* 3. TP2 coexistence with a8g128:
+     * - T = 1 (form=xb) and T = 32 (int8_verify): input norm uses ktqi_actq + standalone all_reduce,
+     *   while final norm still fuses into ar_rmsnorm (88 ktqi_actq, 1 ar_rmsnorm, 88 all_reduce).
+     * - T = 8 (between xb=1 and int8_verify=17): aq_in is inactive, so all 89 collectives fuse
+     *   into ar_rmsnorm (0 ktqi_actq, 89 ar_rmsnorm, 0 all_reduce). */
+    {
+        MetaBuild mb;
+        RadModelMeta* m = mb.finish(false, false, true);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 0, 0);
+        ctx.max_seqs = 8;
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+        auto k1 = rad_fake::kit(b, { 1 }, {});
+        auto k8 = rad_fake::kit(b, { 8 }, {});
+        auto k32 = rad_fake::kit(b, {}, { 32 }, 1);
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step, { k1.get(), k8.get(), k32.get() }, 0, 2);
+        CHECK_PASSES(b, v);
+        for (size_t idx : { (size_t)0, (size_t)2 }) {
+            const auto ops = rad_fake::issued_ops(b, *v[idx]);
+            assert(rad_fake::count_issued(ops, "ktqi_actq") == 88);
+            assert(rad_fake::count_issued(ops, "ar_rmsnorm") == 1);
+            assert(rad_fake::count_issued(ops, "all_reduce") == 88);
+        }
+        {
+            const auto ops8 = rad_fake::issued_ops(b, *v[1]);
+            assert(rad_fake::count_issued(ops8, "ktqi_actq") == 0);
+            assert(rad_fake::count_issued(ops8, "ar_rmsnorm") == 89);
+            assert(rad_fake::count_issued(ops8, "all_reduce") == 0);
         }
     }
 }
@@ -1764,6 +1921,7 @@ int main() {
     test_puzzle_bare_prefix();
     test_hardening_guards_and_null_handles();
     test_moe_router_fuse_inv_and_sideops();
+    test_issue_256_arn_i8v_dng_span_p2();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_ktq_test: all checks passed\n");
     return 0;
