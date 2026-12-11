@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
+/* libr4d_hy4flash_host_test.cpp -- host unit tests for libr4d_hy4flash delta schemas,
+ * kernel rows, zero stock v2.9.0 overlap, chaining/collective/concurrency flags,
+ * and tuned config helpers (builds without ROCm). */
+#include "r4d_plugin.h"
+#include "rad_abi_layout.h"
+#include "rad_test.h"
+
+#include <cstdint>
+#include <cstring>
+#include <set>
+#include <string>
+
+extern "C" {
+uint32_t             rad_plugin_abi_version(void);
+uint64_t             rad_plugin_abi_layout(void);
+const RadPluginInfo* rad_plugin_info(void);
+int                  rad_kernel_schema_count(void);
+const RadOpSchema*   rad_kernel_schema_at(int);
+int                  rad_kernel_count(void);
+const RadKernelInfo* rad_kernel_at(int);
+int                  rad_kernel_concurrent(int);
+int                  rad_kernel_chain(int);
+int                  rad_kernel_collective(int);
+
+/* Device launch / init stubs so r4d_rows.cpp links in HIP=OFF host-only builds. */
+int     r4d_rad_dsa_score(const RadArgs*, RadStream)                   { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_dsa_query_i8(const RadArgs*, RadStream)                { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_kv_store_i8(const RadArgs*, RadStream)                 { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_kv_store_streamed(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_qsa_select(const RadArgs*, RadStream)                  { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_mla_row_norm_rope_store(const RadArgs*, RadStream)     { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_moe_gather_inv_i8g(const RadArgs*, RadStream)          { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_cast_rowtopk(const RadArgs*, RadStream)                { return RAD_E_UNSUPPORTED; }
+int64_t r4d_rad_rowtopk_scratch(const RadArgs*)                        { return 0; }
+int     r4d_rad_dequant_fp8(const RadArgs*, RadStream)                 { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_ln_init(const RadParam*, int, int, int, void**)     { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_ln_host_init(const RadParam*, int, int, int, void**){ return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_hc_wide_init(const RadParam*, int, int, int, void**){ return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int, int, void**) {
+    return RAD_E_UNSUPPORTED;
+}
+void    r4d_rad_ar_fini(void*)                                         {}
+int     r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs*, RadStream)     { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
+}
+
+namespace {
+
+const RadKernelInfo* find_kernel(const char* name, int* idx_out = nullptr) {
+    const int n = rad_kernel_count();
+    for (int i = 0; i < n; ++i) {
+        const RadKernelInfo* k = rad_kernel_at(i);
+        if (k && k->name && std::strcmp(k->name, name) == 0) {
+            if (idx_out) *idx_out = i;
+            return k;
+        }
+    }
+    return nullptr;
+}
+
+const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
+    if (!k) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
+bool str_has_token(const char* s, const char* tok) {
+    if (!s || !tok) return false;
+    const size_t tlen = std::strlen(tok);
+    const char* p = s;
+    while (*p) {
+        while (*p == ' ') ++p;
+        const char* start = p;
+        while (*p && *p != ' ') ++p;
+        if ((size_t)(p - start) == tlen && std::memcmp(start, tok, tlen) == 0) return true;
+    }
+    return false;
+}
+
+}  /* namespace */
+
+TEST(exports_match_abi_and_plugin_info) {
+    CHECK_EQ(rad_plugin_abi_version(), (uint32_t)RAD_ABI_VERSION);
+    CHECK_EQ(rad_plugin_abi_layout(), rad_abi_layout());
+    const RadPluginInfo* info = rad_plugin_info();
+    REQUIRE(info != nullptr);
+    CHECK_EQ(info->kind, (uint32_t)RAD_PLUGIN_KERNEL);
+    CHECK(std::strcmp(info->name, "libr4d_hy4flash") == 0);
+    CHECK(std::strcmp(info->build_target, "gfx1201") == 0);
+}
+
+TEST(exact_delta_schema_and_row_set) {
+    static const std::set<std::string> kExpectedSchemas = {
+        "dsa_score",
+        "dsa_query_i8",
+        "hy4_kv_store",
+        "hy4_kv_store_streamed",
+        "hy4_qsa_select",
+        "mla_row_norm_rope_store",
+        "moe_gather_inv_i8g",
+        "cast_row_topk",
+        "dequant",
+        "quant_act_fp8",
+        "had_quant_act_fp8",
+        "ar_rmsnorm_ihc_junction",
+    };
+
+    CHECK_EQ(rad_kernel_schema_count(), (int)kExpectedSchemas.size());
+    std::set<std::string> got_schemas;
+    for (int i = 0; i < rad_kernel_schema_count(); ++i) {
+        const RadOpSchema* s = rad_kernel_schema_at(i);
+        REQUIRE(s != nullptr && s->op != nullptr);
+        got_schemas.insert(s->op);
+    }
+    CHECK(got_schemas == kExpectedSchemas);
+
+    static const std::set<std::string> kExpectedRows = {
+        "dsa_score_fp8_h16",
+        "dsa_score_i8",
+        "dsa_score_i8_h16",
+        "dsa_query_i8",
+        "hy4_kv_store_i8",
+        "hy4_kv_store_streamed_i8",
+        "hy4_qsa_select_bf16",
+        "mla_row_norm_rope_store_bf16",
+        "moe_gather_inv_i8g",
+        "cast_rowtopk_f32",
+        "dequant_fp8_bf16",
+        "quant_act_fp8_grp",
+        "had_quant_act_fp8",
+        "ar_rmsnorm_ihc_junction",
+        "ar_rmsnorm_ihc_junction_4rank",
+        "ar_rmsnorm_ihc_junction_4rank_lane",
+        "ar_rmsnorm_ihc_junction_host",
+        "ar_rmsnorm_ihc_junction_4rank_host",
+        "ar_rmsnorm_ihc_junction_4rank_lane_host",
+    };
+
+    CHECK_EQ(rad_kernel_count(), (int)kExpectedRows.size());
+    std::set<std::string> got_rows;
+    for (int i = 0; i < rad_kernel_count(); ++i) {
+        const RadKernelInfo* k = rad_kernel_at(i);
+        REQUIRE(k != nullptr && k->name != nullptr && k->op != nullptr);
+        CHECK_EQ(k->domain, RAD_DOMAIN_DEVICE);
+        CHECK(k->launch != nullptr);
+        CHECK(kExpectedSchemas.count(k->op) == 1);
+        got_rows.insert(k->name);
+    }
+    CHECK(got_rows == kExpectedRows);
+}
+
+TEST(zero_stock_v290_band_overlap) {
+    /* Verify removed stock v2.9.0 ops are completely absent. */
+    static const char* const kForbiddenOps[] = {
+        "embed_lookup", "embed_lookup_q", "gather_rows", "scatter_rows", "cast",
+        "rmsnorm", "rmsnorm_rows", "rmsnorm_p", "layernorm", "add_rmsnorm",
+        "grid_embed", "grid_embed_aa", "grid_embed_cpe", "grid_embed_sf",
+        "gemm_nt_bias", "add", "mul", "mul_weight", "fill", "sigmoid",
+        "logit_softcap", "scale", "silu_mul", "gelu_mul", "rope", "rope_rows",
+        "kv_store", "kv_store_streamed", "logits_gemm", "logit_rerank",
+        "mla_attn_paged_sink", "mla_attn_sel_sink", "attn_kv_sink",
+        "ihc_pre", "ihc_post", "rmsnorm_ihc_junction", "gate_mul",
+        "mla_project_kv", "mla_expand_gate", "mla_expand_gate_had_quant_i8g",
+        "mla_kv_split", "dfly_sel", "engram_ids", "engram_ids_multi",
+        "engram_norm", "engram_gate", "engram_gate_ihc_attn",
+        "row_topk", "row_topk_merge", "quant_act_i8g", "had_quant_act_i8g",
+        "qsa_select", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8",
+        "qsa_work_pool_tail", "idx_score", "quant_cols_fp8",
+    };
+    for (int i = 0; i < rad_kernel_count(); ++i) {
+        const RadKernelInfo* k = rad_kernel_at(i);
+        for (const char* fop : kForbiddenOps) {
+            CHECK(std::strcmp(k->op, fop) != 0);
+        }
+        /* dsa_score must never shadow stock 32-head FP8 (heads=32, fp8_e4m3). */
+        if (std::strcmp(k->op, "dsa_score") == 0) {
+            const RadConstraint* hc = find_constraint(k, "heads");
+            const RadConstraint* dt = find_constraint(k, "dtype");
+            REQUIRE(hc != nullptr && dt != nullptr);
+            const bool is_stock_band = (hc->op == RAD_C_EQ && hc->ival == 32 &&
+                                        dt->sval && str_has_token(dt->sval, "fp8_e4m3"));
+            CHECK(!is_stock_band);
+        }
+        /* quant_act_fp8 must never shadow stock group=32 or group=128. */
+        if (std::strcmp(k->op, "quant_act_fp8") == 0) {
+            const RadConstraint* gc = find_constraint(k, "group");
+            REQUIRE(gc != nullptr && gc->op == RAD_C_IN && gc->sval != nullptr);
+            CHECK(!str_has_token(gc->sval, "32"));
+            CHECK(!str_has_token(gc->sval, "128"));
+            CHECK(str_has_token(gc->sval, "16"));
+            CHECK(str_has_token(gc->sval, "64"));
+        }
+    }
+}
+
+TEST(chaining_collective_and_concurrency_flags) {
+    static const std::set<std::string> kUnchained = {
+        "dsa_score_fp8_h16",
+        "dsa_score_i8",
+        "dsa_score_i8_h16",
+        "dsa_query_i8",
+    };
+    int n_chained = 0;
+    int n_coll = 0;
+    for (int i = 0; i < rad_kernel_count(); ++i) {
+        const RadKernelInfo* k = rad_kernel_at(i);
+        const bool expect_chain = (kUnchained.count(k->name) == 0);
+        CHECK_EQ(rad_kernel_chain(i), expect_chain ? 2 : 0);
+        if (expect_chain) ++n_chained;
+
+        const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
+        CHECK_EQ(rad_kernel_collective(i), is_ar ? 1 : 0);
+        CHECK_EQ(rad_kernel_concurrent(i), is_ar ? 0 : 1);
+        if (is_ar) {
+            ++n_coll;
+            CHECK(k->init != nullptr && k->fini != nullptr);
+            const RadConstraint* p2p = find_constraint(k, RAD_FACT_P2P);
+            REQUIRE(p2p != nullptr && p2p->op == RAD_C_EQ);
+            const bool is_host = (std::strstr(k->name, "_host") != nullptr);
+            CHECK_EQ(p2p->ival, is_host ? 0 : 1);
+        }
+    }
+    CHECK_EQ(n_chained, 15);
+    CHECK_EQ(n_coll, 6);
+}
+
+TEST(tuned_cfg_defaults_and_ar_fence_threshold) {
+    R4dArCfg ar{};
+    r4d_cfg_ar(nullptr, &ar);
+    CHECK_EQ(ar.nblocks, 0);
+    CHECK_EQ(ar.nthreads, 1024);
+    CHECK_EQ(ar.drain, 3);
+    CHECK_EQ(ar.acq, 0);
+    CHECK_EQ(ar.pub, 1);
+
+    /* 4-rank collective >= 131072 elements forces drain=1. */
+    RadTensor t{};
+    t.rank = 2;
+    t.shape[0] = 64;
+    t.shape[1] = 2048;
+    t.stride[0] = 2048;
+    t.stride[1] = 1;
+    RadParam ps[] = { RAD_INT("world_size", 4) };
+    RadArgs a{};
+    a.t = &t;
+    a.n_t = 1;
+    a.p = ps;
+    a.n_p = 1;
+    a.world_size = 4;
+    r4d_cfg_ar(&a, &ar);
+    CHECK_EQ(ar.drain, 1);
+
+    R4dTopkCfg tk{};
+    r4d_cfg_topk(nullptr, &tk);
+    CHECK_EQ(tk.rc, 0);
+    CHECK_EQ(tk.nch, 0);
+    CHECK_EQ(tk.pt1, 8);
+}
+
+RAD_TEST_MAIN()
