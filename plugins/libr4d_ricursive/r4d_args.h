@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* r4d_args.h -- shared parameter, operand, and contiguity helpers for libr4d_ricursive.
  *
  * Pure host-safe helpers over rad_abi.h and rad_plugin.h (no HIP dependency), so host table and

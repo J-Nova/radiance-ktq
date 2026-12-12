@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_enc.h -- the encoding checks libr4d's relayouts make before rearranging a weight.
  *
  * A relayout that rearranged an encoding its kernel does not read would hand the kernel bytes

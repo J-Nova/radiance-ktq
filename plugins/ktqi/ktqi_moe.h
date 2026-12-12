@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_moe.h -- what the routed-expert ops' host files share (moe.c: the device rows' host side; moe_ref.c: the host
  * reference). The ops: include/ktqi_moe_abi.h. */
 #ifndef KTQI_MOE_H
@@ -25,6 +28,8 @@ int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);
 void    ktqi_moe_env_reload(void);
+int     ktqi_moe_init(const RadParam* p, int n_p, int rank, int world_size, void** out);
+void    ktqi_moe_fini(void* inst);
 int     ktqi_moe_gu_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dn_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_up_launch(const RadArgs* a, RadStream s);

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_gemm_args.h -- the skinny GEMMs' operand lists and their split law.
  *
  * The launch law (ladders, caps, `pick_sk`, a bound rule per weight grid) lives beside the kernels

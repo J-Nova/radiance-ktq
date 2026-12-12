@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 // DFlash2 grouped dynamic depthwise convolution -- device math only.
 //
 // Free of <hip/hip_runtime.h> so the same source compiles standalone to gfx1201 assembly with a

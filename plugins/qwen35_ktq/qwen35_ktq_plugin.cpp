@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
 /* qwen35_ktq_plugin.cpp -- multi-claim ABI 48 architecture plugin for Qwen3.5 / 3.6 / 3.8
  * dense (`qwen35`) and routed MoE (`qwen35moe`, e.g. Ornith-1.5-35B-A3B) KTQ containers.
  *

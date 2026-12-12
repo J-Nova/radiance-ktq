@@ -268,6 +268,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 "architectures/nemotronh_ktq.so",
                 "architectures/hyv4flash.so",
                 "architectures/ricursive_ktq.so",
+                "architectures/deepseek41_ktq.so",
             ]
             for rel_path in plugins:
                 p = home / rel_path

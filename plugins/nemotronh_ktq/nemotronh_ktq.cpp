@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/nemotronh (v2.9.0), modified for KTQ.
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *
  * Implements Plugin ABI 48 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
@@ -1051,14 +1054,17 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     }
     if (Radio::present(meta)) {
         const double r = rad_meta_getf(meta, "downsample_ratio", 0.0);
-        const int64_t mg = r > 0.0 ? (int64_t)std::llround(1.0 / r) : 0;
-        out->enc_merge = mg * mg;
+        const double inv = r > 0.0 ? 1.0 / r : 0.0;
+        const int64_t mg = (std::isfinite(inv) && inv > 0.0 && inv <= 4294967296.0)
+            ? (int64_t)std::llround(inv)
+            : 0;
+        if (mg > 0 && mg <= INT64_MAX / mg) out->enc_merge = mg * mg;
     }
     return RAD_OK;
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
+    if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
     if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
         rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
     }
@@ -1221,6 +1227,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_h = bf("normed", { T, E });
     m.b_hout = bf("logit_input", { g.max_logit_rows, E });
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
     m.aq.name = nm.f("aq");
     m.aq.rows = T;
@@ -1362,8 +1369,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(m.radio.declare(b, meta, ctx, nm, E, (int)s.n_layer + 64));
     if (m.radio.on) RAD_ARCH_TRY(m.media.declare(b, T, E, m.b_x));
 
-    /* Drafter anchor taps when speculating with LiLiCorr. */
-    if (ctx->max_spec > 0) {
+    /* Drafter anchor taps when speculating with LiLiCorr (skip when --spec-ngram sets draft_head_off). */
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "LiLiCorr")) {
             if (ctx->draft_coupling != 0) {
@@ -1404,7 +1411,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          sh_lo, sh_hi, sh_w, sh_tot));
         }
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, b_row_gates));
     }
     if (sh_w > 0) {
         if (m.aq.buf)    RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf));
@@ -1413,23 +1420,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int l = 0; l < (int)m.layers.size(); ++l) {
-            rad_weight nx_w = m.wt_head.pf_weight();
+            const KtqDenseWeight* nx_wt = &m.wt_head;
             if (l + 1 < (int)m.layers.size()) {
                 const Layer& nx = m.layers[(size_t)l + 1];
-                nx_w = nx.kind == kMamba ? nx.mamba.wt_in_z.pf_weight()
-                     : nx.kind == kAttn  ? nx.attn.wt_q.pf_weight()
-                                         : nx.moe.wt_fc1.pf_weight();
+                nx_wt = nx.kind == kMamba ? &nx.mamba.wt_in_z
+                      : nx.kind == kAttn  ? &nx.attn.wt_q
+                                          : &nx.moe.wt_fc1;
             }
+            const rad_weight nx_w = nx_wt->pf_weight();
+            const int64_t nx_bytes = nx_wt->pf_bytes(kPrefetchBytes);
             Layer& lay = m.layers[(size_t)l];
             if (lay.kind == kMamba) {
                 lay.mamba.pf_w  = nx_w;
-                lay.mamba.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+                lay.mamba.op_pf = decl_prefetch(b, nx_w, nx_bytes);
             } else if (lay.kind == kAttn) {
                 lay.attn.pf_w  = nx_w;
-                lay.attn.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+                lay.attn.op_pf = decl_prefetch(b, nx_w, nx_bytes);
             } else {
                 lay.moe.pf_w  = nx_w;
-                lay.moe.op_pf = decl_prefetch(b, nx_w, kPrefetchBytes);
+                lay.moe.op_pf = decl_prefetch(b, nx_w, nx_bytes);
             }
         }
     }

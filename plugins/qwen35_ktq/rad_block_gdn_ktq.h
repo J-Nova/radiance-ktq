@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
 /* rad_block_gdn_ktq.h -- gated-delta-net block with KTQ dense projections.
  *
  * Derived from Radiance's arch/common/rad_block_gdn.h:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_fp8_args.h -- operand list of the block-scaled fp8 GEMM family.
  *
  * Every kernel that reads `<linear>.weight` as the checkpoint stores it (F8_E4M3 [N][K] with a

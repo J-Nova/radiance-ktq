@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqi_8a8.hip.h -- the i8a8 prefill tile for ktqi's A8 path (ktqi_a8.h): a radiance tile copied here (Apache-2.0,
 // the repository's LICENSE), because a plugin links only the ABI headers. The tile's measurements and layout notes are in
 // the radiance source and are not repeated. What is the same, line for line: the block (128 weight rows x 128 activation rows, eight waves as 4
@@ -101,6 +104,7 @@ __device__ __forceinline__ void stage8_store(uint8_t* __restrict__ lds, uint32_t
 
 __device__ __forceinline__ uint32_t bf16_hi_rne(float f) {
     const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return u | 0x00400000u;
     return u + 0x7fffu + ((u >> 16) & 1u);
 }
 __device__ __forceinline__ uint32_t bf16x2_rne(float lo, float hi) {

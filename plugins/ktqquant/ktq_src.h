@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance quant/ and Hero422/rad-exl3-mix, modified for KTQ.
 /* ktq_src.h -- reading a KTQ (or legacy EXL3) checkpoint directory (turboderp's exllamav3 conversion) one tensor at a time.
  *
  * A directory is config.json (whose quantization_config.quant_method must be "ktq" or legacy "exl3") and safetensors shards,

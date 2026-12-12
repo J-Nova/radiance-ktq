@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 // ktqi_a8_gemm.hip -- the A8 path's GEMM (ktqi_a8.h): radiance's i8a8 prefill tile with KTQ's store
 // (ktqi_8a8.hip.h) over one column chunk's int8 plane. Its own translation unit: the tile's helpers must not meet the
 // helpers of ktqr4d_common.hip.h of the same names.

@@ -1,6 +1,6 @@
-# Runtime and Tuning Environment Variables
+# Runtime Plugin Options and Environment Variables
 
-This document lists all runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
+This document lists all ABI 50 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
 Normal serving does not require setting any tuning variable; every option defaults to the validated production path.
 
 For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://codeberg.org/StillDeadcode/radiance).
@@ -11,35 +11,55 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 - **Tuning:** Internal performance override for benchmarking or A/B sweeps; defaults are chosen automatically per model and hardware.
 - **Debug / Test:** Diagnostic or fault-injection hook for tests and development; never enable in production.
 
+## ABI 50 Per-Model Plugin Options (`plugin-options:` in `ktqi.so`)
+
+Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports four MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+
+| Option | Type | Default | Values | Env Fallback | Stability | Description |
+|---|---|---|---|---|---|---|
+| `moe-mode` | enum | `auto` | `auto`, `f16`, `dot`, `i8` | `KTQI_MOE_MODE` | Tuning | Override MoE matmul backend (`auto` uses `moe_auto_pick`). |
+| `moe-h-a8` | enum | `auto` | `auto`, `on`, `off` | `KTQI_MOE_H_A8` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` when producer resolves to `AUTO` or `I8`. Off-contract for `f16` consumers of `h`. |
+| `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Tuning | Enable wide `rw=64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
+| `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Tuning | Force MoE decode K-split slice count (`1` disables K-split). |
+
 ## KTQ Kernel Plugin (`ktqi.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c` (legacy alias: `EXL3I_MOE_MODE`). |
-| `KTQI_MOE_FORM` | auto | `a8g128`, `bf16` | Tuning | Override MoE input activation form (legacy alias: `EXL3I_MOE_FORM`). |
-| `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider row tiles for prefill INT8 MoE units (`moe_i8_pass`). |
-| `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Benchmark-only opt-in: fuse `h` activation quantization into the `gate_up`/`up` epilogue so `down` skips `moe_prep` in INT8 and `AUTO`/`dot_run` MoE modes with `h_rot=1`. Process-coupled and off-contract for `f16` `h` consumers; not supported for serving. |
-| `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). |
+| `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c` (legacy alias: `EXL3I_MOE_MODE`). Prefer YAML `plugin-options: moe-mode:`. |
+| `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks (legacy alias: `EXL3I_MOE_FORM`). |
+| `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider `rw=64` row tiles for prefill INT8 MoE units (`0` disables). Prefer YAML `plugin-options: moe-i8-wide-mult:`. |
+| `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` in `AUTO`/`I8` modes. Prefer YAML `plugin-options: moe-h-a8:`. |
+| `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4`, `8` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). Prefer YAML `plugin-options: moe-ksn:`. |
 
 ## Shared Architecture Helpers (`common/ktq_arch/`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `KTQ_FUSE_MULTI_GEMM` | `1` | `0`, `1` | Tuning | Enable fused multi-GEMM horizontal projection dispatch (`ktq_fuse.h`, `rad_block_dflash2_ktq.h`). |
+| `KTQ_FUSE_DFLASH_CONV` | `1` | `0`, `1` | Tuning | Enable fused DFlash2 depthwise conv plus quant/norm kernels (`rad_block_dflash2_ktq.h`). |
+| `KTQ_FUSE_QSA_WPT` | `1` | `0`, `1` | Tuning | Enable fused `qsa_work_pool_tail` / `qsa_work_bkey_tail` indexing (`ktq_fuse.h`, `rad_qsa_ktq.h`). |
 | `RADIANCE_EXPERTS_WHOLE` | `0` | `0`, `1` | Supported | Keep routed MoE experts unsharded (expert-parallel instead of width-sharded) across TP ranks (`ktqi_moe_bank.h`). |
+| `RADIANCE_KTQ_DOWN_GATHER` | `1` | `0`, `1` | Tuning | Toggle fused `moe_ktq_down_gather` prefill down-projection plus scatter-gather (`ktqi_moe_bank.h`). |
 | `RADIANCE_DEBUG_ROUTING` | unset | non-empty | Debug / Test | Emit MoE routing diagnostics from `rad_block_moe_q_ktq.h`. |
 
-## Qwen 4 Architecture Plugin (`qwen4_ktq.so`)
+## Qwen 4 and Ricursive Architecture Plugins (`qwen4_ktq.so`, `ricursive_ktq.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `RADIANCE_DF2_REPL` | `0` | `0`, `1` | Tuning | Replicate DFlash2 drafter projections across TP ranks instead of sharding (`qwen4_ktq.cpp`). |
+| `RADIANCE_DF2_REPL` | `1` (`qwen4_ktq` at `world > 1`, `n_embd <= 2048`), `0` (`ricursive_ktq`) | `0`, `1` | Tuning | Replicate DFlash2 drafter projections across TP ranks instead of sharding (`qwen4_ktq.cpp`, `ricursive_ktq.cpp`). |
 | `KTQ_FUSE_HC_JUNCTION` | `1` | `0`, `1` | Tuning | Enable fused HyperConn junction kernels (`libr4d_qwen4moe`) in `qwen4_ktq.cpp`. |
+| `RADIANCE_DEBUG_QSA` | unset | non-empty | Debug / Test | Print QSA block-selection diagnostics from `plugins/qwen4_ktq/rad_qsa.h`. |
 
 ## Hy4-Flash Architecture Plugin (`hyv4flash.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
+| `RADIANCE_HY4_EXPERTS_WHOLE` | `0` | `0`, `1` | Supported | Hy4-specific alias for `RADIANCE_EXPERTS_WHOLE=1` (`hyv4flash_moe.h`). |
+| `RADIANCE_HY4_ENGRAM_EPS` | `f32` (`1.19e-7`) | `f32`, `bf16`, float | Tuning | Override Engram RMSNorm epsilon (`hyv4flash_engram.h`). |
+| `RADIANCE_HY4_ENGRAM_AHEAD` | `1` | `0`, `1` | Tuning | Enable Engram host read-ahead prefetching (`hyv4flash_engram.h`). |
+| `RADIANCE_HY4_DFLY` | `1` | `0`, `1` | Supported | Enable or disable DFly2 speculative drafter execution (`hyv4flash_dfly.h`). |
+| `RADIANCE_HY4_DFLY_QTEMP` | unset | float | Tuning | Override DFly2 proposal temperature (`hyv4flash_dfly.h`). |
 | `RADIANCE_HY4_PREFILL` | auto | `0`, `1` | Tuning | Toggle Hy4 prefill path optimization in `hyv4flash.cpp`. |
 | `RADIANCE_HY4_INDEXER` | auto | `0`, `1` | Tuning | Toggle compressed indexer path in `hyv4flash.cpp`. |
 | `RADIANCE_HY4_PIPE` | auto | `0`, `1` | Tuning | Toggle pipelined prefill overlap (`hyv4flash.cpp`). |
@@ -51,16 +71,21 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 | `RADIANCE_HY4_JUNCTION_TP4` | `1` | `0`, `1` | Tuning | Toggle fused `rmsnorm_ihc_junction` on TP4. |
 | `RADIANCE_HY4_CACHE_ROW` | `1` | `0`, `1` | Tuning | Toggle cached row reuse across Hy4 residual junctions. |
 | `RADIANCE_HY4_SHARE_CODES` | `1` | `0`, `1` | Tuning | Share quantized `a8g128` activation codes across sibling projections. |
-| `RADIANCE_HY4_FUSED_QUANT` | `1` | `0`, `1` | Tuning | Enable fused producer + `had_quant_act_i8g` kernels. |
+| `RADIANCE_HY4_FUSED_QUANT` | `1` | `0`, `1` | Tuning | Enable fused producer plus `had_quant_act_i8g` kernels. |
 | `RADIANCE_HY4_CHAIN_Q8` | `1` | `0`, `1` | Tuning | Chain quantized 8-bit activation steps in `hyv4flash_common.h`. |
 | `RADIANCE_HY4_FUSE_GATHER_Q8` | `1` | `0`, `1` | Tuning | Enable fused `moe_gather_inv_i8g` path. |
+| `RADIANCE_HY4_FUSE_QPROJ` | `1` | `0`, `1` | Tuning | Fuse `q_nope` and `q_rope` projections into one dual launch (`hyv4flash_common.h`). |
+| `RADIANCE_HY4_FUSE_QA_GATE` | `1` | `0`, `1` | Tuning | Fuse `q_a` and `attn_gate` projections (`hyv4flash_common.h`). |
+| `RADIANCE_HY4_FUSE_SWIGLU` | `1` | `0`, `1` | Tuning | Fuse clamped SwiGLU with rotated int8 quantizer (`hyv4flash_moe.h`). |
+| `RADIANCE_HY4_FUSE_EXPAND_QUANT` | `1` | `0`, `1` | Tuning | Fuse MLA expansion, gate, and `attn_output` int8 quantizer (`hyv4flash_attn.h`). |
+| `RADIANCE_HY4_FUSE_JUNCTION_Q` | `1` | `0`, `1` | Tuning | Let iHC junctions write quantized codes directly for downstream consumers (`hyv4flash.cpp`). |
+| `RADIANCE_HY4_FUSE_HC_ENTER` | `1` | `0`, `1` | Tuning | Fuse HyperConn stream entry on multi-stream layers (`hyv4flash.cpp`). |
+| `RADIANCE_HY4_FUSE_ENGRAM_MULTI` | `1` | `0`, `1` | Tuning | Fuse multi-table Engram lookups (`hyv4flash_engram.h`). |
+| `RADIANCE_HY4_FUSE_ENGRAM_GATE_IHC` | `1` | `0`, `1` | Tuning | Fuse Engram gate with iHC residual junction (`hyv4flash_engram.h`). |
+| `RADIANCE_HY4_FOLD_QROPE` | `1` | `0`, `1` | Tuning | Fold Q-RoPE into the non-absorbed rotated buffer (`hyv4flash_attn.h`). |
 | `RADIANCE_HY4_ROUTER_FUSE` | `1` | `0`, `1` | Tuning | Enable fused router top-k scatter path. |
 | `RADIANCE_HY4_SHARED_SIDE` | `1` | `0`, `1` | Tuning | Overlap shared expert with routed MoE side work (`hyv4flash_moe.h`). |
 | `RADIANCE_HY4_EXPAND_GATE` | `1` | `0`, `1` | Tuning | Toggle expanded attention gate fusion (`hyv4flash_attn.h`). |
-| `RADIANCE_HY4_ENGRAM_AHEAD` | `1` | `0`, `1` | Tuning | Enable Engram host read-ahead prefetching (`hyv4flash_engram.h`). |
-| `RADIANCE_HY4_ENGRAM_EPS` | model default | float | Tuning | Override Engram RMSNorm epsilon (`hyv4flash_engram.h`). |
-| `RADIANCE_HY4_DFLY` | `1` | `0`, `1` | Supported | Enable or disable DFly2 speculative drafter execution (`hyv4flash_dfly.h`). |
-| `RADIANCE_HY4_DFLY_QTEMP` | unset | float | Tuning | Override DFly2 proposal temperature (`hyv4flash_dfly.h`). |
 | `RADIANCE_HY4_TAPS` | unset | `0`, `1` | Debug / Test | Enable hidden-state diagnostic taps (`hyv4flash_common.h`). |
 | `RADIANCE_HY4_CVEC_TAPS` | unset | `0`, `1` | Debug / Test | Enable control-vector steering taps (`hyv4flash_common.h`). |
 | `RADIANCE_HY4_SHAPE_PROBE` | unset | `0`, `1` | Debug / Test | Dump shape-probe diagnostics (`hyv4flash.cpp`). |
@@ -68,14 +93,23 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 | `RADIANCE_HY4_DFLY_TEST_BREAK` | unset | `0`, `1` | Debug / Test | Fault-injection test hook for DFly2 verification (`hyv4flash_dfly.h`). |
 | `RADIANCE_HY4_TEST_RING` | unset | non-empty | Debug / Test | Indexer ring-buffer test hook (`hyv4flash_indexer.h`). |
 
-## RDNA 4 Delta Kernel Plugins (`libr4d_hy4flash.so`, `libr4d_qwen4moe.so`, `libr4d_ricursive.so`)
+## DeepSeek-V4.1-Flash Architecture Plugin (`deepseek41_ktq.so`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `R4D_NT_WEIGHTS` | `0` | `0`, `1` | Tuning | Toggle nontemporal weight load hints in `libr4d_hy4flash` (`r4d_common.h`). |
+| `RADIANCE_DS41_ETP` | `0` | `0`, `1` | Supported | Enable 4-class (`e % 4`) width-sharded `_mod4` expert tensor parallelism across TP8 ranks (`deepseek41_ktq.cpp`). |
+| `RADIANCE_DS41_CHAIN` | `0` | `0`, `1`, `2` | Tuning | Set `RadArchProbe::chain_pays` (`1` = spec-only, `2` = always) for DeepSeek-V4.1-Flash. |
+| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, and overlap toggles in `deepseek41_ktq.cpp`. |
+| `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
+
+## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `R4D_NT_WEIGHTS` | `0` | `0`, `1` | Tuning | Toggle non-temporal weight load hints in `libr4d_hy4flash` (`r4d_common.h`). |
 | `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` all-reduce (`r4d_ar_entry.hip`). |
 | `R4D_GEMMCFG` | unset | non-empty | Debug / Test | Print selected GEMM kernel configurations in `libr4d_hy4flash` (`r4d_gemm_args.h`). |
-| `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_hy4flash`, `libr4d_qwen4moe`, and `libr4d_ricursive`. |
+| `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across all five `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 
 ## See Also
 

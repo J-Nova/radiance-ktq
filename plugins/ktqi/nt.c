@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* nt.c -- ktqi_dense's host side: the operand checks, the argument block (the GEMM kernels'
  * layout, plus the rate), the GSCR region's scratch, the A8 path's dispatch and arena (ktqi_a8.h), and the weight's layout
  * hooks.
@@ -83,6 +86,8 @@ static int geom(const RadArgs* a, KtqiGeom* g, const RadTensor** x, const RadTen
         (*tr)->rank != 2 || (*tr)->shape[0] != rec / 16 ||
         (*tr)->shape[1] != ktqi_row_words(g->K, g->m))
         return RAD_E_SHAPE;
+    if ((rec / 16) * ktqi_row_words(g->K, g->m) * 4 >= ((int64_t)1 << 31))
+        return RAD_E_UNSUPPORTED;   /* raw_buffer_rsrc num_records is 0x7fffffff */
     if (!rad_ptr_aligned((*tr)->data, 256)) return RAD_E_ALIGN;
     const RadTensor* v[3] = { *ts, *ts1, *tv };
     for (int i = 0; i < 3; ++i) {
@@ -214,6 +219,9 @@ static int a8_launch(const RadArgs* a, RadStream s) {
     KtqiGeom g;
     int rc = geom(a, &g, &x, &y, &tr, &ts, &ts1, &tv);
     if (rc != RAD_OK) return rc;
+    int64_t row0, rec;
+    ktqi_span_parse(a->p, a->n_p, g.N, &row0, &rec);   /* checked by geom */
+    if (rec != g.N || row0 != 0) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], group = ktqi_a8_group(g.act.kind, g.act.group, g.K);
     KtqiA8Plan pl;
     if (ktqi_a8_plan(T, g.N, g.K, ts1 != 0, group, a8_chunk_bytes(), a8_min_rows(), &pl) != 0) return RAD_E_SHAPE;
@@ -369,7 +377,7 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
         return ktqi_launch_mad_gemv(&q, KTQI_MAD_NPW, s);
     }
     if (kind != KTQ_ACT_F16) {
-        if (q.g.T >= a8_min_rows() && !q.r16) return a8_launch(a, s);
+        if (q.g.T >= a8_min_rows() && !q.r16 && !q.cnt) return a8_launch(a, s);
         if (q.r16 && a->scratch_bytes < region_bytes(q.g.T, q.g.cls[0].cols)) {
             /* R16 weights have no A8 tile store, so launches at or above a8_min_rows() take nt_pass.
              * Slice the rows to fit the scratch arena without inflating trunk scratch budgets. */
@@ -769,8 +777,11 @@ int ktqi_aq_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     }
     else if (operand == KTQI_AQ_OUT) {
         const int form = ktqi_aq_form_parse(rad_param_gets(p, n_p, "form", 0));
+        const int64_t rb = form == KTQI_AQ_FORM_XB
+                               ? ktqi_aq_xb_row_bytes(K, planes)
+                               : ((ktqi_aq_row_bytes(K, planes) + 15) & ~15LL);
         out->dtype = RAD_U8; out->rank = 2; out->shape[0] = M;
-        out->shape[1] = form == KTQI_AQ_FORM_XB ? ktqi_aq_xb_row_bytes(K, planes) : ktqi_aq_row_bytes(K, planes);
+        out->shape[1] = rb;
     }
     else {
         out->dtype = RAD_F16; out->rank = 1; out->shape[0] = K; out->fill = RAD_FILL_NORMAL;

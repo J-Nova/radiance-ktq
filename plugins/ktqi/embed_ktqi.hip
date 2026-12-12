@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 /* embed_ktqi.hip -- the device row of embed_ktqi (embed_ktqi.h): exactly ktqi_decode_rows' row of the token, RNE bf16.
  * A workgroup of 256 threads does one (token, 128 columns) chunk at a time. The block's 64 tiles go to LDS as stored
  * (8 strips x 8 tiles, m / 2 words each). Then, 32 block rows a pass, 8 threads a row: each thread decodes 16 consecutive
@@ -241,26 +244,32 @@ extern "C" int embed_ktqi_device_launch(const RadArgs* a, RadStream stream) {
     const hipStream_t st = (hipStream_t)stream;
     const bool use_chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0 &&
                            c.M <= EMBED_KTQI_DEDUP_M && c.M <= KTQI_CHAIN_MAX_M;
+    void* kargs[] = {&c};
     if (c.M <= EMBED_KTQI_DEDUP_M) {
         const dim3 grid((unsigned)c.M, (unsigned)(c.n_embd / 128));
+        const void* fn = nullptr;
         switch (c.cb) {
         case KTQI_CB_MAD:
-            if (use_chain) hipLaunchKernelGGL((embed_ktqi_cols<KTQI_CB_MAD, r4dchain>), grid, dim3(256), 0, st, c);
-            else hipLaunchKernelGGL((embed_ktqi_cols<KTQI_CB_MAD, R4dUnchained>), grid, dim3(256), 0, st, c);
+            fn = use_chain ? (const void*)embed_ktqi_cols<KTQI_CB_MAD, r4dchain>
+                           : (const void*)embed_ktqi_cols<KTQI_CB_MAD, R4dUnchained>;
             break;
         default: return RAD_E_INVAL;
         }
+        return hipLaunchKernel(fn, grid, dim3(256), kargs, 0, st) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     } else {
         unsigned splits = 1u;
         const int ng = (int)(c.n_embd / 128);
         while (c.M * (long long)splits < 256LL && ng >= (int)(splits * 2u)) splits <<= 1;
         const dim3 grid_rows((unsigned)c.M, splits);
         const dim3 grid_copy((unsigned)c.M);
+        const void* fn_rows = nullptr;
         switch (c.cb) {
-        case KTQI_CB_MAD:    hipLaunchKernelGGL(embed_ktqi_rows<KTQI_CB_MAD>, grid_rows, dim3(256), 0, st, c); break;
+        case KTQI_CB_MAD: fn_rows = (const void*)embed_ktqi_rows<KTQI_CB_MAD>; break;
         default: return RAD_E_INVAL;
         }
-        hipLaunchKernelGGL(embed_ktqi_copy, grid_copy, dim3(256), 0, st, c);
+        if (hipLaunchKernel(fn_rows, grid_rows, dim3(256), kargs, 0, st) != hipSuccess)
+            return RAD_E_DEVICE;
+        return hipLaunchKernel((const void*)embed_ktqi_copy, grid_copy, dim3(256), kargs, 0, st) == hipSuccess
+                   ? RAD_OK : RAD_E_DEVICE;
     }
-    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }

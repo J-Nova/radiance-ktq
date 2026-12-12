@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_arc2.h: the two-rank coded push's slot layout over r4d_ar_arc.h's chunk codec: the fused
 // writes' (r4d_ar_oneshot_2rank_exact.hip) and the fused all-reduce norm's (r4d_fused_quant_fp8.hip).

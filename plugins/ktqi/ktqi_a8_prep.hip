@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ.
 // ktqi_a8_prep.hip -- the A8 path's two producer passes (ktqi_a8.h): the rows' rotation and int8 quantisation
 // (actq), and the weight's decode into radiance's int8 fragment plane (wdec8). Both use the shared device
 // code as is: rotate128_math (so a row's rotated values are the f16 path's, bit for bit, before they are quantised)
@@ -100,6 +103,7 @@ extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
 // f32_to_bf16 / bf16_to_f32 (round to nearest even in software; a shift back)
 static __device__ __forceinline__ unsigned short aq_f2bf(float f) {
   const unsigned u = __builtin_bit_cast(unsigned, f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x0040u);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 static __device__ __forceinline__ float aq_bf2f(unsigned short h) { return __builtin_bit_cast(float, (unsigned)h << 16); }
@@ -557,7 +561,15 @@ static __device__ __forceinline__ void wdec8_super(const KtqiA8Args& a, const R&
 #pragma unroll
     for (int r = 0; r < 2; r++)
 #pragma unroll
-      for (int x = 0; x < NW; x++) wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
+      for (int x = 0; x < NW; x++) {
+        if constexpr (R::JOIN) {
+          if (r == 0 && x == 1) { wd[0][1] = 0u; continue; }
+        }
+        if constexpr (R::JOIN3) {
+          if (r == 0 && x == 2) { wd[0][2] = 0u; continue; }
+        }
+        wd[r][x] = *(gu32)(tb + 4u * (unsigned)plan.woff[r][x]);
+      }
     unsigned d[2];
     plan.decode8(wd, d);
     const int send = (int)ktqi_wdec8_send(lane, d[0], d[1]);
@@ -607,8 +619,9 @@ static int wdec8_cb(const KtqiA8Args* a, void* stream) {
     default: return wdec8_go<RateInt<8, CB>>(a, stream);
   }
   if (m < 16) return wdec8_go<RateFrac<CB, 1>>(a, stream);
-  if (m < 86) return wdec8_go<RateFrac<CB, 0>>(a, stream);
-  return wdec8_go<RateFrac<CB, 2>>(a, stream);
+  if (m < 64) return wdec8_go<RateFrac<CB, 0, true>>(a, stream);
+  if (m < 86) return wdec8_go<RateFrac<CB, 0, false>>(a, stream);
+  return wdec8_go<RateFrac<CB, 2, true>>(a, stream);
 }
 
 extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
@@ -766,6 +779,7 @@ static int gemmd_cb(const KtqiA8Args* a, unsigned* ctl, void* stream) {
     default: return gemmd_go<RateInt<8, CB>>(a, ctl, stream);
   }
   if (m < 16) return gemmd_go<RateFrac<CB, 1>>(a, ctl, stream);
-  if (m < 86) return gemmd_go<RateFrac<CB, 0>>(a, ctl, stream);
-  return gemmd_go<RateFrac<CB, 2>>(a, ctl, stream);
+  if (m < 64) return gemmd_go<RateFrac<CB, 0, true>>(a, ctl, stream);
+  if (m < 86) return gemmd_go<RateFrac<CB, 0, false>>(a, ctl, stream);
+  return gemmd_go<RateFrac<CB, 2, true>>(a, ctl, stream);
 }

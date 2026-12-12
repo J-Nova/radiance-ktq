@@ -111,6 +111,9 @@ struct GdnHcKTQ {
     int64_t pf_out_rows = 0, pf_out_seqs = 0, pf_out_v_rows = 0;
 
     rad_weight pf_out_weight() const { return cfg.trunk_i8 ? out_lin.w : wt_out.pf_weight(); }
+    int64_t pf_out_bytes(int64_t max_bytes) const {
+        return cfg.trunk_i8 ? max_bytes : wt_out.pf_bytes(max_bytes);
+    }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
