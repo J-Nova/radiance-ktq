@@ -307,7 +307,17 @@ static void test_multi_instance_trims_pcn3_and_draft_head_off() {
     mp.kv("deepseek41.dspark.expert_count", "12");
     const RadModelMeta* meta = mp.build();
 
+    RadEncoding ktq_gu3{}, ktq_dn3{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * 1536, kEmbd, &ktq_gu3) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, 1536, &ktq_dn3) == RAD_OK);
+
     RadBuilder fb{};
+    fb.encs = {
+        { "blk.0.ffn_gate_up_exps.", ktq_gu3 },
+        { "blk.0.ffn_down_exps.",    ktq_dn3 },
+        { "blk.1.ffn_gate_up_exps.", ktq_gu3 },
+        { "blk.1.ffn_down_exps.",    ktq_dn3 },
+    };
     RadBuildCtx bctx{};
     bctx.slot_base = 8;
     bctx.rank = 0;
@@ -329,6 +339,7 @@ static void test_multi_instance_trims_pcn3_and_draft_head_off() {
 
     /* shape_probe = 1 at slot_base = 8 reads models[8] and cleans up probe_model via RAII. */
     RadBuilder pb{};
+    pb.encs = fb.encs;
     RadBuildCtx pctx = bctx;
     pctx.shape_probe = 1;
     pctx.max_tok = 16;
