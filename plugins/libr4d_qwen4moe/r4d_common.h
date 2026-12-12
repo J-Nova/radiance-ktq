@@ -288,6 +288,7 @@ __device__ __forceinline__ void sched_barrier() { __builtin_amdgcn_sched_barrier
 // address space and the invalidate disappears.
 __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
