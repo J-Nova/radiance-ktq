@@ -161,17 +161,19 @@ struct QsaIndexer {
     /* What step() issues on a deferrable step, a piece at a time: the projection, then
      * store_keys's stages 1..3. */
     void step_proj(RadCtx* c, const ActQ& in, const RadBatch* batch) const {
-        proj.step(c, in, w.qk, batch->n_tok);
+        proj.step(c, a_in.q8 ? a_in : in, w.qk, batch->n_tok);
     }
     void step_part(RadCtx* c, const RadBatch* batch, int part) const {
         (void)store_keys(c, batch, part);
     }
+    ActQ a_in{};
 };
 
 inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                const Config& cfg, const Wire& wire, const ActQ& in,
                                rad_kvgroup* bk) {
     g = geom; c = cfg; w = wire; layer = l;
+    a_in = ActQ{};
     if (!c.qk_proj || !c.q_norm) return RAD_OK;          /* no indexer on this layer */
     if (c.heads <= 0 || c.head_dim <= 0 || c.ratio <= 0 || c.budget <= 0) return RAD_E_INVAL;
     if (!w.qk || !w.q) return RAD_E_INVAL;
@@ -181,12 +183,33 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     const int64_t nw = (c.heads + 1) * c.head_dim;       /* the projection width */
 
+    Geom gi = g;
+    gi.w_bf16 = false;
+    Geom gb = g;
+    gb.w_bf16 = true;
+    const char* qn = nm.f("blk.%d.qsa_qk", l);
+    if (c.k_proj) RAD_ARCH_TRY(proj.probe(b, nm, gi, qn, { c.qk_proj, c.k_proj }));
+    else          RAD_ARCH_TRY(proj.probe(b, nm, gi, qn, { c.qk_proj }));
+    RadEncoding qe{};
+    const bool qk_known = weight_enc(b, nm.f("%s.weight", qn), &qe);
+    const bool qk_plain = !qk_known || (rad_enc_is(&qe, "plain") && qe.n_planes == 1 &&
+                                        qe.plane[0].dtype == RAD_BF16);
+    if (proj.probed_i8) {
+        const bool rot8 = qk_known && (linear_is_w8h(qe) || linear_is_wnh(qe));
+        if (!in.q8 || !in.s8 || in.g8 != proj.probed_g8 || (in.q8_fed && rot8 != in.q8_rot)) {
+            a_in.x = in.x;
+            RAD_ARCH_TRY(a_in.declare_qs(b, nm, gi, nm.f("blk.%d.qsa_in", l), g.n_embd, 0,
+                                         true, false, proj.probed_g8));
+        }
+    }
+    const ActQ& pin = a_in.q8 ? a_in : in;
+    const Geom& pg  = qk_plain ? gb : gi;
     if (c.k_proj)
-        RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
-                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj, c.k_proj }, in, w.qk));
+        RAD_ARCH_TRY(proj.declare(b, nm, pg, qn, nw, g.n_embd,
+                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj, c.k_proj }, pin, w.qk));
     else
-        RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
-                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj }, in, w.qk));
+        RAD_ARCH_TRY(proj.declare(b, nm, pg, qn, nw, g.n_embd,
+                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj }, pin, w.qk));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.qsa_q_norm.weight", l), c.q_norm));
     w_qn = decl_w(b, nm.f("blk.%d.qsa_q_norm.weight", l), RAD_F32, { c.head_dim },
                   RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
@@ -433,7 +456,7 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
 
 inline void QsaIndexer::store(RadCtx* c_, const ActQ& in, const RadBatch* batch) const {
     if (!on()) return;
-    proj.step(c_, in, w.qk, batch->n_tok);
+    proj.step(c_, a_in.q8 ? a_in : in, w.qk, batch->n_tok);
     (void)store_keys(c_, batch);
 }
 
@@ -460,7 +483,7 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
     if (qsa_eager()) use = kQsaSelect;
 
     /* The projection always: its raw-key head is the block keys' and the tail's. */
-    proj.step(c_, in, w.qk, T);
+    proj.step(c_, a_in.q8 ? a_in : in, w.qk, T);
     /* The query heads are read by the score alone. */
     if (use == kQsaSelect) {
     /* One fused launch or `heads` + 1 unfused. The fused form takes the whole projection at its

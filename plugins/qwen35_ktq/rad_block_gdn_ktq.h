@@ -90,7 +90,8 @@ struct GdnKTQ {
     rad_op op_norm = 0, op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
     rad_op op_conv_update = 0, op_recur = 0;                          /* decode */
-    rad_op op_out = 0, op_ar = 0, op_add = 0;
+    rad_op op_out = 0, op_ar = 0, op_ar_ov = 0, op_add = 0;
+    int    ar_overlap = 0;
     rad_op op_addnorm = 0;   /* ktq_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
     rad_op op_arn = 0;       /* TP2 exact-wire fused all_reduce + add + rmsnorm, 0 if not served */
     rad_op op_pf = 0;        /* optional pre-AR weight prefetch */
@@ -115,6 +116,20 @@ struct GdnKTQ {
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false,
               bool pend_ar = false, bool skip_ar = false) const;
+    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
+        return pieces && pieces->cu && pieces->cuts(batch->n_tok) &&
+               batch->n_tok <= 2 * pieces->rows &&
+               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL &&
+               batch->positions != nullptr;
+    }
+    void issue_ar_add(RadCtx* c, int64_t r0, int64_t rows) const {
+        if (op_ar_ov || op_ar)
+            RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                        brow_slice(w.h, r0, rows, g.n_embd), RAD_NONE);
+        RAD_ISSUE_N(c, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
+                    brow_slice(w.h, r0, rows, g.n_embd), brow_slice(w.x, r0, rows, g.n_embd));
+    }
+    void step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* pieces) const;
 };
 
 inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -329,7 +344,7 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
      * ktqi_dense's single-launch nt_pass DOT above K2 and prefill uses built-in actq. */
     op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
 
-    if (g.world > 1)
+    if (g.world > 1) {
         op_ar = rw(b, RAD_OP(b, "all_reduce",
                        RAD_PARAMS(RAD_INT("world_size", g.world),
                                   RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
@@ -337,6 +352,9 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h}, {w.h});
+        if (ar_overlap > 0)
+            op_ar_ov = decl_all_reduce_overlap(b, g, w.h, ar_overlap);
+    }
 
     op_add = rw(b, RAD_OP(b, "add",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -507,6 +525,65 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     }
     if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     if (!defer && !ar_folded) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+}
+
+inline void GdnKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* pieces) const {
+    const RadKVGroupBatch* st = kv_batch(batch, kv_state);
+    const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
+    const int32_t* st_idx = st ? st->state_index : nullptr;
+    const int64_t  st_w   = st && st->state_index_pitch > 0 ? st->state_index_pitch : 1;
+    const int32_t* cv_idx = cv ? cv->state_index : nullptr;
+
+    const int64_t T        = batch->n_tok;
+    const int64_t R        = pieces->rows;
+    const int64_t conv_dim = cfg.conv_dim();
+    const int64_t v_dim    = cfg.v_dim();
+    const bool    fused    = cfg.ab_rows > 0;
+    const int64_t av0      = g.rank * cfg.a_rows;
+    const int64_t bv0      = cfg.n_head_v_all + g.rank * cfg.b_rows;
+    auto ga = [&](int64_t m) { return fused ? bcol(w.ab, av0, cfg.a_rows, m) : brows(w.a, m); };
+    auto gb = [&](int64_t m) { return fused ? bcol(w.ab, bv0, cfg.b_rows, m) : brows(w.b, m); };
+
+    for (int64_t p = 0; p < 2; ++p) {
+        const int64_t r0 = p == 0 ? 0 : R;
+        const int64_t n  = p == 0 ? R : T - R;
+        const int32_t* cu = pieces->cu + p;
+        const KtqAq* aqi = aq_in.issue_rows(c, r0, n);
+        if (!aqi)
+            RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
+                        brow_slice(w.h, r0, n, g.n_embd));
+        issue_ktq_proj_rows(c, op_in, n, r0, wt_in, w.h, g.n_embd, w.in, conv_dim, aqi);
+        if (fused) {
+            issue_ktq_proj_rows(c, op_ab, n, r0, wt_ab, w.h, g.n_embd, w.ab, cfg.ab_rows, aqi);
+        } else {
+            RAD_ISSUE_N(c, op_a, n, brow_slice(w.h, r0, n, g.n_embd), RAD_W(w_a),
+                        brow_slice(w.a, r0, n, cfg.a_rows));
+            RAD_ISSUE_N(c, op_b, n, brow_slice(w.h, r0, n, g.n_embd), RAD_W(w_b),
+                        brow_slice(w.b, r0, n, cfg.b_rows));
+        }
+        issue_ktq_proj_rows(c, op_z, n, r0, wt_z, w.h, g.n_embd, w.z, v_dim, aqi);
+        RAD_ISSUE_N(c, op_conv_prep, n,
+                    brows(w.in, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                    kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
+                    ga(T), gb(T),
+                    praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T),
+                    brows(w.gdec, T), brows(w.beta, T));
+        RAD_ISSUE_N(c, op_kkt, n,
+                    brows(w.k, T), brows(w.beta, T), brows(w.gdec, T),
+                    praw(cu, RAD_I32, 2), brows(w.kkt, T));
+        RAD_ISSUE_N(c, op_scan, n,
+                    brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
+                    brows(w.gdec, T), brows(w.beta, T),
+                    kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                    brows(w.o, T), kv_cache(kv_state, layer),
+                    praw2(st_idx, RAD_I32, 1, st_w));
+        RAD_ISSUE_N(c, op_gnorm, n,
+                    brow_slice(w.o, r0, n, v_dim), brow_slice(w.z, r0, n, v_dim),
+                    RAD_W(w_out_norm), brow_slice(w.o, r0, n, v_dim));
+        issue_ktq_proj_rows(c, op_out, n, r0, wt_out, w.o, v_dim, w.h, g.n_embd);
+        if (p == 0) pieces->hand(r0, n);
+    }
 }
 
 }  /* namespace qwen35_ktq */

@@ -1266,7 +1266,7 @@ void test_ab() {
         assert(ab2 && ab2->d.shape[1] == 128);   /* the full a | b | padding on every rank */
         int nar = 0;
         for (const auto& o : b2.ops) if (o.op == "all_reduce" && o.resolved) ++nar;
-        assert(nar == 9);   /* 3 GDN out + 1 attention o + 4 MLP down, plus the row-sharded bf16 embed (this test's table) */
+        assert(nar == 17);   /* 9 unsplit (3 GDN + 1 attn + 4 MLP + 1 embed) + 8 pipelined overlap all-reduces */
         for (int rank : { 0, 1 }) {
             RadBuildCtx ctxr = make_ctx(rank, 2, 4096, 262144);
             RadBuilder br{};
@@ -1705,9 +1705,17 @@ void test_tp() {
             const RecBuf* lg = nullptr;
             for (const auto& bf : b.bufs) if (bf.name == "logits") lg = &bf;
             assert(lg && lg->d.shape[1] == 248320 && lg->d.dtype == RAD_F32);
-            int n_ar = 0;
-            for (const auto& o : b.ops) if (o.op == "all_reduce" && o.resolved) ++n_ar;
-            assert(n_ar == 8);   /* 3 GDN out + 1 attention o + 4 MLP down; the embed (whole table) reduces nothing */
+            int n_ar_plain = 0, n_ar_ov = 0;
+            for (const auto& o : b.ops) {
+                if (o.op != "all_reduce" || !o.resolved) continue;
+                bool is_ov = false;
+                for (const auto& p : o.p)
+                    if (p.key == "overlap" && p.ival > 0) is_ov = true;
+                if (is_ov) ++n_ar_ov;
+                else       ++n_ar_plain;
+            }
+            assert(n_ar_plain == 8);   /* 3 GDN out + 1 attention o + 4 MLP down; whole embed reduces nothing */
+            assert(n_ar_ov == (world == 2 ? 8 : 0));   /* TP2 max_tok>=1024 declares overlap=1 ARs for step_pipelined */
         }
         for (int rank : { 0, (int)W - 1 }) {
             RadBuildCtx ctxr = make_ctx(rank, world, 4096, 262144);
@@ -3538,18 +3546,24 @@ void test_parity_state_cvec_tree_prefetch() {
                has_op_name(bm_tree, "dflash_tree") == 2 && bm_tree.drafter_parents != 0);
     }
 
-    /* 4. prefetch_beside at TP1 (gdn.op_pf_out) and TP2 (dense + MoE exact/lossy wire + DFlash2),
-     * lane 1 vs ChainOn(1), and weight_prefetch_off. */
+    /* 4. prefetch_beside at TP1 (gdn.op_pf_out on BF16 trunk, 0 on ktqi trunk) and TP2 (dense + MoE
+     * exact/lossy wire + DFlash2), lane 1 vs ChainOn(1), and weight_prefetch_off. */
     {
         RadModelMeta m1 = make_qwen35moe_meta();
         m1.n_layers = 4;
+        /* Pure-KTQ trunk skips nontemporal ktqi ssm_out prefetch. */
         reg_all_ktqi(m1, true);
-        RadBuilder b1{};
+        RadBuilder b1_ktq{};
         RadBuildCtx ctx1 = make_ctx(0, 1, 2048, 262144);
         ctx1.max_seqs = 4;
-        assert(qwen35moe_ktq::declare(&b1, &m1, &ctx1) == RAD_OK);
+        assert(qwen35moe_ktq::declare(&b1_ktq, &m1, &ctx1) == RAD_OK);
         V3_WEIGHTS = nullptr; N_V3 = 0;
-        assert(has_op_name(b1, "prefetch") == 3);   /* TP1: 3 GDN op_pf_out */
+        assert(has_op_name(b1_ktq, "prefetch") == 0);
+
+        /* BF16 trunk keeps TP1 3 GDN op_pf_out prefetches. */
+        RadBuilder b1{};
+        assert(qwen35moe_ktq::declare(&b1, &m1, &ctx1) == RAD_OK);
+        assert(has_op_name(b1, "prefetch") == 3);
         const auto k1 = kit(b1, { 1, 1 }, {});
         const auto v1 = run_passes(b1, qwen35moe_ktq::step, { k1.get() }, 0, 1);
         assert(steps_ok(v1) && report_lint(lint_step(b1, view(v1))) == 0);
@@ -3584,12 +3598,16 @@ void test_parity_state_cvec_tree_prefetch() {
         RadBuildCtx ctx = make_ctx(0, 2, 2048, 262144);
         ctx.max_seqs = 4;
         ctx.max_spec = is_moe ? 0 : 7;
-        /* MoE lossy wire tests pre-AR attn/gdn op_pf + moe op_pf_next when ar_rmsnorm does not fold them;
-         * MoE exact wire skips folded pre-AR prefetches and keeps 3 GDN op_pf_out. */
+        /* MoE exact wire with ktqi trunk declares 0 prefetches; BF16 trunk declares 3 GDN op_pf_out.
+         * MoE lossy wire with ktqi trunk declares only the 4 BF16 shared-expert sh_gate_up prefetches. */
         if (is_moe) {
             RadBuilder bex{};
             assert(qwen35moe_ktq::declare(&bex, mk.meta(), &ctx) == RAD_OK);
-            assert(has_op_name(bex, "prefetch") == 3);
+            assert(has_op_name(bex, "prefetch") == 0);
+            V3_WEIGHTS = nullptr; N_V3 = 0;
+            RadBuilder bex_bf16{};
+            assert(qwen35moe_ktq::declare(&bex_bf16, mk.meta(), &ctx) == RAD_OK);
+            assert(has_op_name(bex_bf16, "prefetch") == 3);
             reg_all_ktqi(*mk.meta(), true);
             ctx.tp_wire_lossy = 1;
             ctx.tp_wire_min_bytes = 0;
@@ -3599,10 +3617,9 @@ void test_parity_state_cvec_tree_prefetch() {
         V3_WEIGHTS = nullptr; N_V3 = 0;
         assert(rc == RAD_OK);
 
-        /* MoE, 4 layers: 3 GDN (op_pf_out), 4 pre-AR FFN/shexp prefetches, 3 next-layer prefetches. The dense trunk
-         * declares none (qwen35_ktq.cpp: they cost its GEMVs time), so only its drafter's are declared. */
+        /* MoE, 4 layers on ktqi trunk: 4 pre-AR BF16 sh_gate_up prefetches (0 ktqi ssm_out/nx_wt). */
         const int n_pf = has_op_name(bp, "prefetch");
-        assert(is_moe ? n_pf == 10 : n_pf >= 0);
+        assert(is_moe ? n_pf == 4 : n_pf >= 0);
         if (!is_moe)
             for (const auto& o : bp.ops)
                 if (o.op == "prefetch") assert(!o.w.empty() && bp.weights[o.w[0] - 1].name.rfind("blk.", 0) != 0);
@@ -3613,7 +3630,7 @@ void test_parity_state_cvec_tree_prefetch() {
         const auto v0 = run_passes(bp, fn, { k_dec.get() }, 0, 2);
         assert(steps_ok(v0) && report_lint(lint_step(bp, view(v0))) == 0);
         const int got_pf0 = count_issued_op(bp, *v0[0], "prefetch");
-        assert(got_pf0 == (is_moe ? 10 : 0));
+        assert(got_pf0 == (is_moe ? 4 : 0));
         int lane1_pf = 0;
         for (const auto& is : v0[0]->issues) {
             const RecOp* o = bp.op_of(is.op);
@@ -4646,6 +4663,179 @@ void test_fv() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* Wave 2/3 mainline sync and P0/P1 regressions for qwen35_ktq and qwen35moe_ktq:
+ * - P0.2: rad_ctx_draft_head(ctx) skips DFlash2 and native MTP when draft_head_off != 0.
+ * - P0.3: MtpHeadKTQ decl_ktq_proj_span + all_gather on replicated rows=r16 output.weight at L <= 16.
+ * - v2.9.0 Section 3.2: cvec_row_gates declaration + TP2 two-stream step_pipelined (T >= 1024). */
+void test_mainline_sync_and_p0_fixes() {
+    printf("[TEST] Checking mainline v2.9.0 sync (step_pipelined, cvec_row_gates), draft_head_off, and MTP r16 span...\n");
+
+    auto count_issued_op = [](const RadBuilder& b, const RadCtx& c, const char* op) {
+        int n = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (o && o->op == op) ++n;
+        }
+        return n;
+    };
+
+    /* 1. P0.2: draft_head_off = 1 skips DFlash2 and MTP drafter declarations while max_spec > 0. */
+    {
+        const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, rad::arch::RAD_MX_GROUP);
+        MetaKV mk_df(make_qwen35_meta(4));
+        mk_df.set("draft.architectures", "DFlash2DraftModel")
+             .set("draft.num_hidden_layers", "2")
+             .set("draft.head_dim", "128")
+             .set("draft.num_attention_heads", "32")
+             .set("draft.num_key_value_heads", "8")
+             .set("draft.intermediate_size", "4096")
+             .set("draft.rms_norm_eps", "1e-06")
+             .set("draft.rope_theta", "10000000")
+             .set("draft.vocab_size", "248320")
+             .set("draft.dflash_config.target_layer_ids", "1 3")
+             .set("draft.dflash_config.block_size", "8")
+             .set("draft.dflash_config.mask_token_id", "248070")
+             .set("draft.dflash_config.selector_rank", "64")
+             .set("draft.dflash_config.selector_top_k", "8")
+             .set("draft.dflash_config.conv_kernel_size", "2")
+             .set("draft.dflash_config.conv_group_size", "16");
+        reg_all_ktqi(*mk_df.meta(), true);
+        RadBuilder b_df_off{};
+        b_df_off.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx_off = make_ctx(0, 1, 128, 262144);
+        ctx_off.max_seqs = 2;
+        ctx_off.max_spec = 7;
+        ctx_off.draft_head_off = 1;
+        assert(qwen35_ktq::declare(&b_df_off, mk_df.meta(), &ctx_off) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(b_df_off.drafter_name.empty());
+        assert(find_b(b_df_off, "dflash_src") == nullptr);
+
+        MetaKV mk_mtp(make_qwen35_meta(4));
+        mk_mtp.set("mtp_num_hidden_layers", "1");
+        reg_all_ktqi(*mk_mtp.meta(), true, true);
+        RadBuilder b_mtp_off{};
+        RadBuildCtx ctx_mtp_off = make_ctx(0, 1, 128, 262144);
+        ctx_mtp_off.max_seqs = 2;
+        ctx_mtp_off.max_spec = 3;
+        ctx_mtp_off.draft_head_off = 1;
+        assert(qwen35_ktq::declare(&b_mtp_off, mk_mtp.meta(), &ctx_mtp_off) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(b_mtp_off.drafter_name.empty());
+    }
+
+    /* 2. P0.3: TP2 MtpHeadKTQ with replicated r16 output.weight issues op_lm_span + all_gather at L <= 16. */
+    {
+        MetaKV mk(make_qwen35_meta(4));
+        mk.set("mtp_num_hidden_layers", "1");
+        reg_all_ktqi(*mk.meta(), true, true);
+        for (auto& w : V3_ALL)
+            if (std::strcmp(w.name, "output.weight") == 0) w.r16 = 1;
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 262144);
+        ctx.max_seqs = 20;
+        ctx.max_spec = 2;
+        assert(qwen35_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+
+        /* Trunk head gather + MTP head gather = 2 all_gather ops. */
+        assert(count_op(b, "all_gather") == 2);
+
+        const auto ver2 = kit(b, { 3, 3 }, {});
+        const auto his2 = history_pass(b, *ver2);
+        const auto r2_2 = round_pass(b, 2, 2);
+        const auto v_lo = run_passes(b, qwen35_ktq::step, { ver2.get(), his2.get(), r2_2.get() }, 0, 2);
+        assert(steps_ok(v_lo) && report_lint(lint_step(b, view(v_lo))) == 0);
+        assert(count_issued_op(b, *v_lo[0], "all_gather") == 1);
+        assert(count_issued_op(b, *v_lo[1], "all_gather") == 1);
+        assert(count_issued_op(b, *v_lo[2], "all_gather") == 1);
+
+        /* L = 20 > 16 falls back to full op_lm without drafter all_gather. */
+        const auto r2_20 = round_pass(b, 20, 2);
+        const auto v_hi = run_passes(b, qwen35_ktq::step, { r2_20.get() }, 0, 2);
+        assert(steps_ok(v_hi) && report_lint(lint_step(b, view(v_hi))) == 0);
+        assert(count_issued_op(b, *v_hi[0], "all_gather") == 0);
+    }
+
+    /* 3. Section 3.2: cvec_row_gates declaration + TP2 two-stream step_pipelined at T = 1024. */
+    {
+        RadModelMeta m = make_qwen35_meta(4);
+        std::vector<float> dirs((size_t)(4 * 5120), 0.125f);
+        std::vector<float> scales = { 0.0f, 0.5f, 0.0f, 0.0f };
+        std::vector<float> gtbl((size_t)(2 * 1 * 1 * 5120), 0.1f);
+        std::vector<float> gcfg(5, 0.5f);
+        std::vector<float> gdir((size_t)(1 * 1 * 5120), 0.1f);
+        RadControlVector cv{};
+        cv.n_layers = 4;
+        cv.n_embd = 5120;
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.tgate_n_gates = 1;
+        cv.tgate_gate_layer = 1;
+        cv.tgate_first = 1;
+        cv.tgate_last = 1;
+        cv.tgate_scale = 1.0f;
+        cv.tgate_tbl = gtbl.data();
+        cv.tgate_cfg = gcfg.data();
+        cv.tgate_dir = gdir.data();
+        cv.tgate_has_pid = 1;
+
+        reg_all_ktqi(m, true);
+        RadBuilder bc{};
+        RadBuildCtx ctxc = make_ctx(0, 1, 128, 262144);
+        ctxc.cvec = &cv;
+        assert(qwen35_ktq::declare(&bc, &m, &ctxc) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(find_b(bc, "cvec_row_gates") != nullptr);
+        assert(count_op(bc, "hc_token_gate_eval") == 1);
+
+        /* TP2 max_tok = 2048 without cvec enables two-stream step_pipelined at T >= 1024. */
+        static std::vector<std::string> a8_keys_s;
+        static std::vector<const char*> a8_keys, a8_vals;
+        a8_keys_s.clear(); a8_keys.clear(); a8_vals.clear();
+        reg_all_ktqi(m, true);
+        for (const auto& w : V3_ALL) {
+            if (std::strcmp(w.name, "output.weight") == 0) continue;
+            a8_keys_s.push_back(std::string("ktq.act.") + w.name);
+        }
+        for (const auto& ks : a8_keys_s) {
+            a8_keys.push_back(ks.c_str());
+            a8_vals.push_back("a8g128");
+        }
+        m.n_kv = (int)a8_keys.size();
+        m.kv_key = a8_keys.data();
+        m.kv_val = a8_vals.data();
+
+        RadBuilder bp{};
+        RadBuildCtx ctxp = make_ctx(0, 2, 2048, 262144);
+        assert(qwen35_ktq::declare(&bp, &m, &ctxp) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(find_b(bp, "pipe_cu") != nullptr);
+        assert(bp.concurrent.size() >= 3);
+
+        const auto k1024 = kit(bp, {}, { 1024 });
+        const auto v1024 = run_passes(bp, qwen35_ktq::step, { k1024.get() }, 0, 2);
+        assert(steps_ok(v1024) && report_lint(lint_step(bp, view(v1024))) == 0);
+        assert(!v1024[0]->joins.empty());
+        int lane1_ar = 0, lane1_actq = 0;
+        for (const auto& is : v1024[0]->issues) {
+            const RecOp* o = bp.op_of(is.op);
+            if (!o) continue;
+            if (o->op == "all_reduce" && is.lane == 1) ++lane1_ar;
+            if (o->op == KTQI_OP_ACTQ && is.lane == 1) ++lane1_actq;
+        }
+        assert(lane1_ar >= 16);   /* 2 pieces across 8 blocks (+ embed AR) on lane 1 */
+        assert(lane1_actq == 0);  /* shared KtqAqBuf stays strictly on lane 0 */
+
+        /* T = 512 < 1024 stays serial (0 lane-1 issues, 0 joins). */
+        const auto k512 = kit(bp, {}, { 512 });
+        const auto v512 = run_passes(bp, qwen35_ktq::step, { k512.get() }, 0, 2);
+        assert(steps_ok(v512) && report_lint(lint_step(bp, view(v512))) == 0);
+        assert(v512[0]->joins.empty());
+    }
+    printf("  -> OK (draft_head_off, TP2 MTP r16 span, cvec_row_gates, TP2 step_pipelined T=1024)\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -4675,6 +4865,7 @@ int main() {
     test_tp2_n_ff_shared_all();
     test_mtp_draft_coupling();
     test_m6_hardening_and_perf();
+    test_mainline_sync_and_p0_fixes();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");

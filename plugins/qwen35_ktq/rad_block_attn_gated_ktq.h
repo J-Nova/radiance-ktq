@@ -195,7 +195,8 @@ struct AttnGatedKTQ {
     rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0;
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op op_attn = 0, op_kv_store = 0, op_sigmoid = 0, op_gate = 0;
-    rad_op op_o = 0, op_ar = 0, op_add = 0;
+    rad_op op_o = 0, op_ar = 0, op_ar_ov = 0, op_add = 0;
+    int    ar_overlap = 0;
     rad_op op_addnorm = 0;   /* ktq_fuse.h addnorm: the previous block's add and this norm, 0 if not served */
     rad_op op_arn = 0;       /* TP2 exact-wire fused all_reduce + add + rmsnorm, 0 if not served */
     rad_op op_pf = 0;        /* optional pre-AR weight prefetch */
@@ -226,6 +227,22 @@ struct AttnGatedKTQ {
     /* K and V into the cache only: MTP chunked history passes without drafting rows, and the last layer of a step
      * with no output rows (pend / pend_ar: the previous block's residual add / all-reduce, as step takes them) */
     void store_kv(RadCtx* c, const RadBatch* batch, bool pend = false, bool pend_ar = false) const;
+    bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
+        const int64_t T = batch->n_tok;
+        const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+        return pieces && pieces->cu && pieces->cuts(T) && T <= 2 * pieces->rows &&
+               batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL &&
+               !(op_qk_kv && T <= qk_rows) && batch->positions && !rope_mixed(batch) &&
+               kvb && !kvb->stream && kvb->slot_mapping && kvb->block_table && kvb->seqused;
+    }
+    void issue_ar_add(RadCtx* c, int64_t r0, int64_t rows) const {
+        if (op_ar_ov || op_ar)
+            RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                        brow_slice(w.h, r0, rows, g.n_embd), RAD_NONE);
+        RAD_ISSUE_N(c, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),
+                    brow_slice(w.h, r0, rows, g.n_embd), brow_slice(w.x, r0, rows, g.n_embd));
+    }
+    void step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* pieces) const;
 };
 
 inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -394,7 +411,7 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "mul", 0.0, 0.0, g.act_dtype, {&wt_o}, w.aq, w.attn, w.gate, 0, 0));
     op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h, &aq_o, 0);
 
-    if (g.world > 1)
+    if (g.world > 1) {
         op_ar = rw(b, RAD_OP(b, "all_reduce",
                        RAD_PARAMS(RAD_INT("world_size", g.world),
                                   RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
@@ -402,6 +419,9 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h}, {w.h});
+        if (ar_overlap > 0)
+            op_ar_ov = decl_all_reduce_overlap(b, g, w.h, ar_overlap);
+    }
 
     op_add = rw(b, RAD_OP(b, "add",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -550,6 +570,64 @@ inline void AttnGatedKTQ::step_back(RadCtx* c, const RadBatch* batch, int64_t T,
     }
     if (op_ar && !ar_folded) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
     if (!defer && !ar_folded) RAD_ISSUE_N(c, op_add, T, brows(w.x, T), brows(w.h, T), brows(w.x, T));
+}
+
+inline void AttnGatedKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* pieces) const {
+    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+    const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
+    const int32_t* table = kvb ? kvb->block_table  : nullptr;
+    const int32_t* used  = kvb ? kvb->seqused      : nullptr;
+    const int64_t  T     = batch->n_tok;
+    const int64_t  R     = pieces->rows;
+    const int64_t  hd    = g.head_dim;
+    const int64_t  qw    = g.q_dim();
+    const int64_t  qgw   = g.n_head * 2 * hd;
+    const int64_t  kvw   = g.kv_dim();
+    const int64_t  tpitch = kvb ? kvb->block_table_pitch : 0;
+
+    for (int64_t p = 0; p < 2; ++p) {
+        const int64_t r0 = p == 0 ? 0 : R;
+        const int64_t n  = p == 0 ? R : T - R;
+        const int32_t* pos = (batch->rope_pos ? batch->rope_pos : batch->positions) + r0;
+        const KtqAq* aqi = aq_in.issue_rows(c, r0, n);
+        if (!aqi)
+            RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
+                        brow_slice(w.h, r0, n, g.n_embd));
+        issue_ktq_proj_rows(c, op_qg, n, r0, wt_qg, w.h, g.n_embd, w.qg, qgw, aqi);
+        issue_ktq_proj_rows(c, op_kp, n, r0, wt_k,  w.h, g.n_embd, w.k,  kvw, aqi);
+        issue_ktq_proj_rows(c, op_vp, n, r0, wt_v,  w.h, g.n_embd, w.v,  kvw, aqi);
+        RAD_ISSUE_N(c, op_q_norm, n * g.n_head,
+                    bcol_at(w.qg, r0, qgw, 0, hd, n), RAD_W(w_q_norm),
+                    brow_slice(w.q, r0, n, qw));
+        RAD_ISSUE_N(c, op_k_norm, n * g.n_head_kv,
+                    brow_slice(w.k, r0, n, kvw), RAD_W(w_k_norm),
+                    brow_slice(w.k, r0, n, kvw));
+        RAD_ISSUE_N(c, op_rope_q, n, brow_slice(w.q, r0, n, qw), praw(pos, RAD_I32, n));
+        RAD_ISSUE_N(c, op_rope_k, n, brow_slice(w.k, r0, n, kvw), praw(pos, RAD_I32, n));
+        RAD_ISSUE_N(c, op_kv_store, n,
+                    brow_slice(w.k, r0, n, kvw), brow_slice(w.v, r0, n, kvw),
+                    praw(slot + r0, RAD_I32, n), kv_cache(kv, layer));
+        RAD_ISSUE_N(c, op_attn, n,
+                    brows(w.q, T), kv_cache(kv, layer), praw2(table, RAD_I32, 1, tpitch),
+                    praw(p == 0 ? batch->positions + R : used, RAD_I32, 1),
+                    RAD_NONE, RAD_NONE, praw(pieces->cu + p, RAD_I32, 2),
+                    brows(w.attn, T));
+        const KtqAq* aqo = nullptr;
+        if (op_gate_act && !(aq_o.op && n >= aq_o.min_rows)) {
+            RAD_ISSUE_N(c, op_gate_act, n * g.n_head,
+                        bcol_at(w.qg, r0, qgw, hd, hd, n), brow_slice(w.attn, r0, n, qw),
+                        brow_slice(w.attn, r0, n, qw));
+        } else {
+            RAD_ISSUE_N(c, op_sigmoid, n * g.n_head,
+                        bcol_at(w.qg, r0, qgw, hd, hd, n), brow_slice(w.gate, r0, n, qw));
+            aqo = aq_o.issue_rows(c, r0, n);
+            if (!aqo)
+                RAD_ISSUE_N(c, op_gate, n, brow_slice(w.attn, r0, n, qw),
+                            brow_slice(w.gate, r0, n, qw), brow_slice(w.attn, r0, n, qw));
+        }
+        issue_ktq_proj_rows(c, op_o, n, r0, wt_o, w.attn, qw, w.h, g.n_embd, aqo);
+        if (p == 0) pieces->hand(r0, n);
+    }
 }
 
 }  /* namespace qwen35_ktq */
