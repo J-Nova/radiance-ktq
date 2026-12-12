@@ -4895,23 +4895,22 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_LINT(fb, &rc32);
     }
 
-    /* 2. TP2 wht6 lossy-wire prefill (above tp_wire_min_bytes) and TP4 prefill issue
-     *    moe_ktq_down_gather into moe_out before all_reduce and pass lint_step (verifying hc_inj
-     *    and hc_inj2 never alias last-layer attention/MLP buffers on TP4). On TP2 exact wire,
-     *    single-launch ar_gather_hc_write takes precedence (n_dng == 0). */
+    /* 2. TP2 multi-pass prefill T = 2080 (above ar_gather_hc_write's single-pass c.rows = 2048
+     *    limit -> 2 passes x 4 layers = 8 moe_ktq_down_gather) and TP4 prefill T = 256 (4
+     *    moe_ktq_down_gather) both issue moe_ktq_down_gather into moe_out before all_reduce and
+     *    pass lint_step (verifying hc_inj and hc_inj2 never alias last-layer buffers on TP4).
+     *    On TP2 single-pass T = 256, single-launch ar_gather_hc_write takes precedence. */
     for (int world : {2, 4}) {
+        const int64_t pf_tok = (world == 2) ? 2080 : 256;
+        const int want_dng   = (world == 2) ? 8 : 4;
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, world, 0);
-        ctx.max_tok = 256;
-        if (world == 2) {
-            ctx.tp_wire_lossy = 1;
-            ctx.tp_wire_min_bytes = 65536;
-        }
+        ctx.max_tok = (world == 2) ? 4096 : 256;
         REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4moe_ktq::g_model[0];
         CHECK(m.layers[0].mlp.op_dn_gather != 0);
         CHECK(!m.layers[0].mlp.dng_writes_hc());
-        const RadCtx rc = run_step_ctx(fb, world, 256, RAD_PHASE_PREFILL);
+        const RadCtx rc = run_step_ctx(fb, world, pf_tok, RAD_PHASE_PREFILL);
         CHECK(rc.step_fail.empty());
         CHECK_LINT(fb, &rc);
         int n_dng = 0, n_dn = 0;
@@ -4921,17 +4920,13 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
             n_dng += (o->op == "moe_ktq_down_gather");
             n_dn  += (o->op == "moe_ktq_down");
         }
-        CHECK_EQ(n_dng, 4);
+        CHECK_EQ(n_dng, want_dng);
         CHECK_EQ(n_dn, 0);
 
         if (world == 2) {
-            RadBuilder fb_exact;
-            RadBuildCtx ctx_exact = make_ctx(0, 2, 0);
-            ctx_exact.max_tok = 256;
-            REQUIRE_EQ(qwen4moe_ktq::declare(&fb_exact, &meta, &ctx_exact), RAD_OK);
-            const RadCtx rc_ex = run_step_ctx(fb_exact, 2, 256, RAD_PHASE_PREFILL);
-            CHECK(rc_ex.step_fail.empty());
-            CHECK_LINT(fb_exact, &rc_ex);
+            const RadCtx rc256 = run_step_ctx(fb, 2, 256, RAD_PHASE_PREFILL);
+            CHECK(rc256.step_fail.empty());
+            CHECK_LINT(fb, &rc256);
         }
     }
 
@@ -4992,7 +4987,7 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_EQ(qwen4moe_ktq::g_model[0].df.cfg.window, 2048LL);
     }
 
-    /* 5. Unsupported PLE ngram encoding (RAD_I8 affine) returns RAD_E_DTYPE cleanly. */
+    /* 5. Unsupported PLE ngram encoding (plain RAD_F32) returns RAD_E_DTYPE cleanly. */
     {
         MetaVec pmv = mv;
         pmv.add("ple_layer_ids", "[2]");
@@ -5006,7 +5001,7 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         pmv.add("eos_token_id", "248044");
         const RadModelMeta pmeta = pmv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
         RadBuilder fb;
-        fb.encs.push_back({ "blk.1.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 64) });
+        fb.encs.push_back({ "blk.1.ple_ngram.weight", rad_enc_plain(RAD_F32) });
         RadBuildCtx ctx = make_ctx(0, 1, 0);
         CHECK_EQ(qwen4moe_ktq::declare(&fb, &pmeta, &ctx), RAD_E_DTYPE);
     }
