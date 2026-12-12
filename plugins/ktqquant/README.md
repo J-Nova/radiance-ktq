@@ -4,7 +4,7 @@ Output plugin: `quantizers/ktqquant.so` (Plugin ABI 50, stock Radiance `v2.9.0`)
 
 Codebook: **mad**.
 
-`ktqquant.so` is the `rad-convert` quantizer importer plugin for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `hyv4flash`, `ricursive_ktq`, and `deepseek41_ktq`). It does not run quantization itself: it imports pre-quantized fractional-rate trellis level directories (written by `ourq` or `exllamav3`, plus an optional `stamp.json`) bit-for-bit into Radiance `.rad` containers using the `ktqi` encoding (`common/ktqimport/include/ktqi_encoding.h`). It handles checkpoint-to-container name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 reference decode hook used by `rad-kbench`.
+`ktqquant.so` is the `rad-convert` quantizer importer plugin for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash`, `ricursive_ktq`, and `deepseek41_ktq`). It does not run quantization itself: it imports pre-quantized fractional-rate trellis level directories (written by `ourq` or `exllamav3`, plus an optional `stamp.json`) bit-for-bit into Radiance `.rad` containers using the `ktqi` encoding (`common/ktqimport/include/ktqi_encoding.h`). It handles checkpoint-to-container name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 reference decode hook used by `rad-kbench`.
 
 Validated model recipes live in [`plugins/ktqquant/recipes/`](recipes/README.md).
 
@@ -98,10 +98,11 @@ Maps under `language_model.backbone.layers.<L>.mixer` (or `backbone.layers.<L>.m
 
 Keep `blk.*.ssm_dt.weight` in BF16 for TP2/TP4 (see `recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe`).
 
-### Ricursive (`ricursive_ktq`) and Hy4-flash (`hyv4flash`)
+### Ricursive (`ricursive_ktq`), Hy4-flash (`hyv4flash`), DeepSeek-V4.1 (`deepseek41_ktq`), and Nemotron-3.5 Embed (`nemotron35_embed_ktq`)
 
 - **`ricursive_ktq` (`model.layers.<L>`):** Maps `attn_{q,k,v,output}` (`self_attn.{q,k,v,o}_proj`), `attn_gate` / `attn_g` (`self_attn.g_proj`), `ffn_gate_up` (`mlp.gate_proj | up_proj`), `ffn_down` (`mlp.down_proj`), `token_embd.weight` (`model.embed_tokens`), and `output.weight` (`lm_head`). PeriNorms, Q/K norms, `attn_valres_lambda`, and `token_embd.weight` stay F32/BF16 in `recipes/ripple-65b-preview-ktq.recipe`.
-- **`hyv4flash`:** Imports routed KTQ experts (`blk.<L>.ffn_gate_up_exps.<E>.weight` and `blk.<L>.ffn_down_exps.<E>.weight` from `mlp.experts.<E>`). Trunk linears, Engram tables, DFly2, and vision weights stay on their stock `rad-convert` rules in `recipes/hy4-flash-ktq.recipe`.
+- **`hyv4flash` and `deepseek41_ktq`:** Import routed KTQ experts (`blk.<L>.ffn_gate_up_exps.<E>.weight` and `blk.<L>.ffn_down_exps.<E>.weight` from `mlp.experts.<E>`). Trunk linears, Engram tables, drafters, and vision weights stay on their stock `rad-convert` rules.
+- **`nemotron35_embed_ktq` (`model.language_model.layers.<L>`):** Maps `attn_{q,k,v,output}`, `ffn_gate_up` (`mlp.gate_proj | up_proj`), `ffn_down`, and `token_embd.weight` (`recipes/nemotron-3.5-embed-8b-ktq.recipe`).
 
 Any tensor name that does not map to a KTQ rule declines with `RAD_E_UNSUPPORTED` so the next recipe rule handles it.
 
@@ -123,13 +124,9 @@ Oracle decoding uses `ktqi_decode_rows` (`common/ktqimport/common/ktq_decode.c` 
 ```bash
 cmake -S . -B build-ktqquant -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=ON \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
-  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_DEEPSEEK41=OFF
-cmake --build build-ktqquant -j
-ctest --test-dir build-ktqquant -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-ktqquant --target ktqquant ktqquant_test ktqquant_claim_test -j
+ctest --test-dir build-ktqquant -R '^ktqquant' -L host --output-on-failure
 ```
 
 `ktqquant_test` builds a synthetic level directory (fractional rates, `stamp.json`, and R16 head), drives `encoding`, `row_block`, `quantize`, and `decode` through the ABI, verifies exact oracle parity, and checks every refusal status.

@@ -54,7 +54,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
-# Copy only our 15 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 16 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/ktqi.so \
@@ -85,7 +85,7 @@ if [ -d "$SRC/examples" ]; then
   cp -a "$SRC/examples/." "$STAGE/$PKG/examples/"
 fi
 if [ -d "$SRC/docs" ]; then
-  cp -a "$SRC/docs/." "$STAGE/$PKG/docs/"
+  find "$SRC/docs" -maxdepth 1 -type f -name '*.md' -exec cp -a {} "$STAGE/$PKG/docs/" \;
 fi
 if [ -d "$SRC/LICENSES" ]; then
   cp -a "$SRC/LICENSES/." "$STAGE/$PKG/LICENSES/"

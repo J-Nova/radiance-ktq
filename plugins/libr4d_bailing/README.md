@@ -19,11 +19,11 @@ All exported rows are stateless (`rad_kernel_concurrent == 1`) and non-collectiv
 
 ## Usage
 
-Load `libr4d_bailing` alongside stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_bailing` alongside stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_bailing,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_bailing,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Build and Test

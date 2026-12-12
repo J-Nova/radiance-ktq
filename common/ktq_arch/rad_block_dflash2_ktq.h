@@ -448,18 +448,6 @@ private:
 
 /* ------------------------------------------------------------------------------ declare */
 
-/* Row span helper for DenseQ KV projections when world > n_head_kv_all.
- * Stock Radiance v2.5.0 DenseQ::span() handles fp8 (128-row scale blocks) and mx, but omits w8h
- * whose scale plane has one row per weight row ([N, K / wg]). Handle w8h explicitly here until
- * the upstream fix is in the minimum Radiance base. */
-inline int dflash_span_kv(RadBuilder* b, const DenseQ& dq, int64_t lo, int64_t hi) {
-    if (dq.w8h) {
-        RAD_ARCH_TRY(rad_weight_shard_span(b, dq.w, lo, hi));
-        return rad_weight_shard_span(b, dq.s, lo, hi);
-    }
-    return dq.span(b, lo, hi);
-}
-
 inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c,
                             int base_layer, rad_kvgroup group, rad_weight tok_embd,
                             const char* ck, const char* ck_lm, const Wire& wire) {
@@ -634,8 +622,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * replicated head, rows [kv_off, kv_off + kv_dim) of the unsharded projection, where the
          * even shard would hand a rank part of a head. q stays an even share of the heads. */
         if (!cfg.repl_layers && g.world > g.n_head_kv_all) {
-            RAD_ARCH_TRY(dflash_span_kv(b, w_k[i], g.kv_off, g.kv_off + kvd));
-            RAD_ARCH_TRY(dflash_span_kv(b, w_v[i], g.kv_off, g.kv_off + kvd));
+            RAD_ARCH_TRY(w_k[i].span(b, g.kv_off, g.kv_off + kvd));
+            RAD_ARCH_TRY(w_v[i].span(b, g.kv_off, g.kv_off + kvd));
         }
         w_qn[i]    = decl_w(b, nm.f("dflash.blk.%d.attn_q_norm.weight", i), RAD_F32, {g.head_dim},
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(first_layer + i));
