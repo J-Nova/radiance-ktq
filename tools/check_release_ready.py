@@ -32,7 +32,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 CODEBERG_API = "https://codeberg.org/api/v1"
+
+import generate_plugin_manifest  # noqa: E402
 
 
 def _http_json(url: str, *, token: str = "") -> tuple[int, object]:
@@ -114,6 +118,8 @@ def check_artifacts(
     sha_path: Path | None,
     gate_report_path: Path | None,
     *,
+    manifest_path: Path | None = None,
+    repo: Path = REPO_ROOT,
     require_radisa: bool = False,
 ) -> tuple[bool, str, dict]:
     meta: dict = {}
@@ -138,6 +144,27 @@ def check_artifacts(
         "sha256": actual_sha,
         "size_bytes": size_bytes,
     }
+
+    auto_manifest = tarball_path.parent / "plugin-manifest.json"
+    resolved_manifest = manifest_path or (auto_manifest if auto_manifest.is_file() else None)
+    if resolved_manifest is not None:
+        if not resolved_manifest.is_file():
+            return False, f"plugin manifest not found: {resolved_manifest}", meta
+        try:
+            rad_ver, rad_abi = generate_plugin_manifest.load_radiance_target(repo)
+            manifest_obj = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return False, f"invalid plugin manifest: {exc}", meta
+        m_errs = generate_plugin_manifest.validate_manifest(
+            manifest_obj,
+            expected_radiance_version=rad_ver,
+            expected_radiance_abi=rad_abi,
+            expected_tarball_name=tarball_path.name,
+            expected_sha256=actual_sha,
+        )
+        if m_errs:
+            return False, "plugin manifest failed: " + "; ".join(m_errs), meta
+        meta["manifest_file"] = str(resolved_manifest)
 
     if gate_report_path is not None:
         if not gate_report_path.is_file():
@@ -255,6 +282,8 @@ def evaluate_release_readiness(args: argparse.Namespace) -> dict:
             Path(args.tarball).resolve() if args.tarball else None,
             Path(args.sha256).resolve() if args.sha256 else None,
             Path(args.gate_report).resolve() if args.gate_report else None,
+            manifest_path=Path(args.manifest).resolve() if getattr(args, "manifest", "") else None,
+            repo=repo,
             require_radisa=args.require_radisa,
         )
         add("artifacts", ok, detail)
@@ -313,6 +342,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--milestone", default="", help="Codeberg milestone title to enforce open_issues == 0")
     ap.add_argument("--tarball", default="", help="Path to packaged .tar.gz release archive")
     ap.add_argument("--sha256", default="", help="Optional path to .tar.gz.sha256 (default: <tarball>.sha256)")
+    ap.add_argument("--manifest", default="", help="Optional path to plugin-manifest.json (auto-detected beside tarball)")
     ap.add_argument("--gate-report", default="", help="Optional path to GATE_REPORT_<ver>.json from auto_release_gate.sh")
     ap.add_argument("--require-radisa", action="store_true", help="Require radisa PASS and isolated_builds PASS in gate report")
     ap.add_argument("--skip-artifact-check", action="store_true", help="Skip tarball/checksum verification (CI dry-run)")

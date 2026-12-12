@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_row_i8_geom.h -- the int8 latent row's geometry (design note X-07), for host and device.
  *
  * The row is [L int8 codes][L / 128 f32 scales][R rope columns as bf16] at L + R = 2 * head_dim,

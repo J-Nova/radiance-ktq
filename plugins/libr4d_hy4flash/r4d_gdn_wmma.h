@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // R4D: gfx1201 wave32 bf16 WMMA fragment helpers, shared by the GDN kernels.
 // Layout (probed on this hardware, not documented by AMD):
 //   16-bit A/B : idx = lane%16 , k = 8*(e>>2) + 4*(lane>>4) + (e&3)   ("two runs of four")

@@ -1,18 +1,25 @@
 # libr4d_ricursive
 
-Minimal RDNA4 (`gfx12`) out-of-tree kernel plugin for Ricursive models on stock Radiance `v2.6.0` (plugin ABI 48).
+Output plugin: `kernels/libr4d_ricursive.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+
+Minimal RDNA 4 (`gfx12`) out-of-tree delta kernel plugin for Ricursive (`Ripple-65B-Preview`) models.
 
 ## Role
 
-Stock Radiance `v2.6.0` does not ship `head_dim = 128`, `gqa = 10` paged and windowed attention kernels, 4-tap `dflash_conv`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
-`libr4d_ricursive.so` packages these kernels as an out-of-tree plugin built against the stock Radiance `v2.6.0` SDK so it coexists with `ktqi.so` and stock `libref.so` / `libavx.so` with zero schema disagreements (`rad-schemas`: 0 disagree).
+Stock Radiance `v2.9.0` natively ships chained `dflash_conv_had_quant_i8g` and `dflash_conv_add_rmsnorm` for `taps` in `{2, 4}` in `libr4d.so`, but does not ship `head_dim = 128`, `gqa = 10` paged and sliding-window attention kernels, 4-tap `dflash_conv` or `dflash_conv_quant_fp8`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
+
+`libr4d_ricursive.so` exports **6 op schemas / 8 kernel rows** with level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`, chain cap `M <= 64`) and zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Implemented Ops
 
-- `attn_paged` and `attn_paged_qrow`: `head_dim = 128`, `gqa = 10`, `block_size = 16`, `bf16` query, `bf16` and `i8` KV caches, `causal` in `{0, 1}`, `window >= 0` (`0`, `1024`, `4096`), ragged `cu_seqlens`, and split-KV decode.
-- `dflash_conv`: `taps = 4`, `group_size = 16`, `bf16`, block-reset dynamic depthwise convolution.
-- `valres_lerp`: `bf16` value-residual blend `lerp(valres, normed, sigmoid(lambda[0]))` accumulated in FP32 with round-to-nearest-even output.
-- `swiglu_clamped`: chained (`M <= 128`) and vectorized (`vec8`) asymmetrically clamped SwiGLU (`silu(min(gate, limit)) * clamp(up, -limit, limit)`), eliminating 80 AQL chain breaks per step on stock `v2.6.0`.
+| Kernel Row | Op | Role |
+|---|---|---|
+| `attn_window_h128_gqa10_bf16kv`, `attn_window_h128_gqa10_i8kv` | `attn_paged` | `head_dim = 128`, `gqa = 10`, `block_size = 16`, BF16 query, BF16 and `i8` KV caches, `causal` in `{0, 1}`, `window >= 0` (`0`, `1024`, `4096`) with SWA interior fast path, ragged `cu_seqlens`, and split-KV decode. |
+| `attn_qrow_h128_gqa10_bf16kv`, `attn_qrow_h128_gqa10_i8kv` | `attn_paged_qrow` | Query-row paged attention variant for `head_dim = 128`, `gqa = 10` on BF16 and `i8` KV caches. |
+| `dflash_conv_t4_g16_bf16` | `dflash_conv` | 4-tap (`taps = 4`), `group_size = 16`, BF16 block-reset dynamic depthwise convolution for DFlash2. |
+| `dflash_conv_quant_fp8_t4_g16_bf16` | `dflash_conv_quant_fp8` | Fused 4-tap DFlash2 conv plus FP8 activation quantization. |
+| `valres_lerp_bf16` | `valres_lerp` | BF16 value-residual blend `lerp(valres, normed, sigmoid(lambda[0]))` accumulated in FP32 with round-to-nearest-even output. |
+| `swiglu_clamped_bf16` | `swiglu_clamped` | Chained (`M <= 64`) and vectorized (`vec8`) asymmetrically clamped SwiGLU (`silu(min(gate, limit)) * clamp(up, -limit, limit)`), eliminating 80 AQL chain breaks per decode step. |
 
 ## Usage
 
@@ -23,8 +30,21 @@ server:
   kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
 ```
 
+## Build and Test
+
+```bash
+cmake -S . -B build-ricursive -G Ninja \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
+  -DKTQ_BUILD_RICURSIVE=ON
+cmake --build build-ricursive --target libr4d_ricursive libr4d_ricursive_host_test libr4d_ricursive_claim_test libr4d_ricursive_gpu_test -j
+ctest --test-dir build-ricursive -R libr4d_ricursive -L host --output-on-failure
+ctest --test-dir build-ricursive -R libr4d_ricursive_gpu_test --output-on-failure
+```
+
 ## See Also
 
+- [Ricursive Architecture Plugin (`plugins/ricursive_ktq/README.md`)](../ricursive_ktq/README.md)
 - [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
 - [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
 - [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

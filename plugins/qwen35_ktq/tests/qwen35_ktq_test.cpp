@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
 /* qwen35_ktq_test.cpp -- Integration test proving the ktqi linears, Radiance block code structure (GDN,
  * AttnGated, MLP), and step execution: the main suite at world 1, plus test_ktqi's TP2 arm (the ktqi planes at
  * the rank's extents) and test_tp -- the whole container at TP2 / TP4 (the trunk sharded, ssm_ab / the R16 head /

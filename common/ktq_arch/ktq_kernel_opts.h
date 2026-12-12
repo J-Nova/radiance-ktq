@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 // ktq_kernel_opts.h -- the kernel options a KTQ architecture plugin serves one model with.
 //
 // Some kernel settings want a value by file rather than one constant for every container: which
@@ -73,6 +76,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "ricursive_ktq", 0, 5.1 },
         /* Ling-3.0 / LingSante (bailing_ktq): on for multi-sequence MTP verify and short prefill chunks (17..128 rows) */
         { "bailing_ktq", 1, 0.0 },
+        /* Nemotron-3.5-Embed/Rerank (nemotron35_embed_ktq): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        { "nemotron35_embed_ktq", 0, 5.1 },
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
 /* qwen35_ktq.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ weights.
  *
  * Implements out-of-tree architecture plugin for plugin ABI 48.
@@ -1338,7 +1341,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
             if (!lay.full) {
-                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(), kGdnOutPrefetchBytes);
+                lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(),
+                                                    lay.gdn.wt_out.pf_bytes(kGdnOutPrefetchBytes));
                 lay.gdn.pf_out_rows = kPrefetchStepRows;
                 lay.gdn.pf_out_seqs = kGdnOutPrefetchSeqs;
             }
@@ -1348,16 +1352,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if QWEN35_KTQ_MOE
                     const rad_weight ffn_w = lay.moe.sh_gu_ktq ? lay.moe.wt_sh_gu.pf_weight()
                                                                 : lay.moe.sh_gate_up.w;
+                    const int64_t ffn_b = lay.moe.sh_gu_ktq
+                                              ? lay.moe.wt_sh_gu.pf_bytes(kPrefetchBytes)
+                                              : kPrefetchBytes;
 #else
                     const rad_weight ffn_w = lay.mlp.wt_gate_up.pf_weight();
+                    const int64_t ffn_b = lay.mlp.wt_gate_up.pf_bytes(kPrefetchBytes);
 #endif
                     if (ffn_w) {
                         if (lay.full) {
                             lay.attn.pf_w  = ffn_w;
-                            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, kPrefetchBytes);
+                            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, ffn_b);
                         } else {
                             lay.gdn.pf_w  = ffn_w;
-                            lay.gdn.op_pf = decl_prefetch(b, lay.gdn.pf_w, kPrefetchBytes);
+                            lay.gdn.op_pf = decl_prefetch(b, lay.gdn.pf_w, ffn_b);
                         }
                     }
                 }
@@ -1367,8 +1375,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
                 if (!ffn_folded && l + 1 < m.n_main) {
                     const Layer& nx = m.layers[(size_t)l + 1];
-                    lay.pf_next_w  = nx.full ? nx.attn.wt_qg.pf_weight() : nx.gdn.wt_in.pf_weight();
-                    lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, kPrefetchBytes);
+                    const KtqDenseWeight& nx_wt = nx.full ? nx.attn.wt_qg : nx.gdn.wt_in;
+                    lay.pf_next_w  = nx_wt.pf_weight();
+                    lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_wt.pf_bytes(kPrefetchBytes));
                 }
             }
         }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_seq.h: the first step of every all-reduce and all-gather kernel (its handshake sequence
 // number and scratch slot) and the wrap-safe wait after the push. Shared by the 2-rank and wide

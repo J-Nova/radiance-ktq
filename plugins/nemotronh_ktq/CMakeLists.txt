@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Deadcode, keptn42, and the radiance contributors
 # plugins/nemotronh_ktq/CMakeLists.txt -- Nemotron-H (nemotron_h_omni/puzzle) KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(nemotronh_ktq architectures

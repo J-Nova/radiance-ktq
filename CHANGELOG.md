@@ -2,6 +2,95 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.9 (2026-12-12)
+
+> **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.9-linux-x86_64-gfx1201.tar.gz` tarballs (`16` OOT plugins, now including `architectures/nemotron35_embed_ktq.so`) plus `plugin-manifest.json` (`radup` schema v1).
+
+### Added
+- **Opt-in `PP2xTP2` pipeline parallelism in mainline plugins (PR #284, Closes #245, #283):**
+  - Added opt-in 2-stage `PP2xTP2` support (`common/ktq_arch/rad_pipe_relay.h`, `-DKTQ_ENABLE_PP2XTP2=ON`, gated at runtime by `RADIANCE_KTQ_PP2XTP2=1` + `RADIANCE_PIPE_STAGE=0/2|1/2`) across `qwen4_ktq`, `gemma4_ktq`, `ricursive_ktq`, and `bailing_ktq`, including Stage-1 zero-weight passthrough multimodal encoders, `docs/PP2XTP2.md`, and `examples/pp2xtp2/`.
+  - Preserves 100% identical stock single-process behavior with zero overhead when `RADIANCE_PIPE_STAGE` is unset.
+- **Nemotron-3.5 Embed and Rerank KTQ architecture plugin (`nemotron35_embed_ktq.so`, PR #286, Closes #285):**
+  - Added `plugins/nemotron35_embed_ktq` (`mistral3 @ ktq, exl3`, bidirectional `TP1`, zero KV cache, `a8g128` AQ prefill, BF16 Pixtral vision tower), `nemotron-3.5-embed-8b-ktq.recipe`, and `examples/nemotron35-{embed,rerank}-8b-tp1.yaml` as the 16th packaged OOT plugin.
+- **Release `plugin-manifest.json` and `radup` design spec (PR #268):**
+  - Added `tools/generate_plugin_manifest.py`, release tarball manifest emission in `tools/package_release.sh`, artifact validation in `tools/check_release_ready.py`, and `docs/designs/radup.md`.
+- **`hyv4flash` dual `ktq` and `exl3` architecture claims (PR #281, Closes #279):**
+  - Registered `("hyv4flash", "ktq")` and `("hyv4flash", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS` alongside the legacy unquantised claim for seamless container migration.
+
+### Performance
+- **`ktqi` RDNA 4 (`gfx1201`) decode and prefill optimizations (PR #289, Closes #287):**
+  - Guarded `ks_slices()` in `plugins/ktqi/nt.c` against the RDNA 4 2048-wave scheduling cliff (`down` `5120x17408`: `ks=13 -> 12`, `-3.7%` to `-4.9%` cold decode latency; `Qwen3.8-27B TP2` `+2.0%` at `c=1`, `+2.7%` aggregate / `+6.5%` per-stream at `c=4`) and raised narrow-`N` `min_blocks` from `2` to `4` (`attn_k`/`attn_v`: `ks=20 -> 10`, `-1.0%` to `-12.4%` cold decode latency).
+  - Added 4-wave `64x128` (`PWA=1`) A8 prefill tiles in `ktqi_a8_gemm.hip` and `ktqi_a8_prep.hip` when `gm128 * gn < 64` (`attn_k`/`attn_v`: `-15.4%` to `-16.6%` at `M=256`, `-5.3%` to `-5.6%` at `M=512`), keeping `0` spills and `0` regressions.
+  - Recycled per-output KS/A8 counter slots via `rad_plugin_freed()` in `test_twopass.hip` (`2163/2163` PASS in both fused and `--nofuse` modes) and added `--chunk-mb` / `--a8min` flags to `bench_twopass.hip`.
+
+### Fixed
+- **Eliminated all 44 `radisa check --strict` warnings across all 6 shipped GPU kernel libraries (PR #275, Closes #274):**
+  - Resolved all 3 `ALU_WAIT_TTMP` warnings in `ktqi.so` and all 36 `SCRATCH_USE` (`72 B -> 0 B` private scratch) plus 5 `UNINITIALIZED_READ` warnings in `libr4d_hy4flash.so`, reducing `libr4d_hy4flash` SGPR-lane spills from `24` to `8`.
+- **Retired redundant stock kernel shadows and example allowlists (PR #278 Closes #277, PR #280 Closes #276):**
+  - Removed hardcoded `server.kernels:` allowlists from 6 pure-`ktqi` serving examples (adding `libgeneric` to delta-kernel examples) so stock `libgeneric` and `glm` stay available in multi-model servers.
+  - Retired stock-duplicated `dflash_conv_had_quant_i8g` and `dflash_conv_add_rmsnorm` from `libr4d_ricursive.so` (`-800` lines, `-16` redundant kernels, `rad-schemas` shared ops `388 -> 386` with `0` disagree).
+
+### Changed
+- **Promoted Ripple-65B-Preview to Tier 3 Good Support and tightened documentation (PR #288, PR #282):**
+  - Promoted `ricursive_ktq` / Ripple-65B-Preview to Tier 3 in `README.md` and `plugins/ricursive_ktq/README.md`, and audited repository documentation to `v2.9.0` (ABI 50) in STE01 prose.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `252/252` targets, `42/42` host unit and ABI 50 claim tests (`93/93` Python tool tests), `13/13` isolated per-plugin `Release` builds PASS, `rad-schemas` `386` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,244` chained kernels (`1,169` keep `s_dcache_inv`, `75` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,024` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,872`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `20`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`405` kernels, `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 strict binary ISA audit (`radisa check --strict`) across all `6` packaged `gfx1201` kernel libraries:** `2,621` kernels + `54` functions (`8,363,304/8,363,304` instructions decoded, `100.0%`), **`0` errors, `0` warnings** (`6/6` PASS).
+- **Live R9700 (`gfx1201`) GPU verification:** `9/9` `ktqi` GPU CTests PASS (`366.4 s`, including `ktqi_twopass` and `ktqi_twopass_nofuse` `2163/2163`), `libr4d_hy4flash_gpu_test` PASS, `libr4d_ricursive_gpu_test` PASS, plus 12 end-to-end A/B server runs (`Qwen4-35B-A3B` `m464` across `TP1`/`TP2`/`TP4`/`PP2xTP2` with bit-exact greedy parity and `Qwen3.8-27B` `TP1`/`TP2`).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.9.0`):** verified on `radiance-ktq-ktq-2.9.0-r0.6.9-linux-x86_64-gfx1201.tar.gz` (`16` OOT plugins active, stock retained, `386` shared ops / `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Code000](https://codeberg.org/Code000) ([GitHub](https://github.com/Code000-211)): Reported the RDNA 4 `ktqi` decode 2048-wave cliff, narrow-`N` split-K, and prefill occupancy findings (#287 / PR #289) and authored `radiance-rdna4-isa-suite` (`radisa`) checks that uncovered the 44 `gfx1201` warnings resolved in #274 / PR #275.
+- [@hugypufy](https://codeberg.org/hugypufy) and [@CyberMonkey](https://codeberg.org/CyberMonkey): Authored the upstream `hugypufy/radiance` (`pp2xtp2`) pipeline-parallelism relay prototype adapted as opt-in `PP2xTP2` support across KTQ plugins (PR #284).
+- [@keptn42](https://codeberg.org/keptn42): Implemented and R9700-verified the `ktqi` decode/prefill optimizations (PR #289, Closes #287), eliminated all 44 `radisa check --strict` warnings (PR #275, Closes #274), retired redundant kernel shadows and example allowlists (PR #278, PR #280), added `hyv4flash` dual claims (PR #281), integrated opt-in mainline `PP2xTP2` (PR #284), added `nemotron35_embed_ktq` (PR #286), emitted `plugin-manifest.json` and the `radup` spec (PR #268), promoted Ripple-65B to Tier 3 and audited docs in STE01 (PR #288, PR #282), and packaged and verified `ktq-2.9.0-r0.6.9`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.8...ktq-2.9.0-r0.6.9
+
+## ktq-2.9.0-r0.6.8 (2026-12-11)
+
+> **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.8-linux-x86_64-gfx1201.tar.gz` tarballs (`15` OOT plugins, now including `architectures/deepseek41_ktq.so`).
+
+### Added
+- **DeepSeek-V4.1-Flash KTQ architecture plugin (`deepseek41_ktq.so`, PR #238):**
+  - Added community-contributed `plugins/deepseek41_ktq` claiming `("deepseek41", "ktq")` and `("deepseek41", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS` (never shadows stock `deepseek41.so`).
+  - Supports 4-class `_mod4` ETP (`RADIANCE_DS41_ETP=1`) for 512 routed experts, mixed GGUF + KTQ containers (`LICENSES/MIT-ggml.txt`), native `mxfp4a8` DSpark (`blk.40`), `L.e_gather` arena-lending fix, ABI 50 `rad_decl_op_optional` fusion probing, and Radiance `v2.9.0` `#999`/`#1000` parity.
+  - Packaged `architectures/deepseek41_ktq.so` as the 15th OOT plugin (`12/12` isolated per-plugin `Release` builds in `tools/verify_oot.sh` and CI, verified in `tools/smoke_docker_oot.sh`).
+- **ABI 50 `plugin-options:` and `ktqi` performance improvements (PR #261, PR #267, Ref #257):**
+  - Halved `ktqi_mad_gemv_kernel` LDS usage to 8 KiB, enabled `JOIN` and `JOIN3` fractional-rate loads, and enabled INT8 WMMA `MT=1` `DBUF`.
+  - Added smooth decode MoE K-split (`48 -> 8, 96 -> 4, 128 -> 2` plus narrow-`N` `down`), density-aware 128/512-expert `rw` guard, ABI 50 `plugin-options:` (`moe-mode`, `moe-h-a8`, `moe-i8-wide-mult`, `moe-ksn`), and runtime validation hardening across `ktqi` while keeping `0` spills, `0` private scratch, and `0` waterfalls across all `1,859` `ktqi.so` kernels.
+- **`bailing_ktq` MTP and MoE serving optimizations (PR #252):**
+  - Skipped dead MTP prefill attention (`kv_only`), wired deterministic int32 `moe_ktq_down_gather`, and enabled TP2/TP4 `shared_one` shared-expert dispatch.
+
+### Changed
+- **Pruned `libr4d_hy4flash.so` to pure OOT delta ops (PR #265, Closes #253):**
+  - Stripped 78 stock `v2.9.0` duplicate kernel rows and 10 dead HIP units from `plugins/libr4d_hy4flash`, leaving 12 Hy4-unique ops (19 rows, `0` stock overrides).
+- **Documentation, SPDX headers, and shared `r4d_chain.h` cleanup (PR #269, PR #270, PR #271, PR #272, Closes #132):**
+  - Removed obsolete Hy4 `v2.6.0` vision and chat-template workarounds (`Ref #12`), aligned all 15 plugin READMEs and serving YAML headers to stock Radiance `v2.9.0` (ABI 50) and STE01 wording, added SPDX headers and upstream derivation markers across the repository, unified `common/r4d_chain.h`, and removed redundant per-plugin `NOTICE` stubs.
+
+### Fixed
+- **`ktqi` MoE P0 correctness guards (PR #258):**
+  - Fixed MoE scratch sizing bounds, `KTQI_MOE_H_A8` `down_gather` mode handling, `top_k >= 9` int32 accumulator wrap protection, and multi-pass all-reduce fold correctness.
+- **`libr4d_*` delta kernel concurrency and bounds guards (PR #251):**
+  - Guarded stateful `hc_*` concurrency and KV block-table bounds across `libr4d_qwen4moe`, `libr4d_hy4flash`, `libr4d_bailing`, `libr4d_qwen4_prefill`, and `libr4d_ricursive`.
+- **Architecture plugin KTQ prefetch clamp and `v2.9.0` parity guards (PR #250):**
+  - Clamped KTQ weight prefetch byte counts in `decl_prefetch` and aligned `v2.9.0` parity guards across architecture plugins.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `243/243` targets, `39/39` host unit and ABI 50 claim tests (`89/89` Python tool tests), `12/12` isolated per-plugin `Release` builds PASS, `rad-schemas` `388` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,216` chained kernels (`1,141` keep `s_dcache_inv`, `75` skip, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,027` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,859`, `libr4d_qwen4moe.so` `120`, `libr4d_ricursive.so` `36`, `libr4d_bailing.so` `7`, `libr4d_qwen4_prefill.so` `5`; `0` spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 binary ISA audit (`radisa` with `libLLVM.so`) across all `6` packaged `gfx1201` kernel libraries:** `27` unique `gfx1201` objects, `2,552/2,552` kernels decoded (`100.0%`, `47,573,092` bytes), `0` ISA errors.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.9.0`):** bind-mount and `Dockerfile.overlay` checks PASS under default uid and `--user 1000:1000` (`15` OOT plugins active, stock retained, `388` shared ops / `0` disagree, `radiance --help` OK).
+
+### Contributors
+- [@Nunze](https://codeberg.org/Nunze): Contributed the `deepseek41_ktq` DeepSeek-V4.1-Flash KTQ architecture plugin with 4-class `_mod4` ETP, mixed GGUF + KTQ support, native `mxfp4a8` DSpark, `L.e_gather` arena-lending fix, ABI 50 `rad_decl_op_optional` probing, and `v2.9.0` `#999`/`#1000` parity (PR #238).
+- [@keptn42](https://codeberg.org/keptn42): Fixed `ktqi` MoE P0 correctness (PR #258), `libr4d_*` concurrency and bounds guards (PR #251), and architecture prefetch byte clamp / `v2.9.0` parity (PR #250); delivered `ktqi` 8 KiB LDS `mad_gemv`, `JOIN`/`JOIN3`, `MT=1 DBUF`, smooth MoE K-split, and ABI 50 `plugin-options:` (PR #261, PR #267, Ref #257); optimized `bailing_ktq` MTP and TP2/4 `shared_one` (PR #252); stripped 78 stock duplicate rows from `libr4d_hy4flash` (PR #265, Closes #253); audited all plugin docs, examples, and SPDX/derivation headers (PR #269, PR #270, PR #271, PR #272 / Closes #132); and packaged and verified `ktq-2.9.0-r0.6.8`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.7...ktq-2.9.0-r0.6.8
+
 ## ktq-2.9.0-r0.6.7 (2026-12-11)
 
 > **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.7-linux-x86_64-gfx1201.tar.gz` tarballs (`14` OOT plugins).

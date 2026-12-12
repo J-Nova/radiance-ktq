@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Dylan Johnston, keptn42, and the radiance contributors
+ * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 /* ktqi_moe_abi.h -- the interface of KTQ's routed-expert ops, `moe_ktq_gate_up`, `moe_ktq_down`, and `moe_ktq_up`:
  * the gate/up, ungated up, and down projections of a routed mixture of experts whose weights are ktqi records
  * (include/ktqi_encoding.h: the trellis at any rate m / 16 in the format's codebook). Header-only C.

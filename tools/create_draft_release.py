@@ -172,6 +172,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--milestone", default="", help="Milestone title to enforce open_issues == 0")
     ap.add_argument("--tarball", default="", help="Path to packaged .tar.gz archive")
     ap.add_argument("--sha256", default="", help="Optional path to .tar.gz.sha256")
+    ap.add_argument("--manifest", default="", help="Optional path to plugin-manifest.json (auto-detected beside tarball)")
     ap.add_argument("--gate-report", default="", help="Optional path to GATE_REPORT_<ver>.json")
     ap.add_argument("--notes-file", default="", help="Optional Markdown file override for release body")
     ap.add_argument("--require-radisa", action="store_true", help="Require radisa PASS and isolated_builds PASS")
@@ -226,7 +227,10 @@ def main(argv: list[str]) -> int:
         print(f"[dry-run] Title        : {payload['name']}")
         print(f"[dry-run] Body length  : {len(body)} chars (pure ASCII)")
         if readiness.get("artifacts"):
-            print(f"[dry-run] Assets       : {readiness['artifacts']['tarball']}, {readiness['artifacts']['sha256_file']}")
+            assets_list = [readiness["artifacts"]["tarball"], readiness["artifacts"]["sha256_file"]]
+            if readiness["artifacts"].get("manifest_file"):
+                assets_list.append(readiness["artifacts"]["manifest_file"])
+            print(f"[dry-run] Assets       : {', '.join(assets_list)}")
         return 0
 
     token = os.environ.get(args.token_env, "").strip()
@@ -270,7 +274,10 @@ def main(argv: list[str]) -> int:
 
     existing_assets = list(rel.get("assets") or [])
     art = readiness["artifacts"]
-    for fpath in (Path(art["tarball"]), Path(art["sha256_file"])):
+    upload_paths = [Path(art["tarball"]), Path(art["sha256_file"])]
+    if art.get("manifest_file"):
+        upload_paths.append(Path(art["manifest_file"]))
+    for fpath in upload_paths:
         att = _upload_asset_replacing(args.target_repo, rel_id, existing_assets, fpath, token)
         print(f"UPLOADED DRAFT ASSET: {att['name']} ({att['size']} bytes)")
 

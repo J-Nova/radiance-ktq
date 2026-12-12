@@ -38,7 +38,7 @@ __device__ __forceinline__ void qsa_score_h16_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
 
     constexpr int N = VPL * kWave;
     __shared__ int      sh_seq;
@@ -47,8 +47,9 @@ __device__ __forceinline__ void qsa_score_h16_body(
     const int lane = threadIdx.x & (kWave - 1);
     const int wave = threadIdx.x >> 5;
     const float inv = rsqrtf((float)N);
-    const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0) ? 4
-                   : ((VPL & 1) == 0 && (bk_ld & 1) == 0) ? 2 : 1;
+    const uintptr_t bk_addr = (uintptr_t)bk;
+    const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0 && (bk_addr & 7u) == 0) ? 4
+                   : ((VPL & 1) == 0 && (bk_ld & 1) == 0 && (bk_addr & 3u) == 0) ? 2 : 1;
     const int m0 = (int)blockIdx.y * kQT;
 
     if (nseq <= 0) return;
@@ -92,7 +93,8 @@ __device__ __forceinline__ void qsa_score_h16_body(
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
             const int b = b0 + wave + i * kWaves;
-            pg[i] = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            const int p = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            pg[i] = (p >= 0 && p < pages) ? p : -1;
         }
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
@@ -182,19 +184,19 @@ __global__ __launch_bounds__(kThreads) void qsa_score_h16_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_h16_body<VPL>(q, bk, bt, cu, nc, out, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld);
+    qsa_score_h16_body<VPL>(q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld);
     if (CH::on) r4d_chain_done();
 }
 
 int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long out,
-                                int M, int n, int heads, int nb, int nseq,
+                                int M, int n, int heads, int nb, int nseq, int pages,
                                 int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream,
                                 bool chain) {
     int emit_rc = RAD_OK;
     if (!q || !bk || !bt || !cu || !nc || !out) return R4D_NO(RAD_E_INVAL);
-    if (M <= 0 || n <= 0 || heads <= 0 || nb <= 0 || nseq <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || n <= 0 || heads <= 0 || nb <= 0 || nseq <= 0 || pages <= 0) return R4D_NO(RAD_E_SHAPE);
     if ((n % kWave) != 0 || n / kWave > kMaxVPL || heads > kMaxH) return R4D_NO(RAD_E_SHAPE);
     if (!q_ld) q_ld = heads * n;
     if (!bk_ld) bk_ld = n;
@@ -208,7 +210,7 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
     emit_rc = R4D_EMIT(stream, (qsa_score_h16_kernel<V, CH_>), dim3(nbg, nmg), dim3(kThreads), 0, \
                        (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt,   \
                        (const int32_t*)cu, (const int32_t*)nc, (float*)out,                       \
-                       heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld)
+                       heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld)
 #define RAD_QSA_H16(V)                                                                            \
     do { if (chain) RAD_QSA_H16_E(V, r4dchain); else RAD_QSA_H16_E(V, R4dUnchained); } while (0)
 
@@ -240,6 +242,9 @@ extern "C" int r4d_rad_qsa_score_h16(const RadArgs* a, RadStream stream) {
     const RadTensor* nc = r4d_opt(a, QS_NC);
     const RadTensor* o  = r4d_opt(a, QS_OUT);
     if (!q || !bk || !bt || !cu || !nc || !o) return R4D_NO(RAD_E_INVAL);
+    if (q->dtype != RAD_BF16 || bk->dtype != RAD_BF16 || o->dtype != RAD_F32 ||
+        bt->dtype != RAD_I32 || cu->dtype != RAD_I32 || nc->dtype != RAD_I32)
+        return R4D_NO(RAD_E_DTYPE);
     if (bk->rank < 2 || bt->rank != 2 || o->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long n     = r4d_geti_or(a, "n", 0);
     const long long heads = r4d_geti_or(a, "heads", 0);
@@ -250,7 +255,8 @@ extern "C" int r4d_rad_qsa_score_h16(const RadArgs* a, RadStream stream) {
     if (cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
     const long long nseq = cu->shape[0] - 1;
     if (bt->shape[0] < nseq || r4d_numel(nc) < nseq) return R4D_NO(RAD_E_SHAPE);
-    if (bk->shape[0] < 1 || r4d_numel(bk) / bk->shape[0] != n) return R4D_NO(RAD_E_SHAPE);
+    if (bk->shape[0] < 1 || bk->shape[0] > 0x7FFFFFFFLL || r4d_numel(bk) / bk->shape[0] != n)
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(q) < M * heads * n) return R4D_NO(RAD_E_SHAPE);
     const long long qp = r4d_row_pitch(q), kp = r4d_row_pitch(bk);
     const long long tp = r4d_row_pitch(bt), op = r4d_row_pitch(o);
@@ -258,6 +264,7 @@ extern "C" int r4d_rad_qsa_score_h16(const RadArgs* a, RadStream stream) {
     return r4d_qsa_score_h16_bf16_emit(r4d_addr(q), r4d_addr(bk), r4d_addr(bt), r4d_addr(cu),
                                        r4d_addr(nc), r4d_addr(o),
                                        (int)M, (int)n, (int)heads, (int)nb, (int)nseq,
+                                       (int)bk->shape[0],
                                        (int)qp, (int)kp, (int)tp, (int)op, stream,
                                        r4d_geti_or(a, "chain", 0) != 0);
 }

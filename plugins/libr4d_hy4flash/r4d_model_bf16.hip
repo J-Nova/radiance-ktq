@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // The small bf16 ops the engine issues between the GEMMs: embedding gathers, norms, elementwise
 // ops, rope, KV stores. Every op in a step needs a device launch, because the engine's buffers
 // live in VRAM and `rad_issue` refuses an op with no launch for its operands' domain.

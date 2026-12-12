@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* rad_block_mlp_ktq.h -- SwiGLU feed-forward block, one stacked KTQ gate_up GEMM.
  *
  * Derived from Radiance's arch/common/rad_block_mlp.h: the checkpoint's gate and up

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // r4d_ar_ihc_junction.hip -- ar_rmsnorm_ihc_junction: the exact all-reduce of a block's output with
 // Hy4-flash's iHC junction (rmsnorm_ihc_junction, r4d_ihc.h's junction_row) as its epilogue, at two
 // ranks and at four (WP16.2). Byte-identical to `[add_bf16 ->] all_reduce (exact) ->
@@ -156,7 +159,7 @@ __device__ __forceinline__ void arij_row_split(JuncLds<HC, POST>& L, uint16_t* y
 
 // ---- two ranks. CODED: the push coded (r4d_ar_arc2.h); the launcher takes it for rows of whole
 // 256 values, so a block's word range is whole waves' and every lane of a wave is in each pass.
-template <int HC, bool POST, bool TAIL, bool ADD, bool CODED, class CH>
+template <int HC, bool POST, bool TAIL, bool ADD, bool CODED, bool SPLIT, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     R4D_ARIJ_ROWPARAMS, int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16, int drain, int acq,
@@ -169,13 +172,14 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     const int tid = (int)threadIdx.x, lane = tid & 31;
     /* K-13: `parts` blocks a row at decode heights (block bk = row * parts + part), each owning
      * kWaves / parts of the 16 waves; with parts == 1 a block owns the rows it always did. The wire
-     * stays the row's own: only the block of part 0 pushes and folds it. */
-    const int row = parts > 1 ? bk / parts : 0;
-    const int pno = parts > 1 ? bk - row * parts : 0;
-    const int wlo = parts > 1 ? pno * (kWaves / parts) : 0;
-    const int whi = parts > 1 ? wlo + kWaves / parts : kWaves;
-    const int r0 = parts > 1 ? (pno == 0 ? row : 0) : (int)(((long)bk * M) / nb);
-    const int r1 = parts > 1 ? (pno == 0 ? row + 1 : 0) : (int)(((long)(bk + 1) * M) / nb);
+     * stays the row's own: only the block of part 0 pushes and folds it. Specializing on SPLIT
+     * avoids inlining both epilogues together, keeping SGPR usage below the spill cliff. */
+    const int row = SPLIT ? bk / parts : 0;
+    const int pno = SPLIT ? bk - row * parts : 0;
+    const int wlo = SPLIT ? pno * (kWaves / parts) : 0;
+    const int whi = SPLIT ? wlo + kWaves / parts : kWaves;
+    const int r0 = SPLIT ? (pno == 0 ? row : 0) : (int)(((long)bk * M) / nb);
+    const int r1 = SPLIT ? (pno == 0 ? row + 1 : 0) : (int)(((long)(bk + 1) * M) / nb);
     const int wpr = (int)(r.n >> 3);
     const int k0 = r0 * wpr, k1 = r1 * wpr;
     int4* const a4 = (int4*)a;
@@ -229,9 +233,9 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
         const int4 pv = CODED ? r4d_arc2_get(r4d_arc2_at(ms, n16), k - lane) : ms[k];
         a4[k] = arij_fold2(a4[k], pv);
     }
-    if (parts > 1) __threadfence();   /* K-13: my fold device-wide before my block publishes it */
+    if constexpr (SPLIT) __threadfence();   /* K-13: my fold device-wide before my block publishes it */
     __syncthreads();
-    if (parts > 1) {
+    if constexpr (SPLIT) {
         /* K-13: the row's reduced bytes for the blocks that did not push it (agent scope: the
          * reduction is this rank's own memory). */
         if (pno == 0) {
@@ -256,30 +260,15 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
 
 // ---- four ranks: the wide family's exact one-shot (r4d_ar_oneshot_Nrank_exact.hip), as
 // ar_rmsnorm_quant_i8_wide_kernel rides it, with the junction as its epilogue.
-// The peers as a kernel argument without the padding R4DArWidePeers<int4, 3> has behind its three
-// ranks (a recorded pass's audit compares argument bytes); rebuilt as one in the kernel.
-struct ArijPeers {
-    int4* scratch[3];
-    unsigned int* flags[3];
-    int rank[4];
-};
-static_assert(sizeof(ArijPeers) == sizeof(R4DArWidePeers<int4, 3>) &&
-                  std::has_unique_object_representations_v<ArijPeers>,
-              "ArijPeers is a kernel argument by value and carries no padding");
+// R4DArWidePeers<int4, 3> carries no padding (checked in r4d_ar_wide.h), so it is passed directly
+// by value without an intermediate local copy.
 template <int HC, bool POST, bool TAIL, bool ADD, class CH>
 __global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
-    R4D_ARIJ_ROWPARAMS, ArijPeers pa, const int4* __restrict__ my_base,
+    R4D_ARIJ_ROWPARAMS, R4DArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
     int rank, int drain, int acq, int pub) {
     constexpr int WS = 4, NPEERS = WS - 1;
     if (CH::on) r4d_chain_wait();
-    R4DArWidePeers<int4, NPEERS> peers;
-#pragma unroll
-    for (int p = 0; p < NPEERS; ++p) {
-        peers.scratch[p] = pa.scratch[p];
-        peers.flags[p] = pa.flags[p];
-        peers.rank[p] = pa.rank[p];
-    }
     R4D_DYN_LDS(uint4, jbuf);
     __shared__ JuncLds<HC, POST> L;
     __shared__ unsigned int s_seq, s_slot;
@@ -359,19 +348,22 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
     }
     const bool ch = chain != 0;
     const bool add = j.b != nullptr;
+    const bool split = parts > 1;
     const uint32_t lds = j.r.n * 2u;
-#define R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, CH_)                                                  \
-    R4D_EMIT((RadStream)stream, (ar_ihc_junction_2rank_kernel<HC_, PO_, TA_, AD_, CO_, CH_>),     \
+#define R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, SP_, CH_)                                             \
+    R4D_EMIT((RadStream)stream, (ar_ihc_junction_2rank_kernel<HC_, PO_, TA_, AD_, CO_, SP_, CH_>), \
              dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
              (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
              (int64_t)M, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned int*)peer_flags,              \
              (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)slot_stride16, drain, acq,    \
              (unsigned)nbw, stage, (JuncSplit*)(uintptr_t)jparts, parts)
+#define R4D_ARIJ2_S(HC_, PO_, TA_, AD_, CO_)                                                       \
+    (split ? (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, true, r4dchain)                            \
+                 : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, true, R4dUnchained))                       \
+           : (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, false, r4dchain)                           \
+                 : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, CO_, false, R4dUnchained)))
 #define R4D_ARIJ2_C(HC_, PO_, TA_, AD_)                                                            \
-    (coded ? (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, r4dchain)                                 \
-                 : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, true, R4dUnchained))                            \
-           : (ch ? R4D_ARIJ2_K(HC_, PO_, TA_, AD_, false, r4dchain)                                \
-                 : R4D_ARIJ2_K(HC_, PO_, TA_, AD_, false, R4dUnchained)))
+    (coded ? R4D_ARIJ2_S(HC_, PO_, TA_, AD_, true) : R4D_ARIJ2_S(HC_, PO_, TA_, AD_, false))
 #define R4D_ARIJ2_A(HC_, PO_, TA_)                                                                 \
     (add ? R4D_ARIJ2_C(HC_, PO_, TA_, true) : R4D_ARIJ2_C(HC_, PO_, TA_, false))
 #define R4D_ARIJ2_HC(HC_)                                                                          \
@@ -387,6 +379,7 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
 #undef R4D_ARIJ2_HC
 #undef R4D_ARIJ2_A
 #undef R4D_ARIJ2_C
+#undef R4D_ARIJ2_S
 #undef R4D_ARIJ2_K
     return rc == RAD_OK ? 0 : -4;
 }
@@ -407,7 +400,7 @@ extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
     if (j.ap != (long long)j.r.n) return -2;
     if ((long)j.M * j.r.n / 8 > slot_stride16) return -7;
     const int M = (int)j.M;
-    ArijPeers peers;
+    R4DArWidePeers<int4, NPEERS> peers;
     std::memset(&peers, 0, sizeof peers);
     for (int i = 0; i < NPEERS; ++i) {
         if (!ps[i] || !pf[i]) return -1;

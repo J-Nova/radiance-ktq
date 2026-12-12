@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
 /* qwen35_ktq_claim_test.cpp -- verify ABI 48 multi-claim exports for qwen35_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>

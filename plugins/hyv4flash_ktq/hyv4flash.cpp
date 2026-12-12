@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* hyv4flash -- Tencent Hy4-flash (`model_type: hy_v4_flash`, HYV4FlashForConditionalGeneration)
  * from its bf16 checkpoint: the text trunk's serving graph at 1, 2 or 4 ranks, and the weight
  * manifest and checkpoint name map rad-convert needs. radiance:docs/ARCHITECTURES.md describes the model and its traps.
@@ -1720,9 +1723,13 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
 /* The model's state is indexed by slot (rad_build_slot). */
 RAD_ARCH_PROBE(hyv4flash)
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(hyv4flash, "hyv4flash", "", "0.2.0",
-                "Tencent Hy4-flash: the text trunk at 1, 2 or 4 ranks, pictures and video through its "
-                "tower, the weight manifest and checkpoint name map")
+RAD_ARCH_PLUGIN_CLAIMS(
+    hyv4flash, "0.2.0",
+    "Tencent Hy4-flash: the text trunk at 1, 2 or 4 ranks, pictures and video through its "
+    "tower, the weight manifest and checkpoint name map",
+    {"hyv4flash", "",     0,                        0},
+    {"hyv4flash", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"hyv4flash", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_CHAT_FORMAT(hyv4flash)
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     return hyv4flash::pass_key(c, batch, used_max_h);

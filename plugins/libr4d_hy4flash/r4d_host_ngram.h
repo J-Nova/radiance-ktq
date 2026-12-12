@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_host_ngram.h -- host-side quantised embedding gather for embed_lookup_q.
  *
  * Pure host C++ (no HIP or ROCm headers). Implements RAD_DOMAIN_HOST embed_lookup_q with

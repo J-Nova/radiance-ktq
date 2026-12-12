@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance quant/ and Hero422/rad-exl3-mix, modified for KTQ.
 /* ktq_quant.cpp -- the `ktqi` quantiser: IMPORTS KTQ trellises (any rate m / 16 in 1/8 steps,
  * codebook mad) from one exllamav3-layout level directory (src=DIR) into the ktqi encoding
  * (ktqimport/include/ktqi_encoding.h) for the qwen35_ktq architecture of this tree. Nothing is
@@ -341,11 +344,12 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
         std::snprintf(prefix, n, "%s", p0);
         return RAD_OK;
     }
-    char p0[192], p1[192], p2[192] = {}, p3[192] = {};
+    char p0[192], p1[192], p2[192] = {}, p3[192] = {}, p4[192] = {};
     if (nm->layer < s->n_layers()) {
         std::snprintf(p0, sizeof p0, "model.language_model.layers.%d", nm->layer);
-        std::snprintf(p2, sizeof p2, "language_model.backbone.layers.%d.mixer", nm->layer);
-        std::snprintf(p3, sizeof p3, "backbone.layers.%d.mixer", nm->layer);
+        std::snprintf(p2, sizeof p2, "language_model.layers.%d", nm->layer);
+        std::snprintf(p3, sizeof p3, "language_model.backbone.layers.%d.mixer", nm->layer);
+        std::snprintf(p4, sizeof p4, "backbone.layers.%d.mixer", nm->layer);
     }
     else if (nm->layer == s->n_layers())
         /* The MTP virtual layer: the head's attention and feed-forward names ride the ordinary
@@ -358,7 +362,9 @@ int prefix_for(const char* weight, Name* nm, ktq::Source* s, char* prefix, size_
         return RAD_E_NOTFOUND;
     }
     std::snprintf(p1, sizeof p1, "model.layers.%d", nm->layer);
-    const char* prefs[4] = { p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr };
+    const char* prefs[5] = {
+        p0, p1, p2[0] ? p2 : nullptr, p3[0] ? p3 : nullptr, p4[0] ? p4 : nullptr
+    };
     const bool check_alts = !nm->stacked && nm->slice_kind != 4;
     const char* parts[4] = {
         nm->part[0],

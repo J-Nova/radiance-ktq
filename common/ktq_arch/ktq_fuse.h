@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 /* ktq_fuse.h -- the step's small-op fusions: radiance ops libr4d serves that replace a chain of the blocks' own
  * unfused ops, each declared only where a loaded library resolves it (the chain runs otherwise).
  *

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.
 #ifndef KTQ_DENSE_OP_H
 #define KTQ_DENSE_OP_H
 
@@ -52,6 +55,12 @@ struct KtqDenseWeight {
 
     /* The primary weight handle read from memory during decode, for prefetch_beside. */
     rad_weight pf_weight() const { return is_ktq ? w_codes : w_bf16; }
+
+    /* Clamped prefetch byte count for pf_weight(): KTQI_DT_TILES has rad_dtype_bits() == 0 so
+     * libr4d's prefetch cannot self-clamp past the end of the weight buffer. */
+    int64_t pf_bytes(int64_t max_bytes) const {
+        return codes_bytes > 0 && codes_bytes < max_bytes ? codes_bytes : max_bytes;
+    }
 };
 
 /* The container metadata the weights' activation modes are read from (ktq_act.h keys), set for the length of one

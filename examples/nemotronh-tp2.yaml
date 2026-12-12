@@ -1,17 +1,16 @@
-# Nemotron-H / Bolt 74B-A9B KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.6.0.
+# Nemotron-H / Bolt 74B-A9B KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.9.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotronh-tp2.yaml
 #
 # Notes:
 #   - `kv-cache-dtype`: use `bf16` for full-precision NoPE attention KV or `i8` to save KV VRAM
 #     on longer contexts (`nemotronh_ktq` supports `bf16` and `i8`).
-#   - LiLiCorr speculation: keep `draft-coupling` disabled (`off` or omitted). Stock v2.6.0
+#   - LiLiCorr speculation: keep `draft-coupling` disabled (`off` or omitted). Stock v2.9.0
 #     has no coupled walk for LiLiCorr and refuses `draft-coupling: on` (`RAD_E_UNSUPPORTED`).
 
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d,libavx,ktqi,spechub"
 
 models:
   nemotronh-ktq:

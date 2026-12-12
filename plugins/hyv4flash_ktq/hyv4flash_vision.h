@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* hyv4flash_vision.h -- Hy4-flash's vision tower and projector (transformers c2ec8505's
  * HYV4FlashVisionTransformer and HYV4FlashVisionPatchMerger), served on an encoder pass
  * (RadBatch::enc). Per pass of P patches in S segments (a picture, or a video frame):

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or
@@ -103,47 +106,6 @@ static const RadOperandSpec oGateUp[] = {
     { "y",       RAD_OPD_OUT, 0 },
 };
 
-/* Exact dflash_conv_had_quant_i8g schema matching libr4d_qwen4moe. */
-static const RadParamSpec pDflashConvHadQuantI8g[] = {
-    P_INT("T"),
-    P_INT("hidden_size"),
-    P_INT("taps"),
-    P_INT("group_size"),
-    P_INT("NG"),
-    P_INT("block_size"),
-    P_INT("group"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oDflashConvHadQuantI8g[] = {
-    { "x",     RAD_OPD_IN,     0 },
-    { "delta", RAD_OPD_IN,     0 },
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "q",     RAD_OPD_OUT,    0 },
-    { "scale", RAD_OPD_OUT,    0 },
-};
-
-/* Exact dflash_conv_add_rmsnorm schema matching libr4d_qwen4moe. */
-static const RadParamSpec pDflashConvAddRmsNorm[] = {
-    P_INT("T"),
-    P_INT("hidden_size"),
-    P_INT("taps"),
-    P_INT("group_size"),
-    P_INT("NG"),
-    P_INT("block_size"),
-    P_F64("eps"),
-    P_STR("dtype"),
-    P_F64O("wadd"),
-    P_F64O("mult"),
-};
-static const RadOperandSpec oDflashConvAddRmsNorm[] = {
-    { "src",   RAD_OPD_IN,     0 },
-    { "delta", RAD_OPD_IN,     0 },
-    { "base",  RAD_OPD_WEIGHT, 0 },
-    { "x",     RAD_OPD_INOUT,  0 },
-    { "w",     RAD_OPD_WEIGHT, 0 },
-    { "y",     RAD_OPD_OUT,    0 },
-};
-
 /* Fused DFlash2 grouped dynamic depthwise conv + per-128 E4M3 quantization. */
 static const RadParamSpec pDflashConvQuantFp8[] = {
     P_INT("T"),
@@ -174,14 +136,6 @@ static const RadOpSchema kSchemas[] = {
            "value-residual linear interpolation blended by sigmoid of scalar lambda"),
     SCHEMA("swiglu_clamped", pSwigluClamped, oGateUp,
            "silu(min(gate,limit))*clamp(up,-limit,limit); gate is the first half."),
-    SCHEMA("dflash_conv_had_quant_i8g", pDflashConvHadQuantI8g, oDflashConvHadQuantI8g,
-           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + 128-wide FWHT + "
-           "symmetric int8 per-group quantization (group 128 or 256). Byte-identical to "
-           "dflash_conv followed by had_quant_act_i8g."),
-    SCHEMA("dflash_conv_add_rmsnorm", pDflashConvAddRmsNorm, oDflashConvAddRmsNorm,
-           "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + in-place residual "
-           "add x = bf16(x + h2) + RMSNorm y = bf16(x * rsqrt(mean(x^2) + eps) * (w + wadd) * mult). "
-           "Byte-identical to dflash_conv followed by add_rmsnorm; src, x, and y must not alias."),
     SCHEMA("dflash_conv_quant_fp8", pDflashConvQuantFp8, oDflashConvQuantFp8,
            "Fused DFlash2 grouped dynamic depthwise conv (BF16 rounded) + per-128 E4M3 "
            "activation quantization with f32 scale. Byte-identical to dflash_conv followed by "
@@ -209,19 +163,6 @@ static const RadConstraint cValresLerp[] = {
 };
 
 static const RadConstraint cSwigluClamped[] = {
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cDflashConvHadQuantI8gT4[] = {
-    C_DIV("hidden_size", 128), C_GE("hidden_size", 128),
-    C_EQ("taps", 4), C_EQ("group_size", 16),
-    C_DIV("group", 128), C_GE("group", 128), C_LE("group", 256),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cDflashConvAddRmsNormT4[] = {
-    C_DIV("hidden_size", 32), C_GE("hidden_size", 32),
-    C_EQ("taps", 4), C_EQ("group_size", 16),
     C_IN("dtype", "bf16"),
 };
 
@@ -296,24 +237,6 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_swiglu_clamped,
       nullptr,
       nullptr, nullptr, r4d_shape_swiglu_clamped },
-    { "dflash_conv_had_quant_i8g_t4_g16_bf16", "dflash_conv_had_quant_i8g", "dflash",
-      "Fused DFlash2 4-tap prepare conv + 128-wide FWHT + symmetric int8 activation quantization",
-      "hidden_size multiple of 128, taps 4, group_size 16, quant group 128 or 256",
-      "bf16 x/delta/base in, int8 codes and f32 per-group scales out",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cDflashConvHadQuantI8gT4), NOTUNE,
-      nullptr, nullptr, r4d_rad_dflash_conv_had_quant_i8g,
-      nullptr,
-      nullptr, nullptr, r4d_shape_dflash_conv_had_quant_i8g },
-    { "dflash_conv_add_rmsnorm_t4_g16_bf16", "dflash_conv_add_rmsnorm", "dflash",
-      "Fused DFlash2 4-tap finish conv + in-place residual add + RMSNorm",
-      "hidden_size multiple of 32, taps 4, group_size 16, disjoint src/x/y",
-      "bf16 src/delta/base in, bf16 x inout, f32/bf16 w in, bf16 y out",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
-      ROW(cDflashConvAddRmsNormT4), NOTUNE,
-      nullptr, nullptr, r4d_rad_dflash_conv_add_rmsnorm,
-      nullptr,
-      nullptr, nullptr, r4d_shape_dflash_conv_add_rmsnorm },
     { "dflash_conv_quant_fp8_t4_g16_bf16", "dflash_conv_quant_fp8", "dflash",
       "Fused DFlash2 4-tap prepare conv + per-128 E4M3 activation quantization",
       "hidden_size multiple of 128, taps 4, group_size 16, quant group 128",
