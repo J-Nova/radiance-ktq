@@ -153,7 +153,7 @@ def main():
                     continue
                 if s.startswith("global_inv") and ("SCOPE_DEV" in s or "SCOPE_SYS" in s):
                     cur["inv"] += 1
-                if s.startswith("s_dcache_inv"):
+                if cur["inv"] > 0 and s.startswith("s_dcache_inv"):
                     cur["dc"] += 1
                 ops = [o.strip() for o in s.split(None, 1)[1].split(",")] if " " in s else []
                 op = s.split()[0]

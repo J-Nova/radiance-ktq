@@ -195,7 +195,27 @@ amdhsa.kernels:
             self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
             self.assertIn("behind the acquire 1", r_bad.stdout)
 
-            # Good case: keeps s_dcache_inv
+            # Bad case: pre-acquire s_dcache_inv (for kernarg record flush) must NOT mask
+            # a missing post-acquire s_dcache_inv when a non-kernarg scalar load follows global_inv.
+            asm_path.write_text(
+                "_Z8bad_pre_I8r4dchainEvv: ; @bad_pre\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_load_b32 s6, s[4:5], 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_bad_pre = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad_pre.returncode, 1, r_bad_pre.stdout + r_bad_pre.stderr)
+            self.assertIn("behind the acquire 1", r_bad_pre.stdout)
+
+            # Good case: keeps s_dcache_inv behind global_inv
             asm_path.write_text(
                 "_Z5good_I8r4dchainEvv: ; @good\n"
                 "\tglobal_inv scope:SCOPE_DEV\n"
