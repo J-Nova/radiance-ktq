@@ -124,9 +124,10 @@ Oracle decoding uses `ktqi_decode_rows` (`common/ktqimport/common/ktq_decode.c` 
 cmake -S . -B build-ktqquant -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=ON \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
+  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
+  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
+  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
+  -DKTQ_BUILD_DEEPSEEK41=OFF
 cmake --build build-ktqquant -j
 ctest --test-dir build-ktqquant -L host --output-on-failure
 ```
@@ -135,7 +136,4 @@ ctest --test-dir build-ktqquant -L host --output-on-failure
 
 ## See Also
 
-- [Conversion Recipe Index (`recipes/README.md`)](recipes/README.md)
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables and Plugin Options (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Recipes (`recipes/README.md`)](recipes/README.md) | [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md) | [Environment (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md) | [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

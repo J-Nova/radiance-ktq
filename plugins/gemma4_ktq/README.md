@@ -35,9 +35,9 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
 cmake -S . -B build-gemma4-ktq -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_GEMMA4=ON
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
+  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
+  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_GEMMA4=ON
 cmake --build build-gemma4-ktq -j
 ctest --test-dir build-gemma4-ktq -L host --output-on-failure
 ```
@@ -50,7 +50,4 @@ The host suite runs:
 
 ## See Also
 
-- [Serving Examples (`examples/gemma4-31b-tp2.yaml`, `examples/gemma4-26b-a4b-tp2.yaml`)](../../examples/README.md)
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Serving Examples](../../examples/README.md) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)

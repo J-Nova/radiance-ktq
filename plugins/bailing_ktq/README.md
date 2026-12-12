@@ -56,9 +56,9 @@ See [`examples/ling-air-vl-tp2.yaml`](../../examples/ling-air-vl-tp2.yaml) for a
 cmake -S . -B build-bailing -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_BAILING=ON
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
+  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
+  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_BAILING=ON
 cmake --build build-bailing -j
 ctest --test-dir build-bailing -L host --output-on-failure
 ```
@@ -67,9 +67,4 @@ The host suite runs `bailing_ktq_test` and `bailing_ktq_claim_test`.
 
 ## See Also
 
-- [Bailing Delta Kernel Plugin (`plugins/libr4d_bailing/README.md`)](../libr4d_bailing/README.md)
-- [Serving Example (`examples/ling-air-vl-tp2.yaml`)](../../examples/ling-air-vl-tp2.yaml)
-- [Conversion Recipes (`plugins/ktqquant/recipes/README.md`)](../ktqquant/recipes/README.md)
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [`libr4d_bailing`](../libr4d_bailing/README.md) | [Serving Example](../../examples/ling-air-vl-tp2.yaml) | [Recipes](../ktqquant/recipes/README.md) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)
