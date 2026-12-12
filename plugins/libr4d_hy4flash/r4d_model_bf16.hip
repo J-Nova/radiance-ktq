@@ -39,6 +39,13 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
 
 __device__ __forceinline__ float act_f32(uint16_t v) { return bf16_to_f32(v); }
 
+static inline int dt_bf16(const RadTensor* t) {
+    return (t && t->dtype == RAD_BF16) ? RAD_OK : RAD_E_DTYPE;
+}
+static inline int dt_i32(const RadTensor* t) {
+    return (t && (t->dtype == RAD_I32 || t->dtype == RAD_U32)) ? RAD_OK : RAD_E_DTYPE;
+}
+
 /* ============================================================ mla_row_norm_rope_store */
 
 struct MlaRowFront {
