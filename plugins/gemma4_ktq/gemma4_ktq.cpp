@@ -1703,7 +1703,8 @@ struct G4Junction {
 
     int declare_raw(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
                     rad_weight wp_, rad_weight sc_, bool grp, rad_buf q8_, rad_buf s8_,
-                    int64_t sw_, rad_buf y_, int64_t y_hi_, bool full_res = false) {
+                    int64_t sw_, rad_buf y_, int64_t y_hi_, bool full_res = false,
+                    bool allow_ar = true) {
         x = x_; res = res_; w = w_; wp = wp_; sc = sc_; q8 = q8_; s8 = s8_;
         sw = sw_; y = y_; y_hi = y_hi_;
         if (!q8 || !s8 || !w || (sc && !wp) || ((wp || sc) && !res)) return RAD_E_INVAL;
@@ -1731,7 +1732,7 @@ struct G4Junction {
          * messages that run exact anyway while keeping compressed all_reduce for larger steps. */
         const bool four = g.world == 4;
         const int64_t hi = four ? std::min<int64_t>(kAr4FoldRows, g.max_tok) : g.max_tok;
-        if (res && (g.world == 2 || (four && !grp)) && hi >= 1 && rad_op_declared(b, arq)) {
+        if (allow_ar && res && (g.world == 2 || (four && !grp)) && hi >= 1 && rad_op_declared(b, arq)) {
             const RadParam pa[] = { RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
                                     RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
                                     RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd) };
@@ -1771,7 +1772,7 @@ struct G4Junction {
      * and shrinks junction.s8 to [max_tok, 1]. */
     int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
                 rad_weight wp_, rad_weight sc_, const G4Linear& into, bool full_res = false,
-                rad_buf jq8 = 0, rad_buf js8 = 0) {
+                rad_buf jq8 = 0, rad_buf js8 = 0, bool allow_ar = true) {
         rad_buf q8_ = into.q8, s8_ = into.s8, y_ = 0;
         int64_t sw_ = into.scale_w(), y_hi_ = 0;
         if (into.ktq) {
@@ -1787,7 +1788,8 @@ struct G4Junction {
             if (!y_) return RAD_E_INVAL;
         }
         const bool grp = into.grouped();
-        return declare_raw(b, g, x_, res_, w_, wp_, sc_, grp, q8_, s8_, sw_, y_, y_hi_, full_res);
+        return declare_raw(b, g, x_, res_, w_, wp_, sc_, grp, q8_, s8_, sw_, y_, y_hi_, full_res,
+                           allow_ar);
     }
     /* The most rows a step may have for step(..., true): the fold's band, and the split form's. */
     int64_t ar_top() const { return op_sp ? std::max(ar_rows, sp_hi) : ar_rows; }
@@ -2667,12 +2669,14 @@ struct Gemma4Moe {
         RadCtx*          c = nullptr;
         int64_t          T = 0;
         bool             entry_done = false;
+        const rad::ktq::KtqAq* aq_in = nullptr;
         const rad::ktq::KtqAq* aqd = nullptr;
         int              next = 0;
         void stage(int s) {
             if (s == 0) {
                 if (entry_done) {
-                    const rad::ktq::KtqAq* aqi = self->aq_gu.g == 0 ? self->aq_gu.issue(c, T) : nullptr;
+                    const rad::ktq::KtqAq* aqi =
+                        aq_in ? aq_in : (self->aq_gu.g == 0 ? self->aq_gu.issue(c, T) : nullptr);
                     self->ln_gu.gemm(c, self->w.gu, T, aqi);
                 } else if (self->aq_gu.g != 0) {
                     const rad::ktq::KtqAq* aqi = self->aq_gu.issue(c, T);
@@ -2709,7 +2713,7 @@ struct Gemma4Moe {
     rad_op op_norm = 0, op_act = 0, op_ar = 0, op_post1 = 0, op_post2 = 0, op_sum = 0, op_post = 0,
            op_add = 0;
     rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_expert_scale = 0,
-           op_enorm = 0, op_scatter = 0, op_gather = 0;
+           op_enorm = 0, op_scatter = 0, op_gather = 0, op_dn_gather = 0;
     /* libr4d's fused forms of the router, its top-k and the sort, where they resolve (the same two
      * as arch/gemma4): the pair up to `topk_scatter_rows`, the router GEMM in front of it up to
      * `router_fused_rows`. A pass past their rows issues the separate ops, declared either way. */
@@ -2724,7 +2728,8 @@ struct Gemma4Moe {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire, const char* pre,
                  const MoeGeom& mg);
-    void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false) const;
+    void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
+              const rad::ktq::KtqAq* aq_in = nullptr) const;
     void routed(RadCtx* c, int64_t T, const SideOps* side = nullptr) const;
 };
 
@@ -2802,10 +2807,18 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, ll) },
                                2 * g.n_ff, E, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
                                { g.n_ff, g.n_ff }, nullptr, true));
-    /* Single-consumer AQ only pays when it folds rmsnorm; pre="none" adds a launch at T=1. */
-    if (w.aq && w.aq_norm_pre && ln_gu.ktq) {
-        RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "rmsnorm", g.eps, g.wadd, g.act_dtype,
-                                   { &ln_gu.xw }, w.aq, w.x, 0, w_norm, 0));
+    /* Dense gate_up is stacked (2 suh planes): with aq_norm_pre fold rmsnorm + xb; otherwise
+     * declare pre="none" without standalone xb and reserve xb for declare_sandwich() so MoE
+     * dense-arm prefill, int8_verify, and T=1 sandwich norms all turn on. */
+    if (w.aq && ln_gu.ktq) {
+        if (w.aq_norm_pre) {
+            RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "rmsnorm", g.eps, g.wadd, g.act_dtype,
+                                       { &ln_gu.xw }, w.aq, w.x, 0, w_norm, 0));
+        } else if (rad::ktq::ktq_kernel_opts().int8_verify || ln_gu.xw.w_suh1) {
+            RAD_ARCH_TRY(aq_gu.declare(b, g.max_tok, E, "none", 0.0, 0.0, g.act_dtype,
+                                       { &ln_gu.xw }, w.aq, w.h, 0, 0, 0,
+                                       /*allow_xb=*/false, /*limit=*/0.0, /*reserve_xb=*/true));
+        }
     }
     RAD_ARCH_TRY(ln_gu.finalize_ktq_proj(b, g, w.h, w.gu, aq_gu.op ? &aq_gu : nullptr, 0));
     op_act = rw(b, RAD_OP(b, "gelu_mul",
@@ -2892,6 +2905,8 @@ int Gemma4Moe::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
     RAD_ARCH_TRY(ktq_bank.declare(b, nm, l, g.world, mo.ep, NL, K, P, E, mo.n_ffe, false, 0.0,
                                    "gelu_tanh", [&](int64_t e) { return mo.expert_base + e; },
                                    w.hx, w.sorted, w.eoff, w.x3h, w.edn));
+    op_dn_gather = ktq_bank.declare_down_gather(b, NL, K, P, E, mo.n_ffe, 0, false,
+                                                w.x3h, w.sorted, w.eoff, w.ew, w.ff2, 0, 0, 0, 0);
     {
         rad_buf rd[3] = { w.edn, w.ew, w.sorted };
         rad_buf wr[1] = { w.ff2 };
@@ -2979,13 +2994,23 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T, const SideOps* side) const {
         if (side && !side_first) side->at(0);
         if (side) side->at(1);
         const bool side_dn_first = side && n >= 2 && n <= 32;
+        const bool do_dng = op_dn_gather != 0 && n >= 65;
         if (side_dn_first) side->at(2);
-        ktq_bank.issue(c, ktq_bank.op_dn, KTQI_MOE_DOWN, NL, K, n,
-                        brows(w.x3h, n * K), w.sorted, w.eoff, brows(w.edn, n * K));
+        if (do_dng) {
+            ktq_bank.issue_down_gather(c, op_dn_gather, NL, K, n,
+                                       brows(w.x3h, n * K), w.sorted, w.eoff,
+                                       brow_slice(w.ew, r0, n, K), brow_slice(w.ff2, T + r0, n, E),
+                                       RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            ktq_bank.issue(c, ktq_bank.op_dn, KTQI_MOE_DOWN, NL, K, n,
+                            brows(w.x3h, n * K), w.sorted, w.eoff, brows(w.edn, n * K));
+        }
         if (side && !side_dn_first) side->at(2);
         /* The routed partial into its rows of the join. */
-        RAD_ISSUE_N(c, op_gather, n, brows(w.edn, n * K), brow_slice(w.ew, r0, n, K), brows(w.sorted, n * K),
-                    RAD_NONE, RAD_NONE, brow_slice(w.ff2, T + r0, n, E));
+        if (!do_dng) {
+            RAD_ISSUE_N(c, op_gather, n, brows(w.edn, n * K), brow_slice(w.ew, r0, n, K),
+                        brows(w.sorted, n * K), RAD_NONE, RAD_NONE, brow_slice(w.ff2, T + r0, n, E));
+        }
         if (r0 + n >= T) {
             RadRouting rt{};
             rt.expert_ids    = ids;
@@ -3000,9 +3025,10 @@ void Gemma4Moe::routed(RadCtx* c, int64_t T, const SideOps* side) const {
     }
 }
 
-void Gemma4Moe::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tail_fused) const {
+void Gemma4Moe::step(RadCtx* c, const RadBatch* batch, bool entry_done, bool tail_fused,
+                     const rad::ktq::KtqAq* aq_in) const {
     const int64_t T = batch->n_tok, E = g.n_embd;
-    DenseSide sd{ this, c, T, entry_done, nullptr, 0 };
+    DenseSide sd{ this, c, T, entry_done, aq_in, nullptr, 0 };
     if (T <= mo.rows) {
         const SideOps so{ DenseSide::at, &sd };
         routed(c, T, &so);
@@ -4202,32 +4228,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      * its add, the scalar, the next norm and quantiser, in the reference's order. */
                     RAD_ARCH_TRY(lay.j_ma.declare(b, g, m.b_h, m.b_x, nx.attn.w_norm,
                                                   ple_active ? lay.w_ple_post : w_ffn_post,
-                                                  lay.w_scalar, nx.attn.ln_in(), tapped, jq8, js8));
+                                                  lay.w_scalar, nx.attn.ln_in(), tapped, jq8, js8,
+                                                  /*allow_ar=*/!m.moe && !ple_active));
                     ok = lay.j_ma.op != 0;
                 }
             }
-            /* Fuse the last layer's close (all-reduce, post-norm, residual add, layer_scalar) with
-             * the final output norm into m.b_h when the trunk is dense KTQ without PLE. */
-            if (ok && any_ktq && !m.moe && m.n_ple == 0) {
+            /* Fuse the last layer's close ([all-reduce on dense,] post-norm, residual add,
+             * layer_scalar) with the final output norm into m.b_h when the trunk is KTQ without PLE. */
+            if (ok && any_ktq && m.n_ple == 0) {
                 if (m.pipe_cfg.is_last_stage()) {
                     const Layer& last_l = m.layers.back();
-                    RAD_ARCH_TRY(m.j_last.declare_raw(b, g, m.b_h, m.b_x, m.w_out, last_l.mlp.w_post,
+                    const rad_weight w_last_post = m.moe ? last_l.moe.w_post : last_l.mlp.w_post;
+                    RAD_ARCH_TRY(m.j_last.declare_raw(b, g, m.b_h, m.b_x, m.w_out, w_last_post,
                                                       last_l.w_scalar, /*grp=*/false, jq8, js8, 1,
-                                                      m.b_h, g.max_tok, /*full_res=*/true));
+                                                      m.b_h, g.max_tok, /*full_res=*/true,
+                                                      /*allow_ar=*/!m.moe));
                 }
                 /* Fuse Gemma 4 sandwich norms directly into ktqi_actq (KTQI_IFACE_VERSION 10):
                  * replaces rmsnorm_quant_i8 + ktqi_actq(pre="none") at TP1 and non-AR-fused
-                 * TP2/TP4 steps (prefill, int8_verify, overlap slices), eliminating dead
-                 * junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks. */
+                 * TP2/TP4 steps (prefill, int8_verify, overlap slices, and MoE j_ma), eliminating
+                 * dead junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks. */
                 for (int64_t l = m.pipe_cfg.layer_lo; l < m.pipe_cfg.layer_hi; ++l) {
                     Layer& lay = m.layers[(size_t)l];
                     if (!lay.owned) continue;
-                    lay.mlp.aq_gu.declare_sandwich(b, &m.aq, m.b_x, m.b_h, lay.mlp.w_norm,
-                                                   lay.attn.w_post, 0, g.eps, g.wadd);
+                    rad::ktq::KtqAq& ffn_aq = m.moe ? lay.moe.aq_gu : lay.mlp.aq_gu;
+                    const rad_weight w_ffn_norm = m.moe ? lay.moe.w_norm : lay.mlp.w_norm;
+                    ffn_aq.declare_sandwich(b, &m.aq, m.b_x, m.b_h, w_ffn_norm,
+                                            lay.attn.w_post, 0, g.eps, g.wadd);
                     if (l + 1 < m.pipe_cfg.layer_hi) {
                         Layer& nx = m.layers[(size_t)l + 1];
+                        const rad_weight w_ffn_post = m.moe ? lay.moe.w_post : lay.mlp.w_post;
                         nx.attn.aq_qkv.declare_sandwich(b, &m.aq, m.b_x, m.b_h, nx.attn.w_norm,
-                                                        lay.mlp.w_post, lay.w_scalar, g.eps, g.wadd);
+                                                        w_ffn_post, lay.w_scalar, g.eps, g.wadd);
                     }
                 }
             }
@@ -4243,7 +4275,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (ar) rows = std::min(rows, lay.j_am.ar_top());
             if (ar && !m.moe && !last_owned) rows = std::min(rows, lay.j_ma.ar_top());
         }
-        if (ar && m.j_last.op) {
+        if (ar && !m.moe && m.j_last.op) {
             ar = m.j_last.op_ar != 0;
             if (ar) rows = std::min(rows, m.j_last.ar_top());
         }
@@ -4992,12 +5024,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         l.attn.step(c, batch, attn_entry, m.fuse, far, next_attn_aq);
         next_attn_aq = nullptr;
         const bool ple = m.n_ple > 0 && m.pipe_cfg.is_first_stage();
+        const rad::ktq::KtqAq& ffn_aq_site = m.moe ? l.moe.aq_gu : l.mlp.aq_gu;
         const rad::ktq::KtqAq* mlp_aq =
-            (m.fuse && !far && !m.moe && !ple && l.mlp.aq_gu.sandwich_at(T))
-                ? l.mlp.aq_gu.issue_sandwich(c, T) : nullptr;
+            (m.fuse && !far && !ple && ffn_aq_site.sandwich_at(T))
+                ? ffn_aq_site.issue_sandwich(c, T) : nullptr;
         if (m.fuse && !mlp_aq) l.j_am.step(c, T, far);
         const bool mlp_tail_fused = m.fuse && !ple && (!last || use_jlast);
-        if (m.moe) l.moe.step(c, batch, m.fuse, m.fuse && !last && !ple);
+        if (m.moe) l.moe.step(c, batch, m.fuse, mlp_tail_fused, mlp_aq);
         else       l.mlp.step(c, batch, m.fuse, mlp_tail_fused, far, mlp_aq);
         if (ple) {
             l.ln_pg.step(c, m.b_x, m.b_pg, T);
@@ -5013,15 +5046,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
             /* [all-reduce,] post-norm, add, layer scalar, next block's norm and quantiser: one op.
              * With per-layer embeddings or routed MoE, the output is already whole on every rank
              * (the feed-forward's reduction ran above): no all-reduce in front. When AR is not
-             * folded and the next layer's sandwich ktqi_actq serves T rows, fuse directly into it. */
+             * folded (always true on MoE j_ma) and the next layer's sandwich ktqi_actq serves T
+             * rows, fuse directly into it. */
             const Layer& nx = m.layers[li + 1];
-            if (!far && !ple && !m.moe && nx.attn.aq_qkv.sandwich_at(T))
+            if ((!far || m.moe) && !ple && nx.attn.aq_qkv.sandwich_at(T))
                 next_attn_aq = nx.attn.aq_qkv.issue_sandwich(c, T);
             else
                 l.j_ma.step(c, T, far && !ple && !m.moe);
         } else if (last && use_jlast) {
-            /* [all-reduce,] last layer post-norm, add, layer scalar, and final output norm into m.b_h. */
-            m.j_last.step(c, T, far);
+            /* [all-reduce on dense,] last layer post-norm, add, layer scalar, and final output norm into m.b_h. */
+            m.j_last.step(c, T, far && !m.moe);
         } else {
             /* The per-layer scalar, `cur = cur * scalar` over the residual stream, applied after
              * the mlp add, as vLLM's `hidden_states = hidden_states * self.layer_scalar`. The
