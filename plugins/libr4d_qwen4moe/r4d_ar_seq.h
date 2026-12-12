@@ -5,9 +5,11 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include "r4d_common.h"
 
 __device__ __forceinline__ void r4d_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -59,7 +61,11 @@ __device__ __forceinline__ unsigned int* r4d_archk_word(unsigned int* flags, uns
 }
 
 __device__ __forceinline__ unsigned int r4d_archk_wave_sum(unsigned int h) {
-    for (int o = 16; o > 0; o >>= 1) h += __shfl_xor(h, o, 32);
+    h += r4d_xor_lane_u32<16>(h);
+    h += r4d_xor_lane_u32<8>(h);
+    h += r4d_xor_lane_u32<4>(h);
+    h += r4d_xor_lane_u32<2>(h);
+    h += r4d_xor_lane_u32<1>(h);
     return h;
 }
 

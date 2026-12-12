@@ -472,6 +472,7 @@ __global__ __launch_bounds__(1024) void ar_hc_write_2rank_reg_kernel(
     int4* peer_base, const int4* my_base, unsigned int* peer_flags,
     unsigned int* my_flags, unsigned int* seq_ctrs, int slot_stride16,
     unsigned int nbw, ArGatherDesc gd) {
+    if constexpr (CH::on) R4D_CHAIN_PREWAIT_FLUSH();
     r4d_ar_link_wake(peer_flags, nbw);
     if constexpr (CH::on) r4d_chain_wait();
     ar_hc_write_2rank_reg_body<GATHER, F32W>(

@@ -24,6 +24,9 @@ int64_t r4d_rad_attn_qsa_pair_ghq_i8_scratch(const RadArgs*);
 /* Shape hook (r4d_shapes.cpp). */
 int r4d_shape_attn_qsa_ghq(const RadParam*, int, int, RadOpdDesc*);
 
+/* Fusion equivalence hook (r4d_rows.cpp). */
+int r4d_fuse_attn_paged_gate_had_quant(const RadParam*, int, uint64_t, int, RadFuseStep*);
+
 /* KFD gfx12 topology gate (also unit-tested directly by host tests). */
 int r4d_qwen4_prefill_check_kfd_topology(const char* root);
 

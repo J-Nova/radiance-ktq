@@ -100,6 +100,7 @@ __device__ __forceinline__ float wave_sum(float v) { return r4d_wave_sum(v); }
 
 __device__ __forceinline__ void hc_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -788,11 +789,16 @@ __device__ __forceinline__ void hc_read_g_down_bf16_body(
     constexpr int  kSlice  = (int)(HCGN / kWaves);
     constexpr int  kChunks = kSlice / 32;
     constexpr int  kPer    = (int)(HCGN / kThreads);
-    extern __shared__ __attribute__((aligned(16))) unsigned short sN[];   /* [RG][HCGN] */
-    __shared__ float s_red[kWaves][16][16];
+    constexpr long kNPitch = HCGN + 8;
+    constexpr int  kRedPad = 20;
+    __shared__ __attribute__((aligned(16))) unsigned short sN[RG * kNPitch];
+    __shared__ __attribute__((aligned(16))) float s_red[kWaves][16][kRedPad];
     __shared__ float s_part[kWaves][RG];
     __shared__ float s_scale[RG];
     __shared__ unsigned s_last;
+    static_assert(sizeof(sN) + sizeof(s_red) + sizeof(s_part) + sizeof(s_scale) + sizeof(s_last) <=
+                      65536,
+                  "hc_read_g_down_bf16_body static LDS exceeds 64 KiB");
 
     const int tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const int t = (int)blockIdx.x / hc, c = (int)blockIdx.x % hc;
@@ -854,11 +860,11 @@ __device__ __forceinline__ void hc_read_g_down_bf16_body(
         const float sc = s_scale[r];
 #pragma unroll
         for (int p = 0; p < kPer; ++p)
-            sN[(long)r * HCGN + tid + (long)p * kThreads] = f2bf(bfw_f(hv[r][p]) * sc * (wv[p] + wadd));
+            sN[(long)r * kNPitch + tid + (long)p * kThreads] = f2bf(bfw_f(hv[r][p]) * sc * (wv[p] + wadd));
     }
     hc_lds_barrier();
 
-    const unsigned short* const nr = sN + (long)(col < rr ? col : rr - 1) * HCGN + (kl - (long)c * HCGN);
+    const unsigned short* const nr = sN + (long)(col < rr ? col : rr - 1) * kNPitch + (kl - (long)c * HCGN);
     v8f D = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -882,8 +888,11 @@ __device__ __forceinline__ void hc_read_g_down_bf16_body(
         }
     }
 
-#pragma unroll
-    for (int e = 0; e < 8; ++e) s_red[wave][col][8 * hh + e] = D[e];
+    {
+        float* const red_dst = &s_red[wave][col][8 * hh];
+        *(float4*)(red_dst + 0) = make_float4(D[0], D[1], D[2], D[3]);
+        *(float4*)(red_dst + 4) = make_float4(D[4], D[5], D[6], D[7]);
+    }
     hc_lds_barrier();
     const long pstride = (long)RG * kHcGTile;
     float* const pt = part + (long)t * hc * pstride;
@@ -930,6 +939,7 @@ __global__ __launch_bounds__(kThreads) void hc_read_g_down_bf16_kernel(
     unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
     float* __restrict__ scaleout, float* __restrict__ part, unsigned int* __restrict__ tctr,
     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
+    if constexpr (CH_::on) R4D_CHAIN_PREWAIT_FLUSH();
     hc_read_g_down_bf16_body<RG, CH_::on, HCGN>(
         h, w, down, injw, dout, inj, scaleout, part, tctr, lr, hrow, irow, eps, wadd, ntd, rows);
     if constexpr (CH_::on) r4d_chain_done();
@@ -950,8 +960,9 @@ __device__ __forceinline__ void hc_read_s_down_bf16_body(
     constexpr int  kChunks = kSlice / 32;
     constexpr int  kPer    = (int)(HCGN / kThreads);
     constexpr int  RM      = 16;
+    constexpr int  kRedPad = 20;
 
-    __shared__ float s_red[kWaves][16][RM];
+    __shared__ __attribute__((aligned(16))) float s_red[kWaves][16][kRedPad];
     __shared__ __attribute__((aligned(16))) float s_w[HCGN];
     __shared__ float s_ss[kWaves][RM];
     __shared__ float s_sc[RM];
@@ -1035,8 +1046,11 @@ __device__ __forceinline__ void hc_read_s_down_bf16_body(
 
     const float v_ss = ssm + swap16(ssm);
     if (hh == 0) s_ss[wave][col] = v_ss;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) s_red[wave][col][8 * hh + e] = D[e];
+    {
+        float* const red_dst = &s_red[wave][col][8 * hh];
+        *(float4*)(red_dst + 0) = make_float4(D[0], D[1], D[2], D[3]);
+        *(float4*)(red_dst + 4) = make_float4(D[4], D[5], D[6], D[7]);
+    }
     hc_lds_barrier();
 
     if (tid < RM) {
@@ -1090,6 +1104,7 @@ __global__ __launch_bounds__(kThreads) void hc_read_s_down_bf16_kernel(
     unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
     float* __restrict__ scaleout, float* __restrict__ part, unsigned int* __restrict__ tctr,
     long lr, long hrow, long irow, float eps, float wadd, int ntd, long rows) {
+    if constexpr (CH_::on) R4D_CHAIN_PREWAIT_FLUSH();
     hc_read_s_down_bf16_body<CH_::on, HCGN>(
         h, w, down, injw, dout, inj, scaleout, part, tctr, lr, hrow, irow, eps, wadd, ntd, rows);
     if constexpr (CH_::on) r4d_chain_done();
@@ -1105,7 +1120,8 @@ __device__ __forceinline__ void hc_up_w_bf16_body(
     float wadd) {
     constexpr int hc = 4;
     constexpr int kQ = kLr / 4, kStepsQ = kQ / 16, kHalfQ = kQ / 2;
-    __shared__ __attribute__((aligned(16))) unsigned short sd[RG * kLr];
+    constexpr int kSdPitch = kLr + 8, kRow8 = kLr / 8, kSdPitch8 = kSdPitch / 8;
+    __shared__ __attribute__((aligned(16))) unsigned short sd[RG * kSdPitch];
     __shared__ unsigned s_arrived;
     const int tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const int col = lane & 15, hh = lane >> 4;
@@ -1146,7 +1162,7 @@ __device__ __forceinline__ void hc_up_w_bf16_body(
 #pragma unroll
     for (int i = 0; i < (kD8 + kThreads - 1) / kThreads; ++i) {
         const int k = tid + i * kThreads;
-        if (k < kD8) ((uint4*)sd)[k] = dq[i];
+        if (k < kD8) ((uint4*)sd)[(k / kRow8) * kSdPitch8 + (k % kRow8)] = dq[i];
     }
     float Npre[2][4];
 #pragma unroll
@@ -1156,7 +1172,7 @@ __device__ __forceinline__ void hc_up_w_bf16_body(
             Npre[a][c] = nbf(bfw_f(a ? (hv2[c] >> 16) : (hv2[c] & 0xffffu)) * sc[c] * wv[a][c]);
     hc_lds_barrier();
 
-    const unsigned short* const dr = sd + (long)rr * kLr + kHalfQ * hh;
+    const unsigned short* const dr = sd + (long)rr * kSdPitch + kHalfQ * hh;
     v8f D = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -1229,6 +1245,7 @@ __global__ __launch_bounds__(kThreads) void hc_up_w_bf16_kernel(
     unsigned char* __restrict__ rq, float* __restrict__ rqs, unsigned int* __restrict__ ctr,
     long rows, long n, long hrow, long xrow, long qrow, long srow, long rqrow, long rsrow,
     float wadd) {
+    if constexpr (CH_::on) R4D_CHAIN_PREWAIT_FLUSH();
     hc_up_w_bf16_body<RG, CH_::on, I8, kLr>(
         up, dbuf, h, w, scalein, x, q, qs, rq, rqs, ctr, rows, n, hrow, xrow, qrow, srow, rqrow, rsrow, wadd);
     if constexpr (CH_::on) r4d_chain_done();
@@ -1381,7 +1398,7 @@ __device__ __forceinline__ void hc_down_tiled_body(
     } else {
         for (long k0 = ka; k0 < kb; k0 += kTKT) {
             const int c = (int)(k0 / n);
-            __syncthreads();
+            hc_lds_barrier();
             for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
                 const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
                 long r = r0 + rr; if (r >= rows) r = rows - 1;
@@ -1399,7 +1416,7 @@ __device__ __forceinline__ void hc_down_tiled_body(
                 const unsigned short* src = (col < lr) ? (down + col * HN) : (injw + (col - lr) * HN);
                 *(uint4*)(sB + tt * kTAP + k8) = *(const uint4*)(src + k0 + k8);
             }
-            __syncthreads();
+            hc_lds_barrier();
             mma_step();
         }
     }
@@ -1538,7 +1555,7 @@ __device__ __forceinline__ void hc_up_tiled_body(const unsigned short* __restric
 #pragma unroll
         for (int in = 0; in < AN; ++in) acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (long k0 = 0; k0 < lr; k0 += kTKT) {
-        __syncthreads();
+        hc_lds_barrier();
         for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
             const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
             long r = r0 + rr; if (r >= rows) r = rows - 1;
@@ -1555,7 +1572,7 @@ __device__ __forceinline__ void hc_up_tiled_body(const unsigned short* __restric
             if (k + 8 <= lr) vb = *(const uint4*)(up + col * lr + k);
             *(uint4*)(sB + tt * kTAP + k8) = vb;
         }
-        __syncthreads();
+        hc_lds_barrier();
 #pragma unroll
         for (int im = 0; im < AM; ++im) {
             const int mt = wave / WN + im * WM;
@@ -1626,7 +1643,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
     if (r0 >= rows) return;
 
     if (tid < NT) s_j[tid] = (long)(tid % hc) * n + i0 + tid / hc;
-    __syncthreads();
+    hc_lds_barrier();
 
     v8f acc[AM][AN];
 #pragma unroll
@@ -1635,7 +1652,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
         for (int in = 0; in < AN; ++in) acc[im][in] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
     for (long k0 = 0; k0 < lr; k0 += kTKT) {
-        __syncthreads();
+        hc_lds_barrier();
         for (int idx = tid; idx < RT * (kTKT / 8); idx += kThreads) {
             const int rr = idx / (kTKT / 8), k8 = (idx % (kTKT / 8)) * 8;
             long r = r0 + rr; if (r >= rows) r = rows - 1;
@@ -1651,7 +1668,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
             if (k + 8 <= lr) v = *(const uint4*)(up + s_j[tt] * lr + k);
             *(uint4*)(sB + tt * kTAP + k8) = v;
         }
-        __syncthreads();
+        hc_lds_barrier();
 #pragma unroll
         for (int im = 0; im < AM; ++im) {
             const int mt = wave / WN + im * WM;
@@ -1693,7 +1710,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
             }
         }
     }
-    __syncthreads();
+    hc_lds_barrier();
 
     const float inv_hc = 1.0f / (float)hc;
     for (int idx = tid; idx < RT * ipb; idx += kThreads) {
@@ -1821,7 +1838,7 @@ unsigned int* hc_mix_ctr(RadStream s) {
 }
 
 static inline long hc_up_rg(long long rows, long long lr) {
-    constexpr long kLdsCap = 60 * 1024;
+    constexpr long kLdsCap = 58 * 1024;
     long rg = rows < 8 ? (rows > 1 ? (long)rows : 1) : 8;
     while (rg > 1 && (long long)rg * lr * (long long)sizeof(float) > kLdsCap) --rg;
     return rg;
@@ -2116,6 +2133,7 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
                      (((uintptr_t)w->data & 15u) == 0u) &&
                      (((uintptr_t)down->data & 15u) == 0u) &&
                      (((uintptr_t)up->data & 15u) == 0u) &&
+                     (((uintptr_t)x->data & 3u) == 0u) &&
                      (!injw || (((uintptr_t)injw->data & 15u) == 0u)) &&
                      (hcg_nt + 1) <= (long)kHcGTilesMax &&
                      a->scratch_bytes >= hcg_need;
@@ -2178,8 +2196,7 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
         } else {
 #define HC_GBF_E(RG_, CH_, GN_)                                                                  \
             emit_rc = R4D_EMIT(s, (hc_read_g_down_bf16_kernel<RG_, CH_, GN_>),                    \
-                               dim3(gx_down, 1u), dim3(kThreads),                                 \
-                               (unsigned)(RG_ * (GN_) * sizeof(unsigned short)),                  \
+                               dim3(gx_down, 1u), dim3(kThreads), 0,                              \
                                (const unsigned short*)h->data, (const float*)w->data,             \
                                (const unsigned short*)down->data,                                 \
                                injw ? (const unsigned short*)injw->data : nullptr,                \

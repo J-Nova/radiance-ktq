@@ -85,10 +85,10 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
     const int cu0 = cu[0];
     for (int m = m0 < cu0 ? cu0 : m0; m < m0 + KQT; ) {
         if (threadIdx.x == 0) sh_seq = -1;
-        __syncthreads();
+        lds_barrier();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)
             if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-        __syncthreads();
+        lds_barrier();
         const int seq = sh_seq;
         if (seq < 0) return;
         const int mend = cu[seq + 1] < m0 + KQT ? cu[seq + 1] : m0 + KQT;
@@ -98,7 +98,7 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
         const int b0  = (int)blockIdx.x * kBT;
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
-            if (m < m0 + KQT) __syncthreads();
+            if (m < m0 + KQT) lds_barrier();
             continue;
         }
         const int b1 = (b0 + kBT) < nbs ? (b0 + kBT) : nbs;
@@ -119,7 +119,7 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
                 for (int j = 0; j < VPL; ++j) sp[j] = 0u;
             }
         }
-        __syncthreads();
+        lds_barrier();
 
         /* Wave owns 16 paged block keys `b_col = b0 + wave * 16 + col` (`col = lane & 15`). */
         const int b_col = b0 + wave * kBPW + col;
@@ -175,7 +175,7 @@ __device__ __forceinline__ void qsa_score_h16_wmma_body(
             }
         }
         m = mend;
-        __syncthreads();
+        lds_barrier();
     }
 }
 

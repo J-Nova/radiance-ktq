@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define SCHEMA(op, p, o, doc) { (op), ROW(p), ROW(o), (doc) }
@@ -69,6 +70,94 @@ static const RadOpSchema kSchemas[] = {
            "rotated (dtype i8a8h); `out` holds the unrotated product."),
 };
 
+/* ==================================================================================== fusion */
+
+namespace {
+
+struct FuseStepBuilder {
+    RadFuseStep* s;
+    bool         ok = true;
+
+    FuseStepBuilder(RadFuseStep* out, const char* op) : s(out) {
+        *s = RadFuseStep{};
+        s->op = op;
+    }
+
+    FuseStepBuilder& mirror(const RadParam* p, int n_p, const char* key) {
+        const RadParam* f = rad_param_find(p, n_p, key);
+        if (!f || s->n_p >= RAD_MAX_FUSE_PARAMS) { ok = false; return *this; }
+        s->p[s->n_p++] = *f;
+        return *this;
+    }
+
+    FuseStepBuilder& mirror_opt(const RadParam* p, int n_p, const char* key) {
+        const RadParam* f = rad_param_find(p, n_p, key);
+        if (!f) return *this;
+        return mirror(p, n_p, key);
+    }
+
+    FuseStepBuilder& pint(const char* key, long long v) {
+        if (s->n_p >= RAD_MAX_FUSE_PARAMS) { ok = false; return *this; }
+        RadParam q{};
+        q.key  = key;
+        q.kind = RAD_P_INT;
+        q.ival = v;
+        s->p[s->n_p++] = q;
+        return *this;
+    }
+
+    FuseStepBuilder& pstr(const char* key, const char* v) {
+        if (!v || s->n_p >= RAD_MAX_FUSE_PARAMS) { ok = false; return *this; }
+        RadParam q{};
+        q.key  = key;
+        q.kind = RAD_P_STR;
+        q.sval = v;
+        s->p[s->n_p++] = q;
+        return *this;
+    }
+
+    int wire(std::initializer_list<int> from) {
+        if (!ok) return RAD_E_UNSUPPORTED;
+        if (from.size() > RAD_MAX_FUSE_OPD) return RAD_E_INVAL;
+        for (int v : from) s->from[s->n_from++] = (int16_t)v;
+        return RAD_OK;
+    }
+};
+
+}  /* namespace */
+
+extern "C" int r4d_fuse_attn_paged_gate_had_quant(const RadParam* p, int n_p, uint64_t present,
+                                                  int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    auto opt = [present](int i) -> int {
+        return RAD_FUSE_HAS(present, i) ? i : (int)RAD_FUSE_NONE;
+    };
+    const long long q_len = rad_param_getdim(p, n_p, "q_len", 0);
+    const long long nh    = rad_param_getdim(p, n_p, "n_head", 0);
+    const long long hd    = rad_param_getdim(p, n_p, "head_dim", 0);
+    const long long seqs  = rad_param_getdim(p, n_p, "max_seqs", 1);
+    if (q_len <= 0 || nh <= 0 || hd <= 0 || seqs <= 0) return RAD_E_UNSUPPORTED;
+    switch (step) {
+    case 0: {
+        FuseStepBuilder s(out, "attn_paged");
+        s.mirror(p, n_p, "q_len").mirror(p, n_p, "head_dim").mirror(p, n_p, "gqa")
+         .mirror(p, n_p, "block_size").mirror(p, n_p, "causal").mirror(p, n_p, "window")
+         .mirror(p, n_p, "q_dtype").mirror(p, n_p, "kv_dtype").mirror_opt(p, n_p, "scale")
+         .mirror_opt(p, n_p, "max_ctx").mirror_opt(p, n_p, "n_head")
+         .mirror_opt(p, n_p, "max_seqs");
+        return s.wire({ 0, 1, 2, 3, opt(4), opt(5), opt(6), 7 });
+    }
+    case 1: {
+        FuseStepBuilder s(out, "gate_had_quant_i8g");
+        s.pint("M", seqs * q_len * nh).pint("n", hd)
+         .mirror(p, n_p, "group").pstr("dtype", "bf16").mirror(p, n_p, "act");
+        return s.wire({ 8, 7, 9, 10, 7 });
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
 /* ==================================================================================== kernels */
 
 static const RadConstraint cAttnQsaPairGhQ[] = {
@@ -107,7 +196,7 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_QWEN4_PREFILL,
       ROW(cAttnQsaPairGhQ), NOTUNE,
       nullptr, nullptr, r4d_rad_attn_qsa_pair_ghq_i8, r4d_rad_attn_qsa_pair_ghq_i8_scratch,
-      nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, nullptr, 0 },
+      nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, r4d_fuse_attn_paged_gate_had_quant, 0 },
     { "attn_qsa_quad_ghq_h256_gqa4_bs4_i8", "attn_paged_gate_had_quant", "attn",
       "Zero-LDS BQ=4 quad-row sparse QSA prefill attention for TP4 (gqa=4) with 4-way register-"
       "cached lockstep block-table merge, load_tr_b128 int8 V, and fused sigmoid gate + FWHT128 "
@@ -117,7 +206,7 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_QWEN4_PREFILL,
       ROW(cAttnQsaQuadGhQ), NOTUNE,
       nullptr, nullptr, r4d_rad_attn_qsa_pair_ghq_i8, r4d_rad_attn_qsa_pair_ghq_i8_scratch,
-      nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, nullptr, 0 },
+      nullptr, nullptr, r4d_shape_attn_qsa_ghq, nullptr, r4d_fuse_attn_paged_gate_had_quant, 0 },
 };
 
 /* ==================================================================================== exports */
@@ -188,9 +277,17 @@ extern "C" int rad_kernel_concurrent(int i) {
     return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
 }
 
-/* attn_paged_gate_had_quant is unchained in stock libr4d. */
-extern "C" int rad_kernel_chain(int) {
-    return 0;
+/* Split-KV decode and combine chain with full scalar-cache acquire (2); prefill (>= 32 seqs)
+ * launches plain kernels without r4dchain in their symbol name so AQL keeps the barrier bit. */
+extern "C" int rad_kernel_chain(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
+        const size_t n = std::strlen(k->name);
+        for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
+            if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
+    }
+    return 2;
 }
 
 extern "C" int rad_kernel_collective(int) {

@@ -89,10 +89,51 @@ TEST(kernel_row_priority_and_flags) {
         CHECK(ka->launch != nullptr);
         CHECK(ka->scratch != nullptr);
         CHECK(ka->opd_shape != nullptr);
+        CHECK(ka->replaces != nullptr);
         CHECK_EQ(rad_kernel_concurrent(i), 1);
-        CHECK_EQ(rad_kernel_chain(i), 0);
+        CHECK_EQ(rad_kernel_chain(i), 2);
         CHECK_EQ(rad_kernel_collective(i), 0);
     }
+    CHECK_EQ(rad_kernel_chain(-1), 0);
+    CHECK_EQ(rad_kernel_chain(2), 0);
+}
+
+TEST(fuse_hook_describes_attn_paged_and_gate_had_quant) {
+    const RadKernelInfo* ka = find_kernel("attn_qsa_pair_ghq_h256_gqa8_bs4_i8");
+    REQUIRE(ka != nullptr && ka->replaces != nullptr);
+
+    RadParam pa[] = {
+        p_int("q_len", 1), p_int("head_dim", 256), p_int("gqa", 8), p_int("block_size", 4),
+        p_int("causal", 1), p_int("window", 0), p_str("q_dtype", "bf16"), p_str("kv_dtype", "i8"),
+        p_int("n_head", 8), p_int("max_seqs", 4), p_int("max_ctx", 4096), p_int("group", 128),
+        p_str("act", "sigmoid"),
+    };
+    const int np = (int)(sizeof(pa) / sizeof(pa[0]));
+    /* Omit optional k_descale (4) and cu_seqlens (6); keep v_descale (5) present. */
+    const uint64_t mask = RAD_FUSE_PRESENT_ALL & ~((1ull << 4) | (1ull << 6));
+
+    RadFuseStep s0{};
+    CHECK_EQ(ka->replaces(pa, np, mask, 0, &s0), RAD_OK);
+    CHECK(s0.op != nullptr && std::strcmp(s0.op, "attn_paged") == 0);
+    CHECK_EQ(s0.n_from, 8);
+    CHECK_EQ(s0.from[4], (int16_t)RAD_FUSE_NONE);
+    CHECK_EQ(s0.from[5], (int16_t)5);
+    CHECK_EQ(s0.from[6], (int16_t)RAD_FUSE_NONE);
+    CHECK_EQ(s0.from[7], (int16_t)7);
+
+    RadFuseStep s1{};
+    CHECK_EQ(ka->replaces(pa, np, mask, 1, &s1), RAD_OK);
+    CHECK(s1.op != nullptr && std::strcmp(s1.op, "gate_had_quant_i8g") == 0);
+    CHECK_EQ(rad_param_geti(s1.p, s1.n_p, "M", 0), 32LL);
+    CHECK_EQ(rad_param_geti(s1.p, s1.n_p, "n", 0), 256LL);
+    CHECK_EQ(rad_param_geti(s1.p, s1.n_p, "group", 0), 128LL);
+    CHECK_EQ(s1.n_from, 5);
+    CHECK_EQ(s1.from[0], (int16_t)8);
+    CHECK_EQ(s1.from[1], (int16_t)7);
+    CHECK_EQ(s1.from[4], (int16_t)7);
+
+    RadFuseStep s2{};
+    CHECK_EQ(ka->replaces(pa, np, mask, 2, &s2), RAD_E_NOTFOUND);
 }
 
 TEST(opd_shape_works) {
