@@ -32,9 +32,9 @@ See [`examples/nemotronh-tp2.yaml`](../../examples/nemotronh-tp2.yaml) for a rea
 cmake -S . -B build-nemotronh -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=ON \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
+  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=ON \
+  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF
 cmake --build build-nemotronh -j
 ctest --test-dir build-nemotronh -L host --output-on-failure
 ```
@@ -43,6 +43,4 @@ The host suite runs `nemotronh_ktq_test` and `nemotronh_ktq_claim_test`.
 
 ## See Also
 
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)

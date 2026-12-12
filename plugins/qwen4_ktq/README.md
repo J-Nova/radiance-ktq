@@ -57,9 +57,10 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 cmake -S . -B build-qwen4 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
-  -DKTQ_BUILD_QWEN4=ON -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
+  -DKTQ_BUILD_QWEN4=ON -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF \
+  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
+  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
+  -DKTQ_BUILD_DEEPSEEK41=OFF
 cmake --build build-qwen4 -j
 ctest --test-dir build-qwen4 -L host --output-on-failure
 ```
@@ -68,9 +69,4 @@ The host suite runs `qwen4_ktq_test`, `qwen4_ktq_claim_test`, and `libr4d_qwen4m
 
 ## See Also
 
-- [Qwen 4 Delta Kernel Plugin (`plugins/libr4d_qwen4moe/README.md`)](../libr4d_qwen4moe/README.md)
-- [Qwen 4 Prefill Kernel Plugin (`plugins/libr4d_qwen4_prefill/README.md`)](../libr4d_qwen4_prefill/README.md)
-- [Serving Example (`examples/qwen4-35b-a3b-tp2.yaml`)](../../examples/qwen4-35b-a3b-tp2.yaml)
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [`libr4d_qwen4moe`](../libr4d_qwen4moe/README.md) | [`libr4d_qwen4_prefill`](../libr4d_qwen4_prefill/README.md) | [Serving Example](../../examples/qwen4-35b-a3b-tp2.yaml) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)

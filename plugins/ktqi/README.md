@@ -95,7 +95,7 @@ cmake -S . -B build-ktqi -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF \
   -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
+  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF \
   -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF
 cmake --build build-ktqi -j
 ```
@@ -111,6 +111,4 @@ Device tests and benchmarks can force internal dispatch paths through `ktqi_pin.
 
 ## See Also
 
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables and Plugin Options (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md) | [Environment (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md) | [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

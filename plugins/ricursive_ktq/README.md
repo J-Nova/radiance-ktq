@@ -39,8 +39,9 @@ Verified on unmodified stock `stilldeadcode/radiance:2.9.0` with `ripple-65b-pre
 cmake -S . -B build-ricursive -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
   -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=ON
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
+  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
+  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_RICURSIVE=ON
 cmake --build build-ricursive -j
 ctest --test-dir build-ricursive -L host --output-on-failure
 ```
@@ -49,8 +50,4 @@ The host suite runs `ricursive_ktq_test`, `ricursive_ktq_claim_test`, and `libr4
 
 ## See Also
 
-- [Ricursive Delta Kernel Plugin (`plugins/libr4d_ricursive/README.md`)](../libr4d_ricursive/README.md)
-- [Serving Example (`examples/ripple-65b-tp2.yaml`)](../../examples/ripple-65b-tp2.yaml)
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [`libr4d_ricursive`](../libr4d_ricursive/README.md) | [Serving Example](../../examples/ripple-65b-tp2.yaml) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)
