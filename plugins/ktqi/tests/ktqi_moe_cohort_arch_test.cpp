@@ -384,7 +384,7 @@ void test_dflash2_on_wire_op_rr_ext_width() {
 
     rad_buf src_buf = rad::arch::decl_b(&b, "df_src_tap", RAD_BF16, { 64, 512 }, RAD_BUF_PERSIST);
     rad_weight tok_w = rad::arch::decl_w(&b, "token_embd.weight", RAD_BF16, { 4096, 512 },
-                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_embed());
+                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_model());
 
     Dflash2MetaOpts o{};
     o.base_layer = 4;
