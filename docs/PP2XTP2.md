@@ -70,26 +70,27 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md#experimental-pipeline-parallelism-pp2xt
 - `RADIANCE_PIPE_SYNC`: Set to `1` to bypass pinned host staging and the helper thread and copy synchronously on the step stream.
 - `RADIANCE_PIPE_DEBUG`: Set to `1` to print `PP pipe:` transfer timing telemetry to `stderr`.
 
-## Launch Topology Example (4x RDNA 4)
+## Quick Start (4x RDNA 4)
+
+### Option A: Docker Compose (Recommended, One Command)
+
+Stage 0 and Stage 1 mount the **same single model YAML**, share `/dev/shm` via `ipc: service:stage0`, start in healthchecked order (`stage0 -> stage1 -> proxy`), and expose one OpenAI-compatible API at `http://127.0.0.1:8000/v1` via [`tools/pp2_proxy.py`](../tools/pp2_proxy.py):
 
 ```bash
-# Terminal 1: Stage 0 (GPUs 0,1, port 8080)
-ROCR_VISIBLE_DEVICES=0,1 \
-RADIANCE_KTQ_PP2XTP2=1 \
-RADIANCE_PIPE_STAGE=0/2 \
-RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
-RADIANCE_PIPE_RING=4 \
-RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
-  radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage0.yaml
-
-# Terminal 2: Stage 1 (GPUs 2,3, port 8081)
-ROCR_VISIBLE_DEVICES=2,3 \
-RADIANCE_KTQ_PP2XTP2=1 \
-RADIANCE_PIPE_STAGE=1/2 \
-RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
-RADIANCE_PIPE_RING=4 \
-RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
-  radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage1.yaml
+MODEL_CONFIG=qwen4-35b-a3b.yaml \
+MODELS_DIR=/path/to/rad-models \
+OOT_DIR=/path/to/radiance-ktq-plugins \
+PP2_CORE_IMAGE=hugypufy/radiance:pp2xtp2-2.9.0 \
+  docker compose -f examples/pp2xtp2/docker-compose.yml up
 ```
 
-See [`examples/pp2xtp2/README.md`](../examples/pp2xtp2/README.md) for all per-model Stage 0 and Stage 1 example configs.
+### Option B: Bare-Metal One-Command Launcher
+
+[`examples/pp2xtp2/run_pp2xtp2.sh`](../examples/pp2xtp2/run_pp2xtp2.sh) takes the same single model YAML, starts Stage 0 (`127.0.0.1:8080`), waits for `/health`, starts Stage 1 (`127.0.0.1:8081`), and fronts both with `tools/pp2_proxy.py` (`127.0.0.1:8000`):
+
+```bash
+RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+  bash examples/pp2xtp2/run_pp2xtp2.sh examples/pp2xtp2/qwen4-35b-a3b.yaml
+```
+
+See [`examples/pp2xtp2/README.md`](../examples/pp2xtp2/README.md) for all unified per-model PP2xTP2 configs.
