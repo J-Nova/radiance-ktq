@@ -108,7 +108,7 @@ __global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float*
                 break;
             }
     }
-    __syncthreads();
+    lds_barrier();
     const int live = seq >= 0 ? min(nc[(long)seq * m.ncr], m.blocks) : 0;
     if (b0 >= live) {
         for (int i = tid; i < kScoreKeys; i += kThreads)
@@ -130,12 +130,12 @@ __global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float*
         const int h = j / 32, d = (j % 32) * 4;
         *(uint32_t*)(qa + h * 136 + d) = bytes4(q + (long)r * m.qr + (long)h * m.qh + d);
     }
-    __syncthreads();
+    lds_barrier();
     for (int j = tid; j < kScoreKeys * 32; j += kThreads) {
         const int b = j / 32, d = (j % 32) * 4, p = pages[b];
         *(uint32_t*)(kb + b * 136 + d) = p >= 0 ? bytes4(k + (long)p * m.kr + d) : 0;
     }
-    __syncthreads();
+    lds_barrier();
     r4d_fp8::f8v acc[kScoreTiles];
 #pragma unroll
     for (int tile = 0; tile < kScoreTiles; ++tile) acc[tile] = r4d_fp8::acc_zero();
@@ -152,10 +152,10 @@ __global__ void dsa_score_kernel(const uint8_t* q, const float* qs, const float*
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             value += fmaxf(r4d_fp8::acc_val<I8>(acc[tile][j]), 0.0f) * coefficients[wave * 16 + (lane >> 4) * 8 + j];
-        value += __shfl_xor(value, 16, 32);
+        value += r4d_xor_lane<16>(value);
         if (lane < 16) partial[wave][tile * 16 + lane] = value;
     }
-    __syncthreads();
+    lds_barrier();
     for (int i = tid; i < kScoreKeys; i += kThreads)
         if (b0 + i < m.blocks) {
             const float sum = kWaves == 2 ? partial[0][i] + partial[kWaves - 1][i] : partial[0][i];
