@@ -647,8 +647,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, ksteps = w.cols / 16, nkb = w.cols / 128;
   int kb0 = 0, kb1 = nkb;
-  const int z = KS ? (z_slice >= 0 ? z_slice : (int)blockIdx.z) : 0;
   if constexpr (KS) {
+    const int z = (int)blockIdx.z;
     kb0 = nkb * z / ksn;
     kb1 = nkb * (z + 1) / ksn;
   }
@@ -857,7 +857,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     constexpr size_t kSliceElems = (size_t)MATS * 16 * 128;
     float* const kp = (float*)ktqi_uniform_ptr(kpart);
     unsigned* const kc = (unsigned*)ktqi_uniform_ptr(kctr);
-    float* const pz = kp + ((size_t)slot * ksn + (size_t)z) * kSliceElems;
+    float* const pz = kp + ((size_t)slot * ksn + (size_t)blockIdx.z) * kSliceElems;
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       if (in_run[0]) {
