@@ -1252,11 +1252,11 @@ void test_prefetch_beside_and_off() {
             const std::string& wn = b.weights[o.w[0] - 1].name;
             const RecParam* bp = param_of(o, "bytes");
             assert(bp && bp->ival > 0 && bp->ival <= ricursive_ktq::kPrefetchBytes);
-            if (wn.find("ffn_gate_up.weight") != std::string::npos) {
+            if (wn.rfind("blk.", 0) == 0 && wn.find("ffn_gate_up.weight") != std::string::npos) {
                 ++pf_gu;
                 /* TP2 BF16: rows=2*(1024/2)=1024, cols=512 -> 1024 * 512 * 2 = 1048576 B. */
                 assert(bp->ival == 1048576);
-            } else if (wn.find("attn_q.weight") != std::string::npos) {
+            } else if (wn.rfind("blk.", 0) == 0 && wn.find("attn_q.weight") != std::string::npos) {
                 ++pf_q;
                 /* TP2 BF16: rows=40*128=5120, cols=512 -> 5120 * 512 * 2 = 5242880 B. */
                 assert(bp->ival == 5242880);
