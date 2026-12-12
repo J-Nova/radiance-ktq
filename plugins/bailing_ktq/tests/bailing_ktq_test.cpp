@@ -3246,7 +3246,21 @@ void test_issue_255_router_f16_adaptive_mla() {
         assert(pw8 && pw8->d.shape[0] == 8 && pw8->d.shape[1] == 2048);
 
         auto pf_s1_8k = rad_fake::kit(b8, {}, { 8192 }, 0);
+        pf_s1_8k->table.resize(512, 0);
+        for (int i = 0; i < 512; ++i) pf_s1_8k->table[(size_t)i] = i;
+        for (auto& gb : pf_s1_8k->kv) {
+            gb.block_table = pf_s1_8k->table.data();
+            gb.block_table_pitch = 512;
+            gb.max_blocks = 512;
+        }
         auto pf_s5_2k = rad_fake::kit(b8, {}, { 512, 512, 512, 512, 512 }, 64);
+        pf_s5_2k->table.resize(5 * 64, 0);
+        for (int i = 0; i < 5 * 64; ++i) pf_s5_2k->table[(size_t)i] = i % 64;
+        for (auto& gb : pf_s5_2k->kv) {
+            gb.block_table = pf_s5_2k->table.data();
+            gb.block_table_pitch = 64;
+            gb.max_blocks = 64;
+        }
         auto v8 = rad_fake::run_passes(b8, bailing_ktq::step,
                                        { pf_s1_8k.get(), pf_s5_2k.get() }, 0, 2);
         CHECK_PASSES(b8, v8);
