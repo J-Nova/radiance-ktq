@@ -10,12 +10,12 @@
 #
 # Option 1 (prebuilt release tarball in the current directory):
 #   docker build -f Dockerfile.overlay \
-#     --build-arg PLUGIN_SRC=radiance-ktq-ktq-2.8.0-r0.6.5-linux-x86_64-gfx1201.tar.gz \
+#     --build-arg PLUGIN_SRC=radiance-ktq-ktq-2.9.0-r0.6.9-linux-x86_64-gfx1201.tar.gz \
 #     -t radiance-ktq:2.9.0 .
 #
 # Option 2 (unpacked plugin directory):
 #   mkdir -p oot-plugins
-#   tar -xzf radiance-ktq-ktq-2.8.0-r0.6.5-linux-x86_64-gfx1201.tar.gz \
+#   tar -xzf radiance-ktq-ktq-2.9.0-r0.6.9-linux-x86_64-gfx1201.tar.gz \
 #     --strip-components=1 -C oot-plugins
 #   docker build -f Dockerfile.overlay \
 #     --build-arg PLUGIN_SRC=oot-plugins \

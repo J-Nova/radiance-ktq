@@ -39,12 +39,9 @@ Compiled from the same `qwen35_ktq.cpp` source (`QWEN35_KTQ_MOE`) inside `qwen35
 ```bash
 cmake -S . -B build-qwen35 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=ON -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF
-cmake --build build-qwen35 -j
-ctest --test-dir build-qwen35 -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-qwen35 --target qwen35_ktq qwen35_ktq_test qwen35_ktq_claim_test -j
+ctest --test-dir build-qwen35 -R '^qwen35_ktq' -L host --output-on-failure
 ```
 
 The host suite runs `qwen35_ktq_test` (dense and routed graph declaration, TP2/TP4 sharding, step lint, and named refusals) and `qwen35_ktq_claim_test` (`dlopen(RTLD_NOW)` ABI verification).

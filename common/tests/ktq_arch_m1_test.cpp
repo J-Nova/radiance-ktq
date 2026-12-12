@@ -1833,6 +1833,49 @@ static void test_ktq_dual_read_compat() {
         assert(ro && rad_fake::pstr(ro, "act") == "a8g128" && rad_fake::pstr(ro, "rate") == "3");
     }
 
+    /* 2b. Wildcard ktq.act.* / exl3.act.* fallback and exact-weight override precedence */
+    {
+        const char* wkeys[] = {
+            "ktq.act.*",
+            "exl3.act.*",
+            "ktq.act.blk.0.override_f16.weight",
+            "exl3.act.blk.0.override_a8t.weight",
+        };
+        const char* wvals[] = {
+            "a8g128",
+            "f16",
+            "f16",
+            "a8t",
+        };
+        RadModelMeta wmeta{};
+        wmeta.n_kv = (int)(sizeof wkeys / sizeof wkeys[0]);
+        wmeta.kv_key = wkeys;
+        wmeta.kv_val = wvals;
+        KtqActScope wscope(&wmeta, "ktq_test");
+        char act[KTQ_ACT_STR] = "";
+        assert(ktq_act_of("blk.0.any_weight.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
+        assert(ktq_act_of("blk.0.override_f16.weight", act) == RAD_OK && std::strcmp(act, "f16") == 0);
+        assert(ktq_act_of("blk.0.override_a8t.weight", act) == RAD_OK && std::strcmp(act, "a8t") == 0);
+
+        const char* lkeys[] = { "exl3.act.*" };
+        const char* lvals[] = { "a8g128" };
+        RadModelMeta lmeta{};
+        lmeta.n_kv = 1;
+        lmeta.kv_key = lkeys;
+        lmeta.kv_val = lvals;
+        KtqActScope lscope(&lmeta, "ktq_test");
+        assert(ktq_act_of("blk.1.any_weight.weight", act) == RAD_OK && std::strcmp(act, "a8g128") == 0);
+
+        const char* bkeys[] = { "ktq.act.*" };
+        const char* bvals[] = { "invalid_wildcard" };
+        RadModelMeta bmeta{};
+        bmeta.n_kv = 1;
+        bmeta.kv_key = bkeys;
+        bmeta.kv_val = bvals;
+        KtqActScope bscope(&bmeta, "ktq_test");
+        assert(rad_fake::stderr_of_rc([&] { return ktq_act_of("blk.2.any_weight.weight", act); }) == RAD_E_FORMAT);
+    }
+
     /* 3. MoE routed + shared dual-read with legacy "exl3i" container encodings */
     {
         const int64_t NE = 4, F = 256, D = 256, TOPK = 2, ROWS = 8;

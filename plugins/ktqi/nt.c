@@ -402,6 +402,8 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
                 sq.g.n_tok = (int32_t)tc;
                 sq.g.raw = 0;
                 sq.i8 = 0;
+                sq.chain = 0;
+                sq.kctr_key = q.g.y;
                 ks_attach(&sq, a, tc, N, K, region_bytes(tc, K));
                 const int src = ktqi_launch_nt_mad(&sq, KTQI_NPW, s);
                 if (src != RAD_OK) return src;

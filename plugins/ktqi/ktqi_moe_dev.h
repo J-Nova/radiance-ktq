@@ -17,8 +17,9 @@ extern "C" {
  * { expert, first row, end row, 0 }. */
 #define KTQI_MOE_UNIT_HEAD 4
 static inline int64_t ktqi_moe_max_units(int64_t T, int64_t n_expert, int64_t rw) {
-    const int64_t u = (T + rw - 1) / rw + n_expert;
-    return u < T ? u : T;
+    if (T <= 0 || rw <= 0) return 0;
+    if (n_expert <= 0) return (T + rw - 1) / rw;
+    return T <= n_expert ? T : n_expert + (T - n_expert) / rw;
 }
 static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t rw) {
     return ((KTQI_MOE_UNIT_HEAD + 4 * ktqi_moe_max_units(T, n_expert, rw)) * 4 + 255) / 256 * 256;
@@ -37,6 +38,7 @@ static inline int64_t ktqi_moe_unit_bytes(int64_t T, int64_t n_expert, int64_t r
 #define KTQI_MOE_DOT_ROWS 2
 #endif
 #define KTQI_MOE_KS_MAX_WGS 512
+#define KTQI_MOE_KS_MAX_WGS_GU 256
 #define KTQI_MOE_KS_PART_BYTES(mats, wgs) \
     ((((int64_t)(wgs) * (int64_t)(mats) * KTQI_MOE_DOT_ROWS * 128 * 4) + 255) / 256 * 256)
 #define KTQI_MOE_F16_KS_PART_BYTES(mats, wgs) \

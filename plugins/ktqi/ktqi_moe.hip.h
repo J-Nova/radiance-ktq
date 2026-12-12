@@ -644,7 +644,17 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   const int col_local = wave;
   const int h = lane >> 4, nl = lane & 15;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;   // the output's columns
-  if (cb * 128 >= width) return;
+  if (cb * 128 >= width) {
+    if (cb * 128 < p.y_cols) {
+      const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
+      uint16_t* const y16 = (uint16_t*)p.y;
+      const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
+      for (int r = rc; r < r1; ++r)
+        if (sorted_d[r] < 0)
+          for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
+    }
+    return;
+  }
   const int ntiles = w.rows / 16, ksteps = w.cols / 16, nkb = w.cols / 128;
   int kb0 = 0, kb1 = nkb;
   if constexpr (KS) {
@@ -963,7 +973,17 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   const int h = lane >> 4, nl = lane & 15;
   const int nrows = r1 - rc;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
-  if (cb * 128 >= width) return;
+  if (cb * 128 >= width) {
+    if (cb * 128 < p.y_cols) {
+      const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
+      uint16_t* const y16 = (uint16_t*)p.y;
+      const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
+      for (int r = rc; r < r1; ++r)
+        if (sorted_d[r] < 0)
+          for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
+    }
+    return;
+  }
   const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128;
   int kb0 = 0, kb1 = nkb;
   const int z = KS ? (z_slice >= 0 ? z_slice : (int)blockIdx.z) : 0;
@@ -1201,7 +1221,17 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   const int h = lane >> 4, nl = lane & 15;
   const int nrows = r1 - rc;
   const int width = MATS == 2 ? w.rows / 2 : w.rows;
-  if (cb * 128 >= width) return;
+  if (cb * 128 >= width) {
+    if (cb * 128 < p.y_cols) {
+      const gi32 sorted_d = (gi32)ktqi_uniform_ptr(p.sorted);
+      uint16_t* const y16 = (uint16_t*)p.y;
+      const int c0 = cb * 128, c1 = min(c0 + 128, p.y_cols);
+      for (int r = rc; r < r1; ++r)
+        if (sorted_d[r] < 0)
+          for (int c = c0 + tid; c < c1; c += (int)blockDim.x) y16[(size_t)r * p.y_pitch + c] = 0;
+    }
+    return;
+  }
   const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128;
   const int vl = wave * NPW, mat = vl / 8, w_mat = wave & 3;
   const int tid_mat = w_mat * WAVE32 + lane;
@@ -1276,7 +1306,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
         nv[i] = *(const __attribute__((address_space(1))) v4u*)(reg + (size_t)(rc + sr) * xr_stride + (size_t)kb * 128 + sc);
     }
     if (tid_mat < RBLK) {
-      const int rr = tid_mat < nrows ? tid_mat : 0;
+      const int rr = min(tid_mat, nrows - 1);
       nas = sa0[(size_t)(rc + rr) * xsd4 + kb];
     }
   };
@@ -1483,7 +1513,7 @@ static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float*
   } else {
     for (int g = 0; g < DNG; ++g) {
       if (cb0 + g >= ncb) break;
-      moe_i8_pass<R, NPW, MATS, MT, RELU2>(p, w, cb0 + g, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+      moe_i8_pass<R, NPW, MATS, MT, RELU2, (MT > 1)>(p, w, cb0 + g, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
       if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
     }
   }
@@ -1523,7 +1553,7 @@ static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, floa
     if constexpr (KS) {
       if (bz != 0) return;
     }
-    moe_i8_pass<R, NPW, MATS, 1, RELU2>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+    moe_i8_pass<R, NPW, MATS, 1, RELU2, false>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
   }
 }
 
@@ -1685,7 +1715,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const int ncb = g.y_cols / 128;
   const int nkb = min_cols / 128;
   int dng = 1;
-  if (!gate_up && !up && decode && !can_dot && ncb >= 20) {
+  if (!gate_up && !up && decode && !can_dot && ncb >= 16) {
     const int64_t total_wgs = (int64_t)ncb * a->max_units;
     if (total_wgs >= 1024) dng = 4;
     else if (total_wgs >= 512) dng = 2;

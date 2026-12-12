@@ -369,14 +369,28 @@ static __device__ __forceinline__ void nt_pass(const Ktqr4dDenseGemm& p, const P
           q_ = __builtin_amdgcn_raw_buffer_load_b32(wrs, bwp + j * WORDS * 4, so_, kAux); \
           W_[j][0][0] = m_; W_[j][0][1] = z_; W_[j][1][0] = z_; W_[j][1][1] = q_;   \
         } else if constexpr (kBuf) {                                                 \
-          _Pragma("unroll") for (int r = 0; r < 2; r++)                               \
-          _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
-            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
-        } else {                                                                     \
-          const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                               \
           _Pragma("unroll") for (int r = 0; r < 2; r++)                              \
-          _Pragma("unroll") for (int x = 0; x < NW; x++)                             \
+          _Pragma("unroll") for (int x = 0; x < NW; x++) {                           \
+            if constexpr (R::JOIN) {                                                 \
+              if (r == 0 && x == 1) { W_[j][0][1] = 0u; continue; }                  \
+            }                                                                        \
+            if constexpr (R::JOIN3) {                                                \
+              if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
+            }                                                                        \
+            W_[j][r][x] = __builtin_amdgcn_raw_buffer_load_b32(wrs, 4u * (unsigned)plan.woff[r][x] + j * WORDS * 4, so_, kAux); \
+          }                                                                          \
+        } else {                                                                     \
+          const gu8 tb_ = wt[j] + (size_t)(ks) * kbytes;                             \
+          _Pragma("unroll") for (int r = 0; r < 2; r++)                              \
+          _Pragma("unroll") for (int x = 0; x < NW; x++) {                           \
+            if constexpr (R::JOIN) {                                                 \
+              if (r == 0 && x == 1) { W_[j][0][1] = 0u; continue; }                  \
+            }                                                                        \
+            if constexpr (R::JOIN3) {                                                \
+              if (r == 0 && x == 2) { W_[j][0][2] = 0u; continue; }                  \
+            }                                                                        \
             W_[j][r][x] = *(gu32)(tb_ + 4u * (unsigned)plan.woff[r][x]);             \
+          }                                                                          \
         }                                                                            \
       }                                                                              \
     } while (0)
@@ -1017,7 +1031,7 @@ static const void* wdec_fn() { return (const void*)ktqi_wdec_kernel<R>; }
 
 #include "ktqi_slot_table.h"
 
-#define KTQI_KCTR_SLOTS 64
+#define KTQI_KCTR_SLOTS 256
 #define KTQI_KCTR_N 4096
 #ifdef KTQI_NT_SHARED_IMPL
 static __device__ unsigned ktqi_kctr[KTQI_KCTR_SLOTS * KTQI_KCTR_N];
@@ -1200,7 +1214,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   // and the staged-slab form at up to KTQI_KS_MAX_ROWS rows (a counter a column block and workgroup row)
   bool ks = (mt == 1 ? a->T <= 16 : a->T <= KTQI_KS_MAX_ROWS && rg == 1) && qa->ksn > 1 && qa->part &&
             (int64_t)(a->y_cols / 128) * ((a->T + rows_wg - 1) / rows_wg) <= KTQI_KCTR_N;
-  if (ks && !(q.kctr = ktqi_kctr_for(stream, a->y))) ks = false;   // no counter block: the unsplit form
+  if (ks && !(q.kctr = ktqi_kctr_for(stream, qa->kctr_key ? qa->kctr_key : a->y))) ks = false;   // no counter block: the unsplit form
   // DOT: one row (the test pin KTQI_PIN_DEC_DOT_OFF: the WMMA form)
   const bool dot = !ktqi_pins[KTQI_PIN_DEC_DOT_OFF] && mt == 1 && a->T == 1 && npw == 2;
   const bool use_chain = qa->chain != 0 && a->T <= KTQI_CHAIN_MAX_M;

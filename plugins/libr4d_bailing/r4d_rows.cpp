@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_bailing.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_bailing.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host unit tests and schema checks build without ROCm.
- * Declares only the two decompressed MLA prefill expansion ops implemented by this plugin,
- * matching stock abi/rad_op_schemas.h for zero rad-schemas disagreements.
+ * Stock Radiance v2.9.0 libr4d.so natively serves BF16 WMMA mla_expand_paged and mla_expand_rows.
+ * This delta plugin exports only ops absent from stock v2.9.0:
+ *   - router_sigmoid_group_topk_scatter_f32: chained group-limited sigmoid routing + stable
+ *     single-workgroup scatter (with optional shared gate fill and inverse gather map).
  */
 
 #include "r4d_plugin.h"
@@ -22,110 +24,74 @@
 
 #define P_INT(k)  { (k), RAD_P_INT, RAD_REQUIRED, 0 }
 #define P_INTO(k) { (k), RAD_P_INT, RAD_OPTIONAL, 0 }
+#define P_F64(k)  { (k), RAD_P_F64, RAD_REQUIRED, 0 }
 #define P_STR(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
+#define P_STRO(k) { (k), RAD_P_STR, RAD_OPTIONAL, 0 }
 
-#define C_EQ(k, v) { (k), RAD_C_EQ, (long long)(v), nullptr }
 #define C_GE(k, v) { (k), RAD_C_GE, (long long)(v), nullptr }
 #define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
 #define C_IN(k, s) { (k), RAD_C_IN, 0, (s) }
 
 /* ==================================================================================== schemas */
 
-/* Exact mla_expand_paged schema matching stock Radiance abi/rad_op_schemas.h. */
-static const RadParamSpec pMlaExpandPaged[] = {
+static const RadParamSpec pRouterSigmoidGroupScatter[] = {
     P_INT("M"),
-    P_INT("heads"),
-    P_INT("latent_dim"),
-    P_INT("rope_dim"),
-    P_INT("block_size"),
-    P_INT("n_seq"),
-    P_INT("slots"),
-    P_INTO("offset"),
+    P_INT("n_expert"),
+    P_INTO("n_local"),
+    P_INT("top_k"),
+    P_INT("n_group"),
+    P_INT("topk_group"),
+    P_INT("norm"),
+    P_F64("route_scale"),
     P_STR("dtype"),
+    P_INTO("expert_base"),
+    P_STRO("protect"),
 };
-static const RadOperandSpec oMlaExpandPaged[] = {
-    { "kv",          RAD_OPD_IN,     0 },
-    { "block_table", RAD_OPD_IN,     0 },
-    { "seqused",     RAD_OPD_IN,     0 },
-    { "kv_b",        RAD_OPD_WEIGHT, 0 },
-    { "out",         RAD_OPD_OUT,    0 },
-    { "offset",      RAD_OPD_IN,     0 },
-    { "extent",      RAD_OPD_OUT,    0 },
-};
-
-/* Exact mla_expand_rows schema matching stock Radiance abi/rad_op_schemas.h. */
-static const RadParamSpec pMlaExpandRows[] = {
-    P_INT("M"),
-    P_INT("heads"),
-    P_INT("latent_dim"),
-    P_INT("rope_dim"),
-    P_INT("block_size"),
-    P_INT("n_seq"),
-    P_INT("slots"),
-    P_STR("dtype"),
-};
-static const RadOperandSpec oMlaExpandRows[] = {
-    { "x",     RAD_OPD_IN,     0 },
-    { "kv_b",  RAD_OPD_WEIGHT, 0 },
-    { "cu",    RAD_OPD_IN,     0 },
-    { "out",   RAD_OPD_OUT,    0 },
-    { "pages", RAD_OPD_OUT,    1 },
+static const RadOperandSpec oRouterSigmoidGroupScatter[] = {
+    { "logits",        RAD_OPD_IN,     0 },
+    { "bias",          RAD_OPD_WEIGHT, 0 },
+    { "ids",           RAD_OPD_OUT,    0 },
+    { "weights",       RAD_OPD_OUT,    0 },
+    { "sorted_tok",    RAD_OPD_OUT,    0 },
+    { "expert_offset", RAD_OPD_OUT,    0 },
+    { "expert_count",  RAD_OPD_OUT,    0 },
+    { "gate",          RAD_OPD_OUT,    1 },
+    { "inverse",       RAD_OPD_OUT,    1 },
 };
 
 static const RadOpSchema kSchemas[] = {
-    SCHEMA("mla_expand_paged", pMlaExpandPaged, oMlaExpandPaged,
-           "A block of the latent cache rows through the sequence page table, expanded by kv_b "
-           "into the decompressed prefill scratch page, page first ([pages, heads, block_size, "
-           "512], one slot per sequence): K = [K_nope 128 | rope 64 | 0 64], V = [V 128 | 0 128]; "
-           "dead rows expand to zero and per-sequence block extent is written."),
-    SCHEMA("mla_expand_rows", pMlaExpandRows, oMlaExpandRows,
-           "The batch rows in the arch row buffer (normed latent | rotated key) expanded by kv_b "
-           "into the decompressed prefill scratch page, page first, each sequence into its own "
-           "slot: K = [K_nope 128 | rope 64 | 0 64], V = [V 128 | 0 128]; optional identity pages "
-           "table is written."),
+    SCHEMA("router_sigmoid_group_topk_scatter", pRouterSigmoidGroupScatter,
+           oRouterSigmoidGroupScatter,
+           "Group-limited sigmoid correction-bias routing (router_sigmoid_group_topk) fused with "
+           "stable single-workgroup scatter (moe_scatter / moe_scatter_inv) and optional ungated "
+           "shared-arm gate fill (1.0 bf16) in one chained launch; bounded by M * top_k <= 1024."),
 };
 
 /* ==================================================================================== kernels */
 
-static const RadConstraint cMlaExpandPaged[] = {
+static const RadConstraint cRouterSigmoidGroupScatter[] = {
     C_GE("M", 1),
-    C_LE("M", 65535),
-    C_GE("heads", 1),
-    C_LE("heads", 64),
-    C_EQ("latent_dim", 512),
-    C_EQ("rope_dim", 64),
-    C_GE("block_size", 1),
-    C_LE("block_size", 256),
-    C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cMlaExpandRows[] = {
-    C_GE("M", 1),
-    C_LE("M", 65535),
-    C_GE("heads", 1),
-    C_LE("heads", 64),
-    C_EQ("latent_dim", 512),
-    C_EQ("rope_dim", 64),
-    C_IN("dtype", "bf16"),
+    C_LE("M", 1024),
+    C_GE("n_expert", 2),
+    C_LE("n_expert", 512),
+    C_GE("top_k", 1),
+    C_LE("top_k", 32),
+    C_GE("n_group", 1),
+    C_LE("n_group", 32),
+    C_GE("topk_group", 1),
+    C_LE("topk_group", 32),
+    C_IN("dtype", "f32"),
 };
 
 static const RadKernelInfo kKernels[] = {
-    { "mla_expand_paged_wmma_bf16", "mla_expand_paged", "attn",
-      "RDNA4 BF16 WMMA latent cache block expansion through kv_b with fused RoPE copy and zero pads",
-      "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, M=1..65535; one page table per seq",
-      "bf16 cache, weights and output; fp32 WMMA accumulation",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_BAILING_WMMA,
-      ROW(cMlaExpandPaged), NOTUNE,
-      nullptr, nullptr, r4d_rad_mla_expand_paged_wmma, nullptr, nullptr, nullptr,
-      r4d_shape_mla_expand_paged, nullptr, nullptr, 0 },
-    { "mla_expand_rows_wmma_bf16", "mla_expand_rows", "attn",
-      "RDNA4 BF16 WMMA row buffer expansion through kv_b with fused RoPE copy and zero pads",
-      "latent_dim=512, rope_dim=64, heads<=64, M=1..65535; optional scratch identity pages table",
-      "bf16 rows, weights and output; fp32 WMMA accumulation",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_BAILING_WMMA,
-      ROW(cMlaExpandRows), NOTUNE,
-      nullptr, nullptr, r4d_rad_mla_expand_rows_wmma, nullptr, nullptr, nullptr,
-      r4d_shape_mla_expand_rows, nullptr, nullptr, 0 },
+    { "router_sigmoid_group_topk_scatter_f32", "router_sigmoid_group_topk_scatter", "moe",
+      "Chained group-limited sigmoid routing, stable counting sort, optional gate fill and inverse map",
+      "n_expert <= 512, n_group <= 32, top_k <= 32, M * top_k <= 1024",
+      "f32 logits, bias and weights; i32 ids, sorted slots, offsets, counts and inverse; bf16 gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_BAILING_ROUTER,
+      ROW(cRouterSigmoidGroupScatter), NOTUNE,
+      nullptr, nullptr, r4d_rad_router_sigmoid_group_topk_scatter, nullptr, nullptr, nullptr,
+      r4d_shape_router_sigmoid_group_topk_scatter, nullptr, nullptr, 0 },
 };
 
 /* ==================================================================================== exports */
@@ -133,8 +99,8 @@ static const RadKernelInfo kKernels[] = {
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_bailing",
-    "0.1.0",
-    "RDNA4 (gfx1201) BF16 WMMA MLA prefill expansion kernel library for Bailing / Ling models",
+    "0.2.0",
+    "RDNA4 (gfx1201) OOT delta kernel library for Bailing / Ling models",
     "gfx1201",
 };
 
@@ -199,9 +165,9 @@ extern "C" int rad_kernel_concurrent(int i) {
     return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
 }
 
-/* Both ops are prefill-only and unchained (no r4dchain device entry points). */
-extern "C" int rad_kernel_chain(int) {
-    return 0;
+/* Level-2 kernel chaining (r4dchain_ wrappers + scalar dcache invalidate in r4d_chain_wait). */
+extern "C" int rad_kernel_chain(int i) {
+    return (i >= 0 && i < rad_kernel_count()) ? 2 : 0;
 }
 
 extern "C" int rad_kernel_collective(int) {

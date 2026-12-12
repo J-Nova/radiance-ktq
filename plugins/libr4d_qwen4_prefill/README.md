@@ -22,11 +22,11 @@ Key kernel details:
 
 ## Usage
 
-Load `libr4d_qwen4_prefill` ahead of `libr4d_qwen4moe`, stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_qwen4_prefill` ahead of `libr4d_qwen4moe`, stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Build and Test

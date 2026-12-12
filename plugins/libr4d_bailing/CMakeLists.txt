@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
-# libr4d_bailing -- RDNA 4 (gfx1201) BF16 WMMA MLA prefill expansion kernel plugin.
+# libr4d_bailing -- RDNA 4 (gfx1201) OOT delta kernel plugin for Bailing / Ling models.
 #
 # Built in radiance-ktq, or standalone against an installed Radiance ABI 50 SDK:
 #   cmake -S plugins/libr4d_bailing -B build -DCMAKE_PREFIX_PATH=<radiance prefix>
@@ -80,7 +80,7 @@ endif()
 
 if(R4D_BUILD_HIP)
   set(R4D_UNITS
-    r4d_mla_expand_wmma
+    r4d_router_group_scatter
   )
   set(R4D_SRC "")
   foreach(unit ${R4D_UNITS})

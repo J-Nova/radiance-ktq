@@ -684,7 +684,7 @@ void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
 }
 
 template <class R>
-__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave)
+__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
   ktqi_a8_gemmd_body<R, 1>(p, a, ctl);
 }
@@ -692,7 +692,7 @@ void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
 // The fused GEMM's counters: a block of KTQI_A8D_CTL a (device, stream, output), zero from module load.
 // Keyed by output too: ktqi_gemm_nt_a8 is marked rad_kernel_concurrent() == 1, so two non-overlapping launches
 // on one stream write two outputs and must never share a counter block.
-#define KTQI_A8D_SLOTS 64
+#define KTQI_A8D_SLOTS 256
 #define KTQI_A8D_CTL (3 * 4096)
 static __device__ unsigned ktqi_a8d_ctl[KTQI_A8D_SLOTS * KTQI_A8D_CTL];
 static KtqiSlotTable<KTQI_A8D_SLOTS, 2048, 1024> g_a8d_ctl_tab;

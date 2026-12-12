@@ -105,7 +105,7 @@ Model families in `README.md` use four tiers. Maintenance/Legacy plugins, experi
 
 - **Maintenance / Legacy:** Buildable without active quantization or release gates (for example `qwen35moe`).
 - **Experimental Engine Features:** Opt-in cross-model features (`PP2xTP2`, protected BF16 outlier experts, `KTQI_MOE_H_A8=1`).
-- **Out of Scope:** Standalone embedding and cross-encoder reranker models (use stock Radiance BF16/FP8).
+- **Out of Scope:** Small encoder-only BERT embedders and cross-encoder rerankers (use stock Radiance BF16/FP8; decoder-backbone retrieval via `nemotron35_embed_ktq` sits in Tier 4 WIP).
 
 ### Entry, Promotion, and Demotion
 
