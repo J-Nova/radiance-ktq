@@ -142,8 +142,6 @@ struct PluginKernels {
     const RadKernelInfo* attn_qrow_bf16 = nullptr;
     const RadKernelInfo* attn_qrow_i8 = nullptr;
     const RadKernelInfo* dflash_conv = nullptr;
-    const RadKernelInfo* dflash_conv_had_quant_i8g = nullptr;
-    const RadKernelInfo* dflash_conv_add_rmsnorm = nullptr;
     const RadKernelInfo* dflash_conv_quant_fp8 = nullptr;
     const RadKernelInfo* valres_lerp = nullptr;
     const RadKernelInfo* swiglu_clamped = nullptr;
@@ -173,19 +171,14 @@ PluginKernels load_plugin(const char* path) {
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_bf16kv") == 0) pk.attn_qrow_bf16 = k;
         else if (std::strcmp(k->name, "attn_qrow_h128_gqa10_i8kv") == 0) pk.attn_qrow_i8 = k;
         else if (std::strcmp(k->name, "dflash_conv_t4_g16_bf16") == 0) pk.dflash_conv = k;
-        else if (std::strcmp(k->name, "dflash_conv_had_quant_i8g_t4_g16_bf16") == 0)
-            pk.dflash_conv_had_quant_i8g = k;
-        else if (std::strcmp(k->name, "dflash_conv_add_rmsnorm_t4_g16_bf16") == 0)
-            pk.dflash_conv_add_rmsnorm = k;
         else if (std::strcmp(k->name, "dflash_conv_quant_fp8_t4_g16_bf16") == 0)
             pk.dflash_conv_quant_fp8 = k;
         else if (std::strcmp(k->name, "valres_lerp_bf16") == 0) pk.valres_lerp = k;
         else if (std::strcmp(k->name, "swiglu_clamped_bf16") == 0) pk.swiglu_clamped = k;
     }
     check(pk.attn_bf16 && pk.attn_i8 && pk.attn_qrow_bf16 && pk.attn_qrow_i8 &&
-              pk.dflash_conv && pk.dflash_conv_had_quant_i8g && pk.dflash_conv_add_rmsnorm &&
-              pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
-          "all 10 kernel rows resolved");
+              pk.dflash_conv && pk.dflash_conv_quant_fp8 && pk.valres_lerp && pk.swiglu_clamped,
+          "all 8 kernel rows resolved");
     return pk;
 }
 
@@ -296,19 +289,6 @@ void ref_valres_lerp(const uint16_t* vr, const uint16_t* nm, float lam, uint16_t
             const float a = bf2f(vr[(size_t)m * vr_ld + i]);
             const float b = bf2f(nm[(size_t)m * nm_ld + i]);
             out[(size_t)m * o_ld + i] = f2bf(a + blend * (b - a));
-        }
-    }
-}
-
-void ref_fwht128(float* v) {
-    for (int h = 1; h < 128; h <<= 1) {
-        for (int i = 0; i < 128; i += 2 * h) {
-            for (int j = 0; j < h; ++j) {
-                const float a = v[i + j];
-                const float b = v[i + j + h];
-                v[i + j]     = a + b;
-                v[i + j + h] = a - b;
-            }
         }
     }
 }
@@ -710,78 +690,9 @@ void test_valres_suite(const PluginKernels& pk) {
 }
 
 void test_dflash_conv_fused_suite(const PluginKernels& pk) {
-    std::printf("[GPU] dflash_conv fused suite (had_quant_i8g, quant_fp8, add_rmsnorm)...\n");
+    std::printf("[GPU] dflash_conv fused suite (quant_fp8)...\n");
 
-    /* 1. dflash_conv_had_quant_i8g: group=128 & 256, T=16, 64 (chained), 65 (unchained). */
-    for (auto [T, H, bsz, qgrp] : { std::tuple<int,int,int,int>{16, 5120, 16, 128},
-                                    std::tuple<int,int,int,int>{64, 512, 16, 128},
-                                    std::tuple<int,int,int,int>{65, 512, 4, 256} }) {
-        const int NG = H / 16, dpitch = 2 * 4 * NG, nkb = H / qgrp;
-        std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch), base(4 * H), h2((size_t)T * H);
-        for (auto& v : x) v = f2bf(rndf(-1.2f, 1.2f));
-        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
-        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
-        ref_dflash_conv(x.data(), delta.data(), base.data(), h2.data(), T, H, dpitch, NG, bsz);
-
-        std::vector<int8_t> ref_q((size_t)T * H, 0);
-        std::vector<float> ref_s((size_t)T * nkb, 0.0f);
-        const int sub_n = qgrp / 128;
-        for (int t = 0; t < T; ++t) {
-            for (int kb = 0; kb < nkb; ++kb) {
-                float rot[256];
-                float mx = 0.0f;
-                for (int sub = 0; sub < sub_n; ++sub) {
-                    const int c0 = (kb * sub_n + sub) * 128;
-                    for (int j = 0; j < 128; ++j) rot[sub * 128 + j] = bf2f(h2[(size_t)t * H + c0 + j]);
-                    ref_fwht128(rot + sub * 128);
-                    for (int j = 0; j < 128; ++j) mx = std::max(mx, std::fabs(rot[sub * 128 + j]));
-                }
-                const float sc = mx > 0.0f ? mx * (1.0f / 127.0f) : 1.0f;
-                ref_s[(size_t)t * nkb + kb] = sc;
-                const float inv = 1.0f / sc;
-                for (int j = 0; j < qgrp; ++j) {
-                    const float cl = std::min(std::max(rot[j] * inv, -127.0f), 127.0f);
-                    ref_q[(size_t)t * H + kb * qgrp + j] = (int8_t)(int)std::rintf(cl);
-                }
-            }
-        }
-
-        DevBuf<uint16_t> d_x(x), d_d(delta), d_b(base);
-        DevBuf<int8_t> d_q0((size_t)T * H), d_q1((size_t)T * H);
-        DevBuf<float> d_s0((size_t)T * nkb), d_s1((size_t)T * nkb);
-        for (int ch : { 0, 1 }) {
-            RadTensor ts[5] = {
-                mk_t(d_x.ptr, RAD_BF16, { T, H }),
-                mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
-                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-                mk_t(ch ? d_q1.ptr : d_q0.ptr, RAD_I8, { T, H }),
-                mk_t(ch ? d_s1.ptr : d_s0.ptr, RAD_F32, { T, nkb }),
-            };
-            RadParam ps[] = {
-                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
-                RAD_INT("group", qgrp), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
-            };
-            RadArgs a{ ts, 5, ps, 9, nullptr, 0 };
-            check(pk.dflash_conv_had_quant_i8g->launch(&a, nullptr) == RAD_OK,
-                  "dflash_conv_had_quant_i8g launch ok");
-        }
-        HIPCHECK(hipDeviceSynchronize());
-        const auto q0 = d_q0.to_host(), q1 = d_q1.to_host();
-        const auto s0 = d_s0.to_host(), s1 = d_s1.to_host();
-        check(q0 == q1 && s0 == s1, "dflash_conv_had_quant_i8g chain=0 == chain=1 bit-exact");
-        int q_bad = 0;
-        float s_err = 0.0f;
-        for (size_t i = 0; i < ref_q.size(); ++i)
-            if (std::abs((int)q0[i] - (int)ref_q[i]) > 1) ++q_bad;
-        for (size_t i = 0; i < ref_s.size(); ++i)
-            s_err = std::max(s_err, std::fabs(s0[i] - ref_s[i]) / std::max(ref_s[i], 1e-6f));
-        check(q_bad == 0 && s_err < 1e-5f, "dflash_conv_had_quant_i8g matches host ref");
-        std::printf("  ok dflash_conv_had_quant_i8g T=%d H=%d bsz=%d qgrp=%d q_bad=%d s_err=%g\n",
-                    T, H, bsz, qgrp, q_bad, s_err);
-    }
-
-    /* 2. dflash_conv_quant_fp8: T=16, 64 (chained), 65 (unchained), plus zero-row scale==1.0f check. */
+    /* 1. dflash_conv_quant_fp8: T=16, 64 (chained), 65 (unchained), plus zero-row scale==1.0f check. */
     for (auto [T, H, bsz] : { std::tuple<int,int,int>{16, 5120, 16},
                               std::tuple<int,int,int>{64, 512, 16},
                               std::tuple<int,int,int>{65, 512, 4} }) {
@@ -852,85 +763,12 @@ void test_dflash_conv_fused_suite(const PluginKernels& pk) {
                     T, H, bsz, fp8_bad);
     }
 
-    /* 3. dflash_conv_add_rmsnorm: THR 1024/512/256 (T=16, 64, 65, 128), f32 & bf16 gain, finish slice. */
-    for (auto [T, H, bsz, wf32] : { std::tuple<int,int,int,bool>{16, 5120, 16, true},
-                                    std::tuple<int,int,int,bool>{64, 512, 16, false},
-                                    std::tuple<int,int,int,bool>{65, 512, 16, true},
-                                    std::tuple<int,int,int,bool>{128, 512, 4, true} }) {
-        const int NG = H / 16, dpitch = 2 * 4 * NG, half = 4 * NG;
-        const float eps = 1e-6f, wadd = wf32 ? 0.0f : 1.0f, mult = wf32 ? 1.0f : 0.5f;
-        std::vector<uint16_t> src((size_t)T * H), delta((size_t)T * dpitch), base(4 * H),
-                              x_in((size_t)T * H), h2((size_t)T * H),
-                              ref_x((size_t)T * H), ref_y((size_t)T * H);
-        std::vector<float> wf(H);
-        std::vector<uint16_t> wb(H);
-        for (auto& v : src) v = f2bf(rndf(-1.0f, 1.0f));
-        for (auto& v : delta) v = f2bf(rndf(-0.25f, 0.25f));
-        for (auto& v : base) v = f2bf(rndf(-0.5f, 0.5f));
-        for (auto& v : x_in) v = f2bf(rndf(-1.0f, 1.0f));
-        for (int i = 0; i < H; ++i) {
-            wf[i] = rndf(0.5f, 1.5f);
-            wb[i] = f2bf(wf[i]);
-        }
-        ref_dflash_conv(src.data(), delta.data() + half, base.data(), h2.data(), T, H, dpitch, NG, bsz);
-        for (int t = 0; t < T; ++t) {
-            double ss = 0.0;
-            for (int i = 0; i < H; ++i) {
-                const uint16_t xn = f2bf(bf2f(x_in[(size_t)t * H + i]) + bf2f(h2[(size_t)t * H + i]));
-                ref_x[(size_t)t * H + i] = xn;
-                const float fv = bf2f(xn);
-                ss += (double)fv * (double)fv;
-            }
-            const float inv_rms = 1.0f / std::sqrt((float)(ss / (double)H) + eps);
-            for (int i = 0; i < H; ++i) {
-                const float gw = wf32 ? wf[i] : bf2f(wb[i]);
-                ref_y[(size_t)t * H + i] =
-                    f2bf(bf2f(ref_x[(size_t)t * H + i]) * inv_rms * (gw + wadd) * mult);
-            }
-        }
-
-        DevBuf<uint16_t> d_src(src), d_d(delta), d_b(base);
-        DevBuf<uint16_t> d_x0(x_in), d_x1(x_in), d_y0((size_t)T * H), d_y1((size_t)T * H);
-        DevBuf<float> d_wf(wf);
-        DevBuf<uint16_t> d_wb(wb);
-        for (int ch : { 0, 1 }) {
-            RadTensor ts[6] = {
-                mk_t(d_src.ptr, RAD_BF16, { T, H }),
-                mk_t_pitch2(d_d.ptr + half, RAD_BF16, T, 4 * NG, dpitch),
-                mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-                mk_t(ch ? d_x1.ptr : d_x0.ptr, RAD_BF16, { T, H }),
-                wf32 ? mk_t(d_wf.ptr, RAD_F32, { H }) : mk_t(d_wb.ptr, RAD_BF16, { H }),
-                mk_t(ch ? d_y1.ptr : d_y0.ptr, RAD_BF16, { T, H }),
-            };
-            RadParam ps[] = {
-                RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-                RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", bsz),
-                RAD_F64("eps", eps), RAD_STR("dtype", "bf16"),
-                RAD_F64("wadd", wadd), RAD_F64("mult", mult), RAD_INT("chain", ch),
-            };
-            RadArgs a{ ts, 6, ps, 11, nullptr, 0 };
-            check(pk.dflash_conv_add_rmsnorm->launch(&a, nullptr) == RAD_OK,
-                  "dflash_conv_add_rmsnorm launch ok");
-        }
-        HIPCHECK(hipDeviceSynchronize());
-        const auto x0 = d_x0.to_host(), x1 = d_x1.to_host();
-        const auto y0 = d_y0.to_host(), y1 = d_y1.to_host();
-        check(x0 == x1 && y0 == y1, "dflash_conv_add_rmsnorm chain=0 == chain=1 bit-exact");
-        check(x0 == ref_x, "dflash_conv_add_rmsnorm residual x bit-exact");
-        int32_t max_ulp = 0;
-        for (size_t i = 0; i < ref_y.size(); ++i)
-            max_ulp = std::max(max_ulp, bf16_ulp_diff_u(y0[i], ref_y[i]));
-        check(max_ulp <= 1, "dflash_conv_add_rmsnorm y matches host FP32 ref within 1 ULP");
-        std::printf("  ok dflash_conv_add_rmsnorm T=%d H=%d bsz=%d wf32=%d max_ulp=%d\n",
-                    T, H, bsz, (int)wf32, max_ulp);
-    }
-
-    /* 4. Launch-shim refusals for fused DFlash2 kernels. */
+    /* 2. Launch-shim refusals for dflash_conv_quant_fp8. */
     {
         const int T = 4, H = 256, NG = H / 16, dpitch = 2 * 4 * NG;
-        DevBuf<uint16_t> d_x((size_t)T * H), d_d((size_t)T * dpitch), d_b(4 * H), d_y((size_t)T * H);
+        DevBuf<uint16_t> d_x((size_t)T * H), d_d((size_t)T * dpitch), d_b(4 * H);
         DevBuf<uint8_t> d_q((size_t)T * H);
-        DevBuf<float> d_s((size_t)T * (H / 128)), d_w(H);
+        DevBuf<float> d_s((size_t)T * (H / 128));
 
         /* dflash_conv_quant_fp8 refuses group=256 and wrong q dtype. */
         RadTensor ts_fp8[5] = {
@@ -957,24 +795,6 @@ void test_dflash_conv_fused_suite(const PluginKernels& pk) {
         RadArgs a_dt{ ts_fp8, 5, ps_ok, 8, nullptr, 0 };
         check(pk.dflash_conv_quant_fp8->launch(&a_dt, nullptr) == RAD_E_DTYPE,
               "dflash_conv_quant_fp8 i8 q dtype refused");
-
-        /* dflash_conv_add_rmsnorm refuses aliasing src==x or x==y. */
-        RadTensor ts_an[6] = {
-            mk_t(d_x.ptr, RAD_BF16, { T, H }),
-            mk_t_pitch2(d_d.ptr, RAD_BF16, T, 4 * NG, dpitch),
-            mk_t(d_b.ptr, RAD_BF16, { 4, H }),
-            mk_t(d_x.ptr, RAD_BF16, { T, H }),
-            mk_t(d_w.ptr, RAD_F32, { H }),
-            mk_t(d_y.ptr, RAD_BF16, { T, H }),
-        };
-        RadParam ps_an[] = {
-            RAD_INT("T", T), RAD_INT("hidden_size", H), RAD_INT("taps", 4),
-            RAD_INT("group_size", 16), RAD_INT("NG", NG), RAD_INT("block_size", 16),
-            RAD_F64("eps", 1e-6), RAD_STR("dtype", "bf16"),
-        };
-        RadArgs a_an{ ts_an, 6, ps_an, 8, nullptr, 0 };
-        check(pk.dflash_conv_add_rmsnorm->launch(&a_an, nullptr) == RAD_E_INVAL,
-              "dflash_conv_add_rmsnorm src==x alias refused");
     }
 }
 
