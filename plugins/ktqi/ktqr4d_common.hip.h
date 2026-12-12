@@ -583,11 +583,11 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           else
             st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
         } else if constexpr (ACC_OUT) {
-          if (live && slot >= 0) {
+          if (live && slot >= 0 && (uint32_t)slot < (uint32_t)M_tok * (uint32_t)p.top_k) {
             const uint32_t tok = inv_k
                 ? (uint32_t)min((uint32_t)__umulhi((uint32_t)slot, inv_k), (uint32_t)(M_tok - 1))
-                : (uint32_t)min(slot, M_tok - 1);
-            const uint32_t kj = (uint32_t)slot - tok * (uint32_t)p.top_k;
+                : (uint32_t)min((uint32_t)slot, (uint32_t)(M_tok - 1));
+            const uint32_t kj = min((uint32_t)slot - tok * (uint32_t)p.top_k, (uint32_t)(p.top_k - 1));
             const float ew_v = ew_f32
                 ? ((const float*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj]
                 : __builtin_bit_cast(float, (unsigned)((const uint16_t*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj] << 16);
@@ -614,6 +614,16 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
               }
             }
           }
+        } else if constexpr (__is_same(G, Ktqr4dGemm)) {
+          /* MoE down output y is always BF16 (d->y_dt == 0, yr16 == 0); eliding dead f16/f32/yr16
+           * branches trims 142K instructions across ktqi.so, and bitwise masking preserves +0x0000 on !live. */
+          const unsigned live_m = live ? 0xFFFFFFFFu : 0u;
+          v4u out;
+#pragma unroll
+          for (int q = 0; q < 4; q++)
+            out[q] = (((unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
+                       ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)) & live_m);
+          st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
         if (p.y_dt == 2) {  // the dense GEMM's f16 y
