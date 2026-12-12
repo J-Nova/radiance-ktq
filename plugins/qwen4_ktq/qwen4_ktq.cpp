@@ -1601,6 +1601,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.b_inj    = decl_b(b, nm.f("hc_inj"),    g.act_dtype, {T, m.hccfg.hc});
     m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   g.act_dtype, {T, m.hccfg.hc});
+    if (m.b_inj)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
+    if (m.b_inj2) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
     if (m.pipe.is_last_stage()) {
         m.b_hout = decl_b(b, nm.f("hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         if (!m.b_hout) return RAD_E_INVAL;
@@ -2096,7 +2098,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 gs.sg = lay.mlp.w.sgate;
             }
             gs.top_k = lay.mlp.c.top_k;
-            gs.rows  = lay.mlp.c.rows;
+            gs.rows  = (g.world > 1 && lay.mlp.op_dn_gather)
+                         ? std::min<int64_t>(lay.mlp.c.rows, lay.mlp.dng_min_rows - 1)
+                         : lay.mlp.c.rows;
             RAD_ARCH_TRY(lay.hc_ffn.declare_gather(b, gs));
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;

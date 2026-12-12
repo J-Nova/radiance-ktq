@@ -1266,7 +1266,7 @@ void test_ab() {
         assert(ab2 && ab2->d.shape[1] == 128);   /* the full a | b | padding on every rank */
         int nar = 0;
         for (const auto& o : b2.ops) if (o.op == "all_reduce" && o.resolved) ++nar;
-        assert(nar == 9);   /* 3 GDN out + 1 attention o + 4 MLP down, plus the row-sharded bf16 embed (this test's table) */
+        assert(nar == 17);   /* 9 unsplit (3 GDN + 1 attn + 4 MLP + 1 embed) + 8 pipelined overlap all-reduces */
         for (int rank : { 0, 1 }) {
             RadBuildCtx ctxr = make_ctx(rank, 2, 4096, 262144);
             RadBuilder br{};
