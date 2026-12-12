@@ -14,20 +14,20 @@ Legend:
 | Tensor Parallelism | `--tp 1\|2\|4\|8` | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1..8) |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock) | YES | YES | YES | YES | YES |
-| ABI 50 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | Opt (`RADIANCE_DS41_CHAIN`) |
+| ABI 50 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/i8` |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A | N/A |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A |
 | Lossy TP Wire (`wht6`) | `--tp-wire wht6` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Control Vectors | `control_vector_ok` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
-| GDN / SSM F16 State | `state_f16_ok` | YES | YES | YES | N/A | N/A | N/A | N/A | N/A | N/A |
+| GDN / SSM F16 State | `state_f16_ok` | YES | YES | YES | N/A | YES | N/A | N/A | N/A | N/A |
 | Weight Prefetch Control | `--weight-prefetch` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Native Speculation | `draft_depth` | YES | YES | MTP / DFlash2 | YES | YES | YES | DFly2 | DFlash2 | DSpark (`mxfp4a8`) |
 | Coupled Draft Sampling | `--draft-coupling on` | MTP/DF2 | MTP/DF2 | MTP/DF2 | DF2 | YES | N/A | YES | YES (<=15) | YES |
 | Short-Block Drafting | `--draft-short-from` | YES | YES | DFlash2 | YES | N/A | N/A | YES | YES | N/A |
 | Tree Verification | `tree_pays`, `--draft-tree` | YES | Opt-in (`0`) | N/A | YES | N/A | N/A | N/A | N/A | N/A |
-| KTQ Rerank (TP2/TP4) | `ktqi_rerank` (`vocab_off`) | YES | YES | DFlash2 | N/A | N/A | N/A | N/A | YES | N/A |
+| KTQ Rerank (TP2/TP4) | `ktqi_rerank` (`vocab_off`) | YES | YES | DFlash2 | DFlash2 | N/A | N/A | N/A | YES | N/A |
 | Disk N-gram / Engram | `--ngram-placement disk` | N/A | N/A | YES (PLE) | N/A | N/A | N/A | YES | N/A | YES (Engram) |
 | Multimodal Towers | `max_enc_patches` / audio | ViT BF16 | ViT BF16 | ViT BF16 | ViT + Audio | ViT BF16 | RADIO | ViT BF16 | N/A | ViT BF16 |
 | Runtime LoRA on `ktqi` | `--lora` (`core/lora`) | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE |
@@ -48,7 +48,7 @@ Notes:
 | `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`) | YES | Width-sharded TP and EP, `relu2` ungated up, deterministic int32 `down_gather`, 4-class `_mod4` ETP, smooth decode K-split, ABI 50 `plugin-options:`, `SideOps`, optional protected BF16 outlier experts. |
 | ABI 50 Kernel Chaining (`rad_kernel_chain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all 6 HIP kernel plugins. |
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
-| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (2 ops, optional on `v2.9.0` where stock `libr4d` includes BF16 WMMA MLA expand). |
+| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, BF16 WMMA HC Form G/S + Wave32 WMMA `qsa_score_h16`, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (1 op, chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.9.0`). |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.9.0`)
 

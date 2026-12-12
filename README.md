@@ -50,7 +50,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | **1 (Flagship)** | **Qwen 4 MoE** | `Qwen/Qwen4-35B-A3B` (TP1/2/4, DFlash2, MTP, RAM PLE, BF16 Vision/Video) | `qwen4_ktq`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `ktqi` |
 | **1 (Flagship)** | **Qwen 3.8 Dense / Ornith 9B** | [qwen3.8-27b](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [ornith-1.5-9b](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5-3.8 dense | `qwen35_ktq`, `ktqi` |
 | **1 (Flagship)** | **Gemma 4 Dense / Edge** | [gemma4-31b](https://huggingface.co/keptn/gemma4-31b-exl3), [gemma4-12b](https://huggingface.co/keptn/gemma4-12b-exl3), Gemma 4 E4B, [nemotron-3.5-bolt-e4b](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | `gemma4_ktq`, `ktqi` |
-| **2 (Second Lane)** | **Ling / Bailing MoE** | [ling-3.0-flash-sante](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3), Ling 3.1 Air VL, Ling 3.2 (KDA + MLA + MTP, Vision) | `bailing_ktq`, `ktqi` |
+| **2 (Second Lane)** | **Ling / Bailing MoE** | [ling-3.0-flash-sante](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3), Ling 3.1 Air VL, Ling 3.2 (KDA + MLA + MTP, Vision) | `bailing_ktq`, `libr4d_bailing`, `ktqi` |
 | **2 (Second Lane)** | **Gemma 4 MoE / MedGemma 2 / E2B** | [gemma-4-26b-a4b](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3), MedGemma 2 (`26B-A4B`, `E4B`), Gemma 4 `E2B` | `gemma4_ktq`, `ktqi` |
 | **3 (Good Support)** | **Ricursive / Ripple 65B** | `ricursiveAI/Ripple-65B-Preview` (TP2/TP4, DFlash2) | `ricursive_ktq`, `libr4d_ricursive`, `ktqi` |
 | **4 -> 3 (WIP)** | **Tencent Hy4-flash** | [hy4-flash](https://huggingface.co/keptn/hy4-flash-exl3) (Engram, DFly2, BF16 Vision/Video) | `hyv4flash`, `libr4d_hy4flash`, `ktqi` |
@@ -68,7 +68,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/ktqi.so`](plugins/ktqi/README.md) | RDNA 4 (`gfx12`) KTQ dense, MoE, activation quantizer, rerank, and embedding kernels | Tier 1 |
 | [`kernels/libr4d_qwen4_prefill.so`](plugins/libr4d_qwen4_prefill/README.md) | RDNA 4 zero-LDS paired/quad-row sparse QSA prefill kernel for Qwen 4 | Tier 1 |
 | [`kernels/libr4d_qwen4moe.so`](plugins/libr4d_qwen4moe/README.md) | Qwen 4 delta kernels (16-head `qsa_score` and chained BF16 HyperConn junctions) | Tier 1 / 4 |
-| [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (optional on `v2.9.0`; stock `libr4d` includes BF16 WMMA MLA expand) | Tier 2 |
+| [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.9.0`) | Tier 2 |
 | [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 3 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 4 -> 3 |
 | [`quantizers/ktqquant.so`](plugins/ktqquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
