@@ -190,9 +190,9 @@ void test_multirate_ktq_cohorts_and_router_order() {
             const RadOperand& ogu = gu_ops[ci]->opd[(size_t)pgu->offset];
             const RadOperand& odn = dn_ops[ci]->opd[(size_t)pdn->offset];
             assert(ogu.kind == RAD_OPK_BUF && ogu.handle == w.eoff);
-            assert(ogu.offset == want_base[ci] * 4 && ogu.rows == want_len[ci] + 1);
+            assert(ogu.offset == want_base[ci] && ogu.rows == want_len[ci] + 1);
             assert(odn.kind == RAD_OPK_BUF && odn.handle == w.eoff);
-            assert(odn.offset == want_base[ci] * 4 && odn.rows == want_len[ci] + 1);
+            assert(odn.offset == want_base[ci] && odn.rows == want_len[ci] + 1);
         }
 
         assert(rad_fake::report_lint(rad_fake::lint_step(b, { &ctx })) == 0);
