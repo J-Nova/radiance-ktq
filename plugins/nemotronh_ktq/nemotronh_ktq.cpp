@@ -165,11 +165,8 @@ struct MambaKTQ {
     }
 
     int64_t pf_out_bytes() const {
-        if (g.n_embd <= 0 || W <= 0) return 0;
-        const int64_t raw = wt_out.is_ktq
-            ? (g.n_embd / 16) * ktqi_row_words(W, wt_out.bits) * 4
-            : g.n_embd * W * 2;
-        return std::min<int64_t>(kMambaOutPrefetchBytes, raw);
+        if (wt_out.is_ktq || g.n_embd <= 0 || W <= 0) return 0;
+        return wt_out.pf_bytes(kMambaOutPrefetchBytes);
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& s, int l,
@@ -1488,9 +1485,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return false;
     };
     auto is_steered = [&](int l) -> bool {
-        return m.b_proj_on && ctx->cvec && ctx->cvec->dir && ctx->cvec->scales &&
-               l > 0 && l < ctx->cvec->n_layers && l < g.n_layer &&
-               ctx->cvec->scales[(size_t)l] != 0.0f;
+        return m.b_proj_on && l < g.n_layer && HcProject::layer_active(ctx->cvec, l);
     };
 
     m.layers.resize((size_t)s.n_layer);
@@ -1530,10 +1525,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
     }
 
+    /* Skip KTQ weights: ktqi decode streams w_codes via nontemporal loads (KTQR4D_NT=1) that
+     * bypass RDNA 4's 64 MB MALL, so temporal prefetch wastes HBM bandwidth and evicts live KV. */
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int l = 0; l < (int)m.layers.size(); ++l) {
             Layer& lay = m.layers[(size_t)l];
-            if (lay.kind == kMamba) {
+            if (lay.kind == kMamba && !lay.mamba.wt_out.is_ktq) {
                 const int64_t pf_bytes = lay.mamba.pf_out_bytes();
                 if (pf_bytes > 0) {
                     lay.mamba.op_pf_out = decl_prefetch(b, lay.mamba.wt_out.pf_weight(), pf_bytes);
@@ -1548,17 +1545,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       : nx.kind == kAttn  ? &nx.attn.wt_q
                                           : &nx.moe.wt_fc1;
             }
-            const rad_weight nx_w = nx_wt->pf_weight();
-            const int64_t nx_bytes = nx_wt->pf_bytes(kPrefetchBytes);
-            if (lay.kind == kMamba) {
-                lay.mamba.pf_w  = nx_w;
-                lay.mamba.op_pf = decl_prefetch(b, nx_w, nx_bytes);
-            } else if (lay.kind == kAttn) {
-                lay.attn.pf_w  = nx_w;
-                lay.attn.op_pf = decl_prefetch(b, nx_w, nx_bytes);
-            } else {
-                lay.moe.pf_w  = nx_w;
-                lay.moe.op_pf = decl_prefetch(b, nx_w, nx_bytes);
+            if (!nx_wt->is_ktq) {
+                const rad_weight nx_w = nx_wt->pf_weight();
+                const int64_t nx_bytes = nx_wt->pf_bytes(kPrefetchBytes);
+                if (lay.kind == kMamba) {
+                    lay.mamba.pf_w  = nx_w;
+                    lay.mamba.op_pf = decl_prefetch(b, nx_w, nx_bytes);
+                } else if (lay.kind == kAttn) {
+                    lay.attn.pf_w  = nx_w;
+                    lay.attn.op_pf = decl_prefetch(b, nx_w, nx_bytes);
+                } else {
+                    lay.moe.pf_w  = nx_w;
+                    lay.moe.op_pf = decl_prefetch(b, nx_w, nx_bytes);
+                }
             }
         }
     }

@@ -400,8 +400,8 @@ void test_probe_and_puzzle_88_tp() {
             }
             assert(moe_up_cnt == 40 && moe_dn_cnt == 40);
             if (world > 1) {
-                assert(pf_cnt == 88);
-                assert(pf_clamped >= 48); /* 40 wt_fc1 + 8 wt_q (and wt_in_z at TP2/4) are < 12 MiB */
+                /* All-KTQ container skips temporal prefetch on nontemporal KTQ w_codes. */
+                assert(pf_cnt == 0);
             }
             assert(aq_attn == 8);
             assert(aq_mamba == 80);
@@ -944,6 +944,47 @@ void test_control_vector() {
         if (b.ops[(size_t)call.op - 1].op == "hc_project") ++issued_proj_off;
     }
     assert(issued_proj_off == 0);
+
+    /* CAST v3 per-token multi-gate control vector (cv.dir == nullptr, cv.scales == nullptr) on TP2:
+     * HcProject::layer_active marks tgate_gate_layer (1) and [tgate_first..tgate_last] (2) active so
+     * layers 2 and 3 declare un-deferred norms/adds instead of skipping steering via ar_rmsnorm. */
+    {
+        std::vector<float> tg_tbl((size_t)(2 * n_embd), 0.25f);
+        std::vector<float> tg_cfg(5, 0.5f);
+        std::vector<float> tg_dir((size_t)n_embd, 0.125f);
+        RadControlVector cv_tg{};
+        cv_tg.n_layers = n_layers;
+        cv_tg.n_embd = n_embd;
+        cv_tg.tgate_n_gates = 1;
+        cv_tg.tgate_gate_layer = 1;
+        cv_tg.tgate_first = 2;
+        cv_tg.tgate_last = 2;
+        cv_tg.tgate_scale = 0.5f;
+        cv_tg.tgate_tbl = tg_tbl.data();
+        cv_tg.tgate_cfg = tg_cfg.data();
+        cv_tg.tgate_dir = tg_dir.data();
+
+        RadBuilder btg{};
+        RadBuildCtx ctxtg = make_ctx(0, 2, 64, 0);
+        ctxtg.cvec = &cv_tg;
+        assert(nemotronh_ktq::declare(&btg, m, &ctxtg) == RAD_OK);
+        assert(rad_fake::count_op(btg, "hc_token_gate_eval") == 1);
+        assert(rad_fake::count_op(btg, "hc_token_gate_add") == 1);
+        assert(nemotronh_ktq::g_models[0]->layers[2].mamba.op_arn == 0 &&
+               nemotronh_ktq::g_models[0]->layers[2].attn.op_arn == 0 &&
+               nemotronh_ktq::g_models[0]->layers[2].moe.op_arn == 0);
+        assert(nemotronh_ktq::g_models[0]->layers[3].mamba.op_arn == 0 &&
+               nemotronh_ktq::g_models[0]->layers[3].attn.op_arn == 0 &&
+               nemotronh_ktq::g_models[0]->layers[3].moe.op_arn == 0);
+
+        auto ktg = rad_fake::kit(btg, { 2 }, {});
+        ktg->b.control_vector = 1;
+        auto vtg = rad_fake::run_passes(btg, nemotronh_ktq::step, { ktg.get() }, 0, 2);
+        CHECK_PASSES(btg, vtg);
+        const auto opstg = rad_fake::issued_ops(btg, *vtg[0]);
+        assert(rad_fake::count_issued(opstg, "hc_token_gate_eval") == 1);
+        assert(rad_fake::count_issued(opstg, "hc_token_gate_add") == 1);
+    }
 }
 
 void test_prefetch_beside_and_draft_coupling() {
@@ -964,13 +1005,37 @@ void test_prefetch_beside_and_draft_coupling() {
         assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == 0);
     }
 
-    /* TP2 with prefetch declared: 88 next-layer trunk prefetch ops + 40 Mamba-2 op_pf_out
-     * prefetches (clamped <= 8 MiB), plus dc.prefetch = 12 MiB. */
+    /* TP2 all-KTQ container: skips temporal prefetch on nontemporal KTQ w_codes (0 trunk/Mamba
+     * prefetches), while keeping dc.prefetch = 12 MiB for BF16/FP8 drafter layers. With a BF16
+     * output.weight on a KTQ trunk, only layer 87's output.weight prefetch is declared. */
+    {
+        RadBuilder b_ktq{};
+        RadBuildCtx ctx_ktq = make_ctx(0, 2, 512, 7);
+        assert(nemotronh_ktq::declare(&b_ktq, m, &ctx_ktq) == RAD_OK);
+        assert(rad_fake::count_op(b_ktq, "prefetch") == 0);
+        assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == nemotronh_ktq::kPrefetchBytes);
+
+        reg_bolt_ktqi(mb_seed, kHeadBf16, kSharedKtq);
+        MetaBuild mb_bh;
+        RadModelMeta* m_bh = mb_bh.finish(true, false, true);
+        RadBuilder b_bh{};
+        assert(nemotronh_ktq::declare(&b_bh, m_bh, &ctx_ktq) == RAD_OK);
+        assert(rad_fake::count_op(b_bh, "prefetch") == 1);
+    }
+
+    /* TP2 with non-KTQ (BF16) dense trunk + head (routed experts remain KTQ):
+     * 88 next-layer trunk prefetch ops + 40 Mamba-2 op_pf_out prefetches (clamped <= 8 MiB),
+     * plus dc.prefetch = 12 MiB. */
+    V3_MAP.clear();
+    MetaBuild mb_bf16;
+    RadModelMeta* m_bf16 = mb_bf16.finish(true, false, false);
     {
         RadBuilder bp{};
         RadBuildCtx ctxp = make_ctx(0, 2, 512, 7);
         ctxp.max_seqs = 40;
-        assert(nemotronh_ktq::declare(&bp, m, &ctxp) == RAD_OK);
+        ctxp.tp_wire_lossy = 1;
+        ctxp.tp_wire_min_bytes = 96 * 1024;
+        assert(nemotronh_ktq::declare(&bp, m_bf16, &ctxp) == RAD_OK);
         assert(rad_fake::count_op(bp, "prefetch") == 88 + 40);
         assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == nemotronh_ktq::kPrefetchBytes);
 
@@ -988,6 +1053,7 @@ void test_prefetch_beside_and_draft_coupling() {
             assert(bytes > 0 && bytes <= nemotronh_ktq::kMambaOutPrefetchBytes);
         }
         assert(pf_next.size() == 88);
+        int pf_clamped = 0;
         for (size_t l = 0; l < 88; ++l) {
             const RecOp* o = pf_next[l];
             const auto& mod = *nemotronh_ktq::g_models[0];
@@ -1000,33 +1066,35 @@ void test_prefetch_beside_and_draft_coupling() {
             }
             const int64_t want_bytes = nx_wt->pf_bytes(nemotronh_ktq::kPrefetchBytes);
             assert(rad_fake::pint(o, "bytes") == want_bytes);
+            if (want_bytes < nemotronh_ktq::kPrefetchBytes) ++pf_clamped;
             assert(o->w.size() == 1);
             const std::string& wname = bp.weights[(size_t)o->w[0] - 1].name;
             if (l + 1 < 88) {
-                const std::string& nxk = mb.kinds[l + 1];
+                const std::string& nxk = mb_bf16.kinds[l + 1];
                 const std::string expect =
-                    nxk == "mamba"     ? ("blk." + std::to_string(l + 1) + ".ssm_in_z.weight.record")
-                  : nxk == "attention" ? ("blk." + std::to_string(l + 1) + ".attn_q.weight.record")
-                                       : ("blk." + std::to_string(l + 1) + ".ffn_latent_in.weight.record");
+                    nxk == "mamba"     ? ("blk." + std::to_string(l + 1) + ".ssm_in_z.weight")
+                  : nxk == "attention" ? ("blk." + std::to_string(l + 1) + ".attn_q.weight")
+                                       : ("blk." + std::to_string(l + 1) + ".ffn_latent_in.weight");
                 assert(wname == expect);
             } else {
-                assert(wname == "output.weight.record");
+                assert(wname == "output.weight");
             }
         }
+        assert(pf_clamped >= 48);
 
         /* Decode (n_tok <= 32, D <= 4):
-         * - T = 2 and T = 8: a8g128 AQ is inactive (xb is T=1 only, int8_verify starts at T=17),
-         *   so 83 non-tapped layers fold op_ar into ar_rmsnorm (skipping op_pf) while 5 tapped
-         *   layers (5, 19, 33, 47, 61) issue op_pf + 40 Mamba-2 op_pf_out = 45 prefetches.
-         * - T = 32: int8_verify AQ is active on layers 0..86 (87 op_pf + 40 op_pf_out = 127;
-         *   layer 87 folds into op_final_arn). */
+         * - T = 2 and T = 8 (< 96 KiB exact wire): 83 non-tapped layers fold op_ar into ar_rmsnorm
+         *   (skipping op_pf) while 5 tapped layers (5, 19, 33, 47, 61) issue op_pf + 40 Mamba-2
+         *   op_pf_out = 45 prefetches.
+         * - T = 32 (>= 96 KiB lossy wire): ar_wire_is_exact is false on all 88 layers, so all
+         *   88 op_pf + 40 Mamba-2 op_pf_out = 128 prefetches run. */
         auto k_dec = rad_fake::kit(bp, { 1, 1 }, {});
         auto k_ver = rad_fake::kit(bp, { 8 }, {});
         auto k_dec32 = rad_fake::kit(bp, std::vector<int>(4, 8), {});
         const std::pair<const rad_fake::Kit*, int> dec_cases[] = {
             { k_dec.get(), 45 },
             { k_ver.get(), 45 },
-            { k_dec32.get(), 127 },
+            { k_dec32.get(), 128 },
         };
         for (const auto& dc : dec_cases) {
             const auto* k = dc.first;
@@ -1057,12 +1125,12 @@ void test_prefetch_beside_and_draft_coupling() {
             assert(pf1 == want && lane0_pf == want && v1[0]->joins.empty());
         }
 
-        /* Decode with D = 5 (> 4) and n_tok = 32 (<= 32): op_pf_out is skipped, 87 next-layer run. */
+        /* Decode with D = 5 (> 4) and n_tok = 32 (<= 32): op_pf_out is skipped, 88 next-layer run. */
         {
             auto k_d5 = rad_fake::kit(bp, { 8, 6, 6, 6, 6 }, {});
             auto vd5 = rad_fake::run_passes(bp, nemotronh_ktq::step, { k_d5.get() }, 0, 2);
             CHECK_PASSES(bp, vd5);
-            assert(rad_fake::count_issued(rad_fake::issued_ops(bp, *vd5[0]), "prefetch") == 87);
+            assert(rad_fake::count_issued(rad_fake::issued_ops(bp, *vd5[0]), "prefetch") == 88);
         }
 
         /* Decode with n_tok == 33 (> 32), prefill with n_tok == 16, and mixed with n_tok == 9:
@@ -1082,7 +1150,7 @@ void test_prefetch_beside_and_draft_coupling() {
         RadBuilder bund{};
         bund.undeclared.insert("prefetch");
         RadBuildCtx ctxu = make_ctx(0, 2, 512, 7);
-        assert(nemotronh_ktq::declare(&bund, m, &ctxu) == RAD_OK);
+        assert(nemotronh_ktq::declare(&bund, m_bf16, &ctxu) == RAD_OK);
         assert(rad_fake::count_op(bund, "prefetch") == 0);
     }
 
@@ -1091,10 +1159,11 @@ void test_prefetch_beside_and_draft_coupling() {
         RadBuilder boff{};
         RadBuildCtx ctxoff = make_ctx(0, 2, 512, 7);
         ctxoff.weight_prefetch_off = 1;
-        assert(nemotronh_ktq::declare(&boff, m, &ctxoff) == RAD_OK);
+        assert(nemotronh_ktq::declare(&boff, m_bf16, &ctxoff) == RAD_OK);
         assert(rad_fake::count_op(boff, "prefetch") == 0);
         assert(nemotronh_ktq::g_models[0]->df.cfg.prefetch == 0);
     }
+    reg_bolt_ktqi(mb_seed, kHeadKtqR16, kSharedKtq);
 
     /* --draft-coupling on: refused cleanly with RAD_E_UNSUPPORTED when speculating, allowed when
      * max_spec == 0. */
