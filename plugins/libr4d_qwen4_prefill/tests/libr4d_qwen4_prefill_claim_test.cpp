@@ -54,10 +54,10 @@ void claims(const std::string& so) {
         for (int i = 0; i < kc_fn(); ++i) {
             const RadKernelInfo* k = ka_fn(i);
             check(k != nullptr && k->name != nullptr && k->launch != nullptr &&
-                  k->scratch != nullptr && k->opd_shape != nullptr,
-                  "kernel row valid with launch, scratch, opd_shape");
+                  k->scratch != nullptr && k->opd_shape != nullptr && k->replaces != nullptr,
+                  "kernel row valid with launch, scratch, opd_shape, replaces");
             if (!k || !k->name) continue;
-            check(chn_fn(i) == 0, "rad_kernel_chain == 0");
+            check(chn_fn(i) == 2, "rad_kernel_chain == 2");
             check(conc_fn(i) == 1, "rad_kernel_concurrent == 1");
             check(coll_fn(i) == 0, "rad_kernel_collective == 0");
             check(k->priority == 250, "priority == 250");
@@ -71,6 +71,22 @@ void claims(const std::string& so) {
                 const int64_t sb = k->scratch(&a);
                 check(sb > 0 && sb <= 18LL * 1024LL * 1024LL,
                       "gqa8 scratch bounded to <= 18 MiB even at max_seqs=8192");
+
+                /* TP2 single-seq (n_head=8, gqa=8, max_seqs=1) uses 128 splits and matches
+                 * max_seqs=8 scratch ceiling (+0 B TP2 scratch at 128 * 8 * 1032 = 1,056,768 B). */
+                RadParam tp2_s1[] = {
+                    RAD_INT("n_head", 8), RAD_INT("gqa", 8),
+                    RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 40960),
+                };
+                RadParam tp2_s8[] = {
+                    RAD_INT("n_head", 8), RAD_INT("gqa", 8),
+                    RAD_INT("max_seqs", 8), RAD_INT("max_ctx", 40960),
+                };
+                RadArgs a_s1{ nullptr, 0, tp2_s1, 4, nullptr, 0 };
+                RadArgs a_s8{ nullptr, 0, tp2_s8, 4, nullptr, 0 };
+                check(k->scratch(&a_s1) == 128LL * 8LL * (256LL * 4LL + 8LL) &&
+                      k->scratch(&a_s1) == k->scratch(&a_s8),
+                      "TP2 gqa8 kMaxSplits=128 saturates 128 splits at +0 B TP2 scratch");
             }
             if (std::strcmp(k->name, "attn_qsa_quad_ghq_h256_gqa4_bs4_i8") == 0) {
                 saw_gqa4 = true;

@@ -4,9 +4,11 @@
 //
 // Stock Radiance v2.6.0 libr4d's qsa_score_bf16 caps `heads` at 8 (kMaxH = 8). Qwen4 dense
 // (`Qwen4TextConfig` in huggingface/transformers#51678) sets `indexer_n_heads = 16` and
-// `indexer_head_dim = 256`. This delta kernel serves `heads` in [9, 16] and `n` in {32..256}
-// (multiples of 32), staging the kQT query rows in LDS so block keys are read once per tile
-// without VGPR spilling, and provides level-2 kernel chaining (`r4dchain` / `R4dUnchained`).
+// `indexer_head_dim = 256`. This delta kernel serves `heads` in [1, 16] and `n` in {32..256}
+// (multiples of 32) using RDNA4 Wave32 `v_wmma_f32_16x16x16_bf16` Matrix-Core contractions
+// (`[16_heads, N] x [16_paged_blocks, N]^T` per query row, 1-way bank-conflict-free +16B padded
+// LDS `sh_q`, direct register-streamed paged `bk`, and single-cycle `v_permlanex16_b32` head sum),
+// providing level-2 kernel chaining (`r4dchain` / `R4dUnchained`).
 //
 // Formula (identical to stock libr4d qsa_score_bf16):
 //   score[m][b] = ( sum_{h=0..heads-1} relu( q[m][h] . bk[bt[seq(m)][b]] ) ) / sqrt(n)
@@ -17,6 +19,7 @@
 #include "r4d_chain.h"
 #include "r4d_emit.h"
 #include "r4d_common.h"
+#include "r4d_gdn_wmma.h"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -25,168 +28,166 @@
 
 namespace {
 
-constexpr int kWave    = 32;
-constexpr int kThreads = 256;
-constexpr int kWaves   = kThreads / kWave;
-constexpr int kMaxH    = 16;
-constexpr int kMaxVPL  = 8;     // n / kWave, so n <= 256
-constexpr int kBPW     = 4;     // blocks per wave; kWaves * kBPW = 32 blocks per workgroup
-constexpr int kQT      = 4;     // query rows per workgroup
+constexpr int kWave   = 32;
+constexpr int kMaxH   = 16;
+constexpr int kMaxVPL = 8;     // n / kWave, so n <= 256
+constexpr int kBPW    = 16;    // 16 paged block keys per wave (one 16x16x16 WMMA N-tile)
 
-template <int VPL>
-__device__ __forceinline__ void qsa_score_h16_body(
+__device__ __forceinline__ v8bf qsa_u4_to_v8bf(uint4 u) {
+    union { uint4 u; v8bf v; } r;
+    r.u = u;
+    return r.v;
+}
+
+__device__ __forceinline__ uint4 qsa_load_bk_u128(const uint16_t* kp, int kalign) {
+    if (kalign == 4) {
+        return *(const uint4*)kp;
+    }
+    if (kalign == 2) {
+        const uint32_t* p32 = (const uint32_t*)kp;
+        return make_uint4(p32[0], p32[1], p32[2], p32[3]);
+    }
+    return make_uint4(
+        (uint32_t)kp[0] | ((uint32_t)kp[1] << 16),
+        (uint32_t)kp[2] | ((uint32_t)kp[3] << 16),
+        (uint32_t)kp[4] | ((uint32_t)kp[5] << 16),
+        (uint32_t)kp[6] | ((uint32_t)kp[7] << 16));
+}
+
+template <int VPL, int KQT, int KWAVES>
+__device__ __forceinline__ void qsa_score_h16_wmma_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
     int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
 
-    constexpr int N = VPL * kWave;
-    __shared__ int      sh_seq;
-    __shared__ uint16_t sh_q[kQT * kMaxH * N];
+    constexpr int kThreads   = KWAVES * kWave;
+    constexpr int kBT        = KWAVES * kBPW;
+    constexpr int N          = VPL * kWave;
+    constexpr int NPAD       = N + 8;  // +16 B skew: 1-way conflict-free ds_load_b128 for all N in {32..256}
+    constexpr int kWmmaSteps = 2 * VPL;
+    constexpr int kChunk     = ((VPL & 1) == 0) ? 4 : 2;
+
+    __shared__ __attribute__((aligned(16))) uint16_t sh_q[KQT * kMaxH * NPAD];
+    __shared__ int sh_seq;
 
     const int lane = threadIdx.x & (kWave - 1);
     const int wave = threadIdx.x >> 5;
+    const int col  = lane & 15;
+    const int hh   = lane >> 4;
     const float inv = rsqrtf((float)N);
     const uintptr_t bk_addr = (uintptr_t)bk;
-    const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0 && (bk_addr & 7u) == 0) ? 4
-                   : ((VPL & 1) == 0 && (bk_ld & 1) == 0 && (bk_addr & 3u) == 0) ? 2 : 1;
-    const int m0 = (int)blockIdx.y * kQT;
+    const int kalign = (((bk_addr & 15u) == 0u) && ((bk_ld & 7) == 0)) ? 4
+                     : (((bk_addr & 3u) == 0u)  && ((bk_ld & 1) == 0)) ? 2 : 1;
+    const int m0 = (int)blockIdx.y * KQT;
 
     if (nseq <= 0) return;
     const int cu0 = cu[0];
-    for (int m = m0 < cu0 ? cu0 : m0; m < m0 + kQT; ) {
+    for (int m = m0 < cu0 ? cu0 : m0; m < m0 + KQT; ) {
         if (threadIdx.x == 0) sh_seq = -1;
-        __syncthreads();
+        lds_barrier();
         for (int i = (int)threadIdx.x; i < nseq; i += kThreads)
             if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-        __syncthreads();
+        lds_barrier();
         const int seq = sh_seq;
         if (seq < 0) return;
-        const int mend = cu[seq + 1] < m0 + kQT ? cu[seq + 1] : m0 + kQT;
+        const int mend = cu[seq + 1] < m0 + KQT ? cu[seq + 1] : m0 + KQT;
         const int nq   = mend - m;
 
         const int nbs = nc[seq] < nb ? nc[seq] : nb;
-        const int b0  = (int)blockIdx.x * (kWaves * kBPW);
+        const int b0  = (int)blockIdx.x * kBT;
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
-            if (m < m0 + kQT) __syncthreads();
+            if (m < m0 + KQT) lds_barrier();
             continue;
         }
-        const int b1 = (b0 + kWaves * kBPW) < nbs ? (b0 + kWaves * kBPW) : nbs;
+        const int b1 = (b0 + kBT) < nbs ? (b0 + kBT) : nbs;
 
-        /* Stage nq x heads x N bf16 query elements in LDS (at most 32 KiB at N=256, heads=16). */
-        const int n_rows = nq * heads;
-        for (int r = wave; r < n_rows; r += kWaves) {
-            const int mi = r / heads;
-            const int h  = r - mi * heads;
-            const uint16_t* qp = (const uint16_t*)q + (size_t)(m + mi) * q_ld
-                               + (size_t)h * N + lane * VPL;
-            uint16_t* sp = sh_q + (size_t)r * N + lane * VPL;
+        /* Stage nq x 16 x N bf16 query elements in 1-way conflict-free padded LDS (zeroing h >= heads). */
+        const int n_rows16 = nq * kMaxH;
+        for (int r = wave; r < n_rows16; r += KWAVES) {
+            const int mi = r >> 4;
+            const int h  = r & 15;
+            uint16_t* sp = sh_q + (size_t)r * NPAD + lane * VPL;
+            if (h < heads) {
+                const uint16_t* qp = (const uint16_t*)q + (size_t)(m + mi) * q_ld
+                                   + (size_t)h * N + lane * VPL;
 #pragma unroll
-            for (int j = 0; j < VPL; ++j) sp[j] = qp[j];
-        }
-        __syncthreads();
-
-        /* Read all kBPW page ids first, then all block keys to overlap dependent memory latency. */
-        int   pg[kBPW];
-        float kvs[kBPW][VPL];
-#pragma unroll
-        for (int i = 0; i < kBPW; ++i) {
-            const int b = b0 + wave + i * kWaves;
-            const int p = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
-            pg[i] = (p >= 0 && p < pages) ? p : -1;
-        }
-#pragma unroll
-        for (int i = 0; i < kBPW; ++i) {
-            float* kv = kvs[i];
-            const uint16_t* kp = (const uint16_t*)bk + (size_t)(pg[i] >= 0 ? pg[i] : 0) * bk_ld
-                               + lane * VPL;
-            if (kvec == 4) {
-#pragma unroll
-                for (int j = 0; j < VPL; j += 4) {
-                    const uint2 v = *(const uint2*)(kp + j);
-                    kv[j + 0] = __uint_as_float((v.x & 0xFFFFu) << 16);
-                    kv[j + 1] = __uint_as_float(v.x & 0xFFFF0000u);
-                    kv[j + 2] = __uint_as_float((v.y & 0xFFFFu) << 16);
-                    kv[j + 3] = __uint_as_float(v.y & 0xFFFF0000u);
-                }
-            } else if (kvec == 2) {
-#pragma unroll
-                for (int j = 0; j < VPL; j += 2) {
-                    const uint32_t v = *(const uint32_t*)(kp + j);
-                    kv[j + 0] = __uint_as_float((v & 0xFFFFu) << 16);
-                    kv[j + 1] = __uint_as_float(v & 0xFFFF0000u);
-                }
+                for (int j = 0; j < VPL; ++j) sp[j] = qp[j];
             } else {
 #pragma unroll
-                for (int j = 0; j < VPL; ++j)
-                    kv[j] = __uint_as_float((uint32_t)kp[j] << 16);
+                for (int j = 0; j < VPL; ++j) sp[j] = 0u;
+            }
+        }
+        lds_barrier();
+
+        /* Wave owns 16 paged block keys `b_col = b0 + wave * 16 + col` (`col = lane & 15`). */
+        const int b_col = b0 + wave * kBPW + col;
+        const int raw_p = (b_col < b1) ? bt[(size_t)seq * bt_ld + b_col] : -1;
+        const int pg    = (raw_p >= 0 && raw_p < pages) ? raw_p : -1;
+        const uint16_t* kp_base = (const uint16_t*)bk + (size_t)(pg >= 0 ? pg : 0) * bk_ld + 8 * hh;
+
+        v8f acc[KQT];
+#pragma unroll
+        for (int mi = 0; mi < KQT; ++mi)
+            acc[mi] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+        for (int kc = 0; kc < kWmmaSteps; kc += kChunk) {
+            uint4 br[kChunk];
+#pragma unroll
+            for (int s = 0; s < kChunk; ++s) {
+                if (pg >= 0) {
+                    br[s] = qsa_load_bk_u128(kp_base + (kc + s) * 16, kalign);
+                } else {
+                    br[s] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            /* Keep WMMA outside lane-divergent `pg >= 0` predicate so EXEC == 0xFFFFFFFF. */
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int s = 0; s < kChunk; ++s) {
+                const v8bf fb = qsa_u4_to_v8bf(br[s]);
+#pragma unroll
+                for (int mi = 0; mi < KQT; ++mi) {
+                    if (mi < nq) {
+                        const uint4 qa = *(const uint4*)(sh_q + (size_t)(mi * kMaxH + col) * NPAD
+                                                       + (kc + s) * 16 + 8 * hh);
+                        acc[mi] = mma(qsa_u4_to_v8bf(qa), fb, acc[mi]);
+                    }
+                }
             }
         }
 
+        /* Per-lane ReLU over 8 heads (`8*hh + 0..7`), then single-cycle `swap16` across wave halves. */
 #pragma unroll
-        for (int i = 0; i < kBPW; ++i) {
-            const int b = b0 + wave + i * kWaves;
-            if (b >= b1) break;
-            if (pg[i] < 0) {
-                if (lane == 0) {
-                    for (int mi = 0; mi < nq; ++mi)
-                        out[(size_t)(m + mi) * out_ld + b] = -INFINITY;
+        for (int mi = 0; mi < KQT; ++mi) {
+            if (mi < nq) {
+                float part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (8 * hh + e < heads) part += fmaxf(acc[mi][e], 0.0f);
                 }
-                continue;
-            }
-            const float* kv = kvs[i];
-            for (int mi = 0; mi < nq; ++mi) {
-                float s = 0.0f;
-                /* Score 4 heads at a time so the 5-step wave butterfly overlaps 4 independent
-                 * shuffles while keeping VGPR usage low. */
-                for (int h0 = 0; h0 < heads; h0 += 4) {
-                    const int nh = (h0 + 4 <= heads) ? 4 : (heads - h0);
-                    float dv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) {
-                        if (dh < nh) {
-                            const uint16_t* sp = sh_q + (size_t)(mi * heads + h0 + dh) * N
-                                               + lane * VPL;
-                            float d = 0.0f;
-#pragma unroll
-                            for (int j = 0; j < VPL; ++j) {
-                                const float qf = __uint_as_float((uint32_t)sp[j] << 16);
-                                d = fmaf(qf, kv[j], d);
-                            }
-                            dv[dh] = d;
-                        }
-                    }
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) dv[dh] += swap16(dv[dh]);
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) dv[dh] = r4d_dpp_xor_add<0x168>(dv[dh]);
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) dv[dh] = r4d_dpp_xor_add<0x164>(dv[dh]);
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) dv[dh] = r4d_dpp_xor_add<0x162>(dv[dh]);
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh) dv[dh] = r4d_dpp_xor_add<0x161>(dv[dh]);
-#pragma unroll
-                    for (int dh = 0; dh < 4; ++dh)
-                        if (dh < nh) s += fmaxf(dv[dh], 0.0f);
+                part += swap16(part);
+                if (hh == 0 && b_col < b1) {
+                    out[(size_t)(m + mi) * out_ld + b_col] = (pg < 0) ? -INFINITY : (part * inv);
                 }
-                if (lane == 0) out[(size_t)(m + mi) * out_ld + b] = s * inv;
             }
         }
         m = mend;
-        __syncthreads();
+        lds_barrier();
     }
 }
 
-template <int VPL, class CH>
-__global__ __launch_bounds__(kThreads) void qsa_score_h16_kernel(
+template <int VPL, int KQT, int KWAVES, class CH>
+__global__ __launch_bounds__(KWAVES * kWave) void qsa_score_h16_wmma_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
     int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_h16_body<VPL>(q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld);
+    qsa_score_h16_wmma_body<VPL, KQT, KWAVES>(
+        q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld);
     if (CH::on) r4d_chain_done();
 }
 
@@ -203,16 +204,20 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
     if (!bt_ld) bt_ld = nb;
     if (!out_ld) out_ld = nb;
 
-    const unsigned nbg = (unsigned)((nb + kWaves * kBPW - 1) / (kWaves * kBPW));
-    const unsigned nmg = (unsigned)((M + kQT - 1) / kQT);
+    const bool small_m = (M <= 2);
 
-#define RAD_QSA_H16_E(V, CH_)                                                                     \
-    emit_rc = R4D_EMIT(stream, (qsa_score_h16_kernel<V, CH_>), dim3(nbg, nmg), dim3(kThreads), 0, \
-                       (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt,   \
-                       (const int32_t*)cu, (const int32_t*)nc, (float*)out,                       \
+#define RAD_QSA_H16_E(V, KQT_, KW_, CH_)                                                           \
+    emit_rc = R4D_EMIT(stream, (qsa_score_h16_wmma_kernel<V, KQT_, KW_, CH_>),                     \
+                       dim3((unsigned)((nb + (KW_) * kBPW - 1) / ((KW_) * kBPW)),                  \
+                            (unsigned)((M + (KQT_) - 1) / (KQT_))),                                \
+                       dim3((unsigned)((KW_) * kWave)), 0,                                         \
+                       (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt,    \
+                       (const int32_t*)cu, (const int32_t*)nc, (float*)out,                        \
                        heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld)
-#define RAD_QSA_H16(V)                                                                            \
-    do { if (chain) RAD_QSA_H16_E(V, r4dchain); else RAD_QSA_H16_E(V, R4dUnchained); } while (0)
+#define RAD_QSA_H16_TIER(V, KQT_, KW_)                                                             \
+    do { if (chain) RAD_QSA_H16_E(V, KQT_, KW_, r4dchain); else RAD_QSA_H16_E(V, KQT_, KW_, R4dUnchained); } while (0)
+#define RAD_QSA_H16(V)                                                                             \
+    do { if (small_m) RAD_QSA_H16_TIER(V, 2, 2); else RAD_QSA_H16_TIER(V, 4, 4); } while (0)
 
     switch (n / kWave) {
         case 1: RAD_QSA_H16(1); break;
@@ -226,6 +231,7 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
         default: return R4D_NO(RAD_E_SHAPE);
     }
 #undef RAD_QSA_H16
+#undef RAD_QSA_H16_TIER
 #undef RAD_QSA_H16_E
     return emit_rc;
 }

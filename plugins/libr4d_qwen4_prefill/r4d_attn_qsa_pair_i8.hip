@@ -30,6 +30,7 @@
 #include <cstring>
 
 #include "r4d_args.h"
+#include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
 #include "r4d_fwht.h"
@@ -44,7 +45,7 @@ constexpr int kBlockSize   = 4;
 constexpr int kRowBytes    = 2 * kHeadDim + 4;   /* 516 bytes: 256 i8 K, 256 i8 V, f16 ks, f16 vs */
 constexpr int kGqGroup     = 128;
 constexpr int kPairMinSeqs = 32;
-constexpr int kMaxSplits   = 64;
+constexpr int kMaxSplits   = 128;
 constexpr int kPairWaves   = 4;                  /* 4 waves = 128 threads = 8 query rows / WG */
 constexpr float kLog2E     = 1.4426950408889634f;
 constexpr float kVBoost    = 128.0f;             /* keeps p * (128 * v_scale) in normal f16 range */
@@ -792,6 +793,7 @@ static int qsa_decode_splits(int num_seqs, int kv_heads, int max_ctx) {
     int sp = (base > 0) ? (128 / base) : 1;
     if (sp < 1) sp = 1;
     if (sp > kMaxSplits) sp = kMaxSplits;
+    if (base > 0 && sp > 1 && base * sp > kMaxSplits) sp = kMaxSplits / base;
     if (sp > ntiles) sp = ntiles;
     return sp;
 }
@@ -802,9 +804,12 @@ static int64_t qsa_decode_scratch_bytes(int num_seqs, int q_heads, int splits) {
     return rows * ((int64_t)kHeadDim * 4 + 8);
 }
 
+static_assert(sizeof(QsaAttnArgs) + sizeof(int) + 16 <= RAD_CHAIN_KARG_OFF,
+              "QsaAttnArgs + splits must fit below RAD_CHAIN_KARG_OFF");
+
 template <int GQA>
-__global__ __launch_bounds__(32)
-void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
+__device__ __forceinline__
+void r4d_attn_qsa_split_i8_body(const QsaAttnArgs a, int splits) {
     const int lane = threadIdx.x & 31;
     const int c    = lane & 15;
     const int h    = lane >> 4;
@@ -907,8 +912,16 @@ void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
     }
 }
 
-__global__ __launch_bounds__(128)
-void r4d_attn_qsa_combine_ghq_kernel(const QsaAttnArgs a, int splits) {
+template <int GQA, class CH = R4dUnchained>
+__global__ __launch_bounds__(32)
+void r4d_attn_qsa_split_i8_kernel(const QsaAttnArgs a, int splits) {
+    if constexpr (CH::on) r4d_chain_wait();
+    r4d_attn_qsa_split_i8_body<GQA>(a, splits);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+__device__ __forceinline__
+void r4d_attn_qsa_combine_ghq_body(const QsaAttnArgs a, int splits) {
     constexpr int DPL = kHeadDim / 32;  /* 8 dims per lane */
     constexpr int LPG = kGqGroup / DPL; /* 16 lanes per 128-dim group */
     const int lane = threadIdx.x & 31;
@@ -1000,6 +1013,14 @@ void r4d_attn_qsa_combine_ghq_kernel(const QsaAttnArgs a, int splits) {
     const uint32_t p0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
     const uint32_t p1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
     *(uint2*)(a.q8 + (size_t)job * a.q_ld + lane * DPL) = make_uint2(p0, p1);
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(128)
+void r4d_attn_qsa_combine_ghq_kernel(const QsaAttnArgs a, int splits) {
+    if constexpr (CH::on) r4d_chain_wait();
+    r4d_attn_qsa_combine_ghq_body(a, splits);
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 /* ============================================================================
@@ -1178,19 +1199,38 @@ extern "C" int r4d_rad_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     const int64_t need = qsa_decode_scratch_bytes(r.num_seqs, r.q_heads, sp);
     if (!r.scratch || a->scratch_bytes < need) return RAD_E_SCRATCH;
 
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+
     if (r.gqa == 4) {
-        hipLaunchKernelGGL(r4d_attn_qsa_split_i8_kernel<4>,
-                           dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                           dim3(32), 0, (hipStream_t)stream, r, sp);
+        if (chain) {
+            hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<4, r4dchain>),
+                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                               dim3(32), 0, (hipStream_t)stream, r, sp);
+        } else {
+            hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<4, R4dUnchained>),
+                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                               dim3(32), 0, (hipStream_t)stream, r, sp);
+        }
     } else {
-        hipLaunchKernelGGL(r4d_attn_qsa_split_i8_kernel<8>,
-                           dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
-                           dim3(32), 0, (hipStream_t)stream, r, sp);
+        if (chain) {
+            hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<8, r4dchain>),
+                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                               dim3(32), 0, (hipStream_t)stream, r, sp);
+        } else {
+            hipLaunchKernelGGL((r4d_attn_qsa_split_i8_kernel<8, R4dUnchained>),
+                               dim3((unsigned)sp, (unsigned)r.kv_heads, (unsigned)r.num_seqs),
+                               dim3(32), 0, (hipStream_t)stream, r, sp);
+        }
     }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
 
     const unsigned njob = (unsigned)(r.num_seqs * r.q_heads);
-    hipLaunchKernelGGL(r4d_attn_qsa_combine_ghq_kernel,
-                       dim3((njob + 3u) / 4u), dim3(128), 0, (hipStream_t)stream, r, sp);
+    if (chain) {
+        hipLaunchKernelGGL((r4d_attn_qsa_combine_ghq_kernel<r4dchain>),
+                           dim3((njob + 3u) / 4u), dim3(128), 0, (hipStream_t)stream, r, sp);
+    } else {
+        hipLaunchKernelGGL((r4d_attn_qsa_combine_ghq_kernel<R4dUnchained>),
+                           dim3((njob + 3u) / 4u), dim3(128), 0, (hipStream_t)stream, r, sp);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
