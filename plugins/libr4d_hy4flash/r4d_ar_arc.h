@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_arc.h: the lossless chunk codec of the coded all-reduce pushes, ~12.1 bits a bf16 value
 // instead of 16. Shared by the four-rank coded two-shot (r4d_ar_twoshot_Nrank_exact.hip, where the

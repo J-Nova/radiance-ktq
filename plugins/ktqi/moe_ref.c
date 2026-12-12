@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Dylan Johnston, keptn42, and the radiance contributors
+ * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 /* moe_ref.c -- the host reference of moe_ktq_gate_up / moe_ktq_down over ktqi experts (include/ktqi_moe_abi.h is the
  * contract, step for step). Written to be read: one row at a time, an expert's weight decoded once a launch by the
  * oracle (common/ktqi_decode.h -- the ONE host codebook hook: ktqi_decode_what_rows), f32 sums in ascending index
@@ -19,6 +22,7 @@ static uint16_t f2h(float f)    { return rad_f32_to_f16(f); }
 static uint16_t f2bf(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
     return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 

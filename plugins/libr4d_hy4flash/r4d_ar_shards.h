@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_shards.h: the exact two-shot's shard table. Shard s is the 16-byte words
 // [off[s], off[s+1]) and is reduced by rank s. Host only and HIP-free: the launcher, the plugin

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* libr4d_ricursive_host_test.cpp -- host unit tests for libr4d_ricursive schemas, rows,
  * shape hooks, and FP32 reference arithmetic (builds and runs without ROCm). */
 #include "r4d_args.h"
@@ -40,8 +42,6 @@ int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*) {
     return 192LL * 40 * (128 + 4) * 4 + 128LL * 2 * 4;
 }
 int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream)   { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream)     { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_dflash_conv_quant_fp8(const RadArgs*, RadStream)       { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_valres_lerp(const RadArgs*, RadStream)                 { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
@@ -160,18 +160,19 @@ TEST(exports_match_abi_and_plugin_info) {
 }
 
 TEST(schemas_match_ricursive_ops) {
-    CHECK_EQ(rad_kernel_schema_count(), 8);
+    CHECK_EQ(rad_kernel_schema_count(), 6);
 
     const RadOpSchema* ap   = find_schema("attn_paged");
     const RadOpSchema* aq   = find_schema("attn_paged_qrow");
     const RadOpSchema* dc   = find_schema("dflash_conv");
     const RadOpSchema* vl   = find_schema("valres_lerp");
     const RadOpSchema* sc   = find_schema("swiglu_clamped");
-    const RadOpSchema* dfcq = find_schema("dflash_conv_had_quant_i8g");
-    const RadOpSchema* dfan = find_schema("dflash_conv_add_rmsnorm");
     const RadOpSchema* dffp = find_schema("dflash_conv_quant_fp8");
     REQUIRE(ap != nullptr && aq != nullptr && dc != nullptr && vl != nullptr && sc != nullptr &&
-            dfcq != nullptr && dfan != nullptr && dffp != nullptr);
+            dffp != nullptr);
+    /* Retired ops now served natively by stock Radiance v2.9.0 libr4d.so. */
+    CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
+    CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
 
     /* attn_paged and attn_paged_qrow share the exact 13-param, 8-operand stock contract. */
     CHECK_EQ(ap->n_params, 13);
@@ -232,9 +233,7 @@ TEST(schemas_match_ricursive_ops) {
     CHECK(std::strcmp(sc->operands[1].name, "y") == 0);
     CHECK_EQ(sc->operands[1].role, (int)RAD_OPD_OUT);
 
-    /* dflash_conv_had_quant_i8g and dflash_conv_quant_fp8 share the 8-param, 5-operand contract. */
-    CHECK_EQ(dfcq->n_params, 8);
-    CHECK_EQ(dfcq->n_operands, 5);
+    /* dflash_conv_quant_fp8 has the 8-param, 5-operand contract. */
     CHECK_EQ(dffp->n_params, 8);
     CHECK_EQ(dffp->n_operands, 5);
     const char* dfq_keys[8] = {
@@ -242,43 +241,18 @@ TEST(schemas_match_ricursive_ops) {
     };
     const char* dfq_opds[5] = { "x", "delta", "base", "q", "scale" };
     for (int i = 0; i < 8; ++i) {
-        CHECK(std::strcmp(dfcq->params[i].key, dfq_keys[i]) == 0);
         CHECK(std::strcmp(dffp->params[i].key, dfq_keys[i]) == 0);
-        CHECK_EQ(dfcq->params[i].type, dffp->params[i].type);
-        CHECK_EQ(dfcq->params[i].required, (int)RAD_REQUIRED);
+        CHECK_EQ(dffp->params[i].required, (int)RAD_REQUIRED);
     }
-    for (int i = 0; i < 5; ++i) {
-        CHECK(std::strcmp(dfcq->operands[i].name, dfq_opds[i]) == 0);
-        CHECK(std::strcmp(dffp->operands[i].name, dfq_opds[i]) == 0);
-        CHECK_EQ(dfcq->operands[i].role, dffp->operands[i].role);
-    }
-    CHECK_EQ(dfcq->operands[2].role, (int)RAD_OPD_WEIGHT);
-    CHECK_EQ(dfcq->operands[3].role, (int)RAD_OPD_OUT);
-    CHECK_EQ(dfcq->operands[4].role, (int)RAD_OPD_OUT);
-
-    /* dflash_conv_add_rmsnorm matches libr4d_qwen4moe 10-param, 6-operand contract verbatim. */
-    CHECK_EQ(dfan->n_params, 10);
-    CHECK_EQ(dfan->n_operands, 6);
-    const char* dfan_keys[10] = {
-        "T", "hidden_size", "taps", "group_size", "NG", "block_size", "eps", "dtype", "wadd", "mult"
-    };
-    for (int i = 0; i < 10; ++i) CHECK(std::strcmp(dfan->params[i].key, dfan_keys[i]) == 0);
-    CHECK_EQ(dfan->params[6].type, (int)RAD_P_F64);
-    CHECK_EQ(dfan->params[6].required, (int)RAD_REQUIRED);
-    CHECK_EQ(dfan->params[8].required, (int)RAD_OPTIONAL);
-    CHECK_EQ(dfan->params[9].required, (int)RAD_OPTIONAL);
-    CHECK(std::strcmp(dfan->operands[0].name, "src") == 0);
-    CHECK(std::strcmp(dfan->operands[3].name, "x") == 0);
-    CHECK_EQ(dfan->operands[3].role, (int)RAD_OPD_INOUT);
-    CHECK(std::strcmp(dfan->operands[4].name, "w") == 0);
-    CHECK_EQ(dfan->operands[4].role, (int)RAD_OPD_WEIGHT);
-    CHECK(std::strcmp(dfan->operands[5].name, "y") == 0);
-    CHECK_EQ(dfan->operands[5].role, (int)RAD_OPD_OUT);
+    for (int i = 0; i < 5; ++i) CHECK(std::strcmp(dffp->operands[i].name, dfq_opds[i]) == 0);
+    CHECK_EQ(dffp->operands[2].role, (int)RAD_OPD_WEIGHT);
+    CHECK_EQ(dffp->operands[3].role, (int)RAD_OPD_OUT);
+    CHECK_EQ(dffp->operands[4].role, (int)RAD_OPD_OUT);
 }
 
 TEST(kernel_rows_and_constraints_are_valid) {
-    CHECK_EQ(rad_kernel_count(), 10);
-    const char* expected_names[10] = {
+    CHECK_EQ(rad_kernel_count(), 8);
+    const char* expected_names[8] = {
         "attn_window_h128_gqa10_bf16kv",
         "attn_window_h128_gqa10_i8kv",
         "attn_qrow_h128_gqa10_bf16kv",
@@ -286,11 +260,9 @@ TEST(kernel_rows_and_constraints_are_valid) {
         "dflash_conv_t4_g16_bf16",
         "valres_lerp_bf16",
         "swiglu_clamped_bf16",
-        "dflash_conv_had_quant_i8g_t4_g16_bf16",
-        "dflash_conv_add_rmsnorm_t4_g16_bf16",
         "dflash_conv_quant_fp8_t4_g16_bf16",
     };
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 8; ++i) {
         const RadKernelInfo* k = find_kernel(expected_names[i]);
         REQUIRE(k != nullptr);
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
@@ -326,17 +298,13 @@ TEST(kernel_rows_and_constraints_are_valid) {
     CHECK_EQ(find_constraint(dc, "hidden_size")->op, (int)RAD_C_DIV);
     CHECK_EQ(find_constraint(dc, "hidden_size")->ival, 128LL);
 
-    const RadKernelInfo* dfcq = find_kernel("dflash_conv_had_quant_i8g_t4_g16_bf16");
-    const RadKernelInfo* dfan = find_kernel("dflash_conv_add_rmsnorm_t4_g16_bf16");
     const RadKernelInfo* dffp = find_kernel("dflash_conv_quant_fp8_t4_g16_bf16");
-    REQUIRE(dfcq && dfan && dffp);
-    CHECK_EQ(find_constraint(dfcq, "taps")->ival, 4LL);
-    CHECK_EQ(find_constraint(dfcq, "group_size")->ival, 16LL);
-    CHECK_EQ(find_constraint(dfan, "taps")->ival, 4LL);
-    CHECK_EQ(find_constraint(dfan, "group_size")->ival, 16LL);
+    REQUIRE(dffp != nullptr);
     CHECK_EQ(find_constraint(dffp, "taps")->ival, 4LL);
     CHECK_EQ(find_constraint(dffp, "group_size")->ival, 16LL);
     CHECK_EQ(find_constraint(dffp, "group")->ival, 128LL);
+    CHECK(find_kernel("dflash_conv_had_quant_i8g_t4_g16_bf16") == nullptr);
+    CHECK(find_kernel("dflash_conv_add_rmsnorm_t4_g16_bf16") == nullptr);
 }
 
 TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
@@ -432,19 +400,11 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
     RadParam sc_ovf[] = { p_int("M", 16), p_int("n", (int64_t)INT_MAX / 2 + 1), p_str("dtype", "bf16") };
     CHECK_EQ(r4d_shape_swiglu_clamped(sc_ovf, 3, 0, &d), RAD_E_UNSUPPORTED);
 
-    /* dflash_conv_had_quant_i8g, dflash_conv_quant_fp8, dflash_conv_add_rmsnorm shape hooks. */
+    /* dflash_conv_quant_fp8 shape hook. */
     RadParam dfq_p[] = {
         p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4), p_int("group_size", 16),
         p_int("NG", 320), p_int("block_size", 16), p_int("group", 128), p_str("dtype", "bf16"),
     };
-    CHECK_EQ(r4d_shape_dflash_conv_had_quant_i8g(dfq_p, 8, 3, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_I8);
-    CHECK_EQ(d.shape[0], 16LL);
-    CHECK_EQ(d.shape[1], 5120LL);
-    CHECK_EQ(r4d_shape_dflash_conv_had_quant_i8g(dfq_p, 8, 4, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
-    CHECK_EQ(d.shape[1], 40LL);
-
     CHECK_EQ(r4d_shape_dflash_conv_quant_fp8(dfq_p, 8, 3, &d), RAD_OK);
     CHECK_EQ(d.dtype, (uint32_t)RAD_F8E4M3);
     CHECK_EQ(d.shape[0], 16LL);
@@ -457,22 +417,7 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
         p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4), p_int("group_size", 16),
         p_int("NG", 320), p_int("block_size", 16), p_int("group", 256), p_str("dtype", "bf16"),
     };
-    CHECK_EQ(r4d_shape_dflash_conv_had_quant_i8g(dfq_bad_grp, 8, 4, &d), RAD_OK);
-    CHECK_EQ(d.shape[1], 20LL);
     CHECK_EQ(r4d_shape_dflash_conv_quant_fp8(dfq_bad_grp, 8, 4, &d), RAD_E_UNSUPPORTED);
-
-    RadParam dfan_p[] = {
-        p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4), p_int("group_size", 16),
-        p_int("NG", 320), p_int("block_size", 16), p_str("dtype", "bf16"),
-    };
-    CHECK_EQ(r4d_shape_dflash_conv_add_rmsnorm(dfan_p, 7, 4, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
-    CHECK_EQ(d.rank, 1u);
-    CHECK_EQ(d.shape[0], 5120LL);
-    CHECK_EQ(r4d_shape_dflash_conv_add_rmsnorm(dfan_p, 7, 5, &d), RAD_OK);
-    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
-    CHECK_EQ(d.shape[0], 16LL);
-    CHECK_EQ(d.shape[1], 5120LL);
 }
 
 TEST(valres_lerp_reference_matches_fp32_rtne_math) {

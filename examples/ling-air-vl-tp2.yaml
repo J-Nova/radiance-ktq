@@ -1,15 +1,15 @@
-# Ling-3.0 / LingSante Air VL / Ling-3.2-air KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.6.0.
+# Ling-3.0 / LingSante Air VL / Ling-3.2-air KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.9.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/ling-air-vl-tp2.yaml
 #
 # Notes:
-#   - `libr4d_bailing` overrides stock scalar `mla_expand_paged` / `mla_expand_rows` with RDNA 4
-#     WMMA BF16 kernels for faster long-context MLA prefill. Drop `libr4d_bailing` from `kernels:`
-#     if you did not build it; stock `libr4d` remains the fallback.
+#   - Stock Radiance v2.9.0 `libr4d.so` ships BF16 WMMA `mla_expand_paged` / `mla_expand_rows`
+#     natively, so `server.kernels:` is omitted and Radiance auto-loads `ktqi` alongside all stock
+#     libraries without hiding `libgeneric` or `glm`.
 #   - `max-num-batched-tokens: 2048` beats `4096` by +6% to +27% on Bailing TP2 MLA prefill
 #     (6k to 116k context) because `mla_run` + `mla_blk` fit inside R9700's 64 MiB L2/Infinity
 #     Cache and `MoeQKTQ` already slices MoE passes at 2048 tokens.
-#   - `kv-cache-dtype: bf16` is required on stock Radiance v2.6.0 because upstream MLA
+#   - `kv-cache-dtype: bf16` is required on stock Radiance v2.9.0 because upstream MLA
 #     (`mla_project` / `mla_expand_paged`) does not yet support i8 KV cache.
 #   - `tp-wire: exact` enables TP2 fused `ar_rmsnorm` across all trunk and MTP collective
 #     boundaries (coexisting with `a8g128` via per-step switching); `tp-wire: wht6` reduces
@@ -20,7 +20,6 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_bailing,libr4d,libavx,ktqi,spechub"
 
 models:
   ling-air-vl-ktq:

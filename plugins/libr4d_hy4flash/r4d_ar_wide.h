@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 #pragma once
 // r4d_ar_wide.h: shared transport of the wide (ws>2) all-reduce family. Every wide kernel
 // (one-shot exact, two-shot exact, two-shot ti8) publishes in the 2*seq flag space (the two-shots
@@ -107,7 +110,11 @@ __device__ __forceinline__ void r4d_ar_handshake(const R4DArWidePeers<S, NPEERS>
     }
   }
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    int pr = peers.rank[0];
+#pragma unroll
+    for (int p = 1; p < NPEERS; ++p)
+      if (tid == p) pr = peers.rank[p];
+    const unsigned int* f = &my_flags[(size_t)b * WS + pr];
     unsigned long long z = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
@@ -151,7 +158,11 @@ __device__ __forceinline__ void r4d_ar_await(const R4DArWidePeers<S, NPEERS>& pe
   const int tid = threadIdx.x;
   if (tl && tid == 0) tl[0] = (long long)wall_clock64();
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    int pr = peers.rank[0];
+#pragma unroll
+    for (int p = 1; p < NPEERS; ++p)
+      if (tid == p) pr = peers.rank[p];
+    const unsigned int* f = &my_flags[(size_t)b * WS + pr];
     unsigned long long z = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);

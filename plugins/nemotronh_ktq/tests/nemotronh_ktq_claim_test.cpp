@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* nemotronh_ktq_claim_test.cpp -- verify ABI 48 claim exports for nemotronh_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>

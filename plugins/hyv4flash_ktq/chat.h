@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* Hy4-flash's reply format, from the release's chat_template.jinja: every marker carries the
  * ":opensource" suffix (the template's HYTK), and the ids are in the release's tokenizer.json:
  *

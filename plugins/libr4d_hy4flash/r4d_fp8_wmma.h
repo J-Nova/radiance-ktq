@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // Shared device code for the block-scaled FP8 family: the 16x16x16 fp8 WMMA fragment map, the
 // E4M3 decoders and the bf16 block-scale load.
 //

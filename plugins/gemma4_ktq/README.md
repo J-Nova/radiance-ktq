@@ -1,135 +1,53 @@
-# gemma4_ktq -- Gemma 4 (26B-A4B MoE and dense) with KTQ trunk linears
+# gemma4_ktq
 
-Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 48, registers `(gemma4, ktq)`).
+Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
 
-One codebook for the ktqi weights: **mad**.
+KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. Registers `("gemma4", "ktq")` and legacy `("gemma4", "exl3")`:
 
-The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
-linears are KTQ trellis weights (plugin `ktqi`). Radiance at plugin ABI 48. It declares
-the model's graph and does not run kernels itself: a container's KTQ trunk linear is the
-`ktqi_dense` op through `common/ktq_arch/ktq_dense_op.h`, and everything else is
-`gemma4_bf16`'s path. It registers as `(gemma4, ktq)`; a checkpoint with experts
-(Gemma 4 26B-A4B) takes the routed branch (below). `rad-convert` packs a Gemma 4 checkpoint into the
-container the way `plugins/ktqquant/README.md`'s Gemma 4 rows map its names (`self_attn.q_proj`,
-`self_attn.o_proj`).
+- **Tier 1 (First Citizen):** Gemma 4 `31B`, `12B`, `E4B`, and Nemotron 3.5 Bolt `E4B`.
+- **Tier 2 (Second Lane):** Gemma 4 `26B-A4B` MoE, MedGemma 2 (`26B-A4B`, `E4B`), and Gemma 4 `E2B`.
 
-## What it serves
+`gemma4_ktq.so` declares the model graph and serves KTQ trunk linears through `ktqi_dense` (`common/ktq_arch/ktq_dense_op.h`) and routed experts through `moe_ktq_*`, while preserving stock `gemma4_bf16` paths for norms, attention, vision, audio, and drafters.
 
-- **The trunk linears**: each KTQ weight serves through `ktqi_dense` at the rate its container
-  carries (any rate in 1/8 steps), codebook mad (the one codebook), and the activation mode of its
-  `ktq.act.<weight>` key (f16, a8t, a8g<N>); `ktq_dense_op.h` checks each weight's encoding and
-  picks its mode, and a mode no kernel serves fails the load by name. A weight the container holds
-  plain serves the stock path: a mixed container (ktqi in some layers, bf16 in the rest) declares
-  and serves.
-- **The junctions**: the residual junctions stay, writing beside their int8 pair the bf16 norm row
-  the KTQ linears read (`into.in`). The pair is one scratch, `junction.q8` / `junction.s8`, shared
-  by every KTQ junction: its codes are written and never read, so the fused junction costs a row of
-  bytes a token against the unfused chain's five dispatches between two blocks. The prefill
-  overlap's slices write the bf16 row too: at tensor parallelism above 1, a slice without it would
-  serve a stale row.
-- **Tensor parallelism 2 and 4**: q, k, v and `ffn_gate_up` split their rows, `attn_o` and
-  `ffn_down` their columns, as in `gemma4_bf16`, each plane declared at the rank's extents. A KV
-  head replicated on every rank (Gemma 4 12B's one global KV head) serves whole on every rank; rows
-  that are not an even share are refused at declare, by name.
-- **The token table**: the checkpoint's bf16 (`embed_lookup`, sharded by vocabulary rows), or
-  quantised in one of the two forms `qwen35_ktq` serves: codebook-quantised under fwht128
-  (`embed_tq`; recipe `token_embd.weight rtn table=w4nl group=128 scale=bf16 transform=fwht128
-  rule=search`, any 2^B values up to 8 bits) or a ktqi trellis (`embed_ktqi`; recipe
-  `token_embd.weight ktqi src=<level> codebook=mad`). Every rank holds a quantised table whole.
-  Neither gather scales its row, so rank 0 gathers and then multiplies by one row filled with
-  bf16(sqrt(n_embd)) (`fill`, `mul`): the bits `embed_lookup` gives with that `mult`. The other
-  ranks gather too and then write zeros over their rows, and the all-reduce stays, so the media
-  rows that rank 0 alone holds still sum in exactly. They gather so that every rank reads the
-  table, as every rank reads its shard of a bf16 one: the placement finds a table by its readers in
-  each rank's program. Zeros, not the rows times 0, since a table row need not be finite. The
-  assistant head embeds through the same table on every rank, with no all-reduce. A DFlash
-  drafter embeds through the bf16 table, so a quantised one is refused under it, by name. The
-  placement pins in host memory only a table that a token gather alone reads
-  (`is_embedding_table`, which counts `embed_tq` and `embed_ktqi` as token gathers), so under
-  `--embedding-placement ram` each rank pins every plane of a quantised table. The E-series'
-  per-layer table (`ple_token_embd`, n_layer x n_ple wide) may be quantised the same two ways.
-  Every rank gathers its whole rows, so they need no all-reduce, and they are scaled by sqrt(n_ple)
-  (16 at 256) with a `fill` and a `mul`, as the token table is.
-- **Routed experts (Gemma 4 26B-A4B, `Gemma4Moe`)**: each layer splits its feed-forward into two
-  arms that read the residual stream. The dense arm runs the `ktqi_dense` MLP with
-  `post_feedforward_layernorm_1`. The routed arm follows `arch/gemma4`'s chain (router norm, bf16
-  GEMM, top-k, `per_expert_scale`, `pre_feedforward_layernorm_2`, `moe_scatter`, `moe_gather`,
-  `post_feedforward_layernorm_2`) and runs KTQ `moe_ktq_gate_up` (`dtype` rate string,
-  `a_rot` 0, `glu` `gelu_tanh`) and `moe_ktq_down`. The router, `router.scale`, `per_expert_scale`,
-  and the norms stay plain bf16 weights. Experts can use width-sharded TP when
-  `moe_intermediate_size` divides `128 * world` (and `RADIANCE_EXPERTS_WHOLE != 1`), or expert
-  parallelism (`n_expert / world` whole experts per rank) otherwise; every rank replicates the
-  router. Both arms write their partial sums into one `[2T, n_embd]` buffer and share one
-  all-reduce. Residual junctions (`j_ma` and `j_am` with `full_res`) and `prefetch_beside`
-  (`world > 1`) run on routed layers; prefill overlap stays off. The plugin refuses and names:
-  unpadded expert or dense widths (pad experts to 768 and the dense arm to 2560 with zero rows and
-  columns), non-ktqi experts, mixed rates within a layer projection, rank counts that do not give
-  each rank an even expert count, and speculative decoding with an assistant head. Tensor
-  parallelism 4 works even when `1 < num_global_key_value_heads < world` (such as Gemma 4 26B-A4B
-  with 2 global KV heads or E4B with 2 KV heads), because `decl_ktq_weight_span` replicates each
-  shared KV head's row span across rank pairs.
-- **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
-  three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
-  above; a step's decode and verify rows chain via ABI 48 kernel chaining, including the KTQ
-  linears and MoE kernels in `plugins/ktqi`. A DFlash drafter's taps read the rows the junctions leave whole.
-- **Multi-instance**: `RAD_ARCH_MULTI_INSTANCE`, as `gemma4_bf16`: every per-instance state is
-  indexed by slot, so two engines in one process serve their own.
+## Capabilities
 
-## Upstream reference
+- **KTQ trunk linears:** Serves every KTQ weight at any 1/8-bit rate with codebook `mad` and the activation mode in `ktq.act.<weight>` (`f16`, `a8t`, `a8g<N>`). Unknown activation modes fail load by name. Plain BF16 weights fall back cleanly to stock ops, so mixed KTQ/BF16 containers load and run.
+- **Residual junctions:** Fused residual junctions write the BF16 norm row read by KTQ linears (`into.in`) alongside a shared scratch int8 pair (`junction.q8` / `junction.s8`), replacing five unfused dispatches between blocks. Prefill overlap slices also write the BF16 row so TP > 1 never reads stale activations.
+- **Tensor parallelism (TP1 / TP2 / TP4):** Row-shards `q`, `k`, `v`, and `ffn_gate_up` and column-shards `attn_o` and `ffn_down`. Replicates shared global KV heads (for example Gemma 4 12B's single global KV head, or 2 global KV heads on 26B-A4B and E4B at TP4 via `decl_ktq_weight_span`). Refuses uneven row shares by name.
+- **Token and per-layer embeddings:** Supports BF16 (`embed_lookup`, vocabulary-sharded), table-quantized `fwht128` (`embed_tq`), and KTQ trellis (`embed_ktqi`) token tables.
+  - Quantized tables are replicated on every rank. Rank 0 scales gathered rows by `bf16(sqrt(n_embd))` (`fill` + `mul`); ranks `> 0` write `+0` over their rows so the all-reduce preserves media rows and avoids `NaN * 0`.
+  - Under `--embedding-placement ram`, every plane of a quantized table pins in host RAM.
+  - E-series per-layer embeddings (`ple_token_embd`) support the same two quantized forms, gathered whole on every rank and scaled by `sqrt(n_ple)` without an all-reduce.
+  - Assistant heads embed through the same table without all-reduce; DFlash drafters require a BF16 token table (quantized tables are refused under DFlash by name).
+- **Routed experts (Gemma 4 `26B-A4B` / MedGemma 2 `26B-A4B`, `Gemma4Moe`):**
+  - Splits each layer FFN into a dense KTQ MLP arm (`post_feedforward_layernorm_1`) and a routed KTQ MoE arm (`moe_ktq_gate_up` with `glu = gelu_tanh`, `a_rot = 0`, and `moe_ktq_down`). Router, `router.scale`, `per_expert_scale`, and norms stay BF16.
+  - Uses width-sharded TP when `moe_intermediate_size % (128 * world) == 0` (unless `RADIANCE_EXPERTS_WHOLE=1`) or whole-expert EP (`n_expert / world` even) otherwise, with a replicated router and one shared all-reduce over a `[2T, n_embd]` partial buffer.
+  - Runs residual junctions and `prefetch_beside` (`world > 1`) on routed layers. Refuses unpadded expert widths (pad experts to `768` and dense arm to `2560`), non-KTQ experts, mixed rates within one projection, uneven expert counts, and assistant-head speculation on MoE.
+- **Multimodal, speculation, and engine contracts:** Preserves the BF16 vision tower (`Gemma4Vision`, including E-series image placeholders), E2B/E4B audio encoder, and all three drafters (assistant head, DFlash, DFlash2 with `draft_tree`). Supports `bf16` and `i8` KV cache (`i4r` is refused to match stock Gemma 4), `chain_pays = RAD_CHAIN_ALWAYS`, `control_vector_ok = 1`, `pf_weight`, and `RAD_ARCH_MULTI_INSTANCE`. Sets `shape_probe_ok = 0` to match stock `arch/gemma4_bf16`.
 
-`gemma4_ktq.cpp` derives from Radiance's `arch/gemma4_bf16/gemma4_bf16.cpp`. Because an out-of-tree plugin compiles
-against the installed ABI 48 headers alone and cannot include engine sources, `gemma4_ktq.cpp` carries the Gemma 4
-graph beside its KTQ additions (`G4Linear`, `G4TokTable`, `G4EmbedScale`, `Gemma4Moe`, AQ overlap, KTQ weight
-prefetch via `pf_weight()`, and `output.weight` / `mtp.output.weight` `ktqi` refusal). When fixes land in upstream
-`gemma4_bf16.cpp`, port them into `plugins/gemma4_ktq/gemma4_ktq.cpp`.
+## Upstream Reference
 
-## Build and test
+`gemma4_ktq.cpp` derives from upstream Radiance `arch/gemma4_bf16/gemma4_bf16.cpp`. Because an out-of-tree plugin builds against installed ABI 50 headers only, it carries the Gemma 4 graph alongside KTQ extensions (`G4Linear`, `G4TokTable`, `G4EmbedScale`, `Gemma4Moe`, AQ overlap, and KTQ weight prefetch). Port upstream `gemma4_bf16.cpp` fixes into `plugins/gemma4_ktq/gemma4_ktq.cpp` on ABI updates.
+
+## Build and Test
 
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance install, plugin ABI 48> \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF
+  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
+  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
+  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
+  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_GEMMA4=ON
 cmake --build build-gemma4-ktq -j
 ctest --test-dir build-gemma4-ktq -L host --output-on-failure
 ```
 
-The host suite runs `gemma4_ktq_test`, `gemma4_ktq_embed_test`, and `gemma4_ktq_claim_test` (`dlopen(RTLD_NOW)` ABI
-verification). `tests/gemma4_ktq_test.cpp` declares the architecture on fake
-containers -- a KTQ container, where the fakes of `common/tests/arch_fakes.h` answer ktqi encodings
-for the weights the container carries -- and checks the declared graph without a card: every trunk
-linear an `ktqi_dense` op fed by the junctions, each rank's shares at tp 2 and 4, a KV head no
-rank can hold refused, the 12B's whole global KV head, the overlap slices' bf16 row, the act modes,
-the step order, a mixed container, two engines in one process on their own slots, the token
-table (a quantised one gathered on every rank, each plane read by the gather alone, and scaled on
-rank 0, zeros on the others; the assistant head's gather; the forms the gathers do not serve
-refused), Gemma 4 E4B (KV-shared layers, tp 2 and tp 4, per-layer table quantised or refused),
-Gemma 4 26B-A4B (30 layers, 128 experts at TP 1, 2 and 4 with `G4Junction`, `prefetch_beside`,
-DFlash1, `RADIANCE_EXPERTS_WHOLE=1`, and non-KTQ dense-arm concurrency), bidirectional vision,
-`draft_tree`, `max_out_rows`, `i8`/`i4r` KV cache, `weight_prefetch_off`, audio, and unified vision.
-The test checks op counts, expert parameters (`dtype`, `a_rot` 0, `glu` `gelu_tanh`), weight tables,
-name maps, the shared layer all-reduce, all three router paths, multi-pass routing, and every
-named refusal. The shared BF16 vision tower (`Gemma4Vision`) declares on both dense and routed
-  models, runs its encoder pass, scatters media rows in text passes, and wires E-series per-layer
-  image placeholders. Two DFlash cases declare a drafter
-beside the KTQ trunk linears (the 31B shape at block 16, and Bolt-E4B's at block 8 on E4B at tp 1
-and 2): each tap is written once a decode step, and the context and query passes run the drafter
-alone, linted with the step. Gemma 4 E2B's geometry (one KV head, a double-wide MLP on the
-KV-shared layers) declares at tp 1, 2, 4 and 8, every KTQ width a multiple of 128, and tp 3 is
-refused.
+The host suite runs:
 
-The second test (`tests/gemma4_ktq_embed_test.cpp`) runs the token-table path in numbers: a tq
-table (4 and 5 bits) and a ktqi one (natural and R16 rows) are gathered by their host rows
-(`plugins/ktqi`, linked in) and scaled as the plugin declares it, and must equal `embed_lookup` with
-the same `mult` over the table the gather decodes, in every bit, for one token and a short batch
-with a padding id; the same at E4B's per-layer width (10752, scale 16) for 4, 5 and 8 bits. A last
-case gathers from a table that holds inf and NaN and checks that a rank past 0 writes +0 over its
-rows, where the rows times 0 would be NaN. `fill`, `mul` and `embed_lookup` are libref's, loaded
-from `$RADIANCE_HOME/kernels` (CMake sets it); without libref the test is skipped (exit 77).
+- `gemma4_ktq_test`: Graph declarations, TP1/2/4 sharding, mixed containers, multi-instance slots, quantized embeddings, E2B/E4B PLE, 26B-A4B MoE (width-sharded and `RADIANCE_EXPERTS_WHOLE=1`), DFlash/assistant drafters, `draft_tree`, `max_out_rows`, `i8` KV cache (served) and `i4r` (rejected), vision, audio, and all named refusals.
+- `gemma4_ktq_embed_test`: Bit-exact numeric verification of `embed_tq` and `embed_ktqi` scaling and rank `> 0` `+0` zeroing (including `inf`/`NaN` rows) against `libref` `embed_lookup` (skips with exit `77` if `libref` is absent).
+- `gemma4_ktq_claim_test`: `dlopen(RTLD_NOW)` ABI and claim verification.
 
 ## See Also
 
-- [Glossary (`docs/GLOSSARY.md`)](../../docs/GLOSSARY.md)
-- [Environment Variables (`docs/ENVIRONMENT.md`)](../../docs/ENVIRONMENT.md)
-- [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Serving Examples](../../examples/README.md) | [Glossary](../../docs/GLOSSARY.md) | [Environment](../../docs/ENVIRONMENT.md) | [Build Guide](../../docs/BUILD.md)

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
 # plugins/hyv4flash_ktq/CMakeLists.txt -- Tencent Hy4-flash KTQ architecture plugin (ABI 49).
 
 rad_add_plugin(hyv4flash architectures

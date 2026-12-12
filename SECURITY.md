@@ -4,13 +4,14 @@
 
 | Release Line | Radiance Base | Plugin ABI | Status |
 |---|---|---|---|
-| `ktq-2.8.0-r*` | Radiance `v2.8.0` | ABI 49 | Supported |
+| `ktq-2.9.0-r*` | Radiance `v2.9.0` | ABI 50 | Supported |
+| `ktq-2.8.0-r*` | Radiance `v2.8.0` | ABI 49 | End of life |
 | `ktq-2.7.0-r*` | Radiance `v2.7.0` | ABI 49 | End of life |
 | `ktq-2.6.0-r*` | Radiance `v2.6.0` | ABI 48 | End of life |
 | `exl3-2.5.0-r*` | Radiance `v2.5.0` | ABI 47 | End of life |
 | `exl3-2.4.1-r*` | Radiance `v2.4.1` | ABI 46 | End of life |
 
-Only the latest release on the active `ktq-2.8.0-r*` line receives security fixes and updated prebuilt binaries.
+Only the latest release on the active `ktq-2.9.0-r*` line receives security fixes and updated prebuilt binaries.
 
 ## Reporting a Vulnerability
 

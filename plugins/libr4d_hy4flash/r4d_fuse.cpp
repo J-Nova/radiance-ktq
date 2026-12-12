@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_fuse.cpp -- the chain of unfused ops each fused kernel computes in one launch.
  *
  * `RadKernelInfo::replaces` (rad_abi.h) makes a fused row's claim to be byte-identical to the ops

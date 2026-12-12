@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_iqr.h -- the narrow int8-grid weights (IQR) as libr4d keeps them in VRAM: the stored codes
  * reordered for the GEMMs that decode them, never widened. Pure C++ (no HIP), shared by the layout
  * hooks (r4d_iqr_layout.cpp) and the kernels (r4d_gemm_iqr.hip).
