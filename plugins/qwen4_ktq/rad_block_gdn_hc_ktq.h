@@ -99,7 +99,7 @@ struct GdnHcKTQ {
     KtqDenseWeight wt_in{}, wt_z{}, wt_out{}, wt_ab{};
     LinearQ        in_lin{}, z_lin{}, out_lin{};
     QuantAct       q_o{};
-    KtqAq          aq_in{};
+    KtqAq          aq_in{}, aq_out{};
     bool           cr_codes = false;
 
     rad_op  op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
@@ -384,7 +384,12 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         RAD_ARCH_TRY(out_lin.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
                                      RAD_SHARD_COL, grp_layer(l), { src.out }, w.o, w.h.x));
     } else {
-        op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o.x, w.h.x);
+        if (w.aq && wt_out.is_ktq && ktq_kernel_opts().int8_verify) {
+            RAD_ARCH_TRY(aq_out.declare(b, g.max_tok, v_dim, "none", 0.0, 0.0, g.act_dtype,
+                                        {&wt_out}, w.aq, w.o.x, 0, 0, 0, /*allow_xb=*/false));
+        }
+        op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o.x, w.h.x,
+                               aq_out.op ? &aq_out : nullptr, 0);
     }
 
     if (g.world > 1)
@@ -570,7 +575,8 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const 
     if (cfg.trunk_i8) {
         out_lin.step(c, w.o, w.h.x, T);
     } else {
-        issue_ktq_proj(c, op_out, T, wt_out, w.o.x, w.h.x);
+        const KtqAq* aqo = aq_out.issue(c, T);
+        issue_ktq_proj(c, op_out, T, wt_out, w.o.x, w.h.x, aqo);
     }
     if (own_ar && op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
 }

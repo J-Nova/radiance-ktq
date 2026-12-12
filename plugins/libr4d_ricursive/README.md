@@ -23,11 +23,11 @@ Stock Radiance `v2.9.0` natively ships chained `dflash_conv_had_quant_i8g` and `
 
 ## Usage
 
-Load `libr4d_ricursive` ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_ricursive` ahead of stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_ricursive,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Build and Test

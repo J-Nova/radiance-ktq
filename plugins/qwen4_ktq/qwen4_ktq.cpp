@@ -383,7 +383,7 @@ static long long dflash_block(const RadModelMeta* meta) {
  * ktqi_rerank (zero extra VRAM) at TP1/TP2/TP4, or an optional dflash.rerank_head.weight copy. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer, const char* lm_src) {
-    Names nm;
+    Names nm(ctx->scope ? ctx->scope : "");
     Dflash2::Config dc{};
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
@@ -415,7 +415,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     dc.sel_rank    = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
     dc.sel_topk    = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
     dc.causal      = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
+    if (rad_meta_geti(meta, "draft.use_sliding_window", 0) ||
+        rad_meta_geti(meta, "draft.dflash_config.use_swa", 0))
         dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
                                   rad_meta_geti(meta, "draft.sliding_window", 0));
     if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
@@ -918,21 +919,22 @@ static void issue_gather_hc_write_read(RadCtx* c_, rad_op op, int64_t rows,
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     KtqActScope act_scope(meta, QWEN4_KTQ_ARCH_ID);
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    const int slot = rad_build_slot(ctx);
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
     /* the model's kernel options (ktq_kernel_opts.h): qwen4_ktq's row for every build of this source (int8_verify on),
      * read by the shared helpers below */
     const KtqKernelOpts kopts = ktq_kernel_opts_build(b, "qwen4_ktq", !ctx->shape_probe && ctx->rank == 0);
     KtqKernelOptsScope kopts_scope(&kopts);
     static thread_local Model probe_model;
-    Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     if (!ctx->shape_probe && m.pipe_cu_h) rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
     m = Model{};
     struct ProbeReset {
         Model* pm;
         ~ProbeReset() { if (pm) *pm = Model{}; }
     } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
-    Names nm;
+    Names nm(ctx->scope ? ctx->scope : "");
 
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16,
                            /*arch_splits_ff=*/!QWEN4_KTQ_DENSE,
@@ -1545,25 +1547,32 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- Working buffers. */
     const int64_t T  = g.max_tok;
     m.piece_rows     = g.max_tok < 2048 ? g.max_tok : 2048;
-    if (ctx->shape_probe) {
-        m.span_on   = g_model[rad_build_slot(ctx)].span_on;
-        m.pass_step = g_model[rad_build_slot(ctx)].pass_step;
+    const bool live_slot = slot >= 0 && slot < MAX_SLOTS && g_model[slot].g.max_tok > 0;
+    if (ctx->shape_probe && live_slot) {
+        m.span_on   = g_model[slot].span_on;
+        m.pass_step = g_model[slot].pass_step;
     } else {
         m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
                     g.max_tok > m.piece_rows;
 #if !QWEN4_KTQ_DENSE
         m.pass_step = ctx->span_pass_step != 0 && m.span_on;
-        if (ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
+        if (!ctx->shape_probe && ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
             rad_note(b, "--prefill-span-pass step: routed pass stays one checkpoint interval "
                         "(this deployment has no step wider than an interval)");
-        if (m.pass_step && g.rank == 0)
+        if (!ctx->shape_probe && m.pass_step && g.rank == 0)
             rad_note(b, "%s: --prefill-span-pass step: routed MoE pass widened to %lld rows "
                         "(piece %lld)", QWEN4_KTQ_ARCH_ID, (long long)g.max_tok,
                      (long long)m.piece_rows);
 #endif
     }
 #if !QWEN4_KTQ_DENSE
-    if (m.pass_step) m.moecfg.rows = g.max_tok;
+    if (m.pass_step) {
+        const int64_t max_rsrc_rows = (g.n_embd > 0 && m.moecfg.top_k > 0)
+            ? std::max<int64_t>(2048, ((int64_t)0x70000000LL) /
+                                      (m.moecfg.top_k * 2 * ((4 * g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
+            : g.max_tok;
+        m.moecfg.rows = std::min(g.max_tok, max_rsrc_rows);
+    }
     const int64_t ER = m.moecfg.rows * m.moecfg.top_k;
 #endif
     if (m.span_on) {
@@ -1593,6 +1602,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               ? g.n_vocab_all : g.n_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, lcols});
     if (!m.b_h || !m.a_x.x || !m.b_inj || !m.b_inj2 || !m.b_logits) return RAD_E_INVAL;
+    /* hc_inj and hc_inj2 stay live across each sub-block (attn/GDN/QSA and MLP/MoE) even when
+     * hc_mix / hc_ffn are declared ahead of the sub-block without a trailing hc_write_read
+     * (such as TP4 or HIP=OFF). Mark both concurrent so transient sub-block buffers never alias them. */
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- DFlash2 trunk taps and optional PP packed relay buffer (declared before layers). */
@@ -1718,10 +1732,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.b_ffn_gu || !m.b_ffn) return RAD_E_INVAL;
     m.aq.name     = nm.f("aq");
     m.aq.rows     = T;
-    m.aq.width    = ktq_aq_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.width    = ktq_aq_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
     m.aq.name_xb  = nm.f("aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
-    m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { g.n_ff, 1 } });
+    m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
 #else
     m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
@@ -1756,10 +1770,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t sh_w = m.moecfg.n_ff_shared > 0 ? m.moecfg.n_ff_shared : 128;
         m.aq.name     = nm.f("aq");
         m.aq.rows     = T;
-        m.aq.width    = ktq_aq_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { sh_w, 1 } });
+        m.aq.width    = ktq_aq_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { sh_w, 1 } });
         m.aq.name_xb  = nm.f("aq_xb");
         m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
-        m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { sh_w, 1 } });
+        m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { sh_w, 1 } });
     }
 #endif
 
@@ -2059,8 +2073,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.mlp.sh_down_first_hi = kPrefetchRows;
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
-        if (lay.mlp.c.expert_ktqi && g.world == 1 && lay.hc_ffn.op_write != 0)
-            lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
+        if (lay.mlp.c.expert_ktqi) {
+            if (g.world == 1 && lay.hc_ffn.op_write != 0)
+                lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
+            else if (g.world > 1)
+                lay.mlp.declare_ktqi_down_gather(b);
+        }
         {
             HyperConn::GatherSrc gs{};
             gs.ye     = lay.mlp.w.edn;
@@ -2102,11 +2120,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
 
     /* ---- Weight prefetch when supported (GDN out_proj on TP1+ during recurrent update, plus
-     * TP > 1 beside-AR prefetches with verify-band workgroup counts). */
+     * TP > 1 beside-AR prefetches with verify-band workgroup counts). Skip nontemporal ktqi
+     * trunk weights (KTQR4D_NT decode GEMVs bypass L2/MALL, so prefetching them wastes HBM
+     * bandwidth and evicts live activations/KV/routers), while keeping temporal i8a8h, bf16,
+     * and router prefetches enabled. */
     if (!ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
             if (!lay.owned) continue;
-            if (!lay.full) {
+            if (!lay.full && (lay.gdn.cfg.trunk_i8 || !lay.gdn.wt_out.is_ktq)) {
                 const int64_t gdn_pf_b = lay.gdn.pf_out_bytes(kGdnOutPrefetchBytes);
                 lay.gdn.op_pf_out     = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b);
                 lay.gdn.op_pf_out_v   = decl_prefetch(b, lay.gdn.pf_out_weight(), gdn_pf_b,
@@ -2116,7 +2137,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 lay.gdn.pf_out_v_rows = kVerifyRows;
             }
             if (g.world > 1) {
-                if (lay.full) {
+                if (lay.full && (lay.attn.trunk_i8 || !lay.attn.wt_o.is_ktq)) {
                     const int64_t attn_pf_b = lay.attn.pf_o_bytes(kAttnOutPrefetchBytes);
                     lay.attn.op_pf_o     = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b);
                     lay.attn.op_pf_o_v   = decl_prefetch(b, lay.attn.pf_o_weight(), attn_pf_b,
@@ -2124,14 +2145,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     lay.attn.pf_o_v_rows = kVerifyRows;
                 }
 #if QWEN4_KTQ_DENSE
-                const int64_t mlp_pf_b = lay.mlp.wt_gate_up.pf_bytes(kMlpPrefetchBytes);
-                lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b);
-                lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b,
-                                               kPrefetchBlocksVerify);
+                if (!lay.mlp.wt_gate_up.is_ktq) {
+                    const int64_t mlp_pf_b = lay.mlp.wt_gate_up.pf_bytes(kMlpPrefetchBytes);
+                    lay.op_pf_gu   = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b);
+                    lay.op_pf_gu_v = decl_prefetch(b, lay.mlp.wt_gate_up.pf_weight(), mlp_pf_b,
+                                                   kPrefetchBlocksVerify);
+                }
 #else
                 if (lay.mlp.w_router) {
-                    lay.op_pf_router   = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes);
-                    lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, kRouterPrefetchBytes,
+                    const int64_t router_pf_b = std::min<int64_t>(
+                        kRouterPrefetchBytes, lay.mlp.c.n_expert_all * g.n_embd * 2);
+                    lay.op_pf_router   = decl_prefetch(b, lay.mlp.w_router, router_pf_b);
+                    lay.op_pf_router_v = decl_prefetch(b, lay.mlp.w_router, router_pf_b,
                                                        kPrefetchBlocksVerify);
                 }
 #endif
@@ -2250,10 +2275,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if ((m.pipe.is_first_stage() && !m.op_embed) ||
         (m.pipe.is_last_stage() && (!m.op_gather || !m.op_logits)))
         return RAD_E_INVAL;
-    if (m.pipe.is_last_stage()) {
-        /* op_logits reads m.a_x.x directly when op_gather is bypassed on identity decode steps. */
-        RAD_ARCH_TRY(rad_op_reads(b, m.op_logits, &m.a_x.x, 1));
-    }
 
     /* ---- Optional DFlash2 block-diffusion drafter (replaces native MTP when packed). */
     if (want_df) {
@@ -2576,9 +2597,16 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
-    Model& m = g_model[rad_slot(c)];
+    if (!c || !batch) return;
+    const int slot = rad_slot(c);
+    if (slot < 0 || slot >= MAX_SLOTS) {
+        rad_step_fail(c, "qwen4_ktq: slot out of range");
+        return;
+    }
+    Model& m = g_model[slot];
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    if (!batch->enc && T <= 0) return;
 
     if (batch->enc) {
         if (m.pipe_vis.on) {
@@ -2797,8 +2825,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!mix_read_done) m.mixer.read_pieces(c, T);
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] + 1 != (int)m.layers.size()) continue;
-            RAD_ISSUE(c, m.op_tap, brows(m.a_x.x, T),
-                      bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+                        bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
         }
         if (batch->n_out > 0) {
             /* Always gather into the declared logits input buffer m.b_hout so core consumers
@@ -2825,7 +2853,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     if (!c || !batch) return 0;
     if (batch->enc) return 1;
-    Model& m = g_model[rad_slot(c)];
+    const int slot = rad_slot(c);
+    if (slot < 0 || slot >= MAX_SLOTS) return 0;
+    Model& m = g_model[slot];
 
     uint64_t sel = 0;
     if (used_max_h && batch->kv && m.kv_full && m.has_qsa) {

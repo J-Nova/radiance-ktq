@@ -39,7 +39,7 @@ rad-convert <checkpoint> \
 
 See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) for a ready-to-use serving config:
 
-- **Kernel order:** Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of stock `libr4d` (`"libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"`). `libr4d_qwen4_prefill.so` accelerates long-context sparse QSA prefill (`BQ=2`/`BQ=4`), `libr4d_qwen4moe.so` adds 16-head QSA dense support and chained TP1/TP2 BF16-HC MoE-gather/AR junctions, and stock `v2.9.0` `libr4d.so` serves base QSA, `qsa_work_bkey_tail`, DFlash2 fused convs, and `hc_write`/`hc_read`/`hc_write_read`.
+- **Kernel order:** Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of stock `libr4d` (`"libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"`). `libr4d_qwen4_prefill.so` accelerates long-context sparse QSA prefill (`BQ=2`/`BQ=4`), `libr4d_qwen4moe.so` adds 16-head QSA dense support and chained TP1/TP2 BF16-HC MoE-gather/AR junctions, and stock `v2.9.0` `libr4d.so` and `libgeneric.so` serve base QSA, `qsa_work_bkey_tail`, DFlash2 fused convs, and `hc_write`/`hc_read`/`hc_write_read`.
 - **PLE table placement:** FP8 E4M3 (`19.07 GiB`) and 4-bit per-group affine (`~10.7 GiB`) PLE tables stay resident in pinned host RAM (`ngram-placement: ram`) with zero disk page faults. For BF16 PLE containers (`38.15 GiB`) on hosts with limited pinned RAM, switch to `ngram-placement: disk`.
 - **DFlash2 layer replication (`RADIANCE_DF2_REPL`) and short-block drafting (`draft-short-from`):** On multi-GPU runs (`world > 1`) with `n_embd <= 2048`, DFlash2 drafter layers replicate across ranks by default to eliminate per-layer all-reduces. Set `RADIANCE_DF2_REPL=0` to shard drafter layers instead. Use `draft-short-from: 4` to shorten the draft block under `c >= 4` concurrency.
 - **Memory options:** Pass `state-cache-dtype: f16` to halve GDN state VRAM vs `f32`, and `kv-resident` / `kv-host-tokens` to stream cold KV blocks to host RAM up to 1M context.
@@ -56,13 +56,9 @@ See [`examples/qwen4-35b-a3b-tp2.yaml`](../../examples/qwen4-35b-a3b-tp2.yaml) f
 ```bash
 cmake -S . -B build-qwen4 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
-  -DKTQ_BUILD_QWEN4=ON -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF \
-  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_DEEPSEEK41=OFF
-cmake --build build-qwen4 -j
-ctest --test-dir build-qwen4 -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-qwen4 --target qwen4_ktq qwen4_ktq_test qwen4_ktq_claim_test libr4d_qwen4moe_host_test -j
+ctest --test-dir build-qwen4 -R '^(qwen4_ktq|libr4d_qwen4moe)' -L host --output-on-failure
 ```
 
 The host suite runs `qwen4_ktq_test`, `qwen4_ktq_claim_test`, and `libr4d_qwen4moe_host_test`.

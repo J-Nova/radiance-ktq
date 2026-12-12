@@ -2095,12 +2095,8 @@ void test_aq_sites_in_dense_and_moe() {
          * folds rmsnorm directly (single-consumer pre=none aq_gu is off, matching dense Gemma4Mlp). */
         fill_moe_container(40, 42, 26);
         MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
-        std::vector<std::string> akeys;
-        for (const auto& w : g_v3) {
-            if (w.name.find("_exps.") == std::string::npos)
-                akeys.push_back("ktq.act." + w.name);
-        }
-        for (const auto& k : akeys) { mm.keys.push_back(k.c_str()); mm.vals.push_back("a8g128"); }
+        mm.keys.push_back("ktq.act.*");
+        mm.vals.push_back("a8g128");
         mm.m.n_kv = (int)mm.keys.size();
         mm.m.kv_key = mm.keys.data();
         mm.m.kv_val = mm.vals.data();

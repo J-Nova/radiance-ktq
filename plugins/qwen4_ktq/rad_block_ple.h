@@ -235,6 +235,10 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                            sp->block[0] == 1 && sp->block[1] > 0 &&
                            (HD % sp->block[1] == 0) &&
                            te.n_planes == 2 + (tp ? 1 : 0);
+    const bool is_fp8 = !known || (rad_enc_is(&te, "affine") && !te.transform[0] &&
+                                   te.n_planes == 2 && cp && sp &&
+                                   cp->dtype == RAD_F8E4M3 && sp->dtype == RAD_BF16 &&
+                                   (sp->extent[0] <= 1) && (sp->extent[1] <= 1));
     if (table_bf16) {
         w_table = decl_w(b, tn, RAD_BF16, {c.rows, HD}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                          grp_model());
@@ -249,11 +253,15 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
             w_lut = decl_view(b, nm.f("blk.%d.ple_ngram.table", layer), tn, "table", tp->dtype,
                               {tp->extent[0], tp->extent[1]}, RAD_ACCESS_PER_TOKEN,
                               RAD_SHARD_NONE, grp_model());
-    } else {
+    } else if (is_fp8) {
         w_table = decl_view(b, tn, nullptr, "codes", RAD_F8E4M3, {c.rows, HD},
                             RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         w_scale = decl_view(b, nm.f("blk.%d.ple_ngram.scale", layer), tn, "scale", RAD_BF16, {1},
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
+    } else {
+        std::fprintf(stderr, "radiance: blk.%d.ple_ngram.weight has unsupported PLE encoding '%s'\n",
+                     layer, te.scheme);
+        return RAD_E_DTYPE;
     }
 
     /* I64: the multipliers are ~2.4e13 (a token id times one fills 63 bits), so narrowing them
