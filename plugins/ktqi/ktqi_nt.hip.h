@@ -512,12 +512,19 @@ __attribute__((amdgpu_waves_per_eu((MT > 1 || R::NW == 3 || NPW == 4) ? 6 : 8, (
 ktqi_gemm_nt_kernel(KtqiGemm q) {
   if constexpr (CH::on) r4d_chain_wait();
   KTQR4D_KARG_PREFETCH();
+  /* Materialize architected ttmp workgroup IDs into plain SGPRs after r4d_chain_wait() so LLVM
+   * cannot schedule a ttmp read between v_cmp and v_cndmask in nt_pass (radisa ALU_WAIT_TTMP). */
+  int cb = (int)blockIdx.x;
+  int by = (int)blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(cb), "+s"(by));
+#endif
   extern __shared__ float lds[];
   const Ktqr4dDenseGemm& p = q.g;
   const Planes w = planes_of(p, 0);   // the one weight
-  const int rc = (int)blockIdx.y * KTQ_BLOCK * MT * RG;
+  const int rc = by * KTQ_BLOCK * MT * RG;
   if (rc < p.T)
-    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, (int)blockIdx.x, rc, min(rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
+    nt_pass<R, NPW, MT, PREP, RG, KS, DOT, PL>(p, w, cb, rc, min(rc + KTQ_BLOCK * MT * RG, (int)p.T), lds, q.m, q.ksn,
                                       q.part, q.kctr, q.r16, q.cnt);
   if constexpr (CH::on) r4d_chain_done();
 }

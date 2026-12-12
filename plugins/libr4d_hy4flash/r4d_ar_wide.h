@@ -110,7 +110,11 @@ __device__ __forceinline__ void r4d_ar_handshake(const R4DArWidePeers<S, NPEERS>
     }
   }
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    int pr = peers.rank[0];
+#pragma unroll
+    for (int p = 1; p < NPEERS; ++p)
+      if (tid == p) pr = peers.rank[p];
+    const unsigned int* f = &my_flags[(size_t)b * WS + pr];
     unsigned long long z = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
@@ -154,7 +158,11 @@ __device__ __forceinline__ void r4d_ar_await(const R4DArWidePeers<S, NPEERS>& pe
   const int tid = threadIdx.x;
   if (tl && tid == 0) tl[0] = (long long)wall_clock64();
   if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    int pr = peers.rank[0];
+#pragma unroll
+    for (int p = 1; p < NPEERS; ++p)
+      if (tid == p) pr = peers.rank[p];
+    const unsigned int* f = &my_flags[(size_t)b * WS + pr];
     unsigned long long z = 0;
     while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
       __builtin_amdgcn_s_sleep(2);
