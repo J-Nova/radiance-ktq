@@ -96,6 +96,7 @@ __device__ __forceinline__ float r4d_wave_max(float v) { return r4d_xor_max<32>(
 /* Workgroup barrier scoped to LDS only, avoiding gfx12 global_inv L0/L1 invalidates. */
 __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
