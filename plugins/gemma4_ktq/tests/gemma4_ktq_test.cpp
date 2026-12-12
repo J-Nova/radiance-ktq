@@ -3432,7 +3432,7 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
                     n_add   += o->op == "add";
                     n_fin   += (is.op == gm.op_final);
                 }
-                assert(n_jlast == 1 && n_scale == 0 && n_add == kE4bLayers && n_fin == 0);
+                assert(n_jlast == 1 && n_scale == 0 && n_add == kE4bLayers + 1 && n_fin == 0);
                 if (T == 1 && world == 1) {
                     assert(n_sw == 2 * kE4bLayers - 1 && n_arq == 0 && n_rq == 1);
                 } else if (T == 1 && world == 2) {

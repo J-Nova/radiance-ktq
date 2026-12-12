@@ -5267,7 +5267,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool mlp_tail_fused = m.fuse && use_jlast;
         l.mlp.step_rows(c, batch, R, m.fuse, mlp_tail_fused, far_r, mlp_aq_r);
         if (use_jlast) {
-            m.j_last.step(c, R, far_r);
+            const bool ple_r = m.n_ple > 0 && m.pipe_cfg.is_first_stage();
+            m.j_last.step(c, R, far_r && !ple_r && !m.moe);
         } else {
             RAD_ISSUE_N(c, l.op_scale, R, brows(m.b_x, R), RAD_W(l.w_scalar), brows(m.b_x, R));
             RAD_ISSUE_N(c, m.op_final, R, brows(m.b_x, R), RAD_W(m.w_out), brows(m.b_h, R));
