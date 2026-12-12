@@ -3245,7 +3245,7 @@ void test_issue_255_router_f16_adaptive_mla() {
         const RecBuf* pw8 = rad_fake::find_b(b8, "blk.5.mla_pages_wide");
         assert(pw8 && pw8->d.shape[0] == 8 && pw8->d.shape[1] == 2048);
 
-        auto pf_s1_8k = rad_fake::kit(b8, {}, { 8192 }, 64);
+        auto pf_s1_8k = rad_fake::kit(b8, {}, { 8192 }, 0);
         auto pf_s5_2k = rad_fake::kit(b8, {}, { 512, 512, 512, 512, 512 }, 64);
         auto v8 = rad_fake::run_passes(b8, bailing_ktq::step,
                                        { pf_s1_8k.get(), pf_s5_2k.get() }, 0, 2);
