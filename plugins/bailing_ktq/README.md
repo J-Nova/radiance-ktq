@@ -31,7 +31,7 @@ KTQ architecture plugin (`mad` codebook) for inclusionAI Bailing / Ling hybrid M
 3. **Skip dead MTP prefill attention (`kv_only`):** On intermediate history prefill chunks (`draft_pass < 0 && n_draft_out <= 0`), `draft_pass()` runs only `op_norm -> w_kv_a -> op_kv_norm -> op_k_rope -> op_store` into the latent KV cache instead of running full absorbed `mla_attn_paged` and discarding the output.
 4. **Fused `moe_ktq_down_gather` and TP2/4 `shared_one_external`:** Wires `declare_ktqi_down_gather()` on trunk and MTP MoE layers (eliminating 40 `moe_gather_inv` launches on prefill) and uses `shared_one_external = 1` across TP1/TP2/TP4 (eliminating 41 unchained `fill_bf16` chain breaks per decode step).
 5. **KDA fusion (`attn_qkvfg`) and prefetch overlap:** Auto-detects 3-way `attn_qkvfg` (`5 * W`, eliminating 70 extra dense GEMMs per step), 2-way `attn_qkv` + `attn_fg`, or unfused projections. Prefetches `wt_output` into L2 (`op_pf_out`, clamped to `min(8 MiB, weight_bytes)`) on TP1/TP2/TP4 decode/verify steps (`D <= 4`, `T <= 32`), alongside `prefetch_beside` and TP2/TP4 `sh_down_first`.
-6. **Decompressed MLA prefill and `libr4d_bailing`:** Routes non-speculative prefill batches (`T >= 64`, `S <= 4`) through decompressed MLA attention. Load `libr4d_bailing` ahead of stock `libr4d` to replace scalar `mla_expand_paged` and `mla_expand_rows` with RDNA 4 BF16 WMMA kernels.
+6. **Decompressed MLA prefill:** Routes non-speculative prefill batches (`T >= 64`, `S <= 4`) through decompressed MLA attention (`mla_expand_paged` / `mla_expand_rows`, served natively as BF16 WMMA kernels by stock Radiance `v2.9.0` `libr4d.so`).
 
 ## Serving and Tuning Guide
 
@@ -55,12 +55,9 @@ See [`examples/ling-air-vl-tp2.yaml`](../../examples/ling-air-vl-tp2.yaml) for a
 ```bash
 cmake -S . -B build-bailing -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
-  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_BAILING=ON
-cmake --build build-bailing -j
-ctest --test-dir build-bailing -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-bailing --target bailing_ktq bailing_ktq_test bailing_ktq_claim_test -j
+ctest --test-dir build-bailing -R '^bailing_ktq' -L host --output-on-failure
 ```
 
 The host suite runs `bailing_ktq_test` and `bailing_ktq_claim_test`.

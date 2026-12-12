@@ -5,7 +5,7 @@
 #
 # Orchestrates:
 #   1. tools/verify_oot.sh      (full Release build, host/claim tests, rad-info, rad-schemas, chain audit, isolated builds)
-#   2. tools/package_release.sh (drop-in 12-plugin .tar.gz + .sha256)
+#   2. tools/package_release.sh (drop-in 16-plugin .tar.gz + .sha256)
 #   3. tools/smoke_docker_oot.sh --tarball (bind-mount + Dockerfile.overlay on unmodified stock image)
 #   4. tools/release_notes_draft.py (contributor attribution + structured release notes draft)
 #
@@ -33,7 +33,7 @@ Usage: release_oot.sh --version <tag> [options] [-- <extra-cmake-args...>]
 Prepare and verify a radiance-ktq release tarball without pushing tags or publishing.
 
 Options:
-  --version TAG      Release version tag (e.g. ktq-2.8.0-r0.6.5) [required]
+  --version TAG      Release version tag (e.g. ktq-2.9.0-r0.6.9) [required]
   --prefix DIR       Installed Radiance ABI 50 SDK prefix [required for live run]
   --arch TAG         Release archive arch tag (default: linux-x86_64-gfx1201)
   --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.9.0)
@@ -92,7 +92,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-2.8.0-r0.6.5)" >&2
+  echo "ERROR: --version is required (e.g. ktq-2.9.0-r0.6.9)" >&2
   usage >&2
   exit 2
 fi

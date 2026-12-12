@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Deadcode, keptn42, and the radiance contributors
-# plugins/qwen4_ktq/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense KTQ multi-claim plugin (ABI 49).
+# plugins/qwen4_ktq/CMakeLists.txt -- Qwen4-Exp, Qwen4-MoE, and Qwen4 dense KTQ multi-claim plugin (ABI 50).
 
 rad_add_plugin(qwen4_ktq architectures
   SOURCES qwen4_ktq_plugin.cpp

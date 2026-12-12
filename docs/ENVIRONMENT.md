@@ -112,21 +112,18 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 |---|---|---|---|---|
 | `RADIANCE_DS41_ETP` | `0` | `0`, `1` | Supported | Enable 4-class (`e % 4`) width-sharded `_mod4` expert tensor parallelism across TP8 ranks (`deepseek41_ktq.cpp`). |
 | `RADIANCE_DS41_CHAIN` | `0` | `0`, `1`, `2` | Tuning | Set `RadArchProbe::chain_pays` (`1` = spec-only, `2` = always) for DeepSeek-V4.1-Flash. |
-| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, and overlap toggles in `deepseek41_ktq.cpp`. |
+| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
 | `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
 
 ## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `R4D_NT_WEIGHTS` | `0` | `0`, `1` | Tuning | Toggle non-temporal weight load hints in `libr4d_hy4flash` (`r4d_common.h`). |
 | `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` all-reduce (`r4d_ar_entry.hip`). |
-| `R4D_GEMMCFG` | unset | non-empty | Debug / Test | Print selected GEMM kernel configurations in `libr4d_hy4flash` (`r4d_gemm_args.h`). |
-| `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across all five `libr4d_*` delta kernel plugins (`r4d_args.h`). |
+| `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 
 ## See Also
 
 - [docs/BUILD.md](BUILD.md): Build options, CMake toggles, and GPU gate usage.
 - [docs/GLOSSARY.md](GLOSSARY.md): Definitions of KTQ and Radiance terms.
-- [docs/PERFORMANCE.md](PERFORMANCE.md): Measured tuning notes and kernel pass history.
 - [docs/PP2XTP2.md](PP2XTP2.md): Experimental `PP2xTP2` setup, launch topology, and caveats.
