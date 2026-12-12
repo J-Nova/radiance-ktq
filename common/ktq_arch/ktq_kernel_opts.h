@@ -76,6 +76,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "ricursive_ktq", 0, 5.1 },
         /* Ling-3.0 / LingSante (bailing_ktq): on for multi-sequence MTP verify and short prefill chunks (17..128 rows) */
         { "bailing_ktq", 1, 0.0 },
+        /* Nemotron-H 74B (nemotronh_ktq): automatic int8_verify up to 5.10 bpw (off at K6) */
+        { "nemotronh_ktq", 0, 5.1 },
         /* Nemotron-3.5-Embed/Rerank (nemotron35_embed_ktq): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "nemotron35_embed_ktq", 0, 5.1 },
         { "*", 0, 0.0 },
