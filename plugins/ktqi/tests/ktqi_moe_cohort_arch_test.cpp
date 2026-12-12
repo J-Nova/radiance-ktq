@@ -54,6 +54,9 @@ MoeQKTQ::Wire make_moe_wire(RadBuilder* b, const Geom& g, const MoeQKTQ::Config&
         w.h.s8 = rad::arch::decl_b(b, "hs8", RAD_F32, { T, g.n_embd / 128 });
         w.h.g8 = 128;
         w.h.q8_rot = true;
+        w.gather_q8 = rad::arch::decl_b(b, "gq8", RAD_I8, { T, g.n_embd });
+        w.gather_s8 = rad::arch::decl_b(b, "gs8", RAD_F32, { T, g.n_embd / 128 });
+        w.gather_g8 = 128;
     }
     w.logits = rad::arch::decl_b(b, "logits", RAD_BF16, { R, ne_all });
     w.ids = rad::arch::decl_b(b, "ids", RAD_I32, { R, cfg.top_k });
@@ -301,7 +304,6 @@ void test_gather_q8_and_dn_gather_threshold() {
     MoeQKTQ::Src src{};
     src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
     src.cfg.n_ff_exp = F; src.cfg.rows = 256; src.cfg.no_reduce = 1;
-    src.cfg.gather_q8 = 1;
     src.norm = "blk.0.ffn_norm.weight";
     src.router = "blk.0.ffn_gate_inp.weight";
     src.experts_gate_up = "blk.0.experts.gate_up_proj";
@@ -355,7 +357,7 @@ void test_dflash2_on_wire_op_rr_ext_width() {
     const RadModelMeta* meta = mkv.meta();
 
     RadBuildCtx bctx = rad_fake::spec_ctx(0, 1, 7);
-    bctx.max_tokens = 64;
+    bctx.max_tok = 64;
     bctx.max_seqs = 2;
 
     Names nm;
@@ -367,20 +369,22 @@ void test_dflash2_on_wire_op_rr_ext_width() {
     target.n_head_kv = 2;
     target.head_dim = 64;
     target.n_vocab = 4096;
+    target.n_vocab_all = 4096;
     target.max_tok = 64;
     target.max_seqs = 2;
+    target.max_ctx = 128;
     target.dtype = "bf16";
     target.act_dtype = RAD_BF16;
-    target.kv_dtype = RAD_BF16;
+    target.kv_dtype = "bf16";
     target.w_bf16 = true;
     target.world = 1;
     target.rank = 0;
-    target.rope_freq = 10000.0;
-    target.eps = 1e-6;
+    target.theta = 10000.0f;
+    target.eps = 1e-6f;
 
     rad_buf src_buf = rad::arch::decl_b(&b, "df_src_tap", RAD_BF16, { 64, 512 }, RAD_BUF_PERSIST);
     rad_weight tok_w = rad::arch::decl_w(&b, "token_embd.weight", RAD_BF16, { 4096, 512 },
-                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, 0);
+                                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, rad::arch::grp_embed());
 
     Dflash2MetaOpts o{};
     o.base_layer = 4;
