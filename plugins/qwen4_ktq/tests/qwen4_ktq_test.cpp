@@ -3084,7 +3084,8 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
               m.layers[1].ffn_next_gather);
         CHECK(has_op(fb, "ar_hc_write_read"));
         CHECK(has_op(fb, "ar_gather_hc_write_read"));
-        CHECK(!has_op(fb, "moe_ktq_down_gather"));
+        CHECK(has_op(fb, "moe_ktq_down_gather"));
+        CHECK(!m.layers[0].mlp.dng_writes_hc());
     }
 
     /* KTQ_FUSE_HC_JUNCTION=0 disables all fused HyperConn junctions cleanly. */
@@ -4894,14 +4895,18 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_LINT(fb, &rc32);
     }
 
-    /* 2. TP2 and TP4 prefill T = 256 (above ar_gather_hc_write's 128-row fold band) issue
+    /* 2. TP2 wht6 lossy-wire prefill (above tp_wire_min_bytes) and TP4 prefill issue
      *    moe_ktq_down_gather into moe_out before all_reduce and pass lint_step (verifying hc_inj
-     *    and hc_inj2 never alias last-layer attention/MLP buffers on TP4). At TP2 T = 128,
-     *    ar_gather_hc_write takes precedence (n_dng == 0). */
+     *    and hc_inj2 never alias last-layer attention/MLP buffers on TP4). On TP2 exact wire,
+     *    single-launch ar_gather_hc_write takes precedence (n_dng == 0). */
     for (int world : {2, 4}) {
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, world, 0);
         ctx.max_tok = 256;
+        if (world == 2) {
+            ctx.tp_wire_lossy = 1;
+            ctx.tp_wire_min_bytes = 65536;
+        }
         REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4moe_ktq::g_model[0];
         CHECK(m.layers[0].mlp.op_dn_gather != 0);
@@ -4920,9 +4925,13 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_EQ(n_dn, 0);
 
         if (world == 2) {
-            const RadCtx rc128 = run_step_ctx(fb, 2, 128, RAD_PHASE_PREFILL);
-            CHECK(rc128.step_fail.empty());
-            CHECK_LINT(fb, &rc128);
+            RadBuilder fb_exact;
+            RadBuildCtx ctx_exact = make_ctx(0, 2, 0);
+            ctx_exact.max_tok = 256;
+            REQUIRE_EQ(qwen4moe_ktq::declare(&fb_exact, &meta, &ctx_exact), RAD_OK);
+            const RadCtx rc_ex = run_step_ctx(fb_exact, 2, 256, RAD_PHASE_PREFILL);
+            CHECK(rc_ex.step_fail.empty());
+            CHECK_LINT(fb_exact, &rc_ex);
         }
     }
 
@@ -4994,6 +5003,7 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         pmv.add("ngram_vocab_size_base", "1024");
         pmv.add("make_ngram_vocab_size_divisible_by", "128");
         pmv.add("split_ngram_parts", "4");
+        pmv.add("eos_token_id", "248044");
         const RadModelMeta pmeta = pmv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
         RadBuilder fb;
         fb.encs.push_back({ "blk.1.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 64) });
