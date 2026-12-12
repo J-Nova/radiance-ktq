@@ -451,16 +451,18 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * first such quantises the bf16 plane and a second reads those codes, so two int8 projections
      * must agree in rotation and group (LinearQ refuses the pair otherwise). */
     {
+        Geom gi = g;
+        gi.w_bf16 = false;
         const char* kb = nm.f("blk.%d.ple_key", layer);
         const char* vb = nm.f("blk.%d.ple_value", layer);
         RadEncoding ke{}, ve{};
         const bool kk = weight_enc(b, nm.f("%s.weight", kb), &ke);
         const bool vk = weight_enc(b, nm.f("%s.weight", vb), &ve);
-        const bool k8 = !g.w_bf16 && kk && (linear_is_w8(ke) || linear_is_w8h(ke));
-        const bool v8 = !g.w_bf16 && vk && (linear_is_w8(ve) || linear_is_w8h(ve));
+        const bool k8 = kk && (linear_is_w8(ke) || linear_is_w8h(ke));
+        const bool v8 = vk && (linear_is_w8(ve) || linear_is_w8h(ve));
         a_embd.x = b_embd;
         if (k8 || v8)
-            RAD_ARCH_TRY(a_embd.declare_qs(b, nm, g, "ple_emb_dev", c.embed_dim, 0, true, false,
+            RAD_ARCH_TRY(a_embd.declare_qs(b, nm, gi, "ple_emb_dev", c.embed_dim, 0, true, false,
                                            linear_w8h_group(k8 ? ke : ve)));
         a_fed = a_embd;
         if (k8 && v8) {
@@ -471,9 +473,9 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         /* Anything but an int8 form is the plain bf16 GEMM, in a quantised model too. */
         Geom gb = g;
         gb.w_bf16 = true;
-        RAD_ARCH_TRY(key.declare(b, nm, k8 ? g : gb, kb, HN, c.embed_dim, RAD_SHARD_NONE,
+        RAD_ARCH_TRY(key.declare(b, nm, k8 ? gi : gb, kb, HN, c.embed_dim, RAD_SHARD_NONE,
                                  grp_model(), { src.key_proj }, a_embd, b_k));
-        RAD_ARCH_TRY(value.declare(b, nm, v8 ? g : gb, vb, g.n_embd, c.embed_dim, RAD_SHARD_NONE,
+        RAD_ARCH_TRY(value.declare(b, nm, v8 ? gi : gb, vb, g.n_embd, c.embed_dim, RAD_SHARD_NONE,
                                    grp_model(), { src.value_proj }, a_fed, b_v));
     }
 

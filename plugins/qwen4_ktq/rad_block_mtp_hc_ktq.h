@@ -92,9 +92,12 @@ struct MtpHcKTQ {
     bool      media = false;
     MediaRows mrows{};
 
-    rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
-    rad_op op_dsel = 0, op_dback = 0, op_logits = 0;
-    rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    rad_op  op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
+    rad_op  op_dsel = 0, op_dback = 0, op_logits = 0;
+    rad_buf b_logits_span = 0;
+    rad_op  op_logits_span = 0, op_logits_gather = 0;
+    int64_t head_span_rows = 0;
+    rad_op  op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                  rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
@@ -122,6 +125,9 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
     mtp_sh_i8 = false;
     w_lm_rr = 0;
     op_rr_ext = 0;
+    b_logits_span = 0;
+    op_logits_span = op_logits_gather = 0;
+    head_span_rows = 0;
     for (int i = 0; i < 3; ++i) rr_w[i] = 0;
     for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i) op_couple[i] = 0;
 
@@ -415,6 +421,28 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
         const int64_t lrows = wt_lm->replicated ? g.n_vocab_all : g.n_vocab;
         op_logits = decl_ktq_proj(b, g.max_logit_rows, lrows, g.n_embd, g.dtype, *wt_lm,
                                    w.hout, w.logits);
+        if (wt_lm->is_ktqi && wt_lm->replicated && wt_lm->r16 && g.world > 1) {
+            const int64_t V = g.n_vocab_all, Vr = V / g.world;
+            if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
+                const int64_t srows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+                b_logits_span = decl_b(b, nm.f("mtp.logits_span"), RAD_F32, {srows, Vr});
+                if (!b_logits_span) return RAD_E_INVAL;
+                op_logits_span = decl_ktq_proj_span(b, srows, Vr, g.n_embd, *wt_lm, g.rank * Vr, V,
+                                                    w.hout, b_logits_span);
+                op_logits_gather = rw(b, RAD_OP(b, "all_gather",
+                                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                       RAD_RANGE("numel", Vr, srows * Vr),
+                                                       RAD_STR("dtype", "f32"),
+                                                       RAD_INT("row", Vr / 8)),
+                                            RAD_NOWEIGHTS),
+                                        {b_logits_span}, {w.logits});
+                if (op_logits_span && op_logits_gather &&
+                    rad_op_resolved(b, op_logits_span) && rad_op_resolved(b, op_logits_gather))
+                    head_span_rows = srows;
+                else
+                    op_logits_span = op_logits_gather = 0;
+            }
+        }
     } else {
         op_logits = rw(b, RAD_OP(b, "logits_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -426,7 +454,7 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
     if (!op_gather || !op_embed || !op_enter || !op_carry || (!q2 && !op_logits))
         return RAD_E_INVAL;
     {
-        rad_op last = op_logits;
+        rad_op last = op_logits_gather ? op_logits_gather : op_logits;
         if (q2) {
             last = dhead.topk.op_merge ? dhead.topk.op_merge
                  : op_rr_ext           ? op_rr_ext
@@ -514,6 +542,10 @@ inline void MtpHcKTQ::step(RadCtx* c, const RadBatch* batch) const {
                         praw(batch->seq_ids, RAD_I32, batch->n_seq),
                         brows(w.couple_draws, L), RAD_B(w.couple_state));
         }
+    } else if (op_logits_span && L <= head_span_rows) {
+        issue_ktq_proj(c, op_logits_span, L, *wt_lm, w.hout, b_logits_span);
+        RAD_ISSUE_N(c, op_logits_gather, L * (g.n_vocab_all / g.world),
+                    brows(b_logits_span, L), brows(w.logits, L));
     } else if (wt_lm->is_ktq) {
         issue_ktq_proj(c, op_logits, L, *wt_lm, w.hout, w.logits);
     } else {
@@ -582,9 +614,12 @@ struct MtpHcDenseKTQ {
     bool      media = false;
     MediaRows mrows{};
 
-    rad_op op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
-    rad_op op_dsel = 0, op_dback = 0, op_logits = 0;
-    rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
+    rad_op  op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
+    rad_op  op_dsel = 0, op_dback = 0, op_logits = 0;
+    rad_buf b_logits_span = 0;
+    rad_op  op_logits_span = 0, op_logits_gather = 0;
+    int64_t head_span_rows = 0;
+    rad_op  op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup kv,
                  rad_kvgroup* qsa_bk, int64_t rotary_dim, rad_weight tok_embd,
@@ -609,6 +644,9 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     q2 = false;
     w_lm_rr = 0;
     op_rr_ext = 0;
+    b_logits_span = 0;
+    op_logits_span = op_logits_gather = 0;
+    head_span_rows = 0;
     for (int i = 0; i < 3; ++i) rr_w[i] = 0;
     for (int i = 0; i < RAD_MTP_COUPLE_MAX_ROUNDS; ++i) op_couple[i] = 0;
 
@@ -761,6 +799,28 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
         const int64_t lrows = wt_lm->replicated ? g.n_vocab_all : g.n_vocab;
         op_logits = decl_ktq_proj(b, g.max_logit_rows, lrows, g.n_embd, g.dtype, *wt_lm,
                                    w.hout, w.logits);
+        if (wt_lm->is_ktqi && wt_lm->replicated && wt_lm->r16 && g.world > 1) {
+            const int64_t V = g.n_vocab_all, Vr = V / g.world;
+            if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
+                const int64_t srows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+                b_logits_span = decl_b(b, nm.f("mtp.logits_span"), RAD_F32, {srows, Vr});
+                if (!b_logits_span) return RAD_E_INVAL;
+                op_logits_span = decl_ktq_proj_span(b, srows, Vr, g.n_embd, *wt_lm, g.rank * Vr, V,
+                                                    w.hout, b_logits_span);
+                op_logits_gather = rw(b, RAD_OP(b, "all_gather",
+                                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                       RAD_RANGE("numel", Vr, srows * Vr),
+                                                       RAD_STR("dtype", "f32"),
+                                                       RAD_INT("row", Vr / 8)),
+                                            RAD_NOWEIGHTS),
+                                        {b_logits_span}, {w.logits});
+                if (op_logits_span && op_logits_gather &&
+                    rad_op_resolved(b, op_logits_span) && rad_op_resolved(b, op_logits_gather))
+                    head_span_rows = srows;
+                else
+                    op_logits_span = op_logits_gather = 0;
+            }
+        }
     } else {
         op_logits = rw(b, RAD_OP(b, "logits_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -772,7 +832,7 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
     if (!op_gather || !op_embed || !op_enter || !op_carry || (!q2 && !op_logits))
         return RAD_E_INVAL;
     {
-        rad_op last = op_logits;
+        rad_op last = op_logits_gather ? op_logits_gather : op_logits;
         if (q2) {
             last = dhead.topk.op_merge ? dhead.topk.op_merge
                  : op_rr_ext           ? op_rr_ext
@@ -866,6 +926,10 @@ inline void MtpHcDenseKTQ::step(RadCtx* c, const RadBatch* batch) const {
                         praw(batch->seq_ids, RAD_I32, batch->n_seq),
                         brows(w.couple_draws, L), RAD_B(w.couple_state));
         }
+    } else if (op_logits_span && L <= head_span_rows) {
+        issue_ktq_proj(c, op_logits_span, L, *wt_lm, w.hout, b_logits_span);
+        RAD_ISSUE_N(c, op_logits_gather, L * (g.n_vocab_all / g.world),
+                    brows(b_logits_span, L), brows(w.logits, L));
     } else if (wt_lm->is_ktq) {
         issue_ktq_proj(c, op_logits, L, *wt_lm, w.hout, w.logits);
     } else {

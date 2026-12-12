@@ -101,6 +101,9 @@ struct MtpHeadKTQ {
     } ffn{};
     rad_op op_gather = 0, op_dsel = 0, op_dback = 0, op_pre_h = 0, op_pre_e = 0;
     rad_op op_fc = 0, op_norm = 0, op_addnorm = 0, op_arn = 0, op_add = 0, op_lm = 0;
+    rad_buf b_lm_span = 0;
+    rad_op op_lm_span = 0, op_lm_gather = 0;
+    int64_t lm_span_rows = 0;
     rad_op op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
     rad_buf couple_draws = 0, couple_state = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
@@ -124,6 +127,7 @@ inline int MtpHeadKTQ<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geom
                                        const KtqDenseWeight& lm_head, int64_t vocab_rows,
                                        float out_wadd, const Wire& wire, const Src& src) {
     g = geom; w = wire; layer = l; lm = &lm_head;
+    b_lm_span = 0; op_lm_span = op_lm_gather = 0; lm_span_rows = 0;
     rows = g.max_tok;
     const int64_t lrows = std::min(g.max_logit_rows, rows);
     sharded = w.coupled && g.world > 1 && !lm_head.replicated;
@@ -292,6 +296,28 @@ inline int MtpHeadKTQ<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geom
     if (lm_head.is_ktq) {
         op_lm = decl_ktq_proj(b, lrows, vocab_rows, g.n_embd, g.dtype, lm_head,
                                w.hout, w.logits);
+        if (lm_head.is_ktqi && lm_head.replicated && lm_head.r16 && g.world > 1) {
+            const int64_t V = g.n_vocab_all, Vr = V / g.world;
+            if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
+                const int64_t srows = std::min<int64_t>(lrows, KTQI_SPAN_MAX_ROWS);
+                b_lm_span = decl_b(b, nm.f("mtp_logits_span"), RAD_F32, {srows, Vr});
+                if (!b_lm_span) return RAD_E_INVAL;
+                op_lm_span = decl_ktq_proj_span(b, srows, Vr, g.n_embd, lm_head, g.rank * Vr, V,
+                                                w.hout, b_lm_span);
+                op_lm_gather = rw(b, RAD_OP(b, "all_gather",
+                                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                       RAD_RANGE("numel", Vr, srows * Vr),
+                                                       RAD_STR("dtype", "f32"),
+                                                       RAD_INT("row", Vr / 8)),
+                                            RAD_NOWEIGHTS),
+                                  {b_lm_span}, {w.logits});
+                if (op_lm_span && op_lm_gather &&
+                    rad_op_resolved(b, op_lm_span) && rad_op_resolved(b, op_lm_gather))
+                    lm_span_rows = srows;
+                else
+                    op_lm_span = op_lm_gather = 0;
+            }
+        }
     } else {
         op_lm = rw(b, RAD_OP(b, "logits_gemm",
                              RAD_PARAMS(RAD_RANGE("M", 1, lrows),
@@ -445,7 +471,13 @@ inline void MtpHeadKTQ<Dense>::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_add, L, brows(w.x, L), brows(w.h, L), brows(w.x, L));
         RAD_ISSUE_N(c, op_norm, L, brows(w.x, L), RAD_W(w_norm), brows(w.hout, L));
     }
-    issue_ktq_proj(c, op_lm, L, *lm, w.hout, w.logits);
+    if (op_lm_span && L <= lm_span_rows) {
+        issue_ktq_proj(c, op_lm_span, L, *lm, w.hout, b_lm_span);
+        RAD_ISSUE_N(c, op_lm_gather, L * (g.n_vocab_all / g.world),
+                    brows(b_lm_span, L), brows(w.logits, L));
+    } else {
+        issue_ktq_proj(c, op_lm, L, *lm, w.hout, w.logits);
+    }
     if (w.coupled) {
         if (op_dmerge) {
             RAD_ISSUE_N(c, op_dtopk, L, brows(w.logits, L), brows(w.didx, L), brows(w.dval, L),

@@ -77,6 +77,10 @@ constexpr int64_t kPrefetchBytes       = (int64_t)12 << 20;
 constexpr int64_t kPrefetchStepRows    = 32;
 constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kGdnOutPrefetchSeqs  = 4;
+#if !QWEN35_KTQ_MOE
+constexpr int64_t kPipeMinRows         = 1024;
+static inline int64_t pipe_rows(int64_t T) { return ((T + 1) / 2 + 63) / 64 * 64; }
+#endif
 
 struct Layer {
     int           full = 0;
@@ -86,6 +90,7 @@ struct Layer {
     MoeQKTQ      moe;
 #else
     MlpKTQ       mlp;
+    rad_op       op_ar_mlp_ov = 0;
 #endif
     HcProject     proj{};
     rad_op        op_pf_next = 0;
@@ -210,6 +215,13 @@ struct Model {
     rad_buf              b_fv_x = 0, b_fv_attn = 0;
     rad_op               op_fv_gx = 0, op_fv_ga = 0, op_fv_cx = 0, op_fv_ca = 0, op_fv_ch = 0;
     bool                 fv_on = false;
+    bool                 pipe_on = false;
+    bool                 pipe_noted = false;
+    bool                 pipe_serial_noted = false;
+    bool                 pipe_tbl_tried = false;
+    bool                 cvec_has_pid = false;
+    rad_buf              b_pipe_cu = 0;
+    int32_t*             pipe_tbl = nullptr;
 #endif
 
     std::vector<Layer> layers;
@@ -591,6 +603,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[slot];
+#if !QWEN35_KTQ_MOE
+    if (!ctx->shape_probe && m.pipe_tbl) rad_dev_free(m.pipe_tbl, RAD_MEM_HOST_PINNED);
+#endif
     m = Model{};
     struct ProbeReset {
         Model* pm;
@@ -923,7 +938,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Activation buffers */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
+#if !QWEN35_KTQ_MOE
+    if (ctx->shape_probe) {
+        m.pipe_on      = g_model[slot].pipe_on;
+        m.cvec_has_pid = g_model[slot].cvec_has_pid;
+    } else {
+        m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
+        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on;
+    }
+    if (m.pipe_on) {
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_h));
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        if (!m.b_pipe_cu) return RAD_E_INVAL;
+        RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_pipe_cu));
+    }
+#endif
     /* Media: the vision tower (rad_block_vit.h, bf16) and the scatter of its rows into x (MediaRows), as qwen35_bf16
      * declares them, when the deployment asked for media and the container carries the tower's weights -- not only its
      * config: a container packed text-only (an older build of this plugin, or a recipe without the tower) keeps the
@@ -1025,9 +1057,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.b_hout) return RAD_E_INVAL;
 
     /* The DFlash / DFlash2 drafter's taps, only when the container carries the drafter and the deployment
-     * speculates: one residual row per tap, copied by `cast` into its column slice after the layer. Declared before
-     * the layers, so dflash_src is live from the first tap's write. */
-    if (ctx->max_spec > 0) {
+     * speculates with a draft head enabled (rad_ctx_draft_head: off under --spec-ngram / --draft-head off,
+     * on during speculative serve and rad-convert): one residual row per tap, copied by `cast` into its column
+     * slice after the layer. Declared before the layers, so dflash_src is live from the first tap's write. */
+    const bool draft_on = rad_ctx_draft_head(ctx) != 0;
+    if (draft_on) {
         if (dflash_kind(meta) > 0) {
             const char* aux = rad_meta_gets(meta, "draft.aux_hidden_state_layer_ids", nullptr);
             if (aux) {
@@ -1047,7 +1081,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 if (!ids) ids = rad_meta_gets(meta, "draft.target_layer_ids", nullptr);
                 m.n_taps = parse_layer_ids(ids, m.n_main, m.tap_layer, Model::MAX_TAPS);
             }
-            if (m.n_taps > 0) {
+            if (draft_on && m.n_taps > 0) {
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype, {g.max_tok, (int64_t)m.n_taps * g.n_embd});
                 m.op_tap = rw(b, RAD_OP(b, "cast",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -1197,6 +1231,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.attn.tree = lay.gdn.tree = tree_want;
         lay.attn.pf_rows = kPrefetchStepRows;
         lay.gdn.pf_rows = kPrefetchStepRows;
+#if !QWEN35_KTQ_MOE
+        lay.attn.ar_overlap = lay.gdn.ar_overlap = m.pipe_on ? 1 : 0;
+#endif
         const bool want_arn = QWEN35_KTQ_MOE != 0 && m.defer_add && l > 0;
         /* the dense trunk at TP2: each block's input norm takes the block before's all-reduce and add as one
          * ar_rmsnorm at the rows its AQ site does not take (arn_at; issued by step) */
@@ -1236,7 +1273,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             tree_all = false;
 
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, row_gates));
 #if QWEN35_KTQ_MOE
         /* the routed layer: the plugin's norm leg (ext_in, Src::norm null -- the block reads h
          * already normed), then the block over the routed experts and the shared arm */
@@ -1290,6 +1327,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, dense_arn));
+        if (m.pipe_on && g.world > 1)
+            lay.op_ar_mlp_ov = decl_all_reduce_overlap(b, g, m.b_h, 1);
 #endif
     }
     if (tree_want && !tree_all)
@@ -1340,7 +1379,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (QWEN35_KTQ_MOE && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
         for (int64_t l = 0; l < m.n_main; ++l) {
             Layer& lay = m.layers[(size_t)l];
-            if (!lay.full) {
+            if (!lay.full && !lay.gdn.wt_out.is_ktq) {
                 lay.gdn.op_pf_out   = decl_prefetch(b, lay.gdn.wt_out.pf_weight(),
                                                     lay.gdn.wt_out.pf_bytes(kGdnOutPrefetchBytes));
                 lay.gdn.pf_out_rows = kPrefetchStepRows;
@@ -1350,13 +1389,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 const bool attn_folded = (lay.full ? lay.attn.ar_out : lay.gdn.ar_out) && g.wire_exact;
                 if (!attn_folded) {
 #if QWEN35_KTQ_MOE
-                    const rad_weight ffn_w = lay.moe.sh_gu_ktq ? lay.moe.wt_sh_gu.pf_weight()
-                                                                : lay.moe.sh_gate_up.w;
+                    const rad_weight ffn_w = lay.moe.sh_gu_ktq
+                                                 ? (lay.moe.wt_sh_gu.is_ktq ? (rad_weight)0
+                                                                            : lay.moe.wt_sh_gu.pf_weight())
+                                                 : lay.moe.sh_gate_up.w;
                     const int64_t ffn_b = lay.moe.sh_gu_ktq
                                               ? lay.moe.wt_sh_gu.pf_bytes(kPrefetchBytes)
                                               : kPrefetchBytes;
 #else
-                    const rad_weight ffn_w = lay.mlp.wt_gate_up.pf_weight();
+                    const rad_weight ffn_w = lay.mlp.wt_gate_up.is_ktq ? (rad_weight)0
+                                                                       : lay.mlp.wt_gate_up.pf_weight();
                     const int64_t ffn_b = lay.mlp.wt_gate_up.pf_bytes(kPrefetchBytes);
 #endif
                     if (ffn_w) {
@@ -1376,8 +1418,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 if (!ffn_folded && l + 1 < m.n_main) {
                     const Layer& nx = m.layers[(size_t)l + 1];
                     const KtqDenseWeight& nx_wt = nx.full ? nx.attn.wt_qg : nx.gdn.wt_in;
-                    lay.pf_next_w  = nx_wt.pf_weight();
-                    lay.op_pf_next = decl_prefetch(b, lay.pf_next_w, nx_wt.pf_bytes(kPrefetchBytes));
+                    if (!nx_wt.is_ktq) {
+                        lay.pf_next_w  = nx_wt.pf_weight();
+                        lay.op_pf_next = decl_prefetch(b, lay.pf_next_w,
+                                                       nx_wt.pf_bytes(kPrefetchBytes));
+                    }
                 }
             }
         }
@@ -1471,7 +1516,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * names a DFlash drafter and max_spec is positive). It embeds its block through the target's token table, read
      * as a bf16 table, or an ktqi trellis one through embed_ktqi (op_embed_ext): a table-quantised one
      * (embed_tq) is refused by name. */
-    if (m.n_taps > 0) {
+    if (draft_on && m.n_taps > 0) {
         const int df_kind = dflash_kind(meta);
         if (m.embed.tok_bits) {
             fprintf(stderr, QWEN35_KTQ_TAG ": the %s drafter embeds through the bf16 or ktqi token table; this "
@@ -1525,7 +1570,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)nextn);
             return RAD_E_UNSUPPORTED;
         }
-        if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0) {
+        if (nextn > 0 && draft_on && m.n_taps == 0) {
             if (m.embed.tok_bits) {
                 fprintf(stderr, QWEN35_KTQ_TAG ": the MTP head embeds through the bf16 or ktqi token table; "
                                 "this container's token_embd is table-quantised (embed_tq, %d bits) -- "
@@ -1630,6 +1675,197 @@ static bool fv_takes(const Model& m, const Layer& l, const RadBatch* batch) {
     if (R == 0 && l.attn.op_qk_kv && T <= l.attn.qk_rows && !rope_mixed(batch)) return false;
     return true;
 }
+
+template <class F>
+static void pipe_on1(RadCtx* c, const F& issue) {
+    rad_lane(c, 1);
+    rad_lane_join(c, 0, 1);
+    issue();
+    rad_lane(c, 0);
+}
+
+static void pipe_wait1(RadCtx* c) { rad_lane_join(c, 1, 0); }
+
+static void pipe_boundary(RadCtx* c, const Model& m, int64_t s, int64_t r0, int64_t n) {
+    const Geom& g = m.g;
+    const int64_t li = s / 2;
+    const Layer& l = m.layers[(size_t)li];
+    if (s % 2 == 0) {
+        if (l.full) l.attn.issue_ar_add(c, r0, n);
+        else        l.gdn.issue_ar_add(c, r0, n);
+        return;
+    }
+    const rad_op ar = l.op_ar_mlp_ov ? l.op_ar_mlp_ov : l.mlp.op_ar;
+    if (ar)
+        RAD_ISSUE_N(c, ar, n * g.n_embd, brow_slice(m.b_h, r0, n, g.n_embd), RAD_NONE);
+    if (l.mlp.op_add)
+        RAD_ISSUE_N(c, l.mlp.op_add, n, brow_slice(m.b_x, r0, n, g.n_embd),
+                    brow_slice(m.b_h, r0, n, g.n_embd), brow_slice(m.b_x, r0, n, g.n_embd));
+    if (li + 1 == (int64_t)m.layers.size()) {
+        RAD_ISSUE_N(c, m.op_final_norm, n, brow_slice(m.b_x, r0, n, g.n_embd),
+                    RAD_W(m.w_out_norm), brow_slice(m.b_h, r0, n, g.n_embd));
+    }
+}
+
+static void pipe_taps(RadCtx* c, const Model& m, int64_t li, int64_t r0, int64_t n) {
+    for (int t = 0; t < m.n_taps; ++t) {
+        if (m.tap_layer[t] != (int)li) continue;
+        RAD_ISSUE_N(c, m.op_tap, n, brow_slice(m.b_x, r0, n, m.g.n_embd),
+                    bcol_at(m.b_dfsrc, r0, (int64_t)m.n_taps * m.g.n_embd,
+                            (int64_t)t * m.g.n_embd, m.g.n_embd, n));
+    }
+}
+
+static void pipe_mlp_piece(RadCtx* c, const Model& m, const Layer& l, int64_t r0, int64_t n) {
+    const Geom& g = m.g;
+    const KtqAq* aqi = l.mlp.aq_in.issue_rows(c, r0, n);
+    if (!aqi)
+        RAD_ISSUE_N(c, l.mlp.op_norm, n, brow_slice(m.b_x, r0, n, g.n_embd),
+                    RAD_W(l.mlp.w_norm), brow_slice(m.b_h, r0, n, g.n_embd));
+    issue_ktq_proj_rows(c, l.mlp.op_gate_up, n, r0, l.mlp.wt_gate_up, m.b_h, g.n_embd,
+                        m.b_mlp_gate_up, 2 * g.n_ff, aqi);
+    const KtqAq* aqd = l.mlp.aq_down.issue_rows(c, r0, n);
+    if (!aqd)
+        RAD_ISSUE_N(c, l.mlp.op_act, n, brow_slice(m.b_mlp_gate_up, r0, n, 2 * g.n_ff),
+                    brow_slice(m.b_ffn, r0, n, g.n_ff));
+    issue_ktq_proj_rows(c, l.mlp.op_down, n, r0, l.mlp.wt_down, m.b_ffn, g.n_ff,
+                        m.b_h, g.n_embd, aqd);
+}
+
+struct PipeHand {
+    RadCtx*      c = nullptr;
+    const Model* m = nullptr;
+    int64_t      T = 0, s = 0;
+};
+
+static void pipe_hand(void* u, int64_t r0, int64_t n) {
+    const PipeHand& h = *static_cast<const PipeHand*>(u);
+    pipe_wait1(h.c);
+    if (h.s >= 2) {
+        const int64_t R = pipe_rows(h.T);
+        pipe_taps(h.c, *h.m, h.s / 2 - 1, R, h.T - R);
+    }
+    pipe_on1(h.c, [&] { pipe_boundary(h.c, *h.m, h.s, r0, n); });
+}
+
+static const int32_t* pipe_ready(RadCtx* c, const RadBatch* batch, Model& m, bool* failed) {
+    const int64_t T = batch->n_tok;
+    if (!m.pipe_on || !m.b_pipe_cu || T < kPipeMinRows || T > m.g.max_tok ||
+        batch->phase != RAD_PHASE_PREFILL)
+        return nullptr;
+    if (m.cvec_has_pid && (batch->n_tok_decode > 0 || batch->control_vector != 0))
+        return nullptr;
+    auto serial = [&](const char* why) -> const int32_t* {
+        if (!m.pipe_serial_noted && m.g.rank == 0)
+            fprintf(stderr, "radiance: %s: a %lld-row prefill step runs serially: %s\n",
+                    QWEN35_KTQ_TAG, (long long)T, why);
+        m.pipe_serial_noted = true;
+        return nullptr;
+    };
+    if (batch->control_vector != 0) return serial("control vector is active");
+    if (batch->ckpt_cut > 0 && batch->ckpt_cut < T) return serial("checkpoint cut inside step");
+    if (batch->n_seq != 1 || batch->n_seq_decode != 0) return serial("more than one sequence");
+    if (!batch->positions) return serial("no positions");
+    if (rope_mixed(batch) || batch->n_mm_rows > 0) return serial("media rows in the step");
+    int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    if (!d) {
+        rad_step_fail(c, QWEN35_KTQ_TAG ": the pipelined prefill's bounds have no storage");
+        *failed = true;
+        return nullptr;
+    }
+    const int64_t R = pipe_rows(T);
+    ArPieces pc{};
+    pc.rows = R; pc.done = pipe_hand; pc.cu = d; pc.in_ready = true;
+    for (const Layer& l : m.layers) {
+        if (!(l.full ? l.attn.takes_pieces(batch, &pc) : l.gdn.takes_pieces(batch, &pc)))
+            return serial(l.full ? "an attention block cannot run in pieces"
+                                 : "a delta-net block cannot run in pieces");
+        if (!(l.full ? l.attn.op_ar_ov : l.gdn.op_ar_ov) || !l.op_ar_mlp_ov)
+            return serial("a block declares no overlap all-reduce");
+    }
+    if (!m.pipe_tbl_tried) {
+        m.pipe_tbl_tried = true;
+        const int64_t n = m.g.max_tok + 1;
+        m.pipe_tbl = (int32_t*)rad_dev_alloc(3 * n * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (m.pipe_tbl) {
+            for (int64_t t = 0; t < n; ++t) {
+                m.pipe_tbl[3 * t]     = 0;
+                m.pipe_tbl[3 * t + 1] = (int32_t)pipe_rows(t);
+                m.pipe_tbl[3 * t + 2] = (int32_t)t;
+            }
+        }
+    }
+    if (!m.pipe_tbl ||
+        rad_memcpy_async(d, m.pipe_tbl + 3 * T, 3 * (int64_t)sizeof(int32_t), rad_stream(c)) !=
+            RAD_OK) {
+        rad_step_fail(c, QWEN35_KTQ_TAG ": the pipelined prefill's piece bounds could not be put "
+                         "on the card");
+        *failed = true;
+        return nullptr;
+    }
+    return d;
+}
+
+static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
+    const Geom& g = m.g;
+    const int64_t T = batch->n_tok, R = pipe_rows(T);
+    const int64_t L = (int64_t)m.layers.size();
+    if (!m.pipe_noted) {
+        m.pipe_noted = true;
+        if (g.rank == 0)
+            fprintf(stderr, "radiance: %s: prefill steps of one sequence from %lld rows are "
+                            "pipelined: two pieces, block boundaries on the second lane\n",
+                    QWEN35_KTQ_TAG, (long long)kPipeMinRows);
+    }
+
+    m.embed.issue_embed(c, batch, T);
+    if (m.embed.op_ar) {
+        pipe_on1(c, [&] {
+            RAD_ISSUE_N(c, m.embed.op_ar, T * g.n_embd, brows(m.b_x, T), RAD_NONE);
+        });
+        pipe_wait1(c);
+    }
+    if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
+
+    for (int64_t li = 0; li < L; ++li) {
+        const Layer& l = m.layers[(size_t)li];
+        PipeHand h{c, &m, T, 2 * li};
+        ArPieces pc{};
+        pc.rows = R; pc.done = pipe_hand; pc.u = &h; pc.cu = pcu; pc.in_ready = true;
+        if (l.full) l.attn.step_pieces(c, batch, &pc);
+        else        l.gdn.step_pieces(c, batch, &pc);
+        if (pc.handed != 1) {
+            rad_step_fail(c, QWEN35_KTQ_TAG ": a mixer did not run its two pieces in a pipelined "
+                             "prefill step");
+            return;
+        }
+        pipe_wait1(c);
+        pipe_on1(c, [&] { pipe_boundary(c, m, 2 * li, R, T - R); });
+        pipe_mlp_piece(c, m, l, 0, R);
+        pipe_wait1(c);
+        pipe_on1(c, [&] { pipe_boundary(c, m, 2 * li + 1, 0, R); });
+        pipe_mlp_piece(c, m, l, R, T - R);
+        pipe_wait1(c);
+        pipe_taps(c, m, li, 0, R);
+        pipe_on1(c, [&] { pipe_boundary(c, m, 2 * li + 1, R, T - R); });
+    }
+    pipe_wait1(c);
+    if (L > 0) pipe_taps(c, m, L - 1, R, T - R);
+
+    if (batch->n_out > 0) {
+        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_hout, batch->n_out));
+        if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
+            issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout, m.b_logits_span);
+            RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * (g.n_vocab_all / g.world),
+                        brows(m.b_logits_span, batch->n_out), brows(m.b_logits, batch->n_out));
+        } else {
+            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+        }
+    }
+}
 #endif
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1640,7 +1876,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, QWEN35_KTQ_TAG ": rank or slot out of range");
         return;
     }
-    const Model& m = g_model[slot];
+    Model& m = g_model[slot];
     if (!m.embed.op) {
         rad_step_fail(c, QWEN35_KTQ_TAG ": model is not declared");
         return;
@@ -1700,6 +1936,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.mtp.step(c, batch);
         return;
     }
+
+#if !QWEN35_KTQ_MOE
+    bool pipe_failed = false;
+    if (const int32_t* pcu = pipe_ready(c, batch, m, &pipe_failed)) {
+        step_pipelined(c, batch, m, pcu);
+        return;
+    }
+    if (pipe_failed) return;
+#endif
 
     m.embed.step(c, batch, batch->n_tok, &m.mrows, true);
 

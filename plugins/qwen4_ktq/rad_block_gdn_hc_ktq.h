@@ -106,7 +106,8 @@ struct GdnHcKTQ {
     rad_op  op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;
     rad_op  op_conv_update = 0, op_recur = 0, op_cr = 0;
     int64_t cr_rows = 0;
-    rad_op  op_out = 0, op_ar = 0;
+    rad_op  op_out = 0, op_ar = 0, op_ar_ov = 0;
+    int     ar_overlap = 0;
     rad_op  op_pf_out = 0, op_pf_out_v = 0;
     int64_t pf_out_rows = 0, pf_out_seqs = 0, pf_out_v_rows = 0;
 
@@ -117,7 +118,13 @@ struct GdnHcKTQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch, bool own_ar = true) const;
+    void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
+              ArPieces* pieces = nullptr) const;
+    bool issues_ar() const { return op_ar != 0; }
+    void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
+        RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
+                    brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
+    }
 };
 
 inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -387,7 +394,7 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o.x, w.h.x);
     }
 
-    if (g.world > 1)
+    if (g.world > 1) {
         op_ar = rw(b, RAD_OP(b, "all_reduce",
                        RAD_PARAMS(RAD_INT("world_size", g.world),
                                   RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
@@ -395,6 +402,9 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                                   RAD_INT("min_bytes", g.wire_min_bytes)),
                        RAD_NOWEIGHTS),
                    {w.h.x}, {w.h.x});
+        if (ar_overlap > 0)
+            op_ar_ov = decl_all_reduce_overlap(b, g, w.h.x, ar_overlap);
+    }
 
     const bool proj_ok = cfg.trunk_i8
                              ? (in_lin.op && out_lin.op &&
@@ -408,7 +418,8 @@ inline int GdnHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                : RAD_E_INVAL;
 }
 
-inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const {
+inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
+                           ArPieces* pieces) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
     const int32_t* st_idx = st ? st->state_index : nullptr;
@@ -560,6 +571,23 @@ inline void GdnHcKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar) const 
                       kv_cache(kv_state, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                       brows(w.o.x, T), kv_cache(kv_state, layer),
                       praw2(st_idx ? st_idx + D * st_w : nullptr, RAD_I32, P, st_w));
+            if (!own_ar && pieces && pieces->cuts(T) && D == 0) {
+                for (int64_t r0 = 0; r0 < T; r0 += pieces->rows) {
+                    const int64_t n = (T - r0) < pieces->rows ? (T - r0) : pieces->rows;
+                    RAD_ISSUE_N(c, op_gnorm, n,
+                                brow_slice(w.o.x, r0, n, v_dim), gz_slice(r0, n),
+                                RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
+                    if (cfg.trunk_i8) {
+                        q_o.step(c, T, r0, n);
+                        out_lin.step(c, w.o, w.h.x, T, r0, n);
+                    } else {
+                        issue_ktq_proj_rows(c, op_out, n, r0, wt_out, w.o.x, v_dim,
+                                            w.h.x, g.n_embd);
+                    }
+                    if (r0 + n < T) pieces->hand(r0, n);
+                }
+                return;
+            }
             RAD_ISSUE_N(c, op_gnorm, PT,
                         brow_slice(w.o.x, DT, PT, v_dim), gz_slice(DT, PT),
                         RAD_W(w_out_norm), brow_slice(w.o.x, DT, PT, v_dim));
