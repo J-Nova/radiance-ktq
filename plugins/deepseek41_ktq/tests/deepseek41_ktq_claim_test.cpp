@@ -37,8 +37,9 @@ void check_probe(void* h) {
           "rad_arch_probe rejects nullptr");
 
     RadArchProbe p_text{};
-    check(probe_fn(&base, &p_text) == RAD_OK && p_text.shape_probe_ok == 1,
-          "rad_arch_probe text-only succeeds");
+    check(probe_fn(&base, &p_text) == RAD_OK && p_text.shape_probe_ok == 1 &&
+          p_text.chain_pays == RAD_CHAIN_ALWAYS,
+          "rad_arch_probe text-only succeeds with chain_pays=RAD_CHAIN_ALWAYS");
 }
 
 void verify_so(const std::string& so) {
@@ -77,6 +78,8 @@ void verify_so(const std::string& so) {
         }
     }
     check(chat_fn != nullptr && chat_fn() != nullptr, "rad_arch_chat_format");
+    const auto multi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
+    check(multi_fn != nullptr && multi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");
     check(dlsym(h, "rad_arch_step") != nullptr, "rad_arch_step");
     check_probe(h);

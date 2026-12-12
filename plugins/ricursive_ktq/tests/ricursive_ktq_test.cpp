@@ -1203,8 +1203,41 @@ void test_prefetch_beside_and_off() {
         return n;
     };
 
-    /* TP2 with prefetch enabled: 2*5 = 10 trunk prefetches (last layer prefetches output.weight.record) + DFlash2 prefetches. */
+    /* 1. All-KTQ trunk on TP2 skips temporal prefetch on nontemporal KTQ w_codes (0 trunk
+     * prefetches; DFlash2's own FP8/BF16 prefetches remain). With a BF16 output.weight on a KTQ
+     * trunk, only layer 4's output.weight prefetch (512 * 512 * 2 = 524288 B) is declared. */
     {
+        RadBuilder b_ktq{};
+        b_ktq.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
+        RadBuildCtx ctx = make_ctx(0, 2, 256, 7);
+        ctx.max_seqs = 8;
+        assert(ricursive_ktq::declare(&b_ktq, mb.refresh(), &ctx) == RAD_OK);
+        const auto k_dec = rad_fake::kit(b_ktq, { 8, 8 }, {});
+        const auto cx = rad_fake::context_pass(b_ktq, *k_dec);
+        const auto qp = rad_fake::query_pass(b_ktq, 1, 8, 7);
+        const auto vk = rad_fake::run_passes(b_ktq, ricursive_ktq::step,
+                                             { k_dec.get(), cx.get(), qp.get() }, 0, 2);
+        CHECK_PASSES(b_ktq, vk);
+        assert(count_issued_op(b_ktq, *vk[0], "prefetch") == 0);
+        assert(count_issued_op(b_ktq, *vk[2], "prefetch") > 0);
+
+        V3_MAP.erase("output.weight");
+        RadBuilder b_bfhead{};
+        RadBuildCtx ctx_no_df = make_ctx(0, 2, 256, 0);
+        assert(ricursive_ktq::declare(&b_bfhead, mb.refresh(), &ctx_no_df) == RAD_OK);
+        assert(count_op(b_bfhead, "prefetch") == 1);
+        for (const auto& o : b_bfhead.ops) {
+            if (o.op != "prefetch" || !o.resolved || o.w.empty()) continue;
+            assert(b_bfhead.weights[o.w[0] - 1].name == "output.weight");
+            const RecParam* bp = param_of(o, "bytes");
+            assert(bp && bp->ival == 524288);
+        }
+    }
+
+    /* 2. BF16 trunk on TP2 with prefetch enabled: 2*5 = 10 trunk prefetches (last layer prefetches
+     * output.weight) + DFlash2 prefetches. */
+    {
+        V3_MAP.clear();
         RadBuilder b{};
         b.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", mx } };
         RadBuildCtx ctx = make_ctx(0, 2, 256, 7);
@@ -1219,18 +1252,18 @@ void test_prefetch_beside_and_off() {
             const std::string& wn = b.weights[o.w[0] - 1].name;
             const RecParam* bp = param_of(o, "bytes");
             assert(bp && bp->ival > 0 && bp->ival <= ricursive_ktq::kPrefetchBytes);
-            if (wn.find("ffn_gate_up.weight.record") != std::string::npos) {
+            if (wn.rfind("blk.", 0) == 0 && wn.find("ffn_gate_up.weight") != std::string::npos) {
                 ++pf_gu;
-                /* TP2: rows=2*(1024/2)=1024, cols=512, m=64 -> 64 * 1024 * 4 = 262144 B. */
-                assert(bp->ival == 262144);
-            } else if (wn.find("attn_q.weight.record") != std::string::npos) {
+                /* TP2 BF16: rows=2*(1024/2)=1024, cols=512 -> 1024 * 512 * 2 = 1048576 B. */
+                assert(bp->ival == 1048576);
+            } else if (wn.rfind("blk.", 0) == 0 && wn.find("attn_q.weight") != std::string::npos) {
                 ++pf_q;
-                /* TP2: rows=40*128=5120, cols=512, m=64 -> 320 * 1024 * 4 = 1310720 B. */
-                assert(bp->ival == 1310720);
-            } else if (wn == "output.weight.record") {
+                /* TP2 BF16: rows=40*128=5120, cols=512 -> 5120 * 512 * 2 = 5242880 B. */
+                assert(bp->ival == 5242880);
+            } else if (wn == "output.weight") {
                 ++pf_head;
-                /* TP2: rows=512, cols=512, m=64 -> 32 * 1024 * 4 = 131072 B. */
-                assert(bp->ival == 131072);
+                /* TP2 BF16: rows=512, cols=512 -> 512 * 512 * 2 = 524288 B. */
+                assert(bp->ival == 524288);
             }
         }
         assert(pf_gu == 5 && pf_q == 4 && pf_head == 1);
@@ -1297,12 +1330,12 @@ void test_prefetch_beside_and_off() {
         assert(count_op(btp1, "prefetch") == 0);
     }
 
-    /* Large trunk weights (> 12 MiB) cap prefetch bytes at kPrefetchBytes, while small weights
-     * clamp to their exact codes_bytes (no past-end read). */
+    /* Large BF16 trunk weights (> 12 MiB) cap prefetch bytes at kPrefetchBytes, while small
+     * weights clamp to their exact codes_bytes (no past-end read). */
     {
         MetaBuild ml;
         ml.build(5, 5120, 80, 8, 16384, 1024);
-        reg_ktq_trunk(ml, 5, 5120, 80 * 128, 8 * 128, 16384, 1024, /*a8=*/true, false);
+        V3_MAP.clear();
         RadBuilder bl{};
         RadBuildCtx ctx = make_ctx(0, 2, 64, 0);
         assert(ricursive_ktq::declare(&bl, ml.refresh(), &ctx) == RAD_OK);
@@ -1312,13 +1345,13 @@ void test_prefetch_beside_and_off() {
             const std::string& wn = bl.weights[o.w[0] - 1].name;
             const RecParam* bp = param_of(o, "bytes");
             assert(bp != nullptr);
-            if (wn.find("ffn_gate_up.weight.record") != std::string::npos ||
-                wn.find("attn_q.weight.record") != std::string::npos) {
+            if (wn.find("ffn_gate_up.weight") != std::string::npos ||
+                wn.find("attn_q.weight") != std::string::npos) {
                 assert(bp->ival == ricursive_ktq::kPrefetchBytes);
                 ++capped;
-            } else if (wn == "output.weight.record") {
-                /* TP2: rows=512, cols=5120, m=64 -> 32 * 10240 * 4 = 1310720 B < 12 MiB. */
-                assert(bp->ival == 1310720);
+            } else if (wn == "output.weight") {
+                /* TP2 BF16: rows=512, cols=5120 -> 512 * 5120 * 2 = 5242880 B < 12 MiB. */
+                assert(bp->ival == 5242880);
                 ++clamped;
             }
         }
@@ -2321,7 +2354,7 @@ void test_pp2xtp2_pipeline_stages() {
         const RecBuf* pp0 = rad_fake::find_b(b0_r0, "pipe_pack");
         assert(pp0 != nullptr && pp0->d.rank == 2 && pp0->d.shape[0] == 128 &&
                pp0->d.shape[1] == 4 * E);
-        assert(count_op(b0_r0, "prefetch") == 79); /* 40 attn + 39 mlp (layer 39 skips mlp prefetch) */
+        assert(count_op(b0_r0, "prefetch") == 0); /* all-KTQ Stage 0 skips nontemporal KTQ prefetch */
         assert(count_op(b0_r0, "gather_rows") == 0);
         assert(count_op(b0_r0, "logits_gemm") == 0);
         for (const auto& note : b0_r0.notes)
@@ -2350,7 +2383,7 @@ void test_pp2xtp2_pipeline_stages() {
         assert(m1.have_df && b1_r0.drafter.kind == RAD_DRAFT_BLOCK);
         assert(m1.op_embed != 0 && m1.op_embed_ar != 0 && m1.op_vr_seed != 0);
         for (int l = 0; l < 80; ++l) assert(m1.layers[(size_t)l].owned == (l >= 40));
-        assert(m1.layers[79].mlp.pf_w == m1.wt_head.pf_weight() && m1.layers[79].mlp.op_pf != 0);
+        assert(m1.layers[79].mlp.pf_w == 0 && m1.layers[79].mlp.op_pf == 0);
         assert(b1_r0.binds.size() == 45);
         assert(rad_fake::find_w(b1_r0, "token_embd.weight") != nullptr);
         assert(rad_fake::find_w(b1_r0, "blk.39.attn_q.weight.record") == nullptr);
@@ -2623,6 +2656,55 @@ void test_pp2xtp2_pipeline_stages() {
     ::unlink(shm_80.c_str());
 }
 
+void test_r16_head_proj_span() {
+    std::printf("[TEST] Replicated R16 output.weight decl_ktq_proj_span + all_gather (TP2/TP4)...\n");
+    FORCE_TOK_KTQI = 0;
+    const int64_t n_layers = 4, E = 512, n_head = 40, n_kv = 4, ff = 1024, vocab = 1024;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    reg_ktq_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true,
+                  /*r16_head=*/true);
+
+    for (int world : { 2, 4 }) {
+        const int rank = world - 1;
+        const int64_t Vr = vocab / world;
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(rank, world, 128, 7);
+        ctx.max_seqs = 4; /* max_logit_rows = 32 > KTQI_SPAN_MAX_ROWS (16) */
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        const RecBuf* bspan = rad_fake::find_b(b, "logits_span");
+        assert(bspan != nullptr && bspan->d.shape[0] == KTQI_SPAN_MAX_ROWS &&
+               bspan->d.shape[1] == Vr);
+        assert(count_op(b, "all_gather") == 1);
+
+        /* Verify n_out <= 16 (decode T=2 and verify T=16) issues op_logits_span + all_gather,
+         * while n_out = 24 (> 16) falls back to whole-vocab op_logits. */
+        const auto k_dec = rad_fake::kit(b, { 1, 1 }, {});
+        const auto k_ver16 = rad_fake::kit(b, { 8, 8 }, {});
+        const auto k_ver24 = rad_fake::kit(b, { 8, 8, 8 }, {});
+        const auto v = rad_fake::run_passes(b, ricursive_ktq::step,
+                                            { k_dec.get(), k_ver16.get(), k_ver24.get() },
+                                            rank, world);
+        CHECK_PASSES(b, v);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "all_gather") == 1);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "all_gather") == 1);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[2]), "all_gather") == 0);
+    }
+
+    /* Refusing all_gather cleanly disables head_span_rows and uses whole-vocab op_logits. */
+    {
+        RadBuilder bref{};
+        bref.refuse.insert("all_gather");
+        RadBuildCtx ctx = make_ctx(0, 2, 128, 7);
+        assert(ricursive_ktq::declare(&bref, mb.refresh(), &ctx) == RAD_OK);
+        const auto k_dec = rad_fake::kit(bref, { 1, 1 }, {});
+        const auto v = rad_fake::run_passes(bref, ricursive_ktq::step, { k_dec.get() }, 0, 2);
+        CHECK_PASSES(bref, v);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(bref, *v[0]), "all_gather") == 0);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -2641,6 +2723,7 @@ int main() {
     test_r063_audit_edge_cases();
     test_r063_dflash2_consolidation_and_fusions();
     test_pp2xtp2_pipeline_stages();
+    test_r16_head_proj_span();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;

@@ -214,7 +214,8 @@ struct Model {
      * zeros (RadBatch::mm_rows), and the embedding here is replicated, so the rows are summed
      * over the ranks (exactly: one non-zero term) before they replace the lookup's. */
     rad_buf mm_rows = 0;
-    rad_buf proj_on = 0;   /* [T] int32: 1 = project this row this step */
+    rad_buf proj_on = 0;         /* [T] int32: 1 = project this row this step */
+    rad_buf tgate_row_gates = 0; /* [T, n_gates] f32: per-token CAST v3 gate state */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     Dfly df{};       /* DFly2, the block drafter (hyv4flash_dfly.h) */
     /* The pipelined prefill (radiance:docs/TP4.md, "the pipelined prefill"): a chunk wider than two shape
@@ -968,7 +969,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeFP8::Src* msrc,
     /* The projection reads the streams after this layer's final write, so it is declared after
      * j_end / hc_ffn.declare_post and before the next reader, t_resid. */
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l),
-                                  g, l, cvec, m.proj_on, m.tr.h, s.hc));
+                                  g, l, cvec, m.proj_on, m.tr.h, s.hc, 0, m.tgate_row_gates));
     /* The stream the projection reads, for deriving a vector from real prompts. Gated by
      * RADIANCE_HY4_CVEC_TAPS, not RADIANCE_HY4_TAPS: the full tap set costs a ~12.4 GiB arena. */
     /* Gate the declare itself, not Tap::declare's `force`: `force` is checked only when taps are
@@ -1089,7 +1090,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (for example, a container converted with --max-spec 0 or a trunk-only checkpoint). */
     bool dfly_present = true;
     bool dfly_sentinel_mapped = false;
-    if (s.dfly_layers > 0 && ctx->max_spec > 0) {
+    if (s.dfly_layers > 0 && rad_ctx_draft_head(ctx)) {
         RadEncoding te{}, de{};
         if (weight_enc(b, token, &te)) {
             const char* dfly_sentinel = nm.f("dfly.blk.0.attn_norm.weight");
@@ -1167,6 +1168,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     s.mrope = vit;
     RAD_ARCH_TRY(buffers(b, m));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",
                  { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),
@@ -1328,7 +1330,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* A container carries what the model can serve, so the drafter and the tower are declared
      * wherever the checkpoint has them and the caller left room (rad-convert's --max-spec 0
      * leaves the drafter out). */
-    const bool dfly = s.dfly_layers > 0 && ctx->max_spec > 0 && dfly_present;
+    const bool dfly = s.dfly_layers > 0 && rad_ctx_draft_head(ctx) && dfly_present;
     if (dfly) RAD_ARCH_TRY(drafter(b, m, dfly_sentinel_mapped));
     if (dfly && m.df.served)
         RAD_ARCH_TRY(m.df.declare(b, nm, s, g, m.token, m.head, m.final_hidden, m.kv_sparse, m.iw));

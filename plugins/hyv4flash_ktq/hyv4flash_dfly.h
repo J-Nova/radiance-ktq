@@ -114,7 +114,7 @@ struct Dfly {
      * Never fails: a drafter that cannot be served is declared as the manifest and says why. */
     void configure(RadBuilder* b, const RadModelMeta* m, const Shape& s, const RadBuildCtx* ctx) {
         layers = s.dfly_layers;
-        want = layers > 0 && ctx->max_spec > 0;
+        want = layers > 0 && rad_ctx_draft_head(ctx) != 0;
         served = false;
         block_lo = 0;
         if (!want) return;

@@ -434,13 +434,7 @@ int r4d_shape_qsa_work_pool_tail (const RadParam*, int, int operand, RadOpdDesc*
  * close publishes no hook, because a false failure is worse than a skip.
  *
  * Pure host code, like r4d_rows.cpp, r4d_layout.cpp and r4d_shapes.cpp. */
-int r4d_fuse_add_rmsnorm(const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_mla_expand_gate(const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_mla_expand_gate_had_quant_i8g(const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_qsa_work_pool_tail (const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_rmsnorm_ihc_junction (const RadParam*, int, uint64_t, int, RadFuseStep*);
 int r4d_fuse_ar_rmsnorm_ihc_junction(const RadParam*, int, uint64_t, int, RadFuseStep*);
-int r4d_fuse_engram_gate_ihc_attn(const RadParam*, int, uint64_t, int, RadFuseStep*);
 
 }  /* extern "C" */
 

@@ -814,7 +814,7 @@ struct Model {
     rad_kvgroup kv_swa = 0, kv_full = 0;
     rad_buf b_x = 0, b_vr_seed = 0, b_vr = 0, b_h = 0, b_ar = 0, b_proj_on = 0;
     rad_buf b_q = 0, b_k = 0, b_v = 0, b_g = 0, b_sig = 0, b_attn = 0;
-    rad_buf b_gate_up = 0, b_ffn = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_gate_up = 0, b_ffn = 0, b_hout = 0, b_logits = 0, b_logits_span = 0;
     rad_buf b_pipe_pack = 0;
     KtqAqBuf aq{};
 
@@ -823,7 +823,8 @@ struct Model {
     rad_op op_embed = 0, op_embed_ar = 0, op_vr_seed = 0;
     rad_op op_pipe_pack = 0, op_pipe_unpack_x = 0, op_pipe_unpack_tap = 0;
     rad_op op_final_norm = 0, op_final_addnorm = 0, op_final_add = 0;
-    rad_op op_gather = 0, op_logits = 0;
+    rad_op op_gather = 0, op_logits = 0, op_logits_span = 0, op_logits_gather = 0;
+    int64_t head_span_rows = 0;
     bool defer_add = false;
 
     enum { MAX_TAPS = 8 };
@@ -1626,22 +1627,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
-        auto pf_bytes = [](const KtqDenseWeight& wt) -> int64_t {
-            return wt.codes_bytes > 0 ? std::min<int64_t>(kPrefetchBytes, wt.codes_bytes)
-                                      : kPrefetchBytes;
-        };
+        /* Skip nontemporal KTQ w_codes: ktqi reads w_codes with KTQR4D_NT=1 to bypass RDNA 4's
+         * 64 MB MALL, so temporal prefetch pollutes MALL and evicts KV/activations. */
         for (size_t l = 0; l < m.layers.size(); ++l) {
             Layer& lay = m.layers[l];
             if (!lay.owned) continue;
-            lay.attn.pf_w  = lay.mlp.wt_gate_up.pf_weight();
-            lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w, pf_bytes(lay.mlp.wt_gate_up));
+            if (!lay.mlp.wt_gate_up.is_ktq) {
+                lay.attn.pf_w  = lay.mlp.wt_gate_up.pf_weight();
+                lay.attn.op_pf = decl_prefetch(b, lay.attn.pf_w,
+                                               lay.mlp.wt_gate_up.pf_bytes(kPrefetchBytes));
+            }
             const bool next_owned = (l + 1 < m.layers.size()) && m.layers[l + 1].owned;
             if (next_owned) {
-                lay.mlp.pf_w  = m.layers[l + 1].attn.wt_q.pf_weight();
-                lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, pf_bytes(m.layers[l + 1].attn.wt_q));
+                const KtqDenseWeight& nx = m.layers[l + 1].attn.wt_q;
+                if (!nx.is_ktq) {
+                    lay.mlp.pf_w  = nx.pf_weight();
+                    lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, nx.pf_bytes(kPrefetchBytes));
+                }
             } else if (l + 1 == m.layers.size() && m.pipe.is_last_stage()) {
-                lay.mlp.pf_w  = m.wt_head.pf_weight();
-                lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w, pf_bytes(m.wt_head));
+                if (!m.wt_head.is_ktq) {
+                    lay.mlp.pf_w  = m.wt_head.pf_weight();
+                    lay.mlp.op_pf = decl_prefetch(b, lay.mlp.pf_w,
+                                                  m.wt_head.pf_bytes(kPrefetchBytes));
+                }
             }
         }
     }
@@ -1685,6 +1693,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (!m.op_final_norm || (m.defer_add && !m.op_final_add) || !m.op_gather || !m.op_logits)
             return RAD_E_INVAL;
+        if (m.wt_head.is_ktq && m.wt_head.replicated && m.wt_head.r16 && g.world > 1) {
+            const int64_t V = g.n_vocab_all, Vr = V / g.world;
+            if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
+                const int64_t rows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);
+                m.b_logits_span = decl_b(b, nm.f("logits_span"), RAD_F32, { rows, Vr });
+                if (!m.b_logits_span) return RAD_E_INVAL;
+                m.op_logits_span = decl_ktq_proj_span(b, rows, Vr, E, m.wt_head, g.rank * Vr, V,
+                                                      m.b_hout, m.b_logits_span);
+                m.op_logits_gather = rw(b, RAD_OP(b, "all_gather",
+                                                  RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                             RAD_RANGE("numel", Vr, rows * Vr),
+                                                             RAD_STR("dtype", "f32"),
+                                                             RAD_INT("row", Vr / 8)),
+                                                  RAD_NOWEIGHTS),
+                                        { m.b_logits_span }, { m.b_logits });
+                if (m.op_logits_span && m.op_logits_gather &&
+                    rad_op_resolved(b, m.op_logits_span) &&
+                    rad_op_resolved(b, m.op_logits_gather)) {
+                    m.head_span_rows = rows;
+                } else {
+                    m.op_logits_span = m.op_logits_gather = 0;
+                }
+            }
+        }
 
         if (m.n_taps > 0) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)g.n_layer));
     }
@@ -1810,7 +1842,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.op_gather, batch->n_out, brows(m.b_h, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.b_hout, batch->n_out));
-        issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+        if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
+            issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout,
+                           m.b_logits_span);
+            RAD_ISSUE_N(c, m.op_logits_gather, batch->n_out * (m.g.n_vocab_all / m.g.world),
+                        brows(m.b_logits_span, batch->n_out), brows(m.b_logits, batch->n_out));
+        } else {
+            issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
+        }
     }
 }
 

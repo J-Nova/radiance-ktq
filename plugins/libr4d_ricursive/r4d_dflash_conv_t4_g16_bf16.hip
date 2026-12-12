@@ -7,6 +7,7 @@
 #include <hip/hip_runtime.h>
 #include <cstring>
 #include "r4d_args.h"
+#include "r4d_common.h"
 #include "r4d_dflash_conv_body.h"
 #include "r4d_chain.h"
 
@@ -19,23 +20,27 @@ template <int TAPS, int GROUP>
 __global__ __launch_bounds__(DFC_THREADS) void r4d_dflash_conv_kernel(
     const r4d_u16* __restrict__ x, const r4d_u16* __restrict__ delta,
     const r4d_u16* __restrict__ base, r4d_u16* __restrict__ out,
-    int H, int dpitch, int NG, int vpr, int blockmask)
+    int T, int H, int dpitch, int NG, int vpr, int blockmask)
 {
-    const int hv = blockIdx.x * DFC_THREADS + threadIdx.x;
-    r4d_dflash_conv_body<TAPS, GROUP>(x, delta, base, out, H, dpitch, NG, vpr,
-                                      blockmask, blockIdx.y, hv);
+    if ((int)blockIdx.y < T) {
+        const int hv = blockIdx.x * DFC_THREADS + threadIdx.x;
+        r4d_dflash_conv_body<TAPS, GROUP>(x, delta, base, out, H, dpitch, NG, vpr,
+                                          blockmask, (int)blockIdx.y, hv);
+    }
 }
 
 template <int TAPS, int GROUP>
 __global__ __launch_bounds__(DFC_THREADS) void r4dchain_dflash_conv(
     const r4d_u16* __restrict__ x, const r4d_u16* __restrict__ delta,
     const r4d_u16* __restrict__ base, r4d_u16* __restrict__ out,
-    int H, int dpitch, int NG, int vpr, int blockmask)
+    int T, int H, int dpitch, int NG, int vpr, int blockmask)
 {
     r4d_chain_wait();
-    const int hv = blockIdx.x * DFC_THREADS + threadIdx.x;
-    r4d_dflash_conv_body<TAPS, GROUP>(x, delta, base, out, H, dpitch, NG, vpr,
-                                      blockmask, blockIdx.y, hv);
+    if ((int)blockIdx.y < T) {
+        const int hv = blockIdx.x * DFC_THREADS + threadIdx.x;
+        r4d_dflash_conv_body<TAPS, GROUP>(x, delta, base, out, H, dpitch, NG, vpr,
+                                          blockmask, (int)blockIdx.y, hv);
+    }
     r4d_chain_done();
 }
 
@@ -49,17 +54,20 @@ static int dflash_conv_t4_launch(const void* x, const void* delta, const void* b
     if (T <= 0) return 0;
 
     const int vpr = H / DFC_VEC;
-    dim3 grid((vpr + DFC_THREADS - 1) / DFC_THREADS, T), blk(DFC_THREADS);
+    const uint32_t gx = (uint32_t)((vpr + DFC_THREADS - 1) / DFC_THREADS);
+    uint32_t gy = r4d_cliff_rows((uint32_t)T, gx, DFC_THREADS / 32u);
+    if (gy > 65535u) gy = (uint32_t)T;
+    dim3 grid(gx, gy), blk(DFC_THREADS);
     if (chain) {
         hipLaunchKernelGGL((r4dchain_dflash_conv<4, 16>),
                            grid, blk, 0, (hipStream_t)stream,
                            (const r4d_u16*)x, (const r4d_u16*)delta, (const r4d_u16*)base,
-                           (r4d_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+                           (r4d_u16*)out, T, H, dpitch, NG, vpr, block_size - 1);
     } else {
         hipLaunchKernelGGL((r4d_dflash_conv_kernel<4, 16>),
                            grid, blk, 0, (hipStream_t)stream,
                            (const r4d_u16*)x, (const r4d_u16*)delta, (const r4d_u16*)base,
-                           (r4d_u16*)out, H, dpitch, NG, vpr, block_size - 1);
+                           (r4d_u16*)out, T, H, dpitch, NG, vpr, block_size - 1);
     }
     return (int)hipGetLastError();
 }

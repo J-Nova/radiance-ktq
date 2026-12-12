@@ -644,6 +644,61 @@ void test_control_vector_hc_project() {
     auto v_off = rad_fake::run_passes(b, hyv4flash::step, { dc2.get() });
     CHECK_PASSES(b, v_off);
     assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v_off[0]), "hc_project") == 0);
+
+    /* CAST v3 per-token multi-gate control vector (tgate_row_gates buffer + eval/add ops). */
+    {
+        std::vector<float> tg_tbl((size_t)(2 * n_embd), 0.25f);
+        std::vector<float> tg_cfg(5, 0.5f);
+        std::vector<float> tg_dir((size_t)n_embd, 0.125f);
+        RadControlVector cv_tg{};
+        cv_tg.n_layers = n_layers;
+        cv_tg.n_embd = n_embd;
+        cv_tg.tgate_n_gates = 1;
+        cv_tg.tgate_gate_layer = 1;
+        cv_tg.tgate_first = 2;
+        cv_tg.tgate_last = 3;
+        cv_tg.tgate_scale = 0.5f;
+        cv_tg.tgate_tbl = tg_tbl.data();
+        cv_tg.tgate_cfg = tg_cfg.data();
+        cv_tg.tgate_dir = tg_dir.data();
+
+        RadBuilder btg{};
+        btg.kv_block = 4;
+        add_bf16_experts(btg);
+        RadBuildCtx ctxtg = rad_fake::build_ctx(0, 1);
+        ctxtg.cvec = &cv_tg;
+        assert(hyv4flash::declare(&btg, meta, &ctxtg) == RAD_OK);
+        assert(rad_fake::find_b(btg, "tgate_row_gates") != nullptr);
+        assert(rad_fake::count_op(btg, "hc_token_gate_eval") == 1);
+        assert(rad_fake::count_op(btg, "hc_token_gate_add") == 2);
+
+        auto ktg = rad_fake::kit(btg, { 2 }, {});
+        ktg->b.control_vector = 1;
+        auto vtg = rad_fake::run_passes(btg, hyv4flash::step, { ktg.get() });
+        CHECK_PASSES(btg, vtg);
+        const auto opstg = rad_fake::issued_ops(btg, *vtg[0]);
+        assert(rad_fake::count_issued(opstg, "hc_token_gate_eval") == 1);
+        assert(rad_fake::count_issued(opstg, "hc_token_gate_add") == 2);
+    }
+
+    /* --spec-ngram (max_spec > 0 with draft_head_off = 1): leaves DFly2 undeclared while sizing
+     * trunk verify buffers for max_spec. */
+    {
+        Hy4Meta hm_df;
+        RadModelMeta* meta_df = hm_df.build(false, true, false);
+        RadBuilder bng{};
+        bng.kv_block = 4;
+        add_bf16_experts(bng);
+        RadBuildCtx ctxng = rad_fake::build_ctx(0, 1);
+        ctxng.max_spec = 5;
+        ctxng.draft_head_off = 1;
+        assert(hyv4flash::declare(&bng, meta_df, &ctxng) == RAD_OK);
+        assert(bng.drafter.kind == RAD_DRAFT_NONE);
+        assert(rad_fake::count_op(bng, "dfly_sel") == 0);
+        auto kver = rad_fake::kit(bng, { 6 }, {});
+        auto vng = rad_fake::run_passes(bng, hyv4flash::step, { kver.get() });
+        CHECK_PASSES(bng, vng);
+    }
 }
 
 void test_probe_reset_and_step_pass_key_guards() {

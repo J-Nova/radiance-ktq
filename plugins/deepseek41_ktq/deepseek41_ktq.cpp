@@ -414,8 +414,12 @@ struct IqrQOp {
     int64_t K  = 0;
 };
 
-/* RADIANCE_DS41_STEP_TRIM's bits (Model::trim). */
-enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
+/* The step's trims (Model::trim), neither of which changes a byte of the output: each layer's
+ * router writes its own row of the routing table, and the shared arm's ones plane is filled once a
+ * step instead of once a layer. Declare applies step_trims; a test sets 0 for the untrimmed
+ * program. */
+enum { kTrimRouteTable = 2, kTrimOnes = 4 };
+static int step_trims = kTrimRouteTable | kTrimOnes;
 
 struct Model {
     Names nm{};
@@ -507,16 +511,10 @@ struct Model {
      * the tower keeps vision_config in its metadata but carries neither, and serves text. */
     bool vl = false;
     int n_stage = 0;
-    /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
-     * (ar_pcn_world). Unset, the program at every world is the stock one.
-     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
-    bool ar_pcn3 = false;
-    /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
-     * which changes a byte of the output. Unset or 0, the program is the stock one.
-     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    /* The trims declare applies (kTrim*, from step_trims). */
     int trim = 0;
 };
-static std::unique_ptr<Model> models[MAX_RANKS];
+static std::unique_ptr<Model> models[MAX_SLOTS];
 /* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
  * to lend the activation arena above them to the expert slab, and the step keeps reading the real
  * declare's model, so a sizing declare writes here (one per thread: the core runs the levels and
@@ -986,13 +984,13 @@ static bool overlap_on(const Geom& g, int aw, bool zero) {
     return !e || e[0] != '0';
 }
 
-/* The worlds the fused all-reduce + post + collapse runs at: four always; three opted in on the
- * exact wire (RADIANCE_DS41_AR_PCN3=1; the three-rank row has no lossy form, and its fold is the
- * three-rank all_reduce's); eight with RADIANCE_DS41_AR8=1 (the eight-rank form keeps a measurement
- * against the unfused pair possible). */
+/* The worlds the fused all-reduce + post + collapse runs at: four always; three on the exact wire
+ * (the three-rank row has no lossy form, and its fold is the three-rank all_reduce's; a test
+ * clears ar_pcn3 for the separate all-reduce at three ranks); eight with RADIANCE_DS41_AR8=1. */
+static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
     if (m.g.world == 4) return true;
-    if (m.g.world == 3) return m.ar_pcn3 && m.g.wire_exact;
+    if (m.g.world == 3) return ar_pcn3 && m.g.wire_exact;
     if (m.g.world != 8) return false;
     const char* e = std::getenv("RADIANCE_DS41_AR8");
     return e && e[0] == '1';
@@ -2618,10 +2616,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     /* A sizing declare (shape_probe) runs after the real one and leaves it in place; see
      * probe_model. */
-    const Model* real = ctx->shape_probe ? models[ctx->rank].get() : nullptr;
+    const int bslot = rad_build_slot(ctx);
+    if (bslot < 0 || bslot >= MAX_SLOTS) return RAD_E_INVAL;
+    const Model* real = ctx->shape_probe ? models[bslot].get() : nullptr;
     if (ctx->shape_probe && !real) return RAD_E_STATE;
-    auto& slot = ctx->shape_probe ? probe_model : models[ctx->rank];
+    auto& slot = ctx->shape_probe ? probe_model : models[bslot];
     slot = std::make_unique<Model>();
+    struct ProbeReset {
+        std::unique_ptr<Model>* ptr = nullptr;
+        ~ProbeReset() {
+            if (ptr) ptr->reset();
+        }
+    } probe_reset{ ctx->shape_probe ? &probe_model : nullptr };
     auto& m = *slot;
     if (ctx->kv_dtype == RAD_F8E4M3) {
         m.lat_kvf = RAD_KVF_E4M3_E4M3_16;
@@ -2630,12 +2636,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
-    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
-    if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
+    m.trim = step_trims;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
     naming = &m;
+    struct NamingReset {
+        ~NamingReset() { naming = nullptr; }
+    } naming_reset{};
     DS_TRY(geometry(m, ctx));
     DS_TRY(e2_rows(m));
     DS_TRY(dsp_config(b, m, meta, ctx));
@@ -3026,7 +3034,14 @@ static void mix_f_beside(RadCtx* x, void* a) {
 }
 
 static void step(RadCtx* x, const RadBatch* batch) {
-    auto& m = *models[rad_rank(x)];
+    if (!x || !batch) return;
+    const int rank = rad_rank(x);
+    const int slot = rad_slot(x);
+    if (rank < 0 || rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS || !models[slot]) {
+        rad_step_fail(x, "deepseek41: rank or slot out of range or not declared");
+        return;
+    }
+    auto& m = *models[slot];
     /* A drafter pass: the sign gives the kind (rad_runtime.h); zero is a trunk step. */
     if (batch->draft_pass != 0) {
         if (!m.dsp.on) {
@@ -3820,11 +3835,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
-    /* RADIANCE_DS41_CHAIN: chained launches (RadArchProbe::chain_pays), 1 while the drafter decodes
-     * speculatively, 2 always. Only how a kernel waits for the one before changes, not what it
-     * computes; off until a window measures it at eight ranks. */
-    if (const char* e = std::getenv("RADIANCE_DS41_CHAIN"); e && (e[0] == '1' || e[0] == '2') && !e[1])
-        out->chain_pays = e[0] == '2' ? RAD_CHAIN_ALWAYS : RAD_CHAIN_SPEC;
+    /* Chained launches: the decode step's kernels have chained forms. libr4d chains the rows only
+     * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
+     * (rad_kernel_chain). */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 
@@ -3842,4 +3856,5 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     {"deepseek41", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(deepseek41)
 RAD_ARCH_CHAT_FORMAT(deepseek41)
+RAD_ARCH_MULTI_INSTANCE()
 #endif
