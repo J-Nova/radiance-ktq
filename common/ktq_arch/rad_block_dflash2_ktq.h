@@ -1883,7 +1883,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
     if (o.on_wire) RAD_ARCH_TRY(o.on_wire(b, dg, qr, sr, *df, dw, o.on_wire_ctx));
 
-    const int64_t tw = df->w_lm ? df->top_w : dc.sel_topk;
+    const int64_t tw = (df->w_lm || df->op_rr_ext) ? df->top_w : dc.sel_topk;
     dw.cand  = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
     dw.unary = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
     if (Dflash2::head_sharded(dg)) {

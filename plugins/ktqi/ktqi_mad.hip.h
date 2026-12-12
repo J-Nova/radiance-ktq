@@ -275,11 +275,8 @@ static __device__ __forceinline__ void ktqi_mad_rows_body(const KtqiGemm& q) {
 #pragma unroll
   for (int e = 0; e < 4; e++) o[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
   *(v4u*)(rb + (size_t)(kb * 128 + 4 * lane) * 4) = o;
-  int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-  s4 += __shfl_xor(s4, 2, WAVE32);
-  s4 += __shfl_xor(s4, 4, WAVE32);
-  s4 += __shfl_xor(s4, 8, WAVE32);
-  s4 += __shfl_xor(s4, 16, WAVE32);
+  const int s4 = ktqi_mad_half_sum_i32(
+      __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
   if (lane == 0) ((float*)(rb + (size_t)4 * K))[kb] = sc;
   if (lane < 2) ((int*)(rb + (size_t)4 * K + 4 * nkb))[2 * kb + lane] = 126 * s4;
 }
@@ -334,7 +331,7 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (!q.xq) {   // no producer wrote the rows: the pre-pass quantises them once into the scratch
     const int mats = a->cls[0].suh1 ? 2 : 1, nkb = a->cls[0].cols / 128;
     const long long tasks = (long long)mats * T * nkb;
-    if (ktqi_mad_rows_go(&q, (unsigned)((tasks + 7) / 8), stream) != RAD_OK)
+    if (ktqi_mad_rows_go(&q, ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u), stream) != RAD_OK)
       return RAD_E_DEVICE;
     q.xq = (const unsigned char*)a->xr;
     q.xq_ld = (int64_t)mats * KTQI_MAD_ROW_BYTES(a->cls[0].cols);

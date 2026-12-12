@@ -33,6 +33,13 @@ namespace {
 
 using namespace ktqdense_kernel;
 
+__device__ __forceinline__ void lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 /* ktq_tile_to_pos: tile row r (k axis), column c (n axis) -> ring position */
 __device__ __forceinline__ int tile_pos(int r, int c) {
     const int lane = 4 * (c % 8) + (r % 8) / 2;
@@ -119,7 +126,7 @@ __device__ __forceinline__ void chunk(const EmbedKtqiCall& c, Lds& L, long long 
     float su[16];
 #pragma unroll
     for (int rt = 0; rt < 16; ++rt) su[rt] = half_to_float(c.suh[128 * g + 16 * s + rt]);
-    __syncthreads();
+    lds_barrier();
     float T[4] = {0.f, 0.f, 0.f, 0.f};   /* phase B (t < 128: column t): each pass's 32-row partial */
     for (int pass = 0; pass < 4; ++pass) {
         const int r = 32 * pass + lr;
@@ -151,7 +158,7 @@ __device__ __forceinline__ void chunk(const EmbedKtqiCall& c, Lds& L, long long 
             }
 #pragma unroll
         for (int i = 0; i < 16; ++i) L.R[lr][16 * s + i] = __fmul_rn(__fmul_rn(v[i], kHad), su[i]);
-        __syncthreads();
+        lds_barrier();
         if (t < 128) {   /* the cone of element j of the butterfly over the pass's 32 rows: stages 1, 2, 4, 8, 16 */
             float u[16];
 #pragma unroll
@@ -165,7 +172,7 @@ __device__ __forceinline__ void chunk(const EmbedKtqiCall& c, Lds& L, long long 
                 for (int i = 0; i < w; ++i) u[i] = (j & h) ? __fsub_rn(u[2 * i], u[2 * i + 1]) : __fadd_rn(u[2 * i], u[2 * i + 1]);
             T[pass] = u[0];
         }
-        __syncthreads();   /* R is rewritten by the next pass */
+        lds_barrier();   /* R is rewritten by the next pass */
     }
     if (t < 128) {
         const float l = (j & 32) ? __fsub_rn(T[0], T[1]) : __fadd_rn(T[0], T[1]);

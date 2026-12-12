@@ -150,9 +150,9 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op) {
     float* hv = (float*)malloc((size_t)W_max * 4);
     if (!what || !xf || !xr || !acc || !hv) { free(what); free(xf); free(xr); free(acc); free(hv); return RAD_E_NOMEM; }
     const size_t ob = 2;   /* f16 h, bf16 y: two bytes either way */
-    /* rows no expert owns */
-    for (int64_t i = 0; i < T; ++i)
-        if (i < off[0] || i >= off[g.n_expert] || tok[i] < 0) memset((uint16_t*)y->data + i * yp, 0, (size_t)W_max * ob);
+    /* rows no expert in this cohort owns (rows < off[0] belong to earlier cohorts) */
+    for (int64_t i = off[0]; i < T; ++i)
+        if (i >= off[g.n_expert] || tok[i] < 0) memset((uint16_t*)y->data + i * yp, 0, (size_t)W_max * ob);
     rc = RAD_OK;
     for (int64_t e = 0; e < g.n_expert && rc == RAD_OK; ++e) {
         if (off[e + 1] == off[e]) continue;

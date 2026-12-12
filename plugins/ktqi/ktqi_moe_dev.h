@@ -154,6 +154,7 @@ typedef struct KtqiMoe {
 #define KTQI_MOE_HD
 #endif
 static KTQI_MOE_HD inline int ktqi_moe_acc_gather(const KtqiMoe* a) { return a->acc_gather != 0; }
+static KTQI_MOE_HD inline int ktqi_moe_acc_zero(const KtqiMoe* a) { return a->acc_gather == 1; }
 static KTQI_MOE_HD inline const void* ktqi_moe_ew(const KtqiMoe* a) { return a->ew; }
 static KTQI_MOE_HD inline int64_t ktqi_moe_ew_pitch(const KtqiMoe* a) { return (int64_t)a->ew_pitch; }
 static KTQI_MOE_HD inline int ktqi_moe_ew_f32(const KtqiMoe* a) { return a->ew_f32 != 0; }

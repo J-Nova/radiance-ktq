@@ -121,9 +121,10 @@ static int ks_slices(int64_t T, int64_t N, int64_t K) {
     /* the workgroups of one slice: the column blocks, x the slab form's workgroup rows */
     const int64_t nkb = K / 128, cbs = N / 128 * (T > 16 ? (T + KTQI_KS_SLAB_ROWS - 1) / KTQI_KS_SLAB_ROWS : 1);
     int64_t s = force > 0 ? force : cbs > 0 ? (wg + cbs - 1) / cbs : 1;
-    /* Avoid the RDNA 4 2048-wave scheduling cliff (512 WGs * 4 waves = 2048): if ceil pushes
-     * total WGs slightly over 512 (e.g. down: 40 * 13 = 520 WGs = 2080 waves), step down to floor. */
-    if (force <= 0 && T <= 16 && s > 1 && cbs * s > 512 && cbs * (s - 1) >= 384) --s;
+    /* Avoid the RDNA 4 2048-wave scheduling cliff (505..512 WGs * 4 waves = 2020..2048 waves):
+     * if ceil lands in the cliff window or slightly over 512 (e.g. 32 * 16 = 512 or 40 * 13 = 520),
+     * step down to floor. */
+    if (force <= 0 && T <= 16 && s > 1 && cbs * s >= 505 && cbs * (s - 1) >= 384) --s;
     const int64_t min_blocks = T > 16 ? KTQI_KS_MT_BLOCKS : N / 128 >= KTQI_KS_DEC_WIDE ? KTQI_KS_DEC_BLOCKS : 4;
     if (s > nkb / min_blocks) s = nkb / min_blocks;
     if (s > 32) s = 32;

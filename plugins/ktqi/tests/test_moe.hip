@@ -264,7 +264,12 @@ static Err cmp(const std::vector<uint16_t>& got, const std::vector<uint16_t>& re
     Err r;
     const int64_t ne = c.rt.n_expert;
     for (int64_t i = 0; i < c.rt.T; ++i) {
-        const bool zero = i < c.rt.off[0] || i >= c.rt.off[(size_t)ne] || c.rt.sorted[(size_t)i] < 0;
+        if (i < c.rt.off[0]) {
+            for (int64_t n = 0; n < width; ++n)
+                r.zbad += got[(size_t)(i * width + n)] != ref[(size_t)(i * width + n)];
+            continue;
+        }
+        const bool zero = i >= c.rt.off[(size_t)ne] || c.rt.sorted[(size_t)i] < 0;
         for (int64_t n = 0; n < width; ++n) {
             const uint16_t g = got[(size_t)(i * width + n)], f = ref[(size_t)(i * width + n)];
             if (zero) { r.zbad += g != 0; continue; }
@@ -599,6 +604,93 @@ static void test_edge_cases_suite(bool strict, const char* mode_label) {
                     st.n_rows += co_ref.rt.T;
                 }
             }
+        }
+    }
+    // Two-cohort sequential multi-rate launches (m=64 + m=40) sharing h and y buffers (off[0] > 0 on cohort 1).
+    for (int ntok : {5, 24}) {
+        RNG = 0xC0408700ull + (uint64_t)ntok;
+        const int64_t W = 128, D = 256, ne0 = 4, ne1 = 4, ne = ne0 + ne1, k = 2;
+        const int m0 = 64, m1 = 40;
+        const Routing rt = make_routing(n_tok_or(ntok), k, ne, 1, 0, 24, 3);
+        Case c0{}, c1{}, c_all{};
+        c0.m = m0; c0.W = W; c0.D = D; c0.a_bf16 = true; c0.h_rot = 1; ktqi_rate_str(m0, c0.rate);
+        c1.m = m1; c1.W = W; c1.D = D; c1.a_bf16 = true; c1.h_rot = 1; ktqi_rate_str(m1, c1.rate);
+        c0.rt = rt; c0.rt.n_expert = ne0; c0.rt.off.assign(rt.off.begin(), rt.off.begin() + ne0 + 1);
+        c1.rt = rt; c1.rt.n_expert = ne1; c1.rt.off.assign(rt.off.begin() + ne0, rt.off.begin() + ne + 1);
+        c0.a.resize((size_t)(ntok * D));
+        for (uint16_t& x : c0.a) x = f2bf(rndn());
+        c1.a = c0.a;
+        const float gs = 12.f / std::sqrt((float)D), ds = 12.f / std::sqrt((float)W);
+        for (int64_t e = 0; e < ne0; ++e) {
+            c0.gu.push_back(make_expert(m0, 2 * W, D, true, gs));
+            c0.dn.push_back(make_expert(m0, D, W, false, ds));
+        }
+        for (int64_t e = 0; e < ne1; ++e) {
+            c1.gu.push_back(make_expert(m1, 2 * W, D, true, gs));
+            c1.dn.push_back(make_expert(m1, D, W, false, ds));
+        }
+        c_all = c0;
+        c_all.rt = rt;
+        std::vector<uint16_t> href((size_t)(rt.T * W), 0x7E00), yref((size_t)(rt.T * D), 0x7FC0);
+        {
+            const RadTensor tx = mat_t((void*)c0.a.data(), RAD_BF16, ntok, D);
+            const RadTensor th = mat_t(href.data(), RAD_F16, rt.T, W);
+            const RadTensor ty = mat_t(yref.data(), RAD_BF16, rt.T, D);
+            HostOp gu0, gu1, dn0, dn1;
+            build_op(c0, KTQI_MOE_GATE_UP, false, false, tx, th, &gu0);
+            build_op(c1, KTQI_MOE_GATE_UP, false, false, tx, th, &gu1);
+            build_op(c0, KTQI_MOE_DOWN, false, false, th, ty, &dn0);
+            build_op(c1, KTQI_MOE_DOWN, false, false, th, ty, &dn1);
+            RadArgs a0 = args_of(gu0), a1 = args_of(gu1), a2 = args_of(dn0), a3 = args_of(dn1);
+            if (ktqi_moe_ref_launch(&a0, KTQI_MOE_GATE_UP) != RAD_OK ||
+                ktqi_moe_ref_launch(&a1, KTQI_MOE_GATE_UP) != RAD_OK ||
+                ktqi_moe_ref_launch(&a2, KTQI_MOE_DOWN) != RAD_OK ||
+                ktqi_moe_ref_launch(&a3, KTQI_MOE_DOWN) != RAD_OK) {
+                fail("E two-cohort host ref failed");
+                continue;
+            }
+        }
+        for (bool chain : {false, true}) {
+            Arena ar;
+            std::vector<uint16_t> hgot((size_t)(rt.T * W), 0x7E00), ygot((size_t)(rt.T * D), 0x7FC0);
+            void* dx = ar.up(c0.a.data(), c0.a.size() * 2);
+            void* dh = ar.up(hgot.data(), hgot.size() * 2);
+            void* dy = ar.up(ygot.data(), ygot.size() * 2);
+            const RadTensor tx = mat_t(dx, RAD_BF16, ntok, D);
+            const RadTensor th = mat_t(dh, RAD_F16, rt.T, W);
+            const RadTensor ty = mat_t(dy, RAD_BF16, rt.T, D);
+            HostOp hgu0, hgu1, hdn0, hdn1;
+            build_op(c0, KTQI_MOE_GATE_UP, false, false, tx, th, &hgu0);
+            build_op(c1, KTQI_MOE_GATE_UP, false, false, tx, th, &hgu1);
+            build_op(c0, KTQI_MOE_DOWN, false, false, th, ty, &hdn0);
+            build_op(c1, KTQI_MOE_DOWN, false, false, th, ty, &hdn1);
+            DevOp dgu0, dgu1, ddn0, ddn1;
+            if (build_dev(c0, KTQI_MOE_GATE_UP, false, false, tx, th, ar, &dgu0, hgu0, true, chain) != RAD_OK ||
+                build_dev(c1, KTQI_MOE_GATE_UP, false, false, tx, th, ar, &dgu1, hgu1, true, chain) != RAD_OK ||
+                build_dev(c0, KTQI_MOE_DOWN, false, false, th, ty, ar, &ddn0, hdn0, true, chain) != RAD_OK ||
+                build_dev(c1, KTQI_MOE_DOWN, false, false, th, ty, ar, &ddn1, hdn1, true, chain) != RAD_OK ||
+                launch(PI.gu, dgu0) != RAD_OK || launch(PI.gu, dgu1) != RAD_OK ||
+                launch(PI.dn, ddn0) != RAD_OK || launch(PI.dn, ddn1) != RAD_OK) {
+                fail("E two-cohort device launch failed");
+                continue;
+            }
+            HIPCHECK(hipDeviceSynchronize());
+            HIPCHECK(hipMemcpy(hgot.data(), dh, hgot.size() * 2, hipMemcpyDeviceToHost));
+            HIPCHECK(hipMemcpy(ygot.data(), dy, ygot.size() * 2, hipMemcpyDeviceToHost));
+            const Err eh = cmp(hgot, href, c_all, W, false);
+            const Err ey = cmp(ygot, yref, c_all, D, true);
+            const bool ok = strict
+                ? (!eh.nbad && !ey.nbad && !eh.zbad && !ey.zbad &&
+                   eh.e <= eh.m * (1.0 / 256.0) && ey.e <= ey.m * (1.0 / 128.0))
+                : (!eh.nbad && !ey.nbad && !eh.zbad && !ey.zbad &&
+                   eh.rel_rms() < 3.5e-2 && ey.rel_rms() < 3.5e-2);
+            if (!ok) {
+                char tag[128];
+                std::snprintf(tag, sizeof tag, "E two-cohort tok%d chain=%d [%s]", ntok, (int)chain, mode_label);
+                fail(tag);
+            }
+            ++st.n_cases;
+            st.n_rows += rt.T;
         }
     }
     // Rate sweep across all 64 rates m = 2..128 step 2.
