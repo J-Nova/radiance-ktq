@@ -46,6 +46,8 @@ static inline int dt_i32(const RadTensor* t) {
     return (t && (t->dtype == RAD_I32 || t->dtype == RAD_U32)) ? RAD_OK : RAD_E_DTYPE;
 }
 
+#define R4D_NEED(x) do { const int _s = (x); if (_s != RAD_OK) return R4D_NO(_s); } while (0)
+
 /* ============================================================ mla_row_norm_rope_store */
 
 struct MlaRowFront {
