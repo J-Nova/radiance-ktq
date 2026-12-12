@@ -4,13 +4,13 @@
 # package_release.sh -- package built radiance-ktq plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
 #
 # Usage:
-#   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir>
+#   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir> [--channel <stable|experimental>] [--requires-core <flavor>] [--core-image <oci-ref>]
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home ktq-2.8.0-r0.6.5 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.9.0-r0.6.8 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
-if [ "$#" -ne 4 ]; then
-  echo "usage: $0 <radiance-home-overlay> <version> <arch-tag> <out-dir>" >&2
+if [ "$#" -lt 4 ]; then
+  echo "usage: $0 <radiance-home-overlay> <version> <arch-tag> <out-dir> [--channel <stable|experimental>] [--requires-core <flavor>] [--core-image <oci-ref>]" >&2
   exit 2
 fi
 
@@ -18,6 +18,33 @@ HOME_IN="$1"
 VER="$2"
 ARCH="$3"
 OUT="$4"
+shift 4
+
+CHANNEL="stable"
+REQUIRES_CORE="stock"
+CORE_IMAGE=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --channel)
+      CHANNEL="$2"
+      shift 2
+      ;;
+    --requires-core)
+      REQUIRES_CORE="$2"
+      shift 2
+      ;;
+    --core-image)
+      CORE_IMAGE="$2"
+      shift 2
+      ;;
+    *)
+      echo "ERROR: unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
 PKG="radiance-ktq-${VER}-${ARCH}"
@@ -70,6 +97,26 @@ tar -C "$STAGE" -czf "$TARBALL" "$PKG"
   sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 )
 
+MANIFEST="$OUT/plugin-manifest.json"
+MANIFEST_ARGS=(
+  --repo "$SRC"
+  --version "$VER"
+  --tarball "$TARBALL"
+  --sha256 "${TARBALL}.sha256"
+  --arch "$ARCH"
+  --channel "$CHANNEL"
+  --requires-core "$REQUIRES_CORE"
+  --out "$MANIFEST"
+)
+if [ -n "$CORE_IMAGE" ]; then
+  MANIFEST_ARGS+=(--core-image "$CORE_IMAGE")
+fi
+if [ -f "$MANIFEST" ]; then
+  MANIFEST_ARGS+=(--merge-into "$MANIFEST")
+fi
+python3 -B "$SRC/tools/generate_plugin_manifest.py" "${MANIFEST_ARGS[@]}"
+
 echo "Packaged: $TARBALL"
 tar -tzf "$TARBALL"
 cat "$OUT/${PKG}.tar.gz.sha256"
+echo "Manifest: $MANIFEST"
