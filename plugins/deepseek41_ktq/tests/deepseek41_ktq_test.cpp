@@ -39,6 +39,12 @@ struct MetaPack {
     std::vector<const char*> kp, vp;
 
     void kv(const std::string& k, const std::string& v) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (keys[i] == k) {
+                vals[i] = v;
+                return;
+            }
+        }
         keys.push_back(k);
         vals.push_back(v);
     }
