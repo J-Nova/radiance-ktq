@@ -1313,7 +1313,7 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
         nv[i] = *(const __attribute__((address_space(1))) v4u*)(reg + (size_t)(rc + sr) * xr_stride + (size_t)kb * 128 + sc);
     }
     if (tid_mat < RBLK) {
-      const int rr = tid_mat < nrows ? tid_mat : 0;
+      const int rr = min(tid_mat, nrows - 1);
       nas = sa0[(size_t)(rc + rr) * xsd4 + kb];
     }
   };
