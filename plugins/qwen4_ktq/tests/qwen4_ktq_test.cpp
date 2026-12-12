@@ -4991,7 +4991,7 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         ctx.max_tok = 64;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4exp_ktq::g_model[0];
-        CHECK(m.wt_lm_head.rows_r16);
+        CHECK(m.wt_lm_head.r16);
         CHECK(m.op_logits_span != 0 && m.op_logits_gather != 0);
         CHECK_EQ(m.head_span_rows, (int64_t)16);
         CHECK(m.mtp.op_logits_span != 0 && m.mtp.op_logits_gather != 0);
@@ -5096,8 +5096,8 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         ctx.max_tok = 64;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         CHECK(has_op(fb, "gemm_nt_q"));
-        CHECK(qwen4exp_ktq::g_model[0].ples[0].ple.k8.i8);
-        CHECK(qwen4exp_ktq::g_model[0].ples[0].ple.v8.i8);
+        CHECK(qwen4exp_ktq::g_model[0].ples[0].ple.key.i8);
+        CHECK(qwen4exp_ktq::g_model[0].ples[0].ple.value.i8);
         CHECK(qwen4exp_ktq::g_model[0].layers[3].qsa.proj.i8);
 
         const RadCtx rc_d = run_full_step(fb, 0, 1, 1, 1, RAD_PHASE_DECODE);
