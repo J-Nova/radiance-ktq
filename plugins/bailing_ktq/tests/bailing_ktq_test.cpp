@@ -3202,8 +3202,8 @@ void test_issue_255_router_f16_adaptive_mla() {
             assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk_scatter") == 40);
             assert(cnt_op(b, v[idx].get(), "router_sigmoid_group_topk") == 0);
             assert(cnt_op(b, v[idx].get(), "moe_scatter_inv") == 0);
-            /* TP1 uses 1 external fill; TP2 fuses fill into router_sigmoid_group_topk_scatter. */
-            assert(cnt_op(b, v[idx].get(), "fill") == (world == 1 ? 1 : 0));
+            /* Both TP1 and TP2 use 1 external shared-one fill per step (shared_one_external=1). */
+            assert(cnt_op(b, v[idx].get(), "fill") == 1);
         }
         /* T=256 exceeds 1024 slots -> falls back to separate group router + moe_scatter_inv. */
         assert(cnt_op(b, v[2].get(), "router_sigmoid_group_topk_scatter") == 0);
