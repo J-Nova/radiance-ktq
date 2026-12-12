@@ -133,8 +133,10 @@ static void test_probe() {
     RadArchProbe p{};
     assert(deepseek41::probe(meta, &p) == RAD_OK);
     assert(p.shape_probe_ok == 1);
+    assert(p.chain_pays == RAD_CHAIN_ALWAYS);
     assert(p.draft_depth == 5);
-    std::printf("  -> probe() OK (shape_probe_ok=1, draft_depth=%d)\n", p.draft_depth);
+    std::printf("  -> probe() OK (shape_probe_ok=1, chain_pays=%d, draft_depth=%d)\n",
+                p.chain_pays, p.draft_depth);
 }
 
 static void test_tp8_mod4_etp_and_dspark() {
@@ -278,12 +280,114 @@ static void test_tp8_mod4_etp_and_dspark() {
     std::printf("  -> world=8 _mod4 ETP + DSpark mxfp4a8 + RAD_OP_OPT + L.e_gather RAD_RANGE OK\n");
 }
 
+static void test_multi_instance_trims_pcn3_and_draft_head_off() {
+    unsetenv("RADIANCE_DS41_ETP");
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+
+    /* TP3 exact wire with slot_base = 8 and --spec-ngram (max_spec = 5, draft_head_off = 1):
+     * - models[0] from the earlier TP8 declare stays intact (multi-instance slot_base + rank);
+     * - DSpark stays off the card (drafter.kind == RAD_DRAFT_NONE) while verify T=6 runs cleanly;
+     * - step_trims (kTrimRouteTable | kTrimOnes) and 3-rank ar_mhc_post_collapse_rmsnorm are on
+     *   by default. */
+    const deepseek41::Model* prev_slot0 = deepseek41::models[0].get();
+    assert(prev_slot0 != nullptr);
+
+    MetaPack mp = make_meta(true);
+    mp.m.n_expert = 12;
+    mp.kv("deepseek41.expert_count", "12");
+    mp.kv("deepseek41.expert_feed_forward_length", "1536");
+    mp.kv("deepseek41.dspark.expert_count", "12");
+    const RadModelMeta* meta = mp.build();
+
+    RadBuilder fb{};
+    RadBuildCtx bctx{};
+    bctx.slot_base = 8;
+    bctx.rank = 0;
+    bctx.world_size = 3;
+    bctx.max_tok = 32;
+    bctx.max_seqs = 4;
+    bctx.max_ctx = 256;
+    bctx.max_spec = 5;
+    bctx.draft_head_off = 1;
+
+    assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+    assert(deepseek41::models[0].get() == prev_slot0);
+    assert(deepseek41::models[8] != nullptr);
+    assert(fb.drafter.kind == RAD_DRAFT_NONE);
+    assert(deepseek41::models[8]->trim == (deepseek41::kTrimRouteTable | deepseek41::kTrimOnes));
+    assert(deepseek41::models[8]->shared_one != 0);
+    assert(deepseek41::models[8]->mw.ecnt_pitch > 0);
+    assert(has_op(fb, "ar_mhc_post_collapse_rmsnorm"));
+
+    /* shape_probe = 1 at slot_base = 8 reads models[8] and cleans up probe_model via RAII. */
+    RadBuilder pb{};
+    RadBuildCtx pctx = bctx;
+    pctx.shape_probe = 1;
+    pctx.max_tok = 16;
+    assert(deepseek41::declare(&pb, meta, &pctx) == RAD_OK);
+    assert(deepseek41::probe_model == nullptr);
+
+    RadCtx fc{};
+    fc.b = &fb;
+    fc.slot_base = 8;
+    fc.rank = 0;
+    fc.world = 3;
+
+    int32_t tok[6] = { 1, 2, 3, 4, 5, 6 };
+    int32_t pos[6] = { 0, 1, 2, 3, 4, 5 };
+    int32_t seq[6] = { 0, 0, 0, 0, 0, 0 };
+    int32_t out_ids[6] = { 0, 1, 2, 3, 4, 5 };
+    int32_t cu[2] = { 0, 6 };
+    int32_t q_len[1] = { 6 };
+    int32_t ctx_len[1] = { 6 };
+    int32_t slots[6] = { 0, 1, 2, 3, 4, 5 };
+    int32_t bt[4] = { 0, 1, 2, 3 };
+    int32_t st_idx[1] = { 0 };
+    std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+    for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+        kvs[i].group = (rad_kvgroup)(i + 1);
+        kvs[i].slot_mapping = slots;
+        kvs[i].block_table = bt;
+        kvs[i].block_table_pitch = 4;
+        kvs[i].seqused = ctx_len;
+        kvs[i].state_index = st_idx;
+        kvs[i].state_index_pitch = 1;
+        kvs[i].block_size = 16;
+        kvs[i].max_blocks = 4;
+    }
+
+    RadBatch b{};
+    b.n_seq = 1;
+    b.n_tok = 6;
+    b.max_q_len = 6;
+    b.max_ctx_len = 6;
+    b.n_out = 6;
+    b.phase = RAD_PHASE_DECODE;
+    b.token_ids = tok;
+    b.positions = pos;
+    b.seq_ids = seq;
+    b.cu_seqlens = cu;
+    b.q_lens = q_len;
+    b.ctx_lens = ctx_len;
+    b.out_ids = out_ids;
+    b.n_kv_groups = (int)kvs.size();
+    b.kv = kvs.data();
+
+    deepseek41::step(&fc, &b);
+    assert(!fc.issues.empty());
+    assert(fc.step_fail.empty());
+    std::printf("  -> multi-instance slot_base + draft_head_off + default trims + TP3 ar_pcn3 OK\n");
+}
+
 }  /* namespace */
 
 int main() {
     std::printf("deepseek41_ktq_test (ABI %u):\n", RAD_ABI_VERSION);
     test_probe();
     test_tp8_mod4_etp_and_dspark();
+    test_multi_instance_trims_pcn3_and_draft_head_off();
     std::printf("ALL deepseek41_ktq_test CHECKS PASSED\n");
     return 0;
 }
