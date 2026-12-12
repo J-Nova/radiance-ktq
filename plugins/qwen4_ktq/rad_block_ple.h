@@ -260,7 +260,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     } else {
         std::fprintf(stderr, "radiance: blk.%d.ple_ngram.weight has unsupported PLE encoding '%s'\n",
-                     layer, te.format);
+                     layer, te.scheme);
         return RAD_E_DTYPE;
     }
 

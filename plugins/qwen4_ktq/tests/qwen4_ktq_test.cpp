@@ -4994,9 +4994,10 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         RadBuilder fb_probe;
         RadBuildCtx ctx_probe = make_ctx(0, 1, 0);
         ctx_probe.slot_base = 1;
+        ctx_probe.max_tok = 4096;
+        ctx_probe.max_mixed_tok = 512;
         ctx_probe.shape_probe = 1;
-        ctx_probe.prefill_span = 1;
-        ctx_probe.prefill_span_pass_step = 1;
+        ctx_probe.span_pass_step = 1;
         CHECK_EQ(qwen4moe_ktq::declare(&fb_probe, &meta, &ctx_probe), RAD_OK);
         CHECK_EQ(qwen4moe_ktq::g_model[1].g.n_embd, 0LL);
 
