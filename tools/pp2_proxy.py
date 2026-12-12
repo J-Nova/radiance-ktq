@@ -282,6 +282,10 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
                         client_open = False
             else:
                 payload = resp1.read()
+                # Wait for Stage 0 to finish before returning a non-streaming response with
+                # Content-Length so both stages have released their sequence slots before the
+                # client issues its next request.
+                t0.join(timeout=srv.stage_timeout)
                 try:
                     self.send_response(resp1.status, resp1.reason)
                     for k, v in resp1.getheaders():
