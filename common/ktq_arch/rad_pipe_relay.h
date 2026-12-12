@@ -811,7 +811,6 @@ inline bool pipe_consume(RadCtx* c, PipeRelay& r, int stage, int rank, rad_buf d
                              (unsigned long long)(need - 1));
             return false;
         }
-        mark_done(s, need);
     }
     if (!pipe_wait_bounded([&] {
             return r.bad.load(std::memory_order_acquire) ||
@@ -836,6 +835,7 @@ inline bool pipe_consume(RadCtx* c, PipeRelay& r, int stage, int rank, rad_buf d
     }
     const size_t nbytes = (size_t)T * (size_t)r.rowb;
     std::memcpy(r.pin_slot(k), r.data(k), nbytes);
+    mark_done(s, k + 1);
     RadEvent e = r.ev[k % (uint64_t)r.ring];
     if (rad_memcpy_async(rad_buf_ptr(c, dst_buf), r.pin_slot(k), (int64_t)nbytes, rad_stream(c)) < 0 ||
         rad_event_record(e, rad_stream(c)) < 0) {
