@@ -44,6 +44,7 @@ typedef struct KtqiGemm {
     /* a row span (ktqi_abi.h version 9): the record's 16-row tiles a k step (the whole weight's), codes and svh already at
      * the span's first row; 0: N / 16 (the launch is the whole weight) */
     int32_t     cnt;
+    const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
 
 /* The dense launch (mad, the one codebook; ktqi_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or

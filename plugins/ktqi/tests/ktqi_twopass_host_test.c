@@ -1814,6 +1814,7 @@ static void test_moe_qwen4_dispatch(void) {
                                                   int is_prefill);
     extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
     extern int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K);
+    extern int ktqi_moe_ks_slices_dn_ep_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
     /* Save and clear env overrides that affect dispatch. */
@@ -1915,24 +1916,30 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_form_rw_exp_for_test(17 * 8, 8, 64, 1) == 16 * KTQI_MOE_GU_MT,
           "R: ne=64 rows=17 -> prefill gu rw");
 
-    /* 3. Decode K-split slice selection: Qwen4 (K=2048, nkb=16) keeps ksn=4/2/1; Ling/DS4.1 (K=4096, nkb=32) gets ksn=8. */
+    /* 3. Decode K-split slice selection: MATS=2 gate_up caps at 256 WGs (single-wave 16 KiB LDS & 2048-wave limit),
+     * Qwen4 (K=2048, nkb=16) gets ksn=4 (<=32 wgs) and ksn=2 (<=96 wgs), and MATS=1 down caps at 512 WGs. */
     check(ktqi_moe_ks_slices_for_test(1, 8, 2048) == 4, "R: Qwen4 TP4 b=1 -> ksn=4");
     check(ktqi_moe_ks_slices_for_test(1, 16, 2048) == 4, "R: Qwen4 TP4 b=2 -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 2, "R: Qwen4 TP4 b=4 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 1, "R: Qwen4 TP4 b=8 -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(1, 32, 2048) == 4, "R: Qwen4 TP4 b=4 (32 wgs) -> ksn=4 (128 wgs)");
+    check(ktqi_moe_ks_slices_for_test(1, 64, 2048) == 2, "R: Qwen4 TP4 b=8 (64 wgs) -> ksn=2 (128 wgs)");
     check(ktqi_moe_ks_slices_for_test(2, 8, 2048) == 4, "R: Qwen4 TP2 b=1 -> ksn=4");
-    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 2, "R: Qwen4 TP2 b=2 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 1, "R: Qwen4 TP2 b=4 -> ksn=1");
-    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 2, "R: Qwen4 TP1 b=1 -> ksn=2");
-    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 1, "R: Qwen4 TP1 b=2 -> ksn=1");
-    check(ktqi_moe_ks_slices_for_test(6, 8, 2560) == 8, "R: Ling TP2 b=1 (48 wgs, K=2560) -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(3, 8, 2560) == 8, "R: Ling W384 TP2 b=1 (24 wgs, K=2560) -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(3, 16, 2560) == 8, "R: Ling W384 TP2 b=2 (48 wgs, K=2560) -> ksn=8");
-    check(ktqi_moe_ks_slices_for_test(6, 16, 2560) == 4, "R: Ling TP2 b=2 (96 wgs, K=2560) -> smooth ksn=4");
-    check(ktqi_moe_ks_slices_for_test(8, 16, 2560) == 2, "R: K=2560 128 wgs -> smooth ksn=2");
-    check(ktqi_moe_ks_slices_for_test(10, 16, 2560) == 1, "R: K=2560 160 wgs -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(2, 16, 2048) == 4, "R: Qwen4 TP2 b=2 (32 wgs) -> ksn=4 (128 wgs)");
+    check(ktqi_moe_ks_slices_for_test(2, 32, 2048) == 2, "R: Qwen4 TP2 b=4 (64 wgs) -> ksn=2 (128 wgs)");
+    check(ktqi_moe_ks_slices_for_test(2, 48, 2048) == 2, "R: Qwen4 TP2 b=6 (96 wgs) -> ksn=2 (192 wgs)");
+    check(ktqi_moe_ks_slices_for_test(2, 64, 2048) == 1, "R: Qwen4 TP2 b=8 (128 wgs) -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(4, 8, 2048) == 4, "R: Qwen4 TP1 b=1 (32 wgs) -> ksn=4 (128 wgs)");
+    check(ktqi_moe_ks_slices_for_test(4, 16, 2048) == 2, "R: Qwen4 TP1 b=2 (64 wgs) -> ksn=2 (128 wgs)");
+    check(ktqi_moe_ks_slices_for_test(4, 32, 2048) == 1, "R: Qwen4 TP1 b=4 (128 wgs) -> ksn=1");
+    check(ktqi_moe_ks_slices_for_test(6, 8, 2560) == 4, "R: Gemma4/Ling W768 b=1 (48 wgs <= 256/4) -> ksn=4 (192 wgs)");
+    check(ktqi_moe_ks_slices_for_test(3, 8, 2560) == 8, "R: Gemma4/Ling W384 TP2 b=1 (24 wgs <= 256/8) -> ksn=8 (192 wgs)");
+    check(ktqi_moe_ks_slices_for_test(3, 16, 2560) == 4, "R: Gemma4/Ling W384 TP2 b=2 (48 wgs <= 256/4) -> ksn=4 (192 wgs)");
+    check(ktqi_moe_ks_slices_for_test(6, 16, 2560) == 2, "R: Gemma4/Ling W768 b=2 (96 wgs <= 256/2) -> ksn=2 (192 wgs)");
+    check(ktqi_moe_ks_slices_for_test(8, 16, 2560) == 2, "R: K=2560 128 wgs (<= 256/2) -> ksn=2 (256 wgs)");
+    check(ktqi_moe_ks_slices_for_test(10, 16, 2560) == 1, "R: K=2560 160 wgs (> 256/2) -> ksn=1");
     check(ktqi_moe_ks_slices_dn_for_test(8, 9, 1536) == 2, "R: Nemotron-H narrow down 72 wgs K=1536 -> ksn=2");
-    check(ktqi_moe_ks_slices_dn_for_test(8, 9, 2560) == 4, "R: Nemotron-H narrow down 72 wgs K=2560 -> ksn=4");
+    check(ktqi_moe_ks_slices_dn_for_test(8, 9, 2560) == 4, "R: Nemotron-H narrow down 72 wgs K=2560 -> ksn=4 (288 <= 512)");
+    check(ktqi_moe_ks_slices_dn_ep_for_test(22, 8, 768) == 2, "R: Gemma4 EP4 down 176 wgs K=768 -> ksn=2 (352 <= 512)");
+    check(ktqi_moe_ks_slices_dn_ep_for_test(22, 16, 768) == 1, "R: Gemma4 EP4 down 352 wgs K=768 -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");
     setenv("KTQI_MOE_KSN", "1", 1);
     ktqi_moe_env_reload();
@@ -1974,7 +1981,7 @@ static void test_moe_qwen4_dispatch(void) {
             const int64_t gu_i8 = (8 * 2 * KTQI_A8_ROW_BYTES(2048) + 255) / 256 * 256;
             const int64_t want_gu = ktqi_moe_unit_bytes(8, 256, 16) +
                                     (gu_f16 > gu_i8 ? gu_f16 : gu_i8) +
-                                    KTQI_MOE_F16_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS);
+                                    KTQI_MOE_F16_KS_PART_BYTES(2, KTQI_MOE_KS_MAX_WGS_GU);
             check(s_gu == want_gu, "R: Qwen4 TP2 gate_up scratch includes KS partials");
             const int64_t s_dn = rdn->scratch(&adn);
             const int64_t want_dn = ktqi_moe_unit_bytes(8, 256, 16) +
@@ -2275,6 +2282,139 @@ static void test_issue_257_opts_ksplit_validation(void) {
     printf("T issue #257 opts, ksplit & validation: %d checks\n", CHECKS - n0);
 }
 
+static void test_issue_306_audit_fixes(void) {
+    extern void ktqi_moe_env_reload(void);
+    const int n0 = CHECKS;
+
+    /* 1. Exact pigeonhole ktqi_moe_max_units supremum. */
+    check(ktqi_moe_max_units(8, 256, 16) == 8, "U: max_units(8, 256, 16) == 8");
+    check(ktqi_moe_max_units(256, 256, 16) == 256, "U: max_units(256, 256, 16) == 256");
+    check(ktqi_moe_max_units(512, 256, 16) == 256 + (512 - 256) / 16,
+          "U: max_units(512, 256, 16) == 272 (eliminates 16 dead WGs)");
+    check(ktqi_moe_max_units(512, 128, 16) == 128 + (512 - 128) / 16,
+          "U: max_units(512, 128, 16) == 152 (eliminates 9 dead WGs)");
+    check(ktqi_moe_max_units(16384, 256, 64) == 256 + (16384 - 256) / 64,
+          "U: max_units(16384, 256, 64) == 508");
+
+    /* 2. ABI 50 plugin-options: explicit moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0,
+     * and explicit moe-mode=dot/f16 + moe-ksn=4 gracefully step down on AUTO-sized scratch. */
+    {
+        const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");
+        const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        check(rgu != NULL && at != NULL, "U: found ktqi_moe_gate_up row and positions");
+        if (rgu && at) {
+            const int64_t M = 256, top_k = 2, T = M * top_k, E = 2, N = 256, K = 2048;
+            const int64_t y_cols = N / 2;
+            const int m = 64;
+            const int64_t rw_w = ktqi_row_words(K, m);
+            void* x = amalloc((size_t)(M * K * 2));
+            void* y = amalloc((size_t)(T * y_cols * 2));
+            void* sorted = amalloc((size_t)(T * 4));
+            void* off = amalloc((size_t)((E + 1) * 4));
+            void* rec = amalloc((size_t)(E * (N / 16) * rw_w * 4));
+            void* suh = amalloc((size_t)(E * K * 2));
+            void* suh1 = amalloc((size_t)(E * K * 2));
+            void* svh = amalloc((size_t)(E * N * 2));
+            RadTensor t[16];
+            memset(t, 0, sizeof t);
+            t[at->x].data = x; t[at->x].dtype = RAD_BF16; t[at->x].rank = 2;
+            t[at->x].shape[0] = M; t[at->x].shape[1] = K; t[at->x].stride[0] = K; t[at->x].stride[1] = 1;
+            t[at->y].data = y; t[at->y].dtype = RAD_F16; t[at->y].rank = 2;
+            t[at->y].shape[0] = T; t[at->y].shape[1] = y_cols; t[at->y].stride[0] = y_cols; t[at->y].stride[1] = 1;
+            t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+            t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+            t[at->offset].data = off; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+            t[at->offset].shape[0] = E + 1; t[at->offset].stride[0] = 1;
+            t[at->plane[0][KTQI_MP_RECORD]].data = rec; t[at->plane[0][KTQI_MP_RECORD]].dtype = KTQI_DT_TILES;
+            t[at->plane[0][KTQI_MP_RECORD]].rank = 3; t[at->plane[0][KTQI_MP_RECORD]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_RECORD]].shape[1] = N / 16; t[at->plane[0][KTQI_MP_RECORD]].shape[2] = rw_w;
+            t[at->plane[0][KTQI_MP_RECORD]].stride[0] = (N / 16) * rw_w; t[at->plane[0][KTQI_MP_RECORD]].stride[1] = rw_w;
+            t[at->plane[0][KTQI_MP_RECORD]].stride[2] = 1;
+            t[at->plane[0][KTQI_MP_SUH]].data = suh; t[at->plane[0][KTQI_MP_SUH]].dtype = RAD_F16;
+            t[at->plane[0][KTQI_MP_SUH]].rank = 2; t[at->plane[0][KTQI_MP_SUH]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_SUH]].shape[1] = K; t[at->plane[0][KTQI_MP_SUH]].stride[0] = K;
+            t[at->plane[0][KTQI_MP_SUH]].stride[1] = 1;
+            t[at->plane[0][KTQI_MP_SUH1]].data = suh1; t[at->plane[0][KTQI_MP_SUH1]].dtype = RAD_F16;
+            t[at->plane[0][KTQI_MP_SUH1]].rank = 2; t[at->plane[0][KTQI_MP_SUH1]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_SUH1]].shape[1] = K; t[at->plane[0][KTQI_MP_SUH1]].stride[0] = K;
+            t[at->plane[0][KTQI_MP_SUH1]].stride[1] = 1;
+            t[at->plane[0][KTQI_MP_SVH]].data = svh; t[at->plane[0][KTQI_MP_SVH]].dtype = RAD_F16;
+            t[at->plane[0][KTQI_MP_SVH]].rank = 2; t[at->plane[0][KTQI_MP_SVH]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_SVH]].shape[1] = N; t[at->plane[0][KTQI_MP_SVH]].stride[0] = N;
+            t[at->plane[0][KTQI_MP_SVH]].stride[1] = 1;
+
+            RadParam pgu[] = {
+                RAD_RANGE("M", 1, M), RAD_INT("N", N), RAD_INT("K", K),
+                RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 0), RAD_INT("a_rot", 0),
+            };
+            RadArgs as;
+            memset(&as, 0, sizeof as);
+            as.p = pgu; as.n_p = 9; as.t = t; as.n_t = at->n_opd; as.world_size = 1;
+
+            setenv("KTQI_MOE_I8_WIDE", "0", 1);
+            ktqi_moe_env_reload();
+            const int64_t sc_auto = rgu->scratch(&as);
+            void* sc_buf = amalloc((size_t)(sc_auto > 0 ? sc_auto : 256));
+            as.scratch = sc_buf;
+            as.scratch_bytes = sc_auto;
+
+            RadParam opt_w[] = { RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", 16) };
+            void* inst_w = NULL;
+            check(ktqi_moe_init(opt_w, 1, 0, 1, &inst_w) == RAD_OK && inst_w != NULL,
+                  "U: ktqi_moe_init moe-i8-wide-mult=16");
+            as.instance = inst_w;
+            n_moe = 0;
+            check(rgu->launch(&as, NULL) == RAD_OK && n_moe == 1, "U: launch with moe-i8-wide-mult=16 succeeds");
+            check(last_moe.rw == ktqi_moe_rw_i8(1), "U: YAML moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0");
+            check(last_moe.inv_k == 0x80000000u, "U: power-of-two top_k=2 uses exact ceiling inv_k=0x80000000");
+            ktqi_moe_fini(inst_w);
+            unsetenv("KTQI_MOE_I8_WIDE");
+            ktqi_moe_env_reload();
+
+            /* Explicit moe-mode=dot via YAML plugin-options on an AUTO-sized prefill arena falls back to I8 instead of RAD_E_SCRATCH. */
+            RadParam opt_dot[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-mode", "dot") };
+            void* inst_dot = NULL;
+            check(ktqi_moe_init(opt_dot, 1, 0, 1, &inst_dot) == RAD_OK && inst_dot != NULL, "U: init moe-mode=dot");
+            as.instance = inst_dot;
+            n_moe = 0;
+            check(rgu->launch(&as, NULL) == RAD_OK && last_moe.moe_mode == KTQI_MOE_MODE_I8,
+                  "U: YAML moe-mode=dot clamps to I8 when AUTO arena cannot hold DOT prefill region");
+            ktqi_moe_fini(inst_dot);
+
+            free(x); free(y); free(sorted); free(off);
+            free(rec); free(suh); free(suh1); free(svh); free(sc_buf);
+        }
+    }
+
+    /* 3. R16 sequential row-slicing (total_T > a8_min_rows with 1 MB chunk pin) forces chain=0 and kctr_key=base_y. */
+    {
+        const RadKernelInfo* ra = row_named("ktqi_gemm_nt_a8");
+        const int64_t T = 160, N = 248320, K = 5120;
+        Ops or16;
+        RadArgs a;
+        RadParam p[7];
+        ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 1);
+        make_ops(&or16, T, N, K, 64, 0, RAD_F32);
+        or16.t[1].dtype = KTQI_DT_TILES_R16;
+        memcpy(p, params(T, N, K, "4", "mad", "a8g128"), 6 * sizeof(RadParam));
+        p[6] = (RadParam)RAD_INT("chain", 1);
+        memset(&a, 0, sizeof a);
+        a.p = p; a.n_p = 7;
+        a.scratch_bytes = ra->scratch(&a);
+        or16.scratch = amalloc((size_t)a.scratch_bytes);
+        a.t = or16.t; a.n_t = 6; a.scratch = or16.scratch; a.world_size = 1;
+        reset_calls();
+        check(ra->launch(&a, NULL) == RAD_OK && n_nt[3] == 2, "U: R16 total_T=160 launches 2 slices");
+        check(last_nt.g.T == 32 && last_nt.chain == 0 && last_nt.kctr_key == or16.t[5].data,
+              "U: R16 tail slice tc=32 forces chain=0 and shares base kctr_key");
+        free_ops(&or16);
+        ktqi_test_pin(KTQI_PIN_A8_CHUNK_MB, 0);
+    }
+
+    printf("U issue #306 audit fixes: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -2293,6 +2433,7 @@ int main(void) {
     test_moe_qwen4_dispatch();
     test_kfd_guard_and_env_cache();
     test_issue_257_opts_ksplit_validation();
+    test_issue_306_audit_fixes();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

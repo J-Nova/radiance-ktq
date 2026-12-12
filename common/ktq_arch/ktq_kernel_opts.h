@@ -19,8 +19,8 @@
 //
 // Nothing is stored in the container: the survey reads the entries' own encodings (their rates). A
 // plugin that builds no options serves with the "*" row (int8_verify off). No environment variable
-// sets an option; per-model values from radiance's configuration, once it delivers plugin options,
-// are applied in ktq_kernel_opts_from after the rules (a third KtqKoptSrc).
+// sets an option; per-model values from radiance's configuration (ABI 50 plugin-options:)
+// can layer on top of ktq_kernel_opts_from after the rules.
 #ifndef KTQ_KERNEL_OPTS_H
 #define KTQ_KERNEL_OPTS_H
 
@@ -66,7 +66,7 @@ struct KtqKoptDefaults {
 inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
     static const KtqKoptDefaults table[] = {
         /* Qwen3.8-27B EXL3-V3 (jc228): the int8 rows cost <= +1 % KL to 4.00 bpw and ~1e-4 absolute at 5.00 for 6-15 %
-         * faster verify steps, +13-15 % relative at 6.00 (docs/PERFORMANCE.md) */
+         * faster verify steps, +13-15 % relative at 6.00 */
         { "qwen35_ktq", 0, 5.1 },
         /* Gemma 4 dense/MoE KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "gemma4_ktq", 0, 5.1 },
@@ -76,6 +76,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         { "ricursive_ktq", 0, 5.1 },
         /* Ling-3.0 / LingSante (bailing_ktq): on for multi-sequence MTP verify and short prefill chunks (17..128 rows) */
         { "bailing_ktq", 1, 0.0 },
+        /* Nemotron-H 74B (nemotronh_ktq): automatic int8_verify up to 5.10 bpw (off at K6) */
+        { "nemotronh_ktq", 0, 5.1 },
         /* Nemotron-3.5-Embed/Rerank (nemotron35_embed_ktq): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "nemotron35_embed_ktq", 0, 5.1 },
         { "*", 0, 0.0 },

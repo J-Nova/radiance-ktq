@@ -29,15 +29,12 @@ RADIANCE_HOME=/path/to/radiance_home \
 ```bash
 cmake -S . -B build-hy4 -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_HY4=ON
-cmake --build build-hy4 -j
-ctest --test-dir build-hy4 -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-hy4 --target hyv4flash hyv4flash_test hyv4flash_claim_test libr4d_hy4flash_host_test -j
+ctest --test-dir build-hy4 -R '^(hyv4flash|libr4d_hy4flash)' -L host --output-on-failure
 ```
 
-The host suite runs `hyv4flash_test`, `hyv4flash_claim_test`, `hy4_ngram_host_test`, and `libr4d_hy4flash_host_test`.
+The host suite runs `hyv4flash_test`, `hyv4flash_claim_test`, and `libr4d_hy4flash_host_test`.
 
 ## Provenance
 

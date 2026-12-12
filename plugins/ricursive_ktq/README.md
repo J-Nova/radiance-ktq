@@ -23,7 +23,7 @@ See [`examples/ripple-65b-tp2.yaml`](../../examples/ripple-65b-tp2.yaml). Load `
 
 ```yaml
 server:
-  kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_ricursive,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Verified RDNA 4 Tier-3 Gate (`v2.9.0`, `m500` + DFlash2)
@@ -38,12 +38,9 @@ Verified on unmodified stock `stilldeadcode/radiance:2.9.0` with `ripple-65b-pre
 ```bash
 cmake -S . -B build-ricursive -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_RICURSIVE=ON
-cmake --build build-ricursive -j
-ctest --test-dir build-ricursive -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-ricursive --target ricursive_ktq ricursive_ktq_test ricursive_ktq_claim_test libr4d_ricursive_host_test -j
+ctest --test-dir build-ricursive -R '^(ricursive_ktq|libr4d_ricursive)' -L host --output-on-failure
 ```
 
 The host suite runs `ricursive_ktq_test`, `ricursive_ktq_claim_test`, and `libr4d_ricursive_host_test`.
