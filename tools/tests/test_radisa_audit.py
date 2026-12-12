@@ -204,7 +204,7 @@ class TestRadisaAuditOot(unittest.TestCase):
             )
             self.assertEqual(rf.returncode, 1, rf.stderr + rf.stdout)
             self.assertIn("MISSING_WAITCNT", rf.stdout)
-            self.assertIn("RADISA SUMMARY (FAIL)", rf.stdout)
+            self.assertIn("RADISA SUMMARY (FAIL,", rf.stdout)
 
             r_warn_repo = _install_fake_radisa(td / "radisa_warn", mode="warn")
             rw_strict = subprocess.run(
