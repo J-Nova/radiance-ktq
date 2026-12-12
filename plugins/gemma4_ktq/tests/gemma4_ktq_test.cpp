@@ -16,7 +16,7 @@
 #include "ktqi_encoding.h"
 
 /* The container: these weights answer ktqi encodings, every other weight the fakes' (plain bf16). */
-struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; };
+struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; };
 static std::vector<V3Weight> g_v3;
 
 /* A vocabulary table's form, answered for token_embd.weight (g_tok) and for the E-series' ple_token_embd.weight
@@ -45,7 +45,8 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         return table_encoding(g_ple, 0, g_ple_rows, g_ple_cols, out);
     for (const auto& w : g_v3)
         if (source && w.name == source)
-            return ktqi_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
+            return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
+                         : ktqi_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
     return rad_weight_encoding(b, source, out, shape, rank);
 }
 #define rad_weight_encoding test_weight_encoding
@@ -2156,13 +2157,57 @@ void test_aq_sites_in_dense_and_moe() {
         assert(mp.draft_depth == 0);
     }
 
-    {   /* output.weight encoded as ktqi must be refused cleanly at declare time. */
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_v3.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, k31.embd });
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx();
-        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_E_UNSUPPORTED);
+    {   /* Issue #203: KTQ output.weight (natural sharded and replicated R16 TP2+ head split with
+         * decl_ktq_proj_span + all_gather at n_out <= 16, whole fallback at n_out > 16, and no
+         * MALL prefetch on NT ktqi output.weight). */
+        for (int r16 : { 0, 1 }) {
+            fill_container(0, 12, 40);
+            RadModelMeta meta = base_meta();
+            g_v3.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, k31.embd, r16 });
+
+            /* TP1 */
+            RadBuilder b1;
+            RadBuildCtx c1 = build_ctx();
+            assert(gemma4_ktq::declare(&b1, &meta, &c1) == RAD_OK);
+            RadBatch d1 = decode_batch();
+            RadCtx s1; s1.b = &b1; s1.rank = 0; s1.world = 1; s1.batch = &d1;
+            gemma4_ktq::step(&s1, &d1);
+            assert(s1.step_fail.empty() && report_lint(lint_step(b1, { &s1 })) == 0);
+
+            /* TP2: natural rows shard across ranks; R16 replicates whole and splits via row0/rec_rows + all_gather */
+            RadBuilder b2;
+            RadBuildCtx c2 = build_ctx(0, 2);
+            c2.max_out_rows = 32;
+            assert(gemma4_ktq::declare(&b2, &meta, &c2) == RAD_OK);
+            assert(count_op(b2, "prefetch") == 0);
+            const RecBuf* lbuf = find_b(b2, "logits");
+            assert(lbuf && lbuf->d.shape[1] == (r16 ? meta.n_vocab : meta.n_vocab / 2));
+            assert((find_b(b2, "logits_span") != nullptr) == (r16 != 0));
+
+            /* Decode n_out = 1 (takes span + all_gather when r16 == 1) */
+            RadBatch d2 = decode_batch();
+            RadCtx s2_dec; s2_dec.b = &b2; s2_dec.rank = 0; s2_dec.world = 2; s2_dec.batch = &d2;
+            gemma4_ktq::step(&s2_dec, &d2);
+            assert(s2_dec.step_fail.empty() && report_lint(lint_step(b2, { &s2_dec })) == 0);
+            int n_ag = 0;
+            for (const std::string& o : issued_ops(b2, s2_dec)) n_ag += (o == "all_gather");
+            assert(n_ag == (r16 ? 1 : 0));
+
+            /* Wide logit batch n_out = 20 (> KTQI_SPAN_MAX_ROWS = 16 -> falls back to full op_logits) */
+            static int32_t out20[20];
+            for (int i = 0; i < 20; ++i) out20[i] = i;
+            RadBatch d20 = decode_batch();
+            d20.n_tok = 20; d20.n_out = 20; d20.out_ids = out20;
+            static int32_t pos20[20], tok20[20];
+            for (int i = 0; i < 20; ++i) { pos20[i] = i; tok20[i] = i + 1; }
+            d20.positions = pos20; d20.token_ids = tok20;
+            RadCtx s2_wide; s2_wide.b = &b2; s2_wide.rank = 0; s2_wide.world = 2; s2_wide.batch = &d20;
+            gemma4_ktq::step(&s2_wide, &d20);
+            assert(s2_wide.step_fail.empty() && report_lint(lint_step(b2, { &s2_wide })) == 0);
+            int n_ag_wide = 0;
+            for (const std::string& o : issued_ops(b2, s2_wide)) n_ag_wide += (o == "all_gather");
+            assert(n_ag_wide == 0);
+        }
     }
     printf("  -> OK (dense prefill/decode/TP2-overlap and MoE rmsnorm+gelu_mul AQ sites lint clean)\n");
 }
