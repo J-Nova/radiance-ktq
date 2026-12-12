@@ -4,8 +4,9 @@ This guide explains how `radiance-ktq` detects upstream `StillDeadcode/radiance`
 
 ## 1. CPU CI Speedups (`.forgejo/workflows/ci.yml`)
 
-- **PR Concurrency Cancellation:** A new push cancels older in-progress CI runs for the same PR. Pushes to `main` never cancel running jobs.
-- **Fail-Safe Docs-Only Fast Path (`tools/ci_change_filter.py`):** If every changed file is pure documentation or license metadata (`*.md`, `LICENSE`, `NOTICE`, `LICENSES/**`, `.gitea/**`), CI skips `host-build` (GCC + Clang `HIP=OFF`, `rad-schemas`, and isolated builds). The `checks` job still runs Python unit tests, YAML/recipe checks, `CHANGELOG.md` and `CONTRIBUTORS.md` checks, ABI target sync, and privacy/ASCII lint. Any code, CMake, script, config, recipe, workflow, or empty diff runs the full C++ matrix.
+- **Concurrency Cancellation:** A new push cancels older in-progress CI runs on the same PR or on `main`, preventing redundant queued runs during batch merges.
+- **Fast PR Turnaround + Full `main` Matrix:** Pull requests run `checks` plus `host-build` (`clang`, all host CTests, and `rad-schemas` parity). Pushes to `main` and manual `workflow_dispatch` runs also execute `host-build-gcc-isolated` (`gcc`, all host CTests, and all 13 isolated per-plugin builds).
+- **Fail-Safe Docs-Only Fast Path (`tools/ci_change_filter.py`):** If every changed file is pure documentation or license metadata (`*.md`, `LICENSE`, `NOTICE`, `LICENSES/**`, `.gitea/**`), CI skips `host-build` and `host-build-gcc-isolated`. The `checks` job still runs Python unit tests, YAML/recipe checks, `CHANGELOG.md` and `CONTRIBUTORS.md` checks, ABI target sync, and privacy/ASCII lint. Any code, CMake, script, config, recipe, workflow, or empty diff runs the C++ jobs.
 
 ## 2. Upstream Release Watcher (`upstream-watch.yml`)
 
@@ -27,13 +28,15 @@ bash tools/auto_release_gate.sh \
   --version ktq-<ver>-r<rev> \
   --lock-file /path/to/.build.lock \
   --radisa-dir /path/to/radisa \
+  --radisa-jobs 16 \
+  --radisa-cache-dir /path/to/radisa-elf-cache \
   --jobs 24
 ```
 
 Pipeline stages:
 1. **Unlocked:** Pull `stilldeadcode/radiance:<ver>` and extract `/opt/radiance` via `docker export | tar`.
 2. **Scoped Build Lock:** Hold `--lock-file` only around `tools/verify_oot.sh` and `tools/package_release.sh`, then release it.
-3. **Parallel Post-Checks:** Run `tools/smoke_docker_oot.sh --tarball`, `tools/release_notes_draft.py`, and optional `radisa/run.sh` in parallel. `radisa` checks `coverage.json` (`100%` kernels and bytes decoded, `error == 0`, `incomplete == 0`).
+3. **Parallel Post-Checks:** Run `tools/smoke_docker_oot.sh --tarball`, `tools/release_notes_draft.py`, and optional parallel `radisa` binary ISA audit (`tools/radisa_audit_oot.py --strict`, unpacking embedded `gfx1201` ELF objects across `--radisa-jobs` workers with optional SHA-256 ELF caching; falls back to legacy `radisa/run.sh` when `radisa/check.py` is absent). Verifies `error == 0`, `incomplete == 0`, and `100%` decoded instructions.
 4. Writes `GATE_REPORT_<ver>.md` and `GATE_REPORT_<ver>.json`.
 
 ## 4. Safe Draft-Only Release Staging

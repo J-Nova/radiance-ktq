@@ -1,0 +1,102 @@
+# One-command experimental PP2xTP2 stack (Stage 0 + Stage 1 + Dual-Stage Proxy)
+#
+# Quick start (4x RDNA 4 GPUs):
+#   MODEL_CONFIG=qwen4-35b-a3b.yaml \
+#   MODELS_DIR=/path/to/rad-models \
+#   OOT_DIR=/path/to/radiance-ktq-plugins \
+#   PP2_CORE_IMAGE=hugypufy/radiance:pp2xtp2-2.9.0 \
+#     docker compose -f examples/pp2xtp2/docker-compose.yml up
+#
+# OpenAI-compatible API endpoint: http://127.0.0.1:8000/v1 (or PP2_PROXY_PORT).
+# Stage 0 and Stage 1 mount the exact same single model YAML and share /dev/shm
+# via `ipc: service:stage0` so stage configs never drift.
+
+services:
+  stage0:
+    image: ${PP2_CORE_IMAGE:-hugypufy/radiance:pp2xtp2-2.9.0}
+    shm_size: ${PP2_SHM_SIZE:-4gb}
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ROCR_VISIBLE_DEVICES: "${STAGE0_GPUS:-0,1}"
+      RADIANCE_KTQ_PP2XTP2: "1"
+      RADIANCE_PIPE_STAGE: "0/2"
+      RADIANCE_PIPE_SHM: "${PP2_SHM_PATH:-/dev/shm/radiance-pipe}"
+      RADIANCE_PIPE_RING: "${PP2_RING:-4}"
+      RADIANCE_HOME: "/opt/radiance-ktq:/opt/radiance/share/radiance"
+    volumes:
+      - "${OOT_DIR:-./oot-plugins}:/opt/radiance-ktq:ro"
+      - "${MODELS_DIR:-./models}:/models:ro"
+      - "./${MODEL_CONFIG:-qwen4-35b-a3b.yaml}:/etc/radiance/config.yaml:ro"
+    command:
+      - "--config"
+      - "/etc/radiance/config.yaml"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 120
+      start_period: 15s
+
+  stage1:
+    image: ${PP2_CORE_IMAGE:-hugypufy/radiance:pp2xtp2-2.9.0}
+    ipc: service:stage0
+    depends_on:
+      stage0:
+        condition: service_healthy
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ROCR_VISIBLE_DEVICES: "${STAGE1_GPUS:-2,3}"
+      RADIANCE_KTQ_PP2XTP2: "1"
+      RADIANCE_PIPE_STAGE: "1/2"
+      RADIANCE_PIPE_SHM: "${PP2_SHM_PATH:-/dev/shm/radiance-pipe}"
+      RADIANCE_PIPE_RING: "${PP2_RING:-4}"
+      RADIANCE_HOME: "/opt/radiance-ktq:/opt/radiance/share/radiance"
+    volumes:
+      - "${OOT_DIR:-./oot-plugins}:/opt/radiance-ktq:ro"
+      - "${MODELS_DIR:-./models}:/models:ro"
+      - "./${MODEL_CONFIG:-qwen4-35b-a3b.yaml}:/etc/radiance/config.yaml:ro"
+    command:
+      - "--config"
+      - "/etc/radiance/config.yaml"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 120
+      start_period: 15s
+
+  proxy:
+    image: ${PP2_PROXY_IMAGE:-python:3.12-slim}
+    depends_on:
+      stage0:
+        condition: service_healthy
+      stage1:
+        condition: service_healthy
+    environment:
+      PP2_PROXY_HOST: "0.0.0.0"
+      PP2_PROXY_PORT: "8000"
+      PP2_STAGE0_URL: "http://stage0:8080"
+      PP2_STAGE1_URL: "http://stage1:8080"
+      PP2_PROXY_BACKLOG: "${PP2_PROXY_BACKLOG:-128}"
+    volumes:
+      - "../../tools/pp2_proxy.py:/app/pp2_proxy.py:ro"
+    command:
+      - "python3"
+      - "-B"
+      - "/app/pp2_proxy.py"
+    ports:
+      - "${PP2_PROXY_BIND:-127.0.0.1}:${PP2_PROXY_PORT:-8000}:8000"

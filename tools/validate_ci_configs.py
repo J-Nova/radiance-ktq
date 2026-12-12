@@ -276,6 +276,32 @@ VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
 
 
+def is_compose_file(path: Path) -> bool:
+    name = path.name.lower()
+    return name.startswith("docker-compose") and name.endswith((".yml", ".yaml"))
+
+
+def validate_compose_yaml(path: Path) -> list[str]:
+    errors: list[str] = []
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = _load_yaml(raw)
+    except (OSError, _SimpleYamlError) as exc:
+        return [f"{path}: Docker Compose YAML parse error: {exc}"]
+    if not isinstance(data, dict):
+        return [f"{path}: Docker Compose top-level value must be a mapping"]
+    services = data.get("services")
+    if not isinstance(services, dict) or not services:
+        errors.append(f"{path}: Docker Compose file must define a non-empty 'services' mapping")
+    for prefix in DISALLOWED_MODEL_PATH_PREFIXES:
+        if f":{prefix}" in raw or f" {prefix}" in raw:
+            # Allow container-internal /opt/radiance paths inside compose mounts and env vars.
+            if prefix == "/opt/":
+                continue
+            errors.append(f"{path}: avoid hardcoded host path prefix {prefix!r} in Docker Compose example")
+    return errors
+
+
 def validate_example_yaml(path: Path) -> list[str]:
     errors: list[str] = []
     try:
@@ -489,6 +515,13 @@ def main(argv: list[str]) -> int:
         set(root.glob("examples/**/*.yaml")) | set(root.glob("examples/**/*.yml"))
     )
     for path in example_files:
+        if is_compose_file(path):
+            errs = validate_compose_yaml(path)
+            if errs:
+                errors.extend(errs)
+            else:
+                print(f"COMPOSE YAML OK: {path.relative_to(root)}")
+            continue
         errs = validate_example_yaml(path)
         if errs:
             errors.extend(errs)

@@ -102,6 +102,7 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
                 (r"(?m)^(ARG RADIANCE_IMAGE=stilldeadcode/radiance:)\d+\.\d+\.\d+$", rf"\g<1>{ver}"),
                 (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
                 (r"(radiance-ktq:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
+                (r"(ktq-)\d+\.\d+\.\d+(-r\d+\.\d+\.\d+)", rf"\g<1>{ver}\g<2>"),
             ],
         ),
         (
@@ -140,6 +141,7 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
                 (r'(?m)^(IMAGE=")stilldeadcode/radiance:\d+\.\d+\.\d+(")$', rf"\g<1>{img}\g<2>"),
                 (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
                 (r"(Installed Radiance ABI )\d+( SDK prefix)", rf"\g<1>{abi}\g<2>"),
+                (r"(ktq-)\d+\.\d+\.\d+(-r\d+\.\d+\.\d+)", rf"\g<1>{ver}\g<2>"),
             ],
         ),
         (

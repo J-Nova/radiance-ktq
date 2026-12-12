@@ -25,6 +25,8 @@ WORK_DIR=""
 OUT_DIR=""
 LOCK_FILE=""
 RADISA_DIR=""
+RADISA_JOBS=""
+RADISA_CACHE_DIR=""
 JOBS=""
 PULL_IMAGE=1
 SKIP_ISOLATED=0
@@ -46,7 +48,9 @@ Options:
   --work-dir DIR        Build and staging work directory
   --out-dir DIR         Output directory for tarball, .sha256, notes, and gate reports
   --lock-file PATH      Optional flock path scoped strictly to verify_oot.sh + package_release.sh
-  --radisa-dir DIR      Optional path to radisa checkout containing run.sh for parallel ISA audit
+  --radisa-dir DIR      Optional path to radisa checkout for parallel ISA audit (radisa_audit_oot.py or run.sh)
+  --radisa-jobs N       Parallel worker processes for radisa_audit_oot.py (default: min(nproc, 16))
+  --radisa-cache-dir D  Optional SHA-256 ELF cache directory for radisa_audit_oot.py
   --jobs N              Parallel build jobs (default: min(nproc, 24))
   --skip-isolated       Pass --skip-isolated to tools/verify_oot.sh (fast PR check only)
   --no-pull             Skip docker pull and use an already-local stock image
@@ -65,7 +69,9 @@ while [ "$#" -gt 0 ]; do
     --work-dir)      [ "$#" -ge 2 ] || { echo "ERROR: --work-dir requires a value" >&2; exit 2; }; WORK_DIR="$2"; shift 2 ;;
     --out-dir)       [ "$#" -ge 2 ] || { echo "ERROR: --out-dir requires a value" >&2; exit 2; }; OUT_DIR="$2"; shift 2 ;;
     --lock-file)     [ "$#" -ge 2 ] || { echo "ERROR: --lock-file requires a value" >&2; exit 2; }; LOCK_FILE="$2"; shift 2 ;;
-    --radisa-dir)    [ "$#" -ge 2 ] || { echo "ERROR: --radisa-dir requires a value" >&2; exit 2; }; RADISA_DIR="$2"; shift 2 ;;
+    --radisa-dir)       [ "$#" -ge 2 ] || { echo "ERROR: --radisa-dir requires a value" >&2; exit 2; }; RADISA_DIR="$2"; shift 2 ;;
+    --radisa-jobs)      [ "$#" -ge 2 ] || { echo "ERROR: --radisa-jobs requires a value" >&2; exit 2; }; RADISA_JOBS="$2"; shift 2 ;;
+    --radisa-cache-dir) [ "$#" -ge 2 ] || { echo "ERROR: --radisa-cache-dir requires a value" >&2; exit 2; }; RADISA_CACHE_DIR="$2"; shift 2 ;;
     --jobs)          [ "$#" -ge 2 ] || { echo "ERROR: --jobs requires a value" >&2; exit 2; }; JOBS="$2"; shift 2 ;;
     --skip-isolated) SKIP_ISOLATED=1; shift ;;
     --no-pull)       PULL_IMAGE=0; shift ;;
@@ -133,7 +139,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "  4. [${LOCK_FILE:+flock $LOCK_FILE / }package] bash $SRC/tools/package_release.sh $WORK_DIR/verify/home $VERSION $ARCH $OUT_DIR"
   echo "  5a. [unlocked, parallel] bash $SRC/tools/smoke_docker_oot.sh --tarball $TARBALL --image $IMAGE --work-dir $WORK_DIR/smoke"
   if [ -n "$RADISA_DIR" ]; then
-    echo "  5b. [unlocked, parallel] Unpack $TARBALL, run bash $RADISA_DIR/run.sh, and verify coverage.json (error=0, incomplete=0, 100% decoded)"
+    echo "  5b. [unlocked, parallel] Unpack $TARBALL and run parallel radisa ISA audit (tools/radisa_audit_oot.py or run.sh, error=0, incomplete=0)"
   fi
   echo "  5c. [unlocked, parallel] python3 -B $SRC/tools/release_notes_draft.py --repo $SRC --version $VERSION --arch $ARCH --image $IMAGE --out $NOTES_OUT"
   echo "  6. Write structured gate reports to $REPORT and $REPORT_JSON (never tags or publishes)"
@@ -176,6 +182,63 @@ run_radisa_and_check() {
   rm -rf "$unpack" "$r_out" "$summary_json"
   mkdir -p "$unpack"
   tar -xzf "$TARBALL" --strip-components=1 -C "$unpack"
+  if [ -f "$RADISA_DIR/radisa/check.py" ]; then
+    local raw_json="$WORK_DIR/radisa-parallel.json"
+    local r_args=(
+      "$unpack/kernels"
+      --radisa-dir "$RADISA_DIR"
+      --strict
+      --json-out "$raw_json"
+    )
+    [ -n "$RADISA_JOBS" ] && r_args+=(--jobs "$RADISA_JOBS")
+    [ -n "$RADISA_CACHE_DIR" ] && r_args+=(--cache-dir "$RADISA_CACHE_DIR")
+    set +e
+    python3 -B "$SRC/tools/radisa_audit_oot.py" "${r_args[@]}"
+    local rc=$?
+    set -e
+    python3 -B - "$raw_json" "$summary_json" "$rc" <<'PY'
+import json, pathlib, sys
+
+raw_path = pathlib.Path(sys.argv[1])
+out_path = pathlib.Path(sys.argv[2])
+rc = int(sys.argv[3])
+if not raw_path.is_file():
+    print(f"ERROR: radisa_audit_oot.py JSON output missing at {raw_path} (rc={rc})", file=sys.stderr)
+    sys.exit(1)
+
+raw = json.loads(raw_path.read_text(encoding="utf-8"))
+counts = raw.get("counts") or {}
+errors = int(counts.get("error", 0))
+incomplete = int(counts.get("incomplete", 0))
+review = int(counts.get("review", 0)) + int(counts.get("warning", 0))
+info = int(counts.get("info", 0))
+exp_k = int(raw.get("total_kernels", 0))
+known = int(raw.get("instructions_known", 0))
+unknown = int(raw.get("instructions_unknown", 0))
+objs = int(raw.get("unique_objects", 0))
+
+ok = (rc == 0 and raw.get("status") == "PASS" and exp_k > 0 and errors == 0 and incomplete == 0 and unknown == 0)
+summary = {
+    "status": "PASS" if ok else "FAIL",
+    "raw_exit_code": rc,
+    "unique_objects": objs,
+    "fully_decoded_kernels": exp_k if ok else 0,
+    "expected_kernels": exp_k,
+    "decoded_bytes": known,
+    "expected_bytes": known + unknown,
+    "errors": errors,
+    "incomplete": incomplete,
+    "review": review,
+    "info": info,
+    "elapsed_sec": raw.get("elapsed_sec"),
+    "cached_hits": int(raw.get("cached_hits", 0)),
+}
+out_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+sys.exit(0 if ok else 1)
+PY
+    return $?
+  fi
+  # Fallback for older radisa checkouts without radisa/check.py:
   # radisa/run.sh returns exit code 2 when review > 0 even if error == 0 and incomplete == 0.
   set +e
   bash "$RADISA_DIR/run.sh" "$unpack/kernels" "$SRC" "$r_out"
