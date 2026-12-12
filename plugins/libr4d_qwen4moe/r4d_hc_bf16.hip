@@ -97,6 +97,7 @@ __device__ __forceinline__ float wave_sum(float v) { return r4d_wave_sum(v); }
 
 __device__ __forceinline__ void hc_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

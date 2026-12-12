@@ -31,6 +31,7 @@ __device__ __forceinline__ uint32_t bf16x2_rne_nan(float lo, float hi) {
 /* Workgroup barrier scoped to LDS only, avoiding gfx12 global_inv L0/L1 invalidates. */
 __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
