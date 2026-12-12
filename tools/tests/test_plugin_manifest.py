@@ -37,6 +37,7 @@ EXPECTED_PLUGINS = [
     "architectures/nemotronh_ktq.so",
     "architectures/hyv4flash.so",
     "architectures/ricursive_ktq.so",
+    "architectures/deepseek41_ktq.so",
 ]
 
 
@@ -69,6 +70,7 @@ class TestPluginManifest(unittest.TestCase):
                 arch_tag="linux-x86_64-gfx1201",
             )
             self.assertEqual(m1["schema_version"], 1)
+            self.assertEqual(m1["channel"], "stable")
             self.assertEqual(m1["radiance_version"], rad_ver)
             self.assertEqual(m1["radiance_abi"], rad_abi)
             self.assertEqual(len(m1["assets"]), 1)
@@ -183,6 +185,41 @@ class TestPluginManifest(unittest.TestCase):
                 "--tarball", str(tarball),
             ])
             self.assertEqual(rc_ok, 0)
+
+    def test_package_release_experimental_channel_and_core_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_in = Path(tmp) / "oot-home"
+            out_dir = Path(tmp) / "release-exp"
+            for rel in EXPECTED_PLUGINS:
+                p = home_in / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"ELF-EXP-" + rel.encode("ascii"))
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(TOOLS_DIR / "package_release.sh"),
+                    str(home_in),
+                    "ktq-2.9.0-r0.7.0-exp",
+                    "linux-x86_64-gfx1201",
+                    str(out_dir),
+                    "--channel", "experimental",
+                    "--requires-core", "hugypufy-pp2xtp2",
+                    "--core-image", "docker.io/hugypufy/radiance:pp2xtp2-2.9.0-draft16",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            manifest = json.loads((out_dir / "plugin-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["channel"], "experimental")
+            self.assertEqual(manifest["assets"][0]["requires_core"], "hugypufy-pp2xtp2")
+            self.assertEqual(
+                manifest["assets"][0]["core_image"],
+                "docker.io/hugypufy/radiance:pp2xtp2-2.9.0-draft16",
+            )
 
 
 if __name__ == "__main__":

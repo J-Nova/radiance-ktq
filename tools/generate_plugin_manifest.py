@@ -4,7 +4,7 @@
 """generate_plugin_manifest.py -- generate and validate plugin-manifest.json for release assets.
 
 Inspects a packaged radiance-ktq release tarball plus radiance-target.json and writes a
-schema_version=1 plugin-manifest.json file compatible with rad-pm. Supports merging
+schema_version=1 plugin-manifest.json file compatible with radup. Supports merging
 multiple architecture/GPU assets into one release manifest via --merge-into.
 
 Zero external dependencies (Python 3 stdlib only).
@@ -27,6 +27,8 @@ DEFAULT_NAME = "radiance-ktq"
 DEFAULT_REPO_URL = "https://codeberg.org/keptn42/radiance-ktq"
 DEFAULT_LICENSE = "Apache-2.0"
 DEFAULT_REQUIRES_CORE = "stock"
+DEFAULT_CHANNEL = "stable"
+VALID_CHANNELS = frozenset({"stable", "experimental"})
 
 STOCK_PLUGINS = frozenset({
     "kernels/libr4d.so",
@@ -118,6 +120,7 @@ def build_asset_entry(
     sha256_path: Path | None = None,
     gpu_targets: list[str] | None = None,
     requires_core: str = DEFAULT_REQUIRES_CORE,
+    core_image: str = "",
 ) -> dict:
     if not tarball_path.is_file():
         raise FileNotFoundError(f"tarball not found: {tarball_path}")
@@ -138,7 +141,7 @@ def build_asset_entry(
             )
 
     provides = inspect_tarball_provides(tarball_path)
-    return {
+    entry = {
         "filename": tarball_path.name,
         "os": os_name,
         "arch": cpu_arch,
@@ -148,6 +151,9 @@ def build_asset_entry(
         "requires_core": (requires_core or DEFAULT_REQUIRES_CORE).strip(),
         "provides": provides,
     }
+    if core_image and core_image.strip():
+        entry["core_image"] = core_image.strip()
+    return entry
 
 
 def validate_manifest(
@@ -174,6 +180,10 @@ def validate_manifest(
     abi = manifest.get("radiance_abi")
     if not isinstance(abi, int) or isinstance(abi, bool) or abi <= 0:
         errors.append(f"radiance_abi must be a positive integer (got {abi!r})")
+
+    channel = manifest.get("channel")
+    if channel is not None and (not isinstance(channel, str) or channel not in VALID_CHANNELS):
+        errors.append(f"channel must be one of {sorted(VALID_CHANNELS)} (got {channel!r})")
 
     if expected_radiance_version and manifest.get("radiance_version") != expected_radiance_version:
         errors.append(
@@ -206,6 +216,10 @@ def validate_manifest(
         for sf in ("os", "arch", "requires_core"):
             if not isinstance(asset.get(sf), str) or not asset[sf].strip():
                 errors.append(f"{prefix}.{sf}: must be a non-empty string")
+
+        ci = asset.get("core_image")
+        if ci is not None and (not isinstance(ci, str) or not ci.strip()):
+            errors.append(f"{prefix}.core_image: must be a non-empty string when present")
 
         gpus = asset.get("gpu_targets")
         if not isinstance(gpus, list) or not gpus or not all(isinstance(g, str) and g.strip() for g in gpus):
@@ -257,17 +271,23 @@ def build_manifest(
     name: str = DEFAULT_NAME,
     repo_url: str = DEFAULT_REPO_URL,
     license_id: str = DEFAULT_LICENSE,
+    channel: str = DEFAULT_CHANNEL,
     requires_core: str = DEFAULT_REQUIRES_CORE,
+    core_image: str = "",
     gpu_targets: list[str] | None = None,
     existing_manifest: dict | None = None,
 ) -> dict:
     rad_ver, rad_abi = load_radiance_target(repo)
+    resolved_channel = (channel or DEFAULT_CHANNEL).strip()
+    if resolved_channel not in VALID_CHANNELS:
+        raise ValueError(f"invalid channel '{resolved_channel}' (expected one of {sorted(VALID_CHANNELS)})")
     asset = build_asset_entry(
         tarball_path,
         arch_tag=arch_tag,
         sha256_path=sha256_path,
         gpu_targets=gpu_targets,
         requires_core=requires_core,
+        core_image=core_image,
     )
 
     if existing_manifest is not None:
@@ -286,12 +306,15 @@ def build_manifest(
         assets.append(asset)
         assets.sort(key=lambda a: a["filename"])
         manifest = dict(existing_manifest)
+        if "channel" not in manifest:
+            manifest["channel"] = resolved_channel
         manifest["assets"] = assets
     else:
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "name": name,
             "version": version,
+            "channel": resolved_channel,
             "repository": repo_url,
             "license": license_id,
             "radiance_version": rad_ver,
@@ -321,7 +344,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sha256", default="", help="Optional path to .tar.gz.sha256 checksum file")
     ap.add_argument("--arch", default="linux-x86_64-gfx1201", help="Archive arch tag (<os>-<arch>-<gpu>)")
     ap.add_argument("--gpu-targets", default="", help="Optional comma-separated GPU target overrides")
+    ap.add_argument("--channel", default=DEFAULT_CHANNEL, choices=sorted(VALID_CHANNELS), help="Release channel (stable or experimental)")
     ap.add_argument("--requires-core", default=DEFAULT_REQUIRES_CORE, help="Core requirement (default: stock)")
+    ap.add_argument("--core-image", default="", help="Optional OCI core image reference for non-stock flavors")
     ap.add_argument("--name", default=DEFAULT_NAME, help="Plugin package name")
     ap.add_argument("--repository", default=DEFAULT_REPO_URL, help="Canonical repository URL")
     ap.add_argument("--license", default=DEFAULT_LICENSE, help="SPDX license identifier")
@@ -382,7 +407,9 @@ def main(argv: list[str] | None = None) -> int:
             name=args.name,
             repo_url=args.repository,
             license_id=args.license,
+            channel=args.channel,
             requires_core=args.requires_core,
+            core_image=args.core_image,
             gpu_targets=gpu_list,
             existing_manifest=existing,
         )
