@@ -89,7 +89,8 @@ extern "C" int ktqi_a8_actq(const KtqiA8Args* a, void* stream) {
   }
   KtqiA8Args q = *a;
   void* args[] = {&q};
-  return hipLaunchKernel(fn, dim3((unsigned)((tasks + 7) / 8)), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess
+  const unsigned gx = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
+  return hipLaunchKernel(fn, dim3(gx), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess
              ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -137,11 +138,8 @@ static __device__ __forceinline__ void aq_plane(const KtqiAqArgs& a, v2u x, int 
 #pragma unroll
       for (int e = 0; e < 4; e++) xb[e] = ((q4 >> (8 * e)) & 0xFFu) * 0x01010101u;
       *(v4u*)(pb + (size_t)(kb * 128 + 4 * lane) * 4) = xb;
-      int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-      s4 += __shfl_xor(s4, 2, WAVE32);
-      s4 += __shfl_xor(s4, 4, WAVE32);
-      s4 += __shfl_xor(s4, 8, WAVE32);
-      s4 += __shfl_xor(s4, 16, WAVE32);
+      const int s4 = ktqi_mad_half_sum_i32(
+          __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
       if (lane == 0) ((float*)(pb + (size_t)4 * a.K))[kb] = sc;
       if (lane < 2) ((int*)(pb + (size_t)4 * a.K + 4 * nkb))[2 * kb + lane] = 126 * s4;
     } else {
@@ -238,7 +236,7 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
   const int lane = (int)threadIdx.x % WAVE32;
   const int wave = __builtin_amdgcn_readfirstlane((int)threadIdx.x / WAVE32);
   const int row = (int)blockIdx.x;
-  if (row >= a.M) return;   /* padded grid avoids the gfx1201 wave cliff at 253..255 workgroups */
+  if (row >= a.M) return;   /* padded grid steps past the gfx1201 2048-wave cliff */
   const unsigned short* const xr = (const unsigned short*)a.x + (size_t)row * a.x_pitch;
   const unsigned short* const rr = a.res ? (const unsigned short*)a.res + (size_t)row * a.res_pitch : nullptr;
   float s1 = 1.0f;
@@ -257,18 +255,14 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
         for (int k = 0; k < 8; ++k) ss1 += v[k] * v[k];
       }
       for (; i < n; i += 256) { const float v = aq_bf2f(rr[i]); ss1 += v * v; }
-      ss1 += __shfl_xor(ss1, 16, WAVE32);
-      ss1 += __shfl_xor(ss1, 8, WAVE32);
-      ss1 += __shfl_xor(ss1, 4, WAVE32);
-      ss1 += __shfl_xor(ss1, 2, WAVE32);
-      ss1 += __shfl_xor(ss1, 1, WAVE32);
+      ss1 = ktqi_wave_sum_f32(ss1);
       if (lane == 0) lds[wave] = ss1;
-      __syncthreads();
+      lds_barrier();
       float tot1 = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) tot1 += lds[w];
       s1 = rsqrtf(tot1 / (float)a.K + a.eps);
-      __syncthreads();
+      lds_barrier();
     }
   }
   auto sw_comb = [&](unsigned short xh, unsigned short rh, size_t idx) -> unsigned short {
@@ -318,13 +312,9 @@ static __device__ __forceinline__ void ktqi_aq_rmsnorm_body(const KtqiAqArgs& a)
       for (; i < n; i += 256) { const float v = aq_bf2f(xr[i]); ss += v * v; }
     }
   }
-  ss += __shfl_xor(ss, 16, WAVE32);
-  ss += __shfl_xor(ss, 8, WAVE32);
-  ss += __shfl_xor(ss, 4, WAVE32);
-  ss += __shfl_xor(ss, 2, WAVE32);
-  ss += __shfl_xor(ss, 1, WAVE32);
+  ss = ktqi_wave_sum_f32(ss);
   if (lane == 0) lds[wave] = ss;
-  __syncthreads();
+  lds_barrier();
   float tot = 0.0f;
 #pragma unroll
   for (int w = 0; w < 8; ++w) tot += lds[w];
@@ -524,11 +514,8 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
         fn = use_chain ? (const void*)ktqi_aq_rmsnorm_kernel<false, r4dchain>
                        : (const void*)ktqi_aq_rmsnorm_kernel<false, R4dUnchained>;
       }
-      {
-        const unsigned gx = (a->M >= 253 && a->M <= 255) ? 256u : (unsigned)a->M;
-        q.psplit = a->M <= KTQI_AQ_PSPLIT_MAX_ROWS && a->planes > 1;
-        grid = dim3(gx, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
-      }
+      q.psplit = a->M <= KTQI_AQ_PSPLIT_MAX_ROWS && a->planes > 1;
+      grid = dim3((unsigned)a->M, a->M <= KTQI_AQ_SPLIT_MAX_ROWS ? (unsigned)((a->K / 128 * (q.psplit ? a->planes : 1) + 7) / 8) : 1u);
       if (a->res && grid.y > 1) {   // no counters (or the test pin KTQI_PIN_AQ_RES_SPLIT_OFF): one workgroup a row
         if (ktqi_pins[KTQI_PIN_AQ_RES_SPLIT_OFF] || !(q.rctr = ktqi_aq_rctr_for(stream, a->xo))) grid.y = 1;
       }
@@ -536,6 +523,7 @@ extern "C" int ktqi_aq_actq(const KtqiAqArgs* a, void* stream) {
       break;
     default: return RAD_E_INVAL;
   }
+  grid.x = ktqi_cliff_rows(grid.x, grid.y, 8u);
   return hipLaunchKernel(fn, grid, dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

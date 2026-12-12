@@ -33,6 +33,13 @@ namespace {
 
 constexpr float kRS = 0.08838834764831845f;   // 1 / sqrt(128)
 
+__device__ __forceinline__ void lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  asm volatile("s_wait_dscnt 0" ::: "memory");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 __device__ __forceinline__ float h2f(uint16_t b) { return (float)__builtin_bit_cast(_Float16, b); }
 __device__ __forceinline__ uint16_t f2h(float f) { return __builtin_bit_cast(uint16_t, (_Float16)f); }
 
@@ -139,12 +146,12 @@ __device__ __forceinline__ void rr_score_body(const KtqiRerankCall& c, unsigned 
   float acc = 0.0f;
   const int sw = 8 * W;   // one k step's 8 strips, contiguous in the k-major form
   for (int64_t cc = 0; cc < K / 128; ++cc) {
-    __syncthreads();   // the previous chunk's words read (and, the first time, xr written)
+    lds_barrier();   // the previous chunk's words read (and, the first time, xr written)
     for (int e = t; e < 8 * sw; e += 256) {   // (W is loop-invariant: the divisions' reciprocals are hoisted)
       const int tkl = e / sw, o = e - tkl * sw, ss = o / W;
       words[(tkl * 8 + ss) * TW + (o - ss * W)] = c.tiles[((cc * 8 + tkl) * nt + b * 8) * W + o];
     }
-    __syncthreads();
+    lds_barrier();
 #pragma unroll
     for (int tq = 0; tq < 4; ++tq) {
       const int tkl = 4 * hf + tq;
@@ -158,12 +165,12 @@ __device__ __forceinline__ void rr_score_body(const KtqiRerankCall& c, unsigned 
     }
   }
   if (hf) part[i] = acc;
-  __syncthreads();
+  lds_barrier();
   if (!hf) {
     const float a = __fadd_rn(acc, part[i]);
     part[i] = __fmul_rn(a, h2f(0x26EE));   // the grid step (mad's DQ form); own slot: read above by this thread only
   }
-  __syncthreads();
+  lds_barrier();
   if (t == 0) {
     float u[64];
 #pragma unroll

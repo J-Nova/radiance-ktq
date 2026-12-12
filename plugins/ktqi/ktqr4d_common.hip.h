@@ -109,12 +109,59 @@ static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // roun
 
 template <int CTRL>
 static __device__ __forceinline__ float dpp_f(float v) {  // row_xmask: lane ^ mask within each row of 16
-  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xF, 0xF, false));
+  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), CTRL, 0xF, 0xF, true));
 }
 
 static __device__ __forceinline__ float x16_f(float v) {  // lane ^ 16
   return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(__builtin_bit_cast(int, v), __builtin_bit_cast(int, v),
                                                                 0x76543210, (int)0xFEDCBA98, false, false));
+}
+
+// Wave-uniform (EXEC == 0xFFFFFFFF) f32 sum across all 32 lanes in xor 16, 8, 4, 2, 1 butterfly order.
+static __device__ __forceinline__ float ktqi_wave_sum_f32(float v) {
+  v += swap16(v);
+  v += dpp_f<0x168>(v);
+  v += dpp_f<0x164>(v);
+  v += dpp_f<0x162>(v);
+  v += dpp_f<0x161>(v);
+  return v;
+}
+
+// Wave-uniform (EXEC == 0xFFFFFFFF) even/odd half-wave i32 sum (xor 2, 4, 8, 16) for MAD byte-sum biases.
+static __device__ __forceinline__ int ktqi_mad_half_sum_i32(int s4) {
+  uint32_t u = (uint32_t)s4;
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x162, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x164, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x168, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_permlanex16((int)u, (int)u, 0x76543210, (int)0xFEDCBA98, true, false);
+  return (int)u;
+}
+
+// Wave-uniform (EXEC == 0xFFFFFFFF) inclusive i32 prefix sum across lanes 0..31 via row_shr + readlane(15).
+static __device__ __forceinline__ int ktqi_wave_prefix_i32(int x, int lane) {
+  uint32_t u = (uint32_t)x;
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x111, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x112, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x114, 0xF, 0xF, true);
+  u += (uint32_t)__builtin_amdgcn_update_dpp(0, (int)u, 0x118, 0xF, 0xF, true);
+  const uint32_t lo = (uint32_t)__builtin_amdgcn_readlane((int)u, 15);
+  return (int)(lane >= 16 ? u + lo : u);
+}
+
+// R9700 (gfx1201, 64 CUs, 2048 wave slots) full-card scheduling cliff: a grid whose wavefront count W
+// lands in (2048*k - 32, 2048*k] (W % 2048 == 0 or W % 2048 > 2016: 253..256 8-wave WGs, 505..512 4-wave
+// WGs) runs ~5.3x slower (27.6 us vs 5.2 us). Pad `rows` past that window when possible.
+constexpr uint32_t kKtqiCliffWaves  = 2048;
+constexpr uint32_t kKtqiCliffWindow = 32;
+static __host__ __device__ __forceinline__ uint32_t ktqi_cliff_rows(uint32_t rows, uint32_t per_row,
+                                                                    uint32_t waves) {
+  if (rows == 0 || (uint64_t)per_row * waves % kKtqiCliffWaves == 0) return rows;
+  uint32_t r = rows;
+  for (int i = 0; i < 64; ++i, ++r) {
+    const uint64_t w = (uint64_t)r * per_row * waves % kKtqiCliffWaves;
+    if (w != 0 && w <= kKtqiCliffWaves - kKtqiCliffWindow) return r;
+  }
+  return rows;
 }
 
 template <int CTRL>
@@ -705,11 +752,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
             if (p.h_rot == 2) {
               /* MAD byte-sum biases only needed when down may run dot_run (AUTO/DOT).
                * p.h_rot == 3 skips this reduction and store on pure I8 prefill. */
-              int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-              s4 += __shfl_xor(s4, 2, WAVE32);
-              s4 += __shfl_xor(s4, 4, WAVE32);
-              s4 += __shfl_xor(s4, 8, WAVE32);
-              s4 += __shfl_xor(s4, 16, WAVE32);
+              const int s4 = ktqi_mad_half_sum_i32(
+                  __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
               if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
             }
           } else {

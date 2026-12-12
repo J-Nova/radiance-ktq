@@ -823,10 +823,10 @@ ktqi_gemm_nt_i8_kernel(KtqiGemm q) {
 static __device__ __forceinline__ void ktqi_nt_prep8_body(const Ktqr4dDenseGemm& p) {
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
-  const int task = (int)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
+  const long long task = (long long)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
   const int K = w.cols, blocks = K / 128, mats = w.suh1 != w.suh ? 2 : 1;
-  if (task >= p.T * blocks * mats) return;
-  const int mat = task % mats, rest = task / mats, bk = rest % blocks, row = rest / blocks;
+  if (task >= (long long)p.T * blocks * mats) return;
+  const int mat = (int)(task % mats), rest = (int)(task / mats), bk = rest % blocks, row = rest / blocks;
   typedef const __attribute__((address_space(1))) v2u* gv2;
   const gu8 xb = (gu8)(const unsigned char*)p.x;
   const gu8 sx = (gu8)(const unsigned char*)(mat ? w.suh1 : w.suh);
@@ -864,10 +864,10 @@ extern "C" int ktqi_nt_prep8_go(const Ktqr4dDenseGemm* p, unsigned blocks, int c
 static __device__ __forceinline__ void ktqi_nt_prep_body(const Ktqr4dDenseGemm& p) {
   const Planes w = planes_of(p, 0);
   const int lane = (int)threadIdx.x % WAVE32;
-  const int task = (int)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
+  const long long task = (long long)blockIdx.x * (256 / WAVE32) + (int)threadIdx.x / WAVE32;
   const int blocks = w.cols / 128, mats = w.suh1 != w.suh ? 2 : 1;
-  if (task >= p.T * blocks * mats) return;
-  const int mat = task % mats, rest = task / mats, bk = rest % blocks, row = rest / blocks;
+  if (task >= (long long)p.T * blocks * mats) return;
+  const int mat = (int)(task % mats), rest = (int)(task / mats), bk = rest % blocks, row = rest / blocks;
   typedef const __attribute__((address_space(1))) v2u* gv2;
   const gu8 xb = (gu8)(const unsigned char*)p.x;
   const gu8 sx = (gu8)(const unsigned char*)(mat ? w.suh1 : w.suh);
@@ -1240,8 +1240,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
       (!a->cls[0].suh1 || (a->y_cols / 2) % T2_BN == 0)) {
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    unsigned nb = (unsigned)((tasks + 7) / 8);
-    if (nb >= 253u && nb <= 255u) nb = 256u;
+    const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
     if (ktqi_nt_prep_go(&p, nb, 0, stream) != RAD_OK)
       return RAD_E_DEVICE;
     const void* df = wdec_fn<R>();
@@ -1275,8 +1274,7 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (((mt > 1 || pre1) && !i8) || own8) {   // the prefill form / pre1 / i8: the rows rotated once, by their own dispatch (stream-ordered before the GEMM)
     const int mats = a->cls[0].suh1 ? 2 : 1;
     const long long tasks = (long long)a->T * (K / 128) * mats;
-    unsigned nb = (unsigned)((tasks + 7) / 8);
-    if (nb >= 253u && nb <= 255u) nb = 256u;
+    const unsigned nb = ktqi_cliff_rows((unsigned)((tasks + 7) / 8), 1u, 8u);
     if ((i8 ? ktqi_nt_prep8_go(&p, nb, use_chain ? 1 : 0, stream) : ktqi_nt_prep_go(&p, nb, use_chain ? 1 : 0, stream)) != RAD_OK)
       return RAD_E_DEVICE;
   }
