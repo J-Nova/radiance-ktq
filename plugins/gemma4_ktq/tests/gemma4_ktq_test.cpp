@@ -1335,7 +1335,6 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         /* a routed layer is two KTQ expert ops, the router, its top-k and the sort (fused with them at
          * decode heights too: both forms are declared), the scale, and the gather */
         assert(count_op(b, "moe_ktq_gate_up") == kMoeLayers && count_op(b, "moe_ktq_down") == kMoeLayers);
-        assert(count_op(b, "moe_ktq_down_gather") == kMoeLayers);
         assert(count_op(b, "router_topk") == kMoeLayers && count_op(b, "moe_scatter") == kMoeLayers);
         assert(count_op(b, "router_topk_scatter") == kMoeLayers);
         assert(count_op(b, "router_gemm_topk_scatter") == kMoeLayers);
@@ -1346,9 +1345,15 @@ void test_moe_declares_the_routed_chain_at_one_two_and_four_ranks() {
         assert(count_op(b, "act_mul") == 0 && count_op(b, "moe_gemm") == 0 && count_op(b, "moe_gemm_q") == 0);
         /* 25 sliding layers x (q, k, v, o, gate_up, down) and 5 full x (q, k, o, gate_up, down), none of the experts */
         assert(count_op(b, "ktqi_dense") == 25 * 6 + 5 * 5);
-        assert(count_op(b, "rmsnorm_quant_i8") == 2 * kMoeLayers);   /* 30 j_am + 29 j_ma + 1 j_last */
+        assert(count_op(b, "norm_add_norm") == kMoeLayers);
+        assert(count_op(b, "join_add_scale") == kMoeLayers);
+        assert(count_op(b, "scale") == 0);
+        assert(count_op(b, "rmsnorm_quant_i8") == (world == 1 ? 0 : kMoeLayers));
         assert(count_op(b, "rmsnorm_quant_i8g") == 0);
         assert(count_op(b, "ar_rmsnorm_quant_i8") == (world == 2 || world == 4 ? kMoeLayers : 0));
+        if (world == 1) {
+            assert(find_b(b, "junction.q8") == nullptr && find_b(b, "junction.s8") == nullptr);
+        }
         assert(count_op(b, "prefetch") == (world > 1 ? 1 : 0));   /* output.weight only; KTQ weights skip prefetch */
         assert(count_op(b, "logits_gemm") == 1);
         /* the post-norms of the join: the two arms', the sum's, in every layer */
@@ -1470,7 +1475,8 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
         RadBuildCtx ctx = build_ctx(cs.rank, cs.world);
         assert(declare_moe(b, mm, ctx) == RAD_OK);
         struct Path { int n_tok; int fused, pair, sep; };
-        const Path paths[] = { { 4, 1, 0, 0 }, { 64, 1, 0, 0 }, { 100, 0, 1, 0 }, { 200, 0, 0, 1 } };
+        const Path paths[] = { { 4, 1, 0, 0 }, { 64, 1, 0, 0 }, { 100, 0, 1, 0 },
+                               { 200, 0, 0, 1 }, { 256, 0, 0, 1 } };
         for (const Path& p : paths) {
             RadBatch batch = p.n_tok <= 4 ? decode_batch() : prefill_batch();
             batch.n_tok = p.n_tok;
@@ -1478,27 +1484,31 @@ void test_moe_step_issues_the_chain_on_every_router_path() {
             gemma4_ktq::step(&c, &batch);
             assert(c.step_fail.empty());
             assert(report_lint(lint_step(b, { &c })) == 0);
-            int n[16] = {};
+            int n[18] = {};
             const char* names[] = { "moe_ktq_gate_up", "moe_ktq_down", "router_gemm_topk_scatter",
                                     "router_topk_scatter", "router_topk", "moe_scatter", "expert_scale",
                                     "moe_gather", "gemm_nt", "gelu_mul", "all_reduce", "scale", "rmsnorm",
-                                    "add", "ktqi_dense", "moe_ktq_down_gather" };
+                                    "add", "ktqi_dense", "moe_ktq_down_gather", "norm_add_norm",
+                                    "join_add_scale" };
             for (const std::string& o : issued_ops(b, c))
                 for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) n[i] += o == names[i];
-            const bool use_dng = p.n_tok >= 65;
+            const bool fused_dng = p.n_tok >= 256;
             assert(n[0] == kMoeLayers && n[6] == kMoeLayers);
-            assert(n[1] == (use_dng ? 0 : kMoeLayers) && n[7] == (use_dng ? 0 : kMoeLayers));
-            assert(n[15] == (use_dng ? kMoeLayers : 0));
+            assert(n[1] == (fused_dng ? 0 : kMoeLayers));
+            assert(n[7] == (fused_dng ? 0 : kMoeLayers));
+            assert(n[15] == (fused_dng ? kMoeLayers : 0));
             assert(n[2] == p.fused * kMoeLayers && n[3] == p.pair * kMoeLayers);
             assert(n[4] == p.sep * kMoeLayers && n[5] == p.sep * kMoeLayers);
             assert(n[8] == (p.fused ? 0 : kMoeLayers));   /* the router GEMM, where it is not fused into the top-k */
             assert(n[9] == kMoeLayers);
             /* At TP2 exact and TP4 (T <= kAr4FoldRows=16), j_am folds attention's all_reduce into
-             * ar_rmsnorm_quant_i8; above kAr4FoldRows at TP4 both reductions run apart. */
+             * ar_rmsnorm_quant_i8; otherwise norm_add_norm folds attention post-norm + add + ffn_norm. */
             const bool j_am_ar = (cs.world == 2) || (cs.world == 4 && p.n_tok <= 16);
             assert(n[10] == (j_am_ar ? kMoeLayers + 1 : cs.world > 1 ? 2 * kMoeLayers + 1 : 0));
-            assert(n[11] == 0);   /* j_ma folds layers 0..28 scalars and j_last folds layer 29's */
+            assert(n[11] == 0);   /* join_add_scale folds all 30 layer scalars + next/final norms */
             assert(n[14] == 25 * 6 + 5 * 5);
+            assert(n[16] == (j_am_ar ? 0 : kMoeLayers));
+            assert(n[17] == kMoeLayers);
             /* SideOps dense-arm interleaving on layer 0:
              * - T = 4 (4 * 8 = 32 < 100): dense gate_up runs after moe_ktq_gate_up, and sh_down_first
              *   (T in [2, 32]) runs dense down before moe_ktq_down.
@@ -2081,8 +2091,8 @@ void test_aq_sites_in_dense_and_moe() {
         }
     }
 
-    {   /* Routed 26B-A4B geometry with wildcard ktq.act.*=a8g128: aq_gu + declare_sandwich +
-         * j_last + moe_ktq_down_gather (T >= 65) all turn on across TP1 and TP2. */
+    {   /* Routed 26B-A4B geometry: G4Junction j_ma and j_am are active, so only layer 0 aq_qkv
+         * folds rmsnorm directly (single-consumer pre=none aq_gu is off, matching dense Gemma4Mlp). */
         fill_moe_container(40, 42, 26);
         MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
         mm.keys.push_back("ktq.act.*");
@@ -2095,14 +2105,13 @@ void test_aq_sites_in_dense_and_moe() {
         ctx.max_tok = 512;
         assert(declare_moe(b, mm, ctx) == RAD_OK);
 
-        int norm_sites = 0, sw_sites = 0, gelu_sites = 0;
+        int norm_sites = 0, gelu_sites = 0;
         for (const auto& op : b.ops) {
             if (op.op != KTQI_OP_ACTQ || param_s(op, "form") == "xb") continue;
+            if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
             if (param_s(op, "pre") == "gelu_mul") ++gelu_sites;
-            else if (param_i(op, "post") == 1) ++sw_sites;
-            else if (param_s(op, "pre") == "rmsnorm") ++norm_sites;
         }
-        assert(norm_sites == 1 && sw_sites == 2 * kMoeLayers - 1 && gelu_sites == kMoeLayers);
+        assert(norm_sites == 2 * kMoeLayers && gelu_sites == kMoeLayers);
 
         int32_t fake_counts[kMoeExperts] = {};
         for (int T : { 1, 8, 64, 512 }) {
@@ -2113,14 +2122,12 @@ void test_aq_sites_in_dense_and_moe() {
             c.route_counts_ptr = fake_counts;
             gemma4_ktq::step(&c, &batch);
             assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
-            int n_aq = 0, n_gelu = 0, n_rq = 0, n_dng = 0, n_ecnt_buf = 0;
+            int n_aq = 0, n_gelu = 0, n_ecnt_buf = 0;
             for (const auto& is : c.issues) {
                 const RecOp* o = b.op_of(is.op);
                 if (!o) continue;
                 n_aq += o->op == KTQI_OP_ACTQ;
                 n_gelu += o->op == "gelu_mul";
-                n_rq += o->op == "rmsnorm_quant_i8";
-                n_dng += o->op == "moe_ktq_down_gather";
                 if (o->op == "router_gemm_topk_scatter") {
                     assert(is.opd.size() > 8 && is.opd[8].kind == RAD_OPK_BUF);
                     ++n_ecnt_buf;
@@ -2133,32 +2140,9 @@ void test_aq_sites_in_dense_and_moe() {
                 }
             }
             assert(n_ecnt_buf == kMoeLayers);
-            if (T == 1)      assert(n_aq == 3 * kMoeLayers && n_gelu == 0 && n_rq == 1 && n_dng == 0);
-            else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers && n_rq == 2 * kMoeLayers && n_dng == 0);
-            else if (T == 64) assert(n_aq == 4 * kMoeLayers && n_gelu == 0 && n_rq == 1 && n_dng == 0);
-            else             assert(n_aq == 4 * kMoeLayers && n_gelu == 0 && n_rq == 1 && n_dng == kMoeLayers);
-        }
-
-        /* At TP2 T = 1 (far == true), j_am uses ar_rmsnorm_quant_i8 (30), while j_ma (which has no
-         * all-reduce on MoE) fuses into 29 sandwich ktqi_actq and j_last emits 1 rmsnorm_quant_i8. */
-        {
-            RadBuilder btp2;
-            RadBuildCtx ctp2 = build_ctx(0, 2);
-            ctp2.max_tok = 512;
-            assert(declare_moe(btp2, mm, ctp2) == RAD_OK);
-            RadBatch b1 = decode_batch();
-            b1.n_tok = 1;
-            RadCtx c1; c1.b = &btp2; c1.rank = 0; c1.world = 2; c1.batch = &b1;
-            c1.route_counts_ptr = fake_counts;
-            gemma4_ktq::step(&c1, &b1);
-            assert(c1.step_fail.empty() && report_lint(lint_step(btp2, { &c1 })) == 0);
-            int n_ar_j = 0, n_rq = 0, n_aq = 0;
-            for (const std::string& o : issued_ops(btp2, c1)) {
-                n_ar_j += o == "ar_rmsnorm_quant_i8";
-                n_rq   += o == "rmsnorm_quant_i8";
-                n_aq   += o == KTQI_OP_ACTQ;
-            }
-            assert(n_ar_j == kMoeLayers && n_rq == 1 && n_aq == 2 * kMoeLayers);
+            if (T == 1)      assert(n_aq == 3 * kMoeLayers && n_gelu == 0);
+            else if (T == 8) assert(n_aq == 0 && n_gelu == kMoeLayers);
+            else             assert(n_aq == 4 * kMoeLayers && n_gelu == 0);
         }
 
         /* probe() must not advertise assistant draft_depth on routed MoE checkpoints. */
@@ -3251,6 +3235,216 @@ void test_issue_201_sandwich_aq() {
     printf("  -> OK (TP2 wht6 T=1 keeps 24 AR-fused junctions; T=64 fuses all 22 non-AR junctions into sandwich ktqi_actq)\n");
 }
 
+void test_issue_254_moe_aq_sandwich_dng_overlap() {
+    printf("[TEST] Issue #254: MoE join_add_scale/norm_add_norm + aq_gu sandwich + dng>=256 + !moe overlap + PLE AQ/sandwich/j_last...\n");
+    fill_moe_container(40, 42, 26);
+    MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
+    std::vector<std::string> akeys;
+    for (const auto& w : g_v3) {
+        if (w.name.find("_exps.") == std::string::npos)
+            akeys.push_back("ktq.act." + w.name);
+    }
+    for (const auto& k : akeys) { mm.keys.push_back(k.c_str()); mm.vals.push_back("a8g128"); }
+    mm.m.n_kv = (int)mm.keys.size();
+    mm.m.kv_key = mm.keys.data();
+    mm.m.kv_val = mm.vals.data();
+
+    /* 1. MoE TP1 & TP2 exact wire, max_tok=2048:
+     *    - m.overlap stays off on MoE (!m.moe) so 128-expert prefill chunks do not stream twice;
+     *    - kDownGatherMinRows = 256 keeps c=8 DFlash1 verify (T=128) on chained moe_ktq_down + moe_gather,
+     *      while T=256 and T=2048 use single-slice moe_ktq_down_gather;
+     *    - norm_add_norm and 7-op/9-op join_add_scale coexist with next-layer KtqAq(pre="rmsnorm"). */
+    int32_t fake_counts[kMoeExperts] = {};
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 2048;
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+
+        const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+        assert(gm.moe && !gm.overlap);
+        assert(gm.j_last.op == 0);
+        if (world == 1) assert(!gm.fuse && find_b(b, "junction.q8") == nullptr);
+        else            assert(gm.fuse && gm.fuse_ar);
+        for (int l = 0; l < kMoeLayers; ++l) {
+            const auto& lay = gm.layers[(size_t)l];
+            assert(lay.op_join_a != 0 && lay.op_join_f9 != 0);
+            if (l + 1 < kMoeLayers) assert(lay.op_join_f7 != 0);
+            else                    assert(lay.op_join_f7 == 0);
+            assert(lay.moe.aq_gu.op != 0 && lay.moe.aq_gu.op_sw != 0 && lay.moe.aq_gu.op_xb_sw != 0);
+            assert(lay.moe.op_dn_gather != 0);
+            assert(lay.j_ma.op == 0 && lay.j_ma.op_ar == 0);
+            assert(lay.attn.aq_qkv.op != 0 && lay.attn.aq_qkv.g != 0 && lay.attn.aq_qkv.op_sw == 0);
+        }
+
+        /* Decode T=1: op_dn + moe_gather; op_join_f7 on 0..28 + next aq_qkv(xb), op_join_f9 on 29. */
+        {
+            RadBatch batch = decode_batch();
+            batch.n_tok = 1;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_dng = 0, n_dn = 0, n_sw = 0, n_jf7 = 0, n_jf9 = 0, n_ja = 0, n_arq = 0, n_fin = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_dng += o->op == KTQI_OP_MOE_DNG;
+                n_dn  += o->op == KTQI_OP_MOE_DN;
+                n_sw  += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
+                n_ja  += o->op == "norm_add_norm";
+                n_arq += o->op == "ar_rmsnorm_quant_i8";
+                n_fin += (is.op == gm.op_final);
+                if (o->op == "join_add_scale") {
+                    if (is.opd.size() == 9) ++n_jf9;
+                    else                    ++n_jf7;
+                }
+            }
+            assert(n_dng == 0 && n_dn == kMoeLayers && n_fin == 0);
+            assert(n_jf7 == kMoeLayers - 1 && n_jf9 == 1);
+            if (world == 1) assert(n_sw == kMoeLayers && n_ja == kMoeLayers - kMoeLayers && n_arq == 0);
+            else            assert(n_sw == 0 && n_ja == 0 && n_arq == kMoeLayers);
+        }
+
+        /* Gap band T=8 (!aq_qkv.takes(8)): op_join_f9 folds next/final norm on all 30 layers. */
+        {
+            RadBatch batch = decode_batch();
+            batch.n_tok = 8; batch.n_out = 8;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_jf7 = 0, n_jf9 = 0, n_ja = 0, n_fin = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_ja  += o->op == "norm_add_norm";
+                n_fin += (is.op == gm.op_final);
+                if (o->op == "join_add_scale") {
+                    if (is.opd.size() == 9) ++n_jf9;
+                    else                    ++n_jf7;
+                }
+            }
+            assert(n_jf7 == 0 && n_jf9 == kMoeLayers && n_fin == 0);
+            assert(n_ja == (world == 1 ? kMoeLayers : 0));
+        }
+
+        /* Verify T=128 (c=8 DFlash1 verify, < 256): stays on moe_ktq_down + moe_gather;
+         * Prefill T=256 and T=2048: single-slice moe_ktq_down_gather (1 * kMoeLayers). */
+        for (int T : { 128, 256, 2048 }) {
+            RadBatch batch = prefill_batch();
+            batch.n_tok = T; batch.n_out = 1;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+            int n_dng = 0, n_dn = 0, n_jf7 = 0, n_jf9 = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o) continue;
+                n_dng += o->op == KTQI_OP_MOE_DNG;
+                n_dn  += o->op == KTQI_OP_MOE_DN;
+                if (o->op == "join_add_scale") {
+                    if (is.opd.size() == 9) ++n_jf9;
+                    else                    ++n_jf7;
+                }
+            }
+            if (T < 256) assert(n_dng == 0 && n_dn == kMoeLayers);
+            else         assert(n_dng == kMoeLayers && n_dn == 0);
+            assert(n_jf7 == kMoeLayers - 1 && n_jf9 == 1);
+        }
+    }
+
+    /* 2. Fallback when norm_add_norm and join_add_scale are undeclared: G4Junction + sandwich AQ work. */
+    {
+        RadBuilder b;
+        b.undeclared.insert("norm_add_norm");
+        b.undeclared.insert("join_add_scale");
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 512;
+        assert(declare_moe(b, mm, ctx) == RAD_OK);
+        const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+        assert(gm.fuse && gm.j_last.op != 0 && gm.j_last.op_ar == 0);
+        for (int T : { 1, 8, 64 }) {
+            RadBatch batch = T <= 8 ? decode_batch() : prefill_batch();
+            batch.n_tok = T;
+            if (T == 8) batch.n_out = 8;
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &batch;
+            c.route_counts_ptr = fake_counts;
+            gemma4_ktq::step(&c, &batch);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+
+    /* 3. Wave 3 PLE (E4B, m.n_ple = 256, 18 KV-shared layers):
+     *    - Gemma4Attn::declare_shared wires aq_qkv (pre="none", allow_xb=false, reserve_xb=true);
+     *    - j_am sandwich, j_ma PLE sandwich (even when far=true on TP2), and m.j_last turn on;
+     *    - op_ple_post, op_ple_add, op_scale, and op_final issue 0 times across all 42 layers. */
+    {
+        fill_e4b(40);
+        std::vector<std::string> ekeys;
+        for (const auto& w : g_v3) ekeys.push_back("ktq.act." + w.name);
+        std::vector<const char*> keys(std::begin(k_e4b_keys), std::end(k_e4b_keys));
+        std::vector<const char*> vals(std::begin(k_e4b_vals), std::end(k_e4b_vals));
+        for (const auto& k : ekeys) { keys.push_back(k.c_str()); vals.push_back("a8g128"); }
+        RadModelMeta emeta = make_meta(keys, vals, kE4b);
+        emeta.n_layers = kE4bLayers;
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_tok = 512;
+            assert(gemma4_ktq::declare(&b, &emeta, &ctx) == RAD_OK);
+            const gemma4_ktq::Model& gm = gemma4_ktq::g_model[0];
+            assert(gm.n_ple == 256 && gm.fuse && gm.j_last.op != 0 && gm.j_last.op_ar == 0);
+            if (world == 2) assert(gm.fuse_ar);
+            for (int l = 0; l < kE4bLayers; ++l) {
+                const auto& lay = gm.layers[(size_t)l];
+                assert(lay.attn.aq_qkv.op != 0);
+                if (l >= kE4bOwn) {
+                    assert(lay.attn.shared && lay.attn.aq_qkv.op_xb == 0 && lay.attn.aq_qkv.aq_xb != 0);
+                }
+                assert(lay.mlp.aq_gu.op_sw != 0 && lay.mlp.aq_gu.op_xb_sw != 0);
+                if (l > 0) assert(lay.attn.aq_qkv.op_sw != 0 && lay.attn.aq_qkv.op_xb_sw != 0);
+                if (l + 1 < kE4bLayers) assert(lay.j_ma.op != 0 && lay.j_ma.op_ar == 0);
+            }
+
+            for (int T : { 1, 8, 64 }) {
+                RadBatch batch = T <= 8 ? decode_batch() : prefill_batch();
+                batch.n_tok = T;
+                if (T == 8) batch.n_out = 8;
+                RadCtx c; c.b = &b; c.rank = 0; c.world = world; c.batch = &batch;
+                gemma4_ktq::step(&c, &batch);
+                assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+                int n_sw = 0, n_arq = 0, n_rq = 0, n_jlast = 0, n_scale = 0, n_add = 0, n_fin = 0;
+                for (const auto& is : c.issues) {
+                    const RecOp* o = b.op_of(is.op);
+                    if (!o) continue;
+                    n_sw    += (o->op == KTQI_OP_ACTQ && param_i(*o, "post") == 1);
+                    n_arq   += o->op == "ar_rmsnorm_quant_i8";
+                    n_rq    += o->op == "rmsnorm_quant_i8";
+                    n_jlast += (is.op == gm.j_last.op);
+                    n_scale += o->op == "scale";
+                    n_add   += o->op == "add";
+                    n_fin   += (is.op == gm.op_final);
+                }
+                assert(n_jlast == 1 && n_scale == 0 && n_add == kE4bLayers + 1 && n_fin == 0);
+                if (T == 1 && world == 1) {
+                    assert(n_sw == 2 * kE4bLayers - 1 && n_arq == 0 && n_rq == 1);
+                } else if (T == 1 && world == 2) {
+                    /* j_am folds AR (42 ar_rmsnorm_quant_i8), j_ma uses PLE sandwich (41), j_last (1). */
+                    assert(n_arq == kE4bLayers && n_sw == kE4bLayers - 1 && n_rq == 1);
+                } else if (T == 8 && world == 2) {
+                    assert(n_arq == kE4bLayers && n_sw == 0 && n_rq == kE4bLayers);
+                } else if (T == 64 && world == 1) {
+                    assert(n_sw == 2 * kE4bLayers - 1 && n_arq == 0 && n_rq == 1);
+                }
+            }
+        }
+    }
+    printf("  -> OK (MoE join_add_scale/norm_add_norm, dng>=256, !moe overlap, fallback, and PLE AQ/sandwich/j_last)\n");
+}
+
 /* ---- Milestone 2B: PP2xTP2 pipeline stage support (#178) */
 
 struct PipeEnvGuard {
@@ -3930,6 +4124,7 @@ int main() {
     test_issue_202_draft_head_off_zero_tok_and_head_junctions();
     test_issue_199_fva3_and_int8_verify();
     test_issue_201_sandwich_aq();
+    test_issue_254_moe_aq_sandwich_dng_overlap();
     test_pp2xtp2_31b_dense_stage0_and_stage1();
     test_pp2xtp2_26b_moe_dflash_packed_taps();
     test_pp2xtp2_dflash2_tree_disabled_and_assistant_head();
