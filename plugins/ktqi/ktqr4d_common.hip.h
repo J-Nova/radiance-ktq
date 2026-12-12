@@ -583,11 +583,11 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           else
             st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
         } else if constexpr (ACC_OUT) {
-          if (live && slot >= 0) {
+          if (live && slot >= 0 && (uint32_t)slot < (uint32_t)M_tok * (uint32_t)p.top_k) {
             const uint32_t tok = inv_k
                 ? (uint32_t)min((uint32_t)__umulhi((uint32_t)slot, inv_k), (uint32_t)(M_tok - 1))
-                : (uint32_t)min(slot, M_tok - 1);
-            const uint32_t kj = (uint32_t)slot - tok * (uint32_t)p.top_k;
+                : (uint32_t)min((uint32_t)slot, (uint32_t)(M_tok - 1));
+            const uint32_t kj = min((uint32_t)slot - tok * (uint32_t)p.top_k, (uint32_t)(p.top_k - 1));
             const float ew_v = ew_f32
                 ? ((const float*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj]
                 : __builtin_bit_cast(float, (unsigned)((const uint16_t*)ktqi_uniform_ptr(ew))[(size_t)tok * (size_t)ew_pitch + kj] << 16);
