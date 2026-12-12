@@ -23,7 +23,7 @@
 server:
   host: 127.0.0.1
   port: 8080
-  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
   qwen4-35b-a3b-ktq:
