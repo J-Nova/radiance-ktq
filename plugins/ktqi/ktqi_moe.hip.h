@@ -647,8 +647,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, ksteps = w.cols / 16, nkb = w.cols / 128;
   int kb0 = 0, kb1 = nkb;
+  const int z = KS ? (z_slice >= 0 ? z_slice : (int)blockIdx.z) : 0;
   if constexpr (KS) {
-    const int z = (int)blockIdx.z;
     kb0 = nkb * z / ksn;
     kb1 = nkb * (z + 1) / ksn;
   }
@@ -857,7 +857,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     constexpr size_t kSliceElems = (size_t)MATS * 16 * 128;
     float* const kp = (float*)ktqi_uniform_ptr(kpart);
     unsigned* const kc = (unsigned*)ktqi_uniform_ptr(kctr);
-    float* const pz = kp + ((size_t)slot * ksn + (size_t)blockIdx.z) * kSliceElems;
+    float* const pz = kp + ((size_t)slot * ksn + (size_t)z) * kSliceElems;
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       if (in_run[0]) {
@@ -953,7 +953,7 @@ template <class R, int NPW, int MATS, int TT, bool RELU2 = false, bool KS = fals
 static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                     uint32_t xr_stride, float* lds, int m, int unit_id = 0,
                                                     int ksn = 1, float* kpart = nullptr, unsigned* kctr = nullptr,
-                                                    bool h_a8 = false) {
+                                                    bool h_a8 = false, int z_slice = -1) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "dot_run is mad's");
   constexpr int NW = R::NW, PF = KTQI_MOE_PF;
   static_assert(8 % PF == 0, "KTQI_MOE_PF must divide 8");
@@ -966,8 +966,8 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   if (cb * 128 >= width) return;
   const int ntiles = w.rows / 16, K = w.cols, nkb = K / 128;
   int kb0 = 0, kb1 = nkb;
+  const int z = KS ? (z_slice >= 0 ? z_slice : (int)blockIdx.z) : 0;
   if constexpr (KS) {
-    const int z = (int)blockIdx.z;
     kb0 = nkb * z / ksn;
     kb1 = nkb * (z + 1) / ksn;
   }
@@ -1116,7 +1116,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
     constexpr size_t kSliceElems = (size_t)MATS * TT * 128;
     float* const kp = (float*)ktqi_uniform_ptr(kpart);
     unsigned* const kc = (unsigned*)ktqi_uniform_ptr(kctr);
-    float* const pz = kp + ((size_t)slot * ksn + (size_t)blockIdx.z) * kSliceElems;
+    float* const pz = kp + ((size_t)slot * ksn + (size_t)z) * kSliceElems;
 #pragma unroll
     for (int j = 0; j < NPW; j++)
 #pragma unroll
@@ -1444,17 +1444,17 @@ ktqi_moe_dot_kernel(KtqiMoe q) {
 }
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, int DNG = 1, bool ACC_OUT = false>
-static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float* lds) {
+static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float* lds, int bx, int by) {
   const Ktqr4dGemm& p = q.q.g;
-  const int u = (int)blockIdx.y;
+  const int u = by;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
   const int ncb = p.y_cols / 128;
-  const int cb0 = (int)blockIdx.x * DNG;
+  const int cb0 = bx * DNG;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
     if constexpr (!ACC_OUT) {
-      if (!can_dot && blockIdx.y == 0) {
+      if (!can_dot && by == 0) {
         if constexpr (DNG == 1) {
           ktqi_moe_zero_unowned<NTH>(p, cb0);
         } else {
@@ -1495,30 +1495,35 @@ __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : 6, (MATS == 2 && MT > 1) ? 4 : 6)))
 ktqi_moe_i8_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
+  int bx = (int)blockIdx.x;
+  int by = (int)blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(bx), "+s"(by));
+#endif
   extern __shared__ float lds[];
-  ktqi_moe_i8_body<R, NPW, MATS, MT, DIRECT, RELU2, DNG, ACC_OUT>(q, lds);
+  ktqi_moe_i8_body<R, NPW, MATS, MT, DIRECT, RELU2, DNG, ACC_OUT>(q, lds, bx, by);
   if constexpr (CH::on) r4d_chain_done();
 }
 
 template <class R, int NPW, int MATS, bool RELU2 = false, bool KS = false>
-static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, float* lds) {
+static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
-  const int u = (int)blockIdx.y;
+  const int u = by;
   constexpr int NTH = 8 * MATS / NPW * WAVE32;
-  if (blockIdx.y == 0 && (!KS || blockIdx.z == 0)) ktqi_moe_zero_unowned<NTH>(p, (int)blockIdx.x);
+  if (by == 0 && (!KS || bz == 0)) ktqi_moe_zero_unowned<NTH>(p, bx);
   int e = 0, rc = 0, r1 = 0;
   if (!ktqi_moe_find_unit<NTH>(p, q.rw, q.max_units, u, lds, e, rc, r1)) return;
   const int nrows = r1 - rc;
   if (nrows <= 0) return;
   const Planes w = planes_of(p, e);
   if (nrows <= KTQI_MOE_DOT_ROWS) {
-    moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS>(p, w, (int)blockIdx.x, rc, r1, q.xr_stride, lds, q.q.m,
-                                                             u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0);
+    moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m,
+                                                             u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, bz);
   } else {
     if constexpr (KS) {
-      if (blockIdx.z != 0) return;
+      if (bz != 0) return;
     }
-    moe_i8_pass<R, NPW, MATS, 1, RELU2>(p, w, (int)blockIdx.x, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+    moe_i8_pass<R, NPW, MATS, 1, RELU2>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
   }
 }
 
@@ -1527,8 +1532,14 @@ __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu(6, 6)))
 ktqi_moe_auto_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
+  int bx = (int)blockIdx.x;
+  int by = (int)blockIdx.y;
+  int bz = (int)blockIdx.z;
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("" : "+s"(bx), "+s"(by), "+s"(bz));
+#endif
   extern __shared__ float lds[];
-  ktqi_moe_auto_body<R, NPW, MATS, RELU2, KS>(q, lds);
+  ktqi_moe_auto_body<R, NPW, MATS, RELU2, KS>(q, lds, bx, by, bz);
   if constexpr (CH::on) r4d_chain_done();
 }
 

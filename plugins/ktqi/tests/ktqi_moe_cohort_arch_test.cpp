@@ -345,12 +345,17 @@ void test_dflash2_on_wire_op_rr_ext_width() {
     std::printf("[TEST] DFlash2 declare_dflash2_from_meta sizes df_cand/df_unary to top_w when op_rr_ext != 0...\n");
     RadBuilder b{};
     rad_fake::MetaKV mkv(RadModelMeta{});
-    mkv.set("draft.num_hidden_layers", "2")
+    mkv.set("draft.architectures", "DFlash2DraftModel")
+       .set("draft.num_hidden_layers", "2")
        .set("draft.hidden_size", "512")
        .set("draft.intermediate_size", "1024")
        .set("draft.num_attention_heads", "8")
        .set("draft.num_key_value_heads", "2")
        .set("draft.head_dim", "64")
+       .set("draft.rms_norm_eps", "1e-6")
+       .set("draft.rope_theta", "10000")
+       .set("draft.vocab_size", "4096")
+       .set("draft.dflash_config.target_layer_ids", "1")
        .set("draft.dflash_config.block_size", "8")
        .set("draft.dflash_config.selector_rank", "64")
        .set("draft.dflash_config.selector_top_k", "16")
