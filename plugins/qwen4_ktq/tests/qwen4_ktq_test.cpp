@@ -4895,13 +4895,11 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_LINT(fb, &rc32);
     }
 
-    /* 2. TP2 multi-pass prefill T = 2080 (above ar_gather_hc_write's single-pass c.rows = 2048
-     *    limit -> 2 passes x 4 layers = 8 moe_ktq_down_gather) and TP4 prefill T = 256 (4
-     *    moe_ktq_down_gather) both issue moe_ktq_down_gather into moe_out before all_reduce and
-     *    pass lint_step (verifying hc_inj and hc_inj2 never alias last-layer buffers on TP4).
-     *    On TP2 single-pass T = 256, single-launch ar_gather_hc_write takes precedence. */
+    /* 2. TP2 multi-pass prefill T = 2200 (2048 + 152, both passes >= 65 -> 8 moe_ktq_down_gather),
+     *    TP2 T = 2080 (2048 >= 65 -> 4 moe_ktq_down_gather, 32 < 65 tail -> 4 moe_ktq_down), and
+     *    TP4 prefill T = 256 (4 moe_ktq_down_gather) all pass lint_step cleanly. */
     for (int world : {2, 4}) {
-        const int64_t pf_tok = (world == 2) ? 2080 : 256;
+        const int64_t pf_tok = (world == 2) ? 2200 : 256;
         const int want_dng   = (world == 2) ? 8 : 4;
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, world, 0);
@@ -4924,9 +4922,18 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_EQ(n_dn, 0);
 
         if (world == 2) {
-            const RadCtx rc256 = run_step_ctx(fb, 2, 256, RAD_PHASE_PREFILL);
-            CHECK(rc256.step_fail.empty());
-            CHECK_LINT(fb, &rc256);
+            const RadCtx rc2080 = run_step_ctx(fb, 2, 2080, RAD_PHASE_PREFILL);
+            CHECK(rc2080.step_fail.empty());
+            CHECK_LINT(fb, &rc2080);
+            int dng_tail = 0, dn_tail = 0;
+            for (const auto& is : rc2080.issues) {
+                const RecOp* o = fb.op_of(is.op);
+                if (!o) continue;
+                dng_tail += (o->op == "moe_ktq_down_gather");
+                dn_tail  += (o->op == "moe_ktq_down");
+            }
+            CHECK_EQ(dng_tail, 4);
+            CHECK_EQ(dn_tail, 4);
         }
     }
 
