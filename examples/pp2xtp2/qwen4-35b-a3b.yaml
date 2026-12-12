@@ -1,0 +1,37 @@
+# Qwen/Qwen4-35B-A3B KTQ PP2xTP2 unified config (Stage 0: layers 0..19, Stage 1: layers 20..39)
+# Requires patched hugypufy/radiance (v2.9.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
+#
+# Launch with Docker Compose (recommended, one command):
+#   MODEL_CONFIG=qwen4-35b-a3b.yaml MODELS_DIR=/path/to/models OOT_DIR=/path/to/oot-plugins \
+#     docker compose -f examples/pp2xtp2/docker-compose.yml up
+#
+# Or bare-metal (one command):
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     bash examples/pp2xtp2/run_pp2xtp2.sh examples/pp2xtp2/qwen4-35b-a3b.yaml
+#
+# Notes:
+#   - Both stages read this exact file. Stage 1 automatically registers a zero-weight
+#     passthrough vision encoder so multimodal requests stay in sync with Stage 0.
+#   - Uses fixed depth-15 DFlash2 (`num-speculative-tokens: 15`, block 16 <= PipeTokens::kDraft = 16).
+#   - Omit `draft-window: adaptive`, `draft-short-from`, `draft-verify`, `draft-depth0`, and
+#     `ngram-placement: ram`: adaptive or asymmetric settings cause `pipe_plan_step` divergence.
+#   - For native serial MTP containers, set `num-speculative-tokens: 6` and `draft-coupling: on`.
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+
+models:
+  qwen4-35b-a3b-ktq:
+    model: /models/qwen4-35b-a3b-ktq.rad
+    tp: 2
+    p2p: on
+    tp-wire: exact
+    max-model-len: 1048576
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    # Uncomment for text-only PP2xTP2 (applies identically to both stages):
+    # mm-max-patches: 0
+    num-speculative-tokens: 15

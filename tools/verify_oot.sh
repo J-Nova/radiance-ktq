@@ -100,10 +100,11 @@ CCACHE_ARGS=()
 if [ "$NO_CCACHE" -eq 1 ]; then
   echo "ccache: disabled (--no-ccache)"
 elif CCACHE_BIN="$(command -v ccache 2>/dev/null)"; then
+  export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-1}"
   [ "$HAS_C_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE_BIN}")
   [ "$HAS_CXX_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE_BIN}")
   [ "$HAS_HIP_LAUNCHER" -eq 0 ] && CCACHE_ARGS+=("-DCMAKE_HIP_COMPILER_LAUNCHER=${CCACHE_BIN}")
-  echo "ccache: enabled (${CCACHE_BIN}, launchers=${#CCACHE_ARGS[@]})"
+  echo "ccache: enabled (${CCACHE_BIN}, launchers=${#CCACHE_ARGS[@]}, nohashdir=${CCACHE_NOHASHDIR})"
 else
   echo "ccache: not found on PATH (continuing without compiler cache)"
 fi
