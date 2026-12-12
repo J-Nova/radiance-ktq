@@ -177,7 +177,7 @@ static const RadConstraint cGatherHcWrite[] = {
 static const RadConstraint cGatherHcWriteRead[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
-    C_GE("hc", 2), C_LE("hc", 4),
+    C_GE("hc", 2), C_LE("hc", 8),
     C_GE("top_k", 1), C_LE("top_k", 64),
     C_GE("lowrank", 1),
     C_LE("group", 128),
@@ -189,7 +189,7 @@ static const RadConstraint cGatherHcWriteRead[] = {
 static const RadConstraint cArHcWriteReadP2p[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
-    C_GE("hc", 2), C_LE("hc", 4),
+    C_GE("hc", 2), C_LE("hc", 8),
     C_GE("lowrank", 1),
     C_EQ("world_size", 2),
     C_EQ("wire", 0),

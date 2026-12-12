@@ -21,7 +21,7 @@ Codebook: **mad** (computed 16-bit hash codebook on the int8 grid, no lookup tab
 | `embed_ktqi_gather` / `ref_embed_ktqi` | `embed_ktqi` | device / host | Gathers token embeddings from a KTQ trellis table (natural or R16 row order). |
 | `embed_tq_gather` / `ref_embed_tq` | `embed_tq` | device / host | Gathers token embeddings from a table-quantized `fwht128` table. |
 
-- **INT8 VERIFY (`int8_verify`):** Selected per model by the architecture plugin (`common/ktq_arch/ktq_kernel_opts.h`; see [docs/PERFORMANCE.md](../../docs/PERFORMANCE.md)). When enabled on `mad` + `a8g128` launches of 17 to 128 rows (speculative verify and short prefill), `ktqi_dense` runs `nt_pass_i8` (int8 WMMA over `ktqi_actq` planes from 17 rows upward) instead of the FP16 row. When off, behavior is unchanged (`ktqi_ks` tests both).
+- **INT8 VERIFY (`int8_verify`):** Selected per model by the architecture plugin (`common/ktq_arch/ktq_kernel_opts.h`). When enabled on `mad` + `a8g128` launches of 17 to 128 rows (speculative verify and short prefill), `ktqi_dense` runs `nt_pass_i8` (int8 WMMA over `ktqi_actq` planes from 17 rows upward) instead of the FP16 row (`qwen4_ktq` and `bailing_ktq` default to `on`; `qwen35_ktq`, `gemma4_ktq`, `ricursive_ktq`, and `nemotron35_embed_ktq` enable it automatically up to `5.10 bpw`; other plugins default to `off`).
 - **Codebook and activation validation:** Only codebook `mad` is accepted; any other codebook fails load by name (`RAD_E_DTYPE` / `RAD_E_FORMAT`). Per-weight activation modes come from `ktq.act.<weight>` (`common/ktqimport/include/ktq_act.h`: `f16`, `a8t`, `a8g<N>` with `N` a multiple of 128); unknown values are refused. `rows.c` enforces `K >= 128`, `N >= 128` (`N >= 256` on `gate_up`), 16-byte AQ width padding, and 2 GiB `buffer_rsrc` bounds.
 - **Not in this plugin:** The int4-activation (A4) path and V1/V2 FP16 kernels.
 
@@ -91,13 +91,8 @@ Both host and device paths isolate codebook decoding to one point:
 ## Build and Test
 
 ```bash
-cmake -S . -B build-ktqi -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_GEMMA4=OFF -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_NEMOTRONH=OFF \
-  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF \
-  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF
-cmake --build build-ktqi -j
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk>
+cmake --build build -j --target ktqi
 ```
 
 When HIP and a `gfx12` target (`gfx1201`, `gfx1200`, or `gfx12-generic`) are available, `ktqi.so` and the GPU tests build. Without HIP, the host tests still build and run. Pass `-DKTQI_BUILD_ID=<id>` to override the reported build ID. `cmake --install build-ktqi` installs `${RAD_PLUGIN_INSTALL_HOME}/kernels/ktqi.so`.

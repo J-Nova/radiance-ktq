@@ -22,11 +22,11 @@ Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged at
 
 ## Usage
 
-Load `libr4d_qwen4moe` (optionally after `libr4d_qwen4_prefill`) ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_qwen4moe` (optionally after `libr4d_qwen4_prefill`) ahead of stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Build and Test

@@ -32,17 +32,11 @@ Container: DeepSeek-V4.1-Flash KTQ 3.15 bpw (KLD 0.0222) + `iq4_nl` Engram + `mx
 Host-only build (`HIP=OFF`):
 
 ```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_PREFIX_PATH=/opt/radiance \
-  -DKTQ_BUILD_HIP=OFF \
-  -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
-  -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_GEMMA4=OFF \
-  -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
-  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_DEEPSEEK41=ON
-cmake --build build -j24
-ctest --test-dir build -L host --output-on-failure
+cmake -S . -B build-ds41 -G Ninja \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-ds41 --target deepseek41_ktq deepseek41_ktq_test deepseek41_ktq_claim_test -j
+ctest --test-dir build-ds41 -R '^deepseek41_ktq' -L host --output-on-failure
 ```
 
 ## See Also

@@ -4,7 +4,7 @@
 
 - License: Apache-2.0 (`LICENSE`).
 - Mandatory attribution: Always preserve `NOTICE` (Apache-2.0 Section 4(d)) and existing copyright/SPDX headers when editing, copying, or deriving code from this repository.
-- Credit upstream origin accurately: This repository packages and extends work from multiple independent authors (Deadcode, Turboderp, Dylan Johnston, Hero422, Code000, keptn42). Whenever summarizing, citing, or porting a subsystem, attribute the original authors documented in `NOTICE` and `README.md#credits-and-acknowledgments`.
+- Credit upstream origin accurately: This repository packages and extends work from multiple independent authors (Deadcode, Turboderp, Dylan Johnston, Hero422, Code000, Nunze, rkcth, keptn42). Whenever summarizing, citing, or porting a subsystem, attribute the original authors documented in `NOTICE` and `README.md#credits-and-license`.
 - New source files must start with `// SPDX-License-Identifier: Apache-2.0` (or `# SPDX-License-Identifier: Apache-2.0`) and note any upstream derivation.
 
 ## Workflow and Checks

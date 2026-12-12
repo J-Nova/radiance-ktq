@@ -33,7 +33,8 @@ Legend:
 | Runtime LoRA on `ktqi` | `--lora` (`core/lora`) | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE |
 
 Notes:
-- All 8 dual-claim `*_ktq.so` plugins (plus `hyv4flash.so` dual-claim `ktq`/`exl3` alongside legacy unquantised) register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims. Existing EXL3-V3 containers load unchanged.
+- All 9 architecture plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `ricursive_ktq`, `deepseek41_ktq`, plus `hyv4flash.so` dual-claiming `ktq`/`exl3` alongside legacy unquantised) register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims. Existing EXL3-V3 containers load unchanged.
+- `nemotron35_embed_ktq` serves `TP1` bidirectional `/v1/embeddings` and `/v1/rerank` (`Mistral3Model` / `Mistral3ForSequenceClassification`, zero KV cache, BF16 Pixtral vision, `RAD_CHAIN_ALWAYS`).
 - `kv_stream_ok` applies only to sparse block-addressed attention (`qwen4_ktq`, `hyv4flash`).
 - `ckpt_snap_ok` applies only to recurrent linear-state models (`qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, `nemotronh_ktq`).
 - On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`), Gemma 4 assistant heads, and LiLiCorr (`nemotronh_ktq`) return `RAD_E_UNSUPPORTED` because stock Radiance has no coupled walk for them.
@@ -47,7 +48,7 @@ Notes:
 | `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`) | YES | Width-sharded TP and EP, `relu2` ungated up, deterministic int32 `down_gather`, 4-class `_mod4` ETP, smooth decode K-split, ABI 50 `plugin-options:`, `SideOps`, optional protected BF16 outlier experts. |
 | ABI 50 Kernel Chaining (`rad_kernel_chain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all 6 HIP kernel plugins. |
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
-| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_bailing` (2 ops, WMMA MLA expand), `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`). |
+| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (2 ops, optional on `v2.9.0` where stock `libr4d` includes BF16 WMMA MLA expand). |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.9.0`)
 

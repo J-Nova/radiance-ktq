@@ -309,9 +309,10 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 f"{pkg}/NOTICE",
                 f"{pkg}/LICENSES/MIT-exllamav3.txt",
                 f"{pkg}/docs/BUILD.md",
+                f"{pkg}/docs/ENVIRONMENT.md",
                 f"{pkg}/docs/FEATURE_PARITY.md",
-                f"{pkg}/docs/PERFORMANCE.md",
-                f"{pkg}/docs/CLEANUP_AND_OWNERSHIP.md",
+                f"{pkg}/docs/GLOSSARY.md",
+                f"{pkg}/docs/PP2XTP2.md",
                 f"{pkg}/examples/README.md",
             ):
                 self.assertIn(required, names, f"Missing {required} in release tarball")

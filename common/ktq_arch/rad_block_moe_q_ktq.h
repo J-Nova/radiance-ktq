@@ -926,7 +926,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     /* The expert slice must lie inside the model, or tokens routed past it are silently dropped. */
     if (c.expert_base < 0 || c.expert_base + c.n_expert > c.n_expert_all) return RAD_E_INVAL;
-    if (c.rows <= 0) c.rows = g.max_tok;
+    /* Cap pass slice rows so AMDGPU raw_buffer_load num_records (< 2 GiB) never overflows at 128K+. */
+    const int64_t max_rsrc_rows = (g.n_embd > 0 && c.top_k > 0)
+        ? std::max<int64_t>(2048, ((int64_t)0x70000000LL) /
+                                  (c.top_k * 2 * ((4 * g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
+        : g.max_tok;
+    if (c.rows <= 0) c.rows = std::min(g.max_tok, max_rsrc_rows);
+    else if (c.expert_ktqi && c.rows > max_rsrc_rows) c.rows = max_rsrc_rows;
     /* A rank whose slice of the shared arm is empty (see Config) declares no arm, and the
      * all-reduce carries the others' share. */
     const bool split_shared = src.shared_mlp_gate || src.shared_mlp_up || src.shared_mlp_down;
@@ -2502,7 +2508,9 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         else
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
-    const bool do_dng = use_dn_gather(rows);
+    const bool gather_folded_out =
+        !op_combine && (gather_taken(g, T, gather_out_rows, gather_out_rows6) || gather_norm_takes(T));
+    const bool do_dng = !gather_folded_out && use_dn_gather(dng_writes_hc() ? T : rows);
     const bool sh_dn_first = shared && ((T >= sh_down_first_lo && T <= sh_down_first_hi) || (do_dng && gfold));
     if (sh_dn_first) issue_sh_dn();
     const bool side_dn_first = side && T >= sh_down_first_lo && T <= sh_down_first_hi;
@@ -2510,7 +2518,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     if (do_dng) {
         const bool with_hc = dng_writes_hc();
         ktq_bank.issue_down_gather(
-            c_, op_dn_gather, c.n_expert, c.top_k, rows,
+            c_, op_dn_gather, n_reg, c.top_k, rows,
             brows(b_xih, rows * k), w.sorted, w.eoff,
             brow_slice(w.ew, r0, rows, k),
             with_hc ? RAD_NONE : brow_slice(w.h.x, r0, rows, g.n_embd),

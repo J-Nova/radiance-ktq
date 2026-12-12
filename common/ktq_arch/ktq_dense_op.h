@@ -92,20 +92,35 @@ inline int ktq_act_of(const char* name, char* out) {
     const RadModelMeta* m = ktq_act_meta();
     if (!m || ktq_act_key(name, key, sizeof key) != 0) return RAD_OK;
     const char* v = rad_meta_gets(m, key, nullptr);
+    bool from_legacy = false;
     if (!v) {
         char legacy_key[320];
         if (ktq_act_legacy_key(name, legacy_key, sizeof legacy_key) == 0) {
             v = rad_meta_gets(m, legacy_key, nullptr);
             if (v) {
                 std::snprintf(key, sizeof key, "%s", legacy_key);
-                static int warned_legacy_act = 0;
-                if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
-                    std::fprintf(stderr,
-                                 "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
-                                 "(compatibility alias; will be removed in r0.9.0)\n",
-                                 ktq_log_tag());
-                }
+                from_legacy = true;
             }
+        }
+    }
+    if (!v) {
+        v = rad_meta_gets(m, "ktq.act.*", nullptr);
+        if (v) std::snprintf(key, sizeof key, "ktq.act.*");
+    }
+    if (!v) {
+        v = rad_meta_gets(m, "exl3.act.*", nullptr);
+        if (v) {
+            std::snprintf(key, sizeof key, "exl3.act.*");
+            from_legacy = true;
+        }
+    }
+    if (from_legacy) {
+        static int warned_legacy_act = 0;
+        if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
+            std::fprintf(stderr,
+                         "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
+                         "(compatibility alias; will be removed in r0.9.0)\n",
+                         ktq_log_tag());
         }
     }
     if (!v) return RAD_OK;

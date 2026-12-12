@@ -51,6 +51,7 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 | `ling-31-air-vl-ktq-v.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (full multimodal) | None | BF16 Vision/Video | Tier 2 |
 | `ling-32-air-ktq-v-mtp.recipe` | `bailing_ktq` | inclusionAI Ling-3.2-air (42L + MTP `blk.42`) | Native MTP | BF16 Vision/Video | Tier 2 |
 | `nemotron-3.5-bolt-74b-a9b-ktq.recipe` | `nemotronh_ktq` | NVIDIA Nemotron-3.5-Bolt-74B-A9B (88L Puzzle) | DFlash2 + LiLiCorr | BF16 C-RADIO Vision/Video | Tier 4 (WIP) |
+| `nemotron-3.5-embed-8b-ktq.recipe` | `nemotron35_embed_ktq` | NVIDIA Nemotron-3.5-Embed / Rerank 1B & 8B (`mistral3`) | None (retrieval) | BF16 Pixtral Vision | Tier 4 (WIP) |
 | `ornith-15-35b-a3b-ktq-k4.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (text-only) | Native MTP | Text-only | Legacy |
 | `ornith-15-35b-a3b-ktq-k4v.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (multimodal) | Native MTP | BF16 Vision/Video | Legacy |
 | `ornith-15-35b-a3b-ktq-k4-df.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B | DFlash v1 | Text-only | Legacy |
@@ -61,7 +62,7 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 | `qwen4-35b-a3b-ktq.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (40L + MTP `blk.40`, FP8 / 4-bit PLE) | Native MTP | BF16 Vision/Video | Tier 1 |
 | `qwen4-35b-a3b-ktq-df2.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (pure KTQ + DFlash2, FP8 / 4-bit PLE) | DFlash2 (`fp4_e2m1` / `i8`) | BF16 Vision/Video | Tier 1 |
 | `qwen4-35b-a3b-ktq-hybrid-df2.recipe` | `qwen4_ktq` (`qwen4moe`) | Qwen4-35B-A3B (hybrid KTQ experts + `i8` trunk, FP8 / 4-bit PLE) | DFlash2 (`i8`) | BF16 Vision/Video | Tier 1 |
-| `ripple-65b-preview-ktq.recipe` | `ricursive_ktq` | Ricursive Ripple-65B-Preview | DFlash2 | Text | Tier 4 (WIP) |
+| `ripple-65b-preview-ktq.recipe` | `ricursive_ktq` | Ricursive Ripple-65B-Preview | DFlash2 | Text | Tier 3 |
 
 ## See Also
 

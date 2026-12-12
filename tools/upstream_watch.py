@@ -170,6 +170,7 @@ def analyze_upstream_diff(
         "arch/nemotron",
         "arch/ricursive",
         "arch/hy",
+        "arch/deepseek",
     )
     arch_files = [
         f for _, f in changed_files

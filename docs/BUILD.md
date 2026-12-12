@@ -41,7 +41,7 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime variables and [docs/GLOSSA
 - `common/r4d_chain.h`: Shared ABI 50 GPU kernel chaining helpers.
 - `common/tests/`: Host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
 - `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`).
-- `examples/`: Copy-paste serving YAMLs and legacy `hy4-chat-template.jinja`.
+- `examples/`: Copy-paste serving YAMLs for unmodified stock Radiance `v2.9.0` and `PP2xTP2`.
 - `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, `bench_oot.py`, `bench_compare.py`, and ISA audits.
 
 ## Manual CMake Builds
@@ -93,15 +93,21 @@ On shared multi-tenant hosts, pass `--lock-cmd <script>` and `--lock-names <csv>
 
 ### Single-Plugin Iteration
 
-Disable unused plugins to rebuild only the plugin under edit:
+Build and test a single target from an existing build directory, or disable unused plugins at configure time:
 
 ```bash
+# Fast target build inside an existing build directory:
+cmake --build build-host -j --target gemma4_ktq gemma4_ktq_test
+ctest --test-dir build-host -R 'gemma4_ktq' --output-on-failure
+
+# Or isolated CMake configure for a single plugin:
 cmake -S . -B build-gemma4 -G Ninja \
   -DCMAKE_PREFIX_PATH=<sdk-prefix> \
   -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF \
   -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_QWEN4=OFF -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
   -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
-  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
+  -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_NEMOTRON35_EMBED=OFF \
+  -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
   -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_GEMMA4=ON
 cmake --build build-gemma4 -j
 ctest --test-dir build-gemma4 -L host --output-on-failure

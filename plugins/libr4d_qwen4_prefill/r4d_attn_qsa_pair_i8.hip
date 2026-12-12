@@ -44,7 +44,7 @@ constexpr int kBlockSize   = 4;
 constexpr int kRowBytes    = 2 * kHeadDim + 4;   /* 516 bytes: 256 i8 K, 256 i8 V, f16 ks, f16 vs */
 constexpr int kGqGroup     = 128;
 constexpr int kPairMinSeqs = 32;
-constexpr int kMaxSplits   = 32;
+constexpr int kMaxSplits   = 64;
 constexpr int kPairWaves   = 4;                  /* 4 waves = 128 threads = 8 query rows / WG */
 constexpr float kLog2E     = 1.4426950408889634f;
 constexpr float kVBoost    = 128.0f;             /* keeps p * (128 * v_scale) in normal f16 range */
@@ -236,7 +236,7 @@ __device__ __forceinline__ void qsa_step_16keys(
     /* PV: 8x load_tr_b128 directly from global int8 V cache (ZERO LDS, ZERO shuffles).
      * Group (h, c>=8) loads keys (8*h + 0..7) at V offset (32*p + (c>=8 ? 16 : 0)). */
     const int v_key = 8 * h + (c & 7);
-    const uint8_t* vptr = kv_head + (size_t)blk_id[v_key >> 2] * kv_block_stride
+    const uint8_t* vptr = kv_head + (size_t)safe_blk[v_key >> 2] * kv_block_stride
                         + (size_t)(v_key & 3) * kRowBytes
                         + kHeadDim + ((c & 8) ? 16 : 0);
 

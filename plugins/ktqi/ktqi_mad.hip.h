@@ -196,13 +196,13 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
       const float c = (accf[j][t] + x16_f(accf[j][t])) * step;
       if (h == 0) tr[(j * TT + t) * 16 + nl] = c;
     }
-  __syncthreads();
+  lds_barrier();
   v8f acc[NPW];
 #pragma unroll
   for (int j = 0; j < NPW; j++)
 #pragma unroll
     for (int e = 0; e < 8; e++) acc[j][e] = nl < TT ? tr[(j * TT + (nl < TT ? nl : 0)) * 16 + 8 * h + e] : 0.f;
-  __syncthreads();
+  lds_barrier();
 
   if constexpr (KS) {   // nt_pass's: this slice's sums, the last arriver of the column block sums the slices in order
     const int nrun = T;
@@ -214,13 +214,13 @@ static __device__ __forceinline__ void ktqi_mad_gemv_body(const KtqiGemm& q, flo
         *(v4f*)d = (v4f){acc[j][0], acc[j][1], acc[j][2], acc[j][3]};
         *(v4f*)(d + 4) = (v4f){acc[j][4], acc[j][5], acc[j][6], acc[j][7]};
       }
-    __shared__ unsigned s_arrived;
+    unsigned* const s_arrived = (unsigned*)lds + 2048;  // past 8 KiB epilogue tiles (+16 B dynamic LDS, no static __shared__)
     __threadfence();
     __syncthreads();
     if (tid == 0)
-      s_arrived = __hip_atomic_fetch_add(&q.kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+      *s_arrived = __hip_atomic_fetch_add(&q.kctr[cb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
     __syncthreads();
-    if (s_arrived != (unsigned)q.ksn - 1u) return;   // workgroup-uniform
+    if (*s_arrived != (unsigned)q.ksn - 1u) return;   // workgroup-uniform
     if (tid == 0) __hip_atomic_store(&q.kctr[cb], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __threadfence();
 #pragma unroll
@@ -343,7 +343,7 @@ static int ktqi_mad_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   void* qargs[] = {&q};
   dim3 grid((unsigned)(a->y_cols / 128), 1u, ks ? (unsigned)q.ksn : 1u);
   dim3 block((unsigned)(8 / npw * WAVE32));
-  return hipLaunchKernel(fn, grid, block, qargs, (size_t)8192, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  return hipLaunchKernel(fn, grid, block, qargs, (size_t)(ks ? 8192 + 16 : 8192), (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 static int ktqi_mad_launch_int(const KtqiGemm* a, int npw, void* stream) {

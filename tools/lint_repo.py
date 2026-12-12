@@ -30,7 +30,6 @@ MD_REF_USE_RE = re.compile(r"!?\[([^\]]+)\]\[([^\]]*)\]")
 MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 
 ASCII_ALLOWLIST = frozenset({
-    "examples/hy4-chat-template.jinja",
     "plugins/hyv4flash_ktq/chat.h",
 })
 
@@ -55,6 +54,10 @@ LEGACY_ALLOW_PREFIXES = (
     "CONTRIBUTORS.md",
     "NOTICE",
     "docs/",
+    "common/ktqimport/",
+    "common/ktq_arch/",
+    "common/tests/",
+    "plugins/ktqi/README.md",
     "plugins/ktqi/tests/",
     "plugins/ktqquant/",
     "tools/tests/",

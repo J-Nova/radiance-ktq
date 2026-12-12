@@ -16,6 +16,30 @@
     {
       "local": "plugins/qwen4_ktq/rad_qsa.h",
       "upstream": "arch/qwen4exp_fp8/rad_qsa.h"
+    },
+    {
+      "local": "plugins/nemotronh_ktq/radio.h",
+      "upstream": "arch/nemotronh/radio.h"
+    },
+    {
+      "local": "plugins/nemotron35_embed_ktq/pixtral.h",
+      "upstream": "arch/nemotron35_embed/pixtral.h"
+    },
+    {
+      "local": "plugins/deepseek41_ktq/ds41_vision.h",
+      "upstream": "arch/deepseek41/ds41_vision.h"
+    },
+    {
+      "local": "plugins/deepseek41_ktq/ds41_walk_geom.h",
+      "upstream": "arch/deepseek41/ds41_walk_geom.h"
+    },
+    {
+      "local": "plugins/deepseek41_ktq/rad_deepseek41_chat.h",
+      "upstream": "arch/deepseek41/rad_deepseek41_chat.h"
+    },
+    {
+      "local": "plugins/libr4d_ricursive/r4d_dflash_conv_body.h",
+      "upstream": "libr4d/r4d_dflash_conv_body.h"
     }
   ]
 }
