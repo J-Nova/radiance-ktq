@@ -648,9 +648,9 @@ extern "C" int ktqi_a8_wdec8(const KtqiA8Args* a, void* stream) {
 // AMD clang 23 split thread 0 off into an outer loop (its release, then its next claim, behind the loop's barriers)
 // while the block's other threads looped through the barriers on the same stale s_v, and the launch hung; uniform
 // branches leave the compiler no thread-0 path to split off.
-template <class R>
-__global__ __launch_bounds__(ktqi_8a8::kPWaves * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
-void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+template <class R, uint32_t PWA>
+static __device__ __forceinline__ void ktqi_a8_gemmd_body(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+  constexpr int kWaves = (int)(PWA * ktqi_8a8::kPWW);
   uint32_t bm, bn;
   ktqi_8a8::raster(bm, bn);
   unsigned* const c = ctl + 3u * bn;
@@ -671,7 +671,7 @@ void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
     __syncthreads();
     if (st >= 8u) break;
     const int rt = (int)(bn * 8u + st);
-    for (int ks = wave; ks < ksuper; ks += 8) wdec8_super<R>(a, plan, rt, ks, lane);
+    for (int ks = wave; ks < ksuper; ks += kWaves) wdec8_super<R>(a, plan, rt, ks, lane);
     __threadfence();
     __syncthreads();
     if (wave == 0) __hip_atomic_fetch_add(c + 1, lane == 0 ? 1u : 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -680,13 +680,25 @@ void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
     while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
   __syncthreads();
   __threadfence();   // every wave's acquire: the tile's plane as the decoders wrote it
-  ktqi_8a8::ktq_8a8_body_at(p, bm, bn);
+  ktqi_8a8::ktq_8a8_body_at<PWA>(p, bm, bn);
   __syncthreads();
   if (threadIdx.x == 0 && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
     __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 1, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     __hip_atomic_store(c + 2, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   }
+}
+
+template <class R>
+__global__ __launch_bounds__(ktqi_8a8::kPWaves * ktqi_8a8::kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
+void ktqi_a8_gemmd_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+  ktqi_a8_gemmd_body<R, 2>(p, a, ctl);
+}
+
+template <class R>
+__global__ __launch_bounds__(ktqi_8a8::kPWW * ktqi_8a8::kWave)
+void ktqi_a8_gemmd_64_kernel(ktqi_8a8::Tile p, KtqiA8Args a, unsigned* ctl) {
+  ktqi_a8_gemmd_body<R, 1>(p, a, ctl);
 }
 
 // The fused GEMM's counters: a block of KTQI_A8D_CTL a (device, stream, output), zero from module load.
@@ -733,12 +745,19 @@ static int gemmd_go(const KtqiA8Args* a, unsigned* ctl, void* stream) {
   p.a_ms = a->a_ld ? (uint64_t)a->a_ms : (uint64_t)a->M * a->K;
   p.sa_ld = a->a_ld ? (uint64_t)a->sa_ld : (uint64_t)(a->K / 128);
   p.sa_ms = a->a_ld ? (uint64_t)a->sa_ms : (uint64_t)a->M * (a->K / 128);
-  const dim3 grid((unsigned)((a->M + kPBM - 1) / kPBM), (unsigned)(a->nc / kPBN));
-  if (grid.y > 65535u) return RAD_E_SHAPE;
+  const unsigned gm128 = (unsigned)((a->M + kPBM - 1) / kPBM);
+  const unsigned gn = (unsigned)(a->nc / kPBN);
+  if (gn > 65535u) return RAD_E_SHAPE;
   KtqiA8Args q = *a;
   void* args[] = {&p, &q, &ctl};
-  return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0, (hipStream_t)stream) ==
-                 hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  if (gm128 * gn < 64u) {
+    const dim3 grid64((unsigned)((a->M + 63) / 64), gn);
+    return hipLaunchKernel((const void*)ktqi_a8_gemmd_64_kernel<R>, grid64, dim3(kPWW * kWave), args, 0,
+                           (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+  }
+  const dim3 grid(gm128, gn);
+  return hipLaunchKernel((const void*)ktqi_a8_gemmd_kernel<R>, grid, dim3(kPWaves * kWave), args, 0,
+                         (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 // wdec8 + GEMM of chunk [c0, c0 + nc) as one launch (mad); RAD_E_UNSUPPORTED when it does not apply (another
