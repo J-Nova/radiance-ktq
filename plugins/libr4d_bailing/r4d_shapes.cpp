@@ -53,52 +53,30 @@ int64_t pi(const RadParam* p, int n_p, const char* k, int64_t dflt = 0) {
 
 } /* namespace */
 
-/* mla_expand_paged: exact match to stock libr4d/r4d_shapes.cpp. */
-extern "C" int r4d_shape_mla_expand_paged(const RadParam* p, int n_p, int operand,
-                                          RadOpdDesc* out) {
-    const int64_t M   = pi(p, n_p, "M");
-    const int64_t h   = pi(p, n_p, "heads");
-    const int64_t L   = pi(p, n_p, "latent_dim");
-    const int64_t R   = pi(p, n_p, "rope_dim");
-    const int64_t bs  = pi(p, n_p, "block_size");
-    const int64_t off = pi(p, n_p, "offset", 0);
-    const int64_t ns  = pi(p, n_p, "n_seq", 1);
-    if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0 || off < 0 || ns <= 0) {
+extern "C" int r4d_shape_router_sigmoid_group_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                           RadOpdDesc* out) {
+    const int64_t M    = pi(p, n_p, "M");
+    const int64_t ne   = pi(p, n_p, "n_expert");
+    const int64_t nl   = pi(p, n_p, "n_local", ne);
+    const int64_t k    = pi(p, n_p, "top_k");
+    const int64_t ng   = pi(p, n_p, "n_group");
+    const int64_t kg   = pi(p, n_p, "topk_group");
+    const int64_t base = pi(p, n_p, "expert_base", 0);
+    if (M <= 0 || ne < 2 || ne > 512 || k <= 0 || k > 32 || ng <= 0 || ng > 32 ||
+        (ne % ng) != 0 || (ne / ng) < 2 || kg <= 0 || kg > ng || k > kg * (ne / ng) ||
+        nl <= 0 || nl > ne || base < 0 || base + nl > ne || M * k > 1024) {
         return RAD_E_UNSUPPORTED;
     }
-    const int64_t blocks = (off + M + bs - 1) / bs;
-    const int64_t pages  = ns * ((M + bs - 1) / bs);
     const RadOpdDesc list[] = {
-        opd((uint32_t)RAD_BF16, blocks, 1, bs, L + R),
-        opd_idx(ns, blocks, blocks),
-        opd_idx(ns, 0, 0, off + M),
-        opd((uint32_t)RAD_BF16, h * 256, L),
-        opd((uint32_t)RAD_BF16, pages, h, bs, 512),
-        opd_idx(2, 0, off + M),
-        opd_idx(ns, 0, 0, M),
-    };
-    R4D_PICK(list);
-}
-
-/* mla_expand_rows: exact match to stock libr4d/r4d_shapes.cpp. */
-extern "C" int r4d_shape_mla_expand_rows(const RadParam* p, int n_p, int operand,
-                                         RadOpdDesc* out) {
-    const int64_t M  = pi(p, n_p, "M");
-    const int64_t h  = pi(p, n_p, "heads");
-    const int64_t L  = pi(p, n_p, "latent_dim");
-    const int64_t R  = pi(p, n_p, "rope_dim");
-    const int64_t bs = pi(p, n_p, "block_size", 16);
-    const int64_t ns = pi(p, n_p, "n_seq", 1);
-    if (M <= 0 || h <= 0 || L <= 0 || R <= 0 || bs <= 0 || ns <= 0) {
-        return RAD_E_UNSUPPORTED;
-    }
-    const int64_t pages = ns * ((M + bs - 1) / bs);
-    const RadOpdDesc list[] = {
-        opd((uint32_t)RAD_BF16, M, L + R),
-        opd((uint32_t)RAD_BF16, h * 256, L),
-        opd_idx(ns + 1, 0, M, -1, RAD_OPD_F_IDX_CU),
-        opd((uint32_t)RAD_BF16, pages, h, bs, 512),
-        opd_idx(ns, pages, pages),
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_F32, ne),
+        opd_idx(M, k, ne),
+        opd((uint32_t)RAD_F32, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd((uint32_t)RAD_BF16, M, 1),
+        opd((uint32_t)RAD_I32, M * k),
     };
     R4D_PICK(list);
 }

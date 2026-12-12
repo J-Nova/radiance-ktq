@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <tuple>
+#include <type_traits>
 
 #include "r4d_args.h"
 #include "rad_abi.h"
@@ -19,8 +21,12 @@ inline int r4d_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
                     uint32_t shared_bytes, const A&... args) {
     static_assert(sizeof...(P) == sizeof...(A),
                   "kernel argument list must match kernel parameter list");
+    static_assert((std::is_trivially_copyable_v<P> && ...),
+                  "kernel parameter types must be trivially copyable");
     const void* func = (const void*)kernel;
-    std::tuple<P...> vals(static_cast<P>(args)...);
+    using Tuple = std::tuple<P...>;
+    alignas(Tuple) unsigned char raw[sizeof(Tuple) > 0 ? sizeof(Tuple) : 1] = {};
+    Tuple& vals = *(new (raw) Tuple(static_cast<P>(args)...));
     void* params[sizeof...(P) + 1];
     std::apply(
         [&](P&... v) {

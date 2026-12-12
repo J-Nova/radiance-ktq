@@ -2,26 +2,24 @@
 
 Output plugin: `kernels/libr4d_bailing.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
 
-RDNA 4 (`gfx1201`) out-of-tree BF16 WMMA kernel plugin for decompressed MLA prefill expansion on Ling / Bailing hybrid MoE models.
+RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Bailing / Ling models on Radiance `v2.9.0` (plugin ABI 50).
 
 ## Role
 
-`libr4d_bailing.so` provides RDNA 4 (`gfx1201`) BF16 WMMA `mla_expand_paged` and `mla_expand_rows` kernels at priority `250` that compute `K_nope[128]` and `V[128]` and fuse the `RoPE[64]` copy and zero-pad stores (`[192..255]` and `[384..511]`) into one launch. On Radiance `v2.9.0`, stock `libr4d.so` also ships BF16 WMMA `mla_expand_paged` and `mla_expand_rows`, so `libr4d_bailing.so` is optional unless testing OOT Ling delta kernels.
-
-It exports **2 op schemas / 2 kernel rows**, matches the stock schemas with zero disagreements (`rad-schemas`: 0 disagree), and compiles with zero register spills, zero private scratch, and zero waterfall loops.
+Stock Radiance `v2.9.0` `libr4d.so` natively ships the BF16 WMMA `mla_expand_paged` and `mla_expand_rows` prefill kernels, so those two rows are retired from `libr4d_bailing`.
+`libr4d_bailing.so` exports only the ops absent from stock `v2.9.0`, with zero stock kernel overrides and level-2 ABI kernel chaining (`rad_kernel_chain == 2`).
 
 ## Implemented Ops
 
 | Kernel Row | Op | Priority | Role |
 |---|---|---|---|
-| `mla_expand_paged_wmma_bf16` | `mla_expand_paged` | `250` | Expands a paged latent cache block `[offset, offset + rows)` through `kv_b` into the `[pages, heads, block_size, 512]` scratch page, zeros dead rows (`srow >= seqused` or missing pages), writes the per-sequence block extent `eo`, and fuses RoPE copy and pad zeroing. |
-| `mla_expand_rows_wmma_bf16` | `mla_expand_rows` | `250` | Expands active batch rows from `[M, >= 576]` through `kv_b` into each sequence's scratch slot via `cu_seqlens`, fuses RoPE copy and pad zeroing, and fills the optional scratch identity `pages` table. |
+| `router_sigmoid_group_topk_scatter_f32` | `router_sigmoid_group_topk_scatter` | `200` | Fuses group-limited sigmoid routing (`router_sigmoid_group_topk`), single-workgroup stable counting sort (`moe_scatter` / `moe_scatter_inv`), and optional ungated shared-arm gate fill (`1.0` bf16) into one chained launch for `M * top_k <= 1024`, `n_expert <= 512`, `n_group <= 32`. |
 
-Both ops are prefill-only (`rad_kernel_chain == 0`) and stateless (`rad_kernel_concurrent == 1`).
+All exported rows are stateless (`rad_kernel_concurrent == 1`) and non-collective (`rad_kernel_collective == 0`).
 
 ## Usage
 
-Load `libr4d_bailing` ahead of stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_bailing` alongside stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
