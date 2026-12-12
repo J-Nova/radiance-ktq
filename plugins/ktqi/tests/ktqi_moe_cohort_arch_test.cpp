@@ -294,7 +294,8 @@ void test_gather_q8_and_dn_gather_threshold() {
     std::printf("[TEST] gather_q8 (< 129) + op_dn_gather (>= 129) threshold coexistence...\n");
     const int64_t D = 512, F = 256;
     RadBuilder b{};
-    add_ktq_experts(&b, F, D, { 48, 48, 48, 48 }, { 48, 48, 48, 48 });
+    const std::vector<int> m16(16, 48);
+    add_ktq_experts(&b, F, D, m16, m16);
     Names nm;
     Geom g{};
     g.n_embd = D; g.n_ff_all = F; g.max_tok = 256;
@@ -302,7 +303,7 @@ void test_gather_q8_and_dn_gather_threshold() {
     g.world = 1; g.rank = 0; g.eps = 1e-6;
 
     MoeQKTQ::Src src{};
-    src.cfg.n_expert = 4; src.cfg.n_expert_all = 4; src.cfg.top_k = 2;
+    src.cfg.n_expert = 16; src.cfg.n_expert_all = 16; src.cfg.top_k = 16;
     src.cfg.n_ff_exp = F; src.cfg.rows = 256; src.cfg.no_reduce = 1;
     src.norm = "blk.0.ffn_norm.weight";
     src.router = "blk.0.ffn_gate_inp.weight";
