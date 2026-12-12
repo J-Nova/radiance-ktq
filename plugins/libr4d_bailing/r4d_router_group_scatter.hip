@@ -9,6 +9,8 @@
  * key[OWN] array in VGPRs so 512-expert (OWN=16) 1024-thread workgroups stay at 0 spills.
  */
 #include "r4d_chain.h"
+#include "r4d_common.h"
+#include "r4d_emit.h"
 #include "r4d_plugin.h"
 
 #include <hip/hip_runtime.h>
@@ -37,35 +39,23 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     return (uint16_t)(u >> 16);
 }
 
-__device__ __forceinline__ unsigned long long xor_lane_u64(unsigned long long v, int mask) {
-    const uint32_t lo = (uint32_t)v;
-    const uint32_t hi = (uint32_t)(v >> 32);
-    const uint32_t olo = (uint32_t)__shfl_xor((int)lo, mask, 32);
-    const uint32_t ohi = (uint32_t)__shfl_xor((int)hi, mask, 32);
-    return ((unsigned long long)ohi << 32) | (unsigned long long)olo;
-}
-
-__device__ __forceinline__ uint32_t wave_prefix_u32(uint32_t v, int lane) {
-    uint32_t x = v;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t y = (uint32_t)__shfl_up((int)x, off, 32);
-        if (lane >= off) x += y;
-    }
-    return x;
-}
-
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
+    if (p.n == 0) return e;
     int32_t below = 0;
-    for (uint32_t j = 0; j < p.n; ++j) {
-        if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
-        below += (int32_t)p.e[j] < e;
+    int32_t hit   = -1;
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxProtect; ++j) {
+        if (j < p.n) {
+            const int32_t pe = (int32_t)p.e[j];
+            if (pe == e) hit = (int32_t)(n_local - p.n + j);
+            below += pe < e;
+        }
     }
-    return e - below;
+    return hit >= 0 ? hit : (e - below);
 }
 
 inline int protect_of(const RadArgs* a, long long n_local, Protect* p) {
-    *p = Protect{};
+    std::memset(p, 0, sizeof(*p));
     const char* s = r4d_gets(a, "protect");
     if (!s) return RAD_OK;
     long long prev = -1;
@@ -104,15 +94,15 @@ __device__ __forceinline__ void scatter_small_place(
         const int32_t e = sl.e[i];
         if (e >= 0) sl.tk[i] = atomicAdd(&sl.cnt[e], 1);
     }
-    __syncthreads();
+    lds_barrier();
 
     int32_t carry = 0;
     for (uint32_t b = 0, t = 0; b < n_expert; b += NW * kWave, ++t) {
         const uint32_t e = b + tid;
         const int32_t  v = (e < n_expert) ? sl.cnt[e] : 0;
-        const int32_t  x = (int32_t)wave_prefix_u32((uint32_t)v, (int)lane);
+        const int32_t  x = (int32_t)r4d_wave_prefix_u32((uint32_t)v, (int)lane);
         if (lane == kWave - 1) sl.wt[t][wave] = x;
-        __syncthreads();
+        lds_barrier();
         int32_t below = 0, tot = 0;
 #pragma unroll
         for (uint32_t k = 0; k < NW; ++k) {
@@ -129,14 +119,14 @@ __device__ __forceinline__ void scatter_small_place(
         carry += tot;
     }
     if (tid == 0) off[n_expert] = carry;
-    __syncthreads();
+    lds_barrier();
 
     for (uint32_t i = (uint32_t)carry + tid; i < T; i += blockDim.x) sorted[i] = -1;
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
         if (e >= 0) sl.run[sl.off[e] + sl.tk[i]] = (int32_t)i;
     }
-    __syncthreads();
+    lds_barrier();
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
         if (e < 0) {
@@ -160,12 +150,20 @@ __device__ __forceinline__ unsigned long long router_rank_key(float rank, int e)
 
 __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long b) {
     unsigned long long o;
-    o = xor_lane_u64(b, 16); b = b > o ? b : o;
-    o = xor_lane_u64(b, 8);  b = b > o ? b : o;
-    o = xor_lane_u64(b, 4);  b = b > o ? b : o;
-    o = xor_lane_u64(b, 2);  b = b > o ? b : o;
-    o = xor_lane_u64(b, 1);  b = b > o ? b : o;
+    o = r4d_xor_lane_u64<16>(b); b = b > o ? b : o;
+    o = r4d_xor_lane_u64<8>(b);  b = b > o ? b : o;
+    o = r4d_xor_lane_u64<4>(b);  b = b > o ? b : o;
+    o = r4d_xor_lane_u64<2>(b);  b = b > o ? b : o;
+    o = r4d_xor_lane_u64<1>(b);  b = b > o ? b : o;
     return b;
+}
+
+template <int N>
+__device__ __forceinline__ void router_top2_merge(float& t0, float& t1) {
+    const float o0 = r4d_xor_lane<N>(t0), o1 = r4d_xor_lane<N>(t1);
+    const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
+    t0 = hi;
+    t1 = lo;
 }
 
 template <int OWN>
@@ -198,13 +196,11 @@ __device__ __forceinline__ int router_sigmoid_group_row(
                 }
             }
         }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float o0 = __shfl_xor(t0, mask, 32), o1 = __shfl_xor(t1, mask, 32);
-            const float hi = fmaxf(t0, o0), lo = fmaxf(fminf(t0, o0), fmaxf(t1, o1));
-            t0 = hi;
-            t1 = lo;
-        }
+        router_top2_merge<16>(t0, t1);
+        router_top2_merge<8>(t0, t1);
+        router_top2_merge<4>(t0, t1);
+        router_top2_merge<2>(t0, t1);
+        router_top2_merge<1>(t0, t1);
         if (lane == g) group = t0 + t1;
     }
     const unsigned long long gkey =
@@ -272,16 +268,9 @@ router_sigmoid_group_scatter_kernel(
         }
         if (gate && !lane) gate[(long)r * gp] = f32_to_bf16(1.0f);
     }
-    __syncthreads();
+    lds_barrier();
     scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, inv);
     if (CH::on) r4d_chain_done();
-}
-
-template <class Fn, class... Args>
-int emit_kernel(RadStream s, Fn fn, dim3 grid, dim3 blk, size_t smem, Args... args) {
-    void* argv[] = { (void*)&args... };
-    const hipError_t err = hipLaunchKernel((const void*)fn, grid, blk, argv, smem, (hipStream_t)s);
-    return err == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
@@ -339,19 +328,22 @@ extern "C" int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs* a, RadSt
     const int nw     = m <= 8 ? 8 : m <= 16 ? 16 : 32;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
 
-#define R4D_RSGS_I(OWN, NW, INV)                                                                    \
-    return emit_kernel(stream,                                                                      \
-                       (chain ? router_sigmoid_group_scatter_kernel<OWN, NW, INV, r4dchain>         \
-                              : router_sigmoid_group_scatter_kernel<OWN, NW, INV, R4dUnchained>),   \
-                       dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data, \
-                       (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, (int32_t*)off->data, \
-                       (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,      \
-                       inv ? (int32_t*)inv->data : (int32_t*)nullptr, (long)lg.stride[0],           \
-                       (long)bias.stride[0], (long)ids.stride[0], (long)w.stride[0], (long)gp,      \
-                       (int)m, (int)ne, (int)nl, (int)k, (int)ng, (int)kg, norm, factor, (int)base, \
-                       prot)
-#define R4D_RSGS(OWN, NW)            \
-    do {                             \
+#define R4D_RSGS_C(OWN, NW, INV, CH)                                                                \
+    return R4D_EMIT(stream, (router_sigmoid_group_scatter_kernel<OWN, NW, INV, CH>),                \
+                    dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data,    \
+                    (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, (int32_t*)off->data,    \
+                    (int32_t*)cnt->data, gate ? (uint16_t*)gate->data : (uint16_t*)nullptr,         \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, (long)lg.stride[0],              \
+                    (long)bias.stride[0], (long)ids.stride[0], (long)w.stride[0], (long)gp,         \
+                    (int)m, (int)ne, (int)nl, (int)k, (int)ng, (int)kg, norm, factor, (int)base,    \
+                    prot)
+#define R4D_RSGS_I(OWN, NW, INV)                       \
+    do {                                               \
+        if (chain) R4D_RSGS_C(OWN, NW, INV, r4dchain); \
+        R4D_RSGS_C(OWN, NW, INV, R4dUnchained);        \
+    } while (0)
+#define R4D_RSGS(OWN, NW)                    \
+    do {                                     \
         if (inv) R4D_RSGS_I(OWN, NW, true);  \
         R4D_RSGS_I(OWN, NW, false);          \
     } while (0)
@@ -366,4 +358,5 @@ extern "C" int r4d_rad_router_sigmoid_group_topk_scatter(const RadArgs* a, RadSt
     R4D_RSGS(16, 32u);
 #undef R4D_RSGS
 #undef R4D_RSGS_I
+#undef R4D_RSGS_C
 }
