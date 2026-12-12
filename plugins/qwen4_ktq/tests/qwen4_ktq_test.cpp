@@ -1577,8 +1577,11 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
         const RecWeight* qw = find_w(fb, "dflash.blk.0.attn_q.weight");
         CHECK(qw && qw->d.shard == RAD_SHARD_NONE);
         CHECK(m.layers[0].mlp.gu_trellis);
-        CHECK(m.layers[0].gdn.op_pf_out != 0 && m.layers[0].gdn.op_pf_out_v != 0);
-        CHECK(m.layers[3].attn.op_pf_o != 0 && m.layers[3].attn.op_pf_o_v != 0);
+        /* Nontemporal ktqi trunk skips prefetch; temporal BF16 router keeps verify-band prefetch. */
+        CHECK_EQ(m.layers[0].gdn.op_pf_out, (rad_op)0);
+        CHECK_EQ(m.layers[0].gdn.op_pf_out_v, (rad_op)0);
+        CHECK_EQ(m.layers[3].attn.op_pf_o, (rad_op)0);
+        CHECK_EQ(m.layers[3].attn.op_pf_o_v, (rad_op)0);
         CHECK(m.layers[0].op_pf_router != 0 && m.layers[0].op_pf_router_v != 0);
         CHECK(m.qsa_defer);
         CHECK(fb.concurrent.size() >= 5);
@@ -1622,16 +1625,15 @@ TEST(qwen4_dflash2_w8h_tp4_repl_couple_statef16_sched) {
         unsetenv("RADIANCE_DF2_REPL");
     }
 
-    /* 3. TP1 enables GDN out_proj prefetch + verify-band prefetch and runs deferred QSA SideOps. */
+    /* 3. TP1 skips nontemporal GDN out_proj prefetch and runs deferred QSA SideOps. */
     {
         RadBuilder fb;
         fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
         RadBuildCtx ctx = make_ctx(/*rank=*/0, /*world=*/1, /*max_spec=*/7);
         CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4moe_ktq::g_model[0];
-        CHECK(m.layers[0].gdn.op_pf_out != 0);
-        CHECK(m.layers[0].gdn.op_pf_out_v != 0);
-        CHECK_EQ(m.layers[0].gdn.pf_out_v_rows, 2);
+        CHECK_EQ(m.layers[0].gdn.op_pf_out, (rad_op)0);
+        CHECK_EQ(m.layers[0].gdn.op_pf_out_v, (rad_op)0);
 
         RadBatch b{};
         int32_t tids[1] = {10}, pos[1] = {5}, sids[1] = {0}, oids[1] = {0};
@@ -1876,6 +1878,14 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         CHECK(m.ples[0].ple.key.i8);
         CHECK(m.ples[0].ple.value.i8);
 
+        /* Temporal i8a8h trunk keeps GDN out_proj, attn o_proj, and router weight prefetch. */
+        CHECK(m.layers[0].gdn.op_pf_out != 0 && m.layers[0].gdn.op_pf_out_v != 0);
+        CHECK_EQ(m.layers[0].gdn.pf_out_v_rows, 2);
+        if (world > 1) {
+            CHECK(m.layers[3].attn.op_pf_o != 0 && m.layers[3].attn.op_pf_o_v != 0);
+            CHECK(m.layers[0].op_pf_router != 0 && m.layers[0].op_pf_router_v != 0);
+        }
+
         /* Stock fused ops active alongside KTQ routed experts. */
         CHECK(has_op(fb, "gdn_conv_recurrent_update_had"));
         CHECK(has_op(fb, "attn_paged_gate_had_quant"));
@@ -2035,6 +2045,14 @@ TEST(qwen4_pure_ktq_a8g128_aq_sharing_and_fusion) {
     CHECK(m.layers[3].attn.aq_o.op != 0);
     CHECK(m.layers[3].attn.aq_o_sig.op != 0);
     CHECK(m.layers[0].mlp.aq_sh_dn.op != 0);
+    CHECK(m.layers[0].gdn.aq_out.op != 0);
+    /* Nontemporal ktqi trunk weights skip weight prefetch; temporal BF16 router keeps it. */
+    CHECK_EQ(m.layers[0].gdn.op_pf_out, (rad_op)0);
+    CHECK_EQ(m.layers[0].gdn.op_pf_out_v, (rad_op)0);
+    CHECK_EQ(m.layers[3].attn.op_pf_o, (rad_op)0);
+    CHECK_EQ(m.layers[3].attn.op_pf_o_v, (rad_op)0);
+    CHECK(m.layers[0].op_pf_router != 0);
+    CHECK(m.layers[0].op_pf_router_v != 0);
 
     auto has_aq_pre = [&](const char* pre_val) -> bool {
         for (const auto& op : fb.ops) {
@@ -4739,6 +4757,260 @@ TEST(qwen4exp_pp2xtp2_homogeneous_start_end_kv_groups) {
         qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
         qwen4exp_ktq::g_model[2] = qwen4exp_ktq::Model{};
         ::unlink(shm_path.c_str());
+    }
+}
+
+/* Issue #307: multi-pass dng_writes_hc tail safety, TP2/TP4 prefill moe_ktq_down_gather,
+ * wildcard ktq.act.* + GdnHcKTQ::aq_out / MlpHcKTQ::aq_gu int8_verify, draft.dflash_config.use_swa,
+ * PLE unsupported encoding refusal, and negative slot / standalone shape_probe safety. */
+TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 1;
+    TEST_TRUNK_I8      = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_PLE_PLANES    = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("model_type", "qwen4_moe");
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("layer_types",
+           "linear_attention linear_attention linear_attention full_attention");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "256");
+    mv.add("num_experts_per_tok", "8");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ktq.act.*", "a8g128");
+    const RadModelMeta meta = mv.build("qwen4moe", /*n_layer=*/4, 2048, 16, 2, 256, 512, 248320);
+
+    auto run_step_ctx = [&](RadBuilder& fb, int world, int64_t n_tok, int phase) -> RadCtx {
+        RadCtx ctx{};
+        ctx.b = &fb;
+        ctx.rank = 0;
+        ctx.world = world;
+        ctx.slot_base = 0;
+        std::vector<int32_t> tok_ids((size_t)n_tok, 42);
+        std::vector<int32_t> pos((size_t)n_tok);
+        std::vector<int32_t> slots((size_t)n_tok);
+        for (int64_t i = 0; i < n_tok; ++i) {
+            pos[(size_t)i] = (int32_t)i;
+            slots[(size_t)i] = (int32_t)i;
+        }
+        int32_t cu[2] = { 0, (int32_t)n_tok };
+        int32_t ctx_lens[1] = { 0 };
+        int32_t seqused[1] = { (int32_t)n_tok };
+        int32_t btable[256] = {};
+        for (int i = 0; i < 256; ++i) btable[i] = i;
+        int32_t sidx[1] = { 0 };
+        int32_t num_acc[1] = { 1 };
+        int32_t out_ids[1] = { (int32_t)(n_tok - 1) };
+        std::vector<RadKVGroupBatch> kvb;
+        std::vector<int32_t> used_max;
+        for (size_t g = 0; g < fb.kv_groups.size(); ++g) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(g + 1);
+            kb.slot_mapping = slots.data();
+            kb.block_table = btable;
+            kb.block_table_pitch = 256;
+            kb.seqused = seqused;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+            used_max.push_back(seqused[0]);
+        }
+        RadBatch batch{};
+        batch.n_tok        = n_tok;
+        batch.n_seq        = 1;
+        batch.n_out        = 1;
+        batch.phase        = phase;
+        batch.max_q_len    = (int32_t)n_tok;
+        batch.max_ctx_len  = 0;
+        batch.token_ids    = tok_ids.data();
+        batch.positions    = pos.data();
+        batch.cu_seqlens   = cu;
+        batch.ctx_lens     = ctx_lens;
+        batch.num_accepted = num_acc;
+        batch.out_ids      = out_ids;
+        batch.kv           = kvb.data();
+        batch.n_kv_groups  = (int)kvb.size();
+        batch.kv_used_max_h = used_max.data();
+        ctx.batch          = &batch;
+        qwen4moe_ktq::step(&ctx, &batch);
+        return ctx;
+    };
+
+    /* 1. Multi-pass TP1 T = 2080 (2048 + 32 tail) with dng_writes_hc: BOTH passes must issue
+     *    moe_ktq_down_gather writing hc_stream (2 passes x 4 layers = 8 issues, 0 moe_ktq_down). */
+    {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 4096;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(m.layers[0].mlp.dng_writes_hc());
+        CHECK(m.layers[0].gdn.aq_out.op != 0);
+
+        const RadCtx rc = run_step_ctx(fb, 1, 2080, RAD_PHASE_PREFILL);
+        CHECK(rc.step_fail.empty());
+        CHECK_LINT(fb, &rc);
+        int n_dng = 0, n_dn = 0, n_gath = 0;
+        for (const auto& is : rc.issues) {
+            const RecOp* o = fb.op_of(is.op);
+            if (!o) continue;
+            n_dng  += (o->op == "moe_ktq_down_gather");
+            n_dn   += (o->op == "moe_ktq_down");
+            n_gath += (o->op == "moe_gather");
+        }
+        CHECK_EQ(n_dng, 8);
+        CHECK_EQ(n_dn, 0);
+        CHECK_EQ(n_gath, 0);
+
+        /* T = 32 verify step also exercises GdnHcKTQ::aq_out (int8_verify on by default). */
+        const RadCtx rc32 = run_step_ctx(fb, 1, 32, RAD_PHASE_DECODE);
+        CHECK(rc32.step_fail.empty());
+        CHECK_LINT(fb, &rc32);
+    }
+
+    /* 2. TP2 and TP4 T = 128 prefill issue moe_ktq_down_gather into moe_out before all_reduce. */
+    for (int world : {2, 4}) {
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, world, 0);
+        ctx.max_tok = 256;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4moe_ktq::g_model[0];
+        CHECK(m.layers[0].mlp.op_dn_gather != 0);
+        CHECK(!m.layers[0].mlp.dng_writes_hc());
+        const RadCtx rc = run_step_ctx(fb, world, 128, RAD_PHASE_PREFILL);
+        CHECK(rc.step_fail.empty());
+        CHECK_LINT(fb, &rc);
+        int n_dng = 0, n_dn = 0;
+        for (const auto& is : rc.issues) {
+            const RecOp* o = fb.op_of(is.op);
+            if (!o) continue;
+            n_dng += (o->op == "moe_ktq_down_gather");
+            n_dn  += (o->op == "moe_ktq_down");
+        }
+        CHECK_EQ(n_dng, 4);
+        CHECK_EQ(n_dn, 0);
+    }
+
+    /* 3. Dense qwen4_ktq with ktq.act.*=a8g128 declares MlpHcKTQ::aq_gu and steps cleanly at T=32. */
+    {
+        MetaVec dmv;
+        dmv.add("model_type", "qwen4");
+        dmv.add("hc_count", "4");
+        dmv.add("hc_lowrank", "256");
+        dmv.add("partial_rotary_factor", "0.25");
+        dmv.add("layer_types", "linear_attention full_attention");
+        dmv.add("linear_num_key_heads", "16");
+        dmv.add("linear_num_value_heads", "32");
+        dmv.add("linear_key_head_dim", "128");
+        dmv.add("linear_value_head_dim", "128");
+        dmv.add("linear_conv_kernel_dim", "4");
+        dmv.add("output_gate_type", "sigmoid");
+        dmv.add("indexer_n_heads", "4");
+        dmv.add("indexer_kv_heads", "1");
+        dmv.add("indexer_head_dim", "128");
+        dmv.add("indexer_budget", "2048");
+        dmv.add("indexer_compress_ratio", "4");
+        dmv.add("ktq.act.*", "a8g128");
+        const RadModelMeta dmeta = dmv.build("qwen4", /*n_layer=*/2, 2048, 16, 2, 256, 12288, 248320);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        REQUIRE_EQ(qwen4_ktq::declare(&fb, &dmeta, &ctx), RAD_OK);
+        CHECK(qwen4_ktq::g_model[0].layers[0].mlp.aq_gu.op != 0);
+        run_dummy_step(fb, 32, RAD_PHASE_PREFILL, 0, qwen4_ktq::step);
+    }
+
+    /* 4. draft.dflash_config.use_swa = 1 enables DFlash2 sliding window even without draft.use_sliding_window. */
+    {
+        MetaVec smv = mv;
+        smv.add("draft.architectures", "[\"DFlash2DraftModel\"]");
+        smv.add("draft.num_hidden_layers", "2");
+        smv.add("draft.head_dim", "128");
+        smv.add("draft.num_attention_heads", "16");
+        smv.add("draft.num_key_value_heads", "2");
+        smv.add("draft.intermediate_size", "6144");
+        smv.add("draft.rms_norm_eps", "1e-06");
+        smv.add("draft.rope_theta", "10000000");
+        smv.add("draft.vocab_size", "248320");
+        smv.add("draft.is_causal", "1");
+        smv.add("draft.sliding_window", "2048");
+        smv.add("draft.dflash_config.use_swa", "1");
+        smv.add("draft.dflash_config.target_layer_ids", "1 3");
+        smv.add("draft.dflash_config.block_size", "8");
+        smv.add("draft.dflash_config.mask_token_id", "248077");
+        smv.add("draft.dflash_config.selector_rank", "256");
+        smv.add("draft.dflash_config.selector_top_k", "16");
+        smv.add("draft.dflash_config.conv_kernel_size", "2");
+        smv.add("draft.dflash_config.conv_group_size", "16");
+        const RadModelMeta smeta = smv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, 7);
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &smeta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].df.cfg.window, 2048LL);
+    }
+
+    /* 5. Unsupported PLE ngram encoding (RAD_I8 affine) returns RAD_E_DTYPE cleanly. */
+    {
+        MetaVec pmv = mv;
+        pmv.add("ple_layers", "[2]");
+        pmv.add("ple_ngram_sizes", "[3]");
+        pmv.add("ple_vocab_size", "16384");
+        pmv.add("ple_embed_dim", "128");
+        const RadModelMeta pmeta = pmv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
+        RadBuilder fb;
+        fb.encs.push_back({ "blk.2.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 64) });
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &pmeta, &ctx), RAD_E_DTYPE);
+    }
+
+    /* 6. Negative slot_base and standalone shape_probe safety. */
+    {
+        qwen4moe_ktq::g_model[1] = qwen4moe_ktq::Model{};
+        RadBuilder fb_probe;
+        RadBuildCtx ctx_probe = make_ctx(0, 1, 0);
+        ctx_probe.slot_base = 1;
+        ctx_probe.shape_probe = 1;
+        ctx_probe.prefill_span = 1;
+        ctx_probe.prefill_span_pass_step = 1;
+        CHECK_EQ(qwen4moe_ktq::declare(&fb_probe, &meta, &ctx_probe), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[1].g.n_embd, 0LL);
+
+        RadBuilder fb_neg;
+        RadBuildCtx ctx_neg = make_ctx(0, 1, 0);
+        ctx_neg.slot_base = -1;
+        CHECK_EQ(qwen4moe_ktq::declare(&fb_neg, &meta, &ctx_neg), RAD_E_INVAL);
+
+        RadCtx rc_neg{};
+        rc_neg.slot_base = -1;
+        RadBatch b_empty{};
+        qwen4moe_ktq::step(&rc_neg, &b_empty);
+        CHECK(!rc_neg.step_fail.empty());
+        CHECK_EQ(qwen4moe_ktq::pass_key(&rc_neg, &b_empty, nullptr), 0ULL);
     }
 }
 

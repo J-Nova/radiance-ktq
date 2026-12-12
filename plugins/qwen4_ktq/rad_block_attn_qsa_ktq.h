@@ -521,8 +521,9 @@ inline void AttnQsaKTQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             issue_ktq_proj(c, op_vp, T, wt_v,  w.h.x, w.v,  aqi);
         }
     }
-    prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o,
-                    pf_o_weight(), T);
+    if (batch->phase == RAD_PHASE_DECODE)
+        prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o,
+                        pf_o_weight(), T);
 
     const bool fuse_ok       = T <= qk_rows && !rope_mixed(batch);
     const bool streamed      = kvb && kvb->stream;
