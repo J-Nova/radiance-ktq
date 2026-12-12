@@ -1,0 +1,23 @@
+# Nemotron-3.5-Embed-8B KTQ on 1x RDNA 4 with stock Radiance v2.9.0.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotron35-embed-8b-tp1.yaml
+#
+# Notes:
+#   - `nemotron35_embed_ktq.so` serves `/v1/embeddings` (see `nemotron35-rerank-8b-tp1.yaml` for `/v1/rerank`).
+#   - `embedding-placement: ram` pins the 1.0 GiB token table in host RAM; add `vision-tower-placement: ram`
+#     to also keep the BF16 Pixtral vision tower in host RAM (~6.2 GiB VRAM for k600).
+#   - Uses zero KV cache (whole-sequence bidirectional prefill only, max-model-len <= 32768).
+#   - Omit `server.kernels:` so stock Radiance auto-loads `ktqi` alongside stock libraries.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  nemotron35-embed-8b-ktq:
+    model: /path/to/nemotron-3.5-embed-8b-ktq.rad
+    tp: 1
+    max-model-len: 32768
+    max-num-batched-tokens: 8192
+    max-num-seqs: 16
+    embedding-placement: ram

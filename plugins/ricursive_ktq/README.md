@@ -2,7 +2,7 @@
 
 Output plugin: `architectures/ricursive_ktq.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
 
-KTQ architecture plugin (`mad` codebook) for `RicursiveForCausalLM` (`ricursiveAI/Ripple-65B-Preview`, Tier 4 WIP -> Tier 3) and its 5-layer `DFlash2DraftModel` drafter across TP1, TP2, and TP4. Registers `("ricursive", "ktq")` and legacy `("ricursive", "exl3")`.
+KTQ architecture plugin (`mad` codebook) for `RicursiveForCausalLM` (`ricursiveAI/Ripple-65B-Preview`, Tier 3 Good Support) and its 5-layer `DFlash2DraftModel` drafter across TP1, TP2, and TP4. Registers `("ricursive", "ktq")` and legacy `("ricursive", "exl3")`.
 
 ## Architecture
 
@@ -25,6 +25,13 @@ See [`examples/ripple-65b-tp2.yaml`](../../examples/ripple-65b-tp2.yaml). Load `
 server:
   kernels: "libr4d_ricursive,libr4d,libavx,ktqi,spechub"
 ```
+
+## Verified RDNA 4 Tier-3 Gate (`v2.9.0`, `m500` + DFlash2)
+
+Verified on unmodified stock `stilldeadcode/radiance:2.9.0` with `ripple-65b-preview-ktq-v1-m500-dflash2.rad` (`5.000 bpw`, `kv-cache-dtype: i8`, `tp-wire: exact`, `p2p: on`, `num-speculative-tokens: 15`):
+
+- **TP4 (4x 32 GiB RDNA 4, `max-model-len: 131072`, `max-num-seqs: 8`):** `10.29 GiB`/card static weights, `8.65 GiB`/card KV cache (100% worst-case backing for 8 full 131K sessions), `c=1` `84.9 tok/s`, `c=8` `205.6 tok/s`, cold non-repetitive prefill `1,800.8 tok/s` (`2K`) -> `1,689.2 tok/s` (`16K`) -> `1,477.9 tok/s` (`64K`), system role PASS, 64K 50%-depth needle PASS.
+- **TP2 (2x 32 GiB RDNA 4, `max-model-len: 32768`, `max-num-seqs: 8`):** `20.16 GiB`/card static weights, `5.12 GiB`/card KV cache (100% worst-case backing for 8 full 32K sessions), `c=1` `57.1 tok/s`, `c=8` `141.4 tok/s`, cold prefill `1,147.2 tok/s` (`2K`) -> `1,093.1 tok/s` (`16K`).
 
 ## Build and Test
 

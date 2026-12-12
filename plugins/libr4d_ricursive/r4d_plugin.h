@@ -30,9 +30,7 @@ int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*);
 /* DFlash2 4-tap grouped dynamic depthwise convolution (r4d_dflash_conv_t4_g16_bf16.hip). */
 int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream);
 
-/* Fused DFlash2 4-tap grouped depthwise conv kernels (r4d_dflash_conv_fused.hip). */
-int     r4d_rad_dflash_conv_had_quant_i8g(const RadArgs*, RadStream);
-int     r4d_rad_dflash_conv_add_rmsnorm(const RadArgs*, RadStream);
+/* Fused DFlash2 4-tap grouped depthwise conv + FP8 quant (r4d_dflash_conv_fused.hip). */
 int     r4d_rad_dflash_conv_quant_fp8(const RadArgs*, RadStream);
 
 /* Value-residual FP32 lerp blend (r4d_valres.hip). */
@@ -44,8 +42,6 @@ int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream);
 /* Shape hooks (r4d_shapes.cpp). */
 int     r4d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_dflash_conv(const RadParam*, int, int, RadOpdDesc*);
-int     r4d_shape_dflash_conv_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
-int     r4d_shape_dflash_conv_add_rmsnorm(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_dflash_conv_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_valres_lerp(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_swiglu_clamped(const RadParam*, int, int, RadOpdDesc*);

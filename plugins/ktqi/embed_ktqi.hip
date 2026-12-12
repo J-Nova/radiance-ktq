@@ -206,18 +206,25 @@ template <int CB>
 __global__ __launch_bounds__(256) void embed_ktqi_rows(EmbedKtqiCall c) {
     __shared__ Lds L;
     const int t = (int)threadIdx.x;
-    const long long mi = blockIdx.x;
+    /* Materialize architected ttmp workgroup IDs into plain SGPRs before chunk() so LLVM
+     * cannot schedule a ttmp read between v_cmp and v_cndmask (radisa ALU_WAIT_TTMP). */
+    int bx = (int)blockIdx.x;
+    int by = (int)blockIdx.y;
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("" : "+s"(bx), "+s"(by));
+#endif
+    const long long mi = bx;
     unsigned short* xr = c.x + mi * c.x_pitch;
     const long long id = c.tokens[mi];
     if (id < 0 || id >= c.n_vocab) {
-        if (blockIdx.y == 0)
+        if (by == 0)
             for (long long k = t; k < c.n_embd; k += 256) xr[k] = 0;
         return;
     }
     if (mi > 0 && first_of(c.tokens, mi, t, 256, &L.red) != mi) return;
     fill_lut<CB>(L, t);
     const long long n = embed_ktqi_row(id, c.n_vocab, c.r16);
-    for (int g = (int)blockIdx.y; g < (int)(c.n_embd / 128); g += (int)gridDim.y) chunk<CB>(c, L, n, g, xr, t);
+    for (int g = by; g < (int)(c.n_embd / 128); g += (int)gridDim.y) chunk<CB>(c, L, n, g, xr, t);
 }
 
 /* A repeated token's row (an id seen earlier in the batch): copied from its first occurrence after embed_ktqi_rows. */

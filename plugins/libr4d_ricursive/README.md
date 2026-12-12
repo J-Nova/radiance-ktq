@@ -6,9 +6,9 @@ Minimal RDNA 4 (`gfx12`) out-of-tree delta kernel plugin for Ricursive (`Ripple-
 
 ## Role
 
-Stock Radiance `v2.9.0` does not ship `head_dim = 128`, `gqa = 10` paged and sliding-window attention kernels, 4-tap `dflash_conv` kernels (including fused MXFP4/i8g/norm variants), or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
+Stock Radiance `v2.9.0` natively ships chained `dflash_conv_had_quant_i8g` and `dflash_conv_add_rmsnorm` for `taps` in `{2, 4}` in `libr4d.so`, but does not ship `head_dim = 128`, `gqa = 10` paged and sliding-window attention kernels, 4-tap `dflash_conv` or `dflash_conv_quant_fp8`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
 
-`libr4d_ricursive.so` exports **8 op schemas / 10 kernel rows** with level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`, chain cap `M <= 64`) and zero schema disagreements (`rad-schemas`: 0 disagree).
+`libr4d_ricursive.so` exports **6 op schemas / 8 kernel rows** with level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`, chain cap `M <= 64`) and zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Implemented Ops
 
@@ -17,8 +17,6 @@ Stock Radiance `v2.9.0` does not ship `head_dim = 128`, `gqa = 10` paged and sli
 | `attn_window_h128_gqa10_bf16kv`, `attn_window_h128_gqa10_i8kv` | `attn_paged` | `head_dim = 128`, `gqa = 10`, `block_size = 16`, BF16 query, BF16 and `i8` KV caches, `causal` in `{0, 1}`, `window >= 0` (`0`, `1024`, `4096`) with SWA interior fast path, ragged `cu_seqlens`, and split-KV decode. |
 | `attn_qrow_h128_gqa10_bf16kv`, `attn_qrow_h128_gqa10_i8kv` | `attn_paged_qrow` | Query-row paged attention variant for `head_dim = 128`, `gqa = 10` on BF16 and `i8` KV caches. |
 | `dflash_conv_t4_g16_bf16` | `dflash_conv` | 4-tap (`taps = 4`), `group_size = 16`, BF16 block-reset dynamic depthwise convolution for DFlash2. |
-| `dflash_conv_had_quant_i8g_t4_g16_bf16` | `dflash_conv_had_quant_i8g` | Fused 4-tap DFlash2 conv plus 128-wide Hadamard rotation and `i8g` activation quantization. |
-| `dflash_conv_add_rmsnorm_t4_g16_bf16` | `dflash_conv_add_rmsnorm` | Fused 4-tap DFlash2 conv plus residual add and RMSNorm. |
 | `dflash_conv_quant_fp8_t4_g16_bf16` | `dflash_conv_quant_fp8` | Fused 4-tap DFlash2 conv plus FP8 activation quantization. |
 | `valres_lerp_bf16` | `valres_lerp` | BF16 value-residual blend `lerp(valres, normed, sigmoid(lambda[0]))` accumulated in FP32 with round-to-nearest-even output. |
 | `swiglu_clamped_bf16` | `swiglu_clamped` | Chained (`M <= 64`) and vectorized (`vec8`) asymmetrically clamped SwiGLU (`silu(min(gate, limit)) * clamp(up, -limit, limit)`), eliminating 80 AQL chain breaks per decode step. |

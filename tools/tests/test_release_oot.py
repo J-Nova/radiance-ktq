@@ -266,6 +266,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 "architectures/gemma4_ktq.so",
                 "architectures/bailing_ktq.so",
                 "architectures/nemotronh_ktq.so",
+                "architectures/nemotron35_embed_ktq.so",
                 "architectures/hyv4flash.so",
                 "architectures/ricursive_ktq.so",
                 "architectures/deepseek41_ktq.so",
