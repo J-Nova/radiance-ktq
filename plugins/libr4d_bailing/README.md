@@ -6,7 +6,7 @@ RDNA 4 (`gfx1201`) out-of-tree BF16 WMMA kernel plugin for decompressed MLA pref
 
 ## Role
 
-Stock Radiance `v2.9.0` `libr4d.so` runs `mla_expand_paged` and `mla_expand_rows` with scalar FMA loops (`expand_kv`) plus a separate fill pass. `libr4d_bailing.so` replaces both ops at priority `250` with an LDS-staged `gfx1201` BF16 WMMA kernel that computes `K_nope[128]` and `V[128]` and fuses the `RoPE[64]` copy and zero-pad stores (`[192..255]` and `[384..511]`) into one launch.
+`libr4d_bailing.so` provides RDNA 4 (`gfx1201`) BF16 WMMA `mla_expand_paged` and `mla_expand_rows` kernels at priority `250` that compute `K_nope[128]` and `V[128]` and fuse the `RoPE[64]` copy and zero-pad stores (`[192..255]` and `[384..511]`) into one launch. On Radiance `v2.9.0`, stock `libr4d.so` also ships BF16 WMMA `mla_expand_paged` and `mla_expand_rows`, so `libr4d_bailing.so` is optional unless testing OOT Ling delta kernels.
 
 It exports **2 op schemas / 2 kernel rows**, matches the stock schemas with zero disagreements (`rad-schemas`: 0 disagree), and compiles with zero register spills, zero private scratch, and zero waterfall loops.
 
@@ -21,11 +21,11 @@ Both ops are prefill-only (`rad_kernel_chain == 0`) and stateless (`rad_kernel_c
 
 ## Usage
 
-Load `libr4d_bailing` ahead of stock `libr4d`, `libavx`, `ktqi`, and `spechub`:
+Load `libr4d_bailing` ahead of stock `libr4d`, `libgeneric`, `libavx`, `ktqi`, and `spechub`:
 
 ```yaml
 server:
-  kernels: "libr4d_bailing,libr4d,libavx,ktqi,spechub"
+  kernels: "libr4d_bailing,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
 ## Build and Test

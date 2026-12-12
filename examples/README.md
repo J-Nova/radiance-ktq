@@ -37,4 +37,4 @@ Only models that need an OOT delta kernel plugin (`libr4d_hy4flash`, `libr4d_ric
 
 Notes:
 - For Qwen4 PLE in Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host RAM and `io_uring` work cleanly.
-- Stock Radiance `v2.9.0` natively handles Hy4 vision and Jinja `str.format()`. [`hy4-chat-template.jinja`](hy4-chat-template.jinja) stays only as a legacy fallback.
+- Stock Radiance `v2.9.0` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.

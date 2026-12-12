@@ -148,34 +148,4 @@ if(R4D_BUILD_HIP)
     set_tests_properties(libr4d_hy4flash_gpu_test PROPERTIES
       LABELS "gpu" RESOURCE_LOCK card TIMEOUT 300)
   endif()
-
-  set(R4D_OVERRIDE_UNITS "" CACHE STRING
-      "units of libr4d_hy4flash (as in R4D_UNITS, ';'-separated) to build as an override")
-  set(R4D_OVERRIDE_BASE "" CACHE FILEPATH
-      "the libr4d_hy4flash.so the override is built over; empty for this tree's")
-  if(R4D_OVERRIDE_UNITS)
-    set(R4D_UNIT_NAMES "")
-    foreach(u ${R4D_UNITS})
-      string(REGEX REPLACE "\\|.*$" "" unit "${u}")
-      list(APPEND R4D_UNIT_NAMES ${unit})
-    endforeach()
-    set(R4D_OVERRIDE_SRC "")
-    foreach(unit ${R4D_OVERRIDE_UNITS})
-      string(REGEX REPLACE "\\.hip$" "" unit "${unit}")
-      if(NOT unit IN_LIST R4D_UNIT_NAMES)
-        message(FATAL_ERROR "R4D_OVERRIDE_UNITS names '${unit}', which is not a unit of libr4d_hy4flash")
-      endif()
-      list(APPEND R4D_OVERRIDE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/${unit}.hip")
-    endforeach()
-    set(R4D_OVERRIDE_OVER libr4d_hy4flash)
-    if(R4D_OVERRIDE_BASE)
-      set(R4D_OVERRIDE_OVER "${R4D_OVERRIDE_BASE}")
-    endif()
-    rad_add_kernel_override(libr4d_hy4flash_override BASE ${R4D_OVERRIDE_OVER}
-      HIP_SOURCES ${R4D_OVERRIDE_SRC}
-      GPU_TARGETS ${R4D_GPU_TARGETS}
-      INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
-      CUID_NAME   libr4d_hy4flash)
-    set_target_properties(libr4d_hy4flash_override PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
-  endif()
 endif()

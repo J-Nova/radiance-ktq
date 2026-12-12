@@ -1375,8 +1375,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (da && std::strstr(da, "LiLiCorr")) {
             if (ctx->draft_coupling != 0) {
                 fprintf(stderr, "radiance: nemotronh_ktq: --draft-coupling on is unsupported; "
-                                "LiLiCorr lattice correlator has no coupled walk in Radiance "
-                                "v2.6.0\n");
+                                "LiLiCorr lattice correlator has no coupled walk in stock "
+                                "Radiance\n");
                 return RAD_E_UNSUPPORTED;
             }
             const char* tids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",
