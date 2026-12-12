@@ -139,6 +139,7 @@ for rel in \
   architectures/gemma4_ktq.so \
   architectures/bailing_ktq.so \
   architectures/nemotronh_ktq.so \
+  architectures/nemotron35_embed_ktq.so \
   architectures/hyv4flash.so \
   architectures/ricursive_ktq.so \
   architectures/deepseek41_ktq.so; do
@@ -268,7 +269,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -282,6 +283,7 @@ else
       -DKTQ_BUILD_BAILING=OFF \
       -DKTQ_BUILD_BAILING_KERNELS=OFF \
       -DKTQ_BUILD_NEMOTRONH=OFF \
+      -DKTQ_BUILD_NEMOTRON35_EMBED=OFF \
       -DKTQ_BUILD_HY4=OFF \
       -DKTQ_BUILD_RICURSIVE=OFF \
       -DKTQ_BUILD_QWEN4=OFF \

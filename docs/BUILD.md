@@ -168,6 +168,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_BAILING` | `ON` | Build `plugins/bailing_ktq` (`bailing_ktq.so`) |
 | `KTQ_BUILD_BAILING_KERNELS` | `${KTQ_BUILD_HIP}` | Build `plugins/libr4d_bailing` (`libr4d_bailing.so`) |
 | `KTQ_BUILD_NEMOTRONH` | `ON` | Build `plugins/nemotronh_ktq` (`nemotronh_ktq.so`) |
+| `KTQ_BUILD_NEMOTRON35_EMBED` | `ON` | Build `plugins/nemotron35_embed_ktq` (`nemotron35_embed_ktq.so`) |
 | `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` (`hyv4flash.so`) and `plugins/libr4d_hy4flash` (`libr4d_hy4flash.so`) |
 | `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` (`ricursive_ktq.so`) and `plugins/libr4d_ricursive` (`libr4d_ricursive.so`) |
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) |

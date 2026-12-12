@@ -20,6 +20,7 @@ HOST_PLUGINS = [
     "architectures/gemma4_ktq.so",
     "architectures/bailing_ktq.so",
     "architectures/nemotronh_ktq.so",
+    "architectures/nemotron35_embed_ktq.so",
     "architectures/hyv4flash.so",
     "architectures/ricursive_ktq.so",
     "architectures/deepseek41_ktq.so",
@@ -170,7 +171,7 @@ echo "rad-info stub OK"
         self.assertEqual(len(configures), 1, configures)
         self.assertNotIn("COMPILER_LAUNCHER", configures[0])
 
-    def test_full_mode_runs_all_12_isolated_builds_with_ccache(self) -> None:
+    def test_full_mode_runs_all_13_isolated_builds_with_ccache(self) -> None:
         res, logs = self._run_verify(
             ["{PREFIX}", "{WORK}", "-DKTQ_BUILD_HIP=OFF"],
             with_ccache=True,
@@ -178,8 +179,8 @@ echo "rad-info stub OK"
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         configures = [l for l in logs if l.startswith("CMAKE:-S ")]
-        # 1 full build + 12 isolated per-plugin builds.
-        self.assertEqual(len(configures), 13, configures)
+        # 1 full build + 13 isolated per-plugin builds.
+        self.assertEqual(len(configures), 14, configures)
         for cfg in configures:
             self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", cfg)
             self.assertIn("-DCMAKE_HIP_COMPILER_LAUNCHER=", cfg)
