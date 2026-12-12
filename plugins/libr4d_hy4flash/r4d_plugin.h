@@ -213,14 +213,9 @@ int  r4d_rad_ar_ln_init(const RadParam*, int, int rank, int world, void** out);
 int  r4d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** out);
 /* ar_gather_hc_write at four ranks, exact wire only, on an instance from the same init. */
 
-/* -- GEMM (r4d_gemm_*.hip) -- */
-/* M2XFP4 (the paper's weight-side Sg-EM): the same GEMM bands at the m2xfp4 encoding, one meta
- * plane more (r4d_layout.cpp, m2xfp4). */
-int r4d_rad_rowtopk         (const RadArgs*, RadStream);
+/* -- top-k (r4d_rowtopk_bf16.hip) -- */
 int r4d_rad_cast_rowtopk    (const RadArgs*, RadStream);
 int64_t r4d_rad_rowtopk_scratch(const RadArgs*);
-int r4d_rad_rowtopk_merge   (const RadArgs*, RadStream);
-int r4d_rad_logit_rerank_i8 (const RadArgs*, RadStream);
 
 /* -- the routed mixture of experts (r4d_moe.hip) --
  *
@@ -243,21 +238,8 @@ int r4d_rad_logit_rerank_i8 (const RadArgs*, RadStream);
 /* `moe_gemm` at bf16: one weight table of the checkpoint's row-major planes, no scales. Same
  * grouping and three forms; its scratch hook sizes the same run map. */
 
-/* -- quantisation, norms and the fusions (r4d_*quant*.hip, r4d_qk_norm_rope_gate.hip) -- */
+/* -- quantisation, norms and the fusions (r4d_*quant*.hip) -- */
 int r4d_rad_add_rmsnorm           (const RadArgs*, RadStream);
-
-/* -- block-scaled fp8, and the device sampler (r4d_gemm_fp8*.hip / r4d_fp8_layout.cpp) --
- *
- * These return a negative code instead of throwing, unlike the rest of libr4d's GEMMs, so their
- * shims carry no R4D_TRY. */
-/* `gemm_nt_q_short`: the narrow row with the short-prompt split rule (narrow_ksplit). */
-/* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r4d_logits_vocab.hip). */
-int r4d_rad_logit_rerank_iqr(const RadArgs*, RadStream);
-/* Container-form int8 GEMM (row-major codes and per-row scales), selected by w_rb 1. */
-/* The IQR weights, decoded from their codes where they are read (r4d_gemm_iqr.hip). */
-/* `gemm_nt_q_dual`: two IQR weights of one activation in one launch -- the two launches' blocks in
- * one grid, each part's the blocks of its own launch (K-02: q_nope and q_rope at a decode step). */
-/* The routed experts as IQR weights, a run's rows against each decoded tile (r4d_moe_iqr.hip). */
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream);

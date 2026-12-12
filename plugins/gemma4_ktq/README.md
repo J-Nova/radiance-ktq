@@ -34,12 +34,9 @@ KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. 
 ```bash
 cmake -S . -B build-gemma4-ktq -G Ninja \
   -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
-  -DKTQ_BUILD_HIP=OFF -DKTQ_BUILD_KERNELS=OFF -DKTQ_BUILD_QUANT=OFF -DKTQ_BUILD_QWEN4=OFF \
-  -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF -DKTQ_BUILD_QWEN35=OFF -DKTQ_BUILD_BAILING=OFF \
-  -DKTQ_BUILD_BAILING_KERNELS=OFF -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_HY4=OFF \
-  -DKTQ_BUILD_RICURSIVE=OFF -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_GEMMA4=ON
-cmake --build build-gemma4-ktq -j
-ctest --test-dir build-gemma4-ktq -L host --output-on-failure
+  -DKTQ_BUILD_HIP=OFF
+cmake --build build-gemma4-ktq --target gemma4_ktq gemma4_ktq_test gemma4_ktq_embed_test gemma4_ktq_claim_test -j
+ctest --test-dir build-gemma4-ktq -R '^gemma4_ktq' -L host --output-on-failure
 ```
 
 The host suite runs:

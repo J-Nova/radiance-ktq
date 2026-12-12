@@ -15,7 +15,7 @@ Stock Radiance `v2.9.0` `libr4d.so`, `libgeneric.so`, and `libavx.so` natively s
 - Fused MLA latent row front: `mla_row_norm_rope_store_bf16`
 - Fused MoE gather plus rotated i8g quantizer: `moe_gather_inv_i8g`
 - Fused cast plus row top-k: `cast_rowtopk_f32`
-- Engram dequant, small-group FP8 quant (`36 <= group <= 124`), and rotated FP8 quant: `dequant_fp8_bf16`, `quant_act_fp8_grp`, `had_quant_act_fp8`
+- Engram dequant, small-group FP8 quant (`4 <= group <= 124`, `group != 32`), and rotated FP8 quant: `dequant_fp8_bf16`, `quant_act_fp8_grp`, `had_quant_act_fp8`
 - 2-rank and 4-rank P2P and host-mailbox AR iHC junctions: `ar_rmsnorm_ihc_junction*`
 
 ## Usage
