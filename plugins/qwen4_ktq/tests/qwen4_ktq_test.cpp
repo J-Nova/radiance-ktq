@@ -4894,7 +4894,10 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_LINT(fb, &rc32);
     }
 
-    /* 2. TP2 and TP4 T = 128 prefill issue moe_ktq_down_gather into moe_out before all_reduce. */
+    /* 2. TP2 and TP4 prefill T = 256 (above ar_gather_hc_write's 128-row fold band) issue
+     *    moe_ktq_down_gather into moe_out before all_reduce and pass lint_step (verifying hc_inj
+     *    and hc_inj2 never alias last-layer attention/MLP buffers on TP4). At TP2 T = 128,
+     *    ar_gather_hc_write takes precedence (n_dng == 0). */
     for (int world : {2, 4}) {
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, world, 0);
@@ -4903,7 +4906,7 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         const auto& m = qwen4moe_ktq::g_model[0];
         CHECK(m.layers[0].mlp.op_dn_gather != 0);
         CHECK(!m.layers[0].mlp.dng_writes_hc());
-        const RadCtx rc = run_step_ctx(fb, world, 128, RAD_PHASE_PREFILL);
+        const RadCtx rc = run_step_ctx(fb, world, 256, RAD_PHASE_PREFILL);
         CHECK(rc.step_fail.empty());
         CHECK_LINT(fb, &rc);
         int n_dng = 0, n_dn = 0;
@@ -4915,6 +4918,12 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         }
         CHECK_EQ(n_dng, 4);
         CHECK_EQ(n_dn, 0);
+
+        if (world == 2) {
+            const RadCtx rc128 = run_step_ctx(fb, 2, 128, RAD_PHASE_PREFILL);
+            CHECK(rc128.step_fail.empty());
+            CHECK_LINT(fb, &rc128);
+        }
     }
 
     /* 3. Dense qwen4_ktq with ktq.act.*=a8g128 declares MlpHcKTQ::aq_gu and steps cleanly at T=32. */
@@ -4977,13 +4986,17 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
     /* 5. Unsupported PLE ngram encoding (RAD_I8 affine) returns RAD_E_DTYPE cleanly. */
     {
         MetaVec pmv = mv;
-        pmv.add("ple_layers", "[2]");
-        pmv.add("ple_ngram_sizes", "[3]");
-        pmv.add("ple_vocab_size", "16384");
-        pmv.add("ple_embed_dim", "128");
+        pmv.add("ple_layer_ids", "[2]");
+        pmv.add("ple_embed_dim", "2048");
+        pmv.add("ple_conv_kernel_size", "4");
+        pmv.add("ngram_size", "3");
+        pmv.add("heads_per_ngram", "8");
+        pmv.add("ngram_vocab_size_base", "1024");
+        pmv.add("make_ngram_vocab_size_divisible_by", "128");
+        pmv.add("split_ngram_parts", "4");
         const RadModelMeta pmeta = pmv.build("qwen4moe", 4, 2048, 16, 2, 256, 512, 248320);
         RadBuilder fb;
-        fb.encs.push_back({ "blk.2.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 64) });
+        fb.encs.push_back({ "blk.1.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 64) });
         RadBuildCtx ctx = make_ctx(0, 1, 0);
         CHECK_EQ(qwen4moe_ktq::declare(&fb, &pmeta, &ctx), RAD_E_DTYPE);
     }

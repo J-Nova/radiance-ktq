@@ -1602,6 +1602,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               ? g.n_vocab_all : g.n_vocab;
     m.b_logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, lcols});
     if (!m.b_h || !m.a_x.x || !m.b_inj || !m.b_inj2 || !m.b_logits) return RAD_E_INVAL;
+    /* hc_inj and hc_inj2 stay live across each sub-block (attn/GDN/QSA and MLP/MoE) even when
+     * hc_mix / hc_ffn are declared ahead of the sub-block without a trailing hc_write_read
+     * (such as TP4 or HIP=OFF). Mark both concurrent so transient sub-block buffers never alias them. */
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
+    RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     /* ---- DFlash2 trunk taps and optional PP packed relay buffer (declared before layers). */
