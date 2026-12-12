@@ -536,7 +536,7 @@ static void test_cohorts() {
     RNG = 0xC040875Aull;
     const int64_t W = 128, D = 256, ne0 = 4, ne1 = 4, ne = ne0 + ne1, k = 3, ntok = 6;
     const int m0 = 64, m1 = 40;
-    const Routing rt = make_routing(n_tok_or(ntok), k, ne, 1, 0, 24, 3);
+    const Routing rt = make_routing(ntok, k, ne, 1, 0, 24, 3);
     Case c0{}, c1{};
     c0.m = m0; c0.W = W; c0.D = D; c0.a_bf16 = true; ktqi_rate_str(m0, c0.rate);
     c1.m = m1; c1.W = W; c1.D = D; c1.a_bf16 = true; ktqi_rate_str(m1, c1.rate);
