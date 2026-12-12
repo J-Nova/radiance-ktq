@@ -5,7 +5,7 @@
 #
 # Takes ONE unified model YAML, renders Stage 0 (port 8080) and Stage 1 (port 8081)
 # copies in a temporary directory, starts Stage 0, waits for Stage 0 /health, starts
-# Stage 1, and fronts both with tools/pp2_proxy.py on port 8000.
+# Stage 1, waits for Stage 1 /health, and fronts both with tools/pp2_proxy.py on port 8000.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -18,6 +18,7 @@ PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 SHM_PATH="${RADIANCE_PIPE_SHM:-/dev/shm/radiance-pipe}"
 RING="${RADIANCE_PIPE_RING:-4}"
+HEALTH_TIMEOUT="${PP2_HEALTH_TIMEOUT:-240}"
 DRY_RUN=0
 
 usage() {
@@ -132,9 +133,39 @@ cleanup() {
     kill "$p" 2>/dev/null || true
   done
   wait 2>/dev/null || true
+  rm -f "$SHM_PATH" "${SHM_PATH}.tok"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
+
+wait_stage_health() {
+  local stage_name="$1"
+  local stage_pid="$2"
+  local stage_port="$3"
+  local healthy=0
+  echo "Waiting for ${stage_name} /health..."
+  for _ in $(seq 1 "$HEALTH_TIMEOUT"); do
+    if curl -fsS "http://127.0.0.1:${stage_port}/health" >/dev/null 2>&1; then
+      healthy=1
+      break
+    fi
+    if ! kill -0 "$stage_pid" 2>/dev/null; then
+      echo "ERROR: ${stage_name} exited before becoming healthy" >&2
+      exit 1
+    fi
+    if [ "${#PIDS[@]}" -gt 1 ] && ! kill -0 "${PIDS[0]}" 2>/dev/null; then
+      echo "ERROR: Stage 0 exited while waiting for ${stage_name} /health" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  if [ "$healthy" -ne 1 ]; then
+    echo "ERROR: timed out after ${HEALTH_TIMEOUT}s waiting for ${stage_name} /health on 127.0.0.1:${stage_port}" >&2
+    exit 1
+  fi
+}
+
+rm -f "$SHM_PATH" "${SHM_PATH}.tok"
 
 echo "Starting Stage 0 (0/2) on GPUs $STAGE0_GPUS (127.0.0.1:$STAGE0_PORT)..."
 ROCR_VISIBLE_DEVICES="$STAGE0_GPUS" \
@@ -145,17 +176,7 @@ RADIANCE_PIPE_RING="$RING" \
   "$RADIANCE_BIN" --config "$S0_CFG" &
 PIDS+=($!)
 
-echo "Waiting for Stage 0 /health..."
-for _ in $(seq 1 240); do
-  if curl -fsS "http://127.0.0.1:${STAGE0_PORT}/health" >/dev/null 2>&1; then
-    break
-  fi
-  if ! kill -0 "${PIDS[0]}" 2>/dev/null; then
-    echo "ERROR: Stage 0 exited before becoming healthy" >&2
-    exit 1
-  fi
-  sleep 1
-done
+wait_stage_health "Stage 0" "${PIDS[0]}" "$STAGE0_PORT"
 
 echo "Starting Stage 1 (1/2) on GPUs $STAGE1_GPUS (127.0.0.1:$STAGE1_PORT)..."
 ROCR_VISIBLE_DEVICES="$STAGE1_GPUS" \
@@ -165,6 +186,8 @@ RADIANCE_PIPE_SHM="$SHM_PATH" \
 RADIANCE_PIPE_RING="$RING" \
   "$RADIANCE_BIN" --config "$S1_CFG" &
 PIDS+=($!)
+
+wait_stage_health "Stage 1" "${PIDS[1]}" "$STAGE1_PORT"
 
 echo "Starting dual-stage proxy on http://${PROXY_HOST}:${PROXY_PORT}..."
 python3 -B "$SRC/tools/pp2_proxy.py" \

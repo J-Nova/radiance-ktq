@@ -116,17 +116,15 @@ def _probe_stage_health(target: StageTarget, timeout: float = 5.0) -> tuple[bool
 
 
 def _drain_stage0(
+    conn: HTTPConnection,
     target: StageTarget,
     method: str,
     path: str,
     headers: dict[str, str],
     body: bytes,
-    timeout: float,
     result_box: dict,
 ) -> None:
-    conn: HTTPConnection | None = None
     try:
-        conn = target.connect(timeout=timeout)
         conn.request(method, target.full_path(path), body=body, headers=headers)
         resp = conn.getresponse()
         while True:
@@ -137,8 +135,7 @@ def _drain_stage0(
     except Exception as exc:  # noqa: BLE001
         result_box["error"] = str(exc)
     finally:
-        if conn is not None:
-            conn.close()
+        conn.close()
 
 
 class PP2ProxyServer(ThreadingHTTPServer):
@@ -236,19 +233,38 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
         headers["Content-Length"] = str(len(body))
         headers["Connection"] = "close"
 
+        # Establish TCP connections to Stage 1 and Stage 0 before sending the
+        # request to either stage so an unreachable Stage 1 immediately returns
+        # HTTP 502 without admitting the request into Stage 0's 60s PipeTokens wait.
+        conn1: HTTPConnection | None = None
+        conn0: HTTPConnection | None = None
+        try:
+            conn1 = srv.stage1.connect(timeout=srv.stage_timeout)
+            conn1.connect()
+            conn0 = srv.stage0.connect(timeout=srv.stage_timeout)
+            conn0.connect()
+        except Exception as exc:  # noqa: BLE001
+            if conn0 is not None:
+                conn0.close()
+            if conn1 is not None:
+                conn1.close()
+            self._send_json(
+                502,
+                {"error": {"message": f"upstream stage connect error: {exc}", "type": "proxy_error"}},
+            )
+            return
+
         s0_result: dict = {}
         t0 = threading.Thread(
             target=_drain_stage0,
-            args=(srv.stage0, method, self.path, dict(headers), body, srv.stage_timeout, s0_result),
+            args=(conn0, srv.stage0, method, self.path, dict(headers), body, s0_result),
             daemon=True,
         )
         t0.start()
 
-        conn1: HTTPConnection | None = None
         headers_sent = False
         client_open = True
         try:
-            conn1 = srv.stage1.connect(timeout=srv.stage_timeout)
             conn1.request(method, srv.stage1.full_path(self.path), body=body, headers=headers)
             resp1 = conn1.getresponse()
             ctype = (resp1.getheader("Content-Type") or "").lower()

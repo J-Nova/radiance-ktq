@@ -246,6 +246,66 @@ class TestPp2Proxy(unittest.TestCase):
             data2 = json.loads(resp2.read().decode("utf-8"))
             self.assertEqual(data2["echo"], "after-hangup")
 
+    def test_unreachable_stage_returns_502_without_admitting_peer_stage(self) -> None:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+
+        # Stage 1 unreachable: proxy must return 502 immediately without sending POST to Stage 0.
+        proxy_s1_down = pp2_proxy.PP2ProxyServer(
+            ("127.0.0.1", 0),
+            pp2_proxy.StageTarget(f"http://127.0.0.1:{self.s0.server_port}"),
+            pp2_proxy.StageTarget(f"http://127.0.0.1:{dead_port}"),
+            timeout=2.0,
+            backlog=128,
+        )
+        th1 = threading.Thread(target=proxy_s1_down.serve_forever, daemon=True)
+        th1.start()
+        try:
+            payload = json.dumps({"prompt": "s1-down", "stream": False}).encode("utf-8")
+            req = Request(
+                f"http://127.0.0.1:{proxy_s1_down.server_port}/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 502)
+            err_body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertEqual(err_body["error"]["type"], "proxy_error")
+            self.assertEqual(len(self.s0_log), 0)
+        finally:
+            proxy_s1_down.shutdown()
+            proxy_s1_down.server_close()
+
+        # Stage 0 unreachable: proxy must return 502 immediately without sending POST to Stage 1.
+        proxy_s0_down = pp2_proxy.PP2ProxyServer(
+            ("127.0.0.1", 0),
+            pp2_proxy.StageTarget(f"http://127.0.0.1:{dead_port}"),
+            pp2_proxy.StageTarget(f"http://127.0.0.1:{self.s1.server_port}"),
+            timeout=2.0,
+            backlog=128,
+        )
+        th0 = threading.Thread(target=proxy_s0_down.serve_forever, daemon=True)
+        th0.start()
+        try:
+            payload = json.dumps({"prompt": "s0-down", "stream": False}).encode("utf-8")
+            req = Request(
+                f"http://127.0.0.1:{proxy_s0_down.server_port}/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 502)
+            self.assertEqual(len(self.s1_log), 0)
+        finally:
+            proxy_s0_down.shutdown()
+            proxy_s0_down.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
