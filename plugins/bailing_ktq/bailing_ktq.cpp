@@ -1195,6 +1195,7 @@ struct Model {
     /* Vision tower (LingSante-3.1-air-VL) */
     bool media = false;
     BailingVisionTower vit{};
+    rad::ktq::PipePassthroughEncoder pipe_vis{};
     MediaRows mrows{};
 
     /* Vocabulary edges */
@@ -1323,10 +1324,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "activate core PipeTokens (use s/S, e.g. 0/2 or 1/2, for two-process serving)",
                      (long long)m.pipe_cfg.layer_lo, (long long)m.pipe_cfg.layer_hi);
         }
-        if (m.pipe_cfg.pipe_active() && !m.pipe_cfg.is_first_stage() && ctx->max_enc_patches > 0) {
-            rad_note(b, "bailing_ktq: pipeline stage %d skips vision tower (text-only PP; set "
-                        "mm-max-patches: 0 on stage 1)", m.pipe_cfg.stage);
-        }
         if (m.pipe_cfg.pipe_active() && ctx->max_spec > 16) {
             rad_note(b, "PP2xTP2: max_spec %d exceeds PipeTokens::kDraft (16); set "
                         "num-speculative-tokens <= 15 on patched pp2xtp2 core", ctx->max_spec);
@@ -1417,11 +1414,53 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* Vision tower (LingSante-3.1-air-VL): declares qwen3_moe_vit + linear_proj when
      * disable_merger_proj is true (or standard VisionTower when out_hidden_size == E) if the
-     * container carries the BF16 vision weights. Only stage 0 (or solo) declares encoders. */
+     * container carries the BF16 vision weights. Stage 0 (or solo) runs the real tower; stage 1
+     * registers a zero-weight passthrough encoder with the same weight-presence gate so both
+     * stages agree on media support and placeholder expansion. */
     if (m.pipe_cfg.is_first_stage() && BailingVisionTower::present(meta) && ctx->max_enc_patches > 0) {
         RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, E, (int)s.n_layer + 64,
                                    /*gate_weights*/ true));
         m.media = m.vit.on;
+    } else if (m.pipe_cfg.pipe_active() && !m.pipe_cfg.is_first_stage() &&
+               BailingVisionTower::present(meta) && ctx->max_enc_patches > 0) {
+        const bool disable_merger =
+            rad_meta_geti(meta, "vision_config.disable_merger_proj", 0) != 0;
+        bool has_tower = true;
+        if (!disable_merger) {
+            const int64_t vit_out = rad_meta_geti(meta, "vision_config.out_hidden_size", 0);
+            if (vit_out > 0 && vit_out != E) has_tower = false;
+        }
+        if (has_tower) {
+            if (map_copy(b, nm.f("v.patch.weight"),
+                         nm.ckpt("model.visual.patch_embed.proj.weight")) < 0)
+                return RAD_E_INVAL;
+            RadEncoding enc_patch{};
+            if (rad_weight_encoding(b, nm.f("v.patch.weight"), &enc_patch, nullptr, nullptr) != RAD_OK)
+                has_tower = false;
+            if (has_tower && disable_merger) {
+                if (map_copy(b, nm.f("v.linear_proj.0.weight"),
+                             nm.ckpt("linear_proj.0.weight")) < 0)
+                    return RAD_E_INVAL;
+                RadEncoding enc_proj{};
+                if (rad_weight_encoding(b, nm.f("v.linear_proj.0.weight"), &enc_proj, nullptr, nullptr) != RAD_OK)
+                    has_tower = false;
+            }
+        }
+        if (has_tower) {
+            const int64_t chans    = rad_meta_geti(meta, "vision_config.in_channels", 3);
+            const int64_t temporal = rad_meta_geti(meta, "vision_config.temporal_patch_size", 0);
+            const int64_t patch    = rad_meta_geti(meta, "vision_config.patch_size", 0);
+            const int64_t merge    = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+            if (chans <= 0 || temporal <= 0 || patch <= 0 || merge <= 0 ||
+                merge > INT64_MAX / merge || patch > INT64_MAX / patch ||
+                temporal > INT64_MAX / (patch * patch) ||
+                chans > INT64_MAX / (temporal * patch * patch))
+                return RAD_E_INVAL;
+            RAD_ARCH_TRY(m.pipe_vis.declare(
+                b, ctx, RAD_MM_IMAGE | RAD_MM_VIDEO, chans * temporal * patch * patch,
+                merge * merge, E, /*bidirectional=*/0,
+                "pipe.vis.out", "pipe_vision_passthrough"));
+        }
     }
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, E, m.b_x));
 
@@ -2082,6 +2121,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t hi = m.pipe_cfg.layer_hi;
 
     if (batch->enc) {
+        if (m.pipe_vis.on) {
+            m.pipe_vis.step(c, batch);
+            return;
+        }
         if (!m.media) {
             rad_step_fail(c, "bailing_ktq: vision encoder pass requested, but no compatible "
                              "vision tower is declared");

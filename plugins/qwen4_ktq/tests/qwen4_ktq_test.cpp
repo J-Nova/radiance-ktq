@@ -4311,20 +4311,65 @@ TEST(qwen4exp_pp2xtp2_packed_taps_and_guards) {
         CHECK(saw_note);
     }
 
-    /* 4. Stage 1 with max_enc_patches > 0 emits rad_note and skips vit. */
+    /* 4. Stage 1 with vision_config + max_enc_patches > 0 registers zero-weight passthrough
+     * encoder (no v.* weights, 0-op encoder step); max_enc_patches == 0 declares no encoder. */
     g_stage.set("1/2");
     {
+        MetaVec mv_vl = mv;
+        mv_vl.add("vision_config.depth", "2");
+        mv_vl.add("vision_config.hidden_size", "1152");
+        mv_vl.add("vision_config.num_heads", "16");
+        mv_vl.add("vision_config.intermediate_size", "4304");
+        mv_vl.add("vision_config.patch_size", "16");
+        mv_vl.add("vision_config.temporal_patch_size", "2");
+        mv_vl.add("vision_config.in_channels", "3");
+        mv_vl.add("vision_config.spatial_merge_size", "2");
+        mv_vl.add("vision_config.out_hidden_size", "2048");
+        mv_vl.add("vision_config.num_position_embeddings", "2304");
+        mv_vl.add("vision_config.hidden_act", "gelu_pytorch_tanh");
+        const RadModelMeta meta_vl = mv_vl.build("qwen4exp", /*n_layer=*/8, 2048, 16, 2, 256, 512);
+
+        const std::string shm_mm = radtest::tmp_path("qwen4_pp_stage1_mm.bin");
+        ::unlink(shm_mm.c_str());
+        g_shm.set(shm_mm.c_str());
         RadBuilder fb;
         fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
         RadBuildCtx ctx = make_ctx(0, 2, 7);
-        ctx.shape_probe = 1;
         ctx.max_enc_patches = 16;
-        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
-        CHECK(fb.encoder_name.empty());
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta_vl, &ctx), RAD_OK);
+        CHECK_EQ(fb.encoder_name, std::string("pipe_vision_passthrough"));
+        CHECK(!qwen4exp_ktq::g_model[0].media);
+        CHECK(qwen4exp_ktq::g_model[0].pipe_vis.on);
+        for (const auto& w : fb.weights) CHECK(w.name.rfind("v.", 0) != 0);
         bool saw_note = false;
         for (const auto& n : fb.notes)
-            if (n.find("mm-max-patches") != std::string::npos) saw_note = true;
+            if (n.find("passthrough vision encoder") != std::string::npos) saw_note = true;
         CHECK(saw_note);
+
+        RadBatch eb{};
+        eb.enc = RAD_MM_IMAGE;
+        eb.enc_n_patch = 16;
+        eb.enc_n_seg = 1;
+        RadCtx rc_enc{};
+        rc_enc.b = &fb;
+        rc_enc.rank = 0;
+        rc_enc.world = 2;
+        rc_enc.batch = &eb;
+        qwen4exp_ktq::step(&rc_enc, &eb);
+        CHECK(rc_enc.step_fail.empty());
+        CHECK(rc_enc.issues.empty());
+        qwen4exp_ktq::g_model[0] = qwen4exp_ktq::Model{};
+        ::unlink(shm_mm.c_str());
+
+        /* Text-only Stage 1 (max_enc_patches == 0) declares no encoder. */
+        RadBuilder fb_txt;
+        fb_txt.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
+        RadBuildCtx ctx_txt = make_ctx(0, 2, 7);
+        ctx_txt.shape_probe = 1;
+        ctx_txt.max_enc_patches = 0;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb_txt, &meta_vl, &ctx_txt), RAD_OK);
+        CHECK(fb_txt.encoder_name.empty());
+        CHECK(!qwen4exp_ktq::g_model[0].pipe_vis.on);
     }
 
     /* 5. Packed Stage-0 taps round-trip (b_h + 1 Stage-0 tap = 5 * 2048 bf16 cols). */

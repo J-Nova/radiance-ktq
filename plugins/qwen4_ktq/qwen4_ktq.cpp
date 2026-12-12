@@ -335,6 +335,7 @@ struct Model {
     HyperConn             mixer{};
     MediaRows             mrows{};
     VisionTower           vit{};
+    rad::ktq::PipePassthroughEncoder pipe_vis{};
 #if QWEN4_KTQ_DENSE
     MtpHcDenseKTQ        mtp{};
 #else
@@ -998,11 +999,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             rad_note(b, "%s: RADIANCE_PIPE_STAGE range syntax [%lld, %lld) does not activate "
                         "core PipeTokens (use s/S, e.g. 0/2 or 1/2, for two-process serving)",
                      QWEN4_KTQ_ARCH_ID, (long long)m.pipe.layer_lo, (long long)m.pipe.layer_hi);
-        }
-        if (m.pipe.pipe_active() && !m.pipe.is_first_stage() && ctx->max_enc_patches > 0) {
-            rad_note(b, "%s: pipeline stage %d skips vision tower (text-only PP; set "
-                        "mm-max-patches: 0 on stage 1)",
-                     QWEN4_KTQ_ARCH_ID, m.pipe.stage);
         }
     }
 
@@ -2522,7 +2518,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     /* ---- Multimodal BF16 vision tower (last so its activations share the arena cleanly). */
-    if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
+    if (m.media) {
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer + 64));
+    } else if (m.pipe.pipe_active() && !m.pipe.is_first_stage() &&
+               VisionTower::present(meta) && ctx->max_enc_patches > 0) {
+        const int64_t chans    = rad_meta_geti(meta, "vision_config.in_channels", 3);
+        const int64_t temporal = rad_meta_geti(meta, "vision_config.temporal_patch_size", 0);
+        const int64_t patch    = rad_meta_geti(meta, "vision_config.patch_size", 0);
+        const int64_t merge    = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (chans <= 0 || temporal <= 0 || patch <= 0 || merge <= 0 ||
+            merge > INT64_MAX / merge || patch > INT64_MAX / patch ||
+            temporal > INT64_MAX / (patch * patch) ||
+            chans > INT64_MAX / (temporal * patch * patch))
+            return RAD_E_INVAL;
+        RAD_ARCH_TRY(m.pipe_vis.declare(
+            b, ctx, RAD_MM_IMAGE | RAD_MM_VIDEO, chans * temporal * patch * patch,
+            merge * merge, g.n_embd, /*bidirectional=*/0,
+            "pipe.vis.out", "pipe_vision_passthrough"));
+    }
 
     return RAD_OK;
 }
@@ -2568,6 +2581,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t T = batch->n_tok;
 
     if (batch->enc) {
+        if (m.pipe_vis.on) {
+            m.pipe_vis.step(c, batch);
+            return;
+        }
         if (!m.pipe.is_first_stage() || !m.media) {
             rad_step_fail(c, "vision encoder batch on stage without vision tower");
             return;

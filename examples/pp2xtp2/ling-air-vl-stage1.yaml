@@ -2,12 +2,15 @@
 # Requires patched hugypufy/radiance (v2.9.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 1 (GPUs 2,3) alongside ling-air-vl-stage0.yaml (GPUs 0,1):
-#   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_PIPE_STAGE=1/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_KTQ_PP2XTP2=1 RADIANCE_PIPE_STAGE=1/2 \
+#     RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
 #     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/pp2xtp2/ling-air-vl-stage1.yaml
 #
 # Notes:
-#   - Stage 1 skips the vision tower (text-only PP): `mm-max-patches: 0` is required.
+#   - Stage 1 automatically registers a zero-weight passthrough vision encoder so
+#     multimodal requests stay in sync with Stage 0. Keep `mm-max-patches` matching
+#     Stage 0 (uncomment `mm-max-patches: 0` on BOTH stages for text-only serving).
 #   - Keep `max-model-len`, `max-num-batched-tokens`, `max-num-seqs`, `kv-cache-dtype`, and
 #     `num-speculative-tokens` identical to ling-air-vl-stage0.yaml.
 
@@ -26,5 +29,6 @@ models:
     max-num-batched-tokens: 2048
     max-num-seqs: 8
     kv-cache-dtype: bf16
-    mm-max-patches: 0
+    # Uncomment on BOTH stages for text-only PP2xTP2:
+    # mm-max-patches: 0
     num-speculative-tokens: 0

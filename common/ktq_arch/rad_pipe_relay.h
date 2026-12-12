@@ -855,6 +855,101 @@ inline bool pipe_consume(RadCtx* c, PipeRelay& r, int stage, int rank, rad_buf d
     return true;
 }
 
+/* ------------------------------------------------------------------ stage-1 passthrough encoder */
+
+/* Zero-weight, zero-compute encoder stub for pipeline stage 1.
+ * Registers the same modality and patch geometry as stage 0 so the core
+ * multimodal processor expands identical placeholder tokens, 3D mRoPE
+ * positions, and bidirectional vision spans on both stages without loading
+ * vision/audio weights or running encoder kernels on stage 1. */
+struct PipePassthroughEncoder {
+    bool     on            = false;
+    uint32_t modalities    = 0;
+    int64_t  patch_dim     = 0;
+    int64_t  merge         = 0;
+    int64_t  max_patches   = 0;
+    int64_t  n_embd        = 0;
+    int      bidirectional = 0;
+    rad_buf  b_out         = 0;
+
+    int declare(RadBuilder* b, const RadBuildCtx* ctx, uint32_t modalities_,
+                int64_t patch_dim_, int64_t merge_, int64_t n_embd_,
+                int bidirectional_ = 0, const char* buf_name = "pipe.enc.out",
+                const char* enc_name = "pipe_vision_passthrough") {
+        on = false;
+        b_out = 0;
+        if (!b || !ctx) return RAD_E_INVAL;
+        const bool is_audio = (modalities_ == RAD_MM_AUDIO);
+        const int64_t want = is_audio ? ctx->max_audio_frames : ctx->max_enc_patches;
+        if (want <= 0) return RAD_OK;
+        if (modalities_ == 0 || patch_dim_ <= 0 || merge_ <= 0 || n_embd_ <= 0)
+            return RAD_E_INVAL;
+        int64_t P = want;
+        if (ctx->shape_probe) {
+            P = (P / merge_) * merge_;
+            if (P <= 0) P = merge_;
+        } else if (P % merge_ != 0) {
+            return RAD_E_SHAPE;
+        }
+        const int64_t rows = P / merge_;
+        if (rows <= 0 || rows > INT64_MAX / n_embd_) return RAD_E_INVAL;
+
+        RadBufDecl bd{};
+        bd.dtype    = RAD_BF16;
+        bd.rank     = 2;
+        bd.shape[0] = rows;
+        bd.shape[1] = n_embd_;
+        bd.kind     = RAD_BUF_PERSIST;
+        bd.domain   = RAD_DOMAIN_DEVICE;
+        const rad_buf out_buf = rad_decl_buffer(
+            b, (buf_name && *buf_name) ? buf_name : "pipe.enc.out", &bd);
+        if (!out_buf) return RAD_E_INVAL;
+
+        if (!ctx->shape_probe) {
+            RadEncoderDecl e{};
+            e.name          = (enc_name && *enc_name) ? enc_name : "pipe_vision_passthrough";
+            e.modalities    = modalities_;
+            e.patch_dim     = patch_dim_;
+            e.merge         = merge_;
+            e.max_patches   = P;
+            e.n_embd        = n_embd_;
+            e.out           = out_buf;
+            e.bidirectional = bidirectional_ ? 1 : 0;
+            const int rc = rad_declare_encoder(b, &e);
+            if (rc < 0) return rc;
+            rad_note(b, "pipeline stage 1 passthrough %s encoder: 0 weights, "
+                        "%lld patches -> %lld rows of %lld%s",
+                     is_audio ? "audio" : "vision",
+                     (long long)P, (long long)rows, (long long)n_embd_,
+                     bidirectional_ ? ", bidirectional" : "");
+        }
+
+        on            = true;
+        modalities    = modalities_;
+        patch_dim     = patch_dim_;
+        merge         = merge_;
+        max_patches   = P;
+        n_embd        = n_embd_;
+        bidirectional = bidirectional_ ? 1 : 0;
+        b_out         = out_buf;
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c, const RadBatch* batch) const {
+        if (!on || !batch || batch->enc_n_patch <= 0 || batch->enc_n_patch > max_patches ||
+            (batch->enc_n_patch % merge) != 0 || batch->enc_n_seg <= 0) {
+            detail::pipe_say(c, "pipeline stage 1 passthrough encoder: invalid pass "
+                                "(patches %lld, max %lld, merge %lld, segs %lld)",
+                             batch ? (long long)batch->enc_n_patch : -1LL,
+                             (long long)max_patches, (long long)merge,
+                             batch ? (long long)batch->enc_n_seg : -1LL);
+            return;
+        }
+        /* Zero GPU ops: stage 0 runs the real encoder and sends vision-enriched
+         * hidden states over PipeRelay; stage 1 never reads batch->mm_embd. */
+    }
+};
+
 }  // namespace rad::ktq
 
 #endif  // RAD_KTQ_PIPE_RELAY_H

@@ -3716,7 +3716,8 @@ void test_pp2xtp2_guards_and_shape_probe() {
         assert(stderr_of_rc([&] { return gemma4_ktq::declare(&b, &meta, &ctx); }) == RAD_E_UNSUPPORTED);
     }
 
-    /* 5. start:end syntax emits rad_note warning; Stage 1 with max_enc_patches > 0 skips vision & notes. */
+    /* 5. start:end syntax emits rad_note warning; Stage 1 with max_enc_patches > 0 registers
+     * zero-weight passthrough vision encoder (0 v.* weights, 0-op encoder step). */
     {
         fill_container(0, 12, 40);
         std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
@@ -3729,13 +3730,34 @@ void test_pp2xtp2_guards_and_shape_probe() {
         RadBuildCtx ctx = build_ctx(0, 2);
         ctx.max_enc_patches = kVisP;
         assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-        assert(b.encoder_name.empty() && count_v_weights(b) == 0);
+        assert(b.encoder_name == "pipe_vision_passthrough" && count_v_weights(b) == 0);
+        assert(gemma4_ktq::g_model[0].pipe_vis.on);
         bool saw_range = false, saw_mm = false;
         for (const std::string& n : b.notes) {
             if (has(n, "start:end")) saw_range = true;
-            if (has(n, "mm-max-patches: 0")) saw_mm = true;
+            if (has(n, "passthrough vision encoder")) saw_mm = true;
         }
         assert(saw_range && saw_mm);
+
+        RadBatch eb{};
+        eb.enc = RAD_MM_IMAGE;
+        eb.enc_n_patch = kVisP;
+        eb.enc_n_seg = 1;
+        RadCtx rc_enc{};
+        rc_enc.b = &b;
+        rc_enc.rank = 0;
+        rc_enc.world = 2;
+        rc_enc.batch = &eb;
+        gemma4_ktq::step(&rc_enc, &eb);
+        assert(rc_enc.step_fail.empty() && rc_enc.issues.empty());
+        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
+
+        /* Text-only Stage 1 (max_enc_patches == 0) declares no encoder. */
+        RadBuilder b_txt;
+        RadBuildCtx ctx_txt = build_ctx(0, 2);
+        ctx_txt.max_enc_patches = 0;
+        assert(gemma4_ktq::declare(&b_txt, &meta, &ctx_txt) == RAD_OK);
+        assert(b_txt.encoder_name.empty() && !gemma4_ktq::g_model[0].pipe_vis.on);
         gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
     }
 

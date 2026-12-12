@@ -3235,6 +3235,41 @@ static void test_pp2xtp2_pipeline_stages() {
                 for (int l = 0; l < 21; ++l) assert(!has_bailing_layer(w.name, l));
             }
             for (const auto& bd : b1[rank].binds) assert(bd.first >= 21 && bd.first <= 42);
+            assert(b1[rank].encoder_name.empty() && !m1.pipe_vis.on);
+        }
+
+        /* Stage 1 multimodal passthrough: max_enc_patches > 0 registers zero-weight encoder. */
+        {
+            const std::string shm_vl = radtest::tmp_path("bailing_pp2xtp2_s1_vl.bin");
+            ::unlink(shm_vl.c_str());
+            g_shm.set(shm_vl.c_str());
+            g_stage.set("1/2");
+            RadBuilder b1_vl;
+            undeclare_decomp(b1_vl);
+            RadBuildCtx c1_vl = make_ctx(0, 2, 128, 3);
+            c1_vl.max_enc_patches = 64;
+            c1_vl.slot_base = 4;
+            assert(bailing_ktq::declare(&b1_vl, meta, &c1_vl) == RAD_OK);
+            const auto& m1_vl = bailing_ktq::g_model[4];
+            assert(!m1_vl.media && m1_vl.pipe_vis.on);
+            assert(b1_vl.encoder_name == "pipe_vision_passthrough");
+            for (const auto& w : b1_vl.weights) assert(w.name.rfind("v.", 0) != 0);
+
+            RadBatch eb{};
+            eb.enc = RAD_MM_IMAGE;
+            eb.enc_n_patch = 64;
+            eb.enc_n_seg = 1;
+            RadCtx rc_enc{};
+            rc_enc.b = &b1_vl;
+            rc_enc.rank = 0;
+            rc_enc.world = 2;
+            rc_enc.slot_base = 4;
+            rc_enc.batch = &eb;
+            bailing_ktq::step(&rc_enc, &eb);
+            assert(rc_enc.step_fail.empty() && rc_enc.issues.empty());
+            bailing_ktq::g_model[4] = bailing_ktq::Model{};
+            ::unlink(shm_vl.c_str());
+            g_shm.set(shm.c_str());
         }
 
         /* Step decode, prefill, and Stage-1 MTP draft passes across both stages and lint clean. */

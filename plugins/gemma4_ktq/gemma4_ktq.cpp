@@ -3126,6 +3126,8 @@ struct Model {
     Gemma4Audio  aud{};
     Gemma4UnifiedVision uvis{};   /* the 12B's embedders, in place of the tower and encoder */
     Gemma4UnifiedAudio  uaud{};
+    rad::ktq::PipePassthroughEncoder pipe_vis{};
+    rad::ktq::PipePassthroughEncoder pipe_aud{};
     rad_op       op_mm = 0;
     /* A picture's or video frame's placeholders attend to each other both ways
      * (use_bidirectional_attention "vision"): every sliding layer attends a run's rows again
@@ -3872,10 +3874,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (!m.op_mm) return RAD_E_INVAL;
         }
     } else {
-        if (ctx->max_enc_patches > 0 || ctx->max_audio_frames > 0) {
-            rad_note(b, "PP2xTP2 stage %d skips multimodal encoders and media scatter "
-                        "(text-only stage 1; set mm-max-patches: 0)", m.pipe_cfg.stage);
-        }
         if (m.n_stage0_taps > 0) {
             m.op_pipe_unpack_x = rw(b, RAD_OP(b, "cast",
                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -4033,7 +4031,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * disables bidirectional attention on global attention layers"; KerasHub's Gemma 4 decoder
      * block and vLLM agree). */
     const char* bidi_cfg = meta_text_gets(meta, "use_bidirectional_attention", "");
-    const bool want_bidi = m.pipe_cfg.is_first_stage() && bidi_cfg &&
+    const bool want_bidi = bidi_cfg &&
                            !std::strcmp(bidi_cfg, "vision") && ctx->max_enc_patches > 0 &&
                            (Gemma4Vision::present(meta) || Gemma4UnifiedVision::present(meta));
     m.layers.resize((size_t)m.n_main);
@@ -4509,7 +4507,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the vision tower, its weight groups past the trunk's and the draft model's: the
      * assistant's layers and its exit, or the DFlash drafter's layers. They are counted even when
      * the draft model is not declared, so the groups do not move with max_spec. The audio
-     * encoder's groups follow the tower's. Only stage 0 (or solo) declares encoders. */
+     * encoder's groups follow the tower's. Stage 0 (or solo) runs the real encoders; stage 1
+     * registers zero-weight passthrough encoders when media is enabled so both stages expand
+     * identical placeholders, positions, and bidi_spans. */
+    m.bidi = want_bidi;
+    for (const Layer& lay : m.layers) {
+        if (!lay.owned) continue;
+        m.bidi = m.bidi && (lay.global || lay.attn.bidi_ok());
+    }
+    if (want_bidi && !m.bidi)
+        rad_note(b, "pictures are read causally: no kernel attends a run's rows without the "
+                    "causal bound");
     if (m.pipe_cfg.is_first_stage()) {
         int64_t head_groups = 0;
         if (has_assistant(meta))
@@ -4521,14 +4529,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             std::snprintf(k, sizeof k, "%snum_hidden_layers", drafter_layer_prefix(meta));
             head_groups = rad_meta_geti(meta, k, 0);
         }
-        m.bidi = want_bidi;
-        for (const Layer& lay : m.layers) {
-            if (!lay.owned) continue;
-            m.bidi = m.bidi && (lay.global || lay.attn.bidi_ok());
-        }
-        if (want_bidi && !m.bidi)
-            rad_note(b, "pictures are read causally: no kernel attends a run's rows without the "
-                        "causal bound");
         m.vis.bidirectional = m.uvis.bidirectional = m.bidi;
         RAD_ARCH_TRY(m.vis.declare(b, meta, ctx, nm, g.n_embd, (int)(m.n_main + head_groups),
                                    "model.", "gemma4_ktq"));
@@ -4537,6 +4537,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    "gemma4_ktq"));
         RAD_ARCH_TRY(m.uvis.declare(b, meta, ctx, nm, g.n_embd, "gemma4_ktq"));
         RAD_ARCH_TRY(m.uaud.declare(b, meta, ctx, nm, g.n_embd, "gemma4_ktq"));
+    } else {
+        if (Gemma4Vision::present(meta) && ctx->max_enc_patches > 0) {
+            const int64_t patch = rad_meta_geti(meta, "vision_config.patch_size", 0);
+            const int64_t pool  = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
+            if (patch <= 0 || pool <= 0 || pool > INT64_MAX / pool ||
+                patch > INT64_MAX / patch || 3 > INT64_MAX / (patch * patch))
+                return RAD_E_INVAL;
+            RAD_ARCH_TRY(m.pipe_vis.declare(
+                b, ctx, RAD_MM_IMAGE | RAD_MM_VIDEO, 3 * patch * patch, pool * pool,
+                g.n_embd, m.bidi ? 1 : 0, "pipe.vis.out", "pipe_vision_passthrough"));
+        } else if (Gemma4UnifiedVision::present(meta) && ctx->max_enc_patches > 0) {
+            const int64_t side = rad_meta_geti(meta, "vision_config.model_patch_size", 0);
+            if (side <= 0 || side > INT64_MAX / side || 3 > INT64_MAX / (side * side))
+                return RAD_E_INVAL;
+            RAD_ARCH_TRY(m.pipe_vis.declare(
+                b, ctx, RAD_MM_IMAGE | RAD_MM_VIDEO, 3 * side * side, 1,
+                g.n_embd, m.bidi ? 1 : 0, "pipe.vis.out", "pipe_vision_passthrough"));
+        }
+        if (Gemma4UnifiedAudio::present(meta) && ctx->max_audio_frames > 0) {
+            const int64_t frame = Gemma4UnifiedAudio::frame_for(meta);
+            if (frame <= 0) return RAD_E_INVAL;
+            RAD_ARCH_TRY(m.pipe_aud.declare(
+                b, ctx, RAD_MM_AUDIO, frame, 1,
+                g.n_embd, 0, "pipe.aud.out", "pipe_audio_passthrough"));
+        }
     }
 
     if (m.pipe_cfg.pipe_active()) {
@@ -4833,7 +4858,16 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* An encoder pass runs only its encoder. */
     if (batch->enc) {
         if (!m.pipe_cfg.is_first_stage()) {
-            rad_step_fail(c, "gemma4_ktq: encoder passes only run on pipeline stage 0");
+            if (batch->enc == RAD_MM_AUDIO) {
+                if (m.pipe_aud.on) {
+                    m.pipe_aud.step(c, batch);
+                    return;
+                }
+            } else if (m.pipe_vis.on) {
+                m.pipe_vis.step(c, batch);
+                return;
+            }
+            rad_step_fail(c, "gemma4_ktq: encoder pass requested on stage 1 without passthrough encoder");
             return;
         }
         if (batch->enc == RAD_MM_AUDIO) {

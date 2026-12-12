@@ -2,12 +2,15 @@
 # Requires patched hugypufy/radiance (v2.9.0 pp2xtp2 + draft16) core + radiance-ktq plugins.
 #
 # Run Stage 1 (GPUs 2,3) alongside qwen4-35b-a3b-stage0.yaml (GPUs 0,1):
-#   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_PIPE_STAGE=1/2 RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
+#   ROCR_VISIBLE_DEVICES=2,3 RADIANCE_KTQ_PP2XTP2=1 RADIANCE_PIPE_STAGE=1/2 \
+#     RADIANCE_PIPE_SHM=/dev/shm/radiance-pipe \
 #     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/pp2xtp2/qwen4-35b-a3b-stage1.yaml
 #
 # Notes:
-#   - Stage 1 skips the vision encoder (`mm-max-patches: 0` required; no vision-tower-placement).
+#   - Stage 1 automatically registers a zero-weight passthrough vision encoder so
+#     multimodal requests stay in sync with Stage 0. Keep `mm-max-patches` matching
+#     Stage 0 (uncomment `mm-max-patches: 0` on BOTH stages for text-only serving).
 #   - Uses fixed depth-15 DFlash2 (`num-speculative-tokens: 15`) matching
 #     qwen4-35b-a3b-stage0.yaml (`pipe_plan_step` requires identical `n_draft` on both stages;
 #     omit `draft-window: adaptive`, `draft-short-from`, `draft-verify`, `draft-depth0`, and
@@ -28,5 +31,6 @@ models:
     max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
-    mm-max-patches: 0
+    # Uncomment on BOTH stages for text-only PP2xTP2:
+    # mm-max-patches: 0
     num-speculative-tokens: 15
