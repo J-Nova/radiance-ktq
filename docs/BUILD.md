@@ -169,9 +169,9 @@ ROCm build tips:
 Package a release tarball and SHA-256 checksum, or run the full release pipeline:
 
 ```bash
-bash tools/package_release.sh <radiance-home-overlay> ktq-2.9.0-r0.6.8 linux-x86_64-gfx1201 <out-dir>
-bash tools/release_oot.sh --dry-run --version ktq-2.9.0-r0.6.8
-bash tools/release_oot.sh --version ktq-2.9.0-r0.6.8 --prefix <sdk-prefix> --work-dir <work-dir>
+bash tools/package_release.sh <radiance-home-overlay> ktq-2.9.0-r0.6.9 linux-x86_64-gfx1201 <out-dir>
+bash tools/release_oot.sh --dry-run --version ktq-2.9.0-r0.6.9
+bash tools/release_oot.sh --version ktq-2.9.0-r0.6.9 --prefix <sdk-prefix> --work-dir <work-dir>
 ```
 
 Run CPU CI checks locally:

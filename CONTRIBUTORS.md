@@ -5,7 +5,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 ## Maintainers
 
 - **[@Hero422](https://codeberg.org/Hero422)** ([Hugging Face](https://huggingface.co/Hero422), [rad-exl3-mix](https://github.com/TheHeroBrine422/rad-exl3-mix)): EXL3-V3 `mad` quantization stack (`rad-exl3-mix`), foundational RDNA 4 dense kernels and `ktqi` performance optimizations (PRs #53, #150, #166), initial `ktqi`/`mad` MoE port, `ktqquant` importer base, Qwen 3.5 dense plugin, and QAT / next-generation codebook research.
-- **[@keptn42](https://codeberg.org/keptn42)** ([Hugging Face](https://huggingface.co/keptn)): Out-of-tree monorepo and KTQ architecture, multi-architecture KTQ plugins (`qwen4_ktq`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `hyv4flash`, `ricursive_ktq`, `nemotronh_ktq`), RDNA 4 delta kernel plugins (`libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`), `ktqi` MoE extensions, quantization pipelines, CI/verification tooling, and releases.
+- **[@keptn42](https://codeberg.org/keptn42)** ([Hugging Face](https://huggingface.co/keptn)): Out-of-tree monorepo and KTQ architecture, multi-architecture KTQ plugins (`qwen4_ktq`, `qwen35_ktq`, `gemma4_ktq`, `bailing_ktq`, `hyv4flash`, `ricursive_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`), RDNA 4 delta kernel plugins (`libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`), `ktqi` MoE extensions, quantization pipelines, CI/verification tooling, and releases.
 
 ## Code and Review Contributors
 
@@ -21,7 +21,8 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 ## Upstream and Ecosystem Foundations
 
 - **[Deadcode](https://codeberg.org/StillDeadcode) and the [Radiance](https://codeberg.org/StillDeadcode/radiance) contributors**: Radiance inference engine, plugin ABI, out-of-tree SDK, stock model architectures, and solo authorship of the computed `mad` codebook and byte-sum `iqr_gemv_kernel` decode form designed for Radiance IQR.
-- **[Code000](https://github.com/Code000-211)** ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash)): External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
+- **[Code000](https://github.com/Code000-211)** ([Codeberg](https://codeberg.org/Code000), [RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash)): External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, upstream draft-coupling and GPU kernel-chaining foundations, `radiance-rdna4-isa-suite` (`radisa` gfx1201 ISA checks, #274 / PR #275), and R9700 `ktqi` decode/prefill optimization reports (#287 / PR #289).
+- **[@hugypufy](https://codeberg.org/hugypufy) and [@CyberMonkey](https://codeberg.org/CyberMonkey)**: Upstream `hugypufy/radiance` (`pp2xtp2`) pipeline-parallelism relay prototype adapted as opt-in `PP2xTP2` support in `radiance-ktq` (PR #284).
 - **[Dylan Johnston](https://github.com/Dyluhn)** ([radiance-exl3](https://github.com/Dyluhn/radiance-exl3), Apache-2.0): Foundational EXL3 MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
 - **[Turboderp](https://github.com/turboderp-org)** ([exllamav3](https://github.com/turboderp-org/exllamav3), MIT): EXL3 trellis wire format and Hadamard reference decoding specification.
 
