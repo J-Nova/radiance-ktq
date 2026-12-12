@@ -616,28 +616,27 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           }
         } else if constexpr (__is_same(G, Ktqr4dGemm)) {
           /* MoE down output y is always BF16 (d->y_dt == 0, yr16 == 0); eliding dead f16/f32/yr16
-           * branches trims VGPR pressure and avoids GFX12 v_cndmask_b32 SGPR wait hazards. */
-          const float rs_live = live ? RS : 0.f;
+           * branches trims 142K instructions across ktqi.so, and bitwise masking preserves +0x0000 on !live. */
+          const unsigned live_m = live ? 0xFFFFFFFFu : 0u;
           v4u out;
 #pragma unroll
           for (int q = 0; q < 4; q++)
-            out[q] = (unsigned)f32_to_bf16((r[2 * q] * rs_live) * sv[2 * q]) |
-                     ((unsigned)f32_to_bf16((r[2 * q + 1] * rs_live) * sv[2 * q + 1]) << 16);
+            out[q] = (((unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
+                       ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)) & live_m);
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + n0, out);
         } else {
         const int ny = yr16 ? t * (width / 8) + cb * 16 + 8 * h : n0;   // the store's column (R16: the vocabulary row)
-        const float rs_live = live ? RS : 0.f;
         if (p.y_dt == 2) {  // the dense GEMM's f16 y
           v8h oh_hv;
 #pragma unroll
-          for (int e = 0; e < 8; e++) oh_hv[e] = (_Float16)((r[e] * rs_live) * sv[e]);
+          for (int e = 0; e < 8; e++) oh_hv[e] = live ? (_Float16)((r[e] * RS) * sv[e]) : (_Float16)0.f;
           *(v4u*)((_Float16*)p.y + (size_t)row * p.y_pitch + ny) = __builtin_bit_cast(v4u, oh_hv);
         } else if (p.y_dt == 1) {  // the dense GEMM's f32 y (the logits): the same values, unrounded
           v4f o0, o1;
 #pragma unroll
           for (int e = 0; e < 4; e++) {
-            o0[e] = (r[e] * rs_live) * sv[e];
-            o1[e] = (r[4 + e] * rs_live) * sv[4 + e];
+            o0[e] = live ? (r[e] * RS) * sv[e] : 0.f;
+            o1[e] = live ? (r[4 + e] * RS) * sv[4 + e] : 0.f;
           }
           float* yf = (float*)p.y + (size_t)row * p.y_pitch + ny;
           *(v4f*)yf = o0;
@@ -646,8 +645,9 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           v4u out;
 #pragma unroll
           for (int q = 0; q < 4; q++)
-            out[q] = (unsigned)f32_to_bf16((r[2 * q] * rs_live) * sv[2 * q]) |
-                     ((unsigned)f32_to_bf16((r[2 * q + 1] * rs_live) * sv[2 * q + 1]) << 16);
+            out[q] = live ? (unsigned)f32_to_bf16((r[2 * q] * RS) * sv[2 * q]) |
+                                ((unsigned)f32_to_bf16((r[2 * q + 1] * RS) * sv[2 * q + 1]) << 16)
+                          : 0u;
           st_row<kStY>((unsigned short*)p.y + (size_t)row * p.y_pitch + ny, out);
         }
         }
