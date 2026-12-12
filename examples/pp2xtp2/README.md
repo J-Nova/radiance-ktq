@@ -1,6 +1,6 @@
 # Experimental PP2xTP2 Serving Examples (Opt-In, `v2.9.0`)
 
-These configs run opt-in experimental 2-stage pipeline parallelism (`PP2xTP2`) across 4 GPUs (2 GPUs per stage, `TP2`) using the patched `hugypufy/radiance` (`v2.9.0` + `pp2xtp2` + `draft16` + `batch split ON`) core build and `radiance-ktq` plugins.
+These configs run opt-in experimental 2-stage pipeline parallelism (`PP2xTP2`) across 4 GPUs (2 GPUs per stage, `TP2`) using [`codeberg.org/hugypufy/radiance`](https://codeberg.org/hugypufy/radiance) branch `pp2xtp2` (`>= 5872a10f5f`, Radiance `v2.9.0` with `PipeTokens::kDraft = 16` and `batch split ON` integrated) and `radiance-ktq` plugins.
 
 Each model uses **one unified YAML file** shared by Stage 0 and Stage 1 so stage schedules never drift. Read [`docs/PP2XTP2.md`](../../docs/PP2XTP2.md) for architecture details and benchmark results.
 
@@ -46,4 +46,4 @@ RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 
 - Unmodified stock Radiance `v2.9.0` ignores `RADIANCE_PIPE_STAGE`; use the single-process `examples/*-tp2.yaml` configs on stock `v2.9.0`.
 - Multimodal serving works automatically with the single YAML: Stage 0 runs the real BF16 vision tower and Stage 1 registers a zero-weight passthrough encoder. Uncomment `mm-max-patches: 0` in the unified YAML for text-only serving.
-- On the patched `pp2xtp2-2.9.0-draft16` core (`PipeTokens::kDraft = 16`, serial drafter relay, `pipe_remote_drafter`), full depth-15 DFlash1/DFlash2 and serial MTP/assistant heads run with `batch split ON`. On an unpatched `kDraft = 8` core, cap DFlash2 at `7` and set `0` for DFlash1 and serial MTP.
+- On `hugypufy/radiance` branch `pp2xtp2` (`>= 5872a10f5f`), full depth-15 DFlash1/DFlash2 and serial MTP/assistant heads run natively with `batch split ON`, and `tools/pp2_proxy.py` drains both stages to EOF on client hang-ups so aborted streams never stall Stage 0. On older `kDraft = 8` builds, cap DFlash2 at `7` and set `0` for DFlash1 and serial MTP.

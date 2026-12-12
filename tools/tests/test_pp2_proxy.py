@@ -8,9 +8,11 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -66,12 +68,18 @@ def _start_mock_stage(role: str, log: list[dict], healthy_box: list[bool]):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for tok in ("hello", " world"):
+                n_chunks = int(data.get("chunks", 2))
+                delay = float(data.get("delay_s", 0.0))
+                tokens = ("hello", " world") if n_chunks == 2 else tuple(f"t{i}" for i in range(n_chunks))
+                for tok in tokens:
                     chunk = f'data: {{"role":"{role}","token":"{tok}"}}\n\n'.encode("utf-8")
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    if delay > 0:
+                        time.sleep(delay)
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
+                log[-1]["completed"] = True
                 return
 
             reply = json.dumps({"role": role, "echo": data.get("prompt", "")}).encode("utf-8")
@@ -183,6 +191,60 @@ class TestPp2Proxy(unittest.TestCase):
             self.assertIn("data: [DONE]", raw)
         self.assertEqual(len(self.s0_log), 1)
         self.assertEqual(len(self.s1_log), 1)
+
+    def test_sse_client_hangup_drains_both_stages_to_eof(self) -> None:
+        # Simulate a streaming client hanging up after the first SSE chunk:
+        # pp2_proxy must continue draining both Stage 0 and Stage 1 to [DONE]
+        # so neither stage experiences an asymmetric mid-stream cancellation.
+        payload = json.dumps({"prompt": "hangup-test", "stream": True, "chunks": 8, "delay_s": 0.02}).encode("utf-8")
+        raw_req = (
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+        sock = socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=5)
+        try:
+            sock.sendall(raw_req)
+            buf = b""
+            while b'"token":"t0"' not in buf:
+                piece = sock.recv(1024)
+                if not piece:
+                    break
+                buf += piece
+            self.assertIn(b"200", buf.splitlines()[0])
+            self.assertIn(b'"token":"t0"', buf)
+        finally:
+            sock.close()
+
+        # Wait up to 2s for proxy background drain of Stage 0 and Stage 1 to finish.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if (
+                len(self.s0_log) == 1
+                and self.s0_log[0].get("completed")
+                and len(self.s1_log) == 1
+                and self.s1_log[0].get("completed")
+            ):
+                break
+            time.sleep(0.02)
+
+        self.assertTrue(self.s0_log[0].get("completed"), "Stage 0 was not drained to EOF on client hang-up")
+        self.assertTrue(self.s1_log[0].get("completed"), "Stage 1 was not drained to EOF on client hang-up")
+
+        # Subsequent request must still succeed immediately with 200 OK.
+        follow = json.dumps({"prompt": "after-hangup", "stream": False}).encode("utf-8")
+        req2 = Request(
+            f"{self.base}/v1/chat/completions",
+            data=follow,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(req2, timeout=5) as resp2:
+            self.assertEqual(resp2.status, 200)
+            data2 = json.loads(resp2.read().decode("utf-8"))
+            self.assertEqual(data2["echo"], "after-hangup")
 
 
 if __name__ == "__main__":

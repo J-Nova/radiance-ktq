@@ -23,21 +23,23 @@
 | `ricursive_ktq` | `Ripple-65B-Preview` (80 layers) | `0..39` / `40..79` | Packed `x` + Stage-0 taps `[1, 20, 39]` | Seeds `value_residual` locally on Stage 1 before consuming Stage 0 hidden states; supports full DFlash2 (`num-speculative-tokens: 15`) on patched `pp2xtp2-2.9.0-draft16` core. |
 | `bailing_ktq` | `Ling-3.0-flash-Sante`, `LingSante-3.1-air-VL`, `Ling-3.2-air` | `0..20` / `21..41` (42L) | None (native serial MTP on Stage 1) | Closes Stage 0 exit residual in place before `pipe_produce(b_x)`. Vision tower runs on Stage 0 with zero-weight Stage-1 passthrough encoder; native serial MTP runs on Stage 1 (`kv-cache-dtype: bf16`). |
 
-## Core Requirements and Patched `v2.9.0` Core Fixes
+## Core Requirements (`hugypufy/radiance` `pp2xtp2` on `v2.9.0`)
 
-1. **Patched `hugypufy/radiance:pp2xtp2` (`v2.9.0`, ABI 50) core required for live serving:**
-   Live `PP2xTP2` runs two separate `radiance` processes (Stage 0 and Stage 1) coordinated by shared `PipeTokens` (`<RADIANCE_PIPE_SHM>.tok`) and `PipeRelay` (`<RADIANCE_PIPE_SHM>`) behind an HTTP proxy that forwards identical requests to both stages and returns Stage 1's responses. Unmodified stock Radiance `v2.9.0` ignores `RADIANCE_PIPE_STAGE`. When `RADIANCE_PIPE_STAGE` is unset, all `radiance-ktq` plugins preserve 100% identical stock `v2.9.0` (`ktq-2.9.0-r0.6.6`) behavior with zero shared-memory, pinned-memory, or thread overhead.
-2. **Core patch 1 (`kDraft = 16`, serial drafter relay, Stage-0 coupling guard):**
-   Raises `PipeTokens::kDraft` from `8` to `16` (with header layout check), relays `RAD_DRAFT_SERIAL` drafters (`finish_serial_drafter`) alongside block drafters (`finish_block_drafter`), and clears `draft_coupling` on Stage 0 where no drafter is declared. This unlocks full depth-15 DFlash1/DFlash2 (`num-speculative-tokens: 15`) and serial MTP/assistant heads (`num-speculative-tokens: 6` with `draft-coupling: on`) across all plugins. On an unpatched `kDraft = 8` core, cap DFlash2 at `num-speculative-tokens: 7` and set `num-speculative-tokens: 0` for DFlash1 and serial MTP.
-3. **Core patch 2 (`pipe_remote_drafter` -> `batch split ON` with speculation):**
-   On unpatched `pp2xtp2`, Stage 0 saw `prog.drafter.depth == 0` and disabled 2-group microbatch decode pipelining (`batch split`) whenever `num-speculative-tokens > 0`. Probing `RadArchProbe::draft_depth > 0` sets `Config::pipe_remote_drafter`, keeping `batch split on` on Stage 0 for all speculative drafters and yielding `+16%` to `+24%` higher batched decode throughput.
-4. **Use `s/S` (`0/2` and `1/2`), not `start:end`:**
+1. **`hugypufy/radiance` (`pp2xtp2` branch `>= 5872a10f5f`, `v2.9.0`, ABI 50) required for live serving:**
+   Live `PP2xTP2` runs two `radiance` processes (Stage 0 and Stage 1) coordinated by shared `PipeTokens` (`<RADIANCE_PIPE_SHM>.tok`) and `PipeRelay` (`<RADIANCE_PIPE_SHM>`) behind [`tools/pp2_proxy.py`](../tools/pp2_proxy.py). Build the core binary or image directly from [`codeberg.org/hugypufy/radiance`](https://codeberg.org/hugypufy/radiance) branch `pp2xtp2` (`>= 5872a10f5f`), which already integrates Radiance `v2.9.0` plus both `PipeTokens::kDraft = 16` / serial drafter relay and `Config::pipe_remote_drafter` (`batch split ON` with speculation). Unmodified stock Radiance `v2.9.0` ignores `RADIANCE_PIPE_STAGE`. When `RADIANCE_PIPE_STAGE` is unset, all `radiance-ktq` plugins execute the stock `v2.9.0` path with zero shared-memory, pinned-memory, or thread overhead.
+2. **Depth-15 DFlash and serial MTP relay (`PipeTokens::kDraft = 16`, integrated in `5872a10f5f`):**
+   `PipeTokens::kDraft = 16` and `RAD_DRAFT_SERIAL` relay unlock full depth-15 DFlash1/DFlash2 (`num-speculative-tokens: 15`) and serial MTP/assistant heads (`num-speculative-tokens: 6` with `draft-coupling: on`) across all plugins. On older `kDraft = 8` builds, cap DFlash2 at `num-speculative-tokens: 7` and set `num-speculative-tokens: 0` for DFlash1 and serial MTP.
+3. **Stage-0 `batch split ON` with Stage-1 speculation (`Config::pipe_remote_drafter`, integrated in `5872a10f5f`):**
+   Probing `RadArchProbe::draft_depth > 0` sets `Config::pipe_remote_drafter`, keeping 2-group microbatch decode pipelining (`batch split on`) active on Stage 0 when Stage 1 runs a speculative drafter (`+16%` to `+24%` higher batched decode throughput).
+4. **Client hang-up drain protection (`tools/pp2_proxy.py`):**
+   In the `pp2xtp2` core prototype, cancelling Stage 1 mid-stream without Stage 0 stalls Stage 0 for 60 seconds waiting for `PipeTokens`. `tools/pp2_proxy.py` catches downstream client disconnects (`BrokenPipeError` / `ConnectionResetError`) and drains both Stage 0 and Stage 1 responses to EOF in lockstep so aborted client streams never wedge the pipeline.
+5. **Use `s/S` (`0/2` and `1/2`), not `start:end`:**
    Core `Engine::pipe_role()` only parses `s/S` (`0/2` and `1/2`). Range syntax `start:end` is accepted only for plugin unit tests and emits a `rad_note` warning. Multi-stage `S > 2` and `tp > 2` (`world > PipeRelay::kReaders = 2`) return `RAD_E_UNSUPPORTED`.
-5. **Multimodal image/video support (matching `mm-max-patches` on both stages):**
+6. **Multimodal image/video support (matching `mm-max-patches` on both stages):**
    Stage 0 runs the real BF16 vision tower (with optional `vision-tower-placement: ram`). Stage 1 automatically registers a zero-weight, zero-compute passthrough encoder (`pipe_vision_passthrough`) when `mm-max-patches > 0` (the default), so both stages expand identical placeholder tokens, 3D mRoPE positions, and Gemma 4 bidirectional vision spans without desyncing `PipeRelay` or loading vision weights on Stage 1. Always use the same `mm-max-patches` value on both stages: omit it (or set identical positive values) for multimodal serving, or set `mm-max-patches: 0` on **both** Stage 0 and Stage 1 for text-only serving so both stages reject media with HTTP 501 (`not_implemented_error`) cleanly without desyncing `PipeRelay`. Never mix `mm-max-patches > 0` on Stage 0 with `mm-max-patches: 0` on Stage 1.
-6. **High-concurrency VRAM sizing (`max-num-seqs: 32`):**
+7. **High-concurrency VRAM sizing (`max-num-seqs: 32`):**
    With `batch split ON`, Stage 0 allocates two activation arenas. When serving `max-num-seqs: 32` on 32 GiB GPUs with large-KV models (Gemma 4 26B/31B, Ripple-65B), cap `max-model-len: 65536` so `vram_kv` leaves full headroom for weights, and ensure your dual-stage HTTP proxy uses a listen backlog `>= 128`.
-7. **Matching stage schedules:**
+8. **Matching stage schedules:**
    Both Stage 0 and Stage 1 configs MUST share identical `max-model-len`, `max-num-batched-tokens`, `max-num-seqs`, `kv-cache-dtype`, and fixed `num-speculative-tokens` (omit adaptive draft options such as `draft-window: adaptive` or asymmetric `ngram-placement: ram`).
 
 ## Verified 4x RDNA 4 (300 W) `TP4` vs. `PP2xTP2` Summary (`v2.7.0`, `batch split ON`)

@@ -171,15 +171,27 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
             return
         super().log_message(fmt, *args)
 
+    def _try_client_write(self, data: bytes) -> bool:
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+            return True
+        except OSError:
+            self.close_connection = True
+            return False
+
     def _send_json(self, status: int, payload: dict) -> None:
         data = (json.dumps(payload) + "\n").encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
-        self.wfile.flush()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except OSError:
+            self.close_connection = True
 
     def _forward_single(self, method: str, target: StageTarget) -> None:
         srv: PP2ProxyServer = self.server  # type: ignore[assignment]
@@ -190,6 +202,7 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
         headers["Connection"] = "close"
 
         conn: HTTPConnection | None = None
+        headers_sent = False
         try:
             conn = target.connect(timeout=srv.stage_timeout)
             conn.request(method, target.full_path(self.path), body=body if body else None, headers=headers)
@@ -204,11 +217,14 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Connection", "close")
             self.end_headers()
+            headers_sent = True
             if method != "HEAD":
-                self.wfile.write(payload)
-            self.wfile.flush()
+                self._try_client_write(payload)
         except Exception as exc:  # noqa: BLE001
-            self._send_json(502, {"error": {"message": f"upstream stage error: {exc}", "type": "proxy_error"}})
+            if not headers_sent:
+                self._send_json(502, {"error": {"message": f"upstream stage error: {exc}", "type": "proxy_error"}})
+            else:
+                self.close_connection = True
         finally:
             if conn is not None:
                 conn.close()
@@ -229,6 +245,8 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
         t0.start()
 
         conn1: HTTPConnection | None = None
+        headers_sent = False
+        client_open = True
         try:
             conn1 = srv.stage1.connect(timeout=srv.stage_timeout)
             conn1.request(method, srv.stage1.full_path(self.path), body=body, headers=headers)
@@ -237,40 +255,59 @@ class PP2ProxyHandler(BaseHTTPRequestHandler):
             is_sse = "text/event-stream" in ctype
 
             if is_sse:
-                self.send_response(resp1.status, resp1.reason)
-                for k, v in resp1.getheaders():
-                    kl = k.lower()
-                    if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
-                        continue
-                    self.send_header(k, v)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
+                try:
+                    self.send_response(resp1.status, resp1.reason)
+                    for k, v in resp1.getheaders():
+                        kl = k.lower()
+                        if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    headers_sent = True
+                except OSError:
+                    self.close_connection = True
+                    client_open = False
+                    headers_sent = True
+
+                # Always drain Stage 1 to EOF even if the downstream client hangs up mid-stream.
+                # Abruptly closing Stage 1's HTTP socket cancels Stage 1 alone while Stage 0 waits
+                # 60s for PipeTokens records that never arrive, halting the pipeline.
                 while True:
                     line = resp1.readline()
                     if not line:
                         break
-                    self.wfile.write(line)
-                    self.wfile.flush()
+                    if client_open and not self._try_client_write(line):
+                        client_open = False
             else:
                 payload = resp1.read()
-                self.send_response(resp1.status, resp1.reason)
-                for k, v in resp1.getheaders():
-                    kl = k.lower()
-                    if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
-                        continue
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(payload)
-                self.wfile.flush()
+                try:
+                    self.send_response(resp1.status, resp1.reason)
+                    for k, v in resp1.getheaders():
+                        kl = k.lower()
+                        if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    headers_sent = True
+                except OSError:
+                    self.close_connection = True
+                    client_open = False
+                    headers_sent = True
+                if client_open:
+                    self._try_client_write(payload)
         except Exception as exc:  # noqa: BLE001
-            self._send_json(502, {"error": {"message": f"stage1 error: {exc}", "type": "proxy_error"}})
+            if not headers_sent and client_open:
+                self._send_json(502, {"error": {"message": f"stage1 error: {exc}", "type": "proxy_error"}})
+            else:
+                self.close_connection = True
         finally:
             if conn1 is not None:
                 conn1.close()
-            t0.join(timeout=min(30.0, srv.stage_timeout))
+            t0.join(timeout=srv.stage_timeout)
 
     def do_GET(self) -> None:  # noqa: N802
         srv: PP2ProxyServer = self.server  # type: ignore[assignment]
