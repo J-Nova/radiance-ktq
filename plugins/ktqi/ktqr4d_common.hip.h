@@ -1,3 +1,6 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqr4d_common.hip.h -- the device code every kernel of this library shares: types, the trellis decode in
 // registers, the 128-point rotations, WTAB addressing and run finding, the input rotation of one prep task, the LDS
 // split-K reduction and the per-16-row-block epilogue. Included by the kernel files (ktqi_nt.hip.h, ktqi_a8_prep.hip,
@@ -98,8 +101,9 @@ static __device__ __forceinline__ float swap16(float x) {
                                                                 0x76543210, (int)0xFEDCBA98, false, false));
 }
 
-static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even
+static __device__ __forceinline__ unsigned short f32_to_bf16(float f) {  // round to nearest even, preserve NaN
   const unsigned u = __builtin_bit_cast(unsigned, f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x0040u);
   return (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
@@ -591,10 +595,13 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
             unsigned* const ovf_cnt = (unsigned*)ktqi_uniform_ptr(ovf);
             int32_t* const ovf_rec = (int32_t*)((unsigned char*)ovf_cnt + 256);
             const float w_rs = RS * ew_v;
+            /* Keep top_k * |qv| <= INT32_MAX (qv = round(val * 32768)) across any top_k >= 9
+             * (e.g. top_k = 9 on Nemotron-H 74B) while staying bit-identical at 8192.0f for top_k <= 8. */
+            const float acc_lim = p.top_k > 8 ? (65535.0f / (float)p.top_k) : 8192.0f;
 #pragma unroll
             for (int e = 0; e < 8; e++) {
               const float val = (r[e] * w_rs) * sv[e];
-              if (fabsf(val) < 8192.0f) {
+              if (fabsf(val) < acc_lim) {
                 const int qv = __float2int_rn(val * 32768.0f);
                 if (qv != 0) atomicAdd(dst + e, qv);
               } else {
@@ -664,7 +671,7 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
         const bool li = __builtin_amdgcn_readlane((int)live, i);
         const v2u xr = *(const v2u*)(hst + i * 128 + 4 * lane);
         const v2u o = li ? rotate128_math(xr, sr, true, lane) : (v2u)(0u);
-        if (p.h_rot == 2) {
+        if (p.h_rot >= 2) {
           const int h_w = MATS == 2 ? w.rows / 2 : w.rows;
           const int ncb_h = h_w / 128;
           unsigned char* const rb = (unsigned char*)p.y + (size_t)(rc + i) * (size_t)p.y_pitch * 2;
@@ -684,17 +691,22 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
                                 ((unsigned)(ktqi_a8_q((float)hb[0], inv) & 0xFF) << 16) |
                                 ((unsigned)(ktqi_a8_q((float)hb[1], inv) & 0xFF) << 24);
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = q4;
-            int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
-            s4 += __shfl_xor(s4, 2, WAVE32);
-            s4 += __shfl_xor(s4, 4, WAVE32);
-            s4 += __shfl_xor(s4, 8, WAVE32);
-            s4 += __shfl_xor(s4, 16, WAVE32);
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = sc;
-            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
+            if (p.h_rot == 2) {
+              /* MAD byte-sum biases only needed when down may run dot_run (AUTO/DOT).
+               * p.h_rot == 3 skips this reduction and store on pure I8 prefill. */
+              int s4 = __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false);
+              s4 += __shfl_xor(s4, 2, WAVE32);
+              s4 += __shfl_xor(s4, 4, WAVE32);
+              s4 += __shfl_xor(s4, 8, WAVE32);
+              s4 += __shfl_xor(s4, 16, WAVE32);
+              if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 126 * s4;
+            }
           } else {
             *(unsigned*)(rb + (size_t)(cb * 128 + 4 * lane)) = 0u;
             if (lane == 0) ((float*)(rb + (size_t)h_w))[cb] = 0.0f;
-            if (lane < 2) ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
+            if (p.h_rot == 2 && lane < 2)
+              ((int*)(rb + (size_t)h_w + (size_t)4 * ncb_h))[2 * cb + lane] = 0;
           }
         } else {
           st_row<kStH>((_Float16*)p.y + (size_t)(rc + i) * p.y_pitch + cb * 128 + 4 * lane, o);

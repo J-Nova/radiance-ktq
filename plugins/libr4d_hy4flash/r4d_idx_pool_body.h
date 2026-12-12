@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // The compressed indexer group key's arithmetic (Hy4-flash, radiance:docs/OPS.md "idx_pool_gated",
 // "qsa_work_pool_tail"): one source for the two kernels that produce the key, so both write the
 // same bytes.

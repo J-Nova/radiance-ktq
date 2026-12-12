@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
 /* ktqi_moe_schema_test.cpp -- verifies the moe_ktq_gate_up / moe_ktq_down / moe_ktq_up schemas
  * declared by ktqi (common/ktqimport/include/ktqi_moe_abi.h). */
 #include "ktqi_moe_abi.h"

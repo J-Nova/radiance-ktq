@@ -35,8 +35,8 @@ ASCII_ALLOWLIST = frozenset({
 })
 
 SOURCE_ASCII_EXTS = frozenset({
-    ".c", ".cc", ".cpp", ".h", ".hpp", ".hip",
-    ".cmake", ".md", ".py", ".recipe", ".sh", ".txt", ".yaml", ".yml",
+    ".c", ".cc", ".cpp", ".go", ".h", ".hpp", ".hip",
+    ".cmake", ".md", ".mod", ".py", ".recipe", ".sh", ".txt", ".yaml", ".yml",
 })
 SOURCE_ASCII_NAMES = frozenset({
     "CMakeLists.txt", "Dockerfile", "Dockerfile.build", "Dockerfile.overlay", "LICENSE", "NOTICE",
@@ -320,8 +320,8 @@ def run_lint(
             set(md_files)
             | set(collect([
                 "NOTICE",
-                "examples/*.yaml",
-                "examples/*.yml",
+                "examples/**/*.yaml",
+                "examples/**/*.yml",
                 ".gitea/**/*.yml",
                 ".forgejo/workflows/*.yml",
                 "install.sh",

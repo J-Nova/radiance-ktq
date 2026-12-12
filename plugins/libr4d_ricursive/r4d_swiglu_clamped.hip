@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 // r4d_swiglu_clamped.hip -- chained asymmetrically clamped SwiGLU kernel for Ricursive models.
 //
 // Computes (matching stock libr4d/r4d_glm.hip swiglu_clamped_kernel, -ffp-contract=off):

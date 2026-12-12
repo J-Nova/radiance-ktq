@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_launch.h -- the kernel-launch spelling for the libr4d units tests/r4d_emu runs on the host:
  * the windowed paged attention, pair_argmax, the sandwich-norm joins, expert_scale and the QSA
  * block selection.

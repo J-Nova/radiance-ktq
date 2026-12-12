@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
 /* hyv4flash_test.cpp -- host unit tests for hyv4flash (KTQ trunk, MoE, Engram, DFly2, KV streaming, HcProject, pass_key). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

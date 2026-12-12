@@ -1,17 +1,14 @@
-# Tencent Hy4-flash KTQ (or legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.6.0.
+# Tencent Hy4-flash KTQ (or legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.9.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/hy4-flash-tp2.yaml
 #
-# Notes on stock Radiance v2.6.0:
+# Notes on stock Radiance v2.9.0:
 #   - `RADIANCE_HY4_ENGRAM_EPS` defaults to `f32` (1.19e-7) in `hyv4flash`, so no env override is needed.
-#   - `override-chat-template` uses `examples/hy4-chat-template.jinja` (replaces str.format() with Jinja ~).
-#     Relative paths work from the repo root or unpacked release tarball; use `/path/to/hy4-chat-template.jinja`
-#     if launching from another directory.
-#   - `mm-max-patches: 0` disables vision on stock v2.6.0 until upstream Radiance adds the Hy4 vision processor.
-#   - Remove `mm-max-patches: 0` when running on a Radiance binary with the Hy4 vision processor enabled.
-#   - `ngram-placement: disk` is supported starting with exl3-2.4.1-r3 (OOT per-row RowScale embed_lookup_q).
-#   - Stock v2.6.0 DFly2 supports `draft-window: fixed`, `draft-coupling: on`, and `draft-verify: traversal`
-#     (`draft-window: adaptive` and `draft-suffix: on` are serial-drafter-only on stock v2.6.0).
+#   - Stock v2.9.0 supports the native Hy4 vision processor and Jinja str.format() out of the box
+#     (no `mm-max-patches: 0` or `override-chat-template` workaround is needed; uncomment
+#     `mm-max-patches: 0` below only if you want to disable vision to save VRAM).
+#   - `ngram-placement: disk` is supported natively by stock v2.9.0 `libavx` (per-row RowScale direct I/O).
+#   - Stock v2.9.0 DFly2 supports `draft-window: fixed`, `draft-coupling: on`, and `draft-verify: traversal`.
 
 server:
   host: 127.0.0.1
@@ -39,9 +36,8 @@ models:
     ngram-placement: ram
     embedding-placement: ram
     kv-cache-dtype: i8
-    mm-max-patches: 0
-    # Use /path/to/hy4-chat-template.jinja if launching outside the repo or unpacked tarball root.
-    override-chat-template: examples/hy4-chat-template.jinja
+    # Optional: uncomment to disable vision and save VRAM for text-only serving.
+    # mm-max-patches: 0
     expert-profile: /path/to/expert-profile.json
     expert-pin-top: 0.72
     host-pool-mib: 18500

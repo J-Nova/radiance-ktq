@@ -177,7 +177,7 @@ static const RadConstraint cGatherHcWrite[] = {
 static const RadConstraint cGatherHcWriteRead[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
-    C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("hc", 2), C_LE("hc", 4),
     C_GE("top_k", 1), C_LE("top_k", 64),
     C_GE("lowrank", 1),
     C_LE("group", 128),
@@ -189,7 +189,7 @@ static const RadConstraint cGatherHcWriteRead[] = {
 static const RadConstraint cArHcWriteReadP2p[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_DIV("n", 128), C_GE("n", 128), C_LE("n", 7552),
-    C_GE("hc", 2), C_LE("hc", 8),
+    C_GE("hc", 2), C_LE("hc", 4),
     C_GE("lowrank", 1),
     C_EQ("world_size", 2),
     C_EQ("wire", 0),
@@ -374,7 +374,11 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 extern "C" int rad_kernel_concurrent(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
-    return (std::strncmp(k->name, "ar_", 3) == 0) ? 0 : 1;
+    /* Collective ar_* ops and stateful hc_read_bf16_exec ops (gather_hc_write_read_*, which
+     * maintain per-stream GPU counters in hc_mix_ctr) must not run concurrently. */
+    if (std::strncmp(k->name, "ar_", 3) == 0) return 0;
+    if (std::strncmp(k->name, "gather_hc_write_read", 20) == 0) return 0;
+    return 1;
 }
 
 extern "C" int rad_kernel_chain(int i) {

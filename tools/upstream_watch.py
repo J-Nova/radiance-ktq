@@ -288,7 +288,7 @@ def render_impact_report(
     risk = classify_risk(analysis)
     risk_badge = risk["level"].upper()
     abi_line = (
-        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 14 OOT plugins)"
+        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 15 OOT plugins)"
         if analysis["abi_bumped"]
         else f"ABI `{new_abi}` (unchanged from `{old_abi}`)"
     )
@@ -361,7 +361,7 @@ def render_impact_report(
         "## Acceptance Checklist",
         f"- [ ] Run `python3 tools/bump_radiance_version.py --version {target_version} --abi {new_abi or old_abi}` and review ABI/header diff",
         "- [ ] Sync any touched vendored headers and mirror relevant upstream architecture/kernel bugfixes",
-        "- [ ] CPU CI green on port PR (GCC + Clang `HIP=OFF`, `ctest -L host`, `rad-schemas` `0 disagree`, 11 isolated builds, `lint_repo.py --privacy`)",
+        "- [ ] CPU CI green on port PR (GCC + Clang `HIP=OFF`, `ctest -L host`, `rad-schemas` `0 disagree`, 12 isolated builds, `lint_repo.py --privacy`)",
         f"- [ ] Extract `stilldeadcode/radiance:{target_version}` SDK and run full `tools/auto_release_gate.sh` (`verify_oot.sh`, `radisa`, `package_release.sh`, `smoke_docker_oot.sh --tarball`)",
         "- [ ] Live RDNA 4 smoke / parity gate PASS on affected Tier 1 / Tier 2 models",
         "- [ ] Update `CHANGELOG.md` (with per-contributor summaries and `CONTRIBUTORS.md` link), `README.md`, and cut release after maintainer approval",

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* r4d_launch.h -- kernel-launch macros for libr4d_ricursive HIP units.
  *
  * R4D_KNAME wraps a template kernel name containing commas. A build expands R4D_KLAUNCH to a

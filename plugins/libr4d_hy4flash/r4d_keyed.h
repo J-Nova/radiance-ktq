@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 /* r4d_keyed.h -- device blocks a kernel keeps between launches, keyed by the buffer they serve.
  *
  * Several rows keep arrival counters that must be zero when a launch starts and that the launch

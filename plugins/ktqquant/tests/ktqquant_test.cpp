@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Hero422, keptn42, and the radiance contributors
 /* ktqquant_test.cpp -- the `ktqi` quantiser (KTQ's imports) through its plugin ABI, the way rad-convert drives
  * it: dlopen the built .so, take rad_quant_at(0), call encoding / row_block / quantize / decode. The fixture is built
  * here, in C++ (no python): an ourq-style level (fractional trellises in exllamav3's layout, stamp.json) for the mad
@@ -1963,6 +1965,45 @@ void test_gemma4_ple_and_mtp_stems() {
           "ktqi: missing mtp.mlp_gate.weight returns RAD_E_NOTFOUND");
 }
 
+void test_language_model_layers_prefix() {
+    std::string dir = make_dir_raw(
+        "{ \"quantization_config\": { \"quant_method\": \"ktq\" }, \"text_config\": { \"num_hidden_layers\": 1 } }",
+        "[{\"stamp\": \"p\", \"args\": {\"codebook\": \"mad\"}}]");
+    std::vector<char> tr_q = proj_i("language_model.layers.0.self_attn.q_proj", 128, 128, 96, 7201);
+    std::vector<char> tr_g = proj_i("language_model.layers.0.mlp.gate_proj", 128, 128, 96, 7202);
+    std::vector<char> tr_u = proj_i("language_model.layers.0.mlp.up_proj", 128, 128, 96, 7203);
+    std::vector<char> tr_d = proj_i("language_model.layers.0.mlp.down_proj", 128, 128, 96, 7204);
+    write_st_file(dir);
+    DIRNH_BAD.push_back(dir);
+
+    Opts op = base(dir);
+    op.s("codebook", "mad");
+
+    RadEncoding e{};
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, col = 0;
+    check(enc_i("blk.0.attn_q.weight", 128, 128, op, &e) == RAD_OK &&
+          ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+          m == 96 && cb == KTQI_CB_MAD && !stk && r == 128 && col == 128,
+          "ktqi: language_model.layers.0 attn_q encodes");
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "blk.0.attn_q.weight", 128, 128, op, &pl) == RAD_OK,
+          "ktqi: language_model.layers.0 attn_q quantizes");
+
+    check(enc_i("blk.0.ffn_gate_up.weight", 256, 128, op, &e) == RAD_OK &&
+          ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+          m == 96 && cb == KTQI_CB_MAD && stk && r == 256 && col == 128,
+          "ktqi: language_model.layers.0 stacked ffn_gate_up encodes");
+    check(quant_i(e, "blk.0.ffn_gate_up.weight", 256, 128, op, &pl) == RAD_OK,
+          "ktqi: language_model.layers.0 stacked ffn_gate_up quantizes");
+
+    check(enc_i("blk.0.ffn_down.weight", 128, 128, op, &e) == RAD_OK &&
+          ktqi_encoding_read(&e, &m, &cb, &stk, &r, &col) == RAD_OK &&
+          m == 96 && cb == KTQI_CB_MAD && !stk && r == 128 && col == 128,
+          "ktqi: language_model.layers.0 ffn_down encodes");
+    (void)tr_q; (void)tr_g; (void)tr_u; (void)tr_d;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2024,6 +2065,7 @@ int main(int argc, char** argv) {
     test_m1_quant_and_src_hardening();
     test_m7_ple_token_embd();
     test_gemma4_ple_and_mtp_stems();
+    test_language_model_layers_prefix();
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,

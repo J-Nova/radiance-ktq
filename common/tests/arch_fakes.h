@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* arch_fakes.h -- the recording builder, the run-phase fakes, the step lint and the fixtures the
  * architecture tests share (arch_test.cpp, glm5next_test.cpp).
  *
@@ -764,10 +766,28 @@ extern "C" int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s
     return RAD_OK;
 }
 /* Events complete at once: the fake stream runs nothing. The calibration tap waits on one. */
+namespace rad_fake {
+inline std::function<int(RadEvent)>& fake_event_query_hook() {
+    static std::function<int(RadEvent)> hook;
+    return hook;
+}
+inline std::function<int(RadEvent)>& fake_event_sync_hook() {
+    static std::function<int(RadEvent)> hook;
+    return hook;
+}
+}  /* namespace rad_fake */
 extern "C" int  rad_event_create(RadEvent* out) { if (out) *out = (RadEvent)out; return RAD_OK; }
 extern "C" void rad_event_destroy(RadEvent e)   { (void)e; }
 extern "C" int  rad_event_record(RadEvent e, RadStream s) { (void)e; (void)s; return RAD_OK; }
-extern "C" int  rad_event_sync(RadEvent e)      { (void)e; return RAD_OK; }
+extern "C" int  rad_event_sync(RadEvent e)      {
+    auto& hook = rad_fake::fake_event_sync_hook();
+    return hook ? hook(e) : RAD_OK;
+}
+extern "C" int  rad_event_query(RadEvent e)     {
+    auto& hook = rad_fake::fake_event_query_hook();
+    return hook ? hook(e) : 1;
+}
+extern "C" const char* rad_dev_last_error(void) { return ""; }
 
 /* ==================================================================== fixtures and helpers */
 namespace rad_fake {

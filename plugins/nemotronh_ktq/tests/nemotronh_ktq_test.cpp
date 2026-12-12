@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Deadcode, keptn42, and the radiance contributors
 /* nemotronh_ktq_test.cpp -- host unit test for nemotronh_ktq (Nemotron-H 74B-A9B KTQ). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
@@ -351,9 +353,17 @@ void test_probe_and_puzzle_88_tp() {
                 assert(b.bufs[ecnt - 1].d.kind == RAD_BUF_PERSIST);
             }
 
-            int moe_up_cnt = 0, moe_dn_cnt = 0;
+            int moe_up_cnt = 0, moe_dn_cnt = 0, pf_cnt = 0, pf_clamped = 0;
             int aq_mamba = 0, aq_attn = 0, aq_res1 = 0;
             for (const auto& op : b.ops) {
+                if (op.op == "prefetch") {
+                    ++pf_cnt;
+                    long long pf_b = 0;
+                    for (const auto& pr : op.p)
+                        if (pr.key == "bytes") pf_b = pr.ival;
+                    assert(pf_b > 0 && pf_b <= nemotronh_ktq::kPrefetchBytes);
+                    if (pf_b < nemotronh_ktq::kPrefetchBytes) ++pf_clamped;
+                }
                 if (op.op == KTQI_OP_MOE_GU) assert(false);
                 if (op.op == KTQI_OP_MOE_UP) {
                     ++moe_up_cnt;
@@ -387,6 +397,10 @@ void test_probe_and_puzzle_88_tp() {
                 }
             }
             assert(moe_up_cnt == 40 && moe_dn_cnt == 40);
+            if (world > 1) {
+                assert(pf_cnt == 88);
+                assert(pf_clamped >= 48); /* 40 wt_fc1 + 8 wt_q (and wt_in_z at TP2/4) are < 12 MiB */
+            }
             assert(aq_attn == 8);
             assert(aq_mamba == 80);
             assert(aq_res1 == 88);
@@ -448,6 +462,25 @@ void test_refusals() {
         RadBuilder b{};
         RadBuildCtx ctx = make_ctx(0, 1, 128, 32);
         assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_E_UNSUPPORTED);
+    }
+
+    /* is_draft == 1 -> RAD_E_INVAL */
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 0);
+        ctx.is_draft = 1;
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_E_INVAL);
+    }
+
+    /* --spec-ngram sets max_spec > 0 and draft_head_off = 1: must skip LiLiCorr taps cleanly */
+    {
+        MetaBuild mb_lc;
+        RadModelMeta* m_lc = mb_lc.finish(true, false, false);
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 7, 1);
+        ctx.draft_head_off = 1;
+        assert(nemotronh_ktq::declare(&b, m_lc, &ctx) == RAD_OK);
+        assert(nemotronh_ktq::g_models[0]->n_taps == 0);
     }
 
     /* Invalid ktq.act -> RAD_E_FORMAT */
@@ -946,7 +979,16 @@ void test_prefetch_beside_and_draft_coupling() {
         assert(pf_ops.size() == 88);
         for (size_t l = 0; l < 88; ++l) {
             const RecOp* o = pf_ops[l];
-            assert(rad_fake::pint(o, "bytes") == nemotronh_ktq::kPrefetchBytes);
+            const auto& mod = *nemotronh_ktq::g_models[0];
+            const auto* nx_wt = &mod.wt_head;
+            if (l + 1 < 88) {
+                const auto& nx = mod.layers[l + 1];
+                nx_wt = nx.kind == nemotronh_ktq::kMamba ? &nx.mamba.wt_in_z
+                      : nx.kind == nemotronh_ktq::kAttn  ? &nx.attn.wt_q
+                                                         : &nx.moe.wt_fc1;
+            }
+            const int64_t want_bytes = nx_wt->pf_bytes(nemotronh_ktq::kPrefetchBytes);
+            assert(rad_fake::pint(o, "bytes") == want_bytes);
             assert(o->w.size() == 1);
             const std::string& wname = bp.weights[(size_t)o->w[0] - 1].name;
             if (l + 1 < 88) {
