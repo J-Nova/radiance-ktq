@@ -215,12 +215,17 @@ amdhsa.kernels:
             self.assertEqual(r_bad_pre.returncode, 1, r_bad_pre.stdout + r_bad_pre.stderr)
             self.assertIn("behind the acquire 1", r_bad_pre.stdout)
 
-            # Good case: keeps s_dcache_inv behind global_inv
+            # Good case: entry flush ahead of s[0:1] kernarg/record read + post-acquire s_dcache_inv
             asm_path.write_text(
                 "_Z5good_I8r4dchainEvv: ; @good\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\ts_load_b64 s[2:3], s[0:1], 0x3e0\n"
                 "\tglobal_inv scope:SCOPE_DEV\n"
                 "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
                 "\ts_load_b32 s6, s[4:5], 0x0\n"
+                "\ts_load_b64 s[2:3], s[0:1], 0x3e0\n"
                 "\ts_endpgm\n",
                 encoding="utf-8",
             )
@@ -231,7 +236,82 @@ amdhsa.kernels:
                 check=False,
             )
             self.assertEqual(r_good.returncode, 0, r_good.stdout + r_good.stderr)
+            self.assertIn("unflushed s[0:1] loads 0", r_good.stdout)
             self.assertIn("behind the acquire 0", r_good.stdout)
+
+            # Rule 1 bad case A: RadChainRec read (offset >= 992) before s_dcache_inv + s_wait_kmcnt
+            asm_path.write_text(
+                "_Z8bad_rec_I8r4dchainEvv: ; @bad_rec\n"
+                "\ts_load_b64 s[2:3], s[0:1], 0x3e0\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_bad_rec = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad_rec.returncode, 1, r_bad_rec.stdout + r_bad_rec.stderr)
+            self.assertIn("Rule 1: record read from s[0:1]", r_bad_rec.stdout)
+            self.assertIn("unflushed s[0:1] loads 1", r_bad_rec.stdout)
+
+            # Rule 1 bad case B: pre-wait kernarg read (offset < 992) before r4d_chain_wait() entry flush
+            asm_path.write_text(
+                "_Z9bad_karg_I8r4dchainEvv: ; @bad_karg\n"
+                "\ts_load_b64 s[4:5], s[0:1], 0x0\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\ts_load_b64 s[2:3], s[0:1], 0x3e0\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_bad_karg = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad_karg.returncode, 1, r_bad_karg.stdout + r_bad_karg.stderr)
+            self.assertIn("Rule 1: pre-wait kernarg read from s[0:1]", r_bad_karg.stdout)
+            self.assertIn("unflushed s[0:1] loads 1", r_bad_karg.stdout)
+
+            # Rule 1 bad case C: s_dcache_inv without s_wait_kmcnt 0x0 before s[0:1] read
+            asm_path.write_text(
+                "_Z11bad_nokmcntI8r4dchainEvv: ; @bad_nokmcnt\n"
+                "\ts_dcache_inv\n"
+                "\ts_load_b64 s[2:3], s[0:1], 0x3e0\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\tglobal_inv scope:SCOPE_DEV\n"
+                "\ts_dcache_inv\n"
+                "\ts_wait_kmcnt 0x0\n"
+                "\ts_endpgm\n",
+                encoding="utf-8",
+            )
+            r_bad_km = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), str(bd), str(out), "--reuse", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad_km.returncode, 1, r_bad_km.stdout + r_bad_km.stderr)
+            self.assertIn("unflushed s[0:1] loads 1", r_bad_km.stdout)
+
+            # Built-in --self-test mode passes cleanly without needing a HIP build
+            r_self = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/chain_scalar_audit_oot.py"), "--self-test"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_self.returncode, 0, r_self.stdout + r_self.stderr)
+            self.assertIn("0 mismatch(es)", r_self.stdout)
 
     def test_validate_ci_configs_kernels_order_and_placeholder_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
