@@ -217,15 +217,18 @@ def check_remote_ci(repo_slug: str, commit_sha: str, token: str) -> tuple[bool, 
         return False, f"failed to query commit status for {commit_sha[:12]} (HTTP {st})"
     state = str(data.get("state", "unknown"))
     statuses = data.get("statuses") or []
+    ok_cnt = sum(1 for s in statuses if s.get("status") == "success")
+    skip_cnt = sum(1 for s in statuses if s.get("status") == "skipped")
     non_ok = [
         f"{s.get('context')}={s.get('status')}"
         for s in statuses
-        if s.get("status") != "success"
+        if s.get("status") not in ("success", "skipped")
     ]
-    if state != "success" or non_ok:
-        detail = ", ".join(non_ok[:6]) if non_ok else f"state={state}"
+    if state != "success" or non_ok or ok_cnt == 0:
+        detail = ", ".join(non_ok[:6]) if non_ok else f"state={state}, success={ok_cnt}, skipped={skip_cnt}"
         return False, f"Codeberg CI not green on {commit_sha[:12]}: {detail}"
-    return True, f"Codeberg CI green on {commit_sha[:12]} ({len(statuses)} status(es) success)"
+    skip_note = f", {skip_cnt} skipped" if skip_cnt else ""
+    return True, f"Codeberg CI green on {commit_sha[:12]} ({ok_cnt} success{skip_note})"
 
 
 def check_remote_milestone(repo_slug: str, milestone_title: str, token: str) -> tuple[bool, str]:

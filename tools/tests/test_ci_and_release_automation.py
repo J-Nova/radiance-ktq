@@ -187,6 +187,52 @@ class TestRiskAndDraftReleaseTools(unittest.TestCase):
         ok_h_allow, _ = check_release_ready.check_risk_gate("high", allow_medium=False, allow_high=True)
         self.assertTrue(ok_h_allow)
 
+    def test_check_remote_ci_allows_skipped_path_filtered_jobs_on_green_commit(self) -> None:
+        saved_http = check_release_ready._http_json
+        try:
+            check_release_ready._http_json = lambda _url, token="": (
+                200,
+                {
+                    "state": "success",
+                    "statuses": [
+                        {"context": "CPU CI / Unit Tests", "status": "success"},
+                        {"context": "CPU CI / Host Build (clang)", "status": "skipped"},
+                        {"context": "CPU CI / Host Build (gcc)", "status": "skipped"},
+                    ],
+                },
+            )
+            ok, detail = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            self.assertTrue(ok, detail)
+            self.assertIn("1 success, 2 skipped", detail)
+
+            # All-skipped with zero success must still fail.
+            check_release_ready._http_json = lambda _url, token="": (
+                200,
+                {
+                    "state": "success",
+                    "statuses": [{"context": "CPU CI / Host Build (clang)", "status": "skipped"}],
+                },
+            )
+            ok_all_skip, detail_all_skip = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            self.assertFalse(ok_all_skip, detail_all_skip)
+
+            # Any pending or failure status must fail even if combined state says success.
+            check_release_ready._http_json = lambda _url, token="": (
+                200,
+                {
+                    "state": "success",
+                    "statuses": [
+                        {"context": "CPU CI / Unit Tests", "status": "success"},
+                        {"context": "CPU CI / Host Build (clang)", "status": "failure"},
+                    ],
+                },
+            )
+            ok_fail, detail_fail = check_release_ready.check_remote_ci("keptn42/radiance-ktq", "88e744bb18c0", "tok")
+            self.assertFalse(ok_fail, detail_fail)
+            self.assertIn("failure", detail_fail)
+        finally:
+            check_release_ready._http_json = saved_http
+
     def test_check_release_ready_and_create_draft_release_dry_run_cli(self) -> None:
         res_ready = subprocess.run(
             [
