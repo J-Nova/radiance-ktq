@@ -2656,7 +2656,7 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     brow_slice(w.sff.cs(), r0, rows, c.n_ff_shared / RAD_SCALE_GROUP),
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
     else if (sh_gu_ktq) {
-        const KtqAq* aq_gu = (w.aq_in && w.aq_in->op && wt_sh_gu.act_a8g128 &&
+        const KtqAq* aq_gu = (w.aq_in && w.aq_in->op && wt_sh_gu.is_ktqi &&
                               w.aq_in->takes(rows)) ? w.aq_in : nullptr;
         issue_ktq_proj_rows(c_, op_sh_gu, rows, r0, wt_sh_gu, w.h.x, g.n_embd, w.sgu,
                             2 * c.n_ff_shared, aq_gu);
