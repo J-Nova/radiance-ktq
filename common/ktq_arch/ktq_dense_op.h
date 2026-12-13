@@ -164,6 +164,8 @@ inline bool ktq_i8_encoding(const RadEncoding& e) {
  * mix writes one mode for the group, and a container whose metadata gives its members different
  * modes is refused here, by name, instead of serving a mode mix no search priced. */
 inline int ktq_act_same(const char* group, int layer, std::initializer_list<const KtqDenseWeight*> ws) {
+    /* a group with an int8 member reads stock's int8 pair, whatever the metadata's mode: KtqI8In checks it whole */
+    for (const KtqDenseWeight* w : ws) if (w->is_i8) return RAD_OK;
     const KtqDenseWeight* first = nullptr;
     for (const KtqDenseWeight* w : ws) {
         if (!first) { first = w; continue; }

@@ -5018,6 +5018,49 @@ void test_int8_records() {
     }
     printf("  -> OK (6 int8 groups: one had_quant_act_i8g each, 9 gemm_nt_q i8a8h over its pair, views at the rank's "
            "extents; 1 / 16 / 1024 rows at TP1 and TP2, lint clean)\n");
+    {   /* layer 0 with the fused a | b (ssm_ab) int8 too: the layer fuses, ab joins the qkv / z pair (one quantiser), whole on
+         * every rank at TP2 */
+        static std::vector<V3Weight> va;
+        va = v3;
+        va.push_back({ "blk.0.ssm_ab.weight", 64, KTQI_CB_MAD, 0, 128, 5120, 0, 0, 1 });
+        V3_WEIGHTS = va.data(); N_V3 = (int)va.size();
+        for (int world : { 1, 2 }) {
+            RadBuildCtx ctx = make_ctx(0, world, 4096, 262144);
+            RadBuilder b{};
+            assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+            int n_q = 0, n_gq = 0, n_ab = 0;
+            rad_buf ab_q8 = 0, qkv_q8 = 0;
+            for (const auto& op : b.ops) {
+                n_q += op.op == "had_quant_act_i8g";
+                if (op.op != "gemm_nt_q") continue;
+                ++n_gq;
+                const auto& wc = b.weights[op.w[0] - 1];
+                if (wc.name == "blk.0.ssm_ab.weight") {
+                    ++n_ab; ab_q8 = op.reads[0];
+                    assert(wc.d.shard == RAD_SHARD_NONE && wc.d.shape[0] == 128 && pint(op, "N", 0) == 128);
+                }
+                if (wc.name == "blk.0.ssm_qkv.weight") qkv_q8 = op.reads[0];
+            }
+            assert(n_q == 6 && n_gq == 10 && n_ab == 1 && ab_q8 && ab_q8 == qkv_q8);
+            for (int64_t T : { (int64_t)1, (int64_t)1024 }) {
+                static std::vector<int32_t> toks;
+                toks.assign((size_t)T, 0);
+                static int32_t out1[1] = { 0 };
+                static int32_t cu[3];
+                cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+                RadCtx c{};
+                c.rank = 0;
+                c.world = world;
+                RadBatch batch{};
+                batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+                batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+                qwen35_ktq::step(&c, &batch);
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+        }
+        V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+        printf("  -> OK (an int8 ssm_ab: the layer fuses, ab reads the qkv / z pair; whole at TP2; lint clean)\n");
+    }
     {   /* a group mixing int8 with ktqi: refused by name */
         for (auto& w : v3) if (!std::strcmp(w.name, "blk.0.ssm_z.weight")) w.i8 = 0;
         RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);

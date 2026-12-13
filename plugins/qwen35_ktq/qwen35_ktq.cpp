@@ -863,7 +863,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * A layer may instead hold them as one trellis weight, ssm_ab: a's rows, b's, then the first rows of a
      * again up to a multiple of 128 (the quantizer's LDLQ takes 128s; the padding is stored and its outputs unread),
      * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an ktqi weight (a
-     * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. */
+     * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. A stock int8 ssm_ab
+     * (ktq_i8_encoding) is served the same way, in an int8 qkv / z group (KtqI8In). */
     const int64_t ab_pair = 2 * n_head_v_all;
     const int64_t ab_rows = (ab_pair + 127) / 128 * 128;
     m.ab_rows.assign((size_t)g.n_layer, 0);
@@ -884,7 +885,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int64_t sh[RAD_MAX_RANK] = {0};
             uint32_t rk = 0;
             if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
-                ktqi_encoding_is(&enc)) {
+                (ktqi_encoding_is(&enc) || ktq_i8_encoding(enc))) {
                 if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
                     fprintf(stderr, QWEN35_KTQ_TAG ": blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);
