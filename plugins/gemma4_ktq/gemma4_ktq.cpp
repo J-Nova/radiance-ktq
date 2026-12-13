@@ -457,15 +457,7 @@ inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T,
 
 inline void G4Linear::ktq_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,
                                 const rad::ktq::KtqAq* aq, int64_t out_r0) const {
-    const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
-    if (aq) {
-        RAD_ISSUE_N(c, op, n, brow_slice(aq->x, r0, n, aq->x_width), RAD_W(xw.w_codes),
-                    RAD_W(xw.w_suh), RAD_W(xw.w_svh), xw.w_suh1 ? RAD_W(xw.w_suh1) : RAD_NONE,
-                    brow_slice(y, yr0, n, N), brows(aq->aq, n));
-        return;
-    }
-    RAD_ISSUE_N(c, op, n, brow_slice(a, r0, n, K), RAD_W(xw.w_codes), RAD_W(xw.w_suh), RAD_W(xw.w_svh),
-                xw.w_suh1 ? RAD_W(xw.w_suh1) : RAD_NONE, brow_slice(y, yr0, n, N));
+    rad::ktq::issue_ktq_proj_rows(c, op, n, r0, xw, a, K, y, N, aq, out_r0);
 }
 
 inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n,

@@ -734,9 +734,9 @@ bool perm_agrees(ktq::Source* s, int r16, int64_t rows, std::string* why) {
     return true;
 }
 
-/* m of one projection's trellis (I16 [k/16, n/16, m]). */
-int trellis_m(ktq::Source* s, const std::string& base, int64_t k, int64_t n, ktq::Tensor* t,
-              std::string* why) {
+/* Look up base.trellis and validate rank-3 I16 header and 1/8-step rate m. */
+int load_trellis_header(ktq::Source* s, const std::string& base, ktq::Tensor* t,
+                        std::string* why) {
     const int f = s->find(base + ".trellis", t, why);
     if (f < 0) return RAD_E_IO;
     if (f == 0) { *why = base + ".trellis is not in the source"; return RAD_E_NOTFOUND; }
@@ -751,13 +751,21 @@ int trellis_m(ktq::Source* s, const std::string& base, int64_t k, int64_t n, ktq
                ": not 16 K for a rate in 1/8 steps up to 8";
         return RAD_E_FORMAT;
     }
+    return (int)m;
+}
+
+/* m of one projection's trellis (I16 [k/16, n/16, m]). */
+int trellis_m(ktq::Source* s, const std::string& base, int64_t k, int64_t n, ktq::Tensor* t,
+              std::string* why) {
+    const int m = load_trellis_header(s, base, t, why);
+    if (m < 0) return m;
     if (k % 16 != 0 || n % 16 != 0 || t->shape[0] != k / 16 || t->shape[1] != n / 16) {
         *why = base + ".trellis is [" + std::to_string(t->shape[0]) + ", " +
                std::to_string(t->shape[1]) + ", " + std::to_string(m) +
                "]: does not match k=" + std::to_string(k) + " in, n=" + std::to_string(n) + " out";
         return RAD_E_SHAPE;
     }
-    return (int)m;
+    return m;
 }
 
 /* m of one row-sliced projection's trellis (I16 [k/16, n_src/16, m], covering [row_lo, row_lo + n)). */
@@ -774,20 +782,8 @@ int trellis_m_slice(ktq::Source* s, const std::string& base, int64_t k, int64_t 
                std::to_string(expect_rows);
         return RAD_E_SHAPE;
     }
-    const int f = s->find(base + ".trellis", t, why);
-    if (f < 0) return RAD_E_IO;
-    if (f == 0) { *why = base + ".trellis is not in the source"; return RAD_E_NOTFOUND; }
-    if (t->dtype != "I16" || t->shape.size() != 3) {
-        *why = base + ".trellis is " + t->dtype + " of rank " + std::to_string(t->shape.size()) +
-               "; want I16 [k/16, n/16, 16 K]";
-        return RAD_E_FORMAT;
-    }
-    const int64_t m = t->shape[2];
-    if (m > 1000 || !ktqi_rate_ok((int)m)) {
-        *why = base + ".trellis has a last dimension of " + std::to_string(m) +
-               ": not 16 K for a rate in 1/8 steps up to 8";
-        return RAD_E_FORMAT;
-    }
+    const int m = load_trellis_header(s, base, t, why);
+    if (m < 0) return m;
     if (t->shape[0] != k / 16 || t->shape[1] <= 0 ||
         t->shape[1] > std::numeric_limits<int64_t>::max() / 16 ||
         t->shape[1] * 16 < row_lo + n) {
@@ -797,7 +793,38 @@ int trellis_m_slice(ktq::Source* s, const std::string& base, int64_t k, int64_t 
                std::to_string(row_lo) + ", " + std::to_string(row_lo + n) + ")";
         return RAD_E_SHAPE;
     }
-    return (int)m;
+    return m;
+}
+
+/* Read [k/16, nt_src, m] int16 trellis from safetensors and transpose rows [tn_lo, tn_lo + n_tiles)
+ * into destination row tiles starting at dst_tn_off in rec (stride rw words, tw words per tile). */
+int read_trellis_tiles(const char* wname, const std::string& base, ktq::Source* s,
+                       const ktq::Tensor& t, int64_t k, int64_t nt_src, int64_t tn_lo,
+                       int64_t n_tiles, int64_t dst_tn_off, int64_t rw, int64_t tw,
+                       uint32_t* rec) {
+    const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)nt_src, utw = (uint64_t)tw;
+    if (nt > 0 && utw > 0 &&
+        (nt > std::numeric_limits<uint64_t>::max() / utw ||
+         kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw))) {
+        say(wname, base + ".trellis: byte size overflows");
+        return RAD_E_SHAPE;
+    }
+    const uint64_t need_bytes = kt * nt * utw * 4ull;
+    if (t.bytes() != need_bytes) {
+        say(wname, base + ".trellis: safetensors byte length " + std::to_string(t.bytes()) +
+                       " does not match expected " + std::to_string(need_bytes) + " bytes");
+        return RAD_E_FORMAT;
+    }
+    if (need_bytes / 4 > std::numeric_limits<size_t>::max() / sizeof(uint32_t))
+        return RAD_E_NOMEM;
+    std::vector<uint32_t> tr((size_t)(need_bytes / 4));
+    std::string why;
+    if (!s->read(t, tr.data(), &why)) { say(wname, why); return RAD_E_IO; }
+    for (int64_t tn = 0; tn < n_tiles; ++tn)
+        for (int64_t tk = 0; tk < k / 16; ++tk)
+            std::memcpy(rec + (dst_tn_off + tn) * rw + tk * tw,
+                        tr.data() + (tk * nt_src + (tn_lo + tn)) * tw, (size_t)tw * 4);
+    return RAD_OK;
 }
 
 /* The checkpoint name of projection `i` of a weight under `prefix`. */
@@ -986,30 +1013,9 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
             }
             const int gs = fetch(s, base + ".svh", "F16", {prows[i]}, svh + row_offs[i], &why);
             if (gs != RAD_OK) { say(w->name, why); return gs; }
-            const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)(prows[i] / 16),
-                           utw = (uint64_t)tw;
-            if (nt > 0 && utw > 0 &&
-                (nt > std::numeric_limits<uint64_t>::max() / utw ||
-                 kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw))) {
-                say(w->name, base + ".trellis: byte size overflows");
-                return RAD_E_SHAPE;
-            }
-            const uint64_t need_bytes = kt * nt * utw * 4ull;
-            if (t.bytes() != need_bytes) {
-                say(w->name, base + ".trellis: safetensors byte length " +
-                                 std::to_string(t.bytes()) + " does not match expected " +
-                                 std::to_string(need_bytes) + " bytes");
-                return RAD_E_FORMAT;
-            }
-            if (need_bytes / 4 > std::numeric_limits<size_t>::max() / sizeof(uint32_t))
-                return RAD_E_NOMEM;
-            std::vector<uint32_t> tr((size_t)(need_bytes / 4));
-            if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
-            const int64_t tn_off = row_offs[i] / 16;
-            for (int64_t tn = 0; tn < prows[i] / 16; ++tn)
-                for (int64_t tk = 0; tk < k / 16; ++tk)
-                    std::memcpy(rec + (tn_off + tn) * rw + tk * tw,
-                                tr.data() + (tk * nt + tn) * tw, (size_t)tw * 4);
+            const int ts = read_trellis_tiles(w->name, base, s, t, k, prows[i] / 16, 0,
+                                              prows[i] / 16, row_offs[i] / 16, rw, tw, rec);
+            if (ts != RAD_OK) return ts;
         }
         return RAD_OK;
     }
@@ -1047,28 +1053,10 @@ int quantize_i(const RadParam* o, int n_o, const RadQuantWeight* w, float*, int6
         }
         /* exllamav3's [k/16][nt_src][m] int16 = tile (tk, tn) at (tk nt_src + tn) m / 2 words ->
          * table row tn, k order */
-        const uint64_t kt = (uint64_t)(k / 16), nt = (uint64_t)nt_src, utw = (uint64_t)tw;
-        if (nt > 0 && utw > 0 &&
-            (nt > std::numeric_limits<uint64_t>::max() / utw ||
-             kt > (std::numeric_limits<uint64_t>::max() / 4ull) / (nt * utw))) {
-            say(w->name, base + ".trellis: byte size overflows");
-            return RAD_E_SHAPE;
-        }
-        const uint64_t need_bytes = kt * nt * utw * 4ull;
-        if (t.bytes() != need_bytes) {
-            say(w->name, base + ".trellis: safetensors byte length " + std::to_string(t.bytes()) +
-                             " does not match expected " + std::to_string(need_bytes) + " bytes");
-            return RAD_E_FORMAT;
-        }
-        if (need_bytes / 4 > std::numeric_limits<size_t>::max() / sizeof(uint32_t))
-            return RAD_E_NOMEM;
-        std::vector<uint32_t> tr((size_t)(need_bytes / 4));
-        if (!s->read(t, tr.data(), &why)) { say(w->name, why); return RAD_E_IO; }
         const int64_t tn_lo = nm.slice ? nm.row_lo / 16 : 0;
-        for (int64_t tn = 0; tn < n / 16; ++tn)
-            for (int64_t tk = 0; tk < k / 16; ++tk)
-                std::memcpy(rec + (i * (n / 16) + tn) * rw + tk * tw,
-                            tr.data() + (tk * nt_src + (tn_lo + tn)) * tw, (size_t)tw * 4);
+        const int ts = read_trellis_tiles(w->name, base, s, t, k, nt_src, tn_lo, n / 16,
+                                          i * (n / 16), rw, tw, rec);
+        if (ts != RAD_OK) return ts;
     }
     return RAD_OK;   /* codes: one zero bit a row, already zeroed */
     } catch (const std::bad_alloc&) {
