@@ -19,8 +19,9 @@
  * normed input: the shared gate [1, n_embd], the stacked gate_up [2 n_ff, n_embd], down [n_embd, n_ff]) and
  * everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless listed. r16: the rows are
  * stored in R16 order (ktqi_encoding_make_r16; the head). bad_cb: a transform the read refuses, to drive the
- * codebook class of the routed refusals. */
-struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int bad_cb = 0; };
+ * codebook class of the routed refusals. i8: the entry is radiance's own rotated int8 (i8a8h: int8 codes, a bf16 scale a
+ * (row, 128 of K), fwht128), served per tensor beside the ktqi weights (test_int8_records). */
+struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int bad_cb = 0; int i8 = 0; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
 static int EXPERTS_PLAIN = 0;   /* the routed build's refusal class: the experts' encoding answers plain bf16 */
@@ -43,6 +44,11 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
             }
             if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
             if (rank) *rank = 2;
+            if (V3_WEIGHTS[i].i8) {
+                *out = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+                rad_enc_copy_str(out->transform, "fwht128");
+                return RAD_OK;
+            }
             const int s = V3_WEIGHTS[i].r16 ? ktqi_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
                                                                      V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
                                            : ktqi_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
@@ -121,6 +127,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #undef QWEN35_KTQ_MOE
 #undef rad_weight_encoding
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -4881,6 +4888,171 @@ void test_host_tables_i8_per_row_and_hpack() {
     printf("  -> OK\n");
 }
 
+/* Per-tensor stock int8 records (ktq_dense_op.h KtqI8In; w375): a 4-layer trunk of ktqi a8g128 weights where layer 0's
+ * GDN input group (ssm_qkv / ssm_z), its ssm_out and ffn_gate_up, and layer 3's attention input group (qg / k / v), its
+ * attn_output and ffn_down are radiance's rotated int8 (i8a8h). Declared: each int8 group's one had_quant_act_i8g over
+ * the group's bf16 input (6 groups), one gemm_nt_q at i8a8h a weight (9) reading that pair, the codes and scale views at
+ * the rank's extents (row parts kept), no AQ plane for those groups; the other weights keep ktqi_dense and their sites.
+ * Steps of 1, 16 and 1024 rows issue every pair before its readers, lint clean; TP2 the same. Refused by name: a group
+ * mixing int8 with ktqi, an int8 head. */
+void test_int8_records() {
+    printf("[TEST] Checking per-tensor int8 records: one quantiser a group, gemm_nt_q at i8a8h, TP2, refusals...\n");
+    static std::vector<V3Weight> v3;
+    static std::vector<std::string> names, keys_s;
+    static std::vector<const char*> keys, vals;
+    v3.clear(); names.clear(); keys_s.clear(); keys.clear(); vals.clear();
+    names.reserve(64);
+    struct Sh { const char* fmt; int64_t rows, cols; int stacked; };
+    const Sh gdn[] = { { "blk.%d.ssm_qkv.weight", 10240, 5120, 0 }, { "blk.%d.ssm_z.weight", 6144, 5120, 0 },
+                       { "blk.%d.ssm_out.weight", 5120, 6144, 0 } };
+    const Sh att[] = { { "blk.%d.attn_qg.weight", 12288, 5120, 0 }, { "blk.%d.attn_k.weight", 1024, 5120, 0 },
+                       { "blk.%d.attn_v.weight", 1024, 5120, 0 }, { "blk.%d.attn_output.weight", 5120, 6144, 0 } };
+    const Sh mlp[] = { { "blk.%d.ffn_gate_up.weight", 34816, 5120, 1 }, { "blk.%d.ffn_down.weight", 5120, 17408, 0 } };
+    const char* int8[] = { "blk.0.ssm_qkv.weight", "blk.0.ssm_z.weight", "blk.0.ssm_out.weight", "blk.0.ffn_gate_up.weight",
+                           "blk.3.attn_qg.weight", "blk.3.attn_k.weight", "blk.3.attn_v.weight", "blk.3.attn_output.weight",
+                           "blk.3.ffn_down.weight" };
+    std::vector<std::pair<const Sh*, int>> all;
+    for (int l = 0; l < 4; ++l) {
+        if (l == 3) for (const Sh& x : att) all.push_back({ &x, l });
+        else for (const Sh& x : gdn) all.push_back({ &x, l });
+        for (const Sh& x : mlp) all.push_back({ &x, l });
+    }
+    for (auto& e : all) {
+        char nm[96];
+        std::snprintf(nm, sizeof nm, e.first->fmt, e.second);
+        names.push_back(nm);
+        keys_s.push_back(std::string("ktq.act.") + nm);
+    }
+    for (size_t i = 0; i < all.size(); ++i) {
+        const Sh& x = *all[i].first;
+        int is8 = 0;
+        for (const char* n : int8) is8 |= names[i] == n;
+        v3.push_back({ names[i].c_str(), 64, KTQI_CB_MAD, x.stacked, x.rows, x.cols, 0, 0, is8 });
+        keys.push_back(keys_s[i].c_str());
+        vals.push_back("a8g128");
+    }
+    V3_WEIGHTS = v3.data(); N_V3 = (int)v3.size();
+    RadModelMeta m = make_qwen35_meta(4);
+    m.n_kv = (int)keys.size(); m.kv_key = keys.data(); m.kv_val = vals.data();
+    auto pint = [](const RecOp& op, const char* k, long long dflt) {
+        for (const auto& p : op.p) if (p.key == k) return (long long)p.ival;
+        return dflt;
+    };
+    auto pstr = [](const RecOp& op, const char* k) {
+        for (const auto& p : op.p) if (p.key == k) return p.sval;
+        return std::string();
+    };
+    auto buf_name = [](const RadBuilder& b, rad_buf h) { return h && h <= b.bufs.size() ? b.bufs[h - 1].name : std::string(); };
+    for (int world : { 1, 2 }) {
+        RadBuildCtx ctx = make_ctx(0, world, 4096, 262144);
+        RadBuilder b{};
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        int n_q = 0, n_gq = 0, n_ktqi = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "had_quant_act_i8g") {
+                ++n_q;
+                assert(pint(op, "group", 0) == 128 && op.reads.size() == 1 && op.writes.size() == 2);
+                const std::string x = buf_name(b, op.reads[0]);
+                const long long n = pint(op, "n", 0);
+                assert((x == "h" && n == 5120) || (x == "attn_out" && n == 6144 / world) || (x == "gdn_o" && n == 6144 / world) ||
+                       (x == "ffn" && n == 17408 / world));
+            } else if (op.op == "gemm_nt_q") {
+                ++n_gq;
+                assert(pstr(op, "dtype") == "i8a8h" && pint(op, "group", 0) == 128 && op.w.size() == 2 && op.reads.size() == 2);
+                const auto& wc = b.weights[op.w[0] - 1];
+                const auto& ws = b.weights[op.w[1] - 1];
+                bool listed = false;
+                for (const char* n : int8) listed |= wc.name == n;
+                assert(listed && wc.d.dtype == RAD_I8 && wc.d.planes && !std::strcmp(wc.d.planes, "codes"));
+                assert(ws.d.dtype == RAD_BF16 && ws.d.planes && !std::strcmp(ws.d.planes, "scale") &&
+                       ws.name == wc.name.substr(0, wc.name.size() - 7) + ".scale" &&
+                       ws.d.shape[0] == wc.d.shape[0] && ws.d.shape[1] * 128 == wc.d.shape[1] &&
+                       ws.d.shard == wc.d.shard && ws.d.n_row_parts == wc.d.n_row_parts);
+                assert(pint(op, "N", 0) == wc.d.shape[0] && pint(op, "K", 0) == wc.d.shape[1]);
+                if (wc.name == "blk.0.ssm_qkv.weight")
+                    assert(wc.d.shard == RAD_SHARD_ROW && wc.d.n_row_parts == 3 && wc.d.shape[0] == 10240 / world &&
+                           wc.d.row_parts[2] == 6144 / world);
+                if (wc.name == "blk.0.ffn_gate_up.weight")
+                    assert(wc.d.n_row_parts == 2 && wc.d.row_parts[0] == 17408 / world && wc.d.shape[0] == 34816 / world);
+                if (wc.name == "blk.3.ffn_down.weight")
+                    assert(wc.d.shard == RAD_SHARD_COL && wc.d.shape[1] == 17408 / world && ws.d.shape[1] == 136 / world);
+                /* its input is the pair one had_quant_act_i8g writes */
+                int writers = 0;
+                for (const auto& q : b.ops)
+                    if (q.op == "had_quant_act_i8g" && q.writes[0] == op.reads[0] && q.writes[1] == op.reads[1]) ++writers;
+                assert(writers == 1);
+            } else if (op.op == qwen35_ktq::kKtqiDenseOp) {
+                ++n_ktqi;
+                const std::string w = b.weights[op.w[0] - 1].name;
+                for (const char* n : int8) assert(w != std::string(n) + ".record");
+            }
+        }
+        assert(n_q == 6 && n_gq == 9 && n_ktqi == 21 - 9);   /* the 12 other trunk weights; the head is bf16 here */
+        for (int64_t T : { (int64_t)1, (int64_t)16, (int64_t)1024 }) {
+            static std::vector<int32_t> toks;
+            toks.assign((size_t)T, 0);
+            static int32_t out1[1] = { 0 };
+            static int32_t cu[3];
+            cu[0] = 0; cu[1] = (int32_t)T; cu[2] = (int32_t)T;
+            RadCtx c{};
+            c.rank = 0;
+            c.world = world;
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1; batch.n_out = 1;
+            batch.token_ids = toks.data(); batch.out_ids = out1; batch.cu_seqlens = cu;
+            qwen35_ktq::step(&c, &batch);
+            int iq = 0, ig = 0;
+            std::vector<rad_buf> written;
+            for (const auto& is : c.issues) {
+                const auto* d = b.op_of(is.op);
+                if (!d) continue;
+                if (d->op == "had_quant_act_i8g") { ++iq; written.push_back(d->writes[0]); }
+                if (d->op == "gemm_nt_q") {
+                    ++ig;
+                    assert(std::find(written.begin(), written.end(), d->reads[0]) != written.end());   /* pair first */
+                }
+            }
+            assert(iq == 6 && ig == 9);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+    printf("  -> OK (6 int8 groups: one had_quant_act_i8g each, 9 gemm_nt_q i8a8h over its pair, views at the rank's "
+           "extents; 1 / 16 / 1024 rows at TP1 and TP2, lint clean)\n");
+    {   /* a group mixing int8 with ktqi: refused by name */
+        for (auto& w : v3) if (!std::strcmp(w.name, "blk.0.ssm_z.weight")) w.i8 = 0;
+        RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
+        RadBuilder b{};
+        int st = 0;
+        std::string err;
+        {
+            AbStderr ce;
+            st = qwen35_ktq::declare(&b, &m, &ctx);
+            err = ce.text();
+        }
+        for (auto& w : v3) if (!std::strcmp(w.name, "blk.0.ssm_z.weight")) w.i8 = 1;
+        assert(st == RAD_E_FORMAT && err.find("int8 as a whole") != std::string::npos &&
+               err.find("blk.0.ssm_qkv.weight") != std::string::npos);
+    }
+    {   /* an int8 head: refused by name */
+        static std::vector<V3Weight> vh;
+        vh = v3;
+        vh.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, 248320, 5120, 0, 0, 1 });
+        V3_WEIGHTS = vh.data(); N_V3 = (int)vh.size();
+        RadBuildCtx ctx = make_ctx(0, 1, 4096, 262144);
+        RadBuilder b{};
+        int st = 0;
+        std::string err;
+        {
+            AbStderr ce;
+            st = qwen35_ktq::declare(&b, &m, &ctx);
+            err = ce.text();
+        }
+        assert(st == RAD_E_FORMAT && err.find("'output.weight' is an int8 weight") != std::string::npos);
+    }
+    printf("  -> OK (refused by name: ssm_qkv int8 beside a ktqi ssm_z, an int8 head)\n");
+    V3_WEIGHTS = nullptr; N_V3 = 0;
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -4892,6 +5064,7 @@ int main() {
     test_kernel_opts();
     test_fuse();
     test_ab();
+    test_int8_records();
     test_tp();
     test_moe_ktqi();
     test_moe_ktqi_tp2();
