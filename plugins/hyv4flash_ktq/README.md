@@ -4,7 +4,7 @@ Output plugin: `architectures/hyv4flash.so` (Plugin ABI 50, stock Radiance `v2.9
 
 The unquantised `""` claim preserves compatibility with legacy Hy4-flash KTQ containers written with `source quant: (none)` as well as stock BF16/FP8/MXFP4 imports, while the explicit `"ktq"` and `"exl3"` claims support newly converted KTQ containers and prepare for later retirement of the stock `hyv4flash.so` shadow.
 
-Out-of-tree architecture plugin for **Tencent Hy4-flash** (Tier 4 WIP -> Tier 3): KTQ routed MoE experts, MLA with sparse QSA/DSA indexer, Engram tables, DFly2 speculation, and BF16 vision/video tower.
+Out-of-tree architecture plugin for **Tencent Hy4-flash** (Tier 3: Good Support): KTQ routed MoE experts, MLA with sparse QSA/DSA indexer, Engram tables, DFly2 speculation, and BF16 vision/video tower.
 
 ## Capabilities and Stock `v2.9.0` Notes
 
