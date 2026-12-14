@@ -922,6 +922,31 @@ static void issue_gather_hc_write_read(RadCtx* c_, rad_op op, int64_t rows,
 }
 #endif
 
+static int parse_f32_router_opt(const RadModelMeta* meta, const char** src_out) {
+    const char* opt = (meta && meta->options && meta->n_options > 0)
+        ? rad_param_gets(meta->options, meta->n_options, "f32-router", "auto")
+        : "auto";
+    if (!opt || !opt[0] || std::strcmp(opt, "auto") == 0) {
+        const char* env = std::getenv("RADIANCE_Q4_F32_ROUTER");
+        if (env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 ||
+                    std::strcmp(env, "true") == 0)) {
+            if (src_out) *src_out = "RADIANCE_Q4_F32_ROUTER";
+            return 1;
+        }
+        if (src_out) *src_out = "default";
+        return 0;
+    }
+    if (std::strcmp(opt, "on") == 0) {
+        if (src_out) *src_out = "plugin-options: f32-router=on";
+        return 1;
+    }
+    if (std::strcmp(opt, "off") == 0) {
+        if (src_out) *src_out = "plugin-options: f32-router=off";
+        return 0;
+    }
+    return -1;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     KtqActScope act_scope(meta, QWEN4_KTQ_ARCH_ID);
     const int slot = rad_build_slot(ctx);
@@ -949,6 +974,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Qwen4-Exp / Qwen4-MoE RMSNorm uses (1 + weight); GDN output norm uses plain weight. */
     g.wadd    = 1.0f;
     g.wadd_qk = 1.0f;
+
+    /* ---- Opt-in f32 router option (ABI 50 plugin-options: f32-router, env fallback
+     * RADIANCE_Q4_F32_ROUTER; default off). Validated for all variants; applied on MoE builds. */
+    const char* f32_router_src = "default";
+    const int f32_router_opt = parse_f32_router_opt(meta, &f32_router_src);
+    if (f32_router_opt < 0) {
+        std::fprintf(stderr, "radiance: %s: invalid plugin-options f32-router value "
+                             "(expected auto, on, or off)\n", QWEN4_KTQ_ARCH_ID);
+        return RAD_E_INVAL;
+    }
+#if QWEN4_KTQ_DENSE
+    (void)f32_router_src;
+    (void)f32_router_opt;
+#endif
 
     /* ---- GatedResidual (HyperConn) geometry. */
     m.hccfg.hc      = meta_int_q4(meta, "hc_count", 0);
@@ -1265,6 +1304,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              QWEN4_KTQ_ARCH_ID, (long long)mc.n_ff_shared, g.world);
                 return RAD_E_INVAL;
             }
+        }
+        if (f32_router_opt > 0) {
+            mc.f32_router = 1;
+            rad_note(b, "%s: f32 router enabled (%s; logits in f32 through top-k)",
+                     QWEN4_KTQ_ARCH_ID, f32_router_src);
         }
     }
 
@@ -1755,7 +1799,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.rows_xb  = std::min<int64_t>(T, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ { g.n_embd, 3 }, { q_dim, 1 }, { v_dim, 1 }, { g.n_ff, 1 } });
 #else
-    m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {T, m.moecfg.n_expert_all});
+    m.b_rlogits = decl_b(b, nm.f("moe_logits"), m.moecfg.f32_router ? RAD_F32 : g.act_dtype,
+                         {T, m.moecfg.n_expert_all});
     m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {T, m.moecfg.top_k});
     m.b_ew      = decl_b(b, nm.f("moe_ew"),     g.act_dtype, {T, m.moecfg.top_k});
     m.b_eoff    = decl_b(b, nm.f("moe_eoff"),   RAD_I32,     {m.moecfg.n_expert + 1});

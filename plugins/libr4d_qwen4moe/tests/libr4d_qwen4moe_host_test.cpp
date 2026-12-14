@@ -30,6 +30,15 @@ int     r4d_rad_q4_ar_host_init(const RadParam*, int, int, int, void**) { return
 void    r4d_rad_q4_ar_fini(void*)                                     {}
 int     r4d_rad_ar_hc_write_read(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_gather_hc_write_read(const RadArgs*, RadStream)    { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_topk_f32(const RadArgs*, RadStream)            { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_topk_scatter_f32(const RadArgs*, RadStream)    { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_gemm_topk_scatter_f32_init(const RadParam*, int, int, int, void**) {
+    return RAD_E_UNSUPPORTED;
+}
+void    r4d_rad_router_gemm_topk_scatter_f32_fini(void*)              {}
+int     r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
 }
 
 namespace {
@@ -88,29 +97,47 @@ TEST(exports_match_abi_and_plugin_info) {
     CHECK(std::strcmp(info->name, "libr4d_qwen4moe") == 0);
     CHECK(std::strcmp(info->build_target, "gfx1201") == 0);
 
-    CHECK_EQ(rad_kernel_schema_count(), 5);
+    CHECK_EQ(rad_kernel_schema_count(), 8);
 
     const RadOpSchema* qs = find_schema("qsa_score");
     REQUIRE(qs != nullptr);
     CHECK_EQ(qs->n_params, 6);
     CHECK_EQ(qs->n_operands, 6);
 
-    /* Stock v2.7.0 ops must not be shadowed by libr4d_qwen4moe. */
+    /* Stock v2.9.0 ops must not be shadowed by libr4d_qwen4moe. */
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
     CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
     CHECK(find_schema("qsa_work_bkey_tail") == nullptr);
     CHECK(find_schema("hc_write") == nullptr);
     CHECK(find_schema("hc_read") == nullptr);
     CHECK(find_schema("hc_write_read") == nullptr);
+    CHECK(find_schema("router_topk") == nullptr);
+    CHECK(find_schema("router_topk_scatter") == nullptr);
+    CHECK(find_schema("router_gemm_topk_scatter") == nullptr);
 
     CHECK(find_schema("gather_hc_write") != nullptr);
     CHECK(find_schema("gather_hc_write_read") != nullptr);
     CHECK(find_schema("ar_hc_write_read") != nullptr);
     CHECK(find_schema("ar_gather_hc_write_read") != nullptr);
+
+    const RadOpSchema* rt = find_schema("router_topk_f32");
+    REQUIRE(rt != nullptr);
+    CHECK_EQ(rt->n_params, 5);
+    CHECK_EQ(rt->n_operands, 3);
+
+    const RadOpSchema* rts = find_schema("router_topk_scatter_f32");
+    REQUIRE(rts != nullptr);
+    CHECK_EQ(rts->n_params, 8);
+    CHECK_EQ(rts->n_operands, 6);
+
+    const RadOpSchema* rgts = find_schema("router_gemm_topk_scatter_f32");
+    REQUIRE(rgts != nullptr);
+    CHECK_EQ(rgts->n_params, 9);
+    CHECK_EQ(rgts->n_operands, 10);
 }
 
 TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
-    CHECK_EQ(rad_kernel_count(), 7);
+    CHECK_EQ(rad_kernel_count(), 10);
     for (int i = 0; i < rad_kernel_count(); ++i) {
         const RadKernelInfo* k = rad_kernel_at(i);
         REQUIRE(k != nullptr);
@@ -119,11 +146,12 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
         CHECK(k->opd_shape != nullptr);
         CHECK_EQ(rad_kernel_chain(i), 2);
         CHECK_EQ(k->priority, (int)R4D_PRIO_ONLY);
-        const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
-        const bool is_gwr = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
+        const bool is_ar   = (std::strncmp(k->name, "ar_", 3) == 0);
+        const bool is_gwr  = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
+        const bool is_rgts = (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0);
         CHECK_EQ(rad_kernel_collective(i), is_ar ? 1 : 0);
-        CHECK_EQ(rad_kernel_concurrent(i), (is_ar || is_gwr) ? 0 : 1);
-        if (is_ar) {
+        CHECK_EQ(rad_kernel_concurrent(i), (is_ar || is_gwr || is_rgts) ? 0 : 1);
+        if (is_ar || is_rgts) {
             CHECK(k->init != nullptr);
             CHECK(k->fini != nullptr);
         } else {
@@ -190,6 +218,61 @@ TEST(opd_shapes_cover_all_ops) {
     CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
     CHECK_EQ(d.shape[0], 4LL);
     CHECK_EQ(d.shape[1], 2048LL);
+
+    /* 3. F32 router ops */
+    RadParam p_rt[] = {
+        p_int("M", 16), p_int("n_expert", 256), p_int("top_k", 8), p_int("norm", 1),
+        p_str("dtype", "f32"),
+    };
+    CHECK_EQ(r4d_shape_router_topk_f32(p_rt, 5, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[0], 16LL);
+    CHECK_EQ(d.shape[1], 256LL);
+    CHECK_EQ(r4d_shape_router_topk_f32(p_rt, 5, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d.shape[1], 8LL);
+    CHECK_EQ(r4d_shape_router_topk_f32(p_rt, 5, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[1], 8LL);
+
+    RadParam p_rt_bad[] = {
+        p_int("M", 16), p_int("n_expert", 256), p_int("top_k", 8), p_int("norm", 1),
+        p_str("dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_router_topk_f32(p_rt_bad, 5, 0, &d), RAD_E_UNSUPPORTED);
+
+    RadParam p_rts[] = {
+        p_int("M", 8), p_int("n_expert", 256), p_int("n_local", 128), p_int("top_k", 8),
+        p_int("norm", 1), p_str("dtype", "f32"),
+    };
+    CHECK_EQ(r4d_shape_router_topk_scatter_f32(p_rts, 6, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(r4d_shape_router_topk_scatter_f32(p_rts, 6, 3, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_I32);
+    CHECK_EQ(d.shape[0], 64LL);
+    CHECK_EQ(r4d_shape_router_topk_scatter_f32(p_rts, 6, 4, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 129LL);
+    CHECK_EQ(r4d_shape_router_topk_scatter_f32(p_rts, 6, 5, &d), RAD_OK);
+    CHECK_EQ(d.shape[0], 128LL);
+
+    RadParam p_rg[] = {
+        p_int("M", 8), p_int("K", 2048), p_int("n_expert", 256), p_int("n_local", 256),
+        p_int("top_k", 8), p_int("norm", 1), p_str("dtype", "f32"),
+    };
+    CHECK_EQ(r4d_shape_router_gemm_topk_scatter_f32(p_rg, 7, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 8LL);
+    CHECK_EQ(d.shape[1], 2048LL);
+    CHECK_EQ(r4d_shape_router_gemm_topk_scatter_f32(p_rg, 7, 3, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[1], 256LL);
+    CHECK_EQ(r4d_shape_router_gemm_topk_scatter_f32(p_rg, 7, 5, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[1], 8LL);
+    CHECK_EQ(r4d_shape_router_gemm_topk_scatter_f32(p_rg, 7, 9, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(d.shape[0], 8LL);
+    CHECK_EQ(d.shape[1], 1LL);
 }
 
 RAD_TEST_MAIN()

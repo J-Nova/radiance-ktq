@@ -1561,6 +1561,421 @@ void run_ar_hc_write_read_case(const RadKernelInfo* ki, const char* tag,
     }
 }
 
+/* ------------------------------------------------------------------ f32 router GPU tests */
+
+void ref_router_topk_f32(const std::vector<float>& lg, int M, int ne, int top_k, int norm,
+                         std::vector<int32_t>& ids, std::vector<uint16_t>& ew) {
+    ids.assign((size_t)M * (size_t)top_k, -1);
+    ew.assign((size_t)M * (size_t)top_k, 0);
+    for (int m = 0; m < M; ++m) {
+        const float* row = lg.data() + (size_t)m * (size_t)ne;
+        float mx = -INFINITY;
+        for (int e = 0; e < ne; ++e) {
+            if (!std::isnan(row[e]) && row[e] > mx) mx = row[e];
+        }
+        float sum = 0.0f;
+        for (int e = 0; e < ne; ++e) {
+            if (!std::isnan(row[e])) sum += std::exp(row[e] - mx);
+        }
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        std::vector<int> used(ne, 0);
+        std::vector<float> p_sel;
+        std::vector<uint16_t> pb_sel;
+        for (int r = 0; r < top_k; ++r) {
+            int best_e = -1;
+            float best_v = -INFINITY;
+            for (int e = 0; e < ne; ++e) {
+                if (used[e] || std::isnan(row[e])) continue;
+                if (best_e < 0 || row[e] > best_v) {
+                    best_e = e;
+                    best_v = row[e];
+                }
+            }
+            if (best_e < 0) break;
+            used[best_e] = 1;
+            const float p = std::exp(best_v - mx) * inv;
+            ids[(size_t)m * (size_t)top_k + (size_t)r] = best_e;
+            p_sel.push_back(p);
+            pb_sel.push_back(f2bf(p));
+        }
+        float wsum = 0.0f;
+        for (float p : p_sel) wsum += p;
+        for (size_t r = 0; r < p_sel.size(); ++r) {
+            ew[(size_t)m * (size_t)top_k + r] =
+                (norm && wsum > 0.0f) ? f2bf(bf2f(pb_sel[r]) * (1.0f / wsum)) : pb_sel[r];
+        }
+    }
+}
+
+void ref_moe_scatter(const std::vector<int32_t>& ids, int M, int top_k, int n_local, int base,
+                     const std::vector<int>& prot,
+                     std::vector<int32_t>& sorted, std::vector<int32_t>& off,
+                     std::vector<int32_t>& cnt) {
+    auto place = [&](int e) -> int {
+        int below = 0;
+        for (size_t j = 0; j < prot.size(); ++j) {
+            if (prot[j] == e) return n_local - (int)prot.size() + (int)j;
+            if (prot[j] < e) ++below;
+        }
+        return e - below;
+    };
+    const int T = M * top_k;
+    cnt.assign((size_t)n_local, 0);
+    std::vector<int> slot_e((size_t)T, -1);
+    for (int i = 0; i < T; ++i) {
+        const int l = ids[(size_t)i] - base;
+        if (l >= 0 && l < n_local) {
+            const int p = place(l);
+            slot_e[(size_t)i] = p;
+            ++cnt[(size_t)p];
+        }
+    }
+    off.assign((size_t)n_local + 1, 0);
+    for (int e = 0; e < n_local; ++e) off[(size_t)e + 1] = off[(size_t)e] + cnt[(size_t)e];
+    sorted.assign((size_t)T, -1);
+    std::vector<int32_t> cur = off;
+    for (int i = 0; i < T; ++i) {
+        const int p = slot_e[(size_t)i];
+        if (p >= 0) sorted[(size_t)cur[(size_t)p]++] = i;
+    }
+}
+
+int bf16_ulp_diff(uint16_t a, uint16_t b) {
+    auto to_ord = [](uint16_t h) -> int32_t {
+        if (h == 0x8000u) h = 0u;
+        return (h & 0x8000u) ? -(int32_t)(h & 0x7fffu) : (int32_t)h;
+    };
+    const int32_t d = to_ord(a) - to_ord(b);
+    return d < 0 ? -d : d;
+}
+
+void run_router_topk_f32_case(const RadKernelInfo* k_rt, const char* tag,
+                              int M, int ne, int top_k, int norm, bool bf16_collide) {
+    std::vector<float> h_lg((size_t)M * (size_t)ne);
+    for (int m = 0; m < M; ++m) {
+        for (int e = 0; e < ne; ++e) {
+            if (bf16_collide) {
+                /* Values around 1.0 that all round to the same bf16 (1.0f = 0x3f80) but have
+                 * distinct f32 order, plus exact ties on row 0 (experts 3 and 7). */
+                float v = 1.0f + 1.0e-5f * (float)((e * 37 + m * 13) % ne);
+                if (m == 0 && (e == 3 || e == 7)) v = 1.0035f;
+                h_lg[(size_t)m * (size_t)ne + (size_t)e] = v;
+            } else {
+                h_lg[(size_t)m * (size_t)ne + (size_t)e] = rndf(-3.0f, 3.0f);
+            }
+        }
+    }
+    std::vector<int32_t> ref_ids;
+    std::vector<uint16_t> ref_ew;
+    ref_router_topk_f32(h_lg, M, ne, top_k, norm, ref_ids, ref_ew);
+
+    DevBuf<float> d_lg(h_lg);
+    DevBuf<int32_t> d_ids0((size_t)M * (size_t)top_k), d_ids1((size_t)M * (size_t)top_k);
+    DevBuf<uint16_t> d_ew0((size_t)M * (size_t)top_k), d_ew1((size_t)M * (size_t)top_k);
+
+    auto run_one = [&](int chain_v, DevBuf<int32_t>& d_ids, DevBuf<uint16_t>& d_ew) -> int {
+        RadTensor ts[3] = {
+            mk_t(d_lg.ptr, RAD_F32, { M, ne }),
+            mk_t(d_ids.ptr, RAD_I32, { M, top_k }),
+            mk_t(d_ew.ptr, RAD_BF16, { M, top_k }),
+        };
+        RadParam ps[6] = {
+            RAD_INT("M", M), RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
+            RAD_INT("norm", norm), RAD_STR("dtype", "f32"), RAD_INT("chain", chain_v),
+        };
+        RadArgs a{ ts, 3, ps, 6, nullptr, 0 };
+        const int rc = k_rt->launch(&a, nullptr);
+        HIPCHECK(hipDeviceSynchronize());
+        return rc;
+    };
+    const int rc0 = run_one(0, d_ids0, d_ew0);
+    const int rc1 = run_one(1, d_ids1, d_ew1);
+    const auto g_ids0 = d_ids0.to_host(), g_ids1 = d_ids1.to_host();
+    const auto g_ew0 = d_ew0.to_host(), g_ew1 = d_ew1.to_host();
+
+    int max_ulp = 0;
+    for (size_t i = 0; i < ref_ew.size(); ++i)
+        max_ulp = std::max(max_ulp, bf16_ulp_diff(g_ew0[i], ref_ew[i]));
+    const bool ids_ok = (g_ids0 == ref_ids);
+    const bool ch_ok  = (g_ids0 == g_ids1 && g_ew0 == g_ew1);
+    const bool ok = (rc0 == RAD_OK && rc1 == RAD_OK && ids_ok && max_ulp <= 1 && ch_ok);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [%s]: rc0=%d rc1=%d ids_ok=%d max_ulp=%d ch_ok=%d\n",
+                     tag, rc0, rc1, (int)ids_ok, max_ulp, (int)ch_ok);
+        ++g_fails;
+    } else {
+        std::printf("  ok %-36s M=%3d ne=%3d k=%2d norm=%d ids_exact=1 max_ulp=%d chain_exact=1\n",
+                    tag, M, ne, top_k, norm, max_ulp);
+    }
+}
+
+void run_router_topk_scatter_f32_case(const RadKernelInfo* k_rts, const char* tag,
+                                      int M, int ne, int n_local, int base, int top_k, int norm,
+                                      const char* prot_str, const std::vector<int>& prot) {
+    std::vector<float> h_lg((size_t)M * (size_t)ne);
+    for (int m = 0; m < M; ++m)
+        for (int e = 0; e < ne; ++e)
+            h_lg[(size_t)m * (size_t)ne + (size_t)e] = rndf(-2.5f, 2.5f);
+
+    std::vector<int32_t> ref_ids, ref_sorted, ref_off, ref_cnt;
+    std::vector<uint16_t> ref_ew;
+    ref_router_topk_f32(h_lg, M, ne, top_k, norm, ref_ids, ref_ew);
+    ref_moe_scatter(ref_ids, M, top_k, n_local, base, prot, ref_sorted, ref_off, ref_cnt);
+
+    const int T = M * top_k;
+    DevBuf<float> d_lg(h_lg);
+    DevBuf<int32_t> d_ids0((size_t)T), d_ids1((size_t)T);
+    DevBuf<uint16_t> d_ew0((size_t)T), d_ew1((size_t)T);
+    DevBuf<int32_t> d_s0((size_t)T), d_s1((size_t)T);
+    DevBuf<int32_t> d_o0((size_t)n_local + 1), d_o1((size_t)n_local + 1);
+    DevBuf<int32_t> d_c0((size_t)n_local), d_c1((size_t)n_local);
+
+    auto run_one = [&](int chain_v, DevBuf<int32_t>& d_ids, DevBuf<uint16_t>& d_ew,
+                       DevBuf<int32_t>& d_s, DevBuf<int32_t>& d_o, DevBuf<int32_t>& d_c) -> int {
+        RadTensor ts[6] = {
+            mk_t(d_lg.ptr, RAD_F32, { M, ne }),
+            mk_t(d_ids.ptr, RAD_I32, { M, top_k }),
+            mk_t(d_ew.ptr, RAD_BF16, { M, top_k }),
+            mk_t(d_s.ptr, RAD_I32, { T }),
+            mk_t(d_o.ptr, RAD_I32, { n_local + 1 }),
+            mk_t(d_c.ptr, RAD_I32, { n_local }),
+        };
+        std::vector<RadParam> ps = {
+            RAD_INT("M", M), RAD_INT("n_expert", ne), RAD_INT("n_local", n_local),
+            RAD_INT("top_k", top_k), RAD_INT("norm", norm), RAD_STR("dtype", "f32"),
+            RAD_INT("expert_base", base), RAD_INT("chain", chain_v),
+        };
+        if (prot_str && prot_str[0]) ps.push_back(RAD_STR("protect", prot_str));
+        RadArgs a{ ts, 6, ps.data(), (int)ps.size(), nullptr, 0 };
+        const int rc = k_rts->launch(&a, nullptr);
+        HIPCHECK(hipDeviceSynchronize());
+        return rc;
+    };
+
+    const int rc0 = run_one(0, d_ids0, d_ew0, d_s0, d_o0, d_c0);
+    const int rc1 = run_one(1, d_ids1, d_ew1, d_s1, d_o1, d_c1);
+    const auto g_ids0 = d_ids0.to_host(), g_ids1 = d_ids1.to_host();
+    const auto g_ew0 = d_ew0.to_host(), g_ew1 = d_ew1.to_host();
+    const auto g_s0 = d_s0.to_host(), g_s1 = d_s1.to_host();
+    const auto g_o0 = d_o0.to_host(), g_o1 = d_o1.to_host();
+    const auto g_c0 = d_c0.to_host(), g_c1 = d_c1.to_host();
+
+    int max_ulp = 0;
+    for (size_t i = 0; i < ref_ew.size(); ++i)
+        max_ulp = std::max(max_ulp, bf16_ulp_diff(g_ew0[i], ref_ew[i]));
+    const bool exact = (g_ids0 == ref_ids && g_s0 == ref_sorted && g_o0 == ref_off && g_c0 == ref_cnt);
+    const bool ch_ok = (g_ids0 == g_ids1 && g_ew0 == g_ew1 && g_s0 == g_s1 && g_o0 == g_o1 && g_c0 == g_c1);
+    const bool ok = (rc0 == RAD_OK && rc1 == RAD_OK && exact && max_ulp <= 1 && ch_ok);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [%s]: rc0=%d rc1=%d exact=%d max_ulp=%d ch_ok=%d\n",
+                     tag, rc0, rc1, (int)exact, max_ulp, (int)ch_ok);
+        ++g_fails;
+    } else {
+        std::printf("  ok %-36s M=%2d ne=%3d nl=%3d k=%2d exact=1 max_ulp=%d chain_exact=1\n",
+                    tag, M, ne, n_local, top_k, max_ulp);
+    }
+}
+
+void run_router_gemm_topk_scatter_f32_case(const RadKernelInfo* k_rgts, const RadKernelInfo* k_rts,
+                                           const char* tag, int M, int K, int ne, int n_local,
+                                           int base, int top_k, int norm, bool with_gate,
+                                           const char* prot_str) {
+    std::vector<uint16_t> h_a((size_t)M * (size_t)K);
+    std::vector<uint16_t> h_b((size_t)ne * (size_t)K);
+    std::vector<uint16_t> h_gb((size_t)K);
+    const float sc = 1.0f / std::sqrt((float)K);
+    for (auto& v : h_a)  v = f2bf(rndf(-1.0f, 1.0f));
+    for (auto& v : h_b)  v = f2bf(rndf(-sc, sc));
+    for (auto& v : h_gb) v = f2bf(rndf(-sc, sc));
+
+    std::vector<float> ref_lg((size_t)M * (size_t)ne, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < ne; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k)
+                acc += bf2f(h_a[(size_t)m * (size_t)K + (size_t)k]) *
+                       bf2f(h_b[(size_t)n * (size_t)K + (size_t)k]);
+            ref_lg[(size_t)m * (size_t)ne + (size_t)n] = acc;
+        }
+    }
+    std::vector<float> ref_gate((size_t)M, 0.0f);
+    if (with_gate) {
+        for (int m = 0; m < M; ++m) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k)
+                acc += bf2f(h_a[(size_t)m * (size_t)K + (size_t)k]) * bf2f(h_gb[(size_t)k]);
+            ref_gate[(size_t)m] = acc;
+        }
+    }
+
+    const int T = M * top_k;
+    DevBuf<uint16_t> d_a(h_a), d_b(h_b), d_gb(h_gb);
+    DevBuf<float> d_lg0((size_t)M * (size_t)ne), d_lg1((size_t)M * (size_t)ne);
+    DevBuf<int32_t> d_ids0((size_t)T), d_ids1((size_t)T), d_ids_rts((size_t)T);
+    DevBuf<uint16_t> d_ew0((size_t)T), d_ew1((size_t)T), d_ew_rts((size_t)T);
+    DevBuf<int32_t> d_s0((size_t)T), d_s1((size_t)T), d_s_rts((size_t)T);
+    DevBuf<int32_t> d_o0((size_t)n_local + 1), d_o1((size_t)n_local + 1), d_o_rts((size_t)n_local + 1);
+    DevBuf<int32_t> d_c0((size_t)n_local), d_c1((size_t)n_local), d_c_rts((size_t)n_local);
+    DevBuf<uint16_t> d_gate0((size_t)M), d_gate1((size_t)M);
+
+    void* inst = nullptr;
+    const int irc = k_rgts->init(nullptr, 0, 0, 1, &inst);
+    check(irc == RAD_OK && inst != nullptr, "router_gemm_topk_scatter_f32 init");
+    if (irc != RAD_OK || !inst) return;
+
+    auto run_one = [&](int chain_v, DevBuf<float>& d_lg, DevBuf<int32_t>& d_ids,
+                       DevBuf<uint16_t>& d_ew, DevBuf<int32_t>& d_s, DevBuf<int32_t>& d_o,
+                       DevBuf<int32_t>& d_c, DevBuf<uint16_t>& d_gate) -> int {
+        RadTensor empty{};
+        RadTensor ts[10] = {
+            mk_t(d_a.ptr, RAD_BF16, { M, K }),
+            mk_t(d_b.ptr, RAD_BF16, { ne, K }),
+            with_gate ? mk_t(d_gb.ptr, RAD_BF16, { 1, K }) : empty,
+            mk_t(d_lg.ptr, RAD_F32, { M, ne }),
+            mk_t(d_ids.ptr, RAD_I32, { M, top_k }),
+            mk_t(d_ew.ptr, RAD_BF16, { M, top_k }),
+            mk_t(d_s.ptr, RAD_I32, { T }),
+            mk_t(d_o.ptr, RAD_I32, { n_local + 1 }),
+            mk_t(d_c.ptr, RAD_I32, { n_local }),
+            with_gate ? mk_t(d_gate.ptr, RAD_BF16, { M, 1 }) : empty,
+        };
+        std::vector<RadParam> ps = {
+            RAD_INT("M", M), RAD_INT("K", K), RAD_INT("n_expert", ne), RAD_INT("n_local", n_local),
+            RAD_INT("top_k", top_k), RAD_INT("norm", norm), RAD_STR("dtype", "f32"),
+            RAD_INT("expert_base", base), RAD_INT("chain", chain_v),
+        };
+        if (prot_str && prot_str[0]) ps.push_back(RAD_STR("protect", prot_str));
+        RadArgs a{ ts, 10, ps.data(), (int)ps.size(), nullptr, 0 };
+        a.instance = inst;
+        const int rc = k_rgts->launch(&a, nullptr);
+        HIPCHECK(hipDeviceSynchronize());
+        return rc;
+    };
+
+    const int rc0 = run_one(0, d_lg0, d_ids0, d_ew0, d_s0, d_o0, d_c0, d_gate0);
+    /* Run a second time on the same instance (chain=1) to verify counter reset + chain parity. */
+    const int rc1 = run_one(1, d_lg1, d_ids1, d_ew1, d_s1, d_o1, d_c1, d_gate1);
+    k_rgts->fini(inst);
+
+    /* Cross-check selection+sort bit-for-bit against router_topk_scatter_f32 on the same logits. */
+    int rc_rts = RAD_OK;
+    if (k_rts) {
+        RadTensor ts[6] = {
+            mk_t(d_lg0.ptr, RAD_F32, { M, ne }),
+            mk_t(d_ids_rts.ptr, RAD_I32, { M, top_k }),
+            mk_t(d_ew_rts.ptr, RAD_BF16, { M, top_k }),
+            mk_t(d_s_rts.ptr, RAD_I32, { T }),
+            mk_t(d_o_rts.ptr, RAD_I32, { n_local + 1 }),
+            mk_t(d_c_rts.ptr, RAD_I32, { n_local }),
+        };
+        std::vector<RadParam> ps = {
+            RAD_INT("M", M), RAD_INT("n_expert", ne), RAD_INT("n_local", n_local),
+            RAD_INT("top_k", top_k), RAD_INT("norm", norm), RAD_STR("dtype", "f32"),
+            RAD_INT("expert_base", base),
+        };
+        if (prot_str && prot_str[0]) ps.push_back(RAD_STR("protect", prot_str));
+        RadArgs a{ ts, 6, ps.data(), (int)ps.size(), nullptr, 0 };
+        rc_rts = k_rts->launch(&a, nullptr);
+        HIPCHECK(hipDeviceSynchronize());
+    }
+
+    const auto g_lg0 = d_lg0.to_host(), g_lg1 = d_lg1.to_host();
+    const auto g_ids0 = d_ids0.to_host(), g_ids1 = d_ids1.to_host(), g_ids_r = d_ids_rts.to_host();
+    const auto g_ew0 = d_ew0.to_host(), g_ew1 = d_ew1.to_host(), g_ew_r = d_ew_rts.to_host();
+    const auto g_s0 = d_s0.to_host(), g_s1 = d_s1.to_host(), g_s_r = d_s_rts.to_host();
+    const auto g_o0 = d_o0.to_host(), g_o1 = d_o1.to_host(), g_o_r = d_o_rts.to_host();
+    const auto g_c0 = d_c0.to_host(), g_c1 = d_c1.to_host(), g_c_r = d_c_rts.to_host();
+    const auto g_gt0 = d_gate0.to_host(), g_gt1 = d_gate1.to_host();
+
+    float max_dlg = 0.0f;
+    for (size_t i = 0; i < ref_lg.size(); ++i)
+        max_dlg = std::max(max_dlg, std::fabs(g_lg0[i] - ref_lg[i]));
+    float max_dgt = 0.0f;
+    if (with_gate) {
+        for (int m = 0; m < M; ++m)
+            max_dgt = std::max(max_dgt, std::fabs(bf2f(g_gt0[(size_t)m]) - ref_gate[(size_t)m]));
+    }
+    const bool rts_eq = !k_rts || (rc_rts == RAD_OK && g_ids0 == g_ids_r && g_ew0 == g_ew_r &&
+                                   g_s0 == g_s_r && g_o0 == g_o_r && g_c0 == g_c_r);
+    const bool ch_ok = (g_lg0 == g_lg1 && g_ids0 == g_ids1 && g_ew0 == g_ew1 &&
+                        g_s0 == g_s1 && g_o0 == g_o1 && g_c0 == g_c1 &&
+                        (!with_gate || g_gt0 == g_gt1));
+    const bool ok = (rc0 == RAD_OK && rc1 == RAD_OK && max_dlg < 1e-3f &&
+                     (!with_gate || max_dgt < 2e-2f) && rts_eq && ch_ok);
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [%s]: rc0=%d rc1=%d max_dlg=%g max_dgt=%g rts_eq=%d ch_ok=%d\n",
+                     tag, rc0, rc1, max_dlg, max_dgt, (int)rts_eq, (int)ch_ok);
+        ++g_fails;
+    } else {
+        std::printf("  ok %-36s M=%2d K=%4d ne=%3d gate=%d dlg=%.2e rts_exact=1 chain_exact=1\n",
+                    tag, M, K, ne, (int)with_gate, max_dlg);
+    }
+}
+
+void test_router_f32_refusals(const RadKernelInfo* k_rt, const RadKernelInfo* k_rts,
+                              const RadKernelInfo* k_rgts) {
+    DevBuf<uint16_t> d_bf16(256);
+    DevBuf<float> d_f32(256);
+    DevBuf<int32_t> d_i32(256);
+
+    /* router_topk_f32 refuses BF16 logits. */
+    {
+        RadTensor ts[3] = {
+            mk_t(d_bf16.ptr, RAD_BF16, { 1, 16 }),
+            mk_t(d_i32.ptr, RAD_I32, { 1, 4 }),
+            mk_t(d_bf16.ptr, RAD_BF16, { 1, 4 }),
+        };
+        RadParam ps[5] = {
+            RAD_INT("M", 1), RAD_INT("n_expert", 16), RAD_INT("top_k", 4),
+            RAD_INT("norm", 1), RAD_STR("dtype", "f32"),
+        };
+        RadArgs a{ ts, 3, ps, 5, nullptr, 0 };
+        check(k_rt->launch(&a, nullptr) == RAD_E_DTYPE, "router_topk_f32 refuses bf16 logits");
+    }
+
+    /* router_topk_scatter_f32 refuses M * top_k > 1024. */
+    {
+        RadTensor ts[6] = {
+            mk_t(d_f32.ptr, RAD_F32, { 129, 16 }),
+            mk_t(d_i32.ptr, RAD_I32, { 129, 8 }),
+            mk_t(d_bf16.ptr, RAD_BF16, { 129, 8 }),
+            mk_t(d_i32.ptr, RAD_I32, { 129 * 8 }),
+            mk_t(d_i32.ptr, RAD_I32, { 17 }),
+            mk_t(d_i32.ptr, RAD_I32, { 16 }),
+        };
+        RadParam ps[6] = {
+            RAD_INT("M", 129), RAD_INT("n_expert", 16), RAD_INT("n_local", 16),
+            RAD_INT("top_k", 8), RAD_INT("norm", 1), RAD_STR("dtype", "f32"),
+        };
+        RadArgs a{ ts, 6, ps, 6, nullptr, 0 };
+        check(k_rts->launch(&a, nullptr) == RAD_E_SHAPE, "router_topk_scatter_f32 refuses M*top_k>1024");
+    }
+
+    /* router_gemm_topk_scatter_f32 refuses null instance. */
+    {
+        RadTensor empty{};
+        RadTensor ts[10] = {
+            mk_t(d_bf16.ptr, RAD_BF16, { 1, 16 }),
+            mk_t(d_bf16.ptr, RAD_BF16, { 16, 16 }),
+            empty,
+            mk_t(d_f32.ptr, RAD_F32, { 1, 16 }),
+            mk_t(d_i32.ptr, RAD_I32, { 1, 4 }),
+            mk_t(d_bf16.ptr, RAD_BF16, { 1, 4 }),
+            mk_t(d_i32.ptr, RAD_I32, { 4 }),
+            mk_t(d_i32.ptr, RAD_I32, { 17 }),
+            mk_t(d_i32.ptr, RAD_I32, { 16 }),
+            empty,
+        };
+        RadParam ps[7] = {
+            RAD_INT("M", 1), RAD_INT("K", 16), RAD_INT("n_expert", 16), RAD_INT("n_local", 16),
+            RAD_INT("top_k", 4), RAD_INT("norm", 1), RAD_STR("dtype", "f32"),
+        };
+        RadArgs a{ ts, 10, ps, 7, nullptr, 0 };
+        check(k_rgts->launch(&a, nullptr) == RAD_E_STATE,
+              "router_gemm_topk_scatter_f32 refuses null instance");
+    }
+}
+
 
 }  // namespace
 
@@ -1602,7 +2017,7 @@ int main(int argc, char** argv) {
     };
 
     const int n = kc ? kc() : 0;
-    check(n == 7, "7 kernel rows exported");
+    check(n == 10, "10 kernel rows exported");
     for (int i = 0; i < n; ++i) check(ch(i) == 2, "rad_kernel_chain == 2");
 
     const RadKernelInfo* qsa_h16 = find_k("qsa_score_bf16_h16");
@@ -1610,8 +2025,11 @@ int main(int argc, char** argv) {
     const RadKernelInfo* k_gwr   = find_k("gather_hc_write_read_bf16");
     const RadKernelInfo* k_arwr  = find_k("ar_hc_write_read_bf16");
     const RadKernelInfo* k_arwrh = find_k("ar_hc_write_read_bf16_host");
-    check(qsa_h16 && k_gw && k_gwr && k_arwr && k_arwrh,
-          "all pure delta single-rank and AR kernels resolved");
+    const RadKernelInfo* k_rt    = find_k("router_topk_f32");
+    const RadKernelInfo* k_rts   = find_k("router_topk_scatter_f32");
+    const RadKernelInfo* k_rgts  = find_k("router_gemm_topk_scatter_f32");
+    check(qsa_h16 && k_gw && k_gwr && k_arwr && k_arwrh && k_rt && k_rts && k_rgts,
+          "all pure delta single-rank, AR, and f32-router kernels resolved");
 
     if (qsa_h16) {
         std::printf("[GPU] qsa_score_bf16_h16 parity & chain suite...\n");
@@ -1641,6 +2059,31 @@ int main(int argc, char** argv) {
         run_ar_hc_write_read_case(k_arwr,  "arwr_p2p_M32_n2048_lr320", 9003, 32, 2048, 4, 320, 1);
         run_ar_hc_write_read_case(k_arwr,  "arwr_p2p_M64_n2048_lr320", 9004, 64, 2048, 4, 320, 1);
         run_ar_hc_write_read_case(k_arwrh, "arwr_host_M16_n2048_lr320",9005, 16, 2048, 4, 320, 1);
+    }
+
+    if (k_rt && k_rts && k_rgts) {
+        std::printf("[GPU] router_*_f32 parity, bf16-collision, EP/protect & chain suite...\n");
+        run_router_topk_f32_case(k_rt, "rt_f32_M1_ne256_k8_collide",   1, 256,  8, 1, true);
+        run_router_topk_f32_case(k_rt, "rt_f32_M33_ne256_k8_norm0",   33, 256,  8, 0, false);
+        run_router_topk_f32_case(k_rt, "rt_f32_M128_ne512_k10_norm1",128, 512, 10, 1, true);
+
+        run_router_topk_scatter_f32_case(k_rts, "rts_f32_M1_ne256_k8",
+                                         1, 256, 256, 0, 8, 1, nullptr, {});
+        run_router_topk_scatter_f32_case(k_rts, "rts_f32_M16_ne256_ep128_prot",
+                                         16, 256, 128, 128, 8, 1, "3,17,64", { 3, 17, 64 });
+        run_router_topk_scatter_f32_case(k_rts, "rts_f32_M32_ne512_k10",
+                                         32, 512, 512, 0, 10, 1, nullptr, {});
+
+        run_router_gemm_topk_scatter_f32_case(k_rgts, k_rts, "rgts_f32_M1_K2048_ne256_gate",
+                                              1, 2048, 256, 256, 0, 8, 1, true, nullptr);
+        run_router_gemm_topk_scatter_f32_case(k_rgts, k_rts, "rgts_f32_M8_K2048_ne256_nogate",
+                                              8, 2048, 256, 256, 0, 8, 1, false, nullptr);
+        run_router_gemm_topk_scatter_f32_case(k_rgts, k_rts, "rgts_f32_M16_K2048_ep128_prot",
+                                              16, 2048, 256, 128, 128, 8, 1, true, "2,15");
+        run_router_gemm_topk_scatter_f32_case(k_rgts, k_rts, "rgts_f32_M64_K128_ne512_k10",
+                                              64, 128, 512, 512, 0, 10, 1, true, nullptr);
+
+        test_router_f32_refusals(k_rt, k_rts, k_rgts);
     }
 
     dlclose(handle);

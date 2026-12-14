@@ -86,6 +86,7 @@ if(R4D_BUILD_HIP)
     r4d_hc_bf16
     r4d_hc_junction_bf16
     r4d_ar_hc_junction
+    r4d_router_f32
   )
   set(R4D_SRC "")
   foreach(unit ${R4D_UNITS})

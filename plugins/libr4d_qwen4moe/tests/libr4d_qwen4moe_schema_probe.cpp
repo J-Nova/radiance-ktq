@@ -13,4 +13,13 @@ int     r4d_rad_q4_ar_host_init(const RadParam*, int, int, int, void**) { return
 void    r4d_rad_q4_ar_fini(void*)                                     {}
 int     r4d_rad_ar_hc_write_read(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_gather_hc_write_read(const RadArgs*, RadStream)    { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_topk_f32(const RadArgs*, RadStream)            { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_topk_scatter_f32(const RadArgs*, RadStream)    { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_router_gemm_topk_scatter_f32_init(const RadParam*, int, int, int, void**) {
+    return RAD_E_UNSUPPORTED;
+}
+void    r4d_rad_router_gemm_topk_scatter_f32_fini(void*)              {}
+int     r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream) {
+    return RAD_E_UNSUPPORTED;
+}
 }
