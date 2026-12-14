@@ -1,23 +1,23 @@
-# qwen35-27b-ktq.recipe -- Qwen 3.5 / 3.8 27B dense (64 layers, 3:1 GDN / Full Attention)
-# over a KTQ output level <level>.
+# qwen35-9b-ktq.recipe -- Qwen 3.5 / 3.8 9B / Ornith 1.5 9B dense (32 layers, 3:1 GDN / Full
+# Attention) over a KTQ output level <level>.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
 #   python3 -B -I tools/ktq_recipe_check.py --arch qwen35 \
-#       --recipe plugins/ktqquant/recipes/qwen35-27b-ktq.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --recipe plugins/ktqquant/recipes/qwen35-27b-ktq.recipe \
+#       --recipe plugins/ktquant/recipes/qwen35-9b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/qwen35-9b-ktq.recipe \
 #       --set quantization_config.quant_method=ktq \
-#       -o qwen35-27b-ktq.rad
+#       -o qwen35-9b-ktq.rad
 #
 # Quantized as ktqi (codebook mad, from <level>):
 # - Trunk full-attention (attn_qg, attn_k, attn_v, attn_output), GDN (ssm_qkv, ssm_z, ssm_out),
 #   and dense MLP (ffn_gate_up, ffn_down).
-# - Output head (output.weight) and native MTP head (virtual layer blk.64.* + mtp.fc.weight)
+# - Output head (output.weight) and native MTP head (virtual layer blk.32.* + mtp.fc.weight)
 #   when present in the checkpoint and <level>.
 # Kept as BF16 / F32 from the checkpoint:
 # - GDN a/b projections (ssm_a, ssm_b), conv1d, A_log, dt_bias, layer norms, and token embeddings.
 # - Vision and video tower (v.*) in BF16 (omit v.* rules for a text-only container).
 
-# -- KTQ trunk linears and dense MLP (also covers native MTP virtual layer blk.64.*)
+# -- KTQ trunk linears and dense MLP (also covers native MTP virtual layer blk.32.*)
 blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
 blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
 blk.*.attn_v.weight              ktqi  src=<level> codebook=mad

@@ -11,7 +11,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
 CHECKER = TOOLS_DIR / "ktq_recipe_check.py"
-RECIPES_DIR = REPO_ROOT / "plugins" / "ktqquant" / "recipes"
+RECIPES_DIR = REPO_ROOT / "plugins" / "ktquant" / "recipes"
 
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -1672,7 +1672,7 @@ class KtqRecipeCheckTest(unittest.TestCase):
         self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
 
     def test_hy4_layout_auto_and_strict_json(self):
-        hy4_recipe = REPO_ROOT / "plugins" / "ktqquant" / "recipes" / "hy4-flash-ktq.recipe"
+        hy4_recipe = REPO_ROOT / "plugins" / "ktquant" / "recipes" / "hy4-flash-ktq.recipe"
         hy4_level = [
             "model.layers.1.mlp.experts.0.gate_proj.trellis",
             "model.layers.1.mlp.experts.0.gate_proj.suh",
@@ -1857,7 +1857,7 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertTrue(json.loads(res_g4.stdout)["ok"])
 
     def test_stable_dense_gemma4_and_qwen35_recipes_strict(self):
-        recipes_dir = REPO_ROOT / "plugins" / "ktqquant" / "recipes"
+        recipes_dir = REPO_ROOT / "plugins" / "ktquant" / "recipes"
         g4_dense_level = [
             f"model.language_model.layers.0.{p}{r}"
             for p in (
@@ -1952,7 +1952,7 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 self.assertEqual(data["untaken_ckpt"], [], rname)
 
     def test_all_checked_in_recipes_validate_cleanly(self):
-        recipes = sorted((REPO_ROOT / "plugins" / "ktqquant" / "recipes").glob("*.recipe"))
+        recipes = sorted((REPO_ROOT / "plugins" / "ktquant" / "recipes").glob("*.recipe"))
         self.assertGreaterEqual(len(recipes), 10)
         res = _run_cli("--validate-only", "--json", *[str(p) for p in recipes])
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)

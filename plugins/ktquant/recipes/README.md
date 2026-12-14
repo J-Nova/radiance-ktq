@@ -1,6 +1,6 @@
 # `ktqquant` Conversion Recipes
 
-This directory holds validated `rad-convert` recipes for converting KTQ / EXL3-V3 (`mad` codebook) quantization levels into Radiance `.rad` containers using `plugins/ktqquant` (`ktqquant.so`).
+This directory holds validated `rad-convert` recipes for converting KTQ / EXL3-V3 (`mad` codebook) quantization levels into Radiance `.rad` containers using `plugins/ktquant` (`ktqquant.so`).
 
 ## Standard Conversion Workflow
 
@@ -12,13 +12,13 @@ python3 -B -I tools/ktq_level_stamp.py <level-dir>
 
 # 2. Validate recipe coverage against the level directory and source checkpoint
 python3 -B -I tools/ktq_recipe_check.py \
-  --recipe plugins/ktqquant/recipes/<recipe-file>.recipe \
+  --recipe plugins/ktquant/recipes/<recipe-file>.recipe \
   <level-dir> <hf-checkpoint-dir>
 
 # 3. Build the .rad container with stock rad-convert + radiance-ktq overlay
 RADIANCE_HOME=<oot-home>:/opt/radiance/share/radiance \
   rad-convert <hf-checkpoint-dir> \
-    --recipe plugins/ktqquant/recipes/<recipe-file>.recipe \
+    --recipe plugins/ktquant/recipes/<recipe-file>.recipe \
     -o <output>.rad
 ```
 
@@ -66,6 +66,6 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 
 ## See Also
 
-- [plugins/ktqquant/README.md](../README.md): Quantizer plugin options and validation rules.
+- [plugins/ktquant/README.md](../README.md): Quantizer plugin options and validation rules.
 - [docs/GLOSSARY.md](../../../docs/GLOSSARY.md): Definitions of KTQ, `mad`, `a8g128`, `R16`, and K-notation.
 - [examples/README.md](../../../examples/README.md): Serving YAML templates for converted `.rad` containers.

@@ -90,7 +90,7 @@ Model families in `README.md` use four tiers. Maintenance/Legacy plugins, experi
 ### Tier 3: Good Support
 
 - Meets all Tier 4 criteria.
-- Ships a checked-in recipe under `plugins/ktqquant/recipes/` passing `ktq_recipe_check.py` and `ktq_level_stamp.py`.
+- Ships a checked-in recipe under `plugins/ktquant/recipes/` passing `ktq_recipe_check.py` and `ktq_level_stamp.py`.
 - Verified live on RDNA 4 against BF16 (greedy parity, full-vocab KL, top-1, `c1`/`c8` speed).
 - Keeps all multimodal towers in BF16 and best available speculation (or documents upstream `CORE` limits), plus a serving config in `examples/`.
 

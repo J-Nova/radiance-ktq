@@ -71,7 +71,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.9.0`) | Tier 2 |
 | [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 3 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
-| [`quantizers/ktqquant.so`](plugins/ktqquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
+| [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
 | [`architectures/qwen4_ktq.so`](plugins/qwen4_ktq/README.md) | Qwen 4 MoE (`qwen4moe`), Exp (`qwen4exp`), and dense (`qwen4`) architecture plugin | Tier 1 / 4 |
 | [`architectures/qwen35_ktq.so`](plugins/qwen35_ktq/README.md) | Qwen 3.5-3.8 dense (`qwen35`) and legacy MoE (`qwen35moe`) architecture plugin | Tier 1 / Legacy |
 | [`architectures/gemma4_ktq.so`](plugins/gemma4_ktq/README.md) | Gemma 4 dense, E2B/E4B, MedGemma 2, and 26B-A4B MoE architecture plugin | Tier 1 / 2 |
@@ -84,7 +84,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 
 ## Documentation
 
-- **Build and Serving:** [Build and Packaging (`docs/BUILD.md`)](docs/BUILD.md) | [Serving Examples (`examples/README.md`)](examples/README.md) | [Conversion Recipes (`plugins/ktqquant/recipes/README.md`)](plugins/ktqquant/recipes/README.md) | [Plugin Options and Env Vars (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
+- **Build and Serving:** [Build and Packaging (`docs/BUILD.md`)](docs/BUILD.md) | [Serving Examples (`examples/README.md`)](examples/README.md) | [Conversion Recipes (`plugins/ktquant/recipes/README.md`)](plugins/ktquant/recipes/README.md) | [Plugin Options and Env Vars (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
 - **Architecture and Features:** [Stock `v2.9.0` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) | [Experimental `PP2xTP2` (`docs/PP2XTP2.md`)](docs/PP2XTP2.md)
 - **Project and Operations:** [Contributing and Tiers (`CONTRIBUTING.md`)](CONTRIBUTING.md) | [CI and Release Automation (`docs/AUTOMATION.md`)](docs/AUTOMATION.md) | [Quantization and Eval Tooling (`keptn42/ktq-tooling`)](https://codeberg.org/keptn42/ktq-tooling) | [Security Policy (`SECURITY.md`)](SECURITY.md)
 

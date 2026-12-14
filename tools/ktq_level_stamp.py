@@ -4,7 +4,7 @@
 """ktq_level_stamp.py -- write an exllamav3 level's stamp.json so ktqquant's codebook check bites.
 
 exllamav3's output level carries no stamp.json: the ktqi reader takes codebook=mad from the recipe and
-cannot tell a level of another codebook from noise (plugins/ktqquant/ktq_quant.cpp, stamp_agrees
+cannot tell a level of another codebook from noise (plugins/ktquant/ktq_quant.cpp, stamp_agrees
 returns true when the directory has no stamp). This writes the smallest stamp the reader accepts for
 ktqi's mad, the ourq form -- the last run's args must name codebook "mad" and the constants ktqi's
 (common/ktqimport/common/ktqi_decode.h: KTQI_MAD_A 0xD0474B, KTQI_MAD_B 0x2545F491) -- so a

@@ -2,7 +2,7 @@
 # KTQ output level <level> and calibration Grams <grams>.
 #
 #   python3 -I tools/ktq_level_stamp.py <level>        # once, before converting
-#   rad-convert <checkpoint> --recipe plugins/ktqquant/recipes/hy4-flash-ktq.recipe \
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/hy4-flash-ktq.recipe \
 #       -o hy4-flash-ktq.rad
 #
 # Replace <grams> and <level> with your local paths before running rad-convert.

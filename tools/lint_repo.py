@@ -59,7 +59,7 @@ LEGACY_ALLOW_PREFIXES = (
     "common/tests/",
     "plugins/ktqi/README.md",
     "plugins/ktqi/tests/",
-    "plugins/ktqquant/",
+    "plugins/ktquant/",
     "tools/tests/",
     "tools/ktq_recipe_check.py",
     "tools/validate_ci_configs.py",

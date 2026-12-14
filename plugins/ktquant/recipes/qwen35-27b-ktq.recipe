@@ -1,20 +1,23 @@
-# ornith-15-35b-a3b-ktq-k4-df2.recipe -- Ornith 1.5 35B-A3B with a DFlash2 drafter in place
-# of the MTP head, served by qwen35moe_ktq over exllamav3's output level <level>.
+# qwen35-27b-ktq.recipe -- Qwen 3.5 / 3.8 27B dense (64 layers, 3:1 GDN / Full Attention)
+# over a KTQ output level <level>.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
-#   python3 -B -I tools/ktq_recipe_check.py \
-#       --recipe plugins/ktqquant/recipes/ornith-15-35b-a3b-ktq-k4-df2.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --draft-model <dflash2-checkpoint> \
-#       --recipe plugins/ktqquant/recipes/ornith-15-35b-a3b-ktq-k4-df2.recipe \
+#   python3 -B -I tools/ktq_recipe_check.py --arch qwen35 \
+#       --recipe plugins/ktquant/recipes/qwen35-27b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/qwen35-27b-ktq.recipe \
 #       --set quantization_config.quant_method=ktq \
-#       -o ornith-15-35b-a3b-ktq-k4-df2.rad
+#       -o qwen35-27b-ktq.rad
 #
-# Trunk linears and routed experts import KTQ trellises (codebook mad) as ktqi planes. The
-# vision tower (v.*) stays in BF16. The DFlash2 drafter's linears use MXFP4
-# (codes=fp4_e2m1 group=32 scale=e8m0), its draft_head uses 2-bit u2 codes, and ktqi_rerank
-# rescores candidates directly against output.weight at TP1/TP2/TP4 without a separate rerank_head copy.
+# Quantized as ktqi (codebook mad, from <level>):
+# - Trunk full-attention (attn_qg, attn_k, attn_v, attn_output), GDN (ssm_qkv, ssm_z, ssm_out),
+#   and dense MLP (ffn_gate_up, ffn_down).
+# - Output head (output.weight) and native MTP head (virtual layer blk.64.* + mtp.fc.weight)
+#   when present in the checkpoint and <level>.
+# Kept as BF16 / F32 from the checkpoint:
+# - GDN a/b projections (ssm_a, ssm_b), conv1d, A_log, dt_bias, layer norms, and token embeddings.
+# - Vision and video tower (v.*) in BF16 (omit v.* rules for a text-only container).
 
-# -- trunk linears (all dimensions are multiples of 128)
+# -- KTQ trunk linears and dense MLP (also covers native MTP virtual layer blk.64.*)
 blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
 blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
 blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
@@ -22,15 +25,19 @@ blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
 blk.*.ssm_qkv.weight             ktqi  src=<level> codebook=mad
 blk.*.ssm_z.weight               ktqi  src=<level> codebook=mad
 blk.*.ssm_out.weight             ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
 
-# -- routed experts (256 experts, moe_intermediate_size 512)
-blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
-blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
-
-# -- lm_head as ktqi
+# -- Output head as ktqi (e.g. K6-K8 in <level>)
 output.weight                    ktqi  src=<level> codebook=mad
 
-# -- plain trunk weights and embeddings
+# -- Native MTP root weights (when present in checkpoint)
+mtp.fc.weight                    ktqi  src=<level> codebook=mad
+mtp.norm.weight                  cast   dtype=f32
+mtp.pre_fc_norm_hidden.weight    cast   dtype=f32
+mtp.pre_fc_norm_embedding.weight cast   dtype=f32
+
+# -- Plain checkpoint floats (norms f32, GDN conv/a/b bf16, embeddings bf16)
 blk.*.attn_norm.weight           cast   dtype=f32
 blk.*.ffn_norm.weight            cast   dtype=f32
 blk.*.ssm_norm.weight            cast   dtype=f32
@@ -41,24 +48,10 @@ blk.*.ssm_a_log                  cast   dtype=f32
 blk.*.ssm_dt.bias                cast   dtype=f32
 blk.*.ssm_a.weight               cast   dtype=bf16
 blk.*.ssm_b.weight               cast   dtype=bf16
-blk.*.ffn_gate_inp.weight        cast   dtype=bf16
-blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
-blk.*.ffn_down_shexp.weight      cast   dtype=bf16
-blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16
 output_norm.weight               cast   dtype=f32
 
-# -- DFlash2 drafter linears (MXFP4) and 2-bit draft head
-dflash.fc.weight                 rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.attn_q.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.attn_k.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.attn_v.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.attn_output.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.ffn_gate_up.weight  rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.blk.*.ffn_down.weight     rtn    codes=fp4_e2m1 group=32 scale=e8m0
-dflash.draft_head.weight         rtn    codes=u2 zero=u8 group=128 scale=f16 rule=search
-
-# -- the vision tower: the v.* container names of the stock block (<arch/rad_block_vit.h>)
+# -- Vision and video tower BF16 rows (<arch/rad_block_vit.h>)
 v.patch.weight                   cast   dtype=bf16
 v.patch.bias                     cast   dtype=bf16
 v.pos.weight                     cast   dtype=bf16

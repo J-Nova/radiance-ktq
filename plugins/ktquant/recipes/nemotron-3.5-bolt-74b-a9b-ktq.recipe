@@ -3,9 +3,9 @@
 #
 #   tools/ktq_level_stamp.py <level>        # once, before converting
 #   tools/ktq_recipe_check.py \
-#       --recipe plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe <level> <checkpoint>
+#       --recipe plugins/ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> [--draft-model <lilicorr-checkpoint>] \
-#       --recipe plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe \
+#       --recipe plugins/ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe \
 #       --set quantization_config.quant_method=ktq \
 #       -o nemotron-3.5-bolt-74b-a9b-ktq.rad
 #
