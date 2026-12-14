@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 49 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_qwen4moe.
  *
- * Pure RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.7.0.
- * Stock Radiance v2.7.0 libr4d.so natively serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
+ * Pure RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.9.0.
+ * Stock Radiance v2.9.0 libr4d.so natively serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
  * qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read, hc_write_read).
- * This plugin exports only ops absent from stock v2.7.0:
+ * This plugin exports only ops absent from stock v2.9.0:
  *   - qsa_score_bf16_h16:              16-head QSA indexer block score (heads 9..16)
  *   - gather_hc_write_bf16 / gather_hc_write_read_bf16:
  *       chained TP1 100% lossless BF16 HyperConn MoE-gather junctions
  *   - ar_hc_write_read_bf16[_host] / ar_gather_hc_write_read_bf16[_host]:
  *       chained TP2 exact-wire 100% lossless BF16 HyperConn junctions (P2P + host mailbox)
+ *   - router_topk_f32 / router_topk_scatter_f32 / router_gemm_topk_scatter_f32:
+ *       chained f32-logit MoE router selection, scatter, and fused router GEMM + shared gate
  *
  * All exported kernels provide level-2 kernel chaining (rad_kernel_chain == 2).
  */
@@ -145,6 +147,45 @@ static const RadOperandSpec oArGatherHcWriteRead[] = {
     { "rscale",      RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pRouterTopKF32[] = {
+    P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype"),
+};
+static const RadOperandSpec oRouterTopKF32[] = {
+    { "logits",     RAD_OPD_IN,  0 },
+    { "expert_ids", RAD_OPD_OUT, 0 },
+    { "expert_w",   RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pRouterTopKScatterF32[] = {
+    P_INT("M"), P_INT("n_expert"), P_INTO("n_local"), P_INT("top_k"), P_INT("norm"),
+    P_STR("dtype"), P_INTO("expert_base"), P_STRO("protect"),
+};
+static const RadOperandSpec oRouterTopKScatterF32[] = {
+    { "logits",        RAD_OPD_IN,  0 },
+    { "expert_ids",    RAD_OPD_OUT, 0 },
+    { "expert_w",      RAD_OPD_OUT, 0 },
+    { "sorted_tok",    RAD_OPD_OUT, 0 },
+    { "expert_offset", RAD_OPD_OUT, 0 },
+    { "expert_count",  RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pRouterGemmTopkScatterF32[] = {
+    P_INT("M"), P_INT("K"), P_INT("n_expert"), P_INTO("n_local"), P_INT("top_k"), P_INT("norm"),
+    P_STR("dtype"), P_INTO("expert_base"), P_STRO("protect"),
+};
+static const RadOperandSpec oRouterGemmTopkScatterF32[] = {
+    { "a",             RAD_OPD_IN,     0 },
+    { "b",             RAD_OPD_WEIGHT, 0 },
+    { "gate_b",        RAD_OPD_WEIGHT, 1 },
+    { "logits",        RAD_OPD_OUT,    0 },
+    { "expert_ids",    RAD_OPD_OUT,    0 },
+    { "expert_w",      RAD_OPD_OUT,    0 },
+    { "sorted_tok",    RAD_OPD_OUT,    0 },
+    { "expert_offset", RAD_OPD_OUT,    0 },
+    { "expert_count",  RAD_OPD_OUT,    0 },
+    { "gate",          RAD_OPD_OUT,    1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("qsa_score", pQsaScore, oQsaScore,
            "QSA indexer block score: sum over heads of relu(q . bk) / sqrt(n)"),
@@ -156,6 +197,12 @@ static const RadOpSchema kSchemas[] = {
            "TP2 exact-wire fused all-reduce -> hc_write -> BF16 round+store h -> next hc_read"),
     SCHEMA("ar_gather_hc_write_read", pArGatherHcWriteRead, oArGatherHcWriteRead,
            "TP2 exact-wire fused MoE gather -> all-reduce -> hc_write -> BF16 round+store h -> next hc_read"),
+    SCHEMA("router_topk_f32", pRouterTopKF32, oRouterTopKF32,
+           "Softmax over f32 router logits and exact top-k selection (ties to lower id) into i32 ids and bf16 weights"),
+    SCHEMA("router_topk_scatter_f32", pRouterTopKScatterF32, oRouterTopKScatterF32,
+           "Fused f32-logit router top-k selection and stable single-workgroup counting sort (M*top_k <= 1024)"),
+    SCHEMA("router_gemm_topk_scatter_f32", pRouterGemmTopkScatterF32, oRouterGemmTopkScatterF32,
+           "Fused bf16 router GEMM (+ optional bf16 shared gate), f32-logit top-k selection, and stable counting sort"),
 };
 
 /* ==================================================================================== kernels */
@@ -244,6 +291,28 @@ static const RadConstraint cArGatherHcWriteReadHost[] = {
     C_NOP2P,
 };
 
+static const RadConstraint cRouterTopKF32[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "f32"),
+};
+
+static const RadConstraint cRouterTopKScatterF32[] = {
+    C_GE("M", 1), C_LE("M", 1024),
+    C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "f32"),
+};
+
+static const RadConstraint cRouterGemmTopkScatterF32[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_GE("K", 16), C_DIV("K", 16),
+    C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "f32"),
+};
+
 static const RadKernelInfo kKernels[] = {
     { "qsa_score_bf16_h16", "qsa_score", "attn",
       "QSA indexer block score for 9..16 query heads: relu per (block, head), summed over heads, over 1/sqrt(n)",
@@ -307,6 +376,34 @@ static const RadKernelInfo kKernels[] = {
       ROW(cArGatherHcWriteReadHost), NOTUNE,
       r4d_rad_q4_ar_host_init, r4d_rad_q4_ar_fini, r4d_rad_ar_gather_hc_write_read,
       r4d_rad_hc_read_scratch, nullptr, nullptr, r4d_shape_gather_hc_write_read },
+
+    { "router_topk_f32", "router_topk_f32", "moe",
+      "Chained softmax top-k selection over f32 router logits (ties to lower expert id)",
+      "M <= 65535, n_expert 1..512, top_k 1..min(n_expert, 32), dtype=f32",
+      "f32 logits in; i32 expert_ids and bf16 routing weights out",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cRouterTopKF32), NOTUNE,
+      nullptr, nullptr, r4d_rad_router_topk_f32, nullptr, nullptr, nullptr,
+      r4d_shape_router_topk_f32 },
+
+    { "router_topk_scatter_f32", "router_topk_scatter_f32", "moe",
+      "Chained fused f32-logit router top-k and stable single-workgroup counting sort",
+      "M <= 1024 and M*top_k <= 1024, n_expert 1..512, top_k 1..min(n_expert, 32), dtype=f32",
+      "f32 logits in; i32 ids, sorted slots, offsets and counts and bf16 routing weights out",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cRouterTopKScatterF32), NOTUNE,
+      nullptr, nullptr, r4d_rad_router_topk_scatter_f32, nullptr, nullptr, nullptr,
+      r4d_shape_router_topk_scatter_f32 },
+
+    { "router_gemm_topk_scatter_f32", "router_gemm_topk_scatter_f32", "moe",
+      "Chained fused bf16 router GEMM (+ optional bf16 shared gate), f32-logit top-k, and stable counting sort",
+      "M <= 64 and M*top_k <= 1024, K multiple of 16, n_expert 1..512, top_k 1..min(n_expert, 32), dtype=f32",
+      "bf16 activations and weights, f32 accumulate and logits, bf16 weights and optional gate, i32 ids/sort out",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+      ROW(cRouterGemmTopkScatterF32), NOTUNE,
+      r4d_rad_router_gemm_topk_scatter_f32_init, r4d_rad_router_gemm_topk_scatter_f32_fini,
+      r4d_rad_router_gemm_topk_scatter_f32, nullptr, nullptr, nullptr,
+      r4d_shape_router_gemm_topk_scatter_f32 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h (disabled at runtime unless set by a test). */
@@ -319,8 +416,8 @@ int          r4d_dispatch_cap = 0;
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_qwen4moe",
-    "0.4.0",
-    "RDNA4 (gfx1201) Qwen4 delta kernels: QSA score h16 and chained TP1/TP2 BF16 HyperConn junctions",
+    "0.5.0",
+    "RDNA4 (gfx1201) Qwen4 delta kernels: QSA score h16, chained TP1/TP2 BF16 HyperConn junctions, and f32-logit MoE router",
     "gfx1201",
 };
 
@@ -374,10 +471,11 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
 extern "C" int rad_kernel_concurrent(int i) {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
-    /* Collective ar_* ops and stateful hc_read_bf16_exec ops (gather_hc_write_read_*, which
-     * maintain per-stream GPU counters in hc_mix_ctr) must not run concurrently. */
+    /* Collective ar_* ops, stateful hc_read_bf16_exec ops (gather_hc_write_read_*), and
+     * router_gemm_topk_scatter_f32 (per-instance arrival counter) must not run concurrently. */
     if (std::strncmp(k->name, "ar_", 3) == 0) return 0;
     if (std::strncmp(k->name, "gather_hc_write_read", 20) == 0) return 0;
+    if (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0) return 0;
     return 1;
 }
 

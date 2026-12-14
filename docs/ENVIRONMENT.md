@@ -22,6 +22,14 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Tuning | Enable wide `rw=64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Tuning | Force MoE decode K-split slice count (`1` disables K-split). |
 
+## ABI 50 Per-Model Plugin Options (`plugin-options:` in `qwen4_ktq.so`)
+
+`qwen4_ktq.so` exports per-model architecture options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/qwen4_ktq/qwen4_ktq_plugin.cpp`). Leaving an option at `auto` falls back to its environment variable (off by default).
+
+| Option | Type | Default | Values | Env Fallback | Stability | Description |
+|---|---|---|---|---|---|---|
+| `f32-router` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_ROUTER` | Supported | Keep MoE router logits in `f32` through top-k (requires `libr4d_qwen4moe.so`; uses stock `gemm_nt_f32` plus `router_*_f32` kernels; off by default). |
+
 ## KTQ Kernel Plugin (`ktqi.so`)
 
 | Variable | Default | Values | Stability | Description |
@@ -61,6 +69,7 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `RADIANCE_DF2_REPL` | `1` (`qwen4_ktq` at `world > 1`, `n_embd <= 2048`), `0` (`ricursive_ktq`) | `0`, `1` | Tuning | Replicate DFlash2 drafter projections across TP ranks instead of sharding (`qwen4_ktq.cpp`, `ricursive_ktq.cpp`). |
+| `RADIANCE_Q4_F32_ROUTER` | `0` | `0`, `1` | Supported | Opt-in `f32` MoE router logits through top-k in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so`). Prefer YAML `plugin-options: f32-router:`. |
 | `KTQ_FUSE_HC_JUNCTION` | `1` | `0`, `1` | Tuning | Enable fused HyperConn junction kernels (`libr4d_qwen4moe`) in `qwen4_ktq.cpp`. |
 | `RADIANCE_DEBUG_QSA` | unset | non-empty | Debug / Test | Print QSA block-selection diagnostics from `plugins/qwen4_ktq/rad_qsa.h`. |
 

@@ -226,6 +226,10 @@ struct MoeQKTQ {
         /* GLM routing (GlmRouter): sigmoid scores with a correction bias, top-k, `route_scale` on
          * the kept weights, which are then f32 in `ew`. */
         int     sigmoid_router = 0;
+        /* Softmax router keeping logits in f32 through top-k (stock `gemm_nt_f32` plus OOT
+         * `router_topk_f32` / `router_topk_scatter_f32` / `router_gemm_topk_scatter_f32` from
+         * `libr4d_qwen4moe`), while keeping bf16 routing weights `ew`. Off by default. */
+        int     f32_router = 0;
         /* With `sigmoid_router`: the score function by name instead of the sigmoid
          * (GlmRouter::Config::score, router_scored_topk); null keeps the sigmoid. */
         const char* router_score = nullptr;
@@ -1468,6 +1472,30 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
+    } else if (!c.ext_router && c.f32_router) {
+        if (w_router_bias) {
+            fprintf(stderr, "radiance: layer %d: f32_router is unsupported with a router bias\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!rad_op_declared(b, "router_topk_f32")) {
+            fprintf(stderr, "radiance: layer %d: f32_router requires kernel op 'router_topk_f32' "
+                            "(load libr4d_qwen4moe in server.kernels)\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        op_router = rw(b, RAD_OP(b, "gemm_nt_f32",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.n_expert_all),
+                                            RAD_INT("K", g.n_embd), RAD_STR("dtype", g.dtype),
+                                            RAD_STR("w_dtype", g.dtype)),
+                                 RAD_WEIGHTS(w_router)),
+                       {w.h.x}, {w.logits});
+        op_topk = rw(b, RAD_OP(b, "router_topk_f32",
+                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                          RAD_INT("n_expert", c.n_expert_all),
+                                          RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
+                                          RAD_STR("dtype", "f32")),
+                               RAD_NOWEIGHTS),
+                     {w.logits}, {w.ids, w.ew});
+        if (!op_router || !op_topk) return RAD_E_INVAL;
     } else if (!c.ext_router) {
     op_router = w_router_bias
         ? rw(b, RAD_OP(b, "gemm_nt_bias",
@@ -1519,13 +1547,15 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (c.sigmoid_router || c.ext_router || scatter_inv) topk_scatter_rows = 0;
     /* Asked for only where a loaded library declares it: a CPU-only engine would refuse the
      * declare, and the two separate ops serve without it. */
-    if (topk_scatter_rows > 0 && rad_op_declared(b, "router_topk_scatter")) {
+    const char* const rts_op = c.f32_router ? "router_topk_scatter_f32" : "router_topk_scatter";
+    const char* const rts_dt = c.f32_router ? "f32" : g.dtype;
+    if (topk_scatter_rows > 0 && rad_op_declared(b, rts_op)) {
         const RadParam ps[] = { RAD_RANGE("M", 1, topk_scatter_rows),
                                 RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
                                 RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-                                RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
+                                RAD_STR("dtype", rts_dt), RAD_INT("expert_base", c.expert_base),
                                 RAD_STR("protect", prot_list) };
-        op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, 7 + n_prot,
+        op_topk_scatter = rw(b, rad_decl_op(b, rts_op, ps, 7 + n_prot,
                                             RAD_NOWEIGHTS),
                              {w.logits}, {w.ids, w.ew, w.sorted, w.eoff, w.ecnt});
     }
@@ -2429,8 +2459,11 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      *
      * The parameter list, weights and write set are conditional, so each is an array cut to
      * length. */
+    const char* const rg_op = c.f32_router ? "router_gemm_topk_scatter_f32"
+                                           : "router_gemm_topk_scatter";
+    const char* const rg_dt = c.f32_router ? "f32" : g.dtype;
     if (op_topk_scatter && !w_router_bias && !c.shared_ungated &&
-        rad_op_declared(b, "router_gemm_topk_scatter")) {
+        rad_op_declared(b, rg_op)) {
         router_fused_rows = topk_scatter_rows < kMoeQKTQRouterFusedRows ? topk_scatter_rows
                                                                     : kMoeQKTQRouterFusedRows;
         const bool gate = op_sgate != 0;
@@ -2444,12 +2477,12 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_RANGE("M", 1, router_fused_rows), RAD_INT("K", g.n_embd),
             RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
             RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-            RAD_STR("dtype", g.dtype), RAD_INT("expert_base", c.expert_base),
+            RAD_STR("dtype", rg_dt), RAD_INT("expert_base", c.expert_base),
             RAD_STR("protect", prot_list),
         };
         const int n_fp = (int)(sizeof(fp) / sizeof(fp[0])) - (prot_list ? 0 : 1);
         const rad_weight fw[2] = { w_router, w_sgate };
-        op_router_fused = rad_decl_op(b, "router_gemm_topk_scatter", fp, n_fp, fw, gate ? 2 : 1);
+        op_router_fused = rad_decl_op(b, rg_op, fp, n_fp, fw, gate ? 2 : 1);
         if (op_router_fused) {
             const rad_buf rd[1] = { w.h.x };
             const rad_buf wr[7] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt, w.sgate };

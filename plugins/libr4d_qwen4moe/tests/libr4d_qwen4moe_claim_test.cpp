@@ -46,7 +46,7 @@ void claims(const std::string& so) {
     check(info != nullptr && info->name != nullptr &&
           std::strcmp(info->name, "libr4d_qwen4moe") == 0, "name == libr4d_qwen4moe");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn != nullptr && sc_fn() == 5, "rad_kernel_schema_count == 5");
+    check(sc_fn != nullptr && sc_fn() == 8, "rad_kernel_schema_count == 8");
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
             const RadOpSchema* s = sa_fn(i);
@@ -57,14 +57,18 @@ void claims(const std::string& so) {
                   std::strcmp(s->op, "hc_write_read") != 0 &&
                   std::strcmp(s->op, "qsa_work_bkey_tail") != 0 &&
                   std::strcmp(s->op, "dflash_conv_had_quant_i8g") != 0 &&
-                  std::strcmp(s->op, "dflash_conv_add_rmsnorm") != 0,
-                  "no stock v2.7.0 op shadowed");
+                  std::strcmp(s->op, "dflash_conv_add_rmsnorm") != 0 &&
+                  std::strcmp(s->op, "router_topk") != 0 &&
+                  std::strcmp(s->op, "router_topk_scatter") != 0 &&
+                  std::strcmp(s->op, "router_gemm_topk_scatter") != 0,
+                  "no stock v2.9.0 op shadowed");
         }
     }
-    check(kc_fn != nullptr && kc_fn() == 7, "rad_kernel_count == 7");
+    check(kc_fn != nullptr && kc_fn() == 10, "rad_kernel_count == 10");
 
     bool saw_qsa = false;
     bool saw_gw = false, saw_gwr = false, saw_ar_wr = false, saw_ar_gwr = false;
+    bool saw_rt = false, saw_rts = false, saw_rgts = false;
 
     if (ka_fn && kc_fn && chn_fn && conc_fn && coll_fn) {
         const int n = kc_fn();
@@ -74,11 +78,14 @@ void claims(const std::string& so) {
                   k->opd_shape != nullptr, "kernel row valid with launch and opd_shape");
             if (!k || !k->name) continue;
             check(chn_fn(i) == 2, "rad_kernel_chain == 2 for every row");
-            const bool is_ar = (std::strncmp(k->name, "ar_", 3) == 0);
-            const bool is_gwr = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
+            const bool is_ar   = (std::strncmp(k->name, "ar_", 3) == 0);
+            const bool is_gwr  = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
+            const bool is_rgts = (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0);
             check(coll_fn(i) == (is_ar ? 1 : 0), "rad_kernel_collective matches ar_ prefix");
-            check(conc_fn(i) == ((is_ar || is_gwr) ? 0 : 1), "rad_kernel_concurrent matches stateless rows");
-            if (is_ar) check(k->init != nullptr && k->fini != nullptr, "AR row has init and fini");
+            check(conc_fn(i) == ((is_ar || is_gwr || is_rgts) ? 0 : 1),
+                  "rad_kernel_concurrent matches stateless rows");
+            if (is_ar || is_rgts)
+                check(k->init != nullptr && k->fini != nullptr, "stateful row has init and fini");
 
             if (std::strcmp(k->name, "qsa_score_bf16_h16") == 0) saw_qsa = true;
             if (std::strcmp(k->name, "gather_hc_write_bf16") == 0) saw_gw = true;
@@ -98,6 +105,9 @@ void claims(const std::string& so) {
             }
             if (std::strcmp(k->name, "ar_hc_write_read_bf16") == 0) saw_ar_wr = true;
             if (std::strcmp(k->name, "ar_gather_hc_write_read_bf16") == 0) saw_ar_gwr = true;
+            if (std::strcmp(k->name, "router_topk_f32") == 0) saw_rt = true;
+            if (std::strcmp(k->name, "router_topk_scatter_f32") == 0) saw_rts = true;
+            if (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0) saw_rgts = true;
         }
     }
     check(saw_qsa, "saw qsa_score_bf16_h16");
@@ -105,6 +115,9 @@ void claims(const std::string& so) {
     check(saw_gwr, "saw gather_hc_write_read_bf16");
     check(saw_ar_wr, "saw ar_hc_write_read_bf16");
     check(saw_ar_gwr, "saw ar_gather_hc_write_read_bf16");
+    check(saw_rt, "saw router_topk_f32");
+    check(saw_rts, "saw router_topk_scatter_f32");
+    check(saw_rgts, "saw router_gemm_topk_scatter_f32");
     dlclose(h);
 }
 

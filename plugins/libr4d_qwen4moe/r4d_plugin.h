@@ -34,11 +34,21 @@ void r4d_rad_q4_ar_fini(void*);
 int  r4d_rad_ar_hc_write_read(const RadArgs*, RadStream);
 int  r4d_rad_ar_gather_hc_write_read(const RadArgs*, RadStream);
 
+/* F32-logit MoE router ops (r4d_router_f32.hip). */
+int  r4d_rad_router_topk_f32(const RadArgs*, RadStream);
+int  r4d_rad_router_topk_scatter_f32(const RadArgs*, RadStream);
+int  r4d_rad_router_gemm_topk_scatter_f32_init(const RadParam*, int, int, int, void**);
+void r4d_rad_router_gemm_topk_scatter_f32_fini(void*);
+int  r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream);
+
 /* Shape hooks (r4d_shapes.cpp). */
 int r4d_shape_qsa_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_ar_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_gather_hc_write(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_gather_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_router_topk_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_router_topk_scatter_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_router_gemm_topk_scatter_f32(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

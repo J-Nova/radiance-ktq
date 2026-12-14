@@ -171,3 +171,70 @@ extern "C" int r4d_shape_gather_hc_write_read(const RadParam* p, int n_p, int op
     fill_hc_read_tail(p, n_p, M, n, hc, lr, D, l + 8);
     R4D_PICK(l);
 }
+
+/* router_topk_f32: f32 logits [M, ne], i32 expert_ids [M, k], bf16 expert_w [M, k]. */
+extern "C" int r4d_shape_router_topk_f32(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    if (M <= 0 || M > 65535 || ne <= 0 || ne > 512 || k <= 0 || k > ne || k > 32)
+        return RAD_E_UNSUPPORTED;
+    if (dt_act(p, n_p, "dtype") != (uint32_t)RAD_F32) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd((uint32_t)RAD_BF16, M, k),
+    };
+    R4D_PICK(l);
+}
+
+/* router_topk_scatter_f32: logits, expert_ids, expert_w, sorted_tok, expert_offset, expert_count. */
+extern "C" int r4d_shape_router_topk_scatter_f32(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (M <= 0 || M > 1024 || ne <= 0 || ne > 512 || k <= 0 || k > ne || k > 32)
+        return RAD_E_UNSUPPORTED;
+    if (M * k > 1024 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    if (dt_act(p, n_p, "dtype") != (uint32_t)RAD_F32) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd((uint32_t)RAD_BF16, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+    };
+    R4D_PICK(l);
+}
+
+/* router_gemm_topk_scatter_f32: a, b, gate_b?, logits(f32), ids, ew, sorted, offset, count, gate?. */
+extern "C" int r4d_shape_router_gemm_topk_scatter_f32(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t K  = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    const int64_t nl = pi(p, n_p, "n_local", ne);
+    if (M <= 0 || M > 64 || K < 16 || (K % 16) != 0 || ne <= 0 || ne > 512 ||
+        k <= 0 || k > ne || k > 32)
+        return RAD_E_UNSUPPORTED;
+    if (M * k > 1024 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+    if (dt_act(p, n_p, "dtype") != (uint32_t)RAD_F32) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M, K),
+        opd((uint32_t)RAD_BF16, ne, K),
+        opd((uint32_t)RAD_BF16, 1, K),
+        opd((uint32_t)RAD_F32, M, ne),
+        opd((uint32_t)RAD_I32, M, k),
+        opd((uint32_t)RAD_BF16, M, k),
+        opd((uint32_t)RAD_I32, M * k),
+        opd((uint32_t)RAD_I32, nl + 1),
+        opd((uint32_t)RAD_I32, nl),
+        opd((uint32_t)RAD_BF16, M, 1),
+    };
+    R4D_PICK(l);
+}

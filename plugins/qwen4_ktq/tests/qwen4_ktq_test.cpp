@@ -5452,4 +5452,208 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
     }
 }
 
+TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
+    auto make_mv = [] {
+        MetaVec mv;
+        mv.add("text_config.hc_count", "4");
+        mv.add("text_config.hc_lowrank", "320");
+        mv.add("text_config.num_experts", "16");
+        mv.add("text_config.num_experts_per_tok", "4");
+        mv.add("text_config.shared_expert_intermediate_size", "512");
+        mv.add("text_config.linear_num_key_heads", "16");
+        mv.add("text_config.linear_key_head_dim", "128");
+        mv.add("text_config.linear_num_value_heads", "32");
+        mv.add("text_config.linear_value_head_dim", "128");
+        mv.add("text_config.linear_conv_kernel_dim", "4");
+        mv.add("text_config.full_attention_interval", "4");
+        mv.add("text_config.layer_types",
+               "linear_attention linear_attention linear_attention full_attention");
+        mv.add("text_config.partial_rotary_factor", "0.25");
+        mv.add("text_config.rms_norm_eps", "1e-6");
+        mv.add("text_config.rope_parameters.rope_theta", "10000000");
+        mv.add("mtp_num_hidden_layers", "1");
+        return mv;
+    };
+
+    auto run_step = [](RadBuilder& fb, int T, int phase) -> RadCtx {
+        RadCtx rc;
+        rc.b = &fb;
+        rc.slot_base = 0;
+        rc.rank = 0;
+        rc.world = 1;
+        std::vector<int32_t> tids((size_t)T, 1), pos((size_t)T), sl((size_t)T);
+        for (int i = 0; i < T; ++i) { pos[(size_t)i] = i; sl[(size_t)i] = i; }
+        std::vector<int32_t> sids(1, 0), cu = { 0, T }, cl(1, T), nacc(1, 1);
+        std::vector<int32_t> oids = { T - 1 };
+        std::vector<int32_t> bt(512, 0), sq(1, T), sidx(1, 0);
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = sl.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 512;
+            kb.seqused = sq.data();
+            kb.state_index = sidx.data();
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.phase = phase;
+        b.n_tok = T;
+        b.n_seq = 1;
+        b.n_out = 1;
+        b.n_seq_decode = (phase == RAD_PHASE_DECODE) ? 1 : 0;
+        b.n_tok_decode = (phase == RAD_PHASE_DECODE) ? T : 0;
+        b.max_q_len = T;
+        b.max_ctx_len = T;
+        b.token_ids = tids.data();
+        b.positions = pos.data();
+        b.seq_ids = sids.data();
+        b.cu_seqlens = cu.data();
+        b.ctx_lens = cl.data();
+        b.num_accepted = nacc.data();
+        b.out_ids = oids.data();
+        b.kv = kvb.data();
+        b.n_kv_groups = (int)kvb.size();
+        rc.batch = &b;
+        qwen4moe_ktq::step(&rc, &b);
+        return rc;
+    };
+
+    auto count_issued_name = [](const RadBuilder& fb, const RadCtx& rc, const char* name) -> int {
+        int n = 0;
+        for (const auto& is : rc.issues) {
+            const RecOp* o = fb.op_of(is.op);
+            if (o && o->op == name) ++n;
+        }
+        return n;
+    };
+
+    struct EnvGuard {
+        std::string prev;
+        bool had = false;
+        explicit EnvGuard(const char* val) {
+            if (const char* p = std::getenv("RADIANCE_Q4_F32_ROUTER")) {
+                had = true;
+                prev = p;
+            }
+            if (val) setenv("RADIANCE_Q4_F32_ROUTER", val, 1);
+            else     unsetenv("RADIANCE_Q4_F32_ROUTER");
+        }
+        ~EnvGuard() {
+            if (had) setenv("RADIANCE_Q4_F32_ROUTER", prev.c_str(), 1);
+            else     unsetenv("RADIANCE_Q4_F32_ROUTER");
+        }
+    };
+
+    /* 1. Default (option unset, env unset): off, BF16 moe_logits, stock router ops only. */
+    {
+        EnvGuard eg(nullptr);
+        MetaVec mv = make_mv();
+        const RadModelMeta meta = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, /*max_spec=*/3);
+        ctx.max_tok = 256;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].moecfg.f32_router, 0);
+        const RecBuf* lg = find_b(fb, "moe_logits");
+        REQUIRE(lg != nullptr);
+        CHECK_EQ(lg->d.dtype, (uint32_t)RAD_BF16);
+        CHECK(has_op(fb, "router_topk"));
+        CHECK(!has_op(fb, "router_topk_f32"));
+        CHECK(!has_op(fb, "router_topk_scatter_f32"));
+        CHECK(!has_op(fb, "router_gemm_topk_scatter_f32"));
+    }
+
+    /* 2. ABI 50 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
+     *    on both trunk MoE layers and native MTP MoE layer, and passes step linting. */
+    {
+        EnvGuard eg(nullptr);
+        MetaVec mv = make_mv();
+        RadModelMeta meta = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512);
+        RadParam opt = RAD_STR("f32-router", "on");
+        meta.options = &opt;
+        meta.n_options = 1;
+
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 1, /*max_spec=*/3);
+        ctx.max_tok = 300;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].moecfg.f32_router, 1);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].mtp.mlp.c.f32_router, 1);
+
+        const RecBuf* lg = find_b(fb, "moe_logits");
+        REQUIRE(lg != nullptr);
+        CHECK_EQ(lg->d.dtype, (uint32_t)RAD_F32);
+        CHECK(has_op(fb, "gemm_nt_f32"));
+        CHECK(has_op(fb, "router_topk_f32"));
+        CHECK(has_op(fb, "router_topk_scatter_f32"));
+        CHECK(has_op(fb, "router_gemm_topk_scatter_f32"));
+        CHECK(!has_op(fb, "router_topk"));
+        CHECK(!has_op(fb, "router_topk_scatter"));
+        CHECK(!has_op(fb, "router_gemm_topk_scatter"));
+
+        /* Decode T=1 uses fused router_gemm_topk_scatter_f32. */
+        const RadCtx rc_d = run_step(fb, 1, RAD_PHASE_DECODE);
+        CHECK(rc_d.step_fail.empty());
+        CHECK_LINT(fb, &rc_d);
+        CHECK_EQ(count_issued_name(fb, rc_d, "router_gemm_topk_scatter_f32"), 4);
+
+        /* Prefill T=260 (> 64 and 260*4 > 1024) uses gemm_nt_f32 + router_topk_f32 + moe_scatter. */
+        const RadCtx rc_p = run_step(fb, 260, RAD_PHASE_PREFILL);
+        CHECK(rc_p.step_fail.empty());
+        CHECK_LINT(fb, &rc_p);
+        CHECK_EQ(count_issued_name(fb, rc_p, "gemm_nt_f32"), 4);
+        CHECK_EQ(count_issued_name(fb, rc_p, "router_topk_f32"), 4);
+        CHECK_EQ(count_issued_name(fb, rc_p, "router_gemm_topk_scatter_f32"), 0);
+    }
+
+    /* 3. Env fallback: f32-router=auto follows RADIANCE_Q4_F32_ROUTER=1; f32-router=off overrides it. */
+    {
+        EnvGuard eg("1");
+        MetaVec mv = make_mv();
+        RadModelMeta meta = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512);
+        RadParam opt_auto = RAD_STR("f32-router", "auto");
+        meta.options = &opt_auto;
+        meta.n_options = 1;
+
+        RadBuilder fb_auto;
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 64;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb_auto, &meta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].moecfg.f32_router, 1);
+        CHECK(has_op(fb_auto, "router_topk_f32"));
+
+        RadParam opt_off = RAD_STR("f32-router", "off");
+        meta.options = &opt_off;
+        RadBuilder fb_off;
+        REQUIRE_EQ(qwen4moe_ktq::declare(&fb_off, &meta, &ctx), RAD_OK);
+        CHECK_EQ(qwen4moe_ktq::g_model[0].moecfg.f32_router, 0);
+        CHECK(has_op(fb_off, "router_topk"));
+        CHECK(!has_op(fb_off, "router_topk_f32"));
+    }
+
+    /* 4. Refusals: missing router_topk_f32 (libr4d_qwen4moe unloaded) and invalid option value. */
+    {
+        EnvGuard eg(nullptr);
+        MetaVec mv = make_mv();
+        RadModelMeta meta = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512);
+        RadParam opt_on = RAD_STR("f32-router", "on");
+        meta.options = &opt_on;
+        meta.n_options = 1;
+
+        RadBuilder fb;
+        fb.undeclared.insert("router_topk_f32");
+        RadBuildCtx ctx = make_ctx(0, 1, 0);
+        ctx.max_tok = 64;
+        CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_E_UNSUPPORTED);
+
+        RadParam opt_bad = RAD_STR("f32-router", "bogus");
+        meta.options = &opt_bad;
+        RadBuilder fb_bad;
+        CHECK_EQ(qwen4moe_ktq::declare(&fb_bad, &meta, &ctx), RAD_E_INVAL);
+    }
+}
+
 RAD_TEST_MAIN()

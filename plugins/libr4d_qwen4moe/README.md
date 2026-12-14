@@ -8,7 +8,7 @@ Pure RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Qwen4-35B-A3B and Qw
 
 Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
 
-`libr4d_qwen4moe.so` exports only the **5 op schemas / 7 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
+`libr4d_qwen4moe.so` exports only the **8 op schemas / 10 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
 
 ## Implemented Ops
 
@@ -19,6 +19,9 @@ Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged at
 | `gather_hc_write_read_bf16` | `gather_hc_write_read` | TP1 fused MoE gather and BF16 HyperConn write-read junction. |
 | `ar_hc_write_read_bf16` / `ar_hc_write_read_bf16_host` | `ar_hc_write_read` | TP2 exact-wire P2P and host-mailbox all-reduce plus BF16 HyperConn write-read junction. |
 | `ar_gather_hc_write_read_bf16` / `ar_gather_hc_write_read_bf16_host` | `ar_gather_hc_write_read` | TP2 exact-wire P2P and host-mailbox MoE gather, all-reduce, and BF16 HyperConn write-read junction. |
+| `router_topk_f32` | `router_topk_f32` | Softmax top-k over f32 router logits (`M <= 65535`, `n_expert <= 512`, `top_k <= 32`) into i32 ids and bf16 weights. |
+| `router_topk_scatter_f32` | `router_topk_scatter_f32` | Fused f32-logit top-k selection and stable single-workgroup counting sort (`M * top_k <= 1024`). |
+| `router_gemm_topk_scatter_f32` | `router_gemm_topk_scatter_f32` | Fused bf16 router GEMM (plus optional bf16 shared gate), f32-logit top-k, and stable counting sort (`M <= 64`). |
 
 ## Usage
 
