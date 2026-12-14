@@ -6,7 +6,7 @@ Codebook: **mad**.
 
 `ktqquant.so` is the `rad-convert` quantizer importer plugin for all KTQ architectures (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash`, `ricursive_ktq`, and `deepseek41_ktq`). It does not run quantization itself: it imports pre-quantized fractional-rate trellis level directories (written by `ourq` or `exllamav3`, plus an optional `stamp.json`) bit-for-bit into Radiance `.rad` containers using the `ktqi` encoding (`common/ktqimport/include/ktqi_encoding.h`). It handles checkpoint-to-container name mapping, rate checks, stacked `gate_up` `suh.1` packing, R16 head row order, and the C99 reference decode hook used by `rad-kbench`.
 
-Validated model recipes live in [`plugins/ktqquant/recipes/`](recipes/README.md).
+Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 
 ## Registered Quantizers
 

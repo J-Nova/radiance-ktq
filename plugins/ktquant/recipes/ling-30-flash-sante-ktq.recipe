@@ -3,8 +3,8 @@
 #
 #   tools/ktq_level_stamp.py <level>        # once, before converting
 #   tools/ktq_recipe_check.py \
-#       --recipe plugins/ktqquant/recipes/ling-30-flash-sante-ktq.recipe <level> <checkpoint>
-#   rad-convert <checkpoint> --recipe plugins/ktqquant/recipes/ling-30-flash-sante-ktq.recipe \
+#       --recipe plugins/ktquant/recipes/ling-30-flash-sante-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/ling-30-flash-sante-ktq.recipe \
 #       --set quantization_config.quant_method=ktq \
 #       -o ling-30-flash-sante-ktq.rad
 #

@@ -4,9 +4,9 @@
 #
 #   tools/ktq_level_stamp.py <level>
 #   tools/ktq_recipe_check.py \
-#       --recipe plugins/ktqquant/recipes/ling-32-air-ktq-v-mtp.recipe <level> <checkpoint>
+#       --recipe plugins/ktquant/recipes/ling-32-air-ktq-v-mtp.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> --arch bailinghybrid \
-#       --recipe plugins/ktqquant/recipes/ling-32-air-ktq-v-mtp.recipe \
+#       --recipe plugins/ktquant/recipes/ling-32-air-ktq-v-mtp.recipe \
 #       --set quantization_config.quant_method=ktq \
 #       -o ling-32-air-ktq-v-mtp.rad
 #

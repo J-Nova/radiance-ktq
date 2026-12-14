@@ -25,15 +25,15 @@ Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `
 
 ```bash
 rad-convert <checkpoint> \
-  --recipe plugins/ktqquant/recipes/qwen4-35b-a3b-ktq.recipe \
+  --recipe plugins/ktquant/recipes/qwen4-35b-a3b-ktq.recipe \
   --tokenizer <checkpoint>/tokenizer-compat/tokenizer.json \
   --chat-template <checkpoint>/tokenizer-compat/chat_template.jinja \
   --set quantization_config.quant_method=ktq \
   -o qwen4-35b-a3b-ktq.rad
 ```
 
-- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing).
-- **Hybrid recipe:** Use `plugins/ktqquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` for KTQ (`mad`) routed experts paired with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers, unrotated `i8` `output.weight` for direct stock `logit_rerank`, 100% BF16 HyperConn, FP8 E4M3 PLE, and BF16 vision.
+- **DFlash2 recipe:** Pass `--draft-model <dflash2-checkpoint>` with `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-df2.recipe` (and optionally `--reuse <existing.rad>` to copy trunk, PLE, and vision weights without re-quantizing).
+- **Hybrid recipe:** Use `plugins/ktquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe` for KTQ (`mad`) routed experts paired with rotated `i8` (`fwht128`) dense trunk and DFlash2 layers, unrotated `i8` `output.weight` for direct stock `logit_rerank`, 100% BF16 HyperConn, FP8 E4M3 PLE, and BF16 vision.
 
 ## Serving Notes (`Qwen/Qwen4-35B-A3B`)
 

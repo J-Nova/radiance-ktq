@@ -30,4 +30,4 @@ Definitions of quantization, kernel, and architecture terms used in `radiance-kt
 
 ## See Also
 
-- [docs/BUILD.md](BUILD.md) | [docs/ENVIRONMENT.md](ENVIRONMENT.md) | [docs/FEATURE_PARITY.md](FEATURE_PARITY.md) | [plugins/ktqquant/recipes/README.md](../plugins/ktqquant/recipes/README.md)
+- [docs/BUILD.md](BUILD.md) | [docs/ENVIRONMENT.md](ENVIRONMENT.md) | [docs/FEATURE_PARITY.md](FEATURE_PARITY.md) | [plugins/ktquant/recipes/README.md](../plugins/ktquant/recipes/README.md)

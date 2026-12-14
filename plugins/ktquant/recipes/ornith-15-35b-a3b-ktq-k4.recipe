@@ -1,8 +1,4 @@
-# ornith-15-35b-a3b-ktq-k4v.recipe -- the tower variant of ornith-15-35b-a3b-ktq-k4.recipe: the same
-#   routed qwen35moe container over exllamav3's output level <level>, plus the vision tower's weights. The
-#   first recipe stays as it is, so the released text-only containers keep their exact rows; the changes
-#   here are the title, the tower's 21 rows at the bottom, and the convert note here below.
-# Ornith-1.5-35B-A3B (ornith-ai/Ornith-1.5-35B-A3B rev 10fbf86f) as the routed
+# ornith-15-35b-a3b-ktq-k4.recipe -- Ornith-1.5-35B-A3B (ornith-ai/Ornith-1.5-35B-A3B rev 10fbf86f) as the routed
 # qwen35moe build over exllamav3's output level <level>. The
 # trunk linears and every routed expert import the level's KTQ trellises (uniform 4.0 bpw, codebook mad) as
 # ktqi planes; the shared expert, the router, the norms and the GDN's small tensors stay what the checkpoint
@@ -10,24 +6,21 @@
 # is in: everything of it with a trunk shape rides the ordinary classes at the virtual layer
 # N = n_layers (the attention, the router, the shared expert and the expert twins -- the wildcards below already
 # cover blk.40.*), its fused fc takes the mtp.fc name and its three root singles their mtp names. The vision
-# tower comes with this variant: 21 cast rows, the v.* container names the stock block reads
-# (<arch/rad_block_vit.h>), and the convert keeps the checkpoint's vision_config -- the container
-# carries the tower's weights and the build declares it beside the experts
-# (plugins/qwen35_ktq/qwen35_ktq.cpp, the routed build's media gate, the dense build's path).
+# tower stays out: this recipe writes no v.* rows, so the container packs text-only and the build's media gate
+# (the container's own tower rows) keeps it; the tower variant is ornith-15-35b-a3b-ktq-k4v.recipe.
 #
 #   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
 #   python3 -B -I tools/ktq_recipe_check.py <level> <checkpoint> \
-#       --recipe plugins/ktqquant/recipes/ornith-15-35b-a3b-ktq-k4v.recipe
-#   rad-convert <checkpoint> --recipe plugins/ktqquant/recipes/ornith-15-35b-a3b-ktq-k4v.recipe \
+#       --recipe plugins/ktquant/recipes/ornith-15-35b-a3b-ktq-k4.recipe
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/ornith-15-35b-a3b-ktq-k4.recipe \
 #       --set quantization_config.quant_method=ktq \
-#       -o ornith-15-35b-a3b-ktq-k4v.rad
-#       (no --set vision_config.depth=0: this container carries the tower)
+#       -o ornith-15-35b-a3b-ktq-k4.rad
 #
 # The --set key makes the container's descriptor `ktq`, which selects qwen35moe_ktq: without it the
 # convert is refused, the container would be (unquantised) and no plugin claims that for this architecture.
 #
 # What each ktqi line reads, per container weight: the trunk arm
-# (plugins/ktqquant/ktq_quant.cpp, kDense), the expert arms, the layer prefixes
+# (plugins/ktquant/ktq_quant.cpp, kDense), the expert arms, the layer prefixes
 # model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for: the twin at layer
 # = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis and the suh / svh
 # planes -- one KTQ linear per name, the level's own tensors. codebook=mad is checked against
@@ -83,28 +76,3 @@ blk.*.ffn_down_shexp.weight      cast   dtype=bf16
 blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
 token_embd.weight                cast   dtype=bf16
 output_norm.weight               cast   dtype=f32
-
-# -- the vision tower: the v.* container names of the stock block (<arch/rad_block_vit.h>),
-#    cast bf16 from the checkpoint through its maps -- the tower's norms are bf16 as well, unlike the
-#    trunk's f32 rows above; the checkpoint's own names live under model.visual.*.
-v.patch.weight                   cast   dtype=bf16
-v.patch.bias                     cast   dtype=bf16
-v.pos.weight                     cast   dtype=bf16
-v.blk.*.norm1.weight             cast   dtype=bf16
-v.blk.*.norm1.bias               cast   dtype=bf16
-v.blk.*.qkv.weight               cast   dtype=bf16
-v.blk.*.qkv.bias                 cast   dtype=bf16
-v.blk.*.proj.weight              cast   dtype=bf16
-v.blk.*.proj.bias                cast   dtype=bf16
-v.blk.*.norm2.weight             cast   dtype=bf16
-v.blk.*.norm2.bias               cast   dtype=bf16
-v.blk.*.fc1.weight               cast   dtype=bf16
-v.blk.*.fc1.bias                 cast   dtype=bf16
-v.blk.*.fc2.weight               cast   dtype=bf16
-v.blk.*.fc2.bias                 cast   dtype=bf16
-v.merger.norm.weight             cast   dtype=bf16
-v.merger.norm.bias               cast   dtype=bf16
-v.merger.fc1.weight              cast   dtype=bf16
-v.merger.fc1.bias                cast   dtype=bf16
-v.merger.fc2.weight              cast   dtype=bf16
-v.merger.fc2.bias                cast   dtype=bf16

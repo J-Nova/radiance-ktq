@@ -13,7 +13,7 @@ KTQ architecture plugin (`mad` codebook) serving `Nemotron-3.5-Embed` (`Mistral3
 
 ## Conversion and Serving
 
-- Recipe: [`plugins/ktqquant/recipes/nemotron-3.5-embed-8b-ktq.recipe`](../ktqquant/recipes/nemotron-3.5-embed-8b-ktq.recipe) (pass `--set ktq.act.*=a8g128` for fast INT8 AQ prefill).
+- Recipe: [`plugins/ktquant/recipes/nemotron-3.5-embed-8b-ktq.recipe`](../ktquant/recipes/nemotron-3.5-embed-8b-ktq.recipe) (pass `--set ktq.act.*=a8g128` for fast INT8 AQ prefill).
 - Serving examples: [`examples/nemotron35-embed-8b-tp1.yaml`](../../examples/nemotron35-embed-8b-tp1.yaml) and [`examples/nemotron35-rerank-8b-tp1.yaml`](../../examples/nemotron35-rerank-8b-tp1.yaml).
 
 ## Build and Test
@@ -26,4 +26,4 @@ ctest --test-dir build -R 'nemotron35_embed_ktq' --output-on-failure
 
 ## See Also
 
-- [Conversion Recipes (`plugins/ktqquant/recipes/README.md`)](../ktqquant/recipes/README.md) | [Serving Examples (`examples/README.md`)](../../examples/README.md) | [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)
+- [Conversion Recipes (`plugins/ktquant/recipes/README.md`)](../ktquant/recipes/README.md) | [Serving Examples (`examples/README.md`)](../../examples/README.md) | [Build Guide (`docs/BUILD.md`)](../../docs/BUILD.md)

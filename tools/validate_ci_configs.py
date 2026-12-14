@@ -6,7 +6,7 @@
 Validates:
 1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.9.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
-3. plugins/ktqquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
+3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
 
 import glob
@@ -547,7 +547,7 @@ def main(argv: list[str]) -> int:
             else:
                 raise
 
-    recipe_files = sorted(root.glob("plugins/ktqquant/recipes/*.recipe"))
+    recipe_files = sorted(root.glob("plugins/ktquant/recipes/*.recipe"))
     for path in recipe_files:
         errs = validate_recipe_file(path)
         if errs:

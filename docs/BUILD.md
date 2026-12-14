@@ -40,7 +40,7 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime variables and [docs/GLOSSA
 - `common/ktq_arch/`: Shared C++20 architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
 - `common/r4d_chain.h`: Shared ABI 50 GPU kernel chaining helpers.
 - `common/tests/`: Host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
-- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktqquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`).
+- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`).
 - `examples/`: Copy-paste serving YAMLs for unmodified stock Radiance `v2.9.0` and `PP2xTP2`.
 - `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, `bench_oot.py`, `bench_compare.py`, and ISA audits.
 
@@ -120,7 +120,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_TESTS` | `ON` | Build host unit, `dlopen` claim, and GPU tests |
 | `KTQ_BUILD_HIP` | `ON` | Build `gfx12` HIP kernel plugins when ROCm is available |
 | `KTQ_BUILD_KERNELS` | `ON` | Build `plugins/ktqi` (`ktqi.so`) |
-| `KTQ_BUILD_QUANT` | `ON` | Build `plugins/ktqquant` (`ktqquant.so`) |
+| `KTQ_BUILD_QUANT` | `ON` | Build `plugins/ktquant` (`ktqquant.so`) |
 | `KTQ_BUILD_QWEN35` | `ON` | Build `plugins/qwen35_ktq` (`qwen35_ktq.so`) |
 | `KTQ_BUILD_QWEN4` | `ON` | Build `plugins/qwen4_ktq` and `plugins/libr4d_qwen4moe` |
 | `KTQ_BUILD_QWEN4_PREFILL_KERNELS` | `${KTQ_BUILD_HIP}` | Build `plugins/libr4d_qwen4_prefill` (`libr4d_qwen4_prefill.so`) |
@@ -193,5 +193,5 @@ python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 ```bash
 python3 -B -I tools/ktq_level_stamp.py <level-dir>
 python3 -B -I tools/ktq_recipe_check.py \
-  --recipe plugins/ktqquant/recipes/<model>.recipe <level-dir> <checkpoint-dir>
+  --recipe plugins/ktquant/recipes/<model>.recipe <level-dir> <checkpoint-dir>
 ```

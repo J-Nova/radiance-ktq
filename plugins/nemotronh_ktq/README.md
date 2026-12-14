@@ -20,7 +20,7 @@ KTQ architecture plugin (`mad` codebook) for Nemotron-H (`nemotron_h_omni` / `ne
 2. `keptn/nemotron-3.5-bolt-74b-a9b-w4a8`: `.rad` v1.1 (`w4nl` `g64` experts, `i8` `g128` trunk, `i8` DFlash2, BF16 LiLiCorr; non-KTQ, served by stock Radiance).
 3. `keptn/nemotron-3.5-bolt-74b-iq2-nvidia`: `.rad` v1.0 (legacy ModelOpt `IQ2_XXS`/`Q8_0`/`NVFP4` + BF16 LiLiCorr; non-KTQ, excluded).
 
-`nemotronh_ktq` serves KTQ containers converted from BF16 checkpoints using [`plugins/ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe`](../ktqquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe).
+`nemotronh_ktq` serves KTQ containers converted from BF16 checkpoints using [`plugins/ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe`](../ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe).
 
 ## Serving Example
 

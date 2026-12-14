@@ -53,7 +53,7 @@ class TestCiChangeFilter(unittest.TestCase):
             ".forgejo/workflows/ci.yml",
             "tools/ci_change_filter.py",
             "examples/qwen4-35b-a3b-tp2.yaml",
-            "plugins/ktqquant/recipes/qwen4-35b-a3b-ktq.recipe",
+            "plugins/ktquant/recipes/qwen4-35b-a3b-ktq.recipe",
             "Dockerfile.build",
             "install.sh",
         ):

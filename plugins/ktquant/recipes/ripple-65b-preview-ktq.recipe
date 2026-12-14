@@ -3,9 +3,9 @@
 #
 #   tools/ktq_level_stamp.py <level>        # once, if stamp.json is absent
 #   tools/ktq_recipe_check.py \
-#       --recipe plugins/ktqquant/recipes/ripple-65b-preview-ktq.recipe <level> <checkpoint>
+#       --recipe plugins/ktquant/recipes/ripple-65b-preview-ktq.recipe <level> <checkpoint>
 #   rad-convert <checkpoint> [--draft-model <dflash2-checkpoint>] \
-#       --recipe plugins/ktqquant/recipes/ripple-65b-preview-ktq.recipe \
+#       --recipe plugins/ktquant/recipes/ripple-65b-preview-ktq.recipe \
 #       --set quantization_config.quant_method=ktq \
 #       -o ripple-65b-preview-ktq.rad
 #

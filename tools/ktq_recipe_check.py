@@ -36,7 +36,7 @@ NH_BASE_PRES = ("language_model.backbone", "backbone")
 NH_HEADS = ("language_model.lm_head", "lm_head")
 RICURSIVE_PRE = "model.layers"
 
-# ktqi stems -> level projection names (plugins/ktqquant/ktq_quant.cpp).
+# ktqi stems -> level projection names (plugins/ktquant/ktq_quant.cpp).
 KTQ_STEMS = {
     "attn_qg":           ["self_attn.q_proj"],
     "attn_k":            ["self_attn.k_proj"],
@@ -984,7 +984,7 @@ def validate_recipe_file(path):
 
 
 def parse_cli(argv):
-    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "ktqquant",
+    recipe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plugins", "ktquant",
                           "recipes", "ornith-15-35b-a3b-ktq-k4.recipe")
     arch = "auto"
     strict = False
