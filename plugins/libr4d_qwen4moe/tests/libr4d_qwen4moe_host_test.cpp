@@ -39,6 +39,18 @@ void    r4d_rad_router_gemm_topk_scatter_f32_fini(void*)              {}
 int     r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream) {
     return RAD_E_UNSUPPORTED;
 }
+int     r4d_rad_hc_enter_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_hc_write_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int64_t r4d_rad_hc_read_f32_scratch(const RadArgs*)                   { return 0; }
+int     r4d_rad_hc_read_f32(const RadArgs*, RadStream)                { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_hc_write_read_f32(const RadArgs*, RadStream)          { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_hc_write_f32(const RadArgs*, RadStream)        { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_hc_write_read_f32(const RadArgs*, RadStream)   { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_hc_write_read_f32(const RadArgs*, RadStream)       { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_gather_hc_write_read_f32(const RadArgs*, RadStream){ return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ple_gate_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_add_f32_bf16(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_rows_f32(const RadArgs*, RadStream)            { return RAD_E_UNSUPPORTED; }
 }
 
 namespace {
@@ -97,7 +109,7 @@ TEST(exports_match_abi_and_plugin_info) {
     CHECK(std::strcmp(info->name, "libr4d_qwen4moe") == 0);
     CHECK(std::strcmp(info->build_target, "gfx1201") == 0);
 
-    CHECK_EQ(rad_kernel_schema_count(), 8);
+    CHECK_EQ(rad_kernel_schema_count(), 19);
 
     const RadOpSchema* qs = find_schema("qsa_score");
     REQUIRE(qs != nullptr);
@@ -108,18 +120,21 @@ TEST(exports_match_abi_and_plugin_info) {
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
     CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
     CHECK(find_schema("qsa_work_bkey_tail") == nullptr);
+    CHECK(find_schema("hc_enter") == nullptr);
     CHECK(find_schema("hc_write") == nullptr);
     CHECK(find_schema("hc_read") == nullptr);
     CHECK(find_schema("hc_write_read") == nullptr);
     CHECK(find_schema("router_topk") == nullptr);
     CHECK(find_schema("router_topk_scatter") == nullptr);
     CHECK(find_schema("router_gemm_topk_scatter") == nullptr);
+    CHECK(find_schema("ple_gate") == nullptr);
+    CHECK(find_schema("add") == nullptr);
+    CHECK(find_schema("gather_rows") == nullptr);
 
     CHECK(find_schema("gather_hc_write") != nullptr);
     CHECK(find_schema("gather_hc_write_read") != nullptr);
     CHECK(find_schema("ar_hc_write_read") != nullptr);
     CHECK(find_schema("ar_gather_hc_write_read") != nullptr);
-
     const RadOpSchema* rt = find_schema("router_topk_f32");
     REQUIRE(rt != nullptr);
     CHECK_EQ(rt->n_params, 5);
@@ -134,10 +149,22 @@ TEST(exports_match_abi_and_plugin_info) {
     REQUIRE(rgts != nullptr);
     CHECK_EQ(rgts->n_params, 9);
     CHECK_EQ(rgts->n_operands, 10);
+
+    CHECK(find_schema("hc_enter_f32") != nullptr);
+    CHECK(find_schema("hc_write_f32") != nullptr);
+    CHECK(find_schema("hc_read_f32") != nullptr);
+    CHECK(find_schema("hc_write_read_f32") != nullptr);
+    CHECK(find_schema("gather_hc_write_f32") != nullptr);
+    CHECK(find_schema("gather_hc_write_read_f32") != nullptr);
+    CHECK(find_schema("ar_hc_write_read_f32") != nullptr);
+    CHECK(find_schema("ar_gather_hc_write_read_f32") != nullptr);
+    CHECK(find_schema("ple_gate_f32") != nullptr);
+    CHECK(find_schema("add_f32_bf16") != nullptr);
+    CHECK(find_schema("gather_rows_f32") != nullptr);
 }
 
 TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
-    CHECK_EQ(rad_kernel_count(), 10);
+    CHECK_EQ(rad_kernel_count(), 23);
     for (int i = 0; i < rad_kernel_count(); ++i) {
         const RadKernelInfo* k = rad_kernel_at(i);
         REQUIRE(k != nullptr);
@@ -146,11 +173,13 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
         CHECK(k->opd_shape != nullptr);
         CHECK_EQ(rad_kernel_chain(i), 2);
         CHECK_EQ(k->priority, (int)R4D_PRIO_ONLY);
-        const bool is_ar   = (std::strncmp(k->name, "ar_", 3) == 0);
-        const bool is_gwr  = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
-        const bool is_rgts = (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0);
+        const bool is_ar      = (std::strncmp(k->name, "ar_", 3) == 0);
+        const bool is_gwr     = (std::strncmp(k->name, "gather_hc_write_read", 20) == 0);
+        const bool is_rgts    = (std::strcmp(k->name, "router_gemm_topk_scatter_f32") == 0);
+        const bool is_hcr_f32 = (std::strcmp(k->name, "hc_read_f32") == 0) ||
+                                (std::strcmp(k->name, "hc_write_read_f32") == 0);
         CHECK_EQ(rad_kernel_collective(i), is_ar ? 1 : 0);
-        CHECK_EQ(rad_kernel_concurrent(i), (is_ar || is_gwr || is_rgts) ? 0 : 1);
+        CHECK_EQ(rad_kernel_concurrent(i), (is_ar || is_gwr || is_rgts || is_hcr_f32) ? 0 : 1);
         if (is_ar || is_rgts) {
             CHECK(k->init != nullptr);
             CHECK(k->fini != nullptr);
@@ -177,6 +206,19 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
     const RadKernelInfo* gw = find_kernel("gather_hc_write_bf16");
     REQUIRE(gw != nullptr);
     CHECK(gw->scratch == nullptr);
+
+    const RadKernelInfo* hcr_f = find_kernel("hc_read_f32");
+    REQUIRE(hcr_f != nullptr);
+    CHECK(hcr_f->scratch != nullptr);
+    const RadKernelInfo* hcwr_f = find_kernel("hc_write_read_f32");
+    REQUIRE(hcwr_f != nullptr);
+    CHECK(hcwr_f->scratch != nullptr);
+    const RadKernelInfo* hce_f = find_kernel("hc_enter_f32");
+    REQUIRE(hce_f != nullptr);
+    CHECK(hce_f->scratch == nullptr);
+    const RadKernelInfo* ple_f = find_kernel("ple_gate_f32");
+    REQUIRE(ple_f != nullptr);
+    CHECK(ple_f->scratch == nullptr);
 }
 
 TEST(opd_shapes_cover_all_ops) {
@@ -275,6 +317,74 @@ TEST(opd_shapes_cover_all_ops) {
     CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
     CHECK_EQ(d.shape[0], 8LL);
     CHECK_EQ(d.shape[1], 1LL);
+
+    /* 4. F32 residual HyperConn, junctions, PLE, add, gather_rows */
+    RadParam p_hf[] = {
+        p_int("M", 4), p_int("n", 2048), p_int("hc", 4), p_int("lowrank", 320),
+        p_int("inject", 1), p_int("group", 128), p_int("rotate", 1), p_str("dtype", "f32"),
+    };
+    CHECK_EQ(r4d_shape_hc_enter_f32(p_hf, 8, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(r4d_shape_hc_enter_f32(p_hf, 8, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[1], 8192LL);
+
+    CHECK_EQ(r4d_shape_hc_write_f32(p_hf, 8, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[1], 4LL);
+
+    CHECK_EQ(r4d_shape_hc_read_f32(p_hf, 8, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(r4d_shape_hc_read_f32(p_hf, 8, 5, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(r4d_shape_hc_read_f32(p_hf, 8, 6, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+
+    CHECK_EQ(r4d_shape_hc_write_read_f32(p_hf, 8, 11, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[1], 4LL);
+
+    CHECK_EQ(r4d_shape_ar_hc_write_read_f32(p_hf, 8, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(r4d_shape_ar_hc_write_read_f32(p_hf, 8, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+
+    RadParam p_gf[] = {
+        p_int("M", 4), p_int("n", 2048), p_int("hc", 4), p_int("top_k", 8),
+        p_int("lowrank", 320), p_int("inject", 1), p_int("group", 0), p_int("rotate", 0),
+        p_str("dtype", "f32"), p_str("act", "sigmoid"),
+    };
+    CHECK_EQ(r4d_shape_gather_hc_write_f32(p_gf, 10, 7, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(d.shape[1], 8192LL);
+    CHECK_EQ(r4d_shape_gather_hc_write_read_f32(p_gf, 10, 12, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(r4d_shape_gather_hc_write_read_f32(p_gf, 10, 13, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+
+    CHECK_EQ(r4d_shape_ple_gate_f32(p_hf, 8, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(r4d_shape_ple_gate_f32(p_hf, 8, 6, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+
+    RadParam p_add[] = { p_int("M", 8), p_int("n", 8192), p_str("dtype", "f32") };
+    CHECK_EQ(r4d_shape_add_f32_bf16(p_add, 3, 0, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(r4d_shape_add_f32_bf16(p_add, 3, 1, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(r4d_shape_add_f32_bf16(p_add, 3, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+
+    RadParam p_gr_f32[] = {
+        p_int("M", 4), p_int("n", 8192), p_str("dtype", "f32"), p_str("out_dtype", "f32"),
+    };
+    CHECK_EQ(r4d_shape_gather_rows_f32(p_gr_f32, 4, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
+    RadParam p_gr_bf16[] = {
+        p_int("M", 4), p_int("n", 8192), p_str("dtype", "f32"), p_str("out_dtype", "bf16"),
+    };
+    CHECK_EQ(r4d_shape_gather_rows_f32(p_gr_bf16, 4, 2, &d), RAD_OK);
+    CHECK_EQ(d.dtype, (uint32_t)RAD_BF16);
 }
 
 RAD_TEST_MAIN()

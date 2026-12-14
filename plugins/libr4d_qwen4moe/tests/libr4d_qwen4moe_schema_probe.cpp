@@ -22,4 +22,16 @@ void    r4d_rad_router_gemm_topk_scatter_f32_fini(void*)              {}
 int     r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream) {
     return RAD_E_UNSUPPORTED;
 }
+int     r4d_rad_hc_enter_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_hc_write_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int64_t r4d_rad_hc_read_f32_scratch(const RadArgs*)                   { return 0; }
+int     r4d_rad_hc_read_f32(const RadArgs*, RadStream)                { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_hc_write_read_f32(const RadArgs*, RadStream)          { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_hc_write_f32(const RadArgs*, RadStream)        { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_hc_write_read_f32(const RadArgs*, RadStream)   { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_hc_write_read_f32(const RadArgs*, RadStream)       { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ar_gather_hc_write_read_f32(const RadArgs*, RadStream){ return RAD_E_UNSUPPORTED; }
+int     r4d_rad_ple_gate_f32(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_add_f32_bf16(const RadArgs*, RadStream)               { return RAD_E_UNSUPPORTED; }
+int     r4d_rad_gather_rows_f32(const RadArgs*, RadStream)            { return RAD_E_UNSUPPORTED; }
 }

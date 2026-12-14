@@ -37,7 +37,7 @@ namespace {
 
 using namespace r4d_hc;
 
-constexpr int  kArMaxBlocks = 64; /* covers M <= 64 */
+constexpr int  kArMaxBlocks = kQ4ArMaxBlocks; /* covers M <= 64 */
 constexpr long kWakeBytes   = 64;
 
 inline long align16(long v) { return (v + 15L) & ~15L; }
@@ -114,15 +114,6 @@ int rv_barrier(Rendezvous& rv) {
     if (!ok) --rv.arrived;
     return ok ? RAD_OK : RAD_E_STATE;
 }
-
-struct Q4ArInst {
-    int       rank = 0, world = 2, host = 0;
-    long long group = 0;
-    long      my_scratch = 0, my_flags = 0, my_seq = 0, my_stage = 0;
-    long      peer_scratch = 0, peer_flags = 0;
-    long      slot_bytes = 0, slot16 = 0, max_numel = 0;
-    int       max_blocks = kArMaxBlocks;
-};
 
 void free_inst(Q4ArInst* in) {
     if (!in) return;

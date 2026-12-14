@@ -71,6 +71,7 @@ struct PleLayer {
         int64_t shards     = 0;    /* how many checkpoint tensors it is stored as */
         int64_t conv_width = 0;
         int64_t dilation   = 0;    /* == ngram, in this model */
+        bool    f32_resid  = false; /* wide stream h is f32 (ple_gate_f32 + add_f32_bf16) */
         int64_t head_dim() const { return heads > 0 ? embed_dim / heads : 0; }
         int64_t hist()     const { return (conv_width - 1) * dilation; }
     };
@@ -483,12 +484,26 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
 
     /* `q` is the incoming stream, un-normed; the op applies all three norms because the third is
      * over bytes it writes. */
-    op_gate = rw(b, RAD_OP(b, "ple_gate",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                               RAD_INT("hc", c.hc), RAD_F64("eps", g.eps),
-                               RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
-                    RAD_WEIGHTS(w_nk, w_nq, w_nc)),
-                {b_k, w.h, b_v}, {b_gv, b_gvn});
+    if (c.f32_resid) {
+        if (!rad_op_declared(b, "ple_gate_f32") || !rad_op_declared(b, "add_f32_bf16")) {
+            fprintf(stderr, "radiance: ple: f32-residual requires ple_gate_f32 and add_f32_bf16 "
+                            "(load libr4d_qwen4moe.so in server.kernels)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        op_gate = rw(b, RAD_OP(b, "ple_gate_f32",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_INT("hc", c.hc), RAD_F64("eps", g.eps),
+                                   RAD_STR("dtype", "f32"), RAD_F64("wadd", g.wadd)),
+                        RAD_WEIGHTS(w_nk, w_nq, w_nc)),
+                    {b_k, w.h, b_v}, {b_gv, b_gvn});
+    } else {
+        op_gate = rw(b, RAD_OP(b, "ple_gate",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_INT("hc", c.hc), RAD_F64("eps", g.eps),
+                                   RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                        RAD_WEIGHTS(w_nk, w_nq, w_nc)),
+                    {b_k, w.h, b_v}, {b_gv, b_gvn});
+    }
 
     op_conv = rw(b, RAD_OP(b, "ple_conv",
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
@@ -499,11 +514,19 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
 
     /* The add into the stream: `hidden_states + ple(...)`, where ple_conv's residual operand
      * already produced `gv + silu(conv)`. */
-    op_add = rw(b, RAD_OP(b, "add",
-                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
-                              RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-               {w.h, b_out}, {w.h});
+    if (c.f32_resid) {
+        op_add = rw(b, RAD_OP(b, "add_f32_bf16",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
+                                  RAD_STR("dtype", "f32")),
+                       RAD_NOWEIGHTS),
+                   {w.h, b_out}, {w.h});
+    } else {
+        op_add = rw(b, RAD_OP(b, "add",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", HN),
+                                  RAD_STR("dtype", g.dtype)),
+                       RAD_NOWEIGHTS),
+                   {w.h, b_out}, {w.h});
+    }
 
     if (!op_ids || !op_gather || !op_embd || !key.op || !value.op || !op_gate || !op_conv ||
         !op_add)

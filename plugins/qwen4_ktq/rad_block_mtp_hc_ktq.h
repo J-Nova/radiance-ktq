@@ -94,6 +94,7 @@ struct MtpHcKTQ {
     const int32_t*   qsa_win_cu = nullptr;
 
     bool      media = false;
+    bool      src_f32 = false; /* trunk wide stream w.src is f32; narrow to bf16 w.hin on entry */
     MediaRows mrows{};
 
     rad_op  op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
@@ -169,11 +170,24 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
                      grp_layer(l));
     if (!w_pre_h || !w_pre_e || !w_fc_h || !w_fc_e) return RAD_E_INVAL;
 
-    op_gather = rw(b, RAD_OP(b, "gather_rows",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
-                                  RAD_STR("dtype", g.dtype)),
-                       RAD_NOWEIGHTS),
-                   {w.src}, {w.hin});
+    if (src_f32) {
+        if (!rad_op_declared(b, "gather_rows_f32")) {
+            std::fprintf(stderr, "radiance: MTP with f32-residual requires gather_rows_f32 "
+                                 "(load libr4d_qwen4moe.so in server.kernels)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        op_gather = rw(b, RAD_OP(b, "gather_rows_f32",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
+                                      RAD_STR("dtype", "f32"), RAD_STR("out_dtype", "bf16")),
+                           RAD_NOWEIGHTS),
+                       {w.src}, {w.hin});
+    } else {
+        op_gather = rw(b, RAD_OP(b, "gather_rows",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_NOWEIGHTS),
+                       {w.src}, {w.hin});
+    }
     if (tok_host.active()) {
         b_e_host = decl_b(b, nm.f("mtp_e_host"), g.act_dtype, {rows, g.n_embd}, RAD_BUF_TRANSIENT,
                           RAD_DOMAIN_HOST);
@@ -654,6 +668,7 @@ struct MtpHcDenseKTQ {
     const int32_t*   qsa_win_cu = nullptr;
 
     bool      media = false;
+    bool      src_f32 = false; /* trunk wide stream w.src is f32; narrow to bf16 w.hin on entry */
     MediaRows mrows{};
 
     rad_op  op_gather = 0, op_embed = 0, op_embed_ar = 0, op_enter = 0, op_carry = 0;
@@ -727,11 +742,24 @@ inline int MtpHcDenseKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, in
                      grp_layer(l));
     if (!w_pre_h || !w_pre_e || !w_fc_h || !w_fc_e) return RAD_E_INVAL;
 
-    op_gather = rw(b, RAD_OP(b, "gather_rows",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
-                                  RAD_STR("dtype", g.dtype)),
-                       RAD_NOWEIGHTS),
-                   {w.src}, {w.hin});
+    if (src_f32) {
+        if (!rad_op_declared(b, "gather_rows_f32")) {
+            std::fprintf(stderr, "radiance: MTP with f32-residual requires gather_rows_f32 "
+                                 "(load libr4d_qwen4moe.so in server.kernels)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        op_gather = rw(b, RAD_OP(b, "gather_rows_f32",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
+                                      RAD_STR("dtype", "f32"), RAD_STR("out_dtype", "bf16")),
+                           RAD_NOWEIGHTS),
+                       {w.src}, {w.hin});
+    } else {
+        op_gather = rw(b, RAD_OP(b, "gather_rows",
+                           RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", HN),
+                                      RAD_STR("dtype", g.dtype)),
+                           RAD_NOWEIGHTS),
+                       {w.src}, {w.hin});
+    }
     if (tok_host.active()) {
         b_e_host = decl_b(b, nm.f("mtp_e_host"), g.act_dtype, {rows, g.n_embd}, RAD_BUF_TRANSIENT,
                           RAD_DOMAIN_HOST);

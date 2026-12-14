@@ -29,6 +29,7 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
 | `f32-router` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_ROUTER` | Supported | Keep MoE router logits in `f32` through top-k (requires `libr4d_qwen4moe.so`; uses stock `gemm_nt_f32` plus `router_*_f32` kernels; off by default). |
+| `f32-residual` | enum | `auto` | `auto`, `on`, `off` | `RADIANCE_Q4_F32_RESID` | Supported | Keep the wide HyperConn residual stream `h` and write gains `inj` in `f32` (requires `libr4d_qwen4moe.so` and BF16 HyperConn mix weights; deterministic `M`-independent prefill; compatible with PLE, DFlash2, and native MTP; off by default). |
 
 ## KTQ Kernel Plugin (`ktqi.so`)
 
@@ -70,6 +71,7 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 |---|---|---|---|---|
 | `RADIANCE_DF2_REPL` | `1` (`qwen4_ktq` at `world > 1`, `n_embd <= 2048`), `0` (`ricursive_ktq`) | `0`, `1` | Tuning | Replicate DFlash2 drafter projections across TP ranks instead of sharding (`qwen4_ktq.cpp`, `ricursive_ktq.cpp`). |
 | `RADIANCE_Q4_F32_ROUTER` | `0` | `0`, `1` | Supported | Opt-in `f32` MoE router logits through top-k in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so`). Prefer YAML `plugin-options: f32-router:`. |
+| `RADIANCE_Q4_F32_RESID` | `0` | `0`, `1` | Supported | Opt-in `f32` HyperConn residual stream `h` and write gains `inj` in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so` and BF16 HyperConn mix weights). Prefer YAML `plugin-options: f32-residual:`. |
 | `KTQ_FUSE_HC_JUNCTION` | `1` | `0`, `1` | Tuning | Enable fused HyperConn junction kernels (`libr4d_qwen4moe`) in `qwen4_ktq.cpp`. |
 | `RADIANCE_Q4_PREFILL_PIPE` | `0` | `0`, `1` | Tuning | Opt-in two-stream pipelined prefill on `TP2` and `PP2xTP2` stages (`0` keeps `4K` `pass_step` default on `TP2` and pipelined on `TP4`). |
 | `RADIANCE_Q4_SP_HC` | `1` | `0`, `1` | Tuning | Enable Sequence-Parallel HyperConn (`SP-HC`) inside `TP2`/`PP2xTP2` two-stream pipelined prefill (`0` disables). |
