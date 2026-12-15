@@ -2,6 +2,56 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.11 (2026-12-15)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.9.0` (Plugin ABI 50):** Replace your plugin folder or tarball and restart. No model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Faster Qwen 4 MoE prompt processing on RDNA 4 (R9700):** Improved MoE prefill kernel efficiency (~13% faster down-projection prefill kernels with zero quality change) plus opt-in multi-GPU pipelined prefill tuning for TP2 and PP2xTP2 setups.
+- **Higher-precision opt-in Qwen 4 MoE routing (`f32-router`):** Keeps Qwen 4 router logits in full FP32 through top-k selection when enabled, cutting routing quantization noise and lifting native MTP speculative acceptance on long prompts.
+- **Model catalog for `radup` and Tier 3 Hy4-flash promotion:** Added a machine-readable model catalog for automatic model discovery, linked all published Hugging Face KTQ repos, and promoted Hy4-flash to Tier 3 (Good Support).
+- **Clean RDNA 4 binary audit and repository polish:** Cleared two newly surfaced `radisa --strict` compiler scheduling warnings (`0` errors, `0` warnings across all `2,756` shipped kernels), renamed `plugins/ktqquant` to `plugins/ktquant` (binary `ktqquant.so` unchanged), and restored full README credits.
+
+### Added
+- **Opt-in FP32 Qwen 4 MoE router kernels and `f32-router` plugin option (PR #330):**
+  - Added level-2 chained `r4d_router_f32.hip` in `plugins/libr4d_qwen4moe` with three distinct-name ops (`router_topk_f32`, `router_topk_scatter_f32`, `router_gemm_topk_scatter_f32`, zero stock shadowing; `8` schemas / `10` rows, `0` disagreements).
+  - Wired opt-in `plugin-options: { qwen4_ktq: { f32-router: auto|on|off } }` (default `off`; `auto` reads `RADIANCE_Q4_F32_ROUTER`) across trunk MoE and native MTP layers in `common/ktq_arch/rad_block_moe_q_ktq.h` and `plugins/qwen4_ktq`, with host, claim, and GPU test coverage.
+- **Machine-readable `model-catalog.json` for `radup` model discovery (PR #323):**
+  - Added root `model-catalog.json` indexing published KTQ model repositories and tiers for `radup`.
+
+### Performance
+- **Qwen 4 MoE prefill kernel optimizations and opt-in TP2/PP2xTP2 pipelined SP-HC prefill (PR #333):**
+  - Halved `ktqi` `gate_up` int8 prefill LDS (`35.8 -> 17.9 KiB`, `2 WGs/CU`) via single-buffered `s_a` with VGPR prefetch and added an 8-wave `CBG=2` (`256 cols/WG`) prefill specialization for `moe_ktq_down` and `moe_ktq_down_gather` (`-13%` kernel time on R9700, `12 -> 24 waves/CU`, `0` spills, `0` KLD delta).
+  - Added opt-in two-stream pipelined prefill (`RADIANCE_Q4_PREFILL_PIPE=1`, default `0`) with overlapped Sequence-Parallel HyperConn (`RADIANCE_Q4_SP_HC=1`) and fused `hc_write_read` (`RADIANCE_Q4_PREFILL_WREAD=1`) for TP2 and PP2xTP2 stages in `qwen4_ktq`, documented in `docs/ENVIRONMENT.md` with host unit tests.
+
+### Fixed
+- **Cleared `radisa --strict` `ALU_WAIT_TTMP` warnings in `ktqi_moe_gemm_kernel` (PR #335):**
+  - Materialized `blockIdx.x`, `blockIdx.y`, and (when `KS` is enabled) `blockIdx.z` into plain SGPRs at `ktqi_moe_gemm_kernel` entry and threaded them through `ktqi_moe_gemm_body` and `moe_pass`, eliminating the two `ALU_WAIT_TTMP` review findings on `RateInt<3|6,0>` while keeping `0` spills, `0` private scratch, and `0` waterfalls across all `1,896` `ktqi.so` kernels.
+- **CI readiness gate for docs-only commits and shared-expert guard (PR #320, PR #321):**
+  - Updated `tools/check_release_ready.py` to accept skipped path-filtered CI contexts when the combined status is `success` with at least one passing check and zero pending or failed checks.
+  - Checked `wt_sh_gu.is_ktqi` for optional `w.aq_in` in `common/ktq_arch/rad_block_moe_q_ktq.h`.
+
+### Changed
+- **Plugin directory rename, deduplication, Tier 3 Hy4-flash promotion, and documentation updates (PR #319 Closes #38, PR #321 Ref #42, PR #324 Ref #91, PR #327, PR #328, PR #329):**
+  - Renamed `plugins/ktqquant/` to `plugins/ktquant/` across CMake, recipes, docs, and tools while keeping the installed binary name `quantizers/ktqquant.so` unchanged for drop-in compatibility.
+  - Wired configurable `Config::sh_first_rows`, shared `KtqAq` handling, `issue_ktq_proj_rows(..., out_r0)` deduplication in `gemma4_ktq`, and shared trellis header/tile helpers in `plugins/ktquant/ktq_quant.cpp`.
+  - Promoted Hy4-flash from Tier 4 (WIP) to Tier 3 (Good Support), restored the full Credits and License list in `README.md`, linked published Ripple-65B, Qwen 4, and Ling Hugging Face KTQ repositories, and documented `keptn42/ktq-tooling` and the shared artifact layout.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `252/252` targets, `42/42` host unit and ABI 50 claim tests (`103/103` Python tool tests), `13/13` isolated per-plugin `Release` builds PASS, `rad-schemas` `384` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,314` chained kernels (`1,266` keep `s_dcache_inv`, `48` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,264` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,896`, `libr4d_qwen4moe.so` `316`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 strict binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `6` packaged `gfx1201` kernel libraries:** `28` unique ELF objects, `2,756` kernels + `56` functions (`8,669,801/8,669,801` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (`6/6` PASS).
+- **Live R9700 (`gfx1201`) GPU verification (PR #330 and PR #333):** `libr4d_qwen4moe_gpu_test` PASS (`max_ulp=0` across `router_*_f32` parity, bf16-collision, EP/protect, and `chain=0/1` checks), `ktqi_moe` GPU suite PASS, `Qwen4-35B-A3B` `eval160_qwen4_v2` KLD parity (`0.02071` vs `0.02049`), `m700-mtp` `f32-router` KLD (`0.013423 -> 0.009785`, `-27.1%`) with interleaved ABBA speed (`+0.9%` overall, `+5.8%` at 13.3K context), and full 300 W BetterBench (`420.1 tok/s` combined, `997.5 tok/s` at `c=8`).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.9.0`):** verified on `radiance-ktq-ktq-2.9.0-r0.6.11-linux-x86_64-gfx1201.tar.gz` (`16` OOT plugins active, stock retained, `384` shared ops / `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@eddie168](https://codeberg.org/eddie168): Authored the opt-in f32 Qwen 4 MoE router kernels (`r4d_router_f32.hip`), `f32-router` ABI 50 plugin option, host/GPU tests, and KLD/ABBA verification across `libr4d_qwen4moe` and `qwen4_ktq` (PR #330).
+- [@keptn42](https://codeberg.org/keptn42): Implemented and R9700-verified the `ktqi` MoE prefill LDS/CBG=2 optimizations and opt-in TP2/PP2xTP2 pipelined SP-HC prefill (PR #333), cleared the `ktqi_moe_gemm_kernel` `radisa --strict` `ALU_WAIT_TTMP` warnings (PR #335), added `model-catalog.json` (PR #323), renamed `plugins/ktqquant` to `plugins/ktquant` (PR #329), deduplicated common/Gemma 4/ktquant helpers (PR #321), fixed skipped CI context handling in `check_release_ready.py` (PR #320), promoted Hy4-flash to Tier 3 and updated credits and HF/tooling links (PR #319, PR #324, PR #327, PR #328), and packaged and verified `ktq-2.9.0-r0.6.11`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.10...ktq-2.9.0-r0.6.11
+
 ## ktq-2.9.0-r0.6.10 (2026-12-12)
 
 > **Upgrade note (Radiance `v2.9.0` / Plugin ABI 50):** Targets unmodified stock `stilldeadcode/radiance:2.9.0` (Plugin ABI 50) with `radiance-ktq-ktq-2.9.0-r0.6.10-linux-x86_64-gfx1201.tar.gz` tarballs (`16` OOT plugins) plus `plugin-manifest.json` (`radup` schema v1).
