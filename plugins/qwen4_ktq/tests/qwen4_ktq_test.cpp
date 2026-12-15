@@ -5866,4 +5866,118 @@ TEST(qwen4_tp2_pp2xtp2_sphc_and_pipelined_prefill) {
     }
 }
 
+/* Issue #326: int8 per-row (block=1x*, block[1]==0) and ktq_hpack host tables for PLE and token_embd. */
+TEST(qwen4_host_tables_i8_per_row_and_hpack) {
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_MTP_PLAIN     = 0;
+    TEST_MTP_I8        = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 0;
+    TEST_TRUNK_I8      = 0;
+    TEST_PURE_SSM_AB   = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_PLE_PLANES    = 0;
+    TEST_PLE_KV_I8     = 0;
+    TEST_QSA_QK_I8     = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    MetaVec mv;
+    mv.add("hc_count", "4");
+    mv.add("hc_lowrank", "256");
+    mv.add("partial_rotary_factor", "0.25");
+    mv.add("full_attention_interval", "4");
+    mv.add("linear_conv_kernel_dim", "4");
+    mv.add("linear_key_head_dim", "128");
+    mv.add("linear_num_key_heads", "16");
+    mv.add("linear_num_value_heads", "32");
+    mv.add("linear_value_head_dim", "128");
+    mv.add("output_gate_type", "sigmoid");
+    mv.add("num_experts", "16");
+    mv.add("num_experts_per_tok", "4");
+    mv.add("moe_intermediate_size", "512");
+    mv.add("shared_expert_intermediate_size", "512");
+    mv.add("indexer_n_heads", "4");
+    mv.add("indexer_kv_heads", "1");
+    mv.add("indexer_head_dim", "128");
+    mv.add("indexer_budget", "2048");
+    mv.add("indexer_compress_ratio", "4");
+    mv.add("ple_layer_ids", "[2]");
+    mv.add("ple_embed_dim", "2048");
+    mv.add("ple_conv_kernel_size", "4");
+    mv.add("ngram_size", "3");
+    mv.add("heads_per_ngram", "8");
+    mv.add("ngram_vocab_size_base", "1024");
+    mv.add("make_ngram_vocab_size_divisible_by", "128");
+    mv.add("split_ngram_parts", "4");
+    mv.add("eos_token_id", "248044");
+    mv.add("mtp_num_hidden_layers", "1");
+    const RadModelMeta meta = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 256, 512);
+
+    /* Compute PLE row count from Part 1 (qwen4exp sums prime moduli per head). */
+    int64_t ple_rows = 0;
+    const int64_t ple_hd = 2048 / 16;
+
+    /* 1. PLE + token_embd both as affine i8 per-row (block=1x*, block[1]==0) on TP1 and TP2 + MTP. */
+    for (int world : {1, 2}) {
+        RadBuilder fb;
+        fb.encs.push_back({ "blk.1.ple_ngram.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 0) });
+        fb.encs.push_back({ "token_embd.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 0) });
+        RadBuildCtx ctx = make_ctx(0, world, 0);
+        ctx.max_spec = 2;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.tok_host.is_planes());
+        CHECK_EQ(m.tok_host.group, (int64_t)2048);
+        CHECK(m.b_x_host != 0 && m.op_embed_copy != 0);
+        CHECK_EQ(m.op_embed_ar, (rad_op)0);
+        REQUIRE_EQ(m.ples.size(), (size_t)1);
+        ple_rows = m.ples[0].ple.c.rows;
+        CHECK(m.ples[0].ple.host_table.is_planes());
+        CHECK_EQ(m.ples[0].ple.table_group, ple_hd);
+        CHECK_EQ(m.ples[0].ple.op_hint_gather, (rad_op)0);
+        CHECK(has_op(fb, "embed_lookup_planes"));
+        CHECK(!has_op(fb, "embed_lookup"));
+        CHECK(!has_op(fb, "embed_lookup_q"));
+        run_dummy_step(fb, 1, RAD_PHASE_DECODE, 32, qwen4exp_ktq::step, nullptr, nullptr);
+        run_dummy_step(fb, 8, RAD_PHASE_PREFILL, 0, qwen4exp_ktq::step, nullptr, nullptr);
+    }
+
+    /* 2. PLE + token_embd both as ktq_hpack (embed_lookup_packed) on TP1 and TP2 + MTP. */
+    {
+        RadEncoding ple_hp{}, tok_hp{};
+        REQUIRE_EQ(ktq_hpack_encoding_make(ple_rows, ple_hd, KTQ_HPACK_I8, RAD_BF16, 0,
+                                           ple_rows * ple_hd, &ple_hp), RAD_OK);
+        REQUIRE_EQ(ktq_hpack_encoding_make(meta.n_vocab, 2048, KTQ_HPACK_I8, RAD_BF16, 0,
+                                           meta.n_vocab * 2048, &tok_hp), RAD_OK);
+        for (int world : {1, 2}) {
+            RadBuilder fb;
+            fb.encs.push_back({ "blk.1.ple_ngram.weight", ple_hp });
+            fb.encs.push_back({ "token_embd.weight", tok_hp });
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_spec = 2;
+            REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+            const auto& m = qwen4exp_ktq::g_model[0];
+            CHECK(m.tok_host.is_packed());
+            CHECK(m.b_x_host != 0 && m.op_embed_copy != 0);
+            CHECK_EQ(m.op_embed_ar, (rad_op)0);
+            REQUIRE_EQ(m.ples.size(), (size_t)1);
+            CHECK(m.ples[0].ple.host_table.is_packed());
+            CHECK_EQ(m.ples[0].ple.op_hint_gather, (rad_op)0);
+            CHECK(has_op(fb, "embed_lookup_packed"));
+            CHECK(!has_op(fb, "embed_lookup"));
+            CHECK(!has_op(fb, "embed_lookup_q"));
+            run_dummy_step(fb, 1, RAD_PHASE_DECODE, 32, qwen4exp_ktq::step, nullptr, nullptr);
+            run_dummy_step(fb, 8, RAD_PHASE_PREFILL, 0, qwen4exp_ktq::step, nullptr, nullptr);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

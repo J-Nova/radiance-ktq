@@ -22,6 +22,7 @@
 #define HYV4FLASH_ENGRAM_H
 
 #include "hyv4flash_common.h"
+#include "ktq_host_table.h"
 
 namespace hyv4flash {
 
@@ -195,6 +196,7 @@ struct Engram {
     bool hist_advance = true;
     bool table_bf16 = true, roundtrip = false;
     bool hashless = false;   /* the container lacks the hash constants (an optional --add) */
+    rad::ktq::KtqHostTable host_table{};
     rad_weight table = 0, table_scale = 0, map = 0, mult = 0, vsz = 0, off = 0, head_gain = 0;
     rad_weight key_w = 0, key_b = 0, key_g = 0, query_g = 0, val_w = 0, val_b = 0, val_g = 0,
                branch = 0;
@@ -271,8 +273,15 @@ struct Engram {
         const bool known = weight_enc(b, tn, &te);
         table_bf16 = !known || (rad_enc_is(&te, "plain") && te.n_planes == 1 &&
                                 te.plane[0].dtype == RAD_BF16);
+        host_table = rad::ktq::KtqHostTable{};
         if (table_bf16) {
             table = decl_w(b, tn, RAD_BF16, { rows, HD }, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        } else if (rad::ktq::KtqHostTable::probe(te, rows, HD)) {
+            RAD_ARCH_TRY(host_table.declare_weights(
+                b, nm, tn, nm.f("blk.%d.engram_table", l), rows, HD, te,
+                /*primary_name_is_src=*/true));
+            table = host_table.w0;
+            table_scale = host_table.is_planes() ? host_table.w1 : host_table.w3;
         } else {
             const RadEncPlane* sc = rad_enc_plane(&te, "scale");
             if (!(te.n_planes == 2 && te.plane[0].dtype == RAD_F8E4M3 && sc &&
@@ -280,9 +289,8 @@ struct Engram {
                 char en[256];
                 rad_enc_format(&te, en, sizeof en);
                 fprintf(stderr, "radiance: hyv4flash: '%s' is %s; the Engram table is served "
-                                "bf16 or as E4M3 rows under a bf16 or f32 scale a row "
-                                "(fp8_e4m3*bf16[1x*], data/recipes/hy4-flash-bf16.recipe; "
-                                "fp8_e4m3*f32[1x*], hy4-flash-bf16-f32.recipe)\n",
+                                "bf16, E4M3 (fp8_e4m3*bf16|f32[1x*]), affine planes (i8/u8/i4/u4), "
+                                "or ktq_hpack\n",
                         tn, en);
                 return RAD_E_UNSUPPORTED;
             }
@@ -293,9 +301,9 @@ struct Engram {
             if (!table_scale) return RAD_E_INVAL;
         }
         if (!table) return RAD_E_INVAL;
-        /* The bf16 table is what the model reads only after each row's E4M3 round trip
-         * (`engram_fp8_embedding`); the E4M3 table already is that (within one code step: HANDOFF). */
-        roundtrip = table_bf16 && s.engram_fp8;
+        /* The bf16 table (plain or lossless BF16 ktq_hpack) is what the model reads only after
+         * each row's E4M3 round trip (`engram_fp8_embedding`); E4M3/int8 tables already quantize. */
+        roundtrip = (table_bf16 || (host_table.is_packed() && !host_table.has_scale)) && s.engram_fp8;
         /* The round trip's planes, declared where the trip is known to be taken (P-11b). The
          * model's Engram layers share them, so the first one that takes the trip declares them for
          * every later one, and the handle reaches them through the wire's copy. */
@@ -399,7 +407,10 @@ struct Engram {
                 HY4_NEED(op, "engram_ids");
             }
         }
-        {
+        if (host_table.active()) {
+            op_gather = host_table.declare_op(b, T * H, "bf16", 1.0, w.ids, w.raw);
+            HY4_NEED(op_gather, host_table.is_packed() ? "embed_lookup_packed" : "embed_lookup_planes");
+        } else {
             const rad_weight ws[2] = { table, table_scale };
             const RadParam ps[] = { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", HD),
                                     RAD_INT("n_vocab", rows), RAD_STR("dtype", "bf16") };
@@ -597,8 +608,12 @@ struct Engram {
             A > 0 ? (w.multi ? brow_slice(w.ahead, (int64_t)idx * A, A, H) : brows(w.ahead, A))
                   : RAD_NONE;
         t_ids.step(c, ids_k, T);
-        RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
-                    table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
+        if (host_table.active()) {
+            host_table.issue(c, op_gather, T * H, ids_k, brows(w.raw, T));
+        } else {
+            RAD_ISSUE_N(c, op_gather, T * H, ids_k, RAD_W(table),
+                        table_bf16 ? RAD_NONE : RAD_W(table_scale), brows(w.raw, T), ah_k);
+        }
         if (roundtrip) {
             RadOperand raw = brows(w.raw, T);
             RAD_ISSUE_N(c, op_quant, T * H, raw, brows(w.q, T * H), brows(w.qs, T * H));

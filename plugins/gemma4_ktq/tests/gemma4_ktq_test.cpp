@@ -4175,6 +4175,39 @@ int main() {
     test_pp2xtp2_dflash2_tree_disabled_and_assistant_head();
     test_pp2xtp2_guards_and_shape_probe();
     test_pp2xtp2_owned_only_kv_groups();
+    {
+        printf("[TEST] Issue #326 host tables (i8 per-row block=1x* and ktq_hpack) on token_embd & ple_token_embd...\n");
+        fill_container(0, 12, 40);
+        RadModelMeta meta = base_meta();
+        /* 1. token_embd as affine i8 per-row (block=1x*) */
+        {
+            RadBuilder b;
+            b.encs.push_back({ "token_embd.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 0) });
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(count_op(b, "embed_lookup_planes") == 1 && count_op(b, "embed_lookup") == 0);
+            RadBatch bt = decode_batch();
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+            gemma4_ktq::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+        /* 2. token_embd as ktq_hpack */
+        {
+            RadEncoding hp{};
+            assert(ktq_hpack_encoding_make(meta.n_vocab, meta.n_embd, KTQ_HPACK_I8, RAD_BF16, 0,
+                                           meta.n_vocab * meta.n_embd, &hp) == RAD_OK);
+            RadBuilder b;
+            b.encs.push_back({ "token_embd.weight", hp });
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            assert(count_op(b, "embed_lookup_packed") == 1 && count_op(b, "embed_lookup") == 0);
+            RadBatch bt = decode_batch();
+            RadCtx c; c.b = &b; c.rank = 0; c.world = 1; c.batch = &bt;
+            gemma4_ktq::step(&c, &bt);
+            assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+        }
+        printf("  -> OK\n");
+    }
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

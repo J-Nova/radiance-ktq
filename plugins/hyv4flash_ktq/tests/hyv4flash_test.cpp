@@ -1448,6 +1448,92 @@ void test_prefetch_beside() {
     }
 }
 
+void test_engram_host_tables_i8_and_hpack() {
+    std::printf("[TEST] Issue #326 Engram host tables (i8 block=1x* and ktq_hpack fp8/bf16)...\n");
+    Hy4Meta hm;
+    RadModelMeta* meta = hm.build(true, false, true);
+
+    /* 1. affine i8 per-row (block=1x*, block[1]==0) -> embed_lookup_planes, no roundtrip */
+    {
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "engram_table.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 0) });
+        b.encs.push_back({ "engram_mult", make_bf16_enc() });
+        b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+        b.encs.push_back({ ".", make_bf16_enc() });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "embed_lookup_planes") > 0);
+        assert(rad_fake::count_op(b, "embed_lookup_q") == 0);
+        assert(rad_fake::count_op(b, "quant_act_fp8") == 0);
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+        CHECK_PASSES(b, v);
+    }
+
+    /* Compute Engram table row count from Hy4Meta fixture (engram_vocab_size_base * heads = 8 * 128 = 1024). */
+    int64_t eg_rows = 0, eg_hd = 0;
+    {
+        RadBuilder probe_b{};
+        probe_b.kv_block = 4;
+        add_bf16_experts(probe_b);
+        RadBuildCtx pctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&probe_b, meta, &pctx) == RAD_OK);
+        for (const auto& w : probe_b.weights) {
+            if (w.name.find("engram_table.weight") != std::string::npos) {
+                eg_rows = w.d.shape[0];
+                eg_hd = w.d.shape[1];
+                break;
+            }
+        }
+        assert(eg_rows > 0 && eg_hd > 0);
+    }
+
+    /* 2. ktq_hpack fp8_e4m3 -> embed_lookup_packed, no roundtrip */
+    {
+        RadEncoding hp{};
+        assert(ktq_hpack_encoding_make(eg_rows, eg_hd, KTQ_HPACK_F8E4M3, RAD_BF16, 0,
+                                       eg_rows * eg_hd, &hp) == RAD_OK);
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "engram_table.weight", hp });
+        b.encs.push_back({ "engram_mult", make_bf16_enc() });
+        b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+        b.encs.push_back({ ".", make_bf16_enc() });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "embed_lookup_packed") > 0);
+        assert(rad_fake::count_op(b, "embed_lookup_q") == 0);
+        assert(rad_fake::count_op(b, "quant_act_fp8") == 0);
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+        CHECK_PASSES(b, v);
+    }
+
+    /* 3. ktq_hpack bf16 -> embed_lookup_packed, keeps E4M3 roundtrip active */
+    {
+        RadEncoding hp{};
+        assert(ktq_hpack_encoding_make(eg_rows, eg_hd, KTQ_HPACK_BF16, 0, 0,
+                                       eg_rows * eg_hd * 2, &hp) == RAD_OK);
+        RadBuilder b{};
+        b.kv_block = 4;
+        b.encs.push_back({ "engram_table.weight", hp });
+        b.encs.push_back({ "engram_mult", make_bf16_enc() });
+        b.encs.push_back({ "ffn_gate_up_exps.", make_bf16_enc() });
+        b.encs.push_back({ "ffn_down_exps.", make_bf16_enc() });
+        b.encs.push_back({ ".", make_bf16_enc() });
+        RadBuildCtx ctx = rad_fake::build_ctx(0, 1);
+        assert(hyv4flash::declare(&b, meta, &ctx) == RAD_OK);
+        assert(rad_fake::count_op(b, "embed_lookup_packed") > 0);
+        assert(rad_fake::count_op(b, "quant_act_fp8") > 0);
+        auto dec = rad_fake::kit(b, { 1 }, {});
+        auto v = rad_fake::run_passes(b, hyv4flash::step, { dec.get() });
+        CHECK_PASSES(b, v);
+    }
+}
+
 }  /* namespace */
 
 int main() {
@@ -1467,6 +1553,7 @@ int main() {
     test_indexer_fp8_and_int8();
     test_pipe_tp2_and_max_out_rows();
     test_prefetch_beside();
+    test_engram_host_tables_i8_and_hpack();
     assert(radtest::failures().load() == 0);
     std::printf("hyv4flash_test: all checks passed\n");
     return 0;

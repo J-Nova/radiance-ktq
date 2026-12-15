@@ -16,6 +16,7 @@
 #include <arch/rad_block_vit.h>
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
+#include "ktq_host_table.h"
 
 #include <climits>
 #include <cstdint>
@@ -37,7 +38,10 @@ struct KtqEmbed {
     int        tok_cb   = 0;
     int        tok_r16  = 0;
     int64_t    n_embd   = 0;
+    KtqHostTable host_table{};
+    rad_buf    dst_host = 0;
     rad_op     op       = 0;
+    rad_op     op_copy  = 0;
     rad_op     op_zero  = 0;
     rad_op     op_ar    = 0;
 
@@ -57,14 +61,24 @@ struct KtqEmbed {
     int declare(RadBuilder* b, const Geom& g, int64_t max_rows, rad_buf out,
                 rad_weight tok, rad_weight scale, rad_weight table, int bits,
                 rad_weight suh, rad_weight svh, int m, int cb, int r16,
-                bool with_media, double escale = 1.0) {
+                bool with_media, double escale = 1.0,
+                const KtqHostTable* host = nullptr, const char* host_buf_name = "emb_host") {
         dst = out; w_tok = tok; w_scale = scale; w_table = table;
         w_suh = suh; w_svh = svh;
         tok_bits = bits; tok_m = m; tok_cb = cb; tok_r16 = r16;
         n_embd = g.n_embd;
-        op = 0; op_zero = 0; op_ar = 0;
+        host_table = host ? *host : KtqHostTable{};
+        dst_host = 0;
+        op = 0; op_copy = 0; op_zero = 0; op_ar = 0;
         if (!dst || !w_tok || max_rows <= 0) return RAD_E_INVAL;
-        if (tok_bits) {
+        if (host_table.active()) {
+            dst_host = decl_b(b, host_buf_name ? host_buf_name : "emb_host", g.act_dtype,
+                              {max_rows, g.n_embd}, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+            if (!dst_host) return RAD_E_INVAL;
+            op = host_table.declare_op(b, max_rows, g.dtype, escale, 0, dst_host);
+            op_copy = cast_op(b, max_rows, g.n_embd, g.dtype, g.dtype, dst_host, dst);
+            if (!op || !op_copy) return RAD_E_INVAL;
+        } else if (tok_bits) {
             if (escale != 1.0) {
                 fprintf(stderr, "%s: embed_tq takes no input_embedding_scale (%g)\n",
                         ktq_log_tag(), escale);
@@ -101,8 +115,9 @@ struct KtqEmbed {
                     {}, {dst});
         }
         if (!op) return RAD_E_INVAL;
-        if (g.world > 1 && ((!tok_bits && !tok_m) || with_media)) {
-            if ((tok_bits || tok_m) && g.rank > 0) {
+        const bool unsharded = tok_bits || tok_m || host_table.active();
+        if (g.world > 1 && (!unsharded || with_media)) {
+            if (unsharded && g.rank > 0) {
                 op_zero = rw(b, RAD_OP(b, "fill",
                                        RAD_PARAMS(RAD_RANGE("M", 1, max_rows), RAD_INT("n", g.n_embd),
                                                   RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
@@ -122,7 +137,10 @@ struct KtqEmbed {
     }
 
     void issue_embed(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        if (tok_bits) {
+        if (host_table.active()) {
+            host_table.issue(c, op, T, praw(batch->token_ids, RAD_I32, T), brows(dst_host, T));
+            RAD_ISSUE_N(c, op_copy, T, brows(dst_host, T), brows(dst, T));
+        } else if (tok_bits) {
             RAD_ISSUE_N(c, op, T,
                         praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), RAD_W(w_scale),
                         RAD_W(w_table), brows(dst, T));
@@ -138,7 +156,7 @@ struct KtqEmbed {
     void step(RadCtx* c, const RadBatch* batch, int64_t T, const MediaRows* mrows = nullptr,
               bool allow_mm = true) const {
         const bool mm_active = allow_mm && mrows && mrows->op && batch->n_mm_rows > 0;
-        if (tok_bits || tok_m) {
+        if (tok_bits || tok_m || host_table.active()) {
             if (mm_active && op_ar) {
                 if (op_zero) RAD_ISSUE_N(c, op_zero, T, brows(dst, T));
                 else issue_embed(c, batch, T);
