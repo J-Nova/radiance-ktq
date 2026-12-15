@@ -71,6 +71,9 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 | `RADIANCE_DF2_REPL` | `1` (`qwen4_ktq` at `world > 1`, `n_embd <= 2048`), `0` (`ricursive_ktq`) | `0`, `1` | Tuning | Replicate DFlash2 drafter projections across TP ranks instead of sharding (`qwen4_ktq.cpp`, `ricursive_ktq.cpp`). |
 | `RADIANCE_Q4_F32_ROUTER` | `0` | `0`, `1` | Supported | Opt-in `f32` MoE router logits through top-k in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so`). Prefer YAML `plugin-options: f32-router:`. |
 | `KTQ_FUSE_HC_JUNCTION` | `1` | `0`, `1` | Tuning | Enable fused HyperConn junction kernels (`libr4d_qwen4moe`) in `qwen4_ktq.cpp`. |
+| `RADIANCE_Q4_PREFILL_PIPE` | `0` | `0`, `1` | Tuning | Opt-in two-stream pipelined prefill on `TP2` and `PP2xTP2` stages (`0` keeps `4K` `pass_step` default on `TP2` and pipelined on `TP4`). |
+| `RADIANCE_Q4_SP_HC` | `1` | `0`, `1` | Tuning | Enable Sequence-Parallel HyperConn (`SP-HC`) inside `TP2`/`PP2xTP2` two-stream pipelined prefill (`0` disables). |
+| `RADIANCE_Q4_PREFILL_WREAD` | `1` | `0`, `1` | Tuning | Enable fused `hc_write_read` on non-all-reduce prefill slices (`TP1` and pipelined prefill; `0` disables). |
 | `RADIANCE_DEBUG_QSA` | unset | non-empty | Debug / Test | Print QSA block-selection diagnostics from `plugins/qwen4_ktq/rad_qsa.h`. |
 
 ## Hy4-Flash Architecture Plugin (`hyv4flash.so`)

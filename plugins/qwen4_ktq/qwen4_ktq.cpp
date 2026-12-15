@@ -280,10 +280,16 @@ struct Model {
     bool              pipe_noted = false;
     bool              cvec_has_pid = false;
     bool              pass_step = false;
+    bool              sp_hc_on = false;
+    int64_t           sp_start_layer = 0;
+    int64_t           sp_max_half = 0;
     int64_t           piece_rows = 0;
     rad_buf           b_pipe_cu = 0;
     int32_t*          pipe_cu_h = nullptr;
     bool              pipe_cu_tried = false;
+    rad_buf           b_sp_x = 0, b_sp_h = 0;
+    rad_op            op_sp_copy_x = 0, op_sp_gather_x = 0, op_sp_hq_x = 0;
+    rad_op            op_sp_copy_h = 0, op_sp_gather_h = 0;
 
     rad_kvgroup kv_full     = 0;
     rad_kvgroup kv_state    = 0;
@@ -663,6 +669,62 @@ constexpr int64_t kHcJunctionMaxRows = 64;
 static bool qwen4_fuse_hc_junction_on() {
     const char* v = std::getenv("KTQ_FUSE_HC_JUNCTION");
     return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Prefill tuning switches:
+ *   RADIANCE_Q4_PREFILL_PIPE:  0 / unset (default) = stock (pipelined on TP4; 4K pass_step on TP2),
+ *                              1 = opt-in two-stream pipelined prefill on TP2 and PP2xTP2 stages.
+ *   RADIANCE_Q4_SP_HC:         0 = disable Sequence-Parallel HyperConn inside TP2/PP2xTP2 pipelined prefill.
+ *   RADIANCE_Q4_PREFILL_WREAD: 0 = disable fused hc_write_read on non-AR prefill slices (TP1 / pipelined). */
+static int qwen4_prefill_pipe_mode() {
+    const char* v = std::getenv("RADIANCE_Q4_PREFILL_PIPE");
+    if (!v || !*v) return 0;
+    if (v[0] == '1' && !v[1]) return 1;
+    return 0;
+}
+
+static bool qwen4_sp_hc_on() {
+    const char* v = std::getenv("RADIANCE_Q4_SP_HC");
+    return !(v && v[0] == '0' && !v[1]);
+}
+
+static bool qwen4_prefill_wread_on() {
+    if (!qwen4_fuse_hc_junction_on()) return false;
+    const char* v = std::getenv("RADIANCE_Q4_PREFILL_WREAD");
+    return !(v && v[0] == '0' && !v[1]);
+}
+
+/* Emit a plain (non-all-reduce) hc_write on rows [r0, r0 + rows). Used whenever the producing
+ * block already issued its own standalone all_reduce (e.g. step_pipelined or SP-HC on TP2). */
+static void issue_hc_write_plain(RadCtx* c_, const HyperConn& hc, int64_t r0, int64_t rows) {
+    if (!hc.op_write || rows <= 0) return;
+    RAD_ISSUE_N(c_, hc.op_write, rows,
+                brow_slice(hc.w.x.x, r0, rows, hc.g.n_embd),
+                brow_slice(hc.w.inj, r0, rows, hc.c.hc),
+                brow_slice(hc.w.h,   r0, rows, hc.hn()));
+}
+
+/* Emit stock hc_write_read on a row slice [r0, r0 + rows) (non-AR write of previous connection
+ * fused directly into this connection's read, eliminating one full [rows, HN] b_h round-trip). */
+static void issue_wread_slice(RadCtx* c_, const HyperConn& next, int64_t r0, int64_t rows) {
+    const int64_t n = next.g.n_embd;
+    RAD_ISSUE_N(c_, next.op_wread, rows,
+                brow_slice(next.w.h, r0, rows, next.hn()),
+                RAD_W(next.w_norm), RAD_W(next.w_down), RAD_W(next.w_up), RAD_W(next.w_inj),
+                brow_slice(next.w.x.x, r0, rows, n),
+                brow_slice(next.w.inj, r0, rows, next.c.hc),
+                next.c.quant ? brow_slice(next.xrot ? next.pq
+                                          : next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
+                                          r0, rows, n) : RAD_NONE,
+                next.c.quant ? brow_slice(next.xrot ? next.ps
+                                          : next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
+                                          r0, rows, scale_groups(n)) : RAD_NONE,
+                (next.c.rotate || next.xrot)
+                    ? brow_slice(next.xrot ? next.w.x.q8 : next.w.rq, r0, rows, n) : RAD_NONE,
+                (next.c.rotate || next.xrot)
+                    ? brow_slice(next.xrot ? next.w.x.s8 : next.w.rs, r0, rows, scale_groups(n))
+                    : RAD_NONE,
+                brow_slice(next.inj_prev, r0, rows, next.c.hc));
 }
 
 static void hc_read_tail_writes(const HyperConn& next, rad_buf* wr, int* n_wr) {
@@ -1608,8 +1670,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
                     g.max_tok > m.piece_rows;
         m.cvec_has_pid = (ctx->cvec && ctx->cvec->tgate_has_pid != 0);
-        m.pipe_on = !m.pipe.pipe_active() && m.span_on && g.world > 1 &&
-                    ar_exact_write_rows(g) < g.max_tok;
+        const int pipe_mode = qwen4_prefill_pipe_mode();
+        if (pipe_mode == 0) {
+            m.pipe_on = !m.pipe.pipe_active() && m.span_on && g.world > 1 &&
+                        ar_exact_write_rows(g) < g.max_tok;
+        } else {
+            /* Unlock two-stream pipelined prefill across TP2, TP4, and PP2xTP2 stages. */
+            m.pipe_on = m.span_on && g.world > 1;
+        }
 #if !QWEN4_KTQ_DENSE
         m.pass_step = ctx->span_pass_step != 0 && m.span_on && !m.pipe_on && !m.moecfg.calib;
         if (!ctx->shape_probe && ctx->span_pass_step != 0 && !m.pass_step && g.rank == 0)
@@ -1651,6 +1719,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(m.a_x.declare_qs(b, nm, g, "block_x", g.n_embd, 0, true, false));
         m.a_x.q8_fed = true;
         m.a_x.q8_rot = m.trunk_rot;
+        if (m.pipe_on || g.world == 2) {
+            if (m.a_x.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.q8));
+            if (m.a_x.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.s8));
+        }
     }
     m.b_inj    = decl_b(b, nm.f("hc_inj"),    g.act_dtype, {T, m.hccfg.hc});
     m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   g.act_dtype, {T, m.hccfg.hc});
@@ -1995,6 +2067,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (l > 0 && m.layers[(size_t)(l - 1)].owned &&
             !std::binary_search(ple_layers.begin(), ple_layers.end(), l)) {
             Layer& prev = m.layers[(size_t)(l - 1)];
+            if (qwen4_prefill_wread_on()) {
+                RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, prev.hc_ffn.w.inj, m.piece_rows));
+            }
             const int64_t jrows = std::min<int64_t>(g.max_tok, kHcJunctionMaxRows);
 #if QWEN4_KTQ_DENSE
             if (g.world == 1 || g.world == 2) {
@@ -2107,6 +2182,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                         m.hccfg, fw, ffns));
 
         /* Fused BF16 HyperConn junction from this layer's attn/GDN into this layer's FFN. */
+        if (qwen4_prefill_wread_on()) {
+            RAD_ARCH_TRY(lay.hc_ffn.declare_wread(b, lay.hc_mix.w.inj, m.piece_rows));
+        }
         if (g.world == 1 || g.world == 2) {
             const int64_t jrows = std::min<int64_t>(g.max_tok, kHcJunctionMaxRows);
             const bool use_ar   = (g.world == 2);
@@ -2188,6 +2266,67 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
     }
 #endif
+
+    /* ---- Sequence-Parallel HyperConn (SP-HC) staging buffers and ops (world == 2 pipelined prefill).
+     * Active only inside step_pipelined (m.pipe_on) where Lane 1 overlaps all_gather behind compute;
+     * un-overlapped SP-HC in regular step() adds a serial P2P sync and is intentionally omitted. */
+    if (m.pipe_on && g.world == 2 && qwen4_sp_hc_on() && g.act_dtype == RAD_BF16 &&
+        m.piece_rows >= 256 && rad_op_declared(b, "all_gather")) {
+        int64_t sp_lo = m.pipe.layer_lo;
+#if !QWEN4_KTQ_DENSE
+        for (const PleEntry& pe : m.ples) {
+            if (pe.layer >= sp_lo) sp_lo = pe.layer;
+        }
+#endif
+        const int64_t sp_half = m.piece_rows / 2;
+        if (sp_lo < m.pipe.layer_hi && sp_half >= 128) {
+            m.b_sp_x = decl_b(b, nm.f("sp_hc_x"), g.act_dtype, {sp_half, g.n_embd});
+            m.b_sp_h = decl_b(b, nm.f("sp_hc_h"), g.act_dtype, {sp_half, HN});
+            if (!m.b_sp_x || !m.b_sp_h) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_sp_x));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_sp_h));
+            m.op_sp_copy_x = rw(b, RAD_OP(b, "cast",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, sp_half), RAD_INT("n", g.n_embd),
+                                              RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                                   RAD_NOWEIGHTS),
+                                {m.a_x.x}, {m.b_sp_x});
+            m.op_sp_gather_x = rw(b, RAD_OP(b, "all_gather",
+                                     RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                RAD_RANGE("numel", g.n_embd, sp_half * g.n_embd),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                                  {m.b_sp_x}, {m.a_x.x});
+            m.op_sp_copy_h = rw(b, RAD_OP(b, "cast",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, sp_half), RAD_INT("n", HN),
+                                              RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                                   RAD_NOWEIGHTS),
+                                {m.b_h}, {m.b_sp_h});
+            m.op_sp_gather_h = rw(b, RAD_OP(b, "all_gather",
+                                     RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                RAD_RANGE("numel", HN, sp_half * HN),
+                                                RAD_STR("dtype", g.dtype)),
+                                     RAD_NOWEIGHTS),
+                                  {m.b_sp_h}, {m.b_h});
+            bool hq_ok = true;
+            if (m.trunk_i8 && m.a_x.q8_fed) {
+                if (m.a_x.q8_rot && rad_op_declared(b, "had_quant_act_i8g")) {
+                    m.op_sp_hq_x = decl_quant_act_ex(b, "had_quant_act_i8g", sp_half, g.n_embd,
+                                                     m.a_x.cg(), g.dtype, false, m.a_x.x,
+                                                     m.a_x.cq(), m.a_x.cs());
+                    hq_ok = m.op_sp_hq_x != 0 && rad_op_resolved(b, m.op_sp_hq_x);
+                } else {
+                    hq_ok = false;
+                }
+            }
+            if (hq_ok && m.op_sp_copy_x && m.op_sp_gather_x && m.op_sp_copy_h && m.op_sp_gather_h &&
+                rad_op_resolved(b, m.op_sp_copy_x) && rad_op_resolved(b, m.op_sp_gather_x) &&
+                rad_op_resolved(b, m.op_sp_copy_h) && rad_op_resolved(b, m.op_sp_gather_h)) {
+                m.sp_hc_on       = true;
+                m.sp_start_layer = sp_lo;
+                m.sp_max_half    = sp_half;
+            }
+        }
+    }
 
     /* ---- Weight prefetch when supported (GDN out_proj on TP1+ during recurrent update, plus
      * TP > 1 beside-AR prefetches with verify-band workgroup counts). Skip nontemporal ktqi
@@ -2693,23 +2832,40 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     return d;
 }
 
-/* Two-stream pipelined prefill for steps wider than piece_rows when blocks issue standalone
- * collectives (e.g. TP4): overlaps piece p's compute on lane 0 with piece p+/-1's all_reduce on
- * lane 1. Matches stock v2.9.0 qwen4exp_fp8 step_pipelined. */
+/* Two-stream pipelined prefill for steps wider than piece_rows: overlaps piece p's compute on
+ * lane 0 with piece p+/-1's all_reduce (and SP-HC all_gather on TP2) on lane 1. Supports TP2,
+ * TP4, and PP2xTP2 Stage 0 / Stage 1 cleanly. */
 static bool pipelined(const Model& m, int64_t T) {
     const int64_t R = m.piece_rows;
-    if (!m.pipe_on || m.pipe.pipe_active() || R <= 0 || T <= R) return false;
+    if (!m.pipe_on || R <= 0 || T <= R) return false;
 #if !QWEN4_KTQ_DENSE
     if (m.moecfg.calib) return false;
 #endif
-    if (!m.op_embed_ar) return false;
+    if (m.pipe.is_first_stage() && !m.op_embed_ar) return false;
+    bool any_owned = false;
     for (const Layer& l : m.layers) {
-        if (!l.owned) return false;
-        if (l.hc_mix.takes_ar(T) || l.hc_ffn.takes_ar(T)) return false;
+        if (!l.owned) continue;
+        any_owned = true;
+        if (m.g.world > 2 && (l.hc_mix.takes_ar(T) || l.hc_ffn.takes_ar(T))) return false;
+        if (!l.hc_mix.op_write || !l.hc_ffn.op_write) return false;
         if (!(l.full ? l.attn.issues_ar() : l.gdn.issues_ar())) return false;
+#if QWEN4_KTQ_DENSE
         if (!l.mlp.issues_ar(T, R)) return false;
+#else
+        if (!l.mlp.op_ar) return false;
+        if (m.g.world > 2) {
+            if (!l.mlp.issues_ar(T, R)) return false;
+        } else {
+            /* On TP2, pass(..., own_ar=false) must emit a complete local partial sum in a_x.x
+             * (either via moe_ktq_down_gather or unfused moe_gather, never deferred to
+             * ar_gather_hc_write). */
+            if (!l.mlp.use_dn_gather(R) &&
+                gather_taken(m.g, T, l.mlp.gather_out_rows, l.mlp.gather_out_rows6))
+                return false;
+        }
+#endif
     }
-    return true;
+    return any_owned;
 }
 
 struct MixAr {
@@ -2727,19 +2883,84 @@ static void mix_ar_piece(void* u, int64_t r0, int64_t n) {
 }
 
 static void issue_taps_after_read(RadCtx* c, const Model& m, int64_t read_li, int64_t T) {
-    for (int t = 0; t < m.n_taps; ++t) {
-        if (m.tap_layer[t] + 1 != (int)read_li) continue;
-        RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                    bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+    if (!m.pipe.is_last_stage()) {
+        for (int i = 0; i < m.n_stage0_taps; ++i) {
+            const int t = m.stage0_tap_idx[i];
+            if (m.tap_layer[t] + 1 != (int)read_li) continue;
+            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+                        bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), m.g.n_embd, T));
+        }
+    } else {
+        for (int t = 0; t < m.n_taps; ++t) {
+            if (m.tap_layer[t] + 1 != (int)read_li) continue;
+            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+                        bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+        }
     }
 }
 
-static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
+static void issue_sp_copy_x(RadCtx* c, const Model& m, int64_t p0, int64_t half) {
+    const int64_t n = m.g.n_embd;
+    const int64_t my_r0 = p0 + (int64_t)m.g.rank * half;
+    RAD_ISSUE_N(c, m.op_sp_copy_x, half,
+                brow_slice(m.a_x.x, my_r0, half, n),
+                brows(m.b_sp_x, half));
+}
+
+static void issue_sp_gather_x(RadCtx* c, const Model& m, int64_t p0, int64_t half) {
+    const int64_t n = m.g.n_embd;
+    RAD_ISSUE_N(c, m.op_sp_gather_x, half * n,
+                brows(m.b_sp_x, half),
+                brow_slice(m.a_x.x, p0, 2 * half, n));
+}
+
+static void issue_sp_hq_peer(RadCtx* c, const Model& m, int64_t p0, int64_t half) {
+    if (!m.op_sp_hq_x) return;
+    const int64_t n = m.g.n_embd;
+    const int64_t peer_r0 = p0 + (int64_t)(1 - m.g.rank) * half;
+    RAD_ISSUE_N(c, m.op_sp_hq_x, half,
+                brow_slice(m.a_x.x, peer_r0, half, n),
+                brow_slice(m.a_x.cq(), peer_r0, half, n),
+                brow_slice(m.a_x.cs(), peer_r0, half, n / m.a_x.cg()));
+}
+
+static void issue_sp_finish_x(RadCtx* c, const Model& m, int64_t p0, int64_t half) {
+    issue_sp_copy_x(c, m, p0, half);
+    issue_sp_gather_x(c, m, p0, half);
+    issue_sp_hq_peer(c, m, p0, half);
+}
+
+static void issue_sp_gather_h(RadCtx* c, const Model& m, int64_t p0, int64_t half) {
+    const int64_t HN = m.hccfg.hc * m.g.n_embd;
+    const int64_t my_r0 = p0 + (int64_t)m.g.rank * half;
+    RAD_ISSUE_N(c, m.op_sp_copy_h, half,
+                brow_slice(m.b_h, my_r0, half, HN),
+                brows(m.b_sp_h, half));
+    RAD_ISSUE_N(c, m.op_sp_gather_h, half * HN,
+                brows(m.b_sp_h, half),
+                brow_slice(m.b_h, p0, 2 * half, HN));
+}
+
+static bool sp_pieces_valid(const Model& m, int64_t T, int64_t R, int64_t K) {
+    if (!m.sp_hc_on || m.g.world != 2 || T < 256) return false;
+    for (int64_t p = 0; p < K; ++p) {
+        const int64_t pn = (T - p * R) < R ? (T - p * R) : R;
+        if (pn < 256 || (pn & 1) != 0 || (pn / 2) > m.sp_max_half) return false;
+    }
+    return true;
+}
+
+static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, R = m.piece_rows;
+    const int64_t HN = m.hccfg.hc * g.n_embd;
     const int64_t K = (T + R - 1) / R;
+    const bool cvec_active = (batch->control_vector != 0);
+    const bool use_sp = !cvec_active && sp_pieces_valid(m, T, R, K);
     auto r0 = [&](int64_t p) { return p * R; };
     auto rn = [&](int64_t p) { return (T - p * R) < R ? (T - p * R) : R; };
+    auto sp_r0 = [&](int64_t p) { return r0(p) + (int64_t)g.rank * (rn(p) / 2); };
+    auto sp_rn = [&](int64_t p) { return rn(p) / 2; };
     auto on1 = [&](bool behind0, auto&& issue) {
         rad_lane(c, 1);
         if (behind0) rad_lane_join(c, 0, 1);
@@ -2747,23 +2968,56 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         rad_lane(c, 0);
     };
     auto wait1 = [&] { rad_lane_join(c, 1, 0); };
+    auto hc_wr_or_pair = [&](const HyperConn& prev, const HyperConn& next, int64_t s0, int64_t sn) {
+        if (next.op_wread && prev.w.inj == next.inj_prev && sn <= next.wread_rows) {
+            issue_wread_slice(c, next, s0, sn);
+        } else {
+            issue_hc_write_plain(c, prev, s0, sn);
+            next.read(c, T, s0, sn);
+        }
+    };
     if (!m.pipe_noted) {
         m.pipe_noted = true;
         if (g.rank == 0)
             std::fprintf(stderr, "radiance: %s: prefill steps wider than a pass are pipelined: "
-                                 "%lld rows in %lld pieces of %lld, all-reduces on the second lane\n",
-                         QWEN4_KTQ_ARCH_ID, (long long)T, (long long)K, (long long)R);
+                                 "%lld rows in %lld pieces of %lld, all-reduces on the second lane"
+                                 "%s\n",
+                         QWEN4_KTQ_ARCH_ID, (long long)T, (long long)K, (long long)R,
+                         use_sp ? " (SP-HC active)" : "");
     }
 
-    RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
-                brows(m.a_x.x, T));
-    if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
-    on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
-    wait1();
+    if (m.pipe.is_first_stage()) {
+        RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
+                    brows(m.a_x.x, T));
+        if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
+        on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
+        wait1();
 #if !QWEN4_KTQ_DENSE
-    for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
+        for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
 #endif
-    m.enter.step(c, T);
+        m.enter.step(c, T);
+    } else {
+        if (!m.relay) {
+            rad_step_fail(c, "pipeline relay is not open");
+            return false;
+        }
+        if (m.n_stage0_taps > 0) {
+            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_pipe_pack, T)) return false;
+            RAD_ISSUE_N(c, m.op_pipe_pack, T,
+                        bcol(m.b_pipe_pack, 0, HN, T), brows(m.b_h, T));
+            for (int i = 0; i < m.n_stage0_taps; ++i) {
+                const int t = m.stage0_tap_idx[i];
+                RAD_ISSUE_N(c, m.op_pipe_unpack_tap, T,
+                            bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), g.n_embd, T),
+                            bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
+            }
+        } else {
+            if (!pipe_consume(c, *m.relay, m.pipe.stage, g.rank, m.b_h, T)) return false;
+        }
+#if !QWEN4_KTQ_DENSE
+        for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
+#endif
+    }
     if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
@@ -2771,7 +3025,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                          batch->ckpt_cut <= 0
                        ? pcu : nullptr;
 
-    const int64_t n = (int64_t)m.layers.size();
+    const int64_t lo = m.pipe.layer_lo;
+    const int64_t hi = m.pipe.layer_hi;
 #if !QWEN4_KTQ_DENSE
     size_t ple_idx = 0;
     auto has_ple_at = [&](int64_t li) {
@@ -2790,14 +3045,28 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     auto run_ple_at = [&](int64_t) {};
 #endif
 
-    if (n > 0) {
-        run_ple_at(0);
-        for (int64_t p = 0; p < K; ++p) m.layers[0].hc_mix.read(c, T, r0(p), rn(p));
+    bool sp_entered = false;
+    if (lo < hi) {
+        run_ple_at(lo);
+        if (use_sp && lo >= m.sp_start_layer) {
+            sp_entered = true;
+            for (int64_t p = 0; p < K; ++p) {
+                m.layers[(size_t)lo].hc_mix.read(c, T, sp_r0(p), sp_rn(p));
+                issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+            }
+        } else {
+            for (int64_t p = 0; p < K; ++p)
+                m.layers[(size_t)lo].hc_mix.read(c, T, r0(p), rn(p));
+        }
+        issue_taps_after_read(c, m, lo, T);
     }
 
     bool qsa_first = true;
-    for (int64_t li = 0; li < n; ++li) {
+    for (int64_t li = lo; li < hi; ++li) {
         const Layer& l = m.layers[(size_t)li];
+        const bool li_sp = use_sp && li >= m.sp_start_layer;
+        if (li_sp) sp_entered = true;
+
         MixAr ms{c, &l};
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
@@ -2818,33 +3087,124 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         wait1();
         int64_t issued = pc.handed > 0 ? pc.handed : 1;
         bool behind = pc.handed == 0;
-        for (int64_t p = 0; p < K; ++p) {
-            if (p + 1 < K && p + 1 >= issued) {
-                on1(!behind, [&] { ar_mix(p + 1); });
-                behind = true;
-                issued = p + 2;
+
+        if (li_sp && K == 2) {
+            /* Fully overlapped K=2 SP-HC schedule: Lane 1 runs ar_mix(1), gather_x(0),
+             * gather_x(1), mlp_ar(0), mlp_ar(1) strictly behind disjoint Lane 0 compute. */
+            if (1 >= issued) on1(!behind, [&] { ar_mix(1); });
+            hc_wr_or_pair(l.hc_mix, l.hc_ffn, sp_r0(0), sp_rn(0));
+            wait1(); /* ar_mix(1) done */
+            issue_sp_copy_x(c, m, r0(0), sp_rn(0));
+            on1(true, [&] { issue_sp_gather_x(c, m, r0(0), sp_rn(0)); });
+            hc_wr_or_pair(l.hc_mix, l.hc_ffn, sp_r0(1), sp_rn(1));
+            wait1(); /* gather_x(0) done */
+            issue_sp_hq_peer(c, m, r0(0), sp_rn(0));
+            issue_sp_copy_x(c, m, r0(1), sp_rn(1));
+            on1(true, [&] { issue_sp_gather_x(c, m, r0(1), sp_rn(1)); });
+            l.mlp.pass(c, T, r0(0), rn(0), false);
+            wait1(); /* gather_x(1) done */
+            on1(true, [&] { l.mlp.issue_ar(c, r0(0), rn(0)); });
+            issue_sp_hq_peer(c, m, r0(1), sp_rn(1));
+            l.mlp.pass(c, T, r0(1), rn(1), false);
+            wait1(); /* mlp_ar(0) done */
+            on1(true, [&] { l.mlp.issue_ar(c, r0(1), rn(1)); });
+            l.mlp.route_report(c);
+
+            const Layer* nx = (li + 1 < hi) ? &m.layers[(size_t)(li + 1)] : nullptr;
+            const bool ple_next = nx && has_ple_at(li + 1);
+            if (nx && !ple_next) {
+                hc_wr_or_pair(l.hc_ffn, nx->hc_mix, sp_r0(0), sp_rn(0));
+                wait1(); /* mlp_ar(1) done */
+                issue_sp_copy_x(c, m, r0(0), sp_rn(0));
+                on1(true, [&] { issue_sp_gather_x(c, m, r0(0), sp_rn(0)); });
+                hc_wr_or_pair(l.hc_ffn, nx->hc_mix, sp_r0(1), sp_rn(1));
+                wait1(); /* gather_x(0) done */
+                issue_sp_hq_peer(c, m, r0(0), sp_rn(0));
+                issue_sp_copy_x(c, m, r0(1), sp_rn(1));
+                on1(true, [&] { issue_sp_gather_x(c, m, r0(1), sp_rn(1)); });
+                wait1(); /* gather_x(1) done */
+                issue_sp_hq_peer(c, m, r0(1), sp_rn(1));
+                issue_taps_after_read(c, m, li + 1, T);
+            } else {
+                issue_hc_write_plain(c, l.hc_ffn, sp_r0(0), sp_rn(0));
+                wait1(); /* mlp_ar(1) done */
+                issue_hc_write_plain(c, l.hc_ffn, sp_r0(1), sp_rn(1));
             }
-            l.hc_mix.write(c, T, r0(p), rn(p));
-            l.hc_ffn.read(c, T, r0(p), rn(p));
-            l.mlp.pass(c, T, r0(p), rn(p), false);
-            wait1();
-            on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+        } else {
+            for (int64_t p = 0; p < K; ++p) {
+                if (p + 1 < K && p + 1 >= issued) {
+                    on1(!behind, [&] { ar_mix(p + 1); });
+                    behind = true;
+                    issued = p + 2;
+                }
+                if (li_sp) {
+                    hc_wr_or_pair(l.hc_mix, l.hc_ffn, sp_r0(p), sp_rn(p));
+                    issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+                } else {
+                    hc_wr_or_pair(l.hc_mix, l.hc_ffn, r0(p), rn(p));
+                }
+                l.mlp.pass(c, T, r0(p), rn(p), false);
+                wait1();
+                on1(true, [&] { l.mlp.issue_ar(c, r0(p), rn(p)); });
+            }
+            l.mlp.route_report(c);
+            const Layer* nx = (li + 1 < hi) ? &m.layers[(size_t)(li + 1)] : nullptr;
+            const bool ple_next = nx && has_ple_at(li + 1);
+            const bool nx_sp = nx && use_sp && (li + 1) >= m.sp_start_layer;
+            for (int64_t p = 0; p < K; ++p) {
+                if (p == K - 1) wait1();
+                if (li_sp) {
+                    if (nx && !ple_next && !cvec_active) {
+                        hc_wr_or_pair(l.hc_ffn, nx->hc_mix, sp_r0(p), sp_rn(p));
+                        issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+                    } else {
+                        issue_hc_write_plain(c, l.hc_ffn, sp_r0(p), sp_rn(p));
+                        l.proj.step(c, batch, sp_r0(p), sp_rn(p));
+                        if (nx && !ple_next) {
+                            nx->hc_mix.read(c, T, sp_r0(p), sp_rn(p));
+                            issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+                        }
+                    }
+                } else {
+                    if (nx && !ple_next && !cvec_active && !nx_sp) {
+                        hc_wr_or_pair(l.hc_ffn, nx->hc_mix, r0(p), rn(p));
+                    } else {
+                        issue_hc_write_plain(c, l.hc_ffn, r0(p), rn(p));
+                        l.proj.step(c, batch, r0(p), rn(p));
+                        if (nx && !ple_next) {
+                            if (nx_sp) {
+                                sp_entered = true;
+                                nx->hc_mix.read(c, T, sp_r0(p), sp_rn(p));
+                                issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+                            } else {
+                                nx->hc_mix.read(c, T, r0(p), rn(p));
+                            }
+                        }
+                    }
+                }
+            }
+            if (ple_next) {
+                run_ple_at(li + 1);
+                if (nx_sp) {
+                    sp_entered = true;
+                    for (int64_t p = 0; p < K; ++p) {
+                        nx->hc_mix.read(c, T, sp_r0(p), sp_rn(p));
+                        issue_sp_finish_x(c, m, r0(p), sp_rn(p));
+                    }
+                } else {
+                    for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
+                }
+            }
+            if (nx) issue_taps_after_read(c, m, li + 1, T);
         }
-        l.mlp.route_report(c);
-        const Layer* nx = li + 1 < n ? &m.layers[(size_t)li + 1] : nullptr;
-        const bool ple_next = nx && has_ple_at(li + 1);
-        for (int64_t p = 0; p < K; ++p) {
-            if (p == K - 1) wait1();
-            l.hc_ffn.write(c, T, r0(p), rn(p));
-            l.proj.step(c, batch, r0(p), rn(p));
-            if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
-        }
-        if (ple_next) {
-            run_ple_at(li + 1);
-            for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
-        }
-        if (nx) issue_taps_after_read(c, m, li + 1, T);
     }
+
+    if (sp_entered) {
+        /* Restore full b_h[0..T) once at stage exit for output_hc / sparse_tail / pipe_produce. */
+        for (int64_t p = 0; p < K; ++p)
+            issue_sp_gather_h(c, m, r0(p), sp_rn(p));
+    }
+    return true;
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -2906,7 +3266,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
     bool mix_read_done = false;
     if (no_ckpt_cut && pipelined(m, T) && !pid_serial) {
-        step_pipelined(c, batch, m, pcu);
+        if (!step_pipelined(c, batch, m, pcu)) return;
     } else {
     if (m.pipe.is_first_stage()) {
         RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
@@ -2941,6 +3301,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_rope_cs && T <= ktq_qk_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
+    const int64_t R_sp = m.piece_rows > 0 ? m.piece_rows : T;
+    const int64_t K_sp = (T + R_sp - 1) / R_sp;
+    const bool cvec_active = (batch->control_vector != 0);
+    /* SP-HC is only profitable when overlapped on Lane 1 inside step_pipelined(); never run
+     * un-overlapped SP-HC in regular step(). */
+    const bool step_sp = false;
+    (void)R_sp;
+    (void)K_sp;
+    bool sp_entered = false;
+    auto sp_p0 = [&](int64_t p) { return p * R_sp; };
+    auto sp_pn = [&](int64_t p) { return (T - p * R_sp) < R_sp ? (T - p * R_sp) : R_sp; };
+
     bool qsa_first = true;
 #if !QWEN4_KTQ_DENSE
     size_t ple_idx = 0;
@@ -2954,25 +3326,33 @@ static void step(RadCtx* c, const RadBatch* batch) {
             ++ple_idx;
         }
 #endif
+        const bool li_sp = step_sp && (int64_t)li >= m.sp_start_layer &&
+                           (l.full ? l.attn.issues_ar() : l.gdn.issues_ar()) &&
+#if QWEN4_KTQ_DENSE
+                           l.mlp.issues_ar(T, R_sp);
+#else
+                           l.mlp.op_ar != 0 &&
+                           (l.mlp.use_dn_gather(T) ||
+                            !gather_taken(g, T, l.mlp.gather_out_rows, l.mlp.gather_out_rows6));
+#endif
+        if (li_sp) sp_entered = true;
 
-        if (!mix_read_done) l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
+        if (!mix_read_done) {
+            if (li_sp) {
+                for (int64_t p = 0; p < K_sp; ++p) {
+                    const int64_t half = sp_pn(p) / 2;
+                    l.hc_mix.read(c, T, sp_p0(p) + (int64_t)g.rank * half, half);
+                    issue_sp_finish_x(c, m, sp_p0(p), half);
+                }
+            } else {
+                l.hc_mix.read_pieces(c, T, batch->ckpt_cut);
+            }
+        }
         mix_read_done = false;
         /* DFlash2 captures the contracted HyperConn attention input of layer (target_id + 1),
          * matching SGLang's layer[target_id + 1].attn_boundary.prepare capture site. */
-        if (!m.pipe.is_last_stage()) {
-            for (int i = 0; i < m.n_stage0_taps; ++i) {
-                const int t = m.stage0_tap_idx[i];
-                if (m.tap_layer[t] + 1 != (int)li) continue;
-                RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                            bcol(m.b_pipe_pack, m.pipe_pack.tap_col_offset(i), g.n_embd, T));
-            }
-        } else {
-            for (int t = 0; t < m.n_taps; ++t) {
-                if (m.tap_layer[t] + 1 != (int)li) continue;
-                RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                            bcol(m.b_dfsrc, (int64_t)t * g.n_embd, g.n_embd, T));
-            }
-        }
+        issue_taps_after_read(c, m, (int64_t)li, T);
+        const bool mix_own_ar = li_sp ? true : !l.hc_mix.takes_ar(T);
         if (l.full) {
             if (l.qsa.on()) {
                 const int use = l.attn.qsa_use(batch);
@@ -2981,18 +3361,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     QsaSide sd{c, &l.qsa, batch};
                     const SideOps so{QsaSide::at, &sd};
                     l.qsa.step_proj(c, m.a_x, batch);
-                    l.attn.step(c, batch, !l.hc_mix.takes_ar(T), &so);
+                    l.attn.step(c, batch, mix_own_ar, &so);
                     sd.flush();
                 } else {
                     l.qsa.step(c, m.a_x, batch, pcu, use, qsa_first);
-                    l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
+                    l.attn.step(c, batch, mix_own_ar);
                 }
                 qsa_first = false;
             } else {
-                l.attn.step(c, batch, !l.hc_mix.takes_ar(T));
+                l.attn.step(c, batch, mix_own_ar);
             }
         } else {
-            l.gdn.step(c, batch, !l.hc_mix.takes_ar(T));
+            l.gdn.step(c, batch, mix_own_ar);
         }
 #if QWEN4_KTQ_DENSE
         if (batch->phase == RAD_PHASE_DECODE && l.op_pf_gu)
@@ -3006,24 +3386,48 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             l.mlp.w_router, T);
 #endif
         const bool fuse_mix_ffn =
-            l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
+            !li_sp && l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
             (!l.mix_ffn_ar || ar_exact_write_takes(g, T));
         if (fuse_mix_ffn) {
             issue_hc_write_read(c, l.op_mix_to_ffn, T, l.mix_ffn_ar, l.hc_mix, l.hc_ffn);
+        } else if (li_sp) {
+            for (int64_t p = 0; p < K_sp; ++p) {
+                const int64_t half = sp_pn(p) / 2;
+                const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
+                if (l.hc_ffn.op_wread && l.hc_mix.w.inj == l.hc_ffn.inj_prev &&
+                    half <= l.hc_ffn.wread_rows) {
+                    issue_wread_slice(c, l.hc_ffn, my_r0, half);
+                } else {
+                    issue_hc_write_plain(c, l.hc_mix, my_r0, half);
+                    l.hc_ffn.read(c, T, my_r0, half);
+                }
+                issue_sp_finish_x(c, m, sp_p0(p), half);
+            }
+        } else if (no_ckpt_cut && !l.hc_mix.takes_ar(T) && l.hc_ffn.op_wread &&
+                   l.hc_mix.w.inj == l.hc_ffn.inj_prev && l.hc_ffn.wread_rows > 0) {
+            const int64_t step_w = l.hc_ffn.wread_rows;
+            for (int64_t s0 = 0; s0 < T; s0 += step_w) {
+                const int64_t sn = (T - s0) < step_w ? (T - s0) : step_w;
+                issue_wread_slice(c, l.hc_ffn, s0, sn);
+            }
         } else {
             l.hc_mix.write(c, T, 0, T);
             l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
         }
 #if QWEN4_KTQ_DENSE
-        l.mlp.step(c, batch, !l.hc_ffn.takes_ar(T));
+        l.mlp.step(c, batch, li_sp ? true : !l.hc_ffn.takes_ar(T));
 #else
         l.mlp.step(c, batch);
+        if (li_sp && l.hc_ffn.takes_ar(T)) {
+            /* l.mlp.step skipped AR assuming hc_ffn.write would fuse it; issue standalone AR now. */
+            l.mlp.issue_ar(c, 0, T, false);
+        }
 #endif
         const bool last_layer = (li + 1 == m.layers.size());
+        const bool last_owned = ((int64_t)li + 1 == m.pipe.layer_hi);
         const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
-        const bool cvec_active = (batch->control_vector != 0);
         const bool fuse_ffn_next =
-            l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
+            !li_sp && l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
             !(last_layer && (sparse_tail || skip_mixer)) &&
             T >= 1 && T <= l.ffn_next_rows &&
             (!l.ffn_next_ar || ar_exact_write_takes(g, T));
@@ -3035,6 +3439,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
 #endif
                 issue_hc_write_read(c, l.op_ffn_to_next, T, l.ffn_next_ar, l.hc_ffn, next_hc);
             mix_read_done = true;
+        } else if (li_sp) {
+            const bool next_sp_wread =
+                !last_owned && next_hc.op_wread && l.hc_ffn.w.inj == next_hc.inj_prev;
+            if (next_sp_wread) {
+                for (int64_t p = 0; p < K_sp; ++p) {
+                    const int64_t half = sp_pn(p) / 2;
+                    const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
+                    if (half <= next_hc.wread_rows) {
+                        issue_wread_slice(c, next_hc, my_r0, half);
+                    } else {
+                        issue_hc_write_plain(c, l.hc_ffn, my_r0, half);
+                        next_hc.read(c, T, my_r0, half);
+                    }
+                    issue_sp_finish_x(c, m, sp_p0(p), half);
+                }
+                mix_read_done = true;
+            } else {
+                for (int64_t p = 0; p < K_sp; ++p) {
+                    const int64_t half = sp_pn(p) / 2;
+                    const int64_t my_r0 = sp_p0(p) + (int64_t)g.rank * half;
+                    issue_hc_write_plain(c, l.hc_ffn, my_r0, half);
+                }
+            }
         } else {
 #if !QWEN4_KTQ_DENSE
             if (l.mlp.dng_writes_hc() && l.mlp.use_dn_gather(T)) {
@@ -3047,6 +3474,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 l.hc_ffn.write(c, T, 0, T);
             l.proj.step(c, batch, 0, T);
         }
+    }
+    if (sp_entered) {
+        for (int64_t p = 0; p < K_sp; ++p)
+            issue_sp_gather_h(c, m, sp_p0(p), sp_pn(p) / 2);
     }
     }
 

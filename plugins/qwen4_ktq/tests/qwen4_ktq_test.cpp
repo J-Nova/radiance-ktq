@@ -3056,15 +3056,16 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK_EQ(count_issued(c_v64, fb, "hc_write_read"), 4);
         CHECK_EQ(count_issued(c_v64, fb, "moe_ktq_down_gather"), 0);
 
-        /* Prefill T = 128 > 64: zero junctions issued; moe_ktq_down_gather fuses down+gather+FFN hc_write. */
+        /* Prefill T = 128 > 64: moe_ktq_down_gather fuses down+gather+FFN hc_write, while
+         * attn/GDN -> FFN fuses via stock hc_write_read (declare_wread). */
         const RadCtx c_pf = run_t(128, RAD_PHASE_PREFILL, 0);
-        CHECK_EQ(count_issued(c_pf, fb, "hc_write_read"), 0);
+        CHECK_EQ(count_issued(c_pf, fb, "hc_write_read"), 4);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "gather_hc_write_read"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "moe_ktq_down_gather"), 4);
         CHECK_EQ(count_issued(c_pf, fb, "moe_ktq_down"), 0);
         CHECK_EQ(count_issued(c_pf, fb, "moe_gather"), 0);
-        CHECK_EQ(count_issued(c_pf, fb, "hc_write"), 4);
+        CHECK_EQ(count_issued(c_pf, fb, "hc_write"), 0);
     }
 
     /* TP2: ar_hc_write_read + ar_gather_hc_write_read (skipping layer 0 -> 1 across PLE). */
@@ -5192,7 +5193,8 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         CHECK_EQ(count_issued_name(fb, rc_2048, "moe_ktq_down_gather"), 4);
         CHECK_EQ(count_issued_name(fb, rc_2048, "moe_ktq_down"), 0);
         CHECK_EQ(count_issued_name(fb, rc_2048, "moe_gather"), 0);
-        CHECK_EQ(count_issued_name(fb, rc_2048, "hc_write"), 4);
+        CHECK_EQ(count_issued_name(fb, rc_2048, "hc_write"), 0);
+        CHECK_EQ(count_issued_name(fb, rc_2048, "hc_write_read"), 4);
 
         const RadCtx rc_2050 = run_full_step(fb, 0, 1, 2050, 1, RAD_PHASE_PREFILL);
         CHECK(rc_2050.step_fail.empty());
@@ -5200,7 +5202,8 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         CHECK_EQ(count_issued_name(fb, rc_2050, "moe_ktq_down_gather"), 8);
         CHECK_EQ(count_issued_name(fb, rc_2050, "moe_ktq_down"), 0);
         CHECK_EQ(count_issued_name(fb, rc_2050, "moe_gather"), 0);
-        CHECK_EQ(count_issued_name(fb, rc_2050, "hc_write"), 4);
+        CHECK_EQ(count_issued_name(fb, rc_2050, "hc_write"), 0);
+        CHECK_EQ(count_issued_name(fb, rc_2050, "hc_write_read"), 8);
     }
 
     /* 2. P0.2: rad_ctx_draft_head(ctx) skips DFlash2 and MTP when draft_head_off != 0. */
@@ -5653,6 +5656,213 @@ TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
         meta.options = &opt_bad;
         RadBuilder fb_bad;
         CHECK_EQ(qwen4moe_ktq::declare(&fb_bad, &meta, &ctx), RAD_E_INVAL);
+    }
+}
+
+TEST(qwen4_tp2_pp2xtp2_sphc_and_pipelined_prefill) {
+    struct EnvRestore {
+        const char* name;
+        std::string old_val;
+        bool had = false;
+        explicit EnvRestore(const char* n, const char* v) : name(n) {
+            if (const char* cur = std::getenv(n)) { had = true; old_val = cur; }
+            if (v) setenv(n, v, 1); else unsetenv(n);
+        }
+        ~EnvRestore() {
+            if (had) setenv(name, old_val.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    auto make_mv = [] {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("full_attention_interval", "4");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("ple_layer_ids", "[2]");
+        mv.add("eos_token_id", "2");
+        mv.add("indexer_n_heads", "4");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        return mv;
+    };
+
+    auto run_step = [](RadBuilder& fb, int rank, int world, int64_t T) {
+        RadCtx rc{};
+        rc.b = &fb;
+        rc.rank = rank;
+        rc.world = world;
+        rc.slot_base = 0;
+        std::vector<int32_t> tids((size_t)T, 11), pos((size_t)T), sl((size_t)T);
+        for (int64_t i = 0; i < T; ++i) {
+            pos[(size_t)i] = (int32_t)i;
+            sl[(size_t)i] = (int32_t)i;
+        }
+        int32_t cu[2] = {0, (int32_t)T};
+        int32_t cl[1] = {0}, sq[1] = {(int32_t)T}, nacc[1] = {1}, sidx[1] = {0}, sids[1] = {0};
+        int32_t oids[1] = {(int32_t)(T - 1)};
+        std::vector<int32_t> bt(512, 0);
+        for (size_t i = 0; i < bt.size(); ++i) bt[i] = (int32_t)i;
+        std::vector<RadKVGroupBatch> kvb;
+        for (size_t gi = 0; gi < fb.kv_groups.size(); ++gi) {
+            RadKVGroupBatch kb{};
+            kb.group = (rad_kvgroup)(gi + 1);
+            kb.slot_mapping = sl.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 512;
+            kb.seqused = sq;
+            kb.state_index = sidx;
+            kb.state_index_pitch = 1;
+            kvb.push_back(kb);
+        }
+        RadBatch b{};
+        b.phase = RAD_PHASE_PREFILL;
+        b.n_tok = T;
+        b.n_seq = 1;
+        b.n_out = 1;
+        b.max_q_len = (int32_t)T;
+        b.max_ctx_len = (int32_t)T;
+        b.token_ids = tids.data();
+        b.positions = pos.data();
+        b.seq_ids = sids;
+        b.cu_seqlens = cu;
+        b.ctx_lens = cl;
+        b.num_accepted = nacc;
+        b.out_ids = oids;
+        b.kv = kvb.data();
+        b.n_kv_groups = (int)kvb.size();
+        qwen4exp_ktq::step(&rc, &b);
+        return rc;
+    };
+
+    auto count_issued_name = [](const RadBuilder& fb, const RadCtx& rc, const char* op_name) {
+        int n = 0;
+        for (const auto& is : rc.issues) {
+            const RecOp* o = fb.op_of(is.op);
+            if (o && o->op == op_name) ++n;
+        }
+        return n;
+    };
+
+    /* 1. Standard TP2 (8 layers, PLE at layer 1): default preserves pass_step (!pipe_on, !sp_hc_on);
+     *    opt-in RADIANCE_Q4_PREFILL_PIPE=1 enables pipelined + overlapped SP-HC at T=4096 while
+     *    leaving non-pipelined T=2048 on regular step() without un-overlapped SP-HC. */
+    {
+        EnvRestore e_stage("RADIANCE_PIPE_STAGE", nullptr);
+        EnvRestore e_pipe("RADIANCE_Q4_PREFILL_PIPE", nullptr);
+        EnvRestore e_sp("RADIANCE_Q4_SP_HC", nullptr);
+        MetaVec mv = make_mv();
+        const RadModelMeta meta = mv.build("qwen4exp", 8, 2048, 16, 2, 256, 512);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 2, 0);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_ctx = 16384;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.span_on);
+        CHECK(!m.pipe_on);
+        CHECK(!m.sp_hc_on);
+    }
+
+    {
+        EnvRestore e_stage("RADIANCE_PIPE_STAGE", nullptr);
+        EnvRestore e_pipe("RADIANCE_Q4_PREFILL_PIPE", "1");
+        EnvRestore e_sp("RADIANCE_Q4_SP_HC", nullptr);
+        MetaVec mv = make_mv();
+        const RadModelMeta meta = mv.build("qwen4exp", 8, 2048, 16, 2, 256, 512);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 2, 0);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_ctx = 16384;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.span_on);
+        CHECK(m.pipe_on);
+        CHECK(m.sp_hc_on);
+        CHECK_EQ(m.sp_start_layer, (int64_t)1);
+
+        const RadCtx rc_4096 = run_step(fb, 0, 2, 4096);
+        CHECK(rc_4096.step_fail.empty());
+        CHECK_LINT(fb, &rc_4096);
+        CHECK(count_issued_name(fb, rc_4096, "hc_write_read") > 0);
+        CHECK(count_issued_name(fb, rc_4096, "all_gather") > 0);
+
+        const RadCtx rc_2048 = run_step(fb, 0, 2, 2048);
+        CHECK(rc_2048.step_fail.empty());
+        CHECK_LINT(fb, &rc_2048);
+        CHECK_EQ(count_issued_name(fb, rc_2048, "all_gather"), 0);
+    }
+
+    /* 2. PP2xTP2 Stage 0 (0/2) and Stage 1 (1/2) with RADIANCE_Q4_PREFILL_PIPE=1: both unlock pipelined + SP-HC. */
+#if KTQ_ENABLE_PP2XTP2
+    {
+        EnvRestore e_opt("RADIANCE_KTQ_PP2XTP2", "1");
+        EnvRestore e_pipe("RADIANCE_Q4_PREFILL_PIPE", "1");
+        EnvRestore e_sp("RADIANCE_Q4_SP_HC", nullptr);
+        MetaVec mv = make_mv();
+        const RadModelMeta meta = mv.build("qwen4exp", 8, 2048, 16, 2, 256, 512);
+
+        {
+            EnvRestore e_stage("RADIANCE_PIPE_STAGE", "0/2");
+            RadBuilder fb;
+            RadBuildCtx ctx = make_ctx(0, 2, 0);
+            ctx.max_tok = 4096;
+            ctx.max_mixed_tok = 2048;
+            ctx.max_ctx = 16384;
+            REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+            const auto& m = qwen4exp_ktq::g_model[0];
+            CHECK(m.pipe.pipe_active());
+            CHECK(m.pipe_on);
+            CHECK(m.sp_hc_on);
+            CHECK_EQ(m.sp_start_layer, (int64_t)1);
+        }
+        {
+            EnvRestore e_stage("RADIANCE_PIPE_STAGE", "1/2");
+            RadBuilder fb;
+            RadBuildCtx ctx = make_ctx(0, 2, 0);
+            ctx.max_tok = 4096;
+            ctx.max_mixed_tok = 2048;
+            ctx.max_ctx = 16384;
+            REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+            const auto& m = qwen4exp_ktq::g_model[0];
+            CHECK(m.pipe.pipe_active());
+            CHECK(m.pipe_on);
+            CHECK(m.sp_hc_on);
+            CHECK_EQ(m.sp_start_layer, (int64_t)4);
+        }
+    }
+#endif
+
+    /* 3. Explicit SP-HC disable inside opt-in pipelined mode. */
+    {
+        EnvRestore e_stage("RADIANCE_PIPE_STAGE", nullptr);
+        EnvRestore e_pipe("RADIANCE_Q4_PREFILL_PIPE", "1");
+        EnvRestore e_sp("RADIANCE_Q4_SP_HC", "0");
+        MetaVec mv = make_mv();
+        const RadModelMeta meta = mv.build("qwen4exp", 8, 2048, 16, 2, 256, 512);
+        RadBuilder fb;
+        RadBuildCtx ctx = make_ctx(0, 2, 0);
+        ctx.max_tok = 4096;
+        ctx.max_mixed_tok = 2048;
+        ctx.max_ctx = 16384;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
+        const auto& m = qwen4exp_ktq::g_model[0];
+        CHECK(m.pipe_on);
+        CHECK(!m.sp_hc_on);
     }
 }
 
