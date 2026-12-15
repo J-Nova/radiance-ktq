@@ -632,7 +632,7 @@ extern "C" int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream) 
 template <class R, int NPW, int MATS, int MT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false>
 static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1, float* lds,
                                                 int m, bool rot_in, uint32_t inv_k = 0u, int unit_id = 0, int ksn = 1,
-                                                float* kpart = nullptr, unsigned* kctr = nullptr) {
+                                                float* kpart = nullptr, unsigned* kctr = nullptr, int z_slice = -1) {
   static_assert(!KS || MT == 1, "moe_pass K-split is decode (MT=1) only");
   constexpr int NW = R::NW;
   const int WORDS = R::words(m);
@@ -657,8 +657,8 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
   }
   const int ntiles = w.rows / 16, ksteps = w.cols / 16, nkb = w.cols / 128;
   int kb0 = 0, kb1 = nkb;
+  const int z = KS ? (z_slice >= 0 ? z_slice : (int)blockIdx.z) : 0;
   if constexpr (KS) {
-    const int z = (int)blockIdx.z;
     kb0 = nkb * z / ksn;
     kb1 = nkb * (z + 1) / ksn;
   }
@@ -867,7 +867,7 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
     constexpr size_t kSliceElems = (size_t)MATS * 16 * 128;
     float* const kp = (float*)ktqi_uniform_ptr(kpart);
     unsigned* const kc = (unsigned*)ktqi_uniform_ptr(kctr);
-    float* const pz = kp + ((size_t)slot * ksn + (size_t)blockIdx.z) * kSliceElems;
+    float* const pz = kp + ((size_t)slot * ksn + (size_t)z) * kSliceElems;
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
       if (in_run[0]) {
@@ -907,16 +907,16 @@ static __device__ __forceinline__ void moe_pass(const Ktqr4dGemm& p, const Plane
 }
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool TOK_X = (MATS == 2), bool RELU2 = false, bool KS = false, int DNG = 1>
-static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, float* lds) {
+static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, float* lds, int bx, int by, int bz) {
   const Ktqr4dGemm& p = q.q.g;
-  const int u = (int)blockIdx.y;
+  const int u = by;
   const bool can_dot = q.moe_mode == KTQI_MOE_MODE_AUTO || q.moe_mode == KTQI_MOE_MODE_DOT;
   const int ncb = p.y_cols / 128;
-  const int cb0 = (int)blockIdx.x * DNG;
+  const int cb0 = bx * DNG;
   int e = 0, rc = 0, r1 = 0;
   if constexpr (DIRECT) {
     constexpr int NTH = 8 * MATS / NPW * WAVE32;
-    if (!can_dot && blockIdx.y == 0 && (!KS || blockIdx.z == 0)) {
+    if (!can_dot && by == 0 && (!KS || bz == 0)) {
       if constexpr (DNG == 1) {
         ktqi_moe_zero_unowned<NTH>(p, cb0);
       } else {
@@ -937,12 +937,12 @@ static __device__ __forceinline__ void ktqi_moe_gemm_body(const KtqiMoe& q, floa
   const Planes w = planes_of(p, e);
   if constexpr (DNG == 1) {
     moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0, rc, r1, lds, q.q.m, q.rot != 0,
-                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
+                                                 q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, bz);
   } else {
     for (int g = 0; g < DNG; ++g) {
       if (cb0 + g >= ncb) break;
       moe_pass<R, NPW, MATS, MT, TOK_X, RELU2, KS>(p, w, cb0 + g, rc, r1, lds, q.q.m, q.rot != 0,
-                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr);
+                                                   q.inv_k, u, q.q.ksn, q.q.part, q.q.kctr, bz);
       if (g + 1 < DNG && cb0 + g + 1 < ncb) lds_barrier();
     }
   }
@@ -953,8 +953,18 @@ __global__ void __launch_bounds__(8 * MATS / NPW * WAVE32)
 __attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6), (MATS == 2 && MT > 1) ? 4 : (MT == 1 ? 8 : 6))))
 ktqi_moe_gemm_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
+  int bx = (int)blockIdx.x;
+  int by = (int)blockIdx.y;
+  int bz = KS ? (int)blockIdx.z : 0;
+#ifdef __HIP_DEVICE_COMPILE__
+  if constexpr (KS) {
+    asm volatile("" : "+s"(bx), "+s"(by), "+s"(bz));
+  } else {
+    asm volatile("" : "+s"(bx), "+s"(by));
+  }
+#endif
   extern __shared__ float lds[];
-  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS, DNG>(q, lds);
+  ktqi_moe_gemm_body<R, NPW, MATS, MT, DIRECT, TOK_X, RELU2, KS, DNG>(q, lds, bx, by, bz);
   if constexpr (CH::on) r4d_chain_done();
 }
 
