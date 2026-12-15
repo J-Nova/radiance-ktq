@@ -86,6 +86,7 @@ target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
 add_library(ktq_import_c OBJECT
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_decode.c
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktqi_decode.c
+  ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_hpack.c
 )
 set_target_properties(ktq_import_c PROPERTIES
   POSITION_INDEPENDENT_CODE ON

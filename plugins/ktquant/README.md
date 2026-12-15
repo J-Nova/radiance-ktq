@@ -12,6 +12,7 @@ Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 
 - `rad_quant_at(0)`: `ktqi` (canonical quantizer name).
 - `rad_quant_at(1)`: `exl3i` (legacy compatibility alias).
+- `rad_quant_at(2)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
 
 Recipe syntax:
 
@@ -28,6 +29,32 @@ blk.*.ffn_down.weight ktqi src=$LEVEL codebook=mad [rate=2.5] [rows=natural|r16]
 | `strict_stamp` | `0` (default), `1` | When `1`, refuses any `src` directory that lacks `stamp.json`. |
 
 When `stamp.json` is present in `src`, `ktqquant` checks its last run's `args.codebook` against `codebook=` (`mad`, or `hash` with the `ktqi` constants). A mismatch fails with `RAD_E_DTYPE`; an unknown codebook name fails with `RAD_E_INVAL`.
+
+### Host Lookup Tables (`ktq_hpack` and per-row `rtn` int8)
+
+Host-resident lookup tables (`token_embd.weight`, Qwen 4 `blk.*.ple_ngram.weight`, Gemma 4 `ple_token_embd.weight`, and Hy4-flash `blk.*.engram_table.weight`) support two compact host formats served with zero VRAM:
+
+1. **Per-row int8 planes (`embed_lookup_planes`):** uses stock `rtn` with `block=1x*` (`block[1] == 0`, one scale per row):
+
+```text
+token_embd.weight rtn codes=i8 block=1x* scale=bf16
+blk.*.ple_ngram.weight rtn codes=i8 block=1x* scale=bf16
+```
+
+2. **Per-row lossless canonical Huffman packing (`ktq_hpack`, served by host-only `embed_lookup_packed` in `ktqi.so`):**
+
+```text
+token_embd.weight ktq_hpack payload=i8 scale=bf16 [group=0] [ratio=0.80]
+blk.*.ple_ngram.weight ktq_hpack payload=fp8_e4m3 scale=bf16 group=-1 [ratio=0.80]
+blk.*.engram_table.weight ktq_hpack payload=bf16 [ratio=0.75]
+```
+
+| Option | Values | Description |
+|---|---|---|
+| `payload` | `i8` (default), `fp8_e4m3`, `bf16` | Row payload representation (`bf16` is bit-exact lossless; `i8` and `fp8_e4m3` quantize before Huffman packing). |
+| `scale` | `bf16` (default), `f32` | Scale plane dtype for `i8` and `fp8_e4m3` (ignored for `bf16`). |
+| `group` | `0` (default, per-row), positive divisor of `cols`, or `-1` (`fp8_e4m3` global scalar scale) | Scale granularity along row width. |
+| `ratio` | `0` (default, conservative auto cap) or `(0, 1]` | Stream buffer size budget as a fraction of raw payload bytes. If the packed stream exceeds the cap, `ktq_hpack` fails cleanly with `RAD_E_NOMEM` and prints the exact needed `ratio=`. |
 
 ## Tensor Name Mappings
 

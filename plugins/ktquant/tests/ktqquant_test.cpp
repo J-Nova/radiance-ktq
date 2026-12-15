@@ -6,6 +6,7 @@
  * codebook, the mad and hash stamp forms, and the rows=r16 head. */
 #include "rad_quant.h"
 #include "ktq_decode.h"
+#include "ktq_hpack.h"
 #include "ktqi_encoding.h"
 
 #include <climits>
@@ -98,6 +99,11 @@ struct Opts {
     }
     Opts& i(const char* k, long long v) {
         RadParam r{}; r.key = k; r.kind = RAD_P_INT; r.ival = v;
+        p.push_back(r);
+        return *this;
+    }
+    Opts& f(const char* k, double v) {
+        RadParam r{}; r.key = k; r.kind = RAD_P_F64; r.dval = v;
         p.push_back(r);
         return *this;
     }
@@ -2004,6 +2010,112 @@ void test_language_model_layers_prefix() {
     (void)tr_q; (void)tr_g; (void)tr_u; (void)tr_d;
 }
 
+void test_ktq_hpack(const RadQuantizerInfo* qhp) {
+    check(qhp && !std::strcmp(qhp->name, "ktq_hpack") && qhp->encoding && qhp->quantize &&
+              qhp->decode && qhp->row_block,
+          "ktq_hpack entry hooks present");
+    const int64_t rows = 32, cols = 160;
+    RadQuantWeight qw = weight("token_embd.weight", rows, cols);
+
+    std::vector<float> src((size_t)(rows * cols));
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    auto next_u = [&]() -> float {
+        uint64_t x = rng;
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+        rng = x;
+        return (float)((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
+    };
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        float u1 = next_u();
+        if (u1 < 1e-6f) u1 = 1e-6f;
+        float u2 = next_u();
+        src[(size_t)i] = 0.03f * std::sqrt(-2.0f * std::log(u1)) * std::cos(6.283185307f * u2);
+    }
+
+    auto run_case = [&](const char* payload, const char* sc_dt, int64_t grp, double ratio,
+                        float max_tol, bool expect_exact_bf16) {
+        Opts op;
+        op.s("payload", payload).s("scale", sc_dt).i("group", grp).f("ratio", ratio);
+        RadEncoding enc{};
+        check(qhp->encoding(op.data(), op.n(), &qw, &enc) == RAD_OK, "hpack encoding ok");
+        check(ktq_hpack_encoding_is(&enc), "hpack encoding scheme is ktq_hpack");
+        check(qhp->row_block(op.data(), op.n(), &qw) == 0, "hpack row_block is 0");
+
+        int64_t enc_rows = 0, scap = 0, sbc = 0;
+        int has_sc = 0, gsc = 0;
+        uint32_t sdt = 0;
+        check(ktq_hpack_encoding_read(&enc, &enc_rows, &scap, &has_sc, &sdt, &sbc, &gsc) == RAD_OK,
+              "hpack encoding_read ok");
+        check(enc_rows == rows && scap > 0, "hpack encoding_read rows/cap ok");
+
+        std::vector<uint8_t> hdr(KTQ_HPACK_HEADER_BYTES, 0);
+        std::vector<uint64_t> off((size_t)(rows + 1), 0);
+        std::vector<uint8_t> stm((size_t)scap, 0);
+        std::vector<uint8_t> sc;
+        if (has_sc) {
+            const int64_t eb = (sdt == RAD_F32) ? 4 : 2;
+            const int64_t nsc = gsc ? 1 : rows * (cols / (sbc ? sbc : cols));
+            sc.assign((size_t)(nsc * eb), 0);
+        }
+        void* outs[4] = { hdr.data(), off.data(), stm.data(), has_sc ? sc.data() : nullptr };
+        const void* ins[4] = { hdr.data(), off.data(), stm.data(), has_sc ? sc.data() : nullptr };
+        const int qrc = qhp->quantize(op.data(), op.n(), &qw, src.data(), 0, rows, outs);
+        check(qrc == RAD_OK, "hpack quantize ok");
+
+        std::vector<float> dec((size_t)(rows * cols), 0.0f);
+        const int drc = qhp->decode(&enc, nullptr, ins, 0, rows, dec.data());
+        check(drc == RAD_OK, "hpack decode ok");
+
+        /* Partial row range decode check */
+        std::vector<float> dec_sub((size_t)(8 * cols), 0.0f);
+        check(qhp->decode(&enc, nullptr, ins, 4, 8, dec_sub.data()) == RAD_OK,
+              "hpack partial row decode ok");
+        for (int64_t i = 0; i < 8 * cols; ++i) {
+            check(dec_sub[(size_t)i] == dec[(size_t)(4 * cols + i)], "hpack sub-range matches full");
+        }
+
+        for (int64_t i = 0; i < rows * cols; ++i) {
+            if (expect_exact_bf16) {
+                const uint16_t want = ktq_hpack_f32_to_bf16(src[(size_t)i]);
+                const uint16_t got = ktq_hpack_f32_to_bf16(dec[(size_t)i]);
+                if (got != want) {
+                    check(false, "hpack bf16 decode bit-exact");
+                    break;
+                }
+            } else {
+                if (std::fabs(dec[(size_t)i] - src[(size_t)i]) > max_tol) {
+                    check(false, "hpack quant decode within tolerance");
+                    break;
+                }
+            }
+        }
+    };
+
+    run_case("i8", "bf16", 0, 0.0, 0.002f, false);
+    run_case("i8", "f32", 32, 0.0, 0.002f, false);
+    run_case("fp8_e4m3", "bf16", 0, 0.0, 0.01f, false);
+    run_case("fp8_e4m3", "bf16", -1, 0.0, 0.01f, false);
+    run_case("bf16", "bf16", 0, 0.0, 0.0f, true);
+
+    /* Undersized ratio must refuse cleanly with RAD_E_NOMEM. */
+    {
+        Opts op;
+        op.s("payload", "i8").s("scale", "bf16").i("group", 0).f("ratio", 0.05);
+        RadEncoding enc{};
+        check(qhp->encoding(op.data(), op.n(), &qw, &enc) == RAD_OK, "hpack tiny ratio encoding ok");
+        int64_t scap = 0;
+        check(ktq_hpack_encoding_read(&enc, nullptr, &scap, nullptr, nullptr, nullptr, nullptr) == RAD_OK,
+              "hpack tiny ratio read ok");
+        std::vector<uint8_t> hdr(KTQ_HPACK_HEADER_BYTES, 0);
+        std::vector<uint64_t> off((size_t)(rows + 1), 0);
+        std::vector<uint8_t> stm((size_t)scap, 0);
+        std::vector<uint8_t> sc((size_t)(rows * 2), 0);
+        void* outs[4] = { hdr.data(), off.data(), stm.data(), sc.data() };
+        check(qhp->quantize(op.data(), op.n(), &qw, src.data(), 0, rows, outs) == RAD_E_NOMEM,
+              "hpack undersized ratio refuses with RAD_E_NOMEM");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2019,14 +2131,17 @@ int main(int argc, char** argv) {
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "ktqquant"), "it is the quant plugin");
-    check(nq() == 2, "two quantiser entries (ktqi + legacy exl3i alias)");
+    check(nq() == 3, "three quantiser entries (ktqi + legacy exl3i alias + ktq_hpack)");
     QI = at(0);
     check(QI && !std::strcmp(QI->name, "ktqi") && QI->decode, "rad_quant_at(0) is ktqi, with a decoder");
     const RadQuantizerInfo* q_leg = at(1);
     check(q_leg && !std::strcmp(q_leg->name, "exl3i") && q_leg->decode == QI->decode &&
               q_leg->encoding && q_leg->quantize && q_leg->row_block == QI->row_block,
           "rad_quant_at(1) is legacy exl3i alias forwarding to ktqi");
-    check(at(2) == nullptr, "no third quantiser");
+    const RadQuantizerInfo* q_hp = at(2);
+    check(q_hp && !std::strcmp(q_hp->name, "ktq_hpack") && q_hp->decode,
+          "rad_quant_at(2) is ktq_hpack, with a decoder");
+    check(at(3) == nullptr, "no fourth quantiser");
     {
         /* Dual-read decode check: decode_i accepts legacy "exl3i" scheme identically to "ktqi" */
         RadEncoding e_leg{};
@@ -2066,6 +2181,7 @@ int main(int argc, char** argv) {
     test_m7_ple_token_embd();
     test_gemma4_ple_and_mtp_stems();
     test_language_model_layers_prefix();
+    test_ktq_hpack(q_hp);
 
     std::vector<std::string> cleanup = {
         DIRI, DIRMOE, DIRMOE_G4, DIRR, DIRR_BAD, DIRL, DIRL_KDA,
