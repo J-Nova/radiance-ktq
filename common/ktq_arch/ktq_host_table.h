@@ -69,12 +69,12 @@ struct KtqHostTable {
         t.width = n_cols;
 
         if (ktq_hpack_encoding_is(&te)) {
-            int64_t enc_rows = 0, scap = 0, sc_bc = 0;
+            int64_t enc_cols = 0, scap = 0, sc_bc = 0;
             int has_sc = 0, gsc = 0;
             uint32_t sdt = 0;
-            if (ktq_hpack_encoding_read(&te, &enc_rows, &scap, &has_sc, &sdt, &sc_bc, &gsc) != RAD_OK)
+            if (ktq_hpack_encoding_read(&te, &enc_cols, &scap, &has_sc, &sdt, &sc_bc, &gsc) != RAD_OK)
                 return false;
-            if (enc_rows != n_rows || scap <= 0) return false;
+            if (enc_cols != n_cols || scap <= 0) return false;
             if (has_sc) {
                 if (sdt != RAD_BF16 && sdt != RAD_F32) return false;
                 if (!gsc) {
@@ -151,7 +151,7 @@ struct KtqHostTable {
         w0 = decl_view(b, nm.f("%s.header", stem), src, "header", RAD_U8,
                        { 1, KTQ_HPACK_HEADER_BYTES }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                        grp_model());
-        w1 = decl_view(b, nm.f("%s.offsets", stem), src, "offsets", RAD_I64, { rows + 1, 1 },
+        w1 = decl_view(b, nm.f("%s.offsets", stem), src, "codes", RAD_I64, { rows, 1 },
                        RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
         w2 = decl_view(b, nm.f("%s.stream", stem), src, "stream", RAD_U8, { 1, stream_cap },
                        RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());

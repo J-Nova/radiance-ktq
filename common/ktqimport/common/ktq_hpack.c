@@ -1016,7 +1016,6 @@ int ktq_hpack_pack_f32(const float* src, int64_t rows, int64_t cols, uint32_t pa
         }
         pos += n;
     }
-    offsets_out[rows] = (uint64_t)pos;
     if (used_bytes_out) *used_bytes_out = pos;
 
     free(row_tmp);

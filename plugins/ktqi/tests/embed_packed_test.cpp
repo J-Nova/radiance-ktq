@@ -107,7 +107,7 @@ static int pack_table(const std::vector<float>& src, int64_t rows, int64_t cols,
     const int64_t raw_bytes = rows * ktq_hpack_raw_row_bytes(payload, cols);
     out->stream_cap = cap_override > 0 ? cap_override : raw_bytes;
     out->header.assign(KTQ_HPACK_HEADER_BYTES, 0);
-    out->offsets.assign((size_t)(rows + 1), 0);
+    out->offsets.assign((size_t)rows, 0);
     out->stream.assign((size_t)out->stream_cap, 0);
 
     void* sc_ptr = nullptr;
@@ -133,6 +133,7 @@ static int pack_table(const std::vector<float>& src, int64_t rows, int64_t cols,
     const int erc = ktq_hpack_encoding_make(rows, cols, payload, scale_dtype, group,
                                             out->stream_cap, &out->enc);
     HP_CHECK(erc == RAD_OK);
+    HP_CHECK(rad_enc_valid(&out->enc) == 1);
     return RAD_OK;
 }
 
@@ -157,7 +158,7 @@ static int run_launch(const PackedTable& pt, const std::vector<int32_t>& ids,
     ts[EMBED_PACKED_HEADER]  = make_t2(const_cast<uint8_t*>(pt.header.data()), RAD_U8, 1,
                                        KTQ_HPACK_HEADER_BYTES);
     ts[EMBED_PACKED_OFFSETS] = make_t2(const_cast<uint64_t*>(pt.offsets.data()), RAD_I64,
-                                       pt.rows + 1, 1);
+                                       pt.rows, 1);
     ts[EMBED_PACKED_STREAM]  = make_t2(const_cast<uint8_t*>(pt.stream.data()), RAD_U8, 1,
                                        pt.stream_cap);
     if (pt.payload != KTQ_HPACK_BF16) {
@@ -254,11 +255,11 @@ static void test_edge_widths_and_payloads() {
         fill_gaussian(src, rows, cols, 0.05f, rng);
         PackedTable pt;
         HP_CHECK(pack_table(src, rows, cols, KTQ_HPACK_I8, RAD_BF16, grp, &pt) == RAD_OK);
-        int64_t r_out = 0, scap_out = 0, sc_bc = 0;
+        int64_t c_out = 0, scap_out = 0, sc_bc = 0;
         int has_sc = 0, gsc = 0;
         uint32_t sdt = 0;
-        HP_CHECK(ktq_hpack_encoding_read(&pt.enc, &r_out, &scap_out, &has_sc, &sdt, &sc_bc, &gsc) == RAD_OK);
-        HP_CHECK(r_out == rows && has_sc == 1 && sdt == RAD_BF16 && sc_bc == grp && gsc == 0);
+        HP_CHECK(ktq_hpack_encoding_read(&pt.enc, &c_out, &scap_out, &has_sc, &sdt, &sc_bc, &gsc) == RAD_OK);
+        HP_CHECK(c_out == cols && has_sc == 1 && sdt == RAD_BF16 && sc_bc == grp && gsc == 0);
         std::vector<int32_t> ids = { 3, 17, 31 };
         std::vector<float> out((size_t)(ids.size() * (size_t)cols), 0.0f);
         HP_CHECK(run_launch(pt, ids, RAD_F32, 1.0f, out.data()) == RAD_OK);
@@ -400,9 +401,12 @@ static void test_launch_semantics_and_multithread() {
             RadOpdDesc d{};
             HP_CHECK(embed_packed_shape(ps, 5, opd, &d) == RAD_OK);
         }
-        int sel0 = KTQ_HPACK_PLANE_HEADER;
+        int sel_off = KTQ_HPACK_PLANE_OFFSETS;
+        int sel_hdr = KTQ_HPACK_PLANE_HEADER;
         RadLayout lay{};
-        HP_CHECK(embed_packed_layout(ps, 5, EMBED_PACKED_HEADER, &pt.enc, &sel0, nullptr, 0, &lay) ==
+        HP_CHECK(embed_packed_layout(ps, 5, EMBED_PACKED_OFFSETS, &pt.enc, &sel_off, nullptr, 0, &lay) ==
+               RAD_E_UNSUPPORTED);
+        HP_CHECK(embed_packed_layout(ps, 5, EMBED_PACKED_HEADER, &pt.enc, &sel_hdr, nullptr, 0, &lay) ==
                RAD_E_UNSUPPORTED);
     }
 
@@ -496,7 +500,7 @@ static void run_microbenchmark() {
         const double raw_payload_bytes =
             (double)(cs.rows * ktq_hpack_raw_row_bytes(cs.payload, cs.cols)) + (double)pt.scale.size();
         const double packed_total_bytes =
-            (double)KTQ_HPACK_HEADER_BYTES + (double)((cs.rows + 1) * 8) +
+            (double)KTQ_HPACK_HEADER_BYTES + (double)(cs.rows * 8) +
             (double)pt.stream_used + (double)pt.scale.size();
         const double bpe = (packed_total_bytes * 8.0) / (double)(cs.rows * cs.cols);
 

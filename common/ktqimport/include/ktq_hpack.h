@@ -3,11 +3,13 @@
 /* ktq_hpack.h -- self-contained per-row lossless Huffman host lookup table codec (Issue #326).
  *
  * Encodes host-resident lookup tables (token_embd, Qwen4 PLE, Hy4 Engram) in a compact `.rad`
- * encoding (`scheme = "ktq_hpack"`):
+ * encoding (`scheme = "ktq_hpack"`), satisfying Radiance's `rad_enc_valid()` contract (plane 0 is
+ * TILED `"codes"` with `block[0] == 1, block[1] >= 1`):
+ *   - codes    TILED i64 [1 x cols]           `rows` uint64 byte start offsets; bit 63 marks raw row
+ *                                             (last row ends at `header.stream_used_bytes`)
  *   - header   TABLE u8  [1 x 576]            magic, version, payload, flags, group, rows, cols,
  *                                             stream_used_bytes, canonical Huffman lengths (<=12b),
  *                                             CRC32
- *   - offsets  TABLE i64 [rows + 1 x 1]       uint64 byte offset per row; bit 63 marks raw row
  *   - stream   TABLE u8  [1 x stream_cap]     contiguous packed row bitstream
  *   - scale    TILED bf16|f32 [1 x group]     optional scale plane (i8 / fp8_e4m3; omitted for bf16)
  *
@@ -49,10 +51,10 @@ enum {
 };
 
 enum {
-    KTQ_HPACK_PLANE_HEADER  = 0,
-    KTQ_HPACK_PLANE_OFFSETS = 1,
-    KTQ_HPACK_PLANE_STREAM  = 2,
-    KTQ_HPACK_PLANE_SCALE   = 3,
+    KTQ_HPACK_PLANE_OFFSETS = 0, /* role "codes": TILED i64 [1 x cols] -> [rows, 1] */
+    KTQ_HPACK_PLANE_HEADER  = 1, /* role "header": TABLE u8 [1 x 576] */
+    KTQ_HPACK_PLANE_STREAM  = 2, /* role "stream": TABLE u8 [1 x stream_cap] */
+    KTQ_HPACK_PLANE_SCALE   = 3, /* role "scale": optional TILED/TABLE bf16|f32 */
 };
 
 typedef struct KtqHpackHeader {
@@ -143,8 +145,8 @@ static inline int ktq_hpack_encoding_make(int64_t rows, int64_t cols, uint32_t p
         return RAD_E_DTYPE;
     rad_enc_clear(out);
     rad_enc_copy_str(out->scheme, KTQ_HPACK_SCHEME);
+    if (rad_enc_add_plane(out, "codes", RAD_I64, 1, cols) < 0) return RAD_E_INVAL;
     if (rad_enc_add_table(out, "header", RAD_U8, 1, KTQ_HPACK_HEADER_BYTES) < 0) return RAD_E_INVAL;
-    if (rad_enc_add_table(out, "offsets", RAD_I64, rows + 1, 1) < 0) return RAD_E_INVAL;
     if (rad_enc_add_table(out, "stream", RAD_U8, 1, stream_cap) < 0) return RAD_E_INVAL;
     if (payload != KTQ_HPACK_BF16) {
         if (scale_dtype != RAD_BF16 && scale_dtype != RAD_F32) return RAD_E_DTYPE;
@@ -156,31 +158,36 @@ static inline int ktq_hpack_encoding_make(int64_t rows, int64_t cols, uint32_t p
             if (rad_enc_add_plane(out, "scale", scale_dtype, 1, bc) < 0) return RAD_E_INVAL;
         }
     }
-    return RAD_OK;
+    return rad_enc_valid(out) ? RAD_OK : RAD_E_FORMAT;
 }
 
-static inline int ktq_hpack_encoding_read(const RadEncoding* enc, int64_t* rows_out,
+static inline int ktq_hpack_encoding_read(const RadEncoding* enc, int64_t* cols_out,
                                           int64_t* stream_cap_out, int* has_scale_out,
                                           uint32_t* scale_dtype_out, int64_t* scale_block_col_out,
                                           int* global_scale_out) {
     if (!ktq_hpack_encoding_is(enc)) return RAD_E_DTYPE;
-    if (enc->n_planes < 3 || enc->n_planes > 4) return RAD_E_FORMAT;
+    if (!rad_enc_valid(enc) || enc->n_planes < 3 || enc->n_planes > 4) return RAD_E_FORMAT;
+    const RadEncPlane* po = rad_enc_plane(enc, "codes");
     const RadEncPlane* ph = rad_enc_plane(enc, "header");
-    const RadEncPlane* po = rad_enc_plane(enc, "offsets");
     const RadEncPlane* ps = rad_enc_plane(enc, "stream");
-    if (!ph || !po || !ps) return RAD_E_FORMAT;
+    if (!po || !ph || !ps) return RAD_E_FORMAT;
+    if (po != &enc->plane[KTQ_HPACK_PLANE_OFFSETS] ||
+        ph != &enc->plane[KTQ_HPACK_PLANE_HEADER] ||
+        ps != &enc->plane[KTQ_HPACK_PLANE_STREAM])
+        return RAD_E_FORMAT;
+    if (po->kind != RAD_PLANE_TILED || po->dtype != RAD_I64 ||
+        po->block[0] != 1 || po->block[1] <= 0)
+        return RAD_E_FORMAT;
     if (ph->kind != RAD_PLANE_TABLE || ph->dtype != RAD_U8 ||
         ph->extent[0] != 1 || ph->extent[1] != KTQ_HPACK_HEADER_BYTES)
-        return RAD_E_FORMAT;
-    if (po->kind != RAD_PLANE_TABLE || po->dtype != RAD_I64 ||
-        po->extent[0] < 2 || po->extent[1] != 1)
         return RAD_E_FORMAT;
     if (ps->kind != RAD_PLANE_TABLE || ps->dtype != RAD_U8 ||
         ps->extent[0] != 1 || ps->extent[1] <= 0)
         return RAD_E_FORMAT;
 
     const RadEncPlane* psc = rad_enc_plane(enc, "scale");
-    if (enc->n_planes == 4 && !psc) return RAD_E_FORMAT;
+    if (enc->n_planes == 4 && (!psc || psc != &enc->plane[KTQ_HPACK_PLANE_SCALE]))
+        return RAD_E_FORMAT;
     int has_scale = 0, global_sc = 0;
     uint32_t sc_dt = 0;
     int64_t sc_bc = 0;
@@ -197,7 +204,7 @@ static inline int ktq_hpack_encoding_read(const RadEncoding* enc, int64_t* rows_
             sc_bc = psc->block[1];
         }
     }
-    if (rows_out) *rows_out = po->extent[0] - 1;
+    if (cols_out) *cols_out = po->block[1];
     if (stream_cap_out) *stream_cap_out = ps->extent[1];
     if (has_scale_out) *has_scale_out = has_scale;
     if (scale_dtype_out) *scale_dtype_out = sc_dt;
