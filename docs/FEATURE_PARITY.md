@@ -47,7 +47,7 @@ Notes:
 | `ktqi` Dense (`mad`, 1/8 steps) | YES | AQ v10 (`KTQI_IFACE_VERSION = 10`), 129-row A8 threshold, `psplit`, `JOIN`/`JOIN3` fractional loads, 8 KiB LDS MAD GEMV, KS slab, per-model INT8 verify, 0-spill `gemmd`. |
 | `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`) | YES | Width-sharded TP and EP, `relu2` ungated up, deterministic int32 `down_gather`, 4-class `_mod4` ETP, smooth decode K-split, ABI 50 `plugin-options:`, `SideOps`, optional protected BF16 outlier experts. |
 | ABI 50 Kernel Chaining (`rad_kernel_chain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all 6 HIP kernel plugins. |
-| KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
+| KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, `embed_lookup_packed` (`ktq_hpack` lossless Huffman host tables and per-row `int8` planes), and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
 | Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, BF16 WMMA HC Form G/S + Wave32 WMMA `qsa_score_h16`, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (1 op, chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.9.0`). |
 
 ## 3. Known Upstream Core Boundaries (Stock `v2.9.0`)
