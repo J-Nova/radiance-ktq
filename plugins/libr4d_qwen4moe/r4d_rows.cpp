@@ -50,6 +50,7 @@
 
 static const RadParamSpec pQsaScore[] = {
     P_INT("M"), P_INT("n"), P_INT("heads"), P_INT("blocks"), P_INT("seqs"), P_STR("dtype"),
+    P_INTO("ratio"),
 };
 static const RadOperandSpec oQsaScore[] = {
     { "q",     RAD_OPD_IN,  0 },
@@ -58,6 +59,7 @@ static const RadOperandSpec oQsaScore[] = {
     { "cu",    RAD_OPD_IN,  0 },
     { "nc",    RAD_OPD_IN,  0 },
     { "score", RAD_OPD_OUT, 0 },
+    { "pos",   RAD_OPD_IN,  1 },
 };
 
 static const RadParamSpec pGatherHcWrite[] = {

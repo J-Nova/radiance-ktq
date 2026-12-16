@@ -205,7 +205,7 @@ ALLOWED_MEMORY_KEYS = {
 }
 
 ALLOWED_MODEL_KEYS = {
-    "aliases", "autodiagnose", "busy-prefill-chunk", "calib-corpus", "calib-dir",
+    "aliases", "aligner", "autodiagnose", "busy-prefill-chunk", "calib-corpus", "calib-dir",
     "calib-layers", "cards", "chat-template-kwargs", "checkpoint-dir",
     "checkpoint-draft-window", "checkpoint-dtype", "checkpoint-interval",
     "checkpoint-io", "checkpoint-policy", "checkpoint-slots",
@@ -231,10 +231,10 @@ ALLOWED_MODEL_KEYS = {
     "generation-config", "handoff-min-tokens", "handoff-mixed-quant",
     "handoff-p2p-mib", "handoff-pool-mib", "host-pool-mib",
     "image-gen-max-pixels", "image-gen-max-refs", "image-max-pixels",
-    "image-min-pixels", "image-tokens", "kld-corpus", "kld-lora",
+    "image-min-pixels", "image-tokens", "keep-token", "kld-corpus", "kld-lora",
     "kld-lora-sources", "kld-out", "kld-record", "kld-ref", "kld-top",
-    "kv-cache-dtype", "kv-host-tokens", "kv-resident",
-    "long-prefill-token-threshold", "lora", "lora-dir",
+    "kv-cache-dtype", "kv-host-tokens", "kv-resident", "kv-streaming",
+    "long-prefill-token-threshold", "lora", "lora-dir", "lora-merge",
     "lora-target-modules", "max-lora-rank", "max-loras", "max-model-len",
     "max-n", "max-num-batched-tokens", "max-num-seqs", "max-queued-requests",
     "max-source-pixels", "max-stop-bytes", "max-stop-strings",

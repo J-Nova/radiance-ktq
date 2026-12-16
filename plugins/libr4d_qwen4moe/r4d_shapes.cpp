@@ -101,6 +101,7 @@ extern "C" int r4d_shape_qsa_score(const RadParam* p, int n_p, int operand, RadO
         opd_idx(s + 1, 1, M + 1, -1, RAD_OPD_F_IDX_CU),
         opd_idx(s, 1, nb + 1),
         opd((uint32_t)RAD_F32, M, nb),
+        opd_absent(),
     };
     R4D_PICK(l);
 }
