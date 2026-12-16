@@ -128,6 +128,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #undef rad_weight_encoding
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -137,6 +138,7 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include <map>
 #include <memory>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -5018,6 +5020,26 @@ void test_int8_records() {
     }
     printf("  -> OK (6 int8 groups: one had_quant_act_i8g each, 9 gemm_nt_q i8a8h over its pair, views at the rank's "
            "extents; 1 / 16 / 1024 rows at TP1 and TP2, lint clean)\n");
+    {   /* the engine's arena probe declares at several step sizes on parallel threads (shape_probe): the int8 views' names come
+         * from one shared pool (ktq_name), which must hold under that. Every thread declares the same container 8 times. */
+        std::atomic<int> bad{0};
+        std::vector<std::thread> th;
+        for (int t = 0; t < 6; ++t)
+            th.emplace_back([&, t] {
+                for (int k = 0; k < 8; ++k) {
+                    RadBuildCtx ctx = make_ctx(0, 1 + (k & 1), 256 << (t % 3), 262144);
+                    ctx.shape_probe = 1;
+                    RadBuilder b{};
+                    if (qwen35_ktq::declare(&b, &m, &ctx) != RAD_OK) { ++bad; continue; }
+                    int gq = 0;
+                    for (const auto& op : b.ops) gq += op.op == "gemm_nt_q";
+                    if (gq != 9) ++bad;
+                }
+            });
+        for (auto& x : th) x.join();
+        assert(bad == 0);
+    }
+    printf("  -> OK (6 threads x 8 parallel shape-probe declares of the int8 container)\n");
     {   /* layer 0 with the fused a | b (ssm_ab) int8 too: the layer fuses, ab joins the qkv / z pair (one quantiser), whole on
          * every rank at TP2 */
         static std::vector<V3Weight> va;

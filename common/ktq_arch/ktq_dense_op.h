@@ -20,8 +20,9 @@
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <arch/rad_linear.h>   /* the stock rotated-int8 (i8a8h) weight forms and views */
-#include <deque>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace rad::ktq {
@@ -145,11 +146,14 @@ inline int ktq_act_of(const char* name, char* out) {
     return RAD_OK;
 }
 
-/* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. */
+/* Declared names outlive the declare that made them (rad_arch.h Names); the helpers here have no Names in hand. The engine's
+ * arena probe declares at several step sizes on parallel threads, so the pool is locked, and node-based: a stored string never
+ * moves, and a name asked again (every re-declare) is the same string. */
 inline const char* ktq_name(const std::string& s) {
-    static std::deque<std::string> pool;
-    pool.push_back(s);
-    return pool.back().c_str();
+    static std::mutex mu;
+    static std::unordered_set<std::string> pool;
+    std::lock_guard<std::mutex> lock(mu);
+    return pool.insert(s).first->c_str();
 }
 
 /* A container entry stored as one of radiance's own rotated-int8 forms, served per tensor beside the ktqi weights:
