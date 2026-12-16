@@ -944,8 +944,11 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
 VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
-KNOWN_QUANTIZERS = ("ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy")
+KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
+VALID_KTQ_HPACK_PAYLOADS = ("i8", "fp8_e4m3", "fp8", "bf16")
+VALID_KTQ_HPACK_SCALES = ("bf16", "f32")
 # Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h:
 # m even in [2, 128], formatted with "%g" (0.125 .. 8 in 1/8 steps; "4" ok, "4.0" refused).
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
@@ -972,14 +975,47 @@ def validate_ktqi_opts(recipe, no, opts):
         sys.exit("%s:%d: invalid ktqi strict_stamp=%r (expected 0 or 1)" % (recipe, no, opts["strict_stamp"]))
 
 
+def validate_ktq_hpack_opts(recipe, no, opts):
+    unknown = set(opts) - VALID_KTQ_HPACK_OPTS
+    if unknown:
+        sys.exit("%s:%d: unknown ktq_hpack option(s): %s" % (recipe, no, ", ".join(sorted(unknown))))
+    payload = opts.get("payload", "i8")
+    if payload not in VALID_KTQ_HPACK_PAYLOADS:
+        sys.exit(
+            "%s:%d: invalid ktq_hpack payload=%r (expected i8, fp8_e4m3, fp8, or bf16)"
+            % (recipe, no, payload)
+        )
+    scale = opts.get("scale", "bf16")
+    if scale not in VALID_KTQ_HPACK_SCALES:
+        sys.exit("%s:%d: invalid ktq_hpack scale=%r (expected bf16 or f32)" % (recipe, no, scale))
+    if "group" in opts:
+        try:
+            grp = int(opts["group"])
+        except ValueError:
+            sys.exit("%s:%d: invalid ktq_hpack group=%r (expected integer)" % (recipe, no, opts["group"]))
+        if payload == "bf16" and grp != 0:
+            sys.exit("%s:%d: ktq_hpack group= must be 0 for payload=bf16" % (recipe, no))
+        if grp < -1 or (grp == -1 and payload not in ("fp8_e4m3", "fp8")):
+            sys.exit("%s:%d: ktq_hpack group=%d is unsupported for payload=%r" % (recipe, no, grp, payload))
+    if "ratio" in opts:
+        try:
+            ratio = float(opts["ratio"])
+        except ValueError:
+            sys.exit("%s:%d: invalid ktq_hpack ratio=%r (expected float)" % (recipe, no, opts["ratio"]))
+        if ratio != 0.0 and not (0.0 < ratio <= 1.0):
+            sys.exit("%s:%d: invalid ktq_hpack ratio=%r (expected 0 or in (0, 1])" % (recipe, no, opts["ratio"]))
+
+
 def validate_recipe_file(path):
-    """Parse and statically validate syntax, quantizers, and ktqi options in a recipe file."""
+    """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack options in a recipe file."""
     rules = parse_recipe(path)
     for no, _pattern, quant, opts in rules:
         if quant not in KNOWN_QUANTIZERS:
             sys.exit("%s:%d: unknown quantizer %r" % (path, no, quant))
         if quant in KTQI_QUANTIZERS:
             validate_ktqi_opts(path, no, opts)
+        elif quant == "ktq_hpack":
+            validate_ktq_hpack_opts(path, no, opts)
     return rules
 
 
@@ -1099,7 +1135,9 @@ def main(argv):
         if quant in KTQI_QUANTIZERS:
             validate_ktqi_opts(recipe, no, opts)
             globs, names, taken, which = ktq_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
-        elif quant in ("rtn", "cast") or (quant == "gptq" and layout == "hy4"):
+        elif quant in ("rtn", "cast", "ktq_hpack") or (quant == "gptq" and layout == "hy4"):
+            if quant == "ktq_hpack":
+                validate_ktq_hpack_opts(recipe, no, opts)
             globs, names, taken, which = ckpt_globs(pattern, layout, mtp_layer), ckpt_names, taken_ckpt, "checkpoint"
         else:
             skipped_rules.append({"line": no, "pattern": pattern, "quant": quant})

@@ -127,6 +127,30 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 errs_r = validate_ci_configs.validate_recipe_file(non_canon)
                 self.assertTrue(any("rate=" in e for e in errs_r), (bad_rate, errs_r))
 
+            # ktq_hpack valid host-table rules pass; invalid payload/scale/group/ratio/unknown fail.
+            good_hp = Path(tmp) / "good_hpack.recipe"
+            good_hp.write_text(
+                "token_embd.weight ktq_hpack payload=i8 scale=bf16 group=0 ratio=0.80\n"
+                "blk.*.ple_ngram.weight ktq_hpack payload=fp8_e4m3 scale=f32 group=-1 ratio=0.85\n"
+                "blk.*.engram_table.weight ktq_hpack payload=bf16 ratio=0.75\n"
+                "token_embd.weight rtn codes=i8 block=1x* scale=bf16\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(validate_ci_configs.validate_recipe_file(good_hp), [])
+
+            bad_hp = Path(tmp) / "bad_hpack.recipe"
+            bad_hp.write_text(
+                "token_embd.weight ktq_hpack payload=i4 scale=f16 group=-1 ratio=1.5 bogus=1\n"
+                "blk.*.ple_ngram.weight ktq_hpack payload=bf16 group=32\n",
+                encoding="utf-8",
+            )
+            errs_hp = validate_ci_configs.validate_recipe_file(bad_hp)
+            self.assertTrue(any("unknown ktq_hpack option" in e for e in errs_hp), errs_hp)
+            self.assertTrue(any("payload=" in e for e in errs_hp), errs_hp)
+            self.assertTrue(any("scale=" in e for e in errs_hp), errs_hp)
+            self.assertTrue(any("ratio=" in e for e in errs_hp), errs_hp)
+            self.assertTrue(any("payload=bf16" in e for e in errs_hp), errs_hp)
+
     def test_release_notes_draft_lists_contributors(self) -> None:
         if shutil.which("git") is None or not (REPO_ROOT / ".git").exists():
             self.skipTest("git binary or .git metadata not available in minimal build environment")

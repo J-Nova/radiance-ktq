@@ -1977,6 +1977,35 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertEqual(data["recipes"][0]["ktqi_rules"], 1)
 
+    def test_ktq_hpack_recipe_validation_and_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "hpack_good.recipe"
+            good.write_text(
+                "token_embd.weight        ktq_hpack payload=i8 scale=bf16 group=0 ratio=0.80\n"
+                "blk.*.ple_ngram.weight   ktq_hpack payload=fp8_e4m3 scale=bf16 group=-1\n"
+                "blk.*.engram_table.weight ktq_hpack payload=bf16 ratio=0.75\n"
+                "blk.*.ffn_down.weight    ktqi src=lvl codebook=mad rate=4\n",
+                encoding="utf-8",
+            )
+            res = _run_cli("--validate-only", "--json", str(good))
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["recipes"][0]["rules"], 4)
+
+            for idx, line in enumerate((
+                "token_embd.weight ktq_hpack payload=bad\n",
+                "token_embd.weight ktq_hpack payload=i8 scale=f16\n",
+                "token_embd.weight ktq_hpack payload=i8 group=-1\n",
+                "token_embd.weight ktq_hpack payload=bf16 group=32\n",
+                "token_embd.weight ktq_hpack payload=i8 ratio=1.2\n",
+                "token_embd.weight ktq_hpack foo=bar\n",
+            )):
+                bad = Path(tmp) / f"hpack_bad_{idx}.recipe"
+                bad.write_text(line, encoding="utf-8")
+                res_b = _run_cli("--validate-only", str(bad))
+                self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {line}")
+
 
 if __name__ == "__main__":
     unittest.main()
