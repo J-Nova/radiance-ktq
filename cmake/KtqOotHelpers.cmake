@@ -4,7 +4,7 @@
 
 include_guard(GLOBAL)
 
-set(KTQ_RADIANCE_VERSION "2.10.0")
+set(KTQ_RADIANCE_VERSION "2.10.1")
 set(KTQ_RADIANCE_ABI 51)
 
 function(ktq_require_abi)

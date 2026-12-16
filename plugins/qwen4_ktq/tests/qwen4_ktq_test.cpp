@@ -1868,6 +1868,7 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         RadBuilder fb;
         fb.encs = { { "dflash.draft_head", rad_enc_plain(RAD_BF16) }, { "dflash.", w8h } };
         RadBuildCtx ctx = make_ctx(0, world, /*max_spec=*/7);
+        ctx.max_tok = 128;
         REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
 
         const auto& m = qwen4moe_ktq::g_model[0];
@@ -1895,6 +1896,10 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         CHECK(m.layers[0].mlp.sh_down.i8);
         CHECK(!m.layers[0].mlp.sh_gu_ktq);
         CHECK(!m.layers[0].mlp.sh_dn_ktq);
+        CHECK(m.layers[0].mlp.op_sh_gated != 0);
+        CHECK_EQ(m.layers[0].mlp.sh_gated_rows, (int64_t)64);
+        CHECK(m.df.op_gug[0] != 0);
+        CHECK(m.df.gated_rows_layer[0] > 0 && m.df.gated_rows_layer[0] <= 64);
         REQUIRE_EQ(m.ples.size(), (size_t)1);
         CHECK(m.ples[0].ple.key.i8);
         CHECK(m.ples[0].ple.value.i8);
@@ -1904,6 +1909,7 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         CHECK(has_op(fb, "attn_paged_gate_had_quant"));
         CHECK(has_op(fb, "gate_had_quant_i8g"));
         CHECK(has_op(fb, "gated_had_quant_i8g"));
+        CHECK(has_op(fb, "gemm_nt_q_gated"));
         CHECK(has_op(fb, "moe_ktq_gate_up"));
         CHECK(has_op(fb, "moe_ktq_down"));
         CHECK_EQ(count_op(fb, "ktqi_dense"), 0);
@@ -1946,10 +1952,49 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         b.ctx_lens = cl; b.cu_seqlens = cu; b.max_q_len = 8; b.max_ctx_len = 16;
         b.kv = kvs.data(); b.n_kv_groups = (int)kvs.size();
 
+        auto count_issued = [&](const RadCtx& c, const std::string& name) {
+            int n = 0;
+            for (const auto& i : c.issues) {
+                const RecOp* o = fb.op_of(i.op);
+                if (o && o->op == name) ++n;
+            }
+            return n;
+        };
+
         RadCtx rc_trunk{};
         rc_trunk.b = &fb; rc_trunk.rank = 0; rc_trunk.world = world; rc_trunk.slot_base = 0;
         qwen4moe_ktq::step(&rc_trunk, &b);
         CHECK(rc_trunk.step_fail.empty());
+        CHECK_EQ(count_issued(rc_trunk, "gemm_nt_q_gated"), (int)m.layers.size());
+        CHECK_EQ(count_issued(rc_trunk, "gated_had_quant_i8g"), 0);
+
+        /* Above 64 tokens, shared expert falls back from gemm_nt_q_gated to unfused pair. */
+        {
+            const int64_t P = 128;
+            std::vector<int32_t> ptids((size_t)P, 10), ppos((size_t)P), psl((size_t)P);
+            for (int64_t i = 0; i < P; ++i) { ppos[(size_t)i] = (int32_t)i; psl[(size_t)i] = (int32_t)i; }
+            int32_t pcu[2] = {0, (int32_t)P}, pused[1] = {(int32_t)P}, pcl[1] = {(int32_t)P};
+            int32_t pbt[16] = {};
+            std::vector<RadKVGroupBatch> pkvs = kvs;
+            for (auto& kb : pkvs) {
+                kb.block_table = pbt; kb.block_table_pitch = 16;
+                kb.slot_mapping = psl.data(); kb.seqused = pused;
+            }
+            RadBatch bp{};
+            bp.phase = RAD_PHASE_PREFILL;
+            bp.n_seq = 1; bp.n_tok = (int32_t)P; bp.n_out = 1;
+            bp.token_ids = ptids.data(); bp.positions = ppos.data();
+            bp.seq_ids = sids; bp.out_ids = oids;
+            bp.ctx_lens = pcl; bp.cu_seqlens = pcu;
+            bp.max_q_len = (int32_t)P; bp.max_ctx_len = (int32_t)P;
+            bp.kv = pkvs.data(); bp.n_kv_groups = (int)pkvs.size();
+            RadCtx rc_pre{};
+            rc_pre.b = &fb; rc_pre.rank = 0; rc_pre.world = world; rc_pre.slot_base = 0;
+            qwen4moe_ktq::step(&rc_pre, &bp);
+            CHECK(rc_pre.step_fail.empty());
+            CHECK_EQ(count_issued(rc_pre, "gemm_nt_q_gated"), 0);
+            CHECK_EQ(count_issued(rc_pre, "gated_had_quant_i8g"), (int)m.layers.size());
+        }
 
         RadBatch bc = b;
         bc.draft_pass = -1;
@@ -1965,6 +2010,8 @@ TEST(qwen4_hybrid_i8a8h_trunk_and_i8_head_tp1_tp2_tp4) {
         rc_q.b = &fb; rc_q.rank = 0; rc_q.world = world; rc_q.slot_base = 0;
         qwen4moe_ktq::step(&rc_q, &bq);
         CHECK(rc_q.step_fail.empty());
+        CHECK_EQ(count_issued(rc_q, "gemm_nt_q_gated"), (int)m.df.g.n_layer);
+        CHECK_EQ(count_issued(rc_q, "gated_had_quant_i8g"), 0);
     }
 
     /* 2. Split ssm_qkv / ssm_z hybrid i8a8h fallback at TP2 when ssm_inz is absent. */
@@ -3199,7 +3246,11 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
         CHECK(has_op(fb, "logit_rerank"));
         CHECK(has_op(fb, "row_topk"));
         CHECK(has_op(fb, "mtp_couple_propose"));
+        CHECK(m.mtp.mlp.op_gu_gated != 0);
+        CHECK(m.mtp.mlp.op_sh_gated != 0);
         CHECK(has_op(fb, "moe_gemm_q"));
+        CHECK(has_op(fb, "moe_gemm_q_gated"));
+        CHECK(has_op(fb, "gemm_nt_q_gated"));
         CHECK(has_op(fb, "moe_ktq_gate_up"));
         CHECK(find_b(fb, "mtp_couple_draws") != nullptr);
         CHECK(find_b(fb, "mtp_couple_state") != nullptr);
@@ -3279,16 +3330,25 @@ TEST(qwen4exp_mtp_260_q2_coupling_i8_tp1_tp2) {
         const RadCtx c_h = run_mtp(-1, 2, 1);
         CHECK_EQ(count_op(c_h, "logit_rerank"), 1);
         CHECK_EQ(count_op(c_h, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_h, "moe_gemm_q_gated"), 1);
+        CHECK_EQ(count_op(c_h, "gemm_nt_q_gated"), 1);
+        CHECK_EQ(count_op(c_h, "gated_had_quant_i8g"), 0);
         CHECK_EQ(count_op(c_h, "cast"), 2); /* op_dback + op_carry */
 
         const RadCtx c_r2 = run_mtp(2, 1, 1);
         CHECK_EQ(count_op(c_r2, "logit_rerank"), 1);
         CHECK_EQ(count_op(c_r2, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r2, "moe_gemm_q_gated"), 1);
+        CHECK_EQ(count_op(c_r2, "gemm_nt_q_gated"), 1);
+        CHECK_EQ(count_op(c_r2, "gated_had_quant_i8g"), 0);
         CHECK_EQ(count_op(c_r2, "cast"), 1); /* op_carry */
 
         const RadCtx c_r6 = run_mtp(6, 1, 1);
         CHECK_EQ(count_op(c_r6, "logit_rerank"), 1);
         CHECK_EQ(count_op(c_r6, "mtp_couple_propose"), 1);
+        CHECK_EQ(count_op(c_r6, "moe_gemm_q_gated"), 1);
+        CHECK_EQ(count_op(c_r6, "gemm_nt_q_gated"), 1);
+        CHECK_EQ(count_op(c_r6, "gated_had_quant_i8g"), 0);
         CHECK_EQ(count_op(c_r6, "cast"), 0); /* final round skips carry */
     }
 
