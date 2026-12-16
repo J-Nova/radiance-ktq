@@ -209,6 +209,7 @@ struct AttnGatedKTQ {
     rad_weight w_norm = 0, w_q_norm = 0, w_k_norm = 0;
     KtqDenseWeight wt_qg{}, wt_k{}, wt_v{}, wt_o{};
     KtqAq aq_in{}, aq_o{};   /* AQ: the norm for q / k / v, the gate's mul for o */
+    KtqI8In i8_in{}, i8_o{};   /* int8 groups (ktq_dense_op.h): q / k / v's pair from h, o's from the gated attention */
 
     rad_op op_norm = 0, op_qg = 0, op_kp = 0, op_vp = 0;
     rad_op op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
@@ -326,6 +327,7 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                                w.aq, w.x, 0, w_norm, 0));
     if (want_arn && (!aq_in.op || arn_aq)) op_arn = decl_ar_rmsnorm(b, g, w_norm, w.h, w.x, w.h);
     if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+    RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h, {&wt_qg, &wt_k, &wt_v}));
     op_qg = decl_ktq_proj(b, g.max_tok, qg_dim, g.n_embd, g.dtype, wt_qg, w.h, w.qg, &aq_in,
                            KtqAq::plane_of({&wt_qg, &wt_k, &wt_v}, &wt_qg));
     op_kp = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in,
@@ -427,6 +429,7 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     }
 
     RAD_ARCH_TRY(aq_o.declare(b, g.max_tok, q_dim, "mul", 0.0, 0.0, g.act_dtype, {&wt_o}, w.aq, w.attn, w.gate, 0, 0));
+    RAD_ARCH_TRY(i8_o.declare(b, nm.f("blk.%d.attn_o", l), g.max_tok, q_dim, w.attn, {&wt_o}));
     op_o = decl_ktq_proj(b, g.max_tok, g.n_embd, q_dim, g.dtype, wt_o, w.attn, w.h, &aq_o, 0);
 
     if (g.world > 1) {
@@ -465,6 +468,7 @@ inline void AttnGatedKTQ::store_kv(RadCtx* c, const RadBatch* batch, bool pend, 
         RAD_ISSUE_N(c, op_arn, T, brows(w.h, T), brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
     else
         aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
+    i8_in.issue(c, T);
     issue_ktq_proj(c, op_kp, T, wt_k, w.h, w.k, aqi);
     issue_ktq_proj(c, op_vp, T, wt_v, w.h, w.v, aqi);
     RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv,
@@ -496,6 +500,7 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
     } else {
         aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     }
+    i8_in.issue(c, T);
     issue_ktq_proj(c, op_qg, T, wt_qg, w.h, w.qg, aqi);
     issue_ktq_proj(c, op_kp, T, wt_k,  w.h, w.k, aqi);
     issue_ktq_proj(c, op_vp, T, wt_v,  w.h, w.v, aqi);
@@ -577,6 +582,7 @@ inline const KtqAq* AttnGatedKTQ::step_front(RadCtx* c, const RadBatch* batch, b
 
 inline void AttnGatedKTQ::step_back(RadCtx* c, const RadBatch* batch, int64_t T, const KtqAq* aqo, bool defer,
                                     bool skip_ar) const {
+    i8_o.issue(c, T);
     issue_ktq_proj(c, op_o, T, wt_o, w.attn, w.h, aqo);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
     /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the
@@ -611,6 +617,7 @@ inline void AttnGatedKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces
         if (!aqi)
             RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
                         brow_slice(w.h, r0, n, g.n_embd));
+        i8_in.issue_rows(c, r0, n);
         issue_ktq_proj_rows(c, op_qg, n, r0, wt_qg, w.h, g.n_embd, w.qg, qgw, aqi);
         issue_ktq_proj_rows(c, op_kp, n, r0, wt_k,  w.h, g.n_embd, w.k,  kvw, aqi);
         issue_ktq_proj_rows(c, op_vp, n, r0, wt_v,  w.h, g.n_embd, w.v,  kvw, aqi);
@@ -643,6 +650,7 @@ inline void AttnGatedKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces
                 RAD_ISSUE_N(c, op_gate, n, brow_slice(w.attn, r0, n, qw),
                             brow_slice(w.gate, r0, n, qw), brow_slice(w.attn, r0, n, qw));
         }
+        i8_o.issue_rows(c, r0, n);
         issue_ktq_proj_rows(c, op_o, n, r0, wt_o, w.attn, qw, w.h, g.n_embd, aqo);
         if (p == 0) pieces->hand(r0, n);
     }
