@@ -94,12 +94,14 @@
 #include "rad_quant.h"
 #include "rad_abi_layout.h"
 #include "ktq_decode.h"
+#include "ktq_hpack.h"
 #include "ktq_src.h"
 #include "ktqi_encoding.h"
 
 #include <cctype>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -1158,6 +1160,194 @@ int quantize_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, float
     return quantize_i(o, n_o, w, src, row0, rows, planes);
 }
 
+/* ------------------------------------------------------------------ ktq_hpack quantiser */
+const char kNameHpack[] = KTQ_HPACK_SCHEME;
+
+const RadQuantOption kOptionsHpack[] = {
+    { "payload", RAD_P_STR, "i8",
+      "packed host table payload: i8 (symmetric per-row/group int8), fp8_e4m3 (E4M3FN), or bf16 (lossless)" },
+    { "scale", RAD_P_STR, "bf16",
+      "scale plane dtype for i8 and fp8_e4m3 payloads: bf16 or f32 (ignored for bf16)" },
+    { "group", RAD_P_INT, "0",
+      "scale group along columns: 0 = per-row (cols), divisor of cols = per-group, -1 = global scalar (fp8_e4m3)" },
+    { "ratio", RAD_P_F64, "0",
+      "packed stream byte cap as fraction of raw payload in (0, 1]; 0 uses payload default (0.95 i8, 0.92 fp8, 0.78 bf16)" },
+};
+
+struct HpackOpts {
+    uint32_t payload = KTQ_HPACK_I8;
+    uint32_t scale_dt = RAD_BF16;
+    int64_t  group = 0;
+    double   ratio = 0.95;
+};
+
+int hpack_parse_opts(const RadParam* o, int n_o, const RadQuantWeight* w, HpackOpts* out) {
+    if (!w || w->rows <= 0 || w->cols <= 0) return RAD_E_SHAPE;
+    HpackOpts hp{};
+    const char* pay = rad_param_gets(o, n_o, "payload", "i8");
+    if (!pay || std::strcmp(pay, "i8") == 0) {
+        hp.payload = KTQ_HPACK_I8;
+        hp.ratio = 0.95;
+    } else if (std::strcmp(pay, "fp8_e4m3") == 0 || std::strcmp(pay, "fp8") == 0) {
+        hp.payload = KTQ_HPACK_F8E4M3;
+        hp.ratio = 0.92;
+    } else if (std::strcmp(pay, "bf16") == 0) {
+        hp.payload = KTQ_HPACK_BF16;
+        hp.ratio = 0.78;
+    } else {
+        say(w->name, std::string("ktq_hpack: unknown payload='") + pay + "' (use i8, fp8_e4m3, or bf16)");
+        return RAD_E_INVAL;
+    }
+
+    const char* sc = rad_param_gets(o, n_o, "scale", "bf16");
+    if (!sc || std::strcmp(sc, "bf16") == 0) hp.scale_dt = RAD_BF16;
+    else if (std::strcmp(sc, "f32") == 0) hp.scale_dt = RAD_F32;
+    else {
+        say(w->name, std::string("ktq_hpack: unknown scale='") + sc + "' (use bf16 or f32)");
+        return RAD_E_INVAL;
+    }
+
+    hp.group = rad_param_geti(o, n_o, "group", 0);
+    if (hp.payload == KTQ_HPACK_BF16) {
+        if (hp.group != 0) {
+            say(w->name, "ktq_hpack: group= must be 0 for lossless bf16 payload");
+            return RAD_E_INVAL;
+        }
+    } else if (hp.group < 0) {
+        if (hp.payload != KTQ_HPACK_F8E4M3 || hp.group != -1) {
+            say(w->name, "ktq_hpack: group=-1 (global scale) is supported only for payload=fp8_e4m3");
+            return RAD_E_INVAL;
+        }
+    } else if (hp.group > 0 && (w->cols % hp.group) != 0) {
+        say(w->name, "ktq_hpack: group= must divide cols evenly");
+        return RAD_E_SHAPE;
+    }
+
+    const double r = rad_param_getf(o, n_o, "ratio", 0.0);
+    if (r != 0.0) {
+        if (!(r > 0.0 && r <= 1.0)) {
+            say(w->name, "ktq_hpack: ratio= must lie in (0, 1]");
+            return RAD_E_INVAL;
+        }
+        hp.ratio = r;
+    } else if (hp.payload == KTQ_HPACK_I8 && hp.group > 0 && hp.group <= 64) {
+        hp.ratio = 1.0;
+    }
+    *out = hp;
+    return RAD_OK;
+}
+
+int64_t hpack_stream_cap(const RadQuantWeight* w, const HpackOpts& hp) {
+    const int64_t raw_rb = ktq_hpack_raw_row_bytes(hp.payload, w->cols);
+    const int64_t raw_tot = w->rows * raw_rb;
+    int64_t cap = (int64_t)std::ceil((double)raw_tot * hp.ratio);
+    if (cap < 64) cap = 64;
+    if (cap > raw_tot) cap = raw_tot;
+    return cap;
+}
+
+int hpack_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
+    if (!w || !out) return RAD_E_INVAL;
+    if (w->rows <= 1 || w->cols <= 0) return RAD_E_UNSUPPORTED;
+    HpackOpts hp;
+    const int rc = hpack_parse_opts(o, n_o, w, &hp);
+    if (rc != RAD_OK) return rc;
+    const int64_t cap = hpack_stream_cap(w, hp);
+    return ktq_hpack_encoding_make(w->rows, w->cols, hp.payload, hp.scale_dt, hp.group, cap, out);
+}
+
+int64_t hpack_row_block(const RadParam*, int, const RadQuantWeight*) { return 0; }
+
+int hpack_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
+                   int64_t row0, int64_t rows, void* const* planes) {
+    if (!w || !src || !planes) return RAD_E_INVAL;
+    if (row0 != 0 || rows != w->rows) return RAD_E_SHAPE;
+    HpackOpts hp;
+    const int prc = hpack_parse_opts(o, n_o, w, &hp);
+    if (prc != RAD_OK) return prc;
+    const int64_t cap = hpack_stream_cap(w, hp);
+    if (!planes[KTQ_HPACK_PLANE_HEADER] || !planes[KTQ_HPACK_PLANE_OFFSETS] ||
+        !planes[KTQ_HPACK_PLANE_STREAM])
+        return RAD_E_INVAL;
+    void* sc_plane = (hp.payload == KTQ_HPACK_BF16) ? nullptr : planes[KTQ_HPACK_PLANE_SCALE];
+    if (hp.payload != KTQ_HPACK_BF16 && !sc_plane) return RAD_E_INVAL;
+
+    int64_t used = 0;
+    const int rc = ktq_hpack_pack_f32(
+        src, w->rows, w->cols, hp.payload, hp.scale_dt, hp.group,
+        static_cast<uint8_t*>(planes[KTQ_HPACK_PLANE_HEADER]),
+        static_cast<uint64_t*>(planes[KTQ_HPACK_PLANE_OFFSETS]),
+        static_cast<uint8_t*>(planes[KTQ_HPACK_PLANE_STREAM]), cap, sc_plane, &used);
+    if (rc == RAD_E_NOMEM && used > cap) {
+        const double raw_tot = (double)w->rows * (double)ktq_hpack_raw_row_bytes(hp.payload, w->cols);
+        const double need_ratio = raw_tot > 0.0 ? (double)used / raw_tot : 1.0;
+        char msg[256];
+        std::snprintf(msg, sizeof msg,
+                      "ktq_hpack: packed stream needs %lld bytes (ratio=%.4f) > cap %lld bytes "
+                      "(ratio=%.4f); pass ratio=%.4f or 1.0",
+                      (long long)used, need_ratio, (long long)cap, hp.ratio,
+                      need_ratio > 1.0 ? 1.0 : need_ratio + 0.005);
+        say(w->name, msg);
+    }
+    return rc;
+}
+
+int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
+                 int64_t row0, int64_t rows, float* out) {
+    if (!e || !planes || !out) return RAD_E_INVAL;
+    int64_t enc_rows = 0, scap = 0, sbc = 0;
+    int has_sc = 0, gsc = 0;
+    uint32_t sdt = 0;
+    const int erc = ktq_hpack_encoding_read(e, &enc_rows, &scap, &has_sc, &sdt, &sbc, &gsc);
+    if (erc != RAD_OK) return erc;
+    if (!planes[KTQ_HPACK_PLANE_HEADER] || !planes[KTQ_HPACK_PLANE_OFFSETS] ||
+        !planes[KTQ_HPACK_PLANE_STREAM])
+        return RAD_E_INVAL;
+    if (has_sc && !planes[KTQ_HPACK_PLANE_SCALE]) return RAD_E_INVAL;
+
+    KtqHpackHeader hdr{};
+    const int hrc = ktq_hpack_header_read(
+        static_cast<const uint8_t*>(planes[KTQ_HPACK_PLANE_HEADER]), &hdr);
+    if (hrc != RAD_OK) return hrc;
+    if ((int64_t)hdr.rows != enc_rows) return RAD_E_SHAPE;
+    if (w && (w->rows != (int64_t)hdr.rows || w->cols != (int64_t)hdr.cols)) return RAD_E_SHAPE;
+    if (row0 < 0 || rows < 0 || rows > (int64_t)hdr.rows || row0 > (int64_t)hdr.rows - rows)
+        return RAD_E_SHAPE;
+    if (rows == 0) return RAD_OK;
+
+    KtqHpackDecLut dec{};
+    const int lrc = ktq_hpack_build_dec_lut(&hdr, &dec);
+    if (lrc != RAD_OK) return lrc;
+
+    const uint64_t* offsets = static_cast<const uint64_t*>(planes[KTQ_HPACK_PLANE_OFFSETS]);
+    const uint8_t* stream = static_cast<const uint8_t*>(planes[KTQ_HPACK_PLANE_STREAM]);
+    const uint8_t* sc_base = has_sc ? static_cast<const uint8_t*>(planes[KTQ_HPACK_PLANE_SCALE]) : nullptr;
+    const int64_t cols = (int64_t)hdr.cols;
+    const int64_t grp = (hdr.flags & KTQ_HPACK_FLAG_GLOBAL_SCALE)
+                            ? cols
+                            : (hdr.group > 0 ? (int64_t)hdr.group : cols);
+    const int64_t ng = gsc ? 1 : (cols / grp);
+    const int64_t sc_elem_bytes = (sdt == RAD_F32) ? 4 : 2;
+
+    for (int64_t i = 0; i < rows; ++i) {
+        const int64_t r = row0 + i;
+        const uint64_t raw0 = offsets[r];
+        const uint64_t raw1 = offsets[r + 1];
+        const uint64_t o0 = raw0 & KTQ_HPACK_ROW_OFF_MASK;
+        const uint64_t o1 = raw1 & KTQ_HPACK_ROW_OFF_MASK;
+        const int is_raw = (raw0 & KTQ_HPACK_ROW_RAW_FLAG) != 0;
+        if (o1 < o0 || o1 > (uint64_t)scap) return RAD_E_FORMAT;
+        const void* row_sc = nullptr;
+        if (has_sc) {
+            row_sc = gsc ? sc_base : (sc_base + r * ng * sc_elem_bytes);
+        }
+        const int drc = ktq_hpack_decode_row_to_f32(&dec, stream + o0, (size_t)(o1 - o0), is_raw,
+                                                    row_sc, sdt, 1.0f, out + i * cols);
+        if (drc != RAD_OK) return drc;
+    }
+    return RAD_OK;
+}
+
 const RadQuantizerInfo kQuant[] = {
     {
         kNameI,
@@ -1172,6 +1362,13 @@ const RadQuantizerInfo kQuant[] = {
         "into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
         kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
         encoding_legacy_i, row_block, quantize_legacy_i, decode_i,
+    },
+    {
+        kNameHpack,
+        "quantises and losslessly Huffman-packs host lookup tables per row (i8/fp8_e4m3 + scale or "
+        "bit-exact bf16) into the ktq_hpack encoding served by embed_lookup_packed",
+        kOptionsHpack, (int)(sizeof kOptionsHpack / sizeof kOptionsHpack[0]),
+        hpack_encoding, hpack_row_block, hpack_quantize, hpack_decode,
     },
 };
 

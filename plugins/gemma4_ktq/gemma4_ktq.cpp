@@ -28,6 +28,7 @@
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
 #include "ktq_dense_op.h"     /* common/ktq_arch: dense KTQ projection helpers */
+#include "ktq_host_table.h"   /* common/ktq_arch: int8 per-row and ktq_hpack host tables */
 #include "ktq_kernel_opts.h"  /* common/ktq_arch: per-model kernel options (int8_verify) */
 #include "ktqi_moe_abi.h"     /* common/ktqimport: routed-expert ops contract (moe_ktq_*) */
 #include "ktqi_moe_bank.h"  /* common/ktq_arch: shared KTQ routed expert bank */
@@ -1840,24 +1841,34 @@ struct G4Junction {
 struct G4TokTable {
     int        bits = 0;                 /* > 0: tq, with codes of this many bits */
     int        m = 0, cb = 0, r16 = 0;   /* m > 0: ktqi at rate m / 16; `w` is its record */
+    rad::ktq::KtqHostTable host{};       /* active(): planes or ktq_hpack host table */
     int64_t    width = 0;                /* a row's values */
     rad_weight w = 0, w_scale = 0, w_table = 0, w_suh = 0, w_svh = 0;
 
-    bool quantised() const { return bits > 0 || m > 0; }
-    const char* form() const { return bits ? "tq (embed_tq)" : m ? "ktqi (embed_ktqi)" : "bf16"; }
+    bool quantised() const { return bits > 0 || m > 0 || host.active(); }
+    const char* form() const {
+        if (host.active()) return host.form();
+        return bits ? "tq (embed_tq)" : m ? "ktqi (embed_ktqi)" : "bf16";
+    }
     /* `stem` names the weight (`<stem>.weight`, the planes `<stem>.codes` ...), `width` a row. */
     int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* stem, int64_t width);
     /* The gather of a quantised table into x [rows, width], unscaled, and its issue; for bf16
-     * each caller keeps its own embed_lookup, with its `mult`. */
-    rad_op gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x) const;
-    void   issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_buf x) const;
+     * each caller keeps its own embed_lookup, with its `mult`. For host tables (`host.active()`),
+     * stages into a RAD_DOMAIN_HOST buffer (`b_host_out`) and emits a device copy (`op_copy_out`). */
+    rad_op gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x,
+                  const char* host_buf_name = nullptr, rad_buf* b_host_out = nullptr,
+                  rad_op* op_copy_out = nullptr) const;
+    void   issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_buf x,
+                 rad_buf b_host = 0, rad_op op_copy = 0) const;
 };
 
 int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* stem, int64_t wd) {
     width = wd;
+    host = rad::ktq::KtqHostTable{};
     const char* src = nm.f("%s.weight", stem);
     RadEncoding te{};
     const bool known = weight_enc(b, src, &te);
+    bool is_host = false;
     if (known && rad_enc_is(&te, "affine") && rad_enc_find(&te, "table") >= 0 &&
         rad_enc_fwht(&te) == 128) {
         const int ic = rad_enc_find(&te, "codes");
@@ -1886,19 +1897,29 @@ int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* ste
             m = 0;
             return RAD_E_FORMAT;
         }
+    } else if (known && rad::ktq::KtqHostTable::probe(te, g.n_vocab_all, width)) {
+        is_host = true;
     } else if (known && !(rad_enc_is(&te, "plain") && te.n_planes == 1 &&
                           te.plane[0].dtype == RAD_BF16)) {
         char en[256];
         rad_enc_format(&te, en, sizeof en);
         fprintf(stderr, "radiance: gemma4_ktq: %s is %s; token tables must be bf16, "
-                        "fwht128 table-quantised, or ktqi: refused at load\n", stem, en);
+                        "fwht128 table-quantised, ktqi, affine planes, or ktq_hpack: "
+                        "refused at load\n", stem, en);
         return RAD_E_DTYPE;
     }
     /* Both gathers write bf16 rows, and the stream they start is the model's dtype. */
-    if (quantised() && (g.act_dtype != RAD_BF16 || std::strcmp(g.dtype, "bf16") != 0)) {
+    if ((bits > 0 || m > 0 || is_host) &&
+        (g.act_dtype != RAD_BF16 || std::strcmp(g.dtype, "bf16") != 0)) {
         fprintf(stderr, "radiance: gemma4_ktq: %s: a %s table writes bf16 rows; this "
-                        "deployment runs in %s: refused at load\n", stem, form(), g.dtype);
+                        "deployment runs in %s: refused at load\n", stem,
+                is_host ? "host" : form(), g.dtype);
         return RAD_E_UNSUPPORTED;
+    }
+    if (is_host) {
+        RAD_ARCH_TRY(host.declare_weights(b, nm, src, stem, g.n_vocab_all, width, te));
+        w = host.w0;
+        return RAD_OK;
     }
     if (bits) {
         char cdt[4];
@@ -1927,7 +1948,23 @@ int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* ste
     return w ? RAD_OK : RAD_E_INVAL;
 }
 
-rad_op G4TokTable::gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x) const {
+rad_op G4TokTable::gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x,
+                          const char* host_buf_name, rad_buf* b_host_out,
+                          rad_op* op_copy_out) const {
+    if (b_host_out) *b_host_out = 0;
+    if (op_copy_out) *op_copy_out = 0;
+    if (host.active()) {
+        if (!b_host_out || !op_copy_out) return 0;
+        rad_buf bh = decl_b(b, host_buf_name ? host_buf_name : "tok_host", g.act_dtype,
+                            {rows, width}, RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
+        if (!bh) return 0;
+        const rad_op og = host.declare_op(b, rows, g.dtype, 1.0, 0, bh);
+        const rad_op oc = cast_op(b, rows, width, g.dtype, g.dtype, bh, x);
+        if (!og || !oc) return 0;
+        *b_host_out = bh;
+        *op_copy_out = oc;
+        return og;
+    }
     if (bits) {
         const rad_weight wt[3] = { w, w_scale, w_table };
         return rw(b, RAD_OP(b, "embed_tq",
@@ -1948,8 +1985,12 @@ rad_op G4TokTable::gather(RadBuilder* b, const Geom& g, int64_t rows, rad_buf x)
     return 0;
 }
 
-void G4TokTable::issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_buf x) const {
-    if (bits)
+void G4TokTable::issue(RadCtx* c, rad_op op, const int32_t* ids, int64_t n, rad_buf x,
+                       rad_buf b_host, rad_op op_copy) const {
+    if (host.active()) {
+        host.issue(c, op, n, praw(ids, RAD_I32, n), brows(b_host, n));
+        RAD_ISSUE_N(c, op_copy, n, brows(b_host, n), brows(x, n));
+    } else if (bits)
         RAD_ISSUE_N(c, op, n, praw(ids, RAD_I32, n), RAD_W(w), RAD_W(w_scale), RAD_W(w_table),
                     brows(x, n));
     else if (m)
@@ -2062,6 +2103,8 @@ struct Gemma4Head {
     rad_weight w_tok = 0, w_norm = 0, w_lm = 0;
     rad::ktq::KtqDenseWeight wt_lm{};
     G4TokTable   tok{};   /* the trunk's; w_tok is its weight, or a quantised one's first plane */
+    rad_buf      b_e_host = 0;
+    rad_op       op_embed_copy = 0;
     G4EmbedScale esc{};   /* after a quantised table's gather */
     G4Linear   ln_pre{}, ln_post{};
     rad_op op_hsrc = 0, op_hcopy = 0, op_embed = 0, op_embed_ar = 0, op_ecopy = 0, op_norm = 0,
@@ -2211,7 +2254,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
                   {b_hn}, {b_c});
     /* A quantised table: every rank gathers whole rows (G4TokTable), so there is nothing to sum. */
     if (tok.quantised()) {
-        op_embed = tok.gather(b, g, rows, b_e);
+        op_embed = tok.gather(b, g, rows, b_e, nm.f("mtp_e_host"), &b_e_host, &op_embed_copy);
         RAD_ARCH_TRY(esc.declare(b, nm, "mtp_escale", g, rows, b_e, g.n_embd,
                                  gemma4::embed_scale(g.n_embd)));
     } else {
@@ -2544,7 +2587,7 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_hcopy, T, brows(b_hn, T), bcol(b_c, n_trunk, n_trunk, T));
     }
     if (tok.quantised()) {
-        tok.issue(c, op_embed, batch->token_ids, T, b_e);
+        tok.issue(c, op_embed, batch->token_ids, T, b_e, b_e_host, op_embed_copy);
         esc.step(c, b_e, T);
     } else {
         RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(b_e, T));
@@ -3224,6 +3267,8 @@ struct Model {
      * rank 0 scales, every other rank writes zeros over its rows (op_embed_zero), and the
      * all-reduce stays. */
     G4TokTable   tok{};
+    rad_buf      b_x_host = 0;
+    rad_op       op_embed_copy = 0;
     G4EmbedScale esc{};
     rad_op       op_embed_zero = 0;
 
@@ -3238,6 +3283,8 @@ struct Model {
     /* The per-layer table as G4TokTable reads it (w_ple_tok is its weight, or a quantised one's
      * first plane); a quantised one is scaled by ple_esc and needs no op_ple_ar. */
     G4TokTable   ple{};
+    rad_buf      b_ple_host = 0;
+    rad_op       op_ple_copy = 0;
     G4EmbedScale ple_esc{};
     G4Linear   ln_ple_proj{};
     rad_buf    b_ple = 0, b_ple_tok = 0, b_pg = 0;
@@ -3994,7 +4041,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             RAD_WEIGHTS(m.w_tok)),
                            {}, {m.b_x});
         } else {
-            m.op_embed = m.tok.gather(b, g, g.max_tok, m.b_x);
+            m.op_embed = m.tok.gather(b, g, g.max_tok, m.b_x, nm.f("x_host"), &m.b_x_host,
+                                      &m.op_embed_copy);
             if (g.rank == 0)
                 RAD_ARCH_TRY(m.esc.declare(b, nm, "embed_scale", g, g.max_tok, m.b_x, g.n_embd,
                                            gemma4::embed_scale(g.n_embd)));
@@ -4084,7 +4132,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_pg      = decl_b(b, nm.f("ple_gate"), g.act_dtype, {g.max_tok, m.n_ple});
         if (!m.w_ple_tok || !m.w_ple_norm || !m.b_ple || !m.b_ple_tok || !m.b_pg) return RAD_E_INVAL;
         if (m.ple.quantised()) {
-            m.op_ple_tok = m.ple.gather(b, g, g.max_tok, m.b_ple_tok);
+            m.op_ple_tok = m.ple.gather(b, g, g.max_tok, m.b_ple_tok, nm.f("ple_tok_host"),
+                                        &m.b_ple_host, &m.op_ple_copy);
             RAD_ARCH_TRY(m.ple_esc.declare(b, nm, "ple_scale", g, g.max_tok, m.b_ple_tok, P,
                                            ple_scale));
         } else {
@@ -5181,7 +5230,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
                       brows(m.b_x, T));
         } else {
-            m.tok.issue(c, m.op_embed, batch->token_ids, T, m.b_x);
+            m.tok.issue(c, m.op_embed, batch->token_ids, T, m.b_x, m.b_x_host, m.op_embed_copy);
             if (m.op_embed_zero)
                 RAD_ISSUE_N(c, m.op_embed_zero, T, brows(m.b_x, T));
             else
@@ -5197,7 +5246,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
         if (m.n_ple > 0) {
             if (m.ple.quantised()) {
-                m.ple.issue(c, m.op_ple_tok, batch->token_ids, T, m.b_ple_tok);
+                m.ple.issue(c, m.op_ple_tok, batch->token_ids, T, m.b_ple_tok, m.b_ple_host,
+                            m.op_ple_copy);
                 m.ple_esc.step(c, m.b_ple_tok, T);
             } else {
                 RAD_ISSUE(c, m.op_ple_tok, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_ple_tok),

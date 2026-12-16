@@ -49,6 +49,7 @@
 
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
+#include "ktq_host_table.h"
 #include "ktqi_rerank.h"
 #include "rad_block_attn_qsa_ktq.h"
 #include "rad_block_gdn_hc_ktq.h"
@@ -299,6 +300,8 @@ struct Model {
     rad_kvgroup kv_draft    = 0;
 
     rad_weight      w_tok = 0;
+    KtqHostTable    tok_host{};
+    rad_buf         b_x_host = 0;
     KtqDenseWeight  wt_lm_head{};
     uint32_t        lm_head_dtype = RAD_BF16;
 
@@ -362,7 +365,7 @@ struct Model {
     rad_op                     op_pipe_pack = 0;
     rad_op                     op_pipe_unpack_tap = 0;
 
-    rad_op  op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
+    rad_op  op_embed = 0, op_embed_copy = 0, op_embed_zero = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op  op_gather_h = 0, op_gather = 0, op_logits = 0;
     rad_op  op_logits_span = 0, op_logits_gather = 0;
     int64_t head_span_rows = 0;
@@ -554,6 +557,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
         }
     }
 
+    m.df.emb_host = m.tok_host;
     if ((m.df.w_lm || m.df.op_rr_ext) && m.df.top_w < dc.sel_topk) return RAD_E_INVAL;
     const int64_t tw = (m.df.w_lm || m.df.op_rr_ext) ? m.df.top_w : dc.sel_topk;
     dw.cand   = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
@@ -1624,11 +1628,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const char* lm_src = tied ? "model.language_model.embed_tokens.weight" : "lm_head.weight";
     if (need_tok) {
         RAD_ARCH_TRY(map_copy(b, "token_embd.weight", "model.language_model.embed_tokens.weight"));
-        m.w_tok = decl_w(b, "token_embd.weight", RAD_BF16, {g.n_vocab, g.n_embd},
-                         RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-        if (!m.w_tok) return RAD_E_INVAL;
-        if (g.world > 1)
-            RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_tok, g.vocab_off, g.vocab_off + g.n_vocab));
+        RadEncoding te{};
+        const bool known = weight_enc(b, "token_embd.weight", &te);
+        if (known && KtqHostTable::probe(te, g.n_vocab_all, g.n_embd)) {
+            RAD_ARCH_TRY(m.tok_host.declare_weights(
+                b, nm, "token_embd.weight", "token_embd", g.n_vocab_all, g.n_embd, te));
+            m.w_tok = m.tok_host.w0;
+        } else {
+            m.w_tok = decl_w(b, "token_embd.weight", RAD_BF16, {g.n_vocab, g.n_embd},
+                             RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            if (!m.w_tok) return RAD_E_INVAL;
+            if (g.world > 1)
+                RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_tok, g.vocab_off, g.vocab_off + g.n_vocab));
+        }
     }
 
     if (m.pipe.is_last_stage()) {
@@ -1914,15 +1926,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- Embed + HyperConn stream entry (stage 0) or PP unpack ops (stage 1). */
     if (m.pipe.is_first_stage()) {
-        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                      RAD_INT("vocab_offset", g.vocab_off)),
-                           RAD_WEIGHTS(m.w_tok)),
-                        {}, {m.a_x.x});
+        if (m.tok_host.active()) {
+            m.b_x_host = decl_b(b, nm.f("x_host"), g.act_dtype, {T, g.n_embd}, RAD_BUF_TRANSIENT,
+                                RAD_DOMAIN_HOST);
+            if (!m.b_x_host) return RAD_E_INVAL;
+            m.op_embed = m.tok_host.declare_op(b, T, g.dtype, 1.0, 0, m.b_x_host);
+            m.op_embed_copy = cast_op(b, T, g.n_embd, g.dtype, g.dtype, m.b_x_host, m.a_x.x);
+            if (!m.op_embed || !m.op_embed_copy) return RAD_E_INVAL;
+        } else {
+            m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                          RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                          RAD_INT("vocab_offset", g.vocab_off)),
+                               RAD_WEIGHTS(m.w_tok)),
+                            {}, {m.a_x.x});
+        }
         if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
-        if (g.world > 1)
+        if (g.world > 1 && (!m.tok_host.active() || m.media)) {
+            if (m.tok_host.active() && g.rank > 0) {
+                m.op_embed_zero = rw(b, RAD_OP(b, "fill",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
+                                                    RAD_STR("dtype", g.dtype), RAD_F64("value", 0.0)),
+                                         RAD_NOWEIGHTS),
+                                     {}, {m.a_x.x});
+                if (!m.op_embed_zero) return RAD_E_INVAL;
+            }
             m.op_embed_ar = decl_all_reduce_exact(b, g, m.a_x.x, g.n_embd, T, g.dtype);
+        }
         RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
     } else if (m.n_stage0_taps > 0) {
         m.op_pipe_pack = rw(b, RAD_OP(b, "cast",
@@ -2754,11 +2784,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.mtp.media = m.media;
 #if QWEN4_KTQ_DENSE
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, ml, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
-                                   m.w_tok, &m.wt_lm_head, m.hccfg, g.max_spec, tw, ts));
+                                   m.w_tok, &m.wt_lm_head, m.hccfg, g.max_spec, tw, ts,
+                                   m.tok_host.active() ? &m.tok_host : nullptr));
 #else
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, ml, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, &m.wt_lm_head, m.hccfg, mtp_moecfg, g.max_spec, tw,
-                                   ts));
+                                   ts, m.tok_host.active() ? &m.tok_host : nullptr));
 #endif
         if (m.op_rope_cs && rad_op_writes(b, m.mtp.op_gather, &m.b_rope_cs, 1) < 0)
             return RAD_E_INVAL;
@@ -2841,7 +2872,7 @@ static bool pipelined(const Model& m, int64_t T) {
 #if !QWEN4_KTQ_DENSE
     if (m.moecfg.calib) return false;
 #endif
-    if (m.pipe.is_first_stage() && !m.op_embed_ar) return false;
+    if (m.pipe.is_first_stage() && !m.tok_host.active() && !m.op_embed_ar) return false;
     bool any_owned = false;
     for (const Layer& l : m.layers) {
         if (!l.owned) continue;
@@ -2987,11 +3018,31 @@ static bool step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     }
 
     if (m.pipe.is_first_stage()) {
-        RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
-                    brows(m.a_x.x, T));
-        if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
-        on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
-        wait1();
+        if (m.tok_host.active()) {
+            const bool mm_active = m.media && m.mrows.op && batch->n_mm_rows > 0;
+            if (m.op_embed_zero && mm_active) {
+                RAD_ISSUE_N(c, m.op_embed_zero, T, brows(m.a_x.x, T));
+            } else {
+                m.tok_host.issue(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T),
+                                 brows(m.b_x_host, T));
+                RAD_ISSUE_N(c, m.op_embed_copy, T, brows(m.b_x_host, T), brows(m.a_x.x, T));
+            }
+            if (mm_active) {
+                m.mrows.step(c, batch, m.a_x.x, T);
+                if (m.op_embed_ar) {
+                    on1(true, [&] {
+                        RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+                    });
+                    wait1();
+                }
+            }
+        } else {
+            RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
+                        brows(m.a_x.x, T));
+            if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
+            on1(true, [&] { RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE); });
+            wait1();
+        }
 #if !QWEN4_KTQ_DENSE
         for (const PleEntry& pe : m.ples) pe.ple.ids(c, batch);
 #endif
@@ -3269,11 +3320,27 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (!step_pipelined(c, batch, m, pcu)) return;
     } else {
     if (m.pipe.is_first_stage()) {
-        RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
-                    brows(m.a_x.x, T));
-        if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
-        if (m.op_embed_ar)
-            RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+        if (m.tok_host.active()) {
+            const bool mm_active = m.media && m.mrows.op && batch->n_mm_rows > 0;
+            if (m.op_embed_zero && mm_active) {
+                RAD_ISSUE_N(c, m.op_embed_zero, T, brows(m.a_x.x, T));
+            } else {
+                m.tok_host.issue(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T),
+                                 brows(m.b_x_host, T));
+                RAD_ISSUE_N(c, m.op_embed_copy, T, brows(m.b_x_host, T), brows(m.a_x.x, T));
+            }
+            if (mm_active) {
+                m.mrows.step(c, batch, m.a_x.x, T);
+                if (m.op_embed_ar)
+                    RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+            }
+        } else {
+            RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
+                        brows(m.a_x.x, T));
+            if (m.media) m.mrows.step(c, batch, m.a_x.x, T);
+            if (m.op_embed_ar)
+                RAD_ISSUE_N(c, m.op_embed_ar, T * g.n_embd, brows(m.a_x.x, T), RAD_NONE);
+        }
         m.enter.step(c, T);
     } else {
         if (!m.relay) {

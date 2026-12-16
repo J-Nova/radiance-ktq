@@ -4836,6 +4836,51 @@ void test_mainline_sync_and_p0_fixes() {
     printf("  -> OK (draft_head_off, TP2 MTP r16 span, cvec_row_gates, TP2 step_pipelined T=1024)\n");
 }
 
+void test_host_tables_i8_per_row_and_hpack() {
+    printf("[TEST] Issue #326 host tables (i8 per-row block=1x* and ktq_hpack) on TP1 & TP2...\n");
+    auto n_op = [](const RadBuilder& b, const char* op) {
+        int c = 0;
+        for (const auto& o : b.ops) if (o.op == op) ++c;
+        return c;
+    };
+    RadModelMeta m = make_qwen35_meta(4);
+    m.n_layers = 4;
+
+    /* 1. affine i8 per-row (block=1x*, block[1]==0) -> embed_lookup_planes + host copy, no AR */
+    for (int world : { 1, 2 }) {
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        b.encs.push_back({ "token_embd.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 0) });
+        RadBuildCtx ctx = make_ctx(0, world, 128, 262144);
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(n_op(b, "embed_lookup_planes") == 1);
+        assert(n_op(b, "embed_lookup") == 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen35_ktq::step, { k.get() }, 0, world);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+    }
+
+    /* 2. ktq_hpack -> embed_lookup_packed + host copy, no AR */
+    RadEncoding hp{};
+    assert(ktq_hpack_encoding_make(m.n_vocab, m.n_embd, KTQ_HPACK_I8, RAD_BF16, 0,
+                                   m.n_vocab * m.n_embd, &hp) == RAD_OK);
+    for (int world : { 1, 2 }) {
+        reg_all_ktqi(m);
+        RadBuilder b{};
+        b.encs.push_back({ "token_embd.weight", hp });
+        RadBuildCtx ctx = make_ctx(0, world, 128, 262144);
+        assert(qwen35_ktq::declare(&b, &m, &ctx) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(n_op(b, "embed_lookup_packed") == 1);
+        assert(n_op(b, "embed_lookup") == 0);
+        const auto k = kit(b, { 1 }, {});
+        const auto v = run_passes(b, qwen35_ktq::step, { k.get() }, 0, world);
+        assert(steps_ok(v) && report_lint(lint_step(b, view(v))) == 0);
+    }
+    printf("  -> OK\n");
+}
+
 int main() {
     qwen35_ktq::fv_test_off() = true;   /* the tests below count the step's issues with every row through
                                                   * the last layer; test_fv has FV-A3 on */
@@ -4866,6 +4911,7 @@ int main() {
     test_mtp_draft_coupling();
     test_m6_hardening_and_perf();
     test_mainline_sync_and_p0_fixes();
+    test_host_tables_i8_per_row_and_hpack();
     qwen35_ktq::fv_test_off() = false;
     test_fv();
     printf("ALL TESTS PASSED.\n");

@@ -399,7 +399,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* A trellis token table: the drafter embeds its block (the anchor and the mask tokens) through
      * embed_ktqi, the rows the trunk's own embedding gives, decoded exactly from the stored record -- the mask token's
      * row too, so no bf16 row is kept beside the trellis. */
-    if (m.embed.tok_m) {
+    if (m.embed.host_table.active()) {
+        m.df.emb_host = m.embed.host_table;
+    } else if (m.embed.tok_m) {
         const rad_op o = KtqEmbed::decl_ktqi(b, m.g, qr, dw.x, m.embed.w_tok, m.embed.w_suh,
                                                m.embed.w_svh, m.embed.tok_m, m.embed.tok_cb,
                                                m.embed.tok_r16);
@@ -1106,15 +1108,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * values> group=128 scale=bf16 transform=fwht128 rule=search`) for embed_tq, which every rank reads whole
      * (so it is declared at the full n_vocab_all, not the rank's vocab shard). */
     int tok_bits = 0, tok_m = 0, tok_cb = 0, tok_r16 = 0;
+    KtqHostTable tok_host{};
     rad_weight w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_tok_suh = 0, w_tok_svh = 0;
     {
         RadEncoding te{};
-        if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, "affine") &&
+        const bool known = weight_enc(b, nm.f("token_embd.weight"), &te);
+        if (known && rad_enc_is(&te, "affine") &&
             rad_enc_find(&te, "table") >= 0 && rad_enc_fwht(&te) == 128) {
             const int ic = rad_enc_find(&te, "codes");
             tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (tok_bits < 1 || tok_bits > 8) return RAD_E_DTYPE;
-        } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && ktqi_encoding_is(&te)) {
+        } else if (known && ktqi_encoding_is(&te)) {
             /* recipe: `token_embd.weight ktqi src=<the embedding's level> codebook=mad [rows=r16]` */
             int st = 0;
             int64_t er = 0, ec = 0;
@@ -1124,9 +1128,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "1/8 steps): refused at load\n", (long long)g.n_vocab_all, (long long)g.n_embd);
                 return RAD_E_FORMAT;
             }
+        } else if (known && KtqHostTable::probe(te, g.n_vocab_all, g.n_embd)) {
+            RAD_ARCH_TRY(tok_host.declare_weights(
+                b, nm, nm.f("token_embd.weight"), "token_embd", g.n_vocab_all, g.n_embd, te));
+            w_tok = tok_host.w0;
         }
     }
-    if (tok_bits) {
+    if (tok_host.active()) {
+        /* weights declared by tok_host.declare_weights above */
+    } else if (tok_bits) {
         const char* src = nm.f("token_embd.weight");
         char cdt[4];
         std::snprintf(cdt, sizeof cdt, "u%d", tok_bits);
@@ -1168,7 +1178,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_declare_logits(b, m.b_logits));
 
     RAD_ARCH_TRY(m.embed.declare(b, g, g.max_tok, m.b_x, w_tok, w_tok_scale, w_tok_table, tok_bits,
-                                 w_tok_suh, w_tok_svh, tok_m, tok_cb, tok_r16, m.media));
+                                 w_tok_suh, w_tok_svh, tok_m, tok_cb, tok_r16, m.media, 1.0,
+                                 tok_host.active() ? &tok_host : nullptr, nm.f("x_host")));
 
     /* ktq_fuse.h qk: the rope table and its fill, declared before the layers that read it; without a fill the
      * attention blocks keep their norm + rope + store chain. Its band is the fused prologue's (ktq_qk_rows). */
@@ -1527,6 +1538,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (df_kind == 2) {
             RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
         } else if (df_kind == 1) {
+            if (m.embed.host_table.active()) {
+                fprintf(stderr, QWEN35_KTQ_TAG ": DFlash (v1) does not support %s token_embd; "
+                                "use DFlash2 or MTP\n", m.embed.host_table.form());
+                return RAD_E_UNSUPPORTED;
+            }
             if (ctx->draft_coupling != 0) {
                 fprintf(stderr, QWEN35_KTQ_TAG ": --draft-coupling on is not supported with DFlash (v1); "
                                 "use DFlash2 or MTP, or disable --draft-coupling\n");
@@ -1631,7 +1647,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.media) RAD_ARCH_TRY(m.mrows_mtp.declare(b, g.max_tok, g.n_embd, m.mtp.w.e));
             RAD_ARCH_TRY(m.embed_mtp.declare(b, g, g.max_tok, m.mtp.w.e, m.embed.w_tok, 0, 0, 0,
                                              m.embed.w_suh, m.embed.w_svh, m.embed.tok_m,
-                                             m.embed.tok_cb, m.embed.tok_r16, m.media));
+                                             m.embed.tok_cb, m.embed.tok_r16, m.media, 1.0,
+                                             m.embed.host_table.active() ? &m.embed.host_table : nullptr,
+                                             nm.f("mtp_e_host")));
 
             /* serial drafter: max_spec dependent passes, each embedding the last one's proposal.
              * Coupled mode reads column 0 of didx (pitch 8); uncoupled proposes through the
