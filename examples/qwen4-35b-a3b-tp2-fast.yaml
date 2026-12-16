@@ -1,0 +1,55 @@
+# Qwen/Qwen4-35B-A3B KTQ-v1 on 2x RDNA 4 32 GiB -- Max-Speed / Fast TP2 Profile (1M context)
+# with unmodified stock Radiance v2.9.0+ / v2.10.0 and radiance-ktq (r0.6.12+).
+#
+# Ready-to-run max-speed companion to `examples/qwen4-35b-a3b-tp2.yaml` (lossless default).
+# Measured on 2x R9700 with v2 m464-mtp (BetterBench 0.6.1, temp=1.0, 6 passes/cat, c1..8 x 24):
+#   - 300 W: 404.5 t/s combined, 10.1 ms upd p99, 991.8 t/s @ c=8, 12,092 t/s PP 64k
+#   - 210 W: 378.5 t/s combined, 10.9 ms upd p99, 954.2 t/s @ c=8, 10,755 t/s PP 64k (-30% power)
+#
+# Run with E4M3 Hyper-Connections enabled:
+#   RADIANCE_HC_QUANT_E4M3=1 \
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/qwen4-35b-a3b-tp2-fast.yaml
+#
+# Measured quality tradeoffs vs lossless `examples/qwen4-35b-a3b-tp2.yaml`:
+#   - `prefill-span: 2` + `embedding-placement: vram`: zero KLD cost, +3-4% prefill, -14.5% embed lookup.
+#   - `state-cache-dtype: f16`: -17.4% GDN state update and half state VRAM (lossy vs f32).
+#   - `tp-wire: wht6`: compressed 6-bit Hadamard TP2 all-reduce wire.
+#   - `RADIANCE_HC_QUANT_E4M3=1` (env): +4-10% decode for +0.00078 nats eval160_v2 (-0.12 pp Top-1).
+#
+# Docker notes:
+#   - Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` for pinned host PLE RAM.
+#   - For strict lossless BF16 Hyper-Connections and f32 GDN state, use `examples/qwen4-35b-a3b-tp2.yaml`.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  qwen4-35b-a3b-ktq-fast:
+    model: /path/to/qwen4-35b-a3b-ktq-v1-m464-mtp.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    prefill-span: 2
+    max-model-len: 1048576
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    state-cache-dtype: f16
+    embedding-placement: vram
+    ngram-placement: ram
+    # Native 1207 MTP container (`-mtp.rad`, default, peak multi-user c=2..8 throughput):
+    num-speculative-tokens: 6
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-coupling: on
+    # For `-dflash2.rad` containers (e.g. DBlaze-FT), replace the 5 MTP lines above with:
+    # num-speculative-tokens: 7
+    # draft-coupling: on
+    # draft-short-from: 4
+    # draft-window: adaptive
+    # draft-verify: traversal
+    # draft-depth0: on

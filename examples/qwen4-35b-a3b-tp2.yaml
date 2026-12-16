@@ -7,11 +7,11 @@
 #
 # Max-speed / Turbo profile (+4-10% decode on 2x R9700: 404.5 t/s @ 300 W or 378.5 t/s @ 210 W
 # at temp=1.0, BetterBench 0.6.1 on v2 m464-mtp):
-#   1. Uncomment `tp-wire: wht6` (replacing `exact`) and `state-cache-dtype: f16` below.
-#   2. Pass `RADIANCE_HC_QUANT_E4M3=1` in the environment:
-#      RADIANCE_HC_QUANT_E4M3=1 \
-#      RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
-#        radiance --config examples/qwen4-35b-a3b-tp2.yaml
+#   Use the preconfigured `examples/qwen4-35b-a3b-tp2-fast.yaml` directly with
+#   `RADIANCE_HC_QUANT_E4M3=1`, or uncomment `tp-wire: wht6` and `state-cache-dtype: f16` below:
+#     RADIANCE_HC_QUANT_E4M3=1 \
+#     RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#       radiance --config examples/qwen4-35b-a3b-tp2-fast.yaml
 #   Measured tradeoffs vs lossless default:
 #     - `prefill-span: 2` + `embedding-placement: vram` (already ON below): zero KLD cost,
 #       +3-4% prefill and -14.5% embed lookup latency (~485 MiB/rank VRAM).
