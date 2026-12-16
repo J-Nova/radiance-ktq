@@ -238,15 +238,16 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
 
 }  // namespace
 
-enum { QS_Q = 0, QS_BK = 1, QS_BT = 2, QS_CU = 3, QS_NC = 4, QS_OUT = 5 };
+enum { QS_Q = 0, QS_BK = 1, QS_BT = 2, QS_CU = 3, QS_NC = 4, QS_OUT = 5, QS_POS = 6 };
 
 extern "C" int r4d_rad_qsa_score_h16(const RadArgs* a, RadStream stream) {
-    const RadTensor* q  = r4d_opt(a, QS_Q);
-    const RadTensor* bk = r4d_opt(a, QS_BK);
-    const RadTensor* bt = r4d_opt(a, QS_BT);
-    const RadTensor* cu = r4d_opt(a, QS_CU);
-    const RadTensor* nc = r4d_opt(a, QS_NC);
-    const RadTensor* o  = r4d_opt(a, QS_OUT);
+    const RadTensor* q   = r4d_opt(a, QS_Q);
+    const RadTensor* bk  = r4d_opt(a, QS_BK);
+    const RadTensor* bt  = r4d_opt(a, QS_BT);
+    const RadTensor* cu  = r4d_opt(a, QS_CU);
+    const RadTensor* nc  = r4d_opt(a, QS_NC);
+    const RadTensor* o   = r4d_opt(a, QS_OUT);
+    const RadTensor* pos = r4d_opt(a, QS_POS);
     if (!q || !bk || !bt || !cu || !nc || !o) return R4D_NO(RAD_E_INVAL);
     if (q->dtype != RAD_BF16 || bk->dtype != RAD_BF16 || o->dtype != RAD_F32 ||
         bt->dtype != RAD_I32 || cu->dtype != RAD_I32 || nc->dtype != RAD_I32)
@@ -256,6 +257,10 @@ extern "C" int r4d_rad_qsa_score_h16(const RadArgs* a, RadStream stream) {
     const long long heads = r4d_geti_or(a, "heads", 0);
     if (n <= 0 || heads <= 0) return R4D_NO(RAD_E_INVAL);
     const long long M  = o->shape[0];
+    if (pos) {
+        if (pos->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        if (r4d_numel(pos) < M) return R4D_NO(RAD_E_SHAPE);
+    }
     const long long nb = bt->shape[1] < o->shape[1] ? bt->shape[1] : o->shape[1];
     if (M < 1 || nb < 1) return R4D_NO(RAD_E_SHAPE);
     if (cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);

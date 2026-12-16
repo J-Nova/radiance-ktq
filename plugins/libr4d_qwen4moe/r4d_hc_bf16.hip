@@ -606,7 +606,7 @@ __device__ __forceinline__ void hc_up_mix_body(
             x[r * xrow + i] = f2bf(acc * inv_hc);
         }
     }
-    if (!q || !ctr) return;
+    if ((!q && !rq) || !ctr) return;
 
     const int nb = kUpTB / ipb;
     __threadfence();
@@ -630,13 +630,15 @@ __device__ __forceinline__ void hc_up_mix_body(
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = bf2f(xr[lane * 4 + j]);
-    float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    m = r4d_wave_max(m);
-    const float sc  = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
-    const float inv = 1.0f / sc;
-    if (lane == 0) qs[r * srow + base / kUpTB] = sc;
-    *(unsigned*)(q + r * qrow + base + lane * 4) =
-        (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+    if (q) {
+        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        m = r4d_wave_max(m);
+        const float sc  = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
+        const float inv = 1.0f / sc;
+        if (lane == 0) qs[r * srow + base / kUpTB] = sc;
+        *(unsigned*)(q + r * qrow + base + lane * 4) =
+            (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+    }
     if (rq) hc_rot_group<I8>(v, lane, rq + r * rqrow + base, rqs + r * rsrow + base / kUpTB);
 }
 
@@ -729,23 +731,25 @@ __device__ __forceinline__ void hc_mix_body(
         }
         s_x[tid] = acc;
     }
-    if (!q) return;
+    if (!q && !rq) return;
     __syncthreads();
-    float m = 0.0f;
-    for (int t = tid; t < kUpTB; t += kThreads) m = fmaxf(m, fabsf(nbf(s_x[t])));
-    m = r4d_wave_max(m);
-    if (lane == 0) s_amax[wave] = m;
-    __syncthreads();
-    float amax = 0.0f;
-    for (int k = 0; k < kWaves; ++k) amax = fmaxf(amax, s_amax[k]);
-    const float sc  = amax > 0.0f ? amax * (1.0f / q8_top<I8>()) : 1.0f;
-    const float inv = 1.0f / sc;
-    if (tid == 0) qs[r * srow + blockIdx.x] = sc;
-    if (tid < kUpTB / 4) {
-        const long c0 = i0 + (long)tid * 4;
-        float v[4];
-        for (int j = 0; j < 4; ++j) v[j] = (c0 + j) < n ? nbf(s_x[tid * 4 + j]) : 0.0f;
-        if (c0 < n) *(unsigned*)(q + r * qrow + c0) = (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+    if (q) {
+        float m = 0.0f;
+        for (int t = tid; t < kUpTB; t += kThreads) m = fmaxf(m, fabsf(nbf(s_x[t])));
+        m = r4d_wave_max(m);
+        if (lane == 0) s_amax[wave] = m;
+        __syncthreads();
+        float amax = 0.0f;
+        for (int k = 0; k < kWaves; ++k) amax = fmaxf(amax, s_amax[k]);
+        const float sc  = amax > 0.0f ? amax * (1.0f / q8_top<I8>()) : 1.0f;
+        const float inv = 1.0f / sc;
+        if (tid == 0) qs[r * srow + blockIdx.x] = sc;
+        if (tid < kUpTB / 4) {
+            const long c0 = i0 + (long)tid * 4;
+            float v[4];
+            for (int j = 0; j < 4; ++j) v[j] = (c0 + j) < n ? nbf(s_x[tid * 4 + j]) : 0.0f;
+            if (c0 < n) *(unsigned*)(q + r * qrow + c0) = (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+        }
     }
     if (rq && wave == 0) {
         float v[4];
@@ -1207,7 +1211,7 @@ __device__ __forceinline__ void hc_up_w_bf16_body(
         }
         *(uint32_t*)(x + (long)col * xrow + iw + 2 * hh) = f2bf2(acc[0], acc[1]);
     }
-    if (!q || !ctr) return;
+    if ((!q && !rq) || !ctr) return;
 
     const int nb = kUpTB / kHcBCh;
     __threadfence();
@@ -1224,13 +1228,15 @@ __device__ __forceinline__ void hc_up_w_bf16_body(
         float v[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) v[j] = bf2f(xr[lane * 4 + j]);
-        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        m = r4d_wave_max(m);
-        const float scq = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
-        const float inv = 1.0f / scq;
-        if (lane == 0) qs[(long)r * srow + base / kUpTB] = scq;
-        *(unsigned*)(q + (long)r * qrow + base + lane * 4) =
-            (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+        if (q) {
+            float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            m = r4d_wave_max(m);
+            const float scq = m > 0.0f ? m * (1.0f / q8_top<I8>()) : 1.0f;
+            const float inv = 1.0f / scq;
+            if (lane == 0) qs[(long)r * srow + base / kUpTB] = scq;
+            *(unsigned*)(q + (long)r * qrow + base + lane * 4) =
+                (unsigned)q8_pack4<I8>(v[0], v[1], v[2], v[3], inv);
+        }
         if (rq) hc_rot_group<I8>(v, lane, rq + (long)r * rqrow + base, rqs + (long)r * rsrow + base / kUpTB);
     }
     __syncthreads();
@@ -1723,7 +1729,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
         for (int c = 0; c < hc; ++c) a += bf2f(up_[c]) * bf2f(np_[c]);
         x[r * xrow + i0 + ii] = f2bf(a * inv_hc);
     }
-    if (!q || !ctr) return;
+    if ((!q && !rq) || !ctr) return;
 
     const int nb = kUpTB / ipb;
     __threadfence();
@@ -1757,6 +1763,7 @@ __device__ __forceinline__ void hc_up_mix_tiled_body(HC_UMT_PARAMS) {
             hc_rot_group<I8>(v[i], lane, rq + r * rqrow + gb, rqs + r * rsrow + gb / kUpTB);
         }
     }
+    if (!q) return;
 
     constexpr int kTPR  = RT == 48 ? kThreads / 64 : kThreads / RT;
     constexpr int kRuns = (kUpTB / 4) / kTPR;
@@ -2044,12 +2051,13 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
     if ((q != nullptr) != (qs != nullptr)) return R4D_NO(RAD_E_INVAL);
     if (q && q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
     if (q && !is_f32(qs)) return R4D_NO(RAD_E_DTYPE);
-    const bool i8 = q && q->dtype == RAD_I8;
-    if ((rq != nullptr) != (rqs != nullptr) || (rq && !q)) return R4D_NO(RAD_E_INVAL);
+    if ((rq != nullptr) != (rqs != nullptr)) return R4D_NO(RAD_E_INVAL);
     if (rq) {
-        if (rq->dtype != (i8 ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3)) return R4D_NO(RAD_E_DTYPE);
+        if (rq->dtype != RAD_F8E4M3 && rq->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+        if (q && rq->dtype != q->dtype) return R4D_NO(RAD_E_DTYPE);
         if (!is_f32(rqs)) return R4D_NO(RAD_E_DTYPE);
     }
+    const bool i8 = (q && q->dtype == RAD_I8) || (rq && rq->dtype == RAD_I8);
 
     const long long n  = r4d_geti_or(a, "n", 0);
     const long long hc = r4d_geti_or(a, "hc", 0);
@@ -2088,6 +2096,8 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
     }
     long long rqrow = 0, rsrow = 0;
     if (rq) {
+        const long long group = r4d_geti_or(a, "group", 0);
+        if (group != kFp8Grp) return R4D_NO(RAD_E_SHAPE);
         long long qrows = 0, srows = 0;
         rqrow = r4d_rows_pitch(rq, n, &qrows);
         rsrow = r4d_rows_pitch(rqs, n / kFp8Grp, &srows);
@@ -2155,7 +2165,7 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
         aw = !tiled && !hcg && (!inj || inj->data != injp->data) && x->data != h->data &&
              ipb_ > 0 && (kUpTB % ipb_) == 0 && (n % ipb_) == 0 &&
              ((rows + rg_ - 1) / rg_) * (n / kUpTB) <= (long long)kMaxMixCtr &&
-             (!q || mctr_all != nullptr);
+             (!(q || rq) || mctr_all != nullptr);
         if (!aw) {
             const unsigned wb = (unsigned)((n + kThreads - 1) / kThreads);
             const int rcw = chain
@@ -2219,7 +2229,7 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
         }
         if (emit_rc != RAD_OK) return emit_rc;
 
-        unsigned int* const qctr = q ? mctr_all : nullptr;
+        unsigned int* const qctr = (q || rq) ? mctr_all : nullptr;
 #define HC_UPWBF_E(RG_, I8_, CH_, LR_)                                                           \
         emit_rc = R4D_EMIT(s, (hc_up_w_bf16_kernel<RG_, I8_, CH_, LR_>),                         \
                            dim3((unsigned)(n / kHcBCh)), dim3(kThreads), 0,                      \
@@ -2287,7 +2297,7 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
                 (const float*)w->data, scale, (unsigned short*)x->data,
                 q ? (unsigned char*)q->data : nullptr, q ? (float*)qs->data : nullptr,
                 rq ? (unsigned char*)rq->data : nullptr, rq ? (float*)rqs->data : nullptr,
-                q ? mctr_all : nullptr, (long)rows, (long)n, (int)hc, (long)lr, (long)hrow,
+                (q || rq) ? mctr_all : nullptr, (long)rows, (long)n, (int)hc, (long)lr, (long)hrow,
                 (long)xrow, (long)qrow, (long)srow, (long)rqrow, (long)rsrow, wadd, s, chain, tnt);
         } else {
             emit_rc = hc_up_tiled_fallback_launch(rt, (const unsigned short*)up->data, dbuf, ubuf,
@@ -2329,14 +2339,14 @@ int hc_read_bf16_exec(const RadArgs* a, int base_opd, const RadTensor* h,
         const long long ipb   = (kUpRows % hc == 0) ? (kUpRows / hc) : 0;
         const long long slots = ((rows + hc_up_rg(rows, lr) - 1) / hc_up_rg(rows, lr)) * (n / kUpTB);
         fused = (ipb > 0) && (kUpTB % ipb == 0) && (n % ipb == 0) &&
-                (slots <= (long long)kMaxMixCtr) && (!q || mctr_all != nullptr);
+                (slots <= (long long)kMaxMixCtr) && (!(q || rq) || mctr_all != nullptr);
         if (fused) {
             emit_rc = hc_up_mix_launch(
                 (const unsigned short*)up->data, i8, dbuf,
                 aw ? ubuf : (const unsigned short*)h->data, (const float*)w->data, scale,
                 (unsigned short*)x->data, q ? (unsigned char*)q->data : nullptr,
                 q ? (float*)qs->data : nullptr, rq ? (unsigned char*)rq->data : nullptr,
-                rq ? (float*)rqs->data : nullptr, q ? mctr_all : nullptr, rows, n, (int)hc, lr,
+                rq ? (float*)rqs->data : nullptr, (q || rq) ? mctr_all : nullptr, rows, n, (int)hc, lr,
                 aw ? HN : hrow, xrow, qrow, srow, rqrow, rsrow, wadd, s,
                 aw ? (unsigned short*)h->data : nullptr, hrow, chain);
         } else if (aw) {

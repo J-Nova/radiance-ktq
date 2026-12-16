@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-DEFAULT_IMAGE = "stilldeadcode/radiance:2.9.0"
+DEFAULT_IMAGE = "stilldeadcode/radiance:2.10.0"
 DEFAULT_KERNELS = "libr4d,libavx,ktqi"
 
 _MOE_HDR_RE = re.compile(

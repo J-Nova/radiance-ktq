@@ -101,8 +101,8 @@ TEST(exports_match_abi_and_plugin_info) {
 
     const RadOpSchema* qs = find_schema("qsa_score");
     REQUIRE(qs != nullptr);
-    CHECK_EQ(qs->n_params, 6);
-    CHECK_EQ(qs->n_operands, 6);
+    CHECK_EQ(qs->n_params, 7);
+    CHECK_EQ(qs->n_operands, 7);
 
     /* Stock v2.9.0 ops must not be shadowed by libr4d_qwen4moe. */
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
@@ -195,6 +195,8 @@ TEST(opd_shapes_cover_all_ops) {
     CHECK_EQ(d.dtype, (uint32_t)RAD_F32);
     CHECK_EQ(d.shape[0], 4LL);
     CHECK_EQ(d.shape[1], 512LL);
+    CHECK_EQ(r4d_shape_qsa_score(p_qsa, 6, 6, &d), RAD_OK);
+    CHECK((d.flags & RAD_OPD_F_ABSENT) != 0);
 
     /* 2. TP1/TP2 HyperConn junctions */
     RadParam p_r[] = {

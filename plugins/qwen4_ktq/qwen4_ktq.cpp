@@ -717,12 +717,12 @@ static void issue_wread_slice(RadCtx* c_, const HyperConn& next, int64_t r0, int
                 RAD_W(next.w_norm), RAD_W(next.w_down), RAD_W(next.w_up), RAD_W(next.w_inj),
                 brow_slice(next.w.x.x, r0, rows, n),
                 brow_slice(next.w.inj, r0, rows, next.c.hc),
-                next.c.quant ? brow_slice(next.xrot ? next.pq
-                                          : next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
-                                          r0, rows, n) : RAD_NONE,
-                next.c.quant ? brow_slice(next.xrot ? next.ps
-                                          : next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
-                                          r0, rows, scale_groups(n)) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
+                                 r0, rows, n) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
+                                 r0, rows, scale_groups(n)) : RAD_NONE,
                 (next.c.rotate || next.xrot)
                     ? brow_slice(next.xrot ? next.w.x.q8 : next.w.rq, r0, rows, n) : RAD_NONE,
                 (next.c.rotate || next.xrot)
@@ -741,8 +741,6 @@ static void hc_read_tail_writes(const HyperConn& next, rad_buf* wr, int* n_wr) {
     add_wr(next.w.x.x);
     if (next.c.inject) add_wr(next.w.inj);
     if (next.xrot) {
-        add_wr(next.pq);
-        add_wr(next.ps);
         add_wr(next.w.x.q8);
         add_wr(next.w.x.s8);
     } else {
@@ -904,12 +902,12 @@ static void issue_hc_write_read(RadCtx* c_, rad_op op, int64_t rows, bool use_ar
                     next.c.inject ? RAD_W(next.w_inj) : RAD_NONE,
                     brow_slice(next.w.x.x, 0, rows, n),
                     next.c.inject ? brow_slice(next.w.inj, 0, rows, next.c.hc) : RAD_NONE,
-                    next.c.quant  ? brow_slice(next.xrot ? next.pq
-                                               : next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
-                                               0, rows, n) : RAD_NONE,
-                    next.c.quant  ? brow_slice(next.xrot ? next.ps
-                                               : next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
-                                               0, rows, scale_groups(n)) : RAD_NONE,
+                    (next.c.quant && !next.xrot)
+                        ? brow_slice(next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
+                                     0, rows, n) : RAD_NONE,
+                    (next.c.quant && !next.xrot)
+                        ? brow_slice(next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
+                                     0, rows, scale_groups(n)) : RAD_NONE,
                     (next.c.rotate || next.xrot)
                         ? brow_slice(next.xrot ? next.w.x.q8 : next.w.rq, 0, rows, n) : RAD_NONE,
                     (next.c.rotate || next.xrot)
@@ -925,12 +923,12 @@ static void issue_hc_write_read(RadCtx* c_, rad_op op, int64_t rows, bool use_ar
                 next.c.inject ? RAD_W(next.w_inj) : RAD_NONE,
                 brow_slice(next.w.x.x, 0, rows, n),
                 next.c.inject ? brow_slice(next.w.inj, 0, rows, next.c.hc) : RAD_NONE,
-                next.c.quant  ? brow_slice(next.xrot ? next.pq
-                                           : next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
-                                           0, rows, n) : RAD_NONE,
-                next.c.quant  ? brow_slice(next.xrot ? next.ps
-                                           : next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
-                                           0, rows, scale_groups(n)) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
+                                 0, rows, n) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
+                                 0, rows, scale_groups(n)) : RAD_NONE,
                 (next.c.rotate || next.xrot)
                     ? brow_slice(next.xrot ? next.w.x.q8 : next.w.rq, 0, rows, n) : RAD_NONE,
                 (next.c.rotate || next.xrot)
@@ -974,12 +972,12 @@ static void issue_gather_hc_write_read(RadCtx* c_, rad_op op, int64_t rows,
                 next.c.inject ? RAD_W(next.w_inj) : RAD_NONE,
                 brow_slice(next.w.x.x, 0, rows, n),
                 next.c.inject ? brow_slice(next.w.inj, 0, rows, next.c.hc) : RAD_NONE,
-                next.c.quant  ? brow_slice(next.xrot ? next.pq
-                                           : next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
-                                           0, rows, n) : RAD_NONE,
-                next.c.quant  ? brow_slice(next.xrot ? next.ps
-                                           : next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
-                                           0, rows, scale_groups(n)) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.q8 : next.w.x.q,
+                                 0, rows, n) : RAD_NONE,
+                (next.c.quant && !next.xrot)
+                    ? brow_slice(next.c.codes_i8 ? next.w.x.s8 : next.w.x.s,
+                                 0, rows, scale_groups(n)) : RAD_NONE,
                 (next.c.rotate || next.xrot)
                     ? brow_slice(next.xrot ? next.w.x.q8 : next.w.rq, 0, rows, n) : RAD_NONE,
                 (next.c.rotate || next.xrot)
@@ -1426,6 +1424,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool want_df  = draft_on && m.pipe.is_last_stage() && m.n_taps > 0;
     const bool mtp_want = draft_on && m.pipe.is_last_stage() && nextn > 0 && m.n_taps == 0;
     const bool need_kv_full = (n_full > 0) || mtp_want;
+    g.kv_stream_layers = n_full;
 
     /* ---- KV cache groups (only for layer kinds owned by this stage, plus MTP on last stage). */
     bool rotated_kv = false;
@@ -1460,6 +1459,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
         g.kv_dtype = rad_dtype_name(fd.dtype);
         if (!m.kv_full) return RAD_E_INVAL;
+        if (g.n_head_kv_all > 0) {
+            const int64_t aw = g.attn_world, ar = g.attn_rank;
+            const int64_t head_off = aw > g.n_head_kv_all ? ar / (aw / g.n_head_kv_all)
+                                                          : ar * g.n_head_kv;
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
+        }
 
         if (m.has_qsa) {
             RadKVGroupDecl td{};
@@ -1470,6 +1475,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             td.state_dim[1] = m.qsacfg.head_dim;
             m.kv_qsa_tail = rad_decl_kv_group(b, nm.f("kv_qsa_tail"), &td);
             if (!m.kv_qsa_tail) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_qsa_tail, 0, 1));
             m.qsacfg.kv_tail = m.kv_qsa_tail;
         }
     }
@@ -1715,7 +1721,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t ER = m.moecfg.rows * m.moecfg.top_k;
 #endif
     if (m.span_on) {
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {8});
         if (!m.b_pipe_cu) return RAD_E_INVAL;
         m.hccfg.read_rows = m.piece_rows;
     }
@@ -2838,15 +2844,20 @@ struct QsaSide {
     static void at(void* u, int) { static_cast<QsaSide*>(u)->one(); }
 };
 
-/* Window bounds {0, piece_rows, T} for QSA score windowing under --prefill-span. */
+/* Window bounds {0, piece_rows, T, 0, tail_wn} for QSA score windowing under --prefill-span. */
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     if (!m.b_pipe_cu) return nullptr;
     if (!m.pipe_cu_tried) {
         m.pipe_cu_tried = true;
-        m.pipe_cu_h = (int32_t*)rad_dev_alloc(2 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        const size_t pr = (size_t)(m.piece_rows > 0 ? m.piece_rows : 1);
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc((2 + 2 * pr) * sizeof(int32_t), RAD_MEM_HOST_PINNED);
         if (m.pipe_cu_h) {
             m.pipe_cu_h[0] = 0;
             m.pipe_cu_h[1] = (int32_t)m.piece_rows;
+            for (size_t r = 0; r < pr; ++r) {
+                m.pipe_cu_h[2 + 2 * r + 0] = 0;
+                m.pipe_cu_h[2 + 2 * r + 1] = (int32_t)(r > 0 ? r : pr);
+            }
         } else if (m.g.rank == 0) {
             std::fprintf(stderr, "radiance: %s: no pinned host memory for prefill-span window "
                                  "bounds\n", QWEN4_KTQ_ARCH_ID);
@@ -2856,8 +2867,12 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
     if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
         const RadStream s = rad_stream(c);
+        const size_t rem = (size_t)(batch->n_tok % m.piece_rows);
         if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||
             rad_memcpy_async(d + 2, batch->cu_seqlens + 1, sizeof(int32_t), s) != RAD_OK)
+            return nullptr;
+        if (rem > 0 &&
+            rad_memcpy_async(d + 3, m.pipe_cu_h + 2 + 2 * rem, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;
     }
     return d;
@@ -3314,7 +3329,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool skip_mixer = !m.has_tail_tap && batch->n_out <= 0;
     const bool pid_serial =
         m.cvec_has_pid &&
-        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
+        (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 ||
+         (batch->control_vector & 3) != 0);
     bool mix_read_done = false;
     if (no_ckpt_cut && pipelined(m, T) && !pid_serial) {
         if (!step_pipelined(c, batch, m, pcu)) return;
