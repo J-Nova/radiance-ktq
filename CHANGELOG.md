@@ -2,6 +2,45 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.10.0-r0.6.13 (2026-12-16)
+
+> **Radiance `v2.10.0` (Plugin ABI 51) upgrade:** Targets unmodified `stilldeadcode/radiance:2.10.0` (ABI 51). Upgrade Radiance and the plugin tarball together (ABI 51 plugins do not load on Radiance `v2.9.0`). Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Full Radiance `v2.10.0` (Plugin ABI 51) compatibility:** Rebuilt and synced all 16 out-of-tree plugins for stock `stilldeadcode/radiance:2.10.0`, including Qwen 4 causal QSA indexer scoring, KV head-span metadata, `HyperConn` rotated-only activation updates, and DeepSeek-V4.1 vision patch padding.
+- **Per-tensor stock INT8 (`i8a8h`) weights alongside KTQ in Qwen 3.5-3.8 (`qwen35_ktq`):** Sensitive trunk linear groups can now mix near-lossless stock rotated INT8 records beside `ktqi` weights in the same `.rad` container, with thread-safe parallel arena-probe naming.
+- **Updated Qwen 4 v2 catalog:** Synced `model-catalog.json` with the verified Qwen 4 35B-A3B v2 lineup for `radup`.
+- **Clean RDNA 4 binary audit and stock Docker smoke:** Verified `0` errors and `0` warnings across all `2,756` shipped `gfx1201` kernels (`100.0%` decoded), `398` shared ops with `0` schema disagreements, `43/43` host tests, and Docker smoke on unmodified `stilldeadcode/radiance:2.10.0`.
+
+### Added
+- **Per-tensor stock rotated INT8 (`i8a8h`) records beside `ktqi` weights in `qwen35_ktq` (PR #344, Ref #343):**
+  - Added `KtqDenseWeight::is_i8`, `KtqI8In`, and `ktq_i8_encoding` in `common/ktq_arch/ktq_dense_op.h` so `qwen35_ktq` serves stock `gemm_nt_q` (`i8a8h`) over one `had_quant_act_i8g` pair per shared-input group (`q/k/v`, `qkv/z/ssm_ab`, `gate/up`, `o_proj`, `out_proj`, `down_proj`), refusing mixed groups by name.
+  - Replaced `ktq_name` storage with a mutex-guarded, node-based `std::unordered_set<std::string>` pool so parallel arena-probe declares never invalidate string pointers, verified by 6-thread `test_int8_records` in `plugins/qwen35_ktq/tests/qwen35_ktq_test.cpp`.
+- **Radiance `v2.10.0` (Plugin ABI 51) port and upstream syncs (PR #346, Ref #345):**
+  - Bumped target Radiance version and ABI (`v2.9.0` ABI `50` -> `v2.10.0` ABI `51`) across `radiance-target.json`, CMake `find_package(radiance 51)`, CI workflows, Dockerfiles, and tooling.
+  - Removed dropped `HyperConn::pq`/`ps` dummy buffers in `plugins/qwen4_ktq/qwen4_ktq.cpp` and updated `plugins/libr4d_qwen4moe/r4d_hc_bf16.hip` so rotated-only `xrot` outputs (`rq`/`rscale` without plain `q`/`scale`) run cleanly across all fused HC junction paths.
+  - Synced `plugins/qwen4_ktq/rad_qsa.h`, `plugins/qwen4_ktq/qwen4_ktq.cpp` (`b_pipe_cu` `{8}` + `tail_wn`, `g.kv_stream_layers`, `rad_kv_group_head_span`, `pid_serial` `control_vector` mask), `plugins/qwen4_ktq/rad_block_ple.h` (`rad_kv_group_head_span`), and `plugins/deepseek41_ktq/ds41_vision.h` (`map_pad` 588 -> 592 patch projection).
+  - Synced `plugins/libr4d_qwen4moe/{r4d_rows.cpp,r4d_shapes.cpp,r4d_qsa_score_h16_bf16.hip,tests/libr4d_qwen4moe_host_test.cpp}` with the `v2.10.0` `qsa_score` schema (`ratio` optional param and `pos` optional operand).
+  - Added the `rad_kv_group_head_span` stub in `common/tests/arch_fakes.h` and the 4 new `v2.10.0` config keys (`aligner`, `keep-token`, `kv-streaming`, `lora-merge`) in `tools/validate_ci_configs.py`.
+
+### Changed
+- **Updated Qwen 4 model catalog entries (PR #342):**
+  - Updated `model-catalog.json` Qwen4-35B-A3B entries to the verified v2 lineup.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.10.0` SDK (Plugin ABI 51, `gfx1201`):**
+  - `257/257` targets, `43/43` host unit and ABI 51 claim tests (`104/104` Python tool tests), `13/13` isolated per-plugin `Release` builds PASS, `rad-schemas` `398` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,314` chained kernels (`1,266` keep `s_dcache_inv`, `48` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,264` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,896`, `libr4d_qwen4moe.so` `316`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 strict binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `6` packaged `gfx1201` kernel libraries:** `28` unique ELF objects, `2,756` kernels + `56` functions (`8,671,652/8,671,652` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (`6/6` PASS).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.10.0`):** verified on `radiance-ktq-ktq-2.10.0-r0.6.13-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `16` OOT plugins active, stock retained, `398` shared ops / `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): Implemented per-tensor stock rotated INT8 (`i8a8h`) support alongside `ktqi` weights in `qwen35_ktq`, fixed `ktq_name` thread safety under parallel arena probes, and added multi-threaded `test_int8_records` coverage and documentation (PR #344).
+- [@keptn42](https://codeberg.org/keptn42): Ported all 16 OOT plugins, `libr4d_qwen4moe` HC `xrot` and `qsa_score` schemas, vendored Qwen 4 / DeepSeek-V4.1 headers, and CI/config tooling to Radiance `v2.10.0` (ABI 51) (PR #346), updated the Qwen4-35B-A3B v2 catalog entries (PR #342), and verified and packaged `ktq-2.10.0-r0.6.13`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.12...ktq-2.10.0-r0.6.13
+
 ## ktq-2.9.0-r0.6.12 (2026-12-16)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.9.0` (Plugin ABI 50):** Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 models continue to load unchanged; no model re-conversion and no YAML changes are required.

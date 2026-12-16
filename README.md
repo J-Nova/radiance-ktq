@@ -1,7 +1,7 @@
 # radiance-ktq
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**, `mad` codebook in 1/8-bit steps) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on AMD RDNA 4 (`gfx12`) GPUs.
-`main` targets stock Radiance **`v2.9.0`** (**Plugin ABI 50**) with zero core patches, BF16 multimodal towers, speculative decoding, and GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
+`main` targets stock Radiance **`v2.10.0`** (**Plugin ABI 51**) with zero core patches, BF16 multimodal towers, speculative decoding, and GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
 See [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
 
 ## Quick Start
@@ -18,7 +18,7 @@ tar -xzf radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz --strip-components=1 -C 
 docker run --rm --entrypoint rad-info \
   -v "$(pwd)/oot-plugins:/plugins:ro" \
   -e RADIANCE_HOME=/plugins:/opt/radiance/share/radiance \
-  stilldeadcode/radiance:2.9.0 --plugins
+  stilldeadcode/radiance:2.10.0 --plugins
 
 # Local Radiance installation:
 RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
@@ -30,11 +30,11 @@ RADIANCE_HOME="$(pwd)/oot-plugins:/opt/radiance/share/radiance" \
 ```bash
 docker build -f Dockerfile.overlay \
   --build-arg PLUGIN_SRC=radiance-ktq-<tag>-linux-x86_64-gfx1201.tar.gz \
-  -t radiance-ktq:2.9.0 .
-docker run --rm --entrypoint rad-info radiance-ktq:2.9.0 --plugins
+  -t radiance-ktq:2.10.0 .
+docker run --rm --entrypoint rad-info radiance-ktq:2.10.0 --plugins
 ```
 
-### Option C: Build From Source (Radiance `v2.9.0` SDK)
+### Option C: Build From Source (Radiance `v2.10.0` SDK)
 
 ```bash
 ./install.sh --prefix /path/to/radiance-sdk --home ~/.local/share/radiance
@@ -68,7 +68,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/ktqi.so`](plugins/ktqi/README.md) | RDNA 4 (`gfx12`) KTQ dense, MoE, activation quantizer, rerank, and embedding kernels | Tier 1 |
 | [`kernels/libr4d_qwen4_prefill.so`](plugins/libr4d_qwen4_prefill/README.md) | RDNA 4 zero-LDS paired/quad-row sparse QSA prefill kernel for Qwen 4 | Tier 1 |
 | [`kernels/libr4d_qwen4moe.so`](plugins/libr4d_qwen4moe/README.md) | Qwen 4 delta kernels (16-head `qsa_score` and chained BF16 HyperConn junctions) | Tier 1 / 4 |
-| [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.9.0`) | Tier 2 |
+| [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.0`) | Tier 2 |
 | [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 3 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
 | [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
@@ -85,7 +85,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 ## Documentation
 
 - **Build and Serving:** [Build and Packaging (`docs/BUILD.md`)](docs/BUILD.md) | [Serving Examples (`examples/README.md`)](examples/README.md) | [Conversion Recipes (`plugins/ktquant/recipes/README.md`)](plugins/ktquant/recipes/README.md) | [Plugin Options and Env Vars (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
-- **Architecture and Features:** [Stock `v2.9.0` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) | [Experimental `PP2xTP2` (`docs/PP2XTP2.md`)](docs/PP2XTP2.md)
+- **Architecture and Features:** [Stock `v2.10.0` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) | [Experimental `PP2xTP2` (`docs/PP2XTP2.md`)](docs/PP2XTP2.md)
 - **Project and Operations:** [Contributing and Tiers (`CONTRIBUTING.md`)](CONTRIBUTING.md) | [CI and Release Automation (`docs/AUTOMATION.md`)](docs/AUTOMATION.md) | [Quantization and Eval Tooling (`keptn42/ktq-tooling`)](https://codeberg.org/keptn42/ktq-tooling) | [Security Policy (`SECURITY.md`)](SECURITY.md)
 
 ## Credits and License

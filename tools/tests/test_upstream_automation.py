@@ -93,39 +93,46 @@ class TestUpstreamAutomation(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content, encoding="utf-8")
 
-            write_rel("abi/rad_abi.h", "#define RAD_ABI_VERSION 49u\n")
+            target = bump_radiance_version.load_target(REPO_ROOT)
+            cur_ver = str(target["radiance_version"])
+            cur_abi = int(target["radiance_abi"])
+            next_ver = "99.0.0"
+            next_abi = cur_abi + 1
+            cur_tag = f"v{cur_ver}"
+            next_tag = f"v{next_ver}"
+
+            write_rel("abi/rad_abi.h", f"#define RAD_ABI_VERSION {cur_abi}u\n")
             write_rel("abi/rad_abi_layout_rows.h", "ABI_FIELD(RadGeneratorDecl, drop_prefix_edit)\n")
-            write_rel("arch/qwen4exp_fp8/rad_qsa.h", "// v2.8.0\n")
+            write_rel("arch/qwen4exp_fp8/rad_qsa.h", f"// {cur_tag}\n")
             write_rel("core/config.cpp", 'flag("--tp");\n')
             subprocess.run(["git", "-C", str(up), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(up), "commit", "-q", "-m", "Radiance 2.8.0"], env=env, check=True)
-            subprocess.run(["git", "-C", str(up), "tag", "v2.8.0"], check=True)
+            subprocess.run(["git", "-C", str(up), "commit", "-q", "-m", f"Radiance {cur_ver}"], env=env, check=True)
+            subprocess.run(["git", "-C", str(up), "tag", cur_tag], check=True)
 
-            write_rel("abi/rad_abi.h", "#define RAD_ABI_VERSION 50u\n")
+            write_rel("abi/rad_abi.h", f"#define RAD_ABI_VERSION {next_abi}u\n")
             write_rel(
                 "abi/rad_abi_layout_rows.h",
                 "ABI_FIELD(RadGeneratorDecl, drop_prefix_edit)\n"
                 "ABI_FIELD(RadGeneratorDecl, rope_scheme)\n",
             )
-            write_rel("arch/qwen4exp_fp8/rad_qsa.h", "// v2.9.0 fix\n")
+            write_rel("arch/qwen4exp_fp8/rad_qsa.h", f"// {next_tag} fix\n")
             write_rel("core/config.cpp", 'flag("--tp");\nflag("--synthetic-future-flag");\n')
             subprocess.run(["git", "-C", str(up), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(up), "commit", "-q", "-m", "Radiance 2.9.0"], env=env, check=True)
-            subprocess.run(["git", "-C", str(up), "tag", "v2.9.0"], check=True)
+            subprocess.run(["git", "-C", str(up), "commit", "-q", "-m", f"Radiance {next_ver}"], env=env, check=True)
+            subprocess.run(["git", "-C", str(up), "tag", next_tag], check=True)
 
-            target = bump_radiance_version.load_target(REPO_ROOT)
             analysis = upstream_watch.analyze_upstream_diff(
-                up, "v2.8.0", "v2.9.0", list(target.get("vendored_headers") or [])
+                up, cur_tag, next_tag, list(target.get("vendored_headers") or [])
             )
-            self.assertEqual(analysis["old_abi"], 49)
-            self.assertEqual(analysis["new_abi"], 50)
+            self.assertEqual(analysis["old_abi"], cur_abi)
+            self.assertEqual(analysis["new_abi"], next_abi)
             self.assertTrue(analysis["abi_bumped"])
             self.assertEqual(len(analysis["added_abi_rows"]), 1)
             self.assertEqual(len(analysis["vendored_hits"]), 1)
             self.assertIn("synthetic-future-flag", analysis["new_config_flags"])
 
-            md = upstream_watch.render_impact_report(analysis, target_version="2.9.0", docker_image_ready=False)
-            self.assertIn("ABI `49` -> **`50`**", md)
+            md = upstream_watch.render_impact_report(analysis, target_version=next_ver, docker_image_ready=False)
+            self.assertIn(f"ABI `{cur_abi}` -> **`{next_abi}`**", md)
             self.assertIn("plugins/qwen4_ktq/rad_qsa.h", md)
             self.assertIn("`synthetic-future-flag`", md)
             self.assertIn("not yet published", md)
@@ -143,7 +150,7 @@ class TestUpstreamAutomation(unittest.TestCase):
                     "--upstream-dir",
                     str(up),
                     "--target-version",
-                    "2.9.0",
+                    next_ver,
                     "--dry-run",
                 ],
                 capture_output=True,
@@ -151,8 +158,8 @@ class TestUpstreamAutomation(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            self.assertIn("Port radiance-ktq to Radiance v2.9.0 (ABI 50)", res.stdout)
-            self.assertIn("feat/radiance-2.9.0-port", res.stdout)
+            self.assertIn(f"Port radiance-ktq to Radiance {next_tag} (ABI {next_abi})", res.stdout)
+            self.assertIn(f"feat/radiance-{next_ver}-port", res.stdout)
 
     def test_auto_release_gate_dry_run_and_syntax(self) -> None:
         script = TOOLS_DIR / "auto_release_gate.sh"
