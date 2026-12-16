@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 keptn42
 # Dockerfile.overlay -- build a drop-in runtime overlay image on top of stock
-# stilldeadcode/radiance:2.10.0 using a prebuilt release tarball or a locally
+# stilldeadcode/radiance:2.10.1 using a prebuilt release tarball or a locally
 # built OOT plugin directory.
 #
-# Note: stilldeadcode/radiance:2.10.0 is a minimal runtime-only container (no CMake,
+# Note: stilldeadcode/radiance:2.10.1 is a minimal runtime-only container (no CMake,
 # bash, or ROCm/HIP SDK). To compile plugins from source inside a Radiance SDK image,
 # use Dockerfile.build instead.
 #
 # Option 1 (prebuilt release tarball in the current directory):
 #   docker build -f Dockerfile.overlay \
-#     --build-arg PLUGIN_SRC=radiance-ktq-ktq-2.10.0-r0.6.9-linux-x86_64-gfx1201.tar.gz \
-#     -t radiance-ktq:2.10.0 .
+#     --build-arg PLUGIN_SRC=radiance-ktq-ktq-2.10.1-r0.6.9-linux-x86_64-gfx1201.tar.gz \
+#     -t radiance-ktq:2.10.1 .
 #
 # Option 2 (unpacked plugin directory):
 #   mkdir -p oot-plugins
-#   tar -xzf radiance-ktq-ktq-2.10.0-r0.6.9-linux-x86_64-gfx1201.tar.gz \
+#   tar -xzf radiance-ktq-ktq-2.10.1-r0.6.9-linux-x86_64-gfx1201.tar.gz \
 #     --strip-components=1 -C oot-plugins
 #   docker build -f Dockerfile.overlay \
 #     --build-arg PLUGIN_SRC=oot-plugins \
-#     -t radiance-ktq:2.10.0 .
+#     -t radiance-ktq:2.10.1 .
 
-ARG RADIANCE_IMAGE=stilldeadcode/radiance:2.10.0
+ARG RADIANCE_IMAGE=stilldeadcode/radiance:2.10.1
 FROM ${RADIANCE_IMAGE} AS stage
 
 ARG PLUGIN_SRC=oot-plugins

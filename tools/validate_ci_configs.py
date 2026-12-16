@@ -4,7 +4,7 @@
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
-1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.10.0 allowed YAML keys.
+1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.10.1 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
 3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
