@@ -1,0 +1,53 @@
+# Qwen/Qwen4-35B-A3B KTQ-v1 on 1x RDNA 4 32 GiB (TP1, 256k context)
+# with unmodified stock Radiance v2.9.0+ / v2.10.0 and radiance-ktq (r0.6.12+).
+#
+# Fits m575-bf16lite (46.54 GiB, beats 67 GiB IQ6R), m510-bf16lite, m464, m400, m365, and
+# m365-w4nlple (29.92 GiB, 16 GB host RAM) on a single 32 GiB R9700 card.
+#
+# Run (lossless BF16-HC default):
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/qwen4-35b-a3b-tp1.yaml
+#
+# Run (Max-Speed E4M3-HC profile; +4-10% decode for +0.00078 nats eval160_v2):
+#   RADIANCE_HC_QUANT_E4M3=1 \
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#     radiance --config examples/qwen4-35b-a3b-tp1.yaml
+#
+# Notes:
+#   - `vision-tower-placement: ram` moves the 852 MiB BF16 vision tower to host RAM and unlocks
+#     256k context on 1x 32 GiB even with `m575-bf16lite`.
+#   - Keep `embedding-placement: ram` (default) on tight 32 GiB tiers (`m575-bf16lite`), or set
+#     `embedding-placement: vram` on smaller tiers (`m464` and below) where extra VRAM is free.
+#   - Pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` in Docker for pinned PLE RAM.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: "libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  qwen4-35b-a3b-ktq-tp1:
+    model: /path/to/qwen4-35b-a3b-ktq-v1-m575-bf16lite-mtp.rad
+    tp: 1
+    prefill-span: 2
+    max-model-len: 262144
+    max-num-batched-tokens: 4096
+    max-num-seqs: 8
+    kv-cache-dtype: i8
+    ngram-placement: ram
+    vision-tower-placement: ram
+    # Native 1207 MTP container (`-mtp.rad`, default):
+    num-speculative-tokens: 6
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-load: on
+    draft-coupling: on
+    # For `-dflash2.rad` containers (e.g. DBlaze-FT), replace the 5 MTP lines above with:
+    # num-speculative-tokens: 7
+    # draft-coupling: on
+    # draft-short-from: 4
+    # draft-window: adaptive
+    # draft-verify: traversal
+    # draft-depth0: on
+    # Optional Max-Speed knob: halve GDN recurrent state VRAM and speed up state updates (lossy vs f32):
+    # state-cache-dtype: f16
