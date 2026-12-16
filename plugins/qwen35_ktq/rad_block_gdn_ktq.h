@@ -85,6 +85,7 @@ struct GdnKTQ {
     KtqDenseWeight wt_in{}, wt_z{}, wt_out{};
     KtqDenseWeight wt_ab{};   /* fused layers: a | b | padding, a trellis weight in the qkv / z group */
     KtqAq aq_in{};   /* AQ: the norm for qkv / z (and ssm_ab); h still written when plain a / b read it */
+    KtqI8In i8_in{}, i8_out{};   /* int8 groups (ktq_dense_op.h): qkv / z (/ ab)'s pair from h, out's from o */
     rad_weight w_a = 0, w_b = 0;   /* the plain gate and beta projections */
 
     rad_op op_norm = 0, op_in = 0, op_a = 0, op_b = 0, op_ab = 0, op_z = 0;
@@ -183,9 +184,9 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
          * 128 rows of GEMM, and the ops read the rank's gate and beta as column views of the full output (step). */
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("blk.%d.ssm_ab.weight", l), cfg.ab_rows, g.n_embd,
                                       RAD_SHARD_NONE, grp_layer(l), 0, nullptr, &wt_ab, g.world));
-        if (!wt_ab.is_ktq) {
-            fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an ktqi weight (the fused a | b is one jointly "
-                             "quantized record)\n", l);
+        if (!wt_ab.is_ktq && !wt_ab.is_i8) {
+            fprintf(stderr, "radiance: blk.%d.ssm_ab.weight is not an ktqi weight or an int8 one (the fused a | b is one "
+                             "jointly quantized record)\n", l);
             return RAD_E_FORMAT;
         }
     } else {
@@ -228,6 +229,7 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    {&wt_in, &wt_z, &wt_ab}, w.aq, w.x, 0, w_norm, 0));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z, &wt_ab}));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                KtqAq::plane_of({&wt_in, &wt_z, &wt_ab}, &wt_in));
         op_ab = decl_ktq_proj(b, g.max_tok, cfg.ab_rows, g.n_embd, g.dtype, wt_ab, w.h, w.ab, &aq_in,
@@ -238,6 +240,7 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype, {&wt_in, &wt_z}, w.aq,
                                    w.x, 0, w_norm, w.h));
         if (ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);   /* the previous block's add (ktq_fuse.h) */
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ssm_in", l), g.max_tok, g.n_embd, w.h, {&wt_in, &wt_z}));
         op_in = decl_ktq_proj(b, g.max_tok, conv_dim, g.n_embd, g.dtype, wt_in, w.h, w.in, &aq_in,
                                KtqAq::plane_of({&wt_in, &wt_z}, &wt_in));
         /* a/b: plain bf16 projections, the GDN ops' separate gate and beta operands. */
@@ -342,6 +345,7 @@ inline int GdnKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Con
 
     /* out_proj has a single consumer with no fusable pre-op: skip KtqAq so T=1 decode keeps
      * ktqi_dense's single-launch nt_pass DOT above K2 and prefill uses built-in actq. */
+    RAD_ARCH_TRY(i8_out.declare(b, nm.f("blk.%d.ssm_out_in", l), g.max_tok, v_dim, w.o, {&wt_out}));
     op_out = decl_ktq_proj(b, g.max_tok, g.n_embd, v_dim, g.dtype, wt_out, w.o, w.h);
 
     if (g.world > 1) {
@@ -390,6 +394,7 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
     } else {
         aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     }
+    i8_in.issue(c, T);
     issue_ktq_proj(c, op_in, T, wt_in, w.h, w.in, aqi);
     const bool fused = cfg.ab_rows > 0;
     if (fused) {
@@ -514,6 +519,7 @@ inline void GdnKTQ::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer
                     RAD_W(w_out_norm), brow_slice(w.o, DT, PT, v_dim));
     }
 
+    i8_out.issue(c, T);
     issue_ktq_proj(c, op_out, T, wt_out, w.o, w.h);
     const bool ar_folded = skip_ar || (ar_out && ar_wire_is_exact(g, T));
     /* a fold the caller chose without ar_out (skip_ar: the dense trunk's next op_arn) keeps the prefetch beside the
@@ -552,6 +558,7 @@ inline void GdnKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* piec
         if (!aqi)
             RAD_ISSUE_N(c, op_norm, n, brow_slice(w.x, r0, n, g.n_embd), RAD_W(w_norm),
                         brow_slice(w.h, r0, n, g.n_embd));
+        i8_in.issue_rows(c, r0, n);
         issue_ktq_proj_rows(c, op_in, n, r0, wt_in, w.h, g.n_embd, w.in, conv_dim, aqi);
         if (fused) {
             issue_ktq_proj_rows(c, op_ab, n, r0, wt_ab, w.h, g.n_embd, w.ab, cfg.ab_rows, aqi);
@@ -581,6 +588,7 @@ inline void GdnKTQ::step_pieces(RadCtx* c, const RadBatch* batch, ArPieces* piec
         RAD_ISSUE_N(c, op_gnorm, n,
                     brow_slice(w.o, r0, n, v_dim), brow_slice(w.z, r0, n, v_dim),
                     RAD_W(w_out_norm), brow_slice(w.o, r0, n, v_dim));
+        i8_out.issue_rows(c, r0, n);
         issue_ktq_proj_rows(c, op_out, n, r0, wt_out, w.o, v_dim, w.h, g.n_embd);
         if (p == 0) pieces->hand(r0, n);
     }

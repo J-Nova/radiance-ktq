@@ -863,7 +863,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * A layer may instead hold them as one trellis weight, ssm_ab: a's rows, b's, then the first rows of a
      * again up to a multiple of 128 (the quantizer's LDLQ takes 128s; the padding is stored and its outputs unread),
      * one row per value head each. It is mapped for every GDN layer; a layer whose ssm_ab is an ktqi weight (a
-     * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. */
+     * recipe line at convert, the container's entry at load) serves it, every other its plain a / b. A stock int8 ssm_ab
+     * (ktq_i8_encoding) is served the same way, in an int8 qkv / z group (KtqI8In). */
     const int64_t ab_pair = 2 * n_head_v_all;
     const int64_t ab_rows = (ab_pair + 127) / 128 * 128;
     m.ab_rows.assign((size_t)g.n_layer, 0);
@@ -884,7 +885,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             int64_t sh[RAD_MAX_RANK] = {0};
             uint32_t rk = 0;
             if (rad_weight_encoding(b, nm.f("blk.%d.ssm_ab.weight", l), &enc, sh, &rk) == RAD_OK &&
-                ktqi_encoding_is(&enc)) {
+                (ktqi_encoding_is(&enc) || ktq_i8_encoding(enc))) {
                 if (rk != 2 || sh[0] != ab_rows || sh[1] != g.n_embd) {
                     fprintf(stderr, QWEN35_KTQ_TAG ": blk.%d.ssm_ab is [%lld, %lld]; a | b | padding is [%lld, %lld]\n", l,
                             (long long)sh[0], (long long)sh[1], (long long)ab_rows, (long long)g.n_embd);
@@ -1172,6 +1173,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * reads rank 0 only (KLD) and every rank samples the same full distribution (serve). */
     RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
                                   RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
+    if (m.wt_head.is_i8) {   /* the trunk's int8 groups only: the head writes f32 logits, which gemm_nt_q does not */
+        fprintf(stderr, "radiance: " QWEN35_KTQ_TAG ": 'output.weight' is an int8 weight; the head is served as a ktqi or "
+                        "bf16 weight\n");
+        return RAD_E_FORMAT;
+    }
     const int64_t head_vocab = m.wt_head.replicated ? g.n_vocab_all : g.n_vocab;
     m.b_logits  = decl_b(b, nm.f("logits"),   RAD_F32,     {g.max_logit_rows, head_vocab});
     if (!m.b_logits) return RAD_E_INVAL;
@@ -1740,12 +1746,14 @@ static void pipe_mlp_piece(RadCtx* c, const Model& m, const Layer& l, int64_t r0
     if (!aqi)
         RAD_ISSUE_N(c, l.mlp.op_norm, n, brow_slice(m.b_x, r0, n, g.n_embd),
                     RAD_W(l.mlp.w_norm), brow_slice(m.b_h, r0, n, g.n_embd));
+    l.mlp.i8_in.issue_rows(c, r0, n);
     issue_ktq_proj_rows(c, l.mlp.op_gate_up, n, r0, l.mlp.wt_gate_up, m.b_h, g.n_embd,
                         m.b_mlp_gate_up, 2 * g.n_ff, aqi);
     const KtqAq* aqd = l.mlp.aq_down.issue_rows(c, r0, n);
     if (!aqd)
         RAD_ISSUE_N(c, l.mlp.op_act, n, brow_slice(m.b_mlp_gate_up, r0, n, 2 * g.n_ff),
                     brow_slice(m.b_ffn, r0, n, g.n_ff));
+    l.mlp.i8_down.issue_rows(c, r0, n);
     issue_ktq_proj_rows(c, l.mlp.op_down, n, r0, l.mlp.wt_down, m.b_ffn, g.n_ff,
                         m.b_h, g.n_embd, aqd);
 }
