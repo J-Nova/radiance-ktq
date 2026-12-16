@@ -25,7 +25,8 @@ Only models that need an OOT delta kernel plugin (`libr4d_hy4flash`, `libr4d_ric
 | [`hy4-flash-tp4.yaml`](hy4-flash-tp4.yaml) | Tencent Hy4-flash KTQ (TP4) | `libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 4`, `placement: all_vram`, `tp-wire: wht6`, `kv-cache-dtype: i8`, DFly2 depth 5, native `v2.9.0` vision/chat |
 | [`qwen35-dense-tp2.yaml`](qwen35-dense-tp2.yaml) | Qwen 3.5-3.8 Dense / Ornith 9B | auto-load (`server.kernels` omitted) | `tp: 2` (or `tp: 1` on 32 GiB), `tp-wire: wht6`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, MTP/DFlash2, BF16 vision |
 | [`qwen35-moe-tp2.yaml`](qwen35-moe-tp2.yaml) | Qwen 3.5 MoE / Ornith (Legacy) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, MTP/DFlash2, BF16 vision |
-| [`qwen4-35b-a3b-tp2.yaml`](qwen4-35b-a3b-tp2.yaml) | Qwen4-35B-A3B KTQ (Tier 1) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2` (or `tp: 1`), `tp-wire: exact`, `max-model-len: 1048576`, `kv-cache-dtype: i8`, `ngram-placement: ram` (FP8/4-bit PLE), DFlash2 (`draft-coupling: on`, `draft-short-from: 4`) or MTP, BF16 vision |
+| [`qwen4-35b-a3b-tp2.yaml`](qwen4-35b-a3b-tp2.yaml) | Qwen4-35B-A3B KTQ (Tier 1, TP2) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact` (or `wht6`), `prefill-span: 2`, `embedding-placement: vram`, `max-model-len: 1048576`, `kv-cache-dtype: i8`, `ngram-placement: ram`, native MTP `k=6` (or DFlash2), BF16 vision |
+| [`qwen4-35b-a3b-tp1.yaml`](qwen4-35b-a3b-tp1.yaml) | Qwen4-35B-A3B KTQ (Tier 1, TP1 32 GiB) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 1`, `prefill-span: 2`, `max-model-len: 262144`, `kv-cache-dtype: i8`, `ngram-placement: ram`, `vision-tower-placement: ram` (fits `m575-bf16lite` at `256k`), native MTP `k=6` (or DFlash2) |
 | [`gemma4-31b-tp2.yaml`](gemma4-31b-tp2.yaml) | Gemma 4 31B Dense | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `max-model-len: 262144`, `kv-cache-dtype: i8`, assistant head (`num-speculative-tokens: 6`), `vision-tower-placement: ram`, Google sampling defaults |
 | [`gemma4-26b-a4b-tp2.yaml`](gemma4-26b-a4b-tp2.yaml) | Gemma 4 26B-A4B MoE | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `max-model-len: 262144`, `kv-cache-dtype: i8`, optional DFlash (no `draft-coupling`), BF16 vision |
 | [`ling-air-vl-tp2.yaml`](ling-air-vl-tp2.yaml) | Ling 3.0 / 3.1 Air VL / 3.2 | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: exact`, `max-num-batched-tokens: 2048`, `kv-cache-dtype: bf16`, serial MTP hints, Air VL vision |
@@ -37,4 +38,14 @@ Only models that need an OOT delta kernel plugin (`libr4d_hy4flash`, `libr4d_ric
 
 Notes:
 - For Qwen4 PLE in Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host RAM and `io_uring` work cleanly.
-- Stock Radiance `v2.9.0` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.
+- Stock Radiance `v2.9.0+` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.
+
+## Qwen4-35B-A3B Speed & Efficiency Profiles (TP2, 2x R9700)
+
+Measured on `v2 qwen4-35b-a3b-ktq-v1-m464-mtp.rad` (`42.28 GiB`, `1M` ctx, `i8` KV, MTP `k=6`, BF16 Vision/Video, `ktq-2.9.0-r0.6.12`, BetterBench `0.6.1`, `temp=1.0`, `6 passes/cat`, `24 req/c`, `96/96` ok):
+
+| Profile | Key Flags / Env | Power | Combined (`b=1`) | Upd p99 | `c=8` Agg | PP `16k` | PP `64k` | KLD Note |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Lossless Tuned (`BF16-HC`)** | `prefill-span: 2`, `embedding-placement: vram`, `tp-wire: wht6`, `state-cache-dtype: f16` | `300 W` | `389.2 t/s` | `10.7 ms` | `968.5 t/s` | `12,237` | `12,067` | Lossless BF16-HC (`f16` state lossy vs `f32`; omit for strict `f32`) |
+| **Max-Speed (`E4M3-HC`)** | Same + `RADIANCE_HC_QUANT_E4M3=1` | `300 W` | **`404.5 t/s`** | **`10.1 ms`** | **`991.8 t/s`** | **`12,272`** | **`12,092`** | `+0.00078` nats `eval160_v2` (`-0.12 pp` Top-1) |
+| **Quiet / Efficient (`210 W`)** | Same + `RADIANCE_HC_QUANT_E4M3=1` | **`210 W`** | `378.5 t/s` (`93.6%`) | `10.9 ms` | `954.2 t/s` (`96.2%`) | `10,927` | `10,755` | `-30%` GPU power (`2.27 tok/s/W` at `c=8`) |

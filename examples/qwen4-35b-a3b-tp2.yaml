@@ -1,24 +1,34 @@
-# Qwen/Qwen4-35B-A3B KTQ (or legacy EXL3-V3) on RDNA 4 (TP2 default; also fits TP1 on 32 GiB R9700)
-# with unmodified stock Radiance v2.9.0.
+# Qwen/Qwen4-35B-A3B KTQ-v1 (or legacy EXL3-V3) on 2x RDNA 4 32 GiB (TP2, 1M context)
+# with unmodified stock Radiance v2.9.0+ / v2.10.0 and radiance-ktq (r0.6.12+).
 #
-# Run with:
+# Lossless default profile (BF16 Hyper-Connections, f32 GDN state, exact TP2 wire):
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
 #     radiance --config examples/qwen4-35b-a3b-tp2.yaml
+#
+# Max-speed / Turbo profile (+4-10% decode on 2x R9700: 404.5 t/s @ 300 W or 378.5 t/s @ 210 W
+# at temp=1.0, BetterBench 0.6.1 on v2 m464-mtp):
+#   1. Uncomment `tp-wire: wht6` (replacing `exact`) and `state-cache-dtype: f16` below.
+#   2. Pass `RADIANCE_HC_QUANT_E4M3=1` in the environment:
+#      RADIANCE_HC_QUANT_E4M3=1 \
+#      RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance \
+#        radiance --config examples/qwen4-35b-a3b-tp2.yaml
+#   Measured tradeoffs vs lossless default:
+#     - `prefill-span: 2` + `embedding-placement: vram` (already ON below): zero KLD cost,
+#       +3-4% prefill and -14.5% embed lookup latency (~485 MiB/rank VRAM).
+#     - `state-cache-dtype: f16`: -17.4% GDN recurrent state time and half state VRAM (lossy vs f32).
+#     - `RADIANCE_HC_QUANT_E4M3=1`: +4-10% decode speed for +0.00078 nats eval160_v2 (-0.12 pp Top-1).
 #
 # Docker notes (important for the PLE n-gram table):
 #   - Pass `--ulimit memlock=-1` so pinned host memory stays locked cleanly.
 #   - Pass `--security-opt seccomp=unconfined` so libavx uses io_uring instead of
 #     synchronous pread when `ngram-placement: disk` is active.
-#   - With FP8 E4M3 (19.07 GiB) or 4-bit per-group affine (~10.7 GiB) PLE, `ngram-placement: ram`
-#     keeps the full table resident in pinned host RAM with zero disk page faults.
+#   - With i8 per-row (19.37 GiB), FP8 E4M3 (19.07 GiB), or 4-bit w4nl (10.73 GiB) PLE,
+#     `ngram-placement: ram` keeps the full table in pinned host RAM with zero disk page faults.
 #     For BF16 PLE containers (38.15 GiB) on hosts with < 128 GiB free TTM/pinned RAM,
 #     switch to `ngram-placement: disk`.
 #   - Prepend `libr4d_qwen4_prefill,libr4d_qwen4moe` ahead of `libr4d` to enable the RDNA 4
-#     zero-LDS paired-row sparse QSA prefill kernel and OOT Qwen4 lossless BF16-HC / 16-head
-#     QSA deltas while falling back to stock Radiance v2.9.0 `libr4d` for all other ops.
-#   - Keep `tp-wire: exact` (fuses P2P all-reduce directly into HyperConn write;
-#     faster than `wht6` at n_embd=2048).
-#   - Set `tp: 1` for single-card 32 GiB R9700 (~19.7-20.5 GiB VRAM at K4).
+#     zero-LDS paired-row sparse QSA prefill kernel and OOT Qwen4 fused BF16-HC junctions.
+#   - For single-card 32 GiB R9700 (TP1), see `examples/qwen4-35b-a3b-tp1.yaml`.
 
 server:
   host: 127.0.0.1
@@ -27,28 +37,37 @@ server:
 
 models:
   qwen4-35b-a3b-ktq:
-    model: /path/to/qwen4-35b-a3b-ktq.rad
+    model: /path/to/qwen4-35b-a3b-ktq-v1-m464-mtp.rad
     tp: 2
     p2p: on
+    # Lossless default keeps `tp-wire: exact` (fuses P2P all-reduce into BF16-HC write).
+    # For the Max-Speed profile (with RADIANCE_HC_QUANT_E4M3=1), switch to `tp-wire: wht6`.
     tp-wire: exact
+    # Widen solo prefill steps to 4K chunks (0 KLD cost, +3-4% prefill throughput):
+    prefill-span: 2
     max-model-len: 1048576
     max-num-batched-tokens: 4096
     max-num-seqs: 8
     kv-cache-dtype: i8
+    # Keep token embeddings in VRAM on TP2 (485 MiB/rank, removes PCIe roundtrip, 0 KLD cost):
+    embedding-placement: vram
     ngram-placement: ram
     # Speculation:
-    #   - DFlash2 container (RadixArk/Qwen4-35B-A3B-Dflash2, recommended):
-    #     uses explicit DFlash2 settings below (INT8 VERIFY, the faster 8-token
-    #     verify, is on by default for Qwen4; MoE tuning knobs are configurable
-    #     per model under ABI 50 `plugin-options:` - see docs/ENVIRONMENT.md).
-    #   - Native 1-layer QSA MTP container: set `num-speculative-tokens: 1`.
-    num-speculative-tokens: 7
+    #   - Native 1207 MTP container (`-mtp.rad`, default, best multi-user c=2..8 throughput):
+    num-speculative-tokens: 6
+    draft-window: fixed
+    draft-depth: adaptive
+    draft-depth-load: on
     draft-coupling: on
-    draft-short-from: 4
-    draft-window: adaptive
-    draft-verify: traversal
-    draft-depth0: on
-    # Optional: set `state-cache-dtype: f16` to halve GDN recurrent state cache VRAM vs f32.
+    #   - DFlash2 container (`-dflash2.rad`, e.g. DBlaze-FT, peak b=1 single-stream decode):
+    #     replace the 5 MTP lines above with:
+    # num-speculative-tokens: 7
+    # draft-coupling: on
+    # draft-short-from: 4
+    # draft-window: adaptive
+    # draft-verify: traversal
+    # draft-depth0: on
+    # Optional Max-Speed knob: halve GDN recurrent state VRAM and cut update time by ~17% (lossy vs f32):
     # state-cache-dtype: f16
     # Optional: stream cold KV blocks to pinned host RAM at very long context (up to 1M):
     # kv-resident: 16384
