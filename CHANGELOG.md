@@ -2,6 +2,42 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.9.0-r0.6.12 (2026-12-16)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.9.0` (Plugin ABI 50):** Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Smaller host-resident embedding, PLE, and Engram tables (`ktq_hpack` and `int8`):** Large CPU-resident lookup tables in Qwen 4, Qwen 3.5-3.8, Gemma 4, and Hy4-flash can now be stored in per-row `int8` or lossless Huffman-packed `ktq_hpack` format, cutting host table footprint by roughly 30% to 59% with microsecond-range row decode latency.
+- **Full stock `rad-convert` compatibility for packed host tables:** Aligned `ktq_hpack` plane layout with stock Radiance encoding validation so unmodified `rad-convert` accepts `ktq_hpack` recipes out of the box.
+- **Strict recipe validation for `ktq_hpack`:** Updated CI and standalone recipe checkers to validate `ktq_hpack` parameters (`payload`, `scale`, `group`, `ratio`) before model conversion.
+- **Clean RDNA 4 binary audit across all 16 OOT plugins:** Verified `0` errors and `0` warnings across all `2,756` shipped `gfx1201` kernels (`100.0%` decoded) with `43/43` host tests and `104/104` tool tests passing.
+
+### Added
+- **Per-row `int8` planes and lossless Huffman `ktq_hpack` host lookup tables (PR #338, Ref #326):**
+  - Added the self-contained `ktq_hpack` per-row canonical Huffman codec (`<= 12`-bit codes, 4-KiB decode LUT, CRC32 header, raw-row fallback) in `common/ktqimport/{include/ktq_hpack.h,common/ktq_hpack.c}`.
+  - Added the CPU `embed_lookup_packed` op in `plugins/ktqi/{embed_packed.h,embed_packed.cpp}` with unit, ASan+UBSan, and decode/prefill microbenchmark coverage (`plugins/ktqi/tests/embed_packed_test.cpp`).
+  - Added the `ktq_hpack` quantizer and oracle decoder in `plugins/ktquant/ktq_quant.cpp` (`ktqquant.so` now advertises `ktqi exl3i ktq_hpack`).
+  - Wired shared `KtqHostTable` detection (`common/ktq_arch/ktq_host_table.h`) across `qwen4_ktq` (`token_embd`, PLE, MTP, DFlash2), `qwen35_ktq` (`token_embd`, MTP, DFlash2), `gemma4_ktq` (`token_embd`, `ple_token_embd`, assistant head), and `hyv4flash_ktq` (Engram tables), preserving existing BF16/FP8/F16 tables unchanged.
+- **Recipe checker validation for `ktq_hpack` (PR #339, Ref #326):**
+  - Updated `tools/validate_ci_configs.py` and `tools/ktq_recipe_check.py` to parse and strictly validate `ktq_hpack` quantizer entries (`payload`, `scale`, `group`, `ratio`) and map them to checkpoint tensors, with new unit tests in `tools/tests/test_release_oot.py` and `tools/tests/test_ktq_recipe_check.py`.
+
+### Fixed
+- **Stock Radiance `rad_enc_valid()` contract compliance for `ktq_hpack` (PR #340, Ref #326):**
+  - Moved `ktq_hpack` row start offsets to plane 0 (`RAD_PLANE_TILED`, role `"codes"`, `RAD_I64`, `block = [1, cols]` -> `[rows, 1]`, last row terminated by `header.stream_used_bytes`) and `"header"` to plane 1 across `ktq_hpack.{h,c}`, `ktq_host_table.h`, `embed_packed.cpp`, `ktq_quant.cpp`, and host tests so stock `stilldeadcode/radiance:2.9.0` `rad-convert` validates `ktq_hpack` encodings cleanly.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.9.0` SDK (Plugin ABI 50, `gfx1201`):**
+  - `257/257` targets, `43/43` host unit and ABI 50 claim tests (`104/104` Python tool tests), `13/13` isolated per-plugin `Release` builds PASS, `rad-schemas` `384` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,314` chained kernels (`1,266` keep `s_dcache_inv`, `48` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,264` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,896`, `libr4d_qwen4moe.so` `316`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch, `0` waterfalls), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **RDNA 4 strict binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `6` packaged `gfx1201` kernel libraries:** `28` unique ELF objects, `2,756` kernels + `56` functions (`8,669,801/8,669,801` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (`6/6` PASS).
+- **Sanitizer and stock `rad-convert` checks (PR #338, PR #340):** `embed_packed_test` PASS under ASan + UBSan (`0` errors); stock `stilldeadcode/radiance:2.9.0` `rad-convert --plan-only` accepts `ktq_hpack` encodings with `0` `malformed encoding` errors.
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Implemented per-row `int8` planes and lossless Huffman `ktq_hpack` host tables across `ktqimport`, `ktqi`, `ktqquant`, and the Qwen 4, Qwen 3.5, Gemma 4, and Hy4-flash plugins (PR #338), aligned `ktq_hpack` plane 0 with stock `rad_enc_valid()` (PR #340), added `ktq_hpack` recipe validation in `tools/` (PR #339), and verified and packaged `ktq-2.9.0-r0.6.12`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.9.0-r0.6.11...ktq-2.9.0-r0.6.12
+
 ## ktq-2.9.0-r0.6.11 (2026-12-15)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.9.0` (Plugin ABI 50):** Replace your plugin folder or tarball and restart. No model re-conversion and no YAML changes are required.
