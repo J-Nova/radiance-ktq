@@ -8,7 +8,7 @@ Pure RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Qwen4-35B-A3B and Qw
 
 Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
 
-`libr4d_qwen4moe.so` exports only the **8 op schemas / 10 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
+`libr4d_qwen4moe.so` exports only the **19 op schemas / 23 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
 
 ## Implemented Ops
 
@@ -22,6 +22,17 @@ Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged at
 | `router_topk_f32` | `router_topk_f32` | Softmax top-k over f32 router logits (`M <= 65535`, `n_expert <= 512`, `top_k <= 32`) into i32 ids and bf16 weights. |
 | `router_topk_scatter_f32` | `router_topk_scatter_f32` | Fused f32-logit top-k selection and stable single-workgroup counting sort (`M * top_k <= 1024`). |
 | `router_gemm_topk_scatter_f32` | `router_gemm_topk_scatter_f32` | Fused bf16 router GEMM (plus optional bf16 shared gate), f32-logit top-k, and stable counting sort (`M <= 64`). |
+| `hc_enter_f32` | `hc_enter_f32` | Broadcast BF16 embedding into `hc` parallel `f32` HyperConn residual streams (opt-in `f32-residual`). |
+| `hc_write_f32` | `hc_write_f32` | Update `f32` HyperConn residual streams (`h[s] += inj[s] * y`) without BF16 narrowing of `h`. |
+| `hc_read_f32` | `hc_read_f32` | HyperConn grouped RMSNorm and low-rank gate over `f32` stream `h`: fast LDS decode (`M == 1`), multi-row Form-G decode (`M in 2..8`, reusing `down` across rows), plus vectorized deterministic `M`-independent tiled prefill (`M >= 9`, optional fused `i8`/`e4m3` + FWHT quant). |
+| `hc_write_read_f32` | `hc_write_read_f32` | TP1 fused `f32` HyperConn write-read junction (2-launch `aw` fusion at `M == 1`, Form-G multi-row read at `M in 2..8`). |
+| `gather_hc_write_f32` | `gather_hc_write_f32` | TP1 fused MoE gather (plus optional sigmoid shared arm) and `f32` HyperConn write. |
+| `gather_hc_write_read_f32` | `gather_hc_write_read_f32` | TP1 fused MoE gather and `f32` HyperConn write-read junction. |
+| `ar_hc_write_read_f32` / `ar_hc_write_read_f32_host` | `ar_hc_write_read_f32` | TP2 exact-wire P2P and host-mailbox BF16 all-reduce plus `f32` HyperConn write-read junction. |
+| `ar_gather_hc_write_read_f32` / `ar_gather_hc_write_read_f32_host` | `ar_gather_hc_write_read_f32` | TP2 exact-wire P2P and host-mailbox MoE gather, BF16 all-reduce, and `f32` HyperConn write-read junction. |
+| `ple_gate_f32` | `ple_gate_f32` | PLE dot-product gate with un-narrowed `f32` residual stream `q` (`bf16` `k`/`v`/`gv`/`gvn`). |
+| `add_f32_bf16` | `add_f32_bf16` | Elementwise `f32` stream add (`y = f32(a) + bf16_to_f32(b)`) for PLE residual updates. |
+| `gather_rows_f32` | `gather_rows_f32` | Gather rows from an `f32` stream into `f32` (`out_dtype=f32`, sparse prefill tail) or `bf16` (`out_dtype=bf16`, native MTP entry narrowing). |
 
 ## Usage
 

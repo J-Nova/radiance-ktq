@@ -111,11 +111,13 @@ static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_m
 
 }  /* namespace qwen4_dispatch */
 
-static const char* const kOptF32RouterVals[] = { "auto", "on", "off" };
+static const char* const kOptAutoOnOffVals[] = { "auto", "on", "off" };
 
 static const RadOptionSpec kOptions[] = {
-    { "f32-router", RAD_OPT_ENUM, "auto", kOptF32RouterVals, 3,
+    { "f32-router", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
       "keep MoE router logits in f32 through top-k (auto follows RADIANCE_Q4_F32_ROUTER, default off)" },
+    { "f32-residual", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
+      "keep HyperConn residual stream in f32 (auto follows RADIANCE_Q4_F32_RESID, default off)" },
 };
 
 extern "C" int rad_plugin_option_count(void) {

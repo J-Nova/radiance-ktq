@@ -41,6 +41,24 @@ int  r4d_rad_router_gemm_topk_scatter_f32_init(const RadParam*, int, int, int, v
 void r4d_rad_router_gemm_topk_scatter_f32_fini(void*);
 int  r4d_rad_router_gemm_topk_scatter_f32(const RadArgs*, RadStream);
 
+/* Opt-in f32-residual HyperConn kernels (r4d_hc_f32.hip). */
+int     r4d_rad_hc_enter_f32(const RadArgs*, RadStream);
+int     r4d_rad_hc_write_f32(const RadArgs*, RadStream);
+int64_t r4d_rad_hc_read_f32_scratch(const RadArgs*);
+int     r4d_rad_hc_read_f32(const RadArgs*, RadStream);
+int     r4d_rad_hc_write_read_f32(const RadArgs*, RadStream);
+
+/* Opt-in f32-residual TP1/TP2 HyperConn junctions (r4d_hc_junction_f32.hip, r4d_ar_hc_junction_f32.hip). */
+int r4d_rad_gather_hc_write_f32(const RadArgs*, RadStream);
+int r4d_rad_gather_hc_write_read_f32(const RadArgs*, RadStream);
+int r4d_rad_ar_hc_write_read_f32(const RadArgs*, RadStream);
+int r4d_rad_ar_gather_hc_write_read_f32(const RadArgs*, RadStream);
+
+/* Opt-in f32-residual PLE and stream utilities (r4d_ple_f32.hip). */
+int r4d_rad_ple_gate_f32(const RadArgs*, RadStream);
+int r4d_rad_add_f32_bf16(const RadArgs*, RadStream);
+int r4d_rad_gather_rows_f32(const RadArgs*, RadStream);
+
 /* Shape hooks (r4d_shapes.cpp). */
 int r4d_shape_qsa_score(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_ar_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
@@ -49,6 +67,16 @@ int r4d_shape_gather_hc_write_read(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_topk_f32(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_topk_scatter_f32(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_gemm_topk_scatter_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_enter_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_write_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_read_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_hc_write_read_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gather_hc_write_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gather_hc_write_read_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_ar_hc_write_read_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_ple_gate_f32(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_add_f32_bf16(const RadParam*, int, int, RadOpdDesc*);
+int r4d_shape_gather_rows_f32(const RadParam*, int, int, RadOpdDesc*);
 
 }  /* extern "C" */
 

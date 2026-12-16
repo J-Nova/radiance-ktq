@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     check(claims_fn != nullptr, "rad_arch_claims");
     check(opt_cnt_fn != nullptr && opt_at_fn != nullptr, "ABI 50 plugin-options exports present");
     if (opt_cnt_fn && opt_at_fn) {
-        check(opt_cnt_fn() == 1, "rad_plugin_option_count == 1");
+        check(opt_cnt_fn() == 2, "rad_plugin_option_count == 2");
         const RadOptionSpec* o0 = opt_at_fn(0);
         check(o0 != nullptr && o0->key && std::string(o0->key) == "f32-router",
               "option 0 key == f32-router");
@@ -112,7 +112,18 @@ int main(int argc, char** argv) {
               std::string(o0->values[1]) == "on" &&
               std::string(o0->values[2]) == "off",
               "f32-router enum values == {auto, on, off}");
-        check(opt_at_fn(-1) == nullptr && opt_at_fn(1) == nullptr,
+        const RadOptionSpec* o1 = opt_at_fn(1);
+        check(o1 != nullptr && o1->key && std::string(o1->key) == "f32-residual",
+              "option 1 key == f32-residual");
+        check(o1 != nullptr && o1->type == RAD_OPT_ENUM, "f32-residual type == RAD_OPT_ENUM");
+        check(o1 != nullptr && o1->deflt && std::string(o1->deflt) == "auto",
+              "f32-residual default == auto");
+        check(o1 != nullptr && o1->n_values == 3 && o1->values &&
+              std::string(o1->values[0]) == "auto" &&
+              std::string(o1->values[1]) == "on" &&
+              std::string(o1->values[2]) == "off",
+              "f32-residual enum values == {auto, on, off}");
+        check(opt_at_fn(-1) == nullptr && opt_at_fn(2) == nullptr,
               "rad_plugin_option_at out-of-range == nullptr");
     }
 

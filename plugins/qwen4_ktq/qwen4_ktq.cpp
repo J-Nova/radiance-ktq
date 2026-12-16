@@ -42,6 +42,7 @@
 #include <rad_prefill_split.h>
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
+#include "rad_block_hc_f32.h"
 #include "rad_block_ple.h"
 #include <arch/rad_block_vit.h>
 #include "rad_qsa_ktq.h"
@@ -87,6 +88,8 @@ using qwen4exp_ktq::MlpHcKTQ;
 using qwen4exp_ktq::MtpHcDenseKTQ;
 using qwen4exp_ktq::MtpHcKTQ;
 using qwen4exp_ktq::QsaIndexerKTQ;
+using qwen4exp_ktq::hc_declare_f32;
+using qwen4exp_ktq::hc_enter_declare_f32;
 using qwen4exp_ktq::kMtpDraftTopR;
 
 constexpr int64_t kPrefetchRows        = 16;
@@ -273,6 +276,7 @@ struct Model {
     bool              qsa_defer = false;
     bool              trunk_i8 = false;
     bool              trunk_rot = false;
+    bool              f32_resid = false;
     bool              media = false;
     bool              have_mtp = false;
     bool              have_df = false;
@@ -327,7 +331,7 @@ struct Model {
     rad_buf          b_sgate = 0, b_sgu = 0, b_sout = 0;
 #endif
     rad_buf          b_h_out = 0, b_hout = 0, b_logits = 0, b_logits_span = 0;
-    rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_hout = 0;
+    rad_buf          b_mtp_hin = 0, b_mtp_hw = 0, b_mtp_e = 0, b_mtp_inj = 0, b_mtp_hout = 0;
     rad_buf          b_mtp_dq = 0, b_mtp_ds = 0, b_mtp_dsum = 0;
     rad_buf          b_mtp_dlog = 0, b_mtp_didx = 0, b_mtp_dval = 0;
     rad_buf          b_mtp_dpair = 0, b_mtp_dgath = 0;
@@ -756,17 +760,21 @@ static void hc_read_tail_writes(const HyperConn& next, rad_buf* wr, int* n_wr) {
 }
 
 static rad_op decl_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& prev,
-                                 const HyperConn& next, int64_t rows, bool use_ar) {
+                                 const HyperConn& next, int64_t rows, bool use_ar,
+                                 bool f32_resid = false) {
     if (!qwen4_fuse_hc_junction_on() || rows < 1) return 0;
     if (g.act_dtype != RAD_BF16 || next.mix_e4m3 || !prev.op_write) return 0;
     if (use_ar) {
-        if (g.world != 2 || !prev.op_ar_write) return 0;
+        if (g.world != 2 || (!f32_resid && !prev.op_ar_write)) return 0;
     } else {
         /* Stock v2.6.0 hc_write_read (kRadSo_295) shares x INOUT and h INOUT across prev/next. */
         if (g.world != 1 || prev.w.x.x != next.w.x.x || prev.w.h != next.w.h) return 0;
     }
-    const char* op_name = use_ar ? "ar_hc_write_read" : "hc_write_read";
+    const char* op_name = f32_resid
+        ? (use_ar ? "ar_hc_write_read_f32" : "hc_write_read_f32")
+        : (use_ar ? "ar_hc_write_read" : "hc_write_read");
     if (!rad_op_declared(b, op_name)) return 0;
+    const char* dt = f32_resid ? "f32" : g.dtype;
 
     const rad_weight wts[4] = { next.w_norm, next.w_down, next.w_up, next.w_inj };
     const int n_wts = next.c.inject ? 4 : 3;
@@ -777,7 +785,7 @@ static rad_op decl_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& 
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                RAD_INT("hc", next.c.hc), RAD_INT("lowrank", next.c.lowrank),
                                RAD_INT("world_size", g.world), RAD_F64("eps", g.eps),
-                               RAD_STR("dtype", g.dtype), RAD_INT("wire", 0),
+                               RAD_STR("dtype", dt), RAD_INT("wire", 0),
                                RAD_F64("wadd", g.wadd), RAD_INT("inject", next.c.inject ? 1 : 0),
                                RAD_INT("group", next.c.quant ? RAD_SCALE_GROUP : 0),
                                RAD_INT("rotate", (next.c.rotate || next.xrot) ? 1 : 0),
@@ -787,7 +795,7 @@ static rad_op decl_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& 
         op = RAD_OP(b, op_name,
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                RAD_INT("hc", next.c.hc), RAD_INT("lowrank", next.c.lowrank),
-                               RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                               RAD_F64("eps", g.eps), RAD_STR("dtype", dt),
                                RAD_F64("wadd", g.wadd), RAD_INT("inject", next.c.inject ? 1 : 0),
                                RAD_INT("group", next.c.quant ? RAD_SCALE_GROUP : 0),
                                RAD_INT("rotate", (next.c.rotate || next.xrot) ? 1 : 0),
@@ -808,17 +816,19 @@ static rad_op decl_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& 
 
 #if !QWEN4_KTQ_DENSE
 static rad_op decl_gather_hc_write(RadBuilder* b, const Geom& g, const HyperConn& prev,
-                                   const HyperConn::GatherSrc& gs, int64_t rows) {
+                                   const HyperConn::GatherSrc& gs, int64_t rows,
+                                   bool f32_resid = false) {
     if (!qwen4_fuse_hc_junction_on() || g.world != 1 || rows < 1) return 0;
     if (g.act_dtype != RAD_BF16 || !prev.op_write || gs.top_k <= 0 ||
         !gs.ye || !gs.ew || !gs.sorted)
         return 0;
-    if (!rad_op_declared(b, "gather_hc_write")) return 0;
+    const char* op_name = f32_resid ? "gather_hc_write_f32" : "gather_hc_write";
+    if (!rad_op_declared(b, op_name)) return 0;
     const bool shared = gs.sh && gs.sg;
-    const rad_op op = RAD_OP(b, "gather_hc_write",
+    const rad_op op = RAD_OP(b, op_name,
                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                         RAD_INT("hc", prev.c.hc), RAD_INT("top_k", gs.top_k),
-                                        RAD_STR("dtype", g.dtype),
+                                        RAD_STR("dtype", f32_resid ? "f32" : g.dtype),
                                         RAD_STR("act", shared ? "sigmoid" : "none")),
                              RAD_NOWEIGHTS);
     if (!op || !rad_op_resolved(b, op)) return 0;
@@ -831,18 +841,21 @@ static rad_op decl_gather_hc_write(RadBuilder* b, const Geom& g, const HyperConn
 
 static rad_op decl_gather_hc_write_read(RadBuilder* b, const Geom& g, const HyperConn& prev,
                                         const HyperConn::GatherSrc& gs, const HyperConn& next,
-                                        int64_t rows, bool use_ar) {
+                                        int64_t rows, bool use_ar, bool f32_resid = false) {
     if (!qwen4_fuse_hc_junction_on() || rows < 1) return 0;
     if (g.act_dtype != RAD_BF16 || next.mix_e4m3 || !prev.op_write || gs.top_k <= 0 ||
         !gs.ye || !gs.ew || !gs.sorted)
         return 0;
     if (use_ar) {
-        if (g.world != 2 || !prev.op_ar_gather_write) return 0;
+        if (g.world != 2 || (!f32_resid && !prev.op_ar_gather_write)) return 0;
     } else {
         if (g.world != 1) return 0;
     }
-    const char* op_name = use_ar ? "ar_gather_hc_write_read" : "gather_hc_write_read";
+    const char* op_name = f32_resid
+        ? (use_ar ? "ar_gather_hc_write_read_f32" : "gather_hc_write_read_f32")
+        : (use_ar ? "ar_gather_hc_write_read" : "gather_hc_write_read");
     if (!rad_op_declared(b, op_name)) return 0;
+    const char* dt = f32_resid ? "f32" : g.dtype;
 
     const bool shared = gs.sh && gs.sg;
     const rad_weight wts[4] = { next.w_norm, next.w_down, next.w_up, next.w_inj };
@@ -854,7 +867,7 @@ static rad_op decl_gather_hc_write_read(RadBuilder* b, const Geom& g, const Hype
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                RAD_INT("hc", next.c.hc), RAD_INT("top_k", gs.top_k),
                                RAD_INT("lowrank", next.c.lowrank), RAD_INT("world_size", g.world),
-                               RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                               RAD_F64("eps", g.eps), RAD_STR("dtype", dt),
                                RAD_STR("act", shared ? "sigmoid" : "none"), RAD_INT("wire", 0),
                                RAD_F64("wadd", g.wadd), RAD_INT("inject", next.c.inject ? 1 : 0),
                                RAD_INT("group", next.c.quant ? RAD_SCALE_GROUP : 0),
@@ -866,7 +879,7 @@ static rad_op decl_gather_hc_write_read(RadBuilder* b, const Geom& g, const Hype
                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                RAD_INT("hc", next.c.hc), RAD_INT("top_k", gs.top_k),
                                RAD_INT("lowrank", next.c.lowrank), RAD_F64("eps", g.eps),
-                               RAD_STR("dtype", g.dtype),
+                               RAD_STR("dtype", dt),
                                RAD_STR("act", shared ? "sigmoid" : "none"),
                                RAD_F64("wadd", g.wadd), RAD_INT("inject", next.c.inject ? 1 : 0),
                                RAD_INT("group", next.c.quant ? RAD_SCALE_GROUP : 0),
@@ -1011,6 +1024,31 @@ static int parse_f32_router_opt(const RadModelMeta* meta, const char** src_out) 
     return -1;
 }
 
+static int parse_f32_resid_opt(const RadModelMeta* meta, const char** src_out) {
+    const char* opt = (meta && meta->options && meta->n_options > 0)
+        ? rad_param_gets(meta->options, meta->n_options, "f32-residual", "auto")
+        : "auto";
+    if (!opt || !opt[0] || std::strcmp(opt, "auto") == 0) {
+        const char* env = std::getenv("RADIANCE_Q4_F32_RESID");
+        if (env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 ||
+                    std::strcmp(env, "true") == 0)) {
+            if (src_out) *src_out = "RADIANCE_Q4_F32_RESID";
+            return 1;
+        }
+        if (src_out) *src_out = "default";
+        return 0;
+    }
+    if (std::strcmp(opt, "on") == 0) {
+        if (src_out) *src_out = "plugin-options: f32-residual=on";
+        return 1;
+    }
+    if (std::strcmp(opt, "off") == 0) {
+        if (src_out) *src_out = "plugin-options: f32-residual=off";
+        return 0;
+    }
+    return -1;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     KtqActScope act_scope(meta, QWEN4_KTQ_ARCH_ID);
     const int slot = rad_build_slot(ctx);
@@ -1052,6 +1090,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     (void)f32_router_src;
     (void)f32_router_opt;
 #endif
+
+    /* ---- Opt-in f32 residual stream option (ABI 50 plugin-options: f32-residual, env fallback
+     * RADIANCE_Q4_F32_RESID; default off). */
+    const char* f32_resid_src = "default";
+    const int f32_resid_opt = parse_f32_resid_opt(meta, &f32_resid_src);
+    if (f32_resid_opt < 0) {
+        std::fprintf(stderr, "radiance: %s: invalid plugin-options f32-residual value "
+                             "(expected auto, on, or off)\n", QWEN4_KTQ_ARCH_ID);
+        return RAD_E_INVAL;
+    }
+    if (f32_resid_opt > 0) {
+        if (!rad_op_declared(b, "hc_enter_f32") || !rad_op_declared(b, "hc_read_f32") ||
+            !rad_op_declared(b, "hc_write_f32")) {
+            std::fprintf(stderr,
+                         "radiance: %s: f32-residual requires hc_enter_f32, hc_read_f32, and "
+                         "hc_write_f32 (load libr4d_qwen4moe.so in server.kernels)\n",
+                         QWEN4_KTQ_ARCH_ID);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (ctx->cvec && (ctx->cvec->dir || ctx->cvec->tgate_tbl || ctx->cvec->cast_router)) {
+            std::fprintf(stderr,
+                         "radiance: %s: f32-residual is not supported with control vectors\n",
+                         QWEN4_KTQ_ARCH_ID);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.f32_resid = true;
+        rad_note(b, "%s: f32 residual stream enabled (%s; HyperConn stream h and inj in f32)",
+                 QWEN4_KTQ_ARCH_ID, f32_resid_src);
+    }
 
     /* ---- GatedResidual (HyperConn) geometry. */
     m.hccfg.hc      = meta_int_q4(meta, "hc_count", 0);
@@ -1097,6 +1164,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          "radiance: %s: invalid RADIANCE_PIPE_STAGE='%s' for %lld layers\n",
                          QWEN4_KTQ_ARCH_ID, raw ? raw : "", (long long)g.n_layer);
             return prc;
+        }
+        if (m.pipe.pipe_active() && m.f32_resid) {
+            std::fprintf(stderr,
+                         "radiance: %s: f32-residual is not supported with pipeline parallelism "
+                         "(RADIANCE_PIPE_STAGE)\n",
+                         QWEN4_KTQ_ARCH_ID);
+            return RAD_E_UNSUPPORTED;
         }
         if (m.pipe.pipe_active() && g.world > PipeRelay::kReaders) {
             std::fprintf(stderr,
@@ -1730,7 +1804,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t conv_dim = m.gcfg.conv_dim();
     const int64_t v_dim    = m.gcfg.v_dim();
 
-    m.b_h      = decl_b(b, nm.f("hc_stream"), g.act_dtype, {T, HN});
+    const uint32_t h_dt = m.f32_resid ? RAD_F32 : g.act_dtype;
+    m.b_h      = decl_b(b, nm.f("hc_stream"), h_dt,        {T, HN});
     m.a_x.x    = decl_b(b, nm.f("block_x"),   g.act_dtype, {T, g.n_embd});
     if (m.pipe_on && m.a_x.x) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.x));
     if (m.trunk_i8) {
@@ -1742,8 +1817,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (m.a_x.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, m.a_x.s8));
         }
     }
-    m.b_inj    = decl_b(b, nm.f("hc_inj"),    g.act_dtype, {T, m.hccfg.hc});
-    m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   g.act_dtype, {T, m.hccfg.hc});
+    m.b_inj    = decl_b(b, nm.f("hc_inj"),    h_dt,        {T, m.hccfg.hc});
+    m.b_inj2   = decl_b(b, nm.f("hc_inj2"),   h_dt,        {T, m.hccfg.hc});
     if (m.b_inj)  RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj));
     if (m.b_inj2) RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_inj2));
     if (m.pipe.is_last_stage()) {
@@ -1959,7 +2034,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             m.op_embed_ar = decl_all_reduce_exact(b, g, m.a_x.x, g.n_embd, T, g.dtype);
         }
-        RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
+        if (m.f32_resid)
+            RAD_ARCH_TRY(hc_enter_declare_f32(m.enter, b, g, m.hccfg.hc, m.a_x.x, m.b_h));
+        else
+            RAD_ARCH_TRY(m.enter.declare(b, g, m.hccfg.hc, m.a_x.x, m.b_h));
     } else if (m.n_stage0_taps > 0) {
         m.op_pipe_pack = rw(b, RAD_OP(b, "cast",
                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", HN),
@@ -2058,6 +2136,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             pc.shards     = meta_int_q4(meta, "split_ngram_parts", 512);
             pc.conv_width = meta_int_q4(meta, "ple_conv_kernel_size", 4);
             pc.dilation   = pc.ngram;
+            pc.f32_resid  = m.f32_resid;
             pc.rows       = ngram_table_rows(
                 meta_int_q4(meta, "ngram_vocab_size_base", 20000000),
                 pc.heads,
@@ -2095,15 +2174,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 pre, (long long)l);
         mixs.inject_w = nm.ckpt("%s.%lld.attn_hyper_connection.block_inject_weight.weight",
                                 pre, (long long)l);
-        RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
+        if (m.f32_resid)
+            RAD_ARCH_TRY(hc_declare_f32(lay.hc_mix, b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
+        else
+            RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
+                                            m.hccfg, hw, mixs));
 
-        /* Fused BF16 HyperConn junction from previous layer's FFN into this layer's attn/GDN
+        /* Fused HyperConn junction from previous layer's FFN into this layer's attn/GDN
          * (skipped across stage boundaries or when a PLE sits on this layer). */
         if (l > 0 && m.layers[(size_t)(l - 1)].owned &&
             !std::binary_search(ple_layers.begin(), ple_layers.end(), l)) {
             Layer& prev = m.layers[(size_t)(l - 1)];
-            if (qwen4_prefill_wread_on()) {
+            if (!m.f32_resid && qwen4_prefill_wread_on()) {
                 RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, prev.hc_ffn.w.inj, m.piece_rows));
             }
             const int64_t jrows = std::min<int64_t>(g.max_tok, kHcJunctionMaxRows);
@@ -2111,7 +2194,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (g.world == 1 || g.world == 2) {
                 const bool use_ar = (g.world == 2);
                 prev.op_ffn_to_next = decl_hc_write_read(b, g, prev.hc_ffn, lay.hc_mix,
-                                                         jrows, use_ar);
+                                                         jrows, use_ar, m.f32_resid);
                 if (prev.op_ffn_to_next) {
                     prev.ffn_next_rows = jrows;
                     prev.ffn_next_ar   = use_ar;
@@ -2123,29 +2206,62 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (g.world == 1 && can_gather && prev.op_gather_write != 0) {
                 const int64_t grows = std::min<int64_t>(jrows, prev.gather_write_rows);
                 prev.op_ffn_to_next = decl_gather_hc_write_read(
-                    b, g, prev.hc_ffn, prev.hc_ffn.gsrc, lay.hc_mix, grows, false);
+                    b, g, prev.hc_ffn, prev.hc_ffn.gsrc, lay.hc_mix, grows, false, m.f32_resid);
                 if (prev.op_ffn_to_next) {
                     prev.ffn_next_rows   = grows;
                     prev.ffn_next_gather = true;
                     prev.ffn_next_ar     = false;
                 }
-            } else if (g.world == 2 && can_gather && prev.hc_ffn.gather_rows > 0) {
-                const int64_t grows = std::min<int64_t>(jrows, prev.hc_ffn.gather_rows);
+            } else if (g.world == 2 && can_gather &&
+                       (m.f32_resid ? (prev.mlp.op_ar != 0 && prev.hc_ffn.gsrc.rows > 0)
+                                    : (prev.hc_ffn.gather_rows > 0))) {
+                const int64_t cap = m.f32_resid
+                                        ? std::min<int64_t>(prev.hc_ffn.gsrc.rows,
+                                                            ar_exact_write_rows(g))
+                                        : prev.hc_ffn.gather_rows;
+                const int64_t grows = std::min<int64_t>(jrows, cap);
                 prev.op_ffn_to_next = decl_gather_hc_write_read(
-                    b, g, prev.hc_ffn, prev.hc_ffn.gsrc, lay.hc_mix, grows, true);
+                    b, g, prev.hc_ffn, prev.hc_ffn.gsrc, lay.hc_mix, grows, true, m.f32_resid);
                 if (prev.op_ffn_to_next) {
                     prev.ffn_next_rows   = grows;
                     prev.ffn_next_gather = true;
                     prev.ffn_next_ar     = true;
+                    if (m.f32_resid) {
+                        prev.mlp.ar_out           = true;
+                        prev.mlp.ar_out_take      = kArOutExact;
+                        prev.mlp.ar_out_max_rows  = grows;
+                        prev.mlp.gather_out_rows  = grows;
+                        prev.mlp.gather_out_rows6 = 0;
+                    }
+                } else if (m.f32_resid) {
+                    const int64_t rcap = std::min<int64_t>(jrows, ar_exact_write_rows(g));
+                    prev.op_ffn_to_next = decl_hc_write_read(
+                        b, g, prev.hc_ffn, lay.hc_mix, rcap, true, true);
+                    if (prev.op_ffn_to_next) {
+                        prev.ffn_next_rows   = rcap;
+                        prev.ffn_next_gather = false;
+                        prev.ffn_next_ar     = true;
+                        prev.mlp.ar_out          = true;
+                        prev.mlp.ar_out_take     = kArOutExact;
+                        prev.mlp.ar_out_max_rows = rcap;
+                    }
                 }
-            } else if (g.world == 1 || g.world == 2) {
+            } else if (g.world == 1 || (g.world == 2 && (!m.f32_resid || prev.mlp.op_ar != 0))) {
                 const bool use_ar = (g.world == 2);
+                const int64_t rcap = (use_ar && m.f32_resid)
+                                         ? std::min<int64_t>(jrows, ar_exact_write_rows(g))
+                                         : jrows;
                 prev.op_ffn_to_next = decl_hc_write_read(b, g, prev.hc_ffn, lay.hc_mix,
-                                                         jrows, use_ar);
+                                                         rcap, use_ar, m.f32_resid);
                 if (prev.op_ffn_to_next) {
-                    prev.ffn_next_rows   = jrows;
+                    prev.ffn_next_rows   = rcap;
                     prev.ffn_next_gather = false;
                     prev.ffn_next_ar     = use_ar;
+                    if (m.f32_resid && use_ar) {
+                        prev.mlp.ar_out          = true;
+                        prev.mlp.ar_out_take     = kArOutExact;
+                        prev.mlp.ar_out_max_rows = rcap;
+                    }
                 }
             }
 #endif
@@ -2214,17 +2330,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 pre, (long long)l);
         HyperConn::Wire fw = hw;
         fw.inj = m.b_inj2;
-        RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
+        if (m.f32_resid)
+            RAD_ARCH_TRY(hc_declare_f32(lay.hc_ffn, b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
                                         m.hccfg, fw, ffns));
+        else
+            RAD_ARCH_TRY(lay.hc_ffn.declare(b, nm, g, nm.f("blk.%lld.ffn_hc", (long long)l),
+                                            m.hccfg, fw, ffns));
 
-        /* Fused BF16 HyperConn junction from this layer's attn/GDN into this layer's FFN. */
-        if (qwen4_prefill_wread_on()) {
+        /* Fused HyperConn junction from this layer's attn/GDN into this layer's FFN. */
+        if (!m.f32_resid && qwen4_prefill_wread_on()) {
             RAD_ARCH_TRY(lay.hc_ffn.declare_wread(b, lay.hc_mix.w.inj, m.piece_rows));
         }
         if (g.world == 1 || g.world == 2) {
             const int64_t jrows = std::min<int64_t>(g.max_tok, kHcJunctionMaxRows);
             const bool use_ar   = (g.world == 2);
-            lay.op_mix_to_ffn   = decl_hc_write_read(b, g, lay.hc_mix, lay.hc_ffn, jrows, use_ar);
+            lay.op_mix_to_ffn   = decl_hc_write_read(b, g, lay.hc_mix, lay.hc_ffn, jrows, use_ar,
+                                                     m.f32_resid);
             if (lay.op_mix_to_ffn) {
                 lay.mix_ffn_rows = jrows;
                 lay.mix_ffn_ar   = use_ar;
@@ -2253,12 +2374,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.mlp.sh_down_first_hi = kPrefetchRows;
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, false, false, kArNone,
                                      lay.hc_ffn.op_ar_write != 0));
-        if (lay.mlp.c.expert_ktqi && g.world == 1 && lay.hc_ffn.op_write != 0 &&
+        if (lay.mlp.c.expert_ktqi && g.world == 1 && !m.f32_resid && lay.hc_ffn.op_write != 0 &&
             lay.mlp.c.rows >= lay.mlp.dng_min_rows) {
             lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
-        } else if (lay.mlp.c.expert_ktqi && g.world > 1 && !m.moecfg.calib &&
-                   lay.mlp.c.rows >= 129) {
-            lay.mlp.dng_min_rows = 129;
+        } else if (lay.mlp.c.expert_ktqi && (g.world > 1 || m.f32_resid) && !m.moecfg.calib &&
+                   lay.mlp.c.rows >= (g.world > 1 ? 129 : lay.mlp.dng_min_rows)) {
+            if (g.world > 1) lay.mlp.dng_min_rows = 129;
             lay.mlp.declare_ktqi_down_gather(b);
         }
         {
@@ -2281,13 +2402,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 !lay.mlp.gather_inv) {
                 const int64_t grows = std::min<int64_t>(std::min<int64_t>(g.max_tok, gs.rows),
                                                         kHcJunctionMaxRows);
-                lay.op_gather_write = decl_gather_hc_write(b, g, lay.hc_ffn, gs, grows);
+                lay.op_gather_write = decl_gather_hc_write(b, g, lay.hc_ffn, gs, grows,
+                                                           m.f32_resid);
                 if (lay.op_gather_write) {
                     lay.hc_ffn.gsrc          = gs;
                     lay.gather_write_rows    = grows;
                     lay.mlp.gather_out_rows  = grows;
                     lay.mlp.gather_out_rows6 = grows;
                 }
+            } else if (m.f32_resid && g.world == 2 && !lay.mlp.op_combine &&
+                       !lay.mlp.gather_q8 && !lay.mlp.gather_inv) {
+                lay.hc_ffn.gsrc = gs;
             }
         }
 #endif
@@ -2306,7 +2431,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- Sequence-Parallel HyperConn (SP-HC) staging buffers and ops (world == 2 pipelined prefill).
      * Active only inside step_pipelined (m.pipe_on) where Lane 1 overlaps all_gather behind compute;
      * un-overlapped SP-HC in regular step() adds a serial P2P sync and is intentionally omitted. */
-    if (m.pipe_on && g.world == 2 && qwen4_sp_hc_on() && g.act_dtype == RAD_BF16 &&
+    if (!m.f32_resid && m.pipe_on && g.world == 2 && qwen4_sp_hc_on() && g.act_dtype == RAD_BF16 &&
         m.piece_rows >= 256 && rad_op_declared(b, "all_gather")) {
         int64_t sp_lo = m.pipe.layer_lo;
 #if !QWEN4_KTQ_DENSE
@@ -2421,13 +2546,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.pipe.is_last_stage()) {
     /* ---- Sparse prefill gather of wide stream before output_hc (when no tail tap). */
     if (!m.has_tail_tap) {
-        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
+        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), h_dt, {g.max_logit_rows, HN});
         if (!m.b_h_out) return RAD_E_INVAL;
-        m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
-                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                         RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
-                              RAD_NOWEIGHTS),
-                           {m.b_h}, {m.b_h_out});
+        if (m.f32_resid) {
+            if (!rad_op_declared(b, "gather_rows_f32")) {
+                std::fprintf(stderr,
+                             "radiance: %s: f32-residual requires gather_rows_f32 "
+                             "(load libr4d_qwen4moe.so in server.kernels)\n", QWEN4_KTQ_ARCH_ID);
+                return RAD_E_UNSUPPORTED;
+            }
+            m.op_gather_h = rw(b, RAD_OP(b, "gather_rows_f32",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("n", HN), RAD_STR("dtype", "f32"),
+                                             RAD_STR("out_dtype", "f32")),
+                                  RAD_NOWEIGHTS),
+                               {m.b_h}, {m.b_h_out});
+        } else {
+            m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                             RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                                  RAD_NOWEIGHTS),
+                               {m.b_h}, {m.b_h_out});
+        }
         if (!m.op_gather_h) return RAD_E_INVAL;
     }
 
@@ -2447,7 +2587,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "input_mix_weight_down.weight");
         mixs.mix_up   = nm.ckpt("model.language_model.hyper_connection_mixer."
                                 "input_mix_weight_up.weight");
-        RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+        if (m.f32_resid)
+            RAD_ARCH_TRY(hc_declare_f32(m.mixer, b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+        else
+            RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
         if (!m.layers.empty()) {
             Layer& last = m.layers.back();
             const int64_t jrows = std::min<int64_t>(g.max_tok, kHcJunctionMaxRows);
@@ -2455,7 +2598,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (g.world == 1 || g.world == 2) {
                 const bool use_ar = (g.world == 2);
                 last.op_ffn_to_next = decl_hc_write_read(b, g, last.hc_ffn, m.mixer,
-                                                         jrows, use_ar);
+                                                         jrows, use_ar, m.f32_resid);
                 if (last.op_ffn_to_next) {
                     last.ffn_next_rows = jrows;
                     last.ffn_next_ar   = use_ar;
@@ -2467,25 +2610,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (g.world == 1 && can_gather && last.op_gather_write != 0) {
                 const int64_t grows = std::min<int64_t>(jrows, last.gather_write_rows);
                 last.op_ffn_to_next = decl_gather_hc_write_read(
-                    b, g, last.hc_ffn, last.hc_ffn.gsrc, m.mixer, grows, false);
+                    b, g, last.hc_ffn, last.hc_ffn.gsrc, m.mixer, grows, false, m.f32_resid);
                 if (last.op_ffn_to_next) {
                     last.ffn_next_rows   = grows;
                     last.ffn_next_gather = true;
                     last.ffn_next_ar     = false;
                 }
-            } else if (g.world == 2 && can_gather && last.hc_ffn.gather_rows > 0) {
+            } else if (!m.f32_resid && g.world == 2 && can_gather &&
+                       last.hc_ffn.gather_rows > 0) {
                 const int64_t grows = std::min<int64_t>(jrows, last.hc_ffn.gather_rows);
                 last.op_ffn_to_next = decl_gather_hc_write_read(
-                    b, g, last.hc_ffn, last.hc_ffn.gsrc, m.mixer, grows, true);
+                    b, g, last.hc_ffn, last.hc_ffn.gsrc, m.mixer, grows, true, false);
                 if (last.op_ffn_to_next) {
                     last.ffn_next_rows   = grows;
                     last.ffn_next_gather = true;
                     last.ffn_next_ar     = true;
                 }
-            } else if (g.world == 1 || g.world == 2) {
+            } else if (g.world == 1 || (!m.f32_resid && g.world == 2)) {
                 const bool use_ar = (g.world == 2);
                 last.op_ffn_to_next = decl_hc_write_read(b, g, last.hc_ffn, m.mixer,
-                                                         jrows, use_ar);
+                                                         jrows, use_ar, m.f32_resid);
                 if (last.op_ffn_to_next) {
                     last.ffn_next_rows   = jrows;
                     last.ffn_next_gather = false;
@@ -2560,6 +2704,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hin  = decl_b(b, nm.f("mtp_hin"),  g.act_dtype, {T, HN});
         m.b_mtp_hw   = decl_b(b, nm.f("mtp_hw"),   g.act_dtype, {T, HN});
         m.b_mtp_e    = decl_b(b, nm.f("mtp_e"),    g.act_dtype, {T, g.n_embd});
+        if (m.f32_resid) {
+            m.b_mtp_inj = decl_b(b, nm.f("mtp_inj"), g.act_dtype, {T, m.hccfg.hc});
+            if (!m.b_mtp_inj) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_mtp_inj));
+        }
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         if (!m.b_mtp_hin || !m.b_mtp_hw || !m.b_mtp_e || !m.b_mtp_hout) return RAD_E_INVAL;
 
@@ -2621,7 +2770,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.hin    = m.b_mtp_hin;
         tw.hw     = m.b_mtp_hw;
         tw.e      = m.b_mtp_e;
-        tw.inj    = m.b_inj;
+        tw.inj    = m.f32_resid ? m.b_mtp_inj : m.b_inj;
         tw.hout   = m.b_mtp_hout;
         tw.logits = m.b_logits;
         tw.x      = ActQ{}; tw.x.x = m.a_x.x;
@@ -2643,7 +2792,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.hin    = m.b_mtp_hin;
         tw.hw     = m.b_mtp_hw;
         tw.e      = m.b_mtp_e;
-        tw.inj    = m.b_inj;
+        tw.inj    = m.f32_resid ? m.b_mtp_inj : m.b_inj;
         tw.hout   = m.b_mtp_hout;
         tw.logits = m.b_logits;
         tw.x      = m.a_x;
@@ -2787,7 +2936,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
 
         RAD_ARCH_TRY(rad_bind_layer_kv(b, ml, m.kv_full));
-        m.mtp.media = m.media;
+        m.mtp.media   = m.media;
+        m.mtp.src_f32 = m.f32_resid;
 #if QWEN4_KTQ_DENSE
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, ml, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, &m.wt_lm_head, m.hccfg, g.max_spec, tw, ts,
@@ -3435,7 +3585,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* DFlash2 captures the contracted HyperConn attention input of layer (target_id + 1),
          * matching SGLang's layer[target_id + 1].attn_boundary.prepare capture site. */
         issue_taps_after_read(c, m, (int64_t)li, T);
-        const bool mix_own_ar = li_sp ? true : !l.hc_mix.takes_ar(T);
+        const bool fuse_mix_ffn =
+            !li_sp && l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
+            (!l.mix_ffn_ar || ar_exact_write_takes(g, T));
+        const bool mix_ar_folded = l.hc_mix.takes_ar(T) || (fuse_mix_ffn && l.mix_ffn_ar);
+        const bool mix_own_ar = li_sp ? true : !mix_ar_folded;
         if (l.full) {
             if (l.qsa.on()) {
                 const int use = l.attn.qsa_use(batch);
@@ -3468,9 +3622,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
                                                                  : l.op_pf_router,
                             l.mlp.w_router, T);
 #endif
-        const bool fuse_mix_ffn =
-            !li_sp && l.op_mix_to_ffn != 0 && no_ckpt_cut && T >= 1 && T <= l.mix_ffn_rows &&
-            (!l.mix_ffn_ar || ar_exact_write_takes(g, T));
         if (fuse_mix_ffn) {
             issue_hc_write_read(c, l.op_mix_to_ffn, T, l.mix_ffn_ar, l.hc_mix, l.hc_ffn);
         } else if (li_sp) {
@@ -3497,8 +3648,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.hc_mix.write(c, T, 0, T);
             l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
         }
+        const bool last_layer = (li + 1 == m.layers.size());
+        const bool last_owned = ((int64_t)li + 1 == m.pipe.layer_hi);
+        const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
+        const bool allow_ckpt_fuse = m.f32_resid && l.ffn_next_ar && !QWEN4_KTQ_DENSE;
+        const bool fuse_ffn_next =
+            !li_sp && l.op_ffn_to_next != 0 && (no_ckpt_cut || allow_ckpt_fuse) && !cvec_active &&
+            !(last_layer && (sparse_tail || skip_mixer)) &&
+            T >= 1 && T <= l.ffn_next_rows &&
+            (!l.ffn_next_ar || ar_exact_write_takes(g, T));
 #if QWEN4_KTQ_DENSE
-        l.mlp.step(c, batch, li_sp ? true : !l.hc_ffn.takes_ar(T));
+        const bool ffn_ar_folded = l.hc_ffn.takes_ar(T) || (fuse_ffn_next && l.ffn_next_ar);
+        l.mlp.step(c, batch, li_sp ? true : !ffn_ar_folded);
 #else
         l.mlp.step(c, batch);
         if (li_sp && l.hc_ffn.takes_ar(T)) {
@@ -3506,14 +3667,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.mlp.issue_ar(c, 0, T, false);
         }
 #endif
-        const bool last_layer = (li + 1 == m.layers.size());
-        const bool last_owned = ((int64_t)li + 1 == m.pipe.layer_hi);
-        const HyperConn& next_hc = last_layer ? m.mixer : m.layers[li + 1].hc_mix;
-        const bool fuse_ffn_next =
-            !li_sp && l.op_ffn_to_next != 0 && no_ckpt_cut && !cvec_active &&
-            !(last_layer && (sparse_tail || skip_mixer)) &&
-            T >= 1 && T <= l.ffn_next_rows &&
-            (!l.ffn_next_ar || ar_exact_write_takes(g, T));
         if (fuse_ffn_next) {
 #if !QWEN4_KTQ_DENSE
             if (l.ffn_next_gather)
