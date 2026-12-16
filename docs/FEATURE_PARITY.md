@@ -1,15 +1,15 @@
-# Stock Radiance v2.10.0 (ABI 51) Feature Parity Matrix
+# Stock Radiance v2.10.1 (ABI 51) Feature Parity Matrix
 
-This matrix compares unmodified stock Radiance `v2.10.0` (Plugin ABI 51) against the out-of-tree plugins in `radiance-ktq`.
+This matrix compares unmodified stock Radiance `v2.10.1` (Plugin ABI 51) against the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.10.0` (ABI 51).
-- `CORE`: Requires upstream Radiance core support (no ABI 51 hook in stock `v2.10.0`).
+- `YES`: Supported and verified on stock Radiance `v2.10.1` (ABI 51).
+- `CORE`: Requires upstream Radiance core support (no ABI 51 hook in stock `v2.10.1`).
 - `N/A`: Does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.10.0` Feature | ABI 51 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
+| Stock `v2.10.1` Feature | ABI 51 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism | `--tp 1\|2\|4\|8` | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1..8) |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
@@ -48,9 +48,9 @@ Notes:
 | `ktqi` MoE (`gate_up`/`up`/`down`/`down_gather`/`_mod4`) | YES | Width-sharded TP and EP, `relu2` ungated up, deterministic int32 `down_gather`, 4-class `_mod4` ETP, smooth decode K-split, ABI 51 `plugin-options:`, `SideOps`, optional protected BF16 outlier experts. |
 | ABI 51 Kernel Chaining (`rad_kernel_chain`) | YES | Automated `tools/chain_scalar_audit_oot.py --check` (`0` bad) covers all 6 HIP kernel plugins. |
 | KTQ Embeddings & Rerank | YES | `embed_ktqi`, `embed_tq`, `embed_lookup_packed` (`ktq_hpack` lossless Huffman host tables and per-row `int8` planes), and `ktqi_rerank` with `vocab_off` and legacy `exl3i` compatibility. |
-| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (5 ops, BF16 WMMA HC Form G/S + Wave32 WMMA `qsa_score_h16`, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (1 op, chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.0`). |
+| Delta Kernel Plugins (`libr4d_*`) | YES | `libr4d_qwen4_prefill` (1 op, zero-LDS `BQ=2`/`BQ=4` QSA prefill), `libr4d_qwen4moe` (14 ops, BF16 WMMA HC Form G/S + Wave32 WMMA `qsa_score_h16` + opt-in f32 router/residual, `0` stock overrides), `libr4d_hy4flash` (12 ops, `0` stock overrides), `libr4d_ricursive` (6 ops, SWA fast path + chained `swiglu_clamped_bf16`), `libr4d_bailing` (1 op, chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.1`). |
 
-## 3. Known Upstream Core Boundaries (Stock `v2.10.0`)
+## 3. Known Upstream Core Boundaries (Stock `v2.10.1`)
 
 1. **Runtime LoRA on `ktqi_dense`:** Stock `core/lora/lora.cpp` binds LoRA only to `gemm_nt*` ops. Plain BF16 projections remain LoRA-compatible, while LoRA on `ktqi_dense` requires an upstream `core/lora` update.
-2. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.10.0` `core/text/chatfmt.cpp` lacks Hermes `TAG_WITH_JSON` tool parsing. `<think>` reasoning works; OpenAI `tools=[...]` awaits upstream `chatfmt.cpp` support.
+2. **Hermes JSON-in-XML Tool Calls (`ricursive_ktq` / Ripple-65B):** Stock `v2.10.1` `core/text/chatfmt.cpp` lacks Hermes `TAG_WITH_JSON` tool parsing. `<think>` reasoning works; OpenAI `tools=[...]` awaits upstream `chatfmt.cpp` support.
