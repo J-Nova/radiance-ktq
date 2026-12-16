@@ -1295,10 +1295,10 @@ int hpack_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* s
 int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
                  int64_t row0, int64_t rows, float* out) {
     if (!e || !planes || !out) return RAD_E_INVAL;
-    int64_t enc_rows = 0, scap = 0, sbc = 0;
+    int64_t enc_cols = 0, scap = 0, sbc = 0;
     int has_sc = 0, gsc = 0;
     uint32_t sdt = 0;
-    const int erc = ktq_hpack_encoding_read(e, &enc_rows, &scap, &has_sc, &sdt, &sbc, &gsc);
+    const int erc = ktq_hpack_encoding_read(e, &enc_cols, &scap, &has_sc, &sdt, &sbc, &gsc);
     if (erc != RAD_OK) return erc;
     if (!planes[KTQ_HPACK_PLANE_HEADER] || !planes[KTQ_HPACK_PLANE_OFFSETS] ||
         !planes[KTQ_HPACK_PLANE_STREAM])
@@ -1309,7 +1309,7 @@ int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* cons
     const int hrc = ktq_hpack_header_read(
         static_cast<const uint8_t*>(planes[KTQ_HPACK_PLANE_HEADER]), &hdr);
     if (hrc != RAD_OK) return hrc;
-    if ((int64_t)hdr.rows != enc_rows) return RAD_E_SHAPE;
+    if ((int64_t)hdr.cols != enc_cols) return RAD_E_SHAPE;
     if (w && (w->rows != (int64_t)hdr.rows || w->cols != (int64_t)hdr.cols)) return RAD_E_SHAPE;
     if (row0 < 0 || rows < 0 || rows > (int64_t)hdr.rows || row0 > (int64_t)hdr.rows - rows)
         return RAD_E_SHAPE;
@@ -1332,11 +1332,12 @@ int hpack_decode(const RadEncoding* e, const RadQuantWeight* w, const void* cons
     for (int64_t i = 0; i < rows; ++i) {
         const int64_t r = row0 + i;
         const uint64_t raw0 = offsets[r];
-        const uint64_t raw1 = offsets[r + 1];
         const uint64_t o0 = raw0 & KTQ_HPACK_ROW_OFF_MASK;
-        const uint64_t o1 = raw1 & KTQ_HPACK_ROW_OFF_MASK;
+        const uint64_t o1 = (r + 1 < (int64_t)hdr.rows)
+                                ? (offsets[r + 1] & KTQ_HPACK_ROW_OFF_MASK)
+                                : hdr.stream_used_bytes;
         const int is_raw = (raw0 & KTQ_HPACK_ROW_RAW_FLAG) != 0;
-        if (o1 < o0 || o1 > (uint64_t)scap) return RAD_E_FORMAT;
+        if (o1 < o0 || o1 > hdr.stream_used_bytes || o1 > (uint64_t)scap) return RAD_E_FORMAT;
         const void* row_sc = nullptr;
         if (has_sc) {
             row_sc = gsc ? sc_base : (sc_base + r * ng * sc_elem_bytes);

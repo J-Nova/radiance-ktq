@@ -144,7 +144,7 @@ int embed_packed_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
         d.dtype = RAD_U8; d.shape[0] = 1; d.shape[1] = KTQ_HPACK_HEADER_BYTES; d.fill = RAD_FILL_INDEX;
         break;
     case EMBED_PACKED_OFFSETS:
-        d.dtype = RAD_I64; d.shape[0] = g.nv + 1; d.shape[1] = 1; d.fill = RAD_FILL_INDEX;
+        d.dtype = RAD_I64; d.shape[0] = g.nv; d.shape[1] = 1; d.fill = RAD_FILL_INDEX;
         break;
     case EMBED_PACKED_STREAM:
         d.dtype = RAD_U8; d.shape[0] = 1; d.shape[1] = g.nv * g.ne; d.fill = RAD_FILL_INDEX;
@@ -169,12 +169,12 @@ int embed_packed_layout(const RadParam* p, int n_p, int operand, const RadEncodi
     (void)planes; (void)n_planes; (void)out;
     Geom g;
     if (parse_geom(p, n_p, &g) != RAD_OK) return RAD_E_SHAPE;
-    int64_t rows = 0, scap = 0, sbc = 0;
+    int64_t cols = 0, scap = 0, sbc = 0;
     int has_sc = 0, gsc = 0;
     uint32_t sdt = 0;
-    if (!enc || !sel || ktq_hpack_encoding_read(enc, &rows, &scap, &has_sc, &sdt, &sbc, &gsc) != RAD_OK)
+    if (!enc || !sel || ktq_hpack_encoding_read(enc, &cols, &scap, &has_sc, &sdt, &sbc, &gsc) != RAD_OK)
         return RAD_E_DTYPE;
-    if (rows != g.nv) return RAD_E_SHAPE;
+    if (cols != g.ne) return RAD_E_SHAPE;
     const int want = operand == EMBED_PACKED_HEADER  ? KTQ_HPACK_PLANE_HEADER
                    : operand == EMBED_PACKED_OFFSETS ? KTQ_HPACK_PLANE_OFFSETS
                    : operand == EMBED_PACKED_STREAM  ? KTQ_HPACK_PLANE_STREAM
@@ -210,7 +210,7 @@ int embed_packed_host_launch(const RadArgs* a, RadStream s) {
         return RAD_E_STRIDE;
 
     if (rad_tensor_numel(hdr) < KTQ_HPACK_HEADER_BYTES) return RAD_E_SHAPE;
-    if (rad_tensor_numel(off) < g.nv + 1) return RAD_E_SHAPE;
+    if (rad_tensor_numel(off) < g.nv) return RAD_E_SHAPE;
 
     const int64_t x_numel = rad_tensor_numel(x);
     if (x_numel <= 0 || (x_numel % g.ne) != 0) return RAD_E_SHAPE;
@@ -292,11 +292,12 @@ int embed_packed_host_launch(const RadArgs* a, RadStream s) {
                 continue;
             }
             const uint64_t raw0 = offsets[id];
-            const uint64_t raw1 = offsets[id + 1];
             const uint64_t o0 = raw0 & KTQ_HPACK_ROW_OFF_MASK;
-            const uint64_t o1 = raw1 & KTQ_HPACK_ROW_OFF_MASK;
+            const uint64_t o1 = (id + 1 < g.nv)
+                                    ? (offsets[id + 1] & KTQ_HPACK_ROW_OFF_MASK)
+                                    : dec->stream_used_bytes;
             const int is_raw = (raw0 & KTQ_HPACK_ROW_RAW_FLAG) != 0;
-            if (o1 < o0 || o1 > (uint64_t)stream_bytes) {
+            if (o1 < o0 || o1 > dec->stream_used_bytes || o1 > (uint64_t)stream_bytes) {
                 local_rc = RAD_E_FORMAT;
                 break;
             }

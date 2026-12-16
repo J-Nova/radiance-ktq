@@ -2038,18 +2038,19 @@ void test_ktq_hpack(const RadQuantizerInfo* qhp) {
         op.s("payload", payload).s("scale", sc_dt).i("group", grp).f("ratio", ratio);
         RadEncoding enc{};
         check(qhp->encoding(op.data(), op.n(), &qw, &enc) == RAD_OK, "hpack encoding ok");
+        check(rad_enc_valid(&enc) == 1, "hpack encoding passes stock rad_enc_valid");
         check(ktq_hpack_encoding_is(&enc), "hpack encoding scheme is ktq_hpack");
         check(qhp->row_block(op.data(), op.n(), &qw) == 0, "hpack row_block is 0");
 
-        int64_t enc_rows = 0, scap = 0, sbc = 0;
+        int64_t enc_cols = 0, scap = 0, sbc = 0;
         int has_sc = 0, gsc = 0;
         uint32_t sdt = 0;
-        check(ktq_hpack_encoding_read(&enc, &enc_rows, &scap, &has_sc, &sdt, &sbc, &gsc) == RAD_OK,
+        check(ktq_hpack_encoding_read(&enc, &enc_cols, &scap, &has_sc, &sdt, &sbc, &gsc) == RAD_OK,
               "hpack encoding_read ok");
-        check(enc_rows == rows && scap > 0, "hpack encoding_read rows/cap ok");
+        check(enc_cols == cols && scap > 0, "hpack encoding_read cols/cap ok");
 
         std::vector<uint8_t> hdr(KTQ_HPACK_HEADER_BYTES, 0);
-        std::vector<uint64_t> off((size_t)(rows + 1), 0);
+        std::vector<uint64_t> off((size_t)rows, 0);
         std::vector<uint8_t> stm((size_t)scap, 0);
         std::vector<uint8_t> sc;
         if (has_sc) {
@@ -2057,8 +2058,16 @@ void test_ktq_hpack(const RadQuantizerInfo* qhp) {
             const int64_t nsc = gsc ? 1 : rows * (cols / (sbc ? sbc : cols));
             sc.assign((size_t)(nsc * eb), 0);
         }
-        void* outs[4] = { hdr.data(), off.data(), stm.data(), has_sc ? sc.data() : nullptr };
-        const void* ins[4] = { hdr.data(), off.data(), stm.data(), has_sc ? sc.data() : nullptr };
+        void* outs[4] = {};
+        outs[KTQ_HPACK_PLANE_OFFSETS] = off.data();
+        outs[KTQ_HPACK_PLANE_HEADER]  = hdr.data();
+        outs[KTQ_HPACK_PLANE_STREAM]  = stm.data();
+        outs[KTQ_HPACK_PLANE_SCALE]   = has_sc ? sc.data() : nullptr;
+        const void* ins[4] = {};
+        ins[KTQ_HPACK_PLANE_OFFSETS] = off.data();
+        ins[KTQ_HPACK_PLANE_HEADER]  = hdr.data();
+        ins[KTQ_HPACK_PLANE_STREAM]  = stm.data();
+        ins[KTQ_HPACK_PLANE_SCALE]   = has_sc ? sc.data() : nullptr;
         const int qrc = qhp->quantize(op.data(), op.n(), &qw, src.data(), 0, rows, outs);
         check(qrc == RAD_OK, "hpack quantize ok");
 
@@ -2107,10 +2116,14 @@ void test_ktq_hpack(const RadQuantizerInfo* qhp) {
         check(ktq_hpack_encoding_read(&enc, nullptr, &scap, nullptr, nullptr, nullptr, nullptr) == RAD_OK,
               "hpack tiny ratio read ok");
         std::vector<uint8_t> hdr(KTQ_HPACK_HEADER_BYTES, 0);
-        std::vector<uint64_t> off((size_t)(rows + 1), 0);
+        std::vector<uint64_t> off((size_t)rows, 0);
         std::vector<uint8_t> stm((size_t)scap, 0);
         std::vector<uint8_t> sc((size_t)(rows * 2), 0);
-        void* outs[4] = { hdr.data(), off.data(), stm.data(), sc.data() };
+        void* outs[4] = {};
+        outs[KTQ_HPACK_PLANE_OFFSETS] = off.data();
+        outs[KTQ_HPACK_PLANE_HEADER]  = hdr.data();
+        outs[KTQ_HPACK_PLANE_STREAM]  = stm.data();
+        outs[KTQ_HPACK_PLANE_SCALE]   = sc.data();
         check(qhp->quantize(op.data(), op.n(), &qw, src.data(), 0, rows, outs) == RAD_E_NOMEM,
               "hpack undersized ratio refuses with RAD_E_NOMEM");
     }
