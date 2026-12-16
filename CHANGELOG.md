@@ -2,6 +2,44 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.10.1-r0.6.14 (2026-12-16)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `v2.10.0`). Replace your plugin folder or tarball and upgrade Radiance to `v2.10.1`. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Full Radiance `v2.10.1` support with fused rotated-INT8 gated GEMM folds:** Rebuilt all 16 out-of-tree plugins against stock `stilldeadcode/radiance:2.10.1` (ABI 51) and wired the new `v2.10.1` `moe_gemm_q_gated` and `gemm_nt_q_gated` (`i8a8h`, `M <= 64`) fusions into `MoeQKTQ` (routed and shared experts) and `Dflash2Ktq`, cutting launch overhead on Qwen 4 hybrid `i8a8h` shared experts, rotated-INT8 MTP drafters, and rotated-INT8 DFlash2 drafters.
+- **Per-tensor stock rotated INT8 (`i8a8h`) across all KTQ architectures:** Extended mixed `i8a8h` + `ktqi` linear support beyond `qwen35_ktq` to `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash`, and `ricursive_ktq`, so sensitive linear groups can stay at near-lossless stock rotated INT8 alongside `ktqi` weights in the same `.rad` container.
+- **Opt-in FP32 HyperConn residual stream for Qwen 4 (`f32-residual`):** Added chained RDNA 4 FP32 HyperConn residual kernels in `libr4d_qwen4moe.so` (`0` spills) and the `f32-residual` plugin option (`auto` / `on` / `off`) in `qwen4_ktq` to reduce BF16 accumulation drift across deep residual stacks.
+- **Updated Qwen 4 serving profiles and fast TP2 config:** Refreshed the Qwen 4 35B-A3B TP1/TP2 example YAMLs and added a ready-to-run `examples/qwen4-35b-a3b-tp2-fast.yaml` max-speed configuration.
+- **Clean RDNA 4 binary audit across all 16 OOT plugins:** Verified `0` errors and `0` warnings across all `2,850` shipped `gfx1201` kernels (`100.0%` decoded), `398` shared ops with `0` schema disagreements, and `43/43` host tests.
+
+### Added
+- **Radiance `v2.10.1` target bump and fused `i8a8h` gated GEMM folds (PR #354):**
+  - Bumped `radiance-target.json`, CMake defaults, Dockerfiles, CI workflows, installer, and release/smoke tooling from `v2.10.0` to `v2.10.1` (Plugin ABI 51 unchanged).
+  - Wired optional `moe_gemm_q_gated` in `common/ktq_arch/rad_block_moe_q_ktq.h` (`MoeQKTQ`) for single two-class plain rotated-INT8 (`fmt 10`) routed cohorts via `rad_decl_op_optional` + `rad_op_resolved`, skipping `gated_had_quant_i8g` when active and keeping unfused fallbacks intact.
+  - Wired `decl_gated_fold_i8` (`gemm_nt_q_gated`, `M <= 64`) in `MoeQKTQ` (`!sh_gu_ktq && !sh_dn_ktq`) and `common/ktq_arch/rad_block_dflash2_ktq.h` (`Dflash2Ktq`), with host test coverage for decode/verify, `T > 64` fallback, and rotated-INT8 MTP rounds in `plugins/qwen4_ktq/tests/qwen4_ktq_test.cpp`.
+- **Per-tensor stock rotated INT8 (`i8a8h`) records across all remaining KTQ architecture plugins (PR #351, Ref #343):**
+  - Wired `KtqDenseWeight::is_i8` and `KtqI8In` across `qwen4_ktq` (GDN, QSA, Qwen 4 dense MLP, shared experts, PLE, MTP), `gemma4_ktq` (attention, MLP, shared experts, assistant head), `bailing_ktq` (KDA, MLA, MLP, shared experts, MTP), `nemotronh_ktq`, `nemotron35_embed_ktq`, `hyv4flash` (MLA, dense/shared MLP, DFly2), and `ricursive_ktq`, with shared-input group refusal checks and host unit tests.
+- **Opt-in FP32 HyperConn residual stream for Qwen 4 (PR #331):**
+  - Added level-2 chained RDNA 4 FP32 HyperConn kernels (`hc_enter_f32`, `hc_read_f32`, `hc_write_f32`, `ple_gate_f32`, `add_f32_bf16`, `gather_rows_f32`) in `plugins/libr4d_qwen4moe/` (`0` spills, `0` private scratch, `0` waterfalls).
+  - Added the `f32-residual` plugin option (`auto` / `on` / `off`, plus `RADIANCE_Q4_F32_RESIDUAL` override) and `rad_block_hc_f32.h` in `plugins/qwen4_ktq/` with full host unit tests covering TP, PLE, MTP, DFlash2, dense Qwen 4, and unsupported-configuration refusals.
+- **Qwen 4 35B-A3B serving profiles and max-speed TP2 YAML (PR #349, PR #350):**
+  - Updated TP1/TP2 serving profiles and speed guidance in `examples/` and added ready-to-run `examples/qwen4-35b-a3b-tp2-fast.yaml`.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification (`tools/verify_oot.sh`) against unmodified stock Radiance `v2.10.1` SDK (Plugin ABI 51, `gfx1201`):**
+  - `261/261` targets, `43/43` host unit and ABI 51 claim tests (`104/104` Python tool tests), `13/13` isolated per-plugin `Release` builds PASS, `rad-schemas` `398` shared / `0` disagree, `chain_scalar_audit_oot.py` `1,361` chained kernels (`1,313` keep `s_dcache_inv`, `48` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,358` kernels across all `5` pure OOT kernel plugins (`ktqi.so` `1,896`, `libr4d_qwen4moe.so` `410`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang 24 host verification (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.10.1` SDK):** `138/138` targets built cleanly and `36/36` host CTests PASS.
+- **RDNA 4 strict binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `6` packaged `gfx1201` kernel libraries:** `32` unique ELF objects, `2,850` kernels + `64` functions (`8,858,247/8,858,247` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (`6/6` PASS).
+
+### Contributors
+- [@eddie168](https://codeberg.org/eddie168): Added the opt-in FP32 HyperConn residual stream kernels (`hc_enter_f32`, `hc_read_f32`, `hc_write_f32`, `ple_gate_f32`, `add_f32_bf16`, `gather_rows_f32`) in `libr4d_qwen4moe` and the `f32-residual` option and host test suite in `qwen4_ktq` (PR #331).
+- [@keptn42](https://codeberg.org/keptn42): Ported all 16 OOT plugins and tooling to Radiance `v2.10.1` and wired the `v2.10.1` fused `i8a8h` gated folds (`moe_gemm_q_gated` and `gemm_nt_q_gated`) into `MoeQKTQ` and `Dflash2Ktq` (PR #354), extended per-tensor stock rotated INT8 (`i8a8h`) support across all remaining KTQ architecture plugins (PR #351), refreshed the Qwen 4 TP1/TP2 serving profiles and fast YAML (PR #349, PR #350), and verified and packaged `ktq-2.10.1-r0.6.14`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.10.0-r0.6.13...ktq-2.10.1-r0.6.14
+
 ## ktq-2.10.0-r0.6.13 (2026-12-16)
 
 > **Radiance `v2.10.0` (Plugin ABI 51) upgrade:** Targets unmodified `stilldeadcode/radiance:2.10.0` (ABI 51). Upgrade Radiance and the plugin tarball together (ABI 51 plugins do not load on Radiance `v2.9.0`). Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
