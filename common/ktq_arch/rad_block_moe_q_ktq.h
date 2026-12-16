@@ -498,6 +498,7 @@ struct MoeQKTQ {
     LinearQ         sh_gate_up{}, sh_down{};
     KtqDenseWeight wt_sh_gu{}, wt_sh_dn{};
     KtqAq           aq_sh_dn{};
+    KtqI8In         i8_sh_gu{}, i8_sh_dn{};
     rad_op          op_sh_gu = 0, op_sh_dn = 0;
     bool            sh_gu_ktq = false, sh_dn_ktq = false;
     rad_op op_router = 0, op_topk = 0, op_scatter = 0;
@@ -2303,9 +2304,11 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         RadEncoding sh_dn_enc{}, sh_gu_enc{};
         const bool sh_dn_known = weight_enc(b, down_wn, &sh_dn_enc);
-        sh_dn_ktq = sh_dn_known && ktqi_encoding_is(&sh_dn_enc);
+        sh_dn_ktq = sh_dn_known &&
+                    (ktqi_encoding_is(&sh_dn_enc) ||
+                     (!w.sff.cq() && !w.sff.cs() && ktq_i8_encoding(sh_dn_enc)));
         if (sh_dn_ktq) {
-            sh_down.reads_x = true;   /* ktqi_dense reads BF16 sff.x, never q8/fp8 */
+            sh_down.reads_x = true;   /* ktqi_dense / KtqI8In reads BF16 sff.x, never q8/fp8 */
         } else if (!was_mapped) {
             const bool plain = sh_dn_known && rad_enc_is(&sh_dn_enc, "plain") &&
                                sh_dn_enc.n_planes == 1 && sh_dn_enc.plane[0].dtype == RAD_BF16;
@@ -2344,7 +2347,9 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(map_linear(b, gu_wn, { shared_gate, shared_up }));
             sh_gate_up.mapped = true;
         }
-        sh_gu_ktq = weight_enc(b, gu_wn, &sh_gu_enc) && ktqi_encoding_is(&sh_gu_enc);
+        sh_gu_ktq = weight_enc(b, gu_wn, &sh_gu_enc) &&
+                    (ktqi_encoding_is(&sh_gu_enc) ||
+                     (!w.h.cq() && !w.h.cs() && ktq_i8_encoding(sh_gu_enc)));
         const int64_t sh_lo  = c.shared_hi > 0 ? c.shared_lo : 0;
         const int64_t sh_hi  = c.shared_hi > 0 ? c.shared_hi : 0;
         const int64_t sh_tot = c.shared_hi > 0 ? (c.n_ff_shared_all > 0 ? c.n_ff_shared_all : 0) : 0;
@@ -2356,6 +2361,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(decl_ktq_weight_span(b, gu_wn, 2 * c.n_ff_shared, g.n_embd,
                                                RAD_SHARD_ROW, grp_layer(l), 2, sh_parts, &wt_sh_gu,
                                                g.world, sh_lo, sh_hi, sh_tot));
+            RAD_ARCH_TRY(i8_sh_gu.declare(b, nm.f("blk.%d.ffn_gate_up_shexp_in", l), g.max_tok,
+                                          g.n_embd, w.h.x, { &wt_sh_gu }));
+            if (i8_sh_gu.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.q8));
+            if (i8_sh_gu.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_gu.s8));
             op_sh_gu = decl_ktq_proj(b, c.rows, 2 * c.n_ff_shared, g.n_embd, g.dtype,
                                       wt_sh_gu, w.h.x, w.sgu, w.aq_in, w.aq_in_plane);
             if (!op_sh_gu) return RAD_E_INVAL;
@@ -2397,6 +2406,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (aq_sh_dn.aq) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq));
                 if (aq_sh_dn.aq_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, aq_sh_dn.aq_xb));
             }
+            RAD_ARCH_TRY(i8_sh_dn.declare(b, nm.f("blk.%d.ffn_down_shexp_in", l), g.max_tok,
+                                          c.n_ff_shared, w.sff.x, { &wt_sh_dn }));
+            if (i8_sh_dn.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_dn.q8));
+            if (i8_sh_dn.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, i8_sh_dn.s8));
             op_sh_dn = decl_ktq_proj(b, c.rows, g.n_embd, c.n_ff_shared, g.dtype,
                                       wt_sh_dn, w.sff.x, w.sout, &aq_sh_dn, 0);
             if (!op_sh_dn) return RAD_E_INVAL;
@@ -2691,6 +2704,7 @@ inline void MoeQKTQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
     else if (sh_gu_ktq) {
         const KtqAq* aq_gu = (w.aq_in && w.aq_in->op && wt_sh_gu.is_ktqi &&
                               w.aq_in->takes(rows)) ? w.aq_in : nullptr;
+        i8_sh_gu.issue_rows(c_, r0, rows);
         issue_ktq_proj_rows(c_, op_sh_gu, rows, r0, wt_sh_gu, w.h.x, g.n_embd, w.sgu,
                             2 * c.n_ff_shared, aq_gu);
     }
@@ -2880,10 +2894,11 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     auto issue_sh_dn = [&]() {
-        if (sh_dn_ktq)
+        if (sh_dn_ktq) {
+            i8_sh_dn.issue_rows(c_, r0, rows);
             issue_ktq_proj_rows(c_, op_sh_dn, rows, r0, wt_sh_dn, w.sff.x, c.n_ff_shared,
                                 w.sout, g.n_embd, aq_sh);
-        else
+        } else
             sh_down.step(c_, w.sff, w.sout, T, r0, rows);
     };
     const bool gather_folded_out =

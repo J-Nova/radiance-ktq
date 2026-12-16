@@ -33,6 +33,7 @@ struct Layer {
     rad_weight norm = 0, ff_norm = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_o{}, wt_gate_up{}, wt_down{};
     KtqAq aq_qkv{}, aq_o{}, aq_gu{}, aq_down{};
+    KtqI8In i8_qkv{}, i8_o{}, i8_gu{}, i8_down{};
     rad_op in_norm = 0, in_gain = 0;
     rad_op op_q = 0, op_pack_q = 0, op_k = 0, op_pack_k = 0, op_v = 0;
     rad_op rope = 0, qscale = 0, attn = 0, op_o = 0, add_attn = 0;
@@ -287,6 +288,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(l.aq_qkv.declare(b, T, E, "none", 0.0, 0.0, RAD_BF16,
                                       {&l.wt_q, &l.wt_k, &l.wt_v}, &m.aq_buf, m.h, 0, 0, 0));
         if (l.aq_qkv.op) ++n_aq_sites;
+        RAD_ARCH_TRY(l.i8_qkv.declare(b, nm.f("blk.%lld.attn_in", n), T, E, m.h,
+                                      {&l.wt_q, &l.wt_k, &l.wt_v}));
         l.op_q = decl_ktq_proj(b, T, Q, E, "bf16", l.wt_q, m.h, m.q, &l.aq_qkv, 0);
         l.op_pack_q = rw(b,
                          RAD_OP(b, "cast",
@@ -331,6 +334,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(l.aq_o.declare(b, T, Q, "none", 0.0, 0.0, RAD_BF16, {&l.wt_o}, &m.aq_buf,
                                     m.attn, 0, 0, 0));
         if (l.aq_o.op) ++n_aq_sites;
+        RAD_ARCH_TRY(l.i8_o.declare(b, nm.f("blk.%lld.attn_out_in", n), T, Q, m.attn, {&l.wt_o}));
         l.op_o = decl_ktq_proj(b, T, E, Q, "bf16", l.wt_o, m.attn, m.o, &l.aq_o, 0);
         l.add_attn = rw(b, add(), {m.x, m.o}, {m.x});
 
@@ -340,6 +344,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(l.aq_gu.declare(b, T, E, "none", 0.0, 0.0, RAD_BF16, {&l.wt_gate_up},
                                      &m.aq_buf, m.h, 0, 0, 0));
         if (l.aq_gu.op) ++n_aq_sites;
+        RAD_ARCH_TRY(l.i8_gu.declare(b, nm.f("blk.%lld.ffn_in", n), T, E, m.h, {&l.wt_gate_up}));
         l.op_gate_up = decl_ktq_proj(b, T, 2 * F, E, "bf16", l.wt_gate_up, m.h, m.gu, &l.aq_gu, 0);
 
         l.act =
@@ -357,6 +362,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(l.aq_down.declare(b, T, F, "silu_mul", 0.0, 0.0, RAD_BF16, {&l.wt_down},
                                        &m.aq_buf, m.gu, 0, 0, 0));
         if (l.aq_down.op) ++n_aq_sites;
+        RAD_ARCH_TRY(l.i8_down.declare(b, nm.f("blk.%lld.ffn_down_in", n), T, F, m.ff,
+                                       {&l.wt_down}));
         l.op_down = decl_ktq_proj(b, T, E, F, "bf16", l.wt_down, m.ff, m.o, &l.aq_down, 0);
         l.add_ff = rw(b, add(), {m.x, m.o}, {m.x});
 
@@ -477,6 +484,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, l.in_gain, T, brows(m.h, T), RAD_W(l.norm), brows(m.h, T));
 
         const KtqAq* aq_qkv = l.aq_qkv.issue(c, T);
+        l.i8_qkv.issue(c, T);
         issue_ktq_proj(c, l.op_q, T, l.wt_q, m.h, m.q, aq_qkv);
         RAD_ISSUE_N(c, l.op_pack_q, T, brows(m.q, T), bcol(m.qkv, 0, Q, T));
         issue_ktq_proj(c, l.op_k, T, l.wt_k, m.h, m.k, aq_qkv);
@@ -489,6 +497,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.attn, T));
 
         const KtqAq* aq_o = l.aq_o.issue(c, T);
+        l.i8_o.issue(c, T);
         issue_ktq_proj(c, l.op_o, T, l.wt_o, m.attn, m.o, aq_o);
         RAD_ISSUE_N(c, l.add_attn, T, brows(m.x, T), brows(m.o, T), brows(m.x, T));
 
@@ -496,6 +505,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, l.ff_gain, T, brows(m.h, T), RAD_W(l.ff_norm), brows(m.h, T));
 
         const KtqAq* aq_gu = l.aq_gu.issue(c, T);
+        l.i8_gu.issue(c, T);
         issue_ktq_proj(c, l.op_gate_up, T, l.wt_gate_up, m.h, m.gu, aq_gu);
 
         const KtqAq* aq_dn = l.aq_down.issue(c, T);
@@ -504,6 +514,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, l.gate_mul, T, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, g.n_ff, g.n_ff, T),
                         brows(m.ff, T));
         }
+        l.i8_down.issue(c, T);
         issue_ktq_proj(c, l.op_down, T, l.wt_down, m.ff, m.o, aq_dn);
         RAD_ISSUE_N(c, l.add_ff, T, brows(m.x, T), brows(m.o, T), brows(m.x, T));
     }

@@ -16,7 +16,7 @@
 #include "ktqi_encoding.h"
 
 /* The container: these weights answer ktqi encodings, every other weight the fakes' (plain bf16). */
-struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; };
+struct V3Weight { std::string name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int i8 = 0; };
 static std::vector<V3Weight> g_v3;
 
 /* A vocabulary table's form, answered for token_embd.weight (g_tok) and for the E-series' ple_token_embd.weight
@@ -44,9 +44,20 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
     if (source && g_ple && !std::strcmp(source, "ple_token_embd.weight"))
         return table_encoding(g_ple, 0, g_ple_rows, g_ple_cols, out);
     for (const auto& w : g_v3)
-        if (source && w.name == source)
+        if (source && w.name == source) {
+            if (shape) { shape[0] = w.rows; shape[1] = w.cols; }
+            if (rank) *rank = 2;
+            if (w.i8) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "affine");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+                rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                return RAD_OK;
+            }
             return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
                          : ktqi_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
+        }
     return rad_weight_encoding(b, source, out, shape, rank);
 }
 #define rad_weight_encoding test_weight_encoding
@@ -4207,6 +4218,66 @@ int main() {
             assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
         }
         printf("  -> OK\n");
+    }
+    {
+        printf("[TEST] Per-tensor stock int8 (i8a8h) records beside ktqi weights (TP1/TP2 + refusals)...\n");
+        fill_container(0, 12, 40);
+        const char* i8_list[] = {
+            "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+            "blk.0.attn_o.weight", "blk.0.ffn_gate_up.weight", "blk.0.ffn_down.weight",
+            "blk.5.attn_q.weight", "blk.5.attn_k.weight", "blk.5.attn_o.weight",
+            "blk.5.ffn_down.weight",
+        };
+        for (auto& w : g_v3) {
+            for (const char* n : i8_list)
+                if (w.name == n) w.i8 = 1;
+        }
+        RadModelMeta meta = base_meta();
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, world);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            int n_q = 0, n_gq = 0;
+            for (const auto& op : b.ops) {
+                if (op.op == "had_quant_act_i8g") ++n_q;
+                if (op.op == "gemm_nt_q") {
+                    ++n_gq;
+                    assert(param_s(op, "dtype") == "i8a8h");
+                }
+            }
+            /* 7 quantiser groups: L0(q/k/v, o, gu, dn), L5(q/k, o, dn); 10 i8a8h GEMMs. */
+            assert(n_q == 7 && n_gq == 10);
+            assert(count_op(b, "ktqi_dense") == 70 - 10);
+            RadBatch bd = decode_batch();
+            RadCtx cd; cd.b = &b; cd.rank = 0; cd.world = world; cd.batch = &bd;
+            gemma4_ktq::step(&cd, &bd);
+            assert(cd.step_fail.empty() && report_lint(lint_step(b, { &cd })) == 0);
+            int iq = 0, ig = 0;
+            for (const auto& is : cd.issues) {
+                const auto* d = b.op_of(is.op);
+                if (!d) continue;
+                if (d->op == "had_quant_act_i8g") ++iq;
+                if (d->op == "gemm_nt_q") ++ig;
+            }
+            assert(iq == 7 && ig == 10);
+        }
+        /* Mixed int8 + ktqi inside layer 0 Q/K/V shared-input group -> refused. */
+        for (auto& w : g_v3) if (w.name == "blk.0.attn_k.weight") w.i8 = 0;
+        {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_E_FORMAT);
+        }
+        for (auto& w : g_v3) if (w.name == "blk.0.attn_k.weight") w.i8 = 1;
+        /* Rotated int8 output.weight -> refused. */
+        g_v3.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, meta.n_embd, 0, 1 });
+        {
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(0, 1);
+            assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_E_FORMAT);
+        }
+        g_v3.clear();
+        printf("  -> OK (gemma4_ktq per-tensor i8a8h + TP1/TP2 + refusals)\n");
     }
     printf("ALL TESTS PASSED.\n");
     return 0;

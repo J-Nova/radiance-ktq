@@ -1580,9 +1580,35 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.layers[(size_t)l].owned = m.pipe.owns_layer(l);
 
 #if !QWEN4_KTQ_DENSE
-    /* Probe dense trunk format (hybrid i8a8h vs pure-KTQ / BF16) before declaring buffers
-     * and HyperConn reads. Pure-KTQ containers leave trunk_i8=false and g.w_bf16=true. */
+    /* Probe dense trunk format (hybrid i8a8h vs pure-KTQ / BF16 / mixed per-tensor int8) before
+     * declaring buffers and HyperConn reads. When any owned trunk weight is ktqi, keep
+     * trunk_i8=false so KtqDenseWeight + KtqI8In serve mixed ktqi, rotated int8, and BF16 layers
+     * cleanly in one container. */
     {
+        bool any_trunk_ktq = false;
+        for (int64_t l = 0; l < g.n_layer && !any_trunk_ktq; ++l) {
+            if (!m.pipe.owns_layer(l)) continue;
+            const char* wns[4] = {};
+            int nwn = 0;
+            if (is_full[(size_t)l]) {
+                wns[nwn++] = nm.f("blk.%lld.attn_qg.weight",     (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.attn_k.weight",      (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.attn_v.weight",      (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.attn_output.weight", (long long)l);
+            } else {
+                wns[nwn++] = nm.f("blk.%lld.ssm_qkv.weight", (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.ssm_z.weight",   (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.ssm_out.weight", (long long)l);
+                wns[nwn++] = nm.f("blk.%lld.ssm_ab.weight",  (long long)l);
+            }
+            for (int i = 0; i < nwn; ++i) {
+                RadEncoding te{};
+                if (weight_enc(b, wns[i], &te) && ktqi_encoding_is(&te)) {
+                    any_trunk_ktq = true;
+                    break;
+                }
+            }
+        }
         bool probed_full = false;
         for (int64_t l = 0; l < g.n_layer; ++l) {
             if (!m.pipe.owns_layer(l) || !is_full[(size_t)l]) continue;
@@ -1592,7 +1618,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(map_copy(b, qg_wn, qg_src));
             m.layers[(size_t)l].attn.qg_lin.mapped = true;
             RadEncoding enc{};
-            if (weight_enc(b, qg_wn, &enc) && !ktqi_encoding_is(&enc) &&
+            if (!any_trunk_ktq && weight_enc(b, qg_wn, &enc) && !ktqi_encoding_is(&enc) &&
                 (linear_is_w8h(enc) || linear_is_wnh(enc))) {
                 if (linear_w8h_group(enc) != RAD_SCALE_GROUP) {
                     std::fprintf(stderr,
@@ -1611,7 +1637,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
             break;
         }
-        if (!probed_full && n_linear > 0) {
+        if (!any_trunk_ktq && !probed_full && n_linear > 0) {
             for (int64_t l = 0; l < g.n_layer; ++l) {
                 if (!m.pipe.owns_layer(l) || is_full[(size_t)l]) continue;
                 const char* inz_wn = nm.f("blk.%lld.ssm_inz.weight", (long long)l);
@@ -1674,7 +1700,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const char* a_wn  = nm.f("blk.%lld.ssm_a.weight",  (long long)l);
             RadEncoding enc{};
             if (weight_enc(b, ab_wn, &enc)) {
-                m.gcfg.fused_ab_bf16 = !ktqi_encoding_is(&enc);
+                m.gcfg.fused_ab_bf16 = !ktqi_encoding_is(&enc) && !ktq_i8_encoding(enc);
             } else if (weight_enc(b, a_wn, &enc)) {
                 m.gcfg.fused_ab_bf16 = false;
             } else {
@@ -1726,7 +1752,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.pipe.is_last_stage()) {
         RAD_ARCH_TRY(map_copy(b, "output.weight", lm_src));
         RadEncoding lm_enc{};
-        const bool lm_ktq = weight_enc(b, "output.weight", &lm_enc) && ktqi_encoding_is(&lm_enc);
+        const bool lm_known = weight_enc(b, "output.weight", &lm_enc);
+        if (lm_known && ktq_i8_encoding(lm_enc)) {
+            std::fprintf(stderr, "radiance: %s: 'output.weight' is a rotated int8 weight; "
+                                 "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n",
+                         QWEN4_KTQ_ARCH_ID);
+            return RAD_E_FORMAT;
+        }
+        const bool lm_ktq = lm_known && ktqi_encoding_is(&lm_enc);
         if (lm_ktq) {
             RAD_ARCH_TRY(decl_ktq_weight(b, "output.weight", g.n_vocab, g.n_embd,
                                          RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_lm_head,
@@ -2853,8 +2886,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             const char* qg_wn = nm.f("blk.%d.attn_qg.weight", ml);
             RAD_ARCH_TRY(map_copy(b, qg_wn, ts.attn.qg));
             m.mtp.attn.qg_lin.mapped = true;
+            bool any_mtp_ktq = false;
+            const char* mtp_wns[4] = {
+                qg_wn,
+                nm.f("blk.%d.attn_k.weight", ml),
+                nm.f("blk.%d.attn_v.weight", ml),
+                nm.f("blk.%d.attn_output.weight", ml),
+            };
+            for (const char* wn : mtp_wns) {
+                RadEncoding te{};
+                if (weight_enc(b, wn, &te) && ktqi_encoding_is(&te)) {
+                    any_mtp_ktq = true;
+                    break;
+                }
+            }
             RadEncoding qg_enc{};
-            mtp_attn_i8 = weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
+            mtp_attn_i8 = !any_mtp_ktq && weight_enc(b, qg_wn, &qg_enc) &&
+                          !ktqi_encoding_is(&qg_enc) &&
                           (linear_is_w8h(qg_enc) || linear_is_wnh(qg_enc));
         }
         bool mtp_sh_i8 = false;

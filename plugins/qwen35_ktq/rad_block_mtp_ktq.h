@@ -94,6 +94,7 @@ struct MtpHeadKTQ {
     int64_t      off_e  = 0, off_h = 0;   /* the two halves' column offsets inside `c` */
     rad_weight   w_pre_h = 0, w_pre_e = 0, w_norm = 0, w_ffn_norm = 0;
     KtqDenseWeight w_fc{};
+    KtqI8In i8_fc{};
     AttnGatedKTQ attn{};
     struct {   /* the head's leg: routed, the plugin's per-layer norm + the routed block; dense, MlpKTQ whole */
         Leg leg;
@@ -218,6 +219,7 @@ inline int MtpHeadKTQ<Dense>::declare(RadBuilder* b, Names& nm, const Geom& geom
     if (!op_gather || !op_pre_h || !op_pre_e) return RAD_E_INVAL;
 
     /* Single-consumer fc has no fusable pre-op: skip KtqAq so decode stays 1-launch DOT. */
+    RAD_ARCH_TRY(i8_fc.declare(b, nm.f("mtp.fc_in"), rows, 2 * g.n_embd, w.c, {&w_fc}));
     op_fc = decl_ktq_proj(b, rows, g.n_embd, 2 * g.n_embd, g.dtype, w_fc, w.c, w.x);
     if (!op_fc) return RAD_E_INVAL;
 
@@ -427,6 +429,7 @@ inline void MtpHeadKTQ<Dense>::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_pre_h, brows(w.hout, T), RAD_W(w_pre_h), bcol(w.c, off_h, g.n_embd, T));
     RAD_ISSUE(c, op_pre_e, brows(w.e, T),    RAD_W(w_pre_e), bcol(w.c, off_e, g.n_embd, T));
 
+    i8_fc.issue(c, T);
     issue_ktq_proj(c, op_fc, T, w_fc, w.c, w.x);
 
     /* a history pass with no drafting rows needs only the head's K and V */
