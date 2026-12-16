@@ -257,7 +257,7 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"ktqi", "exl3i", "rtn", "cast", "gptq", "awq", "copy"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy"}
 KNOWN_DELTA_KERNELS = frozenset({"libr4d_bailing", "libr4d_hy4flash", "libr4d_qwen4_prefill", "libr4d_qwen4moe", "libr4d_ricursive"})
 KNOWN_KERNELS = frozenset({
     "ktqi",
@@ -272,6 +272,9 @@ KNOWN_KERNELS = frozenset({
 }) | KNOWN_DELTA_KERNELS
 DISALLOWED_MODEL_PATH_PREFIXES = ("/mnt/", "/home/", "/data/", "/srv/", "/var/", "/opt/", "/root/")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
+VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
+VALID_KTQ_HPACK_PAYLOADS = {"i8", "fp8_e4m3", "fp8", "bf16"}
+VALID_KTQ_HPACK_SCALES = {"bf16", "f32"}
 # Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h.
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
 
@@ -419,6 +422,44 @@ def validate_recipe_file(path: Path) -> list[str]:
                 errors.append(f"{path}:{no}: invalid {quant} rows={opts['rows']!r}")
             if "strict_stamp" in opts and opts["strict_stamp"] not in ("0", "1"):
                 errors.append(f"{path}:{no}: invalid {quant} strict_stamp={opts['strict_stamp']!r}")
+        elif quant == "ktq_hpack":
+            unknown = sorted(set(opts) - VALID_KTQ_HPACK_OPTS)
+            if unknown:
+                errors.append(f"{path}:{no}: unknown ktq_hpack option(s): {', '.join(unknown)}")
+            payload = opts.get("payload", "i8")
+            if payload not in VALID_KTQ_HPACK_PAYLOADS:
+                errors.append(
+                    f"{path}:{no}: invalid ktq_hpack payload={payload!r} "
+                    "(expected i8, fp8_e4m3, fp8, or bf16)"
+                )
+            scale = opts.get("scale", "bf16")
+            if scale not in VALID_KTQ_HPACK_SCALES:
+                errors.append(
+                    f"{path}:{no}: invalid ktq_hpack scale={scale!r} (expected bf16 or f32)"
+                )
+            if "group" in opts:
+                try:
+                    grp = int(opts["group"])
+                except ValueError:
+                    errors.append(f"{path}:{no}: invalid ktq_hpack group={opts['group']!r} (expected integer)")
+                    grp = None
+                if grp is not None:
+                    if payload == "bf16" and grp != 0:
+                        errors.append(f"{path}:{no}: ktq_hpack group= must be 0 for payload=bf16")
+                    elif grp < -1 or (grp == -1 and payload not in ("fp8_e4m3", "fp8")):
+                        errors.append(
+                            f"{path}:{no}: ktq_hpack group={grp} is unsupported for payload={payload!r}"
+                        )
+            if "ratio" in opts:
+                try:
+                    ratio = float(opts["ratio"])
+                except ValueError:
+                    errors.append(f"{path}:{no}: invalid ktq_hpack ratio={opts['ratio']!r} (expected float)")
+                else:
+                    if ratio != 0.0 and not (0.0 < ratio <= 1.0):
+                        errors.append(
+                            f"{path}:{no}: invalid ktq_hpack ratio={opts['ratio']!r} (expected 0 or in (0, 1])"
+                        )
 
     if rule_count == 0:
         errors.append(f"{path}: recipe contains no rules")
