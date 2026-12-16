@@ -20,6 +20,7 @@ struct V3Weight {
     int m = 64, cb = KTQI_CB_MAD, stacked = 0;
     int64_t rows = 0, cols = 0;
     int r16 = 0;
+    int i8 = 0;
 };
 
 static std::unordered_map<std::string, V3Weight> V3_MAP;
@@ -55,6 +56,14 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                 shape[1] = w.cols;
             }
             if (rank) *rank = 2;
+            if (w.i8) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "affine");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+                rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                return RAD_OK;
+            }
             return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
                          : ktqi_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
         }
@@ -2013,6 +2022,98 @@ void test_issue_256_arn_i8v_dng_span_p2() {
     }
 }
 
+void test_int8_records() {
+    std::printf("[TEST] Per-tensor stock int8 (i8a8h) records across Mamba/Attn/LatentMoE (TP1/TP2 + refusals)...\n");
+    MetaBuild mb_seed;
+    mb_seed.finish(false, false, false);
+    reg_bolt_ktqi(mb_seed, kHeadBf16, kSharedKtq);
+
+    /* Find first mamba, attention, and moe layers and mark them rotated int8. */
+    int l_m = -1, l_a = -1, l_e = -1;
+    for (int l = 0; l < 88; ++l) {
+        if (l_m < 0 && mb_seed.kinds[(size_t)l] == "mamba") l_m = l;
+        if (l_a < 0 && mb_seed.kinds[(size_t)l] == "attention") l_a = l;
+        if (l_e < 0 && mb_seed.kinds[(size_t)l] == "moe") l_e = l;
+    }
+    assert(l_m >= 0 && l_a >= 0 && l_e >= 0);
+    auto set_i8 = [&](const char* fmt, int l, int v) {
+        char nm[96];
+        std::snprintf(nm, sizeof nm, fmt, l);
+        V3_MAP[nm].i8 = v;
+    };
+    set_i8("blk.%d.ssm_in_z.weight", l_m, 1);
+    set_i8("blk.%d.ssm_in_xbc.weight", l_m, 1);
+    set_i8("blk.%d.ssm_out.weight", l_m, 1);
+    set_i8("blk.%d.attn_q.weight", l_a, 1);
+    set_i8("blk.%d.attn_k.weight", l_a, 1);
+    set_i8("blk.%d.attn_v.weight", l_a, 1);
+    set_i8("blk.%d.attn_output.weight", l_a, 1);
+    set_i8("blk.%d.ffn_latent_in.weight", l_e, 1);
+    set_i8("blk.%d.ffn_latent_out.weight", l_e, 1);
+    set_i8("blk.%d.ffn_up_shexp.weight", l_e, 1);
+    set_i8("blk.%d.ffn_down_shexp.weight", l_e, 1);
+
+    MetaBuild mb;
+    RadModelMeta* m = mb.finish(false, false, true);
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_OK);
+
+        int n_q = 0, n_gq = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "had_quant_act_i8g") ++n_q;
+            if (op.op == "gemm_nt_q") {
+                ++n_gq;
+                bool is_i8a8h = false;
+                for (const auto& p : op.p)
+                    if (p.key == "dtype" && p.sval == "i8a8h") is_i8a8h = true;
+                assert(is_i8a8h);
+            }
+        }
+        /* 7 quantiser groups: mamba(in, out), attn(in, out), moe(fc1+sh_up, fc2, sh_dn); 11 GEMMs. */
+        assert(n_q == 7 && n_gq == 11);
+
+        auto k_dec = rad_fake::kit(b, { 1 }, {});
+        auto k_pre = rad_fake::kit(b, {}, { 32 });
+        auto v = rad_fake::run_passes(b, nemotronh_ktq::step,
+                                      { k_dec.get(), k_pre.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "had_quant_act_i8g") == 7);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "gemm_nt_q") == 11);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "had_quant_act_i8g") == 7);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "gemm_nt_q") == 11);
+    }
+
+    /* Mixed int8 + ktqi inside Mamba shared-input group -> refused. */
+    set_i8("blk.%d.ssm_in_xbc.weight", l_m, 0);
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_E_FORMAT);
+    }
+    set_i8("blk.%d.ssm_in_xbc.weight", l_m, 1);
+
+    /* Mixed int8 + ktqi inside LatentMoE fc1 + sh_up shared-input group -> refused. */
+    set_i8("blk.%d.ffn_up_shexp.weight", l_e, 0);
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_E_FORMAT);
+    }
+    set_i8("blk.%d.ffn_up_shexp.weight", l_e, 1);
+
+    /* Rotated int8 LM head -> refused. */
+    V3_MAP["output.weight"] = { 96, KTQI_CB_MAD, 0, 131072, 2688, 0, 1 };
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0, 0);
+        assert(nemotronh_ktq::declare(&b, m, &ctx) == RAD_E_FORMAT);
+    }
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2033,6 +2134,7 @@ int main() {
     test_hardening_guards_and_null_handles();
     test_moe_router_fuse_inv_and_sideops();
     test_issue_256_arn_i8v_dng_span_p2();
+    test_int8_records();
     assert(radtest::failures().load() == 0);
     std::printf("nemotronh_ktq_test: all checks passed\n");
     return 0;

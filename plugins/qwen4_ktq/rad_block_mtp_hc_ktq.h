@@ -225,15 +225,30 @@ inline int MtpHcKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, 
                       RAD_WEIGHTS(w_pre_h, w_pre_e, w_fc_h, w_fc_e)),
                   {w.hin, w.e}, {w.hw});
 
-    /* Probe MTP attention encoding: support rotated i8a8h (fwht128) alongside legacy BF16/KTQ. */
+    /* Probe MTP attention encoding: use fused rotated i8a8h LinearQ path only when MTP attention
+     * has no ktqi weight (mixed ktqi + per-tensor i8a8h falls through to AttnQsaKTQ + KtqI8In). */
     {
         const char* qg_wn = nm.f("blk.%d.attn_qg.weight", l);
         if (!attn.qg_lin.mapped) {
             RAD_ARCH_TRY(map_copy(b, qg_wn, src.attn.qg));
             attn.qg_lin.mapped = true;
         }
+        bool any_mtp_ktq = false;
+        const char* mtp_wns[4] = {
+            qg_wn,
+            nm.f("blk.%d.attn_k.weight", l),
+            nm.f("blk.%d.attn_v.weight", l),
+            nm.f("blk.%d.attn_output.weight", l),
+        };
+        for (const char* wn : mtp_wns) {
+            RadEncoding te{};
+            if (weight_enc(b, wn, &te) && ktqi_encoding_is(&te)) {
+                any_mtp_ktq = true;
+                break;
+            }
+        }
         RadEncoding qg_enc{};
-        if (weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
+        if (!any_mtp_ktq && weight_enc(b, qg_wn, &qg_enc) && !ktqi_encoding_is(&qg_enc) &&
             (linear_is_w8h(qg_enc) || linear_is_wnh(qg_enc))) {
             if (linear_w8h_group(qg_enc) != RAD_SCALE_GROUP) {
                 std::fprintf(stderr,

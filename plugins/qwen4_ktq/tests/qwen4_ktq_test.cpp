@@ -21,6 +21,7 @@
 
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -46,6 +47,7 @@ int64_t TEST_KV_DIM        = 512;
 int64_t TEST_GDN_CONV_DIM  = 8192;
 int64_t TEST_GDN_V_DIM     = 4096;
 int64_t TEST_GDN_NV        = 32;
+std::unordered_map<std::string, std::pair<int64_t, int64_t>> TEST_PER_TENSOR_I8;
 
 int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
                          int64_t* shape, uint32_t* rank) {
@@ -83,6 +85,11 @@ int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
         if (rank) *rank = 2;
         return RAD_OK;
     };
+
+    if (TEST_PER_TENSOR_I8.count(source)) {
+        const auto& sh = TEST_PER_TENSOR_I8[source];
+        return ret_w8h(sh.first, sh.second);
+    }
 
     if (TEST_PLE_PLANES && std::strstr(source, ".ple_ngram.weight")) {
         if (TEST_PLE_PLANES == 1) {
@@ -6535,6 +6542,161 @@ TEST(qwen4_f32_residual_option_env_tp_ple_mtp_dflash_dense_and_refusals) {
             CHECK_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_E_UNSUPPORTED);
         }
     }
+}
+
+TEST(per_tensor_int8_records_mixed_with_ktq) {
+    /* Mix per-tensor stock rotated int8 (i8a8h) records beside ktqi weights in both Qwen4-MoE
+     * (GDN + full attn + shared expert) and Qwen4 dense (GDN + full attn + dense MLP) at TP1/TP2,
+     * plus mixed-group and rotated-int8 head refusals. */
+    TEST_EXPERTS_PLAIN = 0;
+    TEST_DENSE_KTQ     = 1;
+    TEST_SHARED_KTQ    = 1;
+    TEST_TRUNK_I8      = 0;
+    TEST_PURE_SSM_AB   = 0;
+    TEST_HEAD_KTQ      = 0;
+    TEST_HEAD_I8       = 0;
+    TEST_N_EMBD        = 2048;
+    TEST_N_FF_EXP      = 512;
+    TEST_N_FF_SHEXP    = 512;
+    TEST_N_FF_DENSE    = 4096;
+    TEST_Q_DIM         = 4096;
+    TEST_KV_DIM        = 512;
+    TEST_GDN_CONV_DIM  = 8192;
+    TEST_GDN_V_DIM     = 4096;
+    TEST_GDN_NV        = 32;
+
+    /* 1. Qwen4-MoE: blk.0 GDN + shared expert and blk.3 full attn are rotated int8,
+     * while blk.1/blk.2 stay ktqi (trunk_i8 must remain false so mixed mode runs via KtqI8In). */
+    TEST_PER_TENSOR_I8 = {
+        { "blk.0.ssm_qkv.weight",           { TEST_GDN_CONV_DIM, TEST_N_EMBD } },
+        { "blk.0.ssm_z.weight",             { TEST_GDN_V_DIM,    TEST_N_EMBD } },
+        { "blk.0.ssm_out.weight",           { TEST_N_EMBD,       TEST_GDN_V_DIM } },
+        { "blk.0.ffn_gate_up_shexp.weight", { 2 * TEST_N_FF_SHEXP, TEST_N_EMBD } },
+        { "blk.0.ffn_down_shexp.weight",    { TEST_N_EMBD,       TEST_N_FF_SHEXP } },
+        { "blk.3.attn_qg.weight",           { 2 * TEST_Q_DIM,    TEST_N_EMBD } },
+        { "blk.3.attn_k.weight",            { TEST_KV_DIM,       TEST_N_EMBD } },
+        { "blk.3.attn_v.weight",            { TEST_KV_DIM,       TEST_N_EMBD } },
+        { "blk.3.attn_output.weight",       { TEST_N_EMBD,       TEST_Q_DIM } },
+    };
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "256");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+               "\"indexed_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "sigmoid");
+        mv.add("num_experts", "256");
+        mv.add("num_experts_per_tok", "8");
+        mv.add("moe_intermediate_size", "512");
+        mv.add("shared_expert_intermediate_size", "512");
+        mv.add("indexer_n_heads", "16");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "128");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        RadModelMeta meta = mv.build("qwen4moe", 4, 2048, 16, 2, 256, 512);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4moe_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            CHECK(!qwen4moe_ktq::g_model[0].trunk_i8);
+            int n_q = 0, n_gq = 0;
+            for (const auto& op : b.ops) {
+                if (op.op == "had_quant_act_i8g") ++n_q;
+                if (op.op == "gemm_nt_q") ++n_gq;
+            }
+            /* 6 quantiser groups: L0(ssm_in, ssm_out, sh_gu, sh_dn), L3(attn_in, attn_o); 9 GEMMs. */
+            CHECK_EQ(n_q, 6);
+            CHECK_EQ(n_gq, 9);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4moe_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "had_quant_act_i8g"), 6);
+            CHECK_EQ(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "gemm_nt_q"), 9);
+        }
+        /* Mixed int8 + ktqi inside layer 3 attn Q/K/V group -> refused. */
+        TEST_PER_TENSOR_I8.erase("blk.3.attn_k.weight");
+        {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, 1, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4moe_ktq::declare(&b, &meta, &ctx), RAD_E_FORMAT);
+        }
+        TEST_PER_TENSOR_I8["blk.3.attn_k.weight"] = { TEST_KV_DIM, TEST_N_EMBD };
+        /* Rotated int8 LM head -> refused. */
+        TEST_PER_TENSOR_I8["output.weight"] = { 248320, TEST_N_EMBD };
+        {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, 1, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4moe_ktq::declare(&b, &meta, &ctx), RAD_E_FORMAT);
+        }
+        TEST_PER_TENSOR_I8.erase("output.weight");
+    }
+
+    /* 2. Qwen4 dense: blk.0 GDN + dense MLP and blk.3 full attn rotated int8 beside ktqi layers. */
+    TEST_PER_TENSOR_I8 = {
+        { "blk.0.ssm_qkv.weight",     { TEST_GDN_CONV_DIM,   TEST_N_EMBD } },
+        { "blk.0.ssm_z.weight",       { TEST_GDN_V_DIM,      TEST_N_EMBD } },
+        { "blk.0.ssm_out.weight",     { TEST_N_EMBD,         TEST_GDN_V_DIM } },
+        { "blk.0.ffn_gate_up.weight", { 2 * TEST_N_FF_DENSE, TEST_N_EMBD } },
+        { "blk.0.ffn_down.weight",    { TEST_N_EMBD,         TEST_N_FF_DENSE } },
+        { "blk.3.attn_qg.weight",     { 2 * TEST_Q_DIM,      TEST_N_EMBD } },
+        { "blk.3.attn_k.weight",      { TEST_KV_DIM,         TEST_N_EMBD } },
+        { "blk.3.attn_v.weight",      { TEST_KV_DIM,         TEST_N_EMBD } },
+        { "blk.3.attn_output.weight", { TEST_N_EMBD,         TEST_Q_DIM } },
+    };
+    {
+        MetaVec mv;
+        mv.add("hc_count", "4");
+        mv.add("hc_lowrank", "320");
+        mv.add("partial_rotary_factor", "0.25");
+        mv.add("layer_types",
+               "[\"linear_attention\",\"linear_attention\",\"linear_attention\","
+               "\"indexed_attention\"]");
+        mv.add("linear_num_key_heads", "16");
+        mv.add("linear_num_value_heads", "32");
+        mv.add("linear_key_head_dim", "128");
+        mv.add("linear_value_head_dim", "128");
+        mv.add("linear_conv_kernel_dim", "4");
+        mv.add("output_gate_type", "silu");
+        mv.add("indexer_n_heads", "16");
+        mv.add("indexer_kv_heads", "1");
+        mv.add("indexer_head_dim", "256");
+        mv.add("indexer_budget", "2048");
+        mv.add("indexer_compress_ratio", "4");
+        RadModelMeta meta = mv.build("qwen4", 4, 2048, 16, 2, 256, TEST_N_FF_DENSE);
+        for (int world : { 1, 2 }) {
+            RadBuilder b;
+            RadBuildCtx ctx = make_ctx(0, world, 0);
+            ctx.max_tok = 64;
+            CHECK_EQ(qwen4_ktq::declare(&b, &meta, &ctx), RAD_OK);
+            int n_q = 0, n_gq = 0;
+            for (const auto& op : b.ops) {
+                if (op.op == "had_quant_act_i8g") ++n_q;
+                if (op.op == "gemm_nt_q") ++n_gq;
+            }
+            CHECK_EQ(n_q, 6);
+            CHECK_EQ(n_gq, 9);
+            auto kd = rad_fake::kit(b, { 1 }, {});
+            auto kp = rad_fake::kit(b, {}, { 32 });
+            auto v = rad_fake::run_passes(b, qwen4_ktq::step, { kd.get(), kp.get() }, 0, world);
+            CHECK(rad_fake::steps_ok(v));
+            CHECK_EQ(report_lint(lint_step(b, rad_fake::view(v))), 0);
+        }
+    }
+    TEST_PER_TENSOR_I8.clear();
+    TEST_SHARED_KTQ = 0;
 }
 
 RAD_TEST_MAIN()

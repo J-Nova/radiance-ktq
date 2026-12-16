@@ -319,6 +319,7 @@ struct AttnRicursive {
     rad_weight w_norm = 0, w_post_norm = 0, w_qn = 0, w_kn = 0, w_valres = 0;
     KtqDenseWeight wt_q{}, wt_k{}, wt_v{}, wt_g{}, wt_o{};
     KtqAq aq_in{}, aq_o{};
+    KtqI8In i8_in{}, i8_v{}, i8_o{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_valres = 0;
     rad_op op_q = 0, op_k = 0, op_v = 0, op_g = 0;
@@ -452,6 +453,26 @@ struct AttnRicursive {
         }
         if (aq_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
 
+        if (use_valres) {
+            if (use_gate) {
+                RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
+                                           { &wt_q, &wt_k, &wt_g }));
+            } else {
+                RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
+                                           { &wt_q, &wt_k }));
+            }
+            RAD_ARCH_TRY(i8_v.declare(b, nm.f("blk.%d.attn_v_in", l), g.max_tok, g.n_embd, w.vr,
+                                      { &wt_v }));
+        } else {
+            if (use_gate) {
+                RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
+                                           { &wt_q, &wt_k, &wt_v, &wt_g }));
+            } else {
+                RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.attn_in", l), g.max_tok, g.n_embd, w.h,
+                                           { &wt_q, &wt_k, &wt_v }));
+            }
+        }
+
         op_q = decl_ktq_proj(b, g.max_tok, q_dim, g.n_embd, g.dtype, wt_q, w.h, w.q, &aq_in, 0);
         op_k = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, wt_k, w.h, w.k, &aq_in, 1);
         if (use_valres) {
@@ -540,6 +561,8 @@ struct AttnRicursive {
         }
 
         const rad_buf proj_out = w.ar ? w.ar : w.h;
+        RAD_ARCH_TRY(i8_o.declare(b, nm.f("blk.%d.attn_out_in", l), g.max_tok, q_dim, w.attn,
+                                  { &wt_o }));
         if (use_gate) {
             op_sigmoid = rw(b, RAD_OP(b, "sigmoid",
                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
@@ -600,11 +623,13 @@ struct AttnRicursive {
 
         const KtqAq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
                                           w_norm);
+        i8_in.issue(c, T);
         issue_ktq_proj(c, op_q, T, wt_q, w.h, w.q, aqi);
         issue_ktq_proj(c, op_k, T, wt_k, w.h, w.k, aqi);
         if (use_valres) {
             RAD_ISSUE_N(c, op_valres, T, brows(w.vr_seed, T), brows(w.h, T), RAD_W(w_valres),
                         brows(w.vr, T));
+            i8_v.issue(c, T);
             issue_ktq_proj(c, op_v, T, wt_v, w.vr, w.v, nullptr);
         } else {
             issue_ktq_proj(c, op_v, T, wt_v, w.h, w.v, aqi);
@@ -646,6 +671,7 @@ struct AttnRicursive {
         const rad_buf proj_out = w.ar ? w.ar : w.h;
         const int64_t pf_h =
             (batch->phase == RAD_PHASE_DECODE && batch->n_tok <= kPrefetchStepRows) ? 1 : INT64_MAX;
+        i8_o.issue(c, T);
         issue_ktq_proj(c, op_o, T, wt_o, w.attn, proj_out, aqo);
         prefetch_beside(c, op_pf, pf_w, pf_h);
         if (op_ar_post_norm && ar_wire_is_exact(g, T)) {
@@ -678,6 +704,7 @@ struct MlpRicursive {
     rad_weight w_norm = 0, w_post_norm = 0;
     KtqDenseWeight wt_gate_up{}, wt_down{};
     KtqAq aq_in{}, aq_down{};
+    KtqI8In i8_in{}, i8_down{};
 
     rad_op op_norm = 0, op_addnorm = 0, op_gate_up = 0, op_act = 0;
     rad_op op_down = 0, op_ar = 0, op_post_norm = 0, op_ar_post_norm = 0, op_add = 0;
@@ -726,6 +753,8 @@ struct MlpRicursive {
         RAD_ARCH_TRY(aq_in.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, g.wadd, g.act_dtype,
                                    { &wt_gate_up }, w.aq, w.x, 0, w_norm, 0));
         if (aq_in.op && ktq_fuse_on(KTQ_FUSE_ADDNORM)) aq_in.declare_res(b, w.h);
+        RAD_ARCH_TRY(i8_in.declare(b, nm.f("blk.%d.ffn_in", l), g.max_tok, g.n_embd, w.h,
+                                   { &wt_gate_up }));
 
         op_gate_up = decl_ktq_proj(b, g.max_tok, 2 * g.n_ff, g.n_embd, g.dtype, wt_gate_up, w.h,
                                     w.gate_up, &aq_in, 0);
@@ -750,6 +779,8 @@ struct MlpRicursive {
             RAD_ARCH_TRY(aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype,
                                          { &wt_down }, w.aq, w.gate_up, 0, 0, 0));
         }
+        RAD_ARCH_TRY(i8_down.declare(b, nm.f("blk.%d.ffn_down_in", l), g.max_tok, g.n_ff, w.ffn,
+                                     { &wt_down }));
         op_down = decl_ktq_proj(b, g.max_tok, g.n_embd, g.n_ff, g.dtype, wt_down, w.ffn,
                                  proj_out, &aq_down, 0);
 
@@ -776,9 +807,11 @@ struct MlpRicursive {
     void step(RadCtx* c, int64_t T, bool pend, bool defer, int64_t pf_h = INT64_MAX) const {
         const KtqAq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h,
                                           w_norm);
+        i8_in.issue(c, T);
         issue_ktq_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);
         const KtqAq* aqd = aq_down.issue(c, T);
         if (!aqd) RAD_ISSUE_N(c, op_act, T, brows(w.gate_up, T), brows(w.ffn, T));
+        i8_down.issue(c, T);
         const rad_buf proj_out = w.ar ? w.ar : w.h;
         issue_ktq_proj(c, op_down, T, wt_down, w.ffn, proj_out, aqd);
         prefetch_beside(c, op_pf, pf_w, pf_h);
@@ -1510,6 +1543,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, E, RAD_SHARD_ROW,
                                       grp_model(), 0, nullptr, &m.wt_head, world));
+        if (m.wt_head.is_i8) {
+            fprintf(stderr, "radiance: ricursive_ktq: output.weight is an int8 weight; only trunk "
+                            "linears take int8 records (the head writes f32 logits)\n");
+            return RAD_E_FORMAT;
+        }
     }
     const int64_t head_vocab = (m.pipe.is_last_stage() && m.wt_head.replicated)
         ? g.n_vocab_all : g.n_vocab;

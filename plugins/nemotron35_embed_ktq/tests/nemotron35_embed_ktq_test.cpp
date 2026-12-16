@@ -21,6 +21,7 @@ struct V3Spec {
     int cb = KTQI_CB_MAD;
     int stacked = 0;
     int64_t rows = 0, cols = 0;
+    int i8 = 0;
 };
 
 std::unordered_map<std::string, V3Spec> g_v3;
@@ -39,6 +40,14 @@ int fake_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out,
             shape[1] = s.cols;
         }
         if (rank) *rank = 2;
+        if (s.i8) {
+            rad_enc_clear(out);
+            rad_enc_copy_str(out->scheme, "affine");
+            rad_enc_copy_str(out->transform, "fwht128");
+            rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+            rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+            return RAD_OK;
+        }
         return ktqi_encoding_make(s.m, s.cb, s.stacked, s.rows, s.cols, out);
     }
     if (g_force_tok_ktqi && std::strcmp(source, "token_embd.weight") == 0) {
@@ -410,12 +419,73 @@ void test_guards() {
     }
 }
 
+void test_int8_records() {
+    register_ktq_trunk(2, 96);
+    g_v3["blk.0.attn_q.weight"].i8 = 1;
+    g_v3["blk.0.attn_k.weight"].i8 = 1;
+    g_v3["blk.0.attn_v.weight"].i8 = 1;
+    g_v3["blk.0.attn_o.weight"].i8 = 1;
+    g_v3["blk.0.ffn_down.weight"].i8 = 1;
+
+    MetaBuild mb;
+    RadModelMeta* meta = mb.finish(2, /*rerank=*/false, /*vision=*/false);
+    RadBuilder b{};
+    RadBuildCtx ctx = make_ctx();
+    assert(nemotron35_embed_ktq::declare(&b, meta, &ctx) == RAD_OK);
+
+    int n_q = 0, n_gq = 0, n_ktqi = 0;
+    for (const auto& op : b.ops) {
+        if (op.op == "had_quant_act_i8g") ++n_q;
+        if (op.op == "gemm_nt_q") {
+            ++n_gq;
+            bool is_i8a8h = false;
+            for (const auto& p : op.p)
+                if (p.key == "dtype" && p.sval == "i8a8h") is_i8a8h = true;
+            assert(is_i8a8h);
+        }
+        if (op.op == rad::ktq::kKtqiDenseOp) ++n_ktqi;
+    }
+    assert(n_q == 3 && n_gq == 5 && n_ktqi == 7);
+
+    /* Step prefill and lint clean. */
+    std::vector<int32_t> toks(16, 1), pos(16);
+    for (int i = 0; i < 16; ++i) pos[(size_t)i] = i;
+    int32_t cu[2] = { 0, 16 };
+    RadBatch batch{};
+    batch.phase = RAD_PHASE_PREFILL;
+    batch.n_tok = 16;
+    batch.n_seq = 1;
+    batch.max_q_len = 16;
+    batch.token_ids = toks.data();
+    batch.positions = pos.data();
+    batch.cu_seqlens = cu;
+    RadCtx c{};
+    c.b = &b;
+    c.world = 1;
+    c.batch = &batch;
+    nemotron35_embed_ktq::step(&c, &batch);
+    assert(c.step_fail.empty());
+    assert(report_lint(lint_step(b, { &c })) == 0);
+    assert(count_issued(b, &c, "had_quant_act_i8g") == 3);
+    assert(count_issued(b, &c, "gemm_nt_q") == 5);
+    assert(count_issued(b, &c, "ktqi_dense") == 7);
+
+    /* Mixed int8 + ktqi inside shared-input Q/K/V group must be refused. */
+    g_v3["blk.0.attn_k.weight"].i8 = 0;
+    {
+        RadBuilder b_bad{};
+        assert(nemotron35_embed_ktq::declare(&b_bad, meta, &ctx) == RAD_E_FORMAT);
+    }
+    g_v3.clear();
+}
+
 }  /* namespace */
 
 int main() {
     test_embed_ktq_f16_and_a8g128();
     test_rerank_and_pixtral_vision();
     test_guards();
+    test_int8_records();
     std::printf("nemotron35_embed_ktq_test: all checks passed\n");
     return 0;
 }

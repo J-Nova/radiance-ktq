@@ -19,6 +19,7 @@
 struct V3Spec {
     int m = 64, cb = KTQI_CB_MAD, stacked = 0, r16 = 0;
     int64_t rows = 0, cols = 0;
+    int i8 = 0;
 };
 
 static std::unordered_map<std::string, V3Spec> V3_MAP;
@@ -35,6 +36,14 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
                 shape[1] = w.cols;
             }
             if (rank) *rank = 2;
+            if (w.i8) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "affine");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+                rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                return RAD_OK;
+            }
             return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
                          : ktqi_encoding_make(w.m, w.cb, w.stacked, w.rows, w.cols, out);
         }
@@ -2705,6 +2714,71 @@ void test_r16_head_proj_span() {
     }
 }
 
+void test_int8_records() {
+    std::printf("[TEST] Per-tensor stock int8 (i8a8h) records beside ktqi weights (TP1/TP2 + refusals)...\n");
+    FORCE_TOK_KTQI = 0;
+    const int64_t n_layers = 4, E = 512, n_head = 16, n_kv = 4, ff = 1024, vocab = 1024;
+    MetaBuild mb;
+    mb.build(n_layers, E, n_head, n_kv, ff, vocab);
+    reg_ktq_trunk(mb, n_layers, E, n_head * 128, n_kv * 128, ff, vocab, /*a8=*/true, /*r16_head=*/false);
+
+    /* Layer 0 (no valres): Q/K/V/gate + O + gate_up + down all rotated int8.
+     * Layer 1 (valres on): V alone rotated int8 (separate residual input), O + down rotated int8. */
+    const char* i8_names[] = {
+        "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+        "blk.0.attn_gate.weight", "blk.0.attn_output.weight",
+        "blk.0.ffn_gate_up.weight", "blk.0.ffn_down.weight",
+        "blk.1.attn_v.weight", "blk.1.attn_output.weight", "blk.1.ffn_down.weight",
+    };
+    for (const char* n : i8_names) V3_MAP[n].i8 = 1;
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, world, 256, 0);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_OK);
+
+        int n_q = 0, n_gq = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "had_quant_act_i8g") ++n_q;
+            if (op.op == "gemm_nt_q") {
+                ++n_gq;
+                const RecParam* dt = param_of(op, "dtype");
+                assert(dt && dt->sval == "i8a8h");
+            }
+        }
+        /* 8 quantiser groups: L0(q/k/gate, v[valres], o, gu, dn), L1(v[valres], o, dn). */
+        assert(n_q == 8 && n_gq == 10);
+
+        const auto k_dec = rad_fake::kit(b, { 1 }, {});
+        const auto k_pre = rad_fake::kit(b, {}, { 64 });
+        const auto v = rad_fake::run_passes(b, ricursive_ktq::step,
+                                            { k_dec.get(), k_pre.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "had_quant_act_i8g") == 8);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[0]), "gemm_nt_q") == 10);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "had_quant_act_i8g") == 8);
+        assert(rad_fake::count_issued(rad_fake::issued_ops(b, *v[1]), "gemm_nt_q") == 10);
+    }
+
+    /* Mixed int8 + ktqi inside layer 0 shared-input Q/K/V/gate group -> refused. */
+    V3_MAP["blk.0.attn_k.weight"].i8 = 0;
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_E_FORMAT);
+    }
+    V3_MAP["blk.0.attn_k.weight"].i8 = 1;
+
+    /* Rotated int8 LM head -> refused. */
+    V3_MAP["output.weight"].i8 = 1;
+    {
+        RadBuilder b{};
+        RadBuildCtx ctx = make_ctx(0, 1, 256, 0);
+        assert(ricursive_ktq::declare(&b, mb.refresh(), &ctx) == RAD_E_FORMAT);
+    }
+    V3_MAP.clear();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2724,6 +2798,7 @@ int main() {
     test_r063_dflash2_consolidation_and_fusions();
     test_pp2xtp2_pipeline_stages();
     test_r16_head_proj_span();
+    test_int8_records();
     assert(radtest::failures().load() == 0);
     std::printf("ricursive_ktq_test: all checks passed\n");
     return 0;

@@ -155,11 +155,15 @@ struct G4Linear {
      * `codes=u5 zero=u8 group=128 scale=f16`), ParoQuant int5's grid with no rotation. Read by
      * w5a8i8 and w5a16 where a4 reads w4a8i8_asym and w4a16_asym, over the same activations. */
     bool       w5 = false;
+    /* true: stock rotated int8 (i8a8h / IQ8R via ktq_i8_encoding, fwht128 + per-group scale),
+     * served per tensor beside ktqi weights via had_quant_act_i8g + gemm_nt_q("i8a8h"). */
+    bool       i8h = false;
+    int64_t    i8h_group = RAD_SCALE_GROUP;
     bool       grouped() const { return i8g || a4; }
     /* reads an int8 pair a junction can write, at either grid */
     bool       pair() const { return quant || grouped(); }
-    /* the pair's scales a row: one, or one per 128 columns */
-    int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
+    /* the pair's scales a row: one, or one per scale group */
+    int64_t    scale_w() const { return i8h ? K / i8h_group : grouped() ? K / RAD_SCALE_GROUP : 1; }
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
     /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
      * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
@@ -271,6 +275,35 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         ktq = true;
         if (defer_ktq_proj) return RAD_OK;
         op = rad::ktq::decl_ktq_proj(b, g.max_tok, N, K, g.dtype, xw, a, y);
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
+
+    if (known && rad::ktq::ktq_i8_encoding(enc)) {
+        RAD_ARCH_TRY(rad::ktq::decl_ktq_weight_span(
+            b, wn, N, K, whole_rows ? RAD_SHARD_NONE : shard, grp, np,
+            np ? parts : nullptr, &xw, g.world,
+            whole_rows ? 0 : span_lo, whole_rows ? 0 : span_hi, whole_rows ? 0 : span_total));
+        i8h = true;
+        i8h_group = xw.i8_group;
+        w = xw.w_i8;
+        ws = xw.w_i8_scale;
+        if (in_from && in_from->i8h && in_from->q8 && in_from->K == K &&
+            in_from->i8h_group == i8h_group) {
+            q8 = in_from->q8;
+            s8 = in_from->s8;
+            shared_in = true;
+        } else {
+            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8,  { g.max_tok, K });
+            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / i8h_group });
+            if (!q8 || !s8) return RAD_E_INVAL;
+            op_q = decl_quant_act(b, "had_quant_act_i8g", g.max_tok, K, (int)i8h_group, a, q8, s8);
+            if (!op_q || !rad_op_resolved(b, op_q)) {
+                fprintf(stderr, "radiance: gemma4_ktq: '%s': int8 weights need had_quant_act_i8g "
+                                "(libr4d), which no loaded kernel library serves\n", wn);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        op = decl_gemm_q(b, g.max_tok, N, K, (int)i8h_group, "i8a8h", w, ws, { q8, s8 }, y);
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -418,6 +451,11 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T,
                            const rad::ktq::KtqAq* aq) const {
     if (ktq) {
         rad::ktq::issue_ktq_proj(c, op, T, xw, a, y, aq);
+    } else if (i8h) {
+        if (!shared_in)
+            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
+        RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
+                    brows(y, T), RAD_NONE, RAD_NONE);
     } else if (quant) {
         /* Quantise the bf16 activation into the int8 pair, then run the GEMM. quant_act_i8 takes
          * x, q, scale, asum; `asum` (the per-group row sums asymmetric grids subtract) is absent on
@@ -445,6 +483,13 @@ inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T,
         rad::ktq::issue_ktq_proj(c, op, T, xw, in, y, aq);
         return;
     }
+    if (i8h) {
+        if (!shared_in)
+            RAD_ISSUE_N(c, op_q, T, brows(in, T), brows(q8, T), brows(s8, T));
+        RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
+                    brows(y, T), RAD_NONE, RAD_NONE);
+        return;
+    }
     if (a4 && T <= a4_split) {
         /* the decode band reads no pair: the junction wrote the norm output into `in` instead */
         RAD_ISSUE_N(c, op_a16, T, brows(in, T), brows(a16, T));
@@ -466,6 +511,14 @@ inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int
     const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
     if (ktq) {
         ktq_rows(c, a, y, r0, n, aq, yr0);
+        return;
+    }
+    if (i8h) {
+        if (!shared_in)
+            RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
+                        brow_slice(s8, r0, n, scale_w()));
+        RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()),
+                    RAD_W(w), RAD_W(ws), brow_slice(y, yr0, n, N), RAD_NONE, RAD_NONE);
         return;
     }
     if (a4 && n <= a4_split) {
@@ -493,6 +546,14 @@ inline void G4Linear::gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n,
     const int64_t yr0 = out_r0 >= 0 ? out_r0 : r0;
     if (ktq) {
         ktq_rows(c, in, y, r0, n, aq, yr0);
+        return;
+    }
+    if (i8h) {
+        if (!shared_in)
+            RAD_ISSUE_N(c, op_q, n, brow_slice(in, r0, n, K), brow_slice(q8, r0, n, K),
+                        brow_slice(s8, r0, n, scale_w()));
+        RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()),
+                    RAD_W(w), RAD_W(ws), brow_slice(y, yr0, n, N), RAD_NONE, RAD_NONE);
         return;
     }
     RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()), RAD_W(w),
@@ -574,11 +635,13 @@ struct Gemma4Attn {
      * q, k and v then read that one row. */
     const G4Linear& ln_in() const { return fused ? ln_qkv : ln_q; }
     bool reads_pair() const {
-        if (shared) return ln_q.pair() || ln_q.ktq;
-        if (fused) return ln_qkv.pair();
+        if (shared) return ln_q.pair() || ln_q.ktq || ln_q.i8h;
+        if (fused) return ln_qkv.pair() || ln_qkv.i8h;
         if (ln_q.ktq)
             return ln_k.ktq && ln_k.in == ln_q.in &&
                    (!cls.has_v || (ln_v.ktq && ln_v.in == ln_q.in));
+        if (ln_q.i8h)
+            return ln_k.i8h && ln_k.shared_in && (!cls.has_v || (ln_v.i8h && ln_v.shared_in));
         return ln_q.pair() && ln_k.shared_in && (!cls.has_v || ln_v.shared_in);
     }
 
@@ -667,15 +730,17 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     const char* qkv_wn = nm.f("blk.%d.attn_qkv.weight", l);
     {
         /* One q|k|v GEMM wherever the container holds attn_qkv on a quantised grid (w4a8/w8a8,
-         * i8a8, a4/w5); skip the attn_qkv map on KTQ containers where attn_q is ktqi. */
+         * i8a8, i8a8h, a4/w5); skip the attn_qkv map on KTQ or per-tensor int8 containers where
+         * attn_q is stored separately. */
         RadEncoding qe{};
-        const bool q_ktq = weight_enc(b, nm.f("blk.%d.attn_q.weight", l), &qe) &&
-                            ktqi_encoding_is(&qe);
-        if (!q_ktq) {
+        const bool q_sep = weight_enc(b, nm.f("blk.%d.attn_q.weight", l), &qe) &&
+                            (ktqi_encoding_is(&qe) || rad::ktq::ktq_i8_encoding(qe));
+        if (!q_sep) {
             if (cls.has_v) RAD_ARCH_TRY(map_concat(b, qkv_wn, { q_src, k_src, v_src }));
             else           RAD_ARCH_TRY(map_concat(b, qkv_wn, { q_src, k_src }));
             RadEncoding e{};
             fused = weight_enc(b, qkv_wn, &e) && (g4_grid_w4(e) || linear_is_w8(e) ||
+                                                  rad::ktq::ktq_i8_encoding(e) ||
                                                   (rad_enc_is(&e, "affine") && e.n_planes == 3 &&
                                                    (e.plane[0].dtype == RAD_U4 ||
                                                     e.plane[0].dtype == RAD_U5)));
@@ -716,6 +781,19 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
             RAD_ARCH_TRY(ln_v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), { v_src },
                                       kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v,
                                       {}, qin, true, kv_lo, kv_hi, kv_tot));
+        const bool any_i8h = ln_q.i8h || ln_k.i8h || (cls.has_v && ln_v.i8h);
+        const bool all_i8h = ln_q.i8h && ln_k.i8h && (!cls.has_v || ln_v.i8h);
+        if (any_i8h && !all_i8h) {
+            fprintf(stderr, "radiance: gemma4_ktq: blk.%d attn_q/k%s: a shared-input group is "
+                            "int8 as a whole or not at all\n", l, cls.has_v ? "/v" : "");
+            return RAD_E_FORMAT;
+        }
+        if (all_i8h && (ln_k.i8h_group != ln_q.i8h_group ||
+                        (cls.has_v && ln_v.i8h_group != ln_q.i8h_group))) {
+            fprintf(stderr, "radiance: gemma4_ktq: blk.%d attn_q/k%s: rotated int8 scale groups "
+                            "must match across the shared-input group\n", l, cls.has_v ? "/v" : "");
+            return RAD_E_FORMAT;
+        }
         if (w.aq && ln_q.ktq && ln_k.ktq && (!cls.has_v || ln_v.ktq)) {
             const char* pre_op = w.aq_norm_pre ? "rmsnorm" : "none";
             const rad_buf x_in = w.aq_norm_pre ? w.x : w.h;
@@ -768,8 +846,8 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
             RAD_ARCH_TRY(ln_qkv.span_parts(b, lo, hi, tot, cls.has_v ? 3 : 2));
         } else {
             const int64_t lo = cls.kv_off, hi = cls.kv_off + kvd;
-            if (!ln_k.ktq) RAD_ARCH_TRY(ln_k.span_parts(b, &lo, &hi, &kv_all, 1));
-            if (cls.has_v && !ln_v.ktq) RAD_ARCH_TRY(ln_v.span_parts(b, &lo, &hi, &kv_all, 1));
+            if (!ln_k.ktq && !ln_k.i8h) RAD_ARCH_TRY(ln_k.span_parts(b, &lo, &hi, &kv_all, 1));
+            if (cls.has_v && !ln_v.ktq && !ln_v.i8h) RAD_ARCH_TRY(ln_v.span_parts(b, &lo, &hi, &kv_all, 1));
         }
     }
 
@@ -1248,6 +1326,8 @@ void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
     }
     if (entry_done) {
         const rad::ktq::KtqAq* aqi = aq_in ? aq_in : (aq_qkv.g == 0 ? aq_qkv.issue(c, T) : nullptr);
+        if (ln_q.i8h && !ln_q.shared_in)
+            RAD_ISSUE_N(c, ln_q.op_q, T, brows(w.h, T), brows(ln_q.q8, T), brows(ln_q.s8, T));
         ln_k.gemm(c, w.k, T, aqi);
         if (cls.has_v) ln_v.gemm(c, w.v, T, aqi);
     } else {
@@ -1259,6 +1339,8 @@ void Gemma4Attn::store_kv(RadCtx* c, const RadBatch* batch, bool entry_done,
             RAD_ISSUE(c, op_norm, brows(w.x, T), RAD_W(w_norm), brows(w.h, T));
             aqi = aq_qkv.issue(c, T);
         }
+        if (ln_q.i8h && !ln_q.shared_in)
+            RAD_ISSUE_N(c, ln_q.op_q, T, brows(w.h, T), brows(ln_q.q8, T), brows(ln_q.s8, T));
         ln_k.step(c, w.h, w.k, T, aqi);
         if (cls.has_v) ln_v.step(c, w.h, w.v, T, aqi);
     }
@@ -1789,7 +1871,7 @@ struct G4Junction {
                 rad_buf jq8 = 0, rad_buf js8 = 0, bool allow_ar = true) {
         rad_buf q8_ = into.q8, s8_ = into.s8, y_ = 0;
         int64_t sw_ = into.scale_w(), y_hi_ = 0;
-        if (into.ktq) {
+        if (into.ktq || into.i8h) {
             q8_ = jq8; s8_ = js8; sw_ = 1;
             y_ = into.in; y_hi_ = g.max_tok;
             if (!y_) return RAD_E_INVAL;
@@ -2428,7 +2510,13 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     logits_vocab = trunk_logits_vocab;
     {
         RadEncoding lm_enc{};
-        if (weight_enc(b, nm.f("mtp.output.weight"), &lm_enc) && ktqi_encoding_is(&lm_enc)) {
+        const bool lm_known = weight_enc(b, nm.f("mtp.output.weight"), &lm_enc);
+        if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
+            fprintf(stderr, "radiance: gemma4_ktq: 'mtp.output.weight' is a rotated int8 weight; "
+                            "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
+            return RAD_E_FORMAT;
+        }
+        if (lm_known && ktqi_encoding_is(&lm_enc)) {
             RAD_ARCH_TRY(rad::ktq::decl_ktq_weight(b, nm.f("mtp.output.weight"), g.n_vocab, n,
                                                    RAD_SHARD_ROW, grp_layer((int)(base + n_l)),
                                                    0, nullptr, &wt_lm, g.world));
@@ -3948,7 +4036,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy_alt(b, nm.f("output.weight"), nm.ckpt("lm_head.weight"),
                                   nm.ckpt("model.language_model.embed_tokens.weight")));
         RadEncoding lm_enc{};
-        if (weight_enc(b, nm.f("output.weight"), &lm_enc) && ktqi_encoding_is(&lm_enc)) {
+        const bool lm_known = weight_enc(b, nm.f("output.weight"), &lm_enc);
+        if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
+            fprintf(stderr, "radiance: gemma4_ktq: 'output.weight' is a rotated int8 weight; "
+                            "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
+            return RAD_E_FORMAT;
+        }
+        if (lm_known && ktqi_encoding_is(&lm_enc)) {
             RAD_ARCH_TRY(rad::ktq::decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
                                                    RAD_SHARD_ROW, grp_model(), 0, nullptr,
                                                    &m.wt_lm, g.world));
@@ -4436,10 +4530,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         for (const Layer& lay : m.layers) {
             if (!lay.owned) continue;
             ok = ok && lay.attn.reads_pair() &&
-                 (m.moe ? (lay.moe.ln_gu.pair() || lay.moe.ln_gu.ktq)
-                        : (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.ktq));
+                 (m.moe ? (lay.moe.ln_gu.pair() || lay.moe.ln_gu.ktq || lay.moe.ln_gu.i8h)
+                        : (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.ktq || lay.mlp.ln_gu.i8h));
         }
-        /* One scratch pair for every junction into an KTQ linear: the codes are written and
+        /* One scratch pair for every junction into an KTQ or rotated int8 linear: the codes are written and
          * never read, so one buffer of the junction's shape serves them all. It is persistent,
          * not transient: liveness runs over the declared op list, where the junctions come after
          * every layer, but a step issues them between the layers. A transient pair could then
@@ -4450,8 +4544,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         bool any_ktq = false;
         for (const Layer& lay : m.layers) {
             if (!lay.owned) continue;
-            any_ktq = any_ktq || lay.attn.ln_in().ktq ||
-                       (m.moe ? lay.moe.ln_gu.ktq : lay.mlp.ln_gu.ktq);
+            any_ktq = any_ktq || lay.attn.ln_in().ktq || lay.attn.ln_in().i8h ||
+                       (m.moe ? (lay.moe.ln_gu.ktq || lay.moe.ln_gu.i8h)
+                              : (lay.mlp.ln_gu.ktq || lay.mlp.ln_gu.i8h));
         }
         if (ok && any_ktq) {
             jq8 = decl_b(b, nm.f("junction.q8"), RAD_I8,  { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
@@ -4459,10 +4554,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ok = jq8 && js8;
         }
         if (ok) {
-            /* Stage 0 KTQ layer 0 and Stage 1 first owned layer skip m.j0 so attn_norm / aq_qkv
+            /* Stage 0 KTQ/i8h layer 0 and Stage 1 first owned layer skip m.j0 so attn_norm / aq_qkv
              * runs directly on m.b_x without reading uninitialized m.b_h. */
             const int64_t first_l = m.pipe_cfg.layer_lo;
-            if (m.pipe_cfg.is_first_stage() && !m.layers[(size_t)first_l].attn.ln_in().ktq) {
+            if (m.pipe_cfg.is_first_stage() && !m.layers[(size_t)first_l].attn.ln_in().ktq &&
+                !m.layers[(size_t)first_l].attn.ln_in().i8h) {
                 RAD_ARCH_TRY(m.j0.declare(b, g, m.b_x, 0, m.layers[(size_t)first_l].attn.w_norm, 0, 0,
                                           m.layers[(size_t)first_l].attn.ln_in(), false, jq8, js8));
                 ok = m.j0.op != 0;
