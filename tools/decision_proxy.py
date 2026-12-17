@@ -34,6 +34,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "without explanation or punctuation."
 )
 DEFAULT_READOUT_TOKEN = "<SPECIAL_100>"
+DEFAULT_STATE_END_TOKEN = "<SPECIAL_101>"
+DEFAULT_NOUL_MEANINGS = {
+    "false": "No, the condition does not hold.",
+    "true": "Yes, the condition holds.",
+}
 
 # Default 256 option codes from NVIDIA-Nemotron-3.5-Decision-8B decision.json.
 DEFAULT_CHOICE_LABELS: list[str] = (
@@ -68,6 +73,8 @@ DEFAULT_DECISION_CONFIG: dict[str, Any] = {
     "temperature": {"choice": 1.0, "score": 1.0, "noul": 1.0},
     "noul_options": ["false", "true"],
     "max_questions": 512,
+    "readout_token": DEFAULT_READOUT_TOKEN,
+    "state_end_token": DEFAULT_STATE_END_TOKEN,
 }
 
 
@@ -80,70 +87,124 @@ def load_decision_config(path: str | None) -> dict[str, Any]:
         for key in ("labels", "temperature", "noul_options", "max_questions"):
             if key in raw:
                 cfg[key] = raw[key]
+        if "readout_token_id" in raw and raw["readout_token_id"] is not None:
+            cfg["readout_token"] = f"<SPECIAL_{int(raw['readout_token_id'])}>"
+        if "state_end_token_id" in raw:
+            sep = raw["state_end_token_id"]
+            cfg["state_end_token"] = f"<SPECIAL_{int(sep)}>" if sep is not None else None
     return cfg
 
 
-def format_state(state: Any) -> str:
-    if isinstance(state, str):
-        return state
-    return json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True)
+def normalize_options(
+    qspec: dict[str, Any], cfg: dict[str, Any]
+) -> tuple[str, list[str], list[str], list[str]]:
+    """Return (qtype, option_labels, option_meanings, option_codes).
 
-
-def normalize_options(qspec: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+    Accepts NVIDIA System One `criteria` (choice dict, noul optional dict, score list)
+    as well as simplified `options` / `levels` inputs.
+    """
     qtype = str(qspec.get("type", "")).strip().lower()
     if qtype not in ("choice", "noul", "score"):
         raise ValueError(f"unsupported question type {qtype!r} (expected choice, noul, or score)")
 
+    criteria = qspec.get("criteria")
     if qtype == "noul":
         opts = [str(x) for x in cfg.get("noul_options", ["false", "true"])]
-        labels = [str(x) for x in cfg["labels"]["noul"][: len(opts)]]
-        return qtype, opts, labels
-
-    raw_opts = qspec.get("options")
-    if raw_opts is None and qtype == "score":
-        levels = qspec.get("levels")
-        if isinstance(levels, int) and levels >= 2:
-            raw_opts = [str(i) for i in range(levels)]
-        elif isinstance(levels, list):
-            raw_opts = levels
-
-    if not isinstance(raw_opts, list) or len(raw_opts) < 2:
-        raise ValueError(f"question type {qtype!r} requires at least 2 options")
+        if criteria is not None:
+            if not isinstance(criteria, dict) or set(criteria) - {"false", "true"}:
+                raise ValueError("noul criteria may only contain 'false' and 'true'")
+        meanings = [
+            str((criteria or {}).get("false", DEFAULT_NOUL_MEANINGS["false"])),
+            str((criteria or {}).get("true", DEFAULT_NOUL_MEANINGS["true"])),
+        ]
+        codes = [str(x) for x in cfg["labels"]["noul"][: len(opts)]]
+        return qtype, opts, meanings, codes
 
     opts: list[str] = []
-    for item in raw_opts:
-        if isinstance(item, str):
-            opts.append(item)
-        elif isinstance(item, dict):
-            val = item.get("value") or item.get("label") or item.get("text") or json.dumps(item)
-            opts.append(str(val))
-        else:
-            opts.append(str(item))
+    meanings: list[str] = []
+
+    if qtype == "choice" and isinstance(criteria, dict):
+        if len(criteria) < 2:
+            raise ValueError("choice criteria must contain at least 2 named options")
+        for k, v in criteria.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError("choice criteria keys must be non-empty strings")
+            opts.append(k)
+            meanings.append(str(v))
+    elif qtype == "score" and isinstance(criteria, list):
+        if len(criteria) < 2:
+            raise ValueError("score criteria must contain at least 2 ordered levels")
+        for i, v in enumerate(criteria):
+            opts.append(str(i))
+            meanings.append(str(v))
+    else:
+        raw_opts = qspec.get("options")
+        if raw_opts is None and qtype == "score":
+            levels = qspec.get("levels")
+            if isinstance(levels, int) and levels >= 2:
+                raw_opts = [str(i) for i in range(levels)]
+            elif isinstance(levels, list):
+                raw_opts = levels
+
+        if not isinstance(raw_opts, list) or len(raw_opts) < 2:
+            raise ValueError(f"question type {qtype!r} requires at least 2 options/criteria")
+
+        for i, item in enumerate(raw_opts):
+            if isinstance(item, str):
+                opts.append(str(i) if qtype == "score" and not item.isdigit() else item)
+                meanings.append(item)
+            elif isinstance(item, dict):
+                val = item.get("label") or item.get("value") or item.get("text") or json.dumps(item)
+                meaning = item.get("meaning") or item.get("description") or val
+                opts.append(str(val))
+                meanings.append(str(meaning))
+            else:
+                opts.append(str(item))
+                meanings.append(str(item))
 
     label_pool = cfg["labels"][qtype]
     if len(opts) > len(label_pool):
         raise ValueError(f"too many options ({len(opts)} > {len(label_pool)})")
-    labels = [str(x) for x in label_pool[: len(opts)]]
-    return qtype, opts, labels
+    codes = [str(x) for x in label_pool[: len(opts)]]
+    return qtype, opts, meanings, codes
 
 
 def render_decision_prompt(
     state: Any,
     qspec: dict[str, Any],
     opts: list[str],
-    labels: list[str],
+    codes: list[str],
+    meanings: list[str] | None = None,
     readout_token: str = DEFAULT_READOUT_TOKEN,
+    state_end_token: str | None = DEFAULT_STATE_END_TOKEN,
 ) -> str:
+    """Render NVIDIA Nemotron-3.5-Decision-8B trained prompt (decision_template.jinja + decision_utils.py)."""
     instructions = str(qspec.get("instructions") or qspec.get("question") or "").strip()
     if not instructions:
         raise ValueError("question requires non-empty 'instructions'")
 
-    opt_lines = "\n".join(f"{code}: {text}" for code, text in zip(labels, opts))
-    content = (
-        f"State:\n{format_state(state)}\n\n"
-        f"Question:\n{instructions}\n\n"
-        f"Options:\n{opt_lines}"
-    )
+    opt_meanings = meanings if meanings is not None else opts
+    options_json = [
+        {"code": code, "label": label, "meaning": meaning}
+        for code, label, meaning in zip(codes, opts, opt_meanings)
+    ]
+    q_fields = {"question": instructions, "options": options_json}
+
+    def sanitize(s: str) -> str:
+        out = s.replace(readout_token, "")
+        if state_end_token:
+            out = out.replace(state_end_token, "")
+        return out
+
+    if state_end_token:
+        # Matches NVIDIA decision_utils.py: close the state value, leave outer JSON open,
+        # insert state_end_token_id (<SPECIAL_101>) between state and question fields.
+        state_json = sanitize(json.dumps({"state": state}, ensure_ascii=False, allow_nan=False)[:-1])
+        q_json = sanitize(", " + json.dumps(q_fields, ensure_ascii=False, allow_nan=False)[1:])
+        content = f"{state_json}{state_end_token}{q_json}"
+    else:
+        content = sanitize(json.dumps({"state": state, **q_fields}, ensure_ascii=False, allow_nan=False))
+
     return (
         "<|im_start|>system\n"
         f"{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n"
@@ -277,8 +338,16 @@ class DecisionProxyClient:
     def evaluate_question(
         self, model: str, state: Any, qspec: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, int]]:
-        qtype, opts, labels = normalize_options(qspec, self.decision_cfg)
-        prompt = render_decision_prompt(state, qspec, opts, labels)
+        qtype, opts, meanings, labels = normalize_options(qspec, self.decision_cfg)
+        prompt = render_decision_prompt(
+            state,
+            qspec,
+            opts,
+            labels,
+            meanings=meanings,
+            readout_token=str(self.decision_cfg.get("readout_token", DEFAULT_READOUT_TOKEN)),
+            state_end_token=self.decision_cfg.get("state_end_token", DEFAULT_STATE_END_TOKEN),
+        )
         n_lp = min(max(len(labels), 2), self.max_logprobs)
         resp = self._post_completion(
             {
