@@ -243,7 +243,7 @@ jobs:
       - name: Run isolated HIP=OFF per-plugin builds and host CTests
         run: |
           export CCACHE_DIR=/tmp/ccache-gcc
-          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
+          for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
             echo "=== Isolated HIP=OFF build: KTQ_BUILD_${p}=ON ==="
             PB="/tmp/build-only-${p}"
             rm -rf "$PB"
@@ -263,6 +263,7 @@ jobs:
               -DKTQ_BUILD_BAILING_KERNELS=OFF \
               -DKTQ_BUILD_NEMOTRONH=OFF \
               -DKTQ_BUILD_NEMOTRON35_EMBED=OFF \
+              -DKTQ_BUILD_NEMOTRON35_DECISION=OFF \
               -DKTQ_BUILD_HY4=OFF \
               -DKTQ_BUILD_RICURSIVE=OFF \
               -DKTQ_BUILD_QWEN4=OFF \

@@ -33,8 +33,9 @@ Legend:
 | Runtime LoRA on `ktqi` | `--lora` (`core/lora`) | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE | CORE |
 
 Notes:
-- All 9 architecture plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `ricursive_ktq`, `deepseek41_ktq`, plus `hyv4flash.so` dual-claiming `ktq`/`exl3` alongside legacy unquantised) register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims. Existing EXL3-V3 containers load unchanged.
+- All 10 architecture plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `ricursive_ktq`, `deepseek41_ktq`, plus `hyv4flash.so` dual-claiming `ktq`/`exl3` alongside legacy unquantised) register canonical `("<arch>", "ktq")` and legacy `("<arch>", "exl3")` claims. Existing EXL3-V3 containers load unchanged.
 - `nemotron35_embed_ktq` serves `TP1` bidirectional `/v1/embeddings` and `/v1/rerank` (`Mistral3Model` / `Mistral3ForSequenceClassification`, zero KV cache, BF16 Pixtral vision, `RAD_CHAIN_ALWAYS`).
+- `nemotron35_decision_ktq` serves `TP1` bidirectional single-pass decision logits (`NemotronForDecision`, `ministral3`, zero KV cache, `RAD_CHAIN_ALWAYS`) over `/v1/completions` and `--kld`, paired with the engine-neutral `tools/decision_proxy.py` for `/v1/systemone` and `/v1/decisions`.
 - `kv_stream_ok` applies only to sparse block-addressed attention (`qwen4_ktq`, `hyv4flash`).
 - `ckpt_snap_ok` applies only to recurrent linear-state models (`qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, `nemotronh_ktq`).
 - On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`), Gemma 4 assistant heads, and LiLiCorr (`nemotronh_ktq`) return `RAD_E_UNSUPPORTED` because stock Radiance has no coupled walk for them.
