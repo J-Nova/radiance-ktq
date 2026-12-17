@@ -796,6 +796,52 @@ static void test_i8_wide_units() {
     std::printf("W int8 prefill units [i8] (bit-exact): %ld checks over 5 rates x {120, 301} tokens x {gu, up}\n", n);
 }
 
+// Shared-suh fast path verification: bit-exact parity (KTQI_MOE_SHARED_SUH=0 vs 1) on
+// gate_up and up across integer/fractional rates, regular (MT=2) and wide (MT=4) I8 prefill,
+// dropped slots, and 1-bit mismatch fallback on the last expert.
+static void test_shared_suh_suite() {
+    const char* env_mode_raw = std::getenv("KTQI_MOE_MODE");
+    const std::string keep_mode = env_mode_raw ? env_mode_raw : "";
+    const char* env_ssuh_raw = std::getenv("KTQI_MOE_SHARED_SUH");
+    const std::string keep_ssuh = env_ssuh_raw ? env_ssuh_raw : "";
+    set_env_opt("KTQI_MOE_MODE", "i8");
+    long n = 0;
+    for (int m : {48, 64, 72, 84, 96}) {
+        for (bool ungated : {false, true}) {
+            for (int ntok : {120, 301}) {
+                for (int mismatch : {0, 1}) {
+                    if (mismatch && ntok != 120) continue;
+                    Case c = make_case(m, ungated ? 384 : 256, 512, 9, 4, ntok, 1, 1, 2, 24, 2, true, ungated);
+                    for (size_t e = 0; e < c.gu.size(); ++e) {
+                        c.gu[e].suh = c.gu[0].suh;
+                        if (!ungated) c.gu[e].suh1 = c.gu[0].suh;
+                    }
+                    if (mismatch) {
+                        if (!ungated) c.gu.back().suh1.back() ^= 1u;
+                        else c.gu.back().suh.back() ^= 1u;
+                    }
+                    set_env_opt("KTQI_MOE_FORM", "prefill");
+                    set_env_opt("KTQI_MOE_SHARED_SUH", "0");
+                    const DevRun ref_r = run_dev(c, false, false);
+                    set_env_opt("KTQI_MOE_SHARED_SUH", "1");
+                    const DevRun ssuh_r = run_dev(c, false, false);
+                    set_env_opt("KTQI_MOE_FORM", nullptr);
+                    ++n;
+                    if (ref_r.rc != RAD_OK || ssuh_r.rc != RAD_OK || ref_r.h != ssuh_r.h || ref_r.y != ssuh_r.y) {
+                        char s[160];
+                        std::snprintf(s, sizeof s, "S [i8] %s m%d tok%d mis%d: shared_suh != per-expert",
+                                      ungated ? "up" : "gu", m, ntok, mismatch);
+                        fail(s);
+                    }
+                }
+            }
+        }
+    }
+    set_env_opt("KTQI_MOE_SHARED_SUH", keep_ssuh.empty() ? nullptr : keep_ssuh.c_str());
+    set_env_opt("KTQI_MOE_MODE", keep_mode.empty() ? nullptr : keep_mode.c_str());
+    std::printf("S shared-suh [i8] (bit-exact): %ld checks over 5 rates x {MT=2, MT=4, mismatch} x {gu, up}\n", n);
+}
+
 // Multi-mode cross-check: runs each case across f16, auto (unset), dot, and i8 once per CPU reference.
 static void test_multimode_suite() {
     Stats st[3]; // 0: auto, 1: dot, 2: i8
@@ -1551,6 +1597,8 @@ struct BenchWeights {
     char cbn[8]{"mad"};
 };
 
+static bool BENCH_SHARED_SUH = false;            // --shared-suh: identical suh == suh1 across all gate_up experts
+
 static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* bw) {
     ktqi_rate_str(sh.m_gu, bw->rate_gu);
     ktqi_rate_str(sh.m_dn, bw->rate_dn);
@@ -1579,6 +1627,12 @@ static bool build_bench_weights(const BenchShape& sh, Arena& war, BenchWeights* 
     for (int64_t e = 0; e < sh.ne; ++e) {
         gu[(size_t)e] = make_expert(sh.m_gu, 2 * sh.W, sh.D, true, gs);
         dn[(size_t)e] = make_expert(sh.m_dn, sh.D, sh.W, false, ds);
+    }
+    if (BENCH_SHARED_SUH && sh.ne > 0) {
+        for (int64_t e = 0; e < sh.ne; ++e) {
+            gu[(size_t)e].suh = gu[0].suh;
+            gu[(size_t)e].suh1 = gu[0].suh;
+        }
     }
 
     auto upload_op_tabs = [&](int op, const std::vector<RadParam>& pa, std::vector<RadTensor>* out_tabs) -> bool {
@@ -1996,7 +2050,8 @@ static void run_bench() {
                 (ha8_env && *ha8_env) ? ha8_env : "<unset (0)>");
     std::printf("r4dchain: ch0 = chain=0 (unchained), ch1 = chain=1 (r4dchain for M <= 64, n/a above 64)\n");
     std::printf("timing: warmup >= 30 ms, 7 reps x iters (M<=16: 200, M=64: 60, M=256: 30, M=2048: 6), min rep (us)\n");
-    std::printf("routings cycled a timed loop: %d%s\n", BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "");
+    std::printf("routings cycled a timed loop: %d%s, shared_suh: %s\n",
+                BENCH_COLD, BENCH_COLD > 1 ? " (--cold)" : "", BENCH_SHARED_SUH ? "on" : "off");
     std::fflush(stdout);
 
     const BenchShape shapes[] = {
@@ -2068,6 +2123,8 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--cold") && i + 1 < argc) {
             BENCH_COLD = std::atoi(argv[++i]);
             if (BENCH_COLD < 1) { std::fprintf(stderr, "--cold %s: want N >= 1\n", argv[i]); return 2; }
+        } else if (!std::strcmp(argv[i], "--shared-suh")) {
+            BENCH_SHARED_SUH = true;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
@@ -2101,6 +2158,7 @@ int main(int argc, char** argv) {
         test_refusals();
         if (active_mode == "i8") {
             test_i8_wide_units();
+            test_shared_suh_suite();
             test_down_gather_suite();
         }
     } else {
@@ -2114,6 +2172,7 @@ int main(int argc, char** argv) {
         test_multimode_suite();
         test_qwen4_suite();
         test_i8_wide_units();
+        test_shared_suh_suite();
         test_down_gather_suite();
     }
 

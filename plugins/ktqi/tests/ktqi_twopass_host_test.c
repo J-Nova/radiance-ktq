@@ -93,6 +93,7 @@ int ktqi_aq_actq(const KtqiAqArgs* a, void* s) { (void)s; ++n_aq; last_aq = *a; 
 int ktqi_a8_gemmd(const KtqiA8Args* a, void* s) { int rc = ktqi_a8_wdec8(a, s); return rc == RAD_OK ? ktqi_a8_gemm(a, s) : rc; }
 void ktqi_nt_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 void ktqi_a8_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
+void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) { (void)base; (void)bytes; }
 
 /* Standalone OOT build has no access to upstream Radiance's private libr4d/r4d_fp8_frag.h;
  * section B verifies ktqi_i8plane_off and wdec8 lane arithmetic directly against ktqi_decode_what_rows. */
@@ -2184,13 +2185,14 @@ static void test_issue_257_opts_ksplit_validation(void) {
     const int n0 = CHECKS;
 
     /* 1. ABI 50 plugin options exported and valid. */
-    check(rad_plugin_option_count() == 4, "T: rad_plugin_option_count == 4");
-    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(4) == NULL,
+    check(rad_plugin_option_count() == 5, "T: rad_plugin_option_count == 5");
+    check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(5) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
     const RadOptionSpec* o0 = rad_plugin_option_at(0);
     const RadOptionSpec* o1 = rad_plugin_option_at(1);
     const RadOptionSpec* o2 = rad_plugin_option_at(2);
     const RadOptionSpec* o3 = rad_plugin_option_at(3);
+    const RadOptionSpec* o4 = rad_plugin_option_at(4);
     check(o0 && strcmp(o0->key, "moe-h-a8") == 0 && o0->type == RAD_OPT_ENUM && strcmp(o0->deflt, "auto") == 0,
           "T: option 0 is moe-h-a8 enum default auto");
     check(o1 && strcmp(o1->key, "moe-mode") == 0 && o1->type == RAD_OPT_ENUM && strcmp(o1->deflt, "auto") == 0,
@@ -2199,6 +2201,8 @@ static void test_issue_257_opts_ksplit_validation(void) {
           "T: option 2 is moe-i8-wide-mult int default 16");
     check(o3 && strcmp(o3->key, "moe-ksn") == 0 && o3->type == RAD_OPT_ENUM && strcmp(o3->deflt, "auto") == 0,
           "T: option 3 is moe-ksn enum default auto");
+    check(o4 && strcmp(o4->key, "moe-shared-suh") == 0 && o4->type == RAD_OPT_ENUM && strcmp(o4->deflt, "auto") == 0,
+          "T: option 4 is moe-shared-suh enum default auto");
 
     /* 2. ktqi_moe_init / fini parse valid options and reject invalid ones. */
     {
@@ -2207,15 +2211,21 @@ static void test_issue_257_opts_ksplit_validation(void) {
             RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-mode", "i8"),
             RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", 16),
             RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-ksn", "4"),
+            RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-shared-suh", "on"),
         };
         void* inst = NULL;
-        check(ktqi_moe_init(ok_p, 4, 0, 1, &inst) == RAD_OK && inst != NULL, "T: ktqi_moe_init accepts valid options");
+        check(ktqi_moe_init(ok_p, 5, 0, 1, &inst) == RAD_OK && inst != NULL, "T: ktqi_moe_init accepts valid options");
         ktqi_moe_fini(inst);
 
         RadParam bad_p[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-h-a8", "bogus") };
         inst = NULL;
         check(ktqi_moe_init(bad_p, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
               "T: ktqi_moe_init refuses invalid moe-h-a8");
+
+        RadParam bad_ss[] = { RAD_STR(RAD_OPTION_PARAM_PREFIX "moe-shared-suh", "bogus") };
+        inst = NULL;
+        check(ktqi_moe_init(bad_ss, 1, 0, 1, &inst) == RAD_E_INVAL && inst == NULL,
+              "T: ktqi_moe_init refuses invalid moe-shared-suh");
 
         RadParam bad_m[] = { RAD_INT(RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult", -1) };
         inst = NULL;

@@ -26,12 +26,14 @@ typedef struct {
     int form;     /* 0 = auto, 1 = decode, 2 = prefill */
     int i8_wide;
     int h_a8;     /* benchmark-only opt-in (default 0) */
+    int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
     int ksn_set;
     int ksn_val;
 } KtqiMoeEnv;
 
 static KtqiMoeEnv g_moe_env;
 static int g_moe_env_ready = 0;
+static uint32_t g_moe_ssuh_gen = 1u;
 
 static void moe_env_load_now(KtqiMoeEnv* out) {
     /* KTQI_MOE_MODE=auto|f16|dot|i8 (default: auto; legacy EXL3I_MOE_MODE fallback until r0.9.0, issue #71). */
@@ -66,6 +68,11 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     const char* ha = getenv("KTQI_MOE_H_A8");
     out->h_a8 = (ha && ha[0] == '1' && !ha[1]) ? 1 : 0;
 
+    /* KTQI_MOE_SHARED_SUH=0|1 (default 1): auto-detect layer-shared suh == suh1 across routed experts on
+     * I8 prefill so X is rotated/quantized once per token and gate_up runs double-buffered in LDS. */
+    const char* ss = getenv("KTQI_MOE_SHARED_SUH");
+    out->shared_suh = !(ss && ss[0] == '0' && !ss[1]);
+
     /* KTQI_MOE_KSN=0|1|2|4: optional decode K-split slice override for benchmarking. */
     const char* ks = getenv("KTQI_MOE_KSN");
     if (ks && *ks) {
@@ -88,10 +95,15 @@ void ktqi_moe_env_init(void) {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((visibility("default")))
 #endif
+void ktqi_moe_ssuh_bump_gen(void) {
+    __atomic_fetch_add(&g_moe_ssuh_gen, 1u, __ATOMIC_RELAXED);
+}
+
 void ktqi_moe_env_reload(void) {
     KtqiMoeEnv tmp;
     moe_env_load_now(&tmp);
     g_moe_env = tmp;
+    ktqi_moe_ssuh_bump_gen();
     __atomic_store_n(&g_moe_env_ready, 1, __ATOMIC_RELEASE);
 }
 
@@ -105,6 +117,8 @@ typedef struct {
     int mode;
     int h_a8_set;     /* 1 if option.moe-h-a8 != "auto" */
     int h_a8;
+    int shared_suh_set; /* 1 if option.moe-shared-suh != "auto" */
+    int shared_suh;
     int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
     int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
     int ksn_set;      /* 1 if option.moe-ksn != "auto" */
@@ -128,6 +142,12 @@ int ktqi_moe_init(const RadParam* p, int n_p, int rank, int world_size, void** o
     if (opt_ha && strcmp(opt_ha, "auto") != 0) {
         if (!strcmp(opt_ha, "on"))       { inst->h_a8_set = 1; inst->h_a8 = 1; }
         else if (!strcmp(opt_ha, "off")) { inst->h_a8_set = 1; inst->h_a8 = 0; }
+        else { free(inst); return RAD_E_INVAL; }
+    }
+    const char* opt_ss = rad_param_gets(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-shared-suh", "auto");
+    if (opt_ss && strcmp(opt_ss, "auto") != 0) {
+        if (!strcmp(opt_ss, "on"))       { inst->shared_suh_set = 1; inst->shared_suh = 1; }
+        else if (!strcmp(opt_ss, "off")) { inst->shared_suh_set = 1; inst->shared_suh = 0; }
         else { free(inst); return RAD_E_INVAL; }
     }
     if (rad_param_find(p, n_p, RAD_OPTION_PARAM_PREFIX "moe-i8-wide-mult")) {
@@ -154,6 +174,7 @@ static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
     memset(out, 0, sizeof *out);
     out->mode = env->mode;
     out->h_a8 = env->h_a8;
+    out->shared_suh = env->shared_suh;
     out->i8_wide_mult = env->i8_wide ? 16 : 0;
     out->ksn_set = env->ksn_set;
     out->ksn_val = env->ksn_val;
@@ -161,6 +182,7 @@ static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
     if (!inst) return;
     if (inst->mode_set) out->mode = inst->mode;
     if (inst->h_a8_set) out->h_a8 = inst->h_a8;
+    if (inst->shared_suh_set) out->shared_suh = inst->shared_suh;
     if (inst->i8_wide_set) out->i8_wide_mult = inst->i8_wide_mult;
     if (inst->ksn_set) {
         out->ksn_set = 1;
@@ -495,6 +517,12 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
+    q->ew_f32 = (tok_in && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
+                 (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
+                    ? 1
+                    : 0;
+    q->ew_pitch = (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED);
+    q->ew = NULL;
     d->x = x->data;
     d->y = y->data;
     d->sorted = (const int32_t*)ts->data;

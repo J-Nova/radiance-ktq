@@ -144,9 +144,9 @@ typedef struct KtqiMoe {
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */
-    uint8_t     ew_f32;     /* 1: expert weights are f32, 0: bf16 */
-    const void* ew;         /* routing weights [M, top_k] for down_gather */
-    int32_t     ew_pitch;   /* row pitch of ew in elements */
+    uint8_t     ew_f32;     /* down_gather: 1=f32 ew, 0=bf16; gate_up/up prefill: 1=allow shared-suh fast path */
+    const void* ew;         /* down_gather: routing weights [M, top_k]; gate_up/up prefill: ssuh_flag device slot */
+    int32_t     ew_pitch;   /* down_gather: row pitch of ew; gate_up/up prefill: ssuh_gen generation counter */
     int32_t     M_tok;      /* token count M for down_gather */
 } KtqiMoe;
 
@@ -165,6 +165,15 @@ static KTQI_MOE_HD inline int ktqi_moe_ew_f32(const KtqiMoe* a) { return a->ew_f
 static KTQI_MOE_HD inline int32_t* ktqi_moe_acc_i32(const KtqiMoe* a) { return (int32_t*)a->q.kctr; }
 static KTQI_MOE_HD inline void* ktqi_moe_ovf(const KtqiMoe* a) { return (void*)a->q.part; }
 static KTQI_MOE_HD inline int32_t ktqi_moe_M_tok(const KtqiMoe* a) { return a->M_tok; }
+static KTQI_MOE_HD inline int ktqi_moe_shared_suh(const KtqiMoe* a) {
+    return a->acc_gather ? 0 : (a->ew_f32 != 0);
+}
+static KTQI_MOE_HD inline unsigned* ktqi_moe_ssuh_flag(const KtqiMoe* a) {
+    return a->acc_gather ? (unsigned*)0 : (unsigned*)a->ew;
+}
+static KTQI_MOE_HD inline uint32_t ktqi_moe_ssuh_gen(const KtqiMoe* a) {
+    return a->acc_gather ? 0u : (uint32_t)a->ew_pitch;
+}
 #undef KTQI_MOE_HD
 
 /* The launch (mad, the one codebook; ktqi_moe_mad_*.hip): decode runs prep (when rot != 0 or a8) + GEMM with
@@ -172,6 +181,7 @@ static KTQI_MOE_HD inline int32_t ktqi_moe_M_tok(const KtqiMoe* a) { return a->M
  * synchronises. */
 int ktqi_launch_moe_mad(const KtqiMoe* a, void* stream);
 int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream);
+void ktqi_moe_ssuh_freed(const void* base, int64_t bytes);
 
 #ifdef __cplusplus
 }  /* extern "C" */
