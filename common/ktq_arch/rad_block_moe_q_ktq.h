@@ -1025,10 +1025,11 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     /* The expert slice must lie inside the model, or tokens routed past it are silently dropped. */
     if (c.expert_base < 0 || c.expert_base + c.n_expert > c.n_expert_all) return RAD_E_INVAL;
-    /* Cap pass slice rows so AMDGPU raw_buffer_load num_records (< 2 GiB) never overflows at 128K+. */
+    /* Cap pass slice rows under AMDGPU raw_buffer_load's 2 GiB num_records bound using actual I8
+     * prefill row bytes (dot_run only runs at T <= KTQI_MOE_DOT_ROWS * n_expert). */
     const int64_t max_rsrc_rows = (g.n_embd > 0 && c.top_k > 0)
         ? std::max<int64_t>(2048, ((int64_t)0x70000000LL) /
-                                  (c.top_k * 2 * ((4 * g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
+                                  (c.top_k * 2 * ((g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
         : g.max_tok;
     if (c.rows <= 0) c.rows = std::min(g.max_tok, max_rsrc_rows);
     else if (c.expert_ktqi && c.rows > max_rsrc_rows) c.rows = max_rsrc_rows;
