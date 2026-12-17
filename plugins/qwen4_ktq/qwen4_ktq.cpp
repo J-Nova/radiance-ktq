@@ -1819,9 +1819,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 #if !QWEN4_KTQ_DENSE
     if (m.pass_step) {
+        /* Prefill runs I8 activations (KTQI_A8_ROW_BYTES, not 4x dot_run); cap pass rows safely under
+         * AMDGPU raw_buffer_load's 2 GiB num_records bound without splitting 16K batches. */
         const int64_t max_rsrc_rows = (g.n_embd > 0 && m.moecfg.top_k > 0)
             ? std::max<int64_t>(2048, ((int64_t)0x70000000LL) /
-                                      (m.moecfg.top_k * 2 * ((4 * g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
+                                      (m.moecfg.top_k * 2 * ((g.n_embd + 12 * ((g.n_embd + 127) / 128) + 255) / 256 * 256)))
             : g.max_tok;
         m.moecfg.rows = std::min(g.max_tok, max_rsrc_rows);
     }
@@ -2410,10 +2412,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (lay.mlp.c.expert_ktqi && g.world == 1 && !m.f32_resid && lay.hc_ffn.op_write != 0 &&
             lay.mlp.c.rows >= lay.mlp.dng_min_rows) {
             lay.mlp.declare_ktqi_down_gather(b, lay.hc_ffn.w.inj, lay.hc_ffn.w.h, m.hccfg.hc);
-        } else if (lay.mlp.c.expert_ktqi && (g.world > 1 || m.f32_resid) && !m.moecfg.calib &&
-                   lay.mlp.c.rows >= (g.world > 1 ? 129 : lay.mlp.dng_min_rows)) {
-            if (g.world > 1) lay.mlp.dng_min_rows = 129;
-            lay.mlp.declare_ktqi_down_gather(b);
         }
         {
             HyperConn::GatherSrc gs{};
@@ -2425,12 +2423,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 gs.sg = lay.mlp.w.sgate;
             }
             gs.top_k = lay.mlp.c.top_k;
-            gs.rows  = (g.world > 1 && lay.mlp.op_dn_gather)
-                         ? std::min<int64_t>(lay.mlp.c.rows, lay.mlp.dng_min_rows - 1)
-                         : lay.mlp.c.rows;
+            gs.rows  = lay.mlp.c.rows;
             RAD_ARCH_TRY(lay.hc_ffn.declare_gather(b, gs));
             lay.mlp.gather_out_rows  = lay.hc_ffn.gather_rows;
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
+            const bool ar_gather_covers_pass =
+                lay.hc_ffn.gather_rows >= lay.mlp.c.rows &&
+                (!lay.hc_ffn.op_ar_write6 || lay.hc_ffn.gather_rows6 >= lay.mlp.c.rows);
+            if (lay.mlp.c.expert_ktqi && !lay.mlp.op_dn_gather && (g.world > 1 || m.f32_resid) &&
+                !m.moecfg.calib && !ar_gather_covers_pass &&
+                lay.mlp.c.rows >= (g.world > 1 ? 129 : lay.mlp.dng_min_rows)) {
+                if (g.world > 1) lay.mlp.dng_min_rows = 129;
+                lay.mlp.declare_ktqi_down_gather(b);
+            }
             if (g.world == 1 && !lay.mlp.op_combine && !lay.mlp.gather_q8 &&
                 !lay.mlp.gather_inv) {
                 const int64_t grows = std::min<int64_t>(std::min<int64_t>(g.max_tok, gs.rows),

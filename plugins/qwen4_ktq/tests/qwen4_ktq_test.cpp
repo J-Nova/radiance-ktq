@@ -4960,19 +4960,24 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
         CHECK_LINT(fb, &rc32);
     }
 
-    /* 2. TP2 multi-pass prefill T = 2200 (2048 + 152, both passes >= 65 -> 8 moe_ktq_down_gather),
-     *    TP2 T = 2080 (2048 >= 65 -> 4 moe_ktq_down_gather, 32 < 65 tail -> 4 moe_ktq_down), and
-     *    TP4 prefill T = 256 (4 moe_ktq_down_gather) all pass lint_step cleanly. */
+    /* 2. TP2 multi-pass prefill T = 2200 (2048 + 152) uses zero-atomic moe_ktq_down + fused
+     *    ar_gather_hc_write when HyperConn::declare_gather covers the pass (Radiance 2.10+),
+     *    while TP4 prefill T = 256 (where ar_gather_hc_write is bounded to decode/verify) keeps
+     *    4 moe_ktq_down_gather passes. Both pass lint_step cleanly. */
     for (int world : {2, 4}) {
         const int64_t pf_tok = (world == 2) ? 2200 : 256;
-        const int want_dng   = (world == 2) ? 8 : 4;
         RadBuilder fb;
         RadBuildCtx ctx = make_ctx(0, world, 0);
         ctx.max_tok = (world == 2) ? 4096 : 256;
         REQUIRE_EQ(qwen4moe_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4moe_ktq::g_model[0];
-        CHECK(m.layers[0].mlp.op_dn_gather != 0);
-        CHECK(!m.layers[0].mlp.dng_writes_hc());
+        if (world == 4) {
+            CHECK(m.layers[0].mlp.op_dn_gather != 0);
+            CHECK(!m.layers[0].mlp.dng_writes_hc());
+        } else {
+            CHECK_EQ(m.layers[0].mlp.op_dn_gather, (rad_op)0);
+            CHECK_EQ(m.layers[0].mlp.gather_out_rows, m.layers[0].mlp.c.rows);
+        }
         const RadCtx rc = run_step_ctx(fb, world, pf_tok, RAD_PHASE_PREFILL);
         CHECK(rc.step_fail.empty());
         CHECK_LINT(fb, &rc);
@@ -4983,8 +4988,13 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
             n_dng += (o->op == "moe_ktq_down_gather");
             n_dn  += (o->op == "moe_ktq_down");
         }
-        CHECK_EQ(n_dng, want_dng);
-        CHECK_EQ(n_dn, 0);
+        if (world == 4) {
+            CHECK_EQ(n_dng, 4);
+            CHECK_EQ(n_dn, 0);
+        } else {
+            CHECK_EQ(n_dng, 0);
+            CHECK_EQ(n_dn, 8);
+        }
 
         if (world == 2) {
             const RadCtx rc2080 = run_step_ctx(fb, 2, 2080, RAD_PHASE_PREFILL);
@@ -4997,8 +5007,8 @@ TEST(qwen4_issue_307_multipass_dng_tp_dng_ple_swa_and_guards) {
                 dng_tail += (o->op == "moe_ktq_down_gather");
                 dn_tail  += (o->op == "moe_ktq_down");
             }
-            CHECK_EQ(dng_tail, 4);
-            CHECK_EQ(dn_tail, 4);
+            CHECK_EQ(dng_tail, 0);
+            CHECK_EQ(dn_tail, 8);
         }
     }
 
@@ -5400,7 +5410,9 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         TEST_DENSE_KTQ = 1;
     }
 
-    /* 5. P1.8: TP2 MoE declares non-HC moe_ktq_down_gather with dng_min_rows = 129. */
+    /* 5. TP2 MoE prefers fused ar_gather_hc_write over atomic moe_ktq_down_gather across the full
+     *    pass (and widens span_pass_step moecfg.rows to full 16384 under I8 activation row bytes),
+     *    while TP4 MoE keeps non-HC moe_ktq_down_gather with dng_min_rows = 129. */
     {
         MetaVec mv = make_base_mv();
         const RadModelMeta meta = mv.build("qwen4exp", 4, 2048, 16, 2, 256, 512);
@@ -5409,22 +5421,42 @@ TEST(qwen4_mainline_sync_and_p0_p1_fixes) {
         ctx.max_tok = 256;
         REQUIRE_EQ(qwen4exp_ktq::declare(&fb, &meta, &ctx), RAD_OK);
         const auto& m = qwen4exp_ktq::g_model[0];
-        CHECK(m.layers[0].mlp.op_dn_gather != 0);
-        CHECK(!m.layers[0].mlp.dng_writes_hc());
-        CHECK_EQ(m.layers[0].mlp.dng_min_rows, (int64_t)129);
-
-        const RadCtx rc_128 = run_full_step(fb, 0, 2, 128, 1, RAD_PHASE_PREFILL);
-        CHECK(rc_128.step_fail.empty());
-        CHECK_LINT(fb, &rc_128);
-        CHECK_EQ(count_issued_name(fb, rc_128, "moe_ktq_down_gather"), 0);
-        CHECK_EQ(count_issued_name(fb, rc_128, "moe_ktq_down"), 4);
+        CHECK_EQ(m.layers[0].mlp.op_dn_gather, (rad_op)0);
+        CHECK_EQ(m.layers[0].mlp.gather_out_rows, m.layers[0].mlp.c.rows);
 
         const RadCtx rc_256 = run_full_step(fb, 0, 2, 256, 1, RAD_PHASE_PREFILL);
         CHECK(rc_256.step_fail.empty());
         CHECK_LINT(fb, &rc_256);
-        CHECK_EQ(count_issued_name(fb, rc_256, "moe_ktq_down_gather"), 4);
-        CHECK_EQ(count_issued_name(fb, rc_256, "moe_ktq_down"), 0);
+        CHECK_EQ(count_issued_name(fb, rc_256, "moe_ktq_down_gather"), 0);
+        CHECK_EQ(count_issued_name(fb, rc_256, "moe_ktq_down"), 4);
+        CHECK_EQ(count_issued_name(fb, rc_256, "ar_gather_hc_write"), 4);
         CHECK_EQ(count_issued_name(fb, rc_256, "moe_gather"), 0);
+
+        /* TP2 spanned 16384 with span_pass_step=1 keeps a single 16384-row MoE pass. */
+        RadBuilder fb16;
+        RadBuildCtx ctx16 = make_ctx(0, 2, 0);
+        ctx16.max_tok = 16384;
+        ctx16.max_mixed_tok = 2048;
+        ctx16.max_ctx = 65536;
+        ctx16.span_pass_step = 1;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb16, &meta, &ctx16), RAD_OK);
+        const auto& m16 = qwen4exp_ktq::g_model[0];
+        CHECK_EQ(m16.moecfg.rows, (int64_t)16384);
+        CHECK_EQ(m16.layers[0].mlp.gather_out_rows, (int64_t)16384);
+
+        /* TP4 still declares non-HC moe_ktq_down_gather with dng_min_rows = 129. */
+        RadBuilder fb4;
+        RadBuildCtx ctx4 = make_ctx(0, 4, 0);
+        ctx4.max_tok = 256;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&fb4, &meta, &ctx4), RAD_OK);
+        const auto& m4 = qwen4exp_ktq::g_model[0];
+        CHECK(m4.layers[0].mlp.op_dn_gather != 0);
+        CHECK(!m4.layers[0].mlp.dng_writes_hc());
+        CHECK_EQ(m4.layers[0].mlp.dng_min_rows, (int64_t)129);
+        const RadCtx rc4_256 = run_full_step(fb4, 0, 4, 256, 1, RAD_PHASE_PREFILL);
+        CHECK(rc4_256.step_fail.empty());
+        CHECK_LINT(fb4, &rc4_256);
+        CHECK_EQ(count_issued_name(fb4, rc4_256, "moe_ktq_down_gather"), 4);
     }
 
     /* 6. P1.12: Pure-KTQ trunk with int8 PLE KV and int8 QSA qsa_qk declares gemm_nt_q cleanly. */
