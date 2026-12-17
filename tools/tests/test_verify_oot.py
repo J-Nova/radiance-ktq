@@ -21,6 +21,7 @@ HOST_PLUGINS = [
     "architectures/bailing_ktq.so",
     "architectures/nemotronh_ktq.so",
     "architectures/nemotron35_embed_ktq.so",
+    "architectures/nemotron35_decision_ktq.so",
     "architectures/hyv4flash.so",
     "architectures/ricursive_ktq.so",
     "architectures/deepseek41_ktq.so",
@@ -179,8 +180,8 @@ echo "rad-info stub OK"
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         configures = [l for l in logs if l.startswith("CMAKE:-S ")]
-        # 1 full build + 13 isolated per-plugin builds.
-        self.assertEqual(len(configures), 14, configures)
+        # 1 full build + 14 isolated per-plugin builds.
+        self.assertEqual(len(configures), 15, configures)
         for cfg in configures:
             self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", cfg)
             self.assertIn("-DCMAKE_HIP_COMPILER_LAUNCHER=", cfg)

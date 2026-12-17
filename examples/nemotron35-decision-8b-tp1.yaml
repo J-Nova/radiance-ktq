@@ -1,0 +1,26 @@
+# Nemotron-3.5-Decision-8B KTQ on 1x RDNA 4 with stock Radiance v2.10.1.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotron35-decision-8b-tp1.yaml
+#
+# Optional engine-neutral /v1/systemone and /v1/decisions proxy:
+#   python3 tools/decision_proxy.py --backend http://127.0.0.1:8080 --model nemotron35-decision-8b-ktq --listen 127.0.0.1:8090
+#
+# Notes:
+#   - `nemotron35_decision_ktq.so` serves single-pass bidirectional decision logits (zero KV cache, max-model-len <= 32768).
+#   - Set `no-prefix-cache: true` and `max-num-batched-tokens` >= your longest single decision prompt so every input runs whole.
+#   - `embedding-placement: ram` pins the 1.0 GiB token table in host RAM.
+#   - Omit `server.kernels:` so stock Radiance auto-loads `ktqi` alongside stock libraries.
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  nemotron35-decision-8b-ktq:
+    model: /path/to/nemotron-3.5-decision-8b-ktq.rad
+    tp: 1
+    max-model-len: 32768
+    max-num-batched-tokens: 32768
+    max-num-seqs: 8
+    no-prefix-cache: true
+    embedding-placement: ram

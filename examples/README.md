@@ -34,6 +34,7 @@ Only models that need an OOT delta kernel plugin (`libr4d_hy4flash`, `libr4d_ric
 | [`nemotronh-tp2.yaml`](nemotronh-tp2.yaml) | Nemotron-H / Bolt 74B-A9B | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: bf16` (or `i8`), uncoupled LiLiCorr hints, optional C-RADIO vision |
 | [`nemotron35-embed-8b-tp1.yaml`](nemotron35-embed-8b-tp1.yaml) | Nemotron-3.5-Embed 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional embedding, zero KV cache, BF16 Pixtral vision |
 | [`nemotron35-rerank-8b-tp1.yaml`](nemotron35-rerank-8b-tp1.yaml) | Nemotron-3.5-Rerank 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional reranking, zero KV cache, BF16 Pixtral vision |
+| [`nemotron35-decision-8b-tp1.yaml`](nemotron35-decision-8b-tp1.yaml) | Nemotron-3.5-Decision 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional single-pass logits, zero KV cache, `no-prefix-cache: true`, optional `tools/decision_proxy.py` for `/v1/systemone` |
 | [`ripple-65b-tp2.yaml`](ripple-65b-tp2.yaml) | Ripple-65B-Preview KTQ (Tier 3) | `libr4d_ricursive,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact` (or `wht6`), `kv-cache-dtype: i8`, DFlash2 (`num-speculative-tokens: auto`), `<think>` reasoning |
 | [`pp2xtp2/README.md`](pp2xtp2/README.md) | Experimental PP2xTP2 Stage 0/1 configs | per-model stage configs | 4-GPU pipeline-parallel examples (`RADIANCE_KTQ_PP2XTP2=1`) |
 
