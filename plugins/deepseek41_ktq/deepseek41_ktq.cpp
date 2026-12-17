@@ -133,6 +133,7 @@ static const char* gs(const RadModelMeta* m, const char* k) {
     const char* s = rad_meta_gets(m, key(k).c_str(), nullptr);
     if (!s)
         if (const char* r = release_key(k)) s = rad_meta_gets(m, r, nullptr);
+    if (!s) s = rad_meta_gets(m, k, nullptr);
     return s;
 }
 static int64_t gi(const RadModelMeta* m, const char* k, int64_t d) {
@@ -1405,6 +1406,8 @@ static int buffers(RadBuilder* b, Model& m) {
     /* bf16 linears: each ActQ carries only its activation (`x`); the plugin norms the FFN input
      * itself (MoeQ's external-input form) and the block leaves its delta in `act.x`. */
     m.act.x = bf("ffn_normed", { T, D });
+    m.act.q = decl_b(b, nm.f("ffn_normed_q"), RAD_F8E4M3, { T, D });
+    m.act.s = decl_b(b, nm.f("ffn_normed_s"), RAD_F32, { T, D / RAD_SCALE_GROUP });
     /* A quantised dense trunk reads this pair, one f32 scale a 128 columns, shared by every dense
      * IQR GEMM. The activation quantiser (had_quant_act_i8g) checks the code and scale planes
      * against the linear's own K, and a row slice does not narrow the column, so the pair is the
@@ -1453,6 +1456,8 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
+    mw.eff.q = decl_b(b, nm.f("expert_ff_q"), RAD_F8E4M3, { T * c.top_k, c.n_ff });
+    mw.eff.s = decl_b(b, nm.f("expert_ff_s"), RAD_F32, { T * c.top_k, c.n_ff / RAD_SCALE_GROUP });
     mw.edn = bf("expert_down", { T * c.top_k, D });
     /* the shared expert: this rank's width; none where its slice is empty (shared_slice) */
     if (g.n_ff > 0) {
@@ -1955,13 +1960,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 if (L.i_cand) {
                     L.i_keep_g = op(b, "all_gather",
                                     { RAD_INT("world_size", g.world), RAD_INT("numel", g_numel),
-                                      RAD_STR("dtype", "i32") },
+                                      RAD_STR("dtype", "f32") },
                                     {}, { m.keep_s }, { m.keep });
                     if (!L.i_keep_g) return RAD_E_INVAL;
                 }
                 L.i_sel_g = op(b, "all_gather",
                                { RAD_INT("world_size", g.world), RAD_INT("numel", g_numel),
-                                 RAD_STR("dtype", "i32") },
+                                 RAD_STR("dtype", "f32") },
                                {}, { m.sel_s }, { m.sel });
                 if (!L.i_sel_g) return RAD_E_INVAL;
             }
@@ -2061,7 +2066,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.router_fuse = ds41_switch("RADIANCE_DS41_ROUTER1") ? 1 : 0;
     s.cfg.router_fuse_rows = kRouter1Rows;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
+    s.cfg.allow_mxfp4 = 1;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
+    if (s.cfg.expert_mx) {
+        L.norm_fq = decl_quant_act(b, "quant_act_fp8", T, D, (int)RAD_SCALE_GROUP, m.act.x, m.act.q, m.act.s);
+        if (!L.norm_fq) return RAD_E_UNSUPPORTED;
+    }
     etp_layer(b, m, l, &s.cfg);
     if (m.overlap && g.world > 1) L.moe.ar_overlap = 1;
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
@@ -2804,6 +2814,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (ctx->calib_dir && ctx->calib_dir[0]) {
         m.calib_lo = ctx->calib_layer_lo;
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
+    } else if (const char* env_cd = rad::arch::calib_dir(); env_cd && *env_cd) {
+        const char* env_lo = std::getenv("RADIANCE_CALIB_LAYER_LO");
+        const char* env_hi = std::getenv("RADIANCE_CALIB_LAYER_HI");
+        m.calib_lo = env_lo ? std::atoi(env_lo) : 0;
+        m.calib_hi = env_hi ? std::atoi(env_hi) : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
@@ -3690,6 +3705,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                     RAD_W(L.ffn_norm), brow_slice(m.act.x, r0, rn, D));
                     }
                 }
+                if (L.norm_fq)
+                    RAD_ISSUE_N(x, L.norm_fq, rn, brow_slice(m.act.x, r0, rn, D),
+                                brow_slice(m.act.q, r0, rn, D),
+                                brow_slice(m.act.s, r0, rn, D / RAD_SCALE_GROUP));
                 if (r0 == 0) {
                     MixBeside mb{ &L, &m, rn, r0 };
                     MoeQ::Beside bs{ mix_f_beside, &mb };
@@ -3759,6 +3778,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         };
         col_f();
+        if (L.norm_fq)
+            RAD_ISSUE_N(x, L.norm_fq, T, brows(m.act.x, T), brows(m.act.q, T), brows(m.act.s, T));
         MixBeside mb{ &L, &m, T };
         MoeQ::Beside bs;
         bs.fn = mix_f_beside;

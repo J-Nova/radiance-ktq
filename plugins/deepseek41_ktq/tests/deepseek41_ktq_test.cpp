@@ -398,6 +398,125 @@ static void test_multi_instance_trims_pcn3_and_draft_head_off() {
     std::printf("  -> multi-instance slot_base + draft_head_off + default trims + TP3 ar_pcn3 OK\n");
 }
 
+static void test_mixed_trunk_ktq_mxfp4_and_tp8_allgather_f32() {
+    setenv("RADIANCE_DS41_ETP", "0", 1);
+    unsetenv("RADIANCE_DS41_ENGRAM_SPLIT");
+    unsetenv("RADIANCE_DS41_E2");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+
+    MetaPack mp = make_meta(false);
+    /* Enable CSA2 indexer compression with aw == world == 8 so L.i_sel_g all_gather is declared. */
+    mp.kv("deepseek41.attention.output_group_count", "8");
+    mp.kv("deepseek41.attention.compress_ratios", "2,2");
+    mp.kv("deepseek41.attention.kv_source_layers", "0,0");
+    mp.kv("deepseek41.attention.indexer.source_layers", "0,0");
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    /* Mixed trunk container: layer 0 in KTQ trellis, layer 1 in native OCP MXFP4. */
+    RadBuilder fb{};
+    fb.encs = {
+        { "blk.0.ffn_gate_up_exps.", ktq_gu },
+        { "blk.0.ffn_down_exps.",    ktq_dn },
+        { "blk.1.ffn_gate_up_exps.", mxfp4 },
+        { "blk.1.ffn_down_exps.",    mxfp4 },
+    };
+
+    RadBuildCtx bctx{};
+    bctx.slot_base = 16;
+    bctx.rank = 0;
+    bctx.world_size = 8;
+    bctx.max_tok = 32;
+    bctx.max_seqs = 4;
+    bctx.max_ctx = 256;
+    bctx.max_spec = 0;
+
+    assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[16].get();
+    assert(m != nullptr);
+    assert(m->layers.size() == 2);
+    assert(m->layers[0].moe.c.expert_ktqi == 1);
+    assert(m->layers[0].moe.c.expert_mx == 0);
+    assert(m->layers[0].norm_fq == 0);
+    assert(m->layers[1].moe.c.expert_ktqi == 0);
+    assert(m->layers[1].moe.c.expert_mx == 1);
+    assert(m->layers[1].norm_fq != 0);
+
+    /* Verify TP8 indexer all_gather never uses i32 (stock libr4d rejects i32 at world=8). */
+    bool found_f32_gather = false;
+    for (const auto& o : fb.ops) {
+        if (o.op != "all_gather") continue;
+        for (const auto& rp : o.p) {
+            if (rp.key == "dtype" && rp.kind == RAD_P_STR) {
+                assert(rp.sval != "i32");
+                if (rp.sval == "f32") found_f32_gather = true;
+            }
+        }
+    }
+    assert(found_f32_gather);
+
+    RadCtx fc{};
+    fc.b = &fb;
+    fc.slot_base = 16;
+    fc.rank = 0;
+    fc.world = 8;
+
+    int32_t tok[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    int32_t pos[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    int32_t seq[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    int32_t out_ids[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    int32_t cu[2] = { 0, 8 };
+    int32_t q_len[1] = { 8 };
+    int32_t ctx_len[1] = { 8 };
+    int32_t slots[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    int32_t bt[4] = { 0, 1, 2, 3 };
+    int32_t st_idx[1] = { 0 };
+    std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+    for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+        kvs[i].group = (rad_kvgroup)(i + 1);
+        kvs[i].slot_mapping = slots;
+        kvs[i].block_table = bt;
+        kvs[i].block_table_pitch = 4;
+        kvs[i].seqused = ctx_len;
+        kvs[i].state_index = st_idx;
+        kvs[i].state_index_pitch = 1;
+        kvs[i].block_size = 16;
+        kvs[i].max_blocks = 4;
+    }
+
+    RadBatch b{};
+    b.n_seq = 1;
+    b.n_tok = 8;
+    b.max_q_len = 8;
+    b.max_ctx_len = 8;
+    b.n_out = 1;
+    b.phase = RAD_PHASE_PREFILL;
+    b.token_ids = tok;
+    b.positions = pos;
+    b.seq_ids = seq;
+    b.cu_seqlens = cu;
+    b.q_lens = q_len;
+    b.ctx_lens = ctx_len;
+    b.out_ids = out_ids;
+    b.n_kv_groups = (int)kvs.size();
+    b.kv = kvs.data();
+
+    deepseek41::step(&fc, &b);
+    assert(!fc.issues.empty());
+    assert(fc.step_fail.empty());
+
+    fc.issues.clear();
+    cu[1] = 1; q_len[0] = 1; b.n_tok = 1; b.max_q_len = 1; b.phase = RAD_PHASE_DECODE;
+    deepseek41::step(&fc, &b);
+    assert(!fc.issues.empty());
+    assert(fc.step_fail.empty());
+    std::printf("  -> mixed per-layer KTQ + trunk MXFP4 + TP8 f32 all_gather OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -405,6 +524,7 @@ int main() {
     test_probe();
     test_tp8_mod4_etp_and_dspark();
     test_multi_instance_trims_pcn3_and_draft_head_off();
+    test_mixed_trunk_ktq_mxfp4_and_tp8_allgather_f32();
     std::printf("ALL deepseek41_ktq_test CHECKS PASSED\n");
     return 0;
 }
