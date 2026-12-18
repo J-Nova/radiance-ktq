@@ -39,6 +39,7 @@ class TestCiChangeFilter(unittest.TestCase):
             "LICENSE",
             "NOTICE",
             "LICENSES/MIT-exllamav3.txt",
+            "LICENSES/MIT-ggml.txt",
             ".gitea/PULL_REQUEST_TEMPLATE.md",
         ])
         self.assertFalse(res["needs_cpp"])

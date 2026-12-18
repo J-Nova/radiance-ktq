@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
-// SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Derived from StillDeadcode/radiance arch/common (v2.9.0), modified for KTQ.

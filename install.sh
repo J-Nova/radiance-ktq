@@ -114,6 +114,10 @@ if command -v ninja >/dev/null 2>&1; then
   CMAKE_ARGS+=(-G Ninja)
 fi
 
+if [ -n "${KTQ_GIT_REV:-}" ]; then
+  CMAKE_ARGS+=(-DKTQ_GIT_REV="$KTQ_GIT_REV")
+fi
+
 if [ "$SKIP_TESTS" -eq 1 ]; then
   CMAKE_ARGS+=(-DKTQ_BUILD_TESTS=OFF)
 fi
@@ -147,6 +151,17 @@ fi
 echo "==> Installing plugins into $HOME_OUT"
 mkdir -p "$HOME_OUT"/{kernels,architectures,quantizers}
 cmake --install "$BUILD_DIR"
+
+# Install license, attribution, and contributor notices alongside built binaries (Apache-2.0 Section 4(d)).
+for doc in LICENSE NOTICE CONTRIBUTORS.md; do
+  if [ -f "$SRC/$doc" ]; then
+    cp -f "$SRC/$doc" "$HOME_OUT/$doc"
+  fi
+done
+if [ -d "$SRC/LICENSES" ]; then
+  rm -rf "$HOME_OUT/LICENSES"
+  cp -a "$SRC/LICENSES" "$HOME_OUT/LICENSES"
+fi
 
 # Link any missing stock plugins (libref, libr4d, libavx, libquant, stock architectures) from the
 # Radiance SDK prefix into $HOME_OUT so RADIANCE_HOME=$HOME_OUT works standalone without manual copies.

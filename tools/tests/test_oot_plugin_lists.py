@@ -131,6 +131,36 @@ class TestOotPluginLists(unittest.TestCase):
         )
         self.assertIn("-fPIC", units[0]["command"])
 
+    def test_every_rad_add_plugin_has_binary_ident_wiring(self) -> None:
+        root_cmake = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        m = re.search(
+            r"foreach\(_ktq_plugin\s+IN\s+ITEMS\s+(.*?)\)\s*if\(TARGET\s+\$\{_ktq_plugin\}\)\s*ktq_add_binary_ident\(\$\{_ktq_plugin\}\)",
+            root_cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "ktq_add_binary_ident loop not found in root CMakeLists.txt")
+        root_ident_targets = set(m.group(1).split())
+
+        declared_plugins: set[str] = set()
+        for cmake_file in sorted((REPO_ROOT / "plugins").glob("*/CMakeLists.txt")):
+            text = cmake_file.read_text(encoding="utf-8")
+            targets = re.findall(r"^\s*rad_add_plugin\(\s*([A-Za-z0-9_]+)\b", text, re.MULTILINE)
+            declared_plugins.update(targets)
+            if cmake_file.parent.name.startswith("libr4d_"):
+                for tgt in targets:
+                    self.assertIn(
+                        f"ktq_add_binary_ident({tgt})",
+                        text,
+                        f"standalone {cmake_file.relative_to(REPO_ROOT)} must call ktq_add_binary_ident({tgt})",
+                    )
+
+        self.assertGreater(len(declared_plugins), 0)
+        self.assertEqual(
+            declared_plugins,
+            root_ident_targets,
+            "Root CMakeLists.txt ktq_add_binary_ident list must match every rad_add_plugin() target",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

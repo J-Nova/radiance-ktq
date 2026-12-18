@@ -68,6 +68,30 @@ class TestLintAndAudits(unittest.TestCase):
                 "int f() { return 0; }\n",
                 encoding="utf-8",
             )
+            good_template = root / "ident.cpp.in"
+            good_template.write_text(
+                "// SPDX-License-Identifier: Apache-2.0 AND MIT\n"
+                "// SPDX-FileCopyrightText: Copyright 2026 keptn42\n",
+                encoding="utf-8",
+            )
+            bad_template = root / "bad.cpp.in"
+            bad_template.write_text("// missing headers\n", encoding="utf-8")
+            bad_docker = root / "Dockerfile.custom"
+            bad_docker.write_text("FROM scratch\n", encoding="utf-8")
+            bad_cmake = root / "CMakeLists.txt"
+            bad_cmake.write_text("project(demo)\n", encoding="utf-8")
+            malformed_copy = root / "bad_copy.c"
+            malformed_copy.write_text(
+                "/* SPDX-License-Identifier: Apache-2.0 */\n"
+                "/* SPDX-FileCopyrightText: */\n",
+                encoding="utf-8",
+            )
+            bad_lic = root / "bad_lic.c"
+            bad_lic.write_text(
+                "// SPDX-License-Identifier: GPL-3.0-only\n"
+                "// SPDX-FileCopyrightText: Copyright 2026 keptn42\n",
+                encoding="utf-8",
+            )
             missing_copy = root / "no_copy.py"
             missing_copy.write_text(
                 "#!/usr/bin/env python3\n"
@@ -81,12 +105,47 @@ class TestLintAndAudits(unittest.TestCase):
             md.write_text("# Not a code file\n", encoding="utf-8")
 
             errs: list[str] = []
-            lr.check_spdx_headers([str(good), str(missing_copy), str(missing_both), str(md)], errs, str(root))
+            lr.check_spdx_headers(
+                [
+                    str(good),
+                    str(good_template),
+                    str(bad_template),
+                    str(bad_docker),
+                    str(bad_cmake),
+                    str(malformed_copy),
+                    str(bad_lic),
+                    str(missing_copy),
+                    str(missing_both),
+                    str(md),
+                ],
+                errs,
+                str(root),
+            )
             self.assertFalse(any("good.cpp" in e for e in errs), errs)
+            self.assertFalse(any("ident.cpp.in" in e for e in errs), errs)
             self.assertFalse(any("README.md" in e for e in errs), errs)
+            self.assertTrue(any("bad.cpp.in" in e and "SPDX-License-Identifier" in e for e in errs), errs)
+            self.assertTrue(any("Dockerfile.custom" in e and "SPDX-License-Identifier" in e for e in errs), errs)
+            self.assertTrue(any("CMakeLists.txt" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
+            self.assertTrue(any("bad_copy.c" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
+            self.assertTrue(any("bad_lic.c" in e and "SPDX-License-Identifier" in e for e in errs), errs)
             self.assertTrue(any("no_copy.py" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
             self.assertTrue(any("empty_hdr.h" in e and "SPDX-License-Identifier" in e for e in errs), errs)
             self.assertTrue(any("empty_hdr.h" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
+
+            # Verify ASCII_ALLOWLIST files still receive SPDX checks in run_lint() (non-git fallback).
+            allow_hdr = root / "plugins" / "hyv4flash_ktq" / "chat.h"
+            allow_hdr.parent.mkdir(parents=True)
+            allow_hdr.write_text("// non-ascii UTF-8: \xc3\xa4\n", encoding="utf-8")
+            fallback_errs, _, _ = lr.run_lint(str(root))
+            self.assertTrue(
+                any("plugins/hyv4flash_ktq/chat.h" in e and "SPDX-License-Identifier" in e for e in fallback_errs),
+                fallback_errs,
+            )
+            self.assertFalse(
+                any("plugins/hyv4flash_ktq/chat.h" in e and "non-ASCII" in e for e in fallback_errs),
+                fallback_errs,
+            )
 
     def test_spill_audit_note_parser_and_waterfall(self) -> None:
         sample_notes = """

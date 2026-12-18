@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
- * SPDX-FileCopyrightText: Copyright 2026 Hero422
- * SPDX-FileCopyrightText: Copyright 2026 keptn42
- * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_slot_table.h -- lock-free lookup, mutex-guarded insert, and rad_plugin_freed slot
  * recycling for per-(device, stream, output) device counter blocks.
  *

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
+// Derived from StillDeadcode/radiance kernels/libr4d (v2.9.0), modified for KTQ.
 // r4d_emit.h -- the one launch path every libr4d kernel goes through.
 //
 // `hipLaunchKernel` takes the arguments as an array of pointers (kernelParams) and copies each

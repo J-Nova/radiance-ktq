@@ -6,26 +6,7 @@ include_guard(GLOBAL)
 
 set(KTQ_RADIANCE_VERSION "2.10.1")
 set(KTQ_RADIANCE_ABI 51)
-set(_KTQ_HELPERS_DIR "${CMAKE_CURRENT_LIST_DIR}")
-
-if(NOT DEFINED KTQ_GIT_REV OR "${KTQ_GIT_REV}" STREQUAL "")
-  find_package(Git QUIET)
-  if(GIT_FOUND)
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" -C "${_KTQ_HELPERS_DIR}/.." rev-parse --short=10 HEAD
-      OUTPUT_VARIABLE _ktq_git_rev
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
-      RESULT_VARIABLE _ktq_git_rc
-    )
-    if(_ktq_git_rc EQUAL 0 AND NOT "${_ktq_git_rev}" STREQUAL "")
-      set(KTQ_GIT_REV "${_ktq_git_rev}" CACHE STRING "Short git revision embedded in plugin .comment section")
-    endif()
-  endif()
-  if(NOT DEFINED KTQ_GIT_REV OR "${KTQ_GIT_REV}" STREQUAL "")
-    set(KTQ_GIT_REV "unknown" CACHE STRING "Short git revision embedded in plugin .comment section")
-  endif()
-endif()
+set(KTQ_GIT_REV "" CACHE STRING "Optional override for short git revision embedded in plugin .comment section")
 
 # Embed a zero-runtime-overhead ELF .comment attribution record into an OOT plugin binary.
 # Visible via `readelf -p .comment <plugin>.so` and `strings <plugin>.so`, with no SHF_ALLOC
@@ -38,11 +19,76 @@ function(ktq_add_binary_ident target)
   if(_has_ident)
     return()
   endif()
-  set(_KTQ_IDENT_TARGET "${target}")
-  set(_KTQ_IDENT_REV "${KTQ_GIT_REV}")
-  set(_ident_cpp "${CMAKE_CURRENT_BINARY_DIR}/ktq_ident_${target}.cpp")
+  set(_helpers_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+  set(_raw_rev "${KTQ_GIT_REV}")
+  if("${_raw_rev}" STREQUAL "" AND EXISTS "${_helpers_dir}/../.git")
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --short=10 HEAD
+        OUTPUT_VARIABLE _ktq_git_rev
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _ktq_git_rc
+      )
+      if(_ktq_git_rc EQUAL 0 AND NOT "${_ktq_git_rev}" STREQUAL "")
+        set(_raw_rev "${_ktq_git_rev}")
+      endif()
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --git-path HEAD
+        OUTPUT_VARIABLE _ktq_git_head
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _ktq_head_rc
+      )
+      if(_ktq_head_rc EQUAL 0 AND NOT "${_ktq_git_head}" STREQUAL "")
+        if(NOT IS_ABSOLUTE "${_ktq_git_head}")
+          get_filename_component(_ktq_git_head "${_helpers_dir}/../${_ktq_git_head}" ABSOLUTE)
+        endif()
+        if(EXISTS "${_ktq_git_head}")
+          set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_head}")
+        endif()
+      endif()
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." symbolic-ref -q HEAD
+        OUTPUT_VARIABLE _ktq_git_symref
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _ktq_symref_rc
+      )
+      if(_ktq_symref_rc EQUAL 0 AND NOT "${_ktq_git_symref}" STREQUAL "")
+        execute_process(
+          COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --git-path "${_ktq_git_symref}"
+          OUTPUT_VARIABLE _ktq_git_ref_path
+          OUTPUT_STRIP_TRAILING_WHITESPACE
+          ERROR_QUIET
+          RESULT_VARIABLE _ktq_ref_rc
+        )
+        if(_ktq_ref_rc EQUAL 0 AND NOT "${_ktq_git_ref_path}" STREQUAL "")
+          if(NOT IS_ABSOLUTE "${_ktq_git_ref_path}")
+            get_filename_component(_ktq_git_ref_path "${_helpers_dir}/../${_ktq_git_ref_path}" ABSOLUTE)
+          endif()
+          if(EXISTS "${_ktq_git_ref_path}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_ref_path}")
+          endif()
+        endif()
+      endif()
+    endif()
+  endif()
+  if("${_raw_rev}" STREQUAL "")
+    set(_raw_rev "unknown")
+  endif()
+  string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_TARGET "${target}")
+  string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_REV "${_raw_rev}")
+  string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_RAD_VER "${KTQ_RADIANCE_VERSION}")
+  string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_RAD_ABI "${KTQ_RADIANCE_ABI}")
+  get_target_property(_tgt_bin_dir "${target}" BINARY_DIR)
+  if(NOT _tgt_bin_dir)
+    set(_tgt_bin_dir "${CMAKE_CURRENT_BINARY_DIR}")
+  endif()
+  set(_ident_cpp "${_tgt_bin_dir}/ktq_ident_${target}.cpp")
   configure_file(
-    "${_KTQ_HELPERS_DIR}/ktq_binary_ident.cpp.in"
+    "${_helpers_dir}/ktq_binary_ident.cpp.in"
     "${_ident_cpp}"
     @ONLY
   )
