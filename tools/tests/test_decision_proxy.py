@@ -27,17 +27,47 @@ class DecisionProxyUnitTest(unittest.TestCase):
 
     def test_render_prompt_and_softmax_math(self) -> None:
         cfg = dp.load_decision_config(None)
-        qtype, opts, labels = dp.normalize_options(
+        qtype, opts, meanings, labels = dp.normalize_options(
             {"type": "noul", "instructions": "Is the service down?"}, cfg
         )
         self.assertEqual(qtype, "noul")
         self.assertEqual(opts, ["false", "true"])
         self.assertEqual(labels, ["A", "B"])
+        self.assertEqual(len(meanings), 2)
 
-        prompt = dp.render_decision_prompt("All nodes returned HTTP 503.", {"instructions": "Is the service down?"}, opts, labels)
+        prompt = dp.render_decision_prompt(
+            "All nodes returned HTTP 503.",
+            {"instructions": "Is the service down?"},
+            opts,
+            labels,
+            meanings=meanings,
+        )
         self.assertIn("<|im_start|>system\n", prompt)
-        self.assertIn("A: false\nB: true", prompt)
+        self.assertIn('{"state": "All nodes returned HTTP 503."<SPECIAL_101>, "question": "Is the service down?"', prompt)
+        self.assertIn('"code": "A", "label": "false"', prompt)
+        self.assertIn('"code": "B", "label": "true"', prompt)
         self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think></think><SPECIAL_100>"))
+
+        # NVIDIA official `criteria` format for choice and score.
+        cq, copts, cmean, clab = dp.normalize_options(
+            {
+                "type": "choice",
+                "instructions": "Route ticket",
+                "criteria": {"billing": "Invoices", "ops": "Outages"},
+            },
+            cfg,
+        )
+        self.assertEqual((cq, copts, cmean, clab), ("choice", ["billing", "ops"], ["Invoices", "Outages"], ["A", "B"]))
+
+        sq, sopts, smean, slab = dp.normalize_options(
+            {
+                "type": "score",
+                "instructions": "Severity",
+                "criteria": ["none", "low", "critical"],
+            },
+            cfg,
+        )
+        self.assertEqual((sq, sopts, smean, slab), ("score", ["0", "1", "2"], ["none", "low", "critical"], ["A", "B", "C"]))
 
         probs = dp.score_labels({"A": math.log(0.1), "B": math.log(0.9)}, ["A", "B"], temperature=1.0)
         self.assertAlmostEqual(probs[0], 0.1, places=6)
