@@ -1,0 +1,71 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Quality Profile (640K context, ~800K total VRAM KV pool, Pixtral Vision in RAM).
+#
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad (50.93 GiB)
+#   - 16 most-sensitive routed MoE layers kept byte-exact native MXFP4
+#   - 12 least-sensitive routed MoE layers quantized to SSUH-KTQ-v1 (mad, 3.848 bpw avg)
+#   - IQ8R int8 trunk + int8 LM head + untouched native MXFP4 MTP draft head + BF16 Pixtral Vision
+#
+# Preview runtime requirement:
+#   Requires the NemoChonk preview bundle (built on StillDeadcode/radiance#1394 @ bbf93b2 +
+#   FP8 KV / TP4 IQ8R MoE / 13 chained ML5+DSA kernels + nemochonk_ktq.so + ktqi.so):
+#
+#   docker run --rm --init --network host --group-add 44 --group-add 992 \
+#     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
+#     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
+#     -v /path/to/preview-sdk:/sdk:ro \
+#     -v /path/to/rad-dir:/rad:ro \
+#     -v /path/to/nemochonk-nano-tp2-640k.yaml:/config/radiance.yaml:ro \
+#     -e RADIANCE_HOME=/sdk/share/radiance \
+#     -e HSA_ENABLE_IPC_MODE_LEGACY=1 \
+#     -e ROCR_VISIBLE_DEVICES=0,1 \
+#     stilldeadcode/radiance:2.10.1 \
+#     /sdk/bin/radiance --config /config/radiance.yaml
+#
+# VRAM breakdown on 2x R9700 (31.86 GiB/card):
+#   - Weights: 23.86 GiB/card (all experts resident in VRAM)
+#   - Activation arena: 2.51 GiB/card (max-num-batched-tokens: 4096)
+#   - KV cache (fp8): 4.70 GiB/card (~800K tokens total, 1.2x 640K sessions)
+#   - Vision tower (3.11 GiB) + token embedding (768 MiB): pinned host RAM
+#   - Tip: lowering max-num-batched-tokens to 2048 frees ~1.1 GiB/card (~980K KV tokens).
+#
+# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=0.7, 20 passes/cat):
+#   - Combined b=1 decode: 153.0 tok/s (JSON 170.1, File Edit 165.7, Math 164.0, Code 155.1)
+#   - Concurrency c=8: 519.0 tok/s aggregate (48/48 OK)
+#   - Cold-cache prefill: 6,568 (2K) / 6,808 (8K) / 6,715 (16K) / 6,501 (32K) / 6,073 (64K) tok/s
+#   - Non-repetitive needles: 155K hit in 33.6s (4,632 eff tok/s), 533K hit in 203.2s (2,625 eff tok/s)
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  kernels: "libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  nemochonk-nano-95b-h385:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 2
+    draft-coupling: on
+    draft-verify: traversal
+    draft-hybrid: on
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 655360
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high

@@ -1,0 +1,46 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Native MXFP4 + IQ8R Head on 4x RDNA 4 32 GiB
+# All-VRAM TP4 Flagship Profile (1M context, Pixtral Vision in VRAM, untouched MXFP4 experts).
+#
+# Container: nemochonk-nano-95b-a7b-preview-iq8r-head.rad (55.12 GiB)
+#   - 100% untouched byte-exact native MXFP4 routed experts (zero expert re-quantization)
+#   - 176 IQ8R int8 trunk linears + int8 LM head + BF16 gdp_out (TP4-safe)
+#   - Untouched native MXFP4 MTP draft head + BF16 Pixtral Vision in VRAM
+#   - Measured KLD vs native BF16+MXFP4 reference: wikitext-2 0.00503 (+0.08% PPL), eval160_v2 0.01802
+#
+# Note: This container uses only native MXFP4 experts and runs on stock mistrallarge5.so (with
+# the preview runtime's FP8 KV, TP4 IQ8R MoE, and 13 chained ML5+DSA kernels). Remove the three
+# coupled-draft lines (draft-coupling, draft-verify) if serving via upstream mistrallarge5.so
+# without coupled MTP planes.
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  kernels: "libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  nemochonk-nano-95b-iq8r-tp4:
+    model: /rad/nemochonk-nano-95b-a7b-preview-iq8r-head.rad
+    tp: 4
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    vision-tower-placement: vram
+    draft-expert-placement: auto
+    num-speculative-tokens: 2
+    draft-hybrid: on
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high
