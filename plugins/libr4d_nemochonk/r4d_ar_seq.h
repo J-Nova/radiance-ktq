@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_ar_seq.h -- device-resident sequence counters, wrap-safe waits, link wake, and P2P push
 // verification for 2-rank exact all-reduce junctions in libr4d_qwen4moe.
 #pragma once

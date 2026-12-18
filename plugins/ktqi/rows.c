@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* rows.c -- ktqi, the gfx1201 kernel library for KTQ's dense linear (ktqi_dense): its identity, its rows, the
  * shape hook.

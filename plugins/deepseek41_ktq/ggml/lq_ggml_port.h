@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 The ggml authors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 /* lq_ggml_port.h -- llama.cpp's quantisers for its legacy, K- and I-quant formats, ported to C++.
  *
  * Copyright (c) 2023-2026 The ggml authors

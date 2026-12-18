@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 // ktqr4d_common.hip.h -- the device code every kernel of this library shares: types, the trellis decode in
 // registers, the 128-point rotations, WTAB addressing and run finding, the input rotation of one prep task, the LDS

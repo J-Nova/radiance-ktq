@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_hy4flash_host_test.cpp -- host unit tests for libr4d_hy4flash delta schemas,
  * kernel rows, zero stock v2.9.0 overlap, chaining/collective/concurrency flags,
  * and tuned config helpers (builds without ROCm). */

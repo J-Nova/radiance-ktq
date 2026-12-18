@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_plugin.h -- declarations shared between libr4d_nemochonk host and HIP units (ABI 51). */
 #ifndef R4D_NEMOCHONK_PLUGIN_H
 #define R4D_NEMOCHONK_PLUGIN_H

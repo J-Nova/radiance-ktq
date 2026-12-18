@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance kernels/libr4d/r4d_moe.hip and r4d_moe_sort.h (v2.9.0).
 // r4d_router_f32.hip -- level-2 chained f32-logit MoE router kernels for RDNA4 (gfx12xx):
 //   - router_topk_f32:               f32 logits -> i32 ids + bf16 routing weights

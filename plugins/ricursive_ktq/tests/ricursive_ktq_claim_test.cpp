@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 /* ricursive_ktq_claim_test.cpp -- verify ABI 48 claim exports and probe contract for ricursive_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>

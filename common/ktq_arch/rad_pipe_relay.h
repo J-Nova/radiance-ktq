@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42 and contributors
+// SPDX-FileCopyrightText: Copyright 2026 hugypufy
+// SPDX-FileCopyrightText: Copyright 2026 CyberMonkey
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 //
 // Shared pipeline-parallel stage parser, packed multi-tensor layout, and shm ring
 // relay for out-of-tree KTQ architecture plugins (ABI 50).

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """check_release_ready.py -- deterministic Pre-Tag / Pre-Draft release readiness gate.
 
 Verifies all mandatory release criteria before staging a Draft release or tagging:

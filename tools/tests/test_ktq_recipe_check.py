@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Host unit tests for tools/ktq_recipe_check.py."""
 
 import json

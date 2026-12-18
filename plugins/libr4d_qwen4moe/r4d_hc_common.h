@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // r4d_hc_common.h -- shared BF16 HyperConn constants, helpers, and read-tail dispatch interface.
 //
 // Strictly 100% lossless BF16 HyperConn: residual streams h, mixing weights (mix_down, mix_up,

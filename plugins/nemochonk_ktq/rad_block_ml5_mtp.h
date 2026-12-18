@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 hazyumps
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for coupled 2-bit MTP.
 /* rad_block_ml5_mtp.h -- NemoChonk-Nano's MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
  * drafter (RAD_DRAFT_SERIAL), around the one SDSA + shortcut-MoE layer the plugin declares with
  * its own blocks (Sdsa, NemoChonkMoe) at layer index n_sub (72).

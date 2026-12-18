@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/qwen4 and kernels/libr4d (v2.9.0), modified for KTQ.
 // 16-bit operand traits. The QK and PV matmuls take a 16-bit A/B pair, and both sources are exact
 // in either format: an fp8 e4m3 K/V has 3 mantissa bits (bf16 has 7, f16 10), and a bf16 query's

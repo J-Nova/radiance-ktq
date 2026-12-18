@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* qwen4_ktq_test.cpp -- synthetic dummy integration tests for qwen4exp_ktq and
  * qwen4moe_ktq covering:
  *   1. Qwen4-MoE (huggingface/transformers#51678 defaults: 2048 hidden, 16Q/2KV, 512E x 512

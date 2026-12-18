@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 The ggml authors
+// Derived from StillDeadcode/radiance quant/libquant/lq_ggml_planes.h.
 /* lq_ggml_planes.h -- llama.cpp's block formats as radiance's affine planes (rad_encoding.h): the
  * encoding each type stores, and the unpacking of one row's blocks into those planes.
  *

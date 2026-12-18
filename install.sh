@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # install.sh -- one-command build and install for radiance-ktq against stock Radiance v2.10.1 (ABI 51).
 #
 # Usage:

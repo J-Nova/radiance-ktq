@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """ci_change_filter.py -- fail-safe docs-only change detector for Forgejo CPU CI.
 
 Decides whether a commit range touches only non-build documentation/license files

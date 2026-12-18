@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/gemma4_bf16 (v2.9.0), modified for KTQ.
 /* gemma4_ktq.cpp -- gemma4_bf16.cpp with KTQ trellis trunk linears (see "KTQ" in G4Linear).
  * The rest is stock: the diff against arch/gemma4_bf16/gemma4_bf16.cpp is the G4Linear branch, the

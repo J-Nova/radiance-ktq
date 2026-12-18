@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42 and contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 //
 // nemotron35_embed_ktq.cpp -- Nemotron-3.5-Embed / Nemotron-3.5-Rerank (mistral3) KTQ plugin.
 //

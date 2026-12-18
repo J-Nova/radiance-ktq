@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """check_pr_labels.py -- Verify that a Forgejo/GitHub pull request carries a type label.
 
 Reads the Forgejo/GitHub Actions event JSON payload (from --event, FORGEJO_EVENT_PATH,

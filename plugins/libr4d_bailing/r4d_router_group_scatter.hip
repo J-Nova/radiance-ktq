@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_router_group_scatter.hip -- RDNA 4 (gfx1201) chained group-limited sigmoid routing +
  * single-workgroup stable scatter (+ optional ungated shared gate fill and inverse slot map).
  *

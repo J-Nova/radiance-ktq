@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // r4d_hc_junction_f32.hip -- TP1 fused f32-residual HyperConn MoE-gather junctions:
 //   - gather_hc_write_f32      (moe_gather -> f32 hc_write)
 //   - gather_hc_write_read_f32 (moe_gather -> f32 hc_write -> chained f32 hc_read)

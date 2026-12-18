@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance kernels/libgeneric/gen_ple_gate_bf16.hip and
 // gen_model_bf16.hip (v2.9.0).
 // r4d_ple_f32.hip -- level-2 chained f32-residual PLE and stream utility kernels for gfx12xx:

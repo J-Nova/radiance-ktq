@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_gdp_post_i8g.hip -- Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201):
  *   1. act_mul (silu(z) * core)
  *   2. per-head RMSNorm (head_v = 64, unit weight, eps)

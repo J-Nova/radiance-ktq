@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
 # Stock Radiance v2.9.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
@@ -115,6 +115,12 @@ if(R4D_BUILD_HIP)
     LIBS        Threads::Threads)
 
   set_target_properties(libr4d_hy4flash PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+  endif()
+  if(COMMAND ktq_add_binary_ident)
+    ktq_add_binary_ident(libr4d_hy4flash)
+  endif()
 
   if(KTQ_BUILD_TESTS)
     add_executable(libr4d_hy4flash_claim_test tests/libr4d_hy4flash_claim_test.cpp)

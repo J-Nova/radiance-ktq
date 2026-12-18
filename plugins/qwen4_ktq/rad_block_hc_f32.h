@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance arch/common/rad_block_hc.h (v2.9.0).
 /* rad_block_hc_f32.h -- opt-in f32-residual HyperConn declaration helpers for qwen4_ktq.
  *

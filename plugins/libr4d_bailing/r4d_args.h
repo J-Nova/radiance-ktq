@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_args.h -- shared parameter, operand, and alignment helpers for libr4d_bailing.
  *
  * Pure host-safe helpers over rad_abi.h and rad_plugin.h (no HIP dependency), so host table and

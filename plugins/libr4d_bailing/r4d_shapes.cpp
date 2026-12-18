@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_shapes.cpp -- operand shape and content descriptions for libr4d_bailing.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), matching stock libr4d/r4d_shapes.cpp.

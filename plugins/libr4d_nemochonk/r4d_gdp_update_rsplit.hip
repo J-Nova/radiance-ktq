@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_gdp_update_rsplit.hip -- Row-split chained GDP recurrent decode/verify kernel for gfx1201.
  *
  * Stock libr4d r4d_gdp.hip uses GVS=32 rows/WG x 4 lanes/row (128 threads/WG), launching only

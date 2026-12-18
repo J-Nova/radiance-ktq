@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_plugin.h -- host declarations shared by libr4d_qwen4_prefill translation units (ABI 49).
  *
  * Pure host C++ (no <hip/hip_runtime.h>) so host tests and schema checks build without ROCm.

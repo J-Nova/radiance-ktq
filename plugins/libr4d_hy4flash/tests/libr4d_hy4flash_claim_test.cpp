@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_hy4flash_claim_test.cpp -- verify ABI exports and zero stock v2.9.0 overlap
  * on the compiled libr4d_hy4flash.so DSO. */
 #include <rad_abi.h>

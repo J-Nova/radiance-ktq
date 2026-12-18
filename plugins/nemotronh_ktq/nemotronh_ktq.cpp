@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/nemotronh (v2.9.0), modified for KTQ.
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *

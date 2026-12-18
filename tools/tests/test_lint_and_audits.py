@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Unit tests for lint_repo.py, spill_audit_oot.py, chain_scalar_audit_oot.py, and validate_ci_configs.py."""
 
 import json
@@ -56,6 +56,37 @@ class TestLintAndAudits(unittest.TestCase):
             l_errs: list[str] = []
             lr.check_legacy_names([str(sample)], l_errs, str(root))
             self.assertEqual(len(l_errs), 1, l_errs)
+
+    def test_lint_repo_spdx_header_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "good.cpp"
+            good.write_text(
+                "// SPDX-License-Identifier: Apache-2.0\n"
+                "// SPDX-FileCopyrightText: Copyright 2026 keptn42\n"
+                "// SPDX-FileCopyrightText: Copyright 2026 Hero422\n"
+                "int f() { return 0; }\n",
+                encoding="utf-8",
+            )
+            missing_copy = root / "no_copy.py"
+            missing_copy.write_text(
+                "#!/usr/bin/env python3\n"
+                "# SPDX-License-Identifier: Apache-2.0\n"
+                "print('ok')\n",
+                encoding="utf-8",
+            )
+            missing_both = root / "empty_hdr.h"
+            missing_both.write_text("#pragma once\n", encoding="utf-8")
+            md = root / "README.md"
+            md.write_text("# Not a code file\n", encoding="utf-8")
+
+            errs: list[str] = []
+            lr.check_spdx_headers([str(good), str(missing_copy), str(missing_both), str(md)], errs, str(root))
+            self.assertFalse(any("good.cpp" in e for e in errs), errs)
+            self.assertFalse(any("README.md" in e for e in errs), errs)
+            self.assertTrue(any("no_copy.py" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
+            self.assertTrue(any("empty_hdr.h" in e and "SPDX-License-Identifier" in e for e in errs), errs)
+            self.assertTrue(any("empty_hdr.h" in e and "SPDX-FileCopyrightText" in e for e in errs), errs)
 
     def test_spill_audit_note_parser_and_waterfall(self) -> None:
         sample_notes = """

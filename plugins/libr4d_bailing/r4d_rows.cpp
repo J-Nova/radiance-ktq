@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_bailing.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host unit tests and schema checks build without ROCm.

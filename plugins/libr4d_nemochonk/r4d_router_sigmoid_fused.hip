@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance kernels/libr4d/r4d_moe.hip, r4d_moe_sort.h, and r4d_ds41_elem.hip.
 // r4d_router_sigmoid_fused.hip -- level-2 chained fused sigmoid router for NemoChonk (gfx12xx):
 //   router_sigmoid_gemm_topk_scatter:

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_hc_junction_bf16.hip -- TP1 fused 100% lossless BF16 HyperConn MoE-gather junctions:
 //   - gather_hc_write      (moe_gather -> hc_write)
 //   - gather_hc_write_read (moe_gather -> hc_write -> fast chained BF16 hc_read)

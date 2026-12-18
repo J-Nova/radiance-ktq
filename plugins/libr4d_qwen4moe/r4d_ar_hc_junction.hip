@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // r4d_ar_hc_junction.hip -- TP2 exact-wire (wire=0) chained 100% lossless BF16 HyperConn
 // write-read junctions:
 //   - ar_hc_write_read        (2-rank exact AR -> hc_write -> fast chained BF16 hc_read)

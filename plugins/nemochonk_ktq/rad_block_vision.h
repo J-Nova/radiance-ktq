@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 hazyumps
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance#1394 (mistrallarge5) and arch/nemotron35_embed/pixtral.h.
 /* rad_block_vision.h -- NemoChonk's Pixtral vision tower and projector, Mistral-native names, BF16.
  *
  * The math is nemochonk-ref spec mtp_vision_io.md sec.2 (vLLM's pixtral.py, the ML5/Pixtral path); the

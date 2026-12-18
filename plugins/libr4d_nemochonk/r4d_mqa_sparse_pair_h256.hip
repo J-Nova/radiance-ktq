@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_mqa_sparse_pair_h256.hip -- Zero-LDS multi-row lockstep-merge sparse MQA prefill kernel
  * for NemoChonk (mqa_attn_sparse, head_dim=256, block_size=16, kv_dtype=fp8_ds, M >= 65).
  *

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq.
 #
 # Orchestrates:

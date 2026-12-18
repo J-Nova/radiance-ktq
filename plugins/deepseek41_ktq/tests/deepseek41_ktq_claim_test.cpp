@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42 and contributors
+// SPDX-FileCopyrightText: Copyright 2026 Nunze
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* deepseek41_ktq_claim_test.cpp -- verify ABI 50 claim exports, probe, and chat format for deepseek41_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>

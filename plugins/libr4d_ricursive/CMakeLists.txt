@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Deadcode, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 rkcth
 # libr4d_ricursive -- minimal RDNA4 (gfx12xx) kernel library for Ricursive models.
 #
 # Built in radiance-ktq, or standalone against an installed Radiance ABI 51 SDK:
@@ -109,6 +110,12 @@ if(R4D_BUILD_HIP)
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_target_properties(libr4d_ricursive PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+  endif()
+  if(COMMAND ktq_add_binary_ident)
+    ktq_add_binary_ident(libr4d_ricursive)
+  endif()
   if(R4D_RICURSIVE_LIBM)
     target_link_libraries(libr4d_ricursive PRIVATE ${R4D_RICURSIVE_LIBM})
   endif()

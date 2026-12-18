@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Deadcode, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # plugins/ricursive_ktq/CMakeLists.txt -- Ricursive (Ripple-65B-Preview) KTQ architecture plugin (ABI 50).
 
 rad_add_plugin(ricursive_ktq architectures

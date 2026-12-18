@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_rows.cpp -- op schemas, kernel rows, and ABI 51 exports for libr4d_nemochonk.
  *
  * Pure host C++ (no <hip/hip_runtime.h>). Declares exact stock ABI 51 schemas for overridden

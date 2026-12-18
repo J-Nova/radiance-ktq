@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for OOT plugin list consistency and audit filename safety."""
 
 import re

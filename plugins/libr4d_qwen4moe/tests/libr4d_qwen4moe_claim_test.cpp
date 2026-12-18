@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* libr4d_qwen4moe_claim_test.cpp -- verify ABI 49 kernel plugin exports for libr4d_qwen4moe.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>

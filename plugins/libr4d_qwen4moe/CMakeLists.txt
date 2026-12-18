@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Deadcode, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 eddie168
 # libr4d_qwen4moe -- RDNA4 (gfx12xx) delta kernel library for Qwen4-35B-A3B and Qwen4 dense.
 #
 # Stock Radiance v2.7.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
@@ -108,6 +109,12 @@ if(R4D_BUILD_HIP)
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_target_properties(libr4d_qwen4moe PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+  endif()
+  if(COMMAND ktq_add_binary_ident)
+    ktq_add_binary_ident(libr4d_qwen4moe)
+  endif()
   if(R4D_QWEN4MOE_LIBM)
     target_link_libraries(libr4d_qwen4moe PRIVATE ${R4D_QWEN4MOE_LIBM})
   endif()

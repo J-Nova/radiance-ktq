@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_gemm_f32_wmma.hip -- RDNA4 (gfx1201) WMMA BF16/F32 -> F32 gemm_nt_f32 kernel for prefill (M >= 65).
  *
  * Computes Y[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16 or f32) using 64x64 double-buffered

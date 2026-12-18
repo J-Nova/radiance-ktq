@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_relu2_quant.hip -- Fused clamped ReLU^2 + activation quantization kernels for NemoChonk:
  *   1. relu2_clamped_had_quant_i8g: relu2_clamped -> 128-wide FWHT -> symmetric int8 (g=128/256)
  *      Replaces relu2_clamped + had_quant_act_i8g across 12 dense + 30 shared FFNs (42 launches/step).

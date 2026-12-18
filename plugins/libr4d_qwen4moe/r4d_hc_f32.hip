@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
+// SPDX-FileCopyrightText: Copyright 2026 Sergey7210
 // r4d_hc_f32.hip -- level-2 chained f32-residual HyperConn engine for libr4d_qwen4moe (gfx12xx):
 //   - hc_enter_f32:      bf16 x [M, n] -> f32 h [M, hc*n] (any M, any n; vectorized uint4->float4)
 //   - hc_write_f32:      h[s] += inj[s] * y in f32 (bf16 y, f32 inj & h; any M, any n)

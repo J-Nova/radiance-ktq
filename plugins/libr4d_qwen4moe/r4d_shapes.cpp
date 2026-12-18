@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* r4d_shapes.cpp -- operand shape and content descriptions for libr4d_qwen4moe.
  *
  * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), covering qsa_score, fused TP1/TP2

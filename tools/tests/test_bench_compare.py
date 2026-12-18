@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for tools/bench_oot.py and tools/bench_compare.py."""
 
 import json

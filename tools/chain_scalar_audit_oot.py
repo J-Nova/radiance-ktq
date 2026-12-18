@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# Derived from StillDeadcode/radiance tests/chain_scalar_audit.py, extended for OOT GFX12 audits.
 """chain_scalar_audit_oot.py BUILD_DIR OUT_DIR [--check] [--list] [--reuse] [--self-test]
 
 Position-based GFX12 scalar D-cache coherence audit for OOT chained (`r4dchain`) HIP kernels.

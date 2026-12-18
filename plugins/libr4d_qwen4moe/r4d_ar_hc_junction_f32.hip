@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // r4d_ar_hc_junction_f32.hip -- TP2 exact-wire (wire=0) chained f32-residual HyperConn
 // write-read junctions:
 //   - ar_hc_write_read_f32        (2-rank exact BF16 AR -> f32 hc_write -> chained f32 hc_read)

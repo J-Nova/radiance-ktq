@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for ci_change_filter.py, risk classification in upstream_watch.py,
 check_release_ready.py, and create_draft_release.py."""
 

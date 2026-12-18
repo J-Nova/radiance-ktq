@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_bailing_host_test.cpp -- host unit tests for libr4d_bailing schemas, kernel rows,
  * shape hooks, and KFD topology check (builds and runs without ROCm). */
 #include "r4d_plugin.h"

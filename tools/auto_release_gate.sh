@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # auto_release_gate.sh -- portable end-to-end SDK extraction + release gate pipeline.
 #
 # Automates the post-merge / pre-tag verification loop on a ROCm gfx1201 build host:

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_qwen4_prefill_claim_test.cpp -- verify ABI 49 exports for libr4d_qwen4_prefill.so. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>

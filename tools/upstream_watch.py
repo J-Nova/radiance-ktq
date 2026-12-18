@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """upstream_watch.py -- detect new StillDeadcode/radiance releases, analyze ABI/header impact,
 and optionally open a deduped tracking issue + automated Draft port PR on Codeberg.
 

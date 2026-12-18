@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_qwen4_prefill_gpu_test.hip -- RDNA4 GPU correctness + microbenchmark tests for
  * libr4d_qwen4_prefill.so:
  *   1. attn_qsa_pair_ghq_h256_gqa8_bs4_i8 (TP1 n_head=16, TP2 n_head=8):

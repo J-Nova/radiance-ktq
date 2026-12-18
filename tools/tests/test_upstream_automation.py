@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for radiance-target.json sync, bump_radiance_version.py,
 upstream_watch.py impact reports, and auto_release_gate.sh."""
 

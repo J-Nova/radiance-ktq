@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_plugin.h -- host declarations shared by libr4d_bailing translation units (ABI 50).
  *
  * r4d_rows.cpp and r4d_shapes.cpp are pure host C++ and include only this header and the

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_nemochonk -- RDNA4 (gfx12xx) NemoChonk prefill and fused decode kernels (ABI 51).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
@@ -49,6 +49,12 @@ if(R4D_BUILD_HIP)
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
   )
   set_target_properties(libr4d_nemochonk PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
+  endif()
+  if(COMMAND ktq_add_binary_ident)
+    ktq_add_binary_ident(libr4d_nemochonk)
+  endif()
   if(R4D_NEMO_LIBM)
     target_link_libraries(libr4d_nemochonk PRIVATE ${R4D_NEMO_LIBM})
   endif()

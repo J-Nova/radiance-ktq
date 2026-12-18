@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 Nunze
 # radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.10.1 (plugin ABI 51).
 #
 # Builds against an installed Radiance v2.10.1 SDK prefix without access to the engine source tree:
@@ -192,3 +193,29 @@ if(KTQ_BUILD_NEMOCHONK)
   add_subdirectory(plugins/nemochonk_ktq)
   add_subdirectory(plugins/libr4d_nemochonk)
 endif()
+
+# Embed ELF .comment attribution into every built OOT plugin binary.
+foreach(_ktq_plugin IN ITEMS
+  ktqi
+  ktqquant
+  qwen35_ktq
+  qwen4_ktq
+  gemma4_ktq
+  bailing_ktq
+  nemotronh_ktq
+  nemotron35_embed_ktq
+  nemotron35_decision_ktq
+  hyv4flash
+  ricursive_ktq
+  deepseek41_ktq
+  nemochonk_ktq
+  libr4d_hy4flash
+  libr4d_ricursive
+  libr4d_qwen4moe
+  libr4d_qwen4_prefill
+  libr4d_bailing
+  libr4d_nemochonk)
+  if(TARGET ${_ktq_plugin})
+    ktq_add_binary_ident(${_ktq_plugin})
+  endif()
+endforeach()

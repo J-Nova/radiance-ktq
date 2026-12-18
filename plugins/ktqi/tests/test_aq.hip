@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // test_aq.hip -- AQ (ktqi_abi.h version 3) on the card: ktqi_actq's planes against the host reference quantiser
 // (ktqi_ref_actq: the A8 path's own a8g128 arithmetic) byte for byte, and the dense op's A8 output with aq (its planes
 // at aq_plane of aq_planes) against its output quantising itself, byte for byte. Usage: test_aq KTQI.so

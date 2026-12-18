@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # plugins/nemotron35_embed_ktq/CMakeLists.txt -- Nemotron-3.5-Embed/Rerank (mistral3) KTQ architecture plugin (ABI 50).
 
 rad_add_plugin(nemotron35_embed_ktq architectures
