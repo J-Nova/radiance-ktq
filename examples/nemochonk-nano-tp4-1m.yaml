@@ -7,15 +7,15 @@
 #   - Untouched native MXFP4 MTP draft head + BF16 Pixtral Vision in VRAM
 #   - Measured KLD vs native BF16+MXFP4 reference: wikitext-2 0.00503 (+0.08% PPL), eval160_v2 0.01802
 #
-# Note: This container uses only native MXFP4 experts and runs on stock mistrallarge5.so (with
-# the preview runtime's FP8 KV, TP4 IQ8R MoE, and 13 chained ML5+DSA kernels). Remove the three
-# coupled-draft lines (draft-coupling, draft-verify) if serving via upstream mistrallarge5.so
+# Note: This container uses only native MXFP4 experts and runs on stock mistrallarge5.so or
+# nemochonk_ktq.so with libr4d_nemochonk.so (for chained GDP, wide-resid, router, and layernorm
+# RDNA 4 kernels). Remove draft-coupling/draft-verify if serving via an older mistrallarge5.so
 # without coupled MTP planes.
 
 server:
   host: "127.0.0.1"
   port: 8080
-  kernels: "libr4d,libgeneric,libavx,ktqi,spechub"
+  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
   nemochonk-nano-95b-iq8r-tp4:
@@ -29,7 +29,16 @@ models:
     state-cache-dtype: f32
     vision-tower-placement: vram
     draft-expert-placement: auto
-    num-speculative-tokens: 2
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 3
+    draft-depth-min: 1
+    draft-depth-stop: 0.45
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
     draft-hybrid: on
     prefill-span: 8
     prefill-span-pass: step

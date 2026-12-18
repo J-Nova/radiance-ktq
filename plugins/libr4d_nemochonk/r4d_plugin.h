@@ -44,6 +44,10 @@ int  r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p, int rank, int w
 void r4d_rad_nemo_ar_wres_write_fini(void* inst);
 int  r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_wres_write_read_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_wres_write_read2_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_wres_write_read2_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_fini(void* inst);
@@ -52,6 +56,13 @@ int  r4d_shape_nemo_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p,
 
 int  r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Phase 3C: Chained layernorm (SDSA indexer) and MTP shortlist ID remap. */
+int  r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_layernorm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_draft_ids_remap(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_draft_ids_remap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);

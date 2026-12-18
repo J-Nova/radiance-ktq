@@ -2052,9 +2052,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                    RAD_INT("ue8m0", 1),
                                                    RAD_F64("limit", c.relu2_limit),
                                                    RAD_INT("round", c.relu2_round ? 1 : 0),
+                                                   RAD_INT("live_idx", n_reg),
                                                    RAD_STR("dtype", g.dtype)),
                                         RAD_NOWEIGHTS),
-                              { w.egu }, { down_eff.q, down_eff.s });
+                              { w.egu, w.eoff }, { down_eff.q, down_eff.s });
         if (!op_exp_relu2_fp8) return RAD_E_INVAL;
         gq_exp.a = down_eff;
     } else {
@@ -3020,7 +3021,8 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     if (!c.expert_ktqi && !use_gu_gated) {
         if (op_exp_relu2_fp8)
             RAD_ISSUE_N(c_, op_exp_relu2_fp8, rows * k, brows(w.egu, rows * k),
-                        brows(w.eff.q, rows * k), brows(w.eff.s, rows * k), RAD_NONE);
+                        brows(w.eff.q, rows * k), brows(w.eff.s, rows * k), RAD_NONE,
+                        RAD_B(w.eoff));
         else
             gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
     }

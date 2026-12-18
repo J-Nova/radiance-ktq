@@ -9,10 +9,6 @@ if(NOT COMMAND rad_add_plugin)
   project(libr4d_nemochonk LANGUAGES CXX)
   find_package(radiance 51 REQUIRED)
   rad_plugin_defaults()
-  option(KTQ_BUILD_TESTS "Build unit tests" ON)
-  if(KTQ_BUILD_TESTS)
-    enable_testing()
-  endif()
   option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
   if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
@@ -47,6 +43,8 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_write.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_router_sigmoid_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_update_rsplit.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_layernorm_bf16.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_draft_ids_remap.hip
   )
 
   rad_add_plugin(libr4d_nemochonk kernels

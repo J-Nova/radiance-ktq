@@ -35,6 +35,7 @@
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_q8.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -442,7 +443,7 @@ void ar_wres_write_2rank_loop_kernel(
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage)
 {
     if constexpr (CH::on) r4d_chain_wait();
-    r4d_ar_link_wake(peer_flags, nbw);
+    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
@@ -512,6 +513,291 @@ void ar_wres_write_2rank_loop_kernel(
             else        s_pre[s] = make_uint4(0u, 0u, 0u, 0u);
         }
         apply_wres_word8(u_sum, u2 != nullptr, u2_pre, srow, 8u * qq, n, ns, s_pre, gamma, beta);
+    }
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* ================================================================== fused AR + write + read(2) */
+
+constexpr uint32_t kJuncThreads = 384; /* 12 wave32s = 3072 / 8 elements/thread -> 1 row/block */
+constexpr int      kJuncWaves   = 12;
+
+__device__ __forceinline__ float j_xor_lane_f(float v, int mask) {
+    const int l = (int)(threadIdx.x & 31u);
+    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
+}
+__device__ __forceinline__ float j_wave_sum_f(float v) {
+    v += j_xor_lane_f(v, 1);
+    v += j_xor_lane_f(v, 2);
+    v += j_xor_lane_f(v, 4);
+    v += j_xor_lane_f(v, 8);
+    v += j_xor_lane_f(v, 16);
+    return v;
+}
+__device__ __forceinline__ float j_halfwave_max_f(float v) {
+    v = fmaxf(v, j_xor_lane_f(v, 1));
+    v = fmaxf(v, j_xor_lane_f(v, 2));
+    v = fmaxf(v, j_xor_lane_f(v, 4));
+    v = fmaxf(v, j_xor_lane_f(v, 8));
+    return v;
+}
+__device__ __forceinline__ float j_wave_max_f(float v) {
+    v = j_halfwave_max_f(v);
+    v = fmaxf(v, j_xor_lane_f(v, 16));
+    return v;
+}
+/* Exact 128-wide Walsh-Hadamard transform over 16 sub-lanes x 8 consecutive elements/lane.
+ * Same stage order (bit 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6) as fwht128_4 -> bit-identical FP32. */
+__device__ __forceinline__ void j_fwht128_8(float (&v)[8], int lane) {
+    /* Bit 0 (stride 1). */
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = v[i], b = v[i + 1];
+        v[i] = a + b; v[i + 1] = a - b;
+    }
+    /* Bit 1 (stride 2). */
+#pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        const float a0 = v[i], a1 = v[i + 1], b0 = v[i + 2], b1 = v[i + 3];
+        v[i]     = a0 + b0; v[i + 2] = a0 - b0;
+        v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+    }
+    /* Bit 2 (stride 4). */
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = v[i], b = v[i + 4];
+        v[i] = a + b; v[i + 4] = a - b;
+    }
+    /* Bits 3..6 (strides 8, 16, 32, 64 -> sub-lane XOR masks 1, 2, 4, 8 stay inside half-wave). */
+#pragma unroll
+    for (int bit = 0; bit < 4; ++bit) {
+        const int mask = 1 << bit;
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float o = j_xor_lane_f(v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+}
+
+template <int SUB>
+__device__ __forceinline__ void j_emit_port(
+    const float (&rd)[8], float rs, const float* __restrict__ gain,
+    int8_t* __restrict__ q8, float* __restrict__ s8, uint16_t* __restrict__ xo,
+    uint32_t row, uint32_t tid, int wave, int lane,
+    long q_ld, long sc_ld, long x_ld)
+{
+    const uint32_t c0 = tid * 8u;
+    const float4 g0 = *(const float4*)(gain + c0);
+    const float4 g1 = *(const float4*)(gain + c0 + 4u);
+    const float gw[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+
+    float v[8];
+    uint16_t ob[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint16_t hb = rne_bf16((rd[j] * rs) * gw[j]);
+        ob[j] = hb;
+        v[j]  = bf_f32(hb);
+    }
+    if (xo) {
+        const uint4 ou = make_uint4(
+            (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
+            (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
+            (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
+            (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
+        *(uint4*)(xo + (long)row * x_ld + c0) = ou;
+    }
+
+    j_fwht128_8(v, lane);
+    float mx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
+    if constexpr (SUB == 2) {
+        mx = j_wave_max_f(mx);
+    } else {
+        mx = j_halfwave_max_f(mx);
+    }
+    const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
+    const float inv = 1.0f / sc;
+    if constexpr (SUB == 2) {
+        if (lane == 0) s8[(long)row * sc_ld + wave] = sc;
+    } else {
+        if ((lane & 15) == 0) s8[(long)row * sc_ld + wave * 2 + (lane >> 4)] = sc;
+    }
+    const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+    const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
+    *(uint2*)(q8 + (long)row * q_ld + c0) = make_uint2(pk0, pk1);
+}
+
+/* Fused TP2 exact-wire AR + optional u2 add + wres_write + 1- or 2-port read/RMSNorm/FWHT128/i8g.
+ * 1 block = 1 row (384 threads = 12 wave32s, 8 elems/thread, n = 3072). Eliminates 68 kernel
+ * launches and 68 HBM write+read round-trips of 3-stream S per decode/verify step. */
+template <int PORTS, int SUB, class CH>
+__global__ __launch_bounds__(kJuncThreads)
+void ar_wres_write_read_i8g_kernel(
+    uint16_t* __restrict__ u,
+    const uint16_t* __restrict__ u2,
+    const void* __restrict__ wl,
+    const void* __restrict__ rl,
+    uint16_t* __restrict__ S,
+    const void* __restrict__ r1_l, const float* __restrict__ w1_g,
+    const void* __restrict__ r2_l, const float* __restrict__ w2_g,
+    int8_t* __restrict__ q8_1, float* __restrict__ s8_1, uint16_t* __restrict__ x_1,
+    int8_t* __restrict__ q8_2, float* __restrict__ s8_2, uint16_t* __restrict__ x_2,
+    int ns, long u2_ld, long s_ld,
+    long q1_ld, long sc1_ld, long x1_ld,
+    long q2_ld, long sc2_ld, long x2_ld,
+    int w_bf16, long w_st, int r_bf16, long r_st, float mf,
+    int r1_bf16, long r1_st, int r2_bf16, long r2_st, float eps,
+    int4* peer_base, const int4* my_base,
+    unsigned int* peer_flags, unsigned int* my_flags,
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
+
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
+    __shared__ float s_f1[kMaxStreams], s_f2[kMaxStreams];
+    __shared__ float s_ss1[kJuncWaves];
+    __shared__ float s_ss2[kJuncWaves];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const int      wave = (int)(tid >> 5);
+    const int      lane = (int)(tid & 31u);
+    constexpr uint32_t kN = 3072u;
+    constexpr uint32_t kWpr = kN >> 3; /* 384 */
+
+    if (tid < (uint32_t)ns) {
+        s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
+        const float fg = mf * sigm_f32(-coef_f32(rl, r_bf16, r_st, (int)tid));
+        s_gamma[tid] = rnd_bf16(1.0f - fg);
+        s_f1[tid]    = rnd_bf16(sigm_f32(coef_f32(r1_l, r1_bf16, r1_st, (int)tid)));
+        if constexpr (PORTS == 2)
+            s_f2[tid] = rnd_bf16(sigm_f32(coef_f32(r2_l, r2_bf16, r2_st, (int)tid)));
+    }
+
+    const uint32_t k = row * kWpr + tid;
+    int4* const u4 = reinterpret_cast<int4*>(u);
+    uint16_t* const srow = S + (long)row * s_ld;
+
+    /* Preload u, optional u2, and S[0..ns-1] BEFORE PCIe P2P handshake. */
+    const int4 v = u4[k];
+    const uint4 u2_pre = u2 ? *(const uint4*)(u2 + (long)row * u2_ld + 8u * tid)
+                            : make_uint4(0u, 0u, 0u, 0u);
+    uint4 s_pre[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        if (s < ns) s_pre[s] = *(const uint4*)(srow + (long)s * kN + 8u * tid);
+        else        s_pre[s] = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    int4*       const ps = peer_base + (size_t)s_slot * slot_stride16;
+    const int4* const ms = my_base   + (size_t)s_slot * slot_stride16;
+    const long        md = r4d_archk_md(stage, my_base);
+
+    int4 m = make_int4(0, 0, 0, 0);
+    r4d_ar_word_handshake(
+        peer_flags, my_flags, nbw, s_slot, row, sq,
+        [&](unsigned int& hh) { ps[k] = v; hh = r4d_archk_u4(v, 4u * k); },
+        [&](unsigned int& hh) {
+            m = ms[k];
+            if (md) {
+                int4* const dst = reinterpret_cast<int4*>(stage + (size_t)s_slot * slot_stride16 * 16);
+                dst[k] = m;
+            }
+            hh += r4d_archk_u4(m, 4u * k);
+        });
+    if (md) {
+        const int4* const dst = reinterpret_cast<const int4*>(stage + (size_t)s_slot * slot_stride16 * 16);
+        m = dst[k];
+    }
+
+    /* Fold AR sum + optional u2, write updated S, and accumulate read port(s) in registers. */
+    const int4 u_sum = fold2_bf16(v, m);
+    const uint32_t wa[4] = { (uint32_t)u_sum.x, (uint32_t)u_sum.y,
+                             (uint32_t)u_sum.z, (uint32_t)u_sum.w };
+    float uv[8];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uv[2 * q]     = bf_f32((uint16_t)wa[q]);
+        uv[2 * q + 1] = bf_f32((uint16_t)(wa[q] >> 16));
+    }
+    if (u2) {
+        const uint32_t wb[4] = { u2_pre.x, u2_pre.y, u2_pre.z, u2_pre.w };
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            uv[2 * q]     = rnd_bf16(uv[2 * q]     + bf_f32((uint16_t)wb[q]));
+            uv[2 * q + 1] = rnd_bf16(uv[2 * q + 1] + bf_f32((uint16_t)(wb[q] >> 16)));
+        }
+    }
+
+    float a1[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float a2[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int s = 0; s < ns; ++s) {
+        const uint4 in = (s < 4) ? s_pre[s] : *(const uint4*)(srow + (long)s * kN + 8u * tid);
+        const uint32_t sw[4] = { in.x, in.y, in.z, in.w };
+        const float gm = s_gamma[s], bt = s_beta[s];
+        const float f1 = s_f1[s];
+        const float f2 = (PORTS == 2) ? s_f2[s] : 0.0f;
+        uint32_t o[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float k0 = rnd_bf16(bf_f32((uint16_t)sw[q]) * gm);
+            const float k1 = rnd_bf16(bf_f32((uint16_t)(sw[q] >> 16)) * gm);
+            const uint16_t h0 = rne_bf16(k0 + uv[2 * q] * bt);
+            const uint16_t h1 = rne_bf16(k1 + uv[2 * q + 1] * bt);
+            o[q] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            const float sv0 = bf_f32(h0);
+            const float sv1 = bf_f32(h1);
+            a1[2 * q]     += f1 * sv0;
+            a1[2 * q + 1] += f1 * sv1;
+            if constexpr (PORTS == 2) {
+                a2[2 * q]     += f2 * sv0;
+                a2[2 * q + 1] += f2 * sv1;
+            }
+        }
+        *(uint4*)(srow + (long)s * kN + 8u * tid) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+
+    float rd1[8], rd2[8];
+    float ss1 = 0.0f, ss2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float v1 = rnd_bf16(a1[j]);
+        rd1[j] = v1;
+        ss1 = fmaf(v1, v1, ss1);
+        if constexpr (PORTS == 2) {
+            const float v2 = rnd_bf16(a2[j]);
+            rd2[j] = v2;
+            ss2 = fmaf(v2, v2, ss2);
+        }
+    }
+
+    ss1 = j_wave_sum_f(ss1);
+    if constexpr (PORTS == 2) ss2 = j_wave_sum_f(ss2);
+    if (lane == 0) {
+        s_ss1[wave] = ss1;
+        if constexpr (PORTS == 2) s_ss2[wave] = ss2;
+    }
+    __syncthreads();
+    float t1 = 0.0f, t2 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kJuncWaves; ++w) {
+        t1 += s_ss1[w];
+        if constexpr (PORTS == 2) t2 += s_ss2[w];
+    }
+    const float rs1 = rsqrtf(t1 * (1.0f / (float)kN) + eps);
+    j_emit_port<SUB>(rd1, rs1, w1_g, q8_1, s8_1, x_1, row, tid, wave, lane, q1_ld, sc1_ld, x1_ld);
+    if constexpr (PORTS == 2) {
+        const float rs2 = rsqrtf(t2 * (1.0f / (float)kN) + eps);
+        j_emit_port<SUB>(rd2, rs2, w2_g, q8_2, s8_2, x_2, row, tid, wave, lane, q2_ld, sc2_ld, x2_ld);
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -642,4 +928,141 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
                     (uint32_t)M, (uint32_t)n, ns, u2_ld, (long)ts->stride[0],
                     w_bf16, w_st, r_bf16, r_st, mf,
                     pb, mb, pf, mfl, sq, (int)in->slot16, nbw, in->my_stage);
+}
+
+static int ar_wres_write_read_impl(const RadArgs* a, RadStream s, int ports) {
+    NemoArInst* in = static_cast<NemoArInst*>(a->instance);
+    if (!in || !in->peer_scratch || !in->my_scratch) return R4D_NO(RAD_E_STATE);
+
+    const RadTensor* tu   = r4d_opt(a, 0);
+    const RadTensor* tu2  = r4d_opt(a, 1);
+    const RadTensor* twl  = r4d_opt(a, 2);
+    const RadTensor* trl  = r4d_opt(a, 3);
+    const RadTensor* ts   = r4d_opt(a, 4);
+    const RadTensor* tr1  = r4d_opt(a, 5);
+    const RadTensor* tw1  = r4d_opt(a, 6);
+    const RadTensor* tr2  = (ports == 2) ? r4d_opt(a, 7)  : nullptr;
+    const RadTensor* tw2  = (ports == 2) ? r4d_opt(a, 8)  : nullptr;
+    const RadTensor* tq1  = (ports == 2) ? r4d_opt(a, 9)  : r4d_opt(a, 7);
+    const RadTensor* tc1  = (ports == 2) ? r4d_opt(a, 10) : r4d_opt(a, 8);
+    const RadTensor* tx1  = (ports == 2) ? r4d_opt(a, 11) : r4d_opt(a, 9);
+    const RadTensor* tq2  = (ports == 2) ? r4d_opt(a, 12) : nullptr;
+    const RadTensor* tc2  = (ports == 2) ? r4d_opt(a, 13) : nullptr;
+    const RadTensor* tx2  = (ports == 2) ? r4d_opt(a, 14) : nullptr;
+
+    if (!tu || !twl || !trl || !ts || !tr1 || !tw1 || !tq1 || !tc1 ||
+        !tu->data || !twl->data || !trl->data || !ts->data ||
+        !tr1->data || !tw1->data || !tq1->data || !tc1->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (ports == 2 && (!tr2 || !tw2 || !tq2 || !tc2 ||
+                       !tr2->data || !tw2->data || !tq2->data || !tc2->data))
+        return R4D_NO(RAD_E_INVAL);
+    if (tu->dtype != RAD_BF16 || ts->dtype != RAD_BF16 || tw1->dtype != RAD_F32 ||
+        tq1->dtype != RAD_I8 || tc1->dtype != RAD_F32 ||
+        (tu2 && tu2->data && tu2->dtype != RAD_BF16) ||
+        (tx1 && tx1->data && tx1->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (ports == 2 && (tw2->dtype != RAD_F32 || tq2->dtype != RAD_I8 || tc2->dtype != RAD_F32 ||
+                       (tx2 && tx2->data && tx2->dtype != RAD_BF16)))
+        return R4D_NO(RAD_E_DTYPE);
+
+    const long M_t = (long)tu->shape[0];
+    const long M   = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
+    const long n   = (long)r4d_geti_or(a, "n", (long)tu->shape[1]);
+    const int  ns  = (int)r4d_geti_or(a, "streams", 3);
+    const long grp = (long)r4d_geti_or(a, "group", 256);
+    const float mf = (float)r4d_getf(a, "max_forget", 0.1);
+    const float eps = (float)r4d_getf(a, "eps", 1e-5);
+
+    if (M < 1 || M > in->max_blocks || n != 3072 || ns < 1 || ns > kMaxStreams ||
+        (grp != 128 && grp != 256))
+        return R4D_NO(RAD_E_SHAPE);
+    if (M * n > in->max_numel) return R4D_NO(RAD_E_SHAPE);
+    if (tu->rank != 2 || tu->stride[1] != 1 || tu->stride[0] != n || ((uintptr_t)tu->data & 15u))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    if (ts->rank != 2 || ts->stride[1] != 1 || (long)ts->shape[1] < (long)ns * n ||
+        ((uintptr_t)ts->data & 15u) || (ts->stride[0] & 7))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    if (tq1->rank != 2 || tc1->rank != 2 || tq1->stride[1] != 1 || tc1->stride[1] != 1 ||
+        (long)tq1->shape[1] < n || (long)tc1->shape[1] < n / grp || r4d_numel(tw1) < n ||
+        ((uintptr_t)tw1->data & 15u) || ((uintptr_t)tq1->data & 7u) || (tq1->stride[0] & 7))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    if (ports == 2 && (tq2->rank != 2 || tc2->rank != 2 || tq2->stride[1] != 1 || tc2->stride[1] != 1 ||
+                       (long)tq2->shape[1] < n || (long)tc2->shape[1] < n / grp || r4d_numel(tw2) < n ||
+                       ((uintptr_t)tw2->data & 15u) || ((uintptr_t)tq2->data & 7u) || (tq2->stride[0] & 7)))
+        return R4D_NO(RAD_E_UNSUPPORTED);
+
+    const uint16_t* u2ptr = (tu2 && tu2->data) ? (const uint16_t*)tu2->data : nullptr;
+    long u2_ld = 0;
+    if (u2ptr) {
+        if (tu2->rank != 2 || tu2->stride[1] != 1 || (long)tu2->shape[1] < n ||
+            ((uintptr_t)u2ptr & 15u) || (tu2->stride[0] & 7))
+            return R4D_NO(RAD_E_UNSUPPORTED);
+        u2_ld = (long)tu2->stride[0];
+    }
+    uint16_t* x1ptr = (tx1 && tx1->data) ? (uint16_t*)tx1->data : nullptr;
+    long x1_ld = 0;
+    if (x1ptr) {
+        if (tx1->rank != 2 || tx1->stride[1] != 1 || (long)tx1->shape[1] < n ||
+            ((uintptr_t)x1ptr & 15u) || (tx1->stride[0] & 7))
+            return R4D_NO(RAD_E_UNSUPPORTED);
+        x1_ld = (long)tx1->stride[0];
+    }
+    uint16_t* x2ptr = (tx2 && tx2->data) ? (uint16_t*)tx2->data : nullptr;
+    long x2_ld = 0;
+    if (x2ptr) {
+        if (tx2->rank != 2 || tx2->stride[1] != 1 || (long)tx2->shape[1] < n ||
+            ((uintptr_t)x2ptr & 15u) || (tx2->stride[0] & 7))
+            return R4D_NO(RAD_E_UNSUPPORTED);
+        x2_ld = (long)tx2->stride[0];
+    }
+
+    int w_bf16 = 0, r_bf16 = 0, r1_bf16 = 0, r2_bf16 = 0;
+    long w_st = 1, r_st = 1, r1_st = 1, r2_st = 1;
+    if (coef_ok(twl, ns, &w_bf16, &w_st) != RAD_OK ||
+        coef_ok(trl, ns, &r_bf16, &r_st) != RAD_OK ||
+        coef_ok(tr1, ns, &r1_bf16, &r1_st) != RAD_OK ||
+        (ports == 2 && coef_ok(tr2, ns, &r2_bf16, &r2_st) != RAD_OK))
+        return R4D_NO(RAD_E_SHAPE);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const hipStream_t st = (hipStream_t)s;
+    int4*         const pb  = reinterpret_cast<int4*>(in->peer_scratch);
+    const int4*   const mb  = reinterpret_cast<const int4*>(in->my_scratch);
+    unsigned int* const pf  = reinterpret_cast<unsigned int*>(in->peer_flags);
+    unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
+    unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
+    const uint32_t nbw = (uint32_t)M;
+
+#define JUNC_EMIT(P, SUB, CH)                                                                      \
+    R4D_EMIT(st, (ar_wres_write_read_i8g_kernel<P, SUB, CH>), dim3(nbw), dim3(kJuncThreads), 0,    \
+             (uint16_t*)tu->data, u2ptr, twl->data, trl->data, (uint16_t*)ts->data,                \
+             tr1->data, (const float*)tw1->data,                                                   \
+             (ports == 2) ? tr2->data : nullptr,                                                   \
+             (ports == 2) ? (const float*)tw2->data : nullptr,                                     \
+             (int8_t*)tq1->data, (float*)tc1->data, x1ptr,                                         \
+             (ports == 2) ? (int8_t*)tq2->data : nullptr,                                          \
+             (ports == 2) ? (float*)tc2->data : nullptr, x2ptr,                                    \
+             ns, u2_ld, (long)ts->stride[0],                                                       \
+             (long)tq1->stride[0], (long)tc1->stride[0], x1_ld,                                    \
+             (ports == 2) ? (long)tq2->stride[0] : 0L,                                             \
+             (ports == 2) ? (long)tc2->stride[0] : 0L, x2_ld,                                      \
+             w_bf16, w_st, r_bf16, r_st, mf, r1_bf16, r1_st, r2_bf16, r2_st, eps,                  \
+             pb, mb, pf, mfl, sq, (int)in->slot16, nbw, in->my_stage)
+
+    if (ports == 2) {
+        if (grp == 256) return ch ? JUNC_EMIT(2, 2, r4dchain) : JUNC_EMIT(2, 2, R4dUnchained);
+        return ch ? JUNC_EMIT(2, 1, r4dchain) : JUNC_EMIT(2, 1, R4dUnchained);
+    }
+    if (grp == 256) return ch ? JUNC_EMIT(1, 2, r4dchain) : JUNC_EMIT(1, 2, R4dUnchained);
+    return ch ? JUNC_EMIT(1, 1, r4dchain) : JUNC_EMIT(1, 1, R4dUnchained);
+#undef JUNC_EMIT
+}
+
+extern "C" int r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs* a, RadStream s) {
+    return ar_wres_write_read_impl(a, s, 1);
+}
+
+extern "C" int r4d_rad_nemo_ar_wres_write_read2_i8g(const RadArgs* a, RadStream s) {
+    return ar_wres_write_read_impl(a, s, 2);
 }

@@ -1,14 +1,15 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Quality Profile (640K context, ~800K total VRAM KV pool, Pixtral Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Quality Profile (640K context, ~981K total VRAM KV pool, Pixtral Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad (50.93 GiB)
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
 #   - 16 most-sensitive routed MoE layers kept byte-exact native MXFP4
 #   - 12 least-sensitive routed MoE layers quantized to SSUH-KTQ-v1 (mad, 3.848 bpw avg)
-#   - IQ8R int8 trunk + int8 LM head + untouched native MXFP4 MTP draft head + BF16 Pixtral Vision
+#   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
+#   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
 #
 # Preview runtime requirement:
-#   Requires the NemoChonk preview bundle (built on StillDeadcode/radiance#1394 @ bbf93b2 +
-#   FP8 KV / TP4 IQ8R MoE / 13 chained ML5+DSA kernels + nemochonk_ktq.so + ktqi.so):
+#   Requires the NemoChonk preview bundle (StillDeadcode/radiance#1394 @ bbf93b2 + nemochonk_ktq.so
+#   + libr4d_nemochonk.so + ktqi.so) or Radiance v2.11.0+ with radiance-ktq:
 #
 #   docker run --rm --init --network host --group-add 44 --group-add 992 \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
@@ -19,30 +20,32 @@
 #     -e RADIANCE_HOME=/sdk/share/radiance \
 #     -e HSA_ENABLE_IPC_MODE_LEGACY=1 \
 #     -e ROCR_VISIBLE_DEVICES=0,1 \
-#     stilldeadcode/radiance:2.10.1 \
-#     /sdk/bin/radiance --config /config/radiance.yaml
+#     --entrypoint /sdk/bin/radiance stilldeadcode/radiance:2.10.1 \
+#     --config /config/radiance.yaml
 #
-# VRAM breakdown on 2x R9700 (31.86 GiB/card):
-#   - Weights: 23.86 GiB/card (all experts resident in VRAM)
-#   - Activation arena: 2.51 GiB/card (max-num-batched-tokens: 4096)
-#   - KV cache (fp8): 4.70 GiB/card (~800K tokens total, 1.2x 640K sessions)
-#   - Vision tower (3.11 GiB) + token embedding (768 MiB): pinned host RAM
-#   - Tip: lowering max-num-batched-tokens to 2048 frees ~1.1 GiB/card (~980K KV tokens).
+# Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
+#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 2.06 GiB/card (max-num-batched-tokens: 4096)
+#   - VRAM KV cache (fp8): 5.65 GiB/card (~981K tokens total, 1.5x 640K sessions)
+#   - Host RAM total RSS: ~11.2 GiB (~9.2 GiB pinned for 2x 3.86 GiB embed + vision + staging)
 #
-# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=0.7, 20 passes/cat):
-#   - Combined b=1 decode: 153.0 tok/s (JSON 170.1, File Edit 165.7, Math 164.0, Code 155.1)
-#   - Concurrency c=8: 519.0 tok/s aggregate (48/48 OK)
-#   - Cold-cache prefill: 6,568 (2K) / 6,808 (8K) / 6,715 (16K) / 6,501 (32K) / 6,073 (64K) tok/s
-#   - Non-repetitive needles: 155K hit in 33.6s (4,632 eff tok/s), 533K hit in 203.2s (2,625 eff tok/s)
+# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat):
+#   - Combined b=1 decode: 203.2 tok/s (JSON 236.5, File Edit 232.3, Math 224.9, Summ 219.8, Code 205.1)
+#   - Update p50 / p99: 12.3 ms / 14.4 ms, TTFT p50: 57 ms
+#   - Concurrency c=1..8 (48/48 OK): c=1 195.6 (213.2 per-req) | c=2 308.9 | c=4 434.6 | c=8 600.2 tok/s
+#   - Cold-cache prefill: 7,950 (2K) / 8,702 (8K) / 8,513 (16K) / 8,244 (32K) / 7,735 (64K) tok/s
+#   - Standardized ladder: 8,811 (4K) / 8,770 (8K) / 8,484 (16K) / 7,997 (32K) / 7,047 (64K) / 5,501 (128K)
+#   - Non-repetitive needles: 183.8K hit in 35.8s (5,134 eff tok/s), 533.5K hit in 197.6s (2,700 eff tok/s)
+#   - KLD eval160_v2 (256,252 tok, fp8 KV): mean 0.025341, median 0.002387, Top-1 95.77%, PPL 5.1068
 
 server:
   host: "127.0.0.1"
   port: 8080
-  kernels: "libr4d,libgeneric,libavx,ktqi,spechub"
+  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
   nemochonk-nano-95b-h385:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r.rad
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
     tp: 2
     p2p: on
     tp-wire: wht6
@@ -50,11 +53,19 @@ models:
     host-pool-mib: 0
     kv-cache-dtype: fp8
     state-cache-dtype: f32
+    embedding-placement: ram
     vision-tower-placement: ram
     draft-expert-placement: auto
-    num-speculative-tokens: 2
+    num-speculative-tokens: 3
     draft-coupling: on
     draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 3
+    draft-depth-min: 1
+    draft-depth-stop: 0.45
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
     draft-hybrid: on
     prefill-span: 8
     prefill-span-pass: step

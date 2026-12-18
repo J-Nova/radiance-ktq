@@ -321,7 +321,7 @@ void test_relu2_fused(const RadKernelInfo* ki_i8, const RadKernelInfo* ki_fp8) {
     std::printf("  ok relu2_clamped_had_quant_i8g        max_qdiff=%d chain_exact=%d\n",
                 max_qd, (int)(gq0 == gq1 && gs0 == gs1));
 
-    // FP8 g=32 UE8M0
+    // FP8 g=32 UE8M0 (+ live row cap test verifying rows >= live remain untouched)
     DevBuf<uint8_t> df0((size_t)M * n), df1((size_t)M * n);
     DevBuf<float> dfs0((size_t)M * (n / 32)), dfs1((size_t)M * (n / 32));
     for (int ch = 0; ch < 2; ++ch) {
@@ -330,18 +330,47 @@ void test_relu2_fused(const RadKernelInfo* ki_i8, const RadKernelInfo* ki_fp8) {
             mk_t(ch ? df1.ptr : df0.ptr, RAD_F8E4M3, {M, n}),
             mk_t(ch ? dfs1.ptr : dfs0.ptr, RAD_F32, {M, n / 32}),
             mk_none(),
+            mk_none(),
         };
         RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("group", 32),
                           RAD_INT("ue8m0", 1), RAD_F64("limit", limit), RAD_INT("round", 0),
                           RAD_STR("dtype", "bf16"), RAD_INT("chain", ch) };
-        RadArgs args{ ts, 4, ps, 8, nullptr, 0 };
+        RadArgs args{ ts, 5, ps, 8, nullptr, 0 };
         check(ki_fp8->launch(&args, nullptr) == RAD_OK, "relu2_fp8 launch");
     }
     HIPCHECK(hipDeviceSynchronize());
     auto gf0 = df0.to_host(), gf1 = df1.to_host();
     auto gfs0 = dfs0.to_host(), gfs1 = dfs1.to_host();
     check(gf0 == gf1 && gfs0 == gfs1, "relu2_fp8 chain=0 == chain=1");
-    std::printf("  ok relu2_clamped_quant_fp8 (g=32)     chain_exact=%d\n", (int)(gf0 == gf1 && gfs0 == gfs1));
+
+    // Live row cap = 2 (stored at live[3])
+    std::vector<uint8_t> sentinel((size_t)M * n, 0x5Au);
+    DevBuf<uint8_t> dfl(sentinel);
+    DevBuf<float> dfsl((size_t)M * (n / 32));
+    std::vector<int32_t> hlive = { 0, 1, 2, 2 };
+    DevBuf<int32_t> dlive(hlive);
+    {
+        RadTensor ts[] = {
+            mk_t(dx.ptr, RAD_BF16, {M, n}),
+            mk_t(dfl.ptr, RAD_F8E4M3, {M, n}),
+            mk_t(dfsl.ptr, RAD_F32, {M, n / 32}),
+            mk_none(),
+            mk_t(dlive.ptr, RAD_I32, {4}),
+        };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("group", 32),
+                          RAD_INT("ue8m0", 1), RAD_F64("limit", limit), RAD_INT("round", 0),
+                          RAD_INT("live_idx", 3), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+        RadArgs args{ ts, 5, ps, 9, nullptr, 0 };
+        check(ki_fp8->launch(&args, nullptr) == RAD_OK, "relu2_fp8 live launch");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+    auto gfl = dfl.to_host();
+    bool live_ok = true;
+    for (int i = 0; i < 2 * n; ++i) if (gfl[(size_t)i] != gf0[(size_t)i]) live_ok = false;
+    for (int i = 2 * n; i < M * n; ++i) if (gfl[(size_t)i] != 0x5Au) live_ok = false;
+    check(live_ok, "relu2_fp8 live row cap preserves tail rows");
+    std::printf("  ok relu2_clamped_quant_fp8 (g=32)     chain_exact=%d live_cap_ok=%d\n",
+                (int)(gf0 == gf1 && gfs0 == gfs1), (int)live_ok);
 }
 
 /* 4. wres_read_norm_had_quant_i8g & wres_read2_norm_had_quant_i8g (n=3072, streams=3, chain=0/1) */
@@ -614,6 +643,92 @@ void test_gdp_update_rsplit(const RadKernelInfo* ki) {
                 max_od, max_sd, (int)(go0 == go1 && gst0 == gst1));
 }
 
+/* 7. layernorm_bf16 (n=128 1-wave fast path + n=256 general path, chain=0/1) */
+void test_layernorm_bf16(const RadKernelInfo* ki) {
+    for (int n : {128, 256}) {
+        const int M = 4;
+        const float eps = 1e-6f;
+        std::vector<uint16_t> hx((size_t)M * n);
+        std::vector<float> hw(n), hb(n);
+        for (auto& v : hx) v = f2bf(rndf(-2.0f, 2.0f));
+        for (auto& v : hw) v = rndf(0.5f, 1.5f);
+        for (auto& v : hb) v = rndf(-0.5f, 0.5f);
+
+        std::vector<uint16_t> ref_y((size_t)M * n);
+        for (int m = 0; m < M; ++m) {
+            float s = 0.0f;
+            for (int j = 0; j < n; ++j) s += bf2f(hx[(size_t)m * n + j]);
+            float mean = s / (float)n;
+            float var = 0.0f;
+            for (int j = 0; j < n; ++j) {
+                float d = bf2f(hx[(size_t)m * n + j]) - mean;
+                var += d * d;
+            }
+            float inv = 1.0f / std::sqrt(var / (float)n + eps);
+            for (int j = 0; j < n; ++j)
+                ref_y[(size_t)m * n + j] = f2bf((bf2f(hx[(size_t)m * n + j]) - mean) * inv * hw[j] + hb[j]);
+        }
+
+        DevBuf<uint16_t> dx(hx), dy0((size_t)M * n), dy1((size_t)M * n);
+        DevBuf<float> dw(hw), db(hb);
+        for (int ch = 0; ch < 2; ++ch) {
+            RadTensor ts[] = {
+                mk_t(dx.ptr, RAD_BF16, {M, n}), mk_t(dw.ptr, RAD_F32, {n}),
+                mk_t(db.ptr, RAD_F32, {n}), mk_t(ch ? dy1.ptr : dy0.ptr, RAD_BF16, {M, n}),
+            };
+            RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", eps),
+                              RAD_STR("dtype", "bf16"), RAD_INT("chain", ch) };
+            RadArgs args{ ts, 4, ps, 5, nullptr, 0 };
+            check(ki->launch(&args, nullptr) == RAD_OK, "layernorm_bf16 launch");
+        }
+        HIPCHECK(hipDeviceSynchronize());
+        auto gy0 = dy0.to_host(), gy1 = dy1.to_host();
+        check(gy0 == gy1, "layernorm_bf16 chain=0 == chain=1");
+        float md = 0.0f;
+        for (size_t i = 0; i < ref_y.size(); ++i) md = std::max(md, std::fabs(bf2f(gy0[i]) - bf2f(ref_y[i])));
+        check(md < 2e-2f, "layernorm_bf16 parity");
+        std::printf("  ok layernorm_bf16 (n=%3d)             max_diff=%.6f chain_exact=%d\n",
+                    n, md, (int)(gy0 == gy1));
+    }
+}
+
+/* 8. draft_ids_remap (M=4, R=8, N=64, chain=0/1) */
+void test_draft_ids_remap(const RadKernelInfo* ki) {
+    const int M = 4, R = 8, N = 64;
+    std::vector<int32_t> tab(N), hidx((size_t)M * R);
+    std::vector<float> hval((size_t)M * R);
+    for (int i = 0; i < N; ++i) tab[i] = 1000 + i * 17;
+    for (int i = 0; i < M * R; ++i) {
+        hidx[i] = (i * 11) % N;
+        hval[i] = rndf(-5.0f, 5.0f);
+    }
+    DevBuf<int32_t> dtab(tab), di0(hidx), di1(hidx);
+    DevBuf<float> dval(hval), dp0((size_t)M * R * 2), dp1((size_t)M * R * 2);
+    for (int ch = 0; ch < 2; ++ch) {
+        RadTensor ts[] = {
+            mk_t(dtab.ptr, RAD_I32, {N}),
+            mk_t(ch ? di1.ptr : di0.ptr, RAD_I32, {M, R}),
+            mk_t(dval.ptr, RAD_F32, {M, R}),
+            mk_t(ch ? dp1.ptr : dp0.ptr, RAD_F32, {M, R, 2}),
+        };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("R", R), RAD_INT("N", N), RAD_INT("chain", ch) };
+        RadArgs args{ ts, 4, ps, 4, nullptr, 0 };
+        check(ki->launch(&args, nullptr) == RAD_OK, "draft_ids_remap launch");
+    }
+    HIPCHECK(hipDeviceSynchronize());
+    auto gi0 = di0.to_host(), gi1 = di1.to_host();
+    auto gp0 = dp0.to_host(), gp1 = dp1.to_host();
+    bool ok = (gi0 == gi1 && gp0 == gp1);
+    for (int i = 0; i < M * R; ++i) {
+        int exp_g = tab[hidx[i]];
+        int got_p = 0;
+        std::memcpy(&got_p, &gp0[2 * i + 1], 4);
+        if (gi0[i] != exp_g || gp0[2 * i] != hval[i] || got_p != exp_g) ok = false;
+    }
+    check(ok, "draft_ids_remap parity & chain=0 == chain=1");
+    std::printf("  ok draft_ids_remap (M=4 R=8)          exact=%d\n", (int)ok);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -642,6 +757,8 @@ int main(int argc, char** argv) {
             test_wres_fused(k1, k2);
     if (auto* k = find_kernel(n, ka, "nemo_router_sigmoid_gemm_topk_scatter_f32")) test_router_fused(k);
     if (auto* k = find_kernel(n, ka, "nemo_gdp_update_rsplit_k128")) test_gdp_update_rsplit(k);
+    if (auto* k = find_kernel(n, ka, "nemo_layernorm_bf16")) test_layernorm_bf16(k);
+    if (auto* k = find_kernel(n, ka, "nemo_draft_ids_remap_i32")) test_draft_ids_remap(k);
 
     dlclose(h);
     if (g_fails) {

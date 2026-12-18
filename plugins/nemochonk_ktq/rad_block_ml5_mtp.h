@@ -76,6 +76,7 @@ struct Ml5Mtp {
     int64_t E = 3072;
     bool    head_sharded = false;
     bool    q2 = false;
+    int64_t shortlist_rows = 0;        /* total shortlist rows across all ranks (0 = full vocab) */
     DraftHeadQ2 dhead{};
     LinearQ eh_lin{};
     ActQ    eh_act{};
@@ -83,11 +84,11 @@ struct Ml5Mtp {
     rad_buf dq = 0, ds = 0, dsum = 0, dlog = 0;
     rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
     rad_buf couple_draws = 0, couple_state = 0;
-    rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
+    rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0, w_draft_ids = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
-    rad_op op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
+    rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
@@ -241,20 +242,42 @@ struct Ml5Mtp {
         }
 
         /* Detect optional 2-bit MTP draft head (`mtp.draft_head.weight`, RAD_U2 + F16 scale +
-         * U8 zero per 128). Maps against checkpoint `output.weight` so rad-convert can build it
-         * from a recipe overlay while containers without it fall back cleanly to `w.head`. */
+         * U8 zero per 128). Supports both full-vocab (n_vocab_all rows) and optional baked-in
+         * frequency shortlist (`mtp.draft_vocab.ids` I32 [N_short] + `mtp.draft_head.weight`
+         * [N_short, E]), remapped via `draft_ids_remap` before exact `logit_rerank_i8`. */
         q2 = false;
+        shortlist_rows = 0;
+        w_draft_ids = 0;
+        op_ids_remap = 0;
         if (w.lm_ckpt && *w.lm_ckpt) {
             const char* dhn = nm.f("draft_head.weight");
-            if (map_copy(b, dhn, w.lm_ckpt) >= 0) {
+            if (map_copy_alt(b, dhn, dhn, w.lm_ckpt) >= 0) {
                 RadEncoding e{};
-                q2 = weight_enc(b, dhn, &e) && e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
+                int64_t dh_shape[4] = {};
+                uint32_t dh_rank = 0;
+                if (rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
+                    e.n_planes > 0 && e.plane[0].dtype == RAD_U2) {
+                    q2 = true;
+                    const char* idn = nm.f("draft_vocab.ids");
+                    if (map_copy(b, idn, idn) >= 0) {
+                        RadEncoding eid{};
+                        int64_t id_shape[4] = {};
+                        uint32_t id_rank = 0;
+                        if (rad_weight_encoding(b, idn, &eid, id_shape, &id_rank) == RAD_OK &&
+                            id_rank == 1 && id_shape[0] > 0 && id_shape[0] < g.n_vocab_all &&
+                            dh_rank == 2 && dh_shape[0] == id_shape[0]) {
+                            shortlist_rows = id_shape[0];
+                        }
+                    }
+                }
             }
         }
 
         if (q2) {
-            head_sharded = (g.world > 1) && ((g.n_vocab % 16) == 0);
-            const int64_t hrows = head_sharded ? g.n_vocab : g.n_vocab_all;
+            const int64_t total_rows = shortlist_rows > 0 ? shortlist_rows : g.n_vocab_all;
+            const bool can_shard = (g.world > 1) && ((total_rows % (16 * g.world)) == 0);
+            head_sharded = can_shard;
+            const int64_t hrows = head_sharded ? (total_rows / g.world) : total_rows;
             const int64_t spad  = ((g.max_seqs + 15) / 16) * 16;
             dq   = decl_b(b, nm.f("dq"),   RAD_I8,   { g.max_seqs, E });
             ds   = decl_b(b, nm.f("ds"),   RAD_F32,  { g.max_seqs, 1 });
@@ -276,16 +299,44 @@ struct Ml5Mtp {
                                                head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
                                                grp_layer(layer), false, true));
             RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
-            RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_seqs, hrows, kCoupleR, "bf16",
+            Geom g_topk = g;
+            if (shortlist_rows > 0) g_topk.vocab_off = 0;
+            RAD_ARCH_TRY(dhead.topk.declare_topk(b, g_topk, g.max_seqs, hrows, kCoupleR, "bf16",
                                                  head_sharded, dlog, didx, dval, dpairs));
+            if (shortlist_rows > 0) {
+                w_draft_ids = decl_w(b, nm.f("draft_vocab.ids"), RAD_I32, { hrows },
+                                     RAD_ACCESS_VOCAB,
+                                     head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                     grp_layer(layer));
+                if (!w_draft_ids) return RAD_E_INVAL;
+                if (rad_op_declared(b, "draft_ids_remap")) {
+                    rad_op h = RAD_OP(b, "draft_ids_remap",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                 RAD_INT("R", kCoupleR),
+                                                 RAD_INT("N", hrows)),
+                                      RAD_WEIGHTS(w_draft_ids));
+                    if (!h) return RAD_E_INVAL;
+                    if (head_sharded)
+                        op_ids_remap = rw(b, h, { didx, dval }, { didx, dpairs });
+                    else
+                        op_ids_remap = rw(b, h, { didx }, { didx });
+                    if (!op_ids_remap) return RAD_E_INVAL;
+                } else if (rad_op_declared(b, "logit_rerank")) {
+                    std::fprintf(stderr, "radiance: nemochonk_ktq: shortlisted MTP container "
+                                         "(%lld rows) requires libr4d_nemochonk (draft_ids_remap)\n",
+                                 (long long)shortlist_rows);
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
-            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]);
+            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) &&
+                                     !(shortlist_rows > 0 && g.world > 2);
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
             if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
                 rad_op_declared(b, "logit_rerank")) {
-                RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_seqs, kCoupleR, hrows, head_sharded,
-                                                  w.head, hidden, didx, dval, dpairs));
+                RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_seqs, kCoupleR, g.n_vocab,
+                                                  head_sharded, w.head, hidden, didx, dval, dpairs));
             }
             if (head_sharded) {
                 op_dgather = rw(b, RAD_OP(b, "all_gather",
@@ -336,7 +387,9 @@ struct Ml5Mtp {
             }
             const rad_op last_op = w.coupled ? op_couple[g.max_spec - 1]
                                  : head_sharded ? op_dmerge
-                                 : (dhead.op_drerank ? dhead.op_drerank : dhead.topk.op_topk);
+                                 : dhead.op_drerank ? dhead.op_drerank
+                                 : op_ids_remap ? op_ids_remap
+                                 : dhead.topk.op_topk;
             if (rad_op_reads(b, last_op, &hidden, 1) < 0) return RAD_E_INVAL;
             RadDrafterDecl dd{};
             dd.name = "mtp";
@@ -504,6 +557,11 @@ struct Ml5Mtp {
         if (q2) {
             dhead.step_logits(c, L, hidden, dq, ds, dsum, dlog);
             dhead.topk.step_topk(c, L, dlog, didx, dval, dpairs);
+            if (op_ids_remap) {
+                const RadOperand v_in  = head_sharded ? brows(dval, L)   : RAD_NONE;
+                const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
+                RAD_ISSUE_N(c, op_ids_remap, L, RAD_W(w_draft_ids), brows(didx, L), v_in, p_out);
+            }
             if (dhead.op_drerank) {
                 const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
                 RAD_ISSUE_N(c, dhead.op_drerank, L, brows(hidden, L), RAD_W(w.head),

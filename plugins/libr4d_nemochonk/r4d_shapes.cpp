@@ -108,14 +108,16 @@ extern "C" int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p
     const int64_t M   = pi(p, n_p, "M", 1);
     const int64_t n   = pi(p, n_p, "n", 0);
     const int64_t grp = pi(p, n_p, "group", 32);
-    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[4] = {
+    const int64_t lvi = pi(p, n_p, "live_idx", 0);
+    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0 || lvi < 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[5] = {
         opd((uint32_t)RAD_BF16,   M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32,    M, n / grp),
         opd((uint32_t)RAD_BF16,   M, n),
+        opd_idx(lvi + 1, 0, M + 1),
     };
-    return pick(out, operand, l, 4);
+    return pick(out, operand, l, 5);
 }
 
 extern "C" int r4d_shape_nemo_wres_read_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
@@ -222,4 +224,82 @@ extern "C" int r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand
         opd((uint32_t)RAD_BF16, M, H, V),
     };
     return pick(out, operand, l, 13);
+}
+
+extern "C" int r4d_shape_nemo_layernorm_bf16(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 128);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[4] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 4);
+}
+
+extern "C" int r4d_shape_nemo_draft_ids_remap(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t R = pi(p, n_p, "R", 8);
+    const int64_t N = pi(p, n_p, "N", 40960);
+    if (M <= 0 || R <= 0 || N <= 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[4] = {
+        opd_idx(N, 0, 262144),
+        opd_idx(M, R, N),
+        opd((uint32_t)RAD_F32, M, R),
+        opd((uint32_t)RAD_F32, M, R, 2),
+    };
+    return pick(out, operand, l, 4);
+}
+
+extern "C" int r4d_shape_nemo_ar_wres_write_read_i8g(const RadParam* p, int n_p, int operand,
+                                                     RadOpdDesc* out) {
+    const int64_t M   = pi(p, n_p, "M", 1);
+    const int64_t n   = pi(p, n_p, "n", 3072);
+    const int64_t ns  = pi(p, n_p, "streams", 3);
+    const int64_t grp = pi(p, n_p, "group", 256);
+    if (M <= 0 || n <= 0 || ns <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[10] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_BF16, M, ns * n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / grp),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 10);
+}
+
+extern "C" int r4d_shape_nemo_ar_wres_write_read2_i8g(const RadParam* p, int n_p, int operand,
+                                                      RadOpdDesc* out) {
+    const int64_t M   = pi(p, n_p, "M", 1);
+    const int64_t n   = pi(p, n_p, "n", 3072);
+    const int64_t ns  = pi(p, n_p, "streams", 3);
+    const int64_t grp = pi(p, n_p, "group", 256);
+    if (M <= 0 || n <= 0 || ns <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[15] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_BF16, M, ns * n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / grp),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / grp),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 15);
 }
