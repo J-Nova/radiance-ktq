@@ -245,7 +245,16 @@ bool parse_name(const char* s, Name* out) {
                              &at) == 2 &&
         at > 0 && s[at] == 0) {
         out->kind = Name::kMoE;
-        out->stacked = false;   /* ungated routed experts (Nemotron-H): single up_proj */
+        out->stacked = false;   /* ungated routed experts (Nemotron-H, NemoChonk): single up_proj */
+        out->part[0] = "up_proj";
+        out->part[1] = nullptr;
+        return out->layer >= 0 && out->expert >= 0;
+    }
+    if (at = -1, std::sscanf(s, "mtp.blk.%d.ffn_up_exps.%lld.weight%n", &out->layer, &out->expert,
+                             &at) == 2 &&
+        at > 0 && s[at] == 0) {
+        out->kind = Name::kMoE;
+        out->stacked = false;   /* MTP ungated routed experts (NemoChonk): mtp.blk.72.ffn_up_exps.E */
         out->part[0] = "up_proj";
         out->part[1] = nullptr;
         return out->layer >= 0 && out->expert >= 0;
@@ -253,6 +262,14 @@ bool parse_name(const char* s, Name* out) {
     if (at = -1, std::sscanf(s, "blk.%d.ffn_down_exps.%lld.weight%n", &out->layer, &out->expert,
                              &at) == 2 &&
         at > 0 && s[at] == 0) {
+        out->kind = Name::kMoE;
+        out->part[0] = "down_proj";
+        return out->layer >= 0 && out->expert >= 0;
+    }
+    if (at = -1, std::sscanf(s, "mtp.blk.%d.ffn_down_exps.%lld.weight%n", &out->layer, &out->expert,
+                             &at) == 2 &&
+        at > 0 && s[at] == 0) {
+        out->kind = Name::kMoE;
         out->part[0] = "down_proj";
         return out->layer >= 0 && out->expert >= 0;
     }
