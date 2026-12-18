@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
-// SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* ktqi_slot_test.cpp -- host unit test for KtqiSlotTable keying and rad_plugin_freed recycling. */
 #include "ktqi_slot_table.h"

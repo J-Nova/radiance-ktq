@@ -34,21 +34,27 @@ ASCII_ALLOWLIST = frozenset({
 })
 
 SOURCE_ASCII_EXTS = frozenset({
-    ".c", ".cc", ".cpp", ".go", ".h", ".hpp", ".hip",
+    ".c", ".cc", ".cpp", ".go", ".h", ".hpp", ".hip", ".in", ".inc",
     ".cmake", ".md", ".mod", ".py", ".recipe", ".sh", ".txt", ".yaml", ".yml",
 })
 SOURCE_ASCII_NAMES = frozenset({
-    "CMakeLists.txt", "Dockerfile", "Dockerfile.build", "Dockerfile.overlay", "LICENSE", "NOTICE",
+    "CMakeLists.txt", "Dockerfile", "LICENSE", "NOTICE",
 })
 
 SPDX_CODE_EXTS = frozenset({
-    ".c", ".cc", ".cpp", ".h", ".hpp", ".hip", ".py", ".sh", ".cmake",
+    ".c", ".cc", ".cpp", ".go", ".h", ".hpp", ".hip", ".in", ".inc", ".py", ".sh", ".cmake",
 })
 SPDX_CODE_NAMES = frozenset({
-    "CMakeLists.txt", "Dockerfile", "Dockerfile.build", "Dockerfile.overlay",
+    "CMakeLists.txt", "Dockerfile",
 })
-SPDX_LICENSE_RE = re.compile(r"SPDX-License-Identifier:\s*[A-Za-z0-9._+-]+")
-SPDX_COPYRIGHT_RE = re.compile(r"SPDX-FileCopyrightText:\s*\S+")
+SPDX_LICENSE_RE = re.compile(
+    r"SPDX-License-Identifier:\s*(?:Apache-2\.0|MIT)(?:\s+(?:AND|OR)\s+(?:Apache-2\.0|MIT))*\s*(?:\*/)?$",
+    re.MULTILINE,
+)
+SPDX_COPYRIGHT_RE = re.compile(
+    r"SPDX-FileCopyrightText:\s*Copyright\s+[0-9]{4}(?:-[0-9]{4})?\s+[A-Za-z0-9][^\r\n]*$",
+    re.MULTILINE,
+)
 
 PRIVACY_PATTERNS = (
     (re.compile(r"\bvm125\b", re.IGNORECASE), "internal host name"),
@@ -285,21 +291,30 @@ def check_legacy_names(paths: list[str], errors: list[str], root: str = ROOT) ->
                 errors.append(f"{r}:{lineno}: legacy name '{m.group(1)}' outside compatibility paths")
 
 
+def _is_dockerfile(base: str) -> bool:
+    return base == "Dockerfile" or base.startswith("Dockerfile.")
+
+
 def check_spdx_headers(paths: list[str], errors: list[str], root: str = ROOT) -> None:
     """Require SPDX-License-Identifier and SPDX-FileCopyrightText in top 15 lines of code files."""
     for p in paths:
         base = os.path.basename(p)
         ext = os.path.splitext(p)[1]
-        if ext not in SPDX_CODE_EXTS and base not in SPDX_CODE_NAMES and not p.endswith(".hip.h"):
+        if (
+            ext not in SPDX_CODE_EXTS
+            and base not in SPDX_CODE_NAMES
+            and not _is_dockerfile(base)
+            and not p.endswith(".hip.h")
+        ):
             continue
         with open(p, "r", encoding="utf-8", errors="replace") as fp:
             lines = fp.read().splitlines()[:15]
         head = "\n".join(lines)
         r = rel(p, root)
         if not SPDX_LICENSE_RE.search(head):
-            errors.append(f"{r}: missing SPDX-License-Identifier header in top 15 lines")
+            errors.append(f"{r}: missing or invalid SPDX-License-Identifier header in top 15 lines")
         if not SPDX_COPYRIGHT_RE.search(head):
-            errors.append(f"{r}: missing SPDX-FileCopyrightText header in top 15 lines")
+            errors.append(f"{r}: missing or invalid SPDX-FileCopyrightText header in top 15 lines")
 
 
 def check_scripts(root: str, errors: list[str]) -> None:
@@ -328,11 +343,14 @@ def run_lint(
     tracked = git_tracked_files(root)
     if tracked is not None:
         md_files = [p for p in tracked if p.endswith(".md")]
-        ascii_files = [
+        all_source_files = [
             p
             for p in tracked
-            if (os.path.splitext(p)[1] in SOURCE_ASCII_EXTS or os.path.basename(p) in SOURCE_ASCII_NAMES)
-            and rel(p, root) not in ASCII_ALLOWLIST
+            if (
+                os.path.splitext(p)[1] in SOURCE_ASCII_EXTS
+                or os.path.basename(p) in SOURCE_ASCII_NAMES
+                or _is_dockerfile(os.path.basename(p))
+            )
         ]
     else:
         md_files = collect([
@@ -345,12 +363,18 @@ def run_lint(
             "plugins/**/*.md",
             ".gitea/**/*.md",
         ], root)
-        ascii_files = sorted(
+        all_source_files = sorted(
             set(md_files)
             | set(collect([
                 "NOTICE",
+                "CMakeLists.txt",
+                "Dockerfile",
+                "Dockerfile.*",
+                "cmake/*.cmake",
+                "cmake/*.in",
                 "examples/**/*.yaml",
                 "examples/**/*.yml",
+                "examples/**/*.sh",
                 ".gitea/**/*.yml",
                 ".forgejo/workflows/*.yml",
                 "install.sh",
@@ -358,20 +382,27 @@ def run_lint(
                 "tools/*.py",
                 "tools/tests/*.py",
                 "common/**/*.[ch]",
+                "common/**/*.cc",
                 "common/**/*.cpp",
+                "common/**/*.hpp",
+                "common/**/*.hip",
+                "plugins/**/CMakeLists.txt",
                 "plugins/**/*.[ch]",
+                "plugins/**/*.cc",
                 "plugins/**/*.cpp",
+                "plugins/**/*.hpp",
                 "plugins/**/*.hip",
+                "plugins/**/*.inc",
             ], root))
         )
-        ascii_files = [p for p in ascii_files if rel(p, root) not in ASCII_ALLOWLIST]
+    ascii_files = [p for p in all_source_files if rel(p, root) not in ASCII_ALLOWLIST]
 
     anchor_cache: dict[str, set[str]] = {}
     for p in ascii_files:
         check_ascii_and_eol(p, errors, root)
     for p in md_files:
         check_markdown(p, errors, anchor_cache, root)
-    check_spdx_headers(ascii_files, errors, root)
+    check_spdx_headers(all_source_files, errors, root)
     check_scripts(root, errors)
     if privacy:
         check_privacy(ascii_files, errors, root)

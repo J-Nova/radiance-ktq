@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
-// SPDX-FileCopyrightText: Copyright 2026 Nunze
-// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/deepseek41/ds41_vision.h.
 /* DeepSeek-V4.1's vision tower: the ViT over one image and the aligner that maps its 3x3 cells
  * into the language model's width, BF16 at TP1 (the tower is ~0.9 GiB; it is replicated, not

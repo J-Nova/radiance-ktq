@@ -91,7 +91,7 @@ The routed-expert MoE rows (moe_ktq_gate_up / moe_ktq_down / moe_ktq_up,
 formerly moe_exl3_gate_up / moe_exl3_down) derive from radiance-exl3:
 - common/ktqimport/include/ktqi_moe_abi.h (op contract)
 - plugins/ktqi/moe_ref.c (host reference)
-- plugins/ktqi/ktqi_moe.hip.h and plugins/ktqi/moe.c (device rows)
+- plugins/ktqi/ktqi_moe.hip.h, plugins/ktqi/ktqr4d_common.hip.h, and plugins/ktqi/moe.c (device rows)
 - common/ktq_arch/rad_block_moe_q_ktq.h (declare_ktqi / issue_ktqi wiring)
 
 exllamav3
@@ -111,7 +111,8 @@ ggml (llama.cpp)
 Copyright (c) 2023-2026 The ggml authors
 Licensed under the MIT License (see LICENSES/MIT-ggml.txt).
 
-The GGUF block layout descriptions and I-quant lookup tables in
-plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp,
-lq_ggml_planes.h, lq_ggml_planes.cpp) derive from
-llama.cpp's ggml library via Radiance's libquant.
+The MIT-licensed GGUF block layout ports and I-quant lookup tables in
+plugins/deepseek41_ktq/ggml/ (lq_ggml_port.h, lq_ggml_tables.cpp) derive
+from llama.cpp's ggml library via Radiance's libquant; lq_ggml_planes.h
+and lq_ggml_planes.cpp (Apache-2.0) map those ggml block formats into
+Radiance affine planes.

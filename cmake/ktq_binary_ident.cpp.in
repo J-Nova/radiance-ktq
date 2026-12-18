@@ -5,7 +5,7 @@
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 __asm__(
     ".ident \"radiance-ktq:@_KTQ_IDENT_TARGET@ "
-    "(Radiance @KTQ_RADIANCE_VERSION@, ABI @KTQ_RADIANCE_ABI@, rev @_KTQ_IDENT_REV@) "
+    "(Radiance @_KTQ_IDENT_RAD_VER@, ABI @_KTQ_IDENT_RAD_ABI@, rev @_KTQ_IDENT_REV@) "
     "Copyright 2026 keptn42 and contributors (Apache-2.0) "
     "https://codeberg.org/keptn42/radiance-ktq\""
 );

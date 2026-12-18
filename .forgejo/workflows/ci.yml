@@ -158,6 +158,20 @@ jobs:
         run: |
           ctest --test-dir build-host -L host --output-on-failure -j"$(nproc)"
 
+      - name: Verify ELF .comment binary attribution
+        run: |
+          found=0
+          for so in build-host/radiance_home/*/*.so; do
+            [ -f "$so" ] || continue
+            found=$((found + 1))
+            readelf -p .comment "$so" | grep -q "radiance-ktq:" || {
+              echo "MISSING ELF .comment attribution in $so" >&2
+              exit 1
+            }
+          done
+          test "$found" -ge 10
+          echo "ELF .comment attribution verified on $found plugin(s)."
+
       - name: Validate OOT kernel op schemas against stock Radiance v2.10.1 via rad-schemas
         run: |
           cmake --build /tmp/radiance-cfg --target rad-schemas libref -j"$(nproc)"
@@ -239,6 +253,20 @@ jobs:
       - name: Run host CTests
         run: |
           ctest --test-dir build-host -L host --output-on-failure -j"$(nproc)"
+
+      - name: Verify ELF .comment binary attribution
+        run: |
+          found=0
+          for so in build-host/radiance_home/*/*.so; do
+            [ -f "$so" ] || continue
+            found=$((found + 1))
+            readelf -p .comment "$so" | grep -q "radiance-ktq:" || {
+              echo "MISSING ELF .comment attribution in $so" >&2
+              exit 1
+            }
+          done
+          test "$found" -ge 10
+          echo "ELF .comment attribution verified on $found plugin(s)."
 
       - name: Run isolated HIP=OFF per-plugin builds and host CTests
         run: |

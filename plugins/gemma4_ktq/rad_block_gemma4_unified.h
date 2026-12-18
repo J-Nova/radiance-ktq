@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
-// Derived from StillDeadcode/radiance arch/gemma4_bf16 (v2.9.0), modified for KTQ.
+// Derived from StillDeadcode/radiance arch/gemma4_bf16 (v2.9.0).
 /* rad_block_gemma4_unified.h -- the media embedders of Gemma 4 12B ("unified", transformers'
  * Gemma4UnifiedVisionEmbedder and the audio Gemma4UnifiedMultimodalEmbedder), served by gemma4_bf16.
  * Neither has an encoder: the language model sees each patch or audio frame after a few norms and
