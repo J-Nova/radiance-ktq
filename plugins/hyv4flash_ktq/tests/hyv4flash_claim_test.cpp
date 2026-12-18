@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* hyv4flash_claim_test.cpp -- verify ABI 48 claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>

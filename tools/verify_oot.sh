@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # verify_oot.sh -- verify full and per-plugin standalone OOT builds against an installed
 # Radiance ABI 51 SDK prefix, run all host tests, and verify plugin loading with rad-info.
 set -euo pipefail

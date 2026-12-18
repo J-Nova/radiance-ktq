@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_wres_fused.hip -- Fused Wide-Residual read + RMSNorm + 128-wide FWHT + int8 quant kernels
  * for NemoChonk (gfx1201):
  *   1. wres_read_norm_had_quant_i8g: replaces wres_read + rmsnorm_had_quant_i8g (44 plain reads/step)

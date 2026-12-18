@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Code000
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_hc_bf16.hip -- chained 100% lossless BF16 HyperConn decode/verify engine (M <= 64) for
 // libr4d_qwen4moe.
 //

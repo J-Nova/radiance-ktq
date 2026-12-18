@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """create_draft_release.py -- Modus-1/2 safe Draft-only Codeberg release stager.
 
 Safety invariants (strict):

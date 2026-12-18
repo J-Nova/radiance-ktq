@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
+// SPDX-FileCopyrightText: Copyright 2026 Sergey7210
 /* libr4d_qwen4moe_gpu_test.hip -- RDNA 4 device tests for libr4d_qwen4moe.so.
  *
  * Usage: libr4d_qwen4moe_gpu_test /path/to/libr4d_qwen4moe.so

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_common.h -- shared RDNA 4 (gfx1201) device helpers for libr4d_bailing. */
 #pragma once
 

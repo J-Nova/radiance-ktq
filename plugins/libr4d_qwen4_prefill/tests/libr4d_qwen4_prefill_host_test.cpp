@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_qwen4_prefill_host_test.cpp -- host unit tests for libr4d_qwen4_prefill schema,
  * kernel row, priority, constraints, and shape hook. */
 #include "r4d_plugin.h"

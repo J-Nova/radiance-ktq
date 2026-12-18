@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # run_pp2xtp2.sh -- one-command bare-metal launcher for experimental PP2xTP2 serving.
 #
 # Takes ONE unified model YAML, renders Stage 0 (port 8080) and Stage 1 (port 8081)

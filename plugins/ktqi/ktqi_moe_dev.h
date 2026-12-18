@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Deadcode, Hero422, keptn42, and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42
+ * SPDX-FileCopyrightText: Copyright 2026 rkcth
+ * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
 /* ktqi_moe_dev.h -- what the routed-expert ops' host side (moe.c) hands their device side (ktqi_moe.hip.h): the GEMM's
  * argument block (ktqi_dev.h: the class records are the expert TABLES here) and the unit table. By value (< 512 B). */

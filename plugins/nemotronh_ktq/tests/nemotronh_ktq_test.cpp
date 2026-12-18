@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* nemotronh_ktq_test.cpp -- host unit test for nemotronh_ktq (Nemotron-H 74B-A9B KTQ). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

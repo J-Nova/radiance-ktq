@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for tools/pp2_proxy.py (health, /v1/models, non-streaming and SSE dual-stage fan-out)."""
 
 from __future__ import annotations

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Code000, Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Code000
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
 // The rotary's angle, for the kernels that turn a pair: `rope` and `rope_rows` (r4d_model_bf16.hip)
 // launch the rotation, mla_row_norm_rope_store turns the row it writes, and mla_attn_paged_sink /

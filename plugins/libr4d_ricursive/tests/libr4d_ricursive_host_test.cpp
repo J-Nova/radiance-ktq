@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 /* libr4d_ricursive_host_test.cpp -- host unit tests for libr4d_ricursive schemas, rows,
  * shape hooks, and FP32 reference arithmetic (builds and runs without ROCm). */
 #include "r4d_args.h"

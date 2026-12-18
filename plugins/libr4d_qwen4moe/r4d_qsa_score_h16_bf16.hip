@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Code000
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_qsa_score_h16_bf16.hip -- QSA indexer block score for 9..16 query heads on RDNA4 (gfx12xx).
 //
 // Stock Radiance v2.6.0 libr4d's qsa_score_bf16 caps `heads` at 8 (kMaxH = 8). Qwen4 dense

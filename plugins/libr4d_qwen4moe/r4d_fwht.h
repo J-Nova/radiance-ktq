@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode and the radiance contributors; OOT adaptations Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_fwht.h -- wave-local fast Walsh-Hadamard transform in registers, no LDS and no barrier.
 //
 // Mapping: one wave32 holds a HAD-wide block with VPL = HAD / 32 contiguous values per lane,

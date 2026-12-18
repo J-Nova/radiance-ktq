@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 Nunze
 # radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.10.1 (plugin ABI 51).
 #
 # Builds against an installed Radiance v2.10.1 SDK prefix without access to the engine source tree:

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 The ggml authors
+// Derived from StillDeadcode/radiance quant/libquant/lq_ggml_planes.cpp.
 /* lq_ggml_planes.cpp -- llama.cpp's block formats as affine planes (lq_ggml_planes.h).
  *
  * Each type's planes, in order. [R x C] is a TILED plane's block, {R x C} a TABLE's extents, * a

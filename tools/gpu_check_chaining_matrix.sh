@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # gpu_check_chaining_matrix.sh -- parameterized RDNA 4 GPU host ABI 48 chaining matrix check
 # (ctest -L gpu + c1/c8 decode A/B and greedy exactness across models/arches).
 set -euo pipefail

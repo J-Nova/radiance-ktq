@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # Dockerfile.overlay -- build a drop-in runtime overlay image on top of stock
 # stilldeadcode/radiance:2.10.1 using a prebuilt release tarball or a locally
 # built OOT plugin directory.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 hazyumps
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for libr4d_nemochonk fused wide-resid.
 /* rad_block_wide_resid.h -- NemoChonk's wide ("shortcut") residual: three copies of the hidden
  * state in one packed row, read through learned per-stream gains and written back with retention
  * (nemochonk-ref spec/skeleton.md sec.3; vLLM's mistral_large5 wide_residual.py is the reference).

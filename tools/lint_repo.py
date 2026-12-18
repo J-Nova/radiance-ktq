@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Maintainer and CI linter for Markdown docs, heading anchors, source ASCII hygiene, and scripts.
 
 Zero external dependencies. Collects tracked files via git ls-files (with glob fallback).
@@ -40,6 +40,15 @@ SOURCE_ASCII_EXTS = frozenset({
 SOURCE_ASCII_NAMES = frozenset({
     "CMakeLists.txt", "Dockerfile", "Dockerfile.build", "Dockerfile.overlay", "LICENSE", "NOTICE",
 })
+
+SPDX_CODE_EXTS = frozenset({
+    ".c", ".cc", ".cpp", ".h", ".hpp", ".hip", ".py", ".sh", ".cmake",
+})
+SPDX_CODE_NAMES = frozenset({
+    "CMakeLists.txt", "Dockerfile", "Dockerfile.build", "Dockerfile.overlay",
+})
+SPDX_LICENSE_RE = re.compile(r"SPDX-License-Identifier:\s*[A-Za-z0-9._+-]+")
+SPDX_COPYRIGHT_RE = re.compile(r"SPDX-FileCopyrightText:\s*\S+")
 
 PRIVACY_PATTERNS = (
     (re.compile(r"\bvm125\b", re.IGNORECASE), "internal host name"),
@@ -276,6 +285,23 @@ def check_legacy_names(paths: list[str], errors: list[str], root: str = ROOT) ->
                 errors.append(f"{r}:{lineno}: legacy name '{m.group(1)}' outside compatibility paths")
 
 
+def check_spdx_headers(paths: list[str], errors: list[str], root: str = ROOT) -> None:
+    """Require SPDX-License-Identifier and SPDX-FileCopyrightText in top 15 lines of code files."""
+    for p in paths:
+        base = os.path.basename(p)
+        ext = os.path.splitext(p)[1]
+        if ext not in SPDX_CODE_EXTS and base not in SPDX_CODE_NAMES and not p.endswith(".hip.h"):
+            continue
+        with open(p, "r", encoding="utf-8", errors="replace") as fp:
+            lines = fp.read().splitlines()[:15]
+        head = "\n".join(lines)
+        r = rel(p, root)
+        if not SPDX_LICENSE_RE.search(head):
+            errors.append(f"{r}: missing SPDX-License-Identifier header in top 15 lines")
+        if not SPDX_COPYRIGHT_RE.search(head):
+            errors.append(f"{r}: missing SPDX-FileCopyrightText header in top 15 lines")
+
+
 def check_scripts(root: str, errors: list[str]) -> None:
     sh_files = collect(["install.sh", "tools/*.sh"], root)
     for p in sh_files:
@@ -345,6 +371,7 @@ def run_lint(
         check_ascii_and_eol(p, errors, root)
     for p in md_files:
         check_markdown(p, errors, anchor_cache, root)
+    check_spdx_headers(ascii_files, errors, root)
     check_scripts(root, errors)
     if privacy:
         check_privacy(ascii_files, errors, root)

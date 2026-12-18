@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Engine-neutral /v1/systemone and /v1/decisions proxy for Nemotron-3.5-Decision-8B.
 
 Translates structured decision requests (`choice`, `noul`, `score`) into single-pass

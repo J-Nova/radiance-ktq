@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Hero422, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # plugins/ktquant/CMakeLists.txt -- KTQ quantiser importer plugin (host only, ABI 50).
 
 find_library(KTQQUANT_LIBM m)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_ar_wres_write.hip -- TP2 exact-wire (wire=0) chained 100% lossless BF16 Wide-Residual
  * all-reduce + write fusion for NemoChonk (gfx1201):
  *   ar_wres_write: reduces partial `u` across 2 ranks (P2P word-handshake or host-mailbox),

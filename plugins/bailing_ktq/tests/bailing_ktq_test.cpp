@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* bailing_ktq_test.cpp -- host unit test for bailing_ktq (Ling-3.0 / LingSante KTQ). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

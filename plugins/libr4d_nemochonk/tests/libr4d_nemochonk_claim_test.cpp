@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_nemochonk_claim_test.cpp -- verify ABI 51 kernel plugin exports and KFD topology check. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for tools/radisa_audit_oot.py (ELF extraction, dedup, parallel exec, cache)."""
 
 from __future__ import annotations

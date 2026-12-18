@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, Dylan Johnston, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Dylan Johnston
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 Nunze
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 // Derived from StillDeadcode/radiance arch/common/rad_block_moe_q.h (v2.10.1) and Dyluhn/radiance-exl3, modified for KTQ.
 /* rad_block_moe_q_ktq.h -- the MoE block of this branch's core (arch/common/rad_block_moe_q.h,
  * MoeQ), carried in the plugin as MoeQKTQ.

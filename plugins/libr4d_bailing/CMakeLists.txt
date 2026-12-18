@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_bailing -- RDNA 4 (gfx1201) OOT delta kernel plugin for Bailing / Ling models.
 #
 # Built in radiance-ktq, or standalone against an installed Radiance ABI 51 SDK:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 Deadcode, keptn42, and the radiance contributors
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 rkcth
 # libr4d_ricursive -- minimal RDNA4 (gfx12xx) kernel library for Ricursive models.
 #
 # Built in radiance-ktq, or standalone against an installed Radiance ABI 51 SDK:

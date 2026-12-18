@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// Derived from StillDeadcode/radiance arch/deepseek41/rad_deepseek41_chat.h.
 /* rad_deepseek41_chat.h -- DeepSeek-V4.1's reply format (reasoning and DSML tool calls) as data.
  *
  * The model's own encoder (encoding/encoding.py in the checkpoint) writes an assistant turn as

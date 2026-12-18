@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 rkcth
 /* libr4d_ricursive_gpu_test.hip -- RDNA 4 device tests and microbench for libr4d_ricursive.so.
  *
  * Usage: libr4d_ricursive_gpu_test /path/to/libr4d_ricursive.so [--bench]

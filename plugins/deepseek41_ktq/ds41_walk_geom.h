@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// Derived from StillDeadcode/radiance arch/deepseek41/ds41_walk_geom.h.
 /* ds41_walk_geom.h -- the planes and gather of deepseek41's full-vocabulary DSpark walk (dspark-walk;
  * dsp_declare / dsp_query), one definition the plugin and its test share (tests/r4d_emu/test_ds41walk.cpp
  * holds the issued gather to libr4d's all-gather admission, r4d_ar_gather_admit.h, at every sequence count

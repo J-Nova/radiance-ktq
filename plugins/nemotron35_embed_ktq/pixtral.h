@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // Derived from StillDeadcode/radiance (arch/nemotron35_embed/pixtral.h).
 // Nemotron 3.5 Pixtral vision tower and Mistral3 multimodal projector, BF16 at TP1.
 #pragma once

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Deadcode, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* gemma4_ktq_test.cpp -- the declared graph of the gemma4_ktq architecture plugin, with the fakes of
  * tests/arch_fakes.h (no GPU, no model file): an KTQ container's trunk linears become ktqi_dense ops,
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* libr4d_qwen4moe_host_test.cpp -- host unit tests for libr4d_qwen4moe schemas, kernel rows,
  * priorities, chaining/collective/concurrency flags, and shape hooks (builds without ROCm). */
 #include "r4d_plugin.h"

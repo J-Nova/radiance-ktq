@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* nemotron35_embed_ktq_test.cpp -- host unit tests for nemotron35_embed_ktq (Nemotron-3.5-Embed/Rerank KTQ). */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

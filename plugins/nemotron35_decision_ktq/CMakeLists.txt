@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # plugins/nemotron35_decision_ktq/CMakeLists.txt -- Nemotron-3.5-Decision-8B (ministral3) KTQ plugin (ABI 51).
 
 rad_add_plugin(nemotron35_decision_ktq architectures

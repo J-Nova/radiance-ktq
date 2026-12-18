@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # release_oot.sh -- end-to-end OOT release verification, packaging, smoke testing, and notes draft.
 #
 # Orchestrates:

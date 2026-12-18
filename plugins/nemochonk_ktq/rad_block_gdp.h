@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 hazyumps
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
 /* rad_block_gdp.h -- NemoChonk's `M` mixer: the gated DeltaProduct (GDP) linear attention, over
  * LinearQ projections. One per `M` sublayer (32 in NemoChonk-Nano-95B-A7B-Preview).
  *

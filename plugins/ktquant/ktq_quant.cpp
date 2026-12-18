@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 Hero422, keptn42, and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Hero422
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance quant/ and Hero422/rad-exl3-mix, modified for KTQ.
 /* ktq_quant.cpp -- the `ktqi` quantiser: IMPORTS KTQ trellises (any rate m / 16 in 1/8 steps,
  * codebook mad) from one exllamav3-layout level directory (src=DIR) into the ktqi encoding

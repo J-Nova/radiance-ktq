@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_hy4flash_gpu_test.hip -- RDNA 4 device tests for libr4d_hy4flash.so delta kernels.
  *
  * Usage: libr4d_hy4flash_gpu_test /path/to/libr4d_hy4flash.so

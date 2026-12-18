@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright 2026 Hero422, keptn42, and the radiance contributors */
+ * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+ * SPDX-FileCopyrightText: Copyright 2026 Hero422
+ * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
 /* ktqi_abi.h -- the interface of KTQ's dense linear, `ktqi_dense`: its schema, its operand positions, the
  * weight planes it reads (include/ktqi_encoding.h), and one parse of its geometry. Header-only C.
  *

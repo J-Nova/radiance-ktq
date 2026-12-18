@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42 and contributors
+// SPDX-FileCopyrightText: Copyright 2026 Nunze
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* deepseek41_ktq_test.cpp -- synthetic world=8 host unit test for deepseek41_ktq (ABI 50):
  * verifies probe(), declare(), and step() with 4-class _mod4 KTQ ETP, native mxfp4a8 DSpark,
  * L.e_gather RAD_RANGE arena-lending declaration, and RAD_OP_OPT optional fusion fallback. */

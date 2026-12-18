@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_shapes.cpp -- operand shape descriptions for libr4d_nemochonk (pure host C++). */
 
 #include "r4d_plugin.h"

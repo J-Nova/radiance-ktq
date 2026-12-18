@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_qwen4_prefill -- RDNA4 (gfx12xx) Qwen4 prefill accelerator kernels (ABI 51).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")

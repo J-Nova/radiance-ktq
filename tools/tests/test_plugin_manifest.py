@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for generate_plugin_manifest.py and release manifest integration."""
 
 from __future__ import annotations

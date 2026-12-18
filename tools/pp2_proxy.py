@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """pp2_proxy.py -- dual-stage OpenAI-compatible HTTP proxy for experimental PP2xTP2 serving.
 
 Forwards every inference POST request concurrently to Stage 0 (0/2) and Stage 1 (1/2),

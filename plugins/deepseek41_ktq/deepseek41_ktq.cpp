@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 Nunze
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// Derived from StillDeadcode/radiance arch/deepseek41, adapted for KTQ and hybrid MXFP4.
 /* deepseek41 -- DeepSeek-V4.1 (GGUF `general.architecture: deepseek41`, the layout llama.cpp's
  * converter writes): `hc` hyper-connection residual streams over latent attention layers that
  * attend a sliding window of raw keys plus, past the first layers, a two-level sparse top-k of

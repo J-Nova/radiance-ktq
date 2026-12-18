@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // r4d_dflash_conv_fused.hip -- chained lossless DFlash2 4-tap fused conv + FP8 quant on RDNA4 (gfx12xx).
 //
 // Bit-exact fusion for DFlash2 query passes (taps=4, group_size=16):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """CPU unit tests for tools/verify_oot.sh (--skip-isolated, ccache auto-detection, JOBS)."""
 
 import os

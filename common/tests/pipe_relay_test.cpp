@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42 and contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG

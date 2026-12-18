@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_attn_qsa_pair_i8.hip -- Zero-LDS multi-row sparse QSA attention with fused sigmoid
  * output gate, 128-wide FWHT, and symmetric int8 quantization (attn_paged_gate_had_quant) for
  * RDNA 4 (gfx1201): head_dim=256, gqa in {4, 8}, block_size=4, q_len=1, kv_dtype=i8, group=128.

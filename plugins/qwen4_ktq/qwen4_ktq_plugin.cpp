@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* qwen4_ktq_plugin.cpp -- multi-claim ABI 48 architecture plugin for Qwen4-Exp (`qwen4exp`),
  * Qwen4-MoE (`qwen4moe`), and Qwen4 dense (`qwen4`) KTQ containers.
  *

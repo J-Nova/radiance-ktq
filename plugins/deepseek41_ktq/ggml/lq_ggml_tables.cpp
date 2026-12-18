@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 The ggml authors
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 /* lq_ggml_tables.cpp -- the value tables of llama.cpp's I-quants: the sign and mask bytes, the
  * IQ2/IQ3 lattice grids, the IQ1 grid and the IQ4 non-linear levels. See lq_ggml_port.h.
  *

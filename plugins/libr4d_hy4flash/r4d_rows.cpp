@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas.
  *
  * Stock Radiance v2.9.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash

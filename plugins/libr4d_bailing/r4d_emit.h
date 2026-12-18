@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 keptn42
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* r4d_emit.h -- typed HIP kernel launch wrapper for libr4d_bailing. */
 #ifndef R4D_BAILING_EMIT_H
 #define R4D_BAILING_EMIT_H

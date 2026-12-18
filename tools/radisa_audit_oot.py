@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# Copyright 2026 keptn42
+# SPDX-FileCopyrightText: Copyright 2026 keptn42
 """radisa_audit_oot.py -- parallel RDNA 4 (gfx1201) binary ISA audit for OOT kernel plugins.
 
 Extracts embedded EM_AMDGPU (e_machine == 224) ELF code objects from built .so / .hip.o / .o
