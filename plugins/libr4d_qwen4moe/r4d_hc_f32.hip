@@ -1411,7 +1411,7 @@ __device__ __forceinline__ void hc_f32_up_mix_tiled_body(
                 bf16x2_rne(sum_x[rr][0] * inv_hc, sum_x[rr][1] * inv_hc),
                 bf16x2_rne(sum_x[rr][2] * inv_hc, sum_x[rr][3] * inv_hc));
             *(uint2*)(x + r * xrow + i0 + col_base) = xpk;
-            if (q) *(uint2*)(&u.sx[row_base + rr][col_base]) = xpk;
+            if (q || rq) *(uint2*)(&u.sx[row_base + rr][col_base]) = xpk;
         } else {
 #pragma unroll
             for (int cc = 0; cc < 4; ++cc) {

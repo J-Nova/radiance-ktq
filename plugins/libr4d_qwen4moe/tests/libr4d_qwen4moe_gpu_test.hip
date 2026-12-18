@@ -2141,6 +2141,7 @@ void run_hc_read_f32_case(const RadKernelInfo* k_read, const char* tag,
     DevBuf<float>    d_rs0((size_t)M * std::max(ng, 1)), d_rs1((size_t)M * std::max(ng, 1));
     DevBuf<uint8_t>  d_sc((size_t)sb);
 
+    bool rotated_ok = true;
     for (int ch : { 0, 1 }) {
         RadTensor ts[11] = {
             mk_t(d_h.ptr, RAD_F32, { M, hn }),
@@ -2166,6 +2167,33 @@ void run_hc_read_f32_case(const RadKernelInfo* k_read, const char* tag,
             std::fprintf(stderr, "FAIL [%s ch=%d]: hc_read_f32 launch failed\n", tag, ch);
             ++g_fails;
             return;
+        }
+        if (group && rotate) {
+            // The rotated int8 trunk requests rq/rs without q/qs. Dropping the
+            // plain outputs must not change the rotated codes or their scales.
+            DevBuf<uint16_t> x_only((size_t)M * n);
+            DevBuf<float> i_only((size_t)M * hc);
+            DevBuf<int8_t> rq_only((size_t)M * n);
+            DevBuf<float> rs_only((size_t)M * ng);
+            ts[5] = mk_t(x_only.ptr, RAD_BF16, { M, n });
+            if (inject) ts[6] = mk_t(i_only.ptr, RAD_F32, { M, hc });
+            ts[7] = ts[8] = mk_none();
+            ts[9] = mk_t(rq_only.ptr, RAD_I8, { M, n });
+            ts[10] = mk_t(rs_only.ptr, RAD_F32, { M, ng });
+            if (k_read->launch(&a, nullptr) != RAD_OK) {
+                std::fprintf(stderr, "FAIL [%s ch=%d]: rq-only launch failed\n", tag, ch);
+                ++g_fails;
+                return;
+            }
+            const auto rq_ref = (ch ? d_rq1 : d_rq0).to_host();
+            const auto rs_ref = (ch ? d_rs1 : d_rs0).to_host();
+            const bool codes_ok = rq_only.to_host() == rq_ref;
+            const bool scales_ok = rs_only.to_host() == rs_ref;
+            if (!codes_ok || !scales_ok) {
+                std::fprintf(stderr, "FAIL [%s ch=%d]: rq-only codes_equal=%d scales_equal=%d\n",
+                             tag, ch, (int)codes_ok, (int)scales_ok);
+                rotated_ok = false;
+            }
         }
     }
     HIPCHECK(hipDeviceSynchronize());
@@ -2201,6 +2229,7 @@ void run_hc_read_f32_case(const RadKernelInfo* k_read, const char* tag,
             ch_ok = ch_ok && (rq0 == rq1) && (rs0 == rs1);
         }
     }
+    if (!rotated_ok) { ++g_fails; return; }
     if (!ch_ok || dx > 1.5e-2f || di > 1e-4f) {
         std::fprintf(stderr, "FAIL [%s]: dx=%g di=%g ch_ok=%d\n", tag, dx, di, (int)ch_ok);
         ++g_fails;
@@ -3180,6 +3209,10 @@ int main(int argc, char** argv) {
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M7_n2560_lr320_g",       7, 2560, 4, 320, 1,   0, 0);
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M8_n2560_lr320_g",       8, 2560, 4, 320, 1,   0, 0);
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M4_n128_fast_a",         4,  128, 4, 256, 1,   0, 0);
+        // m464 dimensions at the fast/tiled boundary and for the 35-token reproducer.
+        run_hc_read_f32_case(k_hcr_f, "hcr_f32_M8_n2048_i8_rot",   8, 2048, 4, 256, 1, 128, 1);
+        run_hc_read_f32_case(k_hcr_f, "hcr_f32_M9_n2048_i8_rot",   9, 2048, 4, 256, 1, 128, 1);
+        run_hc_read_f32_case(k_hcr_f, "hcr_f32_M35_n2048_i8_rot", 35, 2048, 4, 256, 1, 128, 1);
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M16_n2048_i8_rot",      16, 2048, 4, 320, 1, 128, 1);
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M32_n2048_noinj",       32, 2048, 4, 256, 0,   0, 0);
         run_hc_read_f32_case(k_hcr_f, "hcr_f32_M37_n2048_lr300_tail",  37, 2048, 4, 300, 1, 128, 1);
