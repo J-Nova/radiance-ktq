@@ -1503,14 +1503,16 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
     lds_barrier();
   }
   unsigned wb[2][2][NW];   // the codes of the next two k-steps (BUFS >= 1: carried across column tiles and blocks)
+  constexpr bool USE_SVH_EARLY = !(SSUH && MATS == 2 && MT >= 4 && R::NW > 2);
   if constexpr (BUFS >= 1) {
     loadw(0, 0, wb[0]);
     loadw(1, 0, wb[1]);
   }
   // The epilogue's svh, once a unit and under the K loop (KTQR4D_SVH_EARLY's form) instead of a global round trip
-  // behind the reduction barrier of every tile of the unit.
-  v8h svp[epi_opw<NPW, MATS>()][MATS];
-  svh_early<NPW, MATS>(w, w_loc, lane, cb_my, svp);
+  // behind the reduction barrier of every tile of the unit. Dropped on SSUH NW>2 (K5.375..K7.875) to free 8 VGPRs
+  // and keep 6 waves/EU occupancy with 0 spills.
+  v8h svp[USE_SVH_EARLY ? epi_opw<NPW, MATS>() : 1][MATS];
+  if constexpr (USE_SVH_EARLY) svh_early<NPW, MATS>(w, w_loc, lane, cb_my, svp);
   for (int kb = 0; kb < nkb; kb++) {
     const int buf = (BUFS == 2) ? (kb & 1) : 0;
     if constexpr (BUFS == 0) {
@@ -1621,9 +1623,17 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
       const bool in_run = row < r1;
       const int slot = in_run ? sorted[row] : -1;
       const bool live = in_run && slot >= 0;
-      epilogue_block<NPW, MATS, true, false, true, RELU2, (MT > 1), ACC_OUT>(
-          p, w, out[t], w_loc, 0, lane, cb_my, row, in_run, live, epi_lds, svp, 0,
-          ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot);
+      if (t + 1 < MT) {
+        epilogue_block<NPW, MATS, USE_SVH_EARLY, false, true, RELU2, true, ACC_OUT>(
+            p, w, out[t], w_loc, 0, lane, cb_my, row, in_run, live, epi_lds,
+            USE_SVH_EARLY ? svp : nullptr, 0,
+            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot);
+      } else {
+        epilogue_block<NPW, MATS, USE_SVH_EARLY, false, true, RELU2, false, ACC_OUT>(
+            p, w, out[t], w_loc, 0, lane, cb_my, row, in_run, live, epi_lds,
+            USE_SVH_EARLY ? svp : nullptr, 0,
+            ew, ew_pitch, ew_f32, acc_i32, ovf, inv_k, M_tok, slot);
+      }
     }
   }
 }
@@ -1718,8 +1728,8 @@ static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float*
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, class CH = R4dUnchained, int DNG = 1,
           bool ACC_OUT = false, int CBG = 1, bool SSUH = false>
 __global__ void __launch_bounds__(8 * MATS * CBG / NPW * WAVE32)
-__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1 && (!SSUH || (MT >= 4 && R::NW > 2))) ? 4 : 6,
-                                   (MATS == 2 && MT > 1 && (!SSUH || (MT >= 4 && R::NW > 2))) ? 4 : 6)))
+__attribute__((amdgpu_waves_per_eu((MATS == 2 && MT > 1 && !SSUH) ? 4 : 6,
+                                   (MATS == 2 && MT > 1 && !SSUH) ? 4 : 6)))
 ktqi_moe_i8_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_wait();
   int bx = (int)blockIdx.x;
