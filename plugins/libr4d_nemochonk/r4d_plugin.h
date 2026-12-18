@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
+/* r4d_plugin.h -- declarations shared between libr4d_nemochonk host and HIP units (ABI 51). */
+#ifndef R4D_NEMOCHONK_PLUGIN_H
+#define R4D_NEMOCHONK_PLUGIN_H
+
+#include "r4d_args.h"
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    /* Outranks stock libr4d R4D_PRIO_ONLY / attention rows cleanly when loaded. */
+    R4D_PRIO_NEMOCHONK = 250,
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Phase 3A: RDNA 4 prefill accelerators (M >= 65; M <= 64 stays on stock chained libr4d). */
+int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_mqa_sparse_h256(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Phase 3B: Level-2 chained NemoChonk fused decode/prefill kernels. */
+int r4d_rad_nemo_gdp_post_had_quant_i8g(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_gdp_post_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_wres_read_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+int r4d_shape_nemo_wres_read2_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void r4d_rad_nemo_ar_wres_write_fini(void* inst);
+int  r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_fini(void* inst);
+int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* KFD gfx12 topology gate. */
+int r4d_nemochonk_check_kfd_topology(const char* root);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* R4D_NEMOCHONK_PLUGIN_H */

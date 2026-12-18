@@ -36,11 +36,14 @@
 #ifndef RAD_BLOCK_ML5_MTP_H
 #define RAD_BLOCK_ML5_MTP_H
 
+#include <arch/rad_draft_head.h>
 #include <arch/rad_linear.h>
 #include <rad_spechub.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace rad {
 namespace arch {
@@ -53,6 +56,8 @@ struct Ml5Mtp {
         rad_buf    final_hidden = 0, logits = 0, branch = 0;
         rad_weight token = 0, head = 0;
         ActQ       act{}, route{};
+        const char* lm_ckpt = nullptr; /* checkpoint lm_head name ("output.weight") for U2 draft head */
+        uint32_t    head_dtype = RAD_BF16;
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
     };
@@ -66,13 +71,18 @@ struct Ml5Mtp {
     int     layer = 72;
     int64_t E = 3072;
     bool    head_sharded = false;
-    rad_buf hidden = 0, embedding = 0, concat = 0, x0 = 0, r1 = 0, tmp = 0, out = 0;
+    bool    q2 = false;
+    DraftHeadQ2 dhead{};
+    LinearQ eh_lin{};
+    ActQ    eh_act{};
+    rad_buf hidden = 0, embedding = 0, concat = 0, x0 = 0, r1 = 0, tmp = 0;
+    rad_buf dq = 0, ds = 0, dsum = 0, dlog = 0;
     rad_buf didx = 0, dval = 0, dpairs = 0, dgath = 0;
     rad_buf couple_draws = 0, couple_state = 0;
-    rad_weight en = 0, hn = 0, eh = 0, an = 0, fn = 0, sn = 0, norm = 0;
-    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh = 0;
+    rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
+    rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
-    rad_op op_final = 0, op_norm = 0, op_copy = 0, op_head = 0;
+    rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
     rad_op op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
     rad_op op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     NormQuantPair attn_nq{}, ffn_nq{}, route_nq{};
@@ -110,8 +120,7 @@ struct Ml5Mtp {
         x0 = decl_b(b, nm.f("x0"), RAD_BF16, { T, E });
         r1 = decl_b(b, nm.f("r1"), RAD_BF16, { T, E });
         tmp = decl_b(b, nm.f("rows"), RAD_BF16, { T, E });
-        out = decl_b(b, nm.f("final"), RAD_BF16, { T, E });
-        if (!hidden || !embedding || !concat || !x0 || !r1 || !tmp || !out) return RAD_E_INVAL;
+        if (!hidden || !embedding || !concat || !x0 || !r1 || !tmp) return RAD_E_INVAL;
         const auto grp = grp_layer(layer);
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -129,9 +138,7 @@ struct Ml5Mtp {
         std::snprintf(bare, sizeof bare, "blk.%d.route_norm.weight", layer);
         sn = gain(bare, nm.ckpt("%s.shortcut_moe_pre_norm.weight", kPre));
         RAD_ARCH_TRY(map_eh(b));
-        eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
-                    RAD_SHARD_NONE, grp);
-        if (!en || !hn || !norm || !an || !fn || !sn || !eh) return RAD_E_INVAL;
+        if (!en || !hn || !norm || !an || !fn || !sn) return RAD_E_INVAL;
 
         op_prev = rw(b, RAD_OP(b, "gather_rows",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -158,12 +165,37 @@ struct Ml5Mtp {
         }
         op_en = rmsnorm(b, en, embedding, concat);
         op_hn = rmsnorm(b, hn, hidden, concat);
-        op_eh = rw(b, RAD_OP(b, "gemm_nt",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", E), RAD_INT("K", 2 * E),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(eh)),
-                   { concat }, { x0 });
-        if (!op_prev || !op_embed || !op_en || !op_hn || !op_eh) return RAD_E_INVAL;
+        if (!op_prev || !op_embed || !op_en || !op_hn) return RAD_E_INVAL;
+
+        /* mtp_linear (eh_proj.weight) supports plain bf16 (legacy containers) and rotated int8
+         * (iq8r / i8a8h) seamlessly via LinearQ. */
+        eh_act = {};
+        eh_act.x = concat;
+        eh_lin = {};
+        eh_lin.mapped = true;
+        op_eh_q = 0;
+        RadEncoding eh_enc{};
+        if (weight_enc(b, nm.f("eh_proj.weight"), &eh_enc)) {
+            const bool eh_w8h = linear_is_w8h(eh_enc) || linear_is_wnh(eh_enc);
+            const bool eh_w8  = linear_is_w8(eh_enc);
+            if (eh_w8h || eh_w8) {
+                const int64_t g8 = linear_w8h_group(eh_enc);
+                eh_act.q8 = decl_b(b, nm.f("eh_q8"), RAD_I8, { T, 2 * E });
+                eh_act.s8 = decl_b(b, nm.f("eh_s8"), RAD_F32, { T, (2 * E) / g8 });
+                if (!eh_act.q8 || !eh_act.s8) return RAD_E_INVAL;
+                eh_act.g8 = g8;
+                eh_act.q8_fed = true;
+                eh_act.q8_rot = eh_w8h;
+                op_eh_q = rw(b, RAD_OP(b, eh_w8h ? "had_quant_act_i8g" : "quant_act_i8g",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", 2 * E),
+                                                  RAD_INT("group", g8), RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS),
+                             { concat }, { eh_act.q8, eh_act.s8 });
+                if (!op_eh_q) return RAD_E_INVAL;
+            }
+        }
+        RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
+                                    { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
         return attn_nq.declare(b, g, an, x0, w.act, E);
     }
 
@@ -181,20 +213,144 @@ struct Ml5Mtp {
         return route_nq.declare(b, g, sn, x0, w.route, E);
     }
 
-    /* After the MoE (which wrote routed + shared into `w.branch`): the final add and norm, the
-     * output kept as the next round's hidden, the logits, and the drafter's declaration. */
+    /* After the MoE (which wrote routed + shared into `w.branch`): the final add and norm
+     * (fused add_rmsnorm directly into `hidden` when available, eliminating the tmp/out/copy
+     * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
+     * mtp.draft_head.weight is present), and the drafter's declaration. */
     int declare_head(RadBuilder* b) {
         const int64_t T = g.max_tok;
-        op_final = add(b, T, w.branch, r1, tmp);
-        op_norm = rmsnorm(b, norm, tmp, out);
-        op_copy = cast_op(b, T, E, "bf16", "bf16", out, hidden);
+        op_add_norm = 0;
+        op_final = 0;
+        op_norm = 0;
+        if (rad_op_declared(b, "add_rmsnorm")) {
+            const rad_op h = RAD_OP_OPT(b, "add_rmsnorm",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                   RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_WEIGHTS(norm));
+            if (h && rad_op_resolved(b, h)) op_add_norm = rw(b, h, { r1, w.branch }, { r1, hidden });
+        }
+        if (!op_add_norm) {
+            op_final = add(b, T, w.branch, r1, tmp);
+            op_norm = rmsnorm(b, norm, tmp, hidden);
+            if (!op_final || !op_norm) return RAD_E_INVAL;
+        }
+
+        /* Detect optional 2-bit MTP draft head (`mtp.draft_head.weight`, RAD_U2 + F16 scale +
+         * U8 zero per 128). Maps against checkpoint `output.weight` so rad-convert can build it
+         * from a recipe overlay while containers without it fall back cleanly to `w.head`. */
+        q2 = false;
+        if (w.lm_ckpt && *w.lm_ckpt) {
+            const char* dhn = nm.f("draft_head.weight");
+            if (map_copy(b, dhn, w.lm_ckpt) >= 0) {
+                RadEncoding e{};
+                q2 = weight_enc(b, dhn, &e) && e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
+            }
+        }
+
+        if (q2) {
+            head_sharded = (g.world > 1) && ((g.n_vocab % 16) == 0);
+            const int64_t hrows = head_sharded ? g.n_vocab : g.n_vocab_all;
+            const int64_t spad  = ((g.max_seqs + 15) / 16) * 16;
+            dq   = decl_b(b, nm.f("dq"),   RAD_I8,   { g.max_seqs, E });
+            ds   = decl_b(b, nm.f("ds"),   RAD_F32,  { g.max_seqs, 1 });
+            dsum = decl_b(b, nm.f("dsum"), RAD_F32,  { E / DraftHeadQ2::W2_GROUP, spad });
+            dlog = decl_b(b, nm.f("dlog"), RAD_BF16, { g.max_seqs, hrows });
+            didx = decl_b(b, nm.f("didx"), RAD_I32,  { g.max_seqs, kCoupleR });
+            dval = decl_b(b, nm.f("dval"), RAD_F32,  { g.max_seqs, kCoupleR });
+            if (head_sharded) {
+                dpairs = decl_b(b, nm.f("dpairs"), RAD_F32, { g.max_seqs, kCoupleR, 2 });
+                dgath  = decl_b(b, nm.f("dgath"),  RAD_F32,
+                                { g.max_seqs, (int64_t)g.world * kCoupleR, 2 });
+            }
+            if (!dq || !ds || !dsum || !dlog || !didx || !dval ||
+                (head_sharded && (!dpairs || !dgath)))
+                return RAD_E_INVAL;
+
+            RAD_ARCH_TRY(dhead.declare_weights(b, nm.f("draft_head.weight"),
+                                               nm.f("draft_head.scale"), hrows, E,
+                                               head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
+                                               grp_layer(layer), false, true));
+            RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
+            RAD_ARCH_TRY(dhead.topk.declare_topk(b, g, g.max_seqs, hrows, kCoupleR, "bf16",
+                                                 head_sharded, dlog, didx, dval, dpairs));
+            const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
+            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]);
+            const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
+                                     w.head_dtype == RAD_BF16);
+            if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
+                rad_op_declared(b, "logit_rerank")) {
+                RAD_ARCH_TRY(dhead.declare_rerank(b, g, g.max_seqs, kCoupleR, hrows, head_sharded,
+                                                  w.head, hidden, didx, dval, dpairs));
+            }
+            if (head_sharded) {
+                op_dgather = rw(b, RAD_OP(b, "all_gather",
+                                          RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                     RAD_RANGE("numel", kCoupleR * 2,
+                                                               g.max_seqs * kCoupleR * 2),
+                                                     RAD_STR("dtype", "f32"),
+                                                     RAD_INT("row", kCoupleR * 2)),
+                                          RAD_NOWEIGHTS),
+                                { dpairs }, { dgath });
+                op_dmerge = rw(b, RAD_OP(b, "row_topk_merge",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                    RAD_INT("R", kCoupleR),
+                                                    RAD_INT("world_size", g.world),
+                                                    RAD_STR("dtype", "f32")),
+                                         RAD_NOWEIGHTS),
+                               { dgath }, { didx, dval });
+                if (!op_dgather || !op_dmerge) return RAD_E_INVAL;
+            }
+            if (w.coupled) {
+                if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
+                    std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-coupling on requires "
+                                         "1..%d draft rounds (got %d)\n",
+                                 RAD_MTP_COUPLE_MAX_ROUNDS, g.max_spec);
+                    return RAD_E_UNSUPPORTED;
+                }
+                if (!rad_op_declared(b, "mtp_couple_propose")) {
+                    std::fprintf(stderr, "radiance: nemochonk_ktq: --draft-coupling on requires "
+                                         "mtp_couple_propose in a loaded kernel library\n");
+                    return RAD_E_UNSUPPORTED;
+                }
+                couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
+                                      { g.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
+                couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
+                                      { g.max_spec, g.max_seqs, RAD_MTP_COUPLE_STATE_WORDS },
+                                      RAD_BUF_PERSIST);
+                if (!couple_draws || !couple_state) return RAD_E_INVAL;
+                for (int rd = 1; rd <= g.max_spec; ++rd) {
+                    op_couple[rd - 1] = rw(b, RAD_OP(b, "mtp_couple_propose",
+                                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                                                RAD_INT("n_vocab", g.n_vocab_all),
+                                                                RAD_INT("round", rd),
+                                                                RAD_INT("max_rounds", g.max_spec)),
+                                                     RAD_NOWEIGHTS),
+                                           { didx, dval, couple_draws }, { didx, couple_state });
+                    if (!op_couple[rd - 1]) return RAD_E_INVAL;
+                }
+            }
+            const rad_op last_op = w.coupled ? op_couple[g.max_spec - 1]
+                                 : head_sharded ? op_dmerge
+                                 : (dhead.op_drerank ? dhead.op_drerank : dhead.topk.op_topk);
+            if (rad_op_reads(b, last_op, &hidden, 1) < 0) return RAD_E_INVAL;
+            RadDrafterDecl dd{};
+            dd.name = "mtp";
+            dd.kind = RAD_DRAFT_SERIAL;
+            dd.depth = (int)g.max_spec;
+            dd.proposal = didx;
+            dd.proposal_pitch = kCoupleR;
+            dd.mask_token = -1;
+            return rad_declare_drafter(b, &dd);
+        }
+
         op_head = rw(b, RAD_OP(b, "logits_gemm",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                           RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E),
                                           RAD_STR("dtype", "bf16")),
                                RAD_WEIGHTS(w.head)),
                      { hidden }, { w.logits });
-        if (!op_final || !op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        if (!op_head) return RAD_E_INVAL;
         head_sharded = g.world > 1;
         if (w.coupled) {
             if (g.max_spec < 1 || g.max_spec > RAD_MTP_COUPLE_MAX_ROUNDS) {
@@ -300,11 +456,14 @@ struct Ml5Mtp {
         if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * E, brows(embedding, T), RAD_NONE);
         RAD_ISSUE_N(c, op_en, T, brows(embedding, T), RAD_W(en), bcol(concat, 0, E, T));
         RAD_ISSUE_N(c, op_hn, T, brows(hidden, T), RAD_W(hn), bcol(concat, E, E, T));
-        RAD_ISSUE_N(c, op_eh, T, brows(concat, T), RAD_W(eh), brows(x0, T));
+        if (op_eh_q)
+            RAD_ISSUE_N(c, op_eh_q, T, brows(concat, T), brows(eh_act.q8, T), brows(eh_act.s8, T));
+        eh_lin.step(c, eh_act, x0, T);
         attn_nq.step(c, T, an, x0, w.act);
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {
-        const int64_t T = batch->n_tok, L = head_rows(batch);
+        const int64_t T = batch->n_tok;
+        const int64_t L = head_rows(batch);
         RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
         if (batch->draft_pass < 0) {
             const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
@@ -323,13 +482,41 @@ struct Ml5Mtp {
             return;
         }
         const int64_t L = head_rows(batch);
-        if (w.coupled && (!batch->seq_ids || L < 1 || L > g.max_seqs || batch->n_seq > g.max_seqs)) {
-            rad_step_fail(c, "nemochonk_ktq: MTP coupled step requires seq_ids within max_seqs");
+        if (op_add_norm) {
+            RAD_ISSUE_N(c, op_add_norm, L, brows(r1, L), brows(w.branch, L), RAD_W(norm),
+                        brows(hidden, L));
+        } else {
+            RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(r1, L), brows(tmp, L));
+            RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
+        }
+        if ((w.coupled || q2) && (L < 1 || L > g.max_seqs || batch->n_seq > g.max_seqs)) {
+            rad_step_fail(c, "nemochonk_ktq: MTP draft head step exceeds max_seqs");
             return;
         }
-        RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(r1, L), brows(tmp, L));
-        RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(out, L));
-        RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
+        if (w.coupled && !batch->seq_ids) {
+            rad_step_fail(c, "nemochonk_ktq: MTP coupled step requires seq_ids");
+            return;
+        }
+        if (q2) {
+            dhead.step_logits(c, L, hidden, dq, ds, dsum, dlog);
+            dhead.topk.step_topk(c, L, dlog, didx, dval, dpairs);
+            if (dhead.op_drerank) {
+                const RadOperand p_out = head_sharded ? brows(dpairs, L) : RAD_NONE;
+                RAD_ISSUE_N(c, dhead.op_drerank, L, brows(hidden, L), RAD_W(w.head),
+                            brows(didx, L), brows(didx, L), brows(dval, L), p_out);
+            }
+            if (head_sharded) {
+                RAD_ISSUE_N(c, op_dgather, L * kCoupleR * 2, brows(dpairs, L), brows(dgath, L));
+                RAD_ISSUE_N(c, op_dmerge, L, brows(dgath, L), brows(didx, L), brows(dval, L));
+            }
+            if (w.coupled) {
+                const int rd = r < 0 ? 1 : r;
+                RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(didx, L), brows(dval, L),
+                            praw(batch->seq_ids, RAD_I32, batch->n_seq),
+                            brows(couple_draws, L), RAD_B(couple_state));
+            }
+            return;
+        }
         RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
         if (w.coupled) {
             if (head_sharded) {

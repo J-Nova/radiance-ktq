@@ -1344,8 +1344,8 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
                                                    uint32_t inv_k = 0u, const void* ew = nullptr, int64_t ew_pitch = 0,
                                                    int ew_f32 = 1, int32_t* acc_i32 = nullptr, void* ovf = nullptr,
                                                    int M_tok = 0) {
-  static_assert(CBG == 1 || (CBG == 2 && MATS == 1 && MT > 1 && !RELU2), "CBG=2 is down prefill only");
-  static_assert(!SSUH || (DBUF && !ACC_OUT && CBG == 1), "SSUH is prefill gate_up/up only");
+  static_assert(CBG == 1 || (CBG == 2 && MATS == 1 && MT > 1), "CBG=2 is single-matrix prefill only");
+  static_assert(!SSUH || (DBUF && !ACC_OUT && (CBG == 1 || (CBG == 2 && RELU2))), "SSUH is prefill gate_up/up only");
   constexpr int BUFS = !DBUF ? 0 : ((MATS == 2 && !SSUH) ? 1 : 2);
   constexpr int NW = R::NW;
   constexpr int RBLK = 16 * MT;
@@ -1673,7 +1673,7 @@ ktqi_moe_dot_kernel(KtqiMoe q) {
 
 template <class R, int NPW, int MATS, int MT, bool DIRECT, bool RELU2 = false, int DNG = 1, bool ACC_OUT = false, int CBG = 1, bool SSUH = false>
 static __device__ __forceinline__ void ktqi_moe_i8_body(const KtqiMoe& q, float* lds, int bx, int by) {
-  if constexpr (!DIRECT && !ACC_OUT && CBG == 1 && (MATS == 2 || RELU2)) {
+  if constexpr (!DIRECT && !ACC_OUT && (CBG == 1 || (CBG == 2 && RELU2)) && (MATS == 2 || RELU2)) {
     const bool is_ssuh = ktqi_moe_ssuh_is_shared(q);
     if constexpr (SSUH) {
       if (!is_ssuh) return;
@@ -1843,6 +1843,20 @@ static const void* moe_i8_dn_cbg2_fn(bool wide) {
               : (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, false, R4dUnchained, 1, false, 2>;
 }
 
+template <class R>
+static const void* moe_i8_up_cbg2_fn(bool wide) {
+  constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, WMT = KTQI_MOE_I8_MT;
+  return wide ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, true, R4dUnchained, 1, false, 2, false>
+              : (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, true, R4dUnchained, 1, false, 2, false>;
+}
+
+template <class R>
+static const void* moe_i8_up_ssuh_cbg2_fn(bool wide) {
+  constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, WMT = KTQI_MOE_I8_MT;
+  return wide ? (const void*)ktqi_moe_i8_kernel<R, NPW, 1, WMT, false, true, R4dUnchained, 1, false, 2, true>
+              : (const void*)ktqi_moe_i8_kernel<R, NPW, 1, MT, false, true, R4dUnchained, 1, false, 2, true>;
+}
+
 template <class R, class CH>
 static const void* moe_i8_ssuh_fn_ch(bool gate_up, bool wide) {
   constexpr int NPW = KTQI_MOE_NPW, MT = KTQI_MOE_MT, GU_MT = KTQI_MOE_GU_MT;
@@ -1998,7 +2012,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     return RAD_OK;
   }
   if (is_i8) {
-    bool cbg2_ok = !decode && !gate_up && !up && !use_chain && (ncb & 1) == 0 && ncb >= 2;
+    bool cbg2_ok = !decode && !gate_up && !use_chain && (ncb & 1) == 0 && ncb >= 2;
     for (int c = 0; cbg2_ok && c < nc; ++c)
       if (g.cls[c].rows != g.y_cols) cbg2_ok = false;
     const bool use_cbg2 = cbg2_ok;
@@ -2023,6 +2037,15 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
                                 ? ktqi_cliff_rows((uint32_t)a->max_units, gx2, 8u)
                                 : (uint32_t)a->max_units, 1u);
       const size_t smem2 = smem < 16384u ? 16384u : smem;
+      if (up) {
+        if (ktqi_moe_ssuh_flag(&q)) {
+          if (hipLaunchKernel(moe_i8_up_ssuh_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
+            return RAD_E_DEVICE;
+        }
+        if (hipLaunchKernel(moe_i8_up_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
+          return RAD_E_DEVICE;
+        return RAD_OK;
+      }
       if (hipLaunchKernel(moe_i8_dn_cbg2_fn<R>(wide), grid2, dim3(8u * WAVE32), args, smem2, st) != hipSuccess)
         return RAD_E_DEVICE;
       return RAD_OK;

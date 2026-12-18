@@ -89,6 +89,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -139,41 +140,91 @@ inline Geom mistrallarge5_expert_geom(const Geom& g, int64_t width) {
 }
 
 /* One ungated clamped-relu^2 MLP: up [ff, embd] -> relu2_clamped (f32, one rounding: the
- * dense/shared-expert kernel, ML5/mlp.py:17-35, sec.3) -> down [embd, ff]. The shared expert and the
- * dense FFN; replicated on every rank. */
+ * dense/shared-expert kernel, ML5/mlp.py:17-35, sec.3) -> down [embd, ff]. Supports TP sharding
+ * (RAD_SHARD_ROW on up, RAD_SHARD_COL on down + all_reduce) when width divides world * i8_group. */
 struct NemoChonkRelu2Mlp {
     LinearQ   up{}, down{};
     GateQuant act{};
     ActQ      in{}, ff{};
     rad_buf   hup = 0, out = 0;
-    int64_t   n_ff = 0;
+    rad_op    op_act_i8 = 0, op_ar = 0;
+    int64_t   n_ff = 0, n_embd = 0;
+    bool      sharded = false;
+    bool      own_reduce = true;
+
+    static bool can_shard_tp(const Geom& g, int64_t width) {
+        if (g.world <= 1 || width % g.world != 0) return false;
+        const int64_t local = width / g.world;
+        const int64_t align = g.i8_group > 0 ? g.i8_group : (int64_t)RAD_SCALE_GROUP;
+        return local % align == 0;
+    }
+    static bool want_shard_shared() {
+        const char* e = std::getenv("RADIANCE_NEMO_SHARD_SHARED");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static int64_t local_width(const Geom& g, int64_t width, bool shard) {
+        return (shard && can_shard_tp(g, width)) ? (width / g.world) : width;
+    }
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, int layer, const char* up_base,
                 const char* down_base, const char* src_up, const char* src_down, int64_t width,
                 double clamp, const ActQ& input, rad_buf up_out, const ActQ& inter,
-                rad_buf output) {
+                rad_buf output, bool shard = true) {
         in = input;
         ff = inter;
         hup = up_out;
         out = output;
-        n_ff = width;
+        n_embd = g.n_embd;
+        const bool do_shard = shard && can_shard_tp(g, width);
+        sharded = do_shard;
+        n_ff = do_shard ? (width / g.world) : width;
+        op_act_i8 = 0;
+        op_ar = 0;
         if (!in.x || !hup || !ff.x || !out || n_ff <= 0 || !(clamp > 0)) return RAD_E_INVAL;
         const RadWeightGroup grp = grp_layer(layer);
-        RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd, RAD_SHARD_NONE, grp,
+        RAD_ARCH_TRY(up.declare(b, nm, g, up_base, n_ff, g.n_embd,
+                                do_shard ? RAD_SHARD_ROW : RAD_SHARD_NONE, grp,
                                 { src_up }, in, hup));
         /* Probe the down projection first: a plain (bf16) one reads the product itself, so the
          * activation writes no codes nobody reads. */
         if (!down.mapped) RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src_down }));
-        act.silu_only = down.reads_x;
-        act.relu2_round = false;
-        RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, true, false, clamp));
-        return down.declare(b, nm, g, down_base, g.n_embd, n_ff, RAD_SHARD_NONE, grp,
-                            { src_down }, ff, out);
+        const bool fuse_act_i8 = (down.probed_i8 && down.probed_g8 == g.i8_group && g.i8_group > 0 &&
+                                  (g.i8_group == 128 || g.i8_group == 256) &&
+                                  (n_ff % g.i8_group) == 0 && ff.q8 && ff.s8 &&
+                                  rad_op_declared(b, "relu2_clamped_had_quant_i8g"));
+        if (fuse_act_i8) {
+            op_act_i8 = rw(b, RAD_OP(b, "relu2_clamped_had_quant_i8g",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n_ff),
+                                                RAD_INT("group", g.i8_group),
+                                                RAD_F64("limit", clamp), RAD_INT("round", 0),
+                                                RAD_STR("dtype", "bf16")),
+                                     RAD_NOWEIGHTS),
+                           { hup }, { ff.q8, ff.s8 });
+            if (!op_act_i8) return RAD_E_INVAL;
+            ff.q8_fed = true;
+            ff.q8_rot = true;
+        } else {
+            act.silu_only = down.reads_x;
+            act.relu2_round = false;
+            RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, true, false, clamp));
+        }
+        RAD_ARCH_TRY(down.declare(b, nm, g, down_base, g.n_embd, n_ff,
+                                  do_shard ? RAD_SHARD_COL : RAD_SHARD_NONE, grp,
+                                  { src_down }, ff, out));
+        if (do_shard && own_reduce) {
+            op_ar = decl_all_reduce(b, g, out);
+            if (!op_ar) return RAD_E_INVAL;
+        }
+        return RAD_OK;
     }
     void step(RadCtx* c, int64_t T) const {
         up.step(c, in, hup, T);
-        act.step(c, hup, T);
+        if (op_act_i8)
+            RAD_ISSUE_N(c, op_act_i8, T, brows(hup, T), brows(ff.q8, T), brows(ff.s8, T), RAD_NONE);
+        else
+            act.step(c, hup, T);
         down.step(c, ff, out, T);
+        if (op_ar) RAD_ISSUE_N(c, op_ar, T * n_embd, brows(out, T), RAD_NONE);
     }
 };
 
@@ -194,13 +245,14 @@ struct NemoChonkDense {
                             Wire* w) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
-        w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, s.dense_ff });
-        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, s.dense_ff });
+        const int64_t dff = NemoChonkRelu2Mlp::local_width(g, s.dense_ff, true);
+        w->up = decl_b(b, nm.f("mistrallarge5_dense.up"), RAD_BF16, { g.max_tok, dff });
+        w->ff.x = decl_b(b, nm.f("mistrallarge5_dense.ff"), RAD_BF16, { g.max_tok, dff });
         if (!w->up || !w->ff.x) return RAD_E_INVAL;
         /* An int8 trunk (Geom::i8_group) reads the down projection's codes; a bf16 trunk keeps the
          * FP8 pair the activation has always carried. */
         const bool i8 = g.i8_group != 0;
-        return w->ff.declare_qs(b, nm, g, "mistrallarge5_dense.ff", s.dense_ff, 0, i8, !i8,
+        return w->ff.declare_qs(b, nm, g, "mistrallarge5_dense.ff", dff, 0, i8, !i8,
                                 i8 ? g.i8_group : RAD_SCALE_GROUP);
     }
 
@@ -266,10 +318,11 @@ struct NemoChonkMoe {
     rad_weight        w_lnorm = 0;
     LinearQ           fc1{}, fc2{};
     QuantAct          lat_q{};
-    NormQuantPair     ln_nq{};
+    NormQuant         ln_nq{};
     NemoChonkRelu2Mlp shared{};
     MoeQKTQ           moe{};
-    rad_op            op_add = 0;
+    rad_op            op_lat_ar = 0, op_add = 0;
+    bool              shared_own_reduce = true;
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
@@ -322,6 +375,7 @@ struct NemoChonkMoe {
          * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale
          * (sec.4.2). */
         mc.sigmoid_router = 1;
+        mc.router_fuse = 1;
         mc.norm_topk = 1;
         mc.route_scale = s.route_scale;
         mc.router_k = s.embd;
@@ -329,7 +383,7 @@ struct NemoChonkMoe {
         mc.relu2_limit = s.clamp;
         mc.relu2_round = c.routed_round ? 1 : 0;
         mc.allow_mxfp4 = 1;
-        mc.no_reduce = 0;   /* the latent all-reduce before the norm (see the header) */
+        mc.no_reduce = 1;   /* fused into ln_nq (ar_rmsnorm_had_quant_iq8r) or issued via op_lat_ar */
         mc.rows = pass_rows(g, c);
         mc.probed_expert = c.expert_base;
     }
@@ -370,13 +424,15 @@ struct NemoChonkMoe {
         const int64_t T = g.max_tok, slots = pass_rows(g, c) * s.top_k, ne = local_experts(s, c);
         const bool i8 = g.i8_group > 0;
         const int64_t g8 = i8 ? g.i8_group : (int64_t)RAD_SCALE_GROUP;
-        w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, s.shared_ff });
-        w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, s.shared_ff });
+        const int64_t sff = NemoChonkRelu2Mlp::local_width(g, s.shared_ff,
+                                                           NemoChonkRelu2Mlp::want_shard_shared());
+        w->sup = decl_b(b, nm.f("mistrallarge5_moe.shared_up"), RAD_BF16, { T, sff });
+        w->sff.x = decl_b(b, nm.f("mistrallarge5_moe.shared_ff"), RAD_BF16, { T, sff });
         w->sout = decl_b(b, nm.f("mistrallarge5_moe.shared_out"), RAD_BF16, { T, s.embd });
         w->lat.x = decl_b(b, nm.f("mistrallarge5_moe.latent"), RAD_BF16, { T, s.latent });
         w->ln.x = decl_b(b, nm.f("mistrallarge5_moe.latent_norm"), RAD_BF16, { T, s.latent });
         if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
-        RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", s.shared_ff, 0,
+        RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sff, 0,
                                        i8, !i8, g8));
         if (!g.w_bf16)
             RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
@@ -463,16 +519,26 @@ struct NemoChonkMoe {
         moe.declare_ktqi_down_gather(b);
 
         /* ---- routed_expert_norm over the (whole) latent sum, then routed_expert_up_proj back to
-         * the hidden width (sec.4.3; ML5/moe.py:421-429). */
+         * the hidden width (sec.4.3; ML5/moe.py:421-429). Fuse the TP2 latent all-reduce into
+         * ar_rmsnorm_had_quant_iq8r on decode/verify steps (exact wire). */
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", l);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.routed_expert_norm.weight", pre)));
             w_lnorm = decl_w(b, nn, RAD_F32, { s.latent }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                              grp);
             if (!w_lnorm) return RAD_E_INVAL;
+            op_lat_ar = 0;
+            if (g.world > 1) {
+                op_lat_ar = decl_all_reduce(b, g, w.lat.x, s.latent, g.max_tok, g.dtype);
+                if (!op_lat_ar) return RAD_E_INVAL;
+            }
             Geom gn = g;
+            gn.n_embd = s.latent;
             gn.eps = s.eps;
-            RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent));
+            const int fuse_ar = (g.world == 2 && !g.w_bf16 && w.ln.q8_fed && w.ln.q8_rot &&
+                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g"))
+                                    ? kArExact : kArNone;
+            RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent, 0, 0, fuse_ar));
         }
         RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.embd, s.latent,
                                  RAD_SHARD_NONE, grp,
@@ -480,11 +546,13 @@ struct NemoChonkMoe {
                                  w.out));
 
         /* ---- the shared expert over ffn_in (sec.4.4), and the combine (sec.4.5). */
+        shared.own_reduce = shared_own_reduce || cfg.combine;
         RAD_ARCH_TRY(shared.declare(b, nm, g, l, nm.f("blk.%d.ffn_up_shexp", l),
                                     nm.f("blk.%d.ffn_down_shexp", l),
                                     nm.ckpt("%s.shared_experts.w1.weight", pre),
                                     nm.ckpt("%s.shared_experts.w2.weight", pre), s.shared_ff,
-                                    s.clamp, w.in, w.sup, w.sff, w.sout));
+                                    s.clamp, w.in, w.sup, w.sff, w.sout,
+                                    NemoChonkRelu2Mlp::want_shard_shared()));
         op_add = 0;
         if (cfg.combine) {
             op_add = rw(b, RAD_OP(b, "add",
@@ -509,7 +577,9 @@ private:
         if (has_lat_q) lat_q.step(c, T);
         if (batch) moe.step(c, batch);
         else       moe.step_rows(c, T);
-        ln_nq.step(c, T, w_lnorm, w.lat.x, w.ln);
+        if (op_lat_ar && !ln_nq.takes_ar(T))
+            RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
+        ln_nq.step(c, T);
         fc2.step(c, w.ln, w.out, T);
         shared.step(c, T);
         if (op_add)

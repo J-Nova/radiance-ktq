@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 keptn42
+# libr4d_nemochonk -- RDNA4 (gfx12xx) NemoChonk prefill and fused decode kernels (ABI 51).
+set(R4D_BUILD_HIP OFF)
+set(R4D_GPU_TARGETS "")
+
+if(NOT COMMAND rad_add_plugin)
+  cmake_minimum_required(VERSION 3.24)
+  project(libr4d_nemochonk LANGUAGES CXX)
+  find_package(radiance 51 REQUIRED)
+  rad_plugin_defaults()
+  option(KTQ_BUILD_TESTS "Build unit tests" ON)
+  if(KTQ_BUILD_TESTS)
+    enable_testing()
+  endif()
+  option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
+  if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
+    rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
+    if(R4D_GPU_TARGETS)
+      set(CMAKE_HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
+      enable_language(HIP)
+      rad_hip_rule_fixes()
+      set(R4D_BUILD_HIP ON)
+    endif()
+  endif()
+else()
+  set(R4D_BUILD_HIP ${KTQ_OOT_HIP})
+  set(R4D_GPU_TARGETS "${KTQ_OOT_GFX12_TARGETS}")
+endif()
+
+find_library(R4D_NEMO_LIBM m)
+
+if(R4D_BUILD_HIP)
+  set(R4D_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gemm_f32_wmma.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_mqa_sparse_pair_h256.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_post_i8g.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_relu2_quant.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_wres_fused.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ar_wres_write.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_router_sigmoid_fused.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_update_rsplit.hip
+  )
+
+  rad_add_plugin(libr4d_nemochonk kernels
+    SOURCES     r4d_rows.cpp r4d_shapes.cpp
+    HIP_SOURCES ${R4D_SRC}
+    GPU_TARGETS ${R4D_GPU_TARGETS}
+    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  set_target_properties(libr4d_nemochonk PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+  if(R4D_NEMO_LIBM)
+    target_link_libraries(libr4d_nemochonk PRIVATE ${R4D_NEMO_LIBM})
+  endif()
+
+  if(KTQ_BUILD_TESTS)
+    add_executable(libr4d_nemochonk_claim_test tests/libr4d_nemochonk_claim_test.cpp)
+    target_include_directories(libr4d_nemochonk_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(TARGET ktq_test_headers)
+      target_link_libraries(libr4d_nemochonk_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
+    else()
+      target_include_directories(libr4d_nemochonk_claim_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
+      target_link_libraries(libr4d_nemochonk_claim_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+    endif()
+    add_test(NAME libr4d_nemochonk_claim_test
+      COMMAND libr4d_nemochonk_claim_test $<TARGET_FILE:libr4d_nemochonk>)
+    set_tests_properties(libr4d_nemochonk_claim_test PROPERTIES LABELS "host;unit;fast")
+
+    add_executable(libr4d_nemochonk_gpu_test tests/libr4d_nemochonk_gpu_test.hip)
+    set_source_files_properties(tests/libr4d_nemochonk_gpu_test.hip PROPERTIES LANGUAGE HIP)
+    target_include_directories(libr4d_nemochonk_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    if(TARGET ktq_test_headers)
+      target_link_libraries(libr4d_nemochonk_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
+    else()
+      target_include_directories(libr4d_nemochonk_gpu_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common/tests)
+      target_link_libraries(libr4d_nemochonk_gpu_test PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+    endif()
+    set_target_properties(libr4d_nemochonk_gpu_test PROPERTIES
+      HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON
+      HIP_ARCHITECTURES "${R4D_GPU_TARGETS}")
+    add_test(NAME libr4d_nemochonk_gpu_test
+      COMMAND libr4d_nemochonk_gpu_test $<TARGET_FILE:libr4d_nemochonk>)
+    set_tests_properties(libr4d_nemochonk_gpu_test PROPERTIES
+      LABELS "gpu" RESOURCE_LOCK card TIMEOUT 180)
+  endif()
+endif()
