@@ -193,3 +193,29 @@ if(KTQ_BUILD_NEMOCHONK)
   add_subdirectory(plugins/nemochonk_ktq)
   add_subdirectory(plugins/libr4d_nemochonk)
 endif()
+
+# Embed ELF .comment attribution into every built OOT plugin binary.
+foreach(_ktq_plugin IN ITEMS
+  ktqi
+  ktqquant
+  qwen35_ktq
+  qwen4_ktq
+  gemma4_ktq
+  bailing_ktq
+  nemotronh_ktq
+  nemotron35_embed_ktq
+  nemotron35_decision_ktq
+  hyv4flash
+  ricursive_ktq
+  deepseek41_ktq
+  nemochonk_ktq
+  libr4d_hy4flash
+  libr4d_ricursive
+  libr4d_qwen4moe
+  libr4d_qwen4_prefill
+  libr4d_bailing
+  libr4d_nemochonk)
+  if(TARGET ${_ktq_plugin})
+    ktq_add_binary_ident(${_ktq_plugin})
+  endif()
+endforeach()

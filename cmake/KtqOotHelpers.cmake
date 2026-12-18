@@ -6,6 +6,49 @@ include_guard(GLOBAL)
 
 set(KTQ_RADIANCE_VERSION "2.10.1")
 set(KTQ_RADIANCE_ABI 51)
+set(_KTQ_HELPERS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
+if(NOT DEFINED KTQ_GIT_REV OR "${KTQ_GIT_REV}" STREQUAL "")
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${_KTQ_HELPERS_DIR}/.." rev-parse --short=10 HEAD
+      OUTPUT_VARIABLE _ktq_git_rev
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _ktq_git_rc
+    )
+    if(_ktq_git_rc EQUAL 0 AND NOT "${_ktq_git_rev}" STREQUAL "")
+      set(KTQ_GIT_REV "${_ktq_git_rev}" CACHE STRING "Short git revision embedded in plugin .comment section")
+    endif()
+  endif()
+  if(NOT DEFINED KTQ_GIT_REV OR "${KTQ_GIT_REV}" STREQUAL "")
+    set(KTQ_GIT_REV "unknown" CACHE STRING "Short git revision embedded in plugin .comment section")
+  endif()
+endif()
+
+# Embed a zero-runtime-overhead ELF .comment attribution record into an OOT plugin binary.
+# Visible via `readelf -p .comment <plugin>.so` and `strings <plugin>.so`, with no SHF_ALLOC
+# runtime footprint and no change to GPU device code objects.
+function(ktq_add_binary_ident target)
+  if(NOT TARGET "${target}")
+    return()
+  endif()
+  get_target_property(_has_ident "${target}" _KTQ_HAS_BINARY_IDENT)
+  if(_has_ident)
+    return()
+  endif()
+  set(_KTQ_IDENT_TARGET "${target}")
+  set(_KTQ_IDENT_REV "${KTQ_GIT_REV}")
+  set(_ident_cpp "${CMAKE_CURRENT_BINARY_DIR}/ktq_ident_${target}.cpp")
+  configure_file(
+    "${_KTQ_HELPERS_DIR}/ktq_binary_ident.cpp.in"
+    "${_ident_cpp}"
+    @ONLY
+  )
+  target_sources("${target}" PRIVATE "${_ident_cpp}")
+  set_target_properties("${target}" PROPERTIES _KTQ_HAS_BINARY_IDENT TRUE)
+endfunction()
 
 function(ktq_require_abi)
   if(ARGC GREATER 0)
