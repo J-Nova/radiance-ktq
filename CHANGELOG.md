@@ -2,6 +2,57 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.10.1-r0.6.15 (2026-12-18)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `r0.6.14`). Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Faster Qwen 4 and MoE prefill on existing and shared-`suh` models:** Added a zero-format-break layer-shared `suh` MoE INT8 prefill fast path (`KTQI_MOE_SHARED_SUH=1`, 6 waves/EU, CBG=2 `up`/SSUH tiling) and single-pass 16K MoE row sizing with TP2 zero-atomic `moe_ktq_down` + `ar_gather_hc_write` in `qwen4_ktq`, lifting end-to-end TP2 Qwen 4 prefill by `+7.4%` to `+9.4%` on existing `.rad` models (`64K: 12.69k -> 13.88k tok/s`) and up to `+19.2%` to `+22.1%` (`16K: 15.78k`, `64K: 15.44k tok/s`) with shared-`suh` containers.
+- **New `nemotron35_decision_ktq` plugin and `/v1/systemone` proxy (17th shipped OOT plugin):** Added full KTQ support for `Nemotron-3.5-Decision-8B` (`ministral3`, TP1 bidirectional single-pass logits, zero KV cache) over a shared Ministral-3 backbone, paired with the engine-neutral `tools/decision_proxy.py` matching NVIDIA's `<SPECIAL_101>` prompt and criteria format.
+- **Mainline Tier 4 WIP NemoChonk-Nano (`nemochonk_ktq` + `libr4d_nemochonk`):** Integrated hybrid KTQ-v1 + native MXFP4 routed experts, latent MoE dimensions in `ktqi`, coupled serial MTP with 2-bit `DraftHeadQ2`, and 8 chained RDNA 4 kernel units (`65` kernels, `0` spills) into `main` behind opt-in `-DKTQ_BUILD_NEMOCHONK=ON` ahead of Radiance `v2.11.0`, verified on 2x R9700 TP2 at `200.1 tok/s` BetterBench decode (`+30.8%`) and `8,628 tok/s` 8K prefill (`+26.7%`).
+- **Rotated-only FP32 HyperConn tile store fix and DeepSeek-V4.1 TP8 / MXFP4 upgrade:** Fixed the missing LDS tile store for rotated-only INT8 outputs in `libr4d_qwen4moe` `hc_read_f32` (Issue #362 / PR #363 by `@Sergey7210`), and added per-layer trunk MXFP4 plus `f32` TP8 indexer `all_gather` in `deepseek41_ktq`.
+- **Clean RDNA 4 binary audit across all `gfx1201` kernel libraries:** Verified `0` errors and `0` warnings across all `3,011` audited `gfx1201` kernels (`10,114,194/10,114,194` instructions decoded, `100.0%`), `398` shared ops with `0` schema disagreements, `45/45` host CTests, and `107/107` Python tool tests.
+
+### Added
+- **Nemotron-3.5-Decision-8B plugin (`nemotron35_decision_ktq.so`) and `/v1/systemone` proxy (PR #358, PR #359, Ref #357):**
+  - Extracted the shared 34-layer bidirectional Ministral-3 KTQ backbone into `common/ktq_arch/rad_block_ministral3_ktq.h` (YaRN, `llama_4_scaling_beta`, exact BF16 RMSNorm rounding, `causal=0` `embed_attn`, KTQ + per-tensor `i8a8h` + `KtqAq` prefill) reused by both `nemotron35_embed_ktq` and `nemotron35_decision_ktq`.
+  - Added `plugins/nemotron35_decision_ktq/` claiming `("ministral3", "ktq")` and `("ministral3", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`, zero-KV `rad_declare_logits`, host unit and ABI 51 claim tests, `plugins/ktquant/recipes/nemotron-3.5-decision-8b-ktq.recipe`, and `examples/nemotron35-decision-8b-tp1.yaml`.
+  - Added `tools/decision_proxy.py` and `tools/tests/test_decision_proxy.py` serving `/v1/systemone` and `/v1/decisions` (`choice`, `noul`, `score`) with NVIDIA `<SPECIAL_101>` JSON prompt rendering, reserved-token sanitization, and `decision.json` token ID loading.
+- **Mainline Tier 4 WIP NemoChonk-Nano support (`nemochonk_ktq` + `libr4d_nemochonk`, PR #365, PR #366):**
+  - Extended `ktqi` and `ktqquant` to support latent MoE hidden and intermediate dimensions (`1024 -> 512 -> 1024`) across `ktqi_moe_bank.h`, `rad_block_moe_q_ktq.h`, `ktqi_moe_abi.h`, `moe.c`, `moe_ref.c`, `ktqr4d_common.hip.h`, and host tests.
+  - Added `plugins/nemochonk_ktq/` (`-DKTQ_BUILD_NEMOCHONK=ON` opt-in on `v2.10.1`) with hybrid per-layer KTQ-v1 + native MXFP4 routed experts, `IQ8R` trunk and LM head, FP8 sparse-MQA KV cache (`kv_fp8_ok=1`), coupled serial MTP with 2-bit `DraftHeadQ2` and `logit_rerank_i8`, fused MTP post-layer `add_rmsnorm`, and TP2/TP4 serving examples (`examples/nemochonk-nano-tp2-{640k,1m}.yaml`, `examples/nemochonk-nano-tp4-1m.yaml`).
+  - Added `plugins/libr4d_nemochonk/` (`8` chained `gfx1201` HIP kernel units, `10` ABI 51 schemas, `65` kernels, `0` spills / `0` scratch / `0` waterfalls): F32 Ozaki/BF16 WMMA GEMM, paired-row sparse MQA `h256`, fused GDP post-norm and row-split decode update, clamped ReLU^2 quantizers, fused wide-residual reads and TP2 all-reduce writeback, and fused sigmoid router top-k scatter, plus host claim and GPU test suites.
+- **DeepSeek-V4.1 per-layer trunk MXFP4 and TP8 `f32` `all_gather` (PR #356):**
+  - Enabled per-layer native OCP MXFP4 routed expert probing alongside KTQ trellis layers on trunk layers `blk.0..39` in `plugins/deepseek41_ktq/deepseek41_ktq.cpp`.
+  - Switched CSA2 indexer `all_gather` ops from `i32` to `f32` for stock `libr4d` `world=8` TP8 compatibility, added bare-key fallback in `gs()` and `RADIANCE_CALIB_DIR`/`LAYER_LO`/`LAYER_HI` env fallbacks, and added host unit test coverage.
+
+### Performance
+- **Zero-format-break layer-shared `suh` MoE INT8 prefill and Qwen 4 TP2 prefill fast paths (PR #361, PR #365, PR #366):**
+  - Added automatic per-layer device detection of identical `suh == suh1` across routed experts in `plugins/ktqi/` (cached in `KtqiSlotTable`, zero host sync, `KTQI_MOE_SHARED_SUH=0|1`, `moe-shared-suh=auto|on|off`), quantizing activations once per token into a `16x` smaller L2-resident buffer with double-buffered `BUFS=2` loads at 6 waves/EU (`0` VGPR spills).
+  - Unlocked 6 waves/EU for shared-`suh` `NW>2` (`K5.375..K7.875`) by dropping `svh_early`, skipped the trailing LDS barrier on the last `m`-tile, and extended `CBG=2` MoE I8 prefill tiling to single-matrix `up` and SSUH paths with fixed `MATS != 2` epilogue wave stride.
+  - Sized `max_rsrc_rows` in `plugins/qwen4_ktq/qwen4_ktq.cpp` from `KTQI_A8_ROW_BYTES` so 16K prefill runs in one MoE pass per layer, and preferred zero-atomic `moe_ktq_down` + fused TP2 `ar_gather_hc_write` across 2K..64K.
+
+### Fixed
+- **Rotated-only INT8 HyperConn tile store in `libr4d_qwen4moe` (PR #363, Closes #362):**
+  - Updated `hc_read_f32` in `plugins/libr4d_qwen4moe/r4d_hc_f32.hip` to guard the LDS tile store with `if (q || rq)` matching the scalar path, fixing corrupted logits on rotated-only INT8 HyperConn outputs (`f32-residual=on`), and added a GPU regression test in `plugins/libr4d_qwen4moe/tests/libr4d_qwen4moe_gpu_test.hip`.
+- **NemoChonk MTP layer 72 prefix fix (PR #366):**
+  - Fixed double-prefix `mtp.blk.72` weight declarations in `plugins/nemochonk_ktq/rad_block_ml5_mtp.h` so layer 72 quantizes to `iq8r` cleanly, and upgraded `eh_proj` to `LinearQ`.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.10.1` SDK (Plugin ABI 51, `gfx1201`):**
+  - `268/268` targets, `45/45` host unit and ABI 51 claim tests (`107/107` Python tool tests), stock `stilldeadcode/radiance:2.10.1` `rad-info --plugins` (`17` OOT plugins loaded, stock retained) and `rad-schemas` (`398` shared / `0` disagree), `chain_scalar_audit_oot.py` `1,397` chained kernels across the `6` packaged HIP libraries plus `30` chained kernels in standalone `libr4d_nemochonk.so` (`0` violations), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,454` kernels across all `5` pure OOT packaged kernel plugins (`ktqi.so` `1,992`, `libr4d_qwen4moe.so` `410`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_nemochonk.so` (`65` kernels, `0` spills, `0` private scratch, `0` waterfalls) and `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch), `libr4d_nemochonk_claim_test` PASS (`10` schemas, `16` kernels, ABI 51), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.10.1` ABI 51):** Full host build and CTest suite PASS on Codeberg CI.
+- **RDNA 4 strict binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `7` `gfx1201` kernel libraries (all `6` packaged libraries plus opt-in `libr4d_nemochonk.so`):** `40` unique ELF objects, `3,011` kernels + `80` functions (`10,114,194/10,114,194` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (`7/7` PASS).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.10.1`):** verified on `radiance-ktq-ktq-2.10.1-r0.6.15-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `17` OOT plugins active, stock retained, `398` shared ops / `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Sergey7210](https://codeberg.org/Sergey7210): Reported and fixed the missing LDS tile store for rotated-only INT8 outputs in `libr4d_qwen4moe` `hc_read_f32` (`if (q || rq)`) with a GPU regression test and 35-token reproducer (Issue #362, PR #363).
+- [@keptn42](https://codeberg.org/keptn42): Added the zero-format-break layer-shared `suh` MoE INT8 prefill fast path, CBG=2 `up`/SSUH tiling, and Qwen 4 TP2 single-pass prefill + `ar_gather_hc_write` routing (PR #361, PR #365, PR #366), added `nemotron35_decision_ktq` and `tools/decision_proxy.py` (PR #358, PR #359), integrated mainline Tier 4 WIP `nemochonk_ktq` and `libr4d_nemochonk` (PR #365, PR #366), added DeepSeek-V4.1 per-layer trunk MXFP4 and TP8 `f32` `all_gather` (PR #356), and verified and packaged `ktq-2.10.1-r0.6.15`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.10.1-r0.6.14...ktq-2.10.1-r0.6.15
+
 ## ktq-2.10.1-r0.6.14 (2026-12-16)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `v2.10.0`). Replace your plugin folder or tarball and upgrade Radiance to `v2.10.1`. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.

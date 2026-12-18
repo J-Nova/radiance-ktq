@@ -59,6 +59,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | **4 (WIP)** | **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + GGUF Engram + `mxfp4` DSpark (TP8) | `deepseek41_ktq`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Embed / Rerank** | Nemotron-3.5-Embed and Rerank 1B/8B (`mistral3`, TP1, BF16 Pixtral) | `nemotron35_embed_ktq`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Decision 8B** | Nemotron-3.5-Decision-8B (`ministral3`, TP1, bidirectional single-pass logits + `/v1/systemone` proxy) | `nemotron35_decision_ktq`, `ktqi` |
+| **4 (WIP)** | **NemoChonk-Nano `95B-A7B`** | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled 2-bit MTP (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
 
 - **Outside the 4 tiers:** `qwen35moe` (Maintenance/Legacy in `qwen35_ktq.so`); opt-in experimental engine features (`PP2xTP2`, protected BF16 experts, `moe-h-a8`); small encoder-only BERT embedders/rerankers (use stock Radiance BF16/FP8).
 
@@ -72,6 +73,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.1`) | Tier 2 |
 | [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 3 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
+| `kernels/libr4d_nemochonk.so` | NemoChonk-Nano RDNA 4 delta kernels (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`: F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid, sigmoid router) | Tier 4 |
 | [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
 | [`architectures/qwen4_ktq.so`](plugins/qwen4_ktq/README.md) | Qwen 4 MoE (`qwen4moe`), Exp (`qwen4exp`), and dense (`qwen4`) architecture plugin | Tier 1 / 4 |
 | [`architectures/qwen35_ktq.so`](plugins/qwen35_ktq/README.md) | Qwen 3.5-3.8 dense (`qwen35`) and legacy MoE (`qwen35moe`) architecture plugin | Tier 1 / Legacy |
@@ -83,6 +85,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`architectures/deepseek41_ktq.so`](plugins/deepseek41_ktq/README.md) | DeepSeek-V4.1-Flash `_mod4` ETP, mixed GGUF + KTQ, and DSpark architecture plugin | Tier 4 |
 | [`architectures/nemotron35_embed_ktq.so`](plugins/nemotron35_embed_ktq/README.md) | Nemotron-3.5-Embed / Rerank (`mistral3`) bidirectional KTQ retrieval plugin | Tier 4 |
 | [`architectures/nemotron35_decision_ktq.so`](plugins/nemotron35_decision_ktq/README.md) | Nemotron-3.5-Decision-8B (`ministral3`) bidirectional KTQ single-pass decision plugin | Tier 4 |
+| `architectures/nemochonk_ktq.so` | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled MTP plugin (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | Tier 4 |
 
 ## Documentation
 
@@ -100,6 +103,6 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 - **[Code000](https://github.com/Code000-211) ([RadianceHy4Flash](https://github.com/Code000-211/RadianceHy4Flash))**: External Hy4-flash plugin and HIP kernel foundation (adapted to OOT and KTQ by keptn42), initial `qwen35_exl3` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
 - **[keptn42](https://codeberg.org/keptn42) ([Hugging Face](https://huggingface.co/keptn))**: Out-of-tree plugin monorepo and KTQ architecture, RDNA 4 MoE kernel extensions and optimizations, and multi-architecture MoE plugins (Qwen 4, Qwen 3.5 MoE, Gemma 4, Hy4-flash, Ling, Nemotron-H).
 
-For the complete project contributor list (maintainers, code/review contributors including [@eddie168](https://codeberg.org/eddie168), [@Nunze](https://codeberg.org/Nunze), and [@rkcth](https://codeberg.org/rkcth), bug reporters, and upstream foundations), see [CONTRIBUTORS.md](CONTRIBUTORS.md). For individual fixes, kernel optimizations, and bug reports per release, see [CHANGELOG.md](CHANGELOG.md).
+For the complete project contributor list (maintainers, code/review contributors including [@eddie168](https://codeberg.org/eddie168), [@Nunze](https://codeberg.org/Nunze), [@rkcth](https://codeberg.org/rkcth), and [@Sergey7210](https://codeberg.org/Sergey7210), bug reporters, and upstream foundations), see [CONTRIBUTORS.md](CONTRIBUTORS.md). For individual fixes, kernel optimizations, and bug reports per release, see [CHANGELOG.md](CHANGELOG.md).
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
