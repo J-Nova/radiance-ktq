@@ -349,6 +349,7 @@ static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false
 struct Layer {
     Block          bl{};
     WideRead       mix_read{}, route_read{}, ffn_read{};
+    WideRead2      read2{};
     WideWrite      mix_write{}, ffn_write{};
     GdpQ           gdp{};
     Sdsa           sdsa{};
@@ -458,12 +459,13 @@ static int buffers(RadBuilder* b, Model& m) {
     m.rd = bf("wres_read", { T, E });
     m.y = bf("branch", { T, E });
     m.act.x = bf("normed", { T, E });
-    RAD_ARCH_TRY(m.act.declare_qs(b, nm, g, "normed", E, 0, m.trunk_i8, true, m.trunk_g8));
+    RAD_ARCH_TRY(m.act.declare_pair(b, nm, g, "normed", E, 0, m.trunk_i8, m.trunk_g8,
+                                    "rmsnorm_had_quant_i8g"));
     const bool need_moe = s.n_moe || m.want_mtp, need_sdsa = s.n_sdsa || m.want_mtp;
     if (need_moe) {
         m.route.x = bf("route_normed", { T, E });
-        RAD_ARCH_TRY(m.route.declare_qs(b, nm, g, "route_normed", E, 0, m.trunk_i8, true,
-                                        m.trunk_g8));
+        RAD_ARCH_TRY(m.route.declare_pair(b, nm, g, "route_normed", E, 0, m.trunk_i8, m.trunk_g8,
+                                          "rmsnorm_had_quant_i8g"));
     }
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
@@ -529,6 +531,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.branch = m.y;
     w.token = m.token;
     w.head = m.head;
+    w.lm_ckpt = m.nm.ckpt("output.weight");
+    w.head_dtype = weight_codes_dtype(b, m.nm.f("output.weight"), RAD_BF16);
     w.act = m.act;
     w.route = m.route;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
@@ -660,47 +664,70 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
      * from declaration order). */
+    const bool can_read2 = (g.n_embd == 3072 && m.trunk_i8 &&
+                            (m.trunk_g8 == 128 || m.trunk_g8 == 256) &&
+                            m.act.q8_fed && m.act.q8_rot && m.route.q8_fed && m.route.q8_rot &&
+                            rad_op_declared(b, "wres_read2_norm_had_quant_i8g"));
+    const bool can_ar_write = (world == 2 && rad_op_declared(b, "ar_wres_write"));
     for (Layer& lay : m.layers) {
         const Block& bl = lay.bl;
         const int i = bl.mix;
+        const bool use_read2 = (bl.ffn == 'E' && can_read2);
         RAD_ARCH_TRY(lay.mix_read.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_read", i),
                                           read_src(nm, i, "attention_connection",
                                                    "attention_norm"),
-                                          m.S, m.rd, m.act));
+                                          m.S, m.rd, m.act, true, !use_read2));
         if (bl.ffn == 'E') {
             WideRead::Src rs;
             rs.logit = nm.ckpt("layers.%d.shortcut_moe_reader.read_logit", i);
             rs.gain = nm.ckpt("layers.%d.shortcut_moe_pre_norm.weight", i);
             RAD_ARCH_TRY(lay.route_read.declare(b, nm, g, s.wr, i, nm.f("blk.%d.route_read", i),
-                                                rs, m.S, m.rd, m.route));
+                                                rs, m.S, m.rd, m.route, true, !use_read2));
+            if (use_read2)
+                RAD_ARCH_TRY(lay.read2.declare(b, g, s.wr, m.S, lay.mix_read, lay.route_read,
+                                               m.act, m.route));
         }
         const char* pre = nm.ckpt("layers.%d.attention", i);
         if (bl.mixer == 'M') {
+            lay.gdp.own_reduce = !can_ar_write;
             RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
                                          m.gdp_wire, GdpQ::Src::from(nm, pre)));
         } else {
-            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches,
-                                          m.sdsa_cfg));
+            Sdsa::Config sc = m.sdsa_cfg;
+            sc.reduce_out = !can_ar_write;
+            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches, sc));
         }
         RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
                                            write_src(nm, i, "attention_connection"), m.y, 0,
-                                           m.S));
+                                           m.S, can_ar_write));
         if (!bl.ffn) continue;
         const int j = bl.ffn_at;
         RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
                                           read_src(nm, j, "ffn_connection", "ffn_norm"), m.S,
-                                          m.rd, m.act));
-        rad_buf u2 = 0;
+                                          m.rd, m.act, !m.trunk_i8, true));
+        rad_buf u1 = m.y, u2 = 0;
+        bool ffn_fuse_ar = false;
         if (bl.ffn == '-') {
+            lay.dense.mlp.own_reduce = !can_ar_write;
             RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
                                            nm.ckpt("layers.%d", j)));
+            ffn_fuse_ar = can_ar_write && lay.dense.mlp.sharded;
         } else {
+            lay.moe.shared_own_reduce = !can_ar_write;
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
                                          nm.ckpt("layers.%d", j)));
-            u2 = m.moe_wire.sout;
+            if (can_ar_write && lay.moe.shared.sharded) {
+                u1 = m.moe_wire.sout;   /* partial shared output (reduced by ar_wres_write) */
+                u2 = m.y;               /* replicated routed output (added after reduce) */
+                ffn_fuse_ar = true;
+            } else {
+                u1 = m.y;
+                u2 = m.moe_wire.sout;
+            }
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
-                                           write_src(nm, j, "ffn_connection"), m.y, u2, m.S));
+                                           write_src(nm, j, "ffn_connection"), u1, u2, m.S,
+                                           ffn_fuse_ar));
     }
 
     /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
@@ -725,11 +752,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b,
              "NemoChonk-Nano (nemochonk_ktq): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (pass_rows=%lld); a %lld-stream wide residual; "
-             "%s trunk; MTP draft head %s; Pixtral tower %s",
+             "%s trunk; MTP draft head %s%s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              (long long)NemoChonkMoe::pass_rows(g, m.moe_cfg),
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
-             m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
+             m.have_mtp ? "enabled" : "disabled",
+             (m.have_mtp && m.mtp.q2)
+                 ? (m.mtp.dhead.op_drerank ? " (u2+rerank)" : " (u2)")
+                 : "",
+             m.vision.on ? "on" : "off");
     return RAD_OK;
 }
 
@@ -780,8 +811,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
         /* Both reads of a shortcut block see the block input (skeleton.md sec.3.5). */
-        l.mix_read.step(c, T);
-        if (l.bl.ffn == 'E') l.route_read.step(c, T);
+        if (l.read2.op) {
+            l.read2.step(c, T);
+        } else {
+            l.mix_read.step(c, T);
+            if (l.bl.ffn == 'E') l.route_read.step(c, T);
+        }
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         l.mix_write.step(c, T);

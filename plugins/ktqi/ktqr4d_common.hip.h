@@ -729,7 +729,8 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
       lds_barrier();
       typedef const __attribute__((address_space(1))) v2u* gv2;
       const _Float16* hst = (const _Float16*)lds;
-      const int nwv = (int)KTQR4D_BDIM / WAVE32, wv = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32));
+      const int nwv = (MATS == 2) ? (int)(KTQR4D_BDIM / WAVE32) : WV;
+      const int wv = (MATS == 2) ? __builtin_amdgcn_readfirstlane((int)(threadIdx.x / WAVE32)) : col_local;
       const int rc = row - (lane & 15);
       const v2u sr = *(gv2)((const unsigned char*)w.dn_suh + (size_t)(cb * 128 + 4 * lane) * 2);
       for (int i = wv; i < 16; i += nwv) {

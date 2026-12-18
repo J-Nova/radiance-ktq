@@ -527,6 +527,13 @@ struct MoeQKTQ {
     rad_op  op_sigmoid_scatter = 0;
     int64_t sigmoid_scatter_rows = 0;
     bool    sigmoid_scatter_gate = false;
+    /* `router_sigmoid_gemm_topk_scatter` (libr4d_nemochonk), fusing the sigmoid router GEMM +
+     * bias top-k + counting scatter into one chained launch for small steps (M <= 64). */
+    rad_op  op_sigmoid_gemm_scatter = 0;
+    int64_t sigmoid_gemm_rows = 0;
+    /* `relu2_clamped_quant_fp8` (libr4d_nemochonk), fusing ungated clamped ReLU^2 + per-32 UE8M0
+     * E4M3 FP8 quantization for MXFP4 experts (eliminates intermediate BF16 round-trip). */
+    rad_op  op_exp_relu2_fp8 = 0;
     /* The rotated re-quantisation of the block input, declared only when `expert_rot` is set and
      * the caller does not already write `w.hr`. */
     rad_op op_hq = 0;
@@ -2029,9 +2036,28 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 #ifdef RAD_ML5_RELU2_ROUND
     gq_exp.relu2_round = c.relu2_round != 0;
 #endif
-    RAD_ARCH_TRY(gq_exp.declare(b, g_exp, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
-                                false, rot && (!a8 || down_codebook_fp8), act_limit,
-                                c.swiglu_step != 0));
+    op_exp_relu2_fp8 = 0;
+    if (!c.calib && !c.expert_ktqi && !act_bf16() && c.ungated && c.relu2_limit > 0.0 &&
+        c.expert_mx && down_eff.group == 32 && down_eff.ue8m0 && !a8 && !rot &&
+        !down_eff.q8_fed && down_eff.q && down_eff.s && (c.n_ff_exp % 128) == 0 &&
+        rad_op_declared(b, "relu2_clamped_quant_fp8")) {
+        op_exp_relu2_fp8 = rw(b, RAD_OP(b, "relu2_clamped_quant_fp8",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                                   RAD_INT("n", c.n_ff_exp),
+                                                   RAD_INT("group", 32),
+                                                   RAD_INT("ue8m0", 1),
+                                                   RAD_F64("limit", c.relu2_limit),
+                                                   RAD_INT("round", c.relu2_round ? 1 : 0),
+                                                   RAD_STR("dtype", g.dtype)),
+                                        RAD_NOWEIGHTS),
+                              { w.egu }, { down_eff.q, down_eff.s });
+        if (!op_exp_relu2_fp8) return RAD_E_INVAL;
+        gq_exp.a = down_eff;
+    } else {
+        RAD_ARCH_TRY(gq_exp.declare(b, g_exp, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
+                                    false, rot && (!a8 || down_codebook_fp8), act_limit,
+                                    c.swiglu_step != 0));
+    }
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class plain rotated-int8 (fmt 10) cohort has no clamps, no protected experts, and
      * 128-aligned width. Eliminates the intermediate bf16 plane write/read and the
@@ -2620,6 +2646,35 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 rad_op_writes(b, op_sigmoid_scatter, wr, n_wr);
             }
             sigmoid_scatter_gate = op_sigmoid_scatter && gate;
+            op_sigmoid_gemm_scatter = 0;
+            sigmoid_gemm_rows = 0;
+            if (!grouped && !c.router_score && !prot_list && !scatter_inv && !gate &&
+                rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")) {
+                const int64_t rk = c.router_k ? c.router_k : g.n_embd;
+                int64_t smax = std::min<int64_t>(sigmoid_scatter_rows, 64);
+                if (smax * c.top_k > 1024) smax = 1024 / c.top_k;
+                if (smax >= 1 && (rk % 16) == 0 && c.n_expert_all <= 512 && c.top_k <= 32) {
+                    const RadParam sgp[] = {
+                        RAD_RANGE("M", 1, smax), RAD_INT("K", rk),
+                        RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
+                        RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
+                        RAD_INT("expert_base", c.expert_base),
+                        RAD_F64("route_scale", c.route_scale),
+                        RAD_STR("dtype", g.dtype),
+                    };
+                    const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
+                    op_sigmoid_gemm_scatter = rad_decl_op_optional(
+                        b, "router_sigmoid_gemm_topk_scatter", sgp,
+                        (int)(sizeof sgp / sizeof sgp[0]), sgw, 2);
+                    if (op_sigmoid_gemm_scatter) {
+                        const rad_buf rd[1] = { w.route ? w.route : w.h.x };
+                        const rad_buf wr[6] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
+                        rad_op_reads (b, op_sigmoid_gemm_scatter, rd, 1);
+                        rad_op_writes(b, op_sigmoid_gemm_scatter, wr, 6);
+                        sigmoid_gemm_rows = smax;
+                    }
+                }
+            }
         }
     }
 
@@ -2814,8 +2869,19 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
     const bool rfused = op_router_fused && rows <= router_fused_rows;
-    const bool sfused = selection_fused(rows, vl_mask);
-    if (sfused) {
+    const bool sgfused = op_sigmoid_gemm_scatter && rows <= sigmoid_gemm_rows &&
+                         !(glm_router.masked() && vl_mask);
+    const bool sfused = !sgfused && selection_fused(rows, vl_mask);
+    if (sgfused) {
+        const rad_buf r_in = w.route ? w.route : w.h.x;
+        const int64_t rk   = c.router_k ? c.router_k : g.n_embd;
+        RAD_ISSUE_N(c_, op_sigmoid_gemm_scatter, rows,
+                    brow_slice(r_in, r0, rows, rk),
+                    RAD_W(glm_router.projection), RAD_W(glm_router.correction),
+                    brow_slice(w.logits, r0, rows, ne_all),
+                    brow_slice(w.ids, r0, rows, k), brow_slice(w.ew, r0, rows, k),
+                    brows(w.sorted, rows * k), brows(w.eoff, ne + 1), ecnt);
+    } else if (sfused) {
         glm_router.project(c_, r0, rows, r0);
         RAD_ISSUE_N(c_, op_sigmoid_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
                     RAD_W(glm_router.correction), brow_slice(w.ids, r0, rows, k),
@@ -2844,7 +2910,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
-    if (rfused || sfused) {
+    if (rfused || sfused || sgfused) {
         /* the fused router wrote all five */
     } else if (op_topk_scatter && rows <= topk_scatter_rows) {
         RAD_ISSUE_N(c_, op_topk_scatter, rows, brow_slice(w.logits, r0, rows, ne_all),
@@ -2947,7 +3013,13 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (side && !side_first) side->at(0);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (!c.expert_ktqi && !use_gu_gated) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
+    if (!c.expert_ktqi && !use_gu_gated) {
+        if (op_exp_relu2_fp8)
+            RAD_ISSUE_N(c_, op_exp_relu2_fp8, rows * k, brows(w.egu, rows * k),
+                        brows(w.eff.q, rows * k), brows(w.eff.s, rows * k), RAD_NONE);
+        else
+            gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
+    }
     const KtqAq* aq_sh = nullptr;
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) {
         if (sh_dn_ktq && aq_sh_dn.op) {

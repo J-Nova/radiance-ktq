@@ -152,7 +152,7 @@ struct GdpQ {
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
     rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
-    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_ar = 0;
+    rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_post_i8 = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -265,29 +265,52 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
-    /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
-    op_gate = rw(b, RAD_OP(b, "act_mul",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
-                                      RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
-                           RAD_NOWEIGHTS),
-                 { w.in, w.core }, { w.o.x });
-    op_norm = rw(b, RAD_OP(b, "rmsnorm",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * H),
-                                      RAD_INT("n", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_NOWEIGHTS),
-                 { w.o.x }, { w.o.x });
-    op_gain = rw(b, RAD_OP(b, "mul_weight",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_WEIGHTS(w_gain)),
-                 { w.o.x }, { w.o.x });
-    if (!op_ab || !op_conv || !op_update || !op_chunk || !op_gate || !op_norm || !op_gain)
-        return RAD_E_INVAL;
-
     const char* on = nm.f("blk.%d.gdp_out", l);
     RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
-    if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+
+    /* Fused 4-in-1 GDP post-update (silu*core + head_v=64 RMSNorm + gain + FWHT128 + int8 quant)
+     * when libr4d_nemochonk is loaded and gdp_out consumes rotated int8 activations. */
+    op_post_i8 = 0;
+    op_gate = op_norm = op_gain = 0;
+    const bool fuse_post = (out.probed_i8 && out.probed_g8 == g.i8_group && g.i8_group > 0 &&
+                            (g.i8_group == 128 || g.i8_group == 256) &&
+                            cfg.head_v == 64 && (zd % g.i8_group) == 0 &&
+                            w.o.q8 && w.o.s8 &&
+                            rad_op_declared(b, "gdp_post_had_quant_i8g"));
+    if (fuse_post) {
+        op_post_i8 = rw(b, RAD_OP(b, "gdp_post_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                             RAD_INT("head_v", cfg.head_v),
+                                             RAD_INT("group", g.i8_group),
+                                             RAD_F64("eps", cfg.norm_eps),
+                                             RAD_STR("dtype", "bf16")),
+                                  RAD_WEIGHTS(w_gain)),
+                        { w.in, w.core }, { w.o.q8, w.o.s8 });
+        if (!op_post_i8) return RAD_E_INVAL;
+        w.o.q8_fed = true;
+        w.o.q8_rot = true;
+    } else {
+        /* The mamba2 gate (see the header): silu(z) * o, the norm over each head's head_v, the gain. */
+        op_gate = rw(b, RAD_OP(b, "act_mul",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                          RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.in, w.core }, { w.o.x });
+        op_norm = rw(b, RAD_OP(b, "rmsnorm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * H),
+                                          RAD_INT("n", cfg.head_v), RAD_F64("eps", cfg.norm_eps),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS),
+                     { w.o.x }, { w.o.x });
+        op_gain = rw(b, RAD_OP(b, "mul_weight",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(w_gain)),
+                     { w.o.x }, { w.o.x });
+        if (!op_gate || !op_norm || !op_gain) return RAD_E_INVAL;
+        if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
+    }
+    if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
@@ -337,10 +360,15 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
     }
-    RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
-    RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
-    RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
-    q_o.step(c, T);
+    if (op_post_i8) {
+        RAD_ISSUE_N(c, op_post_i8, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T),
+                    RAD_W(w_gain), brows(w.o.q8, T), brows(w.o.s8, T), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
+        RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
+        RAD_ISSUE_N(c, op_gain, T, brows(w.o.x, T), RAD_W(w_gain), brows(w.o.x, T));
+        q_o.step(c, T);
+    }
     out.step(c, w.o, w.out, T);
     if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
 }

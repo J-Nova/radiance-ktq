@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 keptn42
+/* r4d_gdp_update_rsplit.hip -- Row-split chained GDP recurrent decode/verify kernel for gfx1201.
+ *
+ * Stock libr4d r4d_gdp.hip uses GVS=32 rows/WG x 4 lanes/row (128 threads/WG), launching only
+ * (64/32)*12 = 24 workgroups at NemoChonk TP2 (37% CU utilization on 64-CU R9700) with 32 state
+ * floats per thread.
+ *
+ * This kernel uses GVS=8 rows/WG x 8 lanes/row (64 threads/WG = 2 waves/WG), launching
+ * (64/8)*12 = 96 workgroups at TP2 (1.5 WGs/CU = 100% CU utilization) with only 16 state floats
+ * per thread (4 coalesced 16B float4s = 128B full cache-line accesses per row), zero spills, and
+ * full r4dchain support for both anchor replay and update launches.
+ */
+
+#include <hip/hip_runtime.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#include "r4d_args.h"
+#include "../../common/r4d_chain.h"
+#include "r4d_common.h"
+#include "r4d_emit.h"
+#include "r4d_plugin.h"
+
+namespace {
+
+constexpr int kGkd   = 128;
+constexpr int kGvs   = 8;
+constexpr int kRowL  = 8;
+constexpr int kUThr  = kGvs * kRowL;   /* 64 threads = 2 waves/WG */
+constexpr int kMaxN  = 4;
+
+enum {
+    GP_Q = 0, GP_K = 1, GP_V = 2, GP_A = 3, GP_B = 4,
+    GP_ALOG = 5, GP_DTB = 6, GP_STATE = 7, GP_IDX = 8, GP_CU = 9,
+};
+
+struct NemoGdpArgs {
+    const uint16_t *q, *k, *v, *a, *b;
+    long qp, kp, vp, ap, bp, op;
+    const float *alog, *dtb;
+    float* state;
+    long ss0, ss1, slots;
+    const int* sidx;
+    long is0, is1, iw;
+    const int *cu, *acc, *init;
+    uint16_t* o;
+    int H, V, n, verify, anchor;
+    float scale, eps;
+    int N;
+};
+
+__device__ __forceinline__ float bfv(uint16_t h) {
+    return __builtin_bit_cast(float, (unsigned)h << 16);
+}
+__device__ __forceinline__ uint16_t bf_rne(float f) {
+    unsigned u = __builtin_bit_cast(unsigned, f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+__device__ __forceinline__ float softplus20(float x) {
+    if (x > 20.0f) return x;
+    return x > 0.0f ? x + log1pf(expf(-x)) : log1pf(expf(x));
+}
+__device__ __forceinline__ float sigmoidf_(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+__device__ __forceinline__ float xor_lane_f(float v, int mask) {
+    const int l = (int)(threadIdx.x & 31u);
+    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
+}
+__device__ __forceinline__ float wave_sum_f(float x) {
+    x += xor_lane_f(x, 16);
+    x += xor_lane_f(x, 8);
+    x += xor_lane_f(x, 4);
+    x += xor_lane_f(x, 2);
+    x += xor_lane_f(x, 1);
+    return x;
+}
+__device__ __forceinline__ float row8_sum_f(float x) {
+    x += xor_lane_f(x, 1);
+    x += xor_lane_f(x, 2);
+    x += xor_lane_f(x, 4);
+    return x;
+}
+
+__device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
+    __shared__ float kn[kMaxN + 1][kGkd];
+    const int sl   = (int)blockIdx.x;
+    const int h    = (int)blockIdx.y;
+    const int s    = (int)blockIdx.z;
+    const int tid  = (int)threadIdx.x;
+    const int part = tid & (kRowL - 1);
+    const int e    = sl * kGvs + (tid >> 3);
+    const int w    = tid >> 5;
+    const int lane = tid & 31;
+
+    const int b0 = g.cu[s], e0 = g.cu[s + 1];
+    if (e0 <= b0) return;
+    const int na = g.acc ? g.acc[s] : 1;
+    const int rcol = g.verify && !g.anchor ? na - 1 : 0;
+    if (rcol < 0 || rcol >= g.iw) return;
+    const long read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
+    const long fac  = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1L;
+    uint16_t* const orow = g.o + (long)h * g.V + e;
+    if (read < 0 || (g.anchor && fac < 0)) {
+        if (part == 0)
+            for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
+        return;
+    }
+    if (read >= g.slots || fac >= g.slots) return;
+
+    const bool warm = !g.init || g.init[s] != 0;
+    const int n = g.n;
+    const int R = 1 + n * (kGkd + g.V + 1);
+    float S[16];
+    const float alog = g.alog[h], dtb = g.dtb[h];
+
+    for (int t = b0; t < e0; ++t) {
+        float vv[kMaxN], bl[kMaxN];
+#pragma unroll
+        for (int j = 0; j < kMaxN; ++j) {
+            vv[j] = j < n ? bfv(g.v[(long)t * g.vp + (long)(h * n + j) * g.V + e]) : 0.f;
+            bl[j] = j < n ? bfv(g.b[(long)t * g.bp + h * n + j]) : 0.f;
+        }
+        const float ax = bfv(g.a[(long)t * g.ap + h]);
+
+        uint2 kq[3];
+#pragma unroll
+        for (int zz = 0; zz < 3; ++zz) {
+            const int z = w + zz * 2;
+            kq[zz] = make_uint2(0u, 0u);
+            if (z <= n) {
+                const uint16_t* src = z < n ? g.k + (long)t * g.kp + (long)(h * n + z) * kGkd
+                                            : g.q + (long)t * g.qp + (long)h * kGkd;
+                kq[zz] = *(const uint2*)(src + lane * 4);
+            }
+        }
+        if (t == b0) {
+            const float* sp = g.state + read * g.ss0 + (long)h * g.ss1 + (long)e * kGkd;
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float4 x = warm ? *(const float4*)(sp + 4 * (part + 8 * m))
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+                S[4 * m + 0] = x.x;
+                S[4 * m + 1] = x.y;
+                S[4 * m + 2] = x.z;
+                S[4 * m + 3] = x.w;
+            }
+        }
+#pragma unroll
+        for (int zz = 0; zz < 3; ++zz) {
+            const int z = w + zz * 2;
+            if (z > n) break;
+            const uint2 wv = kq[zz];
+            const float x0 = bfv((uint16_t)(wv.x & 0xffffu));
+            const float x1 = bfv((uint16_t)(wv.x >> 16));
+            const float x2 = bfv((uint16_t)(wv.y & 0xffffu));
+            const float x3 = bfv((uint16_t)(wv.y >> 16));
+            const float ss = wave_sum_f(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+            const float r  = (z < n ? 1.0f : g.scale) / sqrtf(ss + g.eps);
+            *(float4*)&kn[z][lane * 4] = make_float4(x0 * r, x1 * r, x2 * r, x3 * r);
+        }
+        __syncthreads();
+
+        const float gdec  = -expf(alog) * softplus20(ax + dtb);
+        const float alpha = expf(gdec);
+#pragma unroll
+        for (int d = 0; d < 16; ++d) S[d] *= alpha;
+
+        for (int j = 0; j < n; ++j) {
+            float4 kk[4];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) kk[m] = *(const float4*)&kn[j][4 * (part + 8 * m)];
+            float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+            for (int m = 0; m < 4; m += 2) {
+                p0 = __builtin_fmaf(S[4 * m + 0], kk[m].x, p0);
+                p0 = __builtin_fmaf(S[4 * m + 1], kk[m].y, p0);
+                p0 = __builtin_fmaf(S[4 * m + 2], kk[m].z, p0);
+                p0 = __builtin_fmaf(S[4 * m + 3], kk[m].w, p0);
+                p1 = __builtin_fmaf(S[4 * m + 4], kk[m + 1].x, p1);
+                p1 = __builtin_fmaf(S[4 * m + 5], kk[m + 1].y, p1);
+                p1 = __builtin_fmaf(S[4 * m + 6], kk[m + 1].z, p1);
+                p1 = __builtin_fmaf(S[4 * m + 7], kk[m + 1].w, p1);
+            }
+            const float pred = row8_sum_f(p0 + p1);
+            const float u    = sigmoidf_(bl[j]) * (vv[j] - pred);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                S[4 * m + 0] = __builtin_fmaf(u, kk[m].x, S[4 * m + 0]);
+                S[4 * m + 1] = __builtin_fmaf(u, kk[m].y, S[4 * m + 1]);
+                S[4 * m + 2] = __builtin_fmaf(u, kk[m].z, S[4 * m + 2]);
+                S[4 * m + 3] = __builtin_fmaf(u, kk[m].w, S[4 * m + 3]);
+            }
+        }
+
+        {
+            float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+            for (int m = 0; m < 4; m += 2) {
+                const float4 q0 = *(const float4*)&kn[n][4 * (part + 8 * m)];
+                const float4 q1 = *(const float4*)&kn[n][4 * (part + 8 * m + 8)];
+                p0 = __builtin_fmaf(S[4 * m + 0], q0.x, p0);
+                p0 = __builtin_fmaf(S[4 * m + 1], q0.y, p0);
+                p0 = __builtin_fmaf(S[4 * m + 2], q0.z, p0);
+                p0 = __builtin_fmaf(S[4 * m + 3], q0.w, p0);
+                p1 = __builtin_fmaf(S[4 * m + 4], q1.x, p1);
+                p1 = __builtin_fmaf(S[4 * m + 5], q1.y, p1);
+                p1 = __builtin_fmaf(S[4 * m + 6], q1.z, p1);
+                p1 = __builtin_fmaf(S[4 * m + 7], q1.w, p1);
+            }
+            const float o = row8_sum_f(p0 + p1);
+            if (part == 0) orow[(long)t * g.op] = bf_rne(o);
+        }
+
+        if (g.anchor) {
+            if ((long)(t - b0 + 1) * R <= (long)g.V * kGkd) {
+                float* rb = g.state + fac * g.ss0 + (long)h * g.ss1 + (long)(t - b0) * R;
+                if (sl == 0 && tid == 0) rb[0] = gdec;
+                for (int j = 0; j < n; ++j) {
+                    float* kb = rb + 1 + j * (kGkd + g.V + 1);
+                    if (sl == 0) {
+                        kb[tid]      = kn[j][tid];
+                        kb[tid + 64] = kn[j][tid + 64];
+                    }
+                    if (sl == 0 && tid == 0) kb[kGkd + g.V] = sigmoidf_(bl[j]);
+                    if (part == 0) kb[kGkd + e] = vv[j];
+                }
+            }
+        }
+
+        const int wcol = g.verify ? t - b0 : 0;
+        if (!g.anchor && (g.verify || t + 1 == e0) && wcol < g.iw) {
+            const long wr = g.sidx[(long)s * g.is0 + (long)wcol * g.is1];
+            if (wr >= 0 && wr < g.slots) {
+                float* sp = g.state + wr * g.ss0 + (long)h * g.ss1 + (long)e * kGkd;
+#pragma unroll
+                for (int m = 0; m < 4; ++m)
+                    *(float4*)(sp + 4 * (part + 8 * m)) =
+                        make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
+    __shared__ float kn[kMaxN][kGkd];
+    const int sl   = (int)blockIdx.x;
+    const int h    = (int)blockIdx.y;
+    const int s    = (int)blockIdx.z;
+    const int tid  = (int)threadIdx.x;
+    const int part = tid & (kRowL - 1);
+    const int e    = sl * kGvs + (tid >> 3);
+
+    const int b0 = g.cu[s], e0 = g.cu[s + 1];
+    if (e0 <= b0) return;
+    const long anc = g.sidx[(long)s * g.is0];
+    const long fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
+    if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+
+    const bool warm = !g.init || g.init[s] != 0;
+    const int n = g.n;
+    const int R = 1 + n * (kGkd + g.V + 1);
+    const int na = g.acc ? g.acc[s] : 1;
+    float* const arow = g.state + anc * g.ss0 + (long)h * g.ss1 + (long)e * kGkd;
+    float S[16];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const float4 x = warm ? *(const float4*)(arow + 4 * (part + 8 * m))
+                              : make_float4(0.f, 0.f, 0.f, 0.f);
+        S[4 * m + 0] = x.x;
+        S[4 * m + 1] = x.y;
+        S[4 * m + 2] = x.z;
+        S[4 * m + 3] = x.w;
+    }
+
+    if (warm) {
+        const float* fb = g.state + fac * g.ss0 + (long)h * g.ss1;
+        for (int i = 0; i < na; ++i) {
+            const float* rb = fb + (long)i * R;
+            const float alpha = expf(rb[0]);
+#pragma unroll
+            for (int d = 0; d < 16; ++d) S[d] *= alpha;
+            for (int j = 0; j < n; ++j) {
+                const float* kb = rb + 1 + j * (kGkd + g.V + 1);
+                kn[j][tid]      = kb[tid];
+                kn[j][tid + 64] = kb[tid + 64];
+                __syncthreads();
+                const float vj = kb[kGkd + e], bt = kb[kGkd + g.V];
+                float4 kk[4];
+#pragma unroll
+                for (int m = 0; m < 4; ++m) kk[m] = *(const float4*)&kn[j][4 * (part + 8 * m)];
+                float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+                for (int m = 0; m < 4; m += 2) {
+                    p0 = __builtin_fmaf(S[4 * m + 0], kk[m].x, p0);
+                    p0 = __builtin_fmaf(S[4 * m + 1], kk[m].y, p0);
+                    p0 = __builtin_fmaf(S[4 * m + 2], kk[m].z, p0);
+                    p0 = __builtin_fmaf(S[4 * m + 3], kk[m].w, p0);
+                    p1 = __builtin_fmaf(S[4 * m + 4], kk[m + 1].x, p1);
+                    p1 = __builtin_fmaf(S[4 * m + 5], kk[m + 1].y, p1);
+                    p1 = __builtin_fmaf(S[4 * m + 6], kk[m + 1].z, p1);
+                    p1 = __builtin_fmaf(S[4 * m + 7], kk[m + 1].w, p1);
+                }
+                const float pred = row8_sum_f(p0 + p1);
+                const float u    = bt * (vj - pred);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    S[4 * m + 0] = __builtin_fmaf(u, kk[m].x, S[4 * m + 0]);
+                    S[4 * m + 1] = __builtin_fmaf(u, kk[m].y, S[4 * m + 1]);
+                    S[4 * m + 2] = __builtin_fmaf(u, kk[m].z, S[4 * m + 2]);
+                    S[4 * m + 3] = __builtin_fmaf(u, kk[m].w, S[4 * m + 3]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+        *(float4*)(arow + 4 * (part + 8 * m)) =
+            make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
+}
+
+template <class CH>
+__global__ __launch_bounds__(kUThr)
+void nemo_gdp_update_rsplit_kernel(NemoGdpArgs g) {
+    if constexpr (CH::on) r4d_chain_wait();
+    gdp_update_rsplit_body(g);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+template <class CH>
+__global__ __launch_bounds__(kUThr)
+void nemo_gdp_replay_rsplit_kernel(NemoGdpArgs g) {
+    if constexpr (CH::on) r4d_chain_wait();
+    gdp_replay_rsplit_body(g);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+long long gdp_rows(const RadTensor* t, long long T, long long width) {
+    if (!t || !t->data || t->rank < 1 || t->shape[0] != T) return -1;
+    long long inner = 1;
+    for (uint32_t i = 1; i < t->rank; ++i) inner *= t->shape[i];
+    if (t->rank == 1) inner = 1;
+    if (inner != width) return -1;
+    long long span = 1;
+    for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != span) return -1;
+        span *= t->shape[i];
+    }
+    return t->rank >= 2 ? t->stride[0] : width;
+}
+
+bool al16(const void* p) { return (((uintptr_t)p) & 15u) == 0u; }
+
+int seqs_of(const RadTensor* cu, int* out_n) {
+    if (!cu || !cu->data || cu->dtype != RAD_I32 || cu->rank != 1 || cu->shape[0] < 2 ||
+        cu->stride[0] != 1)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long n = cu->shape[0] - 1;
+    if (n < 1 || n > 65535) return R4D_NO(RAD_E_SHAPE);
+    *out_n = (int)n;
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 13) return R4D_NO(RAD_E_INVAL);
+    for (int i = 0; i < 10; ++i)
+        if (!r4d_opt(a, i)) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* o = r4d_opt(a, 12);
+    if (!o) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* acc  = r4d_opt(a, 10);
+    const RadTensor* init = r4d_opt(a, 11);
+
+    NemoGdpArgs g{};
+    const long long H = r4d_geti_or(a, "heads", 0);
+    const long long K = r4d_geti_or(a, "head_k", 0);
+    const long long V = r4d_geti_or(a, "head_v", 0);
+    const long long n = r4d_geti_or(a, "householder", 0);
+    if (K != kGkd || V < kGvs || V > 128 || (V % kGvs) != 0 || n < 1 || n > kMaxN ||
+        H < 1 || H > 65535)
+        return R4D_NO(RAD_E_SHAPE);
+
+    const char* mode = r4d_gets(a, "mode");
+    if (!mode) return R4D_NO(RAD_E_INVAL);
+    if (!std::strcmp(mode, "verify")) g.verify = 1;
+    else if (std::strcmp(mode, "prefill")) return R4D_NO(RAD_E_INVAL);
+    const char* form = r4d_gets(a, "state_form");
+    if (form && std::strcmp(form, "anchor") && std::strcmp(form, "per_candidate"))
+        return R4D_NO(RAD_E_INVAL);
+    g.anchor = g.verify && form && !std::strcmp(form, "anchor");
+
+    g.scale = (float)r4d_getf(a, "scale", 1.0);
+    g.eps   = (float)r4d_getf(a, "l2_eps", 1e-6);
+    if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0.0f) return R4D_NO(RAD_E_SHAPE);
+
+    const RadTensor *q  = r4d_opt(a, GP_Q),    *k  = r4d_opt(a, GP_K),
+                    *v  = r4d_opt(a, GP_V),    *ga = r4d_opt(a, GP_A),
+                    *gb = r4d_opt(a, GP_B),    *al = r4d_opt(a, GP_ALOG),
+                    *dt = r4d_opt(a, GP_DTB),  *st = r4d_opt(a, GP_STATE),
+                    *idx = r4d_opt(a, GP_IDX), *cu = r4d_opt(a, GP_CU);
+    if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16 ||
+        ga->dtype != RAD_BF16 || gb->dtype != RAD_BF16 || o->dtype != RAD_BF16 ||
+        al->dtype != RAD_F32 || dt->dtype != RAD_F32 || st->dtype != RAD_F32 ||
+        idx->dtype != RAD_I32 || (acc && acc->dtype != RAD_I32) ||
+        (init && init->dtype != RAD_I32))
+        return R4D_NO(RAD_E_DTYPE);
+
+    int N = 0;
+    if (const int rc = seqs_of(cu, &N); rc != RAD_OK) return rc;
+    const long long T = q->rank >= 1 ? q->shape[0] : 0;
+    if (T < 1 || T * n >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);
+
+    const long long qp = gdp_rows(q, T, H * K);
+    const long long kp = gdp_rows(k, T, H * n * K);
+    const long long vp = gdp_rows(v, T, H * n * V);
+    const long long ap = gdp_rows(ga, T, H);
+    const long long bp = gdp_rows(gb, T, H * n);
+    const long long op = gdp_rows(o, T, H * V);
+    if (qp < 0 || kp < 0 || vp < 0 || ap < 0 || bp < 0 || op < 0) return R4D_NO(RAD_E_STRIDE);
+    if (!al16(q->data) || !al16(k->data) || (qp & 7) || (kp & 7)) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(al) != H || r4d_numel(dt) != H || !r4d_contig(al) || !r4d_contig(dt))
+        return R4D_NO(RAD_E_SHAPE);
+    if (st->rank != 4 || st->shape[1] != H || st->shape[2] != V || st->shape[3] != K)
+        return R4D_NO(RAD_E_SHAPE);
+    if (st->stride[3] != 1 || st->stride[2] != K || (st->stride[0] & 3) || (st->stride[1] & 3) ||
+        !al16(st->data))
+        return R4D_NO(RAD_E_STRIDE);
+    if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+    if ((acc && (r4d_numel(acc) < N || acc->stride[acc->rank - 1] != 1)) ||
+        (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1)))
+        return R4D_NO(RAD_E_SHAPE);
+
+    g.q = (const uint16_t*)q->data;  g.k = (const uint16_t*)k->data;
+    g.v = (const uint16_t*)v->data;  g.a = (const uint16_t*)ga->data;
+    g.b = (const uint16_t*)gb->data; g.o = (uint16_t*)o->data;
+    g.qp = qp; g.kp = kp; g.vp = vp; g.ap = ap; g.bp = bp; g.op = op;
+    g.alog = (const float*)al->data; g.dtb = (const float*)dt->data;
+    g.state = (float*)st->data; g.ss0 = st->stride[0]; g.ss1 = st->stride[1]; g.slots = st->shape[0];
+    g.sidx = (const int*)idx->data; g.is0 = idx->stride[0]; g.is1 = idx->stride[1]; g.iw = idx->shape[1];
+    g.cu = (const int*)cu->data;
+    g.acc = acc ? (const int*)acc->data : nullptr;
+    g.init = init ? (const int*)init->data : nullptr;
+    g.H = (int)H; g.V = (int)V; g.n = (int)n; g.N = N;
+
+    if (g.anchor && (g.iw < 4 || 6 * (1 + n * (kGkd + V + 1)) > V * kGkd)) return R4D_NO(RAD_E_SHAPE);
+
+    const dim3 grid((unsigned)(V / kGvs), (unsigned)H, (unsigned)N);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const hipStream_t stream = (hipStream_t)s;
+
+    if (g.anchor) {
+        const int rcr = ch
+            ? R4D_EMIT(stream, (nemo_gdp_replay_rsplit_kernel<r4dchain>), grid, dim3(kUThr), 0, g)
+            : R4D_EMIT(stream, (nemo_gdp_replay_rsplit_kernel<R4dUnchained>), grid, dim3(kUThr), 0, g);
+        if (rcr != RAD_OK) return rcr;
+    }
+    return ch
+        ? R4D_EMIT(stream, (nemo_gdp_update_rsplit_kernel<r4dchain>), grid, dim3(kUThr), 0, g)
+        : R4D_EMIT(stream, (nemo_gdp_update_rsplit_kernel<R4dUnchained>), grid, dim3(kUThr), 0, g);
+}
