@@ -30,6 +30,7 @@ typedef struct {
     int mode;
     int form;     /* 0 = auto, 1 = decode, 2 = prefill */
     int i8_wide;
+    int bm128_mult; /* default 64 when i8_wide != 0; KTQI_MOE_BM128_MULT=0 disables */
     int h_a8;     /* benchmark-only opt-in (default 0) */
     int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
     int ksn_set;
@@ -65,6 +66,16 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     /* KTQI_MOE_I8_WIDE=0 (tests, benches): keep ktqi_moe_rw_for_exp's tiles a unit (default: ktqi_moe_rw_i8's). */
     const char* w = getenv("KTQI_MOE_I8_WIDE");
     out->i8_wide = !(w && w[0] == '0' && !w[1]);
+
+    /* KTQI_MOE_BM128_MULT=N (default 64 when i8_wide is enabled; 0 disables): use rw=128 (NPW=1, MT=8) I8 prefill
+     * tiles for down and down_gather when K >= 1024 and T >= N * n_expert. */
+    const char* bm = getenv("KTQI_MOE_BM128_MULT");
+    if (bm && *bm) {
+        const int v = atoi(bm);
+        out->bm128_mult = (v > 0 && v <= 1024) ? v : 0;
+    } else {
+        out->bm128_mult = out->i8_wide ? KTQI_MOE_BM128_MULT_DEFAULT : 0;
+    }
 
     /* KTQI_MOE_H_A8=1 (benchmark-only opt-in, default 0; not part of the supported serving contract):
      * fuse compact a8g128 + MAD byte-sum quantization into gate_up/up's h_rot=1 epilogue when running
@@ -126,6 +137,7 @@ typedef struct {
     int shared_suh;
     int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
     int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
+    int bm128_mult;   /* from KTQI_MOE_BM128_MULT (default 64 when i8_wide; 0 disables) */
     int ksn_set;      /* 1 if option.moe-ksn != "auto" */
     int ksn_val;
 } KtqiMoeInst;
@@ -181,6 +193,7 @@ static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
     out->h_a8 = env->h_a8;
     out->shared_suh = env->shared_suh;
     out->i8_wide_mult = env->i8_wide ? 16 : 0;
+    out->bm128_mult = env->bm128_mult;
     out->ksn_set = env->ksn_set;
     out->ksn_val = env->ksn_val;
     const KtqiMoeInst* inst = a ? (const KtqiMoeInst*)a->instance : NULL;
@@ -483,10 +496,21 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int64_t mats = gate_up ? 2 : 1;
     /* the int8 tile alone: wide rw=64 tiles when T >= moe-i8-wide-mult * n_expert (default 16;
-     * 0 or KTQI_MOE_I8_WIDE=0 disables). */
+     * 0 or KTQI_MOE_I8_WIDE=0 disables). For down (MATS=1, !up), switch to BM=128 (rw=128, NPW=1, MT=8)
+     * when min_cols >= 1024, T >= bm128_mult * n_expert (default 64; KTQI_MOE_BM128_MULT=0 disables),
+     * and unchained. */
+    const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     if (is_prefill && mode == KTQI_MOE_MODE_I8 && opt.i8_wide_mult > 0 &&
-        T >= (int64_t)opt.i8_wide_mult * g.n_expert)
+        T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
         rw = ktqi_moe_rw_i8(gate_up);
+        int64_t min_cols = g.K;
+        for (int c = 0; c < n_class; ++c)
+            if (g.K_q[c] < min_cols) min_cols = g.K_q[c];
+        if (!gate_up && !is_up && min_cols >= 1024 && opt.bm128_mult > 0 && g.n_expert > 0 &&
+            T >= (int64_t)opt.bm128_mult * g.n_expert &&
+            !(chain && (T + g.top_k - 1) / g.top_k <= 64))
+            rw = ktqi_moe_rw_i8_bm128();
+    }
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     const int dn_narrow = is_dn && g.y_cols <= 1024 && g.K >= 1024;
     const int dn_ep = is_dn && g.n_expert <= 32 && g.K >= 768;
@@ -586,7 +610,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->q.cb = g.cb;
     q->q.ksn = ksn;
     q->q.part = ksn > 1 ? (float*)((char*)a->scratch + ub + reg_b) : 0;
-    q->chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+    q->chain = chain;
     return RAD_OK;
 }
 
@@ -692,8 +716,12 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
     moe_resolve_opts(a, &opt);
     int rw = form_rw(T, g.top_k, g.n_expert, 0);
     const int is_prefill = rw != 16;
-    if (is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert)
+    if (is_prefill && opt.i8_wide_mult > 0 && T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
         rw = ktqi_moe_rw_i8(0);
+        if (g.K >= 1024 && opt.bm128_mult > 0 && g.n_expert > 0 &&
+            T >= (int64_t)opt.bm128_mult * g.n_expert)
+            rw = ktqi_moe_rw_i8_bm128();
+    }
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     /* Match fill()'s producer mode resolution: gate_up / up only wrote compact a8g128 into h
      * when it resolved to AUTO or I8 (never on F16 or DOT). */
