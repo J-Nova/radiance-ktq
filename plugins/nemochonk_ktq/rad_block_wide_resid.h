@@ -342,22 +342,24 @@ struct WideWrite {
                 fused_read = true;
             }
         }
-        if (!fused_read && fuse_ar && g.world == 2 && rad_op_declared(b, "ar_wres_write")) {
-            ar_write_max_rows = std::min<int64_t>(g.max_tok, 64);
-            const RadParam aps[] = {
-                RAD_INT("world_size", g.world), RAD_RANGE("M", 1, ar_write_max_rows),
-                RAD_INT("n", g.n_embd), RAD_INT("streams", c.streams),
-                RAD_F64("max_forget", c.max_forget), RAD_STR("dtype", "bf16"),
-                RAD_INT("reduce_u2", red_u2 ? 1 : 0),
-            };
-            const rad_weight ws[] = { wl, rl };
-            op_ar_write = rad_decl_op(b, "ar_wres_write", aps, (int)(sizeof aps / sizeof aps[0]),
-                                      ws, 2);
-            if (u2) op_ar_write = rw(b, op_ar_write, { u, u2, S }, { S });
-            else    op_ar_write = rw(b, op_ar_write, { u, S }, { S });
+        if (!fused_read && fuse_ar && g.world == 2) {
+            if ((!u2 || red_u2) && rad_op_declared(b, "ar_wres_write")) {
+                ar_write_max_rows = std::min<int64_t>(g.max_tok, 64);
+                const RadParam aps[] = {
+                    RAD_RANGE("M", 1, ar_write_max_rows), RAD_INT("n", g.n_embd),
+                    RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
+                    RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16"),
+                };
+                const rad_weight ws[] = { wl, rl };
+                op_ar_write = rad_decl_op(b, "ar_wres_write", aps, (int)(sizeof aps / sizeof aps[0]),
+                                          ws, 2);
+                if (u2) op_ar_write = rw(b, op_ar_write, { u, u2, S }, { S });
+                else    op_ar_write = rw(b, op_ar_write, { u, S }, { S });
+                if (!op_ar_write) return RAD_E_INVAL;
+            }
             op_ar_fallback = decl_all_reduce(b, g, u);
             if (red_u2) op_ar_u2_fallback = decl_all_reduce(b, g, u2);
-            if (!op_ar_write || !op_ar_fallback || (red_u2 && !op_ar_u2_fallback))
+            if (!op_ar_fallback || (red_u2 && !op_ar_u2_fallback))
                 return RAD_E_INVAL;
         }
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),

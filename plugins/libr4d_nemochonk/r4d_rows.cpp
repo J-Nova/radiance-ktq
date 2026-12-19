@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 51 exports for libr4d_nemochonk.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
  *
- * Pure host C++ (no <hip/hip_runtime.h>). Declares exact stock ABI 51 schemas for overridden
- * stock ops (zero rad-schemas disagreements) plus Phase 3B fused NemoChonk decode ops.
+ * Pure host C++ (no <hip/hip_runtime.h>). Declares exact stock ABI 52 schemas for overridden
+ * stock ops (zero rad-schemas disagreements) plus OOT NemoChonk fused decode/prefill ops.
  */
 
 #include "r4d_plugin.h"
@@ -84,34 +84,33 @@ static const RadOperandSpec oGdpPostI8g[] = {
 static const RadParamSpec pRelu2I8g[] = {
     P_INT("M"),
     P_INT("n"),
-    P_INT("group"),
     P_F64("limit"),
     P_INTO("round"),
+    P_INT("group"),
     P_STR("dtype"),
 };
 static const RadOperandSpec oRelu2I8g[] = {
-    { "x",     RAD_OPD_IN,  0 },
-    { "q8",    RAD_OPD_OUT, 0 },
-    { "s8",    RAD_OPD_OUT, 0 },
-    { "x_out", RAD_OPD_OUT, 1 },
+    { "x",        RAD_OPD_IN,  0 },
+    { "q",        RAD_OPD_OUT, 0 },
+    { "scale",    RAD_OPD_OUT, 0 },
+    { "out_bf16", RAD_OPD_OUT, 1 },
 };
 
 static const RadParamSpec pRelu2Fp8[] = {
     P_INT("M"),
     P_INT("n"),
-    P_INT("group"),
-    P_INTO("ue8m0"),
     P_F64("limit"),
     P_INTO("round"),
-    P_INTO("live_idx"),
+    P_INT("group"),
+    P_INTO("ue8m0"),
     P_STR("dtype"),
 };
 static const RadOperandSpec oRelu2Fp8[] = {
-    { "x",     RAD_OPD_IN,  0 },
-    { "q",     RAD_OPD_OUT, 0 },
-    { "s",     RAD_OPD_OUT, 0 },
-    { "x_out", RAD_OPD_OUT, 1 },
-    { "live",  RAD_OPD_IN,  1 },
+    { "x",           RAD_OPD_IN,  0 },
+    { "q",           RAD_OPD_OUT, 0 },
+    { "scale",       RAD_OPD_OUT, 0 },
+    { "out_bf16",    RAD_OPD_OUT, 1 },
+    { "active_rows", RAD_OPD_IN,  1 },
 };
 
 static const RadParamSpec pWresReadI8g[] = {
@@ -154,20 +153,19 @@ static const RadOperandSpec oWresRead2I8g[] = {
 };
 
 static const RadParamSpec pArWresWrite[] = {
-    P_INT("world_size"),
     P_INT("M"),
     P_INT("n"),
     P_INT("streams"),
     P_F64("max_forget"),
+    P_INT("world_size"),
     P_STR("dtype"),
-    P_INTO("reduce_u2"),
 };
 static const RadOperandSpec oArWresWrite[] = {
-    { "u",  RAD_OPD_IN,     0 },
-    { "u2", RAD_OPD_IN,     1 },
-    { "wl", RAD_OPD_WEIGHT, 0 },
-    { "rl", RAD_OPD_WEIGHT, 0 },
-    { "s",  RAD_OPD_INOUT,  0 },
+    { "u",   RAD_OPD_IN,     0 },
+    { "u2",  RAD_OPD_IN,     1 },
+    { "w",   RAD_OPD_WEIGHT, 0 },
+    { "ret", RAD_OPD_WEIGHT, 0 },
+    { "s",   RAD_OPD_INOUT,  0 },
 };
 
 static const RadParamSpec pRouterSigmFused[] = {
@@ -221,7 +219,7 @@ static const RadOperandSpec oGdpUpdate[] = {
     { "o",            RAD_OPD_OUT,    0 },
 };
 
-/* Exact stock ABI 51 layernorm schema (kRadSp_113 / kRadSo_134). */
+/* Exact stock ABI 52 layernorm schema (kRadSp_113 / kRadSo_134). */
 static const RadParamSpec pLayerNorm[] = {
     P_INT("M"),
     P_INT("n"),
@@ -521,24 +519,24 @@ static const RadOperandSpec oSdsaDensePrep[] = {
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
-    SCHEMA("mqa_attn_sparse", pMqaSparse, oMqaSparse,
-           "Sparse MQA attention over selected physical cache slots"),
+    SCHEMA("nemo_mqa_attn_sparse", pMqaSparse, oMqaSparse,
+           "OOT paired-row sparse MQA prefill over selected physical cache slots"),
     SCHEMA("gdp_post_had_quant_i8g", pGdpPostI8g, oGdpPostI8g,
            "Fused silu(z)*core + per-head RMSNorm(head_v=64) + gain + FWHT128 + int8 quant"),
     SCHEMA("relu2_clamped_had_quant_i8g", pRelu2I8g, oRelu2I8g,
            "Fused tanh-clamped ReLU^2 + FWHT128 + symmetric int8 quant"),
     SCHEMA("relu2_clamped_quant_fp8", pRelu2Fp8, oRelu2Fp8,
-           "Fused tanh-clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant with optional live row cap"),
+           "Fused tanh-clamped ReLU^2 + per-32 UE8M0 E4M3 FP8 quant with optional active_rows cap"),
     SCHEMA("wres_read_norm_had_quant_i8g", pWresReadI8g, oWresReadI8g,
            "Fused wide-residual read + RMSNorm + FWHT128 + symmetric int8 quant"),
     SCHEMA("wres_read2_norm_had_quant_i8g", pWresRead2I8g, oWresRead2I8g,
            "Dual fused wide-residual read + RMSNorm + FWHT128 + int8 quant for shortcut MoE"),
     SCHEMA("ar_wres_write", pArWresWrite, oArWresWrite,
-           "TP2 exact-wire P2P all-reduce + optional replicated u2 add + wide-residual write"),
-    SCHEMA("router_sigmoid_gemm_topk_scatter", pRouterSigmFused, oRouterSigmFused,
-           "Fused BF16->F32 router GEMM + sigmoid bias top-k + stable counting scatter"),
-    SCHEMA("gdp_update", pGdpUpdate, oGdpUpdate,
-           "Row-split chained gated DeltaProduct recurrent decode/verify update"),
+           "TP2 exact-wire P2P all-reduce of u (after optional local bf16 add u2) + wide-residual write"),
+    SCHEMA("nemo_router_sigmoid_gemm_topk_scatter", pRouterSigmFused, oRouterSigmFused,
+           "OOT fused BF16/F32 router GEMM + sigmoid bias top-k + stable counting scatter"),
+    SCHEMA("nemo_gdp_update_rsplit", pGdpUpdate, oGdpUpdate,
+           "OOT row-split chained gated DeltaProduct recurrent decode/verify update"),
     SCHEMA("layernorm", pLayerNorm, oLayerNorm,
            "y = (x - mean) * rsqrt(var + eps) * w + b, biased variance. `b` is optional."),
     SCHEMA("draft_ids_remap", pDraftIdsRemap, oDraftIdsRemap,
@@ -874,7 +872,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_gemm_nt_f32_wmma, nullptr,
       nullptr, nullptr, r4d_shape_nemo_gemm_nt_f32, nullptr, nullptr, 0 },
     /* 1 */
-    { "nemo_mqa_attn_sparse_bq2_h256_fp8ds", "mqa_attn_sparse", "attn",
+    { "nemo_mqa_attn_sparse_bq2_h256_fp8ds", "nemo_mqa_attn_sparse", "attn",
       "Per-wave LDS BQ=2 paired-row lockstep-merge sparse MQA prefill with load_tr_b128 FP8 V (M >= 65, heads=8)",
       "M >= 65, heads=8, head_dim=256, block_size=16, bf16 Q/out, fp8_ds KV",
       "Exact FP8 E4M3->BF16 QK and PV via v_wmma_f32_16x16x16_bf16 with online log2 softmax",
@@ -883,7 +881,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_mqa_sparse_pair_h256, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mqa_sparse_h256, nullptr, nullptr, 0 },
     /* 2 */
-    { "nemo_mqa_attn_sparse_bq4_h256_fp8ds", "mqa_attn_sparse", "attn",
+    { "nemo_mqa_attn_sparse_bq4_h256_fp8ds", "nemo_mqa_attn_sparse", "attn",
       "Per-wave LDS BQ=4 quad-row lockstep-merge sparse MQA prefill with load_tr_b128 FP8 V (M >= 65, heads=4)",
       "M >= 65, heads=4, head_dim=256, block_size=16, bf16 Q/out, fp8_ds KV",
       "Exact FP8 E4M3->BF16 QK and PV via v_wmma_f32_16x16x16_bf16 with online log2 softmax",
@@ -892,7 +890,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_nemo_mqa_sparse_pair_h256, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mqa_sparse_h256, nullptr, nullptr, 0 },
     /* 3 */
-    { "nemo_mqa_attn_sparse_bq1_h256_fp8ds", "mqa_attn_sparse", "attn",
+    { "nemo_mqa_attn_sparse_bq1_h256_fp8ds", "nemo_mqa_attn_sparse", "attn",
       "Per-wave LDS BQ=1 single-row sparse MQA prefill with load_tr_b128 FP8 V (M >= 65, heads=16)",
       "M >= 65, heads=16, head_dim=256, block_size=16, bf16 Q/out, fp8_ds KV",
       "Exact FP8 E4M3->BF16 QK and PV via v_wmma_f32_16x16x16_bf16 with online log2 softmax",
@@ -992,7 +990,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write, nullptr, nullptr, 0 },
     /* 14 */
-    { "nemo_router_sigmoid_gemm_topk_scatter_f32", "router_sigmoid_gemm_topk_scatter", "moe",
+    { "nemo_router_sigmoid_gemm_topk_scatter_f32", "nemo_router_sigmoid_gemm_topk_scatter", "moe",
       "Fused BF16->F32 router GEMM + sigmoid bias top-k + stable counting scatter (M <= 64)",
       "M <= 64, K % 16 == 0, n_expert <= 512, top_k <= 32, M*top_k <= 1024",
       "Exact split-K WMMA BF16->F32 GEMM + atomic arrival counter + sigmoid top-k + sort",
@@ -1003,7 +1001,7 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_router_sigmoid_gemm_topk_scatter, nullptr,
       nullptr, nullptr, r4d_shape_nemo_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, 0 },
     /* 15 */
-    { "nemo_gdp_update_rsplit_k128", "gdp_update", "attn",
+    { "nemo_gdp_update_rsplit_k128", "nemo_gdp_update_rsplit", "attn",
       "Row-split chained GDP decode/verify (fused single-launch anchor replay+update for <=256 WGs)",
       "head_k == 128, head_v % 8 == 0, householder 1..4, bf16",
       "Exact F32 recurrence with 4x CU utilization, 16 state floats/lane, zero anchor state reload",
