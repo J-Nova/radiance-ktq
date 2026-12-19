@@ -86,6 +86,13 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
             ],
         ),
         (
+            "plugins/libr4d_museglimmer/CMakeLists.txt",
+            [
+                (r"(?m)^(\s*find_package\(radiance )\d+( REQUIRED\))$", rf"\g<1>{abi}\g<2>"),
+                (r"(\(ABI )\d+(\)\.)", rf"\g<1>{abi}\g<2>"),
+            ],
+        ),
+        (
             "Dockerfile.build",
             [
                 (r"(?m)^(ARG BUILDER_IMAGE=radiance-sdk:v)\d+\.\d+\.\d+$", rf"\g<1>{ver}"),

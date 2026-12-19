@@ -57,6 +57,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | **4 -> 3 (WIP)** | **Nemotron-H `74B-A9B`** | Nemotron 3.5 Bolt 74B-A9B (Mamba-2 + Latent MoE + LiLiCorr + RADIO) | `nemotronh_ktq`, `ktqi` |
 | **4 (WIP)** | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4exp`), Qwen 4 dense (`qwen4`) | `qwen4_ktq`, `libr4d_qwen4moe`, `ktqi` |
 | **4 (WIP)** | **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + GGUF Engram + `mxfp4` DSpark (TP8) | `deepseek41_ktq`, `ktqi` |
+| **4 (WIP)** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Embed / Rerank** | Nemotron-3.5-Embed and Rerank 1B/8B (`mistral3`, TP1, BF16 Pixtral) | `nemotron35_embed_ktq`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Decision 8B** | Nemotron-3.5-Decision-8B (`ministral3`, TP1, bidirectional single-pass logits + `/v1/systemone` proxy) | `nemotron35_decision_ktq`, `ktqi` |
 | **4 (WIP)** | **NemoChonk-Nano `95B-A7B`** | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled 2-bit MTP (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
@@ -83,6 +84,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`architectures/hyv4flash.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash MoE, Engram, DFly2, and vision architecture plugin | Tier 3 |
 | [`architectures/nemotronh_ktq.so`](plugins/nemotronh_ktq/README.md) | NVIDIA Nemotron-H / Bolt 74B-A9B hybrid Mamba-2 + Latent MoE architecture plugin | Tier 4 -> 3 |
 | [`architectures/deepseek41_ktq.so`](plugins/deepseek41_ktq/README.md) | DeepSeek-V4.1-Flash `_mod4` ETP, mixed GGUF + KTQ, and DSpark architecture plugin | Tier 4 |
+| [`architectures/museglimmer_ktq.so`](plugins/museglimmer_ktq/README.md) | Meta Muse Glimmer 1.0 / 1.5 30B dense KTQ, BF16 vision, and DFlash2 architecture plugin | Tier 4 |
 | [`architectures/nemotron35_embed_ktq.so`](plugins/nemotron35_embed_ktq/README.md) | Nemotron-3.5-Embed / Rerank (`mistral3`) bidirectional KTQ retrieval plugin | Tier 4 |
 | [`architectures/nemotron35_decision_ktq.so`](plugins/nemotron35_decision_ktq/README.md) | Nemotron-3.5-Decision-8B (`ministral3`) bidirectional KTQ single-pass decision plugin | Tier 4 |
 | `architectures/nemochonk_ktq.so` | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled MTP plugin (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | Tier 4 |

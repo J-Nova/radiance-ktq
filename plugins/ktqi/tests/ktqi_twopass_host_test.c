@@ -972,9 +972,10 @@ static void test_aq(void) {
         bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.res != 0 || last_aq.xo != 0; ++n;
         /* version 9: sandwich norm post=1, scale=1 with w_post [K] and scalar [1] */
         {
-            RadParam psw[9] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 2),
-                                RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-6), RAD_F64("wadd", 0.0),
-                                RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1) };
+            RadParam psw[10] = { RAD_INT("M", 2048), RAD_INT("K", K), RAD_INT("planes", 2),
+                                 RAD_STR("pre", "rmsnorm"), RAD_F64("eps", 1e-5), RAD_F64("wadd", 1.0),
+                                 RAD_INT("res", 1), RAD_INT("post", 1), RAD_INT("scale", 1),
+                                 RAD_F64("post_eps", 1e-8) };
             uint16_t scl_v = 0x3f80;
             RadTensor tsw[KTQI_AQ_N_OPD];
             memcpy(tsw, t, sizeof tsw);
@@ -989,7 +990,15 @@ static void test_aq(void) {
             a.p = psw; a.n_p = 9; a.t = tsw; a.n_t = KTQI_AQ_N_OPD;
             n_aq = 0;
             bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.gp != gain || last_aq.scl != &scl_v ||
-                   last_aq.gp_f32 != 0 || last_aq.scl_f32 != 0; ++n;
+                   last_aq.gp_f32 != 0 || last_aq.scl_f32 != 0 || last_aq.post_eps != last_aq.eps; ++n;
+            /* custom post_eps != eps (e.g. Muse Glimmer 1e-8 post-norm vs 1e-5 pre-norm) */
+            a.n_p = 10; n_aq = 0;
+            bad += rq->launch(&a, 0) != RAD_OK || n_aq != 1 || last_aq.eps != (float)1e-5 ||
+                   last_aq.post_eps != (float)1e-8; ++n;
+            /* invalid post_eps <= 0: refused */
+            psw[9] = (RadParam)RAD_F64("post_eps", 0.0);
+            bad += rq->launch(&a, 0) != RAD_E_SHAPE; ++n;
+            psw[9] = (RadParam)RAD_F64("post_eps", 1e-8); a.n_p = 9;
             /* post=1 without w_post: refused */
             tsw[KTQI_AQ_WPOST].data = 0;
             bad += rq->launch(&a, 0) != RAD_E_INVAL; ++n;

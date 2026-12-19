@@ -54,7 +54,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
-# Copy only our 16 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 19 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/ktqi.so \
@@ -63,6 +63,7 @@ for rel in \
   kernels/libr4d_qwen4moe.so \
   kernels/libr4d_qwen4_prefill.so \
   kernels/libr4d_bailing.so \
+  kernels/libr4d_museglimmer.so \
   quantizers/ktqquant.so \
   architectures/qwen35_ktq.so \
   architectures/qwen4_ktq.so \
@@ -73,7 +74,8 @@ for rel in \
   architectures/nemotron35_decision_ktq.so \
   architectures/hyv4flash.so \
   architectures/ricursive_ktq.so \
-  architectures/deepseek41_ktq.so; do
+  architectures/deepseek41_ktq.so \
+  architectures/museglimmer_ktq.so; do
   if [ ! -f "$HOME_IN/$rel" ]; then
     echo "ERROR: required OOT plugin missing from $HOME_IN: $rel" >&2
     exit 1

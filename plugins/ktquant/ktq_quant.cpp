@@ -79,9 +79,10 @@
  *   blk.<L>.ffn_down_exps.<E>.weight   -> mixer.experts.<E>.down_proj
  *   token_embd.weight                  -> language_model.backbone.embeddings
  *   output.weight                      -> language_model.lm_head
- *   Ricursive (ricursive_ktq, under model.layers.<L>):
+ *   Ricursive (ricursive_ktq, under model.layers.<L>) and Muse Glimmer (museglimmer_ktq, under
+ *   model.language_model.layers.<L>):
  *   blk.<L>.attn_{q,k,v,output}.weight -> self_attn.{q,k,v,o}_proj
- *   blk.<L>.attn_gate.weight           -> self_attn.g_proj            (attn_g alias supported)
+ *   blk.<L>.attn_gate.weight           -> self_attn.g_proj | self_attn.gate_proj (attn_g alias)
  *   blk.<L>.ffn_gate_up.weight         -> mlp.gate_proj | mlp.up_proj
  *   blk.<L>.ffn_down.weight            -> mlp.down_proj
  *   output.weight                      -> lm_head
@@ -158,7 +159,8 @@ const DenseRule kDense[] = {
     { "attn_q_a", { "attention.q_a_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },          /* ling mla (q_lora > 0) */
     { "attn_q_b", { "attention.q_b_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },
     { "attn_forget", { "attention.f_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },         /* ling kda */
-    { "attn_gate", { "self_attn.g_proj", nullptr }, false, { "attention.g_proj", "g_proj", nullptr }, 0 }, /* ricursive, ling kda */
+    { "attn_gate", { "self_attn.g_proj", nullptr }, false,
+      { "self_attn.gate_proj", "attention.g_proj", "g_proj" }, 0 },                                      /* ricursive, museglimmer, ling kda */
     { "attn_g", { "self_attn.g_proj", nullptr }, false, { "g_proj", nullptr, nullptr }, 0 },               /* ricursive alias */
     { "ffn_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true, { nullptr, nullptr, nullptr }, 0 },
     { "ffn_gate", { "mlp.gate_proj", nullptr }, false, { nullptr, nullptr, nullptr }, 0 },               /* qwen35_ktq's name */
