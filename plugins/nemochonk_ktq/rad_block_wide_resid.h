@@ -216,7 +216,7 @@ struct WideWrite {
     };
     WideResid::Config cfg{};
     rad_weight wl = 0, rl = 0;
-    rad_op     op = 0, op_ar_write = 0, op_ar_write_read = 0, op_ar_fallback = 0, op_ar_u2_fallback = 0;
+    rad_op     op = 0, op_ar_write = 0, op_ar_write_read = 0, op_ar_fallback = 0, op_pre_add_u2 = 0;
     rad_buf    S = 0, u = 0, u2 = 0;
     int64_t    n_embd = 0, ar_write_max_rows = 0;
     NextRead   nr{};
@@ -241,7 +241,7 @@ struct WideWrite {
         u = branch;
         u2 = branch2;
         n_embd = g.n_embd;
-        op = op_ar_write = op_ar_write_read = op_ar_fallback = op_ar_u2_fallback = 0;
+        op = op_ar_write = op_ar_write_read = op_ar_fallback = op_pre_add_u2 = 0;
         ar_write_max_rows = 0;
         nr = next ? *next : NextRead{};
         const bool red_u2 = reduce_u2 && (u2 != 0);
@@ -280,8 +280,7 @@ struct WideWrite {
             rad_op_writes(b, h, wrs, 2);
             op_ar_write_read = h;
             op_ar_fallback = decl_all_reduce(b, g, u);
-            if (red_u2) op_ar_u2_fallback = decl_all_reduce(b, g, u2);
-            if (!op_ar_write_read || !op_ar_fallback || (red_u2 && !op_ar_u2_fallback))
+            if (!op_ar_write_read || !op_ar_fallback)
                 return RAD_E_INVAL;
             fused_read = true;
         }
@@ -336,8 +335,7 @@ struct WideWrite {
                     op_ar_write_read = h;
                 }
                 op_ar_fallback = decl_all_reduce(b, g, u);
-                if (red_u2) op_ar_u2_fallback = decl_all_reduce(b, g, u2);
-                if (!op_ar_write_read || !op_ar_fallback || (red_u2 && !op_ar_u2_fallback))
+                if (!op_ar_write_read || !op_ar_fallback)
                     return RAD_E_INVAL;
                 fused_read = true;
             }
@@ -358,17 +356,28 @@ struct WideWrite {
                 if (!op_ar_write) return RAD_E_INVAL;
             }
             op_ar_fallback = decl_all_reduce(b, g, u);
-            if (red_u2) op_ar_u2_fallback = decl_all_reduce(b, g, u2);
-            if (!op_ar_fallback || (red_u2 && !op_ar_u2_fallback))
+            if (!op_ar_fallback)
                 return RAD_E_INVAL;
+        }
+        /* When both partial branches u and u2 require all-reduce on prefill (T > 64), add u2 into
+         * u locally before one all_reduce(u) instead of running two separate BF16 all-reduces. */
+        const bool pre_add_u2 = (op_ar_fallback != 0 && red_u2);
+        if (pre_add_u2) {
+            op_pre_add_u2 = rw(b, RAD_OP(b, "add",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                    RAD_INT("n", g.n_embd),
+                                                    RAD_STR("dtype", "bf16")),
+                                         RAD_NOWEIGHTS),
+                               { u, u2 }, { u });
+            if (!op_pre_add_u2) return RAD_E_INVAL;
         }
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                 RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
                                 RAD_STR("dtype", "bf16") };
         const rad_weight ws[] = { wl, rl };
         op = rad_decl_op(b, "wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
-        if (u2) op = rw(b, op, { u, u2, S }, { S });
-        else    op = rw(b, op, { u, S }, { S });
+        if (u2 && !pre_add_u2) op = rw(b, op, { u, u2, S }, { S });
+        else                   op = rw(b, op, { u, S }, { S });
         return op ? RAD_OK : RAD_E_INVAL;
     }
     void step(RadCtx* c, int64_t T) const {
@@ -399,11 +408,12 @@ struct WideWrite {
                         RAD_W(wl), RAD_W(rl), brows(S, T));
             return;
         }
+        if (op_pre_add_u2)
+            RAD_ISSUE_N(c, op_pre_add_u2, T, brows(u, T), brows(u2, T), brows(u, T));
         if (op_ar_fallback) RAD_ISSUE_N(c, op_ar_fallback, T * n_embd, brows(u, T), RAD_NONE);
-        if (op_ar_u2_fallback && u2)
-            RAD_ISSUE_N(c, op_ar_u2_fallback, T * n_embd, brows(u2, T), RAD_NONE);
-        RAD_ISSUE_N(c, op, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE, RAD_W(wl), RAD_W(rl),
-                    brows(S, T));
+        RAD_ISSUE_N(c, op, T, brows(u, T),
+                    (u2 && !op_pre_add_u2) ? brows(u2, T) : RAD_NONE,
+                    RAD_W(wl), RAD_W(rl), brows(S, T));
     }
 };
 

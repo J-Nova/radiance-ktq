@@ -717,9 +717,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                 NemoChonkMoe::want_mtp_width_split(),
                                                 &m.mtp_moe_cfg));
     }
-    /* Cap MoE pass rows at 2048 so max-num-batched-tokens=4096 stays lean enough for 1M FP8 KV
-     * on 2x 32 GiB RDNA 4 while keeping attention/GDP/dense chunks at full max_tok. */
-    m.moe_cfg.rows = g.max_tok > 2048 ? 2048 : 0;
+    /* Cap MoE pass rows at 4096 (override via RADIANCE_NEMO_MOE_PASS_ROWS) so a 4096-token
+     * prefill chunk reads all 512 experts once while keeping >1.1M FP8 KV tokens on 2x 32 GiB. */
+    int64_t moe_pass_cap = 4096;
+    if (const char* env_pr = std::getenv("RADIANCE_NEMO_MOE_PASS_ROWS")) {
+        const long long v = std::atoll(env_pr);
+        if (v >= 128 && v <= 16384) moe_pass_cap = (int64_t)v;
+    }
+    m.moe_cfg.rows = g.max_tok > moe_pass_cap ? moe_pass_cap : g.max_tok;
     m.mtp_moe_cfg.rows = m.moe_cfg.rows;
     /* The routed and shared updates are summed in the wide write (sec.4.5), not in the MoE. */
     m.moe_cfg.combine = false;

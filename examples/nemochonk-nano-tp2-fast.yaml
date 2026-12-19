@@ -1,13 +1,28 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 High-Prefill / 256K Coding Profile (max-num-batched-tokens: 8192, Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-g128-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Max-Speed Full 1M Context Profile (1,048,576 context, batch=4096, tp-wire=wht6, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
-#   - Same lossless hybrid KTQ-v1 + native MXFP4 weights and 98K 2-bit MTP shortlist as tp2-640k.
-#   - Doubles max-num-batched-tokens (4096 -> 8192) for faster 32K-128K prompt prefill while keeping
-#     embedding-placement: ram (measured faster on decode than embedding-placement: vram on TP2).
-#   - Caps max-model-len at 262144 (256K) so the larger activation arena still leaves ample FP8 KV
-#     headroom (~840K+ tokens, ~3.2x full 256K sessions) in 32 GiB/card VRAM.
-#   - Use examples/nemochonk-nano-tp2-1m.yaml if you need full 1M context at batch 4096.
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad (50.86 GiB)
+#   - Same hybrid KTQ-v1 + native MXFP4 weights, g128 trunk, and 98K 2-bit MTP shortlist as tp2-1m.yaml.
+#   - Switches TP2 all-reduce wire from lossless exact to 6-bit WHT (tp-wire: wht6) for +7-8% faster
+#     prompt processing while keeping full 1,048,576 context in all-VRAM at max-num-batched-tokens: 4096.
+#   - Requires official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.0+
+#   - Pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on).
+#   - Use examples/nemochonk-nano-tp2-1m.yaml if you want lossless tp-wire: exact.
+#   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
+#
+# Verified live on 2x R9700 (31.86 GiB/card, stock voltage 0 mV, Radiance v2.11.0 + ktq-2.11.0-r0.7.0,
+# BetterBench 26.12.2.2, cold prefix cache, temp=1.0, 20 passes/cat, tp-wire=wht6, KTQI_MOE_H_A8=1):
+#   At 230 W:
+#     - Combined b=1 decode: 246.0 tok/s (JSON 288.3, File Edit 278.7, Math 275.1, Summ 267.6, Code 248.4)
+#     - Update p50 / p99: 10.2 ms / 11.8 ms, TTFT p50: 45 ms
+#     - Concurrency c=1..8 (48/48 OK): c=1 230.7 (253.1 per-req) | c=2 366.7 | c=4 517.3 | c=8 689.1 tok/s (103.4 per-req)
+#     - BetterBench cold-cache prefill: 9,902 (2K) / 11,061 (8K) / 11,081 (16K) / 11,023 (32K) / 10,822 (64K) tok/s
+#     - Standardized ladder (230 W, wht6): 10,365 (2K) / 11,382 (4K) / 11,509 (8K) / 11,302 (16K) / 11,123 (32K) / 10,798 (64K) / 10,200 (128K) tok/s
+#   At 300 W (stock voltage 0 mV):
+#     - Combined b=1 decode: 246.8 tok/s (JSON 295.3, File Edit 284.0, Math 276.7, Summ 261.3, Code 250.0)
+#     - Update p50 / p99: 10.0 ms / 11.6 ms, TTFT p50: 44 ms
+#     - Concurrency c=1..8 (48/48 OK): c=1 241.1 (265.0 per-req) | c=2 368.8 | c=4 534.5 | c=8 713.1 tok/s (109.1 per-req)
+#     - BetterBench cold-cache prefill: 10,662 (2K) / 11,925 (8K) / 11,974 (16K) / 11,942 (32K) / 11,746 (64K) tok/s
 
 server:
   host: "127.0.0.1"
@@ -16,10 +31,10 @@ server:
 
 models:
   nemochonk-nano-95b-h385-fast:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
     tp: 2
     p2p: on
-    tp-wire: exact
+    tp-wire: wht6
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8
@@ -44,9 +59,9 @@ models:
     prefill-tail-snapshot: off
     checkpoint-slots: 32
     checkpoint-dtype: bf16
-    max-model-len: 262144
+    max-model-len: 1048576
     max-num-seqs: 8
-    max-num-batched-tokens: 8192
+    max-num-batched-tokens: 4096
     temp: 1.0
     top-p: 1.0
     min-p: 0.005

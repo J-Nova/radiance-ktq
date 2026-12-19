@@ -82,6 +82,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -155,7 +156,7 @@ struct GdpQ {
     LinearQ    in{}, out{};
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
-    rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
+    rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_update_fused22 = 0, op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_post_i8 = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
@@ -329,6 +330,34 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         if (!out.reads_x) RAD_ARCH_TRY(q_o.declare(b, g, w.o, zd));
     }
     if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
+    /* Optional stock v2.11.0 22-operand fused gdp_update: folds [a|b] projection, 4-tap causal
+     * conv + SiLU, anchor/per_candidate recurrence, Mamba-2 gated RMSNorm (bf16 rounded once), and
+     * FWHT128 per-128 int8 quantisation into one launch on decode/verify steps. Stock gdp_update
+     * hardcodes group=128 (o_scale [T, H/2]), head_k=128, head_v=64, conv_width=4, even H, and
+     * per-sequence len <= 48 (kMaxAbTok); keep op_ab/op_conv/op_update/op_post_i8 for prefill,
+     * group=256, fallback, and RADIANCE_NEMO_GDP_FUSED22=0 A/B runs. */
+    op_update_fused22 = 0;
+    const char* env_f22 = std::getenv("RADIANCE_NEMO_GDP_FUSED22");
+    const bool want_f22 = !(env_f22 && env_f22[0] == '0' && !env_f22[1]);
+    if (want_f22 && op_post_i8 && w.o.q8_fed && w.o.q8_rot && w.o.q8 && w.o.s8 &&
+        w.o.g8 == 128 && cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4 &&
+        (H % 2) == 0 && (zd % 128) == 0 && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
+        (!g.dtype || !std::strcmp(g.dtype, "bf16")) && rad_op_declared(b, "gdp_update")) {
+        const rad_op h22 = RAD_OP_OPT(
+            b, "gdp_update",
+            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                       RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
+                       RAD_INT("householder", n), RAD_F64("scale", scale),
+                       RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
+                       RAD_STR("dtype", "bf16"),
+                       RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                       RAD_F64("norm_eps", cfg.norm_eps)),
+            RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
+        if (h22 && rad_op_resolved(b, h22)) {
+            op_update_fused22 = rw(b, h22, { w.in, w.h.x }, { w.o.x, w.o.q8, w.o.s8 });
+            if (!op_update_fused22) return RAD_E_INVAL;
+        }
+    }
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
@@ -351,36 +380,61 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t conv_dim = cfg.conv_dim();
 
     in.step(c, w.h, w.in, T);
-    RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
 
     /* Decode sequences [0, D) over rows [0, DT), then prefill sequences [D, S). Per-sequence
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    const int32_t qd_len = (batch->phase == RAD_PHASE_MIXED) ? batch->max_q_len_decode
+                                                             : batch->max_q_len;
+    const bool use_fused22 = op_update_fused22 && (qd_len > 0 ? qd_len <= 48 : DT <= 48);
+    if (!use_fused22 || D < S)
+        RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;
         const RadOperand cu = praw(batch->cu_seqlens + seq0, RAD_I32, seqs + 1);
         const RadOperand init = praw(batch->ctx_lens + seq0, RAD_I32, seqs);
         const RadOperand accepted = verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
-        RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
-                    kv_cache(kv_conv, layer), cu, RAD_NONE,
-                    praw(cv->state_index + seq0, RAD_I32, seqs), init, accepted,
-                    brows(w.qkv, rows));
-        const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
-                         v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
-                         bb = bcol(w.ab, H, H * cfg.householder, rows);
+        const RadOperand cidx = praw(cv->state_index + seq0, RAD_I32, seqs);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify)
-            RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                        kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
-        else
-            RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
-                        kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
+        if (verify && use_fused22) {
+            const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
+                             v = bcol(w.in, qd + kd, vd, rows), z = bcol(w.in, conv_dim, zd, rows);
+            RAD_ISSUE_N(c, op_update_fused22, rows, q, k, v, RAD_NONE, RAD_NONE, RAD_W(w_a_log),
+                        RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, cu, accepted, init,
+                        brows(w.o.x, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
+                        brows(w.h.x, rows), RAD_W(w_ab), z, RAD_W(w_gain),
+                        brows(w.o.q8, rows), brows(w.o.s8, rows));
+        } else {
+            RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                        kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
+                        brows(w.qkv, rows));
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows), a = bcol(w.ab, 0, H, rows),
+                             bb = bcol(w.ab, H, H * cfg.householder, rows);
+            if (verify)
+                RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows));
+            else
+                RAD_ISSUE_N(c, op_chunk, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_state, layer), idx, cu, init, brows(w.core, rows));
+        }
     }
     if (op_post_i8) {
-        RAD_ISSUE_N(c, op_post_i8, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T),
-                    RAD_W(w_gain), brows(w.o.q8, T), brows(w.o.s8, T), RAD_NONE);
+        if (use_fused22 && DT > 0) {
+            if (T > DT) {
+                const int64_t n_pre = T - DT;
+                RAD_ISSUE_N(c, op_post_i8, n_pre,
+                            bcol_at(w.in, DT, cfg.in_dim(), conv_dim, zd, n_pre),
+                            brow_slice(w.core, DT, n_pre, zd), RAD_W(w_gain),
+                            brow_slice(w.o.q8, DT, n_pre, zd),
+                            brow_slice(w.o.s8, DT, n_pre, zd / w.o.g8), RAD_NONE);
+            }
+        } else {
+            RAD_ISSUE_N(c, op_post_i8, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T),
+                        RAD_W(w_gain), brows(w.o.q8, T), brows(w.o.s8, T), RAD_NONE);
+        }
     } else {
         RAD_ISSUE_N(c, op_gate, T, bcol(w.in, conv_dim, zd, T), brows(w.core, T), brows(w.o.x, T));
         RAD_ISSUE_N(c, op_norm, T * H, brows(w.o.x, T), RAD_NONE, brows(w.o.x, T));
