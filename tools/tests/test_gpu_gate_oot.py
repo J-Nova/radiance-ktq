@@ -14,21 +14,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
 GPU_GATE = TOOLS_DIR / "gpu_gate_oot.sh"
-CHAIN_CHECK = TOOLS_DIR / "gpu_check_chaining_matrix.sh"
-KDA_CHECK = TOOLS_DIR / "gpu_check_kda_fusion.sh"
 
 
 class TestGpuGateOot(unittest.TestCase):
     def test_bash_syntax_clean(self) -> None:
-        for script in (GPU_GATE, CHAIN_CHECK, KDA_CHECK):
-            res = subprocess.run(
-                ["bash", "-n", str(script)],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr}")
+        res = subprocess.run(
+            ["bash", "-n", str(GPU_GATE)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"{GPU_GATE.name}: {res.stderr}")
 
     def test_dry_run_default_zero_args(self) -> None:
         res = subprocess.run(
@@ -44,49 +41,6 @@ class TestGpuGateOot(unittest.TestCase):
         self.assertIn("card locks: none (dedicated host mode)", res.stdout)
         self.assertIn("stage=ctest_gpu_quick", res.stdout)
         self.assertIn("GPU GATE DRY-RUN OK", res.stdout)
-
-    def test_helper_scripts_dry_run_neutral_defaults_and_locks(self) -> None:
-        for script in (CHAIN_CHECK, KDA_CHECK):
-            res = subprocess.run(
-                ["bash", str(script), "--dry-run"],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr + res.stdout}")
-            self.assertIn("tp=1", res.stdout)
-            self.assertIn("cards=0 (devs=0, locks=none)", res.stdout)
-            self.assertIn("cpuset-cpus=unset", res.stdout)
-            self.assertIn("dedicated host mode", res.stdout)
-            for legacy in ("zeig", "nimm", "gib", "k01", "k23", "8-19"):
-                self.assertNotIn(legacy, res.stdout)
-
-            res_locked = subprocess.run(
-                [
-                    "bash",
-                    str(script),
-                    "--dry-run",
-                    "--cards",
-                    "0,1",
-                    "--tp",
-                    "2",
-                    "--cpuset-cpus",
-                    "0-7",
-                    "--lock-cmd",
-                    "/tmp/card-lock.sh",
-                    "--lock-names",
-                    "pair01",
-                ],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_locked.returncode, 0, f"{script.name}: {res_locked.stderr + res_locked.stdout}")
-            self.assertIn("bash /tmp/card-lock.sh status", res_locked.stdout)
-            self.assertIn("bash /tmp/card-lock.sh acquire pair01", res_locked.stdout)
-            self.assertIn("--cpuset-cpus 0-7", res_locked.stdout)
 
     def test_dry_run_full_emits_structured_json_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,10 +59,6 @@ class TestGpuGateOot(unittest.TestCase):
                     "/tmp/mock-build",
                     "--home",
                     "/tmp/mock-home",
-                    "--model",
-                    "/tmp/m1.rad",
-                    "--kda-model",
-                    "/tmp/ling.rad",
                     "--cpuset-cpus",
                     "08-09",
                     "--parity-cmd",
@@ -142,8 +92,6 @@ class TestGpuGateOot(unittest.TestCase):
                     "chain_scalar_audit",
                     "spill_audit",
                     "plugin_smoke_docker",
-                    "gpu_check_chaining_matrix",
-                    "gpu_check_kda_fusion",
                     "plugin_parity_hook",
                 ],
             )
@@ -151,15 +99,13 @@ class TestGpuGateOot(unittest.TestCase):
             self.assertTrue(all(s["status"] == "DRY_RUN" for s in data["stages"]))
             self.assertIn("spill_audit_oot.py", by_name["spill_audit"]["command"])
             self.assertIn("--check-waterfall", by_name["spill_audit"]["command"])
-            # Chaining matrix must be invoked with --skip-ctest-gpu (Stage 1 owns ctest -L gpu).
-            self.assertIn("--skip-ctest-gpu", by_name["gpu_check_chaining_matrix"]["command"])
             # Multiline/tab parity commands must survive JSON serialization intact.
             self.assertEqual(by_name["plugin_parity_hook"]["command"], multiline_parity)
 
             md = md_out.read_text(encoding="utf-8")
             self.assertIn("# GPU Gate Report (`full`: DRY_RUN)", md)
             self.assertIn("| `ctest_gpu_full` | **DRY_RUN** |", md)
-            self.assertIn("| `gpu_check_kda_fusion` | **DRY_RUN** |", md)
+            self.assertIn("| `plugin_parity_hook` | **DRY_RUN** |", md)
             for bad_ch in ("\u2014", "\u2013", "\u00b7", "\u2022", "\u2026"):
                 self.assertNotIn(bad_ch, md)
 

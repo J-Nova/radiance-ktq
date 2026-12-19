@@ -4,12 +4,11 @@
 # gpu_gate_oot.sh -- unified RDNA 4 (gfx12) GPU test and release gate runner for radiance-ktq.
 #
 # Orchestrates:
-#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_ricursive, libr4d_hy4flash, libr4d_qwen4moe, libr4d_qwen4_prefill, libr4d_bailing)
+#   1. ctest -L gpu (ktqi dense/MoE/embed/rerank, libr4d_*)
 #   2. tools/chain_scalar_audit_oot.py --check (in --suite full when compile_commands.json is present)
+#   2b. tools/spill_audit_oot.py --check (in --suite full when kernel plugins are present)
 #   3. tools/smoke_docker_oot.sh (optional, when --home or --tarball is provided)
-#   4. tools/gpu_check_chaining_matrix.sh --skip-ctest-gpu (optional, when --model and --home are provided)
-#   5. tools/gpu_check_kda_fusion.sh (optional, in --suite full when --kda-model and --home are provided)
-#   6. Optional plugin smoke parity hook (--parity-cmd)
+#   4. Optional plugin smoke parity hook (--parity-cmd)
 #
 # Emits structured JSON and ASCII-clean Markdown summary reports suitable for PRs and release notes.
 set -euo pipefail
@@ -18,12 +17,7 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 SUITE="quick"
 BUILD_DIR=""
 HOME_DIR=""
-UNCHAINED_HOME=""
 TARBALL=""
-MODELS=()
-KDA_MODEL=""
-KDA_FG_MODEL=""
-KDA_QKVFG_MODEL=""
 TP=1
 CARDS="0"
 PORT=18093
@@ -63,16 +57,11 @@ no external card lock). Pass --lock-cmd and --lock-names on shared hosts.
 Options:
   --suite quick|full         Gate suite to run (default: quick)
   --build-dir DIR            CMake HIP build directory with GPU ctest targets
-  --home DIR                 OOT RADIANCE_HOME directory (for smoke/chaining/KDA checks)
-  --unchained-home DIR       Optional unchained OOT RADIANCE_HOME for chaining A/B baseline
+  --home DIR                 OOT RADIANCE_HOME directory (for smoke and spill checks)
   --tarball FILE             Optional release .tar.gz for smoke_docker_oot.sh --tarball
-  --model PATH               Model .rad path for gpu_check_chaining_matrix.sh (repeatable)
-  --kda-model PATH           Primary bailing_ktq .rad model for gpu_check_kda_fusion.sh (full suite)
-  --kda-fg-model PATH        Optional 2-way Fg .rad model for gpu_check_kda_fusion.sh
-  --kda-qkvfg-model PATH     Optional 3-way QkvFg .rad model for gpu_check_kda_fusion.sh
   --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 1)
   --cards SPEC               Comma-separated GPU device indices, e.g. 0 or 0,1 (default: 0)
-  --port N                   Base validation port in 1024..65534 (default: 18093; KDA uses port+1)
+  --port N                   Base validation port in 1024..65534 (default: 18093)
   --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.10.1)
   --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
   --cpuset-cpus SPEC         Optional CPU affinity capped at <= 12 cores (unset by default)
@@ -106,24 +95,9 @@ while [ "$#" -gt 0 ]; do
     --home)
       [ "$#" -ge 2 ] || { echo "ERROR: --home requires a value" >&2; exit 2; }
       HOME_DIR="$2"; shift 2 ;;
-    --unchained-home)
-      [ "$#" -ge 2 ] || { echo "ERROR: --unchained-home requires a value" >&2; exit 2; }
-      UNCHAINED_HOME="$2"; shift 2 ;;
     --tarball)
       [ "$#" -ge 2 ] || { echo "ERROR: --tarball requires a value" >&2; exit 2; }
       TARBALL="$2"; shift 2 ;;
-    --model)
-      [ "$#" -ge 2 ] || { echo "ERROR: --model requires a value" >&2; exit 2; }
-      MODELS+=("$2"); shift 2 ;;
-    --kda-model)
-      [ "$#" -ge 2 ] || { echo "ERROR: --kda-model requires a value" >&2; exit 2; }
-      KDA_MODEL="$2"; shift 2 ;;
-    --kda-fg-model)
-      [ "$#" -ge 2 ] || { echo "ERROR: --kda-fg-model requires a value" >&2; exit 2; }
-      KDA_FG_MODEL="$2"; shift 2 ;;
-    --kda-qkvfg-model)
-      [ "$#" -ge 2 ] || { echo "ERROR: --kda-qkvfg-model requires a value" >&2; exit 2; }
-      KDA_QKVFG_MODEL="$2"; shift 2 ;;
     --tp)
       [ "$#" -ge 2 ] || { echo "ERROR: --tp requires a value" >&2; exit 2; }
       TP="$2"; shift 2 ;;
@@ -330,7 +304,7 @@ check_forbid_names() {
     needle="${needle#"${needle%%[![:space:]]*}"}"
     needle="${needle%"${needle##*[![:space:]]}"}"
     [ -n "$needle" ] || continue
-    for val in "$BUILD_DIR" "$HOME_DIR" "$UNCHAINED_HOME" "$TARBALL" "$KDA_MODEL" "$KDA_FG_MODEL" "$KDA_QKVFG_MODEL" "$WORK_DIR" "$JSON_OUT" "$MD_OUT" "$PARITY_CMD" "${MODELS[@]:-}"; do
+    for val in "$BUILD_DIR" "$HOME_DIR" "$TARBALL" "$WORK_DIR" "$JSON_OUT" "$MD_OUT" "$PARITY_CMD"; do
       if [ -n "$val" ] && [[ "$val" == *"$needle"* ]]; then
         echo "ERROR: argument '$val' matches forbidden substring '$needle' (--forbid-names)" >&2
         exit 2
@@ -391,10 +365,6 @@ if [ "$DRY_RUN" -eq 0 ]; then
     [ -d "$HOME_DIR" ] || { echo "ERROR: --home directory does not exist: $HOME_DIR" >&2; exit 1; }
     HOME_DIR="$(norm_abs_path "$HOME_DIR")"
   fi
-  if [ -n "$UNCHAINED_HOME" ]; then
-    [ -d "$UNCHAINED_HOME" ] || { echo "ERROR: --unchained-home directory does not exist: $UNCHAINED_HOME" >&2; exit 1; }
-    UNCHAINED_HOME="$(norm_abs_path "$UNCHAINED_HOME")"
-  fi
   if [ -n "$TARBALL" ]; then
     [ -f "$TARBALL" ] || { echo "ERROR: --tarball file does not exist: $TARBALL" >&2; exit 1; }
     TARBALL="$(norm_abs_path "$TARBALL")"
@@ -402,26 +372,6 @@ if [ "$DRY_RUN" -eq 0 ]; then
   if [ -n "$LOCK_CMD" ]; then
     [ -f "$LOCK_CMD" ] || { echo "ERROR: --lock-cmd not found: $LOCK_CMD" >&2; exit 1; }
     LOCK_CMD="$(norm_abs_path "$LOCK_CMD")"
-  fi
-  if [ "${#MODELS[@]}" -gt 0 ]; then
-    NORM_MODELS=()
-    for m in "${MODELS[@]}"; do
-      [ -f "$m" ] || { echo "ERROR: --model not found: $m" >&2; exit 1; }
-      NORM_MODELS+=("$(norm_abs_path "$m")")
-    done
-    MODELS=("${NORM_MODELS[@]}")
-  fi
-  if [ -n "$KDA_MODEL" ]; then
-    [ -f "$KDA_MODEL" ] || { echo "ERROR: --kda-model not found: $KDA_MODEL" >&2; exit 1; }
-    KDA_MODEL="$(norm_abs_path "$KDA_MODEL")"
-  fi
-  if [ -n "$KDA_FG_MODEL" ]; then
-    [ -f "$KDA_FG_MODEL" ] || { echo "ERROR: --kda-fg-model not found: $KDA_FG_MODEL" >&2; exit 1; }
-    KDA_FG_MODEL="$(norm_abs_path "$KDA_FG_MODEL")"
-  fi
-  if [ -n "$KDA_QKVFG_MODEL" ]; then
-    [ -f "$KDA_QKVFG_MODEL" ] || { echo "ERROR: --kda-qkvfg-model not found: $KDA_QKVFG_MODEL" >&2; exit 1; }
-    KDA_QKVFG_MODEL="$(norm_abs_path "$KDA_QKVFG_MODEL")"
   fi
   if [ -z "$LOCK_CMD" ]; then
     echo "WARNING: --lock-cmd not set; running live GPU stages without external card locks (dedicated host mode)" >&2
@@ -719,69 +669,7 @@ else
   skip_stage "plugin_smoke_docker" "no --home or --tarball supplied"
 fi
 
-# 4. ABI 48 chaining matrix check (always --skip-ctest-gpu since Stage 1 owns ctest -L gpu)
-if [ "${#MODELS[@]}" -gt 0 ] && [ -n "$HOME_DIR" ]; then
-  CHAIN_ARGS=(
-    bash "$SRC/tools/gpu_check_chaining_matrix.sh"
-    --skip-ctest-gpu
-    --home "$HOME_DIR"
-    --tp "$TP"
-    --cards "$CARDS"
-    --port "$PORT"
-    --image "$IMAGE"
-    --diagnose-tokens "$DIAG_TOKENS"
-    --diagnose-concurrency "$DIAG_CONC"
-    --diagnose-runs "$DIAG_RUNS"
-    --work-dir "${WORK_DIR}/chaining-matrix"
-  )
-  [ -n "$CPUSET_CPUS" ] && CHAIN_ARGS+=(--cpuset-cpus "$CPUSET_CPUS")
-  [ -n "$UNCHAINED_HOME" ] && CHAIN_ARGS+=(--unchained-home "$UNCHAINED_HOME")
-  [ -n "$LOCK_CMD" ] && CHAIN_ARGS+=(--lock-cmd "$LOCK_CMD")
-  [ -n "$LOCK_NAMES" ] && CHAIN_ARGS+=(--lock-names "$LOCK_NAMES")
-  [ -n "$BUILD_LOCK" ] && CHAIN_ARGS+=(--build-lock "$BUILD_LOCK")
-  [ -n "$WORK_ROOT_NORM" ] && CHAIN_ARGS+=(--work-root "$WORK_ROOT_NORM")
-  [ -n "$FORBID_PORTS" ] && CHAIN_ARGS+=(--forbid-ports "$FORBID_PORTS")
-  [ -n "$FORBID_NAMES" ] && CHAIN_ARGS+=(--forbid-names "$FORBID_NAMES")
-  for m in "${MODELS[@]}"; do
-    CHAIN_ARGS+=(--model "$m")
-  done
-  run_stage_cmd "gpu_check_chaining_matrix" "ABI 48 chaining c1/c8 A/B and greedy parity matrix" "${CHAIN_ARGS[*]}" "${CHAIN_ARGS[@]}"
-else
-  skip_stage "gpu_check_chaining_matrix" "requires --home and at least one --model"
-fi
-
-# 5. bailing_ktq KDA fusion parity & speed check (full suite when --kda-model and --home are provided)
-if [ "$SUITE" = "full" ]; then
-  if [ -n "$KDA_MODEL" ] && [ -n "$HOME_DIR" ]; then
-    KDA_ARGS=(
-      bash "$SRC/tools/gpu_check_kda_fusion.sh"
-      --model "$KDA_MODEL"
-      --home "$HOME_DIR"
-      --tp "$TP"
-      --cards "$CARDS"
-      --port "$((PORT + 1))"
-      --image "$IMAGE"
-      --diagnose-tokens "$DIAG_TOKENS"
-      --diagnose-concurrency "1"
-      --diagnose-runs "$DIAG_RUNS"
-      --work-dir "${WORK_DIR}/kda-fusion"
-    )
-    [ -n "$CPUSET_CPUS" ] && KDA_ARGS+=(--cpuset-cpus "$CPUSET_CPUS")
-    [ -n "$KDA_FG_MODEL" ] && KDA_ARGS+=(--fg-model "$KDA_FG_MODEL")
-    [ -n "$KDA_QKVFG_MODEL" ] && KDA_ARGS+=(--qkvfg-model "$KDA_QKVFG_MODEL")
-    [ -n "$LOCK_CMD" ] && KDA_ARGS+=(--lock-cmd "$LOCK_CMD")
-    [ -n "$LOCK_NAMES" ] && KDA_ARGS+=(--lock-names "$LOCK_NAMES")
-    [ -n "$BUILD_LOCK" ] && KDA_ARGS+=(--build-lock "$BUILD_LOCK")
-    [ -n "$WORK_ROOT_NORM" ] && KDA_ARGS+=(--work-root "$WORK_ROOT_NORM")
-    [ -n "$FORBID_PORTS" ] && KDA_ARGS+=(--forbid-ports "$FORBID_PORTS")
-    [ -n "$FORBID_NAMES" ] && KDA_ARGS+=(--forbid-names "$FORBID_NAMES")
-    run_stage_cmd "gpu_check_kda_fusion" "bailing_ktq KDA fusion parity and A/B speed check" "${KDA_ARGS[*]}" "${KDA_ARGS[@]}"
-  else
-    skip_stage "gpu_check_kda_fusion" "requires --home and --kda-model"
-  fi
-fi
-
-# 6. Optional plugin smoke parity hook
+# 4. Optional plugin smoke parity hook
 if [ -n "$PARITY_CMD" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     run_stage_cmd "plugin_parity_hook" "custom plugin smoke parity hook" "$PARITY_CMD" bash -lc "$PARITY_CMD"

@@ -43,26 +43,25 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/qwen4-35b-a3b-t
 
 ## Model Support Tiers
 
-Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTING.md#plugin-and-model-maturity-policy) for promotion gates):
+Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTING.md#plugin-and-model-maturity-policy) for tier rules and delta-kernel policy):
 
 | Tier | Model Family | Supported Models and Capabilities | Plugins |
 |---|---|---|---|
-| **1 (Flagship)** | **Qwen 4 MoE** | [qwen4-35b-a3b](https://huggingface.co/keptn/qwen4-35b-a3b-ktq) (TP1/2/4, DFlash2, MTP, RAM PLE, BF16 Vision/Video) | `qwen4_ktq`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `ktqi` |
-| **1 (Flagship)** | **Qwen 3.8 Dense / Ornith 9B** | [qwen3.8-27b](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [ornith-1.5-9b](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5-3.8 dense | `qwen35_ktq`, `ktqi` |
-| **1 (Flagship)** | **Gemma 4 Dense / Edge** | [gemma4-31b](https://huggingface.co/keptn/gemma4-31b-exl3), [gemma4-12b](https://huggingface.co/keptn/gemma4-12b-exl3), Gemma 4 E4B, [nemotron-3.5-bolt-e4b](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | `gemma4_ktq`, `ktqi` |
-| **2 (Second Lane)** | **Ling / Bailing MoE** | [ling-3.0-flash-sante](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3), [ling-3.1-air-vl](https://huggingface.co/keptn/lingsante-3.1-air-vl-ktq), [ling-3.2-air](https://huggingface.co/keptn/ling-3.2-air-ktq) (KDA + MLA + MTP, Vision) | `bailing_ktq`, `libr4d_bailing`, `ktqi` |
-| **2 (Second Lane)** | **Gemma 4 MoE / MedGemma 2 / E2B** | [gemma-4-26b-a4b](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3), MedGemma 2 (`26B-A4B`, `E4B`), Gemma 4 `E2B` | `gemma4_ktq`, `ktqi` |
-| **3 (Good Support)** | **Tencent Hy4-flash** | [hy4-flash](https://huggingface.co/keptn/hy4-flash-exl3) (TP2/TP4, `i8` KV, Engram RAM/disk, DFly2, BF16 Vision/Video) | `hyv4flash`, `libr4d_hy4flash`, `ktqi` |
-| **4 -> 3 (WIP)** | **Nemotron-H `74B-A9B`** | Nemotron 3.5 Bolt 74B-A9B (Mamba-2 + Latent MoE + LiLiCorr + RADIO) | `nemotronh_ktq`, `ktqi` |
-| **4 (WIP)** | **Ricursive / Ripple 65B** | [ripple-65b-preview](https://huggingface.co/keptn/ripple-65b-preview-ktq) (TP2/TP4, DFlash2) | `ricursive_ktq`, `libr4d_ricursive`, `ktqi` |
-| **4 (WIP)** | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4exp`), Qwen 4 dense (`qwen4`) | `qwen4_ktq`, `libr4d_qwen4moe`, `ktqi` |
-| **4 (WIP)** | **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + GGUF Engram + `mxfp4` DSpark (TP8) | `deepseek41_ktq`, `ktqi` |
-| **4 (WIP)** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `libr4d_museglimmer`, `ktqi` |
-| **4 (WIP)** | **Nemotron-3.5 Embed / Rerank** | Nemotron-3.5-Embed and Rerank 1B/8B (`mistral3`, TP1, BF16 Pixtral) | `nemotron35_embed_ktq`, `ktqi` |
-| **4 (WIP)** | **Nemotron-3.5 Decision 8B** | Nemotron-3.5-Decision-8B (`ministral3`, TP1, bidirectional single-pass logits + `/v1/systemone` proxy) | `nemotron35_decision_ktq`, `ktqi` |
-| **4 (WIP)** | **NemoChonk-Nano `95B-A7B`** | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled 2-bit MTP (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
+| **Tier 1** | **Qwen 4 MoE** | [qwen4-35b-a3b](https://huggingface.co/keptn/qwen4-35b-a3b-ktq) (TP1/2/4, DFlash2, MTP, RAM PLE, BF16 Vision/Video) | `qwen4_ktq`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `ktqi` |
+| **Tier 1** | **Qwen 3.8 Dense / Ornith 9B** | [qwen3.8-27b](https://huggingface.co/Hero422/qwen3.8-27b-exl3-v3-rad), [ornith-1.5-9b](https://huggingface.co/keptn/ornith-1.5-9b-exl3), Qwen 3.5-3.8 dense | `qwen35_ktq`, `ktqi` |
+| **Tier 1** | **Gemma 4 Dense / Edge / MoE & MedGemma 2** | [gemma4-31b](https://huggingface.co/keptn/gemma4-31b-exl3), [gemma4-12b](https://huggingface.co/keptn/gemma4-12b-exl3), [gemma-4-26b-a4b](https://huggingface.co/keptn/gemma-4-26b-a4b-exl3), [nemotron-3.5-bolt-e4b](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3), MedGemma 2 (`26B-A4B`, `E4B`), Gemma 4 `E4B` / `E2B` | `gemma4_ktq`, `ktqi` |
+| **Tier 1** | **Mistral / NemoChonk-Nano `95B-A7B`** | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled 2-bit MTP (`-DKTQ_BUILD_NEMOCHONK=ON`) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
+| **Tier 2** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `libr4d_museglimmer`, `ktqi` |
+| **Tier 2** | **Ling / Bailing MoE** | [ling-3.0-flash-sante](https://huggingface.co/keptn/ling-3.0-flash-sante-exl3), [ling-3.1-air-vl](https://huggingface.co/keptn/lingsante-3.1-air-vl-ktq), [ling-3.2-air](https://huggingface.co/keptn/ling-3.2-air-ktq) (KDA + MLA + MTP, Vision) | `bailing_ktq`, `libr4d_bailing`, `ktqi` |
+| **Tier 3** | **Tencent Hy4-flash** | [hy4-flash](https://huggingface.co/keptn/hy4-flash-exl3) (TP2/TP4, `i8` KV, Engram RAM/disk, DFly2, BF16 Vision/Video) | `hyv4flash`, `libr4d_hy4flash`, `ktqi` |
+| **Tier 4** | **Ricursive / Ripple 65B** | [ripple-65b-preview](https://huggingface.co/keptn/ripple-65b-preview-ktq) (TP2/TP4, DFlash2) | `ricursive_ktq`, `libr4d_ricursive`, `ktqi` |
+| **Tier 4** | **Nemotron-H `74B-A9B`** | Nemotron 3.5 Bolt 74B-A9B (Mamba-2 + Latent MoE + LiLiCorr + RADIO) | `nemotronh_ktq`, `ktqi` |
+| **Tier 4** | **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + GGUF Engram + `mxfp4` DSpark (TP8) | `deepseek41_ktq`, `ktqi` |
+| **Tier 4** | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4exp`), Qwen 4 dense (`qwen4`) | `qwen4_ktq`, `libr4d_qwen4moe`, `ktqi` |
+| **Tier 4** | **Nemotron-3.5 Embed / Rerank** | Nemotron-3.5-Embed and Rerank 1B/8B (`mistral3`, TP1, BF16 Pixtral) | `nemotron35_embed_ktq`, `ktqi` |
+| **Tier 4** | **Nemotron-3.5 Decision 8B** | Nemotron-3.5-Decision-8B (`ministral3`, TP1, bidirectional single-pass logits + `/v1/systemone` proxy) | `nemotron35_decision_ktq`, `ktqi` |
 
-- **Outside the 4 tiers:** `qwen35moe` (Maintenance/Legacy in `qwen35_ktq.so`); opt-in experimental engine features (`PP2xTP2`, protected BF16 experts, `moe-h-a8`); small encoder-only BERT embedders/rerankers (use stock Radiance BF16/FP8).
+- **Outside the 4 tiers:** `qwen35moe` (Legacy in `qwen35_ktq.so`); opt-in experimental features (`PP2xTP2` on branch `exp/pp2xtp2`, protected BF16 experts, `moe-h-a8`); small encoder-only BERT embedders/rerankers (use stock Radiance BF16/FP8).
 
 ## Plugins
 
@@ -71,24 +70,24 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/ktqi.so`](plugins/ktqi/README.md) | RDNA 4 (`gfx12`) KTQ dense, MoE, activation quantizer, rerank, and embedding kernels | Tier 1 |
 | [`kernels/libr4d_qwen4_prefill.so`](plugins/libr4d_qwen4_prefill/README.md) | RDNA 4 zero-LDS paired/quad-row sparse QSA prefill kernel for Qwen 4 | Tier 1 |
 | [`kernels/libr4d_qwen4moe.so`](plugins/libr4d_qwen4moe/README.md) | Qwen 4 delta kernels (16-head `qsa_score` and chained BF16 HyperConn junctions) | Tier 1 / 4 |
+| `kernels/libr4d_nemochonk.so` | NemoChonk-Nano RDNA 4 delta kernels (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`: F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid, sigmoid router) | Tier 1 |
+| [`kernels/libr4d_museglimmer.so`](plugins/libr4d_museglimmer/README.md) | Muse Glimmer RDNA 4 delta kernels (chained QK-norm/RoPE/KV, sigmoid gate, sandwich norms, TP2 AR-sandwich) | Tier 2 |
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.1`) | Tier 2 |
-| [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 4 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
-| [`kernels/libr4d_museglimmer.so`](plugins/libr4d_museglimmer/README.md) | Muse Glimmer RDNA 4 delta kernels (chained QK-norm/RoPE/KV, sigmoid gate, sandwich norms, TP2 AR-sandwich) | Tier 4 |
-| `kernels/libr4d_nemochonk.so` | NemoChonk-Nano RDNA 4 delta kernels (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`: F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid, sigmoid router) | Tier 4 |
+| [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 4 |
 | [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
 | [`architectures/qwen4_ktq.so`](plugins/qwen4_ktq/README.md) | Qwen 4 MoE (`qwen4moe`), Exp (`qwen4exp`), and dense (`qwen4`) architecture plugin | Tier 1 / 4 |
 | [`architectures/qwen35_ktq.so`](plugins/qwen35_ktq/README.md) | Qwen 3.5-3.8 dense (`qwen35`) and legacy MoE (`qwen35moe`) architecture plugin | Tier 1 / Legacy |
-| [`architectures/gemma4_ktq.so`](plugins/gemma4_ktq/README.md) | Gemma 4 dense, E2B/E4B, MedGemma 2, and 26B-A4B MoE architecture plugin | Tier 1 / 2 |
+| [`architectures/gemma4_ktq.so`](plugins/gemma4_ktq/README.md) | Gemma 4 dense, E2B/E4B, MedGemma 2, and 26B-A4B MoE architecture plugin | Tier 1 |
+| `architectures/nemochonk_ktq.so` | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled MTP plugin (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | Tier 1 |
+| [`architectures/museglimmer_ktq.so`](plugins/museglimmer_ktq/README.md) | Meta Muse Glimmer 1.0 / 1.5 30B dense KTQ, BF16 vision, and DFlash2 architecture plugin | Tier 2 |
 | [`architectures/bailing_ktq.so`](plugins/bailing_ktq/README.md) | InclusionAI Ling 3.0 / 3.1 Air VL / 3.2 hybrid KDA + MLA + MoE architecture plugin | Tier 2 |
-| [`architectures/ricursive_ktq.so`](plugins/ricursive_ktq/README.md) | Ricursive Ripple-65B-Preview dense + DFlash2 architecture plugin | Tier 4 |
 | [`architectures/hyv4flash.so`](plugins/hyv4flash_ktq/README.md) | Tencent Hy4-flash MoE, Engram, DFly2, and vision architecture plugin | Tier 3 |
-| [`architectures/nemotronh_ktq.so`](plugins/nemotronh_ktq/README.md) | NVIDIA Nemotron-H / Bolt 74B-A9B hybrid Mamba-2 + Latent MoE architecture plugin | Tier 4 -> 3 |
+| [`architectures/ricursive_ktq.so`](plugins/ricursive_ktq/README.md) | Ricursive Ripple-65B-Preview dense + DFlash2 architecture plugin | Tier 4 |
+| [`architectures/nemotronh_ktq.so`](plugins/nemotronh_ktq/README.md) | NVIDIA Nemotron-H / Bolt 74B-A9B hybrid Mamba-2 + Latent MoE architecture plugin | Tier 4 |
 | [`architectures/deepseek41_ktq.so`](plugins/deepseek41_ktq/README.md) | DeepSeek-V4.1-Flash `_mod4` ETP, mixed GGUF + KTQ, and DSpark architecture plugin | Tier 4 |
-| [`architectures/museglimmer_ktq.so`](plugins/museglimmer_ktq/README.md) | Meta Muse Glimmer 1.0 / 1.5 30B dense KTQ, BF16 vision, and DFlash2 architecture plugin | Tier 4 |
 | [`architectures/nemotron35_embed_ktq.so`](plugins/nemotron35_embed_ktq/README.md) | Nemotron-3.5-Embed / Rerank (`mistral3`) bidirectional KTQ retrieval plugin | Tier 4 |
 | [`architectures/nemotron35_decision_ktq.so`](plugins/nemotron35_decision_ktq/README.md) | Nemotron-3.5-Decision-8B (`ministral3`) bidirectional KTQ single-pass decision plugin | Tier 4 |
-| `architectures/nemochonk_ktq.so` | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled MTP plugin (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | Tier 4 |
 
 ## Documentation
 

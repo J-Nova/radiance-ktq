@@ -159,31 +159,10 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
             ],
         ),
         (
-            "tools/bench_oot.py",
-            [
-                (r'(?m)^(DEFAULT_IMAGE = ")stilldeadcode/radiance:\d+\.\d+\.\d+(")$', rf"\g<1>{img}\g<2>"),
-            ],
-        ),
-        (
             "tools/gpu_gate_oot.sh",
             [
                 (r'(?m)^(IMAGE=")stilldeadcode/radiance:\d+\.\d+\.\d+(")$', rf"\g<1>{img}\g<2>"),
                 (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
-            ],
-        ),
-        (
-            "tools/gpu_check_kda_fusion.sh",
-            [
-                (r'(?m)^(IMAGE=")stilldeadcode/radiance:\d+\.\d+\.\d+(")$', rf"\g<1>{img}\g<2>"),
-                (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
-            ],
-        ),
-        (
-            "tools/gpu_check_chaining_matrix.sh",
-            [
-                (r'(?m)^(IMAGE=")stilldeadcode/radiance:\d+\.\d+\.\d+(")$', rf"\g<1>{img}\g<2>"),
-                (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
-                (r"(abi)\d+( chaining matrix)", rf"\g<1>{abi}\g<2>"),
             ],
         ),
         (
