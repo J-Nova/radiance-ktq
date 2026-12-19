@@ -577,13 +577,11 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    const bool is_vid = (batch->enc & RAD_MM_VIDEO) != 0;
-    const bool is_img = (batch->enc & RAD_MM_IMAGE) != 0;
-    if (video_pool > 1 && is_vid && is_img) {
-        rad_step_fail(c, "a compressed-video vision tower cannot mix images and video in one pass");
-        return;
-    }
-    const bool vpool = video_pool > 1 && is_vid;
+    /* Radiance v2.10.1 passes encoder.modalities (RAD_MM_IMAGE | RAD_MM_VIDEO) on every vision
+     * pass, whereas v2.11.0+ (PR #1433) passes the exact per-pass mask (RAD_MM_IMAGE for images,
+     * RAD_MM_VIDEO for compressed video). Treat pure RAD_MM_VIDEO passes as compressed video and
+     * use the standard 2x2 image merge otherwise so images work on both v2.10.1 and v2.11.0+. */
+    const bool vpool = video_pool > 1 && batch->enc == RAD_MM_VIDEO;
     const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
         !batch->enc_seg_h || !batch->enc_seg_w || !batch->enc_pixels) {

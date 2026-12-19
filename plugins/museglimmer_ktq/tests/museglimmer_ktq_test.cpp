@@ -527,14 +527,17 @@ void test_vision_1_5_video_compression() {
     assert(count_issued(b, c_vid, "pixtral_merge") == 2);
     assert(count_issued(b, c_vid, "pool_cols") == 1);
 
-    /* 3. Mixed image + video pass rejected cleanly. */
-    RadBatch b_mix = b_img;
-    b_mix.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
-    RadCtx c_mix{};
-    c_mix.b = &b;
-    c_mix.batch = &b_mix;
-    museglimmer_ktq::step(&c_mix, &b_mix);
-    assert(!c_mix.step_fail.empty());
+    /* 3. Radiance v2.10.1 compatibility: stock core passes encoder.modalities
+     * (RAD_MM_IMAGE | RAD_MM_VIDEO) on image passes; fall back cleanly to 2x2 image merge. */
+    RadBatch b_v210 = b_img;
+    b_v210.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    RadCtx c_v210{};
+    c_v210.b = &b;
+    c_v210.batch = &b_v210;
+    museglimmer_ktq::step(&c_v210, &b_v210);
+    assert(c_v210.step_fail.empty());
+    assert(count_issued(b, c_v210, "pixtral_merge") == 1);
+    assert(count_issued(b, c_v210, "pool_cols") == 0);
 
     /* 4. Segment grid not divisible by merge * pool_factor rejected upfront with 0 ops issued. */
     std::vector<int32_t> bad_sh = { 2 }, bad_sw = { 8 };
