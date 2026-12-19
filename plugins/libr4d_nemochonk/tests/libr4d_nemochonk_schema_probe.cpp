@@ -12,6 +12,7 @@ int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs*, RadStream) { return RAD
 int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_wres_write_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_ar_wres_write_host_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 void r4d_rad_nemo_ar_wres_write_fini(void*) {}
 int r4d_rad_nemo_ar_wres_write(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }

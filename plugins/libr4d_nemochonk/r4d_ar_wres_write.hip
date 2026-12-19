@@ -1640,16 +1640,13 @@ int coef_ok(const RadTensor* t, int ns, int* is_bf16, long* st) {
     return RAD_OK;
 }
 
-}  /* namespace */
-
-extern "C" int r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p,
-                                               int rank, int world_size, void** out_inst) {
+int init_ar_wres_write(const RadParam* p, int n_p, int rank, int world_size,
+                       void** out_inst, int host) {
     if (!out_inst) return RAD_E_INVAL;
     const long long world = pgeti_hi(p, n_p, "world_size", world_size);
     const long long max_m = pgeti_hi(p, n_p, "M", 0);
     const long long n     = pgeti_hi(p, n_p, "n", 0);
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    const int       host  = (pgeti_hi(p, n_p, "p2p", 1) == 0) ? 1 : 0;
     if (world != 2 || world_size != 2 || rank < 0 || rank >= 2 || max_m <= 0 || n <= 0)
         return RAD_E_UNSUPPORTED;
 
@@ -1659,6 +1656,19 @@ extern "C" int r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p,
     if (rc != RAD_OK) return rc;
     *out_inst = in;
     return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p,
+                                               int rank, int world_size, void** out_inst) {
+    const int host = (pgeti_hi(p, n_p, "p2p", 1) == 0) ? 1 : 0;
+    return init_ar_wres_write(p, n_p, rank, world_size, out_inst, host);
+}
+
+extern "C" int r4d_rad_nemo_ar_wres_write_host_init(const RadParam* p, int n_p,
+                                                    int rank, int world_size, void** out_inst) {
+    return init_ar_wres_write(p, n_p, rank, world_size, out_inst, 1);
 }
 
 extern "C" void r4d_rad_nemo_ar_wres_write_fini(void* inst) {

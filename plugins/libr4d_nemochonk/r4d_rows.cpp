@@ -13,6 +13,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define SCHEMA(op, p, o, doc) { (op), ROW(p), ROW(o), (doc) }
@@ -29,6 +31,7 @@
 #define C_LE(k, v)   { (k), RAD_C_LE,  (long long)(v), nullptr }
 #define C_DIV(k, v)  { (k), RAD_C_DIV, (long long)(v), nullptr }
 #define C_IN(k, s)   { (k), RAD_C_IN,  0, (s) }
+#define C_P2P        C_EQ(RAD_FACT_P2P, 1)
 
 /* ==================================================================================== schemas */
 
@@ -658,6 +661,7 @@ static const RadConstraint cWresRead128[] = {
 
 static const RadConstraint cArWresWrite[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 128),
     C_GE("n", 8), C_DIV("n", 8),
     C_GE("streams", 1), C_LE("streams", 8),
@@ -694,6 +698,7 @@ static const RadConstraint cDraftIdsRemap[] = {
 
 static const RadConstraint cArWresWriteRead256[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072),
     C_GE("streams", 1), C_LE("streams", 8),
@@ -702,6 +707,7 @@ static const RadConstraint cArWresWriteRead256[] = {
 };
 static const RadConstraint cArWresWriteRead128[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072),
     C_GE("streams", 1), C_LE("streams", 8),
@@ -711,6 +717,7 @@ static const RadConstraint cArWresWriteRead128[] = {
 
 static const RadConstraint cArMoeGather256[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 768),
     C_GE("top_k", 1), C_LE("top_k", 32),
@@ -719,6 +726,7 @@ static const RadConstraint cArMoeGather256[] = {
 };
 static const RadConstraint cArMoeGather128[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 768),
     C_GE("top_k", 1), C_LE("top_k", 32),
@@ -788,24 +796,28 @@ static const RadConstraint cMtpNormHq128[] = {
 };
 static const RadConstraint cMtpArNormHq256[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072), C_EQ("group", 256),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMtpArNormHq128[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072), C_EQ("group", 128),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cMtpArHeadI8[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072), C_EQ("group", 128),
     C_IN("dtype", "bf16"),
 };
 static const RadConstraint cArWresWriteReadout[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072),
     C_GE("streams", 1), C_LE("streams", 8),
@@ -853,13 +865,8 @@ static const RadConstraint cRmsNormHq256[] = {
     C_IN("dtype", "bf16"),
 };
 
-/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..42] = chained (chain=2). */
-constexpr int kFirstChainedIdx    = 4;
-constexpr int kArWresWriteIdx     = 13;
-constexpr int kArWresReadFirstIdx = 18;
-constexpr int kArWresReadLastIdx  = 23; /* 18..21 wres_write_read, 22..23 ar_moe_gather */
-constexpr int kMtpArFirstIdx      = 35;
-constexpr int kMtpArLastIdx       = 42; /* 35..42 TP2 collective MTP + block-39 readout fusions */
+/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..49] + host twins [50..64] = chained. */
+constexpr int kFirstChainedIdx = 4;
 
 static const RadKernelInfo kKernels[] = {
     /* 0 */
@@ -1397,25 +1404,91 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     return &kSchemas[i];
 }
 
+/* ================================================================================= host twins */
+
+namespace {
+
+struct HostTwin {
+    RadKernelInfo              info;
+    std::string                name, computes, shape;
+    std::vector<RadConstraint> c;
+};
+
+RadInitFn host_init_for(RadInitFn f) {
+    if (f == r4d_rad_nemo_ar_wres_write_init) return r4d_rad_nemo_ar_wres_write_host_init;
+    return nullptr;
+}
+
+std::string replaced(std::string s, const char* from, const char* to) {
+    const size_t at = s.find(from);
+    if (at != std::string::npos) s.replace(at, std::strlen(from), to);
+    return s;
+}
+
+const std::vector<HostTwin>& host_twins() {
+    static const std::vector<HostTwin> v = [] {
+        std::vector<HostTwin> t;
+        for (const RadKernelInfo& k : kKernels) {
+            const RadInitFn init = host_init_for(k.init);
+            if (!init) continue;
+            HostTwin h;
+            h.c.assign(k.constraints, k.constraints + k.n_constraints);
+            int p2p = 0;
+            for (RadConstraint& c : h.c) {
+                if (!std::strcmp(c.key, RAD_FACT_P2P) && c.op == RAD_C_EQ && c.ival == 1) {
+                    c.ival = 0;
+                    ++p2p;
+                }
+            }
+            if (p2p != 1) continue;
+            h.info = k;
+            h.info.init = init;
+            h.name = std::string(k.name) + "_host";
+            h.computes = k.computes;
+            if (h.computes.find("P2P") != std::string::npos)
+                h.computes = replaced(h.computes, "P2P", "host-mailbox");
+            else
+                h.computes += ", exchanged through a pinned host-memory mailbox";
+            h.shape = std::string(k.shape) + ", no peer access needed";
+            t.push_back(std::move(h));
+        }
+        for (HostTwin& h : t) {
+            h.info.name          = h.name.c_str();
+            h.info.computes      = h.computes.c_str();
+            h.info.shape         = h.shape.c_str();
+            h.info.constraints   = h.c.data();
+            h.info.n_constraints = (int)h.c.size();
+        }
+        return t;
+    }();
+    return v;
+}
+
+}  /* namespace */
+
 extern "C" int rad_kernel_count(void) {
-    return (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)host_twins().size();
 }
 
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    return &kKernels[i];
+    const int n = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    if (i < n) return &kKernels[(size_t)i];
+    return &host_twins()[(size_t)(i - n)].info;
+}
+
+extern "C" int rad_kernel_collective(int i) {
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    return (k->init == r4d_rad_nemo_ar_wres_write_init ||
+            k->init == r4d_rad_nemo_ar_wres_write_host_init) ? 1 : 0;
 }
 
 extern "C" int rad_kernel_concurrent(int i) {
-    return (i >= 0 && i < rad_kernel_count()) ? 1 : 0;
+    if (i < 0 || i >= rad_kernel_count()) return 0;
+    return rad_kernel_collective(i) ? 0 : 1;
 }
 
 extern "C" int rad_kernel_chain(int i) {
     return (i >= kFirstChainedIdx && i < rad_kernel_count()) ? 2 : 0;
-}
-
-extern "C" int rad_kernel_collective(int i) {
-    return (i == kArWresWriteIdx ||
-            (i >= kArWresReadFirstIdx && i <= kArWresReadLastIdx) ||
-            (i >= kMtpArFirstIdx && i <= kMtpArLastIdx)) ? 1 : 0;
 }

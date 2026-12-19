@@ -167,6 +167,17 @@ const RadKernelInfo* find_kernel(void* dl, const char* op) {
     return nullptr;
 }
 
+const RadKernelInfo* find_kernel_by_name(void* dl, const char* name) {
+    auto cnt = reinterpret_cast<int (*)(void)>(dlsym(dl, "rad_kernel_count"));
+    auto at  = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(dl, "rad_kernel_at"));
+    assert(cnt && at);
+    for (int i = 0; i < cnt(); ++i) {
+        const RadKernelInfo* k = at(i);
+        if (k && k->name && std::strcmp(k->name, name) == 0) return k;
+    }
+    return nullptr;
+}
+
 void test_qk_norm_rope_kv(const RadKernelInfo* k) {
     const int M = 16, nq = 16, nkv = 2, hd = 128, bs = 16, nblk = 4;
     const float eps = 1e-5f, q_mult = 3.87f, theta = 500000.0f;
@@ -484,12 +495,16 @@ void test_post_and_sandwich_elem(const RadKernelInfo* k_post, const RadKernelInf
     std::printf("  [OK] muse_sandwich_norm n=%d inplace=1 chain_eq=1 ulp=(%d,%d)\n", n, usx, ush);
 }
 
-void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo* k_ar_sw) {
+void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo* k_ar_sw,
+                           const RadKernelInfo* k_ar_post_host,
+                           const RadKernelInfo* k_ar_sw_host) {
     const int n = 6656;
     const float post_eps = 1e-8f, pre_eps = 1e-5f, wadd = 1.0f;
     long long group_id = 7001;
 
     for (int p2p : { 1, 0 }) {
+        const RadKernelInfo* k_use_post = p2p ? k_ar_post : k_ar_post_host;
+        const RadKernelInfo* k_use_sw   = p2p ? k_ar_sw   : k_ar_sw_host;
         for (int exact : { 1, 0 }) {
             for (int M : { 1, 16 }) {
                 ++group_id;
@@ -520,15 +535,16 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
                         ref_h[(size_t)m * n + i] = h_f2bf((h_bf2f(xn[i]) * inv2) * (hwg[i] + wadd));
                 }
 
-                /* Init 2 rank instances concurrently on 1 GPU. */
+                /* Init 2 rank instances concurrently on 1 GPU; omit "p2p" on _host twins. */
                 void* inst[2] = { nullptr, nullptr };
                 RadParam ip[] = {
                     RAD_INT("world_size", 2), RAD_INT("M", 64), RAD_INT("n", n),
                     RAD_INT("tp_group", group_id), RAD_INT("p2p", p2p),
                 };
+                const int n_ip = p2p ? 5 : 4;
                 int rc_init[2] = { -1, -1 };
-                std::thread t0([&] { rc_init[0] = k_ar_sw->init(ip, 5, 0, 2, &inst[0]); });
-                std::thread t1([&] { rc_init[1] = k_ar_sw->init(ip, 5, 1, 2, &inst[1]); });
+                std::thread t0([&] { rc_init[0] = k_use_sw->init(ip, n_ip, 0, 2, &inst[0]); });
+                std::thread t1([&] { rc_init[1] = k_use_sw->init(ip, n_ip, 1, 2, &inst[1]); });
                 t0.join(); t1.join();
                 assert(rc_init[0] == RAD_OK && rc_init[1] == RAD_OK);
 
@@ -549,7 +565,7 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
 
                 /* Test both muse_ar_post_norm_add and muse_ar_sandwich_norm, chain=0 & chain=1. */
                 for (int mode = 0; mode < 2; ++mode) {
-                    const RadKernelInfo* kn = mode == 0 ? k_ar_post : k_ar_sw;
+                    const RadKernelInfo* kn = mode == 0 ? k_use_post : k_use_sw;
                     std::vector<uint16_t> out_x[2][2], out_h[2][2];
                     for (int ch = 0; ch <= 1; ++ch) {
                         for (int r = 0; r < 2; ++r) {
@@ -633,7 +649,7 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
                     HIP_CHECK(hipFree(dx[r]));
                     HIP_CHECK(hipFree(dbr[r]));
                     HIP_CHECK(hipStreamDestroy(st[r]));
-                    k_ar_sw->fini(inst[r]);
+                    k_use_sw->fini(inst[r]);
                 }
                 HIP_CHECK(hipFree(dwp));
                 HIP_CHECK(hipFree(dwg));
@@ -662,15 +678,17 @@ int main(int argc, char** argv) {
     const RadKernelInfo* k_sw   = find_kernel(dl, "muse_sandwich_norm");
     const RadKernelInfo* k_arp  = find_kernel(dl, "muse_ar_post_norm_add");
     const RadKernelInfo* k_arsw = find_kernel(dl, "muse_ar_sandwich_norm");
-    assert(k_qkrk && k_sm && k_post && k_sw && k_arp && k_arsw);
+    const RadKernelInfo* k_arp_h  = find_kernel_by_name(dl, "muse_ar_post_norm_add_2rank_bf16_host");
+    const RadKernelInfo* k_arsw_h = find_kernel_by_name(dl, "muse_ar_sandwich_norm_2rank_bf16_host");
+    assert(k_qkrk && k_sm && k_post && k_sw && k_arp && k_arsw && k_arp_h && k_arsw_h);
 
     std::printf("Running libr4d_museglimmer_gpu_test on %d ROCm device(s)...\n", dev_cnt);
     test_qk_norm_rope_kv(k_qkrk);
     test_sigmoid_mul(k_sm);
     test_post_and_sandwich_elem(k_post, k_sw);
-    test_ar_2rank_loopback(k_arp, k_arsw);
+    test_ar_2rank_loopback(k_arp, k_arsw, k_arp_h, k_arsw_h);
 
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_gpu_test (all 6 kernels, chain + 2-rank loopback verified)\n");
+    std::printf("PASS libr4d_museglimmer_gpu_test (all 8 kernels incl. host twins, chain + 2-rank loopback verified)\n");
     return 0;
 }

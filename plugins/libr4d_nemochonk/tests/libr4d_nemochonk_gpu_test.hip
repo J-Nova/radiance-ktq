@@ -2357,6 +2357,360 @@ void test_r6_kernels(const RadKernelInfo* k_had128, const RadKernelInfo* k_had25
     }
 }
 
+/* 17. Host-mailbox (_host twin) tests with no "p2p" init param (matches Radiance core dispatch). */
+void test_ar_host_twins(const RadKernelInfo* k_wr, const RadKernelInfo* k_wrr,
+                        const RadKernelInfo* k_lat, const RadKernelInfo* k_eh) {
+    const int M = 4, n = 3072, n_lat = 768, ns = 3, top_k = 4, grp = 256;
+    const float mf = 0.1f, eps = 1e-5f;
+    auto rbf = [&](int cnt) {
+        std::vector<uint16_t> v((size_t)cnt);
+        for (int i = 0; i < cnt; ++i) v[i] = f2bf(rndf(-1.0f, 1.0f));
+        return v;
+    };
+    auto rf32 = [&](int cnt, float lo = 0.5f, float hi = 1.5f) {
+        std::vector<float> v((size_t)cnt);
+        for (int i = 0; i < cnt; ++i) v[i] = rndf(lo, hi);
+        return v;
+    };
+    auto rms_row = [&](const std::vector<uint16_t>& src, int row, int width,
+                       const std::vector<float>& g, std::vector<float>& out_f,
+                       std::vector<uint16_t>* out_bf = nullptr) {
+        double ss = 0.0;
+        for (int c = 0; c < width; ++c) {
+            const float v = bf2f(src[(size_t)row * width + c]);
+            ss += (double)v * v;
+        }
+        const float rs = 1.0f / std::sqrt((float)(ss / width) + eps);
+        out_f.resize((size_t)width);
+        if (out_bf) out_bf->resize((size_t)width);
+        for (int c = 0; c < width; ++c) {
+            const uint16_t hb = f2bf((bf2f(src[(size_t)row * width + c]) * rs) * g[(size_t)c]);
+            out_f[(size_t)c] = bf2f(hb);
+            if (out_bf) (*out_bf)[(size_t)c] = hb;
+        }
+    };
+
+    /* Omit "p2p" deliberately so only *_host_init forcing host=1 prevents peer-access calls. */
+    void* inst_n[2] = { nullptr, nullptr };
+    RadParam ip_n[] = { RAD_INT("world_size", 2), RAD_INT("M", 8), RAD_INT("n", n),
+                        RAD_INT("tp_group", 77750) };
+    std::thread tn0([&] { check(k_wr->init(ip_n, 4, 0, 2, &inst_n[0]) == RAD_OK, "ar_host init r0"); });
+    std::thread tn1([&] { check(k_wr->init(ip_n, 4, 1, 2, &inst_n[1]) == RAD_OK, "ar_host init r1"); });
+    tn0.join(); tn1.join();
+
+    void* inst_l[2] = { nullptr, nullptr };
+    RadParam ip_l[] = { RAD_INT("world_size", 2), RAD_INT("M", 8), RAD_INT("n", n_lat),
+                        RAD_INT("tp_group", 77751) };
+    std::thread tl0([&] { check(k_lat->init(ip_l, 4, 0, 2, &inst_l[0]) == RAD_OK, "lat_host init r0"); });
+    std::thread tl1([&] { check(k_lat->init(ip_l, 4, 1, 2, &inst_l[1]) == RAD_OK, "lat_host init r1"); });
+    tl0.join(); tl1.join();
+
+    hipStream_t st[2];
+    HIPCHECK(hipStreamCreateWithFlags(&st[0], hipStreamNonBlocking));
+    HIPCHECK(hipStreamCreateWithFlags(&st[1], hipStreamNonBlocking));
+
+    /* 17a: nemo_ar_wres_write_2rank_bf16_host (stock v2.11.0 local u+u2 before 2-rank AR) */
+    {
+        auto hu0 = rbf(M * n), hu1 = rbf(M * n), hu2 = rbf(M * n), hS = rbf(M * ns * n);
+        auto hwl = rf32(ns, -1.0f, 1.0f), hrl = rf32(ns, -1.0f, 1.0f);
+        std::vector<uint16_t> ref_S = hS;
+        float beta[3], gamma[3];
+        for (int s = 0; s < ns; ++s) {
+            beta[s]  = bf2f(f2bf(2.0f * sigmoidf_(hwl[s])));
+            gamma[s] = bf2f(f2bf(1.0f - mf * sigmoidf_(-hrl[s])));
+        }
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < n; ++c) {
+                const float v0 = bf2f(f2bf(bf2f(hu0[(size_t)m * n + c]) + bf2f(hu2[(size_t)m * n + c])));
+                const float v1 = bf2f(f2bf(bf2f(hu1[(size_t)m * n + c]) + bf2f(hu2[(size_t)m * n + c])));
+                const float uv = bf2f(f2bf(v0 + v1));
+                for (int s = 0; s < ns; ++s) {
+                    const size_t idx = ((size_t)m * ns + s) * n + c;
+                    const float ks = bf2f(f2bf(bf2f(hS[idx]) * gamma[s]));
+                    ref_S[idx] = f2bf(ks + uv * beta[s]);
+                }
+            }
+        }
+        DevBuf<uint16_t> du0(hu0), du1(hu1), du2(hu2), dS0(hS), dS1(hS);
+        DevBuf<float> dwl(hwl), drl(hrl);
+        bool ok = true;
+        for (int ch = 0; ch < 2; ++ch) {
+            HIPCHECK(hipMemcpy(dS0.ptr, hS.data(), hS.size() * 2, hipMemcpyHostToDevice));
+            HIPCHECK(hipMemcpy(dS1.ptr, hS.data(), hS.size() * 2, hipMemcpyHostToDevice));
+            auto run_r = [&](int r) {
+                RadTensor ts[] = {
+                    mk_t(r ? du1.ptr : du0.ptr, RAD_BF16, {M, n}),
+                    mk_t(du2.ptr, RAD_BF16, {M, n}),
+                    mk_t(dwl.ptr, RAD_F32, {ns}),
+                    mk_t(drl.ptr, RAD_F32, {ns}),
+                    mk_t(r ? dS1.ptr : dS0.ptr, RAD_BF16, {M, ns * n}),
+                };
+                RadParam ps[] = {
+                    RAD_INT("world_size", 2), RAD_INT("M", M), RAD_INT("n", n),
+                    RAD_INT("streams", ns), RAD_F64("max_forget", mf),
+                    RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+                };
+                RadArgs a{ ts, 5, ps, 7, nullptr, 0, inst_n[r] };
+                check(k_wr->launch(&a, (RadStream)st[r]) == RAD_OK, "ar_wres_write_host launch");
+            };
+            std::thread t0(run_r, 0), t1(run_r, 1);
+            t0.join(); t1.join();
+            HIPCHECK(hipStreamSynchronize(st[0]));
+            HIPCHECK(hipStreamSynchronize(st[1]));
+            auto gS0 = dS0.to_host(), gS1 = dS1.to_host();
+            ok = ok && (gS0 == gS1 && gS0 == ref_S);
+        }
+        check(ok, "ar_wres_write_2rank_bf16_host S bit-exact");
+        std::printf("  ok nemo_ar_wres_write_2rank_bf16_host   exact=%d\n", (int)ok);
+    }
+
+    /* 17b: nemo_ar_wres_write_read_i8g256_host (exact op from non-P2P startup bug report) */
+    {
+        auto hu0 = rbf(M * n), hu1 = rbf(M * n), hS = rbf(M * ns * n);
+        auto hwl = rf32(ns, -1.0f, 1.0f), hrl = rf32(ns, -1.0f, 1.0f), hr1 = rf32(ns, -1.0f, 1.0f);
+        auto hw1 = rf32(n);
+        std::vector<uint16_t> ref_S = hS, ref_rd((size_t)M * n), ref_x1((size_t)M * n);
+        std::vector<float> ref_f((size_t)M * n);
+        float beta[3], gamma[3], f1[3];
+        for (int s = 0; s < ns; ++s) {
+            beta[s]  = bf2f(f2bf(2.0f * sigmoidf_(hwl[s])));
+            gamma[s] = bf2f(f2bf(1.0f - mf * sigmoidf_(-hrl[s])));
+            f1[s]    = bf2f(f2bf(sigmoidf_(hr1[s])));
+        }
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < n; ++c) {
+                const float uv = bf2f(f2bf(bf2f(hu0[(size_t)m * n + c]) + bf2f(hu1[(size_t)m * n + c])));
+                float acc = 0.0f;
+                for (int s = 0; s < ns; ++s) {
+                    const size_t idx = ((size_t)m * ns + s) * n + c;
+                    const float ks = bf2f(f2bf(bf2f(hS[idx]) * gamma[s]));
+                    const uint16_t hs = f2bf(ks + uv * beta[s]);
+                    ref_S[idx] = hs;
+                    acc += f1[s] * bf2f(hs);
+                }
+                ref_rd[(size_t)m * n + c] = f2bf(acc);
+            }
+            std::vector<float> rf;
+            std::vector<uint16_t> rbf_row;
+            rms_row(ref_rd, m, n, hw1, rf, &rbf_row);
+            for (int c = 0; c < n; ++c) {
+                ref_f[(size_t)m * n + c] = rf[(size_t)c];
+                ref_x1[(size_t)m * n + c] = rbf_row[(size_t)c];
+            }
+        }
+        std::vector<int8_t> rq;
+        std::vector<float> rs;
+        ref_had_quant_i8g(ref_f, M, n, grp, rq, rs);
+
+        DevBuf<uint16_t> du0(hu0), du1(hu1), dS0(hS), dS1(hS);
+        DevBuf<uint16_t> dx0((size_t)M * n), dx1((size_t)M * n);
+        DevBuf<float> dwl(hwl), drl(hrl), dr1(hr1), dw1(hw1);
+        DevBuf<int8_t> dq0((size_t)M * n), dq1((size_t)M * n);
+        DevBuf<float> ds0((size_t)M * (n / grp)), ds1((size_t)M * (n / grp));
+        bool s_ok = true, eq_ok = true;
+        int md_q = 0;
+        float md_x = 0.0f;
+        std::vector<int8_t> q_prev;
+        for (int ch = 0; ch < 2; ++ch) {
+            HIPCHECK(hipMemcpy(dS0.ptr, hS.data(), hS.size() * 2, hipMemcpyHostToDevice));
+            HIPCHECK(hipMemcpy(dS1.ptr, hS.data(), hS.size() * 2, hipMemcpyHostToDevice));
+            auto run_r = [&](int r) {
+                RadTensor ts[] = {
+                    mk_t(r ? du1.ptr : du0.ptr, RAD_BF16, {M, n}),
+                    mk_none(),
+                    mk_t(dwl.ptr, RAD_F32, {ns}),
+                    mk_t(drl.ptr, RAD_F32, {ns}),
+                    mk_t(r ? dS1.ptr : dS0.ptr, RAD_BF16, {M, ns * n}),
+                    mk_t(dr1.ptr, RAD_F32, {ns}),
+                    mk_t(dw1.ptr, RAD_F32, {n}),
+                    mk_t(r ? dq1.ptr : dq0.ptr, RAD_I8, {M, n}),
+                    mk_t(r ? ds1.ptr : ds0.ptr, RAD_F32, {M, n / grp}),
+                    mk_t(r ? dx1.ptr : dx0.ptr, RAD_BF16, {M, n}),
+                };
+                RadParam ps[] = {
+                    RAD_INT("world_size", 2), RAD_INT("M", M), RAD_INT("n", n),
+                    RAD_INT("streams", ns), RAD_INT("group", grp),
+                    RAD_F64("max_forget", mf), RAD_F64("eps", eps),
+                    RAD_STR("dtype", "bf16"), RAD_INT("reduce_u2", 0), RAD_INT("chain", ch),
+                };
+                RadArgs a{ ts, 10, ps, 10, nullptr, 0, inst_n[r] };
+                check(k_wrr->launch(&a, (RadStream)st[r]) == RAD_OK, "ar_wres_write_read_host launch");
+            };
+            std::thread t0(run_r, 0), t1(run_r, 1);
+            t0.join(); t1.join();
+            HIPCHECK(hipStreamSynchronize(st[0]));
+            HIPCHECK(hipStreamSynchronize(st[1]));
+            auto gS0 = dS0.to_host(), gS1 = dS1.to_host();
+            auto gq0 = dq0.to_host(), gq1 = dq1.to_host();
+            auto gx0 = dx0.to_host(), gx1 = dx1.to_host();
+            s_ok = s_ok && (gS0 == gS1 && gS0 == ref_S);
+            eq_ok = eq_ok && (gq0 == gq1 && gx0 == gx1);
+            if (ch == 1) eq_ok = eq_ok && (gq0 == q_prev);
+            q_prev = gq0;
+            for (size_t i = 0; i < rq.size(); ++i) {
+                md_q = std::max(md_q, std::abs((int)gq0[i] - (int)rq[i]));
+                md_x = std::max(md_x, std::fabs(bf2f(gx0[i]) - bf2f(ref_x1[i])));
+            }
+        }
+        check(s_ok && eq_ok && md_q <= 1 && md_x < 2e-2f, "ar_wres_write_read_i8g256_host parity");
+        std::printf("  ok nemo_ar_wres_write_read_i8g256_host  s_exact=%d eq=%d md_q=%d md_x=%.5f\n",
+                    (int)s_ok, (int)eq_ok, md_q, md_x);
+    }
+
+    /* 17c: nemo_ar_moe_gather_rmsnorm_i8g256_host */
+    {
+        const int total = M * top_k;
+        auto hedn0 = rbf(total * n_lat), hedn1 = rbf(total * n_lat);
+        auto hew = rf32(total, 0.1f, 0.8f);
+        auto hgain = rf32(n_lat);
+        std::vector<int32_t> hsorted((size_t)total);
+        for (int i = 0; i < total; ++i) hsorted[(size_t)i] = (i * 5 + 3) % total;
+        std::vector<int32_t> inv_slot((size_t)total, -1);
+        for (int s = 0; s < total; ++s) inv_slot[(size_t)hsorted[(size_t)s]] = s;
+
+        std::vector<uint16_t> ref_sum((size_t)M * n_lat);
+        std::vector<float> ref_f((size_t)M * n_lat);
+        std::vector<uint16_t> ref_xo((size_t)M * n_lat);
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < n_lat; ++c) {
+                float a0 = 0.0f, a1 = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    const int sl = inv_slot[(size_t)m * top_k + k];
+                    const float wt = hew[(size_t)m * top_k + k];
+                    a0 = std::fma(bf2f(hedn0[(size_t)sl * n_lat + c]), wt, a0);
+                    a1 = std::fma(bf2f(hedn1[(size_t)sl * n_lat + c]), wt, a1);
+                }
+                ref_sum[(size_t)m * n_lat + c] = f2bf(bf2f(f2bf(a0)) + bf2f(f2bf(a1)));
+            }
+            std::vector<float> rf;
+            std::vector<uint16_t> rxo;
+            rms_row(ref_sum, m, n_lat, hgain, rf, &rxo);
+            for (int c = 0; c < n_lat; ++c) {
+                ref_f[(size_t)m * n_lat + c] = rf[(size_t)c];
+                ref_xo[(size_t)m * n_lat + c] = rxo[(size_t)c];
+            }
+        }
+        std::vector<int8_t> rq;
+        std::vector<float> rs;
+        ref_had_quant_i8g(ref_f, M, n_lat, grp, rq, rs);
+
+        DevBuf<uint16_t> dedn0(hedn0), dedn1(hedn1), dxo0((size_t)M * n_lat), dxo1((size_t)M * n_lat);
+        DevBuf<float> dew(hew), dgain(hgain);
+        DevBuf<int32_t> dsor(hsorted);
+        DevBuf<int8_t> dq0((size_t)M * n_lat), dq1((size_t)M * n_lat);
+        DevBuf<float> ds0((size_t)M * (n_lat / grp)), ds1((size_t)M * (n_lat / grp));
+        bool eq_ok = true;
+        int md_q = 0;
+        float md_x = 0.0f;
+        std::vector<int8_t> q_prev;
+        for (int ch = 0; ch < 2; ++ch) {
+            auto run_r = [&](int r) {
+                RadTensor ts[] = {
+                    mk_t(r ? dedn1.ptr : dedn0.ptr, RAD_BF16, {total, n_lat}),
+                    mk_t(dew.ptr, RAD_F32, {M, top_k}),
+                    mk_t(dsor.ptr, RAD_I32, {total}),
+                    mk_t(dgain.ptr, RAD_F32, {n_lat}),
+                    mk_t(r ? dq1.ptr : dq0.ptr, RAD_I8, {M, n_lat}),
+                    mk_t(r ? ds1.ptr : ds0.ptr, RAD_F32, {M, n_lat / grp}),
+                    mk_t(r ? dxo1.ptr : dxo0.ptr, RAD_BF16, {M, n_lat}),
+                };
+                RadParam ps[] = {
+                    RAD_INT("world_size", 2), RAD_INT("M", M), RAD_INT("n", n_lat),
+                    RAD_INT("top_k", top_k), RAD_INT("group", grp),
+                    RAD_F64("eps", eps), RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+                };
+                RadArgs a{ ts, 7, ps, 8, nullptr, 0, inst_l[r] };
+                check(k_lat->launch(&a, (RadStream)st[r]) == RAD_OK, "ar_moe_gather_host launch");
+            };
+            std::thread t0(run_r, 0), t1(run_r, 1);
+            t0.join(); t1.join();
+            HIPCHECK(hipStreamSynchronize(st[0]));
+            HIPCHECK(hipStreamSynchronize(st[1]));
+            auto gq0 = dq0.to_host(), gq1 = dq1.to_host();
+            auto gx0 = dxo0.to_host(), gx1 = dxo1.to_host();
+            eq_ok = eq_ok && (gq0 == gq1 && gx0 == gx1);
+            if (ch == 1) eq_ok = eq_ok && (gq0 == q_prev);
+            q_prev = gq0;
+            for (size_t i = 0; i < rq.size(); ++i) {
+                md_q = std::max(md_q, std::abs((int)gq0[i] - (int)rq[i]));
+                md_x = std::max(md_x, std::fabs(bf2f(gx0[i]) - bf2f(ref_xo[i])));
+            }
+        }
+        check(eq_ok && md_q <= 1 && md_x < 2e-2f, "ar_moe_gather_rmsnorm_i8g256_host parity");
+        std::printf("  ok nemo_ar_moe_gather_rmsnorm_i8g256_host eq=%d md_q=%d md_x=%.5f\n",
+                    (int)eq_ok, md_q, md_x);
+    }
+
+    /* 17d: nemo_mtp_ar_enorm_hnorm_i8g256_host */
+    {
+        auto hemb0 = rbf(M * n), hemb1 = rbf(M * n), hhid = rbf(M * n);
+        auto hen = rf32(n), hhn = rf32(n);
+        std::vector<uint16_t> hemb_sum((size_t)M * n);
+        for (size_t i = 0; i < hemb_sum.size(); ++i)
+            hemb_sum[i] = f2bf(bf2f(hemb0[i]) + bf2f(hemb1[i]));
+        std::vector<float> ref_eh((size_t)M * 2 * n);
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> a, b;
+            rms_row(hemb_sum, m, n, hen, a);
+            rms_row(hhid, m, n, hhn, b);
+            for (int c = 0; c < n; ++c) {
+                ref_eh[(size_t)m * 2 * n + c]     = a[(size_t)c];
+                ref_eh[(size_t)m * 2 * n + n + c] = b[(size_t)c];
+            }
+        }
+        std::vector<int8_t> rq;
+        std::vector<float> rs;
+        ref_had_quant_i8g(ref_eh, M, 2 * n, grp, rq, rs);
+
+        DevBuf<uint16_t> demb0(hemb0), demb1(hemb1), dhid(hhid);
+        DevBuf<float> den(hen), dhn(hhn);
+        DevBuf<int8_t> dq0((size_t)M * 2 * n), dq1((size_t)M * 2 * n);
+        DevBuf<float> ds0((size_t)M * (2 * n / grp)), ds1((size_t)M * (2 * n / grp));
+        bool eq_ok = true;
+        int md_q = 0;
+        std::vector<int8_t> q_prev;
+        for (int ch = 0; ch < 2; ++ch) {
+            auto run_r = [&](int r) {
+                RadTensor ts[] = {
+                    mk_t(r ? demb1.ptr : demb0.ptr, RAD_BF16, {M, n}),
+                    mk_t(dhid.ptr, RAD_BF16, {M, n}),
+                    mk_t(den.ptr, RAD_F32, {n}),
+                    mk_t(dhn.ptr, RAD_F32, {n}),
+                    mk_t(r ? dq1.ptr : dq0.ptr, RAD_I8, {M, 2 * n}),
+                    mk_t(r ? ds1.ptr : ds0.ptr, RAD_F32, {M, 2 * n / grp}),
+                };
+                RadParam ps[] = {
+                    RAD_INT("world_size", 2), RAD_INT("M", M), RAD_INT("n", n),
+                    RAD_INT("group", grp), RAD_F64("eps", eps),
+                    RAD_STR("dtype", "bf16"), RAD_INT("chain", ch),
+                };
+                RadArgs a{ ts, 6, ps, 7, nullptr, 0, inst_n[r] };
+                check(k_eh->launch(&a, (RadStream)st[r]) == RAD_OK, "mtp_ar_eh_host launch");
+            };
+            std::thread t0(run_r, 0), t1(run_r, 1);
+            t0.join(); t1.join();
+            HIPCHECK(hipStreamSynchronize(st[0]));
+            HIPCHECK(hipStreamSynchronize(st[1]));
+            auto gq0 = dq0.to_host(), gq1 = dq1.to_host();
+            eq_ok = eq_ok && (gq0 == gq1);
+            if (ch == 1) eq_ok = eq_ok && (gq0 == q_prev);
+            q_prev = gq0;
+            for (size_t i = 0; i < rq.size(); ++i)
+                md_q = std::max(md_q, std::abs((int)gq0[i] - (int)rq[i]));
+        }
+        check(eq_ok && md_q <= 1, "mtp_ar_enorm_hnorm_i8g256_host parity");
+        std::printf("  ok nemo_mtp_ar_enorm_hnorm_i8g256_host  eq=%d md_q=%d\n",
+                    (int)eq_ok, md_q);
+    }
+
+    HIPCHECK(hipStreamDestroy(st[0]));
+    HIPCHECK(hipStreamDestroy(st[1]));
+    k_wr->fini(inst_n[0]);
+    k_wr->fini(inst_n[1]);
+    k_lat->fini(inst_l[0]);
+    k_lat->fini(inst_l[1]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2413,6 +2767,11 @@ int main(int argc, char** argv) {
                         if (auto* kr128 = find_kernel(n, ka, "nemo_rmsnorm_had_quant_i8g128_n3072"))
                             if (auto* kr256 = find_kernel(n, ka, "nemo_rmsnorm_had_quant_i8g256_n3072"))
                                 test_r6_kernels(kh128, kh256, kdsp, kpr, ksdp, kr128, kr256);
+    if (auto* kwr = find_kernel(n, ka, "nemo_ar_wres_write_2rank_bf16_host"))
+        if (auto* kwrr = find_kernel(n, ka, "nemo_ar_wres_write_read_i8g256_host"))
+            if (auto* klat = find_kernel(n, ka, "nemo_ar_moe_gather_rmsnorm_i8g256_host"))
+                if (auto* kehh = find_kernel(n, ka, "nemo_mtp_ar_enorm_hnorm_i8g256_host"))
+                    test_ar_host_twins(kwr, kwrr, klat, kehh);
 
     dlclose(h);
     if (g_fails) {

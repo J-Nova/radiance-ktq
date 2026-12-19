@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define SCHEMA(op, p, o, doc) { (op), ROW(p), ROW(o), (doc) }
@@ -35,6 +37,7 @@
 #define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
 #define C_EQ(k, v) { (k), RAD_C_EQ, (long long)(v), nullptr }
 #define C_IN(k, s) { (k), RAD_C_IN, 0, (s) }
+#define C_P2P      C_EQ(RAD_FACT_P2P, 1)
 
 /* ==================================================================================== schemas */
 
@@ -191,6 +194,7 @@ static const RadConstraint cMuseSandwichNorm[] = {
 
 static const RadConstraint cMuseArPostNormAdd[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1),
     C_LE("M", 64),
     C_GE("n", 64),
@@ -199,19 +203,11 @@ static const RadConstraint cMuseArPostNormAdd[] = {
 
 static const RadConstraint cMuseArSandwichNorm[] = {
     C_EQ("world_size", 2),
+    C_P2P,
     C_GE("M", 1),
     C_LE("M", 64),
     C_GE("n", 64),
     C_IN("dtype", "bf16"),
-};
-
-enum {
-    kIdxQkNormRopeKv  = 0,
-    kIdxSigmoidMul    = 1,
-    kIdxPostNormAdd   = 2,
-    kIdxSandwichNorm  = 3,
-    kIdxArPostNormAdd = 4,
-    kIdxArSandwich    = 5,
 };
 
 static const RadKernelInfo kKernels[] = {
@@ -333,18 +329,87 @@ extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     return &kSchemas[i];
 }
 
+/* ================================================================================= host twins */
+
+namespace {
+
+struct HostTwin {
+    RadKernelInfo              info;
+    std::string                name, computes, shape;
+    std::vector<RadConstraint> c;
+};
+
+RadInitFn host_init_for(RadInitFn f) {
+    if (f == r4d_rad_muse_ar_init) return r4d_rad_muse_ar_host_init;
+    return nullptr;
+}
+
+std::string replaced(std::string s, const char* from, const char* to) {
+    const size_t at = s.find(from);
+    if (at != std::string::npos) s.replace(at, std::strlen(from), to);
+    return s;
+}
+
+const std::vector<HostTwin>& host_twins() {
+    static const std::vector<HostTwin> v = [] {
+        std::vector<HostTwin> t;
+        for (const RadKernelInfo& k : kKernels) {
+            const RadInitFn init = host_init_for(k.init);
+            if (!init) continue;
+            HostTwin h;
+            h.c.assign(k.constraints, k.constraints + k.n_constraints);
+            int p2p = 0;
+            for (RadConstraint& c : h.c) {
+                if (!std::strcmp(c.key, RAD_FACT_P2P) && c.op == RAD_C_EQ && c.ival == 1) {
+                    c.ival = 0;
+                    ++p2p;
+                }
+            }
+            if (p2p != 1) continue;
+            h.info = k;
+            h.info.init = init;
+            h.name = std::string(k.name) + "_host";
+            h.computes = k.computes;
+            if (h.computes.find("TP2 collective AR") != std::string::npos)
+                h.computes = replaced(h.computes, "TP2 collective AR", "TP2 host-mailbox AR");
+            else
+                h.computes += ", exchanged through a pinned host-memory mailbox";
+            h.shape = std::string(k.shape) + ", no peer access needed";
+            t.push_back(std::move(h));
+        }
+        for (HostTwin& h : t) {
+            h.info.name          = h.name.c_str();
+            h.info.computes      = h.computes.c_str();
+            h.info.shape         = h.shape.c_str();
+            h.info.constraints   = h.c.data();
+            h.info.n_constraints = (int)h.c.size();
+        }
+        return t;
+    }();
+    return v;
+}
+
+bool is_collective_kernel(const RadKernelInfo* k) {
+    return k && (k->init == r4d_rad_muse_ar_init || k->init == r4d_rad_muse_ar_host_init);
+}
+
+}  /* namespace */
+
 extern "C" int rad_kernel_count(void) {
-    return (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)host_twins().size();
 }
 
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    return &kKernels[i];
+    const int n = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    if (i < n) return &kKernels[(size_t)i];
+    return &host_twins()[(size_t)(i - n)].info;
 }
 
 extern "C" int rad_kernel_concurrent(int i) {
-    if (i < 0 || i >= rad_kernel_count()) return 0;
-    return (i == kIdxArPostNormAdd || i == kIdxArSandwich) ? 0 : 1;
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    return is_collective_kernel(k) ? 0 : 1;
 }
 
 extern "C" int rad_kernel_chain(int i) {
@@ -352,5 +417,5 @@ extern "C" int rad_kernel_chain(int i) {
 }
 
 extern "C" int rad_kernel_collective(int i) {
-    return (i == kIdxArPostNormAdd || i == kIdxArSandwich) ? 1 : 0;
+    return is_collective_kernel(rad_kernel_at(i)) ? 1 : 0;
 }

@@ -17,8 +17,9 @@
  *
  * Supports both lossless exact BF16 wire (WIRE=0) and rotated 6-bit WHT6 wire (WIRE=6, when
  * exact=0, n % 512 == 0, n <= 16384, and message bytes >= min_bytes), as well as both fine-grained
- * P2P BAR VRAM and coherent host-mailbox fallback (p2p=0). Must compile with -ffp-contract=off so
- * both ranks produce bit-identical sums.
+ * P2P BAR VRAM (RAD_FACT_P2P=1) and coherent host-mailbox fallback (RAD_FACT_P2P=0 _host twins,
+ * or explicit p2p=0 in unit tests). Must compile with -ffp-contract=off so both ranks produce
+ * bit-identical sums.
  */
 #include <hip/hip_runtime.h>
 #include <chrono>
@@ -132,12 +133,23 @@ struct Rendezvous {
     int  dev[2]     = { 0, 0 };
 };
 
-std::mutex                                       g_rv_mu;
-std::map<long long, std::unique_ptr<Rendezvous>> g_rvs;
+struct RvKey {
+    long long group     = 0;
+    long long max_numel = 0;
+    int       host      = 0;
+    bool operator<(const RvKey& o) const {
+        if (group != o.group) return group < o.group;
+        if (max_numel != o.max_numel) return max_numel < o.max_numel;
+        return host < o.host;
+    }
+};
 
-Rendezvous& rv_for(long long group) {
+std::mutex                                      g_rv_mu;
+std::map<RvKey, std::unique_ptr<Rendezvous>>    g_rvs;
+
+Rendezvous& rv_for(const RvKey& key) {
     std::lock_guard<std::mutex> lk(g_rv_mu);
-    auto& r = g_rvs[group];
+    auto& r = g_rvs[key];
     if (!r) r.reset(new Rendezvous());
     return *r;
 }
@@ -200,7 +212,7 @@ int build_inst(MuseArInst* in, long long group, int rank, long long max_numel, i
         return RAD_E_DEVICE;
     }
 
-    Rendezvous& rv = rv_for(group);
+    Rendezvous& rv = rv_for(RvKey{ group, max_numel, host });
     {
         std::lock_guard<std::mutex> lk(rv.m);
         rv.scratch[rank] = in->my_scratch;
@@ -347,7 +359,7 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
-    r4d_ar_link_wake(peer_flags, nbw);
+    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ float        s_lds[kArWaves];
@@ -386,6 +398,11 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
             }
         });
 
+    if (md) {
+        /* Make my_stage int4 stores from rehash visible to every thread before scalar reads. */
+        __threadfence_block();
+        __syncthreads();
+    }
     const uint16_t* const prr = reinterpret_cast<const uint16_t*>(r4d_archk_moved(ms, md));
 
     /* Pass 1: exact 256-lane sum-of-squares of bf16(mine + peer). */
@@ -466,7 +483,7 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
-    r4d_ar_link_wake(peer_flags, nbw);
+    if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
@@ -577,6 +594,11 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
             }
         });
 
+    if (md) {
+        /* Make my_stage scale stores from lane lig==0 visible to lanes lig=1..7. */
+        __threadfence_block();
+        __syncthreads();
+    }
     const char* const mp_v = r4d_archk_moved(m_pay, md);
     const unsigned short* const ms_v = r4d_archk_moved(m_sc, md);
 
@@ -767,16 +789,13 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
 #undef EMIT_EX
 }
 
-}  /* namespace */
-
-extern "C" int r4d_rad_muse_ar_init(const RadParam* p, int n_p,
-                                    int rank, int world_size, void** out_inst) {
+int init_muse_ar(const RadParam* p, int n_p, int rank, int world_size,
+                 void** out_inst, int host) {
     if (!out_inst) return RAD_E_INVAL;
     const long long world = pgeti_hi(p, n_p, "world_size", world_size);
     const long long max_m = pgeti_hi(p, n_p, "M", 0);
     const long long n     = pgeti_hi(p, n_p, "n", 0);
     const long long group = pgeti_hi(p, n_p, "tp_group", 0);
-    const int       host  = (pgeti_hi(p, n_p, "p2p", 1) == 0) ? 1 : 0;
     if (world != 2 || world_size != 2 || rank < 0 || rank >= 2 ||
         max_m <= 0 || max_m > kArMaxBlocks || n < 64 || (n & 63) != 0)
         return RAD_E_UNSUPPORTED;
@@ -787,6 +806,19 @@ extern "C" int r4d_rad_muse_ar_init(const RadParam* p, int n_p,
     if (rc != RAD_OK) return rc;
     *out_inst = in;
     return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_muse_ar_init(const RadParam* p, int n_p,
+                                    int rank, int world_size, void** out_inst) {
+    const int host = (pgeti_hi(p, n_p, "p2p", 1) == 0) ? 1 : 0;
+    return init_muse_ar(p, n_p, rank, world_size, out_inst, host);
+}
+
+extern "C" int r4d_rad_muse_ar_host_init(const RadParam* p, int n_p,
+                                         int rank, int world_size, void** out_inst) {
+    return init_muse_ar(p, n_p, rank, world_size, out_inst, 1);
 }
 
 extern "C" void r4d_rad_muse_ar_fini(void* inst) {
