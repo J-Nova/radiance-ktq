@@ -1,6 +1,6 @@
 # Runtime Plugin Options and Environment Variables
 
-This document lists all ABI 50 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
+This document lists all Plugin ABI 52 YAML `plugin-options:` and runtime, tuning, and diagnostic environment variables read by `radiance-ktq` plugins.
 Normal serving does not require setting any tuning variable; every option defaults to the validated production path.
 
 For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR_VISIBLE_DEVICES`), see [docs/BUILD.md](BUILD.md) and upstream [Radiance](https://codeberg.org/StillDeadcode/radiance).
@@ -11,9 +11,9 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 - **Tuning:** Internal performance override for benchmarking or A/B sweeps; defaults are chosen automatically per model and hardware.
 - **Debug / Test:** Diagnostic or fault-injection hook for tests and development; never enable in production.
 
-## ABI 50 Per-Model Plugin Options (`plugin-options:` in `ktqi.so`)
+## Plugin ABI 52 Per-Model Options (`plugin-options:` in `ktqi.so`)
 
-Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports four MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports four MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
@@ -22,7 +22,7 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `moe-i8-wide-mult` | int | `16` | `0..1024` | `KTQI_MOE_I8_WIDE` | Tuning | Enable wide `rw=64` prefill `I8` tiles at `T >= mult * n_expert` (`0` disables). |
 | `moe-ksn` | enum | `auto` | `auto`, `1`, `2`, `4`, `8` | `KTQI_MOE_KSN` | Tuning | Force MoE decode K-split slice count (`1` disables K-split). |
 
-## ABI 50 Per-Model Plugin Options (`plugin-options:` in `qwen4_ktq.so`)
+## Plugin ABI 52 Per-Model Options (`plugin-options:` in `qwen4_ktq.so`)
 
 `qwen4_ktq.so` exports per-model architecture options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/qwen4_ktq/qwen4_ktq_plugin.cpp`). Leaving an option at `auto` falls back to its environment variable (off by default).
 
@@ -38,6 +38,8 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c` (legacy alias: `EXL3I_MOE_MODE`). Prefer YAML `plugin-options: moe-mode:`. |
 | `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks (legacy alias: `EXL3I_MOE_FORM`). |
 | `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider `rw=64` row tiles for prefill INT8 MoE units (`0` disables). Prefer YAML `plugin-options: moe-i8-wide-mult:`. |
+| `KTQI_MOE_BM128_MULT` | `64` (when `i8_wide=1`) | `0..1024` | Tuning | Enable `rw=128` (`BM=128`) prefill INT8 tiles for `down`/`down_gather` when `K >= 1024` and `T >= mult * n_expert` (`0` disables). |
+| `KTQI_MOE_SHARED_SUH` | `1` | `0`, `1` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on INT8 prefill (`0` disables). |
 | `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` in `AUTO`/`I8` modes. Prefer YAML `plugin-options: moe-h-a8:`. |
 | `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4`, `8` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). Prefer YAML `plugin-options: moe-ksn:`. |
 
@@ -116,11 +118,24 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
 | `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
 
-## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
+## NemoChonk-Nano Architecture and Delta Kernels (`nemochonk_ktq.so`, `libr4d_nemochonk.so`)
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `RADIANCE_NEMO_MOE_PASS_ROWS` | `4096` | integer | Tuning | Cap routed MoE prefill pass rows per chunk in `nemochonk_ktq.cpp`. |
+| `RADIANCE_NEMO_MXFP4_DECODE`, `RADIANCE_NEMO_MXFP4_PF_FUSED_UP`, `RADIANCE_NEMO_MX_MAX_ACT` | auto | `0`, `1`, int | Tuning | Control MXFP4 decode fast path, fused prefill `up`, and active-row WMMA cutoff (`rad_block_moe_q_ktq.h`). |
+| `RADIANCE_NEMO_GDP_FUSED22`, `RADIANCE_NEMO_GDP_FUSE_REPLAY`, `RADIANCE_NEMO_ROUTER_W128` | auto | `0`, `1` | Tuning | Toggle fused 22-operand GDP update, replay fusion, and `w128` sigmoid router (`rad_block_gdp.h`, `libr4d_nemochonk`). |
+| `RADIANCE_NEMO_SDSA_DENSE_BYPASS`, `RADIANCE_NEMO_SDSA_FUSED`, `RADIANCE_NEMO_FUSE_SDSA_PREP`, `RADIANCE_NEMO_SDSA_FUSED_OQ`, `RADIANCE_NEMO_SDSA_STOCK_PF` | auto | `0`, `1` | Tuning | Toggle SDSA sparse-attention fusions, dense bypass, fused `o_q` quantizer, and opt-in stock `v2.11.0` prefill MQA (`rad_block_sdsa.h`). |
+| `RADIANCE_NEMO_SHARD_SHARED`, `RADIANCE_NEMO_FUSE_LAT_GATHER_AR`, `RADIANCE_NEMO_SIDE_SHARED`, `RADIANCE_NEMO_SHARD_FC2`, `RADIANCE_NEMO_WIDTH_SPLIT`, `RADIANCE_NEMO_MTP_WIDTH_SPLIT`, `RADIANCE_NEMO_FUSE_AR_READ` | auto | `0`, `1` | Tuning | Toggle latent MoE sharding, shared-expert overlap, width splitting, and wide-residual AR-read fusion (`rad_block_latent_moe_ktq.h`, `rad_block_wide_resid.h`). |
+| `RADIANCE_NEMO_MTP_FUSE`, `RADIANCE_NEMO_MTP_AR_FUSE`, `RADIANCE_NEMO_MTP_SHARD_EH`, `RADIANCE_MTP_RERANK` | auto | `0`, `1` | Tuning | Toggle coupled 2-bit MTP fusions, sharded `eh_proj` (`0` default), and MTP logit rerank (`rad_block_ml5_mtp.h`). |
+
+## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` all-reduce (`r4d_ar_entry.hip`). |
+| `R4D_NT_WEIGHTS` | `0` | `0`, `1` | Tuning | Enable non-temporal weight loads in `libr4d_hy4flash` (`r4d_common.h`). |
+| `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill` for A/B debugging (`r4d_rows.cpp`). |
 | `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 
 ## See Also
