@@ -533,7 +533,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                          !fe.transform[0] && fe.plane[0].dtype == RAD_F8E4M3 &&
                          (fsc = rad_enc_plane(&fe, "scale")) && fsc->block[0] == RAD_SCALE_GROUP &&
                          fsc->block[1] == RAD_SCALE_GROUP;
-        const int64_t share = (g.world > 1 && g.n_embd % RAD_SCALE_GROUP == 0 &&
+        const bool have_ag   = g.world > 1 && rad_op_declared(b, "all_gather");
+        const int64_t share = (have_ag && g.n_embd % RAD_SCALE_GROUP == 0 &&
                                g.n_embd % g.world == 0 && (g.n_embd / g.world) % 8 == 0)
                                   ? g.n_embd / g.world : 0;
         const bool i8h_shard = dflash_shard_fc_i8_on() && cfg.act_i8 && have_fe &&
@@ -549,6 +550,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                             RAD_ACCESS_PER_TOKEN, grp_model()));
             if (!w.cpart)
                 w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
+            if (!w.cpart) return RAD_E_INVAL;
         } else if (i8h_shard) {
             fc_share = share;
             fc_rows  = share;
@@ -558,6 +560,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                       {}, true));
             if (!w.cpart)
                 w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
+            if (!w.cpart) return RAD_E_INVAL;
         } else {
             RAD_ARCH_TRY(w_fc.declare(b, nm, nm.f("dflash.fc"), g.n_embd, K, RAD_ACCESS_PER_TOKEN,
                                       RAD_SHARD_NONE, grp_model(), { nm.ckpt("%s.fc.weight", ck) },
@@ -791,8 +794,10 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                     RAD_STR("dtype", g.dtype), RAD_INT("row", fc_share)),
                          RAD_NOWEIGHTS),
                      {w.cpart}, {w.c});
+        if (!op_cfc || !op_cgath) return RAD_E_INVAL;
     } else {
         op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.c});
+        if (!op_cfc) return RAD_E_INVAL;
     }
     /* Fuse context hidden_norm + activation quantizer into one launch where served
      * (rmsnorm_had_quant_i8g for rotated int8, rmsnorm_quant_fp8 for fp8/MXFP4 with wadd == 0). */
@@ -1413,7 +1418,9 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
     if (fc_rows) {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.cpart, T), RAD_NONE, w_fc.bref());
-        RAD_ISSUE_N(c, op_cgath, T * g.n_embd, bcol(w.cpart, fc_off, fc_share, T),
+        RAD_ISSUE_N(c, op_cgath, T * g.n_embd,
+                    (fc_off == 0 && fc_rows == fc_share) ? brows(w.cpart, T)
+                                                         : bcol(w.cpart, fc_off, fc_share, T),
                     brows(w.c, T));
     } else {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),

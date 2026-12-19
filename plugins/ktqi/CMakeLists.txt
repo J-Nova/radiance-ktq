@@ -140,6 +140,17 @@ if(KTQ_BUILD_TESTS)
     endif()
     add_test(NAME ktqi_moe_cohort_arch_test COMMAND ktqi_moe_cohort_arch_test)
     set_tests_properties(ktqi_moe_cohort_arch_test PROPERTIES LABELS "host;unit;fast")
+
+    add_executable(ktqi_nt_prep_arch_test
+      tests/ktqi_nt_prep_arch_test.cpp
+      $<TARGET_OBJECTS:ktq_import_c>
+    )
+    target_link_libraries(ktqi_nt_prep_arch_test PRIVATE ktq_arch_common ktq_test_headers)
+    if(KTQI_LIBM)
+      target_link_libraries(ktqi_nt_prep_arch_test PRIVATE ${KTQI_LIBM})
+    endif()
+    add_test(NAME ktqi_nt_prep_arch_test COMMAND ktqi_nt_prep_arch_test)
+    set_tests_properties(ktqi_nt_prep_arch_test PROPERTIES LABELS "host;unit;fast")
   endif()
 
   add_library(ktqi_schema_probe MODULE
