@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# libr4d_nemochonk -- RDNA4 (gfx12xx) NemoChonk prefill and fused decode kernels (ABI 52).
+# Build RDNA 4 (gfx12xx) NemoChonk prefill and fused decode kernels (ABI 52).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
@@ -10,6 +11,9 @@ if(NOT COMMAND rad_add_plugin)
   find_package(radiance 52 REQUIRED)
   rad_plugin_defaults()
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
+  if(KTQ_BUILD_TESTS)
+    enable_testing()
+  endif()
   option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
   if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
