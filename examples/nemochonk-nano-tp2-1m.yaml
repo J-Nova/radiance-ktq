@@ -1,0 +1,57 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Full 1M Context Profile (1,048,576 context, 1,109,824 FP8 KV tokens, Vision in RAM).
+#
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
+#   - Uses max-num-batched-tokens: 2048 to shrink the activation arena from 2.06 GiB to 1.37 GiB/card,
+#     freeing 6.36 GiB/card for FP8 KV cache (1,109,824 tokens = 1.1 full 1M sessions in VRAM).
+#   - Want faster long-prompt prefill instead of full 1M? Use examples/nemochonk-nano-tp2-640k.yaml
+#     (max-num-batched-tokens: 4096, 976,544-token KV pool = 1.5x 640K sessions, 8.9K/7.9K prefill).
+#
+# Verified live startup on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
+#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 2048)
+#   - VRAM KV cache (fp8): 6.36 GiB/card (1,109,824 tokens = 1.1x full 1,048,576 sessions, 0 warnings)
+#   - Host RAM total RSS: ~11.2 GiB (token embedding + BF16 Pixtral vision + staging)
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  nemochonk-nano-95b-h385-1m:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    embedding-placement: ram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 3
+    draft-depth-min: 1
+    draft-depth-stop: 0.45
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high

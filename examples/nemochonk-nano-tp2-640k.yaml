@@ -26,7 +26,8 @@
 # Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
 #   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
 #   - VRAM activation arena: 2.06 GiB/card (max-num-batched-tokens: 4096)
-#   - VRAM KV cache (fp8): 5.65 GiB/card (~981K tokens total, 1.5x 640K sessions)
+#   - VRAM KV cache (fp8): 5.62 GiB/card (976,544 tokens total, 1.5x 640K sessions)
+#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (batch 2048 -> 1,109,824 KV tokens).
 #   - Host RAM total RSS: ~11.2 GiB (~9.2 GiB pinned for 2x 3.86 GiB embed + vision + staging)
 #
 # Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat):
