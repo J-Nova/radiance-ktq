@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 50).
+# plugins/ktqi/CMakeLists.txt -- gfx12 kernel library and host tests for KTQ (ABI 52).
 
 find_library(KTQI_LIBM m)
 find_library(KTQI_DL dl)

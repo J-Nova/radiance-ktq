@@ -7,8 +7,8 @@
 /* rows.c -- ktqi, the gfx1201 kernel library for KTQ's dense linear (ktqi_dense): its identity, its rows, the
  * shape hook.
  *
- * Two rows of ktqi_dense, one launch (nt.c picks the path), one stored weight form (the same layout hooks), and
- * ktqi_actq (version 3: the producer-side A8 quantiser, AQ):
+ * Two rows of ktqi_dense, one launch (nt.c selects the path), one stored weight form (shared layout hooks),
+ * and ktqi_actq (interface version 10: producer-side A8 activation quantizer):
  *   ktqi_gemm_nt     act f16, codebook mad: the f16 WMMA kernel (nt_pass; T2 from 512 rows)
  *   ktqi_gemm_nt_a8  act a8t / a8g128 .. a8g1024, codebook mad: the A8 path (ktqi_a8.h) at launches
  *                     of 129 real rows or more, nt_pass below; mad at a8g128 and 1 .. 8 rows: the byte-sum GEMV
@@ -247,7 +247,7 @@ static const RadKernelInfo k_rows[] = {
     },
     {
         .name = "ktqi_actq", .op = KTQI_OP_ACTQ, .family = "quant",
-        .computes = "KTQ's A8 activation quantiser for up to six consumers of one x (ktqi_abi.h version 7): per row "
+        .computes = "KTQ A8 activation quantizer for up to six consumers of one x (ktqi_abi.h version 10): per row "
                     "and consumer i, x x s_i rotated (128 points), one f32 scale a 128 inputs, int8 -- the dense op's own "
                     "a8g128 planes, byte for byte, packed per row as [planes][K] int8 then [planes][K / 128] f32; with pre "
                     "rmsnorm / silu_mul / gelu_mul / mul / sigmoid_mul of the producer's bf16 output (libr4d's arithmetic), "
@@ -544,9 +544,9 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
- * ktqi_actq, and the three device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival counters
- * are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels keep no
- * __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
+ * ktqi_actq, ktqi_rerank, and the six device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival
+ * counters are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels
+ * keep no __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
     const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _down_gather */
     return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 5));
