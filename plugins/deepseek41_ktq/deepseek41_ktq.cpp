@@ -37,6 +37,7 @@
 
 #include "ds41_walk_geom.h"
 #include "ds41_vision.h"
+#include <arch/rad_block_vit.h>
 
 #include <algorithm>
 #include <cmath>
