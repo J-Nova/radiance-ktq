@@ -143,7 +143,9 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_qnorm_hq = 0, op_iqq = 0;
     rad_op op_knorm = 0, op_ikq = 0, op_idx_store = 0, op_idx_k_store = 0, op_dense_slots = 0;
     rad_op op_dense_prep = 0;
-    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_attn_pf = 0, op_ar = 0;
+    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_attn_oq = 0, op_attn_pf = 0,
+           op_attn_pf_oq = 0, op_ar = 0;
+    int64_t attn_oq_max_rows = 0;
     rad_op op_score_s = 0, op_select_s = 0, op_score_m = 0, op_select_m = 0;
     rad_op op_cu_fill = 0, op_cu_fill_s = 0, op_cu_fill_m = 0, op_cu_add0 = 0, op_cu_add = 0;
 
@@ -157,6 +159,14 @@ struct Sdsa {
     }
     static bool want_sdsa_dense_prep() {
         const char* e = std::getenv("RADIANCE_NEMO_FUSE_SDSA_PREP");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_sdsa_fused_oq() {
+        const char* e = std::getenv("RADIANCE_NEMO_SDSA_FUSED_OQ");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_sdsa_stock_pf() {
+        const char* e = std::getenv("RADIANCE_NEMO_SDSA_STOCK_PF");
         return !(e && e[0] == '0' && !e[1]);
     }
 
@@ -496,18 +506,69 @@ struct Sdsa {
 
         /* 6. The attention over the selected slots (sec.3), then wo. The query heads are this rank's
          * columns of qkv, read in place. */
+        const char* attn_kv_dt = cfg.fp8_kv ? "fp8_ds" : "bf16";
         op_attn = rw(b, RAD_OP(b, "mqa_attn_sparse",
                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads / g.world),
                                           RAD_INT("head_dim", kHeadDim),
                                           RAD_INT("block_size", kKvBlock), RAD_F64("scale", kScale),
                                           RAD_STR("dtype", "bf16"),
-                                          RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
+                                          RAD_STR("kv_dtype", attn_kv_dt)),
                                RAD_NOWEIGHTS),
                      { w.qkv, w.slots, w.length }, { w.attn.x });
         if (!op_attn) return RAD_E_INVAL;
-        /* Optional OOT paired-row prefill MQA kernel (M >= 65, fp8_ds) from libr4d_nemochonk. */
+        /* Optional stock v2.11.0 fused o_q/o_scale epilogue for decode (M <= 64, default ON when
+         * resolved; disable with RADIANCE_NEMO_SDSA_FUSED_OQ=0). */
+        op_attn_oq = 0;
         op_attn_pf = 0;
-        if (cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
+        op_attn_pf_oq = 0;
+        attn_oq_max_rows = 0;
+        const bool can_oq = want_sdsa_fused_oq() && w.attn.q8_fed && w.attn.q8_rot &&
+                            w.attn.q8 && w.attn.s8 &&
+                            (w.attn.g8 == 128 || w.attn.g8 == 256) &&
+                            (kHeadDim % w.attn.g8 == 0) &&
+                            rad_op_declared(b, "mqa_attn_sparse");
+        if (can_oq) {
+            const int64_t decode_max = std::min<int64_t>(T, 64);
+            op_attn_oq = rw(b, RAD_OP_OPT(b, "mqa_attn_sparse",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, decode_max),
+                                                     RAD_INT("heads", kHeads / g.world),
+                                                     RAD_INT("head_dim", kHeadDim),
+                                                     RAD_INT("block_size", kKvBlock),
+                                                     RAD_F64("scale", kScale),
+                                                     RAD_STR("dtype", "bf16"),
+                                                     RAD_STR("kv_dtype", attn_kv_dt)),
+                                          RAD_NOWEIGHTS),
+                            { w.qkv, w.slots, w.length }, { w.attn.x, w.attn.q8, w.attn.s8 });
+            if (op_attn_oq) {
+                attn_oq_max_rows = decode_max;
+                RAD_ARCH_TRY(rad_op_reads(b, op_attn_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
+                if (multi_chunk)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_attn_oq, RAD_BUFS(w.cu_step, w.cu_part)));
+            }
+        }
+        /* Opt-in stock v2.11.0 prefill MQA with o_q/o_scale (RADIANCE_NEMO_SDSA_STOCK_PF=1),
+         * for A/B against OOT paired-row prefill MQA kernel (M >= 65, fp8_ds). */
+        if (want_sdsa_stock_pf()) {
+            if (can_oq && T >= 65) {
+                op_attn_pf_oq = rw(b, RAD_OP_OPT(b, "mqa_attn_sparse",
+                                                 RAD_PARAMS(RAD_RANGE("M", 65, T),
+                                                            RAD_INT("heads", kHeads / g.world),
+                                                            RAD_INT("head_dim", kHeadDim),
+                                                            RAD_INT("block_size", kKvBlock),
+                                                            RAD_F64("scale", kScale),
+                                                            RAD_STR("dtype", "bf16"),
+                                                            RAD_STR("kv_dtype", attn_kv_dt)),
+                                                 RAD_NOWEIGHTS),
+                                   { w.qkv, w.slots, w.length },
+                                   { w.attn.x, w.attn.q8, w.attn.s8 });
+                if (op_attn_pf_oq) {
+                    RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
+                    if (multi_chunk)
+                        RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq,
+                                                  RAD_BUFS(w.cu_step, w.cu_part)));
+                }
+            }
+        } else if (cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
             op_attn_pf = rw(b, RAD_OP_OPT(b, "nemo_mqa_attn_sparse",
                                           RAD_PARAMS(RAD_RANGE("M", 65, T),
                                                      RAD_INT("heads", kHeads / g.world),
@@ -695,10 +756,23 @@ struct Sdsa {
         }
 
         /* 6. Attention, wo, and the reduction. */
-        RAD_ISSUE_N(ctx, (op_attn_pf && T >= 65) ? op_attn_pf : op_attn, T,
-                    bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
-                    brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
-        attn_quant.step(ctx, T);
+        const bool wo_uses_oq = wo.i8 && wo.i8_rot && !wo.reads_x;
+        if (wo_uses_oq && op_attn_oq && T <= attn_oq_max_rows) {
+            RAD_ISSUE_N(ctx, op_attn_oq, T,
+                        bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
+                        brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T),
+                        brows(w.attn.q8, T), brows(w.attn.s8, T));
+        } else if (wo_uses_oq && op_attn_pf_oq && T >= 65) {
+            RAD_ISSUE_N(ctx, op_attn_pf_oq, T,
+                        bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
+                        brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T),
+                        brows(w.attn.q8, T), brows(w.attn.s8, T));
+        } else {
+            RAD_ISSUE_N(ctx, (op_attn_pf && T >= 65) ? op_attn_pf : op_attn, T,
+                        bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
+                        brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
+            attn_quant.step(ctx, T);
+        }
         wo.step(ctx, w.attn, w.out, T);
         if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * kEmbd, brows(w.out, T), RAD_NONE);
     }
