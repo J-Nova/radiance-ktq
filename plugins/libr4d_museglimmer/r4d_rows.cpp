@@ -229,6 +229,31 @@ static const RadOperandSpec oMuseArSandwichNorm[] = {
     { "h_out",  RAD_OPD_OUT,    0 },
 };
 
+/* Matches v2.11.0 abi/rad_op_schemas.h kRadSp_128 + kRadSo_2 verbatim. */
+static const RadParamSpec pLogitSoftcap[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_F64("cap"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oLogitSoftcap[] = {
+    { "x", RAD_OPD_IN,  0 },
+    { "y", RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pMuseLogitsGemmSoftcap[] = {
+    P_INT("M"),
+    P_INT("n_vocab"),
+    P_INT("n_embd"),
+    P_F64("cap"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMuseLogitsGemmSoftcap[] = {
+    { "x", RAD_OPD_IN,     0 },
+    { "w", RAD_OPD_WEIGHT, 0 },
+    { "y", RAD_OPD_OUT,    0 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_rope_table", pMuseRopeTable, oMuseRopeTable,
            "Precomputes [M, 128] f32 NeoX RoPE [cos_0..63, sin_0..63] per token row once per step "
@@ -261,6 +286,11 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_ar_sandwich_norm", pMuseArSandwichNorm, oMuseArSandwichNorm,
            "Chained TP2 collective all-reduce (exact BF16 or WHT6 wire) fused with centered "
            "post-RMSNorm(post_eps) + residual add + next pre-RMSNorm(pre_eps) in one launch."),
+    SCHEMA("logit_softcap", pLogitSoftcap, oLogitSoftcap,
+           "y = cap * tanh(x / cap); the final-logit softcap."),
+    SCHEMA("muse_logits_gemm_softcap", pMuseLogitsGemmSoftcap, oMuseLogitsGemmSoftcap,
+           "Chained single-pass WMMA BF16 logits GEMM fused with in-register final-logit "
+           "softcapping (y = cap * tanh((x @ w^T) / cap), or raw f32 logits when cap == 0)."),
 };
 
 /* ==================================================================================== kernels */
@@ -341,13 +371,27 @@ static const RadConstraint cMuseAttnTreeGqa8I8[] = {
 
 static const RadConstraint cMuseAttnGqa4wBf16[] = {
     C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
-    C_EQ("block_size", 16), C_GE("causal", 0), C_GE("window", 1),
+    C_EQ("block_size", 16), C_GE("causal", 0), C_LE("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 static const RadConstraint cMuseAttnGqa4wI8[] = {
     C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
-    C_EQ("block_size", 16), C_GE("causal", 0), C_GE("window", 1),
+    C_EQ("block_size", 16), C_GE("causal", 0), C_LE("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+static const RadConstraint cMuseLogitSoftcapF32[] = {
+    C_GE("M", 1),
+    C_GE("n", 1),
+    C_IN("dtype", "f32"),
+};
+
+static const RadConstraint cMuseLogitsGemmSoftcapBf16[] = {
+    C_GE("M", 1),
+    C_LE("M", 64),
+    C_GE("n_vocab", 1),
+    C_GE("n_embd", 16),
+    C_IN("dtype", "bf16"),
 };
 
 static const RadConstraint cMuseArPostNormAdd[] = {
@@ -525,7 +569,44 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa8_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
-    /* 17..18: Stock-schema attn_paged chained override for DFlash-2 gqa=4 sliding window */
+    /* 17..20: Stock-schema attn_paged chained split-KV + WMMA override (gqa=16/8 under a8g128 aq_o) */
+    { "muse_attn_paged_h128_gqa16_bf16", "attn_paged", "attn",
+      "Chained split-KV + WMMA paged causal attention (head_dim=128, gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGateGqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa16_i8", "attn_paged", "attn",
+      "Chained split-KV + WMMA paged causal attention (head_dim=128, gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGateGqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa8_bf16", "attn_paged", "attn",
+      "Chained split-KV paged causal attention (head_dim=128, gqa=8 TP4, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "Eliminates stock unchained/unsplit TP4 fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGateGqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa8_i8", "attn_paged", "attn",
+      "Chained split-KV paged causal attention (head_dim=128, gqa=8 TP4, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "Eliminates stock unchained/unsplit TP4 fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGateGqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    /* 21..22: Stock-schema attn_paged chained override for DFlash-2 gqa=4 sliding window */
     { "muse_attn_paged_h128_gqa4w_bf16", "attn_paged", "attn",
       "Chained split-KV windowed paged attention for DFlash-2 (head_dim=128, gqa=4, bf16 KV)",
       "head_dim=128, gqa=4, block_size=16, causal=0|1, window >= 1, q_len 1..16, bf16 KV",
@@ -544,7 +625,24 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4w_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
-    /* 19..20: TP2 collective AR + sandwich norms (auto-paired with _host twins below) */
+    /* 23..24: Output tail (chained float4 logit_softcap + fused WMMA BF16 lm_head + softcap) */
+    { "muse_logit_softcap_f32", "logit_softcap", "elem",
+      "Chained float4 vectorized final-logit softcap y = cap * tanh(x / cap) (f32)",
+      "M >= 1, n >= 1, f32, cap > 0",
+      "128-bit coalesced I/O, fast tanh, chain_room()-compliant <=48-block grid",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseLogitSoftcapF32), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_logit_softcap, nullptr, nullptr, nullptr,
+      r4d_shape_muse_logit_softcap, nullptr, nullptr, 0 },
+    { "muse_logits_gemm_softcap_bf16", "muse_logits_gemm_softcap", "vocab",
+      "Chained single-pass WMMA BF16 lm_head fused with in-register f32 logit softcap",
+      "M 1..64, n_vocab >= 1, n_embd >= 16 (multiple of 16), bf16 x/w -> f32 logits, cap >= 0",
+      "Reads BF16 lm_head once for all M <= 64 rows and eliminates [M, V] f32 softcap round-trip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseLogitsGemmSoftcapBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_logits_gemm_softcap, nullptr, nullptr, nullptr,
+      r4d_shape_muse_logits_gemm_softcap, nullptr, nullptr, 0 },
+    /* 25..26: TP2 collective AR + sandwich norms (auto-paired with _host twins below) */
     { "muse_ar_post_norm_add_2rank_bf16", "muse_ar_post_norm_add", "ar",
       "Chained TP2 collective AR (exact/wht6) + centered post-RMSNorm + residual add",
       "world_size=2, M 1..64, n >= 64 (n % 64 == 0), bf16",
@@ -713,5 +811,8 @@ extern "C" int rad_kernel_chain(int i) {
 }
 
 extern "C" int rad_kernel_collective(int i) {
-    return is_collective_kernel(rad_kernel_at(i)) ? 1 : 0;
+    /* Return 2: every P2P launch releases the engine's DMA link gate early via r4d_ar_link_landed
+     * right after peer arrival (before Pass 1/2/3 sandwich norms) and returns RAD_LINK_ENDED;
+     * _host twins leave the gate untouched and return RAD_OK (ABI 52 rad_abi.h). */
+    return is_collective_kernel(rad_kernel_at(i)) ? 2 : 0;
 }

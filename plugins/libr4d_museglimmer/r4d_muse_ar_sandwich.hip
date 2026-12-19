@@ -119,6 +119,7 @@ struct MuseArInst {
     long      my_scratch   = 0;
     long      my_flags     = 0;
     long      my_seq       = 0;
+    long      gate_ctr     = 0;
     long      my_stage     = 0;
     long      peer_scratch = 0;
     long      peer_flags   = 0;
@@ -181,7 +182,7 @@ void free_inst(MuseArInst* in) {
     }
     muse_ipc_free(in->my_seq);
     muse_ipc_free(in->my_stage);
-    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = 0;
+    in->my_scratch = in->my_flags = in->my_seq = in->gate_ctr = in->my_stage = 0;
 }
 
 int build_inst(MuseArInst* in, long long group, int rank, long long max_numel, int host) {
@@ -207,7 +208,8 @@ int build_inst(MuseArInst* in, long long group, int rank, long long max_numel, i
             in->my_scratch = muse_ipc_alloc(2L * in->slot_bytes, 1);
             in->my_flags   = muse_ipc_alloc(flag_bytes, 1);
         }
-        in->my_seq = muse_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
+        in->my_seq   = muse_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
+        in->gate_ctr = in->my_seq + 2L * (long)in->max_blocks * 4L;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[libr4d_museglimmer] ar_sandwich init failed: %s\n", e.what());
         return RAD_E_DEVICE;
@@ -393,10 +395,12 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* gate, unsigned int* gate_ctr) {
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long    s_gate_word;
     __shared__ float        s_lds[kArWaves];
 
     const uint32_t row  = blockIdx.x;
@@ -404,6 +408,8 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
     const uint32_t wpr  = n >> 3;
+    const long long link_w = r4d_ar_link_word(gate, tid);
+    if (tid == 0u) s_gate_word = link_w;
 
     const uint16_t* const brr = br + (size_t)row * br_ld;
     uint16_t* const xr        = x + (size_t)row * x_ld;
@@ -463,6 +469,10 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
                     }
                 }
             });
+
+        /* All peer bytes for this row have landed: release the engine's PCIe link gate early
+         * before local Pass 1/2/3 sandwich norms run. */
+        r4d_ar_link_landed(gate, (tid == 0u) ? s_gate_word : 0LL, gate_ctr, gridDim.x, tid);
 
         /* Pass 1 (pure registers): commutative bf16(mine + peer) + sum-of-squares. */
         float ss1 = 0.0f;
@@ -565,6 +575,7 @@ __device__ __forceinline__ void muse_ar_sandwich_exact_body(
         __threadfence_block();
         __syncthreads();
     }
+    r4d_ar_link_landed(gate, (tid == 0u) ? s_gate_word : 0LL, gate_ctr, gridDim.x, tid);
     const uint16_t* const prr = reinterpret_cast<const uint16_t*>(r4d_archk_moved(ms, md));
 
     float ss1 = 0.0f;
@@ -620,12 +631,14 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_exact_kernel(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_exact_body<WITH_PRE, VEC8>(
         x, br, w_post, w_pre, h_out, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
-        peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage);
+        peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage,
+        gate, gate_ctr);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -640,17 +653,21 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* gate, unsigned int* gate_ctr) {
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
 
     extern __shared__ unsigned char s_dyn[];
     __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long    s_gate_word;
     __shared__ float        s_lds[kArWaves];
 
     const uint32_t row  = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
+    const long long link_w = r4d_ar_link_word(gate, tid);
+    if (tid == 0u) s_gate_word = link_w;
     const int      lig  = (int)(lane & (kW6Lpg - 1));
     const int      gw   = (int)(lane / kW6Lpg);
     const int      cpr  = (int)(n / kW6Ce);
@@ -757,6 +774,8 @@ __device__ __forceinline__ void muse_ar_sandwich_wht6_body(
         __threadfence_block();
         __syncthreads();
     }
+    /* Peer WHT6 payload + scales have landed in local VRAM: release DMA link gate early. */
+    r4d_ar_link_landed(gate, (tid == 0u) ? s_gate_word : 0LL, gate_ctr, gridDim.x, tid);
     const char* const mp_v = r4d_archk_moved(m_pay, md);
     const unsigned short* const ms_v = r4d_archk_moved(m_sc, md);
 
@@ -856,12 +875,14 @@ __global__ __launch_bounds__(kArThr) void muse_ar_sandwich_wht6_kernel(
     float post_eps, float pre_eps, float wadd, int wp_f32, int wg_f32,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage) {
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     muse_ar_sandwich_wht6_body<WITH_PRE>(
         x, br, w_post, w_pre, h_out, n, x_ld, br_ld, h_ld,
         post_eps, pre_eps, wadd, wp_f32, wg_f32,
-        peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage);
+        peer_base, my_base, peer_flags, my_flags, seq_ctrs, slot_stride16, nbw, stage,
+        gate, gate_ctr);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -916,7 +937,13 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    long long g_raw = 0;
+    const long gate_addr = rad_args_geti(a, "link_gate", &g_raw) ? (long)g_raw : 0L;
+    const long early = in->host ? 0L : gate_addr;
+    long long*    const gate_p = reinterpret_cast<long long*>(early);
+    unsigned int* const gctr_p = early ? reinterpret_cast<unsigned int*>(in->gate_ctr) : nullptr;
 
+    int rc = RAD_OK;
     if (use_wht6) {
         const uint32_t cpr = (uint32_t)(n / kW6Ce);
         const uint32_t lds = (uint32_t)(n * 2LL + (long long)cpr * kW6Wave * kW6Nword * 4LL +
@@ -928,10 +955,11 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
              with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
              (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,                     \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
-        if (with_pre) return chain ? EMIT_W6(true, r4dchain)  : EMIT_W6(true, R4dUnchained);
-        return               chain ? EMIT_W6(false, r4dchain) : EMIT_W6(false, R4dUnchained);
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
+        if (with_pre) rc = chain ? EMIT_W6(true, r4dchain)  : EMIT_W6(true, R4dUnchained);
+        else          rc = chain ? EMIT_W6(false, r4dchain) : EMIT_W6(false, R4dUnchained);
 #undef EMIT_W6
+        return (rc == RAD_OK) ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;
     }
 
     const bool vec8 = (n <= (long long)(kArThr * kArMaxVec * 8u)) &&
@@ -948,14 +976,16 @@ int launch_ar_sandwich(const RadArgs* a, RadStream stream, bool with_pre) {
              with_pre ? twg->data : nullptr, with_pre ? (uint16_t*)th->data : nullptr,         \
              (uint32_t)n, (uint32_t)x_ld, (uint32_t)br_ld, (uint32_t)h_ld,                     \
              post_eps, pre_eps, wadd, wp_f32, wg_f32,                                          \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, gate_p, gctr_p)
     if (with_pre) {
-        if (vec8) return chain ? EMIT_EX(true, true, r4dchain)  : EMIT_EX(true, true, R4dUnchained);
-        return           chain ? EMIT_EX(true, false, r4dchain) : EMIT_EX(true, false, R4dUnchained);
+        if (vec8) rc = chain ? EMIT_EX(true, true, r4dchain)  : EMIT_EX(true, true, R4dUnchained);
+        else      rc = chain ? EMIT_EX(true, false, r4dchain) : EMIT_EX(true, false, R4dUnchained);
+    } else {
+        if (vec8) rc = chain ? EMIT_EX(false, true, r4dchain)  : EMIT_EX(false, true, R4dUnchained);
+        else      rc = chain ? EMIT_EX(false, false, r4dchain) : EMIT_EX(false, false, R4dUnchained);
     }
-    if (vec8) return chain ? EMIT_EX(false, true, r4dchain)  : EMIT_EX(false, true, R4dUnchained);
-    return           chain ? EMIT_EX(false, false, r4dchain) : EMIT_EX(false, false, R4dUnchained);
 #undef EMIT_EX
+    return (rc == RAD_OK) ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;
 }
 
 int init_muse_ar(const RadParam* p, int n_p, int rank, int world_size,

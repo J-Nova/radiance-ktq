@@ -68,6 +68,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_qk_norm_rope_kv.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_elem.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_attn_gate.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_tail.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_muse_ar_sandwich.hip
   )
   set_source_files_properties(${R4D_SRC} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

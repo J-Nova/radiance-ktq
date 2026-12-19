@@ -41,16 +41,78 @@
 
 namespace muse_attn {
 
-constexpr int kHD         = 128;
-constexpr int kR          = 32;   /* query rows per workgroup (kBQ positions x GQA heads) */
-constexpr int kBK         = 32;   /* keys per tile (2 paged blocks of 16 tokens) */
-constexpr int kThreads    = 256;
-constexpr int kWaves      = kThreads / 32;
-constexpr int kRW         = kR / kWaves;  /* 4 query rows per wave */
-constexpr int kEL         = 4;            /* 128 / 32 = 4 dims per lane */
-constexpr int kPartBudget = 192;
-constexpr int kTinfoMax   = 128;
-constexpr int kMaxSplit   = 64;
+constexpr int kHD          = 128;
+constexpr int kR           = 32;   /* scalar query rows per workgroup (kBQ positions x GQA heads) */
+constexpr int kBK          = 32;   /* scalar keys per tile (2 paged blocks of 16 tokens) */
+constexpr int kThreads     = 256;
+constexpr int kWaves       = kThreads / 32;
+constexpr int kRW          = kR / kWaves;  /* 4 query rows per wave (scalar path) */
+constexpr int kEL          = 4;            /* 128 / 32 = 4 dims per lane */
+constexpr int kPartBudget  = 192;
+constexpr int kTinfoMax    = 128;
+constexpr int kMaxSplit    = 64;
+
+/* WMMA fast-path geometry (GQA=16, head_dim=128, block_size=16, NS=1 slice):
+ *   - 1 wave owns 16 query rows (= 1 query position x 16 GQA heads) across all 128 dims
+ *   - 8 waves (256 threads) own kWR=128 rows (= kWBQ=8 query positions), 4x fewer KV HBM reads
+ *   - Static LDS = 4352 (s_k) + 6144 (s_vt) + 64 (s_sc) + 296 (meta/tpar) = 10.6 KiB <= 16 KiB
+ *   - kWPartBudget = 48 blocks (<= 384 waves, chain_room()-legal) matches kPartBudget * kR rows! */
+constexpr int kWR          = 128;
+constexpr int kWBQ         = kWR / 16;     /* 8 query positions per WG */
+constexpr int kWBK         = 16;           /* 1 paged block of 16 keys per tile */
+constexpr int kWKS         = kHD * 2 + 16; /* 272 bytes per key row in s_k (16B aligned) */
+constexpr int kWVS         = 48;           /* 48 bytes per dim row in s_vt (16 keys f16 + pad) */
+constexpr int kWPartBudget = kPartBudget / (kWR / kR);  /* 48 blocks */
+static_assert(kWPartBudget * kWR == kPartBudget * kR, "WMMA partial budget must fit part_bytes");
+static_assert(kWKS % 16 == 0 && kWVS % 16 == 0, "16-byte aligned LDS rows");
+
+typedef short    muse_v8s __attribute__((ext_vector_type(8)));
+typedef float    muse_v8f __attribute__((ext_vector_type(8)));
+typedef _Float16 muse_v8h __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ muse_v8f wmma_bf16(muse_v8s a, muse_v8s b, muse_v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ muse_v8f wmma_f16(muse_v8h a, muse_v8h b, muse_v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ unsigned f16_bits(float f) {
+    if (f == f) f = __builtin_fminf(__builtin_fmaxf(f, -65504.0f), 65504.0f);
+    return (unsigned)__builtin_bit_cast(unsigned short, (_Float16)f);
+}
+__device__ __forceinline__ unsigned f16x2_exact(float a, float b) {
+#if defined(__GFX12__)
+    return __builtin_bit_cast(unsigned, __builtin_amdgcn_cvt_pkrtz(a, b));
+#else
+    return f16_bits(a) | (f16_bits(b) << 16);
+#endif
+}
+__device__ __forceinline__ void bf16x8_f16(uint4 w, unsigned (&h)[8]) {
+    const unsigned in[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        h[2 * q]     = f16_bits(bf16w_lo(in[q]));
+        h[2 * q + 1] = f16_bits(bf16w_hi(in[q]));
+    }
+}
+__device__ __forceinline__ void i8x16_bf16(uint4 w, unsigned (&h)[16]) {
+    const unsigned in[4] = { w.x, w.y, w.z, w.w };
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        float f[4];
+        f[0] = (float)(signed char)(in[q] & 0xffu);
+        f[1] = (float)(signed char)((in[q] >> 8) & 0xffu);
+        f[2] = (float)(signed char)((in[q] >> 16) & 0xffu);
+        f[3] = (float)(signed char)(in[q] >> 24);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) h[q * 4 + e] = __float_as_uint(f[e]) >> 16;
+    }
+}
+__device__ __forceinline__ uint4 wmma_ld_u4(const void* p) {
+    const unsigned* u = reinterpret_cast<const unsigned*>(p);
+    return make_uint4(u[0], u[1], u[2], u[3]);
+}
 
 __device__ __forceinline__ int lane_id() { return (int)(threadIdx.x & 31u); }
 
@@ -451,7 +513,374 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     }
 }
 
-template <int GQA, bool GATED>
+/* ---- Chained split-KV WMMA fast path (GQA=16, head_dim=128, block_size=16, NS=1) ---- */
+template <int KV8, bool TREE, bool GATED>
+__device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
+    constexpr int GQA  = 16;
+    constexpr int ESZ  = KV8 ? 1 : 2;
+    constexpr int SLOT = 2 * kHD * ESZ + (KV8 ? 4 : 0); /* 512 (bf16) or 260 (i8) */
+    constexpr int CW   = 16 / ESZ;                      /* 8 (bf16) or 16 (i8) elems per 16B load */
+    constexpr int NCH  = kHD / CW;                      /* 16 (bf16) or 8 (i8) chunks per head */
+    constexpr int NKI  = kWBK * NCH;                    /* 256 (bf16) or 128 (i8) K items */
+    constexpr int NVI  = (kWBK / 2) * NCH;              /* 128 (bf16) or 64 (i8) V key-pair items */
+    static_assert(NKI <= kThreads && NVI <= kThreads, "KPT=1 and VPT=1 for 256 threads");
+
+    __shared__ uint4    s_k[kWBK * kWKS / 16];
+    __shared__ uint4    s_vt[kHD * kWVS / 16];
+    __shared__ unsigned s_sc[KV8 ? kWBK : 1];
+    __shared__ int      s_scan[kWaves];
+    __shared__ int      s_res[2];
+    __shared__ int      s_tpar[TREE ? 64 : 1];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int tile = (int)blockIdx.x, kh = (int)blockIdx.y, z = (int)blockIdx.z;
+
+    int s = -1, lt = 0;
+    if (A.cu) {
+        find_tile<kWBQ>(A.cu, A.n_seq, tile, s_scan, s_res, s, lt);
+    } else {
+        s = tile / A.tps;
+        lt = tile - s * A.tps;
+        if (s >= A.n_seq) s = -1;
+    }
+    int qlen = 0, tokb = 0, ctx = 0;
+    if (s >= 0) {
+        if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
+        else      { tokb = s * A.q_len; qlen = A.q_len; }
+        ctx = A.seqused[s];
+    }
+    const int pfirst = lt * kWBQ;
+    const int npos   = s >= 0 ? imax(0, imin(kWBQ, qlen - pfirst)) : 0;
+    if (A.n_split > 1 && kh == 0 && z == 0 && tid == 0) {
+        A.tinfo[2 * tile]     = tokb + pfirst;
+        A.tinfo[2 * tile + 1] = npos;
+    }
+    if (npos <= 0) return;
+
+    if constexpr (TREE) {
+        if (A.tpar) {
+            const int nst = imin(qlen, 64);
+            for (int r = tid; r < nst; r += kThreads) s_tpar[r] = A.tpar[tokb + r];
+            lds_barrier();
+        }
+    }
+
+    const int tok0        = tokb + pfirst;
+    const int qbase       = ctx - qlen + pfirst;
+    const int plast       = qbase + npos - 1;
+    const int causal      = A.causal;
+    const int window      = A.window;
+    const int tbase       = ctx - qlen;
+    const int window_base = (TREE && A.tpar) ? tbase : qbase;
+
+    int hi = causal ? (plast + 1) : ctx;
+    if (!causal && window > 0) hi = imin(hi, plast + window);
+    hi = imin(imin(hi, ctx), A.max_blocks * 16);
+    const int lo   = window > 0 ? imax(0, window_base - window + 1) : 0;
+    const int lo_a = lo & ~(kWBK - 1);
+    const int nkt  = hi > lo_a ? (hi - lo_a + kWBK - 1) / kWBK : 0;
+    const int per  = (nkt + A.n_split - 1) / A.n_split;
+    const int kt_lo = imin(nkt, z * per), kt_hi = imin(nkt, kt_lo + per);
+
+    const float kds    = A.kdes ? A.kdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float vds    = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
+    const float sscale = A.qscale * kds;
+
+    /* Wave owns 1 query position (p = wave) across all 16 GQA heads (g = n = lane & 15).
+     * All position/mask metadata (rval, pos, tr, tm, wq) is wave-uniform. */
+    const int  n    = lane & 15;
+    const int  h    = lane >> 4;
+    const int  p    = wave;
+    const int  g    = n;
+    const int  r    = wave * GQA + g;
+    const bool rval = p < npos;
+    const int  pos  = qbase + p;
+
+    bool     tr = false;
+    uint64_t tm = 0;
+    int      wq = pos;
+    if constexpr (TREE) {
+        const int rel = pfirst + p;
+        if (A.tpar && rval && rel < 64) {
+            int pj = s_tpar[rel];
+            if (pj != -2) {
+                uint64_t mk = 1ull << rel;
+                int dep = 0;
+                for (int at = rel; pj >= 0 && pj < at; ) {
+                    mk |= 1ull << pj;
+                    ++dep;
+                    at = pj;
+                    pj = s_tpar[pj];
+                }
+                tr = true;
+                tm = mk;
+                wq = tbase + dep;
+            }
+        }
+    }
+
+    muse_v8s qf[kHD / 16];
+    {
+        const uint16_t* qp = A.q + (long long)(tok0 + (rval ? p : 0)) * A.q_rs +
+                             (long long)(kh * GQA + g) * A.q_hs + 8 * h;
+#pragma unroll
+        for (int kc = 0; kc < kHD / 16; ++kc) {
+            const uint4 w = rval ? *(const uint4*)(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
+            qf[kc] = __builtin_bit_cast(muse_v8s, w);
+        }
+    }
+    muse_v8f oacc[kHD / 16];
+#pragma unroll
+    for (int mc = 0; mc < kHD / 16; ++mc)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) oacc[mc][e] = 0.0f;
+    float m = -__builtin_inff(), l = 0.0f;
+
+    uint4    pk = make_uint4(0u, 0u, 0u, 0u);
+    uint4    pv0 = make_uint4(0u, 0u, 0u, 0u), pv1 = make_uint4(0u, 0u, 0u, 0u);
+    unsigned psc = 0u;
+    bool     pre_ok = false;
+
+    auto fetch = [&](int kt) __attribute__((always_inline)) {
+        const int k0 = lo_a + kt * kWBK;
+        const int lb = k0 >> 4;
+        int blk = -1;
+        if (lb < A.max_blocks && k0 < hi) blk = A.bt[(long long)s * A.bt_rs + lb];
+        pre_ok = blk >= 0;
+        const unsigned char* base =
+            A.kv + ((long long)(pre_ok ? blk : 0) * A.kv_sb + (long long)kh * A.kv_sh) * ESZ;
+        pk = make_uint4(0u, 0u, 0u, 0u);
+        if (pre_ok && tid < NKI) {
+            const int key = tid / NCH, ch = tid - key * NCH;
+            pk = wmma_ld_u4(base + key * SLOT + ch * 16);
+        }
+        if constexpr (KV8) {
+            psc = 0u;
+            if (pre_ok && tid < kWBK) psc = *(const unsigned*)(base + tid * SLOT + 2 * kHD);
+        }
+        pv0 = pv1 = make_uint4(0u, 0u, 0u, 0u);
+        if (pre_ok && tid < NVI) {
+            const int kp = tid & 7, ch = tid >> 3;
+            const unsigned char* v0 = base + (2 * kp) * SLOT + kHD * ESZ + ch * 16;
+            pv0 = wmma_ld_u4(v0);
+            pv1 = wmma_ld_u4(v0 + SLOT);
+        }
+    };
+
+    unsigned char* kb = reinterpret_cast<unsigned char*>(s_k);
+    unsigned char* vb = reinterpret_cast<unsigned char*>(s_vt);
+    if (kt_lo < kt_hi) fetch(kt_lo);
+    for (int kt = kt_lo; kt < kt_hi; ++kt) {
+        const int  k0  = lo_a + kt * kWBK;
+        const bool tok = pre_ok;
+        lds_barrier();
+
+        /* Store K tile [key][dim] as bf16 (16B padded rows -> 0 LDS bank conflicts). */
+        if (tid < NKI) {
+            const int  key  = tid / NCH, ch = tid - key * NCH;
+            const int  kk   = k0 + key;
+            const bool keep = tok && kk >= lo && kk < hi;
+            const uint4 w   = keep ? pk : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (KV8) {
+                unsigned hb[16];
+                i8x16_bf16(w, hb);
+                uint4* dst = reinterpret_cast<uint4*>(kb + key * kWKS + ch * 32);
+                dst[0] = make_uint4(hb[0] | (hb[1] << 16), hb[2] | (hb[3] << 16),
+                                    hb[4] | (hb[5] << 16), hb[6] | (hb[7] << 16));
+                dst[1] = make_uint4(hb[8] | (hb[9] << 16), hb[10] | (hb[11] << 16),
+                                    hb[12] | (hb[13] << 16), hb[14] | (hb[15] << 16));
+            } else {
+                *reinterpret_cast<uint4*>(kb + key * kWKS + ch * 16) = w;
+            }
+        }
+        if constexpr (KV8) {
+            if (tid < kWBK) {
+                const int kk = k0 + tid;
+                s_sc[tid] = (tok && kk >= lo && kk < hi) ? psc : 0u;
+            }
+        }
+
+        /* Store V^T tile [dim][key] as f16 pairs with lane-group rotation (32 banks, 0 conflicts). */
+        if (tid < NVI) {
+            const int kp = tid & 7, ch = tid >> 3;
+            const int ka = k0 + 2 * kp, kb1 = ka + 1;
+            const uint4 wa = (tok && ka >= lo && ka < hi) ? pv0 : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wb = (tok && kb1 >= lo && kb1 < hi) ? pv1 : make_uint4(0u, 0u, 0u, 0u);
+            unsigned d[CW];
+            if constexpr (KV8) {
+                const unsigned ia[4] = { wa.x, wa.y, wa.z, wa.w };
+                const unsigned ib[4] = { wb.x, wb.y, wb.z, wb.w };
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float fa[4], fb[4];
+                    i8x4(ia[q], fa);
+                    i8x4(ib[q], fb);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) d[q * 4 + e] = f16x2_exact(fa[e], fb[e]);
+                }
+            } else {
+                unsigned ha[8], hb2[8];
+                bf16x8_f16(wa, ha);
+                bf16x8_f16(wb, hb2);
+#pragma unroll
+                for (int e = 0; e < CW; ++e) d[e] = ha[e] | (hb2[e] << 16);
+            }
+            const int rot = 2 * ((lane >> 3) & 3);
+            unsigned* col = reinterpret_cast<unsigned*>(vb + (ch * CW) * kWVS) + kp;
+#pragma unroll
+            for (int t = 0; t < CW; ++t) {
+                const unsigned v0 = d[t], v2 = d[(t + 2) % CW],
+                               v4 = d[(t + 4) % CW], v6 = d[(t + 6) % CW];
+                const unsigned v = rot == 0 ? v0 : rot == 2 ? v2 : rot == 4 ? v4 : v6;
+                const int e = (t + rot) % CW;
+                col[e * (kWVS / 4)] = v;
+            }
+        }
+        lds_barrier();
+        if (kt + 1 < kt_hi) fetch(kt + 1);
+
+        /* Wave-uniform empty/masked tile skip (all 32 lanes take the same branch). */
+        if (!rval || !tok) continue;
+        if (causal && k0 > pos) continue;
+        if (window > 0 && wq - (k0 + kWBK - 1) >= window) continue;
+
+        /* S^T = K * Q^T via v_wmma_f32_16x16x16_bf16 (NS=1: complete 128-dim dot in 8 WMMAs). */
+        muse_v8f sacc;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
+        {
+            const unsigned char* ka = kb + n * kWKS + 8 * h * 2;
+#pragma unroll
+            for (int kc = 0; kc < kHD / 16; ++kc) {
+                const uint4 kw = *reinterpret_cast<const uint4*>(ka + kc * 32);
+                sacc = wmma_bf16(__builtin_bit_cast(muse_v8s, kw), qf[kc], sacc);
+            }
+        }
+
+        float tot[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) tot[e] = sacc[e];
+        if constexpr (KV8) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                tot[e] *= (float)__builtin_bit_cast(_Float16, (unsigned short)(s_sc[8 * h + e] & 0xffffu));
+        }
+
+        /* Online log2 softmax across 16 keys (8 here, 8 in lane ^ 16). */
+        float sv[8], mx = -__builtin_inff();
+        const bool win_ok   = (window <= 0) ||
+                              ((wq - k0 < window) && (causal || (k0 + kWBK - 1) - wq < window));
+        const bool tree_ok  = !TREE || !tr || (k0 + kWBK - 1 < tbase);
+        const bool interior = win_ok && tree_ok && k0 >= lo && k0 + kWBK <= hi &&
+                              (!causal || k0 + kWBK - 1 <= pos);
+        if (interior) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sv[e] = tot[e] * sscale;
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int kk = k0 + 8 * h + e;
+                bool vis = kk >= lo && kk < hi;
+                if (causal) vis = vis && kk <= pos;
+                if constexpr (TREE)
+                    if (tr && vis && kk >= tbase) vis = ((tm >> (kk - tbase)) & 1ull) != 0;
+                if (window > 0)
+                    vis = vis && (wq - kk < window) && (causal || kk - wq < window);
+                sv[e] = vis ? tot[e] * sscale : -__builtin_inff();
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+        }
+        mx = __builtin_fmaxf(mx, r4d_xor_lane<16>(mx));
+        const float mn = __builtin_fmaxf(m, mx);
+        if (mn == -__builtin_inff()) continue;
+        const float corr = ex2(m - mn);
+        float ps = 0.0f;
+        muse_v8h pf;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float pe = (sv[e] == -__builtin_inff()) ? 0.0f : ex2(sv[e] - mn);
+            pf[e] = (_Float16)pe;
+            ps += (float)pf[e];
+        }
+        l = l * corr + ps;
+        m = mn;
+        if constexpr (KV8) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float pe = (float)pf[e];
+                const float vs = (float)__builtin_bit_cast(_Float16, (unsigned short)(s_sc[8 * h + e] >> 16));
+                pf[e] = pe != 0.0f ? (_Float16)(pe * vs) : (_Float16)0.0f;
+            }
+        }
+
+        /* O^T += V^T * P^T via v_wmma_f32_16x16x16_f16 (8 WMMAs cover all 128 output dims). */
+        const unsigned char* va = vb + n * kWVS + h * 16;
+        if constexpr (KV8) {
+            if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
+#pragma unroll
+                for (int mc = 0; mc < kHD / 16; ++mc) oacc[mc] *= corr;
+            }
+#pragma unroll
+            for (int mc = 0; mc < kHD / 16; ++mc) {
+                const uint4 vw = *reinterpret_cast<const uint4*>(va + mc * 16 * kWVS);
+                oacc[mc] = wmma_f16(__builtin_bit_cast(muse_v8h, vw), pf, oacc[mc]);
+            }
+        } else {
+#pragma unroll
+            for (int mc = 0; mc < kHD / 16; ++mc) {
+                oacc[mc] *= corr;
+                const uint4 vw = *reinterpret_cast<const uint4*>(va + mc * 16 * kWVS);
+                oacc[mc] = wmma_f16(__builtin_bit_cast(muse_v8h, vw), pf, oacc[mc]);
+            }
+        }
+    }
+
+    if (!rval) return;
+    const float lt2 = l + r4d_xor_lane<16>(l);
+    if (A.n_split == 1) {
+        const float inv = lt2 > 0.0f ? vds / lt2 : 0.0f;
+        uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs +
+                       (long long)(kh * GQA + g) * A.o_hs + 8 * h;
+        const uint16_t* gp = GATED
+            ? (A.gate + (long long)(tok0 + p) * A.g_rs + (long long)(kh * GQA + g) * A.g_hs + 8 * h)
+            : nullptr;
+#pragma unroll
+        for (int mc = 0; mc < kHD / 16; ++mc) {
+            float a0[4] = { oacc[mc][0] * inv, oacc[mc][1] * inv,
+                            oacc[mc][2] * inv, oacc[mc][3] * inv };
+            float a1[4] = { oacc[mc][4] * inv, oacc[mc][5] * inv,
+                            oacc[mc][6] * inv, oacc[mc][7] * inv };
+            if constexpr (GATED) {
+                const uint4 gw = *reinterpret_cast<const uint4*>(gp + mc * 16);
+                const uint2 lo2 = gate_pack4(a0, make_uint2(gw.x, gw.y));
+                const uint2 hi2 = gate_pack4(a1, make_uint2(gw.z, gw.w));
+                *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+            } else {
+                const uint2 lo2 = pack4(a0);
+                const uint2 hi2 = pack4(a1);
+                *reinterpret_cast<uint4*>(op + mc * 16) = make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+            }
+        }
+    } else {
+        const long long slot = (((long long)tile * A.kv_heads + kh) * A.n_split + z) * kWR + r;
+        float* pp = A.part + slot * (kHD + 4);
+        if (h == 0) { pp[kHD] = m; pp[kHD + 1] = lt2; }
+        if (m == -__builtin_inff()) return;
+#pragma unroll
+        for (int mc = 0; mc < kHD / 16; ++mc) {
+            float* dst = pp + mc * 16 + 8 * h;
+            *reinterpret_cast<float4*>(dst + 0) = make_float4(oacc[mc][0] * vds, oacc[mc][1] * vds,
+                                                              oacc[mc][2] * vds, oacc[mc][3] * vds);
+            *reinterpret_cast<float4*>(dst + 4) = make_float4(oacc[mc][4] * vds, oacc[mc][5] * vds,
+                                                              oacc[mc][6] * vds, oacc[mc][7] * vds);
+        }
+    }
+}
+
+template <int GQA, bool GATED, int R_TILE = kR>
 __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
     const int tile = (int)blockIdx.x, kh = (int)blockIdx.y;
     const int lane = lane_id(), wave = (int)(threadIdx.x >> 5);
@@ -461,16 +890,16 @@ __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
 
     for (int r = wave; r < npos * GQA; r += kWaves) {
         const int p = r / GQA, g = r - p * GQA;
-        const long long base = ((long long)tile * A.kv_heads + kh) * ns * kR + r;
+        const long long base = ((long long)tile * A.kv_heads + kh) * ns * R_TILE + r;
         uint16_t* op = A.out + (long long)(tok0 + p) * A.o_rs + (long long)(kh * GQA + g) * A.o_hs;
 
         float m0 = ninf, m1 = ninf, l0 = 0.0f, l1 = 0.0f;
         if (lane < ns) {
-            const float* pp = A.part + (base + (long long)lane * kR) * (kHD + 4);
+            const float* pp = A.part + (base + (long long)lane * R_TILE) * (kHD + 4);
             m0 = pp[kHD]; l0 = pp[kHD + 1];
         }
         if (lane + 32 < ns) {
-            const float* pp = A.part + (base + (long long)(lane + 32) * kR) * (kHD + 4);
+            const float* pp = A.part + (base + (long long)(lane + 32) * R_TILE) * (kHD + 4);
             m1 = pp[kHD]; l1 = pp[kHD + 1];
         }
         const float mt = wave_max(__builtin_fmaxf(m0, m1));
@@ -499,7 +928,7 @@ __device__ __forceinline__ void merge_body(MuseAttnArgs A) {
         auto load = [&](const int (&zi)[4], float4 (&v)[4]) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float* pp = A.part + (base + (long long)zi[j] * kR) * (kHD + 4);
+                const float* pp = A.part + (base + (long long)zi[j] * R_TILE) * (kHD + 4);
                 v[j] = *(const float4*)(pp + lane * 4);
             }
         };
@@ -555,14 +984,25 @@ __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn(MuseAttnArgs A) {
     r4d_chain_done();
 }
 
-template <int GQA, bool GATED>
-__global__ __launch_bounds__(kThreads) void muse_merge_kernel(MuseAttnArgs A) {
-    merge_body<GQA, GATED>(A);
+template <int KV8, bool TREE, bool GATED>
+__global__ __launch_bounds__(kThreads) void muse_attn_wmma_kernel(MuseAttnArgs A) {
+    attn_wmma_body<KV8, TREE, GATED>(A);
 }
-template <int GQA, bool GATED>
+template <int KV8, bool TREE, bool GATED>
+__global__ __launch_bounds__(kThreads) void r4dchain_muse_attn_wmma(MuseAttnArgs A) {
+    r4d_chain_wait();
+    attn_wmma_body<KV8, TREE, GATED>(A);
+    r4d_chain_done();
+}
+
+template <int GQA, bool GATED, int R_TILE = kR>
+__global__ __launch_bounds__(kThreads) void muse_merge_kernel(MuseAttnArgs A) {
+    merge_body<GQA, GATED, R_TILE>(A);
+}
+template <int GQA, bool GATED, int R_TILE = kR>
 __global__ __launch_bounds__(kThreads) void r4dchain_muse_merge(MuseAttnArgs A) {
     r4d_chain_wait();
-    merge_body<GQA, GATED>(A);
+    merge_body<GQA, GATED, R_TILE>(A);
     r4d_chain_done();
 }
 
@@ -609,6 +1049,20 @@ static int env_attn_budget() {
         return n > 0 ? (n > kPartBudget ? kPartBudget : n) : 0;
     }();
     return v;
+}
+
+/* R4D_MUSE_ATTN_WMMA toggle (read per launch for clean live A/B and unit testing):
+ *   0 / off / false : force scalar split-KV path
+ *   2 / force       : force WMMA path whenever GQA=16 and 16B aligned
+ *   1 / on / unset  : auto (default ON for GQA=16 when q_len >= 5 or full-layer ctx >= 2048) */
+static int env_attn_wmma() {
+    const char* s = std::getenv("R4D_MUSE_ATTN_WMMA");
+    if (!s || !*s) return 1;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "off") == 0 || std::strcmp(s, "false") == 0)
+        return 0;
+    if (std::strcmp(s, "2") == 0 || std::strcmp(s, "force") == 0 || std::strcmp(s, "always") == 0)
+        return 2;
+    return 1;
 }
 
 template <int GQA, int KV8, bool TREE, bool GATED>
@@ -676,12 +1130,13 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         if (bt->stride[bt->rank - 1] != 1) return R4D_NO(RAD_E_STRIDE);
         max_blocks = bt->shape[bt->rank - 1];
         bt_rs = bt->stride[bt->rank - 2];
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return R4D_NO(RAD_E_SHAPE);
         if (r4d_numel(bt) / max_blocks < n_seq) return R4D_NO(RAD_E_SHAPE);
     } else {
         max_blocks = r4d_numel(bt) / n_seq;
         bt_rs = max_blocks;
+        if (max_blocks <= 0 || max_blocks > (1 << 26)) return R4D_NO(RAD_E_SHAPE);
     }
-    if (max_blocks <= 0 || max_blocks > (1 << 26)) return R4D_NO(RAD_E_SHAPE);
     if ((kd && r4d_numel(kd) < n_seq * kvh) || (vd && r4d_numel(vd) < n_seq * kvh))
         return R4D_NO(RAD_E_SHAPE);
 
@@ -694,18 +1149,40 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         ((kv->stride[0] * ESZ) & 15) != 0 || ((kv->stride[1] * ESZ) & 15) != 0)
         return R4D_NO(RAD_E_ALIGN);
 
-    int64_t nt = 0, tps = 0, qlen_u = 0;
+    int64_t qmax_est = 0;
     if (!cu) {
         if (rows % n_seq) return R4D_NO(RAD_E_SHAPE);
-        qlen_u = rows / n_seq;
-        tps = (qlen_u + BQ - 1) / BQ;
-        nt = n_seq * tps;
+        qmax_est = rows / n_seq;
     } else {
         if (r4d_numel(cu) != n_seq + 1) return R4D_NO(RAD_E_SHAPE);
-        int64_t qmax = r4d_geti_or(a, "q_len", rows);
-        if (qmax <= 0 || qmax > rows) qmax = rows;
-        const int64_t b1 = (rows + n_seq * (BQ - 1)) / BQ;
-        const int64_t b2 = n_seq * ((qmax + BQ - 1) / BQ);
+        qmax_est = r4d_geti_or(a, "q_len", rows);
+        if (qmax_est <= 0 || qmax_est > rows) qmax_est = rows;
+    }
+
+    const int wmma_mode = (GQA == 16) ? env_attn_wmma() : 0;
+    const bool wmma_aligned =
+        rad_ptr_aligned(q->data, 16) && rad_ptr_aligned(o->data, 16) &&
+        ((q_rs | q_hs | o_rs | o_hs) & 7) == 0 &&
+        (!GATED || (rad_ptr_aligned(gt->data, 16) && ((g_rs | g_hs) & 7) == 0));
+    const int64_t span_est = window > 0 ? window + kWBQ
+                                        : r4d_geti_or(a, "max_ctx", max_blocks * 16);
+    const bool use_wmma =
+        (GQA == 16) && wmma_aligned &&
+        ((wmma_mode == 2) ||
+         (wmma_mode == 1 && (qmax_est >= 5 || (window == 0 && span_est >= 2048))));
+
+    const int bq_use = use_wmma ? kWBQ : BQ;
+    const int bk_use = use_wmma ? kWBK : kBK;
+    const int part_cap = use_wmma ? kWPartBudget : kPartBudget;
+
+    int64_t nt = 0, tps = 0, qlen_u = 0;
+    if (!cu) {
+        qlen_u = rows / n_seq;
+        tps = (qlen_u + bq_use - 1) / bq_use;
+        nt = n_seq * tps;
+    } else {
+        const int64_t b1 = (rows + n_seq * (bq_use - 1)) / bq_use;
+        const int64_t b2 = n_seq * ((qmax_est + bq_use - 1) / bq_use);
         nt = b1 < b2 ? b1 : b2;
     }
     if (nt <= 0) return RAD_OK;
@@ -719,17 +1196,18 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     int budget = env_attn_budget();
     if (budget <= 0) {
         if (chain) budget = (window > 0) ? 32 : 48;
-        else       budget = kPartBudget;
+        else       budget = part_cap;
     }
+    if (budget > part_cap) budget = part_cap;
 
     int64_t ns = 1;
     const int64_t pairs = nt * kvh;
     if (nt <= kTinfoMax && pairs < budget) {
         ns = budget / pairs;
         if (ns > kMaxSplit) ns = kMaxSplit;
-        const int64_t span = window > 0 ? window + BQ
+        const int64_t span = window > 0 ? window + bq_use
                                         : r4d_geti_or(a, "max_ctx", max_blocks * 16);
-        const int64_t nkt = (span + kBK - 1) / kBK + 1;
+        const int64_t nkt = (span + bk_use - 1) / bk_use + 1;
         if (ns > nkt / 2) ns = nkt / 2;
         if (ns < 1) ns = 1;
         if (ns > 1 && (!a->scratch || a->scratch_bytes < scratch_need() ||
@@ -764,6 +1242,22 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     A.n_split    = (int)ns;
 
     const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
+    if constexpr (GQA == 16) {
+        if (use_wmma) {
+            int rc = chain
+                ? R4D_EMIT(stream, (r4dchain_muse_attn_wmma<KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
+                : R4D_EMIT(stream, (muse_attn_wmma_kernel<KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
+            if (rc != RAD_OK) return rc;
+            if (ns > 1) {
+                const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
+                rc = chain
+                    ? R4D_EMIT(stream, (r4dchain_muse_merge<16, GATED, kWR>), mgrid, dim3(kThreads), 0, A)
+                    : R4D_EMIT(stream, (muse_merge_kernel<16, GATED, kWR>),   mgrid, dim3(kThreads), 0, A);
+            }
+            return rc;
+        }
+    }
+
     int rc = chain
         ? R4D_EMIT(stream, (r4dchain_muse_attn<GQA, KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
         : R4D_EMIT(stream, (muse_attn_kernel<GQA, KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
@@ -771,8 +1265,8 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     if (ns > 1) {
         const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
         rc = chain
-            ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED>), mgrid, dim3(kThreads), 0, A)
-            : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED>),   mgrid, dim3(kThreads), 0, A);
+            ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kR>), mgrid, dim3(kThreads), 0, A)
+            : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kR>),   mgrid, dim3(kThreads), 0, A);
     }
     return rc;
 }
@@ -823,6 +1317,20 @@ extern "C" int r4d_rad_muse_attn_qrow_tree_gqa8_bf16(const RadArgs* a, RadStream
 }
 extern "C" int r4d_rad_muse_attn_qrow_tree_gqa8_i8(const RadArgs* a, RadStream s) {
     return muse_attn::launch_muse_attn<8, 1, true, false>(a, s);
+}
+
+/* Stock-schema attn_paged (chained split-KV + WMMA decode/verify for gqa=16/8 under a8g128 aq_o). */
+extern "C" int r4d_rad_muse_attn_paged_gqa16_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 0, false, false>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gqa16_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<16, 1, false, false>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gqa8_bf16(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 0, false, false>(a, s);
+}
+extern "C" int r4d_rad_muse_attn_paged_gqa8_i8(const RadArgs* a, RadStream s) {
+    return muse_attn::launch_muse_attn<8, 1, false, false>(a, s);
 }
 
 /* Stock-schema attn_paged (chained windowed decode/verify for DFlash-2 gqa=4). */

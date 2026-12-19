@@ -194,3 +194,33 @@ extern "C" int r4d_shape_muse_ar_sandwich_norm(const RadParam* p, int n_p,
                                                int operand, RadOpdDesc* out) {
     return r4d_shape_muse_sandwich_norm(p, n_p, operand, out);
 }
+
+extern "C" int r4d_shape_muse_logit_softcap(const RadParam* p, int n_p,
+                                            int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t n = rad_param_geti(p, n_p, "n", 0);
+    const char* dts = r4d_pgets(p, n_p, "dtype");
+    if (M < 1 || n < 1 || !dts) return RAD_E_SHAPE;
+    const uint32_t dt = rad_dtype_parse(dts);
+    if (dt != RAD_F32) return RAD_E_DTYPE;
+    if (operand == 0 || operand == 1) return set_2d(out, dt, M, n);
+    return RAD_E_INVAL;
+}
+
+extern "C" int r4d_shape_muse_logits_gemm_softcap(const RadParam* p, int n_p,
+                                                  int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M       = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t n_vocab = rad_param_geti(p, n_p, "n_vocab", 0);
+    const int64_t n_embd  = rad_param_geti(p, n_p, "n_embd", 0);
+    const char*   dts     = r4d_pgets(p, n_p, "dtype");
+    if (M < 1 || n_vocab < 1 || n_embd < 16 || (n_embd & 15) != 0 || !dts) return RAD_E_SHAPE;
+    if (rad_dtype_parse(dts) != RAD_BF16) return RAD_E_DTYPE;
+    switch (operand) {
+        case 0: return set_2d(out, RAD_BF16, M, n_embd);
+        case 1: return set_2d(out, RAD_BF16, n_vocab, n_embd);
+        case 2: return set_2d(out, RAD_F32, M, n_vocab);
+        default: return RAD_E_INVAL;
+    }
+}
