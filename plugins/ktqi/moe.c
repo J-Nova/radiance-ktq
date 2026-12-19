@@ -294,7 +294,9 @@ static int64_t ks_scratch_bytes(const KtqiMoeGeom* g, int mode, int ksn_set) {
     const int64_t mats = is_gu ? 2 : 1;
     const int64_t max_wgs = is_gu ? KTQI_MOE_KS_MAX_WGS_GU : KTQI_MOE_KS_MAX_WGS;
     const int64_t W_moe = is_gu ? g->N / 2 : (g->op == KTQI_MOE_UP ? g->N : g->K);
-    if ((mode == KTQI_MOE_MODE_AUTO && (W_moe <= 512 || dn_ks || ksn_set)) ||
+    const int auto_f16_ok = (W_moe <= 512) || (W_moe >= 1024 ? (2 * g->n_expert < 512)
+                                                             : (2 * g->n_expert < 128));
+    if ((mode == KTQI_MOE_MODE_AUTO && (ksn_set || (auto_f16_ok && (W_moe <= 512 || dn_ks)))) ||
         (mode == KTQI_MOE_MODE_F16 && (ksn_set || dn_ks)))
         return KTQI_MOE_F16_KS_PART_BYTES(mats, max_wgs);
     if (mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT)
