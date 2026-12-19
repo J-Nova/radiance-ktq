@@ -161,15 +161,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, "nemotron35_decision_ktq: out_ids required when n_out > 0");
         return;
     }
-    for (int64_t s = 0; s < S; ++s) {
-        const int32_t start = batch->cu_seqlens[s];
-        const int32_t end = batch->cu_seqlens[s + 1];
-        if (start < 0 || end <= start || end > T || batch->positions[start] != 0) {
-            rad_step_fail(c,
-                          "nemotron35_decision_ktq: every sequence must start at position 0 "
-                          "(set no-prefix-cache: true and max-num-batched-tokens >= prompt length)");
-            return;
-        }
+    /* batch->cu_seqlens and batch->positions are GPU device pointers (rad_runtime.h);
+     * check only host-readable fields: max_ctx_len == 0 (all sequences start at pos 0)
+     * and host mirror positions_h[0] == 0 when supplied. */
+    if (batch->max_ctx_len != 0 || (batch->positions_h && batch->positions_h[0] != 0)) {
+        rad_step_fail(c,
+                      "nemotron35_decision_ktq: every sequence must start at position 0 "
+                      "(set no-prefix-cache: true and max-num-batched-tokens >= prompt length)");
+        return;
     }
 
     const auto pos = praw(batch->positions, RAD_I32, T),
