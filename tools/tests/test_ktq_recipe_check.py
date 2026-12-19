@@ -2008,6 +2008,97 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 res_b = _run_cli("--validate-only", str(bad))
                 self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {line}")
 
+    def test_museglimmer_recipe_and_detection(self):
+        recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq.recipe"
+        self.assertTrue(recipe.is_file(), f"missing recipe: {recipe}")
+
+        level_bases = [
+            "model.language_model.layers.0.self_attn.q_proj",
+            "model.language_model.layers.0.self_attn.gate_proj",
+            "model.language_model.layers.0.self_attn.k_proj",
+            "model.language_model.layers.0.self_attn.v_proj",
+            "model.language_model.layers.0.self_attn.o_proj",
+            "model.language_model.layers.0.mlp.gate_proj",
+            "model.language_model.layers.0.mlp.up_proj",
+            "model.language_model.layers.0.mlp.down_proj",
+        ]
+        level_tensors = [t for b in level_bases for t in _roles(b)]
+        ckpt_tensors = [
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.post_feedforward_layernorm.weight",
+            "model.vision_tower.patch_embedder.patch_embedding.weight",
+            "model.vision_tower.patch_embedder.position_embedding_table.weight",
+            "model.vision_tower.ln_pre.weight",
+            "model.vision_tower.ln_pre.bias",
+            "model.vision_tower.layers.0.norm1.weight",
+            "model.vision_tower.layers.0.norm1.bias",
+            "model.vision_tower.layers.0.attn.q_proj.weight",
+            "model.vision_tower.layers.0.attn.k_proj.weight",
+            "model.vision_tower.layers.0.attn.v_proj.weight",
+            "model.vision_tower.layers.0.attn.q_proj.bias",
+            "model.vision_tower.layers.0.attn.k_proj.bias",
+            "model.vision_tower.layers.0.attn.v_proj.bias",
+            "model.vision_tower.layers.0.attn.proj.weight",
+            "model.vision_tower.layers.0.attn.proj.bias",
+            "model.vision_tower.layers.0.norm2.weight",
+            "model.vision_tower.layers.0.norm2.bias",
+            "model.vision_tower.layers.0.mlp.fc1.weight",
+            "model.vision_tower.layers.0.mlp.fc1.bias",
+            "model.vision_tower.layers.0.mlp.fc2.weight",
+            "model.vision_tower.layers.0.mlp.fc2.bias",
+            "model.vision_tower.ln_post.weight",
+            "model.vision_tower.ln_post.bias",
+            "model.vision_adapter.fc1.weight",
+            "model.vision_adapter.fc2.weight",
+            "model.vision_projection.weight",
+            "draft.fc.weight",
+            "draft.hidden_norm.weight",
+            "draft.norm.weight",
+            "draft.candidate_selector.hidden_projection.weight",
+            "draft.candidate_selector.predecessor_codebook",
+            "draft.candidate_selector.successor_codebook",
+            "draft.layers.0.input_layernorm.weight",
+            "draft.layers.0.post_attention_layernorm.weight",
+            "draft.layers.0.self_attn.q_norm.weight",
+            "draft.layers.0.self_attn.k_norm.weight",
+            "draft.layers.0.self_attn.q_proj.weight",
+            "draft.layers.0.self_attn.k_proj.weight",
+            "draft.layers.0.self_attn.v_proj.weight",
+            "draft.layers.0.self_attn.o_proj.weight",
+            "draft.layers.0.mlp.gate_proj.weight",
+            "draft.layers.0.mlp.up_proj.weight",
+            "draft.layers.0.mlp.down_proj.weight",
+            "draft.layers.0.attention_conv.kernel_projection.weight",
+            "draft.layers.0.attention_conv.base_kernel",
+            "draft.layers.0.mlp_conv.kernel_projection.weight",
+            "draft.layers.0.mlp_conv.base_kernel",
+        ]
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(level_tensors, ckpt_tensors),
+            ("museglimmer", None),
+        )
+        # Gemma 4 vision_tower without Muse markers must still detect as gemma4.
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(
+                [],
+                ["model.vision_tower.patch_embedder.input_proj.weight",
+                 "model.language_model.layers.0.pre_feedforward_layernorm.weight"],
+            ),
+            ("gemma4", None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, level_tensors, ckpt_tensors)
+            res = _run_cli("--strict", "--recipe", str(recipe), lvl, ckpt)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("layout:     museglimmer\n", res.stdout)
+        self.assertIn("nothing takes 0 of the level's tensors:", res.stdout)
+        self.assertIn("nothing takes 0 of the checkpoint's tensors:", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

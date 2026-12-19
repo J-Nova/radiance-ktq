@@ -129,6 +129,14 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `RADIANCE_NEMO_SHARD_SHARED`, `RADIANCE_NEMO_FUSE_LAT_GATHER_AR`, `RADIANCE_NEMO_SIDE_SHARED`, `RADIANCE_NEMO_SHARD_FC2`, `RADIANCE_NEMO_WIDTH_SPLIT`, `RADIANCE_NEMO_MTP_WIDTH_SPLIT`, `RADIANCE_NEMO_FUSE_AR_READ` | auto | `0`, `1` | Tuning | Toggle latent MoE sharding, shared-expert overlap, width splitting, and wide-residual AR-read fusion (`rad_block_latent_moe_ktq.h`, `rad_block_wide_resid.h`). |
 | `RADIANCE_NEMO_MTP_FUSE`, `RADIANCE_NEMO_MTP_AR_FUSE`, `RADIANCE_NEMO_MTP_SHARD_EH`, `RADIANCE_MTP_RERANK` | auto | `0`, `1` | Tuning | Toggle coupled 2-bit MTP fusions, sharded `eh_proj` (`0` default), and MTP logit rerank (`rad_block_ml5_mtp.h`). |
 
+## Muse Glimmer Architecture Plugin (`museglimmer_ktq.so`)
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `RADIANCE_MUSE_FUSE_QK_KV` | `1` | `0`, `1` | Tuning | Enable fused `muse_qk_norm_rope_kv` (weightless Q/K RMSNorm + optional NeoX RoPE + KV store) via `libr4d_museglimmer.so` (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_ELEM` | `1` | `0`, `1` | Tuning | Enable fused `muse_sigmoid_mul`, `muse_post_norm_add`, and `muse_sandwich_norm` elementwise/norm kernels (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_AR_SW` | `1` | `0`, `1` | Tuning | Enable fused TP2 `muse_ar_post_norm_add` and `muse_ar_sandwich_norm` collectives (`p2p: on` and `p2p: off` host-mailbox twins, `M <= 64`). |
+
 ## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 
 | Variable | Default | Values | Stability | Description |

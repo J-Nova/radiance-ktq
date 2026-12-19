@@ -8,11 +8,14 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports all six layouts:
+Supports all seven layouts:
 - qwen35 (Ornith / Qwen3.5 / Qwen4): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*), both dense MLP and routed MoE.
 - gemma4 (Gemma 4 26B-A4B / 31B / 12B / E4B / E2B): model.language_model.layers.<L>.*
   (experts.<E>.* without .mlp., layer_scalar, router.*), model.vision_tower.*, and draft.*.
+- museglimmer (Meta Muse Glimmer 1.0 / 1.5 30B): model.language_model.layers.<L>.*
+  (self_attn.gate_proj, Gemma-2 double norms), model.vision_tower.layers.*,
+  model.vision_adapter.*, model.vision_projection.weight, and draft.* (DFlash2).
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
   model.layers.<n_layers>.* MTP weights, model.visual.*, and linear_proj.*.
 - nemotronh (Nemotron-H / Bolt 74B-A9B): language_model.backbone.layers.<L>.mixer.*
@@ -145,6 +148,16 @@ KTQ_STEMS_GEMMA4 = {
     "ffn_down":    ["mlp.down_proj"],
     "ple_gate":    ["per_layer_input_gate"],
     "ple_proj":    ["per_layer_projection"],
+}
+
+KTQ_STEMS_MUSEGLIMMER = {
+    "attn_q":      ["self_attn.q_proj"],
+    "attn_gate":   ["self_attn.gate_proj"],
+    "attn_k":      ["self_attn.k_proj"],
+    "attn_v":      ["self_attn.v_proj"],
+    "attn_output": ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
 }
 
 KTQ_EXPERTS = {
@@ -400,6 +413,48 @@ CKPT_MAP_G4_VIS_BLK = {
     "clip8.hi":  [_G4_VIS_PRE + "mlp.down_proj.output_max"],
 }
 
+CKPT_MAP_MUSEGLIMMER = {
+    "token_embd.weight":  ["model.language_model.embed_tokens.weight"],
+    "output.weight":      ["lm_head.weight", "model.language_model.embed_tokens.weight"],
+    "output_norm.weight": ["model.language_model.norm.weight"],
+    "attn_norm.weight":   [PRE + ".*.input_layernorm.weight"],
+    "attn_post.weight":   [PRE + ".*.post_attention_layernorm.weight"],
+    "ffn_norm.weight":    [PRE + ".*.pre_feedforward_layernorm.weight"],
+    "ffn_post.weight":    [PRE + ".*.post_feedforward_layernorm.weight"],
+}
+
+CKPT_MAP_MUSE_VIS = {
+    "v.patch.weight":  ["model.vision_tower.patch_embedder.patch_embedding.weight"],
+    "v.pos.weight":    ["model.vision_tower.patch_embedder.position_embedding_table.weight"],
+    "v.lnpre.weight":  ["model.vision_tower.ln_pre.weight"],
+    "v.lnpre.bias":    ["model.vision_tower.ln_pre.bias"],
+    "v.lnpost.weight": ["model.vision_tower.ln_post.weight"],
+    "v.lnpost.bias":   ["model.vision_tower.ln_post.bias"],
+    "v.mlp.fc1.weight": ["model.vision_adapter.fc1.weight"],
+    "v.mlp.fc2.weight": ["model.vision_adapter.fc2.weight"],
+    "v.proj.weight":   ["model.vision_projection.weight"],
+}
+
+_MUSE_VIS_PRE = "model.vision_tower.layers.*."
+CKPT_MAP_MUSE_VIS_BLK = {
+    "norm1.weight": [_MUSE_VIS_PRE + "norm1.weight"],
+    "norm1.bias":   [_MUSE_VIS_PRE + "norm1.bias"],
+    "qkv.weight":   [_MUSE_VIS_PRE + "attn.q_proj.weight",
+                     _MUSE_VIS_PRE + "attn.k_proj.weight",
+                     _MUSE_VIS_PRE + "attn.v_proj.weight"],
+    "qkv.bias":     [_MUSE_VIS_PRE + "attn.q_proj.bias",
+                     _MUSE_VIS_PRE + "attn.k_proj.bias",
+                     _MUSE_VIS_PRE + "attn.v_proj.bias"],
+    "proj.weight":  [_MUSE_VIS_PRE + "attn.proj.weight"],
+    "proj.bias":    [_MUSE_VIS_PRE + "attn.proj.bias"],
+    "norm2.weight": [_MUSE_VIS_PRE + "norm2.weight"],
+    "norm2.bias":   [_MUSE_VIS_PRE + "norm2.bias"],
+    "fc1.weight":   [_MUSE_VIS_PRE + "mlp.fc1.weight"],
+    "fc1.bias":     [_MUSE_VIS_PRE + "mlp.fc1.bias"],
+    "fc2.weight":   [_MUSE_VIS_PRE + "mlp.fc2.weight"],
+    "fc2.bias":     [_MUSE_VIS_PRE + "mlp.fc2.bias"],
+}
+
 CKPT_MAP_MTP = {
     "attn_norm.weight":          ["mtp.layers.0.input_layernorm.weight"],
     "ffn_norm.weight":           ["mtp.layers.0.post_attention_layernorm.weight"],
@@ -566,13 +621,20 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
     if arch in ("qwen4", "qwen4moe", "qwen4exp"):
         layout = "qwen35"
-    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4"):
+    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer"):
         layout = arch
     else:
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
+        has_museglimmer = any(
+            n.startswith(("model.vision_adapter.", "model.vision_projection."))
+            or n.startswith("model.vision_tower.layers.")
+            or n.startswith("model.vision_tower.patch_embedder.patch_embedding.")
+            or (n.startswith(PRE + ".") and ".self_attn.gate_proj." in n)
+            for n in all_names
+        )
         has_gemma4 = (
             any(
                 n.startswith(("model.vision_tower.", "model.embed_vision.", "model.vision_embedder."))
@@ -609,6 +671,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_museglimmer:
+            layout = "museglimmer"
         elif has_gemma4:
             layout = "gemma4"
         elif has_lm_layers:
@@ -723,6 +787,9 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     elif layout == "gemma4":
         pres = (PRE,)
         stems = KTQ_STEMS_GEMMA4
+    elif layout == "museglimmer":
+        pres = (PRE,)
+        stems = KTQ_STEMS_MUSEGLIMMER
     elif layout == "hy4":
         pres = (HY4_PRE,)
         stems = KTQ_STEMS_HY4
@@ -812,6 +879,29 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
         if m and m.group(1) in CKPT_MAP_GEMMA4:
             return list(CKPT_MAP_GEMMA4[m.group(1)])
         sys.exit("the pattern %r is not one the Gemma 4 mapping knows (rtn / cast read the checkpoint)" % pattern)
+
+    if layout == "museglimmer":
+        if pattern in CKPT_MAP_MUSE_VIS:
+            return list(CKPT_MAP_MUSE_VIS[pattern])
+        m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_MUSE_VIS_BLK:
+            return list(CKPT_MAP_MUSE_VIS_BLK[m.group(1)])
+        if pattern in CKPT_MAP_MUSEGLIMMER:
+            return list(CKPT_MAP_MUSEGLIMMER[pattern])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_MUSEGLIMMER:
+                if sel == "*":
+                    return list(CKPT_MAP_MUSEGLIMMER[stem])
+                return [g.replace(PRE + ".*.", "%s.%s." % (PRE, sel))
+                        for g in CKPT_MAP_MUSEGLIMMER[stem]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_MUSEGLIMMER:
+                projs = KTQ_STEMS_MUSEGLIMMER[stem[:-7]]
+                if sel == "*":
+                    return [PRE + ".*." + p + ".weight" for p in projs]
+                return ["%s.%s.%s.weight" % (PRE, sel, p) for p in projs]
+        sys.exit("the pattern %r is not one the Muse Glimmer mapping knows (rtn / cast read the checkpoint)" % pattern)
 
     if layout == "nemotronh":
         if pattern in CKPT_MAP_RADIO:
@@ -943,7 +1033,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe", "qwen4exp")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}

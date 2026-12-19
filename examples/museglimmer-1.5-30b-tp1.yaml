@@ -5,6 +5,7 @@
 # Notes:
 #   - Omits server.kernels so Radiance auto-loads ktqi and libr4d_museglimmer alongside stock
 #     kernels (no stock ops are shadowed).
+#   - Targets TP1 containers such as m500-tp1 (25.19 GiB) or m450-tp1 (23.73 GiB).
 #   - Keeps the BF16 vision tower in host RAM (vision-tower-placement: ram) so 1M context fits
 #     with i8 KV cache on a single 32 GiB card (only 13 full-attention layers hold long-context KV,
 #     2 KV heads x 128).
