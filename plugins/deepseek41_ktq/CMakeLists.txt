@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Nunze
-# plugins/deepseek41_ktq/CMakeLists.txt -- DeepSeek-V4.1-Flash KTQ architecture plugin (ABI 50).
+# plugins/deepseek41_ktq/CMakeLists.txt -- DeepSeek-V4.1-Flash KTQ architecture plugin (ABI 51).
 
 rad_add_plugin(deepseek41_ktq architectures
   SOURCES
