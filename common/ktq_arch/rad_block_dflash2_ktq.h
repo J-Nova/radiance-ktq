@@ -96,7 +96,9 @@
  *                   fc sums it, and the all-gather reads each rank's window out of its wider rows
  *                   (an input pitch) and writes c whole. A GEMM cannot write a column slice (the
  *                   narrow fp8 kernel's store is tight), which is why the windows are the
- *                   gather's to cut. One rank, or an fc off block fp8, keeps it whole.
+ *                   gather's to cut. Rotated int8 (i8a8h / IQ8R) splits by row via RAD_SHARD_ROW
+ *                   when n_embd / world is a multiple of 128 (KTQ_DFLASH_SHARD_FC_I8=0 disables).
+ *                   One rank, or other fc formats, keeps it whole.
  *
  * Replicated:
  *
@@ -129,6 +131,14 @@ using namespace rad::arch;
  * KTQ_FUSE_MULTI_GEMM=0 disables it cleanly for A/B testing. */
 inline bool dflash_fuse_multi_gemm_on() {
     const char* v = std::getenv("KTQ_FUSE_MULTI_GEMM");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+/* Row-sharding rotated int8 (i8a8h / IQ8R) dflash.fc.weight across TP ranks + all_gather:
+ * halves fc weight VRAM and HBM read traffic per rank on TP2/TP4. Enabled by default;
+ * KTQ_DFLASH_SHARD_FC_I8=0 disables it cleanly for A/B testing. */
+inline bool dflash_shard_fc_i8_on() {
+    const char* v = std::getenv("KTQ_DFLASH_SHARD_FC_I8");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
@@ -513,17 +523,21 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         const int64_t K   = cfg.n_taps * g.n_embd;
         const char*   fwn = nm.f("dflash.fc.weight");
         if (!cfg.fc_mapped) RAD_ARCH_TRY(map_linear(b, fwn, { nm.ckpt("%s.fc.weight", ck) }));
-        /* Split only block fp8 (an MXFP4 GEMM's K split is its own), into equal shares of whole
-         * 16-byte words (the gather's unit). */
+        /* Split block fp8 (via declare_slice) or rotated int8 i8a8h (via RAD_SHARD_ROW when
+         * share is a multiple of 128) into equal shares of whole 16-byte words. MXFP4 keeps fc
+         * whole because its K split is internal. */
         RadEncoding  fe{};
         const RadEncPlane* fsc = nullptr;
-        const bool fp8 = weight_enc(b, fwn, &fe) && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
+        const bool have_fe = weight_enc(b, fwn, &fe);
+        const bool fp8 = have_fe && rad_enc_is(&fe, "affine") && fe.n_planes == 2 &&
                          !fe.transform[0] && fe.plane[0].dtype == RAD_F8E4M3 &&
                          (fsc = rad_enc_plane(&fe, "scale")) && fsc->block[0] == RAD_SCALE_GROUP &&
                          fsc->block[1] == RAD_SCALE_GROUP;
         const int64_t share = (g.world > 1 && g.n_embd % RAD_SCALE_GROUP == 0 &&
                                g.n_embd % g.world == 0 && (g.n_embd / g.world) % 8 == 0)
                                   ? g.n_embd / g.world : 0;
+        const bool i8h_shard = dflash_shard_fc_i8_on() && cfg.act_i8 && have_fe &&
+                               linear_is_w8h(fe) && share > 0 && (share % RAD_SCALE_GROUP) == 0;
         if (fp8 && share > 0) {
             const int64_t B  = RAD_SCALE_GROUP;
             const int64_t lo = share * g.rank / B * B;
@@ -533,6 +547,15 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
             fc_off   = share * g.rank - lo;
             RAD_ARCH_TRY(w_fc.declare_slice(b, nm, nm.f("dflash.fc"), fwn, lo, hi, K,
                                             RAD_ACCESS_PER_TOKEN, grp_model()));
+            if (!w.cpart)
+                w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
+        } else if (i8h_shard) {
+            fc_share = share;
+            fc_rows  = share;
+            fc_off   = 0;
+            RAD_ARCH_TRY(w_fc.declare(b, nm, nm.f("dflash.fc"), share, K, RAD_ACCESS_PER_TOKEN,
+                                      RAD_SHARD_ROW, grp_model(), { nm.ckpt("%s.fc.weight", ck) },
+                                      {}, true));
             if (!w.cpart)
                 w.cpart = decl_b(b, nm.f("df_cpart"), g.act_dtype, { g.max_tok, fc_rows });
         } else {
