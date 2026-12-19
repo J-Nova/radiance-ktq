@@ -1,12 +1,12 @@
 # libr4d_qwen4_prefill
 
-Output plugin: `kernels/libr4d_qwen4_prefill.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `kernels/libr4d_qwen4_prefill.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-RDNA 4 (`gfx1201`) out-of-tree sparse QSA prefill kernel plugin for Qwen4-35B-A3B. This plugin incubates verified RDNA 4 prefill optimizations in `radiance-ktq` before upstreaming generic `libr4d` wins to `StillDeadcode/radiance`.
+RDNA 4 (`gfx1201`) out-of-tree sparse QSA prefill kernel plugin for Qwen4-35B-A3B. Stock Radiance `v2.11.0` `libr4d.so` provides only single-sequence split-KV `attn_decode_ghq_h256_gqa{4,8}_bs4_i8` for `attn_paged_gate_had_quant`; this plugin adds multi-row (`BQ=2`/`BQ=4`) sparse QSA prefill kernels with inline lockstep block-table merge.
 
 ## Implemented Op
 
-Exports **1 op schema / 2 kernel rows** at priority `250`, matching stock Radiance `v2.9.0` ABI 50 `attn_paged_gate_had_quant` with zero schema disagreements (`rad-schemas`: 0 disagree), zero register spills, zero private scratch, and zero waterfall loops (`rad_kernel_chain == 0`, prefill-only).
+Exports **1 op schema / 2 kernel rows** at priority `250`, matching stock Radiance `v2.11.0` ABI 52 `attn_paged_gate_had_quant` with zero schema disagreements (`rad-schemas`: 0 disagree), zero register spills, zero private scratch, and zero waterfall loops. Exports `rad_kernel_chain == 2` for chained split-KV decode/combine (`num_seqs < 32`), while prefill (`num_seqs >= 32`) launches plain unchained kernels so AQL keeps the barrier bit.
 
 | Kernel Row | Op | Target | Role |
 |---|---|---|---|
@@ -33,7 +33,7 @@ server:
 
 ```bash
 cmake -S . -B build-qwen4-prefill -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
   -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=ON
 cmake --build build-qwen4-prefill --target libr4d_qwen4_prefill libr4d_qwen4_prefill_host_test libr4d_qwen4_prefill_claim_test libr4d_qwen4_prefill_gpu_test -j
