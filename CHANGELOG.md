@@ -2,6 +2,62 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.11.0-r0.7.0 (2026-12-19)
+
+> **Upgrade for `stilldeadcode/radiance:2.11.0` (Plugin ABI 52):** Targets unmodified `stilldeadcode/radiance:2.11.0` (Plugin ABI bumped from 51 to 52). Upgrade Radiance to `v2.11.0`, replace your plugin folder or tarball, and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged with no model re-conversion required.
+
+### Highlights
+
+- **Full Radiance `v2.11.0` (ABI 52) support and first-class NemoChonk-Nano (`nemochonk_ktq.so` + `libr4d_nemochonk.so`, 20th and 21st shipped OOT plugins):** Rebuilt the entire plugin suite against stock `stilldeadcode/radiance:2.11.0`, enabled NemoChonk-Nano by default, and shipped ready-to-use 1M all-VRAM TP2 serving configs. Live TP2 NemoChonk-Nano serving on 2x RDNA 4 (`1M` all-VRAM) reaches `246-247 tok/s` single-stream decode (`c=8` `684-713 tok/s`) and `10.1-11.7k tok/s` 64K prefill (`+41%` to `+65%` faster prefill vs Round 6).
+- **Fixed non-P2P multi-GPU startup on NemoChonk and Muse Glimmer:** Added host-mailbox fallback kernels for every TP2 collective op in `libr4d_nemochonk` and `libr4d_museglimmer`, resolving the `enable_peer: invalid device ordinal` startup error on non-P2P 2-GPU systems and `--p2p off` runs.
+- **Faster `ktqi` MoE prefill and Qwen 4 MTP accuracy alignment:** Replaced per-dispatch device generation bumps with a mapped pinned host seqlock and added a zero-spill `BM=128` down tile path in `ktqi.so` (`-6.7%` to `-7.7%` MoE prefill kernel time on Qwen 4 and NemoChonk), and ported stock `v2.11.0`'s flat GemmaRMSNorm (`ngroup=1`) MTP fix and `mtp-draft-head-q2` option into `qwen4_ktq`.
+- **Cleaner repository structure and Tier 1-4 model tiers:** Archived experimental `PP2xTP2` to branch `exp/pp2xtp2`, moved benchmark runners into `keptn42/ktq-tooling`, deduplicated shared RDNA 4 helper headers into `common/r4d/`, and standardized documentation on clear Tier 1-4 model support tiers.
+- **Clean RDNA 4 binary audit across all 21 shipped OOT plugins:** Verified `0` errors and `0` warnings across all `3,223` packaged `gfx1201` kernels (`10,563,601/10,563,601` instructions decoded, `100.0%`), `1,521` chained kernels with `0` violations, `2,731` pure-OOT kernels with `0` spills / `0` scratch / `0` waterfalls, `50/50` host CTests, and `21/21` ELF `.comment` binary attribution checks.
+
+### Added
+- **Radiance `v2.11.0` (Plugin ABI 52) port and default-enabled NemoChonk-Nano (`nemochonk_ktq.so`, `libr4d_nemochonk.so`, PR #387, Ref #376, Ref #386):**
+  - Bumped `radiance-target.json`, `CMakeLists.txt`, `cmake/KtqOotHelpers.cmake`, `Dockerfile.*`, `install.sh`, `tools/`, and `.forgejo/workflows/ci.yml` from `v2.10.1` (ABI 51) to `v2.11.0` (ABI 52).
+  - Flipped `KTQ_BUILD_NEMOCHONK=ON` by default against the stock `v2.11.0` SDK, wired `nemochonk_ktq.so` and `libr4d_nemochonk.so` into `package_release.sh`, `smoke_docker_oot.sh`, `verify_oot.sh`, `gpu_gate_oot.sh`, `upstream_watch.py`, and CI isolated builds, and added host-only `libr4d_nemochonk_schema_probe.so` for CPU CI `rad-schemas` checks.
+  - Aligned `relu2_clamped_had_quant_i8g`, `relu2_clamped_quant_fp8` (1-element `active_rows` slice), and `ar_wres_write` (local bf16 `u + u2` before 2-rank exact AR) to verbatim stock `v2.11.0` schemas and semantics, and namespaced the 3 unfused OOT subset ops (`nemo_mqa_attn_sparse`, `nemo_gdp_update_rsplit`, `nemo_router_sigmoid_gemm_topk_scatter`) so stock `mistrallarge5` runs unaffected alongside `libr4d_nemochonk.so`.
+  - Ported upstream `v2.11.0` fixes into `qwen4_ktq` (`mtp_enter` flat GemmaRMSNorm `ngroup=1` and `mtp-draft-head-q2` `auto|on|off` plugin option) and `deepseek41_ktq` (`ds41_vision.h` merged-rows capacity check).
+
+### Performance
+- **NemoChonk Round 5, Round 6, and Round 7 `v2.11.0` decode and prefill fusions (PR #374, PR #385, PR #388):**
+  - Added Round 5 width-split MoE, block-39 fusion, `ar_wres_write_readout_rmsnorm`, `mtp_ar_enorm_hnorm_had_quant_i8g`, `mtp_ar_x0_rmsnorm_had_quant_i8g`, and `ktqi` fused decode `rotate128+a8q` into `moe_ktq_up` (PR #374).
+  - Added Round 6 `verify_had_rows`, `dsp8_merge`, and `proposal_wave` ports (upstream PR #1455/#1456 by `@C_Tamas`), `sdsa_dense_prep`, DPP16 decode butterflies, and single-pass `rmsnorm_had_quant_i8g` (PR #385).
+  - Wired stock `v2.11.0` fused `moe_gemm_q_relu2_fp8`, 22-operand fused `gdp_update`, and fused `mqa_attn_sparse` (`o_q`/`o_scale`) into `nemochonk_ktq` / `MoeQKTQ`, cut prefill wide-residual BF16 all-reduces in half via local `add(u, u2) -> u`, raised `moe_pass_cap` to `4096`, and refreshed `examples/nemochonk-nano-tp2-{1m,fast,640k}.yaml` (PR #388).
+  - Live unified BetterBench on 2x RDNA 4 (`stilldeadcode/radiance:2.11.0`, full `1M` all-VRAM): `230 W exact` `246.2 t/s` b=1 / `684.3 t/s` c=8 / `10,294` PP 16K / `10,091 t/s` PP 64K; `230 W wht6` `246.0 t/s` b=1 / `689.1 t/s` c=8 / `11,081` PP 16K / `10,822 t/s` PP 64K; `300 W wht6` `246.8 t/s` b=1 / `713.1 t/s` c=8 / `11,974` PP 16K / `11,746 t/s` PP 64K.
+- **`ktqi` MoE prefill optimizations (PR #390):**
+  - Replaced per-dispatch device generation bumps with a mapped pinned host seqlock in `plugins/ktqi/{moe.c,ktqi_moe_dev.h,ktqi_slot_table.h}`, switched to a `t`-outer / `j`-inner `ds_load_b64` remap with batched fixed-point `ACC_OUT` updates and bit-exact `OPW=1` paired sums, and added a zero-spill `BM=128` `down`/`dng` path (`K >= 1024 && T >= 64 * E`), cutting `M=4096` `H_A8=1` kernel time by `-6.7%` on Qwen 4 TP1 and `-7.7%` on NemoChonk `down`.
+
+### Fixed
+- **Non-P2P host-mailbox TP2 AR twins in `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389):**
+  - Gated all 15 collective AR ops in `libr4d_nemochonk` and both collective AR ops in `libr4d_museglimmer` on `RAD_FACT_P2P == 1` and added matching `RAD_FACT_P2P == 0` `_host` twins with dedicated `*_host_init` entry points so non-P2P 2-GPU systems and `--p2p off` never call `hipDeviceEnablePeerAccess` (reported by `GlowsourceAI` on Hugging Face).
+  - Fixed 3 host-mailbox synchronization bugs in `libr4d_museglimmer/r4d_muse_ar_sandwich.hip` (missing block fence/barrier after `my_stage` writes, missing `!stage` guard on `r4d_ar_link_wake`, and P2P vs host instance map key collision), set `rad_kernel_concurrent(i) = 0` for collectives in `libr4d_nemochonk`, and added claim + 2-card GPU host-twin tests.
+- **Narrow-N `ktqi` MoE K-split scratch alignment (PR #374):**
+  - Aligned narrow-N MoE K-split scratch sizing with launch dispatch in `plugins/ktqi/moe.c`.
+
+### Changed
+- **Repository de-bloat and Tier 1-4 standardization (PR #377, PR #382, PR #383, PR #384, Closes #378, Closes #379, Closes #380):**
+  - Demoted `ricursive_ktq` / Ripple-65B to Tier 4 WIP (PR #377), removed migrated benchmark runners (`keptn42/ktq-tooling`) and stale GPU scripts, and standardized docs on Tier 1-4 model tiers (PR #382).
+  - Deduplicated 7 byte-identical `r4d_*.h` helper headers into `common/r4d/` across `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, and `libr4d_nemochonk` (PR #383).
+  - Archived experimental `PP2xTP2` to branch `exp/pp2xtp2` and removed it from `main` (PR #384).
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.11.0` SDK (Plugin ABI 52, `gfx1201`):**
+  - `337/337` targets built cleanly, `50/50` host unit and ABI 52 claim tests PASS (`95/95` Python tool tests), `21/21` packaged OOT plugins verified via `readelf -p .comment`, stock `stilldeadcode/radiance:2.11.0` `rad-info --plugins` (`21` OOT plugins loaded, stock retained) and `rad-schemas` (`0` disagree across all `8` OOT kernel libraries and all stock `v2.11.0` kernel libraries), `chain_scalar_audit_oot.py --check` `1,521` chained kernels (`1,468` keep `s_dcache_inv`, `53` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,731` kernels across all `7` pure-OOT packaged kernel plugins (`ktqi.so` `2,016`, `libr4d_qwen4moe.so` `410`, `libr4d_nemochonk.so` `225`, `libr4d_museglimmer.so` `28`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang and GCC host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.11.0` ABI 52):** Full host build, CTest suite, `rad-schemas` probe (`0` disagree including `libr4d_nemochonk_schema_probe.so`), isolated per-plugin matrix (`16` plugins), and automated ELF `.comment` check PASS on Codeberg CI.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`) across all `8` packaged `gfx1201` kernel libraries:** `50` unique ELF objects, `3,223` kernels + `100` functions (`10,563,601/10,563,601` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete** (including `--strict` PASS across all `7` pure-OOT libraries: `43` objects, `2,923` kernels, `9,670,738/9,670,738` instructions, `0` errors, `0` warnings).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.11.0`):** verified on `radiance-ktq-ktq-2.11.0-r0.7.0-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `21` OOT plugins active, stock retained, `0` schema disagreements, `plugin-manifest.json` validated).
+
+### Contributors
+- [@C_Tamas](https://codeberg.org/C_Tamas): Authored the `verify_had_rows`, `dsp8_merge`, and `proposal_wave` RDNA 4 kernels (upstream `StillDeadcode/radiance` PR #1455 and #1456) ported into `libr4d_nemochonk` in PR #385.
+- [GlowsourceAI](https://huggingface.co/GlowsourceAI): Reported the TP2 non-P2P startup failure (`enable_peer: invalid device ordinal`) on Hugging Face, leading to the host-mailbox `_host` AR twin fix across `libr4d_nemochonk` and `libr4d_museglimmer` in PR #389.
+- [@keptn42](https://codeberg.org/keptn42): Ported `radiance-ktq` to Radiance `v2.11.0` (Plugin ABI 52) and enabled NemoChonk-Nano by default (PR #387), delivered NemoChonk Round 5/6/7 decode and prefill fusions and updated 1M TP2 configs (PR #374, PR #385, PR #388), fixed non-P2P TP2 host-mailbox AR twins across `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389), optimized `ktqi` MoE prefill with mapped host seqlock and zero-spill `BM=128` down (PR #390), completed the `r0.7.0` repo de-bloat and Tier 1-4 standardization (PR #377, PR #382, PR #383, PR #384), and verified and packaged `ktq-2.11.0-r0.7.0`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.10.1-r0.6.16...ktq-2.11.0-r0.7.0
+
 ## ktq-2.10.1-r0.6.16 (2026-12-19)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `r0.6.15`). Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
