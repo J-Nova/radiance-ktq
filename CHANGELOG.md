@@ -2,6 +2,44 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.10.1-r0.6.16 (2026-12-19)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `r0.6.15`). Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Meta Muse Glimmer 1.0 and 1.5 30B dense KTQ-v1 support (`museglimmer_ktq.so` + `libr4d_museglimmer.so`, 18th and 19th shipped OOT plugins):** Added full dense KTQ-v1 serving for Muse Glimmer 1.0 and 1.5 with 1M context, hybrid 3:1 sliding-window and full attention (YaRN), attention output sigmoid gate, dual-epsilon sandwich RMSNorm, BF16 Pixtral vision (plus v2.11+ compressed video readiness), official DFlash-2 speculation (`3.1x` to `3.3x` decode speedup), and 6 auto-loaded zero-spill RDNA 4 fusion kernels (zero stock overrides). Verified on RDNA 4 (`230 W`) at `104.3 tok/s` TP1 and `124.1 tok/s` TP2 BetterBench decode with exact 6-decimal KLD parity (`0.043006`).
+- **Per-file SPDX copyright headers, hardened `NOTICE`, and ELF `.comment` binary provenance:** Audited every tracked source file and Dockerfile file by file with SPDX license and copyright headers enforced in CI, updated `install.sh` to copy `LICENSE`, `NOTICE`, `CONTRIBUTORS.md`, and `LICENSES/` alongside built plugins, and embedded zero-runtime-overhead `radiance-ktq:<target>` attribution records into the ELF `.comment` section of every shipped `.so` binary (`readelf -p .comment`).
+- **Clean RDNA 4 binary audit across all 19 shipped OOT plugins:** Verified `0` errors across all `2,974` packaged `gfx1201` kernels (`10,008,853/10,008,853` instructions decoded, `100.0%`), `1,411` chained kernels with `0` violations, `48/48` host CTests, `109/109` Python tool tests, and `19/19` ELF `.comment` binary attribution checks.
+
+### Added
+- **Meta Muse Glimmer 1.0 and 1.5 dense KTQ plugin and RDNA 4 delta kernels (`museglimmer_ktq.so`, `libr4d_museglimmer.so`, PR #372, Closes #371):**
+  - Mapped `self_attn.gate_proj` to `attn_gate` in `plugins/ktquant/ktq_quant.cpp` for Muse Glimmer `.rad` conversion.
+  - Added optional `post_eps` (`RAD_P_F64`) to `ktqi_actq` sandwich norm (`post=1`) in `plugins/ktqi/` so Muse Glimmer uses `post_eps=1e-8` alongside `eps=1e-5` without altering Gemma 4 callers, verified bit-exact (`434/434` GPU checks in `ktqi/test_aq`).
+  - Added `plugins/libr4d_museglimmer/` exporting 6 chained zero-spill `gfx1201` kernels (`muse_qk_norm_rope_kv`, `muse_sigmoid_mul`, `muse_post_norm_add`, `muse_sandwich_norm`, `muse_ar_post_norm_add`, `muse_ar_sandwich_norm`) covering single-token decode, DFlash-2 verify (`T=2..16`), and TP2 collectives (P2P + host mailbox, exact BF16 + WHT6 wire) with zero stock op overrides, plus host claim and GPU unit test suites.
+  - Added `plugins/museglimmer_ktq/` claiming `("museglimmer", "ktq")` and `("museglimmer", "exl3")` with `RAD_CHAIN_ALWAYS`, hybrid vocab edges, BF16 Pixtral vision with `video_compression_ratio=4` support gated on `batch->enc == RAD_MM_VIDEO` (compatible with both stock `v2.10.1` images and `v2.11+` compressed video), official DFlash-2 + DFlash-1 drafters, and ready-to-use `examples/museglimmer-1.5-30b-tp1.yaml` and `examples/museglimmer-1.5-30b-tp2.yaml` configs.
+- **Per-file SPDX copyright audit, hardened `NOTICE`, and ELF `.comment` binary attribution (PR #368, PR #369):**
+  - Standardized `SPDX-License-Identifier` and per-author `SPDX-FileCopyrightText` headers across all tracked code, CMake, script, and Docker files, updated `NOTICE` for Apache-2.0 Section 4(d) and third-party MIT attribution (`exllamav3`, `ggml`), and enforced SPDX validation in `tools/lint_repo.py` and `tools/tests/test_lint_and_audits.py`.
+  - Added `cmake/ktq_binary_ident.cpp.in` and `ktq_add_binary_ident()` in `cmake/KtqOotHelpers.cmake` (with `.git` presence guard, `CMAKE_CONFIGURE_DEPENDS` tracking, token sanitization, and per-target `BINARY_DIR` output) wired into all OOT plugin targets, verified automatically by CI (`Verify ELF .comment binary attribution`) and `tools/tests/test_oot_plugin_lists.py`.
+  - Updated `install.sh` to install `LICENSE`, `NOTICE`, `CONTRIBUTORS.md`, and `LICENSES/` into `RADIANCE_HOME`, and forwarded optional `KTQ_GIT_REV` through `install.sh` and `Dockerfile.build`.
+
+### Performance
+- **Opt-in future-ABI NemoChonk Round 3 and Round 4 RDNA 4 kernels (PR #370, `-DKTQ_BUILD_NEMOCHONK=ON`):**
+  - Added chained RDNA 4 decode and MTP kernels in `plugins/libr4d_nemochonk/` (`r4d_moe_mxfp4_decode.hip`, `r4d_mtp_fused.hip`, `r4d_ple_conv_w4_bf16.hip`, `r4d_sdsa_fused.hip`, `r4d_layernorm_bf16.hip`, `r4d_draft_ids_remap.hip`, fused TP2 `ar_wres_write_read`, 128-WG `v_dot2_f32_bf16` router, 192-WG `gdp_update_rsplit`) and narrow-down `K>=2560` split-K support in `plugins/ktqi/moe.c`, lifting preview TP2 NemoChonk decode to `235.3 tok/s` (`c=8 621.2 tok/s`) at `230 W`. Remains opt-in (`OFF` by default) on stock Radiance `v2.10.1` ahead of `v2.11.0`.
+
+### Verified
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.10.1` SDK (Plugin ABI 51, `gfx1201`):**
+  - `304/304` targets built cleanly, `48/48` host unit and ABI 51 claim tests PASS (`109/109` Python tool tests), `19/19` packaged OOT plugins verified via `readelf -p .comment`, stock `stilldeadcode/radiance:2.10.1` `rad-info --plugins` (`19` OOT plugins loaded, stock retained) and `rad-schemas` (`0` disagree), `chain_scalar_audit_oot.py --check` `1,411` chained kernels (`1,363` keep `s_dcache_inv`, `48` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `2,482` kernels across all `6` pure OOT packaged kernel plugins (`ktqi.so` `1,992`, `libr4d_qwen4moe.so` `410`, `libr4d_museglimmer.so` `28`, `libr4d_bailing.so` `24`, `libr4d_ricursive.so` `20`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`300` kernels, `0` VGPR spills, `0` private scratch), `tools/validate_ci_configs.py` (`26` examples, `3` workflows, `23` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang and GCC host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.10.1` ABI 51):** Full host build, CTest suite, isolated per-plugin matrix, and automated ELF `.comment` check PASS on Codeberg CI.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py`) across all `7` packaged `gfx1201` kernel libraries:** `35` unique ELF objects, `2,974` kernels + `70` functions (`10,008,853/10,008,853` instructions decoded, `100.0%`), **`0` errors, `0` incomplete** (`0` warnings under `--strict` across all `6` pure OOT libraries `ktqi.so`, `libr4d_museglimmer.so`, `libr4d_qwen4moe.so`, `libr4d_qwen4_prefill.so`, `libr4d_bailing.so`, and `libr4d_ricursive.so`; `8` pre-existing `0 VGPR / 2 SGPR (0 B/lane)` review advisories in `libr4d_hy4flash.so`).
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.10.1`):** verified on `radiance-ktq-ktq-2.10.1-r0.6.16-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `19` OOT plugins active, stock retained, `0` schema disagreements, `plugin-manifest.json` validated).
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Added Meta Muse Glimmer 1.0 and 1.5 dense KTQ support (`museglimmer_ktq`, `libr4d_museglimmer`, `ktqquant` `attn_gate`, `ktqi` `post_eps`, TP1/TP2 configs, Issue #371 / PR #372), completed the per-file SPDX copyright audit, `NOTICE` hardening, `lint_repo.py` enforcement, and CMake ELF `.comment` binary attribution (PR #368, PR #369), merged opt-in NemoChonk Round 3 and Round 4 RDNA 4 kernels (PR #370), and verified and packaged `ktq-2.10.1-r0.6.16`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.10.1-r0.6.15...ktq-2.10.1-r0.6.16
+
 ## ktq-2.10.1-r0.6.15 (2026-12-18)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.10.1` (Plugin ABI 51):** Targets unmodified `stilldeadcode/radiance:2.10.1` (Plugin ABI 51 unchanged from `r0.6.14`). Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.

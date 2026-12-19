@@ -57,7 +57,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | **4 -> 3 (WIP)** | **Nemotron-H `74B-A9B`** | Nemotron 3.5 Bolt 74B-A9B (Mamba-2 + Latent MoE + LiLiCorr + RADIO) | `nemotronh_ktq`, `ktqi` |
 | **4 (WIP)** | **Qwen 4 Exp / Dense** | Qwen3.8-Flash-Next (`qwen4exp`), Qwen 4 dense (`qwen4`) | `qwen4_ktq`, `libr4d_qwen4moe`, `ktqi` |
 | **4 (WIP)** | **DeepSeek-V4.1-Flash** | DeepSeek-V4.1-Flash KTQ + GGUF Engram + `mxfp4` DSpark (TP8) | `deepseek41_ktq`, `ktqi` |
-| **4 (WIP)** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `ktqi` |
+| **4 (WIP)** | **Meta Muse Glimmer 1.0 / 1.5 30B** | Muse Glimmer 1.5 / 1.0 30B dense KTQ, BF16 vision tower, DFlash2 / DFlash1 | `museglimmer_ktq`, `libr4d_museglimmer`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Embed / Rerank** | Nemotron-3.5-Embed and Rerank 1B/8B (`mistral3`, TP1, BF16 Pixtral) | `nemotron35_embed_ktq`, `ktqi` |
 | **4 (WIP)** | **Nemotron-3.5 Decision 8B** | Nemotron-3.5-Decision-8B (`ministral3`, TP1, bidirectional single-pass logits + `/v1/systemone` proxy) | `nemotron35_decision_ktq`, `ktqi` |
 | **4 (WIP)** | **NemoChonk-Nano `95B-A7B`** | NemoChonk-Nano-95B-A7B hybrid KTQ-v1 + MXFP4 + coupled 2-bit MTP (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`) | `nemochonk_ktq`, `libr4d_nemochonk`, `ktqi` |
@@ -74,6 +74,7 @@ Models follow a 4-tier maturity policy toward `r1.0.0` (see [CONTRIBUTING.md](CO
 | [`kernels/libr4d_bailing.so`](plugins/libr4d_bailing/README.md) | Ling / Bailing delta kernel plugin (chained `router_sigmoid_group_topk_scatter`; stock `libr4d` provides MLA expand on `v2.10.1`) | Tier 2 |
 | [`kernels/libr4d_ricursive.so`](plugins/libr4d_ricursive/README.md) | Ripple-65B delta kernels (`gqa10` paged/SWA attention, 4-tap DFlash2 conv, `valres_lerp`, chained SwiGLU) | Tier 3 |
 | [`kernels/libr4d_hy4flash.so`](plugins/libr4d_hy4flash/README.md) | Hy4-flash delta kernels (16-head/i8 DSA, i8 latent KV, QSA select, AR iHC junctions) | Tier 3 |
+| [`kernels/libr4d_museglimmer.so`](plugins/libr4d_museglimmer/README.md) | Muse Glimmer RDNA 4 delta kernels (chained QK-norm/RoPE/KV, sigmoid gate, sandwich norms, TP2 AR-sandwich) | Tier 4 |
 | `kernels/libr4d_nemochonk.so` | NemoChonk-Nano RDNA 4 delta kernels (opt-in `-DKTQ_BUILD_NEMOCHONK=ON`: F32 WMMA, sparse MQA `h256`, fused GDP, wide-resid, sigmoid router) | Tier 4 |
 | [`quantizers/ktqquant.so`](plugins/ktquant/README.md) | `rad-convert` KTQ importer, codebook stamp validator, and conversion recipes | Tier 1 |
 | [`architectures/qwen4_ktq.so`](plugins/qwen4_ktq/README.md) | Qwen 4 MoE (`qwen4moe`), Exp (`qwen4exp`), and dense (`qwen4`) architecture plugin | Tier 1 / 4 |
