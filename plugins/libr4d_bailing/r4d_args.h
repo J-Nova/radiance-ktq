@@ -41,10 +41,6 @@ static inline double r4d_getf(const RadArgs* a, const char* k, double dflt) {
     return dflt;
 }
 
-static inline const char* r4d_pgets(const RadParam* p, int n_p, const char* k) {
-    return rad_param_gets(p, n_p, k, nullptr);
-}
-
 /* Optional operand access. */
 static inline const RadTensor* r4d_opt(const RadArgs* a, int i) { return rad_arg_in(a, i); }
 
