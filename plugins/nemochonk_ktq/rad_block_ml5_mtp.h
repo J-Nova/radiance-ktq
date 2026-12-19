@@ -64,6 +64,7 @@ struct Ml5Mtp {
         uint32_t    head_dtype = RAD_BF16;
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
+        int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 4 = TP1/2/4) */
     };
     static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
     static constexpr int64_t kCoupleR = 8;
@@ -87,8 +88,9 @@ struct Ml5Mtp {
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0, w_draft_ids = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_eh_fused = 0, op_join_fused = 0;
-    rad_op op_eh_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
-    int64_t eh_ar_max_rows = 0;
+    rad_op op_eh_ar_fused = 0, op_x0_ar = 0, op_x0_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
+    int64_t eh_ar_max_rows = 0, x0_ar_max_rows = 0;
+    bool    eh_sharded = false;
     rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
     static bool want_mtp_fuse() {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_FUSE");
@@ -97,6 +99,14 @@ struct Ml5Mtp {
     static bool want_mtp_ar_fuse() {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_AR_FUSE");
         return !(e && e[0] == '0' && !e[1]);
+    }
+    /* Opt-in column-sharded mtp.eh_proj ([3072, 6144] -> [3072, 6144/world]/rank, saving 9 MiB/card
+     * VRAM on TP2). Default off: splitting W_left@enorm(e) + W_right@hnorm(h) across a BF16
+     * all_reduce instead of F32 GEMM accumulation drops TP2 pos0 acceptance by ~3-4% while the
+     * extra x0 all-reduce offsets the GEMM savings. Enable with RADIANCE_NEMO_MTP_SHARD_EH=1. */
+    static bool want_mtp_shard_eh() {
+        const char* e = std::getenv("RADIANCE_NEMO_MTP_SHARD_EH");
+        return e && e[0] == '1' && !e[1];
     }
     bool can_fuse_ar_join(RadBuilder* b, const Geom& geom) const {
         return want_mtp_fuse() && want_mtp_ar_fuse() &&
@@ -240,11 +250,24 @@ struct Ml5Mtp {
                 if (!op_eh_q) return RAD_E_INVAL;
             }
         }
-        RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
-                                    { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        eh_sharded = want_mtp_shard_eh() && g.world > 1 && eh_act.q8_fed &&
+                     ((2 * E) % g.world == 0) && (((2 * E) / g.world) % eh_act.g8 == 0);
+        if (eh_sharded) {
+            const int64_t eh_k = (2 * E) / g.world;
+            eh_lin.a_full_k = 2 * E;
+            eh_lin.a_col_off = (int64_t)g.rank * eh_k;
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, eh_k, RAD_SHARD_COL, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        } else {
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        }
         op_eh_fused = 0;
         op_eh_ar_fused = 0;
+        op_x0_ar = 0;
+        op_x0_ar_fused = 0;
         eh_ar_max_rows = 0;
+        x0_ar_max_rows = 0;
         if (want_mtp_fuse() && E == 3072 && eh_act.q8_fed && eh_act.q8_rot && !eh_lin.reads_x &&
             eh_act.q8 && eh_act.s8 && (eh_act.g8 == 128 || eh_act.g8 == 256) &&
             rad_op_declared(b, "mtp_enorm_hnorm_had_quant_i8g")) {
@@ -267,11 +290,36 @@ struct Ml5Mtp {
                                                    RAD_RANGE("M", 1, cap), RAD_INT("n", E),
                                                    RAD_INT("group", eh_act.g8),
                                                    RAD_F64("eps", g.eps),
-                                                   RAD_STR("dtype", "bf16")),
+                                                   RAD_STR("dtype", "bf16"),
+                                                   RAD_INT("shard_rank", eh_sharded ? g.rank : -1)),
                                         RAD_WEIGHTS(en, hn));
             if (h && rad_op_resolved(b, h)) {
                 op_eh_ar_fused = rw(b, h, { embedding, hidden }, { eh_act.q8, eh_act.s8 });
                 eh_ar_max_rows = cap;
+            }
+        }
+        if (eh_sharded) {
+            op_x0_ar = decl_all_reduce(b, g, x0);
+            if (!op_x0_ar) return RAD_E_INVAL;
+            if (want_mtp_fuse() && want_mtp_ar_fuse() && g.world == 2 && E == 3072 &&
+                w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&
+                (w.act.g8 == 128 || w.act.g8 == 256) &&
+                rad_op_declared(b, "mtp_ar_x0_rmsnorm_had_quant_i8g")) {
+                const int64_t cap = std::min<int64_t>(T, 64);
+                const rad_op h = RAD_OP_OPT(b, "mtp_ar_x0_rmsnorm_had_quant_i8g",
+                                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                       RAD_RANGE("M", 1, cap), RAD_INT("n", E),
+                                                       RAD_INT("group", w.act.g8),
+                                                       RAD_F64("eps", g.eps),
+                                                       RAD_STR("dtype", "bf16")),
+                                            RAD_WEIGHTS(an));
+                if (h && rad_op_resolved(b, h)) {
+                    if (w.act.x)
+                        op_x0_ar_fused = rw(b, h, { x0 }, { x0, w.act.q8, w.act.s8, w.act.x });
+                    else
+                        op_x0_ar_fused = rw(b, h, { x0 }, { x0, w.act.q8, w.act.s8 });
+                    x0_ar_max_rows = cap;
+                }
             }
         }
         return attn_nq.declare(b, g, an, x0, w.act, E);
@@ -332,7 +380,7 @@ struct Ml5Mtp {
      * (fused add_rmsnorm directly into `hidden` when available, eliminating the tmp/out/copy
      * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
      * mtp.draft_head.weight is present), and the drafter's declaration. */
-    int declare_head(RadBuilder* b) {
+    int declare_head(RadBuilder* b, bool reduce_rout = false) {
         const int64_t T = g.max_tok;
         op_add_norm = 0;
         op_final = 0;
@@ -419,7 +467,8 @@ struct Ml5Mtp {
                                                        RAD_INT("n", E),
                                                        RAD_INT("group", DraftHeadQ2::W2_GROUP),
                                                        RAD_F64("eps", g.eps),
-                                                       RAD_STR("dtype", "bf16")),
+                                                       RAD_STR("dtype", "bf16"),
+                                                       RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
                                             RAD_WEIGHTS(norm));
                 if (h && rad_op_resolved(b, h)) {
                     op_head_ar_fused = rw(b, h, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
@@ -455,8 +504,10 @@ struct Ml5Mtp {
                 }
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
-            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) &&
-                                     !(shortlist_rows > 0 && g.world > 2);
+            const bool parts_ok = (shortlist_rows == 0) ||
+                                  (w.draft_vocab_parts >= g.world &&
+                                   (w.draft_vocab_parts % g.world) == 0);
+            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
             if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
@@ -652,7 +703,14 @@ struct Ml5Mtp {
             }
         }
         eh_lin.step(c, eh_act, x0, T);
-        attn_nq.step(c, T, an, x0, w.act);
+        if (op_x0_ar_fused && T <= x0_ar_max_rows) {
+            RAD_ISSUE_N(c, op_x0_ar_fused, T, brows(x0, T), RAD_W(an),
+                        brows(w.act.q8, T), brows(w.act.s8, T),
+                        w.act.x ? brows(w.act.x, T) : RAD_NONE);
+        } else {
+            if (op_x0_ar) RAD_ISSUE_N(c, op_x0_ar, T * E, brows(x0, T), RAD_NONE);
+            attn_nq.step(c, T, an, x0, w.act);
+        }
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;

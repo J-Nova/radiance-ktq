@@ -258,7 +258,7 @@ void sdsa_idx_k_store_gate_kernel(
             d[k] = v[k] - mean;
             vv = fmaf(d[k], d[k], vv);
         }
-        const float inv_std = rsqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + eps);
+        const float inv_std = 1.0f / sqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + eps);
 
         /* Exact bit-parity with layernorm(-> bf16) followed by dsa_quant(bf16 -> e4m3). */
         float qv[4];
@@ -353,7 +353,7 @@ void layernorm_had_quant_i8g_n3072_kernel(
     float vtot = 0.0f;
 #pragma unroll
     for (int q = 0; q < kLnHqWaves; ++q) vtot += s_sum[q];
-    const float inv = rsqrtf(vtot * (1.0f / 3072.0f) + eps);
+    const float inv = 1.0f / sqrtf(vtot * (1.0f / 3072.0f) + eps);
 
     uint16_t ob[8];
 #pragma unroll
@@ -381,7 +381,7 @@ void layernorm_had_quant_i8g_n3072_kernel(
     if constexpr (SUB == 2) mx = s_wave_max_f(mx);
     else                    mx = s_halfwave_max_f(mx);
     const float sc   = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
-    const float qinv = 1.0f / sc;
+    const float qinv = __fdiv_rn(1.0f, sc);
     if constexpr (SUB == 2) {
         if (lane == 0) s8[(long)row * sc_ld + wave] = sc;
     } else {

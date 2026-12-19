@@ -24,21 +24,21 @@
 #     --config /config/radiance.yaml
 #
 # Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
-#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
-#   - VRAM activation arena: 2.06 GiB/card (max-num-batched-tokens: 4096)
-#   - VRAM KV cache (fp8): 5.62 GiB/card (976,544 tokens total, 1.5x 640K sessions)
-#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (batch 2048 -> 1,109,824 KV tokens).
+#   - VRAM weights: 23.37 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 1.26 GiB/card (max-num-batched-tokens: 4096)
+#   - VRAM KV cache (fp8): 6.40 GiB/card (1,117,408 tokens total, 1.7x 640K sessions)
+#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (also batch 4096 -> 1,117,408 KV tokens).
 #   - Host RAM total RSS: ~11.2 GiB (~9.2 GiB pinned for 2x 3.86 GiB embed + vision + staging)
 #
-# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat):
-#   - Combined b=1 decode: 235.3 tok/s (JSON 273.9, File Edit 264.5, Math 260.5, Summ 255.1, Code 239.1)
-#   - Update p50 / p99: 10.6 ms / 13.0 ms, TTFT p50: 54 ms
-#   - Concurrency c=1..8 (48/48 OK): c=1 223.9 (248.0 per-req) | c=2 332.1 | c=4 463.3 | c=8 621.2 tok/s
-#   - Cold-cache prefill: 8,296 (2K) / 8,889 (8K) / 8,684 (16K) / 8,388 (32K) / 7,862 (64K) tok/s
-#   - Standardized ladder: 8,525 (2K) / 9,101 (4K) / 9,035 (8K) / 8,715 (16K) / 8,195 (32K) / 7,185 (64K) / 5,571 (128K)
-#   - Non-repetitive needles: 155.4K hit in 27.8s (5,596 eff tok/s), 533.5K hit in 187.9s (2,839 eff tok/s)
-#   - KLD eval160_v2 (256,252 tok, fp8 KV): batch=4096 mean 0.025875 (med 0.002388, Top-1 95.75%, PPL 5.1021);
-#     batch=16 decode path mean 0.025767 (med 0.002377, Top-1 95.78%, PPL 5.0841)
+# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat, tp-wire=exact, KTQI_MOE_H_A8=1):
+#   - Combined b=1 decode: 242.3 tok/s (JSON 274.3, File Edit 270.4, Math 267.7, Summ 260.4, Code 252.7)
+#   - Update p50 / p99: 10.2 ms / 12.5 ms, best decode step: 9.71 ms, TTFT p50: 53 ms
+#   - Concurrency c=1..8 (48/48 OK): c=1 232.5 (255.0 per-req) | c=2 344.2 | c=4 491.0 | c=8 627.3 tok/s
+#   - Cold-cache prefill: 8,052 (2K) / 8,405 (8K) / 8,245 (16K) / 7,920 (32K) / 7,415 (64K) tok/s
+#   - Standardized ladder: 8,856 (4K) / 8,659 (8K) / 8,293 (16K) / 7,906 (32K) / 7,236 (64K) / 5,780 (128K)
+#   - Non-repetitive needles (batch=4096): 203.8K hit in 41.8s (4,870 eff tok/s), 955.5K hit in 519.9s (1,838 eff tok/s)
+#   - KLD eval160_v2 (256,252 tok, fp8 KV, tp-wire=exact): batch=4096 mean 0.025816 (med 0.002379, p99 0.4141, Top-1 95.77%, PPL 5.1042);
+#     batch=16 decode path mean 0.026047 (med 0.002391, p99 0.4223, Top-1 95.70%, PPL 5.0889, x1.0007 vs BF16 ref)
 
 server:
   host: "127.0.0.1"
@@ -50,7 +50,7 @@ models:
     model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8

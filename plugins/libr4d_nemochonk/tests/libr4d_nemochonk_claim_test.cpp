@@ -68,8 +68,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 25, "rad_kernel_schema_count == 25");
-    check(kc_fn && kc_fn() == 40, "rad_kernel_count == 40");
+    check(sc_fn && sc_fn() == 27, "rad_kernel_schema_count == 27");
+    check(kc_fn && kc_fn() == 43, "rad_kernel_count == 43");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -86,7 +86,7 @@ void test_claims(const std::string& so) {
             check(conc_fn(i) == 1, "kernel concurrent == 1");
             const int expect_chain = (i >= 4) ? 2 : 0;
             check(chn_fn(i) == expect_chain, "rad_kernel_chain contract matches");
-            const int expect_coll = (i == 13 || (i >= 18 && i <= 23) || (i >= 35 && i <= 39)) ? 1 : 0;
+            const int expect_coll = (i == 13 || (i >= 18 && i <= 23) || (i >= 35 && i <= 42)) ? 1 : 0;
             check(coll_fn(i) == expect_coll, "rad_kernel_collective contract matches");
         }
         check(ka_fn(-1) == nullptr && ka_fn(kc_fn()) == nullptr, "kernel out-of-range nullptr");
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (25 schemas, 40 kernels, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (27 schemas, 43 kernels, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

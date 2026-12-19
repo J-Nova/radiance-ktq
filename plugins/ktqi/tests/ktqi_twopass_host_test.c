@@ -2266,8 +2266,20 @@ static void test_issue_257_opts_ksplit_validation(void) {
             memset(&an, 0, sizeof an);
             an.p = p_narrow; an.n_p = 8;
             const int64_t s_narrow = rdn->scratch(&an);
-            const int64_t min_ks = KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
-            check(s_narrow >= min_ks, "T: narrow-N down (N=1024, K=1536) reserves K-split scratch");
+            const int64_t min_dot = KTQI_MOE_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
+            const int64_t min_f16 = KTQI_MOE_F16_KS_PART_BYTES(1, KTQI_MOE_KS_MAX_WGS);
+            check(s_narrow >= min_dot && s_narrow < min_f16,
+                  "T: narrow-N down (N=1024, K=1536, n_expert=512) reserves DOT K-split scratch without F16 over-reservation");
+            RadParam p_narrow_f16[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 1024), RAD_INT("K", 1536),
+                RAD_INT("n_expert", 128), RAD_INT("top_k", 8), RAD_STR("dtype", "4"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs an_f16;
+            memset(&an_f16, 0, sizeof an_f16);
+            an_f16.p = p_narrow_f16; an_f16.n_p = 8;
+            check(rdn->scratch(&an_f16) >= min_f16,
+                  "T: narrow-N down (N=1024, K=1536, n_expert=128) reserves F16 K-split scratch");
         }
     }
 

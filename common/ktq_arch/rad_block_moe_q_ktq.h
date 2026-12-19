@@ -538,7 +538,9 @@ struct MoeQKTQ {
     /* `relu2_clamped_quant_fp8` (libr4d_nemochonk), fusing ungated clamped ReLU^2 + per-32 UE8M0
      * E4M3 FP8 quantization for MXFP4 experts (eliminates intermediate BF16 round-trip). */
     rad_op  op_exp_relu2_fp8 = 0;
-    /* Persistent chained MXFP4 direct-dot decode kernels (libr4d_nemochonk, M <= 8). */
+    /* Persistent chained MXFP4 direct-dot decode kernels (libr4d_nemochonk).
+     * Empirical RDNA 4 crossover: direct-dot wins at M <= 8..12 (rows*top_k <= 128, c=1..2),
+     * while WMMA tensor cores win at M >= 16 (c=4/c=8). Override via RADIANCE_NEMO_MX_MAX_ACT. */
     rad_op  op_mx_up_relu2 = 0;
     rad_op  op_mx_down = 0;
     int64_t mx_decode_max_rows = 0;
@@ -546,13 +548,21 @@ struct MoeQKTQ {
         const char* e = std::getenv("RADIANCE_NEMO_MXFP4_DECODE");
         return !(e && e[0] == '0' && !e[1]);
     }
+    static int64_t mx_max_act_rows() {
+        const char* e = std::getenv("RADIANCE_NEMO_MX_MAX_ACT");
+        if (e && *e) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v >= 1 && v <= 320) return (int64_t)v;
+        }
+        return 128;
+    }
     bool use_mx_up_relu2(int64_t rows) const {
         return op_mx_up_relu2 != 0 && rows >= 1 && rows <= mx_decode_max_rows &&
-               rows * c.top_k <= 128 && !c.calib;
+               rows * c.top_k <= mx_max_act_rows() && !c.calib;
     }
     bool use_mx_down(int64_t rows) const {
         return op_mx_down != 0 && rows >= 1 && rows <= mx_decode_max_rows &&
-               rows * c.top_k <= 128 && !c.calib;
+               rows * c.top_k <= mx_max_act_rows() && !c.calib;
     }
     /* The rotated re-quantisation of the block input, declared only when `expert_rot` is set and
      * the caller does not already write `w.hr`. */
@@ -1767,7 +1777,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     const int  sh_row = ep ? RAD_SHARD_NONE : RAD_SHARD_ROW;
     const int  sh_col = ep ? RAD_SHARD_NONE : RAD_SHARD_COL;
-    const int  n_parts = ep ? 0 : (int)gu;
+    const int  n_parts = (ep || c.ungated) ? 0 : (int)gu;
     /* The scale grid: one per 128x128 tile for E4M3, one per row per 128 of K for 4-bit (per 32
      * for MXFP4). `sdiv` is how many weight rows or columns one scale covers along the split
      * dimension. */
@@ -2144,8 +2154,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
 
-    /* Persistent chained MXFP4 decode kernels (M <= 8, single uniform cohort, ungated clamped
-     * ReLU^2, per-32 UE8M0 MXFP8). Stock op_gu/op_dn stay declared for prefill (M > 8) and layout. */
+    /* Persistent chained MXFP4 decode kernels (M <= 32, T <= 320, single uniform cohort, ungated
+     * clamped ReLU^2, per-32 UE8M0 MXFP8). Stock op_gu/op_dn stay declared for prefill (M > 32). */
     op_mx_up_relu2 = 0;
     op_mx_down = 0;
     mx_decode_max_rows = 0;
@@ -2157,7 +2167,8 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         down_eff.q && down_eff.s && g.n_embd >= 128 && g.n_embd <= 1024 && (g.n_embd % 128) == 0 &&
         (wq[0] % 128) == 0) {
         const Cohort& co = cohorts[0];
-        const int64_t cap = std::min<int64_t>(c.rows, 8);
+        const int64_t k_max_m = g.n_embd <= 768 ? 32 : 16;
+        const int64_t cap = std::min<int64_t>(c.rows, std::min<int64_t>(k_max_m, 320 / std::max<int64_t>(1, c.top_k)));
         if (rad_op_declared(b, "moe_mxfp4_up_relu2_fp8")) {
             const std::vector<rad_weight> tab_up = tables(co, w_gu, w_gus);
             const RadParam pup[] = {
