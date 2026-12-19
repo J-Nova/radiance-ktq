@@ -9,6 +9,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 
 ## Code and Review Contributors
 
+- **[@C_Tamas](https://codeberg.org/C_Tamas)**: Authored RDNA 4 `verify_had_rows`, `dsp8_merge`, and `proposal_wave` kernels (upstream `StillDeadcode/radiance` PR #1455 and #1456) ported into `libr4d_nemochonk` (PR #385).
 - **[@eddie168](https://codeberg.org/eddie168)**: Opt-in f32 Qwen 4 MoE router kernels (`r4d_router_f32.hip`: `router_topk_f32`, `router_topk_scatter_f32`, `router_gemm_topk_scatter_f32`, level-2 chained) and `f32-router` plugin option (PR #330), plus opt-in FP32 HyperConn residual stream kernels (`hc_enter_f32`, `hc_read_f32`, `hc_write_f32`, `ple_gate_f32`, `add_f32_bf16`, `gather_rows_f32`) and `f32-residual` option in `qwen4_ktq` and `libr4d_qwen4moe` (PR #331).
 - **[@Nunze](https://codeberg.org/Nunze)**: DeepSeek-V4.1-Flash KTQ architecture plugin (`deepseek41_ktq.so`, 4-class `_mod4` ETP, mixed GGUF + KTQ, native `mxfp4a8` DSpark, ABI 50 `#999`/`#1000` parity, PR #238), `ktqi` 4-class `_mod4` expert-tensor-parallel MoE ops (`KTQI_MOE_IFACE_VERSION = 7`), zero-spill kernarg `planes_of`, `RateFrac` JOIN 3-load path, and `gfx1201` performance improvements (PR #217 / #228).
 - **[@rkcth](https://codeberg.org/rkcth)**: `ktqi` RDNA 4 MoE decode and prefill optimizations (PR #167: fused decode `rotate128` via double-buffered XOR-swizzled LDS, 16 KiB LDS 8-waves/SIMD occupancy, sparse F16 WMMA with deterministic K-split, zero-`ds_bpermute` `moe_i8_pass`, and bit-exact trellis load reductions), Ripple-65B / DFlash2 fixes and `libr4d_ricursive` RDNA 4 fusions (PRs #3, #58), multi-architecture hardening patches (PRs #121, #122, #124, #125, #126), and Qwen 4 DFlash2 review catches (`34a576e`).
@@ -18,6 +19,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 
 - **[@aex90832](https://codeberg.org/aex90832)**: `ERNIE-5.5-Flash` (`ernie55`) `dsa_query` band collision report and cross-release reproduction matrix against `libr4d_hy4flash` (Issue #244).
 - **[@corndog2000](https://codeberg.org/corndog2000)**: Stock `stilldeadcode/radiance:2.4.1` schema-compatibility and `Dockerfile.overlay` build reports (Issues #1, #2).
+- **[GlowsourceAI](https://huggingface.co/GlowsourceAI)**: Reported the TP2 non-P2P startup failure (`enable_peer: invalid device ordinal`) on Hugging Face, leading to the `RAD_FACT_P2P` host-mailbox `_host` AR twin fix across `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389).
 - **[@krisf](https://codeberg.org/krisf)**: Hy4-flash X-07 `i8` latent KV cache ABI 46 row-sizing report and diagnosis (Issue #4).
 
 ## Upstream and Ecosystem Foundations
