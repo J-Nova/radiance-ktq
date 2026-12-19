@@ -18,6 +18,10 @@ This plugin provides KTQ (`mad` codebook) support for the Meta Muse Glimmer 1.0 
 - **Complete BF16 vision tower:** Keeps the full 50-layer BF16 InternViT-shaped vision tower (`rad_block_museglimmer_vision_ktq.h`). Supports Muse Glimmer 1.5 `use_ij_pos_encoding=true` and `video_compression_ratio=4` using stock `pixtral_merge` and `pool_cols` ops (2x2 spatial average pooling in f32, zero extra kernel ops). Handles both per-pass `RAD_MM_IMAGE` / `RAD_MM_VIDEO` masks and legacy combined-mask image passes.
 - **Speculation and chat format:** Supports Muse Glimmer 1.5's official DFlash-2 drafter (`DFlash2DraftModel` via `rad_block_dflash2_ktq.h`, `target_layer_ids=[1, 13, 25, 37, 49]`, `--draft-tree` 16-node tree verify, row-sharded rotated int8 `dflash.fc.weight`, raw embed input, unscaled draft logits) and DFlash-1 fallback for 1.0 compatibility. Exposes the Muse ATEM chat format (`rad_museglimmer_chat_ktq.h`), populating `commentary_open` when built against a Radiance SDK that carries it.
 
+## Known Issues
+
+- **Muse Glimmer 1.5 chat-template and multi-channel framing in stock Radiance `v2.11.0`:** Stock Radiance `v2.11.0` uses Muse Glimmer 1.0 channel framing (`to=self` / `to=user`) in core `chatparse.cpp`. Muse Glimmer 1.5 multi-recipient channels (`to=commentary<|message|>`, parallel `to=<tool><|message|>` boundaries) and quoted `<atem:function_calls>` inside `to=self` can leak channel headers or reasoning into `content` until upstream core support merges. Because the chat parser and Jinja engine live in the core `radiance` binary, an OOT plugin cannot override them. Track upstream fixes in [StillDeadcode/radiance#1433](https://codeberg.org/StillDeadcode/radiance/pulls/1433) (Muse Glimmer 1.5 template and channel parsing) and [StillDeadcode/radiance#1473](https://codeberg.org/StillDeadcode/radiance/issues/1473) (quoted ATEM calls inside `to=self`).
+
 ## Upstream Reference
 
 `museglimmer_ktq.cpp`, `rad_block_museglimmer_vision_ktq.h`, and `rad_museglimmer_chat_ktq.h` derive from upstream Radiance `arch/museglimmer` (`v2.10.1` / `v2.11.0`). Port upstream `arch/museglimmer` fixes into `plugins/museglimmer_ktq/` on ABI updates.

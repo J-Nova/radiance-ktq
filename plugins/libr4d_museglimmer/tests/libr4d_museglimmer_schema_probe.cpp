@@ -26,8 +26,15 @@ int r4d_rad_muse_attn_qrow_tree_gqa16_bf16(const RadArgs*, RadStream) { return R
 int r4d_rad_muse_attn_qrow_tree_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_qrow_tree_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_qrow_tree_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa16_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa16_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa8_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_attn_paged_gqa8_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gqa4w_bf16(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_attn_paged_gqa4w_i8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+
+int r4d_rad_muse_logit_softcap(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_muse_logits_gemm_softcap(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 int r4d_rad_muse_ar_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_muse_ar_host_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
