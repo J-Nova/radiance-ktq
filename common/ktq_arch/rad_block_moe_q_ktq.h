@@ -2205,7 +2205,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
 
-    /* Persistent chained MXFP4 decode kernels (M <= 32, T <= 320, single uniform cohort, ungated
+    /* Persistent chained MXFP4 decode kernels (M <= 32, T <= 1024, single uniform cohort, ungated
      * clamped ReLU^2, per-32 UE8M0 MXFP8). Stock op_gu/op_dn stay declared for prefill (M > 32). */
     op_mx_up_relu2 = 0;
     op_mx_down = 0;
@@ -2219,7 +2219,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         (wq[0] % 128) == 0) {
         const Cohort& co = cohorts[0];
         const int64_t k_max_m = g.n_embd <= 768 ? 32 : 16;
-        const int64_t cap = std::min<int64_t>(c.rows, std::min<int64_t>(k_max_m, 320 / std::max<int64_t>(1, c.top_k)));
+        int64_t max_slots = 1024;
+        if (const char* es = std::getenv("RADIANCE_NEMO_MX_MAX_SLOTS")) {
+            const long long v = std::atoll(es);
+            if (v >= 32 && v <= 4096) max_slots = (int64_t)v;
+        }
+        const int64_t cap = std::min<int64_t>(
+            c.rows, std::min<int64_t>(k_max_m, max_slots / std::max<int64_t>(1, c.top_k)));
         if (rad_op_declared(b, "moe_mxfp4_up_relu2_fp8")) {
             const std::vector<rad_weight> tab_up = tables(co, w_gu, w_gus);
             const RadParam pup[] = {

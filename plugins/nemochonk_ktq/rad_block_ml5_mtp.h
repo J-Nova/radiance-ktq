@@ -72,7 +72,8 @@ struct Ml5Mtp {
     rad_op op_eh_ar_fused = 0, op_x0_ar = 0, op_x0_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
     int64_t eh_ar_max_rows = 0, x0_ar_max_rows = 0;
     bool    eh_sharded = false;
-    rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
+    bool    need_ffn_x = true;
+    rad_op op_resid = 0, op_sel_x = 0, op_sel_b = 0;
     static bool want_mtp_fuse() {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_FUSE");
         return !(e && e[0] == '0' && !e[1]);
@@ -308,22 +309,36 @@ struct Ml5Mtp {
 
     /* Between the attention (which wrote `w.branch`) and the MoE: r1 = x0 + attention; on a
      * history pass the proposal rows of x0 and r1 gathered to the front; the two MoE inputs. */
-    int declare_join(RadBuilder* b) {
+    int declare_join(RadBuilder* b, bool want_ffn_x = true) {
         const int64_t T = g.max_tok;
-        op_resid = add(b, T, x0, w.branch, r1);
-        op_sel_x = select(b, x0);
-        op_back_x = cast_op(b, T, E, "bf16", "bf16", tmp, x0);
-        op_sel_r = select(b, r1);
-        op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
-        if (!op_resid || !op_sel_x || !op_back_x || !op_sel_r || !op_back_r) return RAD_E_INVAL;
+        need_ffn_x = want_ffn_x;
+        op_sel_x = select(b, x0, tmp);
+        op_sel_b = select(b, w.branch, r1);
+        op_resid = rw(b, RAD_OP(b, "add",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                           RAD_STR("dtype", "bf16")),
+                                RAD_NOWEIGHTS),
+                      { x0, tmp, w.branch, r1 }, { r1 });
+        if (!op_resid || !op_sel_x || !op_sel_b) return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
         RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
+        RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp)));
         op_join_fused = 0;
         op_join_ar_fused = 0;
         if (want_mtp_fuse() && E == 3072 && !g.w_bf16 &&
             w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&
             w.route.q8_fed && w.route.q8_rot && w.route.q8 && w.route.s8 &&
             w.act.g8 == w.route.g8 && (w.act.g8 == 128 || w.act.g8 == 256)) {
+            rad_buf wrs[7];
+            int nwrs = 0;
+            wrs[nwrs++] = r1;
+            wrs[nwrs++] = w.act.q8;
+            wrs[nwrs++] = w.act.s8;
+            if (need_ffn_x && w.act.x) wrs[nwrs++] = w.act.x;
+            wrs[nwrs++] = w.route.q8;
+            wrs[nwrs++] = w.route.s8;
+            if (w.route.x) wrs[nwrs++] = w.route.x;
+            const rad_buf rds[3] = { x0, tmp, w.branch };
             if (want_mtp_ar_fuse() && g.world == 2 && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_dual_norm_had_quant_i8g",
@@ -335,9 +350,9 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    op_join_ar_fused = rw(b, h, { x0, w.branch },
-                                          { r1, w.act.q8, w.act.s8, w.act.x,
-                                            w.route.q8, w.route.s8, w.route.x });
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_ar_fused = h;
                 }
             }
             if (!op_join_ar_fused && rad_op_declared(b, "mtp_join_dual_norm_had_quant_i8g")) {
@@ -348,9 +363,9 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    op_join_fused = rw(b, h, { x0, w.branch },
-                                       { r1, w.act.q8, w.act.s8, w.act.x,
-                                         w.route.q8, w.route.s8, w.route.x });
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_fused = h;
                 }
             }
         }
@@ -702,20 +717,46 @@ struct Ml5Mtp {
                 ? praw(batch->draft_out_ids, RAD_I32, L) : RAD_NONE;
             RAD_ISSUE_N(c, join_op, L, brows(x0, T), brows(w.branch, T), ids,
                         RAD_W(fn), RAD_W(sn), brows(r1, L),
-                        brows(w.act.q8, L), brows(w.act.s8, L), brows(w.act.x, L),
+                        brows(w.act.q8, L), brows(w.act.s8, L),
+                        (need_ffn_x && w.act.x) ? brows(w.act.x, L) : RAD_NONE,
                         brows(w.route.q8, L), brows(w.route.s8, L), brows(w.route.x, L));
             return;
         }
-        RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
         if (batch->draft_pass < 0) {
             const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
             RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
-            RAD_ISSUE_N(c, op_back_x, L, brows(tmp, L), brows(x0, L));
-            RAD_ISSUE_N(c, op_sel_r, L, RAD_B(r1), ids, brows(tmp, L));
-            RAD_ISSUE_N(c, op_back_r, L, brows(tmp, L), brows(r1, L));
+            RAD_ISSUE_N(c, op_sel_b, L, RAD_B(w.branch), ids, brows(r1, L));
+            RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(r1, L), brows(r1, L));
+            ffn_nq.step(c, L, fn, r1, w.act);
+            route_nq.step(c, L, sn, tmp, w.route);
+            return;
         }
+        RAD_ISSUE_N(c, op_resid, L, brows(x0, L), brows(w.branch, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
         route_nq.step(c, L, sn, x0, w.route);
+    }
+    /* History-pass join when SDSA already pruned its output down to L rows in w.branch[0..L-1]. */
+    void step_join_pruned(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = head_rows(batch);
+        const rad_op join_op = op_join_ar_fused ? op_join_ar_fused : op_join_fused;
+        const bool tail1_slice = join_op && L == 1 && batch->n_seq == 1;
+        if (!tail1_slice) {
+            RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), praw(batch->draft_out_ids, RAD_I32, L),
+                        brows(tmp, L));
+        }
+        if (join_op) {
+            const RadOperand x_opd = tail1_slice ? brow_slice(x0, T - 1, 1, E) : brows(tmp, L);
+            RAD_ISSUE_N(c, join_op, L, x_opd, brows(w.branch, L), RAD_NONE,
+                        RAD_W(fn), RAD_W(sn), brows(r1, L),
+                        brows(w.act.q8, L), brows(w.act.s8, L),
+                        (need_ffn_x && w.act.x) ? brows(w.act.x, L) : RAD_NONE,
+                        brows(w.route.q8, L), brows(w.route.s8, L), brows(w.route.x, L));
+            return;
+        }
+        RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(w.branch, L), brows(r1, L));
+        ffn_nq.step(c, L, fn, r1, w.act);
+        route_nq.step(c, L, sn, tmp, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         const int r = batch->draft_pass;
@@ -806,12 +847,12 @@ private:
                             RAD_NOWEIGHTS),
                   { a, c }, { o });
     }
-    rad_op select(RadBuilder* b, rad_buf src) const {
+    rad_op select(RadBuilder* b, rad_buf src, rad_buf dst) const {
         return rw(b, RAD_OP(b, "gather_rows",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                  { src }, { tmp });
+                  { src }, { dst });
     }
 };
 
