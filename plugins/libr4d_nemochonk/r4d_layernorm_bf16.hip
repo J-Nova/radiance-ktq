@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_layernorm_bf16.hip -- Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
+/* r4d_layernorm_bf16.hip: Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
  * indexer norms (`q_input_norm`, `k_norm`, n=128) and general short-batch LayerNorm.
  *
- * Eliminates all 18+ unchained libgeneric layernorm_bf16 launches per decode/verify/MTP step.
- * Fast path for n == 128 uses 1 wave32 per row (4 elems/lane), zero LDS, zero barriers.
- * Exact stock ABI 51 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
+ * Replaces unchained libgeneric layernorm_bf16 launches on decode, verify, and MTP steps.
+ * The n == 128 fast path uses one wave32 per row (4 elements/lane) with zero LDS and zero barriers.
+ * Matches the stock ABI 52 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
  */
 
 #include <hip/hip_runtime.h>

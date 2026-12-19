@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_mtp_fused.hip -- Chained single-pass RDNA 4 MTP junction kernels (n = 3072, group = 128/256):
+/* r4d_mtp_fused.hip: Chained single-pass RDNA 4 MTP junction and RMSNorm kernels (n = 3072).
  *
  *   1. mtp_enorm_hnorm_had_quant_i8g:
- *      Fuses RMSNorm(embedding; en) + RMSNorm(hidden; hn) + concat + FWHT128 + i8g into ONE
- *      2*M-block chained launch (zero concat HBM round-trip; 3 launches -> 1 per MTP round).
+ *      Fuses RMSNorm(embedding; en), RMSNorm(hidden; hn), concat, FWHT128, and int8 quantization
+ *      into one 2*M-block chained launch with zero concat HBM traffic.
  *
  *   2. mtp_join_dual_norm_had_quant_i8g:
- *      Fuses optional draft_out_ids gather + r1 = x0 + branch + RMSNorm/FWHT128/i8g(r1; fn) +
- *      RMSNorm/FWHT128/i8g(x0; sn) (with BF16 route.x) into ONE M-block chained launch
- *      (replaces 7 launches on history pass and 3 launches on draft rounds 2..depth).
+ *      Fuses optional proposal-row gather, r1 = x0 + branch, and dual RMSNorm/FWHT128/i8g
+ *      for both FFN and router ports into one M-block chained launch.
+ *
+ *   3. rmsnorm_had_quant_i8g (n = 3072, M <= 64):
+ *      Runs single-pass 12-wave register-cached RMSNorm, FWHT128, and symmetric int8 quantization.
  */
 
 #include <hip/hip_runtime.h>
@@ -266,8 +268,8 @@ void mtp_join_dual_norm_had_quant_i8g_kernel(
 
 /* =================================================== 3. rmsnorm_had_quant_i8g (n=3072) */
 
-/* Single-pass 12-wave register-cached rmsnorm_had_quant_i8g for n=3072, M <= 64, group=128|256.
- * Replaces multi-pass stock libr4d rmsnorm_had_quant_i8g on MTP attn_norm (#1805: 16.3 -> ~5 us). */
+/* Single-pass 12-wave register-cached rmsnorm_had_quant_i8g (n=3072, M <= 64, group=128|256).
+ * Replaces multi-pass rmsnorm_had_quant_i8g on MTP attn_norm. */
 template <bool WF32, int SUB, class CH>
 __global__ __launch_bounds__(kMtpThreads)
 void nemo_rmsnorm_had_quant_i8g_n3072_kernel(

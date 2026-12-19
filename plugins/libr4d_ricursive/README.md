@@ -1,14 +1,15 @@
 # libr4d_ricursive
 
-Output plugin: `kernels/libr4d_ricursive.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `kernels/libr4d_ricursive.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
 Minimal RDNA 4 (`gfx12`) out-of-tree delta kernel plugin for Ricursive (`Ripple-65B-Preview`) models.
 
 ## Role
 
-Stock Radiance `v2.9.0` natively ships chained `dflash_conv_had_quant_i8g` and `dflash_conv_add_rmsnorm` for `taps` in `{2, 4}` in `libr4d.so`, but does not ship `head_dim = 128`, `gqa = 10` paged and sliding-window attention kernels, 4-tap `dflash_conv` or `dflash_conv_quant_fp8`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
+Stock Radiance `v2.11.0` ships chained `dflash_conv_had_quant_i8g` and `dflash_conv_add_rmsnorm` for `taps` in `{2, 4}` in `libr4d.so`.
+It does not ship `head_dim = 128`, `gqa = 10` paged and sliding-window attention kernels, 4-tap `dflash_conv` or `dflash_conv_quant_fp8`, or `valres_lerp`, and its stock `swiglu_clamped_bf16` kernel is unchained.
 
-`libr4d_ricursive.so` exports **6 op schemas / 8 kernel rows** with level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`, chain cap `M <= 64`) and zero schema disagreements (`rad-schemas`: 0 disagree).
+`libr4d_ricursive.so` exports **6 op schemas / 8 kernel rows** with level-2 ABI 52 kernel chaining (`rad_kernel_chain == 2`, chain cap `M <= 64`) and zero schema disagreements (`rad-schemas`: 0 disagree).
 
 ## Implemented Ops
 
@@ -34,13 +35,17 @@ server:
 
 ```bash
 cmake -S . -B build-ricursive -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
   -DKTQ_BUILD_RICURSIVE=ON
 cmake --build build-ricursive --target libr4d_ricursive libr4d_ricursive_host_test libr4d_ricursive_claim_test libr4d_ricursive_gpu_test -j
 ctest --test-dir build-ricursive -R libr4d_ricursive -L host --output-on-failure
 ctest --test-dir build-ricursive -R libr4d_ricursive_gpu_test --output-on-failure
 ```
+
+## Provenance
+
+Derived from **Deadcode and the radiance contributors**' upstream `libr4d`, with Ricursive OOT delta kernels, chaining, and vectorized `swiglu_clamped_bf16` by **rkcth** and **keptn42**.
 
 ## See Also
 

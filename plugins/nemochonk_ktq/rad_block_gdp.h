@@ -2,78 +2,27 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
-/* rad_block_gdp.h -- NemoChonk's `M` mixer: the gated DeltaProduct (GDP) linear attention, over
- * LinearQ projections. One per `M` sublayer (32 in NemoChonk-Nano-95B-A7B-Preview).
+/* rad_block_gdp.h: NemoChonk Gated DeltaProduct (GDP) linear-attention mixer over LinearQ.
  *
- * The NemoChonk spec (gdp.md) is the authority for every number here; its sections are cited as
- * sec.n. Mistral's runtime module is MistralGDPAttention (vllm-fork ML5/gdp.py:684).
+ * Mixer pipeline per `M` sublayer (32 sublayers in NemoChonk-Nano-95B-A7B-Preview):
+ *   x               normed hidden state from the wide-residual reader
+ *   [q | k | v | z] = [wq; wk; wv; wo_gate] x     fused LinearQ (`gdp_in`)
+ *   [a | b]         = [w_decay; w_beta] x         BF16 GEMM (`gdp_ab`, 24 + 72 rows)
+ *   [q | k | v]    <- silu(causal conv1d, 4 taps) `ple_conv`
+ *   o               = gdp_update / gdp_chunk(q, k, v, a, b; A_log, dt_bias)
+ *   y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm
+ *   out             = wo y                        column-sharded `gdp_out`, then reduced
  *
- * ============================== THE MIXER ==============================
+ * State caches (bound per layer by the caller):
+ *   recurrent: RAD_KV_LINEAR, F32, n_head_kv = heads / world, state_dim = { head_v, head_k }.
+ *   conv:      RAD_KV_CONV, BF16, n_head_kv = 1, head_dim = conv_dim / world, conv_width = 4.
  *
- *   x (the normed hidden state; the architecture's wide-residual reader produces it)
- *     [q | k | v | z] = [wq; wk; wv; wo_gate] x        one GEMM, `gdp_in`        sec.2 fusions
- *     [a | b]         = [w_decay; w_beta] x            one bf16 GEMM, `gdp_ab`   (24 + 72 rows)
- *     [q | k | v]    <- silu(depthwise causal conv, 4 taps, no bias)  `ple_conv`  sec.3
- *     o               = gdp_update / gdp_chunk(q, k, v, a, b; A_log, dt_bias)       sec.4, sec.7
- *     y               = rmsnorm_groups(o * silu(z), head_v, 1e-5) * o_norm          sec.5
- *     out             = wo y                            `gdp_out`, column-sharded, then reduced
- *
- * Head-major rows (sec.2): row r of wk is head r / 384, Householder step (r / 128) % 3, so a rank's
- * contiguous row slice of each part is a whole set of heads, and the conv output's [q|k|v] columns
- * are exactly the layouts gdp_update reads ([T, H, Dk], [T, H, 3, Dk], [T, H, 3, Dv]). The order is
- * what vLLM's views and its fused decode kernel imply; it is not yet confirmed against a run of the
- * real weights (gdp.md UNRESOLVED U1). A householder-major checkpoint would need the k/v/beta rows
- * permuted at convert time, not a change here.
- *
- * Every GDP tensor in the release is bf16 with no qscale_weight (sec.2 "FP8 / qscale_weight: none"):
- * the reference serves these layers in bf16, and a recipe that quantises them departs from it.
- * LinearQ takes whatever encoding the container holds; `gdp_ab` is always bf16 (`w_decay_beta`
- * has quant_config None, ML5/gdp.py:739-748).
- *
- * ============================== THE OUTPUT GATE (mamba2) ==============================
- *
- * o_norm is RMSNormGated(1536, eps 1e-5, group 64, norm_before_gate False, silu): the gate comes
- * BEFORE the norm, a group is one head, and the gain is per element ([1536], no +1) (sec.5). That is
- * Mamba-2's gated norm, so it is nemotronh's three ops: act_mul (silu(z) * o), a gainless rmsnorm
- * over rows of head_v, and mul_weight with the [H * head_v] gain. gdn_gated_rmsnorm does not fit:
- * it norms before the gate and shares one [head_v] gain across heads.
- *
- * Cost of that split: the reference computes silu(z) * o, the norm and the gain in f32 and rounds
- * once to bf16; here silu(z), the product, the normed row and the gained row are each rounded to
- * bf16 (act_mul rounds its activation before the product). Four bf16 roundings where the reference
- * has one, about 2^-9 relative each. A fused gate-then-norm op would remove them.
- *
- * ============================== STATE AND STEPS ==============================
- *
- * Two state caches the architecture declares and binds per layer (rad_bind_layer_kv):
- *
- *   recurrent  RAD_KV_LINEAR, f32, n_head_kv = heads / world, state_dim = { head_v, head_k }
- *              ([64, 128]: S is [value, key], sec.4 "State"; 768 KiB a layer a sequence at TP1)
- *   conv       RAD_KV_CONV, bf16, n_head_kv = 1, head_dim = conv_dim / world, conv_width 4
- *              (the last 3 raw, pre-conv inputs, sec.3; 99 KiB a layer a sequence at TP1)
- *
- * A step is sorted decode-first (batch_split): decode sequences run `ple_conv` with num_accepted
- * and gdp_update in `verify` mode (one candidate a row: state_idx column num_accepted - 1 read,
- * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
- * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
- *
- * Speculative decoding is NOT served. gdp_update's verify keeps one complete candidate state a
- * window row (per_candidate: row t writes state_idx column t, the next step reads column
- * num_accepted - 1), which needs 1 + max_spec distinct slots a sequence. Under n_spec > 0 the core
- * gives a RAD_KV_LINEAR group two (the committed state and the anchor form's replay records,
- * core/mem/kv.cpp KVGroupPlan::state_copies) and a state_idx row of six columns, 0-2 naming the
- * first slot and 3-5 the second, so candidates overwrite each other and a rejection resumes from
- * the wrong state. Measured on the host (libref, the native container cut to its first 1 / 3 / 4
- * blocks, --spec-ngram 3 with --debug-draft-oracle): greedy text leaves the plain run's at token
- * 3 / 16 / 16, 1 / 8 / 8 of ~170 oracle drafts accepted. Serving it needs an anchor-form
- * gdp_update (one committed state and per-token replay records, as kda_update's `anchor`).
- *
- * A declare at max_spec > 0 still succeeds, so rad-convert's default (--max-spec 4) writes the MTP
- * head and the head's graph is lint-stepped; step() refuses any decode sequence with more than one
- * row (a verify window), and the plugin refuses what it can tell is a speculative serve
- * (mistrallarge5.cpp declare()).
- *
- * Tensor parallelism: whole heads a rank (24 = 12 x 2 = 6 x 4); uneven splits are refused.
+ * Step execution and speculation:
+ *   Steps run decode-first via batch_split(). Decode sequences run `ple_conv` plus `gdp_update`
+ *   (or stock v2.11.0 22-operand fused `gdp_update` when group=128 and per-seq len <= 48).
+ *   Prefill sequences run `ple_conv` plus `gdp_chunk`. When max_spec > 0, `gdp_update` uses
+ *   `state_form = "anchor"` so speculative verify windows replay cleanly from committed state.
+ *   Tensor parallelism splits whole heads evenly across ranks.
  */
 #ifndef RAD_BLOCK_GDP_H
 #define RAD_BLOCK_GDP_H

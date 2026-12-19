@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_relu2_quant.hip -- Fused clamped ReLU^2 + activation quantization kernels for NemoChonk:
- *   1. relu2_clamped_had_quant_i8g: relu2_clamped -> 128-wide FWHT -> symmetric int8 (g=128/256)
- *      Replaces relu2_clamped + had_quant_act_i8g across 12 dense + 30 shared FFNs (42 launches/step).
- *   2. relu2_clamped_quant_fp8: relu2_clamped -> per-32 UE8M0 E4M3 FP8 quantization
- *      Replaces relu2_clamped + quant_act_fp8(ue8m0, g=32) across 18 MXFP4 MoE layers (18 launches/step).
+/* r4d_relu2_quant.hip: Fused clamped ReLU^2 and activation quantization kernels for NemoChonk.
+ *   1. relu2_clamped_had_quant_i8g: clamped ReLU^2, 128-wide FWHT, and symmetric int8 (g=128/256).
+ *   2. relu2_clamped_quant_fp8: clamped ReLU^2 and per-32 UE8M0 E4M3 FP8 quantization.
  *
- * Both kernels are zero-LDS, zero-barrier, 100% chained (r4dchain) for decode, and bit-exact to
- * the unfused pairs.
+ * Both kernels use zero LDS, zero barriers, and level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>

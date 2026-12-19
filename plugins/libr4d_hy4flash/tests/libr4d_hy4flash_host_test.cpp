@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* libr4d_hy4flash_host_test.cpp -- host unit tests for libr4d_hy4flash delta schemas,
- * kernel rows, zero stock v2.9.0 overlap, chaining/collective/concurrency flags,
- * and tuned config helpers (builds without ROCm). */
+ * kernel rows, zero stock v2.11.0 overlap, chaining/collective/concurrency flags,
+ * KFD topology parsing, and tuned config helpers (builds without ROCm). */
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
 #include "rad_test.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern "C" {
 uint32_t             rad_plugin_abi_version(void);
@@ -158,8 +162,8 @@ TEST(exact_delta_schema_and_row_set) {
     CHECK(got_rows == kExpectedRows);
 }
 
-TEST(zero_stock_v290_band_overlap) {
-    /* Verify removed stock v2.9.0 ops are completely absent. */
+TEST(zero_stock_band_overlap) {
+    /* Verify removed stock Radiance ops are completely absent. */
     static const char* const kForbiddenOps[] = {
         "embed_lookup", "embed_lookup_q", "gather_rows", "scatter_rows", "cast",
         "rmsnorm", "rmsnorm_rows", "rmsnorm_p", "layernorm", "add_rmsnorm",
@@ -264,6 +268,31 @@ TEST(tuned_cfg_defaults_and_ar_fence_threshold) {
     CHECK_EQ(tk.rc, 0);
     CHECK_EQ(tk.nch, 0);
     CHECK_EQ(tk.pt1, 8);
+}
+
+TEST(kfd_topology_parse_tolerates_non_numeric_lines) {
+    char tmpl[] = "/tmp/r4d_hy4_kfd_XXXXXX";
+    char* root = mkdtemp(tmpl);
+    REQUIRE(root != nullptr);
+
+    const std::string node0 = std::string(root) + "/0";
+    REQUIRE(mkdir(node0.c_str(), 0700) == 0);
+    const std::string props = node0 + "/properties";
+    FILE* f = std::fopen(props.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fprintf(f, "cpu_cores_count 16\nmarketing_name Radeon Pro\ngfx_target_version 120001\n");
+    std::fclose(f);
+    CHECK_EQ(r4d_check_kfd_topology(root), RAD_OK);
+
+    f = std::fopen(props.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fprintf(f, "marketing_name OldCard\ngfx_target_version 110000\n");
+    std::fclose(f);
+    CHECK_EQ(r4d_check_kfd_topology(root), RAD_E_UNSUPPORTED);
+
+    std::remove(props.c_str());
+    rmdir(node0.c_str());
+    rmdir(root);
 }
 
 RAD_TEST_MAIN()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
-/* libr4d_ricursive_claim_test.cpp -- verify ABI 48 kernel plugin exports for libr4d_ricursive.so via dlopen. */
+/* libr4d_ricursive_claim_test.cpp -- verify Plugin ABI kernel plugin exports for libr4d_ricursive.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 

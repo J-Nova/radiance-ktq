@@ -104,6 +104,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.mean = decl_b(b, nm.f("mean"), RAD_BF16, {g.max_seqs, E});
     m.pooled = decl_b(b, nm.f("pooled"), RAD_F32, {g.max_seqs, m.rerank ? 1 : E}, RAD_BUF_PERSIST);
+    if (!m.mean || !m.pooled) return RAD_E_INVAL;
     RAD_ARCH_TRY(rad_declare_pooled(b, m.pooled));
 
     m.pool = rw(b,
@@ -111,19 +112,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("dtype", "bf16")),
                        RAD_NOWEIGHTS),
                 {m.h}, {m.mean});
+    if (!m.pool) return RAD_E_INVAL;
     if (m.rerank) {
         RAD_ARCH_TRY(map_copy(b, nm.f("score.weight"), nm.ckpt("language_model.score.weight")));
         m.score = decl_w(b, nm.f("score.weight"), RAD_BF16, {1, E}, RAD_ACCESS_PER_TOKEN,
                          RAD_SHARD_NONE, grp_model());
+        if (!m.score) return RAD_E_INVAL;
         m.head = rw(b,
                     RAD_OP(b, "logits_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs), RAD_INT("n_vocab", 1),
                                       RAD_INT("n_embd", E), RAD_STR("dtype", "bf16")),
                            RAD_WEIGHTS(m.score)),
                     {m.mean}, {m.pooled});
+        if (!m.head) return RAD_E_INVAL;
         RAD_ARCH_TRY(Ministral3TrunkKTQ::bf16_only(b, "nemotron35_embed_ktq", nm.f("score.weight")));
     } else {
         m.cast = cast_op(b, g.max_seqs, E, "bf16", "f32", m.mean, m.pooled);
+        if (!m.cast) return RAD_E_INVAL;
     }
 
     RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, m.source, E, (int)g.n_layer));
@@ -134,6 +139,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_STR("dtype", "bf16")),
                       RAD_NOWEIGHTS),
                {m.x}, {m.x});
+        if (!m.inject) return RAD_E_INVAL;
     }
 
     if (m.rerank) {

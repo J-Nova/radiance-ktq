@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # SPDX-FileCopyrightText: Copyright 2026 eddie168
-# libr4d_qwen4moe -- RDNA4 (gfx12xx) delta kernel library for Qwen4-35B-A3B and Qwen4 dense.
+# libr4d_qwen4moe -- RDNA 4 (gfx12xx) delta kernel library for Qwen 4 MoE and dense (ABI 52).
 #
-# Stock Radiance v2.7.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
-# (h128/gqa8w + fused convs), qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read,
-# hc_write_read). This pure OOT delta plugin provides only the ops not present in stock v2.7.0:
-# 16-head qsa_score_bf16_h16 and chained TP1/TP2 BF16 HyperConn MoE-gather/AR junctions.
+# Stock Radiance v2.11.0 libr4d.so serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
+# (h128/gqa8w and fused convs), qsa_work_bkey_tail, LDS-staged qsa_score_bf16_h16, and chained
+# BF16 HyperConn (hc_write, hc_read, hc_write_read). This OOT delta plugin adds Wave32 WMMA
+# qsa_score_bf16_h16, chained TP1/TP2 BF16 HyperConn MoE-gather/AR junctions, f32-logit MoE
+# router kernels, and opt-in f32-residual HyperConn, PLE, and row-gather kernels.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* gemma4_ktq_test.cpp -- the declared graph of the gemma4_ktq architecture plugin, with the fakes of
- * tests/arch_fakes.h (no GPU, no model file): an KTQ container's trunk linears become ktqi_dense ops,
+ * tests/arch_fakes.h (no GPU, no model file): a KTQ container's trunk linears become ktqi_dense ops,
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
  * share (a KV head shared by some ranks replicates its head's row span), a step
  * issues them, and two engines in one process keep
@@ -22,7 +22,7 @@ static std::vector<V3Weight> g_v3;
 
 /* A vocabulary table's form, answered for token_embd.weight (g_tok) and for the E-series' ple_token_embd.weight
  * (g_ple): 0 the fakes' bf16; B > 0 tq, B-bit codes with a bf16 scale per 128 columns and a 2^B table under fwht128
- * (a B past 8 is a u9 plane, which embed_tq does not take); -m an ktqi trellis at rate m over [rows, cols], stacked
+ * (a B past 8 is a u9 plane, which embed_tq does not take); -m a ktqi trellis at rate m over [rows, cols], stacked
  * when asked. */
 static int     g_tok = 0, g_tok_stacked = 0, g_ple = 0;
 static int64_t g_tok_rows = 262144, g_tok_cols = 5376, g_ple_rows = 262144, g_ple_cols = 42 * 256;
@@ -155,7 +155,7 @@ std::string param_s(const RecOp& op, const char* key) {
 }
 
 void test_container_declares_ktqi_ops() {
-    printf("[TEST] every trunk linear of an KTQ container is an ktqi_dense op, fed by the junctions...\n");
+    printf("[TEST] every trunk linear of a KTQ container is a ktqi_dense op, fed by the junctions...\n");
     fill_container(0, 12, 40);   /* K2.5 */
     RadBuilder b;
     RadModelMeta meta = base_meta();
@@ -166,7 +166,7 @@ void test_container_declares_ktqi_ops() {
     assert(count_op(b, "ktqi_dense") == 70);
     assert(count_op(b, "gemm_nt") == 0);
     assert(count_op(b, "ktq_dense") == 0);
-    /* nothing quantises an activation for an ktq linear: they read bf16. KTQ layer 0 skips the
+    /* nothing quantises an activation for a ktq linear: they read bf16. KTQ layer 0 skips the
      * entry junction (no prior residual; folds rmsnorm directly), leaving attention -> feed-forward
      * in 12 layers, feed-forward -> attention in 11, and j_last fusing layer 11 tail + op_final
      * (24 non-grouped rmsnorm_quant_i8 junctions total). */
@@ -200,7 +200,7 @@ void test_container_declares_ktqi_ops() {
     printf("  -> OK (70 ktqi_dense ops, record planes of the 70 container weights)\n");
 }
 
-/* Tensor parallelism 2 and 4 over an KTQ container: every trunk linear is still one ktqi_dense op a rank,
+/* Tensor parallelism 2 and 4 over a KTQ container: every trunk linear is still one ktqi_dense op a rank,
  * declared at this rank's extents (ktq_dense_op.h: the loader cuts each plane). q, k, v and the stacked ffn_gate_up
  * split their rows, attn_o and ffn_down their columns. A row split cuts the record by 16-row groups and svh with it
  * (gate_up's record and svh with their two parts) and reads suh whole; a column split cuts the record's K and suh and
@@ -297,7 +297,7 @@ void test_a_kv_head_shared_by_some_ranks_is_refused() {
     printf("  -> OK (two and four ranks declare cleanly; TP4 replicates global KV head spans)\n");
 }
 
-/* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. An KTQ linear reads
+/* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. A KTQ linear reads
  * the bf16 norm row on every row, so each slice writes that row (the junction's out_bf16): without it the KTQ
  * linears of a tensor-parallel prefill read a stale row. The test fails if no slice is issued at all. */
 void test_overlap_slices_write_the_bf16_row() {
@@ -331,7 +331,7 @@ void test_overlap_slices_write_the_bf16_row() {
 }
 
 /* Gemma 4 12B's geometry (hidden 3840, ffn 15360, 16 q heads, 8 sliding KV heads of 256, one global KV head of 512).
- * At one rank every trunk linear is an ktqi_dense op at its container's extents. At two and four ranks each rank
+ * At one rank every trunk linear is a ktqi_dense op at its container's extents. At two and four ranks each rank
  * holds the one global KV head whole: its k weight serves whole on every rank (no row share), and the other linears
  * split as at 31B. */
 void test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank() {
@@ -552,7 +552,7 @@ int issued_at(const RadCtx& c, rad_op h) {
     return -1;
 }
 
-/* A quantised token table (tq at 4 and 5 bits, an ktqi trellis at rate 4) on Gemma 4 12B's geometry. Every rank
+/* A quantised token table (tq at 4 and 5 bits, a ktqi trellis at rate 4) on Gemma 4 12B's geometry. Every rank
  * gathers it whole (n_vocab 262144, every plane unsharded), and each plane is read by that gather alone: the placement
  * finds a table by its readers in each rank's program and stops the start where a rank reads none (tp 2 with no draft
  * head). Rank 0 scales the rows by sqrt(n_embd) rounded to bf16, 62.0 at 3840: a fill of one row and a
@@ -712,7 +712,7 @@ void test_the_assistant_head_embeds_through_a_quantised_table() {
     printf("  -> OK (bf16, tq and ktqi at tp 1 and 2: the head's gather at its rows, scaled, no all-reduce)\n");
 }
 
-/* Token tables the gathers do not serve are refused at declare, each by name: an ktqi table that is stacked or not
+/* Token tables the gathers do not serve are refused at declare, each by name: a ktqi table that is stacked or not
  * [n_vocab, n_embd], tq codes wider than 8 bits, and a quantised table under a DFlash drafter, which embeds through
  * the bf16 table. The same container with a bf16 table, or without the drafter, declares. */
 void test_token_tables_the_gathers_do_not_serve_are_refused() {
@@ -788,7 +788,7 @@ void fill_e4b(int m) {
     }
 }
 
-/* Gemma 4 E4B at one rank: every container weight is an ktqi_dense op, a KV-shared layer declares no k or v
+/* Gemma 4 E4B at one rank: every container weight is a ktqi_dense op, a KV-shared layer declares no k or v
  * and binds no cache, and its attention reads the last earlier layer of its class that keeps one (sliding 22,
  * global 23). The per-layer branch (each layer's gate and projection, the model projection) stays bf16 gemm_nt.
  * A prefill and a decode step issue every ktqi op and lint clean. */
@@ -894,7 +894,7 @@ void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
 }
 
 /* E4B's per-layer table (262144 x 42 * 256 = 10752 wide), quantised as the token table may be (tq at 4, 5 and 8 bits,
- * an ktqi trellis at rate 4). Every rank gathers whole rows (every plane unsharded and read by the gather alone, so
+ * a ktqi trellis at rate 4). Every rank gathers whole rows (every plane unsharded and read by the gather alone, so
  * the placement finds the table on each rank), the rows are scaled by sqrt(256) = 16 with a fill and a mul, and no
  * all-reduce reads them: each rank's rows are whole already. The bf16 token table keeps its embed_lookup. A prefill
  * and a decode step issue gather, fill and mul before the first per-layer read, at tp 1 and 2, and lint clean. */
@@ -963,7 +963,7 @@ void test_a_quantised_per_layer_table_is_gathered_whole_on_every_rank_and_scaled
     printf("  -> OK (tq 4, 5 and 8 bits and ktqi K4, at tp 1 and 2, every rank, prefill and decode)\n");
 }
 
-/* The per-layer table's refusals, by name: an ktqi one that is not [n_vocab, n_layer * n_ple], and tq codes wider
+/* The per-layer table's refusals, by name: a ktqi one that is not [n_vocab, n_layer * n_ple], and tq codes wider
  * than 8 bits. */
 void test_per_layer_tables_the_gathers_do_not_serve_are_refused() {
     printf("[TEST] per-layer tables the gathers do not serve are refused...\n");
@@ -1147,7 +1147,7 @@ void fill_e2b(int m) {
     }
 }
 
-/* Gemma 4 E2B at tp 1, 2, 4 and 8: every container weight is an ktqi_dense op whose N and K are multiples of 128 on
+/* Gemma 4 E2B at tp 1, 2, 4 and 8: every container weight is a ktqi_dense op whose N and K are multiples of 128 on
  * every rank (each width of E2B is: 1536, 2048, 4096, 256, 512, 6144, 12288, and their shares). The one KV head is held
  * whole on every rank (unsharded); q, gate_up by rows and o, down by columns. A KV-shared layer declares no k or v and
  * the 15 others bind a cache each; the KV-shared layers' MLP is double-wide. A prefill and a decode step at tp 1, and a
@@ -1247,7 +1247,7 @@ constexpr int64_t kMoeWidth = 768;
 
 /* Model metadata for routed tests. `ff` and `width` set dense and expert widths (unpadded 2112/704,
  * padded 2560/768). `kv_g` sets global KV heads (2 in 26B; 4 lets 4 ranks hold one head each, since
- * an ktqi record cannot split a shared head). Non-copyable because metadata points into vectors. */
+ * a ktqi record cannot split a shared head). Non-copyable because metadata points into vectors. */
 struct MoeMeta {
     std::vector<const char*> keys, vals;
     std::string width, experts;
@@ -1629,7 +1629,7 @@ void test_moe_refusals_name_the_field_and_the_fix() {
         assert(has(err, "blk.3.ffn_gate_up_exps.5.weight") && has(err, "one rate and codebook") &&
                has(err, "layer 3"));
     }
-    {   /* an expert that is a plain bf16 weight, not an ktqi record */
+    {   /* an expert that is a plain bf16 weight, not a ktqi record */
         fill_moe_container(40, 42, 26);
         g_v3.erase(std::remove_if(g_v3.begin(), g_v3.end(),
                                   [](const V3Weight& w) { return w.name == "blk.2.ffn_down_exps.7.weight"; }),
@@ -3502,7 +3502,78 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
     printf("  -> OK (MoE join_add_scale/norm_add_norm, dng>=256, !moe overlap, fallback, and PLE AQ/sandwich/j_last)\n");
 }
 
-/* ---- Milestone 2B: PP2xTP2 pipeline stage support (#178) */
+/* Replicated R16 KTQ assistant head at TP2: T <= head_span_rows (16) uses the span + all_gather
+ * fast path, and T > head_span_rows falls back to full op_logits into logits (not b_logits_span). */
+void test_assistant_head_r16_span_fallback() {
+    printf("[TEST] assistant head R16 KTQ span fallback past KTQI_SPAN_MAX_ROWS...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                         "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                         "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                         "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                         "draft.rope_parameters.sliding_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+    const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                         "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                         "sliding_attention sliding_attention sliding_attention full_attention" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    RadModelMeta meta = make_meta(keys, vals);
+    g_v3.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, kEmbd, 1 });
+    g_v3.push_back({ "mtp.output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, 1024, 1 });
+
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.max_seqs = 20;
+    ctx.max_out_rows = 20;
+    assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+    const auto& hd = gemma4_ktq::g_model[0].head;
+    assert(hd.op_logits_span != 0 && hd.op_logits_gather != 0 && !hd.sharded_gather &&
+           hd.head_span_rows == 16);
+
+    /* T = 4 (<= 16): trunk + history + round pass; history and round use op_logits_span + all_gather. */
+    RadBatch tb4 = decode_batch(), hb4 = decode_batch(), rb4 = decode_batch();
+    hb4.draft_pass = -1; hb4.n_draft_out = hb4.n_tok;
+    rb4.draft_pass = 1;
+    RadCtx ct4; ct4.b = &b; ct4.rank = 0; ct4.world = 2; ct4.batch = &tb4;
+    RadCtx ch4; ch4.b = &b; ch4.rank = 0; ch4.world = 2; ch4.batch = &hb4;
+    RadCtx cr4; cr4.b = &b; cr4.rank = 0; cr4.world = 2; cr4.batch = &rb4;
+    gemma4_ktq::step(&ct4, &tb4);
+    gemma4_ktq::step(&ch4, &hb4);
+    gemma4_ktq::step(&cr4, &rb4);
+    assert(ct4.step_fail.empty() && ch4.step_fail.empty() && cr4.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct4, &ch4, &cr4 })) == 0);
+    int ag_h4 = 0, ag_r4 = 0;
+    for (const std::string& o : issued_ops(b, ch4)) ag_h4 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr4)) ag_r4 += (o == "all_gather");
+    assert(ag_h4 == 1 && ag_r4 == 1);
+
+    /* T = 20 (> 16): trunk + history + round pass; head falls back to op_logits writing logits directly, zero all_gather. */
+    static int32_t out20[20], pos20[20], tok20[20];
+    for (int i = 0; i < 20; ++i) { out20[i] = i; pos20[i] = i; tok20[i] = i + 1; }
+    RadBatch tb20 = decode_batch();
+    tb20.n_tok = 20; tb20.n_seq = 20; tb20.n_out = 20;
+    tb20.out_ids = out20; tb20.positions = pos20; tb20.token_ids = tok20;
+    RadBatch hb20 = tb20, rb20 = tb20;
+    hb20.draft_pass = -1; hb20.n_draft_out = 20;
+    rb20.draft_pass = 1;
+    RadCtx ct20; ct20.b = &b; ct20.rank = 0; ct20.world = 2; ct20.batch = &tb20;
+    RadCtx ch20; ch20.b = &b; ch20.rank = 0; ch20.world = 2; ch20.batch = &hb20;
+    RadCtx cr20; cr20.b = &b; cr20.rank = 0; cr20.world = 2; cr20.batch = &rb20;
+    gemma4_ktq::step(&ct20, &tb20);
+    gemma4_ktq::step(&ch20, &hb20);
+    gemma4_ktq::step(&cr20, &rb20);
+    assert(ct20.step_fail.empty() && ch20.step_fail.empty() && cr20.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct20, &ch20, &cr20 })) == 0);
+    int ag_h20 = 0, ag_r20 = 0;
+    for (const std::string& o : issued_ops(b, ch20)) ag_h20 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr20)) ag_r20 += (o == "all_gather");
+    assert(ag_h20 == 0 && ag_r20 == 0);
+    g_v3.clear();
+    printf("  -> OK (T=4 uses span + all_gather; T=20 falls back cleanly to op_logits)\n");
+}
 
 } /* namespace */
 
@@ -3546,6 +3617,7 @@ int main() {
     test_issue_199_fva3_and_int8_verify();
     test_issue_201_sandwich_aq();
     test_issue_254_moe_aq_sandwich_dng_overlap();
+    test_assistant_head_r16_span_fallback();
     {
         printf("[TEST] Issue #326 host tables (i8 per-row block=1x* and ktq_hpack) on token_embd & ple_token_embd...\n");
         fill_container(0, 12, 40);

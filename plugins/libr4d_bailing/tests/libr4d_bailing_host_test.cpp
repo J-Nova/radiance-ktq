@@ -134,7 +134,7 @@ TEST(retires_stock_mla_expand_and_exports_group_router_scatter) {
     CHECK_EQ(rad_kernel_schema_count(), 1);
     CHECK_EQ(rad_kernel_count(), 1);
 
-    /* Stock v2.9.0 MLA expand rows must no longer be shadowed. */
+    /* Stock Radiance (v2.9.0+) MLA expand rows must stay unshadowed. */
     CHECK(find_schema("mla_expand_paged") == nullptr);
     CHECK(find_schema("mla_expand_rows") == nullptr);
     CHECK(find_kernel("mla_expand_paged_wmma_bf16") == nullptr);

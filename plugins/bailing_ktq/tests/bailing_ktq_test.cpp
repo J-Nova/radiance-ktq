@@ -580,8 +580,8 @@ void test_decomp_prefill_conditional() {
     RadModelMeta* m = mb.finish(42, false, false);
     reg_ling_ktqi(42, false, true);
 
-    /* Baseline ABI 48 kernels (decomp ops undeclared): zero decomp ops or scratch buffers
-     * declared, and T >= 64 prefill runs through absorbed mla_attn_paged. */
+    /* Baseline kernels without decompressed MLA ops: declare zero decomp ops or scratch buffers,
+     * and run T >= 64 prefill through absorbed mla_attn_paged. */
     {
         RadBuilder b_stock{};
         undeclare_decomp(b_stock);

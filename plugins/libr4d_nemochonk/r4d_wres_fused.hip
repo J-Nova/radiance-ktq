@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_wres_fused.hip -- Fused Wide-Residual read + RMSNorm + 128-wide FWHT + int8 quant kernels
- * for NemoChonk (gfx1201):
- *   1. wres_read_norm_had_quant_i8g: replaces wres_read + rmsnorm_had_quant_i8g (44 plain reads/step)
- *   2. wres_read2_norm_had_quant_i8g: dual-read for the 28 shortcut-MoE blocks (reads 3-stream S
- *      ONCE instead of twice, replacing 2x wres_read + 2x rmsnorm_had_quant_i8g = 4 ops -> 1 op!)
+/* r4d_wres_fused.hip: Fused wide-residual read, RMSNorm, FWHT128, and int8 quantization kernels
+ * for NemoChonk (gfx1201).
+ *   1. wres_read_norm_had_quant_i8g: single-port read, RMSNorm, FWHT128, and int8 quantization.
+ *   2. wres_read2_norm_had_quant_i8g: dual-port shortcut-MoE read from streams S in one pass.
  *
- * Register-cached fast path (n == 3072, group == 256, 6 waves = 192 threads/WG, 24-48 B LDS,
- * 1 barrier, 0 spills, 100% r4dchain-enabled for decode) plus general fallback for arbitrary n.
- * Bit-exact to unfused wres_read + rmsnorm_had_quant_i8g.
+ * Uses a 6-wave (192-thread) register-cached kernel for n=3072 and group=128 or 256 with
+ * level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>

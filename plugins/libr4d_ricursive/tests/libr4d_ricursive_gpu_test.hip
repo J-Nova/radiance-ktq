@@ -11,7 +11,7 @@
  *      sliding window, causal/non-causal, ragged cu_seqlens, missing blocks, zero visible keys).
  *   2. dflash_conv (taps=4, group_size=16, bf16, block boundaries 16 & 4, T=80..200).
  *   3. valres_lerp (bf16 vec8 aligned and scalar fallback, bf16/f32 lambda, cliff grid padding).
- *   4. Chained (chain=1) vs unchained (chain=0) bit-identical parity at M <= 128.
+ *   4. Chained (chain=1) vs unchained (chain=0) bit-identical parity at M <= 64.
  *   5. Launch-shim argument validation and error refusals.
  */
 #include <hip/hip_runtime.h>

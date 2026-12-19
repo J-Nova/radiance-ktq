@@ -4,8 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
 /* r4d_shapes.cpp -- operand shape and content descriptions for libr4d_qwen4moe.
  *
- * Pure host C++ (no r4d.h, no <hip/hip_runtime.h>), covering qsa_score, fused TP1/TP2
- * BF16 HyperConn junctions, and opt-in f32-residual HyperConn, PLE, and gather ops.
+ * Pure host C++ (no <hip/hip_runtime.h>), covering qsa_score, fused TP1/TP2
+ * BF16 HyperConn junctions, f32-logit router ops, and opt-in f32-residual
+ * HyperConn, PLE, and gather ops.
  */
 
 #include <cstdlib>

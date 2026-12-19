@@ -3099,7 +3099,7 @@ TEST(qwen4exp_bf16_hc_junction_tp1_tp2_ple_cvec_and_toggle) {
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write"), 1);
         CHECK_EQ(count_issued(c_dec, fb, "gather_hc_write_read"), 3);
         CHECK_EQ(count_issued(c_dec, fb, "moe_ktq_down_gather"), 0);
-        /* Verify hc_write_read issues exact 12-operand v2.6.0 kRadSo_295 layout. */
+        /* Verify hc_write_read issues the exact 12-operand layout. */
         for (const auto& rec : c_dec.issues) {
             if (rec.op >= 1 && rec.op <= fb.ops.size() && fb.ops[rec.op - 1].op == "hc_write_read")
                 CHECK_EQ((int)rec.opd.size(), 12);
@@ -4581,7 +4581,7 @@ TEST(qwen4_f32_router_option_env_mtp_and_refusals) {
         CHECK(!has_op(fb, "router_gemm_topk_scatter_f32"));
     }
 
-    /* 2. ABI 50 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
+    /* 2. ABI 52 plugin-options: f32-router=on enables F32 moe_logits + OOT router_*_f32 ops
      *    on both trunk MoE layers and native MTP MoE layer, and passes step linting. */
     {
         EnvGuard eg(nullptr);
@@ -5435,7 +5435,7 @@ TEST(qwen4_f32_residual_option_env_tp_ple_mtp_dflash_dense_and_refusals) {
         TEST_TRUNK_I8 = 0;
     }
 
-    /* 8. Refusals: invalid value, missing *_f32 ops, FP8 mix_e4m3, cvec, PP2xTP2. */
+    /* 8. Refusals: invalid value, missing *_f32 ops, FP8 mix_e4m3, and cvec. */
     {
         EnvGuard eg("RADIANCE_Q4_F32_RESID", nullptr);
         MetaVec mv = make_moe_mv(/*ple=*/true, /*mtp=*/false, /*df=*/false);

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemochonk_ktq_test.cpp -- host unit tests for nemochonk_ktq Round 5 invariants:
- *   1. NemoChonkMoe::configure_tp width-split (TP2/TP4) vs EP2/EP4 and pass_rows=2048 cap.
+/* nemochonk_ktq_test.cpp: Host unit tests for nemochonk_ktq invariants.
+ *   1. NemoChonkMoe::configure_tp width-split (TP2/TP4) vs EP2/EP4 and pass_rows cap.
  *   2. NemoChonkMoe::declare_wire eff.x omission when no BF16 experts are used.
- *   3. GdpQ per-linear g8=128 vs g8=256 support (BUG-07: TP4 gdp_out K=384).
- *   4. Ml5Mtp draft_vocab_parts TP4 local rerank guard (BUG-08) and eh_proj col-sharding.
- *   5. Mixed-trunk want_x1 / linear_needs_bf16_x guard (BUG-04).
+ *   3. GdpQ per-linear g8=128 vs g8=256 support (TP4 gdp_out K=384).
+ *   4. Ml5Mtp draft_vocab_parts TP4 local rerank guard and opt-in eh_proj col-sharding.
+ *   5. Mixed-trunk want_x1 and linear_needs_bf16_x guard.
  *   6. Auto-detected fc2 g8=128 col-sharding vs g8=256 replicated fallback. */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
@@ -319,9 +319,9 @@ void test_mtp_tp4_rerank_and_eh_shard() {
     unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
     run_mtp_case(2, 0, 2, true, false);  /* default: replicated eh_proj for full F32 accuracy */
     setenv("RADIANCE_NEMO_MTP_SHARD_EH", "1", 1);
-    run_mtp_case(2, 1, 2, true, true);   /* TP2 + parts=2 -> rerank ON, eh sharded opt-in */
-    run_mtp_case(4, 2, 2, false, true);  /* TP4 + parts=2 -> rerank OFF (BUG-08 safe!), eh sharded */
-    run_mtp_case(4, 2, 4, true, true);   /* TP4 + parts=4 -> rerank ON (BUG-08 unlock!), eh sharded */
+    run_mtp_case(2, 1, 2, true, true);   /* TP2 + parts=2: rerank ON, eh sharded opt-in */
+    run_mtp_case(4, 2, 2, false, true);  /* TP4 + parts=2: rerank OFF (partition guard), eh sharded */
+    run_mtp_case(4, 2, 4, true, true);   /* TP4 + parts=4: rerank ON, eh sharded */
     unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
     std::printf("  -> Ml5Mtp draft_vocab_parts TP4 guard + eh_proj opt-in col-shard OK\n");
 }
@@ -346,7 +346,7 @@ void test_mixed_trunk_reads_x_guard() {
     /* Mismatched group (128 vs 256) must also require bf16 x. */
     l_iq.probed_g8 = 128;
     assert(linear_needs_bf16_x(&b, l_iq, act, "w_iq8r.weight"));
-    std::printf("  -> linear_needs_bf16_x mixed-trunk guard (BUG-04) OK\n");
+    std::printf("  -> linear_needs_bf16_x mixed-trunk guard OK\n");
 }
 
 void test_fc2_auto_col_shard() {

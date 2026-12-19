@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# plugins/gemma4_ktq/CMakeLists.txt -- Gemma 4 dense and MoE KTQ architecture plugin (ABI 50).
+# plugins/gemma4_ktq/CMakeLists.txt -- Gemma 4 dense and MoE KTQ architecture plugin (ABI 52).
 
 rad_add_plugin(gemma4_ktq architectures
   SOURCES gemma4_ktq.cpp

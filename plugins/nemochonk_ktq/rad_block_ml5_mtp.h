@@ -2,41 +2,22 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for coupled 2-bit MTP.
-/* rad_block_ml5_mtp.h -- NemoChonk-Nano's MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
- * drafter (RAD_DRAFT_SERIAL), around the one SDSA + shortcut-MoE layer the plugin declares with
- * its own blocks (Sdsa, NemoChonkMoe) at layer index n_sub (72).
+/* rad_block_ml5_mtp.h: NemoChonk-Nano MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
+ * drafter (`RAD_DRAFT_SERIAL`) wrapping one SDSA and one shortcut-MoE layer at index n_sub (72).
  *
- * The math is nemochonk-ref/spec/mtp_vision_io.md sec.1 (ML5's MistralLarge5MTP, vllm-fork
- * vllm/models/mistral/mistral_large5/nvidia/mtp.py):
- *
- *   h   = gather(the trunk's final hidden, norm(wide readout)), at the rows this pass continues
- *         from (sec.1.4); on rounds 2..depth, the head's own `y` from the round before
- *   e   = embed(the token one position on; the batch builder already shifted token_ids)
- *   x0  = mtp_linear @ concat( RMSNorm(e; mtp_norm_e), RMSNorm(h; mtp_norm_h) )   embedding first
- *   a   = SDSA(RMSNorm(x0; attention_norm))                       NoPE, its own core + index KV
+ * Pipeline:
+ *   h   = gather(trunk final hidden) on history pass, or previous round's `y` on rounds 2..depth
+ *   e   = embed(next-position token_ids) with optional image-row scatter
+ *   x0  = mtp_linear @ concat(RMSNorm(e; mtp_norm_e), RMSNorm(h; mtp_norm_h))
+ *   a   = SDSA(RMSNorm(x0; attention_norm))
  *   r1  = x0 + a
  *   U   = routed(RMSNorm(x0; shortcut_moe_pre_norm)) + shared(RMSNorm(r1; ffn_norm))
- *   y   = RMSNorm(U + r1; mtp_norm)          logits = y @ output.weight^T (the trunk's head)
+ *   y   = RMSNorm(U + r1; mtp_norm)
+ *   logits = y @ output.weight^T (or 2-bit DraftHeadQ2 with optional shortlist remap and rerank)
  *
- * One residual stream, no wide residual, no shortcut reader: the shortcut is the PRE-attention
- * residual x0 itself (sec.1.3). `y` is both the logits input and the next round's `h` (sec.1.3, sec.1.5).
- * The embedding and the head are the trunk's (no mtp_* embedding or output tensor exists).
- *
- * Passes (RadBatch::draft_pass): a history pass (< 0) runs over every row the trunk step had:
- * every row writes the draft layer's core and index caches, and the shortcut MoE, the final norm
- * and the head run on the proposal rows only (draft_out_ids), gathered to the front of x0 and r1
- * after the attention. A round (> 1) is one row a sequence and runs everything.
- *
- * Declared in three parts around the plugin's Sdsa and NemoChonkMoe, in issue order: `inputs`
- * (gather, embedding, the two input norms, mtp_linear, attention_norm), then the plugin's Sdsa,
- * `join` (the residual add, the proposal-row selection, ffn_norm and shortcut_moe_pre_norm), the
- * plugin's NemoChonkMoe (combine on: routed + shared into its `out`), then `head`.
- *
- * Rounding (recorded for a parity hunt): every rmsnorm rounds once after the gain where the
- * reference rounds the normalised value before it (the trunk's choice too); the fused add+norm's
- * f32 sums (r1, U + r1) are rounded to bf16 before the norm reads them; mtp_linear is a plain bf16
- * GEMM with f32 accumulation (the reference serves an MXFP8 re-quantisation, `qscale_weight`,
- * as it does for the trunk). */
+ * The head uses a single residual stream (no wide residual). History passes (`draft_pass < 0`)
+ * populate caches across all trunk rows and run MoE and head on gathered proposal rows only.
+ * Draft rounds (`draft_pass > 1`) run one row per sequence end to end. */
 #ifndef RAD_BLOCK_ML5_MTP_H
 #define RAD_BLOCK_ML5_MTP_H
 

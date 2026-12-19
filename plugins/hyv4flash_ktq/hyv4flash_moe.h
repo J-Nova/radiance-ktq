@@ -267,7 +267,7 @@ struct MoeWire {
         w.eff.x = bf("moe.expert_ff", { T * k, F });
         w.edn = bf("moe.expert_down", { T * k, L });
         return lat.x && routed && sgu && sout && w.logits && w.ids && w.ew && w.eoff &&
-                       w.ecnt && w.sorted && w.egu && w.eff.x && w.edn
+                       w.ecnt && w.sorted && w.inv && w.egu && w.eff.x && w.edn
                    ? RAD_OK
                    : RAD_E_INVAL;
     }
