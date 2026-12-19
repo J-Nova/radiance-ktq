@@ -73,7 +73,7 @@ with upstream and community contributions by:
   (StillDeadcode/radiance#1394), adapted for hybrid KTQ-v1 serving in
   plugins/nemochonk_ktq/
 - hugypufy and CyberMonkey: Upstream hugypufy/radiance (pp2xtp2) pipeline-
-  parallelism relay adapted in common/ktq_arch/rad_pipe_relay.h (PR #284)
+  parallelism relay prototype adapted on branch exp/pp2xtp2 (PR #284)
 - 1337hero: Initial rotated int8 (IQ8R) trunk quantization recipe for
   NemoChonk-Nano-95B-A7B-Preview
 - aex90832, corndog2000, krisf: Bug reports and hardware reproduction testing

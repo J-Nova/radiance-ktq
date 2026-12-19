@@ -132,7 +132,6 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) |
 | `KTQ_BUILD_MUSEGLIMMER` | `ON` | Build `plugins/museglimmer_ktq` (`museglimmer_ktq.so`) and `plugins/libr4d_museglimmer` |
 | `KTQ_BUILD_NEMOCHONK` | `OFF` | Opt-in build of `plugins/nemochonk_ktq` and `plugins/libr4d_nemochonk` |
-| `KTQ_ENABLE_PP2XTP2` | `ON` | Compile opt-in experimental `PP2xTP2` pipeline stage support (still requires `RADIANCE_KTQ_PP2XTP2=1` at runtime; set `OFF` to compile out activation) |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |

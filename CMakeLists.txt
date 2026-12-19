@@ -43,7 +43,6 @@ option(KTQ_BUILD_QWEN4_PREFILL_KERNELS "Build libr4d_qwen4_prefill gfx12 prefill
 option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin (DeepSeek-V4.1-Flash)" ON)
 option(KTQ_BUILD_MUSEGLIMMER "Build museglimmer_ktq architecture plugin and libr4d_museglimmer gfx12 kernel plugin" ON)
 option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin (NemoChonk / Mistral Large 5)" OFF)
-option(KTQ_ENABLE_PP2XTP2 "Compile opt-in experimental PP2xTP2 pipeline stage support" ON)
 
 if(KTQ_BUILD_TESTS)
   enable_testing()
@@ -107,7 +106,6 @@ target_include_directories(ktq_arch_common INTERFACE
   ${KTQ_OOT_ROOT}/common/ktq_arch
 )
 target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
-target_compile_definitions(ktq_arch_common INTERFACE KTQ_ENABLE_PP2XTP2=$<BOOL:${KTQ_ENABLE_PP2XTP2}>)
 
 # 3. Standalone OOT host test headers (rad_test.h, arch_fakes.h).
 add_library(ktq_test_headers INTERFACE)
@@ -128,13 +126,6 @@ if(KTQ_BUILD_TESTS)
   endif()
   add_test(NAME ktq_arch_m1_test COMMAND ktq_arch_m1_test)
   set_tests_properties(ktq_arch_m1_test PROPERTIES LABELS "host;unit;fast")
-
-  add_executable(pipe_relay_test
-    common/tests/pipe_relay_test.cpp
-  )
-  target_link_libraries(pipe_relay_test PRIVATE ktq_arch_common ktq_test_headers)
-  add_test(NAME pipe_relay_test COMMAND pipe_relay_test)
-  set_tests_properties(pipe_relay_test PROPERTIES LABELS "host;unit;fast")
 
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(

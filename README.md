@@ -92,7 +92,7 @@ Models use four support tiers toward `r1.0.0` (see [CONTRIBUTING.md](CONTRIBUTIN
 ## Documentation
 
 - **Build and Serving:** [Build and Packaging (`docs/BUILD.md`)](docs/BUILD.md) | [Serving Examples (`examples/README.md`)](examples/README.md) | [Conversion Recipes (`plugins/ktquant/recipes/README.md`)](plugins/ktquant/recipes/README.md) | [Plugin Options and Env Vars (`docs/ENVIRONMENT.md`)](docs/ENVIRONMENT.md)
-- **Architecture and Features:** [Stock `v2.10.1` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md) | [Experimental `PP2xTP2` (`docs/PP2XTP2.md`)](docs/PP2XTP2.md)
+- **Architecture and Features:** [Stock `v2.10.1` Parity Matrix (`docs/FEATURE_PARITY.md`)](docs/FEATURE_PARITY.md) | [Glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md)
 - **Project and Operations:** [Contributing and Tiers (`CONTRIBUTING.md`)](CONTRIBUTING.md) | [CI and Release Automation (`docs/AUTOMATION.md`)](docs/AUTOMATION.md) | [Quantization and Eval Tooling (`keptn42/ktq-tooling`)](https://codeberg.org/keptn42/ktq-tooling) | [Security Policy (`SECURITY.md`)](SECURITY.md)
 
 ## Credits and License

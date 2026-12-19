@@ -52,19 +52,6 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `RADIANCE_KTQ_DOWN_GATHER` | `1` | `0`, `1` | Tuning | Toggle fused `moe_ktq_down_gather` prefill down-projection plus scatter-gather (`ktqi_moe_bank.h`). |
 | `RADIANCE_DEBUG_ROUTING` | unset | non-empty | Debug / Test | Emit MoE routing diagnostics from `rad_block_moe_q_ktq.h`. |
 
-## Experimental Pipeline Parallelism (`PP2xTP2`, `common/ktq_arch/rad_pipe_relay.h`)
-
-These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across `qwen4_ktq.so`, `gemma4_ktq.so`, `bailing_ktq.so`, and `ricursive_ktq.so` when paired with the patched `hugypufy/radiance` (`pp2xtp2`) core build. `PP2xTP2` is strictly opt-in: plugins require BOTH a build with `-DKTQ_ENABLE_PP2XTP2=ON` (default) AND `RADIANCE_KTQ_PP2XTP2=1` in the environment alongside `RADIANCE_PIPE_STAGE`. Leave both variables unset for standard stock Radiance `v2.9.0` serving (zero overhead). See [docs/PP2XTP2.md](PP2XTP2.md) for setup and caveats.
-
-| Variable | Default | Values | Stability | Description |
-|---|---|---|---|---|
-| `RADIANCE_KTQ_PP2XTP2` | `0` (unset) | `0`, `1` | Experimental | Required runtime opt-in gate for `PP2xTP2`. When unset or not `1`, setting `RADIANCE_PIPE_STAGE` returns `RAD_E_UNSUPPORTED`. |
-| `RADIANCE_PIPE_STAGE` | unset | `0/2`, `1/2` (`start:end` test-only) | Experimental | Select pipeline stage (`0/2` producer, `1/2` consumer) in `rad_pipe_relay.h` and `pp2xtp2` core `Engine::pipe_role()`. Live serving requires `s/S` (`0/2`, `1/2`). |
-| `RADIANCE_PIPE_SHM` | `/dev/shm/radiance-pipe` | file path | Experimental | Shared memory mmap base path for `PipeRelay` hidden states (`<path>`) and `pp2xtp2` core `PipeTokens` (`<path>.tok`). |
-| `RADIANCE_PIPE_RING` | `4` | `2..16` | Experimental | Ring buffer slot depth in `PipeRelay` (`rad_pipe_relay.h`). |
-| `RADIANCE_PIPE_SYNC` | `0` | `0`, `1` | Experimental | Disable pinned host-memory staging and helper thread in `PipeRelay`, copying synchronously on the step stream. |
-| `RADIANCE_PIPE_DEBUG` | `0` | `0`, `1` | Debug / Test | Emit `PP pipe:` stage transfer timing logs to `stderr` (`rad_pipe_relay.h` and `pp2xtp2` core). |
-
 ## Qwen 4 and Ricursive Architecture Plugins (`qwen4_ktq.so`, `ricursive_ktq.so`)
 
 | Variable | Default | Values | Stability | Description |
@@ -73,8 +60,8 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 | `RADIANCE_Q4_F32_ROUTER` | `0` | `0`, `1` | Supported | Opt-in `f32` MoE router logits through top-k in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so`). Prefer YAML `plugin-options: f32-router:`. |
 | `RADIANCE_Q4_F32_RESID` | `0` | `0`, `1` | Supported | Opt-in `f32` HyperConn residual stream `h` and write gains `inj` in `qwen4_ktq.cpp` (requires `libr4d_qwen4moe.so` and BF16 HyperConn mix weights). Prefer YAML `plugin-options: f32-residual:`. |
 | `KTQ_FUSE_HC_JUNCTION` | `1` | `0`, `1` | Tuning | Enable fused HyperConn junction kernels (`libr4d_qwen4moe`) in `qwen4_ktq.cpp`. |
-| `RADIANCE_Q4_PREFILL_PIPE` | `0` | `0`, `1` | Tuning | Opt-in two-stream pipelined prefill on `TP2` and `PP2xTP2` stages (`0` keeps `4K` `pass_step` default on `TP2` and pipelined on `TP4`). |
-| `RADIANCE_Q4_SP_HC` | `1` | `0`, `1` | Tuning | Enable Sequence-Parallel HyperConn (`SP-HC`) inside `TP2`/`PP2xTP2` two-stream pipelined prefill (`0` disables). |
+| `RADIANCE_Q4_PREFILL_PIPE` | `0` | `0`, `1` | Tuning | Opt-in two-stream pipelined prefill on `TP2` (`0` keeps `4K` `pass_step` default on `TP2` and pipelined on `TP4`). |
+| `RADIANCE_Q4_SP_HC` | `1` | `0`, `1` | Tuning | Enable Sequence-Parallel HyperConn (`SP-HC`) inside `TP2` two-stream pipelined prefill (`0` disables). |
 | `RADIANCE_Q4_PREFILL_WREAD` | `1` | `0`, `1` | Tuning | Enable fused `hc_write_read` on non-all-reduce prefill slices (`TP1` and pipelined prefill; `0` disables). |
 | `RADIANCE_DEBUG_QSA` | unset | non-empty | Debug / Test | Print QSA block-selection diagnostics from `plugins/qwen4_ktq/rad_qsa.h`. |
 
@@ -140,4 +127,3 @@ These variables configure opt-in 2-stage pipeline parallelism (`PP2xTP2`) across
 
 - [docs/BUILD.md](BUILD.md): Build options, CMake toggles, and GPU gate usage.
 - [docs/GLOSSARY.md](GLOSSARY.md): Definitions of KTQ and Radiance terms.
-- [docs/PP2XTP2.md](PP2XTP2.md): Experimental `PP2xTP2` setup, launch topology, and caveats.
