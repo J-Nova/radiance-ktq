@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""upstream_watch.py -- detect new StillDeadcode/radiance releases, analyze ABI/header impact,
-and optionally open a deduped tracking issue + automated Draft port PR on Codeberg.
+"""Detect new StillDeadcode/radiance releases and analyze OOT ABI and header impact.
 
-Zero external dependencies (Python 3 stdlib only).
+Optionally opens a deduplicated tracking issue and an automated Draft port PR
+on Codeberg. Uses Python 3 standard library only.
 
 Subcommands:
-  check   Check Codeberg latest release (and optional Docker Hub image tag) vs radiance-target.json.
-  report  Generate an ASCII Markdown impact report from an upstream git checkout (from_ref..to_ref).
-  sync    End-to-end watcher: check latest release, generate impact report, open deduped tracking
-          issue, and optionally bump + push a Draft port PR to trigger CPU CI immediately.
+  check   Compare the latest upstream tag (and optional Docker Hub tag) to radiance-target.json.
+  report  Generate a pure-ASCII Markdown impact report from an upstream git checkout.
+  sync    Check the latest release, build the impact report, open a tracking issue,
+          and optionally open a Draft port PR.
 """
 
 from __future__ import annotations
@@ -173,6 +173,7 @@ def analyze_upstream_diff(
         "arch/deepseek",
         "arch/museglimmer",
         "arch/mistrallarge5",
+        "arch/nemochonk",
     )
     arch_files = [
         f for _, f in changed_files
@@ -291,7 +292,7 @@ def render_impact_report(
     risk = classify_risk(analysis)
     risk_badge = risk["level"].upper()
     abi_line = (
-        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 15 OOT plugins)"
+        f"ABI `{old_abi}` -> **`{new_abi}`** (ABI bump required across all 21 OOT plugins)"
         if analysis["abi_bumped"]
         else f"ABI `{new_abi}` (unchanged from `{old_abi}`)"
     )
@@ -332,7 +333,7 @@ def render_impact_report(
         for hit in analysis["vendored_hits"]:
             lines.append(f"  - `{hit['local']}` <- `{hit['upstream']}`")
     else:
-        lines.append("- **Vendored headers touched upstream:** None (`rad_block_gemma4_unified.h`, `rad_block_ple.h`, `rad_qsa.h` unchanged)")
+        lines.append("- **Vendored headers touched upstream:** None (all tracked vendored headers unchanged)")
 
     if analysis["arch_common_files"]:
         lines.append("- **`arch/common/` changed:** " + ", ".join(f"`{f}`" for f in analysis["arch_common_files"][:20]))
@@ -364,7 +365,7 @@ def render_impact_report(
         "## Acceptance Checklist",
         f"- [ ] Run `python3 tools/bump_radiance_version.py --version {target_version} --abi {new_abi or old_abi}` and review ABI/header diff",
         "- [ ] Sync any touched vendored headers and mirror relevant upstream architecture/kernel bugfixes",
-        "- [ ] CPU CI green on port PR (GCC + Clang `HIP=OFF`, `ctest -L host`, `rad-schemas` `0 disagree`, 12 isolated builds, `lint_repo.py --privacy`)",
+        "- [ ] CPU CI green on port PR (GCC + Clang `HIP=OFF`, `ctest -L host`, `rad-schemas` `0 disagree`, 16 isolated builds, `lint_repo.py --privacy`)",
         f"- [ ] Extract `stilldeadcode/radiance:{target_version}` SDK and run full `tools/auto_release_gate.sh` (`verify_oot.sh`, `radisa`, `package_release.sh`, `smoke_docker_oot.sh --tarball`)",
         "- [ ] Live RDNA 4 smoke / parity gate PASS on affected Tier 1 / Tier 2 models",
         "- [ ] Update `CHANGELOG.md` (with per-contributor summaries and `CONTRIBUTORS.md` link), `README.md`, and cut release after maintainer approval",

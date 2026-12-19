@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""check_release_ready.py -- deterministic Pre-Tag / Pre-Draft release readiness gate.
+"""Run deterministic pre-tag and pre-draft release readiness checks.
 
-Verifies all mandatory release criteria before staging a Draft release or tagging:
-  1. radiance-target.json sync (bump_radiance_version.py --check)
-  2. Configs, workflows, recipes, CHANGELOG.md, CONTRIBUTORS.md (validate_ci_configs.py)
-     plus explicit check that CHANGELOG.md contains a section for --version with
-     CONTRIBUTORS.md and Full Changelog links
+Verifies mandatory release gates before staging a Draft release or tagging:
+  1. Target version and ABI sync (bump_radiance_version.py --check)
+  2. Configs, workflows, recipes, CHANGELOG.md, and CONTRIBUTORS.md
+     (validate_ci_configs.py) plus a section check for --version
   3. Repository hygiene and privacy lint (lint_repo.py --privacy)
-  4. Artifact integrity (--tarball matches --sha256; optional --gate-report JSON checks)
-  5. Risk guardrail (--risk-level low passes automatically; medium/high require explicit opt-in)
+  4. Artifact integrity (--tarball, --sha256, plugin-manifest.json, --gate-report)
+  5. Risk guardrail (--risk-level low passes; medium/high require opt-in)
   6. Codeberg main HEAD CI status == success (unless --offline)
-  7. Codeberg milestone zero-open-issues gate (when --milestone is set and not --offline)
+  7. Codeberg milestone zero-open-issues gate (when --milestone is set)
 
-Zero external dependencies (Python 3 stdlib only).
+Uses Python 3 standard library only.
 """
 
 from __future__ import annotations
@@ -256,16 +255,16 @@ def evaluate_release_readiness(args: argparse.Namespace) -> dict:
     ok, detail = _run_py_tool(repo / "tools/bump_radiance_version.py", "--repo", str(repo), "--check", cwd=repo)
     add("target_sync", ok, detail)
 
-    # 2. Configs, recipes, CHANGELOG structure, CONTRIBUTORS.md
-    ok, detail = _run_py_tool(repo / "tools/validate_ci_configs.py", cwd=repo)
+    # 2. Configs, recipes, CHANGELOG structure, and CONTRIBUTORS.md
+    ok, detail = _run_py_tool(repo / "tools/validate_ci_configs.py", str(repo), cwd=repo)
     add("validate_ci_configs", ok, detail)
 
     # 3. Specific version CHANGELOG entry
     ok, detail = check_changelog_entry(repo, args.version)
     add("changelog_entry", ok, detail)
 
-    # 4. Privacy & ASCII lint
-    ok, detail = _run_py_tool(repo / "tools/lint_repo.py", "--privacy", cwd=repo)
+    # 4. Privacy and ASCII lint
+    ok, detail = _run_py_tool(repo / "tools/lint_repo.py", "--root", str(repo), "--privacy", cwd=repo)
     add("privacy_lint", ok, detail)
 
     # 5. Risk guardrail
@@ -340,7 +339,7 @@ def render_markdown(result: dict) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Verify all pre-tag / pre-draft release gates.")
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", required=True, help="Release tag version (e.g. ktq-2.9.0-r0.6.6)")
+    ap.add_argument("--version", required=True, help="Release tag version (e.g. ktq-2.11.0-r0.7.0)")
     ap.add_argument("--commit", default="", help="Commit SHA to verify Codeberg CI status (default: HEAD)")
     ap.add_argument("--milestone", default="", help="Codeberg milestone title to enforce open_issues == 0")
     ap.add_argument("--tarball", default="", help="Path to packaged .tar.gz release archive")
