@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+/* r4d_mtp_fused.hip -- Chained single-pass RDNA 4 MTP junction kernels (n = 3072, group = 128/256):
+ *
+ *   1. mtp_enorm_hnorm_had_quant_i8g:
+ *      Fuses RMSNorm(embedding; en) + RMSNorm(hidden; hn) + concat + FWHT128 + i8g into ONE
+ *      2*M-block chained launch (zero concat HBM round-trip; 3 launches -> 1 per MTP round).
+ *
+ *   2. mtp_join_dual_norm_had_quant_i8g:
+ *      Fuses optional draft_out_ids gather + r1 = x0 + branch + RMSNorm/FWHT128/i8g(r1; fn) +
+ *      RMSNorm/FWHT128/i8g(x0; sn) (with BF16 route.x) into ONE M-block chained launch
+ *      (replaces 7 launches on history pass and 3 launches on draft rounds 2..depth).
+ */
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+
+#include "r4d_args.h"
+#include "../../common/r4d_chain.h"
+#include "r4d_common.h"
+#include "r4d_emit.h"
+#include "r4d_q8.h"
+#include "r4d_plugin.h"
+
+namespace {
+
+constexpr uint32_t kMtpN       = 3072u;
+constexpr uint32_t kMtpThreads = 384u; /* 12 wave32s x 8 elems/thread = 3072 */
+constexpr int      kMtpWaves   = 12;
+
+__device__ __forceinline__ uint16_t mtp_rne_bf16(float f) {
+    return (uint16_t)(bf16_hi_rne_nan(f) >> 16);
+}
+
+__device__ __forceinline__ float mtp_bf_f32(uint16_t h) {
+    return bf16_to_f32(h);
+}
+
+__device__ __forceinline__ float mtp_xor_lane_f(float v, int mask) {
+    const int l = (int)(threadIdx.x & 31u);
+    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
+}
+
+__device__ __forceinline__ float mtp_wave_sum_f(float v) {
+    v += mtp_xor_lane_f(v, 1);
+    v += mtp_xor_lane_f(v, 2);
+    v += mtp_xor_lane_f(v, 4);
+    v += mtp_xor_lane_f(v, 8);
+    v += mtp_xor_lane_f(v, 16);
+    return v;
+}
+
+__device__ __forceinline__ float mtp_halfwave_max_f(float v) {
+    v = fmaxf(v, mtp_xor_lane_f(v, 1));
+    v = fmaxf(v, mtp_xor_lane_f(v, 2));
+    v = fmaxf(v, mtp_xor_lane_f(v, 4));
+    v = fmaxf(v, mtp_xor_lane_f(v, 8));
+    return v;
+}
+
+__device__ __forceinline__ float mtp_wave_max_f(float v) {
+    v = mtp_halfwave_max_f(v);
+    v = fmaxf(v, mtp_xor_lane_f(v, 16));
+    return v;
+}
+
+__device__ __forceinline__ void mtp_fwht128_8(float (&v)[8], int lane) {
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = v[i], b = v[i + 1];
+        v[i] = a + b; v[i + 1] = a - b;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        const float a0 = v[i], a1 = v[i + 1], b0 = v[i + 2], b1 = v[i + 3];
+        v[i]     = a0 + b0; v[i + 2] = a0 - b0;
+        v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = v[i], b = v[i + 4];
+        v[i] = a + b; v[i + 4] = a - b;
+    }
+#pragma unroll
+    for (int bit = 0; bit < 4; ++bit) {
+        const int mask = 1 << bit;
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float o = mtp_xor_lane_f(v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+}
+
+template <int SUB>
+__device__ __forceinline__ void mtp_emit_port(
+    const float (&x)[8], float rs, const float* __restrict__ gain,
+    int8_t* __restrict__ q8, float* __restrict__ s8, uint16_t* __restrict__ xo,
+    uint32_t row, uint32_t tid, int wave, int lane,
+    uint32_t col_off, uint32_t grp_off, long q_ld, long sc_ld, long x_ld)
+{
+    const uint32_t c0 = tid * 8u;
+    const float4 g0 = *(const float4*)(gain + c0);
+    const float4 g1 = *(const float4*)(gain + c0 + 4u);
+    const float gw[8] = { g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w };
+
+    float v[8];
+    uint16_t ob[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint16_t hb = mtp_rne_bf16((x[j] * rs) * gw[j]);
+        ob[j] = hb;
+        v[j]  = mtp_bf_f32(hb);
+    }
+    if (xo) {
+        *(uint4*)(xo + (long)row * x_ld + c0) = make_uint4(
+            (uint32_t)ob[0] | ((uint32_t)ob[1] << 16),
+            (uint32_t)ob[2] | ((uint32_t)ob[3] << 16),
+            (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
+            (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
+    }
+
+    mtp_fwht128_8(v, lane);
+    float mx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
+    mx = (SUB == 2) ? mtp_wave_max_f(mx) : mtp_halfwave_max_f(mx);
+    const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
+    const float inv = 1.0f / sc;
+    if constexpr (SUB == 2) {
+        if (lane == 0) s8[(long)row * sc_ld + grp_off + wave] = sc;
+    } else {
+        if ((lane & 15) == 0) s8[(long)row * sc_ld + grp_off + wave * 2 + (lane >> 4)] = sc;
+    }
+    const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+    const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
+    *(uint2*)(q8 + (long)row * q_ld + col_off + c0) = make_uint2(pk0, pk1);
+}
+
+/* =================================================== 1. mtp_enorm_hnorm_had_quant_i8g */
+
+template <int SUB, class CH>
+__global__ __launch_bounds__(kMtpThreads)
+void mtp_enorm_hnorm_had_quant_i8g_kernel(
+    const uint16_t* __restrict__ emb,
+    const uint16_t* __restrict__ hid,
+    const float*    __restrict__ en,
+    const float*    __restrict__ hn,
+    int8_t*         __restrict__ q8,
+    float*          __restrict__ s8,
+    long emb_ld, long hid_ld, long q_ld, long sc_ld, float eps)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+
+    __shared__ float s_ss[kMtpWaves];
+
+    const uint32_t half = blockIdx.x; /* 0 = emb/en, 1 = hid/hn */
+    const uint32_t row  = blockIdx.y;
+    const uint32_t tid  = threadIdx.x;
+    const int      wave = (int)(tid >> 5);
+    const int      lane = (int)(tid & 31u);
+
+    const uint16_t* const src  = half ? (hid + (long)row * hid_ld) : (emb + (long)row * emb_ld);
+    const float*    const gain = half ? hn : en;
+    const uint4 in = *(const uint4*)(src + tid * 8u);
+    const uint32_t w[4] = { in.x, in.y, in.z, in.w };
+    float x[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = mtp_bf_f32((uint16_t)w[i]);
+        const float b = mtp_bf_f32((uint16_t)(w[i] >> 16));
+        x[2 * i]     = a;
+        x[2 * i + 1] = b;
+        ss = fmaf(a, a, ss);
+        ss = fmaf(b, b, ss);
+    }
+    ss = mtp_wave_sum_f(ss);
+    if (lane == 0) s_ss[wave] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMtpWaves; ++i) tot += s_ss[i];
+    const float rs = rsqrtf(tot * (1.0f / (float)kMtpN) + eps);
+
+    const uint32_t col_off = half ? kMtpN : 0u;
+    const uint32_t grp_off = half ? (SUB == 2 ? (uint32_t)kMtpWaves : (uint32_t)(2 * kMtpWaves)) : 0u;
+    mtp_emit_port<SUB>(x, rs, gain, q8, s8, nullptr, row, tid, wave, lane,
+                       col_off, grp_off, q_ld, sc_ld, 0);
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* ================================================== 2. mtp_join_dual_norm_had_quant_i8g */
+
+template <int SUB, class CH>
+__global__ __launch_bounds__(kMtpThreads)
+void mtp_join_dual_norm_had_quant_i8g_kernel(
+    const uint16_t* __restrict__ x0,
+    const uint16_t* __restrict__ br,
+    const int32_t*  __restrict__ ids, /* optional proposal row gather indices */
+    const float*    __restrict__ fn,
+    const float*    __restrict__ sn,
+    uint16_t*       __restrict__ r1,
+    int8_t*         __restrict__ fq8,
+    float*          __restrict__ fs8,
+    uint16_t*       __restrict__ fx,  /* optional */
+    int8_t*         __restrict__ rq8,
+    float*          __restrict__ rs8,
+    uint16_t*       __restrict__ rx,  /* optional (required for BF16 router) */
+    long x0_ld, long br_ld, long r1_ld,
+    long fq_ld, long fs_ld, long fx_ld,
+    long rq_ld, long rs_ld, long rx_ld, float eps)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+
+    __shared__ float s_ss_r[kMtpWaves];
+    __shared__ float s_ss_x[kMtpWaves];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const int      wave = (int)(tid >> 5);
+    const int      lane = (int)(tid & 31u);
+    const uint32_t src  = ids ? (uint32_t)__hip_atomic_load(&ids[row], __ATOMIC_RELAXED,
+                                                            __HIP_MEMORY_SCOPE_AGENT)
+                              : row;
+
+    const uint4 xv = *(const uint4*)(x0 + (long)src * x0_ld + tid * 8u);
+    const uint4 bv = *(const uint4*)(br + (long)src * br_ld + tid * 8u);
+    const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
+    const uint32_t bw[4] = { bv.x, bv.y, bv.z, bv.w };
+
+    float xf[8], rf[8];
+    uint32_t ro[4];
+    float ssr = 0.0f, ssx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float x_lo = mtp_bf_f32((uint16_t)xw[i]);
+        const float x_hi = mtp_bf_f32((uint16_t)(xw[i] >> 16));
+        const float b_lo = mtp_bf_f32((uint16_t)bw[i]);
+        const float b_hi = mtp_bf_f32((uint16_t)(bw[i] >> 16));
+        const uint16_t r_lo = mtp_rne_bf16(x_lo + b_lo);
+        const uint16_t r_hi = mtp_rne_bf16(x_hi + b_hi);
+        ro[i] = (uint32_t)r_lo | ((uint32_t)r_hi << 16);
+        const float rv0 = mtp_bf_f32(r_lo);
+        const float rv1 = mtp_bf_f32(r_hi);
+        xf[2 * i]     = x_lo;
+        xf[2 * i + 1] = x_hi;
+        rf[2 * i]     = rv0;
+        rf[2 * i + 1] = rv1;
+        ssx = fmaf(x_lo, x_lo, ssx);
+        ssx = fmaf(x_hi, x_hi, ssx);
+        ssr = fmaf(rv0, rv0, ssr);
+        ssr = fmaf(rv1, rv1, ssr);
+    }
+    *(uint4*)(r1 + (long)row * r1_ld + tid * 8u) = make_uint4(ro[0], ro[1], ro[2], ro[3]);
+
+    ssr = mtp_wave_sum_f(ssr);
+    ssx = mtp_wave_sum_f(ssx);
+    if (lane == 0) {
+        s_ss_r[wave] = ssr;
+        s_ss_x[wave] = ssx;
+    }
+    __syncthreads();
+
+    float tr = 0.0f, tx = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kMtpWaves; ++i) {
+        tr += s_ss_r[i];
+        tx += s_ss_x[i];
+    }
+    const float inv_r = rsqrtf(tr * (1.0f / (float)kMtpN) + eps);
+    const float inv_x = rsqrtf(tx * (1.0f / (float)kMtpN) + eps);
+
+    mtp_emit_port<SUB>(rf, inv_r, fn, fq8, fs8, fx, row, tid, wave, lane, 0u, 0u, fq_ld, fs_ld, fx_ld);
+    mtp_emit_port<SUB>(xf, inv_x, sn, rq8, rs8, rx, row, tid, wave, lane, 0u, 0u, rq_ld, rs_ld, rx_ld);
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 6) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* temb = r4d_opt(a, 0);
+    const RadTensor* thid = r4d_opt(a, 1);
+    const RadTensor* ten  = r4d_opt(a, 2);
+    const RadTensor* thn  = r4d_opt(a, 3);
+    const RadTensor* tq   = r4d_opt(a, 4);
+    const RadTensor* ts   = r4d_opt(a, 5);
+    if (!temb || !thid || !ten || !thn || !tq || !ts ||
+        !temb->data || !thid->data || !ten->data || !thn->data || !tq->data || !ts->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (temb->dtype != RAD_BF16 || thid->dtype != RAD_BF16 ||
+        ten->dtype != RAD_F32 || thn->dtype != RAD_F32 ||
+        tq->dtype != RAD_I8 || ts->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+
+    const long n   = (long)r4d_geti_or(a, "n", kMtpN);
+    const long grp = (long)r4d_geti_or(a, "group", 256);
+    const float eps = (float)r4d_getf(a, "eps", 1e-5);
+    if (n != (long)kMtpN || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
+    const long M = std::min<long>((long)temb->shape[0], (long)r4d_geti_or(a, "M", (long)temb->shape[0]));
+    if (M < 1 || M > 65535) return R4D_NO(RAD_E_SHAPE);
+    if (temb->rank != 2 || thid->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
+        temb->stride[1] != 1 || thid->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
+        (long)temb->shape[1] < n || (long)thid->shape[1] < n ||
+        (long)tq->shape[1] < 2 * n || (long)ts->shape[1] < (2 * n) / grp ||
+        r4d_numel(ten) < n || r4d_numel(thn) < n ||
+        ((uintptr_t)temb->data & 15u) || ((uintptr_t)thid->data & 15u) ||
+        ((uintptr_t)ten->data & 15u) || ((uintptr_t)thn->data & 15u) ||
+        ((uintptr_t)tq->data & 7u) || (temb->stride[0] & 7) || (thid->stride[0] & 7) ||
+        (tq->stride[0] & 7))
+        return R4D_NO(RAD_E_SHAPE);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const hipStream_t st = (hipStream_t)s;
+    const dim3 grid(2u, (unsigned)M);
+#define MTP_EH_EMIT(SUB_, CH_) \
+    R4D_EMIT(st, (mtp_enorm_hnorm_had_quant_i8g_kernel<SUB_, CH_>), grid, dim3(kMtpThreads), 0, \
+             (const uint16_t*)temb->data, (const uint16_t*)thid->data, \
+             (const float*)ten->data, (const float*)thn->data, \
+             (int8_t*)tq->data, (float*)ts->data, \
+             (long)temb->stride[0], (long)thid->stride[0], (long)tq->stride[0], (long)ts->stride[0], eps)
+    if (grp == 256) return ch ? MTP_EH_EMIT(2, r4dchain) : MTP_EH_EMIT(2, R4dUnchained);
+    return ch ? MTP_EH_EMIT(1, r4dchain) : MTP_EH_EMIT(1, R4dUnchained);
+#undef MTP_EH_EMIT
+}
+
+extern "C" int r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 12) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* tx0  = r4d_opt(a, 0);
+    const RadTensor* tbr  = r4d_opt(a, 1);
+    const RadTensor* tids = r4d_opt(a, 2); /* optional */
+    const RadTensor* tfn  = r4d_opt(a, 3);
+    const RadTensor* tsn  = r4d_opt(a, 4);
+    const RadTensor* tr1  = r4d_opt(a, 5);
+    const RadTensor* tfq  = r4d_opt(a, 6);
+    const RadTensor* tfs  = r4d_opt(a, 7);
+    const RadTensor* tfx  = r4d_opt(a, 8);  /* optional */
+    const RadTensor* trq  = r4d_opt(a, 9);
+    const RadTensor* trs  = r4d_opt(a, 10);
+    const RadTensor* trx  = r4d_opt(a, 11); /* optional */
+    if (!tx0 || !tbr || !tfn || !tsn || !tr1 || !tfq || !tfs || !trq || !trs ||
+        !tx0->data || !tbr->data || !tfn->data || !tsn->data || !tr1->data ||
+        !tfq->data || !tfs->data || !trq->data || !trs->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (tx0->dtype != RAD_BF16 || tbr->dtype != RAD_BF16 || tr1->dtype != RAD_BF16 ||
+        tfn->dtype != RAD_F32 || tsn->dtype != RAD_F32 ||
+        tfq->dtype != RAD_I8 || tfs->dtype != RAD_F32 ||
+        trq->dtype != RAD_I8 || trs->dtype != RAD_F32 ||
+        (tids && tids->data && tids->dtype != RAD_I32) ||
+        (tfx && tfx->data && tfx->dtype != RAD_BF16) ||
+        (trx && trx->data && trx->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+
+    const long n   = (long)r4d_geti_or(a, "n", kMtpN);
+    const long grp = (long)r4d_geti_or(a, "group", 256);
+    const float eps = (float)r4d_getf(a, "eps", 1e-5);
+    if (n != (long)kMtpN || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
+    const long M_r1 = (long)tr1->shape[0];
+    const long M    = std::min<long>(M_r1, (long)r4d_geti_or(a, "M", M_r1));
+    if (M < 1 || M > 65535) return R4D_NO(RAD_E_SHAPE);
+    if (tx0->rank != 2 || tbr->rank != 2 || tr1->rank != 2 ||
+        tfq->rank != 2 || tfs->rank != 2 || trq->rank != 2 || trs->rank != 2 ||
+        tx0->stride[1] != 1 || tbr->stride[1] != 1 || tr1->stride[1] != 1 ||
+        tfq->stride[1] != 1 || tfs->stride[1] != 1 || trq->stride[1] != 1 || trs->stride[1] != 1 ||
+        (long)tx0->shape[1] < n || (long)tbr->shape[1] < n || (long)tr1->shape[1] < n ||
+        (long)tfq->shape[1] < n || (long)tfs->shape[1] < n / grp ||
+        (long)trq->shape[1] < n || (long)trs->shape[1] < n / grp ||
+        r4d_numel(tfn) < n || r4d_numel(tsn) < n ||
+        ((uintptr_t)tx0->data & 15u) || ((uintptr_t)tbr->data & 15u) || ((uintptr_t)tr1->data & 15u) ||
+        ((uintptr_t)tfn->data & 15u) || ((uintptr_t)tsn->data & 15u) ||
+        ((uintptr_t)tfq->data & 7u) || ((uintptr_t)trq->data & 7u) ||
+        (tx0->stride[0] & 7) || (tbr->stride[0] & 7) || (tr1->stride[0] & 7) ||
+        (tfq->stride[0] & 7) || (trq->stride[0] & 7))
+        return R4D_NO(RAD_E_SHAPE);
+
+    uint16_t* fx_p = (tfx && tfx->data) ? (uint16_t*)tfx->data : nullptr;
+    long fx_ld = 0;
+    if (fx_p) {
+        if (tfx->rank != 2 || tfx->stride[1] != 1 || (long)tfx->shape[1] < n ||
+            ((uintptr_t)fx_p & 15u) || (tfx->stride[0] & 7))
+            return R4D_NO(RAD_E_SHAPE);
+        fx_ld = (long)tfx->stride[0];
+    }
+    uint16_t* rx_p = (trx && trx->data) ? (uint16_t*)trx->data : nullptr;
+    long rx_ld = 0;
+    if (rx_p) {
+        if (trx->rank != 2 || trx->stride[1] != 1 || (long)trx->shape[1] < n ||
+            ((uintptr_t)rx_p & 15u) || (trx->stride[0] & 7))
+            return R4D_NO(RAD_E_SHAPE);
+        rx_ld = (long)trx->stride[0];
+    }
+    const int32_t* ids_p = (tids && tids->data) ? (const int32_t*)tids->data : nullptr;
+    if (ids_p && (r4d_numel(tids) < M || !r4d_contig(tids))) return R4D_NO(RAD_E_SHAPE);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const hipStream_t st = (hipStream_t)s;
+#define MTP_JN_EMIT(SUB_, CH_) \
+    R4D_EMIT(st, (mtp_join_dual_norm_had_quant_i8g_kernel<SUB_, CH_>), dim3((unsigned)M), \
+             dim3(kMtpThreads), 0, \
+             (const uint16_t*)tx0->data, (const uint16_t*)tbr->data, ids_p, \
+             (const float*)tfn->data, (const float*)tsn->data, \
+             (uint16_t*)tr1->data, \
+             (int8_t*)tfq->data, (float*)tfs->data, fx_p, \
+             (int8_t*)trq->data, (float*)trs->data, rx_p, \
+             (long)tx0->stride[0], (long)tbr->stride[0], (long)tr1->stride[0], \
+             (long)tfq->stride[0], (long)tfs->stride[0], fx_ld, \
+             (long)trq->stride[0], (long)trs->stride[0], rx_ld, eps)
+    if (grp == 256) return ch ? MTP_JN_EMIT(2, r4dchain) : MTP_JN_EMIT(2, R4dUnchained);
+    return ch ? MTP_JN_EMIT(1, r4dchain) : MTP_JN_EMIT(1, R4dUnchained);
+#undef MTP_JN_EMIT
+}

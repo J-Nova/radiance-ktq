@@ -221,14 +221,21 @@ struct NemoChonkRelu2Mlp {
         }
         return RAD_OK;
     }
-    void step(RadCtx* c, int64_t T) const {
-        up.step(c, in, hup, T);
+    void step_up(RadCtx* c, int64_t T) const { up.step(c, in, hup, T); }
+    void step_act(RadCtx* c, int64_t T) const {
         if (op_act_i8)
             RAD_ISSUE_N(c, op_act_i8, T, brows(hup, T), brows(ff.q8, T), brows(ff.s8, T), RAD_NONE);
         else
             act.step(c, hup, T);
+    }
+    void step_down(RadCtx* c, int64_t T) const {
         down.step(c, ff, out, T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * n_embd, brows(out, T), RAD_NONE);
+    }
+    void step(RadCtx* c, int64_t T) const {
+        step_up(c, T);
+        step_act(c, T);
+        step_down(c, T);
     }
 };
 
@@ -325,8 +332,18 @@ struct NemoChonkMoe {
     NormQuant         ln_nq{};
     NemoChonkRelu2Mlp shared{};
     MoeQKTQ           moe{};
-    rad_op            op_lat_ar = 0, op_add = 0;
+    rad_op            op_lat_ar = 0, op_lat_gather_ar = 0, op_add = 0;
+    int64_t           lat_gather_ar_max_rows = 0;
     bool              shared_own_reduce = true;
+
+    static bool want_fuse_lat_gather_ar() {
+        const char* e = std::getenv("RADIANCE_NEMO_FUSE_LAT_GATHER_AR");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_side_shared() {
+        const char* e = std::getenv("RADIANCE_NEMO_SIDE_SHARED");
+        return !(e && e[0] == '0' && !e[1]);
+    }
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
         return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
@@ -438,6 +455,16 @@ struct NemoChonkMoe {
         if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
         RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sff, 0,
                                        i8, !i8, g8));
+        if (want_side_shared()) {
+            /* Exclude shared-arm scratch from routed-arm buffer aliasing so SideOps can overlap. */
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w->sup));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.x));
+            if (w->sff.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q8));
+            if (w->sff.s8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.s8));
+            if (w->sff.q)  RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q));
+            if (w->sff.s)  RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.s));
+            RAD_ARCH_TRY(rad_buf_concurrent(b, w->sout));
+        }
         if (!g.w_bf16)
             RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
         /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (sec.6.2's
@@ -543,6 +570,31 @@ struct NemoChonkMoe {
                                  rad_op_declared(b, "ar_rmsnorm_had_quant_i8g"))
                                     ? kArExact : kArNone;
             RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent, 0, 0, fuse_ar));
+            op_lat_gather_ar = 0;
+            lat_gather_ar_max_rows = 0;
+            if (g.world == 2 && !g.w_bf16 && s.latent == 768 && !moe.op_combine &&
+                w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 &&
+                (w.ln.g8 == 128 || w.ln.g8 == 256) && want_fuse_lat_gather_ar() &&
+                rad_op_declared(b, "ar_moe_gather_rmsnorm_had_quant_i8g")) {
+                const int64_t cap = std::min<int64_t>(std::min<int64_t>(g.max_tok, moe.c.rows), 64);
+                const RadParam lps[] = {
+                    RAD_INT("world_size", g.world), RAD_RANGE("M", 1, cap),
+                    RAD_INT("n", s.latent), RAD_INT("top_k", s.top_k),
+                    RAD_INT("group", w.ln.g8), RAD_F64("eps", s.eps),
+                    RAD_STR("dtype", "bf16"),
+                };
+                const rad_weight lws[] = { w_lnorm };
+                rad_op lh = rad_decl_op(b, "ar_moe_gather_rmsnorm_had_quant_i8g",
+                                        lps, (int)(sizeof lps / sizeof lps[0]), lws, 1);
+                if (!lh) return RAD_E_INVAL;
+                const rad_buf rds[] = { w.moe.edn, w.moe.ew, w.moe.sorted };
+                const rad_buf wrs[] = { w.ln.q8, w.ln.s8 };
+                rad_op_reads(b, lh, rds, 3);
+                rad_op_writes(b, lh, wrs, 2);
+                op_lat_gather_ar = lh;
+                lat_gather_ar_max_rows = cap;
+                moe.gather_lat_ar_rows = cap;
+            }
         }
         RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.embd, s.latent,
                                  RAD_SHARD_NONE, grp,
@@ -576,16 +628,52 @@ struct NemoChonkMoe {
     void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
 
 private:
+    struct SharedSide {
+        RadCtx* c;
+        const NemoChonkRelu2Mlp* sh;
+        int64_t T;
+        int next = 0;
+        static void thunk(void* u, int stage) {
+            auto* s = static_cast<SharedSide*>(u);
+            if (stage == 0 && s->next <= 0) { s->sh->step_up(s->c, s->T);   s->next = 1; }
+            if (stage == 1 && s->next <= 1) { s->sh->step_act(s->c, s->T);  s->next = 2; }
+            if (stage == 2 && s->next <= 2) { s->sh->step_down(s->c, s->T); s->next = 3; }
+        }
+        void flush() {
+            if (next <= 0) { sh->step_up(c, T);   next = 1; }
+            if (next <= 1) { sh->step_act(c, T);  next = 2; }
+            if (next <= 2) { sh->step_down(c, T); next = 3; }
+        }
+    };
+
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         fc1.step(c, w.shortcut, w.lat.x, T);
-        if (has_lat_q) lat_q.step(c, T);
-        if (batch) moe.step(c, batch);
-        else       moe.step_rows(c, T);
-        if (op_lat_ar && !ln_nq.takes_ar(T))
-            RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
-        ln_nq.step(c, T);
+        const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+                                (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
+        if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
+        const bool use_side = want_side_shared() && T <= moe.c.rows;
+        SharedSide sd{ c, &shared, T, 0 };
+        const SideOps so{ &SharedSide::thunk, &sd };
+        const SideOps* sop = use_side ? &so : nullptr;
+        if (batch) moe.step(c, batch, sop);
+        else       moe.step_rows(c, T, nullptr, nullptr, nullptr, sop);
+        if (op_lat_gather_ar && moe.gather_lat_ar_takes(T)) {
+            RAD_ISSUE_N(c, op_lat_gather_ar, T,
+                        brows(w.moe.edn, T * s.top_k),
+                        brows(w.moe.ew, T),
+                        brows(w.moe.sorted, T * s.top_k),
+                        RAD_W(w_lnorm),
+                        brows(w.ln.q8, T),
+                        brows(w.ln.s8, T),
+                        RAD_NONE);
+        } else {
+            if (op_lat_ar && !ln_nq.takes_ar(T))
+                RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
+            ln_nq.step(c, T);
+        }
         fc2.step(c, w.ln, w.out, T);
-        shared.step(c, T);
+        if (use_side) sd.flush();
+        else          shared.step(c, T);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
                         brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));

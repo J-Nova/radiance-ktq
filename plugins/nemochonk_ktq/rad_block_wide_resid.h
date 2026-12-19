@@ -41,6 +41,7 @@
 #include <arch/rad_linear.h>
 
 #include <cmath>
+#include <cstdlib>
 
 namespace rad {
 namespace arch {
@@ -94,21 +95,12 @@ struct WideRead {
     rad_buf    S = 0, rd = 0;
     bool       write_x = true;
 
-    /* `name` is the declared stem ("blk.3.attn_read"); the logit is declared `<name>.logit` and
-     * the gain `<name>_norm.weight`. When `decl_ops` is false, only the weights are mapped and
-     * declared (for WideRead2 dual-port fusion). */
-    int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
-                const char* name, const Src& src, rad_buf streams, rad_buf scratch,
-                const ActQ& out, bool want_x = true, bool decl_ops = true) {
+    /* Declare only the port weights (allows a preceding WideWrite to fuse this read). */
+    int declare_weights(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
+                        int layer, const char* name, const Src& src) {
         cfg = c;
-        S = streams;
-        rd = scratch;
-        out_act = out;
-        write_x = want_x;
-        op_read = 0;
-        op_fused_i8 = 0;
-        if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain || !S || !rd || !out.x)
-            return RAD_E_INVAL;
+        if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain) return RAD_E_INVAL;
+        if (logit && gain) return RAD_OK;
         const char* ln = nm.f("%s.logit", name);
         const char* gn = nm.f("%s_norm.weight", name);
         RAD_ARCH_TRY(map_copy(b, ln, src.logit));
@@ -117,7 +109,23 @@ struct WideRead {
                        grp_layer(layer));
         gain = decl_w(b, gn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                       grp_layer(layer));
-        if (!logit || !gain) return RAD_E_INVAL;
+        return (logit && gain) ? RAD_OK : RAD_E_INVAL;
+    }
+
+    /* `name` is the declared stem ("blk.3.attn_read"); the logit is declared `<name>.logit` and
+     * the gain `<name>_norm.weight`. When `decl_ops` is false, only the weights are mapped and
+     * declared (for WideRead2 dual-port fusion). */
+    int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
+                const char* name, const Src& src, rad_buf streams, rad_buf scratch,
+                const ActQ& out, bool want_x = true, bool decl_ops = true) {
+        S = streams;
+        rd = scratch;
+        out_act = out;
+        write_x = want_x;
+        op_read = 0;
+        op_fused_i8 = 0;
+        if (!S || !rd || !out.x) return RAD_E_INVAL;
+        RAD_ARCH_TRY(declare_weights(b, nm, g, c, layer, name, src));
         if (!decl_ops) return RAD_OK;
 
         const bool can_fuse = (g.n_embd == 3072 && out.q8_fed && out.q8_rot && out.q8 && out.s8 &&
@@ -198,24 +206,42 @@ struct WideWrite {
         const char* write_logit     = nullptr;   /* `...writer.write_logit` [streams] */
         const char* retention_logit = nullptr;   /* `...writer.discount.retention_logit` */
     };
+    struct NextRead {
+        int        ports = 0;          /* 0 = none, 1 = single read, 2 = dual shortcut read */
+        rad_weight r1 = 0, w1 = 0;
+        rad_weight r2 = 0, w2 = 0;
+        ActQ       out1{}, out2{};
+        bool       want_x1 = true, want_x2 = true;
+    };
     WideResid::Config cfg{};
     rad_weight wl = 0, rl = 0;
-    rad_op     op = 0, op_ar_write = 0, op_ar_fallback = 0;
+    rad_op     op = 0, op_ar_write = 0, op_ar_write_read = 0, op_ar_fallback = 0;
     rad_buf    S = 0, u = 0, u2 = 0;
     int64_t    n_embd = 0, ar_write_max_rows = 0;
+    NextRead   nr{};
+
+    int64_t fused_read_rows() const { return op_ar_write_read ? ar_write_max_rows : 0; }
+
+    static bool want_fuse_ar_read() {
+        const char* e = std::getenv("RADIANCE_NEMO_FUSE_AR_READ");
+        return !(e && e[0] == '0' && !e[1]);
+    }
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its replicated routed output there when
-     * `branch` is the partial shared output (or vice versa when `fuse_ar` is false). */
+     * `branch` is the partial shared output (or vice versa when `fuse_ar` is false). When `next`
+     * names 1 or 2 following i8 wide-residual reads, TP2 fuses AR + write + next read(s) into one
+     * chained collective launch for M <= 64, falling back to plain prefill ops above 64 rows. */
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
                 const char* name, const Src& src, rad_buf branch, rad_buf branch2,
-                rad_buf streams, bool fuse_ar = false) {
+                rad_buf streams, bool fuse_ar = false, const NextRead* next = nullptr) {
         cfg = c;
         S = streams;
         u = branch;
         u2 = branch2;
         n_embd = g.n_embd;
-        op = op_ar_write = op_ar_fallback = 0;
+        op = op_ar_write = op_ar_write_read = op_ar_fallback = 0;
         ar_write_max_rows = 0;
+        nr = next ? *next : NextRead{};
         if (!WideResid::config_ok(c) || !name || !src.write_logit || !src.retention_logit || !S ||
             !u || u == S || u2 == S)
             return RAD_E_INVAL;
@@ -228,7 +254,63 @@ struct WideWrite {
         rl = decl_w(b, rn, RAD_F32, { c.streams }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                     grp_layer(layer));
         if (!wl || !rl) return RAD_E_INVAL;
-        if (fuse_ar && g.world == 2 && rad_op_declared(b, "ar_wres_write")) {
+
+        bool fused_read = false;
+        if (fuse_ar && g.world == 2 && g.n_embd == 3072 && want_fuse_ar_read() &&
+            (nr.ports == 1 || nr.ports == 2) &&
+            nr.r1 && nr.w1 && nr.out1.q8_fed && nr.out1.q8_rot && nr.out1.q8 && nr.out1.s8 &&
+            (nr.out1.g8 == 128 || nr.out1.g8 == 256)) {
+            const bool p2_ok = (nr.ports == 2 && nr.r2 && nr.w2 && nr.out2.q8_fed &&
+                                nr.out2.q8_rot && nr.out2.q8 && nr.out2.s8 &&
+                                nr.out2.g8 == nr.out1.g8 &&
+                                rad_op_declared(b, "ar_wres_write_read2_norm_had_quant_i8g"));
+            const bool p1_ok = (nr.ports == 1 &&
+                                rad_op_declared(b, "ar_wres_write_read_norm_had_quant_i8g"));
+            if (p1_ok || p2_ok) {
+                ar_write_max_rows = std::min<int64_t>(g.max_tok, 64);
+                const RadParam aps[] = {
+                    RAD_INT("world_size", g.world), RAD_RANGE("M", 1, ar_write_max_rows),
+                    RAD_INT("n", g.n_embd), RAD_INT("streams", c.streams),
+                    RAD_INT("group", nr.out1.g8), RAD_F64("max_forget", c.max_forget),
+                    RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
+                };
+                if (p2_ok) {
+                    const rad_weight ws[] = { wl, rl, nr.r1, nr.w1, nr.r2, nr.w2 };
+                    rad_op h = rad_decl_op(b, "ar_wres_write_read2_norm_had_quant_i8g",
+                                           aps, (int)(sizeof aps / sizeof aps[0]), ws, 6);
+                    if (!h) return RAD_E_INVAL;
+                    rad_buf rds[3]; int nrds = 0;
+                    rds[nrds++] = u; if (u2) rds[nrds++] = u2; rds[nrds++] = S;
+                    rad_buf wrs[7]; int nwrs = 0;
+                    wrs[nwrs++] = S;
+                    wrs[nwrs++] = nr.out1.q8; wrs[nwrs++] = nr.out1.s8;
+                    if (nr.want_x1 && nr.out1.x) wrs[nwrs++] = nr.out1.x;
+                    wrs[nwrs++] = nr.out2.q8; wrs[nwrs++] = nr.out2.s8;
+                    if (nr.want_x2 && nr.out2.x) wrs[nwrs++] = nr.out2.x;
+                    rad_op_reads(b, h, rds, nrds);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_ar_write_read = h;
+                } else {
+                    const rad_weight ws[] = { wl, rl, nr.r1, nr.w1 };
+                    rad_op h = rad_decl_op(b, "ar_wres_write_read_norm_had_quant_i8g",
+                                           aps, (int)(sizeof aps / sizeof aps[0]), ws, 4);
+                    if (!h) return RAD_E_INVAL;
+                    rad_buf rds[3]; int nrds = 0;
+                    rds[nrds++] = u; if (u2) rds[nrds++] = u2; rds[nrds++] = S;
+                    rad_buf wrs[4]; int nwrs = 0;
+                    wrs[nwrs++] = S;
+                    wrs[nwrs++] = nr.out1.q8; wrs[nwrs++] = nr.out1.s8;
+                    if (nr.want_x1 && nr.out1.x) wrs[nwrs++] = nr.out1.x;
+                    rad_op_reads(b, h, rds, nrds);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_ar_write_read = h;
+                }
+                op_ar_fallback = decl_all_reduce(b, g, u);
+                if (!op_ar_write_read || !op_ar_fallback) return RAD_E_INVAL;
+                fused_read = true;
+            }
+        }
+        if (!fused_read && fuse_ar && g.world == 2 && rad_op_declared(b, "ar_wres_write")) {
             ar_write_max_rows = std::min<int64_t>(g.max_tok, 64);
             const RadParam aps[] = {
                 RAD_INT("world_size", g.world), RAD_RANGE("M", 1, ar_write_max_rows),
@@ -253,6 +335,24 @@ struct WideWrite {
         return op ? RAD_OK : RAD_E_INVAL;
     }
     void step(RadCtx* c, int64_t T) const {
+        if (op_ar_write_read && T <= ar_write_max_rows) {
+            if (nr.ports == 2) {
+                RAD_ISSUE_N(c, op_ar_write_read, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
+                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                            RAD_W(nr.r1), RAD_W(nr.w1), RAD_W(nr.r2), RAD_W(nr.w2),
+                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
+                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE,
+                            brows(nr.out2.q8, T), brows(nr.out2.s8, T),
+                            (nr.want_x2 && nr.out2.x) ? brows(nr.out2.x, T) : RAD_NONE);
+            } else {
+                RAD_ISSUE_N(c, op_ar_write_read, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
+                            RAD_W(wl), RAD_W(rl), brows(S, T),
+                            RAD_W(nr.r1), RAD_W(nr.w1),
+                            brows(nr.out1.q8, T), brows(nr.out1.s8, T),
+                            (nr.want_x1 && nr.out1.x) ? brows(nr.out1.x, T) : RAD_NONE);
+            }
+            return;
+        }
         if (op_ar_write && T <= ar_write_max_rows) {
             RAD_ISSUE_N(c, op_ar_write, T, brows(u, T), u2 ? brows(u2, T) : RAD_NONE,
                         RAD_W(wl), RAD_W(rl), brows(S, T));
