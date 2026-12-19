@@ -1,24 +1,26 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h360-iq8r) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Full-1M Context Profile (1,048,576 context, ~1.2M VRAM KV pool, Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Full 1M Context Profile (1,048,576 context, 1,109,824 FP8 KV tokens, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h360-iq8r.rad (48.36 GiB)
-#   - 12 most-sensitive routed MoE layers kept byte-exact native MXFP4
-#   - 16 least-sensitive routed MoE layers quantized to SSUH-KTQ-v1 (mad, 3.598 bpw avg)
-#   - IQ8R int8 trunk + int8 LM head + untouched native MXFP4 MTP draft head + BF16 Pixtral Vision
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
+#   - Uses max-num-batched-tokens: 2048 to shrink the activation arena from 2.06 GiB to 1.37 GiB/card,
+#     freeing 6.36 GiB/card for FP8 KV cache (1,109,824 tokens = 1.1 full 1M sessions in VRAM).
+#   - Want faster long-prompt prefill instead of full 1M? Use examples/nemochonk-nano-tp2-640k.yaml
+#     (max-num-batched-tokens: 4096, 976,544-token KV pool = 1.5x 640K sessions, 8.9K/7.9K prefill).
 #
-# Experimental note:
-#   h360-iq8r trades slightly higher KLD than h385-iq8r (+0.0311 vs +0.0253 eval160_v2) to
-#   free +1.29 GiB/card of VRAM so full 1,048,576-token context fits 100% in VRAM on 2x 32 GiB.
-#   Use examples/nemochonk-nano-tp2-640k.yaml (h385-iq8r) if 640K context is enough.
+# Verified live startup on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
+#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 2048)
+#   - VRAM KV cache (fp8): 6.36 GiB/card (1,109,824 tokens = 1.1x full 1,048,576 sessions, 0 warnings)
+#   - Host RAM total RSS: ~11.2 GiB (token embedding + BF16 Pixtral vision + staging)
 
 server:
   host: "127.0.0.1"
   port: 8080
-  kernels: "libr4d,libgeneric,libavx,ktqi,spechub"
+  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
 
 models:
-  nemochonk-nano-95b-h360-1m:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h360-iq8r.rad
+  nemochonk-nano-95b-h385-1m:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
     tp: 2
     p2p: on
     tp-wire: wht6
@@ -26,12 +28,20 @@ models:
     host-pool-mib: 0
     kv-cache-dtype: fp8
     state-cache-dtype: f32
+    embedding-placement: ram
     vision-tower-placement: ram
     draft-expert-placement: auto
-    num-speculative-tokens: 2
+    num-speculative-tokens: 3
     draft-coupling: on
     draft-verify: traversal
-    draft-hybrid: on
+    draft-depth: adaptive
+    draft-depth-max: 3
+    draft-depth-min: 1
+    draft-depth-stop: 0.45
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
     prefill-span: 8
     prefill-span-pass: step
     prefill-span-first: on

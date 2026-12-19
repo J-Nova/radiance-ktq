@@ -1,0 +1,53 @@
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 High-Prefill / 256K Coding Profile (max-num-batched-tokens: 8192, Vision in RAM).
+#
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
+#   - Same lossless hybrid KTQ-v1 + native MXFP4 weights and 98K 2-bit MTP shortlist as tp2-640k.
+#   - Doubles max-num-batched-tokens (4096 -> 8192) for faster 32K-128K prompt prefill while keeping
+#     embedding-placement: ram (measured faster on decode than embedding-placement: vram on TP2).
+#   - Caps max-model-len at 262144 (256K) so the larger activation arena still leaves ample FP8 KV
+#     headroom (~700K+ tokens, ~2.7x full 256K sessions) in 32 GiB/card VRAM.
+#   - Use examples/nemochonk-nano-tp2-640k.yaml if you need 640K single-session context.
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  kernels: "libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub"
+
+models:
+  nemochonk-nano-95b-h385-fast:
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    placement: all_vram
+    host-pool-mib: 0
+    kv-cache-dtype: fp8
+    state-cache-dtype: f32
+    embedding-placement: ram
+    vision-tower-placement: ram
+    draft-expert-placement: auto
+    num-speculative-tokens: 3
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-max: 3
+    draft-depth-min: 1
+    draft-depth-stop: 0.45
+    draft-depth-load: on
+    draft-suffix: on
+    draft-suffix-max: 5
+    draft-hybrid: off
+    prefill-span: 8
+    prefill-span-pass: step
+    prefill-span-first: on
+    prefill-tail-snapshot: off
+    checkpoint-slots: 32
+    checkpoint-dtype: bf16
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 8192
+    temp: 1.0
+    top-p: 1.0
+    min-p: 0.005
+    reasoning-effort: high

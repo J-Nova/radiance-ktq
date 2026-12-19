@@ -1953,6 +1953,7 @@ static void test_moe_qwen4_dispatch(void) {
     check(ktqi_moe_ks_slices_for_test(10, 16, 2560) == 1, "R: K=2560 160 wgs (> 256/2) -> ksn=1");
     check(ktqi_moe_ks_slices_dn_for_test(8, 9, 1536) == 2, "R: Nemotron-H narrow down 72 wgs K=1536 -> ksn=2");
     check(ktqi_moe_ks_slices_dn_for_test(8, 9, 2560) == 4, "R: Nemotron-H narrow down 72 wgs K=2560 -> ksn=4 (288 <= 512)");
+    check(ktqi_moe_ks_slices_dn_for_test(6, 40, 4096) == 2, "R: NemoChonk narrow down 240 wgs K=4096 -> ksn=2 (480 <= 512)");
     check(ktqi_moe_ks_slices_dn_ep_for_test(22, 8, 768) == 2, "R: Gemma4 EP4 down 176 wgs K=768 -> ksn=2 (352 <= 512)");
     check(ktqi_moe_ks_slices_dn_ep_for_test(22, 16, 768) == 1, "R: Gemma4 EP4 down 352 wgs K=768 -> ksn=1");
     check(ktqi_moe_ks_slices_for_test(2, 8, 256) == 1, "R: K=256 (< 512) -> ksn=1");

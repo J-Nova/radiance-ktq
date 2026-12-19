@@ -146,9 +146,15 @@ void relu2_clamped_had_quant_i8g_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
+__device__ __forceinline__ int32_t live_rows_vec(const int32_t* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 /* ================================================================== 2. relu2_clamped_quant_fp8 (g=32) */
 /* Four 8-lane sub-groups per wave32: each wave processes 4 groups of 32 elements (= 128 elements)
- * per iteration with coalesced 8-byte bf16 loads and 4-byte E4M3 stores, zero LDS, zero barriers. */
+ * per iteration with coalesced 8-byte bf16 loads and 4-byte E4M3 stores, zero LDS, zero barriers.
+ * Optional `live` pointer (`eoff + live_idx`) skips dead padded rows under EP (50% savings at TP2,
+ * 75% at TP4) using a vector-path atomic load so chain_scalar_audit stays 0 violations. */
 template <bool UE8M0, class CH>
 __global__ __launch_bounds__(kRqWaves * 32)
 void relu2_clamped_quant_fp8_g32_kernel(
@@ -156,17 +162,24 @@ void relu2_clamped_quant_fp8_g32_kernel(
     uint8_t*        __restrict__ q,
     float*          __restrict__ s,
     uint16_t*       __restrict__ x_out,
+    const int32_t*  __restrict__ live_ptr,
     long rows, int n_blocks128,
     long x_ld, long q_ld, long s_ld, long xo_ld,
     float limit, float inv_lim, int round_clamp)
 {
     if constexpr (CH::on) r4d_chain_wait();
 
+    long eff_rows = rows;
+    if (live_ptr) {
+        const long lv = (long)live_rows_vec(live_ptr);
+        if (lv < eff_rows) eff_rows = (lv > 0) ? lv : 0;
+    }
+
     const int lane   = (int)(threadIdx.x & 31u);
     const int wave   = (int)(threadIdx.x >> 5);
     const int sub_g  = lane >> 3;       /* 0..3 (which 32-elem group within this 128-elem block) */
     const int sub_ln = lane & 7;        /* 0..7 (4 elems/lane -> 32 elems/sub-group) */
-    const long total = rows * (long)n_blocks128;
+    const long total = eff_rows * (long)n_blocks128;
     const long stride = (long)gridDim.x * kRqWaves;
 
     for (long idx = (long)blockIdx.x * kRqWaves + wave; idx < total; idx += stride) {
@@ -297,13 +310,15 @@ extern "C" int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStr
 }
 
 extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream s) {
-    const RadTensor* tx  = r4d_opt(a, 0);
-    const RadTensor* tq  = r4d_opt(a, 1);
-    const RadTensor* ts  = r4d_opt(a, 2);
-    const RadTensor* txo = r4d_opt(a, 3);
+    const RadTensor* tx   = r4d_opt(a, 0);
+    const RadTensor* tq   = r4d_opt(a, 1);
+    const RadTensor* ts   = r4d_opt(a, 2);
+    const RadTensor* txo  = r4d_opt(a, 3);
+    const RadTensor* tlv  = r4d_opt(a, 4);
     if (!tx || !tq || !ts || !tx->data || !tq->data || !ts->data) return R4D_NO(RAD_E_INVAL);
     if (tx->dtype != RAD_BF16 || tq->dtype != RAD_F8E4M3 || ts->dtype != RAD_F32 ||
-        (txo && txo->data && txo->dtype != RAD_BF16))
+        (txo && txo->data && txo->dtype != RAD_BF16) ||
+        (tlv && tlv->data && tlv->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
     const long M_t = (long)tx->shape[0];
@@ -313,8 +328,9 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
     const int  ue8 = (int)r4d_geti_or(a, "ue8m0", 1);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 1);
+    const long lv_idx = (long)r4d_geti_or(a, "live_idx", 0);
 
-    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
+    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f) || lv_idx < 0)
         return R4D_NO(RAD_E_SHAPE);
     if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
         tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
@@ -332,6 +348,11 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
             return R4D_NO(RAD_E_SHAPE);
         xo_ld = (long)txo->stride[0];
     }
+    const int32_t* lvptr = nullptr;
+    if (tlv && tlv->data) {
+        if (r4d_numel(tlv) <= lv_idx) return R4D_NO(RAD_E_SHAPE);
+        lvptr = (const int32_t*)tlv->data + lv_idx;
+    }
 
     const int n_b128 = (int)(n / 128);
     const dim3 grid(grid_waves(M * (long)n_b128));
@@ -344,20 +365,20 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
         if (ch)
             return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, r4dchain>), grid, blk, 0,
                             (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                            M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
+                            lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
                             (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, R4dUnchained>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
+                        lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
                         (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
     }
     if (ch)
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, r4dchain>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
+                        lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
                         (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
     return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, R4dUnchained>), grid, blk, 0,
                     (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                    M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
+                    lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
                     (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
 }
