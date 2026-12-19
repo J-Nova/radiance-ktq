@@ -96,6 +96,8 @@ int  r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadParam* p, int n_p, in
 
 int  r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Phase 4 Wave 4c & Round 5: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
 int  r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);

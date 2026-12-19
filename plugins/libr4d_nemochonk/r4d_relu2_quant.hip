@@ -39,31 +39,8 @@ __device__ __forceinline__ float relu2c_f32(float v, float limit, float inv_lim,
     if (!(t >= 0.0f) && !(t != t)) t = 0.0f;
     return t * t;
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ void fwht128_4(float (&v)[4], int lane) {
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a1; v[1] = a0 - a1;
-        v[2] = a2 + a3; v[3] = a2 - a3;
-    }
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a2; v[2] = a0 - a2;
-        v[1] = a1 + a3; v[3] = a1 - a3;
-    }
-#pragma unroll
-    for (int bit = 0; bit < 5; ++bit) {
-        const int mask = 1 << bit;
-        const bool hi = (lane & mask) != 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float o = xor_lane_f(v[k], mask);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
+    r4d_fwht_wave<128>(v, lane);
 }
 
 __device__ __forceinline__ float ue8m0_ceil(float raw) {
@@ -126,11 +103,7 @@ void relu2_clamped_had_quant_i8g_kernel(
 #pragma unroll
             for (int k = 0; k < 4; ++k) mx = fmaxf(mx, fabsf(v[h][k]));
         }
-        mx = fmaxf(mx, xor_lane_f(mx, 1));
-        mx = fmaxf(mx, xor_lane_f(mx, 2));
-        mx = fmaxf(mx, xor_lane_f(mx, 4));
-        mx = fmaxf(mx, xor_lane_f(mx, 8));
-        mx = fmaxf(mx, xor_lane_f(mx, 16));
+        mx = r4d_wave_max(mx);
 
         const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
         const float inv = 1.0f / sc;
@@ -208,9 +181,7 @@ void relu2_clamped_quant_fp8_g32_kernel(
         }
 
         /* 8-lane sub-group max (xor 1, 2, 4 stays within [8*sub_g .. 8*sub_g + 7]). */
-        mx = fmaxf(mx, xor_lane_f(mx, 1));
-        mx = fmaxf(mx, xor_lane_f(mx, 2));
-        mx = fmaxf(mx, xor_lane_f(mx, 4));
+        mx = r4d_xor_max<8>(mx);
 
         const float raw = mx * (1.0f / 448.0f);
         const float sc  = (mx > 0.0f) ? (UE8M0 ? ue8m0_ceil(raw) : raw) : 1.0f;

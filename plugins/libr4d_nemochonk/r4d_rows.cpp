@@ -844,6 +844,16 @@ static const RadConstraint cSdsaDensePrep[] = {
     C_GE("seqs", 1),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cRmsNormHq128[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRmsNormHq256[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
 
 /* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..42] = chained (chain=2). */
 constexpr int kFirstChainedIdx    = 4;
@@ -1305,6 +1315,24 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
       r4d_rad_nemo_sdsa_dense_prep, nullptr,
       nullptr, nullptr, r4d_shape_nemo_sdsa_dense_prep, nullptr, nullptr, 0 },
+    /* 48 */
+    { "nemo_rmsnorm_had_quant_i8g128_n3072", "rmsnorm_had_quant_i8g", "norm",
+      "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=128 (M <= 64)",
+      "M 1..64, n=3072, group=128, bf16",
+      "Register-cached single-pass RMSNorm + DPP FWHT128 for MTP attn_norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cRmsNormHq128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 49 */
+    { "nemo_rmsnorm_had_quant_i8g256_n3072", "rmsnorm_had_quant_i8g", "norm",
+      "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=256 (M <= 64)",
+      "M 1..64, n=3072, group=256, bf16",
+      "Register-cached single-pass RMSNorm + DPP FWHT128 for MTP attn_norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cRmsNormHq256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */

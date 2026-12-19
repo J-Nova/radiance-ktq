@@ -620,3 +620,20 @@ extern "C" int r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p,
     };
     return pick(out, operand, l, 7);
 }
+
+extern "C" int r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                    int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 3072);
+    const int64_t g = pi(p, n_p, "group", 256);
+    if (M < 1 || M > 64 || n != 3072 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[6] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 6);
+}
