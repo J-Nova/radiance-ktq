@@ -161,6 +161,30 @@ class TestOotPluginLists(unittest.TestCase):
             "Root CMakeLists.txt ktq_add_binary_ident list must match every rad_add_plugin() target",
         )
 
+    def test_spill_audit_and_isolated_lists_match_across_scripts_and_ci(self) -> None:
+        verify_text = VERIFY_OOT.read_text(encoding="utf-8")
+        gpu_gate_text = (TOOLS_DIR / "gpu_gate_oot.sh").read_text(encoding="utf-8")
+        ci_text = (REPO_ROOT / ".forgejo" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+        m_v_spill = re.search(r"for extra_so in\s*(.*?);\s*do", verify_text, re.DOTALL)
+        self.assertIsNotNone(m_v_spill, "STRICT_SO loop not found in verify_oot.sh")
+        verify_spill = sorted(re.findall(r"/kernels/([A-Za-z0-9_.-]+\.so)", m_v_spill.group(1)))
+
+        m_g_spill = re.search(r"STRICT_SPILL_PLUGINS=\(\s*(.*?)\s*\)", gpu_gate_text, re.DOTALL)
+        self.assertIsNotNone(m_g_spill, "STRICT_SPILL_PLUGINS array not found in gpu_gate_oot.sh")
+        gpu_spill = sorted(re.findall(r"([A-Za-z0-9_.-]+\.so)", m_g_spill.group(1)))
+        self.assertEqual(verify_spill, gpu_spill, "gpu_gate_oot.sh and verify_oot.sh spill lists drifted")
+
+        m_v_iso = re.search(r"for p in ([^\n;]+); do", verify_text)
+        m_c_iso = re.search(r"for p in ([^\n;]+); do", ci_text)
+        self.assertIsNotNone(m_v_iso, "Isolated build loop not found in verify_oot.sh")
+        self.assertIsNotNone(m_c_iso, "Isolated build loop not found in ci.yml")
+        self.assertEqual(
+            m_v_iso.group(1).split(),
+            m_c_iso.group(1).split(),
+            "verify_oot.sh and ci.yml isolated plugin build matrices drifted",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

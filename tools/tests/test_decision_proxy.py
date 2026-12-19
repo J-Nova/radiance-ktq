@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 """Unit tests for tools/decision_proxy.py."""
@@ -193,6 +194,17 @@ class DecisionProxyUnitTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(bad, timeout=5)
             self.assertEqual(ctx.exception.code, 400)
+
+            # Non-object question spec with workers > 1 also returns HTTP 400 (not 502).
+            bad_qspec = urllib.request.Request(
+                f"http://127.0.0.1:{pport}/v1/systemone",
+                data=json.dumps({"state": "x", "questions": {"q1": "not-an-obj", "q2": "also-bad"}}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(bad_qspec, timeout=5)
+            self.assertEqual(ctx2.exception.code, 400)
         finally:
             proxy.shutdown()
             proxy.server_close()

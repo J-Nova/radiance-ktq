@@ -116,6 +116,26 @@ class TestReleaseTools(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("required OOT plugin missing", res.stderr)
 
+    def test_package_release_rejects_missing_option_values(self) -> None:
+        for flag in ("--channel", "--requires-core", "--core-image"):
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(PACKAGE_RELEASE),
+                    "/tmp/nonexistent-home",
+                    "ktq-2.11.0-r0.7.0-test",
+                    "linux-x86_64-gfx1201",
+                    "/tmp/nonexistent-out",
+                    flag,
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, (flag, res.stderr))
+            self.assertIn(f"{flag} requires a value", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

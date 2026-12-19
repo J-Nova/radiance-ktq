@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# auto_release_gate.sh -- portable end-to-end SDK extraction + release gate pipeline.
+# auto_release_gate.sh: Run SDK extraction and the end-to-end OOT release gate.
 #
-# Automates the post-merge / pre-tag verification loop on a ROCm gfx1201 build host:
-#   1. Pulls (or checks) stock stilldeadcode/radiance:<ver> and extracts /opt/radiance SDK (unlocked).
-#   2. Acquires optional --lock-file ONLY for tools/verify_oot.sh + tools/package_release.sh.
+# Runs the pre-tag verification pipeline on a ROCm gfx1201 build host:
+#   1. Pulls stock stilldeadcode/radiance:<ver> and extracts /opt/radiance (unlocked).
+#   2. Acquires optional --lock-file strictly for tools/verify_oot.sh and tools/package_release.sh.
 #   3. Releases the build lock and runs smoke_docker_oot.sh --tarball, optional radisa ISA audit
-#      (parsed via coverage.json so review-only findings do not falsely fail), and release_notes_draft.py
+#      (strict radisa_audit_oot.py or legacy run.sh coverage.json), and release_notes_draft.py
 #      in parallel.
-#   4. Writes structured Markdown and JSON gate reports without creating tags or publishing releases.
+#   4. Writes structured Markdown and JSON gate reports without tagging or publishing releases.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_JSON="${SRC}/radiance-target.json"
 
-DEFAULT_VER="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.9.0")"
+DEFAULT_VER="$(python3 -B -c 'import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["radiance_version"])' "$TARGET_JSON" 2>/dev/null || echo "2.11.0")"
 VERSION=""
 RADIANCE_VER="$DEFAULT_VER"
 IMAGE=""
@@ -40,7 +40,7 @@ Extract the stock Radiance SDK from Docker and run the full OOT verification,
 packaging, parallel Docker smoke + optional radisa ISA audit pipeline without tagging.
 
 Options:
-  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.6.7) [required]
+  --version TAG         OOT release tag (e.g. ktq-${DEFAULT_VER}-r0.7.0) [required]
   --radiance-ver VER    Stock Radiance SemVer (default from radiance-target.json: ${DEFAULT_VER})
   --image IMAGE         Stock Radiance image (default: stilldeadcode/radiance:<radiance-ver>)
   --arch TAG            Archive arch tag (default: linux-x86_64-gfx1201)
@@ -82,7 +82,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.6.7)" >&2
+  echo "ERROR: --version is required (e.g. ktq-${RADIANCE_VER}-r0.7.0)" >&2
   exit 2
 fi
 
@@ -148,6 +148,15 @@ fi
 
 mkdir -p "$WORK_DIR" "$OUT_DIR"
 
+SDK_EXTRACT_CNAME=""
+cleanup_gate() {
+  if [ -n "$SDK_EXTRACT_CNAME" ]; then
+    docker rm -f "$SDK_EXTRACT_CNAME" >/dev/null 2>&1 || true
+    SDK_EXTRACT_CNAME=""
+  fi
+}
+trap cleanup_gate EXIT
+
 extract_sdk() {
   if [ "$PULL_IMAGE" -eq 1 ]; then
     echo "=== 1. Pulling stock image $IMAGE ==="
@@ -160,11 +169,11 @@ extract_sdk() {
   echo "=== 2. Extracting /opt/radiance SDK from $IMAGE into $SDK_DIR ==="
   rm -rf "$SDK_DIR"
   mkdir -p "$SDK_DIR"
-  local cname="ktq-sdk-extract-${RADIANCE_VER}-$$"
-  trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' RETURN
-  docker create --name "$cname" "$IMAGE" >/dev/null
-  docker export "$cname" | tar -xC "$SDK_DIR" --strip-components=2 opt/radiance
-  docker rm -f "$cname" >/dev/null
+  SDK_EXTRACT_CNAME="ktq-sdk-extract-${RADIANCE_VER}-$$"
+  docker create --name "$SDK_EXTRACT_CNAME" "$IMAGE" >/dev/null
+  docker export "$SDK_EXTRACT_CNAME" | tar -xC "$SDK_DIR" --strip-components=2 opt/radiance
+  docker rm -f "$SDK_EXTRACT_CNAME" >/dev/null
+  SDK_EXTRACT_CNAME=""
 }
 
 run_build_and_package() {
@@ -224,6 +233,8 @@ summary = {
     "unique_objects": objs,
     "fully_decoded_kernels": exp_k if ok else 0,
     "expected_kernels": exp_k,
+    "instructions_known": known,
+    "instructions_unknown": unknown,
     "decoded_bytes": known,
     "expected_bytes": known + unknown,
     "errors": errors,
@@ -407,11 +418,19 @@ json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 radisa_line = radisa_status
 if radisa_data:
-    radisa_line = (
-        f"{radisa_status} ({radisa_data['unique_objects']} unique objects, "
-        f"{radisa_data['fully_decoded_kernels']}/{radisa_data['expected_kernels']} kernels decoded, "
-        f"{radisa_data['decoded_bytes']} bytes, {radisa_data['errors']} ISA errors)"
-    )
+    if "instructions_known" in radisa_data:
+        inst_tot = int(radisa_data["instructions_known"]) + int(radisa_data.get("instructions_unknown", 0))
+        radisa_line = (
+            f"{radisa_status} ({radisa_data['unique_objects']} unique objects, "
+            f"{radisa_data['fully_decoded_kernels']}/{radisa_data['expected_kernels']} kernels decoded, "
+            f"{radisa_data['instructions_known']}/{inst_tot} instructions, {radisa_data['errors']} ISA errors)"
+        )
+    else:
+        radisa_line = (
+            f"{radisa_status} ({radisa_data['unique_objects']} unique objects, "
+            f"{radisa_data['fully_decoded_kernels']}/{radisa_data['expected_kernels']} kernels decoded, "
+            f"{radisa_data['decoded_bytes']} bytes, {radisa_data['errors']} ISA errors)"
+        )
 
 md = f"""# Automated Release Gate Report: {version}
 

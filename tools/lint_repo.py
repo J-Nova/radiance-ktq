@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""Maintainer and CI linter for Markdown docs, heading anchors, source ASCII hygiene, and scripts.
+"""Lint Markdown docs, heading anchors, source ASCII hygiene, SPDX headers, and scripts.
 
-Zero external dependencies. Collects tracked files via git ls-files (with glob fallback).
-Supports optional --privacy and --legacy-names scans.
+Uses Python standard library only. Collects tracked files with git ls-files
+and falls back to glob matching when git metadata is absent. Supports optional
+--privacy and --legacy-names scans.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ SPDX_COPYRIGHT_RE = re.compile(
 PRIVACY_PATTERNS = (
     (re.compile(r"\bvm125\b", re.IGNORECASE), "internal host name"),
     (re.compile(r"\bforge-compute-\d+\b", re.IGNORECASE), "internal host name"),
+    (re.compile(r"\bforge-pi\b", re.IGNORECASE), "internal host name"),
     (re.compile(r"/mnt/(?:archiv|newmodels)/"), "local mount path"),
     (re.compile(r"/var/persistent/"), "local workspace path"),
 )
@@ -122,7 +124,8 @@ def extract_markdown_anchors(path: str) -> set[str]:
     anchors: set[str] = set()
     seen: dict[str, int] = {}
     in_fence = False
-    text = open(path, "r", encoding="utf-8", errors="replace").read()
+    with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        text = fp.read()
     for line in text.splitlines():
         if line.strip().startswith("```"):
             in_fence = not in_fence
@@ -144,7 +147,8 @@ def extract_markdown_anchors(path: str) -> set[str]:
 def check_ascii_and_eol(path: str, errors: list[str], root: str = ROOT) -> None:
     if rel(path, root) in ASCII_ALLOWLIST:
         return
-    raw = open(path, "rb").read()
+    with open(path, "rb") as fp:
+        raw = fp.read()
     if b"\r\n" in raw:
         errors.append(f"{rel(path, root)}: CRLF line endings found (use LF)")
     if raw and not raw.endswith(b"\n"):
@@ -202,7 +206,8 @@ def check_markdown(
     anchor_cache: dict[str, set[str]],
     root: str = ROOT,
 ) -> None:
-    text = open(path, "r", encoding="utf-8", errors="replace").read()
+    with open(path, "r", encoding="utf-8", errors="replace") as fp:
+        text = fp.read()
     lines = text.splitlines()
     in_fence = False
     fence_start = 0
@@ -272,7 +277,8 @@ def check_privacy(paths: list[str], errors: list[str], root: str = ROOT) -> None
         r = rel(p, root)
         if r in ("tools/lint_repo.py", "tools/tests/test_lint_and_audits.py"):
             continue
-        text = open(p, "r", encoding="utf-8", errors="replace").read()
+        with open(p, "r", encoding="utf-8", errors="replace") as fp:
+            text = fp.read()
         for lineno, line in enumerate(text.splitlines(), 1):
             for rx, label in PRIVACY_PATTERNS:
                 if rx.search(line):
@@ -284,7 +290,8 @@ def check_legacy_names(paths: list[str], errors: list[str], root: str = ROOT) ->
         r = rel(p, root)
         if any(r == pref or r.startswith(pref) for pref in LEGACY_ALLOW_PREFIXES):
             continue
-        text = open(p, "r", encoding="utf-8", errors="replace").read()
+        with open(p, "r", encoding="utf-8", errors="replace") as fp:
+            text = fp.read()
         for lineno, line in enumerate(text.splitlines(), 1):
             m = LEGACY_NAME_RE.search(line)
             if m:
@@ -356,6 +363,7 @@ def run_lint(
         md_files = collect([
             "README.md",
             "CONTRIBUTING.md",
+            "CONTRIBUTORS.md",
             "CHANGELOG.md",
             "SECURITY.md",
             "docs/**/*.md",
