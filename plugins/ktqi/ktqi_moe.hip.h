@@ -606,7 +606,8 @@ extern "C" int ktqi_moe_units_prep_go(const KtqiMoe* a, void* stream) {
   const bool acc_gather = ktqi_moe_acc_gather(a);
   const bool skip_prep =
       (!rot && a->h_a8 != 0 && (a->moe_mode == KTQI_MOE_MODE_AUTO || a->moe_mode == KTQI_MOE_MODE_I8)) ||
-      (decode && (gate_up || up) && a->moe_mode == KTQI_MOE_MODE_F16);
+      (decode && (gate_up || up) && a->moe_mode == KTQI_MOE_MODE_F16) ||
+      (decode && up && rot && a->moe_mode == KTQI_MOE_MODE_AUTO && g.T > KTQI_MOE_DOT_ROWS);
   const bool need_prep = !skip_prep && (can_dot || use_i8 || rot);
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
   if (decode && !need_prep && !acc_gather) return RAD_OK;
@@ -1090,11 +1091,11 @@ ktqi_moe_gemm_kernel(KtqiMoe q) {
 }
 
 // ----------------------------------------------------------------------------- mad byte-sum sudot4 GEMV (dot_run)
-template <class R, int NPW, int MATS, int TT, bool RELU2 = false, bool KS = false>
+template <class R, int NPW, int MATS, int TT, bool RELU2 = false, bool KS = false, bool FUSE_ROT = false>
 static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                     uint32_t xr_stride, float* lds, int m, int unit_id = 0,
                                                     int ksn = 1, float* kpart = nullptr, unsigned* kctr = nullptr,
-                                                    bool h_a8 = false, int z_slice = -1) {
+                                                    bool h_a8 = false, int z_slice = -1, uint32_t inv_k = 0u) {
   static_assert(R::CBV == KTQI_DEV_CB_MAD, "dot_run is mad's");
   constexpr int NW = R::NW, PF = KTQI_MOE_PF;
   static_assert(8 % PF == 0, "KTQI_MOE_PF must divide 8");
@@ -1180,24 +1181,56 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
   // the inner loop keeps zero activation staging VGPRs across steps.
   const bool compact_h = (MATS == 1 && !RELU2) && h_a8;
   uint32_t* const xb_lds = (uint32_t*)lds + (size_t)mat * (TT * 128);
+  [[maybe_unused]] float* const sa_lds = (float*)(xb_lds + TT * 128);
+  [[maybe_unused]] int* const bs_lds = (int*)(sa_lds + TT);
   const size_t meta_off = compact_h ? (size_t)K : (size_t)4 * K;
   const float* const sa0 = (const float*)ktqi_uniform_ptr(reg + meta_off);
   const int* const bs0 = (const int*)ktqi_uniform_ptr(reg + meta_off + (size_t)4 * nkb);
   const size_t xsd4 = (size_t)xr_stride / 4;
   for (int g = 0; g < nkb_s; g++) {
     const int kg = kb0 + g;
-    for (int t = w_mat; t < nrows; t += 4) {
-      if (compact_h) {
-        const unsigned xoff = (unsigned)((size_t)(rc + t) * xr_stride + (size_t)kg * 128u + (size_t)lane * 4u);
-        const unsigned q4 = __builtin_amdgcn_raw_buffer_load_b32(xrs, xoff, 0u, 0);
-        v4u xv;
+    if constexpr (FUSE_ROT) {
+      typedef const __attribute__((address_space(1))) v2u* gv2;
+      const gu8 xb_raw = (gu8)ktqi_uniform_ptr(p.x);
+      const gi32 sorted_r = (gi32)ktqi_uniform_ptr(p.sorted);
+      const v2u sv = *(gv2)((gu8)(const unsigned char*)ktqi_uniform_ptr(w.suh) + (size_t)(kg * 128 + 4 * lane) * 2);
+      for (int t = w_mat; t < nrows; t += 4) {
+        const int bt = __builtin_amdgcn_readfirstlane(sorted_r[rc + t]);
+        if (bt >= 0) {
+          const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
+          const v2u xv = *(gv2)(xb_raw + ((size_t)xrow * p.x_pitch + kg * 128 + 4 * lane) * 2);
+          const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+          const float mx = wave_max(amax4(v));
+          const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
+          const unsigned q4 = quant4(v, inv);
+          v4u o;
 #pragma unroll
-        for (int f = 0; f < 4; f++) xv[f] = ((q4 >> (8 * f)) & 0xFFu) * 0x01010101u;
-        *(v4u*)(xb_lds + t * 128 + lane * 4) = xv;
-      } else {
-        const unsigned xoff = (unsigned)((size_t)(rc + t) * xr_stride + (size_t)kg * 512u + (size_t)lane * 16u);
-        const v4u xv = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
-        *(v4u*)(xb_lds + t * 128 + lane * 4) = xv;
+          for (int f = 0; f < 4; f++) o[f] = ((q4 >> (8 * f)) & 0xFFu) * 0x01010101u;
+          *(v4u*)(xb_lds + t * 128 + lane * 4) = o;
+          const int s4 = ktqi_mad_half_sum_i32(
+              __builtin_amdgcn_sudot4(true, (int)q4, true, 0x01010101, 0, false));
+          if (lane == 0) sa_lds[t] = sc;
+          if (lane < 2) bs_lds[2 * t + lane] = 126 * s4;
+        } else {
+          *(v4u*)(xb_lds + t * 128 + lane * 4) = (v4u)(0u);
+          if (lane == 0) sa_lds[t] = 0.0f;
+          if (lane < 2) bs_lds[2 * t + lane] = 0;
+        }
+      }
+    } else {
+      for (int t = w_mat; t < nrows; t += 4) {
+        if (compact_h) {
+          const unsigned xoff = (unsigned)((size_t)(rc + t) * xr_stride + (size_t)kg * 128u + (size_t)lane * 4u);
+          const unsigned q4 = __builtin_amdgcn_raw_buffer_load_b32(xrs, xoff, 0u, 0);
+          v4u xv;
+#pragma unroll
+          for (int f = 0; f < 4; f++) xv[f] = ((q4 >> (8 * f)) & 0xFFu) * 0x01010101u;
+          *(v4u*)(xb_lds + t * 128 + lane * 4) = xv;
+        } else {
+          const unsigned xoff = (unsigned)((size_t)(rc + t) * xr_stride + (size_t)kg * 512u + (size_t)lane * 16u);
+          const v4u xv = __builtin_bit_cast(v4u, __builtin_amdgcn_raw_buffer_load_b128(xrs, xoff, 0u, 0));
+          *(v4u*)(xb_lds + t * 128 + lane * 4) = xv;
+        }
       }
     }
     lds_barrier();
@@ -1206,9 +1239,14 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 #pragma unroll
     for (int t = 0; t < TT; t++) {
       if (t < nrows) {
-        const size_t ro = (size_t)(rc + t) * xsd4;
-        sa[t] = sa0[ro + kg];
-        bs[t] = bs0[ro + 2 * kg + h];
+        if constexpr (FUSE_ROT) {
+          sa[t] = sa_lds[t];
+          bs[t] = bs_lds[2 * t + h];
+        } else {
+          const size_t ro = (size_t)(rc + t) * xsd4;
+          sa[t] = sa0[ro + kg];
+          bs[t] = bs0[ro + 2 * kg + h];
+        }
       }
     }
     int ai[NPW][TT];
@@ -1343,7 +1381,7 @@ static __device__ __forceinline__ void moe_dot_pass(const Ktqr4dGemm& p, const P
 // CBG (1 or 2, down prefill only): when CBG == 2, 8 waves (256 threads) cooperatively load one shared activation
 // tile into LDS and compute two consecutive 128-column blocks (cb and cb + 1) in parallel, doubling wave
 // occupancy (24 waves/CU = 6 waves/SIMD) and halving activation HBM reads and workgroup dispatches.
-template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = true, bool ACC_OUT = false, int CBG = 1, bool SSUH = false>
+template <class R, int NPW, int MATS, int MT, bool RELU2 = false, bool DBUF = true, bool ACC_OUT = false, int CBG = 1, bool SSUH = false, bool FUSE_ROT = false>
 static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Planes& w, int cb, int rc, int r1,
                                                    uint32_t xr_stride, float* lds, int m, int moe_mode,
                                                    uint32_t inv_k = 0u, const void* ew = nullptr, int64_t ew_pitch = 0,
@@ -1521,9 +1559,31 @@ static __device__ __forceinline__ void moe_i8_pass(const Ktqr4dGemm& p, const Pl
   for (int kb = 0; kb < nkb; kb++) {
     const int buf = (BUFS == 2) ? (kb & 1) : 0;
     if constexpr (BUFS == 0) {
-      a_load(kb);
-      a_store(0);
-      lds_barrier();
+      if constexpr (FUSE_ROT) {
+        typedef const __attribute__((address_space(1))) v2u* gv2;
+        const gu8 xb_raw = (gu8)ktqi_uniform_ptr(p.x);
+        const v2u sv = *(gv2)((gu8)(const unsigned char*)ktqi_uniform_ptr(w.suh) + (size_t)(kb * 128 + 4 * lane) * 2);
+        for (int sr = w_mat; sr < RBLK; sr += 4) {
+          const int bt = (sr < nrows) ? __builtin_amdgcn_readfirstlane(sorted_a[rc + sr]) : -1;
+          if (bt >= 0) {
+            const int xrow = (int)min(moe_slot_token((uint32_t)bt, inv_k), (uint32_t)(p.n_tok - 1));
+            const v2u xv = *(gv2)(xb_raw + ((size_t)xrow * p.x_pitch + kb * 128 + 4 * lane) * 2);
+            const v2u v = rotate128_math(xv, sv, p.x_bf16 == 0, lane);
+            const float mx = wave_max(amax4(v));
+            const float inv = ktqi_a8_inv(mx), sc = ktqi_a8_scale(mx);
+            *(unsigned*)(s_a + (size_t)sr * P + 4 * lane) = quant4(v, inv);
+            if (lane == 0) s_as[sr] = sc;
+          } else {
+            *(unsigned*)(s_a + (size_t)sr * P + 4 * lane) = 0u;
+            if (lane == 0) s_as[sr] = 0.0f;
+          }
+        }
+        lds_barrier();
+      } else {
+        a_load(kb);
+        a_store(0);
+        lds_barrier();
+      }
     }
     const uint8_t* const c_a = s_a + (size_t)buf * BUFB;
     const float* const c_as = (const float*)((const uint8_t*)s_as + (size_t)buf * BUFB);
@@ -1758,14 +1818,16 @@ static __device__ __forceinline__ void ktqi_moe_auto_body(const KtqiMoe& q, floa
   const int nrows = r1 - rc;
   if (nrows <= 0) return;
   const Planes w = planes_of(p, e);
+  constexpr bool FUSE_UP_ROT = (MATS == 1 && RELU2);
   if (nrows <= KTQI_MOE_DOT_ROWS) {
-    moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m,
-                                                             u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, bz);
+    moe_dot_pass<R, NPW, MATS, KTQI_MOE_DOT_ROWS, RELU2, KS, FUSE_UP_ROT>(
+        p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, u, q.q.ksn, q.q.part, q.q.kctr, q.h_a8 != 0, bz, q.inv_k);
   } else {
     if constexpr (KS) {
       if (bz != 0) return;
     }
-    moe_i8_pass<R, NPW, MATS, 1, RELU2, false>(p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode);
+    moe_i8_pass<R, NPW, MATS, 1, RELU2, false, false, 1, false, FUSE_UP_ROT>(
+        p, w, bx, rc, r1, q.xr_stride, lds, q.q.m, q.moe_mode, q.inv_k);
   }
 }
 
