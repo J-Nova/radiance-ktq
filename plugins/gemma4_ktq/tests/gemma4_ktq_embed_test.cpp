@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* gemma4_ktq_embed_test.cpp -- the token-table path of gemma4_ktq in numbers, on the host.
+/* gemma4_ktq_embed_test.cpp -- host numeric verification of the gemma4_ktq token-table path.
  *
- * A quantised table (tq at 4 and 5 bits, an ktqi trellis at rate 4 in both row orders) is gathered by its op's
- * host row (plugin/ktqi, linked here) and scaled as the plugin declares it: a fill of one row with
- * bf16(sqrt(n_embd)) and a mul (gemma4_ktq_test pins the declared value, 62.0 at 3840 and 73.5 at 5376). That
- * must give, in every bit, what the bf16 path gives: embed_lookup with the same `mult` over the bf16 table that the
- * same gather decodes. One token, then a short batch with a repeated id and a padding id (-1, a zero row in both).
- * The same gathers at E4B's per-layer width (42 x 256 = 10752, scale 16) stand for the per-layer table.
- * A rank past 0 gathers its rows too and then writes zeros over them: the last case shows why zeros and not the rows
- * times 0, with a table that holds inf and NaN.
- * fill, mul and embed_lookup are libref's (the host reference rad-kbench holds every kernel to), dlopen'd from
- * $RADIANCE_HOME/kernels, which CMake sets; without libref the test exits 77, which CTest reports as skipped.
+ * Gathers a quantized table (tq at 4 and 5 bits, or a ktqi trellis at rate 4 in both row orders)
+ * through the host row (plugins/ktqi) and scales it as the plugin declares: fill one row with
+ * bf16(sqrt(n_embd)) and multiply (gemma4_ktq_test pins 62.0 at 3840 and 73.5 at 5376).
+ * Every bit must match the BF16 embed_lookup path with the same mult over the decoded BF16 table.
+ * Tests single-token batches, repeated IDs, padding ID -1 (zero row), E4B per-layer width
+ * (42 x 256 = 10752, scale 16), and rank > 0 zero-fill over tables containing inf and NaN.
+ * Loads fill, mul, and embed_lookup from $RADIANCE_HOME/kernels/libref.so; exits 77 if absent.
  */
 #undef NDEBUG   /* the checks below are assert()s: keep them in a Release build */
 

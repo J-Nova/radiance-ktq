@@ -5,7 +5,7 @@
 // Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
 /* ricursive_ktq.cpp -- Ricursive (Ripple-65B-Preview / RicursiveForCausalLM) KTQ plugin.
  *
- * Implements Plugin ABI 48 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 52 for (ricursive, ktq) with rad_arch_serves_imports() == 0:
  *   - Dense PeriNorm Transformer trunk (BF16 and KTQ mad across TP1, TP2, TP4):
  *       embed_lookup scaled by embed_scale before seeding value_residual;
  *       4 PeriNorm RMSNorm weights per layer (wadd = 0.0, eps = 1e-6);
@@ -1446,6 +1446,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!m.b_ar) return RAD_E_INVAL;
     }
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf b_row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_q       = bf("attn_q", { T, q_dim });
     m.b_k       = bf("attn_k", { T, kv_dim });
     m.b_v       = bf("attn_v", { T, kv_dim });
@@ -1577,7 +1578,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, kv, aw, "model.layers"));
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, s, l, mw, "model.layers"));
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%d.proj", l), g, l, ctx->cvec,
-                                      m.b_proj_on, m.b_x, 1));
+                                      m.b_proj_on, m.b_x, 1, 0, b_row_gates));
     }
 
     if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {

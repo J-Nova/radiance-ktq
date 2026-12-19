@@ -387,6 +387,9 @@ class DecisionProxyClient:
         model = str(body.get("model") or self.default_model)
         state = body["state"]
         items = list(questions.items())
+        for name, qspec in items:
+            if not isinstance(qspec, dict):
+                raise ValueError(f"question {name!r} must be an object")
 
         answers: dict[str, Any] = {}
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -404,8 +407,6 @@ class DecisionProxyClient:
                         total_usage[k] += u[k]
         else:
             for name, qspec in items:
-                if not isinstance(qspec, dict):
-                    raise ValueError(f"question {name!r} must be an object")
                 ans, u = self.evaluate_question(model, state, qspec)
                 answers[name] = ans
                 for k in total_usage:
@@ -455,6 +456,8 @@ def make_handler(client: DecisionProxyClient) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("Content-Length must be non-negative")
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("JSON request body must be an object")

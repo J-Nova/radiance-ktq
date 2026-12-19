@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force_version:
-        description: 'Optional Radiance version (e.g. 2.9.0) to analyze or dry-run manually'
+        description: 'Optional Radiance version (e.g. 2.11.0) to analyze or dry-run manually'
         required: false
         default: ''
       open_draft_pr:
@@ -30,7 +30,7 @@ jobs:
           if [ -n "${{ inputs.force_version }}" ]; then
             ver="${{ inputs.force_version }}"
             ver="${ver#v}"
-            cur="$(python3 -B -c 'import json; print(json.load(open("radiance-target.json"))["radiance_version"])')"
+            cur="$(python3 -B -c 'import json, pathlib; print(json.loads(pathlib.Path("radiance-target.json").read_text(encoding="utf-8"))["radiance_version"])')"
             echo "update_available=true" >> "$GITHUB_OUTPUT"
             echo "current_version=${cur}" >> "$GITHUB_OUTPUT"
             echo "latest_version=${ver}" >> "$GITHUB_OUTPUT"

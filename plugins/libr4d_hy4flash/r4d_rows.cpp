@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 Code000
+// SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas.
+// Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
+/* r4d_rows.cpp -- libr4d_hy4flash delta row table and op schemas (Plugin ABI 52).
  *
- * Stock Radiance v2.9.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
- * trunk, MLA, Engram, iHC, DFly2, indexer, vision, and disk-backed embed_lookup_q ops.
+ * Stock Radiance v2.11.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock
+ * Hy4-flash trunk, MLA, Engram, iHC, DFly2, indexer, vision, and disk-backed embed_lookup_q ops.
  * This pure OOT delta plugin declares only the 12 ops / 16 base device rows (+ 3 synthesized
- * host-mailbox collective twins = 19 total rows) not served by stock v2.9.0 on gfx1201, with
+ * host-mailbox collective twins = 19 total rows) not served by stock v2.11.0 on gfx1201, with
  * zero band overlap against stock libr4d.so, libgeneric.so, and libavx.so.
  */
 
@@ -243,7 +246,7 @@ static const RadConstraint cCastRowTopK[] = {
 static const RadConstraint cDequantFp8[] = {
     C_GE("group", 1), C_IN("dtype", "bf16"),
 };
-/* Disjoint from stock v2.9.0 libr4d.so quant_act_fp8 (group == 128) and quant_act_fp8_g32
+/* Disjoint from stock libr4d.so quant_act_fp8 (group == 128) and quant_act_fp8_g32
  * (group == 32): serves all other multiples of 4 below 128 (such as Engram HD = 16 or 64). */
 static const RadConstraint cQuantActFp8Grp[] = {
     C_DIV("n", 4),
@@ -277,17 +280,10 @@ static const RadTunable tMoeGather[] = {
       "1 a column a thread, 2 a wave a token, 3 sixteen slots; 0 = the launcher rule" },
 };
 
-static const int64_t kArNblocks[]    = { 0, 1, 2, 4, 8, 16, 24 };
 static const int64_t kArIhcNblocks[] = { 0 };
 static const int64_t kArNthreads[]   = { 256, 512, 1024 };
 static const int64_t kArDrain[]      = { 1, 3 };
 static const int64_t kArAcq[]        = { 0, 1 };
-static const RadTunable tAr[] = {
-    { "nblocks",  kArNblocks,  NELEM(kArNblocks),  0,    "blocks in the grid; 0 = scale with message" },
-    { "nthreads", kArNthreads, NELEM(kArNthreads), 1024, "threads per block" },
-    { "drain",    kArDrain,    NELEM(kArDrain),    3,    "store-drain wait before flag: 3 = s_wait_storecnt, 1 = vmcnt" },
-    { "acq",      kArAcq,      NELEM(kArAcq),      0,    "acquire fence after flag read" },
-};
 static const RadTunable tArIhc[] = {
     { "nblocks",  kArIhcNblocks, NELEM(kArIhcNblocks), 0,    "one block per row; 0 = M" },
     { "nthreads", kArNthreads,   NELEM(kArNthreads),   1024, "unused: norm width sets block size" },
@@ -463,8 +459,10 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
-extern "C" int rad_plugin_open(void) {
-    const char* root = "/sys/class/kfd/kfd/topology/nodes";
+/* Stay loaded when no KFD GPU node exists (host tools and build checks) or when at least one
+ * gfx12 GPU node is present; refuse only when KFD lists GPUs and none is gfx12. */
+extern "C" int r4d_check_kfd_topology(const char* root) {
+    if (!root || !*root) return RAD_OK;
     DIR* d = opendir(root);
     if (!d) return RAD_OK;
     bool card = false, gfx12 = false;
@@ -473,10 +471,12 @@ extern "C" int rad_plugin_open(void) {
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2) {
-            if (std::strcmp(key, "gfx_target_version") || v == 0) continue;
+        char line[256];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            char key[64];
+            unsigned long long v = 0;
+            if (std::sscanf(line, "%63s %llu", key, &v) != 2) continue;
+            if (std::strcmp(key, "gfx_target_version") != 0 || v == 0) continue;
             card = true;
             if (v >= 120000ull && v < 130000ull) gfx12 = true;
         }
@@ -484,6 +484,10 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
+}
+
+extern "C" int rad_plugin_open(void) {
+    return r4d_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
 }
 
 extern "C" int rad_kernel_schema_count(void) {
@@ -624,10 +628,10 @@ static int64_t tune_i(const RadArgs* a, const RadTunable* tab, int n, const char
 static constexpr long long kArFenceFromElems = 131072;
 
 extern "C" void r4d_cfg_ar(const RadArgs* a, R4dArCfg* out) {
-    out->nblocks  = TUNE(a, tAr, "nblocks");
-    out->nthreads = TUNE(a, tAr, "nthreads");
-    out->drain    = TUNE(a, tAr, "drain");
-    out->acq      = TUNE(a, tAr, "acq");
+    out->nblocks  = TUNE(a, tArIhc, "nblocks");
+    out->nthreads = TUNE(a, tArIhc, "nthreads");
+    out->drain    = TUNE(a, tArIhc, "drain");
+    out->acq      = TUNE(a, tArIhc, "acq");
     out->pub      = 1;
     if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
         r4d_geti_or(a, "world_size", a->world_size) == 4)

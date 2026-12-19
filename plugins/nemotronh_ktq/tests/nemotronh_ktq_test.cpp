@@ -365,7 +365,7 @@ void test_probe_and_puzzle_88_tp() {
                 assert(b.bufs[ecnt - 1].d.kind == RAD_BUF_PERSIST);
             }
 
-            int moe_up_cnt = 0, moe_dn_cnt = 0, pf_cnt = 0, pf_clamped = 0;
+            int moe_up_cnt = 0, moe_dn_cnt = 0, pf_cnt = 0;
             int aq_mamba = 0, aq_attn = 0, aq_res1 = 0;
             for (const auto& op : b.ops) {
                 if (op.op == "prefetch") {
@@ -374,7 +374,6 @@ void test_probe_and_puzzle_88_tp() {
                     for (const auto& pr : op.p)
                         if (pr.key == "bytes") pf_b = pr.ival;
                     assert(pf_b > 0 && pf_b <= nemotronh_ktq::kPrefetchBytes);
-                    if (pf_b < nemotronh_ktq::kPrefetchBytes) ++pf_clamped;
                 }
                 if (op.op == KTQI_OP_MOE_GU) assert(false);
                 if (op.op == KTQI_OP_MOE_UP) {

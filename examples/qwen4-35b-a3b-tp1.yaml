@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ-v1 on 1x RDNA 4 32 GiB (TP1, 256k context)
-# with unmodified stock Radiance v2.9.0+ / v2.10.0 and radiance-ktq (r0.6.12+).
+# with unmodified stock Radiance v2.11.0 and radiance-ktq (ktq-2.11.0-r0.7.0+).
 #
 # Fits m575-bf16lite (46.54 GiB, beats 67 GiB IQ6R), m510-bf16lite, m464, m400, m365, and
 # m365-w4nlple (29.92 GiB, 16 GB host RAM) on a single 32 GiB R9700 card.

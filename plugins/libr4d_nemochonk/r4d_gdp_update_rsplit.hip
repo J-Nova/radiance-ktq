@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_gdp_update_rsplit.hip -- Row-split chained GDP recurrent decode/verify kernel for gfx1201.
+/* r4d_gdp_update_rsplit.hip: Row-split chained GDP recurrent decode/verify kernel for gfx1201.
  *
- * Stock libr4d r4d_gdp.hip uses GVS=32 rows/WG x 4 lanes/row (128 threads/WG), launching only
- * (64/32)*12 = 24 workgroups at NemoChonk TP2 (37% CU utilization on 64-CU R9700) with 32 state
- * floats per thread.
- *
- * This kernel uses GVS=8 rows/WG x 16 lanes/row (128 threads/WG = 4 waves/WG), launching
- * (64/8)*12 = 96 workgroups/seq at TP2 (1.5 WGs/CU = 100% CU utilization) and 192 WGs/seq at TP1
- * with only 8 state floats per thread (2 coalesced 16B float4s = 128B full cache-line accesses per
- * row), zero spills, occupancy-queried co-residency guard for fused anchor replay, and full
- * r4dchain support for both anchor replay and update launches.
+ * Uses GVS=8 rows/WG x 16 lanes/row (128 threads/WG = 4 waves/WG), launching 96 WGs/seq at TP2
+ * and 192 WGs/seq at TP1. Each thread holds 8 state floats (two 16B float4 accesses per row)
+ * with zero spills, an occupancy-gated fused anchor replay path, and level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>

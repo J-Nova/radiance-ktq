@@ -2,22 +2,20 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/gemma4_bf16 (v2.9.0), modified for KTQ.
-/* gemma4_ktq.cpp -- gemma4_bf16.cpp with KTQ trellis trunk linears (see "KTQ" in G4Linear).
- * The rest is stock: the diff against arch/gemma4_bf16/gemma4_bf16.cpp is the G4Linear branch, the
- * activation scope in declare, the token table (G4TokTable) and the registration. At tensor
- * parallelism above 1 an KTQ linear is this rank's even share, declared at the rank's extents
- * (ktq_dense_op.h: the loader cuts the record and its scales); rows that are not an even share (a
- * KV head replicated on some ranks but not all) are refused.
+/* gemma4_ktq.cpp -- Gemma 4 and MedGemma 2 dense and MoE KTQ architecture plugin (Plugin ABI 52).
  *
- * A checkpoint with experts (Gemma 4 26B-A4B) uses Gemma4Moe. It keeps the dense arm above and
- * runs routed experts through KTQ moe_ktq_gate_up and moe_ktq_down with gelu_tanh under
- * expert parallelism. Residual junctions (j_am with full_res and j_ma) and weight prefetch stay
- * active when kernels allow; prefill overlap stays off (see Gemma4Moe).
+ * Extends stock arch/gemma4_bf16/gemma4_bf16.cpp with KTQ trellis trunk linears (G4Linear),
+ * per-tensor rotated int8 (i8a8h), quantized and host token tables (G4TokTable), sandwich AQ,
+ * FV-A3 last-layer prefill elision, and KTQ routed experts (Gemma4Moe). At tensor parallelism
+ * above 1, each rank declares its even share (or replicated KV head span via decl_ktq_weight_span)
+ * and refuses uneven row shares by name.
  *
- * The stock header's prose -- the attention classes, the norms and soft-capped logits, the three
- * draft models, the vision tower -- is arch/gemma4_bf16/gemma4_bf16.cpp's own; this file copies
- * that file's content, so read it there. Keep the copy in step: port its fixes here and
- * regenerate the diff (README.md, "the copy").
+ * Routed checkpoints (Gemma 4 26B-A4B and MedGemma 2 26B-A4B) use Gemma4Moe. They keep the dense
+ * KTQ arm and run routed experts through moe_ktq_gate_up (gelu_tanh) and moe_ktq_down /
+ * moe_ktq_down_gather under width-sharded TP or expert parallelism, with norm_add_norm,
+ * join_add_scale, residual junctions, and SideOps overlap.
+ *
+ * Keep this copy in step with upstream arch/gemma4_bf16/gemma4_bf16.cpp on ABI updates.
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_gemma4_audio.h>
@@ -176,13 +174,13 @@ struct G4Linear {
      * per-row grid, so with `in_from` set at declare this linear reads that linear's pair and
      * declares no quantiser of its own: one dispatch instead of three. */
     bool       shared_in = false;
-    /* true: an KTQ trellis weight (ktqi, ktq_dense_op.h). One dense KTQ op reads the bf16
+    /* true: a KTQ trellis weight (ktqi, ktq_dense_op.h). One dense KTQ op reads the bf16
      * input row and applies the weight's activation mode (the container's, per weight) itself, so
      * there is no int8 pair: pair() stays false, and a junction into this linear writes the bf16
-     * norm row `in` (G4Junction). Above one rank an ktqi weight is this rank's share. */
+     * norm row `in` (G4Junction). Above one rank, a ktqi weight holds this rank's share. */
     bool       ktq = false;
     /* true: every rank holds this weight whole (a KV head replicated on every rank, e.g. Gemma 4 12B's
-     * one global KV head at tensor parallelism 2 or 4). An ktqi weight then serves whole on every rank:
+     * one global KV head at tensor parallelism 2 or 4). A ktqi weight then serves whole on every rank:
      * its rows are not a share the loader can cut. Only the ktqi path reads it. */
     bool       whole_rows = false;
     rad::ktq::KtqDenseWeight xw{};
@@ -1863,7 +1861,7 @@ struct G4Junction {
 
     /* `full_res`: something besides the next junction reads the residual stream after this one,
      * so the split form must leave it on every row. `jq8` / `js8`: the model's scratch pair for a
-     * junction into an KTQ linear, which reads the bf16 norm row and no pair. Using non-grouped
+     * junction into a KTQ linear, which reads the bf16 norm row and no pair. Using non-grouped
      * rmsnorm_quant_i8 (grp = false) for KTQ unlocks 4-rank ar_rmsnorm_quant_i8_4rank at TP4
      * and shrinks junction.s8 to [max_tok, 1]. */
     int declare(RadBuilder* b, const Geom& g, rad_buf x_, rad_buf res_, rad_weight w_,
@@ -1897,7 +1895,7 @@ struct G4Junction {
     }
     /* Rows [r0, r0 + n), without the all-reduce: a slice of the prefill overlap, whose reduction
      * rode the second lane. A slice is above every decode band, so an a4 linear reads no bf16 row
-     * there (y_hi is its band); an KTQ linear reads the bf16 row on every row (y_hi is max_tok),
+     * there (y_hi is its band); a KTQ linear reads the bf16 row on every row (y_hi is max_tok),
      * so the slice writes it: without it the KTQ linears of a tensor-parallel prefill read a
      * stale row. */
     void step_rows(RadCtx* c, int64_t E, int64_t r0, int64_t n) const {
@@ -2192,6 +2190,7 @@ struct Gemma4Head {
     rad_op op_hsrc = 0, op_hcopy = 0, op_embed = 0, op_embed_ar = 0, op_ecopy = 0, op_norm = 0,
            op_logits = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
     int64_t head_span_rows = 0, logits_vocab = 0;
+    bool    sharded_gather = false;
 
     int  declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
                  const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s, rad_kvgroup kv_g,
@@ -2582,8 +2581,10 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     }
     const int64_t mtp_vocab = (wt_lm.is_ktq && wt_lm.replicated) ? g.n_vocab_all : g.n_vocab;
     const bool need_sharded_gather = (mtp_vocab != logits_vocab);
+    sharded_gather = need_sharded_gather;
     if (need_sharded_gather) {
-        if (g.world <= 1 || logits_vocab != g.n_vocab_all || (g.n_vocab / 8) % 4 != 0)
+        if (g.world <= 1 || logits_vocab != g.n_vocab_all || (g.n_vocab / 8) % 4 != 0 ||
+            !rad_op_declared(b, "all_gather"))
             return RAD_E_UNSUPPORTED;
         b_logits_span = decl_b(b, nm.f("mtp.logits_span"), RAD_F32, {rows, g.n_vocab});
         if (!b_logits_span) return RAD_E_INVAL;
@@ -2591,7 +2592,7 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     const rad_buf mtp_lout = need_sharded_gather ? b_logits_span : logits;
     if (wt_lm.is_ktq) {
         op_logits = rad::ktq::decl_ktq_proj(b, rows, mtp_vocab, n, g.dtype, wt_lm, b_hd, mtp_lout);
-        if (wt_lm.replicated && wt_lm.r16 && g.world > 1) {
+        if (wt_lm.replicated && wt_lm.r16 && g.world > 1 && rad_op_declared(b, "all_gather")) {
             const int64_t V = g.n_vocab_all, Vr = V / g.world;
             if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
                 const int64_t srows = std::min<int64_t>(rows, KTQI_SPAN_MAX_ROWS);
@@ -2733,13 +2734,13 @@ void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
             const int64_t Vr = g.n_vocab_all / g.world;
             rad::ktq::issue_ktq_proj(c, op_logits_span, T, wt_lm, b_hd, b_logits_span);
             RAD_ISSUE_N(c, op_logits_gather, T * Vr, brows(b_logits_span, T), brows(logits, T));
-        } else if (op_logits_gather) {
+        } else if (sharded_gather) {
             rad::ktq::issue_ktq_proj(c, op_logits, T, wt_lm, b_hd, b_logits_span);
             RAD_ISSUE_N(c, op_logits_gather, T * g.n_vocab, brows(b_logits_span, T), brows(logits, T));
         } else {
             rad::ktq::issue_ktq_proj(c, op_logits, T, wt_lm, b_hd, logits);
         }
-    } else if (op_logits_gather) {
+    } else if (sharded_gather) {
         RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(b_logits_span, T));
         RAD_ISSUE_N(c, op_logits_gather, T * g.n_vocab, brows(b_logits_span, T), brows(logits, T));
     } else {
@@ -2819,7 +2820,7 @@ static int g4_moe_geometry(const RadModelMeta* meta, const RadBuildCtx* ctx, con
         return RAD_E_INVAL;
     }
     if (f % 128) {
-        fprintf(stderr, "radiance: gemma4_ktq: moe_intermediate_size %lld is not a multiple of 128; an "
+        fprintf(stderr, "radiance: gemma4_ktq: moe_intermediate_size %lld is not a multiple of 128; a "
                         "KTQ expert reads whole 128-wide groups. %s\n", (long long)f, pad);
         return RAD_E_SHAPE;
     }
@@ -3302,7 +3303,7 @@ struct Layer {
      * The last layer has no j_ma: its stream goes to the final norm, which feeds the lm_head, not
      * a quantiser. */
     G4Junction j_am{}, j_ma{};
-    /* v2.9.0 MoE norm_add_norm and join_add_scale fusions (f32 views over the bf16 norm gains). */
+    /* Stock MoE norm_add_norm and join_add_scale fusions (f32 views over the bf16 norm gains). */
     rad_weight w_anorm_f32 = 0, w_apost_f32 = 0, w_fnorm_f32 = 0;
     rad_weight w_fpost1_f32 = 0, w_fpost2_f32 = 0, w_fpost_f32 = 0, w_next_f32 = 0;
     rad_op     op_join_a = 0, op_join_f7 = 0, op_join_f9 = 0;
@@ -4354,7 +4355,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.aq.buf_xb) RAD_ARCH_TRY(rad_buf_concurrent(b, m.aq.buf_xb));
     }
 
-    /* ---- v2.9.0 MoE norm_add_norm and join_add_scale fusions (arch/gemma4 parity). */
+    /* ---- Stock MoE norm_add_norm and join_add_scale fusions (arch/gemma4 parity). */
     if (m.moe && (has_join_a || has_join_f) && m.n_main > 0) {
         auto f32_view = [&](const char* vname, const char* sname, int gl) {
             return decl_view(b, vname, sname, nullptr, RAD_F32, {g.n_embd},
@@ -4443,7 +4444,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (m.moe ? (lay.moe.ln_gu.pair() || lay.moe.ln_gu.ktq || lay.moe.ln_gu.i8h)
                         : (lay.mlp.ln_gu.pair() || lay.mlp.ln_gu.ktq || lay.mlp.ln_gu.i8h));
         }
-        /* One scratch pair for every junction into an KTQ or rotated int8 linear: the codes are written and
+        /* One scratch pair for every junction into a KTQ or rotated int8 linear: the codes are written and
          * never read, so one buffer of the junction's shape serves them all. It is persistent,
          * not transient: liveness runs over the declared op list, where the junctions come after
          * every layer, but a step issues them between the layers. A transient pair could then
@@ -4669,7 +4670,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.wt_lm.is_ktq) {
             m.op_logits = rad::ktq::decl_ktq_proj(b, g.max_logit_rows, m.head_vocab, g.n_embd,
                                                   g.dtype, m.wt_lm, m.b_hout, m.b_logits);
-            if (m.wt_lm.replicated && m.wt_lm.r16 && g.world > 1) {
+            if (m.wt_lm.replicated && m.wt_lm.r16 && g.world > 1 &&
+                rad_op_declared(b, "all_gather")) {
                 const int64_t V = g.n_vocab_all, Vr = V / g.world;
                 if (V % (128 * g.world) == 0 && (Vr / 8) % 4 == 0) {
                     const int64_t srows = std::min<int64_t>(g.max_logit_rows, KTQI_SPAN_MAX_ROWS);

@@ -1189,6 +1189,56 @@ void test_control_vector() {
         if (b.ops[(size_t)call.op - 1].op == "hc_project") ++issued_proj_off;
     }
     assert(issued_proj_off == 0);
+
+    /* CAST v3 per-token multi-gate control vector (cvec_row_gates buffer + eval/add ops). */
+    {
+        std::vector<float> tg_tbl((size_t)(2 * n_embd), 0.25f);
+        std::vector<float> tg_cfg(5, 0.5f);
+        std::vector<float> tg_dir((size_t)n_embd, 0.125f);
+        RadControlVector cv_tg{};
+        cv_tg.n_layers = n_layers;
+        cv_tg.n_embd = n_embd;
+        cv_tg.tgate_n_gates = 1;
+        cv_tg.tgate_gate_layer = 1;
+        cv_tg.tgate_first = 2;
+        cv_tg.tgate_last = 3;
+        cv_tg.tgate_scale = 0.5f;
+        cv_tg.tgate_tbl = tg_tbl.data();
+        cv_tg.tgate_cfg = tg_cfg.data();
+        cv_tg.tgate_dir = tg_dir.data();
+
+        RadBuilder btg{};
+        RadBuildCtx ctxtg = make_ctx(0, 1, 64);
+        ctxtg.cvec = &cv_tg;
+        assert(ricursive_ktq::declare(&btg, m, &ctxtg) == RAD_OK);
+
+        bool has_row_gates = false;
+        int n_eval = 0, n_add = 0;
+        for (const auto& bf : btg.bufs)
+            if (bf.name == "cvec_row_gates") has_row_gates = true;
+        for (const auto& op : btg.ops) {
+            if (op.op == "hc_token_gate_eval") ++n_eval;
+            if (op.op == "hc_token_gate_add") ++n_add;
+        }
+        assert(has_row_gates);
+        assert(n_eval == 1);
+        assert(n_add == 2);
+
+        auto ktg = rad_fake::kit(btg, { 2 }, {});
+        ktg->b.control_vector = 1;
+        RadCtx rctg{};
+        rctg.b = &btg; rctg.rank = 0; rctg.world = 1; rctg.slot_base = 0; rctg.batch = &ktg->b;
+        ricursive_ktq::step(&rctg, &ktg->b);
+        assert(rctg.step_fail.empty());
+        assert(report_lint(lint_step(btg, { &rctg })) == 0);
+        int issued_eval = 0, issued_add = 0;
+        for (const auto& call : rctg.issues) {
+            if (btg.ops[(size_t)call.op - 1].op == "hc_token_gate_eval") ++issued_eval;
+            if (btg.ops[(size_t)call.op - 1].op == "hc_token_gate_add") ++issued_add;
+        }
+        assert(issued_eval == 1);
+        assert(issued_add == 2);
+    }
 }
 
 void test_prefetch_beside_and_off() {

@@ -3,10 +3,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 rkcth
 // Derived from StillDeadcode/radiance kernels/libr4d and arch/common (v2.9.0), modified for KTQ.
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 48 exports for libr4d_ricursive.
+/* r4d_rows.cpp -- op schemas, kernel rows, and Plugin ABI 52 exports for libr4d_ricursive.
  *
  * This file is pure host C++ and includes only r4d_plugin.h and rad_abi_layout.h (no r4d.h or
- * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the five
+ * <hip/hip_runtime.h>), so host unit tests and schema checks compile without ROCm. Only the six
  * ops implemented by this plugin are declared here to keep schema alignment exact against libref.
  */
 

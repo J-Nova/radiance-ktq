@@ -188,7 +188,8 @@ RadBuildCtx make_ctx(int max_tok = 256, int max_ctx = 4096, int max_seqs = 4,
 int count_issued(const RadBuilder& b, const RadCtx* c, const char* op_name) {
     int n = 0;
     for (const auto& is : c->issues) {
-        if (b.ops[is.op - 1].op == op_name) ++n;
+        const RecOp* o = b.op_of(is.op);
+        if (o && o->op == op_name) ++n;
     }
     return n;
 }
@@ -276,7 +277,7 @@ void test_embed_ktq_f16_and_a8g128() {
             assert(count_issued(b, &rc, "silu") == 2);
             assert(count_issued(b, &rc, "ktqi_dense") == 12);
         }
-        /* T=200: >= 129, AQ active -> 8 ktqi_actq (4 sites x 2 layers), 0 separate silu/mul! */
+        /* T=200: >= 129, AQ active -> 8 ktqi_actq (4 sites x 2 layers), 0 separate silu/mul. */
         {
             std::vector<int32_t> tok(200, 1), pos(200), cu = {0, 200};
             for (int i = 0; i < 200; ++i) pos[(size_t)i] = i;
@@ -292,7 +293,7 @@ void test_embed_ktq_f16_and_a8g128() {
         }
     }
 
-    /* 3. m64 (4.0 bpw <= 5.1) + a8g128: int8_verify=1 -> AQ fires at T=32! */
+    /* 3. m64 (4.0 bpw <= 5.1) + a8g128: int8_verify=1 -> AQ fires at T=32. */
     {
         register_ktq_trunk(1, 64);
         MetaBuild mb;

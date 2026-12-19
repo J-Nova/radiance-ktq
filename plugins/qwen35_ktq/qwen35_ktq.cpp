@@ -3,38 +3,23 @@
 // SPDX-FileCopyrightText: Copyright 2026 Hero422
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance arch/qwen35 (v2.9.0), modified for KTQ.
-/* qwen35_ktq.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with KTQ weights.
+/* qwen35_ktq.cpp -- Qwen 3.5 / 3.6 / 3.8 architecture plugin with KTQ weights (ABI 52).
  *
- * Implements out-of-tree architecture plugin for plugin ABI 48.
- * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
- * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h),
- * replacing projection gemm_nt declarations with the dense KTQ op (ktqi_dense).
+ * Implements the out-of-tree architecture plugin for Plugin ABI 52.
+ * GDN, Attention, and MLP blocks derive from Radiance's BF16 blocks
+ * (rad_block_gdn_ktq.h, rad_block_attn_gated_ktq.h, rad_block_mlp_ktq.h) and replace
+ * dense projections with ktqi_dense (or per-tensor stock i8a8h gemm_nt_q).
  *
- * Media and speculation are stock radiance's, unchanged: the vision tower and the scatter
- * of its rows (arch/common/rad_block_vit.h, bf16, as qwen35_bf16 declares them: only when the container
- * carries a tower and the deployment asked for media), and the DFlash2 drafter (arch/common/rad_block_dflash2.h,
- * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
- * speculates; its linears block fp8 / MXFP4 and its 2-bit head as the recipe made them, the trunk's residual
- * stream tapped at the layers it names). The trunk's ktq weights are not touched by either.
+ * Media and speculation reuse stock Radiance blocks unchanged: VisionTower (BF16 vision/video)
+ * and DFlash2 / DFlash1 drafters.
  *
- * One source builds two translation units, the engine's own way (arch/qwen35moe_fp8's; the
- * selection key is the (arch_id, quant) pair, matched exactly with no fallback, and one .so
- * cannot claim both ids): the dense build is qwen35_ktq (arch qwen35, quant ktq), and with
- * QWEN35_KTQ_MOE the same source serves Ornith-1.5-35B-A3B and the family -- arch qwen35moe,
- * the routed feed-forward the MoE block of this branch's core (rad_block_moe_q_ktq.h, MoeQKTQ) reads
- * at expert_ktqi, format 15: the experts arrive as ktqi records on mad, the rule of
- * ktqquant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
- * through its two ops moe_ktq_gate_up / moe_ktq_down (plugin/ktqi, the ABI of
- * ktqimport/include/ktqi_moe_abi.h). At world > 1, the routed build width-shards every expert
- * when moe_intermediate_size divides world * 128 (unless RADIANCE_EXPERTS_WHOLE=1), and falls
- * back to whole-expert parallelism otherwise; in both modes the router stays replicated and the
- * per-layer collective adds the partials. It also serves the container's MTP head with its own
- * routed leg, a DFlash or DFlash2 drafter when the container carries one, and the stock tower
- * beside the experts when the container carries one. The block uses the plain softmax router
- * over the model's experts, and a shared expert of plain bf16 weights, the block's own arm -- every linear of
- * that build is an ktqi expert or a plain bf16 weight, so its Geom reads w_bf16 (the block's
- * bf16 rails: no fused norm-and-quantiser, no activation code pair), the plugin declares the
- * routed norm itself (ext_in: Src::norm null, the block reads h already normed).
+ * One source compiles twice into qwen35_ktq.so via qwen35_ktq_plugin.cpp:
+ *   - QWEN35_KTQ_MOE == 0: dense claim ("qwen35", "ktq").
+ *   - QWEN35_KTQ_MOE == 1: routed MoE claim ("qwen35moe", "ktq") via MoeQKTQ (expert_ktqi
+ *     format 15, written by ktquant as blk.<L>.ffn_{gate_up,down}_exps.<E>.weight and run
+ *     through moe_ktq_gate_up / moe_ktq_down in ktqi.so). At world > 1, width-shards experts
+ *     when moe_intermediate_size divides world * 128 (unless RADIANCE_EXPERTS_WHOLE=1) and
+ *     falls back to whole-expert parallelism otherwise.
  */
 
 #ifndef QWEN35_KTQ_MOE
@@ -732,14 +717,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(MoeQKTQ::probe(b, nm, 0, ps, &mc));
         }
         if (mc.expert_bf16) {
-            fprintf(stderr, "qwen35moe_ktq: the experts are stored plain bf16; convert with "
-                            "the ktqquant rule for the ktqi form\n");
+            fprintf(stderr, "qwen35moe_ktq: experts are stored as plain bf16; convert with "
+                            "the ktquant rule for the ktqi format\n");
             return RAD_E_UNSUPPORTED;
         }
         if (mc.expert_ktqi == 0) {
-            fprintf(stderr, "qwen35moe_ktq: the experts are stored in a form this build does "
-                            "not read; it serves the KTQ ktqi records the ktqquant rule "
-                            "writes\n");
+            fprintf(stderr, "qwen35moe_ktq: experts use an unsupported format; convert with "
+                            "the ktquant rule to emit KTQ ktqi records\n");
             return RAD_E_UNSUPPORTED;
         }
     }

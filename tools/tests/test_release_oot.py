@@ -240,6 +240,9 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             commit("keptn42", "keptn42@noreply.invalid", "a.txt", "feat(ktqi): initial")
             subprocess.run(["git", "-C", str(repo), "tag", "exl3-2.5.0-r0.5.1"], check=True)
             commit("Hero", "hero@noreply.invalid", "b.txt", "perf(ktqi): faster kernel")
+            commit("eddie168168", "eddie@noreply.invalid", "d.txt", "feat(qwen4): f32 router")
+            commit("Sergey7210", "sergey@noreply.invalid", "e.txt", "fix(qwen4): hc_read_f32")
+            commit("C_Tamas", "ctamas@noreply.invalid", "f.txt", "perf(nemochonk): proposal wave")
             commit(
                 "keptn42",
                 "keptn42@noreply.invalid",
@@ -257,6 +260,9 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             self.assertIn("chore(cleanup): tidy headers", text)
             self.assertNotIn("## Other", text)
             self.assertIn("[@Hero422](https://codeberg.org/Hero422) (1 commit): perf(ktqi): faster kernel", text)
+            self.assertIn("[@eddie168](https://codeberg.org/eddie168) (1 commit): feat(qwen4): f32 router", text)
+            self.assertIn("[@Sergey7210](https://codeberg.org/Sergey7210) (1 commit): fix(qwen4): hc_read_f32", text)
+            self.assertIn("[@C_Tamas](https://codeberg.org/C_Tamas) (1 commit): perf(nemochonk): proposal wave", text)
             self.assertIn("[@keptn42](https://codeberg.org/keptn42) (1 commit): chore(cleanup): tidy headers", text)
             self.assertIn("[@rkcth](https://codeberg.org/rkcth) (reported): chore(cleanup): tidy headers", text)
             self.assertIn("Full contributors list: [CONTRIBUTORS.md](https://codeberg.org/keptn42/radiance-ktq/src/branch/main/CONTRIBUTORS.md)", text)

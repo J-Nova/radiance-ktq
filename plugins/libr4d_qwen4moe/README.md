@@ -1,20 +1,20 @@
 # libr4d_qwen4moe
 
-Output plugin: `kernels/libr4d_qwen4moe.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `kernels/libr4d_qwen4moe.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-Pure RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Qwen4-35B-A3B and Qwen4 dense models.
+Pure RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Qwen4-35B-A3B and Qwen 4 dense models.
 
 ## Role
 
-Stock Radiance `v2.9.0` `libr4d.so` natively provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
+Stock Radiance `v2.11.0` `libr4d.so` provides Qwen4-35B-A3B QSA paged attention (`head_dim = 256`, `block_size = 4`, `gqa = 8/4` across `bf16`, `i8`, `i4r`, and `i6r` KV caches), `qsa_work_bkey_tail`, LDS-staged `qsa_score_bf16_h16`, DFlash2 sliding-window attention and fused convolutions (`dflash_conv_had_quant_i8g`, `dflash_conv_add_rmsnorm`), and chained BF16 HyperConn (`hc_write`, `hc_read`, `hc_write_read`).
 
-`libr4d_qwen4moe.so` exports only the **19 op schemas / 23 kernel rows** absent from stock `v2.9.0`, with zero stock kernel overrides, zero schema disagreements (`rad-schemas`: 0 disagree), and level-2 ABI 50 kernel chaining (`rad_kernel_chain == 2`).
+`libr4d_qwen4moe.so` exports **19 op schemas / 23 kernel rows** with zero schema disagreements (`rad-schemas`: 0 disagree) and level-2 ABI 52 kernel chaining (`rad_kernel_chain == 2`). All 18 custom OOT ops avoid stock shadowing; `qsa_score_bf16_h16` provides a Wave32 WMMA alternative for 9..16 heads alongside stock `v2.11.0`'s LDS-staged implementation.
 
 ## Implemented Ops
 
 | Kernel Row | Op | Role |
 |---|---|---|
-| `qsa_score_bf16_h16` | `qsa_score` | 9..16 query-head QSA indexer block score for Qwen4 dense (`indexer_n_heads = 16`; stock caps at 8 heads). |
+| `qsa_score_bf16_h16` | `qsa_score` | Wave32 WMMA 9..16 query-head QSA indexer block score for Qwen 4 dense (`indexer_n_heads = 16`). |
 | `gather_hc_write_bf16` | `gather_hc_write` | TP1 fused MoE gather (plus optional sigmoid shared arm) and BF16 HyperConn write. |
 | `gather_hc_write_read_bf16` | `gather_hc_write_read` | TP1 fused MoE gather and BF16 HyperConn write-read junction. |
 | `ar_hc_write_read_bf16` / `ar_hc_write_read_bf16_host` | `ar_hc_write_read` | TP2 exact-wire P2P and host-mailbox all-reduce plus BF16 HyperConn write-read junction. |
@@ -47,7 +47,7 @@ server:
 
 ```bash
 cmake -S . -B build-qwen4 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
   -DKTQ_BUILD_QWEN4=ON
 cmake --build build-qwen4 --target libr4d_qwen4moe libr4d_qwen4moe_host_test libr4d_qwen4moe_claim_test libr4d_qwen4moe_gpu_test -j

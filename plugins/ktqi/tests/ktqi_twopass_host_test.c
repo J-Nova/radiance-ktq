@@ -2198,7 +2198,7 @@ static void test_issue_257_opts_ksplit_validation(void) {
     extern const RadOptionSpec* rad_plugin_option_at(int i);
     const int n0 = CHECKS;
 
-    /* 1. ABI 50 plugin options exported and valid. */
+    /* 1. ABI 52 plugin options exported and valid. */
     check(rad_plugin_option_count() == 5, "T: rad_plugin_option_count == 5");
     check(rad_plugin_option_at(-1) == NULL && rad_plugin_option_at(5) == NULL,
           "T: rad_plugin_option_at out-of-range returns NULL");
@@ -2333,7 +2333,7 @@ static void test_issue_306_audit_fixes(void) {
     check(ktqi_moe_max_units(16384, 256, 64) == 256 + (16384 - 256) / 64,
           "U: max_units(16384, 256, 64) == 508");
 
-    /* 2. ABI 50 plugin-options: explicit moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0,
+    /* 2. ABI 52 plugin-options: explicit moe-i8-wide-mult=16 overrides KTQI_MOE_I8_WIDE=0,
      * and explicit moe-mode=dot/f16 + moe-ksn=4 gracefully step down on AUTO-sized scratch. */
     {
         const RadKernelInfo* rgu = row_named("ktqi_moe_gate_up");

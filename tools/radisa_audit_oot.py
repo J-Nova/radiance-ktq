@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""radisa_audit_oot.py -- parallel RDNA 4 (gfx1201) binary ISA audit for OOT kernel plugins.
+"""Run parallel RDNA 4 (gfx1201) binary ISA audits for OOT kernel plugins.
 
-Extracts embedded EM_AMDGPU (e_machine == 224) ELF code objects from built .so / .hip.o / .o
-binaries, deduplicates identical code objects by SHA-256, and audits every kernel and function
-in parallel across worker processes with optional content-addressed ELF result caching.
+Extracts embedded EM_AMDGPU (e_machine == 224) ELF code objects from built
+.so, .hip.o, and .o binaries. Deduplicates identical code objects by SHA-256
+and audits every kernel and function in parallel with optional result caching.
 
-When the installed radisa package exposes its in-process check_kernel API on a fork-capable
-host, kernels from all code objects are fanned out across a shared multiprocessing Pool so
-even a single large translation unit (such as ktqi.so) saturates all worker cores. Otherwise
-the script falls back cleanly to parallel `python3 -m radisa check` subprocesses.
+When the radisa package exposes its in-process check_kernel API on a
+fork-capable host, kernels fan out across one shared multiprocessing pool so a
+single large translation unit saturates all worker cores. Otherwise the tool
+falls back to parallel `python3 -m radisa check` subprocesses.
 """
 
 from __future__ import annotations
@@ -80,9 +80,19 @@ def collect_targets(paths: list[str]) -> list[Path]:
     return sorted(set(found))
 
 
-def compute_tool_fingerprint(radisa_dir: Path | None, strict: bool, no_liveness: bool, isa_table: str) -> str:
+def compute_tool_fingerprint(
+    radisa_dir: Path | None,
+    strict: bool,
+    no_liveness: bool,
+    isa_table: str,
+    target: str = "gfx1201",
+) -> str:
     h = hashlib.sha256()
-    h.update(f"schema={CACHE_SCHEMA}\nstrict={int(strict)}\nno_liveness={int(no_liveness)}\n".encode("ascii"))
+    h.update(
+        f"schema={CACHE_SCHEMA}\ntarget={target}\nstrict={int(strict)}\nno_liveness={int(no_liveness)}\n".encode(
+            "ascii"
+        )
+    )
     if isa_table:
         tp = Path(isa_table)
         if tp.is_file():
@@ -218,11 +228,16 @@ def _save_cache(cache_dir: Path | None, tool_fp: str, obj_sha: str, summary: dic
 
 
 EF_AMDGPU_MACH_MASK = 0xFF
+EF_AMDGPU_MACH_GFX1200 = 0x48
 EF_AMDGPU_MACH_GFX1201 = 0x4E
+EF_AMDGPU_MACH_BY_TARGET = {
+    "gfx1200": EF_AMDGPU_MACH_GFX1200,
+    "gfx1201": EF_AMDGPU_MACH_GFX1201,
+}
 
 
 def extract_target_elfs(bpath: Path, raw: bytes, check_mod, target: str) -> list[bytes]:
-    """Extract embedded AMDGPU ELF code objects matching `target` (default: gfx1201)."""
+    """Extract embedded AMDGPU ELF code objects matching target (default: gfx1201)."""
     if check_mod is not None and hasattr(check_mod, "extract_code_objects"):
         try:
             objs, _ = check_mod.extract_code_objects(raw, str(bpath))
@@ -233,13 +248,14 @@ def extract_target_elfs(bpath: Path, raw: bytes, check_mod, target: str) -> list
             pass
 
     elfs = spill_audit_oot.extract_amdgpu_elfs(raw)
-    if target == "gfx1201" and elfs:
-        gfx1201 = [
+    want_mach = EF_AMDGPU_MACH_BY_TARGET.get(target)
+    if want_mach is not None and elfs:
+        matched_elfs = [
             e for e in elfs
-            if len(e) >= 52 and (int.from_bytes(e[48:52], "little") & EF_AMDGPU_MACH_MASK) == EF_AMDGPU_MACH_GFX1201
+            if len(e) >= 52 and (int.from_bytes(e[48:52], "little") & EF_AMDGPU_MACH_MASK) == want_mach
         ]
-        if gfx1201:
-            return gfx1201
+        if matched_elfs:
+            return matched_elfs
     return elfs
 
 
@@ -561,6 +577,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.jobs < 1:
         print("ERROR: --jobs must be >= 1", file=sys.stderr)
         return 2
+    if args.timeout < 0:
+        print("ERROR: --timeout must be >= 0", file=sys.stderr)
+        return 2
 
     env, radisa_root = resolve_radisa_env(args.radisa_dir or None)
     cache_dir = None if (args.no_cache or not args.cache_dir) else Path(args.cache_dir).resolve()
@@ -618,7 +637,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: zero embedded EM_AMDGPU ELF code objects found across {len(bins)} binary(ies)", file=sys.stderr)
         return 2
 
-    tool_fp = compute_tool_fingerprint(radisa_root, args.strict, args.no_liveness, args.isa_table)
+    tool_fp = compute_tool_fingerprint(
+        radisa_root, args.strict, args.no_liveness, args.isa_table, target=args.target
+    )
     results_by_sha: dict[str, dict] = {}
     uncached_elfs: dict[str, bytes] = {}
     cached_hits = 0

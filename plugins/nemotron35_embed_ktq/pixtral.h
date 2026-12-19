@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance (arch/nemotron35_embed/pixtral.h).
 // Nemotron 3.5 Pixtral vision tower and Mistral3 multimodal projector, BF16 at TP1.
 #pragma once
@@ -92,6 +93,8 @@ struct Pixtral {
         merged = buf("merged", R, width);
         proj = buf("proj", R, embd);
         out = buf("out", R, embd, RAD_BUF_PERSIST);
+        if (!x || !h || !qkv || !att || !o || !gu || !ffn || !packed || !merged || !proj || !out)
+            return RAD_E_INVAL;
         auto weight = [&](const char* dest, const char* src, std::initializer_list<int64_t> shape,
                           RadWeightGroup group) {
             if (map_copy(b, dest, src) < 0) return rad_weight(0);
@@ -198,6 +201,10 @@ struct Pixtral {
                 {gu}, {ffn});
             l.ffn = rw(b, gemm(P, width, ff, l.down), {ffn}, {o});
             l.add2 = rw(b, add(), {x, o}, {x});
+            if (!l.n1.w || !l.n1.rms || !l.n1.gain || !l.n2.w || !l.n2.rms || !l.n2.gain ||
+                !l.qkv || !l.out || !l.gu || !l.down || !l.project || !l.rope || !l.attn ||
+                !l.output || !l.add1 || !l.gate || !l.act || !l.gate_mul || !l.ffn || !l.add2)
+                return RAD_E_INVAL;
         }
         norm(post, nm.f("v.post.weight"), source.f("multi_modal_projector.norm.weight"),
              grp_model(), eps, x, h);
@@ -225,6 +232,10 @@ struct Pixtral {
                    RAD_NOWEIGHTS),
             {proj}, {proj});
         project2 = rw(b, gemm(R, embd, embd, linear2), {proj}, {out});
+        if (!patch || !stem || !pre.w || !pre.rms || !pre.gain || !post.w || !post.rms ||
+            !post.gain || !merger || !linear1 || !linear2 || !pack || !merge_op || !project1 ||
+            !gelu || !project2)
+            return RAD_E_INVAL;
         const RadEncoding plain = rad_enc_plain(RAD_BF16);
         auto bf16_only = [&](const char* name) -> int {
             RadEncoding enc{};

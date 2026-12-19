@@ -1,31 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Code000
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// r4d_qsa_score_h16_bf16.hip -- QSA indexer block score for 9..16 query heads on RDNA4 (gfx12xx).
+// r4d_qsa_score_h16_bf16.hip -- QSA indexer block score for 9..16 query heads on RDNA 4 (gfx12xx).
 //
-// Stock Radiance v2.6.0 libr4d's qsa_score_bf16 caps `heads` at 8 (kMaxH = 8). Qwen4 dense
-// (`Qwen4TextConfig` in huggingface/transformers#51678) sets `indexer_n_heads = 16` and
-// `indexer_head_dim = 256`. This delta kernel serves `heads` in [1, 16] and `n` in {32..256}
-// (multiples of 32) using RDNA4 Wave32 `v_wmma_f32_16x16x16_bf16` Matrix-Core contractions
-// (`[16_heads, N] x [16_paged_blocks, N]^T` per query row, 1-way bank-conflict-free +16B padded
-// LDS `sh_q`, direct register-streamed paged `bk`, and single-cycle `v_permlanex16_b32` head sum),
-// providing level-2 kernel chaining (`r4dchain` / `R4dUnchained`).
+// Qwen 4 dense sets `indexer_n_heads = 16` and `indexer_head_dim = 256`. This kernel serves
+// `heads` in [1, 16] and `n` in {32..256} (multiples of 32) using RDNA 4 Wave32
+// `v_wmma_f32_16x16x16_bf16` Matrix-Core contractions (`[16_heads, N] x [16_paged_blocks, N]^T`
+// per query row, 1-way bank-conflict-free +16B padded LDS `sh_q`, direct register-streamed paged
+// `bk`, and single-cycle `v_permlanex16_b32` head sum) with level-2 kernel chaining.
 //
-// Formula (identical to stock libr4d qsa_score_bf16):
+// Formula (matches stock libr4d qsa_score_bf16):
 //   score[m][b] = ( sum_{h=0..heads-1} relu( q[m][h] . bk[bt[seq(m)][b]] ) ) / sqrt(n)
 // A negative page id in `bt` scores -INFINITY.
-
-#include "r4d.h"
-#include "r4d_args.h"
-#include "r4d_chain.h"
-#include "r4d_emit.h"
-#include "r4d_common.h"
-#include "r4d_gdn_wmma.h"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cmath>
 #include <cstdint>
+
+#include "r4d_args.h"
+#include "r4d_chain.h"
+#include "r4d_common.h"
+#include "r4d_emit.h"
+#include "r4d_gdn_wmma.h"
+#include "r4d_plugin.h"
 
 namespace {
 

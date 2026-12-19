@@ -7,7 +7,7 @@
 //     Fuses prepare dflash_conv (BF16 rounded output in registers) directly into quant_act_fp8
 //     (per-128 E4M3 quantization with f32 scale = amax / 448, clamped to [-448, 448]).
 //
-// Stock Radiance v2.9.0 libr4d.so natively provides chained dflash_conv_had_quant_i8g and
+// Stock Radiance libr4d.so natively provides chained dflash_conv_had_quant_i8g and
 // dflash_conv_add_rmsnorm for taps 2 or 4, so this plugin ships only the FP8 fusion.
 //
 // Exports level-2 kernel chaining (r4dchain_*) with r4d_chain_wait() / r4d_chain_done()

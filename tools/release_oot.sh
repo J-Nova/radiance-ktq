@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# release_oot.sh -- end-to-end OOT release verification, packaging, smoke testing, and notes draft.
+# release_oot.sh: Run OOT release verification, packaging, smoke tests, and notes draft.
 #
 # Orchestrates:
-#   1. tools/verify_oot.sh      (full Release build, host/claim tests, rad-info, rad-schemas, chain audit, isolated builds)
-#   2. tools/package_release.sh (drop-in 16-plugin .tar.gz + .sha256)
-#   3. tools/smoke_docker_oot.sh --tarball (bind-mount + Dockerfile.overlay on unmodified stock image)
-#   4. tools/release_notes_draft.py (contributor attribution + structured release notes draft)
+#   1. tools/verify_oot.sh      (full Release build, host/claim tests, rad-info, rad-schemas, chain/spill audits, isolated builds)
+#   2. tools/package_release.sh (drop-in 21-plugin .tar.gz, .sha256, and plugin-manifest.json)
+#   3. tools/smoke_docker_oot.sh --tarball (bind-mount and Dockerfile.overlay on unmodified stock image)
+#   4. tools/release_notes_draft.py (contributor attribution and structured release notes draft)
 #
-# Never creates git tags or publishes releases automatically; review artifacts before tagging/uploading.
+# Never creates git tags or publishes releases automatically. Review artifacts before tagging.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +33,7 @@ Usage: release_oot.sh --version <tag> [options] [-- <extra-cmake-args...>]
 Prepare and verify a radiance-ktq release tarball without pushing tags or publishing.
 
 Options:
-  --version TAG      Release version tag (e.g. ktq-2.11.0-r0.6.9) [required]
+  --version TAG      Release version tag (e.g. ktq-2.11.0-r0.7.0) [required]
   --prefix DIR       Installed Radiance ABI 52 SDK prefix [required for live run]
   --arch TAG         Release archive arch tag (default: linux-x86_64-gfx1201)
   --image IMAGE      Stock Radiance image for smoke tests (default: stilldeadcode/radiance:2.11.0)
@@ -92,7 +92,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then
-  echo "ERROR: --version is required (e.g. ktq-2.11.0-r0.6.9)" >&2
+  echo "ERROR: --version is required (e.g. ktq-2.11.0-r0.7.0)" >&2
   usage >&2
   exit 2
 fi
@@ -175,5 +175,5 @@ python3 -B "$SRC/tools/release_notes_draft.py" \
   --out "$NOTES_OUT"
 
 echo "=== RELEASE ARTIFACTS READY ==="
-ls -lh "$TARBALL" "${TARBALL}.sha256" "$NOTES_OUT"
-echo "Review the tarball, checksum, and $NOTES_OUT before creating any git tag or publishing."
+ls -lh "$TARBALL" "${TARBALL}.sha256" "$OUT_DIR/plugin-manifest.json" "$NOTES_OUT"
+echo "Review the tarball, checksum, manifest, and $NOTES_OUT before creating any git tag or publishing."

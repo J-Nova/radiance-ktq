@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_nemochonk_schema_probe.cpp -- host launch stubs for rad-schemas CI check (HIP=OFF). */
+/* libr4d_nemochonk_schema_probe.cpp: Host launch stubs for the rad-schemas CI check (HIP=OFF). */
 #include "r4d_plugin.h"
 
 extern "C" {

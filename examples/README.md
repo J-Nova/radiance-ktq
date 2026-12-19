@@ -1,6 +1,6 @@
 # Ready-to-Use Serving Examples
 
-Copy the YAML file for your model family, update `model:` (and `tp:` / `max-model-len:` for your GPUs), and run unmodified stock Radiance `v2.10.1`.
+Copy the YAML file for your model family, update `model:` (and `tp:` / `max-model-len:` for your GPUs), and run unmodified stock Radiance `v2.11.0`.
 
 With an unpacked release tarball, prepend your OOT plugin directory to `RADIANCE_HOME`:
 
@@ -17,34 +17,34 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 
 ## Serving Configs
 
-Only models that need an OOT delta kernel plugin (`libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `libr4d_nemochonk`) set `server.kernels:` (always placing the delta plugin ahead of stock `libr4d,libgeneric,libavx,ktqi,spechub`). Pure `ktqi` models omit `server.kernels:` so stock Radiance auto-loads `ktqi` alongside all stock libraries without hiding any library in multi-model servers. All `*_ktq.so` plugins serve both KTQ and legacy EXL3-V3 containers.
+Only models that override stock kernels or require explicit delta-plugin order (`libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `libr4d_nemochonk`) set `server.kernels:` (placing the delta plugin ahead of stock `libr4d,libgeneric,libavx,ktqi,spechub`). Models that rely on pure `ktqi` or zero-override delta libraries (`libr4d_museglimmer`, `libr4d_bailing`) omit `server.kernels:` so stock Radiance auto-loads all libraries without hiding any stock kernel in multi-model servers. All `*_ktq.so` plugins serve both KTQ and legacy EXL3-V3 containers.
 
 | File | Model Family | Kernel Order | Key Defaults |
 |---|---|---|---|
-| [`hy4-flash-tp2.yaml`](hy4-flash-tp2.yaml) | Tencent Hy4-flash KTQ (TP2) | `libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-coupling: on`), native `v2.9.0` vision/chat, `expert-profile` |
-| [`hy4-flash-tp4.yaml`](hy4-flash-tp4.yaml) | Tencent Hy4-flash KTQ (TP4) | `libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 4`, `placement: all_vram`, `tp-wire: wht6`, `kv-cache-dtype: i8`, DFly2 depth 5, native `v2.9.0` vision/chat |
-| [`qwen35-dense-tp2.yaml`](qwen35-dense-tp2.yaml) | Qwen 3.5-3.8 Dense / Ornith 9B | auto-load (`server.kernels` omitted) | `tp: 2` (or `tp: 1` on 32 GiB), `tp-wire: wht6`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, MTP/DFlash2, BF16 vision |
+| [`hy4-flash-tp2.yaml`](hy4-flash-tp2.yaml) | Tencent Hy4-flash KTQ (Tier 3, TP2) | `libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: i8`, DFly2 depth 5 (`draft-coupling: on`), native vision and chat, `expert-profile` |
+| [`hy4-flash-tp4.yaml`](hy4-flash-tp4.yaml) | Tencent Hy4-flash KTQ (Tier 3, TP4) | `libr4d_hy4flash,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 4`, `placement: all_vram`, `tp-wire: wht6`, `kv-cache-dtype: i8`, DFly2 depth 5, native vision and chat |
+| [`qwen35-dense-tp2.yaml`](qwen35-dense-tp2.yaml) | Qwen 3.5-3.8 Dense / Ornith 9B (Tier 1) | auto-load (`server.kernels` omitted) | `tp: 2` (or `tp: 1` on 32 GiB), `tp-wire: wht6`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, MTP/DFlash2, BF16 vision |
 | [`qwen35-moe-tp2.yaml`](qwen35-moe-tp2.yaml) | Qwen 3.5 MoE / Ornith (Legacy) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: i8`, optional `state-cache-dtype: f16`, MTP/DFlash2, BF16 vision |
 | [`qwen4-35b-a3b-tp2.yaml`](qwen4-35b-a3b-tp2.yaml) | Qwen4-35B-A3B KTQ (Tier 1, TP2 Lossless Default) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact`, `prefill-span: 2`, `embedding-placement: vram`, `max-model-len: 1048576`, `kv-cache-dtype: i8`, `ngram-placement: ram`, native MTP `k=6` (or DFlash2), BF16 vision |
 | [`qwen4-35b-a3b-tp2-fast.yaml`](qwen4-35b-a3b-tp2-fast.yaml) | Qwen4-35B-A3B KTQ (Tier 1, TP2 Max-Speed) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: wht6`, `prefill-span: 2`, `state-cache-dtype: f16`, `embedding-placement: vram`, native MTP `k=6` (+ `RADIANCE_HC_QUANT_E4M3=1`: `404.5 t/s` @ `300 W`, `378.5 t/s` @ `210 W`) |
 | [`qwen4-35b-a3b-tp1.yaml`](qwen4-35b-a3b-tp1.yaml) | Qwen4-35B-A3B KTQ (Tier 1, TP1 32 GiB) | `libr4d_qwen4_prefill,libr4d_qwen4moe,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 1`, `prefill-span: 2`, `max-model-len: 262144`, `kv-cache-dtype: i8`, `ngram-placement: ram`, `vision-tower-placement: ram` (fits `m575-bf16lite` at `256k`), native MTP `k=6` (or DFlash2) |
 | [`gemma4-31b-tp2.yaml`](gemma4-31b-tp2.yaml) | Gemma 4 31B Dense (Tier 1) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `max-model-len: 262144`, `kv-cache-dtype: i8`, assistant head (`num-speculative-tokens: 6`), `vision-tower-placement: ram`, Google sampling defaults |
 | [`gemma4-26b-a4b-tp2.yaml`](gemma4-26b-a4b-tp2.yaml) | Gemma 4 26B-A4B MoE (Tier 1) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `max-model-len: 262144`, `kv-cache-dtype: i8`, optional DFlash (no `draft-coupling`), BF16 vision |
-| [`ling-air-vl-tp2.yaml`](ling-air-vl-tp2.yaml) | Ling 3.0 / 3.1 Air VL / 3.2 | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: exact`, `max-num-batched-tokens: 2048`, `kv-cache-dtype: bf16`, serial MTP hints, Air VL vision |
-| [`nemotronh-tp2.yaml`](nemotronh-tp2.yaml) | Nemotron-H / Bolt 74B-A9B | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: bf16` (or `i8`), uncoupled LiLiCorr hints, optional C-RADIO vision |
+| [`ling-air-vl-tp2.yaml`](ling-air-vl-tp2.yaml) | Ling 3.0 / 3.1 Air VL / 3.2 (Tier 2) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: exact`, `max-num-batched-tokens: 2048`, `kv-cache-dtype: bf16`, serial MTP hints, Air VL vision |
+| [`nemotronh-tp2.yaml`](nemotronh-tp2.yaml) | Nemotron-H / Bolt 74B-A9B (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: bf16` (or `i8`), uncoupled LiLiCorr hints, optional C-RADIO vision |
 | [`nemotron35-embed-8b-tp1.yaml`](nemotron35-embed-8b-tp1.yaml) | Nemotron-3.5-Embed 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional embedding, zero KV cache, BF16 Pixtral vision |
 | [`nemotron35-rerank-8b-tp1.yaml`](nemotron35-rerank-8b-tp1.yaml) | Nemotron-3.5-Rerank 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional reranking, zero KV cache, BF16 Pixtral vision |
 | [`nemotron35-decision-8b-tp1.yaml`](nemotron35-decision-8b-tp1.yaml) | Nemotron-3.5-Decision 8B KTQ (Tier 4) | auto-load (`server.kernels` omitted) | `tp: 1`, bidirectional single-pass logits, zero KV cache, `no-prefix-cache: true`, optional `tools/decision_proxy.py` for `/v1/systemone` |
 | [`ripple-65b-tp2.yaml`](ripple-65b-tp2.yaml) | Ripple-65B-Preview KTQ (Tier 4) | `libr4d_ricursive,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact` (or `wht6`), `kv-cache-dtype: i8`, DFlash2 (`num-speculative-tokens: auto`), `<think>` reasoning |
 | [`museglimmer-1.5-30b-tp1.yaml`](museglimmer-1.5-30b-tp1.yaml) | Meta Muse Glimmer 1.5 30B Dense KTQ (Tier 2, TP1 32 GiB) | auto-load (`server.kernels` omitted) | `tp: 1`, `max-model-len: 1048576`, `kv-cache-dtype: i8`, DFlash2 (`num-speculative-tokens: auto`), `vision-tower-placement: ram` |
-| [`museglimmer-1.5-30b-tp2.yaml`](museglimmer-1.5-30b-tp2.yaml) | Meta Muse Glimmer 1.5 30B Dense KTQ (Tier 2, TP2 64 GiB) | auto-load (`server.kernels` omitted) | `tp: 2`, `tp-wire: wht6`, `max-model-len: 1048576`, `kv-cache-dtype: bf16`, DFlash2 (`num-speculative-tokens: auto`), BF16 vision |
+| [`museglimmer-1.5-30b-tp2.yaml`](museglimmer-1.5-30b-tp2.yaml) | Meta Muse Glimmer 1.5 30B Dense KTQ (Tier 2, TP2 64 GiB) | auto-load (`server.kernels` omitted) | `tp: 2`, `p2p: on` (or `off` via host-mailbox twins), `tp-wire: exact`, `max-model-len: 1048576`, `kv-cache-dtype: bf16`, DFlash2 (`num-speculative-tokens: auto`), BF16 vision |
 | [`nemochonk-nano-tp2-1m.yaml`](nemochonk-nano-tp2-1m.yaml) | NemoChonk-Nano-95B Hybrid KTQ-v1 (Tier 1, `h385-g128-mtp2b-s98k`, Lossless 1M) | `libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact`, `kv-cache-dtype: fp8`, **Full `1M` All-VRAM** (`max-num-batched-tokens: 4096`), `embedding-placement: ram`, `vision-tower-placement: ram`, coupled 98K 2-bit MTP (`246.2 t/s` b=1, `684.3 t/s` c=8, `10,294` 16K / `10,091` 64K PP @ 230 W) |
 | [`nemochonk-nano-tp2-fast.yaml`](nemochonk-nano-tp2-fast.yaml) | NemoChonk-Nano-95B Hybrid KTQ-v1 (Tier 1, `h385-g128-mtp2b-s98k`, Max-Speed 1M) | `libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: wht6`, `kv-cache-dtype: fp8`, **Full `1M` All-VRAM** (`max-num-batched-tokens: 4096`), `embedding-placement: ram`, `vision-tower-placement: ram`, coupled 98K 2-bit MTP (`246.0 t/s` b=1, `689.1` c=8, `11,081` 16K / `10,822` 64K @ 230 W; `246.8 t/s` b=1, `713.1` c=8, `11,974` 16K / `11,746` 64K @ 300 W) |
 | [`nemochonk-nano-tp2-640k.yaml`](nemochonk-nano-tp2-640k.yaml) | NemoChonk-Nano-95B Hybrid KTQ-v1 (Tier 1, `h385-g128-mtp2b-s98k`, 640K Multi-Session) | `libr4d_nemochonk,libr4d,libgeneric,libavx,ktqi,spechub` | `tp: 2`, `tp-wire: exact`, `kv-cache-dtype: fp8`, `640K` All-VRAM (~1.7x 640K KV headroom, `max-num-batched-tokens: 4096`), `vision-tower-placement: ram`, coupled 98K 2-bit MTP |
 
 Notes:
 - For Qwen4 PLE in Docker, pass `--ulimit memlock=-1 --security-opt seccomp=unconfined` so pinned host RAM and `io_uring` work cleanly.
-- Stock Radiance `v2.9.0+` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.
+- Stock Radiance `v2.11.0` natively handles Hy4 vision and Jinja `str.format()` with zero template workarounds.
 
 ## Qwen4-35B-A3B Speed & Efficiency Profiles (TP2, 2x R9700)
 

@@ -1,6 +1,6 @@
 # nemotronh_ktq
 
-Output plugin: `architectures/nemotronh_ktq.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `architectures/nemotronh_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
 KTQ architecture plugin (`mad` codebook) for Nemotron-H (`nemotron_h_omni` / `nemotron_h_puzzle`, Tier 4 WIP -> Tier 3). Registers `("nemotronh", "ktq")` and legacy `("nemotronh", "exl3")`.
 
@@ -10,7 +10,7 @@ KTQ architecture plugin (`mad` codebook) for Nemotron-H (`nemotron_h_omni` / `ne
   - 40 Mamba-2 layers: KTQ `ssm_in_z` and `ssm_in_xbc` sharing a 2-plane `ktqi_actq` (`h_buf` kept for BF16 `ssm_dt`), `ple_conv_bias`, `ssd_update`, grouped `RMSNormGated`, and KTQ `ssm_out`.
   - 40 Latent MoE layers (`E in {240, 304, 368, 432, 496}`, `F in {1536, 2048, 2304, 2560}`, `top_k = 9`): `ffn_latent_in`, `MoeQKTQ` (`moe_ktq_up` `relu2` + `moe_ktq_down`, `router_sigmoid_topk_scatter`, `moe_scatter_inv` / `moe_gather_inv`), `ffn_latent_out`, and shared expert (`ffn_up_shexp` / `ffn_down_shexp`, `5376`) supporting BF16 or KTQ across TP1/TP2/TP4 with 3-stage `SideOps` overlap.
   - 8 NoPE Attention layers: separate `attn_q`, `attn_k`, and `attn_v` sharing a 3-plane `ktqi_actq`, TP4 KV replication via `decl_ktq_weight_span`, `bf16` or `i8` KV cache, and KTQ `attn_output`.
-- **Precision rules:** Keeps `token_embd.weight` and `ssm_dt.weight` in BF16.
+- **Precision rules:** Keeps `token_embd.weight` and `ssm_dt.weight` in BF16. Supports per-tensor stock rotated INT8 (`i8a8h`) trunk projections alongside `ktqi` and BF16.
 - **Multimodal and speculation:** Optional BF16 C-RADIO v4-H vision/video tower (`radio.h`) with clean text-only fallback, and optional LiLiCorr drafter (`Dflash2` + `LiliCorrKTQ`) supporting BF16 and KTQ (natural or R16 replicated) `output.weight`. Keep `draft-coupling` off (stock Radiance has no coupled walk for LiLiCorr).
 - **Engine contracts:** `RAD_ARCH_MULTI_INSTANCE`, `shape_probe_ok = 1`, `ckpt_snap_ok = 1` (`--prefill-tail-snapshot`), `chain_pays = RAD_CHAIN_ALWAYS`, `control_vector_ok = 1` (`HcProject`), `rad_arch_serves_imports == 0`, and TP1 / TP2 / TP4.
 
@@ -30,7 +30,7 @@ See [`examples/nemotronh-tp2.yaml`](../../examples/nemotronh-tp2.yaml) for a rea
 
 ```bash
 cmake -S . -B build-nemotronh -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
 cmake --build build-nemotronh --target nemotronh_ktq nemotronh_ktq_test nemotronh_ktq_claim_test -j
 ctest --test-dir build-nemotronh -R '^nemotronh_ktq' -L host --output-on-failure

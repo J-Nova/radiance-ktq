@@ -71,6 +71,12 @@ class TestUpstreamAutomation(unittest.TestCase):
             ci_txt = (dst / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
             self.assertIn("--branch v99.0.0", ci_txt)
             self.assertIn("Radiance v99.0.0 ABI 999", ci_txt)
+            pr_tpl = (dst / ".gitea/PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+            self.assertIn("stilldeadcode/radiance:99.0.0", pr_tpl)
+            bug_tpl = (dst / ".gitea/ISSUE_TEMPLATE/bug_report.md").read_text(encoding="utf-8")
+            self.assertIn("`v99.0.0`, ABI 999", bug_tpl)
+            gate_sh = (dst / "tools/auto_release_gate.sh").read_text(encoding="utf-8")
+            self.assertIn('|| echo "99.0.0"', gate_sh)
 
     def test_upstream_watch_report_detects_abi_vendored_and_config_changes(self) -> None:
         if shutil.which("git") is None:

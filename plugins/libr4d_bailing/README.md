@@ -1,13 +1,13 @@
 # libr4d_bailing
 
-Output plugin: `kernels/libr4d_bailing.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `kernels/libr4d_bailing.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Bailing / Ling models on Radiance `v2.9.0` (plugin ABI 50).
+RDNA 4 (`gfx1201`) out-of-tree delta kernel plugin for Bailing / Ling models on Radiance `v2.11.0` (Plugin ABI 52).
 
 ## Role
 
-Stock Radiance `v2.9.0` `libr4d.so` natively ships the BF16 WMMA `mla_expand_paged` and `mla_expand_rows` prefill kernels, so those two rows are retired from `libr4d_bailing`.
-`libr4d_bailing.so` exports only the ops absent from stock `v2.9.0`, with zero stock kernel overrides and level-2 ABI kernel chaining (`rad_kernel_chain == 2`).
+Stock Radiance (`v2.9.0+`, including `v2.11.0`) `libr4d.so` ships the BF16 WMMA `mla_expand_paged` and `mla_expand_rows` prefill kernels, so `libr4d_bailing` retires those two rows.
+`libr4d_bailing.so` exports only ops absent from stock `v2.11.0`, with zero stock kernel overrides and level-2 ABI kernel chaining (`rad_kernel_chain == 2`).
 
 ## Implemented Ops
 
@@ -30,7 +30,7 @@ server:
 
 ```bash
 cmake -S . -B build-bailing-kernels -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201 \
   -DKTQ_BUILD_BAILING_KERNELS=ON
 cmake --build build-bailing-kernels --target libr4d_bailing libr4d_bailing_host_test libr4d_bailing_claim_test libr4d_bailing_gpu_test -j

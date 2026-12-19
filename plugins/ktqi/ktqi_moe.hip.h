@@ -6,10 +6,10 @@
  * SPDX-FileCopyrightText: Copyright 2026 rkcth
  * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
-// ktqi_moe.hip.h -- the routed-expert GEMMs (moe_ktq_gate_up, moe_ktq_down; include/ktqi_moe_abi.h) over ktqi
-// experts on gfx1201's f16 matrix cores, with the trellis decode a template parameter R, a rate policy
-// (ktqi_rate.hip.h) -- THE CODEBOOK HOOK: nothing in this file knows a codebook. Included by a codebook's translation
-// unit (ktqi_moe_mad.hip), which instantiates it and exports the launch.
+// ktqi_moe.hip.h -- Routed-expert GEMM kernels (moe_ktq_gate_up, moe_ktq_up, moe_ktq_down,
+// moe_ktq_gate_up4, moe_ktq_down4, moe_ktq_down_gather; include/ktqi_moe_abi.h) on gfx1201.
+// Parameterizes trellis decode by rate policy R (ktqi_rate.hip.h) so this file stays codebook-free.
+// Included by ktqi_moe_mad_int.hip and ktqi_moe_mad_frac.hip, which instantiate and export launches.
 //
 // LINEAGE. radiance-exl3's exl3r4d MoE library (Dylan Johnston, Apache-2.0; skeleton tcclaviger's libr4d fork), as this
 // fork carried it until 9ddc84aa cut it to the dense linear, and as mikoskinen/r9700-exact-serving and
@@ -28,11 +28,10 @@
 //     expert_offset into a table of units once a launch and zeroes unowned rows; in decode (rw == 16), each
 //     workgroup resolves its unit directly from expert_offset in LDS without launching ktqi_moe_units_kernel, and
 //     blockIdx.y == 0 zeroes unowned rows per column block;
-//   * two forms only: DECODE (a pass of <= 16 tokens: one 16-row tile a workgroup, ktqi_moe_prep_kernel rotates rows
-//     once per active unit when rot != 0 and down with h_rot = 1 skips prep) and PREFILL (KTQI_MOE_MT tiles a
-//     workgroup, rows rotated once by ktqi_moe_prep_kernel). Not ported: the fused gate_up_down, prep_gu / a_rot,
-//     the _mod4 (four-class) builds, the staged / stream K loops, the persistent (WGB / WGQ / PDN) launches, classes
-//     of different width.
+//   * two forms only: DECODE (a pass of <= 16 tokens: one 16-row tile per workgroup, ktqi_moe_prep_kernel rotates rows
+//     once per active unit when rot != 0 and down with h_rot = 1 skips prep) and PREFILL (KTQI_MOE_MT tiles per
+//     workgroup, rows rotated once by ktqi_moe_prep_kernel). Not ported: fused gate_up_down, prep_gu / a_rot,
+//     staged / stream K loops, and persistent (WGB / WGQ / PDN) launches.
 //
 // THE ARITHMETIC of a row is the dense linear's (ktqi_nt.hip.h nt_pass): the same rotate128, the same decode, one
 // WMMA a 16 k in ascending order from zero, epilogue_block. gate_up: EPI 1 (MATS 2); down: EPI 2 with EPIC.
@@ -143,9 +142,6 @@ extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key
   }
   return dev_sf;
 }
-extern "C" unsigned* ktqi_moe_ssuh_for_shared(void* stream, const void* key) {
-  return ktqi_moe_ssuh_slot_for_shared(stream, key, nullptr, nullptr);
-}
 extern "C" void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) {
   bool any_dropped = false;
   g_moe_ssuh_tab.freed_cb(base, bytes, [&any_dropped](int dev, int slot) {
@@ -160,7 +156,6 @@ extern "C" void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) {
 #else
 extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key,
                                                    unsigned** out_host, unsigned** out_host_dev);
-extern "C" unsigned* ktqi_moe_ssuh_for_shared(void* stream, const void* key);
 #endif
 
 static __host__ __device__ __forceinline__ void ktqi_moe_ssuh_sigs(
@@ -700,7 +695,6 @@ __global__ void __launch_bounds__(256) ktqi_moe_prep_kernel(KtqiMoe q) {
 }
 #else
 extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream, unsigned* ssuh_host_dev);
-extern "C" int ktqi_moe_units_prep_go(const KtqiMoe* a, void* stream);
 #endif
 
 #ifdef KTQI_MOE_SHARED_IMPL
@@ -771,10 +765,6 @@ extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream, unsig
     if (hipLaunchKernel(pf, dim3(prep_wgs), dim3(256), args, smem, st) != hipSuccess) return RAD_E_DEVICE;
   }
   return RAD_OK;
-}
-
-extern "C" int ktqi_moe_units_prep_go(const KtqiMoe* a, void* stream) {
-  return ktqi_moe_units_prep_go_ssuh(a, stream, nullptr);
 }
 
 /* Finalize deterministic int32 fixed-point accumulator (moe_ktq_down_gather):

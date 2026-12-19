@@ -1,20 +1,19 @@
-# Ling-3.0 / LingSante Air VL / Ling-3.2-air KTQ (or legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.9.0.
+# Ling-3.0 / LingSante Air VL / Ling-3.2-air KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/ling-air-vl-tp2.yaml
 #
 # Notes:
-#   - Stock Radiance v2.9.0 `libr4d.so` ships BF16 WMMA `mla_expand_paged` / `mla_expand_rows`
-#     natively, so `server.kernels:` is omitted and Radiance auto-loads `ktqi` alongside all stock
-#     libraries without hiding `libgeneric` or `glm`.
+#   - Stock Radiance v2.11.0 `libr4d.so` provides BF16 WMMA `mla_expand_paged` and `mla_expand_rows`
+#     natively. Omit `server.kernels:` so Radiance auto-loads `ktqi` and `libr4d_bailing` alongside
+#     all stock libraries.
 #   - `max-num-batched-tokens: 2048` beats `4096` by +6% to +27% on Bailing TP2 MLA prefill
-#     (6k to 116k context) because `mla_run` + `mla_blk` fit inside R9700's 64 MiB L2/Infinity
-#     Cache and `MoeQKTQ` already slices MoE passes at 2048 tokens.
-#   - `kv-cache-dtype: bf16` is required on stock Radiance v2.9.0 because upstream MLA
+#     (6k to 116k context) because `mla_run` and `mla_blk` fit inside R9700's 64 MiB L2/Infinity
+#     Cache and `MoeQKTQ` slices MoE passes at 2048 tokens.
+#   - Use `kv-cache-dtype: bf16` on stock Radiance v2.11.0 because upstream MLA
 #     (`mla_project` / `mla_expand_paged`) does not yet support i8 KV cache.
-#   - `tp-wire: exact` enables TP2 fused `ar_rmsnorm` across all trunk and MTP collective
-#     boundaries (coexisting with `a8g128` via per-step switching); `tp-wire: wht6` reduces
-#     all-reduce wire bandwidth at the cost of unfused collectives.
-#   - Serial MTP hints (for containers with `num_nextn_predict_layers: 1`, e.g. Ling-3.0 / Ling-3.2):
+#   - `tp-wire: exact` enables TP2 fused `ar_rmsnorm` across trunk and MTP collective boundaries;
+#     `tp-wire: wht6` reduces wire bandwidth at the cost of unfused collectives.
+#   - For serial MTP containers (`num_nextn_predict_layers: 1`, e.g. Ling-3.0 / Ling-3.2),
 #     uncomment `num-speculative-tokens`, `draft-window`, and `draft-coupling: on` below.
 
 server:

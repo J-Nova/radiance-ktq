@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_nemochonk_gpu_test.hip -- RDNA 4 device parity and chain=0/1 tests for libr4d_nemochonk.so.
+/* libr4d_nemochonk_gpu_test.hip: RDNA 4 device parity and chain=0/1 tests for libr4d_nemochonk.so.
  *
  * Usage: libr4d_nemochonk_gpu_test /path/to/libr4d_nemochonk.so
  *
- * Tests CPU reference parity and chain=0 vs chain=1 bit-exactness across:
- *   1. gemm_nt_f32 (BF16 WMMA and Ozaki F32 WMMA, M=96, N=64, K=128)
- *   2. gdp_post_had_quant_i8g (group=256 and 128, head_v=64, chain=0/1)
- *   3. relu2_clamped_had_quant_i8g (group=256 and 128, limit=16.0, chain=0/1)
- *   4. relu2_clamped_quant_fp8 (group=32, ue8m0=1, limit=16.0, chain=0/1)
- *   5. wres_read_norm_had_quant_i8g (n=3072, streams=3, group=256, chain=0/1)
- *   6. wres_read2_norm_had_quant_i8g (n=3072, streams=3, group=256, chain=0/1)
- *   7. router_sigmoid_gemm_topk_scatter (M=3 direct FMA GEMV + M=16 Ozaki WMMA, chain=0/1)
- *   8. gdp_update (row-split k128, M=3, heads=4, head_v=64, householder=3, chain=0/1)
+ * Verifies CPU reference parity and chain=0 vs chain=1 exactness across prefill, decode, SDSA,
+ * GDP, MXFP4 MoE, MTP junction, upstream PR #1455/#1456 ports, and TP2 P2P/host-mailbox kernels.
  */
 #include <hip/hip_runtime.h>
 #include <rad_abi.h>
@@ -879,8 +872,8 @@ void test_draft_ids_remap(const RadKernelInfo* ki) {
     for (int i = 0; i < M * R; ++i) {
         int exp_g = tab[hidx[i]];
         int got_p = 0;
-        std::memcpy(&got_p, &gp0[2 * i + 1], 4);
-        if (gi0[i] != exp_g || gp0[2 * i] != hval[i] || got_p != exp_g) ok = false;
+        std::memcpy(&got_p, &gp0[2 * i + 0], 4);
+        if (gi0[i] != exp_g || got_p != exp_g || gp0[2 * i + 1] != hval[i]) ok = false;
     }
     check(ok, "draft_ids_remap parity & chain=0 == chain=1");
     std::printf("  ok draft_ids_remap (M=4 R=8)          exact=%d\n", (int)ok);

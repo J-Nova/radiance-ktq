@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_gdp_post_i8g.hip -- Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201):
- *   1. act_mul (silu(z) * core)
- *   2. per-head RMSNorm (head_v = 64, unit weight, eps)
- *   3. mul_weight (per-channel f32 gain)
- *   4. 128-wide FWHT + symmetric int8 quantization (group = 128 or 256)
+/* r4d_gdp_post_i8g.hip: Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201).
+ *   1. act_mul: silu(z) * core
+ *   2. Per-head RMSNorm (head_v = 64, unit weight, eps)
+ *   3. mul_weight: per-channel f32 gain
+ *   4. 128-wide FWHT and symmetric int8 quantization (group = 128 or 256)
  *
- * Replaces 4 separate launches (128 -> 32 launches/step across 32 GDP layers) with 1 chained
- * wave32-register kernel (8 bytes LDS for group=256 scale exchange, 0 spills, bit-exact to
- * the unfused chain).
+ * Replaces four separate launches with one chained wave32 kernel (8 B LDS for group=256).
  */
 
 #include <hip/hip_runtime.h>

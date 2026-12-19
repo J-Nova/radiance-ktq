@@ -600,7 +600,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "[dry-run] reports: json=${JSON_OUT} md=${MD_OUT}"
 fi
 
-# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe + libr4d_qwen4_prefill + libr4d_bailing)
+# 1. GPU CTest suite (ktqi + libr4d_ricursive + libr4d_hy4flash + libr4d_qwen4moe +
+#    libr4d_qwen4_prefill + libr4d_bailing + libr4d_museglimmer + libr4d_nemochonk)
 if [ "$SKIP_CTEST_GPU" -eq 1 ]; then
   skip_stage "ctest_gpu_${SUITE}" "skipped via --skip-ctest-gpu"
 else
@@ -638,14 +639,26 @@ fi
 
 # 2b. Register spill, private scratch, and waterfall audit (full suite when kernel plugins are available)
 if [ "$SUITE" = "full" ]; then
+  STRICT_SPILL_PLUGINS=(
+    ktqi.so
+    libr4d_qwen4moe.so
+    libr4d_qwen4_prefill.so
+    libr4d_ricursive.so
+    libr4d_bailing.so
+    libr4d_museglimmer.so
+    libr4d_nemochonk.so
+  )
   if [ "$DRY_RUN" -eq 1 ]; then
     DISP_KDIR="${HOME_DIR:-<home-dir>}/kernels"
-    build_spill_audit_cmd "$DISP_KDIR" \
-      "${DISP_KDIR}/ktqi.so" "${DISP_KDIR}/libr4d_qwen4moe.so" "${DISP_KDIR}/libr4d_ricursive.so"
+    DRY_SPILL_TARGETS=()
+    for kso in "${STRICT_SPILL_PLUGINS[@]}"; do
+      DRY_SPILL_TARGETS+=("${DISP_KDIR}/${kso}")
+    done
+    build_spill_audit_cmd "$DISP_KDIR" "${DRY_SPILL_TARGETS[@]}"
     run_stage_cmd "spill_audit" "register spill, scratch, and waterfall audit across strict OOT kernel plugins" "${SPILL_CMD[*]}" "${SPILL_CMD[@]}"
   elif [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR/kernels" ]; then
     SPILL_TARGETS=()
-    for kso in ktqi.so libr4d_qwen4moe.so libr4d_ricursive.so; do
+    for kso in "${STRICT_SPILL_PLUGINS[@]}"; do
       [ -f "$HOME_DIR/kernels/$kso" ] && SPILL_TARGETS+=("$HOME_DIR/kernels/$kso")
     done
     if [ "${#SPILL_TARGETS[@]}" -gt 0 ]; then

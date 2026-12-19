@@ -2128,6 +2128,15 @@ void test_ktq_hpack(const RadQuantizerInfo* qhp) {
         check(qhp->quantize(op.data(), op.n(), &qw, src.data(), 0, rows, outs) == RAD_E_NOMEM,
               "hpack undersized ratio refuses with RAD_E_NOMEM");
     }
+
+    /* Unknown option key must refuse cleanly with RAD_E_INVAL. */
+    {
+        Opts op;
+        op.s("payload", "i8").s("bogus", "1");
+        RadEncoding enc{};
+        check(qhp->encoding(op.data(), op.n(), &qw, &enc) == RAD_E_INVAL,
+              "hpack unknown option refuses with RAD_E_INVAL");
+    }
 }
 
 }  // namespace

@@ -16,7 +16,7 @@ Definitions of quantization, kernel, and architecture terms used in `radiance-kt
 - **`AQ` (`ktqi_actq`):** Shared activation quantizer (`KTQI_IFACE_VERSION = 10`). Runs RMSNorm (or sandwich norm / clamped SwiGLU pre-op), 128-point Hadamard rotation, and `a8g128` quantization once into up to 3 planes shared by sibling projections.
 - **`KS slab` (K-split slab):** Scratch buffer for FP32 partial sums when a GEMM or GEMV splits `K` across multiple workgroups (`blockIdx.z`) to boost occupancy at low batch sizes (`M = 1..8`).
 - **`R16`:** 16-row interleaved tile layout (`r16` flag) for replicated `output.weight` heads so `ktqi` GEMV and `ktqi_rerank` read contiguous 16-row blocks.
-- **ABI 50 / `rad_kernel_chain` / `plugin-options:`:** Radiance `v2.9.0` plugin ABI supporting GPU AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`) and per-model YAML `plugin-options:`.
+- **ABI 52 / `rad_kernel_chain` / `plugin-options:`:** Radiance `v2.11.0` plugin ABI supporting GPU AQL kernel chaining (`r4d_chain_wait()` / `r4d_chain_done()`) and per-model YAML `plugin-options:`.
 
 ## Model Architecture and Speculation Terms
 

@@ -105,7 +105,8 @@ cmake -S . -B build-gemma4 -G Ninja \
   -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_NEMOTRON35_EMBED=OFF -DKTQ_BUILD_NEMOTRON35_DECISION=OFF \
   -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_MUSEGLIMMER=OFF -DKTQ_BUILD_GEMMA4=ON
+  -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_MUSEGLIMMER=OFF \
+  -DKTQ_BUILD_NEMOCHONK=OFF -DKTQ_BUILD_GEMMA4=ON
 cmake --build build-gemma4 -j
 ctest --test-dir build-gemma4 -L host --output-on-failure
 ```
@@ -131,7 +132,7 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` and `plugins/libr4d_ricursive` |
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) |
 | `KTQ_BUILD_MUSEGLIMMER` | `ON` | Build `plugins/museglimmer_ktq` (`museglimmer_ktq.so`) and `plugins/libr4d_museglimmer` |
-| `KTQ_BUILD_NEMOCHONK` | `OFF` | Opt-in build of `plugins/nemochonk_ktq` and `plugins/libr4d_nemochonk` |
+| `KTQ_BUILD_NEMOCHONK` | `ON` | Build `plugins/nemochonk_ktq` (`nemochonk_ktq.so`) and `plugins/libr4d_nemochonk` (`libr4d_nemochonk.so`) |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |

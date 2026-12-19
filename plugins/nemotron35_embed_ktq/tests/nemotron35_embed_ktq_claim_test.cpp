@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* nemotron35_embed_ktq_claim_test.cpp -- verify ABI 50 claim exports for nemotron35_embed_ktq.so. */
+/* nemotron35_embed_ktq_claim_test.cpp -- verify ABI 52 claim exports for nemotron35_embed_ktq.so. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>
@@ -97,7 +97,7 @@ void claims(const std::string& so) {
     const auto ver_fn = reinterpret_cast<uint32_t (*)()>(dlsym(h, "rad_plugin_abi_version"));
     const auto claims_fn = reinterpret_cast<const RadArchClaim* (*)(int*)>(dlsym(h, "rad_arch_claims"));
     const auto mi_fn = reinterpret_cast<int (*)()>(dlsym(h, "rad_arch_multi_instance"));
-    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == 50");
+    check(ver_fn != nullptr && ver_fn() == RAD_ABI_VERSION, "rad_plugin_abi_version == RAD_ABI_VERSION");
     check(claims_fn != nullptr, "rad_arch_claims");
     if (claims_fn) {
         int n = 0;

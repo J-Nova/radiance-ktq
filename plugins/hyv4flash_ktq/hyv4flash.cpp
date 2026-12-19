@@ -730,10 +730,10 @@ static rad_kvgroup latent_group(RadBuilder* b, Names& nm, bool sliding, int64_t 
     if (i8 && !sliding) {
         if (L <= 0 || L % 128 != 0 || R <= 0 || (R & 1) != 0) return 0;
         const int64_t rb = x07_row_bytes(L, R);
-        /* Stock Radiance v2.6.0 (ABI 48) computes rad_kv_row_elems(RAD_I8, head_dim) =
-         * 2 * head_dim + 4 across pool sizing, host mirror pitch, prefix cache, and kvbind.
-         * Since rb - 4 is even whenever L % 128 == 0 and R % 2 == 0, setting head_dim to
-         * (rb - 4) / 2 allocates and binds exact 656 B X-07 rows without core patches. */
+        /* Stock Radiance computes rad_kv_row_elems(RAD_I8, head_dim) = 2 * head_dim + 4
+         * across pool sizing, host mirror pitch, prefix cache, and kvbind. Since rb - 4 is
+         * even whenever L % 128 == 0 and R % 2 == 0, setting head_dim to (rb - 4) / 2
+         * allocates and binds exact 656 B X-07 rows without core patches. */
         d.dtype = RAD_I8;
         d.head_dim = (rb - 4) / 2;
     } else {
@@ -1029,6 +1029,9 @@ static int split_ranks(Shape& s, int world, int rank) {
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
+    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
+        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
+    }
     const int bslot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS))
         return RAD_E_INVAL;
