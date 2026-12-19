@@ -76,12 +76,11 @@ __device__ __forceinline__ void r4d_ar_link_wake(unsigned int* peer_flags, unsig
                            __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-template <typename P, typename F>
-__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
-                                                      unsigned int* my_flags, unsigned int nbw,
-                                                      unsigned int slot, unsigned int b,
-                                                      unsigned int seq, const P& push,
-                                                      const F& rehash) {
+template <typename P, typename PRE, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake_prefetch(
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int nbw,
+    unsigned int slot, unsigned int b, unsigned int seq,
+    const P& push, const PRE& prefetch, const F& rehash) {
     __shared__ unsigned int s_wput[32];
     __shared__ unsigned int s_wchk[32];
     __shared__ unsigned int s_wok;
@@ -100,6 +99,10 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
         __hip_atomic_store(cw, t + seq * R4D_ARCHK_SALT, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(&peer_flags[b], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    /* Overlap local HBM reads (for example residual x) with the PCIe round-trip. */
+    prefetch();
+    if (tid == 0) {
         unsigned long long z = 0, t0 = 0ull;
         while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[b], __ATOMIC_RELAXED,
                                                    __HIP_MEMORY_SCOPE_SYSTEM), seq)) {
@@ -131,6 +134,16 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
         __builtin_amdgcn_s_sleep(2);
     }
+}
+
+template <typename P, typename F>
+__device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
+                                                      unsigned int* my_flags, unsigned int nbw,
+                                                      unsigned int slot, unsigned int b,
+                                                      unsigned int seq, const P& push,
+                                                      const F& rehash) {
+    r4d_ar_word_handshake_prefetch(peer_flags, my_flags, nbw, slot, b, seq,
+                                   push, []() {}, rehash);
 }
 
 template <typename V>

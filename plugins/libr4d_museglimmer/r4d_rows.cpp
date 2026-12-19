@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 51 exports for libr4d_museglimmer.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_museglimmer.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host claim tests and schema checks build without ROCm.
- * Exports 6 chained RDNA 4 (gfx1201) ops accelerating Meta Muse Glimmer 1.0 / 1.5:
- *   - muse_qk_norm_rope_kv:  weightless Q/K RMSNorm (q_mult=3.87) + optional NeoX RoPE + KV store
- *   - muse_sigmoid_mul:      fused sigmoid(gate) * attn_out (BF16)
- *   - muse_post_norm_add:    fused post-norm(1e-8) + residual add
- *   - muse_sandwich_norm:    fused post-norm(1e-8) + residual add + next pre-norm(1e-5)
- *   - muse_ar_post_norm_add: TP2 collective AR (exact/wht6) + post-norm(1e-8) + residual add
- *   - muse_ar_sandwich_norm: TP2 collective AR (exact/wht6) + post-norm(1e-8) + add + pre-norm(1e-5)
+ * Exports chained RDNA 4 (gfx1201) ops accelerating Meta Muse Glimmer 1.0 / 1.5 and DFlash-2:
+ *   - muse_rope_table:           per-step [M, 128] f32 RoPE cos/sin table (1 launch/step)
+ *   - muse_qk_norm_rope_kv:      wave-packed weightless Q/K RMSNorm + NeoX RoPE + KV store
+ *   - muse_sigmoid_mul:          vectorized sigmoid(gate) * attn_out (BF16)
+ *   - muse_post_norm_add:        register-staged vectorized post-norm(1e-8) + residual add
+ *   - muse_sandwich_norm:        register-staged vectorized post-norm + add + next pre-norm
+ *   - muse_attn_paged_gate:      chained split-KV attention + fused sigmoid gate (gqa=16/8)
+ *   - muse_attn_paged_gate_tree: chained split-KV tree verify attention + fused sigmoid gate
+ *   - attn_paged_qrow_tree:      chained split-KV tree verify attention (exact stock ABI 52 schema)
+ *   - attn_paged:                chained windowed decode/verify for DFlash-2 gqa=4 (exact stock ABI 52 schema)
+ *   - muse_ar_post_norm_add:     TP2 collective AR + post-norm + residual add (P2P + _host twin)
+ *   - muse_ar_sandwich_norm:     TP2 collective AR + post-norm + add + pre-norm (P2P + _host twin)
  */
 
 #include "r4d_plugin.h"
@@ -29,6 +34,7 @@
 
 #define P_INT(k)  { (k), RAD_P_INT, RAD_REQUIRED, 0 }
 #define P_INTO(k) { (k), RAD_P_INT, RAD_OPTIONAL, 0 }
+#define P_INTD(k) { (k), RAD_P_INT, RAD_DERIVED,  0 }
 #define P_F64(k)  { (k), RAD_P_F64, RAD_REQUIRED, 0 }
 #define P_F64O(k) { (k), RAD_P_F64, RAD_OPTIONAL, 0 }
 #define P_STR(k)  { (k), RAD_P_STR, RAD_REQUIRED, 0 }
@@ -40,6 +46,21 @@
 #define C_P2P      C_EQ(RAD_FACT_P2P, 1)
 
 /* ==================================================================================== schemas */
+
+static const RadParamSpec pMuseRopeTable[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_F64O("theta"),
+    P_F64O("scale"),
+    P_F64O("yarn_factor"),
+    P_F64O("yarn_low"),
+    P_F64O("yarn_high"),
+    P_F64O("yarn_magnitude"),
+};
+static const RadOperandSpec oMuseRopeTable[] = {
+    { "positions", RAD_OPD_IN,  0 },
+    { "cos_sin",   RAD_OPD_OUT, 0 },
+};
 
 static const RadParamSpec pMuseQkNormRopeKv[] = {
     P_INT("M"),
@@ -67,6 +88,7 @@ static const RadOperandSpec oMuseQkNormRopeKv[] = {
     { "positions",    RAD_OPD_IN,    1 },
     { "slot_mapping", RAD_OPD_IN,    0 },
     { "kv_cache",     RAD_OPD_INOUT, 0 },
+    { "cos_sin",      RAD_OPD_IN,    1 },
 };
 
 static const RadParamSpec pMuseSigmoidMul[] = {
@@ -109,6 +131,69 @@ static const RadOperandSpec oMuseSandwichNorm[] = {
     { "h_out",  RAD_OPD_OUT,    0 },
 };
 
+/* Matches v2.11.0 abi/rad_op_schemas.h kRadSp_15 verbatim (zero schema disagreements). */
+static const RadParamSpec pAttnPaged[] = {
+    P_INT("q_len"),
+    P_INT("head_dim"),
+    P_INT("gqa"),
+    P_INTD("block_size"),
+    P_INT("causal"),
+    P_INT("window"),
+    P_STR("q_dtype"),
+    P_STR("kv_dtype"),
+    P_F64O("scale"),
+    P_INTO("max_ctx"),
+    P_INTO("n_head"),
+    P_INTO("max_seqs"),
+    P_INTO("prefill_fp8"),
+};
+static const RadOperandSpec oMuseAttnGate[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "gate",        RAD_OPD_IN,  0 },
+    { "out",         RAD_OPD_OUT, 0 },
+};
+static const RadOperandSpec oMuseAttnGateTree[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "gate",        RAD_OPD_IN,  0 },
+    { "out",         RAD_OPD_OUT, 0 },
+    { "spec_parent", RAD_OPD_IN,  0 },
+};
+/* Matches v2.11.0 abi/rad_op_schemas.h kRadSo_20 verbatim. */
+static const RadOperandSpec oAttnQrowTree[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+    { "spec_parent", RAD_OPD_IN,  0 },
+};
+/* Matches v2.11.0 abi/rad_op_schemas.h kRadSo_18 verbatim. */
+static const RadOperandSpec oAttnPaged[] = {
+    { "q",           RAD_OPD_IN,  0 },
+    { "kv_cache",    RAD_OPD_IN,  0 },
+    { "block_table", RAD_OPD_IN,  0 },
+    { "seqused",     RAD_OPD_IN,  0 },
+    { "k_descale",   RAD_OPD_IN,  1 },
+    { "v_descale",   RAD_OPD_IN,  1 },
+    { "cu_seqlens",  RAD_OPD_IN,  1 },
+    { "out",         RAD_OPD_OUT, 0 },
+};
+
 static const RadParamSpec pMuseArPostNormAdd[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -145,16 +230,31 @@ static const RadOperandSpec oMuseArSandwichNorm[] = {
 };
 
 static const RadOpSchema kSchemas[] = {
+    SCHEMA("muse_rope_table", pMuseRopeTable, oMuseRopeTable,
+           "Precomputes [M, 128] f32 NeoX RoPE [cos_0..63, sin_0..63] per token row once per step "
+           "(with optional YaRN) for sharing across all Muse Glimmer sliding layers."),
     SCHEMA("muse_qk_norm_rope_kv", pMuseQkNormRopeKv, oMuseQkNormRopeKv,
-           "Fused weightless Q/K RMSNorm (q_mult=3.87) + optional NeoX RoPE (with YaRN) + paged "
-           "KV cache store (bf16, i8, or f8e4m3) in one chained launch for Muse Glimmer."),
+           "Wave-packed weightless Q/K RMSNorm (q_mult=3.87) + optional NeoX RoPE (using optional "
+           "precomputed cos_sin table or positions) + paged KV cache store (bf16, i8, or f8e4m3)."),
     SCHEMA("muse_sigmoid_mul", pMuseSigmoidMul, oMuseSigmoidMul,
            "Chained vectorized y = bf16(a * bf16(sigmoid(g))) for Muse Glimmer gated attention."),
     SCHEMA("muse_post_norm_add", pMusePostNormAdd, oMusePostNormAdd,
-           "Chained centered post-RMSNorm + residual add x = bf16(x + bf16(rmsnorm(branch)))."),
+           "Chained vectorized post-RMSNorm + residual add x = bf16(x + bf16(rmsnorm(branch)))."),
     SCHEMA("muse_sandwich_norm", pMuseSandwichNorm, oMuseSandwichNorm,
-           "Chained Gemma-2 sandwich junction: post-RMSNorm(post_eps) + residual add + "
+           "Chained vectorized Gemma-2 sandwich junction: post-RMSNorm(post_eps) + residual add + "
            "next pre-RMSNorm(pre_eps) in one launch (h_out may alias branch)."),
+    SCHEMA("muse_attn_paged_gate", pAttnPaged, oMuseAttnGate,
+           "Chained split-KV paged causal attention (head_dim=128, gqa=16/8, bf16/i8 KV) fused "
+           "with bf16(attn_out * bf16(sigmoid(gate))) output epilogue."),
+    SCHEMA("muse_attn_paged_gate_tree", pAttnPaged, oMuseAttnGateTree,
+           "Chained split-KV paged tree-verify attention (spec_parent ancestor mask) fused with "
+           "bf16(attn_out * bf16(sigmoid(gate))) output epilogue."),
+    SCHEMA("attn_paged_qrow_tree", pAttnPaged, oAttnQrowTree,
+           "attn_paged_qrow over a tree verify (rad_drafter_tree): spec_parent is -2 for an "
+           "ordinary causal row, else the row's parent index within its sequence's rows."),
+    SCHEMA("attn_paged", pAttnPaged, oAttnPaged,
+           "Paged attention over kv_cache[num_blocks, kv_heads, block_size, 2*head_dim] with "
+           "f32 online softmax, causal and sliding-window masking."),
     SCHEMA("muse_ar_post_norm_add", pMuseArPostNormAdd, oMuseArPostNormAdd,
            "Chained TP2 collective all-reduce (exact BF16 or WHT6 wire) fused with centered "
            "post-RMSNorm(post_eps) + residual add into x."),
@@ -164,6 +264,11 @@ static const RadOpSchema kSchemas[] = {
 };
 
 /* ==================================================================================== kernels */
+
+static const RadConstraint cMuseRopeTable[] = {
+    C_GE("M", 1),
+    C_EQ("head_dim", 128),
+};
 
 static const RadConstraint cMuseQkNormRopeKv[] = {
     C_GE("M", 1),
@@ -192,6 +297,59 @@ static const RadConstraint cMuseSandwichNorm[] = {
     C_IN("dtype", "bf16"),
 };
 
+static const RadConstraint cMuseAttnGateGqa16Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnGateGqa16I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMuseAttnGateGqa8Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnGateGqa8I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+static const RadConstraint cMuseAttnTreeGqa16Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnTreeGqa16I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMuseAttnTreeGqa8Bf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnTreeGqa8I8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 64), C_EQ("head_dim", 128), C_EQ("gqa", 8),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
+static const RadConstraint cMuseAttnGqa4wBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_GE("causal", 0), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnGqa4wI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
+    C_EQ("block_size", 16), C_GE("causal", 0), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+
 static const RadConstraint cMuseArPostNormAdd[] = {
     C_EQ("world_size", 2),
     C_P2P,
@@ -212,56 +370,194 @@ static const RadConstraint cMuseArSandwichNorm[] = {
 
 static const RadKernelInfo kKernels[] = {
     /* 0 */
+    { "muse_rope_table_h128", "muse_rope_table", "rope",
+      "Chained per-step NeoX RoPE cos/sin table generator (head_dim=128)",
+      "M >= 1, head_dim=128, i32 positions -> f32 [M, 128] cos/sin table",
+      "Computes cos/sin once per step for all sliding layers (supports YaRN)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseRopeTable), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_rope_table, nullptr, nullptr, nullptr,
+      r4d_shape_muse_rope_table, nullptr, nullptr, 0 },
+    /* 1 */
     { "muse_qk_norm_rope_kv_h128", "muse_qk_norm_rope_kv", "attn",
-      "Chained weightless Q/K RMSNorm + optional NeoX RoPE + paged KV store (head_dim=128)",
-      "head_dim=128, bf16 Q/K/V, bf16/i8/f8e4m3 KV cache, rotary_dim 0 or 128",
-      "Bit-exact to rmsnorm(q, mult) + rmsnorm(k) + rope(neox) + kv_store",
+      "Wave-packed chained weightless Q/K RMSNorm + NeoX RoPE + paged KV store (head_dim=128)",
+      "head_dim=128, bf16 Q/K/V, bf16/i8/f8e4m3 KV cache, rotary_dim 0 or 128, optional cos_sin",
+      "1 WG/row (8 waves, 1 wave/head), zero LDS/barriers on cos_sin or NoPE paths",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseQkNormRopeKv), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_qk_norm_rope_kv, nullptr, nullptr, nullptr,
       r4d_shape_muse_qk_norm_rope_kv, nullptr, nullptr, 0 },
-    /* 1 */
+    /* 2 */
     { "muse_sigmoid_mul_bf16", "muse_sigmoid_mul", "elem",
       "Chained vectorized sigmoid(gate) * attn_out (BF16)",
       "M >= 1, n >= 1, bf16",
-      "Bit-exact to sigmoid + mul; replaces 2 launches at T=2..16 verify",
+      "Fast __expf vectorized fallback when fused attention gate is inactive",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseSigmoidMul), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_sigmoid_mul, nullptr, nullptr, nullptr,
       r4d_shape_muse_sigmoid_mul, nullptr, nullptr, 0 },
-    /* 2 */
+    /* 3 */
     { "muse_post_norm_add_bf16", "muse_post_norm_add", "norm",
-      "Chained centered post-RMSNorm + residual add (BF16)",
+      "Chained vectorized centered post-RMSNorm + residual add (BF16)",
       "M >= 1, n >= 1, bf16 x/branch, f32/bf16 gain",
-      "Bit-exact 256-lane fold to rmsnorm(post_eps, wadd=1) + add",
+      "Register-staged 128-bit single-read path for n <= 8192",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMusePostNormAdd), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_post_norm_add, nullptr, nullptr, nullptr,
       r4d_shape_muse_post_norm_add, nullptr, nullptr, 0 },
-    /* 3 */
+    /* 4 */
     { "muse_sandwich_norm_bf16", "muse_sandwich_norm", "norm",
-      "Chained Gemma-2 sandwich norm: post-norm + add + next pre-norm (BF16)",
+      "Chained vectorized Gemma-2 sandwich norm: post-norm + add + next pre-norm (BF16)",
       "M >= 1, n >= 1, bf16 x/branch/h_out, f32/bf16 gains",
-      "Bit-exact 256-lane fold; replaces 3 launches at T=2..16 verify with zero dynamic LDS",
+      "Register-staged 128-bit single-read path (zero dynamic LDS, h_out may alias branch)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseSandwichNorm), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_sandwich_norm, nullptr, nullptr, nullptr,
       r4d_shape_muse_sandwich_norm, nullptr, nullptr, 0 },
-    /* 4 */
+    /* 5..8: Trunk chained split-KV attention + fused sigmoid gate (gqa=16 TP1/TP2, gqa=8 TP4) */
+    { "muse_attn_paged_gate_h128_gqa16_bf16", "muse_attn_paged_gate", "attn",
+      "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "Closes all 52 trunk chaining drains and eliminates standalone sigmoid_mul at decode/verify",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnGateGqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_h128_gqa16_i8", "muse_attn_paged_gate", "attn",
+      "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "Closes all 52 trunk chaining drains and eliminates standalone sigmoid_mul at decode/verify",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnGateGqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_h128_gqa8_bf16", "muse_attn_paged_gate", "attn",
+      "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=8 TP4, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=32",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnGateGqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa8_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_h128_gqa8_i8", "muse_attn_paged_gate", "attn",
+      "Chained split-KV paged causal attention + fused sigmoid output gate (gqa=8 TP4, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "Chained split-KV + fused sigmoid gate for TP4 decode/verify up to q_len=32",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnGateGqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate, nullptr, nullptr, 0 },
+    /* 9..12: Trunk chained split-KV DFlash-2 tree verify + fused sigmoid gate */
+    { "muse_attn_paged_gate_tree_h128_gqa16_bf16", "muse_attn_paged_gate_tree", "attn",
+      "Chained split-KV tree verify attention + fused sigmoid output gate (gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Enables lossless --draft-tree DFlash-2 verification with fused sigmoid gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnTreeGqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_tree_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate_tree, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_tree_h128_gqa16_i8", "muse_attn_paged_gate_tree", "attn",
+      "Chained split-KV tree verify attention + fused sigmoid output gate (gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Enables lossless --draft-tree DFlash-2 verification with fused sigmoid gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnTreeGqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_tree_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate_tree, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_tree_h128_gqa8_bf16", "muse_attn_paged_gate_tree", "attn",
+      "Chained split-KV tree verify attention + fused sigmoid output gate (gqa=8 TP4, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Enables lossless --draft-tree DFlash-2 verification on TP4 with fused sigmoid gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnTreeGqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_tree_gqa8_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate_tree, nullptr, nullptr, 0 },
+    { "muse_attn_paged_gate_tree_h128_gqa8_i8", "muse_attn_paged_gate_tree", "attn",
+      "Chained split-KV tree verify attention + fused sigmoid output gate (gqa=8 TP4, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Enables lossless --draft-tree DFlash-2 verification on TP4 with fused sigmoid gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseAttnTreeGqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gate_tree_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged_gate_tree, nullptr, nullptr, 0 },
+    /* 13..16: Stock-schema attn_paged_qrow_tree (non-gated fallback for --draft-tree) */
+    { "muse_attn_qrow_tree_h128_gqa16_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained split-KV tree verify attention (head_dim=128, gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Stock attn_paged_qrow_tree implementation for h128/gqa16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnTreeGqa16Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
+    { "muse_attn_qrow_tree_h128_gqa16_i8", "attn_paged_qrow_tree", "attn",
+      "Chained split-KV tree verify attention (head_dim=128, gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Stock attn_paged_qrow_tree implementation for h128/gqa16 i8 KV",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnTreeGqa16I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
+    { "muse_attn_qrow_tree_h128_gqa8_bf16", "attn_paged_qrow_tree", "attn",
+      "Chained split-KV tree verify attention (head_dim=128, gqa=8, bf16 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, bf16 KV",
+      "Stock attn_paged_qrow_tree implementation for h128/gqa8",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnTreeGqa8Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa8_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
+    { "muse_attn_qrow_tree_h128_gqa8_i8", "attn_paged_qrow_tree", "attn",
+      "Chained split-KV tree verify attention (head_dim=128, gqa=8, i8 KV)",
+      "head_dim=128, gqa=8, block_size=16, causal=1, window >= 0, q_len 1..64, i8 KV",
+      "Stock attn_paged_qrow_tree implementation for h128/gqa8 i8 KV",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnTreeGqa8I8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa8_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
+    /* 17..18: Stock-schema attn_paged chained override for DFlash-2 gqa=4 sliding window */
+    { "muse_attn_paged_h128_gqa4w_bf16", "attn_paged", "attn",
+      "Chained split-KV windowed paged attention for DFlash-2 (head_dim=128, gqa=4, bf16 KV)",
+      "head_dim=128, gqa=4, block_size=16, causal=0|1, window >= 1, q_len 1..16, bf16 KV",
+      "Closes the 5 DFlash-2 unchained attention drains omitted from stock kChained[]",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGqa4wBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4w_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa4w_i8", "attn_paged", "attn",
+      "Chained split-KV windowed paged attention for DFlash-2 (head_dim=128, gqa=4, i8 KV)",
+      "head_dim=128, gqa=4, block_size=16, causal=0|1, window >= 1, q_len 1..16, i8 KV",
+      "Closes the 5 DFlash-2 unchained attention drains omitted from stock kChained[]",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnGqa4wI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4w_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    /* 19..20: TP2 collective AR + sandwich norms (auto-paired with _host twins below) */
     { "muse_ar_post_norm_add_2rank_bf16", "muse_ar_post_norm_add", "ar",
       "Chained TP2 collective AR (exact/wht6) + centered post-RMSNorm + residual add",
       "world_size=2, M 1..64, n >= 64 (n % 64 == 0), bf16",
-      "Eliminates unchained AR chain break and fuses post-norm + residual add",
+      "Register-staged single-read peer AR + RTT x-prefetch + vectorized post-norm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArPostNormAdd), NOTUNE,
       r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
       r4d_rad_muse_ar_post_norm_add, nullptr, nullptr, nullptr,
       r4d_shape_muse_ar_post_norm_add, nullptr, nullptr, 0 },
-    /* 5 */
     { "muse_ar_sandwich_norm_2rank_bf16", "muse_ar_sandwich_norm", "ar",
       "Chained TP2 collective AR (exact/wht6) + post-RMSNorm + add + next pre-RMSNorm",
       "world_size=2, M 1..64, n >= 64 (n % 64 == 0), bf16",
-      "Replaces 4 launches (AR + post + add + pre) with 1 chained collective launch at T=2..16",
+      "Register-staged single-read peer AR + RTT x-prefetch + vectorized sandwich norm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArSandwichNorm), NOTUNE,
       r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
@@ -274,7 +570,7 @@ static const RadKernelInfo kKernels[] = {
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libr4d_museglimmer",
-    "0.1.0",
+    "0.2.0",
     "RDNA4 (gfx1201) OOT delta kernel library for Meta Muse Glimmer 1.0 / 1.5",
     "gfx1201",
 };

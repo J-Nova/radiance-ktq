@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 51). */
+/* r4d_shapes.cpp -- pure host operand shape hooks for libr4d_museglimmer (ABI 52). */
 
 #include "r4d_args.h"
 #include "r4d_plugin.h"
@@ -28,7 +28,63 @@ int set_1d(RadOpdDesc* out, uint32_t dt, int64_t n) {
     return RAD_OK;
 }
 
+int shape_attn_common(const RadParam* p, int n_p, int operand, RadOpdDesc* out,
+                      bool gated, bool tree) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t ql  = rad_param_getdim(p, n_p, "q_len", 1);
+    const int64_t hd  = rad_param_geti(p, n_p, "head_dim", 0);
+    const int64_t gqa = rad_param_geti(p, n_p, "gqa", 0);
+    const int64_t bs  = rad_param_geti(p, n_p, "block_size", 16);
+    const int64_t nh  = rad_param_geti(p, n_p, "n_head", gqa);
+    const int64_t ns  = rad_param_geti(p, n_p, "max_seqs", 1);
+    const int64_t ctx = rad_param_geti(p, n_p, "max_ctx", ql > bs ? ql : bs);
+    const char*   kvd = r4d_pgets(p, n_p, "kv_dtype");
+    if (ql < 1 || hd != 128 || gqa < 1 || bs != 16 || nh < gqa || (nh % gqa) != 0 || ns < 1 ||
+        ctx < 1 || !kvd)
+        return RAD_E_SHAPE;
+    const uint32_t kvdt = rad_dtype_parse(kvd);
+    if (kvdt != RAD_BF16 && kvdt != RAD_I8) return RAD_E_DTYPE;
+
+    const int64_t kvh  = nh / gqa;
+    const int64_t rows = ns * ql;
+    const int64_t nblk = (ctx + bs - 1) / bs;
+    const int out_idx  = gated ? 8 : 7;
+    const int tpar_idx = gated ? 9 : 8;
+
+    if (operand == 0 || operand == out_idx || (gated && operand == 7))
+        return set_2d(out, RAD_BF16, rows, nh * hd);
+    if (operand == 1) {
+        std::memset(out, 0, sizeof *out);
+        out->dtype    = kvdt;
+        out->rank     = 4;
+        out->shape[0] = ns * nblk;
+        out->shape[1] = kvh;
+        out->shape[2] = bs;
+        out->shape[3] = (kvdt == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+        return RAD_OK;
+    }
+    if (operand == 2) return set_2d(out, RAD_I32, ns, nblk);
+    if (operand == 3) return set_1d(out, RAD_I32, ns);
+    if (operand == 4 || operand == 5) return RAD_E_UNSUPPORTED;
+    if (operand == 6) return set_1d(out, RAD_I32, ns + 1);
+    if (tree && operand == tpar_idx) return set_1d(out, RAD_I32, rows);
+    return RAD_E_INVAL;
+}
+
 }  /* namespace */
+
+extern "C" int r4d_shape_muse_rope_table(const RadParam* p, int n_p,
+                                         int operand, RadOpdDesc* out) {
+    if (!p || !out) return RAD_E_INVAL;
+    const int64_t M  = rad_param_getdim(p, n_p, "M", 0);
+    const int64_t hd = rad_param_geti(p, n_p, "head_dim", 0);
+    if (M < 1 || hd != 128) return RAD_E_SHAPE;
+    switch (operand) {
+        case 0: return set_1d(out, RAD_I32, M);
+        case 1: return set_2d(out, RAD_F32, M, hd);
+        default: return RAD_E_INVAL;
+    }
+}
 
 extern "C" int r4d_shape_muse_qk_norm_rope_kv(const RadParam* p, int n_p,
                                               int operand, RadOpdDesc* out) {
@@ -62,6 +118,9 @@ extern "C" int r4d_shape_muse_qk_norm_rope_kv(const RadParam* p, int n_p,
             out->shape[3] = (kvdt == RAD_I8) ? (2 * hd + 4) : (2 * hd);
             return RAD_OK;
         }
+        case 6:
+            if (rot == 0) return RAD_E_UNSUPPORTED;
+            return set_2d(out, RAD_F32, M, hd);
         default: return RAD_E_INVAL;
     }
 }
@@ -104,6 +163,26 @@ extern "C" int r4d_shape_muse_sandwich_norm(const RadParam* p, int n_p,
         case 4: return set_2d(out, RAD_BF16, M, n);
         default: return RAD_E_INVAL;
     }
+}
+
+extern "C" int r4d_shape_muse_attn_paged_gate(const RadParam* p, int n_p,
+                                              int operand, RadOpdDesc* out) {
+    return shape_attn_common(p, n_p, operand, out, true, false);
+}
+
+extern "C" int r4d_shape_muse_attn_paged_gate_tree(const RadParam* p, int n_p,
+                                                   int operand, RadOpdDesc* out) {
+    return shape_attn_common(p, n_p, operand, out, true, true);
+}
+
+extern "C" int r4d_shape_muse_attn_qrow_tree(const RadParam* p, int n_p,
+                                             int operand, RadOpdDesc* out) {
+    return shape_attn_common(p, n_p, operand, out, false, true);
+}
+
+extern "C" int r4d_shape_muse_attn_paged(const RadParam* p, int n_p,
+                                         int operand, RadOpdDesc* out) {
+    return shape_attn_common(p, n_p, operand, out, false, false);
 }
 
 extern "C" int r4d_shape_muse_ar_post_norm_add(const RadParam* p, int n_p,
