@@ -420,7 +420,7 @@ void test_router(const Plugin& pl, hipStream_t stream) {
 /* ============================================================================ 2. Q8_0 paired GEMM */
 void test_ggml_pair(const Plugin& pl, hipStream_t stream) {
     const RadKernelInfo* k = pl.find("ds41_gemm_nt_ggml_pair_q8_0");
-    const int M = 6, N = 64, N2 = 32, K = 256;
+    const int M_max = 48, N = 64, N2 = 32, K = 256;
     const int nb = K / 32;
     const RadEncoding enc = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(lq::ggml::GGML_TYPE_Q8_0);
@@ -439,7 +439,7 @@ void test_ggml_pair(const Plugin& pl, hipStream_t stream) {
         };
         int sel[2] = { 0, 1 };
         RadParam ps[] = {
-            RAD_INT("M", M), RAD_INT("N", N), RAD_INT("N2", N2), RAD_INT("K", K),
+            RAD_INT("M", M_max), RAD_INT("N", N), RAD_INT("N2", N2), RAD_INT("K", K),
             RAD_STR("type", "q8_0"), RAD_STR("dtype", "bf16"),
         };
         RadLayout lay{};
@@ -466,12 +466,12 @@ void test_ggml_pair(const Plugin& pl, hipStream_t stream) {
     build_q8(N, qa, da, pa, 1);
     build_q8(N2, qb, db, pb, 2);
 
-    std::vector<uint16_t> hx((size_t)M * K);
+    std::vector<uint16_t> hx((size_t)M_max * K);
     for (uint16_t& v : hx) v = h_f32_to_bf16(rng_f32(seed, -1.0f, 1.0f));
 
     auto ref_mm = [&](int rows, const std::vector<int8_t>& qs, const std::vector<uint16_t>& ds) {
-        std::vector<float> y((size_t)M * rows, 0.0f);
-        for (int m = 0; m < M; ++m) {
+        std::vector<float> y((size_t)M_max * rows, 0.0f);
+        for (int m = 0; m < M_max; ++m) {
             for (int r = 0; r < rows; ++r) {
                 float acc = 0.0f;
                 for (int b = 0; b < nb; ++b) {
@@ -492,46 +492,76 @@ void test_ggml_pair(const Plugin& pl, hipStream_t stream) {
     const auto ref_a = ref_mm(N, qa, da);
     const auto ref_b = ref_mm(N2, qb, db);
 
-    DevBuf<uint16_t> dx(hx.size()), dya((size_t)M * N), dyb((size_t)M * N2);
+    DevBuf<uint16_t> dx(hx.size()), dya((size_t)M_max * N), dyb((size_t)M_max * N2);
     DevBuf<uint8_t>  dwa(pa.size()), dwb(pb.size());
     dx.upload(hx); dwa.upload(pa); dwb.upload(pb);
 
     const int64_t rb = (int64_t)nb * 34;
-    for (int chain = 0; chain <= 1; ++chain) {
-        dya.zero(); dyb.zero();
-        RadTensor ts[5] = {
-            make_t2(dx.ptr, RAD_BF16, M, K),
-            make_t2(dwa.ptr, RAD_U8, N, rb),
-            make_t2(dwb.ptr, RAD_U8, N2, rb),
-            make_t2(dya.ptr, RAD_BF16, M, N),
-            make_t2(dyb.ptr, RAD_BF16, M, N2),
-        };
-        RadParam ps[] = {
-            RAD_INT("M", M), RAD_INT("N", N), RAD_INT("N2", N2), RAD_INT("K", K),
-            RAD_STR("type", "q8_0"), RAD_STR("dtype", "bf16"), RAD_INT("chain", chain),
-        };
-        RadArgs args{}; args.t = ts; args.n_t = 5; args.p = ps; args.n_p = 7;
-        check(k->launch(&args, stream) == RAD_OK, "ggml_pair launch ok");
-        HIP_OK(hipStreamSynchronize(stream));
-        auto got_a = dya.download(), got_b = dyb.download();
-        float max_ea = 0.0f, max_eb = 0.0f;
-        bool ok_a = true, ok_b = true;
-        for (size_t i = 0; i < ref_a.size(); ++i) {
-            const float e = std::fabs(h_bf16_to_f32(got_a[i]) - ref_a[i]);
-            max_ea = std::max(max_ea, e);
-            if (e > std::max(0.05f, std::fabs(ref_a[i]) * 0.015f)) ok_a = false;
+    /* Sweep all decode/short-prefill heights inside band M<=48 across both logical [N, K]
+     * (Radiance runtime descriptor) and packed [N, rb] weight tensor shapes. */
+    for (int M : { 1, 2, 7, 16, 32, 36, 43, 48 }) {
+        for (int logical_w = 0; logical_w <= 1; ++logical_w) {
+            const int64_t w_col = logical_w ? (int64_t)K : rb;
+            for (int chain = 0; chain <= 1; ++chain) {
+                dya.zero(); dyb.zero();
+                RadTensor ts[5] = {
+                    make_t2(dx.ptr, RAD_BF16, M, K),
+                    make_t2(dwa.ptr, RAD_U8, N, w_col),
+                    make_t2(dwb.ptr, RAD_U8, N2, w_col),
+                    make_t2(dya.ptr, RAD_BF16, M, N),
+                    make_t2(dyb.ptr, RAD_BF16, M, N2),
+                };
+                RadParam ps[] = {
+                    RAD_INT("M", M_max), RAD_INT("N", N), RAD_INT("N2", N2), RAD_INT("K", K),
+                    RAD_STR("type", "q8_0"), RAD_STR("dtype", "bf16"), RAD_INT("chain", chain),
+                };
+                RadArgs args{}; args.t = ts; args.n_t = 5; args.p = ps; args.n_p = 7;
+                check(k->launch(&args, stream) == RAD_OK, "ggml_pair launch ok");
+                HIP_OK(hipStreamSynchronize(stream));
+                auto got_a = dya.download(), got_b = dyb.download();
+                float max_ea = 0.0f, max_eb = 0.0f;
+                bool ok_a = true, ok_b = true;
+                for (int i = 0; i < M * N; ++i) {
+                    const float e = std::fabs(h_bf16_to_f32(got_a[(size_t)i]) - ref_a[(size_t)i]);
+                    max_ea = std::max(max_ea, e);
+                    if (e > std::max(0.05f, std::fabs(ref_a[(size_t)i]) * 0.015f)) ok_a = false;
+                }
+                for (int i = 0; i < M * N2; ++i) {
+                    const float e = std::fabs(h_bf16_to_f32(got_b[(size_t)i]) - ref_b[(size_t)i]);
+                    max_eb = std::max(max_eb, e);
+                    if (e > std::max(0.05f, std::fabs(ref_b[(size_t)i]) * 0.015f)) ok_b = false;
+                }
+                if (!ok_a || !ok_b)
+                    std::fprintf(stderr, "  ggml_pair M=%d logical=%d chain=%d: max_ea=%.6f max_eb=%.6f\n",
+                                 M, logical_w, chain, max_ea, max_eb);
+                check(ok_a && ok_b, "ggml_pair matches CPU ref");
+            }
         }
-        for (size_t i = 0; i < ref_b.size(); ++i) {
-            const float e = std::fabs(h_bf16_to_f32(got_b[i]) - ref_b[i]);
-            max_eb = std::max(max_eb, e);
-            if (e > std::max(0.05f, std::fabs(ref_b[i]) * 0.015f)) ok_b = false;
-        }
-        if (!ok_a || !ok_b)
-            std::fprintf(stderr, "  ggml_pair detail: max_ea=%.6f max_eb=%.6f ref0=%.4f got0=%.4f\n",
-                         max_ea, max_eb, ref_a[0], h_bf16_to_f32(got_a[0]));
-        check(ok_a && ok_b, "ggml_pair matches CPU ref");
     }
-    std::printf("  [PASS] gemm_nt_ggml_pair Q8_0 (layout/relayout/unrelayout + WMMA, chain 0/1)\n");
+    /* Smoke-verify exact DeepSeek-V4.1 q_a+kv_g geometry (N=1280, N2=512, K=5120, u8[N,K]) at M=36, 43. */
+    {
+        const int LN = 1280, LN2 = 512, LK = 5120, LRB = (LK / 32) * 34;
+        DevBuf<uint16_t> lx((size_t)43 * LK), lya((size_t)43 * LN), lyb((size_t)43 * LN2);
+        DevBuf<uint8_t>  lwa((size_t)LN * LRB), lwb((size_t)LN2 * LRB);
+        lx.zero(); lwa.zero(); lwb.zero();
+        for (int M : { 36, 43 }) {
+            RadTensor ts[5] = {
+                make_t2(lx.ptr, RAD_BF16, M, LK),
+                make_t2(lwa.ptr, RAD_U8, LN, LK),
+                make_t2(lwb.ptr, RAD_U8, LN2, LK),
+                make_t2(lya.ptr, RAD_BF16, M, LN),
+                make_t2(lyb.ptr, RAD_BF16, M, LN2),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", 48), RAD_INT("N", LN), RAD_INT("N2", LN2), RAD_INT("K", LK),
+                RAD_STR("type", "q8_0"), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
+            };
+            RadArgs args{}; args.t = ts; args.n_t = 5; args.p = ps; args.n_p = 7;
+            check(k->launch(&args, stream) == RAD_OK, "ggml_pair DS41 live geometry (M=36/43, u8[N,K]) ok");
+            HIP_OK(hipStreamSynchronize(stream));
+        }
+    }
+    std::printf("  [PASS] gemm_nt_ggml_pair Q8_0 (M=1..48, logical u8[N,K] + packed u8[N,rb], DS41 1280/512x5120, chain 0/1)\n");
     std::fflush(stdout);
 }
 

@@ -23,6 +23,7 @@ namespace {
 
 typedef unsigned u4a4 __attribute__((ext_vector_type(4), aligned(4)));
 typedef unsigned u4v  __attribute__((ext_vector_type(4)));
+typedef float    v4fa4 __attribute__((ext_vector_type(4), aligned(4)));
 constexpr int kPairWaves = 8;
 
 __device__ __forceinline__ unsigned pair_swap16(unsigned v) {
@@ -143,7 +144,10 @@ __global__ __launch_bounds__(kPairWaves * 32) void q8w_pair_kernel(
                 const v4f bf = pair_dec8_q8(lo, hi);
                 const int k0 = q * 128 + j * 32 + s * 16 + h * 8;
                 v4f a = { 0.0f, 0.0f, 0.0f, 0.0f };
-                if (c < Mp) a = *(const v4f*)(x + (size_t)c * (size_t)x_ld + k0);
+                if (c < Mp) {
+                    const v4fa4 av = *(const v4fa4*)(x + (size_t)c * (size_t)x_ld + k0);
+                    a = __builtin_bit_cast(v4f, av);
+                }
                 dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
             }
 #pragma unroll
@@ -199,13 +203,15 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
     if (M < 1 || M > 48 || Mya < M || Myb < M) return R4D_NO(RAD_E_SHAPE);
 
     const long long w_rb = (K / 32) * 34;
+    /* Radiance passes GGML u8 weights with either logical shape [N, K] or packed byte shape
+     * [N, w_rb] (matching stock libr4d/r4d_ds41_ggml.hip); rows are always packed at w_rb bytes. */
     if (twa->rank != 2 || twb->rank != 2 ||
-        twa->shape[0] != N || twa->shape[1] != w_rb || twa->stride[1] != 1 || twa->stride[0] != w_rb ||
-        twb->shape[0] != N2 || twb->shape[1] != w_rb || twb->stride[1] != 1 || twb->stride[0] != w_rb)
+        twa->shape[0] != N || (twa->shape[1] != w_rb && twa->shape[1] != K) ||
+        twb->shape[0] != N2 || (twb->shape[1] != w_rb && twb->shape[1] != K))
         return R4D_NO(RAD_E_SHAPE);
     if (((uintptr_t)twa->data & 3u) || ((uintptr_t)twb->data & 3u) ||
-        ((uintptr_t)tx->data & 15u) || (x_ld & 7))
-        return R4D_NO(RAD_E_SHAPE);
+        ((uintptr_t)tx->data & 3u) || (x_ld & 1))
+        return R4D_NO(RAD_E_STRIDE);
 
     const int na_tiles = (int)(N / 16);
     const int nb_tiles = (int)(N2 / 16);

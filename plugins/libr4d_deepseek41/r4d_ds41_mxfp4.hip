@@ -105,6 +105,7 @@ __device__ __forceinline__ void mx_dot8_e4m3_2(
 
 /* Global unaligned 16-byte load for stacked expert tables (avoids flat-load LDS waits). */
 typedef r4d_u32x4 mx_g16 __attribute__((aligned(1)));
+typedef unsigned  mx_u2a1 __attribute__((ext_vector_type(2), aligned(1)));
 __device__ __forceinline__ r4d_u32x4 mx_ldg16(const uint8_t* p) {
     return *(const __attribute__((address_space(1))) mx_g16*)p;
 }
@@ -215,24 +216,24 @@ __global__ __launch_bounds__(128) void ds41_moe_mxfp4_decode_kernel(
                 const float as1 = v1 ? srow1[AG32 ? g : (g >> 2)] : 0.0f;
                 float g0 = 0.0f, g1 = 0.0f;
                 {
-                    const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 0);
-                    const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 0);
-                    mx_dot8_e4m3_2(w4[0], p0.x, p0.y, p1.x, p1.y, g0, g1);
+                    const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 0);
+                    const mx_u2a1 p1 = *(const mx_u2a1*)(arow1 + g * 32 + 0);
+                    mx_dot8_e4m3_2(w4[0], p0[0], p0[1], p1[0], p1[1], g0, g1);
                 }
                 {
-                    const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 8);
-                    const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 8);
-                    mx_dot8_e4m3_2(w4[1], p0.x, p0.y, p1.x, p1.y, g0, g1);
+                    const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 8);
+                    const mx_u2a1 p1 = *(const mx_u2a1*)(arow1 + g * 32 + 8);
+                    mx_dot8_e4m3_2(w4[1], p0[0], p0[1], p1[0], p1[1], g0, g1);
                 }
                 {
-                    const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 16);
-                    const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 16);
-                    mx_dot8_e4m3_2(w4[2], p0.x, p0.y, p1.x, p1.y, g0, g1);
+                    const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 16);
+                    const mx_u2a1 p1 = *(const mx_u2a1*)(arow1 + g * 32 + 16);
+                    mx_dot8_e4m3_2(w4[2], p0[0], p0[1], p1[0], p1[1], g0, g1);
                 }
                 {
-                    const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 24);
-                    const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 24);
-                    mx_dot8_e4m3_2(w4[3], p0.x, p0.y, p1.x, p1.y, g0, g1);
+                    const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 24);
+                    const mx_u2a1 p1 = *(const mx_u2a1*)(arow1 + g * 32 + 24);
+                    mx_dot8_e4m3_2(w4[3], p0[0], p0[1], p1[0], p1[1], g0, g1);
                 }
                 acc0 = fmaf(g0, as0 * ws, acc0);
                 acc1 = fmaf(g1, as1 * ws, acc1);
@@ -260,20 +261,20 @@ __global__ __launch_bounds__(128) void ds41_moe_mxfp4_decode_kernel(
                     const float as0 = srow0[AG32 ? g : (g >> 2)];
                     float g0 = 0.0f;
                     {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 0);
-                        g0 = mx_dot8_e4m3_1(w4[0], p0.x, p0.y, g0);
+                        const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 0);
+                        g0 = mx_dot8_e4m3_1(w4[0], p0[0], p0[1], g0);
                     }
                     {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 8);
-                        g0 = mx_dot8_e4m3_1(w4[1], p0.x, p0.y, g0);
+                        const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 8);
+                        g0 = mx_dot8_e4m3_1(w4[1], p0[0], p0[1], g0);
                     }
                     {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 16);
-                        g0 = mx_dot8_e4m3_1(w4[2], p0.x, p0.y, g0);
+                        const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 16);
+                        g0 = mx_dot8_e4m3_1(w4[2], p0[0], p0[1], g0);
                     }
                     {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 24);
-                        g0 = mx_dot8_e4m3_1(w4[3], p0.x, p0.y, g0);
+                        const mx_u2a1 p0 = *(const mx_u2a1*)(arow0 + g * 32 + 24);
+                        g0 = mx_dot8_e4m3_1(w4[3], p0[0], p0[1], g0);
                     }
                     acc0 = fmaf(g0, as0 * ws, acc0);
                 }
@@ -394,20 +395,22 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     const long parts = (long)r4d_geti_or(a, "parts", 1);
     const long n_odd = (long)r4d_geti_or(a, "N_odd", N);
     const long k_odd = (long)r4d_geti_or(a, "K_odd", K);
-    if (grp != 128 || (agrp != 128 && agrp != 32) || (parts != 1 && parts != 2) ||
-        N < 4 || (N % 4) != 0 || (N % parts) != 0 || K < 128 || (K % 128) != 0 ||
-        n_odd < 4 || (n_odd % parts) != 0 || n_odd > N || k_odd < 128 || (k_odd % 128) != 0 || k_odd > K ||
+    const long maxN = N > n_odd ? N : n_odd;
+    const long maxK = K > k_odd ? K : k_odd;
+    if (grp != 128 || (agrp != 128 && agrp != 32) || parts < 1 || parts > INT_MAX ||
+        N < 1 || N > INT_MAX - 16 || (N % parts) != 0 || K < 128 || K > INT_MAX || (K % 128) != 0 ||
+        n_odd < 1 || n_odd > INT_MAX - 16 || (n_odd % parts) != 0 ||
+        k_odd < 128 || k_odd > INT_MAX || (k_odd % 128) != 0 ||
         ne < 1 || ne > 512 || tk < 1 || tk > 32)
         return R4D_NO(RAD_E_SHAPE);
 
-    if (ty->rank != 2 || ty->stride[1] != 1 || (long)ty->shape[1] < N) return R4D_NO(RAD_E_SHAPE);
+    if (ty->rank != 2 || ty->stride[1] != 1 || (long)ty->shape[1] < maxN) return R4D_NO(RAD_E_SHAPE);
     const long T = (long)ty->shape[0];
     if (T < 1 || T > 32767 || (T % tk) != 0) return R4D_NO(RAD_E_SHAPE);
     const long Arows = (long)taq->shape[0];
-    if (taq->rank != 2 || taq->stride[1] != 1 || (long)taq->shape[1] < K ||
-        ((uintptr_t)taq->data & 7u) || (taq->stride[0] & 7) ||
+    if (taq->rank != 2 || taq->stride[1] != 1 || (long)taq->shape[1] < maxK ||
         tas->rank != 2 || tas->stride[1] != 1 || (long)tas->shape[0] < Arows ||
-        (long)tas->shape[1] < K / agrp ||
+        (long)tas->shape[1] < maxK / agrp ||
         tsor->rank != 1 || tsor->stride[0] != 1 || (long)tsor->shape[0] < T ||
         toff->rank != 1 || toff->stride[0] != 1 || (long)toff->shape[0] < ne + 1)
         return R4D_NO(RAD_E_SHAPE);
@@ -431,8 +434,8 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     m.yr       = (long)ty->stride[0];
     m.T        = (int)T;
     m.Arows    = (int)Arows;
-    m.N        = (int)N;
-    m.K        = (int)K;
+    m.N        = (int)maxN;
+    m.K        = (int)maxK;
     m.experts  = (int)ne;
     m.topk     = (int)tk;
     m.sorted_a = sorted_a ? 1 : 0;

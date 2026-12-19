@@ -363,7 +363,7 @@ extern "C" int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream stream) 
         return R4D_NO(RAD_E_SHAPE);
     const long M = (long)tx->shape[0];
     long ps = 0;
-    if (r4d_numel(tpos) != M || !pf_lin_step(*tpos, &ps)) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(tpos) < M || !pf_lin_step(*tpos, &ps)) return R4D_NO(RAD_E_SHAPE);
 
     PfRope r{};
     r.cs = (const float*)tcs->data;

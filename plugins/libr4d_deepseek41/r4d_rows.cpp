@@ -333,7 +333,7 @@ static const RadConstraint cDsparkWalk[] = {
 };
 
 static const RadConstraint cMoeMxfp4Decode[] = {
-    C_GE("M", 1), C_LE("M", 48), C_GE("N", 4), C_DIV("N", 4),
+    C_GE("M", 1), C_LE("M", 48), C_GE("N", 1),
     C_GE("K", 128), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", 128),
     C_IN("a_order", "token sorted"), C_IN("dtype", "mxfp4a8"),
@@ -345,7 +345,7 @@ static const RadConstraint cSwigluClampedQuant[] = {
 };
 
 static const RadConstraint cRopeRtPrefill[] = {
-    C_GE("M", 64), C_EQ("block", 32), C_IN("mode", "gptj"),
+    C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
     C_IN("format", "fp8_e4m3 fp4_e2m1"), C_IN("scale", "ue8m0 e4m3 f32"),
     C_IN("dtype", "bf16"),
 };

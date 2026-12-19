@@ -251,16 +251,18 @@ extern "C" int r4d_shape_ds41_moe_gemm_q(const RadParam* p, int n_p, int opd, Ra
     if (M <= 0 || N <= 0 || K <= 0 || ne <= 0 || tk <= 0 || agrp <= 0) return RAD_E_SHAPE;
     const int64_t T = M * tk;
     const int64_t arows = sorted_a ? T : M;
+    const int64_t maxN = N > n_odd ? N : n_odd;
+    const int64_t maxK = K > k_odd ? K : k_odd;
     switch (opd) {
-        case 0: set2d(out, RAD_F8E4M3, arows, K); return RAD_OK;
-        case 1: set2d(out, RAD_F32,    arows, K / agrp); return RAD_OK;
+        case 0: set2d(out, RAD_F8E4M3, arows, maxK); return RAD_OK;
+        case 1: set2d(out, RAD_F32,    arows, maxK / agrp); return RAD_OK;
         case 2: set3d(out, RAD_FP4E2M1, (ne + 1) / 2, N, K); return RAD_OK;
         case 3: set3d(out, RAD_U8,      (ne + 1) / 2, N, K / 32); return RAD_OK;
         case 4: set1d(out, RAD_I32,    T); return RAD_OK;
         case 5: set1d(out, RAD_I32,    ne + 1); return RAD_OK;
         case 6: set3d(out, RAD_FP4E2M1, ne / 2, n_odd, k_odd); return RAD_OK;
         case 7: set3d(out, RAD_U8,      ne / 2, n_odd, k_odd / 32); return RAD_OK;
-        case 8: set2d(out, RAD_BF16,   T, N); return RAD_OK;
+        case 8: set2d(out, RAD_BF16,   T, maxN); return RAD_OK;
         case 9: set1d(out, RAD_I32,    1); return RAD_OK;
         default: return RAD_E_SHAPE;
     }

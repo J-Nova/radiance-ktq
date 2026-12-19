@@ -623,7 +623,7 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
         q.rank != 2 || q.shape[0] < 1 || q.shape[1] != H * Dm ||
         w.rank != 2 || w.shape[0] != q.shape[0] || w.shape[1] != H ||
         kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != kslots || (kc.shape[2] % ratio) != 0 ||
-        !r4d_contig(&kc) || bt.rank != 2 || r4d_numel(&pos) != q.shape[0] || r4d_numel(&cu) < 2 ||
+        !r4d_contig(&kc) || bt.rank != 2 || r4d_numel(&pos) < q.shape[0] || r4d_numel(&cu) < 2 ||
         sc.rank != 2 || sc.shape[0] < 1 || sc.shape[0] > 48 ||
         (part < 0 && sc.shape[0] != q.shape[0]) || sc.shape[1] < 1)
         return R4D_NO(RAD_E_SHAPE);
@@ -702,7 +702,7 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
     const long long block = r4d_geti_or(a, "block", 0);
     if (topk != 512 || ratio < 1 || ratio > 2) return R4D_NO(RAD_E_UNSUPPORTED);
     if (!sc.data || !pos.data || !sel.data || sc.rank != 2 || sc.shape[0] < 1 || sc.shape[0] > 48 ||
-        r4d_numel(&pos) != sc.shape[0] || sel.rank != 2 || sel.shape[0] != sc.shape[0] ||
+        r4d_numel(&pos) < sc.shape[0] || sel.rank != 2 || sel.shape[0] != sc.shape[0] ||
         sel.shape[1] != topk ||
         (keep && (block < 1 || block > INT_MAX || keep->rank != 2 || keep->shape[0] != sc.shape[0] ||
                   keep->shape[1] != sp_keep_words(sc.shape[1], block))))
