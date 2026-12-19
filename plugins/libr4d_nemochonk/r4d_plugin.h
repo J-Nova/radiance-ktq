@@ -60,6 +60,10 @@ int  r4d_rad_nemo_sdsa_idx_k_store_gate(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_sdsa_idx_k_store_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_layernorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_dense_prep_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void r4d_rad_nemo_sdsa_dense_prep_fini(void* inst);
+int  r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Phase 4 Wave 2: Persistent chained direct-dot MXFP4 MoE decode kernels. */
 int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);

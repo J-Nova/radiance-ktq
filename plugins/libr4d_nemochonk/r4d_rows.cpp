@@ -490,6 +490,34 @@ static const RadOperandSpec oMtpArHeadI8[] = {
     { "dsum", RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pSdsaDensePrep[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("idx_n"),
+    P_INT("idx_k"),
+    P_INT("topk"),
+    P_INT("block_size"),
+    P_INT("seqs"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaDensePrep[] = {
+    { "kv_in",   RAD_OPD_IN,     0 },
+    { "core_sm", RAD_OPD_IN,     0 },
+    { "core_kv", RAD_OPD_INOUT,  0 },
+    { "x",       RAD_OPD_IN,     0 },
+    { "wkw",     RAD_OPD_WEIGHT, 0 },
+    { "kn_w",    RAD_OPD_WEIGHT, 0 },
+    { "kn_b",    RAD_OPD_WEIGHT, 1 },
+    { "idx_sm",  RAD_OPD_IN,     0 },
+    { "idx_kv",  RAD_OPD_INOUT,  0 },
+    { "kw_tmp",  RAD_OPD_OUT,    0 },
+    { "bt",      RAD_OPD_IN,     0 },
+    { "pos",     RAD_OPD_IN,     0 },
+    { "cu",      RAD_OPD_IN,     0 },
+    { "slots",   RAD_OPD_OUT,    0 },
+    { "length",  RAD_OPD_OUT,    0 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -545,6 +573,8 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P AR(sout) + rout + r1 + RMSNorm -> hidden + step-order quant_act_i8"),
     SCHEMA("ar_wres_write_readout_rmsnorm", pArWresWriteReadout, oArWresWriteReadout,
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
+    SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
+           "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
 };
 
 /* ==================================================================================== kernels */
@@ -803,6 +833,16 @@ static const RadConstraint cProposalWave[] = {
     C_EQ("M", 1),
     C_GE("round", 1), C_LE("round", 15),
     C_GE("max_rounds", 1), C_LE("max_rounds", 15),
+};
+static const RadConstraint cSdsaDensePrep[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("head_dim", 256),
+    C_EQ("idx_n", 128),
+    C_GE("idx_k", 512), C_DIV("idx_k", 512),
+    C_GE("topk", 1),
+    C_GE("block_size", 1),
+    C_GE("seqs", 1),
+    C_IN("dtype", "bf16"),
 };
 
 /* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..42] = chained (chain=2). */
@@ -1255,6 +1295,16 @@ static const RadKernelInfo kKernels[] = {
       ROW(cProposalWave), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_proposal_wave, nullptr,
       nullptr, nullptr, r4d_shape_nemo_proposal_wave, nullptr, nullptr, 0 },
+    /* 47 */
+    { "nemo_sdsa_dense_prep", "sdsa_dense_prep", "attn",
+      "Chained 4-in-1 SDSA dense-bypass prep (kv_store_fp8ds + idx_wkw + k_store + slots)",
+      "M 1..64, head_dim=256, idx_n=128, idx_k % 512 == 0, bf16",
+      "Replaces 4 SDSA dense-bypass launches with 1 chained launch (-33 launches/step)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaDensePrep), NOTUNE,
+      r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
+      r4d_rad_nemo_sdsa_dense_prep, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_dense_prep, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */

@@ -142,6 +142,7 @@ struct Sdsa {
     rad_buf    scores_s = 0, scores_m = 0, scores_l = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_qnorm_hq = 0, op_iqq = 0;
     rad_op op_knorm = 0, op_ikq = 0, op_idx_store = 0, op_idx_k_store = 0, op_dense_slots = 0;
+    rad_op op_dense_prep = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
     rad_op op_score_s = 0, op_select_s = 0, op_score_m = 0, op_select_m = 0;
     rad_op op_cu_fill = 0, op_cu_fill_s = 0, op_cu_fill_m = 0, op_cu_add0 = 0, op_cu_add = 0;
@@ -152,6 +153,10 @@ struct Sdsa {
     }
     static bool want_sdsa_fused() {
         const char* e = std::getenv("RADIANCE_NEMO_SDSA_FUSED");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_sdsa_dense_prep() {
+        const char* e = std::getenv("RADIANCE_NEMO_FUSE_SDSA_PREP");
         return !(e && e[0] == '0' && !e[1]);
     }
 
@@ -399,6 +404,24 @@ struct Sdsa {
                                 {}, { w.slots, w.length });
             if (!op_dense_slots) return RAD_E_INVAL;
         }
+        op_dense_prep = 0;
+        if (want_sdsa_dense_prep() && want_sdsa_dense_bypass() && cfg.fp8_kv &&
+            idx_wkw.bf16 && idx_wkw.w && rad_op_declared(b, "sdsa_dense_prep")) {
+            const int64_t max_dp = T < 64 ? T : 64;
+            op_dense_prep = rw(b, RAD_OP(b, "sdsa_dense_prep",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, max_dp),
+                                                    RAD_INT("head_dim", kHeadDim),
+                                                    RAD_INT("idx_n", kIdxDim),
+                                                    RAD_INT("idx_k", kEmbd),
+                                                    RAD_INT("topk", kTopk),
+                                                    RAD_INT("block_size", kKvBlock),
+                                                    RAD_INT("seqs", g.max_seqs),
+                                                    RAD_F64("eps", kIdxEps),
+                                                    RAD_STR("dtype", "bf16")),
+                                         RAD_WEIGHTS(idx_wkw.w, w_kn_w, w_kn_b)),
+                               { w.qkv, w.in.x }, { w.kw, w.slots, w.length });
+            if (!op_dense_prep) return RAD_E_INVAL;
+        }
 
         /* 5. Score and select (sec.4.3-4.4): per-layer disjoint score planes (short <= 16K,
          * med <= 64K, long <= max_ctx) share one 256 MiB arena region with zero extra VRAM while
@@ -520,9 +543,6 @@ struct Sdsa {
 
         /* 1-2. q | k | v, and K, V into the core cache before anything reads it. */
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
 
         /* 3-5. Indexer key/query, score, and select.
          * When live_cols <= kTopk (context <= 2048), dsa_token_select (window=0) selects every
@@ -532,25 +552,41 @@ struct Sdsa {
         const bool dense_bypass = op_dense_slots &&
                                   (ib->block_table_pitch * kKvBlock <= kTopk) &&
                                   (cb->block_table_pitch * kKvBlock <= kTopk);
-        if (dense_bypass) {
-            idx_wkw.step(ctx, w.in, w.kw, T);
-            if (op_idx_k_store) {
-                RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
-                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                            RAD_NONE);
-            } else {
-                RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
-                            RAD_W(w_kn_b), brows(w.ik, T));
-                RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
-                RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
-                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
-            }
-            RAD_ISSUE_N(ctx, op_dense_slots, T,
+        const bool use_dense_prep = dense_bypass && op_dense_prep && T <= 64;
+        if (use_dense_prep) {
+            RAD_ISSUE_N(ctx, op_dense_prep, T,
+                        bcol(w.qkv, local_q, 2 * kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                        brows(w.in.x, T), RAD_W(idx_wkw.w), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                        brows(w.kw, T),
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
                         brows(w.slots, T), brows(w.length, T));
         } else {
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            if (dense_bypass) {
+                idx_wkw.step(ctx, w.in, w.kw, T);
+                if (op_idx_k_store) {
+                    RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                                praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                                RAD_NONE);
+                } else {
+                    RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
+                                RAD_W(w_kn_b), brows(w.ik, T));
+                    RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
+                    RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
+                                praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
+                }
+                RAD_ISSUE_N(ctx, op_dense_slots, T,
+                            praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                            praw(batch->positions, RAD_I32, T),
+                            praw(batch->cu_seqlens, RAD_I32, S + 1),
+                            brows(w.slots, T), brows(w.length, T));
+            } else {
             /* 3. Indexer query. */
             if (op_qnorm_hq) {
                 RAD_ISSUE_N(ctx, op_qnorm_hq, T, brows(w.in.x, T), RAD_W(w_qn_w), RAD_W(w_qn_b),
@@ -635,6 +671,7 @@ struct Sdsa {
                                 praw(batch->positions + r0, RAD_I32, rn), cu_opd,
                                 brow_slice(w.slots, r0, rn, kTopk), brow_slice(w.length, r0, rn, 1));
                 }
+            }
             }
         }
 
