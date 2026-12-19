@@ -299,9 +299,8 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
     const int  ue8 = (int)r4d_geti_or(a, "ue8m0", 1);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 1);
-    const long lv_idx = (long)r4d_geti_or(a, "live_idx", 0);
 
-    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f) || lv_idx < 0)
+    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
         return R4D_NO(RAD_E_SHAPE);
     if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
         tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
@@ -321,8 +320,8 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
     }
     const int32_t* lvptr = nullptr;
     if (tlv && tlv->data) {
-        if (r4d_numel(tlv) <= lv_idx) return R4D_NO(RAD_E_SHAPE);
-        lvptr = (const int32_t*)tlv->data + lv_idx;
+        if (r4d_numel(tlv) < 1) return R4D_NO(RAD_E_SHAPE);
+        lvptr = (const int32_t*)tlv->data;
     }
 
     const int n_b128 = (int)(n / 128);

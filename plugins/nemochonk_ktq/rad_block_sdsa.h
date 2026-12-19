@@ -143,7 +143,7 @@ struct Sdsa {
     rad_op op_kv_store = 0, op_qnorm = 0, op_qnorm_hq = 0, op_iqq = 0;
     rad_op op_knorm = 0, op_ikq = 0, op_idx_store = 0, op_idx_k_store = 0, op_dense_slots = 0;
     rad_op op_dense_prep = 0;
-    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
+    rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_attn_pf = 0, op_ar = 0;
     rad_op op_score_s = 0, op_select_s = 0, op_score_m = 0, op_select_m = 0;
     rad_op op_cu_fill = 0, op_cu_fill_s = 0, op_cu_fill_m = 0, op_cu_add0 = 0, op_cu_add = 0;
 
@@ -505,6 +505,25 @@ struct Sdsa {
                                RAD_NOWEIGHTS),
                      { w.qkv, w.slots, w.length }, { w.attn.x });
         if (!op_attn) return RAD_E_INVAL;
+        /* Optional OOT paired-row prefill MQA kernel (M >= 65, fp8_ds) from libr4d_nemochonk. */
+        op_attn_pf = 0;
+        if (cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
+            op_attn_pf = rw(b, RAD_OP_OPT(b, "nemo_mqa_attn_sparse",
+                                          RAD_PARAMS(RAD_RANGE("M", 65, T),
+                                                     RAD_INT("heads", kHeads / g.world),
+                                                     RAD_INT("head_dim", kHeadDim),
+                                                     RAD_INT("block_size", kKvBlock),
+                                                     RAD_F64("scale", kScale),
+                                                     RAD_STR("dtype", "bf16"),
+                                                     RAD_STR("kv_dtype", "fp8_ds")),
+                                          RAD_NOWEIGHTS),
+                            { w.qkv, w.slots, w.length }, { w.attn.x });
+            if (op_attn_pf) {
+                RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf, RAD_BUFS(w.iqq, w.iqs, w.gate)));
+                if (multi_chunk)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf, RAD_BUFS(w.cu_step, w.cu_part)));
+            }
+        }
         /* The sliced scoring loop reuses the plane; keep the query codes and weights live to it. */
         RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.iqq, w.iqs, w.gate)));
         if (multi_chunk) RAD_ARCH_TRY(rad_op_reads(b, op_attn, RAD_BUFS(w.cu_step, w.cu_part)));
@@ -676,7 +695,8 @@ struct Sdsa {
         }
 
         /* 6. Attention, wo, and the reduction. */
-        RAD_ISSUE_N(ctx, op_attn, T, bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
+        RAD_ISSUE_N(ctx, (op_attn_pf && T >= 65) ? op_attn_pf : op_attn, T,
+                    bcol(w.qkv, 0, local_q, T), kv_cache(caches.core, layer),
                     brows(w.slots, T), brows(w.length, T), brows(w.attn.x, T));
         attn_quant.step(ctx, T);
         wo.step(ctx, w.attn, w.out, T);

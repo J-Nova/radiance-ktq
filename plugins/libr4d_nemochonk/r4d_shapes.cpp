@@ -108,14 +108,13 @@ extern "C" int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p
     const int64_t M   = pi(p, n_p, "M", 1);
     const int64_t n   = pi(p, n_p, "n", 0);
     const int64_t grp = pi(p, n_p, "group", 32);
-    const int64_t lvi = pi(p, n_p, "live_idx", 0);
-    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0 || lvi < 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[5] = {
         opd((uint32_t)RAD_BF16,   M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32,    M, n / grp),
         opd((uint32_t)RAD_BF16,   M, n),
-        opd_idx(lvi + 1, 0, M + 1),
+        opd_idx(1, 0, M + 1),
     };
     return pick(out, operand, l, 5);
 }

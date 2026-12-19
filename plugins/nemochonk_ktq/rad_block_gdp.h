@@ -250,7 +250,10 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                  { w.in }, { w.qkv });
 
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* sec.4: 128^-0.5 on q^ */
-    op_update = rw(b, RAD_OP(b, "gdp_update",
+    const char* gdp_upd_op = rad_op_declared(b, "nemo_gdp_update_rsplit")
+                                 ? "nemo_gdp_update_rsplit"
+                                 : "gdp_update";
+    op_update = rw(b, RAD_OP(b, gdp_upd_op,
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
                                         RAD_INT("head_k", cfg.head_k),
                                         RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n),

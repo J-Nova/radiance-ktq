@@ -21,7 +21,7 @@ TARBALL=""
 TP=1
 CARDS="0"
 PORT=18093
-IMAGE="stilldeadcode/radiance:2.10.1"
+IMAGE="stilldeadcode/radiance:2.11.0"
 CTEST_IMAGE=""
 CPUSET_CPUS=""
 DIAG_TOKENS=128
@@ -43,7 +43,7 @@ DRY_RUN=0
 WRITE_DRY_REPORT=0
 
 # Quick GPU ctest filter: fast kernel correctness checks (~1-2 min). Full runs all -L gpu tests.
-QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*|libr4d_qwen4_prefill_.*gpu.*|libr4d_bailing_.*gpu.*|libr4d_museglimmer_.*gpu.*)$'
+QUICK_GPU_REGEX='^(ktqi_gpu_test|ktqi_ks|ktqi_r16|ktqi_aq|ktqi_rerank|embed_ktqi_gpu_test|libr4d_ricursive_gpu_test|libr4d_hy4flash_.*gpu.*|libr4d_qwen4moe_.*gpu.*|libr4d_qwen4_prefill_.*gpu.*|libr4d_bailing_.*gpu.*|libr4d_museglimmer_.*gpu.*|libr4d_nemochonk_.*gpu.*)$'
 
 usage() {
   cat <<'EOF'
@@ -62,7 +62,7 @@ Options:
   --tp N                     Tensor-parallel world size: 1, 2, or 4 (default: 1)
   --cards SPEC               Comma-separated GPU device indices, e.g. 0 or 0,1 (default: 0)
   --port N                   Base validation port in 1024..65534 (default: 18093)
-  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.10.1)
+  --image IMAGE              Stock Radiance image (default: stilldeadcode/radiance:2.11.0)
   --ctest-image IMAGE        Optional container image for ctest -L gpu and chain audit (host if unset)
   --cpuset-cpus SPEC         Optional CPU affinity capped at <= 12 cores (unset by default)
   --diagnose-tokens N        Decode tokens per diagnose stream (default: 128)

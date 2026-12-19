@@ -1685,7 +1685,8 @@ extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     const long n   = (long)r4d_geti_or(a, "n", (long)tu->shape[1]);
     const int  ns  = (int)r4d_geti_or(a, "streams", 3);
     const float mf = (float)r4d_getf(a, "max_forget", 0.1);
-    const int  red_u2 = (int)(r4d_geti_or(a, "reduce_u2", 0) != 0);
+    /* Stock v2.11.0 ar_wres_write adds optional u2 locally in bf16 before the 2-rank exact AR. */
+    const int  red_u2 = (tu2 && tu2->data) ? 1 : 0;
 
     if (M < 1 || n < 8 || (n & 7) != 0 || ns < 1 || ns > kMaxStreams) return R4D_NO(RAD_E_SHAPE);
     if (M * n > in->max_numel) return R4D_NO(RAD_E_SHAPE);

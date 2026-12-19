@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # verify_oot.sh -- verify full and per-plugin standalone OOT builds against an installed
-# Radiance ABI 51 SDK prefix, run all host tests, and verify plugin loading with rad-info.
+# Radiance ABI 52 SDK prefix, run all host tests, and verify plugin loading with rad-info.
 set -euo pipefail
 
 usage() {
@@ -145,21 +145,22 @@ for rel in \
   architectures/hyv4flash.so \
   architectures/ricursive_ktq.so \
   architectures/deepseek41_ktq.so \
-  architectures/museglimmer_ktq.so; do
+  architectures/museglimmer_ktq.so \
+  architectures/nemochonk_ktq.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
     exit 1
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_museglimmer.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_museglimmer.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_museglimmer.so kernels/libr4d_nemochonk.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -198,7 +199,8 @@ if [ -x "$PREFIX/bin/rad-schemas" ]; then
     "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
     "$HOME_OUT/kernels/libr4d_qwen4_prefill.so" \
     "$HOME_OUT/kernels/libr4d_bailing.so" \
-    "$HOME_OUT/kernels/libr4d_museglimmer.so"; do
+    "$HOME_OUT/kernels/libr4d_museglimmer.so" \
+    "$HOME_OUT/kernels/libr4d_nemochonk.so"; do
     [ -f "$oot_so" ] && SCHEMA_LIBS+=("$oot_so")
   done
   if [ "${#SCHEMA_LIBS[@]}" -gt 0 ]; then
@@ -245,7 +247,8 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
     "$HOME_OUT/kernels/libr4d_qwen4_prefill.so" \
     "$HOME_OUT/kernels/libr4d_ricursive.so" \
     "$HOME_OUT/kernels/libr4d_bailing.so" \
-    "$HOME_OUT/kernels/libr4d_museglimmer.so"; do
+    "$HOME_OUT/kernels/libr4d_museglimmer.so" \
+    "$HOME_OUT/kernels/libr4d_nemochonk.so"; do
     [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
   done
   if [ "${#STRICT_SO[@]}" -gt 0 ] || [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
@@ -274,7 +277,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER NEMOCHONK; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -296,6 +299,7 @@ else
       -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
       -DKTQ_BUILD_DEEPSEEK41=OFF \
       -DKTQ_BUILD_MUSEGLIMMER=OFF \
+      -DKTQ_BUILD_NEMOCHONK=OFF \
       "-DKTQ_BUILD_${p}=ON" \
       "${CCACHE_ARGS[@]}" \
       "${EXTRA_ARGS[@]}"

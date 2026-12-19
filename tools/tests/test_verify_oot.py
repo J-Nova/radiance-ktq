@@ -26,6 +26,7 @@ HOST_PLUGINS = [
     "architectures/ricursive_ktq.so",
     "architectures/deepseek41_ktq.so",
     "architectures/museglimmer_ktq.so",
+    "architectures/nemochonk_ktq.so",
 ]
 
 
@@ -181,8 +182,8 @@ echo "rad-info stub OK"
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         configures = [l for l in logs if l.startswith("CMAKE:-S ")]
-        # 1 full build + 15 isolated per-plugin builds.
-        self.assertEqual(len(configures), 16, configures)
+        # 1 full build + 16 isolated per-plugin builds.
+        self.assertEqual(len(configures), 17, configures)
         for cfg in configures:
             self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=", cfg)
             self.assertIn("-DCMAKE_HIP_COMPILER_LAUNCHER=", cfg)

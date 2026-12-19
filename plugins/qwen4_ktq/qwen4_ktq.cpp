@@ -2640,7 +2640,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Optional 2-bit MTP draft head (u2 shortlist + top-8 rerank + --draft-coupling). */
         const char* mtp_dh_name = MtpHcKTQ::head_name(nm);
-        if (mtp_draft_head_q2(b, mtp_dh_name, lm_src)) {
+        const char* q2_opt =
+            rad_param_gets(meta->options, meta->n_options, "mtp-draft-head-q2", "on");
+        const bool q2_off =
+            std::strcmp(q2_opt, "off") == 0 ||
+            (std::strcmp(q2_opt, "auto") == 0 && g.world > 1 && !vocab_head_sharded(g));
+        if (q2_off && ctx->draft_coupling) {
+            std::fprintf(stderr,
+                         "radiance: %s: --draft-coupling on requires the 2-bit candidate "
+                         "head's reranked top8 (incompatible with mtp-draft-head-q2=%s)\n",
+                         QWEN4_KTQ_ARCH_ID, q2_opt);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!q2_off && mtp_draft_head_q2(b, mtp_dh_name, lm_src)) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});

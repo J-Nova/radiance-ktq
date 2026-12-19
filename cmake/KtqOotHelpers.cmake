@@ -4,8 +4,8 @@
 
 include_guard(GLOBAL)
 
-set(KTQ_RADIANCE_VERSION "2.10.1")
-set(KTQ_RADIANCE_ABI 51)
+set(KTQ_RADIANCE_VERSION "2.11.0")
+set(KTQ_RADIANCE_ABI 52)
 set(KTQ_GIT_REV "" CACHE STRING "Optional override for short git revision embedded in plugin .comment section")
 
 # Embed a zero-runtime-overhead ELF .comment attribution record into an OOT plugin binary.

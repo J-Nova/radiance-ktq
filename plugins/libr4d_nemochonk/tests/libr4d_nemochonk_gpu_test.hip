@@ -348,7 +348,7 @@ void test_relu2_fused(const RadKernelInfo* ki_i8, const RadKernelInfo* ki_fp8) {
     auto gfs0 = dfs0.to_host(), gfs1 = dfs1.to_host();
     check(gf0 == gf1 && gfs0 == gfs1, "relu2_fp8 chain=0 == chain=1");
 
-    // Live row cap = 2 (stored at live[3])
+    // Live row cap = 2 (1-element active_rows slice matching stock v2.11.0 schema)
     std::vector<uint8_t> sentinel((size_t)M * n, 0x5Au);
     DevBuf<uint8_t> dfl(sentinel);
     DevBuf<float> dfsl((size_t)M * (n / 32));
@@ -360,12 +360,12 @@ void test_relu2_fused(const RadKernelInfo* ki_i8, const RadKernelInfo* ki_fp8) {
             mk_t(dfl.ptr, RAD_F8E4M3, {M, n}),
             mk_t(dfsl.ptr, RAD_F32, {M, n / 32}),
             mk_none(),
-            mk_t(dlive.ptr, RAD_I32, {4}),
+            mk_t(dlive.ptr + 3, RAD_I32, {1}),
         };
-        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("group", 32),
-                          RAD_INT("ue8m0", 1), RAD_F64("limit", limit), RAD_INT("round", 0),
-                          RAD_INT("live_idx", 3), RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
-        RadArgs args{ ts, 5, ps, 9, nullptr, 0 };
+        RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("limit", limit),
+                          RAD_INT("round", 0), RAD_INT("group", 32), RAD_INT("ue8m0", 1),
+                          RAD_STR("dtype", "bf16"), RAD_INT("chain", 1) };
+        RadArgs args{ ts, 5, ps, 8, nullptr, 0 };
         check(ki_fp8->launch(&args, nullptr) == RAD_OK, "relu2_fp8 live launch");
     }
     HIPCHECK(hipDeviceSynchronize());

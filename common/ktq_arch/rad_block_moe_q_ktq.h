@@ -2078,11 +2078,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_exp_relu2_fp8 = rw(b, RAD_OP(b, "relu2_clamped_quant_fp8",
                                         RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
                                                    RAD_INT("n", c.n_ff_exp),
-                                                   RAD_INT("group", 32),
-                                                   RAD_INT("ue8m0", 1),
                                                    RAD_F64("limit", c.relu2_limit),
                                                    RAD_INT("round", c.relu2_round ? 1 : 0),
-                                                   RAD_INT("live_idx", n_reg),
+                                                   RAD_INT("group", 32),
+                                                   RAD_INT("ue8m0", 1),
                                                    RAD_STR("dtype", g.dtype)),
                                         RAD_NOWEIGHTS),
                               { w.egu, w.eoff }, { down_eff.q, down_eff.s });
@@ -2728,8 +2727,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             sigmoid_scatter_gate = op_sigmoid_scatter && gate;
             op_sigmoid_gemm_scatter = 0;
             sigmoid_gemm_rows = 0;
-            if (!grouped && !c.router_score && !prot_list && !scatter_inv && !gate &&
-                rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")) {
+            const char* sg_op = rad_op_declared(b, "nemo_router_sigmoid_gemm_topk_scatter")
+                                    ? "nemo_router_sigmoid_gemm_topk_scatter"
+                                    : (glm_router.w_bf16 &&
+                                       rad_op_declared(b, "router_sigmoid_gemm_topk_scatter")
+                                           ? "router_sigmoid_gemm_topk_scatter"
+                                           : nullptr);
+            if (!grouped && !c.router_score && !prot_list && !scatter_inv && !gate && sg_op) {
                 const int64_t rk = c.router_k ? c.router_k : g.n_embd;
                 int64_t smax = std::min<int64_t>(sigmoid_scatter_rows, 64);
                 if (smax * c.top_k > 1024) smax = 1024 / c.top_k;
@@ -2738,14 +2742,13 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                         RAD_RANGE("M", 1, smax), RAD_INT("K", rk),
                         RAD_INT("n_expert", c.n_expert_all), RAD_INT("n_local", c.n_expert),
                         RAD_INT("top_k", c.top_k), RAD_INT("norm", c.norm_topk),
-                        RAD_INT("expert_base", c.expert_base),
                         RAD_F64("route_scale", c.route_scale),
                         RAD_STR("dtype", g.dtype),
+                        RAD_INT("expert_base", c.expert_base),
                     };
                     const rad_weight sgw[2] = { glm_router.projection, glm_router.correction };
                     op_sigmoid_gemm_scatter = rad_decl_op_optional(
-                        b, "router_sigmoid_gemm_topk_scatter", sgp,
-                        (int)(sizeof sgp / sizeof sgp[0]), sgw, 2);
+                        b, sg_op, sgp, (int)(sizeof sgp / sizeof sgp[0]), sgw, 2);
                     if (op_sigmoid_gemm_scatter) {
                         const rad_buf rd[1] = { w.route ? w.route : w.h.x };
                         const rad_buf wr[6] = { w.logits, w.ids, w.ew, w.sorted, w.eoff, w.ecnt };
@@ -3110,7 +3113,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
         if (op_exp_relu2_fp8)
             RAD_ISSUE_N(c_, op_exp_relu2_fp8, rows * k, brows(w.egu, rows * k),
                         brows(w.eff.q, rows * k), brows(w.eff.s, rows * k), RAD_NONE,
-                        RAD_B(w.eoff));
+                        brow_slice(w.eoff, n_reg, 1, 1));
         else
             gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* KTQ: inside gate_up */
     }
