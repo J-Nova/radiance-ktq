@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* museglimmer_ktq_claim_test.cpp -- verify ABI 51 claim exports, chat format, and rad_arch_probe
+/* museglimmer_ktq_claim_test.cpp -- verify ABI 52 claim exports, chat format, and rad_arch_probe
  * for museglimmer_ktq.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
