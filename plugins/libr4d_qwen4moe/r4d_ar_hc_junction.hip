@@ -247,7 +247,7 @@ void release_inst(Q4ArInst* in) {
 long long pgeti_hi(const RadParam* p, int n_p, const char* k, long long dflt) {
     if (!p || !k) return dflt;
     for (int i = 0; i < n_p; ++i) {
-        if (std::strcmp(p[i].key, k) != 0) continue;
+        if (!p[i].key || std::strcmp(p[i].key, k) != 0) continue;
         if (p[i].kind == RAD_P_INT)   return p[i].ival;
         if (p[i].kind == RAD_P_RANGE) return p[i].ihi;
     }

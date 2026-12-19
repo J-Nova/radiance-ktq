@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_qwen4moe.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_qwen4moe.
  *
- * Pure RDNA4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen4 dense on Radiance v2.9.0.
- * Stock Radiance v2.9.0 libr4d.so natively serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
- * qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read, hc_write_read).
- * This plugin exports only ops absent from stock v2.9.0:
- *   - qsa_score_bf16_h16:              16-head QSA indexer block score (heads 9..16)
+ * RDNA 4 (gfx1201) delta kernel library for Qwen4-35B-A3B and Qwen 4 dense on Radiance v2.11.0.
+ * Stock Radiance v2.11.0 libr4d.so serves QSA (h256/bs4/gqa4&8), DFlash2 fused convs,
+ * qsa_work_bkey_tail, LDS-staged qsa_score_bf16_h16, and chained BF16 HyperConn (hc_write,
+ * hc_read, hc_write_read). This plugin exports:
+ *   - qsa_score_bf16_h16:              Wave32 WMMA 16-head QSA indexer block score (heads 9..16)
  *   - gather_hc_write_bf16 / gather_hc_write_read_bf16:
  *       chained TP1 100% lossless BF16 HyperConn MoE-gather junctions
  *   - ar_hc_write_read_bf16[_host] / ar_gather_hc_write_read_bf16[_host]:
@@ -786,10 +786,12 @@ extern "C" int rad_plugin_open(void) {
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2) {
-            if (std::strcmp(key, "gfx_target_version") || v == 0) continue;
+        char line[512];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            char key[64];
+            unsigned long long v = 0;
+            if (std::sscanf(line, "%63s %llu", key, &v) != 2) continue;
+            if (std::strcmp(key, "gfx_target_version") != 0 || v == 0) continue;
             card = true;
             if (v >= 120000ull && v < 130000ull) gfx12 = true;
         }
@@ -832,7 +834,14 @@ extern "C" int rad_kernel_concurrent(int i) {
 }
 
 extern "C" int rad_kernel_chain(int i) {
-    return (i >= 0 && i < rad_kernel_count()) ? 2 : 0;
+    const RadKernelInfo* k = rad_kernel_at(i);
+    if (!k) return 0;
+    if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
+        const size_t n = std::strlen(k->name);
+        for (const char* p = skip; (p = std::strstr(p, k->name)) != nullptr; p += n)
+            if ((p == skip || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return 0;
+    }
+    return 2;
 }
 
 extern "C" int rad_kernel_collective(int i) {
