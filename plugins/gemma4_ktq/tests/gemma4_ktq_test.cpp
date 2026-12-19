@@ -3533,29 +3533,44 @@ void test_assistant_head_r16_span_fallback() {
     assert(hd.op_logits_span != 0 && hd.op_logits_gather != 0 && !hd.sharded_gather &&
            hd.head_span_rows == 16);
 
-    /* T = 4 (<= 16): uses op_logits_span + all_gather. */
-    RadBatch rb4 = decode_batch();
+    /* T = 4 (<= 16): trunk + history + round pass; history and round use op_logits_span + all_gather. */
+    RadBatch tb4 = decode_batch(), hb4 = decode_batch(), rb4 = decode_batch();
+    hb4.draft_pass = -1; hb4.n_draft_out = hb4.n_tok;
     rb4.draft_pass = 1;
-    RadCtx c4; c4.b = &b; c4.rank = 0; c4.world = 2; c4.batch = &rb4;
-    gemma4_ktq::step(&c4, &rb4);
-    assert(c4.step_fail.empty() && report_lint(lint_step(b, { &c4 })) == 0);
-    int ag4 = 0;
-    for (const std::string& o : issued_ops(b, c4)) ag4 += (o == "all_gather");
-    assert(ag4 == 1);
+    RadCtx ct4; ct4.b = &b; ct4.rank = 0; ct4.world = 2; ct4.batch = &tb4;
+    RadCtx ch4; ch4.b = &b; ch4.rank = 0; ch4.world = 2; ch4.batch = &hb4;
+    RadCtx cr4; cr4.b = &b; cr4.rank = 0; cr4.world = 2; cr4.batch = &rb4;
+    gemma4_ktq::step(&ct4, &tb4);
+    gemma4_ktq::step(&ch4, &hb4);
+    gemma4_ktq::step(&cr4, &rb4);
+    assert(ct4.step_fail.empty() && ch4.step_fail.empty() && cr4.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct4, &ch4, &cr4 })) == 0);
+    int ag_h4 = 0, ag_r4 = 0;
+    for (const std::string& o : issued_ops(b, ch4)) ag_h4 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr4)) ag_r4 += (o == "all_gather");
+    assert(ag_h4 == 1 && ag_r4 == 1);
 
-    /* T = 20 (> 16): falls back to op_logits writing logits directly, zero all_gather. */
+    /* T = 20 (> 16): trunk + history + round pass; head falls back to op_logits writing logits directly, zero all_gather. */
     static int32_t out20[20], pos20[20], tok20[20];
     for (int i = 0; i < 20; ++i) { out20[i] = i; pos20[i] = i; tok20[i] = i + 1; }
-    RadBatch rb20 = decode_batch();
+    RadBatch tb20 = decode_batch();
+    tb20.n_tok = 20; tb20.n_seq = 20; tb20.n_out = 20;
+    tb20.out_ids = out20; tb20.positions = pos20; tb20.token_ids = tok20;
+    RadBatch hb20 = tb20, rb20 = tb20;
+    hb20.draft_pass = -1; hb20.n_draft_out = 20;
     rb20.draft_pass = 1;
-    rb20.n_tok = 20; rb20.n_seq = 20; rb20.n_out = 20;
-    rb20.out_ids = out20; rb20.positions = pos20; rb20.token_ids = tok20;
-    RadCtx c20; c20.b = &b; c20.rank = 0; c20.world = 2; c20.batch = &rb20;
-    gemma4_ktq::step(&c20, &rb20);
-    assert(c20.step_fail.empty() && report_lint(lint_step(b, { &c20 })) == 0);
-    int ag20 = 0;
-    for (const std::string& o : issued_ops(b, c20)) ag20 += (o == "all_gather");
-    assert(ag20 == 0);
+    RadCtx ct20; ct20.b = &b; ct20.rank = 0; ct20.world = 2; ct20.batch = &tb20;
+    RadCtx ch20; ch20.b = &b; ch20.rank = 0; ch20.world = 2; ch20.batch = &hb20;
+    RadCtx cr20; cr20.b = &b; cr20.rank = 0; cr20.world = 2; cr20.batch = &rb20;
+    gemma4_ktq::step(&ct20, &tb20);
+    gemma4_ktq::step(&ch20, &hb20);
+    gemma4_ktq::step(&cr20, &rb20);
+    assert(ct20.step_fail.empty() && ch20.step_fail.empty() && cr20.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct20, &ch20, &cr20 })) == 0);
+    int ag_h20 = 0, ag_r20 = 0;
+    for (const std::string& o : issued_ops(b, ch20)) ag_h20 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr20)) ag_r20 += (o == "all_gather");
+    assert(ag_h20 == 0 && ag_r20 == 0);
     g_v3.clear();
     printf("  -> OK (T=4 uses span + all_gather; T=20 falls back cleanly to op_logits)\n");
 }
