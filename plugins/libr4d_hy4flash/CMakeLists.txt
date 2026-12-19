@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # libr4d_hy4flash -- RDNA 4 (gfx12xx) OOT delta kernel library for Hy4-flash.
 #
-# Stock Radiance v2.9.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
+# Stock Radiance v2.11.0 libr4d.so, libgeneric.so, and libavx.so natively serve all stock Hy4-flash
 # trunk, MLA, Engram, iHC, DFly2, indexer, vision, and disk-backed embed_lookup_q ops.
 # This delta plugin builds only the 9 HIP units serving the 12 ops / 16 base rows (+ 3 host-mailbox
-# collective twins = 19 total rows) not served by stock v2.9.0 on gfx1201, with zero stock overlap.
+# collective twins = 19 total rows) not served by stock v2.11.0 on gfx1201, with zero stock overlap.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
