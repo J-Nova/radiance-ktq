@@ -379,17 +379,18 @@ extern "C" int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream stream) 
 
     uint16_t* xd = (uint16_t*)tx->data;
     const long xp = (long)tx->stride[0];
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
 
+    /* Prefill-only row (M >= 64): always emit plain unchained kernels so spinning blocks cannot
+     * starve wide predecessors on gfx12xx (rad_kernel_chain returns 0 for this row). */
     if (M >= 64 && (n % 8) == 0 && (r.hd % 8) == 0 && (r.off % 8) == 0 &&
         ((2 * r.half) % 8) == 0 && (xp % 8) == 0 && (((uintptr_t)xd) & 15u) == 0u) {
         const dim3 vg((unsigned)((n + 2047) / 2048), pf_grid_rows((M + 7) / 8));
-        return R4D_CH_EMIT(chain, stream, (ds41_rope_rt_vec_kernel<CH>), vg, dim3(256), 0,
-                           xd, xp, (int)n, M, r, fmt, sc);
+        return R4D_EMIT(stream, (ds41_rope_rt_vec_kernel<R4dUnchained>), vg, dim3(256), 0,
+                        xd, xp, (int)n, M, r, fmt, sc);
     }
     const dim3 sg((unsigned)((n + 255) / 256), pf_grid_rows(M));
-    return R4D_CH_EMIT(chain, stream, (ds41_rope_rt_scalar32_kernel<CH>), sg, dim3(256), 0,
-                       xd, xp, (int)n, M, r, fmt, sc);
+    return R4D_EMIT(stream, (ds41_rope_rt_scalar32_kernel<R4dUnchained>), sg, dim3(256), 0,
+                    xd, xp, (int)n, M, r, fmt, sc);
 }
 
 extern "C" int r4d_rad_ds41_gemm_nt_f32_prefill(const RadArgs* a, RadStream stream) {
@@ -412,20 +413,20 @@ extern "C" int r4d_rad_ds41_gemm_nt_f32_prefill(const RadArgs* a, RadStream stre
         return R4D_NO(RAD_E_SHAPE);
 
     const long rows = (long)tx->shape[0];
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    /* Prefill-only row (M >= 64): always emit plain unchained kernels. */
     const bool aligned_ok = (tx->stride[0] % 8) == 0 && (tw->stride[0] % 8) == 0 &&
                             (((uintptr_t)tx->data) & 15u) == 0u &&
                             (((uintptr_t)tw->data) & 15u) == 0u;
     if (aligned_ok) {
         const dim3 grid((unsigned)(N / 16), (unsigned)((rows + 15) / 16));
-        return R4D_CH_EMIT(chain, stream, (ds41_gemm_nt_f32_lds_kernel<CH>), grid, dim3(256), 0,
-                           (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
-                           (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
-                           (int)rows, (int)N, (int)K);
+        return R4D_EMIT(stream, (ds41_gemm_nt_f32_lds_kernel<R4dUnchained>), grid, dim3(256), 0,
+                        (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
+                        (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
+                        (int)rows, (int)N, (int)K);
     }
     const dim3 grid((unsigned)((N + 7) / 8), (unsigned)rows);
-    return R4D_CH_EMIT(chain, stream, (ds41_gemm_nt_f32_unaligned_kernel<CH>), grid, dim3(256), 0,
-                       (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
-                       (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
-                       (int)rows, (int)N, (int)K);
+    return R4D_EMIT(stream, (ds41_gemm_nt_f32_unaligned_kernel<R4dUnchained>), grid, dim3(256), 0,
+                    (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
+                    (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
+                    (int)rows, (int)N, (int)K);
 }

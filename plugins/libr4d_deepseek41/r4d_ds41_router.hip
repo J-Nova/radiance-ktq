@@ -580,7 +580,7 @@ extern "C" int r4d_rad_ds41_router_scored_topk_scatter(const RadArgs* a, RadStre
 
     const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
     const int nw = m <= 8 ? 8 : (m <= 16 ? 16 : 32);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m);
 
     if (lg->stride[0] > 65535 || bias->stride[0] > 65535 || ids->stride[0] > 65535 ||
         w->stride[0] > 65535 || gp > 65535)

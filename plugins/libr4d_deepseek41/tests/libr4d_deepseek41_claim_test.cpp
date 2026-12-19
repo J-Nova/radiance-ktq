@@ -106,9 +106,11 @@ void test_claims(const std::string& so) {
                 }
             }
             const bool is_coll = (i < 14);
+            const bool is_prefill_only = (i >= 22);
             check(coll_fn(i) == (is_coll ? 1 : 0), "rad_kernel_collective contract matches");
             check(conc_fn(i) == (is_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
-            check(chn_fn(i) == 2, "rad_kernel_chain == 2");
+            check(chn_fn(i) == (is_prefill_only ? 0 : 2),
+                  "rad_kernel_chain == 2 for decode/verify/collectives and 0 for prefill-only");
             if (is_coll) {
                 check(k->init != nullptr && k->fini != nullptr, "collective has init and fini");
                 const bool is_host_row = std::strstr(k->name, "_host") != nullptr;

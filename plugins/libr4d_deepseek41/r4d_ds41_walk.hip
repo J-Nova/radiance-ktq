@@ -288,7 +288,7 @@ extern "C" int r4d_rad_ds41_dspark_walk_step(const RadArgs* a, RadStream stream)
     unsigned long long* ks = step < steps ? (unsigned long long*)keys->data : nullptr;
     const bool staged = form == 1 && R <= kStageMaxRank;
     const bool has_mm = mm_r != nullptr && step < steps;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(S) && blocks <= 64u;
 
 #define DS41_WALK_GO(ST, MM)                                                                       \
     return R4D_CH_EMIT(chain, stream, (ds41_dspark_walk_step_kernel<ST, MM, CH>),                  \

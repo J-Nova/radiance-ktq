@@ -675,7 +675,9 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
 
     const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
     constexpr unsigned lds = 32u * 64u * (unsigned)sizeof(float);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const long long grid_blocks = (long long)grid.x * (long long)grid.y;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(s.M) &&
+                       grid_blocks <= 128LL;
     const bool alq = (s.qr % 8) == 0 && r4d_aligned(s.q, 16);
     if (alq)
         return R4D_CH_EMIT(chain, stream, (ds41_index_score_fp8_fast_kernel<true, CH>),
@@ -735,11 +737,15 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
     for (int sh = 0; sh < 31; ++sh)
         if ((1LL << sh) == (long long)t.block) t.bshift = sh;
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool want_chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(t.M);
+    /* Each topk block uses 1024 threads (1 full WGP on gfx1201). Only chain when total blocks
+     * across active stages fit in <= 16 WGPs (<= 50% of a 32-WGP card) so stage 2 never starves
+     * stage 1 or a wide preceding index_score launch. */
+    const bool chain_1s = want_chain && t.M <= 16;
     const bool reg = t.C > 2048 && t.C <= 16 * kSpChunk;
     if (reg && t.C <= kSpChunk) {
         SpSplitArgs sp{ t, nullptr, nullptr, 1, kSpChunk };
-        return R4D_CH_EMIT(chain, stream, (ds41_topk_select_512_kernel<1024, 4, 0, CH>),
+        return R4D_CH_EMIT(chain_1s, stream, (ds41_topk_select_512_kernel<1024, 4, 0, CH>),
                            dim3(1, (unsigned)t.M), dim3(1024), 0, sp);
     }
 
@@ -751,22 +757,23 @@ extern "C" int r4d_rad_ds41_index_topk_512(const RadArgs* a, RadStream stream) {
         sp.nch   = (t.C + kSpChunk - 1) / kSpChunk;
         sp.cand  = (unsigned long long*)a->scratch;
         sp.cnt   = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
+        const bool chain_2s = want_chain && ((long long)(sp.nch + 1) * (long long)t.M <= 16LL);
         if (reg) {
             const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2(1u, (unsigned)t.M);
-            const int rc = R4D_CH_EMIT(chain, stream, (ds41_topk_select_512_kernel<1024, 4, 1, CH>),
+            const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 1, CH>),
                                        g1, dim3(1024), 0, sp);
             if (rc != RAD_OK) return rc;
-            return R4D_CH_EMIT(chain, stream, (ds41_topk_select_512_kernel<1024, 4, 2, CH>),
+            return R4D_CH_EMIT(chain_2s, stream, (ds41_topk_select_512_kernel<1024, 4, 2, CH>),
                                g2, dim3(1024), 0, sp);
         }
         const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2((unsigned)t.M);
-        const int rc = R4D_CH_EMIT(chain, stream, (ds41_topk_split1_kernel<CH>),
+        const int rc = R4D_CH_EMIT(chain_2s, stream, (ds41_topk_split1_kernel<CH>),
                                    g1, dim3(kSpSelThr), 0, sp);
         if (rc != RAD_OK) return rc;
-        return R4D_CH_EMIT(chain, stream, (ds41_topk_split2_kernel<CH>),
+        return R4D_CH_EMIT(chain_2s, stream, (ds41_topk_split2_kernel<CH>),
                            g2, dim3(kSpSelThr), 0, sp);
     }
 
-    return R4D_CH_EMIT(chain, stream, (ds41_topk_single_kernel<CH>),
+    return R4D_CH_EMIT(chain_1s, stream, (ds41_topk_single_kernel<CH>),
                        dim3((unsigned)t.M), dim3(kSpSelThr), 0, t);
 }

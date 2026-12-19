@@ -442,7 +442,7 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     m.parts    = (int)parts;
     m.ag32     = agrp == 32 ? 1 : 0;
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T / tk);
     const void* w1p = (ne > 1 && w[1]) ? w[1]->data : nullptr;
     const void* s1p = (ne > 1 && sc[1]) ? sc[1]->data : nullptr;
 
@@ -489,7 +489,9 @@ extern "C" int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream
         return R4D_NO(RAD_E_SHAPE);
 
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    /* Keep chained SwiGLU+FP8 to decode/verify grids (<= 128 blocks, <= 50% of 32-WGP gfx1201) so
+     * 16384-block prefill grids never starve the preceding MoE gate_up GEMM. */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (long long)gu->shape[0] <= 128LL;
     return R4D_CH_EMIT(chain, stream, (ds41_swiglu_clamped_quant_kernel<CH>),
                        dim3((unsigned)gu->shape[0]), dim3(thr), 0,
                        (const uint16_t*)gu->data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,

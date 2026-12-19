@@ -347,7 +347,7 @@ extern "C" int r4d_rad_ds41_rmsnorm_rope_rt_kv_store(const RadArgs* a, RadStream
 
     const int thr = r4d_act_threads((int)M, (int)n);
     const uint32_t lds_bytes = (uint32_t)((size_t)n * sizeof(uint16_t));
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 
 #define DS41_KVF_GO(WF, T)                                                                         \
     return R4D_CH_EMIT(chain, stream, (norm_rope_rt_store_kernel<WF, T, CH>),                      \

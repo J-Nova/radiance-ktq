@@ -534,6 +534,7 @@ static const RadKernelInfo kRows[] = {
 
 static const int kNumRows = (int)(sizeof(kRows) / sizeof(kRows[0]));
 static const int kNumCollectiveRows = 14; /* rows 0..13 are 8-rank collectives */
+static const int kNumChainedRows    = 22; /* rows 22..23 are prefill-only (M >= 64), stay plain */
 
 const void** r4d_ds41_dispatch_log = nullptr;
 int          r4d_ds41_dispatch_cap = 0;
@@ -613,7 +614,7 @@ extern "C" int rad_kernel_concurrent(int i) {
 }
 
 extern "C" int rad_kernel_chain(int i) {
-    if (i < 0 || i >= kNumRows) return 0;
+    if (i < 0 || i >= kNumChainedRows) return 0;
     if (const char* skip = std::getenv("RADIANCE_R4D_CHAIN_SKIP")) {
         const char* name = kRows[i].name;
         const size_t n = std::strlen(name);

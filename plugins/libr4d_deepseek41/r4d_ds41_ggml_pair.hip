@@ -217,7 +217,7 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
     const int nb_tiles = (int)(N2 / 16);
     const dim3 grid((unsigned)(na_tiles + nb_tiles), (unsigned)((M + 15) / 16));
     const dim3 block(kPairWaves * 32);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
 
 #define DS41_Q8P_GO(MR)                                                                            \
     return R4D_CH_EMIT(chain, stream, (q8w_pair_kernel<MR, CH>), grid, block, 0,                   \

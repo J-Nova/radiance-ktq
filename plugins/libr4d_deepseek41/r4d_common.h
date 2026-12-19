@@ -148,3 +148,10 @@ __host__ __device__ __forceinline__ uint32_t r4d_cliff_rows(uint32_t rows, uint3
     }
     return rows;
 }
+
+/* Chained launches only at decode/verify heights (matching stock libr4d/r4d_chain.h and
+ * kernelcommon/rad_ar_entry.h) so spinning r4d_chain_wait blocks cannot starve a wide prefill
+ * predecessor of WGP slots on gfx12xx. */
+constexpr long long kR4dChainMaxRows    = 32;
+constexpr long long kR4dArChainMaxElems = 64LL * 8192LL;
+inline bool r4d_chain_rows_ok(long long rows) { return rows <= kR4dChainMaxRows; }

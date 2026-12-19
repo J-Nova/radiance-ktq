@@ -1168,7 +1168,9 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
     if (numel <= 0 || r4d_numel(ty) < numel) return R4D_NO(RAD_E_SHAPE);
     const long long total_bytes = numel * (long long)esize;
     const long long hops = r4d_geti_or(a, "hops", 0);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool single_win = total_bytes <= in->slot_bytes;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && single_win &&
+                       numel <= kR4dArChainMaxElems;
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain(numel), acq = 0, pub = 1;
     const int max_blk = ds41_ar8_max_blocks();
@@ -1237,10 +1239,13 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  n16 >= kWs && (2L * sh_max <= in->slot16);
         int rc = RAD_OK;
         if (use_twoshot) {
+            /* Keep 8-rank two-shot at <= 8 blocks (matching stock rad_ar_entry.h) so every
+             * 1024-thread workgroup fits concurrently on 32-WGP gfx1201 with zero co-residency
+             * deadlock risk and minimal PCIe flag rounds. */
             int nb = (int)(chunk_bytes / 16384LL);
             if (nb < 4) nb = 4;
             if (nb > sh_max) nb = sh_max;
-            if (in->host && nb > 8) nb = 8;
+            if (nb > 8) nb = 8;
             if (nb > max_blk) nb = max_blk;
             const int pieces = (chunk_bytes >= 262144LL && (sh_max / nb) >= 16) ? 4
                              : (chunk_bytes >= 65536LL  && (sh_max / nb) >= 8)  ? 2 : 1;
@@ -1342,7 +1347,9 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
     }
 
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool single_win = nbytes <= in->slot_bytes;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && single_win &&
+                       numel <= kR4dArChainMaxElems;
     const int drain = ds41_ar8_drain(numel), acq = 0, pub = 1;
     const int max_blk = ds41_ar8_max_blocks();
     const bool use_vec16 =
@@ -1553,7 +1560,7 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain((long long)M * (long long)n);
     const uint32_t ar_ctrl = ds41_pack_ar_ctrl((int)hc, in->rank, drain, 0, 1);
@@ -1716,7 +1723,7 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain((long long)M * (long long)n);
     const uint32_t ar_ctrl = ds41_pack_ar_ctrl((int)hc, in->rank, drain, 0, 1);
