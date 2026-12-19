@@ -37,7 +37,7 @@ models:
     vision-tower-placement: vram
     num-speculative-tokens: 5
     dspark-walk: on
-    checkpoint-draft-window: on
+    checkpoint-draft-window: true
     max-model-len: 262144
     max-num-seqs: 8
     max-num-batched-tokens: 4096
