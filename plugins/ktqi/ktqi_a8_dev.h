@@ -54,7 +54,7 @@ typedef struct KtqiAqArgs {
     const void*  g;          /* pre rmsnorm: the gain, f32 (g_f32) | bf16 [K] */
     void*        h;          /* optional: bf16 [M][h_pitch], the pre stage's value */
     int64_t      x_pitch, out_ld, x2_pitch, h_pitch;
-    float        eps, wadd, limit;
+    float        eps, wadd, limit, post_eps;
     int32_t      M, K, planes, x_bf16, pre, g_f32;
     int32_t      form;       /* KTQI_AQ_FORM_* (ktqi_abi.h): int8 planes, or xb (the mad GEMV's rows; version 4) */
     int32_t      chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */

@@ -638,6 +638,7 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
         q.g_f32 = gn->dtype == RAD_F32;
         q.eps = (float)rad_param_getf(a->p, a->n_p, "eps", 1e-6);
         q.wadd = (float)rad_param_getf(a->p, a->n_p, "wadd", 0.0);
+        q.post_eps = q.eps;
     }
     if (pre == KTQI_AQ_PRE_SWIGLU_CLAMPED) {
         const double lim = rad_param_getf(a->p, a->n_p, "limit", 20.0);
@@ -667,8 +668,12 @@ int ktqi_aq_launch(const RadArgs* a, RadStream s) {
         if (ktqi_aq_post(a->p, a->n_p)) {
             if (!wp || !wp->data || (wp->dtype != RAD_F32 && wp->dtype != RAD_BF16)) return RAD_E_INVAL;
             if (rad_tensor_numel(wp) != K) return RAD_E_SHAPE;
+            const double pe = rad_param_getf(a->p, a->n_p, "post_eps", (double)q.eps);
+            const float fpe = (float)pe;
+            if (!isfinite(pe) || !isfinite(fpe) || fpe <= 0.0f) return RAD_E_SHAPE;
             q.gp = wp->data;
             q.gp_f32 = wp->dtype == RAD_F32;
+            q.post_eps = fpe;
         }
         if (ktqi_aq_scale(a->p, a->n_p)) {
             if (!sc || !sc->data || (sc->dtype != RAD_F32 && sc->dtype != RAD_BF16)) return RAD_E_INVAL;
