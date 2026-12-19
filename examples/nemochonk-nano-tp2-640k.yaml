@@ -30,13 +30,14 @@
 #   - Host RAM total RSS: ~11.2 GiB (~9.2 GiB pinned for 2x 3.86 GiB embed + vision + staging)
 #
 # Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat):
-#   - Combined b=1 decode: 203.2 tok/s (JSON 236.5, File Edit 232.3, Math 224.9, Summ 219.8, Code 205.1)
-#   - Update p50 / p99: 12.3 ms / 14.4 ms, TTFT p50: 57 ms
-#   - Concurrency c=1..8 (48/48 OK): c=1 195.6 (213.2 per-req) | c=2 308.9 | c=4 434.6 | c=8 600.2 tok/s
-#   - Cold-cache prefill: 7,950 (2K) / 8,702 (8K) / 8,513 (16K) / 8,244 (32K) / 7,735 (64K) tok/s
-#   - Standardized ladder: 8,811 (4K) / 8,770 (8K) / 8,484 (16K) / 7,997 (32K) / 7,047 (64K) / 5,501 (128K)
-#   - Non-repetitive needles: 183.8K hit in 35.8s (5,134 eff tok/s), 533.5K hit in 197.6s (2,700 eff tok/s)
-#   - KLD eval160_v2 (256,252 tok, fp8 KV): mean 0.025341, median 0.002387, Top-1 95.77%, PPL 5.1068
+#   - Combined b=1 decode: 235.3 tok/s (JSON 273.9, File Edit 264.5, Math 260.5, Summ 255.1, Code 239.1)
+#   - Update p50 / p99: 10.6 ms / 13.0 ms, TTFT p50: 54 ms
+#   - Concurrency c=1..8 (48/48 OK): c=1 223.9 (248.0 per-req) | c=2 332.1 | c=4 463.3 | c=8 621.2 tok/s
+#   - Cold-cache prefill: 8,296 (2K) / 8,889 (8K) / 8,684 (16K) / 8,388 (32K) / 7,862 (64K) tok/s
+#   - Standardized ladder: 8,525 (2K) / 9,101 (4K) / 9,035 (8K) / 8,715 (16K) / 8,195 (32K) / 7,185 (64K) / 5,571 (128K)
+#   - Non-repetitive needles: 155.4K hit in 27.8s (5,596 eff tok/s), 533.5K hit in 187.9s (2,839 eff tok/s)
+#   - KLD eval160_v2 (256,252 tok, fp8 KV): batch=4096 mean 0.025875 (med 0.002388, Top-1 95.75%, PPL 5.1021);
+#     batch=16 decode path mean 0.025767 (med 0.002377, Top-1 95.78%, PPL 5.0841)
 
 server:
   host: "127.0.0.1"
