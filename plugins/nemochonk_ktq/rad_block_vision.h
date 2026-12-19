@@ -3,39 +3,24 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5) and arch/nemotron35_embed/pixtral.h.
-/* rad_block_vision.h -- NemoChonk's Pixtral vision tower and projector, Mistral-native names, BF16.
+/* rad_block_vision.h: NemoChonk Pixtral vision tower and patch-merge projector in BF16.
  *
- * The math is nemochonk-ref spec mtp_vision_io.md sec.2 (vLLM's pixtral.py, the ML5/Pixtral path); the
- * structure is arch/nemotron35_embed/pixtral.h's (radiance_map.md gap 13), re-spelt for the
- * consolidated checkpoint:
+ * Encoder pipeline:
+ *   x = patches @ patch_conv^T                         [N, 3*14*14] -> [N, 2048], no bias
+ *   x = RMSNorm(x; ln_pre, 1e-5)
+ *   30x transformer layers: bidirectional 16-head x 128 attention with 2D RoPE + SiLU FFN
+ *   z = RMSNorm(x; pre_mm_projector_norm, text rms_norm_eps)
+ *   c = pixtral_merge(z)                               2x2 spatial blocks, (channel, dy, dx)
+ *   M = patch_merger.merging_layer @ c                 8192 -> 2048, no bias
+ *   E = w_out @ gelu(w_in @ M)                         2048 -> 3072 -> 3072, no bias
  *
- *   x   = patches @ patch_conv^T                         [N, 3*14*14] -> [N, 2048], no bias
- *   x   = RMSNorm(x; ln_pre, 1e-5)
- *   30 x  h = x + wo . attn(rope2d(wq . n), rope2d(wk . n), wv . n),  n = RMSNorm(x; attention_norm)
- *         x = h + w2 . (silu(w1 . m) * (w3 . m)),                      m = RMSNorm(h; ffn_norm)
- *   z   = RMSNorm(x; pre_mm_projector_norm, text rms_norm_eps)
- *   c   = pixtral_merge(z)                               each 2 x 2 block, (channel, dy, dx) columns
- *   M   = patch_merger.merging_layer . c                 8192 -> 2048, no bias
- *   E   = w_out . gelu_tanh(w_in . M)                    2048 -> 3072 -> 3072, no bias
+ * Rotary pairing:
+ *   Mistral checkpoints pair adjacent head dims (2i, 2i+1), while `pixtral_rope` uses
+ *   rotate-half pairing (i, i + head_dim/2). `qkv_map` permutes q and k rows at convert time
+ *   so every dot product matches while leaving v unchanged.
  *
- * Attention is bidirectional within one image, 16 heads x 128, scale 1/sqrt(128).
- *
- * THE ROTARY'S PAIRS. Mistral's consolidated wq/wk pair adjacent head dimensions (2i, 2i + 1) and
- * turn pair i by angle[i]: i < 32 by the patch row at theta^(-4i/128), i >= 32 by the column at
- * theta^(-(4(i-32)+2)/128) (pix:964-1020). The `pixtral_rope` op is Transformers' rotate-half form:
- * it pairs (i, i + 64) at exactly those angles. So q's and k's rows are permuted within each head
- * at convert time -- dimension 2i goes to i, 2i + 1 to i + 64 -- one RAD_MAP_ROWS piece a row (the
- * permutation HF's convert_pixtral script applies). Applied to both q and k it leaves every q . k
- * unchanged; v is stored as is. The rotation itself rounds as the op does (bf16 cos/sin and
- * products, Transformers' arithmetic) rather than vLLM's single fp32 rounding; that is within bf16
- * noise and is what tests/mistrallarge5_vision_test.cpp measures against the fp32 reference.
- *
- * WHAT IT READS FROM THE METADATA. params.json's `vision_encoder` block, flattened by
- * meta_from_params_json (core/format/checkpoint.cpp): hidden_size, num_hidden_layers,
- * num_attention_heads, intermediate_size, patch_size, image_size, num_channels, rope_theta,
- * spatial_merge_size, mm_projector_id, add_pre_mm_projector_layer_norm, adapter_bias and
- * projector_gelu_tanh_approximate. The SiLU FFN, no biases and RMSNorm are the Pixtral encoder's
- * fixed form (pix:1078-1210); anything else the block refuses by name. */
+ * Metadata:
+ *   Reads flattened `vision_encoder.*` keys and refuses unsupported projector or norm variants. */
 #pragma once
 #include <arch/rad_arch.h>
 

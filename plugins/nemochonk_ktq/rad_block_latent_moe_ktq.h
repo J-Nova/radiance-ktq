@@ -2,88 +2,21 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for hybrid KTQ-v1 + MXFP4 MoE.
-/* rad_block_latent_moe.h -- NemoChonk-Nano's feed-forward sublayers: the latent shortcut MoE (`E`)
- * and the dense clamped-relu^2 FFN (`-`). The arch plugin (mistrallarge5.cpp) owns the wide residual
- * around them: it writes the two normed inputs and consumes the update(s).
+/* rad_block_latent_moe_ktq.h: NemoChonk feed-forward blocks (shortcut latent MoE `E` and dense
+ * clamped-ReLU^2 FFN `-`). The architecture plugin owns the surrounding wide-residual ports.
  *
- * Ground truth is nemochonk-ref's verified spec, moe.md (cited as sec.n below), which reads Mistral's
- * vLLM fork (`ML5/` = vllm/models/mistral/mistral_large5/nvidia/).
+ * Shortcut latent MoE (`NemoChonkMoe`):
+ *   - Router: BF16/F32 GEMM over `shortcut.x`, normalized sigmoid with score-space bias, top-k
+ *     renormalized unbiased weights scaled by `route_scale`.
+ *   - Routed arm: `routed_expert_down_proj` (hidden -> latent 768) -> grouped experts (`ktqi`,
+ *     OCP MXFP4, or BF16) with ungated clamped ReLU^2 -> latent all-reduce across TP ranks ->
+ *     `routed_expert_norm` -> `routed_expert_up_proj` (latent -> hidden).
+ *   - Shared arm: `shared_experts.w1` -> clamped ReLU^2 -> `shared_experts.w2` over `in`.
+ *   - Routed and shared outputs combine either locally (`Config::combine`) or inside WideWrite.
  *
- *   NemoChonkMoe (`E`, sec.4)
- *     shortcut.x -> gemm_nt_f32 (gate, BF16 -> F32) -> router_sigmoid_topk          -> ids, ew
- *                   (router_biases F32 for selection only, unbiased sigmoid weights renormalised,
- *                    x routed_scale 3.16; MoeQ's sigmoid router over Config::router_k, sec.4.2)
- *     shortcut   -> routed_expert_down_proj (hidden -> latent 768, BF16 linear, sec.6.3) -> lat.x
- *                -> quant_act_fp8 32/ue8m0 (MXFP8 activation, sec.4.3, sec.6.2)
- *                -> MoeQ: scatter, MXFP4 w1 (moe_gemm_q mxfp4a8, a_group 32), relu2_clamped
- *                   (c = 16, bf16-rounded clamp: the routed reference, sec.3), quant 32/ue8m0, MXFP4
- *                   w2, gather (weight after GEMM2, f32 sum, one bf16 rounding) into lat.x;
- *                   at world > 1 the all-reduce of that latent partial (MoeQ's own collective)
- *                -> rmsnorm (routed_expert_norm, eps 1e-5, over the latent)          -> ln
- *                -> routed_expert_up_proj (latent -> hidden, BF16 linear)            -> out
- *     in         -> shared_experts.w1 -> relu2_clamped (c = 16, f32, one rounding, sec.3/sec.4.4)
- *                -> shared_experts.w2                                                -> sout
- *     out += sout   (Config::combine; sec.4.5)
- *
- *   NemoChonkDense (`-`, sec.5)
- *     in -> ffn.ffn.w1 [12288, 3072] -> relu2_clamped (c = 16, f32) -> ffn.ffn.w2 -> out
- *
- * ============================== WHY THE REDUCTION SITS IN THE LATENT ==============================
- *
- * Nemotron-H's LatentMoe (arch/nemotronh) applies fc2 per rank to its partial latent sum and
- * all-reduces once over the hidden width. That is wrong here: routed_expert_norm is an RMSNorm
- * between the routed sum and the up projection, and a norm of a partial is not the partial of a
- * norm. The reference all-reduces the latent before the norm (ML5/moe.py:421-429), and so does this
- * block: the experts are expert-parallel (whole experts [expert_base, expert_base + n_expert) a
- * rank, the replicated router picking from all 512), MoeQ's gather writes the rank's partial latent
- * sum and its all-reduce (Config::no_reduce 0) sums it over the 768-wide row -- a quarter of the
- * hidden width. Everything after it (norm, up projection) and the whole trunk side (router,
- * down projection, shared expert, dense FFN) is replicated, so the block's output is whole on every
- * rank and the wide residual needs no collective. ERNIE-5.5's latent MoE (arch/ernie55) does the
- * same; this differs from it in the router (one sigmoid gate over a separate input), the ungated
- * clamped experts and a BF16 trunk.
- *
- * ============================== TWO INPUTS ==============================
- *
- * The router and the down projection read `shortcut`, the block-input streams read before the mixer
- * and normed by shortcut_moe_pre_norm; the shared expert reads `in`, the post-mixer FFN read normed
- * by ffn_norm (sec.4.1; ML5/moe.py:431-453 `router_input`/`down_proj_input` vs `ffn_input`). Both are
- * the caller's.
- *
- * ============================== PRECISION ==============================
- *
- * The routed experts stay byte-exact MXFP4 (E2M1 codes, an E8M0 per 32 of K, low nibble = even
- * element, sec.6.1) against per-32 E4M3 activations under E8M0 scales: the serving numerics of
- * ML5's SM100 kernel (sec.4.3), not training's (UNRESOLVED 5). Their activation pairs are declared at
- * an expert geometry with `w_bf16` off, whatever the trunk: a BF16 trunk still needs codes here.
- * The trunk linears are whatever the container holds (LinearQ): BF16 as stored for the native
- * recipe, where the reference serves an MXFP8 re-quantisation of them (sec.6.2, UNRESOLVED 2).
- *
- * Rounding choices (all rounding-level, recorded so a parity hunt knows where to look):
- *   - routing weight applied after GEMM2, as ML5 serves it; NS's training reference applies it
- *     before GEMM2 with a bf16 round (sec.4.3, UNRESOLVED 3);
- *   - router renormalisation adds 1e-20 to the sum (router_sigmoid_topk's); ML5 adds none (sec.7);
- *     a sum of ten sigmoids is never small enough for that to move a bit;
- *   - rmsnorm rounds once after the gain (the fused form); the native norm rounds before it
- *     (sec.3, UNRESOLVED 7);
- *   - the combine rounds routed + shared to bf16 (`add`, the torch fallback); the fused CUDA write
- *     keeps it f32 into the streams (sec.4.5). Config::combine 0 hands both to the caller instead.
- *
- * ============================== NAMES ==============================
- *
- *   checkpoint (`pre` = "layers.L", L the mixer's sublayer index, sec.2)
- *     pre.gate.weight [512, 3072] BF16           pre.router_biases [512] F32
- *     pre.routed_expert_down_proj.weight         pre.routed_expert_norm.weight
- *     pre.routed_expert_up_proj.weight           pre.experts.E.{w1,w2}.weight (+ .weight_scale)
- *     pre.shared_experts.{w1,w2}.weight          dense: pre.ffn.ffn.{w1,w2}.weight
- *   declared (`l` = the caller's layer number)
- *     blk.l.glm_router.{weight,correction}       blk.l.ffn_latent_in / ffn_latent_out
- *     blk.l.ffn_latent_norm.weight               blk.l.ffn_{gate_up,down}_exps.E (MoeQ's)
- *     blk.l.ffn_up_shexp / ffn_down_shexp        dense: blk.l.ffn_up / ffn_down
- *
- * What this header does not do: the wide-residual reads/writes, the MTP layer's use of it, and the
- * loader's import of `.weight_scale` (radiance_map.md sec.6 gap 4) -- the arch unit's and the
- * converter's. */
+ * Dense FFN (`NemoChonkDense`):
+ *   - `ffn.ffn.w1` -> clamped ReLU^2 (`limit = 16`, F32) -> `ffn.ffn.w2`.
+ */
 #ifndef RAD_BLOCK_NEMOCHONK_LATENT_MOE_KTQ_H
 #define RAD_BLOCK_NEMOCHONK_LATENT_MOE_KTQ_H
 
@@ -452,7 +385,7 @@ struct NemoChonkMoe {
         mc.probed_expert = c.expert_base;
     }
 
-    /* Reads layer `l`'s expert format: accepts KTQ-v1 (ktqi/exl3i), native MXFP4, or BF16. */
+    /* Probe layer `l`'s expert format: accepts KTQ-v1 (ktqi), native MXFP4, or BF16. */
     static int probe(RadBuilder* b, Names& nm, const Geom& g, int l, const NemoChonkFfnShape& s,
                      const Config& c, const char* pre, MoeQKTQ::Src* out) {
         if (!b || !pre || !out) return RAD_E_INVAL;

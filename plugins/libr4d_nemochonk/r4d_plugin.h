@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_plugin.h -- declarations shared between libr4d_nemochonk host and HIP units (ABI 52). */
+/* r4d_plugin.h: Shared declarations for libr4d_nemochonk host and HIP units (ABI 52). */
 #ifndef R4D_NEMOCHONK_PLUGIN_H
 #define R4D_NEMOCHONK_PLUGIN_H
 
@@ -9,7 +10,7 @@
 #include <stdint.h>
 
 enum {
-    /* Outranks stock libr4d R4D_PRIO_ONLY / attention rows cleanly when loaded. */
+    /* Priority outranks stock libr4d R4D_PRIO_ONLY and attention rows when loaded. */
     R4D_PRIO_NEMOCHONK = 250,
 };
 
@@ -17,14 +18,14 @@ enum {
 extern "C" {
 #endif
 
-/* Phase 3A: RDNA 4 prefill accelerators (M >= 65; M <= 64 stays on stock chained libr4d). */
+/* Prefill accelerators for M >= 65 (M <= 64 stays on stock chained libr4d). */
 int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_mqa_sparse_h256(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 3B: Level-2 chained NemoChonk fused decode/prefill kernels. */
+/* Level-2 chained NemoChonk fused decode and prefill kernels. */
 int r4d_rad_nemo_gdp_post_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_gdp_post_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
@@ -54,7 +55,7 @@ int  r4d_shape_nemo_ar_wres_write_readout_rmsnorm(const RadParam* p, int n_p, in
 int  r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 4 Wave 1: Chained SDSA Lightning Indexer fusions & exact short-context dense bypass. */
+/* Chained SDSA Lightning Indexer fusions and exact short-context dense bypass. */
 int  r4d_rad_nemo_sdsa_dense_slots(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_sdsa_dense_slots(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_sdsa_idx_k_store_gate(const RadArgs* a, RadStream s);
@@ -66,7 +67,7 @@ void r4d_rad_nemo_sdsa_dense_prep_fini(void* inst);
 int  r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 4 Wave 2: Persistent chained direct-dot MXFP4 MoE decode kernels. */
+/* Persistent chained direct-dot MXFP4 MoE decode kernels. */
 int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_moe_mxfp4_up_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s);
@@ -82,7 +83,7 @@ void r4d_rad_nemo_gdp_update_fini(void* inst);
 int  r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 3C: Chained layernorm (SDSA indexer) and MTP shortlist ID remap. */
+/* Chained LayerNorm (SDSA indexer) and MTP shortlist ID remap. */
 int  r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_layernorm_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
@@ -100,7 +101,7 @@ int  r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g(const RadParam* p, int n_p,
 int  r4d_rad_nemo_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 4 Wave 4c & Round 5: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
+/* Chained TP2 collective MTP AR and junction fusions (reuse NemoArInst). */
 int  r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -108,7 +109,7 @@ int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStrea
 int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Upstream StillDeadcode/radiance PR #1455 & #1456 ports (C_Tamas). */
+/* Upstream StillDeadcode/radiance PR #1455 and #1456 ports (C_Tamas). */
 int  r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream s);

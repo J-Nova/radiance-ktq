@@ -2,61 +2,19 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ and libr4d_nemochonk.
-/* rad_block_sdsa.h -- NemoChonk-Nano's sparse attention mixer (the `*` sublayers 5, 12, 21, 30, 39,
- * 48, 57, 64): a DSA lightning indexer that picks 2048 tokens per query row, and multi-query
- * attention over them with distinct K and V and no positions.
+/* rad_block_sdsa.h: NemoChonk-Nano sparse attention mixer (the `*` sublayers).
+ * Runs a NoPE DSA Lightning Indexer (4 heads x 128, top-2048 per query row) and multi-query
+ * attention (16 query heads, 1 replicated K/V head of dim 256, scale 1/16).
  *
- *   in (attention_norm output, bf16 plane + the trunk's codes)
- *     -> q|k|v LinearQ [16 x 256 | 256 | 256]          -> kv_store | kv_store_fp8ds (core cache)
- *     -> layernorm (q_input_norm, eps 1e-6) -> quant -> wq_b LinearQ [4 x 128]
- *        -> dsa_quant (per token, head)                                      indexer query
- *     -> wk|weights_proj bf16 LinearQ [128 | 4]
- *        -> layernorm (k_norm, eps 1e-6) -> dsa_quant -> dsa_index_store     indexer key
- *        -> cast to f32                                                      head weights
- *     -> dsa_token_score (heads 4, window 0) -> dsa_token_select (top 2048, window 0)
- *     -> mqa_attn_sparse (16 q heads, one K/V head of 256, scale 1/16) -> quant -> wo LinearQ
- *     -> [all_reduce]
+ * Pipeline:
+ *   in -> q|k|v LinearQ [16 x 256 | 256 | 256] -> kv_store or kv_store_fp8ds (core cache)
+ *      -> layernorm (q_input_norm, eps 1e-6) -> wq_b [4 x 128] -> dsa_quant (indexer query)
+ *      -> [wk; weights_proj] [128 | 4] -> layernorm (k_norm) -> dsa_quant -> dsa_index_store
+ *      -> dsa_token_score -> dsa_token_select (top 2048, or dense bypass when live_cols <= 2048)
+ *      -> mqa_attn_sparse -> wo LinearQ -> optional all_reduce
  *
- * The math is nemochonk-ref/spec/attention.md (sec. numbers below). Every reference choice this block
- * depends on:
- *
- *   - No RoPE anywhere: the core and the indexer are NoPE (sec.3; radiance_map gap 7). Position
- *     reaches the layer only through causality, which the selection carries: a row scores keys
- *     0..pos inclusive (dsa_token_score at window 0) and takes the top 2048 (dsa_token_select at
- *     window 0), so below 2049 keys every causal key is selected and the layer is dense causal
- *     attention (sec.4.4).
- *   - The indexer (sec.4.1): q from LayerNorm(x; q_input_norm) through wq_b; k and the 4 head weights
- *     from x itself (NOT the normed q input) through the merged [wk; weights_proj], both bf16
- *     (no qscale), k then LayerNorm(k_norm) in f32 rounded to bf16. The head weights are the
- *     bf16 GEMM output cast to f32 (sec.4.1 "w is BF16-rounded before use").
- *   - FP8 q and k at power-of-two scales with a zero amax floor (sec.4.2): dsa_quant, not dsa_query
- *     (which applies a Hadamard and floors at 1e-4).
- *   - The score sum_h w_h q_scale / sqrt(4 * 128) relu(q_fp8 * k_fp8 k_scale) is dsa_token_score's
- *     at heads 4: its built-in 1/sqrt(heads * n) is exactly the reference's 128^-0.5 * 4^-0.5
- *     (sec.4.2-4.3).
- *   - Every `*` layer runs its own indexer (`sharing` full on exactly these layers; sec.1). Nothing is
- *     shared between layers except the scratch buffers of the Wire.
- *   - The core cache is written before the attention reads it, the row's own token included
- *     (sec.3); likewise the indexer key before scoring (sec.6).
- *   - KV cache: bf16 [K | V] rows (kv_store at one KV head, 1 KiB a token), or the reference's
- *     528-byte FP8 row (sec.5.1; Config::fp8_kv), which is what the model is served with in vLLM:
- *     an fp8 cache attends to K and V rounded to E4M3 at a power-of-two scale per 128.
- *
- * Tensor parallel: the 16 query heads split over the ranks (16 % world == 0); the one K/V head and
- * the whole indexer are replicated on every rank, as the reference does (sec.3, sec.8), with both caches
- * replicated groups. wo is column-sharded and its output all-reduced unless the caller takes the
- * reduction (Config::reduce_out). Attention-zero ranks (Geom::attn_world < world) are refused.
- *
- * Not reproduced (UNRESOLVED or owned elsewhere):
- *   - The reference's MXFP8 trunk numerics (`qscale_weight`: wq/wk/wv/wo/wq_b re-quantised per
- *     1x32 at load, sec.2.1): these LinearQs read whatever the container stores. The checkpoint's
- *     weights are bf16 beside the scales (radiance_map sec.3.3), so a container that keeps them bf16
- *     runs the bf16 weights the scales were computed from.
- *   - The Triton kernel's 64-key online-softmax tiles: mqa_attn_sparse rounds p to bf16 against
- *     the row's global maximum (sec.7's stated reference form).
- *   - Top-k ties (sec.9): dsa_token_select keeps the lower token at an exact tie.
- *   - The MTP head's SDSA layer (mtp_vision_io.md) and KV streaming of the core cache.
- */
+ * Tensor parallelism splits the 16 query heads across ranks and replicates the single K/V head
+ * and the indexer caches on every rank. Core KV supports BF16 (1 KiB/token) or FP8 (528 B/token). */
 #ifndef RAD_BLOCK_NEMOCHONK_SDSA_H
 #define RAD_BLOCK_NEMOCHONK_SDSA_H
 
@@ -546,8 +504,8 @@ struct Sdsa {
                     RAD_ARCH_TRY(rad_op_reads(b, op_attn_oq, RAD_BUFS(w.cu_step, w.cu_part)));
             }
         }
-        /* Opt-in stock v2.11.0 prefill MQA with o_q/o_scale (RADIANCE_NEMO_SDSA_STOCK_PF=1),
-         * for A/B against OOT paired-row prefill MQA kernel (M >= 65, fp8_ds). */
+        /* Stock v2.11.0 prefill MQA with fused o_q/o_scale (default ON; set
+         * RADIANCE_NEMO_SDSA_STOCK_PF=0 to fall back to OOT paired-row prefill MQA). */
         if (want_sdsa_stock_pf()) {
             if (can_oq && T >= 65) {
                 op_attn_pf_oq = rw(b, RAD_OP_OPT(b, "mqa_attn_sparse",

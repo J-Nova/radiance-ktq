@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_ar_wres_write.hip -- TP2 exact-wire (wire=0) chained 100% lossless BF16 Wide-Residual
- * all-reduce + write fusion for NemoChonk (gfx1201):
- *   ar_wres_write: reduces partial `u` across 2 ranks (P2P word-handshake or host-mailbox),
- *   optionally adds replicated `u2` (for shortcut-MoE: `u` = sharded shared expert, `u2` =
- *   replicated routed expert), and updates all `streams` of `s` in place:
- *     uv = u2 ? rnd(reduce(u) + u2) : reduce(u)
- *     s[k] = rne(rnd(s[k] * gamma_k) + uv * beta_k)
+/* r4d_ar_wres_write.hip: Chained TP2 exact-wire BF16 collective fusions for NemoChonk (gfx1201).
  *
- * Preloads `s[0..streams-1]` and `u2` into registers BEFORE the PCIe P2P handshake so HBM read
- * latency hides completely behind the P2P round-trip (n = 3072 -> 384 16B words/row, 2 rows/block
- * at 768 threads -> only 2 PCIe handshakes at M=3 decode/verify!).
- * Replaces all 80 (all_reduce + wres_write) pairs per step with 1 chained op.
+ *   - ar_wres_write: adds optional partial `u2` locally in BF16, reduces across 2 ranks
+ *     (P2P word-handshake or host-mailbox), and updates all streams of `s` in place:
+ *       uv = reduce(u2 ? rnd(u + u2) : u)
+ *       s[k] = rne(rnd(s[k] * gamma_k) + uv * beta_k)
+ *   - ar_wres_write_read[_read2]_norm_had_quant_i8g and ar_wres_write_readout_rmsnorm:
+ *     add optional `u2` either before AR (`reduce_u2=1`) or after AR (`reduce_u2=0`), update `s`,
+ *     and emit the next block's 1- or 2-port activations or final readout from registers.
+ *   - ar_moe_gather_rmsnorm_had_quant_i8g and MTP AR junction kernels:
+ *     fuse TP2 all-reduce with latent MoE gather or MTP norm/quant steps.
+ *
+ * The P2P kernels preload `s` and `u2` into registers before the handshake to hide HBM latency.
  */
 
 #include <hip/hip_runtime.h>
@@ -353,9 +354,8 @@ __device__ __forceinline__ void apply_wres_word8(
     }
 }
 
-/* Fast P2P register-preloaded 2-rank AR + wres_write (n = 3072, wpr = 384, rpb = 2 rows/block):
- * 768 threads/block -> each thread owns 1 16B word; preloads u, u2, and s[0..ns-1] BEFORE
- * r4d_ar_word_handshake so all HBM read latency hides behind the PCIe P2P round-trip. */
+/* Register-preloaded 2-rank P2P AR and wres_write (n = 3072, wpr = 384, rpb = 2 rows/block).
+ * Each thread owns one 16B word and preloads u, u2, and s before the P2P handshake. */
 template <class CH>
 __global__ __launch_bounds__(kRegThreads)
 void ar_wres_write_2rank_reg_kernel(

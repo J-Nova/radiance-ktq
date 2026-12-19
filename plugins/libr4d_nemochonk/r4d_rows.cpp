@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
+/* r4d_rows.cpp: Op schemas, kernel rows, and ABI 52 exports for libr4d_nemochonk.
  *
- * Pure host C++ (no <hip/hip_runtime.h>). Declares exact stock ABI 52 schemas for overridden
- * stock ops (zero rad-schemas disagreements) plus OOT NemoChonk fused decode/prefill ops.
+ * Host C++ only (no HIP runtime header). Declares exact stock ABI 52 schemas for overridden
+ * stock ops and adds out-of-tree NemoChonk fused decode and prefill ops.
  */
 
 #include "r4d_plugin.h"
@@ -66,7 +67,7 @@ static const RadOperandSpec oMqaSparse[] = {
     { "out",    RAD_OPD_OUT, 0 },
 };
 
-/* Phase 3B fused NemoChonk schemas. */
+/* Out-of-tree fused NemoChonk op schemas. */
 static const RadParamSpec pGdpPostI8g[] = {
     P_INT("M"),
     P_INT("n"),
@@ -865,7 +866,7 @@ static const RadConstraint cRmsNormHq256[] = {
     C_IN("dtype", "bf16"),
 };
 
-/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..49] + host twins [50..64] = chained. */
+/* Indices [0..3] are prefill-only (chain=0); [4..49] and host twins [50..64] are chained. */
 constexpr int kFirstChainedIdx = 4;
 
 static const RadKernelInfo kKernels[] = {
@@ -988,7 +989,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_wres_read2_norm_had_quant_i8g, nullptr, nullptr, 0 },
     /* 13 */
     { "nemo_ar_wres_write_2rank_bf16", "ar_wres_write", "ar",
-      "TP2 exact-wire P2P all-reduce + optional replicated u2 + wide-residual write",
+      "TP2 exact-wire P2P all-reduce of u (after optional local bf16 add u2) + wide-residual write",
       "world_size=2, M <= 128, n % 8 == 0, streams 1..8, bf16",
       "Preloads S and u2 into registers before P2P handshake to hide HBM latency",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,

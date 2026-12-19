@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_upstream_tamas.hip -- Upstream decode/verify kernel ports from StillDeadcode/radiance:
- *   - PR #1455 (C_Tamas): verify_had_rows (wave-local Hadamard-128 INT8 quant, extended to g=256)
+/* r4d_upstream_tamas.hip: Upstream decode/verify kernel ports from StillDeadcode/radiance.
+ *   - PR #1455 (C_Tamas): verify_had_rows (wave-local Hadamard-128 INT8 quant, extended to g=256).
  *   - PR #1456 (C_Tamas): dsp8_merge (1-wave M=1 R=8 row_topk_merge) and proposal_wave
- *                         (parallelized M=1 mtp_couple_propose)
+ *     (parallelized M=1 mtp_couple_propose).
  */
 
 #include <hip/hip_runtime.h>

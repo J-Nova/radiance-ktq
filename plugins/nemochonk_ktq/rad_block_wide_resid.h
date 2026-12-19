@@ -2,39 +2,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for libr4d_nemochonk fused wide-resid.
-/* rad_block_wide_resid.h -- NemoChonk's wide ("shortcut") residual: three copies of the hidden
- * state in one packed row, read through learned per-stream gains and written back with retention
- * (nemochonk-ref spec/skeleton.md sec.3; vLLM's mistral_large5 wide_residual.py is the reference).
+/* rad_block_wide_resid.h: NemoChonk wide ("shortcut") residual ports.
  *
- *   state    S = [S_0 | S_1 | S_2]               [T, 3 n], stream k at columns [k n, (k+1) n),
- *                                                bf16 (the release sets no residual_in_fp32)
- *   enter    S_k = e                             the embedding copied into every stream (hc_enter)
- *   read     x = RMSNorm(sum_k sigmoid(r_k) S_k; g)        wres_read, then the port's norm
- *   write    S_k = (1 - m sigmoid(-rho_k)) S_k + 2 sigmoid(w_k) U      wres_write, in place
- *   readout  h = RMSNorm(sum_k sigmoid(r_out,k) S_k; norm)  the final read port and norm
+ * Stores three BF16 streams in one packed [T, 3 * n] row:
+ *   enter:   S_k = e                                        (hc_enter)
+ *   read:    x = RMSNorm(sum_k sigmoid(r_k) S_k; g)         (wres_read + norm, or fused i8g)
+ *   write:   S_k = (1 - m sigmoid(-rho_k)) S_k + 2 sigmoid(w_k) U   (in place)
+ *   readout: h = RMSNorm(sum_k sigmoid(r_out,k) S_k; norm)  (final read + model norm)
  *
- * The read gains are independent sigmoids (not a softmax, not normalised). Every coefficient is a
- * constant of the layer, so the ops take the logits as weights and compute the gains themselves
- * (libref/ref_wres.cpp holds the rounding rules). m is `max_forget` (0.1); U is the branch output,
- * the same for every stream.
- *
- * A port's norm is a separate op over the read's bf16 output, as in the reference (the read rounds
- * once, then the norm reads it); NormQuant also writes the codes the next linear reads when the
- * trunk is quantised. Every rank holds the whole stream and runs the ports redundantly: the branch
- * outputs a port writes are already summed over the ranks by the block that made them, so the
- * streams stay identical across ranks with no collective here.
- *
- * Who reads where (skeleton.md sec.3.5): a mixer reads through `attention_connection.reader` and
- * `attention_norm` and writes through `attention_connection.writer`; a dense FFN or the shortcut
- * MoE's shared expert reads through `ffn_connection.reader` and `ffn_norm` after the mixer's write;
- * the shortcut MoE's routed arm reads the BLOCK INPUT (before the mixer writes) through
- * `shortcut_moe_reader` and `shortcut_moe_pre_norm`, which has no write port of its own: the
- * routed and shared outputs are summed (in bf16) and written once through `ffn_connection.writer`
- * (wres_write's optional `u2`).
- *
- * Rounding against the reference's torch path: the norm here is Radiance's `rmsnorm` (one rounding
- * of x * rsqrt * g) where torch's RMSNorm rounds x * rsqrt to bf16 before the gain; a one-ulp class
- * difference. The ops follow the torch path elsewhere (ref_wres.cpp). */
+ * Every rank holds the full stream and runs reads redundantly because each block reduces its
+ * branch output before writing S. On TP2 decode/verify, WideWrite fuses all-reduce, optional
+ * branch2 combination, stream update, and the next block's 1- or 2-port read or final readout
+ * into one chained collective launch. */
 #ifndef RAD_NEMOCHONK_WIDE_RESID_H
 #define RAD_NEMOCHONK_WIDE_RESID_H
 
@@ -197,10 +176,11 @@ struct WideRead2 {
     }
 };
 
-/* One write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2).
+/* Write port with retention: S_k = gamma_k S_k + beta_k U, U = u (+ u2).
  * When `fuse_ar` is true at TP2, `branch` is this rank's partial sum and `branch2` (optional) is
- * already replicated across ranks: ar_wres_write reduces `branch` + adds `branch2` + writes S in
- * one chained launch up to ar_write_max_rows, falling back to all_reduce + wres_write on prefill. */
+ * either replicated (`reduce_u2 = false`) or partial (`reduce_u2 = true`). Standalone `ar_wres_write`
+ * adds partial `u2` locally before the all-reduce (stock v2.11.0 semantics), while fused
+ * `ar_wres_write_read*` and `ar_wres_write_readout_rmsnorm` handle both modes via `reduce_u2`. */
 struct WideWrite {
     struct Src {
         const char* write_logit     = nullptr;   /* `...writer.write_logit` [streams] */

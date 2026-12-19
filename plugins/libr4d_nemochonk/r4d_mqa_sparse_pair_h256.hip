@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_mqa_sparse_pair_h256.hip -- Zero-LDS multi-row lockstep-merge sparse MQA prefill kernel
- * for NemoChonk (mqa_attn_sparse, head_dim=256, block_size=16, kv_dtype=fp8_ds, M >= 65).
+/* r4d_mqa_sparse_pair_h256.hip: Multi-row lockstep-merge sparse MQA prefill kernel
+ * for NemoChonk (`nemo_mqa_attn_sparse`, head_dim=256, block_size=16, kv_dtype=fp8_ds, M >= 65).
  *
- * Key optimizations over stock libr4d/r4d_attn_mqa_sparse_h256.hip:
- *   1. ZERO LDS (0 bytes vs 24.9 KiB in stock) and ZERO __syncthreads() (0 vs 384/row in stock):
- *      each wave32 independently handles all 256 dims and 16 (query_row, head) pairs.
- *   2. 100% 16x16x16 WMMA fill on TP2 and TP4:
+ * Design highlights:
+ *   1. Per-wave LDS for Q (16 KiB/WG across 2 waves) and zero __syncthreads() calls.
+ *      Each wave32 independently handles all 256 dims and 16 (query_row, head) pairs.
+ *   2. Full 16x16x16 WMMA utilization across TP1, TP2, and TP4:
  *      - heads=8  (TP2): BQ=2 pairs 2 consecutive query rows x 8 heads = 16 Q rows/wave.
  *      - heads=4  (TP4): BQ=4 packs 4 consecutive query rows x 4 heads = 16 Q rows/wave.
  *      - heads=16 (TP1): BQ=1 packs 1 query row x 16 heads = 16 Q rows/wave.
- *   3. Inline wave32 register-cached symmetric lockstep slot merge (with 1-cycle fast path when
- *      16 consecutive slots match) deduplicates shared top-k slots across paired query rows with
- *      zero LDS and zero extra launches (~85-100% dedup on causal prefix and adjacent sparse rows).
+ *   3. Inline wave32 lockstep slot merge deduplicates shared top-k slots across paired query rows
+ *      in registers, with a fast path when 16 consecutive slots match.
  *   4. Hardware global_load_tr_b128 reads FP8 E4M3 V directly into transposed WMMA A-fragments
- *      in registers (zero LDS transpose, zero shuffles), with 0 VGPR spills and 0 scratch.
+ *      in registers with zero LDS transpose and zero VGPR spills.
  */
 
 #include <hip/hip_runtime.h>
@@ -476,7 +475,7 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
 }
 
 /* ============================================================================
- * Kernel 3: BQ=1 Single-Row Zero-LDS Sparse MQA Prefill (heads=16, TP1)
+ * Kernel 3: BQ=1 Single-Row Per-Wave-LDS Sparse MQA Prefill (heads=16, TP1)
  * ============================================================================ */
 __global__ __launch_bounds__(kWavesPerWg * 32)
 void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {

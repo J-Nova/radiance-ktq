@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_gemm_f32_wmma.hip -- RDNA4 (gfx1201) WMMA BF16/F32 -> F32 gemm_nt_f32 kernel for prefill (M >= 65).
+/* r4d_gemm_f32_wmma.hip: RDNA 4 (gfx1201) WMMA BF16/F32 -> F32 gemm_nt_f32 kernel for prefill.
  *
- * Computes Y[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16 or f32) using 64x64 double-buffered
- * LDS tiles and 4 waves of v_wmma_f32_16x16x16_bf16_w32_gfx12 (2x2 WMMA tiles per wave).
- *
- * For RAD_BF16 weights: exact BF16 product accumulation in IEEE-754 F32 (20 KiB LDS/WG).
- * For RAD_F32  weights (e.g. GlmRouter projection [512, 3072]): Ozaki 2-term BF16 split
- *   w = w_hi + w_lo (where w_hi = rne_bf16(w), w_lo = rne_bf16(w - w_hi)) gives ~15 bits of
- *   mantissa accuracy (100% exact when weights originated from BF16, <1e-5 rel err on arbitrary
- *   F32) at full RDNA4 WMMA throughput (~8x faster than stock scalar/SIMT F32-weight gemm_nt_f32).
+ * Computes Y[M, N] (f32) = A[M, K] (bf16) @ B[N, K]^T (bf16 or f32) for M >= 65 using 64x64
+ * double-buffered LDS tiles and 4 waves of v_wmma_f32_16x16x16_bf16_w32_gfx12.
+ * For RAD_BF16 weights, accumulates exact BF16 products in IEEE-754 F32 (20 KiB LDS/WG).
+ * For RAD_F32 weights, splits each weight into two BF16 terms (w = w_hi + w_lo, 30 KiB LDS/WG).
  */
 
 #include <hip/hip_runtime.h>

@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_moe_mxfp4_decode.hip -- Chained RDNA 4 persistent direct-dot MXFP4 MoE decode kernels
- * (gfx12xx, M <= 32, a_group = 32, OCP E2M1 weights + E8M0 scales x E4M3 activations + F32 scales):
+/* r4d_moe_mxfp4_decode.hip: Chained RDNA 4 persistent direct-dot MXFP4 MoE decode kernels
+ * (gfx12xx, M <= 32, a_group = 32, OCP E2M1 weights with E8M0 scales x E4M3 activations).
  *
  *   1. moe_mxfp4_up_relu2_fp8:
- *      Replaces quant_act_fp8(lat.x) + moe_gemm_q(up) + relu2_clamped_quant_fp8(egu -> eff)
- *      with ONE persistent chained launch (256 WGs for M <= 8, 128 WGs for M <= 16, 64 WGs for
- *      M <= 32 at K <= 768). Quantizes BF16 lat.x to exact per-32 UE8M0 E4M3 once into FP16 LDS
- *      (zero activation conversion in inner loop), unpacks E2M1 nibbles straight to FP16 via
- *      v_perm_b32, computes exact FP32 dots via v_dot2_f32_f16 (fdot2), and fuses clamped ReLU^2 +
- *      per-32 UE8M0 E4M3 output quant.
+ *      Fuses quant_act_fp8(lat.x), MXFP4 up GEMM, and relu2_clamped_quant_fp8 into one persistent
+ *      chained launch. Quantizes BF16 lat.x to per-32 UE8M0 E4M3 into LDS once, unpacks E2M1
+ *      nibbles to FP16 via v_perm_b32, computes FP32 dots via v_dot2_f32_f16, and fuses clamped
+ *      ReLU^2 with per-32 UE8M0 E4M3 output quantization.
  *
  *   2. moe_mxfp4_down_decode:
- *      Replaces unchained WMMA moe_gemm_q(down) at decode/verify heights (M <= 32, T <= 320) with
- *      ONE persistent chained 256-WG zero-LDS coalesced 32-lane/col direct-dot kernel (512-byte
- *      aligned HBM transactions per wave32, E2M1->FP16 v_perm_b32 + fdot2, rs+=2 specialized).
+ *      Computes the MXFP4 down projection at decode/verify heights (M <= 32, T <= 320) in one
+ *      persistent chained 256-WG zero-LDS kernel using coalesced 32-lane/column direct dots.
  */
 
 #include <hip/hip_runtime.h>

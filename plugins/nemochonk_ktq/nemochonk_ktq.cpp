@@ -2,68 +2,37 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ-v1 + MXFP4 + libr4d_nemochonk.
-/* mistrallarge5 -- Mistral Large 5: NemoChonk-Nano-95B-A7B-Preview (Mistral consolidated release:
- * params.json, consolidated-*.safetensors), the language model, text only. NemoChonk-Flash uses
- * the same architecture with other variant keys (read_shape refuses the ones not written yet).
+/* nemochonk_ktq.cpp: Mistral Large 5 (NemoChonk-Nano-95B-A7B-Preview) KTQ architecture plugin.
  *
- * The math is specified in nemochonk-ref/spec/ (skeleton.md for everything in this file; gdp.md,
- * attention.md and moe.md for the three blocks it calls). vLLM's mistral_large5 is the reference
- * implementation (skeleton.md sec.0).
+ * Schedule:
+ *   `hybrid_layer_pattern` has one character per sublayer (72 total): `M` (GDP linear attention),
+ *   `*` (sparse attention, SDSA), `-` (dense FFN), and `E` (shortcut MoE). Each block pairs one
+ *   mixer with the immediately following FFN symbol, if present (40 blocks: 4 M-, 8 M, 8 *E,
+ *   20 ME). Mixer tensors use the mixer sublayer index, dense FFN tensors use the `-` index, and
+ *   shortcut MoE tensors use their mixer's index.
  *
- * ============================== THE SCHEDULE ==============================
- *
- * `hybrid_layer_pattern` has one character a SUBLAYER (72): `M` a GDP linear-attention mixer, `*` a
- * sparse-attention (SDSA) mixer, `-` a dense FFN, `E` a shortcut MoE. A BLOCK is a mixer and the
- * FFN symbol right after it, if any (skeleton.md sec.2.1): 40 blocks, 4 `M-`, 8 `M`, 8 `*E`, 20 `ME`.
- * Checkpoint names use the sublayer index: a mixer's tensors sit under its own index, a dense
- * FFN's under the `-` index, and every MoE tensor of a `*E`/`ME` block under the MIXER's index
- * (the `E` index holds no tensors; skeleton.md sec.2.2, radiance_map.md sec.2.7).
- *
- * ============================== THE WIDE RESIDUAL ==============================
- *
- * Three streams in one [T, 3 x 3072] row (rad_block_wide_resid.h). The embedding enters every
- * stream; each block (skeleton.md sec.3.5):
- *
- *   M / *     x = norm(read(S))  ->  mixer  ->  write(S)
- *   M-        then  x = norm(read(S))  ->  dense FFN  ->  write(S)
- *   ME / *E   x_mix = norm(read(S)), x_route = norm(shortcut_read(S)), both of the block input;
+ * Wide residual:
+ *   Three streams live in one [T, 3 * 3072] buffer (rad_block_wide_resid.h). The embedding enters
+ *   every stream. Each block runs:
+ *     M / *   x = norm(read(S)) -> mixer -> write(S)
+ *     M-      then x = norm(read(S)) -> dense FFN -> write(S)
+ *     ME / *E x_mix = norm(read(S)), x_route = norm(shortcut_read(S)) from block input;
  *             mixer -> write(S); x_ffn = norm(read(S));
- *             U = routed(x_route) + shared(x_ffn)  ->  write(S)
+ *             U = routed(x_route) + shared(x_ffn) -> write(S)
+ *   The final readout, model norm, and untied head emit F32 logits from BF16 operands.
  *
- * and the final read, the model norm and the untied head close it (skeleton.md sec.3.6, fp32 logits
- * from bf16 operands). Every read and norm runs redundantly on every rank: the branch outputs are
- * all-reduced by their blocks, so the streams stay identical with no collective of their own.
+ * Blocks and towers:
+ *   - GDP linear attention: rad_block_gdp.h (GdpQ) with anchor-form speculative decode support.
+ *   - Sparse attention: rad_block_sdsa.h (Sdsa) with BF16 or FP8 core KV cache.
+ *   - Shortcut latent MoE and dense FFN: rad_block_latent_moe_ktq.h (NemoChonkMoe, NemoChonkDense).
+ *   - Serial and coupled MTP draft head: rad_block_ml5_mtp.h (Ml5Mtp) at layer index n_sub (72).
+ *   - Pixtral BF16 vision tower: rad_block_vision.h (PixtralNative, ImageRows).
  *
- * ============================== WHAT IS HERE AND WHAT IS NOT ==============================
- *
- * This file: the schedule, the metadata contract and its refusals, the wide residual's wiring, the
- * embedding, the head, and the checkpoint name map for all of them. The blocks are the GDP mixer
- * (rad_block_gdp.h, GdpQ), the sparse attention (rad_block_sdsa.h, Sdsa), the shortcut latent MoE
- * (rad_block_latent_moe.h, NemoChonkMoe) and the replicated clamped-relu^2 FFN (NemoChonkDense).
- * The MTP head (`mtp_*`, `mtp_layers.0.*`; mtp_vision_io.md sec.1) is a serial drafter
- * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
- * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares
- * at max_spec 4 and so keeps the head's tensors. Speculative decoding is not served yet
- * (rad_block_gdp.h). The Pixtral tower (`vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger`,
- * `vision_language_adapter`; rad_block_vision.h, PixtralNative) is declared when the deployment
- * gives the encoder a pass (RadBuildCtx::max_enc_patches) and the checkpoint carries it: its rows
- * replace the [IMG] placeholders' embeddings before the embedding's reduce (mtp_vision_io.md sec.2.5;
- * [IMG_BREAK]/[IMG_END] keep their text embeddings). The MTP head scatters the same rows into its
- * own embedding (ImageRows).
- *
- * ============================== THE METADATA CONTRACT ==============================
- *
- * There is no params.json reader in the core (radiance_map.md sec.3.2), so the container's metadata
- * comes from a synthetic config.json: HF-style keys for RadModelMeta's typed fields
- * (num_hidden_layers 72 = the pattern's length, hidden_size, num_attention_heads 16,
- * num_key_value_heads 1, head_dim 256, intermediate_size 12288 (the dense FFN), vocab_size,
- * rms_norm_eps 1e-5, rope_theta) and params.json's own blocks, flattened by dotted path under
- * their params.json names: `hybrid_layer_pattern`, `gdp.*`, `dsa.*`, `moe.*`,
- * `residual.wide_residual.*`, `ffn_type`, `squared_relu_tanh_clamp_scale`, `tied_embeddings`,
- * `softmax_tanh_gating`, ... (read_shape lists every one it reads). The arch id comes from the
- * checkpoint reader (core/format/checkpoint.cpp): `mistrallarge5` for both the params.json form and
- * an HF config whose architectures name MistralLarge5ForCausalLM. Booleans flatten to 1/0 and JSON
- * nulls are absent (core/format/checkpoint.cpp). */
+ * Metadata contract:
+ *   Reads standard HF fields from RadModelMeta plus flattened params.json keys
+ *   (`hybrid_layer_pattern`, `gdp.*`, `dsa.*`, `moe.*`, `residual.wide_residual.*`, `ffn_type`,
+ *   `squared_relu_tanh_clamp_scale`, `tied_embeddings`, `softmax_tanh_gating`, `mtp.*`,
+ *   `vision_encoder.*`). Refuses unsupported variant keys explicitly in read_shape(). */
 #include <arch/rad_linear.h>
 
 #include "rad_block_wide_resid.h"
@@ -116,10 +85,7 @@ static bool has(const RadModelMeta* m, const char* k) { return rad_meta_gets(m, 
 static bool is(const RadModelMeta* m, const char* k, const char* v) {
     return !std::strcmp(gets(m, k), v);
 }
-/* Any key under `k.`: the checkpoint reader (core/format/checkpoint.cpp flatten_json) turns a
- * JSON object into its dotted children and never stores the bare key, so a setting Mistral gives
- * as an object (yarn, llama_4_scaling, kv_sharing -- vllm-fork transformers_utils/configs/
- * mistral.py) is visible only through them. A JSON null is not stored at all. */
+/* Check whether metadata carries any flattened dotted child under `k.`. */
 static bool has_child(const RadModelMeta* m, const char* k) {
     const size_t n = std::strlen(k);
     for (int i = 0; i < m->n_kv; ++i) {
@@ -197,8 +163,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.moe.clamp = s.clamp;
     s.moe.eps = meta->rms_eps;
 
-    /* dsa.sharing: one entry a sublayer, `full` exactly at the `*` sublayers (each SDSA layer has
-     * its own indexer, skeleton.md sec.2.3). Absent is the same reading. */
+    /* dsa.sharing: one entry per sublayer, `full` at every `*` sublayer (each SDSA layer owns
+     * its own indexer) and `off` elsewhere; an absent key means the same. */
     bool sharing_ok = true;
     {
         int64_t i = 0;
@@ -299,10 +265,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     return RAD_OK;
 }
 
-/* The MTP head this plugin serves (mtp_vision_io.md sec.1.1): one layer, megatron input norms, a
- * NoPE sparse-attention mixer with its own indexer at the trunk's geometry, and a shortcut MoE at
- * the trunk's MoE geometry (the draft config inherits every other key from the text config). A
- * missing `mtp.*` key reads as the release's value; a stated different one is refused by name. */
+/* Check that the checkpoint's MTP config matches the supported single-layer sequential head. */
 static int check_mtp(const RadModelMeta* m) {
     auto str_is = [&](const char* k, const char* v) { return !has(m, k) || is(m, k, v); };
     auto int_is = [&](const char* k, int64_t v) { return !has(m, k) || rad_meta_geti(m, k, v) == v; };
@@ -418,10 +381,8 @@ static bool linear_needs_bf16_x(RadBuilder* b, const LinearQ& lin, const ActQ& a
     return !(linear_is_w8h(e) || linear_is_wnh(e));
 }
 
-/* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
- * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
- * recipe). Anything else is refused: the release's MXFP8 pairs are not served (radiance_map.md
- * sec.3.3), and block fp8 has no recipe here. */
+/* Probe the trunk format from the first dense FFN w2 (plain BF16 or rotated int8),
+ * then probe the first GDP output and MoE fc2 projections for per-linear scale groups. */
 static int probe_trunk(RadBuilder* b, Model& m) {
     bool found_dense = false;
     for (Layer& lay : m.layers) {
@@ -594,8 +555,7 @@ static int buffers(RadBuilder* b, Model& m) {
     return RAD_OK;
 }
 
-/* A connection's checkpoint names (skeleton.md sec.7.2): `layers.<i>.<conn>.reader.read_logit`,
- * `.writer.write_logit`, `.writer.discount.retention_logit`. */
+/* Build checkpoint names for a wide-residual read port and its RMSNorm gain. */
 static WideRead::Src read_src(Names& nm, int i, const char* conn, const char* norm) {
     WideRead::Src r;
     r.logit = nm.ckpt("layers.%d.%s.reader.read_logit", i, conn);
@@ -760,8 +720,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(buffers(b, m));
     if (s.n_gdp) RAD_ARCH_TRY(declare_gdp_groups(b, m));
 
-    /* The embedding, vocab-split with an exact reduce (each token's row comes from one rank), then
-     * copied into every stream (skeleton.md sec.3.2: no scaling, no per-stream embedding). */
+    /* Register token embedding (vocab-split with exact reduce) and untied output head. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("tok_embeddings.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("output.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
@@ -981,8 +940,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
-     * (skeleton.md sec.3.6: the reference's torch.mm with out_dtype float32). */
+    /* Final readout port, model norm, and untied head emitting F32 logits from BF16 inputs. */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
     m.gather = rw(b,
@@ -1070,8 +1028,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
-        /* Both reads of a shortcut block see the block input (skeleton.md sec.3.5).
-         * Skipped when the preceding WideWrite already fused them into its TP2 collective. */
+        /* Both reads of a shortcut block read the block input before the mixer writes S.
+         * Skip them when the preceding WideWrite fused them into its TP2 collective. */
         if (T > l.mix_read_fused_rows) {
             if (l.read2.op) {
                 l.read2.step(c, T);
@@ -1124,7 +1082,7 @@ RAD_ARCH_PROBE(nemochonk_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 /* The reply grammar: [THINK] reasoning and [TOOL_CALLS] calls (chat.h). */
 RAD_ARCH_CHAT_FORMAT(nemochonk_ktq)
-/* Claims KTQ/EXL3 containers for NemoChonk (mistrallarge5 arch_id), with BF16 or int8 trunk. */
+/* Claim KTQ (and legacy container tag) for NemoChonk (`mistrallarge5` arch_id). */
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     nemochonk_ktq,
     "nemochonk_ktq",

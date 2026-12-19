@@ -2,13 +2,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance kernels/libr4d/r4d_moe.hip, r4d_moe_sort.h, and r4d_ds41_elem.hip.
-// r4d_router_sigmoid_fused.hip -- level-2 chained fused sigmoid router for NemoChonk (gfx12xx):
-//   router_sigmoid_gemm_topk_scatter:
-//     BF16 router GEMM -> F32 logits -> sigmoid(logit) -> top-k by (sigmoid + bias) ->
-//     unbiased renormalised f32 weights * route_scale -> stable single-workgroup counting sort.
-//
-// Replaces gemm_nt_f32 + router_sigmoid_topk_scatter_f32 (2 launches -> 1 launch across all
-// 28 trunk + 2 MTP router invocations per decode/verify step, M <= 64, M * top_k <= 1024).
+// r4d_router_sigmoid_fused.hip: Level-2 chained fused sigmoid router for NemoChonk (gfx12xx).
+// Computes BF16/F32 router GEMM, sigmoid scores, bias-assisted top-k selection, renormalized
+// unbiased F32 weights scaled by route_scale, and stable counting scatter in one launch (M <= 64).
 
 #include <hip/hip_runtime.h>
 

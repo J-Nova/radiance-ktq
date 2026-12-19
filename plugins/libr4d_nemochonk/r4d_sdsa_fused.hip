@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_sdsa_fused.hip -- Chained RDNA 4 SDSA Lightning Indexer accelerators (gfx12xx):
+/* r4d_sdsa_fused.hip: Chained RDNA 4 SDSA Lightning Indexer accelerators (gfx12xx).
  *
  *   1. sdsa_dense_slots:
- *      Exact dense slot generator matching dsa_token_select (window=0) when all live causal keys
- *      fit inside topk (live_cols <= topk, i.e. context <= 2048). Eliminates q_input_norm,
- *      qin_quant, idx_wq_b, dsa_quant(iqq), gate cast, dsa_token_score, and dsa_token_select
- *      while kv_sdsa_index stays 100% populated for seamless long-context transitions (> 2048).
+ *      Generates dense causal slot lists matching dsa_token_select (window=0) when all live
+ *      causal keys fit inside topk (context <= 2048).
  *
  *   2. sdsa_idx_k_store_gate:
- *      Fuses k_norm (LayerNorm n=128) + dsa_quant (exact ceil_pow2 E4M3) + dsa_index_store
- *      (paged U8 KV scatter) + optional head-weight bf16->f32 cast into 1 wave32/row (zero LDS).
+ *      Fuses k_norm (LayerNorm n=128), exact ceil_pow2 E4M3 quantization, paged U8 KV store,
+ *      and optional BF16-to-F32 head-weight cast into one wave32 per row (zero LDS).
  *
  *   3. layernorm_had_quant_i8g:
- *      Single-pass register-cached LayerNorm(n=3072) + FWHT128 + symmetric int8 quant (g=128/256)
- *      for long-context SDSA q_input_norm (> 2048 tokens).
+ *      Runs single-pass register-cached LayerNorm(n=3072), FWHT128, and symmetric int8
+ *      quantization (group = 128 or 256) for long-context SDSA q_input_norm.
+ *
+ *   4. sdsa_dense_prep:
+ *      Fuses kv_store_fp8ds, idx_wkw[0..127] GEMM, k_norm/store, and sdsa_dense_slots into one
+ *      chained launch for M <= 64 short-context steps.
  */
 
 #include <hip/hip_runtime.h>
