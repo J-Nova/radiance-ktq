@@ -1,4 +1,4 @@
-# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 1x RDNA 4 (32 GiB) with Radiance v2.10.1.
+# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 1x RDNA 4 (32 GiB) with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp1.yaml
 #
