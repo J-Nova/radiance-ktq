@@ -615,6 +615,10 @@ int Source::read_stamp_cached(std::shared_ptr<const Json>* out_json, std::string
         if (errno == ENOENT) {
             stamp_valid_ = true;
             stamp_state_ = 0;
+            stamp_dev_ = 0;
+            stamp_ino_ = 0;
+            stamp_mtime_ns_ = 0;
+            stamp_size_ = -1;
             stamp_json_.reset();
             out_json->reset();
             return 0;
