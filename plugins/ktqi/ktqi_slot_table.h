@@ -125,7 +125,8 @@ struct KtqiSlotTable {
     /* Drop every entry whose key falls inside [base, base + bytes) and recycle its slot.
      * Contract: rad_plugin_freed() runs only after all GPU streams using [base, base + bytes)
      * have synchronized, so recycled counter blocks are idle and reset to zero. */
-    void freed(const void* base, int64_t bytes) {
+    template <class DropFn>
+    void freed_cb(const void* base, int64_t bytes, DropFn on_drop) {
         if (!base || bytes <= 0) return;
         const uintptr_t lo = (uintptr_t)base;
         const uintptr_t hi = lo + (uintptr_t)bytes;
@@ -141,6 +142,8 @@ struct KtqiSlotTable {
             const void* k = tab_[i].k.load(std::memory_order_relaxed);
             const uintptr_t ka = (uintptr_t)k;
             if (ka >= lo && ka < hi) {
+                on_drop(tab_[i].dev.load(std::memory_order_relaxed),
+                        tab_[i].slot.load(std::memory_order_relaxed));
                 dropped = true;
                 continue;
             }
@@ -178,6 +181,10 @@ struct KtqiSlotTable {
             ++n_;
         }
         gen_.fetch_add(1u, std::memory_order_release);
+    }
+
+    void freed(const void* base, int64_t bytes) {
+        freed_cb(base, bytes, [](int, int) {});
     }
 };
 

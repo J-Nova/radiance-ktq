@@ -593,13 +593,14 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
           st_row<kStH>((_Float16*)p.y + (size_t)row * p.y_pitch + n0, out_u);
       } else {  // EPI 2: y = bf16((had * 1/sqrt(128)) * svh)
         float r[8], sv[8];
-        if constexpr (EPIC && OPW % 2 == 0) {  // each pair of the wave's tiles from one pass (even o computes, odd o reuses)
-          if (o % 2 == 0) {
+        if constexpr (EPIC) {  // paired (even, odd) tile sums; even OPW reuses even o's pass for odd o
+          if (OPW % 2 != 0 || o % 2 == 0) {
+            const int t_even = (OPW % 2 == 0) ? t : (t & ~1);
 #pragma unroll
             for (int e = 0; e < 8; e++) { epc_e[e] = 0.f; epc_o[e] = 0.f; }
 #pragma unroll
             for (int t2 = 0; t2 < 8; t2++) {
-              const float sg = (__builtin_popcount(t & t2) & 1) ? -1.f : 1.f;
+              const float sg = (__builtin_popcount(t_even & t2) & 1) ? -1.f : 1.f;
               const v4f a = *(const v4f*)(xs + t2 * 256 + lane * 8);
               const v4f b = *(const v4f*)(xs + t2 * 256 + lane * 8 + 4);
               float* acc8 = (t2 & 1) ? epc_o : epc_e;
@@ -610,8 +611,9 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
               }
             }
           }
+          const bool odd_t = (OPW % 2 == 0) ? (o % 2 != 0) : ((t & 1) != 0);
 #pragma unroll
-          for (int e = 0; e < 8; e++) r[e] = o % 2 == 0 ? epc_e[e] + epc_o[e] : epc_e[e] - epc_o[e];
+          for (int e = 0; e < 8; e++) r[e] = odd_t ? epc_e[e] - epc_o[e] : epc_e[e] + epc_o[e];
         } else {
           had_tiles(xs, t, lane, r);
         }
@@ -659,18 +661,32 @@ static __device__ __forceinline__ void epilogue_block(const G& p, const Planes& 
             /* Keep top_k * |qv| <= INT32_MAX (qv = round(val * 32768)) across any top_k >= 9
              * (e.g. top_k = 9 on Nemotron-H 74B) while staying bit-identical at 8192.0f for top_k <= 8. */
             const float acc_lim = p.top_k > 8 ? (65535.0f / (float)p.top_k) : 8192.0f;
+            float val[8];
+            int qv[8];
+            bool any_ovf = false;
 #pragma unroll
             for (int e = 0; e < 8; e++) {
-              const float val = (r[e] * w_rs) * sv[e];
-              if (fabsf(val) < acc_lim) {
-                const int qv = __float2int_rn(val * 32768.0f);
-                if (qv != 0) atomicAdd(dst + e, qv);
-              } else {
-                const unsigned idx = atomicAdd(ovf_cnt, 1u);
-                if (idx < 65536u) {
-                  ovf_rec[3u * idx + 0u] = (int32_t)tok;
-                  ovf_rec[3u * idx + 1u] = (int32_t)(n0 + e);
-                  ovf_rec[3u * idx + 2u] = __builtin_bit_cast(int32_t, val);
+              val[e] = (r[e] * w_rs) * sv[e];
+              const bool is_ovf = !(fabsf(val[e]) < acc_lim);
+              any_ovf = any_ovf || is_ovf;
+              qv[e] = is_ovf ? 0 : __float2int_rn(val[e] * 32768.0f);
+            }
+            if (__builtin_expect(!any_ovf, 1)) {
+#pragma unroll
+              for (int e = 0; e < 8; e++)
+                if (qv[e] != 0) atomicAdd(dst + e, qv[e]);
+            } else {
+#pragma unroll
+              for (int e = 0; e < 8; e++) {
+                if (fabsf(val[e]) < acc_lim) {
+                  if (qv[e] != 0) atomicAdd(dst + e, qv[e]);
+                } else {
+                  const unsigned idx = atomicAdd(ovf_cnt, 1u);
+                  if (idx < 65536u) {
+                    ovf_rec[3u * idx + 0u] = (int32_t)tok;
+                    ovf_rec[3u * idx + 1u] = (int32_t)(n0 + e);
+                    ovf_rec[3u * idx + 2u] = __builtin_bit_cast(int32_t, val[e]);
+                  }
                 }
               }
             }
