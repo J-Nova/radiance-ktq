@@ -42,7 +42,7 @@ option(KTQ_BUILD_QWEN4     "Build qwen4_ktq multi-claim plugin (qwen4exp + qwen4
 option(KTQ_BUILD_QWEN4_PREFILL_KERNELS "Build libr4d_qwen4_prefill gfx12 prefill kernel plugin" ${KTQ_BUILD_HIP})
 option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin (DeepSeek-V4.1-Flash)" ON)
 option(KTQ_BUILD_MUSEGLIMMER "Build museglimmer_ktq architecture plugin and libr4d_museglimmer gfx12 kernel plugin" ON)
-option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin (NemoChonk / Mistral Large 5)" OFF)
+option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin and libr4d_nemochonk gfx12 kernel plugin (NemoChonk / Mistral Large 5)" ON)
 
 if(KTQ_BUILD_TESTS)
   enable_testing()
