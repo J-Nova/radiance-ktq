@@ -294,6 +294,7 @@ void test_ktq_trunk_declares_and_steps() {
     assert(passes[0]->step_fail.empty());
     assert(report_lint(lint_step(b, view(passes))) == 0);
     assert(count_issued(b, *passes[0], "ktqi_dense") == 56);
+    assert(count_issued(b, *passes[0], "ktqi_nt_prep") == kLayers);
     assert(count_issued(b, *passes[0], "muse_logits_gemm_softcap") == 1);
     assert(count_issued(b, *passes[0], "logits_gemm") == 0);
     assert(count_issued(b, *passes[0], "logit_softcap") == 0);
@@ -374,12 +375,16 @@ void test_aq_and_mixed_i8_bf16() {
         assert(report_lint(lint_step(b, view(passes))) == 0);
         if (T == 1 || T == 200) {
             /* All 8 sigmoid+mul and 15 inter-block sandwiches fold into ktqi_actq. */
+            assert(count_issued(b, *passes[0], "ktqi_nt_prep") == 0);
             assert(count_issued(b, *passes[0], "sigmoid") == 0);
             assert(count_issued(b, *passes[0], "mul") == 0);
             assert(count_issued(b, *passes[0], "add") == 1);  /* only final layer close */
             /* Without libr4d_museglimmer, tail falls back cleanly to stock logits_gemm + logit_softcap. */
             assert(count_issued(b, *passes[0], "logits_gemm") == 1);
             assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+        } else {
+            /* T=16 verify band (below int8_verify=17): ktqi_nt_prep rotates Q/gate/K/V once per layer! */
+            assert(count_issued(b, *passes[0], "ktqi_nt_prep") == kLayers);
         }
     }
 
@@ -910,6 +915,36 @@ void test_optimize_to_death_paths() {
         auto p_mid = run_passes(b, museglimmer_ktq::step, { pk_mid.get() }, 0, 2);
         assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_mid))) == 0);
+        assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 0);  /* A8 prefill uses ktqi_actq */
+    }
+
+    /* 4. Multi-suh ktqi_nt_prep on f16 trunk (overlap slices + FV-A3 skip) and KTQ_FUSE_NT_PREP=0. */
+    {
+        fill_gqa16_trunk(48);
+        MetaKV mk = muse_meta();
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 1024;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+
+        /* T=1024 mid-chunk prefill on f16: 2 slices per overlapped layer (0..6), skipped on FV-A3 layer 7. */
+        auto pk_mid = kit(b, {}, { 1024 });
+        pk_mid->b.n_out = 0;
+        pk_mid->b.out_ids = nullptr;
+        auto p_mid = run_passes(b, museglimmer_ktq::step, { pk_mid.get() }, 0, 2);
+        assert(p_mid.size() == 1 && p_mid[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(p_mid))) == 0);
+        assert(count_issued(b, *p_mid[0], "ktqi_nt_prep") == 2 * (kLayers - 1));
+
+        /* KTQ_FUSE_NT_PREP=0 disables ktqi_nt_prep declaration cleanly. */
+        setenv("KTQ_FUSE_NT_PREP", "0", 1);
+        RadBuilder boff;
+        assert(museglimmer_ktq::declare(&boff, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(boff, "ktqi_nt_prep") == 0);
+        unsetenv("KTQ_FUSE_NT_PREP");
     }
 
     std::printf("  -> OK\n");

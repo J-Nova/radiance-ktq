@@ -279,6 +279,7 @@ struct Layer {
 
     KtqDenseWeight wq{}, wgate{}, wk{}, wv{}, wo{}, wgu{}, wdown{};
     KtqAq          aq_attn{}, aq_o{}, aq_ffn{}, aq_down{};
+    KtqNtPrep      prep_attn{};
     KtqI8In        i8_attn{}, i8_o{}, i8_ffn{}, i8_down{};
 
     rad_op op_norm = 0;
@@ -313,7 +314,8 @@ struct Model {
     rad_buf  b_gu = 0, b_ffn = 0;
     rad_buf  b_rope_cs = 0;
     rad_op   op_rope_cs = 0;
-    KtqAqBuf aq{};
+    KtqAqBuf     aq{};
+    KtqNtPrepBuf nt_prep{};
 
     /* FV-A3 last-layer non-output prefill elision */
     bool    fv_kv_only = false;
@@ -516,6 +518,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.aq.name_xb  = nm.f("ktqi_aq_xb");
     m.aq.rows_xb  = std::min<int64_t>(g.max_tok, KTQI_AQ_XB_ISSUE_ROWS);
     m.aq.width_xb = ktq_aq_xb_row_width({ {g.n_embd, 4}, {q_dim, 1}, {g.n_ff, 1} });
+    m.nt_prep.name  = nm.f("ktqi_nt_prep");
+    m.nt_prep.rows  = g.max_tok;
+    m.nt_prep.width = ktq_nt_prep_row_width({ {g.n_embd, 4} });
 
     /* Drafter taps declared before the layers so lifetimes span the trunk. */
     if (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0) {
@@ -727,16 +732,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.aq_attn.declare(b, g.max_tok, g.n_embd, "rmsnorm", g.eps, 1.0,
                                          g.act_dtype, { &lay.wq, &lay.wgate, &lay.wk, &lay.wv },
                                          &m.aq, m.b_x, 0, lay.w_norm, 0));
+        RAD_ARCH_TRY(lay.prep_attn.declare(b, g.max_tok, g.n_embd, g.act_dtype,
+                                           { &lay.wq, &lay.wgate, &lay.wk, &lay.wv },
+                                           &m.nt_prep, m.b_h, &lay.aq_attn));
 
-        const KtqAq* aqa = lay.aq_attn.op ? &lay.aq_attn : nullptr;
+        const KtqAq*     aqa    = lay.aq_attn.op ? &lay.aq_attn : nullptr;
+        const KtqNtPrep* prepa  = lay.prep_attn.op ? &lay.prep_attn : nullptr;
+        const bool       have_p = aqa || prepa;
         lay.op_q    = decl_ktq_proj(b, g.max_tok, q_dim,  g.n_embd, g.dtype, lay.wq,    m.b_h, m.b_q,
-                                    aqa, aqa ? 0 : 0);
+                                    aqa, have_p ? 0 : 0, prepa);
         lay.op_gate = decl_ktq_proj(b, g.max_tok, q_dim,  g.n_embd, g.dtype, lay.wgate, m.b_h, m.b_gate,
-                                    aqa, aqa ? 1 : 0);
+                                    aqa, have_p ? 1 : 0, prepa);
         lay.op_k    = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, lay.wk,    m.b_h, m.b_k,
-                                    aqa, aqa ? 2 : 0);
+                                    aqa, have_p ? 2 : 0, prepa);
         lay.op_v    = decl_ktq_proj(b, g.max_tok, kv_dim, g.n_embd, g.dtype, lay.wv,    m.b_h, m.b_v,
-                                    aqa, aqa ? 3 : 0);
+                                    aqa, have_p ? 3 : 0, prepa);
         if (!lay.op_q || !lay.op_gate || !lay.op_k || !lay.op_v) return RAD_E_INVAL;
 
         lay.op_qn = rw(b, RAD_OP(b, "rmsnorm",
@@ -1321,22 +1331,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
-    int64_t nfull = 0, nrope = 0, n_ag = 0, n_tr = 0;
+    int64_t nfull = 0, nrope = 0, n_ag = 0, n_tr = 0, n_prep = 0;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         nfull += full[(size_t)l];
         nrope += theta[(size_t)l] > 0.0f;
         if (m.layers[(size_t)l].op_attn_gate) ++n_ag;
         if (m.layers[(size_t)l].op_attn_gate_tree) ++n_tr;
+        if (m.layers[(size_t)l].prep_attn.op) ++n_prep;
     }
     rad_note(b, "museglimmer_ktq rank %d/%d: %lld layers (%lld full NoPE, %lld sliding window %lld "
                 "RoPE theta %g), n_head=%lld n_head_kv=%lld head_dim=%lld n_ff=%lld "
-                "[rope_tab=%d attn_gate=%lld tree=%d(%lld) fva3=%d pipe=%d lcap=%d]",
+                "[rope_tab=%d attn_gate=%lld tree=%d(%lld) fva3=%d pipe=%d lcap=%d nt_prep=%lld]",
              g.rank, g.world, (long long)g.n_layer, (long long)nfull,
              (long long)(g.n_layer - nfull), (long long)m.window, theta_rope,
              (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
              (long long)g.n_ff, m.op_rope_cs ? 1 : 0, (long long)n_ag,
              m.tree ? 1 : 0, (long long)n_tr, m.fv_on ? 1 : 0, m.overlap ? 1 : 0,
-             m.op_logits_cap ? 1 : 0);
+             m.op_logits_cap ? 1 : 0, (long long)n_prep);
 
     return RAD_OK;
 }
@@ -1373,10 +1384,11 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                 l.i8_attn.issue_rows(c, r0, n);
             }
         }
-        issue_ktq_proj_rows(c, l.op_q,    n, r0, l.wq,    m.b_h, E, m.b_q,    q_dim,  aqa);
-        issue_ktq_proj_rows(c, l.op_gate, n, r0, l.wgate, m.b_h, E, m.b_gate, q_dim,  aqa);
-        issue_ktq_proj_rows(c, l.op_k,    n, r0, l.wk,    m.b_h, E, m.b_k,    kv_dim, aqa);
-        issue_ktq_proj_rows(c, l.op_v,    n, r0, l.wv,    m.b_h, E, m.b_v,    kv_dim, aqa);
+        const KtqNtPrep* prepa = aqa ? nullptr : l.prep_attn.issue_rows(c, r0, n);
+        issue_ktq_proj_rows(c, l.op_q,    n, r0, l.wq,    m.b_h, E, m.b_q,    q_dim,  aqa, -1, prepa);
+        issue_ktq_proj_rows(c, l.op_gate, n, r0, l.wgate, m.b_h, E, m.b_gate, q_dim,  aqa, -1, prepa);
+        issue_ktq_proj_rows(c, l.op_k,    n, r0, l.wk,    m.b_h, E, m.b_k,    kv_dim, aqa, -1, prepa);
+        issue_ktq_proj_rows(c, l.op_v,    n, r0, l.wv,    m.b_h, E, m.b_v,    kv_dim, aqa, -1, prepa);
     };
 
     auto run_attend_whole = [&](size_t li) {
@@ -1632,10 +1644,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
 
-        issue_ktq_proj(c, l.op_q,    T, l.wq,    m.b_h, m.b_q,    aqa);
-        issue_ktq_proj(c, l.op_gate, T, l.wgate, m.b_h, m.b_gate, aqa);
-        issue_ktq_proj(c, l.op_k,    T, l.wk,    m.b_h, m.b_k,    aqa);
-        issue_ktq_proj(c, l.op_v,    T, l.wv,    m.b_h, m.b_v,    aqa);
+        const KtqNtPrep* prepa = aqa ? nullptr : l.prep_attn.issue(c, T);
+        issue_ktq_proj(c, l.op_q,    T, l.wq,    m.b_h, m.b_q,    aqa, prepa);
+        issue_ktq_proj(c, l.op_gate, T, l.wgate, m.b_h, m.b_gate, aqa, prepa);
+        issue_ktq_proj(c, l.op_k,    T, l.wk,    m.b_h, m.b_k,    aqa, prepa);
+        issue_ktq_proj(c, l.op_v,    T, l.wv,    m.b_h, m.b_v,    aqa, prepa);
 
         if (l.op_qkrk) {
             RAD_ISSUE_N(c, l.op_qkrk, T,
