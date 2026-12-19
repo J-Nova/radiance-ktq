@@ -8,6 +8,7 @@
 #include "ktqi_encoding.h"
 
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -445,10 +446,31 @@ void test_per_tensor_int8_and_refusals() {
         assert(!rc.step_fail.empty());
 
         bt.phase = RAD_PHASE_PREFILL;
-        pos = {16, 17, 18, 19}; /* chunked prefill continuation */
+        bt.max_ctx_len = 16; /* chunked prefill continuation (host-readable bound) */
         RadCtx rc2{}; rc2.b = &b; rc2.world = 1; rc2.batch = &bt;
         nemotron35_decision_ktq::step(&rc2, &bt);
         assert(!rc2.step_fail.empty());
+
+        bt.max_ctx_len = 0;
+        pos = {16, 17, 18, 19};
+        bt.positions_h = pos.data(); /* host mirror rejects non-zero start */
+        RadCtx rc3{}; rc3.b = &b; rc3.world = 1; rc3.batch = &bt;
+        nemotron35_decision_ktq::step(&rc3, &bt);
+        assert(!rc3.step_fail.empty());
+
+        /* 8. Device-pointer safety: step() must never dereference GPU-only pointers on CPU. */
+        RadBatch bt_dev{};
+        bt_dev.phase = RAD_PHASE_PREFILL;
+        bt_dev.n_tok = 4; bt_dev.n_seq = 1; bt_dev.n_out = 1;
+        bt_dev.max_q_len = 4; bt_dev.max_ctx_len = 0;
+        bt_dev.token_ids = reinterpret_cast<const int32_t*>(uintptr_t{0xdeadbeef0000ULL});
+        bt_dev.positions = reinterpret_cast<const int32_t*>(uintptr_t{0xdeadbeef1000ULL});
+        bt_dev.cu_seqlens = reinterpret_cast<const int32_t*>(uintptr_t{0xdeadbeef2000ULL});
+        bt_dev.out_ids = reinterpret_cast<const int32_t*>(uintptr_t{0xdeadbeef3000ULL});
+        bt_dev.positions_h = nullptr;
+        RadCtx rc_dev{}; rc_dev.b = &b; rc_dev.world = 1; rc_dev.batch = &bt_dev;
+        nemotron35_decision_ktq::step(&rc_dev, &bt_dev);
+        assert(rc_dev.step_fail.empty() && report_lint(lint_step(b, {&rc_dev})) == 0);
     }
 }
 

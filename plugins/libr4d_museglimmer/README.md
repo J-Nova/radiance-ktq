@@ -3,7 +3,7 @@
 # `libr4d_museglimmer`
 
 RDNA 4 (`gfx1201`) out-of-tree delta kernel library for Meta Muse Glimmer 1.0 and 1.5 dense KTQ
-models (Radiance ABI 51).
+models (Radiance ABI 52).
 
 ## Exported Kernels
 
@@ -20,9 +20,11 @@ Every kernel exports level-2 ABI kernel chaining (`r4dchain_` wrappers) and buil
 4. `muse_sandwich_norm`: fuses post-RMSNorm (`1e-8`), residual add, and next pre-RMSNorm (`1e-5`)
    into one launch (`3 -> 1`) at `T=2..16` on TP1.
 5. `muse_ar_post_norm_add`: chained TP2 collective all-reduce (lossless exact BF16 or rotated
-   WHT6 6-bit wire) fused with centered post-RMSNorm and residual add (`M <= 64`).
+   WHT6 6-bit wire) fused with centered post-RMSNorm and residual add (`M <= 64`, both P2P and
+   `_host` pinned host-mailbox twin for `p2p: off`).
 6. `muse_ar_sandwich_norm`: chained TP2 collective all-reduce (exact BF16 or WHT6 wire) fused
-   with centered post-RMSNorm, residual add, and next pre-RMSNorm (`4 -> 1`, `M <= 64`).
+   with centered post-RMSNorm, residual add, and next pre-RMSNorm (`4 -> 1`, `M <= 64`, both
+   P2P and `_host` pinned host-mailbox twin for `p2p: off`).
 
 ## Usage
 
