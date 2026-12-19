@@ -376,7 +376,7 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
 }
 
 typedef struct KtqiMoeGeom {
-    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 */
+    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _DOWN_GATHER */
     int64_t M, N, K;            /* max [rows, cols] across classes (gate_up: N = 2 * max_W) */
     int64_t N_q[4], K_q[4];     /* per-class [rows, cols] */
     int     n_class;            /* 2 (parity) or 4 (mod4) */
@@ -390,12 +390,13 @@ typedef struct KtqiMoeGeom {
     int     sig;                /* down_gather shared gate activation: 0 none, 1 sigmoid */
 } KtqiMoeGeom;
 
-/* RAD_OK, or: RAD_E_SCHEMA a required parameter absent or non-string `glu` / `act`; RAD_E_DTYPE a dtype (the format's
- * rate), codebook, or unknown `glu` / `act` this interface does not serve; RAD_E_INVAL h_rot not 0 or 1, a_rot not 0
- * (gate_up: the a_rot = 1 form is not implemented), a limit or `glu` off gate_up, `act` off up, or a limit outside
- * 0 .. 65504 (past f16); RAD_E_UNSUPPORTED N_odd / K_odd that differ from N / K, or bi / xring nonzero;
- * RAD_E_SHAPE K or the output width not a positive multiple of 128, n_expert or top_k < 1, M < 1, or N, K, n_expert,
- * top_k or y_cols past int32. Every implementation parses through this. */
+/* Validate and parse KTQ MoE op parameters. Returns RAD_OK, or:
+ * - RAD_E_SCHEMA: required parameter missing or non-string `glu` / `act`.
+ * - RAD_E_DTYPE: unsupported rate, codebook, `glu`, or `act` value.
+ * - RAD_E_INVAL: invalid h_rot/a_rot/hc, `limit` outside gate_up/up or [0, 65504],
+ *   `glu` outside gate_up, `act` outside up/down_gather, or `hc` outside down_gather.
+ * - RAD_E_UNSUPPORTED: N_odd / K_odd differing from N / K, or nonzero bi / xring.
+ * - RAD_E_SHAPE: invalid dimensions, non-128 alignment, or int32 overflow. */
 static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMoeGeom* g) {
     static const char* const req[] = { "M", "N", "K", "n_expert", "top_k", "dtype", "codebook", "h_rot" };
     const char* dt = rad_param_gets(p, n_p, "dtype", 0);

@@ -1269,7 +1269,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     if (cfg.scap > 0.0 && !cfg.cap_after) {
         op_dcap = rw(b, RAD_OP(b, "logit_softcap",
                         RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", head_rows(g)),
-                                   RAD_F64("cap", cfg.scap), RAD_STR("dtype", g.dtype)),
+                                   RAD_F64("cap", cfg.scap), RAD_STR("dtype", dlt)),
                         RAD_NOWEIGHTS),
                     {w.dlog}, {w.dlog});
         if (!op_dcap) return RAD_E_INVAL;
