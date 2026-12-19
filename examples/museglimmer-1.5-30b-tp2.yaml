@@ -3,9 +3,12 @@
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp2.yaml
 #
 # Notes:
-#   - Pure ktqi model: omits server.kernels so Radiance auto-loads ktqi alongside stock kernels.
+#   - Omits server.kernels so Radiance auto-loads ktqi and libr4d_museglimmer (chained TP2
+#     all-reduce sandwich fusions) alongside stock kernels (no stock ops are shadowed).
 #   - With 64 GiB across 2 cards, 1M context fits with lossless bf16 KV cache (13 full-attention
 #     layers x 2 KV heads x 128). Keep vision-tower-placement: vram or switch to ram for extra KV.
+#   - Uses lossless tp-wire: exact by default (switch to wht6 only if you want faster long-context
+#     prefill at a small wire-quantization KLD cost).
 #   - Enables official DFlash-2 speculation (num-speculative-tokens: auto, depth 15).
 
 server:
@@ -17,7 +20,7 @@ models:
     model: /path/to/muse-glimmer-1.5-30b-ktq-v1.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     kv-cache-dtype: bf16
     max-model-len: 1048576
     max-num-seqs: 8

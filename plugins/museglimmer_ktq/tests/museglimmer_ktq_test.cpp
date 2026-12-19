@@ -334,14 +334,46 @@ void test_tp2_and_tp4_kv_replication() {
 }
 
 void test_aq_and_mixed_i8_bf16() {
-    std::printf("[TEST] KtqAq producer fusion (a8g128) and mixed rotated-i8 / BF16 trunk...\n");
+    std::printf("[TEST] KtqAq producer fusion (sigmoid_mul + sandwich post_eps=1e-8) and mixed i8/BF16...\n");
     fill_ktq_trunk(64);
     MetaKV mk = muse_meta();
     mk.set("ktq.act.*", "a8g128");
     RadBuilder b;
+    /* Keep libr4d_museglimmer ops absent here to test pure ktqi + stock path. */
+    b.undeclared.insert("muse_qk_norm_rope_kv");
+    b.undeclared.insert("muse_sigmoid_mul");
+    b.undeclared.insert("muse_post_norm_add");
+    b.undeclared.insert("muse_sandwich_norm");
+    b.undeclared.insert("muse_ar_post_norm_add");
+    b.undeclared.insert("muse_ar_sandwich_norm");
     RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 15;
     assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-    assert(count_op(b, "ktqi_actq") >= 24);
+    assert(count_op(b, "ktqi_actq") >= 40);
+
+    int n_sigmul = 0, n_sw_post_eps = 0;
+    for (const auto& op : b.ops) {
+        if (op.op != "ktqi_actq") continue;
+        if (param_s(op, "pre") == "sigmoid_mul") ++n_sigmul;
+        if (param_i(op, "post", 0) == 1 && std::fabs(param_d(op, "post_eps", 0.0) - 1e-8) < 1e-11)
+            ++n_sw_post_eps;
+    }
+    assert(n_sigmul >= 8);
+    assert(n_sw_post_eps >= 15);  /* 8 attn->ffn + 7 ffn->next */
+
+    /* Step at T=1 (xb sandwich + sigmoid_mul), T=16 (DFlash-2 verify), and T=200 (prefill A8). */
+    for (int T : { 1, 16, 200 }) {
+        auto pk = (T == 200) ? kit(b, {}, { 200 }) : kit(b, { T }, {});
+        auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+        assert(passes.size() == 1 && passes[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes))) == 0);
+        if (T == 1 || T == 200) {
+            /* All 8 sigmoid+mul and 15 inter-block sandwiches folded into ktqi_actq! */
+            assert(count_issued(b, *passes[0], "sigmoid") == 0);
+            assert(count_issued(b, *passes[0], "mul") == 0);
+            assert(count_issued(b, *passes[0], "add") == 1);  /* only final layer close */
+        }
+    }
 
     /* Mixed container: layer 0 attn_q..v rotated i8, layer 1 BF16, rest KTQ. */
     fill_ktq_trunk(48);
@@ -359,6 +391,64 @@ void test_aq_and_mixed_i8_bf16() {
     assert(count_op(b2, "gemm_nt") == 7);
     assert(count_op(b2, "gemm_nt_q") == 4);
     assert(count_op(b2, "ktqi_dense") == 45);
+    std::printf("  -> OK\n");
+}
+
+void test_libr4d_museglimmer_fusions_tp1_tp2() {
+    std::printf("[TEST] Optional libr4d_museglimmer fusions on TP1 & TP2 (T=1, 16, 32, 200) + taps...\n");
+    fill_ktq_trunk(64);
+    add_dflash2_i8_weights();
+    MetaKV mk = with_dflash2(muse_meta());
+    mk.set("ktq.act.*", "a8g128");
+
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "muse_qk_norm_rope_kv") == kLayers);
+        assert(count_op(b, "muse_sigmoid_mul") == kLayers);
+        assert(count_op(b, "muse_sandwich_norm") == 2 * kLayers - 1);
+        if (world == 2) {
+            assert(count_op(b, "muse_ar_post_norm_add") == 2 * kLayers);
+            assert(count_op(b, "muse_ar_sandwich_norm") == 2 * kLayers - 1);
+        } else {
+            assert(count_op(b, "muse_ar_post_norm_add") == 0);
+            assert(count_op(b, "muse_ar_sandwich_norm") == 0);
+        }
+
+        for (int T : { 1, 16, 32, 200 }) {
+            auto pk = (T == 200) ? kit(b, {}, { 200 })
+                    : (T == 32)  ? kit(b, { 16, 16 }, {})
+                                 : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            assert(count_issued(b, *passes[0], "muse_qk_norm_rope_kv") == kLayers);
+            assert(count_issued(b, *passes[0], "kv_store") == 0);
+            assert(count_issued(b, *passes[0], "rope") == 0);
+            if (T == 16) {
+                /* DFlash-2 verify T=16: zero unfused sigmoid/mul/add; TP2 uses 100% chained AR! */
+                assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == kLayers);
+                assert(count_issued(b, *passes[0], "sigmoid") == 0);
+                assert(count_issued(b, *passes[0], "mul") == 0);
+                assert(count_issued(b, *passes[0], "add") == 0);
+                if (world == 1) {
+                    assert(count_issued(b, *passes[0], "muse_sandwich_norm") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "muse_post_norm_add") == 1);
+                } else {
+                    assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm") == 2 * kLayers - 1);
+                    assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 1);
+                    /* Only the embed all_reduce remains un-fused on TP2 T=16! */
+                    assert(count_issued(b, *passes[0], "all_reduce") == 1);
+                }
+            } else if (world == 2 && (T == 1 || T == 32)) {
+                /* TP2 T=1 or T=32 (KtqAq active): all 16 trunk ARs use muse_ar_post_norm_add! */
+                assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 2 * kLayers);
+                assert(count_issued(b, *passes[0], "all_reduce") == 1);  /* embed only */
+            }
+        }
+    }
     std::printf("  -> OK\n");
 }
 
@@ -389,93 +479,74 @@ void test_hybrid_vocab_edges() {
 }
 
 void test_vision_1_5_video_compression() {
-    std::printf("[TEST] Vision tower with Muse Glimmer 1.5 video_compression_ratio=4...\n");
+    std::printf("[TEST] Vision tower with Muse Glimmer 1.5 video_compression_ratio=4 (stock ops)...\n");
     fill_ktq_trunk(48);
     MetaKV mk = with_vision(muse_meta(), 4);
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_enc_patches = 64;
 
-    /* 1. Core provides pixtral_pool_merge: image uses pixtral_merge, video uses pixtral_pool_merge. */
-    {
-        RadBuilder b;
-        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(b.encoder.merge == 4);
-        assert(count_op(b, "pixtral_merge") == 1);
-        assert(count_op(b, "pixtral_pool_merge") == 1);
-        int pool_param = 0;
-        for (const auto& op : b.ops) {
-            if (op.op == "pixtral_pool_merge") {
-                assert(param_i(op, "merge") == 2);
-                assert(param_i(op, "pool") == 2);
-                pool_param = 1;
-            }
-        }
-        assert(pool_param == 1);
+    RadBuilder b;
+    assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+    assert(b.encoder.merge == 4);
+    /* Zero-new-op compressed video: 2 pixtral_merge ops + 1 pool_cols(k=4) op. */
+    assert(count_op(b, "pixtral_merge") == 2);
+    assert(count_op(b, "pool_cols") == 1);
+    assert(count_op(b, "pixtral_pool_merge") == 0);
 
-        /* Prepare synthetic encoder batch: 1 segment of 4x4=16 patches. */
-        std::vector<uint16_t> pix(16 * 3 * 2 * 14 * 14, 0);
-        std::vector<int32_t> crd(4 * 16, 0);
-        std::vector<int32_t> cu = { 0, 16 };
-        std::vector<int32_t> sh = { 4 }, sw = { 4 };
+    std::vector<uint16_t> pix(16 * 3 * 2 * 14 * 14, 0);
+    std::vector<int32_t> crd(4 * 16, 0);
+    std::vector<int32_t> cu = { 0, 16 };
+    std::vector<int32_t> sh = { 4 }, sw = { 4 };
 
-        RadBatch b_img{};
-        b_img.enc = RAD_MM_IMAGE;
-        b_img.enc_n_patch = 16;
-        b_img.enc_n_seg = 1;
-        b_img.enc_pixels = pix.data();
-        b_img.enc_coord = crd.data();
-        b_img.enc_cu = cu.data();
-        b_img.enc_seg_h = sh.data();
-        b_img.enc_seg_w = sw.data();
-        RadCtx c_img{};
-        c_img.b = &b;
-        c_img.batch = &b_img;
-        museglimmer_ktq::step(&c_img, &b_img);
-        assert(c_img.step_fail.empty());
-        assert(count_issued(b, c_img, "pixtral_merge") == 1);
-        assert(count_issued(b, c_img, "pixtral_pool_merge") == 0);
+    /* 1. Still image pass: single pixtral_merge, no pool_cols. */
+    RadBatch b_img{};
+    b_img.enc = RAD_MM_IMAGE;
+    b_img.enc_n_patch = 16;
+    b_img.enc_n_seg = 1;
+    b_img.enc_pixels = pix.data();
+    b_img.enc_coord = crd.data();
+    b_img.enc_cu = cu.data();
+    b_img.enc_seg_h = sh.data();
+    b_img.enc_seg_w = sw.data();
+    RadCtx c_img{};
+    c_img.b = &b;
+    c_img.batch = &b_img;
+    museglimmer_ktq::step(&c_img, &b_img);
+    assert(c_img.step_fail.empty());
+    assert(count_issued(b, c_img, "pixtral_merge") == 1);
+    assert(count_issued(b, c_img, "pool_cols") == 0);
 
-        RadBatch b_vid = b_img;
-        b_vid.enc = RAD_MM_VIDEO;
-        RadCtx c_vid{};
-        c_vid.b = &b;
-        c_vid.batch = &b_vid;
-        museglimmer_ktq::step(&c_vid, &b_vid);
-        assert(c_vid.step_fail.empty());
-        assert(count_issued(b, c_vid, "pixtral_merge") == 0);
-        assert(count_issued(b, c_vid, "pixtral_pool_merge") == 1);
-    }
+    /* 2. Compressed video pass: pixtral_merge -> pool_cols -> stage v.vcrd -> pixtral_merge. */
+    RadBatch b_vid = b_img;
+    b_vid.enc = RAD_MM_VIDEO;
+    RadCtx c_vid{};
+    c_vid.b = &b;
+    c_vid.batch = &b_vid;
+    museglimmer_ktq::step(&c_vid, &b_vid);
+    assert(c_vid.step_fail.empty());
+    assert(count_issued(b, c_vid, "pixtral_merge") == 2);
+    assert(count_issued(b, c_vid, "pool_cols") == 1);
 
-    /* 2. Stock core without pixtral_pool_merge: declare & image pass succeed, video pass fails cleanly. */
-    {
-        RadBuilder b;
-        b.undeclared.insert("pixtral_pool_merge");
-        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
-        assert(count_op(b, "pixtral_merge") == 1);
-        assert(count_op(b, "pixtral_pool_merge") == 0);
-        assert(b.asked_undeclared.empty());
+    /* 3. Mixed image + video pass rejected cleanly. */
+    RadBatch b_mix = b_img;
+    b_mix.enc = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    RadCtx c_mix{};
+    c_mix.b = &b;
+    c_mix.batch = &b_mix;
+    museglimmer_ktq::step(&c_mix, &b_mix);
+    assert(!c_mix.step_fail.empty());
 
-        std::vector<uint16_t> pix(16 * 3 * 2 * 14 * 14, 0);
-        std::vector<int32_t> crd(4 * 16, 0);
-        std::vector<int32_t> cu = { 0, 16 };
-        std::vector<int32_t> sh = { 4 }, sw = { 4 };
-
-        RadBatch b_vid{};
-        b_vid.enc = RAD_MM_VIDEO;
-        b_vid.enc_n_patch = 16;
-        b_vid.enc_n_seg = 1;
-        b_vid.enc_pixels = pix.data();
-        b_vid.enc_coord = crd.data();
-        b_vid.enc_cu = cu.data();
-        b_vid.enc_seg_h = sh.data();
-        b_vid.enc_seg_w = sw.data();
-        RadCtx c_vid{};
-        c_vid.b = &b;
-        c_vid.batch = &b_vid;
-        museglimmer_ktq::step(&c_vid, &b_vid);
-        assert(!c_vid.step_fail.empty());
-        assert(c_vid.step_fail.find("pixtral_pool_merge") != std::string::npos);
-    }
+    /* 4. Segment grid not divisible by merge * pool_factor rejected upfront with 0 ops issued. */
+    std::vector<int32_t> bad_sh = { 2 }, bad_sw = { 8 };
+    RadBatch b_bad = b_vid;
+    b_bad.enc_seg_h = bad_sh.data();
+    b_bad.enc_seg_w = bad_sw.data();
+    RadCtx c_bad{};
+    c_bad.b = &b;
+    c_bad.batch = &b_bad;
+    museglimmer_ktq::step(&c_bad, &b_bad);
+    assert(!c_bad.step_fail.empty());
+    assert(c_bad.issues.empty());
     std::printf("  -> OK\n");
 }
 
@@ -542,9 +613,16 @@ void test_multi_instance_and_refusals() {
         RadBuilder b;
         assert(museglimmer_ktq::declare(&b, bad.meta(), &c0) == RAD_E_UNSUPPORTED);
     }
-    /* Refusal: non-square video_compression_ratio=3. */
+    /* Refusal: non-square video_compression_ratio=3 (RAD_E_INVAL) and unsupported square 9. */
     {
         MetaKV bad = with_vision(muse_meta(), 3);
+        RadBuilder b;
+        RadBuildCtx cv = build_ctx(0, 1);
+        cv.max_enc_patches = 64;
+        assert(museglimmer_ktq::declare(&b, bad.meta(), &cv) == RAD_E_INVAL);
+    }
+    {
+        MetaKV bad = with_vision(muse_meta(), 9);
         RadBuilder b;
         RadBuildCtx cv = build_ctx(0, 1);
         cv.max_enc_patches = 64;
@@ -560,6 +638,7 @@ int main() {
     test_ktq_trunk_declares_and_steps();
     test_tp2_and_tp4_kv_replication();
     test_aq_and_mixed_i8_bf16();
+    test_libr4d_museglimmer_fusions_tp1_tp2();
     test_hybrid_vocab_edges();
     test_vision_1_5_video_compression();
     test_dflash2_drafter();

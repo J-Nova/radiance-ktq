@@ -3,7 +3,8 @@
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp1.yaml
 #
 # Notes:
-#   - Pure ktqi model: omits server.kernels so Radiance auto-loads ktqi alongside stock kernels.
+#   - Omits server.kernels so Radiance auto-loads ktqi and libr4d_museglimmer alongside stock
+#     kernels (no stock ops are shadowed).
 #   - Keeps the BF16 vision tower in host RAM (vision-tower-placement: ram) so 1M context fits
 #     with i8 KV cache on a single 32 GiB card (only 13 full-attention layers hold long-context KV,
 #     2 KV heads x 128).

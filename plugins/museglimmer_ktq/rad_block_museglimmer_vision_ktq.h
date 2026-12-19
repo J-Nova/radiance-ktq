@@ -12,11 +12,9 @@
  *   1. `vision_config.use_ij_pos_encoding=true` matches Radiance's existing `grid_embed_pad` kernel
  *      bit-for-bit (row over H, col over W, half-pixel centers, out-of-range taps weighted zero).
  *   2. `vision_config.video_compression_ratio=4` (2x2 spatial average pooling in f32 after ln_post
- *      and before pixtral_merge on RAD_MM_VIDEO passes): when the Radiance core provides
- *      `pixtral_pool_merge`, video passes run it directly into `b_mh` at `Rn = Pn / (4 * vcr)` rows
- *      with zero extra activation buffers. When loaded on an unmodified stock v2.10.1 core that
- *      lacks `pixtral_pool_merge`, still images and text load and run normally while compressed
- *      video passes fail cleanly with a diagnostic message instead of corrupting output rows.
+ *      and before pixel shuffle on RAD_MM_VIDEO passes) uses stock ABI 51 ops (`pixtral_merge` ->
+ *      `pool_cols(k=4)` -> staged pooled coordinates `v.vcrd` -> `pixtral_merge`), matching
+ *      upstream PR #1433 with zero new kernel ops on both stock v2.10.1 and v2.11.0.
  */
 #ifndef RAD_BLOCK_MUSEGLIMMER_VISION_KTQ_H
 #define RAD_BLOCK_MUSEGLIMMER_VISION_KTQ_H
@@ -205,10 +203,11 @@ struct MuseTowerKTQ {
     MuseVisionLinearKTQ a1, a2, proj;
     MuseVisionActKTQ a_width, a_ff, a_merged, a_projector;
     rad_op op_patch = 0, op_pos = 0, op_lpre = 0, op_wo = 0, op_gidx = 0, op_ginv = 0;
-    rad_op op_lpost = 0, op_merge = 0, op_merge_vid = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
+    rad_op op_lpost = 0, op_merge = 0, op_vpool = 0, op_vmerge = 0, op_g1 = 0, op_g2 = 0, op_perc = 0;
     rad_buf b_x = 0, b_h = 0, b_p = 0, b_qkv = 0, b_att = 0, b_ff = 0;
-    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0;
+    rad_buf b_idx = 0, b_inv = 0, b_pos = 0, b_cuw = 0, b_vcrd = 0;
     rad_buf b_mh = 0, b_m1 = 0, b_m2 = 0, b_out = 0;
+    mutable std::vector<int32_t> host_vcrd;
     char    sec[48] = {};
 
     static bool present(const RadModelMeta* m) {
@@ -247,9 +246,15 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 
     video_compression_ratio = compression_ratio(m);
     video_pool = muse_vcr_pool_factor(video_compression_ratio);
-    if (video_pool <= 0 || video_pool > 4) {
+    if (video_pool <= 0) {
         fprintf(stderr, "radiance: museglimmer_ktq: vision_config.video_compression_ratio %lld "
-                        "must be a supported perfect square (1, 4, 9, or 16)\n",
+                        "must be a positive perfect square\n",
+                (long long)video_compression_ratio);
+        return RAD_E_INVAL;
+    }
+    if (video_compression_ratio != 1 && video_compression_ratio != 4) {
+        fprintf(stderr, "radiance: museglimmer_ktq: vision_config.video_compression_ratio %lld "
+                        "is unsupported; this tower serves 1 or 4\n",
                 (long long)video_compression_ratio);
         return RAD_E_UNSUPPORTED;
     }
@@ -325,13 +330,13 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
     }
 
     const int64_t mm = merge * merge;
+    const int64_t vmm = mm * video_compression_ratio;
     P = ctx->max_enc_patches;
     if (ctx->shape_probe) {
         const int64_t r = std::min<int64_t>(P, ctx->max_tok);
-        const int64_t step_m = mm * video_compression_ratio;
-        P = std::max<int64_t>(step_m, r / step_m * step_m);
+        P = std::max<int64_t>(vmm, r / vmm * vmm);
     }
-    if (P % mm) return RAD_E_SHAPE;
+    if (P % mm || (video_pool > 1 && P < vmm)) return RAD_E_SHAPE;
     const int64_t R = P / mm;
     const int64_t ACC = RAD_ACCESS_PER_REQUEST;
     const int64_t win_seg = side * side;
@@ -418,13 +423,14 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
     b_idx = decl_b(b, nm.f("v.idx"), RAD_I32,  { P });
     b_inv = decl_b(b, nm.f("v.inv"), RAD_I32,  { P });
     b_pos = decl_b(b, nm.f("v.pos"), RAD_I32,  { 2, P });
-    b_cuw = decl_b(b, nm.f("v.cuw"), RAD_I32,  { P + 1 });
-    b_mh  = decl_b(b, nm.f("v.mh"),  RAD_BF16, { R, mm * width });
-    b_m1  = decl_b(b, nm.f("v.m1"),  RAD_BF16, { R, proj_ff });
-    b_m2  = decl_b(b, nm.f("v.m2"),  RAD_BF16, { R, proj_ff });
-    b_out = decl_b(b, nm.f("v.out"), RAD_BF16, { R, n_embd });
+    b_cuw  = decl_b(b, nm.f("v.cuw"),  RAD_I32,  { P + 1 });
+    b_vcrd = video_pool > 1 ? decl_b(b, nm.f("v.vcrd"), RAD_I32, { 4, R }) : 0;
+    b_mh   = decl_b(b, nm.f("v.mh"),   RAD_BF16, { R, mm * width });
+    b_m1   = decl_b(b, nm.f("v.m1"),   RAD_BF16, { R, proj_ff });
+    b_m2   = decl_b(b, nm.f("v.m2"),   RAD_BF16, { R, proj_ff });
+    b_out  = decl_b(b, nm.f("v.out"),  RAD_BF16, { R, n_embd });
     if (!b_x || !b_h || !b_p || !b_qkv || !b_att || !b_ff || !b_idx || !b_inv || !b_pos ||
-        !b_cuw || !b_mh || !b_m1 || !b_m2 || !b_out)
+        !b_cuw || (video_pool > 1 && !b_vcrd) || !b_mh || !b_m1 || !b_m2 || !b_out)
         return RAD_E_INVAL;
 
     bool width_i8 = false, ff_i8 = false;
@@ -506,25 +512,24 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
                                        RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
                   { b_x }, { b_mh });
-    op_merge_vid = 0;
-    if (video_compression_ratio > 1) {
-        if (rad_op_declared(b, "pixtral_pool_merge")) {
-            const rad_op ov = RAD_OP(b, "pixtral_pool_merge",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
-                                                RAD_INT("merge", merge),
-                                                RAD_INT("pool", video_pool),
-                                                RAD_STR("dtype", "bf16")),
-                                     RAD_NOWEIGHTS);
-            if (ov && rad_op_resolved(b, ov))
-                op_merge_vid = rw(b, ov, { b_x }, { b_mh });
-        }
-        if (!op_merge_vid && !ctx->shape_probe) {
-            rad_note(b, "vision tower: video_compression_ratio=%lld (pool %lldx%lld) requires "
-                        "pixtral_pool_merge in Radiance core; still images work, compressed video "
-                        "passes will be refused on this core build",
-                     (long long)video_compression_ratio, (long long)video_pool,
-                     (long long)video_pool);
-        }
+    op_vpool = 0;
+    op_vmerge = 0;
+    if (video_pool > 1) {
+        /* Muse Glimmer 1.5 compressed video: fold each 2x2 patch block with op_merge into
+         * channel-major [P/4, 4*width], average the 4 consecutive spatial entries per channel in
+         * f32 back to [P/4, width] with pool_cols, then fold the pooled grid with op_vmerge. */
+        op_vpool = rw(b, RAD_OP(b, "pool_cols",
+                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", mm * width),
+                                           RAD_INT("k", mm), RAD_STR("dtype", "bf16")),
+                                RAD_NOWEIGHTS),
+                      { b_mh }, { b_h });
+        op_vmerge = rw(b, RAD_OP(b, "pixtral_merge",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", width),
+                                            RAD_INT("merge", merge), RAD_STR("dtype", "bf16")),
+                                 RAD_NOWEIGHTS),
+                       { b_h, b_vcrd }, { b_mh });
+        if (!op_vpool || !op_vmerge) return RAD_E_INVAL;
+        host_vcrd.assign((size_t)(4 * R), 0);
     }
     RAD_ARCH_TRY(a1.ops(b, R, b_mh, b_m1, a_merged));
     op_g1    = rw(b, RAD_OP(b, "gelu",
@@ -558,12 +563,11 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
         int64_t nfull = 0;
         for (int64_t l = 0; l < depth; ++l) nfull += full[(size_t)l];
         rad_note(b, "vision tower: %lld blocks of %lld (%lld heads x %lld), ff %lld, patch %lld x "
-                    "%lld x %lld, merge %lld, video_compression_ratio %lld (%s), windows of %lld "
-                    "patches (%lld full attention); %lld patches a pass -> %lld image rows of %lld",
+                    "%lld x %lld, merge %lld%s, windows of %lld patches (%lld full attention); "
+                    "%lld patches a pass -> %lld image rows of %lld",
                  (long long)depth, (long long)width, (long long)heads, (long long)head_dim,
                  (long long)ff, (long long)temporal, (long long)patch, (long long)patch,
-                 (long long)merge, (long long)video_compression_ratio,
-                 video_compression_ratio > 1 ? (op_merge_vid ? "active" : "core op absent") : "off",
+                 (long long)merge, video_pool > 1 ? " (video compression 4x)" : "",
                  (long long)side, (long long)nfull, (long long)P, (long long)R, (long long)n_embd);
     }
     on = true;
@@ -573,17 +577,18 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    const bool video_pool_pass = video_compression_ratio > 1 && batch->enc == RAD_MM_VIDEO;
-    const int64_t row_div = video_pool_pass ? (mm * video_compression_ratio) : mm;
+    const bool is_vid = (batch->enc & RAD_MM_VIDEO) != 0;
+    const bool is_img = (batch->enc & RAD_MM_IMAGE) != 0;
+    if (video_pool > 1 && is_vid && is_img) {
+        rad_step_fail(c, "a compressed-video vision tower cannot mix images and video in one pass");
+        return;
+    }
+    const bool vpool = video_pool > 1 && is_vid;
+    const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||
         !batch->enc_seg_h || !batch->enc_seg_w || !batch->enc_pixels) {
         rad_step_fail(c, "an encoder pass this program's vision tower cannot serve: no tower, or "
                          "more patches than it was declared for, or not whole merged rows");
-        return;
-    }
-    if (video_pool_pass && !op_merge_vid) {
-        rad_step_fail(c, "Muse Glimmer compressed video pass (video_compression_ratio > 1) "
-                         "requires pixtral_pool_merge in Radiance core");
         return;
     }
     const int64_t Rn = Pn / row_div;
@@ -594,6 +599,38 @@ inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     if (n_win > P) {
         rad_step_fail(c, "an encoder pass whose window count exceeds the tower's declared rows");
         return;
+    }
+    const int64_t P_pool = Pn / mm;
+    const int64_t R_decl = P / mm;
+    if (vpool) {
+        const int64_t div_side = merge * video_pool;
+        if ((int64_t)host_vcrd.size() != 4 * R_decl) host_vcrd.resize((size_t)(4 * R_decl));
+        std::fill(host_vcrd.begin(), host_vcrd.end(), 0);
+        int64_t at = 0;
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t sh = batch->enc_seg_h[s], sw = batch->enc_seg_w[s];
+            if (sh <= 0 || sw <= 0 || sh % div_side || sw % div_side) {
+                rad_step_fail(c, "a compressed video segment's grid is not divisible by "
+                                 "merge * pool_factor");
+                return;
+            }
+            const int64_t ph = sh / video_pool, pw = sw / video_pool;
+            if (ph > (P_pool - at) / pw) {
+                rad_step_fail(c, "the compressed video segments exceed the pass's pooled patches");
+                return;
+            }
+            for (int64_t r = 0; r < ph; ++r)
+                for (int64_t col = 0; col < pw; ++col, ++at) {
+                    host_vcrd[(size_t)(0 * R_decl + at)] = (int32_t)r;
+                    host_vcrd[(size_t)(1 * R_decl + at)] = (int32_t)col;
+                    host_vcrd[(size_t)(2 * R_decl + at)] = (int32_t)ph;
+                    host_vcrd[(size_t)(3 * R_decl + at)] = (int32_t)pw;
+                }
+        }
+        if (at != P_pool) {
+            rad_step_fail(c, "the compressed video segments do not cover the pass's pooled patches");
+            return;
+        }
     }
 
     const RadOperand pix = praw2(batch->enc_pixels, RAD_BF16, Pn, patch_dim);
@@ -626,10 +663,23 @@ inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     }
     RAD_ISSUE_N(c, op_ginv, Pn, brows(b_p, Pn), brows(b_inv, Pn), brows(b_x, Pn));
     RAD_ISSUE_N(c, op_lpost, Pn, brows(b_x, Pn), RAD_W(lw_post), RAD_W(lb_post), brows(b_x, Pn));
-    if (video_pool_pass)
-        RAD_ISSUE_N(c, op_merge_vid, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
-    else
+    if (!vpool) {
         RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, Rn));
+    } else {
+        RAD_ISSUE_N(c, op_merge, Pn, brows(b_x, Pn), crd, brows(b_mh, P_pool));
+        RAD_ISSUE_N(c, op_vpool, P_pool, brows(b_mh, P_pool), brows(b_h, P_pool));
+        void* p_vcrd = rad_buf_ptr(c, b_vcrd);
+        if (!p_vcrd || rad_memcpy_async(p_vcrd, host_vcrd.data(),
+                                        (int64_t)(host_vcrd.size() * sizeof(int32_t)),
+                                        rad_stream(c)) < 0) {
+            rad_step_fail(c, "failed to stage pooled coordinates for compressed video");
+            return;
+        }
+        RadOperand vcrd = RAD_B(b_vcrd);
+        vcrd.rows = 4;
+        vcrd.cols = P_pool;
+        RAD_ISSUE_N(c, op_vmerge, P_pool, brows(b_h, P_pool), vcrd, brows(b_mh, Rn));
+    }
     a1.step(c, Rn);
     RAD_ISSUE_N(c, op_g1, Rn, brows(b_m1, Rn), brows(b_m2, Rn));
     a2.step(c, Rn);
