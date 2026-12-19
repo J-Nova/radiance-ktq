@@ -4,11 +4,10 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * SPDX-FileCopyrightText: Copyright 2026 rkcth
  * Derived from StillDeadcode/radiance (mad/iqr) and Hero422/rad-exl3-mix, modified for KTQ. */
-// ktqi_nt.hip.h -- ktqi's dense linear (ktqi_dense) on gfx1201's f16 matrix cores, with the trellis decode a template
-// parameter R, a rate policy (ktqi_rate.hip.h): Plan at integer K, the run-time plan at fractional and sub-1 rates,
-// the codebook mad on either. Everything else -- the GSCR rotation, MT / ALDS prefill form,
-// T2's two-pass prefill, the epilogue -- is shared with the other kernels (ktqr4d_common.hip.h), unchanged. Included by
-// ktqi_nt_mad.hip, which sets the codebook (mad) and exports its launch.
+// ktqi_nt.hip.h -- Dense linear (ktqi_dense) kernels on gfx1201 FP16 and INT8 matrix cores.
+// Parameterizes trellis decode by rate policy R (ktqi_rate.hip.h) for integer and fractional rates
+// under codebook mad. Shares GSCR rotation, prefill staging, T2 two-pass prefill, and epilogue
+// helpers from ktqr4d_common.hip.h. Included by ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip.
 //
 // Kernel names carry ktqi_ (two plugins in one process must not export the same kernel symbols).
 #pragma once
@@ -30,7 +29,6 @@
 
 static_assert(sizeof(KtqiGemm) <= RAD_CHAIN_KARG_OFF, "KtqiGemm must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(Ktqr4dDenseGemm) <= RAD_CHAIN_KARG_OFF, "Ktqr4dDenseGemm must fit before RAD_CHAIN_KARG_OFF");
-static_assert(sizeof(KtqiGemm) <= RAD_CHAIN_KARG_OFF, "KtqiGemm must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(KtqiGemm) <= 512, "KtqiGemm + implicit kernargs must fit in 768 B AQL slot");
 
 #ifndef KTQR4D_NT          // nontemporal weight loads (decode band); some fractional-K launches load plainly: ktqi_plain_loads

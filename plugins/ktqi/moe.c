@@ -89,7 +89,7 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
     const char* ss = getenv("KTQI_MOE_SHARED_SUH");
     out->shared_suh = !(ss && ss[0] == '0' && !ss[1]);
 
-    /* KTQI_MOE_KSN=0|1|2|4: optional decode K-split slice override for benchmarking. */
+    /* KTQI_MOE_KSN=0|1|2|4|8: optional decode K-split slice override for benchmarking. */
     const char* ks = getenv("KTQI_MOE_KSN");
     if (ks && *ks) {
         out->ksn_set = 1;
@@ -483,7 +483,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     int rw = form_rw(T, g.top_k, g.n_expert, gate_up);
     const int is_prefill = rw != 16;
     int mode = raw_mode == KTQI_MOE_MODE_AUTO ? moe_auto_pick(W_moe, hidden, T, g.n_expert, is_prefill) : raw_mode;
-    /* ABI 50 Builder sizes scratch before init() delivers plugin-options. If YAML overrode moe-mode to
+    /* The Radiance Builder sizes scratch before init() delivers plugin-options. If YAML overrode moe-mode to
      * DOT or F16 on an arena sized for AUTO I8 prefill, fall back to I8 when the arena cannot fit DOT/F16. */
     if (a->instance && ((const KtqiMoeInst*)a->instance)->mode_set &&
         (mode == KTQI_MOE_MODE_DOT || mode == KTQI_MOE_MODE_F16) && a->scratch) {
@@ -762,6 +762,7 @@ static int fill_dng(const RadArgs* a, KtqiMoe* q, KtqiMoeFinalize* fin) {
         if (!rad_ptr_aligned(x->data, 16) || (xp * 2) % 16) return RAD_E_ALIGN;
         const int64_t xrs = xp * 2;
         if (xrs <= 0 || xrs > 0xFFFFFFFFLL) return RAD_E_UNSUPPORTED;
+        if (T * xrs >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* buffer_rsrc num_records is 0x7fffffff */
         q->xr_stride = (uint32_t)xrs;
         d->xr = (void*)x->data;
         d->xr_pitch = xp;
