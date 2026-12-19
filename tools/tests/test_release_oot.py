@@ -297,6 +297,7 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
                 "architectures/hyv4flash.so",
                 "architectures/ricursive_ktq.so",
                 "architectures/deepseek41_ktq.so",
+                "architectures/museglimmer_ktq.so",
             ]
             for rel_path in plugins:
                 p = home / rel_path

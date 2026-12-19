@@ -81,6 +81,8 @@ inline const KtqKoptDefaults& ktq_kopt_defaults(const char* arch) {
         /* Nemotron-3.5-Embed/Rerank/Decision (Ministral-3): automatic int8_verify to 5.10 bpw (off at 6 bpw) */
         { "nemotron35_embed_ktq", 0, 5.1 },
         { "nemotron35_decision_ktq", 0, 5.1 },
+        /* Muse Glimmer 1.0 / 1.5 dense KTQ: automatic int8_verify to 5.10 bpw (off at 6 bpw) */
+        { "museglimmer_ktq", 0, 5.1 },
         { "*", 0, 0.0 },
     };
     const KtqKoptDefaults* any = nullptr;

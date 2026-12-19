@@ -20,7 +20,7 @@ ABI 51 SDK. Original out-of-tree components authored by keptn42 include:
 - Multi-architecture KTQ plugins and extensions across qwen4_ktq, qwen35_ktq,
   gemma4_ktq, bailing_ktq, hyv4flash_ktq, ricursive_ktq, nemotronh_ktq,
   nemotron35_embed_ktq, nemotron35_decision_ktq (plus tools/decision_proxy.py),
-  deepseek41_ktq, and nemochonk_ktq
+  deepseek41_ktq, museglimmer_ktq, and nemochonk_ktq
 - ktqi MoE extensions (layer-shared suh fast path, CBG=2 up/SSUH tiling,
   latent MoE dimensions, moe_ktq_down_gather, ungated relu2 up)
 - RDNA 4 delta kernel plugins: libr4d_qwen4_prefill, libr4d_bailing,
@@ -40,7 +40,7 @@ Licensed under the Apache License, Version 2.0.
 The architecture plugins, shared block helpers, delta kernel headers, and host
 test harness in this repository derive from Radiance's plugin ABI and reference
 architectures (qwen35, qwen4exp_fp8, gemma4_bf16, bailing_hybrid, nemotronh,
-mistral3, ricursive, deepseek41, hyv4flash, rad_block_moe_q, rad_block_dflash2),
+mistral3, ricursive, deepseek41, hyv4flash, museglimmer, rad_block_moe_q, rad_block_dflash2),
 with upstream and community contributions by:
 
 - Deadcode and the Radiance contributors: Radiance inference engine, plugin

@@ -1,0 +1,29 @@
+# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 2x RDNA 4 (64 GiB) with Radiance v2.10.1.
+# Run with:
+#   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp2.yaml
+#
+# Notes:
+#   - Pure ktqi model: omits server.kernels so Radiance auto-loads ktqi alongside stock kernels.
+#   - With 64 GiB across 2 cards, 1M context fits with lossless bf16 KV cache (13 full-attention
+#     layers x 2 KV heads x 128). Keep vision-tower-placement: vram or switch to ram for extra KV.
+#   - Enables official DFlash-2 speculation (num-speculative-tokens: auto, depth 15).
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+models:
+  museglimmer-1.5-30b-ktq:
+    model: /path/to/muse-glimmer-1.5-30b-ktq-v1.rad
+    tp: 2
+    p2p: on
+    tp-wire: wht6
+    kv-cache-dtype: bf16
+    max-model-len: 1048576
+    max-num-seqs: 8
+    max-num-batched-tokens: 2048
+    num-speculative-tokens: auto
+    vision-tower-placement: vram
+    temp: 1.0
+    top-p: 0.95
+    top-k: 64

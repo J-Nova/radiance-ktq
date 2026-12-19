@@ -144,7 +144,8 @@ for rel in \
   architectures/nemotron35_decision_ktq.so \
   architectures/hyv4flash.so \
   architectures/ricursive_ktq.so \
-  architectures/deepseek41_ktq.so; do
+  architectures/deepseek41_ktq.so \
+  architectures/museglimmer_ktq.so; do
   if [ ! -f "$HOME_OUT/$rel" ]; then
     echo "ERROR: expected installed plugin missing: $HOME_OUT/$rel" >&2
     exit 1
@@ -271,7 +272,7 @@ if [ "$SKIP_ISOLATED" -eq 1 ]; then
   echo "=== 6. Per-plugin isolated configure & build checks (skipped: --skip-isolated) ==="
 else
   echo "=== 6. Per-plugin isolated configure & build checks ==="
-  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41; do
+  for p in KERNELS QUANT QWEN35 GEMMA4 BAILING BAILING_KERNELS NEMOTRONH NEMOTRON35_EMBED NEMOTRON35_DECISION HY4 RICURSIVE QWEN4 QWEN4_PREFILL_KERNELS DEEPSEEK41 MUSEGLIMMER; do
     PB="$WORK/only-$p"
     rm -rf "$PB"
     cmake -S "$SRC" -B "$PB" -G Ninja \
@@ -292,6 +293,7 @@ else
       -DKTQ_BUILD_QWEN4=OFF \
       -DKTQ_BUILD_QWEN4_PREFILL_KERNELS=OFF \
       -DKTQ_BUILD_DEEPSEEK41=OFF \
+      -DKTQ_BUILD_MUSEGLIMMER=OFF \
       "-DKTQ_BUILD_${p}=ON" \
       "${CCACHE_ARGS[@]}" \
       "${EXTRA_ARGS[@]}"

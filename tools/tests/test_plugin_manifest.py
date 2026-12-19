@@ -40,6 +40,7 @@ EXPECTED_PLUGINS = [
     "architectures/hyv4flash.so",
     "architectures/ricursive_ktq.so",
     "architectures/deepseek41_ktq.so",
+    "architectures/museglimmer_ktq.so",
 ]
 
 

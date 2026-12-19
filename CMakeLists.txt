@@ -41,6 +41,7 @@ option(KTQ_BUILD_RICURSIVE "Build ricursive_ktq architecture plugin and libr4d_r
 option(KTQ_BUILD_QWEN4     "Build qwen4_ktq multi-claim plugin (qwen4exp + qwen4moe + qwen4) and libr4d_qwen4moe gfx12 kernel plugin" ON)
 option(KTQ_BUILD_QWEN4_PREFILL_KERNELS "Build libr4d_qwen4_prefill gfx12 prefill kernel plugin" ${KTQ_BUILD_HIP})
 option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin (DeepSeek-V4.1-Flash)" ON)
+option(KTQ_BUILD_MUSEGLIMMER "Build museglimmer_ktq architecture plugin (Meta Muse Glimmer 1.0 / 1.5)" ON)
 option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin (NemoChonk / Mistral Large 5)" OFF)
 option(KTQ_ENABLE_PP2XTP2 "Compile opt-in experimental PP2xTP2 pipeline stage support" ON)
 
@@ -189,6 +190,9 @@ endif()
 if(KTQ_BUILD_DEEPSEEK41)
   add_subdirectory(plugins/deepseek41_ktq)
 endif()
+if(KTQ_BUILD_MUSEGLIMMER)
+  add_subdirectory(plugins/museglimmer_ktq)
+endif()
 if(KTQ_BUILD_NEMOCHONK)
   add_subdirectory(plugins/nemochonk_ktq)
   add_subdirectory(plugins/libr4d_nemochonk)
@@ -208,6 +212,7 @@ foreach(_ktq_plugin IN ITEMS
   hyv4flash
   ricursive_ktq
   deepseek41_ktq
+  museglimmer_ktq
   nemochonk_ktq
   libr4d_hy4flash
   libr4d_ricursive
