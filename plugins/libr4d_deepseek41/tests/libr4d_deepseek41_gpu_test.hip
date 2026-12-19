@@ -1410,9 +1410,9 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     }
     check(err.load() == 0, "8-rank all_gather (contiguous + row-interleaved, chain 0/1) bit-exact");
 
-    /* 8c: ar_mhc_post_collapse_rmsnorm (M=2 1-shot + M=6 2-shot tail via RADIANCE_DS41_AR8_TAIL=4) */
+    /* 8c: ar_mhc_post_collapse_rmsnorm (M=1,2 1-shot + M=6,17,32 2-shot tail via RADIANCE_DS41_AR8_TAIL=4) */
     setenv("RADIANCE_DS41_AR8_TAIL", "4", 1);
-    for (int M : { 2, 6 }) {
+    for (int M : { 1, 2, 6, 17, 32 }) {
         const int n = 512, hc = 4;
         const float eps = 1e-6f;
         const long long grp = 8300 + M;
@@ -1488,8 +1488,8 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     }
     check(err.load() == 0, "8-rank ar_mhc_post_collapse_rmsnorm (1-shot + 2-shot tail, chain 0/1) exact");
 
-    /* 8d: ar_gather_mhc_post_collapse_rmsnorm (M=2 1-shot + M=10 2-shot tail, with shared+sigmoid fold) */
-    for (int M : { 2, 10 }) {
+    /* 8d: ar_gather_mhc_post_collapse_rmsnorm (M=1,2 1-shot + M=10,17,32 2-shot tail, with shared+sigmoid fold) */
+    for (int M : { 1, 2, 10, 17, 32 }) {
         const int n = 512, hc = 4, topk = 4, T = M * topk;
         const float eps = 1e-6f;
         const long long grp = 8400 + M;
@@ -1627,7 +1627,214 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     }
     unsetenv("RADIANCE_DS41_AR8_TAIL");
     check(err.load() == 0, "8-rank ar_gather_mhc_post_collapse_rmsnorm (1-shot + 2-shot tail, chain 0/1) exact");
-    std::printf("  [PASS] 8-rank collectives on %d GPU(s) (AR8, AG8, AR8+mHC-PCN, AR8+gather+mHC-PCN, chain 0/1)\n", ngpu);
+    std::printf("  [PASS] 8-rank collectives on %d GPU(s) (AR8, AG8, AR8+mHC-PCN, AR8+gather+mHC-PCN, M=1..32, chain 0/1)\n", ngpu);
+
+    /* 8e: Odd / non-16-byte-multiple numel (1, 3, 5, 7, 3409) on a 4096-bound instance,
+     * covering all_gather (f32, bf16, i8, plus odd row-interleaved) and all_reduce (f32, bf16, fp16)
+     * across both host-mailbox and P2P (when peer access is supported between visible GPUs). */
+    bool p2p_ok = true;
+    for (int d0 = 0; d0 < ngpu && p2p_ok; ++d0) {
+        for (int d1 = 0; d1 < ngpu && p2p_ok; ++d1) {
+            if (d0 == d1) continue;
+            int can = 0;
+            if (hipDeviceCanAccessPeer(&can, d0, d1) != hipSuccess || !can) p2p_ok = false;
+        }
+    }
+    const int n_modes = p2p_ok ? 2 : 1; /* 0 = host mailbox, 1 = P2P */
+    const int odd_ns[5] = { 1, 3, 5, 7, 3409 };
+
+    /* 8e-1: all_gather odd numel (f32, bf16, i8) + odd row-interleaved (rows=5, row=3, f32) */
+    for (int p2p = 0; p2p < n_modes; ++p2p) {
+        const RadKernelInfo* ks[3] = {
+            pl.find(p2p ? "ds41_ag8_b32" : "ds41_ag8_b32_host"),
+            pl.find(p2p ? "ds41_ag8_b16" : "ds41_ag8_b16_host"),
+            pl.find(p2p ? "ds41_ag8_b8"  : "ds41_ag8_b8_host"),
+        };
+        const char* dts[3] = { "f32", "bf16", "i8" };
+        const uint32_t dt_ids[3] = { RAD_F32, RAD_BF16, RAD_I8 };
+        const int esz[3] = { 4, 2, 1 };
+        for (int di = 0; di < 3; ++di) {
+            const long long grp = 8500 + p2p * 10 + di;
+            HostBarrier bar(WS);
+            std::vector<std::thread> ths;
+            for (int r = 0; r < WS; ++r) {
+                ths.emplace_back([&, r, di, p2p]() {
+                    HIP_OK(hipSetDevice(r % ngpu));
+                    hipStream_t st = nullptr;
+                    HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+                    /* Initialize at band upper bound 4096, dispatch odd numels inside the band. */
+                    RadParam init_p[] = {
+                        RAD_INT("world_size", WS), RAD_INT("numel", 4096),
+                        RAD_STR("dtype", dts[di]), RAD_INT("tp_group", grp),
+                    };
+                    void* inst = nullptr;
+                    if (ks[di]->init(init_p, 4, r, WS, &inst) != RAD_OK || !inst) {
+                        err.fetch_add(1); return;
+                    }
+                    for (int ni = 0; ni < 5; ++ni) {
+                        const int N = odd_ns[ni];
+                        const size_t nbytes = (size_t)N * (size_t)esz[di];
+                        std::vector<uint8_t> hx(nbytes), ref((size_t)WS * nbytes);
+                        for (size_t i = 0; i < nbytes; ++i)
+                            hx[i] = (uint8_t)(((r + 1) * 37u + i * 13u + (size_t)ni) & 0xffu);
+                        for (int rr = 0; rr < WS; ++rr)
+                            for (size_t i = 0; i < nbytes; ++i)
+                                ref[(size_t)rr * nbytes + i] =
+                                    (uint8_t)(((rr + 1) * 37u + i * 13u + (size_t)ni) & 0xffu);
+                        DevBuf<uint8_t> dx(nbytes), dy((size_t)WS * nbytes);
+                        dx.upload(hx);
+                        for (int chain = 0; chain <= 1; ++chain) {
+                            dy.zero();
+                            bar.wait();
+                            RadTensor ts[2] = {
+                                make_t1(dx.ptr, dt_ids[di], N),
+                                make_t1(dy.ptr, dt_ids[di], WS * N),
+                            };
+                            RadParam ps[] = {
+                                RAD_INT("world_size", WS), RAD_INT("numel", N),
+                                RAD_STR("dtype", dts[di]), RAD_INT("row", 0), RAD_INT("chain", chain),
+                            };
+                            RadArgs a{}; a.t = ts; a.n_t = 2; a.p = ps; a.n_p = 5; a.instance = inst;
+                            if (ks[di]->launch(&a, st) != RAD_OK) err.fetch_add(1);
+                            HIP_OK(hipStreamSynchronize(st));
+                            bar.wait();
+                            if (dy.download() != ref) err.fetch_add(1);
+                        }
+                    }
+                    /* Odd row-interleaved gather for f32 (rows=5, row=3 -> numel=15, not /4). */
+                    if (di == 0) {
+                        const int rows = 5, cols = 3, N = rows * cols;
+                        std::vector<uint32_t> hx(N), ref((size_t)WS * N);
+                        for (int i = 0; i < N; ++i) hx[i] = (uint32_t)((r + 1) * 1000 + i);
+                        for (int m = 0; m < rows; ++m)
+                            for (int rr = 0; rr < WS; ++rr)
+                                for (int c = 0; c < cols; ++c)
+                                    ref[((size_t)m * WS + rr) * cols + c] =
+                                        (uint32_t)((rr + 1) * 1000 + m * cols + c);
+                        DevBuf<uint32_t> dx(N), dy((size_t)WS * N);
+                        dx.upload(hx);
+                        for (int chain = 0; chain <= 1; ++chain) {
+                            dy.zero();
+                            bar.wait();
+                            RadTensor ts[2] = {
+                                make_t2(dx.ptr, RAD_F32, rows, cols),
+                                make_t2(dy.ptr, RAD_F32, rows, WS * cols),
+                            };
+                            RadParam ps[] = {
+                                RAD_INT("world_size", WS), RAD_INT("numel", N),
+                                RAD_STR("dtype", "f32"), RAD_INT("row", cols), RAD_INT("chain", chain),
+                            };
+                            RadArgs a{}; a.t = ts; a.n_t = 2; a.p = ps; a.n_p = 5; a.instance = inst;
+                            if (ks[di]->launch(&a, st) != RAD_OK) err.fetch_add(1);
+                            HIP_OK(hipStreamSynchronize(st));
+                            bar.wait();
+                            if (dy.download() != ref) err.fetch_add(1);
+                        }
+                    }
+                    ks[di]->fini(inst);
+                    HIP_OK(hipStreamDestroy(st));
+                });
+            }
+            for (auto& t : ths) t.join();
+        }
+    }
+    check(err.load() == 0, "8-rank odd-numel all_gather (1,3,5,7,3409 + row=3, f32/bf16/i8, host+p2p, chain 0/1) bit-exact");
+
+    /* 8e-2: all_reduce odd numel (1, 3, 5, 7, 3409) across f32, bf16, fp16 (host + P2P) */
+    for (int p2p = 0; p2p < n_modes; ++p2p) {
+        const RadKernelInfo* ks[3] = {
+            pl.find(p2p ? "ds41_ar8_exact_f32" : "ds41_ar8_exact_f32_host"),
+            pl.find(p2p ? "ds41_ar8_exact_b16" : "ds41_ar8_exact_b16_host"),
+            pl.find(p2p ? "ds41_ar8_exact_b16" : "ds41_ar8_exact_b16_host"),
+        };
+        const char* dts[3] = { "f32", "bf16", "fp16" };
+        for (int di = 0; di < 3; ++di) {
+            const long long grp = 8600 + p2p * 10 + di;
+            HostBarrier bar(WS);
+            std::vector<std::thread> ths;
+            for (int r = 0; r < WS; ++r) {
+                ths.emplace_back([&, r, di, p2p]() {
+                    HIP_OK(hipSetDevice(r % ngpu));
+                    hipStream_t st = nullptr;
+                    HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+                    RadParam init_p[] = {
+                        RAD_INT("world_size", WS), RAD_INT("numel", 4096),
+                        RAD_STR("dtype", dts[di]), RAD_INT("exact", 1), RAD_INT("tp_group", grp),
+                    };
+                    void* inst = nullptr;
+                    if (ks[di]->init(init_p, 5, r, WS, &inst) != RAD_OK || !inst) {
+                        err.fetch_add(1); return;
+                    }
+                    for (int ni = 0; ni < 5; ++ni) {
+                        const int N = odd_ns[ni];
+                        if (di == 0) {
+                            std::vector<float> hx(N), ref(N, 0.0f);
+                            for (int i = 0; i < N; ++i) {
+                                hx[i] = 0.0625f * (float)(((r * 17 + i * 5) % 31) - 15);
+                                float s = 0.0f;
+                                for (int rr = 0; rr < WS; ++rr)
+                                    s += 0.0625f * (float)(((rr * 17 + i * 5) % 31) - 15);
+                                ref[i] = s;
+                            }
+                            DevBuf<float> dx(N), dy(N);
+                            dx.upload(hx);
+                            for (int chain = 0; chain <= 1; ++chain) {
+                                dy.zero();
+                                bar.wait();
+                                RadTensor ts[2] = { make_t1(dx.ptr, RAD_F32, N), make_t1(dy.ptr, RAD_F32, N) };
+                                RadParam ps[] = {
+                                    RAD_INT("world_size", WS), RAD_INT("numel", N), RAD_STR("dtype", "f32"),
+                                    RAD_INT("exact", 1), RAD_INT("chain", chain),
+                                };
+                                RadArgs a{}; a.t = ts; a.n_t = 2; a.p = ps; a.n_p = 5; a.instance = inst;
+                                if (ks[di]->launch(&a, st) != RAD_OK) err.fetch_add(1);
+                                HIP_OK(hipStreamSynchronize(st));
+                                bar.wait();
+                                if (dy.download() != ref) err.fetch_add(1);
+                            }
+                        } else {
+                            const bool is_f16 = (di == 2);
+                            const uint32_t dt_id = is_f16 ? RAD_F16 : RAD_BF16;
+                            std::vector<uint16_t> hx(N), ref(N);
+                            for (int i = 0; i < N; ++i) {
+                                auto val = [&](int rr) {
+                                    const float f = 0.0625f * (float)(((rr * 17 + i * 5) % 31) - 15);
+                                    return is_f16 ? h_f32_to_fp16(f) : h_f32_to_bf16(f);
+                                };
+                                hx[i] = val(r);
+                                float s = 0.0f;
+                                for (int rr = 0; rr < WS; ++rr)
+                                    s += is_f16 ? h_fp16_to_f32(val(rr)) : h_bf16_to_f32(val(rr));
+                                ref[i] = is_f16 ? h_f32_to_fp16(s) : h_f32_to_bf16(s);
+                            }
+                            DevBuf<uint16_t> dx(N), dy(N);
+                            dx.upload(hx);
+                            for (int chain = 0; chain <= 1; ++chain) {
+                                dy.zero();
+                                bar.wait();
+                                RadTensor ts[2] = { make_t1(dx.ptr, dt_id, N), make_t1(dy.ptr, dt_id, N) };
+                                RadParam ps[] = {
+                                    RAD_INT("world_size", WS), RAD_INT("numel", N), RAD_STR("dtype", dts[di]),
+                                    RAD_INT("exact", 1), RAD_INT("chain", chain),
+                                };
+                                RadArgs a{}; a.t = ts; a.n_t = 2; a.p = ps; a.n_p = 5; a.instance = inst;
+                                if (ks[di]->launch(&a, st) != RAD_OK) err.fetch_add(1);
+                                HIP_OK(hipStreamSynchronize(st));
+                                bar.wait();
+                                if (dy.download() != ref) err.fetch_add(1);
+                            }
+                        }
+                    }
+                    ks[di]->fini(inst);
+                    HIP_OK(hipStreamDestroy(st));
+                });
+            }
+            for (auto& t : ths) t.join();
+        }
+    }
+    check(err.load() == 0, "8-rank odd-numel all_reduce (1,3,5,7,3409, f32/bf16/fp16, host+p2p, chain 0/1) bit-exact");
+    std::printf("  [PASS] 8-rank odd-numel collectives (1,3,5,7,3409 + odd row, host%s, chain 0/1)\n",
+                p2p_ok ? "+P2P" : "");
 }
 
 }  // namespace

@@ -87,12 +87,22 @@ void test_claims(const std::string& so) {
             if (!k) continue;
             check(k->domain == RAD_DOMAIN_DEVICE, "domain == RAD_DOMAIN_DEVICE");
             check(k->priority >= 240, "priority >= 240");
-            /* Verify no C_IN constraint uses comma separators (ABI 51 requires space separators). */
+            /* Verify no C_IN constraint uses comma separators (ABI 51 requires space separators),
+             * and no row places RAD_C_DIV on dynamic ranged params (numel, M) that vary inside a
+             * band. Collectives must declare device.p2p == 1 (P2P) or == 0 (host twin). */
+            int p2p_seen = -1;
             for (int c = 0; c < k->n_constraints; ++c) {
-                if (k->constraints[c].op == RAD_C_IN) {
-                    check(k->constraints[c].sval != nullptr &&
-                              std::strchr(k->constraints[c].sval, ',') == nullptr,
+                const RadConstraint& rc = k->constraints[c];
+                if (rc.op == RAD_C_IN) {
+                    check(rc.sval != nullptr && std::strchr(rc.sval, ',') == nullptr,
                           "C_IN uses space-separated list");
+                }
+                if (rc.op == RAD_C_DIV && rc.key) {
+                    check(std::strcmp(rc.key, "numel") != 0 && std::strcmp(rc.key, "M") != 0,
+                          "no C_DIV on dynamic ranged param (numel / M)");
+                }
+                if (rc.op == RAD_C_EQ && rc.key && std::strcmp(rc.key, "device.p2p") == 0) {
+                    p2p_seen = (int)rc.ival;
                 }
             }
             const bool is_coll = (i < 14);
@@ -101,6 +111,9 @@ void test_claims(const std::string& so) {
             check(chn_fn(i) == 2, "rad_kernel_chain == 2");
             if (is_coll) {
                 check(k->init != nullptr && k->fini != nullptr, "collective has init and fini");
+                const bool is_host_row = std::strstr(k->name, "_host") != nullptr;
+                check(p2p_seen == (is_host_row ? 0 : 1),
+                      "collective declares device.p2p == 1 (P2P) or 0 (_host)");
             }
             if (std::strcmp(k->name, "ds41_gemm_nt_ggml_pair_q8_0") == 0) {
                 saw_pair = true;
