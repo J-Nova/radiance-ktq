@@ -134,6 +134,15 @@ class TestRadisaAuditOot(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("[dry-run] jobs=4 strict=True", res.stdout)
 
+        res_bad_to = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--dry-run", "--timeout", "-1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bad_to.returncode, 2)
+        self.assertIn("--timeout must be >= 0", res_bad_to.stderr)
+
     def test_parallel_dedup_cache_and_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)

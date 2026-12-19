@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""bump_radiance_version.py -- keep target Radiance version and plugin ABI synced repo-wide.
+"""Keep the target Radiance version and plugin ABI synced across the repository.
 
-Reads radiance-target.json as the single source of truth and either:
-- Checks (--check) that CMake, Dockerfiles, CI workflows, and helper scripts match it, or
-- Updates (--version X.Y.Z --abi N) all tracked target files deterministically in one pass.
+Reads radiance-target.json as the single source of truth.
+- --check verifies that CMake, Dockerfiles, CI workflows, templates, and scripts match.
+- --version X.Y.Z --abi N updates all tracked target files in one pass.
 """
 
 from __future__ import annotations
@@ -142,6 +142,25 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
             ],
         ),
         (
+            ".gitea/PULL_REQUEST_TEMPLATE.md",
+            [
+                (r"(stilldeadcode/radiance:)\d+\.\d+\.\d+", rf"\g<1>{ver}"),
+            ],
+        ),
+        (
+            ".gitea/ISSUE_TEMPLATE/bug_report.md",
+            [
+                (r"(for example `v)\d+\.\d+\.\d+(`, ABI )\d+", rf"\g<1>{ver}\g<2>{abi}"),
+                (r"(ktq-)\d+\.\d+\.\d+(-r\d+\.\d+\.\d+)", rf"\g<1>{ver}\g<2>"),
+            ],
+        ),
+        (
+            "tools/auto_release_gate.sh",
+            [
+                (r'(2>/dev/null \|\| echo ")\d+\.\d+\.\d+("\))', rf"\g<1>{ver}\g<2>"),
+            ],
+        ),
+        (
             "tools/verify_oot.sh",
             [
                 (r"(Radiance ABI )\d+( SDK prefix)", rf"\g<1>{abi}\g<2>"),
@@ -229,8 +248,8 @@ def main(argv: list[str]) -> int:
         description="Sync or check Radiance target version and plugin ABI across radiance-ktq."
     )
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", default="", help="Target Radiance SemVer (e.g. 2.9.0)")
-    ap.add_argument("--abi", type=int, default=0, help="Target Radiance plugin ABI integer (e.g. 50)")
+    ap.add_argument("--version", default="", help="Target Radiance SemVer (e.g. 2.11.0)")
+    ap.add_argument("--abi", type=int, default=0, help="Target Radiance plugin ABI integer (e.g. 52)")
     ap.add_argument("--check", action="store_true", help="Verify all files match radiance-target.json")
     ap.add_argument("--dry-run", action="store_true", help="Show files that would change without editing")
     args = ap.parse_args(argv[1:])

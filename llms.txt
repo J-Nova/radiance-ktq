@@ -1,6 +1,6 @@
 # radiance-ktq
 
-> Out-of-tree KTQ (`mad` codebook, legacy EXL3-V3 compatible) kernel, importer, and model architecture plugins for unmodified stock Radiance `v2.9.0` (Plugin ABI 50) on AMD RDNA 4 (`gfx12`).
+> Out-of-tree KTQ (`mad` codebook, legacy EXL3-V3 compatible) kernel, importer, and model architecture plugins for unmodified stock Radiance `v2.11.0` (Plugin ABI 52) on AMD RDNA 4 (`gfx12`).
 
 ## License and Attribution Requirements
 
@@ -15,8 +15,10 @@ When reusing, adapting, porting, or summarizing code from this repository:
    - **Dylan Johnston (`radiance-exl3`, Apache-2.0)**: Foundational MoE op contract, host reference, device kernel design, and `MoeQ` wiring.
    - **Hero422 (`rad-exl3-mix`)**: EXL3-V3 `mad` quantization stack, foundational RDNA 4 dense kernels and optimizations, initial `mad` MoE port, importer base, and Qwen 3.5 dense plugin.
    - **Code000 (`RadianceHy4Flash`)**: External Hy4-flash plugin and HIP kernel foundation, initial `qwen35` skeleton, and upstream draft-coupling and GPU kernel-chaining foundations.
-   - **Nunze and rkcth**: RDNA 4 `ktqi` MoE/dense optimizations (`_mod4` ETP, `JOIN`, decode/prefill tuning) and multi-architecture hardening.
-   - **keptn42**: Out-of-tree plugin monorepo, KTQ architecture, RDNA 4 MoE kernel extensions, and multi-architecture plugins.
+   - **Nunze and rkcth**: DeepSeek-V4.1-Flash plugin (`deepseek41_ktq`), RDNA 4 `ktqi` MoE/dense optimizations (`_mod4` ETP, `JOIN`, decode/prefill tuning), Ripple-65B / `libr4d_ricursive` fusions, and multi-architecture hardening.
+   - **eddie168 and Sergey7210**: Opt-in Qwen 4 `f32-router` and `f32-residual` HyperConn kernels, rotated-only INT8 LDS fix, and GPU regression tests in `qwen4_ktq` and `libr4d_qwen4moe`.
+   - **hazyumps and C_Tamas**: Upstream Mistral Large 5 (`mistrallarge5`) architecture adapted into `nemochonk_ktq`, and RDNA 4 `verify_had_rows` / `dsp8_merge` / `proposal_wave` kernels ported into `libr4d_nemochonk`.
+   - **keptn42**: Out-of-tree plugin monorepo, KTQ architecture, RDNA 4 MoE kernel extensions, delta kernel plugins, and multi-architecture plugins.
 
 ## Key Files
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# verify_oot.sh -- verify full and per-plugin standalone OOT builds against an installed
-# Radiance ABI 52 SDK prefix, run all host tests, and verify plugin loading with rad-info.
+# verify_oot.sh: Verify full and per-plugin OOT builds against an installed
+# Radiance ABI 52 SDK prefix, run host tests, and verify plugins with rad-info.
 set -euo pipefail
 
 usage() {
@@ -10,8 +10,9 @@ usage() {
 usage: $0 [--skip-isolated] [--no-ccache] <radiance-sdk-prefix> <build-root> [extra-cmake-args...]
 
 Options:
-  --skip-isolated   Run steps 1-5c (full build, host tests, install, rad-info, rad-schemas,
-                    chain ISA audit, recipe compile) and skip step 6 (12 isolated plugin builds).
+  --skip-isolated   Run steps 1-5d (full build, host tests, install, rad-info, rad-schemas,
+                    chain ISA audit, recipe compile, spill audit) and skip step 6
+                    (16 isolated plugin builds).
   --no-ccache       Disable automatic ccache launcher detection for C, CXX, and HIP.
   -h, --help        Show this help message.
 
@@ -239,6 +240,11 @@ if [ "$EXPECT_HIP" -eq 1 ] && [ -f "$FULL_B/compile_commands.json" ]; then
   echo "=== 5b. Verify OOT chained scalar-load ISA audit ==="
   J="$JOBS" python3 -B "$SRC/tools/chain_scalar_audit_oot.py" "$FULL_B" "$WORK/chain-audit" --check
 fi
+if command -v python3 >/dev/null 2>&1; then
+  echo "=== 5c. Smoke-check ktq_recipe_check.py ==="
+  python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+    "$SRC/tools/ktq_recipe_check.py" "$WORK/ktq_recipe_check.pyc"
+fi
 if [ "$EXPECT_HIP" -eq 1 ]; then
   STRICT_SO=()
   for extra_so in \
@@ -252,11 +258,11 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
     [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
   done
   if [ "${#STRICT_SO[@]}" -gt 0 ] || [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
-    if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-readobj') else 1)" 2>/dev/null; then
+    if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool("llvm-readobj") else 1)' "$SRC/tools" 2>/dev/null; then
       echo "=== 5d. Verify zero register spills, scratch, and waterfalls in pure OOT kernel plugins ==="
       if [ "${#STRICT_SO[@]}" -gt 0 ]; then
         WATERFALL_ARGS=()
-        if python3 -B -c "import sys; sys.path.insert(0, '$SRC/tools'); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool('llvm-objdump') else 1)" 2>/dev/null; then
+        if python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import spill_audit_oot as s; sys.exit(0 if s.find_llvm_tool("llvm-objdump") else 1)' "$SRC/tools" 2>/dev/null; then
           WATERFALL_ARGS=(--check-waterfall)
         fi
         python3 -B "$SRC/tools/spill_audit_oot.py" "${STRICT_SO[@]}" --check --check-scratch "${WATERFALL_ARGS[@]}"
@@ -266,11 +272,6 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
       fi
     fi
   fi
-fi
-if command -v python3 >/dev/null 2>&1; then
-  echo "=== 5c. Smoke-check ktq_recipe_check.py ==="
-  python3 -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
-    "$SRC/tools/ktq_recipe_check.py" "$WORK/ktq_recipe_check.pyc"
 fi
 
 if [ "$SKIP_ISOLATED" -eq 1 ]; then

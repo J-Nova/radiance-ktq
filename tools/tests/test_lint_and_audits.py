@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,11 @@ import validate_ci_configs as vcc  # noqa: E402
 
 class TestLintAndAudits(unittest.TestCase):
     def test_lint_repo_passes_clean_on_monorepo(self) -> None:
-        errors, n_md, n_ascii = lr.run_lint(str(REPO_ROOT), privacy=True)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            errors, n_md, n_ascii = lr.run_lint(str(REPO_ROOT), privacy=True)
+        res_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warns, [], f"unexpected ResourceWarning(s): {res_warns}")
         self.assertEqual(errors, [], "\n".join(errors))
         self.assertGreaterEqual(n_md, 20)
         self.assertGreaterEqual(n_ascii, 100)
@@ -48,10 +53,10 @@ class TestLintAndAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sample = root / "doc.md"
-            sample.write_text("Host vm125 uses /mnt/archiv/x and exl3i.\n", encoding="utf-8")
+            sample.write_text("Host vm125 and forge-pi use /mnt/archiv/x and exl3i.\n", encoding="utf-8")
             p_errs: list[str] = []
             lr.check_privacy([str(sample)], p_errs, str(root))
-            self.assertEqual(len(p_errs), 2, p_errs)
+            self.assertEqual(len(p_errs), 3, p_errs)
 
             l_errs: list[str] = []
             lr.check_legacy_names([str(sample)], l_errs, str(root))

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""create_draft_release.py -- Modus-1/2 safe Draft-only Codeberg release stager.
+"""Stage verified Draft-only Codeberg releases with strict safety checks.
 
-Safety invariants (strict):
-  - Always runs check_release_ready.py gates first and aborts on any failure.
-  - Always creates or updates a Codeberg release with draft=true (NEVER publishes
-    a live release and NEVER pushes git tags).
+Safety invariants:
+  - Runs check_release_ready.py gates first and aborts on any failure.
+  - Creates or updates a Codeberg release with draft=true only. Never publishes
+    a live release and never pushes git tags.
   - Refuses to modify or overwrite an already-published non-draft release.
   - Validates pure-ASCII release notes and verifies uploaded asset byte sizes.
 
-Zero external dependencies (Python 3 stdlib only).
+Uses Python 3 standard library only.
 """
 
 from __future__ import annotations
@@ -165,7 +165,7 @@ def main(argv: list[str]) -> int:
         description="Stage a verified Draft-only release on Codeberg (never publishes live releases)."
     )
     ap.add_argument("--repo", default=str(REPO_ROOT))
-    ap.add_argument("--version", required=True, help="Release tag (e.g. ktq-2.9.0-r0.6.7)")
+    ap.add_argument("--version", required=True, help="Release tag (e.g. ktq-2.11.0-r0.7.0)")
     ap.add_argument("--name", default="", help="Optional release title")
     ap.add_argument("--target-commitish", default="main", help="Target branch or commit for Draft release")
     ap.add_argument("--commit", default="", help="Commit SHA to check CI status against (default: HEAD)")
@@ -218,8 +218,9 @@ def main(argv: list[str]) -> int:
         "draft": True,
         "prerelease": False,
     }
-    # Hard Modus-2 invariant: never allow non-draft publish through this tool.
-    assert payload["draft"] is True
+    # Hard Draft-only invariant: never allow non-draft publish through this tool.
+    if payload.get("draft") is not True:
+        raise RuntimeError("draft-only release invariant violated")
 
     if args.dry_run:
         print(f"[dry-run] Target repo  : {args.target_repo}")

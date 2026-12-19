@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# package_release.sh -- package built radiance-ktq plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
+# package_release.sh: Package built radiance-ktq plugins into a release tarball,
+# SHA-256 checksum file, and plugin-manifest.json.
 #
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir> [--channel <stable|experimental>] [--requires-core <flavor>] [--core-image <oci-ref>]
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home ktq-2.9.0-r0.6.8 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.11.0-r0.7.0 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
 if [ "$#" -lt 4 ]; then
@@ -27,14 +28,17 @@ CORE_IMAGE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --channel)
+      [ "$#" -ge 2 ] || { echo "ERROR: --channel requires a value" >&2; exit 2; }
       CHANNEL="$2"
       shift 2
       ;;
     --requires-core)
+      [ "$#" -ge 2 ] || { echo "ERROR: --requires-core requires a value" >&2; exit 2; }
       REQUIRES_CORE="$2"
       shift 2
       ;;
     --core-image)
+      [ "$#" -ge 2 ] || { echo "ERROR: --core-image requires a value" >&2; exit 2; }
       CORE_IMAGE="$2"
       shift 2
       ;;

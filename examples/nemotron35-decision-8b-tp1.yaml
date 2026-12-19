@@ -1,4 +1,4 @@
-# Nemotron-3.5-Decision-8B KTQ on 1x RDNA 4 with stock Radiance v2.10.1.
+# Nemotron-3.5-Decision-8B KTQ-v1 on 1x RDNA 4 with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/nemotron35-decision-8b-tp1.yaml
 #

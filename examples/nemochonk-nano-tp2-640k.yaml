@@ -16,7 +16,7 @@
 #     -v /path/to/ktq-home:/home_oot:ro \
 #     -v /path/to/rad-dir:/rad:ro \
 #     -v /path/to/nemochonk-nano-tp2-640k.yaml:/config/radiance.yaml:ro \
-#     -e RADIANCE_HOME=/home_oot \
+#     -e RADIANCE_HOME=/home_oot:/opt/radiance/share/radiance \
 #     -e KTQI_MOE_H_A8=1 \
 #     -e ROCR_VISIBLE_DEVICES=0,1 \
 #     stilldeadcode/radiance:2.11.0 \

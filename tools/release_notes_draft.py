@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-"""release_notes_draft.py -- generate a structured release-notes draft and contributor list.
+"""Generate a structured release-notes draft and contributor summary list.
 
-Reads git history between <prev-tag> and <head-ref> and produces an ASCII-clean Markdown
-draft matching CHANGELOG.md conventions, with Codeberg contributor links.
+Reads git history between <prev-tag> and <head-ref> and writes a pure-ASCII
+Markdown draft matching CHANGELOG.md conventions with contributor links.
 """
 
 import argparse
@@ -21,10 +21,20 @@ KNOWN_HANDLES = {
     "rkcth": ("rkcth", "https://codeberg.org/rkcth"),
     "nunze": ("Nunze", "https://codeberg.org/Nunze"),
     "lorenz lamping": ("Nunze", "https://codeberg.org/Nunze"),
+    "eddie168": ("eddie168", "https://codeberg.org/eddie168"),
+    "eddie168168": ("eddie168", "https://codeberg.org/eddie168"),
+    "sergey7210": ("Sergey7210", "https://codeberg.org/Sergey7210"),
+    "c_tamas": ("C_Tamas", "https://codeberg.org/C_Tamas"),
+    "aex90832": ("aex90832", "https://codeberg.org/aex90832"),
     "krisf": ("krisf", "https://codeberg.org/krisf"),
     "corndog2000": ("corndog2000", "https://codeberg.org/corndog2000"),
+    "hazyumps": ("hazyumps", "https://codeberg.org/hazyumps"),
+    "hugypufy": ("hugypufy", "https://codeberg.org/hugypufy"),
+    "cybermonkey": ("CyberMonkey", "https://codeberg.org/CyberMonkey"),
     "code000": ("Code000", "https://github.com/Code000-211"),
     "dylan johnston": ("Dylan Johnston", "https://github.com/Dyluhn"),
+    "glowsourceai": ("GlowsourceAI", "https://huggingface.co/GlowsourceAI"),
+    "1337hero": ("1337hero", "https://huggingface.co/1337Hero"),
 }
 
 REPO_WEB_URL = "https://codeberg.org/keptn42/radiance-ktq"

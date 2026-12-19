@@ -1,11 +1,11 @@
-# Ricursive Ripple-65B-Preview KTQ (or legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.9.0.
+# Ricursive Ripple-65B-Preview KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/ripple-65b-tp2.yaml
 #
 # Notes:
 #   - `tp-wire: exact` matches gated KLD and BetterBench baselines; `tp-wire: wht6` trades
 #     6-bit WHT all-reduce quantization for lower TP2 wire bandwidth.
-#   - Stock v2.9.0 `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` OpenAI
+#   - Stock v2.11.0 `core/text/chatfmt.cpp` does not yet support Hermes `TAG_WITH_JSON` OpenAI
 #     `tools=[...]` parsing (`<think>` / `</think>` reasoning tags work via `ricursive_ktq`).
 
 server:
@@ -23,6 +23,6 @@ models:
     max-model-len: 131072
     max-num-seqs: 8
     max-num-batched-tokens: 4096
-    # DFlash2 trained block is 16 (depth 15); stock v2.6.0 raises draft-coupling to depth <= 15.
+    # DFlash2 trained block is 16 (depth 15); stock Radiance supports draft-coupling up to depth 15.
     num-speculative-tokens: auto
     draft-window: adaptive

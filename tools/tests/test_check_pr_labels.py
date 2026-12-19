@@ -97,6 +97,79 @@ class TestCheckPrLabels(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("does not exist", err.getvalue())
 
+    def test_live_fallback_resolves_opened_race_and_handles_unlabeled_and_errors(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        state = {"status": 200, "body": [{"name": "bug"}, {"name": "area:ci"}]}
+
+        class FakeApi(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                raw = json.dumps(state["body"]).encode("utf-8")
+                self.send_response(state["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), FakeApi)
+        port = srv.server_address[1]
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        old_api = os.environ.get("FORGEJO_API_URL")
+        os.environ["FORGEJO_API_URL"] = f"http://127.0.0.1:{port}/api/v1"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ev = Path(tmp) / "event.json"
+                # 1. Stale opened snapshot with empty labels passes via live API fallback.
+                ev.write_text(
+                    json.dumps({
+                        "action": "opened",
+                        "repository": {"full_name": "keptn42/radiance-ktq"},
+                        "pull_request": {"number": 42, "labels": []},
+                    }),
+                    encoding="utf-8",
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = cpl.main(["--event", str(ev), "--live-fallback", "--settle-seconds", "0"])
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertIn("bug", out.getvalue())
+
+                # 2. Unlabeled PR where live API also has no type label still fails (rc=1).
+                state["body"] = [{"name": "area:ci"}]
+                ev.write_text(
+                    json.dumps({
+                        "action": "unlabeled",
+                        "repository": {"full_name": "keptn42/radiance-ktq"},
+                        "pull_request": {"number": 42, "labels": [{"name": "area:ci"}]},
+                    }),
+                    encoding="utf-8",
+                )
+                out2, err2 = io.StringIO(), io.StringIO()
+                with redirect_stdout(out2), redirect_stderr(err2):
+                    rc2 = cpl.main(["--event", str(ev), "--live-fallback", "--settle-seconds", "0"])
+                self.assertEqual(rc2, 1)
+                self.assertIn("missing a required type label", err2.getvalue())
+
+                # 3. API error falls back cleanly to event payload (rc=1, not rc=2).
+                state["status"] = 500
+                out3, err3 = io.StringIO(), io.StringIO()
+                with redirect_stdout(out3), redirect_stderr(err3):
+                    rc3 = cpl.main(["--event", str(ev), "--live-fallback", "--settle-seconds", "0"])
+                self.assertEqual(rc3, 1)
+                self.assertIn("live PR label fallback failed", err3.getvalue())
+        finally:
+            if old_api is None:
+                os.environ.pop("FORGEJO_API_URL", None)
+            else:
+                os.environ["FORGEJO_API_URL"] = old_api
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
