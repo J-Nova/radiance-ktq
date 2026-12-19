@@ -6,8 +6,8 @@
 #   - Doubles max-num-batched-tokens (4096 -> 8192) for faster 32K-128K prompt prefill while keeping
 #     embedding-placement: ram (measured faster on decode than embedding-placement: vram on TP2).
 #   - Caps max-model-len at 262144 (256K) so the larger activation arena still leaves ample FP8 KV
-#     headroom (~700K+ tokens, ~2.7x full 256K sessions) in 32 GiB/card VRAM.
-#   - Use examples/nemochonk-nano-tp2-640k.yaml if you need 640K single-session context.
+#     headroom (~840K+ tokens, ~3.2x full 256K sessions) in 32 GiB/card VRAM.
+#   - Use examples/nemochonk-nano-tp2-1m.yaml if you need full 1M context at batch 4096.
 
 server:
   host: "127.0.0.1"
@@ -19,7 +19,7 @@ models:
     model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8

@@ -1,16 +1,22 @@
 # mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Full 1M Context Profile (1,048,576 context, 1,109,824 FP8 KV tokens, Vision in RAM).
+# All-VRAM TP2 Full 1M Context Profile (1,048,576 context, 1,117,408 FP8 KV tokens, batch=4096, Vision in RAM).
 #
 # Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
-#   - Uses max-num-batched-tokens: 2048 to shrink the activation arena from 2.06 GiB to 1.37 GiB/card,
-#     freeing 6.36 GiB/card for FP8 KV cache (1,109,824 tokens = 1.1 full 1M sessions in VRAM).
-#   - Want faster long-prompt prefill instead of full 1M? Use examples/nemochonk-nano-tp2-640k.yaml
-#     (max-num-batched-tokens: 4096, 976,544-token KV pool = 1.5x 640K sessions, 8.9K/7.9K prefill).
+#   - Uses lossless tp-wire: exact, width-split routed MoE, pass_rows=2048 MoE chunk cap, and
+#     omitted unused BF16 eff.x plane so full 1M context fits in all-VRAM at max-num-batched-tokens: 4096
+#     (1.26 GiB/card activation arena, 6.40 GiB/card FP8 KV cache = 1,117,408 tokens = 1.1x full 1M sessions).
+#   - Optional: pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on) to skip the remaining 12
+#     KTQ down prep launches (~0.06 ms/step faster, bit-identical KLD).
 #
-# Verified live startup on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
-#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
-#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 2048)
-#   - VRAM KV cache (fp8): 6.36 GiB/card (1,109,824 tokens = 1.1x full 1,048,576 sessions, 0 warnings)
+# Verified live on 2x R9700 (31.86 GiB/card, 230 W, BetterBench 26.12.2.2, temp=1.0, 20 passes/cat):
+#   - VRAM weights: 23.37 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 1.26 GiB/card (max-num-batched-tokens: 4096)
+#   - VRAM KV cache (fp8): 6.40 GiB/card (1,117,408 tokens = 1.1x full 1,048,576 sessions, 0 warnings)
+#   - Combined b=1 decode: 242.3 tok/s (JSON 274.3, File Edit 270.4, Math 267.7, Summ 260.4, Code 252.7)
+#   - Update p50 / p99: 10.2 ms / 12.5 ms, best decode step: 9.71 ms, TTFT p50: 53 ms
+#   - Concurrency c=1..8 (48/48 OK): c=1 232.5 (255.0 per-req) | c=2 344.2 | c=4 491.0 | c=8 627.3 tok/s
+#   - Live non-repetitive needles at batch=4096: 203.8K hit in 41.8s (4,870 eff tok/s),
+#     955.5K hit in 519.9s (1,838 eff tok/s, 91% of 1M context in all-VRAM)
 #   - Host RAM total RSS: ~11.2 GiB (token embedding + BF16 Pixtral vision + staging)
 
 server:
@@ -23,7 +29,7 @@ models:
     model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8
@@ -50,7 +56,7 @@ models:
     checkpoint-dtype: bf16
     max-model-len: 1048576
     max-num-seqs: 8
-    max-num-batched-tokens: 2048
+    max-num-batched-tokens: 4096
     temp: 1.0
     top-p: 1.0
     min-p: 0.005
