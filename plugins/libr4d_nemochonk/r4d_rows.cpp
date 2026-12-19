@@ -160,6 +160,7 @@ static const RadParamSpec pArWresWrite[] = {
     P_INT("streams"),
     P_F64("max_forget"),
     P_STR("dtype"),
+    P_INTO("reduce_u2"),
 };
 static const RadOperandSpec oArWresWrite[] = {
     { "u",  RAD_OPD_IN,     0 },
@@ -255,6 +256,27 @@ static const RadParamSpec pArWresWriteRead[] = {
     P_F64("max_forget"),
     P_F64("eps"),
     P_STR("dtype"),
+    P_INTO("reduce_u2"),
+};
+static const RadParamSpec pArWresWriteReadout[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("streams"),
+    P_F64("max_forget"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_INTO("reduce_u2"),
+};
+static const RadOperandSpec oArWresWriteReadout[] = {
+    { "u",     RAD_OPD_IN,     0 },
+    { "u2",    RAD_OPD_IN,     1 },
+    { "wl",    RAD_OPD_WEIGHT, 0 },
+    { "rl",    RAD_OPD_WEIGHT, 0 },
+    { "s",     RAD_OPD_INOUT,  0 },
+    { "r_out", RAD_OPD_WEIGHT, 0 },
+    { "w_out", RAD_OPD_WEIGHT, 0 },
+    { "y",     RAD_OPD_OUT,    0 },
 };
 static const RadOperandSpec oArWresWriteRead1[] = {
     { "u",    RAD_OPD_IN,     0 },
@@ -424,6 +446,15 @@ static const RadOperandSpec oMtpJoinHq[] = {
     { "rx",   RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pMtpArEhHq[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+    P_INTO("shard_rank"),
+};
 static const RadParamSpec pMtpArNormHq[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -432,6 +463,13 @@ static const RadParamSpec pMtpArNormHq[] = {
     P_F64("eps"),
     P_STR("dtype"),
 };
+static const RadOperandSpec oMtpArX0Hq[] = {
+    { "x0", RAD_OPD_INOUT,  0 },
+    { "an", RAD_OPD_WEIGHT, 0 },
+    { "q8", RAD_OPD_OUT,    0 },
+    { "s8", RAD_OPD_OUT,    0 },
+    { "xo", RAD_OPD_OUT,    1 },
+};
 static const RadParamSpec pMtpArHeadI8[] = {
     P_INT("world_size"),
     P_INT("M"),
@@ -439,6 +477,7 @@ static const RadParamSpec pMtpArHeadI8[] = {
     P_INT("group"),
     P_F64("eps"),
     P_STR("dtype"),
+    P_INTO("reduce_u2"),
 };
 static const RadOperandSpec oMtpArHeadI8[] = {
     { "sout", RAD_OPD_IN,     0 },
@@ -496,12 +535,16 @@ static const RadOpSchema kSchemas[] = {
            "Fused MTP RMSNorm(emb) + RMSNorm(hid) + concat + FWHT128 + symmetric int8 quant"),
     SCHEMA("mtp_join_dual_norm_had_quant_i8g", pMtpNormHq, oMtpJoinHq,
            "Fused MTP optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g (ffn + route)"),
-    SCHEMA("mtp_ar_enorm_hnorm_had_quant_i8g", pMtpArNormHq, oMtpEhHq,
+    SCHEMA("mtp_ar_enorm_hnorm_had_quant_i8g", pMtpArEhHq, oMtpEhHq,
            "TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid; hn) + concat + FWHT128 + i8g"),
+    SCHEMA("mtp_ar_x0_rmsnorm_had_quant_i8g", pMtpArNormHq, oMtpArX0Hq,
+           "TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128 + symmetric int8 quant"),
     SCHEMA("mtp_ar_join_dual_norm_had_quant_i8g", pMtpArNormHq, oMtpJoinHq,
            "TP2 P2P AR(br[src]) + optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g"),
     SCHEMA("mtp_ar_add2_rmsnorm_quant_i8", pMtpArHeadI8, oMtpArHeadI8,
            "TP2 P2P AR(sout) + rout + r1 + RMSNorm -> hidden + step-order quant_act_i8"),
+    SCHEMA("ar_wres_write_readout_rmsnorm", pArWresWriteReadout, oArWresWriteReadout,
+           "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
 };
 
 /* ==================================================================================== kernels */
@@ -684,7 +727,7 @@ static const RadConstraint cLayerNormHq128[] = {
 };
 
 static const RadConstraint cMoeMxUpRelu2Fp8[] = {
-    C_GE("M", 1), C_LE("M", 8),
+    C_GE("M", 1), C_LE("M", 32),
     C_GE("N", 32), C_DIV("N", 32),
     C_GE("K", 128), C_LE("K", 1024), C_DIV("K", 128),
     C_GE("n_expert", 2), C_LE("n_expert", 512),
@@ -692,7 +735,7 @@ static const RadConstraint cMoeMxUpRelu2Fp8[] = {
     C_IN("dtype", "mxfp4a8"),
 };
 static const RadConstraint cMoeMxDownDecode[] = {
-    C_GE("M", 1), C_LE("M", 8),
+    C_GE("M", 1), C_LE("M", 32),
     C_GE("N", 4), C_DIV("N", 4),
     C_GE("K", 128), C_DIV("K", 128),
     C_GE("n_expert", 2), C_LE("n_expert", 512),
@@ -733,14 +776,21 @@ static const RadConstraint cMtpArHeadI8[] = {
     C_EQ("n", 3072), C_EQ("group", 128),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cArWresWriteReadout[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16"),
+};
 
-/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..39] = chained (chain=2). */
+/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..42] = chained (chain=2). */
 constexpr int kFirstChainedIdx    = 4;
 constexpr int kArWresWriteIdx     = 13;
 constexpr int kArWresReadFirstIdx = 18;
 constexpr int kArWresReadLastIdx  = 23; /* 18..21 wres_write_read, 22..23 ar_moe_gather */
 constexpr int kMtpArFirstIdx      = 35;
-constexpr int kMtpArLastIdx       = 39; /* 35..39 TP2 MTP collective AR+junction fusions */
+constexpr int kMtpArLastIdx       = 42; /* 35..42 TP2 collective MTP + block-39 readout fusions */
 
 static const RadKernelInfo kKernels[] = {
     /* 0 */
@@ -1007,8 +1057,8 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_layernorm_had_quant_i8g, nullptr, nullptr, 0 },
     /* 28 */
     { "nemo_moe_mxfp4_up_relu2_fp8", "moe_mxfp4_up_relu2_fp8", "moe",
-      "Chained persistent direct-dot BF16->MXFP8->MXFP4 up + clamped ReLU^2 + UE8M0 FP8 (M <= 8)",
-      "M 1..8, N % 32 == 0, K 128..1024 (% 128), n_expert 2..512, top_k 1..32, mxfp4a8",
+      "Chained persistent direct-dot BF16->MXFP8->MXFP4 up + clamped ReLU^2 + UE8M0 FP8 (M <= 32)",
+      "M 1..32, N % 32 == 0, K 128..1024 (% 128), n_expert 2..512, top_k 1..32, mxfp4a8",
       "Replaces quant_act_fp8 + unchained 16K-WG up + relu2_clamped_quant_fp8 with 1 chained op",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cMoeMxUpRelu2Fp8), NOTUNE,
@@ -1016,8 +1066,8 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_moe_mxfp4_up_relu2_fp8, nullptr, nullptr, 0 },
     /* 29 */
     { "nemo_moe_mxfp4_down_decode", "moe_mxfp4_down_decode", "moe",
-      "Chained persistent direct-dot MXFP4 down projection for decode/verify (M <= 8)",
-      "M 1..8, N % 4 == 0, K % 128 == 0, n_expert 2..512, top_k 1..32, mxfp4a8",
+      "Chained persistent direct-dot MXFP4 down projection for decode/verify (M <= 32)",
+      "M 1..32, N % 4 == 0, K % 128 == 0, n_expert 2..512, top_k 1..32, mxfp4a8",
       "Zero-LDS 512B coalesced wave-per-col direct E2M1xE4M3 dot saturating HBM bandwidth",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cMoeMxDownDecode), NOTUNE,
@@ -1027,7 +1077,7 @@ static const RadKernelInfo kKernels[] = {
     { "nemo_ple_conv_w4_bf16", "ple_conv", "norm",
       "Chained vectorized RDNA4 depthwise causal conv1d + SiLU (width=4, dilation=1, 4 ch/lane)",
       "n % 4 == 0, width=4, dilation=1, bf16",
-      "1-wave/128-ch (66 WGs at n=8448), uint2 coalesced x/y/w, 3-tap shift regs, fast __expf",
+      "1-wave/128-ch (66 WGs at n=8448), uint2 coalesced x/y/w, 3-tap shift regs, IEEE expf",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cPleConvW4Bf16), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_ple_conv_w4_bf16, nullptr,
@@ -1118,6 +1168,36 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8, nullptr, nullptr, 0 },
+    /* 40 */
+    { "nemo_ar_wres_write_readout_rmsnorm", "ar_wres_write_readout_rmsnorm", "ar",
+      "Chained TP2 P2P AR + wide-residual write + WideReadout + final RMSNorm (n=3072)",
+      "world_size=2, M 1..64, n=3072, streams 1..8, bf16",
+      "Eliminates block-39 wres_read + rmsnorm launches and 3-stream S round-trip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cArWresWriteReadout), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_ar_wres_write_readout_rmsnorm, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_readout_rmsnorm, nullptr, nullptr, 0 },
+    /* 41 */
+    { "nemo_mtp_ar_x0_rmsnorm_i8g256", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=256",
+      "world_size=2, M 1..64, n=3072, group=256, bf16",
+      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq256), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 42 */
+    { "nemo_mtp_ar_x0_rmsnorm_i8g128", "mtp_ar_x0_rmsnorm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(x0) in-place + RMSNorm(an) + FWHT128/i8 g=128",
+      "world_size=2, M 1..64, n=3072, group=128, bf16",
+      "Fuses col-sharded mtp.eh_proj all_reduce into MTP attention norm+quant",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq128), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */

@@ -4,7 +4,7 @@
  * dilation=1, BF16) for NemoChonk GDP mixers (n = 8448 -> 66 WGs = full 64-CU saturation):
  *   32 threads/WG (1 wave32) x 4 contiguous channels/thread = 128 channels/WG,
  *   uint2 (8B) coalesced x/y/resid loads & stores, 3-tap register shift window,
- *   fast hardware __expf SiLU, and fused speculative/commit conv-state write-back.
+ *   IEEE expf SiLU, and fused speculative/commit conv-state write-back.
  */
 
 #include <hip/hip_runtime.h>
@@ -27,7 +27,7 @@ __device__ __forceinline__ uint16_t pc_rne_bf16(float f) {
 }
 
 __device__ __forceinline__ float pc_silu_fast(float z) {
-    return z / (1.0f + __expf(-z));
+    return z / (1.0f + expf(-z));
 }
 
 __device__ __forceinline__ uint2 pc_ld_u2(const uint16_t* p) {

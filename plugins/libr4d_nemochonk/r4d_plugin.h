@@ -48,6 +48,8 @@ int  r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_read_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_ar_wres_write_read2_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_read2_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_wres_write_readout_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
@@ -91,8 +93,10 @@ int  r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadParam* p, int n_p, in
 int  r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Phase 4 Wave 4c: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
+/* Phase 4 Wave 4c & Round 5: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
 int  r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

@@ -504,3 +504,38 @@ extern "C" int r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, in
     };
     return pick(out, operand, l, 8);
 }
+
+extern "C" int r4d_shape_nemo_ar_wres_write_readout_rmsnorm(const RadParam* p, int n_p,
+                                                            int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 1);
+    const int64_t n  = pi(p, n_p, "n", 3072);
+    const int64_t ns = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n != 3072 || ns < 1 || ns > 8) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[8] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_BF16, M, ns * n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 8);
+}
+
+extern "C" int r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                              int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 3072);
+    const int64_t g = pi(p, n_p, "group", 256);
+    if (M <= 0 || n != 3072 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[5] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 5);
+}
