@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from StillDeadcode/radiance arch/nemotronh (v2.9.0), modified for KTQ.
+// Derived from StillDeadcode/radiance arch/nemotronh, modified for KTQ.
 /* rad_block_lilicorr_ktq.h -- LiLiCorr candidate correlator over KTQ or BF16 lm_head.
  *
  * Adapted from Radiance arch/common/rad_block_lilicorr.h for KTQ trunks:

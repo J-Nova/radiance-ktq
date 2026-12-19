@@ -3,14 +3,14 @@
 //
 // nemotron35_decision_ktq.cpp -- Nemotron-3.5-Decision-8B (ministral3) KTQ plugin.
 //
-// Serves nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 (NemotronForDecision, model_type=ministral3,
-// is_causal=false) out-of-tree on unmodified stock Radiance (TP1, zero KV cache):
+// Serves Nemotron-3.5-Decision-8B (NemotronForDecision, model_type=ministral3,
+// is_causal=false) out of tree on stock Radiance (TP1, zero KV cache):
 //   - Shares the 34-layer bidirectional Ministral-3 KTQ backbone (rad_block_ministral3_ktq.h)
 //     with nemotron35_embed_ktq.
-//   - Gathers requested readout rows (e.g. the trailing <SPECIAL_100> mask token at id 100, or
+//   - Gathers requested readout rows (the trailing <SPECIAL_100> token at id 100, or
 //     full-sequence rows under --kld) into b_hout and projects through lm_head (output.weight,
 //     BF16 or ktqi) to F32 logits (rad_declare_logits).
-//   - Rejects decode and chunked-prefill steps so bidirectional attention is never silently broken.
+//   - Rejects decode and chunked-prefill steps to preserve bidirectional attention.
 #include "rad_block_ministral3_ktq.h"
 
 #include <cmath>

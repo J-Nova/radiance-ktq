@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from StillDeadcode/radiance arch/nemotronh (v2.9.0), modified for KTQ.
+// Derived from StillDeadcode/radiance arch/nemotronh, modified for KTQ.
 /* radio.h -- Nemotron-H Omni vision encoder: C-RADIO (v4-H) and the mlp1 projector.
  *
  * Runs per encoder pass (RadBatch::enc). The processor provides n_prefix zero rows ahead of each
