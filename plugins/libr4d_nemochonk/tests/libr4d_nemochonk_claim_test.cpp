@@ -69,7 +69,7 @@ void test_claims(const std::string& so) {
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(sc_fn && sc_fn() == 27, "rad_kernel_schema_count == 27");
-    check(kc_fn && kc_fn() == 43, "rad_kernel_count == 43");
+    check(kc_fn && kc_fn() == 47, "rad_kernel_count == 47");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (27 schemas, 43 kernels, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (27 schemas, 47 kernels, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

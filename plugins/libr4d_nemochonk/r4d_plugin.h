@@ -101,6 +101,14 @@ int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStrea
 int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+/* Upstream StillDeadcode/radiance PR #1455 & #1456 ports (C_Tamas). */
+int  r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_proposal_wave(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);
 

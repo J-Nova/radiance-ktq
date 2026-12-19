@@ -783,6 +783,27 @@ static const RadConstraint cArWresWriteReadout[] = {
     C_GE("streams", 1), C_LE("streams", 8),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cVerifyHadI8g128[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("group", 128), C_GE("n", 128), C_DIV("n", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cVerifyHadI8g256[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("group", 256), C_GE("n", 256), C_DIV("n", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDsp8Merge[] = {
+    C_EQ("M", 1),
+    C_EQ("R", 8),
+    C_GE("world_size", 1), C_LE("world_size", 8),
+    C_IN("dtype", "f32"),
+};
+static const RadConstraint cProposalWave[] = {
+    C_EQ("M", 1),
+    C_GE("round", 1), C_LE("round", 15),
+    C_GE("max_rounds", 1), C_LE("max_rounds", 15),
+};
 
 /* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..42] = chained (chain=2). */
 constexpr int kFirstChainedIdx    = 4;
@@ -1198,6 +1219,42 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 43 */
+    { "nemo_verify_had_quant_i8g128", "had_quant_act_i8g", "quant",
+      "Wave-local zero-LDS Hadamard-128 INT8 quant for verify/decode (PR #1455)",
+      "M 1..64, n % 128 == 0, group=128, bf16 -> i8/f32",
+      "One wave32 per 128-wide block with DPP FWHT128 and r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cVerifyHadI8g128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 44 */
+    { "nemo_verify_had_quant_i8g256", "had_quant_act_i8g", "quant",
+      "Wave-local zero-LDS Hadamard-128 x2 INT8 quant for verify/decode (PR #1455)",
+      "M 1..64, n % 256 == 0, group=256, bf16 -> i8/f32",
+      "One wave32 per 256-wide group with DPP FWHT128 and r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cVerifyHadI8g256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 45 */
+    { "nemo_dsp8_rowtopk_merge", "row_topk_merge", "select",
+      "1-wave M=1 R=8 register top-k merge for TP shortlist gather (PR #1456)",
+      "M=1, R=8, world_size 1..8, f32 pairs -> i32/f32",
+      "Exact 2-slot/lane wave butterfly merge with r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cDsp8Merge), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_dsp8_merge, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_dsp8_merge, nullptr, nullptr, 0 },
+    /* 46 */
+    { "nemo_mtp_couple_proposal_wave", "mtp_couple_propose", "draft",
+      "Parallelized M=1 coupled MTP proposal wave (PR #1456)",
+      "M=1, round 1..15, max_rounds 1..15",
+      "Parallelizes 8 FP64 exp/div ops while keeping fixed-order sums and exact state",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cProposalWave), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_proposal_wave, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_proposal_wave, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */
