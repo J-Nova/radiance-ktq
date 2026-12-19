@@ -293,9 +293,12 @@ struct NemoChonkDense {
 /* ================================================================== `E`: the latent MoE */
 struct NemoChonkMoe {
     struct Config {
-        /* This rank's whole experts [expert_base, expert_base + n_expert) of the model's. 0: all. */
+        /* This rank's experts [expert_base, expert_base + n_expert) of the model's. 0: all. */
         int64_t n_expert = 0, expert_base = 0;
-        /* Tokens per routed pass (MoeQ::Config::rows); 0 is the whole step. */
+        /* This rank's routed expert intermediate width (0: full s.expert_ff; < s.expert_ff when
+         * width-sharded across TP ranks with n_expert == s.experts, expert_base == 0). */
+        int64_t n_ff_exp = 0;
+        /* Tokens per routed pass (MoeQ::Config::rows); 0 is capped at 2048. */
         int64_t rows = 0;
         /* Add the shared expert into `out` (bf16). Off: `out` is the routed update and `sout` the
          * shared one, for a wide-residual write that sums them in f32 (sec.4.5). */
@@ -332,9 +335,11 @@ struct NemoChonkMoe {
     NormQuant         ln_nq{};
     NemoChonkRelu2Mlp shared{};
     MoeQKTQ           moe{};
-    rad_op            op_lat_ar = 0, op_lat_gather_ar = 0, op_add = 0;
+    rad_op            op_lat_ar = 0, op_lat_gather_ar = 0, op_fc2_ar = 0, op_add = 0;
     int64_t           lat_gather_ar_max_rows = 0;
     bool              shared_own_reduce = true;
+    bool              fc2_sharded = false;
+    bool              fc2_own_reduce = true;
 
     static bool want_fuse_lat_gather_ar() {
         const char* e = std::getenv("RADIANCE_NEMO_FUSE_LAT_GATHER_AR");
@@ -344,21 +349,43 @@ struct NemoChonkMoe {
         const char* e = std::getenv("RADIANCE_NEMO_SIDE_SHARED");
         return !(e && e[0] == '0' && !e[1]);
     }
+    static bool want_shard_fc2() {
+        const char* e = std::getenv("RADIANCE_NEMO_SHARD_FC2");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_width_split() {
+        const char* e = std::getenv("RADIANCE_NEMO_WIDTH_SPLIT");
+        return !(e && e[0] == '0' && !e[1]);
+    }
+    static bool want_mtp_width_split() {
+        const char* e = std::getenv("RADIANCE_NEMO_MTP_WIDTH_SPLIT");
+        if (e && *e) return !(e[0] == '0' && !e[1]);
+        return want_width_split();
+    }
+    static bool can_width_split(const NemoChonkFfnShape& s, int world) {
+        return world > 1 && (s.expert_ff % ((int64_t)world * 128)) == 0 && (s.experts % 2) == 0;
+    }
 
     static int64_t pass_rows(const Geom& g, const Config& c) {
-        return c.rows > 0 && c.rows < g.max_tok ? c.rows : g.max_tok;
+        const int64_t cap = c.rows > 0 ? c.rows : 2048;
+        return cap < g.max_tok ? cap : g.max_tok;
     }
     static int64_t local_experts(const NemoChonkFfnShape& s, const Config& c) {
         return c.n_expert > 0 ? c.n_expert : s.experts;
     }
+    static int64_t local_expert_ff(const NemoChonkFfnShape& s, const Config& c) {
+        return c.n_ff_exp > 0 ? c.n_ff_exp : s.expert_ff;
+    }
 
     static int check_config(const NemoChonkFfnShape& s, const Config& c) {
         const int64_t ne = local_experts(s, c);
-        if (ne < 1 || c.expert_base < 0 || c.expert_base + ne > s.experts || c.rows < 0) {
-            fprintf(stderr, "radiance: mistrallarge5: a rank takes whole experts inside the model's "
-                            "%lld; asked for [%lld, %lld)\n",
-                    (long long)s.experts, (long long)c.expert_base,
-                    (long long)(c.expert_base + ne));
+        const int64_t ff = local_expert_ff(s, c);
+        if (ne < 1 || c.expert_base < 0 || c.expert_base + ne > s.experts || c.rows < 0 ||
+            ff < 128 || ff > s.expert_ff || (ff % 128) != 0) {
+            fprintf(stderr, "radiance: mistrallarge5: invalid routed expert slice [%lld, %lld) "
+                            "of %lld or local width %lld of %lld\n",
+                    (long long)c.expert_base, (long long)(c.expert_base + ne),
+                    (long long)s.experts, (long long)ff, (long long)s.expert_ff);
             return RAD_E_INVAL;
         }
         return RAD_OK;
@@ -374,7 +401,22 @@ struct NemoChonkMoe {
         }
         c->n_expert = s.experts / world;
         c->expert_base = (int64_t)rank * c->n_expert;
+        c->n_ff_exp = s.expert_ff;
         return RAD_OK;
+    }
+
+    /* Configure routed expert TP sharding: width-split (all experts, expert_ff / world per rank)
+     * when requested and divisible by world * 128, otherwise expert-parallel whole experts. */
+    static int configure_tp(const NemoChonkFfnShape& s, int world, int rank, bool width_split,
+                            Config* c) {
+        if (!c || world < 1 || rank < 0 || rank >= world) return RAD_E_INVAL;
+        if (width_split && can_width_split(s, world)) {
+            c->n_expert = s.experts;
+            c->expert_base = 0;
+            c->n_ff_exp = s.expert_ff / world;
+            return RAD_OK;
+        }
+        return expert_window(s, world, rank, c);
     }
 
     static void fill_moe_src(Names& nm, const Geom& g, const NemoChonkFfnShape& s,
@@ -391,7 +433,8 @@ struct NemoChonkMoe {
         mc.n_expert_all = s.experts;
         mc.expert_base = c.expert_base;
         mc.top_k = s.top_k;
-        mc.n_ff_exp = s.expert_ff;
+        mc.n_ff_exp = local_expert_ff(s, c);
+        mc.n_ff_exp_full = s.expert_ff;
         /* NORMALIZED_SIGMOID: sigmoid scores, the F32 bias added to the scores for selection only
          * (router_bias_space "score"), the kept unbiased scores renormalised then x routed_scale
          * (sec.4.2). */
@@ -438,11 +481,12 @@ struct NemoChonkMoe {
     /* The scratch, once for every MoE layer (the routed planes are sized by the shape and Config,
      * which every layer shares); `shortcut`, `in` and `out` are the caller's. */
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const NemoChonkFfnShape& s,
-                            const Config& c, Wire* w) {
+                            const Config& c, Wire* w, bool need_eff_x = true, int64_t fc2_g8 = 0) {
         if (!b || !w) return RAD_E_INVAL;
         RAD_ARCH_TRY(s.check());
         RAD_ARCH_TRY(check_config(s, c));
-        const int64_t T = g.max_tok, slots = pass_rows(g, c) * s.top_k, ne = local_experts(s, c);
+        const int64_t T = g.max_tok, slots = pass_rows(g, c) * s.top_k;
+        const int64_t ne = local_experts(s, c), ff = local_expert_ff(s, c);
         const bool i8 = g.i8_group > 0;
         const int64_t g8 = i8 ? g.i8_group : (int64_t)RAD_SCALE_GROUP;
         const int64_t sff = NemoChonkRelu2Mlp::local_width(g, s.shared_ff,
@@ -465,8 +509,15 @@ struct NemoChonkMoe {
             if (w->sff.s)  RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.s));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sout));
         }
-        if (!g.w_bf16)
-            RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "mistrallarge5_moe.latent_norm", s.latent));
+        if (!g.w_bf16) {
+            if (fc2_g8 > 0 && fc2_g8 != g.i8_group && g.i8_group > 0) {
+                RAD_ARCH_TRY(w->ln.declare_pair(b, nm, g, "mistrallarge5_moe.latent_norm",
+                                                s.latent, 0, true, fc2_g8, "rmsnorm_had_quant_i8g"));
+            } else {
+                RAD_ARCH_TRY(w->ln.declare_trunk(b, nm, g, "mistrallarge5_moe.latent_norm",
+                                                 s.latent));
+            }
+        }
         /* MXFP8 activations for the MXFP4 experts: per-32 E4M3 under E8M0 scales (sec.6.2's
          * activation rule is quant_act_fp8's ue8m0 form), with codes on any trunk. */
         auto decl_exp_act = [&](ActQ& a, const char* name, int64_t width, int64_t rows) {
@@ -484,14 +535,18 @@ struct NemoChonkMoe {
         m.eoff = decl_b(b, nm.f("mistrallarge5_moe.eoff"), RAD_I32, { ne + 1 });
         m.ecnt = decl_b(b, nm.f("mistrallarge5_moe.ecnt"), RAD_I32, { ne }, RAD_BUF_PERSIST);
         m.sorted = decl_b(b, nm.f("mistrallarge5_moe.sorted"), RAD_I32, { slots });
-        /* Ungated: the first GEMM is expert_ff wide, not twice it. */
-        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, s.expert_ff });
-        m.eff.x = decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, s.expert_ff });
+        /* Ungated: the first GEMM is local expert_ff wide, not twice it. Omit the BF16 eff.x plane
+         * when all MoE layers use fused MXFP4 activation or KTQ (frees ~160-320 MiB/card arena). */
+        m.egu = decl_b(b, nm.f("mistrallarge5_moe.egu"), RAD_BF16, { slots, ff });
+        m.eff.x = need_eff_x
+            ? decl_b(b, nm.f("mistrallarge5_moe.eff"), RAD_BF16, { slots, ff })
+            : 0;
         m.edn = decl_b(b, nm.f("mistrallarge5_moe.edn"), RAD_BF16, { slots, s.latent });
         if (!m.logits || !m.ids || !m.ew || !m.eoff || !m.ecnt || !m.sorted || !m.egu ||
-            !m.eff.x || !m.edn)
+            (need_eff_x && !m.eff.x) || !m.edn)
             return RAD_E_INVAL;
-        return decl_exp_act(m.eff, "mistrallarge5_moe.eff", s.expert_ff, slots);
+        RAD_ARCH_TRY(decl_exp_act(m.eff, "mistrallarge5_moe.eff", ff, slots));
+        return RAD_OK;
     }
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
@@ -535,6 +590,10 @@ struct NemoChonkMoe {
             RAD_ARCH_TRY(probe(b, nm, g, l, s, cfg, pre, &ms));
         }
         if (!ms.cfg.expert_ktqi && !ms.cfg.expert_mx && !ms.cfg.expert_bf16) return RAD_E_DTYPE;
+        if (ms.cfg.expert_bf16 && !w.moe.eff.x) {
+            fprintf(stderr, "radiance: layer %d: plain bf16 routed experts require Wire::moe.eff.x\n", l);
+            return RAD_E_INVAL;
+        }
 
         const Geom gl = mistrallarge5_expert_geom(g, s.latent);
         has_lat_q = (ms.cfg.expert_mx != 0);
@@ -596,10 +655,26 @@ struct NemoChonkMoe {
                 moe.gather_lat_ar_rows = cap;
             }
         }
-        RAD_ARCH_TRY(fc2.declare(b, nm, g, nm.f("blk.%d.ffn_latent_out", l), s.embd, s.latent,
-                                 RAD_SHARD_NONE, grp,
-                                 { nm.ckpt("%s.routed_expert_up_proj.weight", pre) }, w.ln,
-                                 w.out));
+        const char* fc2_base = nm.f("blk.%d.ffn_latent_out", l);
+        const char* fc2_src  = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
+        if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, fc2_base, { fc2_src }));
+        fc2_sharded = (want_shard_fc2() && g.world == 2 && fc2.probed_i8 && fc2.probed_g8 == 128 &&
+                       w.ln.q8_fed && w.ln.q8_rot && w.ln.g8 == 128 && (s.latent % 256) == 0);
+        op_fc2_ar = 0;
+        if (fc2_sharded) {
+            const int64_t k_loc = s.latent / g.world;
+            fc2.a_full_k = s.latent;
+            fc2.a_col_off = (int64_t)g.rank * k_loc;
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, fc2_base, s.embd, k_loc, RAD_SHARD_COL, grp,
+                                     { fc2_src }, w.ln, w.out));
+            if (fc2_own_reduce || cfg.combine) {
+                op_fc2_ar = decl_all_reduce(b, g, w.out);
+                if (!op_fc2_ar) return RAD_E_INVAL;
+            }
+        } else {
+            RAD_ARCH_TRY(fc2.declare(b, nm, g, fc2_base, s.embd, s.latent, RAD_SHARD_NONE, grp,
+                                     { fc2_src }, w.ln, w.out));
+        }
 
         /* ---- the shared expert over ffn_in (sec.4.4), and the combine (sec.4.5). */
         shared.own_reduce = shared_own_reduce || cfg.combine;
@@ -672,6 +747,7 @@ private:
             ln_nq.step(c, T);
         }
         fc2.step(c, w.ln, w.out, T);
+        if (op_fc2_ar) RAD_ISSUE_N(c, op_fc2_ar, T * s.embd, brows(w.out, T), RAD_NONE);
         if (use_side) sd.flush();
         else          shared.step(c, T);
         if (op_add)

@@ -270,22 +270,33 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                   { w.qkv, w.ab }, { w.core });
 
     const char* on = nm.f("blk.%d.gdp_out", l);
-    RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+
+    /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
+     * IQ8R group=128 natively while the rest of the trunk stays group=256. */
+    const int64_t og8 = out.probed_i8 ? out.probed_g8 : g.i8_group;
+    if (out.probed_i8 && (og8 == 128 || og8 == 256) && (zd % og8) == 0) {
+        if (!w.o.q8)
+            w.o.q8 = decl_b(b, nm.f("blk.%d.gdp_o.q8", l), RAD_I8, { g.max_tok, zd });
+        if (!w.o.s8 || w.o.g8 != og8)
+            w.o.s8 = decl_b(b, nm.f("blk.%d.gdp_o.s8", l), RAD_F32, { g.max_tok, zd / og8 });
+        if (!w.o.q8 || !w.o.s8) return RAD_E_INVAL;
+        w.o.g8 = og8;
+    }
 
     /* Fused 4-in-1 GDP post-update (silu*core + head_v=64 RMSNorm + gain + FWHT128 + int8 quant)
      * when libr4d_nemochonk is loaded and gdp_out consumes rotated int8 activations. */
     op_post_i8 = 0;
     op_gate = op_norm = op_gain = 0;
-    const bool fuse_post = (out.probed_i8 && out.probed_g8 == g.i8_group && g.i8_group > 0 &&
-                            (g.i8_group == 128 || g.i8_group == 256) &&
-                            cfg.head_v == 64 && (zd % g.i8_group) == 0 &&
+    const bool fuse_post = (out.probed_i8 && (og8 == 128 || og8 == 256) &&
+                            cfg.head_v == 64 && (zd % og8) == 0 &&
                             w.o.q8 && w.o.s8 &&
                             rad_op_declared(b, "gdp_post_had_quant_i8g"));
     if (fuse_post) {
         op_post_i8 = rw(b, RAD_OP(b, "gdp_post_had_quant_i8g",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", zd),
                                              RAD_INT("head_v", cfg.head_v),
-                                             RAD_INT("group", g.i8_group),
+                                             RAD_INT("group", og8),
                                              RAD_F64("eps", cfg.norm_eps),
                                              RAD_STR("dtype", "bf16")),
                                   RAD_WEIGHTS(w_gain)),
