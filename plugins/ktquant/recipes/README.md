@@ -50,7 +50,9 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 | `ling-31-air-vl-ktq.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (text-only build) | None | Text-only | Tier 2 |
 | `ling-31-air-vl-ktq-v.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (full multimodal) | None | BF16 Vision/Video | Tier 2 |
 | `ling-32-air-ktq-v-mtp.recipe` | `bailing_ktq` | inclusionAI Ling-3.2-air (42L + MTP `blk.42`) | Native MTP | BF16 Vision/Video | Tier 2 |
+| `muse-glimmer-1.5-30b-ktq.recipe` | `museglimmer_ktq` | Meta Muse Glimmer 1.5 / 1.0 30B Dense (52L) | Official DFlash2 | BF16 Vision/Video (50L) | Tier 2 |
 | `nemotron-3.5-bolt-74b-a9b-ktq.recipe` | `nemotronh_ktq` | NVIDIA Nemotron-3.5-Bolt-74B-A9B (88L Puzzle) | DFlash2 + LiLiCorr | BF16 C-RADIO Vision/Video | Tier 4 (WIP) |
+| `nemotron-3.5-decision-8b-ktq.recipe` | `nemotron35_decision_ktq` | NVIDIA Nemotron-3.5-Decision-8B (`ministral3`, 34L) | None (single-pass logits) | Text | Tier 4 (WIP) |
 | `nemotron-3.5-embed-8b-ktq.recipe` | `nemotron35_embed_ktq` | NVIDIA Nemotron-3.5-Embed / Rerank 1B & 8B (`mistral3`) | None (retrieval) | BF16 Pixtral Vision | Tier 4 (WIP) |
 | `ornith-15-35b-a3b-ktq-k4.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (text-only) | Native MTP | Text-only | Legacy |
 | `ornith-15-35b-a3b-ktq-k4v.recipe` | `qwen35_ktq` (`qwen35moe`) | Ornith 1.5 35B-A3B (multimodal) | Native MTP | BF16 Vision/Video | Legacy |
