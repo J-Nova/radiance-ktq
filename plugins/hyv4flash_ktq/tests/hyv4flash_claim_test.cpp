@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* hyv4flash_claim_test.cpp -- verify ABI 48 claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
+/* hyv4flash_claim_test.cpp -- verify Plugin ABI claim exports, probe, and declare contracts for hyv4flash.so via dlopen. */
 #include <rad_abi.h>
 #include <rad_builder.h>
 #include <cstdio>

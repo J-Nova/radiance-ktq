@@ -3,8 +3,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-/* Hy4-flash's reply format, from the release's chat_template.jinja: every marker carries the
- * ":opensource" suffix (the template's HYTK), and the ids are in the release's tokenizer.json:
+/* Hy4-flash reply format from chat_template.jinja. Every marker uses the ":opensource"
+ * suffix (HYTK), with token IDs from tokenizer.json:
  *
  *   <think:opensource> 120029   </think:opensource> 120030
  *   <tool_calls:opensource> 120035 </tool_calls:opensource> 120036
@@ -12,14 +12,13 @@
  *   <arg_key:opensource> 120040  </arg_key:opensource> 120041
  *   <arg_value:opensource> 120042  </arg_value:opensource> 120043
  *
- * A reply is  [<think>REASONING</think>]CONTENT[<tool_calls><tool_call>NAME
- *   <arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>...</tool_calls>]  and ends with
- * <｜hy_end:opensource｜> (120025, the generation config's eos). The template writes the name
- * straight after the call opener, with no delimiter and no newlines anywhere, and an argument
- * that is not a string as JSON (`tojson`), so a string-typed value is taken raw and the rest as
- * JSON. The think tags are ordinary (non-special) tokens, so they decode as text; the generation
- * prompt ends in `<think>` (reasoning_effort high) or `<think></think>` (no_think), which the
- * parser reads off the rendered prompt. */
+ * A reply uses the form [<think>REASONING</think>]CONTENT[<tool_calls><tool_call>NAME
+ * <arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>...</tool_calls>] and ends with
+ * the fullwidth-bar EOS token <|hy_end:opensource|> (ID 120025). The template writes the call
+ * name directly after the opener with no delimiter or newline. String arguments stay raw text;
+ * non-string arguments use JSON (tojson). Think tags are regular tokens, so they decode as text.
+ * The generation prompt ends in <think> (reasoning enabled) or <think></think> (no_think), which
+ * the parser detects from the rendered prompt. */
 #pragma once
 #include "rad_builder.h"
 
