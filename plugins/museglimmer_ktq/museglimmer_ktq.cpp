@@ -67,10 +67,11 @@ static int64_t muse_env_i64(const char* name, int64_t dflt) {
     return (e != v && x >= 0) ? (int64_t)x : dflt;
 }
 
-constexpr int64_t kMuseArMaxM       = 64;
-constexpr int64_t kMuseAttnGateMaxQ = 32;
-constexpr int64_t kMuseTreeMaxQ     = 64;
-constexpr int64_t kMusePipeMinSlice = 256;
+constexpr int64_t kMuseArMaxM        = 64;
+constexpr int64_t kMuseAttnGateMaxQ  = 32;
+constexpr int64_t kMuseTreeMaxQ      = 64;
+constexpr int64_t kMuseLogitsCapMaxM = 64;
+constexpr int64_t kMusePipeMinSlice  = 256;
 
 /* Token embedding supporting BF16 (`embed_lookup`), host tables (`KtqHostTable`: i8/u8/i4/u4
  * planes or ktq_hpack), `embed_ktqi`, and `embed_tq`, with exact TP>1 media scatter semantics. */
@@ -334,7 +335,7 @@ struct Model {
     KtqDenseWeight wt_head{};
     rad_buf        b_logits_span = 0;
     rad_op         op_embed_norm = 0, op_final_norm = 0, op_gather = 0;
-    rad_op         op_logits = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
+    rad_op         op_logits = 0, op_logits_cap = 0, op_logits_span = 0, op_logits_gather = 0, op_cap = 0;
     int64_t        head_span_rows = 0;
 
     /* Vision tower (complete BF16) */
@@ -559,7 +560,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.w_out_norm) return RAD_E_INVAL;
 
     /* LM head: ktqi trellis, or stock BF16 / int8 per-128 via logits_gemm. */
-    bool head_is_ktqi = false;
+    bool     head_is_ktqi = false;
+    uint32_t head_dt      = RAD_BF16;
     {
         RadEncoding he{};
         if (rad_weight_encoding(b, nm.f("output.weight"), &he, nullptr, nullptr) == RAD_OK &&
@@ -570,8 +572,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
                                      RAD_SHARD_ROW, grp_model(), 0, nullptr, &m.wt_head, g.world));
     } else {
-        m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+        head_dt = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
+        m.w_lm_head = decl_w(b, nm.f("output.weight"), head_dt,
                              {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
         if (!m.w_lm_head) return RAD_E_INVAL;
     }
@@ -1165,6 +1167,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_WEIGHTS(m.w_lm_head)),
                          {m.b_hout}, {m.b_logits});
         if (!m.op_logits) return RAD_E_INVAL;
+
+        /* Single-pass chained WMMA BF16 lm_head + fused in-register softcap (M <= 64). */
+        const int64_t lcap_hi = std::min<int64_t>(g.max_logit_rows, kMuseLogitsCapMaxM);
+        if (head_dt == RAD_BF16 && m.softcap > 0.0f && (g.n_embd % 16) == 0 && lcap_hi > 0 &&
+            muse_env_on("RADIANCE_MUSE_FUSE_LOGITS_CAP", true) &&
+            rad_op_declared(b, "muse_logits_gemm_softcap")) {
+            const rad_op olc = RAD_OP_OPT(b, "muse_logits_gemm_softcap",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, lcap_hi),
+                                                     RAD_INT("n_vocab", g.n_vocab),
+                                                     RAD_INT("n_embd", g.n_embd),
+                                                     RAD_F64("cap", (double)m.softcap),
+                                                     RAD_STR("dtype", g.dtype)),
+                                          RAD_WEIGHTS(m.w_lm_head));
+            if (olc && rad_op_resolved(b, olc))
+                m.op_logits_cap = rw(b, olc, {m.b_hout}, {m.b_logits});
+        }
     }
 
     if (m.softcap > 0.0f) {
@@ -1308,12 +1326,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     rad_note(b, "museglimmer_ktq rank %d/%d: %lld layers (%lld full NoPE, %lld sliding window %lld "
                 "RoPE theta %g), n_head=%lld n_head_kv=%lld head_dim=%lld n_ff=%lld "
-                "[rope_tab=%d attn_gate=%lld tree=%d(%lld) fva3=%d pipe=%d]",
+                "[rope_tab=%d attn_gate=%lld tree=%d(%lld) fva3=%d pipe=%d lcap=%d]",
              g.rank, g.world, (long long)g.n_layer, (long long)nfull,
              (long long)(g.n_layer - nfull), (long long)m.window, theta_rope,
              (long long)g.n_head, (long long)g.n_head_kv, (long long)g.head_dim,
              (long long)g.n_ff, m.op_rope_cs ? 1 : 0, (long long)n_ag,
-             m.tree ? 1 : 0, (long long)n_tr, m.fv_on ? 1 : 0, m.overlap ? 1 : 0);
+             m.tree ? 1 : 0, (long long)n_tr, m.fv_on ? 1 : 0, m.overlap ? 1 : 0,
+             m.op_logits_cap ? 1 : 0);
 
     return RAD_OK;
 }
@@ -1874,6 +1893,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_final_norm, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_out_norm),
                     brows(m.b_hout, batch->n_out));
+        bool cap_done = false;
         if (m.wt_head.is_ktqi) {
             if (m.op_logits_span && batch->n_out <= m.head_span_rows) {
                 issue_ktq_proj(c, m.op_logits_span, batch->n_out, m.wt_head, m.b_hout,
@@ -1883,12 +1903,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
             } else {
                 issue_ktq_proj(c, m.op_logits, batch->n_out, m.wt_head, m.b_hout, m.b_logits);
             }
+        } else if (m.op_logits_cap && batch->n_out <= kMuseLogitsCapMaxM) {
+            RAD_ISSUE_N(c, m.op_logits_cap, batch->n_out,
+                        brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                        brows(m.b_logits, batch->n_out));
+            cap_done = true;
         } else {
             RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                         brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                         brows(m.b_logits, batch->n_out));
         }
-        if (m.op_cap)
+        if (m.op_cap && !cap_done)
             RAD_ISSUE_N(c, m.op_cap, batch->n_out, brows(m.b_logits, batch->n_out),
                         brows(m.b_logits, batch->n_out));
     }
@@ -1907,6 +1932,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 16);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
         out->draft_depth_fixed = 1;
+        out->tree_pays = muse_env_on("RADIANCE_MUSE_DRAFT_TREE", false) ? 1 : 0;
         return RAD_OK;
     }
     const long long bs = rad_meta_geti(meta, "draft.block_size", 0);

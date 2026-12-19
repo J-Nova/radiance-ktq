@@ -294,8 +294,9 @@ void test_ktq_trunk_declares_and_steps() {
     assert(passes[0]->step_fail.empty());
     assert(report_lint(lint_step(b, view(passes))) == 0);
     assert(count_issued(b, *passes[0], "ktqi_dense") == 56);
-    assert(count_issued(b, *passes[0], "logits_gemm") == 1);
-    assert(count_issued(b, *passes[0], "logit_softcap") == 1);
+    assert(count_issued(b, *passes[0], "muse_logits_gemm_softcap") == 1);
+    assert(count_issued(b, *passes[0], "logits_gemm") == 0);
+    assert(count_issued(b, *passes[0], "logit_softcap") == 0);
     std::printf("  -> OK\n");
 }
 
@@ -349,6 +350,7 @@ void test_aq_and_mixed_i8_bf16() {
     b.undeclared.insert("muse_sandwich_norm");
     b.undeclared.insert("muse_ar_post_norm_add");
     b.undeclared.insert("muse_ar_sandwich_norm");
+    b.undeclared.insert("muse_logits_gemm_softcap");
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 15;
     assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
@@ -375,6 +377,9 @@ void test_aq_and_mixed_i8_bf16() {
             assert(count_issued(b, *passes[0], "sigmoid") == 0);
             assert(count_issued(b, *passes[0], "mul") == 0);
             assert(count_issued(b, *passes[0], "add") == 1);  /* only final layer close */
+            /* Without libr4d_museglimmer, tail falls back cleanly to stock logits_gemm + logit_softcap. */
+            assert(count_issued(b, *passes[0], "logits_gemm") == 1);
+            assert(count_issued(b, *passes[0], "logit_softcap") == 1);
         }
     }
 
@@ -818,7 +823,54 @@ void test_optimize_to_death_paths() {
         assert(p_fin.size() == 1 && p_fin[0]->step_fail.empty());
         assert(report_lint(lint_step(b, view(p_fin))) == 0);
         assert(count_issued(b, *p_fin[0], "gather_rows") == 3);  /* fv_gx + fv_ga + fv_gg (no op_gather) */
-        assert(count_issued(b, *p_fin[0], "logits_gemm") == 1);
+        assert(count_issued(b, *p_fin[0], "muse_logits_gemm_softcap") == 1);
+        assert(count_issued(b, *p_fin[0], "logits_gemm") == 0);
+        assert(count_issued(b, *p_fin[0], "logit_softcap") == 0);
+    }
+
+    /* 2b. Tail fusion guards: M > 64 fallback, RADIANCE_MUSE_FUSE_LOGITS_CAP=0, i8 head, and probe tree_pays. */
+    {
+        fill_gqa16_trunk(48);
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_out_rows = 80;
+        if (ctx.max_tok < 80) ctx.max_tok = 80;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "muse_logits_gemm_softcap") == 1);
+        /* M = 16 <= 64: fused muse_logits_gemm_softcap fires. */
+        auto pk16 = kit(b, { 16 }, {});
+        auto p16 = run_passes(b, museglimmer_ktq::step, { pk16.get() }, 0, 1);
+        assert(p16.size() == 1 && p16[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(p16))) == 0);
+        assert(count_issued(b, *p16[0], "muse_logits_gemm_softcap") == 1);
+        assert(count_issued(b, *p16[0], "logit_softcap") == 0);
+        /* M = 70 > 64: falls back cleanly to stock logits_gemm + logit_softcap. */
+        auto pk70 = kit(b, { 70 }, {});
+        auto p70 = run_passes(b, museglimmer_ktq::step, { pk70.get() }, 0, 1);
+        assert(p70.size() == 1 && p70[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(p70))) == 0);
+        assert(count_issued(b, *p70[0], "muse_logits_gemm_softcap") == 0);
+        assert(count_issued(b, *p70[0], "logits_gemm") == 1);
+        assert(count_issued(b, *p70[0], "logit_softcap") == 1);
+
+        /* i8 lm_head must NOT declare BF16 muse_logits_gemm_softcap. */
+        g_weights.push_back({ "output.weight", 0, 0, 0, kVocab, kEmbd, 0, 1 });
+        RadBuilder bi8;
+        assert(museglimmer_ktq::declare(&bi8, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(bi8, "muse_logits_gemm_softcap") == 0);
+        assert(count_op(bi8, "logits_gemm") == 1);
+        assert(count_op(bi8, "logit_softcap") == 1);
+
+        /* probe() tree_pays respects RADIANCE_MUSE_DRAFT_TREE (default 0, toggleable to 1). */
+        unsetenv("RADIANCE_MUSE_DRAFT_TREE");
+        RadArchProbe pb0{};
+        assert(museglimmer_ktq::probe(mk.meta(), &pb0) == RAD_OK && pb0.tree_pays == 0);
+        setenv("RADIANCE_MUSE_DRAFT_TREE", "1", 1);
+        RadArchProbe pb1{};
+        assert(museglimmer_ktq::probe(mk.meta(), &pb1) == RAD_OK && pb1.tree_pays == 1);
+        unsetenv("RADIANCE_MUSE_DRAFT_TREE");
     }
 
     /* 3. 2-Lane TP2 prefill pipelining (trunk_overlap, T=1024, with and without FV-A3). */
