@@ -286,6 +286,171 @@ static const RadOperandSpec oArWresWriteRead2[] = {
     { "x_2",  RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pArMoeGatherI8g[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("top_k"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oArMoeGatherI8g[] = {
+    { "edn",    RAD_OPD_IN,     0 },
+    { "ew",     RAD_OPD_IN,     0 },
+    { "sorted", RAD_OPD_IN,     0 },
+    { "gain",   RAD_OPD_WEIGHT, 0 },
+    { "q8",     RAD_OPD_OUT,    0 },
+    { "s8",     RAD_OPD_OUT,    0 },
+    { "x",      RAD_OPD_OUT,    1 },
+};
+
+static const RadParamSpec pSdsaDenseSlots[] = {
+    P_INT("M"),
+    P_INT("topk"),
+    P_INT("block_size"),
+    P_INT("seqs"),
+};
+static const RadOperandSpec oSdsaDenseSlots[] = {
+    { "bt",     RAD_OPD_IN,  0 },
+    { "pos",    RAD_OPD_IN,  0 },
+    { "cu",     RAD_OPD_IN,  0 },
+    { "slots",  RAD_OPD_OUT, 0 },
+    { "length", RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pSdsaIdxKStoreGate[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("heads"),
+    P_INT("block_size"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaIdxKStoreGate[] = {
+    { "kw",    RAD_OPD_IN,     0 },
+    { "w",     RAD_OPD_WEIGHT, 0 },
+    { "b",     RAD_OPD_WEIGHT, 1 },
+    { "sm",    RAD_OPD_IN,     0 },
+    { "cache", RAD_OPD_INOUT,  0 },
+    { "gate",  RAD_OPD_OUT,    1 },
+};
+
+static const RadParamSpec pLayerNormHadQuantI8g[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oLayerNormHadQuantI8g[] = {
+    { "x",     RAD_OPD_IN,     0 },
+    { "w",     RAD_OPD_WEIGHT, 0 },
+    { "b",     RAD_OPD_WEIGHT, 1 },
+    { "q8",    RAD_OPD_OUT,    0 },
+    { "s8",    RAD_OPD_OUT,    0 },
+    { "x_out", RAD_OPD_OUT,    1 },
+};
+
+static const RadParamSpec pMoeMxUpRelu2Fp8[] = {
+    P_INT("M"),
+    P_INT("N"),
+    P_INT("K"),
+    P_INT("n_expert"),
+    P_INT("top_k"),
+    P_F64("limit"),
+    P_INTO("round"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMoeMxUpRelu2Fp8[] = {
+    { "x",           RAD_OPD_IN,   0 },
+    { "w",           RAD_OPD_WTAB, 0 },
+    { "w_scale",     RAD_OPD_WTAB, 0 },
+    { "sorted_tok",  RAD_OPD_IN,   0 },
+    { "expert_offset", RAD_OPD_IN, 0 },
+    { "w_odd",       RAD_OPD_WTAB, 0 },
+    { "w_odd_scale", RAD_OPD_WTAB, 0 },
+    { "q",           RAD_OPD_OUT,  0 },
+    { "q_scale",     RAD_OPD_OUT,  0 },
+};
+
+static const RadParamSpec pMoeMxDownDecode[] = {
+    P_INT("M"),
+    P_INT("N"),
+    P_INT("K"),
+    P_INT("n_expert"),
+    P_INT("top_k"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMoeMxDownDecode[] = {
+    { "a",           RAD_OPD_IN,   0 },
+    { "a_scale",     RAD_OPD_IN,   0 },
+    { "w",           RAD_OPD_WTAB, 0 },
+    { "w_scale",     RAD_OPD_WTAB, 0 },
+    { "sorted_tok",  RAD_OPD_IN,   0 },
+    { "expert_offset", RAD_OPD_IN, 0 },
+    { "w_odd",       RAD_OPD_WTAB, 0 },
+    { "w_odd_scale", RAD_OPD_WTAB, 0 },
+    { "y",           RAD_OPD_OUT,  0 },
+};
+
+static const RadParamSpec pMtpNormHq[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMtpEhHq[] = {
+    { "emb", RAD_OPD_IN,     0 },
+    { "hid", RAD_OPD_IN,     0 },
+    { "en",  RAD_OPD_WEIGHT, 0 },
+    { "hn",  RAD_OPD_WEIGHT, 0 },
+    { "q8",  RAD_OPD_OUT,    0 },
+    { "s8",  RAD_OPD_OUT,    0 },
+};
+static const RadOperandSpec oMtpJoinHq[] = {
+    { "x0",   RAD_OPD_IN,     0 },
+    { "br",   RAD_OPD_IN,     0 },
+    { "ids",  RAD_OPD_IN,     1 },
+    { "fn",   RAD_OPD_WEIGHT, 0 },
+    { "sn",   RAD_OPD_WEIGHT, 0 },
+    { "r1",   RAD_OPD_OUT,    0 },
+    { "fq8",  RAD_OPD_OUT,    0 },
+    { "fs8",  RAD_OPD_OUT,    0 },
+    { "fx",   RAD_OPD_OUT,    1 },
+    { "rq8",  RAD_OPD_OUT,    0 },
+    { "rs8",  RAD_OPD_OUT,    0 },
+    { "rx",   RAD_OPD_OUT,    1 },
+};
+
+static const RadParamSpec pMtpArNormHq[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadParamSpec pMtpArHeadI8[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("group"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oMtpArHeadI8[] = {
+    { "sout", RAD_OPD_IN,     0 },
+    { "rout", RAD_OPD_IN,     0 },
+    { "r1",   RAD_OPD_IN,     0 },
+    { "norm", RAD_OPD_WEIGHT, 0 },
+    { "hid",  RAD_OPD_OUT,    0 },
+    { "dq",   RAD_OPD_OUT,    0 },
+    { "ds",   RAD_OPD_OUT,    0 },
+    { "dsum", RAD_OPD_OUT,    1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -315,6 +480,28 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + 1-port read/RMSNorm/FWHT128/i8g"),
     SCHEMA("ar_wres_write_read2_norm_had_quant_i8g", pArWresWriteRead, oArWresWriteRead2,
            "TP2 P2P all-reduce + wide-residual write + 2-port read/RMSNorm/FWHT128/i8g"),
+    SCHEMA("ar_moe_gather_rmsnorm_had_quant_i8g", pArMoeGatherI8g, oArMoeGatherI8g,
+           "Fused MoE gather + TP2 exact-wire P2P AR + RMSNorm(n=768) + FWHT128 + i8g"),
+    SCHEMA("sdsa_dense_slots", pSdsaDenseSlots, oSdsaDenseSlots,
+           "Exact dense causal slot list for SDSA when live_cols <= topk"),
+    SCHEMA("sdsa_idx_k_store_gate", pSdsaIdxKStoreGate, oSdsaIdxKStoreGate,
+           "Fused SDSA indexer k_norm + ceil_pow2 E4M3 quant + KV store + optional gate cast"),
+    SCHEMA("layernorm_had_quant_i8g", pLayerNormHadQuantI8g, oLayerNormHadQuantI8g,
+           "Single-pass register-cached LayerNorm(n=3072) + FWHT128 + symmetric int8 quant"),
+    SCHEMA("moe_mxfp4_up_relu2_fp8", pMoeMxUpRelu2Fp8, oMoeMxUpRelu2Fp8,
+           "Persistent chained BF16->MXFP8->MXFP4 up + clamped ReLU^2 + UE8M0 FP8 quant"),
+    SCHEMA("moe_mxfp4_down_decode", pMoeMxDownDecode, oMoeMxDownDecode,
+           "Persistent chained direct-dot MXFP4 down projection for decode/verify (M <= 8)"),
+    SCHEMA("mtp_enorm_hnorm_had_quant_i8g", pMtpNormHq, oMtpEhHq,
+           "Fused MTP RMSNorm(emb) + RMSNorm(hid) + concat + FWHT128 + symmetric int8 quant"),
+    SCHEMA("mtp_join_dual_norm_had_quant_i8g", pMtpNormHq, oMtpJoinHq,
+           "Fused MTP optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g (ffn + route)"),
+    SCHEMA("mtp_ar_enorm_hnorm_had_quant_i8g", pMtpArNormHq, oMtpEhHq,
+           "TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid; hn) + concat + FWHT128 + i8g"),
+    SCHEMA("mtp_ar_join_dual_norm_had_quant_i8g", pMtpArNormHq, oMtpJoinHq,
+           "TP2 P2P AR(br[src]) + optional gather + r1=x0+br + dual RMSNorm/FWHT128/i8g"),
+    SCHEMA("mtp_ar_add2_rmsnorm_quant_i8", pMtpArHeadI8, oMtpArHeadI8,
+           "TP2 P2P AR(sout) + rout + r1 + RMSNorm -> hidden + step-order quant_act_i8"),
 };
 
 /* ==================================================================================== kernels */
@@ -451,11 +638,109 @@ static const RadConstraint cArWresWriteRead128[] = {
     C_IN("dtype", "bf16"),
 };
 
-/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..21] = chained (chain=2). */
+static const RadConstraint cArMoeGather256[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 768),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cArMoeGather128[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 768),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cSdsaDenseSlots[] = {
+    C_GE("M", 1),
+    C_GE("topk", 1),
+    C_GE("block_size", 1),
+    C_GE("seqs", 1),
+};
+
+static const RadConstraint cSdsaIdxKStoreGate[] = {
+    C_GE("M", 1),
+    C_EQ("n", 128),
+    C_GE("heads", 1), C_LE("heads", 32),
+    C_GE("block_size", 1),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cLayerNormHq256[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072),
+    C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLayerNormHq128[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072),
+    C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMoeMxUpRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 32), C_DIV("N", 32),
+    C_GE("K", 128), C_LE("K", 1024), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "mxfp4a8"),
+};
+static const RadConstraint cMoeMxDownDecode[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 4), C_DIV("N", 4),
+    C_GE("K", 128), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_IN("dtype", "mxfp4a8"),
+};
+static const RadConstraint cPleConvW4Bf16[] = {
+    C_GE("n", 4), C_DIV("n", 4),
+    C_EQ("width", 4),
+    C_EQ("dilation", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMtpNormHq256[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072), C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMtpNormHq128[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMtpArNormHq256[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMtpArNormHq128[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cMtpArHeadI8[] = {
+    C_EQ("world_size", 2),
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+
+/* Indices [0..3] = Phase 3A prefill-only (chain=0); [4..39] = chained (chain=2). */
 constexpr int kFirstChainedIdx    = 4;
 constexpr int kArWresWriteIdx     = 13;
 constexpr int kArWresReadFirstIdx = 18;
-constexpr int kArWresReadLastIdx  = 21;
+constexpr int kArWresReadLastIdx  = 23; /* 18..21 wres_write_read, 22..23 ar_moe_gather */
+constexpr int kMtpArFirstIdx      = 35;
+constexpr int kMtpArLastIdx       = 39; /* 35..39 TP2 MTP collective AR+junction fusions */
 
 static const RadKernelInfo kKernels[] = {
     /* 0 */
@@ -598,12 +883,13 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_router_sigmoid_gemm_topk_scatter, nullptr, nullptr, 0 },
     /* 15 */
     { "nemo_gdp_update_rsplit_k128", "gdp_update", "attn",
-      "Row-split chained GDP decode/verify (8 rows/WG x 8 lanes/row = 96 WGs at TP2)",
+      "Row-split chained GDP decode/verify (fused single-launch anchor replay+update for <=256 WGs)",
       "head_k == 128, head_v % 8 == 0, householder 1..4, bf16",
-      "Exact F32 recurrence with 4x CU utilization and 16 state floats/lane",
+      "Exact F32 recurrence with 4x CU utilization, 16 state floats/lane, zero anchor state reload",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cGdpUpdateRsplit), NOTUNE,
-      nullptr, nullptr, r4d_rad_nemo_gdp_update_rsplit, nullptr,
+      r4d_rad_nemo_gdp_update_init, r4d_rad_nemo_gdp_update_fini,
+      r4d_rad_nemo_gdp_update_rsplit, nullptr,
       nullptr, nullptr, r4d_shape_nemo_gdp_update, nullptr, nullptr, 0 },
     /* 16 */
     { "nemo_layernorm_bf16", "layernorm", "norm",
@@ -663,6 +949,175 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_ar_wres_write_read2_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
+    /* 22 */
+    { "nemo_ar_moe_gather_rmsnorm_i8g256", "ar_moe_gather_rmsnorm_had_quant_i8g", "ar",
+      "Fused MoE gather + TP2 exact-wire P2P AR + RMSNorm(n=768) + FWHT128 + i8 g=256",
+      "world_size=2, M 1..64, n=768, top_k 1..32, group=256, bf16",
+      "1 block and 1 PCIe handshake for M=1..8; eliminates moe_gather and unchained AR break",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cArMoeGather256), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 23 */
+    { "nemo_ar_moe_gather_rmsnorm_i8g128", "ar_moe_gather_rmsnorm_had_quant_i8g", "ar",
+      "Fused MoE gather + TP2 exact-wire P2P AR + RMSNorm(n=768) + FWHT128 + i8 g=128",
+      "world_size=2, M 1..64, n=768, top_k 1..32, group=128, bf16",
+      "1 block and 1 PCIe handshake for M=1..8; eliminates moe_gather and unchained AR break",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cArMoeGather128), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 24 */
+    { "nemo_sdsa_dense_slots", "sdsa_dense_slots", "attn",
+      "Chained exact dense causal slot generator for SDSA (live_cols <= topk)",
+      "M >= 1, topk >= 1, block_size >= 1, seqs >= 1, i32",
+      "Bit-exact match to dsa_token_select when all causal keys fit inside topk",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaDenseSlots), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_sdsa_dense_slots, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_dense_slots, nullptr, nullptr, 0 },
+    /* 25 */
+    { "nemo_sdsa_idx_k_store_gate", "sdsa_idx_k_store_gate", "attn",
+      "Chained 1-wave fused SDSA k_norm + ceil_pow2 E4M3 quant + KV store + optional gate cast",
+      "M >= 1, n=128, heads 1..32, block_size >= 1, bf16",
+      "Replaces layernorm + dsa_quant + dsa_index_store + cast with 1 zero-LDS wave/row launch",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaIdxKStoreGate), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_sdsa_idx_k_store_gate, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_idx_k_store_gate, nullptr, nullptr, 0 },
+    /* 26 */
+    { "nemo_layernorm_had_quant_i8g256", "layernorm_had_quant_i8g", "norm",
+      "Chained single-pass register-cached LayerNorm(n=3072) + FWHT128 + int8 g=256",
+      "M 1..65535, n=3072, group=256, bf16",
+      "Replaces 3-pass layernorm + had_quant_act_i8g for SDSA q_input_norm at long context",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cLayerNormHq256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_layernorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_layernorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 27 */
+    { "nemo_layernorm_had_quant_i8g128", "layernorm_had_quant_i8g", "norm",
+      "Chained single-pass register-cached LayerNorm(n=3072) + FWHT128 + int8 g=128",
+      "M 1..65535, n=3072, group=128, bf16",
+      "Replaces 3-pass layernorm + had_quant_act_i8g for SDSA q_input_norm at long context",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cLayerNormHq128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_layernorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_layernorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 28 */
+    { "nemo_moe_mxfp4_up_relu2_fp8", "moe_mxfp4_up_relu2_fp8", "moe",
+      "Chained persistent direct-dot BF16->MXFP8->MXFP4 up + clamped ReLU^2 + UE8M0 FP8 (M <= 8)",
+      "M 1..8, N % 32 == 0, K 128..1024 (% 128), n_expert 2..512, top_k 1..32, mxfp4a8",
+      "Replaces quant_act_fp8 + unchained 16K-WG up + relu2_clamped_quant_fp8 with 1 chained op",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMoeMxUpRelu2Fp8), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_up_relu2_fp8, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_moe_mxfp4_up_relu2_fp8, nullptr, nullptr, 0 },
+    /* 29 */
+    { "nemo_moe_mxfp4_down_decode", "moe_mxfp4_down_decode", "moe",
+      "Chained persistent direct-dot MXFP4 down projection for decode/verify (M <= 8)",
+      "M 1..8, N % 4 == 0, K % 128 == 0, n_expert 2..512, top_k 1..32, mxfp4a8",
+      "Zero-LDS 512B coalesced wave-per-col direct E2M1xE4M3 dot saturating HBM bandwidth",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMoeMxDownDecode), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_moe_mxfp4_down_decode, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_moe_mxfp4_down_decode, nullptr, nullptr, 0 },
+    /* 30 */
+    { "nemo_ple_conv_w4_bf16", "ple_conv", "norm",
+      "Chained vectorized RDNA4 depthwise causal conv1d + SiLU (width=4, dilation=1, 4 ch/lane)",
+      "n % 4 == 0, width=4, dilation=1, bf16",
+      "1-wave/128-ch (66 WGs at n=8448), uint2 coalesced x/y/w, 3-tap shift regs, fast __expf",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cPleConvW4Bf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_ple_conv_w4_bf16, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ple_conv_w4_bf16, nullptr, nullptr, 0 },
+    /* 31 */
+    { "nemo_mtp_enorm_hnorm_i8g256", "mtp_enorm_hnorm_had_quant_i8g", "norm",
+      "Chained MTP fused RMSNorm(emb)+RMSNorm(hid)+concat+FWHT128+i8 g=256 (n=3072)",
+      "M 1..65535, n=3072, group=256, bf16",
+      "Replaces op_en + op_hn + op_eh_q (3 launches -> 1, zero concat HBM traffic)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpNormHq256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 32 */
+    { "nemo_mtp_enorm_hnorm_i8g128", "mtp_enorm_hnorm_had_quant_i8g", "norm",
+      "Chained MTP fused RMSNorm(emb)+RMSNorm(hid)+concat+FWHT128+i8 g=128 (n=3072)",
+      "M 1..65535, n=3072, group=128, bf16",
+      "Replaces op_en + op_hn + op_eh_q (3 launches -> 1, zero concat HBM traffic)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpNormHq128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 33 */
+    { "nemo_mtp_join_dual_norm_i8g256", "mtp_join_dual_norm_had_quant_i8g", "norm",
+      "Chained MTP fused gather+add+dual RMSNorm/FWHT128/i8 g=256 (n=3072)",
+      "M 1..65535, n=3072, group=256, bf16",
+      "Replaces 3-7 MTP join launches (add/gather/copy/ffn_nq/route_nq) with 1 op",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpNormHq256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 34 */
+    { "nemo_mtp_join_dual_norm_i8g128", "mtp_join_dual_norm_had_quant_i8g", "norm",
+      "Chained MTP fused gather+add+dual RMSNorm/FWHT128/i8 g=128 (n=3072)",
+      "M 1..65535, n=3072, group=128, bf16",
+      "Replaces 3-7 MTP join launches (add/gather/copy/ffn_nq/route_nq) with 1 op",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpNormHq128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 35 */
+    { "nemo_mtp_ar_enorm_hnorm_i8g256", "mtp_ar_enorm_hnorm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid) + FWHT128/i8 g=256",
+      "world_size=2, M 1..64, n=3072, group=256, bf16",
+      "Eliminates MTP embed all_reduce chain break and concat round-trip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq256), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 36 */
+    { "nemo_mtp_ar_enorm_hnorm_i8g128", "mtp_ar_enorm_hnorm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(emb)+RMSNorm(en) || RMSNorm(hid) + FWHT128/i8 g=128",
+      "world_size=2, M 1..64, n=3072, group=128, bf16",
+      "Eliminates MTP embed all_reduce chain break and concat round-trip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq128), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 37 */
+    { "nemo_mtp_ar_join_dual_norm_i8g256", "mtp_ar_join_dual_norm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(br[src])+gather+add+dual RMSNorm/FWHT128/i8 g=256",
+      "world_size=2, M 1..64, n=3072, group=256, bf16",
+      "Eliminates MTP SDSA all_reduce chain break and 3-7 join launches",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq256), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 38 */
+    { "nemo_mtp_ar_join_dual_norm_i8g128", "mtp_ar_join_dual_norm_had_quant_i8g", "comm",
+      "Chained TP2 P2P AR(br[src])+gather+add+dual RMSNorm/FWHT128/i8 g=128",
+      "world_size=2, M 1..64, n=3072, group=128, bf16",
+      "Eliminates MTP SDSA all_reduce chain break and 3-7 join launches",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArNormHq128), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 39 */
+    { "nemo_mtp_ar_add2_rmsnorm_quant_i8", "mtp_ar_add2_rmsnorm_quant_i8", "comm",
+      "Chained TP2 P2P AR(sout)+rout+r1+RMSNorm -> hidden + step-order quant_act_i8",
+      "world_size=2, M 1..64, n=3072, group=128, bf16",
+      "Replaces MTP MoE shared all_reduce + add + add_rmsnorm + quant_act_i8 with 1 op",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cMtpArHeadI8), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */
@@ -747,5 +1202,7 @@ extern "C" int rad_kernel_chain(int i) {
 }
 
 extern "C" int rad_kernel_collective(int i) {
-    return (i == kArWresWriteIdx || (i >= kArWresReadFirstIdx && i <= kArWresReadLastIdx)) ? 1 : 0;
+    return (i == kArWresWriteIdx ||
+            (i >= kArWresReadFirstIdx && i <= kArWresReadLastIdx) ||
+            (i >= kMtpArFirstIdx && i <= kMtpArLastIdx)) ? 1 : 0;
 }

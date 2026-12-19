@@ -66,7 +66,7 @@ models:
     draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5
-    draft-hybrid: on
+    draft-hybrid: off
     prefill-span: 8
     prefill-span-pass: step
     prefill-span-first: on

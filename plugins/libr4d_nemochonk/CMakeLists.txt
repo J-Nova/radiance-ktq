@@ -45,6 +45,10 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gdp_update_rsplit.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_layernorm_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_draft_ids_remap.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_sdsa_fused.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_moe_mxfp4_decode.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ple_conv_w4_bf16.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_mtp_fused.hip
   )
 
   rad_add_plugin(libr4d_nemochonk kernels

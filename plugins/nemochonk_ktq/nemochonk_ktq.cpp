@@ -534,6 +534,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
+    w.sout = m.moe_wire.sout;
     w.token = m.token;
     w.head = m.head;
     w.lm_ckpt = m.nm.ckpt("output.weight");
@@ -541,16 +542,31 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.act = m.act;
     w.route = m.route;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
+    Sdsa::Config sc = m.sdsa_cfg;
+    sc.reduce_out = !m.mtp.can_fuse_ar_join(b, g);
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
-                                    m.sdsa_cfg));
+                                    sc));
     RAD_ARCH_TRY(m.mtp.declare_join(b));
-    /* The head sums routed + shared itself (one stream, no wide write to do it). */
+    if (!sc.reduce_out && !m.mtp.op_join_ar_fused) {
+        fprintf(stderr, "radiance: nemochonk_ktq: mtp_ar_join_dual_norm_had_quant_i8g declared "
+                        "but failed to resolve\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    /* When mtp_ar_add2_rmsnorm_quant_i8 is available on TP2 + U2 draft head, skip MTP MoE's
+     * shared all_reduce and routed+shared add and fuse both into step_head. */
     NemoChonkMoe::Config mc = m.moe_cfg;
-    mc.combine = true;
+    const bool fuse_head_ar = m.mtp.can_fuse_ar_head(b);
+    mc.combine = !fuse_head_ar;
+    m.mtp_moe.shared_own_reduce = !fuse_head_ar;
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
                                    Ml5Mtp::kPre));
     RAD_ARCH_TRY(m.mtp.declare_head(b));
+    if (fuse_head_ar && !m.mtp.op_head_ar_fused) {
+        fprintf(stderr, "radiance: nemochonk_ktq: mtp_ar_add2_rmsnorm_quant_i8 declared "
+                        "but failed to resolve\n");
+        return RAD_E_UNSUPPORTED;
+    }
     m.have_mtp = true;
     return RAD_OK;
 }

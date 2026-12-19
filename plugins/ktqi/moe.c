@@ -234,7 +234,7 @@ static int moe_ks_slices_opt(int64_t ncb, int64_t max_units, int64_t K, int mats
     if (nkb >= 20) {
         if (base_wgs * 8 <= max_wgs && base_wgs <= 48) return 8;
         if (base_wgs * 4 <= max_wgs && base_wgs <= 96) return 4;
-        if (base_wgs * 2 <= max_wgs && base_wgs <= 128) return 2;
+        if (base_wgs * 2 <= max_wgs && base_wgs <= (is_dn_narrow ? 256 : 128)) return 2;
         return 1;
     }
     if (nkb >= 16) {

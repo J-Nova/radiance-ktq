@@ -48,12 +48,30 @@ int  r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_read_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_ar_wres_write_read2_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_read2_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Phase 4 Wave 1: Chained SDSA Lightning Indexer fusions & exact short-context dense bypass. */
+int  r4d_rad_nemo_sdsa_dense_slots(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_dense_slots(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_idx_k_store_gate(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_idx_k_store_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_layernorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Phase 4 Wave 2: Persistent chained direct-dot MXFP4 MoE decode kernels. */
+int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_moe_mxfp4_up_relu2_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_moe_mxfp4_down_decode(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_fini(void* inst);
 int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+int  r4d_rad_nemo_gdp_update_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void r4d_rad_nemo_gdp_update_fini(void* inst);
 int  r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
@@ -63,6 +81,21 @@ int  r4d_shape_nemo_layernorm_bf16(const RadParam* p, int n_p, int operand, RadO
 
 int  r4d_rad_nemo_draft_ids_remap(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_draft_ids_remap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_ple_conv_w4_bf16(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ple_conv_w4_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+int  r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Phase 4 Wave 4c: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
+int  r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);
