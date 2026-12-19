@@ -45,7 +45,7 @@ Pass `--draft-model <drafter-checkpoint>` when converting a recipe that includes
 | `gemma4-26b-a4b-ktq.recipe` | `gemma4_ktq` | Gemma 4 26B-A4B MoE (padded `768` / `2560`) | Optional DFlash | BF16 Vision | Tier 2 |
 | `gemma4-31b-ktq.recipe` | `gemma4_ktq` | Gemma 4 31B Dense (60L) | Optional DFlash / MTP | BF16 Vision | Tier 1 |
 | `gemma4-e4b-ktq.recipe` | `gemma4_ktq` | Gemma 4 E4B / Nemotron 3.5 Bolt E4B (42L, PLE) | None | BF16 Vision + Audio | Tier 1 |
-| `hy4-flash-ktq.recipe` | `hyv4flash_ktq` | Tencent Hy4-flash (42L MoE, Engram) | DFly2 | BF16 Vision/Video (native on `v2.9.0`) | Tier 4 (WIP) |
+| `hy4-flash-ktq.recipe` | `hyv4flash_ktq` | Tencent Hy4-flash (42L MoE, Engram) | DFly2 | BF16 Vision/Video (native in Radiance) | Tier 4 (WIP) |
 | `ling-30-flash-sante-ktq.recipe` | `bailing_ktq` | Ling 3.0 Flash Sante (`bailinghybrid`) | Native MTP | Text | Tier 2 |
 | `ling-31-air-vl-ktq.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (text-only build) | None | Text-only | Tier 2 |
 | `ling-31-air-vl-ktq-v.recipe` | `bailing_ktq` | LingSante 3.1 Air VL (full multimodal) | None | BF16 Vision/Video | Tier 2 |

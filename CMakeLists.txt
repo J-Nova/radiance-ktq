@@ -28,7 +28,7 @@ rad_plugin_defaults()
 option(KTQ_BUILD_TESTS     "Build host and device unit tests" ON)
 option(KTQ_BUILD_HIP       "Build HIP device kernels when ROCm gfx12 is available" ON)
 option(KTQ_BUILD_KERNELS   "Build ktqi gfx12 kernel plugin" ON)
-option(KTQ_BUILD_QUANT     "Build ktqquant quantiser importer plugin" ON)
+option(KTQ_BUILD_QUANT     "Build ktqquant quantizer importer plugin" ON)
 option(KTQ_BUILD_QWEN35    "Build qwen35_ktq multi-claim plugin (qwen35 + qwen35moe)" ON)
 option(KTQ_BUILD_GEMMA4    "Build gemma4_ktq plugin" ON)
 option(KTQ_BUILD_BAILING         "Build bailing_ktq plugin" ON)
@@ -76,7 +76,7 @@ if((KTQ_BUILD_KERNELS OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4
 endif()
 
 # ---------------------------------------------------------------- shared OOT layers (no .so)
-# 1. Shared KTQ wire format, schemas and C99 reference decoder.
+# 1. Shared KTQ wire format, schemas, and C99 reference decoder.
 add_library(ktq_import_headers INTERFACE)
 target_include_directories(ktq_import_headers INTERFACE
   ${KTQ_OOT_ROOT}/common/ktqimport/include
@@ -84,8 +84,8 @@ target_include_directories(ktq_import_headers INTERFACE
 )
 target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
 
-# Bit-exact C99 decoder objects: -ffp-contract=off is required everywhere (plugins and tests)
-# so FMA contraction never shifts the Hadamard decode off the reference oracle.
+# Bit-exact C99 decoder objects: -ffp-contract=off prevents FMA contraction
+# from shifting the Hadamard decode off the reference oracle.
 add_library(ktq_import_c OBJECT
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_decode.c
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktqi_decode.c
@@ -99,7 +99,7 @@ set_target_properties(ktq_import_c PROPERTIES
 target_compile_options(ktq_import_c PRIVATE -ffp-contract=off -Wall -Wextra)
 target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 
-# 2. Shared KTQ architecture helpers (single source for *_ktq architecture plugins).
+# 2. Shared KTQ architecture helpers for all *_ktq architecture plugins.
 find_package(Threads REQUIRED)
 add_library(ktq_arch_common INTERFACE)
 target_include_directories(ktq_arch_common INTERFACE

@@ -36,7 +36,7 @@ typedef struct KtqiGemm {
     const unsigned char* xq;
     int64_t     xq_ld;
     int32_t     xq_plane;
-    int32_t     chain; /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    int32_t     chain; /* kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     int32_t     i8;    /* INT8 VERIFY (opt-in, nt.c): nt_pass_i8 on the A8 path's int8 rows (a8g128 mad, KTQI_AQ_I8V_MIN_ROWS .. KTQI_KS_MAX_ROWS rows) */
     /* ... its rows: matrix 0's int8 row t at i8x + t i8_ld, matrix 1's (a stacked weight's second half) i8_mx on, the f32
      * scales of matrix i at i8_so + i i8_ms from matrix 0's int8 row. A producer's (AQ, the int8 form: nt.c) or, i8x null,
@@ -49,8 +49,8 @@ typedef struct KtqiGemm {
     const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
 
-/* The dense launch (mad, the one codebook; ktqi_nt_mad.hip). RAD_OK or a negative RAD_E_*; never allocates or
- * synchronises. npw: column tiles a wave (1, 2, 4). */
+/* Dense launch (codebook mad; ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip). Returns RAD_OK or a
+ * negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* stream);
 
 /* The byte-sum GEMV (ktqi_mad.hip.h; mad, act a8g128, 1 .. 8 rows): the rows quantised into g.xr, per matrix (2 for a

@@ -547,7 +547,7 @@ struct KtqAq {
     rad_op  op = 0;   /* 0: AQ does not serve this site */
     rad_op  op_xb = 0;   /* the decode band's (form xb), when every consumer is mad: 0 off */
     rad_op  op_res = 0, op_xb_res = 0;   /* version 5 (declare_res): op / op_xb with the residual add x += res first */
-    rad_op  op_sw = 0, op_xb_sw = 0;     /* version 9 (declare_sandwich): post_norm(res) + x + [scale] + rmsnorm + actq */
+    rad_op  op_sw = 0, op_xb_sw = 0;     /* version 10 (declare_sandwich): post_norm(res) + x + [scale] + rmsnorm + actq */
     rad_buf aq = 0, aq_xb = 0, x = 0, x2 = 0, h = 0, res = 0;
     rad_buf sw_x = 0, sw_res = 0;
     rad_weight g = 0, sw_g = 0, sw_post = 0, sw_scl = 0;
@@ -664,10 +664,10 @@ struct KtqAq {
         if (op_res || op_xb_res) res = res_buf;
     }
 
-    /* Version 9: Gemma 4 sandwich-norm junction folded directly into ktqi_actq:
+    /* Version 10: fold the Gemma 4 sandwich-norm junction directly into ktqi_actq:
      *   x_res = bf16((x_res + rmsnorm(branch; w_post)) * [w_scalar])
      *   out   = actq(rmsnorm(x_res; gain))
-     * Eliminates dead junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks at TP1
+     * Removes dead junction.q8/s8 writes, b_h round-trips, and libgeneric chain breaks at TP1
      * and non-AR-fused TP2/TP4 steps (prefill, int8_verify, and overlap slices). */
     void declare_sandwich(RadBuilder* b, KtqAqBuf* ab, rad_buf x_res_buf, rad_buf branch_buf,
                           rad_weight gain, rad_weight w_post, rad_weight w_scalar,

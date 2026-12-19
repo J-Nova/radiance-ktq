@@ -173,9 +173,10 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
  * pitch describes the rows. */
 static inline bool r4d_head_rows(const RadTensor* t, long long head_dim, long long* n_tok,
                                  long long* n_head, long long* ld) {
+    if (!t || t->rank < 2 || head_dim <= 0) return false;
     long long width = 1;
     for (uint32_t i = 1; i < t->rank; ++i) width *= t->shape[i];
-    if (t->rank < 2 || width % head_dim) return false;
+    if (width % head_dim) return false;
     *n_head = width / head_dim;
     *ld = r4d_rows_pitch(t, width, n_tok);
     return *ld >= 0;
@@ -194,8 +195,10 @@ static inline int r4d_aligned(const void* p, unsigned bytes) {
  * when RAD_R4D_TRACE is set; otherwise it is the bare return plus one cached-flag load on a path
  * that is failing anyway. */
 static inline int r4d_trace_on(void) {
-    static int on = -1;
-    if (on < 0) { const char* e = std::getenv("RAD_R4D_TRACE"); on = (e && *e && *e != '0'); }
+    static const int on = []() {
+        const char* e = std::getenv("RAD_R4D_TRACE");
+        return (e && *e && *e != '0') ? 1 : 0;
+    }();
     return on;
 }
 static inline int r4d_refused(int code, const char* file, int line) {

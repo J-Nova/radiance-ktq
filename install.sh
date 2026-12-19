@@ -81,14 +81,14 @@ esac
 mkdir -p "$HOME_OUT"
 HOME_OUT="$(cd "$HOME_OUT" && pwd)"
 
-# Auto-detect installed Radiance SDK prefix if not provided.
+# Auto-detect an installed Radiance SDK prefix when --prefix is unset.
 if [ -z "$PREFIX" ]; then
   for cand in \
     /usr/local \
     /opt/radiance \
     "${HOME:-}/.local" \
     "$(command -v rad-info >/dev/null 2>&1 && dirname "$(dirname "$(command -v rad-info)")" || true)"; do
-    if [ -n "$cand" ] && [ -f "$cand/lib/cmake/radiance/radianceConfig.cmake" -o -f "$cand/lib64/cmake/radiance/radianceConfig.cmake" -o -f "$cand/share/cmake/radiance/radianceConfig.cmake" ]; then
+    if [ -n "$cand" ] && { [ -f "$cand/lib/cmake/radiance/radianceConfig.cmake" ] || [ -f "$cand/lib64/cmake/radiance/radianceConfig.cmake" ] || [ -f "$cand/share/cmake/radiance/radianceConfig.cmake" ]; }; then
       PREFIX="$cand"
       break
     fi
@@ -101,7 +101,7 @@ if [ -z "$PREFIX" ]; then
   exit 1
 fi
 
-# Auto-detect gfx12 targets when HIP is enabled and no target was supplied.
+# Auto-detect gfx12 targets when HIP is enabled and --gpu-targets is unset.
 CMAKE_ARGS=(
   -S "$SRC"
   -B "$BUILD_DIR"
@@ -163,8 +163,8 @@ if [ -d "$SRC/LICENSES" ]; then
   cp -a "$SRC/LICENSES" "$HOME_OUT/LICENSES"
 fi
 
-# Link any missing stock plugins (libref, libr4d, libavx, libquant, stock architectures) from the
-# Radiance SDK prefix into $HOME_OUT so RADIANCE_HOME=$HOME_OUT works standalone without manual copies.
+# Symlink missing stock plugins (libref, libr4d, libavx, libquant, stock architectures) from the
+# Radiance SDK prefix into $HOME_OUT so RADIANCE_HOME=$HOME_OUT works standalone.
 # Never overwrite OOT plugins installed above.
 if [ "$LINK_STOCK" -eq 1 ] && [ -d "$PREFIX/share/radiance" ]; then
   for sub in kernels architectures quantizers; do

@@ -50,8 +50,8 @@ struct Tensor {
 
 class Source {
 public:
-    /* The directory's Source, opened once per process and kept: null with `why` when it is not an KTQ
-     * checkpoint this reader understands. */
+    /* Open and cache the directory's Source once per process. Returns null with `why` when it is
+     * not a KTQ checkpoint this reader supports. */
     static Source* open(const std::string& dir, std::string* why);
 
     const std::string& dir() const { return dir_; }

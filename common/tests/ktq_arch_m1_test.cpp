@@ -6,8 +6,8 @@
  *   1. decl_ktq_weight_span with RAD_SHARD_COL (TP4 uneven spans, stacked suh.1, and 128-col alignment refusals).
  *   2. MoeQKTQ with ungated && expert_ktqi (probe, declare with src.norm == nullptr, moe_ktq_up + moe_ktq_down,
  *      step issues, and stacked up refusal).
- *   3. MoeQKTQ SideOps shared_side overlap across TP1/TP2/TP4, BF16 and KTQ shared experts, multi-pass
- *      step_rows,. */
+ *   3. MoeQKTQ SideOps shared_side overlap across TP1/TP2/TP4, BF16 and KTQ shared experts, and multi-pass
+ *      step_rows. */
 
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
@@ -17,6 +17,7 @@
 #include "ktq_decode.h"
 #include "ktqi_decode.h"
 #include "ktqi_encoding.h"
+#include "ktq_hpack.h"
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
 #include "rad_block_mlp_ktq.h"
@@ -25,9 +26,11 @@
 
 #include <cassert>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void test_decl_ktq_weight_span_col() {
@@ -108,16 +111,16 @@ static void test_decl_ktq_weight_span_row_parts() {
     assert(ktqi_encoding_make(64, KTQI_CB_MAD, 1, 1536, 2560, &enc_gu) == RAD_OK);
     assert(ktqi_encoding_make(64, KTQI_CB_MAD, 1, 1520, 2560, &enc_odd) == RAD_OK);
 
-    auto make_builder = [&](bool with_exl3) {
+    auto make_builder = [&](bool with_ktqi) {
         RadBuilder b{};
-        if (with_exl3) {
+        if (with_ktqi) {
             b.encs.push_back({ "blk.2.ffn_gate_up_shexp.weight", enc_gu });
             b.encs.push_back({ "blk.3.ffn_gate_up_shexp.weight", enc_odd });
         }
         return b;
     };
 
-    /* TP4 uneven 768-per-part split on stacked exl3i: rank 0 [0, 256), rank 3 [640, 768) */
+    /* TP4 uneven 768-per-part split on stacked ktqi: rank 0 [0, 256), rank 3 [640, 768) */
     {
         RadBuilder b = make_builder(true);
         rad::ktq::KtqDenseWeight w{};
@@ -2348,6 +2351,80 @@ static void test_moe_ktqi_protected_bf16() {
     std::printf("  -> OK\n");
 }
 
+static void test_r2_audit_contracts() {
+    std::printf("[TEST] Checking Round-2 audit fixes (span overflow, rerank_row, hpack NaN/truncation/threads)...\n");
+    {
+        int64_t r0 = -1, rr = -1;
+        const RadParam p_ok[] = { RAD_INT("row0", 128), RAD_INT("rec_rows", 512) };
+        assert(ktqi_span_parse(p_ok, 2, 256, &r0, &rr) == RAD_OK && r0 == 128 && rr == 512);
+        assert(ktqi_span_parse(p_ok, 2, 0, &r0, &rr) == RAD_E_SHAPE);
+        assert(ktqi_span_parse(p_ok, 2, -128, &r0, &rr) == RAD_E_SHAPE);
+        const int64_t big = (INT64_MAX / 128) * 128;
+        const RadParam p_ovf[] = { RAD_INT("row0", big), RAD_INT("rec_rows", big) };
+        assert(ktqi_span_parse(p_ovf, 2, 256, &r0, &rr) == RAD_E_SHAPE);
+        assert(ktqi_rerank_row(3, 4, 0) == 3);
+    }
+    {
+        const int64_t rows = 4, cols = 64;
+        std::vector<float> src((size_t)(rows * cols), 0.25f);
+        src[0] = NAN;
+        uint8_t hdr[KTQ_HPACK_HEADER_BYTES];
+        uint64_t offs[4] = {};
+        std::vector<uint8_t> stream((size_t)(rows * cols * 2));
+        uint16_t scales[4] = {};
+        int64_t used = 0;
+        assert(ktq_hpack_pack_f32(src.data(), rows, cols, KTQ_HPACK_I8, RAD_BF16, 0,
+                                  hdr, offs, stream.data(), (int64_t)stream.size(),
+                                  scales, &used) == RAD_OK);
+        KtqHpackHeader h{};
+        KtqHpackDecLut lut{};
+        assert(ktq_hpack_header_read(hdr, &h) == RAD_OK);
+        assert(ktq_hpack_build_dec_lut(&h, &lut) == RAD_OK);
+        std::vector<uint8_t> out_u8((size_t)cols, 0);
+        const int is_raw = (offs[0] & KTQ_HPACK_ROW_RAW_FLAG) ? 1 : 0;
+        const uint64_t off0 = offs[0] & KTQ_HPACK_ROW_OFF_MASK;
+        const uint64_t off1 = offs[1] & KTQ_HPACK_ROW_OFF_MASK;
+        const size_t len0 = (size_t)(off1 - off0);
+        assert(ktq_hpack_decode_row_u8(&lut, stream.data() + off0, len0, is_raw, out_u8.data()) == RAD_OK);
+        assert((int8_t)out_u8[0] == 0);
+        if (!is_raw && len0 > 1) {
+            assert(ktq_hpack_decode_row_u8(&lut, stream.data() + off0, 1, 0, out_u8.data()) == RAD_E_FORMAT);
+        }
+    }
+    {
+        const int64_t rows = 4, cols = 64;
+        std::vector<float> src((size_t)(rows * cols));
+        for (int64_t i = 0; i < rows * cols; ++i) src[(size_t)i] = (float)((i % 17) - 8) * 0.125f;
+        uint8_t hdr[KTQ_HPACK_HEADER_BYTES];
+        uint64_t offs[4] = {};
+        std::vector<uint8_t> stream((size_t)(rows * cols * 2));
+        uint16_t scales[4] = {};
+        int64_t used = 0;
+        assert(ktq_hpack_pack_f32(src.data(), rows, cols, KTQ_HPACK_F8E4M3, RAD_BF16, 0,
+                                  hdr, offs, stream.data(), (int64_t)stream.size(),
+                                  scales, &used) == RAD_OK);
+        KtqHpackHeader h{};
+        KtqHpackDecLut lut{};
+        assert(ktq_hpack_header_read(hdr, &h) == RAD_OK);
+        assert(ktq_hpack_build_dec_lut(&h, &lut) == RAD_OK);
+        const int is_raw = (offs[0] & KTQ_HPACK_ROW_RAW_FLAG) ? 1 : 0;
+        const uint64_t off0 = offs[0] & KTQ_HPACK_ROW_OFF_MASK;
+        const uint64_t off1 = offs[1] & KTQ_HPACK_ROW_OFF_MASK;
+        const size_t len0 = (size_t)(off1 - off0);
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([&]() {
+                std::vector<float> dst((size_t)cols, 0.0f);
+                assert(ktq_hpack_decode_row_to_f32(&lut, stream.data() + off0, len0, is_raw,
+                                                   &scales[0], RAD_BF16, 1.0f, dst.data()) == RAD_OK);
+                assert(std::fabs(dst[0] - src[0]) < 0.05f);
+            });
+        }
+        for (auto& th : ths) th.join();
+    }
+    std::printf("  -> OK\n");
+}
+
 int main() {
     test_kernel_opts_rules();
     test_decl_ktq_weight_span_col();
@@ -2360,6 +2437,7 @@ int main() {
     test_m1_hardening_contracts();
     test_ktq_dual_read_compat();
     test_moe_ktqi_protected_bf16();
+    test_r2_audit_contracts();
     std::printf("PASS\n");
     return 0;
 }

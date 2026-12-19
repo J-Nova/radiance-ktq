@@ -1204,6 +1204,16 @@ struct HpackOpts {
 
 int hpack_parse_opts(const RadParam* o, int n_o, const RadQuantWeight* w, HpackOpts* out) {
     if (!w || w->rows <= 0 || w->cols <= 0) return RAD_E_SHAPE;
+    if (n_o > 0 && !o) return RAD_E_INVAL;
+    for (int i = 0; i < n_o; ++i) {
+        const char* k = o[i].key;
+        if (!k || (std::strcmp(k, "payload") != 0 && std::strcmp(k, "scale") != 0 &&
+                   std::strcmp(k, "group") != 0 && std::strcmp(k, "ratio") != 0)) {
+            say(w->name, std::string("ktq_hpack: unknown option '") + (k ? k : "<null>") +
+                         "' (expected payload, scale, group, or ratio)");
+            return RAD_E_INVAL;
+        }
+    }
     HpackOpts hp{};
     const char* pay = rad_param_gets(o, n_o, "payload", "i8");
     if (!pay || std::strcmp(pay, "i8") == 0) {
@@ -1302,12 +1312,12 @@ int hpack_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* s
     if (rc == RAD_E_NOMEM && used > cap) {
         const double raw_tot = (double)w->rows * (double)ktq_hpack_raw_row_bytes(hp.payload, w->cols);
         const double need_ratio = raw_tot > 0.0 ? (double)used / raw_tot : 1.0;
+        const double suggest = (need_ratio + 0.005 > 1.0) ? 1.0 : (need_ratio + 0.005);
         char msg[256];
         std::snprintf(msg, sizeof msg,
                       "ktq_hpack: packed stream needs %lld bytes (ratio=%.4f) > cap %lld bytes "
                       "(ratio=%.4f); pass ratio=%.4f or 1.0",
-                      (long long)used, need_ratio, (long long)cap, hp.ratio,
-                      need_ratio > 1.0 ? 1.0 : need_ratio + 0.005);
+                      (long long)used, need_ratio, (long long)cap, hp.ratio, suggest);
         say(w->name, msg);
     }
     return rc;
