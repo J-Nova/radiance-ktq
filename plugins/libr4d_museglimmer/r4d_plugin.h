@@ -14,7 +14,10 @@ extern "C" {
 /* Priority above stock libr4d (500) and libgeneric (100) for Muse-specific ops. */
 #define R4D_PRIO_MUSEGLIMMER 600
 /* Priority just above stock libr4d R4D_PRIO_ATTN_DECODE (70) for chained stock-op overrides. */
-#define R4D_PRIO_MUSE_ATTN   75
+#define R4D_PRIO_MUSE_ATTN      75
+/* Below stock R4D_PRIO_ATTN_DECODE (70), above R4D_PRIO_ATTN_PREFILL (60) and WINDOW (50):
+ * serves TP4 verify q_len 9..32 without overriding tuned stock gqa=8 q_len <= 8 decode. */
+#define R4D_PRIO_MUSE_ATTN_GQA8 65
 
 /* KFD topology check helper (also tested directly by libr4d_museglimmer_claim_test). */
 int r4d_museglimmer_check_kfd_topology(const char* root);

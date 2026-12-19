@@ -855,6 +855,15 @@ void test_optimize_to_death_paths() {
         assert(count_issued(b, *p70[0], "logits_gemm") == 1);
         assert(count_issued(b, *p70[0], "logit_softcap") == 1);
 
+        /* RADIANCE_MUSE_FUSE_LOGITS_CAP=0 disables fused BF16 tail declaration cleanly. */
+        setenv("RADIANCE_MUSE_FUSE_LOGITS_CAP", "0", 1);
+        RadBuilder bnofuse;
+        assert(museglimmer_ktq::declare(&bnofuse, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(bnofuse, "muse_logits_gemm_softcap") == 0);
+        assert(count_op(bnofuse, "logits_gemm") == 1);
+        assert(count_op(bnofuse, "logit_softcap") == 1);
+        unsetenv("RADIANCE_MUSE_FUSE_LOGITS_CAP");
+
         /* i8 lm_head must NOT declare BF16 muse_logits_gemm_softcap. */
         g_weights.push_back({ "output.weight", 0, 0, 0, kVocab, kEmbd, 0, 1 });
         RadBuilder bi8;

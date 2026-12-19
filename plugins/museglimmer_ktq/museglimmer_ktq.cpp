@@ -560,13 +560,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.w_out_norm) return RAD_E_INVAL;
 
     /* LM head: ktqi trellis, or stock BF16 / int8 per-128 via logits_gemm. */
-    bool     head_is_ktqi = false;
-    uint32_t head_dt      = RAD_BF16;
+    bool     head_is_ktqi    = false;
+    bool     head_plain_bf16 = false;
+    uint32_t head_dt         = RAD_BF16;
     {
         RadEncoding he{};
-        if (rad_weight_encoding(b, nm.f("output.weight"), &he, nullptr, nullptr) == RAD_OK &&
-            ktqi_encoding_is(&he))
+        const bool have_he =
+            rad_weight_encoding(b, nm.f("output.weight"), &he, nullptr, nullptr) == RAD_OK;
+        if (have_he && ktqi_encoding_is(&he))
             head_is_ktqi = true;
+        head_plain_bf16 = !have_he ||
+            (rad_enc_is(&he, "plain") && he.n_planes == 1 && he.plane[0].dtype == RAD_BF16);
     }
     if (head_is_ktqi) {
         RAD_ARCH_TRY(decl_ktq_weight(b, nm.f("output.weight"), g.n_vocab, g.n_embd,
@@ -1170,8 +1174,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Single-pass chained WMMA BF16 lm_head + fused in-register softcap (M <= 64). */
         const int64_t lcap_hi = std::min<int64_t>(g.max_logit_rows, kMuseLogitsCapMaxM);
-        if (head_dt == RAD_BF16 && m.softcap > 0.0f && (g.n_embd % 16) == 0 && lcap_hi > 0 &&
-            muse_env_on("RADIANCE_MUSE_FUSE_LOGITS_CAP", true) &&
+        if (head_plain_bf16 && head_dt == RAD_BF16 && m.softcap > 0.0f && (g.n_embd % 16) == 0 &&
+            lcap_hi > 0 && muse_env_on("RADIANCE_MUSE_FUSE_LOGITS_CAP", true) &&
             rad_op_declared(b, "muse_logits_gemm_softcap")) {
             const rad_op olc = RAD_OP_OPT(b, "muse_logits_gemm_softcap",
                                           RAD_PARAMS(RAD_RANGE("M", 1, lcap_hi),

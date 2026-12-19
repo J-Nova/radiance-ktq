@@ -229,11 +229,15 @@ int main(int argc, char** argv) {
         assert(k->opd_shape(p, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 2048);
     }
     {
-        for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8",
-                                "muse_attn_paged_h128_gqa8_bf16",  "muse_attn_paged_h128_gqa8_i8" }) {
+        for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
             const RadKernelInfo* k = by_name[nm];
             assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
                    k->priority == R4D_PRIO_MUSE_ATTN);
+        }
+        for (const char* nm : { "muse_attn_paged_h128_gqa8_bf16", "muse_attn_paged_h128_gqa8_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
+                   k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
         }
         const RadKernelInfo* k = by_name["muse_attn_paged_h128_gqa16_i8"];
         RadParam p[] = {

@@ -69,7 +69,7 @@ enum SoftcapMode { kScContigVec4 = 0, kScPitchVec4 = 1, kScScalar = 2 };
 
 template <int MODE>
 __device__ __forceinline__ void logit_softcap_body(
-    const float* __restrict__ x, float* __restrict__ y,
+    const float* x, float* y,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t y_ld, float cap, float inv_cap) {
     const size_t tid0   = (size_t)blockIdx.x * kTailThr + (size_t)threadIdx.x;
     const size_t stride = (size_t)gridDim.x * kTailThr;
@@ -113,7 +113,7 @@ __device__ __forceinline__ void logit_softcap_body(
 
 template <int MODE, class CH>
 __global__ __launch_bounds__(kTailThr) void muse_logit_softcap_kernel(
-    const float* __restrict__ x, float* __restrict__ y,
+    const float* x, float* y,
     uint32_t M, uint32_t n, uint32_t x_ld, uint32_t y_ld, float cap, float inv_cap) {
     if constexpr (CH::on) r4d_chain_wait_vec();
     logit_softcap_body<MODE>(x, y, M, n, x_ld, y_ld, cap, inv_cap);
