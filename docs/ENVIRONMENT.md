@@ -116,7 +116,15 @@ Radiance `v2.9.0` (Plugin ABI 50) supports per-model plugin options in YAML (`pl
 | `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
 | `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
 
-## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
+## Muse Glimmer Architecture Plugin (`museglimmer_ktq.so`)
+
+| Variable | Default | Values | Stability | Description |
+|---|---|---|---|---|
+| `RADIANCE_MUSE_FUSE_QK_KV` | `1` | `0`, `1` | Tuning | Enable fused `muse_qk_norm_rope_kv` (weightless Q/K RMSNorm + optional NeoX RoPE + KV store) via `libr4d_museglimmer.so` (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_ELEM` | `1` | `0`, `1` | Tuning | Enable fused `muse_sigmoid_mul`, `muse_post_norm_add`, and `muse_sandwich_norm` elementwise/norm kernels (`museglimmer_ktq.cpp`). |
+| `RADIANCE_MUSE_FUSE_AR_SW` | `1` | `0`, `1` | Tuning | Enable fused TP2 `muse_ar_post_norm_add` and `muse_ar_sandwich_norm` collectives (`p2p: on` and `p2p: off` host-mailbox twins, `M <= 64`). |
+
+## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|

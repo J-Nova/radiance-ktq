@@ -1,10 +1,14 @@
-# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 2x RDNA 4 (64 GiB) with Radiance v2.10.1.
+# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 2x RDNA 4 (64 GiB) with Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp2.yaml
 #
 # Notes:
 #   - Omits server.kernels so Radiance auto-loads ktqi and libr4d_museglimmer (chained TP2
 #     all-reduce sandwich fusions) alongside stock kernels (no stock ops are shadowed).
+#   - Targets TP2 flagship containers such as h650-tp2 (30.82 GiB), m600-tp2 (29.36 GiB), or
+#     m550-tp2 (27.89 GiB) with pure BF16 token_embd, lm_head, and 50-layer BF16 vision tower.
+#   - Supports both p2p: on (direct peer-to-peer AR) and p2p: off (host-mailbox AR twins in
+#     libr4d_museglimmer).
 #   - With 64 GiB across 2 cards, 1M context fits with lossless bf16 KV cache (13 full-attention
 #     layers x 2 KV heads x 128). Keep vision-tower-placement: vram or switch to ram for extra KV.
 #   - Uses lossless tp-wire: exact by default (switch to wht6 only if you want faster long-context
