@@ -1503,6 +1503,18 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     constexpr int WS = 8;
     std::atomic<int> err{ 0 };
 
+    /* When simulating 8 ranks on fewer than 8 physical GPUs, cap per-rank collective blocks so
+     * total lockstep 1024-thread blocks on any shared 32-WGP gfx1201 card stay <= 16 (50% WGP). */
+    const int ranks_per_gpu = (WS + ngpu - 1) / ngpu;
+    bool set_blk_cap = false;
+    if (!std::getenv("R4D_AR_MAX_BLOCKS") && ranks_per_gpu > 1) {
+        const int safe_blk = std::max(1, 16 / ranks_per_gpu);
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d", safe_blk);
+        setenv("R4D_AR_MAX_BLOCKS", buf, 1);
+        set_blk_cap = true;
+    }
+
     /* 8a: all_reduce exact BF16 (1-shot 1024 + 2-shot 40960) and F32 (1-shot 1024 + 2-shot 24576) */
     for (int f32_mode = 0; f32_mode <= 1; ++f32_mode) {
         const RadKernelInfo* k = f32_mode ? k_ar_f32 : k_ar_b16;
@@ -2203,6 +2215,7 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
         std::printf("  [PASS] 8-rank 20 MiB multi-window prefill AR8 (nb<=8) + 8 MiB AG8 (host%s, chain=1)\n",
                     p2p_ok ? "+P2P" : "");
     }
+    if (set_blk_cap) unsetenv("R4D_AR_MAX_BLOCKS");
 }
 
 }  // namespace
