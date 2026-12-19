@@ -35,8 +35,8 @@ All plugin work happens publicly on Codeberg through issues, milestones, topic b
 - Submit changes against `main` using `.gitea/PULL_REQUEST_TEMPLATE.md`.
 - Prefer **Rebase / Merge** with clean Conventional Commits so every contributor keeps commit authorship.
 - **Tag format:** `ktq-<radiance>-r<MAJOR>.<MINOR>.<PATCH>`:
-  - Feature and optimization releases bump `MINOR` (for example `ktq-2.10.1-r0.7.0`).
-  - Bug-fix and ABI compatibility patches bump `PATCH` (for example `ktq-2.10.1-r0.6.16`).
+  - Feature and optimization releases bump `MINOR` (for example `ktq-2.11.0-r0.7.0`).
+  - Bug-fix and ABI compatibility patches bump `PATCH` (for example `ktq-2.11.0-r0.7.1`).
   - An unchanged rebuild for a patch Radiance release keeps the same OOT SemVer.
 - **Zero open issues gate:** Never cut a release while open issues remain on its milestone. Close verified issues or move deferred items before tagging.
 - **Release credits:** List and link every contributor with a concrete change summary in `CHANGELOG.md` and release notes, update `CONTRIBUTORS.md`, and link `CONTRIBUTORS.md` plus `Full Changelog`.
@@ -56,10 +56,10 @@ All plugin work happens publicly on Codeberg through issues, milestones, topic b
 
 ## Required Verification Before Merging
 
-1. Keep unmodified stock Radiance `v2.10.1` (Plugin ABI 51) compatibility with zero core patches.
-2. Keep every decode/verify GPU kernel ABI 51 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills with `tools/spill_audit_oot.py`.
+1. Keep unmodified stock Radiance `v2.11.0` (Plugin ABI 52) compatibility with zero core patches.
+2. Keep every decode/verify GPU kernel ABI 52 chain-safe (`r4dchain` wrappers, `0` scalar loads after chain acquire) and pass `tools/chain_scalar_audit_oot.py <build-dir> <out-dir> --check`. Verify `0` VGPR spills with `tools/spill_audit_oot.py`.
 3. Pass `tools/verify_oot.sh` (full build, host tests, `rad-info --plugins`, `rad-schemas` with `0` disagreements, and isolated plugin builds). Use `--skip-isolated` for fast PR iteration, and run the full pass before tagging.
-4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.10.1` when changing packaging, Dockerfiles, or schemas.
+4. Pass `tools/smoke_docker_oot.sh` against unmodified `stilldeadcode/radiance:2.11.0` when changing packaging, Dockerfiles, or schemas.
 5. Pass CPU CI checks (`.forgejo/workflows/ci.yml`: unit tests, syntax checks, dry-runs, `tools/validate_ci_configs.py`, and `tools/lint_repo.py --privacy`).
 6. Include greedy parity, full-vocab KL, and A/B speed numbers for kernel or architecture hot-path changes. Run `tools/gpu_gate_oot.sh --suite quick|full` on RDNA 4 hardware.
 7. Write clear English prose and plain ASCII Markdown. Do not let style polish delay a useful fix.
@@ -82,7 +82,7 @@ Model families in `README.md` use four tiers (`Tier 1`, `Tier 2`, `Tier 3`, `Tie
 
 ### Tier 4
 
-- Builds against unmodified stock Radiance `v2.10.1` (Plugin ABI 51).
+- Builds against unmodified stock Radiance `v2.11.0` (Plugin ABI 52).
 - Passes `tools/verify_oot.sh` (including `0` schema disagreements and isolated builds) and `tools/smoke_docker_oot.sh`.
 - Passes `tools/chain_scalar_audit_oot.py --check` (`0` violations) and `tools/spill_audit_oot.py` (`0` spills) for HIP plugins.
 - Wired into `tools/package_release.sh`, docs, and `NOTICE`. Synthetic host test weights are allowed while a public checkpoint is in progress.

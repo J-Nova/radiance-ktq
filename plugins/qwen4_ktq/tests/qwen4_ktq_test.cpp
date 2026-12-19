@@ -998,7 +998,7 @@ TEST(qwen4_dense_pr51678_tp1_tp2_tp4_and_mtp) {
  * - PLE layer 2 (0-indexed layer 1): ngram_vocab_size_base=10000000, divisor=512,
  *   128 shards -> exact 160,003,584 rows (128 x 1,250,028)
  * - QSA: 4 heads x 128 dim, ratio=4, budget=2048, 2D qsa_bpos [max_work, 3]
- * - MTP: mtp_enter ngroup=4, history-only fast path (n_draft_out=0), drafting
+ * - MTP: mtp_enter ngroup=1, history-only fast path (n_draft_out=0), drafting
  *   history pass (draft_out_ids), round 2 carry, final round skip-carry,
  *   drafter name="mtp" and mask_token=-1
  * - Vision tower + MediaRows before embed all-reduce at TP2/TP4
@@ -1103,7 +1103,7 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
         CHECK_EQ(bpos->d.shape[0], m.qsacfg.max_work);
         CHECK_EQ(bpos->d.shape[1], 3LL);
 
-        /* Verify mtp_enter declares ngroup=4 (grouped RMSNorm across 4 HC streams). */
+        /* Verify mtp_enter declares ngroup=1 (flat GemmaRMSNorm across the full [hc*n] row). */
         auto op_pi = [](const RecOp& op, const char* key, long long def) -> long long {
             for (const auto& pp : op.p)
                 if (pp.key == key) return pp.ival;
@@ -1113,7 +1113,7 @@ TEST(qwen4_35b_a3b_release_mrope_ple_qsa_mtp_tp1_tp2_tp4) {
         for (const auto& op : fb.ops) {
             if (op.op == "mtp_enter") {
                 saw_mtp_enter = true;
-                CHECK_EQ(op_pi(op, "ngroup", -1), 4LL);
+                CHECK_EQ(op_pi(op, "ngroup", -1), 1LL);
                 CHECK_EQ(op_pi(op, "hc", -1), 4LL);
             }
         }

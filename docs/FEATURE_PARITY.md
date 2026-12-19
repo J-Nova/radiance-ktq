@@ -1,20 +1,20 @@
-# Stock Radiance v2.10.1 (ABI 51) Feature Parity Matrix
+# Stock Radiance v2.11.0 (ABI 52) Feature Parity Matrix
 
-This matrix compares unmodified stock Radiance `v2.10.1` (Plugin ABI 51) against the out-of-tree plugins in `radiance-ktq`.
+This matrix compares unmodified stock Radiance `v2.11.0` (Plugin ABI 52) against the out-of-tree plugins in `radiance-ktq`.
 
 Legend:
-- `YES`: Supported and verified on stock Radiance `v2.10.1` (ABI 51).
-- `CORE`: Requires upstream Radiance core support (no ABI 51 hook in stock `v2.10.1`).
+- `YES`: Supported and verified on stock Radiance `v2.11.0` (ABI 52).
+- `CORE`: Requires upstream Radiance core support (no ABI 52 hook in stock `v2.11.0`).
 - `N/A`: Does not apply to this architecture.
 
 ## 1. Architecture Plugin Feature Parity
 
-| Stock `v2.10.1` Feature | ABI 51 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
+| Stock `v2.11.0` Feature | ABI 52 Hook / CLI Flag | `qwen35` | `qwen35moe` | `qwen4_ktq` | `gemma4_ktq` | `bailing_ktq` | `nemotronh_ktq` | `hyv4flash` | `ricursive_ktq` | `deepseek41_ktq` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tensor Parallelism | `--tp 1\|2\|4\|8` | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1/2/4) | YES (1..8) |
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock) | YES | YES | YES | YES | YES |
-| ABI 51 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
+| ABI 52 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/i8` |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A | N/A |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A |

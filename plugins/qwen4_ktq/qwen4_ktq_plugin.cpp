@@ -119,6 +119,9 @@ static const RadOptionSpec kOptions[] = {
       "keep MoE router logits in f32 through top-k (auto follows RADIANCE_Q4_F32_ROUTER, default off)" },
     { "f32-residual", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
       "keep HyperConn residual stream in f32 (auto follows RADIANCE_Q4_F32_RESID, default off)" },
+    { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kOptAutoOnOffVals, 3,
+      "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
+      "(world > 1 without vocab sharding), off always uses lm_head" },
 };
 
 extern "C" int rad_plugin_option_count(void) {

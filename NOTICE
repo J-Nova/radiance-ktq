@@ -10,7 +10,7 @@ each file.
 
 This repository packages out-of-tree KTQ (Knapsack Trellis Quant) and legacy
 EXL3-V3 compatible plugins targeting the unmodified stock Radiance Plugin
-ABI 51 SDK. Original out-of-tree components authored by keptn42 include:
+ABI 52 SDK. Original out-of-tree components authored by keptn42 include:
 - Out-of-tree monorepo build, CMake/ABI helpers, packaging, Docker overlay,
   manifest, ISA/spill/chaining/lint audits, and CI automation (CMakeLists.txt,
   cmake/KtqOotHelpers.cmake, install.sh, Dockerfile.*, tools/*)
