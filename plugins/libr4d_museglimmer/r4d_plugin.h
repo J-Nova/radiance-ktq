@@ -24,6 +24,7 @@ int r4d_rad_muse_post_norm_add(const RadArgs* a, RadStream s);
 int r4d_rad_muse_sandwich_norm(const RadArgs* a, RadStream s);
 
 int  r4d_rad_muse_ar_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+int  r4d_rad_muse_ar_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_muse_ar_fini(void* inst);
 int  r4d_rad_muse_ar_post_norm_add(const RadArgs* a, RadStream s);
 int  r4d_rad_muse_ar_sandwich_norm(const RadArgs* a, RadStream s);

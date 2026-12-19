@@ -13,11 +13,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <map>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
+
+const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
+    if (!k || !k->constraints) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
+bool ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    const size_t ns = std::strlen(s), nf = std::strlen(suffix);
+    return ns >= nf && std::strcmp(s + ns - nf, suffix) == 0;
+}
 
 template <typename Fn>
 Fn load_sym(void* dl, const char* name) {
@@ -92,9 +108,11 @@ int main(int argc, char** argv) {
     const int ns = sc_count();
     const int nk = k_count();
     assert(ns == 6);
-    assert(nk == 6);
+    assert(nk == 8);  /* 6 base + 2 _host twins */
 
     int n_coll = 0;
+    std::map<std::string, const RadKernelInfo*> p2p_ar;
+    std::map<std::string, const RadKernelInfo*> host_ar;
     for (int i = 0; i < ns; ++i) {
         const RadOpSchema* s = sc_at(i);
         assert(s != nullptr && s->op != nullptr && s->n_params > 0 && s->n_operands > 0);
@@ -104,16 +122,35 @@ int main(int argc, char** argv) {
         assert(k != nullptr && k->name != nullptr && k->op != nullptr);
         assert(k->launch != nullptr && k->opd_shape != nullptr);
         assert(k_chain(i) == 2);
+        const RadConstraint* p2p = find_constraint(k, RAD_FACT_P2P);
         const int coll = k_coll(i);
         if (coll) {
             ++n_coll;
             assert(k->init != nullptr && k->fini != nullptr);
             assert(k_conc(i) == 0);
+            assert(p2p != nullptr && p2p->op == RAD_C_EQ);
+            const bool is_host = ends_with(k->name, "_host");
+            assert(p2p->ival == (is_host ? 0 : 1));
+            if (is_host) host_ar[k->name] = k;
+            else         p2p_ar[k->name] = k;
         } else {
             assert(k_conc(i) == 1);
+            assert(p2p == nullptr);
         }
     }
-    assert(n_coll == 2);
+    assert(n_coll == 4);
+    assert(p2p_ar.size() == 2 && host_ar.size() == 2);
+    for (const auto& kv : p2p_ar) {
+        const auto it = host_ar.find(kv.first + "_host");
+        assert(it != host_ar.end());
+        const RadKernelInfo* pk = kv.second;
+        const RadKernelInfo* hk = it->second;
+        assert(std::strcmp(pk->op, hk->op) == 0);
+        assert(pk->launch == hk->launch);
+        assert(pk->fini == hk->fini);
+        assert(pk->init != hk->init);
+    }
+    assert(k_at(-1) == nullptr && k_at(nk) == nullptr);
 
     /* Spot-check shape hooks. */
     {
@@ -148,6 +185,6 @@ int main(int argc, char** argv) {
 
     test_kfd_topology(check_kfd);
     dlclose(dl);
-    std::printf("PASS libr4d_museglimmer_claim_test (6 schemas, 6 chained kernels, 2 collectives)\n");
+    std::printf("PASS libr4d_museglimmer_claim_test (6 schemas, 8 chained kernels [6+2 host], 4 collectives)\n");
     return 0;
 }

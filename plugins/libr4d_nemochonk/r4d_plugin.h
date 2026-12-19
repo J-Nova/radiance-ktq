@@ -41,6 +41,7 @@ int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_wres_read2_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 int  r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+int  r4d_rad_nemo_ar_wres_write_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_nemo_ar_wres_write_fini(void* inst);
 int  r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
