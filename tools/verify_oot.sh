@@ -151,14 +151,14 @@ for rel in \
   fi
 done
 if [ "$EXPECT_HIP" -eq 1 ]; then
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so; do
     if [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: expected HIP kernel plugin missing: $HOME_OUT/$rel" >&2
       exit 1
     fi
   done
 else
-  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so; do
+  for rel in kernels/ktqi.so kernels/libr4d_hy4flash.so kernels/libr4d_ricursive.so kernels/libr4d_qwen4moe.so kernels/libr4d_qwen4_prefill.so kernels/libr4d_bailing.so kernels/libr4d_deepseek41.so; do
     if [ -f "$FULL_B/radiance_home/$rel" ] && [ ! -f "$HOME_OUT/$rel" ]; then
       echo "ERROR: $rel was built but missing from $HOME_OUT/$rel" >&2
       exit 1
@@ -196,7 +196,8 @@ if [ -x "$PREFIX/bin/rad-schemas" ]; then
     "$HOME_OUT/kernels/libr4d_ricursive.so" \
     "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
     "$HOME_OUT/kernels/libr4d_qwen4_prefill.so" \
-    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    "$HOME_OUT/kernels/libr4d_bailing.so" \
+    "$HOME_OUT/kernels/libr4d_deepseek41.so"; do
     [ -f "$oot_so" ] && SCHEMA_LIBS+=("$oot_so")
   done
   if [ "${#SCHEMA_LIBS[@]}" -gt 0 ]; then
@@ -242,7 +243,8 @@ if [ "$EXPECT_HIP" -eq 1 ]; then
     "$HOME_OUT/kernels/libr4d_qwen4moe.so" \
     "$HOME_OUT/kernels/libr4d_qwen4_prefill.so" \
     "$HOME_OUT/kernels/libr4d_ricursive.so" \
-    "$HOME_OUT/kernels/libr4d_bailing.so"; do
+    "$HOME_OUT/kernels/libr4d_bailing.so" \
+    "$HOME_OUT/kernels/libr4d_deepseek41.so"; do
     [ -f "$extra_so" ] && STRICT_SO+=("$extra_so")
   done
   if [ "${#STRICT_SO[@]}" -gt 0 ] || [ -f "$HOME_OUT/kernels/libr4d_hy4flash.so" ]; then
