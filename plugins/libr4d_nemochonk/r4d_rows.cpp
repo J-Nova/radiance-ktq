@@ -490,6 +490,34 @@ static const RadOperandSpec oMtpArHeadI8[] = {
     { "dsum", RAD_OPD_OUT,    1 },
 };
 
+static const RadParamSpec pSdsaDensePrep[] = {
+    P_INT("M"),
+    P_INT("head_dim"),
+    P_INT("idx_n"),
+    P_INT("idx_k"),
+    P_INT("topk"),
+    P_INT("block_size"),
+    P_INT("seqs"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaDensePrep[] = {
+    { "kv_in",   RAD_OPD_IN,     0 },
+    { "core_sm", RAD_OPD_IN,     0 },
+    { "core_kv", RAD_OPD_INOUT,  0 },
+    { "x",       RAD_OPD_IN,     0 },
+    { "wkw",     RAD_OPD_WEIGHT, 0 },
+    { "kn_w",    RAD_OPD_WEIGHT, 0 },
+    { "kn_b",    RAD_OPD_WEIGHT, 1 },
+    { "idx_sm",  RAD_OPD_IN,     0 },
+    { "idx_kv",  RAD_OPD_INOUT,  0 },
+    { "kw_tmp",  RAD_OPD_OUT,    0 },
+    { "bt",      RAD_OPD_IN,     0 },
+    { "pos",     RAD_OPD_IN,     0 },
+    { "cu",      RAD_OPD_IN,     0 },
+    { "slots",   RAD_OPD_OUT,    0 },
+    { "length",  RAD_OPD_OUT,    0 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -545,6 +573,8 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P AR(sout) + rout + r1 + RMSNorm -> hidden + step-order quant_act_i8"),
     SCHEMA("ar_wres_write_readout_rmsnorm", pArWresWriteReadout, oArWresWriteReadout,
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
+    SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
+           "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
 };
 
 /* ==================================================================================== kernels */
@@ -781,6 +811,47 @@ static const RadConstraint cArWresWriteReadout[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("n", 3072),
     C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cVerifyHadI8g128[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("group", 128), C_GE("n", 128), C_DIV("n", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cVerifyHadI8g256[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("group", 256), C_GE("n", 256), C_DIV("n", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDsp8Merge[] = {
+    C_EQ("M", 1),
+    C_EQ("R", 8),
+    C_GE("world_size", 1), C_LE("world_size", 8),
+    C_IN("dtype", "f32"),
+};
+static const RadConstraint cProposalWave[] = {
+    C_EQ("M", 1),
+    C_GE("round", 1), C_LE("round", 15),
+    C_GE("max_rounds", 1), C_LE("max_rounds", 15),
+};
+static const RadConstraint cSdsaDensePrep[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("head_dim", 256),
+    C_EQ("idx_n", 128),
+    C_GE("idx_k", 512), C_DIV("idx_k", 512),
+    C_GE("topk", 1),
+    C_GE("block_size", 1),
+    C_GE("seqs", 1),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRmsNormHq128[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRmsNormHq256[] = {
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072), C_EQ("group", 256),
     C_IN("dtype", "bf16"),
 };
 
@@ -1198,6 +1269,70 @@ static const RadKernelInfo kKernels[] = {
       r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
       r4d_rad_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 43 */
+    { "nemo_verify_had_quant_i8g128", "had_quant_act_i8g", "quant",
+      "Wave-local zero-LDS Hadamard-128 INT8 quant for verify/decode (PR #1455)",
+      "M 1..64, n % 128 == 0, group=128, bf16 -> i8/f32",
+      "One wave32 per 128-wide block with DPP FWHT128 and r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cVerifyHadI8g128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 44 */
+    { "nemo_verify_had_quant_i8g256", "had_quant_act_i8g", "quant",
+      "Wave-local zero-LDS Hadamard-128 x2 INT8 quant for verify/decode (PR #1455)",
+      "M 1..64, n % 256 == 0, group=256, bf16 -> i8/f32",
+      "One wave32 per 256-wide group with DPP FWHT128 and r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cVerifyHadI8g256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_verify_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_verify_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 45 */
+    { "nemo_dsp8_rowtopk_merge", "row_topk_merge", "select",
+      "1-wave M=1 R=8 register top-k merge for TP shortlist gather (PR #1456)",
+      "M=1, R=8, world_size 1..8, f32 pairs -> i32/f32",
+      "Exact 2-slot/lane wave butterfly merge with r4d_chain_wait_vec",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cDsp8Merge), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_dsp8_merge, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_dsp8_merge, nullptr, nullptr, 0 },
+    /* 46 */
+    { "nemo_mtp_couple_proposal_wave", "mtp_couple_propose", "draft",
+      "Parallelized M=1 coupled MTP proposal wave (PR #1456)",
+      "M=1, round 1..15, max_rounds 1..15",
+      "Parallelizes 8 FP64 exp/div ops while keeping fixed-order sums and exact state",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cProposalWave), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_proposal_wave, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_proposal_wave, nullptr, nullptr, 0 },
+    /* 47 */
+    { "nemo_sdsa_dense_prep", "sdsa_dense_prep", "attn",
+      "Chained 4-in-1 SDSA dense-bypass prep (kv_store_fp8ds + idx_wkw + k_store + slots)",
+      "M 1..64, head_dim=256, idx_n=128, idx_k % 512 == 0, bf16",
+      "Replaces 4 SDSA dense-bypass launches with 1 chained launch (-33 launches/step)",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaDensePrep), NOTUNE,
+      r4d_rad_nemo_sdsa_dense_prep_init, r4d_rad_nemo_sdsa_dense_prep_fini,
+      r4d_rad_nemo_sdsa_dense_prep, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_dense_prep, nullptr, nullptr, 0 },
+    /* 48 */
+    { "nemo_rmsnorm_had_quant_i8g128_n3072", "rmsnorm_had_quant_i8g", "norm",
+      "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=128 (M <= 64)",
+      "M 1..64, n=3072, group=128, bf16",
+      "Register-cached single-pass RMSNorm + DPP FWHT128 for MTP attn_norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cRmsNormHq128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 49 */
+    { "nemo_rmsnorm_had_quant_i8g256_n3072", "rmsnorm_had_quant_i8g", "norm",
+      "Chained single-pass 12-wave RMSNorm(n=3072) + FWHT128 + int8 g=256 (M <= 64)",
+      "M 1..64, n=3072, group=256, bf16",
+      "Register-cached single-pass RMSNorm + DPP FWHT128 for MTP attn_norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cRmsNormHq256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_rmsnorm_had_quant_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */

@@ -32,16 +32,12 @@ __device__ __forceinline__ float ldw_any(const void* p, uint32_t i) {
     if constexpr (WF32) return ((const float*)p)[i];
     return bf16_to_f32(((const uint16_t*)p)[i]);
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float wave_sum_f(float v) {
-    v += xor_lane_f(v, 1);
-    v += xor_lane_f(v, 2);
-    v += xor_lane_f(v, 4);
-    v += xor_lane_f(v, 8);
-    v += xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 

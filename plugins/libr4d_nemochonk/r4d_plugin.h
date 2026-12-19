@@ -60,6 +60,10 @@ int  r4d_rad_nemo_sdsa_idx_k_store_gate(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_sdsa_idx_k_store_gate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_layernorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_dense_prep_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void r4d_rad_nemo_sdsa_dense_prep_fini(void* inst);
+int  r4d_rad_nemo_sdsa_dense_prep(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Phase 4 Wave 2: Persistent chained direct-dot MXFP4 MoE decode kernels. */
 int  r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s);
@@ -92,6 +96,8 @@ int  r4d_shape_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadParam* p, int n_p, in
 
 int  r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_join_dual_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Phase 4 Wave 4c & Round 5: Chained TP2 collective MTP AR + junction fusions (reuses NemoArInst). */
 int  r4d_rad_nemo_mtp_ar_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
@@ -100,6 +106,14 @@ int  r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, 
 int  r4d_rad_nemo_mtp_ar_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Upstream StillDeadcode/radiance PR #1455 & #1456 ports (C_Tamas). */
+int  r4d_rad_nemo_verify_had_quant_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_proposal_wave(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);

@@ -44,47 +44,19 @@ __device__ __forceinline__ float coef_f32(const void* p, int is_bf16, long st, i
     return is_bf16 ? bf_f32(((const uint16_t*)p)[(long)k * st])
                    : ((const float*)p)[(long)k * st];
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float wave_sum_f(float v) {
-    v += xor_lane_f(v, 1);
-    v += xor_lane_f(v, 2);
-    v += xor_lane_f(v, 4);
-    v += xor_lane_f(v, 8);
-    v += xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 __device__ __forceinline__ float wave_max_f(float v) {
-    v = fmaxf(v, xor_lane_f(v, 1));
-    v = fmaxf(v, xor_lane_f(v, 2));
-    v = fmaxf(v, xor_lane_f(v, 4));
-    v = fmaxf(v, xor_lane_f(v, 8));
-    v = fmaxf(v, xor_lane_f(v, 16));
-    return v;
+    return r4d_wave_max(v);
 }
 __device__ __forceinline__ void fwht128_4(float (&v)[4], int lane) {
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a1; v[1] = a0 - a1;
-        v[2] = a2 + a3; v[3] = a2 - a3;
-    }
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a2; v[2] = a0 - a2;
-        v[1] = a1 + a3; v[3] = a1 - a3;
-    }
-#pragma unroll
-    for (int bit = 0; bit < 5; ++bit) {
-        const int mask = 1 << bit;
-        const bool hi = (lane & mask) != 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float o = xor_lane_f(v[k], mask);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
+    r4d_fwht_wave<128>(v, lane);
 }
 
 /* ================================================================== 1. wres_read_norm_had_quant_i8g */

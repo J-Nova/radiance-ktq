@@ -549,29 +549,19 @@ void ar_wres_write_2rank_loop_kernel(
 constexpr uint32_t kJuncThreads = 384; /* 12 wave32s = 3072 / 8 elements/thread -> 1 row/block */
 constexpr int      kJuncWaves   = 12;
 
-__device__ __forceinline__ float j_xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float j_wave_sum_f(float v) {
-    v += j_xor_lane_f(v, 1);
-    v += j_xor_lane_f(v, 2);
-    v += j_xor_lane_f(v, 4);
-    v += j_xor_lane_f(v, 8);
-    v += j_xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 __device__ __forceinline__ float j_halfwave_max_f(float v) {
-    v = fmaxf(v, j_xor_lane_f(v, 1));
-    v = fmaxf(v, j_xor_lane_f(v, 2));
-    v = fmaxf(v, j_xor_lane_f(v, 4));
-    v = fmaxf(v, j_xor_lane_f(v, 8));
-    return v;
+    return r4d_xor_max<16>(v);
 }
 __device__ __forceinline__ float j_wave_max_f(float v) {
-    v = j_halfwave_max_f(v);
-    v = fmaxf(v, j_xor_lane_f(v, 16));
-    return v;
+    return r4d_wave_max(v);
 }
 /* Exact 128-wide Walsh-Hadamard transform over 16 sub-lanes x 8 consecutive elements/lane.
  * Same stage order (bit 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6) as fwht128_4 -> bit-identical FP32. */
@@ -596,16 +586,10 @@ __device__ __forceinline__ void j_fwht128_8(float (&v)[8], int lane) {
         v[i] = a + b; v[i + 4] = a - b;
     }
     /* Bits 3..6 (strides 8, 16, 32, 64 -> sub-lane XOR masks 1, 2, 4, 8 stay inside half-wave). */
-#pragma unroll
-    for (int bit = 0; bit < 4; ++bit) {
-        const int mask = 1 << bit;
-        const bool hi = (lane & mask) != 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const float o = j_xor_lane_f(v[k], mask);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
+    r4d_fwht_xstage<8, 1>(v, lane);
+    r4d_fwht_xstage<8, 2>(v, lane);
+    r4d_fwht_xstage<8, 4>(v, lane);
+    r4d_fwht_xstage<8, 8>(v, lane);
 }
 
 template <int SUB>
@@ -1605,7 +1589,7 @@ void mtp_ar_add2_rmsnorm_quant_i8_kernel(
 
     mx = j_wave_max_f(mx);
     if (lane == 0) s_mx[wave] = mx;
-    __syncthreads();
+    lds_barrier();
 
     float rmx = 0.0f;
 #pragma unroll
@@ -1619,8 +1603,7 @@ void mtp_ar_add2_rmsnorm_quant_i8_kernel(
 
     /* quant_act_i8 step order: swap middle dwords of every 16-byte step across lane^1. */
     const uint32_t odd = tid & 1u;
-    const uint32_t peer_word = (uint32_t)__builtin_amdgcn_ds_bpermute(
-        (lane ^ 1) << 2, (int)(odd ? pk0 : pk1));
+    const uint32_t peer_word = r4d_xor_lane_u32<1>(odd ? pk0 : pk1);
     const uint32_t out0 = odd ? peer_word : pk0;
     const uint32_t out1 = odd ? pk1 : peer_word;
     *(uint2*)(dq + (long)row * dq_ld + 8u * tid) = make_uint2(out0, out1);
@@ -1635,10 +1618,10 @@ void mtp_ar_add2_rmsnorm_quant_i8_kernel(
                    + (int32_t)(int8_t)((pk1 >> 8) & 0xffu)
                    + (int32_t)(int8_t)((pk1 >> 16) & 0xffu)
                    + (int32_t)(int8_t)((pk1 >> 24) & 0xffu);
-        s8 += __builtin_amdgcn_ds_bpermute((lane ^ 1) << 2, s8);
-        s8 += __builtin_amdgcn_ds_bpermute((lane ^ 2) << 2, s8);
-        s8 += __builtin_amdgcn_ds_bpermute((lane ^ 4) << 2, s8);
-        s8 += __builtin_amdgcn_ds_bpermute((lane ^ 8) << 2, s8);
+        s8 += (int32_t)r4d_xor_lane_u32<1>((uint32_t)s8);
+        s8 += (int32_t)r4d_xor_lane_u32<2>((uint32_t)s8);
+        s8 += (int32_t)r4d_xor_lane_u32<4>((uint32_t)s8);
+        s8 += (int32_t)r4d_xor_lane_u32<8>((uint32_t)s8);
         if ((lane & 15) == 0) {
             const uint32_t grp_idx = (uint32_t)(wave * 2 + (lane >> 4));
             dsum[(long)grp_idx * dsum_ld + (long)row] = (float)s8;

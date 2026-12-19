@@ -443,17 +443,12 @@ void router_sigmoid_bf16_dot2_kernel(
         }
 #pragma unroll
         for (int m = 0; m < RM; ++m) {
-            float s = acc0[m] + acc1[m];
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 1u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 2u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 4u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 8u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 16u) << 2, __float_as_int(s)));
+            const float s = r4d_wave_sum(acc0[m] + acc1[m]);
             acc0[m] = s;
             if (kh == 1u && lane == 0u) s_kred[el][m] = s;
         }
     }
-    __syncthreads();
+    lds_barrier();
     if (e < g.n_expert && kh == 0u && lane == 0u) {
 #pragma unroll
         for (int m = 0; m < RM; ++m)
@@ -461,12 +456,13 @@ void router_sigmoid_bf16_dot2_kernel(
     }
 
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
+    lds_barrier();
     if (tid == 0u)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    lds_barrier();
     if (s_arrived + 1u == gridDim.x) {
         if (tid == 0u) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (uint32_t le = tid; le < g.n_local; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t m = wave; m < g.M; m += kNW) {
             router_sigmoid_topk_row<16>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
@@ -554,23 +550,19 @@ void router_sigmoid_gemv_topk_scatter_kernel(
         }
 #pragma unroll
         for (int m = 0; m < RM; ++m) {
-            float s = acc0[m] + acc1[m];
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 1u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 2u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 4u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 8u) << 2, __float_as_int(s)));
-            s += __int_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 16u) << 2, __float_as_int(s)));
+            const float s = r4d_wave_sum(acc0[m] + acc1[m]);
             if (lane == 0u) lg[(size_t)m * (size_t)g.lg_ld + (size_t)e] = s;
         }
     }
 
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __syncthreads();
+    lds_barrier();
     if (tid == 0u)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    lds_barrier();
     if (s_arrived + 1u == gridDim.x) {
         if (tid == 0u) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (uint32_t le = tid; le < g.n_local; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t m = wave; m < g.M; m += 8u) {
             router_sigmoid_topk_row<16>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,

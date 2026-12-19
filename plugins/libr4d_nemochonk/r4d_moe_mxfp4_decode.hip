@@ -93,27 +93,17 @@ __device__ __forceinline__ float mx_relu2c(float v, float limit, float inv_lim, 
     return t * t;
 }
 
-__device__ __forceinline__ float mx_xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
-
 __device__ __forceinline__ float mx_wave_sum_f(float v) {
-    v += mx_xor_lane_f(v, 1);
-    v += mx_xor_lane_f(v, 2);
-    v += mx_xor_lane_f(v, 4);
-    v += mx_xor_lane_f(v, 8);
-    v += mx_xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 
 __device__ __forceinline__ float mx_wave_max_f(float v) {
-    v = fmaxf(v, mx_xor_lane_f(v, 1));
-    v = fmaxf(v, mx_xor_lane_f(v, 2));
-    v = fmaxf(v, mx_xor_lane_f(v, 4));
-    v = fmaxf(v, mx_xor_lane_f(v, 8));
-    v = fmaxf(v, mx_xor_lane_f(v, 16));
-    return v;
+    return r4d_wave_max(v);
 }
 
 __device__ __forceinline__ uint8_t mx_code1(float v, float inv) {
@@ -231,7 +221,7 @@ __device__ __forceinline__ int mx_compact_experts(
         }
         const uint64_t mask = __ballot(active);
         if (lane == 0) s_wcnt[wave] = (uint32_t)__popcll(mask);
-        __syncthreads();
+        lds_barrier();
         uint32_t woff = 0, wtot = 0;
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
@@ -249,7 +239,7 @@ __device__ __forceinline__ int mx_compact_experts(
             }
         }
         n_act += (int)wtot;
-        __syncthreads();
+        lds_barrier();
     }
     return min(n_act, kMxMaxAct);
 }
@@ -300,9 +290,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
         const float v2 = bf16_to_f32((uint16_t)xu.y);
         const float v3 = bf16_to_f32((uint16_t)(xu.y >> 16));
         float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 1));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 2));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 4));
+        mx = r4d_xor_max<8>(mx);
         const float sc  = (mx > 0.0f) ? mx_ue8m0_ceil(mx * (1.0f / 448.0f)) : 1.0f;
         const float inv = 1.0f / sc;
         if (sub8 == 0) s_as[row][g] = sc;
@@ -363,13 +351,13 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     }
                     acc0 = fmaf(gs, ws * s_as[tok0][g], acc0);
                 }
-                acc0 += mx_xor_lane_f(acc0, 1);
-                acc0 += mx_xor_lane_f(acc0, 2);
+                acc0 = r4d_dpp_xor_add<0x161>(acc0);
+                acc0 = r4d_dpp_xor_add<0x162>(acc0);
                 if (sub4 == 0) {
                     s_blk[0][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc0), m.limit, m.inv_lim, m.round_clamp));
                 }
-                __syncthreads();
+                lds_barrier();
                 if (wave == 0) {
                     const float fv = s_blk[0][lane];
                     const float mx = mx_wave_max_f(fabsf(fv));
@@ -378,7 +366,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     q_out[(long)rs * m.qr + n0 + lane] = mx_code1(fv, inv);
                     if (lane == 0) s_out[(long)rs * m.sr + cblk] = sc;
                 }
-                __syncthreads();
+                lds_barrier();
             } else {
                 const int tok0 = mx_vload_i32(&sorted[rs]) / m.topk;
                 const int tok1 = mx_vload_i32(&sorted[rs + 1]) / m.topk;
@@ -407,17 +395,17 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     acc0 = fmaf(g0, ws * s_as[tok0][g], acc0);
                     acc1 = fmaf(g1, ws * s_as[tok1][g], acc1);
                 }
-                acc0 += mx_xor_lane_f(acc0, 1);
-                acc0 += mx_xor_lane_f(acc0, 2);
-                acc1 += mx_xor_lane_f(acc1, 1);
-                acc1 += mx_xor_lane_f(acc1, 2);
+                acc0 = r4d_dpp_xor_add<0x161>(acc0);
+                acc0 = r4d_dpp_xor_add<0x162>(acc0);
+                acc1 = r4d_dpp_xor_add<0x161>(acc1);
+                acc1 = r4d_dpp_xor_add<0x162>(acc1);
                 if (sub4 == 0) {
                     s_blk[0][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc0), m.limit, m.inv_lim, m.round_clamp));
                     s_blk[1][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc1), m.limit, m.inv_lim, m.round_clamp));
                 }
-                __syncthreads();
+                lds_barrier();
                 if (wave < 2) {
                     const float fv = s_blk[wave][lane];
                     const float mx = mx_wave_max_f(fabsf(fv));
@@ -426,7 +414,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     q_out[(long)(rs + wave) * m.qr + n0 + lane] = mx_code1(fv, inv);
                     if (lane == 0) s_out[(long)(rs + wave) * m.sr + cblk] = sc;
                 }
-                __syncthreads();
+                lds_barrier();
             }
         }
     }

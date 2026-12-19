@@ -81,23 +81,14 @@ __device__ __forceinline__ float softplus20(float x) {
 __device__ __forceinline__ float sigmoidf_(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float wave_sum_f(float x) {
-    x += xor_lane_f(x, 16);
-    x += xor_lane_f(x, 8);
-    x += xor_lane_f(x, 4);
-    x += xor_lane_f(x, 2);
-    x += xor_lane_f(x, 1);
-    return x;
+    return r4d_wave_sum(x);
 }
 __device__ __forceinline__ float row16_sum_f(float x) {
-    x += xor_lane_f(x, 1);
-    x += xor_lane_f(x, 2);
-    x += xor_lane_f(x, 4);
-    x += xor_lane_f(x, 8);
+    x = r4d_dpp_xor_add<0x161>(x);
+    x = r4d_dpp_xor_add<0x162>(x);
+    x = r4d_dpp_xor_add<0x164>(x);
+    x = r4d_dpp_xor_add<0x168>(x);
     return x;
 }
 
@@ -179,7 +170,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
             const float r  = (z < n ? 1.0f : g.scale) * rsqrtf(ss + g.eps);
             *(float4*)&kn[z][lane * 4] = make_float4(x0 * r, x1 * r, x2 * r, x3 * r);
         }
-        __syncthreads();
+        lds_barrier();
 
         const float gdec  = neg_exp_alog * softplus20(ax + dtb);
         const float alpha = expf(gdec);
@@ -248,7 +239,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
                         make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
             }
         }
-        __syncthreads();
+        lds_barrier();
     }
 }
 
@@ -294,7 +285,7 @@ __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 kn[j][tid] = kb[tid];
             }
-            __syncthreads();
+            lds_barrier();
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 const float vj = kb[kGkd + e], bt = kb[kGkd + g.V];
@@ -319,7 +310,7 @@ __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
                 S[6] = __builtin_fmaf(u, k1.z, S[6]);
                 S[7] = __builtin_fmaf(u, k1.w, S[7]);
             }
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -401,7 +392,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 kn[j][tid] = kb[tid];
             }
-            __syncthreads();
+            lds_barrier();
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 const float vj = kb[kGkd + e], bt = kb[kGkd + g.V];
@@ -426,7 +417,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
                 S[6] = __builtin_fmaf(u, k1.z, S[6]);
                 S[7] = __builtin_fmaf(u, k1.w, S[7]);
             }
-            __syncthreads();
+            lds_barrier();
         }
     }
 #pragma unroll
@@ -485,7 +476,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             const float r  = (z < n ? 1.0f : g.scale) * rsqrtf(ss + g.eps);
             *(float4*)&kn[z][lane * 4] = make_float4(x0 * r, x1 * r, x2 * r, x3 * r);
         }
-        __syncthreads();
+        lds_barrier();
 
         const float gdec  = neg_exp_alog * softplus20(ax + dtb);
         const float alpha = expf(gdec);
@@ -540,7 +531,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
                 if (part == 0) kb[kGkd + e] = vv[j];
             }
         }
-        __syncthreads();
+        lds_barrier();
     }
 }
 
