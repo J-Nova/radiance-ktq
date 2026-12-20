@@ -1047,6 +1047,64 @@ void test_walk(const Plugin& pl, hipStream_t stream) {
         }
     }
     std::printf("  [PASS] dspark_walk_step (form 0/1, chain 0/1)\n");
+
+    /* 5b: TP8-scale vocab shard N=16160 (127 blocks > 64 chained cap -> 2x grid-stride loop). */
+    {
+        const int M2 = 2, steps2 = 2, R2 = 64, V2 = 16160, N2 = 16160, world2 = 1;
+        uint32_t seed2 = 5050u;
+        std::vector<float> hlog2((size_t)M2 * steps2 * N2);
+        std::vector<int32_t> hanc2((size_t)M2 * steps2);
+        std::vector<uint16_t> hpred2((size_t)V2 * R2), hsucc2((size_t)V2 * R2);
+        for (float& v : hlog2) v = rng_f32(seed2, -3.0f, 3.0f);
+        for (int i = 0; i < M2 * steps2; ++i) hanc2[i] = (int)(rng_next(seed2) % V2);
+        for (uint16_t& v : hpred2) v = h_f32_to_bf16(rng_f32(seed2, -0.25f, 0.25f));
+        for (uint16_t& v : hsucc2) v = h_f32_to_bf16(rng_f32(seed2, -0.25f, 0.25f));
+        /* Plant known peaks in the second grid-stride pass (c > 8192) to prove all iterations run. */
+        hlog2[(size_t)0 * N2 + 12345] = 42.0f;
+        hlog2[(size_t)(1 * steps2 + 0) * N2 + 15999] = 45.0f;
+
+        DevBuf<float>    dlog2(hlog2.size()), dprev2((size_t)M2 * 4), dkeys2((size_t)M2 * 4);
+        DevBuf<int32_t>  danc2(hanc2.size()), dtok2((size_t)M2 * steps2);
+        DevBuf<uint16_t> dpred2(hpred2.size()), dsucc2(hsucc2.size());
+        dlog2.upload(hlog2); danc2.upload(hanc2); dpred2.upload(hpred2); dsucc2.upload(hsucc2);
+
+        for (int form = 0; form <= 1; ++form) {
+            std::vector<uint64_t> keys_plain(M2, 0), keys_chain(M2, 0);
+            for (int chain = 0; chain <= 1; ++chain) {
+                dkeys2.zero(); dprev2.zero(); dtok2.zero();
+                RadTensor ts2[7] = {
+                    make_t2(dlog2.ptr, RAD_F32, M2 * steps2, N2),
+                    make_t1(danc2.ptr, RAD_I32, M2 * steps2),
+                    make_t2(dprev2.ptr, RAD_F32, M2, 4),
+                    make_t2(dpred2.ptr, RAD_BF16, V2, R2),
+                    make_t2(dsucc2.ptr, RAD_BF16, V2, R2),
+                    make_t2(dkeys2.ptr, RAD_F32, M2, 4),
+                    make_t2(dtok2.ptr, RAD_I32, M2, steps2),
+                };
+                RadParam ps2[] = {
+                    RAD_INT("M", M2), RAD_INT("step", 0), RAD_INT("steps", steps2), RAD_INT("rank", R2),
+                    RAD_INT("n_vocab", V2), RAD_INT("N", N2), RAD_INT("vocab_off", 0),
+                    RAD_INT("world", world2), RAD_INT("anchor_stride", steps2),
+                    RAD_STR("dtype", "f32"), RAD_INT("form", form), RAD_INT("chain", chain),
+                };
+                RadArgs a2{}; a2.t = ts2; a2.n_t = 7; a2.p = ps2; a2.n_p = 12;
+                check(k->launch(&a2, stream) == RAD_OK, "dspark_walk N=16160 launch ok");
+                HIP_OK(hipStreamSynchronize(stream));
+                auto gkf = dkeys2.download();
+                for (int m = 0; m < M2; ++m) {
+                    uint64_t kv = 0;
+                    std::memcpy(&kv, &gkf[(size_t)m * 4], 8);
+                    (chain ? keys_chain[m] : keys_plain[m]) = kv;
+                }
+            }
+            for (int m = 0; m < M2; ++m) {
+                check(keys_chain[m] == keys_plain[m], "dspark_walk N=16160 chain==plain bit-exact");
+                const int tok_got = (int)(~((uint32_t)(keys_chain[m] & 0xffffffffull)));
+                check(tok_got == (m == 0 ? 12345 : 15999), "dspark_walk N=16160 second-pass peak hit");
+            }
+        }
+        std::printf("  [PASS] dspark_walk_step N=16160 grid-stride chained parity (form 0/1)\n");
+    }
 }
 
 /* ============================================================================ 6. MXFP4 + SwiGLU */
@@ -1226,6 +1284,38 @@ void test_mxfp4_and_swiglu(const Plugin& pl, hipStream_t stream) {
                         if (max_e >= 0.1f)
                             std::fprintf(stderr, "  moe_mxfp4 detail: max_e=%.6f\n", max_e);
                         check(max_e < 0.1f, "moe_mxfp4_decode matches CPU");
+                    }
+                    /* Verify ABI 52 no_zero_tail=1 leaves tail rows untouched. */
+                    if (a_grp == 128 && parts == 1 && sorted == 0) {
+                        std::vector<uint16_t> fill_y((size_t)T * N, 0x3f80u);
+                        dy.upload(fill_y);
+                        RadTensor ts[9] = {
+                            make_t2(da.ptr, RAD_F8E4M3, a_rows, K),
+                            make_t2(das.ptr, RAD_F32, a_rows, K / a_grp),
+                            make_wtab(dt_wev.ptr, RAD_FP4E2M1, ne_half, N, K),
+                            make_wtab(dt_sev.ptr, RAD_E8M0, ne_half, N, K / 32),
+                            make_t1(dsrt.ptr, RAD_I32, T),
+                            make_t1(doff.ptr, RAD_I32, ne + 1),
+                            make_wtab(dt_wod.ptr, RAD_FP4E2M1, ne_half, N, K),
+                            make_wtab(dt_sod.ptr, RAD_E8M0, ne_half, N, K / 32),
+                            make_t2(dy.ptr, RAD_BF16, T, N),
+                        };
+                        RadParam ps[] = {
+                            RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K),
+                            RAD_INT("n_expert", ne), RAD_INT("top_k", topk), RAD_INT("group", 128),
+                            RAD_STR("a_order", "token"), RAD_STR("dtype", "mxfp4a8"),
+                            RAD_INT("parts", parts), RAD_INT("a_group", a_grp),
+                            RAD_INT("no_zero_tail", 1), RAD_INT("chain", 1),
+                        };
+                        RadArgs args{}; args.t = ts; args.n_t = 9; args.p = ps; args.n_p = 12;
+                        check(k->launch(&args, stream) == RAD_OK, "moe_mxfp4 no_zero_tail=1 launch ok");
+                        HIP_OK(hipStreamSynchronize(stream));
+                        auto got = dy.download();
+                        bool tail_kept = true;
+                        for (int r = h_off[ne]; r < T; ++r)
+                            for (int n = 0; n < N; ++n)
+                                if (got[(size_t)r * N + n] != 0x3f80u) tail_kept = false;
+                        check(tail_kept, "moe_mxfp4 no_zero_tail=1 preserves tail sentinel");
                     }
                 }
             }

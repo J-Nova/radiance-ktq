@@ -145,6 +145,26 @@ void test_claims(const std::string& so) {
                 check(p2p_seen == (is_host_row ? 0 : 1),
                       "collective declares device.p2p == 1 (P2P) or 0 (_host)");
             }
+            if (std::strcmp(k->name, "ds41_ar8_mhc_pcn") == 0 ||
+                std::strcmp(k->name, "ds41_ar8_gather_mhc_pcn") == 0) {
+                bool found_m64 = false;
+                for (int c = 0; c < k->n_constraints; ++c) {
+                    if (k->constraints[c].op == RAD_C_LE && k->constraints[c].key &&
+                        std::strcmp(k->constraints[c].key, "M") == 0 &&
+                        k->constraints[c].ival == 64) {
+                        found_m64 = true;
+                    }
+                }
+                check(found_m64, "ar8_mhc_pcn / ar8_gather_mhc_pcn covers M <= 64 band");
+            }
+            if (std::strcmp(k->name, "ds41_swiglu_clamped_quant_fp8") == 0) {
+                for (int c = 0; c < k->n_constraints; ++c) {
+                    if (k->constraints[c].op == RAD_C_LE && k->constraints[c].key &&
+                        std::strcmp(k->constraints[c].key, "M") == 0) {
+                        check(false, "swiglu_clamped_quant_fp8 must not cap M at 65535");
+                    }
+                }
+            }
             if (std::strcmp(k->name, "ds41_gemm_nt_ggml_pair_q8_0") == 0) {
                 saw_pair = true;
                 check(k->layout != nullptr && k->relayout != nullptr && k->unrelayout != nullptr,
@@ -173,6 +193,144 @@ void test_claims(const std::string& so) {
         }
         check(saw_pair && saw_mxfp4 && saw_topk && saw_walk, "expected flagship rows present");
         check(ka_fn(-1) == nullptr && ka_fn(kc_fn()) == nullptr, "kernel out-of-range nullptr");
+    }
+
+    /* Host-only launch and init validation tests (no GPU required: checks fire before HIP calls). */
+    if (kc_fn && ka_fn) {
+        auto find_row = [&](const char* name) -> const RadKernelInfo* {
+            for (int i = 0; i < kc_fn(); ++i) {
+                const RadKernelInfo* k = ka_fn(i);
+                if (k && k->name && std::strcmp(k->name, name) == 0) return k;
+            }
+            return nullptr;
+        };
+        alignas(16) uint8_t dummy[256] = {};
+        auto mk2 = [&](uint32_t dt, int64_t r, int64_t c, int64_t sr = -1) {
+            RadTensor t{};
+            t.data = dummy; t.dtype = dt; t.rank = 2;
+            t.shape[0] = r; t.shape[1] = c;
+            t.stride[0] = sr >= 0 ? sr : c; t.stride[1] = 1;
+            return t;
+        };
+        auto mk1 = [&](uint32_t dt, int64_t n) {
+            RadTensor t{};
+            t.data = dummy; t.dtype = dt; t.rank = 1;
+            t.shape[0] = n; t.stride[0] = 1;
+            return t;
+        };
+
+        /* 1. index_score rejects cbs == 0 (prevents GPU divide-by-zero). */
+        if (const RadKernelInfo* k = find_row("ds41_index_score_fp8_fast")) {
+            RadTensor kc{};
+            kc.data = dummy; kc.dtype = RAD_F8E4M3; kc.rank = 4;
+            kc.shape[0] = 1; kc.shape[1] = 1; kc.shape[2] = 0; kc.shape[3] = 144;
+            kc.stride[3] = 1; kc.stride[2] = 144; kc.stride[1] = 0; kc.stride[0] = 0;
+            RadTensor ts[7] = {
+                mk2(RAD_BF16, 1, 32 * 128), mk2(RAD_BF16, 1, 32), kc,
+                mk2(RAD_I32, 1, 1), mk1(RAD_I32, 1), mk1(RAD_I32, 2), mk2(RAD_F32, 1, 4),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", 1), RAD_INT("heads", 32), RAD_INT("dim", 128), RAD_INT("ratio", 1),
+                RAD_INT("width", 4), RAD_F64("wscale", 0.01), RAD_STR("dtype", "bf16"),
+                RAD_STR("key_format", "e4m3_ue8m0_32"),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 7; a.p = ps; a.n_p = 8;
+            check(k->launch(&a, nullptr) == RAD_E_SHAPE, "index_score rejects kc.shape[2] == 0");
+        }
+
+        /* 2. rope_rt_prefill rejects odd head_dim / off and invalid fp8_e4m3 + e4m3 scale. */
+        if (const RadKernelInfo* k = find_row("ds41_rope_rt_prefill")) {
+            RadTensor ts[3] = {
+                mk2(RAD_BF16, 64, 32), mk2(RAD_F32, 64, 16), mk1(RAD_I32, 64),
+            };
+            RadParam ps_odd[] = {
+                RAD_INT("M", 64), RAD_INT("n_head", 1), RAD_INT("head_dim", 33), RAD_INT("rot", 16),
+                RAD_INT("off", 0), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
+                RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "ue8m0"),
+                RAD_STR("dtype", "bf16"),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 3; a.p = ps_odd; a.n_p = 11;
+            check(k->launch(&a, nullptr) == RAD_E_SHAPE, "rope_rt_prefill rejects odd head_dim");
+            RadParam ps_bad_sc[] = {
+                RAD_INT("M", 64), RAD_INT("n_head", 1), RAD_INT("head_dim", 32), RAD_INT("rot", 16),
+                RAD_INT("off", 0), RAD_STR("mode", "gptj"), RAD_INT("inverse", 0),
+                RAD_INT("block", 32), RAD_STR("format", "fp8_e4m3"), RAD_STR("scale", "e4m3"),
+                RAD_STR("dtype", "bf16"),
+            };
+            a.p = ps_bad_sc;
+            check(k->launch(&a, nullptr) == RAD_E_UNSUPPORTED,
+                  "rope_rt_prefill rejects invalid fp8_e4m3 + e4m3");
+        }
+
+        /* 3. rmsnorm_rope_rt_kv_store rejects invalid fp4_e2m1 + f32 scale. */
+        if (const RadKernelInfo* k = find_row("ds41_rmsnorm_rope_rt_kv_store_fp4")) {
+            RadTensor kv{};
+            kv.data = dummy; kv.dtype = RAD_BF16; kv.rank = 4;
+            kv.shape[0] = 1; kv.shape[1] = 1; kv.shape[2] = 16; kv.shape[3] = 32;
+            kv.stride[3] = 1; kv.stride[2] = 32; kv.stride[1] = 512; kv.stride[0] = 512;
+            RadTensor ts[6] = {
+                mk2(RAD_BF16, 1, 32), mk1(RAD_F32, 32), mk2(RAD_F32, 16, 16),
+                mk1(RAD_I32, 1), mk1(RAD_I32, 1), kv,
+            };
+            RadParam ps[] = {
+                RAD_INT("M", 1), RAD_INT("n", 32), RAD_F64("eps", 1e-6), RAD_INT("n_head", 1),
+                RAD_INT("head_dim", 32), RAD_INT("rot", 16), RAD_INT("off", 16),
+                RAD_STR("mode", "gptj"), RAD_INT("inverse", 0), RAD_INT("block", 32),
+                RAD_STR("format", "fp4_e2m1"), RAD_STR("scale", "f32"), RAD_STR("dtype", "bf16"),
+                RAD_INT("block_size", 16), RAD_STR("kv_dtype", "bf16"),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 6; a.p = ps; a.n_p = 15;
+            check(k->launch(&a, nullptr) == RAD_E_UNSUPPORTED,
+                  "kv_fused rejects invalid fp4_e2m1 + f32");
+        }
+
+        /* 4. moe_mxfp4_decode rejects Arows < T when a_order=sorted. */
+        if (const RadKernelInfo* k = find_row("ds41_moe_mxfp4_decode")) {
+            RadTensor w3{};
+            w3.data = dummy; w3.dtype = RAD_FP4E2M1; w3.rank = 3;
+            w3.shape[0] = 1; w3.shape[1] = 16; w3.shape[2] = 128;
+            w3.stride[2] = 1; w3.stride[1] = 128; w3.stride[0] = 2048;
+            RadTensor s3 = w3; s3.dtype = RAD_U8; s3.shape[2] = 4; s3.stride[1] = 4; s3.stride[0] = 64;
+            RadTensor ts[9] = {
+                mk2(RAD_F8E4M3, 2, 128), mk2(RAD_F32, 2, 1), w3, s3,
+                mk1(RAD_I32, 4), mk1(RAD_I32, 2), w3, s3, mk2(RAD_BF16, 4, 16),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", 2), RAD_INT("N", 16), RAD_INT("K", 128), RAD_INT("n_expert", 1),
+                RAD_INT("top_k", 2), RAD_INT("group", 128), RAD_STR("a_order", "sorted"),
+                RAD_STR("dtype", "mxfp4a8"),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 9; a.p = ps; a.n_p = 8;
+            check(k->launch(&a, nullptr) == RAD_E_SHAPE,
+                  "moe_mxfp4_decode rejects Arows < T when sorted");
+        }
+
+        /* 5. gemm_nt_ggml_pair rejects non-contiguous weights. */
+        if (const RadKernelInfo* k = find_row("ds41_gemm_nt_ggml_pair_q8_0")) {
+            const int64_t w_rb = (256 / 32) * 34;
+            RadTensor ts[5] = {
+                mk2(RAD_BF16, 1, 256), mk2(RAD_U8, 16, w_rb, w_rb + 16),
+                mk2(RAD_U8, 16, w_rb, w_rb), mk2(RAD_BF16, 1, 16), mk2(RAD_BF16, 1, 16),
+            };
+            RadParam ps[] = {
+                RAD_INT("M", 1), RAD_INT("N", 16), RAD_INT("N2", 16), RAD_INT("K", 256),
+                RAD_STR("type", "q8_0"), RAD_STR("dtype", "bf16"),
+            };
+            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 6;
+            check(k->launch(&a, nullptr) == RAD_E_SHAPE,
+                  "gemm_nt_ggml_pair rejects padded weight stride[0]");
+        }
+
+        /* 6. ar8 init rejects unsupported wire != 0 before touching HIP or rendezvous. */
+        if (const RadKernelInfo* k = find_row("ds41_ar8_mhc_pcn")) {
+            RadParam ps[] = {
+                RAD_INT("world_size", 8), RAD_INT("M", 4), RAD_INT("n", 64),
+                RAD_STR("dtype", "bf16"), RAD_INT("wire", 6),
+            };
+            void* inst = nullptr;
+            check(k->init(ps, 5, 0, 8, &inst) == RAD_E_UNSUPPORTED && inst == nullptr,
+                  "ar8 init rejects wire != 0");
+        }
     }
 
     if (kfd_fn) {
