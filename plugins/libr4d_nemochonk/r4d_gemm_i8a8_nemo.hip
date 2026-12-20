@@ -553,8 +553,9 @@ void nemo_gemm_i8_kpar2_ext_kernel(
 
 extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    const long long w_rb = r4d_geti_or(a, "w_rb", 0);
     if (r4d_geti_or(a, "pb1", 0) > 0 || r4d_geti_or(a, "pb2", 0) > 0 ||
-        r4d_geti_or(a, "w_rb", 0) != 0)
+        (w_rb != 0 && w_rb != 1))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     const RadTensor* at = r4d_opt(a, 0);
@@ -574,32 +575,35 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     const long long grp = r4d_geti_or(a, "group", 128);
     if (grp != 128) return R4D_NO(RAD_E_SHAPE);
 
-    if (wt->rank != 2 || ws->rank != 2 || yt->rank < 2) return R4D_NO(RAD_E_SHAPE);
-    const long long M = yt->shape[0];
-    if (M < 1 || M > 32 || (r4d_numel(yt) % M) != 0) return R4D_NO(RAD_E_SHAPE);
-    const long long N = r4d_numel(yt) / M;
-    const long long K = wt->shape[1];
+    if (wt->rank != 2 || ws->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    const long long N = r4d_geti_or(a, "N", (long long)wt->shape[0]);
+    const long long K = r4d_geti_or(a, "K", (long long)wt->shape[1]);
     static const bool allow_ext = [] {
         const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_EXT");
         return !(e && e[0] == '0' && !e[1]);
     }();
     int np = 0, kw = 0, grid_n = 0;
-    if (!r4d_nemo_i8_kpar2_pick(N, K, allow_ext ? 1 : 0, &np, &kw, &grid_n) || wt->shape[0] != N)
-        return R4D_NO(RAD_E_SHAPE);
-    if (M > 8 && !(N == 3072 && (K == 384 || K == 768)))
+    if (!r4d_nemo_i8_kpar2_pick(N, K, allow_ext ? 1 : 0, &np, &kw, &grid_n) ||
+        (long long)wt->shape[0] != N || (long long)wt->shape[1] != K)
         return R4D_NO(RAD_E_SHAPE);
     const long long nkb = K / 128;
-    if (ws->shape[0] != N || ws->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
+    if ((long long)ws->shape[0] != N || (long long)ws->shape[1] != nkb)
+        return R4D_NO(RAD_E_SHAPE);
 
-    const long long yp = r4d_row_pitch(yt);
-    if (yp != N) return R4D_NO(RAD_E_STRIDE);
-    if (at->rank < 2 || at->shape[0] != M || r4d_numel(at) != M * K) return R4D_NO(RAD_E_SHAPE);
-    if (as->rank != 2 || as->shape[0] != M || as->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
-    const long long ap  = r4d_row_pitch(at);
-    const long long asp = r4d_row_pitch(as);
-    if (ap < 0 || asp < 0) return R4D_NO(RAD_E_STRIDE);
+    long long ar = 0, asr = 0, yr = 0;
+    const long long ap  = r4d_rows_pitch_ge(at, K, &ar);
+    const long long asp = r4d_rows_pitch_ge(as, nkb, &asr);
+    const long long yp  = r4d_rows_pitch_ge(yt, N, &yr);
+    if (ap < K || asp < nkb || yp < N || ap > 0xffffffffLL || asp > 0xffffffffLL ||
+        yp > 0xffffffffLL || ar < 1 || asr < 1 || yr < 1)
+        return R4D_NO(RAD_E_STRIDE);
+
+    const long long M = std::min<long long>(yr, r4d_geti_or(a, "M", yr));
+    if (M < 1 || M > 32 || ar < M || asr < M) return R4D_NO(RAD_E_SHAPE);
+    if (M > 8 && !(N == 3072 && (K == 384 || K == 768)))
+        return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(at->data, 8) || (ap & 7) || !r4d_aligned(wt->data, 16) ||
-        !r4d_aligned(ws->data, 16) || !r4d_aligned(yt->data, 16))
+        !r4d_aligned(ws->data, 16) || !r4d_aligned(yt->data, 16) || (yp & 7))
         return R4D_NO(RAD_E_ALIGN);
 
     static const bool allow_chain = [] {
@@ -616,12 +620,12 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
     R4D_EMIT(st, (nemo_gemm_i8_kpar2_kernel<3u, NT_, SG_, CH_>), grid, blk, 0,                   \
              (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
              (const int8_t*)at->data, (const float*)as->data, (uint16_t*)yt->data,               \
-             (uint32_t)N, (uint32_t)K, (uint32_t)M, (uint32_t)ap, (uint32_t)asp)
+             (uint32_t)yp, (uint32_t)K, (uint32_t)M, (uint32_t)ap, (uint32_t)asp)
 #define NEMO_I8K2_EXT_EMIT(KW_, NT_, NP_, CH_)                                                   \
     R4D_EMIT(st, (nemo_gemm_i8_kpar2_ext_kernel<KW_, NT_, NP_, CH_>), grid, blk, 0,              \
              (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
              (const int8_t*)at->data, (const float*)as->data, (uint16_t*)yt->data,               \
-             (uint32_t)N, (uint32_t)K, (uint32_t)M, (uint32_t)ap, (uint32_t)asp)
+             (uint32_t)yp, (uint32_t)K, (uint32_t)M, (uint32_t)ap, (uint32_t)asp)
 #define NEMO_I8K2_EXT_NT(KW_, NP_)                                                               \
     do {                                                                                         \
         if (nt == 1u) return ch ? NEMO_I8K2_EXT_EMIT(KW_, 1u, NP_, r4dchain)                     \
