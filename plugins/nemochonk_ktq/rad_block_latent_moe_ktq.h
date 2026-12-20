@@ -23,6 +23,7 @@
 #define RAD_ML5_RELU2_ROUND 1
 #include <arch/rad_linear.h>
 #include "rad_block_moe_q_ktq.h"
+#include "rad_block_wide_resid.h"
 
 #include <cmath>
 #include <cstdint>
@@ -829,7 +830,9 @@ struct NemoChonkMoe {
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) && want_fuse_lat_gather_ar() &&
                 rad_op_declared(b, "ar_moe_gather_rmsnorm_had_quant_i8g")) {
-                const int64_t cap = std::min<int64_t>(std::min<int64_t>(g.max_tok, moe.c.rows), 64);
+                const int64_t cap = WideResid::ar_oneshot_row_cap(
+                    g.world, s.latent,
+                    std::min<int64_t>(std::min<int64_t>(g.max_tok, moe.c.rows), 64));
                 const RadParam lps[] = {
                     RAD_INT("world_size", g.world), RAD_RANGE("M", 1, cap),
                     RAD_INT("n", s.latent), RAD_INT("top_k", s.top_k),
@@ -861,7 +864,9 @@ struct NemoChonkMoe {
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) &&
                 rad_op_declared(b, "ar_wres_write_read_moe_gather_norm_had_quant_i8g")) {
-                const int64_t cap = std::min<int64_t>(std::min<int64_t>(g.max_tok, moe.c.rows), 64);
+                const int64_t cap = WideResid::ar_oneshot_row_cap(
+                    g.world, g.n_embd + s.latent,
+                    std::min<int64_t>(std::min<int64_t>(g.max_tok, moe.c.rows), 64));
                 const RadParam pps[] = {
                     RAD_INT("world_size", g.world), RAD_RANGE("M", 1, cap),
                     RAD_INT("n", g.n_embd), RAD_INT("n_lat", s.latent),

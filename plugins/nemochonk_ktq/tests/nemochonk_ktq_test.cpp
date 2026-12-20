@@ -1482,10 +1482,28 @@ void test_flash422b_declare_tp4_tp8() {
         assert(m.mtp_moe.shared.sharded && m.mtp_moe.shared.n_ff == 7168 / world);
         assert(m.mtp_moe.fc2_sharded == (world == 4));
 
-        /* Full-step lint_step check on Flash TP4 & TP8 (decode T=4 + prefill T=1024). */
+        /* TP8 24K-element one-shot AR crossover: TP8 caps n=5632 fused AR at 4 rows, packed
+         * 5632+1536=7168 AR at 3 rows, and latent n=1536 gather AR at 16 rows, falling through
+         * to stock two-shot all_reduce + local single-pass wres_write_read above the crossover.
+         * TP4 keeps the full 64-row cap untouched. */
+        const int64_t expect_wr_cap   = (world == 8) ? 4  : 64;
+        const int64_t expect_pack_cap = (world == 8) ? 3  : 64;
+        const int64_t expect_lat_cap  = (world == 8) ? 16 : 64;
+        for (const auto& lay : m.layers) {
+            if (lay.mix_write.op_ar_write_read)
+                assert(lay.mix_write.ar_write_max_rows == expect_wr_cap);
+            if (lay.ffn_write.op_ar_write_read)
+                assert(lay.ffn_write.ar_write_max_rows == expect_wr_cap);
+            if (lay.bl.ffn == 'E') {
+                assert(lay.moe.pack_ar3840_max_rows == expect_pack_cap);
+                assert(lay.moe.lat_gather_ar_max_rows == expect_lat_cap);
+            }
+        }
+
+        /* Full-step lint_step check on Flash TP4 & TP8 (decode T=4, batched T=16, prefill T=1024). */
         std::vector<int32_t> tok_ids(1024, 1), pos(1024, 0), slots(1024, 0), bt(8 * 64, 0);
         int32_t cu1[2] = { 0, 4 }, cu_pf[2] = { 0, 1024 }, out1[1] = { 3 }, seq0[1] = { 0 };
-        int32_t seqused1[1] = { 64 };
+        int32_t seqused1[1] = { 64 }, ctx_len1[1] = { 64 }, n_acc1[1] = { 0 }, st_idx[8] = {};
         std::vector<RadKVGroupBatch> kvb;
         const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
         for (rad_kvgroup kg : kgs) {
@@ -1496,15 +1514,21 @@ void test_flash422b_declare_tp4_tp8() {
             kb.block_table = bt.data();
             kb.block_table_pitch = 64;
             kb.seqused = seqused1;
+            kb.state_index = st_idx;
+            kb.state_index_pitch = 4;
             kvb.push_back(kb);
         }
-        for (int64_t T : { (int64_t)4, (int64_t)1024 }) {
+        for (int64_t T : { (int64_t)4, (int64_t)16, (int64_t)1024 }) {
             cu1[1] = (int32_t)T;
             out1[0] = (int32_t)(T - 1);
+            seqused1[0] = (int32_t)std::max<int64_t>(64, T);
+            ctx_len1[0] = (T == 1024) ? 0 : 64;
             RadBatch batch{};
             batch.n_tok = T;
             batch.n_seq = 1;
-            batch.draft_pass = -1;
+            batch.phase = (T == 1024) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.max_q_len = (int32_t)T;
+            batch.draft_pass = 0;
             batch.n_out = 1;
             batch.out_ids = out1;
             batch.n_draft_out = 1;
@@ -1513,10 +1537,34 @@ void test_flash422b_declare_tp4_tp8() {
             batch.token_ids = tok_ids.data();
             batch.positions = pos.data();
             batch.cu_seqlens = (T == 1024) ? cu_pf : cu1;
+            batch.ctx_lens = ctx_len1;
+            batch.num_accepted = n_acc1;
             batch.kv = kvb.data();
             batch.n_kv_groups = (int)kvb.size();
             RadCtx sc{ &b, &batch };
             nemochonk_ktq::step(&sc, &batch);
+            assert(sc.step_fail.empty());
+            if (world == 8 && T == 16) {
+                int n_oneshot_wres = 0, n_local_wres = 0, n_ar = 0, n_lat_ar = 0;
+                for (const auto& is : sc.issues) {
+                    const std::string& on = b.op_of(is.op)->op;
+                    if (on == "ar_wres_write_read_norm_had_quant_i8g" ||
+                        on == "ar_wres_write_read2_norm_had_quant_i8g" ||
+                        on == "ar_wres_write_readout_rmsnorm" ||
+                        on == "ar_wres_write_read_moe_gather_norm_had_quant_i8g")
+                        ++n_oneshot_wres;
+                    if (on == "wres_write_read_norm_had_quant_i8g" ||
+                        on == "wres_write_read2_norm_had_quant_i8g" ||
+                        on == "wres_write_readout_rmsnorm")
+                        ++n_local_wres;
+                    if (on == "all_reduce") ++n_ar;
+                    if (on == "ar_moe_gather_rmsnorm_had_quant_i8g") ++n_lat_ar;
+                }
+                assert(n_oneshot_wres == 0);
+                assert(n_local_wres >= 80);
+                assert(n_ar >= 80);
+                assert(n_lat_ar == 36);
+            }
             assert(report_lint(lint_step(b, { &sc })) == 0);
         }
     };
@@ -1524,7 +1572,7 @@ void test_flash422b_declare_tp4_tp8() {
     run_case(4, false, false, false);
     run_case(4, true,  true,  true);
     run_case(8, false, false, false);
-    run_case(8, false, true,  false);
+    run_case(8, false, true,  true);
     std::printf("  -> NemoChonk-Flash-422B full declare + lint_step (TP4/TP8, BUG-1..4, fc2, ln_nq) OK\n");
 }
 
@@ -2360,14 +2408,37 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
         assert(lay16->moe.moe.rk_max_W_layer == expect_l16_w);
 
         /* Step L16 at decode (T=4) and prefill (T=64) and lint every issued operand. */
+        std::vector<int32_t> pos(64, 0), slots(64, 0), bt(8 * 64, 0);
+        int32_t seqused1[1] = { 64 }, ctx_len1[1] = { 64 }, n_acc1[1] = { 0 }, st_idx[8] = {};
+        std::vector<RadKVGroupBatch> kvb;
+        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
+        for (rad_kvgroup kg : kgs) {
+            if (!kg) continue;
+            RadKVGroupBatch kb{};
+            kb.group = kg;
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 64;
+            kb.seqused = seqused1;
+            kb.state_index = st_idx;
+            kb.state_index_pitch = 4;
+            kvb.push_back(kb);
+        }
         for (int64_t T : { (int64_t)4, (int64_t)64 }) {
             std::vector<int32_t> tok_ids((size_t)T, 1);
             int32_t cu[2] = { 0, (int32_t)T };
             RadBatch batch{};
             batch.n_tok = T;
             batch.n_seq = 1;
+            batch.phase = (T == 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.max_q_len = (int32_t)T;
             batch.token_ids = tok_ids.data();
+            batch.positions = pos.data();
             batch.cu_seqlens = cu;
+            batch.ctx_lens = ctx_len1;
+            batch.num_accepted = n_acc1;
+            batch.kv = kvb.data();
+            batch.n_kv_groups = (int)kvb.size();
             RadCtx c{ &b, &batch };
             c.rank = rank;
             c.world = world;
@@ -2375,13 +2446,25 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
             RAD_ISSUE_N(&c, m.embed, T, praw(batch.token_ids, RAD_I32, T), RAD_W(m.token),
                         brows(m.embd, T));
             m.enter.step(&c, m.embd, m.S, T);
-            lay16->route_read.step(&c, T);
+            if (lay16->read2.op) {
+                lay16->read2.step(&c, T);
+            } else {
+                lay16->mix_read.step(&c, T);
+                lay16->route_read.step(&c, T);
+            }
+            if (lay16->bl.mixer == 'M') lay16->gdp.step(&c, &batch);
+            else                        lay16->sdsa.step(&c, &batch);
             lay16->moe.step_pre_ar(&c, &batch);
-            lay16->ffn_read.step(&c, T);
+            if (!lay16->moe.takes_pack_ar3840(T)) {
+                lay16->mix_write.step(&c, T);
+                if (T > lay16->ffn_read_fused_rows) lay16->ffn_read.step(&c, T);
+            }
             lay16->moe.step_post_ar(&c, &batch);
+            assert(c.step_fail.empty());
             bool saw_up = false, saw_dn = false;
             for (const auto& is : c.issues) {
                 const auto* ro = b.op_of(is.op);
+                assert(ro != nullptr);
                 if (ro->op == KTQI_OP_MOE_UP_RK) {
                     saw_up = true;
                     assert(is.opd.size() == KTQI_UPRK_N_OPD);

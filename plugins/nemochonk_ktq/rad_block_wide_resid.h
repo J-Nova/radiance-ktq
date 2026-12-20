@@ -36,6 +36,24 @@ struct WideResid {
     }
     static bool n_ok(int64_t n) { return n == 3072 || n == 5632; }
     static bool world_ok(int w) { return w == 2 || w == 4 || w == 8; }
+    /* 8-rank one-shot P2P AR crosses over to stock two-shot AR + local single-pass wres_write_read
+     * around 24K elements on 8x RDNA 4 PCIe hosts; override via RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
+    static int64_t tp8_oneshot_max_elems() {
+        const char* e = std::getenv("RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS");
+        if (e && *e) {
+            const long long v = std::strtoll(e, nullptr, 10);
+            if (v > 0) return (int64_t)v;
+        }
+        return 24576;
+    }
+    static int64_t ar_oneshot_row_cap(int world, int64_t width, int64_t hard_cap) {
+        int64_t cap = hard_cap;
+        if (world == 8 && width > 0) {
+            const int64_t by_elem = std::max<int64_t>(1, tp8_oneshot_max_elems() / width);
+            if (by_elem < cap) cap = by_elem;
+        }
+        return cap;
+    }
 };
 
 /* The stream's first value: `streams` copies of the embedding (hc_enter). */
@@ -250,7 +268,9 @@ struct WideWrite {
 
     int64_t fused_read_rows() const {
         const bool wht6_all = (op_ar_write_read_wht6_pf != 0 &&
-                               (op_ar_write_read != 0 || op_write_read != 0));
+                               (op_write_read != 0 ||
+                                (op_ar_write_read != 0 &&
+                                 ar_write_max_rows + 1 >= wht6_pf_min_rows)));
         const bool lo_ok = (ar_write_max_rows == 0)
             ? (op_ar_write_read_pf != 0 || (op_write_read != 0 && !op_ar_write))
             : (op_ar_write_read != 0);
@@ -320,7 +340,8 @@ struct WideWrite {
         if (fuse_ar && WideResid::world_ok(g.world) && WideResid::n_ok(g.n_embd) &&
             want_fuse_ar_read() && p3_shape_ok &&
             rad_op_declared(b, "ar_wres_write_readout_rmsnorm")) {
-            const int64_t cap = std::min<int64_t>(g.max_tok, 64);
+            const int64_t cap = WideResid::ar_oneshot_row_cap(
+                g.world, g.n_embd, std::min<int64_t>(g.max_tok, 64));
             const RadParam aps[] = {
                 RAD_INT("world_size", g.world), RAD_RANGE("M", 1, cap),
                 RAD_INT("n", g.n_embd), RAD_INT("streams", c.streams),
@@ -348,7 +369,8 @@ struct WideWrite {
             const bool p1_ok = p1_shape_ok &&
                                rad_op_declared(b, "ar_wres_write_read_norm_had_quant_i8g");
             if (p1_ok || p2_ok) {
-                const int64_t cap = std::min<int64_t>(g.max_tok, 64);
+                const int64_t cap = WideResid::ar_oneshot_row_cap(
+                    g.world, g.n_embd, std::min<int64_t>(g.max_tok, 64));
                 const RadParam aps[] = {
                     RAD_INT("world_size", g.world), RAD_RANGE("M", 1, cap),
                     RAD_INT("n", g.n_embd), RAD_INT("streams", c.streams),
@@ -442,7 +464,7 @@ struct WideWrite {
         if (fuse_ar && WideResid::world_ok(g.world) && !g.wire_exact &&
             WideResid::n_ok(g.n_embd) && want_fuse_ar_read() && want_wht6_wres_fuse() &&
             (p1_shape_ok || p2_shape_ok || p3_shape_ok)) {
-            const int64_t pf_lo = ar_write_max_rows > 0 ? (ar_write_max_rows + 1) : 65;
+            const int64_t pf_lo = std::max<int64_t>(65, ar_write_max_rows + 1);
             if (g.max_tok >= pf_lo) {
                 const char* wht_op = p3_shape_ok
                     ? "ar_wres_write_readout_wht6_rmsnorm"
@@ -499,10 +521,13 @@ struct WideWrite {
             }
         }
         const bool wht6_full = (op_ar_write_read_wht6_pf != 0 &&
-                                (op_ar_write_read != 0 || max_tok < wht6_pf_min_rows));
+                                ((op_ar_write_read != 0 &&
+                                  ar_write_max_rows + 1 >= wht6_pf_min_rows) ||
+                                 max_tok < wht6_pf_min_rows));
         if (!fused_read && fuse_ar && WideResid::world_ok(g.world)) {
             if ((!u2 || red_u2) && rad_op_declared(b, "ar_wres_write")) {
-                const int64_t cap = std::min<int64_t>(g.max_tok, 64);
+                const int64_t cap = WideResid::ar_oneshot_row_cap(
+                    g.world, g.n_embd, std::min<int64_t>(g.max_tok, 64));
                 const RadParam aps[] = {
                     RAD_RANGE("M", 1, cap), RAD_INT("n", g.n_embd),
                     RAD_INT("streams", c.streams), RAD_F64("max_forget", c.max_forget),
