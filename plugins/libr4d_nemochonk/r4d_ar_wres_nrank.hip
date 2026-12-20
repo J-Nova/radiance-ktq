@@ -45,7 +45,8 @@ constexpr int      kMaxPeers        = 7;
 constexpr int      kArMaxBlocks     = 64;
 constexpr long     kWakeBytes       = 64;
 constexpr long long kSlotCapBytes   = 4LL << 20; /* 4 MiB/slot -> 64 MiB max standing scratch/rank on TP8 */
-constexpr long     kMinWht6Slot     = 17600L;    /* 2 * (8448 + 352) bytes (1 pair/rank, P1+P2) */
+constexpr long     kMinWht6Slot     = 17600L;    /* 2 * (8448 + 352) bytes (1 pair/rank, n=5632) */
+constexpr long     kMinWht6LatSlot  = 4800L;     /* 2 * (2304 + 96) bytes (1 pair/rank, n=1536) */
 
 constexpr uint32_t kFlashN          = 5632u;     /* 11 * 512 = 22 * 256 = 44 * 128 = 704 * 8 */
 constexpr uint32_t kFlashWpr        = 704u;      /* 5632 / 8 int4 words per row */
@@ -486,7 +487,7 @@ __device__ __forceinline__ void arn_link_wake(const NemoArNrankPeerTab* __restri
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-/* System-scope release/acquire N-rank barrier (safe across PCIe, XGMI, and host-pinned twins). */
+/* System-scope pub=1/drain=1 release/acquire N-rank barrier (safe across PCIe, XGMI, host). */
 template <int WS>
 __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab* __restrict__ ptab,
                                               unsigned int* __restrict__ my_flags,
@@ -495,10 +496,11 @@ __device__ __forceinline__ void arn_handshake(const NemoArNrankPeerTab* __restri
     __syncthreads();
     const unsigned int tid = threadIdx.x;
     if (tid == 0u) {
-#pragma unroll 1
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#pragma unroll
         for (int p = 0; p < WS - 1; ++p) {
             __hip_atomic_store(&ptab->flags[p][(size_t)b * (size_t)WS + (size_t)rank],
-                               val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                               val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
     if (tid < (unsigned int)(WS - 1)) {
@@ -1193,18 +1195,23 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     const int4* __restrict__ my_base,
     unsigned int* __restrict__ my_flags,
     unsigned int* __restrict__ seq_ctrs,
+    long long* __restrict__ link_gate,
+    unsigned int* __restrict__ gate_ctr,
     size_t slot_stride16, unsigned int nbw, int rank) {
     if constexpr (CH::on) r4d_chain_wait();
     arn_link_wake<WS>(ptab);
 
     constexpr uint32_t NT = RPB * kLatWpr;
     __shared__ unsigned int s_seq, s_slot_p2p;
+    __shared__ long long s_gword;
     __shared__ int32_t s_slot[RPB][kLatMaxTopK];
     __shared__ float   s_wt[RPB][kLatMaxTopK];
     __shared__ float   s_ss[RPB][6];
 
     const uint32_t bk   = blockIdx.x;
+    const uint32_t nb   = gridDim.x;
     const uint32_t tid  = threadIdx.x;
+    if (tid == 0u) s_gword = arn_link_word(link_gate, 0u);
     const uint32_t row0 = bk * RPB;
     const uint32_t nrow = (row0 < M) ? ((M - row0 < RPB) ? (M - row0) : RPB) : 0u;
 
@@ -1278,6 +1285,7 @@ void ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel(
     }
 
     arn_handshake<WS>(ptab, my_flags, bk, rank, sq);
+    arn_link_landed(link_gate, (tid == 0u) ? s_gword : 0LL, gate_ctr, nb, tid);
 
     float rd[8];
     float ss = 0.0f;
@@ -2235,6 +2243,8 @@ int init_ar_nrank(const RadParam* p, int n_p, int rank, int world_size,
     if (max_numel <= 0) return RAD_E_UNSUPPORTED;
 
     long slot_bytes = align16((long)std::min<long long>(max_numel * 2LL, kSlotCapBytes));
+    if (pgeti_hi(p, n_p, "wire", 0) == 6 && slot_bytes < kMinWht6LatSlot)
+        slot_bytes = kMinWht6LatSlot;
     if (slot_bytes < 16L) slot_bytes = 16L;
 
     NemoArNrankInst* in = nullptr;
@@ -2266,7 +2276,7 @@ extern "C" int r4d_nemo_ar_nrank_wht6_access(void* inst, struct NemoArNrankWht6H
     NemoArNrankInst* in = static_cast<NemoArNrankInst*>(inst);
     if (!in || !out || !in->peer_tab || !in->my_scratch || !in->my_flags || !in->my_seq)
         return R4D_NO(RAD_E_STATE);
-    if ((in->world != 4 && in->world != 8) || in->slot_bytes < kMinWht6Slot)
+    if ((in->world != 4 && in->world != 8) || in->slot_bytes < kMinWht6LatSlot)
         return R4D_NO(RAD_E_STATE);
     const long loc_slot = align16(in->slot_bytes / 2L);
     {
@@ -2694,24 +2704,32 @@ extern "C" int r4d_rad_nemo_ar_nrank_moe_gather_rmsnorm_had_quant_i8g(const RadA
     const int4* const mb = reinterpret_cast<const int4*>(in->my_scratch);
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
+    const long gate  = arn_link_gate(a);
+    const long early = in->host ? 0L : gate;
+    long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
+    unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
 
+    int rc = RAD_OK;
 #define ARN_LAT_EMIT(WS_, SUB_, CH_) \
-    R4D_EMIT(st, (ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel<WS_, kRpb, SUB_, CH_>), \
-             dim3(nblk), dim3(kRpb * kLatWpr), 0, \
-             (const uint16_t*)tedn->data, (const float*)tew->data, \
-             (const int32_t*)tsor->data, (const float*)tw->data, \
-             (int8_t*)tq->data, (float*)ts8->data, xoptr, \
-             (uint32_t)M, (uint32_t)top_k, eps, \
-             (long)tedn->stride[0], (long)tew->stride[0], \
-             (long)tq->stride[0], (long)ts8->stride[0], xo_ld, \
-             pt, mb, mfl, sq, (size_t)in->slot16, cap_nbw, in->rank)
+    rc = R4D_EMIT(st, (ar_nrank_moe_gather_rmsnorm_had_quant_i8g_kernel<WS_, kRpb, SUB_, CH_>), \
+                  dim3(nblk), dim3(kRpb * kLatWpr), 0, \
+                  (const uint16_t*)tedn->data, (const float*)tew->data, \
+                  (const int32_t*)tsor->data, (const float*)tw->data, \
+                  (int8_t*)tq->data, (float*)ts8->data, xoptr, \
+                  (uint32_t)M, (uint32_t)top_k, eps, \
+                  (long)tedn->stride[0], (long)tew->stride[0], \
+                  (long)tq->stride[0], (long)ts8->stride[0], xo_ld, \
+                  pt, mb, mfl, sq, lg_ptr, gc_ptr, (size_t)in->slot16, cap_nbw, in->rank)
     if (in->world == 4) {
-        if (grp == 256) return ch ? ARN_LAT_EMIT(4, 2, r4dchain) : ARN_LAT_EMIT(4, 2, R4dUnchained);
-        return ch ? ARN_LAT_EMIT(4, 1, r4dchain) : ARN_LAT_EMIT(4, 1, R4dUnchained);
+        if (grp == 256) { if (ch) ARN_LAT_EMIT(4, 2, r4dchain); else ARN_LAT_EMIT(4, 2, R4dUnchained); }
+        else            { if (ch) ARN_LAT_EMIT(4, 1, r4dchain); else ARN_LAT_EMIT(4, 1, R4dUnchained); }
+    } else {
+        if (grp == 256) { if (ch) ARN_LAT_EMIT(8, 2, r4dchain); else ARN_LAT_EMIT(8, 2, R4dUnchained); }
+        else            { if (ch) ARN_LAT_EMIT(8, 1, r4dchain); else ARN_LAT_EMIT(8, 1, R4dUnchained); }
     }
-    if (grp == 256) return ch ? ARN_LAT_EMIT(8, 2, r4dchain) : ARN_LAT_EMIT(8, 2, R4dUnchained);
-    return ch ? ARN_LAT_EMIT(8, 1, r4dchain) : ARN_LAT_EMIT(8, 1, R4dUnchained);
 #undef ARN_LAT_EMIT
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_nemo_ar_nrank_wres_write_read_moe_gather_i8g(const RadArgs* a, RadStream s) {
@@ -3211,4 +3229,298 @@ extern "C" int r4d_rad_nemo_mtp_ar_nrank_add2_rmsnorm_quant_i8(const RadArgs* a,
     if (in->world == 4) return ch ? ARN_HD_EMIT(4, r4dchain) : ARN_HD_EMIT(4, R4dUnchained);
     return ch ? ARN_HD_EMIT(8, r4dchain) : ARN_HD_EMIT(8, R4dUnchained);
 #undef ARN_HD_EMIT
+}
+
+/* ========================================== 12. ar_rmsnorm_had_quant_i8g (wire=0, TP4, n=1536) */
+
+namespace {
+
+struct ArnRmsHqKargs {
+    uint16_t*                 x;
+    uint16_t*                 res;
+    const void*               w;
+    int8_t*                   q8;
+    float*                    s8;
+    uint16_t*                 ob;
+    const NemoArNrankPeerTab* ptab;
+    const int4*               my_base;
+    unsigned int*             my_flags;
+    unsigned int*             seq_ctrs;
+    long long*                link_gate;
+    unsigned int*             gate_ctr;
+    uint32_t                  M;
+    uint32_t                  max_chunk_rows;
+    uint32_t                  x_ld, res_ld, q_ld, sc_ld, ob_ld;
+    float                     eps, wadd;
+    uint32_t                  slot_stride16;
+    unsigned int              nbw;
+    int                       rank;
+};
+static_assert(sizeof(ArnRmsHqKargs) < 992, "ArnRmsHqKargs exceeds RAD_CHAIN_KARG_OFF");
+
+/* Exact-wire 4-rank AR + optional residual add + RMSNorm + FWHT128 + per-group int8 quant
+ * at n = 1536 (6 waves x 32 lanes x 8 elems = 1536; 12 groups of 128 or 6 groups of 256).
+ * Overwrites x in-place with the exact ascending-rank BF16 sum, updates optional residual,
+ * writes optional out_bf16, and releases link_gate immediately after the final handshake. */
+template <int WS, bool WF32, int SUB, class CH>
+__global__ __launch_bounds__(kLatWpr)
+void ar_nrank_rmsnorm_had_quant_i8g_kernel(ArnRmsHqKargs a0) {
+    if constexpr (CH::on) r4d_chain_wait();
+    arn_link_wake<WS>(a0.ptab);
+
+    __shared__ unsigned int s_seq, s_slot;
+    __shared__ long long    s_gword;
+    __shared__ float        s_ss[6];
+
+    const uint32_t bk   = blockIdx.x;
+    const uint32_t nb   = gridDim.x;
+    const uint32_t tid  = threadIdx.x;
+    const int      wave = (int)(tid >> 5);
+    const int      lane = (int)(tid & 31u);
+    const uint32_t c0   = tid * 8u;
+    if (tid == 0u) s_gword = arn_link_word(a0.link_gate, 0u);
+
+    const uint32_t M_tot      = a0.M;
+    const uint32_t chunk_step = a0.max_chunk_rows;
+
+    for (uint32_t c_base = 0u; c_base < M_tot; c_base += chunk_step) {
+        const ArnRmsHqKargs* const kp0 = arn_karg_reload<ArnRmsHqKargs>();
+        const uint32_t C  = min(chunk_step, M_tot - c_base);
+        const uint32_t r0 = (uint32_t)(((uint64_t)bk * C) / nb);
+        const uint32_t r1 = (uint32_t)(((uint64_t)(bk + 1u) * C) / nb);
+        const bool single = (r1 - r0 == 1u);
+
+        arn_seq_take(kp0->seq_ctrs, kp0->nbw, s_seq, s_slot);
+        const unsigned int sq = s_seq;
+        const size_t parity   = (size_t)s_slot;
+        const size_t ss16     = (size_t)kp0->slot_stride16;
+        const size_t peer_off = (parity * (size_t)WS + (size_t)kp0->rank) * ss16;
+
+        int4 self_one = make_int4(0, 0, 0, 0);
+        for (uint32_t lr = r0; lr < r1; ++lr) {
+            const uint32_t row = c_base + lr;
+            const int4 v = *(const int4*)(kp0->x + (size_t)row * (size_t)kp0->x_ld + c0);
+            if (single) self_one = v;
+            const size_t ki = (size_t)lr * (size_t)kLatWpr + (size_t)tid;
+#pragma unroll 1
+            for (int p = 0; p < WS - 1; ++p) (kp0->ptab->scratch[p] + peer_off)[ki] = v;
+        }
+
+        arn_handshake<WS>(kp0->ptab, kp0->my_flags, bk, kp0->rank, sq);
+        if (c_base + chunk_step >= M_tot)
+            arn_link_landed(kp0->link_gate, (tid == 0u) ? s_gword : 0LL, kp0->gate_ctr, nb, tid);
+
+        const ArnRmsHqKargs* const kp1 = arn_karg_reload<ArnRmsHqKargs>();
+        const size_t ss16_1 = (size_t)kp1->slot_stride16;
+        const int4* const my_slot = kp1->my_base + parity * (size_t)WS * ss16_1;
+
+        for (uint32_t lr = r0; lr < r1; ++lr) {
+            const uint32_t row = c_base + lr;
+            const size_t ki    = (size_t)lr * (size_t)kLatWpr + (size_t)tid;
+            int4 self_v;
+            if (single) self_v = self_one;
+            else        self_v = *(const int4*)(kp1->x + (size_t)row * (size_t)kp1->x_ld + c0);
+            const int4 u_sum = arn_vsum_bf16_8<WS>(my_slot, ss16_1, self_v, kp1->rank, ki);
+            *(int4*)(kp1->x + (size_t)row * (size_t)kp1->x_ld + c0) = u_sum;
+
+            float rd[8];
+            arn_unpack_u4_bf16(u_sum, rd);
+            if (kp1->res) {
+                uint16_t* const rr = kp1->res + (size_t)row * (size_t)kp1->res_ld + c0;
+                const uint4 rv = *(const uint4*)rr;
+                const uint32_t rw[4] = { rv.x, rv.y, rv.z, rv.w };
+                uint32_t ro[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint16_t h0 = arn_rne_bf16(arn_bf_f32((uint16_t)rw[q]) + rd[2 * q]);
+                    const uint16_t h1 = arn_rne_bf16(arn_bf_f32((uint16_t)(rw[q] >> 16)) + rd[2 * q + 1]);
+                    ro[q] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    rd[2 * q]     = arn_bf_f32(h0);
+                    rd[2 * q + 1] = arn_bf_f32(h1);
+                }
+                *(uint4*)rr = make_uint4(ro[0], ro[1], ro[2], ro[3]);
+            }
+
+            float ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) ss = fmaf(rd[j], rd[j], ss);
+            ss = arn_wave_sum_f(ss);
+            if (lane == 0) s_ss[wave] = ss;
+            lds_barrier();
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 6; ++w) tot += s_ss[w];
+            const float rs = rsqrtf(tot * (1.0f / (float)kLatN) + kp1->eps);
+
+            float gw[8];
+            const float wadd = kp1->wadd;
+            if constexpr (WF32) {
+                const float4 g0 = *(const float4*)((const float*)kp1->w + c0);
+                const float4 g1 = *(const float4*)((const float*)kp1->w + c0 + 4u);
+                gw[0] = g0.x + wadd; gw[1] = g0.y + wadd;
+                gw[2] = g0.z + wadd; gw[3] = g0.w + wadd;
+                gw[4] = g1.x + wadd; gw[5] = g1.y + wadd;
+                gw[6] = g1.z + wadd; gw[7] = g1.w + wadd;
+            } else {
+                const uint4 gv = *(const uint4*)((const uint16_t*)kp1->w + c0);
+                const uint32_t gww[4] = { gv.x, gv.y, gv.z, gv.w };
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    gw[2 * q]     = arn_bf_f32((uint16_t)gww[q]) + wadd;
+                    gw[2 * q + 1] = arn_bf_f32((uint16_t)(gww[q] >> 16)) + wadd;
+                }
+            }
+
+            float v[8];
+            uint16_t ob_v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t hb = arn_rne_bf16((rd[j] * rs) * gw[j]);
+                ob_v[j] = hb;
+                v[j]    = arn_bf_f32(hb);
+            }
+            if (kp1->ob) {
+                *(uint4*)(kp1->ob + (size_t)row * (size_t)kp1->ob_ld + c0) = make_uint4(
+                    (uint32_t)ob_v[0] | ((uint32_t)ob_v[1] << 16),
+                    (uint32_t)ob_v[2] | ((uint32_t)ob_v[3] << 16),
+                    (uint32_t)ob_v[4] | ((uint32_t)ob_v[5] << 16),
+                    (uint32_t)ob_v[6] | ((uint32_t)ob_v[7] << 16));
+            }
+            arn_fwht128_8(v, lane);
+            float mx = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(v[j]));
+            mx = (SUB == 2) ? r4d_wave_max(mx) : r4d_xor_max<16>(mx);
+            const float sc  = (mx > 0.0f) ? (mx * (1.0f / 127.0f)) : 1.0f;
+            const float inv = 1.0f / sc;
+            if constexpr (SUB == 2) {
+                if (lane == 0) kp1->s8[(size_t)row * (size_t)kp1->sc_ld + (uint32_t)wave] = sc;
+            } else {
+                if ((lane & 15) == 0)
+                    kp1->s8[(size_t)row * (size_t)kp1->sc_ld + (uint32_t)(wave * 2 + (lane >> 4))] = sc;
+            }
+            const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+            const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], inv);
+            *(uint2*)(kp1->q8 + (size_t)row * (size_t)kp1->q_ld + c0) = make_uint2(pk0, pk1);
+            if (lr + 1u < r1) lds_barrier();
+        }
+        if (c_base + chunk_step < M_tot) lds_barrier();
+    }
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
+    NemoArNrankInst* in = static_cast<NemoArNrankInst*>(a->instance);
+    if (!in || !in->peer_tab || !in->my_scratch) return R4D_NO(RAD_E_STATE);
+    if (in->world != 4) return R4D_NO(RAD_E_SHAPE);
+    if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+
+    const RadTensor* tx  = r4d_opt(a, 0);
+    const RadTensor* trs = r4d_opt(a, 1);
+    const RadTensor* tw  = r4d_opt(a, 2);
+    const RadTensor* tq  = r4d_opt(a, 3);
+    const RadTensor* ts8 = r4d_opt(a, 4);
+    const RadTensor* tob = (a->n_t > 5) ? r4d_opt(a, 5) : nullptr;
+    if (!tx || !tw || !tq || !ts8 || !tx->data || !tw->data || !tq->data || !ts8->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (tx->dtype != RAD_BF16 || (tw->dtype != RAD_F32 && tw->dtype != RAD_BF16) ||
+        tq->dtype != RAD_I8 || ts8->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    uint16_t* res_ptr = (trs && trs->data) ? (uint16_t*)trs->data : nullptr;
+    if (res_ptr && trs->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    uint16_t* ob_ptr = (tob && tob->data) ? (uint16_t*)tob->data : nullptr;
+    if (ob_ptr && tob->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+
+    if (r4d_geti_or(a, "wire", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (r4d_geti_or(a, "world_size", in->world) != in->world) return R4D_NO(RAD_E_SHAPE);
+    if (const char* dt = r4d_gets(a, "dtype"))
+        if (std::strcmp(dt, "bf16") != 0) return R4D_NO(RAD_E_DTYPE);
+
+    const long n    = (long)r4d_geti_or(a, "n", (long)kLatN);
+    const long grp  = (long)r4d_geti_or(a, "group", 128);
+    const float eps = (float)r4d_getf(a, "eps", 1e-6);
+    const float wadd = (float)r4d_getf(a, "wadd", 0.0);
+    if (n != (long)kLatN || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
+
+    if (tx->rank != 2 || tq->rank != 2 || ts8->rank != 2 ||
+        tx->stride[1] != 1 || tq->stride[1] != 1 || ts8->stride[1] != 1 ||
+        (long)tx->shape[1] < n || (long)tq->shape[1] < n || (long)ts8->shape[1] < n / grp ||
+        r4d_numel(tw) < n || !r4d_contig(tw))
+        return R4D_NO(RAD_E_SHAPE);
+    const long M_x = (long)tx->shape[0];
+    const long M   = std::min<long>(M_x, (long)r4d_geti_or(a, "M", M_x));
+    if (M < 1 || M > 65535 || (long)tq->shape[0] < M || (long)ts8->shape[0] < M)
+        return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)tx->data & 15u) || (tx->stride[0] & 7) ||
+        ((uintptr_t)tw->data & 15u) || ((uintptr_t)tq->data & 7u) || (tq->stride[0] & 7))
+        return R4D_NO(RAD_E_ALIGN);
+
+    uint32_t res_ld = 0u;
+    if (res_ptr) {
+        if (trs->rank != 2 || trs->stride[1] != 1 || (long)trs->shape[0] < M ||
+            (long)trs->shape[1] < n)
+            return R4D_NO(RAD_E_SHAPE);
+        if (((uintptr_t)res_ptr & 15u) || (trs->stride[0] & 7)) return R4D_NO(RAD_E_ALIGN);
+        res_ld = (uint32_t)trs->stride[0];
+    }
+    uint32_t ob_ld = 0u;
+    if (ob_ptr) {
+        if (tob->rank != 2 || tob->stride[1] != 1 || (long)tob->shape[0] < M ||
+            (long)tob->shape[1] < n)
+            return R4D_NO(RAD_E_SHAPE);
+        if (((uintptr_t)ob_ptr & 15u) || (tob->stride[0] & 7)) return R4D_NO(RAD_E_ALIGN);
+        ob_ld = (uint32_t)tob->stride[0];
+    }
+
+    const long max_chunk_rows = in->slot16 / (long)kLatWpr;
+    if (max_chunk_rows < 1L) return R4D_NO(RAD_E_SCRATCH);
+
+    const int overlap = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
+    const uint32_t cap_nbw = (uint32_t)in->max_blocks;
+    uint32_t max_nb = std::min<uint32_t>(32u,
+                                         std::min<uint32_t>(cap_nbw, (uint32_t)arn_max_blocks_cfg()));
+    if (overlap && max_nb > 8u) max_nb = 8u; /* 8 * 6 = 48 waves (~12.5% CUs) for prefill overlap */
+    const uint32_t nblk = std::min<uint32_t>((uint32_t)M, std::max<uint32_t>(1u, max_nb));
+
+    const bool ch    = (r4d_geti_or(a, "chain", 0) != 0) && (nblk * 6u <= 384u);
+    const bool wf32  = (tw->dtype == RAD_F32);
+    const hipStream_t st = (hipStream_t)s;
+    const NemoArNrankPeerTab* const pt = arn_ptab(in);
+    const int4* const mb = reinterpret_cast<const int4*>(in->my_scratch);
+    unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
+    unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
+    const long gate  = arn_link_gate(a);
+    const long early = in->host ? 0L : gate;
+    long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
+    unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
+
+    const ArnRmsHqKargs ka{
+        (uint16_t*)tx->data, res_ptr, tw->data, (int8_t*)tq->data, (float*)ts8->data, ob_ptr,
+        pt, mb, mfl, sq, lg_ptr, gc_ptr,
+        (uint32_t)M, (uint32_t)max_chunk_rows,
+        (uint32_t)tx->stride[0], res_ld, (uint32_t)tq->stride[0], (uint32_t)ts8->stride[0], ob_ld,
+        eps, wadd, (uint32_t)in->slot16, cap_nbw, in->rank
+    };
+
+    int rc = RAD_OK;
+#define ARN_RMSHQ_EMIT(WF_, SUB_, CH_) \
+    rc = R4D_EMIT(st, (ar_nrank_rmsnorm_had_quant_i8g_kernel<4, WF_, SUB_, CH_>), \
+                  dim3(nblk), dim3(kLatWpr), 0, ka)
+#define ARN_RMSHQ_C(WF_, SUB_) \
+    do { if (ch) ARN_RMSHQ_EMIT(WF_, SUB_, r4dchain); \
+         else    ARN_RMSHQ_EMIT(WF_, SUB_, R4dUnchained); } while (0)
+    if (wf32) {
+        if (grp == 256) ARN_RMSHQ_C(true, 2);
+        else            ARN_RMSHQ_C(true, 1);
+    } else {
+        if (grp == 256) ARN_RMSHQ_C(false, 2);
+        else            ARN_RMSHQ_C(false, 1);
+    }
+#undef ARN_RMSHQ_C
+#undef ARN_RMSHQ_EMIT
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }

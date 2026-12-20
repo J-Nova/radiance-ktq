@@ -36,6 +36,25 @@
 #include "r4d_q8.h"
 #include "r4d_plugin.h"
 
+/* Entry scalar D-cache flush for pre-wait weight preload under GFX12 kernarg-ring reuse.
+ * Splits the entry basic block on an opaque uniform SGPR predicate so LLVM sinks all
+ * kernarg s_loads from s[0:1] behind s_dcache_inv + s_wait_kmcnt 0x0 (Rule 1). */
+#if defined(__HIP__) && !defined(R4D_CHAIN_SURVEY_NO_SCALAR)
+#if defined(__GFX12__)
+#define NEMO_CHAIN_PREWAIT_FLUSH()                                             \
+    do {                                                                       \
+        r4d_chain_flush_scalar();                                              \
+        unsigned r4d_z_ = 0u;                                                  \
+        asm volatile("" : "+s"(r4d_z_));                                       \
+        if (__builtin_expect(r4d_z_ != 0u, 0)) return;                         \
+    } while (0)
+#else
+#define NEMO_CHAIN_PREWAIT_FLUSH() do { r4d_chain_flush_scalar(); } while (0)
+#endif
+#else
+#define NEMO_CHAIN_PREWAIT_FLUSH() do {} while (0)
+#endif
+
 namespace {
 
 constexpr uint32_t kWave      = 32u;
@@ -180,8 +199,10 @@ __device__ __forceinline__ float nemo_i8_relu2c(float v, float limit, float inv,
     return t * t;
 }
 
-/* Paired 2-tile-per-wave accumulation supporting SB = 128 and SB = 256 (IQ8R). */
-template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE>
+/* Paired 2-tile-per-wave accumulation supporting SB = 128 and SB = 256 (IQ8R).
+ * When WAIT_CH::on is true, static tile-0 weights and scales preload before r4d_chain_wait_vec(),
+ * while activation loads (Bp/Sb) and tile-1 weights issue strictly after the acquire. */
+template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE, class WAIT_CH = R4dUnchained>
 __device__ __forceinline__ void nemo_kpar2_accum_sb(
     const uint8_t*  __restrict__ Ap,
     const uint16_t* __restrict__ Sa,
@@ -236,6 +257,7 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
         float asc[NT];
         nemo_aload(abase0, kw_id, aoff, a0);
         const r4d_u32x4 q0 = nemo_saload(sabase0, kw_id, saoff);
+        if constexpr (WAIT_CH::on) r4d_chain_wait_vec();
         nemo_aload(abase1, kw_id, aoff, a1);
         const r4d_u32x4 q1 = nemo_saload(sabase1, kw_id, saoff);
         bload(0u, kw_id, bq[0]);
@@ -261,12 +283,6 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
         return;
     }
 
-#pragma unroll
-    for (uint32_t j = 0u; j < NT; ++j) {
-        out0[j] = acc_zero();
-        out1[j] = acc_zero();
-    }
-
     if constexpr (SB == 128u) {
         Stage8 abuf[2][2];
         r4d_u32x4 bq[2][4];
@@ -274,6 +290,12 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
         float asbuf[2][NT];
         nemo_aload(abase0, kw_id, aoff, abuf[0]);
         qbuf[0] = nemo_saload(sabase0, kw_id, saoff);
+        if constexpr (WAIT_CH::on) r4d_chain_wait_vec();
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) {
+            out0[j] = acc_zero();
+            out1[j] = acc_zero();
+        }
         bload(0u, kw_id, bq[0]);
         sbload(kw_id, asbuf[0]);
         nemo_aload(abase1, kw_id, aoff, abuf[1]);
@@ -334,6 +356,12 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
     float asc[NT];
     nemo_aload(abase0, 2u * kw_id, aoff, ac0);
     q0 = nemo_saload(sabase0, kw_id, saoff);
+    if constexpr (WAIT_CH::on) r4d_chain_wait_vec();
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) {
+        out0[j] = acc_zero();
+        out1[j] = acc_zero();
+    }
     bload(0u, 2u * kw_id, bq[0]);
     sbload(kw_id, asc);
     nemo_aload(abase1, 2u * kw_id, aoff, ac1);
@@ -406,7 +434,7 @@ __device__ __forceinline__ void nemo_kpar2_accum_sb(
 }
 
 /* Single 16-row tile accumulation (remainder tiles of CU-multiple 64/128-WG grids). */
-template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE>
+template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE, class WAIT_CH = R4dUnchained>
 __device__ __forceinline__ void nemo_kpar1_accum_sb(
     const uint8_t*  __restrict__ Ap,
     const uint16_t* __restrict__ Sa,
@@ -459,6 +487,7 @@ __device__ __forceinline__ void nemo_kpar1_accum_sb(
         float asc[NT];
         nemo_aload(abase, kw_id, aoff, a0);
         const r4d_u32x4 q0 = nemo_saload(sabase, kw_id, saoff);
+        if constexpr (WAIT_CH::on) r4d_chain_wait_vec();
         bload(0u, kw_id, bq[0]);
         sbload(kw_id, asc);
 #pragma unroll
@@ -477,9 +506,6 @@ __device__ __forceinline__ void nemo_kpar1_accum_sb(
         return;
     }
 
-#pragma unroll
-    for (uint32_t j = 0u; j < NT; ++j) out[j] = acc_zero();
-
     constexpr uint32_t kUG = SB / kBlock128;
     Stage8 ac[2];
     r4d_u32x4 bq[2][4];
@@ -487,6 +513,9 @@ __device__ __forceinline__ void nemo_kpar1_accum_sb(
     float asc[NT];
     nemo_aload(abase, kw_id * kUG, aoff, ac);
     qc = nemo_saload(sabase, kw_id, saoff);
+    if constexpr (WAIT_CH::on) r4d_chain_wait_vec();
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) out[j] = acc_zero();
     bload(0u, kw_id * kUG, bq[0]);
     sbload(kw_id, asc);
 
@@ -646,7 +675,7 @@ __device__ __forceinline__ void nemo_reduce_store_one(
 }
 
 /* CU-multiple paired+tail K-parallel kernel (grid = 64 or 128, waves <= 384, SB in {128, 256}). */
-template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE, class CH>
+template <uint32_t KW, uint32_t NT, uint32_t SB, bool SINGLE, bool PRELOAD, class CH>
 __global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void nemo_gemm_i8_kpar2_dyn_kernel(
     const uint8_t*  __restrict__ Ap,
@@ -658,7 +687,11 @@ void nemo_gemm_i8_kpar2_dyn_kernel(
     uint32_t b_ld, uint32_t sb_ld)
 {
     static_assert(KW == 3u || KW == 4u || KW == 6u, "KW must be 3, 4, or 6");
-    if constexpr (CH::on) r4d_chain_wait_vec();
+    static_assert(!PRELOAD || CH::on, "PRELOAD requires chained launch");
+    if constexpr (CH::on) {
+        if constexpr (PRELOAD) NEMO_CHAIN_PREWAIT_FLUSH();
+        else                   r4d_chain_wait_vec();
+    }
 
     uint32_t bx      = blockIdx.x;
     uint32_t grid_n  = gridDim.x;
@@ -677,35 +710,89 @@ void nemo_gemm_i8_kpar2_dyn_kernel(
 
     __shared__ float4 s_red[KW - 1u][2][2][kWave];
 
-    for (uint32_t pi = 0u; pi < q_pairs; ++pi) {
-        const uint32_t rt0 = (pi * grid_n + bx) * 2u;
-        f8v out0[NT], out1[NT];
-        nemo_kpar2_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                                rt0, wave, lane, out0, out1);
-        const bool more = (pi + 1u < q_pairs) || has_rem;
-        nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, more);
-    }
+    if constexpr (PRELOAD && CH::on) {
+        const bool first_is_pair = (q_pairs > 0u) || (rem > grid_n && bx < rem_p);
+        const bool first_is_one  = (q_pairs == 0u) &&
+                                   ((rem > grid_n && bx >= rem_p) || (rem <= grid_n && bx < rem));
+        if (first_is_pair) {
+            const uint32_t rt0 = bx * 2u;
+            f8v out0[NT], out1[NT];
+            nemo_kpar2_accum_sb<KW, NT, SB, SINGLE, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt0, wave, lane, out0, out1);
+            const bool more = (q_pairs > 1u) || (q_pairs > 0u && has_rem);
+            nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, more);
+        } else if (first_is_one) {
+            const uint32_t rt = rem_p + bx;
+            f8v out0[NT];
+            nemo_kpar1_accum_sb<KW, NT, SB, SINGLE, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt, wave, lane, out0);
+            nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
+        } else {
+            r4d_chain_wait_vec();
+        }
 
-    if (rem > grid_n) {
-        if (bx < rem_p) {
-            const uint32_t rt0 = base + bx * 2u;
+        if (q_pairs > 0u) {
+            for (uint32_t pi = 1u; pi < q_pairs; ++pi) {
+                const uint32_t rt0 = (pi * grid_n + bx) * 2u;
+                f8v out0[NT], out1[NT];
+                nemo_kpar2_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt0, wave, lane, out0, out1);
+                const bool more = (pi + 1u < q_pairs) || has_rem;
+                nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, more);
+            }
+            if (rem > grid_n) {
+                if (bx < rem_p) {
+                    const uint32_t rt0 = base + bx * 2u;
+                    f8v out0[NT], out1[NT];
+                    nemo_kpar2_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                            rt0, wave, lane, out0, out1);
+                    nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, false);
+                } else {
+                    const uint32_t rt = base + rem_p + bx;
+                    f8v out0[NT];
+                    nemo_kpar1_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                            rt, wave, lane, out0);
+                    nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
+                }
+            } else if (bx < rem) {
+                const uint32_t rt = base + bx;
+                f8v out0[NT];
+                nemo_kpar1_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt, wave, lane, out0);
+                nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
+            }
+        }
+    } else {
+        for (uint32_t pi = 0u; pi < q_pairs; ++pi) {
+            const uint32_t rt0 = (pi * grid_n + bx) * 2u;
             f8v out0[NT], out1[NT];
             nemo_kpar2_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
                                                     rt0, wave, lane, out0, out1);
-            nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, false);
-        } else {
-            const uint32_t rt = base + rem_p + bx;
+            const bool more = (pi + 1u < q_pairs) || has_rem;
+            nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, more);
+        }
+
+        if (rem > grid_n) {
+            if (bx < rem_p) {
+                const uint32_t rt0 = base + bx * 2u;
+                f8v out0[NT], out1[NT];
+                nemo_kpar2_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt0, wave, lane, out0, out1);
+                nemo_reduce_store_pair<KW, NT>(s_red, out0, out1, C, c_ld, M, rt0, wave, lane, false);
+            } else {
+                const uint32_t rt = base + rem_p + bx;
+                f8v out0[NT];
+                nemo_kpar1_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                        rt, wave, lane, out0);
+                nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
+            }
+        } else if (bx < rem) {
+            const uint32_t rt = base + bx;
             f8v out0[NT];
             nemo_kpar1_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
                                                     rt, wave, lane, out0);
             nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
         }
-    } else if (bx < rem) {
-        const uint32_t rt = base + bx;
-        f8v out0[NT];
-        nemo_kpar1_accum_sb<KW, NT, SB, SINGLE>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                                rt, wave, lane, out0);
-        nemo_reduce_store_one<KW, NT>(s_red, out0, C, c_ld, M, rt, wave, lane, false);
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -818,8 +905,9 @@ __device__ __forceinline__ void nemo_fwht_quant_group(
     }
 }
 
-/* N = 2048, K = 3072: 64 blocks x KW=4 (256 waves, exact 1 WG/CU), 32 cols/block. */
-template <uint32_t SUB, class CH>
+/* N in {896, 1792, 2048}: 28/56/64 blocks x KW=4 (112/224/256 waves <= 384), 32 cols/block.
+ * Decouples IN_SB (128 or 256 IQ8R input scale group) from OUT_SUB (1=g128, 2=g256 output). */
+template <uint32_t IN_SB, uint32_t OUT_SUB, class CH>
 __global__ __launch_bounds__(4u * kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void nemo_gemm_i8_kpar2_r2_n2048_kernel(
     const uint8_t*  __restrict__ Ap,
@@ -835,9 +923,9 @@ void nemo_gemm_i8_kpar2_r2_n2048_kernel(
     uint32_t b_ld, uint32_t sb_ld, uint32_t q_ld, uint32_t s_ld, uint32_t y_ld,
     float limit, float inv_limit, int round_clamp)
 {
-    constexpr uint32_t kKW  = 4u;
-    constexpr uint32_t kSB  = 128u * SUB;
-    constexpr uint32_t kGB  = 4u * SUB; /* 4 blocks/group (g=128) or 8 blocks/group (g=256) */
+    constexpr uint32_t kKW    = 4u;
+    constexpr uint32_t kOutSB = 128u * OUT_SUB;
+    constexpr uint32_t kGB    = 4u * OUT_SUB; /* 4 blocks/group (g=128) or 8 blocks/group (g=256) */
     if constexpr (CH::on) r4d_chain_wait_vec();
 
     uint32_t bx   = blockIdx.x;
@@ -855,17 +943,17 @@ void nemo_gemm_i8_kpar2_r2_n2048_kernel(
     } smem;
 
     f8v out0[1], out1[1];
-    nemo_kpar2_accum_sb<kKW, 1u, kSB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                             rt0, wave, lane, out0, out1);
+    nemo_kpar2_accum_sb<kKW, 1u, IN_SB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                               rt0, wave, lane, out0, out1);
 
-    const uint32_t grp    = (SUB == 1u) ? (bx >> 2) : (bx >> 3);
+    const uint32_t grp    = (OUT_SUB == 1u) ? (bx >> 2) : (bx >> 3);
     const uint32_t sub    = bx & (kGB - 1u);
     const uint32_t r0base = rt0 * 16u + acc_row(lane);
     const uint32_t h_off  = sub * 32u + acc_row(lane);
     const bool     yb_vec = Yb && ((y_ld & 7u) == 0u) && ((((uintptr_t)Yb) & 15u) == 0u);
-    uint16_t* const h_grp = H + (size_t)grp * M * kSB;
+    uint16_t* const h_grp = H + (size_t)grp * M * kOutSB;
 
-    nemo_reduce_relu2_pair<kKW>(smem.red, out0[0], out1[0], h_grp, h_off, kSB,
+    nemo_reduce_relu2_pair<kKW>(smem.red, out0[0], out1[0], h_grp, h_off, kOutSB,
                                 Yb, y_ld, yb_vec, r0base, M, wave, lane,
                                 limit, inv_limit, round_clamp, false);
 
@@ -888,14 +976,14 @@ void nemo_gemm_i8_kpar2_r2_n2048_kernel(
     lds_barrier();
     if (smem.last && wave < M) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        nemo_fwht_quant_group<SUB>(h_grp, Q, S, grp, M, q_ld, s_ld, wave, kKW, lane);
+        nemo_fwht_quant_group<OUT_SUB>(h_grp, Q, S, grp, M, q_ld, s_ld, wave, kKW, lane);
     }
 
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* N = 6144, K = 3072, group = 128: 48 blocks x KW=6 (288 waves), zero atomics, zero global H. */
-template <class CH>
+/* N in {5632, 6144}, out_group = 128: 44/48 blocks x KW=6 (264/288 waves), zero atomics/scratch. */
+template <uint32_t IN_SB, class CH>
 __global__ __launch_bounds__(6u * kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void nemo_gemm_i8_kpar2_r2_n6144_g128_kernel(
     const uint8_t*  __restrict__ Ap,
@@ -930,8 +1018,8 @@ void nemo_gemm_i8_kpar2_r2_n6144_g128_kernel(
     for (uint32_t pi = 0u; pi < 4u; ++pi) {
         const uint32_t rt0 = rt_fst + pi * 2u;
         f8v out0[1], out1[1];
-        nemo_kpar2_accum_sb<kKW, 1u, 128u, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                                  rt0, wave, lane, out0, out1);
+        nemo_kpar2_accum_sb<kKW, 1u, IN_SB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                   rt0, wave, lane, out0, out1);
         nemo_reduce_relu2_pair<kKW>(s_red, out0[0], out1[0], &s_h[0][0], pi * 32u + arow, 128u,
                                     Yb, y_ld, yb_vec, rt0 * 16u + arow, M, wave, lane,
                                     limit, inv_limit, round_clamp, true);
@@ -944,8 +1032,8 @@ void nemo_gemm_i8_kpar2_r2_n6144_g128_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* N = 6144, K = 3072, group = 256: 48 blocks x KW=6 (288 waves), 2 blocks/256-col group. */
-template <class CH>
+/* N in {5632, 6144}, out_group = 256: 44/48 blocks x KW=6 (264/288 waves), 2 blocks/group. */
+template <uint32_t IN_SB, class CH>
 __global__ __launch_bounds__(6u * kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void nemo_gemm_i8_kpar2_r2_n6144_g256_kernel(
     const uint8_t*  __restrict__ Ap,
@@ -987,8 +1075,8 @@ void nemo_gemm_i8_kpar2_r2_n6144_g256_kernel(
     for (uint32_t pi = 0u; pi < 4u; ++pi) {
         const uint32_t rt0 = rt_fst + pi * 2u;
         f8v out0[1], out1[1];
-        nemo_kpar2_accum_sb<kKW, 1u, 256u, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                                  rt0, wave, lane, out0, out1);
+        nemo_kpar2_accum_sb<kKW, 1u, IN_SB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                   rt0, wave, lane, out0, out1);
         nemo_reduce_relu2_pair<kKW>(smem.red, out0[0], out1[0],
                                     h_grp, sub * 128u + pi * 32u + arow, 256u,
                                     Yb, y_ld, yb_vec, rt0 * 16u + arow, M, wave, lane,
@@ -1021,8 +1109,8 @@ void nemo_gemm_i8_kpar2_r2_n6144_g256_kernel(
 }
 
 /* 64-col/block KW=6 kernel for Flash N=2816 (44 blocks x 6 waves = 264 waves, single GPU wave):
- * g=128 uses 2 blocks/group (kGB=2); g=256 uses 4 blocks/group (kGB=4). */
-template <uint32_t SUB, class CH>
+ * out_g=128 uses 2 blocks/group (kGB=2); out_g=256 uses 4 blocks/group (kGB=4). */
+template <uint32_t IN_SB, uint32_t OUT_SUB, class CH>
 __global__ __launch_bounds__(6u * kWave) __attribute__((amdgpu_waves_per_eu(6, 6)))
 void nemo_gemm_i8_kpar2_r2_p2_kernel(
     const uint8_t*  __restrict__ Ap,
@@ -1038,9 +1126,9 @@ void nemo_gemm_i8_kpar2_r2_p2_kernel(
     uint32_t b_ld, uint32_t sb_ld, uint32_t q_ld, uint32_t s_ld, uint32_t y_ld,
     float limit, float inv_limit, int round_clamp)
 {
-    constexpr uint32_t kKW = 6u;
-    constexpr uint32_t kSB = 128u * SUB;
-    constexpr uint32_t kGB = 2u * SUB;
+    constexpr uint32_t kKW    = 6u;
+    constexpr uint32_t kOutSB = 128u * OUT_SUB;
+    constexpr uint32_t kGB    = 2u * OUT_SUB;
     if constexpr (CH::on) r4d_chain_wait_vec();
 
     uint32_t bx     = blockIdx.x;
@@ -1057,19 +1145,19 @@ void nemo_gemm_i8_kpar2_r2_p2_kernel(
         unsigned last;
     } smem;
 
-    const uint32_t grp    = (SUB == 1u) ? (bx >> 1) : (bx >> 2);
+    const uint32_t grp    = (OUT_SUB == 1u) ? (bx >> 1) : (bx >> 2);
     const uint32_t sub    = bx & (kGB - 1u);
     const bool     yb_vec = Yb && ((y_ld & 7u) == 0u) && ((((uintptr_t)Yb) & 15u) == 0u);
     const uint32_t arow   = acc_row(lane);
-    uint16_t* const h_grp = H + (size_t)grp * M * kSB;
+    uint16_t* const h_grp = H + (size_t)grp * M * kOutSB;
 #pragma unroll 1
     for (uint32_t pi = 0u; pi < 2u; ++pi) {
         const uint32_t rt0 = rt_fst + pi * 2u;
         f8v out0[1], out1[1];
-        nemo_kpar2_accum_sb<kKW, 1u, kSB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
-                                                 rt0, wave, lane, out0, out1);
+        nemo_kpar2_accum_sb<kKW, 1u, IN_SB, false>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld,
+                                                   rt0, wave, lane, out0, out1);
         nemo_reduce_relu2_pair<kKW>(smem.red, out0[0], out1[0],
-                                    h_grp, sub * 64u + pi * 32u + arow, kSB,
+                                    h_grp, sub * 64u + pi * 32u + arow, kOutSB,
                                     Yb, y_ld, yb_vec, rt0 * 16u + arow, M, wave, lane,
                                     limit, inv_limit, round_clamp, pi < 1u);
     }
@@ -1093,20 +1181,22 @@ void nemo_gemm_i8_kpar2_r2_p2_kernel(
     lds_barrier();
     if (smem.last && wave < M) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        nemo_fwht_quant_group<SUB>(h_grp, Q, S, grp, M, q_ld, s_ld, wave, kKW, lane);
+        nemo_fwht_quant_group<OUT_SUB>(h_grp, Q, S, grp, M, q_ld, s_ld, wave, kKW, lane);
     }
 
     if constexpr (CH::on) r4d_chain_done();
 }
 
 int env_kpar2_blocks() {
-    static const int v = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_KPAR2_BLOCKS");
-        if (!e || !*e) return 0;
-        const int n = std::atoi(e);
-        return (n == 64 || n == 128) ? n : 0;
-    }();
-    return v;
+    const char* e = std::getenv("RADIANCE_NEMO_KPAR2_BLOCKS");
+    if (!e || !*e) return 0;
+    const int n = std::atoi(e);
+    return (n == 64 || n == 128) ? n : 0;
+}
+
+bool env_kpar2_preload() {
+    const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_PRELOAD");
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 }  /* namespace */
@@ -1180,38 +1270,48 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream stream) 
         return !(e && e[0] == '0' && !e[1]);
     }();
     const bool ch       = allow_chain && (r4d_geti_or(a, "chain", 0) != 0);
+    const bool preload  = ch && env_kpar2_preload();
     const bool is_sgl   = (grp == 128) && (K / grp == (long long)kw);
     const uint32_t nt   = (M <= 16) ? 1u : 2u;
     const dim3 grid((uint32_t)grid_n);
     const dim3 blk((uint32_t)kw * kWave);
     const hipStream_t st = (hipStream_t)stream;
 
-#define NEMO_I8D_EMIT(KW_, NT_, SB_, SG_, CH_)                                                   \
-    R4D_EMIT(st, (nemo_gemm_i8_kpar2_dyn_kernel<KW_, NT_, SB_, SG_, CH_>), grid, blk, 0,         \
+#define NEMO_I8D_EMIT(KW_, NT_, SB_, SG_, PRE_, CH_)                                             \
+    R4D_EMIT(st, (nemo_gemm_i8_kpar2_dyn_kernel<KW_, NT_, SB_, SG_, PRE_, CH_>), grid, blk, 0,   \
              (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
              (const int8_t*)at->data, (const float*)as->data, (uint16_t*)yt->data,               \
              (uint32_t)N, (uint32_t)yp, (uint32_t)K, (uint32_t)M, (uint32_t)ap, (uint32_t)asp)
+#define NEMO_I8D_DISP(KW_, NT_, SB_, SG_)                                                        \
+    (ch ? (preload ? NEMO_I8D_EMIT(KW_, NT_, SB_, SG_, true,  r4dchain)                          \
+                   : NEMO_I8D_EMIT(KW_, NT_, SB_, SG_, false, r4dchain))                         \
+        : NEMO_I8D_EMIT(KW_, NT_, SB_, SG_, false, R4dUnchained))
+#define NEMO_I8D_NT1(KW_, SB_, SG_)                                                              \
+    do {                                                                                         \
+        if (nt != 1u) return R4D_NO(RAD_E_SHAPE);                                                \
+        return NEMO_I8D_DISP(KW_, 1u, SB_, SG_);                                                 \
+    } while (0)
 #define NEMO_I8D_NT(KW_, SB_, SG_)                                                               \
     do {                                                                                         \
-        if (nt == 1u) return ch ? NEMO_I8D_EMIT(KW_, 1u, SB_, SG_, r4dchain)                     \
-                                : NEMO_I8D_EMIT(KW_, 1u, SB_, SG_, R4dUnchained);                \
-        return ch ? NEMO_I8D_EMIT(KW_, 2u, SB_, SG_, r4dchain)                                   \
-                  : NEMO_I8D_EMIT(KW_, 2u, SB_, SG_, R4dUnchained);                              \
+        if (nt == 1u) return NEMO_I8D_DISP(KW_, 1u, SB_, SG_);                                   \
+        return NEMO_I8D_DISP(KW_, 2u, SB_, SG_);                                                 \
     } while (0)
 
     if (grp == 256) {
-        if (kw == 6) NEMO_I8D_NT(6u, 256u, false);
-        if (kw == 4) NEMO_I8D_NT(4u, 256u, false);
-        NEMO_I8D_NT(3u, 256u, false);
+        if (kw == 6) NEMO_I8D_NT1(6u, 256u, false);
+        if (kw == 4) NEMO_I8D_NT1(4u, 256u, false);
+        NEMO_I8D_NT1(3u, 256u, false);
     }
     if (is_sgl) {
         if (kw == 6) NEMO_I8D_NT(6u, 128u, true);
         if (kw == 3) NEMO_I8D_NT(3u, 128u, true);
     }
     if (kw == 6) NEMO_I8D_NT(6u, 128u, false);
-    if (kw == 4) NEMO_I8D_NT(4u, 128u, false);
+    if (kw == 4) NEMO_I8D_NT1(4u, 128u, false);
     NEMO_I8D_NT(3u, 128u, false);
 #undef NEMO_I8D_NT
+#undef NEMO_I8D_NT1
+#undef NEMO_I8D_DISP
 #undef NEMO_I8D_EMIT
 }
 
@@ -1242,10 +1342,19 @@ extern "C" void r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_fini(void* inst) {
 }
 
 extern "C" int64_t r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs* a) {
-    const long long M   = r4d_geti_or(a, "M", 0);
-    const long long N   = r4d_geti_or(a, "N", 0);
-    const long long grp = r4d_geti_or(a, "group", 128);
-    if (M < 1 || N < 1 || ((N == 6144 || N == 5632) && grp == 128)) return 0;
+    const long long M       = r4d_geti_or(a, "M", 0);
+    const long long N       = r4d_geti_or(a, "N", 0);
+    const long long in_grp  = r4d_geti_or(a, "group", 128);
+    long long out_grp       = r4d_geti_or(a, "out_group", 0);
+    if (out_grp == 0 && a && a->n_t > 5) {
+        const RadTensor* qs = r4d_opt(a, 5);
+        const long long qs_cols = (qs && qs->rank == 2) ? (long long)qs->shape[1] : 0;
+        if (qs_cols > 0 && N > 0 && (N % qs_cols) == 0 &&
+            (N / qs_cols == 128 || N / qs_cols == 256))
+            out_grp = N / qs_cols;
+    }
+    if (out_grp == 0) out_grp = in_grp;
+    if (M < 1 || N < 1 || ((N == 6144 || N == 5632) && out_grp == 128)) return 0;
     return (int64_t)(((M * N * 2) + 255) & ~255LL);
 }
 
@@ -1268,25 +1377,36 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream 
 
     const char* dt = r4d_gets(a, "dtype");
     if (dt && std::strcmp(dt, "i8a8h") != 0) return R4D_NO(RAD_E_UNSUPPORTED);
-    const long long N   = r4d_geti_or(a, "N", 0);
-    const long long K   = r4d_geti_or(a, "K", 0);
-    const long long grp = r4d_geti_or(a, "group", 128);
+    const long long N      = r4d_geti_or(a, "N", 0);
+    const long long K      = r4d_geti_or(a, "K", 0);
+    const long long in_grp = r4d_geti_or(a, "group", 128);
+    long long out_grp      = r4d_geti_or(a, "out_group", 0);
+    if (out_grp == 0) {
+        const long long qs_cols = (qs->rank == 2) ? (long long)qs->shape[1] : 0;
+        if (qs_cols > 0 && N > 0 && (N % qs_cols) == 0 &&
+            (N / qs_cols == 128 || N / qs_cols == 256))
+            out_grp = N / qs_cols;
+        else
+            out_grp = in_grp;
+    }
     const double limit  = r4d_getf(a, "limit", 0.0);
     const int round_c   = (r4d_geti_or(a, "round", 0) != 0) ? 1 : 0;
     const bool ok_nano  = (K == 3072 && (N == 2048 || N == 6144));
     const bool ok_flash = (K == 5632 && (N == 896 || N == 1792 || N == 2816 || N == 5632));
-    if ((!ok_nano && !ok_flash) || (grp != 128 && grp != 256) || (N % grp) != 0 ||
+    if ((!ok_nano && !ok_flash) ||
+        (in_grp != 128 && in_grp != 256) || (K % in_grp) != 0 ||
+        (out_grp != 128 && out_grp != 256) || (N % out_grp) != 0 ||
         !std::isfinite(limit) || !(limit > 0.0))
         return R4D_NO(RAD_E_SHAPE);
     if (wt->rank != 2 || ws->rank != 2 ||
         (long long)wt->shape[0] != N || (long long)wt->shape[1] != K ||
         (long long)ws->shape[0] != N ||
-        ((long long)ws->shape[1] != K / grp && (long long)ws->shape[1] != K))
+        ((long long)ws->shape[1] != K / in_grp && (long long)ws->shape[1] != K))
         return R4D_NO(RAD_E_SHAPE);
 
     long long ar = 0, asr = 0, qr = 0, qsr = 0, yr = 0;
-    const long long nkb  = K / grp;
-    const long long ngb  = N / grp;
+    const long long nkb  = K / in_grp;
+    const long long ngb  = N / out_grp;
     const long long a_ld = r4d_rows_pitch_ge(at, K, &ar);
     const long long sa_l = r4d_rows_pitch_ge(as, nkb, &asr);
     const long long q_ld = r4d_rows_pitch_ge(qt, N, &qr);
@@ -1312,25 +1432,20 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream 
     const bool ch = (r4d_geti_or(a, "chain", 0) != 0);
     const hipStream_t st = (hipStream_t)stream;
 
-    if ((N == 6144 || N == 5632) && grp == 128) {
+    if ((N == 6144 || N == 5632) && out_grp == 128) {
         const uint32_t gblks = (uint32_t)(N / 128); /* 48 (N=6144) or 44 (N=5632) */
-        return ch
-            ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g128_kernel<r4dchain>),
-                       dim3(gblks), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c)
-            : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g128_kernel<R4dUnchained>),
-                       dim3(gblks), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c);
+#define NEMO_R2_G128(ISB_, CH_)                                                                  \
+    R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g128_kernel<ISB_, CH_>),                           \
+             dim3(gblks), dim3(6u * kWave), 0,                                                   \
+             (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
+             (const int8_t*)at->data, (const float*)as->data,                                    \
+             yptr, (uint8_t*)qt->data, (float*)qs->data,                                         \
+             (uint32_t)K, (uint32_t)M,                                                           \
+             (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,                     \
+             (uint32_t)y_ld, lf, inv_lim, round_c)
+        if (in_grp == 256) return ch ? NEMO_R2_G128(256u, r4dchain) : NEMO_R2_G128(256u, R4dUnchained);
+        return ch ? NEMO_R2_G128(128u, r4dchain) : NEMO_R2_G128(128u, R4dUnchained);
+#undef NEMO_R2_G128
     }
 
     const long long need = ((M * N * 2) + 255) & ~255LL;
@@ -1340,99 +1455,54 @@ extern "C" int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream 
 
     if (N == 6144 || N == 5632) {
         const uint32_t gblks = (uint32_t)(N / 128); /* 48 (N=6144) or 44 (N=5632) */
-        return ch
-            ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g256_kernel<r4dchain>),
-                       dim3(gblks), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c)
-            : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g256_kernel<R4dUnchained>),
-                       dim3(gblks), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c);
+#define NEMO_R2_G256(ISB_, CH_)                                                                  \
+    R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n6144_g256_kernel<ISB_, CH_>),                           \
+             dim3(gblks), dim3(6u * kWave), 0,                                                   \
+             (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
+             (const int8_t*)at->data, (const float*)as->data,                                    \
+             (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,                  \
+             inst->ctr, (uint32_t)K, (uint32_t)M,                                                \
+             (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,                     \
+             (uint32_t)y_ld, lf, inv_lim, round_c)
+        if (in_grp == 256) return ch ? NEMO_R2_G256(256u, r4dchain) : NEMO_R2_G256(256u, R4dUnchained);
+        return ch ? NEMO_R2_G256(128u, r4dchain) : NEMO_R2_G256(128u, R4dUnchained);
+#undef NEMO_R2_G256
     }
 
     if (N == 2816) {
-        if (grp == 256) {
-            return ch
-                ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_p2_kernel<2u, r4dchain>),
-                           dim3(44u), dim3(6u * kWave), 0,
-                           (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                           (const int8_t*)at->data, (const float*)as->data,
-                           (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                           inst->ctr, (uint32_t)K, (uint32_t)M,
-                           (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                           (uint32_t)y_ld, lf, inv_lim, round_c)
-                : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_p2_kernel<2u, R4dUnchained>),
-                           dim3(44u), dim3(6u * kWave), 0,
-                           (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                           (const int8_t*)at->data, (const float*)as->data,
-                           (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                           inst->ctr, (uint32_t)K, (uint32_t)M,
-                           (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                           (uint32_t)y_ld, lf, inv_lim, round_c);
+#define NEMO_R2_P2(ISB_, OSUB_, CH_)                                                             \
+    R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_p2_kernel<ISB_, OSUB_, CH_>),                            \
+             dim3(44u), dim3(6u * kWave), 0,                                                     \
+             (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
+             (const int8_t*)at->data, (const float*)as->data,                                    \
+             (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,                  \
+             inst->ctr, (uint32_t)K, (uint32_t)M,                                                \
+             (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,                     \
+             (uint32_t)y_ld, lf, inv_lim, round_c)
+        if (in_grp == 256) {
+            if (out_grp == 256) return ch ? NEMO_R2_P2(256u, 2u, r4dchain) : NEMO_R2_P2(256u, 2u, R4dUnchained);
+            return ch ? NEMO_R2_P2(256u, 1u, r4dchain) : NEMO_R2_P2(256u, 1u, R4dUnchained);
         }
-        return ch
-            ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_p2_kernel<1u, r4dchain>),
-                       dim3(44u), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c)
-            : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_p2_kernel<1u, R4dUnchained>),
-                       dim3(44u), dim3(6u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c);
+        if (out_grp == 256) return ch ? NEMO_R2_P2(128u, 2u, r4dchain) : NEMO_R2_P2(128u, 2u, R4dUnchained);
+        return ch ? NEMO_R2_P2(128u, 1u, r4dchain) : NEMO_R2_P2(128u, 1u, R4dUnchained);
+#undef NEMO_R2_P2
     }
 
     const uint32_t gblks = (uint32_t)(N / 32); /* 64 (2048), 56 (1792), or 28 (896) */
-    if (grp == 256) {
-        return ch
-            ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n2048_kernel<2u, r4dchain>),
-                       dim3(gblks), dim3(4u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c)
-            : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n2048_kernel<2u, R4dUnchained>),
-                       dim3(gblks), dim3(4u * kWave), 0,
-                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                       (const int8_t*)at->data, (const float*)as->data,
-                       (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                       inst->ctr, (uint32_t)K, (uint32_t)M,
-                       (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                       (uint32_t)y_ld, lf, inv_lim, round_c);
+#define NEMO_R2_N2K(ISB_, OSUB_, CH_)                                                            \
+    R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n2048_kernel<ISB_, OSUB_, CH_>),                         \
+             dim3(gblks), dim3(4u * kWave), 0,                                                   \
+             (const uint8_t*)wt->data, (const uint16_t*)ws->data,                                \
+             (const int8_t*)at->data, (const float*)as->data,                                    \
+             (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,                  \
+             inst->ctr, (uint32_t)K, (uint32_t)M,                                                \
+             (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,                     \
+             (uint32_t)y_ld, lf, inv_lim, round_c)
+    if (in_grp == 256) {
+        if (out_grp == 256) return ch ? NEMO_R2_N2K(256u, 2u, r4dchain) : NEMO_R2_N2K(256u, 2u, R4dUnchained);
+        return ch ? NEMO_R2_N2K(256u, 1u, r4dchain) : NEMO_R2_N2K(256u, 1u, R4dUnchained);
     }
-    return ch
-        ? R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n2048_kernel<1u, r4dchain>),
-                   dim3(gblks), dim3(4u * kWave), 0,
-                   (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                   (const int8_t*)at->data, (const float*)as->data,
-                   (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                   inst->ctr, (uint32_t)K, (uint32_t)M,
-                   (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                   (uint32_t)y_ld, lf, inv_lim, round_c)
-        : R4D_EMIT(st, (nemo_gemm_i8_kpar2_r2_n2048_kernel<1u, R4dUnchained>),
-                   dim3(gblks), dim3(4u * kWave), 0,
-                   (const uint8_t*)wt->data, (const uint16_t*)ws->data,
-                   (const int8_t*)at->data, (const float*)as->data,
-                   (uint16_t*)a->scratch, yptr, (uint8_t*)qt->data, (float*)qs->data,
-                   inst->ctr, (uint32_t)K, (uint32_t)M,
-                   (uint32_t)a_ld, (uint32_t)sa_l, (uint32_t)q_ld, (uint32_t)s_ld,
-                   (uint32_t)y_ld, lf, inv_lim, round_c);
+    if (out_grp == 256) return ch ? NEMO_R2_N2K(128u, 2u, r4dchain) : NEMO_R2_N2K(128u, 2u, R4dUnchained);
+    return ch ? NEMO_R2_N2K(128u, 1u, r4dchain) : NEMO_R2_N2K(128u, 1u, R4dUnchained);
+#undef NEMO_R2_N2K
 }

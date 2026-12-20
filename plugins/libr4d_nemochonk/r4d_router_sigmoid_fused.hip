@@ -27,6 +27,7 @@ namespace {
 constexpr uint32_t  kWave         = 32;
 constexpr uint32_t  kMaxExpert    = 512;
 constexpr uint32_t  kScatterSmall = 1024;
+constexpr uint32_t  kScatterCh    = 256;   /* M <= 8, top_k <= 32 -> 7.1 KiB LDS */
 constexpr uint32_t  kScatterTiny  = 160;   /* M <= 5, top_k <= 32 -> 2.6 KiB LDS */
 constexpr long long kRgMaxM       = 64;
 constexpr int       kRgKU         = 8;
@@ -361,6 +362,130 @@ void router_sigmoid_gemm_topk_scatter_kernel(
             router_sigmoid_topk_row<OWN>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
                                          g.top_k, g.lg_ld, g.norm, g.base, g.route_scale,
                                          g.bias_logit, lane);
+        }
+        lds_barrier();
+        sigm_scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
+    }
+
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* Chained 64-WG x 4-wave (256 <= 384 chain_room) persistent decode/verify router for M = 1..8
+ * and n_expert <= 512 (BF16 v_dot2_f32_bf16 or F32 float4). One WG per CU across all 64 CUs,
+ * striding across experts (2 experts/wave at E=512) with zero LDS K-reduction, one agent-scope
+ * arrival counter, and last-WG sigmoid top-k + counting scatter. */
+template <int RM, bool W_F32, class CH>
+__global__ __launch_bounds__(4 * kWave, 4)
+void router_sigmoid_chained_decode_kernel(
+    const uint16_t* __restrict__ A,
+    const void*     __restrict__ W,
+    const float*    __restrict__ bias,
+    float*          __restrict__ lg,
+    int32_t*        __restrict__ ids,
+    float*          __restrict__ ew,
+    int32_t*        __restrict__ sorted,
+    int32_t*        __restrict__ off,
+    int32_t*        __restrict__ cnt,
+    unsigned int*   __restrict__ ctr,
+    SrgGeom g)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+
+    __shared__ SigmScatterLds<4, kScatterCh> sl;
+    __shared__ unsigned int s_arrived;
+
+    using srg_v4u = uint32_t __attribute__((ext_vector_type(4)));
+    using srg_v2u = uint32_t __attribute__((ext_vector_type(2)));
+    using srg_v4f = float __attribute__((ext_vector_type(4)));
+    using srg_gu4 = const __attribute__((address_space(1))) srg_v4u*;
+    using srg_gu2_32 = const __attribute__((address_space(1))) srg_v2u*;
+    using srg_gf4 = const __attribute__((address_space(1))) srg_v4f*;
+
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t e_step = gridDim.x * 4u;
+
+    for (uint32_t e = blockIdx.x * 4u + wave; e < g.n_expert; e += e_step) {
+        float acc0[RM], acc1[RM];
+#pragma unroll
+        for (int m = 0; m < RM; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+        if constexpr (W_F32) {
+            const float* const wrow = (const float*)W + (size_t)e * (size_t)g.K;
+            for (uint32_t k0 = lane * 4u; k0 < g.K; k0 += 128u) {
+                const srg_v4f wv = *(srg_gf4)(wrow + k0);
+#pragma unroll
+                for (int m = 0; m < RM; ++m) {
+                    const uint32_t rm = (RM <= 4) ? (uint32_t)m : min((uint32_t)m, g.M - 1u);
+                    const srg_v2u av = *(srg_gu2_32)(A + (size_t)rm * (size_t)g.K + k0);
+                    acc0[m] = fmaf(bf16_to_f32((uint16_t)(av[0] & 0xffffu)), wv[0], acc0[m]);
+                    acc1[m] = fmaf(bf16_to_f32((uint16_t)(av[0] >> 16)),     wv[1], acc1[m]);
+                    acc0[m] = fmaf(bf16_to_f32((uint16_t)(av[1] & 0xffffu)), wv[2], acc0[m]);
+                    acc1[m] = fmaf(bf16_to_f32((uint16_t)(av[1] >> 16)),     wv[3], acc1[m]);
+                }
+            }
+        } else {
+            const uint16_t* const wrow = (const uint16_t*)W + (size_t)e * (size_t)g.K;
+            uint32_t k0 = lane * 8u;
+            if constexpr (RM <= 4) {
+                for (; k0 + 256u < g.K; k0 += 512u) {
+                    const srg_v4u wv0 = *(srg_gu4)(wrow + k0);
+                    const srg_v4u wv1 = *(srg_gu4)(wrow + k0 + 256u);
+                    const uint16_t* arow = A + k0;
+#pragma unroll
+                    for (int m = 0; m < RM; ++m) {
+                        const srg_v4u av0 = *(srg_gu4)(arow);
+                        const srg_v4u av1 = *(srg_gu4)(arow + 256u);
+                        acc0[m] = srg_bfdot2(av0[0], wv0[0], acc0[m]);
+                        acc1[m] = srg_bfdot2(av0[1], wv0[1], acc1[m]);
+                        acc0[m] = srg_bfdot2(av0[2], wv0[2], acc0[m]);
+                        acc1[m] = srg_bfdot2(av0[3], wv0[3], acc1[m]);
+                        acc0[m] = srg_bfdot2(av1[0], wv1[0], acc0[m]);
+                        acc1[m] = srg_bfdot2(av1[1], wv1[1], acc1[m]);
+                        acc0[m] = srg_bfdot2(av1[2], wv1[2], acc0[m]);
+                        acc1[m] = srg_bfdot2(av1[3], wv1[3], acc1[m]);
+                        arow += g.K;
+                    }
+                }
+            }
+            for (; k0 < g.K; k0 += 256u) {
+                const srg_v4u wv0 = *(srg_gu4)(wrow + k0);
+                const uint16_t* arow = A + k0;
+#pragma unroll
+                for (int m = 0; m < RM; ++m) {
+                    const srg_v4u av0 = *(srg_gu4)(arow);
+                    acc0[m] = srg_bfdot2(av0[0], wv0[0], acc0[m]);
+                    acc1[m] = srg_bfdot2(av0[1], wv0[1], acc1[m]);
+                    acc0[m] = srg_bfdot2(av0[2], wv0[2], acc0[m]);
+                    acc1[m] = srg_bfdot2(av0[3], wv0[3], acc1[m]);
+                    if ((uint32_t)(m + 1) < g.M) arow += g.K;
+                }
+            }
+        }
+
+#pragma unroll
+        for (int m = 0; m < RM; ++m) {
+            if (RM <= 4 || (uint32_t)m < g.M) {
+                const float s = r4d_wave_sum(acc0[m] + acc1[m]);
+                if (lane == 0u) lg[(size_t)m * (size_t)g.lg_ld + (size_t)e] = s;
+            }
+        }
+    }
+
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
+    if (tid == 0u)
+        s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    lds_barrier();
+    if (s_arrived + 1u == gridDim.x) {
+        if (tid == 0u) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        for (uint32_t le = tid; le < g.n_local; le += blockDim.x) sl.cnt[le] = 0;
+        for (uint32_t m = wave; m < g.M; m += 4u) {
+            router_sigmoid_topk_row<16>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
+                                        g.top_k, g.lg_ld, g.norm, g.base, g.route_scale,
+                                        g.bias_logit, lane);
         }
         lds_barrier();
         sigm_scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
@@ -806,6 +931,43 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     int emit_rc = RAD_OK;
 
+    static const bool use_chain64 = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_ROUTER_CHAIN64");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    if (M <= 8 && (chain || use_chain64) &&
+        ((w_f32 && (K % 4) == 0) || (!w_f32 && (K % 8) == 0))) {
+        const unsigned wgs = std::min<unsigned>(64u, (unsigned)((n_expert + 3) / 4));
+        const dim3 ggrid(wgs, 1u, 1u); /* <= 64 WGs x 4 waves = 256 <= 384 chain_room */
+#define NEMO_SRG_CH(RM_, WF_, CH_)                                                               \
+    emit_rc = R4D_EMIT(stream, (router_sigmoid_chained_decode_kernel<RM_, WF_, CH_>),            \
+                       ggrid, dim3(4u * kWave), 0,                                               \
+                       (const uint16_t*)x->data, wr->data,                                       \
+                       (const float*)bias->data, (float*)lg->data,                               \
+                       (int32_t*)ids->data, (float*)ew->data, (int32_t*)sorted->data,            \
+                       (int32_t*)off->data, (int32_t*)cnt->data, ctr, g)
+#define NEMO_SRG_CHM(RM_)                                                                        \
+    do {                                                                                         \
+        if (w_f32) {                                                                             \
+            if (chain) NEMO_SRG_CH(RM_, true,  r4dchain);                                        \
+            else       NEMO_SRG_CH(RM_, true,  R4dUnchained);                                    \
+        } else {                                                                                 \
+            if (chain) NEMO_SRG_CH(RM_, false, r4dchain);                                        \
+            else       NEMO_SRG_CH(RM_, false, R4dUnchained);                                    \
+        }                                                                                        \
+    } while (0)
+        if      (M == 1) NEMO_SRG_CHM(1);
+        else if (M == 2) NEMO_SRG_CHM(2);
+        else if (M == 3) NEMO_SRG_CHM(3);
+        else if (M == 4) NEMO_SRG_CHM(4);
+        else             NEMO_SRG_CHM(8);
+#undef NEMO_SRG_CHM
+#undef NEMO_SRG_CH
+        if (emit_rc != RAD_OK) return emit_rc;
+        NEMO_ROUTER_CHK();
+        return RAD_OK;
+    }
+
     if (M <= 5 && !w_f32 && (K % 512) == 0 && n_expert >= 128) {
         const char* e128 = std::getenv("RADIANCE_NEMO_ROUTER_W128");
         const bool use_128 = !(e128 && e128[0] == '0' && !e128[1]);
@@ -870,6 +1032,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
         return RAD_OK;
     }
 
+    const bool ch_wmma = chain && ((unsigned)grid.x * (unsigned)grid.y * nw <= 384u);
 #define NEMO_SRG_E(OWN, NWV, WF, CH_)                                                           \
     emit_rc = R4D_EMIT(stream, (router_sigmoid_gemm_topk_scatter_kernel<OWN, NWV, WF, CH_>),    \
                        grid, dim3((NWV) * kWave), lds,                                          \
@@ -880,11 +1043,11 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
 #define NEMO_SRG_L(OWN, NWV)                                                                    \
     do {                                                                                        \
         if (w_f32) {                                                                            \
-            if (chain) NEMO_SRG_E(OWN, NWV, true,  r4dchain);                                   \
-            else       NEMO_SRG_E(OWN, NWV, true,  R4dUnchained);                               \
+            if (ch_wmma) NEMO_SRG_E(OWN, NWV, true,  r4dchain);                                 \
+            else         NEMO_SRG_E(OWN, NWV, true,  R4dUnchained);                             \
         } else {                                                                                \
-            if (chain) NEMO_SRG_E(OWN, NWV, false, r4dchain);                                   \
-            else       NEMO_SRG_E(OWN, NWV, false, R4dUnchained);                               \
+            if (ch_wmma) NEMO_SRG_E(OWN, NWV, false, r4dchain);                                 \
+            else         NEMO_SRG_E(OWN, NWV, false, R4dUnchained);                             \
         }                                                                                       \
     } while (0)
     if (n_expert <= (long long)(8 * kWave)) {

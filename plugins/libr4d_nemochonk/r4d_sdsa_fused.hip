@@ -318,6 +318,7 @@ void layernorm_had_quant_i8g_kernel(
     if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_sum[kWaves];
+    __shared__ float s_var[kWaves];
 
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
@@ -352,11 +353,11 @@ void layernorm_had_quant_i8g_kernel(
             vv = fmaf(v[j], v[j], vv);
         }
         vv = s_wave_sum_f(vv);
-        if (lane == 0) s_sum[wave] = vv;
+        if (lane == 0) s_var[wave] = vv;
         lds_barrier();
         float vtot = 0.0f;
 #pragma unroll
-        for (int q = 0; q < kWaves; ++q) vtot += s_sum[q];
+        for (int q = 0; q < kWaves; ++q) vtot += s_var[q];
         const float inv = 1.0f / sqrtf(vtot * kInvDim + eps);
 
         uint16_t ob[8];

@@ -122,7 +122,8 @@ void layernorm_gen_kernel(
 {
     if constexpr (CH::on) r4d_chain_wait_vec();
 
-    __shared__ float lds[kLnThr / 32];
+    __shared__ float lds_s[kLnThr / 32];
+    __shared__ float lds_v[kLnThr / 32];
     const uint32_t m = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
@@ -152,11 +153,11 @@ void layernorm_gen_kernel(
         for (uint32_t i = tid; i < n; i += kLnThr) s += read_x(i);
     }
     s = wave_sum_f(s);
-    if (lane == 0) lds[wave] = s;
+    if (lane == 0) lds_s[wave] = s;
     lds_barrier();
     float tot = 0.0f;
 #pragma unroll
-    for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds[q];
+    for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds_s[q];
     const float mean = tot / (float)n;
 
     float v = 0.0f;
@@ -183,11 +184,11 @@ void layernorm_gen_kernel(
         }
     }
     v = wave_sum_f(v);
-    if (lane == 0) lds[wave] = v;
+    if (lane == 0) lds_v[wave] = v;
     lds_barrier();
     float vtot = 0.0f;
 #pragma unroll
-    for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds[q];
+    for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds_v[q];
     const float inv = rsqrtf(vtot / (float)n + eps);
 
     if (!XF32 && vx && vy) {
@@ -252,13 +253,13 @@ extern "C" int r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s) {
     if (x_ld < n || y_ld < n || x_ld > 0xffffffffLL || y_ld > 0xffffffffLL || M_x < 1 || M_y < 1)
         return R4D_NO(RAD_E_SHAPE);
     const long M = std::min<long>((long)M_x, (long)r4d_geti_or(a, "M", M_x));
-    if (M < 1 || M > 64 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
+    if (M < 1 || M > 65535 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
         return R4D_NO(RAD_E_SHAPE);
 
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool xf32 = (tx->dtype == RAD_F32);
-    const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch   = (r4d_geti_or(a, "chain", 0) != 0) && (M <= 64);
     const hipStream_t st = (hipStream_t)s;
 
     if (n == 128) {

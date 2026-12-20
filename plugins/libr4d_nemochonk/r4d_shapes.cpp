@@ -26,6 +26,19 @@ RadOpdDesc opd_idx(int64_t d0, int64_t d1, int64_t idx_max) {
     return d;
 }
 
+RadOpdDesc opd_absent() {
+    RadOpdDesc d{};
+    d.idx_const = -1;
+    d.flags     = RAD_OPD_F_ABSENT;
+    return d;
+}
+
+bool has_param(const RadParam* p, int n_p, const char* k) {
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].key && std::strcmp(p[i].key, k) == 0) return true;
+    return false;
+}
+
 int pick(RadOpdDesc* out, int operand, const RadOpdDesc* list, int n) {
     if (!out || !list || n <= 0) return RAD_E_INVAL;
     if (operand < 0 || operand >= n) return RAD_E_SHAPE;
@@ -230,12 +243,16 @@ extern "C" int r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand
     const int64_t n = pi(p, n_p, "householder", 3);
     if (M <= 0 || H <= 0 || K <= 0 || V <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
     const int64_t S = 1;
-    const RadOpdDesc l[13] = {
+    const int64_t hv = H * V;
+    const int64_t conv_dim = H * K + H * n * K + H * n * V;
+    const bool fused = has_param(p, n_p, "norm_eps");
+    const bool has_oq = fused && ((hv % 128) == 0);
+    const RadOpdDesc l[22] = {
         opd((uint32_t)RAD_BF16, M, H, K),
         opd((uint32_t)RAD_BF16, M, H, n, K),
         opd((uint32_t)RAD_BF16, M, H, n, V),
-        opd((uint32_t)RAD_BF16, M, H),
-        opd((uint32_t)RAD_BF16, M, H, n),
+        fused ? opd_absent() : opd((uint32_t)RAD_BF16, M, H),
+        fused ? opd_absent() : opd((uint32_t)RAD_BF16, M, H, n),
         opd((uint32_t)RAD_F32,  H),
         opd((uint32_t)RAD_F32,  H),
         opd((uint32_t)RAD_F32,  4, H, V, K),
@@ -243,9 +260,45 @@ extern "C" int r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand
         opd_idx(S + 1, 0, M + 1),
         opd_idx(S, 0, M + 1),
         opd_idx(S, 0, 2),
-        opd((uint32_t)RAD_BF16, M, H, V),
+        fused ? opd((uint32_t)RAD_BF16, M, hv) : opd((uint32_t)RAD_BF16, M, H, V),
+        fused ? opd((uint32_t)RAD_BF16, conv_dim, 4)    : opd_absent(),
+        fused ? opd((uint32_t)RAD_BF16, 4, conv_dim, 8) : opd_absent(),
+        fused ? opd_idx(S, 0, 4)                        : opd_absent(),
+        fused ? opd((uint32_t)RAD_BF16, M, 256)         : opd_absent(),
+        fused ? opd((uint32_t)RAD_BF16, H + H * n, 256) : opd_absent(),
+        fused ? opd((uint32_t)RAD_BF16, M, hv)          : opd_absent(),
+        fused ? opd((uint32_t)RAD_F32,  hv)             : opd_absent(),
+        has_oq ? opd((uint32_t)RAD_I8,  M, hv)          : opd_absent(),
+        has_oq ? opd((uint32_t)RAD_F32, M, hv / 128)    : opd_absent(),
     };
-    return pick(out, operand, l, 13);
+    return pick(out, operand, l, 22);
+}
+
+extern "C" int r4d_shape_nemo_gdp_chunk(const RadParam* p, int n_p, int operand,
+                                        RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t H = pi(p, n_p, "heads", 10);
+    const int64_t K = pi(p, n_p, "head_k", 128);
+    const int64_t V = pi(p, n_p, "head_v", 64);
+    const int64_t n = pi(p, n_p, "householder", 3);
+    if (M <= 0 || H <= 0 || K != 128 || V < 32 || V > 128 || (V % 32) != 0 || n < 2 || n > 4)
+        return RAD_E_UNSUPPORTED;
+    const int64_t S = 1;
+    const RadOpdDesc l[12] = {
+        opd((uint32_t)RAD_BF16, M, H, K),
+        opd((uint32_t)RAD_BF16, M, H, n, K),
+        opd((uint32_t)RAD_BF16, M, H, n, V),
+        opd((uint32_t)RAD_BF16, M, H),
+        opd((uint32_t)RAD_BF16, M, H, n),
+        opd((uint32_t)RAD_F32,  H),
+        opd((uint32_t)RAD_F32,  H),
+        opd((uint32_t)RAD_F32,  2, H, V, K),
+        opd_idx(S, 1, 2),
+        opd_idx(S + 1, 0, M + 1),
+        opd_idx(S, 0, 2),
+        opd((uint32_t)RAD_BF16, M, H * V),
+    };
+    return pick(out, operand, l, 12);
 }
 
 extern "C" int r4d_shape_nemo_layernorm_bf16(const RadParam* p, int n_p, int operand,
@@ -727,13 +780,6 @@ extern "C" int r4d_shape_nemo_sdsa_tp2_o_exchange_i8g(const RadParam* p, int n_p
 /* ================================================= i8a8h g=128 fragment layout & shape hooks */
 namespace {
 
-RadOpdDesc opd_absent() {
-    RadOpdDesc d{};
-    d.idx_const = -1;
-    d.flags     = RAD_OPD_F_ABSENT;
-    return d;
-}
-
 RadOpdDesc opd_sigm(uint32_t dt, int64_t d0, int64_t d1) {
     RadOpdDesc d = opd(dt, d0, d1);
     d.fill = RAD_FILL_SIGMOID;
@@ -830,18 +876,21 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
 
 extern "C" int r4d_shape_nemo_gemm_i8a8_relu2_had_i8g(const RadParam* p, int n_p,
                                                       int operand, RadOpdDesc* out) {
-    const int64_t M = pi(p, n_p, "M", 1);
-    const int64_t N = pi(p, n_p, "N", 2048);
-    const int64_t K = pi(p, n_p, "K", 3072);
-    const int64_t g = pi(p, n_p, "group", 128);
-    const char* dt  = ps(p, n_p, "dtype");
+    const int64_t M     = pi(p, n_p, "M", 1);
+    const int64_t N     = pi(p, n_p, "N", 2048);
+    const int64_t K     = pi(p, n_p, "K", 3072);
+    const int64_t g     = pi(p, n_p, "group", 128);
+    const int64_t out_g = pi(p, n_p, "out_group", (N % g == 0) ? g : 128);
+    const char* dt      = ps(p, n_p, "dtype");
     const bool ok_nano  = (K == 3072 && (N == 2048 || N == 6144));
     const bool ok_flash = (K == 5632 && (N == 896 || N == 1792 || N == 2816 || N == 5632));
-    if (M < 1 || M > 8 || (!ok_nano && !ok_flash) || (g != 128 && g != 256) || (N % g) != 0)
+    if (M < 1 || M > 8 || (!ok_nano && !ok_flash) ||
+        (g != 128 && g != 256) || (K % g) != 0 ||
+        (out_g != 128 && out_g != 256) || (N % out_g) != 0)
         return RAD_E_UNSUPPORTED;
     if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
     const int64_t kb = K / g;
-    const int64_t nb = N / g;
+    const int64_t nb = N / out_g;
     const RadOpdDesc l[7] = {
         opd((uint32_t)RAD_I8, M, K),
         opd_sigm((uint32_t)RAD_F32, M, kb),
@@ -1096,4 +1145,22 @@ extern "C" int r4d_shape_nemo_mtp_join_norm_had_quant_i8g(const RadParam* p, int
         opd((uint32_t)RAD_BF16, M, n),
     };
     return pick(out, operand, l, 8);
+}
+
+extern "C" int r4d_shape_nemo_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                       int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 1536);
+    const int64_t g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || (g != 128 && g != 256) || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[6] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 6);
 }

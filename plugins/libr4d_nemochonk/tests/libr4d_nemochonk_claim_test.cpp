@@ -63,9 +63,11 @@ bool is_unchained_prefill_name(const char* name) {
     if (!name) return false;
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
+           std::strcmp(name, "nemo_gdp_chunk_k128_c64_bf16") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h8_fast") == 0 ||
-           std::strstr(name, "_wht6_") != nullptr;
+           (std::strncmp(name, "nemo_ar_wres_write_read", 23) == 0 &&
+            std::strstr(name, "_wht6_") != nullptr);
 }
 
 void test_claims(const std::string& so) {
@@ -94,8 +96,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 47, "rad_kernel_schema_count == 47");
-    check(kc_fn && kc_fn() == 173, "rad_kernel_count == 173 (129 base + 44 host twins)");
+    check(sc_fn && sc_fn() == 49, "rad_kernel_schema_count == 49");
+    check(kc_fn && kc_fn() == 194, "rad_kernel_count == 194 (141 base + 53 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -109,6 +111,8 @@ void test_claims(const std::string& so) {
         std::map<std::string, const RadKernelInfo*> p2p_ar;
         std::map<std::string, const RadKernelInfo*> host_ar;
         int n_coll = 0;
+        int n_coll_early = 0;
+        int n_coll_ov = 0;
         int n_chained = 0;
         int n_unchained = 0;
         for (int i = 0; i < kc_fn(); ++i) {
@@ -121,11 +125,17 @@ void test_claims(const std::string& so) {
             else ++n_unchained;
             const bool is_host = k && ends_with(k->name, "_host");
             const int expect_coll = coll_fn(i);
-            check(expect_coll == 0 || expect_coll == 1, "rad_kernel_collective is 0 or 1");
-            check(conc_fn(i) == (expect_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
+            check(expect_coll == 0 || expect_coll == 1 || expect_coll == 2,
+                  "rad_kernel_collective is 0, 1, or 2");
+            const RadConstraint* ov = find_constraint(k, "overlap");
+            const bool is_ov = ov && ov->op == RAD_C_EQ && ov->ival == 1;
+            const int expect_conc = (!expect_coll || is_ov) ? 1 : 0;
+            check(conc_fn(i) == expect_conc, "rad_kernel_concurrent contract matches");
             const RadConstraint* p2p = find_constraint(k, RAD_FACT_P2P);
             if (expect_coll) {
                 ++n_coll;
+                if (expect_coll == 2) ++n_coll_early;
+                if (is_ov) ++n_coll_ov;
                 check(k && k->init != nullptr && k->fini != nullptr, "AR init/fini present");
                 check(p2p != nullptr && p2p->op == RAD_C_EQ, "AR RAD_FACT_P2P constraint present");
                 if (p2p) check(p2p->ival == (is_host ? 0 : 1), "AR RAD_FACT_P2P value matches");
@@ -136,10 +146,12 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 144, "144 chained kernels");
-        check(n_unchained == 29, "29 unchained prefill kernels");
-        check(n_coll == 88, "88 collective kernels (44 P2P + 44 host twins)");
-        check(p2p_ar.size() == 44 && host_ar.size() == 44, "44 P2P and 44 host twins");
+        check(n_chained == 152, "152 chained kernels");
+        check(n_unchained == 42, "42 unchained prefill kernels");
+        check(n_coll == 106, "106 collective kernels (53 P2P + 53 host twins)");
+        check(n_coll_early == 56, "56 early-releasing collective kernels (rad_kernel_collective == 2)");
+        check(n_coll_ov == 14, "14 overlap=1 concurrent collective kernels (7 P2P + 7 host)");
+        check(p2p_ar.size() == 53 && host_ar.size() == 53, "53 P2P and 53 host twins");
         for (const auto& kv : p2p_ar) {
             const std::string hname = kv.first + "_host";
             const auto it = host_ar.find(hname);
@@ -189,7 +201,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (47 schemas, 173 kernels [129+44 host], ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (49 schemas, 194 kernels [141+53 host], ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

@@ -6,10 +6,11 @@
  * Design highlights:
  *   1. Per-wave LDS for Q (16 KiB/WG across 2 waves) and zero __syncthreads() calls.
  *      Each wave32 independently handles all 256 dims and 16 (query_row, head) pairs.
- *   2. Full 16x16x16 WMMA utilization across TP1, TP2, and TP4:
+ *   2. Full 16x16x16 WMMA utilization across TP1, TP2, TP4, and 32-head shapes:
  *      - heads=8  (TP2): BQ=2 pairs 2 consecutive query rows x 8 heads = 16 Q rows/wave.
  *      - heads=4  (TP4): BQ=4 packs 4 consecutive query rows x 4 heads = 16 Q rows/wave.
  *      - heads=16 (TP1): BQ=1 packs 1 query row x 16 heads = 16 Q rows/wave.
+ *      - heads=32 (hg=1): BQ=2 4-wave split-D=128 WG (2 M-tiles of 16 heads/wave, 40 KiB LDS).
  *   3. Inline wave32 lockstep slot merge deduplicates shared top-k slots across paired query rows
  *      in registers, with a fast path when 16 consecutive slots match.
  *   4. Hardware global_load_tr_b128 reads FP8 E4M3 V directly into transposed WMMA A-fragments
@@ -588,6 +589,433 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
     mqa_store_out<4>(a, acc, l_i, s_q[warp], r0, r0, c, true, lane, c, h);
 }
 
+/* ============================================================================
+ * Kernel 4: H=32 Single-WG (hg=1) BQ=2 Split-D=128 Sparse MQA Prefill
+ * ============================================================================ */
+
+/* Stage one 16-head x 128-dim Q tile into bank-conflict-free per-wave LDS. */
+__device__ __forceinline__ void mqa_stage_q_lds_h128(
+    uint32_t (&sq)[8][4][32], const uint16_t* qp, int lane, int h)
+{
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint4 u = *(const uint4*)(qp + 16 * g + 8 * h);
+        sq[g][0][lane] = u.x;
+        sq[g][1][lane] = u.y;
+        sq[g][2][lane] = u.z;
+        sq[g][3][lane] = u.w;
+        sched_barrier();
+    }
+}
+
+__device__ __forceinline__ v8bf mqa_load_q_lds_h128(
+    const uint32_t (&sq)[8][4][32], int g, int lane)
+{
+    return DT16<0>::mk(make_uint2(sq[g][0][lane], sq[g][1][lane]),
+                       make_uint2(sq[g][2][lane], sq[g][3][lane]));
+}
+
+/* One 16-key split-D=128 step for H=32 (2 M-tiles per wave, 2 halves per query row).
+ * Waves with my_mask == 0 skip all memory/WMMA work and still execute both WG barriers. */
+__device__ __forceinline__ void mqa_step_16keys_fp8_h32(
+    const MqaArgs& a, int my_sl, uint32_t my_mask,
+    const uint32_t (&sq0)[8][4][32], const uint32_t (&sq1)[8][4][32],
+    float (&s_qk)[2][2][2][8][32],
+    v8f (&acc0)[8], v8f (&acc1)[8],
+    float& m_ref0, float& l_i0, float& m_ref1, float& l_i1,
+    int pair, int half, int lane, int c, int h)
+{
+    v8f s0_h = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    v8f s1_h = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    float v_sc = 0.0f;
+
+    if (my_mask != 0u) {
+        const uint8_t* kptr = a.kv + (size_t)(my_sl >> 4) * (size_t)a.kv_p
+                            + (size_t)(my_sl & 15) * (size_t)a.kv_t;
+        const float4 sc4  = *(const float4*)(kptr + 2 * kD);
+        const float  k_sc = (half == 0) ? sc4.x : sc4.y;
+        v_sc              = (half == 0) ? sc4.z : sc4.w;
+
+        const uint8_t* kptr_h = kptr + 128 * half;
+        uint2 k_pre[2];
+        k_pre[0] = *(const uint2*)(kptr_h + 8 * h);
+        k_pre[1] = *(const uint2*)(kptr_h + 16 + 8 * h);
+#pragma unroll
+        for (int g = 0; g < 8; g += 2) {
+            uint2 k_nxt[2];
+            if (g + 2 < 8) {
+                k_nxt[0] = *(const uint2*)(kptr_h + 16 * (g + 2) + 8 * h);
+                k_nxt[1] = *(const uint2*)(kptr_h + 16 * (g + 3) + 8 * h);
+            }
+            const v8bf kf0 = fp8x8_to_v8bf(k_pre[0]);
+            const v8bf kf1 = fp8x8_to_v8bf(k_pre[1]);
+            const v8bf q00 = mqa_load_q_lds_h128(sq0, g + 0, lane);
+            const v8bf q10 = mqa_load_q_lds_h128(sq0, g + 1, lane);
+            sched_barrier();
+            s0_h = DT16<0>::wmma(kf0, q00, s0_h);
+            s0_h = DT16<0>::wmma(kf1, q10, s0_h);
+            const v8bf q01 = mqa_load_q_lds_h128(sq1, g + 0, lane);
+            const v8bf q11 = mqa_load_q_lds_h128(sq1, g + 1, lane);
+            sched_barrier();
+            s1_h = DT16<0>::wmma(kf0, q01, s1_h);
+            s1_h = DT16<0>::wmma(kf1, q11, s1_h);
+            if (g + 2 < 8) { k_pre[0] = k_nxt[0]; k_pre[1] = k_nxt[1]; }
+        }
+        /* Materialize QK WMMAs before scaling and LDS publish (PR #1501 sink guard). */
+        s0_h = wmma_exec_guard(s0_h);
+        s1_h = wmma_exec_guard(s1_h);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float ks = bperm_f(8 * h + e, k_sc);
+            s0_h[e] *= ks;
+            s1_h[e] *= ks;
+            s_qk[pair][half][0][e][lane] = s0_h[e];
+            s_qk[pair][half][1][e][lane] = s1_h[e];
+        }
+    }
+
+    lds_barrier();
+
+    if (my_mask != 0u) {
+        const uint32_t half_mask = (h == 0) ? (my_mask & 0xFFu) : ((my_mask >> 8) & 0xFFu);
+        const int other = half ^ 1;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const bool ok = ((half_mask >> e) & 1u) != 0u;
+            const float sc0 = (s0_h[e] + s_qk[pair][other][0][e][lane]) * a.sscale;
+            const float sc1 = (s1_h[e] + s_qk[pair][other][1][e][lane]) * a.sscale;
+            s0_h[e] = ok ? sc0 : -INFINITY;
+            s1_h[e] = ok ? sc1 : -INFINITY;
+        }
+
+        /* Online log2 softmax for M-tile 0 (heads 0..15). */
+        float smax0 = s0_h[0];
+#pragma unroll
+        for (int e = 1; e < 8; ++e) smax0 = fmaxf(smax0, s0_h[e]);
+        if (wave_any(smax0 > m_ref0)) {
+            const float rmax0  = fmaxf(smax0, swap16_fi(smax0));
+            const float mnew0  = fmaxf(fmaxf(m_ref0, rmax0), -3.0e38f);
+            const float alpha0 = ex2(m_ref0 - mnew0);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc0[dt][e] *= alpha0;
+            l_i0 *= alpha0;
+            m_ref0 = mnew0;
+        }
+
+        /* Online log2 softmax for M-tile 1 (heads 16..31). */
+        float smax1 = s1_h[0];
+#pragma unroll
+        for (int e = 1; e < 8; ++e) smax1 = fmaxf(smax1, s1_h[e]);
+        if (wave_any(smax1 > m_ref1)) {
+            const float rmax1  = fmaxf(smax1, swap16_fi(smax1));
+            const float mnew1  = fmaxf(fmaxf(m_ref1, rmax1), -3.0e38f);
+            const float alpha1 = ex2(m_ref1 - mnew1);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc1[dt][e] *= alpha1;
+            l_i1 *= alpha1;
+            m_ref1 = mnew1;
+        }
+
+        /* Pack P * sV_half for both M-tiles using this half's V scale (sc4.z or sc4.w). */
+        uint32_t pw0[4], pw1[4];
+        float lsum0 = 0.0f, lsum1 = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int e0 = 2 * q, e1 = 2 * q + 1;
+            const bool ok0 = ((half_mask >> e0) & 1u) != 0u;
+            const bool ok1 = ((half_mask >> e1) & 1u) != 0u;
+            const float vs0 = bperm_f(8 * h + e0, v_sc);
+            const float vs1 = bperm_f(8 * h + e1, v_sc);
+            const float p00 = ok0 ? ex2(s0_h[e0] - m_ref0) : 0.0f;
+            const float p01 = ok1 ? ex2(s0_h[e1] - m_ref0) : 0.0f;
+            const float p10 = ok0 ? ex2(s1_h[e0] - m_ref1) : 0.0f;
+            const float p11 = ok1 ? ex2(s1_h[e1] - m_ref1) : 0.0f;
+            lsum0 += p00 + p01;
+            lsum1 += p10 + p11;
+            pw0[q] = DT16<0>::pk(ok0 ? (p00 * vs0) : 0.0f, ok1 ? (p01 * vs1) : 0.0f);
+            pw1[q] = DT16<0>::pk(ok0 ? (p10 * vs0) : 0.0f, ok1 ? (p11 * vs1) : 0.0f);
+        }
+        l_i0 += lsum0;
+        l_i1 += lsum1;
+        const v8bf pf0 = DT16<0>::mk(make_uint2(pw0[0], pw0[1]), make_uint2(pw0[2], pw0[3]));
+        const v8bf pf1 = DT16<0>::mk(make_uint2(pw1[0], pw1[1]), make_uint2(pw1[2], pw1[3]));
+
+        /* PV: 4x global_load_tr_b128 for this 128-dim half, reusing each V tile across both M-tiles. */
+        const int v_sl = __builtin_amdgcn_ds_bpermute((8 * h + (c & 7)) << 2, my_sl);
+        const uint8_t* vptr = a.kv + (size_t)(v_sl >> 4) * (size_t)a.kv_p
+                            + (size_t)(v_sl & 15) * (size_t)a.kv_t
+                            + kD + 128 * half + ((c & 8) ? 16 : 0);
+
+        v8s tr0 = load_tr_b128(vptr);
+        v8s tr1 = load_tr_b128(vptr + 32);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const v8s tr_cur = (g & 1) ? tr1 : tr0;
+            if (g + 2 < 4) {
+                if (g & 1) tr1 = load_tr_b128(vptr + 32 * (g + 2));
+                else       tr0 = load_tr_b128(vptr + 32 * (g + 2));
+            }
+            const v8bf ve = unpack_vtr_fp8_half<false>(tr_cur);
+            const v8bf vo = unpack_vtr_fp8_half<true>(tr_cur);
+            sched_barrier();
+            acc0[2 * g + 0] = DT16<0>::wmma(ve, pf0, acc0[2 * g + 0]);
+            acc0[2 * g + 1] = DT16<0>::wmma(vo, pf0, acc0[2 * g + 1]);
+            acc1[2 * g + 0] = DT16<0>::wmma(ve, pf1, acc1[2 * g + 0]);
+            acc1[2 * g + 1] = DT16<0>::wmma(vo, pf1, acc1[2 * g + 1]);
+        }
+    }
+
+    lds_barrier();
+}
+
+/* Transpose one 16-head x 128-dim M-tile through dead per-wave s_q LDS for coalesced BF16
+ * output stores and optional bit-exact FWHT128 + symmetric int8 quantization. */
+__device__ __forceinline__ void mqa_store_tile_h32(
+    const MqaArgs& a, const v8f (&acc)[8], float l_i,
+    uint32_t* s_out, float (&s_amax)[2][2],
+    int r_tok, bool valid_pair, int pair, int half, int h_base,
+    int lane, int c, int h)
+{
+    constexpr int kOutStride = 68;  /* 64 dwords (128 bf16) + 4-dword pad -> 0 bank conflicts, 16B aligned */
+    const bool emit_oq        = (a.oq != nullptr);
+    const bool need_g256_sync = emit_oq && (a.oq_g == 256);
+
+    if (valid_pair) {
+        const float lt  = l_i + swap16_fi(l_i);
+        const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const v8f ae = acc[2 * p + 0];
+            const v8f ao = acc[2 * p + 1];
+            const uint4 w0 = make_uint4(
+                DT16<0>::pk(ae[0] * inv, ao[0] * inv),
+                DT16<0>::pk(ae[1] * inv, ao[1] * inv),
+                DT16<0>::pk(ae[2] * inv, ao[2] * inv),
+                DT16<0>::pk(ae[3] * inv, ao[3] * inv));
+            const uint4 w1 = make_uint4(
+                DT16<0>::pk(ae[4] * inv, ao[4] * inv),
+                DT16<0>::pk(ae[5] * inv, ao[5] * inv),
+                DT16<0>::pk(ae[6] * inv, ao[6] * inv),
+                DT16<0>::pk(ae[7] * inv, ao[7] * inv));
+            uint32_t* sd = s_out + c * kOutStride + 16 * p + 8 * h;
+            *(uint4*)(sd + 0) = w0;
+            *(uint4*)(sd + 4) = w1;
+            sched_barrier();
+        }
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+    }
+
+    if (!valid_pair && !need_g256_sync) return;
+
+    uint16_t* const out_row = valid_pair ? (a.out + (long)r_tok * a.o_r) : nullptr;
+    int8_t*   const oq_row  = (valid_pair && emit_oq) ? (a.oq + (long)r_tok * a.oq_r) : nullptr;
+    float*    const os_row  = (valid_pair && emit_oq) ? (a.os + (long)r_tok * a.os_r) : nullptr;
+
+#pragma nounroll
+    for (int row = 0; row < 16; ++row) {
+        const int head = h_base + row;
+        float v[4] = { 0.f, 0.f, 0.f, 0.f };
+        float wm = 0.0f;
+        if (valid_pair) {
+            const uint2 u = *(const uint2*)(s_out + row * kOutStride + lane * 2);
+            *(uint2*)(out_row + (long)head * a.o_h + 128 * half + lane * 4) = u;
+            if (emit_oq) {
+                v[0] = bf16w_lo(u.x);
+                v[1] = bf16w_hi(u.x);
+                v[2] = bf16w_lo(u.y);
+                v[3] = bf16w_hi(u.y);
+                r4d_fwht_wave<128>(v, lane);
+                const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
+                                      fmaxf(fabsf(v[2]), fabsf(v[3])));
+                wm = r4d_wave_max(m);
+            }
+        }
+        if (need_g256_sync) {
+            if (lane == 0) s_amax[pair][half] = wm;
+            lds_barrier();
+            const float m_both = fmaxf(wm, s_amax[pair][half ^ 1]);
+            lds_barrier();
+            if (valid_pair) {
+                const float sc  = (m_both > 0.0f) ? (m_both * (1.0f / q8_top<true>())) : 1.0f;
+                const float inv = 1.0f / sc;
+                if (half == 0 && lane == 0) os_row[head] = sc;
+                *(uint32_t*)(oq_row + (long)head * kD + 128 * half + lane * 4) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+            }
+        } else if (emit_oq && valid_pair) {
+            const float sc  = (wm > 0.0f) ? (wm * (1.0f / q8_top<true>())) : 1.0f;
+            const float inv = 1.0f / sc;
+            if (lane == 0) os_row[head * 2 + half] = sc;
+            *(uint32_t*)(oq_row + (long)head * kD + 128 * half + lane * 4) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
+        }
+    }
+    if (valid_pair) {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+    }
+}
+
+__device__ __forceinline__ void mqa_store_out_h32(
+    const MqaArgs& a, v8f (&acc0)[8], float l_i0, v8f (&acc1)[8], float l_i1,
+    uint32_t* s_out, float (&s_amax)[2][2],
+    int r_tok, bool valid_pair, int pair, int half, int lane, int c, int h)
+{
+    sched_barrier();
+    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before any row-tail check. */
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        acc0[dt] = wmma_exec_guard(acc0[dt]);
+        acc1[dt] = wmma_exec_guard(acc1[dt]);
+    }
+    mqa_store_tile_h32(a, acc0, l_i0, s_out, s_amax,
+                       r_tok, valid_pair, pair, half, 0, lane, c, h);
+    mqa_store_tile_h32(a, acc1, l_i1, s_out, s_amax,
+                       r_tok, valid_pair, pair, half, 16, lane, c, h);
+}
+
+__global__ __launch_bounds__(128)
+void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
+    alignas(16) __shared__ uint32_t s_q[4][2][8][4][32];
+    alignas(16) __shared__ union {
+        float s_qk[2][2][2][8][32];
+        float s_amax[2][2];
+    } s_comm;
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c    = lane & 15;
+    const int h    = lane >> 4;
+    const int pair = warp >> 1;  /* 0: r0, 1: r1 */
+    const int half = warp & 1;   /* 0: dims 0..127, 1: dims 128..255 */
+
+    const int r0 = 2 * (int)blockIdx.x;
+    const int r1 = r0 + 1;
+    if (r0 >= a.rows) return;
+    const bool has1       = (r1 < a.rows);
+    const int  r_tok      = (pair == 0) ? r0 : r1;
+    const bool valid_pair = (pair == 0) ? true : has1;
+
+    const int raw0 = __builtin_amdgcn_readfirstlane(a.len[(long)r0 * a.ln_s]);
+    const int raw1 = has1 ? __builtin_amdgcn_readfirstlane(a.len[(long)r1 * a.ln_s]) : 0;
+    const int len0 = min(max(raw0, 0), a.max_sel);
+    const int len1 = min(max(raw1, 0), a.max_sel);
+
+    if (valid_pair) {
+        const uint16_t* const q_base = a.q + (long)r_tok * a.q_r + 128 * half;
+        mqa_stage_q_lds_h128(s_q[warp][0], q_base + (long)c * a.q_h, lane, h);
+        mqa_stage_q_lds_h128(s_q[warp][1], q_base + (long)(16 + c) * a.q_h, lane, h);
+    }
+
+    v8f acc0[8], acc1[8];
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        acc0[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+        acc1[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    }
+    float m_ref0 = -3.0e38f, l_i0 = 0.0f;
+    float m_ref1 = -3.0e38f, l_i1 = 0.0f;
+
+    if (len0 > 0 || len1 > 0) {
+        const int32_t* sl0 = a.slots + (long)r0 * a.sl_r;
+        const int32_t* sl1 = has1 ? (a.slots + (long)r1 * a.sl_r) : sl0;
+
+        int i0 = 0, i1 = 0;
+        int base0 = 0, base1 = 0;
+        int w0 = load_slot_clamped(sl0, a.sl_c, lane, len0);
+        int w1 = has1 ? load_slot_clamped(sl1, a.sl_c, lane, len1) : -2;
+
+        while (i0 < len0 || i1 < len1) {
+            if (i0 - base0 >= 16 && i0 < len0) {
+                base0 = i0;
+                w0 = load_slot_clamped(sl0, a.sl_c, base0 + lane, len0);
+            }
+            if (i1 - base1 >= 16 && i1 < len1) {
+                base1 = i1;
+                w1 = load_slot_clamped(sl1, a.sl_c, base1 + lane, len1);
+            }
+
+            int my_sl = 0;
+            uint32_t mask0 = 0u, mask1 = 0u;
+            const int off0_s = i0 - base0;
+            const int off1_s = i1 - base1;
+            const bool aligned_fast =
+                has1 && off0_s == 0 && off1_s == 0 && (i0 + 16 <= len0) && (i1 + 16 <= len1);
+            if (aligned_fast && __all(lane >= 16 || w0 == w1)) {
+                const int sl_c = __builtin_amdgcn_ds_bpermute(c << 2, w0);
+                const bool ok_c = (sl_c >= 0 && sl_c < a.max_slots);
+                const uint32_t vmask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
+                my_sl = ok_c ? sl_c : 0;
+                mask0 = vmask;
+                mask1 = vmask;
+                i0 += 16;
+                i1 += 16;
+            } else {
+#pragma nounroll
+                for (int k = 0; k < 16; ++k) {
+                    int picked = -1;
+                    bool b0 = false, b1 = false;
+                    if (i0 < len0 && i1 < len1) {
+                        const int off0 = i0 - base0;
+                        const int off1 = i1 - base1;
+                        const int p0 = __builtin_amdgcn_readlane(w0, off0);
+                        const int p1 = __builtin_amdgcn_readlane(w1, off1);
+                        if (p0 == p1) {
+                            picked = p0; b0 = true; b1 = true;
+                            ++i0; ++i1;
+                        } else {
+                            const uint32_t hit1 = (uint32_t)__ballot(
+                                lane > off1 && (base1 + lane) < len1 && w1 == p0);
+                            const uint32_t hit0 = (uint32_t)__ballot(
+                                lane > off0 && (base0 + lane) < len0 && w0 == p1);
+                            const int d1 = hit1 ? (__ffs((int)hit1) - 1 - off1) : 64;
+                            const int d0 = hit0 ? (__ffs((int)hit0) - 1 - off0) : 64;
+                            if ((d1 < 64 && d1 <= d0) || (d1 == 64 && d0 == 64 && i0 > i1)) {
+                                picked = p1; b1 = true; ++i1;
+                            } else {
+                                picked = p0; b0 = true; ++i0;
+                            }
+                        }
+                    } else if (i0 < len0) {
+                        picked = __builtin_amdgcn_readlane(w0, i0 - base0);
+                        b0 = true; ++i0;
+                    } else if (i1 < len1) {
+                        picked = __builtin_amdgcn_readlane(w1, i1 - base1);
+                        b1 = true; ++i1;
+                    }
+                    const bool ok = (picked >= 0 && picked < a.max_slots);
+                    if (c == k) my_sl = ok ? picked : 0;
+                    if (ok && b0) mask0 |= (1u << k);
+                    if (ok && b1) mask1 |= (1u << k);
+                    if (i0 - base0 >= 16 && i0 < len0) {
+                        base0 = i0;
+                        w0 = load_slot_clamped(sl0, a.sl_c, base0 + lane, len0);
+                    }
+                    if (i1 - base1 >= 16 && i1 < len1) {
+                        base1 = i1;
+                        w1 = load_slot_clamped(sl1, a.sl_c, base1 + lane, len1);
+                    }
+                }
+            }
+
+            const uint32_t my_mask =
+                (uint32_t)__builtin_amdgcn_readfirstlane((int)((pair == 0) ? mask0 : mask1));
+            mqa_step_16keys_fp8_h32(a, my_sl, my_mask,
+                                    s_q[warp][0], s_q[warp][1], s_comm.s_qk,
+                                    acc0, acc1, m_ref0, l_i0, m_ref1, l_i1,
+                                    pair, half, lane, c, h);
+        }
+    }
+
+    mqa_store_out_h32(a, acc0, l_i0, acc1, l_i1,
+                      &s_q[warp][0][0][0][0], s_comm.s_amax,
+                      r_tok, valid_pair, pair, half, lane, c, h);
+}
+
 bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
     if (!t || t->dtype != RAD_BF16 || t->shape[0] < rows) return false;
     if (t->rank == 3) {
@@ -636,7 +1064,8 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     if (q->dtype != RAD_BF16 || out->dtype != RAD_BF16 || kv->dtype != RAD_U8 ||
         slots->dtype != RAD_I32 || len->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
-    if (M < 1 || M > 65535 || (heads != 4 && heads != 8 && heads != 16) || D != kD || bs != kBs)
+    if (M < 1 || M > 65535 ||
+        (heads != 4 && heads != 8 && heads != 16 && heads != 32) || D != kD || bs != kBs)
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
@@ -730,6 +1159,9 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         const long quads = (M + 3) / 4;
         const dim3 grid((unsigned)((quads + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);
+    } else if (heads == 32) {
+        const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
+        hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
     } else {
         const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);

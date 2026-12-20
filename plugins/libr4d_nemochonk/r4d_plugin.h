@@ -113,10 +113,13 @@ void r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_fini(void* inst);
 int  r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_router_sigmoid_gemm_topk_scatter(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-int  r4d_rad_nemo_gdp_update_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
-void r4d_rad_nemo_gdp_update_fini(void* inst);
-int  r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
-int  r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     r4d_rad_nemo_gdp_update_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
+void    r4d_rad_nemo_gdp_update_fini(void* inst);
+int     r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s);
+int     r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     r4d_rad_nemo_gdp_chunk(const RadArgs* a, RadStream s);
+int64_t r4d_rad_nemo_gdp_chunk_scratch(const RadArgs* a);
+int     r4d_shape_nemo_gdp_chunk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Chained LayerNorm (SDSA indexer) and MTP shortlist ID remap. */
 int  r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s);
@@ -243,6 +246,12 @@ int r4d_shape_nemo_sdsa_tp_o_exchange_i8g(const RadParam* p, int n_p, int operan
                                           RadOpdDesc* out);
 int r4d_shape_nemo_mtp_join_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                RadOpdDesc* out);
+int r4d_shape_nemo_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                            RadOpdDesc* out);
+
+/* TP4 fused ar_rmsnorm_had_quant_i8g (wire=0 exact / wire=6 WHT6, n=1536, overlap=0/1). */
+int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadStream s);
 
 #ifdef __cplusplus
 }
