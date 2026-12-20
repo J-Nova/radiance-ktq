@@ -5,24 +5,22 @@
 #   - Same hybrid KTQ-v1 + native MXFP4 weights, g128 trunk, and 98K 2-bit MTP shortlist as tp2-1m.yaml.
 #   - Switches TP2 all-reduce wire from lossless exact to 6-bit WHT (tp-wire: wht6) for +7-8% faster
 #     prompt processing while keeping full 1,048,576 context in all-VRAM at max-num-batched-tokens: 4096.
-#   - Requires official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.0+
+#   - Requires official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.2+
 #   - Pass -e KTQI_MOE_H_A8=1 (or YAML plugin-options moe-h-a8: on).
-#   - Use examples/nemochonk-nano-tp2-1m.yaml if you want lossless tp-wire: exact.
+#   - Optional max-prefill toggle: pass -e RADIANCE_NEMO_PREFILL_OVERLAP=1 (+457 tok/s prefill via
+#     lane-1 AR/FFN overlap; trades ~0.15-0.25 ms/step on decode when enabled).
+#   - Use examples/nemochonk-nano-tp2-1m.yaml if you want lossless tp-wire: exact and balanced c=8 defaults.
 #   - Non-P2P rigs (no direct PCIe peer access): set p2p: off (host-mailbox AR twins select automatically).
 #
-# Verified live on 2x R9700 (31.86 GiB/card, stock voltage 0 mV, Radiance v2.11.0 + ktq-2.11.0-r0.7.0,
+# Verified live on 2x R9700 (31.86 GiB/card, stock voltage 0 mV, Radiance v2.11.0 + ktq-2.11.0-r0.7.2,
 # BetterBench 26.12.2.2, cold prefix cache, temp=1.0, 20 passes/cat, tp-wire=wht6, KTQI_MOE_H_A8=1):
-#   At 230 W:
-#     - Combined b=1 decode: 246.0 tok/s (JSON 288.3, File Edit 278.7, Math 275.1, Summ 267.6, Code 248.4)
-#     - Update p50 / p99: 10.2 ms / 11.8 ms, TTFT p50: 45 ms
-#     - Concurrency c=1..8 (48/48 OK): c=1 230.7 (253.1 per-req) | c=2 366.7 | c=4 517.3 | c=8 689.1 tok/s (103.4 per-req)
-#     - BetterBench cold-cache prefill: 9,902 (2K) / 11,061 (8K) / 11,081 (16K) / 11,023 (32K) / 10,822 (64K) tok/s
-#     - Standardized ladder (230 W, wht6): 10,365 (2K) / 11,382 (4K) / 11,509 (8K) / 11,302 (16K) / 11,123 (32K) / 10,798 (64K) / 10,200 (128K) tok/s
-#   At 300 W (stock voltage 0 mV):
-#     - Combined b=1 decode: 246.8 tok/s (JSON 295.3, File Edit 284.0, Math 276.7, Summ 261.3, Code 250.0)
-#     - Update p50 / p99: 10.0 ms / 11.6 ms, TTFT p50: 44 ms
-#     - Concurrency c=1..8 (48/48 OK): c=1 241.1 (265.0 per-req) | c=2 368.8 | c=4 534.5 | c=8 713.1 tok/s (109.1 per-req)
-#     - BetterBench cold-cache prefill: 10,662 (2K) / 11,925 (8K) / 11,974 (16K) / 11,942 (32K) / 11,746 (64K) tok/s
+#   At 300 W (stock voltage 0 mV, pure OOT on unmodified v2.11.0):
+#     - Combined b=1 decode: 250.4 tok/s (JSON 290.6, Math 282.3, File Edit 280.2, Summ 278.1, Code 252.2)
+#     - Update p50 / p99: 10.0 ms / 11.9 ms, TTFT p50: 42 ms, Concurrency c=8: 720.8 tok/s (48/48 OK)
+#     - Standardized prefill ladder (with RADIANCE_NEMO_PREFILL_OVERLAP=1):
+#       11,427 (2K) / 13,300 (4K) / 13,605 (8K) / 13,410 (16K) / 13,181 (32K) / 12,857 (64K) / 12,277 (128K) tok/s
+#   At 230 W (r0.7.0 baseline reference):
+#     - Combined b=1 decode: 246.0 tok/s, Concurrency c=8: 689.1 tok/s (103.4 per-req), 64K prefill: 10,822 tok/s
 
 server:
   host: "127.0.0.1"
@@ -46,9 +44,9 @@ models:
     draft-coupling: on
     draft-verify: traversal
     draft-depth: adaptive
-    draft-depth-max: 3
+    draft-depth-max: 4
     draft-depth-min: 1
-    draft-depth-stop: 0.45
+    draft-depth-stop: 0.30
     draft-depth-load: on
     draft-suffix: on
     draft-suffix-max: 5

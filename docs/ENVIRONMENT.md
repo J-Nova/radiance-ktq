@@ -41,6 +41,7 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks (legacy alias: `EXL3I_MOE_FORM`). |
 | `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider `rw=64` row tiles for prefill INT8 MoE units (`0` disables). Prefer YAML `plugin-options: moe-i8-wide-mult:`. |
 | `KTQI_MOE_BM128_MULT` | `64` (when `i8_wide=1`) | `0..1024` | Tuning | Enable `rw=128` (`BM=128`) prefill INT8 tiles for `down`/`down_gather` when `K >= 1024` and `T >= mult * n_expert` (`0` disables). |
+| `KTQI_MOE_UP_RW` | `64` | `64`, `96`, `128` | Tuning | Override MoE prefill `up` row tile height in `plugins/ktqi/moe.c` (`64` default). |
 | `KTQI_MOE_SHARED_SUH` | `1` | `0`, `1` | Tuning | Auto-detect layer-shared `suh == suh1` across routed experts on INT8 prefill (`0` disables). |
 | `KTQI_MOE_H_A8` | `0` | `0`, `1` | Debug / Test | Experimental opt-in: fuse compact `a8g128` quantization into `gate_up`/`up` `h_rot=1` epilogue so `down`/`down_gather` skips `moe_prep` in `AUTO`/`I8` modes. Prefer YAML `plugin-options: moe-h-a8:`. |
 | `KTQI_MOE_KSN` | unset (auto) | `0`, `1`, `2`, `4`, `8` | Tuning | Force MoE decode K-split slice count (`0` or `1` disables K-split). Prefer YAML `plugin-options: moe-ksn:`. |
@@ -128,6 +129,7 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `RADIANCE_NEMO_MOE_PASS_ROWS` | `4096` | integer | Tuning | Cap routed MoE prefill pass rows per chunk in `nemochonk_ktq.cpp`. |
+| `RADIANCE_NEMO_PREFILL_OVERLAP` | `0` | `0`, `1` | Supported | Opt-in lane-1 prefill overlap of wide-residual/latent ARs with shared FFN (`+457 tok/s` prefill on TP2 `wht6`; trades `~0.15-0.25 ms/step` on decode when enabled). |
 | `RADIANCE_NEMO_MXFP4_DECODE`, `RADIANCE_NEMO_MXFP4_PF_FUSED_UP`, `RADIANCE_NEMO_MXFP4_ZSKIP`, `RADIANCE_NEMO_MXFP4_WGS`, `RADIANCE_NEMO_MX_MAX_ACT`, `RADIANCE_NEMO_MX_MAX_SLOTS` | auto | `0`, `1`, int | Tuning | Control MXFP4 decode fast path, ReLU^2 zero-skip (`zskip`), workgroup count, fused prefill `up`, active-row WMMA cutoff, and routed slot cap (`1024` default for `c=8`, `rad_block_moe_q_ktq.h`, `libr4d_nemochonk`). |
 | `RADIANCE_NEMO_GDP_FUSED22`, `RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS`, `RADIANCE_NEMO_GDP_FUSE_REPLAY`, `RADIANCE_NEMO_ROUTER_W128` | auto | `0`, `1`, int | Tuning | Toggle fused 22-operand GDP update (plus sequence threshold), replay fusion, and `w128` sigmoid router (`rad_block_gdp.h`, `libr4d_nemochonk`). |
 | `RADIANCE_NEMO_SDSA_DENSE_BYPASS`, `RADIANCE_NEMO_SDSA_FUSED`, `RADIANCE_NEMO_FUSE_SDSA_PREP`, `RADIANCE_NEMO_SDSA_FUSED_OQ`, `RADIANCE_NEMO_SDSA_STOCK_PF`, `RADIANCE_NEMO_SDSA_L3_MB`, `RADIANCE_NEMO_SDSA_ROW_SHARD` | auto | `0`, `1`, int | Tuning | Toggle SDSA sparse-attention fusions, dense bypass, fused `o_q` quantizer, opt-in stock `v2.11.0` prefill MQA, 64 MiB MALL score slicing (`L3_MB`), and TP2 SDSA row sharding (`rad_block_sdsa.h`). |

@@ -46,6 +46,16 @@ else()
 endif()
 
 if(KTQ_BUILD_TESTS)
+  add_library(libr4d_hy4flash_schema_probe MODULE
+    tests/libr4d_hy4flash_schema_probe.cpp
+    r4d_rows.cpp
+    r4d_shapes.cpp
+    r4d_fuse.cpp
+  )
+  set_target_properties(libr4d_hy4flash_schema_probe PROPERTIES PREFIX "")
+  target_include_directories(libr4d_hy4flash_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(libr4d_hy4flash_schema_probe PRIVATE radiance::abi)
+
   add_executable(libr4d_hy4flash_host_test
     tests/libr4d_hy4flash_host_test.cpp
     r4d_rows.cpp
