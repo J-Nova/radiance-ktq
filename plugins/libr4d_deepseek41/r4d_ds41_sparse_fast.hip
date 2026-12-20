@@ -620,33 +620,37 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     const long long kslots = rad_kvf_bytes(kf, Dm);
     for (int i = 0; i < 7; ++i)
         if (!a->t[i].data) return R4D_NO(RAD_E_INVAL);
+    long long q_rows = 0;
+    const long long q_ld = r4d_rows_pitch(&q, H * Dm, &q_rows);
     if (kslots < 1 || (kslots % ratio) != 0 || !std::isfinite(wscale) ||
-        q.rank != 2 || q.shape[0] < 1 || q.shape[1] != H * Dm ||
-        w.rank != 2 || w.shape[0] != q.shape[0] || w.shape[1] != H ||
-        kc.rank != 4 || kc.shape[1] != 1 || kc.shape[3] * ratio != kslots || (kc.shape[2] % ratio) != 0 ||
-        !r4d_contig(&kc) || bt.rank != 2 || r4d_numel(&pos) < q.shape[0] || r4d_numel(&cu) < 2 ||
+        q_ld < H * Dm || q_rows < 1 ||
+        w.rank != 2 || w.shape[0] != q_rows || w.shape[1] != H ||
+        kc.rank != 4 || kc.shape[0] < 1 || kc.shape[1] != 1 || kc.shape[2] < ratio ||
+        kc.shape[3] * ratio != kslots || (kc.shape[2] % ratio) != 0 ||
+        !r4d_contig(&kc) || bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 ||
+        r4d_numel(&pos) < q_rows || r4d_numel(&cu) < 2 ||
         sc.rank != 2 || sc.shape[0] < 1 || sc.shape[0] > 48 ||
-        (part < 0 && sc.shape[0] != q.shape[0]) || sc.shape[1] < 1)
+        (part < 0 && sc.shape[0] != q_rows) || sc.shape[1] < 1)
         return R4D_NO(RAD_E_SHAPE);
     if (q.dtype != RAD_BF16 || w.dtype != RAD_BF16 || kc.dtype != RAD_F8E4M3 ||
         bt.dtype != RAD_I32 || pos.dtype != RAD_I32 || cu.dtype != RAD_I32 || sc.dtype != RAD_F32)
         return R4D_NO(RAD_E_DTYPE);
 
     const long ps = sp_lin_stride(pos), cs = sp_lin_stride(cu);
-    if (ps < 0 || cs < 0 || q.stride[1] != 1 || (q.stride[0] & 1) || !r4d_aligned(q.data, 4) ||
+    if (ps < 0 || cs < 0 || (q_ld & 1) || !r4d_aligned(q.data, 4) ||
         !r4d_aligned(kc.data, 16) || sc.shape[1] > INT_MAX / 2 || r4d_numel(&cu) - 1 > INT_MAX ||
         bt.shape[1] > INT_MAX)
         return R4D_NO(RAD_E_SHAPE);
 
     const long row0 = part > 0 ? (long)part * (long)sc.shape[0] : 0;
-    const long Mv = row0 < (long)q.shape[0]
-                        ? ((long)q.shape[0] - row0 < (long)sc.shape[0] ? (long)q.shape[0] - row0
-                                                                       : (long)sc.shape[0])
+    const long Mv = row0 < (long)q_rows
+                        ? ((long)q_rows - row0 < (long)sc.shape[0] ? (long)q_rows - row0
+                                                                   : (long)sc.shape[0])
                         : 0;
     const long r0 = Mv > 0 ? row0 : 0;
 
     SpScoreArgs s{};
-    s.q      = (const uint16_t*)q.data + r0 * (long)q.stride[0];
+    s.q      = (const uint16_t*)q.data + r0 * (long)q_ld;
     s.w      = (const uint16_t*)w.data + r0 * (long)w.stride[0];
     s.kc     = (const unsigned char*)kc.data;
     s.bt     = (const int*)bt.data;
@@ -654,7 +658,7 @@ extern "C" int r4d_rad_ds41_index_score_fp8(const RadArgs* a, RadStream stream) 
     s.cu     = (const int*)cu.data;
     s.sc     = (float*)sc.data;
     s.row0   = row0;
-    s.qr     = (long)q.stride[0];
+    s.qr     = (long)q_ld;
     s.wr     = (long)w.stride[0];
     s.wc     = (long)w.stride[1];
     s.btr    = (long)bt.stride[0];

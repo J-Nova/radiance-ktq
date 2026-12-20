@@ -555,16 +555,17 @@ extern "C" int r4d_rad_ds41_router_scored_topk_scatter(const RadArgs* a, RadStre
 
     if (ne < 1 || ne > (long)kRsMaxExpert || k < 1 || k > 32 || k > ne ||
         !std::isfinite(factor) || factor <= 0.0f ||
-        lg->rank != 2 || lg->shape[0] < 1 || lg->shape[1] != ne ||
-        bias->rank != 1 || bias->shape[0] != ne ||
-        ids->rank != 2 || w->rank != 2 ||
-        ids->shape[0] != lg->shape[0] || w->shape[0] != lg->shape[0] ||
-        ids->shape[1] != k || w->shape[1] != k ||
-        lg->stride[1] != 1 || ids->stride[1] != 1 || w->stride[1] != 1 ||
-        lg->stride[0] < ne || ids->stride[0] < k || w->stride[0] < k || bias->stride[0] < 1)
+        bias->rank != 1 || bias->shape[0] != ne || bias->stride[0] < 1)
         return R4D_NO(RAD_E_SHAPE);
 
-    const long m = (long)lg->shape[0], T = m * k;
+    long long m_lg = 0, m_ids = 0, m_w = 0;
+    const long long lg_ld  = r4d_rows_pitch(lg, ne, &m_lg);
+    const long long ids_ld = r4d_rows_pitch(ids, k, &m_ids);
+    const long long w_ld   = r4d_rows_pitch(w, k, &m_w);
+    if (lg_ld < ne || ids_ld < k || w_ld < k || m_lg < 1 || m_ids != m_lg || m_w != m_lg)
+        return R4D_NO(RAD_E_SHAPE);
+
+    const long m = (long)m_lg, T = m * k;
     if (T > (long)kRsScatterSmall || nl < 1 || nl > ne || base < 0 || base + nl > ne ||
         !r4d_contig(sorted) || !r4d_contig(off) || !r4d_contig(cnt) ||
         r4d_numel(sorted) < T || r4d_numel(off) < nl + 1 || r4d_numel(cnt) < nl ||
@@ -583,11 +584,11 @@ extern "C" int r4d_rad_ds41_router_scored_topk_scatter(const RadArgs* a, RadStre
     const int nw = m <= 8 ? 8 : (m <= 16 ? 16 : 32);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(m);
 
-    if (lg->stride[0] > 65535 || bias->stride[0] > 65535 || ids->stride[0] > 65535 ||
-        w->stride[0] > 65535 || gp > 65535)
+    if (lg_ld > 65535 || bias->stride[0] > 65535 || ids_ld > 65535 ||
+        w_ld > 65535 || gp > 65535)
         return R4D_NO(RAD_E_SHAPE);
-    const uint32_t lp_bp     = ((uint32_t)lg->stride[0] << 16) | (uint32_t)bias->stride[0];
-    const uint32_t ip_wp     = ((uint32_t)ids->stride[0] << 16) | (uint32_t)w->stride[0];
+    const uint32_t lp_bp     = ((uint32_t)lg_ld << 16) | (uint32_t)bias->stride[0];
+    const uint32_t ip_wp     = ((uint32_t)ids_ld << 16) | (uint32_t)w_ld;
     const uint32_t gp_base   = ((uint32_t)gp << 16) | (uint32_t)base;
     const uint32_t m_ne      = ((uint32_t)m << 16) | (uint32_t)ne;
     const uint32_t nl_k_norm = ((uint32_t)nl << 16) | ((uint32_t)k << 1) | (uint32_t)norm;

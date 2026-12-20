@@ -264,17 +264,18 @@ extern "C" int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream stream) 
     else if (!std::strcmp(ss, "f32") && fmt == kPfFp8) sc = kPfScaleF32;
     else return R4D_NO(RAD_E_UNSUPPORTED);
 
-    if (nh < 1 || hd < 2 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd ||
-        (inv != 0 && inv != 1) || nh * hd > INT_MAX)
+    if (nh < 1 || hd < 2 || (hd & 1) || rot < 2 || (rot & 1) || off < 0 || (off & 1) ||
+        off + rot > hd || (inv != 0 && inv != 1) || nh * hd > INT_MAX)
         return R4D_NO(RAD_E_SHAPE);
     const long n = nh * hd;
     if ((n % 32) != 0) return R4D_NO(RAD_E_SHAPE);
     if (tx->dtype != RAD_BF16 || tcs->dtype != RAD_F32 || tpos->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[1] != n || tx->stride[1] != 1 ||
-        tx->stride[0] < n || tcs->rank != 2 || tcs->shape[1] != rot)
+    long long M_rows = 0;
+    const long long x_ld = r4d_rows_pitch(tx, n, &M_rows);
+    if (x_ld < n || M_rows < 1 || tcs->rank != 2 || tcs->shape[1] != rot)
         return R4D_NO(RAD_E_SHAPE);
-    const long M = (long)tx->shape[0];
+    const long M = (long)M_rows;
     long ps = 0;
     if (r4d_numel(tpos) < M || !pf_lin_step(*tpos, &ps)) return R4D_NO(RAD_E_SHAPE);
 
@@ -291,7 +292,7 @@ extern "C" int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream stream) 
     r.sign = inv ? -1.0f : 1.0f;
 
     uint16_t* xd = (uint16_t*)tx->data;
-    const long xp = (long)tx->stride[0];
+    const long xp = (long)x_ld;
 
     /* Prefill-only row (M >= 64): always emit plain unchained kernels so spinning blocks cannot
      * starve wide predecessors on gfx12xx (rad_kernel_chain returns 0 for this row). */

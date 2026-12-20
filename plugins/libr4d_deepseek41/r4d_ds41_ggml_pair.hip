@@ -208,7 +208,9 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
      * [N, w_rb] (matching stock libr4d/r4d_ds41_ggml.hip); rows are always packed at w_rb bytes. */
     if (twa->rank != 2 || twb->rank != 2 ||
         twa->shape[0] != N || (twa->shape[1] != w_rb && twa->shape[1] != K) ||
-        twb->shape[0] != N2 || (twb->shape[1] != w_rb && twb->shape[1] != K))
+        twb->shape[0] != N2 || (twb->shape[1] != w_rb && twb->shape[1] != K) ||
+        twa->stride[1] != 1 || twb->stride[1] != 1 ||
+        twa->stride[0] != twa->shape[1] || twb->stride[0] != twb->shape[1])
         return R4D_NO(RAD_E_SHAPE);
     if (((uintptr_t)twa->data & 3u) || ((uintptr_t)twb->data & 3u) ||
         ((uintptr_t)tx->data & 3u) || (x_ld & 1))

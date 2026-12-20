@@ -4,7 +4,7 @@ Out-of-tree RDNA 4 (`gfx1201`) kernel library (`libr4d_deepseek41.so`) for DeepS
 
 Place `libr4d_deepseek41` ahead of stock `libr4d` in `server.kernels:` (see [`examples/deepseek-v4.1-flash-tp8.yaml`](../../examples/deepseek-v4.1-flash-tp8.yaml)). All decode/verify and collective rows declare `rad_kernel_chain(i) == 2` and run both plain (`chain=0`) and chained (`r4dchain`, `chain=1`) forms with `s_dcache_inv` acquire; prefill-only rows stay plain (`rad_kernel_chain(i) == 0`).
 
-## Implemented Operations (13 Schemas, 23 Kernel Rows)
+## Implemented Operations (13 Schemas, 25 Kernel Rows)
 
 | Category | Ops | Summary |
 | :--- | :--- | :--- |

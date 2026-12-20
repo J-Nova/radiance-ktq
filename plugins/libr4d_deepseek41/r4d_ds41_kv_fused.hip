@@ -317,13 +317,15 @@ extern "C" int r4d_rad_ds41_rmsnorm_rope_rt_kv_store(const RadArgs* a, RadStream
         tkv->dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
 
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 65535 || tx->shape[1] != n ||
-        tx->stride[1] != 1 || tx->stride[0] < n || !r4d_contig(tw) || r4d_numel(tw) < n ||
+    long long M_rows = 0;
+    const long long x_ld = r4d_rows_pitch(tx, n, &M_rows);
+    if (x_ld < n || x_ld > UINT32_MAX || M_rows < 1 || M_rows > 65535 ||
+        !r4d_contig(tw) || r4d_numel(tw) < n ||
         tcs->rank != 2 || tcs->shape[1] != rot || tkv->rank != 4 || !r4d_contig(tkv) ||
         tkv->shape[1] != 1 || tkv->shape[2] != bs || tkv->shape[3] != n)
         return R4D_NO(RAD_E_SHAPE);
 
-    const long M = (long)tx->shape[0];
+    const long M = (long)M_rows;
     long ps = 0, ss_st = 0;
     if (r4d_numel(tpos) < M || !kv_lin_step(*tpos, &ps) ||
         r4d_numel(tsl) < M || !kv_lin_step(*tsl, &ss_st))
@@ -353,7 +355,7 @@ extern "C" int r4d_rad_ds41_rmsnorm_rope_rt_kv_store(const RadArgs* a, RadStream
 #define DS41_KVF_GO(WF, T)                                                                         \
     return R4D_CH_EMIT(chain, stream, (norm_rope_rt_store_kernel<WF, T, CH>),                      \
                        dim3(r4d_cliff_rows((uint32_t)M, 1u, (T) / kKvWave)), dim3(T), lds_bytes,   \
-                       (const uint16_t*)tx->data, (uint32_t)tx->stride[0], tw->data,               \
+                       (const uint16_t*)tx->data, (uint32_t)x_ld, tw->data,                        \
                        (const int32_t*)tsl->data, ss_st, (uint16_t*)tkv->data,                     \
                        (long)tkv->shape[0], (int)bs, (uint32_t)n, eps, wadd, mult, (uint32_t)M,    \
                        r, (int)block, fmt, sc)

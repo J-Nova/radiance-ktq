@@ -300,10 +300,15 @@ static const RadConstraint cGemmGgmlPairQ8[] = {
     C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
 };
 
-static const RadConstraint cNormRopeRtKvStore[] = {
+static const RadConstraint cNormRopeRtKvStoreFp8[] = {
     C_GE("M", 1), C_LE("M", 48), C_GE("n", 32), C_LE("n", 16384),
-    C_IN("mode", "gptj neox"), C_IN("format", "fp8_e4m3 fp4_e2m1"),
-    C_IN("scale", "ue8m0 e4m3 f32"), C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+    C_IN("mode", "gptj neox"), C_IN("format", "fp8_e4m3"),
+    C_IN("scale", "ue8m0 f32"), C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cNormRopeRtKvStoreFp4[] = {
+    C_GE("M", 1), C_LE("M", 48), C_GE("n", 32), C_LE("n", 16384),
+    C_IN("mode", "gptj neox"), C_IN("format", "fp4_e2m1"),
+    C_IN("scale", "ue8m0 e4m3"), C_IN("dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
 
 static const RadConstraint cIndexScoreFp8[] = {
@@ -334,9 +339,14 @@ static const RadConstraint cSwigluClampedQuant[] = {
     C_EQ("group", 128), C_IN("dtype", "bf16"),
 };
 
-static const RadConstraint cRopeRtPrefill[] = {
+static const RadConstraint cRopeRtPrefillFp8[] = {
     C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
-    C_IN("format", "fp8_e4m3 fp4_e2m1"), C_IN("scale", "ue8m0 e4m3 f32"),
+    C_IN("format", "fp8_e4m3"), C_IN("scale", "ue8m0 f32"),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRopeRtPrefillFp4[] = {
+    C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
+    C_IN("format", "fp4_e2m1"), C_IN("scale", "ue8m0 e4m3"),
     C_IN("dtype", "bf16"),
 };
 
@@ -452,11 +462,19 @@ static const RadKernelInfo kRows[] = {
       nullptr, r4d_ds41_ggml_pair_layout, r4d_ds41_ggml_pair_relayout,
       r4d_shape_ds41_gemm_nt_ggml_pair, r4d_ds41_ggml_pair_unrelayout, nullptr, 0 },
 
-    /* 16: Chained rmsnorm_rope_roundtrip_kv_store. */
+    /* 16-17: Chained rmsnorm_rope_roundtrip_kv_store (valid FP8 and FP4 format-scale pairs). */
     { "ds41_rmsnorm_rope_rt_kv_store", "rmsnorm_rope_roundtrip_kv_store", "attn",
-      "chained rmsnorm + RoPE + FP8/FP4 roundtrip + paged BF16 kv_store",
-      "M<=48, n<=16384, gptj/neox, bf16 kv cache", "bit-exact with norm_rope_rt + kv_store",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cNormRopeRtKvStore), NOTUNE,
+      "chained rmsnorm + RoPE + FP8 roundtrip + paged BF16 kv_store",
+      "M<=48, n<=16384, gptj/neox, fp8_e4m3 (ue8m0/f32), bf16 kv cache",
+      "bit-exact with norm_rope_rt + kv_store",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cNormRopeRtKvStoreFp8), NOTUNE,
+      nullptr, nullptr, r4d_rad_ds41_rmsnorm_rope_rt_kv_store,
+      nullptr, nullptr, nullptr, r4d_shape_ds41_rmsnorm_rope_rt_kv_store, nullptr, nullptr, 0 },
+    { "ds41_rmsnorm_rope_rt_kv_store_fp4", "rmsnorm_rope_roundtrip_kv_store", "attn",
+      "chained rmsnorm + RoPE + FP4 roundtrip + paged BF16 kv_store",
+      "M<=48, n<=16384, gptj/neox, fp4_e2m1 (ue8m0/e4m3), bf16 kv cache",
+      "bit-exact with norm_rope_rt + kv_store",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cNormRopeRtKvStoreFp4), NOTUNE,
       nullptr, nullptr, r4d_rad_ds41_rmsnorm_rope_rt_kv_store,
       nullptr, nullptr, nullptr, r4d_shape_ds41_rmsnorm_rope_rt_kv_store, nullptr, nullptr, 0 },
 
@@ -500,18 +518,26 @@ static const RadKernelInfo kRows[] = {
       nullptr, nullptr, r4d_rad_ds41_swiglu_clamped_quant_fp8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_swiglu_clamped_quant_fp8, nullptr, nullptr, 0 },
 
-    /* 22: Vectorized prefill rope_rows_roundtrip. */
+    /* 23-24: Vectorized prefill rope_rows_roundtrip (valid FP8 and FP4 format-scale pairs). */
     { "ds41_rope_rt_prefill", "rope_rows_roundtrip", "attn",
-      "vectorized uint4 prefill GPT-J RoPE + block-32 roundtrip",
-      "M>=64, block=32, gptj, bf16", "bit-exact with stock rope_rows_roundtrip",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefill), NOTUNE,
+      "vectorized uint4 prefill GPT-J RoPE + block-32 FP8 roundtrip",
+      "M>=64, block=32, gptj, fp8_e4m3 (ue8m0/f32), bf16",
+      "bit-exact with stock rope_rows_roundtrip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefillFp8), NOTUNE,
+      nullptr, nullptr, r4d_rad_ds41_rope_rt_prefill,
+      nullptr, nullptr, nullptr, r4d_shape_ds41_rope_rt, nullptr, nullptr, 0 },
+    { "ds41_rope_rt_prefill_fp4", "rope_rows_roundtrip", "attn",
+      "vectorized uint4 prefill GPT-J RoPE + block-32 FP4 roundtrip",
+      "M>=64, block=32, gptj, fp4_e2m1 (ue8m0/e4m3), bf16",
+      "bit-exact with stock rope_rows_roundtrip",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefillFp4), NOTUNE,
       nullptr, nullptr, r4d_rad_ds41_rope_rt_prefill,
       nullptr, nullptr, nullptr, r4d_shape_ds41_rope_rt, nullptr, nullptr, 0 },
 };
 
 static const int kNumRows = (int)(sizeof(kRows) / sizeof(kRows[0]));
 static const int kNumCollectiveRows = 14; /* rows 0..13 are 8-rank collectives */
-static const int kNumChainedRows    = 22; /* row 22 is prefill-only (M >= 64), stays plain */
+static const int kNumChainedRows    = 23; /* rows 23..24 are prefill-only (M >= 64), stay plain */
 
 const void** r4d_dispatch_log = nullptr;
 int          r4d_dispatch_cap = 0;

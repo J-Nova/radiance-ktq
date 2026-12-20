@@ -1653,22 +1653,32 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
         (tw->dtype != RAD_F32 && tw->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
 
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 64 || tx->shape[1] != n ||
-        !r4d_contig(tx) || !r4d_aligned(tx->data, 16) || to->data == th->data ||
-        th->rank != 2 || th->shape[0] < tx->shape[0] || th->shape[1] != hc * n || th->stride[1] != 1 ||
-        tpo->rank != 2 || tpo->shape[0] < tx->shape[0] || tpo->shape[1] != hc || tpo->stride[1] != 1 ||
-        tcb->rank != 2 || tcb->shape[0] < tx->shape[0] || tcb->shape[1] != hc * hc || tcb->stride[1] != 1 ||
-        to->rank != 2 || to->shape[0] < tx->shape[0] || to->shape[1] != hc * n || to->stride[1] != 1 ||
-        tpre->rank != 2 || tpre->shape[0] < tx->shape[0] || tpre->shape[1] != hc ||
-        txc->rank != 2 || txc->shape[0] < tx->shape[0] || txc->shape[1] != n || txc->stride[1] != 1 ||
-        !r4d_contig(tw) || r4d_numel(tw) < n)
+    const long long x_nel = r4d_numel(tx);
+    if (!r4d_contig(tx) || !r4d_aligned(tx->data, 16) || x_nel <= 0 || (x_nel % n) != 0 ||
+        x_nel / n > 64 || to->data == th->data || !r4d_contig(tw) || r4d_numel(tw) < n)
+        return R4D_NO(RAD_E_SHAPE);
+    const int M = (int)(x_nel / n);
+
+    long long Mh = 0, Mpo = 0, Mcb = 0, Mo = 0, Mpre = 0, Mxc = 0, My = 0;
+    const long long h_ld   = r4d_rows_pitch(th, hc * n, &Mh);
+    const long long po_ld  = r4d_rows_pitch(tpo, hc, &Mpo);
+    const long long cb_ld  = r4d_rows_pitch(tcb, hc * hc, &Mcb);
+    const long long o_ld   = r4d_rows_pitch(to, hc * n, &Mo);
+    const long long xc_ld  = r4d_rows_pitch(txc, n, &Mxc);
+    const long long y_ld   = r4d_rows_pitch(ty, n, &My);
+    long long pre_ld = -1, pre_st = 1;
+    if (tpre->rank == 2 && tpre->shape[0] >= M && tpre->shape[1] == hc) {
+        Mpre = tpre->shape[0];
+        pre_ld = tpre->stride[0];
+        pre_st = tpre->stride[1];
+    } else {
+        pre_ld = r4d_rows_pitch(tpre, hc, &Mpre);
+    }
+    if (h_ld < hc * n || Mh < M || po_ld < hc || Mpo < M || cb_ld < hc * hc || Mcb < M ||
+        o_ld < hc * n || Mo < M || pre_ld < 0 || pre_st < 0 || Mpre < M ||
+        xc_ld < n || Mxc < M || y_ld < n || My < M)
         return R4D_NO(RAD_E_SHAPE);
 
-    long long My = 0;
-    const long long y_ld = r4d_rows_pitch(ty, n, &My);
-    if (y_ld < 0 || My < tx->shape[0]) return R4D_NO(RAD_E_SHAPE);
-
-    const int M = (int)tx->shape[0];
     const long n16 = ((long)M * n) >> 3;
     if (n16 > in->slot16) return R4D_NO(RAD_E_SCRATCH);
 
@@ -1679,11 +1689,11 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain((long long)M * (long long)n);
     const uint32_t ar_ctrl = ds41_pack_ar_ctrl((int)hc, in->rank, drain, 0, 1);
-    if (tpo->stride[0] > 65535 || tcb->stride[0] > 65535 ||
-        tpre->stride[0] > 65535 || tpre->stride[1] > 65535)
+    if (h_ld > INT_MAX || o_ld > INT_MAX || xc_ld > UINT32_MAX || y_ld > UINT32_MAX ||
+        po_ld > 65535 || cb_ld > 65535 || pre_ld > 65535 || pre_st > 65535)
         return R4D_NO(RAD_E_STRIDE);
-    const uint32_t pcn_st0 = ds41_pack_u16x2((int)tpo->stride[0], (int)tcb->stride[0]);
-    const uint32_t pcn_st1 = ds41_pack_u16x2((int)tpre->stride[0], (int)tpre->stride[1]);
+    const uint32_t pcn_st0 = ds41_pack_u16x2((int)po_ld, (int)cb_ld);
+    const uint32_t pcn_st1 = ds41_pack_u16x2((int)pre_ld, (int)pre_st);
     const int tail_min = ds41_ar8_tail_min(a);
     const long sh_max = (n16 + kWs - 1) / kWs;
     const long early = in->host ? 0L : ds41_link_gate(a);
@@ -1711,10 +1721,10 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
         const int rc = R4D_CH_EMIT(                                                                \
             chain, stream, (ds41_ar8_mhc_pcn_tail_kernel<WF, HM, CH>),                             \
             grid, dim3(1024), 0,                                                                   \
-            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)h_ld,                             \
             (const float*)tpo->data, (const float*)tcb->data,                                      \
-            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
-            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)to->data, (int)o_ld, (const float*)tpre->data,                              \
+            (uint16_t*)txc->data, (uint32_t)xc_ld, tw->data,                                       \
             (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
             (const int4*)(uintptr_t)in->my_scratch,                                                \
             (unsigned int*)(uintptr_t)in->my_flags,                                                \
@@ -1744,10 +1754,10 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
         const int rc = R4D_CH_EMIT(                                                                \
             chain, stream, (ds41_ar8_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),                       \
             dim3((unsigned)nb), dim3(1024), lds_bytes,                                             \
-            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)h_ld,                             \
             (const float*)tpo->data, (const float*)tcb->data,                                      \
-            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
-            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)to->data, (int)o_ld, (const float*)tpre->data,                              \
+            (uint16_t*)txc->data, (uint32_t)xc_ld, tw->data,                                       \
             (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
             (const int4*)(uintptr_t)in->my_scratch,                                                \
             (unsigned int*)(uintptr_t)in->my_flags,                                                \
@@ -1810,10 +1820,11 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
         (tsh && (tsh->dtype != RAD_BF16 || (tsg->dtype != RAD_BF16 && tsg->dtype != RAD_F32))))
         return R4D_NO(RAD_E_DTYPE);
 
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 64 || tx->shape[1] != n ||
-        !r4d_contig(tx) || !r4d_aligned(tx->data, 16) || to->data == th->data)
+    const long long x_nel = r4d_numel(tx);
+    if (!r4d_contig(tx) || !r4d_aligned(tx->data, 16) || x_nel <= 0 || (x_nel % n) != 0 ||
+        x_nel / n > 64 || to->data == th->data)
         return R4D_NO(RAD_E_SHAPE);
-    const int M = (int)tx->shape[0];
+    const int M = (int)(x_nel / n);
     const int T = M * (int)tk;
     if (T > kMaxGatherSlot) return R4D_NO(RAD_E_SHAPE);
 
@@ -1830,20 +1841,31 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
                  sg_ld < 1 || Msg < M)))
         return R4D_NO(RAD_E_SHAPE);
 
-    if (th->rank != 2 || th->shape[0] < M || th->shape[1] != hc * n || th->stride[1] != 1 ||
-        tpo->rank != 2 || tpo->shape[0] < M || tpo->shape[1] != hc || tpo->stride[1] != 1 ||
-        tcb->rank != 2 || tcb->shape[0] < M || tcb->shape[1] != hc * hc || tcb->stride[1] != 1 ||
-        to->rank != 2 || to->shape[0] < M || to->shape[1] != hc * n || to->stride[1] != 1 ||
-        tpre->rank != 2 || tpre->shape[0] < M || tpre->shape[1] != hc ||
-        txc->rank != 2 || txc->shape[0] < M || txc->shape[1] != n || txc->stride[1] != 1 ||
-        !r4d_contig(tw) || r4d_numel(tw) < n)
+    long long Mh = 0, Mpo = 0, Mcb = 0, Mo = 0, Mpre = 0, Mxc = 0;
+    const long long h_ld  = r4d_rows_pitch(th, hc * n, &Mh);
+    const long long po_ld = r4d_rows_pitch(tpo, hc, &Mpo);
+    const long long cb_ld = r4d_rows_pitch(tcb, hc * hc, &Mcb);
+    const long long o_ld  = r4d_rows_pitch(to, hc * n, &Mo);
+    const long long xc_ld = r4d_rows_pitch(txc, n, &Mxc);
+    long long pre_ld = -1, pre_st = 1;
+    if (tpre->rank == 2 && tpre->shape[0] >= M && tpre->shape[1] == hc) {
+        Mpre = tpre->shape[0];
+        pre_ld = tpre->stride[0];
+        pre_st = tpre->stride[1];
+    } else {
+        pre_ld = r4d_rows_pitch(tpre, hc, &Mpre);
+    }
+    if (h_ld < hc * n || Mh < M || po_ld < hc || Mpo < M || cb_ld < hc * hc || Mcb < M ||
+        o_ld < hc * n || Mo < M || pre_ld < 0 || pre_st < 0 || Mpre < M ||
+        xc_ld < n || Mxc < M || !r4d_contig(tw) || r4d_numel(tw) < n)
         return R4D_NO(RAD_E_SHAPE);
 
     const long n16 = ((long)M * n) >> 3;
     if (n16 > in->slot16) return R4D_NO(RAD_E_SCRATCH);
 
-    if (ew_ld > 65535 || sg_ld > 65535 || tpo->stride[0] > 65535 || tcb->stride[0] > 65535 ||
-        tpre->stride[0] > 65535 || tpre->stride[1] > 65535)
+    if (h_ld > INT_MAX || o_ld > INT_MAX || xc_ld > UINT32_MAX || y_ld > UINT32_MAX ||
+        ew_ld > 65535 || sg_ld > 65535 || po_ld > 65535 || cb_ld > 65535 ||
+        pre_ld > 65535 || pre_st > 65535)
         return R4D_NO(RAD_E_STRIDE);
 
     Ds41GatherArgs G{};
@@ -1866,8 +1888,8 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain((long long)M * (long long)n);
     const uint32_t ar_ctrl = ds41_pack_ar_ctrl((int)hc, in->rank, drain, 0, 1);
-    const uint32_t pcn_st0 = ds41_pack_u16x2((int)tpo->stride[0], (int)tcb->stride[0]);
-    const uint32_t pcn_st1 = ds41_pack_u16x2((int)tpre->stride[0], (int)tpre->stride[1]);
+    const uint32_t pcn_st0 = ds41_pack_u16x2((int)po_ld, (int)cb_ld);
+    const uint32_t pcn_st1 = ds41_pack_u16x2((int)pre_ld, (int)pre_st);
     const int tail_min = ds41_ar8_tail_min(a);
     const long sh_max = (n16 + kWs - 1) / kWs;
     const long early = in->host ? 0L : ds41_link_gate(a);
@@ -1895,10 +1917,10 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
         const int rc = R4D_CH_EMIT(                                                                \
             chain, stream, (ds41_ar8_gather_mhc_pcn_tail_kernel<WF, HM, CH>),                      \
             grid, dim3(1024), 0,                                                                   \
-            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)h_ld,                             \
             (const float*)tpo->data, (const float*)tcb->data,                                      \
-            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
-            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)to->data, (int)o_ld, (const float*)tpre->data,                              \
+            (uint16_t*)txc->data, (uint32_t)xc_ld, tw->data,                                       \
             (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
             (const int4*)(uintptr_t)in->my_scratch,                                                \
             (unsigned int*)(uintptr_t)in->my_flags,                                                \
@@ -1928,10 +1950,10 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
         const int rc = R4D_CH_EMIT(                                                                \
             chain, stream, (ds41_ar8_gather_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),                \
             dim3((unsigned)nb), dim3(1024), lds_bytes,                                             \
-            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)h_ld,                             \
             (const float*)tpo->data, (const float*)tcb->data,                                      \
-            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
-            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)to->data, (int)o_ld, (const float*)tpre->data,                              \
+            (uint16_t*)txc->data, (uint32_t)xc_ld, tw->data,                                       \
             (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
             (const int4*)(uintptr_t)in->my_scratch,                                                \
             (unsigned int*)(uintptr_t)in->my_flags,                                                \

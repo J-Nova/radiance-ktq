@@ -69,7 +69,7 @@ void test_claims(const std::string& so) {
           "name == libr4d_deepseek41");
     check(opn_fn != nullptr, "rad_plugin_open present");
     check(sc_fn && sc_fn() == 13, "rad_kernel_schema_count == 13");
-    check(kc_fn && kc_fn() == 23, "rad_kernel_count == 23");
+    check(kc_fn && kc_fn() == 25, "rad_kernel_count == 25");
 
     if (sc_fn && sa_fn) {
         bool saw_moe_nzt = false;
@@ -117,12 +117,28 @@ void test_claims(const std::string& so) {
                 }
             }
             const bool is_coll = (i < 14);
-            const bool is_prefill_only = (i >= 22);
+            const bool is_prefill_only = (i >= 23);
             check(coll_fn(i) == (is_coll ? 2 : 0),
                   "rad_kernel_collective contract matches (ABI 52 early link-gate release)");
             check(conc_fn(i) == (is_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
             check(chn_fn(i) == (is_prefill_only ? 0 : 2),
                   "rad_kernel_chain == 2 for decode/verify/collectives and 0 for prefill-only");
+            /* Verify format/scale constraints never cross-claim invalid fp8+e4m3 or fp4+f32. */
+            const char* fmt_in = nullptr;
+            const char* sc_in  = nullptr;
+            for (int c = 0; c < k->n_constraints; ++c) {
+                const RadConstraint& rc = k->constraints[c];
+                if (rc.op == RAD_C_IN && rc.key && std::strcmp(rc.key, "format") == 0)
+                    fmt_in = rc.sval;
+                if (rc.op == RAD_C_IN && rc.key && std::strcmp(rc.key, "scale") == 0)
+                    sc_in = rc.sval;
+            }
+            if (fmt_in && sc_in) {
+                if (std::strstr(fmt_in, "fp8_e4m3"))
+                    check(std::strstr(sc_in, "e4m3") == nullptr, "fp8 row does not claim e4m3 scale");
+                if (std::strstr(fmt_in, "fp4_e2m1"))
+                    check(std::strstr(sc_in, "f32") == nullptr, "fp4 row does not claim f32 scale");
+            }
             if (is_coll) {
                 check(k->init != nullptr && k->fini != nullptr, "collective has init and fini");
                 const bool is_host_row = std::strstr(k->name, "_host") != nullptr;
@@ -195,7 +211,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_deepseek41_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_deepseek41_claim_test: PASS (13 schemas, 23 kernels, ABI %u)\n",
+    std::printf("libr4d_deepseek41_claim_test: PASS (13 schemas, 25 kernels, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

@@ -38,7 +38,7 @@ struct Ds41MxMeta {
     long wstep[2], sstep[2];
     int  wrow[2], srow[2], n[2], k[2];
     long ar, asr, yr;
-    int  T, Arows, N, K, experts, topk, sorted_a, parts, ag32;
+    int  T, Arows, N, K, experts, topk, sorted_a, parts, ag32, no_zero_tail;
 };
 
 __device__ __forceinline__ int32_t mx_vload_i32(const int32_t* p) {
@@ -285,18 +285,20 @@ __global__ __launch_bounds__(128) void ds41_moe_mxfp4_decode_kernel(
         }
     }
 
-    /* Zero dropped / remote-EP rows outside [off[0], off[experts]) so stale arena values never leak. */
-    const int lo0 = max(0, min(m.T, mx_vload_i32(off)));
-    const int hi0 = max(lo0, min(m.T, mx_vload_i32(off + m.experts)));
-    const int tail_n = lo0 + (m.T - hi0);
-    if (tail_n > 0) {
-        const long total_z = (long)tail_n * m.N;
-        const long stride_z = (long)gridDim.x * blockDim.x;
-        for (long idx = (long)blockIdx.x * blockDim.x + tid; idx < total_z; idx += stride_z) {
-            const int rz = (int)(idx / m.N);
-            const int cz = (int)(idx - (long)rz * m.N);
-            const int rr = rz < lo0 ? rz : (hi0 + (rz - lo0));
-            y[(long)rr * m.yr + cz] = 0u;
+    /* Zero dropped / remote-EP rows outside [off[0], off[experts]) unless no_zero_tail is set. */
+    if (!m.no_zero_tail) {
+        const int lo0 = max(0, min(m.T, mx_vload_i32(off)));
+        const int hi0 = max(lo0, min(m.T, mx_vload_i32(off + m.experts)));
+        const int tail_n = lo0 + (m.T - hi0);
+        if (tail_n > 0) {
+            const long total_z = (long)tail_n * m.N;
+            const long stride_z = (long)gridDim.x * blockDim.x;
+            for (long idx = (long)blockIdx.x * blockDim.x + tid; idx < total_z; idx += stride_z) {
+                const int rz = (int)(idx / m.N);
+                const int cz = (int)(idx - (long)rz * m.N);
+                const int rr = rz < lo0 ? rz : (hi0 + (rz - lo0));
+                y[(long)rr * m.yr + cz] = 0u;
+            }
         }
     }
     if constexpr (CH::on) r4d_chain_done();
@@ -358,7 +360,7 @@ __global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
         if (lane == 0) s[r * sp + kb] = sc;
         const float inv = 1.0f / sc;
         const uint32_t pk = ds41_fp8_pack4(v[0], v[1], v[2], v[3], inv);
-        if (c0 < n) *reinterpret_cast<uint32_t*>(q + r * qp + c0) = pk;
+        if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, 4);
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -405,13 +407,15 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
         ne < 1 || ne > 512 || tk < 1 || tk > 32)
         return R4D_NO(RAD_E_SHAPE);
 
-    if (ty->rank != 2 || ty->stride[1] != 1 || (long)ty->shape[1] < maxN) return R4D_NO(RAD_E_SHAPE);
-    const long T = (long)ty->shape[0];
-    if (T < 1 || T > 32767 || (T % tk) != 0) return R4D_NO(RAD_E_SHAPE);
-    const long Arows = (long)taq->shape[0];
-    if (taq->rank != 2 || taq->stride[1] != 1 || (long)taq->shape[1] < maxK ||
-        tas->rank != 2 || tas->stride[1] != 1 || (long)tas->shape[0] < Arows ||
-        (long)tas->shape[1] < maxK / agrp ||
+    long long T_ll = 0, Arows_ll = 0, Asrows_ll = 0;
+    const long long yr = r4d_rows_pitch_ge(ty, maxN, &T_ll);
+    const long long ar = r4d_rows_pitch_ge(taq, maxK, &Arows_ll);
+    const long long asr = r4d_rows_pitch_ge(tas, maxK / agrp, &Asrows_ll);
+    if (yr < maxN || T_ll < 1 || T_ll > 32767 || (T_ll % tk) != 0) return R4D_NO(RAD_E_SHAPE);
+    const long T = (long)T_ll;
+    const long min_arows = sorted_a ? T : (T / tk);
+    const long Arows = (long)Arows_ll;
+    if (ar < maxK || Arows < min_arows || asr < maxK / agrp || Asrows_ll < Arows ||
         tsor->rank != 1 || tsor->stride[0] != 1 || (long)tsor->shape[0] < T ||
         toff->rank != 1 || toff->stride[0] != 1 || (long)toff->shape[0] < ne + 1)
         return R4D_NO(RAD_E_SHAPE);
@@ -430,18 +434,19 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
                             &m.sstep[q], &m.srow[q]);
         if (rc != RAD_OK) return R4D_NO(rc);
     }
-    m.ar       = (long)taq->stride[0];
-    m.asr      = (long)tas->stride[0];
-    m.yr       = (long)ty->stride[0];
-    m.T        = (int)T;
-    m.Arows    = (int)Arows;
-    m.N        = (int)maxN;
-    m.K        = (int)maxK;
-    m.experts  = (int)ne;
-    m.topk     = (int)tk;
-    m.sorted_a = sorted_a ? 1 : 0;
-    m.parts    = (int)parts;
-    m.ag32     = agrp == 32 ? 1 : 0;
+    m.ar           = (long)ar;
+    m.asr          = (long)asr;
+    m.yr           = (long)yr;
+    m.T            = (int)T;
+    m.Arows        = (int)Arows;
+    m.N            = (int)maxN;
+    m.K            = (int)maxK;
+    m.experts      = (int)ne;
+    m.topk         = (int)tk;
+    m.sorted_a     = sorted_a ? 1 : 0;
+    m.parts        = (int)parts;
+    m.ag32         = agrp == 32 ? 1 : 0;
+    m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T / tk);
     const void* w1p = (ne > 1 && w[1]) ? w[1]->data : nullptr;
@@ -478,25 +483,25 @@ extern "C" int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream
         (y && y->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
     if (r4d_geti_or(a, "group", 128) != 128 || n < 4 || (n % 4) != 0 || n > INT_MAX / 2 ||
-        !std::isfinite(limit) || limit <= 0.0f ||
-        gu->rank != 2 || q->rank != 2 || sc->rank != 2 ||
-        gu->shape[0] < 1 || gu->shape[0] > 65535 ||
-        gu->shape[1] != 2 * n || q->shape[0] != gu->shape[0] || q->shape[1] != n ||
-        sc->shape[0] != gu->shape[0] || sc->shape[1] != nkb ||
-        gu->stride[1] != 1 || q->stride[1] != 1 || sc->stride[1] != 1 ||
-        gu->stride[0] < 2 * n || q->stride[0] < n || sc->stride[0] < nkb ||
-        (y && (y->rank != 2 || y->shape[0] != gu->shape[0] || y->shape[1] != n ||
-               y->stride[1] != 1 || y->stride[0] < n)))
+        !std::isfinite(limit) || limit <= 0.0f)
+        return R4D_NO(RAD_E_SHAPE);
+    long long rows = 0, qr = 0, sr = 0, yr = 0;
+    const long long gp = r4d_rows_pitch(gu, 2 * n, &rows);
+    const long long qp = r4d_rows_pitch(q, n, &qr);
+    const long long sp = r4d_rows_pitch(sc, nkb, &sr);
+    const long long yp = y ? r4d_rows_pitch(y, n, &yr) : 0;
+    if (gp < 2 * n || qp < n || sp < nkb || rows < 1 || rows > 65535 ||
+        qr != rows || sr != rows || (y && (yp < n || yr != rows)))
         return R4D_NO(RAD_E_SHAPE);
 
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
     /* Keep chained SwiGLU+FP8 to decode/verify grids (<= 128 blocks, <= 50% of 32-WGP gfx1201) so
      * 16384-block prefill grids never starve the preceding MoE gate_up GEMM. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && (long long)gu->shape[0] <= 128LL;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 128LL;
     return R4D_CH_EMIT(chain, stream, (ds41_swiglu_clamped_quant_kernel<CH>),
-                       dim3((unsigned)gu->shape[0]), dim3(thr), 0,
+                       dim3((unsigned)rows), dim3(thr), 0,
                        (const uint16_t*)gu->data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
-                       (uint8_t*)q->data, (float*)sc->data, (long)gu->stride[0],
-                       y ? (long)y->stride[0] : 0L, (long)q->stride[0], (long)sc->stride[0],
+                       (uint8_t*)q->data, (float*)sc->data, (long)gp,
+                       y ? (long)yp : 0L, (long)qp, (long)sp,
                        (int)n, (int)nkb, limit);
 }
