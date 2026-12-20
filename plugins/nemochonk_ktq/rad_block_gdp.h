@@ -334,9 +334,15 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    int64_t min_f22_seqs = 1;
+    if (const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS")) {
+        const long long v = std::atoll(e);
+        if (v >= 1 && v <= 1024) min_f22_seqs = (int64_t)v;
+    }
     const int32_t qd_len = (batch->phase == RAD_PHASE_MIXED) ? batch->max_q_len_decode
                                                              : batch->max_q_len;
-    const bool use_fused22 = op_update_fused22 && (qd_len > 0 ? qd_len <= 48 : DT <= 48);
+    const bool use_fused22 = op_update_fused22 && D >= min_f22_seqs &&
+                             (qd_len > 0 ? qd_len <= 48 : DT <= 48);
     if (!use_fused22 || D < S)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {

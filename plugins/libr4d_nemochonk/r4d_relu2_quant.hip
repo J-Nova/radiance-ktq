@@ -199,9 +199,10 @@ void relu2_clamped_quant_fp8_g32_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-unsigned grid_waves(long total_waves) {
+unsigned grid_waves(long total_waves, bool ch) {
     const long wgs = (total_waves + kRqWaves - 1) / kRqWaves;
-    return (unsigned)(wgs < 1 ? 1 : (wgs > 16384 ? 16384 : wgs));
+    const uint32_t cl = (uint32_t)(wgs < 1 ? 1 : (wgs > 16384 ? 16384 : wgs));
+    return ch ? cl : r4d_cliff_rows(cl, 1u, (uint32_t)kRqWaves);
 }
 
 float exact_inv_pow2(float limit) {
@@ -252,10 +253,10 @@ extern "C" int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStr
     }
 
     const int n_groups = (int)(n / grp);
-    const dim3 grid(grid_waves(M * (long)n_groups));
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const dim3 grid(grid_waves(M * (long)n_groups, ch));
     const dim3 blk(kRqWaves * 32);
     const float inv_lim = exact_inv_pow2(limit);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
 
     if (grp == 256) {
@@ -328,10 +329,10 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
     }
 
     const int n_b128 = (int)(n / 128);
-    const dim3 grid(grid_waves(M * (long)n_b128));
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const dim3 grid(grid_waves(M * (long)n_b128, ch));
     const dim3 blk(kRqWaves * 32);
     const float inv_lim = exact_inv_pow2(limit);
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
 
     if (ue8) {

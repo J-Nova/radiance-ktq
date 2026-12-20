@@ -121,7 +121,7 @@ void layernorm_gen_kernel(
     for (uint32_t i = tid; i < n; i += kLnThr) s += read_x(i);
     s = wave_sum_f(s);
     if (lane == 0) lds[wave] = s;
-    __syncthreads();
+    lds_barrier();
     float tot = 0.0f;
 #pragma unroll
     for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds[q];
@@ -134,7 +134,7 @@ void layernorm_gen_kernel(
     }
     v = wave_sum_f(v);
     if (lane == 0) lds[wave] = v;
-    __syncthreads();
+    lds_barrier();
     float vtot = 0.0f;
 #pragma unroll
     for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds[q];

@@ -130,7 +130,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
     if (nkt > 0) {
         fetch_tile(0, a0, a1, b0, b1);
         store_tile(0, a0, a1, b0, b1);
-        __syncthreads();
+        lds_barrier();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
@@ -162,7 +162,7 @@ void nemo_gemm_nt_f32_wmma_kernel(
 
         if (kt + 1 < nkt) {
             store_tile(nxt, na0, na1, nb0, nb1);
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -256,7 +256,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
     if (nkt > 0) {
         fetch_tile(0, a0, a1, bh0, bl0, bh1, bl1);
         store_tile(0, a0, a1, bh0, bl0, bh1, bl1);
-        __syncthreads();
+        lds_barrier();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
@@ -292,7 +292,7 @@ void nemo_gemm_nt_f32_w32_wmma_kernel(
 
         if (kt + 1 < nkt) {
             store_tile(nxt, na0, na1, nbh0, nbl0, nbh1, nbl1);
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -336,7 +336,9 @@ extern "C" int r4d_rad_nemo_gemm_nt_f32_wmma(const RadArgs* a, RadStream s) {
     if (M < 1 || yr < M) return R4D_NO(RAD_E_SHAPE);
 
     const bool a_al8 = (((uintptr_t)ta->data & 15u) == 0u) && ((a_ld & 7) == 0);
-    const dim3 grid((unsigned)((N + kBN - 1) / kBN), (unsigned)((M + kBM - 1) / kBM), 1u);
+    const uint32_t gx = (uint32_t)((N + kBN - 1) / kBN);
+    const uint32_t gy = r4d_cliff_rows((uint32_t)((M + kBM - 1) / kBM), gx, (uint32_t)(kThreads / 32));
+    const dim3 grid(gx, gy, 1u);
 
     if (tb->dtype == RAD_F32) {
         const bool b_al4 = (((uintptr_t)tb->data & 15u) == 0u) && ((b_ld & 3) == 0);

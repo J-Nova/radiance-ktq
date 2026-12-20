@@ -11,6 +11,9 @@ int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream) { return
 int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_wres_read_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_wres_write_read_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_wres_write_read2_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_wres_write_readout_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_wres_write_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_wres_write_host_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
 void r4d_rad_nemo_ar_wres_write_fini(void*) {}
@@ -19,6 +22,9 @@ int r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs*, RadStream) { return RAD_
 int r4d_rad_nemo_ar_wres_write_read2_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_sdsa_tp2_q_exchange(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_sdsa_tp2_o_exchange_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_sdsa_dense_slots(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_sdsa_idx_k_store_gate(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
@@ -46,4 +52,5 @@ int r4d_rad_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadArgs*, RadStream) { retur
 int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_dsp8_merge(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_proposal_wave(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }

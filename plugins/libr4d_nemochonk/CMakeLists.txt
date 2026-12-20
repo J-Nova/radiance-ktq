@@ -71,6 +71,7 @@ if(R4D_BUILD_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_ple_conv_w4_bf16.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_mtp_fused.hip
     ${CMAKE_CURRENT_SOURCE_DIR}/r4d_upstream_tamas.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/r4d_gemm_i8a8_nemo.hip
   )
 
   rad_add_plugin(libr4d_nemochonk kernels
