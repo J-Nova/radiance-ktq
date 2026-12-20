@@ -15,16 +15,16 @@ Legend:
 | Multi-Instance Serving | `RAD_ARCH_MULTI_INSTANCE` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | Activation Arena Sizing | `shape_probe_ok` | YES | YES | YES | NO (stock) | YES | YES | YES | YES | YES |
 | ABI 52 Kernel Chaining | `chain_pays` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
-| KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/i8` |
+| KV Cache Quantization | `--kv-cache-dtype` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8/i4r/i6r` | `bf16/i8` | `bf16` | `bf16/i8` | `bf16/i8` | `bf16/i8` | `bf16/fp8` |
 | KV Cache Streaming | `kv_stream_ok` (`--kv-resident`) | N/A | N/A | YES | N/A | N/A | N/A | YES | N/A | N/A |
 | Mid-Chunk State Checkpoint | `ckpt_snap_ok` | YES | YES | YES | N/A | YES | YES | N/A | N/A | N/A |
 | Lossy TP Wire (`wht6`) | `--tp-wire wht6` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
 | KL Evaluation Mode | `RadBuildCtx::max_out_rows` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
-| Control Vectors | `control_vector_ok` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
+| Control Vectors | `control_vector_ok` | YES | YES | YES | YES | YES | YES | YES | YES | NO |
 | GDN / SSM F16 State | `state_f16_ok` | YES | YES | YES | N/A | YES | N/A | N/A | N/A | N/A |
-| Weight Prefetch Control | `--weight-prefetch` | YES | YES | YES | YES | YES | YES | YES | YES | YES |
+| Weight Prefetch Control | `--weight-prefetch` | YES | YES | YES | YES | YES | YES | YES | YES | N/A |
 | Native Speculation | `draft_depth` | YES | YES | MTP / DFlash2 | YES | YES | YES | DFly2 | DFlash2 | DSpark (`mxfp4a8`) |
-| Coupled Draft Sampling | `--draft-coupling on` | MTP/DF2 | MTP/DF2 | MTP/DF2 | DF2 | YES | N/A | YES | YES (<=15) | YES |
+| Coupled Draft Sampling | `--draft-coupling on` | MTP/DF2 | MTP/DF2 | MTP/DF2 | DF2 | YES | N/A | YES | YES (<=15) | NO |
 | Short-Block Drafting | `--draft-short-from` | YES | YES | DFlash2 | YES | N/A | N/A | YES | YES | N/A |
 | Tree Verification | `tree_pays`, `--draft-tree` | YES | Opt-in (`0`) | N/A | YES | N/A | N/A | N/A | N/A | N/A |
 | KTQ Rerank (TP2/TP4) | `ktqi_rerank` (`vocab_off`) | YES | YES | DFlash2 | DFlash2 | N/A | N/A | N/A | YES | N/A |
@@ -40,7 +40,7 @@ Notes:
 - `nemotron35_decision_ktq` serves `TP1` bidirectional single-pass decision logits (`NemotronForDecision`, `ministral3`, zero KV cache, `RAD_CHAIN_ALWAYS`) over `/v1/completions` and `--kld`, paired with the engine-neutral `tools/decision_proxy.py` for `/v1/systemone` and `/v1/decisions`.
 - `kv_stream_ok` applies only to sparse block-addressed attention (`qwen4_ktq`, `hyv4flash`).
 - `ckpt_snap_ok` applies only to recurrent linear-state models (`qwen35_ktq`, `qwen4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemochonk_ktq`).
-- On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`), Gemma 4 assistant heads, and LiLiCorr (`nemotronh_ktq`) return `RAD_E_UNSUPPORTED` because stock Radiance has no coupled walk for them.
+- On `--draft-coupling on`, DFlash1 (`qwen35_ktq`, `gemma4_ktq`), Gemma 4 assistant heads, LiLiCorr (`nemotronh_ktq`), and DSpark (`deepseek41_ktq`) are not supported because stock Radiance has no coupled walk for them.
 - `deepseek41_ktq` adds community TP8 support (`RADIANCE_DS41_ETP=1`, 4-class `_mod4` ETP, mixed GGUF + KTQ, per-layer trunk MXFP4, `f32` indexer `all_gather`, `mxfp4a8` DSpark). See [`plugins/deepseek41_ktq/README.md`](../plugins/deepseek41_ktq/README.md).
 
 ## 2. Kernel Plugin Parity

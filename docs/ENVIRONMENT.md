@@ -114,9 +114,9 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `RADIANCE_DS41_ETP` | `0` | `0`, `1` | Supported | Enable 4-class (`e % 4`) width-sharded `_mod4` expert tensor parallelism across TP8 ranks (`deepseek41_ktq.cpp`). |
-| `RADIANCE_DS41_CHAIN` | `0` | `0`, `1`, `2` | Tuning | Set `RadArchProbe::chain_pays` (`1` = spec-only, `2` = always) for DeepSeek-V4.1-Flash. |
-| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_AHEAD`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1` | Tuning | Fine-grained scheduling, Engram prefetch/split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
-| `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER`, `RADIANCE_DS41_AR_PCN3`, `RADIANCE_DS41_STEP_TRIM` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion and debug step-trim hooks for companion kernel plugins. |
+| `RADIANCE_DS41_CHAIN` | `0` | `0`, `1` | Tuning | Read by stock `libr4d` to enable chaining on shared DeepSeek-V4.1 kernel rows (`deepseek41_ktq` always sets `RAD_CHAIN_ALWAYS`). |
+| `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1`, int | Tuning | Fine-grained scheduling, Engram split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
+| `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion toggles for companion kernel plugins. |
 
 ## NemoChonk-Nano Architecture and Delta Kernels (`nemochonk_ktq.so`, `libr4d_nemochonk.so`)
 
