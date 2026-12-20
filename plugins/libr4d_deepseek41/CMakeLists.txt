@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# libr4d_deepseek41 -- RDNA4 (gfx12xx) DeepSeek-V4.1 TP8 collectives and fused kernels (ABI 51).
+# libr4d_deepseek41 -- RDNA4 (gfx12xx) DeepSeek-V4.1 TP8 collectives and fused kernels (ABI 52).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_deepseek41 LANGUAGES CXX)
-  find_package(radiance 51 REQUIRED)
+  find_package(radiance 52 REQUIRED)
   rad_plugin_defaults()
+  option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
+  if(KTQ_BUILD_TESTS)
+    enable_testing()
+  endif()
   option(KTQ_BUILD_HIP "Build HIP device kernels when ROCm gfx12 is available" ON)
   if(KTQ_BUILD_HIP AND RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     rad_plugin_gpu_targets(R4D_GPU_TARGETS "^gfx12")
@@ -32,6 +36,26 @@ else()
 endif()
 
 find_library(R4D_DS41_LIBM m)
+
+if(KTQ_BUILD_TESTS)
+  add_library(libr4d_deepseek41_schema_probe MODULE
+    tests/libr4d_deepseek41_schema_probe.cpp
+    r4d_rows.cpp
+    r4d_shapes.cpp
+    r4d_ds41_ggml_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deepseek41_ktq/ggml/lq_ggml_planes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deepseek41_ktq/ggml/lq_ggml_tables.cpp
+  )
+  set_target_properties(libr4d_deepseek41_schema_probe PROPERTIES PREFIX "")
+  target_include_directories(libr4d_deepseek41_schema_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
+    ${CMAKE_CURRENT_SOURCE_DIR}/../deepseek41_ktq/ggml)
+  target_link_libraries(libr4d_deepseek41_schema_probe PRIVATE radiance::abi)
+  if(R4D_DS41_LIBM)
+    target_link_libraries(libr4d_deepseek41_schema_probe PRIVATE ${R4D_DS41_LIBM})
+  endif()
+endif()
 
 if(R4D_BUILD_HIP)
   set(R4D_DS41_HOST_SRC
@@ -58,6 +82,7 @@ if(R4D_BUILD_HIP)
     HIP_SOURCES ${R4D_DS41_HIP_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
     INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
                 ${CMAKE_CURRENT_SOURCE_DIR}/../deepseek41_ktq/ggml
   )
   set_target_properties(libr4d_deepseek41 PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
@@ -79,7 +104,9 @@ if(R4D_BUILD_HIP)
   if(KTQ_BUILD_TESTS)
     find_package(Threads REQUIRED)
     add_executable(libr4d_deepseek41_claim_test tests/libr4d_deepseek41_claim_test.cpp)
-    target_include_directories(libr4d_deepseek41_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_deepseek41_claim_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_deepseek41_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -100,6 +127,7 @@ if(R4D_BUILD_HIP)
       LANGUAGE HIP COMPILE_OPTIONS "-ffp-contract=off")
     target_include_directories(libr4d_deepseek41_gpu_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
       ${CMAKE_CURRENT_SOURCE_DIR}/../deepseek41_ktq/ggml)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_deepseek41_gpu_test PRIVATE ktq_test_headers Threads::Threads ${CMAKE_DL_LIBS})

@@ -1,10 +1,10 @@
 # `libr4d_deepseek41`
 
-Out-of-tree RDNA 4 (`gfx1201`) kernel library (`libr4d_deepseek41.so`) for DeepSeek-V4.1-Flash KTQ-v1 serving on Radiance v2.10.1 (ABI 51).
+Out-of-tree RDNA 4 (`gfx1201`) kernel library (`libr4d_deepseek41.so`) for DeepSeek-V4.1-Flash KTQ-v1 serving on Radiance v2.11.0 (ABI 52).
 
-Place `libr4d_deepseek41` ahead of stock `libr4d` in `server.kernels:` (see [`examples/deepseek-v4.1-flash-tp8.yaml`](../../examples/deepseek-v4.1-flash-tp8.yaml)). Every kernel row declares `rad_kernel_chain(i) == 2` and runs both plain (`chain=0`) and chained (`r4dchain`, `chain=1`) forms with `s_dcache_inv` acquire.
+Place `libr4d_deepseek41` ahead of stock `libr4d` in `server.kernels:` (see [`examples/deepseek-v4.1-flash-tp8.yaml`](../../examples/deepseek-v4.1-flash-tp8.yaml)). All decode/verify and collective rows declare `rad_kernel_chain(i) == 2` and run both plain (`chain=0`) and chained (`r4dchain`, `chain=1`) forms with `s_dcache_inv` acquire; prefill-only rows stay plain (`rad_kernel_chain(i) == 0`).
 
-## Implemented Operations (14 Schemas, 24 Kernel Rows)
+## Implemented Operations (13 Schemas, 23 Kernel Rows)
 
 | Category | Ops | Summary |
 | :--- | :--- | :--- |
@@ -13,10 +13,10 @@ Place `libr4d_deepseek41` ahead of stock `libr4d` in `server.kernels:` (see [`ex
 | Routing and attention fusions | `router_scored_topk_scatter`, `gemm_nt_ggml_pair`, `rmsnorm_rope_roundtrip_kv_store` | Single-WG `sqrtsoftplus`/`sigmoid`/`softmax` top-k + stable scatter, Q8_0 paired `q_a`+`kv_g` BF16-WMMA, and fused window key norm + RoPE + roundtrip + paged BF16 store. |
 | Sparse indexer fast paths | `index_score`, `index_topk` | Streamed 8-key FP8 `index_score` (`M <= 48`, `H=32`, `D=128`) and register-held top-512 radix select (`index_topk`) with clean `C <= 2048` and split-chunk paths. |
 | DSpark fast paths | `dspark_walk_step`, `moe_gemm_q`, `swiglu_clamped_quant_fp8` | Chained full-vocab Markov walk (`form=0` and LDS `form=1`), chained persistent ballot-compacted MXFP4 MoE decode (`M <= 48`), and chained clamped SwiGLU + per-128 FP8 quantizer. |
-| Prefill fast paths | `rope_rows_roundtrip`, `gemm_nt_f32` | Vectorized `uint4` GPT-J RoPE + block-32 roundtrip (`M >= 64`) and LDS-tiled 16x16x128 BF16-weight F32 GEMM (`M >= 64`). |
+| Prefill fast path | `rope_rows_roundtrip` | Vectorized `uint4` GPT-J RoPE + block-32 roundtrip (`M >= 64`; `gemm_nt_f32` stays on stock Radiance v2.11.0 BF16 WMMA). |
 
 ## Safety and Verification
 
 - Refuses non-gfx12 GPUs cleanly in `rad_plugin_open()` via KFD topology check (`RAD_E_UNSUPPORTED`).
-- All 10 overridden stock op schemas match Radiance ABI 51 (`rad-schemas`: 0 disagree).
+- All 9 overridden stock op schemas match Radiance ABI 52 (`rad-schemas`: 0 disagree).
 - Verified with `libr4d_deepseek41_claim_test` (host ABI/schema/KFD test), `libr4d_deepseek41_gpu_test` (RDNA 4 single-GPU + 8-rank multi-thread host-mailbox test), `tools/spill_audit_oot.py --check --check-scratch --check-waterfall`, and `tools/chain_scalar_audit_oot.py --check`.

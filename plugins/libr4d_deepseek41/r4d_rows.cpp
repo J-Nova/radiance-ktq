@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 51 exports for libr4d_deepseek41.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_deepseek41.
  *
  * Pure host C++ (no <hip/hip_runtime.h>). Every overridden stock op reproduces the exact stock
- * ABI 51 schema from abi/rad_op_schemas.h (0 rad-schemas disagreements). */
+ * ABI 52 schema from abi/rad_op_schemas.h (0 rad-schemas disagreements). */
 
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
@@ -35,7 +35,7 @@
 
 /* ============================================================================ op schemas */
 
-/* 10 stock ABI 51 schemas (exact match to abi/rad_op_schemas.h). */
+/* 9 stock ABI 52 schemas (exact match to abi/rad_op_schemas.h). */
 static const RadParamSpec pAllReduce[] = {
     P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INT("exact"),
     P_INTO("min_bytes"), P_INTO("hops"), P_INTO("overlap"),
@@ -89,7 +89,7 @@ static const RadOperandSpec oDsparkWalk[] = {
 static const RadParamSpec pMoeGemmQ[] = {
     P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
     P_STR("a_order"), P_STR("dtype"), P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"),
-    P_INTO("a_group"), P_INTO("dot_wide"),
+    P_INTO("a_group"), P_INTO("dot_wide"), P_INTO("no_zero_tail"),
 };
 static const RadOperandSpec oMoeGemmQ[] = {
     { "a",             RAD_OPD_IN,     0 },
@@ -147,15 +147,6 @@ static const RadOperandSpec oRopeRowsRt[] = {
     { "x",         RAD_OPD_INOUT, 0 },
     { "cos_sin",   RAD_OPD_IN,    0 },
     { "positions", RAD_OPD_IN,    0 },
-};
-
-static const RadParamSpec pGemmNtF32[] = {
-    P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"), P_STRO("w_dtype"),
-};
-static const RadOperandSpec oGemmNtF32[] = {
-    { "a", RAD_OPD_IN,     0 },
-    { "b", RAD_OPD_WEIGHT, 0 },
-    { "y", RAD_OPD_OUT,    0 },
 };
 
 /* 4 OOT fused schemas declared by deepseek41_ktq. */
@@ -232,7 +223,6 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("index_score",                         pIndexScore,          oIndexScore,          "chained streamed 8-key FP8 index score"),
     SCHEMA("index_topk",                          pIndexTopk,           oIndexTopk,           "chained register-held top-512 radix select"),
     SCHEMA("rope_rows_roundtrip",                 pRopeRowsRt,          oRopeRowsRt,          "vectorized uint4 prefill GPT-J RoPE + roundtrip"),
-    SCHEMA("gemm_nt_f32",                         pGemmNtF32,           oGemmNtF32,           "LDS-tiled 16x16x128 prefill BF16->F32 GEMM"),
     SCHEMA("ar_gather_mhc_post_collapse_rmsnorm", pArGatherMhcPcn,      oArGatherMhcPcn,      "8-rank chained MoE gather + AR + mHC post + collapse + rmsnorm"),
     SCHEMA("router_scored_topk_scatter",          pRouterScoredScatter, oRouterScoredScatter, "chained scored top-k routing + stable scatter"),
     SCHEMA("gemm_nt_ggml_pair",                   pGemmNtGgmlPair,      oGemmNtGgmlPair,      "chained Q8_0 paired BF16-WMMA GEMM"),
@@ -240,7 +230,7 @@ static const RadOpSchema kSchemas[] = {
 };
 
 /* ============================================================================ constraints
- * Note: RAD_C_IN value lists are space-separated in ABI 51. Never place RAD_C_DIV or a >1 lower
+ * Note: RAD_C_IN value lists are space-separated in ABI 52. Never place RAD_C_DIV or a >1 lower
  * bound on dynamic ranged parameters (such as `numel`) so band selection at the upper bound never
  * rejects smaller or odd runtime issue sizes. */
 
@@ -348,11 +338,6 @@ static const RadConstraint cRopeRtPrefill[] = {
     C_GE("M", 64), C_EQ("block", 32), C_DIV("head_dim", 2), C_DIV("off", 2), C_IN("mode", "gptj"),
     C_IN("format", "fp8_e4m3 fp4_e2m1"), C_IN("scale", "ue8m0 e4m3 f32"),
     C_IN("dtype", "bf16"),
-};
-
-static const RadConstraint cGemmNtF32Prefill[] = {
-    C_GE("M", 64), C_GE("N", 16), C_DIV("N", 16), C_GE("K", 128), C_DIV("K", 128),
-    C_IN("dtype", "bf16"), C_IN("w_dtype", "bf16"),
 };
 
 /* ============================================================================ kernel rows */
@@ -522,23 +507,15 @@ static const RadKernelInfo kRows[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cRopeRtPrefill), NOTUNE,
       nullptr, nullptr, r4d_rad_ds41_rope_rt_prefill,
       nullptr, nullptr, nullptr, r4d_shape_ds41_rope_rt, nullptr, nullptr, 0 },
-
-    /* 23: LDS-tiled prefill gemm_nt_f32 (BF16 weights). */
-    { "ds41_gemm_nt_f32_prefill", "gemm_nt_f32", "gemm",
-      "LDS-tiled 16x16x128 prefill BF16->F32 GEMM (router and compressor)",
-      "M>=64, N%16==0, K%128==0, bf16 x bf16 -> f32", "fp32 wave accumulate",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cGemmNtF32Prefill), NOTUNE,
-      nullptr, nullptr, r4d_rad_ds41_gemm_nt_f32_prefill,
-      nullptr, nullptr, nullptr, r4d_shape_ds41_gemm_nt_f32, nullptr, nullptr, 0 },
 };
 
 static const int kNumRows = (int)(sizeof(kRows) / sizeof(kRows[0]));
 static const int kNumCollectiveRows = 14; /* rows 0..13 are 8-rank collectives */
-static const int kNumChainedRows    = 22; /* rows 22..23 are prefill-only (M >= 64), stay plain */
+static const int kNumChainedRows    = 22; /* row 22 is prefill-only (M >= 64), stays plain */
 
-const void** r4d_ds41_dispatch_log = nullptr;
-int          r4d_ds41_dispatch_cap = 0;
-int          r4d_ds41_dispatch_n   = 0;
+const void** r4d_dispatch_log = nullptr;
+int          r4d_dispatch_cap = 0;
+int          r4d_dispatch_n   = 0;
 
 /* ============================================================================ KFD gfx12 gate */
 
@@ -574,7 +551,7 @@ extern "C" int r4d_ds41_check_kfd_topology(const char* root) {
     return RAD_OK;
 }
 
-/* ============================================================================ ABI 51 exports */
+/* ============================================================================ ABI 52 exports */
 
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,

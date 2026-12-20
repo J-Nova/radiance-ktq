@@ -294,16 +294,3 @@ extern "C" int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int opd, RadOp
         default: return RAD_E_SHAPE;
     }
 }
-
-extern "C" int r4d_shape_ds41_gemm_nt_f32(const RadParam* p, int n_p, int opd, RadOpdDesc* out) {
-    const int64_t M = sh_pint(p, n_p, "M");
-    const int64_t N = sh_pint(p, n_p, "N");
-    const int64_t K = sh_pint(p, n_p, "K");
-    if (M <= 0 || N <= 0 || K <= 0) return RAD_E_SHAPE;
-    switch (opd) {
-        case 0: set2d(out, RAD_BF16, M, K); return RAD_OK;
-        case 1: set2d(out, RAD_BF16, N, K); return RAD_OK;
-        case 2: set2d(out, RAD_F32,  M, N); return RAD_OK;
-        default: return RAD_E_SHAPE;
-    }
-}

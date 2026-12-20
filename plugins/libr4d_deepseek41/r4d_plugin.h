@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_plugin.h -- declarations shared between libr4d_deepseek41 host and HIP units (ABI 51). */
+/* r4d_plugin.h -- declarations shared between libr4d_deepseek41 host and HIP units (ABI 52). */
 #ifndef R4D_DEEPSEEK41_PLUGIN_H
 #define R4D_DEEPSEEK41_PLUGIN_H
 
@@ -73,11 +73,31 @@ int r4d_ds41_layout_moe_mxfp4(const RadParam* p, int n_p, int operand, const Rad
 int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream s);
 int r4d_shape_ds41_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Prefill fast paths: vectorized rope_rows_roundtrip and LDS-tiled gemm_nt_f32. */
+/* Prefill fast path: vectorized rope_rows_roundtrip. */
 int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream s);
 int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
-int r4d_rad_ds41_gemm_nt_f32_prefill(const RadArgs* a, RadStream s);
-int r4d_shape_ds41_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Host-safe collective dtype helpers shared between shapes and launcher. */
+static inline int r4d_ar_dtype_code(const char* s) {
+    if (!s) return -1;
+    if (!std::strcmp(s, "bf16")) return 0;
+    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
+    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
+    return -1;
+}
+
+static inline int r4d_ag_dtype_code(const char* s) {
+    if (!s) return -1;
+    if (!std::strcmp(s, "bf16")) return 0;
+    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
+    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32") || !std::strcmp(s, "i32")) return 2;
+    if (!std::strcmp(s, "i8") || !std::strcmp(s, "u8") || !std::strcmp(s, "fp8_e4m3")) return 3;
+    return -1;
+}
+
+static inline int r4d_ag_esize(int code) {
+    return code == 2 ? 4 : (code == 3 ? 1 : 2);
+}
 
 /* KFD gfx12 topology gate. */
 int r4d_ds41_check_kfd_topology(const char* root);

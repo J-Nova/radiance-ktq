@@ -16,6 +16,7 @@
 #include "r4d_args.h"
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
+#include "r4d_ds41_dev.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
 

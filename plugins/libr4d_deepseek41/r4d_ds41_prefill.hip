@@ -2,13 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance libr4d/r4d_ds41_elem.hip and libgeneric/gen_glm.hip (PR #1431), modified for KTQ.
-/* r4d_ds41_prefill.hip -- RDNA 4 prefill fast paths for DeepSeek-V4.1:
- *   1. Vectorized uint4 `rope_rows_roundtrip` (M >= 64, block=32, gptj, fp8_e4m3|fp4_e2m1, ue8m0):
- *      each thread processes 8 adjacent bf16 columns (16-byte load/store), 4 lanes per 32-element
- *      quantization group. Falls back cleanly to a scalar-safe path on unaligned runtime strides.
- *   2. LDS-tiled 16x16x128 `gemm_nt_f32` (M >= 64, N%16, K%128, dtype=bf16, w_dtype=bf16):
- *      stages x and bf16 w in LDS once per K=128 tile so all 8 waves reuse loaded rows/weights.
- *      Accelerates DeepSeek-V4.1 router and compressor BF16->F32 projections during prefill. */
+/* r4d_ds41_prefill.hip -- RDNA 4 prefill fast path for DeepSeek-V4.1:
+ *   Vectorized uint4 `rope_rows_roundtrip` (M >= 64, block=32, gptj, fp8_e4m3|fp4_e2m1):
+ *   each thread processes 8 adjacent bf16 columns (16-byte load/store), 4 lanes per 32-element
+ *   quantization group. Falls back cleanly to a scalar-safe path on unaligned runtime strides. */
 
 #include <hip/hip_runtime.h>
 #include <climits>
@@ -19,6 +16,7 @@
 #include "r4d_args.h"
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
+#include "r4d_ds41_dev.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
 
@@ -228,91 +226,6 @@ __global__ __launch_bounds__(256) void ds41_rope_rt_scalar32_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <class CH>
-__global__ __launch_bounds__(256) void ds41_gemm_nt_f32_lds_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y,
-    long xp, long wp, long yp, int m, int n, int k) {
-    if constexpr (CH::on) r4d_chain_wait();
-    (void)n;
-    constexpr int BR = 16, BC = 16, BK = 128;
-    __shared__ float sx[BR][BK];
-    __shared__ float sw[BC][BK];
-    const int tid = (int)threadIdx.x, lane = tid & 31;
-    const int n0 = (int)blockIdx.x * BC, r0 = (int)blockIdx.y * BR;
-    const int srow = tid >> 4, soff = (tid & 15) * 8;
-    int xrow = r0 + srow;
-    if (xrow >= m) xrow = m - 1;
-    const int warp = tid >> 5, colg = warp & 3, rowg = warp >> 2;
-    const int c0 = n0 + colg * 4, rr0 = r0 + rowg * 8;
-
-    float sum[8][4];
-#pragma unroll
-    for (int q = 0; q < 8; ++q)
-#pragma unroll
-        for (int c = 0; c < 4; ++c) sum[q][c] = 0.0f;
-
-    for (int kt = 0; kt < k; kt += BK) {
-        const uint4 xr = *reinterpret_cast<const uint4*>(x + (long)xrow * xp + kt + soff);
-        const uint4 wr = *reinterpret_cast<const uint4*>(w + (long)(n0 + srow) * wp + kt + soff);
-        sx[srow][soff + 0] = bf16w_lo(xr.x); sx[srow][soff + 1] = bf16w_hi(xr.x);
-        sx[srow][soff + 2] = bf16w_lo(xr.y); sx[srow][soff + 3] = bf16w_hi(xr.y);
-        sx[srow][soff + 4] = bf16w_lo(xr.z); sx[srow][soff + 5] = bf16w_hi(xr.z);
-        sx[srow][soff + 6] = bf16w_lo(xr.w); sx[srow][soff + 7] = bf16w_hi(xr.w);
-        sw[srow][soff + 0] = bf16w_lo(wr.x); sw[srow][soff + 1] = bf16w_hi(wr.x);
-        sw[srow][soff + 2] = bf16w_lo(wr.y); sw[srow][soff + 3] = bf16w_hi(wr.y);
-        sw[srow][soff + 4] = bf16w_lo(wr.z); sw[srow][soff + 5] = bf16w_hi(wr.z);
-        sw[srow][soff + 6] = bf16w_lo(wr.w); sw[srow][soff + 7] = bf16w_hi(wr.w);
-        lds_barrier();
-        const int xb = rowg * 8, wb = colg * 4;
-#pragma unroll 1
-        for (int t = 0; t < 4; ++t) {
-            const int kk = lane + 32 * t;
-            float vx[8], vw[4];
-#pragma unroll
-            for (int q = 0; q < 8; ++q) vx[q] = sx[xb + q][kk];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) vw[c] = sw[wb + c][kk];
-#pragma unroll
-            for (int q = 0; q < 8; ++q)
-#pragma unroll
-                for (int c = 0; c < 4; ++c) sum[q][c] = fmaf(vx[q], vw[c], sum[q][c]);
-        }
-        lds_barrier();
-    }
-
-#pragma unroll
-    for (int q = 0; q < 8; ++q)
-#pragma unroll
-        for (int c = 0; c < 4; ++c) sum[q][c] = r4d_wave_sum(sum[q][c]);
-    if (lane == 0) {
-#pragma unroll
-        for (int q = 0; q < 8; ++q)
-            if (rr0 + q < m) {
-#pragma unroll
-                for (int c = 0; c < 4; ++c) y[(long)(rr0 + q) * yp + c0 + c] = sum[q][c];
-            }
-    }
-    if constexpr (CH::on) r4d_chain_done();
-}
-
-template <class CH>
-__global__ __launch_bounds__(256) void ds41_gemm_nt_f32_unaligned_kernel(
-    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, float* __restrict__ y,
-    long xp, long wp, long yp, int m, int n, int k) {
-    if constexpr (CH::on) r4d_chain_wait();
-    const int tid = (int)threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int col = (int)blockIdx.x * 8 + warp;
-    const int row = (int)blockIdx.y;
-    if (row < m && col < n) {
-        float acc = 0.0f;
-        for (int kk = lane; kk < k; kk += 32)
-            acc = fmaf(bf16_to_f32(x[(long)row * xp + kk]), bf16_to_f32(w[(long)col * wp + kk]), acc);
-        acc = r4d_wave_sum(acc);
-        if (lane == 0) y[(long)row * yp + col] = acc;
-    }
-    if constexpr (CH::on) r4d_chain_done();
-}
-
 unsigned pf_grid_rows(long m) { return (unsigned)(m < 65535 ? m : 65535); }
 
 bool pf_lin_step(const RadTensor& t, long* step) {
@@ -391,42 +304,4 @@ extern "C" int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream stream) 
     const dim3 sg((unsigned)((n + 255) / 256), pf_grid_rows(M));
     return R4D_EMIT(stream, (ds41_rope_rt_scalar32_kernel<R4dUnchained>), sg, dim3(256), 0,
                     xd, xp, (int)n, M, r, fmt, sc);
-}
-
-extern "C" int r4d_rad_ds41_gemm_nt_f32_prefill(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 3) return R4D_NO(RAD_E_INVAL);
-    const RadTensor* tx = r4d_opt(a, 0);
-    const RadTensor* tw = r4d_opt(a, 1);
-    const RadTensor* ty = r4d_opt(a, 2);
-    if (!tx || !tw || !ty || !tx->data || !tw->data || !ty->data) return R4D_NO(RAD_E_INVAL);
-    if (tx->dtype != RAD_BF16 || tw->dtype != RAD_BF16 || ty->dtype != RAD_F32)
-        return R4D_NO(RAD_E_DTYPE);
-
-    const long N = (long)r4d_geti_or(a, "N", 0);
-    const long K = (long)r4d_geti_or(a, "K", 0);
-    if (N < 16 || (N % 16) != 0 || K < 128 || (K % 128) != 0) return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tw->rank != 2 || ty->rank != 2 ||
-        tx->shape[0] < 1 || tx->shape[1] != K || tw->shape[0] != N || tw->shape[1] != K ||
-        ty->shape[0] != tx->shape[0] || ty->shape[1] != N ||
-        tx->stride[1] != 1 || tw->stride[1] != 1 || ty->stride[1] != 1 ||
-        tx->stride[0] < K || tw->stride[0] < K || ty->stride[0] < N)
-        return R4D_NO(RAD_E_SHAPE);
-
-    const long rows = (long)tx->shape[0];
-    /* Prefill-only row (M >= 64): always emit plain unchained kernels. */
-    const bool aligned_ok = (tx->stride[0] % 8) == 0 && (tw->stride[0] % 8) == 0 &&
-                            (((uintptr_t)tx->data) & 15u) == 0u &&
-                            (((uintptr_t)tw->data) & 15u) == 0u;
-    if (aligned_ok) {
-        const dim3 grid((unsigned)(N / 16), (unsigned)((rows + 15) / 16));
-        return R4D_EMIT(stream, (ds41_gemm_nt_f32_lds_kernel<R4dUnchained>), grid, dim3(256), 0,
-                        (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
-                        (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
-                        (int)rows, (int)N, (int)K);
-    }
-    const dim3 grid((unsigned)((N + 7) / 8), (unsigned)rows);
-    return R4D_EMIT(stream, (ds41_gemm_nt_f32_unaligned_kernel<R4dUnchained>), grid, dim3(256), 0,
-                    (const uint16_t*)tx->data, (const uint16_t*)tw->data, (float*)ty->data,
-                    (long)tx->stride[0], (long)tw->stride[0], (long)ty->stride[0],
-                    (int)rows, (int)N, (int)K);
 }

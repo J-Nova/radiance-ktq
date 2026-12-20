@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include "r4d_common.h"
+#include "r4d_ds41_dev.h"
 
 #define R4D_AR8_MAX_BLOCKS 64
 #define R4D_AR8_SPIN_MAX   4000000000ULL

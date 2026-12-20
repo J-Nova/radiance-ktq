@@ -1315,52 +1315,10 @@ void test_prefill(const Plugin& pl, hipStream_t stream) {
         std::printf("  [PASS] rope_rows_roundtrip prefill uint4 (fp8/fp4, chain 0/1)\n");
     }
 
-    /* 7b: gemm_nt_f32 prefill (M=72, N=32, K=256) */
-    {
-        const RadKernelInfo* k = pl.find("ds41_gemm_nt_f32_prefill");
-        const int M = 72, N = 32, K = 256;
-        uint32_t seed = 7100u;
-        std::vector<uint16_t> ha((size_t)M * K), hb((size_t)N * K);
-        for (uint16_t& v : ha) v = h_f32_to_bf16(rng_f32(seed, -1.0f, 1.0f));
-        for (uint16_t& v : hb) v = h_f32_to_bf16(rng_f32(seed, -1.0f, 1.0f));
-        std::vector<float> ref((size_t)M * N, 0.0f);
-        for (int m = 0; m < M; ++m)
-            for (int n = 0; n < N; ++n) {
-                float acc = 0.0f;
-                for (int j = 0; j < K; ++j)
-                    acc += h_bf16_to_f32(ha[(size_t)m * K + j]) * h_bf16_to_f32(hb[(size_t)n * K + j]);
-                ref[(size_t)m * N + n] = acc;
-            }
-        DevBuf<uint16_t> da(ha.size()), db(hb.size());
-        DevBuf<float>    dy((size_t)M * N);
-        da.upload(ha); db.upload(hb);
-        for (int chain = 0; chain <= 1; ++chain) {
-            dy.zero();
-            RadTensor ts[3] = {
-                make_t2(da.ptr, RAD_BF16, M, K),
-                make_t2(db.ptr, RAD_BF16, N, K),
-                make_t2(dy.ptr, RAD_F32, M, N),
-            };
-            RadParam ps[] = {
-                RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K),
-                RAD_STR("dtype", "bf16"), RAD_STR("w_dtype", "bf16"), RAD_INT("chain", chain),
-            };
-            RadArgs args{}; args.t = ts; args.n_t = 3; args.p = ps; args.n_p = 6;
-            check(k->launch(&args, stream) == RAD_OK, "gemm_nt_f32_prefill launch ok");
-            HIP_OK(hipStreamSynchronize(stream));
-            auto got = dy.download();
-            float max_e = 0.0f;
-            for (size_t i = 0; i < ref.size(); ++i) max_e = std::max(max_e, std::fabs(got[i] - ref[i]));
-            check(max_e < 1e-3f, "gemm_nt_f32_prefill matches CPU");
-        }
-        std::printf("  [PASS] gemm_nt_f32 prefill LDS-tiled (chain 0/1)\n");
-    }
-
-    /* 7c: Full chunked-prefill width stress (M=2048 rope_rt at pos 31219..33266, M=2048 gemm_nt_f32,
-     * and M=16384 swiglu_clamped_quant_fp8 with chain=1 requested). */
+    /* 7b: Full chunked-prefill width stress (M=2048 rope_rt at pos 31219..33266 and
+     * M=16384 swiglu_clamped_quant_fp8 with chain=1 requested). */
     {
         const RadKernelInfo* kr = pl.find("ds41_rope_rt_prefill");
-        const RadKernelInfo* kg = pl.find("ds41_gemm_nt_f32_prefill");
         const RadKernelInfo* ks = pl.find("ds41_swiglu_clamped_quant_fp8");
 
         const int M = 2048, H = 4, D = 128, rot = 64, off = 64, blk = 32, tab_rows = 33267;
@@ -1397,26 +1355,6 @@ void test_prefill(const Plugin& pl, hipStream_t stream) {
         RadArgs args_r{}; args_r.t = ts_r; args_r.n_t = 3; args_r.p = ps_r; args_r.n_p = 12;
         check(kr->launch(&args_r, stream) == RAD_OK, "2048-row rope_rt_prefill launch ok");
 
-        /* M=2048, N=64, K=512 gemm_nt_f32_prefill */
-        const int GN = 64, GK = 512;
-        std::vector<uint16_t> gxa((size_t)M * GK), gwb((size_t)GN * GK);
-        for (uint16_t& v : gxa) v = h_f32_to_bf16(rng_f32(seed, -0.5f, 0.5f));
-        for (uint16_t& v : gwb) v = h_f32_to_bf16(rng_f32(seed, -0.5f, 0.5f));
-        DevBuf<uint16_t> dga(gxa.size()), dgb(gwb.size());
-        DevBuf<float>    dgy((size_t)M * GN);
-        dga.upload(gxa); dgb.upload(gwb); dgy.zero();
-        RadTensor ts_g[3] = {
-            make_t2(dga.ptr, RAD_BF16, M, GK),
-            make_t2(dgb.ptr, RAD_BF16, GN, GK),
-            make_t2(dgy.ptr, RAD_F32, M, GN),
-        };
-        RadParam ps_g[] = {
-            RAD_INT("M", M), RAD_INT("N", GN), RAD_INT("K", GK),
-            RAD_STR("dtype", "bf16"), RAD_STR("w_dtype", "bf16"), RAD_INT("chain", 1),
-        };
-        RadArgs args_g{}; args_g.t = ts_g; args_g.n_t = 3; args_g.p = ps_g; args_g.n_p = 6;
-        check(kg->launch(&args_g, stream) == RAD_OK, "2048-row gemm_nt_f32_prefill launch ok");
-
         /* M_exp = 16384 (2048 * top_k=8) swiglu_clamped_quant_fp8 with chain=1 */
         const int SM = 16384, SN = 1024, SNKB = SN / 128;
         std::vector<uint16_t> sgu((size_t)SM * 2 * SN, h_f32_to_bf16(0.5f));
@@ -1441,21 +1379,10 @@ void test_prefill(const Plugin& pl, hipStream_t stream) {
         check(ks->launch(&args_s, stream) == RAD_OK, "16384-row swiglu_clamped_quant launch ok");
 
         HIP_OK(hipStreamSynchronize(stream));
-        /* Spot-check row 0 and last row of gemm_nt_f32_prefill + swiglu scales. */
-        auto got_gy = dgy.download();
-        for (int m : { 0, M - 1 }) {
-            for (int n = 0; n < GN; ++n) {
-                float acc = 0.0f;
-                for (int j = 0; j < GK; ++j)
-                    acc += h_bf16_to_f32(gxa[(size_t)m * GK + j]) * h_bf16_to_f32(gwb[(size_t)n * GK + j]);
-                check(std::fabs(got_gy[(size_t)m * GN + n] - acc) < 2e-3f,
-                      "2048-row gemm_nt_f32_prefill spot-check");
-            }
-        }
         auto got_sc = dsc.download();
         check(got_sc[0] > 0.0f && got_sc[(size_t)(SM - 1) * SNKB + (SNKB - 1)] > 0.0f,
               "16384-row swiglu_clamped_quant scales valid");
-        std::printf("  [PASS] chunked-prefill width stress (M=2048 rope/gemm + M=16384 swiglu, chain=1)\n");
+        std::printf("  [PASS] chunked-prefill width stress (M=2048 rope + M=16384 swiglu, chain=1)\n");
     }
 }
 

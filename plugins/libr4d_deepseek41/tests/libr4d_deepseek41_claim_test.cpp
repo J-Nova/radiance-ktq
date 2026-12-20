@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_deepseek41_claim_test.cpp -- verify ABI 51 kernel plugin exports, schemas, rows, and KFD gate. */
+/* libr4d_deepseek41_claim_test.cpp -- verify ABI 52 kernel plugin exports, schemas, rows, and KFD gate. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -68,14 +68,25 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_deepseek41") == 0,
           "name == libr4d_deepseek41");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 14, "rad_kernel_schema_count == 14");
-    check(kc_fn && kc_fn() == 24, "rad_kernel_count == 24");
+    check(sc_fn && sc_fn() == 13, "rad_kernel_schema_count == 13");
+    check(kc_fn && kc_fn() == 23, "rad_kernel_count == 23");
 
     if (sc_fn && sa_fn) {
+        bool saw_moe_nzt = false;
         for (int i = 0; i < sc_fn(); ++i) {
             const RadOpSchema* s = sa_fn(i);
             check(s && s->op && s->n_params > 0 && s->n_operands > 0, "schema valid");
+            if (s && s->op && std::strcmp(s->op, "gemm_nt_f32") == 0) {
+                check(false, "gemm_nt_f32 must stay on stock WMMA");
+            }
+            if (s && s->op && std::strcmp(s->op, "moe_gemm_q") == 0) {
+                for (int p = 0; p < s->n_params; ++p) {
+                    if (s->params[p].key && std::strcmp(s->params[p].key, "no_zero_tail") == 0)
+                        saw_moe_nzt = true;
+                }
+            }
         }
+        check(saw_moe_nzt, "moe_gemm_q schema includes ABI 52 no_zero_tail");
         check(sa_fn(-1) == nullptr && sa_fn(sc_fn()) == nullptr, "schema out-of-range nullptr");
     }
 
@@ -87,7 +98,7 @@ void test_claims(const std::string& so) {
             if (!k) continue;
             check(k->domain == RAD_DOMAIN_DEVICE, "domain == RAD_DOMAIN_DEVICE");
             check(k->priority >= 240, "priority >= 240");
-            /* Verify no C_IN constraint uses comma separators (ABI 51 requires space separators),
+            /* Verify no C_IN constraint uses comma separators (ABI 52 requires space separators),
              * and no row places RAD_C_DIV on dynamic ranged params (numel, M) that vary inside a
              * band. Collectives must declare device.p2p == 1 (P2P) or == 0 (host twin). */
             int p2p_seen = -1;
@@ -183,7 +194,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_deepseek41_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_deepseek41_claim_test: PASS (14 schemas, 24 kernels, ABI %u)\n",
+    std::printf("libr4d_deepseek41_claim_test: PASS (13 schemas, 23 kernels, ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }
