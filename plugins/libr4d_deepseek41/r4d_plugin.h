@@ -77,15 +77,8 @@ int r4d_shape_ds41_swiglu_clamped_quant_fp8(const RadParam* p, int n_p, int oper
 int r4d_rad_ds41_rope_rt_prefill(const RadArgs* a, RadStream s);
 int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
-/* Host-safe collective dtype helpers shared between shapes and launcher. */
-static inline int r4d_ar_dtype_code(const char* s) {
-    if (!s) return -1;
-    if (!std::strcmp(s, "bf16")) return 0;
-    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
-    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return 2;
-    return -1;
-}
-
+/* Host-safe all-gather dtype helpers shared between shapes and launcher (r4d_ar_dtype_code lives
+ * in common/r4d/r4d_args.h). */
 static inline int r4d_ag_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;

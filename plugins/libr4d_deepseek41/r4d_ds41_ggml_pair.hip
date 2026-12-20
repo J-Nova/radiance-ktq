@@ -24,6 +24,7 @@ namespace {
 
 typedef unsigned u4a4 __attribute__((ext_vector_type(4), aligned(4)));
 typedef unsigned u4v  __attribute__((ext_vector_type(4)));
+typedef float    v4f  __attribute__((ext_vector_type(4)));
 typedef float    v4fa4 __attribute__((ext_vector_type(4), aligned(4)));
 constexpr int kPairWaves = 8;
 

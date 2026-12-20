@@ -915,6 +915,7 @@ static rad_op rope_rt(RadBuilder* b, const Model& m, int64_t rows, int64_t heads
                  {}, { x, cs }, { x }, pos);
 }
 /* mhc_collapse (h, pre -> x) then rmsnorm (x, w -> y), as one op. */
+static bool skip_xcol_on() { return false; }
 static rad_op collapse_norm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, rad_buf h,
                             rad_buf pre, rad_buf x, rad_buf y) {
     const std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd),
