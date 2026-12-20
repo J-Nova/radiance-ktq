@@ -20,6 +20,7 @@ Thank you to everyone who contributes code, kernels, reviews, bug reports, and f
 - **[@aex90832](https://codeberg.org/aex90832)**: `ERNIE-5.5-Flash` (`ernie55`) `dsa_query` band collision report and cross-release reproduction matrix against `libr4d_hy4flash` (Issue #244).
 - **[@corndog2000](https://codeberg.org/corndog2000)**: Stock `stilldeadcode/radiance:2.4.1` schema-compatibility and `Dockerfile.overlay` build reports (Issues #1, #2).
 - **[GlowsourceAI](https://huggingface.co/GlowsourceAI)**: Reported the TP2 non-P2P startup failure (`enable_peer: invalid device ordinal`) on Hugging Face, leading to the `RAD_FACT_P2P` host-mailbox `_host` AR twin fix across `libr4d_nemochonk` and `libr4d_museglimmer` (PR #389).
+- **[@jintakhan](https://codeberg.org/jintakhan)**: Reported the 3D operand shape refusal in `libr4d_nemochonk` `nemo_verify_had_quant_i8g128` (`had_quant_act_i8g` with `bf16[64, 24, 128]` on Qwen3.8-Flash-Next, Issue #404).
 - **[@krisf](https://codeberg.org/krisf)**: Hy4-flash X-07 `i8` latent KV cache ABI 46 row-sizing report and diagnosis (Issue #4).
 
 ## Upstream and Ecosystem Foundations

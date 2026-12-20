@@ -166,27 +166,12 @@ extern "C" int r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s) {
 
     const long n = (long)r4d_geti_or(a, "n", (tx->rank >= 1) ? (long)tx->shape[tx->rank - 1] : 0);
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    long M_x = 1, x_ld = n;
-    if (tx->rank == 1) {
-        if (tx->stride[0] != 1 || (long)tx->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (tx->rank == 2) {
-        if (tx->stride[1] != 1 || (long)tx->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_x = (long)tx->shape[0];
-        x_ld = (long)tx->stride[0];
-    } else {
+    long long M_x = 0, M_y = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &M_x);
+    const long long y_ld = r4d_rows_pitch_ge(ty, n, &M_y);
+    if (x_ld < n || y_ld < n || x_ld > 0xffffffffLL || y_ld > 0xffffffffLL || M_x < 1 || M_y < 1)
         return R4D_NO(RAD_E_SHAPE);
-    }
-    long M_y = 1, y_ld = n;
-    if (ty->rank == 1) {
-        if (ty->stride[0] != 1 || (long)ty->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (ty->rank == 2) {
-        if (ty->stride[1] != 1 || (long)ty->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_y = (long)ty->shape[0];
-        y_ld = (long)ty->stride[0];
-    } else {
-        return R4D_NO(RAD_E_SHAPE);
-    }
-    const long M = std::min<long>(M_x, (long)r4d_geti_or(a, "M", M_x));
+    const long M = std::min<long>((long)M_x, (long)r4d_geti_or(a, "M", M_x));
     if (M < 1 || M > 64 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
         return R4D_NO(RAD_E_SHAPE);
 

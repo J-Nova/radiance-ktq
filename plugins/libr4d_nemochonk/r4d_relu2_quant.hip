@@ -222,30 +222,33 @@ extern "C" int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStr
         (txo && txo->data && txo->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M_t = (long)tx->shape[0];
-    const long M   = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
-    const long n   = (long)r4d_geti_or(a, "n", (long)tx->shape[1]);
+    const long n   = (long)r4d_geti_or(a, "n", tx->rank >= 1 ? (long)tx->shape[tx->rank - 1] : 0);
     const long grp = (long)r4d_geti_or(a, "group", 256);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 0);
 
-    if (M < 1 || (grp != 128 && grp != 256) || n < grp || (n % grp) != 0 || !(limit > 0.0f))
+    if ((grp != 128 && grp != 256) || n < grp || (n % grp) != 0 || !(limit > 0.0f))
         return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
-        tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
-        (long)tx->shape[1] < n || (long)tq->shape[1] < n || (long)ts->shape[1] < n / grp)
+    long long xr = 0, qr = 0, sr = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
+    const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
+    const long long s_ld = r4d_rows_pitch_ge(ts, n / grp, &sr);
+    if (x_ld < n || q_ld < n || s_ld < n / grp || xr < 1 || qr < 1 || sr < 1)
         return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tx->data & 7u) || (tx->stride[0] & 3) ||
-        ((uintptr_t)tq->data & 3u) || (tq->stride[0] & 3))
+    const long M = std::min<long>((long)xr, (long)r4d_geti_or(a, "M", xr));
+    if (M < 1 || qr < M || sr < M) return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)tx->data & 7u) || (x_ld & 3) ||
+        ((uintptr_t)tq->data & 3u) || (q_ld & 3))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     uint16_t* xoptr = (txo && txo->data) ? (uint16_t*)txo->data : nullptr;
     long xo_ld = 0;
     if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (long)txo->shape[1] < n ||
-            ((uintptr_t)xoptr & 7u) || (txo->stride[0] & 3))
+        long long xor_ = 0;
+        const long long xop = r4d_rows_pitch_ge(txo, n, &xor_);
+        if (xop < n || xor_ < M || ((uintptr_t)xoptr & 7u) || (xop & 3))
             return R4D_NO(RAD_E_SHAPE);
-        xo_ld = (long)txo->stride[0];
+        xo_ld = (long)xop;
     }
 
     const int n_groups = (int)(n / grp);
@@ -259,22 +262,22 @@ extern "C" int r4d_rad_nemo_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStr
         if (ch)
             return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<2, r4dchain>), grid, blk, 0,
                             (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                            M, n_groups, (long)tx->stride[0], (long)tq->stride[0],
-                            (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                            M, n_groups, (long)x_ld, (long)q_ld,
+                            (long)s_ld, xo_ld, limit, inv_lim, round_c);
         return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<2, R4dUnchained>), grid, blk, 0,
                         (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_groups, (long)tx->stride[0], (long)tq->stride[0],
-                        (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        M, n_groups, (long)x_ld, (long)q_ld,
+                        (long)s_ld, xo_ld, limit, inv_lim, round_c);
     }
     if (ch)
         return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<1, r4dchain>), grid, blk, 0,
                         (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                        M, n_groups, (long)tx->stride[0], (long)tq->stride[0],
-                        (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        M, n_groups, (long)x_ld, (long)q_ld,
+                        (long)s_ld, xo_ld, limit, inv_lim, round_c);
     return R4D_EMIT(st, (relu2_clamped_had_quant_i8g_kernel<1, R4dUnchained>), grid, blk, 0,
                     (const uint16_t*)tx->data, (int8_t*)tq->data, (float*)ts->data, xoptr,
-                    M, n_groups, (long)tx->stride[0], (long)tq->stride[0],
-                    (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                    M, n_groups, (long)x_ld, (long)q_ld,
+                    (long)s_ld, xo_ld, limit, inv_lim, round_c);
 }
 
 extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream s) {
@@ -289,31 +292,34 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
         (tlv && tlv->data && tlv->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M_t = (long)tx->shape[0];
-    const long M   = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
-    const long n   = (long)r4d_geti_or(a, "n", (long)tx->shape[1]);
+    const long n   = (long)r4d_geti_or(a, "n", tx->rank >= 1 ? (long)tx->shape[tx->rank - 1] : 0);
     const long grp = (long)r4d_geti_or(a, "group", 32);
     const int  ue8 = (int)r4d_geti_or(a, "ue8m0", 1);
     const float limit = (float)r4d_getf(a, "limit", 16.0);
     const int round_c = (int)r4d_geti_or(a, "round", 1);
 
-    if (M < 1 || grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
+    if (grp != 32 || n < 128 || (n & 127) != 0 || !(limit > 0.0f))
         return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tq->rank != 2 || ts->rank != 2 ||
-        tx->stride[1] != 1 || tq->stride[1] != 1 || ts->stride[1] != 1 ||
-        (long)tx->shape[1] < n || (long)tq->shape[1] < n || (long)ts->shape[1] < n / 32)
+    long long xr = 0, qr = 0, sr = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
+    const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
+    const long long s_ld = r4d_rows_pitch_ge(ts, n / 32, &sr);
+    if (x_ld < n || q_ld < n || s_ld < n / 32 || xr < 1 || qr < 1 || sr < 1)
         return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tx->data & 7u) || (tx->stride[0] & 3) ||
-        ((uintptr_t)tq->data & 3u) || (tq->stride[0] & 3))
+    const long M = std::min<long>((long)xr, (long)r4d_geti_or(a, "M", xr));
+    if (M < 1 || qr < M || sr < M) return R4D_NO(RAD_E_SHAPE);
+    if (((uintptr_t)tx->data & 7u) || (x_ld & 3) ||
+        ((uintptr_t)tq->data & 3u) || (q_ld & 3))
         return R4D_NO(RAD_E_UNSUPPORTED);
 
     uint16_t* xoptr = (txo && txo->data) ? (uint16_t*)txo->data : nullptr;
     long xo_ld = 0;
     if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (long)txo->shape[1] < n ||
-            ((uintptr_t)xoptr & 7u) || (txo->stride[0] & 3))
+        long long xor_ = 0;
+        const long long xop = r4d_rows_pitch_ge(txo, n, &xor_);
+        if (xop < n || xor_ < M || ((uintptr_t)xoptr & 7u) || (xop & 3))
             return R4D_NO(RAD_E_SHAPE);
-        xo_ld = (long)txo->stride[0];
+        xo_ld = (long)xop;
     }
     const int32_t* lvptr = nullptr;
     if (tlv && tlv->data) {
@@ -332,20 +338,20 @@ extern "C" int r4d_rad_nemo_relu2_clamped_quant_fp8(const RadArgs* a, RadStream 
         if (ch)
             return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, r4dchain>), grid, blk, 0,
                             (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                            lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
-                            (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                            lvptr, M, n_b128, (long)x_ld, (long)q_ld,
+                            (long)s_ld, xo_ld, limit, inv_lim, round_c);
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<true, R4dUnchained>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
-                        (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        lvptr, M, n_b128, (long)x_ld, (long)q_ld,
+                        (long)s_ld, xo_ld, limit, inv_lim, round_c);
     }
     if (ch)
         return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, r4dchain>), grid, blk, 0,
                         (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                        lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
-                        (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                        lvptr, M, n_b128, (long)x_ld, (long)q_ld,
+                        (long)s_ld, xo_ld, limit, inv_lim, round_c);
     return R4D_EMIT(st, (relu2_clamped_quant_fp8_g32_kernel<false, R4dUnchained>), grid, blk, 0,
                     (const uint16_t*)tx->data, (uint8_t*)tq->data, (float*)ts->data, xoptr,
-                    lvptr, M, n_b128, (long)tx->stride[0], (long)tq->stride[0],
-                    (long)ts->stride[0], xo_ld, limit, inv_lim, round_c);
+                    lvptr, M, n_b128, (long)x_ld, (long)q_ld,
+                    (long)s_ld, xo_ld, limit, inv_lim, round_c);
 }
