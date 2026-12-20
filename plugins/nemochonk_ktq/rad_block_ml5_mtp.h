@@ -73,9 +73,6 @@ struct Ml5Mtp {
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_eh_fused = 0, op_join_fused = 0;
     rad_op op_eh_ar_fused = 0, op_x0_ar = 0, op_x0_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
-    rad_op pre_join_ar_h = 0, pre_head_ar_h = 0;
-    bool   pre_join_ar_done = false, pre_head_ar_done = false;
-    bool   pre_head_ar_reduce_rout = false;
     int64_t eh_ar_max_rows = 0, x0_ar_max_rows = 0;
     bool    eh_sharded = false;
     bool    need_ffn_x = true;
@@ -109,35 +106,6 @@ struct Ml5Mtp {
         }
         return rad_op_declared(b, "mtp_ar_join_norm_had_quant_i8g");
     }
-    /* Pre-resolve the fused MTP join AR op before SDSA declares reduce_out so TP4/TP8 falls back
-     * gracefully when a kernel library lacks the wide-world variant. */
-    bool probe_ar_join(RadBuilder* b, const Geom& geom) {
-        pre_join_ar_h = 0;
-        pre_join_ar_done = true;
-        if (!can_fuse_ar_join(b, geom)) return false;
-        if (w.shortcut_moe) {
-            const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_dual_norm_had_quant_i8g",
-                                        RAD_PARAMS(RAD_INT("world_size", geom.world),
-                                                   RAD_RANGE("M", 1, geom.max_seqs),
-                                                   RAD_INT("n", geom.n_embd),
-                                                   RAD_INT("group", w.act.g8),
-                                                   RAD_F64("eps", geom.eps),
-                                                   RAD_STR("dtype", "bf16")),
-                                        RAD_WEIGHTS(fn, sn));
-            if (h && rad_op_resolved(b, h)) pre_join_ar_h = h;
-        } else {
-            const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_norm_had_quant_i8g",
-                                        RAD_PARAMS(RAD_INT("world_size", geom.world),
-                                                   RAD_RANGE("M", 1, geom.max_seqs),
-                                                   RAD_INT("n", geom.n_embd),
-                                                   RAD_INT("group", w.act.g8),
-                                                   RAD_F64("eps", geom.eps),
-                                                   RAD_STR("dtype", "bf16")),
-                                        RAD_WEIGHTS(fn));
-            if (h && rad_op_resolved(b, h)) pre_join_ar_h = h;
-        }
-        return pre_join_ar_h != 0;
-    }
     bool dh_mapped = false;
     bool map_dh(RadBuilder* b) {
         if (dh_mapped) return true;
@@ -159,23 +127,6 @@ struct Ml5Mtp {
         uint32_t dh_rank = 0;
         return rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
                e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
-    }
-    bool probe_ar_head(RadBuilder* b, bool reduce_rout) {
-        pre_head_ar_h = 0;
-        pre_head_ar_done = true;
-        pre_head_ar_reduce_rout = reduce_rout;
-        if (!can_fuse_ar_head(b)) return false;
-        const rad_op h = RAD_OP_OPT(b, "mtp_ar_add2_rmsnorm_quant_i8",
-                                    RAD_PARAMS(RAD_INT("world_size", g.world),
-                                               RAD_RANGE("M", 1, g.max_seqs),
-                                               RAD_INT("n", E),
-                                               RAD_INT("group", DraftHeadQ2::W2_GROUP),
-                                               RAD_F64("eps", g.eps),
-                                               RAD_STR("dtype", "bf16"),
-                                               RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
-                                    RAD_WEIGHTS(norm));
-        if (h && rad_op_resolved(b, h)) pre_head_ar_h = h;
-        return pre_head_ar_h != 0;
     }
     rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
@@ -208,8 +159,6 @@ struct Ml5Mtp {
         if (!b || !w.final_hidden || !w.logits || !w.branch || !w.token || !w.head || !w.act.x ||
             (w.shortcut_moe && !w.route.x) || g.max_spec < 1)
             return RAD_E_INVAL;
-        pre_join_ar_h = pre_head_ar_h = 0;
-        pre_join_ar_done = pre_head_ar_done = false;
         const int64_t T = g.max_tok;
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { T, E });
@@ -373,7 +322,8 @@ struct Ml5Mtp {
      * history pass the proposal rows of x0 and r1 gathered to the front; the two MoE inputs. */
     int declare_join(RadBuilder* b, bool want_ffn_x = true) {
         const int64_t T = g.max_tok;
-        need_ffn_x = want_ffn_x;
+        /* Sequential MTP (!shortcut_moe) feeds w.act.x directly to mtp_moe's BF16 router. */
+        need_ffn_x = want_ffn_x || !w.shortcut_moe;
         op_sel_x = select(b, x0, tmp);
         op_sel_b = select(b, w.branch, r1);
         op_resid = rw(b, RAD_OP(b, "add",
@@ -410,8 +360,7 @@ struct Ml5Mtp {
             wrs[nwrs++] = w.route.s8;
             if (w.route.x) wrs[nwrs++] = w.route.x;
             const rad_buf rds[3] = { x0, tmp, w.branch };
-            rad_op h_ar = pre_join_ar_done ? pre_join_ar_h : 0;
-            if (!pre_join_ar_done && want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
+            if (want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_dual_norm_had_quant_i8g",
                                             RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -421,12 +370,11 @@ struct Ml5Mtp {
                                                        RAD_F64("eps", g.eps),
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
-                if (h && rad_op_resolved(b, h)) h_ar = h;
-            }
-            if (h_ar) {
-                rad_op_reads(b, h_ar, rds, 3);
-                rad_op_writes(b, h_ar, wrs, nwrs);
-                op_join_ar_fused = h_ar;
+                if (h && rad_op_resolved(b, h)) {
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_ar_fused = h;
+                }
             }
             if (!op_join_ar_fused && rad_op_declared(b, "mtp_join_dual_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_join_dual_norm_had_quant_i8g",
@@ -450,8 +398,7 @@ struct Ml5Mtp {
             wrs[nwrs++] = w.act.s8;
             if (need_ffn_x && w.act.x) wrs[nwrs++] = w.act.x;
             const rad_buf rds[3] = { x0, tmp, w.branch };
-            rad_op h_ar = pre_join_ar_done ? pre_join_ar_h : 0;
-            if (!pre_join_ar_done && want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
+            if (want_mtp_ar_fuse() && world_ok(g.world) && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_norm_had_quant_i8g",
                                             RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -461,12 +408,11 @@ struct Ml5Mtp {
                                                        RAD_F64("eps", g.eps),
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn));
-                if (h && rad_op_resolved(b, h)) h_ar = h;
-            }
-            if (h_ar) {
-                rad_op_reads(b, h_ar, rds, 3);
-                rad_op_writes(b, h_ar, wrs, nwrs);
-                op_join_ar_fused = h_ar;
+                if (h && rad_op_resolved(b, h)) {
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_ar_fused = h;
+                }
             }
             if (!op_join_ar_fused && rad_op_declared(b, "mtp_join_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_join_norm_had_quant_i8g",
@@ -489,11 +435,12 @@ struct Ml5Mtp {
      * (fused add_rmsnorm directly into `hidden` when available, eliminating the tmp/out/copy
      * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
      * mtp.draft_head.weight is present), and the drafter's declaration. */
-    int declare_head(RadBuilder* b, bool reduce_rout = false) {
+    int declare_head(RadBuilder* b, bool reduce_rout = false, bool allow_ar_head = true) {
         const int64_t T = g.max_tok;
         op_add_norm = 0;
         op_final = 0;
         op_norm = 0;
+        op_head_ar_fused = 0;
         if (rad_op_declared(b, "add_rmsnorm")) {
             const rad_op h = RAD_OP_OPT(b, "add_rmsnorm",
                                         RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -565,30 +512,26 @@ struct Ml5Mtp {
                                                nm.f("draft_head.scale"), hrows, E,
                                                head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
                                                grp_layer(layer), false, true));
-            RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
+            /* Declare fused AR+add2+RMSNorm+quant_i8 after mtp_moe and before dhead.declare_gemm
+             * so liveness for w.sout, w.branch, dq, ds, dsum stays in exact execution order. */
             op_head_ar_fused = 0;
-            if (want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) && n_ok(E) &&
-                g.max_seqs <= 64 && w.sout && !dhead.head_i8 && !dhead.head_bf16 &&
+            if (allow_ar_head && want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) &&
+                n_ok(E) && g.max_seqs <= 64 && w.sout && !dhead.head_i8 && !dhead.head_bf16 &&
                 rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8")) {
-                rad_op h = 0;
-                if (pre_head_ar_done && pre_head_ar_reduce_rout == reduce_rout) {
-                    h = pre_head_ar_h;
-                } else {
-                    const rad_op hc = RAD_OP_OPT(b, "mtp_ar_add2_rmsnorm_quant_i8",
-                                                 RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                            RAD_RANGE("M", 1, g.max_seqs),
-                                                            RAD_INT("n", E),
-                                                            RAD_INT("group", DraftHeadQ2::W2_GROUP),
-                                                            RAD_F64("eps", g.eps),
-                                                            RAD_STR("dtype", "bf16"),
-                                                            RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
-                                                 RAD_WEIGHTS(norm));
-                    if (hc && rad_op_resolved(b, hc)) h = hc;
-                }
-                if (h) {
-                    op_head_ar_fused = rw(b, h, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
+                const rad_op hc = RAD_OP_OPT(b, "mtp_ar_add2_rmsnorm_quant_i8",
+                                             RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                        RAD_RANGE("M", 1, g.max_seqs),
+                                                        RAD_INT("n", E),
+                                                        RAD_INT("group", DraftHeadQ2::W2_GROUP),
+                                                        RAD_F64("eps", g.eps),
+                                                        RAD_STR("dtype", "bf16"),
+                                                        RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
+                                             RAD_WEIGHTS(norm));
+                if (hc && rad_op_resolved(b, hc)) {
+                    op_head_ar_fused = rw(b, hc, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
                 }
             }
+            RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, hrows, hidden, dq, ds, dsum, dlog));
             Geom g_topk = g;
             if (shortlist_rows > 0) g_topk.vocab_off = 0;
             RAD_ARCH_TRY(dhead.topk.declare_topk(b, g_topk, g.max_seqs, hrows, kCoupleR, "bf16",

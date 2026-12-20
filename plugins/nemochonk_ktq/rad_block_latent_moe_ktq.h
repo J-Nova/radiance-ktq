@@ -159,27 +159,42 @@ struct NemoChonkRelu2Mlp {
             act.relu2_round = false;
             RAD_ARCH_TRY(act.declare(b, g, hup, ff, n_ff, "relu2", 0, true, false, clamp));
         }
-        if (want_fuse_up_relu2() && fuse_act_i8 && fg8 == RAD_SCALE_GROUP &&
+        const int64_t ig8 = in.g8;
+        const bool ig8_ok = (ig8 == RAD_SCALE_GROUP || ig8 == 256);
+        const bool fg8_ok = (fg8 == RAD_SCALE_GROUP || fg8 == 256);
+        const bool ws_ok = (ig8 == RAD_SCALE_GROUP && up.ws_dtype == RAD_BF16) ||
+                           (ig8 == 256 && (up.ws_dtype == RAD_U8 || up.ws_dtype == RAD_BF16));
+        if (want_fuse_up_relu2() && fuse_act_i8 && ig8_ok && fg8_ok &&
             up.i8 && up.i8_rot && !up.iqr && !up.op_q &&
-            up.w_dtype == RAD_I8 && up.ws_dtype == RAD_BF16 &&
-            up.w_group == RAD_SCALE_GROUP && std::strcmp(up.qdt_name, "i8a8h") == 0 &&
-            in.q8_fed && in.q8_rot && in.q8 && in.s8 && in.g8 == RAD_SCALE_GROUP &&
-            (n_ff % RAD_SCALE_GROUP) == 0 && (g.n_embd % RAD_SCALE_GROUP) == 0 &&
+            up.w_dtype == RAD_I8 && ws_ok &&
+            up.w_group == ig8 && std::strcmp(up.qdt_name, "i8a8h") == 0 &&
+            in.q8_fed && in.q8_rot && in.q8 && in.s8 &&
+            (n_ff % fg8) == 0 && (g.n_embd % ig8) == 0 &&
             rad_op_declared(b, "gemm_nt_q_relu2_had_i8g")) {
-            const int64_t hi = std::min<int64_t>(g.max_tok, 64);
+            auto try_up_relu2 = [&](int64_t max_r) -> rad_op {
+                const RadParam ps[7] = {
+                    RAD_RANGE("M", 1, max_r),
+                    RAD_INT("N", n_ff),
+                    RAD_INT("K", g.n_embd),
+                    RAD_INT("group", ig8),
+                    RAD_F64("limit", clamp),
+                    RAD_INT("round", 0),
+                    RAD_STR("dtype", "i8a8h"),
+                };
+                const rad_weight ws[2] = { up.w, up.ws };
+                return rad_decl_op_optional(b, "gemm_nt_q_relu2_had_i8g", ps, 7, ws, 2);
+            };
+            const int64_t hi = (ig8 == RAD_SCALE_GROUP && fg8 == RAD_SCALE_GROUP) ? 64 : 8;
             if (hi >= 1) {
-                const rad_op h = RAD_OP_OPT(b, "gemm_nt_q_relu2_had_i8g",
-                                            RAD_PARAMS(RAD_RANGE("M", 1, hi),
-                                                       RAD_INT("N", n_ff),
-                                                       RAD_INT("K", g.n_embd),
-                                                       RAD_INT("group", RAD_SCALE_GROUP),
-                                                       RAD_F64("limit", clamp),
-                                                       RAD_INT("round", 0),
-                                                       RAD_STR("dtype", "i8a8h")),
-                                            RAD_WEIGHTS(up.w, up.ws));
+                rad_op h = try_up_relu2(hi);
+                int64_t resolved_hi = hi;
+                if ((!h || !rad_op_resolved(b, h)) && hi > 8) {
+                    h = try_up_relu2(8);
+                    resolved_hi = 8;
+                }
                 if (h && rad_op_resolved(b, h)) {
                     op_up_relu2_i8g = rw(b, h, { in.q8, in.s8 }, { ff.q8, ff.s8 });
-                    if (op_up_relu2_i8g) up_relu2_rows = hi;
+                    if (op_up_relu2_i8g) up_relu2_rows = resolved_hi;
                 }
             }
         }
@@ -329,8 +344,8 @@ struct NemoChonkMoe {
     rad_op            op_fc1_qfp8 = 0;
     int64_t           fc1_qfp8_rows = 0;
     rad_op            op_lat_ar = 0, op_lat_ar_ov = 0, op_ln_arn4 = 0, op_ln_arn4_ov = 0,
-                      op_ln_arn6_nrank = 0, op_lat_gather_ar = 0, op_pack_ar3840 = 0,
-                      op_fc2_ar = 0, op_add = 0;
+                      op_ln_arn6_nrank = 0, op_ln_arn6_nrank_ov = 0, op_lat_gather_ar = 0,
+                      op_pack_ar3840 = 0, op_fc2_ar = 0, op_add = 0;
     int64_t           lat_gather_ar_max_rows = 0, pack_ar3840_max_rows = 0;
     PackAr3840Desc    pk_desc{};
     bool              shared_own_reduce = true;
@@ -621,7 +636,7 @@ struct NemoChonkMoe {
         op_fc1_qfp8 = 0;
         fc1_qfp8_rows = 0;
         op_lat_ar = op_lat_ar_ov = op_ln_arn4 = op_ln_arn4_ov = op_ln_arn6_nrank =
-            op_lat_gather_ar = op_pack_ar3840 = op_fc2_ar = op_add = 0;
+            op_ln_arn6_nrank_ov = op_lat_gather_ar = op_pack_ar3840 = op_fc2_ar = op_add = 0;
         lat_gather_ar_max_rows = pack_ar3840_max_rows = 0;
         pk_desc = {};
         if (!b || !pre) return RAD_E_INVAL;
@@ -761,12 +776,12 @@ struct NemoChonkMoe {
                     ln_nq.op_arn6 = h6;
                 }
             }
-            /* Stock v2.11.0 TP4 exact AR + RMSNorm + FWHT128 + i8g (ar_rmsnorm_had_quant_i8g_4rank
-             * under op ar_rmsnorm_had_quant_i8g with wire=0, group in {128, 256}). NormQuant::declare
-             * only handles world==2, so probe here via RAD_OP_OPT. */
+            /* Optional TP4 exact-wire (wire=0) AR + RMSNorm + FWHT128 + i8g (group in {128, 256}),
+             * probed for both wire=exact and wire=wht6 (exact-threshold rows) plus overlap=1 when
+             * prefill overlap is enabled. */
             op_ln_arn4 = 0;
             op_ln_arn4_ov = 0;
-            if (gn.world == 4 && gn.wire_exact && !g.w_bf16 &&
+            if (gn.world == 4 && !g.w_bf16 &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 && w.ln.x &&
                 (w.ln.g8 == 128 || w.ln.g8 == 256) && (s.latent % w.ln.g8) == 0 &&
                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
@@ -802,16 +817,19 @@ struct NemoChonkMoe {
                     }
                 }
             }
-            /* Optional TP4/TP8 wire=6 latent AR + RMSNorm + FWHT128 + i8g for n_lat % 512 == 0. */
+            /* Optional TP4/TP8 wire=6 latent AR + RMSNorm + FWHT128 + i8g (plus overlap=1 when
+             * prefill overlap is enabled) for n_lat % 512 == 0 and group in {128, 256}. */
             op_ln_arn6_nrank = 0;
+            op_ln_arn6_nrank_ov = 0;
             if ((gn.world == 4 || gn.world == 8) && !gn.wire_exact && !g.w_bf16 &&
                 w.ln.q8_fed && w.ln.q8_rot && w.ln.q8 && w.ln.s8 && w.ln.x &&
-                (s.latent % 512) == 0 &&
+                (w.ln.g8 == 128 || w.ln.g8 == 256) &&
+                (s.latent % 512) == 0 && (s.latent % w.ln.g8) == 0 &&
                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")) {
                 const rad_op h6n = RAD_OP_OPT(
                     b, "ar_rmsnorm_had_quant_i8g",
                     RAD_PARAMS(RAD_RANGE("M", 1, gn.max_tok), RAD_INT("n", s.latent),
-                               RAD_F64("eps", gn.eps), RAD_INT("group", w.ln.cg()),
+                               RAD_F64("eps", gn.eps), RAD_INT("group", w.ln.g8),
                                RAD_INT("world_size", gn.world), RAD_STR("dtype", gn.dtype),
                                RAD_F64("wadd", gn.wadd), RAD_INT("wire", 6)),
                     RAD_WEIGHTS(w_lnorm));
@@ -821,6 +839,23 @@ struct NemoChonkMoe {
                     rad_op_reads(b, h6n, rds6, 1);
                     rad_op_writes(b, h6n, wrs6, 4);
                     op_ln_arn6_nrank = h6n;
+                }
+                if (want_prefill_overlap() && op_ln_arn6_nrank) {
+                    const rad_op h6no = RAD_OP_OPT(
+                        b, "ar_rmsnorm_had_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", 1, gn.max_tok), RAD_INT("n", s.latent),
+                                   RAD_F64("eps", gn.eps), RAD_INT("group", w.ln.g8),
+                                   RAD_INT("world_size", gn.world), RAD_STR("dtype", gn.dtype),
+                                   RAD_F64("wadd", gn.wadd), RAD_INT("wire", 6),
+                                   RAD_INT("overlap", 1)),
+                        RAD_WEIGHTS(w_lnorm));
+                    if (h6no && rad_op_resolved(b, h6no)) {
+                        const rad_buf rds6[1] = { w.lat.x };
+                        const rad_buf wrs6[4] = { w.ln.q8, w.ln.s8, w.ln.x, w.lat.x };
+                        rad_op_reads(b, h6no, rds6, 1);
+                        rad_op_writes(b, h6no, wrs6, 4);
+                        op_ln_arn6_nrank_ov = h6no;
+                    }
                 }
             }
             op_lat_gather_ar = 0;
@@ -956,18 +991,20 @@ struct NemoChonkMoe {
     bool ln_takes_ar(int64_t T) const {
         return ln_nq.takes_ar(T) ||
                (ln_nq.op_arn6 != 0 && !ar_wire_is_exact(ln_nq.gm, T)) ||
-               (op_ln_arn4 != 0 && ln_nq.gm.wire_exact) ||
-               (op_ln_arn6_nrank != 0 && !ln_nq.gm.wire_exact);
+               (op_ln_arn4 != 0 && (ln_nq.gm.wire_exact || ar_wire_is_exact(ln_nq.gm, T))) ||
+               (op_ln_arn6_nrank != 0 && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, T));
     }
     void step_ln_nq(RadCtx* c, int64_t T, bool lane1_ov = false) const {
-        if (op_ln_arn4 && ln_nq.gm.wire_exact) {
-            const rad_op h = (lane1_ov && op_ln_arn4_ov) ? op_ln_arn4_ov : op_ln_arn4;
+        if (op_ln_arn6_nrank && !ln_nq.gm.wire_exact && !ar_wire_is_exact(ln_nq.gm, T)) {
+            const rad_op h = (lane1_ov && op_ln_arn6_nrank_ov) ? op_ln_arn6_nrank_ov
+                                                               : op_ln_arn6_nrank;
             RAD_ISSUE_N(c, h, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
                         brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
             return;
         }
-        if (op_ln_arn6_nrank && !ln_nq.gm.wire_exact) {
-            RAD_ISSUE_N(c, op_ln_arn6_nrank, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
+        if (op_ln_arn4 && (ln_nq.gm.wire_exact || ar_wire_is_exact(ln_nq.gm, T))) {
+            const rad_op h = (lane1_ov && op_ln_arn4_ov) ? op_ln_arn4_ov : op_ln_arn4;
+            RAD_ISSUE_N(c, h, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
                         brows(w.ln.q8, T), brows(w.ln.s8, T), brows(w.ln.x, T));
             return;
         }
@@ -982,17 +1019,23 @@ struct NemoChonkMoe {
     bool can_overlap() const {
         return g.world > 1 && moe.op_ar == 0 && !shared.op_ar && !op_add &&
                (op_lat_ar != 0 || op_lat_ar_ov != 0 || ln_nq.op_arn6 != 0 || ln_nq.op_arn != 0 ||
-                op_ln_arn4 != 0 || op_ln_arn4_ov != 0 || op_ln_arn6_nrank != 0);
+                op_ln_arn4 != 0 || op_ln_arn4_ov != 0 || op_ln_arn6_nrank != 0 ||
+                op_ln_arn6_nrank_ov != 0);
     }
 
     void step_pre_ar(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
-        step_fc1(c, batch, T);
-        const bool do_tap = lat_tap_on && !lat_tap_done && batch->phase != RAD_PHASE_DECODE && T > 0;
+        const bool do_tap = lat_tap_on && !lat_tap_done && batch && batch->phase != RAD_PHASE_DECODE && T > 0;
         int64_t tap_n = 0;
         if (do_tap) {
+            fc1.step(c, w.shortcut, w.lat.x, T);
             tap_n = std::min<int64_t>(T, lat_tap_target - lat_tap_written);
             if (tap_n > 0) lat_tap_capture_lat(c, tap_n);
+            const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+                                    (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
+            if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
+        } else {
+            step_fc1(c, batch, T);
         }
         moe.step(c, batch, nullptr);
         if (tap_n > 0) lat_tap_capture_route_and_write(c, tap_n);
@@ -1169,12 +1212,17 @@ private:
     }
 
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        step_fc1(c, batch, T);
         const bool do_tap = lat_tap_on && !lat_tap_done && batch && batch->phase != RAD_PHASE_DECODE && T > 0;
         int64_t tap_n = 0;
         if (do_tap) {
+            fc1.step(c, w.shortcut, w.lat.x, T);
             tap_n = std::min<int64_t>(T, lat_tap_target - lat_tap_written);
             if (tap_n > 0) lat_tap_capture_lat(c, tap_n);
+            const bool skip_lat_q = moe.use_mx_up_relu2(T) &&
+                                    (!batch || !(batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu));
+            if (has_lat_q && !skip_lat_q) lat_q.step(c, T);
+        } else {
+            step_fc1(c, batch, T);
         }
         const bool use_side = want_side_shared() && want_prefill_overlap() && g.world > 1 &&
                               T <= moe.c.rows;

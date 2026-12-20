@@ -641,7 +641,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     w.route = m.mtp_shortcut_moe ? m.route : m.act;
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     Sdsa::Config sc = m.sdsa_cfg;
-    sc.reduce_out = !m.mtp.probe_ar_join(b, g);
+    sc.reduce_out = (g.world > 1);
     sc.prune_history = g.max_seqs > 1;
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
@@ -649,32 +649,33 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     const char* sh_base = m.mtp.nm.f("blk.%d.ffn_up_shexp", l);
     RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
         b, m.mtp.nm, g, sh_base, { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
+    const char* fc1_base = m.mtp.nm.f("blk.%d.ffn_latent_in", l);
+    RAD_ARCH_TRY(m.mtp_moe.fc1.probe(
+        b, m.mtp.nm, g, fc1_base,
+        { m.mtp.nm.ckpt("%s.routed_expert_down_proj.weight", Ml5Mtp::kPre) }));
     const bool need_mtp_ffn_x =
-        !m.trunk_i8 || linear_needs_bf16_x(b, m.mtp_moe.shared.up, m.act,
-                                           m.mtp.nm.f("%s.weight", sh_base));
+        !m.mtp_shortcut_moe || !m.trunk_i8 ||
+        linear_needs_bf16_x(b, m.mtp_moe.shared.up, m.act, m.mtp.nm.f("%s.weight", sh_base)) ||
+        linear_needs_bf16_x(b, m.mtp_moe.fc1, m.act, m.mtp.nm.f("%s.weight", fc1_base));
     RAD_ARCH_TRY(m.mtp.declare_join(b, need_mtp_ffn_x));
-    /* When mtp_ar_add2_rmsnorm_quant_i8 resolves on TP2/TP4/TP8 + U2 draft head, skip MTP MoE's
-     * shared all_reduce and routed+shared add and fuse both into step_head. */
+    if (m.mtp.op_join_ar_fused) m.mtp_sdsa.op_ar = 0;
+
+    /* Declare MTP MoE before op_head_ar_fused so shared.sharded and fc2_sharded are known exactly
+     * and every op stays in chronological liveness order. When mtp_ar_add2_rmsnorm_quant_i8
+     * resolves, suppress MTP MoE's standalone reductions and add so step_head fuses them. */
     NemoChonkMoe::Config mc = m.mtp_moe_cfg;
-    RAD_ARCH_TRY(m.mtp_moe.fc2.probe(
-        b, m.mtp.nm, g, m.mtp.nm.f("blk.%d.ffn_latent_out", l),
-        { m.mtp.nm.ckpt("%s.routed_expert_up_proj.weight", Ml5Mtp::kPre) }));
-    const int64_t mtp_fc2_g8 = m.mtp_moe.fc2.probed_i8 ? m.mtp_moe.fc2.probed_g8 : m.fc2_g8;
-    const bool fc2_will_shard = NemoChonkMoe::want_shard_fc2() && (g.world == 2 || g.world == 4) &&
-                                m.mtp_moe.fc2.probed_i8 && mtp_fc2_g8 == 128 &&
-                                (m.moe_shape.latent % ((int64_t)g.world * 128)) == 0;
-    const bool fuse_head_ar = m.mtp.probe_ar_head(b, fc2_will_shard);
-    mc.combine = !fuse_head_ar;
-    m.mtp_moe.shared_own_reduce = !fuse_head_ar;
-    m.mtp_moe.fc2_own_reduce = !fuse_head_ar;
+    mc.combine = true;
+    m.mtp_moe.shared_own_reduce = true;
+    m.mtp_moe.fc2_own_reduce = true;
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.mtp_moe_wire,
                                    Ml5Mtp::kPre,
                                    m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
-    RAD_ARCH_TRY(m.mtp.declare_head(b, fuse_head_ar && m.mtp_moe.fc2_sharded));
-    if (fuse_head_ar && !m.mtp.op_head_ar_fused) {
-        fprintf(stderr, "radiance: nemochonk_ktq: mtp_ar_add2_rmsnorm_quant_i8 declared "
-                        "but failed to resolve\n");
-        return RAD_E_UNSUPPORTED;
+    const bool can_fuse_head_ar = (g.world > 1) && m.mtp_moe.shared.sharded;
+    RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.fc2_sharded, can_fuse_head_ar));
+    if (m.mtp.op_head_ar_fused) {
+        m.mtp_moe.shared.op_ar = 0;
+        m.mtp_moe.op_fc2_ar = 0;
+        m.mtp_moe.op_add = 0;
     }
     m.have_mtp = true;
     return RAD_OK;
@@ -1008,10 +1009,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.moe.declare_post_ar(b, nm, nm.ckpt("layers.%d", j), pk_p));
             if (lane1_win && lay.moe.can_overlap()) {
                 m.dual_lane = true;
-                if (lay.mix_write.fused_read_rows() < g.max_tok) {
+                if (!lay.mix_write.all_rows_fused_read()) {
                     if (!lay.ffn_read.op_fused_i8) l1_uses_rd = true;
                 }
-                if (need_ffn_x || lay.mix_write.fused_read_rows() < g.max_tok) {
+                if (need_ffn_x || !lay.mix_write.all_rows_fused_read()) {
                     if (need_ffn_x || !lay.ffn_read.op_fused_i8) l1_uses_ffn_x = true;
                 }
                 if (m.ffn_act.q8) l1_uses_ffn_q8 = true;

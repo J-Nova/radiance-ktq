@@ -211,16 +211,16 @@ struct Sdsa {
         RAD_ARCH_TRY(declare_act(b, nm, g, &w->attn, "sdsa.attn", lq));
         w->q_sh = w->o_sh_x = w->o_sh_q8 = w->o_sh_s8 = 0;
         const bool q_exch_ok =
-            (g.world == 2 && T >= 2 &&
+            (g.world == 2 &&
              rad_op_declared(b, "sdsa_tp2_q_exchange") &&
              rad_op_declared(b, "sdsa_tp2_o_exchange_i8g")) ||
-            ((g.world == 4 || g.world == 8) && T >= g.world &&
+            ((g.world == 4 || g.world == 8) &&
              rad_op_declared(b, "sdsa_tp_q_exchange") &&
              rad_op_declared(b, "sdsa_tp_o_exchange_i8g"));
         if (q_exch_ok && sdsa_row_shard_min_tok() > 0 &&
             w->attn.q8_fed && w->attn.q8_rot && w->attn.q8 && w->attn.s8 &&
             (w->attn.g8 == 128 || w->attn.g8 == 256)) {
-            const int64_t sh_T = (T + g.world - 1) / g.world;
+            const int64_t sh_T = std::max<int64_t>(1, (T + g.world - 1) / g.world);
             w->q_sh    = decl_b(b, nm.f("sdsa.q_sh"), RAD_BF16, { sh_T, q_dim });
             w->o_sh_x  = decl_b(b, nm.f("sdsa.o_sh_x"), RAD_BF16, { sh_T, q_dim });
             w->o_sh_q8 = decl_b(b, nm.f("sdsa.o_sh_q8"), RAD_I8, { sh_T, q_dim });
@@ -467,7 +467,6 @@ struct Sdsa {
             if (score_l3_bytes() > 0) {
                 for (int ci = 0; ci < kCuL3Steps; ++ci) {
                     const int64_t step_v = kScoreSliceAlign << ci;
-                    if (step_v >= T) break;
                     op_cu_fill_l3[ci] = rw(b, RAD_OP(b, "fill",
                                                      RAD_PARAMS(RAD_RANGE("M", 1, 1),
                                                                 RAD_INT("n", 1),
@@ -647,9 +646,9 @@ struct Sdsa {
         /* Prefill MQA with fused o_q/o_scale (stock or libr4d_nemochonk override on mqa_attn_sparse)
          * takes priority on M >= 65. Fall back to unfused nemo_mqa_attn_sparse only when fused
          * o_q/o_scale fails to resolve or RADIANCE_NEMO_SDSA_STOCK_PF=0. */
-        if (want_sdsa_stock_pf() && can_oq && T >= 65) {
+        if (want_sdsa_stock_pf() && can_oq) {
             const rad_op hpf = RAD_OP_OPT(b, "mqa_attn_sparse",
-                                          RAD_PARAMS(RAD_RANGE("M", 65, T),
+                                          RAD_PARAMS(RAD_RANGE("M", 65, std::max<int64_t>(T, 65)),
                                                      RAD_INT("heads", n_heads / g.world),
                                                      RAD_INT("head_dim", kHeadDim),
                                                      RAD_INT("block_size", kKvBlock),
@@ -669,9 +668,9 @@ struct Sdsa {
             }
         }
         if (!op_attn_pf_oq && (!want_sdsa_stock_pf() || can_oq) &&
-            cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
+            cfg.fp8_kv && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
             const rad_op hnpf = RAD_OP_OPT(b, "nemo_mqa_attn_sparse",
-                                           RAD_PARAMS(RAD_RANGE("M", 65, T),
+                                           RAD_PARAMS(RAD_RANGE("M", 65, std::max<int64_t>(T, 65)),
                                                       RAD_INT("heads", n_heads / g.world),
                                                       RAD_INT("head_dim", kHeadDim),
                                                       RAD_INT("block_size", kKvBlock),
@@ -692,21 +691,22 @@ struct Sdsa {
          * default 512): exchanges query rows so each rank runs all query heads over 1/world of
          * the tokens, cutting sparse paged KV HBM reads across 16K..1M contexts. Keeps TP2 on
          * sdsa_tp2_*_exchange* and probes sdsa_tp_{q,o}_exchange* for TP4/TP8. */
-        const bool tp2_exch = (g.world == 2 && T >= 2 &&
+        const bool tp2_exch = (g.world == 2 &&
                                rad_op_declared(b, "sdsa_tp2_q_exchange") &&
                                rad_op_declared(b, "sdsa_tp2_o_exchange_i8g"));
-        const bool tpn_exch = ((g.world == 4 || g.world == 8) && T >= g.world &&
+        const bool tpn_exch = ((g.world == 4 || g.world == 8) &&
                                rad_op_declared(b, "sdsa_tp_q_exchange") &&
                                rad_op_declared(b, "sdsa_tp_o_exchange_i8g"));
         if (!cfg.prune_history && (tp2_exch || tpn_exch) && can_oq &&
             sdsa_row_shard_min_tok() > 0 && w.q_sh && w.o_sh_x && w.o_sh_q8 && w.o_sh_s8) {
-            const int64_t sh_T = (T + g.world - 1) / g.world;
+            const int64_t sh_T = std::max<int64_t>(1, (T + g.world - 1) / g.world);
             const int64_t m_lo = g.world;
+            const int64_t m_hi = std::max<int64_t>(T, m_lo);
             const char* q_op_name = tp2_exch ? "sdsa_tp2_q_exchange" : "sdsa_tp_q_exchange";
             const char* o_op_name = tp2_exch ? "sdsa_tp2_o_exchange_i8g" : "sdsa_tp_o_exchange_i8g";
             const rad_op hq = RAD_OP_OPT(b, q_op_name,
                                          RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                    RAD_RANGE("M", m_lo, T),
+                                                    RAD_RANGE("M", m_lo, m_hi),
                                                     RAD_INT("local_q", local_q),
                                                     RAD_STR("dtype", "bf16")),
                                          RAD_NOWEIGHTS);
@@ -721,7 +721,7 @@ struct Sdsa {
                                          RAD_NOWEIGHTS);
             const rad_op ho = RAD_OP_OPT(b, o_op_name,
                                          RAD_PARAMS(RAD_INT("world_size", g.world),
-                                                    RAD_RANGE("M", m_lo, T),
+                                                    RAD_RANGE("M", m_lo, m_hi),
                                                     RAD_INT("local_q", local_q),
                                                     RAD_INT("group", w.attn.g8)),
                                          RAD_NOWEIGHTS);

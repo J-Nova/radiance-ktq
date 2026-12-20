@@ -1095,16 +1095,17 @@ void test_allg128_and_pack_ar3840() {
         pk.want_x1 = false;
         assert(moe.declare_post_ar(&b, nm, pre, &pk) == RAD_OK);
 
+        assert(moe.shared.op_up_relu2_i8g != 0);
         if (tg8 == 128) {
-            assert(moe.shared.op_up_relu2_i8g != 0);
+            assert(moe.shared.up_relu2_rows == 64);
             assert(moe.op_fc1_qfp8 != 0);
         } else {
-            assert(moe.shared.op_up_relu2_i8g == 0);
+            assert(moe.shared.up_relu2_rows == 8);
             assert(moe.op_fc1_qfp8 == 0);
         }
         assert(moe.op_pack_ar3840 != 0);
 
-        /* T = 4 decode/verify: uses packed 3840 collective + (on g128) gemm_nt_q_relu2_had_i8g. */
+        /* T = 4 decode/verify: uses packed 3840 collective + gemm_nt_q_relu2_had_i8g (g128 and IQ8R g256). */
         {
             int32_t cu[2] = { 0, 4 };
             RadBatch batch{};
@@ -1122,7 +1123,7 @@ void test_allg128_and_pack_ar3840() {
                 if (on == "gemm_nt_q_relu2_had_i8g") saw_up_r2 = true;
             }
             assert(saw_pack);
-            assert(saw_up_r2 == (tg8 == 128));
+            assert(saw_up_r2);
             assert(report_lint(lint_step(b, { &c })) == 0);
         }
 
@@ -1432,10 +1433,14 @@ void test_flash422b_declare_tp4_tp8() {
             assert(m.mtp.dhead.op_drerank != 0);
         }
 
-        int n_clamp_a = 0, n_logit_topk = 0, n_logit_scatter = 0, n_logit_fused = 0;
+        int n_clamp_a = 0, n_nemo_chunk = 0, n_logit_topk = 0, n_logit_scatter = 0, n_logit_fused = 0;
         int n_ln_hq_5632 = 0, n_ar_ln4 = 0;
         for (const auto& o : b.ops) {
             if (o.op == "nemo_gdp_clamp_a") ++n_clamp_a;
+            if (o.op == "nemo_gdp_chunk") {
+                assert(op_param_f(o, "decay_lower_bound") == -20.0);
+                ++n_nemo_chunk;
+            }
             if (o.op == "nemo_router_sigmoid_topk") {
                 assert(op_param_i(o, "bias_logit") == 1);
                 ++n_logit_topk;
@@ -1454,21 +1459,32 @@ void test_flash422b_declare_tp4_tp8() {
                 op_param_i(o, "wire") == 0 && op_param_i(o, "group") == 128)
                 ++n_ar_ln4;
         }
-        assert(n_clamp_a == 40);
+        assert(n_clamp_a == 0);
+        assert(n_nemo_chunk == 40);
         assert(n_logit_topk == 37);
         assert(n_logit_scatter == 37);
         assert(n_logit_fused == 37);
         assert(n_ln_hq_5632 == 13); /* 12 trunk SDSA + 1 MTP SDSA */
         if (world == 4 && wire_exact) assert(n_ar_ln4 >= 36);
 
-        /* BUG-1: bounded decay must disable gdp_update_fused22 even on TP4 gdp_out i8 g=128. */
+        /* Native bounded-decay prefill (nemo_gdp_chunk, zero clamp_a) and decode fused22
+         * (nemo_gdp_update_rsplit on TP4 H=10 gdp_i8; disabled on BF16 gdp_out and TP8 H=5 odd). */
         int n_gdp = 0, n_moe = 0;
         for (const auto& lay : m.layers) {
             if (lay.bl.mixer == 'M') {
                 ++n_gdp;
-                assert(lay.gdp.op_clamp_a != 0);
-                assert(lay.gdp.op_update_fused22 == 0);
-                if (tp4_gdp_i8) assert(lay.gdp.out.probed_i8 && lay.gdp.out.probed_g8 == 128);
+                assert(lay.gdp.op_clamp_a == 0);
+                assert(lay.gdp.op_chunk != 0 && b.op_of(lay.gdp.op_chunk)->op == "nemo_gdp_chunk");
+                if (world == 4 && tp4_gdp_i8) {
+                    assert(lay.gdp.out.probed_i8 && lay.gdp.out.probed_g8 == 128);
+                    assert(lay.gdp.op_update_fused22 != 0);
+                    const auto* f22 = b.op_of(lay.gdp.op_update_fused22);
+                    assert(f22 && f22->op == "nemo_gdp_update_rsplit");
+                    assert(op_param_f(*f22, "decay_lower_bound") == -20.0);
+                    assert(std::fabs(op_param_f(*f22, "norm_eps") - 1e-5) < 1e-9);
+                } else {
+                    assert(lay.gdp.op_update_fused22 == 0);
+                }
             }
             if (lay.bl.ffn == 'E') {
                 ++n_moe;
@@ -1544,6 +1560,24 @@ void test_flash422b_declare_tp4_tp8() {
             RadCtx sc{ &b, &batch };
             nemochonk_ktq::step(&sc, &batch);
             assert(sc.step_fail.empty());
+            if (world == 4 && tp4_gdp_i8 && T == 4) {
+                int n_f22_iss = 0, n_conv_iss = 0;
+                for (const auto& is : sc.issues) {
+                    const std::string& on = b.op_of(is.op)->op;
+                    if (on == "nemo_gdp_update_rsplit" && is.opd.size() == 22) ++n_f22_iss;
+                    if (on == "ple_conv") ++n_conv_iss;
+                }
+                assert(n_f22_iss == 40 && n_conv_iss == 0);
+            }
+            if (T == 1024) {
+                int n_chunk_iss = 0, n_clamp_iss = 0;
+                for (const auto& is : sc.issues) {
+                    const std::string& on = b.op_of(is.op)->op;
+                    if (on == "nemo_gdp_chunk") ++n_chunk_iss;
+                    if (on == "nemo_gdp_clamp_a") ++n_clamp_iss;
+                }
+                assert(n_chunk_iss == 40 && n_clamp_iss == 0);
+            }
             if (world == 8 && T == 16) {
                 int n_oneshot_wres = 0, n_local_wres = 0, n_ar = 0, n_lat_ar = 0;
                 for (const auto& is : sc.issues) {
@@ -1974,8 +2008,11 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
         assert(rr.op != 0 && b.op_of(rr.op)->op == "wres_read_had_quant_i8g_dual");
     }
     {
+        /* Fallback when nemo_gdp_chunk and gdp_post_had_quant_i8g are absent and fused22 is off:
+         * falls back to stock gdp_gate_norm_had_quant_i8g + nemo_gdp_clamp_a + stock gdp_chunk. */
         RadBuilder b{};
         b.undeclared.insert("gdp_post_had_quant_i8g");
+        b.undeclared.insert("nemo_gdp_chunk");
         b.encs = {
             { "blk.0.gdp_in.weight", mk_iq8r(256) },
             { "layers.0.attention.wq.weight", mk_iq8r(256) },
@@ -2008,12 +2045,85 @@ void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
         cdecl.kind = RAD_KV_CONV; cdecl.dtype = RAD_BF16; cdecl.n_head_kv = 1;
         cdecl.head_dim = cfg.conv_dim(); cdecl.conv_width = cfg.conv_width;
         assert(GdpQ::buffers(&b, nm, g, cfg, &w, true, 128) == RAD_OK);
+        setenv("RADIANCE_NEMO_GDP_FUSED22", "0", 1);
         GdpQ gdp{};
         assert(gdp.declare(&b, nm, g, cfg, 0, rad_decl_kv_group(&b, "gdp_s", &sdecl),
                            rad_decl_kv_group(&b, "gdp_c", &cdecl), w,
                            GdpQ::Src::from(nm, "layers.0.attention")) == RAD_OK);
+        unsetenv("RADIANCE_NEMO_GDP_FUSED22");
         assert(gdp.op_post_i8 != 0 && b.op_of(gdp.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
+        assert(gdp.op_clamp_a != 0 && b.op_of(gdp.op_clamp_a)->op == "nemo_gdp_clamp_a");
+        assert(gdp.op_chunk != 0 && b.op_of(gdp.op_chunk)->op == "gdp_chunk");
         assert(gdp.op_update_fused22 == 0);
+    }
+    {
+        /* Stock-only fallback (no libr4d_nemochonk ops): bounded_decay refuses safely; unbounded
+         * decay falls back to stock gdp_update, gdp_chunk, and gdp_gate_norm_had_quant_i8g. */
+        RadBuilder b{};
+        b.undeclared.insert("gdp_post_had_quant_i8g");
+        b.undeclared.insert("nemo_gdp_update_rsplit");
+        b.undeclared.insert("nemo_gdp_chunk");
+        b.undeclared.insert("nemo_gdp_clamp_a");
+        b.encs = {
+            { "blk.0.gdp_in.weight", mk_iq8r(256) },
+            { "layers.0.attention.wq.weight", mk_iq8r(256) },
+            { "layers.0.attention.wk.weight", mk_iq8r(256) },
+            { "layers.0.attention.wv.weight", mk_iq8r(256) },
+            { "layers.0.attention.wo_gate.weight", mk_iq8r(256) },
+            { "layers.0.attention.w_decay.weight", mk_bf16() },
+            { "layers.0.attention.w_beta.weight", mk_bf16() },
+            { "blk.0.gdp_out.weight", mk_iq8r(128) },
+            { "layers.0.attention.wo.weight", mk_iq8r(128) },
+        };
+        Geom g{};
+        g.n_embd = 5632; g.max_tok = 64; g.max_seqs = 4; g.world = 4; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 256;
+        GdpQ::Config cfg{};
+        cfg.n_head_all = 40; cfg.n_head = 10; cfg.head_k = 128; cfg.head_v = 64;
+        cfg.conv_width = 4; cfg.householder = 3; cfg.norm_eps = 1e-5;
+        cfg.decay_lower_bound = -20.0;
+        Names nm{};
+        GdpQ::Wire w{};
+        w.h.x = decl_b(&b, "act_x", RAD_BF16, { 64, 5632 });
+        w.h.q8 = decl_b(&b, "act_q8", RAD_I8, { 64, 5632 });
+        w.h.s8 = decl_b(&b, "act_s8", RAD_F32, { 64, 5632 / 256 });
+        w.h.g8 = 256; w.h.q8_fed = true; w.h.q8_rot = true;
+        w.out = decl_b(&b, "branch", RAD_BF16, { 64, 5632 });
+        RadKVGroupDecl sdecl{};
+        sdecl.kind = RAD_KV_LINEAR; sdecl.dtype = RAD_F32; sdecl.n_head_kv = cfg.n_head;
+        sdecl.state_dim[0] = cfg.head_v; sdecl.state_dim[1] = cfg.head_k;
+        RadKVGroupDecl cdecl{};
+        cdecl.kind = RAD_KV_CONV; cdecl.dtype = RAD_BF16; cdecl.n_head_kv = 1;
+        cdecl.head_dim = cfg.conv_dim(); cdecl.conv_width = cfg.conv_width;
+        assert(GdpQ::buffers(&b, nm, g, cfg, &w, true, 128) == RAD_OK);
+        rad_kvgroup kvs = rad_decl_kv_group(&b, "gdp_s", &sdecl);
+        rad_kvgroup kvc = rad_decl_kv_group(&b, "gdp_c", &cdecl);
+        GdpQ gdp_fail{};
+        assert(gdp_fail.declare(&b, nm, g, cfg, 0, kvs, kvc, w,
+                                GdpQ::Src::from(nm, "layers.0.attention")) == RAD_E_UNSUPPORTED);
+        assert(gdp_fail.op_update_fused22 == 0);
+
+        RadBuilder b2{};
+        b2.undeclared = b.undeclared;
+        b2.encs = b.encs;
+        Names nm2{};
+        GdpQ::Wire w2{};
+        w2.h.x = decl_b(&b2, "act_x", RAD_BF16, { 64, 5632 });
+        w2.h.q8 = decl_b(&b2, "act_q8", RAD_I8, { 64, 5632 });
+        w2.h.s8 = decl_b(&b2, "act_s8", RAD_F32, { 64, 5632 / 256 });
+        w2.h.g8 = 256; w2.h.q8_fed = true; w2.h.q8_rot = true;
+        w2.out = decl_b(&b2, "branch", RAD_BF16, { 64, 5632 });
+        cfg.decay_lower_bound = -INFINITY;
+        assert(GdpQ::buffers(&b2, nm2, g, cfg, &w2, true, 128) == RAD_OK);
+        GdpQ gdp_unb{};
+        assert(gdp_unb.declare(&b2, nm2, g, cfg, 0, rad_decl_kv_group(&b2, "gdp_s", &sdecl),
+                               rad_decl_kv_group(&b2, "gdp_c", &cdecl), w2,
+                               GdpQ::Src::from(nm2, "layers.0.attention")) == RAD_OK);
+        assert(gdp_unb.op_post_i8 != 0 && b2.op_of(gdp_unb.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
+        assert(gdp_unb.op_clamp_a == 0);
+        assert(gdp_unb.op_chunk != 0 && b2.op_of(gdp_unb.op_chunk)->op == "gdp_chunk");
+        assert(gdp_unb.op_update != 0 && b2.op_of(gdp_unb.op_update)->op == "gdp_update");
+        assert(gdp_unb.op_update_fused22 != 0 && b2.op_of(gdp_unb.op_update_fused22)->op == "gdp_update");
     }
     std::printf("  -> Flash-422B MXFP4 K=1536/down-decouple + moe_ktq_up_mod4 + stock fallbacks OK\n");
 }
@@ -2375,7 +2485,7 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
         }
         assert(n_rk_w == 12 * 2 * nc);
 
-        int n_up_rk = 0, n_dn_rk = 0;
+        int n_up_rk = 0, n_dn_rk = 0, n_dng_rk = 0;
         for (const auto& o : b.ops) {
             if (o.op == KTQI_OP_MOE_UP_RK) {
                 ++n_up_rk;
@@ -2398,17 +2508,32 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
                 assert(op_param_s(o, "codebook") == "mad");
                 assert((int)o.w.size() == nc);
             }
+            if (o.op == "moe_ktq_down_ragged_gather") {
+                ++n_dng_rk;
+                assert(op_param_i(o, "N") == 1536);
+                assert(op_param_i(o, "n_expert") == 512 / world);
+                assert(op_param_i(o, "n_chunks") == nc);
+                assert(op_param_i(o, "chunk_exp") == 64);
+                assert(op_param_i(o, "top_k") == 10);
+                assert(op_param_i(o, "m") == 40);
+                assert(op_param_i(o, "h_rot") == 1);
+                assert(op_param_i(o, "hc_n") == 0);
+                assert(op_param_i(o, "gated") == 0);
+                assert(op_param_i(o, "chain") == 0);
+                assert((int)o.w.size() == nc);
+            }
         }
-        assert(n_up_rk == 12 && n_dn_rk == 12);
+        assert(n_up_rk == 12 && n_dn_rk == 12 && n_dng_rk == 12);
 
         /* Verify L16 per-rank max_W_layer matches max across owned chunks [c0, c0+nc). */
         int64_t expect_l16_w = 0;
         for (int c = c0; c < c0 + nc; ++c)
             expect_l16_w = std::max<int64_t>(expect_l16_w, (16 + (c % 3)) * 128);
         assert(lay16->moe.moe.rk_max_W_layer == expect_l16_w);
+        assert(lay16->moe.moe.op_dn_gather != 0);
 
-        /* Step L16 at decode (T=4) and prefill (T=64) and lint every issued operand. */
-        std::vector<int32_t> pos(64, 0), slots(64, 0), bt(8 * 64, 0);
+        /* Step L16 at decode (T=4), small prefill (T=64), and large prefill (T=128 down-gather). */
+        std::vector<int32_t> pos(128, 0), slots(128, 0), bt(8 * 64, 0);
         int32_t seqused1[1] = { 64 }, ctx_len1[1] = { 64 }, n_acc1[1] = { 0 }, st_idx[8] = {};
         std::vector<RadKVGroupBatch> kvb;
         const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
@@ -2424,13 +2549,13 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
             kb.state_index_pitch = 4;
             kvb.push_back(kb);
         }
-        for (int64_t T : { (int64_t)4, (int64_t)64 }) {
+        for (int64_t T : { (int64_t)4, (int64_t)64, (int64_t)128 }) {
             std::vector<int32_t> tok_ids((size_t)T, 1);
             int32_t cu[2] = { 0, (int32_t)T };
             RadBatch batch{};
             batch.n_tok = T;
             batch.n_seq = 1;
-            batch.phase = (T == 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
+            batch.phase = (T >= 64) ? RAD_PHASE_PREFILL : RAD_PHASE_DECODE;
             batch.max_q_len = (int32_t)T;
             batch.token_ids = tok_ids.data();
             batch.positions = pos.data();
@@ -2461,7 +2586,7 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
             }
             lay16->moe.step_post_ar(&c, &batch);
             assert(c.step_fail.empty());
-            bool saw_up = false, saw_dn = false;
+            bool saw_up = false, saw_dn = false, saw_dng = false, saw_gather = false;
             for (const auto& is : c.issues) {
                 const auto* ro = b.op_of(is.op);
                 assert(ro != nullptr);
@@ -2485,12 +2610,481 @@ void test_flash422b_ragged_tp1_tp4_tp8() {
                     for (int ci = nc; ci < 8; ++ci)
                         assert(is.opd[KTQI_DNRK_DN0 + ci].kind == RAD_OPK_NONE);
                 }
+                if (ro->op == "moe_ktq_down_ragged_gather") {
+                    saw_dng = true;
+                    assert(is.opd.size() == 17);
+                    assert(is.opd[0].kind == RAD_OPK_BUF && is.opd[1].kind == RAD_OPK_BUF);
+                    assert(is.opd[2].kind == RAD_OPK_BUF && is.opd[3].kind == RAD_OPK_BUF);
+                    for (int ci = 0; ci < nc; ++ci)
+                        assert(is.opd[4 + ci].kind == RAD_OPK_WEIGHT);
+                    for (int ci = nc; ci < 8; ++ci)
+                        assert(is.opd[4 + ci].kind == RAD_OPK_NONE);
+                    assert(is.opd[12].kind == RAD_OPK_NONE && is.opd[13].kind == RAD_OPK_NONE);
+                    assert(is.opd[14].kind == RAD_OPK_NONE && is.opd[15].kind == RAD_OPK_BUF);
+                    assert(is.opd[16].kind == RAD_OPK_NONE);
+                }
+                if (ro->op == "moe_gather") saw_gather = true;
             }
-            assert(saw_up && saw_dn);
+            if (T >= 65) {
+                assert(saw_up && saw_dng && !saw_dn && !saw_gather);
+            } else {
+                assert(saw_up && saw_dn && !saw_dng);
+            }
             assert(report_lint(lint_step(b, { &c })) == 0);
         }
     }
-    std::printf("  -> NemoChonk-Flash-422B Ragged-KTQ-v1 (TP1/TP4/TP8, 12 dead + 24 live + lint_step) OK\n");
+    std::printf("  -> NemoChonk-Flash-422B Ragged-KTQ-v1 (TP1/TP4/TP8, down-gather + lint_step) OK\n");
+}
+
+struct Flash422bMetaFixture {
+    std::string pat;
+    std::string sharing;
+    std::vector<std::pair<std::string, std::string>> kvs;
+    std::vector<const char*> kk, vv;
+    RadModelMeta meta{};
+
+    Flash422bMetaFixture() {
+        pat = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+        for (size_t i = 0; i < pat.size(); ++i) {
+            if (i) sharing += ",";
+            sharing += (pat[i] == '*') ? "full" : "off";
+        }
+        kvs = {
+            { "hybrid_layer_pattern", pat },
+            { "layer_naming_convention", "megatron" },
+            { "ffn_type", "squared_relu" },
+            { "squared_relu_tanh_clamp_scale", "16.0" },
+            { "tied_embeddings", "0" },
+            { "nope", "nope" },
+            { "residual.wide_residual.num_residuals", "3" },
+            { "residual.wide_residual.wide_embedding", "0" },
+            { "residual.wide_residual.retention.max_forget", "0.1" },
+            { "gdp.n_qk_heads", "40" },
+            { "gdp.n_v_heads", "40" },
+            { "gdp.qk_head_dim", "128" },
+            { "gdp.v_head_dim", "64" },
+            { "gdp.conv_kernel_size", "4" },
+            { "gdp.output_gate", "mamba2" },
+            { "gdp.decay.activation", "softplus" },
+            { "gdp.decay.lower_bound", "-20.0" },
+            { "gdp.num_householder", "3" },
+            { "dsa.topk", "2048" },
+            { "dsa.n_heads", "8" },
+            { "dsa.head_dim", "128" },
+            { "dsa.rope_head_dim", "0" },
+            { "dsa.norm_eps", "1e-6" },
+            { "dsa.sharing", sharing },
+            { "dsa.ssmax_scaling", "0" },
+            { "moe.num_experts", "512" },
+            { "moe.num_experts_per_tok", "10" },
+            { "moe.routed_scale", "3.16" },
+            { "moe.expert_hidden_dim", "7168" },
+            { "moe.num_shared_experts", "1" },
+            { "moe.expert_latent_dim", "1536" },
+            { "moe.expert_latent_rms_norm", "1" },
+            { "moe.shortcut_moe_pos1", "1" },
+            { "moe.renorm_strategy", "NORMALIZED_SIGMOID" },
+            { "moe.use_load_balancing_bias", "1" },
+            { "moe.router_bias_space", "logit" },
+            { "mtp.n_layers", "1" },
+            { "mtp.depth", "3" },
+            { "mtp.norm_strategy", "megatron" },
+            { "mtp.is_moe", "1" },
+            { "mtp.nope", "nope" },
+            { "mtp.dsa.topk", "2048" },
+            { "mtp.dsa.n_heads", "8" },
+            { "mtp.dsa.head_dim", "128" },
+            { "mtp.dsa.rope_head_dim", "0" },
+            { "mtp.dsa.norm_eps", "1e-6" },
+        };
+        for (const auto& kv : kvs) { kk.push_back(kv.first.c_str()); vv.push_back(kv.second.c_str()); }
+        meta.arch_id = "mistrallarge5";
+        meta.n_layers = 92;
+        meta.n_embd = 5632;
+        meta.n_head = 32;
+        meta.n_head_kv = 1;
+        meta.head_dim = 256;
+        meta.n_ff = 22528;
+        meta.n_vocab = 262144;
+        meta.n_ctx_train = 1048576;
+        meta.rms_eps = 1e-5f;
+        meta.rope_theta = 10000.0f;
+        meta.rope_scale = 1.0f;
+        meta.n_kv = (int)kk.size();
+        meta.kv_key = kk.data();
+        meta.kv_val = vv.data();
+    }
+
+    static void fill_encs(RadBuilder& b, bool with_u2_mtp = true) {
+        auto add = [&](const std::string& k, RadEncoding e) { b.encs.push_back({ k, e }); };
+        add("token_embd.weight", mk_bf16());
+        add("mtp.eh_proj.weight", mk_iq8r(256));
+        add("mtp_linear.weight", mk_iq8r(256));
+        if (with_u2_mtp) {
+            RadEncoding id_enc{};
+            rad_enc_clear(&id_enc);
+            rad_enc_copy_str(id_enc.scheme, "plain");
+            rad_enc_add_plane(&id_enc, "codes", RAD_I32, 1, 1);
+            add("mtp.draft_head.weight", mk_u2_head());
+            add("mtp.draft_vocab.ids", id_enc);
+            b.shapes["mtp.draft_head.weight"] = { 131072, 5632 };
+            b.shapes["mtp.draft_vocab.ids"] = { 131072 };
+        }
+        add("ffn_up.weight", mk_iq8r(256));
+        add("ffn_down.weight", mk_iq8r(256));
+        add("ffn_up_shexp.weight", mk_iq8r(256));
+        add("ffn_down_shexp.weight", mk_iq8r(128));
+        add("ffn_latent_in.weight", mk_iq8r(256));
+        add("ffn_latent_out.weight", mk_iq8r(128));
+        add("ffn_gate_inp.weight", mk_bf16());
+        add("ffn_up_exps.weight", mk_mxfp4());
+        add("ffn_down_exps.weight", mk_mxfp4());
+        add("gdp_in.weight", mk_iq8r(256));
+        add("gdp_out.weight", mk_bf16());
+        add("attn_qkv.weight", mk_iq8r(256));
+        add("attn_idx_wq_b.weight", mk_iq8r(256));
+        add("attn_output.weight", mk_iq8r(256));
+        add("output.weight", mk_iq8r(128));
+    }
+};
+
+/* Finding A regression: exhaustive T-invariance sizing-declare sweep across TP={1,2,4,8},
+ * tp_wire={exact,wht6}, MTP={off,on}, overlap={0,1}. Every op count and op name at every index
+ * at T in {64,128,256,512,1024,2048} must match T=4096 verbatim, with zero inverted ranges. */
+void test_flash422b_t_invariance_sweep() {
+    Flash422bMetaFixture fx;
+    unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+    unsetenv("RADIANCE_NEMO_SDSA_L3_MB");
+
+    const int64_t check_ts[] = { 64, 128, 256, 512, 1024, 2048 };
+    int configs_checked = 0;
+    for (int world : { 1, 2, 4, 8 }) {
+        for (bool wire_exact : { true, false }) {
+            for (bool mtp_on : { false, true }) {
+                for (int ov : { 0, 1 }) {
+                    if (ov) setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+                    else    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+
+                    auto run_decl = [&](int64_t T, RadBuilder& b) {
+                        Flash422bMetaFixture::fill_encs(b, mtp_on);
+                        RadBuildCtx ctx{};
+                        ctx.world_size = world;
+                        ctx.rank = 0;
+                        ctx.max_tok = T;
+                        ctx.max_ctx = 65536;
+                        ctx.max_seqs = 8;
+                        ctx.max_spec = mtp_on ? 3 : 0;
+                        ctx.kv_dtype = RAD_F8E4M3;
+                        ctx.tp_wire_lossy = wire_exact ? 0 : 1;
+                        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+                        for (const auto& o : b.ops) {
+                            for (const auto& p : o.p) {
+                                if (p.kind == RAD_P_RANGE) assert(p.ival <= p.ihi);
+                            }
+                        }
+                    };
+
+                    RadBuilder b_ref{};
+                    run_decl(4096, b_ref);
+                    assert(!b_ref.ops.empty());
+                    for (int64_t T : check_ts) {
+                        RadBuilder b_t{};
+                        run_decl(T, b_t);
+                        assert(b_t.ops.size() == b_ref.ops.size());
+                        for (size_t i = 0; i < b_ref.ops.size(); ++i)
+                            assert(b_t.ops[i].op == b_ref.ops[i].op);
+                        assert(b_t.concurrent.size() == b_ref.concurrent.size());
+                    }
+                    ++configs_checked;
+                }
+            }
+        }
+    }
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    assert(configs_checked == 32);
+    std::printf("  -> Flash-422B T-invariance sizing-declare sweep (32 configs x 7 T values) OK\n");
+}
+
+/* Finding B + MTP chronological liveness + shared.sharded guard regression test. */
+void test_finding_b_mtp_seq_ffn_x_and_liveness() {
+    Flash422bMetaFixture fx;
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+
+    auto has_buf = [](const std::vector<rad_buf>& v, rad_buf id) {
+        for (rad_buf x : v)
+            if (x == id) return true;
+        return false;
+    };
+
+    for (int world : { 4, 1 }) {
+        RadBuilder b{};
+        Flash422bMetaFixture::fill_encs(b, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = world;
+        ctx.rank = 0;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.have_mtp && !m.mtp_shortcut_moe);
+        assert(m.mtp.need_ffn_x);
+        assert(m.mtp_moe_wire.shortcut.x == m.act.x);
+        assert(m.mtp_moe.moe.w.route == m.act.x);
+
+        const rad_op join_op = (world > 1) ? m.mtp.op_join_ar_fused : m.mtp.op_join_fused;
+        assert(join_op != 0);
+        const auto* jo = b.op_of(join_op);
+        assert(jo != nullptr);
+        assert(has_buf(jo->writes, m.act.x));
+        /* Chronological liveness: join AR/fused op declared strictly AFTER mtp_sdsa.wo. */
+        assert(join_op > m.mtp_sdsa.wo.op);
+
+        if (world == 4) {
+            assert(m.mtp_sdsa.op_ar == 0);
+            assert(m.mtp.op_head_ar_fused != 0);
+            assert(m.mtp_moe.shared.op_ar == 0);
+            assert(m.mtp_moe.op_fc2_ar == 0);
+            assert(m.mtp_moe.op_add == 0);
+            /* Chronological liveness: head AR op declared AFTER mtp_moe and BEFORE dhead GEMM. */
+            assert(m.mtp.op_head_ar_fused > m.mtp_moe.fc2.op);
+            assert(m.mtp.op_head_ar_fused > m.mtp_moe.shared.down.op);
+            assert(m.mtp.op_head_ar_fused < m.mtp.dhead.op_dlogits);
+        }
+
+        /* Step draft round 2 (L=2): verify join op writes m.act.x (opd[7]) matching router input. */
+        int32_t tok_ids[2] = { 10, 20 };
+        int32_t pos[2] = { 64, 64 };
+        int32_t slots[2] = { 0, 1 };
+        int32_t cu[3] = { 0, 1, 2 };
+        int32_t seqused[2] = { 65, 65 };
+        int32_t bt[2 * 64] = {};
+        RadKVGroupBatch kvb[2] = {};
+        kvb[0].group = m.sdsa_caches.core;
+        kvb[1].group = m.sdsa_caches.index;
+        for (int i = 0; i < 2; ++i) {
+            kvb[i].slot_mapping = slots;
+            kvb[i].block_table = bt;
+            kvb[i].block_table_pitch = 64;
+            kvb[i].seqused = seqused;
+        }
+        RadBatch batch{};
+        batch.n_tok = 2;
+        batch.n_seq = 2;
+        batch.draft_pass = 2;
+        batch.phase = RAD_PHASE_DECODE;
+        batch.max_q_len = 1;
+        batch.token_ids = tok_ids;
+        batch.positions = pos;
+        batch.cu_seqlens = cu;
+        batch.ctx_lens = seqused;
+        batch.kv = kvb;
+        batch.n_kv_groups = 2;
+        RadCtx c{ &b, &batch };
+        c.rank = 0;
+        c.world = world;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        bool saw_join = false;
+        for (const auto& is : c.issues) {
+            if (is.op == join_op) {
+                saw_join = true;
+                assert(is.opd.size() == 8);
+                assert(is.opd[7].kind == RAD_OPK_BUF && is.opd[7].handle == m.act.x);
+            }
+        }
+        assert(saw_join);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+
+    /* When shared is unsharded (RADIANCE_NEMO_SHARD_SHARED=0), op_head_ar_fused must stay off
+     * so replicated w.sout is never summed world_size times. */
+    setenv("RADIANCE_NEMO_SHARD_SHARED", "0", 1);
+    {
+        RadBuilder b{};
+        Flash422bMetaFixture::fill_encs(b, true);
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 1024;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(!m.mtp_moe.shared.sharded);
+        assert(m.mtp.op_head_ar_fused == 0);
+        assert(m.mtp_moe.op_add != 0);
+    }
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+    std::printf("  -> Finding B (MTP sequential need_ffn_x) + chronological liveness + shared guard OK\n");
+}
+
+/* Router scatter M<=64 regression + TP4 prefill/IQ8R kernel wiring (wht6 overlap=1,
+ * TP4 wire=0/6 overlap=0/1, IQ8R gemm_nt_q_relu2_had_i8g group/out_group). */
+void test_flash422b_router_scatter_cap_and_tp4_wiring() {
+    Flash422bMetaFixture fx;
+    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+    unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+
+    RadBuilder b{};
+    Flash422bMetaFixture::fill_encs(b, true);
+    RadBuildCtx ctx{};
+    ctx.world_size = 4;
+    ctx.rank = 0;
+    ctx.max_tok = 4096;
+    ctx.max_ctx = 65536;
+    ctx.max_seqs = 8;
+    ctx.max_spec = 3;
+    ctx.kv_dtype = RAD_F8E4M3;
+    ctx.tp_wire_lossy = 1; /* wht6 */
+    assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+    const auto& m = *nemochonk_ktq::models[0];
+
+    /* 1. Router scatter M cap: every nemo_router_sigmoid_topk_scatter must have M hi <= 64. */
+    int n_scatter = 0;
+    for (const auto& o : b.ops) {
+        if (o.op == "nemo_router_sigmoid_topk_scatter") {
+            ++n_scatter;
+            bool found_m = false;
+            for (const auto& p : o.p) {
+                if (p.key == "M") {
+                    assert(p.kind == RAD_P_RANGE && p.ival == 1 && p.ihi >= 1 && p.ihi <= 64);
+                    found_m = true;
+                }
+            }
+            assert(found_m);
+        }
+    }
+    assert(n_scatter == 37);
+
+    /* 2. TP4 wht6 + overlap=1 wiring: wht6 overlap=1, TP4 ar_rmsnorm wire=0/6 overlap=0/1,
+     * and IQ8R gemm_nt_q_relu2_had_i8g (dense g=256/256, shared g=256/out_group=128). */
+    const nemochonk_ktq::Layer* first_dense = nullptr;
+    const nemochonk_ktq::Layer* first_moe = nullptr;
+    for (const auto& lay : m.layers) {
+        if (lay.bl.ffn == '-' && !first_dense) first_dense = &lay;
+        if (lay.bl.ffn == 'E' && !first_moe) first_moe = &lay;
+    }
+    assert(first_dense && first_moe);
+
+    /* Dense IQ8R up+relu2: N=5632, K=5632, group=256 (out_group defaults to group). */
+    assert(first_dense->dense.mlp.op_up_relu2_i8g != 0);
+    {
+        const auto* ro = b.op_of(first_dense->dense.mlp.op_up_relu2_i8g);
+        assert(ro && ro->op == "gemm_nt_q_relu2_had_i8g");
+        assert(op_param_i(*ro, "N") == 5632 && op_param_i(*ro, "K") == 5632);
+        assert(op_param_i(*ro, "group") == 256);
+        assert(op_param_i(*ro, "out_group", -1) == -1);
+    }
+
+    /* Shared IQ8R up+relu2: N=1792, K=5632, group=256 (stock 7-param schema; runtime infers
+     * out_group=128 from ff.s8 shape[1] == N/128 for g=128 shared.down). */
+    assert(first_moe->moe.shared.op_up_relu2_i8g != 0);
+    {
+        const auto* ro = b.op_of(first_moe->moe.shared.op_up_relu2_i8g);
+        assert(ro && ro->op == "gemm_nt_q_relu2_had_i8g");
+        assert(op_param_i(*ro, "N") == 1792 && op_param_i(*ro, "K") == 5632);
+        assert(op_param_i(*ro, "group") == 256);
+        assert(op_param_i(*ro, "out_group", -1) == -1);
+    }
+
+    /* WHT6 wide-residual overlap=1 on MoE mix_write. */
+    assert(first_moe->mix_write.op_ar_write_read_wht6_pf != 0);
+    assert(first_moe->mix_write.op_ar_write_read_wht6_ov != 0);
+    assert(op_param_i(*b.op_of(first_moe->mix_write.op_ar_write_read_wht6_ov), "overlap") == 1);
+    {
+        RadCtx c_ov{ &b }, c_no{ &b };
+        first_moe->mix_write.step(&c_ov, 1024, true);
+        first_moe->mix_write.step(&c_no, 1024, false);
+        assert(c_ov.issues.size() == 1 && c_ov.issues[0].op == first_moe->mix_write.op_ar_write_read_wht6_ov);
+        assert(c_no.issues.size() == 1 && c_no.issues[0].op == first_moe->mix_write.op_ar_write_read_wht6_pf);
+    }
+
+    /* TP4 latent ar_rmsnorm_had_quant_i8g: wire=0 (ov=0/1) AND wire=6 (ov=0/1) for n=1536, group=128. */
+    assert(first_moe->moe.op_ln_arn4 != 0 && first_moe->moe.op_ln_arn4_ov != 0);
+    assert(first_moe->moe.op_ln_arn6_nrank != 0 && first_moe->moe.op_ln_arn6_nrank_ov != 0);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn4), "wire") == 0);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn4), "group") == 128);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn4_ov), "overlap") == 1);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn6_nrank), "wire") == 6);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn6_nrank), "group") == 128);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn6_nrank_ov), "wire") == 6);
+    assert(op_param_i(*b.op_of(first_moe->moe.op_ln_arn6_nrank_ov), "overlap") == 1);
+    {
+        RadCtx c_ov{ &b }, c_no{ &b };
+        first_moe->moe.step_routed_ar_norm(&c_ov, 1024, true);
+        first_moe->moe.step_routed_ar_norm(&c_no, 1024, false);
+        assert(c_ov.issues.size() == 1 && c_ov.issues[0].op == first_moe->moe.op_ln_arn6_nrank_ov);
+        assert(c_no.issues.size() == 1 && c_no.issues[0].op == first_moe->moe.op_ln_arn6_nrank);
+    }
+
+    /* Full dual-lane prefill step (T=1024) on TP4 wht6 + overlap=1: verify both overlap=1 ops
+     * issue on lane 1 and full-model lint_step passes with zero errors. */
+    {
+        std::vector<int32_t> tok_ids(1024, 1), pos(1024, 0), slots(1024, 0), bt(8 * 64, 0);
+        int32_t cu[2] = { 0, 1024 }, out1[1] = { 1023 }, seqused1[1] = { 1024 };
+        int32_t ctx_len1[1] = { 1024 }, n_acc1[1] = { 0 }, st_idx[8] = {};
+        std::vector<RadKVGroupBatch> kvb;
+        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
+        for (rad_kvgroup kg : kgs) {
+            if (!kg) continue;
+            RadKVGroupBatch kb{};
+            kb.group = kg;
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 64;
+            kb.seqused = seqused1;
+            kb.state_index = st_idx;
+            kb.state_index_pitch = 4;
+            kvb.push_back(kb);
+        }
+        RadBatch batch{};
+        batch.n_tok = 1024;
+        batch.n_seq = 1;
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.max_q_len = 1024;
+        batch.n_out = 1;
+        batch.out_ids = out1;
+        batch.token_ids = tok_ids.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu;
+        batch.ctx_lens = ctx_len1;
+        batch.num_accepted = n_acc1;
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+        RadCtx c{ &b, &batch };
+        c.rank = 0;
+        c.world = 4;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        bool saw_wht6_ov = false, saw_ln_arn6_ov = false;
+        for (const auto& is : c.issues) {
+            const auto* ro = b.op_of(is.op);
+            if (!ro) continue;
+            if (ro->op == "ar_wres_write_read_wht6_had_quant_i8g" &&
+                op_param_i(*ro, "overlap", 0) == 1 && is.lane == 1)
+                saw_wht6_ov = true;
+            if (ro->op == "ar_rmsnorm_had_quant_i8g" &&
+                op_param_i(*ro, "wire", -1) == 6 &&
+                op_param_i(*ro, "overlap", 0) == 1 && is.lane == 1)
+                saw_ln_arn6_ov = true;
+        }
+        assert(saw_wht6_ov && saw_ln_arn6_ov);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    std::printf("  -> Flash-422B router scatter M<=64 + TP4 wiring (wht6 ov, TP4 wire=0/6 ov, IQ8R relu2) OK\n");
 }
 
 }  // namespace
@@ -2513,6 +3107,9 @@ int main() {
     test_flash422b_sdsa_tpn_row_shard();
     test_flash422b_mxfp4_up_mod4_and_stock_fallbacks();
     test_flash422b_ragged_tp1_tp4_tp8();
+    test_flash422b_t_invariance_sweep();
+    test_finding_b_mtp_seq_ffn_x_and_liveness();
+    test_flash422b_router_scatter_cap_and_tp4_wiring();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

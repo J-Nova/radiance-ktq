@@ -792,13 +792,51 @@ struct MoeQKTQ {
     bool dng_writes_hc() const { return op_dn_gather != 0 && dng_hc_n > 0 && dng_hc_h != 0; }
     bool use_dn_gather(int64_t step_rows) const {
         const int64_t min_r = (gather_q8 && dng_min_rows < 129) ? 129 : dng_min_rows;
-        return c.expert_ktqi && op_dn_gather != 0 && step_rows >= min_r &&
-               ktq_bank.cohorts.size() <= 1 && !op_pgu && !op_combine;
+        return (c.expert_ktqi || c.expert_ragged) && op_dn_gather != 0 && step_rows >= min_r &&
+               (c.expert_ragged || ktq_bank.cohorts.size() <= 1) && !op_pgu && !op_combine;
     }
     void declare_ktqi_down_gather(RadBuilder* b, rad_buf hc_inj = 0, rad_buf hc_h = 0, int64_t hc_n = 0) {
-        if (!c.expert_ktqi || ktq_bank.cohorts.size() > 1 || op_pgu || op_combine) return;
+        const char* env = std::getenv("RADIANCE_KTQ_DOWN_GATHER");
+        if (env && env[0] == '0' && !env[1]) return;
+        if (op_pgu || op_combine) return;
         const bool with_hc = hc_n > 0 && hc_inj != 0 && hc_h != 0;
         const rad_buf y_out = with_hc ? (rad_buf)0 : w.h.x;
+        if (c.expert_ragged) {
+            if (w_rk_dn.empty() || !rad_op_declared(b, "moe_ktq_down_ragged_gather")) return;
+            const int64_t nc = (int64_t)w_rk_dn.size();
+            const RadParam dp[] = {
+                RAD_INT("n_expert", c.n_expert),
+                RAD_INT("n_chunks", nc),
+                RAD_INT("chunk_exp", c.rk_chunk_exp),
+                RAD_INT("top_k", c.top_k),
+                RAD_INT("K", rk_max_W_layer),
+                RAD_INT("N", g.n_embd),
+                RAD_INT("m", rk_m_dn),
+                RAD_INT("h_rot", 1),
+                RAD_INT("hc_n", with_hc ? hc_n : 0),
+                RAD_INT("gated", (gfold && !c.shared_ungated) ? 1 : 0),
+                RAD_RANGE("M", 1, c.rows),
+                RAD_INT("chain", 0),
+            };
+            const rad_op op = rad_decl_op_optional(b, "moe_ktq_down_ragged_gather",
+                                                   dp, (int)(sizeof dp / sizeof *dp),
+                                                   w_rk_dn.data(), (int)w_rk_dn.size());
+            if (!op || !rad_op_resolved(b, op)) return;
+            std::vector<rad_buf> rd = { b_xih, w.sorted, w.eoff, w.ew };
+            if (gfold && w.sout && w.sgate) { rd.push_back(w.sout); rd.push_back(w.sgate); }
+            if (with_hc) { rd.push_back(hc_inj); rd.push_back(hc_h); }
+            std::vector<rad_buf> wr;
+            if (y_out) wr.push_back(y_out);
+            if (with_hc) wr.push_back(hc_h);
+            rad_op_reads(b, op, rd.data(), (int)rd.size());
+            rad_op_writes(b, op, wr.data(), (int)wr.size());
+            op_dn_gather = op;
+            dng_hc_inj = with_hc ? hc_inj : 0;
+            dng_hc_h = with_hc ? hc_h : 0;
+            dng_hc_n = with_hc ? hc_n : 0;
+            return;
+        }
+        if (!c.expert_ktqi || ktq_bank.cohorts.size() > 1) return;
         const rad_op op = ktq_bank.declare_down_gather(
             b, n_reg, c.top_k, c.rows, g.n_embd, c.n_ff_exp, with_hc ? hc_n : 0,
             gfold && !c.shared_ungated, b_xih, w.sorted, w.eoff, w.ew, y_out,
@@ -2172,7 +2210,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
             auto try_decl = [&](int64_t m_lo) -> rad_op {
                 std::vector<RadParam> pu = {
-                    RAD_RANGE("M", m_lo, c.rows), RAD_INT("N", gu * wq[0]),
+                    RAD_RANGE("M", m_lo, std::max<int64_t>(c.rows, m_lo)), RAD_INT("N", gu * wq[0]),
                     RAD_INT("K", g.n_embd), RAD_INT("n_expert", co.len),
                     RAD_INT("top_k", c.top_k), RAD_INT("group", RAD_SCALE_GROUP),
                     RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
@@ -2189,7 +2227,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             };
             rad_op hu = try_decl(1);
             int64_t m_lo = 1;
-            if ((!hu || !rad_op_resolved(b, hu)) && c.rows >= 33) {
+            if (!hu || !rad_op_resolved(b, hu)) {
                 hu = try_decl(33);
                 m_lo = 33;
             }
@@ -2816,6 +2854,10 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                    ? c.rows : kMoeQKTQSortRows / c.top_k;
         if (c.router_fuse_rows > 0 && c.router_fuse_rows < sigmoid_scatter_rows)
             sigmoid_scatter_rows = c.router_fuse_rows;
+        if (logit_fused && sigmoid_scatter_rows > 64)
+            sigmoid_scatter_rows = 64;
+        if (sigmoid_scatter_rows < 1)
+            sigmoid_scatter_rows = 1;
         const bool gate = op_sgate != 0 && c.shared_ungated && !c.shared_fp32_combine &&
                           !c.shared_one_external;
         if (!c.router_bias_logit || logit_fused) {
@@ -3633,15 +3675,33 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     if (side_dn_first) side->at(2);
     if (do_dng) {
         const bool with_hc = dng_writes_hc();
-        ktq_bank.issue_down_gather(
-            c_, op_dn_gather, n_reg, c.top_k, rows,
-            brows(b_xih, rows * k), w.sorted, w.eoff,
-            brow_slice(w.ew, r0, rows, k),
-            with_hc ? RAD_NONE : brow_slice(w.h.x, r0, rows, g.n_embd),
-            gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
-            gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
-            with_hc ? brow_slice(dng_hc_inj, r0, rows, dng_hc_n) : RAD_NONE,
-            with_hc ? brow_slice(dng_hc_h, r0, rows, dng_hc_n * g.n_embd) : RAD_NONE);
+        if (c.expert_ragged) {
+            const int64_t nc = (int64_t)w_rk_dn.size();
+            RadOperand o[17];
+            for (int i = 0; i < 17; ++i) o[i] = RAD_NONE;
+            o[0] = brows(b_xih, rows * k);
+            o[1] = brows(w.sorted, rows * k);
+            o[2] = brows(w.eoff, n_reg + 1);
+            o[3] = brow_slice(w.ew, r0, rows, k);
+            for (int64_t ci = 0; ci < nc && ci < 8; ++ci)
+                o[4 + ci] = RAD_W(w_rk_dn[(size_t)ci]);
+            o[12] = gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE;
+            o[13] = gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE;
+            o[14] = with_hc ? brow_slice(dng_hc_inj, r0, rows, dng_hc_n) : RAD_NONE;
+            o[15] = with_hc ? RAD_NONE : brow_slice(w.h.x, r0, rows, g.n_embd);
+            o[16] = with_hc ? brow_slice(dng_hc_h, r0, rows, dng_hc_n * g.n_embd) : RAD_NONE;
+            rad_issue(c_, op_dn_gather, o, 17, rows);
+        } else {
+            ktq_bank.issue_down_gather(
+                c_, op_dn_gather, n_reg, c.top_k, rows,
+                brows(b_xih, rows * k), w.sorted, w.eoff,
+                brow_slice(w.ew, r0, rows, k),
+                with_hc ? RAD_NONE : brow_slice(w.h.x, r0, rows, g.n_embd),
+                gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
+                gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
+                with_hc ? brow_slice(dng_hc_inj, r0, rows, dng_hc_n) : RAD_NONE,
+                with_hc ? brow_slice(dng_hc_h, r0, rows, dng_hc_n * g.n_embd) : RAD_NONE);
+        }
     } else if (c.expert_ragged)
         issue_ragged(c_, op_dn, KTQI_MOE_DN_RK, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
     else if (c.expert_ktqi)
