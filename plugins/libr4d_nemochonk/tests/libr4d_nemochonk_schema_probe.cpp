@@ -53,4 +53,13 @@ int r4d_rad_nemo_verify_had_quant_i8g(const RadArgs*, RadStream) { return RAD_E_
 int r4d_rad_nemo_dsp8_merge(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_proposal_wave(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 int r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
+void r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_fini(void*) {}
+int64_t r4d_rad_nemo_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*) { return 0; }
+int r4d_rad_nemo_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_nemo_ar_wht6_access(void*, struct NemoArWht6Handles*) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_ar_wres_write_read_wht6_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_ar_wres_write_read2_wht6_i8g(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+int r4d_rad_nemo_dsa_token_score_h4(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 }

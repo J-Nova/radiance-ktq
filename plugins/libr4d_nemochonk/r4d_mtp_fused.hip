@@ -138,7 +138,7 @@ void mtp_enorm_hnorm_had_quant_i8g_kernel(
     float*          __restrict__ s8,
     long emb_ld, long hid_ld, long q_ld, long sc_ld, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss[kMtpWaves];
 
@@ -200,7 +200,7 @@ void mtp_join_dual_norm_had_quant_i8g_kernel(
     long fq_ld, long fs_ld, long fx_ld,
     long rq_ld, long rs_ld, long rx_ld, float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss_r[kMtpWaves];
     __shared__ float s_ss_x[kMtpWaves];
@@ -282,7 +282,7 @@ void nemo_rmsnorm_had_quant_i8g_n3072_kernel(
     float eps, float wadd,
     long x_ld, long r_ld, long q_ld, long sc_ld, long xo_ld)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_ss[kMtpWaves];
 

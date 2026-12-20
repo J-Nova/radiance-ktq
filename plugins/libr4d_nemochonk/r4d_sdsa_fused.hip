@@ -243,8 +243,16 @@ void sdsa_idx_k_store_gate_kernel(
         const uint16_t* const row = kw + (long)m * kw_ld;
         const uint32_t c0 = (uint32_t)(lane * 4);
         float v[4];
+        if ((((uintptr_t)row) & 7u) == 0u) {
+            const uint2 u = *(const uint2*)(row + c0);
+            v[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+            v[1] = bf16_to_f32((uint16_t)(u.x >> 16));
+            v[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+            v[3] = bf16_to_f32((uint16_t)(u.y >> 16));
+        } else {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
+            for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
+        }
 
         const float mean = s_wave_sum_f(v[0] + v[1] + v[2] + v[3]) * (1.0f / 128.0f);
         float d[4];
@@ -307,7 +315,7 @@ void layernorm_had_quant_i8g_n3072_kernel(
     uint16_t*       __restrict__ xo,
     uint32_t M, float eps, long x_ld, long q_ld, long sc_ld, long xo_ld)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     __shared__ float s_sum[kLnHqWaves];
 
@@ -525,8 +533,16 @@ void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
             for (int m = wave; m < p.M; m += kPrepWaves) {
                 const uint16_t* const row = p.kw_tmp + (size_t)m * (size_t)p.kw_ld;
                 float v[4];
+                if ((((uintptr_t)row) & 7u) == 0u) {
+                    const uint2 u = *(const uint2*)(row + c0);
+                    v[0] = bf16_to_f32((uint16_t)(u.x & 0xffffu));
+                    v[1] = bf16_to_f32((uint16_t)(u.x >> 16));
+                    v[2] = bf16_to_f32((uint16_t)(u.y & 0xffffu));
+                    v[3] = bf16_to_f32((uint16_t)(u.y >> 16));
+                } else {
 #pragma unroll
-                for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
+                    for (int k = 0; k < 4; ++k) v[k] = bf16_to_f32(row[c0 + (uint32_t)k]);
+                }
 
                 const float mean = s_wave_sum_f(v[0] + v[1] + v[2] + v[3]) * (1.0f / 128.0f);
                 float d[4];

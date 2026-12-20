@@ -36,7 +36,11 @@ __device__ __forceinline__ float rnd_bf16(float f) {
     return bf_f32(rne_bf16(f));
 }
 __device__ __forceinline__ float sigm_f32(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634074f));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 __device__ __forceinline__ float coef_f32(const void* p, int is_bf16, long st, int k) {
     return is_bf16 ? bf_f32(((const uint16_t*)p)[(long)k * st])
