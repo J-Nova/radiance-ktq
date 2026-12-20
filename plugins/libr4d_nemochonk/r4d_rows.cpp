@@ -270,6 +270,23 @@ static const RadParamSpec pArWresWriteReadout[] = {
     P_STR("dtype"),
     P_INTO("reduce_u2"),
 };
+static const RadParamSpec pWresWriteRead[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("streams"),
+    P_INT("group"),
+    P_F64("max_forget"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
+static const RadParamSpec pWresWriteReadout[] = {
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("streams"),
+    P_F64("max_forget"),
+    P_F64("eps"),
+    P_STR("dtype"),
+};
 static const RadOperandSpec oArWresWriteReadout[] = {
     { "u",     RAD_OPD_IN,     0 },
     { "u2",    RAD_OPD_IN,     1 },
@@ -520,6 +537,62 @@ static const RadOperandSpec oSdsaDensePrep[] = {
     { "slots",   RAD_OPD_OUT,    0 },
     { "length",  RAD_OPD_OUT,    0 },
 };
+
+static const RadParamSpec pArWresWriteReadMoeGather[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("n"),
+    P_INT("n_lat"),
+    P_INT("top_k"),
+    P_INT("streams"),
+    P_INT("group"),
+    P_INT("lat_group"),
+    P_F64("max_forget"),
+    P_F64("eps"),
+    P_F64("lat_eps"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oArWresWriteReadMoeGather[] = {
+    { "u",       RAD_OPD_IN,     0 },
+    { "wl",      RAD_OPD_WEIGHT, 0 },
+    { "rl",      RAD_OPD_WEIGHT, 0 },
+    { "s",       RAD_OPD_INOUT,  0 },
+    { "r1",      RAD_OPD_WEIGHT, 0 },
+    { "w1",      RAD_OPD_WEIGHT, 0 },
+    { "q8_1",    RAD_OPD_OUT,    0 },
+    { "s8_1",    RAD_OPD_OUT,    0 },
+    { "x_1",     RAD_OPD_OUT,    1 },
+    { "edn",     RAD_OPD_IN,     0 },
+    { "ew",      RAD_OPD_IN,     0 },
+    { "sorted",  RAD_OPD_IN,     0 },
+    { "w_lnorm", RAD_OPD_WEIGHT, 0 },
+    { "ln_q8",   RAD_OPD_OUT,    0 },
+    { "ln_s8",   RAD_OPD_OUT,    0 },
+};
+
+static const RadParamSpec pSdsaTp2QExchange[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("local_q"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oSdsaTp2QExchange[] = {
+    { "q_in", RAD_OPD_IN,  0 },
+    { "q_sh", RAD_OPD_OUT, 0 },
+};
+
+static const RadParamSpec pSdsaTp2OExchangeI8g[] = {
+    P_INT("world_size"),
+    P_INT("M"),
+    P_INT("local_q"),
+    P_INT("group"),
+};
+static const RadOperandSpec oSdsaTp2OExchangeI8g[] = {
+    { "o_sh_q8", RAD_OPD_IN,  0 },
+    { "o_sh_s8", RAD_OPD_IN,  0 },
+    { "attn_q8", RAD_OPD_OUT, 0 },
+    { "attn_s8", RAD_OPD_OUT, 0 },
+};
 static const RadOpSchema kSchemas[] = {
     SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNtF32,
            "y = a @ b^T in f32 output over bf16 inputs"),
@@ -549,6 +622,12 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + 1-port read/RMSNorm/FWHT128/i8g"),
     SCHEMA("ar_wres_write_read2_norm_had_quant_i8g", pArWresWriteRead, oArWresWriteRead2,
            "TP2 P2P all-reduce + wide-residual write + 2-port read/RMSNorm/FWHT128/i8g"),
+    SCHEMA("wres_write_read_norm_had_quant_i8g", pWresWriteRead, oArWresWriteRead1,
+           "Local wide-residual write + 1-port read/RMSNorm/FWHT128/i8g with nontemporal S"),
+    SCHEMA("wres_write_read2_norm_had_quant_i8g", pWresWriteRead, oArWresWriteRead2,
+           "Local wide-residual write + 2-port read/RMSNorm/FWHT128/i8g with nontemporal S"),
+    SCHEMA("wres_write_readout_rmsnorm", pWresWriteReadout, oArWresWriteReadout,
+           "Local wide-residual write + WideReadout + final RMSNorm (n=3072) with nontemporal S"),
     SCHEMA("ar_moe_gather_rmsnorm_had_quant_i8g", pArMoeGatherI8g, oArMoeGatherI8g,
            "Fused MoE gather + TP2 exact-wire P2P AR + RMSNorm(n=768) + FWHT128 + i8g"),
     SCHEMA("sdsa_dense_slots", pSdsaDenseSlots, oSdsaDenseSlots,
@@ -577,6 +656,13 @@ static const RadOpSchema kSchemas[] = {
            "TP2 P2P all-reduce + wide-residual write + WideReadout + final RMSNorm"),
     SCHEMA("sdsa_dense_prep", pSdsaDensePrep, oSdsaDensePrep,
            "Fused SDSA dense-bypass kv_store_fp8ds + idx_wkw[0..127] + k_norm/store + dense_slots"),
+    SCHEMA("ar_wres_write_read_moe_gather_norm_had_quant_i8g",
+           pArWresWriteReadMoeGather, oArWresWriteReadMoeGather,
+           "Packed 3840-elem TP2 AR(u[3072] + MoE gather[768]) + wres_write + 1-port read/i8g + latent RMSNorm/i8g"),
+    SCHEMA("sdsa_tp2_q_exchange", pSdsaTp2QExchange, oSdsaTp2QExchange,
+           "TP2 SDSA query-row transpose exchange [M, local_q] -> [rn, 2*local_q]"),
+    SCHEMA("sdsa_tp2_o_exchange_i8g", pSdsaTp2OExchangeI8g, oSdsaTp2OExchangeI8g,
+           "TP2 SDSA attention output (q8, s8) transpose exchange [rn, 2*local_q] -> [M, local_q]"),
 };
 
 /* ==================================================================================== kernels */
@@ -824,6 +910,26 @@ static const RadConstraint cArWresWriteReadout[] = {
     C_GE("streams", 1), C_LE("streams", 8),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cWresWriteRead256[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 256),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresWriteRead128[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresWriteReadout[] = {
+    C_GE("M", 1), C_LE("M", 65535),
+    C_EQ("n", 3072),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("dtype", "bf16"),
+};
 static const RadConstraint cVerifyHadI8g128[] = {
     C_GE("M", 1), C_LE("M", 64),
     C_EQ("group", 128), C_GE("n", 128), C_DIV("n", 128),
@@ -865,8 +971,69 @@ static const RadConstraint cRmsNormHq256[] = {
     C_EQ("n", 3072), C_EQ("group", 256),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cGemmNtI8A8NemoKpar2[] = {
+    C_GE("M", 1), C_LE("M", 32),
+    C_EQ("N", 3072),
+    C_GE("K", 384), C_LE("K", 768), C_DIV("K", 384),
+    C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtI8A8NemoKpar2ExtP1[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 2048), C_LE("N", 3072), C_DIV("N", 32),
+    C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 128),
+    C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtI8A8NemoKpar2ExtP2[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 4096), C_LE("N", 6144), C_DIV("N", 64),
+    C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 128),
+    C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtI8A8NemoKpar2ExtP3[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 6240), C_LE("N", 9216), C_DIV("N", 96),
+    C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 128),
+    C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cGemmNtI8A8NemoKpar2ExtP4[] = {
+    C_GE("M", 1), C_LE("M", 8),
+    C_GE("N", 9344), C_LE("N", 12288), C_DIV("N", 128),
+    C_GE("K", 1024), C_LE("K", 12288), C_DIV("K", 128),
+    C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
+static const RadConstraint cArWresWriteReadMoeGather[] = {
+    C_EQ("world_size", 2),
+    C_P2P,
+    C_GE("M", 1), C_LE("M", 64),
+    C_EQ("n", 3072),
+    C_EQ("n_lat", 768),
+    C_GE("top_k", 1), C_LE("top_k", 32),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128),
+    C_GE("lat_group", 128), C_LE("lat_group", 256), C_DIV("lat_group", 128),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cSdsaTp2QExchange[] = {
+    C_EQ("world_size", 2),
+    C_P2P,
+    C_GE("M", 2), C_LE("M", 65535),
+    C_GE("local_q", 1024), C_DIV("local_q", 1024),
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cSdsaTp2OExchangeI8g[] = {
+    C_EQ("world_size", 2),
+    C_P2P,
+    C_GE("M", 2), C_LE("M", 65535),
+    C_GE("local_q", 1024), C_DIV("local_q", 1024),
+    C_GE("group", 128), C_LE("group", 256), C_DIV("group", 128),
+};
 
-/* Indices [0..3] are prefill-only (chain=0); [4..49] and host twins [50..64] are chained. */
+/* Indices [0..3] are prefill-only (chain=0); [4..62] and host twins [63..80] are chained. */
 constexpr int kFirstChainedIdx = 4;
 
 static const RadKernelInfo kKernels[] = {
@@ -1339,6 +1506,132 @@ static const RadKernelInfo kKernels[] = {
       ROW(cRmsNormHq256), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_rmsnorm_had_quant_i8g, nullptr,
       nullptr, nullptr, r4d_shape_nemo_rmsnorm_had_quant_i8g, nullptr, nullptr, 0 },
+    /* 50 */
+    { "nemo_wres_write_read_i8g256", "wres_write_read_norm_had_quant_i8g", "norm",
+      "Local fused wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=256",
+      "M 1..65535, n=3072, streams 1..8, group=256, bf16",
+      "Eliminates S reload from GDDR6 and streams S non-temporally above 24 MiB",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cWresWriteRead256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_wres_write_read_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
+    /* 51 */
+    { "nemo_wres_write_read_i8g128", "wres_write_read_norm_had_quant_i8g", "norm",
+      "Local fused wide-residual write + 1-port read/RMSNorm/FWHT128/i8 g=128",
+      "M 1..65535, n=3072, streams 1..8, group=128, bf16",
+      "Eliminates S reload from GDDR6 and streams S non-temporally above 24 MiB",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cWresWriteRead128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_wres_write_read_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_i8g, nullptr, nullptr, 0 },
+    /* 52 */
+    { "nemo_wres_write_read2_i8g256", "wres_write_read2_norm_had_quant_i8g", "norm",
+      "Local fused wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=256",
+      "M 1..65535, n=3072, streams 1..8, group=256, bf16",
+      "Eliminates dual-port S reload from GDDR6 and streams S non-temporally above 24 MiB",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cWresWriteRead256), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_wres_write_read2_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
+    /* 53 */
+    { "nemo_wres_write_read2_i8g128", "wres_write_read2_norm_had_quant_i8g", "norm",
+      "Local fused wide-residual write + 2-port read/RMSNorm/FWHT128/i8 g=128",
+      "M 1..65535, n=3072, streams 1..8, group=128, bf16",
+      "Eliminates dual-port S reload from GDDR6 and streams S non-temporally above 24 MiB",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cWresWriteRead128), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_wres_write_read2_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read2_i8g, nullptr, nullptr, 0 },
+    /* 54 */
+    { "nemo_wres_write_readout_rmsnorm", "wres_write_readout_rmsnorm", "norm",
+      "Local fused wide-residual write + WideReadout + final RMSNorm (n=3072)",
+      "M 1..65535, n=3072, streams 1..8, bf16",
+      "Eliminates final block-39 S reload and streams S non-temporally above 24 MiB",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cWresWriteReadout), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_wres_write_readout_rmsnorm, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_readout_rmsnorm, nullptr, nullptr, 0 },
+    /* 55 */
+    { "nemo_ar_wres_write_read_moe_gather_i8g",
+      "ar_wres_write_read_moe_gather_norm_had_quant_i8g", "ar",
+      "Packed 3840-elem TP2 P2P AR(u[3072] + MoE gather[768]) + wres_write + read/i8g + latent RMSNorm/i8g",
+      "world_size=2, M 1..64, n=3072, n_lat=768, top_k 1..32, streams 1..8, group/lat_group in {128,256}",
+      "Single 15-wave P2P handshake per row eliminating 28 launches and 28 P2P barriers per step",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cArWresWriteReadMoeGather), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_ar_wres_write_read_moe_gather_i8g, nullptr, nullptr, 0 },
+    /* 56 */
+    { "nemo_sdsa_tp2_q_exchange_bf16", "sdsa_tp2_q_exchange", "ar",
+      "TP2 P2P query-row transpose exchange [M, local_q] -> [rn, 2*local_q] for SDSA prefill",
+      "world_size=2, M >= 2, local_q % 1024 == 0, bf16 (pitched q_in allowed)",
+      "Halves sparse paged KV HBM reads across TP2 ranks during long-context prefill",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaTp2QExchange), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_sdsa_tp2_q_exchange, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_tp2_q_exchange, nullptr, nullptr, 0 },
+    /* 57 */
+    { "nemo_sdsa_tp2_o_exchange_i8g", "sdsa_tp2_o_exchange_i8g", "ar",
+      "TP2 P2P rotated int8 + f32 scale attention output transpose exchange [rn, 2*local_q] -> [M, local_q]",
+      "world_size=2, M >= 2, local_q % 1024 == 0, group in {128, 256}",
+      "Moves 4.2 MiB rotated int8 codes + scales over P2P instead of 8 MiB bf16 with zero requant launch",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cSdsaTp2OExchangeI8g), NOTUNE,
+      r4d_rad_nemo_ar_wres_write_init, r4d_rad_nemo_ar_wres_write_fini,
+      r4d_rad_nemo_sdsa_tp2_o_exchange_i8g, nullptr,
+      nullptr, nullptr, r4d_shape_nemo_sdsa_tp2_o_exchange_i8g, nullptr, nullptr, 0 },
+    /* 58..62 (must remain trailing entries for RADIANCE_NEMO_I8KPAR2 and _EXT toggles) */
+    { "nemo_gemm_i8a8_kpar2_n3072", "gemm_nt_q", "gemm",
+      "Chained 96x3 paired 2-tile-per-wave K-parallel int8 WMMA decode GEMM for fc2 and gdp_out",
+      "M 1..32, N=3072, K in {384, 768}, group=128, dtype=i8a8h",
+      "Exact int32 WMMA per 128-K group folded in f32 over stock r4d.i8h.w.frag64 + r4d.i8.s.t16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmNtI8A8NemoKpar2), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    /* 59 */
+    { "nemo_gemm_i8a8_kpar2_ext_p1", "gemm_nt_q", "gemm",
+      "Chained paired K-parallel int8 WMMA decode GEMM (32 rows/blk, grid 64..96, waves <= 320)",
+      "M 1..8, N 2048..3072 (% 32), K 1024..12288 (% 128), group=128, dtype=i8a8h",
+      "Keeps N 2048..3072 decode GEMMs inside chain_room over stock r4d.i8h.w.frag64 + r4d.i8.s.t16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmNtI8A8NemoKpar2ExtP1), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    /* 60 */
+    { "nemo_gemm_i8a8_kpar2_ext_p2", "gemm_nt_q", "gemm",
+      "Chained paired K-parallel int8 WMMA decode GEMM (64 rows/blk, grid 64..96, waves <= 288)",
+      "M 1..8, N 4096..6144 (% 64), K 1024..12288 (% 128), group=128, dtype=i8a8h",
+      "Keeps N 4096..6144 decode GEMMs inside chain_room over stock r4d.i8h.w.frag64 + r4d.i8.s.t16",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmNtI8A8NemoKpar2ExtP2), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    /* 61 */
+    { "nemo_gemm_i8a8_kpar2_ext_p3", "gemm_nt_q", "gemm",
+      "Chained paired K-parallel int8 WMMA decode GEMM (96 rows/blk, grid 65..96, waves <= 288)",
+      "M 1..8, N 6240..9216 (% 96), K 1024..12288 (% 128), group=128, dtype=i8a8h",
+      "Keeps N 6240..9216 decode GEMMs (incl. TP2 gdp_in 9216) inside chain_room",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmNtI8A8NemoKpar2ExtP3), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
+    /* 62 */
+    { "nemo_gemm_i8a8_kpar2_ext_p4", "gemm_nt_q", "gemm",
+      "Chained paired K-parallel int8 WMMA decode GEMM (128 rows/blk, grid 73..96, waves <= 288)",
+      "M 1..8, N 9344..12288 (% 128), K 1024..12288 (% 128), group=128, dtype=i8a8h",
+      "Keeps N 9344..12288 decode GEMMs (incl. TP1 dense.up 12288) inside chain_room",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
+      ROW(cGemmNtI8A8NemoKpar2ExtP4), NOTUNE,
+      nullptr, nullptr, r4d_rad_nemo_gemm_i8a8_kpar2, nullptr,
+      r4d_layout_nemo_i8h_block, r4d_relayout_nemo_i8h_block,
+      r4d_shape_nemo_gemm_i8a8_kpar2, r4d_unrelayout_nemo_i8h_block, nullptr, 0 },
 };
 
 /* Dispatch log globals referenced by r4d_emit.h. */
@@ -1467,13 +1760,28 @@ const std::vector<HostTwin>& host_twins() {
 
 }  /* namespace */
 
+static int base_kernel_count(void) {
+    static const bool en_kpar2 = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    static const bool en_ext = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_I8KPAR2_EXT");
+        return !(e && e[0] == '0' && !e[1]);
+    }();
+    const int n = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    if (!en_kpar2) return n - 5;
+    if (!en_ext)   return n - 4;
+    return n;
+}
+
 extern "C" int rad_kernel_count(void) {
-    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)host_twins().size();
+    return base_kernel_count() + (int)host_twins().size();
 }
 
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    const int n = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+    const int n = base_kernel_count();
     if (i < n) return &kKernels[(size_t)i];
     return &host_twins()[(size_t)(i - n)].info;
 }

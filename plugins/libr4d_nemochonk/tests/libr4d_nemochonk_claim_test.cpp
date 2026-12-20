@@ -85,8 +85,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 28, "rad_kernel_schema_count == 28");
-    check(kc_fn && kc_fn() == 65, "rad_kernel_count == 65 (50 base + 15 host twins)");
+    check(sc_fn && sc_fn() == 34, "rad_kernel_schema_count == 34");
+    check(kc_fn && kc_fn() == 81, "rad_kernel_count == 81 (63 base + 18 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -107,8 +107,9 @@ void test_claims(const std::string& so) {
             const int expect_chain = (i >= 4) ? 2 : 0;
             check(chn_fn(i) == expect_chain, "rad_kernel_chain contract matches");
             if (chn_fn(i) == 2) ++n_chained;
-            const bool is_base_coll = (i == 13 || (i >= 18 && i <= 23) || (i >= 35 && i <= 42));
-            const bool is_twin_coll = (i >= 50 && i < 65);
+            const bool is_base_coll = (i == 13 || (i >= 18 && i <= 23) ||
+                                       (i >= 35 && i <= 42) || (i >= 55 && i <= 57));
+            const bool is_twin_coll = (i >= 63 && i < 81);
             const int expect_coll = (is_base_coll || is_twin_coll) ? 1 : 0;
             check(coll_fn(i) == expect_coll, "rad_kernel_collective contract matches");
             check(conc_fn(i) == (expect_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
@@ -126,9 +127,9 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 61, "61 chained kernels");
-        check(n_coll == 30, "30 collective kernels (15 P2P + 15 host twins)");
-        check(p2p_ar.size() == 15 && host_ar.size() == 15, "15 P2P and 15 host twins");
+        check(n_chained == 77, "77 chained kernels");
+        check(n_coll == 36, "36 collective kernels (18 P2P + 18 host twins)");
+        check(p2p_ar.size() == 18 && host_ar.size() == 18, "18 P2P and 18 host twins");
         for (const auto& kv : p2p_ar) {
             const std::string hname = kv.first + "_host";
             const auto it = host_ar.find(hname);
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (28 schemas, 65 kernels [50+15 host], ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (34 schemas, 81 kernels [63+18 host], ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

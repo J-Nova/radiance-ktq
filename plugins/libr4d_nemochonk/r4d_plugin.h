@@ -41,6 +41,10 @@ int r4d_shape_nemo_wres_read_norm_had_quant_i8g(const RadParam* p, int n_p, int 
 int r4d_rad_nemo_wres_read2_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_shape_nemo_wres_read2_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
+int r4d_rad_nemo_wres_write_read_i8g(const RadArgs* a, RadStream s);
+int r4d_rad_nemo_wres_write_read2_i8g(const RadArgs* a, RadStream s);
+int r4d_rad_nemo_wres_write_readout_rmsnorm(const RadArgs* a, RadStream s);
+
 int  r4d_rad_nemo_ar_wres_write_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 int  r4d_rad_nemo_ar_wres_write_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 void r4d_rad_nemo_ar_wres_write_fini(void* inst);
@@ -54,6 +58,12 @@ int  r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_readout_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_ar_wres_write_read_moe_gather_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_tp2_q_exchange(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_tp2_q_exchange(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_sdsa_tp2_o_exchange_i8g(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_sdsa_tp2_o_exchange_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 /* Chained SDSA Lightning Indexer fusions and exact short-context dense bypass. */
 int  r4d_rad_nemo_sdsa_dense_slots(const RadArgs* a, RadStream s);
@@ -116,6 +126,45 @@ int  r4d_rad_nemo_dsp8_merge(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_proposal_wave(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+
+/* Chained paired K-parallel i8a8h g=128 decode GEMMs (fc2, gdp_out, and extended N >= 2048 shapes). */
+static inline int r4d_nemo_i8_kpar2_pick(long long N, long long K, int allow_ext,
+                                         int* out_np, int* out_kw, int* out_grid) {
+    if (N == 3072 && (K == 384 || K == 768)) {
+        if (out_np)   *out_np   = 1;
+        if (out_kw)   *out_kw   = 3;
+        if (out_grid) *out_grid = 96;
+        return 1;
+    }
+    if (!allow_ext || K < 1024 || K > 12288 || (K % 128) != 0) return 0;
+    const long long ngrp = K / 128;
+    int np = 0;
+    if (N >= 2048 && N <= 3072 && (N % 32) == 0)       np = 1;
+    else if (N >= 4096 && N <= 6144 && (N % 64) == 0)  np = 2;
+    else if (N >= 6240 && N <= 9216 && (N % 96) == 0)  np = 3;
+    else if (N >= 9344 && N <= 12288 && (N % 128) == 0) np = 4;
+    else return 0;
+    const int grid = (int)(N / (32LL * np));
+    if (grid < 1 || grid > 96) return 0;
+    int kw = 3;
+    if (np == 1 && grid * 4 < 384 && (ngrp % 4) == 0)      kw = 4;
+    else if (np == 2 && grid * 4 <= 288 && (ngrp % 4) == 0) kw = 4;
+    if (grid * kw >= 384) return 0;
+    if (out_np)   *out_np   = np;
+    if (out_kw)   *out_kw   = kw;
+    if (out_grid) *out_grid = grid;
+    return 1;
+}
+int  r4d_rad_nemo_gemm_i8a8_kpar2(const RadArgs* a, RadStream s);
+int  r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_layout_nemo_i8h_block(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                               const int* sel, const RadTensor* pl, int n, RadLayout* out);
+int  r4d_relayout_nemo_i8h_block(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                 const int* sel, const RadTensor* pl, int n, void* dst,
+                                 int64_t dst_bytes);
+int  r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                   const int* sel, const void* src, int64_t src_bytes,
+                                   const RadTensor* pl, int n);
 
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);

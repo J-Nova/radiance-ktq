@@ -16,6 +16,7 @@
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_gfx12_occupancy.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -575,9 +576,9 @@ extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* /*p*/, int /*n_p*/,
     int dev = 0, num_cus = 0, b_ch = 0, b_un = 0;
     if (hipGetDevice(&dev) == hipSuccess &&
         hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        r4d_gfx12_occupancy_max_blocks(
             &b_ch, nemo_gdp_anchor_fused_rsplit_kernel<r4dchain>, kUThr, 0) == hipSuccess &&
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        r4d_gfx12_occupancy_max_blocks(
             &b_un, nemo_gdp_anchor_fused_rsplit_kernel<R4dUnchained>, kUThr, 0) == hipSuccess &&
         num_cus > 0 && b_ch > 0 && b_un > 0) {
         const int bpcu = b_ch < b_un ? b_ch : b_un;

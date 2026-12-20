@@ -330,7 +330,7 @@ void router_sigmoid_gemm_topk_scatter_kernel(
 #pragma unroll
         for (int e = 0; e < 8; e++) slot[e * (int)kWave + (int)lane] = acc[e];
     }
-    __syncthreads();
+    lds_barrier();
 
     for (uint32_t idx = tid; idx < nti * 256u; idx += NW * kWave) {
         const uint32_t j = idx >> 8, o = idx & 255u;
@@ -340,17 +340,18 @@ void router_sigmoid_gemm_topk_scatter_kernel(
         const int n = (int)((nt0 + j) * 16u + (l & 15u));
         const int m = m0 + (int)(8u * (l >> 4) + (o >> 5));
         if (n < (int)g.n_expert && m < (int)g.M)
-            __hip_atomic_store(&lg[(size_t)m * g.lg_ld + (size_t)n], v,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            lg[(size_t)m * g.lg_ld + (size_t)n] = v;
     }
 
-    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    lds_barrier();
     __shared__ unsigned int s_arrived;
     if (tid == 0)
         s_arrived = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-    __syncthreads();
+    lds_barrier();
     if (s_arrived + 1u == gridDim.x * gridDim.y) {
         if (tid == 0) __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 
         SigmScatterLds<NW>& sl = *reinterpret_cast<SigmScatterLds<NW>*>(srg_smem);
         for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
@@ -365,10 +366,9 @@ void router_sigmoid_gemm_topk_scatter_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* 100%-occupancy 256-WG (4 WGs/CU x 4 waves/WG = 16 waves/CU) direct v_dot2_f32_bf16 GEMV +
- * sigmoid bias top-k + scatter for BF16 router weights at decode/verify heights (M = 1..5,
- * K % 512 == 0). Each WG owns 2 experts with 2-way K-split and 2x K-unroll so 32-48 16B HBM
- * weight loads stay in flight per CU with 4.5x fewer VALU instructions. */
+/* 100%-occupancy 128/256-WG direct v_dot2_f32_bf16 GEMV + sigmoid bias top-k + scatter for BF16
+ * router weights at decode/verify heights (M = 1..5, K % 512 == 0). Each WG owns EPWG experts
+ * with 2-way K-split and 2x K-unroll so 32-48 16B HBM weight loads stay in flight per CU. */
 template <int RM, uint32_t EPWG, class CH>
 __global__ __launch_bounds__((2u * EPWG) * kWave, EPWG == 2u ? 4 : 2)
 void router_sigmoid_bf16_dot2_kernel(
@@ -702,15 +702,20 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     unsigned int* const ctr = inst->ctr;
 
     const long long ntiles = (n_expert + 15) / 16;
-    const int sk = pick_sk_flat(ntiles, K);
-    const uint32_t nw = M <= 8 ? 8u : M <= 16 ? 16u : 32u;
-    long long tpb = (long long)nw / (long long)sk;
+    const uint32_t nw = M <= 16 ? 8u : 16u;
+    int sk = 1;
+    for (int cand : { 16, 12, 10, 8, 6, 5, 4, 2, 1 }) {
+        if (cand <= (int)nw && (K % ((long long)cand * 16LL)) == 0) {
+            sk = cand;
+            break;
+        }
+    }
+    long long tpb = (ntiles >= 16) ? 1LL : ((long long)nw / (long long)sk);
     if (tpb < 1) tpb = 1;
     if (tpb > ntiles) tpb = ntiles;
     const long long nrb = (ntiles + tpb - 1) / tpb;
     size_t lds = (size_t)(tpb * sk) * 256 * sizeof(float);
-    const size_t sort_lds = nw == 8 ? sizeof(SigmScatterLds<8>)
-                          : nw == 16 ? sizeof(SigmScatterLds<16>) : sizeof(SigmScatterLds<32>);
+    const size_t sort_lds = nw == 8 ? sizeof(SigmScatterLds<8>) : sizeof(SigmScatterLds<16>);
     lds = std::max(lds, sort_lds);
 
     SrgGeom g{};
@@ -813,13 +818,11 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
         }                                                                                       \
     } while (0)
     if (n_expert <= (long long)(8 * kWave)) {
-        if      (nw == 8)  NEMO_SRG_L(8, 8);
-        else if (nw == 16) NEMO_SRG_L(8, 16);
-        else               NEMO_SRG_L(8, 32);
+        if (nw == 8) NEMO_SRG_L(8, 8);
+        else         NEMO_SRG_L(8, 16);
     } else {
-        if      (nw == 8)  NEMO_SRG_L(16, 8);
-        else if (nw == 16) NEMO_SRG_L(16, 16);
-        else               NEMO_SRG_L(16, 32);
+        if (nw == 8) NEMO_SRG_L(16, 8);
+        else         NEMO_SRG_L(16, 16);
     }
 #undef NEMO_SRG_L
 #undef NEMO_SRG_E
