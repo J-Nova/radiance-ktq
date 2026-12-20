@@ -12,8 +12,8 @@
 #include "ktqi.h"
 #include "ktqi_moe_abi.h"
 
-#if KTQI_MOE_IFACE_VERSION != 7
-#error "ktqi's routed-expert rows are written against KTQI_MOE_IFACE_VERSION 7 (include/ktqi_moe_abi.h)"
+#if KTQI_MOE_IFACE_VERSION != 8
+#error "ktqi's routed-expert rows are written against KTQI_MOE_IFACE_VERSION 8 (include/ktqi_moe_abi.h)"
 #endif
 
 #ifdef __cplusplus
@@ -27,6 +27,7 @@ int ktqi_moe_ref_down(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_up(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_gate_up4(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_up4(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);
@@ -40,18 +41,21 @@ int     ktqi_moe_dn_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_up_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_gu4_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dn4_launch(const RadArgs* a, RadStream s);
+int     ktqi_moe_up4_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dng_launch(const RadArgs* a, RadStream s);
 int64_t ktqi_moe_gu_scratch(const RadArgs* a);
 int64_t ktqi_moe_dn_scratch(const RadArgs* a);
 int64_t ktqi_moe_up_scratch(const RadArgs* a);
 int64_t ktqi_moe_gu4_scratch(const RadArgs* a);
 int64_t ktqi_moe_dn4_scratch(const RadArgs* a);
+int64_t ktqi_moe_up4_scratch(const RadArgs* a);
 int64_t ktqi_moe_dng_scratch(const RadArgs* a);
 int     ktqi_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_gu4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dn4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_moe_up4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dng_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 #define KTQI_MOE_HOOKS(tag)                                                                                            \
     int ktqi_moe_##tag##_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,       \
@@ -65,6 +69,7 @@ KTQI_MOE_HOOKS(dn)
 KTQI_MOE_HOOKS(up)
 KTQI_MOE_HOOKS(gu4)
 KTQI_MOE_HOOKS(dn4)
+KTQI_MOE_HOOKS(up4)
 KTQI_MOE_HOOKS(dng)
 #undef KTQI_MOE_HOOKS
 

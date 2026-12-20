@@ -7,7 +7,7 @@
  * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
 // ktqi_moe.hip.h -- Routed-expert GEMM kernels (moe_ktq_gate_up, moe_ktq_up, moe_ktq_down,
-// moe_ktq_gate_up4, moe_ktq_down4, moe_ktq_down_gather; include/ktqi_moe_abi.h) on gfx1201.
+// moe_ktq_gate_up_mod4, moe_ktq_up_mod4, moe_ktq_down_mod4, moe_ktq_down_gather; include/ktqi_moe_abi.h) on gfx1201.
 // Parameterizes trellis decode by rate policy R (ktqi_rate.hip.h) so this file stays codebook-free.
 // Included by ktqi_moe_mad_int.hip and ktqi_moe_mad_frac.hip, which instantiate and export launches.
 //

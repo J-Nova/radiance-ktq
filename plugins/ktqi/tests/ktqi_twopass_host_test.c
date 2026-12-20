@@ -1162,9 +1162,9 @@ extern int rad_kernel_reference(int i);
 extern int rad_kernel_chain(int i);
 static void test_row_flags(void) {
     const int n0 = CHECKS;
-    int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, dg = -1;
+    int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, up4 = -1, dg = -1;
     const int n = rad_kernel_count();
-    check(n == 21, "rows.c: the table's count");
+    check(n == 23, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
@@ -1183,6 +1183,7 @@ static void test_row_flags(void) {
         if (!strcmp(name, "ktqi_moe_up")) up = i;
         if (!strcmp(name, "ktqi_moe_gate_up_mod4")) u4 = i;
         if (!strcmp(name, "ktqi_moe_down_mod4")) d4 = i;
+        if (!strcmp(name, "ktqi_moe_up_mod4")) up4 = i;
         if (!strcmp(name, "ktqi_moe_down_gather")) dg = i;
     }
     check(rad_kernel_chain(-1) == 0 && rad_kernel_chain(n) == 0, "rad_kernel_chain bounds");
@@ -1192,16 +1193,17 @@ static void test_row_flags(void) {
         check(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED,
               "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(u == 9 && d == 10 && up == 11 && u4 == 12 && d4 == 13 && dg == 14,
-          "the device MoE rows sit at table indices 9..14");
+    check(u == 9 && d == 10 && up == 11 && u4 == 12 && d4 == 13 && up4 == 14 && dg == 15,
+          "the device MoE rows sit at table indices 9..15");
     check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up) &&
-              rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4) && rad_kernel_concurrent(dg),
+              rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4) && rad_kernel_concurrent(up4) &&
+              rad_kernel_concurrent(dg),
           "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(15) && !rad_kernel_concurrent(16) && !rad_kernel_concurrent(17) &&
-              !rad_kernel_concurrent(18) && !rad_kernel_concurrent(19),
+    check(!rad_kernel_concurrent(16) && !rad_kernel_concurrent(17) && !rad_kernel_concurrent(18) &&
+              !rad_kernel_concurrent(19) && !rad_kernel_concurrent(20) && !rad_kernel_concurrent(21),
           "the host MoE references stay ordered");
-    check(rad_kernel_reference(15) && rad_kernel_reference(16) && rad_kernel_reference(17) &&
-              rad_kernel_reference(18) && rad_kernel_reference(19),
+    check(rad_kernel_reference(16) && rad_kernel_reference(17) && rad_kernel_reference(18) &&
+              rad_kernel_reference(19) && rad_kernel_reference(20) && rad_kernel_reference(21),
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {
@@ -1822,16 +1824,17 @@ static void test_dual_read_compat(void) {
     printf("Q Dual-read compat: %d checks\n", CHECKS - n0);
 }
 
+extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
+extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
+extern int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill);
+extern int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert,
+                                              int is_prefill);
+extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
+extern int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K);
+extern int ktqi_moe_ks_slices_dn_ep_for_test(int64_t ncb, int64_t max_units, int64_t K);
+
 /* R: Qwen4 / 256-expert MoE host dispatch heuristics (moe_auto_pick, form_rw, moe_ks_slices, scratch). */
 static void test_moe_qwen4_dispatch(void) {
-    extern int ktqi_moe_form_rw_exp_for_test(int64_t T, int64_t top_k, int64_t n_expert, int gate_up);
-    extern int ktqi_moe_auto_pick_for_test(int64_t W_moe, int64_t T, int64_t n_expert);
-    extern int ktqi_moe_auto_pick_form_for_test(int64_t W_moe, int64_t T, int64_t n_expert, int is_prefill);
-    extern int ktqi_moe_auto_pick_hidden_for_test(int64_t W_moe, int64_t hidden, int64_t T, int64_t n_expert,
-                                                  int is_prefill);
-    extern int ktqi_moe_ks_slices_for_test(int64_t ncb, int64_t max_units, int64_t K);
-    extern int ktqi_moe_ks_slices_dn_for_test(int64_t ncb, int64_t max_units, int64_t K);
-    extern int ktqi_moe_ks_slices_dn_ep_for_test(int64_t ncb, int64_t max_units, int64_t K);
     const int n0 = CHECKS;
 
     /* Save and clear env overrides that affect dispatch. */
@@ -2282,6 +2285,265 @@ static void test_issue_257_opts_ksplit_validation(void) {
             an_f16.p = p_narrow_f16; an_f16.n_p = 8;
             check(rdn->scratch(&an_f16) >= min_f16,
                   "T: narrow-N down (N=1024, K=1536, n_expert=128) reserves F16 K-split scratch");
+
+            /* Flash-422B: narrow-N y_cols=1536 (TP4 WS K=1792, E=512 -> DOT KS scratch),
+             * EP4/EP8 K=7168 E=128/64 -> F16 KS scratch and ksn=2 at M=1,2. */
+            RadParam p_flash_ws[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 1536), RAD_INT("K", 1792),
+                RAD_INT("n_expert", 512), RAD_INT("top_k", 10), RAD_STR("dtype", "3"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs af_ws;
+            memset(&af_ws, 0, sizeof af_ws);
+            af_ws.p = p_flash_ws; af_ws.n_p = 8;
+            const int64_t s_fws = rdn->scratch(&af_ws);
+            check(s_fws >= min_dot && s_fws < min_f16,
+                  "T: Flash TP4 WS down (N=1536, K=1792, E=512) reserves DOT KS scratch");
+
+            RadParam p_flash_ep4[] = {
+                RAD_RANGE("M", 1, 1), RAD_INT("N", 1536), RAD_INT("K", 7168),
+                RAD_INT("n_expert", 128), RAD_INT("top_k", 10), RAD_STR("dtype", "2"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs af_ep4;
+            memset(&af_ep4, 0, sizeof af_ep4);
+            af_ep4.p = p_flash_ep4; af_ep4.n_p = 8;
+            check(rdn->scratch(&af_ep4) >= min_f16,
+                  "T: Flash EP4 down (N=1536, K=7168, E=128) reserves F16 KS scratch");
+
+            RadParam p_flash_ep_k896[] = {
+                RAD_RANGE("M", 1, 4), RAD_INT("N", 1536), RAD_INT("K", 896),
+                RAD_INT("n_expert", 64), RAD_INT("top_k", 10), RAD_STR("dtype", "3"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs af_ep896;
+            memset(&af_ep896, 0, sizeof af_ep896);
+            af_ep896.p = p_flash_ep_k896; af_ep896.n_p = 8;
+            check(rdn->scratch(&af_ep896) >= min_dot,
+                  "T: EP down (N=1536, K=896, E=64) reserves EP KS scratch");
+
+            check(ktqi_moe_ks_slices_dn_for_test(12, 10, 7168) == 2,
+                  "T: Flash EP down ncb=12 max_u=10 K=7168 uses ksn=2");
+            check(ktqi_moe_ks_slices_dn_for_test(12, 20, 7168) == 2,
+                  "T: Flash EP down ncb=12 max_u=20 K=7168 uses ksn=2");
+            check(ktqi_moe_ks_slices_dn_for_test(12, 10, 1792) == 1,
+                  "T: Flash TP4 WS down ncb=12 max_u=10 K=1792 keeps ksn=1 for full-grid decode");
+            check(ktqi_moe_ks_slices_dn_for_test(7, 10, 1536) == 2,
+                  "T: Flash TP8 WS MATS=1 ncb=7 max_u=10 K=1536 uses ksn=2");
+
+            /* Flash TP8 WS down (K=896 >= 768) selects BM=128 (rw=128) at T >= 64 * n_expert,
+             * and ktqi_moe_up_mod4 scratch/shape/launch validation passes. */
+            const RadKernelInfo* rup4 = row_named("ktqi_moe_up_mod4");
+            check(rup4 != NULL && rup4->init == ktqi_moe_init && rup4->fini == ktqi_moe_fini,
+                  "T: ktqi_moe_up_mod4 row wired with init/fini");
+            if (rup4) {
+                RadParam pup4[] = {
+                    RAD_RANGE("M", 1, 4), RAD_INT("N", 1792), RAD_INT("K", 1536),
+                    RAD_INT("N_1", 1664), RAD_INT("K_1", 1536),
+                    RAD_INT("N_2", 1792), RAD_INT("K_2", 1536),
+                    RAD_INT("N_3", 1536), RAD_INT("K_3", 1536),
+                    RAD_INT("n_expert", 512), RAD_INT("top_k", 10),
+                    RAD_STR("dtype", "3"), RAD_STR("codebook", "mad"),
+                    RAD_INT("h_rot", 1), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0),
+                };
+                RadArgs aup4;
+                memset(&aup4, 0, sizeof aup4);
+                aup4.p = pup4; aup4.n_p = (int)(sizeof pup4 / sizeof pup4[0]);
+                check(rup4->scratch(&aup4) > 0, "T: ktqi_moe_up_mod4 uneven Flash TP4 WS scratch > 0");
+                RadOpdDesc od;
+                memset(&od, 0, sizeof od);
+                check(rup4->opd_shape(pup4, aup4.n_p, KTQI_UP4_R1, &od) == RAD_OK &&
+                      od.shape[0] == 128 && od.shape[1] == 1664 / 16,
+                      "T: ktqi_moe_up_mod4 class-1 record shape matches N_1=1664, E=512");
+                check(rup4->opd_shape(pup4, aup4.n_p, KTQI_UP4_H, &od) == RAD_OK &&
+                      od.shape[0] == 40 && od.shape[1] == 1792,
+                      "T: ktqi_moe_up_mod4 output shape matches max N=1792");
+            }
+        }
+    }
+
+    /* 3b. BM=128 (rw=128) engages at Flash TP8 WS K_down=896 when I8 prefill T >= 64 * n_expert. */
+    {
+        const RadKernelInfo* rdn = row_named("ktqi_moe_down");
+        check(rdn != NULL, "T: found ktqi_moe_down for BM=128 K=896 check");
+        if (rdn) {
+            const int64_t M = 256, top_k = 4, T = M * top_k, E = 16, N = 1536, K = 896;
+            const int m = 48;
+            const int64_t rw_w = ktqi_row_words(K, m);
+            const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_DOWN);
+            void* x = amalloc((size_t)(T * K * 2));
+            void* y = amalloc((size_t)(T * N * 2));
+            void* sorted = amalloc((size_t)(T * 4));
+            void* off = amalloc((size_t)((E + 1) * 4));
+            void* rec = amalloc((size_t)(E * (N / 16) * rw_w * 4));
+            void* suh = amalloc((size_t)(E * K * 2));
+            void* svh = amalloc((size_t)(E * N * 2));
+            RadTensor t[10];
+            memset(t, 0, sizeof t);
+            t[at->x].data = x; t[at->x].dtype = RAD_F16; t[at->x].rank = 2;
+            t[at->x].shape[0] = T; t[at->x].shape[1] = K; t[at->x].stride[0] = K; t[at->x].stride[1] = 1;
+            t[at->y].data = y; t[at->y].dtype = RAD_BF16; t[at->y].rank = 2;
+            t[at->y].shape[0] = T; t[at->y].shape[1] = N; t[at->y].stride[0] = N; t[at->y].stride[1] = 1;
+            t[at->sorted].data = sorted; t[at->sorted].dtype = RAD_I32; t[at->sorted].rank = 1;
+            t[at->sorted].shape[0] = T; t[at->sorted].stride[0] = 1;
+            t[at->offset].data = off; t[at->offset].dtype = RAD_I32; t[at->offset].rank = 1;
+            t[at->offset].shape[0] = E + 1; t[at->offset].stride[0] = 1;
+            t[at->plane[0][KTQI_MP_RECORD]].data = rec; t[at->plane[0][KTQI_MP_RECORD]].dtype = KTQI_DT_TILES;
+            t[at->plane[0][KTQI_MP_RECORD]].rank = 3; t[at->plane[0][KTQI_MP_RECORD]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_RECORD]].shape[1] = N / 16; t[at->plane[0][KTQI_MP_RECORD]].shape[2] = rw_w;
+            t[at->plane[0][KTQI_MP_RECORD]].stride[0] = (N / 16) * rw_w;
+            t[at->plane[0][KTQI_MP_RECORD]].stride[1] = rw_w;
+            t[at->plane[0][KTQI_MP_RECORD]].stride[2] = 1;
+            t[at->plane[0][KTQI_MP_SUH]].data = suh; t[at->plane[0][KTQI_MP_SUH]].dtype = RAD_F16;
+            t[at->plane[0][KTQI_MP_SUH]].rank = 2; t[at->plane[0][KTQI_MP_SUH]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_SUH]].shape[1] = K; t[at->plane[0][KTQI_MP_SUH]].stride[0] = K;
+            t[at->plane[0][KTQI_MP_SUH]].stride[1] = 1;
+            t[at->plane[0][KTQI_MP_SVH]].data = svh; t[at->plane[0][KTQI_MP_SVH]].dtype = RAD_F16;
+            t[at->plane[0][KTQI_MP_SVH]].rank = 2; t[at->plane[0][KTQI_MP_SVH]].shape[0] = E;
+            t[at->plane[0][KTQI_MP_SVH]].shape[1] = N; t[at->plane[0][KTQI_MP_SVH]].stride[0] = N;
+            t[at->plane[0][KTQI_MP_SVH]].stride[1] = 1;
+            RadParam pdn[] = {
+                RAD_RANGE("M", 1, M), RAD_INT("N", N), RAD_INT("K", K),
+                RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_STR("dtype", "3"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+            };
+            RadArgs ad;
+            memset(&ad, 0, sizeof ad);
+            ad.p = pdn; ad.n_p = 8; ad.t = t; ad.n_t = at->n_opd; ad.world_size = 1;
+            const int64_t sc = rdn->scratch(&ad);
+            ad.scratch = amalloc((size_t)(sc > 0 ? sc : 256));
+            ad.scratch_bytes = sc;
+            n_moe = 0;
+            check(rdn->launch(&ad, NULL) == RAD_OK && n_moe == 1 && last_moe.rw == ktqi_moe_rw_i8_bm128(),
+                  "T: Flash TP8 WS K_down=896 uses BM=128 (rw=128) at T=64*E");
+            free(ad.scratch);
+            free(x); free(y); free(sorted); free(off); free(rec); free(suh); free(svh);
+        }
+
+        /* 3c. Flash-422B decode AUTO tuning:
+         *   - TP8 WS up (N=896, K=1536, E=512, M=1, base_wgs=70) engages ksn=2 on AUTO/dot_run.
+         *   - TP8 WS down (N=1536, K=896, h_rot=1, h_a8=0) selects zero-prep F16 for T<=80 and AUTO at T=160.
+         *   - TP4 WS down (N=1536, K=1792, h_rot=1, h_a8=0) selects zero-prep F16 for T<=40 and AUTO at T=60. */
+        const RadKernelInfo* rup = row_named("ktqi_moe_up");
+        if (rup && rdn) {
+            const int64_t E = 512, top_k = 10, N_up = 896, K_up = 1536, M = 1, T = M * top_k;
+            const int m = 48;
+            const int64_t rw_w = ktqi_row_words(K_up, m);
+            const KtqiMoePos* atu = ktqi_moe_positions(KTQI_MOE_UP);
+            void* x = amalloc((size_t)(M * K_up * 2));
+            void* y = amalloc((size_t)(T * N_up * 2));
+            void* sorted = amalloc((size_t)(T * 4));
+            void* off = amalloc((size_t)((E + 1) * 4));
+            void* rec = amalloc((size_t)(E * (N_up / 16) * rw_w * 4));
+            void* suh = amalloc((size_t)(E * K_up * 2));
+            void* svh = amalloc((size_t)(E * N_up * 2));
+            void* dsuh = amalloc((size_t)(E * N_up * 2));
+            RadTensor tu[12];
+            memset(tu, 0, sizeof tu);
+            tu[atu->x].data = x; tu[atu->x].dtype = RAD_BF16; tu[atu->x].rank = 2;
+            tu[atu->x].shape[0] = M; tu[atu->x].shape[1] = K_up; tu[atu->x].stride[0] = K_up; tu[atu->x].stride[1] = 1;
+            tu[atu->y].data = y; tu[atu->y].dtype = RAD_F16; tu[atu->y].rank = 2;
+            tu[atu->y].shape[0] = T; tu[atu->y].shape[1] = N_up; tu[atu->y].stride[0] = N_up; tu[atu->y].stride[1] = 1;
+            tu[atu->sorted].data = sorted; tu[atu->sorted].dtype = RAD_I32; tu[atu->sorted].rank = 1;
+            tu[atu->sorted].shape[0] = T; tu[atu->sorted].stride[0] = 1;
+            tu[atu->offset].data = off; tu[atu->offset].dtype = RAD_I32; tu[atu->offset].rank = 1;
+            tu[atu->offset].shape[0] = E + 1; tu[atu->offset].stride[0] = 1;
+            tu[atu->plane[0][KTQI_MP_RECORD]].data = rec; tu[atu->plane[0][KTQI_MP_RECORD]].dtype = KTQI_DT_TILES;
+            tu[atu->plane[0][KTQI_MP_RECORD]].rank = 3; tu[atu->plane[0][KTQI_MP_RECORD]].shape[0] = E;
+            tu[atu->plane[0][KTQI_MP_RECORD]].shape[1] = N_up / 16; tu[atu->plane[0][KTQI_MP_RECORD]].shape[2] = rw_w;
+            tu[atu->plane[0][KTQI_MP_RECORD]].stride[0] = (N_up / 16) * rw_w;
+            tu[atu->plane[0][KTQI_MP_RECORD]].stride[1] = rw_w;
+            tu[atu->plane[0][KTQI_MP_RECORD]].stride[2] = 1;
+            tu[atu->plane[0][KTQI_MP_SUH]].data = suh; tu[atu->plane[0][KTQI_MP_SUH]].dtype = RAD_F16;
+            tu[atu->plane[0][KTQI_MP_SUH]].rank = 2; tu[atu->plane[0][KTQI_MP_SUH]].shape[0] = E;
+            tu[atu->plane[0][KTQI_MP_SUH]].shape[1] = K_up; tu[atu->plane[0][KTQI_MP_SUH]].stride[0] = K_up;
+            tu[atu->plane[0][KTQI_MP_SUH]].stride[1] = 1;
+            tu[atu->plane[0][KTQI_MP_SVH]].data = svh; tu[atu->plane[0][KTQI_MP_SVH]].dtype = RAD_F16;
+            tu[atu->plane[0][KTQI_MP_SVH]].rank = 2; tu[atu->plane[0][KTQI_MP_SVH]].shape[0] = E;
+            tu[atu->plane[0][KTQI_MP_SVH]].shape[1] = N_up; tu[atu->plane[0][KTQI_MP_SVH]].stride[0] = N_up;
+            tu[atu->plane[0][KTQI_MP_SVH]].stride[1] = 1;
+            tu[atu->plane[0][KTQI_MP_DN_SUH]].data = dsuh; tu[atu->plane[0][KTQI_MP_DN_SUH]].dtype = RAD_F16;
+            tu[atu->plane[0][KTQI_MP_DN_SUH]].rank = 2; tu[atu->plane[0][KTQI_MP_DN_SUH]].shape[0] = E;
+            tu[atu->plane[0][KTQI_MP_DN_SUH]].shape[1] = N_up; tu[atu->plane[0][KTQI_MP_DN_SUH]].stride[0] = N_up;
+            tu[atu->plane[0][KTQI_MP_DN_SUH]].stride[1] = 1;
+            RadParam pup[] = {
+                RAD_RANGE("M", 1, M), RAD_INT("N", N_up), RAD_INT("K", K_up),
+                RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_STR("dtype", "3"),
+                RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1), RAD_STR("act", "relu2"),
+                RAD_F64("limit", 16.0),
+            };
+            RadArgs au;
+            memset(&au, 0, sizeof au);
+            au.p = pup; au.n_p = 10; au.t = tu; au.n_t = atu->n_opd; au.world_size = 1;
+            const int64_t scu = rup->scratch(&au);
+            au.scratch = amalloc((size_t)(scu > 0 ? scu : 256));
+            au.scratch_bytes = scu;
+            n_moe = 0;
+            check(rup->launch(&au, NULL) == RAD_OK && n_moe == 1 &&
+                  last_moe.moe_mode == KTQI_MOE_MODE_AUTO && last_moe.q.ksn == 2,
+                  "T: Flash TP8 WS up M=1 uses AUTO with ksn=2");
+            free(au.scratch);
+            free(x); free(y); free(sorted); free(off); free(rec); free(suh); free(svh); free(dsuh);
+
+            const KtqiMoePos* atd = ktqi_moe_positions(KTQI_MOE_DOWN);
+            const struct { int64_t K_dn; int64_t M_dn; int expect_mode; const char* msg; } dn_cases[] = {
+                {  896,  4, KTQI_MOE_MODE_F16,  "T: Flash TP8 WS down h_rot=1 M=4 selects zero-prep F16" },
+                {  896,  8, KTQI_MOE_MODE_F16,  "T: Flash TP8 WS down h_rot=1 M=8 selects zero-prep F16" },
+                {  896, 16, KTQI_MOE_MODE_AUTO, "T: Flash TP8 WS down h_rot=1 M=16 stays AUTO" },
+                { 1792,  4, KTQI_MOE_MODE_F16,  "T: Flash TP4 WS down h_rot=1 M=4 selects zero-prep F16" },
+                { 1792,  6, KTQI_MOE_MODE_AUTO, "T: Flash TP4 WS down h_rot=1 M=6 stays AUTO" },
+            };
+            for (size_t ci = 0; ci < sizeof dn_cases / sizeof dn_cases[0]; ++ci) {
+                const int64_t N_dn = 1536, K_dn = dn_cases[ci].K_dn, Md = dn_cases[ci].M_dn, Td = Md * top_k;
+                const int64_t rwd = ktqi_row_words(K_dn, m);
+                void* dx = amalloc((size_t)(Td * K_dn * 2));
+                void* dy = amalloc((size_t)(Td * N_dn * 2));
+                void* ds = amalloc((size_t)(Td * 4));
+                void* doff = amalloc((size_t)((E + 1) * 4));
+                void* drec = amalloc((size_t)(E * (N_dn / 16) * rwd * 4));
+                void* dsu = amalloc((size_t)(E * K_dn * 2));
+                void* dsv = amalloc((size_t)(E * N_dn * 2));
+                RadTensor td[10];
+                memset(td, 0, sizeof td);
+                td[atd->x].data = dx; td[atd->x].dtype = RAD_F16; td[atd->x].rank = 2;
+                td[atd->x].shape[0] = Td; td[atd->x].shape[1] = K_dn; td[atd->x].stride[0] = K_dn; td[atd->x].stride[1] = 1;
+                td[atd->y].data = dy; td[atd->y].dtype = RAD_BF16; td[atd->y].rank = 2;
+                td[atd->y].shape[0] = Td; td[atd->y].shape[1] = N_dn; td[atd->y].stride[0] = N_dn; td[atd->y].stride[1] = 1;
+                td[atd->sorted].data = ds; td[atd->sorted].dtype = RAD_I32; td[atd->sorted].rank = 1;
+                td[atd->sorted].shape[0] = Td; td[atd->sorted].stride[0] = 1;
+                td[atd->offset].data = doff; td[atd->offset].dtype = RAD_I32; td[atd->offset].rank = 1;
+                td[atd->offset].shape[0] = E + 1; td[atd->offset].stride[0] = 1;
+                td[atd->plane[0][KTQI_MP_RECORD]].data = drec; td[atd->plane[0][KTQI_MP_RECORD]].dtype = KTQI_DT_TILES;
+                td[atd->plane[0][KTQI_MP_RECORD]].rank = 3; td[atd->plane[0][KTQI_MP_RECORD]].shape[0] = E;
+                td[atd->plane[0][KTQI_MP_RECORD]].shape[1] = N_dn / 16; td[atd->plane[0][KTQI_MP_RECORD]].shape[2] = rwd;
+                td[atd->plane[0][KTQI_MP_RECORD]].stride[0] = (N_dn / 16) * rwd;
+                td[atd->plane[0][KTQI_MP_RECORD]].stride[1] = rwd;
+                td[atd->plane[0][KTQI_MP_RECORD]].stride[2] = 1;
+                td[atd->plane[0][KTQI_MP_SUH]].data = dsu; td[atd->plane[0][KTQI_MP_SUH]].dtype = RAD_F16;
+                td[atd->plane[0][KTQI_MP_SUH]].rank = 2; td[atd->plane[0][KTQI_MP_SUH]].shape[0] = E;
+                td[atd->plane[0][KTQI_MP_SUH]].shape[1] = K_dn; td[atd->plane[0][KTQI_MP_SUH]].stride[0] = K_dn;
+                td[atd->plane[0][KTQI_MP_SUH]].stride[1] = 1;
+                td[atd->plane[0][KTQI_MP_SVH]].data = dsv; td[atd->plane[0][KTQI_MP_SVH]].dtype = RAD_F16;
+                td[atd->plane[0][KTQI_MP_SVH]].rank = 2; td[atd->plane[0][KTQI_MP_SVH]].shape[0] = E;
+                td[atd->plane[0][KTQI_MP_SVH]].shape[1] = N_dn; td[atd->plane[0][KTQI_MP_SVH]].stride[0] = N_dn;
+                td[atd->plane[0][KTQI_MP_SVH]].stride[1] = 1;
+                RadParam pd[] = {
+                    RAD_RANGE("M", 1, Md), RAD_INT("N", N_dn), RAD_INT("K", K_dn),
+                    RAD_INT("n_expert", E), RAD_INT("top_k", top_k), RAD_STR("dtype", "3"),
+                    RAD_STR("codebook", "mad"), RAD_INT("h_rot", 1),
+                };
+                RadArgs adn;
+                memset(&adn, 0, sizeof adn);
+                adn.p = pd; adn.n_p = 8; adn.t = td; adn.n_t = atd->n_opd; adn.world_size = 1;
+                const int64_t scd = rdn->scratch(&adn);
+                adn.scratch = amalloc((size_t)(scd > 0 ? scd : 256));
+                adn.scratch_bytes = scd;
+                n_moe = 0;
+                check(rdn->launch(&adn, NULL) == RAD_OK && n_moe == 1 &&
+                      last_moe.moe_mode == dn_cases[ci].expect_mode, dn_cases[ci].msg);
+                free(adn.scratch);
+                free(dx); free(dy); free(ds); free(doff); free(drec); free(dsu); free(dsv);
+            }
         }
     }
 

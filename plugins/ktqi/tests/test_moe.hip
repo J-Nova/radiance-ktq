@@ -52,7 +52,7 @@ static void fail(const std::string& what) {
 
 struct Plugin {
     void* h = nullptr;
-    const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *dng = nullptr, *dense = nullptr;
+    const RadKernelInfo *gu = nullptr, *dn = nullptr, *up = nullptr, *up4 = nullptr, *dng = nullptr, *dense = nullptr;
     const RadPluginInfo* info = nullptr;
     void (*env_reload)() = nullptr;
 };
@@ -77,10 +77,11 @@ static void open_plugin(const char* path, bool bench_mode) {
         if (!std::strcmp(r->op, KTQI_OP_MOE_GU) && !PI.gu) PI.gu = r;
         if (!std::strcmp(r->op, KTQI_OP_MOE_DN) && !PI.dn) PI.dn = r;
         if (!std::strcmp(r->op, KTQI_OP_MOE_UP) && !PI.up) PI.up = r;
+        if (!std::strcmp(r->op, KTQI_OP_MOE_UP4) && !PI.up4) PI.up4 = r;
         if (!std::strcmp(r->op, KTQI_OP_MOE_DNG) && !PI.dng) PI.dng = r;
         if (!std::strcmp(r->op, KTQI_OP_NT) && !PI.dense) PI.dense = r;
     }
-    if (!PI.gu || !PI.dn || (!bench_mode && (!PI.up || !PI.dng || !PI.dense))) {
+    if (!PI.gu || !PI.dn || (!bench_mode && (!PI.up || !PI.up4 || !PI.dng || !PI.dense))) {
         std::fprintf(stderr, "%s: the routed-expert rows are missing\n", path);
         std::exit(2);
     }
@@ -1921,6 +1922,380 @@ static void test_down_gather_suite() {
                 n_cases, worst_y_rms, worst_hc_rms);
 }
 
+// NemoChonk-Flash-422B suite:
+//   1) TP4 WS (W=1792, D=1536, E=512, top_k=10, M=1,4) and TP8 WS (W=896, D=1536, E=512, top_k=10, M=1,4):
+//      decode (chain=0 vs chain=1 bit-exact, TP8 up ksn=2, down zero-prep F16) across auto/i8/f16 and ref parity.
+//   2) TP8 WS K_down=896 BM=128 (rw=128) vs BM=64 bit-exact parity + down_gather check.
+//   3) Ungated 4-class moe_ktq_up_mod4 (uniform and uneven ETP widths, h_rot=0/1, chain=0/1, ref parity).
+static void test_flash422b_suite() {
+    long n_chain = 0, n_up4 = 0, n_bm128 = 0;
+    double worst_h_rms = 0.0, worst_y_rms = 0.0;
+
+    auto check_flash_ws = [&](const char* name, int m, int64_t W, int64_t D, int64_t ne, int64_t k,
+                              int64_t ntok, const char* mode_str, bool check_ref) {
+        RNG = 0xF422B000ull ^ (uint64_t)(m * 131 + W * 17 + ntok * 31 + ne);
+        Case c = make_case(m, W, D, ne, k, ntok, 1, 1, 2, 16, 2, true, true);
+        c.has_limit = 1;
+        c.limit = 16.0;
+        set_env_opt("KTQI_MOE_MODE", mode_str);
+        set_env_opt("KTQI_MOE_FORM", nullptr);
+        set_env_opt("KTQI_MOE_KSN", nullptr);
+        set_env_opt("KTQI_MOE_H_A8", nullptr);
+        const DevRun c0 = run_dev(c, false, false, nullptr, false);
+        const DevRun c1 = run_dev(c, false, false, nullptr, true);
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        if (c0.rc != RAD_OK || c1.rc != RAD_OK) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: launch rc=%d/%d", name, c0.rc, c1.rc);
+            fail(s);
+            return;
+        }
+        ++n_chain;
+        if (c0.h != c1.h || c0.y != c1.y) {
+            char s[192];
+            std::snprintf(s, sizeof s, "%s: chain=0 vs chain=1 mismatch", name);
+            fail(s);
+        }
+        if (check_ref) {
+            std::vector<uint16_t> h0, y0, h1, y1;
+            Case cr = c;
+            cr.h_rot = 0;
+            if (ref_pair(cr, false, false, &h0, &y0) != RAD_OK) { fail(std::string(name) + ": ref0 failed"); return; }
+            cr.h_rot = 1;
+            if (ref_pair(cr, false, false, &h1, &y1) != RAD_OK || y1 != y0) { fail(std::string(name) + ": ref1 failed"); return; }
+            const Err eh = cmp(c1.h, h1, cr, cr.W, false);
+            const Err ey = cmp(c1.y, y1, cr, cr.D, true);
+            worst_h_rms = std::max(worst_h_rms, eh.rel_rms());
+            worst_y_rms = std::max(worst_y_rms, ey.rel_rms());
+            const bool strict = mode_str && !std::strcmp(mode_str, "f16");
+            const bool ok = strict
+                ? (!eh.nbad && !ey.nbad && !eh.zbad && !ey.zbad &&
+                   eh.e <= eh.m * (1.0 / 256.0) && ey.e <= ey.m * (1.0 / 128.0))
+                : (!eh.nbad && !ey.nbad && !eh.zbad && !ey.zbad &&
+                   eh.rel_rms() < 3.5e-2 && ey.rel_rms() < 3.5e-2);
+            if (!ok) {
+                char s[256];
+                std::snprintf(s, sizeof s, "%s: ref mismatch h rms %.3g (max %.3g/%.3g) y rms %.3g (max %.3g/%.3g) zbad %ld nbad %ld",
+                              name, eh.rel_rms(), eh.e, eh.m, ey.rel_rms(), ey.e, ey.m,
+                              eh.zbad + ey.zbad, eh.nbad + ey.nbad);
+                fail(s);
+            }
+        }
+    };
+
+    // TP4 WS (N_up=1792 ncb=14, N_dn=1536 ncb=12, E=512, top_k=10): persistent chain at M=1 and M=4.
+    check_flash_ws("F422B TP4 WS m32 tok1 auto", 32, 1792, 1536, 512, 10, 1, nullptr, true);
+    check_flash_ws("F422B TP4 WS m32 tok4 auto", 32, 1792, 1536, 512, 10, 4, nullptr, true);
+    check_flash_ws("F422B TP4 WS m32 tok1 f16",  32, 1792, 1536, 512, 10, 1, "f16",   true);
+    check_flash_ws("F422B TP4 WS m32 tok4 i8",   32, 1792, 1536, 512, 10, 4, "i8",    true);
+    // TP8 WS (N_up=896 ncb=7, N_dn=1536 ncb=12, E=512, top_k=10): M=1 fits un-persistent, M=4 persists.
+    check_flash_ws("F422B TP8 WS m48 tok1 auto", 48,  896, 1536, 512, 10, 1, nullptr, true);
+    check_flash_ws("F422B TP8 WS m48 tok4 auto", 48,  896, 1536, 512, 10, 4, nullptr, true);
+    check_flash_ws("F422B TP8 WS m48 tok1 f16",  48,  896, 1536, 512, 10, 1, "f16",   true);
+    check_flash_ws("F422B TP8 WS m48 tok4 i8",   48,  896, 1536, 512, 10, 4, "i8",    true);
+
+    // TP8 WS K_down=896 BM=128 (rw=128) vs BM=64 bit-exact parity at T=1024 == 64*16.
+    {
+        RNG = 0xF422B896ull;
+        Case cb = make_case(48, 896, 1536, 16, 4, 256, 1, 1, 2, 16, 2, true, true);
+        set_env_opt("KTQI_MOE_MODE", "i8");
+        set_env_opt("KTQI_MOE_FORM", "prefill");
+        const DevRun bm128 = run_dev(cb, false, false, nullptr, false);
+        set_env_opt("KTQI_MOE_BM128_MULT", "0");
+        const DevRun bm64 = run_dev(cb, false, false, nullptr, false);
+        set_env_opt("KTQI_MOE_BM128_MULT", nullptr);
+        set_env_opt("KTQI_MOE_FORM", nullptr);
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        ++n_bm128;
+        if (bm128.rc != RAD_OK || bm64.rc != RAD_OK || bm128.h != bm64.h || bm128.y != bm64.y)
+            fail("F422B TP8 WS K_down=896: BM=128 != BM=64");
+    }
+
+    // Flash TP4 WS down_gather at K_down=1792, D=1536, E=16, top_k=10, M=4.
+    {
+        RNG = 0xF422BD60ull;
+        Case cd = make_case(48, 1792, 1536, 16, 10, 4, 1, 1, 0, 0, 0, true, true);
+        const int64_t T = cd.rt.T, M = cd.rt.n_tok, k = cd.rt.top_k, D = cd.D, W = cd.W;
+        const KtqiMoePos* at_dn = ktqi_moe_positions(KTQI_MOE_DOWN);
+        const KtqiMoePos* at_dng = ktqi_moe_positions(KTQI_MOE_DOWN_GATHER);
+        set_env_opt("KTQI_MOE_MODE", "i8");
+        const DevRun ref_dn = run_dev(cd, false, false, nullptr, false);
+        if (ref_dn.rc != RAD_OK) {
+            fail("F422B DNG ref_dn rc");
+        } else {
+            Arena ar;
+            void* dh = ar.up(ref_dn.h.data(), ref_dn.h.size() * 2);
+            void* dy_dn = ar.get((size_t)(T * D) * 2);
+            const RadTensor th = mat_t(dh, RAD_F16, T, W);
+            const RadTensor ty_dn = mat_t(dy_dn, RAD_BF16, T, D);
+            HostOp hd;
+            build_op(cd, KTQI_MOE_DOWN, false, false, th, ty_dn, &hd);
+            DevOp d_base;
+            if (build_dev(cd, KTQI_MOE_DOWN, false, false, th, ty_dn, ar, &d_base, hd, false, false) != RAD_OK) {
+                fail("F422B DNG build_dev down failed");
+            } else {
+                DevOp dng;
+                dng.p = d_base.p;
+                dng.p.push_back(RAD_INT("hc", 0));
+                dng.p.push_back(RAD_STR("act", "none"));
+                dng.t.assign(KTQI_DNG_N_OPD, RadTensor{});
+                dng.t[KTQI_DNG_H] = th;
+                dng.t[KTQI_DNG_SORTED] = d_base.t[(size_t)at_dn->sorted];
+                dng.t[KTQI_DNG_OFFSET] = d_base.t[(size_t)at_dn->offset];
+                for (int cl = 0; cl < 2; ++cl)
+                    for (int p = 0; p < KTQI_MP_N; ++p)
+                        if (at_dng->plane[cl][p] >= 0 && at_dn->plane[cl][p] >= 0)
+                            dng.t[(size_t)at_dng->plane[cl][p]] = d_base.t[(size_t)at_dn->plane[cl][p]];
+                std::vector<float> ew_f((size_t)(M * k), 0.1f);
+                void* d_y = ar.get((size_t)(M * D) * 2);
+                dng.t[KTQI_DNG_EW] = mat_t(ar.up(ew_f.data(), ew_f.size() * 4), RAD_F32, M, k);
+                dng.t[KTQI_DNG_Y] = mat_t(d_y, RAD_BF16, M, D);
+                RadArgs sa{}; sa.p = dng.p.data(); sa.n_p = (int)dng.p.size();
+                dng.scratch_bytes = PI.dng->scratch(&sa);
+                dng.scratch = ar.get((size_t)dng.scratch_bytes);
+                if (launch(PI.dng, dng) != RAD_OK) {
+                    fail("F422B DNG launch failed");
+                } else {
+                    HIPCHECK(hipDeviceSynchronize());
+                    std::vector<uint16_t> got((size_t)(M * D)), ref_y((size_t)(M * D));
+                    HIPCHECK(hipMemcpy(got.data(), d_y, got.size() * 2, hipMemcpyDeviceToHost));
+                    std::vector<float> acc((size_t)(M * D), 0.0f);
+                    for (int64_t r = cd.rt.off[0]; r < cd.rt.off[(size_t)cd.rt.n_expert]; ++r) {
+                        const int32_t sl = cd.rt.sorted[(size_t)r];
+                        if (sl < 0) continue;
+                        const int64_t tok = sl / k;
+                        for (int64_t col = 0; col < D; ++col)
+                            acc[(size_t)(tok * D + col)] += 0.1f * bf2f(ref_dn.y[(size_t)(r * D + col)]);
+                    }
+                    double se = 0.0, sr = 0.0;
+                    for (size_t i = 0; i < ref_y.size(); ++i) {
+                        const double a = bf2f(got[i]), b = bf2f(f2bf(acc[i]));
+                        if (!std::isfinite(a)) { se = 1e9; break; }
+                        se += (a - b) * (a - b);
+                        sr += b * b;
+                    }
+                    const double rms = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
+                    if (rms >= 1.5e-2) {
+                        char s[128]; std::snprintf(s, sizeof s, "F422B DNG rel_rms %.4g >= 1.5e-2", rms);
+                        fail(s);
+                    }
+                }
+            }
+        }
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+    }
+
+    // Ungated 4-class moe_ktq_up_mod4 parity against ktqi_moe_ref_up4 (uniform + uneven ETP widths).
+    auto check_up4 = [&](const char* name, int m, const int64_t Nq[4], int64_t D, int64_t ne, int64_t k,
+                         int64_t ntok, int h_rot, const char* mode_str) {
+        ++n_up4;
+        RNG = 0x44C40000ull ^ (uint64_t)(m * 73 + Nq[1] * 11 + ntok * 29 + h_rot * 7);
+        const int64_t N_max = std::max({Nq[0], Nq[1], Nq[2], Nq[3]});
+        const Routing rt = make_routing(ntok, k, ne, 1, 2, 16, 2);
+        const int64_t T = rt.T;
+        std::vector<Expert> ex((size_t)ne), dn((size_t)ne);
+        const float gs = 12.f / std::sqrt((float)D);
+        for (int64_t e = 0; e < ne; ++e) {
+            const int64_t Nc = Nq[e & 3];
+            ex[(size_t)e] = make_expert(m, Nc, D, false, gs);
+            dn[(size_t)e] = make_expert(m, D, Nc, false, 1.0f);
+        }
+        std::vector<uint16_t> a((size_t)(ntok * D));
+        for (auto& x : a) x = f2bf(rndn());
+
+        char rate[16], cbn[] = "mad";
+        ktqi_rate_str(m, rate);
+        std::vector<RadParam> base_p = {
+            RAD_INT("M", ntok), RAD_INT("N", Nq[0]), RAD_INT("K", D),
+            RAD_INT("N_1", Nq[1]), RAD_INT("K_1", D),
+            RAD_INT("N_2", Nq[2]), RAD_INT("K_2", D),
+            RAD_INT("N_3", Nq[3]), RAD_INT("K_3", D),
+            RAD_INT("n_expert", ne), RAD_INT("top_k", k),
+            RAD_STR("dtype", rate), RAD_STR("codebook", cbn),
+            RAD_INT("h_rot", h_rot), RAD_STR("act", "relu2"), RAD_F64("limit", 16.0),
+        };
+        const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_UP4);
+
+        // Host reference run.
+        std::vector<uint16_t> h_ref((size_t)(T * N_max), 0x7E00);
+        std::vector<std::vector<const void*>> h_ptrs;
+        h_ptrs.reserve(16);
+        std::vector<RadTensor> ht((size_t)at->n_opd, RadTensor{});
+        ht[KTQI_UP4_A] = mat_t(a.data(), RAD_BF16, ntok, D);
+        ht[KTQI_UP4_H] = mat_t(h_ref.data(), RAD_F16, T, N_max);
+        ht[KTQI_UP4_SORTED] = vec_t((void*)rt.sorted.data(), RAD_I32, T);
+        ht[KTQI_UP4_OFFSET] = vec_t((void*)rt.off.data(), RAD_I32, ne + 1);
+        for (int cl = 0; cl < 4; ++cl) {
+            const int64_t Nc = Nq[cl];
+            const int64_t ent = ktqi_moe_class_entries(ne, 4, cl);
+            const int64_t words = ktqi_row_words(D, m);
+            for (int p = 0; p < KTQI_MP_N; ++p) {
+                const int opd = at->plane[cl][p];
+                if (opd < 0 || (p == KTQI_MP_DN_SUH && !h_rot)) continue;
+                const bool rec = p == KTQI_MP_RECORD;
+                const int64_t numel = rec ? (Nc / 16 * words) : (p == KTQI_MP_SVH ? Nc : (p == KTQI_MP_DN_SUH ? Nc : D));
+                h_ptrs.emplace_back();
+                for (int64_t j = 0; j < ent; ++j) {
+                    const int64_t e = j * 4 + cl;
+                    h_ptrs.back().push_back(rec ? (const void*)ex[(size_t)e].rec.data()
+                                                : p == KTQI_MP_SUH ? (const void*)ex[(size_t)e].suh.data()
+                                                : p == KTQI_MP_SVH ? (const void*)ex[(size_t)e].svh.data()
+                                                                   : (const void*)dn[(size_t)e].suh.data());
+                }
+                RadTensor t{};
+                t.dtype = rec ? RAD_U32 : RAD_F16;
+                t.rank = rec ? 3 : 2;
+                t.shape[0] = ent;
+                if (rec) { t.shape[1] = Nc / 16; t.shape[2] = words; t.stride[1] = words; t.stride[2] = 1; }
+                else { t.shape[1] = numel; t.stride[1] = 1; }
+                t.data = (void*)h_ptrs.back().data();
+                t.stride[0] = 0;
+                ht[(size_t)opd] = t;
+            }
+        }
+        RadArgs ra{};
+        ra.t = ht.data(); ra.n_t = (int)ht.size(); ra.p = base_p.data(); ra.n_p = (int)base_p.size(); ra.world_size = 1;
+        if (ktqi_moe_ref_launch(&ra, KTQI_MOE_UP4) != RAD_OK) {
+            fail(std::string(name) + ": ref failed");
+            return;
+        }
+
+        // Device run (chain=0 and chain=1).
+        Arena ar;
+        void* dx = ar.up(a.data(), a.size() * 2);
+        std::vector<uint16_t> h_init((size_t)(T * N_max), 0x7E00);
+        void* dh = ar.up(h_init.data(), h_init.size() * 2);
+        DevOp dop;
+        dop.p = base_p;
+        dop.t.assign((size_t)at->n_opd, RadTensor{});
+        dop.t[KTQI_UP4_A] = mat_t(dx, RAD_BF16, ntok, D);
+        dop.t[KTQI_UP4_H] = mat_t(dh, RAD_F16, T, N_max);
+        dop.t[KTQI_UP4_SORTED] = vec_t(ar.up(rt.sorted.data(), (size_t)T * 4), RAD_I32, T);
+        dop.t[KTQI_UP4_OFFSET] = vec_t(ar.up(rt.off.data(), (size_t)(ne + 1) * 4), RAD_I32, ne + 1);
+        for (int cl = 0; cl < 4; ++cl) {
+            const int64_t Nc = Nq[cl];
+            const int64_t ent = ktqi_moe_class_entries(ne, 4, cl);
+            RadEncoding enc_u{}, enc_d{};
+            if (ktqi_encoding_make(m, KTQI_CB_MAD, 0, Nc, D, &enc_u) != RAD_OK ||
+                ktqi_encoding_make(m, KTQI_CB_MAD, 0, D, Nc, &enc_d) != RAD_OK) {
+                fail(std::string(name) + ": encoding_make failed");
+                return;
+            }
+            for (int p = 0; p < KTQI_MP_N; ++p) {
+                const int opd = at->plane[cl][p];
+                if (opd < 0 || (p == KTQI_MP_DN_SUH && !h_rot)) continue;
+                const bool rec = p == KTQI_MP_RECORD;
+                const RadEncoding* enc = p == KTQI_MP_DN_SUH ? &enc_d : &enc_u;
+                const int plane = rec ? KTQI_PLANE_RECORD : p == KTQI_MP_SVH ? KTQI_PLANE_SVH : KTQI_PLANE_SUH;
+                std::vector<void*> ptrs((size_t)ent);
+                RadLayout L{};
+                for (int64_t j = 0; j < ent; ++j) {
+                    const int64_t e = j * 4 + cl;
+                    const void* src = rec ? (const void*)ex[(size_t)e].rec.data()
+                                          : p == KTQI_MP_SUH ? (const void*)ex[(size_t)e].suh.data()
+                                          : p == KTQI_MP_SVH ? (const void*)ex[(size_t)e].svh.data()
+                                                             : (const void*)dn[(size_t)e].suh.data();
+                    const int64_t numel = rec ? 0 : (p == KTQI_MP_SUH ? D : Nc);
+                    RadTensor pl = rec ? mat_t((void*)src, RAD_U32, Nc / 16, ktqi_row_words(D, m))
+                                       : p == KTQI_MP_SVH ? mat_t((void*)src, RAD_F16, numel, 1)
+                                                          : mat_t((void*)src, RAD_F16, 1, numel);
+                    int sel = plane;
+                    if (PI.up4->layout(dop.p.data(), (int)dop.p.size(), opd, enc, &sel, &pl, 1, &L) != RAD_OK) {
+                        fail(std::string(name) + ": layout failed");
+                        return;
+                    }
+                    std::vector<char> buf((size_t)L.bytes);
+                    if (PI.up4->relayout(dop.p.data(), (int)dop.p.size(), opd, enc, &sel, &pl, 1, buf.data(), L.bytes) != RAD_OK) {
+                        fail(std::string(name) + ": relayout failed");
+                        return;
+                    }
+                    ptrs[(size_t)j] = ar.up(buf.data(), buf.size());
+                }
+                RadTensor t{};
+                t.dtype = L.dtype; t.rank = 1 + L.rank; t.shape[0] = ent;
+                for (uint32_t r = 0; r < L.rank; ++r) t.shape[1 + r] = L.shape[r];
+                for (int r = (int)L.rank, acc = 1; r >= 1; --r) { t.stride[r] = acc; acc *= (int)t.shape[r]; }
+                t.data = ar.up(ptrs.data(), ptrs.size() * sizeof(void*));
+                t.stride[0] = 0;
+                dop.t[(size_t)opd] = t;
+            }
+        }
+        RadArgs sa{}; sa.p = dop.p.data(); sa.n_p = (int)dop.p.size();
+        dop.scratch_bytes = PI.up4->scratch(&sa);
+        if (dop.scratch_bytes <= 0) { fail(std::string(name) + ": scratch <= 0"); return; }
+        dop.scratch = ar.get((size_t)dop.scratch_bytes);
+
+        set_env_opt("KTQI_MOE_MODE", mode_str);
+        std::vector<uint16_t> h0((size_t)(T * N_max)), h1((size_t)(T * N_max));
+        int rc0 = launch(PI.up4, dop);
+        HIPCHECK(hipDeviceSynchronize());
+        HIPCHECK(hipMemcpy(h0.data(), dh, h0.size() * 2, hipMemcpyDeviceToHost));
+        HIPCHECK(hipMemcpy(dh, h_init.data(), h_init.size() * 2, hipMemcpyHostToDevice));
+        DevOp dop1 = dop;
+        dop1.p.push_back(RAD_INT("chain", 1));
+        int rc1 = launch(PI.up4, dop1);
+        HIPCHECK(hipDeviceSynchronize());
+        HIPCHECK(hipMemcpy(h1.data(), dh, h1.size() * 2, hipMemcpyDeviceToHost));
+        set_env_opt("KTQI_MOE_MODE", nullptr);
+        if (rc0 != RAD_OK || rc1 != RAD_OK) {
+            char s[128]; std::snprintf(s, sizeof s, "%s: launch rc=%d/%d", name, rc0, rc1);
+            fail(s); return;
+        }
+        if (h0 != h1) fail(std::string(name) + ": chain=0 vs chain=1 mismatch");
+
+        // Compare [0, N_max) for dropped/unowned rows and [0, Nq[e%4]) for live rows.
+        double max_e = 0.0, max_m = 0.0, se = 0.0, sr = 0.0;
+        long zbad = 0, nbad = 0;
+        for (int64_t r = 0; r < T; ++r) {
+            if (r < rt.off[0]) {
+                for (int64_t col = 0; col < N_max; ++col)
+                    zbad += h1[(size_t)(r * N_max + col)] != h_ref[(size_t)(r * N_max + col)];
+                continue;
+            }
+            const bool zero = r >= rt.off[(size_t)ne] || rt.sorted[(size_t)r] < 0;
+            int64_t w_live = N_max;
+            if (!zero) {
+                for (int64_t e = 0; e < ne; ++e)
+                    if (r >= rt.off[(size_t)e] && r < rt.off[(size_t)e + 1]) { w_live = Nq[e & 3]; break; }
+            }
+            for (int64_t col = 0; col < N_max; ++col) {
+                const uint16_t gv = h1[(size_t)(r * N_max + col)], rv = h_ref[(size_t)(r * N_max + col)];
+                if (zero || col >= w_live) {
+                    if (zero) zbad += gv != 0;
+                    continue;
+                }
+                const double a_v = h2f(gv), b_v = h2f(rv);
+                if (!std::isfinite(a_v)) { ++nbad; max_e = 1e30; continue; }
+                const double d = std::fabs(a_v - b_v);
+                if (d > max_e) max_e = d;
+                if (std::fabs(b_v) > max_m) max_m = std::fabs(b_v);
+                se += d * d;
+                sr += b_v * b_v;
+            }
+        }
+        const double rms = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
+        const bool strict = mode_str && !std::strcmp(mode_str, "f16");
+        const bool ok = strict ? (!nbad && !zbad && max_e <= max_m * (1.0 / 256.0))
+                               : (!nbad && !zbad && rms < 3.5e-2);
+        if (!ok) {
+            char s[224];
+            std::snprintf(s, sizeof s, "%s: rms %.3g max %.3g/%.3g zbad %ld nbad %ld", name, rms, max_e, max_m, zbad, nbad);
+            fail(s);
+        }
+    };
+
+    const int64_t nq_unif[4] = {1792, 1792, 1792, 1792};
+    const int64_t nq_uneven[4] = {1792, 1664, 1792, 1536};
+    check_up4("F422B up4 uniform m48 tok1 hrot0 f16", 48, nq_unif,   1536, 16, 4, 1, 0, "f16");
+    check_up4("F422B up4 uniform m48 tok4 hrot1 auto",48, nq_unif,   1536, 16, 4, 4, 1, nullptr);
+    check_up4("F422B up4 uneven  m48 tok4 hrot1 f16", 48, nq_uneven, 1536, 16, 4, 4, 1, "f16");
+    check_up4("F422B up4 uneven  m40 tok4 hrot1 i8",  40, nq_uneven, 1536, 16, 4, 4, 1, "i8");
+
+    std::printf("F Flash-422B suite: %ld WS chain checks, %ld BM=128 K=896 check, %ld up_mod4 checks; "
+                "worst rel_rms h %.3g y %.3g\n",
+                n_chain, n_bm128, n_up4, worst_h_rms, worst_y_rms);
+}
+
 static void bench_shape(const BenchShape& sh) {
     Arena war;
     BenchWeights bw;
@@ -2122,6 +2497,13 @@ static void run_bench() {
         { "Gemma-4 26B-A4B TP2 (K4.0)",        64, 64,  768, 2816,  64,  8, 1,  0.0 },
         { "Gemma-4 26B-A4B TP2 (K5.0)",        80, 80,  768, 2816,  64,  8, 1,  0.0 },
         { "NemoChonk-95B TP2 (K3.5)",          56, 56, 2048,  768, 512, 10, 1, 16.0, true },
+        // NemoChonk-Flash-422B (hidden 1536, ff 7168, 512 experts, top_k 10, ungated relu2, limit 16.0)
+        { "NemoChonk-Flash-422B TP4 WS (K3.0)", 48, 48, 1792, 1536, 512, 10, 1, 16.0, true },
+        { "NemoChonk-Flash-422B TP4 WS (K2.0)", 32, 32, 1792, 1536, 512, 10, 1, 16.0, true },
+        { "NemoChonk-Flash-422B TP8 WS (K3.0)", 48, 48,  896, 1536, 512, 10, 1, 16.0, true },
+        { "NemoChonk-Flash-422B TP8 WS (K4.0)", 64, 64,  896, 1536, 512, 10, 1, 16.0, true },
+        { "NemoChonk-Flash-422B EP4 (K2.0)",    32, 32, 7168, 1536, 128, 10, 1, 16.0, true },
+        { "NemoChonk-Flash-422B EP8 (K3.0)",    48, 48, 7168, 1536,  64, 10, 1, 16.0, true },
     };
     for (const BenchShape& sh : shapes) {
         bool take = BENCH_SHAPES.empty();
@@ -2212,6 +2594,7 @@ int main(int argc, char** argv) {
         set_env_opt("KTQI_MOE_MODE", nullptr);
         test_multimode_suite();
         test_qwen4_suite();
+        test_flash422b_suite();
         test_i8_wide_units();
         test_shared_suh_suite();
         test_down_gather_suite();

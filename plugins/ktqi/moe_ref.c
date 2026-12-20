@@ -96,8 +96,8 @@ int ktqi_moe_ref_launch(const RadArgs* a, int op) {
     const RadTensor* tab[4][KTQI_MP_N];
     if (!x || !y || !ts || !to) return RAD_E_INVAL;
     const int gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;
-    const int is_up = op == KTQI_MOE_UP;
-    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4;
+    const int is_up = op == KTQI_MOE_UP || op == KTQI_MOE_UP4;
+    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4 || op == KTQI_MOE_UP4;
     const int tok_in = gate_up || is_up;
     int n_odd = 0, n_want = 0;
     for (int c = 0; c < 4; ++c)
@@ -237,3 +237,4 @@ int ktqi_moe_ref_down(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_
 int ktqi_moe_ref_up(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_UP); }
 int ktqi_moe_ref_gate_up4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_GATE_UP4); }
 int ktqi_moe_ref_down4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_DOWN4); }
+int ktqi_moe_ref_up4(const RadArgs* a, RadStream s) { (void)s; return ktqi_moe_ref_launch(a, KTQI_MOE_UP4); }

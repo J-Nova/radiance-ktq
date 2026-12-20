@@ -215,6 +215,24 @@ static const RadConstraint c_moe_dn4[] = {
     RAD_CGE("top_k", 1),
 };
 #define N_MOE_DN4 (int)(sizeof c_moe_dn4 / sizeof c_moe_dn4[0])
+static const RadConstraint c_moe_up4[] = {
+    RAD_CGE("M", 1),
+    RAD_CIN("codebook", "mad"),
+    RAD_CIN("act", "relu2"),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("N", 128),
+    RAD_CDIV("N", 128),
+    RAD_CGE("N_1", 128),
+    RAD_CDIV("N_1", 128),
+    RAD_CGE("N_2", 128),
+    RAD_CDIV("N_2", 128),
+    RAD_CGE("N_3", 128),
+    RAD_CDIV("N_3", 128),
+    RAD_CGE("n_expert", 1),
+    RAD_CGE("top_k", 1),
+};
+#define N_MOE_UP4 (int)(sizeof c_moe_up4 / sizeof c_moe_up4[0])
 
 /* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
  * embed_ktqi, device then host) */
@@ -404,6 +422,18 @@ static const RadKernelInfo k_rows[] = {
         .unrelayout = ktqi_moe_dn4_unrelayout,
     },
     {
+        .name = "ktqi_moe_up_mod4", .op = KTQI_OP_MOE_UP4, .family = "moe",
+        .computes = "four-class routed experts' ungated up over ktqi records (e mod 4, act = relu2, width-sharded ETP)",
+        .shape = "any M; K % 128, N_q % 128; four classes e mod 4; rates 0.125 .. 8",
+        .dtypes = "ktqi (the rate in the dtype slot, codebook= mad); a f16 or bf16; h f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_moe_up4, .n_constraints = N_MOE_UP4,
+        .init = ktqi_moe_init, .fini = ktqi_moe_fini,
+        .launch = ktqi_moe_up4_launch, .scratch = ktqi_moe_up4_scratch,
+        .layout = ktqi_moe_up4_layout, .relayout = ktqi_moe_up4_relayout, .opd_shape = ktqi_moe_up4_shape,
+        .unrelayout = ktqi_moe_up4_unrelayout,
+    },
+    {
         .name = "ktqi_moe_down_gather", .op = KTQI_OP_MOE_DNG, .family = "moe",
         .computes = "routed experts' down + deterministic int32 fixed-point gather + optional shared expert and "
                     "HyperConn write over ktqi records (eliminates [T, N] intermediate expert buffer)",
@@ -455,6 +485,14 @@ static const RadKernelInfo k_rows[] = {
         .domain = RAD_DOMAIN_HOST, .priority = 0,
         .constraints = c_moe_dn4, .n_constraints = N_MOE_DN4,
         .launch = ktqi_moe_ref_down4, .opd_shape = ktqi_moe_dn4_shape,
+    },
+    {
+        .name = "ref_moe_ktqi_up_mod4", .op = KTQI_OP_MOE_UP4, .family = "moe",
+        .computes = "the host reference (moe_ref.c): four-class ungated up",
+        .shape = "as the device row", .dtypes = "the container's planes (record u32, scales f16)",
+        .domain = RAD_DOMAIN_HOST, .priority = 0,
+        .constraints = c_moe_up4, .n_constraints = N_MOE_UP4,
+        .launch = ktqi_moe_ref_up4, .opd_shape = ktqi_moe_up4_shape,
     },
     {
         .name = "host_embed_lookup_packed", .op = EMBED_PACKED_OP, .family = "vocab",
@@ -568,12 +606,12 @@ void rad_plugin_freed(const void* base, int64_t bytes) {
 }
 
 /* Concurrent (the engine may overlap launches with disjoint operands and scratch): the dense rows,
- * ktqi_actq, ktqi_rerank, and the six device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival
+ * ktqi_actq, ktqi_rerank, and the seven device MoE rows. Dense KS, A8 gemmd, and ActQ residual arrival
  * counters are keyed per (device, stream, output) and recycled by rad_plugin_freed(); MoE kernels
  * keep no __device__ counters across launches. Embedding gathers and host references stay non-concurrent. */
 int rad_kernel_concurrent(int i) {
-    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _down_gather */
-    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 5));
+    const int moe0 = KTQI_N_DENSE_ROWS + 4;   /* ktqi_moe_gate_up, _down, _up, _gate_up_mod4, _down_mod4, _up_mod4, _down_gather */
+    return i >= 0 && (i < KTQI_N_DENSE_ROWS || (i >= moe0 && i <= moe0 + 6));
 }
 
 /* Chaining (RadKernelChainFn, rad_abi.h): every decode/verify device row (dense, actq, rerank, embed,
@@ -582,16 +620,16 @@ int rad_kernel_concurrent(int i) {
  * acquire, so the engine can omit the packet processor's acquire. Prefill-only moe_ktq_down_gather and
  * host reference rows stay 0. */
 int rad_kernel_chain(int i) {
-    const int dng_row = KTQI_N_DENSE_ROWS + 9; /* ktqi_moe_down_gather */
+    const int dng_row = KTQI_N_DENSE_ROWS + 10; /* ktqi_moe_down_gather */
     if (i < 0 || i >= rad_kernel_count()) return 0;
     if (i == dng_row) return 0;
     return k_rows[i].domain == RAD_DOMAIN_DEVICE ? 2 : 0;
 }
 
-/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (14 .. 18) are their
+/* the host rows of the two embedding gathers (rows 5 and 7) and of the routed-expert ops (16 .. 21) are their
  * references; every other row serves */
 int rad_kernel_reference(int i) {
-    const int ref0 = KTQI_N_DENSE_ROWS + 10;
+    const int ref0 = KTQI_N_DENSE_ROWS + 11;
     return i == KTQI_N_DENSE_ROWS + 1 || i == KTQI_N_DENSE_ROWS + 3 ||
-           (i >= ref0 && i <= ref0 + 4);
+           (i >= ref0 && i <= ref0 + 5);
 }

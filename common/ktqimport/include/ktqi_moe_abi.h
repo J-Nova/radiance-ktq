@@ -3,7 +3,8 @@
  * SPDX-FileCopyrightText: Copyright 2026 keptn42
  * SPDX-FileCopyrightText: Copyright 2026 Nunze
  * Derived from Dyluhn/radiance-exl3, modified for KTQ. */
-/* ktqi_moe_abi.h -- the interface of KTQ's routed-expert ops, `moe_ktq_gate_up`, `moe_ktq_down`, and `moe_ktq_up`:
+/* ktqi_moe_abi.h -- the interface of KTQ's routed-expert ops, `moe_ktq_gate_up`, `moe_ktq_down`, `moe_ktq_up`,
+ * `moe_ktq_gate_up_mod4`, `moe_ktq_down_mod4`, `moe_ktq_up_mod4`, and `moe_ktq_down_gather`:
  * the gate/up, ungated up, and down projections of a routed mixture of experts whose weights are ktqi records
  * (include/ktqi_encoding.h: the trellis at any rate m / 16 in the format's codebook). Header-only C.
  *
@@ -68,13 +69,14 @@
 extern "C" {
 #endif
 
-#define KTQI_MOE_IFACE_VERSION 7
+#define KTQI_MOE_IFACE_VERSION 8
 
 #define KTQI_OP_MOE_GU  "moe_ktq_gate_up"
 #define KTQI_OP_MOE_DN  "moe_ktq_down"
 #define KTQI_OP_MOE_UP  "moe_ktq_up"
 #define KTQI_OP_MOE_GU4 "moe_ktq_gate_up_mod4"
 #define KTQI_OP_MOE_DN4 "moe_ktq_down_mod4"
+#define KTQI_OP_MOE_UP4 "moe_ktq_up_mod4"
 #define KTQI_OP_MOE_DNG "moe_ktq_down_gather"
 enum {
     KTQI_MOE_GATE_UP = 0,
@@ -82,7 +84,8 @@ enum {
     KTQI_MOE_UP = 2,
     KTQI_MOE_GATE_UP4 = 3,
     KTQI_MOE_DOWN4 = 4,
-    KTQI_MOE_DOWN_GATHER = 5
+    KTQI_MOE_DOWN_GATHER = 5,
+    KTQI_MOE_UP4 = 6
 };
 
 /* the planes of a class's tables (gate_up reads all five, up drops suh.1, down record / suh / svh) */
@@ -111,6 +114,13 @@ enum { KTQI_DN4_H = 0,
        KTQI_DN4_R2 = 9, KTQI_DN4_S2 = 10, KTQI_DN4_V2 = 11,
        KTQI_DN4_R3 = 12, KTQI_DN4_S3 = 13, KTQI_DN4_V3 = 14,
        KTQI_DN4_Y = 15, KTQI_DN4_N_OPD = 16 };
+enum { KTQI_UP4_A = 0,
+       KTQI_UP4_R0 = 1, KTQI_UP4_S0 = 2, KTQI_UP4_V0 = 3, KTQI_UP4_D0 = 4,
+       KTQI_UP4_SORTED = 5, KTQI_UP4_OFFSET = 6,
+       KTQI_UP4_R1 = 7, KTQI_UP4_S1 = 8, KTQI_UP4_V1 = 9, KTQI_UP4_D1 = 10,
+       KTQI_UP4_R2 = 11, KTQI_UP4_S2 = 12, KTQI_UP4_V2 = 13, KTQI_UP4_D2 = 14,
+       KTQI_UP4_R3 = 15, KTQI_UP4_S3 = 16, KTQI_UP4_V3 = 17, KTQI_UP4_D3 = 18,
+       KTQI_UP4_H = 19, KTQI_UP4_N_OPD = 20 };
 enum { KTQI_DNG_H = 0, KTQI_DNG_RECORD = 1, KTQI_DNG_SUH = 2, KTQI_DNG_SVH = 3, KTQI_DNG_SORTED = 4,
        KTQI_DNG_OFFSET = 5, KTQI_DNG_RECORD_ODD = 6, KTQI_DNG_SUH_ODD = 7, KTQI_DNG_SVH_ODD = 8,
        KTQI_DNG_EW = 9, KTQI_DNG_Y = 10, KTQI_DNG_SH = 11, KTQI_DNG_SG = 12, KTQI_DNG_INJ = 13,
@@ -144,12 +154,17 @@ static inline const KtqiMoePos* ktqi_moe_positions(int op) {
           { KTQI_DN4_R1, KTQI_DN4_S1, -1, KTQI_DN4_V1, -1 },
           { KTQI_DN4_R2, KTQI_DN4_S2, -1, KTQI_DN4_V2, -1 },
           { KTQI_DN4_R3, KTQI_DN4_S3, -1, KTQI_DN4_V3, -1 } } };
+    static const KtqiMoePos up4 = { KTQI_UP4_A, KTQI_UP4_SORTED, KTQI_UP4_OFFSET, KTQI_UP4_H, KTQI_UP4_N_OPD,
+        { { KTQI_UP4_R0, KTQI_UP4_S0, -1, KTQI_UP4_V0, KTQI_UP4_D0 },
+          { KTQI_UP4_R1, KTQI_UP4_S1, -1, KTQI_UP4_V1, KTQI_UP4_D1 },
+          { KTQI_UP4_R2, KTQI_UP4_S2, -1, KTQI_UP4_V2, KTQI_UP4_D2 },
+          { KTQI_UP4_R3, KTQI_UP4_S3, -1, KTQI_UP4_V3, KTQI_UP4_D3 } } };
     static const KtqiMoePos dng = { KTQI_DNG_H, KTQI_DNG_SORTED, KTQI_DNG_OFFSET, KTQI_DNG_Y, KTQI_DNG_N_OPD,
         { { KTQI_DNG_RECORD, KTQI_DNG_SUH, -1, KTQI_DNG_SVH, -1 },
           { KTQI_DNG_RECORD_ODD, KTQI_DNG_SUH_ODD, -1, KTQI_DNG_SVH_ODD, -1 },
           { -1, -1, -1, -1, -1 }, { -1, -1, -1, -1, -1 } } };
     return op == KTQI_MOE_GATE_UP ? &gu : op == KTQI_MOE_DOWN ? &dn : op == KTQI_MOE_UP ? &up
-         : op == KTQI_MOE_GATE_UP4 ? &gu4 : op == KTQI_MOE_DOWN4 ? &dn4
+         : op == KTQI_MOE_GATE_UP4 ? &gu4 : op == KTQI_MOE_DOWN4 ? &dn4 : op == KTQI_MOE_UP4 ? &up4
          : op == KTQI_MOE_DOWN_GATHER ? &dng : 0;
 }
 
@@ -172,7 +187,7 @@ static inline const char* ktqi_moe_role(int plane) {
     return plane >= 0 && plane < KTQI_MP_N ? r[plane] : 0;
 }
 
-static inline int ktqi_moe_schema_count(void) { return 6; }
+static inline int ktqi_moe_schema_count(void) { return 7; }
 
 static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
     static const RadParamSpec p_gu[] = {
@@ -311,6 +326,24 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
         { "K_3",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
     };
+    static const RadParamSpec p_up4[] = {
+        { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "n_expert", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "top_k",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "dtype",    RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N_1",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K_1",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N_2",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K_2",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N_3",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K_3",      RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "act",      RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+    };
     static const RadOperandSpec gu4_opd[KTQI_GU4_N_OPD] = {
         { "a",             RAD_OPD_IN,   0 },
         { "record",        RAD_OPD_WTAB, 0 }, { "suh",   RAD_OPD_WTAB, 0 }, { "suh1",   RAD_OPD_WTAB, 0 }, { "svh",   RAD_OPD_WTAB, 0 }, { "dn_suh",   RAD_OPD_WTAB, 1 },
@@ -329,6 +362,15 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
         { "record_3",      RAD_OPD_WTAB, 0 }, { "suh_3", RAD_OPD_WTAB, 0 }, { "svh_3", RAD_OPD_WTAB, 0 },
         { "y",             RAD_OPD_OUT,  0 },
     };
+    static const RadOperandSpec up4_opd[KTQI_UP4_N_OPD] = {
+        { "a",             RAD_OPD_IN,   0 },
+        { "record",        RAD_OPD_WTAB, 0 }, { "suh",   RAD_OPD_WTAB, 0 }, { "svh",   RAD_OPD_WTAB, 0 }, { "dn_suh",   RAD_OPD_WTAB, 1 },
+        { "sorted_tok",    RAD_OPD_IN,   0 }, { "expert_offset", RAD_OPD_IN, 0 },
+        { "record_1",      RAD_OPD_WTAB, 0 }, { "suh_1", RAD_OPD_WTAB, 0 }, { "svh_1", RAD_OPD_WTAB, 0 }, { "dn_suh_1", RAD_OPD_WTAB, 1 },
+        { "record_2",      RAD_OPD_WTAB, 0 }, { "suh_2", RAD_OPD_WTAB, 0 }, { "svh_2", RAD_OPD_WTAB, 0 }, { "dn_suh_2", RAD_OPD_WTAB, 1 },
+        { "record_3",      RAD_OPD_WTAB, 0 }, { "suh_3", RAD_OPD_WTAB, 0 }, { "svh_3", RAD_OPD_WTAB, 0 }, { "dn_suh_3", RAD_OPD_WTAB, 1 },
+        { "h",             RAD_OPD_OUT,  0 },
+    };
     static const RadOperandSpec dng_opd[KTQI_DNG_N_OPD] = {
         { "h",             RAD_OPD_IN,    0 },
         { "record",        RAD_OPD_WTAB,  0 },
@@ -346,7 +388,7 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
         { "inj",           RAD_OPD_IN,    1 },
         { "hc_h",          RAD_OPD_INOUT, 1 },
     };
-    static const RadOpSchema s[6] = {
+    static const RadOpSchema s[7] = {
         { KTQI_OP_MOE_GU, p_gu, (int)(sizeof p_gu / sizeof p_gu[0]), gu_opd, KTQI_GU_N_OPD,
           "KTQ routed experts, gate/up: over ktqi records (the format's rate in the dtype slot, codebook mad): "
           "per sorted row of expert e (token sorted_tok / top_k), a x suh_e / suh.1_e rotated, times the expert's "
@@ -371,12 +413,14 @@ static inline const RadOpSchema* ktqi_moe_schema_at(int i) {
         { KTQI_OP_MOE_DNG, p_dng, (int)(sizeof p_dng / sizeof p_dng[0]), dng_opd, KTQI_DNG_N_OPD,
           "KTQ routed experts, down + deterministic fixed-point gather + optional shared expert and HyperConn "
           "write: eliminates the [T, N] intermediate expert output buffer. include/ktqi_moe_abi.h." },
+        { KTQI_OP_MOE_UP4, p_up4, (int)(sizeof p_up4 / sizeof p_up4[0]), up4_opd, KTQI_UP4_N_OPD,
+          "KTQ routed experts, four-class ungated up (e mod 4, act = relu2) for width-sharded ETP." },
     };
-    return i >= 0 && i < 6 ? &s[i] : 0;
+    return i >= 0 && i < 7 ? &s[i] : 0;
 }
 
 typedef struct KtqiMoeGeom {
-    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _DOWN_GATHER */
+    int     op;                 /* KTQI_MOE_GATE_UP / _DOWN / _UP / _GATE_UP4 / _DOWN4 / _UP4 / _DOWN_GATHER */
     int64_t M, N, K;            /* max [rows, cols] across classes (gate_up: N = 2 * max_W) */
     int64_t N_q[4], K_q[4];     /* per-class [rows, cols] */
     int     n_class;            /* 2 (parity) or 4 (mod4) */
@@ -402,14 +446,15 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
     const char* dt = rad_param_gets(p, n_p, "dtype", 0);
     const char* cb = rad_param_gets(p, n_p, "codebook", 0);
     const double lm = rad_param_getf(p, n_p, "limit", 0.0);
-    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4;
+    const int mod4 = op == KTQI_MOE_GATE_UP4 || op == KTQI_MOE_DOWN4 || op == KTQI_MOE_UP4;
     const int gate_up = op == KTQI_MOE_GATE_UP || op == KTQI_MOE_GATE_UP4;
-    const int is_up = op == KTQI_MOE_UP;
+    const int is_up = op == KTQI_MOE_UP || op == KTQI_MOE_UP4;
     const int is_dng = op == KTQI_MOE_DOWN_GATHER;
     int c;
     memset(g, 0, sizeof *g);
     if (op != KTQI_MOE_GATE_UP && op != KTQI_MOE_DOWN && op != KTQI_MOE_UP &&
-        op != KTQI_MOE_GATE_UP4 && op != KTQI_MOE_DOWN4 && op != KTQI_MOE_DOWN_GATHER)
+        op != KTQI_MOE_GATE_UP4 && op != KTQI_MOE_DOWN4 && op != KTQI_MOE_UP4 &&
+        op != KTQI_MOE_DOWN_GATHER)
         return RAD_E_INVAL;
     for (c = 0; c < (int)(sizeof req / sizeof req[0]); ++c)
         if (!rad_param_find(p, n_p, req[c])) return RAD_E_SCHEMA;
@@ -472,8 +517,8 @@ static inline int ktqi_moe_geom_parse(int op, const RadParam* p, int n_p, KtqiMo
             const int64_t yc = gate_up ? g->N_q[c] / 2 : g->N_q[c];
             if (g->K_q[c] < 128 || g->K_q[c] % 128 || g->N_q[c] < 128 || yc < 128 || yc % 128 ||
                 (gate_up && g->N_q[c] != 2 * yc)) return RAD_E_SHAPE;
-            if (gate_up && g->K_q[c] != g->K_q[0]) return RAD_E_SHAPE;
-            if (!gate_up && g->N_q[c] != g->N_q[0]) return RAD_E_SHAPE;
+            if ((gate_up || is_up) && g->K_q[c] != g->K_q[0]) return RAD_E_SHAPE;
+            if (!gate_up && !is_up && g->N_q[c] != g->N_q[0]) return RAD_E_SHAPE;
             if (g->N_q[c] > g->N) g->N = g->N_q[c];
             if (g->K_q[c] > g->K) g->K = g->K_q[c];
             if (g->N_q[c] != g->N_q[0] || g->K_q[c] != g->K_q[0]) g->var_width = 1;
