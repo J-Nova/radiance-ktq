@@ -6,6 +6,7 @@
 /* ktqi_moe_schema_test.cpp -- verifies the moe_ktq_gate_up / moe_ktq_down / moe_ktq_up schemas
  * declared by ktqi (common/ktqimport/include/ktqi_moe_abi.h). */
 #include "ktqi_moe_abi.h"
+#include "ktqi_moe.h"
 
 #include <cstdio>
 #include <cstring>
@@ -105,6 +106,43 @@ int main() {
         pu4->plane[3][KTQI_MP_DN_SUH] != KTQI_UP4_D3) {
         std::printf("FAIL: moe_ktq_up_mod4 position table mismatch\n");
         ++fails;
+    }
+    const RadOpSchema* drg = ktqi_moe_dnrkg_schema();
+    if (!drg || std::strcmp(drg->op, "moe_ktq_down_ragged_gather") != 0 ||
+        drg->n_params != 12 || drg->n_operands != KTQI_DNRKG_N_OPD) {
+        std::printf("FAIL: moe_ktq_down_ragged_gather schema count mismatch\n");
+        ++fails;
+    } else {
+        static const char* const want_p[12] = {
+            "n_expert", "n_chunks", "chunk_exp", "top_k", "K", "N",
+            "m", "h_rot", "hc_n", "gated", "M", "chain"
+        };
+        for (int i = 0; i < 12; ++i) {
+            if (std::strcmp(drg->params[i].key, want_p[i]) != 0 || drg->params[i].type != RAD_P_INT) {
+                std::printf("FAIL: moe_ktq_down_ragged_gather param %d mismatch\n", i);
+                ++fails;
+            }
+        }
+        static const char* const want_o[KTQI_DNRKG_N_OPD] = {
+            "x", "sorted", "off", "ew",
+            "dn_0", "dn_1", "dn_2", "dn_3", "dn_4", "dn_5", "dn_6", "dn_7",
+            "sout", "sgate", "hc_inj", "y", "hc_h"
+        };
+        for (int i = 0; i < KTQI_DNRKG_N_OPD; ++i) {
+            if (std::strcmp(drg->operands[i].name, want_o[i]) != 0) {
+                std::printf("FAIL: moe_ktq_down_ragged_gather operand %d mismatch\n", i);
+                ++fails;
+            }
+        }
+        if (drg->operands[KTQI_DNRKG_DN0].role != RAD_OPD_WEIGHT || drg->operands[KTQI_DNRKG_DN0].optional != 0 ||
+            drg->operands[KTQI_DNRKG_DN1].role != RAD_OPD_WEIGHT || drg->operands[KTQI_DNRKG_DN1].optional != 1 ||
+            drg->operands[KTQI_DNRKG_SOUT].optional != 1 || drg->operands[KTQI_DNRKG_SGATE].optional != 1 ||
+            drg->operands[KTQI_DNRKG_HC_INJ].optional != 1 ||
+            drg->operands[KTQI_DNRKG_Y].role != RAD_OPD_OUT || drg->operands[KTQI_DNRKG_Y].optional != 1 ||
+            drg->operands[KTQI_DNRKG_HC_H].role != RAD_OPD_INOUT || drg->operands[KTQI_DNRKG_HC_H].optional != 1) {
+            std::printf("FAIL: moe_ktq_down_ragged_gather operand role/optionality mismatch\n");
+            ++fails;
+        }
     }
     std::printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
     return fails ? 1 : 0;
