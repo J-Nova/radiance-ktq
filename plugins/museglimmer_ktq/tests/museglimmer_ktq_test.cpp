@@ -408,13 +408,13 @@ void test_aq_and_mixed_i8_bf16() {
 }
 
 void test_libr4d_museglimmer_fusions_tp1_tp2() {
-    std::printf("[TEST] Optional libr4d_museglimmer fusions on TP1 & TP2 (T=1, 16, 32, 200) + taps...\n");
+    std::printf("[TEST] Optional libr4d_museglimmer fusions on TP1, TP2 & TP4 (T=1, 16, 32, 128, 200) + taps...\n");
     fill_ktq_trunk(64);
     add_dflash2_i8_weights();
     MetaKV mk = with_dflash2(muse_meta());
     mk.set("ktq.act.*", "a8g128");
 
-    for (int world : { 1, 2 }) {
+    for (int world : { 1, 2, 4 }) {
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, world);
         ctx.max_spec = 15;
@@ -427,7 +427,7 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
         for (const auto& op : b.ops) {
             if (op.op.rfind("muse_", 0) == 0) assert(op.optional);
         }
-        if (world == 2) {
+        if (world == 2 || world == 4) {
             assert(count_op(b, "muse_ar_post_norm_add") == 2 * kLayers);
             assert(count_op(b, "muse_ar_sandwich_norm") == 2 * kLayers - 1);
         } else {
@@ -435,8 +435,9 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
             assert(count_op(b, "muse_ar_sandwich_norm") == 0);
         }
 
-        for (int T : { 1, 16, 32, 200 }) {
+        for (int T : { 1, 16, 32, 128, 200 }) {
             auto pk = (T == 200) ? kit(b, {}, { 200 })
+                    : (T == 128) ? kit(b, { 16, 16, 16, 16, 16, 16, 16, 16 }, {})
                     : (T == 32)  ? kit(b, { 16, 16 }, {})
                                  : kit(b, { T }, {});
             auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
@@ -447,7 +448,7 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
             assert(count_issued(b, *passes[0], "kv_store") == 0);
             assert(count_issued(b, *passes[0], "rope") == 0);
             if (T == 16) {
-                /* DFlash-2 verify T=16: zero unfused sigmoid/mul/add; TP2 uses chained AR. */
+                /* DFlash-2 verify T=16: zero unfused sigmoid/mul/add; TP2/TP4 use chained AR. */
                 assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == kLayers);
                 assert(count_issued(b, *passes[0], "sigmoid") == 0);
                 assert(count_issued(b, *passes[0], "mul") == 0);
@@ -458,13 +459,19 @@ void test_libr4d_museglimmer_fusions_tp1_tp2() {
                 } else {
                     assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm") == 2 * kLayers - 1);
                     assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 1);
-                    /* Only the embed all_reduce remains un-fused on TP2 T=16. */
+                    /* Only the embed all_reduce remains un-fused on TP2/TP4 T=16. */
                     assert(count_issued(b, *passes[0], "all_reduce") == 1);
                 }
-            } else if (world == 2 && (T == 1 || T == 32)) {
-                /* TP2 T=1 or T=32 (KtqAq active): all 16 trunk ARs use muse_ar_post_norm_add. */
+            } else if ((world == 2 || world == 4) && (T == 1 || T == 32 || T == 128)) {
+                /* TP2/TP4 T=1, 32, or 128 (KtqAq active): all 16 trunk ARs use muse_ar_post_norm_add. */
                 assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 2 * kLayers);
                 assert(count_issued(b, *passes[0], "all_reduce") == 1);  /* embed only */
+            } else if ((world == 2 || world == 4) && T == 200) {
+                /* T=200 > kMuseArMaxM (128): layers 0..L-2 fall back to stock all_reduce;
+                 * last layer FV-A3 narrows to R=n_out=1 <= 128 and still uses muse_ar_post_norm_add. */
+                assert(count_issued(b, *passes[0], "muse_ar_post_norm_add") == 2);
+                assert(count_issued(b, *passes[0], "muse_ar_sandwich_norm") == 0);
+                assert(count_issued(b, *passes[0], "all_reduce") == 1 + 2 * (kLayers - 1));
             }
         }
     }
@@ -577,27 +584,150 @@ void test_vision_1_5_video_compression() {
 }
 
 void test_dflash2_drafter() {
-    std::printf("[TEST] Official DFlash-2 drafter (BF16 head and ktqi head + ktqi_rerank)...\n");
-    fill_ktq_trunk(48);
-    add_dflash2_i8_weights();
+    std::printf("[TEST] Official DFlash-2 drafter (BF16 / i8 head logit_rerank and ktqi_rerank)...\n");
     MetaKV mk = with_dflash2(muse_meta());
-    RadBuildCtx ctx = build_ctx(0, 1);
-    ctx.max_spec = 15;
 
-    {
+    /* 1. BF16 lm_head: o.rerank_bf16 = true enables logit_rerank (R=32) at TP1, TP2, and TP4. */
+    for (int world : { 1, 2, 4 }) {
+        fill_ktq_trunk(48);
+        add_dflash2_i8_weights();
         RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(b.drafter.kind == RAD_DRAFT_BLOCK);
         assert(b.drafter.depth == 15);
+        assert(count_op(b, "logit_rerank") == 1);
+        assert(count_op(b, "ktqi_rerank") == 0);
+        for (const auto& op : b.ops) {
+            if (op.op == "logit_rerank")
+                assert(param_i(op, "R", -1) == 32);
+        }
     }
 
-    /* With ktqi lm_head: activates ktqi_rerank on DFlash2. */
-    g_weights.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, kVocab, kEmbd, 1, 0 });
-    {
+    /* 2. i8 lm_head: declares logit_rerank (R=32) at TP1, TP2, and TP4. */
+    for (int world : { 1, 2, 4 }) {
+        fill_ktq_trunk(48);
+        add_dflash2_i8_weights();
+        g_weights.push_back({ "output.weight", 0, 0, 0, kVocab, kEmbd, 0, 1 });
         RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(b.drafter.kind == RAD_DRAFT_BLOCK);
+        assert(count_op(b, "logit_rerank") == 1);
+        assert(count_op(b, "ktqi_rerank") == 0);
+    }
+
+    /* 3. ktqi lm_head: activates ktqi_rerank (and not stock logit_rerank) on DFlash2. */
+    {
+        fill_ktq_trunk(48);
+        add_dflash2_i8_weights();
+        g_weights.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, kVocab, kEmbd, 1, 0 });
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(b.drafter.kind == RAD_DRAFT_BLOCK);
         assert(count_op(b, "ktqi_rerank") == 1);
+        assert(count_op(b, "logit_rerank") == 0);
+    }
+    std::printf("  -> OK\n");
+}
+
+void test_mixed_bf16_kv_attention_group() {
+    std::printf("[TEST] Mixed BF16 k_proj/v_proj + KTQ q_proj/gate_proj (f16 prep_attn & a8g128 aq_attn)...\n");
+
+    auto fill_mixed_bf16_kv_trunk = [&](int m_rate) {
+        g_weights.clear();
+        for (int l = 0; l < kLayers; ++l) {
+            char buf[64];
+            auto add = [&](const char* fmt, int64_t r, int64_t c, int stk) {
+                std::snprintf(buf, sizeof buf, fmt, l);
+                g_weights.push_back({ buf, m_rate, KTQI_CB_MAD, stk, r, c, 0, 0 });
+            };
+            add("blk.%d.attn_q.weight",      32 * kHd, kEmbd, 0);
+            add("blk.%d.attn_gate.weight",   32 * kHd, kEmbd, 0);
+            /* blk.%d.attn_k.weight and blk.%d.attn_v.weight intentionally omitted -> BF16 fallback. */
+            add("blk.%d.attn_output.weight", kEmbd, 32 * kHd, 0);
+            add("blk.%d.ffn_gate_up.weight", 2 * kFf, kEmbd, 1);
+            add("blk.%d.ffn_down.weight",    kEmbd, kFf, 0);
+        }
+    };
+
+    /* 1. Shipped f16 activation mode (h650 profile): prep_attn activates on ALL layers (2 planes: q + gate). */
+    for (int world : { 1, 2, 4 }) {
+        fill_mixed_bf16_kv_trunk(48);
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "gemm_nt") >= 2 * kLayers);  /* trunk k/v + DFlash-2 conv/selector */
+        assert(count_op(b, "ktqi_dense") == 5 * kLayers);
+        for (const auto& op : b.ops) {
+            if (op.op == "ktqi_nt_prep") assert(param_i(op, "planes", -1) == 2);
+        }
+
+        for (int T : { 1, 16, 128, 1024 }) {
+            auto pk = (T >= 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            if (T < 1024 || world == 1)
+                assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+        }
+        /* FV-A3 mid-chunk prefill (n_out == 0): last layer runs BF16 k_proj/v_proj cleanly. */
+        {
+            auto pk = kit(b, {}, { 128 });
+            pk->b.n_out = 0;
+            pk->b.out_ids = nullptr;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 2. a8g128 activation mode with BF16 k_proj/v_proj: ktq_act_same accepts mixed group,
+     * aq_attn emits m.b_h alongside m.aq, and all steps lint with 0 errors. */
+    for (int world : { 1, 4 }) {
+        fill_mixed_bf16_kv_trunk(48);
+        add_dflash2_i8_weights();
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        mk.set("ktq.act.*", "a8g128");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "ktqi_actq") > 0);
+        assert(count_op(b, "ktqi_nt_prep") == kLayers);
+        assert(count_op(b, "gemm_nt") >= 2 * kLayers);
+
+        for (int T : { 1, 16, 128, 200, 1024 }) {
+            auto pk = (T >= 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            if (T < 1024 || world == 1)
+                assert(count_issued(b, *passes[0], "gemm_nt") == 2 * kLayers);
+        }
+        /* FV-A3 mid-chunk prefill (n_out == 0) at T=200 (aq_attn active -> populates m.b_h for BF16 k/v). */
+        {
+            auto pk = kit(b, {}, { 200 });
+            pk->b.n_out = 0;
+            pk->b.out_ids = nullptr;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
     }
     std::printf("  -> OK\n");
 }
@@ -961,6 +1091,7 @@ int main() {
     test_hybrid_vocab_edges();
     test_vision_1_5_video_compression();
     test_dflash2_drafter();
+    test_mixed_bf16_kv_attention_group();
     test_multi_instance_and_refusals();
     test_optimize_to_death_paths();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
