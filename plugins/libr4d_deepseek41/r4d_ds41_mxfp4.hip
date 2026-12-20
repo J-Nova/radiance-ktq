@@ -29,8 +29,9 @@ namespace {
 typedef float    mx_v2f  __attribute__((ext_vector_type(2)));
 typedef _Float16 mx_v2hf __attribute__((ext_vector_type(2)));
 
-constexpr int      kMxMaxAct     = 512;  /* max active experts (n_expert <= 512) */
-constexpr int      kMxPersistent = 256; /* 4 WGs/CU x 64 CUs on gfx1201 */
+constexpr int      kMxMaxAct          = 512; /* max active experts (n_expert <= 512) */
+constexpr int      kMxPersistent      = 256; /* unchained: 4 WGs/CU x 64 CUs on gfx1201 */
+constexpr int      kMxPersistentChain = 64;  /* chained: 64 x 4 waves = 256 <= 384 chain_room() */
 constexpr uint32_t kMxF16Lo      = 0x3E3C3800u;
 constexpr uint32_t kMxF16Hi      = 0x46444240u;
 
@@ -333,34 +334,35 @@ template <class CH>
 __global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y,
     uint8_t* __restrict__ q, float* __restrict__ s,
-    long gp, long yp, long qp, long sp, int n, int nkb, float limit) {
+    long gp, long yp, long qp, long sp, long rows, int n, int nkb, float limit) {
     if constexpr (CH::on) r4d_chain_wait();
-    const long r = (long)blockIdx.x;
     const int lane = (int)(threadIdx.x & 31u), wave = (int)(threadIdx.x >> 5);
     const int nw = (int)(blockDim.x >> 5);
-    for (int kb = wave; kb < nkb; kb += nw) {
-        const int c0 = kb * 128 + lane * 4;
-        float v[4], m = 0.0f;
+    for (long r = (long)blockIdx.x; r < rows; r += (long)gridDim.x) {
+        for (int kb = wave; kb < nkb; kb += nw) {
+            const int c0 = kb * 128 + lane * 4;
+            float v[4], m = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int c = c0 + j;
-            v[j] = 0.0f;
-            if (c < n) {
-                const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
-                const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
-                const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
-                if (y) y[r * yp + c] = h;
-                v[j] = bf16_to_f32(h);
+            for (int j = 0; j < 4; ++j) {
+                const int c = c0 + j;
+                v[j] = 0.0f;
+                if (c < n) {
+                    const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
+                    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
+                    const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
+                    if (y) y[r * yp + c] = h;
+                    v[j] = bf16_to_f32(h);
+                }
             }
-        }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
-        m = r4d_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
-        if (lane == 0) s[r * sp + kb] = sc;
-        const float inv = 1.0f / sc;
-        const uint32_t pk = ds41_fp8_pack4(v[0], v[1], v[2], v[3], inv);
-        if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, 4);
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
+            m = r4d_wave_max(m);
+            const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+            if (lane == 0) s[r * sp + kb] = sc;
+            const float inv = 1.0f / sc;
+            const uint32_t pk = ds41_fp8_pack4(v[0], v[1], v[2], v[3], inv);
+            if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, 4);
+        }
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -452,9 +454,11 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     const void* w1p = (ne > 1 && w[1]) ? w[1]->data : nullptr;
     const void* s1p = (ne > 1 && sc[1]) ? sc[1]->data : nullptr;
 
+    const unsigned grid_x = chain ? (unsigned)kMxPersistentChain : (unsigned)kMxPersistent;
+
 #define DS41_MX_GO(AG, SA)                                                                         \
     return R4D_CH_EMIT(chain, stream, (ds41_moe_mxfp4_decode_kernel<AG, SA, CH>),                  \
-                       dim3(kMxPersistent), dim3(128), 0,                                          \
+                       dim3(grid_x), dim3(128), 0,                                                 \
                        (const uint8_t*)taq->data, (const float*)tas->data,                         \
                        w[0]->data, sc[0]->data, w1p, s1p,                                          \
                        (const int32_t*)tsor->data, (const int32_t*)toff->data,                     \
@@ -490,18 +494,23 @@ extern "C" int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream
     const long long qp = r4d_rows_pitch(q, n, &qr);
     const long long sp = r4d_rows_pitch(sc, nkb, &sr);
     const long long yp = y ? r4d_rows_pitch(y, n, &yr) : 0;
-    if (gp < 2 * n || qp < n || sp < nkb || rows < 1 || rows > 65535 ||
+    if (gp < 2 * n || qp < n || sp < nkb || rows < 1 ||
         qr != rows || sr != rows || (y && (yp < n || yr != rows)))
         return R4D_NO(RAD_E_SHAPE);
 
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
-    /* Keep chained SwiGLU+FP8 to decode/verify grids (<= 128 blocks, <= 50% of 32-WGP gfx1201) so
-     * 16384-block prefill grids never starve the preceding MoE gate_up GEMM. */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 128LL;
+    const unsigned waves = thr / 32u;
+    /* Cap chained grid to <= 256 waves (<= 384 chain_room() budget) and <= 128 blocks; grid-stride
+     * row loop covers arbitrary rows (including > 65535 prefill batches). */
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 256LL;
+    const unsigned chain_cap = (256u / waves) < 128u ? (256u / waves) : 128u;
+    const unsigned grid_x = chain
+        ? (unsigned)(rows < (long long)chain_cap ? rows : (long long)chain_cap)
+        : (unsigned)(rows < 65535LL ? rows : 65535LL);
     return R4D_CH_EMIT(chain, stream, (ds41_swiglu_clamped_quant_kernel<CH>),
-                       dim3((unsigned)rows), dim3(thr), 0,
+                       dim3(grid_x), dim3(thr), 0,
                        (const uint16_t*)gu->data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
                        (uint8_t*)q->data, (float*)sc->data, (long)gp,
                        y ? (long)yp : 0L, (long)qp, (long)sp,
-                       (int)n, (int)nkb, limit);
+                       (long)rows, (int)n, (int)nkb, limit);
 }

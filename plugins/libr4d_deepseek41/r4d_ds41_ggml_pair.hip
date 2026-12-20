@@ -63,33 +63,36 @@ __global__ __launch_bounds__(kPairWaves * 32) void q8w_pair_kernel(
     const __hip_bfloat16* __restrict__ x_all, long x_ld,
     __hip_bfloat16* __restrict__ ya_all, long ya_ld,
     __hip_bfloat16* __restrict__ yb_all, long yb_ld,
-    int M_total, int na_tiles, int K) {
+    int M_total, int na_tiles, int n_tiles, int total_tiles, int K) {
     if constexpr (CH::on) r4d_chain_wait();
     __shared__ float sP[kPairWaves][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int c = lane & 15, h = lane >> 4;
-    const int bx = (int)blockIdx.x;
-    const bool is_b = bx >= na_tiles;
-    const int tile = is_b ? (bx - na_tiles) : bx;
-    const int n = tile * 16 + c;
-    const int m0 = (int)blockIdx.y * 16;
-    const int Mp = (M_total - m0 < 16) ? (M_total - m0) : 16;
-    const __hip_bfloat16* __restrict__ x = x_all + (size_t)m0 * (size_t)x_ld;
-    const uint8_t* __restrict__ W = is_b ? WB : WA;
-    __hip_bfloat16* __restrict__ y = is_b ? (yb_all + (size_t)m0 * (size_t)yb_ld)
-                                          : (ya_all + (size_t)m0 * (size_t)ya_ld);
-    const long y_ld = is_b ? yb_ld : ya_ld;
     const int nq = K >> 7;
-    const uint8_t* __restrict__ row = W + (size_t)n * (size_t)(K >> 5) * 34u + 68 * h;
-
-    v8f acc;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
     const v8f zero = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
-    u4a4 D0 = {}, D1 = {}, D2 = {}, D3 = {};
-    unsigned D4 = 0u;
+    for (int t = (int)blockIdx.x; t < total_tiles; t += (int)gridDim.x) {
+        const int by = t / n_tiles;
+        const int bx = t - by * n_tiles;
+        const bool is_b = bx >= na_tiles;
+        const int tile = is_b ? (bx - na_tiles) : bx;
+        const int n = tile * 16 + c;
+        const int m0 = by * 16;
+        const int Mp = (M_total - m0 < 16) ? (M_total - m0) : 16;
+        const __hip_bfloat16* __restrict__ x = x_all + (size_t)m0 * (size_t)x_ld;
+        const uint8_t* __restrict__ W = is_b ? WB : WA;
+        __hip_bfloat16* __restrict__ y = is_b ? (yb_all + (size_t)m0 * (size_t)yb_ld)
+                                              : (ya_all + (size_t)m0 * (size_t)ya_ld);
+        const long y_ld = is_b ? yb_ld : ya_ld;
+        const uint8_t* __restrict__ row = W + (size_t)n * (size_t)(K >> 5) * 34u + 68 * h;
+
+        v8f acc;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+
+        u4a4 D0 = {}, D1 = {}, D2 = {}, D3 = {};
+        unsigned D4 = 0u;
 #define DS41_Q8P_LOAD(q)                                                                           \
     do {                                                                                           \
         const uint8_t* p_ = row + (size_t)(q) * 136u;                                              \
@@ -100,73 +103,75 @@ __global__ __launch_bounds__(kPairWaves * 32) void q8w_pair_kernel(
         D4 = *(const unsigned*)(p_ + 64);                                                          \
     } while (0)
 
-    if (wave < nq) DS41_Q8P_LOAD(wave);
-    for (int q = wave; q < nq; q += kPairWaves) {
-        const unsigned C[17] = { D0.x, D0.y, D0.z, D0.w, D1.x, D1.y, D1.z, D1.w,
-                                 D2.x, D2.y, D2.z, D2.w, D3.x, D3.y, D3.z, D3.w, D4 };
-        if (q + kPairWaves < nq) DS41_Q8P_LOAD(q + kPairWaves);
-        unsigned qa[8], qb[8];
+        if (wave < nq) DS41_Q8P_LOAD(wave);
+        for (int q = wave; q < nq; q += kPairWaves) {
+            const unsigned C[17] = { D0.x, D0.y, D0.z, D0.w, D1.x, D1.y, D1.z, D1.w,
+                                     D2.x, D2.y, D2.z, D2.w, D3.x, D3.y, D3.z, D3.w, D4 };
+            if (q + kPairWaves < nq) DS41_Q8P_LOAD(q + kPairWaves);
+            unsigned qa[8], qb[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qa[i] = __builtin_amdgcn_alignbyte(C[i + 1], C[i], 2);
-            qb[i] = C[9 + i];
-        }
-        const unsigned dA = C[0] & 0xffffu, dB = C[8] >> 16;
-        unsigned ra[4], rb[4];
-#pragma unroll
-        for (int s = 0; s < 2; ++s) {
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                ra[2 * s + e] = pair_swap16(h ? qa[4 * s + e] : qa[4 * s + 2 + e]);
-                rb[2 * s + e] = pair_swap16(h ? qb[4 * s + e] : qb[4 * s + 2 + e]);
+            for (int i = 0; i < 8; ++i) {
+                qa[i] = __builtin_amdgcn_alignbyte(C[i + 1], C[i], 2);
+                qb[i] = C[9 + i];
             }
-        }
-        const unsigned rdA = pair_swap16(dA), rdB = pair_swap16(dB);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const bool mine = (j >> 1) == h;
-            const bool isB = (j & 1) != 0;
-            const float db = pair_h2f(mine ? (isB ? dB : dA) : (isB ? rdB : rdA));
-            v8f dd;
+            const unsigned dA = C[0] & 0xffffu, dB = C[8] >> 16;
+            unsigned ra[4], rb[4];
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
-                unsigned lo, hi;
-                if (mine) {
-                    const unsigned a0 = isB ? qb[4 * s]     : qa[4 * s];
-                    const unsigned a1 = isB ? qb[4 * s + 1] : qa[4 * s + 1];
-                    const unsigned a2 = isB ? qb[4 * s + 2] : qa[4 * s + 2];
-                    const unsigned a3 = isB ? qb[4 * s + 3] : qa[4 * s + 3];
-                    lo = h ? a2 : a0;
-                    hi = h ? a3 : a1;
-                } else {
-                    lo = isB ? rb[2 * s]     : ra[2 * s];
-                    hi = isB ? rb[2 * s + 1] : ra[2 * s + 1];
-                }
-                const v4f bf = pair_dec8_q8(lo, hi);
-                const int k0 = q * 128 + j * 32 + s * 16 + h * 8;
-                v4f a = { 0.0f, 0.0f, 0.0f, 0.0f };
-                if (c < Mp) {
-                    const v4fa4 av = *(const v4fa4*)(x + (size_t)c * (size_t)x_ld + k0);
-                    a = __builtin_bit_cast(v4f, av);
-                }
-                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
-            }
 #pragma unroll
-            for (int jj = 0; jj < MR; ++jj) acc[jj] = __builtin_fmaf(dd[jj], db, acc[jj]);
+                for (int e = 0; e < 2; ++e) {
+                    ra[2 * s + e] = pair_swap16(h ? qa[4 * s + e] : qa[4 * s + 2 + e]);
+                    rb[2 * s + e] = pair_swap16(h ? qb[4 * s + e] : qb[4 * s + 2 + e]);
+                }
+            }
+            const unsigned rdA = pair_swap16(dA), rdB = pair_swap16(dB);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool mine = (j >> 1) == h;
+                const bool isB = (j & 1) != 0;
+                const float db = pair_h2f(mine ? (isB ? dB : dA) : (isB ? rdB : rdA));
+                v8f dd;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    unsigned lo, hi;
+                    if (mine) {
+                        const unsigned a0 = isB ? qb[4 * s]     : qa[4 * s];
+                        const unsigned a1 = isB ? qb[4 * s + 1] : qa[4 * s + 1];
+                        const unsigned a2 = isB ? qb[4 * s + 2] : qa[4 * s + 2];
+                        const unsigned a3 = isB ? qb[4 * s + 3] : qa[4 * s + 3];
+                        lo = h ? a2 : a0;
+                        hi = h ? a3 : a1;
+                    } else {
+                        lo = isB ? rb[2 * s]     : ra[2 * s];
+                        hi = isB ? rb[2 * s + 1] : ra[2 * s + 1];
+                    }
+                    const v4f bf = pair_dec8_q8(lo, hi);
+                    const int k0 = q * 128 + j * 32 + s * 16 + h * 8;
+                    v4f a = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    if (c < Mp) {
+                        const v4fa4 av = *(const v4fa4*)(x + (size_t)c * (size_t)x_ld + k0);
+                        a = __builtin_bit_cast(v4f, av);
+                    }
+                    dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+                }
+#pragma unroll
+                for (int jj = 0; jj < MR; ++jj) acc[jj] = __builtin_fmaf(dd[jj], db, acc[jj]);
+            }
         }
-    }
 #undef DS41_Q8P_LOAD
 
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
-    __syncthreads();
-    for (int e = (int)threadIdx.x; e < 256; e += kPairWaves * 32) {
-        const int r = e >> 4, cc = e & 15;
-        if (r >= Mp) continue;
-        float sum = 0.0f;
+        for (int j = 0; j < 8; ++j) sP[wave][h * 8 + j][c] = acc[j];
+        __syncthreads();
+        for (int e = (int)threadIdx.x; e < 256; e += kPairWaves * 32) {
+            const int r = e >> 4, cc = e & 15;
+            if (r >= Mp) continue;
+            float sum = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kPairWaves; ++w) sum += sP[w][r][cc];
-        y[(size_t)r * (size_t)y_ld + (size_t)tile * 16u + (size_t)cc] = __float2bfloat16(sum);
+            for (int w = 0; w < kPairWaves; ++w) sum += sP[w][r][cc];
+            y[(size_t)r * (size_t)y_ld + (size_t)tile * 16u + (size_t)cc] = __float2bfloat16(sum);
+        }
+        if (t + (int)gridDim.x < total_tiles) __syncthreads();
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -218,9 +223,15 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
 
     const int na_tiles = (int)(N / 16);
     const int nb_tiles = (int)(N2 / 16);
-    const dim3 grid((unsigned)(na_tiles + nb_tiles), (unsigned)((M + 15) / 16));
+    const int n_tiles  = na_tiles + nb_tiles;
+    const int m_tiles  = (int)((M + 15) / 16);
+    const int total_tiles = n_tiles * m_tiles;
     const dim3 block(kPairWaves * 32);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    /* Cap chained grid to 32 blocks x 8 waves = 256 waves (<= 384 chain_room() budget on 64-CU
+     * gfx1201, leaving 128 waves headroom for adjacent chained kernels). */
+    const unsigned grid_x = (chain && total_tiles > 32) ? 32u : (unsigned)total_tiles;
+    const dim3 grid(grid_x);
 
 #define DS41_Q8P_GO(MR)                                                                            \
     return R4D_CH_EMIT(chain, stream, (q8w_pair_kernel<MR, CH>), grid, block, 0,                   \
@@ -228,7 +239,7 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
                        (const __hip_bfloat16*)tx->data, (long)x_ld,                                \
                        (__hip_bfloat16*)tya->data, (long)ya_ld,                                    \
                        (__hip_bfloat16*)tyb->data, (long)yb_ld,                                    \
-                       (int)M, na_tiles, (int)K)
+                       (int)M, na_tiles, n_tiles, total_tiles, (int)K)
 
     if (M == 1)  DS41_Q8P_GO(1);
     if (M <= 2)  DS41_Q8P_GO(2);

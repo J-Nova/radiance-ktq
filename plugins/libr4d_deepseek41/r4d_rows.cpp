@@ -335,7 +335,7 @@ static const RadConstraint cMoeMxfp4Decode[] = {
 };
 
 static const RadConstraint cSwigluClampedQuant[] = {
-    C_GE("M", 1), C_LE("M", 65535), C_GE("n", 4), C_DIV("n", 4),
+    C_GE("M", 1), C_GE("n", 4), C_DIV("n", 4),
     C_EQ("group", 128), C_IN("dtype", "bf16"),
 };
 
