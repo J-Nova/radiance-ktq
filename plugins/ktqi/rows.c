@@ -102,6 +102,16 @@ static const RadConstraint c_aq[] = {
 };
 #define N_AQ (int)(sizeof c_aq / sizeof c_aq[0])
 
+/* ktqi_nt_prep: K in 128s, 1 .. KTQI_PREP_MAX_PLANES planes */
+static const RadConstraint c_prep[] = {
+    RAD_CGE("M", 1),
+    RAD_CGE("K", 128),
+    RAD_CDIV("K", 128),
+    RAD_CGE("planes", 1),
+    RAD_CLE("planes", KTQI_PREP_MAX_PLANES),
+};
+#define N_PREP (int)(sizeof c_prep / sizeof c_prep[0])
+
 /* ktqi_rerank: the device row's candidate ceiling, K and N in 128s */
 static const RadConstraint c_rr[] = {
     RAD_CGE("M", 1),
@@ -206,9 +216,9 @@ static const RadConstraint c_moe_dn4[] = {
 };
 #define N_MOE_DN4 (int)(sizeof c_moe_dn4 / sizeof c_moe_dn4[0])
 
-/* rows 0 .. 3 are the dense, quant and rerank rows above; 4 .. 7 the embedding gathers (embed_tq and embed_ktqi, device
- * then host) */
-#define KTQI_N_DENSE_ROWS 4
+/* rows 0 .. 4 are the dense, quant, rerank, and multi-suh prep rows; 5 .. 8 the embedding gathers (embed_tq and
+ * embed_ktqi, device then host) */
+#define KTQI_N_DENSE_ROWS 5
 
 static const RadKernelInfo k_rows[] = {
     {
@@ -272,6 +282,18 @@ static const RadKernelInfo k_rows[] = {
         .constraints = c_rr, .n_constraints = N_RR,
         .launch = ktqi_rerank_launch, .opd_shape = ktqi_rerank_shape,
         .layout = ktqi_nt_layout, .relayout = ktqi_nt_relayout, .unrelayout = ktqi_nt_unrelayout,
+    },
+    {
+        .name = "ktqi_nt_prep", .op = KTQI_OP_PREP, .family = "quant",
+        .computes = "KTQ single-read multi-suh f16 input rotation for up to six dense consumers sharing one x: "
+                    "reads each (row, 128-K block) of x once and writes f16(had128(f16(x * s_i)) / sqrt(128)) "
+                    "for each plane i into [M, planes * K] f16, consumed by ktqi_dense via aq",
+        .shape = "any M; K % 128; planes 1 .. 6",
+        .dtypes = "x f16 or bf16; s0 .. s5 f16; out f16",
+        .domain = RAD_DOMAIN_DEVICE, .priority = 100,
+        .constraints = c_prep, .n_constraints = N_PREP,
+        .launch = ktqi_prep_launch, .opd_shape = ktqi_prep_shape,
+        .layout = ktqi_prep_layout, .relayout = ktqi_prep_relayout, .unrelayout = ktqi_prep_unrelayout,
     },
     {
         .name = "embed_tq_gather", .op = EMBED_TQ_OP, .family = "vocab",
@@ -496,6 +518,7 @@ int ktqi_check_kfd_topology(const char* root) {
 }
 
 int rad_plugin_open(void) {
+    ktqi_ks_env_init();
     ktqi_moe_env_init();
     return ktqi_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
 }
@@ -522,15 +545,16 @@ const RadOptionSpec* rad_plugin_option_at(int i) {
     return (i < 0 || i >= rad_plugin_option_count()) ? NULL : &k_options[i];
 }
 
-int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 4 + ktqi_moe_schema_count(); }
+int                rad_kernel_schema_count(void) { return ktqi_schema_count() + 5 + ktqi_moe_schema_count(); }
 const RadOpSchema* rad_kernel_schema_at(int i) {
     const int n = ktqi_schema_count();
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
-    if (i == n + 1) return embed_tq_schema();
-    if (i == n + 2) return embed_ktqi_schema();
-    if (i == n + 3) return embed_packed_schema();
-    return ktqi_moe_schema_at(i - n - 4);
+    if (i == n + 1) return ktqi_prep_schema();
+    if (i == n + 2) return embed_tq_schema();
+    if (i == n + 3) return embed_ktqi_schema();
+    if (i == n + 4) return embed_packed_schema();
+    return ktqi_moe_schema_at(i - n - 5);
 }
 int                rad_kernel_count(void) { return (int)(sizeof k_rows / sizeof k_rows[0]); }
 const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < rad_kernel_count() ? &k_rows[i] : 0; }

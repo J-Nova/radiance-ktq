@@ -57,12 +57,14 @@ static uint16_t f2h(float f) { return ktq_half_from_double((double)f); }
 static float h2f(uint16_t h) { return ktq_half_to_float(h); }
 
 /* ---------------------------------------------------------------- the device launchers, stubbed */
-static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad;
+static int n_nt[4], n_actq, n_wdec, n_gemm, n_mad, n_prep;
 static KtqiGemm last_nt, last_mad;
 static KtqiA8Args last_actq, wdec_log[64], gemm_log[64];
-static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
+static KtqiPrepArgs last_prep;
+static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = n_prep = 0; }
 int ktqi_launch_nt_mad(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int ktqi_launch_mad_gemv(const KtqiGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
+int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* s) { (void)s; ++n_prep; last_prep = *a; return RAD_OK; }
 /* the routed-expert rows' (rows.c lists them; moe.c is compiled in) */
 static int n_moe;
 static KtqiMoe last_moe;
@@ -1162,13 +1164,13 @@ static void test_row_flags(void) {
     const int n0 = CHECKS;
     int i, u = -1, d = -1, up = -1, u4 = -1, d4 = -1, dg = -1;
     const int n = rad_kernel_count();
-    check(n == 20, "rows.c: the table's count");
+    check(n == 21, "rows.c: the table's count");
     for (i = 0; i < n; ++i) {
         const int ok = rad_kernel_concurrent(i);
         const int ch = rad_kernel_chain(i);
         const RadKernelInfo* ki = rad_kernel_at(i);
         const char* name = ki->name;
-        if (i < 4) check(ok, "the dense rows are concurrent");
+        if (i < 5) check(ok, "the dense rows are concurrent");
         if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4) ||
             !strncmp(name, "host_embed_", 11))
             check(!ok, "the gathers and the host references stay ordered");
@@ -1190,16 +1192,16 @@ static void test_row_flags(void) {
         check(open_rc == RAD_OK || open_rc == RAD_E_UNSUPPORTED,
               "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(u == 8 && d == 9 && up == 10 && u4 == 11 && d4 == 12 && dg == 13,
-          "the device MoE rows sit at table indices 8..13");
+    check(u == 9 && d == 10 && up == 11 && u4 == 12 && d4 == 13 && dg == 14,
+          "the device MoE rows sit at table indices 9..14");
     check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d) && rad_kernel_concurrent(up) &&
               rad_kernel_concurrent(u4) && rad_kernel_concurrent(d4) && rad_kernel_concurrent(dg),
           "the device MoE rows are concurrent");
-    check(!rad_kernel_concurrent(14) && !rad_kernel_concurrent(15) && !rad_kernel_concurrent(16) &&
-              !rad_kernel_concurrent(17) && !rad_kernel_concurrent(18),
+    check(!rad_kernel_concurrent(15) && !rad_kernel_concurrent(16) && !rad_kernel_concurrent(17) &&
+              !rad_kernel_concurrent(18) && !rad_kernel_concurrent(19),
           "the host MoE references stay ordered");
-    check(rad_kernel_reference(14) && rad_kernel_reference(15) && rad_kernel_reference(16) &&
-              rad_kernel_reference(17) && rad_kernel_reference(18),
+    check(rad_kernel_reference(15) && rad_kernel_reference(16) && rad_kernel_reference(17) &&
+              rad_kernel_reference(18) && rad_kernel_reference(19),
           "the host MoE rows are marked as references");
     /* chain parameter forwarding on dense and mad GEMV launches */
     {
@@ -2452,6 +2454,332 @@ static void test_issue_306_audit_fixes(void) {
     printf("U issue #306 audit fixes: %d checks\n", CHECKS - n0);
 }
 
+/* V: narrow-N ks_slices tuning, env overrides, multi-suh ktqi_nt_prep, and ktqi_dense aq_f16 dispatch. */
+static void test_narrow_ks_and_nt_prep(void) {
+    extern int rad_kernel_schema_count(void);
+    extern const RadOpSchema* rad_kernel_schema_at(int i);
+    const int n0 = CHECKS;
+
+    /* 1. Narrow-N ks_slices default heuristic and env overrides. */
+    {
+        const char* p_nar = getenv("KTQI_NARROW_MIN_BLOCKS");
+        const char* p_dec = getenv("KTQI_DEC_MIN_BLOCKS");
+        const char* p_ov  = getenv("KTQI_KS_OVERRIDE");
+        char sv_nar[64] = "", sv_dec[64] = "", sv_ov[64] = "";
+        const int h_nar = p_nar != NULL, h_dec = p_dec != NULL, h_ov = p_ov != NULL;
+        if (h_nar) snprintf(sv_nar, sizeof sv_nar, "%s", p_nar);
+        if (h_dec) snprintf(sv_dec, sizeof sv_dec, "%s", p_dec);
+        if (h_ov)  snprintf(sv_ov, sizeof sv_ov, "%s", p_ov);
+
+        unsetenv("KTQI_NARROW_MIN_BLOCKS");
+        unsetenv("KTQI_DEC_MIN_BLOCKS");
+        unsetenv("KTQI_KS_OVERRIDE");
+        ktqi_ks_env_reload_for_test();
+
+        /* Muse-Glimmer narrow attn_k/v: TP1 (256x6656) and TP2/TP4 (128x6656) lift 13 -> 26 slices. */
+        check(ktqi_ks_slices_for_test(1, 256, 6656) == 26, "V: Muse TP1 attn_k/v T=1 -> ks=26 (52 WGs)");
+        check(ktqi_ks_slices_for_test(16, 256, 6656) == 26, "V: Muse TP1 attn_k/v T=16 -> ks=26");
+        check(ktqi_ks_slices_for_test(17, 256, 6656) == 26, "V: Muse TP1 attn_k/v T=17 -> ks=26");
+        check(ktqi_ks_slices_for_test(64, 256, 6656) == 26, "V: Muse TP1 attn_k/v T=64 -> ks=26");
+        check(ktqi_ks_slices_for_test(65, 256, 6656) == 10, "V: Muse TP1 attn_k/v T=65 (cbs=4) -> ks=10");
+        check(ktqi_ks_slices_for_test(1, 128, 6656) == 26, "V: Muse TP2/TP4 attn_k/v T=1 -> ks=26 (26 WGs)");
+        check(ktqi_ks_slices_for_test(16, 128, 6656) == 26, "V: Muse TP2/TP4 attn_k/v T=16 -> ks=26");
+        check(ktqi_ks_slices_for_test(128, 128, 6656) == 26, "V: Muse TP2/TP4 attn_k/v T=128 (cbs=2) -> ks=26");
+        check(ktqi_ks_slices_for_test(129, 128, 6656) == 1, "V: T > 128 -> ks=1");
+
+        /* Cross-model narrow k/v shapes benefit; medium/wide shapes stay unchanged. */
+        check(ktqi_ks_slices_for_test(1, 256, 2048) == 8, "V: Qwen4 TP2 attn_k/v (256x2048) -> ks=8");
+        check(ktqi_ks_slices_for_test(1, 256, 5376) == 21, "V: Gemma4-31B TP4 attn_k/v (256x5376) -> ks=21");
+        check(ktqi_ks_slices_for_test(1, 256, 4096) == 16, "V: Ling TP2 attn_k/v (256x4096) -> ks=16");
+        check(ktqi_ks_slices_for_test(1, 1024, 5120) == 10, "V: Qwen3.8 attn_k (1024x5120, cb=8) unchanged ks=10");
+        check(ktqi_ks_slices_for_test(1, 5120, 6144) == 8, "V: Qwen3.8 attn_o (5120x6144, cb=40) unchanged ks=8");
+        check(ktqi_ks_slices_for_test(1, 34816, 5120) == 2, "V: Qwen3.8 gate_up unchanged ks=2");
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 2, "V: Muse TP2 o_proj (6656x2048) default ks=2");
+        check(ktqi_ks_slices_for_test(1, 128, 128) == 1, "V: tiny K=128 (nkb=1) -> ks=1");
+
+        /* Env overrides: KTQI_NARROW_MIN_BLOCKS, KTQI_DEC_MIN_BLOCKS, KTQI_KS_OVERRIDE, KTQI_PIN_KSPLIT. */
+        setenv("KTQI_NARROW_MIN_BLOCKS", "4", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 128, 6656) == 13, "V: KTQI_NARROW_MIN_BLOCKS=4 restores legacy ks=13");
+        unsetenv("KTQI_NARROW_MIN_BLOCKS");
+
+        setenv("KTQI_DEC_MIN_BLOCKS", "4", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 lifts Muse TP2 o_proj ks 2 -> 4");
+        check(ktqi_ks_slices_for_test(16, 6656, 2048) == 4, "V: KTQI_DEC_MIN_BLOCKS=4 applies through T=16");
+        check(ktqi_ks_slices_for_test(17, 6656, 2048) == 3, "V: T=17 slab keeps KTQI_KS_MT_BLOCKS=5 (ks=3)");
+        unsetenv("KTQI_DEC_MIN_BLOCKS");
+
+        setenv("KTQI_KS_OVERRIDE", "4", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 6656, 2048) == 4, "V: KTQI_KS_OVERRIDE=4 forces ks=4 on o_proj");
+        check(ktqi_ks_slices_for_test(1, 256, 256) == 2, "V: KTQI_KS_OVERRIDE=4 clamps to nkb=2");
+        setenv("KTQI_KS_OVERRIDE", "1", 1);
+        ktqi_ks_env_reload_for_test();
+        check(ktqi_ks_slices_for_test(1, 128, 6656) == 1, "V: KTQI_KS_OVERRIDE=1 disables K-split");
+
+        ktqi_test_pin(KTQI_PIN_KSPLIT, 8);
+        check(ktqi_ks_slices_for_test(1, 128, 6656) == 8, "V: KTQI_PIN_KSPLIT overrides KTQI_KS_OVERRIDE");
+        ktqi_test_pin(KTQI_PIN_KSPLIT, 0);
+
+        /* Monotonicity of ktqi_nt_scratch on Muse shapes across default and DEC_MIN_BLOCKS=4. */
+        unsetenv("KTQI_KS_OVERRIDE");
+        const RadKernelInfo* rf = row_named("ktqi_gemm_nt");
+        const int64_t ms[] = { 1, 16, 17, 64, 65, 128, 129, 512, 2048 };
+        const struct { int64_t N, K; } mshapes[] = { { 128, 6656 }, { 256, 6656 }, { 6656, 2048 } };
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) setenv("KTQI_DEC_MIN_BLOCKS", "4", 1);
+            else unsetenv("KTQI_DEC_MIN_BLOCKS");
+            ktqi_ks_env_reload_for_test();
+            for (int si = 0; si < 3; ++si) {
+                int64_t prev = -1;
+                int mono = 1;
+                for (int mi = 0; mi < (int)(sizeof ms / sizeof ms[0]); ++mi) {
+                    RadArgs a;
+                    memset(&a, 0, sizeof a);
+                    a.p = params(ms[mi], mshapes[si].N, mshapes[si].K, "4", "mad", "f16");
+                    a.n_p = 6;
+                    const int64_t sb = rf->scratch(&a);
+                    if (sb < prev) mono = 0;
+                    prev = sb;
+                }
+                check(mono, "V: ktqi_nt_scratch monotonic on Muse shapes");
+            }
+        }
+
+        if (h_nar) setenv("KTQI_NARROW_MIN_BLOCKS", sv_nar, 1); else unsetenv("KTQI_NARROW_MIN_BLOCKS");
+        if (h_dec) setenv("KTQI_DEC_MIN_BLOCKS", sv_dec, 1); else unsetenv("KTQI_DEC_MIN_BLOCKS");
+        if (h_ov)  setenv("KTQI_KS_OVERRIDE", sv_ov, 1); else unsetenv("KTQI_KS_OVERRIDE");
+        ktqi_ks_env_reload_for_test();
+    }
+
+    /* 2. ktqi_nt_prep schema, layout parity, dispatch, chain forwarding, and refusals. */
+    {
+        const RadKernelInfo* rp = row_named("ktqi_nt_prep");
+        const RadKernelInfo* rf = row_named("ktqi_gemm_nt");
+        const RadKernelInfo* ra = row_named("ktqi_gemm_nt_a8");
+        check(rp != NULL && strcmp(rp->op, KTQI_OP_PREP) == 0, "V: ktqi_nt_prep row registered");
+        int found_schema = 0;
+        for (int i = 0; i < rad_kernel_schema_count(); ++i) {
+            const RadOpSchema* sc = rad_kernel_schema_at(i);
+            if (sc && strcmp(sc->op, KTQI_OP_PREP) == 0 && sc->n_params == 3 && sc->n_operands == KTQI_PREP_N_OPD)
+                found_schema = 1;
+        }
+        check(found_schema, "V: ktqi_nt_prep schema exported");
+
+        /* Layout parity with ktqi_dense KTQI_OPD_SUH ("ktqi.f16.vec") */
+        const int64_t K = 6656, N = 2048;
+        RadEncoding enc;
+        ktqi_encoding_make(48, KTQI_CB_MAD, 0, N, K, &enc);
+        int sel = KTQI_PLANE_SUH;
+        RadTensor pl;
+        memset(&pl, 0, sizeof pl);
+        pl.dtype = RAD_F16; pl.rank = 2; pl.shape[0] = 1; pl.shape[1] = K; pl.stride[0] = K; pl.stride[1] = 1;
+        uint16_t* suh_src = (uint16_t*)amalloc((size_t)K * 2);
+        uint16_t* suh_dst = (uint16_t*)amalloc((size_t)K * 2);
+        uint16_t* suh_bk  = (uint16_t*)amalloc((size_t)K * 2);
+        for (int64_t k = 0; k < K; ++k) suh_src[k] = (uint16_t)(k ^ 0x5A5A);
+        pl.data = suh_src;
+        RadLayout L0, L1;
+        RadParam pp_lay[3] = { RAD_INT("M", 16), RAD_INT("K", K), RAD_INT("planes", 4) };
+        check(rf->layout(params(16, N, K, "3", "mad", "f16"), 6, KTQI_OPD_SUH, &enc, &sel, &pl, 1, &L0) == RAD_OK,
+              "V: ktqi_dense suh layout");
+        check(rp->layout(pp_lay, 3, KTQI_PREP_S0 + 3, &enc, &sel, &pl, 1, &L1) == RAD_OK,
+              "V: ktqi_nt_prep s3 layout");
+        check(strcmp(L0.tag, L1.tag) == 0 && L0.dtype == L1.dtype && L0.bytes == L1.bytes && L0.align == L1.align,
+              "V: ktqi_nt_prep layout matches ktqi_dense ktqi.f16.vec");
+        check(rp->relayout(pp_lay, 3, KTQI_PREP_S0 + 3, &enc, &sel, &pl, 1, suh_dst, L1.bytes) == RAD_OK &&
+              memcmp(suh_src, suh_dst, (size_t)K * 2) == 0, "V: ktqi_nt_prep relayout round-trip");
+        pl.data = suh_bk;
+        check(rp->unrelayout(pp_lay, 3, KTQI_PREP_S0 + 3, &enc, &sel, suh_dst, L1.bytes, &pl, 1) == RAD_OK &&
+              memcmp(suh_src, suh_bk, (size_t)K * 2) == 0, "V: ktqi_nt_prep unrelayout round-trip");
+        check(rp->layout(pp_lay, 3, KTQI_PREP_X, &enc, &sel, &pl, 1, &L1) == RAD_E_UNSUPPORTED,
+              "V: ktqi_nt_prep layout refuses non-weight operand");
+        free(suh_src); free(suh_dst); free(suh_bk);
+
+        /* opd_shape check */
+        RadOpdDesc d;
+        check(rp->opd_shape(pp_lay, 3, KTQI_PREP_OUT, &d) == RAD_OK && d.dtype == RAD_F16 &&
+              d.shape[0] == 16 && d.shape[1] == 4 * K, "V: ktqi_nt_prep opd_shape out");
+        check(rp->opd_shape(pp_lay, 3, KTQI_PREP_S0 + 3, &d) == RAD_OK && !(d.flags & RAD_OPD_F_ABSENT),
+              "V: ktqi_nt_prep opd_shape s3 present");
+        check(rp->opd_shape(pp_lay, 3, KTQI_PREP_S0 + 4, &d) == RAD_OK && (d.flags & RAD_OPD_F_ABSENT),
+              "V: ktqi_nt_prep opd_shape s4 absent when planes=4");
+
+        /* ktqi_nt_prep launch dispatch, chain forwarding, and refusals */
+        const int64_t T = 16;
+        void* x   = amalloc((size_t)(T * K * 2));
+        void* out = amalloc((size_t)(T * 6 * K * 2));
+        void* sv[6];
+        for (int i = 0; i < 6; ++i) sv[i] = amalloc((size_t)K * 2);
+        RadTensor tp[KTQI_PREP_N_OPD];
+        memset(tp, 0, sizeof tp);
+        tp[KTQI_PREP_X].data = x; tp[KTQI_PREP_X].dtype = RAD_BF16; tp[KTQI_PREP_X].rank = 2;
+        tp[KTQI_PREP_X].shape[0] = T; tp[KTQI_PREP_X].shape[1] = K; tp[KTQI_PREP_X].stride[0] = K; tp[KTQI_PREP_X].stride[1] = 1;
+        for (int i = 0; i < 6; ++i) {
+            tp[KTQI_PREP_S0 + i].data = sv[i]; tp[KTQI_PREP_S0 + i].dtype = RAD_F16; tp[KTQI_PREP_S0 + i].rank = 2;
+            tp[KTQI_PREP_S0 + i].shape[0] = 1; tp[KTQI_PREP_S0 + i].shape[1] = K;
+            tp[KTQI_PREP_S0 + i].stride[0] = K; tp[KTQI_PREP_S0 + i].stride[1] = 1;
+        }
+        tp[KTQI_PREP_OUT].data = out; tp[KTQI_PREP_OUT].dtype = RAD_F16; tp[KTQI_PREP_OUT].rank = 2;
+        tp[KTQI_PREP_OUT].shape[0] = T; tp[KTQI_PREP_OUT].shape[1] = 6 * K;
+        tp[KTQI_PREP_OUT].stride[0] = 6 * K; tp[KTQI_PREP_OUT].stride[1] = 1;
+        RadParam pq[4] = { RAD_INT("M", T), RAD_INT("K", K), RAD_INT("planes", 4), RAD_INT("chain", 1) };
+        RadArgs ap;
+        memset(&ap, 0, sizeof ap);
+        ap.p = pq; ap.n_p = 4; ap.t = tp; ap.n_t = KTQI_PREP_N_OPD; ap.world_size = 1;
+
+        reset_calls();
+        check(rp->launch(&ap, 0) == RAD_OK && n_prep == 1 && last_prep.M == T && last_prep.K == K &&
+              last_prep.planes == 4 && last_prep.out_pitch == 6 * K && last_prep.x_bf16 == 1 &&
+              last_prep.chain == 1 && last_prep.s[3] == sv[3] && last_prep.s[4] == NULL,
+              "V: ktqi_nt_prep 4 planes bf16 chain=1 dispatches cleanly");
+        pq[3] = (RadParam)RAD_INT("chain", 0);
+        tp[KTQI_PREP_X].dtype = RAD_F16;
+        pq[2] = (RadParam)RAD_INT("planes", 6);
+        reset_calls();
+        check(rp->launch(&ap, 0) == RAD_OK && n_prep == 1 && last_prep.planes == 6 &&
+              last_prep.x_bf16 == 0 && last_prep.chain == 0 && last_prep.s[5] == sv[5],
+              "V: ktqi_nt_prep 6 planes f16 chain=0 dispatches cleanly");
+
+        /* Refusals */
+        tp[KTQI_PREP_S0 + 5].data = NULL;
+        check(rp->launch(&ap, 0) == RAD_E_SHAPE, "V: ktqi_nt_prep missing scale vector refused");
+        tp[KTQI_PREP_S0 + 5].data = sv[5];
+        tp[KTQI_PREP_OUT].dtype = RAD_BF16;
+        check(rp->launch(&ap, 0) == RAD_E_DTYPE, "V: ktqi_nt_prep non-f16 out refused");
+        tp[KTQI_PREP_OUT].dtype = RAD_F16;
+        tp[KTQI_PREP_OUT].stride[0] = 6 * K + 4;
+        check(rp->launch(&ap, 0) == RAD_E_SHAPE, "V: ktqi_nt_prep unaligned out stride refused");
+        tp[KTQI_PREP_OUT].stride[0] = 6 * K;
+        tp[KTQI_PREP_OUT].data = (char*)out + 8;
+        check(rp->launch(&ap, 0) == RAD_E_ALIGN, "V: ktqi_nt_prep 8-B aligned out ptr refused");
+        tp[KTQI_PREP_OUT].data = out;
+
+        /* 3. ktqi_dense consumer aq_f16 dispatch across act=f16 (T=1..2048), stacked, and act=a8g128. */
+        {
+            const int64_t Ts[] = { 1, 16, 17, 64, 129, 512, 2048 };
+            for (int ti = 0; ti < (int)(sizeof Ts / sizeof Ts[0]); ++ti) {
+                const int64_t curT = Ts[ti];
+                Ops o;
+                RadParam dp[8];
+                RadTensor t7[7];
+                RadArgs ad;
+                const int64_t ld = 4 * K;
+                void* pbuf = amalloc((size_t)(curT * ld * 2));
+                make_ops(&o, curT, N, K, 48, 0, RAD_BF16);
+                memcpy(dp, params(2048, N, K, "3", "mad", "f16"), 6 * sizeof(RadParam));
+                dp[6] = (RadParam)RAD_INT("aq_plane", 2);
+                dp[7] = (RadParam)RAD_INT("aq_planes", 4);
+                memcpy(t7, o.t, 6 * sizeof(RadTensor));
+                memset(&t7[6], 0, sizeof t7[6]);
+                t7[6].data = pbuf; t7[6].dtype = RAD_F16; t7[6].rank = 2;
+                t7[6].shape[0] = curT; t7[6].shape[1] = ld; t7[6].stride[0] = ld; t7[6].stride[1] = 1;
+                memset(&ad, 0, sizeof ad);
+                ad.p = dp; ad.n_p = 8; ad.t = t7; ad.n_t = 7; ad.world_size = 1;
+                ad.scratch_bytes = rf->scratch(&ad);
+                o.scratch = amalloc((size_t)ad.scratch_bytes);
+                ad.scratch = o.scratch;
+                reset_calls();
+                const int rc = rf->launch(&ad, 0);
+                check(rc == RAD_OK && n_nt[3] == 1 && last_nt.xr_ext == 1 &&
+                      last_nt.g.xr == (char*)pbuf + 2 * K * 2 && last_nt.g.xr_pitch == ld &&
+                      (curT >= KTQR4D_T2_MIN ? last_nt.g.raw != NULL : last_nt.g.raw == NULL),
+                      "V: ktqi_dense f16 aq_f16 dispatches with xr_ext=1 and exact plane offset");
+                free(pbuf);
+                free_ops(&o);
+            }
+
+            /* Stacked weight (suh1) consuming planes 1..2 of 3, and out-of-bounds plane 2..3 refused. */
+            {
+                Ops o;
+                RadParam dp[8];
+                RadTensor t7[7];
+                RadArgs ad;
+                const int64_t ld = 3 * K;
+                void* pbuf = amalloc((size_t)(16 * ld * 2));
+                make_ops(&o, 16, N, K, 48, 1, RAD_BF16);
+                memcpy(dp, params(16, N, K, "3", "mad", "f16"), 6 * sizeof(RadParam));
+                dp[6] = (RadParam)RAD_INT("aq_plane", 1);
+                dp[7] = (RadParam)RAD_INT("aq_planes", 3);
+                memcpy(t7, o.t, 6 * sizeof(RadTensor));
+                memset(&t7[6], 0, sizeof t7[6]);
+                t7[6].data = pbuf; t7[6].dtype = RAD_F16; t7[6].rank = 2;
+                t7[6].shape[0] = 16; t7[6].shape[1] = ld; t7[6].stride[0] = ld; t7[6].stride[1] = 1;
+                memset(&ad, 0, sizeof ad);
+                ad.p = dp; ad.n_p = 8; ad.t = t7; ad.n_t = 7; ad.world_size = 1;
+                ad.scratch_bytes = rf->scratch(&ad);
+                o.scratch = amalloc((size_t)ad.scratch_bytes);
+                ad.scratch = o.scratch;
+                reset_calls();
+                check(rf->launch(&ad, 0) == RAD_OK && n_nt[3] == 1 && last_nt.xr_ext == 1 &&
+                      last_nt.g.xr == (char*)pbuf + K * 2,
+                      "V: stacked ktqi_dense accepts aq_f16 planes 1..2 of 3");
+                dp[6] = (RadParam)RAD_INT("aq_plane", 2);
+                reset_calls();
+                check(rf->launch(&ad, 0) == RAD_E_SHAPE && n_nt[3] == 0,
+                      "V: stacked ktqi_dense refuses aq_f16 plane 2 of 3");
+                free(pbuf);
+                free_ops(&o);
+            }
+
+            /* act=a8g128: aq_f16 accepted at T=2,16 (and T=32 when int8_verify=0), refused at T=32 int8_verify=1 and T=129. */
+            {
+                const int64_t ld = 4 * K;
+                const int64_t cases[][3] = {
+                    { 2,   0, 1 },
+                    { 16,  1, 1 },
+                    { 32,  0, 1 },
+                    { 32,  1, 0 },
+                    { 129, 0, 0 },
+                    { 129, 1, 0 },
+                };
+                for (int ci = 0; ci < 6; ++ci) {
+                    const int64_t curT = cases[ci][0];
+                    const int i8v = (int)cases[ci][1];
+                    const int want_ok = (int)cases[ci][2];
+                    Ops o;
+                    RadParam dp[9];
+                    RadTensor t7[7];
+                    RadArgs ad;
+                    void* pbuf = amalloc((size_t)(curT * ld * 2));
+                    make_ops(&o, curT, N, K, 48, 0, RAD_BF16);
+                    memcpy(dp, params(256, N, K, "3", "mad", "a8g128"), 6 * sizeof(RadParam));
+                    dp[6] = (RadParam)RAD_INT("int8_verify", i8v);
+                    dp[7] = (RadParam)RAD_INT("aq_plane", 0);
+                    dp[8] = (RadParam)RAD_INT("aq_planes", 4);
+                    memcpy(t7, o.t, 6 * sizeof(RadTensor));
+                    memset(&t7[6], 0, sizeof t7[6]);
+                    t7[6].data = pbuf; t7[6].dtype = RAD_F16; t7[6].rank = 2;
+                    t7[6].shape[0] = curT; t7[6].shape[1] = ld; t7[6].stride[0] = ld; t7[6].stride[1] = 1;
+                    memset(&ad, 0, sizeof ad);
+                    ad.p = dp; ad.n_p = 9; ad.t = t7; ad.n_t = 7; ad.world_size = 1;
+                    ad.scratch_bytes = ra->scratch(&ad);
+                    o.scratch = amalloc((size_t)ad.scratch_bytes);
+                    ad.scratch = o.scratch;
+                    reset_calls();
+                    const int rc = ra->launch(&ad, 0);
+                    if (want_ok) {
+                        check(rc == RAD_OK && n_nt[3] == 1 && n_mad == 0 && n_actq == 0 &&
+                              last_nt.xr_ext == 1 && last_nt.g.raw == NULL,
+                              "V: a8g128 accepts aq_f16 in f16 band with raw=0");
+                    } else {
+                        check(rc == RAD_E_SHAPE && n_nt[3] == 0 && n_actq == 0,
+                              "V: a8g128 refuses aq_f16 in int8_verify / A8 prefill bands");
+                    }
+                    free(pbuf);
+                    free_ops(&o);
+                }
+            }
+        }
+
+        free(x); free(out);
+        for (int i = 0; i < 6; ++i) free(sv[i]);
+    }
+
+    printf("V narrow ks & ktqi_nt_prep: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -2471,6 +2799,7 @@ int main(void) {
     test_kfd_guard_and_env_cache();
     test_issue_257_opts_ksplit_validation();
     test_issue_306_audit_fixes();
+    test_narrow_ks_and_nt_prep();
     if (CHECKS == 0) { printf("KTQI TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("KTQI TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

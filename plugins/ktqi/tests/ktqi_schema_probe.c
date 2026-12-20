@@ -23,7 +23,7 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { return &k_info; }
 
 int rad_kernel_schema_count(void) {
-    return ktqi_schema_count() + 4 + ktqi_moe_schema_count();
+    return ktqi_schema_count() + 5 + ktqi_moe_schema_count();
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
@@ -31,8 +31,9 @@ const RadOpSchema* rad_kernel_schema_at(int i) {
     if (i < 0 || i >= rad_kernel_schema_count()) return 0;
     if (i < n) return ktqi_schema_at(i);
     if (i == n) return ktqi_rerank_schema();
-    if (i == n + 1) return embed_tq_schema();
-    if (i == n + 2) return embed_ktqi_schema();
-    if (i == n + 3) return embed_packed_schema();
-    return ktqi_moe_schema_at(i - n - 4);
+    if (i == n + 1) return ktqi_prep_schema();
+    if (i == n + 2) return embed_tq_schema();
+    if (i == n + 3) return embed_ktqi_schema();
+    if (i == n + 4) return embed_packed_schema();
+    return ktqi_moe_schema_at(i - n - 5);
 }

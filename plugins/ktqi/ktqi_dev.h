@@ -46,8 +46,27 @@ typedef struct KtqiGemm {
     /* a row span (ktqi_abi.h version 9): the record's 16-row tiles a k step (the whole weight's), codes and svh already at
      * the span's first row; 0: N / 16 (the launch is the whole weight) */
     int32_t     cnt;
+    int32_t     xr_ext;   /* 1: g.xr already holds pre-rotated f16 plane(s) from ktqi_nt_prep (skip internal prep/GSCR) */
     const void* kctr_key; /* optional base output key for sequential row-sliced launches (0: use g.y) */
 } KtqiGemm;
+
+/* Single-read multi-suh f16 input rotation (ktqi_nt_prep): reads x [M, K] (bf16/f16) once per (row, 128-K block)
+ * and writes up to 6 rotated f16 planes [M, planes * K] for shared-input ktqi_dense consumers. */
+typedef struct KtqiPrepArgs {
+    const void* x;
+    const void* s[6];
+    void*       out;
+    int64_t     x_pitch;   /* elements */
+    int64_t     out_pitch; /* f16 elements */
+    int32_t     M;
+    int32_t     K;
+    int32_t     planes;
+    int32_t     x_bf16;
+    int32_t     chain;
+    int32_t     pad_;
+} KtqiPrepArgs;
+
+int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream);
 
 /* Dense launch (codebook mad; ktqi_nt_mad_int.hip and ktqi_nt_mad_frac.hip). Returns RAD_OK or a
  * negative RAD_E_*; never allocates or synchronizes. npw: column tiles per wave (1, 2, 4). */

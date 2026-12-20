@@ -1,4 +1,4 @@
-# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 1x RDNA 4 (32 GiB) with stock Radiance v2.11.0.
+# Meta Muse Glimmer 1.5 30B Dense KTQ-v1 on 1x RDNA 4 (32 GiB) with Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/museglimmer-1.5-30b-tp1.yaml
 #
@@ -10,6 +10,10 @@
 #     with i8 KV cache on a single 32 GiB card (only 13 full-attention layers hold long-context KV,
 #     2 KV heads x 128).
 #   - Enables official DFlash-2 speculation (num-speculative-tokens: auto, depth 15).
+#   - Optional 16-node lossless DFlash-2 tree verification (for greedy / low-temp workloads):
+#     stock Radiance v2.11.0 enables trees via RadArchProbe::tree_pays (no YAML key yet; set
+#     RADIANCE_MUSE_DRAFT_TREE=1 in the environment, or pass --draft-tree on custom core builds
+#     that expose it). Tree mode is mutually exclusive with draft-coupling: on.
 
 server:
   host: 127.0.0.1
@@ -24,6 +28,10 @@ models:
     max-num-seqs: 8
     max-num-batched-tokens: 2048
     num-speculative-tokens: auto
+    # Optional tree verification (stock v2.11.0 uses env RADIANCE_MUSE_DRAFT_TREE=1; keep
+    # draft-coupling: off when tree verification is active, or set draft-coupling: on for chain):
+    # draft-coupling: off
+    # --draft-tree  # CLI flag on custom core builds; stock v2.11.0 reads RadArchProbe::tree_pays
     vision-tower-placement: ram
     temp: 1.0
     top-p: 0.95
