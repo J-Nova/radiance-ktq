@@ -76,22 +76,21 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
     __shared__ int sprev[kWalkSeqs];
     __shared__ unsigned long long sbest[kWalkSeqs * kWalkWaves];
     __shared__ unsigned sw[STAGED ? kWalkThreads * kStagePitch : 1];
-
-    float mr0 = 0.0f, mr1 = 0.0f, mr2 = 0.0f, mr3 = 0.0f;
-    float mt0 = 0.0f, mt1 = 0.0f, mt2 = 0.0f, mt3 = 0.0f;
-    if constexpr (HAS_MM) {
-        auto ld4 = [](const void* p, unsigned dt, int idx) -> float {
-            return dt == RAD_F32 ? ((const float*)p)[idx] : bf16_to_f32(((const uint16_t*)p)[idx]);
-        };
-        mr0 = ld4(mm_r, mm_r_dt, 0); mr1 = ld4(mm_r, mm_r_dt, 1);
-        mr2 = ld4(mm_r, mm_r_dt, 2); mr3 = ld4(mm_r, mm_r_dt, 3);
-        mt0 = ld4(mm_t, mm_t_dt, 0); mt1 = ld4(mm_t, mm_t_dt, 1);
-        mt2 = ld4(mm_t, mm_t_dt, 2); mt3 = ld4(mm_t, mm_t_dt, 3);
-    }
+    __shared__ float smm[HAS_MM ? 8 : 1];
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
     const int stride_j = (int)gridDim.x * kWalkThreads;
+
+    if constexpr (HAS_MM) {
+        /* Stage mm_r/mm_t in LDS once so 8 uniform floats + 4 args stay out of SGPRs across STAGED. */
+        if (tid < 4) {
+            smm[tid] = mm_r_dt == RAD_F32 ? ((const float*)mm_r)[tid]
+                                          : bf16_to_f32(((const uint16_t*)mm_r)[tid]);
+            smm[4 + tid] = mm_t_dt == RAD_F32 ? ((const float*)mm_t)[tid]
+                                              : bf16_to_f32(((const uint16_t*)mm_t)[tid]);
+        }
+    }
 
     for (int g0 = 0; g0 < S; g0 += kWalkSeqs) {
         const int ng = S - g0 < kWalkSeqs ? S - g0 : kWalkSeqs;
@@ -199,11 +198,11 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
                     if (sl < ng) {
                         float v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl];
                         if constexpr (HAS_MM) {
-                            const float d0 = fmaxf(0.0f, mr0 - v);
-                            const float d1 = fmaxf(0.0f, v - mr1);
-                            const float d2 = fmaxf(0.0f, mr2 - v);
-                            const float d3 = fmaxf(0.0f, v - mr3);
-                            v = v + mt0 * d0 + mt1 * d1 + mt2 * d2 * d2 + mt3 * d3 * d3;
+                            const float d0 = fmaxf(0.0f, smm[0] - v);
+                            const float d1 = fmaxf(0.0f, v - smm[1]);
+                            const float d2 = fmaxf(0.0f, smm[2] - v);
+                            const float d3 = fmaxf(0.0f, v - smm[3]);
+                            v = v + smm[4] * d0 + smm[5] * d1 + smm[6] * d2 * d2 + smm[7] * d3 * d3;
                         }
                         best_k[sl] = walk_umax(best_k[sl], walk_key(v, voff + j));
                     }

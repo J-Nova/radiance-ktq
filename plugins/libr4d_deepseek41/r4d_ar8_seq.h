@@ -15,10 +15,16 @@
 #define R4D_AR8_MAX_BLOCKS 64
 #define R4D_AR8_SPIN_MAX   4000000000ULL
 
-/* Device-resident 8-rank peer table: passed as a single pointer (2 SGPRs) instead of 35 SGPRs. */
+/* Device-resident 8-rank peer table: passed as a single pointer (2 SGPRs) instead of 45 SGPRs. */
 struct Ds41Ar8PeerTab {
     int4*         scratch[7];
     unsigned int* flags[7];
+    int4*         my_base;
+    unsigned int* my_flags;
+    unsigned int* seq_ctrs;
+    unsigned int* tail;
+    unsigned int* gate_ctr;
+    int           slot_stride16;
     int           rank[7];
 };
 
@@ -94,13 +100,13 @@ __device__ __forceinline__ void r4d_ar8_link_wake(const Ds41Ar8PeerTab* __restri
 /* ABI 52 collective early link-gate release (rad_kernel_collective() == 2):
  * Read the engine's host-resident 64-bit link gate word once on kernel start, then decrement it
  * atomically at system scope once the last participating block observes final peer arrival. */
-__device__ __forceinline__ long long r4d_ar8_link_word(const long long* gate, unsigned int tid) {
+__device__ __forceinline__ unsigned int r4d_ar8_link_word(const long long* gate, unsigned int tid) {
     return gate && tid == 0u
-        ? __hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
-        : 0LL;
+        ? (unsigned int)(__hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) & 1LL)
+        : 0u;
 }
 
-__device__ __forceinline__ void r4d_ar8_link_landed(long long* gate, long long word,
+__device__ __forceinline__ void r4d_ar8_link_landed(long long* gate, unsigned int armed,
                                                     unsigned int* ctr, unsigned int nb,
                                                     unsigned int tid) {
     if (!gate || tid != 0u) return;
@@ -108,7 +114,7 @@ __device__ __forceinline__ void r4d_ar8_link_landed(long long* gate, long long w
                                                      __HIP_MEMORY_SCOPE_AGENT);
     if (prev + 1u != nb) return;
     __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    if (word & 1LL)
+    if (armed)
         __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
