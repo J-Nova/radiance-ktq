@@ -355,6 +355,7 @@ struct Model {
     int64_t draft_vocab_parts = 2;
     int64_t readout_fused_rows = 0;
     bool    need_moe_eff_x = true;
+    bool    dual_lane = false;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     ActQ    act{}, ffn_act{}, route{};
     rad_weight token = 0, head = 0;
@@ -719,8 +720,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                 NemoChonkMoe::want_mtp_width_split(),
                                                 &m.mtp_moe_cfg));
     }
-    /* Cap MoE pass rows at 4096 (override via RADIANCE_NEMO_MOE_PASS_ROWS) so a 4096-token
-     * prefill chunk reads all 512 experts once while keeping >1.1M FP8 KV tokens on 2x 32 GiB. */
+    /* Cap MoE pass rows at 4096 by default (RADIANCE_NEMO_MOE_PASS_ROWS accepts 128..16384,
+     * including 8192 when max_tok >= 8192) to balance expert reads against KV arena headroom. */
     int64_t moe_pass_cap = 4096;
     if (const char* env_pr = std::getenv("RADIANCE_NEMO_MOE_PASS_ROWS")) {
         const long long v = std::atoll(env_pr);
@@ -826,6 +827,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             m.act.q8_fed && m.act.q8_rot && m.route.q8_fed && m.route.q8_rot &&
                             rad_op_declared(b, "wres_read2_norm_had_quant_i8g"));
     const bool can_ar_write = (world == 2 && rad_op_declared(b, "ar_wres_write"));
+    const bool lane1_win = g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap();
+    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     auto make_next_block_read = [&](const Layer& nxt) -> WideWrite::NextRead {
         WideWrite::NextRead nr{};
         if (nxt.bl.ffn == 'E') {
@@ -961,6 +964,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 pk_p = &pk;
             }
             RAD_ARCH_TRY(lay.moe.declare_post_ar(b, nm, nm.ckpt("layers.%d", j), pk_p));
+            if (lane1_win && lay.moe.can_overlap()) m.dual_lane = true;
             if (can_ar_write && lay.moe.shared.sharded) {
                 u1 = m.moe_wire.sout;   /* partial shared output (reduced by ar_wres_write) */
                 u2 = m.y;               /* routed output (added after reduce, or before if fc2 sharded) */
@@ -1002,6 +1006,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 m.readout_fused_rows = lay.ffn_write.fused_read_rows();
         }
     }
+    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    if (m.dual_lane) {
+        const rad_buf cbufs[] = {
+            m.S, m.y, m.rd,
+            m.act.x, m.act.q8, m.act.s8, m.act.q, m.act.s,
+            m.ffn_act.x, m.ffn_act.q8, m.ffn_act.s8,
+            m.moe_wire.lat.x,
+            m.moe_wire.ln.x, m.moe_wire.ln.q8, m.moe_wire.ln.s8,
+            m.moe_wire.ln.q, m.moe_wire.ln.s,
+        };
+        const size_t ncb = sizeof cbufs / sizeof cbufs[0];
+        for (size_t ci = 0; ci < ncb; ++ci) {
+            const rad_buf cb = cbufs[ci];
+            if (!cb) continue;
+            bool dup = false;
+            for (size_t cj = 0; cj < ci; ++cj)
+                if (cbufs[cj] == cb) { dup = true; break; }
+            if (!dup) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
+        }
+    }
 
     /* Final readout port, model norm, and untied head emitting F32 logits from BF16 inputs. */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
@@ -1033,12 +1057,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     rad_note(b,
              "NemoChonk-Nano (nemochonk_ktq): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE (pass_rows=%lld, %s ff=%lld); a %lld-stream wide residual; "
+             "sparse attention, %d dense FFN, %d shortcut MoE (pass_rows=%lld, %s ff=%lld, "
+             "prefill_overlap=%s); a %lld-stream wide residual; "
              "%s trunk; MTP draft head %s%s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              (long long)NemoChonkMoe::pass_rows(g, m.moe_cfg),
              NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg) < s.moe.expert_ff ? "width-split" : "ep",
              (long long)NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg),
+             m.dual_lane ? "on" : "off",
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
              m.have_mtp ? "enabled" : "disabled", mtp_tag,
              m.vision.on ? "on" : "off");
@@ -1119,6 +1145,37 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         if (l.bl.ffn == 'E') {
+            if (m.dual_lane && T > 64 && l.moe.can_overlap() && !l.moe.takes_pack_ar3840(T)) {
+                /* Dual-lane prefill overlap (T > 64 only; decode stays 100% single-lane):
+                 * Overlap #1: mixer wide-residual write (+ read) on lane 1 beside routed compute
+                 * (fc1 + router + routed experts over m.route) on lane 0.
+                 * Overlap #2: latent AR + norm on lane 1 beside shared expert on lane 0. */
+                if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+                    l.mix_write.step(c, T);
+                    if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
+                    rad_lane(c, 0);
+                    l.moe.step_pre_ar(c, batch);
+                    rad_lane_join(c, 1, 0);
+                } else {
+                    rad_lane(c, 0);
+                    l.moe.step_pre_ar(c, batch);
+                    l.mix_write.step(c, T);
+                    if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
+                }
+                if (rad_lane_join(c, 0, 1) == RAD_OK && rad_lane(c, 1) == RAD_OK) {
+                    l.moe.step_routed_ar_norm(c, T);
+                    rad_lane(c, 0);
+                    l.moe.step_shared(c, T);
+                    rad_lane_join(c, 1, 0);
+                } else {
+                    rad_lane(c, 0);
+                    l.moe.step_routed_ar_norm(c, T);
+                    l.moe.step_shared(c, T);
+                }
+                l.moe.step_routed_finish(c, T);
+                l.ffn_write.step(c, T);
+                continue;
+            }
             l.moe.step_pre_ar(c, batch);
             if (!l.moe.takes_pack_ar3840(T)) {
                 l.mix_write.step(c, T);

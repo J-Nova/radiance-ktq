@@ -586,7 +586,7 @@ struct Sdsa {
                             rad_op_declared(b, "mqa_attn_sparse");
         if (can_oq) {
             const int64_t decode_max = std::min<int64_t>(T, 64);
-            op_attn_oq = rw(b, RAD_OP_OPT(b, "mqa_attn_sparse",
+            const rad_op hoq = RAD_OP_OPT(b, "mqa_attn_sparse",
                                           RAD_PARAMS(RAD_RANGE("M", 1, decode_max),
                                                      RAD_INT("heads", kHeads / g.world),
                                                      RAD_INT("head_dim", kHeadDim),
@@ -594,8 +594,11 @@ struct Sdsa {
                                                      RAD_F64("scale", kScale),
                                                      RAD_STR("dtype", "bf16"),
                                                      RAD_STR("kv_dtype", attn_kv_dt)),
-                                          RAD_NOWEIGHTS),
-                            { w.qkv, w.slots, w.length }, { w.attn.x, w.attn.q8, w.attn.s8 });
+                                          RAD_NOWEIGHTS);
+            if (hoq && rad_op_resolved(b, hoq)) {
+                op_attn_oq = rw(b, hoq, { w.qkv, w.slots, w.length },
+                                { w.attn.x, w.attn.q8, w.attn.s8 });
+            }
             if (op_attn_oq) {
                 attn_oq_max_rows = decode_max;
                 RAD_ARCH_TRY(rad_op_reads(b, op_attn_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
@@ -605,39 +608,44 @@ struct Sdsa {
                     RAD_ARCH_TRY(rad_op_reads(b, op_attn_oq, RAD_BUFS(q_pruned)));
             }
         }
-        /* Stock v2.11.0 prefill MQA with fused o_q/o_scale (default ON; set
-         * RADIANCE_NEMO_SDSA_STOCK_PF=0 to fall back to OOT paired-row prefill MQA). */
-        if (want_sdsa_stock_pf()) {
-            if (can_oq && T >= 65) {
-                op_attn_pf_oq = rw(b, RAD_OP_OPT(b, "mqa_attn_sparse",
-                                                 RAD_PARAMS(RAD_RANGE("M", 65, T),
-                                                            RAD_INT("heads", kHeads / g.world),
-                                                            RAD_INT("head_dim", kHeadDim),
-                                                            RAD_INT("block_size", kKvBlock),
-                                                            RAD_F64("scale", kScale),
-                                                            RAD_STR("dtype", "bf16"),
-                                                            RAD_STR("kv_dtype", attn_kv_dt)),
-                                                 RAD_NOWEIGHTS),
-                                   { w.qkv, w.slots, w.length },
-                                   { w.attn.x, w.attn.q8, w.attn.s8 });
-                if (op_attn_pf_oq) {
-                    RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
-                    if (multi_chunk)
-                        RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq,
-                                                  RAD_BUFS(w.cu_step, w.cu_part)));
-                }
-            }
-        } else if (cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
-            op_attn_pf = rw(b, RAD_OP_OPT(b, "nemo_mqa_attn_sparse",
+        /* Prefill MQA with fused o_q/o_scale (stock or libr4d_nemochonk override on mqa_attn_sparse)
+         * takes priority on M >= 65. Fall back to unfused nemo_mqa_attn_sparse only when fused
+         * o_q/o_scale fails to resolve or RADIANCE_NEMO_SDSA_STOCK_PF=0. */
+        if (want_sdsa_stock_pf() && can_oq && T >= 65) {
+            const rad_op hpf = RAD_OP_OPT(b, "mqa_attn_sparse",
                                           RAD_PARAMS(RAD_RANGE("M", 65, T),
                                                      RAD_INT("heads", kHeads / g.world),
                                                      RAD_INT("head_dim", kHeadDim),
                                                      RAD_INT("block_size", kKvBlock),
                                                      RAD_F64("scale", kScale),
                                                      RAD_STR("dtype", "bf16"),
-                                                     RAD_STR("kv_dtype", "fp8_ds")),
-                                          RAD_NOWEIGHTS),
-                            { w.qkv, w.slots, w.length }, { w.attn.x });
+                                                     RAD_STR("kv_dtype", attn_kv_dt)),
+                                          RAD_NOWEIGHTS);
+            if (hpf && rad_op_resolved(b, hpf)) {
+                op_attn_pf_oq = rw(b, hpf, { w.qkv, w.slots, w.length },
+                                   { w.attn.x, w.attn.q8, w.attn.s8 });
+            }
+            if (op_attn_pf_oq) {
+                RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq, RAD_BUFS(w.iqq, w.iqs, w.gate)));
+                if (multi_chunk)
+                    RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf_oq,
+                                              RAD_BUFS(w.cu_step, w.cu_part)));
+            }
+        }
+        if (!op_attn_pf_oq && (!want_sdsa_stock_pf() || can_oq) &&
+            cfg.fp8_kv && T >= 65 && rad_op_declared(b, "nemo_mqa_attn_sparse")) {
+            const rad_op hnpf = RAD_OP_OPT(b, "nemo_mqa_attn_sparse",
+                                           RAD_PARAMS(RAD_RANGE("M", 65, T),
+                                                      RAD_INT("heads", kHeads / g.world),
+                                                      RAD_INT("head_dim", kHeadDim),
+                                                      RAD_INT("block_size", kKvBlock),
+                                                      RAD_F64("scale", kScale),
+                                                      RAD_STR("dtype", "bf16"),
+                                                      RAD_STR("kv_dtype", "fp8_ds")),
+                                           RAD_NOWEIGHTS);
+            if (hnpf && rad_op_resolved(b, hnpf)) {
+                op_attn_pf = rw(b, hnpf, { w.qkv, w.slots, w.length }, { w.attn.x });
+            }
             if (op_attn_pf) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_attn_pf, RAD_BUFS(w.iqq, w.iqs, w.gate)));
                 if (multi_chunk)
@@ -957,73 +965,90 @@ struct Sdsa {
         const bool dense_bypass = op_dense_slots &&
                                   (ib->block_table_pitch * kKvBlock <= kTopk) &&
                                   (cb->block_table_pitch * kKvBlock <= kTopk);
+        const bool use_dense_prep = dense_bypass && op_dense_prep && T <= 64;
         const int64_t last = T - 1;
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
-        if (!dense_bypass) {
-            if (op_qnorm_hq) {
-                RAD_ISSUE_N(ctx, op_qnorm_hq, 1, brow_slice(w.in.x, last, 1, kEmbd),
-                            RAD_W(w_qn_w), RAD_W(w_qn_b),
-                            brows(w.qin.q8, 1), brows(w.qin.s8, 1), RAD_NONE);
-            } else {
-                RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, kEmbd), RAD_W(w_qn_w),
-                            RAD_W(w_qn_b), brows(w.qin.x, 1));
-                qin_quant.step(ctx, 1);
-            }
-            idx_wq_b.step(ctx, w.qin, w.iq, 1);
-            RAD_ISSUE_N(ctx, op_iqq, kIdxHeads, brows(w.iq, 1), brows(w.iqq, kIdxHeads),
-                        brows(w.iqs, kIdxHeads));
-        }
-        idx_wkw.step(ctx, w.in, w.kw, T);
-        if (op_idx_k_store) {
-            RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
-                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                        RAD_NONE);
-        } else {
-            RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
-                        RAD_W(w_kn_b), brows(w.ik, T));
-            RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
-            RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
-                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
-        }
         const RadOperand pos1 = praw(batch->positions + last, RAD_I32, 1);
         const RadOperand cu1  = praw(batch->cu_seqlens, RAD_I32, 2);
-        if (dense_bypass) {
-            RAD_ISSUE_N(ctx, op_dense_slots, 1,
+        RadOperand slots1 = brows(w.slots, 1);
+        RadOperand len1   = brows(w.length, 1);
+        if (use_dense_prep) {
+            RAD_ISSUE_N(ctx, op_dense_prep, T,
+                        bcol(w.qkv, local_q, 2 * kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                        brows(w.in.x, T), RAD_W(idx_wkw.w), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                        brows(w.kw, T),
                         praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
-                        pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
+                        praw(batch->positions, RAD_I32, T), cu1,
+                        brows(w.slots, T), brows(w.length, T));
+            slots1 = brow_slice(w.slots, last, 1, kTopk);
+            len1   = brow_slice(w.length, last, 1, 1);
         } else {
-            RAD_ISSUE_N(ctx, op_gate, 1, bcol_at(w.kw, last, kIdxKW, kIdxDim, kIdxHeads, 1),
-                        brows(w.gate, 1));
-            rad_buf sc_buf = scores_l;
-            rad_op  sc_op  = op_score;
-            rad_op  sl_op  = op_select;
-            int64_t sc_c   = score_cols;
-            if (scores_s && live_cols <= score_cols_s) {
-                sc_buf = scores_s; sc_op = op_score_s; sl_op = op_select_s; sc_c = score_cols_s;
-            } else if (scores_m && live_cols <= score_cols_m) {
-                sc_buf = scores_m; sc_op = op_score_m; sl_op = op_select_m; sc_c = score_cols_m;
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            if (!dense_bypass) {
+                if (op_qnorm_hq) {
+                    RAD_ISSUE_N(ctx, op_qnorm_hq, 1, brow_slice(w.in.x, last, 1, kEmbd),
+                                RAD_W(w_qn_w), RAD_W(w_qn_b),
+                                brows(w.qin.q8, 1), brows(w.qin.s8, 1), RAD_NONE);
+                } else {
+                    RAD_ISSUE_N(ctx, op_qnorm, 1, brow_slice(w.in.x, last, 1, kEmbd), RAD_W(w_qn_w),
+                                RAD_W(w_qn_b), brows(w.qin.x, 1));
+                    qin_quant.step(ctx, 1);
+                }
+                idx_wq_b.step(ctx, w.qin, w.iq, 1);
+                RAD_ISSUE_N(ctx, op_iqq, kIdxHeads, brows(w.iq, 1), brows(w.iqq, kIdxHeads),
+                            brows(w.iqs, kIdxHeads));
             }
-            const RadOperand sc = bcol_at(sc_buf, 0, sc_c, 0, live_cols, 1);
-            RAD_ISSUE_N(ctx, sc_op, 1, brows(w.iqq, kIdxHeads), brows(w.iqs, kIdxHeads),
-                        brows(w.gate, 1), kv_cache(caches.index, layer),
-                        praw2(ib->block_table, RAD_I32, 1, ib->block_table_pitch),
-                        pos1, cu1, sc, RAD_NONE);
-            RAD_ISSUE_N(ctx, sl_op, 1, sc,
-                        praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
-                        pos1, cu1, brows(w.slots, 1), brows(w.length, 1));
+            idx_wkw.step(ctx, w.in, w.kw, T);
+            if (op_idx_k_store) {
+                RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                            RAD_NONE);
+            } else {
+                RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
+                            RAD_W(w_kn_b), brows(w.ik, T));
+                RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
+                RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
+                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
+            }
+            if (dense_bypass) {
+                RAD_ISSUE_N(ctx, op_dense_slots, 1,
+                            praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
+                            pos1, cu1, slots1, len1);
+            } else {
+                RAD_ISSUE_N(ctx, op_gate, 1, bcol_at(w.kw, last, kIdxKW, kIdxDim, kIdxHeads, 1),
+                            brows(w.gate, 1));
+                rad_buf sc_buf = scores_l;
+                rad_op  sc_op  = op_score;
+                rad_op  sl_op  = op_select;
+                int64_t sc_c   = score_cols;
+                if (scores_s && live_cols <= score_cols_s) {
+                    sc_buf = scores_s; sc_op = op_score_s; sl_op = op_select_s; sc_c = score_cols_s;
+                } else if (scores_m && live_cols <= score_cols_m) {
+                    sc_buf = scores_m; sc_op = op_score_m; sl_op = op_select_m; sc_c = score_cols_m;
+                }
+                const RadOperand sc = bcol_at(sc_buf, 0, sc_c, 0, live_cols, 1);
+                RAD_ISSUE_N(ctx, sc_op, 1, brows(w.iqq, kIdxHeads), brows(w.iqs, kIdxHeads),
+                            brows(w.gate, 1), kv_cache(caches.index, layer),
+                            praw2(ib->block_table, RAD_I32, 1, ib->block_table_pitch),
+                            pos1, cu1, sc, RAD_NONE);
+                RAD_ISSUE_N(ctx, sl_op, 1, sc,
+                            praw2(cb->block_table, RAD_I32, 1, cb->block_table_pitch),
+                            pos1, cu1, slots1, len1);
+            }
         }
         const bool wo_uses_oq = wo.i8 && wo.i8_rot && !wo.reads_x;
         const RadOperand q1 = bcol_at(w.qkv, last, local_q + 2 * kHeadDim, 0, local_q, 1);
         if (wo_uses_oq && op_attn_oq && attn_oq_max_rows >= 1) {
             RAD_ISSUE_N(ctx, op_attn_oq, 1, q1, kv_cache(caches.core, layer),
-                        brows(w.slots, 1), brows(w.length, 1), brows(w.attn.x, 1),
+                        slots1, len1, brows(w.attn.x, 1),
                         brows(w.attn.q8, 1), brows(w.attn.s8, 1));
         } else {
             RAD_ISSUE_N(ctx, op_attn, 1, q1, kv_cache(caches.core, layer),
-                        brows(w.slots, 1), brows(w.length, 1), brows(w.attn.x, 1));
+                        slots1, len1, brows(w.attn.x, 1));
             attn_quant.step(ctx, 1);
         }
         wo.step(ctx, w.attn, w.out, 1);
@@ -1079,36 +1104,54 @@ struct Sdsa {
         const bool dense_bypass = op_dense_slots &&
                                   (ib->block_table_pitch * kKvBlock <= kTopk) &&
                                   (cb->block_table_pitch * kKvBlock <= kTopk);
+        const bool use_dense_prep = dense_bypass && op_dense_prep && T <= 64 &&
+                                    batch->positions && batch->cu_seqlens;
         const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, S);
         qkv.step(ctx, w.in, w.qkv, T);
-        RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
-                    bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
-                    praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
-        if (!dense_bypass) {
-            RAD_ISSUE_N(ctx, op_sel_in, S, brows(w.in.x, T), ids, brows(w.out, S));
-            if (op_qnorm_hq) {
-                RAD_ISSUE_N(ctx, op_qnorm_hq, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
-                            brows(w.qin.q8, S), brows(w.qin.s8, S), RAD_NONE);
-            } else {
-                RAD_ISSUE_N(ctx, op_qnorm, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
-                            brows(w.qin.x, S));
-                qin_quant.step(ctx, S);
-            }
-            idx_wq_b.step(ctx, w.qin, w.iq, S);
-            RAD_ISSUE_N(ctx, op_iqq, S * kIdxHeads, brows(w.iq, S), brows(w.iqq, S * kIdxHeads),
-                        brows(w.iqs, S * kIdxHeads));
-        }
-        idx_wkw.step(ctx, w.in, w.kw, T);
-        if (op_idx_k_store) {
-            RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+        if (use_dense_prep) {
+            /* Replace kv_store_fp8ds + idx_wkw + sdsa_idx_k_store_gate with one chained launch.
+             * Refresh contiguous S-row slots/length below via op_dense_slots from seqused so
+             * proposal-row semantics stay exact even when positions differ from seqused - 1. */
+            RAD_ISSUE_N(ctx, op_dense_prep, T,
+                        bcol(w.qkv, local_q, 2 * kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
+                        brows(w.in.x, T), RAD_W(idx_wkw.w), RAD_W(w_kn_w), RAD_W(w_kn_b),
                         praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
-                        RAD_NONE);
+                        brows(w.kw, T),
+                        praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        brows(w.slots, T), brows(w.length, T));
         } else {
-            RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
-                        RAD_W(w_kn_b), brows(w.ik, T));
-            RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
-            RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
-                        praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
+            RAD_ISSUE_N(ctx, op_kv_store, T, bcol(w.qkv, local_q, kHeadDim, T),
+                        bcol(w.qkv, local_q + kHeadDim, kHeadDim, T),
+                        praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer));
+            if (!dense_bypass) {
+                RAD_ISSUE_N(ctx, op_sel_in, S, brows(w.in.x, T), ids, brows(w.out, S));
+                if (op_qnorm_hq) {
+                    RAD_ISSUE_N(ctx, op_qnorm_hq, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
+                                brows(w.qin.q8, S), brows(w.qin.s8, S), RAD_NONE);
+                } else {
+                    RAD_ISSUE_N(ctx, op_qnorm, S, brows(w.out, S), RAD_W(w_qn_w), RAD_W(w_qn_b),
+                                brows(w.qin.x, S));
+                    qin_quant.step(ctx, S);
+                }
+                idx_wq_b.step(ctx, w.qin, w.iq, S);
+                RAD_ISSUE_N(ctx, op_iqq, S * kIdxHeads, brows(w.iq, S), brows(w.iqq, S * kIdxHeads),
+                            brows(w.iqs, S * kIdxHeads));
+            }
+            idx_wkw.step(ctx, w.in, w.kw, T);
+            if (op_idx_k_store) {
+                RAD_ISSUE_N(ctx, op_idx_k_store, T, brows(w.kw, T), RAD_W(w_kn_w), RAD_W(w_kn_b),
+                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer),
+                            RAD_NONE);
+            } else {
+                RAD_ISSUE_N(ctx, op_knorm, T, bcol(w.kw, 0, kIdxDim, T), RAD_W(w_kn_w),
+                            RAD_W(w_kn_b), brows(w.ik, T));
+                RAD_ISSUE_N(ctx, op_ikq, T, brows(w.ik, T), brows(w.ikq, T), brows(w.iks, T));
+                RAD_ISSUE_N(ctx, op_idx_store, T, brows(w.ikq, T), brows(w.iks, T),
+                            praw(ib->slot_mapping, RAD_I32, T), kv_cache(caches.index, layer));
+            }
         }
         if (!dense_bypass) {
             RAD_ISSUE_N(ctx, op_sel_kw, S, bcol(w.kw, kIdxDim, kIdxHeads, T), ids,

@@ -120,15 +120,27 @@ void test_configure_tp_and_pass_rows() {
     assert(NemoChonkMoe::configure_tp(s, 4, 3, true, &c) == RAD_OK);
     assert(c.n_expert == 512 && c.expert_base == 0 && c.n_ff_exp == 1024);
 
-    /* pass_rows cap for 1M context @ batch=4096 */
+    /* pass_rows cap for 1M context @ batch=4096, and RADIANCE_NEMO_MOE_PASS_ROWS=8192 override. */
     Geom g{};
     g.max_tok = 4096;
     c = {};
     assert(NemoChonkMoe::pass_rows(g, c) == 2048);
     g.max_tok = 1024;
     assert(NemoChonkMoe::pass_rows(g, c) == 1024);
+    setenv("RADIANCE_NEMO_MOE_PASS_ROWS", "8192", 1);
+    {
+        int64_t moe_pass_cap = 4096;
+        if (const char* env_pr = std::getenv("RADIANCE_NEMO_MOE_PASS_ROWS")) {
+            const long long v = std::atoll(env_pr);
+            if (v >= 128 && v <= 16384) moe_pass_cap = (int64_t)v;
+        }
+        g.max_tok = 8192;
+        c.rows = g.max_tok > moe_pass_cap ? moe_pass_cap : g.max_tok;
+        assert(NemoChonkMoe::pass_rows(g, c) == 8192);
+    }
+    unsetenv("RADIANCE_NEMO_MOE_PASS_ROWS");
 
-    std::printf("  -> configure_tp (TP1/TP2/TP4 WS & EP) + pass_rows(4096)==2048 OK\n");
+    std::printf("  -> configure_tp (TP1/TP2/TP4 WS & EP) + pass_rows(4096)==2048 / 8192 override OK\n");
 }
 
 void test_declare_wire_eff_x_omission() {
@@ -563,9 +575,10 @@ void test_wide_write_prefill_fusions() {
         assert(ww_rep.fused_read_rows() == 64);
     }
 
-    /* Case B: wht6 wire (and final readout) uses local wres_write_read* after all_reduce. */
+    /* Case B: wht6 wire fallback uses local wres_write_read* after all_reduce when wht6 fused op is absent. */
     {
         RadBuilder b{};
+        b.undeclared.insert("ar_wres_write_readout_wht6_rmsnorm");
         Names nm{};
         Geom g = mk_geom(false, 2);
         rad_buf S = decl_b(&b, "S", RAD_BF16, { 4096, 9216 }, RAD_BUF_PERSIST);
@@ -580,7 +593,7 @@ void test_wide_write_prefill_fusions() {
         WideWrite ww{};
         WideWrite::Src ws{ "w.wl", "w.rl" };
         assert(ww.declare(&b, nm, g, wc, 63, "blk.63.w", ws, u, 0, S, true, &nr, false) == RAD_OK);
-        assert(ww.op_ar_write_read != 0 && ww.op_write_read != 0);
+        assert(ww.op_ar_write_read != 0 && ww.op_ar_write_read_wht6_pf == 0 && ww.op_write_read != 0);
         assert(ww.fused_read_rows() == 4096);
 
         RadCtx ctx{ &b };
@@ -590,7 +603,79 @@ void test_wide_write_prefill_fusions() {
         assert(b.op_of(ctx.issues[1].op)->op == "wres_write_readout_rmsnorm");
         assert(report_lint(lint_step(b, { &ctx })) == 0);
     }
-    std::printf("  -> WideWrite prefill fusions (exact ARC2 + wht6/readout local) + lint_step OK\n");
+
+    /* Case C: TP2 wht6 fused prefill ops (1-port, 2-port, readout) skip pre_add_u2, all_reduce,
+     * and local wres_write_read*, and respect RADIANCE_NEMO_WHT6_WRES_FUSE=0. */
+    for (int ports : { 1, 2, 3 }) {
+        unsetenv("RADIANCE_NEMO_WHT6_WRES_FUSE");
+        RadBuilder b{};
+        Names nm{};
+        Geom g = mk_geom(false, 2);
+        rad_buf S = decl_b(&b, "S", RAD_BF16, { 4096, 9216 }, RAD_BUF_PERSIST);
+        rad_buf u = decl_b(&b, "u", RAD_BF16, { 4096, 3072 }, RAD_BUF_PERSIST);
+        rad_buf u2 = decl_b(&b, "u2", RAD_BF16, { 4096, 3072 }, RAD_BUF_PERSIST);
+        rad_buf fh = decl_b(&b, "fh", RAD_BF16, { 4096, 3072 }, RAD_BUF_PERSIST);
+        ActQ o1{}, o2{};
+        o1.x = decl_b(&b, "o1x", RAD_BF16, { 4096, 3072 }, RAD_BUF_PERSIST);
+        o1.q8 = decl_b(&b, "o1q", RAD_I8, { 4096, 3072 }, RAD_BUF_PERSIST);
+        o1.s8 = decl_b(&b, "o1s", RAD_F32, { 4096, 12 }, RAD_BUF_PERSIST);
+        o1.g8 = 256; o1.q8_fed = true; o1.q8_rot = true;
+        o2.x = decl_b(&b, "o2x", RAD_BF16, { 4096, 3072 }, RAD_BUF_PERSIST);
+        o2.q8 = decl_b(&b, "o2q", RAD_I8, { 4096, 3072 }, RAD_BUF_PERSIST);
+        o2.s8 = decl_b(&b, "o2s", RAD_F32, { 4096, 12 }, RAD_BUF_PERSIST);
+        o2.g8 = 256; o2.q8_fed = true; o2.q8_rot = true;
+        WideWrite::NextRead nr{};
+        nr.ports = ports;
+        nr.r1 = decl_w(&b, "r1", RAD_F32, { 3 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        nr.w1 = decl_w(&b, "w1", RAD_F32, { 3072 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+        if (ports == 3) {
+            nr.readout_y = fh;
+        } else {
+            nr.out1 = o1;
+            nr.want_x1 = false;
+            if (ports == 2) {
+                nr.r2 = decl_w(&b, "r2", RAD_F32, { 3 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+                nr.w2 = decl_w(&b, "w2", RAD_F32, { 3072 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
+                nr.out2 = o2;
+                nr.want_x2 = false;
+            }
+        }
+        WideWrite ww{};
+        WideWrite::Src ws{ "w.wl", "w.rl" };
+        assert(ww.declare(&b, nm, g, wc, 0, "blk.0.w", ws, u, ports == 1 ? u2 : (rad_buf)0, S,
+                          true, &nr, ports == 1) == RAD_OK);
+        assert(ww.op_ar_write_read != 0 && ww.op_ar_write_read_wht6_pf != 0);
+        assert(ww.op_pre_add_u2 == 0 && ww.op_ar_fallback == 0 && ww.op_write_read == 0);
+        assert(ww.fused_read_rows() == 4096);
+
+        const char* want_pf = (ports == 3) ? "ar_wres_write_readout_wht6_rmsnorm"
+                            : (ports == 2) ? "ar_wres_write_read2_wht6_had_quant_i8g"
+                                           : "ar_wres_write_read_wht6_had_quant_i8g";
+        const char* want_dc = (ports == 3) ? "ar_wres_write_readout_rmsnorm"
+                            : (ports == 2) ? "ar_wres_write_read2_norm_had_quant_i8g"
+                                           : "ar_wres_write_read_norm_had_quant_i8g";
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 1024);
+            assert(ctx.issues.size() == 1);
+            assert(b.op_of(ctx.issues[0].op)->op == want_pf);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+        {
+            RadCtx ctx{ &b };
+            ww.step(&ctx, 16);
+            assert(ctx.issues.size() == 1);
+            assert(b.op_of(ctx.issues[0].op)->op == want_dc);
+            assert(report_lint(lint_step(b, { &ctx })) == 0);
+        }
+
+        setenv("RADIANCE_NEMO_WHT6_WRES_FUSE", "0", 1);
+        WideWrite ww_off{};
+        assert(ww_off.declare(&b, nm, g, wc, 1, "blk.1.w", ws, u, 0, S, true, &nr, false) == RAD_OK);
+        assert(ww_off.op_ar_write_read_wht6_pf == 0 && ww_off.op_ar_fallback != 0);
+        unsetenv("RADIANCE_NEMO_WHT6_WRES_FUSE");
+    }
+    std::printf("  -> WideWrite prefill fusions (exact ARC2 + wht6 1/2/out fused + fallback) + lint_step OK\n");
 }
 
 void test_sdsa_mtp_pruning_and_l3_slicing() {
@@ -810,16 +895,75 @@ void test_sdsa_mtp_pruning_and_l3_slicing() {
         mtp.step_join_pruned(&c, &batch);
         mtp.step_head(&c, &batch);
         bool saw_attn8 = false;
+        int dense_prep_cnt = 0, kv_store_cnt = 0, idx_store_cnt = 0, dense_slots_cnt = 0;
         for (const auto& is : c.issues) {
-            if (b.op_of(is.op)->op == "mqa_attn_sparse") {
+            const std::string& on = b.op_of(is.op)->op;
+            if (on == "mqa_attn_sparse") {
                 saw_attn8 = true;
                 assert(is.n == 8);
             }
+            if (on == "sdsa_dense_prep") ++dense_prep_cnt;
+            if (on == "kv_store_fp8ds") ++kv_store_cnt;
+            if (on == "sdsa_idx_k_store_gate") ++idx_store_cnt;
+            if (on == "sdsa_dense_slots") ++dense_slots_cnt;
         }
         assert(saw_attn8);
+        if (pitch == 64) {
+            assert(dense_prep_cnt == 1 && kv_store_cnt == 0 && idx_store_cnt == 0 &&
+                   dense_slots_cnt == 1);
+        } else {
+            assert(dense_prep_cnt == 0 && kv_store_cnt == 1 && idx_store_cnt == 1);
+        }
         assert(report_lint(lint_step(b, { &c })) == 0);
     }
-    std::printf("  -> Sdsa MTP history pruning (kv_only/tail1/pruned) + 64 MiB L3 slicing + lint_step OK\n");
+
+    /* 5) step_history_tail1 dense <= 2048 (T=8, pitch=64): fuses into 1 sdsa_dense_prep launch
+     * and feeds row T-1 of slots/length into attention. */
+    {
+        std::vector<RadKVGroupBatch> kvb;
+        mk_kv_batches(64, kvb);
+        int32_t cu1_t[2] = { 0, 8 };
+        int32_t out_id_t[1] = { 7 };
+        RadBatch batch{};
+        batch.n_tok = 8;
+        batch.n_seq = 1;
+        batch.draft_pass = -1;
+        batch.n_out = 1;
+        batch.out_ids = out_id_t;
+        batch.n_draft_out = 1;
+        batch.draft_out_ids = out_id_t;
+        batch.seq_ids = seq_ids8;
+        batch.token_ids = tok_ids.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu1_t;
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+
+        RadCtx c{ &b, &batch };
+        mtp.step_inputs(&c, &batch);
+        sdsa.step_history_tail1(&c, &batch);
+        mtp.step_join_pruned(&c, &batch);
+        mtp.step_head(&c, &batch);
+        int dense_prep_cnt = 0, kv_store_cnt = 0, idx_store_cnt = 0, dense_slots_cnt = 0;
+        bool saw_attn1 = false;
+        for (const auto& is : c.issues) {
+            const std::string& on = b.op_of(is.op)->op;
+            if (on == "sdsa_dense_prep") ++dense_prep_cnt;
+            if (on == "kv_store_fp8ds") ++kv_store_cnt;
+            if (on == "sdsa_idx_k_store_gate") ++idx_store_cnt;
+            if (on == "sdsa_dense_slots") ++dense_slots_cnt;
+            if (on == "mqa_attn_sparse") {
+                saw_attn1 = true;
+                assert(is.n == 1);
+                assert(is.opd[2].offset == 7 * Sdsa::kTopk && is.opd[2].rows == 1);
+                assert(is.opd[3].offset == 7 && is.opd[3].rows == 1);
+            }
+        }
+        assert(saw_attn1 && dense_prep_cnt == 1 && kv_store_cnt == 0 &&
+               idx_store_cnt == 0 && dense_slots_cnt == 0);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+    std::printf("  -> Sdsa MTP history pruning (kv_only/tail1/pruned + dense_prep) + 64 MiB L3 slicing + lint_step OK\n");
 }
 
 void test_allg128_and_pack_ar3840() {
@@ -1090,8 +1234,194 @@ void test_sdsa_tp2_row_shard() {
             assert(saw_q && saw_a && saw_o);
             assert(report_lint(lint_step(b, { &c })) == 0);
         }
+
+        /* With row-sharding disabled, M=128 must use fused mqa_attn_sparse (o_q/o_scale),
+         * not unfused nemo_mqa_attn_sparse. */
+        if (rank == 0) {
+            setenv("RADIANCE_NEMO_SDSA_ROW_SHARD", "0", 1);
+            int32_t cu[2] = { 0, 128 };
+            RadBatch batch{};
+            batch.n_tok = 128;
+            batch.n_seq = 1;
+            batch.positions = pos.data();
+            batch.cu_seqlens = cu;
+            batch.kv = kvb;
+            batch.n_kv_groups = 2;
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            bool saw_pf_oq = false, saw_nemo_pf = false;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (is.op == sdsa.op_attn_pf_oq && ro->op == "mqa_attn_sparse") saw_pf_oq = true;
+                if (ro->op == "nemo_mqa_attn_sparse") saw_nemo_pf = true;
+            }
+            assert(saw_pf_oq && !saw_nemo_pf);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+            unsetenv("RADIANCE_NEMO_SDSA_ROW_SHARD");
+        }
     }
-    std::printf("  -> Sdsa TP2 query-row sharding (even 4096 + odd 513, rank 0/1) + lint_step OK\n");
+    std::printf("  -> Sdsa TP2 query-row sharding (even 4096 + odd 513, rank 0/1) + fused pf o_q + lint_step OK\n");
+}
+
+void test_prefill_overlap_gating() {
+    NemoChonkFfnShape s{};
+    s.embd = 3072;
+    s.dense_ff = 12288;
+    s.experts = 64;
+    s.top_k = 10;
+    s.latent = 768;
+    s.expert_ff = 512;
+    s.shared_ff = 4096;
+    s.route_scale = 2.0;
+    s.clamp = 16.0;
+    s.eps = 1e-5;
+
+    Geom g{};
+    g.n_embd = 3072;
+    g.max_tok = 1024;
+    g.max_seqs = 8;
+    g.world = 2;
+    g.rank = 0;
+    g.dtype = "bf16";
+    g.act_dtype = RAD_BF16;
+    g.eps = 1e-5;
+    g.i8_group = 128;
+    g.wire_exact = false;
+    g.wire_min_bytes = 36864;
+
+    NemoChonkMoe::Config cfg{};
+    cfg.combine = false;
+    cfg.rows = 1024;
+    assert(NemoChonkMoe::configure_tp(s, 2, 0, true, &cfg) == RAD_OK);
+
+    /* Default (RADIANCE_NEMO_PREFILL_OVERLAP unset/0): zero rad_buf_concurrent registrations. */
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    assert(!NemoChonkMoe::want_prefill_overlap());
+    {
+        RadBuilder b{};
+        Names nm{};
+        NemoChonkMoe::Wire w{};
+        assert(NemoChonkMoe::declare_wire(&b, nm, g, s, cfg, &w, false, 128, 128) == RAD_OK);
+        assert(b.concurrent.empty());
+    }
+
+    /* Opt-in (RADIANCE_NEMO_PREFILL_OVERLAP=1): lane-1 window + concurrent buffers + overlap at T > 64,
+     * single-lane decode at T <= 64. */
+    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+    assert(NemoChonkMoe::want_prefill_overlap());
+    {
+        RadBuilder b{};
+        const char* pre = "layers.4";
+        b.encs = {
+            { "blk.4.ffn_latent_in.weight", mk_iq8r(128) },
+            { "layers.4.routed_expert_down_proj.weight", mk_iq8r(128) },
+            { "blk.4.ffn_latent_out.weight", mk_iq8r(128) },
+            { "layers.4.routed_expert_up_proj.weight", mk_iq8r(128) },
+            { "blk.4.ffn_up_shexp.weight", mk_iq8r(128) },
+            { "blk.4.ffn_down_shexp.weight", mk_iq8r(128) },
+            { "layers.4.shared_experts.w1.weight", mk_iq8r(128) },
+            { "layers.4.shared_experts.w2.weight", mk_iq8r(128) },
+            { "blk.4.ffn_gate_inp.weight", mk_bf16() },
+            { "layers.4.router.weight", mk_bf16() },
+            { "blk.4.ffn_up_exps.weight", mk_mxfp4() },
+            { "blk.4.ffn_down_exps.weight", mk_mxfp4() },
+            { "layers.4.experts.", mk_mxfp4() },
+        };
+        WideResid::Config wc{};
+        wc.streams = 3;
+        wc.max_forget = 0.1;
+
+        Names nm{};
+        rad_buf S = decl_b(&b, "S", RAD_BF16, { 1024, 9216 }, RAD_BUF_PERSIST);
+        rad_buf rd = decl_b(&b, "rd", RAD_BF16, { 1024, 3072 });
+        rad_buf y = decl_b(&b, "y", RAD_BF16, { 1024, 3072 }, RAD_BUF_PERSIST);
+        ActQ act{}, route{};
+        act.x = decl_b(&b, "act_x", RAD_BF16, { 1024, 3072 }, RAD_BUF_PERSIST);
+        act.q8 = decl_b(&b, "act_q", RAD_I8, { 1024, 3072 }, RAD_BUF_PERSIST);
+        act.s8 = decl_b(&b, "act_s", RAD_F32, { 1024, 24 }, RAD_BUF_PERSIST);
+        act.g8 = 128; act.q8_fed = true; act.q8_rot = true;
+        route.x = decl_b(&b, "rt_x", RAD_BF16, { 1024, 3072 }, RAD_BUF_PERSIST);
+        route.q8 = decl_b(&b, "rt_q", RAD_I8, { 1024, 3072 }, RAD_BUF_PERSIST);
+        route.s8 = decl_b(&b, "rt_s", RAD_F32, { 1024, 24 }, RAD_BUF_PERSIST);
+        route.g8 = 128; route.q8_fed = true; route.q8_rot = true;
+
+        NemoChonkMoe::Wire w{};
+        w.shortcut = route;
+        w.in = act;
+        w.out = y;
+        assert(NemoChonkMoe::declare_wire(&b, nm, g, s, cfg, &w, false, 128, 128) == RAD_OK);
+        assert(!b.concurrent.empty());
+
+        WideRead ffn_rd{};
+        WideRead::Src rsrc{ "layers.4.ffn_connection.reader.read_logit", "layers.4.ffn_norm.weight" };
+        assert(ffn_rd.declare_weights(&b, nm, g, wc, 4, "blk.4.ffn_read", rsrc) == RAD_OK);
+
+        assert(rad_lane1_window_begin(&b) == RAD_OK);
+        NemoChonkMoe moe{};
+        moe.shared_own_reduce = false;
+        moe.fc2_own_reduce = false;
+        assert(moe.declare_pre_ar(&b, nm, g, 4, s, cfg, w, pre) == RAD_OK);
+
+        WideWrite mix_w{};
+        WideWrite::NextRead mix_nr{};
+        mix_nr.ports = 1;
+        mix_nr.r1 = ffn_rd.logit;
+        mix_nr.w1 = ffn_rd.gain;
+        mix_nr.out1 = act;
+        mix_nr.want_x1 = false;
+        WideWrite::Src wsrc{ "layers.4.attn.writer.write_logit", "layers.4.attn.writer.discount.retention_logit" };
+        assert(mix_w.declare(&b, nm, g, wc, 4, "blk.4.attn_write", wsrc, y, 0, S, true, &mix_nr) == RAD_OK);
+        assert(ffn_rd.declare(&b, nm, g, wc, 4, "blk.4.ffn_read", rsrc, S, rd, act, false, true) == RAD_OK);
+        assert(moe.declare_post_ar(&b, nm, pre, nullptr) == RAD_OK);
+        assert(moe.can_overlap());
+
+        WideWrite ffn_w{};
+        WideWrite::Src fwsrc{ "layers.4.ffn.writer.write_logit", "layers.4.ffn.writer.discount.retention_logit" };
+        assert(ffn_w.declare(&b, nm, g, wc, 4, "blk.4.ffn_write", fwsrc, w.sout, y, S, true, nullptr, true) == RAD_OK);
+        assert(rad_lane1_window_end(&b) == RAD_OK);
+
+        const rad_buf cbufs[] = {
+            S, y, rd, act.x, act.q8, act.s8, w.lat.x, w.ln.x, w.ln.q8, w.ln.s8,
+        };
+        for (rad_buf cb : cbufs)
+            if (cb) assert(rad_buf_concurrent(&b, cb) == RAD_OK);
+
+        int32_t cu[2] = { 0, 1024 };
+        RadBatch batch{};
+        batch.n_tok = 1024;
+        batch.n_seq = 1;
+        batch.cu_seqlens = cu;
+        RadCtx c{ &b, &batch };
+        assert(rad_lane_join(&c, 0, 1) == RAD_OK && rad_lane(&c, 1) == RAD_OK);
+        mix_w.step(&c, 1024);
+        assert(rad_lane(&c, 0) == RAD_OK);
+        moe.step_pre_ar(&c, &batch);
+        assert(rad_lane_join(&c, 1, 0) == RAD_OK);
+        assert(rad_lane_join(&c, 0, 1) == RAD_OK && rad_lane(&c, 1) == RAD_OK);
+        moe.step_routed_ar_norm(&c, 1024);
+        assert(rad_lane(&c, 0) == RAD_OK);
+        moe.step_shared(&c, 1024);
+        assert(rad_lane_join(&c, 1, 0) == RAD_OK);
+        moe.step_routed_finish(&c, 1024);
+        ffn_w.step(&c, 1024);
+
+        bool saw_lane1_mix = false, saw_lane1_ln = false, saw_lane0_sh = false;
+        for (const auto& is : c.issues) {
+            const std::string& on = b.op_of(is.op)->op;
+            if (is.lane == 1 && (on == "ar_wres_write_read_wht6_had_quant_i8g" ||
+                                 on == "wres_write_read_norm_had_quant_i8g"))
+                saw_lane1_mix = true;
+            if (is.lane == 1 && is.op == moe.ln_nq.op_arn6)
+                saw_lane1_ln = true;
+            if (is.lane == 0 && on == "gemm_nt_q")
+                saw_lane0_sh = true;
+        }
+        assert(saw_lane1_mix && saw_lane1_ln && saw_lane0_sh);
+        assert(c.joins.size() == 4);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    std::printf("  -> prefill overlap gating (default=0 zero concurrent; =1 dual-lane window + lint_step) OK\n");
 }
 
 }  // namespace
@@ -1108,6 +1438,7 @@ int main() {
     test_sdsa_mtp_pruning_and_l3_slicing();
     test_allg128_and_pack_ar3840();
     test_sdsa_tp2_row_shard();
+    test_prefill_overlap_gating();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
