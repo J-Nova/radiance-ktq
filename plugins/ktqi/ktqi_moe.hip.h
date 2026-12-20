@@ -76,7 +76,6 @@ static KtqiSlotTable<KTQI_MOE_SSUH_SLOTS, 2048, 1024> g_moe_ssuh_tab;
 static std::mutex g_moe_ssuh_host_mu;
 static std::atomic<unsigned*> g_moe_ssuh_dev_base[64]{};
 static std::atomic<unsigned*> g_moe_ssuh_host_cpu[64]{};
-static std::atomic<unsigned*> g_moe_ssuh_host_gpu[64]{};
 static bool g_moe_ssuh_host_failed[64]{};
 
 static void ktqi_moe_ssuh_ensure_host(int dev) {
@@ -106,14 +105,12 @@ static void ktqi_moe_ssuh_ensure_host(int dev) {
     g_moe_ssuh_host_failed[dev] = true;
     return;
   }
-  g_moe_ssuh_host_gpu[dev].store(hgpu, std::memory_order_relaxed);
   g_moe_ssuh_host_cpu[dev].store((unsigned*)hptr, std::memory_order_release);
 }
 
 extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key,
-                                                   unsigned** out_host, unsigned** out_host_dev) {
+                                                   unsigned** out_host) {
   if (out_host) *out_host = nullptr;
-  if (out_host_dev) *out_host_dev = nullptr;
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return nullptr;
   unsigned* const dev_sf = g_moe_ssuh_tab.lookup_or_alloc(dev, stream, key, 8, [dev]() -> unsigned* {
@@ -127,17 +124,14 @@ extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key
     return db;
   });
   if (!dev_sf) return nullptr;
-  if (out_host || out_host_dev) {
+  if (out_host) {
     ktqi_moe_ssuh_ensure_host(dev);
     unsigned* const db = g_moe_ssuh_dev_base[dev].load(std::memory_order_acquire);
     unsigned* const hcpu = g_moe_ssuh_host_cpu[dev].load(std::memory_order_acquire);
-    unsigned* const hgpu = g_moe_ssuh_host_gpu[dev].load(std::memory_order_relaxed);
-    if (db && hcpu && hgpu) {
+    if (db && hcpu) {
       const ptrdiff_t diff = dev_sf - db;
-      if (diff >= 0 && (size_t)diff < (size_t)KTQI_MOE_SSUH_SLOTS * 8u && ((size_t)diff & 7u) == 0u) {
-        if (out_host) *out_host = hcpu + diff;
-        if (out_host_dev) *out_host_dev = hgpu + diff;
-      }
+      if (diff >= 0 && (size_t)diff < (size_t)KTQI_MOE_SSUH_SLOTS * 8u && ((size_t)diff & 7u) == 0u)
+        *out_host = hcpu + diff;
     }
   }
   return dev_sf;
@@ -155,7 +149,7 @@ extern "C" void ktqi_moe_ssuh_freed(const void* base, int64_t bytes) {
 
 #else
 extern "C" unsigned* ktqi_moe_ssuh_slot_for_shared(void* stream, const void* key,
-                                                   unsigned** out_host, unsigned** out_host_dev);
+                                                   unsigned** out_host);
 #endif
 
 static __host__ __device__ __forceinline__ void ktqi_moe_ssuh_sigs(
@@ -808,7 +802,7 @@ __global__ void __launch_bounds__(256) ktqi_moe_prep_kernel(KtqiMoe q) {
   if constexpr (CH::on) r4d_chain_done();
 }
 #else
-extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream, unsigned* ssuh_host_dev);
+extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream);
 #endif
 
 #ifdef KTQI_MOE_SHARED_IMPL
@@ -839,8 +833,7 @@ static const void* moe_prep_pick(bool gate_up, bool up, bool rot, bool can_dot, 
   return moe_prep_fn<true, DIRECT, false, false>(gate_up, up, chain);
 }
 
-extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream, unsigned* ssuh_host_dev) {
-  (void)ssuh_host_dev;
+extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream) {
   const Ktqr4dGemm& g = a->q.g;
   const bool gate_up = a->gate_up != 0, up = a->up != 0, decode = a->rw == 16, rot = a->rot != 0;
   const bool can_dot = a->moe_mode == KTQI_MOE_MODE_AUTO || a->moe_mode == KTQI_MOE_MODE_DOT;
@@ -2546,9 +2539,9 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   KtqiMoe q = *a;
   unsigned* ssuh_host = nullptr;
   if (is_i8 && !decode && (gate_up || up) && ktqi_moe_shared_suh(&q))
-    q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, g.cls[0].suh, &ssuh_host, nullptr);
+    q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, g.cls[0].suh, &ssuh_host);
   const int hst = ktqi_moe_ssuh_flag(&q) ? ktqi_moe_ssuh_host_query(ssuh_host, q) : 0;
-  const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream, nullptr);
+  const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream);
   if (prc != RAD_OK) return prc;
   const int ncb = g.y_cols / 128;
   const int nkb = min_cols / 128;

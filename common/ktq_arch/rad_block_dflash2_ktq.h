@@ -130,8 +130,7 @@ using namespace rad::arch;
 /* Stock gemm_nt_q_multi (M <= 16, plain rotated i8a8h, group 128) toggle: enabled by default;
  * KTQ_FUSE_MULTI_GEMM=0 disables it cleanly for A/B testing. */
 inline bool dflash_fuse_multi_gemm_on() {
-    const char* v = std::getenv("KTQ_FUSE_MULTI_GEMM");
-    return !(v && v[0] == '0' && v[1] == '\0');
+    return ktq_fuse_multi_gemm_on();
 }
 
 /* Row-sharding rotated int8 (i8a8h / IQ8R) dflash.fc.weight across TP ranks + all_gather:
