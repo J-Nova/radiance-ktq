@@ -11,6 +11,9 @@
  *      lm_head ONCE for all M <= 64 rows (2x less HBM traffic at M=16, 3x less at M=17 tree
  *      verify vs stock 8-row logits_gemm_bf16) and eliminates the [M, n_vocab] f32 softcap
  *      round-trip completely.
+ *   3. muse_logit_rerank_bf16 (stock op `logit_rerank`, plain BF16 head, R <= 32):
+ *      Chained vectorized BF16 dot + exact 64-bit bitonic re-sort (ties to lower global id),
+ *      closing the unchained libgeneric logit_rerank_bf16 drain on BF16-head DFlash-2 steps.
  */
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -283,6 +286,157 @@ __global__ __launch_bounds__(kTailThr) void muse_logits_gemm_softcap_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
+/* ====================================================================== muse_logit_rerank_bf16 */
+
+constexpr int      kRerankMaxR      = 32;
+constexpr uint32_t kRerankMaxWpb    = 16u;
+constexpr uint32_t kRerankChainMaxB = 48u;  /* 48 * 8 = 384 waves <= chain_room() */
+
+__device__ __forceinline__ unsigned long long rr_key_f32(float v, unsigned idx) {
+    unsigned u = __float_as_uint(v);
+    u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - idx);
+}
+
+__device__ __forceinline__ float rr_val_f32(unsigned long long k) {
+    unsigned u = (unsigned)(k >> 32);
+    u = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ int rr_idx(unsigned long long k) {
+    return (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFull));
+}
+
+template <int D>
+__device__ __forceinline__ unsigned long long rr_xor_u64(unsigned long long v) {
+    const uint32_t lo = r4d_xor_lane_u32<D>((uint32_t)v);
+    const uint32_t hi = r4d_xor_lane_u32<D>((uint32_t)(v >> 32));
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+
+template <int D>
+__device__ __forceinline__ unsigned long long rr_bitonic_step(unsigned long long v, bool asc,
+                                                              int lane) {
+    const unsigned long long p = rr_xor_u64<D>(v);
+    const bool keep_hi = ((lane & D) != 0) == asc;
+    return ((p > v) == keep_hi) ? p : v;
+}
+
+__device__ __forceinline__ unsigned long long rr_bitonic_sort16(unsigned long long v, bool asc,
+                                                                int lane) {
+    v = rr_bitonic_step<1>(v, (lane & 2) != 0, lane);
+    const bool d4 = (lane & 4) != 0;
+    v = rr_bitonic_step<2>(v, d4, lane);
+    v = rr_bitonic_step<1>(v, d4, lane);
+    const bool d8 = (lane & 8) != 0;
+    v = rr_bitonic_step<4>(v, d8, lane);
+    v = rr_bitonic_step<2>(v, d8, lane);
+    v = rr_bitonic_step<1>(v, d8, lane);
+    v = rr_bitonic_step<8>(v, asc, lane);
+    v = rr_bitonic_step<4>(v, asc, lane);
+    v = rr_bitonic_step<2>(v, asc, lane);
+    v = rr_bitonic_step<1>(v, asc, lane);
+    return v;
+}
+
+__device__ __forceinline__ unsigned long long rr_bitonic_sort32(unsigned long long v, bool asc,
+                                                                int lane) {
+    v = rr_bitonic_sort16(v, (lane & 16) != 0, lane);
+    v = rr_bitonic_step<16>(v, asc, lane);
+    v = rr_bitonic_step<8>(v, asc, lane);
+    v = rr_bitonic_step<4>(v, asc, lane);
+    v = rr_bitonic_step<2>(v, asc, lane);
+    v = rr_bitonic_step<1>(v, asc, lane);
+    return v;
+}
+
+template <bool VEC8>
+__device__ __forceinline__ void logit_rerank_bf16_body(
+    const uint16_t* __restrict__ X, const int* __restrict__ IN, const uint16_t* __restrict__ W,
+    int* __restrict__ OI, float* __restrict__ OV, float* __restrict__ OP,
+    int M, int R, long K, long voff, long nv) {
+    __shared__ float s_sc[kRerankMaxR];
+    __shared__ int   s_id[kRerankMaxR];
+    __shared__ int   s_in[kRerankMaxR];
+
+    const int lane = (int)(threadIdx.x & 31u);
+    const int wv   = (int)(threadIdx.x >> 5);
+    const int wpb  = (int)(blockDim.x >> 5);
+
+    for (int m = (int)blockIdx.x; m < M; m += (int)gridDim.x) {
+        const uint16_t* const xr = X + (size_t)m * (size_t)K;
+
+        /* Stage IN into LDS via lane-indexed vector load so IN and OI may safely alias. */
+        if (wv == 0 && lane < R) s_in[lane] = IN[(size_t)m * (size_t)R + (size_t)lane];
+        lds_barrier();
+
+        for (int r = wv; r < R; r += wpb) {
+            const int  gid = s_in[r];
+            const long loc = (long)gid - voff;
+            const bool own = gid >= 0 && loc >= 0 && loc < nv;
+            float acc = 0.0f;
+            if (own) {
+                const uint16_t* const wr = W + (size_t)loc * (size_t)K;
+                if constexpr (VEC8) {
+                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                    for (long k = 8L * lane; k < K; k += 256L) {
+                        const uint4 wv4 = *reinterpret_cast<const uint4*>(wr + k);
+                        const uint4 xv4 = *reinterpret_cast<const uint4*>(xr + k);
+                        p0 = fmaf(bf16w_lo(wv4.x), bf16w_lo(xv4.x), p0);
+                        p1 = fmaf(bf16w_hi(wv4.x), bf16w_hi(xv4.x), p1);
+                        p2 = fmaf(bf16w_lo(wv4.y), bf16w_lo(xv4.y), p2);
+                        p3 = fmaf(bf16w_hi(wv4.y), bf16w_hi(xv4.y), p3);
+                        p0 = fmaf(bf16w_lo(wv4.z), bf16w_lo(xv4.z), p0);
+                        p1 = fmaf(bf16w_hi(wv4.z), bf16w_hi(xv4.z), p1);
+                        p2 = fmaf(bf16w_lo(wv4.w), bf16w_lo(xv4.w), p2);
+                        p3 = fmaf(bf16w_hi(wv4.w), bf16w_hi(xv4.w), p3);
+                    }
+                    acc = r4d_wave_sum((p0 + p1) + (p2 + p3));
+                } else {
+                    for (long k = lane; k < K; k += 32L)
+                        acc = fmaf(bf16_to_f32(wr[k]), bf16_to_f32(xr[k]), acc);
+                    acc = r4d_wave_sum(acc);
+                }
+            }
+            if (lane == 0) {
+                s_sc[r] = own ? acc : -__builtin_inff();
+                s_id[r] = own ? gid : -1;
+            }
+        }
+        lds_barrier();
+
+        if (wv == 0) {
+            unsigned long long key = (lane < R && s_id[lane] >= 0)
+                ? rr_key_f32(s_sc[lane], (unsigned)s_id[lane]) : 0ull;
+            key = (R <= 16) ? rr_bitonic_sort16(key, false, lane)
+                            : rr_bitonic_sort32(key, false, lane);
+            if (lane < R) {
+                const float v = key ? rr_val_f32(key) : -__builtin_inff();
+                const int   i = key ? rr_idx(key) : -1;
+                OV[(size_t)m * (size_t)R + (size_t)lane] = v;
+                OI[(size_t)m * (size_t)R + (size_t)lane] = i;
+                if (OP) {
+                    float* const p = OP + ((size_t)m * (size_t)R + (size_t)lane) * 2u;
+                    __builtin_memcpy(p, &i, sizeof i);
+                    p[1] = v;
+                }
+            }
+        }
+        if (m + (int)gridDim.x < M) lds_barrier();
+    }
+}
+
+template <bool VEC8, class CH>
+__global__ __launch_bounds__(32 * kRerankMaxWpb) void muse_logit_rerank_bf16_kernel(
+    const uint16_t* __restrict__ X, const int* __restrict__ IN, const uint16_t* __restrict__ W,
+    int* __restrict__ OI, float* __restrict__ OV, float* __restrict__ OP,
+    int M, int R, long K, long voff, long nv) {
+    if constexpr (CH::on) r4d_chain_wait_vec();
+    logit_rerank_bf16_body<VEC8>(X, IN, W, OI, OV, OP, M, R, K, voff, nv);
+    if constexpr (CH::on) r4d_chain_done();
+}
+
 }  /* namespace muse_tail */
 
 extern "C" int r4d_rad_muse_logit_softcap(const RadArgs* a, RadStream stream) {
@@ -396,4 +550,54 @@ extern "C" int r4d_rad_muse_logits_gemm_softcap(const RadArgs* a, RadStream stre
     }
 #undef DISPATCH_LG
 #undef EMIT_LG
+}
+
+extern "C" int r4d_rad_muse_logit_rerank_bf16(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* tx  = r4d_opt(a, 0);
+    const RadTensor* tw  = r4d_opt(a, 1);
+    const RadTensor* tin = r4d_opt(a, 2);
+    const RadTensor* toi = r4d_opt(a, 3);
+    const RadTensor* tov = r4d_opt(a, 4);
+    const RadTensor* top = (a->n_t > 5) ? r4d_opt(a, 5) : nullptr;
+    if (!tx || !tw || !tin || !toi || !tov ||
+        !tx->data || !tw->data || !tin->data || !toi->data || !tov->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (tx->dtype != RAD_BF16 || tw->dtype != RAD_BF16 ||
+        tin->dtype != RAD_I32 || toi->dtype != RAD_I32 || tov->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (top && top->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(tx) || !r4d_contig(tw) || !r4d_contig(tin) ||
+        !r4d_contig(toi) || !r4d_contig(tov) || (top && !r4d_contig(top)))
+        return R4D_NO(RAD_E_STRIDE);
+
+    const long long K    = r4d_geti_or(a, "n_embd", 0);
+    const long long NV   = r4d_geti_or(a, "n_vocab", 0);
+    const long long R    = r4d_geti_or(a, "R", 0);
+    const long long voff = r4d_geti_or(a, "vocab_off", 0);
+    if (K < 1 || NV < 1 || R < 1 || R > muse_tail::kRerankMaxR) return R4D_NO(RAD_E_SHAPE);
+    const long long M = (tx->rank >= 1) ? tx->shape[0] : r4d_geti_or(a, "M", 0);
+    if (M < 1 || M > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
+    if (r4d_numel(tx) < M * K || r4d_numel(tw) < NV * K ||
+        r4d_numel(tin) < M * R || r4d_numel(toi) < M * R || r4d_numel(tov) < M * R)
+        return R4D_NO(RAD_E_SHAPE);
+    if (top && r4d_numel(top) < M * R * 2LL) return R4D_NO(RAD_E_SHAPE);
+
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool vec8  = ((K & 7LL) == 0LL) &&
+                       rad_ptr_aligned(tx->data, 16) && rad_ptr_aligned(tw->data, 16);
+    const uint32_t wpb  = (R <= 8 || (chain && M > 20)) ? 8u : muse_tail::kRerankMaxWpb;
+    uint32_t       nblk = (uint32_t)M;
+    if (chain && nblk > muse_tail::kRerankChainMaxB) nblk = muse_tail::kRerankChainMaxB;
+
+#define EMIT_RR(V8_, CH_)                                                                      \
+    R4D_EMIT(stream, (muse_tail::muse_logit_rerank_bf16_kernel<V8_, CH_>),                     \
+             dim3(nblk), dim3(32u * wpb), 0,                                                   \
+             (const uint16_t*)tx->data, (const int*)tin->data, (const uint16_t*)tw->data,      \
+             (int*)toi->data, (float*)tov->data, top ? (float*)top->data : nullptr,            \
+             (int)M, (int)R, (long)K, (long)voff, (long)NV)
+
+    if (vec8) return chain ? EMIT_RR(true, r4dchain)  : EMIT_RR(true, R4dUnchained);
+    return           chain ? EMIT_RR(false, r4dchain) : EMIT_RR(false, R4dUnchained);
+#undef EMIT_RR
 }

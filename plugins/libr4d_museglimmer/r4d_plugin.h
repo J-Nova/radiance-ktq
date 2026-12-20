@@ -50,6 +50,7 @@ int r4d_rad_muse_attn_paged_gqa4w_bf16(const RadArgs* a, RadStream s);
 int r4d_rad_muse_attn_paged_gqa4w_i8(const RadArgs* a, RadStream s);
 int r4d_rad_muse_logit_softcap(const RadArgs* a, RadStream s);
 int r4d_rad_muse_logits_gemm_softcap(const RadArgs* a, RadStream s);
+int r4d_rad_muse_logit_rerank_bf16(const RadArgs* a, RadStream s);
 
 int  r4d_rad_muse_ar_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
 int  r4d_rad_muse_ar_host_init(const RadParam* p, int n_p, int rank, int world_size, void** out_inst);
@@ -71,6 +72,10 @@ int r4d_shape_muse_ar_post_norm_add(const RadParam* p, int n_p, int operand, Rad
 int r4d_shape_muse_ar_sandwich_norm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_logit_softcap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r4d_shape_muse_logits_gemm_softcap(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_muse_logit_rerank_bf16(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_layout_muse_logit_rerank_bf16(const RadParam* p, int n_p, int operand,
+                                      const RadEncoding* enc, const int* sel,
+                                      const RadTensor* planes, int n_sel, RadLayout* out);
 
 #ifdef __cplusplus
 }  /* extern "C" */

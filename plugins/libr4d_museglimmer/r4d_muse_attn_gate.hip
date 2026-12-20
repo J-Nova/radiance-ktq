@@ -52,13 +52,12 @@ constexpr int kPartBudget  = 192;
 constexpr int kTinfoMax    = 128;
 constexpr int kMaxSplit    = 64;
 
-/* WMMA fast-path geometry (GQA=16, head_dim=128, block_size=16, NS=1 slice):
- *   - 1 wave owns 16 query rows (= 1 query position x 16 GQA heads) across all 128 dims
- *   - 8 waves (256 threads) own kWR=128 rows (= kWBQ=8 query positions), 4x fewer KV HBM reads
+/* WMMA fast-path geometry (GQA in {16, 8}, head_dim=128, block_size=16, NS=1 slice):
+ *   - 1 wave owns 16 query rows (= 1 pos x 16 heads at GQA=16, or 2 pos x 8 heads at GQA=8)
+ *   - 8 waves (256 threads) own kWR=128 rows (= 8 pos at GQA=16, 16 pos at GQA=8 -> 4x less KV I/O)
  *   - Static LDS = 4352 (s_k) + 6144 (s_vt) + 64 (s_sc) + 296 (meta/tpar) = 10.6 KiB <= 16 KiB
  *   - kWPartBudget = 48 blocks (<= 384 waves, chain_room()-legal) matches kPartBudget * kR rows! */
 constexpr int kWR          = 128;
-constexpr int kWBQ         = kWR / 16;     /* 8 query positions per WG */
 constexpr int kWBK         = 16;           /* 1 paged block of 16 keys per tile */
 constexpr int kWKS         = kHD * 2 + 16; /* 272 bytes per key row in s_k (16B aligned) */
 constexpr int kWVS         = 48;           /* 48 bytes per dim row in s_vt (16 keys f16 + pad) */
@@ -513,10 +512,11 @@ __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
     }
 }
 
-/* ---- Chained split-KV WMMA fast path (GQA=16, head_dim=128, block_size=16, NS=1) ---- */
-template <int KV8, bool TREE, bool GATED>
+/* ---- Chained split-KV WMMA fast path (GQA in {16, 8}, head_dim=128, block_size=16, NS=1) ---- */
+template <int GQA, int KV8, bool TREE, bool GATED>
 __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
-    constexpr int GQA  = 16;
+    static_assert(GQA == 16 || GQA == 8, "WMMA path supports GQA 16 and 8");
+    constexpr int kWBQ = kWR / GQA;                     /* 8 (GQA=16) or 16 (GQA=8) positions/WG */
     constexpr int ESZ  = KV8 ? 1 : 2;
     constexpr int SLOT = 2 * kHD * ESZ + (KV8 ? 4 : 0); /* 512 (bf16) or 260 (i8) */
     constexpr int CW   = 16 / ESZ;                      /* 8 (bf16) or 16 (i8) elems per 16B load */
@@ -586,13 +586,13 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
     const float vds    = A.vdes ? A.vdes[(long long)s * A.kv_heads + kh] : 1.0f;
     const float sscale = A.qscale * kds;
 
-    /* Wave owns 1 query position (p = wave) across all 16 GQA heads (g = n = lane & 15).
-     * All position/mask metadata (rval, pos, tr, tm, wq) is wave-uniform. */
+    /* Wave owns 16 query rows: 1 position x 16 heads (GQA=16) or 2 positions x 8 heads (GQA=8).
+     * Lane n (0..15) and lane n+16 share identical (r, p, g), so r4d_xor_lane<16> stays exact. */
     const int  n    = lane & 15;
     const int  h    = lane >> 4;
-    const int  p    = wave;
-    const int  g    = n;
-    const int  r    = wave * GQA + g;
+    const int  r    = wave * 16 + n;
+    const int  p    = r / GQA;
+    const int  g    = r - p * GQA;
     const bool rval = p < npos;
     const int  pos  = qbase + p;
 
@@ -616,6 +616,21 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
                 tm = mk;
                 wq = tbase + dep;
             }
+        }
+    }
+
+    /* Wave-uniform bounds across all query positions owned by this wave. */
+    const int  p_wave_lo = (GQA == 16) ? wave : (2 * wave);
+    const int  p_wave_hi = (GQA == 16) ? wave : imin(npos - 1, 2 * wave + 1);
+    const bool wave_any  = p_wave_lo < npos;
+    int        wq_min    = qbase + p_wave_lo;
+    if constexpr (TREE) {
+        if constexpr (GQA == 16) {
+            wq_min = wq;
+        } else {
+            const int wq_lane = rval ? wq : 0x7fffffff;
+            const int wq_peer = (int)r4d_xor_lane_u32<8>((uint32_t)wq_lane);
+            wq_min = imin(wq_lane, wq_peer);
         }
     }
 
@@ -740,9 +755,9 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
         if (kt + 1 < kt_hi) fetch(kt + 1);
 
         /* Wave-uniform empty/masked tile skip (all 32 lanes take the same branch). */
-        if (!rval || !tok) continue;
-        if (causal && k0 > pos) continue;
-        if (window > 0 && wq - (k0 + kWBK - 1) >= window) continue;
+        if (!wave_any || !tok) continue;
+        if (causal && k0 > qbase + p_wave_hi) continue;
+        if (window > 0 && wq_min - (k0 + kWBK - 1) >= window) continue;
 
         /* S^T = K * Q^T via v_wmma_f32_16x16x16_bf16 (NS=1: complete 128-dim dot in 8 WMMAs). */
         muse_v8f sacc;
@@ -771,7 +786,7 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
         const bool win_ok   = (window <= 0) ||
                               ((wq - k0 < window) && (causal || (k0 + kWBK - 1) - wq < window));
         const bool tree_ok  = !TREE || !tr || (k0 + kWBK - 1 < tbase);
-        const bool interior = win_ok && tree_ok && k0 >= lo && k0 + kWBK <= hi &&
+        const bool interior = rval && win_ok && tree_ok && k0 >= lo && k0 + kWBK <= hi &&
                               (!causal || k0 + kWBK - 1 <= pos);
         if (interior) {
 #pragma unroll
@@ -783,7 +798,7 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int kk = k0 + 8 * h + e;
-                bool vis = kk >= lo && kk < hi;
+                bool vis = rval && kk >= lo && kk < hi;
                 if (causal) vis = vis && kk <= pos;
                 if constexpr (TREE)
                     if (tr && vis && kk >= tbase) vis = ((tm >> (kk - tbase)) & 1ull) != 0;
@@ -795,13 +810,14 @@ __device__ __forceinline__ void attn_wmma_body(MuseAttnArgs A) {
         }
         mx = __builtin_fmaxf(mx, r4d_xor_lane<16>(mx));
         const float mn = __builtin_fmaxf(m, mx);
-        if (mn == -__builtin_inff()) continue;
-        const float corr = ex2(m - mn);
+        if (__builtin_amdgcn_ballot_w32(rval && mn != -__builtin_inff()) == 0) continue;
+        const bool  live = rval && (mn != -__builtin_inff());
+        const float corr = (live && m != -__builtin_inff()) ? ex2(m - mn) : 1.0f;
         float ps = 0.0f;
         muse_v8h pf;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const float pe = (sv[e] == -__builtin_inff()) ? 0.0f : ex2(sv[e] - mn);
+            const float pe = (!live || sv[e] == -__builtin_inff()) ? 0.0f : ex2(sv[e] - mn);
             pf[e] = (_Float16)pe;
             ps += (float)pf[e];
         }
@@ -984,14 +1000,14 @@ __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn(MuseAttnArgs A) {
     r4d_chain_done();
 }
 
-template <int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED>
 __global__ __launch_bounds__(kThreads) void muse_attn_wmma_kernel(MuseAttnArgs A) {
-    attn_wmma_body<KV8, TREE, GATED>(A);
+    attn_wmma_body<GQA, KV8, TREE, GATED>(A);
 }
-template <int KV8, bool TREE, bool GATED>
+template <int GQA, int KV8, bool TREE, bool GATED>
 __global__ __launch_bounds__(kThreads) void r4dchain_muse_attn_wmma(MuseAttnArgs A) {
     r4d_chain_wait();
-    attn_wmma_body<KV8, TREE, GATED>(A);
+    attn_wmma_body<GQA, KV8, TREE, GATED>(A);
     r4d_chain_done();
 }
 
@@ -1053,8 +1069,8 @@ static int env_attn_budget() {
 
 /* R4D_MUSE_ATTN_WMMA toggle (read per launch for clean live A/B and unit testing):
  *   0 / off / false : force scalar split-KV path
- *   2 / force       : force WMMA path whenever GQA=16 and 16B aligned
- *   1 / on / unset  : auto (default ON for GQA=16 when q_len >= 5 or full-layer ctx >= 2048) */
+ *   2 / force       : force WMMA path whenever GQA in {16, 8} and 16B aligned
+ *   1 / on / unset  : auto (default ON for GQA in {16, 8} when q_len >= 5 or full-layer ctx >= 2048) */
 static int env_attn_wmma() {
     const char* s = std::getenv("R4D_MUSE_ATTN_WMMA");
     if (!s || !*s) return 1;
@@ -1159,19 +1175,21 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         if (qmax_est <= 0 || qmax_est > rows) qmax_est = rows;
     }
 
-    const int wmma_mode = (GQA == 16) ? env_attn_wmma() : 0;
+    constexpr bool kWmmaCapable = (GQA == 16 || GQA == 8);
+    constexpr int  kWBQ_G       = kWmmaCapable ? (kWR / GQA) : 1;
+    const int wmma_mode = kWmmaCapable ? env_attn_wmma() : 0;
     const bool wmma_aligned =
         rad_ptr_aligned(q->data, 16) && rad_ptr_aligned(o->data, 16) &&
         ((q_rs | q_hs | o_rs | o_hs) & 7) == 0 &&
         (!GATED || (rad_ptr_aligned(gt->data, 16) && ((g_rs | g_hs) & 7) == 0));
-    const int64_t span_est = window > 0 ? window + kWBQ
+    const int64_t span_est = window > 0 ? window + kWBQ_G
                                         : r4d_geti_or(a, "max_ctx", max_blocks * 16);
     const bool use_wmma =
-        (GQA == 16) && wmma_aligned &&
+        kWmmaCapable && wmma_aligned &&
         ((wmma_mode == 2) ||
          (wmma_mode == 1 && (qmax_est >= 5 || (window == 0 && span_est >= 2048))));
 
-    const int bq_use = use_wmma ? kWBQ : BQ;
+    const int bq_use = use_wmma ? kWBQ_G : BQ;
     const int bk_use = use_wmma ? kWBK : kBK;
     const int part_cap = use_wmma ? kWPartBudget : kPartBudget;
 
@@ -1242,17 +1260,17 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     A.n_split    = (int)ns;
 
     const dim3 grid((uint32_t)nt, (uint32_t)kvh, (uint32_t)ns);
-    if constexpr (GQA == 16) {
+    if constexpr (GQA == 16 || GQA == 8) {
         if (use_wmma) {
             int rc = chain
-                ? R4D_EMIT(stream, (r4dchain_muse_attn_wmma<KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
-                : R4D_EMIT(stream, (muse_attn_wmma_kernel<KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
+                ? R4D_EMIT(stream, (r4dchain_muse_attn_wmma<GQA, KV8, TREE, GATED>), grid, dim3(kThreads), 0, A)
+                : R4D_EMIT(stream, (muse_attn_wmma_kernel<GQA, KV8, TREE, GATED>),   grid, dim3(kThreads), 0, A);
             if (rc != RAD_OK) return rc;
             if (ns > 1) {
                 const dim3 mgrid((uint32_t)nt, (uint32_t)kvh);
                 rc = chain
-                    ? R4D_EMIT(stream, (r4dchain_muse_merge<16, GATED, kWR>), mgrid, dim3(kThreads), 0, A)
-                    : R4D_EMIT(stream, (muse_merge_kernel<16, GATED, kWR>),   mgrid, dim3(kThreads), 0, A);
+                    ? R4D_EMIT(stream, (r4dchain_muse_merge<GQA, GATED, kWR>), mgrid, dim3(kThreads), 0, A)
+                    : R4D_EMIT(stream, (muse_merge_kernel<GQA, GATED, kWR>),   mgrid, dim3(kThreads), 0, A);
             }
             return rc;
         }

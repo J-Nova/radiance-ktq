@@ -13,8 +13,9 @@
  *   - muse_attn_paged_gate_tree: chained split-KV tree verify attention + fused sigmoid gate
  *   - attn_paged_qrow_tree:      chained split-KV tree verify attention (exact stock ABI 52 schema)
  *   - attn_paged:                chained windowed decode/verify for DFlash-2 gqa=4 (exact stock ABI 52 schema)
- *   - muse_ar_post_norm_add:     TP2 collective AR + post-norm + residual add (P2P + _host twin)
- *   - muse_ar_sandwich_norm:     TP2 collective AR + post-norm + add + pre-norm (P2P + _host twin)
+ *   - muse_ar_post_norm_add:     TP2/TP4 collective AR + post-norm + residual add (P2P + _host)
+ *   - muse_ar_sandwich_norm:     TP2/TP4 collective AR + post-norm + add + pre-norm (P2P + _host)
+ *   - logit_rerank:              chained BF16 DFlash-2 candidate rescoring (plain BF16 head only)
  */
 
 #include "r4d_plugin.h"
@@ -254,6 +255,24 @@ static const RadOperandSpec oMuseLogitsGemmSoftcap[] = {
     { "y", RAD_OPD_OUT,    0 },
 };
 
+/* Matches v2.11.0 abi/rad_op_schemas.h kRadSp_127 + kRadSo_141 verbatim. */
+static const RadParamSpec pLogitRerank[] = {
+    P_INT("M"),
+    P_INT("R"),
+    P_INT("n_vocab"),
+    P_INT("n_embd"),
+    P_INTO("vocab_off"),
+    P_STR("dtype"),
+};
+static const RadOperandSpec oLogitRerank[] = {
+    { "x",      RAD_OPD_IN,     0 },
+    { "head",   RAD_OPD_WEIGHT, 0 },
+    { "idx_in", RAD_OPD_IN,     0 },
+    { "idx",    RAD_OPD_OUT,    0 },
+    { "val",    RAD_OPD_OUT,    0 },
+    { "pairs",  RAD_OPD_OUT,    1 },
+};
+
 static const RadOpSchema kSchemas[] = {
     SCHEMA("muse_rope_table", pMuseRopeTable, oMuseRopeTable,
            "Precomputes [M, 128] f32 NeoX RoPE [cos_0..63, sin_0..63] per token row once per step "
@@ -281,11 +300,14 @@ static const RadOpSchema kSchemas[] = {
            "Paged attention over kv_cache[num_blocks, kv_heads, block_size, 2*head_dim] with "
            "f32 online softmax, causal and sliding-window masking."),
     SCHEMA("muse_ar_post_norm_add", pMuseArPostNormAdd, oMuseArPostNormAdd,
-           "Chained TP2 collective all-reduce (exact BF16 or WHT6 wire) fused with centered "
-           "post-RMSNorm(post_eps) + residual add into x."),
+           "Chained TP2/TP4 collective all-reduce fused with centered post-RMSNorm(post_eps) + "
+           "residual add into x."),
     SCHEMA("muse_ar_sandwich_norm", pMuseArSandwichNorm, oMuseArSandwichNorm,
-           "Chained TP2 collective all-reduce (exact BF16 or WHT6 wire) fused with centered "
-           "post-RMSNorm(post_eps) + residual add + next pre-RMSNorm(pre_eps) in one launch."),
+           "Chained TP2/TP4 collective all-reduce fused with centered post-RMSNorm(post_eps) + "
+           "residual add + next pre-RMSNorm(pre_eps) in one launch."),
+    SCHEMA("logit_rerank", pLogitRerank, oLogitRerank,
+           "Rescore R candidate ids per row against the full-precision head and re-sort on those "
+           "values, breaking ties on the lower global id."),
     SCHEMA("logit_softcap", pLogitSoftcap, oLogitSoftcap,
            "y = cap * tanh(x / cap); the final-logit softcap."),
     SCHEMA("muse_logits_gemm_softcap", pMuseLogitsGemmSoftcap, oMuseLogitsGemmSoftcap,
@@ -394,11 +416,20 @@ static const RadConstraint cMuseLogitsGemmSoftcapBf16[] = {
     C_IN("dtype", "bf16"),
 };
 
+static const RadConstraint cMuseLogitRerankBf16[] = {
+    C_GE("M", 1),
+    C_GE("R", 1),
+    C_LE("R", 32),
+    C_GE("n_vocab", 1),
+    C_GE("n_embd", 1),
+    C_IN("dtype", "bf16"),
+};
+
 static const RadConstraint cMuseArPostNormAdd[] = {
     C_EQ("world_size", 2),
     C_P2P,
     C_GE("M", 1),
-    C_LE("M", 64),
+    C_LE("M", 128),
     C_GE("n", 64),
     C_IN("dtype", "bf16"),
 };
@@ -407,7 +438,25 @@ static const RadConstraint cMuseArSandwichNorm[] = {
     C_EQ("world_size", 2),
     C_P2P,
     C_GE("M", 1),
-    C_LE("M", 64),
+    C_LE("M", 128),
+    C_GE("n", 64),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMuseArPostNormAdd4[] = {
+    C_EQ("world_size", 4),
+    C_P2P,
+    C_GE("M", 1),
+    C_LE("M", 128),
+    C_GE("n", 64),
+    C_IN("dtype", "bf16"),
+};
+
+static const RadConstraint cMuseArSandwichNorm4[] = {
+    C_EQ("world_size", 4),
+    C_P2P,
+    C_GE("M", 1),
+    C_LE("M", 128),
     C_GE("n", 64),
     C_IN("dtype", "bf16"),
 };
@@ -642,10 +691,20 @@ static const RadKernelInfo kKernels[] = {
       ROW(cMuseLogitsGemmSoftcapBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_logits_gemm_softcap, nullptr, nullptr, nullptr,
       r4d_shape_muse_logits_gemm_softcap, nullptr, nullptr, 0 },
-    /* 25..26: TP2 collective AR + sandwich norms (auto-paired with _host twins below) */
+    /* 25: Chained BF16 DFlash-2 candidate rescoring (strict plain-BF16 layout hook) */
+    { "muse_logit_rerank_bf16", "logit_rerank", "vocab",
+      "Chained vectorized BF16 logit_rerank (rescore top-R candidates against plain BF16 head)",
+      "M >= 1, R 1..32, n_vocab >= 1, n_embd >= 1, plain BF16 head",
+      "Closes the unchained libgeneric logit_rerank_bf16 drain on BF16-head DFlash-2 steps",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseLogitRerankBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_logit_rerank_bf16, nullptr,
+      r4d_layout_muse_logit_rerank_bf16, nullptr,
+      r4d_shape_muse_logit_rerank_bf16, nullptr, nullptr, 0 },
+    /* 26..29: TP2 and TP4 collective AR + sandwich norms (auto-paired with _host twins below) */
     { "muse_ar_post_norm_add_2rank_bf16", "muse_ar_post_norm_add", "ar",
       "Chained TP2 collective AR (exact/wht6) + centered post-RMSNorm + residual add",
-      "world_size=2, M 1..64, n >= 64 (n % 64 == 0), bf16",
+      "world_size=2, M 1..128, n >= 64 (n % 64 == 0), bf16",
       "Register-staged single-read peer AR + RTT x-prefetch + vectorized post-norm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArPostNormAdd), NOTUNE,
@@ -654,10 +713,28 @@ static const RadKernelInfo kKernels[] = {
       r4d_shape_muse_ar_post_norm_add, nullptr, nullptr, 0 },
     { "muse_ar_sandwich_norm_2rank_bf16", "muse_ar_sandwich_norm", "ar",
       "Chained TP2 collective AR (exact/wht6) + post-RMSNorm + add + next pre-RMSNorm",
-      "world_size=2, M 1..64, n >= 64 (n % 64 == 0), bf16",
+      "world_size=2, M 1..128, n >= 64 (n % 64 == 0), bf16",
       "Register-staged single-read peer AR + RTT x-prefetch + vectorized sandwich norm",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
       ROW(cMuseArSandwichNorm), NOTUNE,
+      r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
+      r4d_rad_muse_ar_sandwich_norm, nullptr, nullptr, nullptr,
+      r4d_shape_muse_ar_sandwich_norm, nullptr, nullptr, 0 },
+    { "muse_ar_post_norm_add_4rank_bf16", "muse_ar_post_norm_add", "ar",
+      "Chained TP4 collective AR (exact one-shot / two-shot) + post-RMSNorm + residual add",
+      "world_size=4, M 1..128, n >= 64 (n % 64 == 0), bf16",
+      "One-shot (M <= 4) / per-row two-shot 1.5x wire (M >= 5) + vectorized post-norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseArPostNormAdd4), NOTUNE,
+      r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
+      r4d_rad_muse_ar_post_norm_add, nullptr, nullptr, nullptr,
+      r4d_shape_muse_ar_post_norm_add, nullptr, nullptr, 0 },
+    { "muse_ar_sandwich_norm_4rank_bf16", "muse_ar_sandwich_norm", "ar",
+      "Chained TP4 collective AR (exact one-shot / two-shot) + post-RMSNorm + add + pre-RMSNorm",
+      "world_size=4, M 1..128, n >= 64 (n % 64 == 0), bf16",
+      "One-shot (M <= 4) / per-row two-shot 1.5x wire (M >= 5) + vectorized sandwich norm",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSEGLIMMER,
+      ROW(cMuseArSandwichNorm4), NOTUNE,
       r4d_rad_muse_ar_init, r4d_rad_muse_ar_fini,
       r4d_rad_muse_ar_sandwich_norm, nullptr, nullptr, nullptr,
       r4d_shape_muse_ar_sandwich_norm, nullptr, nullptr, 0 },
@@ -766,6 +843,8 @@ const std::vector<HostTwin>& host_twins() {
             h.computes = k.computes;
             if (h.computes.find("TP2 collective AR") != std::string::npos)
                 h.computes = replaced(h.computes, "TP2 collective AR", "TP2 host-mailbox AR");
+            else if (h.computes.find("TP4 collective AR") != std::string::npos)
+                h.computes = replaced(h.computes, "TP4 collective AR", "TP4 host-mailbox AR");
             else
                 h.computes += ", exchanged through a pinned host-memory mailbox";
             h.shape = std::string(k.shape) + ", no peer access needed";
