@@ -347,6 +347,10 @@ struct NemoChonkMoe {
         const char* e = std::getenv("RADIANCE_NEMO_SIDE_SHARED");
         return !(e && e[0] == '0' && !e[1]);
     }
+    static bool want_prefill_overlap() {
+        const char* e = std::getenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+        return e && e[0] == '1' && !e[1];
+    }
     static bool want_shard_fc2() {
         const char* e = std::getenv("RADIANCE_NEMO_SHARD_FC2");
         return !(e && e[0] == '0' && !e[1]);
@@ -498,8 +502,10 @@ struct NemoChonkMoe {
         if (!w->sup || !w->sff.x || !w->sout || !w->lat.x || !w->ln.x) return RAD_E_INVAL;
         RAD_ARCH_TRY(w->sff.declare_qs(b, nm, g, "mistrallarge5_moe.shared_ff", sff, 0,
                                        i8, !i8, g8));
-        if (want_side_shared()) {
-            /* Exclude shared-arm scratch from routed-arm buffer aliasing so SideOps can overlap. */
+        if (want_prefill_overlap() && g.world > 1) {
+            /* Exclude shared-arm scratch from routed-arm buffer aliasing so SideOps can overlap.
+             * Only register concurrent buffers when prefill overlap is enabled so default runs
+             * open zero lane-1 scratch regions or second AQL queues. */
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sup));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.x));
             if (w->sff.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q8));
@@ -666,7 +672,7 @@ struct NemoChonkMoe {
                                     ? kArAny : kArNone;
             RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, w.ln, s.latent, 0, 0, fuse_ar));
             /* SDK NormQuant skips wire=6 when n % 512 != 0 (s.latent == 768); probe wire=6 via
-             * RAD_OP_OPT so libr4d_nemochonk's n=768 wire=6 kernel activates automatically. */
+             * RAD_OP_OPT so stock libr4d's n=768 wire=6 kernel activates automatically. */
             if (fuse_ar == kArAny && !ln_nq.op_arn6 && gn.world == 2 && !gn.wire_exact &&
                 s.latent == 768 && w.ln.q8 && w.ln.s8 && w.ln.x) {
                 const rad_op h6 = RAD_OP_OPT(
@@ -814,10 +820,33 @@ struct NemoChonkMoe {
         ln_nq.step(c, T);
     }
 
+    bool can_overlap() const {
+        return g.world > 1 && moe.op_ar == 0 && !shared.op_ar && !op_add &&
+               (op_lat_ar != 0 || ln_nq.op_arn6 != 0 || ln_nq.op_arn != 0);
+    }
+
     void step_pre_ar(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
         step_fc1(c, batch, T);
         moe.step(c, batch, nullptr);
+    }
+
+    void step_routed_ar_norm(RadCtx* c, int64_t T) const {
+        if (op_lat_ar && !ln_takes_ar(T))
+            RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
+        step_ln_nq(c, T);
+    }
+
+    void step_shared(RadCtx* c, int64_t T) const {
+        shared.step(c, T);
+    }
+
+    void step_routed_finish(RadCtx* c, int64_t T) const {
+        fc2.step(c, w.ln, w.out, T);
+        if (op_fc2_ar) RAD_ISSUE_N(c, op_fc2_ar, T * s.embd, brows(w.out, T), RAD_NONE);
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),
+                        brow_slice(w.sout, 0, T, s.embd), brow_slice(w.out, 0, T, s.embd));
     }
 
     void step_post_ar(RadCtx* c, const RadBatch* batch) const {
@@ -896,7 +925,8 @@ private:
 
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         step_fc1(c, batch, T);
-        const bool use_side = want_side_shared() && T <= moe.c.rows;
+        const bool use_side = want_side_shared() && want_prefill_overlap() && g.world > 1 &&
+                              T <= moe.c.rows;
         SharedSide sd{ c, &shared, T, 0 };
         const SideOps so{ &SharedSide::thunk, &sd };
         const SideOps* sop = use_side ? &so : nullptr;

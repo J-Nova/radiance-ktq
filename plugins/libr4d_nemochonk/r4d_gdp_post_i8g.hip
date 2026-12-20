@@ -30,7 +30,11 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
     return bf16_to_f32(h);
 }
 __device__ __forceinline__ float silu_f32(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return x * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634074f));
+#else
     return x / (1.0f + expf(-x));
+#endif
 }
 
 template <int GROUP, class CH>
@@ -46,7 +50,7 @@ void gdp_post_had_quant_i8g_kernel(
     long z_ld, long c_ld, long q_ld, long s_ld, long x_ld,
     float eps)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     constexpr int kWaves = (GROUP == 256) ? 2 : 1;
     __shared__ float s_wmax[kWaves];

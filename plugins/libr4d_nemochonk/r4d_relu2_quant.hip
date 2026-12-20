@@ -30,8 +30,18 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
 __device__ __forceinline__ float rnd_bf16(float f) {
     return bf_f32(rne_bf16(f));
 }
+__device__ __forceinline__ float fast_tanh_pos(float x) {
+    if (x < 0.004f) return x;
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
+    return (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
+#else
+    return tanhf(x);
+#endif
+}
 __device__ __forceinline__ float relu2c_f32(float v, float limit, float inv_lim, int round_clamp) {
-    float t = limit * tanhf(inv_lim != 0.0f ? (v * inv_lim) : (v / limit));
+    if (v <= 0.0f) return 0.0f;
+    float t = limit * fast_tanh_pos(inv_lim != 0.0f ? (v * inv_lim) : (v / limit));
     if (round_clamp) t = rnd_bf16(t);
     if (!(t >= 0.0f) && !(t != t)) t = 0.0f;
     return t * t;
@@ -64,7 +74,7 @@ void relu2_clamped_had_quant_i8g_kernel(
     long x_ld, long q_ld, long s_ld, long xo_ld,
     float limit, float inv_lim, int round_clamp)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     const int lane = (int)(threadIdx.x & 31u);
     const int wave = (int)(threadIdx.x >> 5);
@@ -137,7 +147,7 @@ void relu2_clamped_quant_fp8_g32_kernel(
     long x_ld, long q_ld, long s_ld, long xo_ld,
     float limit, float inv_lim, int round_clamp)
 {
-    if constexpr (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
 
     long eff_rows = rows;
     if (live_ptr) {

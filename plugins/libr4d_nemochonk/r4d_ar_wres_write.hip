@@ -100,6 +100,8 @@ struct NemoArInst {
     long      my_stage    = 0;
     long      peer_scratch = 0;
     long      peer_flags  = 0;
+    long      wht6_loc    = 0;
+    std::mutex wht6_mu;
 };
 
 struct Rendezvous {
@@ -161,7 +163,8 @@ void free_inst(NemoArInst* in) {
     }
     nemo_ipc_free(in->my_seq);
     nemo_ipc_free(in->my_stage);
-    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = 0;
+    nemo_ipc_free(in->wht6_loc);
+    in->my_scratch = in->my_flags = in->my_seq = in->my_stage = in->wht6_loc = 0;
 }
 
 int build_inst(NemoArInst* in, long long group, int rank, long long max_numel, int host) {
@@ -297,8 +300,39 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
 __device__ __forceinline__ float rnd_bf16(float f) {
     return bf_f32(rne_bf16(f));
 }
+#ifndef RAD_LINK_ENDED
+#define RAD_LINK_ENDED 1
+#endif
+
+static long nemo_link_gate(const RadArgs* a) {
+    long long g = 0;
+    return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
+}
+
+__device__ __forceinline__ long long nemo_ar_link_word(const long long* gate, unsigned int tid) {
+    return gate && tid == 0
+        ? __hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+        : 0LL;
+}
+
+__device__ __forceinline__ void nemo_ar_link_landed(long long* gate, long long word,
+                                                    unsigned int* ctr, unsigned int nb,
+                                                    unsigned int tid) {
+    if (!gate || tid != 0) return;
+    const unsigned int prev = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+    if (prev + 1u != nb) return;
+    __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (word & 1LL)
+        __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 __device__ __forceinline__ float sigm_f32(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f) && __has_builtin(__builtin_amdgcn_rcpf)
+    return __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-x * 1.4426950408889634074f));
+#else
     return 1.0f / (1.0f + expf(-x));
+#endif
 }
 __device__ __forceinline__ float coef_f32(const void* p, int is_bf16, long st, int k) {
     return is_bf16 ? bf_f32(((const uint16_t*)p)[(long)k * st])
@@ -662,7 +696,8 @@ void ar_wres_write_read_i8g_kernel(
     int r1_bf16, long r1_st, int r2_bf16, long r2_st, float eps, int reduce_u2,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage)
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* link_gate, unsigned int* gate_ctr)
 {
     if constexpr (CH::on) r4d_chain_wait();
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
@@ -679,6 +714,7 @@ void ar_wres_write_read_i8g_kernel(
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN = 3072u;
     constexpr uint32_t kWpr = kN >> 3; /* 384 */
+    const long long gword = nemo_ar_link_word(link_gate, tid);
 
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
@@ -728,6 +764,7 @@ void ar_wres_write_read_i8g_kernel(
             m = ms[k];
             hh += r4d_archk_u4(m, 4u * k);
         });
+    nemo_ar_link_landed(link_gate, gword, gate_ctr, gridDim.x, tid);
 
     /* Fold AR sum + optional u2, write updated S, and accumulate read port(s) in registers. */
     const int4 u_sum = fold2_bf16(v, m);
@@ -864,7 +901,8 @@ void ar_wres_write_readout_rmsnorm_kernel(
     int ro_bf16, long ro_st, float eps, int reduce_u2,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage)
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* link_gate, unsigned int* gate_ctr)
 {
     if constexpr (CH::on) r4d_chain_wait();
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
@@ -879,6 +917,7 @@ void ar_wres_write_readout_rmsnorm_kernel(
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN   = 3072u;
     constexpr uint32_t kWpr = kN >> 3;
+    const long long gword = nemo_ar_link_word(link_gate, tid);
 
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
@@ -919,6 +958,7 @@ void ar_wres_write_readout_rmsnorm_kernel(
             m = ms[k];
             hh += r4d_archk_u4(m, 4u * k);
         });
+    nemo_ar_link_landed(link_gate, gword, gate_ctr, gridDim.x, tid);
 
     const int4 u_sum = fold2_bf16(v, m);
     const uint32_t wa[4] = { (uint32_t)u_sum.x, (uint32_t)u_sum.y,
@@ -1663,7 +1703,8 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
     int r1_bf16, long r1_st, float eps, float lat_eps,
     int4* peer_base, const int4* my_base,
     unsigned int* peer_flags, unsigned int* my_flags,
-    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage)
+    unsigned int* seq_ctrs, int slot_stride16, unsigned int nbw, long stage,
+    long long* link_gate, unsigned int* gate_ctr)
 {
     if constexpr (CH::on) r4d_chain_wait();
     if (!stage) r4d_ar_link_wake(peer_flags, nbw);
@@ -1680,6 +1721,35 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
     constexpr uint32_t kN = 3072u;
+
+    const long long gword = nemo_ar_link_word(link_gate, tid);
+
+    /* Overlap static/row global preloads with s_slot clear and sorted[] scan. */
+    constexpr int kPreN = FIXED_NS > 0 ? FIXED_NS : 4;
+    uint4 s_pre[kPreN];
+#pragma unroll
+    for (int s = 0; s < kPreN; ++s) s_pre[s] = make_uint4(0u, 0u, 0u, 0u);
+
+    int4 v = make_int4(0, 0, 0, 0);
+    float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint16_t* const srow = S + (long)row * s_ld;
+
+    if (tid < kPackWpr1) {
+        const uint4 uv4 = *(const uint4*)(u + (long)row * u_ld + 8u * tid);
+        v  = make_int4((int)uv4.x, (int)uv4.y, (int)uv4.z, (int)uv4.w);
+        g0 = *(const float4*)(w1_g + 8u * tid);
+        g1 = *(const float4*)(w1_g + 8u * tid + 4u);
+#pragma unroll
+        for (int s = 0; s < kPreN; ++s) {
+            if (FIXED_NS > 0 || s < ns)
+                s_pre[s] = *(const uint4*)(srow + (long)s * kN + 8u * tid);
+        }
+    } else {
+        const uint32_t q = tid - kPackWpr1;
+        g0 = *(const float4*)(w_lnorm + 8u * q);
+        g1 = *(const float4*)(w_lnorm + 8u * q + 4u);
+    }
 
     if (tid < (uint32_t)ns) {
         s_beta[tid]  = rnd_bf16(2.0f * sigm_f32(coef_f32(wl, w_bf16, w_st, (int)tid)));
@@ -1706,27 +1776,7 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
     }
     lds_barrier();
 
-    constexpr int kPreN = FIXED_NS > 0 ? FIXED_NS : 4;
-    uint4 s_pre[kPreN];
-#pragma unroll
-    for (int s = 0; s < kPreN; ++s) s_pre[s] = make_uint4(0u, 0u, 0u, 0u);
-
-    int4 v = make_int4(0, 0, 0, 0);
-    float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 g1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    uint16_t* const srow = S + (long)row * s_ld;
-
-    if (tid < kPackWpr1) {
-        const uint4 uv4 = *(const uint4*)(u + (long)row * u_ld + 8u * tid);
-        v  = make_int4((int)uv4.x, (int)uv4.y, (int)uv4.z, (int)uv4.w);
-        g0 = *(const float4*)(w1_g + 8u * tid);
-        g1 = *(const float4*)(w1_g + 8u * tid + 4u);
-#pragma unroll
-        for (int s = 0; s < kPreN; ++s) {
-            if (FIXED_NS > 0 || s < ns)
-                s_pre[s] = *(const uint4*)(srow + (long)s * kN + 8u * tid);
-        }
-    } else {
+    if (tid >= kPackWpr1) {
         const uint32_t q = tid - kPackWpr1;
         float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
         for (uint32_t k = 0; k < top_k; ++k) {
@@ -1749,8 +1799,6 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
         const uint32_t p2 = (uint32_t)rne_bf16(acc[4]) | ((uint32_t)rne_bf16(acc[5]) << 16);
         const uint32_t p3 = (uint32_t)rne_bf16(acc[6]) | ((uint32_t)rne_bf16(acc[7]) << 16);
         v  = make_int4((int)p0, (int)p1, (int)p2, (int)p3);
-        g0 = *(const float4*)(w_lnorm + 8u * q);
-        g1 = *(const float4*)(w_lnorm + 8u * q + 4u);
     }
 
     r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot_p2p);
@@ -1767,6 +1815,7 @@ void ar_wres_write_read_moe_gather_i8g_kernel(
             m = ms[ki];
             hh += r4d_archk_u4(m, 4u * ki);
         });
+    nemo_ar_link_landed(link_gate, gword, gate_ctr, gridDim.x, tid);
 
     const int4 sum = fold2_bf16(v, m);
     const uint32_t wa[4] = { (uint32_t)sum.x, (uint32_t)sum.y,
@@ -2081,6 +2130,41 @@ extern "C" void r4d_rad_nemo_ar_wres_write_fini(void* inst) {
     release_inst(static_cast<NemoArInst*>(inst));
 }
 
+extern "C" int r4d_nemo_ar_wht6_access(void* inst, NemoArWht6Handles* out) {
+    NemoArInst* in = static_cast<NemoArInst*>(inst);
+    if (!in || !out || !in->peer_scratch || !in->my_scratch ||
+        !in->peer_flags || !in->my_flags || !in->my_seq)
+        return R4D_NO(RAD_E_STATE);
+    const long max_m     = in->max_numel / 3072L;
+    const long scale_off = align16(((max_m + 1L) / 2L) * 4608L);
+    const long wht6_slot = align16(scale_off + max_m * 48L * 4L);
+    if (max_m < 3 || scale_off <= 0 || wht6_slot > in->slot_bytes) return R4D_NO(RAD_E_STATE);
+    {
+        std::lock_guard<std::mutex> lk(in->wht6_mu);
+        if (!in->wht6_loc) {
+            try {
+                in->wht6_loc = nemo_ipc_alloc(2L * wht6_slot, 0);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[libr4d_nemochonk] wht6 loc_pack alloc failed: %s\n", e.what());
+                return R4D_NO(RAD_E_NOMEM);
+            }
+        }
+    }
+    out->peer_scratch    = reinterpret_cast<void*>(in->peer_scratch);
+    out->my_scratch      = reinterpret_cast<const void*>(in->my_scratch);
+    out->loc_pack        = reinterpret_cast<void*>(in->wht6_loc);
+    out->peer_flags      = reinterpret_cast<unsigned int*>(in->peer_flags);
+    out->my_flags        = reinterpret_cast<unsigned int*>(in->my_flags);
+    out->seq_ctrs        = reinterpret_cast<unsigned int*>(in->my_seq);
+    out->stage           = in->my_stage;
+    out->max_numel       = in->max_numel;
+    out->slot_bytes      = wht6_slot;
+    out->scale_off_bytes = scale_off;
+    out->max_blocks      = in->max_blocks;
+    out->host            = in->host;
+    return RAD_OK;
+}
+
 extern "C" int r4d_rad_nemo_ar_wres_write(const RadArgs* a, RadStream s) {
     NemoArInst* in = static_cast<NemoArInst*>(a->instance);
     if (!in || !in->peer_scratch || !in->my_scratch) return R4D_NO(RAD_E_STATE);
@@ -2282,6 +2366,10 @@ static int ar_wres_write_read_impl(const RadArgs* a, RadStream s, int ports) {
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t nblk = (uint32_t)M;
     const uint32_t cap_nbw = (uint32_t)in->max_blocks;
+    const long gate = nemo_link_gate(a);
+    const long early = in->host ? 0L : gate;
+    long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
+    unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
 
 #define JUNC_EMIT(P, SUB, FNS, CH)                                                                 \
     R4D_EMIT(st, (ar_wres_write_read_i8g_kernel<P, SUB, FNS, CH>), dim3(nblk), dim3(kJuncThreads), 0, \
@@ -2297,23 +2385,27 @@ static int ar_wres_write_read_impl(const RadArgs* a, RadStream s, int ports) {
              (ports == 2) ? (long)tq2->stride[0] : 0L,                                             \
              (ports == 2) ? (long)tc2->stride[0] : 0L, x2_ld,                                      \
              w_bf16, w_st, r_bf16, r_st, mf, r1_bf16, r1_st, r2_bf16, r2_st, eps, red_u2,           \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, lg_ptr, gc_ptr)
 
+    int rc = RAD_OK;
     if (ns == 3) {
         if (ports == 2) {
-            if (grp == 256) return ch ? JUNC_EMIT(2, 2, 3, r4dchain) : JUNC_EMIT(2, 2, 3, R4dUnchained);
-            return ch ? JUNC_EMIT(2, 1, 3, r4dchain) : JUNC_EMIT(2, 1, 3, R4dUnchained);
+            if (grp == 256) rc = ch ? JUNC_EMIT(2, 2, 3, r4dchain) : JUNC_EMIT(2, 2, 3, R4dUnchained);
+            else            rc = ch ? JUNC_EMIT(2, 1, 3, r4dchain) : JUNC_EMIT(2, 1, 3, R4dUnchained);
+        } else {
+            if (grp == 256) rc = ch ? JUNC_EMIT(1, 2, 3, r4dchain) : JUNC_EMIT(1, 2, 3, R4dUnchained);
+            else            rc = ch ? JUNC_EMIT(1, 1, 3, r4dchain) : JUNC_EMIT(1, 1, 3, R4dUnchained);
         }
-        if (grp == 256) return ch ? JUNC_EMIT(1, 2, 3, r4dchain) : JUNC_EMIT(1, 2, 3, R4dUnchained);
-        return ch ? JUNC_EMIT(1, 1, 3, r4dchain) : JUNC_EMIT(1, 1, 3, R4dUnchained);
+    } else if (ports == 2) {
+        if (grp == 256) rc = ch ? JUNC_EMIT(2, 2, 0, r4dchain) : JUNC_EMIT(2, 2, 0, R4dUnchained);
+        else            rc = ch ? JUNC_EMIT(2, 1, 0, r4dchain) : JUNC_EMIT(2, 1, 0, R4dUnchained);
+    } else {
+        if (grp == 256) rc = ch ? JUNC_EMIT(1, 2, 0, r4dchain) : JUNC_EMIT(1, 2, 0, R4dUnchained);
+        else            rc = ch ? JUNC_EMIT(1, 1, 0, r4dchain) : JUNC_EMIT(1, 1, 0, R4dUnchained);
     }
-    if (ports == 2) {
-        if (grp == 256) return ch ? JUNC_EMIT(2, 2, 0, r4dchain) : JUNC_EMIT(2, 2, 0, R4dUnchained);
-        return ch ? JUNC_EMIT(2, 1, 0, r4dchain) : JUNC_EMIT(2, 1, 0, R4dUnchained);
-    }
-    if (grp == 256) return ch ? JUNC_EMIT(1, 2, 0, r4dchain) : JUNC_EMIT(1, 2, 0, R4dUnchained);
-    return ch ? JUNC_EMIT(1, 1, 0, r4dchain) : JUNC_EMIT(1, 1, 0, R4dUnchained);
 #undef JUNC_EMIT
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_nemo_ar_wres_write_read_i8g(const RadArgs* a, RadStream s) {
@@ -2388,6 +2480,10 @@ extern "C" int r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs* a, RadS
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const long gate = nemo_link_gate(a);
+    const long early = in->host ? 0L : gate;
+    long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
+    unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
 
 #define RO_EMIT(FNS, CH)                                                                           \
     R4D_EMIT(st, (ar_wres_write_readout_rmsnorm_kernel<FNS, CH>), dim3((unsigned)M),               \
@@ -2396,10 +2492,13 @@ extern "C" int r4d_rad_nemo_ar_wres_write_readout_rmsnorm(const RadArgs* a, RadS
              tro->data, (const float*)two->data, (uint16_t*)ty->data,                              \
              ns, u2_ld, (long)ts->stride[0], (long)ty->stride[0],                                  \
              w_bf16, w_st, r_bf16, r_st, mf, ro_bf16, ro_st, eps, red_u2,                          \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
-    if (ns == 3) return ch ? RO_EMIT(3, r4dchain) : RO_EMIT(3, R4dUnchained);
-    return ch ? RO_EMIT(0, r4dchain) : RO_EMIT(0, R4dUnchained);
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, lg_ptr, gc_ptr)
+    const int rc = (ns == 3)
+        ? (ch ? RO_EMIT(3, r4dchain) : RO_EMIT(3, R4dUnchained))
+        : (ch ? RO_EMIT(0, r4dchain) : RO_EMIT(0, R4dUnchained));
 #undef RO_EMIT
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
@@ -2887,6 +2986,10 @@ extern "C" int r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs* a, 
     unsigned int* const mfl = reinterpret_cast<unsigned int*>(in->my_flags);
     unsigned int* const sq  = reinterpret_cast<unsigned int*>(in->my_seq);
     const uint32_t cap_nbw  = (uint32_t)in->max_blocks;
+    const long gate = nemo_link_gate(a);
+    const long early = in->host ? 0L : gate;
+    long long* const lg_ptr = early ? reinterpret_cast<long long*>(early) : nullptr;
+    unsigned int* const gc_ptr = early ? (sq + 2u * cap_nbw) : nullptr;
 
 #define PACK3840_EMIT(S1_, SL_, FNS_, CH_)                                                         \
     R4D_EMIT(st, (ar_wres_write_read_moe_gather_i8g_kernel<S1_, SL_, FNS_, CH_>),                  \
@@ -2902,16 +3005,19 @@ extern "C" int r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs* a, 
              (long)tedn->stride[0], (long)tew->stride[0],                                          \
              (long)tlnq->stride[0], (long)tlns->stride[0],                                         \
              w_bf16, w_st, r_bf16, r_st, mf, r1_bf16, r1_st, eps, leps,                            \
-             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage)
+             pb, mb, pf, mfl, sq, (int)in->slot16, cap_nbw, in->my_stage, lg_ptr, gc_ptr)
 
 #define PACK3840_FNS(S1_, SL_, FNS_)                                                               \
     (ch ? PACK3840_EMIT(S1_, SL_, FNS_, r4dchain) : PACK3840_EMIT(S1_, SL_, FNS_, R4dUnchained))
 #define PACK3840_SL(S1_, SL_) ((ns == 3) ? PACK3840_FNS(S1_, SL_, 3) : PACK3840_FNS(S1_, SL_, 0))
-    if (grp == 256) return (lat_grp == 256) ? PACK3840_SL(2, 2) : PACK3840_SL(2, 1);
-    return (lat_grp == 256) ? PACK3840_SL(1, 2) : PACK3840_SL(1, 1);
+    const int rc = (grp == 256)
+        ? ((lat_grp == 256) ? PACK3840_SL(2, 2) : PACK3840_SL(2, 1))
+        : ((lat_grp == 256) ? PACK3840_SL(1, 2) : PACK3840_SL(1, 1));
 #undef PACK3840_SL
 #undef PACK3840_FNS
 #undef PACK3840_EMIT
+    if (rc != RAD_OK) return rc;
+    return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_nemo_sdsa_tp2_q_exchange(const RadArgs* a, RadStream s) {

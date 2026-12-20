@@ -26,6 +26,8 @@
 #include "r4d_args.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_fwht.h"
+#include "r4d_q8.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -42,8 +44,10 @@ struct MqaArgs {
     const int32_t*  slots;
     const int32_t*  len;
     uint16_t*       out;
-    long q_r, q_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s;
-    int  rows, heads, max_sel, max_slots;
+    int8_t*         oq;
+    float*          os;
+    long q_r, q_h, o_r, o_h, oq_r, os_r, kv_p, kv_t, sl_r, sl_c, ln_s;
+    int  rows, heads, max_sel, max_slots, oq_g;
     float sscale;
 };
 
@@ -227,16 +231,53 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
     }
 }
 
-/* Write normalized BF16 output directly from WMMA accumulators (coalesced 16-byte stores). */
+/* Rotate both 128-wide bf16-rounded halves of one D=256 head and emit symmetric int8 codes
+ * and f32 scale(s) at group 128 or 256, matching stock had_quant_act_i8g bit for bit. */
+__device__ __forceinline__ void mqa_emit_had_i8g_head(
+    float v0[4], float v1[4], int lane, int head,
+    int8_t* q_row, float* s_row, int oq_g)
+{
+    r4d_fwht_wave<128>(v0, lane);
+    r4d_fwht_wave<128>(v1, lane);
+    int8_t* qp = q_row + (long)head * kD;
+    const float m0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
+    const float m1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
+    if (oq_g == 256) {
+        const float m   = r4d_wave_max(fmaxf(m0, m1));
+        const float sc  = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) s_row[head] = sc;
+        const float inv = 1.0f / sc;
+        *(uint32_t*)(qp + lane * 4)       = q8_pack4<true>(v0[0], v0[1], v0[2], v0[3], inv);
+        *(uint32_t*)(qp + 128 + lane * 4) = q8_pack4<true>(v1[0], v1[1], v1[2], v1[3], inv);
+    } else {
+        const float wm0 = r4d_wave_max(m0);
+        const float wm1 = r4d_wave_max(m1);
+        const float sc0 = wm0 > 0.0f ? wm0 * (1.0f / q8_top<true>()) : 1.0f;
+        const float sc1 = wm1 > 0.0f ? wm1 * (1.0f / q8_top<true>()) : 1.0f;
+        if (lane == 0) {
+            s_row[head * 2 + 0] = sc0;
+            s_row[head * 2 + 1] = sc1;
+        }
+        *(uint32_t*)(qp + lane * 4)       = q8_pack4<true>(v0[0], v0[1], v0[2], v0[3], 1.0f / sc0);
+        *(uint32_t*)(qp + 128 + lane * 4) = q8_pack4<true>(v1[0], v1[1], v1[2], v1[3], 1.0f / sc1);
+    }
+}
+
+/* Write normalized BF16 output directly from WMMA accumulators (coalesced 16-byte stores),
+ * and when o_q/o_scale are bound, reuse the dead per-wave s_q LDS (zero __syncthreads()) to
+ * emit Hadamard-128 rotated int8 codes and f32 scales bit-identical to had_quant_act_i8g. */
+template <int HSHIFT>
 __device__ __forceinline__ void mqa_store_out(
     const MqaArgs& a, const v8f (&acc)[16], float l_i,
-    int tok, int hi, bool valid_row, int h)
+    uint32_t (&sq)[16][4][32], int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
 {
     sched_barrier();
     const float lt  = l_i + swap16(l_i);
     const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
-    if (!valid_row) return;
     uint16_t* op = a.out + (long)tok * a.o_r + (long)hi * a.o_h;
+    uint32_t* s_out = &sq[0][0][0];
+    const bool emit_oq = (a.oq != nullptr);
+    if (!valid_row && !emit_oq) return;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
         const v8f ae = acc[2 * p + 0];
@@ -252,9 +293,32 @@ __device__ __forceinline__ void mqa_store_out(
             DT16<0>::pk(ae[6] * inv, ao[6] * inv),
             DT16<0>::pk(ae[7] * inv, ao[7] * inv));
         const int d_sub = 32 * p + 16 * h;
-        *(uint4*)(op + d_sub + 0) = w0;
-        *(uint4*)(op + d_sub + 8) = w1;
+        if (valid_row) {
+            *(uint4*)(op + d_sub + 0) = w0;
+            *(uint4*)(op + d_sub + 8) = w1;
+        }
+        if (emit_oq) {
+            uint32_t* sd = s_out + c * 128 + (d_sub >> 1);
+            *(uint4*)(sd + 0) = w0;
+            *(uint4*)(sd + 4) = w1;
+        }
         sched_barrier();
+    }
+    if (!emit_oq) return;
+    /* All 16 (tok, head) rows stay inside one wave32; drain this wave's LDS stores without a WG barrier. */
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    constexpr int kHeadMask = (1 << HSHIFT) - 1;
+    for (int row = 0; row < 16; ++row) {
+        const int r_tok = r0 + (row >> HSHIFT);
+        if (r_tok >= a.rows) break;
+        const int r_hi = row & kHeadMask;
+        const uint32_t* rb = s_out + row * 128;
+        const uint2 u0 = *(const uint2*)(rb + lane * 2);
+        const uint2 u1 = *(const uint2*)(rb + 64 + lane * 2);
+        float v0[4] = { bf16w_lo(u0.x), bf16w_hi(u0.x), bf16w_lo(u0.y), bf16w_hi(u0.y) };
+        float v1[4] = { bf16w_lo(u1.x), bf16w_hi(u1.x), bf16w_lo(u1.y), bf16w_hi(u1.y) };
+        mqa_emit_had_i8g_head(v0, v1, lane, r_hi, a.oq + (long)r_tok * a.oq_r,
+                              a.os + (long)r_tok * a.os_r, a.oq_g);
     }
 }
 
@@ -269,7 +333,7 @@ __device__ __forceinline__ int load_slot_clamped(
  * ============================================================================ */
 __global__ __launch_bounds__(kWavesPerWg * 32)
 void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
-    __shared__ uint32_t s_q[kWavesPerWg][16][4][32];
+    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -387,7 +451,7 @@ void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
         }
     }
 
-    mqa_store_out(a, acc, l_i, tok, hi, valid_row, h);
+    mqa_store_out<3>(a, acc, l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
 }
 
 /* ============================================================================
@@ -395,7 +459,7 @@ void nemo_mqa_sparse_bq2_h256_kernel(const MqaArgs a) {
  * ============================================================================ */
 __global__ __launch_bounds__(kWavesPerWg * 32)
 void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
-    __shared__ uint32_t s_q[kWavesPerWg][16][4][32];
+    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -471,7 +535,7 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
         mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
     }
 
-    mqa_store_out(a, acc, l_i, tok, hi, valid_row, h);
+    mqa_store_out<2>(a, acc, l_i, s_q[warp], r0, tok, hi, valid_row, lane, c, h);
 }
 
 /* ============================================================================
@@ -479,7 +543,7 @@ void nemo_mqa_sparse_bq4_h256_kernel(const MqaArgs a) {
  * ============================================================================ */
 __global__ __launch_bounds__(kWavesPerWg * 32)
 void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
-    __shared__ uint32_t s_q[kWavesPerWg][16][4][32];
+    __shared__ alignas(16) uint32_t s_q[kWavesPerWg][16][4][32];
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -507,7 +571,7 @@ void nemo_mqa_sparse_bq1_h256_kernel(const MqaArgs a) {
         mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
     }
 
-    mqa_store_out(a, acc, l_i, r0, c, true, h);
+    mqa_store_out<4>(a, acc, l_i, s_q[warp], r0, r0, c, true, lane, c, h);
 }
 
 bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
@@ -537,7 +601,12 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     const RadTensor* slots = r4d_opt(a, 2);
     const RadTensor* len   = r4d_opt(a, 3);
     const RadTensor* out   = r4d_opt(a, 4);
+    const RadTensor* oq    = (a->n_t > 5) ? r4d_opt(a, 5) : nullptr;
+    const RadTensor* os    = (a->n_t > 6) ? r4d_opt(a, 6) : nullptr;
+    if (oq && !oq->data) oq = nullptr;
+    if (os && !os->data) os = nullptr;
     if (!q || !kv || !slots || !len || !out) return R4D_NO(RAD_E_INVAL);
+    if ((oq != nullptr) != (os != nullptr)) return R4D_NO(RAD_E_INVAL);
 
     const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
     const long M     = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
@@ -557,9 +626,48 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
-    long q_r = 0, q_h = 0, o_r = 0, o_h = 0;
+    long q_r = 0, q_h = 0, o_r = 0, o_h = 0, oq_r = 0, os_r = 0;
+    int oq_g = 0;
     if (!head_mat(q, M, heads, &q_r, &q_h) || !head_mat(out, M, heads, &o_r, &o_h))
         return R4D_NO(RAD_E_SHAPE);
+    if (oq) {
+        if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+        const long qcols = heads * kD, sc128 = heads * (kD / 128), sc256 = heads * (kD / 256);
+        if (oq->rank == 2) {
+            if (oq->shape[0] < M || oq->shape[1] != qcols || oq->stride[1] != 1 ||
+                oq->stride[0] < qcols)
+                return R4D_NO(RAD_E_SHAPE);
+            oq_r = (long)oq->stride[0];
+        } else if (oq->rank == 3) {
+            if (oq->shape[0] < M || oq->shape[1] != heads || oq->shape[2] != kD ||
+                oq->stride[2] != 1 || oq->stride[1] != kD || oq->stride[0] < qcols)
+                return R4D_NO(RAD_E_SHAPE);
+            oq_r = (long)oq->stride[0];
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+        if (os->rank == 2) {
+            if (os->shape[0] < M || os->stride[1] != 1 || os->stride[0] < os->shape[1])
+                return R4D_NO(RAD_E_SHAPE);
+            if (os->shape[1] == sc128) oq_g = 128;
+            else if (os->shape[1] == sc256) oq_g = 256;
+            else return R4D_NO(RAD_E_SHAPE);
+            os_r = (long)os->stride[0];
+        } else if (os->rank == 3) {
+            if (os->shape[0] < M || os->shape[1] != heads || os->stride[2] != 1)
+                return R4D_NO(RAD_E_SHAPE);
+            if (os->shape[2] == kD / 128) oq_g = 128;
+            else if (os->shape[2] == kD / 256) oq_g = 256;
+            else return R4D_NO(RAD_E_SHAPE);
+            const long ngrp = kD / oq_g;
+            if (os->stride[1] != ngrp || os->stride[0] < heads * ngrp) return R4D_NO(RAD_E_SHAPE);
+            os_r = (long)os->stride[0];
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+        if (((uintptr_t)oq->data & 3u) || (oq_r & 3) || ((uintptr_t)os->data & 3u))
+            return R4D_NO(RAD_E_UNSUPPORTED);
+    }
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < kFp8Row || kv->stride[3] != 1 || kv->stride[2] < kFp8Row ||
         kv->stride[0] < bs * kv->stride[2] || (long)kv->shape[0] * bs > INT_MAX)
@@ -581,6 +689,13 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     m.slots = (const int32_t*)slots->data;
     m.len = (const int32_t*)len->data;
     m.out = (uint16_t*)out->data;
+    if (oq) {
+        m.oq   = (int8_t*)oq->data;
+        m.os   = (float*)os->data;
+        m.oq_r = oq_r;
+        m.os_r = os_r;
+        m.oq_g = oq_g;
+    }
     m.q_r = q_r; m.q_h = q_h; m.o_r = o_r; m.o_h = o_h;
     m.kv_p = (long)kv->stride[0];
     m.kv_t = (long)kv->stride[2];

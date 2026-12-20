@@ -72,6 +72,28 @@ extern "C" int r4d_shape_nemo_mqa_sparse_h256(const RadParam* p, int n_p, int op
     return pick(out, operand, l, 5);
 }
 
+extern "C" int r4d_shape_nemo_mqa_sparse_stock_h256(const RadParam* p, int n_p, int operand,
+                                                    RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M", 1);
+    const int64_t heads = pi(p, n_p, "heads", 8);
+    const int64_t hd    = pi(p, n_p, "head_dim", 256);
+    const int64_t bs    = pi(p, n_p, "block_size", 16);
+    if (M <= 0 || heads <= 0 || hd != 256 || bs != 16) return RAD_E_UNSUPPORTED;
+    const int64_t pages = 64;
+    const int64_t max_sel = 64;
+    const int64_t row_bytes = 2 * hd + 4 * (2 * hd / 128); /* 528 */
+    const RadOpdDesc l[7] = {
+        opd((uint32_t)RAD_BF16, M, heads, hd),
+        opd((uint32_t)RAD_U8, pages, 1, bs, row_bytes),
+        opd_idx(M, max_sel, pages * bs),
+        opd_idx(M, 0, max_sel + 1),
+        opd((uint32_t)RAD_BF16, M, heads, hd),
+        opd((uint32_t)RAD_I8, M, heads * hd),
+        opd((uint32_t)RAD_F32, M, heads * (hd / 256)),
+    };
+    return pick(out, operand, l, 7);
+}
+
 extern "C" int r4d_shape_nemo_gdp_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
     const int64_t M   = pi(p, n_p, "M", 1);
@@ -748,9 +770,30 @@ bool nemo_i8h_enc_ok(const RadEncoding* e) {
            e->plane[s].block[0] == 1 && e->plane[s].block[1] == 128;
 }
 
+bool nemo_iq8r_enc_ok(const RadEncoding* e) {
+    if (!e || !rad_enc_is(e, "affine")) return false;
+    if (std::strncmp(e->transform, "fwht128", RAD_ENC_STR) != 0) return false;
+    if (e->n_planes != 3) return false;
+    if (e->plane[0].dtype != RAD_I8 || e->plane[0].block[1] != 1) return false;
+    const int s  = rad_enc_find(e, "scale");
+    const int s2 = rad_enc_find(e, "scale.1");
+    return s >= 0 && e->plane[s].dtype == RAD_U8 && e->plane[s].kind == RAD_PLANE_TILED &&
+           e->plane[s].block[0] == 1 && e->plane[s].block[1] == 256 &&
+           s2 >= 0 && e->plane[s2].dtype == RAD_BF16 && e->plane[s2].kind == RAD_PLANE_TILED &&
+           e->plane[s2].block[0] == 1 && e->plane[s2].block[1] == 0;
+}
+
 bool nemo_enc_selects1(const RadEncoding* e, const int* sel, int n, const char* role) {
     if (!e || !sel || n != 1 || sel[0] < 0 || sel[0] >= e->n_planes) return false;
     return std::strncmp(e->plane[sel[0]].role, role, RAD_ENC_STR) == 0;
+}
+
+bool nemo_enc_selects2(const RadEncoding* e, const int* sel, int n,
+                       const char* r0, const char* r1) {
+    if (!e || !sel || n != 2) return false;
+    if (sel[0] < 0 || sel[0] >= e->n_planes || sel[1] < 0 || sel[1] >= e->n_planes) return false;
+    return std::strncmp(e->plane[sel[0]].role, r0, RAD_ENC_STR) == 0 &&
+           std::strncmp(e->plane[sel[1]].role, r1, RAD_ENC_STR) == 0;
 }
 
 }  /* namespace */
@@ -762,12 +805,13 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
     const int64_t K = pi(p, n_p, "K", 384);
     const int64_t g = pi(p, n_p, "group", 128);
     const char* dt  = ps(p, n_p, "dtype");
-    if (M < 1 || M > 32 || g != 128 || !r4d_nemo_i8_kpar2_pick(N, K, 1, nullptr, nullptr, nullptr))
+    if (M < 1 || M > 32 || g != 128 ||
+        !r4d_nemo_i8_kpar2_pick_ex(N, K, g, 1, 0, 0, nullptr, nullptr, nullptr))
         return RAD_E_UNSUPPORTED;
-    if (M > 8 && !(N == 3072 && (K == 384 || K == 768)))
+    if (M > 8 && !(g == 128 && N == 3072 && (K == 384 || K == 768)))
         return RAD_E_UNSUPPORTED;
     if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
-    const int64_t kb = K / 128;
+    const int64_t kb = K / g;
     const RadOpdDesc l[7] = {
         opd((uint32_t)RAD_I8, M, K),
         opd_sigm((uint32_t)RAD_F32, M, kb),
@@ -780,6 +824,55 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
     return pick(out, operand, l, 7);
 }
 
+extern "C" int r4d_shape_nemo_gemm_i8a8_relu2_had_i8g(const RadParam* p, int n_p,
+                                                      int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t N = pi(p, n_p, "N", 2048);
+    const int64_t K = pi(p, n_p, "K", 3072);
+    const int64_t g = pi(p, n_p, "group", 128);
+    const char* dt  = ps(p, n_p, "dtype");
+    if (M < 1 || M > 8 || (N != 2048 && N != 6144) || K != 3072 || (g != 128 && g != 256))
+        return RAD_E_UNSUPPORTED;
+    if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
+    const int64_t kb = K / g;
+    const int64_t nb = N / g;
+    const RadOpdDesc l[7] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd_sigm((uint32_t)RAD_F32, M, kb),
+        opd((uint32_t)RAD_I8, N, K),
+        opd_sigm((uint32_t)RAD_BF16, N, kb),
+        opd((uint32_t)RAD_I8, M, N),
+        opd_sigm((uint32_t)RAD_F32, M, nb),
+        opd((uint32_t)RAD_BF16, M, N),
+    };
+    return pick(out, operand, l, 7);
+}
+
+extern "C" int r4d_shape_nemo_dsa_token_score(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M    = pi(p, n_p, "M", 1);
+    const int64_t n    = pi(p, n_p, "n", 128);
+    const int64_t h    = pi(p, n_p, "heads", 4);
+    const int64_t bs   = pi(p, n_p, "block_size", 16);
+    const int64_t seqs = pi(p, n_p, "seqs", 1);
+    if (M <= 0 || n != 128 || h != 4 || bs <= 0 || seqs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t pages = 64;
+    const int64_t nb = (256 + bs - 1) / bs;
+    const int64_t cols = nb * bs;
+    const RadOpdDesc l[9] = {
+        opd((uint32_t)RAD_F8E4M3, M, h, n),
+        opd((uint32_t)RAD_F32,    M, h),
+        opd((uint32_t)RAD_F32,    M, h),
+        opd((uint32_t)RAD_U8,     pages, 1, bs, 132),
+        opd_idx(seqs, nb, pages),
+        opd_idx(M, 0, cols),
+        opd_idx(seqs + 1, 0, M + 1),
+        opd((uint32_t)RAD_F32,    M, cols),
+        opd_absent(),
+    };
+    return pick(out, operand, l, 9);
+}
+
 extern "C" int r4d_layout_nemo_i8h_block(const RadParam* p, int n_p, int operand,
                                          const RadEncoding* enc, const int* sel,
                                          const RadTensor* pl, int n, RadLayout* out) {
@@ -789,17 +882,29 @@ extern "C" int r4d_layout_nemo_i8h_block(const RadParam* p, int n_p, int operand
     const int64_t K = pi(p, n_p, "K", 0);
     const int64_t g = pi(p, n_p, "group", 128);
     const char* dt  = ps(p, n_p, "dtype");
-    if (N <= 0 || K <= 0 || g != 128 || (N % 16) != 0 || (K % 128) != 0) return RAD_E_SHAPE;
-    if (!dt || std::strcmp(dt, "i8a8h") != 0 || !nemo_i8h_enc_ok(enc)) return RAD_E_DTYPE;
-    const int64_t sk = K / 128;
+    if (N <= 0 || K <= 0 || (g != 128 && g != 256) || (N % 16) != 0 || (K % g) != 0)
+        return RAD_E_SHAPE;
+    const bool wide = (g == 256);
+    if (!dt || std::strcmp(dt, "i8a8h") != 0 ||
+        !(wide ? nemo_iq8r_enc_ok(enc) : nemo_i8h_enc_ok(enc)))
+        return RAD_E_DTYPE;
+    const int64_t sk = K / g;
     std::memset(out, 0, sizeof(*out));
     out->rank  = 2;
     out->align = 16;
     if (operand == 3) {
-        if (!nemo_enc_selects1(enc, sel, n, "scale") ||
-            pl[0].rank != 2 || pl[0].shape[0] != N || pl[0].shape[1] != sk)
-            return RAD_E_SHAPE;
-        out->tag      = "r4d.i8.s.t16";
+        if (wide) {
+            if (!nemo_enc_selects2(enc, sel, n, "scale", "scale.1") ||
+                pl[0].rank != 2 || pl[0].shape[0] != N || pl[0].shape[1] != sk ||
+                pl[1].rank != 2 || pl[1].shape[0] != N || pl[1].shape[1] != 1)
+                return RAD_E_SHAPE;
+            out->tag = "r4d.iq8r.s.t16";
+        } else {
+            if (!nemo_enc_selects1(enc, sel, n, "scale") ||
+                pl[0].rank != 2 || pl[0].shape[0] != N || pl[0].shape[1] != sk)
+                return RAD_E_SHAPE;
+            out->tag = "r4d.i8.s.t16";
+        }
         out->dtype    = RAD_BF16;
         out->shape[0] = N;
         out->shape[1] = sk;
@@ -827,8 +932,22 @@ extern "C" int r4d_relayout_nemo_i8h_block(const RadParam* p, int n_p, int opera
     if (dst_bytes != L.bytes || !pl[0].data || !dst) return RAD_E_SHAPE;
     if (operand == 3) {
         const int64_t N = pl[0].shape[0], nkb = pl[0].shape[1];
-        const uint16_t* s = (const uint16_t*)pl[0].data;
         uint16_t* d = (uint16_t*)dst;
+        if (n == 2) {
+            /* IQ8R: multiply per-(row, 256) u8 scale by per-row bf16 scale.1 into bf16. */
+            if (!pl[1].data) return RAD_E_SHAPE;
+            const int64_t s1_ld = pl[0].stride[0];
+            const int64_t s2_ld = (pl[1].rank >= 2) ? pl[1].stride[0] : 1;
+            for (int64_t r = 0; r < N; ++r) {
+                const uint8_t* s1 = (const uint8_t*)pl[0].data + (size_t)r * (size_t)s1_ld;
+                const float s2 = rad_load_f32(pl[1].data, RAD_BF16, r * s2_ld);
+                for (int64_t kb = 0; kb < nkb; ++kb)
+                    rad_store_f32(d, RAD_BF16, ((r / 16) * nkb + kb) * 16 + (r % 16),
+                                  (float)s1[kb] * s2);
+            }
+            return RAD_OK;
+        }
+        const uint16_t* s = (const uint16_t*)pl[0].data;
         for (int64_t r = 0; r < N; ++r)
             for (int64_t kb = 0; kb < nkb; ++kb)
                 d[((r / 16) * nkb + kb) * 16 + (r % 16)] = s[r * nkb + kb];
@@ -850,6 +969,7 @@ extern "C" int r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int ope
     if (rc != RAD_OK) return rc;
     if (src_bytes != L.bytes || !pl[0].data || !src) return RAD_E_SHAPE;
     if (operand == 3) {
+        if (n == 2) return RAD_E_UNSUPPORTED;
         const int64_t N = pl[0].shape[0], nkb = pl[0].shape[1];
         const uint16_t* s = (const uint16_t*)src;
         uint16_t* d = (uint16_t*)pl[0].data;
