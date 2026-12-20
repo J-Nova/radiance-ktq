@@ -91,6 +91,27 @@ __device__ __forceinline__ void r4d_ar8_link_wake(const Ds41Ar8PeerTab* __restri
         r4d_ar8_store_sys_rlx(&ptab->flags[p][(size_t)WS * R4D_AR8_MAX_BLOCKS], blockIdx.x);
 }
 
+/* ABI 52 collective early link-gate release (rad_kernel_collective() == 2):
+ * Read the engine's host-resident 64-bit link gate word once on kernel start, then decrement it
+ * atomically at system scope once the last participating block observes final peer arrival. */
+__device__ __forceinline__ long long r4d_ar8_link_word(const long long* gate, unsigned int tid) {
+    return gate && tid == 0u
+        ? __hip_atomic_load(gate, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+        : 0LL;
+}
+
+__device__ __forceinline__ void r4d_ar8_link_landed(long long* gate, long long word,
+                                                    unsigned int* ctr, unsigned int nb,
+                                                    unsigned int tid) {
+    if (!gate || tid != 0u) return;
+    const unsigned int prev = __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED,
+                                                     __HIP_MEMORY_SCOPE_AGENT);
+    if (prev + 1u != nb) return;
+    __hip_atomic_store(ctr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (word & 1LL)
+        __hip_atomic_fetch_add(gate, -1LL, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 template <int WS>
 __device__ __forceinline__ void r4d_ar8_handshake(const Ds41Ar8PeerTab* __restrict__ ptab,
                                                   unsigned int* __restrict__ my_flags, int b,
@@ -189,7 +210,7 @@ __device__ __forceinline__ void ds41_ar_mhc_pcn_row(
     }
     lds_barrier();
 
-    constexpr int kCols = (HCM <= 4) ? 4 : 2;
+    constexpr int kCols = (HCM <= 4) ? 5 : 4;
     const bool one = n <= (uint32_t)kCols * THR;
     float xv[kCols], gv[kCols];
     float ss = 0.0f;
@@ -238,7 +259,16 @@ __device__ __forceinline__ void ds41_ar_mhc_pcn_row(
             const uint32_t i = i0 + (uint32_t)c * THR;
             if (i < n) {
                 const float g = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
-                const uint16_t xb = xr ? xr[i] : 0u;
+                uint16_t xb = 0u;
+                if (xr) {
+                    xb = xr[i];
+                } else {
+                    float v = 0.0f;
+#pragma unroll 1
+                    for (int k = 0; k < hc; ++k)
+                        v += lds.pj[k] * bf16_to_f32(orow[(long)k * n + i]);
+                    xb = ds_bf16_rne(v);
+                }
                 yr[i] = f32_to_bf16(bf16_to_f32(xb) * s * (g + wadd) * mult);
             }
         }

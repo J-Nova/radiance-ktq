@@ -118,7 +118,8 @@ void test_claims(const std::string& so) {
             }
             const bool is_coll = (i < 14);
             const bool is_prefill_only = (i >= 22);
-            check(coll_fn(i) == (is_coll ? 1 : 0), "rad_kernel_collective contract matches");
+            check(coll_fn(i) == (is_coll ? 2 : 0),
+                  "rad_kernel_collective contract matches (ABI 52 early link-gate release)");
             check(conc_fn(i) == (is_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
             check(chn_fn(i) == (is_prefill_only ? 0 : 2),
                   "rad_kernel_chain == 2 for decode/verify/collectives and 0 for prefill-only");

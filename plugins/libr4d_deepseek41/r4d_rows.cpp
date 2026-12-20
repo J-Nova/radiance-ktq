@@ -268,23 +268,23 @@ static const RadConstraint cAg8B8Host[] = {
 
 static const RadConstraint cAr8MhcPcnP2p[] = {
     C_EQ("world_size", 8), C_EQ("wire", 0), C_IN("dtype", "bf16"),
-    C_GE("M", 1), C_LE("M", 32), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
+    C_GE("M", 1), C_LE("M", 64), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
     C_GE("hc", 2), C_LE("hc", 8), C_P2P,
 };
 static const RadConstraint cAr8MhcPcnHost[] = {
     C_EQ("world_size", 8), C_EQ("wire", 0), C_IN("dtype", "bf16"),
-    C_GE("M", 1), C_LE("M", 32), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
+    C_GE("M", 1), C_LE("M", 64), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
     C_GE("hc", 2), C_LE("hc", 8), C_NOP2P,
 };
 
 static const RadConstraint cAr8GatherMhcPcnP2p[] = {
     C_EQ("world_size", 8), C_EQ("wire", 0), C_IN("dtype", "bf16"),
-    C_GE("M", 1), C_LE("M", 32), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
+    C_GE("M", 1), C_LE("M", 64), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
     C_GE("hc", 2), C_LE("hc", 8), C_GE("top_k", 1), C_LE("top_k", 32), C_P2P,
 };
 static const RadConstraint cAr8GatherMhcPcnHost[] = {
     C_EQ("world_size", 8), C_EQ("wire", 0), C_IN("dtype", "bf16"),
-    C_GE("M", 1), C_LE("M", 32), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
+    C_GE("M", 1), C_LE("M", 64), C_GE("n", 16), C_LE("n", 16384), C_DIV("n", 16),
     C_GE("hc", 2), C_LE("hc", 8), C_GE("top_k", 1), C_LE("top_k", 32), C_NOP2P,
 };
 
@@ -410,13 +410,13 @@ static const RadKernelInfo kRows[] = {
     /* 10-11: 8-rank chained ar_mhc_post_collapse_rmsnorm (P2P + host). */
     { "ds41_ar8_mhc_pcn", "ar_mhc_post_collapse_rmsnorm", "ar",
       "8-rank chained exact P2P AR + mHC post + collapse + rmsnorm",
-      "world_size=8, wire=0, bf16, M<=32, n%16==0, hc<=8, P2P", "bit-exact standalone match",
+      "world_size=8, wire=0, bf16, M<=64, n%16==0, hc<=8, P2P", "bit-exact standalone match",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cAr8MhcPcnP2p), NOTUNE,
       r4d_rad_ds41_ar8_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ar8_mhc_pcn,
       nullptr, nullptr, nullptr, r4d_shape_ds41_ar_mhc_pcn, nullptr, nullptr, 0 },
     { "ds41_ar8_mhc_pcn_host", "ar_mhc_post_collapse_rmsnorm", "ar",
       "8-rank chained exact host-mailbox AR + mHC post + collapse + rmsnorm",
-      "world_size=8, wire=0, bf16, M<=32, n%16==0, hc<=8, host mailbox", "bit-exact standalone match",
+      "world_size=8, wire=0, bf16, M<=64, n%16==0, hc<=8, host mailbox", "bit-exact standalone match",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41 - 10, ROW(cAr8MhcPcnHost), NOTUNE,
       r4d_rad_ds41_ar8_host_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ar8_mhc_pcn,
       nullptr, nullptr, nullptr, r4d_shape_ds41_ar_mhc_pcn, nullptr, nullptr, 0 },
@@ -424,13 +424,13 @@ static const RadKernelInfo kRows[] = {
     /* 12-13: 8-rank chained ar_gather_mhc_post_collapse_rmsnorm (P2P + host). */
     { "ds41_ar8_gather_mhc_pcn", "ar_gather_mhc_post_collapse_rmsnorm", "ar",
       "8-rank chained MoE gather + exact P2P AR + mHC post + collapse + rmsnorm",
-      "world_size=8, wire=0, bf16, M<=32, n%16==0, hc<=8, top_k<=32, P2P", "bit-exact standalone match",
+      "world_size=8, wire=0, bf16, M<=64, n%16==0, hc<=8, top_k<=32, P2P", "bit-exact standalone match",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cAr8GatherMhcPcnP2p), NOTUNE,
       r4d_rad_ds41_ar8_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ar8_gather_mhc_pcn,
       nullptr, nullptr, nullptr, r4d_shape_ds41_ar_gather_mhc_pcn, nullptr, nullptr, 0 },
     { "ds41_ar8_gather_mhc_pcn_host", "ar_gather_mhc_post_collapse_rmsnorm", "ar",
       "8-rank chained MoE gather + exact host-mailbox AR + mHC post + collapse + rmsnorm",
-      "world_size=8, wire=0, bf16, M<=32, n%16==0, hc<=8, top_k<=32, host mailbox", "bit-exact standalone match",
+      "world_size=8, wire=0, bf16, M<=64, n%16==0, hc<=8, top_k<=32, host mailbox", "bit-exact standalone match",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41 - 10, ROW(cAr8GatherMhcPcnHost), NOTUNE,
       r4d_rad_ds41_ar8_host_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ar8_gather_mhc_pcn,
       nullptr, nullptr, nullptr, r4d_shape_ds41_ar_gather_mhc_pcn, nullptr, nullptr, 0 },
@@ -602,5 +602,7 @@ extern "C" int rad_kernel_chain(int i) {
 }
 
 extern "C" int rad_kernel_collective(int i) {
-    return (i >= 0 && i < kNumCollectiveRows) ? 1 : 0;
+    /* All 14 collective rows implement ABI 52 early link-gate release over P2P (RAD_LINK_ENDED)
+     * and fall back to RAD_OK through the host mailbox so the engine holds the gate. */
+    return (i >= 0 && i < kNumCollectiveRows) ? 2 : 0;
 }

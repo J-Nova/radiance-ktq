@@ -50,12 +50,27 @@ constexpr int       kNPeers        = kWs - 1;
 constexpr long      kWakeBytes     = 64;
 constexpr long long kSlotCapBytes  = 4LL << 20; /* 4 MiB/slot -> 64 MiB max standing scratch/rank */
 constexpr long long kArFenceElems  = 131072LL;  /* matches stock libr4d kArFenceFromElems */
-constexpr int       kMaxGatherSlot = 1024;      /* M <= 32, top_k <= 32 */
+constexpr int       kMaxGatherSlot = 2048;      /* M <= 64, top_k <= 32 */
 constexpr int       kOneShotGatherRows = 8;
 
 inline long align16(long v) { return (v + 15L) & ~15L; }
 inline long seq_words(long nbw) { return 2L * nbw + 32L; }
 inline int ds41_ar8_drain(long long numel) { return numel >= kArFenceElems ? 1 : 3; }
+inline long ds41_link_gate(const RadArgs* a) {
+    long long g = 0;
+    return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
+}
+inline int ds41_ag_rad_dtype(const char* s) {
+    if (!s) return -1;
+    if (!std::strcmp(s, "bf16")) return RAD_BF16;
+    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return RAD_F16;
+    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return RAD_F32;
+    if (!std::strcmp(s, "i32")) return RAD_I32;
+    if (!std::strcmp(s, "i8")) return RAD_I8;
+    if (!std::strcmp(s, "u8")) return RAD_U8;
+    if (!std::strcmp(s, "fp8_e4m3")) return RAD_F8E4M3;
+    return -1;
+}
 inline int ds41_ar8_max_blocks() {
     if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
         const int cap = std::atoi(e);
@@ -126,10 +141,12 @@ struct Ds41Ar8Inst {
     long      slot_bytes  = 0;
     long      slot16      = 0;
     int       max_blocks  = R4D_AR8_MAX_BLOCKS;
+    int       n_wgp       = 32;
     long      my_scratch  = 0;
     long      my_flags    = 0;
     long      my_seq      = 0;
     long      my_tail     = 0;
+    long      gate_ctr    = 0;
     long      peer_tab    = 0;
     long      peer_scratch[kNPeers] = { 0 };
     long      peer_flags[kNPeers]   = { 0 };
@@ -216,8 +233,9 @@ void free_inst(Ds41Ar8Inst* in) {
     }
     ds41_ipc_free(in->my_seq);
     ds41_ipc_free(in->my_tail);
+    ds41_ipc_free(in->gate_ctr);
     ds41_ipc_free(in->peer_tab);
-    in->my_scratch = in->my_flags = in->my_seq = in->my_tail = in->peer_tab = 0;
+    in->my_scratch = in->my_flags = in->my_seq = in->my_tail = in->gate_ctr = in->peer_tab = 0;
 }
 
 int build_inst(Ds41Ar8Inst* in, long long group, int rank, long slot_bytes, int host) {
@@ -238,6 +256,11 @@ int build_inst(Ds41Ar8Inst* in, long long group, int rank, long slot_bytes, int 
     int dev = 0;
     try {
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+        int n_cu = 0;
+        if (hipDeviceGetAttribute(&n_cu, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+            n_cu > 0) {
+            in->n_wgp = (n_cu / 2 > 0) ? (n_cu / 2) : 1;
+        }
         const long total_scratch = 2L * kWs * in->slot_bytes;
         const long flag_bytes    = (long)in->max_blocks * kWs * 4L + kWakeBytes;
         if (host) {
@@ -247,8 +270,9 @@ int build_inst(Ds41Ar8Inst* in, long long group, int rank, long slot_bytes, int 
             in->my_scratch = ds41_ipc_alloc(total_scratch, 1);
             in->my_flags   = ds41_ipc_alloc(flag_bytes, 1);
         }
-        in->my_seq  = ds41_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
-        in->my_tail = ds41_ipc_alloc(64L, 0);
+        in->my_seq   = ds41_ipc_alloc(seq_words(in->max_blocks) * 4L, 0);
+        in->my_tail  = ds41_ipc_alloc(64L, 0);
+        in->gate_ctr = ds41_ipc_alloc(64L, 0);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[libr4d_deepseek41] ar8 init failed (rank %d, host=%d): %s\n",
                      rank, host, e.what());
@@ -373,10 +397,12 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_kernel(
     const int4* __restrict__ in4, const Ds41Ar8PeerTab* __restrict__ ptab,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs,
-    int n16, int slot_stride16, int rank, int drain, int acq, int pub) {
+    int n16, int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -396,6 +422,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += nt)
@@ -409,10 +436,12 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_elem_kernel(
     const T* __restrict__ in_t, const Ds41Ar8PeerTab* __restrict__ ptab,
     const T* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     T* __restrict__ out_t, unsigned int* __restrict__ seq_ctrs,
-    int nelem, int slot_stride_e, int rank, int drain, int acq, int pub) {
+    int nelem, int slot_stride_e, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -433,6 +462,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_elem_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const T* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride_e;
     for (int k = start + tid; k < end; k += nt) {
@@ -455,10 +485,12 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
     const int4* __restrict__ in4, const Ds41Ar8PeerTab* __restrict__ ptab,
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs,
-    int n16, int slot_stride16, int rank, int drain, int acq, int pub, int pieces) {
+    int n16, int slot_stride16, int rank, int drain, int acq, int pub, int pieces,
+    long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot, (unsigned int)pieces);
     const unsigned int v0 = 2u * s_seq - 1u;
@@ -526,6 +558,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
         if (j > 0) assemble(j - 1);
         r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
     }
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
     assemble(pieces - 1);
 #undef DS41_SH_OFF
 #undef DS41_SH_LEN
@@ -553,10 +586,11 @@ __global__ __launch_bounds__(1024) void ds41_ag8_kernel(
     const int4* __restrict__ my_base, int4* __restrict__ out4,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16,
-    int drain, int acq, int pub) {
+    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -576,6 +610,7 @@ __global__ __launch_bounds__(1024) void ds41_ag8_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += nt) {
@@ -595,10 +630,11 @@ __global__ __launch_bounds__(1024) void ds41_ag8_elem_kernel(
     const E* __restrict__ my_base, E* __restrict__ out_e,
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int nelem, int slot_stride_e, int rank, int row_e, int dp_e, int sp_e,
-    int drain, int acq, int pub) {
+    int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
+    const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -619,6 +655,7 @@ __global__ __launch_bounds__(1024) void ds41_ag8_elem_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
     const E* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride_e;
     for (int k = start + tid; k < end; k += nt) {
@@ -642,7 +679,8 @@ __global__ __launch_bounds__(1024) void ds41_ag8_elem_kernel(
     uint16_t* __restrict__ y, uint32_t y_ld, const Ds41Ar8PeerTab* __restrict__ ptab,              \
     const int4* __restrict__ my_base, unsigned int* __restrict__ my_flags,                         \
     unsigned int* __restrict__ seq_ctrs, int M, uint32_t n, float eps, float wadd,                 \
-    float mult, int slot_stride16, uint32_t ar_ctrl, uint32_t pcn_st0, uint32_t pcn_st1
+    float mult, int slot_stride16, uint32_t ar_ctrl, uint32_t pcn_st0, uint32_t pcn_st1,           \
+    long long* gate, unsigned int* gate_ctr
 
 inline uint32_t ds41_pack_u16x2(int hi, int lo) {
     return ((uint32_t)(hi & 0xffff) << 16) | (uint32_t)(lo & 0xffff);
@@ -671,6 +709,7 @@ __global__ __launch_bounds__(THR) void ds41_ar8_mhc_pcn_wide_kernel(DS41_PCN8_DE
     __shared__ unsigned int s_seq, s_slot;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
+    const long long gate_word = r4d_ar8_link_word(gate, tid);
     const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
 
     r4d_ar8_link_wake<kWs>(ptab);
@@ -688,6 +727,7 @@ __global__ __launch_bounds__(THR) void ds41_ar8_mhc_pcn_wide_kernel(DS41_PCN8_DE
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
     int4* const lds4 = (int4*)x_lds;
@@ -724,6 +764,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(
     r4d_ar8_seq_take_nbt(seq_ctrs, R4D_AR8_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < nbt) {
+        const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
@@ -761,6 +802,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(
             for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[sh_max + k] = o;
         }
         r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
 
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) {
@@ -789,7 +831,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (int row = b - nbt; row < M; row += ep) {
-            ds41_ar_mhc_pcn_row<WF32, THR, 8>(
+            ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
                 x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
                 comb + (long)row * cbp, out + (long)row * op, pre + (long)row * pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
@@ -799,7 +841,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(
         __syncthreads();
         if (tid == 0) {
             const unsigned int prev =
-                __hip_atomic_fetch_add(&tail[1], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_fetch_add(&tail[1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
             if (prev + 1u == (unsigned int)ep) {
                 __hip_atomic_store(&tail[0], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(&tail[1], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -919,28 +961,34 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
 
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
     const uint32_t tid = threadIdx.x;
+    const long long gate_word = r4d_ar8_link_word(gate, tid);
     const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
-    const int nrow = r1 - r0;
 
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    ds41_build_gather_lds(G, r0, nrow, s_i, s_w, s_g);
-
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride16;
     const int wpr = (int)(n >> 3);
     int4* const x4 = (int4*)x;
-    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
-        const int row = k / wpr, i0 = (k - row * wpr) * 8;
-        const int4 gw = ds41_gather_word(G, s_i, s_w, s_g, row, row - r0, i0);
-        x4[k] = gw;
+    /* Chunk rows in slices of <= kOneShotGatherRows so s_i/s_w/s_g never overflow even when nb is
+     * capped by R4D_AR_MAX_BLOCKS or WGP count. */
+    for (int rc0 = r0; rc0 < r1; rc0 += kOneShotGatherRows) {
+        const int rc1 = (rc0 + kOneShotGatherRows < r1) ? (rc0 + kOneShotGatherRows) : r1;
+        ds41_build_gather_lds(G, rc0, rc1 - rc0, s_i, s_w, s_g);
+        for (int k = rc0 * wpr + (int)tid; k < rc1 * wpr; k += (int)THR) {
+            const int row = k / wpr, i0 = (k - row * wpr) * 8;
+            const int4 gw = ds41_gather_word(G, s_i, s_w, s_g, row, row - rc0, i0);
+            x4[k] = gw;
 #pragma unroll 1
-        for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[k] = gw;
+            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[k] = gw;
+        }
+        if (rc1 < r1) lds_barrier();
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
     int4* const lds4 = (int4*)x_lds;
@@ -963,7 +1011,7 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
     if constexpr (CH::on) r4d_chain_done();
 }
 
-template <bool WF32, class CH>
+template <bool WF32, int HCM, class CH>
 __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
     DS41_PCN8_DECL, Ds41GatherArgs G, unsigned int* __restrict__ tail, int nbt) {
     if constexpr (CH::on) r4d_chain_wait();
@@ -971,13 +1019,14 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
     __shared__ Ds41PcnLds pcn_lds;
     __shared__ int   s_i[kMaxGatherSlot];
     __shared__ float s_w[kMaxGatherSlot];
-    __shared__ float s_g[32];
+    __shared__ float s_g[64];
     __shared__ unsigned int s_seq, s_slot;
 
     const int b = (int)blockIdx.x, ep = (int)gridDim.x - nbt, tid = (int)threadIdx.x, nt = (int)THR;
     r4d_ar8_seq_take_nbt(seq_ctrs, R4D_AR8_MAX_BLOCKS, nbt, s_seq, s_slot);
 
     if (b < nbt) {
+        const long long gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
         const int drain = (int)(ar_ctrl & 0xfu), acq = (int)((ar_ctrl >> 4) & 0xfu),
                   pub = (int)((ar_ctrl >> 8) & 0xfu), rank = (int)((ar_ctrl >> 16) & 0xffu);
         ds41_build_gather_lds(G, 0, M, s_i, s_w, s_g);
@@ -1034,6 +1083,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
             for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[sh_max + k] = o;
         }
         r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
+        r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nbt, (unsigned int)tid);
 
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) {
@@ -1064,7 +1114,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
         const int hc = (int)((ar_ctrl >> 24) & 0xffu);
         DS41_UNPACK_PCN_ST(pcn_st0, pcn_st1);
         for (int row = b - nbt; row < M; row += ep) {
-            ds41_ar_mhc_pcn_row<WF32, THR, 8>(
+            ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
                 x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
                 comb + (long)row * cbp, out + (long)row * op, pre + (long)row * pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
@@ -1074,7 +1124,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
         __syncthreads();
         if (tid == 0) {
             const unsigned int prev =
-                __hip_atomic_fetch_add(&tail[1], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_fetch_add(&tail[1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
             if (prev + 1u == (unsigned int)ep) {
                 __hip_atomic_store(&tail[0], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(&tail[1], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -1105,6 +1155,7 @@ int ds41_ar8_init_common(const RadParam* p, int n_p, int rank, int world_size, i
     if (world_size != kWs) return RAD_E_SHAPE;
     const long long ws_p = pgeti_hi(p, n_p, "world_size", world_size);
     if (ws_p != world_size) return RAD_E_SHAPE;
+    if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
     const char* dt_s = r4d_pgets(p, n_p, "dtype");
     int dt_code = r4d_ag_dtype_code(dt_s);
@@ -1174,7 +1225,9 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                        numel <= kR4dArChainMaxElems;
     const Ds41Ar8PeerTab* const peers = peer_tab_of(in);
     const int drain = ds41_ar8_drain(numel), acq = 0, pub = 1;
-    const int max_blk = ds41_ar8_max_blocks();
+    const int wgp_cap = in->n_wgp > 0 ? in->n_wgp : 16;
+    const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
+    const long gate = ds41_link_gate(a);
     const bool use_vec16 = ((total_bytes & 15LL) == 0LL) &&
                            r4d_aligned(tx->data, 16) && r4d_aligned(ty->data, 16);
 
@@ -1182,9 +1235,13 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
         const long long max_chunk_e = in->slot_bytes / esize;
         if (max_chunk_e < 1) return R4D_NO(RAD_E_SCRATCH);
         long long done = 0;
+        long last_early = 0L;
         while (done < numel) {
             const long long rem = numel - done;
             const int ne = (int)(rem > max_chunk_e ? max_chunk_e : rem);
+            const bool last_win = (done + ne >= numel);
+            const long early = (in->host || !last_win) ? 0L : gate;
+            last_early = early;
             int nb = (ne + 1023) / 1024;
             if (nb < 1) nb = 1;
             if (nb > 8) nb = 8;
@@ -1200,7 +1257,9 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  (unsigned int*)(uintptr_t)in->my_flags,
                                  (__hip_bfloat16*)ty->data + done,
                                  (unsigned int*)(uintptr_t)in->my_seq, ne, (int)max_chunk_e,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else if (dt == 1)
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_oneshot_elem_kernel<__half, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
@@ -1209,7 +1268,9 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  (unsigned int*)(uintptr_t)in->my_flags,
                                  (__half*)ty->data + done,
                                  (unsigned int*)(uintptr_t)in->my_seq, ne, (int)max_chunk_e,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_oneshot_elem_kernel<float, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
@@ -1218,20 +1279,26 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  (unsigned int*)(uintptr_t)in->my_flags,
                                  (float*)ty->data + done,
                                  (unsigned int*)(uintptr_t)in->my_seq, ne, (int)max_chunk_e,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             if (rc != RAD_OK) return rc;
             done += ne;
         }
-        return RAD_OK;
+        return last_early ? RAD_LINK_ENDED : RAD_OK;
     }
 
     const long max_chunk16 = in->slot16;
 
     long long done16 = 0;
     const long long total16 = total_bytes / 16LL;
+    long last_early = 0L;
     while (done16 < total16) {
         const long long rem16 = total16 - done16;
         const int n16 = (int)(rem16 > max_chunk16 ? max_chunk16 : rem16);
+        const bool last_win = (done16 + n16 >= total16);
+        const long early = (in->host || !last_win) ? 0L : gate;
+        last_early = early;
         const long long chunk_bytes = (long long)n16 * 16LL;
         const int4* in4  = (const int4*)tx->data + done16;
         int4*       out4 = (int4*)ty->data + done16;
@@ -1257,21 +1324,27 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub, pieces);
+                                 in->rank, drain, acq, pub, pieces,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else if (dt == 1)
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_twoshot_kernel<__half, 8, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub, pieces);
+                                 in->rank, drain, acq, pub, pieces,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_twoshot_kernel<float, 4, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub, pieces);
+                                 in->rank, drain, acq, pub, pieces,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
         } else {
             int nb = (n16 + 1023) / 1024;
             if (nb < 1) nb = 1;
@@ -1285,26 +1358,32 @@ extern "C" int r4d_rad_ds41_ar8_exact(const RadArgs* a, RadStream stream) {
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else if (dt == 1)
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_oneshot_kernel<__half, 8, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
             else
                 rc = R4D_CH_EMIT(chain, stream, (ds41_ar8_oneshot_kernel<float, 4, CH>),
                                  dim3((unsigned)nb), dim3((unsigned)nt), 0,
                                  in4, peers, (const int4*)(uintptr_t)in->my_scratch,
                                  (unsigned int*)(uintptr_t)in->my_flags, out4,
                                  (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                                 in->rank, drain, acq, pub);
+                                 in->rank, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
         }
         if (rc != RAD_OK) return rc;
         done16 += n16;
     }
-    return RAD_OK;
+    return last_early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
@@ -1316,8 +1395,11 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
     const RadTensor* ty = r4d_opt(a, 1);
     if (!tx || !ty || !tx->data || !ty->data || tx->data == ty->data) return R4D_NO(RAD_E_INVAL);
 
-    const int dt = r4d_ag_dtype_code(r4d_gets(a, "dtype"));
-    if (dt < 0) return R4D_NO(RAD_E_DTYPE);
+    const char* dt_s = r4d_gets(a, "dtype");
+    const int dt = r4d_ag_dtype_code(dt_s);
+    const int want_dt = ds41_ag_rad_dtype(dt_s);
+    if (dt < 0 || want_dt < 0) return R4D_NO(RAD_E_DTYPE);
+    if ((int)tx->dtype != want_dt || (int)ty->dtype != want_dt) return R4D_NO(RAD_E_DTYPE);
     const int esize = r4d_ag_esize(dt);
     const long long numel = r4d_numel(tx);
     if (numel <= 0) return R4D_NO(RAD_E_SHAPE);
@@ -1352,7 +1434,9 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && single_win &&
                        numel <= kR4dArChainMaxElems;
     const int drain = ds41_ar8_drain(numel), acq = 0, pub = 1;
-    const int max_blk = ds41_ar8_max_blocks();
+    const int wgp_cap = in->n_wgp > 0 ? in->n_wgp : 16;
+    const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
+    const long gate = ds41_link_gate(a);
     const bool use_vec16 =
         ((nbytes & 15LL) == 0LL) && r4d_aligned(tx->data, 16) && r4d_aligned(ty->data, 16) &&
         ((dpitch * esize) % 16 == 0) &&
@@ -1361,76 +1445,93 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
     if (!use_vec16) {
         const long long slot_e = in->slot_bytes / esize;
         if (slot_e < 1) return R4D_NO(RAD_E_SCRATCH);
-        auto emit_elem = [&](long long xoff, long long yoff, int ne, int re, int dpe, int spe) -> int {
+        auto emit_elem = [&](long long xoff, long long yoff, int ne, int re, int dpe, int spe,
+                             long early) -> int {
             int nb = (ne + 1023) / 1024;
             if (nb < 1) nb = 1;
             if (nb > 8) nb = 8;
             if (nb > max_blk) nb = max_blk;
             if (nb > ne) nb = ne;
             const int nt = ne <= 256 ? 256 : (ne <= 512 ? 512 : 1024);
+            int rc = RAD_OK;
             if (esize == 1)
-                return R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint8_t, CH>),
-                                   dim3((unsigned)nb), dim3((unsigned)nt), 0,
-                                   (const uint8_t*)tx->data + xoff, peers,
-                                   (const uint8_t*)(uintptr_t)in->my_scratch,
-                                   (uint8_t*)ty->data + yoff,
-                                   (unsigned int*)(uintptr_t)in->my_flags,
-                                   (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
-                                   in->rank, re, dpe, spe, drain, acq, pub);
-            if (esize == 2)
-                return R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint16_t, CH>),
-                                   dim3((unsigned)nb), dim3((unsigned)nt), 0,
-                                   (const uint16_t*)tx->data + xoff, peers,
-                                   (const uint16_t*)(uintptr_t)in->my_scratch,
-                                   (uint16_t*)ty->data + yoff,
-                                   (unsigned int*)(uintptr_t)in->my_flags,
-                                   (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
-                                   in->rank, re, dpe, spe, drain, acq, pub);
-            return R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint32_t, CH>),
-                               dim3((unsigned)nb), dim3((unsigned)nt), 0,
-                               (const uint32_t*)tx->data + xoff, peers,
-                               (const uint32_t*)(uintptr_t)in->my_scratch,
-                               (uint32_t*)ty->data + yoff,
-                               (unsigned int*)(uintptr_t)in->my_flags,
-                               (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
-                               in->rank, re, dpe, spe, drain, acq, pub);
+                rc = R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint8_t, CH>),
+                                 dim3((unsigned)nb), dim3((unsigned)nt), 0,
+                                 (const uint8_t*)tx->data + xoff, peers,
+                                 (const uint8_t*)(uintptr_t)in->my_scratch,
+                                 (uint8_t*)ty->data + yoff,
+                                 (unsigned int*)(uintptr_t)in->my_flags,
+                                 (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
+                                 in->rank, re, dpe, spe, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
+            else if (esize == 2)
+                rc = R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint16_t, CH>),
+                                 dim3((unsigned)nb), dim3((unsigned)nt), 0,
+                                 (const uint16_t*)tx->data + xoff, peers,
+                                 (const uint16_t*)(uintptr_t)in->my_scratch,
+                                 (uint16_t*)ty->data + yoff,
+                                 (unsigned int*)(uintptr_t)in->my_flags,
+                                 (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
+                                 in->rank, re, dpe, spe, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
+            else
+                rc = R4D_CH_EMIT(chain, stream, (ds41_ag8_elem_kernel<uint32_t, CH>),
+                                 dim3((unsigned)nb), dim3((unsigned)nt), 0,
+                                 (const uint32_t*)tx->data + xoff, peers,
+                                 (const uint32_t*)(uintptr_t)in->my_scratch,
+                                 (uint32_t*)ty->data + yoff,
+                                 (unsigned int*)(uintptr_t)in->my_flags,
+                                 (unsigned int*)(uintptr_t)in->my_seq, ne, (int)slot_e,
+                                 in->rank, re, dpe, spe, drain, acq, pub,
+                                 (long long*)(uintptr_t)early,
+                                 early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
+            if (rc != RAD_OK) return rc;
+            return early ? RAD_LINK_ENDED : RAD_OK;
         };
+        const long final_early = in->host ? 0L : gate;
         if (numel <= slot_e)
-            return emit_elem(0, 0, (int)numel, (int)row_elems, (int)dpitch, (int)spitch);
+            return emit_elem(0, 0, (int)numel, (int)row_elems, (int)dpitch, (int)spitch, final_early);
         if (row_elems > 0) {
             const long long rows_total = numel / row_elems;
             const long long rpw = slot_e / row_elems;
             if (rpw >= 1) {
                 for (long long r0 = 0; r0 < rows_total; r0 += rpw) {
                     const long long rn = (rows_total - r0 < rpw) ? (rows_total - r0) : rpw;
+                    const bool last = (r0 + rn >= rows_total);
                     const int rc = emit_elem(r0 * spitch, r0 * dpitch, (int)(rn * row_elems),
-                                             (int)row_elems, (int)dpitch, (int)spitch);
-                    if (rc != RAD_OK) return rc;
+                                             (int)row_elems, (int)dpitch, (int)spitch,
+                                             last ? final_early : 0L);
+                    if (rc < 0) return rc;
                 }
-                return RAD_OK;
+                return final_early ? RAD_LINK_ENDED : RAD_OK;
             }
             for (long long m = 0; m < rows_total; ++m) {
                 for (long long c0 = 0; c0 < row_elems; c0 += slot_e) {
                     const long long cw = (row_elems - c0 < slot_e) ? (row_elems - c0) : slot_e;
+                    const bool last = (m + 1 >= rows_total) && (c0 + cw >= row_elems);
                     const int rc = emit_elem(m * spitch + c0, m * dpitch + c0, (int)cw,
-                                             0, (int)row_elems, 0);
-                    if (rc != RAD_OK) return rc;
+                                             0, (int)row_elems, 0, last ? final_early : 0L);
+                    if (rc < 0) return rc;
                 }
             }
-            return RAD_OK;
+            return final_early ? RAD_LINK_ENDED : RAD_OK;
         }
         for (long long off = 0; off < numel; off += slot_e) {
             const long long cn = (numel - off < slot_e) ? (numel - off) : slot_e;
-            const int rc = emit_elem(off, off, (int)cn, 0, (int)dpitch, 0);
-            if (rc != RAD_OK) return rc;
+            const bool last = (off + cn >= numel);
+            const int rc = emit_elem(off, off, (int)cn, 0, (int)dpitch, 0, last ? final_early : 0L);
+            if (rc < 0) return rc;
         }
-        return RAD_OK;
+        return final_early ? RAD_LINK_ENDED : RAD_OK;
     }
 
     const int n16 = (int)(nbytes / 16LL);
     const int row16 = row_elems > 0 ? (int)(row_elems * esize / 16LL) : 0;
     const int dp16  = (int)(dpitch * esize / 16LL);
     const int sp16  = row_elems > 0 ? (int)(spitch * esize / 16LL) : 0;
+    const long final_early = in->host ? 0L : gate;
 
     if (n16 <= (int)in->slot16) {
         int nb = (n16 + 1023) / 1024;
@@ -1439,12 +1540,16 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
         if (nb > max_blk) nb = max_blk;
         if (nb > n16) nb = n16;
         const int nt = n16 <= 256 ? 256 : (n16 <= 512 ? 512 : 1024);
-        return R4D_CH_EMIT(chain, stream, (ds41_ag8_kernel<CH>),
-                           dim3((unsigned)nb), dim3((unsigned)nt), 0,
-                           (const int4*)tx->data, peers, (const int4*)(uintptr_t)in->my_scratch,
-                           (int4*)ty->data, (unsigned int*)(uintptr_t)in->my_flags,
-                           (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
-                           in->rank, row16, dp16, sp16, drain, acq, pub);
+        const int rc = R4D_CH_EMIT(chain, stream, (ds41_ag8_kernel<CH>),
+                                   dim3((unsigned)nb), dim3((unsigned)nt), 0,
+                                   (const int4*)tx->data, peers, (const int4*)(uintptr_t)in->my_scratch,
+                                   (int4*)ty->data, (unsigned int*)(uintptr_t)in->my_flags,
+                                   (unsigned int*)(uintptr_t)in->my_seq, n16, (int)in->slot16,
+                                   in->rank, row16, dp16, sp16, drain, acq, pub,
+                                   (long long*)(uintptr_t)final_early,
+                                   final_early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
+        if (rc != RAD_OK) return rc;
+        return final_early ? RAD_LINK_ENDED : RAD_OK;
     }
 
     /* Windowed large all_gather (prefill / large table). */
@@ -1455,6 +1560,7 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
             for (int r0 = 0; r0 < rows_total; r0 += rpw) {
                 const int rn = (rows_total - r0 < rpw) ? (rows_total - r0) : rpw;
                 const int cn16 = rn * row16;
+                const long early = (r0 + rn >= rows_total) ? final_early : 0L;
                 int nb = (cn16 + 1023) / 1024;
                 if (nb < 1) nb = 1;
                 if (nb > 8) nb = 8;
@@ -1466,14 +1572,17 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
                                            (int4*)ty->data + (size_t)r0 * dp16,
                                            (unsigned int*)(uintptr_t)in->my_flags,
                                            (unsigned int*)(uintptr_t)in->my_seq, cn16, (int)in->slot16,
-                                           in->rank, row16, dp16, sp16, drain, acq, pub);
+                                           in->rank, row16, dp16, sp16, drain, acq, pub,
+                                           (long long*)(uintptr_t)early,
+                                           early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
                 if (rc != RAD_OK) return rc;
             }
-            return RAD_OK;
+            return final_early ? RAD_LINK_ENDED : RAD_OK;
         }
         for (int m = 0; m < rows_total; ++m) {
             for (int c0 = 0; c0 < row16; c0 += (int)in->slot16) {
                 const int cw16 = (row16 - c0 < (int)in->slot16) ? (row16 - c0) : (int)in->slot16;
+                const long early = ((m + 1 >= rows_total) && (c0 + cw16 >= row16)) ? final_early : 0L;
                 int nb = (cw16 + 1023) / 1024;
                 if (nb < 1) nb = 1;
                 if (nb > 8) nb = 8;
@@ -1485,14 +1594,17 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
                                            (int4*)ty->data + (size_t)m * dp16 + c0,
                                            (unsigned int*)(uintptr_t)in->my_flags,
                                            (unsigned int*)(uintptr_t)in->my_seq, cw16, (int)in->slot16,
-                                           in->rank, 0, row16, 0, drain, acq, pub);
+                                           in->rank, 0, row16, 0, drain, acq, pub,
+                                           (long long*)(uintptr_t)early,
+                                           early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
                 if (rc != RAD_OK) return rc;
             }
         }
-        return RAD_OK;
+        return final_early ? RAD_LINK_ENDED : RAD_OK;
     }
     for (int off16 = 0; off16 < n16; off16 += (int)in->slot16) {
         const int cn16 = (n16 - off16 < (int)in->slot16) ? (n16 - off16) : (int)in->slot16;
+        const long early = (off16 + cn16 >= n16) ? final_early : 0L;
         int nb = (cn16 + 1023) / 1024;
         if (nb < 1) nb = 1;
         if (nb > 8) nb = 8;
@@ -1504,10 +1616,12 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
                                    (int4*)ty->data + off16,
                                    (unsigned int*)(uintptr_t)in->my_flags,
                                    (unsigned int*)(uintptr_t)in->my_seq, cn16, (int)in->slot16,
-                                   in->rank, 0, dp16, 0, drain, acq, pub);
+                                   in->rank, 0, dp16, 0, drain, acq, pub,
+                                   (long long*)(uintptr_t)early,
+                                   early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);
         if (rc != RAD_OK) return rc;
     }
-    return RAD_OK;
+    return final_early ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
@@ -1539,7 +1653,7 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
         (tw->dtype != RAD_F32 && tw->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
 
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 32 || tx->shape[1] != n ||
+    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 64 || tx->shape[1] != n ||
         !r4d_contig(tx) || !r4d_aligned(tx->data, 16) || to->data == th->data ||
         th->rank != 2 || th->shape[0] < tx->shape[0] || th->shape[1] != hc * n || th->stride[1] != 1 ||
         tpo->rank != 2 || tpo->shape[0] < tx->shape[0] || tpo->shape[1] != hc || tpo->stride[1] != 1 ||
@@ -1572,29 +1686,45 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
     const uint32_t pcn_st1 = ds41_pack_u16x2((int)tpre->stride[0], (int)tpre->stride[1]);
     const int tail_min = ds41_ar8_tail_min(a);
     const long sh_max = (n16 + kWs - 1) / kWs;
+    const long early = in->host ? 0L : ds41_link_gate(a);
+    const int wgp_cap = in->n_wgp > 0 ? in->n_wgp : 16;
+    const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
+    int tail_cap = max_blk;
+    if (in->host && tail_cap > 4) tail_cap = 4;
+    if (chain && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
+    if (tail_cap > 24) tail_cap = 24;
 
-    if (M > tail_min && M <= 32 && 2L * sh_max <= in->slot16) {
+    if (M > tail_min && M <= 64 && 2L * sh_max <= in->slot16 && tail_cap >= 2) {
         int nbt = (int)((sh_max + 255L) / 256L);
+        int nbt_lim = in->host ? 2 : (tail_cap / 3);
+        if (nbt_lim < 1) nbt_lim = 1;
+        if (nbt_lim > 8) nbt_lim = 8;
+        if (nbt_lim >= tail_cap) nbt_lim = tail_cap - 1;
         if (nbt < 1) nbt = 1;
-        if (nbt > (in->host ? 2 : 8)) nbt = in->host ? 2 : 8;
-        /* Keep nbt + ep <= 24 (< 32 WGPs on gfx1201) so transport and epilogue blocks always fit
-         * concurrently regardless of hardware workgroup dispatch order. */
-        const int ep_cap = in->host ? 2 : 16;
-        const int ep = M > ep_cap ? ep_cap : M;
+        if (nbt > nbt_lim) nbt = nbt_lim;
+        const int ep_lim = tail_cap - nbt;
+        int ep = M > ep_lim ? ep_lim : M;
+        if (ep < 1) ep = 1;
         const dim3 grid((unsigned)(nbt + ep));
 #define DS41_PCN8_TAIL(WF, HM)                                                                     \
-    return R4D_CH_EMIT(chain, stream, (ds41_ar8_mhc_pcn_tail_kernel<WF, HM, CH>),                  \
-                       grid, dim3(1024), 0,                                                        \
-                       (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],         \
-                       (const float*)tpo->data, (const float*)tcb->data,                           \
-                       (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,          \
-                       (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                   \
-                       (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                 \
-                       (const int4*)(uintptr_t)in->my_scratch,                                     \
-                       (unsigned int*)(uintptr_t)in->my_flags,                                     \
-                       (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,            \
-                       mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1,                           \
-                       (unsigned int*)(uintptr_t)in->my_tail, nbt)
+    do {                                                                                           \
+        const int rc = R4D_CH_EMIT(                                                                \
+            chain, stream, (ds41_ar8_mhc_pcn_tail_kernel<WF, HM, CH>),                             \
+            grid, dim3(1024), 0,                                                                   \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (const float*)tpo->data, (const float*)tcb->data,                                      \
+            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
+            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
+            (const int4*)(uintptr_t)in->my_scratch,                                                \
+            (unsigned int*)(uintptr_t)in->my_flags,                                                \
+            (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,                       \
+            mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1,                                      \
+            (long long*)(uintptr_t)early,                                                          \
+            early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr,                              \
+            (unsigned int*)(uintptr_t)in->my_tail, nbt);                                           \
+        return rc == RAD_OK ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;                              \
+    } while (0)
         if (tw->dtype == RAD_F32) {
             if (hc <= 4) DS41_PCN8_TAIL(true, 4);
             DS41_PCN8_TAIL(true, 8);
@@ -1605,20 +1735,28 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
 #undef DS41_PCN8_TAIL
     }
 
-    const int nb = M < 8 ? M : 8;
+    int nb = M < 8 ? M : 8;
+    if (nb > max_blk) nb = max_blk;
+    if (nb < 1) nb = 1;
     const uint32_t lds_bytes = (uint32_t)((size_t)n * sizeof(uint16_t));
 #define DS41_PCN8_WIDE(WF, HM)                                                                     \
-    return R4D_CH_EMIT(chain, stream, (ds41_ar8_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),            \
-                       dim3((unsigned)nb), dim3(1024), lds_bytes,                                  \
-                       (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],         \
-                       (const float*)tpo->data, (const float*)tcb->data,                           \
-                       (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,          \
-                       (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                   \
-                       (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                 \
-                       (const int4*)(uintptr_t)in->my_scratch,                                     \
-                       (unsigned int*)(uintptr_t)in->my_flags,                                     \
-                       (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,            \
-                       mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1)
+    do {                                                                                           \
+        const int rc = R4D_CH_EMIT(                                                                \
+            chain, stream, (ds41_ar8_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),                       \
+            dim3((unsigned)nb), dim3(1024), lds_bytes,                                             \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (const float*)tpo->data, (const float*)tcb->data,                                      \
+            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
+            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
+            (const int4*)(uintptr_t)in->my_scratch,                                                \
+            (unsigned int*)(uintptr_t)in->my_flags,                                                \
+            (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,                       \
+            mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1,                                      \
+            (long long*)(uintptr_t)early,                                                          \
+            early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr);                             \
+        return rc == RAD_OK ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;                              \
+    } while (0)
     if (tw->dtype == RAD_F32) {
         if (hc <= 4) DS41_PCN8_WIDE(true, 4);
         DS41_PCN8_WIDE(true, 8);
@@ -1672,7 +1810,7 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
         (tsh && (tsh->dtype != RAD_BF16 || (tsg->dtype != RAD_BF16 && tsg->dtype != RAD_F32))))
         return R4D_NO(RAD_E_DTYPE);
 
-    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 32 || tx->shape[1] != n ||
+    if (tx->rank != 2 || tx->shape[0] < 1 || tx->shape[0] > 64 || tx->shape[1] != n ||
         !r4d_contig(tx) || !r4d_aligned(tx->data, 16) || to->data == th->data)
         return R4D_NO(RAD_E_SHAPE);
     const int M = (int)tx->shape[0];
@@ -1732,47 +1870,77 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
     const uint32_t pcn_st1 = ds41_pack_u16x2((int)tpre->stride[0], (int)tpre->stride[1]);
     const int tail_min = ds41_ar8_tail_min(a);
     const long sh_max = (n16 + kWs - 1) / kWs;
+    const long early = in->host ? 0L : ds41_link_gate(a);
+    const int wgp_cap = in->n_wgp > 0 ? in->n_wgp : 16;
+    const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
+    int tail_cap = max_blk;
+    if (in->host && tail_cap > 4) tail_cap = 4;
+    if (chain && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
+    if (tail_cap > 24) tail_cap = 24;
 
-    if (M > tail_min && M <= 32 && 2L * sh_max <= in->slot16) {
+    if (M > tail_min && M <= 64 && 2L * sh_max <= in->slot16 && tail_cap >= 2) {
         int nbt = (int)((sh_max + 255L) / 256L);
+        int nbt_lim = in->host ? 2 : (tail_cap / 3);
+        if (nbt_lim < 1) nbt_lim = 1;
+        if (nbt_lim > 8) nbt_lim = 8;
+        if (nbt_lim >= tail_cap) nbt_lim = tail_cap - 1;
         if (nbt < 1) nbt = 1;
-        if (nbt > (in->host ? 2 : 8)) nbt = in->host ? 2 : 8;
-        const int ep_cap = in->host ? 2 : 16;
-        const int ep = M > ep_cap ? ep_cap : M;
+        if (nbt > nbt_lim) nbt = nbt_lim;
+        const int ep_lim = tail_cap - nbt;
+        int ep = M > ep_lim ? ep_lim : M;
+        if (ep < 1) ep = 1;
         const dim3 grid((unsigned)(nbt + ep));
-#define DS41_GPCN8_TAIL(WF)                                                                        \
-    return R4D_CH_EMIT(chain, stream, (ds41_ar8_gather_mhc_pcn_tail_kernel<WF, CH>),               \
-                       grid, dim3(1024), 0,                                                        \
-                       (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],         \
-                       (const float*)tpo->data, (const float*)tcb->data,                           \
-                       (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,          \
-                       (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                   \
-                       (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                 \
-                       (const int4*)(uintptr_t)in->my_scratch,                                     \
-                       (unsigned int*)(uintptr_t)in->my_flags,                                     \
-                       (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,            \
-                       mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1, G,                        \
-                       (unsigned int*)(uintptr_t)in->my_tail, nbt)
-        if (tw->dtype == RAD_F32) DS41_GPCN8_TAIL(true);
-        DS41_GPCN8_TAIL(false);
+#define DS41_GPCN8_TAIL(WF, HM)                                                                    \
+    do {                                                                                           \
+        const int rc = R4D_CH_EMIT(                                                                \
+            chain, stream, (ds41_ar8_gather_mhc_pcn_tail_kernel<WF, HM, CH>),                      \
+            grid, dim3(1024), 0,                                                                   \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (const float*)tpo->data, (const float*)tcb->data,                                      \
+            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
+            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
+            (const int4*)(uintptr_t)in->my_scratch,                                                \
+            (unsigned int*)(uintptr_t)in->my_flags,                                                \
+            (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,                       \
+            mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1,                                      \
+            (long long*)(uintptr_t)early,                                                          \
+            early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr, G,                           \
+            (unsigned int*)(uintptr_t)in->my_tail, nbt);                                           \
+        return rc == RAD_OK ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;                              \
+    } while (0)
+        if (tw->dtype == RAD_F32) {
+            if (hc <= 4) DS41_GPCN8_TAIL(true, 4);
+            DS41_GPCN8_TAIL(true, 8);
+        } else {
+            if (hc <= 4) DS41_GPCN8_TAIL(false, 4);
+            DS41_GPCN8_TAIL(false, 8);
+        }
 #undef DS41_GPCN8_TAIL
     }
 
     int nb = M < 8 ? M : 8;
-    if (M > nb * kOneShotGatherRows) nb = (M + kOneShotGatherRows - 1) / kOneShotGatherRows;
+    if (nb > max_blk) nb = max_blk;
+    if (nb < 1) nb = 1;
     const uint32_t lds_bytes = (uint32_t)((size_t)n * sizeof(uint16_t));
 #define DS41_GPCN8_WIDE(WF, HM)                                                                    \
-    return R4D_CH_EMIT(chain, stream, (ds41_ar8_gather_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),     \
-                       dim3((unsigned)nb), dim3(1024), lds_bytes,                                  \
-                       (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],         \
-                       (const float*)tpo->data, (const float*)tcb->data,                           \
-                       (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,          \
-                       (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                   \
-                       (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                 \
-                       (const int4*)(uintptr_t)in->my_scratch,                                     \
-                       (unsigned int*)(uintptr_t)in->my_flags,                                     \
-                       (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,            \
-                       mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1, G)
+    do {                                                                                           \
+        const int rc = R4D_CH_EMIT(                                                                \
+            chain, stream, (ds41_ar8_gather_mhc_pcn_wide_kernel<WF, 1024, HM, CH>),                \
+            dim3((unsigned)nb), dim3(1024), lds_bytes,                                             \
+            (uint16_t*)tx->data, (const uint16_t*)th->data, (int)th->stride[0],                    \
+            (const float*)tpo->data, (const float*)tcb->data,                                      \
+            (uint16_t*)to->data, (int)to->stride[0], (const float*)tpre->data,                     \
+            (uint16_t*)txc->data, (uint32_t)txc->stride[0], tw->data,                              \
+            (uint16_t*)ty->data, (uint32_t)y_ld, peers,                                            \
+            (const int4*)(uintptr_t)in->my_scratch,                                                \
+            (unsigned int*)(uintptr_t)in->my_flags,                                                \
+            (unsigned int*)(uintptr_t)in->my_seq, M, (uint32_t)n, eps, wadd,                       \
+            mult, (int)in->slot16, ar_ctrl, pcn_st0, pcn_st1,                                      \
+            (long long*)(uintptr_t)early,                                                          \
+            early ? (unsigned int*)(uintptr_t)in->gate_ctr : nullptr, G);                          \
+        return rc == RAD_OK ? (early ? RAD_LINK_ENDED : RAD_OK) : rc;                              \
+    } while (0)
     if (tw->dtype == RAD_F32) {
         if (hc <= 4) DS41_GPCN8_WIDE(true, 4);
         DS41_GPCN8_WIDE(true, 8);

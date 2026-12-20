@@ -1099,7 +1099,10 @@ static bool argather_asked() { return ds41_opt_on("RADIANCE_DS41_ARGATHER"); }
 static rad_op ar_gather_post_collapse_norm(RadBuilder* b, const Model& m, const MoeQ& moe, int64_t rows,
                                            rad_weight w, rad_buf h, rad_buf post, rad_buf comb, rad_buf out,
                                            rad_buf pre, rad_buf x, rad_buf y) {
-    if (!argather_asked() || m.g.world != 8 || moe.gather_inv || moe.op_combine || !moe.op_gather) return 0;
+    if (!argather_asked() || m.g.world != 8 || moe.gather_inv || moe.op_combine || !moe.op_gather ||
+        ar_wide_write_rows(m.g) < 1 || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
+        (m.c.n_embd % 16) != 0 || m.c.hc < 2 || m.c.hc > 8 || moe.c.top_k < 1 || moe.c.top_k > 32)
+        return 0;
     const MoeQ::Wire& mw = moe.w;
     const rad_buf in = mw.h.x;
     const int64_t ar_rows = std::min<int64_t>(std::min<int64_t>(rows, ar_wide_norm_max_rows_ktq(m.g)), moe.c.rows);
