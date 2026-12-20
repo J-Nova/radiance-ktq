@@ -2097,6 +2097,47 @@ void test_r6_kernels(const RadKernelInfo* k_had128, const RadKernelInfo* k_had25
         std::printf("  ok verify_had_quant_i8g (g=%d)       md=%d ms=%.2e chain_eq=1\n", grp, md, ms);
     }
 
+    /* 1b. Issue #404 regression: 3D bf16[64, 24, 128] -> i8[64, 3072], f32[64, 24] (n=3072). */
+    for (int grp : {128, 256}) {
+        const RadKernelInfo* k = (grp == 128) ? k_had128 : k_had256;
+        const int M = 64, H = 24, D = 128, n = H * D;
+        std::vector<uint16_t> hx((size_t)M * n);
+        std::vector<float> hxf((size_t)M * n);
+        for (size_t i = 0; i < hx.size(); ++i) {
+            hx[i] = f2bf(rndf(-2.5f, 2.5f));
+            hxf[i] = bf2f(hx[i]);
+        }
+        std::vector<int8_t> rq;
+        std::vector<float> rs;
+        ref_had_quant_i8g(hxf, M, n, grp, rq, rs);
+
+        DevBuf<uint16_t> dx((size_t)M * n);
+        DevBuf<int8_t>   dq((size_t)M * n);
+        DevBuf<float>    ds((size_t)M * (n / grp));
+        dx.from_host(hx);
+
+        RadTensor ts[3] = {
+            mk_t(dx.ptr, RAD_BF16, {M, H, D}),
+            mk_t(dq.ptr, RAD_I8,   {M, n}),
+            mk_t(ds.ptr, RAD_F32,  {M, n / grp}),
+        };
+        RadParam ps[5] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("group", grp),
+            RAD_STR("dtype", "bf16"), RAD_INT("chain", 1),
+        };
+        RadArgs a{ ts, 3, ps, 5, nullptr, 0, nullptr };
+        check(k->launch(&a, nullptr) == RAD_OK, "verify_had_quant_i8g 3D [64,24,128] launch");
+        HIPCHECK(hipDeviceSynchronize());
+        auto qh = dq.to_host();
+        auto sh = ds.to_host();
+        int md = 0;
+        for (size_t i = 0; i < rq.size(); ++i) md = std::max(md, std::abs((int)qh[i] - (int)rq[i]));
+        float ms = 0.0f;
+        for (size_t i = 0; i < rs.size(); ++i) ms = std::max(ms, std::fabs(sh[i] - rs[i]));
+        check(md <= 1 && ms < 1e-4f, "verify_had_quant_i8g 3D [64,24,128] parity");
+        std::printf("  ok verify_had_quant_i8g 3D (g=%d)    md=%d ms=%.2e\n", grp, md, ms);
+    }
+
     /* 2. dsp8_merge (M=1, R=8, W=2 and W=4, chain=0/1). */
     for (int W : {2, 4}) {
         const int R = 8;

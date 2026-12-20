@@ -168,6 +168,23 @@ static inline long long r4d_rows_pitch(const RadTensor* t, long long n, long lon
     return trail == n ? r4d_row_pitch(t) : -1;
 }
 
+/* Same as r4d_rows_pitch(), plus 1D/2D column-sliced or padded rows where the last axis is >= n
+ * with unit stride. Falls through to r4d_rows_pitch() for 3D+ tensors such as [M, n_head, head_dim]
+ * where trailing axes fold to n (for example bf16[64, 24, 128] with n = 3072). */
+static inline long long r4d_rows_pitch_ge(const RadTensor* t, long long n, long long* rows) {
+    if (!t || t->rank < 1 || n <= 0) return -1;
+    if (t->rank == 1) {
+        if (t->stride[0] != 1 || (long long)t->shape[0] < n) return -1;
+        *rows = (long long)t->shape[0] / n;
+        return n;
+    }
+    if (t->rank == 2 && t->stride[1] == 1 && (long long)t->shape[1] >= n) {
+        *rows = (long long)t->shape[0];
+        return (long long)t->stride[0];
+    }
+    return r4d_rows_pitch(t, n, rows);
+}
+
 /* An attention operand, [tokens, heads * head_dim] over its trailing axes: the token count, head
  * count and row pitch in elements. False when the trailing axes are not whole heads or no single
  * pitch describes the rows. */
