@@ -31,6 +31,7 @@ typedef struct {
     int form;     /* 0 = auto, 1 = decode, 2 = prefill */
     int i8_wide;
     int bm128_mult; /* default 64 when i8_wide != 0; KTQI_MOE_BM128_MULT=0 disables */
+    int up_rw;      /* 0 = auto (96 at T >= 32768 with shared_suh, else 64), or explicit 64|96|128 */
     int h_a8;     /* benchmark-only opt-in (default 0) */
     int shared_suh; /* 1 = auto-detect layer-shared suh fast path (default 1; KTQI_MOE_SHARED_SUH=0 disables) */
     int ksn_set;
@@ -75,6 +76,16 @@ static void moe_env_load_now(KtqiMoeEnv* out) {
         out->bm128_mult = (v > 0 && v <= 1024) ? v : 0;
     } else {
         out->bm128_mult = out->i8_wide ? KTQI_MOE_BM128_MULT_DEFAULT : 0;
+    }
+
+    /* KTQI_MOE_UP_RW=64|96|128: override prefill rows/unit for moe_ktq_up I8 wide mode
+     * (unset/0 defaults to 96 at T >= KTQI_MOE_UP_RW_DEFAULT_MIN_T with shared_suh, else 64). */
+    const char* ur = getenv("KTQI_MOE_UP_RW");
+    if (ur && *ur) {
+        const int v = atoi(ur);
+        out->up_rw = (v == 64 || v == 96 || v == 128) ? v : 0;
+    } else {
+        out->up_rw = 0;
     }
 
     /* KTQI_MOE_H_A8=1 (benchmark-only opt-in, default 0; not part of the supported serving contract):
@@ -138,6 +149,7 @@ typedef struct {
     int i8_wide_set;  /* 1 if option.moe-i8-wide-mult was delivered */
     int i8_wide_mult; /* default 16; 0 disables wide i8 tiles */
     int bm128_mult;   /* from KTQI_MOE_BM128_MULT (default 64 when i8_wide; 0 disables) */
+    int up_rw;        /* from KTQI_MOE_UP_RW (0 = auto, or explicit 64|96|128) */
     int ksn_set;      /* 1 if option.moe-ksn != "auto" */
     int ksn_val;
 } KtqiMoeInst;
@@ -194,6 +206,7 @@ static void moe_resolve_opts(const RadArgs* a, KtqiMoeInst* out) {
     out->shared_suh = env->shared_suh;
     out->i8_wide_mult = env->i8_wide ? 16 : 0;
     out->bm128_mult = env->bm128_mult;
+    out->up_rw = env->up_rw;
     out->ksn_set = env->ksn_set;
     out->ksn_val = env->ksn_val;
     const KtqiMoeInst* inst = a ? (const KtqiMoeInst*)a->instance : NULL;
@@ -352,18 +365,43 @@ static int64_t region_bytes(const KtqiMoeGeom* g, int64_t T, int mode) {
     if (mode == KTQI_MOE_MODE_F16 && is_dn && g->h_rot) return 0;
     return (T * mats * g->K * 2 + 255) / 256 * 256;
 }
+/* Upper bound on T where moe_auto_pick(W_moe=K, hidden=y_cols, T, n_expert, is_prefill) can return F16
+ * (leaving down_h_a8 == 0 when AUTO + h_rot + h_a8). Returns 0 when AUTO/I8 is guaranteed for every T. */
+static int64_t down_auto_f16_max_T(const KtqiMoeGeom* g) {
+    if (g->K <= 512 && g->y_cols >= 2560) return 95;
+    if (g->K >= 1024) {
+        /* When form != prefill, n_expert >= 256, and top_k >= 2, every T <= 511 stays on rw=16
+         * (rows <= 256 and T <= 2 * n_expert), so moe_auto_pick returns AUTO, never F16. */
+        if (moe_env()->form != 2 && g->n_expert >= 256 && g->top_k >= 2 &&
+            (511 + g->top_k - 1) / g->top_k <= 256)
+            return 0;
+        return 511;
+    }
+    return 127;
+}
 static int64_t scratch_bytes(const KtqiMoeGeom* g, int64_t T, const KtqiMoeInst* opt) {
     /* either form's unit table (the form is the launch's: its T) */
     const int is_gu = g->op == KTQI_MOE_GATE_UP || g->op == KTQI_MOE_GATE_UP4;
+    const int is_dn = g->op == KTQI_MOE_DOWN || g->op == KTQI_MOE_DOWN4;
     const int pre_mt = is_gu ? KTQI_MOE_GU_MT : KTQI_MOE_MT;
     const int64_t u16 = ktqi_moe_unit_bytes(T, g->n_expert, 16);
     const int64_t upre = ktqi_moe_unit_bytes(T, g->n_expert, 16 * pre_mt);
     if (g->op == KTQI_MOE_DOWN_GATHER) {
-        const int guaranteed_h_a8 = g->h_rot && opt->h_a8 && opt->mode == KTQI_MOE_MODE_I8;
-        const int64_t reg_b = guaranteed_h_a8 ? 0 : region_bytes(g, T, KTQI_MOE_MODE_I8);
+        int64_t reg_b = region_bytes(g, T, KTQI_MOE_MODE_I8);
+        if (g->h_rot && opt->h_a8) {
+            if (opt->mode == KTQI_MOE_MODE_I8) {
+                reg_b = 0;
+            } else if (opt->mode == KTQI_MOE_MODE_AUTO) {
+                const int64_t cap = down_auto_f16_max_T(g);
+                reg_b = cap == 0 ? 0 : region_bytes(g, T < cap ? T : cap, KTQI_MOE_MODE_I8);
+            }
+        }
         return (u16 > upre ? u16 : upre) + reg_b + ktqi_moe_acc_bytes(g->M, g->y_cols) + ktqi_moe_ovf_bytes();
     }
-    return (u16 > upre ? u16 : upre) + region_bytes(g, T, opt->mode) + ks_scratch_bytes(g, opt->mode, opt->ksn_set);
+    const int down_reg_zero = is_dn && g->h_rot && opt->h_a8 &&
+                              (opt->mode == KTQI_MOE_MODE_AUTO || opt->mode == KTQI_MOE_MODE_I8);
+    const int64_t reg_b = down_reg_zero ? 0 : region_bytes(g, T, opt->mode);
+    return (u16 > upre ? u16 : upre) + reg_b + ks_scratch_bytes(g, opt->mode, opt->ksn_set);
 }
 static int64_t op_scratch(const RadArgs* a, int op) {
     KtqiMoeGeom g;
@@ -498,7 +536,8 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     /* the int8 tile alone: wide rw=64 tiles when T >= moe-i8-wide-mult * n_expert (default 16;
      * 0 or KTQI_MOE_I8_WIDE=0 disables). For down (MATS=1, !up), switch to BM=128 (rw=128, NPW=1, MT=8)
      * when min_cols >= 1024, T >= bm128_mult * n_expert (default 64; KTQI_MOE_BM128_MULT=0 disables),
-     * and unchained. */
+     * and unchained. For up (MATS=1, RELU2), use NPW=1 rw=96 (MT=6, default at T >= 32768 with shared_suh)
+     * or rw=128 (MT=8) via KTQI_MOE_UP_RW=64|96|128 when unchained. */
     const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     if (is_prefill && mode == KTQI_MOE_MODE_I8 && opt.i8_wide_mult > 0 &&
         T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
@@ -506,10 +545,14 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         int64_t min_cols = g.K;
         for (int c = 0; c < n_class; ++c)
             if (g.K_q[c] < min_cols) min_cols = g.K_q[c];
+        const int allow_wide_rw = !(chain && (T + g.top_k - 1) / g.top_k <= 64);
         if (!gate_up && !is_up && min_cols >= 1024 && opt.bm128_mult > 0 && g.n_expert > 0 &&
-            T >= (int64_t)opt.bm128_mult * g.n_expert &&
-            !(chain && (T + g.top_k - 1) / g.top_k <= 64))
+            T >= (int64_t)opt.bm128_mult * g.n_expert && allow_wide_rw) {
             rw = ktqi_moe_rw_i8_bm128();
+        } else if (is_up && allow_wide_rw) {
+            if (opt.up_rw == 96) rw = ktqi_moe_rw_i8_up_mt6();
+            else if (opt.up_rw == 128) rw = ktqi_moe_rw_i8_bm128();
+        }
     }
     const int64_t max_u = ktqi_moe_max_units(T, g.n_expert, rw);
     const int dn_narrow = is_dn && g.y_cols <= 1024 && g.K >= 1024;
