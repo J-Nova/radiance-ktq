@@ -233,8 +233,22 @@ int  r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int operand, cons
 /* KFD gfx12 topology gate. */
 int r4d_nemochonk_check_kfd_topology(const char* root);
 
+/* Flash-422B shape descriptors for new compute, N-rank collective, and sequential MTP ops. */
+int r4d_shape_nemo_gdp_clamp_a(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_nemo_router_sigmoid_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_nemo_router_sigmoid_topk_scatter(const RadParam* p, int n_p, int operand,
+                                               RadOpdDesc* out);
+int r4d_shape_nemo_sdsa_tp_q_exchange(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int r4d_shape_nemo_sdsa_tp_o_exchange_i8g(const RadParam* p, int n_p, int operand,
+                                          RadOpdDesc* out);
+int r4d_shape_nemo_mtp_join_norm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                               RadOpdDesc* out);
+
 #ifdef __cplusplus
 }
 #endif
+
+#include "r4d_flash_nrank_decl.h"
+#include "r4d_flash_compute_decl.h"
 
 #endif /* R4D_NEMOCHONK_PLUGIN_H */

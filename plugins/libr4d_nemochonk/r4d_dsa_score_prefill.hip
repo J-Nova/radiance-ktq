@@ -3,11 +3,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance libr4d/r4d_ernie_dsa.hip (v2.11.0).
 /* r4d_dsa_score_prefill.hip: Wide 8-wave RDNA 4 FP8 WMMA dsa_token_score override for
- * NemoChonk prefill (heads = 4, n = 128, M >= 65).
+ * NemoChonk prefill (heads in {4, 8}, n = 128, M >= 65).
  *
  * Design:
- *   - 256 threads (8 wave32s) arranged as 4 row-waves x 2 key-waves covering 64 query rows
- *     (16 WMMA tiles) x 64 keys (4 pages of 16 tokens) per tile iteration.
+ *   - 256 threads (8 wave32s) arranged as 4 row-waves x 2 key-waves covering 64 query rows (h=4)
+ *     or 32 query rows (h=8), i.e. 16 WMMA tiles x 64 keys (4 pages of 16 tokens) per iteration.
  *   - Each wave holds only 4 query tiles (af[4][8] = 64 VGPRs) and 4 accumulators (32 VGPRs)
  *     in registers, cutting VGPR pressure vs 8-tile kernels while giving 4x K-tile reuse across
  *     row-waves inside the workgroup (~10 KiB LDS total).
@@ -27,6 +27,7 @@
 #include "r4d_args.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_flash_compute_decl.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -39,12 +40,10 @@ typedef float dsa_f4  __attribute__((ext_vector_type(4)));
 constexpr int kFThreads = 256;
 constexpr int kFWaves   = 8;
 constexpr int kFKeys    = 64;   /* 4 pages x 16 tokens */
-constexpr int kFRgW     = 4;    /* WMMA tiles per wave (16 query rows x 4 heads) */
+constexpr int kFRgW     = 4;    /* WMMA tiles per wave (16 (row, head) slots/tile) */
 constexpr int kFRowW    = 4;    /* row-waves */
 constexpr int kFKeyW    = 2;    /* key-waves */
-constexpr int kFRpt     = 4;    /* query rows per WMMA tile */
-constexpr int kFNr      = kFRowW * kFRgW * kFRpt; /* 64 query rows/block */
-constexpr int kFSlots   = kFRowW * kFRgW * 16;    /* 256 (row, head) slots */
+constexpr int kFSlots   = kFRowW * kFRgW * 16;    /* 256 (row, head) slots (1 KiB coeffs) */
 constexpr int kFIter    = 32;   /* max 64-key tiles per block (2048 keys/block) */
 
 struct DsaScoreFastArgs {
@@ -117,9 +116,15 @@ void dsa_fast_rebase_cu_kernel(const int32_t* __restrict__ cu, int32_t* __restri
         out[(int64_t)i * os] = cu[(int64_t)i * cs] - row0;
 }
 
-template <bool BS16_FAST>
+template <int HEADS, bool BS16_FAST>
 __global__ __launch_bounds__(kFThreads)
-void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
+void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
+    static_assert(HEADS == 4 || HEADS == 8, "HEADS must be 4 or 8");
+    constexpr int kHShift = (HEADS == 8) ? 3 : 2;
+    constexpr int kHMask  = HEADS - 1;
+    constexpr int kFRpt   = 16 / HEADS;                 /* 4 (h=4) or 2 (h=8) query rows/tile */
+    constexpr int kFNr    = kFRowW * kFRgW * kFRpt;     /* 64 (h=4) or 32 (h=8) query rows/WG */
+
     __shared__ __align__(16) uint8_t kb[kFKeys * 128];
     __shared__ int   sh_seq[kFNr], sh_rem[kFNr];
     __shared__ int   sh_seq_min, sh_seq_max, rem_k;
@@ -204,8 +209,8 @@ void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
     {
         const int s = tid;
         const int gtile = s >> 4;
-        const int rr    = (s & 15) >> 2;
-        const int h     = s & 3;
+        const int rr    = (s & 15) >> kHShift;
+        const int h     = s & kHMask;
         const int k     = gtile * kFRpt + rr;
         const bool ok   = (lr0 + k < a.rows) && (sh_seq[k] >= 0);
         coeffs[s] = ok ? dsa_ldg_f32(a.qs + (int64_t)(lr0 + k) * a.qsr + (int64_t)h * a.qsc) *
@@ -219,8 +224,8 @@ void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
         for (int tile = 0; tile < kFRgW; ++tile) {
             const int gtile = row_w * kFRgW + tile;
             const int arow  = gtile * 16 + (lane & 15);
-            const int k     = arow >> 2;
-            const int h     = arow & 3;
+            const int k     = arow >> kHShift;
+            const int h     = arow & kHMask;
             const bool ok   = (lr0 + k < a.rows) && (sh_seq[k] >= 0);
             const uint8_t* src = a.q + (int64_t)(lr0 + k) * a.qr + (int64_t)h * a.qh + (lane >> 4) * 8;
             if (ok) {
@@ -237,8 +242,8 @@ void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
         for (int tile = 0; tile < kFRgW; ++tile) {
             const int gtile = row_w * kFRgW + tile;
             const int arow  = gtile * 16 + (lane & 15);
-            const int k     = arow >> 2;
-            const int h     = arow & 3;
+            const int k     = arow >> kHShift;
+            const int h     = arow & kHMask;
             const bool ok   = (lr0 + k < a.rows) && (sh_seq[k] >= 0);
             const uint8_t* src = a.q + (int64_t)(lr0 + k) * a.qr + (int64_t)h * a.qh + (lane >> 4) * 8;
 #pragma unroll
@@ -281,17 +286,37 @@ void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
 #pragma unroll
         for (int tile = 0; tile < kFRgW; ++tile) {
             const int gtile = row_w * kFRgW + tile;
+            if constexpr (HEADS == 4) {
 #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-                const int rr = 2 * g + s;
-                const int k  = gtile * kFRpt + rr;
+                for (int s = 0; s < 2; ++s) {
+                    const int rr = 2 * g + s;
+                    const int k  = gtile * kFRpt + rr;
+                    const bool row_ok = (lr0 + k < a.rows) && (tok < a.cols) &&
+                                        (single_seq || sh_seq[k] == seq);
+                    const float4 c4 = *(const float4*)(coeffs + gtile * 16 + g * 8 + s * 4);
+                    float val = dsa_relu(acc[tile][s * 4 + 0]) * c4.x;
+                    val += dsa_relu(acc[tile][s * 4 + 1]) * c4.y;
+                    val += dsa_relu(acc[tile][s * 4 + 2]) * c4.z;
+                    val += dsa_relu(acc[tile][s * 4 + 3]) * c4.w;
+                    if (row_ok) {
+                        dsa_stg_f32(a.out + (int64_t)(lr0 + k) * a.op + (int64_t)tok,
+                                    (p_ok >= 0 && tok < sh_rem[k]) ? (val * sc) * a.norm : -INFINITY);
+                    }
+                }
+            } else {
+                const int k = gtile * kFRpt + g;
                 const bool row_ok = (lr0 + k < a.rows) && (tok < a.cols) &&
                                     (single_seq || sh_seq[k] == seq);
-                const float4 c4 = *(const float4*)(coeffs + gtile * 16 + g * 8 + s * 4);
-                float val = dsa_relu(acc[tile][s * 4 + 0]) * c4.x;
-                val += dsa_relu(acc[tile][s * 4 + 1]) * c4.y;
-                val += dsa_relu(acc[tile][s * 4 + 2]) * c4.z;
-                val += dsa_relu(acc[tile][s * 4 + 3]) * c4.w;
+                const float4 c4_0 = *(const float4*)(coeffs + gtile * 16 + g * 8 + 0);
+                const float4 c4_1 = *(const float4*)(coeffs + gtile * 16 + g * 8 + 4);
+                float val = dsa_relu(acc[tile][0]) * c4_0.x;
+                val += dsa_relu(acc[tile][1]) * c4_0.y;
+                val += dsa_relu(acc[tile][2]) * c4_0.z;
+                val += dsa_relu(acc[tile][3]) * c4_0.w;
+                val += dsa_relu(acc[tile][4]) * c4_1.x;
+                val += dsa_relu(acc[tile][5]) * c4_1.y;
+                val += dsa_relu(acc[tile][6]) * c4_1.z;
+                val += dsa_relu(acc[tile][7]) * c4_1.w;
                 if (row_ok) {
                     dsa_stg_f32(a.out + (int64_t)(lr0 + k) * a.op + (int64_t)tok,
                                 (p_ok >= 0 && tok < sh_rem[k]) ? (val * sc) * a.norm : -INFINITY);
@@ -523,9 +548,7 @@ void dsa_token_score_h4_fast_kernel(DsaScoreFastArgs a) {
 
 bool dsa_is_dt(const RadTensor* t, uint32_t dt) { return t && t->dtype == dt; }
 
-}  /* namespace */
-
-extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
+int dsa_token_score_launch(const RadArgs* a, RadStream s, long want_h) {
     if (!a || !a->t || a->n_t < 8) return R4D_NO(RAD_E_INVAL);
     RadTensor q = a->t[0], qs = a->t[1], gate = a->t[2];
     const RadTensor &cache = a->t[3], &bt = a->t[4], &pos = a->t[5],
@@ -545,7 +568,8 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
     const long M_b    = (long)r4d_geti_or(a, "M", M_t);
     const long M_p    = std::min(M_t, M_b);
 
-    if (h == 4 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
+    const bool h_ok = want_h ? (h == want_h) : (h == 4 || h == 8);
+    if (h_ok && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
         q.rank = 3;
         q.shape[0] = gate.shape[0];
@@ -560,7 +584,7 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
         qs.stride[0] *= h;
     }
 
-    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 || h != 4 || win < 0 ||
+    if (M_t < 1 || M_b < 1 || M_p < 1 || M_p > 65535 || n != 128 || !h_ok || win < 0 ||
         bs < 1 || seqs_p < 1)
         return R4D_NO(RAD_E_SHAPE);
     if (!dsa_is_dt(&q, RAD_F8E4M3) || !dsa_is_dt(&qs, RAD_F32) || !dsa_is_dt(&gate, RAD_F32) ||
@@ -632,8 +656,9 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
         if (rc != RAD_OK) return rc;
     }
 
+    const long nr   = (h == 8) ? 32L : 64L;
     const long nt   = (out_cols + kFKeys - 1) / kFKeys;
-    const long gy   = (rows + kFNr - 1) / kFNr;
+    const long gy   = (rows + nr - 1) / nr;
     const long want = std::max(1L, 512L / std::max(1L, gy));
     const int kiter = (int)std::min<long>(kFIter, std::max(1L, (nt + want - 1) / want));
     const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
@@ -651,10 +676,30 @@ extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
     };
     const bool bs16_fast = (bs == 16) && (((uintptr_t)cache.data & 3u) == 0u) &&
                            ((cache.stride[0] & 3) == 0) && ((cache.stride[2] & 3) == 0);
-    if (bs16_fast) {
-        return R4D_EMIT(st, dsa_token_score_h4_fast_kernel<true>, dim3(gx, gy_launch),
+    if (h == 8) {
+        if (bs16_fast)
+            return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, true>), dim3(gx, gy_launch),
+                            dim3(kFThreads), 0, args);
+        return R4D_EMIT(st, (dsa_token_score_fast_kernel<8, false>), dim3(gx, gy_launch),
                         dim3(kFThreads), 0, args);
     }
-    return R4D_EMIT(st, dsa_token_score_h4_fast_kernel<false>, dim3(gx, gy_launch),
+    if (bs16_fast)
+        return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, true>), dim3(gx, gy_launch),
+                        dim3(kFThreads), 0, args);
+    return R4D_EMIT(st, (dsa_token_score_fast_kernel<4, false>), dim3(gx, gy_launch),
                     dim3(kFThreads), 0, args);
+}
+
+}  /* namespace */
+
+extern "C" int r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s) {
+    return dsa_token_score_launch(a, s, 4);
+}
+
+extern "C" int r4d_rad_nemo_dsa_token_score_h8(const RadArgs* a, RadStream s) {
+    return dsa_token_score_launch(a, s, 8);
+}
+
+extern "C" int r4d_rad_nemo_dsa_token_score_fast(const RadArgs* a, RadStream s) {
+    return dsa_token_score_launch(a, s, 0);
 }

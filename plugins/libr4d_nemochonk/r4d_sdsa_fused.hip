@@ -301,12 +301,9 @@ void sdsa_idx_k_store_gate_kernel(
 
 /* =============================================================== 3. layernorm_had_quant_i8g */
 
-constexpr uint32_t kLnHqThreads = 384; /* 12 wave32s x 8 elems/thread = 3072 */
-constexpr int      kLnHqWaves   = 12;
-
-template <bool WF32, int SUB, class CH>
-__global__ __launch_bounds__(kLnHqThreads)
-void layernorm_had_quant_i8g_n3072_kernel(
+template <int DIM, bool WF32, int SUB, class CH>
+__global__ __launch_bounds__((DIM / 256) * 32)
+void layernorm_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x,
     const void*     __restrict__ w,
     const void*     __restrict__ b,
@@ -315,17 +312,19 @@ void layernorm_had_quant_i8g_n3072_kernel(
     uint16_t*       __restrict__ xo,
     uint32_t M, float eps, long x_ld, long q_ld, long sc_ld, long xo_ld)
 {
+    static_assert(DIM == 3072 || DIM == 5632, "DIM must be 3072 or 5632");
+    constexpr int kWaves = DIM / 256;       /* 12 (n=3072) or 22 (n=5632) */
+    constexpr float kInvDim = 1.0f / (float)DIM;
     if constexpr (CH::on) r4d_chain_wait_vec();
 
-    __shared__ float s_sum[kLnHqWaves];
+    __shared__ float s_sum[kWaves];
 
-    const uint32_t row  = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const int      wave = (int)(tid >> 5);
     const int      lane = (int)(tid & 31u);
     const uint32_t c0   = tid * 8u;
 
-    if (row < M) {
+    for (uint32_t row = blockIdx.x; row < M; row += gridDim.x) {
         const uint4 xv = *(const uint4*)(x + (long)row * x_ld + c0);
         const uint32_t xw[4] = { xv.x, xv.y, xv.z, xv.w };
         float v[8];
@@ -343,8 +342,8 @@ void layernorm_had_quant_i8g_n3072_kernel(
         lds_barrier();
         float tot = 0.0f;
 #pragma unroll
-        for (int q = 0; q < kLnHqWaves; ++q) tot += s_sum[q];
-        const float mean = tot * (1.0f / 3072.0f);
+        for (int q = 0; q < kWaves; ++q) tot += s_sum[q];
+        const float mean = tot * kInvDim;
 
         float vv = 0.0f;
 #pragma unroll
@@ -357,8 +356,8 @@ void layernorm_had_quant_i8g_n3072_kernel(
         lds_barrier();
         float vtot = 0.0f;
 #pragma unroll
-        for (int q = 0; q < kLnHqWaves; ++q) vtot += s_sum[q];
-        const float inv = 1.0f / sqrtf(vtot * (1.0f / 3072.0f) + eps);
+        for (int q = 0; q < kWaves; ++q) vtot += s_sum[q];
+        const float inv = 1.0f / sqrtf(vtot * kInvDim + eps);
 
         uint16_t ob[8];
 #pragma unroll
@@ -395,6 +394,7 @@ void layernorm_had_quant_i8g_n3072_kernel(
         const uint32_t pk0 = q8_pack4<true>(v[0], v[1], v[2], v[3], qinv);
         const uint32_t pk1 = q8_pack4<true>(v[4], v[5], v[6], v[7], qinv);
         *(uint2*)(q8 + (long)row * q_ld + c0) = make_uint2(pk0, pk1);
+        if (row + gridDim.x < M) lds_barrier();
     }
 
     if constexpr (CH::on) r4d_chain_done();
@@ -854,7 +854,7 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
     const long n   = (long)r4d_geti_or(a, "n", 3072);
     const long grp = (long)r4d_geti_or(a, "group", 256);
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
-    if (n != 3072 || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
+    if ((n != 3072 && n != 5632) || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
     long long xr = 0, qr = 0, sr = 0;
     const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
     const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
@@ -881,22 +881,35 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
 
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
-    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)kLnHqWaves));
+    const uint32_t waves = (uint32_t)(n / 256);
+    const dim3 grid(ch ? std::min<uint32_t>((uint32_t)M, 384u / waves)
+                       : r4d_cliff_rows((uint32_t)M, 1u, waves));
+    const dim3 blk(waves * 32u);
     const hipStream_t st = (hipStream_t)s;
 
-#define LNHQ_EMIT(WF, SUB, CH_)                                                                  \
-    R4D_EMIT(st, (layernorm_had_quant_i8g_n3072_kernel<WF, SUB, CH_>),                           \
-             grid, dim3(kLnHqThreads), 0,                                                        \
+#define LNHQ_EMIT(DIM_, WF, SUB, CH_)                                                            \
+    R4D_EMIT(st, (layernorm_had_quant_i8g_kernel<DIM_, WF, SUB, CH_>),                           \
+             grid, blk, 0,                                                                       \
              (const uint16_t*)tx->data, tw->data, bptr,                                          \
              (int8_t*)tq->data, (float*)ts8->data, xoptr,                                        \
              (uint32_t)M, eps, (long)x_ld, (long)q_ld, (long)s_ld, xo_ld)
+#define LNHQ_DISPATCH(DIM_)                                                                      \
+    do {                                                                                         \
+        if (wf32) {                                                                              \
+            if (grp == 256) return ch ? LNHQ_EMIT(DIM_, true,  2, r4dchain)                      \
+                                      : LNHQ_EMIT(DIM_, true,  2, R4dUnchained);                 \
+            return ch ? LNHQ_EMIT(DIM_, true,  1, r4dchain)                                      \
+                      : LNHQ_EMIT(DIM_, true,  1, R4dUnchained);                                 \
+        }                                                                                        \
+        if (grp == 256) return ch ? LNHQ_EMIT(DIM_, false, 2, r4dchain)                          \
+                                  : LNHQ_EMIT(DIM_, false, 2, R4dUnchained);                     \
+        return ch ? LNHQ_EMIT(DIM_, false, 1, r4dchain)                                          \
+                  : LNHQ_EMIT(DIM_, false, 1, R4dUnchained);                                     \
+    } while (0)
 
-    if (wf32) {
-        if (grp == 256) return ch ? LNHQ_EMIT(true,  2, r4dchain) : LNHQ_EMIT(true,  2, R4dUnchained);
-        return ch ? LNHQ_EMIT(true,  1, r4dchain) : LNHQ_EMIT(true,  1, R4dUnchained);
-    }
-    if (grp == 256) return ch ? LNHQ_EMIT(false, 2, r4dchain) : LNHQ_EMIT(false, 2, R4dUnchained);
-    return ch ? LNHQ_EMIT(false, 1, r4dchain) : LNHQ_EMIT(false, 1, R4dUnchained);
+    if (n == 5632) LNHQ_DISPATCH(5632);
+    LNHQ_DISPATCH(3072);
+#undef LNHQ_DISPATCH
 #undef LNHQ_EMIT
 }
 

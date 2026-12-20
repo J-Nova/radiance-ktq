@@ -19,6 +19,7 @@
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_flash_compute_decl.h"
 #include "r4d_plugin.h"
 
 namespace {
@@ -59,13 +60,15 @@ __device__ __forceinline__ int32_t wave_incl_scan_i32(int32_t x, uint32_t lane) 
 template <uint32_t NW, uint32_t CAP>
 __device__ __forceinline__ void sigm_scatter_small_place(
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
-    uint32_t T, uint32_t n_local, SigmScatterLds<NW, CAP>& sl)
+    uint32_t T, uint32_t n_local, SigmScatterLds<NW, CAP>& sl,
+    int32_t* __restrict__ inv = nullptr)
 {
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
 
     for (uint32_t i = tid; i < T; i += blockDim.x) {
         const int32_t e = sl.e[i];
         if (e >= 0) sl.tk[i] = atomicAdd(&sl.cnt[e], 1);
+        else if (inv) inv[i] = -1;
     }
     lds_barrier();
 
@@ -107,6 +110,7 @@ __device__ __forceinline__ void sigm_scatter_small_place(
         int32_t rank = 0;
         for (int32_t k = 0; k < n; ++k) rank += sl.run[o + k] < (int32_t)i;
         sorted[o + rank] = (int32_t)i;
+        if (inv) inv[i] = o + rank;
     }
 }
 
@@ -134,24 +138,20 @@ __device__ __forceinline__ void router_sigmoid_topk_row(
     const float* __restrict__ lg, const float* __restrict__ bias,
     int32_t* __restrict__ ids, float* __restrict__ ew, int32_t* __restrict__ sl_e,
     uint32_t m, uint32_t n_expert, uint32_t n_local, uint32_t top_k, uint32_t lg_ld,
-    int32_t norm, int32_t base, float route_scale, uint32_t lane)
+    int32_t norm, int32_t base, float route_scale, int32_t bias_logit, uint32_t lane)
 {
     const float* row = lg + (size_t)m * lg_ld;
-    float p[OWN], bv[OWN];
+    float p[OWN];
+    unsigned long long key[OWN];
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const uint32_t e  = lane + 32u * (uint32_t)i;
         const uint32_t ec = e < n_expert ? e : 0u;
-        const float x = __hip_atomic_load(&row[ec], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        bv[i] = bias[ec];
-        p[i]  = e < n_expert ? (1.0f / (1.0f + __expf(-x))) : 0.0f;
-    }
-
-    unsigned long long key[OWN];
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const uint32_t e = lane + 32u * (uint32_t)i;
-        key[i] = e < n_expert ? sigm_rank_key(p[i] + bv[i], (int)e) : 0ull;
+        const float x  = __hip_atomic_load(&row[ec], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float bv = bias[ec];
+        const float pv = e < n_expert ? (1.0f / (1.0f + __expf(-x))) : 0.0f;
+        p[i]   = pv;
+        key[i] = e < n_expert ? sigm_rank_key((bias_logit ? x : pv) + bv, (int)e) : 0ull;
     }
 
     unsigned long long below = ~0ull, mine = 0ull;
@@ -183,8 +183,10 @@ __device__ __forceinline__ void router_sigmoid_topk_row(
         const size_t slot = (size_t)m * top_k + lane;
         ids[slot] = e;
         ew[slot]  = chosen * mult;
-        const int32_t le = e - base;
-        sl_e[slot] = (mine != 0ull && le >= 0 && le < (int32_t)n_local) ? le : -1;
+        if (sl_e) {
+            const int32_t le = e - base;
+            sl_e[slot] = (mine != 0ull && le >= 0 && le < (int32_t)n_local) ? le : -1;
+        }
     }
 }
 
@@ -290,7 +292,7 @@ __device__ __forceinline__ srg_v8f srg_item(const uint16_t* __restrict__ A,
 
 struct SrgGeom {
     uint32_t M, K, n_expert, n_local, top_k, lg_ld;
-    int32_t  norm, base;
+    int32_t  norm, base, bias_logit;
     float    route_scale;
     uint32_t sk, tpb, nrb;
 };
@@ -357,7 +359,8 @@ void router_sigmoid_gemm_topk_scatter_kernel(
         for (uint32_t e = tid; e < g.n_local; e += blockDim.x) sl.cnt[e] = 0;
         for (uint32_t m = wave; m < g.M; m += NW) {
             router_sigmoid_topk_row<OWN>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
-                                         g.top_k, g.lg_ld, g.norm, g.base, g.route_scale, lane);
+                                         g.top_k, g.lg_ld, g.norm, g.base, g.route_scale,
+                                         g.bias_logit, lane);
         }
         lds_barrier();
         sigm_scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
@@ -462,7 +465,8 @@ void router_sigmoid_bf16_dot2_kernel(
         for (uint32_t le = tid; le < g.n_local; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t m = wave; m < g.M; m += kNW) {
             router_sigmoid_topk_row<16>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
-                                        g.top_k, g.lg_ld, g.norm, g.base, g.route_scale, lane);
+                                        g.top_k, g.lg_ld, g.norm, g.base, g.route_scale,
+                                        g.bias_logit, lane);
         }
         lds_barrier();
         sigm_scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
@@ -562,12 +566,75 @@ void router_sigmoid_gemv_topk_scatter_kernel(
         for (uint32_t le = tid; le < g.n_local; le += blockDim.x) sl.cnt[le] = 0;
         for (uint32_t m = wave; m < g.M; m += 8u) {
             router_sigmoid_topk_row<16>(lg, bias, ids, ew, sl.e, m, g.n_expert, g.n_local,
-                                        g.top_k, g.lg_ld, g.norm, g.base, g.route_scale, lane);
+                                        g.top_k, g.lg_ld, g.norm, g.base, g.route_scale,
+                                        g.bias_logit, lane);
         }
         lds_barrier();
         sigm_scatter_small_place(sorted, off, cnt, g.M * g.top_k, g.n_local, sl);
     }
 
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* Standalone chained sigmoid top-k supporting score-space (bias_logit=0) and logit-space
+ * (bias_logit=1) selection for arbitrary M (prefill and decode). Zero LDS, 1 wave/row. */
+template <int OWN, class CH>
+__global__ __launch_bounds__(4 * kWave)
+void router_sigmoid_topk_only_kernel(
+    const float* __restrict__ lg,
+    const float* __restrict__ bias,
+    int32_t*     __restrict__ ids,
+    float*       __restrict__ ew,
+    uint32_t M, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld,
+    int32_t norm, float route_scale, int32_t bias_logit)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+    const uint32_t tid    = threadIdx.x;
+    const uint32_t wave   = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t stride = gridDim.x * 4u;
+    for (uint32_t m = blockIdx.x * 4u + wave; m < M; m += stride) {
+        router_sigmoid_topk_row<OWN>(lg, bias, ids, ew, nullptr, m, n_expert, 0u,
+                                     top_k, lg_ld, norm, 0, route_scale, bias_logit, lane);
+    }
+    if constexpr (CH::on) r4d_chain_done();
+}
+
+/* Single-WG chained sigmoid top-k + stable counting scatter (matches stock operand layout +
+ * bias_logit). Optional sgate is filled with 1.0bf16 and optional inv receives inverse sort map. */
+template <int OWN, uint32_t NW, uint32_t CAP, class CH>
+__global__ __launch_bounds__(NW * kWave)
+void router_sigmoid_topk_scatter_kernel(
+    const float* __restrict__ lg,
+    const float* __restrict__ bias,
+    int32_t*     __restrict__ ids,
+    float*       __restrict__ ew,
+    int32_t*     __restrict__ sorted,
+    int32_t*     __restrict__ off,
+    int32_t*     __restrict__ cnt,
+    uint16_t*    __restrict__ sgate,
+    int32_t*     __restrict__ inv,
+    uint32_t M, uint32_t n_expert, uint32_t n_local, uint32_t top_k,
+    uint32_t lg_ld, uint32_t sgate_ld,
+    int32_t norm, int32_t base, float route_scale, int32_t bias_logit)
+{
+    if constexpr (CH::on) r4d_chain_wait();
+    __shared__ SigmScatterLds<NW, CAP> sl;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    for (uint32_t le = tid; le < n_local; le += blockDim.x) sl.cnt[le] = 0;
+    if (sgate) {
+        for (uint32_t m = tid; m < M; m += blockDim.x)
+            sgate[(size_t)m * (size_t)sgate_ld] = (uint16_t)0x3F80u;
+    }
+    for (uint32_t m = wave; m < M; m += NW) {
+        router_sigmoid_topk_row<OWN>(lg, bias, ids, ew, sl.e, m, n_expert, n_local,
+                                     top_k, lg_ld, norm, base, route_scale, bias_logit, lane);
+    }
+    lds_barrier();
+    sigm_scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl, inv);
     if constexpr (CH::on) r4d_chain_done();
 }
 
@@ -664,12 +731,14 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     const long long n_expert = r4d_geti_or(a, "n_expert", 0);
     const long long n_local  = r4d_geti_or(a, "n_local", n_expert);
     const long long top_k    = r4d_geti_or(a, "top_k", 0);
-    const long long norm     = r4d_geti_or(a, "norm", 1);
-    const long long base     = r4d_geti_or(a, "expert_base", 0);
-    const float route_scale  = (float)r4d_getf(a, "route_scale", 1.0);
+    const long long norm       = r4d_geti_or(a, "norm", 1);
+    const long long base       = r4d_geti_or(a, "expert_base", 0);
+    const long long bias_logit = r4d_geti_or(a, "bias_logit", 0);
+    const float route_scale    = (float)r4d_getf(a, "route_scale", 1.0);
     if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert ||
         top_k > (long long)kWave || n_local <= 0 || n_local > n_expert ||
-        base < 0 || base + n_local > n_expert || !std::isfinite(route_scale) || route_scale <= 0.0f)
+        base < 0 || base + n_local > n_expert || (bias_logit != 0 && bias_logit != 1) ||
+        !std::isfinite(route_scale) || route_scale <= 0.0f)
         return R4D_NO(RAD_E_SHAPE);
 
     const bool w_f32 = (wr->dtype == RAD_F32);
@@ -727,6 +796,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     g.lg_ld       = (uint32_t)n_expert;
     g.norm        = (int32_t)norm;
     g.base        = (int32_t)base;
+    g.bias_logit  = (int32_t)bias_logit;
     g.route_scale = route_scale;
     g.sk          = (uint32_t)sk;
     g.tpb         = (uint32_t)tpb;
@@ -826,6 +896,193 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
     }
 #undef NEMO_SRG_L
 #undef NEMO_SRG_E
+
+    if (emit_rc != RAD_OK) return emit_rc;
+    NEMO_ROUTER_CHK();
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_nemo_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* lg   = r4d_opt(a, 0);
+    const RadTensor* bias = r4d_opt(a, 1);
+    const RadTensor* ids  = r4d_opt(a, 2);
+    const RadTensor* ew   = r4d_opt(a, 3);
+    if (!lg || !bias || !ids || !ew || !lg->data || !bias->data || !ids->data || !ew->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (lg->dtype != RAD_F32 || bias->dtype != RAD_F32 || ids->dtype != RAD_I32 ||
+        ew->dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+
+    const long long n_expert   = r4d_geti_or(a, "n_expert", 0);
+    const long long top_k      = r4d_geti_or(a, "top_k", 0);
+    const long long norm       = r4d_geti_or(a, "norm", 1);
+    const long long bias_logit = r4d_geti_or(a, "bias_logit", 0);
+    const float route_scale    = (float)r4d_getf(a, "route_scale", 1.0);
+    if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert ||
+        top_k > (long long)kWave || (bias_logit != 0 && bias_logit != 1) ||
+        !std::isfinite(route_scale) || route_scale <= 0.0f)
+        return R4D_NO(RAD_E_SHAPE);
+
+    if (lg->rank != 2 || lg->stride[1] != 1 || lg->shape[1] < n_expert ||
+        r4d_numel(bias) < n_expert)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M_lg = lg->shape[0];
+    const long long M    = std::min<long long>(M_lg, r4d_geti_or(a, "M", M_lg));
+    if (M < 1) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(ids) || !r4d_contig(ew) || r4d_numel(ids) < M * top_k ||
+        r4d_numel(ew) < M * top_k)
+        return R4D_NO(RAD_E_SHAPE);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    long long wgs = (M + 3) / 4;
+    if (wgs > 16384) wgs = 16384;
+    if (ch && wgs > 96) wgs = 96; /* 96 * 4 waves = 384 <= 384 co-residency cap */
+    const dim3 grid((unsigned)wgs);
+    const hipStream_t st = (hipStream_t)stream;
+
+    int rc = RAD_OK;
+    if (n_expert <= (long long)(8 * kWave)) {
+        rc = ch ? R4D_EMIT(st, (router_sigmoid_topk_only_kernel<8, r4dchain>),
+                           grid, dim3(4u * kWave), 0,
+                           (const float*)lg->data, (const float*)bias->data,
+                           (int32_t*)ids->data, (float*)ew->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k,
+                           (uint32_t)lg->stride[0], (int32_t)norm, route_scale,
+                           (int32_t)bias_logit)
+                : R4D_EMIT(st, (router_sigmoid_topk_only_kernel<8, R4dUnchained>),
+                           grid, dim3(4u * kWave), 0,
+                           (const float*)lg->data, (const float*)bias->data,
+                           (int32_t*)ids->data, (float*)ew->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k,
+                           (uint32_t)lg->stride[0], (int32_t)norm, route_scale,
+                           (int32_t)bias_logit);
+    } else {
+        rc = ch ? R4D_EMIT(st, (router_sigmoid_topk_only_kernel<16, r4dchain>),
+                           grid, dim3(4u * kWave), 0,
+                           (const float*)lg->data, (const float*)bias->data,
+                           (int32_t*)ids->data, (float*)ew->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k,
+                           (uint32_t)lg->stride[0], (int32_t)norm, route_scale,
+                           (int32_t)bias_logit)
+                : R4D_EMIT(st, (router_sigmoid_topk_only_kernel<16, R4dUnchained>),
+                           grid, dim3(4u * kWave), 0,
+                           (const float*)lg->data, (const float*)bias->data,
+                           (int32_t*)ids->data, (float*)ew->data,
+                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k,
+                           (uint32_t)lg->stride[0], (int32_t)norm, route_scale,
+                           (int32_t)bias_logit);
+    }
+    if (rc != RAD_OK) return rc;
+    NEMO_ROUTER_CHK();
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_nemo_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 7) return R4D_NO(RAD_E_INVAL);
+    const char* prot = r4d_gets(a, "protect");
+    if (prot && *prot) return R4D_NO(RAD_E_UNSUPPORTED);
+
+    const RadTensor* lg     = r4d_opt(a, 0);
+    const RadTensor* bias   = r4d_opt(a, 1);
+    const RadTensor* ids    = r4d_opt(a, 2);
+    const RadTensor* ew     = r4d_opt(a, 3);
+    const RadTensor* sorted = r4d_opt(a, 4);
+    const RadTensor* off    = r4d_opt(a, 5);
+    const RadTensor* cnt    = r4d_opt(a, 6);
+    const RadTensor* sgate  = (a->n_t > 7) ? r4d_opt(a, 7) : nullptr;
+    const RadTensor* inv    = (a->n_t > 8) ? r4d_opt(a, 8) : nullptr;
+    if (sgate && !sgate->data) sgate = nullptr;
+    if (inv   && !inv->data)   inv   = nullptr;
+
+    if (!lg || !bias || !ids || !ew || !sorted || !off || !cnt ||
+        !lg->data || !bias->data || !ids->data || !ew->data ||
+        !sorted->data || !off->data || !cnt->data)
+        return R4D_NO(RAD_E_INVAL);
+    if (lg->dtype != RAD_F32 || bias->dtype != RAD_F32 || ids->dtype != RAD_I32 ||
+        ew->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32 ||
+        cnt->dtype != RAD_I32 || (sgate && sgate->dtype != RAD_BF16) ||
+        (inv && inv->dtype != RAD_I32))
+        return R4D_NO(RAD_E_DTYPE);
+
+    const long long n_expert   = r4d_geti_or(a, "n_expert", 0);
+    const long long n_local    = r4d_geti_or(a, "n_local", n_expert);
+    const long long top_k      = r4d_geti_or(a, "top_k", 0);
+    const long long norm       = r4d_geti_or(a, "norm", 1);
+    const long long base       = r4d_geti_or(a, "expert_base", 0);
+    const long long bias_logit = r4d_geti_or(a, "bias_logit", 0);
+    const float route_scale    = (float)r4d_getf(a, "route_scale", 1.0);
+    if (n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0 || top_k > n_expert ||
+        top_k > (long long)kWave || n_local <= 0 || n_local > n_expert ||
+        base < 0 || base + n_local > n_expert || (bias_logit != 0 && bias_logit != 1) ||
+        !std::isfinite(route_scale) || route_scale <= 0.0f)
+        return R4D_NO(RAD_E_SHAPE);
+
+    if (lg->rank != 2 || lg->stride[1] != 1 || lg->shape[1] < n_expert ||
+        r4d_numel(bias) < n_expert)
+        return R4D_NO(RAD_E_SHAPE);
+    const long long M_lg = lg->shape[0];
+    const long long M    = std::min<long long>(M_lg, r4d_geti_or(a, "M", M_lg));
+    const long long T    = M * top_k;
+    if (M < 1 || T > (long long)kScatterSmall) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_contig(ids) || !r4d_contig(ew) || !r4d_contig(sorted) ||
+        !r4d_contig(off) || !r4d_contig(cnt) ||
+        r4d_numel(ids) < T || r4d_numel(ew) < T || r4d_numel(sorted) < T ||
+        r4d_numel(off) < n_local + 1 || r4d_numel(cnt) < n_local)
+        return R4D_NO(RAD_E_SHAPE);
+
+    uint32_t sgate_ld = 1u;
+    if (sgate) {
+        if (sgate->rank == 2) {
+            if (sgate->shape[0] < M || sgate->shape[1] < 1) return R4D_NO(RAD_E_SHAPE);
+            sgate_ld = (uint32_t)sgate->stride[0];
+        } else if (sgate->rank == 1) {
+            if (sgate->shape[0] < M || sgate->stride[0] < 1) return R4D_NO(RAD_E_SHAPE);
+            sgate_ld = (uint32_t)sgate->stride[0];
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+    }
+    if (inv && (!r4d_contig(inv) || r4d_numel(inv) < T)) return R4D_NO(RAD_E_SHAPE);
+
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const hipStream_t st = (hipStream_t)stream;
+    const uint32_t lg_ld = (uint32_t)lg->stride[0];
+    uint16_t* const sg_ptr  = sgate ? (uint16_t*)sgate->data : nullptr;
+    int32_t*  const inv_ptr = inv ? (int32_t*)inv->data : nullptr;
+    int emit_rc = RAD_OK;
+
+#define NEMO_SRTS_EMIT(OWN_, NW_, CAP_)                                                          \
+    emit_rc = ch                                                                                 \
+        ? R4D_EMIT(st, (router_sigmoid_topk_scatter_kernel<OWN_, NW_, CAP_, r4dchain>),          \
+                   dim3(1u), dim3((NW_) * kWave), 0,                                             \
+                   (const float*)lg->data, (const float*)bias->data,                             \
+                   (int32_t*)ids->data, (float*)ew->data, (int32_t*)sorted->data,                \
+                   (int32_t*)off->data, (int32_t*)cnt->data, sg_ptr, inv_ptr,                    \
+                   (uint32_t)M, (uint32_t)n_expert, (uint32_t)n_local, (uint32_t)top_k,          \
+                   lg_ld, sgate_ld, (int32_t)norm, (int32_t)base, route_scale,                   \
+                   (int32_t)bias_logit)                                                          \
+        : R4D_EMIT(st, (router_sigmoid_topk_scatter_kernel<OWN_, NW_, CAP_, R4dUnchained>),      \
+                   dim3(1u), dim3((NW_) * kWave), 0,                                             \
+                   (const float*)lg->data, (const float*)bias->data,                             \
+                   (int32_t*)ids->data, (float*)ew->data, (int32_t*)sorted->data,                \
+                   (int32_t*)off->data, (int32_t*)cnt->data, sg_ptr, inv_ptr,                    \
+                   (uint32_t)M, (uint32_t)n_expert, (uint32_t)n_local, (uint32_t)top_k,          \
+                   lg_ld, sgate_ld, (int32_t)norm, (int32_t)base, route_scale,                   \
+                   (int32_t)bias_logit)
+
+    const bool small_e = (n_expert <= (long long)(8 * kWave));
+    if (T <= (long long)kScatterTiny) {
+        if (small_e) NEMO_SRTS_EMIT(8,  8u, kScatterTiny);
+        else         NEMO_SRTS_EMIT(16, 8u, kScatterTiny);
+    } else if (M <= 8) {
+        if (small_e) NEMO_SRTS_EMIT(8,  8u, kScatterSmall);
+        else         NEMO_SRTS_EMIT(16, 8u, kScatterSmall);
+    } else {
+        if (small_e) NEMO_SRTS_EMIT(8,  16u, kScatterSmall);
+        else         NEMO_SRTS_EMIT(16, 16u, kScatterSmall);
+    }
+#undef NEMO_SRTS_EMIT
 
     if (emit_rc != RAD_OK) return emit_rc;
     NEMO_ROUTER_CHK();

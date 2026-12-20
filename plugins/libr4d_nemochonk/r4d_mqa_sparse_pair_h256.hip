@@ -99,6 +99,15 @@ __device__ __forceinline__ v8bf mqa_load_q_lds(const uint32_t (&sq)[16][4][32], 
                        make_uint2(sq[g][2][lane], sq[g][3][lane]));
 }
 
+/* Guard WMMA output/accumulator against ROCm 7.2 LLVM sinking v_wmma_f32_16x16x16_bf16
+ * into divergent lane guards (e.g. if (valid_row) when H <= 8; upstream PR #1501). */
+__device__ __forceinline__ v8f wmma_exec_guard(v8f v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(v));
+#endif
+    return v;
+}
+
 /* Process one 16-key step with zero barriers, 2-ahead K/V prefetch, and 0 VGPR spills. */
 __device__ __forceinline__ void mqa_step_16keys_fp8(
     const MqaArgs& a, int my_sl, uint32_t my_mask,
@@ -132,6 +141,7 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
             s = DT16<0>::wmma(kf1, q1, s);
             if (g + 2 < 8) { k_pre[0] = k_nxt[0]; k_pre[1] = k_nxt[1]; }
         }
+        s = wmma_exec_guard(s);
     }
 #pragma unroll
     for (int e = 0; e < 8; ++e) s[e] *= bperm_f(8 * h + e, sc4.x);
@@ -158,6 +168,7 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
             s1 = DT16<0>::wmma(kf1, q1, s1);
             if (g + 2 < 16) { k_pre[0] = k_nxt[0]; k_pre[1] = k_nxt[1]; }
         }
+        s1 = wmma_exec_guard(s1);
         const uint32_t half_mask = (h == 0) ? (my_mask & 0xFFu) : ((my_mask >> 8) & 0xFFu);
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -173,7 +184,7 @@ __device__ __forceinline__ void mqa_step_16keys_fp8(
     for (int e = 1; e < 8; ++e) smax = fmaxf(smax, s[e]);
 
     if (wave_any(smax > m_ref)) {
-        const float rmax  = fmaxf(smax, swap16(smax));
+        const float rmax  = fmaxf(smax, swap16_fi(smax));
         const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
         const float alpha = ex2(m_ref - mnew);
 #pragma unroll
@@ -268,11 +279,14 @@ __device__ __forceinline__ void mqa_emit_had_i8g_head(
  * emit Hadamard-128 rotated int8 codes and f32 scales bit-identical to had_quant_act_i8g. */
 template <int HSHIFT>
 __device__ __forceinline__ void mqa_store_out(
-    const MqaArgs& a, const v8f (&acc)[16], float l_i,
+    const MqaArgs& a, v8f (&acc)[16], float l_i,
     uint32_t (&sq)[16][4][32], int r0, int tok, int hi, bool valid_row, int lane, int c, int h)
 {
     sched_barrier();
-    const float lt  = l_i + swap16(l_i);
+    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before divergent store masks. */
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
+    const float lt  = l_i + swap16_fi(l_i);
     const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
     uint16_t* op = a.out + (long)tok * a.o_r + (long)hi * a.o_h;
     uint32_t* s_out = &sq[0][0][0];

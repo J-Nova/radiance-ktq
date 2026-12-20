@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "r4d_args.h"
 #include "../../common/r4d_chain.h"
@@ -35,7 +36,7 @@ typedef _Float16     mx_v2hf  __attribute__((ext_vector_type(2)));
 typedef unsigned int mx_u32x4 __attribute__((ext_vector_type(4)));
 
 constexpr int      kMxMaxM         = 32;
-constexpr int      kMxMaxKUp       = 1024; /* up K <= 1024 (NemoChonk latent = 768) */
+constexpr int      kMxMaxKUp       = 1536; /* up K <= 1536 (Nano latent=768, Flash latent=1536) */
 constexpr int      kMxMaxAct       = 512;  /* max unique active experts in [0, 512) (3 KiB LDS) */
 constexpr int      kMxMaxSlots     = 1024; /* max M * top_k routed slots (M=32, top_k=22 -> 704) */
 constexpr int      kMxPersistent4  = 256;  /* 4 WGs/CU = 16 waves/CU (M <= 16, K <= 768) */
@@ -271,7 +272,8 @@ __device__ __forceinline__ int mx_compact_experts(
 
 /* ====================================================== 1. moe_mxfp4_up_relu2_fp8 */
 
-template <int MAXM, int MAXK, int MIN_WGB, bool PACKED_E4M3, class CH>
+template <int MAXM, int MAXK, int MIN_WGB, bool PACKED_E4M3, class CH,
+          bool E8M0_SC = PACKED_E4M3>
 __global__ __launch_bounds__(128, MIN_WGB)
 void moe_mxfp4_up_relu2_fp8_kernel(
     const uint16_t* __restrict__ x,
@@ -287,13 +289,15 @@ void moe_mxfp4_up_relu2_fp8_kernel(
 {
     if constexpr (CH::on) r4d_chain_wait();
 
+    /* Ordered descending by alignment so packed K=1536 M=8 fits in 16,272 B (<= 16 KiB, 4 WGs/CU). */
     __shared__ __align__(16) uint32_t s_ah[MAXM][PACKED_E4M3 ? (MAXK / 4) : (MAXK / 2)];
-    __shared__               float    s_as[MAXM][MAXK / 32];
+    __shared__               float    s_blk[2][2][32];
+    __shared__               uint32_t s_wcnt[4];
     __shared__               int16_t  s_exp[kMxMaxAct];
     __shared__               int16_t  s_r0[kMxMaxAct];
     __shared__               int16_t  s_r1[kMxMaxAct];
-    __shared__               uint32_t s_wcnt[4];
-    __shared__               float    s_blk[2][2][32];
+    using MxAsType = typename std::conditional<E8M0_SC, uint8_t, float>::type;
+    __shared__               MxAsType s_as[MAXM][MAXK / 32];
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -318,7 +322,10 @@ void moe_mxfp4_up_relu2_fp8_kernel(
         mx = r4d_xor_max<8>(mx);
         const float sc  = (mx > 0.0f) ? mx_ue8m0_ceil(mx * (1.0f / 448.0f)) : 1.0f;
         const float inv = 1.0f / sc;
-        if (sub8 == 0) s_as[row][g] = sc;
+        if (sub8 == 0) {
+            if constexpr (E8M0_SC) s_as[row][g] = (uint8_t)(__float_as_uint(sc) >> 23);
+            else                   s_as[row][g] = sc;
+        }
         const uint32_t pk = mx_code4(v0, v1, v2, v3, inv);
         if constexpr (PACKED_E4M3) {
             s_ah[row][c0 >> 2] = pk;
@@ -375,7 +382,10 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                         gs = mx_dot8_h2(w4.z, ap[2], gs);
                         gs = mx_dot8_h2(w4.w, ap[3], gs);
                     }
-                    acc0 = fmaf(gs, ws * s_as[tok0][g], acc0);
+                    float as0;
+                    if constexpr (E8M0_SC) as0 = mx_e8m0_f32(s_as[tok0][g]);
+                    else                   as0 = s_as[tok0][g];
+                    acc0 = fmaf(gs, ws * as0, acc0);
                 }
                 acc0 = r4d_dpp_xor_add<0x161>(acc0);
                 acc0 = r4d_dpp_xor_add<0x162>(acc0);
@@ -418,8 +428,16 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                         mx_dot8_h2_2(w4.z, ap0[2], ap1[2], g0, g1);
                         mx_dot8_h2_2(w4.w, ap0[3], ap1[3], g0, g1);
                     }
-                    acc0 = fmaf(g0, ws * s_as[tok0][g], acc0);
-                    acc1 = fmaf(g1, ws * s_as[tok1][g], acc1);
+                    float as0, as1;
+                    if constexpr (E8M0_SC) {
+                        as0 = mx_e8m0_f32(s_as[tok0][g]);
+                        as1 = mx_e8m0_f32(s_as[tok1][g]);
+                    } else {
+                        as0 = s_as[tok0][g];
+                        as1 = s_as[tok1][g];
+                    }
+                    acc0 = fmaf(g0, ws * as0, acc0);
+                    acc1 = fmaf(g1, ws * as1, acc1);
                 }
                 acc0 = r4d_dpp_xor_add<0x161>(acc0);
                 acc0 = r4d_dpp_xor_add<0x162>(acc0);
@@ -718,10 +736,18 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
         if (M <= 16) MX_UP_EMIT(16, 768, 2, false, kMxPersistent2);
         MX_UP_EMIT(32, 768, 2, true, kMxPersistent2);
     }
-    if (M <= 4)  MX_UP_EMIT(4,  kMxMaxKUp, 4, false, kMxPersistent4);
-    if (M <= 8)  MX_UP_EMIT(8,  kMxMaxKUp, 3, false, kMxPersistent3);
-    if (M <= 16) MX_UP_EMIT(16, kMxMaxKUp, 3, true,  kMxPersistent3);
-    return R4D_NO(RAD_E_SHAPE);
+    if (K <= 1024) {
+        if (M <= 4)  MX_UP_EMIT(4,  1024, 4, false, kMxPersistent4);
+        if (M <= 8)  MX_UP_EMIT(8,  1024, 3, false, kMxPersistent3);
+        if (M <= 16) MX_UP_EMIT(16, 1024, 3, true,  kMxPersistent3);
+        MX_UP_EMIT(32, 1024, 1, true, kMxPersistentCh);
+    }
+    /* Flash-422B (K=1536): packed E4M3 + E8M0 u8 scales keep M<=8 <= 16 KiB (4 WGs/CU),
+     * M<=16 <= 28.3 KiB (2 WGs/CU), and M<=32 <= 53.0 KiB (1 WG/CU). */
+    if (M <= 4)  MX_UP_EMIT(4,  kMxMaxKUp, 4, true, kMxPersistent4);
+    if (M <= 8)  MX_UP_EMIT(8,  kMxMaxKUp, 4, true, kMxPersistent4);
+    if (M <= 16) MX_UP_EMIT(16, kMxMaxKUp, 2, true, kMxPersistent2);
+    MX_UP_EMIT(32, kMxMaxKUp, 1, true, kMxPersistentCh);
 #undef MX_UP_EMIT
 }
 

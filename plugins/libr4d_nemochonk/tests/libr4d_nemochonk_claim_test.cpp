@@ -64,6 +64,7 @@ bool is_unchained_prefill_name(const char* name) {
     return std::strcmp(name, "nemo_gemm_nt_f32_bf16_wmma") == 0 ||
            std::strncmp(name, "nemo_mqa_attn_sparse_", 21) == 0 ||
            std::strcmp(name, "nemo_dsa_token_score_fp8_h4_fast") == 0 ||
+           std::strcmp(name, "nemo_dsa_token_score_fp8_h8_fast") == 0 ||
            std::strstr(name, "_wht6_") != nullptr;
 }
 
@@ -93,8 +94,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 40, "rad_kernel_schema_count == 40");
-    check(kc_fn && kc_fn() == 97, "rad_kernel_count == 97 (74 base + 23 host twins)");
+    check(sc_fn && sc_fn() == 47, "rad_kernel_schema_count == 47");
+    check(kc_fn && kc_fn() == 173, "rad_kernel_count == 173 (129 base + 44 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -135,10 +136,10 @@ void test_claims(const std::string& so) {
                 check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
             }
         }
-        check(n_chained == 79, "79 chained kernels");
-        check(n_unchained == 18, "18 unchained prefill kernels");
-        check(n_coll == 46, "46 collective kernels (23 P2P + 23 host twins)");
-        check(p2p_ar.size() == 23 && host_ar.size() == 23, "23 P2P and 23 host twins");
+        check(n_chained == 144, "144 chained kernels");
+        check(n_unchained == 29, "29 unchained prefill kernels");
+        check(n_coll == 88, "88 collective kernels (44 P2P + 44 host twins)");
+        check(p2p_ar.size() == 44 && host_ar.size() == 44, "44 P2P and 44 host twins");
         for (const auto& kv : p2p_ar) {
             const std::string hname = kv.first + "_host";
             const auto it = host_ar.find(hname);
@@ -188,7 +189,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (40 schemas, 97 kernels [74+23 host], ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (47 schemas, 173 kernels [129+44 host], ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }
