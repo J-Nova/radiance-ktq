@@ -70,13 +70,20 @@ static inline int ktqi_moe_rw_for_exp(int64_t T, int64_t top_k, int64_t n_expert
 #ifndef KTQI_MOE_I8_GU_MT
 #define KTQI_MOE_I8_GU_MT 4
 #endif
+#ifndef KTQI_MOE_I8_BM128_MT
+#define KTQI_MOE_I8_BM128_MT 8
+#endif
+#ifndef KTQI_MOE_BM128_MULT_DEFAULT
+#define KTQI_MOE_BM128_MULT_DEFAULT 64
+#endif
 static inline int ktqi_moe_rw_i8(int gate_up) { return 16 * (gate_up ? KTQI_MOE_I8_GU_MT : KTQI_MOE_I8_MT); }
+static inline int ktqi_moe_rw_i8_bm128(void) { return 16 * KTQI_MOE_I8_BM128_MT; }
 /* LDS bytes of the int8 prefill tile at rw rows a unit:
- *   gate_up (mats == 2): single-buffered [2][rw][136] B + [2][rw] f32 = 17.9 KiB at rw=64 (with VGPR prefetch of
- *     kb+1 across the WMMA loop; halves LDS from 35.8 KiB so 2 WGs/CU = 4 waves/SIMD fit on gfx1201).
- *   down / up (mats == 1): double-buffered [2][1][rw][136] B + [2][1][rw] f32 = 17.9 KiB at rw=64 (fits 3 WGs/CU
- *     and accommodates the 16 KiB epilogue staging for 8-wave 2-column-block down prefill). */
-#define KTQI_MOE_I8_LDS(mats, rw) ((size_t)((mats) == 2 ? 1 : 2) * (size_t)(mats) * (size_t)(rw) * (136 + 4))
+ *   gate_up (mats == 2, rw == 64, !SSUH): single-buffered [2][64][136] B + [2][64] f32 = 17,920 B (17.5 KiB).
+ *   down / up (mats == 1, rw == 64): double-buffered [2][1][64][136] B + [2][1][64] f32 = 17,920 B (17.5 KiB).
+ *   down (mats == 1, rw == 128, NPW=1, MT=8): single-buffered [1][1][128][136] B + [1][1][128] f32 = 17,920 B (17.5 KiB). */
+#define KTQI_MOE_I8_LDS(mats, rw) \
+    ((size_t)(((mats) == 2 || (rw) >= 128) ? 1 : 2) * (size_t)((rw) >= 128 ? 1 : (mats)) * (size_t)(rw) * (136 + 4))
 
 #define KTQI_A8_ROW_BYTES(K) (((int64_t)(K) + 4 * ((int64_t)(K) / 128) + 255) / 256 * 256)
 
@@ -144,7 +151,7 @@ typedef struct KtqiMoe {
     uint8_t     gate_up;    /* 1 gate_up (two matrices a workgroup, h out), 0 otherwise */
     uint8_t     up;         /* 1 moe_ktq_up (one matrix, relu2, f16 h out), 0 otherwise */
     uint8_t     rot;        /* the op rotates its input (0: down with h_rot = 1, xr is h itself) */
-    uint8_t     chain;      /* ABI 48 kernel chaining (1: emit r4dchain forms at decode/verify heights) */
+    uint8_t     chain;      /* kernel chaining (1: emit r4dchain forms at decode/verify heights) */
     uint8_t     moe_mode;   /* KTQI_MOE_MODE_* (from KTQI_MOE_MODE env var) */
     uint8_t     h_a8;       /* 1: down reads fused a8g128 (aq + sa + mad bs) directly from h and skips moe_prep */
     uint8_t     acc_gather; /* 1: moe_ktq_down_gather deterministic int32 fixed-point gather mode */

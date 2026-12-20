@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_gdp_post_i8g.hip -- Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201):
- *   1. act_mul (silu(z) * core)
- *   2. per-head RMSNorm (head_v = 64, unit weight, eps)
- *   3. mul_weight (per-channel f32 gain)
- *   4. 128-wide FWHT + symmetric int8 quantization (group = 128 or 256)
+/* r4d_gdp_post_i8g.hip: Fused 4-in-1 GDP post-update kernel for NemoChonk (gfx1201).
+ *   1. act_mul: silu(z) * core
+ *   2. Per-head RMSNorm (head_v = 64, unit weight, eps)
+ *   3. mul_weight: per-channel f32 gain
+ *   4. 128-wide FWHT and symmetric int8 quantization (group = 128 or 256)
  *
- * Replaces 4 separate launches (128 -> 32 launches/step across 32 GDP layers) with 1 chained
- * wave32-register kernel (8 bytes LDS for group=256 scale exchange, 0 spills, bit-exact to
- * the unfused chain).
+ * Replaces four separate launches with one chained wave32 kernel (8 B LDS for group=256).
  */
 
 #include <hip/hip_runtime.h>
@@ -33,35 +31,6 @@ __device__ __forceinline__ float bf_f32(uint16_t h) {
 }
 __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
-}
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
-
-/* Unnormalized 128-wide FWHT over 4 contiguous floats per lane in a wave32 (exact ascending
- * butterfly strides 1, 2, 4, 8, 16, 32, 64). */
-__device__ __forceinline__ void fwht128_4(float (&v)[4], int lane) {
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a1; v[1] = a0 - a1;
-        v[2] = a2 + a3; v[3] = a2 - a3;
-    }
-    {
-        const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-        v[0] = a0 + a2; v[2] = a0 - a2;
-        v[1] = a1 + a3; v[3] = a1 - a3;
-    }
-#pragma unroll
-    for (int bit = 0; bit < 5; ++bit) {
-        const int mask = 1 << bit;
-        const bool hi = (lane & mask) != 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float o = xor_lane_f(v[k], mask);
-            v[k] = hi ? (o - v[k]) : (v[k] + o);
-        }
-    }
 }
 
 template <int GROUP, class CH>
@@ -107,10 +76,10 @@ void gdp_post_had_quant_i8g_kernel(
         }
 
         /* 2. Per-head RMSNorm over head_v = 64 (16 lanes x 4 elems/lane = 1 head). */
-        ss += xor_lane_f(ss, 1);
-        ss += xor_lane_f(ss, 2);
-        ss += xor_lane_f(ss, 4);
-        ss += xor_lane_f(ss, 8);
+        ss = r4d_dpp_xor_add<0x161>(ss);
+        ss = r4d_dpp_xor_add<0x162>(ss);
+        ss = r4d_dpp_xor_add<0x164>(ss);
+        ss = r4d_dpp_xor_add<0x168>(ss);
         const float rs = rsqrtf(ss * (1.0f / 64.0f) + eps);
 
         /* 3. Per-channel f32 gain, rounded to bf16 as rmsnorm + mul_weight store it. */
@@ -133,18 +102,14 @@ void gdp_post_had_quant_i8g_kernel(
         }
 
         /* 4. Unnormalized 128-wide FWHT in registers + symmetric int8 quantization. */
-        fwht128_4(v, lane);
+        r4d_fwht_wave<128>(v, lane);
 
         float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-        mx = fmaxf(mx, xor_lane_f(mx, 1));
-        mx = fmaxf(mx, xor_lane_f(mx, 2));
-        mx = fmaxf(mx, xor_lane_f(mx, 4));
-        mx = fmaxf(mx, xor_lane_f(mx, 8));
-        mx = fmaxf(mx, xor_lane_f(mx, 16));
+        mx = r4d_wave_max(mx);
 
         if constexpr (GROUP == 256) {
             if (lane == 0) s_wmax[wave] = mx;
-            __syncthreads();
+            lds_barrier();
             mx = fmaxf(s_wmax[0], s_wmax[1]);
         }
 
@@ -205,8 +170,10 @@ extern "C" int r4d_rad_nemo_gdp_post_had_quant_i8g(const RadArgs* a, RadStream s
     }
 
     const int n_groups = (int)(n / grp);
-    const dim3 grid((unsigned)M, (unsigned)n_groups, 1u);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t w_per_wg = (grp == 256) ? 2u : 1u;
+    const dim3 grid(ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, (uint32_t)n_groups, w_per_wg),
+                    (unsigned)n_groups, 1u);
     const hipStream_t st = (hipStream_t)s;
 
     if (grp == 256) {

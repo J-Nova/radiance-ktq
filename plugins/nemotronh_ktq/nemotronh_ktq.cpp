@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-// Derived from StillDeadcode/radiance arch/nemotronh (v2.9.0), modified for KTQ.
+// Derived from StillDeadcode/radiance arch/nemotronh, modified for KTQ.
 /* nemotronh_ktq.cpp -- Nemotron-H (nemotron_h_omni / nemotron_h_puzzle) KTQ plugin.
  *
- * Implements Plugin ABI 48 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
+ * Implements Plugin ABI 52 for (nemotronh, ktq) with rad_arch_serves_imports() == 0:
  *   - Heterogeneous 88-layer Puzzle trunk (`layers_block_type`, per-layer `block_configs`):
  *       Mamba-2 (40 layers): KTQ `ssm_in_z` and `ssm_in_xbc` (row-mapped from `in_proj.weight`)
  *         sharing a 2-plane `KtqAq` (`h_buf = w.h` for BF16 `ssm_dt`), `ple_conv_bias`,
@@ -39,7 +39,6 @@
 #include <arch/rad_arch.h>
 #include "rad_block_dflash2_ktq.h"
 #include <arch/rad_block_hc.h>
-#include <arch/rad_block_vit.h>
 #include "ktq_dense_op.h"
 #include "ktq_fuse.h"
 #include "rad_block_moe_q_ktq.h"
@@ -575,7 +574,7 @@ struct AttnNoPeKTQ {
         RAD_ISSUE(c, op_kv_store, brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
                   kv_cache(kv, layer));
         RAD_ISSUE_N(c, op_attn, batch->max_q_len, brows(w.q, T), kv_cache(kv, layer),
-                    praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                    praw2(table, RAD_I32, batch->n_seq, kvb->block_table_pitch),
                     praw(used, RAD_I32, batch->n_seq), RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1), brows(w.attn, T));
 

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # SPDX-FileCopyrightText: Copyright 2026 Nunze
-# radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.10.1 (plugin ABI 51).
+# radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.11.0 (plugin ABI 52).
 #
-# Builds against an installed Radiance v2.10.1 SDK prefix without access to the engine source tree:
+# Builds against an installed Radiance v2.11.0 SDK prefix without access to the engine source tree:
 #
 #   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/radiance-install
 #   cmake --build build -j
@@ -17,9 +17,9 @@ project(radiance_ktq_oot LANGUAGES C CXX)
 set(KTQ_OOT_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND CMAKE_MODULE_PATH "${KTQ_OOT_ROOT}/cmake")
 
-find_package(radiance 51 REQUIRED)
+find_package(radiance 52 REQUIRED)
 include(KtqOotHelpers)
-ktq_require_abi(51)
+ktq_require_abi(52)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
@@ -28,7 +28,7 @@ rad_plugin_defaults()
 option(KTQ_BUILD_TESTS     "Build host and device unit tests" ON)
 option(KTQ_BUILD_HIP       "Build HIP device kernels when ROCm gfx12 is available" ON)
 option(KTQ_BUILD_KERNELS   "Build ktqi gfx12 kernel plugin" ON)
-option(KTQ_BUILD_QUANT     "Build ktqquant quantiser importer plugin" ON)
+option(KTQ_BUILD_QUANT     "Build ktqquant quantizer importer plugin" ON)
 option(KTQ_BUILD_QWEN35    "Build qwen35_ktq multi-claim plugin (qwen35 + qwen35moe)" ON)
 option(KTQ_BUILD_GEMMA4    "Build gemma4_ktq plugin" ON)
 option(KTQ_BUILD_BAILING         "Build bailing_ktq plugin" ON)
@@ -40,9 +40,9 @@ option(KTQ_BUILD_HY4       "Build hyv4flash_ktq architecture plugin and libr4d_h
 option(KTQ_BUILD_RICURSIVE "Build ricursive_ktq architecture plugin and libr4d_ricursive gfx12 kernel plugin" ON)
 option(KTQ_BUILD_QWEN4     "Build qwen4_ktq multi-claim plugin (qwen4exp + qwen4moe + qwen4) and libr4d_qwen4moe gfx12 kernel plugin" ON)
 option(KTQ_BUILD_QWEN4_PREFILL_KERNELS "Build libr4d_qwen4_prefill gfx12 prefill kernel plugin" ${KTQ_BUILD_HIP})
-option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin and libr4d_deepseek41 gfx12 kernel plugin" ON)
-option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin (NemoChonk / Mistral Large 5)" OFF)
-option(KTQ_ENABLE_PP2XTP2 "Compile opt-in experimental PP2xTP2 pipeline stage support" ON)
+option(KTQ_BUILD_DEEPSEEK41 "Build deepseek41_ktq architecture plugin and libr4d_deepseek41 gfx12 kernel plugin (DeepSeek-V4.1-Flash)" ON)
+option(KTQ_BUILD_MUSEGLIMMER "Build museglimmer_ktq architecture plugin and libr4d_museglimmer gfx12 kernel plugin" ON)
+option(KTQ_BUILD_NEMOCHONK "Build nemochonk_ktq architecture plugin and libr4d_nemochonk gfx12 kernel plugin (NemoChonk / Mistral Large 5)" ON)
 
 if(KTQ_BUILD_TESTS)
   enable_testing()
@@ -50,7 +50,7 @@ endif()
 
 # Enable HIP at root scope when the installed Radiance SDK has HIP and gfx12 targets.
 set(KTQ_OOT_HIP OFF)
-if((KTQ_BUILD_KERNELS OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_NEMOCHONK) AND KTQ_BUILD_HIP)
+if((KTQ_BUILD_KERNELS OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4 OR KTQ_BUILD_BAILING_KERNELS OR KTQ_BUILD_QWEN4_PREFILL_KERNELS OR KTQ_BUILD_DEEPSEEK41 OR KTQ_BUILD_MUSEGLIMMER OR KTQ_BUILD_NEMOCHONK) AND KTQ_BUILD_HIP)
   if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
     if(NOT DEFINED KTQ_OOT_GFX12_TARGETS OR NOT KTQ_OOT_GFX12_TARGETS)
       rad_plugin_gpu_targets(KTQ_OOT_GFX12_TARGETS "^gfx12")
@@ -76,7 +76,7 @@ if((KTQ_BUILD_KERNELS OR KTQ_BUILD_HY4 OR KTQ_BUILD_RICURSIVE OR KTQ_BUILD_QWEN4
 endif()
 
 # ---------------------------------------------------------------- shared OOT layers (no .so)
-# 1. Shared KTQ wire format, schemas and C99 reference decoder.
+# 1. Shared KTQ wire format, schemas, and C99 reference decoder.
 add_library(ktq_import_headers INTERFACE)
 target_include_directories(ktq_import_headers INTERFACE
   ${KTQ_OOT_ROOT}/common/ktqimport/include
@@ -84,8 +84,8 @@ target_include_directories(ktq_import_headers INTERFACE
 )
 target_link_libraries(ktq_import_headers INTERFACE radiance::abi)
 
-# Bit-exact C99 decoder objects: -ffp-contract=off is required everywhere (plugins and tests)
-# so FMA contraction never shifts the Hadamard decode off the reference oracle.
+# Bit-exact C99 decoder objects: -ffp-contract=off prevents FMA contraction
+# from shifting the Hadamard decode off the reference oracle.
 add_library(ktq_import_c OBJECT
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktq_decode.c
   ${KTQ_OOT_ROOT}/common/ktqimport/common/ktqi_decode.c
@@ -99,14 +99,13 @@ set_target_properties(ktq_import_c PROPERTIES
 target_compile_options(ktq_import_c PRIVATE -ffp-contract=off -Wall -Wextra)
 target_link_libraries(ktq_import_c PUBLIC ktq_import_headers)
 
-# 2. Shared KTQ architecture helpers (single source for *_ktq architecture plugins).
+# 2. Shared KTQ architecture helpers for all *_ktq architecture plugins.
 find_package(Threads REQUIRED)
 add_library(ktq_arch_common INTERFACE)
 target_include_directories(ktq_arch_common INTERFACE
   ${KTQ_OOT_ROOT}/common/ktq_arch
 )
 target_link_libraries(ktq_arch_common INTERFACE ktq_import_headers Threads::Threads)
-target_compile_definitions(ktq_arch_common INTERFACE KTQ_ENABLE_PP2XTP2=$<BOOL:${KTQ_ENABLE_PP2XTP2}>)
 
 # 3. Standalone OOT host test headers (rad_test.h, arch_fakes.h).
 add_library(ktq_test_headers INTERFACE)
@@ -127,13 +126,6 @@ if(KTQ_BUILD_TESTS)
   endif()
   add_test(NAME ktq_arch_m1_test COMMAND ktq_arch_m1_test)
   set_tests_properties(ktq_arch_m1_test PROPERTIES LABELS "host;unit;fast")
-
-  add_executable(pipe_relay_test
-    common/tests/pipe_relay_test.cpp
-  )
-  target_link_libraries(pipe_relay_test PRIVATE ktq_arch_common ktq_test_headers)
-  add_test(NAME pipe_relay_test COMMAND pipe_relay_test)
-  set_tests_properties(pipe_relay_test PROPERTIES LABELS "host;unit;fast")
 
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(
@@ -190,6 +182,10 @@ if(KTQ_BUILD_DEEPSEEK41)
   add_subdirectory(plugins/deepseek41_ktq)
   add_subdirectory(plugins/libr4d_deepseek41)
 endif()
+if(KTQ_BUILD_MUSEGLIMMER)
+  add_subdirectory(plugins/museglimmer_ktq)
+  add_subdirectory(plugins/libr4d_museglimmer)
+endif()
 if(KTQ_BUILD_NEMOCHONK)
   add_subdirectory(plugins/nemochonk_ktq)
   add_subdirectory(plugins/libr4d_nemochonk)
@@ -209,6 +205,7 @@ foreach(_ktq_plugin IN ITEMS
   hyv4flash
   ricursive_ktq
   deepseek41_ktq
+  museglimmer_ktq
   nemochonk_ktq
   libr4d_hy4flash
   libr4d_ricursive
@@ -216,6 +213,7 @@ foreach(_ktq_plugin IN ITEMS
   libr4d_qwen4_prefill
   libr4d_bailing
   libr4d_deepseek41
+  libr4d_museglimmer
   libr4d_nemochonk)
   if(TARGET ${_ktq_plugin})
     ktq_add_binary_ident(${_ktq_plugin})

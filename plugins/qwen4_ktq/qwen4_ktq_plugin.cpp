@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // SPDX-FileCopyrightText: Copyright 2026 eddie168
-/* qwen4_ktq_plugin.cpp -- multi-claim ABI 48 architecture plugin for Qwen4-Exp (`qwen4exp`),
+/* qwen4_ktq_plugin.cpp -- multi-claim ABI 52 architecture plugin for Qwen4-Exp (`qwen4exp`),
  * Qwen4-MoE (`qwen4moe`), and Qwen4 dense (`qwen4`) KTQ containers.
  *
  * One .so exports all three `(arch_id, "ktq")` claims via RAD_ARCH_PLUGIN_CLAIMS_NAMED with
@@ -119,6 +119,9 @@ static const RadOptionSpec kOptions[] = {
       "keep MoE router logits in f32 through top-k (auto follows RADIANCE_Q4_F32_ROUTER, default off)" },
     { "f32-residual", RAD_OPT_ENUM, "auto", kOptAutoOnOffVals, 3,
       "keep HyperConn residual stream in f32 (auto follows RADIANCE_Q4_F32_RESID, default off)" },
+    { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kOptAutoOnOffVals, 3,
+      "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
+      "(world > 1 without vocab sharding), off always uses lm_head" },
 };
 
 extern "C" int rad_plugin_option_count(void) {

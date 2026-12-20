@@ -1,6 +1,6 @@
 # qwen35_ktq
 
-Output plugin: `architectures/qwen35_ktq.so` (Plugin ABI 50, stock Radiance `v2.9.0`).
+Output plugin: `architectures/qwen35_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
 Multi-claim KTQ architecture plugin (`mad` codebook) for Qwen 3.5 / 3.6 / 3.8 dense models and legacy Qwen 3.5 / Ornith 1.5 routed MoE models:
 
@@ -13,7 +13,7 @@ This plugin declares the model graph, weight map, and step ops. It runs linear p
 
 - **Trunk:** Gated attention layers (`bf16`, `i8`, `i4r`, and `i6r` KV cache), Gated DeltaNet (GDN) linear-attention layers (`state_f16_ok = 1`, `ckpt_snap_ok = 1`), gated MLP, RMSNorm, and RoPE (`rad_block_attn_gated_ktq.h`, `rad_block_gdn_ktq.h`, `rad_block_mlp_ktq.h`).
 - **KTQ linears:** Serves every KTQ weight at any 1/8-bit rate with codebook `mad` and the activation mode recorded in `ktq.act.<weight>` (`f16`, `a8t`, `a8g<N>`). Unknown modes fail load by name (`ktq_dense_op.h`). V1/V2 containers are not served.
-- **Stock int8 records beside them:** a trunk weight stored as Radiance's rotated int8 (`i8*bf16[1x128]/fwht128`, or IQ8R) is served per tensor by stock `gemm_nt_q` (`i8a8h`). A shared-input group (attention `qg / k / v`; GDN `qkv / z`, and `ab` where fused) is int8 as a whole or not at all, so its input is quantised once (`had_quant_act_i8g`, `KtqI8In` in `ktq_dense_op.h`) and never also by `ktqi_actq`; a mixed group fails load by name. `attn_output`, `ssm_out`, `ffn_gate_up` and `ffn_down` choose alone. The head (`output.weight`) refuses an int8 weight. Stock `rad-convert` writes these records from recipe lines such as `blk.*.ffn_down.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search` (or `gptq` with the same codes / group / scale / transform plus `dyn=1 calib=<dir>`, upstream IQ8R's recipe); keep a layer's `attn_qg / attn_k / attn_v` together and its `ssm_qkv / ssm_z` together, and `ssm_a / ssm_b` as plain `cast bf16` (stock `rad-convert` does not fuse them into an `ssm_ab` record).
+- **Stock int8 records:** Trunk weights stored as Radiance rotated int8 (`i8*bf16[1x128]/fwht128`, or IQ8R) run per tensor through stock `gemm_nt_q` (`i8a8h`). A shared-input group (attention `qg / k / v`; GDN `qkv / z`, plus fused `ab`) must be all int8 or all non-int8 so `had_quant_act_i8g` (`KtqI8In` in `ktq_dense_op.h`) quantizes the shared input once; mixed groups fail load by name. `attn_output`, `ssm_out`, `ffn_gate_up`, and `ffn_down` select int8 independently. `output.weight` refuses int8. Stock `rad-convert` writes these records with recipe rules such as `blk.*.ffn_down.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search` (or `gptq` with `dyn=1 calib=<dir>`); keep `attn_qg / attn_k / attn_v` together, keep `ssm_qkv / ssm_z` together, and keep `ssm_a / ssm_b` as plain `cast bf16`.
 - **Token embedding and head:** Serves `token_embd.weight` as a KTQ trellis table (`embed_ktqi`, natural or R16 rows), a table-quantized `fwht128` table (`embed_tq`), or plain BF16. Serves `output.weight` in R16 row order (replicated across ranks) or natural order (row-sharded), and rescores DFlash2 candidates via `ktqi_rerank` across TP1, TP2, and TP4.
 - **Speculation and media:** Supports native MTP, DFlash (`rad_block_dflash1_ktq.h`), and DFlash2 (with `tree_pays = 1` on dense models), plus the BF16 vision/video tower.
 - **Fusions and engine contracts:** Fuses small decode ops (`ktq_fuse.h`: `addnorm`, `gdn`, `qk`, `gate`), drives `ktqi_actq` down into the decode band for MAD GEMV, and sets `chain_pays = RAD_CHAIN_ALWAYS`, `shape_probe_ok = 1`, `control_vector_ok = 1`, and `RAD_ARCH_MULTI_INSTANCE`.
@@ -30,8 +30,8 @@ Compiled from the same `qwen35_ktq.cpp` source (`QWEN35_KTQ_MOE`) inside `qwen35
 
 ## Files
 
-- `qwen35_ktq_plugin.cpp`: Multi-claim ABI 50 entry points for `qwen35` and `qwen35moe` (`ktq` + legacy `exl3`).
-- `qwen35_ktq.cpp` / `qwen35_ktq.h`: Weight map, graph declaration, and step execution (compiled twice for dense and routed claims).
+- `qwen35_ktq_plugin.cpp`: Multi-claim ABI 52 entry points for `qwen35` and `qwen35moe` (`ktq` + legacy `exl3`).
+- `qwen35_ktq.cpp`: Weight map, graph declaration, and step execution (compiled twice for dense and routed claims).
 - `rad_block_attn_gated_ktq.h`, `rad_block_gdn_ktq.h`, `rad_block_mtp_ktq.h`, `rad_block_dflash1_ktq.h`: Architecture-specific blocks.
 - Shared helpers in `common/ktq_arch/`: `ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `ktqi_moe_bank.h`, and `rad_block_moe_q_ktq.h`.
 
@@ -39,7 +39,7 @@ Compiled from the same `qwen35_ktq.cpp` source (`QWEN35_KTQ_MOE`) inside `qwen35
 
 ```bash
 cmake -S . -B build-qwen35 -G Ninja \
-  -DCMAKE_PREFIX_PATH=<radiance-v2.9.0-sdk> \
+  -DCMAKE_PREFIX_PATH=<radiance-v2.11.0-sdk> \
   -DKTQ_BUILD_HIP=OFF
 cmake --build build-qwen35 --target qwen35_ktq qwen35_ktq_test qwen35_ktq_claim_test -j
 ctest --test-dir build-qwen35 -R '^qwen35_ktq' -L host --output-on-failure

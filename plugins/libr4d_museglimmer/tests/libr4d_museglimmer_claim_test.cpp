@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 keptn42
+/* libr4d_museglimmer_claim_test.cpp -- host ABI, schema, chain, collective, shape, and KFD
+ * topology checks for libr4d_museglimmer.so (no GPU required). */
+#undef NDEBUG
+
+#include "rad_abi.h"
+#include "rad_plugin.h"
+#include "r4d_plugin.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <map>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
+    if (!k || !k->constraints) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
+bool ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    const size_t ns = std::strlen(s), nf = std::strlen(suffix);
+    return ns >= nf && std::strcmp(s + ns - nf, suffix) == 0;
+}
+
+template <typename Fn>
+Fn load_sym(void* dl, const char* name) {
+    void* p = dlsym(dl, name);
+    assert(p != nullptr);
+    return reinterpret_cast<Fn>(p);
+}
+
+void write_prop(const std::string& dir, const char* content) {
+    assert(mkdir(dir.c_str(), 0755) == 0);
+    std::string p = dir + "/properties";
+    FILE* f = std::fopen(p.c_str(), "w");
+    assert(f != nullptr);
+    std::fputs(content, f);
+    std::fclose(f);
+}
+
+void test_kfd_topology(int (*check_fn)(const char*)) {
+    char tmpl[] = "/tmp/muse_kfd_XXXXXX";
+    char* base = mkdtemp(tmpl);
+    assert(base != nullptr);
+    std::string root(base);
+
+    /* Empty topology (host-only machine): allow load. */
+    assert(check_fn(root.c_str()) == RAD_OK);
+
+    /* Non-gfx12 GPU node only: refuse. */
+    std::string n0 = root + "/0";
+    write_prop(n0, "cpu_cores_count 0\ngfx_target_version 110000\n");
+    assert(check_fn(root.c_str()) == RAD_E_UNSUPPORTED);
+
+    /* Adding a gfx12 node: allow load. */
+    std::string n1 = root + "/1";
+    write_prop(n1, "cpu_cores_count 0\ngfx_target_version 120100\n");
+    assert(check_fn(root.c_str()) == RAD_OK);
+
+    /* Cleanup temp files. */
+    std::remove((n0 + "/properties").c_str());
+    std::remove((n1 + "/properties").c_str());
+    rmdir(n0.c_str());
+    rmdir(n1.c_str());
+    rmdir(root.c_str());
+}
+
+}  /* namespace */
+
+int main(int argc, char** argv) {
+    assert(argc >= 2);
+    void* dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        std::fprintf(stderr, "dlopen(%s) failed: %s\n", argv[1], dlerror());
+        return 1;
+    }
+
+    auto abi_ver    = load_sym<uint32_t (*)(void)>(dl, "rad_plugin_abi_version");
+    auto info_fn    = load_sym<const RadPluginInfo* (*)(void)>(dl, "rad_plugin_info");
+    auto sc_count   = load_sym<int (*)(void)>(dl, "rad_kernel_schema_count");
+    auto sc_at      = load_sym<const RadOpSchema* (*)(int)>(dl, "rad_kernel_schema_at");
+    auto k_count    = load_sym<int (*)(void)>(dl, "rad_kernel_count");
+    auto k_at       = load_sym<const RadKernelInfo* (*)(int)>(dl, "rad_kernel_at");
+    auto k_chain    = load_sym<int (*)(int)>(dl, "rad_kernel_chain");
+    auto k_conc     = load_sym<int (*)(int)>(dl, "rad_kernel_concurrent");
+    auto k_coll     = load_sym<int (*)(int)>(dl, "rad_kernel_collective");
+    auto check_kfd  = load_sym<int (*)(const char*)>(dl, "r4d_museglimmer_check_kfd_topology");
+
+    assert(abi_ver() == RAD_ABI_VERSION);
+    const RadPluginInfo* pi = info_fn();
+    assert(pi != nullptr);
+    assert(pi->kind == RAD_PLUGIN_KERNEL);
+    assert(std::strcmp(pi->name, "libr4d_museglimmer") == 0);
+
+    const int ns = sc_count();
+    const int nk = k_count();
+    assert(ns == 13);
+    assert(nk == 29);  /* 27 base + 2 _host twins */
+
+    int n_coll = 0;
+    int n_attn_scratch = 0;
+    std::map<std::string, const RadKernelInfo*> by_name;
+    std::map<std::string, const RadKernelInfo*> p2p_ar;
+    std::map<std::string, const RadKernelInfo*> host_ar;
+    for (int i = 0; i < ns; ++i) {
+        const RadOpSchema* s = sc_at(i);
+        assert(s != nullptr && s->op != nullptr && s->n_params > 0 && s->n_operands > 0);
+    }
+    for (int i = 0; i < nk; ++i) {
+        const RadKernelInfo* k = k_at(i);
+        assert(k != nullptr && k->name != nullptr && k->op != nullptr);
+        assert(k->launch != nullptr && k->opd_shape != nullptr);
+        assert(k_chain(i) == 2);
+        by_name[k->name] = k;
+        if (k->scratch) {
+            assert(k->scratch(nullptr) > 0);
+            ++n_attn_scratch;
+        }
+        const RadConstraint* p2p = find_constraint(k, RAD_FACT_P2P);
+        const int coll = k_coll(i);
+        if (coll) {
+            ++n_coll;
+            assert(coll == 2);  /* ABI 52 early DMA link-gate release via r4d_ar_link_landed */
+            assert(k->init != nullptr && k->fini != nullptr);
+            assert(k_conc(i) == 0);
+            assert(p2p != nullptr && p2p->op == RAD_C_EQ);
+            const bool is_host = ends_with(k->name, "_host");
+            assert(p2p->ival == (is_host ? 0 : 1));
+            if (is_host) host_ar[k->name] = k;
+            else         p2p_ar[k->name] = k;
+        } else {
+            assert(k_conc(i) == 1);
+            assert(p2p == nullptr);
+        }
+    }
+    assert(n_coll == 4);
+    assert(n_attn_scratch == 18);  /* 4 gate + 4 gate_tree + 4 qrow_tree + 4 gqa16/8 + 2 gqa4w */
+    assert(p2p_ar.size() == 2 && host_ar.size() == 2);
+    for (const auto& kv : p2p_ar) {
+        const auto it = host_ar.find(kv.first + "_host");
+        assert(it != host_ar.end());
+        const RadKernelInfo* pk = kv.second;
+        const RadKernelInfo* hk = it->second;
+        assert(std::strcmp(pk->op, hk->op) == 0);
+        assert(pk->launch == hk->launch);
+        assert(pk->fini == hk->fini);
+        assert(pk->init != hk->init);
+    }
+    assert(k_at(-1) == nullptr && k_at(nk) == nullptr);
+
+    /* Spot-check shape hooks. */
+    {
+        const RadKernelInfo* k = by_name["muse_rope_table_h128"];
+        assert(k != nullptr);
+        RadParam p[] = { RAD_INT("M", 16), RAD_INT("head_dim", 128) };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 2, 0, &d) == RAD_OK && d.dtype == RAD_I32 && d.shape[0] == 16);
+        assert(k->opd_shape(p, 2, 1, &d) == RAD_OK && d.dtype == RAD_F32 &&
+               d.shape[0] == 16 && d.shape[1] == 128);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_qk_norm_rope_kv_h128"];
+        assert(k != nullptr);
+        RadParam p[] = {
+            RAD_INT("M", 16), RAD_INT("head_dim", 128), RAD_INT("n_head", 32),
+            RAD_INT("n_head_kv", 2), RAD_INT("block_size", 16),
+            RAD_F64("eps", 1e-5), RAD_F64("q_mult", 3.87),
+            RAD_INT("rotary_dim", 128), RAD_STR("kv_dtype", "i8"),
+        };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 9, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+        assert(k->opd_shape(p, 9, 1, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 256);
+        assert(k->opd_shape(p, 9, 3, &d) == RAD_OK && d.dtype == RAD_I32 && d.shape[0] == 16);
+        assert(k->opd_shape(p, 9, 5, &d) == RAD_OK && d.dtype == RAD_I8 && d.shape[3] == 260);
+        assert(k->opd_shape(p, 9, 6, &d) == RAD_OK && d.dtype == RAD_F32 &&
+               d.shape[0] == 16 && d.shape[1] == 128);
+        /* NoPE layer: positions & cos_sin return RAD_E_UNSUPPORTED (optional absent). */
+        p[7] = RAD_INT("rotary_dim", 0);
+        assert(k->opd_shape(p, 9, 3, &d) == RAD_E_UNSUPPORTED);
+        assert(k->opd_shape(p, 9, 6, &d) == RAD_E_UNSUPPORTED);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_attn_paged_gate_tree_h128_gqa16_i8"];
+        assert(k != nullptr);
+        RadParam p[] = {
+            RAD_INT("q_len", 17), RAD_INT("head_dim", 128), RAD_INT("gqa", 16),
+            RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 512),
+            RAD_INT("n_head", 32), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 1024),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+        };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 11, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+        assert(k->opd_shape(p, 11, 1, &d) == RAD_OK && d.dtype == RAD_I8 && d.shape[3] == 260);
+        assert(k->opd_shape(p, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+        assert(k->opd_shape(p, 11, 8, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+        assert(k->opd_shape(p, 11, 9, &d) == RAD_OK && d.dtype == RAD_I32 && d.shape[0] == 17);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_attn_paged_h128_gqa4w_bf16"];
+        assert(k != nullptr && k->priority == R4D_PRIO_MUSE_ATTN);
+        bool has_causal_le1 = false;
+        for (int ci = 0; ci < k->n_constraints; ++ci) {
+            if (k->constraints[ci].key && std::strcmp(k->constraints[ci].key, "causal") == 0 &&
+                k->constraints[ci].op == RAD_C_LE && k->constraints[ci].ival == 1)
+                has_causal_le1 = true;
+        }
+        assert(has_causal_le1);
+        RadParam p[] = {
+            RAD_INT("q_len", 16), RAD_INT("head_dim", 128), RAD_INT("gqa", 4),
+            RAD_INT("block_size", 16), RAD_INT("causal", 0), RAD_INT("window", 2048),
+            RAD_INT("n_head", 16), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 2048),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "bf16"),
+        };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 11, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 2048);
+        assert(k->opd_shape(p, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 2048);
+    }
+    {
+        for (const char* nm : { "muse_attn_paged_h128_gqa16_bf16", "muse_attn_paged_h128_gqa16_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
+                   k->priority == R4D_PRIO_MUSE_ATTN);
+        }
+        for (const char* nm : { "muse_attn_paged_h128_gqa8_bf16", "muse_attn_paged_h128_gqa8_i8" }) {
+            const RadKernelInfo* k = by_name[nm];
+            assert(k != nullptr && std::strcmp(k->op, "attn_paged") == 0 &&
+                   k->priority == R4D_PRIO_MUSE_ATTN_GQA8 && k->priority < 70);
+        }
+        const RadKernelInfo* k = by_name["muse_attn_paged_h128_gqa16_i8"];
+        RadParam p[] = {
+            RAD_INT("q_len", 16), RAD_INT("head_dim", 128), RAD_INT("gqa", 16),
+            RAD_INT("block_size", 16), RAD_INT("causal", 1), RAD_INT("window", 0),
+            RAD_INT("n_head", 32), RAD_INT("max_seqs", 1), RAD_INT("max_ctx", 4096),
+            RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", "i8"),
+        };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 11, 0, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+        assert(k->opd_shape(p, 11, 1, &d) == RAD_OK && d.dtype == RAD_I8 && d.shape[3] == 260);
+        assert(k->opd_shape(p, 11, 7, &d) == RAD_OK && d.dtype == RAD_BF16 && d.shape[1] == 4096);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_logit_softcap_f32"];
+        assert(k != nullptr && std::strcmp(k->op, "logit_softcap") == 0 &&
+               k->priority == R4D_PRIO_MUSEGLIMMER);
+        RadParam p[] = { RAD_INT("M", 16), RAD_INT("n", 202048),
+                         RAD_F64("cap", 20.0), RAD_STR("dtype", "f32") };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 4, 0, &d) == RAD_OK && d.dtype == RAD_F32 &&
+               d.shape[0] == 16 && d.shape[1] == 202048);
+        assert(k->opd_shape(p, 4, 1, &d) == RAD_OK && d.dtype == RAD_F32 &&
+               d.shape[0] == 16 && d.shape[1] == 202048);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_logits_gemm_softcap_bf16"];
+        assert(k != nullptr && std::strcmp(k->op, "muse_logits_gemm_softcap") == 0 &&
+               k->priority == R4D_PRIO_MUSEGLIMMER);
+        RadParam p[] = { RAD_INT("M", 16), RAD_INT("n_vocab", 101024), RAD_INT("n_embd", 6656),
+                         RAD_F64("cap", 20.0), RAD_STR("dtype", "bf16") };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 5, 0, &d) == RAD_OK && d.dtype == RAD_BF16 &&
+               d.shape[0] == 16 && d.shape[1] == 6656);
+        assert(k->opd_shape(p, 5, 1, &d) == RAD_OK && d.dtype == RAD_BF16 &&
+               d.shape[0] == 101024 && d.shape[1] == 6656);
+        assert(k->opd_shape(p, 5, 2, &d) == RAD_OK && d.dtype == RAD_F32 &&
+               d.shape[0] == 16 && d.shape[1] == 101024);
+    }
+    {
+        const RadKernelInfo* k = by_name["muse_ar_sandwich_norm_2rank_bf16"];
+        assert(k != nullptr);
+        RadParam p[] = {
+            RAD_INT("world_size", 2), RAD_INT("M", 16), RAD_INT("n", 6656),
+            RAD_F64("post_eps", 1e-8), RAD_F64("pre_eps", 1e-5), RAD_F64("wadd", 1.0),
+            RAD_STR("dtype", "bf16"),
+        };
+        RadOpdDesc d{};
+        assert(k->opd_shape(p, 7, 0, &d) == RAD_OK && d.shape[0] == 16 && d.shape[1] == 6656);
+        assert(k->opd_shape(p, 7, 2, &d) == RAD_OK && d.rank == 1 && d.shape[0] == 6656);
+        assert(k->opd_shape(p, 7, 4, &d) == RAD_OK && d.shape[0] == 16 && d.shape[1] == 6656);
+    }
+
+    test_kfd_topology(check_kfd);
+    dlclose(dl);
+    std::printf("PASS libr4d_museglimmer_claim_test (13 schemas, 29 chained kernels [27+2 host], 4 collectives [abi=2])\n");
+    return 0;
+}

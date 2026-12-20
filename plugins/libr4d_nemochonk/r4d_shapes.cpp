@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- operand shape descriptions for libr4d_nemochonk (pure host C++). */
+/* r4d_shapes.cpp: Operand shape descriptions for libr4d_nemochonk (host C++). */
 
 #include "r4d_plugin.h"
 
@@ -108,14 +109,13 @@ extern "C" int r4d_shape_nemo_relu2_clamped_quant_fp8(const RadParam* p, int n_p
     const int64_t M   = pi(p, n_p, "M", 1);
     const int64_t n   = pi(p, n_p, "n", 0);
     const int64_t grp = pi(p, n_p, "group", 32);
-    const int64_t lvi = pi(p, n_p, "live_idx", 0);
-    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0 || lvi < 0) return RAD_E_UNSUPPORTED;
+    if (M <= 0 || n <= 0 || grp <= 0 || (n % grp) != 0) return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[5] = {
         opd((uint32_t)RAD_BF16,   M, n),
         opd((uint32_t)RAD_F8E4M3, M, n),
         opd((uint32_t)RAD_F32,    M, n / grp),
         opd((uint32_t)RAD_BF16,   M, n),
-        opd_idx(lvi + 1, 0, M + 1),
+        opd_idx(1, 0, M + 1),
     };
     return pick(out, operand, l, 5);
 }
@@ -377,6 +377,40 @@ extern "C" int r4d_shape_nemo_layernorm_had_quant_i8g(const RadParam* p, int n_p
     return pick(out, operand, l, 6);
 }
 
+extern "C" int r4d_shape_nemo_sdsa_dense_prep(const RadParam* p, int n_p, int operand,
+                                              RadOpdDesc* out) {
+    const int64_t M     = pi(p, n_p, "M", 1);
+    const int64_t hd    = pi(p, n_p, "head_dim", 256);
+    const int64_t idx_n = pi(p, n_p, "idx_n", 128);
+    const int64_t idx_k = pi(p, n_p, "idx_k", 3072);
+    const int64_t topk  = pi(p, n_p, "topk", 2048);
+    const int64_t bs    = pi(p, n_p, "block_size", 16);
+    const int64_t seqs  = pi(p, n_p, "seqs", 1);
+    if (M < 1 || M > 64 || hd != 256 || idx_n != 128 || idx_k < 512 || (idx_k % 512) != 0 ||
+        topk < 1 || bs < 1 || seqs < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t pages = 64;
+    const int64_t nb = (topk + bs - 1) / bs;
+    const RadOpdDesc l[15] = {
+        opd((uint32_t)RAD_BF16, M, 2 * hd),
+        opd_idx(M, 0, pages * bs),
+        opd((uint32_t)RAD_U8, pages, 1, bs, 528),
+        opd((uint32_t)RAD_BF16, M, idx_k),
+        opd((uint32_t)RAD_BF16, idx_n, idx_k),
+        opd((uint32_t)RAD_F32,  idx_n),
+        opd((uint32_t)RAD_F32,  idx_n),
+        opd_idx(M, 0, pages * bs),
+        opd((uint32_t)RAD_U8, pages, 1, bs, 132),
+        opd((uint32_t)RAD_BF16, M, idx_n),
+        opd_idx(seqs, nb, pages),
+        opd_idx(M, 0, topk),
+        opd_idx(seqs + 1, 0, M + 1),
+        opd((uint32_t)RAD_I32, M, topk),
+        opd((uint32_t)RAD_I32, M),
+    };
+    return pick(out, operand, l, 15);
+}
+
 extern "C" int r4d_shape_nemo_moe_mxfp4_up_relu2_fp8(const RadParam* p, int n_p, int operand,
                                                      RadOpdDesc* out) {
     const int64_t M  = pi(p, n_p, "M", 1);
@@ -503,4 +537,330 @@ extern "C" int r4d_shape_nemo_mtp_ar_add2_rmsnorm_quant_i8(const RadParam* p, in
         opd((uint32_t)RAD_F32,  n / g, spad),
     };
     return pick(out, operand, l, 8);
+}
+
+extern "C" int r4d_shape_nemo_ar_wres_write_readout_rmsnorm(const RadParam* p, int n_p,
+                                                            int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 1);
+    const int64_t n  = pi(p, n_p, "n", 3072);
+    const int64_t ns = pi(p, n_p, "streams", 3);
+    if (M <= 0 || n != 3072 || ns < 1 || ns > 8) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[8] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_BF16, M, ns * n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 8);
+}
+
+extern "C" int r4d_shape_nemo_mtp_ar_x0_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                              int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 3072);
+    const int64_t g = pi(p, n_p, "group", 256);
+    if (M <= 0 || n != 3072 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[5] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 5);
+}
+
+extern "C" int r4d_shape_nemo_verify_had_quant_i8g(const RadParam* p, int n_p,
+                                                   int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 2048);
+    const int64_t g = pi(p, n_p, "group", 128);
+    if (M < 1 || M > 64 || (g != 128 && g != 256) || n < g || (n % g) != 0)
+        return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[3] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+    };
+    return pick(out, operand, l, 3);
+}
+
+extern "C" int r4d_shape_nemo_dsp8_merge(const RadParam* p, int n_p,
+                                         int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t R = pi(p, n_p, "R", 8);
+    const int64_t W = pi(p, n_p, "world_size", 2);
+    if (M != 1 || R != 8 || W < 1 || W > 8) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[3] = {
+        opd((uint32_t)RAD_F32, M, W * R, 2),
+        opd((uint32_t)RAD_I32, M, R),
+        opd((uint32_t)RAD_F32, M, R),
+    };
+    return pick(out, operand, l, 3);
+}
+
+extern "C" int r4d_shape_nemo_proposal_wave(const RadParam* p, int n_p,
+                                            int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 1);
+    const int64_t v  = pi(p, n_p, "n_vocab", 262144);
+    const int64_t mr = pi(p, n_p, "max_rounds", 5);
+    if (M != 1 || v < 1 || mr < 1 || mr > 15) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[7] = {
+        opd_idx(M, 8, v),
+        opd((uint32_t)RAD_F32, M, 8),
+        opd_idx(M, 0, 8),
+        opd((uint32_t)RAD_U32, M, 8),
+        opd((uint32_t)RAD_U32, mr, M, 42),
+        opd((uint32_t)RAD_I32, M),
+        opd((uint32_t)RAD_I32, M),
+    };
+    return pick(out, operand, l, 7);
+}
+
+extern "C" int r4d_shape_nemo_rmsnorm_had_quant_i8g(const RadParam* p, int n_p,
+                                                    int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t n = pi(p, n_p, "n", 3072);
+    const int64_t g = pi(p, n_p, "group", 256);
+    if (M < 1 || M > 64 || n != 3072 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    const RadOpdDesc l[6] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    return pick(out, operand, l, 6);
+}
+
+extern "C" int r4d_shape_nemo_ar_wres_write_read_moe_gather_i8g(const RadParam* p, int n_p,
+                                                                int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 1);
+    const int64_t n  = pi(p, n_p, "n", 3072);
+    const int64_t nl = pi(p, n_p, "n_lat", 768);
+    const int64_t tk = pi(p, n_p, "top_k", 10);
+    const int64_t ns = pi(p, n_p, "streams", 3);
+    const int64_t g  = pi(p, n_p, "group", 256);
+    const int64_t lg = pi(p, n_p, "lat_group", 256);
+    if (M < 1 || M > 64 || n != 3072 || nl != 768 || tk < 1 || tk > 32 ||
+        ns < 1 || ns > 8 || (g != 128 && g != 256) || (lg != 128 && lg != 256))
+        return RAD_E_UNSUPPORTED;
+    const int64_t T = M * tk;
+    const RadOpdDesc l[15] = {
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_BF16, M, ns * n),
+        opd((uint32_t)RAD_F32,  ns),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, n / g),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, T, nl),
+        opd((uint32_t)RAD_F32,  M, tk),
+        opd_idx(T, 0, T),
+        opd((uint32_t)RAD_F32,  nl),
+        opd((uint32_t)RAD_I8,   M, nl),
+        opd((uint32_t)RAD_F32,  M, nl / lg),
+    };
+    return pick(out, operand, l, 15);
+}
+
+extern "C" int r4d_shape_nemo_sdsa_tp2_q_exchange(const RadParam* p, int n_p,
+                                                  int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 2);
+    const int64_t lq = pi(p, n_p, "local_q", 2048);
+    if (M < 2 || lq < 1024 || (lq % 1024) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t rn = (M + 1) / 2;
+    const RadOpdDesc l[2] = {
+        opd((uint32_t)RAD_BF16, M, lq),
+        opd((uint32_t)RAD_BF16, rn, 2 * lq),
+    };
+    return pick(out, operand, l, 2);
+}
+
+extern "C" int r4d_shape_nemo_sdsa_tp2_o_exchange_i8g(const RadParam* p, int n_p,
+                                                      int operand, RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M", 2);
+    const int64_t lq = pi(p, n_p, "local_q", 2048);
+    const int64_t g  = pi(p, n_p, "group", 256);
+    if (M < 2 || lq < 1024 || (lq % 1024) != 0 || (g != 128 && g != 256))
+        return RAD_E_UNSUPPORTED;
+    const int64_t rn = (M + 1) / 2;
+    const RadOpdDesc l[4] = {
+        opd((uint32_t)RAD_I8,  rn, 2 * lq),
+        opd((uint32_t)RAD_F32, rn, (2 * lq) / g),
+        opd((uint32_t)RAD_I8,  M, lq),
+        opd((uint32_t)RAD_F32, M, lq / g),
+    };
+    return pick(out, operand, l, 4);
+}
+
+/* ================================================= i8a8h g=128 fragment layout & shape hooks */
+namespace {
+
+RadOpdDesc opd_absent() {
+    RadOpdDesc d{};
+    d.idx_const = -1;
+    d.flags     = RAD_OPD_F_ABSENT;
+    return d;
+}
+
+RadOpdDesc opd_sigm(uint32_t dt, int64_t d0, int64_t d1) {
+    RadOpdDesc d = opd(dt, d0, d1);
+    d.fill = RAD_FILL_SIGMOID;
+    return d;
+}
+
+const char* ps(const RadParam* p, int n_p, const char* k) {
+    return rad_param_gets(p, n_p, k, nullptr);
+}
+
+template <typename Move>
+void nemo_i8_frag_walk(int64_t N, int64_t K, Move move) {
+    const int64_t ksuper = K / 64;
+    int64_t at = 0;
+    for (int64_t rt = 0; rt < N / 16; ++rt) {
+        for (int64_t ks = 0; ks < ksuper; ++ks) {
+            for (int64_t lane = 0; lane < 32; ++lane) {
+                for (int64_t t = 0; t < 4; ++t, at += 8) {
+                    const int64_t row = rt * 16 + (lane & 15);
+                    const int64_t k   = ks * 64 + t * 16 + (lane >> 4) * 8;
+                    move(at, row * K + k);
+                }
+            }
+        }
+    }
+}
+
+bool nemo_i8h_enc_ok(const RadEncoding* e) {
+    if (!e || !rad_enc_is(e, "affine")) return false;
+    if (std::strncmp(e->transform, "fwht128", RAD_ENC_STR) != 0) return false;
+    if (e->n_planes != 2) return false;
+    if (e->plane[0].dtype != RAD_I8 || e->plane[0].block[1] != 1) return false;
+    const int s = rad_enc_find(e, "scale");
+    return s >= 0 && e->plane[s].dtype == RAD_BF16 && e->plane[s].kind == RAD_PLANE_TILED &&
+           e->plane[s].block[0] == 1 && e->plane[s].block[1] == 128;
+}
+
+bool nemo_enc_selects1(const RadEncoding* e, const int* sel, int n, const char* role) {
+    if (!e || !sel || n != 1 || sel[0] < 0 || sel[0] >= e->n_planes) return false;
+    return std::strncmp(e->plane[sel[0]].role, role, RAD_ENC_STR) == 0;
+}
+
+}  /* namespace */
+
+extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
+                                              int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M", 1);
+    const int64_t N = pi(p, n_p, "N", 3072);
+    const int64_t K = pi(p, n_p, "K", 384);
+    const int64_t g = pi(p, n_p, "group", 128);
+    const char* dt  = ps(p, n_p, "dtype");
+    if (M < 1 || M > 32 || g != 128 || !r4d_nemo_i8_kpar2_pick(N, K, 1, nullptr, nullptr, nullptr))
+        return RAD_E_UNSUPPORTED;
+    if (M > 8 && !(N == 3072 && (K == 384 || K == 768)))
+        return RAD_E_UNSUPPORTED;
+    if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
+    const int64_t kb = K / 128;
+    const RadOpdDesc l[7] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd_sigm((uint32_t)RAD_F32, M, kb),
+        opd((uint32_t)RAD_I8, N, K),
+        opd_sigm((uint32_t)RAD_BF16, N, kb),
+        opd((uint32_t)RAD_BF16, M, N),
+        opd_absent(),
+        opd_absent(),
+    };
+    return pick(out, operand, l, 7);
+}
+
+extern "C" int r4d_layout_nemo_i8h_block(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* pl, int n, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    if (operand != 2 && operand != 3) return RAD_E_UNSUPPORTED;
+    const int64_t N = pi(p, n_p, "N", 0);
+    const int64_t K = pi(p, n_p, "K", 0);
+    const int64_t g = pi(p, n_p, "group", 128);
+    const char* dt  = ps(p, n_p, "dtype");
+    if (N <= 0 || K <= 0 || g != 128 || (N % 16) != 0 || (K % 128) != 0) return RAD_E_SHAPE;
+    if (!dt || std::strcmp(dt, "i8a8h") != 0 || !nemo_i8h_enc_ok(enc)) return RAD_E_DTYPE;
+    const int64_t sk = K / 128;
+    std::memset(out, 0, sizeof(*out));
+    out->rank  = 2;
+    out->align = 16;
+    if (operand == 3) {
+        if (!nemo_enc_selects1(enc, sel, n, "scale") ||
+            pl[0].rank != 2 || pl[0].shape[0] != N || pl[0].shape[1] != sk)
+            return RAD_E_SHAPE;
+        out->tag      = "r4d.i8.s.t16";
+        out->dtype    = RAD_BF16;
+        out->shape[0] = N;
+        out->shape[1] = sk;
+        out->bytes    = N * sk * 2;
+        return RAD_OK;
+    }
+    if (!nemo_enc_selects1(enc, sel, n, "codes") ||
+        pl[0].rank != 2 || pl[0].shape[0] != N || pl[0].shape[1] != K)
+        return RAD_E_SHAPE;
+    out->tag      = "r4d.i8h.w.frag64";
+    out->dtype    = RAD_I8;
+    out->shape[0] = N;
+    out->shape[1] = K;
+    out->bytes    = N * K;
+    return RAD_OK;
+}
+
+extern "C" int r4d_relayout_nemo_i8h_block(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const RadTensor* pl, int n, void* dst,
+                                           int64_t dst_bytes) {
+    RadLayout L;
+    const int rc = r4d_layout_nemo_i8h_block(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !pl[0].data || !dst) return RAD_E_SHAPE;
+    if (operand == 3) {
+        const int64_t N = pl[0].shape[0], nkb = pl[0].shape[1];
+        const uint16_t* s = (const uint16_t*)pl[0].data;
+        uint16_t* d = (uint16_t*)dst;
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t kb = 0; kb < nkb; ++kb)
+                d[((r / 16) * nkb + kb) * 16 + (r % 16)] = s[r * nkb + kb];
+        return RAD_OK;
+    }
+    const uint8_t* s = (const uint8_t*)pl[0].data;
+    uint8_t* d = (uint8_t*)dst;
+    nemo_i8_frag_walk(pl[0].shape[0], pl[0].shape[1],
+                      [&](int64_t at, int64_t from) { std::memcpy(d + at, s + from, 8); });
+    return RAD_OK;
+}
+
+extern "C" int r4d_unrelayout_nemo_i8h_block(const RadParam* p, int n_p, int operand,
+                                             const RadEncoding* enc, const int* sel,
+                                             const void* src, int64_t src_bytes,
+                                             const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = r4d_layout_nemo_i8h_block(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !pl[0].data || !src) return RAD_E_SHAPE;
+    if (operand == 3) {
+        const int64_t N = pl[0].shape[0], nkb = pl[0].shape[1];
+        const uint16_t* s = (const uint16_t*)src;
+        uint16_t* d = (uint16_t*)pl[0].data;
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t kb = 0; kb < nkb; ++kb)
+                d[r * nkb + kb] = s[((r / 16) * nkb + kb) * 16 + (r % 16)];
+        return RAD_OK;
+    }
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = (uint8_t*)pl[0].data;
+    nemo_i8_frag_walk(pl[0].shape[0], pl[0].shape[1],
+                      [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
+    return RAD_OK;
 }

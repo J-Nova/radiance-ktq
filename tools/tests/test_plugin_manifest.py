@@ -30,6 +30,8 @@ EXPECTED_PLUGINS = [
     "kernels/libr4d_qwen4_prefill.so",
     "kernels/libr4d_bailing.so",
     "kernels/libr4d_deepseek41.so",
+    "kernels/libr4d_museglimmer.so",
+    "kernels/libr4d_nemochonk.so",
     "quantizers/ktqquant.so",
     "architectures/qwen35_ktq.so",
     "architectures/qwen4_ktq.so",
@@ -41,6 +43,8 @@ EXPECTED_PLUGINS = [
     "architectures/hyv4flash.so",
     "architectures/ricursive_ktq.so",
     "architectures/deepseek41_ktq.so",
+    "architectures/museglimmer_ktq.so",
+    "architectures/nemochonk_ktq.so",
 ]
 
 

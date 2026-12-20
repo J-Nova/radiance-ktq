@@ -1,44 +1,41 @@
-# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-iq8r-mtp2b-s98k) on 2x RDNA 4 32 GiB
-# All-VRAM TP2 Quality Profile (640K context, ~981K total VRAM KV pool, Pixtral Vision in RAM).
+# mistralai/NemoChonk-Nano-95B-A7B-Preview Hybrid KTQ-v1 (h385-g128-mtp2b-s98k) on 2x RDNA 4 32 GiB
+# All-VRAM TP2 Quality Profile (640K context, ~1.7x 640K KV concurrency headroom, Vision in RAM).
 #
-# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad (50.93 GiB)
+# Container: nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad (50.86 GiB)
 #   - 16 most-sensitive routed MoE layers kept byte-exact native MXFP4
-#   - 12 least-sensitive routed MoE layers quantized to SSUH-KTQ-v1 (mad, 3.848 bpw avg)
-#   - IQ8R int8 trunk + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
+#   - 12 least-sensitive routed MoE layers quantized to KTQ-v1 (mad, 3.848 bpw avg)
+#   - IQ8R int8 trunk (g128) + int8 LM head + IQ8R MTP layer 72 + BF16 Pixtral Vision in RAM
 #   - 98,304-row (49,152/rank) 2-bit MTP draft head shortlist (97.56% cal cov) + exact logit_rerank_i8
 #
-# Preview runtime requirement:
-#   Requires the NemoChonk preview bundle (StillDeadcode/radiance#1394 @ bbf93b2 + nemochonk_ktq.so
-#   + libr4d_nemochonk.so + ktqi.so) or Radiance v2.11.0+ with radiance-ktq:
+# Runtime requirement:
+#   Official stilldeadcode/radiance:2.11.0 + radiance-ktq ktq-2.11.0-r0.7.0+:
 #
 #   docker run --rm --init --network host --group-add 44 --group-add 992 \
 #     --device /dev/kfd --device /dev/dri --ipc host --shm-size=8g \
 #     --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
-#     -v /path/to/preview-sdk:/sdk:ro \
+#     -v /path/to/ktq-home:/home_oot:ro \
 #     -v /path/to/rad-dir:/rad:ro \
 #     -v /path/to/nemochonk-nano-tp2-640k.yaml:/config/radiance.yaml:ro \
-#     -e RADIANCE_HOME=/sdk/share/radiance \
-#     -e HSA_ENABLE_IPC_MODE_LEGACY=1 \
+#     -e RADIANCE_HOME=/home_oot:/opt/radiance/share/radiance \
+#     -e KTQI_MOE_H_A8=1 \
 #     -e ROCR_VISIBLE_DEVICES=0,1 \
-#     --entrypoint /sdk/bin/radiance stilldeadcode/radiance:2.10.1 \
+#     stilldeadcode/radiance:2.11.0 \
 #     --config /config/radiance.yaml
 #
 # Memory breakdown on 2x R9700 (31.86 GiB/card) + 32 GiB+ system RAM:
-#   - VRAM weights: 23.35 GiB/card (all experts resident in VRAM)
-#   - VRAM activation arena: 2.06 GiB/card (max-num-batched-tokens: 4096)
-#   - VRAM KV cache (fp8): 5.62 GiB/card (976,544 tokens total, 1.5x 640K sessions)
-#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (batch 2048 -> 1,109,824 KV tokens).
-#   - Host RAM total RSS: ~11.2 GiB (~9.2 GiB pinned for 2x 3.86 GiB embed + vision + staging)
+#   - VRAM weights: 23.25 GiB/card (all experts resident in VRAM)
+#   - VRAM activation arena: 1.37 GiB/card (max-num-batched-tokens: 4096, moe_pass_cap: 4096)
+#   - VRAM KV cache (fp8): 6.46 GiB/card (~1.7x 640K sessions in VRAM)
+#   - Need full 1M (1,048,576) context? Use examples/nemochonk-nano-tp2-1m.yaml (exact) or
+#     examples/nemochonk-nano-tp2-fast.yaml (wht6).
+#   - Non-P2P rigs: set p2p: off (host-mailbox AR twins select automatically).
 #
-# Verified on 2x R9700 (230 W, BetterBench 26.12.2.2, cold cache, temp=1.0, 20 passes/cat):
-#   - Combined b=1 decode: 235.3 tok/s (JSON 273.9, File Edit 264.5, Math 260.5, Summ 255.1, Code 239.1)
-#   - Update p50 / p99: 10.6 ms / 13.0 ms, TTFT p50: 54 ms
-#   - Concurrency c=1..8 (48/48 OK): c=1 223.9 (248.0 per-req) | c=2 332.1 | c=4 463.3 | c=8 621.2 tok/s
-#   - Cold-cache prefill: 8,296 (2K) / 8,889 (8K) / 8,684 (16K) / 8,388 (32K) / 7,862 (64K) tok/s
-#   - Standardized ladder: 8,525 (2K) / 9,101 (4K) / 9,035 (8K) / 8,715 (16K) / 8,195 (32K) / 7,185 (64K) / 5,571 (128K)
-#   - Non-repetitive needles: 155.4K hit in 27.8s (5,596 eff tok/s), 533.5K hit in 187.9s (2,839 eff tok/s)
-#   - KLD eval160_v2 (256,252 tok, fp8 KV): batch=4096 mean 0.025875 (med 0.002388, Top-1 95.75%, PPL 5.1021);
-#     batch=16 decode path mean 0.025767 (med 0.002377, Top-1 95.78%, PPL 5.0841)
+# Verified on 2x R9700 (230 W, Radiance v2.11.0 + ktq-2.11.0-r0.7.0, BetterBench 26.12.2.2,
+# cold cache, temp=1.0, 20 passes/cat, tp-wire=exact, KTQI_MOE_H_A8=1):
+#   - Combined b=1 decode: 246.2 tok/s (File Edit 282.1, Math 271.3, JSON 269.6, Summ 263.6, Code 257.5)
+#   - Update p50 / p99: 10.2 ms / 11.8 ms, TTFT p50: 46 ms
+#   - Concurrency c=1..8 (48/48 OK): c=1 233.9 (257.3 per-req) | c=2 363.8 | c=4 506.2 | c=8 684.3 tok/s
+#   - Cold-cache prefill: 9,227 (2K) / 10,254 (8K) / 10,294 (16K) / 10,250 (32K) / 10,091 (64K) tok/s
 
 server:
   host: "127.0.0.1"
@@ -47,10 +44,10 @@ server:
 
 models:
   nemochonk-nano-95b-h385:
-    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-iq8r-mtp2b-s98k.rad
+    model: /rad/nemochonk-nano-95b-a7b-preview-ktq-v1-h385-g128-mtp2b-s98k.rad
     tp: 2
     p2p: on
-    tp-wire: wht6
+    tp-wire: exact
     placement: all_vram
     host-pool-mib: 0
     kv-cache-dtype: fp8

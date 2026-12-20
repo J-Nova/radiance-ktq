@@ -8,11 +8,14 @@ Reads the level's and the checkpoint's model.safetensors.index.json, expands eac
 the source tensor names the code reads, prints how many tensors each rule takes, and lists every
 tensor nothing takes. CPU only, standard library only; run with `python3 -B -I`.
 
-Supports all six layouts:
+Supports all seven layouts:
 - qwen35 (Ornith / Qwen3.5 / Qwen4): model.language_model.layers.<L>, mtp.layers.0, draft.*, and
   model.visual.* (including deepstack_merger_list.*), both dense MLP and routed MoE.
 - gemma4 (Gemma 4 26B-A4B / 31B / 12B / E4B / E2B): model.language_model.layers.<L>.*
   (experts.<E>.* without .mlp., layer_scalar, router.*), model.vision_tower.*, and draft.*.
+- museglimmer (Meta Muse Glimmer 1.0 / 1.5 30B): model.language_model.layers.<L>.*
+  (self_attn.gate_proj, Gemma-2 double norms), model.vision_tower.layers.*,
+  model.vision_adapter.*, model.vision_projection.weight, and draft.* (DFlash2).
 - ling (Ling-3.0 / LingSante): model.layers.<L>, model.word_embeddings.weight,
   model.layers.<n_layers>.* MTP weights, model.visual.*, and linear_proj.*.
 - nemotronh (Nemotron-H / Bolt 74B-A9B): language_model.backbone.layers.<L>.mixer.*
@@ -145,6 +148,16 @@ KTQ_STEMS_GEMMA4 = {
     "ffn_down":    ["mlp.down_proj"],
     "ple_gate":    ["per_layer_input_gate"],
     "ple_proj":    ["per_layer_projection"],
+}
+
+KTQ_STEMS_MUSEGLIMMER = {
+    "attn_q":      ["self_attn.q_proj"],
+    "attn_gate":   ["self_attn.gate_proj"],
+    "attn_k":      ["self_attn.k_proj"],
+    "attn_v":      ["self_attn.v_proj"],
+    "attn_output": ["self_attn.o_proj"],
+    "ffn_gate_up": ["mlp.gate_proj", "mlp.up_proj"],
+    "ffn_down":    ["mlp.down_proj"],
 }
 
 KTQ_EXPERTS = {
@@ -400,6 +413,48 @@ CKPT_MAP_G4_VIS_BLK = {
     "clip8.hi":  [_G4_VIS_PRE + "mlp.down_proj.output_max"],
 }
 
+CKPT_MAP_MUSEGLIMMER = {
+    "token_embd.weight":  ["model.language_model.embed_tokens.weight"],
+    "output.weight":      ["lm_head.weight", "model.language_model.embed_tokens.weight"],
+    "output_norm.weight": ["model.language_model.norm.weight"],
+    "attn_norm.weight":   [PRE + ".*.input_layernorm.weight"],
+    "attn_post.weight":   [PRE + ".*.post_attention_layernorm.weight"],
+    "ffn_norm.weight":    [PRE + ".*.pre_feedforward_layernorm.weight"],
+    "ffn_post.weight":    [PRE + ".*.post_feedforward_layernorm.weight"],
+}
+
+CKPT_MAP_MUSE_VIS = {
+    "v.patch.weight":   ["model.vision_tower.patch_embedder.patch_embedding.weight"],
+    "v.pos.weight":     ["model.vision_tower.patch_embedder.position_embedding_table.weight"],
+    "v.lnpre.weight":   ["model.vision_tower.ln_pre.weight"],
+    "v.lnpre.bias":     ["model.vision_tower.ln_pre.bias"],
+    "v.lnpost.weight":  ["model.vision_tower.ln_post.weight"],
+    "v.lnpost.bias":    ["model.vision_tower.ln_post.bias"],
+    "v.mlp.fc1.weight": ["model.vision_adapter.fc1.weight"],
+    "v.mlp.fc2.weight": ["model.vision_adapter.fc2.weight"],
+    "v.proj.weight":    ["model.vision_projection.weight"],
+}
+
+_MUSE_VIS_PRE = "model.vision_tower.layers.*."
+CKPT_MAP_MUSE_VIS_BLK = {
+    "norm1.weight": [_MUSE_VIS_PRE + "norm1.weight"],
+    "norm1.bias":   [_MUSE_VIS_PRE + "norm1.bias"],
+    "qkv.weight":   [_MUSE_VIS_PRE + "attn.q_proj.weight",
+                     _MUSE_VIS_PRE + "attn.k_proj.weight",
+                     _MUSE_VIS_PRE + "attn.v_proj.weight"],
+    "qkv.bias":     [_MUSE_VIS_PRE + "attn.q_proj.bias",
+                     _MUSE_VIS_PRE + "attn.k_proj.bias",
+                     _MUSE_VIS_PRE + "attn.v_proj.bias"],
+    "proj.weight":  [_MUSE_VIS_PRE + "attn.proj.weight"],
+    "proj.bias":    [_MUSE_VIS_PRE + "attn.proj.bias"],
+    "norm2.weight": [_MUSE_VIS_PRE + "norm2.weight"],
+    "norm2.bias":   [_MUSE_VIS_PRE + "norm2.bias"],
+    "fc1.weight":   [_MUSE_VIS_PRE + "mlp.fc1.weight"],
+    "fc1.bias":     [_MUSE_VIS_PRE + "mlp.fc1.bias"],
+    "fc2.weight":   [_MUSE_VIS_PRE + "mlp.fc2.weight"],
+    "fc2.bias":     [_MUSE_VIS_PRE + "mlp.fc2.bias"],
+}
+
 CKPT_MAP_MTP = {
     "attn_norm.weight":          ["mtp.layers.0.input_layernorm.weight"],
     "ffn_norm.weight":           ["mtp.layers.0.post_attention_layernorm.weight"],
@@ -566,13 +621,20 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
     all_names = list(ckpt_names) + list(level_names)
     if arch in ("qwen4", "qwen4moe", "qwen4exp"):
         layout = "qwen35"
-    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4"):
+    elif arch in ("ling", "qwen35", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer"):
         layout = arch
     else:
         has_nh = any(
             n.startswith(p + ".") for n in all_names for p in NH_BASE_PRES
         ) or any(n.startswith("language_model.lm_head.") for n in all_names)
         has_lm_layers = any(n.startswith(PRE + ".") for n in all_names)
+        has_museglimmer = any(
+            n.startswith(("model.vision_adapter.", "model.vision_projection."))
+            or n.startswith("model.vision_tower.layers.")
+            or n.startswith("model.vision_tower.patch_embedder.patch_embedding.")
+            or (n.startswith(PRE + ".") and ".self_attn.gate_proj." in n)
+            for n in all_names
+        )
         has_gemma4 = (
             any(
                 n.startswith(("model.vision_tower.", "model.embed_vision.", "model.vision_embedder."))
@@ -609,6 +671,8 @@ def detect_layout(level_names, ckpt_names, arch="auto"):
         has_ling_attn = any(".attention." in n for n in all_names)
         if has_nh:
             layout = "nemotronh"
+        elif has_museglimmer:
+            layout = "museglimmer"
         elif has_gemma4:
             layout = "gemma4"
         elif has_lm_layers:
@@ -723,6 +787,9 @@ def ktq_globs(pattern, layout="qwen35", mtp_layer=None):
     elif layout == "gemma4":
         pres = (PRE,)
         stems = KTQ_STEMS_GEMMA4
+    elif layout == "museglimmer":
+        pres = (PRE,)
+        stems = KTQ_STEMS_MUSEGLIMMER
     elif layout == "hy4":
         pres = (HY4_PRE,)
         stems = KTQ_STEMS_HY4
@@ -812,6 +879,29 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
         if m and m.group(1) in CKPT_MAP_GEMMA4:
             return list(CKPT_MAP_GEMMA4[m.group(1)])
         sys.exit("the pattern %r is not one the Gemma 4 mapping knows (rtn / cast read the checkpoint)" % pattern)
+
+    if layout == "museglimmer":
+        if pattern in CKPT_MAP_MUSE_VIS:
+            return list(CKPT_MAP_MUSE_VIS[pattern])
+        m = re.fullmatch(r"v\.blk\.\*\.([a-z_0-9.]+)", pattern)
+        if m and m.group(1) in CKPT_MAP_MUSE_VIS_BLK:
+            return list(CKPT_MAP_MUSE_VIS_BLK[m.group(1)])
+        if pattern in CKPT_MAP_MUSEGLIMMER:
+            return list(CKPT_MAP_MUSEGLIMMER[pattern])
+        m = re.fullmatch(r"blk\.(\*|\d+)\.([a-z_0-9.]+)", pattern)
+        if m:
+            sel, stem = m.group(1), m.group(2)
+            if stem in CKPT_MAP_MUSEGLIMMER:
+                if sel == "*":
+                    return list(CKPT_MAP_MUSEGLIMMER[stem])
+                return [g.replace(PRE + ".*.", "%s.%s." % (PRE, sel))
+                        for g in CKPT_MAP_MUSEGLIMMER[stem]]
+            if stem.endswith(".weight") and stem[:-7] in KTQ_STEMS_MUSEGLIMMER:
+                projs = KTQ_STEMS_MUSEGLIMMER[stem[:-7]]
+                if sel == "*":
+                    return [PRE + ".*." + p + ".weight" for p in projs]
+                return ["%s.%s.%s.weight" % (PRE, sel, p) for p in projs]
+        sys.exit("the pattern %r is not one the Muse Glimmer mapping knows (rtn / cast read the checkpoint)" % pattern)
 
     if layout == "nemotronh":
         if pattern in CKPT_MAP_RADIO:
@@ -943,7 +1033,7 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
     sys.exit("the pattern %r is not one the mapping knows (rtn / cast read the checkpoint)" % pattern)
 
 
-VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "qwen4", "qwen4moe", "qwen4exp")
+VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "qwen4", "qwen4moe", "qwen4exp")
 KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
 KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
@@ -953,6 +1043,145 @@ VALID_KTQ_HPACK_SCALES = ("bf16", "f32")
 # Exact canonical spellings accepted by ktqi_rate_parse() in ktqi_decode.h:
 # m even in [2, 128], formatted with "%g" (0.125 .. 8 in 1/8 steps; "4" ok, "4.0" refused).
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
+ACT_KEY_PREFIX = "ktq.act."
+ACT_LEGACY_KEY_PREFIX = "exl3.act."
+LAYOUT_KTQ_STEMS = {
+    "qwen35":      KTQ_STEMS,
+    "gemma4":      KTQ_STEMS_GEMMA4,
+    "museglimmer": KTQ_STEMS_MUSEGLIMMER,
+    "ling":        KTQ_STEMS_LING,
+    "nemotronh":   KTQ_STEMS_NEMOTRONH,
+    "ricursive":   KTQ_STEMS_RICURSIVE,
+    "hy4":         KTQ_STEMS_HY4,
+}
+SHARED_ACT_GROUPS = {
+    "museglimmer": (
+        ("attn", ("attn_q", "attn_gate", "attn_k", "attn_v")),
+    ),
+    "gemma4": (
+        ("attn", ("attn_q", "attn_k", "attn_v")),
+    ),
+    "ricursive": (
+        ("attn", ("attn_q", "attn_k", "attn_v", "attn_gate")),
+    ),
+    "qwen35": (
+        ("attn", ("attn_qg", "attn_k", "attn_v")),
+        ("ssm", ("ssm_qkv", "ssm_z")),
+    ),
+}
+
+
+def parse_ktq_act_mode(val):
+    """Validate an activation mode spelling against ktq_act_parse() in common/ktqimport/include/ktq_act.h."""
+    if not isinstance(val, str):
+        return None
+    if val in ("f16", "a8t"):
+        return val
+    if val.startswith("a8g") and len(val) > 3 and "1" <= val[3] <= "9" and val[3:].isdigit():
+        grp = int(val[3:])
+        if 128 <= grp <= (1 << 20) and grp % 128 == 0:
+            return val
+    return None
+
+
+def resolve_ktq_act(weight_name, act_map):
+    """Resolve effective activation mode matching ktq_act_of() precedence in ktq_dense_op.h."""
+    for key in (
+        ACT_KEY_PREFIX + weight_name,
+        ACT_LEGACY_KEY_PREFIX + weight_name,
+        ACT_KEY_PREFIX + "*",
+        ACT_LEGACY_KEY_PREFIX + "*",
+    ):
+        if key in act_map:
+            return act_map[key]
+    return "f16"
+
+
+def validate_act_overrides(act_sets, layout="auto", level_names=None):
+    """Validate --act-set ktq.act.<name>=<mode> overrides for syntax, stems, and shared-input groups."""
+    if not act_sets:
+        return None
+    eff_layout = "qwen35" if layout in ("qwen4", "qwen4moe", "qwen4exp") else layout
+    act_map = {}
+    override_layers = set()
+    stems_for_layout = LAYOUT_KTQ_STEMS.get(eff_layout)
+
+    for raw in act_sets:
+        if "=" not in raw:
+            sys.exit("invalid --act-set %r (expected ktq.act.<weight>=<mode>)" % raw)
+        key, val = raw.split("=", 1)
+        if key.startswith(ACT_KEY_PREFIX):
+            target = key[len(ACT_KEY_PREFIX):]
+        elif key.startswith(ACT_LEGACY_KEY_PREFIX):
+            target = key[len(ACT_LEGACY_KEY_PREFIX):]
+        else:
+            sys.exit(
+                "invalid --act-set key %r (expected prefix %r or %r)"
+                % (key, ACT_KEY_PREFIX, ACT_LEGACY_KEY_PREFIX)
+            )
+        if not target:
+            sys.exit("invalid --act-set key %r (empty tensor name)" % key)
+        if target != "*" and "*" in target:
+            sys.exit(
+                "invalid --act-set key %r (ktq_act_of() matches exact tensor names or literal 'ktq.act.*' only)"
+                % key
+            )
+        if parse_ktq_act_mode(val) is None:
+            sys.exit(
+                "invalid activation mode %r for %r (expected f16, a8t, or a8g<N> with N multiple of 128)"
+                % (val, key)
+            )
+        m = re.fullmatch(r"blk\.(\d+)\.([a-z_0-9]+)\.weight", target)
+        if m:
+            override_layers.add(int(m.group(1)))
+            stem = m.group(2)
+            if stems_for_layout is not None and stem not in stems_for_layout:
+                sys.exit(
+                    "invalid --act-set key %r: unknown %s KTQ stem %r"
+                    % (key, eff_layout, stem)
+                )
+        act_map[key] = val
+
+    # Collect layer indices from level_names as well as explicit overrides so wildcard + override
+    # conflicts on shared-input groups (ktq_act_same in ktq_dense_op.h) are always caught.
+    layer_ids = set(override_layers)
+    if level_names:
+        for n in level_names:
+            lm = re.search(r"\.layers\.(\d+)\.", n)
+            if lm:
+                layer_ids.add(int(lm.group(1)))
+
+    for grp_name, members in SHARED_ACT_GROUPS.get(eff_layout, ()):
+        for li in sorted(layer_ids):
+            modes = {
+                stem: resolve_ktq_act("blk.%d.%s.weight" % (li, stem), act_map)
+                for stem in members
+            }
+            if len(set(modes.values())) > 1:
+                detail = ", ".join("%s=%s" % (s, modes[s]) for s in members)
+                sys.exit(
+                    "shared-input activation mismatch on blk.%d %s (%s): "
+                    "ktq_act_same() requires one activation mode per shared-input group"
+                    % (li, grp_name, detail)
+                )
+
+    wildcard = resolve_ktq_act("__wildcard_probe__", act_map)
+    f16_overrides = sorted(
+        k[len(ACT_KEY_PREFIX):] if k.startswith(ACT_KEY_PREFIX) else k[len(ACT_LEGACY_KEY_PREFIX):]
+        for k, v in act_map.items()
+        if not k.endswith(".*") and v == "f16"
+    )
+    a8_overrides = sorted(
+        k[len(ACT_KEY_PREFIX):] if k.startswith(ACT_KEY_PREFIX) else k[len(ACT_LEGACY_KEY_PREFIX):]
+        for k, v in act_map.items()
+        if not k.endswith(".*") and v != "f16"
+    )
+    return {
+        "total_keys": len(act_map),
+        "wildcard": wildcard,
+        "f16_overrides": f16_overrides,
+        "a8_overrides": a8_overrides,
+    }
 
 
 def validate_ktqi_opts(recipe, no, opts):
@@ -1027,6 +1256,7 @@ def parse_cli(argv):
     strict = False
     as_json = False
     validate_only = False
+    act_sets = []
     pos = []
     i = 1
     while i < len(argv):
@@ -1047,6 +1277,14 @@ def parse_cli(argv):
         elif arg.startswith("--arch="):
             arch = arg.split("=", 1)[1]
             i += 1
+        elif arg == "--act-set":
+            if i + 1 >= len(argv):
+                sys.exit("--act-set needs KEY=VALUE")
+            act_sets.append(argv[i + 1])
+            i += 2
+        elif arg.startswith("--act-set="):
+            act_sets.append(arg.split("=", 1)[1])
+            i += 1
         elif arg == "--strict":
             strict = True
             i += 1
@@ -1058,10 +1296,11 @@ def parse_cli(argv):
             i += 1
         elif arg in ("-h", "--help"):
             sys.exit("usage: ktq_recipe_check.py [--recipe <recipe>] "
-                     "[--arch %s] [--strict] [--json] "
+                     "[--arch %s] [--act-set ktq.act.<name>=<mode>] [--strict] [--json] "
                      "<level directory> <checkpoint directory>\n"
-                     "       ktq_recipe_check.py --validate-only [--json] <recipe>..."
-                     % "|".join(VALID_ARCHES))
+                     "       ktq_recipe_check.py --validate-only [--arch %s] "
+                     "[--act-set ktq.act.<name>=<mode>] [--json] <recipe>..."
+                     % ("|".join(VALID_ARCHES), "|".join(VALID_ARCHES)))
         elif arg.startswith("-"):
             sys.exit("unknown option: %s" % arg)
         else:
@@ -1079,12 +1318,13 @@ def parse_cli(argv):
             "strict": strict,
             "recipe": recipe,
             "arch": arch,
+            "act_sets": act_sets,
             "level": None,
             "ckpt": None,
         }
     if len(pos) != 2:
         sys.exit("usage: ktq_recipe_check.py [--recipe <recipe>] "
-                 "[--arch %s] [--strict] [--json] "
+                 "[--arch %s] [--act-set ktq.act.<name>=<mode>] [--strict] [--json] "
                  "<level directory> <checkpoint directory>" % "|".join(VALID_ARCHES))
     return {
         "validate_only": False,
@@ -1093,6 +1333,7 @@ def parse_cli(argv):
         "strict": strict,
         "recipe": recipe,
         "arch": arch,
+        "act_sets": act_sets,
         "level": pos[0],
         "ckpt": pos[1],
     }
@@ -1106,6 +1347,7 @@ def parse_args(argv):
 def main(argv):
     cfg = parse_cli(argv)
     if cfg["validate_only"]:
+        act_summary = validate_act_overrides(cfg["act_sets"], layout=cfg["arch"])
         results = []
         for path in cfg["recipes"]:
             rules = validate_recipe_file(path)
@@ -1114,7 +1356,15 @@ def main(argv):
             if not cfg["as_json"]:
                 print("RECIPE OK: %s (%d rules, %d ktqi)" % (path, len(rules), ktq_rules))
         if cfg["as_json"]:
-            print(json.dumps({"ok": True, "recipes": results}, indent=2))
+            out = {"ok": True, "recipes": results}
+            if act_summary is not None:
+                out["act_overrides"] = act_summary
+            print(json.dumps(out, indent=2))
+        elif act_summary is not None:
+            print("ACT OK: %d key(s), wildcard=%s, f16_overrides=%d, a8_overrides=%d" % (
+                act_summary["total_keys"], act_summary["wildcard"],
+                len(act_summary["f16_overrides"]), len(act_summary["a8_overrides"]),
+            ))
         return 0
 
     recipe, arch, level, ckpt = cfg["recipe"], cfg["arch"], cfg["level"], cfg["ckpt"]
@@ -1122,6 +1372,7 @@ def main(argv):
     level_names = read_names(level, "the level")
     ckpt_names = read_names(ckpt, "the checkpoint")
     layout, mtp_layer = detect_layout(level_names, ckpt_names, arch=arch)
+    act_summary = validate_act_overrides(cfg["act_sets"], layout=layout, level_names=level_names)
     rules = parse_recipe(recipe)
     taken_level, taken_ckpt = {}, {}
     rule_results = []
@@ -1179,7 +1430,7 @@ def main(argv):
     untaken_ckpt = [n for n in ckpt_names if n not in taken_ckpt]
     ok = (len(untaken_level) == 0 and len(untaken_ckpt) == 0 and len(skipped_rules) == 0)
     if as_json:
-        print(json.dumps({
+        out = {
             "recipe": recipe,
             "layout": layout,
             "mtp_layer": mtp_layer,
@@ -1190,8 +1441,16 @@ def main(argv):
             "untaken_level": untaken_level,
             "untaken_ckpt": untaken_ckpt,
             "ok": ok,
-        }, indent=2))
+        }
+        if act_summary is not None:
+            out["act_overrides"] = act_summary
+        print(json.dumps(out, indent=2))
     else:
+        if act_summary is not None:
+            print("\nact overrides: %d key(s), wildcard=%s, f16_overrides=%d, a8_overrides=%d" % (
+                act_summary["total_keys"], act_summary["wildcard"],
+                len(act_summary["f16_overrides"]), len(act_summary["a8_overrides"]),
+            ))
         for label, rest_n in (("the level", untaken_level),
                               ("the checkpoint", untaken_ckpt)):
             print("\nnothing takes %d of %s's tensors:" % (len(rest_n), label))

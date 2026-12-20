@@ -4,7 +4,7 @@
 """validate_ci_configs.py -- CPU CI validation for serving YAML configs and KTQ recipes.
 
 Validates:
-1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.10.1 allowed YAML keys.
+1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.11.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
 3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
@@ -259,7 +259,7 @@ ALLOWED_MODEL_KEYS = {
 
 KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy"}
 KNOWN_DELTA_KERNELS = frozenset({
-    "libr4d_bailing", "libr4d_deepseek41", "libr4d_hy4flash", "libr4d_nemochonk",
+    "libr4d_bailing", "libr4d_deepseek41", "libr4d_hy4flash", "libr4d_museglimmer", "libr4d_nemochonk",
     "libr4d_qwen4_prefill", "libr4d_qwen4moe", "libr4d_ricursive",
 })
 KNOWN_KERNELS = frozenset({

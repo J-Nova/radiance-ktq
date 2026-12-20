@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 C_Tamas
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* libr4d_nemochonk_claim_test.cpp -- verify ABI 51 kernel plugin exports and KFD topology check. */
+/* libr4d_nemochonk_claim_test.cpp: Verify ABI 52 kernel plugin exports and KFD topology check. */
 #include <rad_abi.h>
 #include <rad_abi_layout.h>
 
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <map>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -21,6 +23,21 @@ void check(bool ok, const char* what) {
         ++g_fails;
         std::fprintf(stderr, "FAIL: %s\n", what);
     }
+}
+
+const RadConstraint* find_constraint(const RadKernelInfo* k, const char* key) {
+    if (!k || !k->constraints) return nullptr;
+    for (int i = 0; i < k->n_constraints; ++i) {
+        if (k->constraints[i].key && std::strcmp(k->constraints[i].key, key) == 0)
+            return &k->constraints[i];
+    }
+    return nullptr;
+}
+
+bool ends_with(const char* s, const char* suffix) {
+    if (!s || !suffix) return false;
+    const size_t ns = std::strlen(s), nf = std::strlen(suffix);
+    return ns >= nf && std::strcmp(s + ns - nf, suffix) == 0;
 }
 
 void write_props(const std::string& dir, const char* node, const char* text) {
@@ -68,8 +85,8 @@ void test_claims(const std::string& so) {
     check(info && info->name && std::strcmp(info->name, "libr4d_nemochonk") == 0,
           "name == libr4d_nemochonk");
     check(opn_fn != nullptr, "rad_plugin_open present");
-    check(sc_fn && sc_fn() == 25, "rad_kernel_schema_count == 25");
-    check(kc_fn && kc_fn() == 40, "rad_kernel_count == 40");
+    check(sc_fn && sc_fn() == 34, "rad_kernel_schema_count == 34");
+    check(kc_fn && kc_fn() == 81, "rad_kernel_count == 81 (63 base + 18 host twins)");
 
     if (sc_fn && sa_fn) {
         for (int i = 0; i < sc_fn(); ++i) {
@@ -80,14 +97,50 @@ void test_claims(const std::string& so) {
     }
 
     if (kc_fn && ka_fn && chn_fn && conc_fn && coll_fn) {
+        std::map<std::string, const RadKernelInfo*> p2p_ar;
+        std::map<std::string, const RadKernelInfo*> host_ar;
+        int n_coll = 0;
+        int n_chained = 0;
         for (int i = 0; i < kc_fn(); ++i) {
             const RadKernelInfo* k = ka_fn(i);
             check(k && k->name && k->op && k->launch && k->shape, "kernel info complete");
-            check(conc_fn(i) == 1, "kernel concurrent == 1");
             const int expect_chain = (i >= 4) ? 2 : 0;
             check(chn_fn(i) == expect_chain, "rad_kernel_chain contract matches");
-            const int expect_coll = (i == 13 || (i >= 18 && i <= 23) || (i >= 35 && i <= 39)) ? 1 : 0;
+            if (chn_fn(i) == 2) ++n_chained;
+            const bool is_base_coll = (i == 13 || (i >= 18 && i <= 23) ||
+                                       (i >= 35 && i <= 42) || (i >= 55 && i <= 57));
+            const bool is_twin_coll = (i >= 63 && i < 81);
+            const int expect_coll = (is_base_coll || is_twin_coll) ? 1 : 0;
             check(coll_fn(i) == expect_coll, "rad_kernel_collective contract matches");
+            check(conc_fn(i) == (expect_coll ? 0 : 1), "rad_kernel_concurrent contract matches");
+            const RadConstraint* p2p = find_constraint(k, RAD_FACT_P2P);
+            if (expect_coll) {
+                ++n_coll;
+                check(k && k->init != nullptr && k->fini != nullptr, "AR init/fini present");
+                check(p2p != nullptr && p2p->op == RAD_C_EQ, "AR RAD_FACT_P2P constraint present");
+                const bool is_host = ends_with(k->name, "_host");
+                check(is_host == is_twin_coll, "AR _host suffix matches twin range");
+                if (p2p) check(p2p->ival == (is_host ? 0 : 1), "AR RAD_FACT_P2P value matches");
+                if (is_host) host_ar[k->name] = k;
+                else         p2p_ar[k->name] = k;
+            } else {
+                check(p2p == nullptr, "non-AR kernel omits RAD_FACT_P2P");
+            }
+        }
+        check(n_chained == 77, "77 chained kernels");
+        check(n_coll == 36, "36 collective kernels (18 P2P + 18 host twins)");
+        check(p2p_ar.size() == 18 && host_ar.size() == 18, "18 P2P and 18 host twins");
+        for (const auto& kv : p2p_ar) {
+            const std::string hname = kv.first + "_host";
+            const auto it = host_ar.find(hname);
+            check(it != host_ar.end(), "matching _host twin exists");
+            if (it == host_ar.end()) continue;
+            const RadKernelInfo* pk = kv.second;
+            const RadKernelInfo* hk = it->second;
+            check(std::strcmp(pk->op, hk->op) == 0, "twin op matches");
+            check(pk->launch == hk->launch, "twin launch matches");
+            check(pk->fini == hk->fini, "twin fini matches");
+            check(pk->init != hk->init, "twin init differs from P2P init");
         }
         check(ka_fn(-1) == nullptr && ka_fn(kc_fn()) == nullptr, "kernel out-of-range nullptr");
     }
@@ -126,7 +179,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "libr4d_nemochonk_claim_test: %d failure(s)\n", g_fails);
         return 1;
     }
-    std::printf("libr4d_nemochonk_claim_test: PASS (25 schemas, 40 kernels, ABI %u)\n",
+    std::printf("libr4d_nemochonk_claim_test: PASS (34 schemas, 81 kernels [63+18 host], ABI %u)\n",
                 RAD_ABI_VERSION);
     return 0;
 }

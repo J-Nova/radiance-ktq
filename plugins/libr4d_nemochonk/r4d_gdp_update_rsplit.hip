@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_gdp_update_rsplit.hip -- Row-split chained GDP recurrent decode/verify kernel for gfx1201.
+/* r4d_gdp_update_rsplit.hip: Row-split chained GDP recurrent decode/verify kernel for gfx1201.
  *
- * Stock libr4d r4d_gdp.hip uses GVS=32 rows/WG x 4 lanes/row (128 threads/WG), launching only
- * (64/32)*12 = 24 workgroups at NemoChonk TP2 (37% CU utilization on 64-CU R9700) with 32 state
- * floats per thread.
- *
- * This kernel uses GVS=8 rows/WG x 8 lanes/row (64 threads/WG = 2 waves/WG), launching
- * (64/8)*12 = 96 workgroups at TP2 (1.5 WGs/CU = 100% CU utilization) with only 16 state floats
- * per thread (4 coalesced 16B float4s = 128B full cache-line accesses per row), zero spills, and
- * full r4dchain support for both anchor replay and update launches.
+ * Uses GVS=8 rows/WG x 16 lanes/row (128 threads/WG = 4 waves/WG), launching 96 WGs/seq at TP2
+ * and 192 WGs/seq at TP1. Each thread holds 8 state floats (two 16B float4 accesses per row)
+ * with zero spills, an occupancy-gated fused anchor replay path, and level-2 r4dchain support.
  */
 
 #include <hip/hip_runtime.h>
@@ -21,14 +16,15 @@
 #include "../../common/r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
+#include "r4d_gfx12_occupancy.h"
 #include "r4d_plugin.h"
 
 namespace {
 
 constexpr int kGkd   = 128;
-constexpr int kGvs   = 4;
+constexpr int kGvs   = 8;
 constexpr int kRowL  = 16;
-constexpr int kUThr  = kGvs * kRowL;   /* 64 threads = 2 waves/WG; 192 WGs = exact 3 WGs/CU */
+constexpr int kUThr  = kGvs * kRowL;   /* 128 threads = 4 waves/WG; 96 WGs/seq at TP2, 192 at TP1 */
 constexpr int kMaxN  = 4;
 
 enum {
@@ -56,6 +52,7 @@ struct NemoGdpArgs {
 struct GdpSyncInst {
     unsigned int* ctr = nullptr;
     int cap = 0;
+    int safe_max_wgs = 0;
 };
 
 static bool want_gdp_fuse_replay() {
@@ -79,23 +76,14 @@ __device__ __forceinline__ float softplus20(float x) {
 __device__ __forceinline__ float sigmoidf_(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float wave_sum_f(float x) {
-    x += xor_lane_f(x, 16);
-    x += xor_lane_f(x, 8);
-    x += xor_lane_f(x, 4);
-    x += xor_lane_f(x, 2);
-    x += xor_lane_f(x, 1);
-    return x;
+    return r4d_wave_sum(x);
 }
 __device__ __forceinline__ float row16_sum_f(float x) {
-    x += xor_lane_f(x, 1);
-    x += xor_lane_f(x, 2);
-    x += xor_lane_f(x, 4);
-    x += xor_lane_f(x, 8);
+    x = r4d_dpp_xor_add<0x161>(x);
+    x = r4d_dpp_xor_add<0x162>(x);
+    x = r4d_dpp_xor_add<0x164>(x);
+    x = r4d_dpp_xor_add<0x168>(x);
     return x;
 }
 
@@ -141,10 +129,10 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
         }
         const float ax = bfv(g.a[(long)t * g.ap + h]);
 
-        uint2 kq[3];
+        uint2 kq[2];
 #pragma unroll
-        for (int zz = 0; zz < 3; ++zz) {
-            const int z = w + zz * 2;
+        for (int zz = 0; zz < 2; ++zz) {
+            const int z = w + zz * 4;
             kq[zz] = make_uint2(0u, 0u);
             if (z <= n) {
                 const uint16_t* src = z < n ? g.k + (long)t * g.kp + (long)(h * n + z) * kGkd
@@ -165,8 +153,8 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
             }
         }
 #pragma unroll
-        for (int zz = 0; zz < 3; ++zz) {
-            const int z = w + zz * 2;
+        for (int zz = 0; zz < 2; ++zz) {
+            const int z = w + zz * 4;
             if (z > n) break;
             const uint2 wv = kq[zz];
             const float x0 = bfv((uint16_t)(wv.x & 0xffffu));
@@ -177,7 +165,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
             const float r  = (z < n ? 1.0f : g.scale) * rsqrtf(ss + g.eps);
             *(float4*)&kn[z][lane * 4] = make_float4(x0 * r, x1 * r, x2 * r, x3 * r);
         }
-        __syncthreads();
+        lds_barrier();
 
         const float gdec  = neg_exp_alog * softplus20(ax + dtb);
         const float alpha = expf(gdec);
@@ -228,10 +216,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
                 if (sl == 0 && tid == 0) rb[0] = gdec;
                 for (int j = 0; j < n; ++j) {
                     float* kb = rb + 1 + j * (kGkd + g.V + 1);
-                    if (sl == 0) {
-                        kb[tid]      = kn[j][tid];
-                        kb[tid + 64] = kn[j][tid + 64];
-                    }
+                    if (sl == 0) kb[tid] = kn[j][tid];
                     if (sl == 0 && tid == 0) kb[kGkd + g.V] = bt[j];
                     if (part == 0) kb[kGkd + e] = vv[j];
                 }
@@ -249,7 +234,7 @@ __device__ __forceinline__ void gdp_update_rsplit_body(NemoGdpArgs g) {
                         make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
             }
         }
-        __syncthreads();
+        lds_barrier();
     }
 }
 
@@ -293,10 +278,9 @@ __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
             for (int d = 0; d < 8; ++d) S[d] *= alpha;
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
-                kn[j][tid]      = kb[tid];
-                kn[j][tid + 64] = kb[tid + 64];
+                kn[j][tid] = kb[tid];
             }
-            __syncthreads();
+            lds_barrier();
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 const float vj = kb[kGkd + e], bt = kb[kGkd + g.V];
@@ -321,7 +305,7 @@ __device__ __forceinline__ void gdp_replay_rsplit_body(NemoGdpArgs g) {
                 S[6] = __builtin_fmaf(u, k1.z, S[6]);
                 S[7] = __builtin_fmaf(u, k1.w, S[7]);
             }
-            __syncthreads();
+            lds_barrier();
         }
     }
 
@@ -347,8 +331,8 @@ void nemo_gdp_replay_rsplit_kernel(NemoGdpArgs g) {
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* Single-launch fused anchor replay + per-head 16-slice L2 barrier + update (192 WGs = exact
- * 3 WGs/CU on 64-CU gfx1201, half VGPRs/FMAs per thread, zero state reload). */
+/* Single-launch fused anchor replay + per-head 8-slice L2 barrier + update (96 WGs/seq at TP2,
+ * 192 at TP1, hardware-occupancy gated, zero state reload). */
 __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
     __shared__ float kn[kMaxN + 1][kGkd];
     const int sl       = (int)blockIdx.x;
@@ -401,10 +385,9 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             for (int d = 0; d < 8; ++d) S[d] *= alpha;
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
-                kn[j][tid]      = kb[tid];
-                kn[j][tid + 64] = kb[tid + 64];
+                kn[j][tid] = kb[tid];
             }
-            __syncthreads();
+            lds_barrier();
             for (int j = 0; j < n; ++j) {
                 const float* kb = rb + 1 + j * (kGkd + g.V + 1);
                 const float vj = kb[kGkd + e], bt = kb[kGkd + g.V];
@@ -429,7 +412,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
                 S[6] = __builtin_fmaf(u, k1.z, S[6]);
                 S[7] = __builtin_fmaf(u, k1.w, S[7]);
             }
-            __syncthreads();
+            lds_barrier();
         }
     }
 #pragma unroll
@@ -438,7 +421,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             make_float4(S[4 * m + 0], S[4 * m + 1], S[4 * m + 2], S[4 * m + 3]);
 
     /* 3. Per-(s, h) L2 atomic barrier across the n_slices slices so all slices finish reading fac
-     *    before sl == 0 overwrites fac in step 4. Guaranteed co-resident (grid <= 256 WGs). */
+     *    before sl == 0 overwrites fac in step 4. Guaranteed co-resident (grid <= safe_max_wgs). */
     __syncthreads();
     if (tid == 0) {
         unsigned int* const cp = &g.sync_ctr[s * g.H + h];
@@ -464,10 +447,10 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
         }
         const float ax = bfv(g.a[(long)t * g.ap + h]);
 
-        uint2 kq[3];
+        uint2 kq[2];
 #pragma unroll
-        for (int zz = 0; zz < 3; ++zz) {
-            const int z = w + zz * 2;
+        for (int zz = 0; zz < 2; ++zz) {
+            const int z = w + zz * 4;
             kq[zz] = make_uint2(0u, 0u);
             if (z <= n) {
                 const uint16_t* src = z < n ? g.k + (long)t * g.kp + (long)(h * n + z) * kGkd
@@ -476,8 +459,8 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             }
         }
 #pragma unroll
-        for (int zz = 0; zz < 3; ++zz) {
-            const int z = w + zz * 2;
+        for (int zz = 0; zz < 2; ++zz) {
+            const int z = w + zz * 4;
             if (z > n) break;
             const uint2 wv = kq[zz];
             const float x0 = bfv((uint16_t)(wv.x & 0xffffu));
@@ -488,7 +471,7 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             const float r  = (z < n ? 1.0f : g.scale) * rsqrtf(ss + g.eps);
             *(float4*)&kn[z][lane * 4] = make_float4(x0 * r, x1 * r, x2 * r, x3 * r);
         }
-        __syncthreads();
+        lds_barrier();
 
         const float gdec  = neg_exp_alog * softplus20(ax + dtb);
         const float alpha = expf(gdec);
@@ -538,15 +521,12 @@ __device__ __forceinline__ void gdp_anchor_fused_rsplit_body(NemoGdpArgs g) {
             if (sl == 0 && tid == 0) rb[0] = gdec;
             for (int j = 0; j < n; ++j) {
                 float* kb = rb + 1 + j * (kGkd + g.V + 1);
-                if (sl == 0) {
-                    kb[tid]      = kn[j][tid];
-                    kb[tid + 64] = kn[j][tid + 64];
-                }
+                if (sl == 0) kb[tid] = kn[j][tid];
                 if (sl == 0 && tid == 0) kb[kGkd + g.V] = bt[j];
                 if (part == 0) kb[kGkd + e] = vv[j];
             }
         }
-        __syncthreads();
+        lds_barrier();
     }
 }
 
@@ -591,7 +571,19 @@ extern "C" int r4d_rad_nemo_gdp_update_init(const RadParam* /*p*/, int /*n_p*/,
     if (!out_inst) return RAD_E_INVAL;
     auto* inst = new (std::nothrow) GdpSyncInst();
     if (!inst) return RAD_E_NOMEM;
-    inst->cap = 64;
+    inst->cap = 256;
+    inst->safe_max_wgs = 0;
+    int dev = 0, num_cus = 0, b_ch = 0, b_un = 0;
+    if (hipGetDevice(&dev) == hipSuccess &&
+        hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+        r4d_gfx12_occupancy_max_blocks(
+            &b_ch, nemo_gdp_anchor_fused_rsplit_kernel<r4dchain>, kUThr, 0) == hipSuccess &&
+        r4d_gfx12_occupancy_max_blocks(
+            &b_un, nemo_gdp_anchor_fused_rsplit_kernel<R4dUnchained>, kUThr, 0) == hipSuccess &&
+        num_cus > 0 && b_ch > 0 && b_un > 0) {
+        const int bpcu = b_ch < b_un ? b_ch : b_un;
+        inst->safe_max_wgs = num_cus * bpcu;
+    }
     if (hipMalloc(&inst->ctr, (size_t)inst->cap * sizeof(unsigned int)) != hipSuccess) {
         delete inst;
         return RAD_E_NOMEM;
@@ -701,7 +693,7 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
     const GdpSyncInst* inst = static_cast<const GdpSyncInst*>(a->instance);
     const long long total_wgs = (V / kGvs) * H * (long long)N;
     if (g.anchor && inst && inst->ctr && (long long)N * H <= (long long)inst->cap &&
-        total_wgs <= 256 && want_gdp_fuse_replay()) {
+        total_wgs <= (long long)inst->safe_max_wgs && want_gdp_fuse_replay()) {
         g.sync_ctr = inst->ctr;
         g.sync_cap = inst->cap;
         return ch

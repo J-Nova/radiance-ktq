@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 50 exports for libr4d_bailing.
+/* r4d_rows.cpp -- op schemas, kernel rows, and ABI 52 exports for libr4d_bailing.
  *
  * Pure host C++ (no <hip/hip_runtime.h>), so host unit tests and schema checks build without ROCm.
- * Stock Radiance v2.9.0 libr4d.so natively serves BF16 WMMA mla_expand_paged and mla_expand_rows.
- * This delta plugin exports only ops absent from stock v2.9.0:
- *   - router_sigmoid_group_topk_scatter_f32: chained group-limited sigmoid routing + stable
+ * Stock Radiance v2.11.0 libr4d.so serves BF16 WMMA mla_expand_paged and mla_expand_rows natively.
+ * This delta plugin exports only ops absent from stock v2.11.0:
+ *   - router_sigmoid_group_topk_scatter_f32: chained group-limited sigmoid routing plus stable
  *     single-workgroup scatter (with optional shared gate fill and inverse gather map).
  */
 

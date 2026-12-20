@@ -1,19 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # SPDX-FileCopyrightText: Copyright 2026 eddie168
-# libr4d_qwen4moe -- RDNA4 (gfx12xx) delta kernel library for Qwen4-35B-A3B and Qwen4 dense.
+# libr4d_qwen4moe -- RDNA 4 (gfx12xx) delta kernel library for Qwen 4 MoE and dense (ABI 52).
 #
-# Stock Radiance v2.7.0 libr4d.so natively serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
-# (h128/gqa8w + fused convs), qsa_work_bkey_tail, and chained BF16 HyperConn (hc_write, hc_read,
-# hc_write_read). This pure OOT delta plugin provides only the ops not present in stock v2.7.0:
-# 16-head qsa_score_bf16_h16 and chained TP1/TP2 BF16 HyperConn MoE-gather/AR junctions.
+# Stock Radiance v2.11.0 libr4d.so serves Qwen4-35B-A3B QSA (h256/bs4/gqa4&8), DFlash2
+# (h128/gqa8w and fused convs), qsa_work_bkey_tail, LDS-staged qsa_score_bf16_h16, and chained
+# BF16 HyperConn (hc_write, hc_read, hc_write_read). This OOT delta plugin adds Wave32 WMMA
+# qsa_score_bf16_h16, chained TP1/TP2 BF16 HyperConn MoE-gather/AR junctions, f32-logit MoE
+# router kernels, and opt-in f32-residual HyperConn, PLE, and row-gather kernels.
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_qwen4moe LANGUAGES CXX)
-  find_package(radiance 51 REQUIRED)
+  find_package(radiance 52 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
@@ -54,7 +55,9 @@ if(KTQ_BUILD_TESTS)
     r4d_rows.cpp
     r4d_shapes.cpp
   )
-  target_include_directories(libr4d_qwen4moe_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_qwen4moe_host_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_qwen4moe_host_test PRIVATE ktq_test_headers)
   else()
@@ -74,7 +77,9 @@ if(KTQ_BUILD_TESTS)
     r4d_shapes.cpp
   )
   set_target_properties(libr4d_qwen4moe_schema_probe PROPERTIES PREFIX "")
-  target_include_directories(libr4d_qwen4moe_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_qwen4moe_schema_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
   target_link_libraries(libr4d_qwen4moe_schema_probe PRIVATE radiance::abi)
   if(R4D_QWEN4MOE_LIBM)
     target_link_libraries(libr4d_qwen4moe_schema_probe PRIVATE ${R4D_QWEN4MOE_LIBM})
@@ -106,7 +111,7 @@ if(R4D_BUILD_HIP)
     SOURCES     r4d_rows.cpp r4d_shapes.cpp
     HIP_SOURCES ${R4D_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
-    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
   )
   set_target_properties(libr4d_qwen4moe PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
   if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
@@ -121,7 +126,9 @@ if(R4D_BUILD_HIP)
 
   if(KTQ_BUILD_TESTS)
     add_executable(libr4d_qwen4moe_claim_test tests/libr4d_qwen4moe_claim_test.cpp)
-    target_include_directories(libr4d_qwen4moe_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_qwen4moe_claim_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_qwen4moe_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -135,7 +142,9 @@ if(R4D_BUILD_HIP)
 
     add_executable(libr4d_qwen4moe_gpu_test tests/libr4d_qwen4moe_gpu_test.hip)
     set_source_files_properties(tests/libr4d_qwen4moe_gpu_test.hip PROPERTIES LANGUAGE HIP)
-    target_include_directories(libr4d_qwen4moe_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_qwen4moe_gpu_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_qwen4moe_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()

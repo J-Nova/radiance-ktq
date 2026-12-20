@@ -2,68 +2,37 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for KTQ-v1 + MXFP4 + libr4d_nemochonk.
-/* mistrallarge5 -- Mistral Large 5: NemoChonk-Nano-95B-A7B-Preview (Mistral consolidated release:
- * params.json, consolidated-*.safetensors), the language model, text only. NemoChonk-Flash uses
- * the same architecture with other variant keys (read_shape refuses the ones not written yet).
+/* nemochonk_ktq.cpp: Mistral Large 5 (NemoChonk-Nano-95B-A7B-Preview) KTQ architecture plugin.
  *
- * The math is specified in nemochonk-ref/spec/ (skeleton.md for everything in this file; gdp.md,
- * attention.md and moe.md for the three blocks it calls). vLLM's mistral_large5 is the reference
- * implementation (skeleton.md sec.0).
+ * Schedule:
+ *   `hybrid_layer_pattern` has one character per sublayer (72 total): `M` (GDP linear attention),
+ *   `*` (sparse attention, SDSA), `-` (dense FFN), and `E` (shortcut MoE). Each block pairs one
+ *   mixer with the immediately following FFN symbol, if present (40 blocks: 4 M-, 8 M, 8 *E,
+ *   20 ME). Mixer tensors use the mixer sublayer index, dense FFN tensors use the `-` index, and
+ *   shortcut MoE tensors use their mixer's index.
  *
- * ============================== THE SCHEDULE ==============================
- *
- * `hybrid_layer_pattern` has one character a SUBLAYER (72): `M` a GDP linear-attention mixer, `*` a
- * sparse-attention (SDSA) mixer, `-` a dense FFN, `E` a shortcut MoE. A BLOCK is a mixer and the
- * FFN symbol right after it, if any (skeleton.md sec.2.1): 40 blocks, 4 `M-`, 8 `M`, 8 `*E`, 20 `ME`.
- * Checkpoint names use the sublayer index: a mixer's tensors sit under its own index, a dense
- * FFN's under the `-` index, and every MoE tensor of a `*E`/`ME` block under the MIXER's index
- * (the `E` index holds no tensors; skeleton.md sec.2.2, radiance_map.md sec.2.7).
- *
- * ============================== THE WIDE RESIDUAL ==============================
- *
- * Three streams in one [T, 3 x 3072] row (rad_block_wide_resid.h). The embedding enters every
- * stream; each block (skeleton.md sec.3.5):
- *
- *   M / *     x = norm(read(S))  ->  mixer  ->  write(S)
- *   M-        then  x = norm(read(S))  ->  dense FFN  ->  write(S)
- *   ME / *E   x_mix = norm(read(S)), x_route = norm(shortcut_read(S)), both of the block input;
+ * Wide residual:
+ *   Three streams live in one [T, 3 * 3072] buffer (rad_block_wide_resid.h). The embedding enters
+ *   every stream. Each block runs:
+ *     M / *   x = norm(read(S)) -> mixer -> write(S)
+ *     M-      then x = norm(read(S)) -> dense FFN -> write(S)
+ *     ME / *E x_mix = norm(read(S)), x_route = norm(shortcut_read(S)) from block input;
  *             mixer -> write(S); x_ffn = norm(read(S));
- *             U = routed(x_route) + shared(x_ffn)  ->  write(S)
+ *             U = routed(x_route) + shared(x_ffn) -> write(S)
+ *   The final readout, model norm, and untied head emit F32 logits from BF16 operands.
  *
- * and the final read, the model norm and the untied head close it (skeleton.md sec.3.6, fp32 logits
- * from bf16 operands). Every read and norm runs redundantly on every rank: the branch outputs are
- * all-reduced by their blocks, so the streams stay identical with no collective of their own.
+ * Blocks and towers:
+ *   - GDP linear attention: rad_block_gdp.h (GdpQ) with anchor-form speculative decode support.
+ *   - Sparse attention: rad_block_sdsa.h (Sdsa) with BF16 or FP8 core KV cache.
+ *   - Shortcut latent MoE and dense FFN: rad_block_latent_moe_ktq.h (NemoChonkMoe, NemoChonkDense).
+ *   - Serial and coupled MTP draft head: rad_block_ml5_mtp.h (Ml5Mtp) at layer index n_sub (72).
+ *   - Pixtral BF16 vision tower: rad_block_vision.h (PixtralNative, ImageRows).
  *
- * ============================== WHAT IS HERE AND WHAT IS NOT ==============================
- *
- * This file: the schedule, the metadata contract and its refusals, the wide residual's wiring, the
- * embedding, the head, and the checkpoint name map for all of them. The blocks are the GDP mixer
- * (rad_block_gdp.h, GdpQ), the sparse attention (rad_block_sdsa.h, Sdsa), the shortcut latent MoE
- * (rad_block_latent_moe.h, NemoChonkMoe) and the replicated clamped-relu^2 FFN (NemoChonkDense).
- * The MTP head (`mtp_*`, `mtp_layers.0.*`; mtp_vision_io.md sec.1) is a serial drafter
- * (rad_block_ml5_mtp.h, Ml5Mtp) around one more Sdsa and NemoChonkMoe at layer index n_sub (72),
- * declared when the deployment speculates (rad_ctx_draft_head) and by rad-convert, which declares
- * at max_spec 4 and so keeps the head's tensors. Speculative decoding is not served yet
- * (rad_block_gdp.h). The Pixtral tower (`vision_encoder.*`, `pre_mm_projector_norm`, `patch_merger`,
- * `vision_language_adapter`; rad_block_vision.h, PixtralNative) is declared when the deployment
- * gives the encoder a pass (RadBuildCtx::max_enc_patches) and the checkpoint carries it: its rows
- * replace the [IMG] placeholders' embeddings before the embedding's reduce (mtp_vision_io.md sec.2.5;
- * [IMG_BREAK]/[IMG_END] keep their text embeddings). The MTP head scatters the same rows into its
- * own embedding (ImageRows).
- *
- * ============================== THE METADATA CONTRACT ==============================
- *
- * There is no params.json reader in the core (radiance_map.md sec.3.2), so the container's metadata
- * comes from a synthetic config.json: HF-style keys for RadModelMeta's typed fields
- * (num_hidden_layers 72 = the pattern's length, hidden_size, num_attention_heads 16,
- * num_key_value_heads 1, head_dim 256, intermediate_size 12288 (the dense FFN), vocab_size,
- * rms_norm_eps 1e-5, rope_theta) and params.json's own blocks, flattened by dotted path under
- * their params.json names: `hybrid_layer_pattern`, `gdp.*`, `dsa.*`, `moe.*`,
- * `residual.wide_residual.*`, `ffn_type`, `squared_relu_tanh_clamp_scale`, `tied_embeddings`,
- * `softmax_tanh_gating`, ... (read_shape lists every one it reads). The arch id comes from the
- * checkpoint reader (core/format/checkpoint.cpp): `mistrallarge5` for both the params.json form and
- * an HF config whose architectures name MistralLarge5ForCausalLM. Booleans flatten to 1/0 and JSON
- * nulls are absent (core/format/checkpoint.cpp). */
+ * Metadata contract:
+ *   Reads standard HF fields from RadModelMeta plus flattened params.json keys
+ *   (`hybrid_layer_pattern`, `gdp.*`, `dsa.*`, `moe.*`, `residual.wide_residual.*`, `ffn_type`,
+ *   `squared_relu_tanh_clamp_scale`, `tied_embeddings`, `softmax_tanh_gating`, `mtp.*`,
+ *   `vision_encoder.*`). Refuses unsupported variant keys explicitly in read_shape(). */
 #include <arch/rad_linear.h>
 
 #include "rad_block_wide_resid.h"
@@ -116,10 +85,7 @@ static bool has(const RadModelMeta* m, const char* k) { return rad_meta_gets(m, 
 static bool is(const RadModelMeta* m, const char* k, const char* v) {
     return !std::strcmp(gets(m, k), v);
 }
-/* Any key under `k.`: the checkpoint reader (core/format/checkpoint.cpp flatten_json) turns a
- * JSON object into its dotted children and never stores the bare key, so a setting Mistral gives
- * as an object (yarn, llama_4_scaling, kv_sharing -- vllm-fork transformers_utils/configs/
- * mistral.py) is visible only through them. A JSON null is not stored at all. */
+/* Check whether metadata carries any flattened dotted child under `k.`. */
 static bool has_child(const RadModelMeta* m, const char* k) {
     const size_t n = std::strlen(k);
     for (int i = 0; i < m->n_kv; ++i) {
@@ -197,8 +163,8 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     s.moe.clamp = s.clamp;
     s.moe.eps = meta->rms_eps;
 
-    /* dsa.sharing: one entry a sublayer, `full` exactly at the `*` sublayers (each SDSA layer has
-     * its own indexer, skeleton.md sec.2.3). Absent is the same reading. */
+    /* dsa.sharing: one entry per sublayer, `full` at every `*` sublayer (each SDSA layer owns
+     * its own indexer) and `off` elsewhere; an absent key means the same. */
     bool sharing_ok = true;
     {
         int64_t i = 0;
@@ -299,10 +265,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
     return RAD_OK;
 }
 
-/* The MTP head this plugin serves (mtp_vision_io.md sec.1.1): one layer, megatron input norms, a
- * NoPE sparse-attention mixer with its own indexer at the trunk's geometry, and a shortcut MoE at
- * the trunk's MoE geometry (the draft config inherits every other key from the text config). A
- * missing `mtp.*` key reads as the release's value; a stated different one is refused by name. */
+/* Check that the checkpoint's MTP config matches the supported single-layer sequential head. */
 static int check_mtp(const RadModelMeta* m) {
     auto str_is = [&](const char* k, const char* v) { return !has(m, k) || is(m, k, v); };
     auto int_is = [&](const char* k, int64_t v) { return !has(m, k) || rad_meta_geti(m, k, v) == v; };
@@ -360,6 +323,8 @@ struct Layer {
     Sdsa           sdsa{};
     NemoChonkDense dense{};
     NemoChonkMoe   moe{};
+    MoeQKTQ::Src   moe_probed{};
+    bool           moe_is_probed = false;
 };
 
 struct Model {
@@ -375,15 +340,23 @@ struct Model {
     Sdsa::Caches sdsa_caches{};
     Sdsa::Config sdsa_cfg{};
     NemoChonkDense::Wire dense_wire{};
-    NemoChonkMoe::Config moe_cfg{};
-    NemoChonkMoe::Wire   moe_wire{};
+    NemoChonkMoe::Config moe_cfg{}, mtp_moe_cfg{};
+    NemoChonkMoe::Wire   moe_wire{}, mtp_moe_wire{};
     NemoChonkFfnShape    moe_shape{};
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
+    int64_t ffn_in_g8 = RAD_SCALE_GROUP;
+    int64_t dff_g8 = RAD_SCALE_GROUP;
+    int64_t sff_g8 = RAD_SCALE_GROUP;
+    int64_t gdp_out_g8 = RAD_SCALE_GROUP;
+    int64_t fc2_g8 = RAD_SCALE_GROUP;
+    int64_t draft_vocab_parts = 2;
+    int64_t readout_fused_rows = 0;
+    bool    need_moe_eff_x = true;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
-    ActQ    act{}, route{};
+    ActQ    act{}, ffn_act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
@@ -396,15 +369,25 @@ struct Model {
     Ml5Mtp       mtp{};
     Sdsa         mtp_sdsa{};
     NemoChonkMoe mtp_moe{};
+    MoeQKTQ::Src mtp_moe_probed{};
+    bool         mtp_moe_is_probed = false;
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
 
-/* The trunk's format, read off the first dense FFN's w2 (its probe makes the name map, so the
- * block's declare does not probe it again): plain bf16 (the release as stored) or int8 (the IQ8R
- * recipe). Anything else is refused: the release's MXFP8 pairs are not served (radiance_map.md
- * sec.3.3), and block fp8 has no recipe here. */
+static bool linear_needs_bf16_x(RadBuilder* b, const LinearQ& lin, const ActQ& act,
+                                const char* wn) {
+    if (!act.q8_fed || !act.q8_rot || !lin.probed_i8 || lin.viewed || lin.probed_g8 != act.g8)
+        return true;
+    RadEncoding e{};
+    if (!weight_enc(b, wn, &e)) return true;
+    return !(linear_is_w8h(e) || linear_is_wnh(e));
+}
+
+/* Probe the trunk format from the first dense FFN w2 (plain BF16 or rotated int8),
+ * then probe the first GDP output and MoE fc2 projections for per-linear scale groups. */
 static int probe_trunk(RadBuilder* b, Model& m) {
+    bool found_dense = false;
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
@@ -424,10 +407,84 @@ static int probe_trunk(RadBuilder* b, Model& m) {
                     m.nm.ckpt("layers.%d.ffn.ffn.w2.weight", j));
             return RAD_E_UNSUPPORTED;
         }
-        return RAD_OK;
+        found_dense = true;
+        break;
     }
-    /* No dense FFN: the trunk's form is the mixers' business. */
-    m.g.w_bf16 = true;
+    if (!found_dense) {
+        /* No dense FFN: the trunk's form is the mixers' business. */
+        m.g.w_bf16 = true;
+    }
+    m.dff_g8 = m.trunk_g8;
+    m.ffn_in_g8 = m.trunk_g8;
+    m.sff_g8 = m.trunk_g8;
+    /* Probe first GDP layer's input and output projections so mixer act (trunk_g8) and gdp_o
+     * (gdp_out_g8) match even on mixed g256-mixer / g128-FFN containers. */
+    m.gdp_out_g8 = m.trunk_g8;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.mixer != 'M') continue;
+        const int i = lay.bl.mix;
+        const char* pre = m.nm.ckpt("layers.%d.attention", i);
+        RAD_ARCH_TRY(lay.gdp.in.probe(b, m.nm, m.g, m.nm.f("blk.%d.gdp_in", i),
+                                      { m.nm.ckpt("%s.wq.weight", pre),
+                                        m.nm.ckpt("%s.wk.weight", pre),
+                                        m.nm.ckpt("%s.wv.weight", pre),
+                                        m.nm.ckpt("%s.wo_gate.weight", pre) }));
+        if (lay.gdp.in.probed_i8) m.trunk_g8 = lay.gdp.in.probed_g8;
+        RAD_ARCH_TRY(lay.gdp.out.probe(b, m.nm, m.g, m.nm.f("blk.%d.gdp_out", i),
+                                       { m.nm.ckpt("%s.wo.weight", pre) }));
+        if (lay.gdp.out.probed_i8) m.gdp_out_g8 = lay.gdp.out.probed_g8;
+        break;
+    }
+    for (Layer& lay : m.layers) {
+        if (lay.bl.ffn != '-') continue;
+        const int j = lay.bl.ffn_at;
+        RAD_ARCH_TRY(lay.dense.mlp.up.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_up", j),
+                                            { m.nm.ckpt("layers.%d.ffn.ffn.w1.weight", j) }));
+        if (lay.dense.mlp.up.probed_i8) m.ffn_in_g8 = lay.dense.mlp.up.probed_g8;
+        break;
+    }
+    /* Probe first MoE layer's fc2 and shared expert w1/w2 so per-linear groups (128 or 256) match. */
+    m.fc2_g8 = m.trunk_g8;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        RAD_ARCH_TRY(lay.moe.fc2.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
+                                       { m.nm.ckpt("layers.%d.routed_expert_up_proj.weight", j) }));
+        if (lay.moe.fc2.probed_i8) m.fc2_g8 = lay.moe.fc2.probed_g8;
+        RAD_ARCH_TRY(lay.moe.shared.up.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_up_shexp", j),
+            { m.nm.ckpt("layers.%d.shared_experts.w1.weight", j) }));
+        if (lay.moe.shared.up.probed_i8) m.ffn_in_g8 = lay.moe.shared.up.probed_g8;
+        RAD_ARCH_TRY(lay.moe.shared.down.probe(
+            b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
+            { m.nm.ckpt("layers.%d.shared_experts.w2.weight", j) }));
+        if (lay.moe.shared.down.probed_i8) m.sff_g8 = lay.moe.shared.down.probed_g8;
+        break;
+    }
+    return RAD_OK;
+}
+
+/* Probe all MoE layers before allocating shared scratch so the BF16 eff.x plane can be omitted
+ * when no layer uses plain BF16 experts and relu2_clamped_quant_fp8 is available. */
+static int probe_moe_experts(RadBuilder* b, Model& m) {
+    const bool has_mx_act = rad_op_declared(b, "relu2_clamped_quant_fp8");
+    bool any_bf16 = false;
+    for (Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.nm, m.g, j, m.moe_shape, m.moe_cfg,
+                                         m.nm.ckpt("layers.%d", j), &lay.moe_probed));
+        lay.moe_is_probed = true;
+        if (lay.moe_probed.cfg.expert_bf16) any_bf16 = true;
+    }
+    if (m.want_mtp) {
+        const int l = (int)m.s.n_sub;
+        RAD_ARCH_TRY(NemoChonkMoe::probe(b, m.mtp.nm, m.g, l, m.moe_shape, m.mtp_moe_cfg,
+                                         Ml5Mtp::kPre, &m.mtp_moe_probed));
+        m.mtp_moe_is_probed = true;
+        if (m.mtp_moe_probed.cfg.expert_bf16) any_bf16 = true;
+    }
+    m.need_moe_eff_x = !has_mx_act || any_bf16;
     return RAD_OK;
 }
 
@@ -466,6 +523,12 @@ static int buffers(RadBuilder* b, Model& m) {
     m.act.x = bf("normed", { T, E });
     RAD_ARCH_TRY(m.act.declare_pair(b, nm, g, "normed", E, 0, m.trunk_i8, m.trunk_g8,
                                     "rmsnorm_had_quant_i8g"));
+    m.ffn_act = m.act;
+    if (m.trunk_i8 && m.ffn_in_g8 > 0 && m.ffn_in_g8 != m.trunk_g8 && (E % m.ffn_in_g8 == 0)) {
+        m.ffn_act.s8 = decl_b(b, nm.f("ffn_normed_s8"), RAD_F32, { T, E / m.ffn_in_g8 });
+        if (!m.ffn_act.s8) return RAD_E_INVAL;
+        m.ffn_act.g8 = m.ffn_in_g8;
+    }
     const bool need_moe = s.n_moe || m.want_mtp, need_sdsa = s.n_sdsa || m.want_mtp;
     if (need_moe) {
         m.route.x = bf("route_normed", { T, E });
@@ -485,7 +548,7 @@ static int buffers(RadBuilder* b, Model& m) {
     if (s.n_gdp) {
         m.gdp_wire.h = m.act;
         m.gdp_wire.out = m.y;
-        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.trunk_i8, m.trunk_g8));
+        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, m.trunk_i8, m.gdp_out_g8));
     }
     if (need_sdsa) {
         m.sdsa_wire.in = m.act;
@@ -493,21 +556,41 @@ static int buffers(RadBuilder* b, Model& m) {
         RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire));
     }
     if (s.n_dense) {
-        m.dense_wire.in = m.act;
+        m.dense_wire.in = m.ffn_act;
         m.dense_wire.out = m.y;
-        RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire));
+        RAD_ARCH_TRY(NemoChonkDense::declare_wire(b, nm, g, m.moe_shape, &m.dense_wire, m.dff_g8));
     }
     if (need_moe) {
-        m.moe_wire.shortcut = m.route;
-        m.moe_wire.in = m.act;
-        m.moe_wire.out = m.y;
-        RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire));
+        if (s.n_moe) {
+            m.moe_wire.shortcut = m.route;
+            m.moe_wire.in = m.ffn_act;
+            m.moe_wire.out = m.y;
+            RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, nm, g, m.moe_shape, m.moe_cfg, &m.moe_wire,
+                                                    m.need_moe_eff_x, m.fc2_g8, m.sff_g8));
+        }
+        if (m.want_mtp) {
+            const bool same_wire =
+                s.n_moe > 0 && m.ffn_in_g8 == m.trunk_g8 &&
+                NemoChonkMoe::local_experts(m.moe_shape, m.moe_cfg) ==
+                    NemoChonkMoe::local_experts(m.moe_shape, m.mtp_moe_cfg) &&
+                NemoChonkMoe::local_expert_ff(m.moe_shape, m.moe_cfg) ==
+                    NemoChonkMoe::local_expert_ff(m.moe_shape, m.mtp_moe_cfg);
+            if (same_wire) {
+                m.mtp_moe_wire = m.moe_wire;
+            } else {
+                m.mtp_moe_wire.shortcut = m.route;
+                m.mtp_moe_wire.in = m.act;
+                m.mtp_moe_wire.out = m.y;
+                RAD_ARCH_TRY(NemoChonkMoe::declare_wire(b, m.mtp.nm, g, m.moe_shape, m.mtp_moe_cfg,
+                                                        &m.mtp_moe_wire, m.need_moe_eff_x,
+                                                        m.fc2_g8, m.sff_g8));
+            }
+        }
     }
     return RAD_OK;
 }
 
-/* A connection's checkpoint names (skeleton.md sec.7.2): `layers.<i>.<conn>.reader.read_logit`,
- * `.writer.write_logit`, `.writer.discount.retention_logit`. */
+/* Build checkpoint names for a wide-residual read port and its RMSNorm gain. */
 static WideRead::Src read_src(Names& nm, int i, const char* conn, const char* norm) {
     WideRead::Src r;
     r.logit = nm.ckpt("layers.%d.%s.reader.read_logit", i, conn);
@@ -531,10 +614,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     Ml5Mtp::Wire w;
     w.images = m.vision.on;
     w.coupled = ctx->draft_coupling != 0;
+    w.draft_vocab_parts = m.draft_vocab_parts;
     w.final_hidden = m.final_hidden;
     w.logits = m.logits;
     w.branch = m.y;
-    w.sout = m.moe_wire.sout;
+    w.sout = m.mtp_moe_wire.sout;
     w.token = m.token;
     w.head = m.head;
     w.lm_ckpt = m.nm.ckpt("output.weight");
@@ -544,10 +628,17 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
     Sdsa::Config sc = m.sdsa_cfg;
     sc.reduce_out = !m.mtp.can_fuse_ar_join(b, g);
+    sc.prune_history = g.max_seqs > 1;
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
                                     sc));
-    RAD_ARCH_TRY(m.mtp.declare_join(b));
+    const char* sh_base = m.mtp.nm.f("blk.%d.ffn_up_shexp", l);
+    RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
+        b, m.mtp.nm, g, sh_base, { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
+    const bool need_mtp_ffn_x =
+        !m.trunk_i8 || linear_needs_bf16_x(b, m.mtp_moe.shared.up, m.act,
+                                           m.mtp.nm.f("%s.weight", sh_base));
+    RAD_ARCH_TRY(m.mtp.declare_join(b, need_mtp_ffn_x));
     if (!sc.reduce_out && !m.mtp.op_join_ar_fused) {
         fprintf(stderr, "radiance: nemochonk_ktq: mtp_ar_join_dual_norm_had_quant_i8g declared "
                         "but failed to resolve\n");
@@ -555,13 +646,15 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     }
     /* When mtp_ar_add2_rmsnorm_quant_i8 is available on TP2 + U2 draft head, skip MTP MoE's
      * shared all_reduce and routed+shared add and fuse both into step_head. */
-    NemoChonkMoe::Config mc = m.moe_cfg;
+    NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     const bool fuse_head_ar = m.mtp.can_fuse_ar_head(b);
     mc.combine = !fuse_head_ar;
     m.mtp_moe.shared_own_reduce = !fuse_head_ar;
-    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.moe_wire,
-                                   Ml5Mtp::kPre));
-    RAD_ARCH_TRY(m.mtp.declare_head(b));
+    m.mtp_moe.fc2_own_reduce = !fuse_head_ar;
+    RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.moe_shape, mc, m.mtp_moe_wire,
+                                   Ml5Mtp::kPre,
+                                   m.mtp_moe_is_probed ? &m.mtp_moe_probed : nullptr));
+    RAD_ARCH_TRY(m.mtp.declare_head(b, fuse_head_ar && m.mtp_moe.fc2_sharded));
     if (fuse_head_ar && !m.mtp.op_head_ar_fused) {
         fprintf(stderr, "radiance: nemochonk_ktq: mtp_ar_add2_rmsnorm_quant_i8 declared "
                         "but failed to resolve\n");
@@ -597,6 +690,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     m.want_mtp = rad_ctx_draft_head(ctx) != 0;
+    m.draft_vocab_parts = rad_meta_geti(meta, "mtp.draft_vocab_parts", 2);
     if (m.want_mtp) {
         if (s.n_mtp == 0) {
             fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the checkpoint "
@@ -618,13 +712,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     m.moe_shape = s.moe;
     m.sdsa_cfg.fp8_kv = (ctx->kv_dtype == RAD_F8E4M3) || Sdsa::fp8_kv_default(g);
-    if (s.n_moe || m.want_mtp)
-        RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg));
-    /* Cap MoE pass rows at 4096 when max_tok > 4096 to keep TP2 activation scratch under ~0.5 GiB/card
-     * while preserving full SSUH prefill saturation. */
-    m.moe_cfg.rows = g.max_tok > 4096 ? 4096 : 0;
+    if (s.n_moe || m.want_mtp) {
+        RAD_ARCH_TRY(NemoChonkMoe::configure_tp(s.moe, world, ctx->rank,
+                                                NemoChonkMoe::want_width_split(), &m.moe_cfg));
+        RAD_ARCH_TRY(NemoChonkMoe::configure_tp(s.moe, world, ctx->rank,
+                                                NemoChonkMoe::want_mtp_width_split(),
+                                                &m.mtp_moe_cfg));
+    }
+    /* Cap MoE pass rows at 4096 (override via RADIANCE_NEMO_MOE_PASS_ROWS) so a 4096-token
+     * prefill chunk reads all 512 experts once while keeping >1.1M FP8 KV tokens on 2x 32 GiB. */
+    int64_t moe_pass_cap = 4096;
+    if (const char* env_pr = std::getenv("RADIANCE_NEMO_MOE_PASS_ROWS")) {
+        const long long v = std::atoll(env_pr);
+        if (v >= 128 && v <= 16384) moe_pass_cap = (int64_t)v;
+    }
+    m.moe_cfg.rows = g.max_tok > moe_pass_cap ? moe_pass_cap : g.max_tok;
+    m.mtp_moe_cfg.rows = m.moe_cfg.rows;
     /* The routed and shared updates are summed in the wide write (sec.4.5), not in the MoE. */
     m.moe_cfg.combine = false;
+    m.mtp_moe_cfg.combine = false;
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
@@ -652,11 +758,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)m.trunk_g8, (long long)s.ff_dense);
         return RAD_E_UNSUPPORTED;
     }
+    if (s.n_moe || m.want_mtp) RAD_ARCH_TRY(probe_moe_experts(b, m));
     RAD_ARCH_TRY(buffers(b, m));
     if (s.n_gdp) RAD_ARCH_TRY(declare_gdp_groups(b, m));
 
-    /* The embedding, vocab-split with an exact reduce (each token's row comes from one rank), then
-     * copied into every stream (skeleton.md sec.3.2: no scaling, no per-stream embedding). */
+    /* Register token embedding (vocab-split with exact reduce) and untied output head. */
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"), nm.ckpt("tok_embeddings.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("output.weight")));
     m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
@@ -707,6 +813,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    /* Pre-declare final WideReadout weights so the last block's WideWrite can fuse it on TP2. */
+    RAD_ARCH_TRY(m.readout.declare_weights(b, nm, g, s.wr,
+                                           nm.ckpt("wide_residual_readout.read_logit"),
+                                           nm.ckpt("norm.weight")));
+    m.readout_fused_rows = 0;
+
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
      * from declaration order). */
     const bool can_read2 = (g.n_embd == 3072 && m.trunk_i8 &&
@@ -755,18 +867,58 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             sc.reduce_out = !can_ar_write;
             RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches, sc));
         }
+        bool need_ffn_x = !m.trunk_i8;
+        if (bl.ffn) {
+            const int j = bl.ffn_at;
+            if (bl.ffn == '-') {
+                const char* base = nm.f("blk.%d.ffn_up", j);
+                if (!lay.dense.mlp.up.mapped) {
+                    RAD_ARCH_TRY(lay.dense.mlp.up.probe(
+                        b, nm, g, base, { nm.ckpt("layers.%d.ffn.ffn.w1.weight", j) }));
+                }
+                need_ffn_x = linear_needs_bf16_x(b, lay.dense.mlp.up, m.ffn_act,
+                                                 nm.f("%s.weight", base));
+            } else {
+                const char* base = nm.f("blk.%d.ffn_up_shexp", j);
+                if (!lay.moe.shared.up.mapped) {
+                    RAD_ARCH_TRY(lay.moe.shared.up.probe(
+                        b, nm, g, base, { nm.ckpt("layers.%d.shared_experts.w1.weight", j) }));
+                }
+                need_ffn_x = linear_needs_bf16_x(b, lay.moe.shared.up, m.ffn_act,
+                                                 nm.f("%s.weight", base));
+                const bool sh_will_shard =
+                    NemoChonkRelu2Mlp::want_shard_shared() &&
+                    NemoChonkRelu2Mlp::can_shard_tp(g, m.moe_shape.shared_ff, m.sff_g8);
+                lay.moe.shared_own_reduce = !can_ar_write;
+                lay.moe.fc2_own_reduce = !(can_ar_write && sh_will_shard);
+                RAD_ARCH_TRY(lay.moe.declare_pre_ar(
+                    b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
+                    nm.ckpt("layers.%d", j),
+                    lay.moe_is_probed ? &lay.moe_probed : nullptr));
+            }
+        }
         WideWrite::NextRead mix_nr{};
         const WideWrite::NextRead* mix_nr_p = nullptr;
-        if (can_ar_write && m.trunk_i8) {
+        if (m.trunk_i8) {
             if (bl.ffn) {
                 mix_nr.ports = 1;
                 mix_nr.r1 = lay.ffn_read.logit; mix_nr.w1 = lay.ffn_read.gain;
-                mix_nr.out1 = m.act; mix_nr.want_x1 = !m.trunk_i8;
+                mix_nr.out1 = m.ffn_act; mix_nr.want_x1 = need_ffn_x;
                 mix_nr_p = &mix_nr;
             } else if (k + 1 < m.layers.size()) {
                 mix_nr = make_next_block_read(m.layers[k + 1]);
                 mix_nr_p = &mix_nr;
+            } else {
+                mix_nr.ports = 3;
+                mix_nr.r1 = m.readout.logit; mix_nr.w1 = m.readout.gain;
+                mix_nr.readout_y = m.final_hidden;
+                mix_nr_p = &mix_nr;
             }
+        } else if (!bl.ffn && k + 1 == m.layers.size()) {
+            mix_nr.ports = 3;
+            mix_nr.r1 = m.readout.logit; mix_nr.w1 = m.readout.gain;
+            mix_nr.readout_y = m.final_hidden;
+            mix_nr_p = &mix_nr;
         }
         RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
                                            write_src(nm, i, "attention_connection"), m.y, 0,
@@ -775,47 +927,83 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (bl.ffn) lay.ffn_read_fused_rows = lay.mix_write.fused_read_rows();
             else if (k + 1 < m.layers.size())
                 m.layers[k + 1].mix_read_fused_rows = lay.mix_write.fused_read_rows();
+            else
+                m.readout_fused_rows = lay.mix_write.fused_read_rows();
         }
         if (!bl.ffn) continue;
         const int j = bl.ffn_at;
         RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
                                           read_src(nm, j, "ffn_connection", "ffn_norm"), m.S,
-                                          m.rd, m.act, !m.trunk_i8, true));
+                                          m.rd, m.ffn_act, need_ffn_x, true));
         rad_buf u1 = m.y, u2 = 0;
         bool ffn_fuse_ar = false;
+        bool ffn_reduce_u2 = false;
         if (bl.ffn == '-') {
             lay.dense.mlp.own_reduce = !can_ar_write;
             RAD_ARCH_TRY(lay.dense.declare(b, nm, g, j, m.moe_shape, m.dense_wire,
                                            nm.ckpt("layers.%d", j)));
             ffn_fuse_ar = can_ar_write && lay.dense.mlp.sharded;
         } else {
-            lay.moe.shared_own_reduce = !can_ar_write;
-            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, m.moe_shape, m.moe_cfg, m.moe_wire,
-                                         nm.ckpt("layers.%d", j)));
+            NemoChonkMoe::PackAr3840Desc pk{};
+            const NemoChonkMoe::PackAr3840Desc* pk_p = nullptr;
+            if (can_ar_write && m.trunk_i8 && lay.mix_write.wl && lay.mix_write.rl &&
+                lay.ffn_read.logit && lay.ffn_read.gain) {
+                pk.u = m.y;
+                pk.S = m.S;
+                pk.wl = lay.mix_write.wl;
+                pk.rl = lay.mix_write.rl;
+                pk.r1 = lay.ffn_read.logit;
+                pk.w1 = lay.ffn_read.gain;
+                pk.ffn_out = m.ffn_act;
+                pk.streams = s.wr.streams;
+                pk.max_forget = s.wr.max_forget;
+                pk.want_x1 = need_ffn_x;
+                pk_p = &pk;
+            }
+            RAD_ARCH_TRY(lay.moe.declare_post_ar(b, nm, nm.ckpt("layers.%d", j), pk_p));
             if (can_ar_write && lay.moe.shared.sharded) {
                 u1 = m.moe_wire.sout;   /* partial shared output (reduced by ar_wres_write) */
-                u2 = m.y;               /* replicated routed output (added after reduce) */
+                u2 = m.y;               /* routed output (added after reduce, or before if fc2 sharded) */
                 ffn_fuse_ar = true;
+                ffn_reduce_u2 = lay.moe.fc2_sharded;
             } else {
                 u1 = m.y;
                 u2 = m.moe_wire.sout;
             }
         }
+        {
+            const LinearQ& ffn_up = (bl.ffn == '-') ? lay.dense.mlp.up : lay.moe.shared.up;
+            const bool ffn_reads_x = ffn_up.bf16 || ffn_up.ggml != nullptr || ffn_up.row_i8 ||
+                                     ffn_up.w4 || (ffn_up.i8 && ffn_up.op_q != 0);
+            if (ffn_reads_x && !need_ffn_x) {
+                fprintf(stderr, "radiance: nemochonk_ktq: layer %d FFN up consumer reads bf16 x "
+                                "while ffn_read suppressed want_x\n", j);
+                return RAD_E_DTYPE;
+            }
+        }
         WideWrite::NextRead ffn_nr{};
         const WideWrite::NextRead* ffn_nr_p = nullptr;
-        if (ffn_fuse_ar && m.trunk_i8 && k + 1 < m.layers.size()) {
+        if (m.trunk_i8 && k + 1 < m.layers.size()) {
             ffn_nr = make_next_block_read(m.layers[k + 1]);
+            ffn_nr_p = &ffn_nr;
+        } else if (k + 1 == m.layers.size()) {
+            ffn_nr.ports = 3;
+            ffn_nr.r1 = m.readout.logit; ffn_nr.w1 = m.readout.gain;
+            ffn_nr.readout_y = m.final_hidden;
             ffn_nr_p = &ffn_nr;
         }
         RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
                                            write_src(nm, j, "ffn_connection"), u1, u2, m.S,
-                                           ffn_fuse_ar, ffn_nr_p));
-        if (lay.ffn_write.fused_read_rows() > 0 && k + 1 < m.layers.size())
-            m.layers[k + 1].mix_read_fused_rows = lay.ffn_write.fused_read_rows();
+                                           ffn_fuse_ar, ffn_nr_p, ffn_reduce_u2));
+        if (lay.ffn_write.fused_read_rows() > 0) {
+            if (k + 1 < m.layers.size())
+                m.layers[k + 1].mix_read_fused_rows = lay.ffn_write.fused_read_rows();
+            else
+                m.readout_fused_rows = lay.ffn_write.fused_read_rows();
+        }
     }
 
-    /* The final read port, the model norm and the untied head; fp32 logits from bf16 operands
-     * (skeleton.md sec.3.6: the reference's torch.mm with out_dtype float32). */
+    /* Final readout port, model norm, and untied head emitting F32 logits from BF16 inputs. */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
     m.gather = rw(b,
@@ -845,10 +1033,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     rad_note(b,
              "NemoChonk-Nano (nemochonk_ktq): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
-             "sparse attention, %d dense FFN, %d shortcut MoE (pass_rows=%lld); a %lld-stream wide residual; "
+             "sparse attention, %d dense FFN, %d shortcut MoE (pass_rows=%lld, %s ff=%lld); a %lld-stream wide residual; "
              "%s trunk; MTP draft head %s%s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              (long long)NemoChonkMoe::pass_rows(g, m.moe_cfg),
+             NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg) < s.moe.expert_ff ? "width-split" : "ep",
+             (long long)NemoChonkMoe::local_expert_ff(s.moe, m.moe_cfg),
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
              m.have_mtp ? "enabled" : "disabled", mtp_tag,
              m.vision.on ? "on" : "off");
@@ -868,10 +1058,25 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         return;
     }
     m.mtp.step_inputs(c, batch);
-    m.mtp_sdsa.step(c, batch);
-    /* A history pass with no proposal row fills the draft caches and ends there. */
-    if (batch->draft_pass < 0 && batch->n_draft_out <= 0) return;
-    m.mtp.step_join(c, batch);
+    if (batch->draft_pass < 0) {
+        if (batch->n_draft_out <= 0) {
+            m.mtp_sdsa.step_kv_only(c, batch);
+            return;
+        }
+        if (batch->n_draft_out == 1 && batch->n_seq == 1 && batch->n_tok > 1) {
+            m.mtp_sdsa.step_history_tail1(c, batch);
+            m.mtp.step_join_pruned(c, batch);
+        } else if (m.mtp_sdsa.can_prune_history(batch)) {
+            m.mtp_sdsa.step_history_pruned(c, batch);
+            m.mtp.step_join_pruned(c, batch);
+        } else {
+            m.mtp_sdsa.step(c, batch);
+            m.mtp.step_join(c, batch);
+        }
+    } else {
+        m.mtp_sdsa.step(c, batch);
+        m.mtp.step_join(c, batch);
+    }
     m.mtp_moe.step_rows(c, Ml5Mtp::head_rows(batch));
     m.mtp.step_head(c, batch);
 }
@@ -901,8 +1106,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     m.enter.step(c, m.embd, m.S, T);
     for (const Layer& l : m.layers) {
-        /* Both reads of a shortcut block see the block input (skeleton.md sec.3.5).
-         * Skipped when the preceding WideWrite already fused them into its TP2 collective. */
+        /* Both reads of a shortcut block read the block input before the mixer writes S.
+         * Skip them when the preceding WideWrite fused them into its TP2 collective. */
         if (T > l.mix_read_fused_rows) {
             if (l.read2.op) {
                 l.read2.step(c, T);
@@ -913,14 +1118,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
+        if (l.bl.ffn == 'E') {
+            l.moe.step_pre_ar(c, batch);
+            if (!l.moe.takes_pack_ar3840(T)) {
+                l.mix_write.step(c, T);
+                if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
+            }
+            l.moe.step_post_ar(c, batch);
+            l.ffn_write.step(c, T);
+            continue;
+        }
         l.mix_write.step(c, T);
         if (!l.bl.ffn) continue;
         if (T > l.ffn_read_fused_rows) l.ffn_read.step(c, T);
-        if (l.bl.ffn == '-') l.dense.step(c, batch);
-        else                 l.moe.step(c, batch);
+        l.dense.step(c, batch);
         l.ffn_write.step(c, T);
     }
-    m.readout.step(c, T);
+    if (T > m.readout_fused_rows) m.readout.step(c, T);
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
@@ -955,7 +1169,7 @@ RAD_ARCH_PROBE(nemochonk_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 /* The reply grammar: [THINK] reasoning and [TOOL_CALLS] calls (chat.h). */
 RAD_ARCH_CHAT_FORMAT(nemochonk_ktq)
-/* Claims KTQ/EXL3 containers for NemoChonk (mistrallarge5 arch_id), with BF16 or int8 trunk. */
+/* Claim KTQ (and legacy container tag) for NemoChonk (`mistrallarge5` arch_id). */
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     nemochonk_ktq,
     "nemochonk_ktq",

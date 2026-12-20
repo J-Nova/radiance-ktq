@@ -2,41 +2,22 @@
 // SPDX-FileCopyrightText: Copyright 2026 hazyumps
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance#1394 (mistrallarge5), modified for coupled 2-bit MTP.
-/* rad_block_ml5_mtp.h -- NemoChonk-Nano's MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
- * drafter (RAD_DRAFT_SERIAL), around the one SDSA + shortcut-MoE layer the plugin declares with
- * its own blocks (Sdsa, NemoChonkMoe) at layer index n_sub (72).
+/* rad_block_ml5_mtp.h: NemoChonk-Nano MTP draft head (`mtp_*`, `mtp_layers.0.*`) as a serial
+ * drafter (`RAD_DRAFT_SERIAL`) wrapping one SDSA and one shortcut-MoE layer at index n_sub (72).
  *
- * The math is nemochonk-ref/spec/mtp_vision_io.md sec.1 (ML5's MistralLarge5MTP, vllm-fork
- * vllm/models/mistral/mistral_large5/nvidia/mtp.py):
- *
- *   h   = gather(the trunk's final hidden, norm(wide readout)), at the rows this pass continues
- *         from (sec.1.4); on rounds 2..depth, the head's own `y` from the round before
- *   e   = embed(the token one position on; the batch builder already shifted token_ids)
- *   x0  = mtp_linear @ concat( RMSNorm(e; mtp_norm_e), RMSNorm(h; mtp_norm_h) )   embedding first
- *   a   = SDSA(RMSNorm(x0; attention_norm))                       NoPE, its own core + index KV
+ * Pipeline:
+ *   h   = gather(trunk final hidden) on history pass, or previous round's `y` on rounds 2..depth
+ *   e   = embed(next-position token_ids) with optional image-row scatter
+ *   x0  = mtp_linear @ concat(RMSNorm(e; mtp_norm_e), RMSNorm(h; mtp_norm_h))
+ *   a   = SDSA(RMSNorm(x0; attention_norm))
  *   r1  = x0 + a
  *   U   = routed(RMSNorm(x0; shortcut_moe_pre_norm)) + shared(RMSNorm(r1; ffn_norm))
- *   y   = RMSNorm(U + r1; mtp_norm)          logits = y @ output.weight^T (the trunk's head)
+ *   y   = RMSNorm(U + r1; mtp_norm)
+ *   logits = y @ output.weight^T (or 2-bit DraftHeadQ2 with optional shortlist remap and rerank)
  *
- * One residual stream, no wide residual, no shortcut reader: the shortcut is the PRE-attention
- * residual x0 itself (sec.1.3). `y` is both the logits input and the next round's `h` (sec.1.3, sec.1.5).
- * The embedding and the head are the trunk's (no mtp_* embedding or output tensor exists).
- *
- * Passes (RadBatch::draft_pass): a history pass (< 0) runs over every row the trunk step had:
- * every row writes the draft layer's core and index caches, and the shortcut MoE, the final norm
- * and the head run on the proposal rows only (draft_out_ids), gathered to the front of x0 and r1
- * after the attention. A round (> 1) is one row a sequence and runs everything.
- *
- * Declared in three parts around the plugin's Sdsa and NemoChonkMoe, in issue order: `inputs`
- * (gather, embedding, the two input norms, mtp_linear, attention_norm), then the plugin's Sdsa,
- * `join` (the residual add, the proposal-row selection, ffn_norm and shortcut_moe_pre_norm), the
- * plugin's NemoChonkMoe (combine on: routed + shared into its `out`), then `head`.
- *
- * Rounding (recorded for a parity hunt): every rmsnorm rounds once after the gain where the
- * reference rounds the normalised value before it (the trunk's choice too); the fused add+norm's
- * f32 sums (r1, U + r1) are rounded to bf16 before the norm reads them; mtp_linear is a plain bf16
- * GEMM with f32 accumulation (the reference serves an MXFP8 re-quantisation, `qscale_weight`,
- * as it does for the trunk). */
+ * The head uses a single residual stream (no wide residual). History passes (`draft_pass < 0`)
+ * populate caches across all trunk rows and run MoE and head on gathered proposal rows only.
+ * Draft rounds (`draft_pass > 1`) run one row per sequence end to end. */
 #ifndef RAD_BLOCK_ML5_MTP_H
 #define RAD_BLOCK_ML5_MTP_H
 
@@ -64,6 +45,7 @@ struct Ml5Mtp {
         uint32_t    head_dtype = RAD_BF16;
         bool       images = false;   /* the trunk declares the vision tower: image rows merge here too */
         bool       coupled = false;  /* --draft-coupling on: shortlist + mtp_couple_propose planes */
+        int64_t    draft_vocab_parts = 2; /* local-rerank vocab partition count (2 = TP1/2, 4 = TP1/2/4) */
     };
     static constexpr int kDepth = 3;   /* params.json mtp.depth; --num-speculative-tokens auto */
     static constexpr int64_t kCoupleR = 8;
@@ -87,9 +69,11 @@ struct Ml5Mtp {
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0, w_draft_ids = 0;
     rad_op op_prev = 0, op_embed = 0, op_embed_ar = 0, op_en = 0, op_hn = 0, op_eh_q = 0;
     rad_op op_eh_fused = 0, op_join_fused = 0;
-    rad_op op_eh_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
-    int64_t eh_ar_max_rows = 0;
-    rad_op op_resid = 0, op_sel_x = 0, op_back_x = 0, op_sel_r = 0, op_back_r = 0;
+    rad_op op_eh_ar_fused = 0, op_x0_ar = 0, op_x0_ar_fused = 0, op_join_ar_fused = 0, op_head_ar_fused = 0;
+    int64_t eh_ar_max_rows = 0, x0_ar_max_rows = 0;
+    bool    eh_sharded = false;
+    bool    need_ffn_x = true;
+    rad_op op_resid = 0, op_sel_x = 0, op_sel_b = 0;
     static bool want_mtp_fuse() {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_FUSE");
         return !(e && e[0] == '0' && !e[1]);
@@ -97,6 +81,14 @@ struct Ml5Mtp {
     static bool want_mtp_ar_fuse() {
         const char* e = std::getenv("RADIANCE_NEMO_MTP_AR_FUSE");
         return !(e && e[0] == '0' && !e[1]);
+    }
+    /* Opt-in column-sharded mtp.eh_proj ([3072, 6144] -> [3072, 6144/world]/rank, saving 9 MiB/card
+     * VRAM on TP2). Default off: splitting W_left@enorm(e) + W_right@hnorm(h) across a BF16
+     * all_reduce instead of F32 GEMM accumulation drops TP2 pos0 acceptance by ~3-4% while the
+     * extra x0 all-reduce offsets the GEMM savings. Enable with RADIANCE_NEMO_MTP_SHARD_EH=1. */
+    static bool want_mtp_shard_eh() {
+        const char* e = std::getenv("RADIANCE_NEMO_MTP_SHARD_EH");
+        return e && e[0] == '1' && !e[1];
     }
     bool can_fuse_ar_join(RadBuilder* b, const Geom& geom) const {
         return want_mtp_fuse() && want_mtp_ar_fuse() &&
@@ -240,11 +232,24 @@ struct Ml5Mtp {
                 if (!op_eh_q) return RAD_E_INVAL;
             }
         }
-        RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
-                                    { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        eh_sharded = want_mtp_shard_eh() && g.world > 1 && eh_act.q8_fed &&
+                     ((2 * E) % g.world == 0) && (((2 * E) / g.world) % eh_act.g8 == 0);
+        if (eh_sharded) {
+            const int64_t eh_k = (2 * E) / g.world;
+            eh_lin.a_full_k = 2 * E;
+            eh_lin.a_col_off = (int64_t)g.rank * eh_k;
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, eh_k, RAD_SHARD_COL, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        } else {
+            RAD_ARCH_TRY(eh_lin.declare(b, nm, g, "eh_proj", E, 2 * E, RAD_SHARD_NONE, grp,
+                                        { nm.ckpt("mtp_linear.weight") }, eh_act, x0));
+        }
         op_eh_fused = 0;
         op_eh_ar_fused = 0;
+        op_x0_ar = 0;
+        op_x0_ar_fused = 0;
         eh_ar_max_rows = 0;
+        x0_ar_max_rows = 0;
         if (want_mtp_fuse() && E == 3072 && eh_act.q8_fed && eh_act.q8_rot && !eh_lin.reads_x &&
             eh_act.q8 && eh_act.s8 && (eh_act.g8 == 128 || eh_act.g8 == 256) &&
             rad_op_declared(b, "mtp_enorm_hnorm_had_quant_i8g")) {
@@ -267,11 +272,36 @@ struct Ml5Mtp {
                                                    RAD_RANGE("M", 1, cap), RAD_INT("n", E),
                                                    RAD_INT("group", eh_act.g8),
                                                    RAD_F64("eps", g.eps),
-                                                   RAD_STR("dtype", "bf16")),
+                                                   RAD_STR("dtype", "bf16"),
+                                                   RAD_INT("shard_rank", eh_sharded ? g.rank : -1)),
                                         RAD_WEIGHTS(en, hn));
             if (h && rad_op_resolved(b, h)) {
                 op_eh_ar_fused = rw(b, h, { embedding, hidden }, { eh_act.q8, eh_act.s8 });
                 eh_ar_max_rows = cap;
+            }
+        }
+        if (eh_sharded) {
+            op_x0_ar = decl_all_reduce(b, g, x0);
+            if (!op_x0_ar) return RAD_E_INVAL;
+            if (want_mtp_fuse() && want_mtp_ar_fuse() && g.world == 2 && E == 3072 &&
+                w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&
+                (w.act.g8 == 128 || w.act.g8 == 256) &&
+                rad_op_declared(b, "mtp_ar_x0_rmsnorm_had_quant_i8g")) {
+                const int64_t cap = std::min<int64_t>(T, 64);
+                const rad_op h = RAD_OP_OPT(b, "mtp_ar_x0_rmsnorm_had_quant_i8g",
+                                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                       RAD_RANGE("M", 1, cap), RAD_INT("n", E),
+                                                       RAD_INT("group", w.act.g8),
+                                                       RAD_F64("eps", g.eps),
+                                                       RAD_STR("dtype", "bf16")),
+                                            RAD_WEIGHTS(an));
+                if (h && rad_op_resolved(b, h)) {
+                    if (w.act.x)
+                        op_x0_ar_fused = rw(b, h, { x0 }, { x0, w.act.q8, w.act.s8, w.act.x });
+                    else
+                        op_x0_ar_fused = rw(b, h, { x0 }, { x0, w.act.q8, w.act.s8 });
+                    x0_ar_max_rows = cap;
+                }
             }
         }
         return attn_nq.declare(b, g, an, x0, w.act, E);
@@ -279,22 +309,36 @@ struct Ml5Mtp {
 
     /* Between the attention (which wrote `w.branch`) and the MoE: r1 = x0 + attention; on a
      * history pass the proposal rows of x0 and r1 gathered to the front; the two MoE inputs. */
-    int declare_join(RadBuilder* b) {
+    int declare_join(RadBuilder* b, bool want_ffn_x = true) {
         const int64_t T = g.max_tok;
-        op_resid = add(b, T, x0, w.branch, r1);
-        op_sel_x = select(b, x0);
-        op_back_x = cast_op(b, T, E, "bf16", "bf16", tmp, x0);
-        op_sel_r = select(b, r1);
-        op_back_r = cast_op(b, T, E, "bf16", "bf16", tmp, r1);
-        if (!op_resid || !op_sel_x || !op_back_x || !op_sel_r || !op_back_r) return RAD_E_INVAL;
+        need_ffn_x = want_ffn_x;
+        op_sel_x = select(b, x0, tmp);
+        op_sel_b = select(b, w.branch, r1);
+        op_resid = rw(b, RAD_OP(b, "add",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                           RAD_STR("dtype", "bf16")),
+                                RAD_NOWEIGHTS),
+                      { x0, tmp, w.branch, r1 }, { r1 });
+        if (!op_resid || !op_sel_x || !op_sel_b) return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
         RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
+        RAD_ARCH_TRY(rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp)));
         op_join_fused = 0;
         op_join_ar_fused = 0;
         if (want_mtp_fuse() && E == 3072 && !g.w_bf16 &&
             w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&
             w.route.q8_fed && w.route.q8_rot && w.route.q8 && w.route.s8 &&
             w.act.g8 == w.route.g8 && (w.act.g8 == 128 || w.act.g8 == 256)) {
+            rad_buf wrs[7];
+            int nwrs = 0;
+            wrs[nwrs++] = r1;
+            wrs[nwrs++] = w.act.q8;
+            wrs[nwrs++] = w.act.s8;
+            if (need_ffn_x && w.act.x) wrs[nwrs++] = w.act.x;
+            wrs[nwrs++] = w.route.q8;
+            wrs[nwrs++] = w.route.s8;
+            if (w.route.x) wrs[nwrs++] = w.route.x;
+            const rad_buf rds[3] = { x0, tmp, w.branch };
             if (want_mtp_ar_fuse() && g.world == 2 && g.max_seqs <= 64 &&
                 rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g")) {
                 const rad_op h = RAD_OP_OPT(b, "mtp_ar_join_dual_norm_had_quant_i8g",
@@ -306,9 +350,9 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    op_join_ar_fused = rw(b, h, { x0, w.branch },
-                                          { r1, w.act.q8, w.act.s8, w.act.x,
-                                            w.route.q8, w.route.s8, w.route.x });
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_ar_fused = h;
                 }
             }
             if (!op_join_ar_fused && rad_op_declared(b, "mtp_join_dual_norm_had_quant_i8g")) {
@@ -319,9 +363,9 @@ struct Ml5Mtp {
                                                        RAD_STR("dtype", "bf16")),
                                             RAD_WEIGHTS(fn, sn));
                 if (h && rad_op_resolved(b, h)) {
-                    op_join_fused = rw(b, h, { x0, w.branch },
-                                       { r1, w.act.q8, w.act.s8, w.act.x,
-                                         w.route.q8, w.route.s8, w.route.x });
+                    rad_op_reads(b, h, rds, 3);
+                    rad_op_writes(b, h, wrs, nwrs);
+                    op_join_fused = h;
                 }
             }
         }
@@ -332,7 +376,7 @@ struct Ml5Mtp {
      * (fused add_rmsnorm directly into `hidden` when available, eliminating the tmp/out/copy
      * hop), the logits (or 2-bit DraftHeadQ2 + optional exact logit_rerank when
      * mtp.draft_head.weight is present), and the drafter's declaration. */
-    int declare_head(RadBuilder* b) {
+    int declare_head(RadBuilder* b, bool reduce_rout = false) {
         const int64_t T = g.max_tok;
         op_add_norm = 0;
         op_final = 0;
@@ -419,7 +463,8 @@ struct Ml5Mtp {
                                                        RAD_INT("n", E),
                                                        RAD_INT("group", DraftHeadQ2::W2_GROUP),
                                                        RAD_F64("eps", g.eps),
-                                                       RAD_STR("dtype", "bf16")),
+                                                       RAD_STR("dtype", "bf16"),
+                                                       RAD_INT("reduce_u2", reduce_rout ? 1 : 0)),
                                             RAD_WEIGHTS(norm));
                 if (h && rad_op_resolved(b, h)) {
                     op_head_ar_fused = rw(b, h, { w.sout, w.branch, r1 }, { hidden, dq, ds, dsum });
@@ -455,8 +500,10 @@ struct Ml5Mtp {
                 }
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
-            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) &&
-                                     !(shortlist_rows > 0 && g.world > 2);
+            const bool parts_ok = (shortlist_rows == 0) ||
+                                  (w.draft_vocab_parts >= g.world &&
+                                   (w.draft_vocab_parts % g.world) == 0);
+            const bool want_rerank = !(re_env && re_env[0] == '0' && !re_env[1]) && parts_ok;
             const bool head_dt_ok = (w.head_dtype == RAD_I8 || w.head_dtype == RAD_F8E4M3 ||
                                      w.head_dtype == RAD_BF16);
             if (want_rerank && w.head && head_dt_ok && (head_sharded || g.world <= 1) &&
@@ -652,7 +699,14 @@ struct Ml5Mtp {
             }
         }
         eh_lin.step(c, eh_act, x0, T);
-        attn_nq.step(c, T, an, x0, w.act);
+        if (op_x0_ar_fused && T <= x0_ar_max_rows) {
+            RAD_ISSUE_N(c, op_x0_ar_fused, T, brows(x0, T), RAD_W(an),
+                        brows(w.act.q8, T), brows(w.act.s8, T),
+                        w.act.x ? brows(w.act.x, T) : RAD_NONE);
+        } else {
+            if (op_x0_ar) RAD_ISSUE_N(c, op_x0_ar, T * E, brows(x0, T), RAD_NONE);
+            attn_nq.step(c, T, an, x0, w.act);
+        }
     }
     void step_join(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok;
@@ -663,20 +717,46 @@ struct Ml5Mtp {
                 ? praw(batch->draft_out_ids, RAD_I32, L) : RAD_NONE;
             RAD_ISSUE_N(c, join_op, L, brows(x0, T), brows(w.branch, T), ids,
                         RAD_W(fn), RAD_W(sn), brows(r1, L),
-                        brows(w.act.q8, L), brows(w.act.s8, L), brows(w.act.x, L),
+                        brows(w.act.q8, L), brows(w.act.s8, L),
+                        (need_ffn_x && w.act.x) ? brows(w.act.x, L) : RAD_NONE,
                         brows(w.route.q8, L), brows(w.route.s8, L), brows(w.route.x, L));
             return;
         }
-        RAD_ISSUE_N(c, op_resid, T, brows(x0, T), brows(w.branch, T), brows(r1, T));
         if (batch->draft_pass < 0) {
             const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
             RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), ids, brows(tmp, L));
-            RAD_ISSUE_N(c, op_back_x, L, brows(tmp, L), brows(x0, L));
-            RAD_ISSUE_N(c, op_sel_r, L, RAD_B(r1), ids, brows(tmp, L));
-            RAD_ISSUE_N(c, op_back_r, L, brows(tmp, L), brows(r1, L));
+            RAD_ISSUE_N(c, op_sel_b, L, RAD_B(w.branch), ids, brows(r1, L));
+            RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(r1, L), brows(r1, L));
+            ffn_nq.step(c, L, fn, r1, w.act);
+            route_nq.step(c, L, sn, tmp, w.route);
+            return;
         }
+        RAD_ISSUE_N(c, op_resid, L, brows(x0, L), brows(w.branch, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
         route_nq.step(c, L, sn, x0, w.route);
+    }
+    /* History-pass join when SDSA already pruned its output down to L rows in w.branch[0..L-1]. */
+    void step_join_pruned(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = head_rows(batch);
+        const rad_op join_op = op_join_ar_fused ? op_join_ar_fused : op_join_fused;
+        const bool tail1_slice = join_op && L == 1 && batch->n_seq == 1;
+        if (!tail1_slice) {
+            RAD_ISSUE_N(c, op_sel_x, L, RAD_B(x0), praw(batch->draft_out_ids, RAD_I32, L),
+                        brows(tmp, L));
+        }
+        if (join_op) {
+            const RadOperand x_opd = tail1_slice ? brow_slice(x0, T - 1, 1, E) : brows(tmp, L);
+            RAD_ISSUE_N(c, join_op, L, x_opd, brows(w.branch, L), RAD_NONE,
+                        RAD_W(fn), RAD_W(sn), brows(r1, L),
+                        brows(w.act.q8, L), brows(w.act.s8, L),
+                        (need_ffn_x && w.act.x) ? brows(w.act.x, L) : RAD_NONE,
+                        brows(w.route.q8, L), brows(w.route.s8, L), brows(w.route.x, L));
+            return;
+        }
+        RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(w.branch, L), brows(r1, L));
+        ffn_nq.step(c, L, fn, r1, w.act);
+        route_nq.step(c, L, sn, tmp, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         const int r = batch->draft_pass;
@@ -767,12 +847,12 @@ private:
                             RAD_NOWEIGHTS),
                   { a, c }, { o });
     }
-    rad_op select(RadBuilder* b, rad_buf src) const {
+    rad_op select(RadBuilder* b, rad_buf src, rad_buf dst) const {
         return rw(b, RAD_OP(b, "gather_rows",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", E),
                                        RAD_STR("dtype", "bf16")),
                             RAD_NOWEIGHTS),
-                  { src }, { tmp });
+                  { src }, { dst });
     }
 };
 

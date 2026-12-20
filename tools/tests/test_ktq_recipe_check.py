@@ -2008,6 +2008,187 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 res_b = _run_cli("--validate-only", str(bad))
                 self.assertNotEqual(res_b.returncode, 0, f"expected refusal for: {line}")
 
+    def test_museglimmer_base_and_selective_a8_recipes_and_act_overrides(self):
+        base_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq.recipe"
+        s1_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe"
+        s2_recipe = RECIPES_DIR / "muse-glimmer-1.5-30b-ktq-selective-a8-s2.recipe"
+        for p in (base_recipe, s1_recipe, s2_recipe):
+            self.assertTrue(p.is_file(), f"missing recipe: {p}")
+
+        # Build a realistic 52-layer Muse Glimmer 1.5 level + checkpoint inventory (vision + DFlash-2).
+        level_bases = []
+        ckpt_tensors = [
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.language_model.norm.weight",
+            "model.vision_tower.patch_embedder.patch_embedding.weight",
+            "model.vision_tower.patch_embedder.position_embedding_table.weight",
+            "model.vision_tower.ln_pre.weight",
+            "model.vision_tower.ln_pre.bias",
+            "model.vision_tower.layers.0.norm1.weight",
+            "model.vision_tower.layers.0.norm1.bias",
+            "model.vision_tower.layers.0.attn.q_proj.weight",
+            "model.vision_tower.layers.0.attn.k_proj.weight",
+            "model.vision_tower.layers.0.attn.v_proj.weight",
+            "model.vision_tower.layers.0.attn.q_proj.bias",
+            "model.vision_tower.layers.0.attn.k_proj.bias",
+            "model.vision_tower.layers.0.attn.v_proj.bias",
+            "model.vision_tower.layers.0.attn.proj.weight",
+            "model.vision_tower.layers.0.attn.proj.bias",
+            "model.vision_tower.layers.0.norm2.weight",
+            "model.vision_tower.layers.0.norm2.bias",
+            "model.vision_tower.layers.0.mlp.fc1.weight",
+            "model.vision_tower.layers.0.mlp.fc1.bias",
+            "model.vision_tower.layers.0.mlp.fc2.weight",
+            "model.vision_tower.layers.0.mlp.fc2.bias",
+            "model.vision_tower.ln_post.weight",
+            "model.vision_tower.ln_post.bias",
+            "model.vision_adapter.fc1.weight",
+            "model.vision_adapter.fc2.weight",
+            "model.vision_projection.weight",
+            "draft.fc.weight",
+            "draft.hidden_norm.weight",
+            "draft.norm.weight",
+            "draft.candidate_selector.hidden_projection.weight",
+            "draft.candidate_selector.predecessor_codebook",
+            "draft.candidate_selector.successor_codebook",
+            "draft.layers.0.input_layernorm.weight",
+            "draft.layers.0.post_attention_layernorm.weight",
+            "draft.layers.0.self_attn.q_norm.weight",
+            "draft.layers.0.self_attn.k_norm.weight",
+            "draft.layers.0.self_attn.q_proj.weight",
+            "draft.layers.0.self_attn.k_proj.weight",
+            "draft.layers.0.self_attn.v_proj.weight",
+            "draft.layers.0.self_attn.o_proj.weight",
+            "draft.layers.0.mlp.gate_proj.weight",
+            "draft.layers.0.mlp.up_proj.weight",
+            "draft.layers.0.mlp.down_proj.weight",
+            "draft.layers.0.attention_conv.kernel_projection.weight",
+            "draft.layers.0.attention_conv.base_kernel",
+            "draft.layers.0.mlp_conv.kernel_projection.weight",
+            "draft.layers.0.mlp_conv.base_kernel",
+        ]
+        for li in range(52):
+            pre = f"model.language_model.layers.{li}"
+            level_bases.extend([
+                f"{pre}.self_attn.q_proj",
+                f"{pre}.self_attn.gate_proj",
+                f"{pre}.self_attn.k_proj",
+                f"{pre}.self_attn.v_proj",
+                f"{pre}.self_attn.o_proj",
+                f"{pre}.mlp.gate_proj",
+                f"{pre}.mlp.up_proj",
+                f"{pre}.mlp.down_proj",
+            ])
+            ckpt_tensors.extend([
+                f"{pre}.input_layernorm.weight",
+                f"{pre}.post_attention_layernorm.weight",
+                f"{pre}.pre_feedforward_layernorm.weight",
+                f"{pre}.post_feedforward_layernorm.weight",
+            ])
+        level_tensors = [t for b in level_bases for t in _roles(b)]
+
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(level_tensors, ckpt_tensors),
+            ("museglimmer", None),
+        )
+        # Gemma 4 vision_tower without Muse markers must still detect as gemma4.
+        self.assertEqual(
+            ktq_recipe_check.detect_layout(
+                [],
+                [
+                    "model.vision_tower.patch_embedder.input_proj.weight",
+                    "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+                ],
+            ),
+            ("gemma4", None),
+        )
+
+        s1_f16 = [f"blk.{li}.ffn_down.weight" for li in range(8)]
+        s2_f16 = [
+            "blk.5.attn_output.weight",
+            "blk.48.attn_output.weight",
+            *[
+                f"blk.{li}.ffn_down.weight"
+                for li in (0, 1, 2, 3, 4, 5, 6, 7, 11, 19, 22, 23, 24, 26, 30, 33, 34, 40, 41, 42, 43, 44, 45, 47)
+            ],
+        ]
+        s1_flags = ["--act-set", "ktq.act.*=a8g128"]
+        for w in s1_f16:
+            s1_flags.extend(["--act-set", f"ktq.act.{w}=f16"])
+        s2_flags = ["--act-set", "ktq.act.*=a8g128"]
+        for w in s2_f16:
+            s2_flags.extend(["--act-set", f"ktq.act.{w}=f16"])
+
+        # Precedence unit check matching ktq_act_of() in ktq_dense_op.h.
+        act_map = {"ktq.act.*": "a8g128", "ktq.act.blk.0.ffn_down.weight": "f16"}
+        self.assertEqual(ktq_recipe_check.resolve_ktq_act("blk.0.ffn_down.weight", act_map), "f16")
+        self.assertEqual(ktq_recipe_check.resolve_ktq_act("blk.8.ffn_down.weight", act_map), "a8g128")
+        self.assertEqual(ktq_recipe_check.resolve_ktq_act("blk.0.attn_q.weight", act_map), "a8g128")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lvl, ckpt = _write_pair(tmp, level_tensors, ckpt_tensors)
+
+            res_base = _run_cli("--strict", "--json", "--recipe", str(base_recipe), lvl, ckpt)
+            self.assertEqual(res_base.returncode, 0, res_base.stderr + res_base.stdout)
+            d_base = json.loads(res_base.stdout)
+            self.assertEqual(d_base["layout"], "museglimmer")
+            self.assertTrue(d_base["ok"])
+            self.assertEqual(d_base["untaken_level"], [])
+            self.assertEqual(d_base["untaken_ckpt"], [])
+
+            res_s1 = _run_cli("--strict", "--json", "--recipe", str(s1_recipe), *s1_flags, lvl, ckpt)
+            self.assertEqual(res_s1.returncode, 0, res_s1.stderr + res_s1.stdout)
+            d_s1 = json.loads(res_s1.stdout)
+            self.assertTrue(d_s1["ok"])
+            self.assertEqual(d_s1["act_overrides"]["wildcard"], "a8g128")
+            self.assertEqual(len(d_s1["act_overrides"]["f16_overrides"]), 8)
+
+            res_s2 = _run_cli("--strict", "--json", "--recipe", str(s2_recipe), *s2_flags, lvl, ckpt)
+            self.assertEqual(res_s2.returncode, 0, res_s2.stderr + res_s2.stdout)
+            d_s2 = json.loads(res_s2.stdout)
+            self.assertTrue(d_s2["ok"])
+            self.assertEqual(d_s2["act_overrides"]["wildcard"], "a8g128")
+            self.assertEqual(len(d_s2["act_overrides"]["f16_overrides"]), 26)
+
+            # Valid full shared-input group override passes.
+            res_grp = _run_cli(
+                "--strict", "--recipe", str(base_recipe),
+                "--act-set", "ktq.act.*=a8g128",
+                "--act-set", "ktq.act.blk.0.attn_q.weight=f16",
+                "--act-set", "ktq.act.blk.0.attn_gate.weight=f16",
+                "--act-set", "ktq.act.blk.0.attn_k.weight=f16",
+                "--act-set", "ktq.act.blk.0.attn_v.weight=f16",
+                lvl, ckpt,
+            )
+            self.assertEqual(res_grp.returncode, 0, res_grp.stderr + res_grp.stdout)
+
+            # Split shared-input group (q=f16 while gate/k/v=a8g128) MUST be refused.
+            res_split = _run_cli(
+                "--strict", "--recipe", str(base_recipe),
+                "--act-set", "ktq.act.*=a8g128",
+                "--act-set", "ktq.act.blk.0.attn_q.weight=f16",
+                lvl, ckpt,
+            )
+            self.assertNotEqual(res_split.returncode, 0)
+            self.assertIn("shared-input activation mismatch on blk.0 attn", res_split.stderr)
+
+            # Malformed activation modes, embedded wildcards, and unknown stems MUST be refused.
+            for bad_kv in (
+                "ktq.act.*=a8g0128",
+                "ktq.act.*=a8g64",
+                "ktq.act.*=A8G128",
+                "ktq.act.*=int8",
+                "ktq.act.blk.*.ffn_down.weight=f16",
+                "ktq.act.blk.0.ffn_dwon.weight=f16",
+                "bad.prefix.blk.0.ffn_down.weight=f16",
+            ):
+                res_bad = _run_cli(
+                    "--validate-only", "--arch", "museglimmer",
+                    "--act-set", bad_kv, str(base_recipe),
+                )
+                self.assertNotEqual(res_bad.returncode, 0, f"expected refusal for --act-set {bad_kv}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,28 +1,28 @@
 # Build, Test, and Packaging Guide
 
-This guide covers building `radiance-ktq` from source against a Radiance `v2.9.0` (Plugin ABI 50) SDK prefix, running verification gates, and packaging release tarballs.
+This guide covers building `radiance-ktq` from source against a Radiance `v2.11.0` (Plugin ABI 52) SDK prefix, running verification gates, and packaging release tarballs.
 
 ## Prerequisites
 
 - CMake `>= 3.24`, Ninja, and a C++20 compiler (GCC or Clang)
 - ROCm/HIP with an RDNA 4 (`gfx1201`, `gfx1200`, or `gfx12-generic`) target for GPU kernel plugins (optional for host-only builds)
-- Installed **Radiance `v2.9.0`** SDK prefix containing `radianceConfig.cmake`, `rad_abi.h` (Plugin ABI 50), `rad-info`, and `rad-schemas`
+- Installed **Radiance `v2.11.0`** SDK prefix containing `radianceConfig.cmake`, `rad_abi.h` (Plugin ABI 52), `rad-info`, and `rad-schemas`
 
-### Obtaining a Radiance `v2.9.0` SDK Prefix
+### Obtaining a Radiance `v2.11.0` SDK Prefix
 
-**Option A: Extract `/opt/radiance` from `stilldeadcode/radiance:2.9.0` (fastest):**
+**Option A: Extract `/opt/radiance` from `stilldeadcode/radiance:2.11.0` (fastest):**
 
 ```bash
 mkdir -p /path/to/radiance-sdk
-cid="$(docker create stilldeadcode/radiance:2.9.0 /bin/true)"
+cid="$(docker create stilldeadcode/radiance:2.11.0 /bin/true)"
 docker export "$cid" | tar -x -C /path/to/radiance-sdk --strip-components=2 opt/radiance
 docker rm "$cid"
 ```
 
-**Option B: Build and install from upstream source (`v2.9.0`):**
+**Option B: Build and install from upstream source (`v2.11.0`):**
 
 ```bash
-git clone --branch v2.9.0 https://codeberg.org/StillDeadcode/radiance.git
+git clone --branch v2.11.0 https://codeberg.org/StillDeadcode/radiance.git
 cmake -S radiance -B radiance/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/path/to/radiance-sdk
@@ -35,14 +35,14 @@ See [docs/ENVIRONMENT.md](ENVIRONMENT.md) for runtime variables and [docs/GLOSSA
 
 ## Repository Layout
 
-- `cmake/`: Shared ABI 50 guard (`KtqOotHelpers.cmake`).
+- `cmake/`: Shared ABI 52 guard (`KtqOotHelpers.cmake`).
 - `common/ktqimport/`: KTQ wire format (with legacy `exl3i` compatibility), `mad` codebook headers, bit-exact C99 reference decoder (`-ffp-contract=off`), and `ktqi` ABI (`KTQI_IFACE_VERSION = 10`, `KTQI_MOE_IFACE_VERSION = 7`).
 - `common/ktq_arch/`: Shared C++20 architecture helpers (`ktq_dense_op.h`, `ktq_fuse.h`, `rad_block_mlp_ktq.h`, `rad_block_moe_q_ktq.h`, `rad_block_dflash2_ktq.h`).
-- `common/r4d_chain.h`: Shared ABI 50 GPU kernel chaining helpers.
+- `common/r4d_chain.h`: Shared ABI 52 GPU kernel chaining helpers.
 - `common/tests/`: Host test harness (`rad_test.h`, `arch_fakes.h`, `oot_claim_stubs.cpp`, `ktq_arch_m1_test.cpp`).
-- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `ktquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`).
-- `examples/`: Copy-paste serving YAMLs for unmodified stock Radiance `v2.9.0` and `PP2xTP2`.
-- `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, `bench_oot.py`, `bench_compare.py`, and ISA audits.
+- `plugins/`: One directory per plugin (`ktqi`, `libr4d_bailing`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_museglimmer`, `libr4d_nemochonk`, `ktquant`, `qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `hyv4flash_ktq`, `ricursive_ktq`, `deepseek41_ktq`, `museglimmer_ktq`, `nemochonk_ktq`).
+- `examples/`: Copy-paste serving YAMLs for unmodified stock Radiance `v2.11.0`.
+- `tools/`: Recipe/level tools, `verify_oot.sh`, `package_release.sh`, `release_oot.sh`, `smoke_docker_oot.sh`, `gpu_gate_oot.sh`, and ISA/spill audits. (Microbench and serving benchmark runners live in `keptn42/ktq-tooling` under `eval/bench_oot.py` and `eval/bench_compare.py`.)
 
 ## Manual CMake Builds
 
@@ -81,12 +81,9 @@ ctest --test-dir build-hip -L gpu --output-on-failure
 bash tools/gpu_gate_oot.sh --dry-run
 bash tools/gpu_gate_oot.sh --suite full --build-dir build-hip --home <radiance-home> \
   --cards 0 --tp 1 --work-dir <work-dir>
-
-# Microbench, BetterBench c1..c8 + KL runner, and A/B comparator
-python3 -B tools/bench_oot.py micro --dry-run
-python3 -B tools/bench_oot.py serving --dry-run
-python3 -B tools/bench_compare.py --baseline base.json --candidate cand.json --fail-on-regress
 ```
+
+For microbench, BetterBench `c1..c8` + KL runs, and A/B regression comparison (`eval/bench_oot.py` and `eval/bench_compare.py`), use [`keptn42/ktq-tooling`](https://codeberg.org/keptn42/ktq-tooling).
 
 On multi-GPU hosts, pass explicit device indices and matching `--tp` (for example `--cards 0,1 --tp 2` and optional `--cpuset-cpus 0-7`).
 On shared multi-tenant hosts, pass `--lock-cmd <script>` and `--lock-names <csv>` where `<script>` supports `status`, `OWNER=<user> <script> acquire <name> "<reason>"`, and `OWNER=<user> <script> release <name>`.
@@ -108,7 +105,8 @@ cmake -S . -B build-gemma4 -G Ninja \
   -DKTQ_BUILD_BAILING=OFF -DKTQ_BUILD_BAILING_KERNELS=OFF \
   -DKTQ_BUILD_NEMOTRONH=OFF -DKTQ_BUILD_NEMOTRON35_EMBED=OFF -DKTQ_BUILD_NEMOTRON35_DECISION=OFF \
   -DKTQ_BUILD_HY4=OFF -DKTQ_BUILD_RICURSIVE=OFF \
-  -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_GEMMA4=ON
+  -DKTQ_BUILD_DEEPSEEK41=OFF -DKTQ_BUILD_MUSEGLIMMER=OFF \
+  -DKTQ_BUILD_NEMOCHONK=OFF -DKTQ_BUILD_GEMMA4=ON
 cmake --build build-gemma4 -j
 ctest --test-dir build-gemma4 -L host --output-on-failure
 ```
@@ -133,7 +131,8 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 | `KTQ_BUILD_HY4` | `ON` | Build `plugins/hyv4flash_ktq` and `plugins/libr4d_hy4flash` |
 | `KTQ_BUILD_RICURSIVE` | `ON` | Build `plugins/ricursive_ktq` and `plugins/libr4d_ricursive` |
 | `KTQ_BUILD_DEEPSEEK41` | `ON` | Build `plugins/deepseek41_ktq` (`deepseek41_ktq.so`) |
-| `KTQ_ENABLE_PP2XTP2` | `ON` | Compile opt-in experimental `PP2xTP2` pipeline stage support (still requires `RADIANCE_KTQ_PP2XTP2=1` at runtime; set `OFF` to compile out activation) |
+| `KTQ_BUILD_MUSEGLIMMER` | `ON` | Build `plugins/museglimmer_ktq` (`museglimmer_ktq.so`) and `plugins/libr4d_museglimmer` |
+| `KTQ_BUILD_NEMOCHONK` | `ON` | Build `plugins/nemochonk_ktq` (`nemochonk_ktq.so`) and `plugins/libr4d_nemochonk` (`libr4d_nemochonk.so`) |
 | `KTQ_OOT_GFX12_TARGETS` | auto | Explicit `gfx12` target list (falls back to `RAD_GPU_TARGETS`, then `CMAKE_HIP_ARCHITECTURES`) |
 | `KTQI_ALIGN_PAGE` | `ON` | Align `ktqi` device functions to 4 KiB (`-falign-functions=4096`) |
 | `KTQI_BUILD_ID` | git hash | Override build ID reported by `ktqi.so` in `rad_plugin_info` |
@@ -141,16 +140,16 @@ ctest --test-dir build-gemma4 -L host --output-on-failure
 
 ## Docker Builds
 
-- **Runtime overlay (`Dockerfile.overlay`):** Layers a release tarball or plugin directory onto `stilldeadcode/radiance:2.9.0`.
-- **Source build (`Dockerfile.build`):** Compiles plugins inside an SDK builder image and copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.9.0`:
+- **Runtime overlay (`Dockerfile.overlay`):** Layers a release tarball or plugin directory onto `stilldeadcode/radiance:2.11.0`.
+- **Source build (`Dockerfile.build`):** Compiles plugins inside an SDK builder image and copies `/opt/radiance-ktq-home` into `stilldeadcode/radiance:2.11.0`:
 
 ```bash
 docker build -f Dockerfile.build \
-  --build-arg BUILDER_IMAGE=<your-radiance-v2.9.0-sdk-image> \
+  --build-arg BUILDER_IMAGE=<your-radiance-v2.11.0-sdk-image> \
   --build-arg RADIANCE_PREFIX=/usr/local \
-  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.9.0 \
+  --build-arg RADIANCE_IMAGE=stilldeadcode/radiance:2.11.0 \
   --build-arg GPU_TARGETS=gfx1201 \
-  -t radiance-ktq:2.9.0 .
+  -t radiance-ktq:2.11.0 .
 ```
 
 ## Verification and Release Packaging
@@ -176,9 +175,9 @@ ROCm build tips:
 Package a release tarball and SHA-256 checksum, or run the full release pipeline:
 
 ```bash
-bash tools/package_release.sh <radiance-home-overlay> ktq-2.9.0-r0.6.9 linux-x86_64-gfx1201 <out-dir>
-bash tools/release_oot.sh --dry-run --version ktq-2.9.0-r0.6.9
-bash tools/release_oot.sh --version ktq-2.9.0-r0.6.9 --prefix <sdk-prefix> --work-dir <work-dir>
+bash tools/package_release.sh <radiance-home-overlay> ktq-2.11.0-r0.7.0 linux-x86_64-gfx1201 <out-dir>
+bash tools/release_oot.sh --dry-run --version ktq-2.11.0-r0.7.0
+bash tools/release_oot.sh --version ktq-2.11.0-r0.7.0 --prefix <sdk-prefix> --work-dir <work-dir>
 ```
 
 Run CPU CI checks locally:

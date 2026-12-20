@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_moe_mxfp4_decode.hip -- Chained RDNA 4 persistent direct-dot MXFP4 MoE decode kernels
- * (gfx12xx, M <= 8, a_group = 32, OCP E2M1 weights + E8M0 scales x E4M3 activations + F32 scales):
+/* r4d_moe_mxfp4_decode.hip: Chained RDNA 4 persistent direct-dot MXFP4 MoE decode kernels
+ * (gfx12xx, M <= 32, a_group = 32, OCP E2M1 weights with E8M0 scales x E4M3 activations).
  *
  *   1. moe_mxfp4_up_relu2_fp8:
- *      Replaces quant_act_fp8(lat.x) + moe_gemm_q(up) + relu2_clamped_quant_fp8(egu -> eff)
- *      with ONE persistent chained 256-WG launch (100% CU occupancy at M <= 4). Quantizes BF16
- *      lat.x to exact per-32 UE8M0 E4M3 once into FP16 LDS (zero activation conversion in inner
- *      loop), unpacks E2M1 nibbles straight to FP16 via v_perm_b32, computes exact FP32 dots
- *      via v_dot2_f32_f16 (fdot2), and fuses clamped ReLU^2 + per-32 UE8M0 E4M3 output quant.
+ *      Fuses quant_act_fp8(lat.x), MXFP4 up GEMM, and relu2_clamped_quant_fp8 into one persistent
+ *      chained launch. Quantizes BF16 lat.x to per-32 UE8M0 E4M3 into LDS once, unpacks E2M1
+ *      nibbles to FP16 via v_perm_b32, computes FP32 dots via v_dot2_f32_f16, and fuses clamped
+ *      ReLU^2 with per-32 UE8M0 E4M3 output quantization.
  *
  *   2. moe_mxfp4_down_decode:
- *      Replaces unchained WMMA moe_gemm_q(down) at decode/verify heights (M <= 8) with ONE
- *      persistent chained 256-WG zero-LDS coalesced 32-lane/col direct-dot kernel (512-byte
- *      aligned HBM transactions per wave32, E2M1->FP16 v_perm_b32 + fdot2, rs+=2 specialized).
+ *      Computes the MXFP4 down projection at decode/verify heights (M <= 32, T <= 320) in one
+ *      persistent chained 256-WG zero-LDS kernel using coalesced 32-lane/column direct dots.
  */
 
 #include <hip/hip_runtime.h>
@@ -35,11 +33,28 @@ namespace {
 typedef float    mx_v2f  __attribute__((ext_vector_type(2)));
 typedef _Float16 mx_v2hf __attribute__((ext_vector_type(2)));
 
-constexpr int      kMxMaxM         = 8;
+constexpr int      kMxMaxM         = 32;
 constexpr int      kMxMaxKUp       = 1024; /* up K <= 1024 (NemoChonk latent = 768) */
-constexpr int      kMxMaxAct       = 128;  /* max active experts for M <= 8, top_k <= 16 */
-constexpr int      kMxPersistent4  = 256;  /* 4 WGs/CU = 16 waves/CU (100% occupancy on gfx1201) */
-constexpr int      kMxPersistent8  = 192;  /* 3 WGs/CU for M=5..8 (18 KiB LDS) */
+constexpr int      kMxMaxAct       = 512;  /* max unique active experts in [0, 512) (3 KiB LDS) */
+constexpr int      kMxMaxSlots     = 1024; /* max M * top_k routed slots (M=32, top_k=22 -> 704) */
+constexpr int      kMxPersistent4  = 256;  /* 4 WGs/CU = 16 waves/CU (M <= 16, K <= 768) */
+constexpr int      kMxPersistent3  = 192;  /* 3 WGs/CU (M = 5..16, K <= 1024) */
+constexpr int      kMxPersistent2  = 128;  /* 2 WGs/CU (M = 17..32, K <= 768, 30 KiB packed E4M3 LDS) */
+constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 v2.11.0 chain_room (M <= 4) */
+
+inline int mx_pick_wgs(long M, int max_wgs) {
+    (void)M;
+    static const int env_wgs = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MXFP4_WGS");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (env_wgs > 0) return std::min(env_wgs, max_wgs);
+    return max_wgs;
+}
+
+inline bool mx_chain_ok(bool asked, int wgs) {
+    return asked && wgs > 0;
+}
 
 /* Exact IEEE FP16 high-byte LUT for OCP E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
  * Every E2M1 value has low byte 0x00 in FP16, so 2+4 v_perm_b32 unpack 8 nibbles -> 4 half2s. */
@@ -52,7 +67,7 @@ struct MxDecMeta {
     long xr, qr, sr;
     int  M, T, N, K, experts, topk;
     float limit, inv_lim;
-    int  round_clamp;
+    int  round_clamp, zero_skip;
 };
 
 __device__ __forceinline__ int32_t mx_vload_i32(const int32_t* p) {
@@ -91,27 +106,17 @@ __device__ __forceinline__ float mx_relu2c(float v, float limit, float inv_lim, 
     return t * t;
 }
 
-__device__ __forceinline__ float mx_xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
-
 __device__ __forceinline__ float mx_wave_sum_f(float v) {
-    v += mx_xor_lane_f(v, 1);
-    v += mx_xor_lane_f(v, 2);
-    v += mx_xor_lane_f(v, 4);
-    v += mx_xor_lane_f(v, 8);
-    v += mx_xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 
 __device__ __forceinline__ float mx_wave_max_f(float v) {
-    v = fmaxf(v, mx_xor_lane_f(v, 1));
-    v = fmaxf(v, mx_xor_lane_f(v, 2));
-    v = fmaxf(v, mx_xor_lane_f(v, 4));
-    v = fmaxf(v, mx_xor_lane_f(v, 8));
-    v = fmaxf(v, mx_xor_lane_f(v, 16));
-    return v;
+    return r4d_wave_max(v);
 }
 
 __device__ __forceinline__ uint8_t mx_code1(float v, float inv) {
@@ -229,7 +234,7 @@ __device__ __forceinline__ int mx_compact_experts(
         }
         const uint64_t mask = __ballot(active);
         if (lane == 0) s_wcnt[wave] = (uint32_t)__popcll(mask);
-        __syncthreads();
+        lds_barrier();
         uint32_t woff = 0, wtot = 0;
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
@@ -247,15 +252,15 @@ __device__ __forceinline__ int mx_compact_experts(
             }
         }
         n_act += (int)wtot;
-        __syncthreads();
+        lds_barrier();
     }
     return min(n_act, kMxMaxAct);
 }
 
 /* ====================================================== 1. moe_mxfp4_up_relu2_fp8 */
 
-template <int MAXM, int MAXK, class CH>
-__global__ __launch_bounds__(128, (MAXM * MAXK) <= 6144 ? 4 : 3)
+template <int MAXM, int MAXK, int MIN_WGB, bool PACKED_E4M3, class CH>
+__global__ __launch_bounds__(128, MIN_WGB)
 void moe_mxfp4_up_relu2_fp8_kernel(
     const uint16_t* __restrict__ x,
     const void*     __restrict__ w0,
@@ -270,7 +275,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
 {
     if constexpr (CH::on) r4d_chain_wait();
 
-    __shared__ __align__(16) uint32_t s_ah[MAXM][MAXK / 2]; /* exact E4M3 codes as half2 */
+    __shared__ __align__(16) uint32_t s_ah[MAXM][PACKED_E4M3 ? (MAXK / 4) : (MAXK / 2)];
     __shared__               float    s_as[MAXM][MAXK / 32];
     __shared__               int16_t  s_exp[kMxMaxAct];
     __shared__               int16_t  s_r0[kMxMaxAct];
@@ -298,15 +303,17 @@ void moe_mxfp4_up_relu2_fp8_kernel(
         const float v2 = bf16_to_f32((uint16_t)xu.y);
         const float v3 = bf16_to_f32((uint16_t)(xu.y >> 16));
         float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 1));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 2));
-        mx = fmaxf(mx, mx_xor_lane_f(mx, 4));
+        mx = r4d_xor_max<8>(mx);
         const float sc  = (mx > 0.0f) ? mx_ue8m0_ceil(mx * (1.0f / 448.0f)) : 1.0f;
         const float inv = 1.0f / sc;
         if (sub8 == 0) s_as[row][g] = sc;
         const uint32_t pk = mx_code4(v0, v1, v2, v3, inv);
-        *(uint2*)(&s_ah[row][c0 >> 1]) = make_uint2(mx_fp8_pair_h2<false>(pk),
-                                                    mx_fp8_pair_h2<true>(pk));
+        if constexpr (PACKED_E4M3) {
+            s_ah[row][c0 >> 2] = pk;
+        } else {
+            *(uint2*)(&s_ah[row][c0 >> 1]) = make_uint2(mx_fp8_pair_h2<false>(pk),
+                                                        mx_fp8_pair_h2<true>(pk));
+        }
     }
 
     /* Phase A2: Compact active experts from eoff (also synchronizes s_ah/s_as). */
@@ -340,20 +347,30 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                 for (int g = sub4; g < n_grp; g += 4) {
                     const uint4 w4 = *(const uint4*)(wbase + g * 16);
                     const float ws = mx_e8m0_f32(sbase[g]);
-                    const uint4* const ap = (const uint4*)(&s_ah[tok0][g * 16]);
-                    float gs = mx_dot8_h2(w4.x, ap[0], 0.0f);
-                    gs = mx_dot8_h2(w4.y, ap[1], gs);
-                    gs = mx_dot8_h2(w4.z, ap[2], gs);
-                    gs = mx_dot8_h2(w4.w, ap[3], gs);
+                    float gs;
+                    if constexpr (PACKED_E4M3) {
+                        const uint4 a_lo = *(const uint4*)(&s_ah[tok0][g * 8]);
+                        const uint4 a_hi = *(const uint4*)(&s_ah[tok0][g * 8 + 4]);
+                        gs = mx_dot8_e4m3_1(w4.x, a_lo.x, a_lo.y, 0.0f);
+                        gs = mx_dot8_e4m3_1(w4.y, a_lo.z, a_lo.w, gs);
+                        gs = mx_dot8_e4m3_1(w4.z, a_hi.x, a_hi.y, gs);
+                        gs = mx_dot8_e4m3_1(w4.w, a_hi.z, a_hi.w, gs);
+                    } else {
+                        const uint4* const ap = (const uint4*)(&s_ah[tok0][g * 16]);
+                        gs = mx_dot8_h2(w4.x, ap[0], 0.0f);
+                        gs = mx_dot8_h2(w4.y, ap[1], gs);
+                        gs = mx_dot8_h2(w4.z, ap[2], gs);
+                        gs = mx_dot8_h2(w4.w, ap[3], gs);
+                    }
                     acc0 = fmaf(gs, ws * s_as[tok0][g], acc0);
                 }
-                acc0 += mx_xor_lane_f(acc0, 1);
-                acc0 += mx_xor_lane_f(acc0, 2);
+                acc0 = r4d_dpp_xor_add<0x161>(acc0);
+                acc0 = r4d_dpp_xor_add<0x162>(acc0);
                 if (sub4 == 0) {
                     s_blk[0][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc0), m.limit, m.inv_lim, m.round_clamp));
                 }
-                __syncthreads();
+                lds_barrier();
                 if (wave == 0) {
                     const float fv = s_blk[0][lane];
                     const float mx = mx_wave_max_f(fabsf(fv));
@@ -362,7 +379,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     q_out[(long)rs * m.qr + n0 + lane] = mx_code1(fv, inv);
                     if (lane == 0) s_out[(long)rs * m.sr + cblk] = sc;
                 }
-                __syncthreads();
+                lds_barrier();
             } else {
                 const int tok0 = mx_vload_i32(&sorted[rs]) / m.topk;
                 const int tok1 = mx_vload_i32(&sorted[rs + 1]) / m.topk;
@@ -370,27 +387,38 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                 for (int g = sub4; g < n_grp; g += 4) {
                     const uint4 w4 = *(const uint4*)(wbase + g * 16);
                     const float ws = mx_e8m0_f32(sbase[g]);
-                    const uint4* const ap0 = (const uint4*)(&s_ah[tok0][g * 16]);
-                    const uint4* const ap1 = (const uint4*)(&s_ah[tok1][g * 16]);
                     float g0 = 0.0f, g1 = 0.0f;
-                    mx_dot8_h2_2(w4.x, ap0[0], ap1[0], g0, g1);
-                    mx_dot8_h2_2(w4.y, ap0[1], ap1[1], g0, g1);
-                    mx_dot8_h2_2(w4.z, ap0[2], ap1[2], g0, g1);
-                    mx_dot8_h2_2(w4.w, ap0[3], ap1[3], g0, g1);
+                    if constexpr (PACKED_E4M3) {
+                        const uint4 a0_lo = *(const uint4*)(&s_ah[tok0][g * 8]);
+                        const uint4 a0_hi = *(const uint4*)(&s_ah[tok0][g * 8 + 4]);
+                        const uint4 a1_lo = *(const uint4*)(&s_ah[tok1][g * 8]);
+                        const uint4 a1_hi = *(const uint4*)(&s_ah[tok1][g * 8 + 4]);
+                        mx_dot8_e4m3_2(w4.x, a0_lo.x, a0_lo.y, a1_lo.x, a1_lo.y, g0, g1);
+                        mx_dot8_e4m3_2(w4.y, a0_lo.z, a0_lo.w, a1_lo.z, a1_lo.w, g0, g1);
+                        mx_dot8_e4m3_2(w4.z, a0_hi.x, a0_hi.y, a1_hi.x, a1_hi.y, g0, g1);
+                        mx_dot8_e4m3_2(w4.w, a0_hi.z, a0_hi.w, a1_hi.z, a1_hi.w, g0, g1);
+                    } else {
+                        const uint4* const ap0 = (const uint4*)(&s_ah[tok0][g * 16]);
+                        const uint4* const ap1 = (const uint4*)(&s_ah[tok1][g * 16]);
+                        mx_dot8_h2_2(w4.x, ap0[0], ap1[0], g0, g1);
+                        mx_dot8_h2_2(w4.y, ap0[1], ap1[1], g0, g1);
+                        mx_dot8_h2_2(w4.z, ap0[2], ap1[2], g0, g1);
+                        mx_dot8_h2_2(w4.w, ap0[3], ap1[3], g0, g1);
+                    }
                     acc0 = fmaf(g0, ws * s_as[tok0][g], acc0);
                     acc1 = fmaf(g1, ws * s_as[tok1][g], acc1);
                 }
-                acc0 += mx_xor_lane_f(acc0, 1);
-                acc0 += mx_xor_lane_f(acc0, 2);
-                acc1 += mx_xor_lane_f(acc1, 1);
-                acc1 += mx_xor_lane_f(acc1, 2);
+                acc0 = r4d_dpp_xor_add<0x161>(acc0);
+                acc0 = r4d_dpp_xor_add<0x162>(acc0);
+                acc1 = r4d_dpp_xor_add<0x161>(acc1);
+                acc1 = r4d_dpp_xor_add<0x162>(acc1);
                 if (sub4 == 0) {
                     s_blk[0][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc0), m.limit, m.inv_lim, m.round_clamp));
                     s_blk[1][col_local] = mx_rnd_bf16(
                         mx_relu2c(mx_rnd_bf16(acc1), m.limit, m.inv_lim, m.round_clamp));
                 }
-                __syncthreads();
+                lds_barrier();
                 if (wave < 2) {
                     const float fv = s_blk[wave][lane];
                     const float mx = mx_wave_max_f(fabsf(fv));
@@ -399,7 +427,7 @@ void moe_mxfp4_up_relu2_fp8_kernel(
                     q_out[(long)(rs + wave) * m.qr + n0 + lane] = mx_code1(fv, inv);
                     if (lane == 0) s_out[(long)(rs + wave) * m.sr + cblk] = sc;
                 }
-                __syncthreads();
+                lds_barrier();
             }
         }
     }
@@ -459,15 +487,22 @@ void moe_mxfp4_down_decode_kernel(
                 const float*   const srow = as + (long)rs * m.sr;
                 float acc0 = 0.0f;
                 for (int g = lane; g < n_grp; g += 32) {
-                    const uint4 w4   = *(const uint4*)(wbase + g * 16);
-                    const float ws   = mx_e8m0_f32(sbase[g]);
+                    const float sa   = srow[g];
                     const uint4 a_lo = *(const uint4*)(arow + g * 32);
                     const uint4 a_hi = *(const uint4*)(arow + g * 32 + 16);
-                    float gs = mx_dot8_e4m3_1(w4.x, a_lo.x, a_lo.y, 0.0f);
-                    gs = mx_dot8_e4m3_1(w4.y, a_lo.z, a_lo.w, gs);
-                    gs = mx_dot8_e4m3_1(w4.z, a_hi.x, a_hi.y, gs);
-                    gs = mx_dot8_e4m3_1(w4.w, a_hi.z, a_hi.w, gs);
-                    acc0 = fmaf(gs, ws * srow[g], acc0);
+                    const uint32_t nz = (sa != 0.0f)
+                        ? ((a_lo.x | a_lo.y | a_lo.z | a_lo.w |
+                            a_hi.x | a_hi.y | a_hi.z | a_hi.w) & 0x7F7F7F7Fu)
+                        : 0u;
+                    if (!m.zero_skip || nz != 0u) {
+                        const uint4 w4 = *(const uint4*)(wbase + g * 16);
+                        const float ws = mx_e8m0_f32(sbase[g]);
+                        float gs = mx_dot8_e4m3_1(w4.x, a_lo.x, a_lo.y, 0.0f);
+                        gs = mx_dot8_e4m3_1(w4.y, a_lo.z, a_lo.w, gs);
+                        gs = mx_dot8_e4m3_1(w4.z, a_hi.x, a_hi.y, gs);
+                        gs = mx_dot8_e4m3_1(w4.w, a_hi.z, a_hi.w, gs);
+                        acc0 = fmaf(gs, ws * sa, acc0);
+                    }
                 }
                 acc0 = mx_wave_sum_f(acc0);
                 if (lane == 0) y[(long)rs * m.xr + col] = mx_rne_bf16(acc0);
@@ -478,31 +513,31 @@ void moe_mxfp4_down_decode_kernel(
                 const float*   const srow1 = as + (long)(rs + 1) * m.sr;
                 float acc0 = 0.0f, acc1 = 0.0f;
                 for (int g = lane; g < n_grp; g += 32) {
-                    const uint4 w4 = *(const uint4*)(wbase + g * 16);
-                    const float ws = mx_e8m0_f32(sbase[g]);
-                    float g0 = 0.0f, g1 = 0.0f;
-                    {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 0);
-                        const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 0);
-                        mx_dot8_e4m3_2(w4.x, p0.x, p0.y, p1.x, p1.y, g0, g1);
+                    const float sa0   = srow0[g];
+                    const float sa1   = srow1[g];
+                    const uint4 a0_lo = *(const uint4*)(arow0 + g * 32);
+                    const uint4 a0_hi = *(const uint4*)(arow0 + g * 32 + 16);
+                    const uint4 a1_lo = *(const uint4*)(arow1 + g * 32);
+                    const uint4 a1_hi = *(const uint4*)(arow1 + g * 32 + 16);
+                    const uint32_t nz0 = (sa0 != 0.0f)
+                        ? ((a0_lo.x | a0_lo.y | a0_lo.z | a0_lo.w |
+                            a0_hi.x | a0_hi.y | a0_hi.z | a0_hi.w) & 0x7F7F7F7Fu)
+                        : 0u;
+                    const uint32_t nz1 = (sa1 != 0.0f)
+                        ? ((a1_lo.x | a1_lo.y | a1_lo.z | a1_lo.w |
+                            a1_hi.x | a1_hi.y | a1_hi.z | a1_hi.w) & 0x7F7F7F7Fu)
+                        : 0u;
+                    if (!m.zero_skip || (nz0 | nz1) != 0u) {
+                        const uint4 w4 = *(const uint4*)(wbase + g * 16);
+                        const float ws = mx_e8m0_f32(sbase[g]);
+                        float g0 = 0.0f, g1 = 0.0f;
+                        mx_dot8_e4m3_2(w4.x, a0_lo.x, a0_lo.y, a1_lo.x, a1_lo.y, g0, g1);
+                        mx_dot8_e4m3_2(w4.y, a0_lo.z, a0_lo.w, a1_lo.z, a1_lo.w, g0, g1);
+                        mx_dot8_e4m3_2(w4.z, a0_hi.x, a0_hi.y, a1_hi.x, a1_hi.y, g0, g1);
+                        mx_dot8_e4m3_2(w4.w, a0_hi.z, a0_hi.w, a1_hi.z, a1_hi.w, g0, g1);
+                        if (!m.zero_skip || nz0) acc0 = fmaf(g0, ws * sa0, acc0);
+                        if (!m.zero_skip || nz1) acc1 = fmaf(g1, ws * sa1, acc1);
                     }
-                    {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 8);
-                        const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 8);
-                        mx_dot8_e4m3_2(w4.y, p0.x, p0.y, p1.x, p1.y, g0, g1);
-                    }
-                    {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 16);
-                        const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 16);
-                        mx_dot8_e4m3_2(w4.z, p0.x, p0.y, p1.x, p1.y, g0, g1);
-                    }
-                    {
-                        const uint2 p0 = *(const uint2*)(arow0 + g * 32 + 24);
-                        const uint2 p1 = *(const uint2*)(arow1 + g * 32 + 24);
-                        mx_dot8_e4m3_2(w4.w, p0.x, p0.y, p1.x, p1.y, g0, g1);
-                    }
-                    acc0 = fmaf(g0, ws * srow0[g], acc0);
-                    acc1 = fmaf(g1, ws * srow1[g], acc1);
                 }
                 acc0 = mx_wave_sum_f(acc0);
                 acc1 = mx_wave_sum_f(acc1);
@@ -565,7 +600,7 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
     const long M_x = (long)tx->shape[0];
     const long M   = std::min<long>(M_x, (long)r4d_geti_or(a, "M", M_x));
     const long T   = M * tk;
-    if (M < 1 || M > kMxMaxM || T > kMxMaxAct) return R4D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > kMxMaxM || T > kMxMaxSlots) return R4D_NO(RAD_E_SHAPE);
     if (tsor->rank != 1 || tsor->stride[0] != 1 || (long)tsor->shape[0] < T ||
         toff->rank != 1 || toff->stride[0] != 1 || (long)toff->shape[0] < ne + 1)
         return R4D_NO(RAD_E_SHAPE);
@@ -592,6 +627,11 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
     m.K       = (int)K;
     m.experts = (int)ne;
     m.topk    = (int)tk;
+    static const int zskip = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MXFP4_ZSKIP");
+        return !(e && e[0] == '0' && !e[1]) ? 1 : 0;
+    }();
+    m.zero_skip = zskip;
     m.limit   = limit;
     m.inv_lim = (limit == 16.0f || limit == 8.0f || limit == 32.0f || limit == 4.0f)
                     ? (1.0f / limit) : 0.0f;
@@ -599,56 +639,33 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     const hipStream_t st = (hipStream_t)s;
-    if (M <= 5 && K <= 768) {
-        return ch
-            ? R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<5, 768, r4dchain>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m)
-            : R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<5, 768, R4dUnchained>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);
-    }
+#define MX_UP_EMIT(MM_, MK_, WGB_, PK_, MAXG_)                                                     \
+    do {                                                                                           \
+        const int gw_ = mx_pick_wgs(M, (MAXG_));                                                   \
+        if (mx_chain_ok(ch, gw_))                                                                  \
+            return R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<MM_, MK_, WGB_, PK_, r4dchain>),    \
+                            dim3((unsigned)gw_), dim3(128), 0,                                     \
+                            (const uint16_t*)tx->data, w[0]->data, sc[0]->data,                    \
+                            (const int32_t*)tsor->data, (const int32_t*)toff->data,                \
+                            w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);     \
+        return R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<MM_, MK_, WGB_, PK_, R4dUnchained>),    \
+                        dim3((unsigned)gw_), dim3(128), 0,                                         \
+                        (const uint16_t*)tx->data, w[0]->data, sc[0]->data,                        \
+                        (const int32_t*)tsor->data, (const int32_t*)toff->data,                    \
+                        w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);         \
+    } while (0)
+
     if (K <= 768) {
-        return ch
-            ? R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<8, 768, r4dchain>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m)
-            : R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<8, 768, R4dUnchained>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);
+        if (M <= 5)  MX_UP_EMIT(5,  768, 4, false, kMxPersistent4);
+        if (M <= 8)  MX_UP_EMIT(8,  768, 4, false, kMxPersistent4);
+        if (M <= 16) MX_UP_EMIT(16, 768, 2, false, kMxPersistent2);
+        MX_UP_EMIT(32, 768, 2, true, kMxPersistent2);
     }
-    if (M <= 4) {
-        return ch
-            ? R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<4, kMxMaxKUp, r4dchain>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m)
-            : R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<4, kMxMaxKUp, R4dUnchained>),
-                       dim3(kMxPersistent4), dim3(128), 0,
-                       (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                       (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                       w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);
-    }
-    return ch
-        ? R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<8, kMxMaxKUp, r4dchain>),
-                   dim3(kMxPersistent8), dim3(128), 0,
-                   (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                   (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                   w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m)
-        : R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<8, kMxMaxKUp, R4dUnchained>),
-                   dim3(kMxPersistent8), dim3(128), 0,
-                   (const uint16_t*)tx->data, w[0]->data, sc[0]->data,
-                   (const int32_t*)tsor->data, (const int32_t*)toff->data,
-                   w[1]->data, sc[1]->data, (uint8_t*)tq->data, (float*)ts->data, m);
+    if (M <= 4)  MX_UP_EMIT(4,  kMxMaxKUp, 4, false, kMxPersistent4);
+    if (M <= 8)  MX_UP_EMIT(8,  kMxMaxKUp, 3, false, kMxPersistent3);
+    if (M <= 16) MX_UP_EMIT(16, kMxMaxKUp, 3, true,  kMxPersistent3);
+    return R4D_NO(RAD_E_SHAPE);
+#undef MX_UP_EMIT
 }
 
 extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s) {
@@ -679,7 +696,7 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
     const long T_y = (long)ty->shape[0];
     const long M_p = (long)r4d_geti_or(a, "M", T_y / tk);
     const long T   = std::min<long>(T_y, M_p * tk);
-    if (T < 1 || T > kMxMaxAct) return R4D_NO(RAD_E_SHAPE);
+    if (T < 1 || T > kMxMaxSlots) return R4D_NO(RAD_E_SHAPE);
     if (taq->rank != 2 || taq->stride[1] != 1 || (long)taq->shape[0] < T || (long)taq->shape[1] < K ||
         ((uintptr_t)taq->data & 15u) || (taq->stride[0] & 15) ||
         tas->rank != 2 || tas->stride[1] != 1 || (long)tas->shape[0] < T || (long)tas->shape[1] < K / 32 ||
@@ -706,18 +723,24 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
     m.K       = (int)K;
     m.experts = (int)ne;
     m.topk    = (int)tk;
+    static const int zskip = [] {
+        const char* e = std::getenv("RADIANCE_NEMO_MXFP4_ZSKIP");
+        return !(e && e[0] == '0' && !e[1]) ? 1 : 0;
+    }();
+    m.zero_skip = zskip;
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const int gw = mx_pick_wgs(m.M, kMxPersistent4);
     const hipStream_t st = (hipStream_t)s;
-    return ch
+    return mx_chain_ok(ch, gw)
         ? R4D_EMIT(st, (moe_mxfp4_down_decode_kernel<r4dchain>),
-                   dim3(kMxPersistent4), dim3(128), 0,
+                   dim3((unsigned)gw), dim3(128), 0,
                    (const uint8_t*)taq->data, (const float*)tas->data,
                    w[0]->data, sc[0]->data,
                    (const int32_t*)tsor->data, (const int32_t*)toff->data,
                    w[1]->data, sc[1]->data, (uint16_t*)ty->data, m)
         : R4D_EMIT(st, (moe_mxfp4_down_decode_kernel<R4dUnchained>),
-                   dim3(kMxPersistent4), dim3(128), 0,
+                   dim3((unsigned)gw), dim3(128), 0,
                    (const uint8_t*)taq->data, (const float*)tas->data,
                    w[0]->data, sc[0]->data,
                    (const int32_t*)tsor->data, (const int32_t*)toff->data,

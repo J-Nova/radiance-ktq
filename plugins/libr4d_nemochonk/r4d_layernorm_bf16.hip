@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_layernorm_bf16.hip -- Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
+/* r4d_layernorm_bf16.hip: Chained RDNA 4 LayerNorm (dtype=bf16, M <= 64) for NemoChonk SDSA
  * indexer norms (`q_input_norm`, `k_norm`, n=128) and general short-batch LayerNorm.
  *
- * Eliminates all 18+ unchained libgeneric layernorm_bf16 launches per decode/verify/MTP step.
- * Fast path for n == 128 uses 1 wave32 per row (4 elems/lane), zero LDS, zero barriers.
- * Exact stock ABI 51 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
+ * Replaces unchained libgeneric layernorm_bf16 launches on decode, verify, and MTP steps.
+ * The n == 128 fast path uses one wave32 per row (4 elements/lane) with zero LDS and zero barriers.
+ * Matches the stock ABI 52 `layernorm` schema (biased variance, optional bias `b`, f32 accumulation).
  */
 
 #include <hip/hip_runtime.h>
@@ -32,16 +32,12 @@ __device__ __forceinline__ float ldw_any(const void* p, uint32_t i) {
     if constexpr (WF32) return ((const float*)p)[i];
     return bf16_to_f32(((const uint16_t*)p)[i]);
 }
-__device__ __forceinline__ float xor_lane_f(float v, int mask) {
-    const int l = (int)(threadIdx.x & 31u);
-    return __int_as_float(__builtin_amdgcn_ds_bpermute((l ^ mask) << 2, __float_as_int(v)));
-}
 __device__ __forceinline__ float wave_sum_f(float v) {
-    v += xor_lane_f(v, 1);
-    v += xor_lane_f(v, 2);
-    v += xor_lane_f(v, 4);
-    v += xor_lane_f(v, 8);
-    v += xor_lane_f(v, 16);
+    v = r4d_dpp_xor_add<0x161>(v);
+    v = r4d_dpp_xor_add<0x162>(v);
+    v = r4d_dpp_xor_add<0x164>(v);
+    v = r4d_dpp_xor_add<0x168>(v);
+    v += swap16(v);
     return v;
 }
 
@@ -125,7 +121,7 @@ void layernorm_gen_kernel(
     for (uint32_t i = tid; i < n; i += kLnThr) s += read_x(i);
     s = wave_sum_f(s);
     if (lane == 0) lds[wave] = s;
-    __syncthreads();
+    lds_barrier();
     float tot = 0.0f;
 #pragma unroll
     for (uint32_t q = 0; q < kLnThr / 32; ++q) tot += lds[q];
@@ -138,7 +134,7 @@ void layernorm_gen_kernel(
     }
     v = wave_sum_f(v);
     if (lane == 0) lds[wave] = v;
-    __syncthreads();
+    lds_barrier();
     float vtot = 0.0f;
 #pragma unroll
     for (uint32_t q = 0; q < kLnThr / 32; ++q) vtot += lds[q];
@@ -170,27 +166,12 @@ extern "C" int r4d_rad_nemo_layernorm_bf16(const RadArgs* a, RadStream s) {
 
     const long n = (long)r4d_geti_or(a, "n", (tx->rank >= 1) ? (long)tx->shape[tx->rank - 1] : 0);
     if (n <= 0) return R4D_NO(RAD_E_SHAPE);
-    long M_x = 1, x_ld = n;
-    if (tx->rank == 1) {
-        if (tx->stride[0] != 1 || (long)tx->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (tx->rank == 2) {
-        if (tx->stride[1] != 1 || (long)tx->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_x = (long)tx->shape[0];
-        x_ld = (long)tx->stride[0];
-    } else {
+    long long M_x = 0, M_y = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &M_x);
+    const long long y_ld = r4d_rows_pitch_ge(ty, n, &M_y);
+    if (x_ld < n || y_ld < n || x_ld > 0xffffffffLL || y_ld > 0xffffffffLL || M_x < 1 || M_y < 1)
         return R4D_NO(RAD_E_SHAPE);
-    }
-    long M_y = 1, y_ld = n;
-    if (ty->rank == 1) {
-        if (ty->stride[0] != 1 || (long)ty->shape[0] < n) return R4D_NO(RAD_E_SHAPE);
-    } else if (ty->rank == 2) {
-        if (ty->stride[1] != 1 || (long)ty->shape[1] < n) return R4D_NO(RAD_E_SHAPE);
-        M_y = (long)ty->shape[0];
-        y_ld = (long)ty->stride[0];
-    } else {
-        return R4D_NO(RAD_E_SHAPE);
-    }
-    const long M = std::min<long>(M_x, (long)r4d_geti_or(a, "M", M_x));
+    const long M = std::min<long>((long)M_x, (long)r4d_geti_or(a, "M", M_x));
     if (M < 1 || M > 64 || M_y < M || r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
         return R4D_NO(RAD_E_SHAPE);
 

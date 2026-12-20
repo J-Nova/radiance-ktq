@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# libr4d_qwen4_prefill -- RDNA4 (gfx12xx) Qwen4 prefill accelerator kernels (ABI 51).
+# libr4d_qwen4_prefill -- RDNA4 (gfx12xx) Qwen4 prefill accelerator kernels (ABI 52).
 set(R4D_BUILD_HIP OFF)
 set(R4D_GPU_TARGETS "")
 
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.24)
   project(libr4d_qwen4_prefill LANGUAGES CXX)
-  find_package(radiance 51 REQUIRED)
+  find_package(radiance 52 REQUIRED)
   rad_plugin_defaults()
 
   option(KTQ_BUILD_TESTS "Build host and device unit tests" ON)
@@ -48,7 +48,9 @@ if(KTQ_BUILD_TESTS)
     r4d_rows.cpp
     r4d_shapes.cpp
   )
-  target_include_directories(libr4d_qwen4_prefill_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_qwen4_prefill_host_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
   if(TARGET ktq_test_headers)
     target_link_libraries(libr4d_qwen4_prefill_host_test PRIVATE ktq_test_headers)
   else()
@@ -68,7 +70,9 @@ if(KTQ_BUILD_TESTS)
     r4d_shapes.cpp
   )
   set_target_properties(libr4d_qwen4_prefill_schema_probe PROPERTIES PREFIX "")
-  target_include_directories(libr4d_qwen4_prefill_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(libr4d_qwen4_prefill_schema_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
   target_link_libraries(libr4d_qwen4_prefill_schema_probe PRIVATE radiance::abi)
   if(R4D_Q4PF_LIBM)
     target_link_libraries(libr4d_qwen4_prefill_schema_probe PRIVATE ${R4D_Q4PF_LIBM})
@@ -84,7 +88,7 @@ if(R4D_BUILD_HIP)
     SOURCES     r4d_rows.cpp r4d_shapes.cpp
     HIP_SOURCES ${R4D_SRC}
     GPU_TARGETS ${R4D_GPU_TARGETS}
-    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR}
+    INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d
   )
   set_target_properties(libr4d_qwen4_prefill PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
   if(NOT COMMAND ktq_add_binary_ident AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../cmake/KtqOotHelpers.cmake")
@@ -99,7 +103,9 @@ if(R4D_BUILD_HIP)
 
   if(KTQ_BUILD_TESTS)
     add_executable(libr4d_qwen4_prefill_claim_test tests/libr4d_qwen4_prefill_claim_test.cpp)
-    target_include_directories(libr4d_qwen4_prefill_claim_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_qwen4_prefill_claim_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_qwen4_prefill_claim_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()
@@ -113,7 +119,9 @@ if(R4D_BUILD_HIP)
 
     add_executable(libr4d_qwen4_prefill_gpu_test tests/libr4d_qwen4_prefill_gpu_test.hip)
     set_source_files_properties(tests/libr4d_qwen4_prefill_gpu_test.hip PROPERTIES LANGUAGE HIP)
-    target_include_directories(libr4d_qwen4_prefill_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(libr4d_qwen4_prefill_gpu_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../common/r4d)
     if(TARGET ktq_test_headers)
       target_link_libraries(libr4d_qwen4_prefill_gpu_test PRIVATE ktq_test_headers ${CMAKE_DL_LIBS})
     else()

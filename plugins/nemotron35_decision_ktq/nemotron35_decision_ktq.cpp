@@ -3,14 +3,14 @@
 //
 // nemotron35_decision_ktq.cpp -- Nemotron-3.5-Decision-8B (ministral3) KTQ plugin.
 //
-// Serves nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 (NemotronForDecision, model_type=ministral3,
-// is_causal=false) out-of-tree on unmodified stock Radiance (TP1, zero KV cache):
+// Serves Nemotron-3.5-Decision-8B (NemotronForDecision, model_type=ministral3,
+// is_causal=false) out of tree on stock Radiance (TP1, zero KV cache):
 //   - Shares the 34-layer bidirectional Ministral-3 KTQ backbone (rad_block_ministral3_ktq.h)
 //     with nemotron35_embed_ktq.
-//   - Gathers requested readout rows (e.g. the trailing <SPECIAL_100> mask token at id 100, or
+//   - Gathers requested readout rows (the trailing <SPECIAL_100> token at id 100, or
 //     full-sequence rows under --kld) into b_hout and projects through lm_head (output.weight,
 //     BF16 or ktqi) to F32 logits (rad_declare_logits).
-//   - Rejects decode and chunked-prefill steps so bidirectional attention is never silently broken.
+//   - Rejects decode and chunked-prefill steps to preserve bidirectional attention.
 #include "rad_block_ministral3_ktq.h"
 
 #include <cmath>
@@ -161,15 +161,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, "nemotron35_decision_ktq: out_ids required when n_out > 0");
         return;
     }
-    for (int64_t s = 0; s < S; ++s) {
-        const int32_t start = batch->cu_seqlens[s];
-        const int32_t end = batch->cu_seqlens[s + 1];
-        if (start < 0 || end <= start || end > T || batch->positions[start] != 0) {
-            rad_step_fail(c,
-                          "nemotron35_decision_ktq: every sequence must start at position 0 "
-                          "(set no-prefix-cache: true and max-num-batched-tokens >= prompt length)");
-            return;
-        }
+    /* batch->cu_seqlens and batch->positions are GPU device pointers (rad_runtime.h);
+     * check only host-readable fields: max_ctx_len == 0 (all sequences start at pos 0)
+     * and host mirror positions_h[0] == 0 when supplied. */
+    if (batch->max_ctx_len != 0 || (batch->positions_h && batch->positions_h[0] != 0)) {
+        rad_step_fail(c,
+                      "nemotron35_decision_ktq: every sequence must start at position 0 "
+                      "(set no-prefix-cache: true and max-num-batched-tokens >= prompt length)");
+        return;
     }
 
     const auto pos = praw(batch->positions, RAD_I32, T),

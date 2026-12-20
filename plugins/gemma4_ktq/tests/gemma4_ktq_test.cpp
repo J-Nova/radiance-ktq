@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 /* gemma4_ktq_test.cpp -- the declared graph of the gemma4_ktq architecture plugin, with the fakes of
- * tests/arch_fakes.h (no GPU, no model file): an KTQ container's trunk linears become ktqi_dense ops,
+ * tests/arch_fakes.h (no GPU, no model file): a KTQ container's trunk linears become ktqi_dense ops,
  * the residual junctions write the bf16 norm row they read, at tensor parallelism 2 and 4 each rank declares its
  * share (a KV head shared by some ranks replicates its head's row span), a step
  * issues them, and two engines in one process keep
@@ -22,7 +22,7 @@ static std::vector<V3Weight> g_v3;
 
 /* A vocabulary table's form, answered for token_embd.weight (g_tok) and for the E-series' ple_token_embd.weight
  * (g_ple): 0 the fakes' bf16; B > 0 tq, B-bit codes with a bf16 scale per 128 columns and a 2^B table under fwht128
- * (a B past 8 is a u9 plane, which embed_tq does not take); -m an ktqi trellis at rate m over [rows, cols], stacked
+ * (a B past 8 is a u9 plane, which embed_tq does not take); -m a ktqi trellis at rate m over [rows, cols], stacked
  * when asked. */
 static int     g_tok = 0, g_tok_stacked = 0, g_ple = 0;
 static int64_t g_tok_rows = 262144, g_tok_cols = 5376, g_ple_rows = 262144, g_ple_cols = 42 * 256;
@@ -155,7 +155,7 @@ std::string param_s(const RecOp& op, const char* key) {
 }
 
 void test_container_declares_ktqi_ops() {
-    printf("[TEST] every trunk linear of an KTQ container is an ktqi_dense op, fed by the junctions...\n");
+    printf("[TEST] every trunk linear of a KTQ container is a ktqi_dense op, fed by the junctions...\n");
     fill_container(0, 12, 40);   /* K2.5 */
     RadBuilder b;
     RadModelMeta meta = base_meta();
@@ -166,7 +166,7 @@ void test_container_declares_ktqi_ops() {
     assert(count_op(b, "ktqi_dense") == 70);
     assert(count_op(b, "gemm_nt") == 0);
     assert(count_op(b, "ktq_dense") == 0);
-    /* nothing quantises an activation for an ktq linear: they read bf16. KTQ layer 0 skips the
+    /* nothing quantises an activation for a ktq linear: they read bf16. KTQ layer 0 skips the
      * entry junction (no prior residual; folds rmsnorm directly), leaving attention -> feed-forward
      * in 12 layers, feed-forward -> attention in 11, and j_last fusing layer 11 tail + op_final
      * (24 non-grouped rmsnorm_quant_i8 junctions total). */
@@ -200,7 +200,7 @@ void test_container_declares_ktqi_ops() {
     printf("  -> OK (70 ktqi_dense ops, record planes of the 70 container weights)\n");
 }
 
-/* Tensor parallelism 2 and 4 over an KTQ container: every trunk linear is still one ktqi_dense op a rank,
+/* Tensor parallelism 2 and 4 over a KTQ container: every trunk linear is still one ktqi_dense op a rank,
  * declared at this rank's extents (ktq_dense_op.h: the loader cuts each plane). q, k, v and the stacked ffn_gate_up
  * split their rows, attn_o and ffn_down their columns. A row split cuts the record by 16-row groups and svh with it
  * (gate_up's record and svh with their two parts) and reads suh whole; a column split cuts the record's K and suh and
@@ -297,7 +297,7 @@ void test_a_kv_head_shared_by_some_ranks_is_refused() {
     printf("  -> OK (two and four ranks declare cleanly; TP4 replicates global KV head spans)\n");
 }
 
-/* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. An KTQ linear reads
+/* The prefill overlap (two ranks, a step past two slices) issues the junctions as row slices. A KTQ linear reads
  * the bf16 norm row on every row, so each slice writes that row (the junction's out_bf16): without it the KTQ
  * linears of a tensor-parallel prefill read a stale row. The test fails if no slice is issued at all. */
 void test_overlap_slices_write_the_bf16_row() {
@@ -331,7 +331,7 @@ void test_overlap_slices_write_the_bf16_row() {
 }
 
 /* Gemma 4 12B's geometry (hidden 3840, ffn 15360, 16 q heads, 8 sliding KV heads of 256, one global KV head of 512).
- * At one rank every trunk linear is an ktqi_dense op at its container's extents. At two and four ranks each rank
+ * At one rank every trunk linear is a ktqi_dense op at its container's extents. At two and four ranks each rank
  * holds the one global KV head whole: its k weight serves whole on every rank (no row share), and the other linears
  * split as at 31B. */
 void test_the_12b_s_one_global_kv_head_serves_whole_on_every_rank() {
@@ -552,7 +552,7 @@ int issued_at(const RadCtx& c, rad_op h) {
     return -1;
 }
 
-/* A quantised token table (tq at 4 and 5 bits, an ktqi trellis at rate 4) on Gemma 4 12B's geometry. Every rank
+/* A quantised token table (tq at 4 and 5 bits, a ktqi trellis at rate 4) on Gemma 4 12B's geometry. Every rank
  * gathers it whole (n_vocab 262144, every plane unsharded), and each plane is read by that gather alone: the placement
  * finds a table by its readers in each rank's program and stops the start where a rank reads none (tp 2 with no draft
  * head). Rank 0 scales the rows by sqrt(n_embd) rounded to bf16, 62.0 at 3840: a fill of one row and a
@@ -712,7 +712,7 @@ void test_the_assistant_head_embeds_through_a_quantised_table() {
     printf("  -> OK (bf16, tq and ktqi at tp 1 and 2: the head's gather at its rows, scaled, no all-reduce)\n");
 }
 
-/* Token tables the gathers do not serve are refused at declare, each by name: an ktqi table that is stacked or not
+/* Token tables the gathers do not serve are refused at declare, each by name: a ktqi table that is stacked or not
  * [n_vocab, n_embd], tq codes wider than 8 bits, and a quantised table under a DFlash drafter, which embeds through
  * the bf16 table. The same container with a bf16 table, or without the drafter, declares. */
 void test_token_tables_the_gathers_do_not_serve_are_refused() {
@@ -788,7 +788,7 @@ void fill_e4b(int m) {
     }
 }
 
-/* Gemma 4 E4B at one rank: every container weight is an ktqi_dense op, a KV-shared layer declares no k or v
+/* Gemma 4 E4B at one rank: every container weight is a ktqi_dense op, a KV-shared layer declares no k or v
  * and binds no cache, and its attention reads the last earlier layer of its class that keeps one (sliding 22,
  * global 23). The per-layer branch (each layer's gate and projection, the model projection) stays bf16 gemm_nt.
  * A prefill and a decode step issue every ktqi op and lint clean. */
@@ -894,7 +894,7 @@ void test_the_e4b_declares_at_two_ranks_and_is_refused_at_four() {
 }
 
 /* E4B's per-layer table (262144 x 42 * 256 = 10752 wide), quantised as the token table may be (tq at 4, 5 and 8 bits,
- * an ktqi trellis at rate 4). Every rank gathers whole rows (every plane unsharded and read by the gather alone, so
+ * a ktqi trellis at rate 4). Every rank gathers whole rows (every plane unsharded and read by the gather alone, so
  * the placement finds the table on each rank), the rows are scaled by sqrt(256) = 16 with a fill and a mul, and no
  * all-reduce reads them: each rank's rows are whole already. The bf16 token table keeps its embed_lookup. A prefill
  * and a decode step issue gather, fill and mul before the first per-layer read, at tp 1 and 2, and lint clean. */
@@ -963,7 +963,7 @@ void test_a_quantised_per_layer_table_is_gathered_whole_on_every_rank_and_scaled
     printf("  -> OK (tq 4, 5 and 8 bits and ktqi K4, at tp 1 and 2, every rank, prefill and decode)\n");
 }
 
-/* The per-layer table's refusals, by name: an ktqi one that is not [n_vocab, n_layer * n_ple], and tq codes wider
+/* The per-layer table's refusals, by name: a ktqi one that is not [n_vocab, n_layer * n_ple], and tq codes wider
  * than 8 bits. */
 void test_per_layer_tables_the_gathers_do_not_serve_are_refused() {
     printf("[TEST] per-layer tables the gathers do not serve are refused...\n");
@@ -1147,7 +1147,7 @@ void fill_e2b(int m) {
     }
 }
 
-/* Gemma 4 E2B at tp 1, 2, 4 and 8: every container weight is an ktqi_dense op whose N and K are multiples of 128 on
+/* Gemma 4 E2B at tp 1, 2, 4 and 8: every container weight is a ktqi_dense op whose N and K are multiples of 128 on
  * every rank (each width of E2B is: 1536, 2048, 4096, 256, 512, 6144, 12288, and their shares). The one KV head is held
  * whole on every rank (unsharded); q, gate_up by rows and o, down by columns. A KV-shared layer declares no k or v and
  * the 15 others bind a cache each; the KV-shared layers' MLP is double-wide. A prefill and a decode step at tp 1, and a
@@ -1247,7 +1247,7 @@ constexpr int64_t kMoeWidth = 768;
 
 /* Model metadata for routed tests. `ff` and `width` set dense and expert widths (unpadded 2112/704,
  * padded 2560/768). `kv_g` sets global KV heads (2 in 26B; 4 lets 4 ranks hold one head each, since
- * an ktqi record cannot split a shared head). Non-copyable because metadata points into vectors. */
+ * a ktqi record cannot split a shared head). Non-copyable because metadata points into vectors. */
 struct MoeMeta {
     std::vector<const char*> keys, vals;
     std::string width, experts;
@@ -1629,7 +1629,7 @@ void test_moe_refusals_name_the_field_and_the_fix() {
         assert(has(err, "blk.3.ffn_gate_up_exps.5.weight") && has(err, "one rate and codebook") &&
                has(err, "layer 3"));
     }
-    {   /* an expert that is a plain bf16 weight, not an ktqi record */
+    {   /* an expert that is a plain bf16 weight, not a ktqi record */
         fill_moe_container(40, 42, 26);
         g_v3.erase(std::remove_if(g_v3.begin(), g_v3.end(),
                                   [](const V3Weight& w) { return w.name == "blk.2.ffn_down_exps.7.weight"; }),
@@ -3502,642 +3502,77 @@ void test_issue_254_moe_aq_sandwich_dng_overlap() {
     printf("  -> OK (MoE join_add_scale/norm_add_norm, dng>=256, !moe overlap, fallback, and PLE AQ/sandwich/j_last)\n");
 }
 
-/* ---- Milestone 2B: PP2xTP2 pipeline stage support (#178) */
+/* Replicated R16 KTQ assistant head at TP2: T <= head_span_rows (16) uses the span + all_gather
+ * fast path, and T > head_span_rows falls back to full op_logits into logits (not b_logits_span). */
+void test_assistant_head_r16_span_fallback() {
+    printf("[TEST] assistant head R16 KTQ span fallback past KTQI_SPAN_MAX_ROWS...\n");
+    fill_container(0, 12, 64);
+    std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+    std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+    const char* dk[] = { "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
+                         "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
+                         "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
+                         "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size", "draft.rms_norm_eps",
+                         "draft.rope_parameters.sliding_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.rope_theta",
+                         "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types" };
+    const char* dv[] = { "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
+                         "1024", "262144", "1e-06", "10000", "1000000", "0.25",
+                         "sliding_attention sliding_attention sliding_attention full_attention" };
+    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
+    RadModelMeta meta = make_meta(keys, vals);
+    g_v3.push_back({ "output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, kEmbd, 1 });
+    g_v3.push_back({ "mtp.output.weight", 64, KTQI_CB_MAD, 0, meta.n_vocab, 1024, 1 });
 
-struct PipeEnvGuard {
-    std::string key;
-    bool        had = false;
-    std::string old;
-    explicit PipeEnvGuard(const char* k) : key(k) {
-        if (const char* v = std::getenv(k)) { had = true; old = v; }
-    }
-    ~PipeEnvGuard() {
-        if (had) ::setenv(key.c_str(), old.c_str(), 1);
-        else     ::unsetenv(key.c_str());
-    }
-    void set(const char* v) { ::setenv(key.c_str(), v, 1); }
-    void unset() { ::unsetenv(key.c_str()); }
-};
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 2, 3);
+    ctx.max_seqs = 20;
+    ctx.max_out_rows = 20;
+    assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+    const auto& hd = gemma4_ktq::g_model[0].head;
+    assert(hd.op_logits_span != 0 && hd.op_logits_gather != 0 && !hd.sharded_gather &&
+           hd.head_span_rows == 16);
 
-void test_pp2xtp2_31b_dense_stage0_and_stage1() {
-    printf("[TEST] PP2xTP2 31B Dense (60 layers -> 0..29 / 30..59) at TP2, f16 and a8g128...\n");
-#if !KTQ_ENABLE_PP2XTP2
-    printf("  -> skipped (KTQ_ENABLE_PP2XTP2=OFF)\n");
-    return;
-#endif
-    PipeEnvGuard g_optin("RADIANCE_KTQ_PP2XTP2");
-    g_optin.set("1");
-    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
-    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
-    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
-    const std::string shm = radtest::tmp_path("gemma4_31b_pp.bin");
-    ::unlink(shm.c_str());
-    g_shm.set(shm.c_str());
-    g_sync.set("1");
+    /* T = 4 (<= 16): trunk + history + round pass; history and round use op_logits_span + all_gather. */
+    RadBatch tb4 = decode_batch(), hb4 = decode_batch(), rb4 = decode_batch();
+    hb4.draft_pass = -1; hb4.n_draft_out = hb4.n_tok;
+    rb4.draft_pass = 1;
+    RadCtx ct4; ct4.b = &b; ct4.rank = 0; ct4.world = 2; ct4.batch = &tb4;
+    RadCtx ch4; ch4.b = &b; ch4.rank = 0; ch4.world = 2; ch4.batch = &hb4;
+    RadCtx cr4; cr4.b = &b; cr4.rank = 0; cr4.world = 2; cr4.batch = &rb4;
+    gemma4_ktq::step(&ct4, &tb4);
+    gemma4_ktq::step(&ch4, &hb4);
+    gemma4_ktq::step(&cr4, &rb4);
+    assert(ct4.step_fail.empty() && ch4.step_fail.empty() && cr4.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct4, &ch4, &cr4 })) == 0);
+    int ag_h4 = 0, ag_r4 = 0;
+    for (const std::string& o : issued_ops(b, ch4)) ag_h4 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr4)) ag_r4 += (o == "all_gather");
+    assert(ag_h4 == 1 && ag_r4 == 1);
 
-    const int64_t k31Layers = 60;
-    for (int with_aq : { 0, 1 }) {
-        fill_container(0, (int)k31Layers, 40);
-        std::vector<std::string> akeys;
-        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
-        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        if (with_aq) {
-            for (const auto& w : g_v3) akeys.push_back("ktq.act." + w.name);
-            for (const auto& k : akeys) { keys.push_back(k.c_str()); vals.push_back("a8g128"); }
-        }
-        RadModelMeta meta = make_meta(keys, vals);
-        meta.n_layers = k31Layers;
-
-        RadBuilder b0[2], b1[2];
-        for (int rank : { 0, 1 }) {
-            g_stage.set("0/2");
-            RadBuildCtx c0 = build_ctx(rank, 2);
-            c0.max_tok = 4096;   /* would trigger trunk_overlap without PP */
-            c0.slot_base = 0;
-            assert(gemma4_ktq::declare(&b0[rank], &meta, &c0) == RAD_OK);
-
-            const auto& m0 = gemma4_ktq::g_model[rank];
-            assert(m0.pipe_cfg.pipe_active() && m0.pipe_cfg.is_first_stage() && !m0.pipe_cfg.is_last_stage());
-            assert(m0.pipe_cfg.layer_lo == 0 && m0.pipe_cfg.layer_hi == 30);
-            assert(!m0.overlap);
-            assert(m0.pipe != nullptr);
-            assert((int)b0[rank].binds.size() == 30);
-            for (const auto& bd : b0[rank].binds) assert(bd.first >= 0 && bd.first < 30);
-            for (int l = 30; l < k31Layers; ++l) assert(!m0.layers[(size_t)l].owned);
-            for (const auto& w : b0[rank].weights) {
-                for (int l = 30; l < k31Layers; ++l)
-                    assert(w.name.rfind("blk." + std::to_string(l) + ".", 0) != 0);
-            }
-            /* Stage 0 keeps token_embd + logits readback, skips output_norm / lm_head / tail ops. */
-            assert(find_w(b0[rank], "token_embd.weight") != nullptr);
-            assert(find_w(b0[rank], "output_norm.weight") == nullptr);
-            assert(find_w(b0[rank], "output.weight") == nullptr);
-            assert(b0[rank].logits == buf_named(b0[rank], "logits"));
-            assert(count_op(b0[rank], "embed_lookup") == 1);
-            assert(count_op(b0[rank], "logits_gemm") == 0);
-            assert(count_op(b0[rank], "gather_rows") == 0);
-            assert(count_op(b0[rank], "logit_softcap") == 0);
-            /* 25 sliding x 6 + 5 global x 5 = 175 ktqi_dense ops; 30 j_am + 29 j_ma (omitted on 29). */
-            assert(count_op(b0[rank], "ktqi_dense") == 175);
-            assert(count_op(b0[rank], "rmsnorm_quant_i8") == 59);
-            assert(count_op(b0[rank], "ar_rmsnorm_quant_i8") == 59);
-            assert(!m0.layers[29].j_ma.op);
-            assert(m0.j0.op == 0);
-            /* KTQ weights skip prefetch (Issue #198), and Stage 0 omits output.weight. */
-            assert(count_op(b0[rank], "prefetch") == 0);
-
-            g_stage.set("1/2");
-            RadBuildCtx c1 = build_ctx(rank, 2);
-            c1.max_tok = 4096;
-            c1.slot_base = 2;
-            assert(gemma4_ktq::declare(&b1[rank], &meta, &c1) == RAD_OK);
-
-            const auto& m1 = gemma4_ktq::g_model[2 + rank];
-            assert(m1.pipe_cfg.pipe_active() && !m1.pipe_cfg.is_first_stage() && m1.pipe_cfg.is_last_stage());
-            assert(m1.pipe_cfg.layer_lo == 30 && m1.pipe_cfg.layer_hi == 60);
-            assert(!m1.overlap);
-            assert(m1.pipe != nullptr);
-            assert((int)b1[rank].binds.size() == 30);
-            for (const auto& bd : b1[rank].binds) assert(bd.first >= 30 && bd.first < 60);
-            for (int l = 0; l < 30; ++l) assert(!m1.layers[(size_t)l].owned);
-            for (const auto& w : b1[rank].weights) {
-                for (int l = 0; l < 30; ++l)
-                    assert(w.name.rfind("blk." + std::to_string(l) + ".", 0) != 0);
-            }
-            /* Stage 1 skips token_embd (no drafter) and embed ops, keeps tail + logits. */
-            assert(find_w(b1[rank], "token_embd.weight") == nullptr);
-            assert(find_w(b1[rank], "output_norm.weight") != nullptr);
-            assert(find_w(b1[rank], "output.weight") != nullptr);
-            assert(count_op(b1[rank], "embed_lookup") == 0);
-            assert(count_op(b1[rank], "logits_gemm") == 1);
-            assert(count_op(b1[rank], "gather_rows") == 3);   /* op_gather + FV-A3 op_fv_gx/op_fv_ga */
-            assert(count_op(b1[rank], "logit_softcap") == 1);
-            assert(count_op(b1[rank], "ktqi_dense") == 175);
-            assert(count_op(b1[rank], "rmsnorm_quant_i8") == 60);    /* 30 j_am + 29 j_ma + 1 j_last */
-            assert(count_op(b1[rank], "ar_rmsnorm_quant_i8") == 60);
-            assert(count_op(b1[rank], "prefetch") == 1);      /* output.weight only */
-            /* Stage 1 first-layer KTQ norm invariant: j0 off, aq_norm_pre true on layer_lo (30). */
-            assert(m1.j0.op == 0);
-            assert(m1.layers[30].attn.w.aq_norm_pre);
-            if (with_aq) {
-                int s1_rmsnorm_aq = 0, s1_sandwich_aq = 0;
-                for (const auto& op : b1[rank].ops) {
-                    if (op.op == KTQI_OP_ACTQ && param_s(op, "form") != "xb" &&
-                        param_s(op, "pre") == "rmsnorm") {
-                        if (param_i(op, "post") == 1) ++s1_sandwich_aq;
-                        else                          ++s1_rmsnorm_aq;
-                    }
-                }
-                assert(s1_rmsnorm_aq == 1 && s1_sandwich_aq == 59);
-            }
-        }
-
-        /* Step Stage 0 (ranks 0, 1) -> Stage 1 (ranks 0, 1) for both decode and prefill. */
-        for (RadBatch batch : { decode_batch(), prefill_batch() }) {
-            for (int rank : { 0, 1 }) {
-                RadCtx c; c.b = &b0[rank]; c.rank = rank; c.world = 2; c.slot_base = 0; c.batch = &batch;
-                gemma4_ktq::step(&c, &batch);
-                assert(c.step_fail.empty() && report_lint(lint_step(b0[rank], { &c })) == 0);
-                /* Stage 0 closes layer 29 with MLP post-norm + add + scale, and emits no logits. */
-                const std::vector<std::string> ops = issued_ops(b0[rank], c);
-                assert(count_issued(ops, "add") == 1 && count_issued(ops, "scale") == 1);
-                assert(count_issued(ops, "logits_gemm") == 0);
-            }
-            for (int rank : { 0, 1 }) {
-                RadCtx c; c.b = &b1[rank]; c.rank = rank; c.world = 2; c.slot_base = 2; c.batch = &batch;
-                c.capture_copies = true;
-                gemma4_ktq::step(&c, &batch);
-                assert(c.step_fail.empty() && report_lint(lint_step(b1[rank], { &c })) == 0);
-                assert(c.copies.size() == 1 && c.copies[0].second == buf_named(b1[rank], "x"));
-                const std::vector<std::string> ops = issued_ops(b1[rank], c);
-                assert(count_issued(ops, "logits_gemm") == 1);
-                if (!with_aq) {
-                    /* First op on Stage 1 must be rmsnorm on b_x (not ktqi_dense on uninitialized h). */
-                    assert(!ops.empty() && ops[0] == "rmsnorm");
-                }
-            }
-        }
-
-        for (int s = 0; s < 4; ++s) gemma4_ktq::g_model[s] = gemma4_ktq::Model{};
-    }
-    ::unlink(shm.c_str());
-    printf("  -> OK (31B Dense Stage 0/1 TP2 f16 + a8g128, layer_lo norm, layer_hi-1 closure, relay)\n");
-}
-
-void test_pp2xtp2_26b_moe_dflash_packed_taps() {
-    printf("[TEST] PP2xTP2 26B-A4B MoE (0..14 / 15..29) + DFlash packed Stage-0 taps [1, 6, 11]...\n");
-#if !KTQ_ENABLE_PP2XTP2
-    printf("  -> skipped (KTQ_ENABLE_PP2XTP2=OFF)\n");
-    return;
-#endif
-    PipeEnvGuard g_optin("RADIANCE_KTQ_PP2XTP2");
-    g_optin.set("1");
-    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
-    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
-    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
-    const std::string shm = radtest::tmp_path("gemma4_26b_pp.bin");
-    ::unlink(shm.c_str());
-    g_shm.set(shm.c_str());
-    g_sync.set("1");
-
-    fill_moe_container(40, 42, 26, kMoeWidth, kMoeExperts, 2);
-    MoeMeta mm(k26.ff, kMoeWidth, kMoeExperts, 2);
-    const char* dk[] = {
-        "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
-        "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
-        "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
-        "draft.block_size", "draft.dflash_config.target_layer_ids",
-        "draft.dflash_config.mask_token_id", "draft.layer_types", "draft.sliding_window",
-    };
-    const char* dv[] = {
-        "[\"DFlashDraftModel\"]", "5", "128", "32", "8", "10752", "1e-06", "1000000", "2816",
-        "262144", "16", "[1, 6, 11, 17, 22, 27]", "4",
-        "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
-        "\"full_attention\"]", "2048",
-    };
-    for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { mm.keys.push_back(dk[i]); mm.vals.push_back(dv[i]); }
-    mm.m = make_meta(mm.keys, mm.vals, k26);
-    mm.m.n_layers = kMoeLayers; mm.m.n_expert = kMoeExperts; mm.m.n_expert_used = kMoeTop;
-
-    RadBuilder b0[2], b1[2];
-    for (int rank : { 0, 1 }) {
-        g_stage.set("0/2");
-        dflash_encs(b0[rank]);
-        RadBuildCtx c0 = spec_ctx(rank, 2, 15);
-        c0.slot_base = 0;
-        assert(declare_moe(b0[rank], mm, c0) == RAD_OK);
-        const auto& m0 = gemma4_ktq::g_model[rank];
-        assert(m0.pipe_cfg.layer_lo == 0 && m0.pipe_cfg.layer_hi == 15);
-        assert(m0.n_taps == 6 && m0.n_stage0_taps == 3);
-        assert(m0.stage0_tap_slot[0] == 0 && m0.stage0_tap_slot[1] == 1 && m0.stage0_tap_slot[2] == 2);
-        assert(m0.pipe_pack.row_bytes() == 4 * k26.embd * 2);
-        assert(buf_named(b0[rank], "dflash_src") == 0);
-        const RecBuf* p0 = find_b(b0[rank], "pipe_pack");
-        assert(p0 && p0->d.shape[0] == c0.max_tok && p0->d.shape[1] == 4 * k26.embd);
-        assert(b0[rank].drafter_name.empty());
-        assert(count_op(b0[rank], "moe_ktq_gate_up") == 15 && count_op(b0[rank], "moe_ktq_down") == 15);
-        assert((int)b0[rank].binds.size() == 15);
-        assert(count_op(b0[rank], "prefetch") == 0);   /* KTQ weights skip prefetch; Stage 0 omits output.weight */
-
-        g_stage.set("1/2");
-        dflash_encs(b1[rank]);
-        RadBuildCtx c1 = spec_ctx(rank, 2, 15);
-        c1.slot_base = 2;
-        assert(declare_moe(b1[rank], mm, c1) == RAD_OK);
-        const auto& m1 = gemma4_ktq::g_model[2 + rank];
-        assert(m1.pipe_cfg.layer_lo == 15 && m1.pipe_cfg.layer_hi == 30);
-        assert(m1.n_taps == 6 && m1.n_stage0_taps == 3);
-        assert(m1.pipe_pack.row_bytes() == 4 * k26.embd * 2);
-        assert(m1.w_tok != 0 && find_w(b1[rank], "token_embd.weight") != nullptr);
-        assert(m1.op_embed == 0 && count_op(b1[rank], "embed_lookup") == 1); /* DFlash query pass only */
-        const RecBuf* p1 = find_b(b1[rank], "pipe_pack");
-        const RecBuf* df1 = find_b(b1[rank], "dflash_src");
-        assert(p1 && p1->d.shape[1] == 4 * k26.embd);
-        assert(df1 && df1->d.shape[1] == 6 * k26.embd);
-        assert(b1[rank].drafter_name == "dflash");
-        assert(count_op(b1[rank], "moe_ktq_gate_up") == 15 && count_op(b1[rank], "moe_ktq_down") == 15);
-        int trunk_binds = 0, draft_binds = 0;
-        for (const auto& bd : b1[rank].binds) {
-            assert(bd.first >= 15);
-            if (bd.first < 30) ++trunk_binds;
-            else               ++draft_binds;
-        }
-        assert(trunk_binds == 15 && draft_binds == 5);
-        assert(count_op(b1[rank], "prefetch") == 1);   /* output.weight only */
-        assert(m1.layers[15].attn.w.aq_norm_pre);
-        bool saw_df1_kdraft = false;
-        for (const std::string& n : b1[rank].notes) {
-            if (n.find("PipeTokens::kDraft") != std::string::npos)
-                saw_df1_kdraft = true;
-        }
-        assert(!saw_df1_kdraft);   /* max_spec = 15 fits within PipeTokens::kDraft = 16 */
-    }
-
-    /* Run decode + DFlash context + DFlash query passes across Stage 0 and Stage 1. */
-    RadBatch bd = decode_batch(), bc = decode_batch(), bq = decode_batch();
-    bc.draft_pass = -1;
-    bq.draft_pass = 1;
-    for (int rank : { 0, 1 }) {
-        RadCtx c0; c0.b = &b0[rank]; c0.rank = rank; c0.world = 2; c0.slot_base = 0; c0.batch = &bd;
-        gemma4_ktq::step(&c0, &bd);
-        assert(c0.step_fail.empty() && report_lint(lint_step(b0[rank], { &c0 })) == 0);
-        /* 3 Stage-0 tap casts [1,6,11] + 1 pack_x cast -> 4 writes to pipe_pack. */
-        const int pk0 = buf_named(b0[rank], "pipe_pack");
-        assert(writes_to(b0[rank], c0, pk0) == 4);
-    }
-    for (int rank : { 0, 1 }) {
-        RadCtx cd, cc, cq;
-        cd.capture_copies = true;
-        for (auto [c, bt] : { std::pair<RadCtx*, RadBatch*>{ &cd, &bd },
-                              { &cc, &bc },
-                              { &cq, &bq } }) {
-            c->b = &b1[rank]; c->rank = rank; c->world = 2; c->slot_base = 2; c->batch = bt;
-            gemma4_ktq::step(c, bt);
-            assert(c->step_fail.empty());
-        }
-        assert(report_lint(lint_step(b1[rank], { &cd, &cc, &cq })) == 0);
-        const int pk1 = buf_named(b1[rank], "pipe_pack");
-        const int df1 = buf_named(b1[rank], "dflash_src");
-        assert(cd.copies.size() == 1 && cd.copies[0].second == pk1);
-        /* 3 unpacked Stage-0 taps + 3 Stage-1 taps [17,22,27] = 6 writes to dflash_src. */
-        assert(writes_to(b1[rank], cd, df1) == 6);
-    }
-
-    for (int s = 0; s < 4; ++s) gemma4_ktq::g_model[s] = gemma4_ktq::Model{};
-    ::unlink(shm.c_str());
-    printf("  -> OK (26B-A4B MoE Stage 0/1 TP2 + DFlash packed 4*E relay, all 6 taps written & lint clean)\n");
-}
-
-void test_pp2xtp2_dflash2_tree_disabled_and_assistant_head() {
-    printf("[TEST] PP2xTP2 disables DFlash2 tree_want and declares assistant head on Stage 1 only...\n");
-#if !KTQ_ENABLE_PP2XTP2
-    printf("  -> skipped (KTQ_ENABLE_PP2XTP2=OFF)\n");
-    return;
-#endif
-    PipeEnvGuard g_optin("RADIANCE_KTQ_PP2XTP2");
-    g_optin.set("1");
-    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
-    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
-    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
-    const std::string shm = radtest::tmp_path("gemma4_df2_pp.bin");
-    ::unlink(shm.c_str());
-    g_shm.set(shm.c_str());
-    g_sync.set("1");
-    auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
-
-    /* 1. DFlash2 with draft_tree = 1 under PP: tree_want must be false, no dflash_tree op. */
-    {
-        fill_container(0, 12, 64);
-        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
-        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        const char* dk[] = {
-            "draft.architectures", "draft.num_hidden_layers", "draft.head_dim",
-            "draft.num_attention_heads", "draft.num_key_value_heads", "draft.intermediate_size",
-            "draft.rms_norm_eps", "draft.rope_theta", "draft.hidden_size", "draft.vocab_size",
-            "draft.block_size", "draft.selector_rank", "draft.selector_top_k",
-            "draft.mask_token_id", "draft.aux_hidden_state_layer_ids", "draft.layer_types",
-            "draft.sliding_window", "draft.sliding_window_non_causal", "draft.conv_kernel_size",
-            "draft.conv_group_size",
-        };
-        const char* dv[] = {
-            "[\"DFlash2DraftModel\"]", "2", "128", "32", "8", "10752", "1e-06", "1000000", "5376",
-            "262144", "16", "256", "16", "4", "[1, 6, 11]",
-            "[\"sliding_attention\", \"sliding_attention\"]", "2048", "1", "2", "16",
-        };
-        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
-        RadModelMeta meta = make_meta(keys, vals);
-
-        g_stage.set("1/2");
-        RadBuilder b;
-        RadBuildCtx ctx = spec_ctx(0, 2, 15);
-        ctx.draft_tree = 1;
-        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-        assert(!gemma4_ktq::g_model[0].tree);
-        assert(count_op(b, "dflash_tree") == 0);
-        assert(b.drafter_parents == 0);
-        bool saw_tree_note = false, saw_kdraft_note = false;
-        for (const std::string& n : b.notes) {
-            if (has(n, "DFlash2 tree:") && has(n, "disabled")) saw_tree_note = true;
-            if (has(n, "PipeTokens::kDraft")) saw_kdraft_note = true;
-        }
-        assert(saw_tree_note && !saw_kdraft_note);
-        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
-    }
-
-    /* 2. Assistant head (31B 12-layer) under PP: absent on Stage 0, declared & stepped on Stage 1. */
-    ::unlink(shm.c_str());
-    {
-        fill_container(0, 12, 64);
-        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
-        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        const char* dk[] = {
-            "draft.architectures", "draft.hidden_size", "draft.backbone_hidden_size",
-            "draft.num_hidden_layers", "draft.num_attention_heads", "draft.num_key_value_heads",
-            "draft.num_global_key_value_heads", "draft.head_dim", "draft.global_head_dim",
-            "draft.intermediate_size", "draft.sliding_window", "draft.vocab_size",
-            "draft.rms_norm_eps", "draft.rope_parameters.sliding_attention.rope_theta",
-            "draft.rope_parameters.full_attention.rope_theta",
-            "draft.rope_parameters.full_attention.partial_rotary_factor", "draft.layer_types",
-        };
-        const char* dv[] = {
-            "Gemma4AssistantForCausalLM", "1024", "5376", "4", "32", "16", "4", "256", "512", "4096",
-            "1024", "262144", "1e-06", "10000", "1000000", "0.25",
-            "sliding_attention sliding_attention sliding_attention full_attention",
-        };
-        for (size_t i = 0; i < sizeof dk / sizeof dk[0]; ++i) { keys.push_back(dk[i]); vals.push_back(dv[i]); }
-        RadModelMeta meta = make_meta(keys, vals);
-
-        g_stage.set("0/2");
-        RadBuilder b0;
-        RadBuildCtx c0 = spec_ctx(0, 2, 3);
-        c0.slot_base = 0;
-        assert(gemma4_ktq::declare(&b0, &meta, &c0) == RAD_OK);
-        assert(!gemma4_ktq::g_model[0].have_head && b0.drafter_name.empty());
-
-        g_stage.set("1/2");
-        RadBuilder b1;
-        RadBuildCtx c1 = spec_ctx(0, 2, 3);
-        c1.slot_base = 2;
-        assert(gemma4_ktq::declare(&b1, &meta, &c1) == RAD_OK);
-        assert(gemma4_ktq::g_model[2].have_head && b1.drafter_name == "mtp");
-        assert(gemma4_ktq::g_model[2].w_tok != 0 && gemma4_ktq::g_model[2].op_embed == 0);
-
-        RadBatch td = decode_batch(), hd = decode_batch(), rd = decode_batch();
-        hd.draft_pass = -1; hd.n_draft_out = hd.n_tok;
-        rd.draft_pass = 1;
-        RadCtx ct0; ct0.b = &b0; ct0.rank = 0; ct0.world = 2; ct0.slot_base = 0; ct0.batch = &td;
-        gemma4_ktq::step(&ct0, &td);
-        assert(ct0.step_fail.empty() && report_lint(lint_step(b0, { &ct0 })) == 0);
-
-        RadCtx ct1, ch1, cr1;
-        for (auto [c, bt] : { std::pair<RadCtx*, RadBatch*>{ &ct1, &td },
-                              { &ch1, &hd },
-                              { &cr1, &rd } }) {
-            c->b = &b1; c->rank = 0; c->world = 2; c->slot_base = 2; c->batch = bt;
-            gemma4_ktq::step(c, bt);
-            assert(c->step_fail.empty());
-        }
-        assert(report_lint(lint_step(b1, { &ct1, &ch1, &cr1 })) == 0);
-        for (int s : { 0, 2 }) gemma4_ktq::g_model[s] = gemma4_ktq::Model{};
-    }
-
-    ::unlink(shm.c_str());
-    printf("  -> OK (DFlash2 tree_want disabled, assistant head Stage 1 only)\n");
-}
-
-void test_pp2xtp2_guards_and_shape_probe() {
-    printf("[TEST] PP2xTP2 guards (opt-in, shape_probe, E2B/E4B kv_shared > 0, world > 2, range note, stage 1 mm note)...\n");
-    PipeEnvGuard g_optin("RADIANCE_KTQ_PP2XTP2");
-    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
-    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
-    const std::string probe_shm = radtest::tmp_path("gemma4_probe_unused.bin");
-    ::unlink(probe_shm.c_str());
-    g_shm.set(probe_shm.c_str());
-    auto has = [](const std::string& s, const char* t) { return s.find(t) != std::string::npos; };
-
-    /* 0. Opt-in gate: RADIANCE_PIPE_STAGE without RADIANCE_KTQ_PP2XTP2=1 returns RAD_E_UNSUPPORTED. */
-    {
-        g_optin.unset();
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0/2");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 2);
-        int rc = 0;
-        const std::string err = stderr_of([&] { rc = gemma4_ktq::declare(&b, &meta, &ctx); });
-        assert(rc == RAD_E_UNSUPPORTED && !err.empty());
-        assert(::access(probe_shm.c_str(), F_OK) != 0);
-    }
-    g_optin.set("1");
-#if !KTQ_ENABLE_PP2XTP2
-    {
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0/2");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 2);
-        assert(stderr_of_rc([&] { return gemma4_ktq::declare(&b, &meta, &ctx); }) == RAD_E_UNSUPPORTED);
-    }
-    ::unlink(probe_shm.c_str());
-    printf("  -> OK (KTQ_ENABLE_PP2XTP2=OFF cleanly returns RAD_E_UNSUPPORTED)\n");
-    return;
-#endif
-
-    /* 1. shape_probe = 1 under PP must not create or open the shm relay file. */
-    {
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0/2");
-        RadBuilder bp;
-        RadBuildCtx cp = build_ctx(0, 2);
-        cp.shape_probe = 1;
-        assert(gemma4_ktq::declare(&bp, &meta, &cp) == RAD_OK);
-        assert(::access(probe_shm.c_str(), F_OK) != 0);
-    }
-
-    /* 2. E4B (kv_shared > 0) under PP must fail cleanly with RAD_E_UNSUPPORTED. */
-    {
-        fill_e4b(40);
-        RadModelMeta meta = e4b_meta();
-        for (const char* st : { "0/2", "1/2" }) {
-            g_stage.set(st);
-            RadBuilder b;
-            RadBuildCtx ctx = build_ctx(0, 2);
-            int rc = 0;
-            const std::string err = stderr_of([&] { rc = gemma4_ktq::declare(&b, &meta, &ctx); });
-            assert(rc == RAD_E_UNSUPPORTED && has(err, "num_kv_shared_layers"));
-            assert(::access(probe_shm.c_str(), F_OK) != 0);
-        }
-    }
-
-    /* 3. world > PipeRelay::kReaders (world = 4) under PP fails cleanly with RAD_E_UNSUPPORTED. */
-    {
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0/2");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 4);
-        int rc = 0;
-        const std::string err = stderr_of([&] { rc = gemma4_ktq::declare(&b, &meta, &ctx); });
-        assert(rc == RAD_E_UNSUPPORTED && has(err, "RADIANCE_PIPE_STAGE"));
-        assert(::access(probe_shm.c_str(), F_OK) != 0);
-    }
-
-    /* 4. S > 2 fails with RAD_E_UNSUPPORTED. */
-    {
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0/3");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 2);
-        assert(stderr_of_rc([&] { return gemma4_ktq::declare(&b, &meta, &ctx); }) == RAD_E_UNSUPPORTED);
-    }
-
-    /* 5. start:end syntax emits rad_note warning; Stage 1 with max_enc_patches > 0 registers
-     * zero-weight passthrough vision encoder (0 v.* weights, 0-op encoder step). */
-    {
-        fill_container(0, 12, 40);
-        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
-        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        with_tower(keys, vals, "default", "gelu_pytorch_tanh", "2");
-        RadModelMeta meta = make_meta(keys, vals);
-
-        g_stage.set("6:12");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 2);
-        ctx.max_enc_patches = kVisP;
-        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-        assert(b.encoder_name == "pipe_vision_passthrough" && count_v_weights(b) == 0);
-        assert(gemma4_ktq::g_model[0].pipe_vis.on);
-        bool saw_range = false, saw_mm = false;
-        for (const std::string& n : b.notes) {
-            if (has(n, "start:end")) saw_range = true;
-            if (has(n, "passthrough vision encoder")) saw_mm = true;
-        }
-        assert(saw_range && saw_mm);
-
-        RadBatch eb{};
-        eb.enc = RAD_MM_IMAGE;
-        eb.enc_n_patch = kVisP;
-        eb.enc_n_seg = 1;
-        RadCtx rc_enc{};
-        rc_enc.b = &b;
-        rc_enc.rank = 0;
-        rc_enc.world = 2;
-        rc_enc.batch = &eb;
-        gemma4_ktq::step(&rc_enc, &eb);
-        assert(rc_enc.step_fail.empty() && rc_enc.issues.empty());
-        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
-
-        /* Text-only Stage 1 (max_enc_patches == 0) declares no encoder. */
-        RadBuilder b_txt;
-        RadBuildCtx ctx_txt = build_ctx(0, 2);
-        ctx_txt.max_enc_patches = 0;
-        assert(gemma4_ktq::declare(&b_txt, &meta, &ctx_txt) == RAD_OK);
-        assert(b_txt.encoder_name.empty() && !gemma4_ktq::g_model[0].pipe_vis.on);
-        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
-    }
-
-    ::unlink(probe_shm.c_str());
-    printf("  -> OK (shape_probe no-shm, E4B RAD_E_UNSUPPORTED, world=4/S=3 refusals, range & mm notes)\n");
-}
-
-void test_pp2xtp2_owned_only_kv_groups() {
-    printf("[TEST] PP2xTP2 declares only KV groups used by owned layers (sliding-only omits kv_global, and vice versa)...\n");
-#if !KTQ_ENABLE_PP2XTP2
-    printf("  -> skipped (KTQ_ENABLE_PP2XTP2=OFF)\n");
-    return;
-#endif
-    PipeEnvGuard g_optin("RADIANCE_KTQ_PP2XTP2");
-    g_optin.set("1");
-    PipeEnvGuard g_stage("RADIANCE_PIPE_STAGE");
-    PipeEnvGuard g_shm("RADIANCE_PIPE_SHM");
-    PipeEnvGuard g_sync("RADIANCE_PIPE_SYNC");
-    const std::string shm = radtest::tmp_path("gemma4_kv_only_pp.bin");
-    ::unlink(shm.c_str());
-    g_shm.set(shm.c_str());
-    g_sync.set("1");
-
-    /* 1. Sliding-only stage (0:4 on 12-layer 31B with global at 5, 11): omits kv_global. */
-    {
-        fill_container(0, 12, 40);
-        RadModelMeta meta = base_meta();
-        g_stage.set("0:4");
-        RadBuilder b;
-        RadBuildCtx ctx = build_ctx(0, 2);
-        assert(gemma4_ktq::declare(&b, &meta, &ctx) == RAD_OK);
-        assert(b.kv_groups.size() == 1 && b.kv_groups[0].name == "kv_sliding");
-        assert(gemma4_ktq::g_model[0].kv_s != 0 && gemma4_ktq::g_model[0].kv_g == 0);
-        assert(b.binds.size() == 4);
-        for (const auto& bd : b.binds) assert(bd.second == gemma4_ktq::g_model[0].kv_s);
-
-        RadBatch bd = decode_batch();
-        RadCtx c; c.b = &b; c.rank = 0; c.world = 2; c.batch = &bd;
-        gemma4_ktq::step(&c, &bd);
-        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
-        gemma4_ktq::g_model[0] = gemma4_ktq::Model{};
-    }
-
-    /* 2. 0..5 sliding and 6..11 global: Stage 0 (0/2) omits kv_global, Stage 1 (1/2) omits kv_sliding. */
-    ::unlink(shm.c_str());
-    {
-        g_v3.clear();
-        for (int l = 0; l < 12; ++l) {
-            const bool global = l >= 6;
-            const int64_t qd = k31.heads * (global ? k31.hd_g : k31.hd_s);
-            const int64_t kvd = global ? kKvG * k31.hd_g : k31.kv_s * k31.hd_s;
-            auto add = [&](const char* n, int stacked, int64_t rows, int64_t cols) {
-                g_v3.push_back({ "blk." + std::to_string(l) + "." + n + ".weight", 40, KTQI_CB_MAD, stacked, rows, cols });
-            };
-            add("attn_q", 0, qd, k31.embd);
-            add("attn_k", 0, kvd, k31.embd);
-            if (!global) add("attn_v", 0, kvd, k31.embd);
-            add("attn_o", 0, k31.embd, qd);
-            add("ffn_gate_up", 1, 2 * k31.ff, k31.embd);
-            add("ffn_down", 0, k31.embd, k31.ff);
-        }
-        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
-        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
-        keys.push_back("layer_types");
-        vals.push_back("sliding_attention sliding_attention sliding_attention "
-                       "sliding_attention sliding_attention sliding_attention "
-                       "full_attention full_attention full_attention "
-                       "full_attention full_attention full_attention");
-        RadModelMeta meta = make_meta(keys, vals);
-
-        g_stage.set("0/2");
-        RadBuilder b0;
-        RadBuildCtx ctx0 = build_ctx(0, 2);
-        ctx0.slot_base = 0;
-        assert(gemma4_ktq::declare(&b0, &meta, &ctx0) == RAD_OK);
-        assert(b0.kv_groups.size() == 1 && b0.kv_groups[0].name == "kv_sliding");
-        assert(gemma4_ktq::g_model[0].kv_s != 0 && gemma4_ktq::g_model[0].kv_g == 0);
-        assert(b0.binds.size() == 6);
-        for (const auto& bd : b0.binds) assert(bd.second == gemma4_ktq::g_model[0].kv_s);
-
-        g_stage.set("1/2");
-        RadBuilder b1;
-        RadBuildCtx ctx1 = build_ctx(0, 2);
-        ctx1.slot_base = 2;
-        assert(gemma4_ktq::declare(&b1, &meta, &ctx1) == RAD_OK);
-        assert(b1.kv_groups.size() == 1 && b1.kv_groups[0].name == "kv_global");
-        assert(gemma4_ktq::g_model[2].kv_g != 0 && gemma4_ktq::g_model[2].kv_s == 0);
-        assert(b1.binds.size() == 6);
-        for (const auto& bd : b1.binds) assert(bd.second == gemma4_ktq::g_model[2].kv_g);
-
-        RadBatch bd = decode_batch();
-        RadCtx c0; c0.b = &b0; c0.rank = 0; c0.world = 2; c0.slot_base = 0; c0.batch = &bd;
-        gemma4_ktq::step(&c0, &bd);
-        assert(c0.step_fail.empty() && report_lint(lint_step(b0, { &c0 })) == 0);
-
-        RadCtx c1; c1.b = &b1; c1.rank = 0; c1.world = 2; c1.slot_base = 2; c1.batch = &bd;
-        gemma4_ktq::step(&c1, &bd);
-        assert(c1.step_fail.empty() && report_lint(lint_step(b1, { &c1 })) == 0);
-        for (int s : { 0, 2 }) gemma4_ktq::g_model[s] = gemma4_ktq::Model{};
-    }
-
-    ::unlink(shm.c_str());
-    printf("  -> OK (sliding-only omits kv_global; global-only omits kv_sliding; both step & lint clean)\n");
+    /* T = 20 (> 16): trunk + history + round pass; head falls back to op_logits writing logits directly, zero all_gather. */
+    static int32_t out20[20], pos20[20], tok20[20];
+    for (int i = 0; i < 20; ++i) { out20[i] = i; pos20[i] = i; tok20[i] = i + 1; }
+    RadBatch tb20 = decode_batch();
+    tb20.n_tok = 20; tb20.n_seq = 20; tb20.n_out = 20;
+    tb20.out_ids = out20; tb20.positions = pos20; tb20.token_ids = tok20;
+    RadBatch hb20 = tb20, rb20 = tb20;
+    hb20.draft_pass = -1; hb20.n_draft_out = 20;
+    rb20.draft_pass = 1;
+    RadCtx ct20; ct20.b = &b; ct20.rank = 0; ct20.world = 2; ct20.batch = &tb20;
+    RadCtx ch20; ch20.b = &b; ch20.rank = 0; ch20.world = 2; ch20.batch = &hb20;
+    RadCtx cr20; cr20.b = &b; cr20.rank = 0; cr20.world = 2; cr20.batch = &rb20;
+    gemma4_ktq::step(&ct20, &tb20);
+    gemma4_ktq::step(&ch20, &hb20);
+    gemma4_ktq::step(&cr20, &rb20);
+    assert(ct20.step_fail.empty() && ch20.step_fail.empty() && cr20.step_fail.empty());
+    assert(report_lint(lint_step(b, { &ct20, &ch20, &cr20 })) == 0);
+    int ag_h20 = 0, ag_r20 = 0;
+    for (const std::string& o : issued_ops(b, ch20)) ag_h20 += (o == "all_gather");
+    for (const std::string& o : issued_ops(b, cr20)) ag_r20 += (o == "all_gather");
+    assert(ag_h20 == 0 && ag_r20 == 0);
+    g_v3.clear();
+    printf("  -> OK (T=4 uses span + all_gather; T=20 falls back cleanly to op_logits)\n");
 }
 
 } /* namespace */
@@ -4182,11 +3617,7 @@ int main() {
     test_issue_199_fva3_and_int8_verify();
     test_issue_201_sandwich_aq();
     test_issue_254_moe_aq_sandwich_dng_overlap();
-    test_pp2xtp2_31b_dense_stage0_and_stage1();
-    test_pp2xtp2_26b_moe_dflash_packed_taps();
-    test_pp2xtp2_dflash2_tree_disabled_and_assistant_head();
-    test_pp2xtp2_guards_and_shape_probe();
-    test_pp2xtp2_owned_only_kv_groups();
+    test_assistant_head_r16_span_fallback();
     {
         printf("[TEST] Issue #326 host tables (i8 per-row block=1x* and ktq_hpack) on token_embd & ple_token_embd...\n");
         fill_container(0, 12, 40);

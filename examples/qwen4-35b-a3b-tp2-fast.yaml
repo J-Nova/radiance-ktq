@@ -1,5 +1,5 @@
 # Qwen/Qwen4-35B-A3B KTQ-v1 on 2x RDNA 4 32 GiB -- Max-Speed / Fast TP2 Profile (1M context)
-# with unmodified stock Radiance v2.9.0+ / v2.10.0 and radiance-ktq (r0.6.12+).
+# with unmodified stock Radiance v2.11.0 and radiance-ktq (ktq-2.11.0-r0.7.0+).
 #
 # Ready-to-run max-speed companion to `examples/qwen4-35b-a3b-tp2.yaml` (lossless default).
 # Measured on 2x R9700 with v2 m464-mtp (BetterBench 0.6.1, temp=1.0, 6 passes/cat, c1..8 x 24):

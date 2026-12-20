@@ -1,31 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# KtqOotHelpers.cmake -- shared ABI guard, C99 decoder contract and OOT test helpers.
+# KtqOotHelpers.cmake -- shared ABI guard, binary ident, and OOT test helpers.
 
 include_guard(GLOBAL)
 
-set(KTQ_RADIANCE_VERSION "2.10.1")
-set(KTQ_RADIANCE_ABI 51)
+set(KTQ_RADIANCE_VERSION "2.11.0")
+set(KTQ_RADIANCE_ABI 52)
 set(KTQ_GIT_REV "" CACHE STRING "Optional override for short git revision embedded in plugin .comment section")
 
-# Embed a zero-runtime-overhead ELF .comment attribution record into an OOT plugin binary.
-# Visible via `readelf -p .comment <plugin>.so` and `strings <plugin>.so`, with no SHF_ALLOC
-# runtime footprint and no change to GPU device code objects.
-function(ktq_add_binary_ident target)
-  if(NOT TARGET "${target}")
+# Resolve the short git revision once per CMake configure pass and register
+# HEAD / branch ref files as configure dependencies.
+function(_ktq_resolve_git_rev out_var helpers_dir)
+  get_property(_cached GLOBAL PROPERTY _KTQ_RESOLVED_GIT_REV)
+  if(DEFINED _cached AND NOT "${_cached}" STREQUAL "")
+    set(${out_var} "${_cached}" PARENT_SCOPE)
     return()
   endif()
-  get_target_property(_has_ident "${target}" _KTQ_HAS_BINARY_IDENT)
-  if(_has_ident)
-    return()
-  endif()
-  set(_helpers_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
   set(_raw_rev "${KTQ_GIT_REV}")
-  if("${_raw_rev}" STREQUAL "" AND EXISTS "${_helpers_dir}/../.git")
+  if("${_raw_rev}" STREQUAL "" AND EXISTS "${helpers_dir}/../.git")
     find_package(Git QUIET)
     if(GIT_FOUND)
       execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --short=10 HEAD
+        COMMAND "${GIT_EXECUTABLE}" -C "${helpers_dir}/.." rev-parse --short=10 HEAD
         OUTPUT_VARIABLE _ktq_git_rev
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
@@ -35,7 +31,7 @@ function(ktq_add_binary_ident target)
         set(_raw_rev "${_ktq_git_rev}")
       endif()
       execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --git-path HEAD
+        COMMAND "${GIT_EXECUTABLE}" -C "${helpers_dir}/.." rev-parse --git-path HEAD
         OUTPUT_VARIABLE _ktq_git_head
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
@@ -43,14 +39,14 @@ function(ktq_add_binary_ident target)
       )
       if(_ktq_head_rc EQUAL 0 AND NOT "${_ktq_git_head}" STREQUAL "")
         if(NOT IS_ABSOLUTE "${_ktq_git_head}")
-          get_filename_component(_ktq_git_head "${_helpers_dir}/../${_ktq_git_head}" ABSOLUTE)
+          get_filename_component(_ktq_git_head "${helpers_dir}/../${_ktq_git_head}" ABSOLUTE)
         endif()
         if(EXISTS "${_ktq_git_head}")
-          set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_head}")
+          set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_head}")
         endif()
       endif()
       execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." symbolic-ref -q HEAD
+        COMMAND "${GIT_EXECUTABLE}" -C "${helpers_dir}/.." symbolic-ref -q HEAD
         OUTPUT_VARIABLE _ktq_git_symref
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
@@ -58,7 +54,7 @@ function(ktq_add_binary_ident target)
       )
       if(_ktq_symref_rc EQUAL 0 AND NOT "${_ktq_git_symref}" STREQUAL "")
         execute_process(
-          COMMAND "${GIT_EXECUTABLE}" -C "${_helpers_dir}/.." rev-parse --git-path "${_ktq_git_symref}"
+          COMMAND "${GIT_EXECUTABLE}" -C "${helpers_dir}/.." rev-parse --git-path "${_ktq_git_symref}"
           OUTPUT_VARIABLE _ktq_git_ref_path
           OUTPUT_STRIP_TRAILING_WHITESPACE
           ERROR_QUIET
@@ -66,10 +62,10 @@ function(ktq_add_binary_ident target)
         )
         if(_ktq_ref_rc EQUAL 0 AND NOT "${_ktq_git_ref_path}" STREQUAL "")
           if(NOT IS_ABSOLUTE "${_ktq_git_ref_path}")
-            get_filename_component(_ktq_git_ref_path "${_helpers_dir}/../${_ktq_git_ref_path}" ABSOLUTE)
+            get_filename_component(_ktq_git_ref_path "${helpers_dir}/../${_ktq_git_ref_path}" ABSOLUTE)
           endif()
           if(EXISTS "${_ktq_git_ref_path}")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_ref_path}")
+            set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ktq_git_ref_path}")
           endif()
         endif()
       endif()
@@ -78,6 +74,23 @@ function(ktq_add_binary_ident target)
   if("${_raw_rev}" STREQUAL "")
     set(_raw_rev "unknown")
   endif()
+  set_property(GLOBAL PROPERTY _KTQ_RESOLVED_GIT_REV "${_raw_rev}")
+  set(${out_var} "${_raw_rev}" PARENT_SCOPE)
+endfunction()
+
+# Embed a zero-runtime-overhead ELF .comment attribution record into an OOT plugin binary.
+# Users can inspect it with `readelf -p .comment <plugin>.so` or `strings <plugin>.so`.
+# The section has no SHF_ALLOC runtime footprint and does not alter GPU device code objects.
+function(ktq_add_binary_ident target)
+  if(NOT TARGET "${target}")
+    return()
+  endif()
+  get_target_property(_has_ident "${target}" _KTQ_HAS_BINARY_IDENT)
+  if(_has_ident)
+    return()
+  endif()
+  set(_helpers_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}")
+  _ktq_resolve_git_rev(_raw_rev "${_helpers_dir}")
   string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_TARGET "${target}")
   string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_REV "${_raw_rev}")
   string(REGEX REPLACE "[^A-Za-z0-9._+-]" "_" _KTQ_IDENT_RAD_VER "${KTQ_RADIANCE_VERSION}")

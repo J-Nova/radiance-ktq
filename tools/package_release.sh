@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
-# package_release.sh -- package built radiance-ktq plugins into a drop-in release tarball + <pkg>.tar.gz.sha256.
+# package_release.sh: Package built radiance-ktq plugins into a release tarball,
+# SHA-256 checksum file, and plugin-manifest.json.
 #
 # Usage:
 #   bash tools/package_release.sh <radiance-home-overlay> <version> <arch-tag> <out-dir> [--channel <stable|experimental>] [--requires-core <flavor>] [--core-image <oci-ref>]
 # Example:
-#   bash tools/package_release.sh /tmp/oot-home ktq-2.9.0-r0.6.8 linux-x86_64-gfx1201 /tmp/release
+#   bash tools/package_release.sh /tmp/oot-home ktq-2.11.0-r0.7.0 linux-x86_64-gfx1201 /tmp/release
 set -euo pipefail
 
 if [ "$#" -lt 4 ]; then
@@ -27,14 +28,17 @@ CORE_IMAGE=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --channel)
+      [ "$#" -ge 2 ] || { echo "ERROR: --channel requires a value" >&2; exit 2; }
       CHANNEL="$2"
       shift 2
       ;;
     --requires-core)
+      [ "$#" -ge 2 ] || { echo "ERROR: --requires-core requires a value" >&2; exit 2; }
       REQUIRES_CORE="$2"
       shift 2
       ;;
     --core-image)
+      [ "$#" -ge 2 ] || { echo "ERROR: --core-image requires a value" >&2; exit 2; }
       CORE_IMAGE="$2"
       shift 2
       ;;
@@ -54,7 +58,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$PKG"/{kernels,architectures,quantizers,examples,docs,LICENSES}
 mkdir -p "$OUT"
 
-# Copy only our 18 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
+# Copy only our 22 OOT plugins (never bundle stock libref.so / libr4d.so / libavx.so / libquant.so).
 # Fail fast if any required plugin is missing so we never ship an incomplete release tarball.
 for rel in \
   kernels/ktqi.so \
@@ -64,6 +68,8 @@ for rel in \
   kernels/libr4d_qwen4_prefill.so \
   kernels/libr4d_bailing.so \
   kernels/libr4d_deepseek41.so \
+  kernels/libr4d_museglimmer.so \
+  kernels/libr4d_nemochonk.so \
   quantizers/ktqquant.so \
   architectures/qwen35_ktq.so \
   architectures/qwen4_ktq.so \
@@ -74,7 +80,9 @@ for rel in \
   architectures/nemotron35_decision_ktq.so \
   architectures/hyv4flash.so \
   architectures/ricursive_ktq.so \
-  architectures/deepseek41_ktq.so; do
+  architectures/deepseek41_ktq.so \
+  architectures/museglimmer_ktq.so \
+  architectures/nemochonk_ktq.so; do
   if [ ! -f "$HOME_IN/$rel" ]; then
     echo "ERROR: required OOT plugin missing from $HOME_IN: $rel" >&2
     exit 1
