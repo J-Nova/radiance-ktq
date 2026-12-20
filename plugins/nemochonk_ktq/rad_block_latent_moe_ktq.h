@@ -490,6 +490,31 @@ struct NemoChonkMoe {
         RAD_ARCH_TRY(check_config(s, c));
         fill_moe_src(nm, g, s, c, pre, out);
         MoeQKTQ::Config& mc = out->cfg;
+        if (g.world >= 1 && g.world <= 8 && (8 % g.world) == 0 && (s.experts % 8) == 0) {
+            const int64_t rk_nc = 8 / g.world;
+            const int64_t rk_c0 = (int64_t)g.rank * rk_nc;
+            const int64_t rk_ce = s.experts / 8;
+            const char* rk0_decl = nm.f("blk.%d.ffn_up_exps.rk.%lld", l, (long long)rk_c0);
+            const char* rk0_src  = nm.ckpt("blk.%d.ffn_up_exps.rk.%lld", l, (long long)rk_c0);
+            RAD_ARCH_TRY(map_copy(b, rk0_decl, rk0_src));
+            RadEncoding re{};
+            int64_t rs[RAD_MAX_RANK]{};
+            uint32_t rr = 0;
+            if (rad_weight_encoding(b, rk0_decl, &re, rs, &rr) == RAD_OK &&
+                rad_enc_is(&re, "plain") && re.n_planes == 1 &&
+                (re.plane[0].dtype == RAD_U32 || re.plane[0].dtype == RAD_U8) &&
+                rr == 3 && ktqi_rate_ok((int)rs[0]) && rs[1] >= 1 && rs[2] >= 1) {
+                mc.n_expert         = s.experts / g.world;
+                mc.expert_base      = (int64_t)g.rank * mc.n_expert;
+                mc.n_ff_exp         = s.expert_ff;
+                mc.expert_ragged    = 1;
+                mc.rk_chunk_exp     = rk_ce;
+                mc.rk_chunk_base    = rk_c0;
+                mc.rk_n_chunks      = rk_nc;
+                mc.rk_chunk0_mapped = 1;
+                return RAD_OK;
+            }
+        }
         RAD_ARCH_TRY(MoeQKTQ::probe(b, nm, l, *out, &mc));
         RadEncoding e{};
         const char* pn = nm.f("blk.%d.ffn_up_exps.%lld.weight", l,
@@ -502,7 +527,7 @@ struct NemoChonkMoe {
             char en[256] = {};
             rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: nemochonk_ktq: '%s' is %s; routed experts must be "
-                            "ktqi, OCP MXFP4, or BF16\n", pn, en);
+                            "ktqi, ragged ktqi, OCP MXFP4, or BF16\n", pn, en);
             return RAD_E_DTYPE;
         }
         return RAD_OK;
@@ -627,7 +652,8 @@ struct NemoChonkMoe {
         } else {
             RAD_ARCH_TRY(probe(b, nm, g, l, s, cfg, pre, &ms));
         }
-        if (!ms.cfg.expert_ktqi && !ms.cfg.expert_mx && !ms.cfg.expert_bf16) return RAD_E_DTYPE;
+        if (!ms.cfg.expert_ktqi && !ms.cfg.expert_mx && !ms.cfg.expert_bf16 && !ms.cfg.expert_ragged)
+            return RAD_E_DTYPE;
         if (ms.cfg.expert_bf16 && !w.moe.eff.x) {
             fprintf(stderr, "radiance: layer %d: plain bf16 routed experts require Wire::moe.eff.x\n", l);
             return RAD_E_INVAL;
@@ -668,7 +694,7 @@ struct NemoChonkMoe {
 
         Geom ge = gl;
         ge.n_ff_all = s.expert_ff;
-        if (ms.cfg.expert_ktqi || ms.cfg.expert_bf16) ge.w_bf16 = true;
+        if (ms.cfg.expert_ktqi || ms.cfg.expert_bf16 || ms.cfg.expert_ragged) ge.w_bf16 = true;
         MoeQKTQ::Wire mw = w.moe;
         mw.h = w.lat;
         mw.route = w.shortcut.x;

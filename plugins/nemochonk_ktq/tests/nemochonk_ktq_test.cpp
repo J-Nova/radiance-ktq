@@ -81,6 +81,12 @@ int64_t op_param_i(const rad_fake::RecOp& o, const char* key, int64_t dflt = -99
     return dflt;
 }
 
+std::string op_param_s(const rad_fake::RecOp& o, const char* key) {
+    for (const auto& p : o.p)
+        if (p.key == key) return p.sval;
+    return "";
+}
+
 const rad_fake::RecWeight* find_weight(const RadBuilder& b, const char* name) {
     for (const auto& w : b.weights)
         if (w.name == name) return &w;
@@ -2142,6 +2148,268 @@ void test_prefill_overlap_gating() {
     std::printf("  -> prefill overlap gating (default=0 zero concurrent; =1 dual-lane window + lint_step) OK\n");
 }
 
+void test_flash422b_ragged_tp1_tp4_tp8() {
+    const std::string pat =
+        "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+    std::string sharing;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        if (i) sharing += ",";
+        sharing += (pat[i] == '*') ? "full" : "off";
+    }
+    std::vector<std::pair<std::string, std::string>> kvs = {
+        { "hybrid_layer_pattern", pat },
+        { "layer_naming_convention", "megatron" },
+        { "ffn_type", "squared_relu" },
+        { "squared_relu_tanh_clamp_scale", "16.0" },
+        { "tied_embeddings", "0" },
+        { "nope", "nope" },
+        { "residual.wide_residual.num_residuals", "3" },
+        { "residual.wide_residual.wide_embedding", "0" },
+        { "residual.wide_residual.retention.max_forget", "0.1" },
+        { "gdp.n_qk_heads", "40" },
+        { "gdp.n_v_heads", "40" },
+        { "gdp.qk_head_dim", "128" },
+        { "gdp.v_head_dim", "64" },
+        { "gdp.conv_kernel_size", "4" },
+        { "gdp.output_gate", "mamba2" },
+        { "gdp.decay.activation", "softplus" },
+        { "gdp.decay.lower_bound", "-20.0" },
+        { "gdp.num_householder", "3" },
+        { "dsa.topk", "2048" },
+        { "dsa.n_heads", "8" },
+        { "dsa.head_dim", "128" },
+        { "dsa.rope_head_dim", "0" },
+        { "dsa.norm_eps", "1e-6" },
+        { "dsa.sharing", sharing },
+        { "dsa.ssmax_scaling", "0" },
+        { "moe.num_experts", "512" },
+        { "moe.num_experts_per_tok", "10" },
+        { "moe.routed_scale", "3.16" },
+        { "moe.expert_hidden_dim", "7168" },
+        { "moe.num_shared_experts", "1" },
+        { "moe.expert_latent_dim", "1536" },
+        { "moe.expert_latent_rms_norm", "1" },
+        { "moe.shortcut_moe_pos1", "1" },
+        { "moe.renorm_strategy", "NORMALIZED_SIGMOID" },
+        { "moe.use_load_balancing_bias", "1" },
+        { "moe.router_bias_space", "logit" },
+        { "mtp.n_layers", "1" },
+        { "mtp.depth", "3" },
+        { "mtp.norm_strategy", "megatron" },
+        { "mtp.is_moe", "1" },
+        { "mtp.nope", "nope" },
+        { "mtp.dsa.topk", "2048" },
+        { "mtp.dsa.n_heads", "8" },
+        { "mtp.dsa.head_dim", "128" },
+        { "mtp.dsa.rope_head_dim", "0" },
+        { "mtp.dsa.norm_eps", "1e-6" },
+    };
+    std::vector<const char*> kk, vv;
+    for (const auto& kv : kvs) { kk.push_back(kv.first.c_str()); vv.push_back(kv.second.c_str()); }
+
+    RadModelMeta meta{};
+    meta.arch_id = "mistrallarge5";
+    meta.n_layers = 92;
+    meta.n_embd = 5632;
+    meta.n_head = 32;
+    meta.n_head_kv = 1;
+    meta.head_dim = 256;
+    meta.n_ff = 22528;
+    meta.n_vocab = 262144;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps = 1e-5f;
+    meta.rope_theta = 10000.0f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)kk.size();
+    meta.kv_key = kk.data();
+    meta.kv_val = vv.data();
+
+    auto mk_u32 = []() {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "plain");
+        rad_enc_add_plane(&e, "codes", RAD_U32, 1, 1);
+        return e;
+    };
+
+    const int dead_layers[12] = { 5, 7, 9, 12, 14, 16, 19, 21, 23, 26, 28, 30 };
+    const std::pair<int, int> cases[] = { { 1, 0 }, { 4, 0 }, { 4, 2 }, { 8, 7 } };
+    for (const auto& tc : cases) {
+        const int world = tc.first;
+        const int rank = tc.second;
+        const int nc = 8 / world;
+        const int c0 = rank * nc;
+
+        RadBuilder b{};
+        auto add_enc = [&](const std::string& k, RadEncoding e) { b.encs.push_back({ k, e }); };
+        for (int l : dead_layers) {
+            add_enc("blk." + std::to_string(l) + ".ffn_up_exps.rk.", mk_u32());
+            add_enc("blk." + std::to_string(l) + ".ffn_down_exps.rk.", mk_u32());
+            for (int c = 0; c < 8; ++c) {
+                /* Varying max_W across chunks on L16: 16..18 * 128 = 2048..2304. */
+                const int64_t w128 = (l == 16) ? (16 + (c % 3)) : 20;
+                b.shapes["blk." + std::to_string(l) + ".ffn_up_exps.rk." + std::to_string(c)] =
+                    { 32, w128, 65536 };
+                b.shapes["blk." + std::to_string(l) + ".ffn_down_exps.rk." + std::to_string(c)] =
+                    { 40, w128, 81920 };
+            }
+        }
+        add_enc("token_embd.weight", mk_bf16());
+        add_enc("mtp.eh_proj.weight", mk_iq8r(256));
+        add_enc("mtp_linear.weight", mk_iq8r(256));
+        add_enc("ffn_up.weight", mk_iq8r(256));
+        add_enc("ffn_down.weight", mk_iq8r(256));
+        add_enc("ffn_up_shexp.weight", mk_iq8r(256));
+        add_enc("ffn_down_shexp.weight", mk_iq8r(128));
+        add_enc("ffn_latent_in.weight", mk_iq8r(256));
+        add_enc("ffn_latent_out.weight", mk_iq8r(128));
+        add_enc("ffn_gate_inp.weight", mk_bf16());
+        add_enc("ffn_up_exps.weight", mk_mxfp4());
+        add_enc("ffn_down_exps.weight", mk_mxfp4());
+        add_enc("gdp_in.weight", mk_iq8r(256));
+        add_enc("gdp_out.weight", mk_bf16());
+        add_enc("attn_qkv.weight", mk_iq8r(256));
+        add_enc("attn_idx_wq_b.weight", mk_iq8r(256));
+        add_enc("attn_output.weight", mk_iq8r(256));
+        add_enc("output.weight", mk_iq8r(128));
+
+        RadBuildCtx ctx{};
+        ctx.world_size = world;
+        ctx.rank = rank;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[rad_build_slot(&ctx)];
+
+        /* Verify exact 12 ragged layers, 24 non-ragged MXFP4 layers, and zero uncompacted expert
+         * weight declarations on any dead layer. */
+        int n_rk_layers = 0;
+        const nemochonk_ktq::Layer* lay16 = nullptr;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            bool is_dead = false;
+            for (int dl : dead_layers) if (dl == lay.bl.ffn_at) is_dead = true;
+            assert((lay.moe.moe.c.expert_ragged != 0) == is_dead);
+            if (is_dead) {
+                ++n_rk_layers;
+                assert(lay.moe.moe.c.n_expert == 512 / world);
+                assert(lay.moe.moe.c.expert_base == rank * (512 / world));
+                assert(lay.moe.moe.c.rk_n_chunks == nc);
+                assert(lay.moe.moe.c.rk_chunk_base == c0);
+                assert((int)lay.moe.moe.w_rk_up.size() == nc);
+                assert((int)lay.moe.moe.w_rk_dn.size() == nc);
+                assert(!lay.moe.has_lat_q);
+                if (lay.bl.ffn_at == 16) lay16 = &lay;
+            }
+        }
+        assert(n_rk_layers == 12 && lay16 != nullptr);
+        assert(!m.mtp_moe.moe.c.expert_ragged);
+
+        int n_rk_w = 0;
+        for (const auto& rw : b.weights) {
+            if (rw.name.find(".rk.") != std::string::npos) {
+                assert(rw.d.dtype == RAD_U32 && rw.d.rank == 3);
+                assert(rw.d.shard == RAD_SHARD_NONE);
+                ++n_rk_w;
+            }
+            for (int dl : dead_layers) {
+                const std::string p_up = "blk." + std::to_string(dl) + ".ffn_up_exps.";
+                const std::string p_dn = "blk." + std::to_string(dl) + ".ffn_down_exps.";
+                if ((rw.name.rfind(p_up, 0) == 0 || rw.name.rfind(p_dn, 0) == 0) &&
+                    rw.name.find(".rk.") == std::string::npos) {
+                    assert(false && "dead ragged layer must not declare uncompacted expert weights");
+                }
+            }
+        }
+        assert(n_rk_w == 12 * 2 * nc);
+
+        int n_up_rk = 0, n_dn_rk = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == KTQI_OP_MOE_UP_RK) {
+                ++n_up_rk;
+                assert(op_param_i(o, "K") == 1536);
+                assert(op_param_i(o, "n_expert") == 512 / world);
+                assert(op_param_i(o, "chunk_exp") == 64);
+                assert(op_param_i(o, "h_rot") == 1);
+                assert(op_param_s(o, "dtype") == "2");
+                assert(op_param_s(o, "codebook") == "mad");
+                assert(op_param_s(o, "act") == "relu2");
+                assert((int)o.w.size() == 2 * nc);
+            }
+            if (o.op == KTQI_OP_MOE_DN_RK) {
+                ++n_dn_rk;
+                assert(op_param_i(o, "N") == 1536);
+                assert(op_param_i(o, "n_expert") == 512 / world);
+                assert(op_param_i(o, "chunk_exp") == 64);
+                assert(op_param_i(o, "h_rot") == 1);
+                assert(op_param_s(o, "dtype") == "2.5");
+                assert(op_param_s(o, "codebook") == "mad");
+                assert((int)o.w.size() == nc);
+            }
+        }
+        assert(n_up_rk == 12 && n_dn_rk == 12);
+
+        /* Verify L16 per-rank max_W_layer matches max across owned chunks [c0, c0+nc). */
+        int64_t expect_l16_w = 0;
+        for (int c = c0; c < c0 + nc; ++c)
+            expect_l16_w = std::max<int64_t>(expect_l16_w, (16 + (c % 3)) * 128);
+        assert(lay16->moe.moe.rk_max_W_layer == expect_l16_w);
+
+        /* Step L16 at decode (T=4) and prefill (T=64) and lint every issued operand. */
+        for (int64_t T : { (int64_t)4, (int64_t)64 }) {
+            std::vector<int32_t> tok_ids((size_t)T, 1);
+            int32_t cu[2] = { 0, (int32_t)T };
+            RadBatch batch{};
+            batch.n_tok = T;
+            batch.n_seq = 1;
+            batch.token_ids = tok_ids.data();
+            batch.cu_seqlens = cu;
+            RadCtx c{ &b, &batch };
+            c.rank = rank;
+            c.world = world;
+            c.slot_base = 0;
+            RAD_ISSUE_N(&c, m.embed, T, praw(batch.token_ids, RAD_I32, T), RAD_W(m.token),
+                        brows(m.embd, T));
+            m.enter.step(&c, m.embd, m.S, T);
+            lay16->route_read.step(&c, T);
+            lay16->moe.step_pre_ar(&c, &batch);
+            lay16->ffn_read.step(&c, T);
+            lay16->moe.step_post_ar(&c, &batch);
+            bool saw_up = false, saw_dn = false;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == KTQI_OP_MOE_UP_RK) {
+                    saw_up = true;
+                    assert(is.opd.size() == KTQI_UPRK_N_OPD);
+                    for (int ci = 0; ci < nc; ++ci) {
+                        assert(is.opd[KTQI_UPRK_UP(ci)].kind == RAD_OPK_WEIGHT);
+                        assert(is.opd[KTQI_UPRK_DN(ci)].kind == RAD_OPK_WEIGHT);
+                    }
+                    for (int ci = nc; ci < 8; ++ci) {
+                        assert(is.opd[KTQI_UPRK_UP(ci)].kind == RAD_OPK_NONE);
+                        assert(is.opd[KTQI_UPRK_DN(ci)].kind == RAD_OPK_NONE);
+                    }
+                }
+                if (ro->op == KTQI_OP_MOE_DN_RK) {
+                    saw_dn = true;
+                    assert(is.opd.size() == KTQI_DNRK_N_OPD);
+                    for (int ci = 0; ci < nc; ++ci)
+                        assert(is.opd[KTQI_DNRK_DN0 + ci].kind == RAD_OPK_WEIGHT);
+                    for (int ci = nc; ci < 8; ++ci)
+                        assert(is.opd[KTQI_DNRK_DN0 + ci].kind == RAD_OPK_NONE);
+                }
+            }
+            assert(saw_up && saw_dn);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+    std::printf("  -> NemoChonk-Flash-422B Ragged-KTQ-v1 (TP1/TP4/TP8, 12 dead + 24 live + lint_step) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2161,6 +2429,7 @@ int main() {
     test_flash422b_sdsa_mtp_seq_and_l3_multi_seq();
     test_flash422b_sdsa_tpn_row_shard();
     test_flash422b_mxfp4_up_mod4_and_stock_fallbacks();
+    test_flash422b_ragged_tp1_tp4_tp8();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
