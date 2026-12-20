@@ -839,26 +839,28 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
     const long grp = (long)r4d_geti_or(a, "group", 256);
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
     if (n != 3072 || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
-    if (tx->rank != 2 || tq->rank != 2 || ts8->rank != 2 ||
-        tx->stride[1] != 1 || tq->stride[1] != 1 || ts8->stride[1] != 1 ||
-        (long)tx->shape[1] < n || (long)tq->shape[1] < n || (long)ts8->shape[1] < n / grp ||
+    long long xr = 0, qr = 0, sr = 0;
+    const long long x_ld = r4d_rows_pitch_ge(tx, n, &xr);
+    const long long q_ld = r4d_rows_pitch_ge(tq, n, &qr);
+    const long long s_ld = r4d_rows_pitch_ge(ts8, n / grp, &sr);
+    if (x_ld < n || q_ld < n || s_ld < n / grp || xr < 1 || qr < 1 || sr < 1 ||
         r4d_numel(tw) < n || (bptr && r4d_numel(tb) < n))
         return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)tx->data & 15u) || (tx->stride[0] & 7) ||
-        ((uintptr_t)tq->data & 7u)  || (tq->stride[0] & 7))
+    if (((uintptr_t)tx->data & 15u) || (x_ld & 7) ||
+        ((uintptr_t)tq->data & 7u)  || (q_ld & 7))
         return R4D_NO(RAD_E_ALIGN);
 
-    const long M_x = (long)tx->shape[0];
-    const long M   = std::min<long>(M_x, (long)r4d_geti_or(a, "M", M_x));
-    if (M < 1 || M > 65535 || (long)tq->shape[0] < M || (long)ts8->shape[0] < M)
+    const long M = std::min<long>((long)xr, (long)r4d_geti_or(a, "M", xr));
+    if (M < 1 || M > 65535 || qr < M || sr < M)
         return R4D_NO(RAD_E_SHAPE);
 
     long xo_ld = 0;
     if (xoptr) {
-        if (txo->rank != 2 || txo->stride[1] != 1 || (long)txo->shape[0] < M ||
-            (long)txo->shape[1] < n || ((uintptr_t)xoptr & 15u) || (txo->stride[0] & 7))
+        long long xor_ = 0;
+        const long long xop = r4d_rows_pitch_ge(txo, n, &xor_);
+        if (xop < n || xor_ < M || ((uintptr_t)xoptr & 15u) || (xop & 7))
             return R4D_NO(RAD_E_ALIGN);
-        xo_ld = (long)txo->stride[0];
+        xo_ld = (long)xop;
     }
 
     const bool wf32 = (tw->dtype == RAD_F32);
@@ -871,7 +873,7 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
              grid, dim3(kLnHqThreads), 0,                                                        \
              (const uint16_t*)tx->data, tw->data, bptr,                                          \
              (int8_t*)tq->data, (float*)ts8->data, xoptr,                                        \
-             (uint32_t)M, eps, (long)tx->stride[0], (long)tq->stride[0], (long)ts8->stride[0], xo_ld)
+             (uint32_t)M, eps, (long)x_ld, (long)q_ld, (long)s_ld, xo_ld)
 
     if (wf32) {
         if (grp == 256) return ch ? LNHQ_EMIT(true,  2, r4dchain) : LNHQ_EMIT(true,  2, R4dUnchained);

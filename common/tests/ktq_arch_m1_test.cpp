@@ -22,6 +22,7 @@
 #include "ktq_fuse.h"
 #include "rad_block_mlp_ktq.h"
 #include "rad_block_moe_q_ktq.h"
+#include "../r4d/r4d_args.h"
 #include "../../plugins/hyv4flash_ktq/hyv4flash_moe.h"
 
 #include <cassert>
@@ -2421,6 +2422,41 @@ static void test_r2_audit_contracts() {
             });
         }
         for (auto& th : ths) th.join();
+    }
+    /* Issue #404 contract: r4d_rows_pitch_ge accepts 1D, 2D exact/padded, and 3D [M, H, D]. */
+    {
+        long long rows = 0;
+        RadTensor t3d{};
+        t3d.dtype = RAD_BF16;
+        t3d.rank = 3;
+        t3d.shape[0] = 64; t3d.shape[1] = 24; t3d.shape[2] = 128;
+        t3d.stride[0] = 3072; t3d.stride[1] = 128; t3d.stride[2] = 1;
+        assert(r4d_rows_pitch_ge(&t3d, 3072, &rows) == 3072 && rows == 64);
+
+        /* Row-padded 3D [64, 24, 128] with stride[0] = 3200. */
+        t3d.stride[0] = 3200;
+        assert(r4d_rows_pitch_ge(&t3d, 3072, &rows) == 3200 && rows == 64);
+
+        /* Non-contiguous inner axis must refuse. */
+        t3d.stride[1] = 160;
+        assert(r4d_rows_pitch_ge(&t3d, 3072, &rows) == -1);
+
+        /* 2D padded/column-sliced [64, 4096] read at n=3072. */
+        RadTensor t2d{};
+        t2d.dtype = RAD_BF16;
+        t2d.rank = 2;
+        t2d.shape[0] = 64; t2d.shape[1] = 4096;
+        t2d.stride[0] = 4096; t2d.stride[1] = 1;
+        assert(r4d_rows_pitch_ge(&t2d, 3072, &rows) == 4096 && rows == 64);
+
+        /* 1D [3072] and [6144]. */
+        RadTensor t1d{};
+        t1d.dtype = RAD_BF16;
+        t1d.rank = 1;
+        t1d.shape[0] = 3072; t1d.stride[0] = 1;
+        assert(r4d_rows_pitch_ge(&t1d, 3072, &rows) == 3072 && rows == 1);
+        t1d.shape[0] = 6144;
+        assert(r4d_rows_pitch_ge(&t1d, 3072, &rows) == 3072 && rows == 2);
     }
     std::printf("  -> OK\n");
 }
