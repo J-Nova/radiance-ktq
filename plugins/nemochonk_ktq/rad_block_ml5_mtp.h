@@ -155,7 +155,7 @@ struct Ml5Mtp {
             return false;
         const char* dhn = nm.f("draft_head.weight");
         RadEncoding e{};
-        int64_t dh_shape[4] = {};
+        int64_t dh_shape[RAD_MAX_RANK] = {};
         uint32_t dh_rank = 0;
         return rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
                e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
@@ -520,7 +520,7 @@ struct Ml5Mtp {
             const char* dhn = nm.f("draft_head.weight");
             {
                 RadEncoding e{};
-                int64_t dh_shape[4] = {};
+                int64_t dh_shape[RAD_MAX_RANK] = {};
                 uint32_t dh_rank = 0;
                 if (rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
                     e.n_planes > 0 && e.plane[0].dtype == RAD_U2) {
@@ -528,7 +528,7 @@ struct Ml5Mtp {
                     const char* idn = nm.f("draft_vocab.ids");
                     if (map_copy(b, idn, idn) >= 0) {
                         RadEncoding eid{};
-                        int64_t id_shape[4] = {};
+                        int64_t id_shape[RAD_MAX_RANK] = {};
                         uint32_t id_rank = 0;
                         if (rad_weight_encoding(b, idn, &eid, id_shape, &id_rank) == RAD_OK &&
                             id_rank == 1 && id_shape[0] > 0 && id_shape[0] < g.n_vocab_all &&
