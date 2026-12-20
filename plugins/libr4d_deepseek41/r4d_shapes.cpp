@@ -25,11 +25,15 @@ uint32_t sh_dtype_of(const char* s, uint32_t dflt = RAD_BF16) {
     if (!s) return dflt;
     if (!std::strcmp(s, "bf16")) return RAD_BF16;
     if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return RAD_F16;
+    if (!std::strcmp(s, "i16")) return RAD_I16;
+    if (!std::strcmp(s, "u16")) return RAD_U16;
     if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return RAD_F32;
     if (!std::strcmp(s, "i32")) return RAD_I32;
+    if (!std::strcmp(s, "u32")) return RAD_U32;
     if (!std::strcmp(s, "i8")) return RAD_I8;
     if (!std::strcmp(s, "u8")) return RAD_U8;
     if (!std::strcmp(s, "fp8_e4m3")) return RAD_F8E4M3;
+    if (!std::strcmp(s, "fp8_e5m2")) return RAD_F8E5M2;
     return dflt;
 }
 

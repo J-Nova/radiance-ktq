@@ -248,22 +248,22 @@ static const RadConstraint cAr8F32Host[] = {
 };
 
 static const RadConstraint cAg8B16P2p[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16"), C_P2P,
+    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 i16 u16"), C_P2P,
 };
 static const RadConstraint cAg8B16Host[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16"), C_NOP2P,
+    C_EQ("world_size", 8), C_IN("dtype", "bf16 fp16 f16 i16 u16"), C_NOP2P,
 };
 static const RadConstraint cAg8B32P2p[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "f32 fp32 i32"), C_P2P,
+    C_EQ("world_size", 8), C_IN("dtype", "f32 fp32 i32 u32"), C_P2P,
 };
 static const RadConstraint cAg8B32Host[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "f32 fp32 i32"), C_NOP2P,
+    C_EQ("world_size", 8), C_IN("dtype", "f32 fp32 i32 u32"), C_NOP2P,
 };
 static const RadConstraint cAg8B8P2p[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "i8 u8 fp8_e4m3"), C_P2P,
+    C_EQ("world_size", 8), C_IN("dtype", "i8 u8 fp8_e4m3 fp8_e5m2"), C_P2P,
 };
 static const RadConstraint cAg8B8Host[] = {
-    C_EQ("world_size", 8), C_IN("dtype", "i8 u8 fp8_e4m3"), C_NOP2P,
+    C_EQ("world_size", 8), C_IN("dtype", "i8 u8 fp8_e4m3 fp8_e5m2"), C_NOP2P,
 };
 
 static const RadConstraint cAr8MhcPcnP2p[] = {
@@ -382,37 +382,37 @@ static const RadKernelInfo kRows[] = {
     /* 4-9: 8-rank chained all_gather (P2P + host twins across 16-bit, 32-bit, 8-bit). */
     { "ds41_ag8_b16", "all_gather", "ar",
       "8-rank chained P2P all-gather (16-bit elements)",
-      "world_size=8, bf16/fp16, any numel >= 1, P2P", "exact placement",
+      "world_size=8, bf16/fp16/i16/u16, any numel >= 1, P2P", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cAg8B16P2p), NOTUNE,
       r4d_rad_ds41_ar8_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },
     { "ds41_ag8_b16_host", "all_gather", "ar",
       "8-rank chained host-mailbox all-gather (16-bit elements)",
-      "world_size=8, bf16/fp16, any numel >= 1, host mailbox", "exact placement",
+      "world_size=8, bf16/fp16/i16/u16, any numel >= 1, host mailbox", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41 - 10, ROW(cAg8B16Host), NOTUNE,
       r4d_rad_ds41_ar8_host_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },
     { "ds41_ag8_b32", "all_gather", "ar",
       "8-rank chained P2P all-gather (32-bit elements)",
-      "world_size=8, f32/fp32/i32, any numel >= 1, P2P", "exact placement",
+      "world_size=8, f32/fp32/i32/u32, any numel >= 1, P2P", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cAg8B32P2p), NOTUNE,
       r4d_rad_ds41_ar8_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },
     { "ds41_ag8_b32_host", "all_gather", "ar",
       "8-rank chained host-mailbox all-gather (32-bit elements)",
-      "world_size=8, f32/fp32/i32, any numel >= 1, host mailbox", "exact placement",
+      "world_size=8, f32/fp32/i32/u32, any numel >= 1, host mailbox", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41 - 10, ROW(cAg8B32Host), NOTUNE,
       r4d_rad_ds41_ar8_host_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },
     { "ds41_ag8_b8", "all_gather", "ar",
       "8-rank chained P2P all-gather (8-bit elements)",
-      "world_size=8, i8/u8/fp8_e4m3, any numel >= 1, P2P", "exact placement",
+      "world_size=8, i8/u8/fp8_e4m3/fp8_e5m2, any numel >= 1, P2P", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41, ROW(cAg8B8P2p), NOTUNE,
       r4d_rad_ds41_ar8_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },
     { "ds41_ag8_b8_host", "all_gather", "ar",
       "8-rank chained host-mailbox all-gather (8-bit elements)",
-      "world_size=8, i8/u8/fp8_e4m3, any numel >= 1, host mailbox", "exact placement",
+      "world_size=8, i8/u8/fp8_e4m3/fp8_e5m2, any numel >= 1, host mailbox", "exact placement",
       RAD_DOMAIN_DEVICE, R4D_PRIO_DS41 - 10, ROW(cAg8B8Host), NOTUNE,
       r4d_rad_ds41_ar8_host_init, r4d_rad_ds41_ar8_fini, r4d_rad_ds41_ag8,
       nullptr, nullptr, nullptr, r4d_shape_ds41_all_gather, nullptr, nullptr, 0 },

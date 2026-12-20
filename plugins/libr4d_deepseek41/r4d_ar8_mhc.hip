@@ -60,16 +60,14 @@ inline long ds41_link_gate(const RadArgs* a) {
     long long g = 0;
     return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
 }
-inline int ds41_ag_rad_dtype(const char* s) {
-    if (!s) return -1;
-    if (!std::strcmp(s, "bf16")) return RAD_BF16;
-    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return RAD_F16;
-    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32")) return RAD_F32;
-    if (!std::strcmp(s, "i32")) return RAD_I32;
-    if (!std::strcmp(s, "i8")) return RAD_I8;
-    if (!std::strcmp(s, "u8")) return RAD_U8;
-    if (!std::strcmp(s, "fp8_e4m3")) return RAD_F8E4M3;
-    return -1;
+/* all_gather copies raw element bytes without interpreting values; callers frequently pass
+ * same-width integer tensors (such as i32 sparse indexer tables) through the f32 4-byte band. */
+inline bool ds41_ag_dtype_ok(uint32_t dt, int esize) {
+    if (esize == 4) return dt == RAD_F32 || dt == RAD_I32 || dt == RAD_U32;
+    if (esize == 2) return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_I16 || dt == RAD_U16;
+    if (esize == 1) return dt == RAD_I8 || dt == RAD_U8 || dt == RAD_F8E4M3 ||
+                           dt == RAD_F8E5M2 || dt == RAD_BOOL || dt == RAD_E8M0;
+    return false;
 }
 inline int ds41_ar8_max_blocks() {
     if (const char* e = std::getenv("R4D_AR_MAX_BLOCKS")) {
@@ -1417,10 +1415,10 @@ extern "C" int r4d_rad_ds41_ag8(const RadArgs* a, RadStream stream) {
 
     const char* dt_s = r4d_gets(a, "dtype");
     const int dt = r4d_ag_dtype_code(dt_s);
-    const int want_dt = ds41_ag_rad_dtype(dt_s);
-    if (dt < 0 || want_dt < 0) return R4D_NO(RAD_E_DTYPE);
-    if ((int)tx->dtype != want_dt || (int)ty->dtype != want_dt) return R4D_NO(RAD_E_DTYPE);
+    if (dt < 0) return R4D_NO(RAD_E_DTYPE);
     const int esize = r4d_ag_esize(dt);
+    if (tx->dtype != ty->dtype || !ds41_ag_dtype_ok(tx->dtype, esize))
+        return R4D_NO(RAD_E_DTYPE);
     const long long numel = r4d_numel(tx);
     if (numel <= 0) return R4D_NO(RAD_E_SHAPE);
     const long long nbytes = numel * (long long)esize;

@@ -82,9 +82,15 @@ int r4d_shape_ds41_rope_rt(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 static inline int r4d_ag_dtype_code(const char* s) {
     if (!s) return -1;
     if (!std::strcmp(s, "bf16")) return 0;
-    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16")) return 1;
-    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32") || !std::strcmp(s, "i32")) return 2;
-    if (!std::strcmp(s, "i8") || !std::strcmp(s, "u8") || !std::strcmp(s, "fp8_e4m3")) return 3;
+    if (!std::strcmp(s, "fp16") || !std::strcmp(s, "f16") ||
+        !std::strcmp(s, "i16") || !std::strcmp(s, "u16"))
+        return 1;
+    if (!std::strcmp(s, "fp32") || !std::strcmp(s, "f32") ||
+        !std::strcmp(s, "i32") || !std::strcmp(s, "u32"))
+        return 2;
+    if (!std::strcmp(s, "i8") || !std::strcmp(s, "u8") ||
+        !std::strcmp(s, "fp8_e4m3") || !std::strcmp(s, "fp8_e5m2"))
+        return 3;
     return -1;
 }
 

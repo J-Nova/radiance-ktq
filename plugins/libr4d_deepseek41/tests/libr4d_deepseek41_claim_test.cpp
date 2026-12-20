@@ -331,6 +331,43 @@ void test_claims(const std::string& so) {
             check(k->init(ps, 5, 0, 8, &inst) == RAD_E_UNSUPPORTED && inst == nullptr,
                   "ar8 init rejects wire != 0");
         }
+
+        /* 7. all_gather b32 / b16 rows cover same-width integer and float dtypes in constraints and shapes. */
+        if (const RadKernelInfo* k = find_row("ds41_ag8_b32")) {
+            bool has_b32_dts = false;
+            for (int c = 0; c < k->n_constraints; ++c) {
+                if (k->constraints[c].op == RAD_C_IN && k->constraints[c].key &&
+                    std::strcmp(k->constraints[c].key, "dtype") == 0 &&
+                    std::strstr(k->constraints[c].sval, "f32") &&
+                    std::strstr(k->constraints[c].sval, "i32") &&
+                    std::strstr(k->constraints[c].sval, "u32"))
+                    has_b32_dts = true;
+            }
+            check(has_b32_dts, "ds41_ag8_b32 constraint includes f32, i32, u32");
+            RadParam ps_i32[] = {
+                RAD_INT("world_size", 8), RAD_INT("numel", 218624), RAD_STR("dtype", "i32"),
+            };
+            RadOpdDesc d0{}, d1{};
+            check(k->opd_shape(ps_i32, 3, 0, &d0) == RAD_OK && d0.dtype == RAD_I32 &&
+                      d0.shape[0] == 218624,
+                  "ds41_ag8_b32 opd_shape(i32) input");
+            check(k->opd_shape(ps_i32, 3, 1, &d1) == RAD_OK && d1.dtype == RAD_I32 &&
+                      d1.shape[0] == 8 * 218624,
+                  "ds41_ag8_b32 opd_shape(i32) output");
+        }
+        if (const RadKernelInfo* k = find_row("ds41_ag8_b16")) {
+            bool has_b16_dts = false;
+            for (int c = 0; c < k->n_constraints; ++c) {
+                if (k->constraints[c].op == RAD_C_IN && k->constraints[c].key &&
+                    std::strcmp(k->constraints[c].key, "dtype") == 0 &&
+                    std::strstr(k->constraints[c].sval, "bf16") &&
+                    std::strstr(k->constraints[c].sval, "f16") &&
+                    std::strstr(k->constraints[c].sval, "i16") &&
+                    std::strstr(k->constraints[c].sval, "u16"))
+                    has_b16_dts = true;
+            }
+            check(has_b16_dts, "ds41_ag8_b16 constraint includes bf16, f16, i16, u16");
+        }
     }
 
     if (kfd_fn) {

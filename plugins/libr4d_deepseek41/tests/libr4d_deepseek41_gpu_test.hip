@@ -1615,15 +1615,22 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
     }
     check(err.load() == 0, "8-rank all_reduce (bf16/f32, 1-shot/2-shot, chain 0/1) bit-exact");
 
-    /* 8b: all_gather contiguous (bf16) and row-interleaved (f32, row=4 DSpark keys) */
-    for (int mode = 0; mode <= 1; ++mode) {
-        const RadKernelInfo* k = mode ? k_ag_b32 : k_ag_b16;
-        const int rows = 4, cols = mode ? 4 : 64, N = rows * cols;
+    /* 8b: all_gather contiguous (bf16/u16), row-interleaved (f32, row=4 DSpark keys), and
+     * same-width 4-byte integer operands (i32/u32 2D sparse indexer tables under dtype=f32). */
+    for (int mode = 0; mode <= 3; ++mode) {
+        const bool is32 = (mode == 1 || mode == 2 || mode == 3);
+        const bool row_mode = (mode == 1);
+        const RadKernelInfo* k = is32 ? k_ag_b32 : k_ag_b16;
+        const int rows = 4, cols = row_mode ? 4 : 64, N = rows * cols;
+        const uint32_t opd_dt = (mode == 0) ? RAD_BF16
+                              : (mode == 1) ? RAD_F32
+                              : (mode == 2) ? RAD_I32
+                                            : RAD_U32;
         const long long grp = 8200 + mode;
         std::vector<std::vector<uint32_t>> in32(WS);
         std::vector<std::vector<uint16_t>> in16(WS);
         for (int r = 0; r < WS; ++r) {
-            if (mode) {
+            if (is32) {
                 in32[r].resize(N);
                 for (int i = 0; i < N; ++i) in32[r][i] = (uint32_t)((r + 1) * 10000 + i);
             } else {
@@ -1631,13 +1638,17 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
                 for (int i = 0; i < N; ++i) in16[r][i] = (uint16_t)((r + 1) * 1000 + i);
             }
         }
-        std::vector<uint32_t> ref32(mode ? WS * N : 0);
-        std::vector<uint16_t> ref16(mode ? 0 : WS * N);
-        if (mode) {
+        std::vector<uint32_t> ref32(is32 ? WS * N : 0);
+        std::vector<uint16_t> ref16(is32 ? 0 : WS * N);
+        if (row_mode) {
             for (int m = 0; m < rows; ++m)
                 for (int r = 0; r < WS; ++r)
                     for (int c = 0; c < cols; ++c)
                         ref32[((size_t)m * WS + r) * cols + c] = in32[r][(size_t)m * cols + c];
+        } else if (is32) {
+            for (int r = 0; r < WS; ++r)
+                for (int i = 0; i < N; ++i)
+                    ref32[(size_t)r * N + i] = in32[r][i];
         } else {
             for (int r = 0; r < WS; ++r)
                 for (int i = 0; i < N; ++i)
@@ -1652,31 +1663,44 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
                 HIP_OK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
                 RadParam init_p[] = {
                     RAD_INT("world_size", WS), RAD_INT("numel", N),
-                    RAD_STR("dtype", mode ? "f32" : "bf16"), RAD_INT("row", mode ? cols : 0),
+                    RAD_STR("dtype", is32 ? "f32" : "bf16"), RAD_INT("row", row_mode ? cols : 0),
                     RAD_INT("tp_group", grp),
                 };
                 void* inst = nullptr;
                 if (k->init(init_p, 5, r, WS, &inst) != RAD_OK || !inst) { err.fetch_add(1); return; }
                 for (int chain = 0; chain <= 1; ++chain) {
-                    if (mode) {
+                    if (is32) {
                         DevBuf<uint32_t> dx(N), dy(WS * N);
                         dx.upload(in32[r]); dy.zero();
                         bar.wait();
-                        RadTensor ts[2] = { make_t1(dx.ptr, RAD_F32, N), make_t1(dy.ptr, RAD_F32, WS * N) };
+                        RadTensor ts[2] = {
+                            row_mode ? make_t1(dx.ptr, opd_dt, N) : make_t2(dx.ptr, opd_dt, rows, cols),
+                            row_mode ? make_t1(dy.ptr, opd_dt, WS * N) : make_t2(dy.ptr, opd_dt, WS * rows, cols),
+                        };
                         RadParam ps[] = {
                             RAD_INT("world_size", WS), RAD_INT("numel", N), RAD_STR("dtype", "f32"),
-                            RAD_INT("row", cols), RAD_INT("chain", chain),
+                            RAD_INT("row", row_mode ? cols : 0), RAD_INT("chain", chain),
                         };
                         RadArgs a{}; a.t = ts; a.n_t = 2; a.p = ps; a.n_p = 5; a.instance = inst;
                         if (k->launch(&a, st) != RAD_OK) err.fetch_add(1);
                         HIP_OK(hipStreamSynchronize(st));
                         bar.wait();
                         if (dy.download() != ref32) err.fetch_add(1);
+                        if (mode == 2 && chain == 0 && r == 0) {
+                            /* Negative checks (pre-launch validation, no collective barrier). */
+                            RadTensor bad_mix[2] = { make_t1(dx.ptr, RAD_I32, N), make_t1(dy.ptr, RAD_F32, WS * N) };
+                            RadArgs am{}; am.t = bad_mix; am.n_t = 2; am.p = ps; am.n_p = 5; am.instance = inst;
+                            if (k->launch(&am, st) != RAD_E_DTYPE) err.fetch_add(1);
+                            RadTensor bad_w[2] = { make_t1(dx.ptr, RAD_BF16, N), make_t1(dy.ptr, RAD_BF16, WS * N) };
+                            RadArgs aw{}; aw.t = bad_w; aw.n_t = 2; aw.p = ps; aw.n_p = 5; aw.instance = inst;
+                            if (k->launch(&aw, st) != RAD_E_DTYPE) err.fetch_add(1);
+                        }
                     } else {
                         DevBuf<uint16_t> dx(N), dy(WS * N);
                         dx.upload(in16[r]); dy.zero();
                         bar.wait();
-                        RadTensor ts[2] = { make_t1(dx.ptr, RAD_BF16, N), make_t1(dy.ptr, RAD_BF16, WS * N) };
+                        const uint32_t dt16 = chain ? RAD_U16 : RAD_BF16;
+                        RadTensor ts[2] = { make_t1(dx.ptr, dt16, N), make_t1(dy.ptr, dt16, WS * N) };
                         RadParam ps[] = {
                             RAD_INT("world_size", WS), RAD_INT("numel", N), RAD_STR("dtype", "bf16"),
                             RAD_INT("row", 0), RAD_INT("chain", chain),
@@ -1694,7 +1718,7 @@ void test_8rank_collectives(const Plugin& pl, int ngpu) {
         }
         for (auto& t : ths) t.join();
     }
-    check(err.load() == 0, "8-rank all_gather (contiguous + row-interleaved, chain 0/1) bit-exact");
+    check(err.load() == 0, "8-rank all_gather (bf16/u16 + f32/i32/u32 contiguous & row-interleaved, chain 0/1) bit-exact");
 
     /* 8c: ar_mhc_post_collapse_rmsnorm (M=1,2 1-shot + M=6,17,32 2-shot tail via RADIANCE_DS41_AR8_TAIL=4) */
     setenv("RADIANCE_DS41_AR8_TAIL", "4", 1);
