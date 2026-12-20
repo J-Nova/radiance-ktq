@@ -87,6 +87,18 @@ const rad_fake::RecWeight* find_weight(const RadBuilder& b, const char* name) {
     return nullptr;
 }
 
+double op_param_f(const rad_fake::RecOp& o, const char* key, double dflt = -999999.0) {
+    for (const auto& p : o.p)
+        if (p.key == key) return p.dval;
+    return dflt;
+}
+
+bool buf_is_concurrent(const RadBuilder& b, rad_buf id) {
+    for (rad_buf c : b.concurrent)
+        if (c == id) return true;
+    return false;
+}
+
 void test_configure_tp_and_pass_rows() {
     NemoChonkFfnShape s{};
     s.embd = 3072;
@@ -522,6 +534,8 @@ void test_wide_write_prefill_fusions() {
     auto mk_geom = [](bool wire_exact, int world) {
         Geom g{};
         g.n_embd = 3072;
+        g.n_head_all = 16;
+        g.head_dim = 256;
         g.max_tok = 4096;
         g.max_seqs = 8;
         g.world = world;
@@ -697,6 +711,8 @@ void test_sdsa_mtp_pruning_and_l3_slicing() {
 
     Geom g{};
     g.n_embd = 3072;
+    g.n_head_all = 16;
+    g.head_dim = 256;
     g.n_vocab_all = 131072;
     g.n_vocab = 65536;
     g.vocab_off = 0;
@@ -1160,6 +1176,8 @@ void test_sdsa_tp2_row_shard() {
 
         Geom g{};
         g.n_embd = 3072;
+        g.n_head_all = 16;
+        g.head_dim = 256;
         g.max_tok = 4096;
         g.max_ctx = 65536;
         g.max_seqs = 8;
@@ -1261,6 +1279,689 @@ void test_sdsa_tp2_row_shard() {
         }
     }
     std::printf("  -> Sdsa TP2 query-row sharding (even 4096 + odd 513, rank 0/1) + fused pf o_q + lint_step OK\n");
+}
+
+void test_flash422b_declare_tp4_tp8() {
+    const std::string pat =
+        "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+    std::string sharing;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        if (i) sharing += ",";
+        sharing += (pat[i] == '*') ? "full" : "off";
+    }
+    std::vector<std::pair<std::string, std::string>> kvs = {
+        { "hybrid_layer_pattern", pat },
+        { "layer_naming_convention", "megatron" },
+        { "ffn_type", "squared_relu" },
+        { "squared_relu_tanh_clamp_scale", "16.0" },
+        { "tied_embeddings", "0" },
+        { "nope", "nope" },
+        { "residual.wide_residual.num_residuals", "3" },
+        { "residual.wide_residual.wide_embedding", "0" },
+        { "residual.wide_residual.retention.max_forget", "0.1" },
+        { "gdp.n_qk_heads", "40" },
+        { "gdp.n_v_heads", "40" },
+        { "gdp.qk_head_dim", "128" },
+        { "gdp.v_head_dim", "64" },
+        { "gdp.conv_kernel_size", "4" },
+        { "gdp.output_gate", "mamba2" },
+        { "gdp.decay.activation", "softplus" },
+        { "gdp.decay.lower_bound", "-20.0" },
+        { "gdp.num_householder", "3" },
+        { "dsa.topk", "2048" },
+        { "dsa.n_heads", "8" },
+        { "dsa.head_dim", "128" },
+        { "dsa.rope_head_dim", "0" },
+        { "dsa.norm_eps", "1e-6" },
+        { "dsa.sharing", sharing },
+        { "dsa.ssmax_scaling", "0" },
+        { "moe.num_experts", "512" },
+        { "moe.num_experts_per_tok", "10" },
+        { "moe.routed_scale", "3.16" },
+        { "moe.expert_hidden_dim", "7168" },
+        { "moe.num_shared_experts", "1" },
+        { "moe.expert_latent_dim", "1536" },
+        { "moe.expert_latent_rms_norm", "1" },
+        { "moe.shortcut_moe_pos1", "1" },
+        { "moe.renorm_strategy", "NORMALIZED_SIGMOID" },
+        { "moe.use_load_balancing_bias", "1" },
+        { "moe.router_bias_space", "logit" },
+        { "mtp.n_layers", "1" },
+        { "mtp.depth", "3" },
+        { "mtp.norm_strategy", "megatron" },
+        { "mtp.is_moe", "1" },
+        { "mtp.nope", "nope" },
+        { "mtp.dsa.topk", "2048" },
+        { "mtp.dsa.n_heads", "8" },
+        { "mtp.dsa.head_dim", "128" },
+        { "mtp.dsa.rope_head_dim", "0" },
+        { "mtp.dsa.norm_eps", "1e-6" },
+    };
+    std::vector<const char*> kk, vv;
+    for (const auto& kv : kvs) { kk.push_back(kv.first.c_str()); vv.push_back(kv.second.c_str()); }
+
+    RadModelMeta meta{};
+    meta.arch_id = "mistrallarge5";
+    meta.n_layers = 92;
+    meta.n_embd = 5632;
+    meta.n_head = 32;
+    meta.n_head_kv = 1;
+    meta.head_dim = 256;
+    meta.n_ff = 22528;
+    meta.n_vocab = 262144;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps = 1e-5f;
+    meta.rope_theta = 10000.0f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)kk.size();
+    meta.kv_key = kk.data();
+    meta.kv_val = vv.data();
+
+    RadArchProbe pr{};
+    assert(nemochonk_ktq::probe(&meta, &pr) == RAD_OK);
+    assert(pr.chain_pays == RAD_CHAIN_ALWAYS && pr.kv_fp8_ok == 1 && pr.draft_depth == 3);
+
+    RadEncoding id_enc{};
+    rad_enc_clear(&id_enc);
+    rad_enc_copy_str(id_enc.scheme, "plain");
+    rad_enc_add_plane(&id_enc, "codes", RAD_I32, 1, 1);
+
+    auto run_case = [&](int world, bool tp4_gdp_i8, bool shortlist_mtp, bool wire_exact) {
+        RadBuilder b{};
+        auto add_enc = [&](const std::string& k, RadEncoding e) {
+            b.encs.push_back({ k, e });
+        };
+        add_enc("token_embd.weight", mk_bf16());
+        add_enc("mtp.eh_proj.weight", mk_iq8r(256));
+        add_enc("mtp_linear.weight", mk_iq8r(256));
+        if (shortlist_mtp) {
+            add_enc("mtp.draft_head.weight", mk_u2_head());
+            add_enc("mtp.draft_vocab.ids", id_enc);
+            b.shapes["mtp.draft_head.weight"] = { 131072, 5632 };
+            b.shapes["mtp.draft_vocab.ids"] = { 131072 };
+        }
+        add_enc("ffn_up.weight", mk_iq8r(256));
+        add_enc("ffn_down.weight", mk_iq8r(256));
+        add_enc("ffn_up_shexp.weight", mk_iq8r(256));
+        add_enc("ffn_down_shexp.weight", mk_iq8r(128));
+        add_enc("ffn_latent_in.weight", mk_iq8r(256));
+        add_enc("ffn_latent_out.weight", mk_iq8r(128));
+        add_enc("ffn_gate_inp.weight", mk_bf16());
+        add_enc("ffn_up_exps.weight", mk_mxfp4());
+        add_enc("ffn_down_exps.weight", mk_mxfp4());
+        add_enc("gdp_in.weight", mk_iq8r(256));
+        add_enc("gdp_out.weight", tp4_gdp_i8 ? mk_iq8r(128) : mk_bf16());
+        add_enc("attn_qkv.weight", mk_iq8r(256));
+        add_enc("attn_idx_wq_b.weight", mk_iq8r(256));
+        add_enc("attn_output.weight", mk_iq8r(256));
+        /* Must come after attn_output.weight because RadBuilder matches b.encs by substring. */
+        add_enc("output.weight", mk_iq8r(128));
+
+        RadBuildCtx ctx{};
+        ctx.world_size = world;
+        ctx.rank = 0;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = wire_exact ? 0 : 1;
+
+        unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+        unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.s.n_gdp == 40 && m.s.n_sdsa == 12 && m.s.n_dense == 4 && m.s.n_moe == 36);
+        assert(m.s.idx_heads == 8 && m.s.moe.router_bias_logit);
+        assert(m.s.gdp.decay_lower_bound == -20.0);
+        assert(m.sff_g8 == 128 && m.have_mtp);
+        /* BUG-3: sequential MTP gates shortcut_moe / sn off. */
+        assert(!m.mtp_shortcut_moe && m.mtp.sn == 0);
+        assert(m.mtp_moe_wire.shortcut.x == m.act.x);
+        assert(find_weight(b, "mtp.blk.92.route_norm.weight") == nullptr);
+        /* BUG-4: default draft_vocab_parts enables exact logit_rerank on TP4 and TP8. */
+        assert(m.draft_vocab_parts >= world && (m.draft_vocab_parts % world) == 0);
+        if (shortlist_mtp) {
+            assert(m.mtp.q2 && m.mtp.shortlist_rows == 131072);
+            assert(m.mtp.dhead.op_drerank != 0);
+        }
+
+        int n_clamp_a = 0, n_logit_topk = 0, n_logit_scatter = 0, n_logit_fused = 0;
+        int n_ln_hq_5632 = 0, n_ar_ln4 = 0;
+        for (const auto& o : b.ops) {
+            if (o.op == "nemo_gdp_clamp_a") ++n_clamp_a;
+            if (o.op == "nemo_router_sigmoid_topk") {
+                assert(op_param_i(o, "bias_logit") == 1);
+                ++n_logit_topk;
+            }
+            if (o.op == "nemo_router_sigmoid_topk_scatter") {
+                assert(op_param_i(o, "bias_logit") == 1);
+                ++n_logit_scatter;
+            }
+            if (o.op == "nemo_router_sigmoid_gemm_topk_scatter") {
+                assert(op_param_i(o, "bias_logit") == 1);
+                ++n_logit_fused;
+            }
+            if (o.op == "layernorm_had_quant_i8g" && op_param_i(o, "n") == 5632)
+                ++n_ln_hq_5632;
+            if (o.op == "ar_rmsnorm_had_quant_i8g" && op_param_i(o, "world_size") == 4 &&
+                op_param_i(o, "wire") == 0 && op_param_i(o, "group") == 128)
+                ++n_ar_ln4;
+        }
+        assert(n_clamp_a == 40);
+        assert(n_logit_topk == 37);
+        assert(n_logit_scatter == 37);
+        assert(n_logit_fused == 37);
+        assert(n_ln_hq_5632 == 13); /* 12 trunk SDSA + 1 MTP SDSA */
+        if (world == 4 && wire_exact) assert(n_ar_ln4 >= 36);
+
+        /* BUG-1: bounded decay must disable gdp_update_fused22 even on TP4 gdp_out i8 g=128. */
+        int n_gdp = 0, n_moe = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.mixer == 'M') {
+                ++n_gdp;
+                assert(lay.gdp.op_clamp_a != 0);
+                assert(lay.gdp.op_update_fused22 == 0);
+                if (tp4_gdp_i8) assert(lay.gdp.out.probed_i8 && lay.gdp.out.probed_g8 == 128);
+            }
+            if (lay.bl.ffn == 'E') {
+                ++n_moe;
+                assert(lay.moe.shared.sharded);
+                assert(lay.moe.shared.n_ff == 7168 / world);
+                /* fc2 sharded only when (1536 % (world * 128)) == 0: true on TP4, false on TP8. */
+                assert(lay.moe.fc2_sharded == (world == 4));
+            }
+        }
+        assert(n_gdp == 40 && n_moe == 36);
+        assert(m.mtp_moe.shared.sharded && m.mtp_moe.shared.n_ff == 7168 / world);
+        assert(m.mtp_moe.fc2_sharded == (world == 4));
+
+        /* Full-step lint_step check on Flash TP4 & TP8 (decode T=4 + prefill T=1024). */
+        std::vector<int32_t> tok_ids(1024, 1), pos(1024, 0), slots(1024, 0), bt(8 * 64, 0);
+        int32_t cu1[2] = { 0, 4 }, cu_pf[2] = { 0, 1024 }, out1[1] = { 3 }, seq0[1] = { 0 };
+        int32_t seqused1[1] = { 64 };
+        std::vector<RadKVGroupBatch> kvb;
+        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
+        for (rad_kvgroup kg : kgs) {
+            if (!kg) continue;
+            RadKVGroupBatch kb{};
+            kb.group = kg;
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 64;
+            kb.seqused = seqused1;
+            kvb.push_back(kb);
+        }
+        for (int64_t T : { (int64_t)4, (int64_t)1024 }) {
+            cu1[1] = (int32_t)T;
+            out1[0] = (int32_t)(T - 1);
+            RadBatch batch{};
+            batch.n_tok = T;
+            batch.n_seq = 1;
+            batch.draft_pass = -1;
+            batch.n_out = 1;
+            batch.out_ids = out1;
+            batch.n_draft_out = 1;
+            batch.draft_out_ids = out1;
+            batch.seq_ids = seq0;
+            batch.token_ids = tok_ids.data();
+            batch.positions = pos.data();
+            batch.cu_seqlens = (T == 1024) ? cu_pf : cu1;
+            batch.kv = kvb.data();
+            batch.n_kv_groups = (int)kvb.size();
+            RadCtx sc{ &b, &batch };
+            nemochonk_ktq::step(&sc, &batch);
+            assert(report_lint(lint_step(b, { &sc })) == 0);
+        }
+    };
+
+    run_case(4, false, false, false);
+    run_case(4, true,  true,  true);
+    run_case(8, false, false, false);
+    run_case(8, false, true,  false);
+    std::printf("  -> NemoChonk-Flash-422B full declare + lint_step (TP4/TP8, BUG-1..4, fc2, ln_nq) OK\n");
+}
+
+void test_flash422b_sdsa_mtp_seq_and_l3_multi_seq() {
+    for (int world : { 4, 8 }) {
+        for (bool fuse_join : { true, false }) {
+            RadBuilder b{};
+            if (!fuse_join) {
+                b.undeclared.insert("mtp_ar_join_norm_had_quant_i8g");
+                b.undeclared.insert("mtp_join_norm_had_quant_i8g");
+            }
+            b.encs = {
+                { "attn_qkv.weight", mk_iq8r(256) },
+                { "wq.weight", mk_iq8r(256) },
+                { "wk.weight", mk_iq8r(256) },
+                { "wv.weight", mk_iq8r(256) },
+                { "attn_idx_wq_b.weight", mk_iq8r(256) },
+                { "indexer.wq_b.weight", mk_iq8r(256) },
+                { "attn_output.weight", mk_iq8r(256) },
+                { "wo.weight", mk_iq8r(256) },
+                { "mtp.eh_proj.weight", mk_iq8r(256) },
+                { "mtp_linear.weight", mk_iq8r(256) },
+                { "mtp.draft_head.weight", mk_u2_head() },
+            };
+            b.shapes["mtp.draft_head.weight"] = { 262144, 5632 };
+
+            const int64_t E = 5632, n_heads = 32, idx_heads = 8;
+            Geom g{};
+            g.n_embd = E;
+            g.n_head_all = n_heads;
+            g.head_dim = 256;
+            g.n_vocab_all = 262144;
+            g.n_vocab = 262144 / world;
+            g.vocab_off = 0;
+            g.max_tok = 4096;
+            g.max_ctx = 65536;
+            g.max_seqs = 8;
+            g.max_logit_rows = 32;
+            g.max_spec = 3;
+            g.world = world;
+            g.attn_world = world;
+            g.rank = 0;
+            g.dtype = "bf16";
+            g.act_dtype = RAD_BF16;
+            g.eps = 1e-5;
+            g.i8_group = 256;
+
+            Names nm{ "mtp" };
+            ActQ act{};
+            act.x = decl_b(&b, "act_x", RAD_BF16, { 4096, E });
+            act.q8 = decl_b(&b, "act_q", RAD_I8, { 4096, E });
+            act.s8 = decl_b(&b, "act_s", RAD_F32, { 4096, E / 256 });
+            act.g8 = 256; act.q8_fed = true; act.q8_rot = true;
+            rad_buf branch = decl_b(&b, "branch", RAD_BF16, { 4096, E });
+            rad_buf sout = decl_b(&b, "sout", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+            rad_buf fh = decl_b(&b, "fh", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+            rad_buf logits = decl_b(&b, "logits", RAD_F32, { 32, g.n_vocab }, RAD_BUF_PERSIST);
+            rad_weight tok = decl_w(&b, "tok", RAD_BF16, { g.n_vocab, E }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+            rad_weight head = decl_w(&b, "head", RAD_I8, { g.n_vocab, E }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+
+            Sdsa::Wire sw{};
+            sw.in = act;
+            sw.out = branch;
+            assert(Sdsa::declare_wire(&b, nm, g, &sw, idx_heads) == RAD_OK);
+
+            Ml5Mtp mtp{};
+            Ml5Mtp::Wire mw{};
+            mw.final_hidden = fh;
+            mw.logits = logits;
+            mw.branch = branch;
+            mw.sout = sout;
+            mw.token = tok;
+            mw.head = head;
+            mw.lm_ckpt = "output.weight";
+            mw.head_dtype = RAD_I8;
+            mw.act = act;
+            mw.shortcut_moe = false;
+            assert(mtp.declare_inputs(&b, g, mw, 92) == RAD_OK);
+            assert(mtp.sn == 0 && mtp.route_nq.op_norm == 0);
+
+            Sdsa sdsa{};
+            Sdsa::Caches caches{};
+            Sdsa::Config sc{};
+            sc.fp8_kv = true;
+            sc.reduce_out = false;
+            sc.prune_history = true;
+            sc.idx_heads = idx_heads;
+            assert(sdsa.declare(&b, nm, g, 92, sw, "mtp_layers.0.attention", &caches, sc) == RAD_OK);
+            assert(sdsa.op_qnorm_hq != 0 && sdsa.idx_heads == 8);
+            assert(mtp.declare_join(&b, false) == RAD_OK);
+            assert(mtp.declare_head(&b, false) == RAD_OK);
+            assert((mtp.op_join_ar_fused != 0) == fuse_join);
+
+            std::vector<int32_t> tok_ids(4096, 1), pos(4096, 0), slots(4096, 0), bt(8 * 4096, 0);
+            for (int i = 0; i < 4096; ++i) pos[i] = 61440 + i;
+            int32_t cu1[2] = { 0, 4096 }, cu2[3] = { 0, 2048, 4096 }, out1[1] = { 4095 };
+            int32_t seq_ids8[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+            int32_t seqused8[8] = { 512, 3000, 1024, 4096, 2500, 3100, 800, 1200 };
+            int32_t cu8[9] = { 0, 3, 6, 9, 12, 15, 18, 21, 24 };
+            int32_t draft_ids8[8] = { 2, 5, 8, 11, 14, 17, 20, 23 };
+            RadKVGroupBatch kvb[2] = {};
+            const rad_kvgroup kgs[2] = { caches.core, caches.index };
+            for (int i = 0; i < 2; ++i) {
+                kvb[i].group = kgs[i];
+                kvb[i].slot_mapping = slots.data();
+                kvb[i].block_table = bt.data();
+                kvb[i].block_table_pitch = 4096;
+                kvb[i].seqused = seqused8;
+            }
+
+            /* Multi-seq (S=2, T=4096, live_cols=65536) L3 slicing must pick matching fill op. */
+            {
+                RadBatch batch{};
+                batch.n_tok = 4096; batch.n_seq = 2; batch.draft_pass = -1;
+                batch.n_out = 1; batch.out_ids = out1;
+                batch.token_ids = tok_ids.data(); batch.positions = pos.data();
+                batch.cu_seqlens = cu2; batch.kv = kvb; batch.n_kv_groups = 2;
+                RadCtx c{ &b, &batch };
+                mtp.step_inputs(&c, &batch);
+                sdsa.step(&c, &batch);
+                int score_calls = 0;
+                int64_t fill_step = 0;
+                for (const auto& is : c.issues) {
+                    const auto* ro = b.op_of(is.op);
+                    if (ro->op == "fill") fill_step = -(int64_t)op_param_f(*ro, "value");
+                    if (ro->op == "dsa_token_score") {
+                        ++score_calls;
+                        assert(is.n == 256);
+                    }
+                }
+                assert(score_calls == 16 && fill_step == 256);
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+
+            /* BUG-2 + BUG-3: kv_only, tail1, pruned with sequential MTP (!shortcut_moe). */
+            {
+                RadBatch batch{};
+                batch.n_tok = 4096; batch.n_seq = 1; batch.draft_pass = -1; batch.n_draft_out = 0;
+                batch.token_ids = tok_ids.data(); batch.positions = pos.data();
+                batch.cu_seqlens = cu1; batch.kv = kvb; batch.n_kv_groups = 2;
+                RadCtx c{ &b, &batch };
+                mtp.step_inputs(&c, &batch);
+                sdsa.step_kv_only(&c, &batch);
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+            {
+                RadBatch batch{};
+                batch.n_tok = 4096; batch.n_seq = 1; batch.draft_pass = -1;
+                batch.n_out = 1; batch.out_ids = out1;
+                batch.n_draft_out = 1; batch.draft_out_ids = out1;
+                batch.seq_ids = seq_ids8;
+                batch.token_ids = tok_ids.data(); batch.positions = pos.data();
+                batch.cu_seqlens = cu1; batch.kv = kvb; batch.n_kv_groups = 2;
+                RadCtx c{ &b, &batch };
+                mtp.step_inputs(&c, &batch);
+                sdsa.step_history_tail1(&c, &batch);
+                mtp.step_join_pruned(&c, &batch);
+                mtp.step_head(&c, &batch);
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+            {
+                kvb[0].block_table_pitch = 256;
+                kvb[1].block_table_pitch = 256;
+                RadBatch batch{};
+                batch.n_tok = 24; batch.n_seq = 8; batch.draft_pass = -1;
+                batch.n_out = 8; batch.out_ids = draft_ids8;
+                batch.n_draft_out = 8; batch.draft_out_ids = draft_ids8;
+                batch.seq_ids = seq_ids8;
+                batch.token_ids = tok_ids.data(); batch.positions = pos.data();
+                batch.cu_seqlens = cu8; batch.kv = kvb; batch.n_kv_groups = 2;
+                assert(sdsa.can_prune_history(&batch));
+                RadCtx c{ &b, &batch };
+                mtp.step_inputs(&c, &batch);
+                sdsa.step_history_pruned(&c, &batch);
+                mtp.step_join_pruned(&c, &batch);
+                mtp.step_head(&c, &batch);
+                assert(report_lint(lint_step(b, { &c })) == 0);
+            }
+        }
+    }
+    std::printf("  -> Flash-422B SDSA BUG-2 + sequential MTP BUG-3 + S=2 L3 slicing (TP4/TP8) OK\n");
+}
+
+void test_flash422b_sdsa_tpn_row_shard() {
+    for (int world : { 4, 8 }) {
+        const int64_t E = 5632, n_heads = 32, local_q = (n_heads * 256) / world;
+        RadBuilder b{};
+        b.encs = {
+            { "attn_qkv.weight", mk_iq8r(128) },
+            { "wq.weight", mk_iq8r(128) },
+            { "wk.weight", mk_iq8r(128) },
+            { "wv.weight", mk_iq8r(128) },
+            { "attn_idx_wq_b.weight", mk_iq8r(128) },
+            { "indexer.wq_b.weight", mk_iq8r(128) },
+            { "attn_output.weight", mk_iq8r(128) },
+            { "wo.weight", mk_iq8r(128) },
+        };
+        Geom g{};
+        g.n_embd = E; g.n_head_all = n_heads; g.head_dim = 256;
+        g.max_tok = 4096; g.max_ctx = 65536; g.max_seqs = 8;
+        g.world = world; g.attn_world = world; g.rank = 1;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+
+        Names nm{};
+        ActQ act{};
+        act.x = decl_b(&b, "act_x", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+        act.q8 = decl_b(&b, "act_q", RAD_I8, { 4096, E }, RAD_BUF_PERSIST);
+        act.s8 = decl_b(&b, "act_s", RAD_F32, { 4096, E / 128 }, RAD_BUF_PERSIST);
+        act.g8 = 128; act.q8_fed = true; act.q8_rot = true;
+        rad_buf out = decl_b(&b, "out", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+
+        Sdsa::Wire sw{};
+        sw.in = act; sw.out = out;
+        unsetenv("RADIANCE_NEMO_SDSA_ROW_SHARD");
+        assert(Sdsa::declare_wire(&b, nm, g, &sw, 8) == RAD_OK);
+        Sdsa sdsa{};
+        Sdsa::Caches caches{};
+        Sdsa::Config sc{};
+        sc.fp8_kv = true; sc.reduce_out = false; sc.idx_heads = 8;
+        assert(sdsa.declare(&b, nm, g, 5, sw, "layers.5.attention", &caches, sc) == RAD_OK);
+        assert(sdsa.op_q_exch != 0 && sdsa.op_attn_sh_oq != 0 && sdsa.op_o_exch != 0);
+        assert(b.op_of(sdsa.op_q_exch)->op == "sdsa_tp_q_exchange");
+        assert(b.op_of(sdsa.op_o_exch)->op == "sdsa_tp_o_exchange_i8g");
+
+        std::vector<int32_t> pos(4096, 0), slots(4096, 0), bt(4096, 0);
+        RadKVGroupBatch kvb[2] = {};
+        kvb[0].group = caches.core;  kvb[0].slot_mapping = slots.data(); kvb[0].block_table = bt.data(); kvb[0].block_table_pitch = 1024;
+        kvb[1].group = caches.index; kvb[1].slot_mapping = slots.data(); kvb[1].block_table = bt.data(); kvb[1].block_table_pitch = 1024;
+
+        /* Even T=1024 shards cleanly; odd T=513 falls back without sdsa_tp_q_exchange. */
+        for (int64_t T : { (int64_t)1024, (int64_t)513 }) {
+            int32_t cu[2] = { 0, (int32_t)T };
+            RadBatch batch{};
+            batch.n_tok = T; batch.n_seq = 1;
+            batch.positions = pos.data(); batch.cu_seqlens = cu;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            bool saw_q = false, saw_o = false;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "sdsa_tp_q_exchange") {
+                    saw_q = true;
+                    assert(is.n == T && op_param_i(*ro, "local_q") == local_q);
+                }
+                if (ro->op == "sdsa_tp_o_exchange_i8g") saw_o = true;
+            }
+            assert(saw_q == (T == 1024) && saw_o == (T == 1024));
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+    std::printf("  -> Flash-422B SDSA TP4/TP8 row-sharding (even 1024 sharded, odd 513 fallback) OK\n");
+}
+
+void test_flash422b_mxfp4_up_mod4_and_stock_fallbacks() {
+    auto mk_moe_wire = [](RadBuilder* b, int64_t D, int64_t rows, int64_t n_exp, int64_t top_k,
+                          int64_t n_ff, bool want_eff_x) {
+        MoeQKTQ::Wire mw{};
+        mw.x = decl_b(b, "mx", RAD_BF16, { rows, D });
+        mw.h.x = decl_b(b, "hx", RAD_BF16, { rows, D });
+        mw.logits = decl_b(b, "mlog", RAD_F32, { rows, n_exp });
+        mw.ids = decl_b(b, "mids", RAD_I32, { rows, top_k });
+        mw.ew = decl_b(b, "mew", RAD_F32, { rows, top_k });
+        mw.eoff = decl_b(b, "meoff", RAD_I32, { n_exp + 1 });
+        mw.ecnt = decl_b(b, "mecnt", RAD_I32, { n_exp });
+        mw.sorted = decl_b(b, "msort", RAD_I32, { rows * top_k });
+        mw.inv = decl_b(b, "minv", RAD_I32, { rows * top_k });
+        mw.egu = decl_b(b, "megu", RAD_BF16, { rows * top_k, n_ff });
+        if (want_eff_x) mw.eff.x = decl_b(b, "meffx", RAD_BF16, { rows * top_k, n_ff });
+        mw.eff.q = decl_b(b, "meffq", RAD_F8E4M3, { rows * top_k, n_ff });
+        mw.eff.s = decl_b(b, "meffs", RAD_F32, { rows * top_k, (n_ff + 31) / 32 });
+        mw.eff.group = 32;
+        mw.eff.ue8m0 = true;
+        mw.edn = decl_b(b, "medn", RAD_BF16, { rows * top_k, D });
+        mw.moe = decl_b(b, "mmoe", RAD_BF16, { rows, D });
+        return mw;
+    };
+
+    /* 1) MXFP4 up allowed up to K=1536 (mx_up_max_rows==8), down decoupled above K=1536. */
+    for (int64_t D : { (int64_t)1536, (int64_t)1792 }) {
+        RadBuilder b{};
+        b.encs = {
+            { "blk.0.ffn_gate_inp.weight", mk_bf16() },
+            { "blk.0.ffn_up_exps.", mk_mxfp4() },
+            { "blk.0.ffn_down_exps.", mk_mxfp4() },
+        };
+        Geom g{};
+        g.n_embd = D; g.max_tok = 64; g.max_seqs = 4; g.world = 1; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+        MoeQKTQ::Src ms{};
+        ms.cfg.n_expert_all = 64; ms.cfg.n_expert = 64; ms.cfg.top_k = 10; ms.cfg.n_ff_exp = 768;
+        ms.cfg.rows = 64; ms.cfg.ungated = 1; ms.cfg.sigmoid_router = 1;
+        ms.cfg.relu2_limit = 16.0;
+        ms.cfg.allow_mxfp4 = 1; ms.cfg.expert_mx = 1;
+        ms.router = "blk.0.ffn_gate_inp.weight";
+        ms.router_bias = "blk.0.exp_probs_b.bias";
+        ms.experts = "layers.0.experts";
+        ms.expert_up = "w1";
+        ms.expert_down = "w2";
+        MoeQKTQ::Wire mw = mk_moe_wire(&b, D, 64, 64, 10, 768, false);
+        mw.h.q = decl_b(&b, "hq", RAD_F8E4M3, { 64, D });
+        mw.h.s = decl_b(&b, "hs", RAD_F32, { 64, (D + 31) / 32 });
+        mw.h.group = 32;
+        mw.h.ue8m0 = true;
+        MoeQKTQ moe{};
+        unsetenv("RADIANCE_NEMO_MX_MAX_SLOTS");
+        Names nm_mx{};
+        assert(moe.declare(&b, nm_mx, g, 0, mw, ms, false, false) == RAD_OK);
+        if (D == 1536) {
+            assert(moe.mx_up_max_rows == 8 && moe.mx_down_max_rows == 16);
+        } else {
+            assert(moe.mx_up_max_rows == 0 && moe.mx_down_max_rows == 16);
+        }
+    }
+
+    /* 2) Ungated 4-class KTQ experts dispatch moe_ktq_up_mod4 (20 operands) + moe_ktq_down_mod4. */
+    {
+        RadBuilder b{};
+        const int64_t D = 128, F = 256;
+        const int64_t wq[4] = { 256, 128, 256, 128 };
+        for (int e = 0; e < 4; ++e) {
+            RadEncoding eu{}, ed{};
+            assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, F, D, &eu) == RAD_OK);
+            assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, D, F, &ed) == RAD_OK);
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "blk.0.ffn_up_exps.%d.weight", e);
+            b.encs.push_back({ nm, eu });
+            std::snprintf(nm, sizeof nm, "blk.0.ffn_down_exps.%d.weight", e);
+            b.encs.push_back({ nm, ed });
+        }
+        b.encs.push_back({ "blk.0.ffn_gate_inp.weight", mk_bf16() });
+        Geom g{};
+        g.n_embd = D; g.max_tok = 8; g.max_seqs = 2; g.world = 1; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+        MoeQKTQ::Src ms{};
+        ms.cfg.n_expert_all = 4; ms.cfg.n_expert = 4; ms.cfg.top_k = 2; ms.cfg.n_ff_exp = F;
+        ms.cfg.n_ff_exp_full = F;
+        ms.cfg.rows = 8; ms.cfg.ungated = 1; ms.cfg.sigmoid_router = 1; ms.cfg.expert_ktqi = 1;
+        for (int q = 0; q < 4; ++q) { ms.cfg.ff_lo4[q] = 0; ms.cfg.ff_hi4[q] = wq[q]; }
+        ms.router = "blk.0.ffn_gate_inp.weight";
+        ms.router_bias = "blk.0.exp_probs_b.bias";
+        ms.experts = "layers.0.experts";
+        ms.expert_up = "w1";
+        ms.expert_down = "w2";
+        MoeQKTQ::Wire mw = mk_moe_wire(&b, D, 8, 4, 2, F, false);
+        MoeQKTQ moe{};
+        Names nm_up4{};
+        assert(moe.declare(&b, nm_up4, g, 0, mw, ms, false, false) == RAD_OK);
+        assert(moe.ktq_up_mod4);
+        const auto* up4 = find_op(b, "moe_ktq_up_mod4");
+        const auto* dn4 = find_op(b, "moe_ktq_down_mod4");
+        assert(up4 != nullptr && dn4 != nullptr);
+        RadBatch batch{};
+        batch.n_tok = 4;
+        batch.n_seq = 1;
+        RadCtx ctx{ &b, &batch };
+        moe.step(&ctx, &batch);
+        bool saw_up4 = false, saw_dn4 = false;
+        for (const auto& is : ctx.issues) {
+            const auto* ro = b.op_of(is.op);
+            if (ro->op == "moe_ktq_up_mod4") {
+                saw_up4 = true;
+                assert(is.opd.size() == KTQI_UP4_N_OPD);
+            }
+            if (ro->op == "moe_ktq_down_mod4") saw_dn4 = true;
+        }
+        assert(saw_up4 && saw_dn4);
+    }
+
+    /* 3) Stock v2.11.0 fallbacks: wres_read_had_quant_i8g, wres_read_had_quant_i8g_dual,
+     * and gdp_gate_norm_had_quant_i8g when OOT ops are undeclared. */
+    {
+        RadBuilder b{};
+        b.undeclared.insert("wres_read_norm_had_quant_i8g");
+        b.undeclared.insert("wres_read2_norm_had_quant_i8g");
+        Geom g{};
+        g.n_embd = 5632; g.max_tok = 64; g.max_seqs = 4; g.world = 4; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+        WideResid::Config wc{};
+        wc.streams = 3; wc.max_forget = 0.1;
+        rad_buf S = decl_b(&b, "S", RAD_BF16, { 64, 5632 * 3 }, RAD_BUF_PERSIST);
+        rad_buf rd = decl_b(&b, "rd", RAD_BF16, { 64, 5632 });
+        ActQ o1{}, o2{};
+        o1.x = decl_b(&b, "o1x", RAD_BF16, { 64, 5632 });
+        o1.q8 = decl_b(&b, "o1q", RAD_I8, { 64, 5632 });
+        o1.s8 = decl_b(&b, "o1s", RAD_F32, { 64, 5632 / 128 });
+        o1.g8 = 128; o1.q8_fed = true; o1.q8_rot = true;
+        o2.x = decl_b(&b, "o2x", RAD_BF16, { 64, 5632 });
+        o2.q8 = decl_b(&b, "o2q", RAD_I8, { 64, 5632 });
+        o2.s8 = decl_b(&b, "o2s", RAD_F32, { 64, 5632 / 128 });
+        o2.g8 = 128; o2.q8_fed = true; o2.q8_rot = true;
+        Names nm{};
+        WideRead r1{}, r2{};
+        assert(r1.declare(&b, nm, g, wc, 0, "blk.0.r1", { "r1.l", "r1.g" }, S, rd, o1, false, true) == RAD_OK);
+        assert(r2.declare(&b, nm, g, wc, 0, "blk.0.r2", { "r2.l", "r2.g" }, S, rd, o2, false, true) == RAD_OK);
+        assert(r1.op_fused_i8 != 0 && b.op_of(r1.op_fused_i8)->op == "wres_read_had_quant_i8g");
+        WideRead2 rr{};
+        assert(rr.declare(&b, g, wc, S, r1, r2, o1, o2) == RAD_OK);
+        assert(rr.op != 0 && b.op_of(rr.op)->op == "wres_read_had_quant_i8g_dual");
+    }
+    {
+        RadBuilder b{};
+        b.undeclared.insert("gdp_post_had_quant_i8g");
+        b.encs = {
+            { "blk.0.gdp_in.weight", mk_iq8r(256) },
+            { "layers.0.attention.wq.weight", mk_iq8r(256) },
+            { "layers.0.attention.wk.weight", mk_iq8r(256) },
+            { "layers.0.attention.wv.weight", mk_iq8r(256) },
+            { "layers.0.attention.wo_gate.weight", mk_iq8r(256) },
+            { "layers.0.attention.w_decay.weight", mk_bf16() },
+            { "layers.0.attention.w_beta.weight", mk_bf16() },
+            { "blk.0.gdp_out.weight", mk_iq8r(128) },
+            { "layers.0.attention.wo.weight", mk_iq8r(128) },
+        };
+        Geom g{};
+        g.n_embd = 5632; g.max_tok = 64; g.max_seqs = 4; g.world = 4; g.rank = 0;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 256;
+        GdpQ::Config cfg{};
+        cfg.n_head_all = 40; cfg.n_head = 10; cfg.head_k = 128; cfg.head_v = 64;
+        cfg.conv_width = 4; cfg.householder = 3; cfg.norm_eps = 1e-5;
+        cfg.decay_lower_bound = -20.0;
+        Names nm{};
+        GdpQ::Wire w{};
+        w.h.x = decl_b(&b, "act_x", RAD_BF16, { 64, 5632 });
+        w.h.q8 = decl_b(&b, "act_q8", RAD_I8, { 64, 5632 });
+        w.h.s8 = decl_b(&b, "act_s8", RAD_F32, { 64, 5632 / 256 });
+        w.h.g8 = 256; w.h.q8_fed = true; w.h.q8_rot = true;
+        w.out = decl_b(&b, "branch", RAD_BF16, { 64, 5632 });
+        RadKVGroupDecl sdecl{};
+        sdecl.kind = RAD_KV_LINEAR; sdecl.dtype = RAD_F32; sdecl.n_head_kv = cfg.n_head;
+        sdecl.state_dim[0] = cfg.head_v; sdecl.state_dim[1] = cfg.head_k;
+        RadKVGroupDecl cdecl{};
+        cdecl.kind = RAD_KV_CONV; cdecl.dtype = RAD_BF16; cdecl.n_head_kv = 1;
+        cdecl.head_dim = cfg.conv_dim(); cdecl.conv_width = cfg.conv_width;
+        assert(GdpQ::buffers(&b, nm, g, cfg, &w, true, 128) == RAD_OK);
+        GdpQ gdp{};
+        assert(gdp.declare(&b, nm, g, cfg, 0, rad_decl_kv_group(&b, "gdp_s", &sdecl),
+                           rad_decl_kv_group(&b, "gdp_c", &cdecl), w,
+                           GdpQ::Src::from(nm, "layers.0.attention")) == RAD_OK);
+        assert(gdp.op_post_i8 != 0 && b.op_of(gdp.op_post_i8)->op == "gdp_gate_norm_had_quant_i8g");
+        assert(gdp.op_update_fused22 == 0);
+    }
+    std::printf("  -> Flash-422B MXFP4 K=1536/down-decouple + moe_ktq_up_mod4 + stock fallbacks OK\n");
 }
 
 void test_prefill_overlap_gating() {
@@ -1386,6 +2087,23 @@ void test_prefill_overlap_gating() {
         for (rad_buf cb : cbufs)
             if (cb) assert(rad_buf_concurrent(&b, cb) == RAD_OK);
 
+        /* TP4 prefill overlap: op_ar_fallback_ov carries overlap=1 and passes lint_step. */
+        {
+            RadBuilder b4{};
+            Names nm4{};
+            Geom g4 = g;
+            g4.world = 4;
+            g4.wire_exact = true;
+            rad_buf S4 = decl_b(&b4, "S4", RAD_BF16, { 1024, 9216 }, RAD_BUF_PERSIST);
+            rad_buf y4 = decl_b(&b4, "y4", RAD_BF16, { 1024, 3072 }, RAD_BUF_PERSIST);
+            WideWrite ww4{};
+            WideWrite::Src ws4{ "layers.4.attn.writer.write_logit", "layers.4.attn.writer.discount.retention_logit" };
+            assert(ww4.declare(&b4, nm4, g4, wc, 4, "blk.4.attn_write", ws4, y4, 0, S4, true, nullptr, false, true) == RAD_OK);
+            assert(ww4.op_ar_fallback_ov != 0);
+            assert(op_param_i(*b4.op_of(ww4.op_ar_fallback_ov), "overlap") == 1);
+            (void)buf_is_concurrent;
+        }
+
         int32_t cu[2] = { 0, 1024 };
         RadBatch batch{};
         batch.n_tok = 1024;
@@ -1439,6 +2157,10 @@ int main() {
     test_allg128_and_pack_ar3840();
     test_sdsa_tp2_row_shard();
     test_prefill_overlap_gating();
+    test_flash422b_declare_tp4_tp8();
+    test_flash422b_sdsa_mtp_seq_and_l3_multi_seq();
+    test_flash422b_sdsa_tpn_row_shard();
+    test_flash422b_mxfp4_up_mod4_and_stock_fallbacks();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
