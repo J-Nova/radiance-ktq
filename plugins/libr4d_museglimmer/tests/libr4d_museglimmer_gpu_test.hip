@@ -125,6 +125,38 @@ float ref_sumsq_lanes(const std::vector<uint16_t>& row, int n, int lanes = 256) 
     return tot;
 }
 
+/* Exact host simulation of the VEC8 128-bit sum-of-squares reduction in r4d_muse_ar_sandwich.hip. */
+float ref_sumsq_vec8(const std::vector<uint16_t>& row, int n, int lanes = 256) {
+    std::vector<float> acc((size_t)lanes, 0.0f);
+    const int wpr = n >> 3;
+    for (int q = 0; q < wpr; ++q) {
+        const float f0 = h_bf2f(row[(size_t)q * 8u + 0u]);
+        const float f1 = h_bf2f(row[(size_t)q * 8u + 1u]);
+        const float f2 = h_bf2f(row[(size_t)q * 8u + 2u]);
+        const float f3 = h_bf2f(row[(size_t)q * 8u + 3u]);
+        const float f4 = h_bf2f(row[(size_t)q * 8u + 4u]);
+        const float f5 = h_bf2f(row[(size_t)q * 8u + 5u]);
+        const float f6 = h_bf2f(row[(size_t)q * 8u + 6u]);
+        const float f7 = h_bf2f(row[(size_t)q * 8u + 7u]);
+        const float s8 = ((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3)) +
+                         ((f4 * f4 + f5 * f5) + (f6 * f6 + f7 * f7));
+        acc[(size_t)(q % lanes)] += s8;
+    }
+    const int nw = lanes / 32;
+    float tot = 0.0f;
+    for (int w = 0; w < nw; ++w) {
+        float wv[32];
+        for (int l = 0; l < 32; ++l) wv[l] = acc[(size_t)(w * 32 + l)];
+        for (int step = 16; step >= 1; step >>= 1) {
+            float nxt[32];
+            for (int l = 0; l < 32; ++l) nxt[l] = wv[l] + wv[l ^ step];
+            for (int l = 0; l < 32; ++l) wv[l] = nxt[l];
+        }
+        tot += wv[0];
+    }
+    return tot;
+}
+
 RadTensor make_t2(void* p, uint32_t dt, int64_t r, int64_t c) {
     RadTensor t{};
     t.data = p;
@@ -523,14 +555,14 @@ void test_ar_2rank_loopback(const RadKernelInfo* k_ar_post, const RadKernelInfo*
                     for (int i = 0; i < n; ++i)
                         bsum[i] = h_f2bf(h_bf2f(hbr_r0[(size_t)m * n + i]) +
                                          h_bf2f(hbr_r1[(size_t)m * n + i]));
-                    const float inv1 = 1.0f / std::sqrt(ref_sumsq_lanes(bsum, n, 256) / (float)n + post_eps);
+                    const float inv1 = 1.0f / std::sqrt(ref_sumsq_vec8(bsum, n, 256) / (float)n + post_eps);
                     std::vector<uint16_t> xn(n);
                     for (int i = 0; i < n; ++i) {
                         const uint16_t post_h = h_f2bf((h_bf2f(bsum[i]) * inv1) * (hwp[i] + wadd));
                         xn[i] = h_f2bf(h_bf2f(hx0[(size_t)m * n + i]) + h_bf2f(post_h));
                         ref_x[(size_t)m * n + i] = xn[i];
                     }
-                    const float inv2 = 1.0f / std::sqrt(ref_sumsq_lanes(xn, n, 256) / (float)n + pre_eps);
+                    const float inv2 = 1.0f / std::sqrt(ref_sumsq_vec8(xn, n, 256) / (float)n + pre_eps);
                     for (int i = 0; i < n; ++i)
                         ref_h[(size_t)m * n + i] = h_f2bf((h_bf2f(xn[i]) * inv2) * (hwg[i] + wadd));
                 }
