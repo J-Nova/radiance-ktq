@@ -2529,16 +2529,26 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   if (use_chain && (bm128 || up_mt6 || up_bm128)) return RAD_E_INVAL;
   if (g.T < 1 || a->max_units < 1 || a->max_units > 65535) return RAD_E_UNSUPPORTED;
   if (g.y_cols % 128 || (!decode && !a->units) || !g.xr) return RAD_E_SHAPE;
-  const int nc = g.n_class > 0 && g.n_class <= 4 ? g.n_class : 1;
-  int min_cols = g.cls[0].cols;
-  for (int c = 0; c < nc; ++c) {
-    if (g.cls[c].cols < 128 || g.cls[c].cols % 128) return RAD_E_SHAPE;
-    if (g.cls[c].cols < min_cols) min_cols = g.cls[c].cols;
+  const bool is_rk = g.n_class < 0;
+  const int nc = is_rk ? 0 : (g.n_class > 0 && g.n_class <= 4 ? g.n_class : 1);
+  int min_cols = 0;
+  if (is_rk) {
+    if (g.rk.n_chunks < 1 || g.rk.n_chunks > 8 || g.rk.chunk_exp < 1 ||
+        g.rk.fixed_dim < 128 || (g.rk.fixed_dim % 128) != 0 ||
+        g.rk.max_W < 128 || (g.rk.max_W % 128) != 0)
+      return RAD_E_SHAPE;
+    min_cols = (g.n_class == -1) ? g.rk.fixed_dim : 128;
+  } else {
+    min_cols = g.cls[0].cols;
+    for (int c = 0; c < nc; ++c) {
+      if (g.cls[c].cols < 128 || g.cls[c].cols % 128) return RAD_E_SHAPE;
+      if (g.cls[c].cols < min_cols) min_cols = g.cls[c].cols;
+    }
   }
   if ((can_dot || use_i8) && a->xr_stride == 0) return RAD_E_SHAPE;
   KtqiMoe q = *a;
   unsigned* ssuh_host = nullptr;
-  if (is_i8 && !decode && (gate_up || up) && ktqi_moe_shared_suh(&q))
+  if (!is_rk && is_i8 && !decode && (gate_up || up) && ktqi_moe_shared_suh(&q))
     q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, g.cls[0].suh, &ssuh_host);
   const int hst = ktqi_moe_ssuh_flag(&q) ? ktqi_moe_ssuh_host_query(ssuh_host, q) : 0;
   const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream);
@@ -2551,7 +2561,7 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
     if (total_wgs >= 1024) dng = 4;
     else if (total_wgs >= 512) dng = 2;
   }
-  bool ks = decode && (gate_up || up || dng == 1) && (can_dot || a->moe_mode == KTQI_MOE_MODE_F16) &&
+  bool ks = !is_rk && decode && (gate_up || up || dng == 1) && (can_dot || a->moe_mode == KTQI_MOE_MODE_F16) &&
             q.q.ksn > 1 && q.q.ksn <= nkb && q.q.part && (int64_t)ncb * q.max_units <= KTQI_MOE_KCTR_N;
   if (ks && !(q.q.kctr = ktqi_kctr_for_shared(stream, g.y))) ks = false;
   if (!ks) q.q.ksn = 1;
@@ -2601,8 +2611,12 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   }
   if (is_i8) {
     bool cbg2_ok = !decode && !gate_up && !bm128 && !up_mt6 && !up_bm128 && !use_chain && (ncb & 1) == 0 && ncb >= 2;
-    for (int c = 0; cbg2_ok && c < nc; ++c)
-      if (g.cls[c].rows != g.y_cols) cbg2_ok = false;
+    if (is_rk) {
+      if (g.n_class == -1) cbg2_ok = false;
+    } else {
+      for (int c = 0; cbg2_ok && c < nc; ++c)
+        if (g.cls[c].rows != g.y_cols) cbg2_ok = false;
+    }
     const bool use_cbg2 = cbg2_ok;
     const uint32_t bm128_waves = 8u;
     const dim3 bm128_block(bm128_waves * WAVE32);

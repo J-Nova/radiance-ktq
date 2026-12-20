@@ -28,6 +28,8 @@ int ktqi_moe_ref_up(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_gate_up4(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_down4(const RadArgs* a, RadStream s);
 int ktqi_moe_ref_up4(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_up_rk(const RadArgs* a, RadStream s);
+int ktqi_moe_ref_dn_rk(const RadArgs* a, RadStream s);
 
 /* the device rows (moe.c) */
 void    ktqi_moe_env_init(void);
@@ -43,6 +45,8 @@ int     ktqi_moe_gu4_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dn4_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_up4_launch(const RadArgs* a, RadStream s);
 int     ktqi_moe_dng_launch(const RadArgs* a, RadStream s);
+int     ktqi_moe_uprk_launch(const RadArgs* a, RadStream s);
+int     ktqi_moe_dnrk_launch(const RadArgs* a, RadStream s);
 int64_t ktqi_moe_gu_scratch(const RadArgs* a);
 int64_t ktqi_moe_dn_scratch(const RadArgs* a);
 int64_t ktqi_moe_up_scratch(const RadArgs* a);
@@ -50,6 +54,8 @@ int64_t ktqi_moe_gu4_scratch(const RadArgs* a);
 int64_t ktqi_moe_dn4_scratch(const RadArgs* a);
 int64_t ktqi_moe_up4_scratch(const RadArgs* a);
 int64_t ktqi_moe_dng_scratch(const RadArgs* a);
+int64_t ktqi_moe_uprk_scratch(const RadArgs* a);
+int64_t ktqi_moe_dnrk_scratch(const RadArgs* a);
 int     ktqi_moe_gu_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dn_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_up_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -57,6 +63,8 @@ int     ktqi_moe_gu4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 int     ktqi_moe_dn4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_up4_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int     ktqi_moe_dng_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_moe_uprk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int     ktqi_moe_dnrk_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 #define KTQI_MOE_HOOKS(tag)                                                                                            \
     int ktqi_moe_##tag##_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,       \
                                  const RadTensor* planes, int n_planes, RadLayout* out);                               \
