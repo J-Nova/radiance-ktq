@@ -132,8 +132,10 @@ void unset_toggle_envs() {
     unsetenv("RADIANCE_NEMO_I8KPAR2_IQ8R");
     unsetenv("RADIANCE_NEMO_I8KPAR2");
     unsetenv("RADIANCE_NEMO_I8KPAR2_EXT");
+    unsetenv("RADIANCE_NEMO_KPAR2_KW");
     unsetenv("RADIANCE_NEMO_RELU2_I8G");
     unsetenv("RADIANCE_NEMO_MQA_PAIR_OQ");
+    unsetenv("RADIANCE_NEMO_MQA_H32_BQ1");
     unsetenv("RADIANCE_NEMO_DSA_SCORE_FAST");
 }
 
@@ -161,19 +163,33 @@ void test_claims_iq8r(const std::string& so) {
             nk2, ka2, "gemm_nt_q",
             { RAD_INT("M", 16), RAD_INT("N", 512), RAD_INT("K", 3072),
               RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") }, 1);
+        const int i5632 = select_kernel_idx(
+            nk2, ka2, "gemm_nt_q",
+            { RAD_INT("M", 4), RAD_INT("N", 5632), RAD_INT("K", 5632),
+              RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") }, 1);
+        const int i1536 = select_kernel_idx(
+            nk2, ka2, "gemm_nt_q",
+            { RAD_INT("M", 4), RAD_INT("N", 1536), RAD_INT("K", 5632),
+              RAD_INT("group", 256), RAD_STR("dtype", "i8a8h") }, 1);
         if (i768 < 0 || std::strcmp(ka2(i768)->name, "nemo_gemm_i8a8_kpar2_iq8r_n768") != 0 ||
             ch2(i768) != 2)
             _exit(12);
         if (i512 < 0 || std::strcmp(ka2(i512)->name, "nemo_gemm_i8a8_kpar2_iq8r_n512") != 0 ||
             ch2(i512) != 2)
             _exit(13);
+        if (i5632 < 0 || std::strcmp(ka2(i5632)->name, "nemo_gemm_i8a8_kpar2_iq8r_p2") != 0 ||
+            ch2(i5632) != 2)
+            _exit(14);
+        if (i1536 < 0 || std::strcmp(ka2(i1536)->name, "nemo_gemm_i8a8_kpar2_iq8r_n1536") != 0 ||
+            ch2(i1536) != 2)
+            _exit(15);
         dlclose(h2);
         _exit(0);
     } else if (pid > 0) {
         int st = 0;
         waitpid(pid, &st, 0);
         check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "IQ8R=1 child check (289 kernels + kpar2_iq8r_n768/n512 claims)");
+              "IQ8R=1 child check (289 kernels + kpar2_iq8r_n768/n512/p2/n1536 claims)");
     }
 }
 
@@ -498,6 +514,16 @@ void test_claims(const std::string& so) {
                 }
             }
         }
+
+        /* 5. Flash-422B H=32 sparse MQA prefill claims (BQ=1 default / BQ=2 fallback). */
+        const std::vector<RadParam> mqa32_p = {
+            RAD_INT("M", 1024), RAD_INT("heads", 32), RAD_INT("head_dim", 256),
+            RAD_INT("block_size", 16), RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "fp8_ds"),
+        };
+        assert_claim("mqa_attn_sparse", mqa32_p, 1,
+                     "nemo_mqa_attn_sparse_stock_h32_bq2_h256_fp8ds", 0, 1, 0);
+        assert_claim("nemo_mqa_attn_sparse", mqa32_p, 1,
+                     "nemo_mqa_attn_sparse_h32_bq2_h256_fp8ds", 0, 1, 0);
     }
 
     if (kfd_fn) {
