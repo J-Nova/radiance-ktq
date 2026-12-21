@@ -303,6 +303,9 @@ struct NemoChonkMoe {
         /* Round the routed experts' clamp to bf16 before squaring (the reference, sec.3); off squares
          * in f32 like the shared expert. A parity knob. */
         bool    routed_round = true;
+        /* Bypass GlmRouter row-split and column-split all_gather collectives during dual-lane
+         * prefill overlap (pre-empts upstream #1453 deadlock). */
+        bool    no_router_row_split = false;
     };
     struct Wire {
         ActQ    shortcut{};    /* [max_tok, embd]   shortcut_moe_pre_norm's output; caller's */
@@ -490,6 +493,7 @@ struct NemoChonkMoe {
         mc.norm_topk = 1;
         mc.route_scale = s.route_scale;
         mc.router_k = s.embd;
+        mc.no_router_row_split = c.no_router_row_split;
         mc.ungated = 1;
         mc.relu2_limit = s.clamp;
         mc.relu2_round = c.routed_round ? 1 : 0;

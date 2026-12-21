@@ -288,6 +288,9 @@ struct MoeQKTQ {
          * this block's Geom is the experts'). 0 means n_embd. With it the router reads
          * Wire::route. The sigmoid router only. */
         int64_t router_k = 0;
+        /* Bypass GlmRouter row-split and column-split all_gather collectives when the caller
+         * overlaps the router with a concurrent collective on another lane (upstream #1453). */
+        bool    no_router_row_split = false;
         /* The caller reduces the block's delta across ranks, because it applies more linear work
          * to it first (Nemotron-H's latent up-projection); no all-reduce is declared. */
         int     no_reduce = 0;
@@ -1601,6 +1604,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         Geom rg = g;
         if (c.router_k) rg.n_embd = c.router_k;
         RAD_ARCH_TRY(glm_router.declare(b, nm, rg, l, nm.f("blk.%d.glm_router", l), rc, wire, rs));
+        if (c.no_router_row_split) glm_router.split.min_rows = 0;
         w_router = glm_router.projection;
         op_router = glm_router.op_project;
         op_topk = glm_router.op_select;
@@ -2522,26 +2526,35 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                        {w.eff.q, w.eff.s, b_gram_dn}, {b_gram_dn});
         }
         /* One launch per expert over its run of sorted rows, into its square of the scratch.
-         * Transient: it is copied to the host before the next op is issued. */
-        b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
-                            {c.n_expert * c.n_ff_exp, c.n_ff_exp});
-        if (act_bf16())
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.x, b_gram_dne}, {b_gram_dne});
-        else
-            op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
-                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
-                                           RAD_INT("n", c.n_ff_exp),
-                                           RAD_INT("group", RAD_SCALE_GROUP),
-                                           RAD_STR("dtype", "fp8a8")),
-                                RAD_NOWEIGHTS),
-                             {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
-        if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+         * Transient: it is copied to the host before the next op is issued. Skip when the
+         * per-expert scratch exceeds 4 GiB per rank (for example 7168-wide experts), unless
+         * RADIANCE_CALIB_EXPERTS=1 explicitly asks for it (upstream #1538). */
+        b_gram_dne = 0;
+        op_gram_dne = 0;
+        const char* ce_env = std::getenv("RADIANCE_CALIB_EXPERTS");
+        const int64_t dne_bytes = (int64_t)c.n_expert * (int64_t)c.n_ff_exp * (int64_t)c.n_ff_exp * 4LL;
+        const bool want_dne = ce_env ? (std::atoi(ce_env) != 0) : (dne_bytes <= (4LL << 30));
+        if (want_dne) {
+            b_gram_dne = decl_b(b, nm.f("blk.%d.gram_dn_experts", l), RAD_F32,
+                                {c.n_expert * c.n_ff_exp, c.n_ff_exp});
+            if (act_bf16())
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.x, b_gram_dne}, {b_gram_dne});
+            else
+                op_gram_dne = rw(b, RAD_OP(b, "gram_accum",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                               RAD_INT("n", c.n_ff_exp),
+                                               RAD_INT("group", RAD_SCALE_GROUP),
+                                               RAD_STR("dtype", "fp8a8")),
+                                    RAD_NOWEIGHTS),
+                                 {w.eff.q, w.eff.s, b_gram_dne}, {b_gram_dne});
+            if (!b_gram_dne || !op_gram_dne) return RAD_E_INVAL;
+        }
     }
 
     /* The gather rounds the routed sum to BF16 before adding the rounded shared product.
@@ -3478,7 +3491,10 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
     } else if (c.sigmoid_router) {
         if (glm_router.masked() && vl_mask)
             glm_router.step_masked(c_, r0, rows, r0, praw(vl_mask + r0, RAD_I32, rows));
-        else
+        else if (c.no_router_row_split) {
+            glm_router.project(c_, r0, rows, r0);
+            glm_router.select(c_, rows, r0);
+        } else
             glm_router.step(c_, r0, rows, r0);
     } else if (c.ext_router) {
         /* the caller wrote ids and ew for the whole step */
@@ -3766,14 +3782,14 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
                     brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
                     brows(b_gram_dn, c.n_ff_exp));
         }
-        if (op_gram_dne) calib_experts_pass(c_, rows * k);
+        if (op_gram_dne && b_gram_dne) calib_experts_pass(c_, rows * k);
         calib_rows += rows;
         if (calib_rows >= calib_target()) {
             const bool a = calib_write(c_, b_gram_gu, g.n_embd, calib_rows, gram_gu_stem,
                                        gram_domain);
             const bool bb = calib_write(c_, b_gram_dn, c.n_ff_exp, calib_rows * k,
                                         gram_dn_stem, gram_domain);
-            const bool ce = !op_gram_dne ||
+            const bool ce = !(op_gram_dne && b_gram_dne) ||
                             (!calib_dne_failed &&
                              calib_dne.write(calib_dir(), gram_dn_stem, c.expert_base, gram_domain,
                                              rad_rank(c_)));
@@ -3844,7 +3860,7 @@ inline void MoeQKTQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool 
  * block's stream with nothing issued after the tap, so the transient scratch never overlaps a live
  * buffer's use. */
 inline void MoeQKTQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
-    if (calib_dne_failed) return;
+    if (calib_dne_failed || !op_gram_dne || !b_gram_dne) return;
     const int64_t ne = c.n_expert, K = c.n_ff_exp;
     const RadStream s = rad_stream(c_);
     if (calib_dne.ne == 0) calib_dne.init(ne, K);

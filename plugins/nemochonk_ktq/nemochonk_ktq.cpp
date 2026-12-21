@@ -753,6 +753,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The routed and shared updates are summed in the wide write (sec.4.5), not in the MoE. */
     m.moe_cfg.combine = false;
     m.mtp_moe_cfg.combine = false;
+    /* Keep GlmRouter collective-free whenever dual-lane prefill overlap can run on lane 1. */
+    m.moe_cfg.no_router_row_split =
+        (g.world > 1 && s.n_moe > 0 && NemoChonkMoe::want_prefill_overlap());
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];

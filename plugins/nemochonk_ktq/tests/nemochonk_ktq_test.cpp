@@ -3599,6 +3599,216 @@ void test_nano_tp4_collectives_and_tp2_wht6_ov() {
     std::printf("  -> Nano TP4 collectives + T-invariance + TP2 WHT6/ln_arn6 overlap=1 OK\n");
 }
 
+/* Pre-empt upstream #1453 concurrent-collective deadlock under prefill overlap (no_router_row_split)
+ * and verify upstream #1538 >4 GiB b_gram_dne calibration OOM guard + RADIANCE_CALIB_EXPERTS. */
+void test_no_router_row_split_and_calib_dne_guard() {
+    Flash422bMetaFixture fx;
+    unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
+    unsetenv("RADIANCE_NEMO_SHARD_SHARED");
+
+    /* 1. RADIANCE_NEMO_PREFILL_OVERLAP=0 leaves no_router_row_split unset. */
+    {
+        setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "0", 1);
+        RadBuilder b{};
+        Flash422bMetaFixture::fill_encs(b, false);
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(!m.dual_lane);
+        assert(!m.moe_cfg.no_router_row_split);
+        bool saw_moe = false;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            saw_moe = true;
+            assert(!lay.moe.cfg.no_router_row_split);
+            assert(!lay.moe.moe.c.no_router_row_split);
+        }
+        assert(saw_moe);
+    }
+
+    /* 2. RADIANCE_NEMO_PREFILL_OVERLAP=1 sets no_router_row_split and runs T=1024 overlap step
+     * without issuing any all_gather inside GlmRouter. */
+    {
+        setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+        RadBuilder b{};
+        Flash422bMetaFixture::fill_encs(b, false);
+        RadBuildCtx ctx{};
+        ctx.world_size = 4;
+        ctx.rank = 0;
+        ctx.max_tok = 2048;
+        ctx.max_ctx = 65536;
+        ctx.max_seqs = 8;
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 1;
+        assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.dual_lane);
+        assert(m.moe_cfg.no_router_row_split);
+        bool saw_moe = false;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            saw_moe = true;
+            assert(lay.moe.cfg.no_router_row_split);
+            assert(lay.moe.moe.c.no_router_row_split);
+            assert(lay.moe.moe.glm_router.split.min_rows == 0);
+        }
+        assert(saw_moe);
+
+        std::vector<int32_t> tok_ids(1024, 1), pos(1024, 0), slots(1024, 0), bt(8 * 64, 0);
+        int32_t cu[2] = { 0, 1024 }, out1[1] = { 1023 }, seqused1[1] = { 1024 };
+        int32_t ctx_len1[1] = { 1024 }, n_acc1[1] = { 0 }, st_idx[8] = {};
+        std::vector<RadKVGroupBatch> kvb;
+        const rad_kvgroup kgs[4] = { m.gdp_state, m.gdp_conv, m.sdsa_caches.core, m.sdsa_caches.index };
+        for (rad_kvgroup kg : kgs) {
+            if (!kg) continue;
+            RadKVGroupBatch kb{};
+            kb.group = kg;
+            kb.slot_mapping = slots.data();
+            kb.block_table = bt.data();
+            kb.block_table_pitch = 64;
+            kb.seqused = seqused1;
+            kb.state_index = st_idx;
+            kb.state_index_pitch = 4;
+            kvb.push_back(kb);
+        }
+        RadBatch batch{};
+        batch.n_tok = 1024;
+        batch.n_seq = 1;
+        batch.phase = RAD_PHASE_PREFILL;
+        batch.max_q_len = 1024;
+        batch.n_out = 1;
+        batch.out_ids = out1;
+        batch.token_ids = tok_ids.data();
+        batch.positions = pos.data();
+        batch.cu_seqlens = cu;
+        batch.ctx_lens = ctx_len1;
+        batch.num_accepted = n_acc1;
+        batch.kv = kvb.data();
+        batch.n_kv_groups = (int)kvb.size();
+        RadCtx c{ &b, &batch };
+        c.rank = 0;
+        c.world = 4;
+        c.slot_base = 0;
+        nemochonk_ktq::step(&c, &batch);
+        assert(c.step_fail.empty());
+        bool saw_router_proj = false, saw_router_sel = false;
+        for (const auto& is : c.issues) {
+            const auto* ro = b.op_of(is.op);
+            if (!ro) continue;
+            assert(ro->op != "all_gather");
+            if (ro->op == "gemm_nt_f32" && is.lane == 0) saw_router_proj = true;
+            if (ro->op == "nemo_router_sigmoid_topk" && is.lane == 0) saw_router_sel = true;
+        }
+        assert(saw_router_proj && saw_router_sel);
+        assert(report_lint(lint_step(b, { &c })) == 0);
+    }
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+
+    /* 3. MoeQKTQ b_gram_dne >4 GiB calibration OOM guard and RADIANCE_CALIB_EXPERTS override. */
+    setenv("RADIANCE_CALIB_DIR", "/tmp/rad_calib_test", 1);
+    auto check_calib_dne = [&](int64_t ne, int64_t ff, const char* env_val, bool expect_dne) {
+        if (env_val) setenv("RADIANCE_CALIB_EXPERTS", env_val, 1);
+        else         unsetenv("RADIANCE_CALIB_EXPERTS");
+
+        RadBuilder b{};
+        b.encs.push_back({ "ffn_up_exps", mk_bf16() });
+        b.encs.push_back({ "ffn_down_exps", mk_bf16() });
+        b.encs.push_back({ "glm_router", mk_bf16() });
+
+        Names nm{};
+        Geom g{};
+        g.world = 1;
+        g.rank = 0;
+        g.n_embd = 256;
+        g.max_tok = 8;
+        g.dtype = "bf16";
+        g.act_dtype = RAD_BF16;
+        g.w_bf16 = true;
+        g.eps = 1e-5;
+
+        MoeQKTQ::Src src{};
+        src.router = "layers.0.gate.weight";
+        src.router_bias = "layers.0.router_biases";
+        src.experts = "layers.0.experts";
+        src.expert_up = "w1";
+        src.expert_down = "w2";
+        src.cfg.n_expert = ne;
+        src.cfg.n_expert_all = ne;
+        src.cfg.expert_base = 0;
+        src.cfg.top_k = 2;
+        src.cfg.n_ff_exp = ff;
+        src.cfg.n_ff_exp_full = ff;
+        src.cfg.rows = 8;
+        src.cfg.sigmoid_router = 1;
+        src.cfg.norm_topk = 1;
+        src.cfg.route_scale = 1.0;
+        src.cfg.ungated = 1;
+        src.cfg.no_reduce = 1;
+        src.cfg.expert_bf16 = 1;
+        src.cfg.calib = 1;
+
+        const int64_t slots = src.cfg.rows * src.cfg.top_k;
+        MoeQKTQ::Wire w{};
+        w.h.x = decl_b(&b, "hx", RAD_BF16, { g.max_tok, g.n_embd }, RAD_BUF_PERSIST);
+        w.logits = decl_b(&b, "logits", RAD_F32, { g.max_tok, ne });
+        w.ids = decl_b(&b, "ids", RAD_I32, { g.max_tok, src.cfg.top_k });
+        w.ew = decl_b(&b, "ew", RAD_F32, { g.max_tok, src.cfg.top_k });
+        w.eoff = decl_b(&b, "eoff", RAD_I32, { ne + 1 });
+        w.ecnt = decl_b(&b, "ecnt", RAD_I32, { ne }, RAD_BUF_PERSIST);
+        w.sorted = decl_b(&b, "sorted", RAD_I32, { slots });
+        w.egu = decl_b(&b, "egu", RAD_BF16, { slots, ff });
+        w.eff.x = decl_b(&b, "eff", RAD_BF16, { slots, ff });
+        w.edn = decl_b(&b, "edn", RAD_BF16, { slots, g.n_embd });
+
+        MoeQKTQ moe{};
+        assert(moe.declare(&b, nm, g, 0, w, src, false, false) == RAD_OK);
+        assert(moe.b_gram_gu != 0 && moe.op_gram_gu != 0);
+        assert(moe.b_gram_dn != 0 && moe.op_gram_dn != 0);
+        if (expect_dne) {
+            assert(moe.b_gram_dne != 0 && moe.op_gram_dne != 0);
+        } else {
+            assert(moe.b_gram_dne == 0 && moe.op_gram_dne == 0);
+            int32_t cu[2] = { 0, 8 };
+            RadBatch batch{};
+            batch.n_tok = 8;
+            batch.n_seq = 1;
+            batch.phase = RAD_PHASE_PREFILL;
+            batch.cu_seqlens = cu;
+            RadCtx c{ &b, &batch };
+            c.rank = 0;
+            c.world = 1;
+            moe.step(&c, &batch);
+            assert(c.step_fail.empty());
+            int gram_cnt = 0;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro && ro->op == "gram_accum") ++gram_cnt;
+            }
+            assert(gram_cnt == 2);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    };
+
+    /* 32 * 7168 * 7168 * 4 = 6.125 GiB > 4 GiB: skipped by default, enabled by =1. */
+    check_calib_dne(32, 7168, nullptr, false);
+    check_calib_dne(32, 7168, "1", true);
+    /* 4 * 256 * 256 * 4 = 1 MiB <= 4 GiB: enabled by default, skipped by =0. */
+    check_calib_dne(4, 256, nullptr, true);
+    check_calib_dne(4, 256, "0", false);
+
+    unsetenv("RADIANCE_CALIB_EXPERTS");
+    unsetenv("RADIANCE_CALIB_DIR");
+    std::printf("  -> no_router_row_split (overlap T=1024 zero router all_gather) + b_gram_dne >4 GiB guard OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3625,6 +3835,7 @@ int main() {
     test_nano_c3_draft_vocab_parts_guard();
     test_nano_gdp_fused22_g128_g256_and_min_seqs_cache();
     test_nano_tp4_collectives_and_tp2_wht6_ov();
+    test_no_router_row_split_and_calib_dne_guard();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
