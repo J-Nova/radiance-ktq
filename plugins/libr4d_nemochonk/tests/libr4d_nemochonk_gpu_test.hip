@@ -7406,7 +7406,7 @@ void test_flash422b_nrank_host_twins(int n_k, const RadKernelInfo* (*ka)(int)) {
             const int first_np = (((M + W - 1) / W) + 1) / 2;
             const int ranks_per_gpu = (W + ndev - 1) / ndev;
             auto run_w6 = [&](const RadKernelInfo* kp, int mode, int red_u2, int ov, const char* label) {
-                const int nb_cap = ov ? 8 : 32;
+                const int nb_cap = ov ? 8 : 64;
                 const int nb = std::min(nb_cap, std::max(1, first_np));
                 if (ndev < 4 && (ranks_per_gpu * nb * 22 > 512 || ranks_per_gpu * nb > 24)) {
                     std::printf("  skip %-26s (W=%d,ndev=%d,nb=%d,waves/gpu=%d)\n",
@@ -7968,6 +7968,13 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
         void* inst = nullptr;
         if (k_upd->init) check(k_upd->init(nullptr, 0, 0, 1, &inst) == RAD_OK, "gdp fused22 init");
 
+        /* Part A: 22-operand fused nemo_gdp_update_rsplit at H=10, M in {1,4}, N in {1,2,4}, dlb=-20.
+         * Verifies both unsplit (RADIANCE_NEMO_GDP_FUSED22_VSPLIT=0) and V-split (default=1 -> VS=4
+         * at N=1, plus explicit VS=8 at N=1) for chained/unchained parity and bit-exact conv_state. */
+        ScopedEnv env_vs("RADIANCE_NEMO_GDP_VS");
+        ScopedEnv env_vsp("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
+        env_vs.unset();
+
         for (int M_seq : {1, 4}) {
             for (int N : {1, 2, 4}) {
                 const int T = N * M_seq;
@@ -8140,68 +8147,169 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
                 ref_had_quant_i8g(ref_of, T, zd, 128, ref_oq, ref_os);
 
                 DevBuf<uint16_t> din(hin_raw), dinx(hin_x), dabw(hab_w), dcw(hcw);
-                DevBuf<uint16_t> dcs0(hcs), dcs1(hcs), do0((size_t)T * zd), do1((size_t)T * zd);
-                DevBuf<float> dalog(halog), ddtb(hdtb), dgw(hgain), dst0(hstate), dst1(hstate);
-                DevBuf<float> dos0((size_t)T * ng), dos1((size_t)T * ng);
-                DevBuf<int8_t> doq0((size_t)T * zd), doq1((size_t)T * zd);
+                DevBuf<float> dalog(halog), ddtb(hdtb), dgw(hgain);
                 DevBuf<int32_t> didx(hidx), dcu(hcu), dacc(hacc), dinit(hinit), dcidx(hcidx);
 
-                for (int ch : {0, 1}) {
-                    RadTensor ts[22] = {
-                        mk_ts(din.ptr,              RAD_BF16, {T, H, K},     {in_w, K, 1}),
-                        mk_ts(din.ptr + qd,         RAD_BF16, {T, H, HN, K}, {in_w, HN * K, K, 1}),
-                        mk_ts(din.ptr + qd + kd,    RAD_BF16, {T, H, HN, V}, {in_w, HN * V, V, 1}),
-                        mk_none(),
-                        mk_none(),
-                        mk_t(dalog.ptr, RAD_F32, {H}),
-                        mk_t(ddtb.ptr,  RAD_F32, {H}),
-                        mk_t(ch ? dst1.ptr : dst0.ptr, RAD_F32, {slots, H, V, K}),
-                        mk_t(didx.ptr,  RAD_I32, {N, width}),
-                        mk_t(dcu.ptr,   RAD_I32, {N + 1}),
-                        mk_t(dacc.ptr,  RAD_I32, {N}),
-                        mk_t(dinit.ptr, RAD_I32, {N}),
-                        mk_t(ch ? do1.ptr : do0.ptr, RAD_BF16, {T, zd}),
-                        mk_t(dcw.ptr,   RAD_BF16, {conv_dim, 4}),
-                        mk_t(ch ? dcs1.ptr : dcs0.ptr, RAD_BF16, {cslots, conv_dim, cslen}),
-                        mk_t(dcidx.ptr, RAD_I32, {N}),
-                        mk_t(dinx.ptr,  RAD_BF16, {T, K_in}),
-                        mk_t(dabw.ptr,  RAD_BF16, {H + H * HN, K_in}),
-                        mk_ts(din.ptr + conv_dim, RAD_BF16, {T, zd}, {in_w, 1}),
-                        mk_t(dgw.ptr,   RAD_F32, {zd}),
-                        mk_t(ch ? doq1.ptr : doq0.ptr, RAD_I8,  {T, zd}),
-                        mk_t(ch ? dos1.ptr : dos0.ptr, RAD_F32, {T, ng}),
-                    };
-                    RadParam ps[] = {
-                        RAD_INT("M", T), RAD_INT("heads", H), RAD_INT("head_k", K),
-                        RAD_INT("head_v", V), RAD_INT("householder", HN),
-                        RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
-                        RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-                        RAD_STR("state_form", "anchor"),
-                        RAD_F64("decay_lower_bound", dlb), RAD_F64("norm_eps", norm_eps),
-                        RAD_INT("chain", ch),
-                    };
-                    RadArgs a{ ts, 22, ps, 13, nullptr, 0, inst };
-                    check(k_upd->launch(&a, nullptr) == RAD_OK, "flash gdp fused22 launch");
-                }
-                HIPCHECK(hipDeviceSynchronize());
+                struct F22Snap {
+                    std::vector<uint16_t> o, cs;
+                    std::vector<float> st, os;
+                    std::vector<int8_t> oq;
+                };
+                F22Snap base_snap;
+                const std::vector<const char*> vsp_modes =
+                    (N == 1) ? std::vector<const char*>{ "0", "1", "8" }
+                             : std::vector<const char*>{ "0", "1" };
 
-                auto go0 = do0.to_host(),   go1 = do1.to_host();
-                auto gst0 = dst0.to_host(), gst1 = dst1.to_host();
-                auto gcs0 = dcs0.to_host(), gcs1 = dcs1.to_host();
-                auto goq0 = doq0.to_host(), goq1 = doq1.to_host();
-                auto gos0 = dos0.to_host(), gos1 = dos1.to_host();
-                const bool ch_eq = (go0 == go1 && gst0 == gst1 && gcs0 == gcs1 &&
-                                    goq0 == goq1 && gos0 == gos1);
-                const bool cs_eq = (gcs0 == ref_cs);
-                const double eo = rel_l2_bf(go0, ref_o);
-                const double es = rel_l2_f(gst0, ref_st);
-                int md_q = 0; float ms_r = 0.0f;
-                flash_check_q8(goq0, gos0, ref_oq, ref_os, md_q, ms_r);
-                check(floored > 0 && unfloored > 0 && ch_eq && cs_eq &&
-                      eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
-                      "flash gdp fused22 parity & chain");
-                std::printf("  ok flash_gdp_f22 (M=%d,N=%d,flr=%2d)     eo=%.2e es=%.2e cs=%d qd=%d ch=%d\n",
-                            M_seq, N, floored, eo, es, (int)cs_eq, md_q, (int)ch_eq);
+                for (size_t mi = 0; mi < vsp_modes.size(); ++mi) {
+                    env_vsp.set(vsp_modes[mi]);
+                    DevBuf<uint16_t> dcs0(hcs), dcs1(hcs), do0((size_t)T * zd), do1((size_t)T * zd);
+                    DevBuf<float> dst0(hstate), dst1(hstate), dos0((size_t)T * ng), dos1((size_t)T * ng);
+                    DevBuf<int8_t> doq0((size_t)T * zd), doq1((size_t)T * zd);
+
+                    for (int ch : {0, 1}) {
+                        RadTensor ts[22] = {
+                            mk_ts(din.ptr,              RAD_BF16, {T, H, K},     {in_w, K, 1}),
+                            mk_ts(din.ptr + qd,         RAD_BF16, {T, H, HN, K}, {in_w, HN * K, K, 1}),
+                            mk_ts(din.ptr + qd + kd,    RAD_BF16, {T, H, HN, V}, {in_w, HN * V, V, 1}),
+                            mk_none(),
+                            mk_none(),
+                            mk_t(dalog.ptr, RAD_F32, {H}),
+                            mk_t(ddtb.ptr,  RAD_F32, {H}),
+                            mk_t(ch ? dst1.ptr : dst0.ptr, RAD_F32, {slots, H, V, K}),
+                            mk_t(didx.ptr,  RAD_I32, {N, width}),
+                            mk_t(dcu.ptr,   RAD_I32, {N + 1}),
+                            mk_t(dacc.ptr,  RAD_I32, {N}),
+                            mk_t(dinit.ptr, RAD_I32, {N}),
+                            mk_t(ch ? do1.ptr : do0.ptr, RAD_BF16, {T, zd}),
+                            mk_t(dcw.ptr,   RAD_BF16, {conv_dim, 4}),
+                            mk_t(ch ? dcs1.ptr : dcs0.ptr, RAD_BF16, {cslots, conv_dim, cslen}),
+                            mk_t(dcidx.ptr, RAD_I32, {N}),
+                            mk_t(dinx.ptr,  RAD_BF16, {T, K_in}),
+                            mk_t(dabw.ptr,  RAD_BF16, {H + H * HN, K_in}),
+                            mk_ts(din.ptr + conv_dim, RAD_BF16, {T, zd}, {in_w, 1}),
+                            mk_t(dgw.ptr,   RAD_F32, {zd}),
+                            mk_t(ch ? doq1.ptr : doq0.ptr, RAD_I8,  {T, zd}),
+                            mk_t(ch ? dos1.ptr : dos0.ptr, RAD_F32, {T, ng}),
+                        };
+                        RadParam ps[] = {
+                            RAD_INT("M", T), RAD_INT("heads", H), RAD_INT("head_k", K),
+                            RAD_INT("head_v", V), RAD_INT("householder", HN),
+                            RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
+                            RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                            RAD_STR("state_form", "anchor"),
+                            RAD_F64("decay_lower_bound", dlb), RAD_F64("norm_eps", norm_eps),
+                            RAD_INT("chain", ch),
+                        };
+                        RadArgs a{ ts, 22, ps, 13, nullptr, 0, inst };
+                        check(k_upd->launch(&a, nullptr) == RAD_OK, "flash gdp fused22 launch");
+                    }
+                    HIPCHECK(hipDeviceSynchronize());
+
+                    auto go0 = do0.to_host(),   go1 = do1.to_host();
+                    auto gst0 = dst0.to_host(), gst1 = dst1.to_host();
+                    auto gcs0 = dcs0.to_host(), gcs1 = dcs1.to_host();
+                    auto goq0 = doq0.to_host(), goq1 = doq1.to_host();
+                    auto gos0 = dos0.to_host(), gos1 = dos1.to_host();
+                    const bool ch_eq = (go0 == go1 && gst0 == gst1 && gcs0 == gcs1 &&
+                                        goq0 == goq1 && gos0 == gos1);
+                    const bool cs_eq = (gcs0 == ref_cs);
+                    const double eo = rel_l2_bf(go0, ref_o);
+                    const double es = rel_l2_f(gst0, ref_st);
+                    int md_q = 0; float ms_r = 0.0f;
+                    flash_check_q8(goq0, gos0, ref_oq, ref_os, md_q, ms_r);
+                    bool vs_match = true;
+                    if (mi == 0) {
+                        base_snap = { go0, gcs0, gst0, gos0, goq0 };
+                    } else {
+                        int md_vs = 0; float ms_vs = 0.0f;
+                        flash_check_q8(goq0, gos0, base_snap.oq, base_snap.os, md_vs, ms_vs);
+                        const double evo = rel_l2_bf(go0, base_snap.o);
+                        const double evs = rel_l2_f(gst0, base_snap.st);
+                        vs_match = (gcs0 == base_snap.cs && evo < 1e-4 && evs < 1e-5 &&
+                                    md_vs <= 1 && ms_vs < 1e-4f);
+                    }
+                    check(floored > 0 && unfloored > 0 && ch_eq && cs_eq && vs_match &&
+                          eo < 6e-3 && es < 2e-3 && md_q <= 3 && ms_r < 5e-3f,
+                          "flash gdp fused22 parity, vsplit & chain");
+                    std::printf("  ok flash_gdp_f22 (M=%d,N=%d,vsp=%s,flr=%2d) eo=%.2e es=%.2e cs=%d vs=%d qd=%d ch=%d\n",
+                                M_seq, N, vsp_modes[mi], floored, eo, es, (int)cs_eq, (int)vs_match, md_q, (int)ch_eq);
+                }
+            }
+        }
+        /* Env-gated RADIANCE_NEMO_BENCH_GDP_VS=1 L2-cold Flash-422B (H=10, K_in=5632, dlb=-20) A/B. */
+        const char* bench_vs = std::getenv("RADIANCE_NEMO_BENCH_GDP_VS");
+        if (bench_vs && bench_vs[0] == '1' && !bench_vs[1]) {
+            const int bK_in = 5632, bN = 1;
+            const int slots_per = 4, cslots_per = 2;
+            const size_t st_elems = (size_t)slots_per * H * V * K;
+            const size_t cs_elems = (size_t)cslots_per * conv_dim * cslen;
+            const size_t slot_b   = st_elems * sizeof(float) + cs_elems * sizeof(uint16_t);
+            const size_t cold_b   = 72ull * 1024ull * 1024ull;
+            const int n_ring      = std::max(4, (int)((cold_b + slot_b - 1) / slot_b));
+
+            DevBuf<float>    dst_ring((size_t)n_ring * st_elems);
+            DevBuf<uint16_t> dcs_ring((size_t)n_ring * cs_elems);
+            HIPCHECK(hipMemset(dst_ring.ptr, 0, (size_t)n_ring * st_elems * sizeof(float)));
+            HIPCHECK(hipMemset(dcs_ring.ptr, 0, (size_t)n_ring * cs_elems * sizeof(uint16_t)));
+
+            const int max_m = 4;
+            DevBuf<uint16_t> bdin(flash_rbf((size_t)max_m * in_w, -0.5f, 0.5f));
+            DevBuf<uint16_t> bdinx(flash_rbf((size_t)max_m * bK_in, -0.2f, 0.2f));
+            DevBuf<uint16_t> bdabw(flash_rbf((size_t)(H + H * HN) * bK_in, -0.2f, 0.2f));
+            DevBuf<uint16_t> bdcw(flash_rbf((size_t)conv_dim * 4, -0.3f, 0.3f));
+            DevBuf<uint16_t> bdout((size_t)max_m * zd);
+            DevBuf<float>    bdalog(flash_rf32(H, 0.4f, 1.2f)), bddtb(flash_rf32(H, 0.0f, 1.0f));
+            DevBuf<float>    bdgw(flash_rf32(zd, 0.5f, 1.5f)), bdos((size_t)max_m * ng);
+            DevBuf<int8_t>   bdoq((size_t)max_m * zd);
+            std::vector<int32_t> bhidx = { 0, 1, 2, 3, 0, 0 }, bhacc = { 1 }, bhini = { 1 }, bhcidx = { 0 };
+            DevBuf<int32_t>  bdidx(bhidx), bdacc(bhacc), bdinit(bhini), bdcidx(bhcidx);
+
+            for (int M : {1, 4}) {
+                std::vector<int32_t> bhcu = { 0, M };
+                DevBuf<int32_t> bdcu(bhcu);
+                RadParam ps[] = {
+                    RAD_INT("M", M), RAD_INT("heads", H), RAD_INT("head_k", K),
+                    RAD_INT("head_v", V), RAD_INT("householder", HN),
+                    RAD_F64("scale", scale), RAD_F64("l2_eps", l2_eps),
+                    RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
+                    RAD_STR("state_form", "anchor"),
+                    RAD_F64("decay_lower_bound", dlb), RAD_F64("norm_eps", norm_eps),
+                    RAD_INT("chain", 1),
+                };
+                const int iters = std::max(60, n_ring * 2);
+                for (int vs : {1, 4, 8}) {
+                    env_vs.set(vs == 1 ? "1" : (vs == 4 ? "4" : "8"));
+                    int slot = 0;
+                    auto step = [&] {
+                        const int s = slot;
+                        slot = (slot + 1 == n_ring) ? 0 : (slot + 1);
+                        RadTensor ts[22] = {
+                            mk_ts(bdin.ptr,              RAD_BF16, {M, H, K},     {in_w, K, 1}),
+                            mk_ts(bdin.ptr + qd,         RAD_BF16, {M, H, HN, K}, {in_w, HN * K, K, 1}),
+                            mk_ts(bdin.ptr + qd + kd,    RAD_BF16, {M, H, HN, V}, {in_w, HN * V, V, 1}),
+                            mk_none(), mk_none(),
+                            mk_t(bdalog.ptr, RAD_F32, {H}), mk_t(bddtb.ptr, RAD_F32, {H}),
+                            mk_t(dst_ring.ptr + (size_t)s * st_elems, RAD_F32, {slots_per, H, V, K}),
+                            mk_t(bdidx.ptr, RAD_I32, {bN, width}), mk_t(bdcu.ptr, RAD_I32, {bN + 1}),
+                            mk_t(bdacc.ptr, RAD_I32, {bN}), mk_t(bdinit.ptr, RAD_I32, {bN}),
+                            mk_t(bdout.ptr, RAD_BF16, {M, zd}),
+                            mk_t(bdcw.ptr, RAD_BF16, {conv_dim, 4}),
+                            mk_t(dcs_ring.ptr + (size_t)s * cs_elems, RAD_BF16, {cslots_per, conv_dim, cslen}),
+                            mk_t(bdcidx.ptr, RAD_I32, {bN}),
+                            mk_t(bdinx.ptr, RAD_BF16, {M, bK_in}),
+                            mk_t(bdabw.ptr, RAD_BF16, {H + H * HN, bK_in}),
+                            mk_ts(bdin.ptr + conv_dim, RAD_BF16, {M, zd}, {in_w, 1}),
+                            mk_t(bdgw.ptr, RAD_F32, {zd}),
+                            mk_t(bdoq.ptr, RAD_I8, {M, zd}),
+                            mk_t(bdos.ptr, RAD_F32, {M, ng}),
+                        };
+                        RadArgs a{ ts, 22, ps, 13, nullptr, 0, inst };
+                        check(k_upd->launch(&a, nullptr) == RAD_OK, "bench flash gdp_vs launch");
+                    };
+                    const float us = time_gpu_us(step, n_ring, iters);
+                    std::printf("BENCH flash_gdp_vs H=10 K_in=5632 N=1 M=%d g=128 dlb=-20 ch=1 VS=%d ring=%d | us=%.2f\n",
+                                M, vs, n_ring, us);
+                }
             }
         }
         if (k_upd->fini && inst) k_upd->fini(inst);
@@ -8277,8 +8385,8 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
         }
 
         DevBuf<uint16_t> dq(hq), dk(hk), dv(hv), da(ha), db(hb);
-        DevBuf<uint16_t> do16((size_t)M * H * V), do8((size_t)M * H * V);
-        DevBuf<float> dalog(halog), ddtb(hdtb), dst16(hstate), dst8(hstate);
+        DevBuf<uint16_t> do16((size_t)M * H * V), do8((size_t)M * H * V), doa((size_t)M * H * V);
+        DevBuf<float> dalog(halog), ddtb(hdtb), dst16(hstate), dst8(hstate), dsta(hstate);
         DevBuf<int32_t> dsidx(hsidx), dcu(hcu), dinit(hinit);
         RadParam ps[] = {
             RAD_INT("M", M), RAD_INT("heads", H), RAD_INT("head_k", K), RAD_INT("head_v", V),
@@ -8299,31 +8407,34 @@ void test_flash422b_gdp_fused22_and_chunk(const RadKernelInfo* k_upd, const RadK
         check(scr_bytes > 0, "nemo_gdp_chunk scratch > 0");
         DevBuf<uint8_t> dscr((size_t)(scr_bytes > 0 ? scr_bytes : 256));
 
-        for (int gvs : {16, 8}) {
-            env_gvs.set(gvs == 16 ? "16" : "8");
+        const char* gvs_modes[3] = { "16", "8", "auto" };
+        for (int gi = 0; gi < 3; ++gi) {
+            env_gvs.set(gvs_modes[gi]);
             RadTensor ts[12];
             std::memcpy(ts, ts_base, sizeof(ts));
-            ts[7]  = mk_t(gvs == 16 ? dst16.ptr : dst8.ptr, RAD_F32, {2, H, V, K});
-            ts[11] = mk_t(gvs == 16 ? do16.ptr  : do8.ptr,  RAD_BF16, {M, H * V});
+            ts[7]  = mk_t(gi == 0 ? dst16.ptr : (gi == 1 ? dst8.ptr : dsta.ptr), RAD_F32, {2, H, V, K});
+            ts[11] = mk_t(gi == 0 ? do16.ptr  : (gi == 1 ? do8.ptr  : doa.ptr),  RAD_BF16, {M, H * V});
             RadArgs a{ ts, 12, ps, 10, scr_bytes > 0 ? (void*)dscr.ptr : nullptr, scr_bytes, nullptr };
             check(k_chk->launch(&a, nullptr) == RAD_OK, "nemo_gdp_chunk launch");
         }
         HIPCHECK(hipDeviceSynchronize());
 
-        auto go16 = do16.to_host(), go8 = do8.to_host();
-        auto gst16 = dst16.to_host(), gst8 = dst8.to_host();
+        auto go16 = do16.to_host(), go8 = do8.to_host(), goa = doa.to_host();
+        auto gst16 = dst16.to_host(), gst8 = dst8.to_host(), gsta = dsta.to_host();
         const double eo16 = rel_l2_bf(go16, ref_o), eo8 = rel_l2_bf(go8, ref_o);
         const double es16 = rel_l2_f(gst16, ref_st), es8 = rel_l2_f(gst8, ref_st);
         const double gvs_eo = rel_l2_bf(go16, go8);
         const double gvs_es = rel_l2_f(gst16, gst8);
+        const bool auto_eq = (goa == go8 && gsta == gst8);
         int gvs_ulp = 0;
         for (size_t i = 0; i < go16.size(); ++i)
             gvs_ulp = std::max(gvs_ulp, std::abs(flash_bf_ord(go16[i]) - flash_bf_ord(go8[i])));
         check(floored > 0 && unfloored > 0 && eo16 < 6e-3 && eo8 < 6e-3 &&
-              es16 < 6e-3 && es8 < 6e-3 && gvs_eo < 2e-3 && gvs_ulp <= 1 && gvs_es < 1e-4,
-              "flash nemo_gdp_chunk GVS=16/8 parity");
-        std::printf("  ok flash_gdp_chunk (H=10,M=256,dlb=-20) eo16=%.2e eo8=%.2e gvs_eo=%.2e ulp=%d\n",
-                    eo16, eo8, gvs_eo, gvs_ulp);
+              es16 < 6e-3 && es8 < 6e-3 && gvs_eo < 2e-3 && gvs_ulp <= 1 && gvs_es < 1e-4 &&
+              auto_eq,
+              "flash nemo_gdp_chunk GVS=16/8/auto parity");
+        std::printf("  ok flash_gdp_chunk (H=10,M=256,dlb=-20) eo16=%.2e eo8=%.2e gvs_eo=%.2e ulp=%d auto=%d\n",
+                    eo16, eo8, gvs_eo, gvs_ulp, (int)auto_eq);
     }
 
     /* Part C: Env-gated RADIANCE_NEMO_BENCH_GDP_CHUNK=1 timing sweep (GVS=16 vs GVS=8). */
