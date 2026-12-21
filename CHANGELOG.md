@@ -2,17 +2,86 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
-## Unreleased
+## ktq-2.12.0-r0.7.3 (2026-12-21)
+
+> **Upgrade to `stilldeadcode/radiance:2.12.0` (Plugin ABI 52) + final legacy `exl3` cutover:** Targets unmodified `stilldeadcode/radiance:2.12.0` (Plugin ABI 52). Upgrade Radiance to `2.12.0`, replace your plugin folder or tarball, and restart. All current KTQ-v1 `.rad` models continue to load unchanged. Retired pre-KTQ `exl3` containers are no longer accepted and must be re-converted to KTQ with `rad-convert`.
+
+### Highlights
+
+- **Built for Radiance 2.12.0 with unbounded GPU chaining enabled by default:** Rebuilt and verified all 22 plugins against unmodified `stilldeadcode/radiance:2.12.0` (Plugin ABI 52). Enabling unbounded chaining by default takes full advantage of the lifted Radiance 2.12.0 occupancy cap, and upgrading to Radiance 2.12.0 also resolves the previous Muse-Glimmer-1.5 chat-template leakage issue.
+- **NemoChonk-Flash-422B support on 4-card and 8-card rigs:** Adds full TP4 and TP8 serving support with automatic dead-neuron compaction (~15 GiB VRAM reclaimed on TP4, >5,000 tok/s prompt processing and 130 tok/s generation at 210 W) plus clean TP8 startup with 6-bit wire compression (`--tp-wire wht6`).
+- **Faster prompt processing and generation across NemoChonk, Muse-Glimmer, Ling, and all MoE models:** Enables lane-1 prefill overlap by default on NemoChonk, expands Muse-Glimmer TP4 and BF16 output-head support, fuses grouped MoE routing for Bailing and Ling, and speeds up MoE prefill and ragged decode across large expert counts.
+- **DeepSeek-V4.1-Flash RDNA 4 kernel suite and multi-model stability fixes:** Ships the full DeepSeek-V4.1-Flash RDNA 4 kernel library (22 plugins total), fixes a speculative-decoding graph-replay crash when unloading co-resident models, resolves a NemoChonk prefill normalization shared-memory race, fixes TP4 drafting edge cases, and removes ~3,850 lines of dead kernel code.
+- **Breaking change (final legacy cutover):** Removes retired pre-KTQ `exl3` container compatibility with a clear migration error message pointing to `rad-convert`. All current KTQ-v1 models continue to work unchanged.
 
 ### Breaking Changes
 
-- **BREAKING CHANGE: Complete KTQ cutover and remove legacy `exl3` / `exl3i` / `exl3.act.*` dual-read compatibility (`#71`):**
+- **Complete KTQ cutover and remove legacy `exl3` / `exl3i` / `exl3.act.*` dual-read compatibility (PR #433, Closes #71):**
   - Removed all secondary `("<arch>", "exl3")` container claims from every architecture plugin (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `ricursive_ktq`, `deepseek41_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, and `hyv4flash`).
   - Removed legacy `"exl3i"` tensor-encoding dual-read support from `common/ktqimport/`, `common/ktq_arch/`, `ktqi.so` (dense, MoE, rerank, and `embed_ktqi`), and `ktqquant.so` (`rad_quant_count() == 2`: `ktqi` and `ktq_hpack` only).
   - Removed legacy `EXL3I_MOE_MODE` and `EXL3I_MOE_FORM` environment fallbacks from `ktqi.so` (use `KTQI_MOE_MODE` / `KTQI_MOE_FORM` or YAML `plugin-options:`).
   - Removed legacy `exl3i` recipe keyword and `exl3.act.*` override support from `tools/ktq_recipe_check.py` and `tools/validate_ci_configs.py`.
   - Enforced explicit `RAD_E_FORMAT` refusal with a clear migration diagnostic pointing to `rad-convert` on legacy `quant='exl3'` containers, retired `"exl3i"` tensor encodings, and stale `"exl3.act.*"` metadata keys (preventing silent `f16` or `bf16` fallback).
   - **Migration:** Re-convert legacy `.rad` models to KTQ (`ktqi` rules and `ktq.act.*` metadata) with `rad-convert`. Source level directories written by `exllamav3` / `rad-exl3-mix` with `"quant_method": "exl3"` in `config.json` remain permanently supported in `ktqquant.so` and `tools/ktq_level_stamp.py`.
+
+### Added
+
+- **Radiance `v2.12.0` (Plugin ABI 52) target bump and unbounded chaining default (PR #444):**
+  - Synchronized all 15 tracked build, CI, Docker, and documentation files to stock `stilldeadcode/radiance:2.12.0` (Plugin ABI 52, including the 4 new `rad_abi_layout_rows.h` entries).
+  - Enabled `RADIANCE_CHAIN_UNBOUNDED=1` by default across all 15 OOT chaining helpers (`ktqi`, `libr4d_nemochonk`, `libr4d_museglimmer`, `libr4d_bailing`, `libr4d_deepseek41`) now that Radiance `v2.12.0` removes the 384-wave `chain_room()` cap.
+  - Updated `nemotronh_ktq_test.cpp` for stock `v2.12.0` `GlmRouter::step_rows()` row-split prefill routing (`40 -> 80` `all_gather` ops) and removed the resolved Muse-Glimmer-1.5 chat-template entry from `docs/FEATURE_PARITY.md`.
+- **NemoChonk-Flash-422B TP4/TP8 architecture, Ragged-KTQ-v1 compaction, and RDNA 4 kernels (PR #420, PR #421):**
+  - Added full Flash-422B TP4/TP8 support in `nemochonk_ktq.so`, `libr4d_nemochonk.so`, and `ktqi.so`, including automatic Ragged-KTQ-v1 dead-neuron compaction (`moe_ktq_up_mod4`, `moe_ktq_down_ragged_gather`), TP4/TP8 `n=5632` collectives, TP8 24K one-shot/two-shot AR crossover, and live `gfx1201` Ragged-KTQ-v1 GPU parity tests.
+- **DeepSeek-V4.1-Flash RDNA 4 kernel library (`libr4d_deepseek41.so`, PR #415, PR #440, Closes #409):**
+  - Ported `libr4d_deepseek41.so` to Plugin ABI 52 (`22` packaged plugins total), shared `common/r4d`, added `libr4d_deepseek41_schema_probe.so` to CPU CI `rad-schemas`, resolved 8-rank collective deadlock, `M <= 64` band, `chain_room` wave overflow, `i32`/`u32` `ds41_ag8_b32`, and SGPR spills, and hardened `libr4d_deepseek41_gpu_test` (`DevBuf::zero` sync + `GPU_MAX_HW_QUEUES=16`).
+
+### Performance
+
+- **NemoChonk Flash-422B and Nano-95B Wave 2 and Wave 3 optimizations (PR #421, PR #424, PR #429, PR #432, PR #435, PR #436, PR #437):**
+  - Enabled `RADIANCE_NEMO_PREFILL_OVERLAP=1` by default in `nemochonk_ktq` (PR #437) and sharded SDSA indexer score and select across TP2/TP4/TP8 ranks (`RADIANCE_NEMO_SHARD_DSA=1`, PR #432).
+  - Added `ktqi` 1D compact ragged tile worklist (`L05..L30`), default prefill `h_a8=1` for WS and ragged MoE, ragged decode `ksn=2`, and decoupled `KTQI_MOE_H_A8` to prefill-only (PR #424, PR #436).
+  - Added WHT6 10 MiB 1-chunk-4K and 64-block non-overlap collectives, Flash GDP `fused22` `VS=4`, GDP-chunk `GVS=auto`, `H=32 BQ=1` sparse MQA, `K=5632` `kpar2 KW=2`, Nano TP2/TP4 collectives and GDP `fused22`, and `r4d_gemm_f32_wmma` cliff-tile early-exit plus stock-vs-OOT A/B benchmark (PR #424, PR #429, PR #435).
+- **Muse-Glimmer-1.5 TP4, BF16 head, and stock-WMMA alignment (PR #423, PR #425):**
+  - Added chained BF16 `logit_rerank`, mixed-BF16 attention, TP4 AR sandwich, and GQA=8 WMMA (`libr4d_museglimmer.so`), split `gqa=16` window rows, and dropped the scalar `gqa4w` override so stock `v2.12.0` chained WMMA decode wins directly.
+- **Bailing / Ling fused grouped sigmoid router GEMM + top-k scatter (PR #430):**
+  - Added chained `r4d_router_group_gemm_scatter.hip` (`M <= 64`, 4-wave GEMV + 8-wave split-K WMMA/Ozaki) with 3-tier fallback in `common/ktq_arch/rad_block_moe_q_ktq.h`.
+- **Qwen4 / Qwen3.5 parity and pipeline helper port (PR #428):**
+  - Added BF16 HyperConn P2P/`_host` GPU parity tests, `qsa_score_bf16_h16` `C_GE("blocks", 1)` + stock-vs-OOT A/B benchmark (`RADIANCE_QWEN4_BENCH_QSA=1`), and `qwen35_ktq` `relay_after_layer` port with host tests.
+
+### Fixed
+
+- **Co-resident multi-model unload `KtqiMoe` byte-504 graph-replay mismatch (PR #438, reported by `@Hero422`):**
+  - Zeroed unused `KtqiMoe.ew_pitch` (bytes 504..507) when SSUH is inactive, capped SSUH to `M > 64`, hardened all 46 `ktqi` `hipLaunchKernel` struct packs against uninitialized padding, and added a 512-byte `memcmp` regression test across `rad_plugin_freed()`.
+- **NemoChonk TP8 `--tp-wire wht6` startup refusal (PR #439):**
+  - Kept stock `"all_reduce"` fallback ops at `exact = 1` when `world_size` is not in `{2, 3, 4, 6}` while keeping fused OOT WHT6 collectives active on TP8, with TP8 host unit assertions.
+- **NemoChonk SDSA prefill LayerNorm shared-memory race (PR #421, PR #424, PR #429, Issues #418, #419, reported by `@Sergey7210`):**
+  - Added `lds_barrier()` synchronization across SDSA prefill LDS reuse and audited all `libr4d_nemochonk` kernels to `0` unguarded `__syncthreads()`.
+- **Upstream `v2.12.0` safety and correctness alignment (PR #425, PR #426, PR #427, PR #434):**
+  - Fixed `r4d_chain_done()` to cache `r->ctr` before `__syncthreads()` and ported upstream `#1414` CFG basic-block dataflow + `v_writelane`/`v_readlane` tracking into `tools/chain_scalar_audit_oot.py` (PR #426).
+  - Guarded `#1453` prefill overlap router `all_gather` deadlock (`MoeQKTQ::Config::no_router_row_split`), ported `#1538` `> 4 GiB` `b_gram_dne` guard, and added defensive QSA WMMA guard (PR #426).
+  - Fixed Muse-Glimmer VCR `isqrt`/zero-rejection bounds, TP4 uneven FFN splits (`5120/5120/4864/4864`), `dflash2_ktq` TP4 `u4` TCQ alignment and `IQR` scalar-table `logit_rerank` gating, `KtqI8In` mixed `IQ8R`+BF16, and stock `act_mul` fallback (PR #425, PR #434).
+  - Resolved all 20 `radisa --strict` review warnings in `libr4d_nemochonk` (`r4d_wres_fused.hip`, `r4d_ar_wres_nrank.hip`, PR #427).
+
+### Changed
+
+- **Dead-code and stock-overlap pruning in `libr4d_hy4flash` and `libr4d_ricursive` (PR #431):**
+  - Removed `3,853` net lines of dead code and stock-duplicated kernels (`dflash_conv_t4_g16_bf16`, unused 4-rank IHC/AR paths) and added 3 new `libr4d_hy4flash` GPU parity suites.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.12.0` SDK (Plugin ABI 52, `gfx1201`):**
+  - `384/384` targets built cleanly (`22/22` shipped OOT plugins), `52/52` host unit and ABI 52 claim tests PASS (`99/99` Python tool tests with `-W error::ResourceWarning`), `17/17` live RDNA 4 GPU CTests PASS with `RADIANCE_CHAIN_UNBOUNDED=1` default (`ktqi` 9/9 including `ktqi_moe` Ragged-KTQ-v1 and `KtqiMoe` byte-504 replay, plus all `8/8` `libr4d_*` suites including `libr4d_deepseek41_gpu_test` and `libr4d_nemochonk_gpu_test`), `22/22` packaged OOT plugins verified via `readelf -p .comment`, stock `stilldeadcode/radiance:2.12.0` `rad-info --plugins` (`22` OOT plugins loaded, stock retained, `0` legacy `exl3` claims) and `rad-schemas` (`434` shared ops, `0` disagree across all `9` OOT kernel libraries and stock `v2.12.0`), `chain_scalar_audit_oot.py --check` (`#1414` CFG analyzer) `2,012` chained kernels (`1,811` keep `s_dcache_inv`, `201` skip, `0` unflushed `s[0:1]` loads, `0` scalar loads behind acquire), `spill_audit_oot.py --check --check-scratch --check-waterfall` `3,876` kernels across all `8` pure-OOT packaged kernel plugins (`ktqi.so` `2,078`, `libr4d_nemochonk.so` `890`, `libr4d_qwen4moe.so` `410`, `libr4d_deepseek41.so` `258`, `libr4d_museglimmer.so` `166`, `libr4d_bailing.so` `48`, `libr4d_ricursive.so` `18`, `libr4d_qwen4_prefill.so` `8`; `0` spills, `0` private scratch, `0` waterfalls) plus `libr4d_hy4flash.so` (`212` kernels, `0` VGPR spills, `0` private scratch), `tools/validate_ci_configs.py` (`21` examples, `3` workflows, `26` recipes), `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang and GCC host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.12.0` ABI 52):** Full host build, CTest suite, `rad-schemas` probe (`0` disagree across all `9/9` OOT kernel probes), isolated per-plugin matrix (`16` plugins), and automated ELF `.comment` check PASS on Codeberg CI.
+- **RDNA 4 binary ISA audit (`tools/radisa_audit_oot.py --strict`) across all `9` packaged `gfx1201` kernel libraries:** `66` unique ELF objects, `4,280` kernels + `132` functions (`14,937,805/14,937,805` instructions decoded, `100.0%`), **`0` errors, `0` warnings, `0` incomplete**.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.12.0`):** verified on `radiance-ktq-ktq-2.12.0-r0.7.3-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `22` OOT plugins active, stock retained, `0` legacy `exl3` claims, `434` shared ops `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@Hero422](https://codeberg.org/Hero422): Reported and diagnosed the co-resident multi-model unload `KtqiMoe` byte-504 graph-replay mismatch fixed in PR #438.
+- [@Sergey7210](https://codeberg.org/Sergey7210): Reported, reproduced, and submitted the initial fix for the NemoChonk SDSA prefill LayerNorm shared-memory race condition on RDNA 4 (Issues #418, #419).
+- [@keptn42](https://codeberg.org/keptn42): Ported all 22 plugins to Radiance `v2.12.0` with unbounded GPU chaining by default (PR #444), delivered NemoChonk-Flash-422B TP4/TP8 and Ragged-KTQ-v1 support (PRs #420, #421, #432, #435, #436, #437, #439), completed the final legacy `exl3`/`exl3i` cutover (PR #433, Issue #71), ported `libr4d_deepseek41.so` to ABI 52 (PRs #415, #440), landed Muse-Glimmer, Bailing/Ling, Qwen4/Qwen3.5, and upstream safety fixes (PRs #423-#431, #434, #438), and verified and packaged `ktq-2.12.0-r0.7.3`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.11.0-r0.7.2...ktq-2.12.0-r0.7.3
 
 ## ktq-2.11.0-r0.7.2 (2026-12-20)
 
