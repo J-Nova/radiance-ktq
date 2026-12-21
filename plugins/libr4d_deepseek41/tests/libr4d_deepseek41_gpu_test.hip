@@ -275,7 +275,10 @@ struct DevBuf {
         HIP_OK(hipMemcpy(ptr, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice));
     }
     void zero() {
-        if (ptr && n) HIP_OK(hipMemset(ptr, 0, n * sizeof(T)));
+        if (ptr && n) {
+            HIP_OK(hipMemset(ptr, 0, n * sizeof(T)));
+            HIP_OK(hipStreamSynchronize(nullptr));
+        }
     }
     std::vector<T> download() const {
         std::vector<T> v(n);
