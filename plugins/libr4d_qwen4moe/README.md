@@ -55,6 +55,15 @@ ctest --test-dir build-qwen4 -R libr4d_qwen4moe -L host --output-on-failure
 ctest --test-dir build-qwen4 -R libr4d_qwen4moe_gpu_test --output-on-failure
 ```
 
+To run the opt-in `qsa_score_bf16_h16` RDNA 4 A/B latency and parity sweep against stock Radiance `v2.11.0` `libr4d.so`:
+
+```bash
+RADIANCE_QWEN4_BENCH_QSA=1 \
+RADIANCE_STOCK_LIBR4D=<radiance-v2.11.0-sdk>/share/radiance/kernels/libr4d.so \
+  ./build-qwen4/plugins/libr4d_qwen4moe/libr4d_qwen4moe_gpu_test \
+  ./build-qwen4/plugins/libr4d_qwen4moe/libr4d_qwen4moe.so
+```
+
 ## See Also
 
 - [Qwen 4 Architecture Plugin (`plugins/qwen4_ktq/README.md`)](../qwen4_ktq/README.md)

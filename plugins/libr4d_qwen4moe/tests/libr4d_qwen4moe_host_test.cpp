@@ -186,14 +186,16 @@ TEST(all_kernel_rows_have_level2_chaining_and_proper_flags) {
 
     const RadKernelInfo* q16 = find_kernel("qsa_score_bf16_h16");
     REQUIRE(q16 != nullptr);
-    int64_t h_lo = -1, h_hi = -1;
+    int64_t h_lo = -1, h_hi = -1, blk_lo = -1;
     for (int i = 0; i < q16->n_constraints; ++i) {
         const RadConstraint& c = q16->constraints[i];
         if (std::strcmp(c.key, "heads") == 0 && c.op == RAD_C_GE) h_lo = c.ival;
         if (std::strcmp(c.key, "heads") == 0 && c.op == RAD_C_LE) h_hi = c.ival;
+        if (std::strcmp(c.key, "blocks") == 0 && c.op == RAD_C_GE) blk_lo = c.ival;
     }
     CHECK_EQ(h_lo, 9LL);
     CHECK_EQ(h_hi, 16LL);
+    CHECK_EQ(blk_lo, 1LL);
 
     const RadKernelInfo* gwr = find_kernel("gather_hc_write_read_bf16");
     REQUIRE(gwr != nullptr);
