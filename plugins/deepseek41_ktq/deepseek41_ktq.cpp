@@ -2915,6 +2915,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
+    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, "deepseek41_ktq"));
     /* fp8: the compressed latent and index-key entries as block-scaled E4M3 (rad_kv_fp8.h). Each
      * holds quant_roundtrip's values (e2m1 codes x an E4M3 scale a 16; x a power of two a 32), which
      * E4M3 codes and a scale byte a block hold exactly, so the attention reads the bf16 cache's
@@ -4322,8 +4323,7 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "deepseek41_ktq",
     "0.1.0",
     "DeepSeek-V4.1-Flash KTQ: 4-class _mod4 ETP, native mxfp4a8 DSpark, Engram, vision",
-    {"deepseek41", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"deepseek41", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"deepseek41", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(deepseek41)
 RAD_ARCH_CHAT_FORMAT(deepseek41)
 RAD_ARCH_MULTI_INSTANCE()

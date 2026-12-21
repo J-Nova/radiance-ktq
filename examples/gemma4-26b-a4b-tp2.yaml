@@ -1,4 +1,4 @@
-# Gemma 4 26B-A4B MoE KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 with stock Radiance v2.11.0.
+# Gemma 4 26B-A4B MoE KTQ-v1 on 2x RDNA 4 with stock Radiance v2.11.0.
 # Matches keptn/gemma-4-26b-a4b-exl3 (BF16 vision/video tower + DFlash).
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/gemma4-26b-a4b-tp2.yaml
@@ -17,7 +17,7 @@ server:
 
 models:
   gemma4-26b-a4b-ktq:
-    model: /path/to/gemma-4-26b-a4b-exl3.rad
+    model: /path/to/gemma-4-26b-a4b-ktq-v1.rad
     tp: 2
     p2p: on
     tp-wire: wht6

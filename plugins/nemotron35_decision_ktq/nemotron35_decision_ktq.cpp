@@ -52,13 +52,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
     }
 
+    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "nemotron35_decision_ktq"));
     const char* mq = meta->quant ? meta->quant : "";
     const char* architecture = rad_meta_gets(meta, "architectures", "");
     if (std::strcmp(rad_meta_gets(meta, "model_type", ""), "ministral3") ||
         !ministral3_false_value(rad_meta_gets(meta, "is_causal", nullptr)) ||
         std::strcmp(rad_meta_gets(meta, "hidden_act", ""), "silu") ||
         (*architecture && std::strcmp(architecture, "NemotronForDecision")) ||
-        (mq[0] != '\0' && std::strcmp(mq, "ktq") != 0 && std::strcmp(mq, "exl3") != 0))
+        (mq[0] != '\0' && std::strcmp(mq, "ktq") != 0))
         return RAD_E_UNSUPPORTED;
 
     const char* window = rad_meta_gets(meta, "sliding_window", nullptr);
@@ -190,8 +191,7 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "nemotron35_decision_ktq",
     "0.1.0",
     "Nemotron-3.5-Decision-8B (ministral3): bidirectional KTQ single-pass decision logits, TP1",
-    {"ministral3", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"ministral3", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"ministral3", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(nemotron35_decision_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 #endif

@@ -3,7 +3,7 @@
 Output plugin: `architectures/ricursive_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
 KTQ architecture plugin (`mad` codebook) for `RicursiveForCausalLM` ([Ripple-65B-Preview KTQ](https://huggingface.co/keptn/ripple-65b-preview-ktq), Tier 4 WIP) and its 5-layer `DFlash2DraftModel` drafter across TP1, TP2, and TP4.
-Registers `("ricursive", "ktq")` and legacy `("ricursive", "exl3")` (deprecated; removed in `r0.9.0`).
+Registers `("ricursive", "ktq")`.
 
 ## Architecture
 

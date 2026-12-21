@@ -1,4 +1,4 @@
-# Qwen 3.5 / 3.8 Dense (27B, 9B) / Ornith 1.5 9B KTQ-v1 (and legacy EXL3-V3) on RDNA 4 with stock Radiance v2.11.0.
+# Qwen 3.5 / 3.8 Dense (27B, 9B) / Ornith 1.5 9B KTQ-v1 on RDNA 4 with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/qwen35-dense-tp2.yaml
 #

@@ -1965,7 +1965,7 @@ class KtqRecipeCheckTest(unittest.TestCase):
             self.assertGreater(item["rules"], 0)
             self.assertGreater(item["ktqi_rules"], 0)
 
-    def test_legacy_exl3i_recipe_alias_dual_compat(self):
+    def test_retired_legacy_exl3i_and_exl3_act_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = Path(tmp) / "legacy.recipe"
             rec.write_text(
@@ -1974,10 +1974,39 @@ class KtqRecipeCheckTest(unittest.TestCase):
                 encoding="utf-8",
             )
             res = _run_cli("--validate-only", "--json", str(rec))
-            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            data = json.loads(res.stdout)
-            self.assertTrue(data["ok"])
-            self.assertEqual(data["recipes"][0]["ktqi_rules"], 1)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("exl3i", res.stderr)
+            self.assertIn("ktqi", res.stderr)
+            self.assertIn("rad-convert", res.stderr)
+
+            # Full recipe check against level/ckpt must also refuse exl3i rather than skipping it.
+            lvl, ckpt = _write_pair(
+                tmp,
+                _roles("model.layers.0.mlp.down_proj"),
+                ["model.norm.weight"],
+            )
+            res_full = _run_cli("--arch", "qwen35", "--recipe", str(rec), lvl, ckpt)
+            self.assertNotEqual(res_full.returncode, 0)
+            self.assertIn("exl3i", res_full.stderr)
+            self.assertIn("rad-convert", res_full.stderr)
+
+            # Legacy exl3.act.* activation overrides must be refused with migration message.
+            good = Path(tmp) / "good.recipe"
+            good.write_text(
+                "blk.*.ffn_down.weight ktqi src=lvl codebook=mad rate=4.25\n",
+                encoding="utf-8",
+            )
+            for legacy_act in (
+                "exl3.act.*=a8g128",
+                "exl3.act.blk.0.ffn_down.weight=a8g128",
+            ):
+                res_act = _run_cli(
+                    "--validate-only", "--arch", "qwen35",
+                    "--act-set", legacy_act, str(good),
+                )
+                self.assertNotEqual(res_act.returncode, 0, legacy_act)
+                self.assertIn("ktq.act.*", res_act.stderr)
+                self.assertIn("rad-convert", res_act.stderr)
 
     def test_ktq_hpack_recipe_validation_and_refusals(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1029,9 +1029,7 @@ static int split_ranks(Shape& s, int world, int rank) {
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
-    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
-        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
-    }
+    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "hyv4flash"));
     const int bslot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (bslot < 0 || bslot >= MAX_SLOTS))
         return RAD_E_INVAL;
@@ -1735,8 +1733,7 @@ RAD_ARCH_PLUGIN_CLAIMS(
     "Tencent Hy4-flash: the text trunk at 1, 2 or 4 ranks, pictures and video through its "
     "tower, the weight manifest and checkpoint name map",
     {"hyv4flash", "",     0,                        0},
-    {"hyv4flash", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"hyv4flash", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"hyv4flash", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_CHAT_FORMAT(hyv4flash)
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     return hyv4flash::pass_key(c, batch, used_max_h);

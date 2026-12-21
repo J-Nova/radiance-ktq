@@ -17,7 +17,7 @@ RADIANCE_HOME=~/.local/share/radiance radiance --config examples/gemma4-31b-tp2.
 
 ## Serving Configs
 
-Only models that override stock kernels or require explicit delta-plugin order (`libr4d_deepseek41`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `libr4d_nemochonk`) set `server.kernels:` (placing the delta plugin ahead of stock `libr4d,libgeneric,libavx,ktqi,spechub`). Models that rely on pure `ktqi` or zero-override delta libraries (`libr4d_museglimmer`, `libr4d_bailing`) omit `server.kernels:` so stock Radiance auto-loads all libraries without hiding any stock kernel in multi-model servers. All `*_ktq.so` plugins serve both KTQ and legacy EXL3-V3 containers.
+Only models that override stock kernels or require explicit delta-plugin order (`libr4d_deepseek41`, `libr4d_hy4flash`, `libr4d_ricursive`, `libr4d_qwen4_prefill`, `libr4d_qwen4moe`, `libr4d_nemochonk`) set `server.kernels:` (placing the delta plugin ahead of stock `libr4d,libgeneric,libavx,ktqi,spechub`). Models that rely on pure `ktqi` or zero-override delta libraries (`libr4d_museglimmer`, `libr4d_bailing`) omit `server.kernels:` so stock Radiance auto-loads all libraries without hiding any stock kernel in multi-model servers. All `*_ktq.so` plugins serve KTQ containers.
 
 | File | Model Family | Kernel Order | Key Defaults |
 |---|---|---|---|

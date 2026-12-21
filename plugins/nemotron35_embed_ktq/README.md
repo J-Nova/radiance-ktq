@@ -2,7 +2,7 @@
 
 Output plugin: `architectures/nemotron35_embed_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-KTQ architecture plugin (`mad` codebook) for `Nemotron-3.5-Embed` (`Mistral3Model`, `/v1/embeddings`) and `Nemotron-3.5-Rerank` (`Mistral3ForSequenceClassification`, `/v1/rerank`) 1B and 8B models at `TP1` (Tier 4 WIP). Registers `("mistral3", "ktq")` and legacy `("mistral3", "exl3")`. Stock `nemotron35_embed.so` retains `("mistral3", "")` for unquantized BF16 checkpoints.
+KTQ architecture plugin (`mad` codebook) for `Nemotron-3.5-Embed` (`Mistral3Model`, `/v1/embeddings`) and `Nemotron-3.5-Rerank` (`Mistral3ForSequenceClassification`, `/v1/rerank`) 1B and 8B models at `TP1` (Tier 4 WIP). Registers `("mistral3", "ktq")`. Stock `nemotron35_embed.so` retains `("mistral3", "")` for unquantized BF16 checkpoints.
 
 ## Architecture
 
