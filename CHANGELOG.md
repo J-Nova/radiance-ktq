@@ -2,6 +2,18 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## Unreleased
+
+### Breaking Changes
+
+- **BREAKING CHANGE: Complete KTQ cutover and remove legacy `exl3` / `exl3i` / `exl3.act.*` dual-read compatibility (`#71`):**
+  - Removed all secondary `("<arch>", "exl3")` container claims from every architecture plugin (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `ricursive_ktq`, `deepseek41_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, and `hyv4flash`).
+  - Removed legacy `"exl3i"` tensor-encoding dual-read support from `common/ktqimport/`, `common/ktq_arch/`, `ktqi.so` (dense, MoE, rerank, and `embed_ktqi`), and `ktqquant.so` (`rad_quant_count() == 2`: `ktqi` and `ktq_hpack` only).
+  - Removed legacy `EXL3I_MOE_MODE` and `EXL3I_MOE_FORM` environment fallbacks from `ktqi.so` (use `KTQI_MOE_MODE` / `KTQI_MOE_FORM` or YAML `plugin-options:`).
+  - Removed legacy `exl3i` recipe keyword and `exl3.act.*` override support from `tools/ktq_recipe_check.py` and `tools/validate_ci_configs.py`.
+  - Enforced explicit `RAD_E_FORMAT` refusal with a clear migration diagnostic pointing to `rad-convert` on legacy `quant='exl3'` containers, retired `"exl3i"` tensor encodings, and stale `"exl3.act.*"` metadata keys (preventing silent `f16` or `bf16` fallback).
+  - **Migration:** Re-convert legacy `.rad` models to KTQ (`ktqi` rules and `ktq.act.*` metadata) with `rad-convert`. Source level directories written by `exllamav3` / `rad-exl3-mix` with `"quant_method": "exl3"` in `config.json` remain permanently supported in `ktqquant.so` and `tools/ktq_level_stamp.py`.
+
 ## ktq-2.11.0-r0.7.2 (2026-12-20)
 
 > **Drop-in upgrade for `stilldeadcode/radiance:2.11.0` (Plugin ABI 52):** Targets unmodified `stilldeadcode/radiance:2.11.0` (Plugin ABI 52 unchanged from `r0.7.1`). Replace your plugin folder or tarball and restart. Existing KTQ and EXL3-V3 `.rad` models continue to load unchanged; no model re-conversion and no YAML changes are required.

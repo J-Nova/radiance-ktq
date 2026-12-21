@@ -50,7 +50,7 @@ struct KtqDenseWeight {
     /* BF16 fallback if unquantized */
     rad_weight w_bf16 = 0;
 
-    bool is_ktq = false;      /* a ktqi (or legacy exl3i) trellis weight with suh / svh, served by the dense op */
+    bool is_ktq = false;      /* a ktqi trellis weight with suh / svh, served by the dense op */
     bool is_ktqi = false;     /* the op is ktqi_dense (== is_ktq: ktqi is the only trellis scheme served) */
     int  r16 = 0;             /* ktqi: the rows are stored in R16 order (the head) */
     bool replicated = false;  /* ktqi, R16 at world > 1: an R16 head's rows are permuted in stored form, so a rank's
@@ -101,46 +101,83 @@ struct KtqActScope {
     KtqActScope& operator=(const KtqActScope&) = delete;
 };
 
-/* The mode of weight `name`: its key's value ("ktq.act.<name>", or legacy "exl3.act.<name>" until r0.9.0, issue #71),
- * "f16" when absent. RAD_E_FORMAT for a value ktq_act.h does not parse (never read as f16: the weight was chosen for
- * some mode). */
+/* Refuse a retired pre-KTQ "exl3i" tensor encoding with a clear migration diagnostic. */
+inline int ktq_refuse_retired_encoding(const RadEncoding* enc, const char* tag, const char* name) {
+    if (!ktqi_encoding_is_retired(enc)) return RAD_OK;
+    std::fprintf(stderr,
+                 "radiance: %s: '%s' uses legacy 'exl3i' encoding which is no longer supported; "
+                 "re-convert the model to KTQ ('ktqi') with rad-convert\n",
+                 tag ? tag : ktq_log_tag(), name ? name : "<weight>");
+    return RAD_E_FORMAT;
+}
+
+/* Refuse any stale "exl3.act.*" metadata key so legacy containers never silently degrade to f16. */
+inline int ktq_act_check_no_legacy(const RadModelMeta* m, const char* tag = nullptr) {
+    if (!m) return RAD_OK;
+    const char* t = tag ? tag : ktq_log_tag();
+    if (m->n_kv > 0 && m->kv_key) {
+        for (int i = 0; i < m->n_kv; ++i) {
+            const char* k = m->kv_key[i];
+            if (ktq_act_is_retired_key(k)) {
+                std::fprintf(stderr,
+                             "radiance: %s: legacy metadata key '%s' is no longer supported; "
+                             "re-convert the model to KTQ ('ktq.act.*') with rad-convert\n",
+                             t, k);
+                return RAD_E_FORMAT;
+            }
+        }
+    }
+    if (rad_meta_gets(m, "exl3.act.*", nullptr) != nullptr) {
+        std::fprintf(stderr,
+                     "radiance: %s: legacy metadata key 'exl3.act.*' is no longer supported; "
+                     "re-convert the model to KTQ ('ktq.act.*') with rad-convert\n",
+                     t);
+        return RAD_E_FORMAT;
+    }
+    return RAD_OK;
+}
+
+/* Refuse retired quant='exl3' container metadata and stale 'exl3.act.*' activation keys. */
+inline int ktq_refuse_legacy_meta(const RadModelMeta* m, const char* tag) {
+    if (!m) return RAD_OK;
+    const char* t = tag ? tag : ktq_log_tag();
+    if (m->quant && std::strcmp(m->quant, "exl3") == 0) {
+        std::fprintf(stderr,
+                     "radiance: %s: legacy quant='exl3' containers are no longer supported; "
+                     "re-convert the model to KTQ ('ktqi') with rad-convert\n",
+                     t);
+        return RAD_E_FORMAT;
+    }
+    return ktq_act_check_no_legacy(m, t);
+}
+
+/* The mode of weight `name`: its key's value ("ktq.act.<name>" or wildcard "ktq.act.*"),
+ * "f16" when absent. RAD_E_FORMAT for any stale "exl3.act.*" key or a value ktq_act.h does not
+ * parse (never silently read as f16). */
 inline int ktq_act_of(const char* name, char* out) {
     char key[320];
     KtqAct a{};
     std::snprintf(out, KTQ_ACT_STR, "f16");
     const RadModelMeta* m = ktq_act_meta();
-    if (!m || ktq_act_key(name, key, sizeof key) != 0) return RAD_OK;
-    const char* v = rad_meta_gets(m, key, nullptr);
-    bool from_legacy = false;
-    if (!v) {
+    if (!m) return RAD_OK;
+    if (ktq_act_check_no_legacy(m) != RAD_OK) return RAD_E_FORMAT;
+    if (name) {
         char legacy_key[320];
-        if (ktq_act_legacy_key(name, legacy_key, sizeof legacy_key) == 0) {
-            v = rad_meta_gets(m, legacy_key, nullptr);
-            if (v) {
-                std::snprintf(key, sizeof key, "%s", legacy_key);
-                from_legacy = true;
-            }
+        const int lk = std::snprintf(legacy_key, sizeof legacy_key, "exl3.act.%s", name);
+        if (lk > 0 && (size_t)lk < sizeof legacy_key &&
+            rad_meta_gets(m, legacy_key, nullptr) != nullptr) {
+            std::fprintf(stderr,
+                         "radiance: %s: legacy metadata key '%s' is no longer supported; "
+                         "re-convert the model to KTQ ('ktq.act.*') with rad-convert\n",
+                         ktq_log_tag(), legacy_key);
+            return RAD_E_FORMAT;
         }
     }
+    if (ktq_act_key(name, key, sizeof key) != 0) return RAD_OK;
+    const char* v = rad_meta_gets(m, key, nullptr);
     if (!v) {
         v = rad_meta_gets(m, "ktq.act.*", nullptr);
         if (v) std::snprintf(key, sizeof key, "ktq.act.*");
-    }
-    if (!v) {
-        v = rad_meta_gets(m, "exl3.act.*", nullptr);
-        if (v) {
-            std::snprintf(key, sizeof key, "exl3.act.*");
-            from_legacy = true;
-        }
-    }
-    if (from_legacy) {
-        static int warned_legacy_act = 0;
-        if (__atomic_exchange_n(&warned_legacy_act, 1, __ATOMIC_RELAXED) == 0) {
-            std::fprintf(stderr,
-                         "radiance: %s: note: reading legacy 'exl3.act.*' activation metadata "
-                         "(compatibility alias; will be removed in r0.9.0)\n",
-                         ktq_log_tag());
-        }
     }
     if (!v) return RAD_OK;
     if (ktq_act_parse(v, &a) != 0) {
@@ -188,8 +225,9 @@ inline int ktq_act_same(const char* group, int layer, std::initializer_list<cons
     return RAD_OK;
 }
 
-/* Helper to declare weight planes for ktqi (record / suh / svh; accepts legacy exl3i containers until r0.9.0) or
- * fallback to BF16. `world` is the serve's tensor parallelism: a sharded ktqi weight's planes are this rank's slice
+/* Helper to declare weight planes for ktqi (record / suh / svh) or fallback to BF16.
+ * Retired legacy "exl3i" encodings are explicitly refused instead of falling back to BF16.
+ * `world` is the serve's tensor parallelism: a sharded ktqi weight's planes are this rank's slice
  * of the container's (record rows /16, svh rows, suh K along the weight's shard; the core cuts a single-plane
  * declaration in the plane's own elements at load), so `rows` / `cols` are the rank's extents and the container's are
  * `rows * world` / `cols * world` down the sharded dimension. When `span_total > 0`, the rank reads [span_lo, span_hi)
@@ -306,6 +344,8 @@ inline int decl_ktq_weight_span(RadBuilder* b, const char* name, int64_t rows, i
         std::snprintf(out->rate, sizeof out->rate, "i8");
         if (ktq_act_of(name, out->act) != RAD_OK) return RAD_E_FORMAT;
         out->codes_bytes = rows * cols;
+    } else if (status == RAD_OK && ktqi_encoding_is_retired(&enc)) {
+        return ktq_refuse_retired_encoding(&enc, ktq_log_tag(), name);
     } else if (status == RAD_OK && ktqi_encoding_is(&enc)) {
         int m = 0, cb = 0, r16 = 0;
         int64_t er = 0, ec = 0;

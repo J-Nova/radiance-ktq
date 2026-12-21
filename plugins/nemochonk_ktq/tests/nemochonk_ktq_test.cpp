@@ -4364,6 +4364,436 @@ void test_gdp_fused22_declaration_gating() {
     std::printf("  -> GdpQ op_update_fused22 declaration gating (positive + all negative gates) OK\n");
 }
 
+void test_sdsa_sharded_step5_and_env_guard() {
+    auto build_sdsa = [](int world, int rank, int64_t E, int64_t n_heads, int64_t idx_heads,
+                         int64_t max_seqs, RadBuilder& b, Sdsa::Wire& sw, Sdsa& sdsa,
+                         Sdsa::Caches& caches) {
+        b.encs = {
+            { "attn_qkv.weight", mk_iq8r(128) },
+            { "wq.weight", mk_iq8r(128) },
+            { "wk.weight", mk_iq8r(128) },
+            { "wv.weight", mk_iq8r(128) },
+            { "attn_idx_wq_b.weight", mk_iq8r(128) },
+            { "indexer.wq_b.weight", mk_iq8r(128) },
+            { "attn_output.weight", mk_iq8r(128) },
+            { "wo.weight", mk_iq8r(128) },
+        };
+        Geom g{};
+        g.n_embd = E; g.n_head_all = n_heads; g.head_dim = 256;
+        g.max_tok = 4096; g.max_ctx = 65536; g.max_seqs = max_seqs;
+        g.world = world; g.attn_world = world; g.rank = rank;
+        g.dtype = "bf16"; g.act_dtype = RAD_BF16; g.eps = 1e-5; g.i8_group = 128;
+
+        Names nm{};
+        ActQ act{};
+        act.x = decl_b(&b, "act_x", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+        act.q8 = decl_b(&b, "act_q", RAD_I8, { 4096, E }, RAD_BUF_PERSIST);
+        act.s8 = decl_b(&b, "act_s", RAD_F32, { 4096, E / 128 }, RAD_BUF_PERSIST);
+        act.g8 = 128; act.q8_fed = true; act.q8_rot = true;
+        rad_buf out = decl_b(&b, "out", RAD_BF16, { 4096, E }, RAD_BUF_PERSIST);
+
+        sw = Sdsa::Wire{};
+        sw.in = act;
+        sw.out = out;
+        assert(Sdsa::declare_wire(&b, nm, g, &sw, idx_heads) == RAD_OK);
+        Sdsa::Config sc{};
+        sc.fp8_kv = true;
+        sc.reduce_out = false;
+        sc.idx_heads = idx_heads;
+        caches = Sdsa::Caches{};
+        sdsa = Sdsa{};
+        assert(sdsa.declare(&b, nm, g, 5, sw, "layers.5.attention", &caches, sc) == RAD_OK);
+        assert(sdsa.op_q_exch != 0 && sdsa.op_attn_sh_oq != 0 && sdsa.op_o_exch != 0);
+    };
+
+    unsetenv("RADIANCE_NEMO_SDSA_ROW_SHARD");
+    unsetenv("RADIANCE_NEMO_SHARD_DSA");
+    unsetenv("RADIANCE_NEMO_SDSA_L3_MB");
+    assert(Sdsa::want_shard_dsa());
+
+    std::vector<int32_t> pos(4096, 0), slots_map(4096, 0), bt(8 * 4096, 0);
+    for (int i = 0; i < 4096; ++i) pos[i] = 61440 + i;
+
+    /* 1. TP4 (ranks 0..3): S == 1 at 64K (4 x 256 slices instead of 16) and 16K (1 x 256 slice),
+     * plus exact S == 2 cu_part rebase verification across all 4 ranks. */
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b{};
+        Sdsa::Wire sw{};
+        Sdsa sdsa{};
+        Sdsa::Caches caches{};
+        build_sdsa(4, rank, 5632, 32, 8, 8, b, sw, sdsa, caches);
+
+        RadKVGroupBatch kvb[2] = {};
+        kvb[0].group = caches.core;  kvb[0].slot_mapping = slots_map.data(); kvb[0].block_table = bt.data();
+        kvb[1].group = caches.index; kvb[1].slot_mapping = slots_map.data(); kvb[1].block_table = bt.data();
+
+        /* 1a) T=4096, S=1, 64K live_cols -> 4 slices of 256 covering [rank*1024, (rank+1)*1024). */
+        {
+            const Sdsa::RowShard rs = sdsa.plan_row_shard(4096, 1);
+            assert(rs.active && rs.shard_dsa);
+            assert(rs.r0 == (int64_t)rank * 1024 && rs.rn == 1024 && rs.sh_rows == 1024);
+
+            kvb[0].block_table_pitch = 4096;
+            kvb[1].block_table_pitch = 4096;
+            int32_t cu1[2] = { 0, 4096 };
+            RadBatch batch{};
+            batch.n_tok = 4096; batch.n_seq = 1;
+            batch.positions = pos.data(); batch.cu_seqlens = cu1;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            assert(c.step_fail.empty());
+            int sc_cnt = 0, sl_cnt = 0, fill_cnt = 0, add_cnt = 0;
+            bool saw_sh_attn = false;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "fill") ++fill_cnt;
+                if (ro->op == "add") ++add_cnt;
+                if (ro->op == "dsa_token_score") {
+                    const int64_t exp_r0 = (int64_t)rank * 1024 + (int64_t)sc_cnt * 256;
+                    assert(is.n == 256);
+                    assert(is.opd[0].handle == sw.iqq && is.opd[0].offset == exp_r0 * 8 * Sdsa::kIdxDim &&
+                           is.opd[0].rows == 256 * 8);
+                    assert(is.opd[1].handle == sw.iqs && is.opd[1].offset == exp_r0 * 8 &&
+                           is.opd[1].rows == 256 * 8);
+                    assert(is.opd[2].handle == sw.gate && is.opd[2].offset == exp_r0 * 8 &&
+                           is.opd[2].rows == 256);
+                    assert(is.opd[5].kind == RAD_OPK_RAW && is.opd[5].raw == pos.data() + exp_r0 &&
+                           is.opd[5].rows == 256);
+                    assert(is.opd[6].kind == RAD_OPK_RAW && is.opd[6].raw == cu1 &&
+                           is.opd[6].rows == 2);
+                    ++sc_cnt;
+                }
+                if (ro->op == "dsa_token_select") {
+                    const int64_t exp_r0 = (int64_t)rank * 1024 + (int64_t)sl_cnt * 256;
+                    assert(is.n == 256);
+                    assert(is.opd[2].kind == RAD_OPK_RAW && is.opd[2].raw == pos.data() + exp_r0 &&
+                           is.opd[2].rows == 256);
+                    assert(is.opd[3].kind == RAD_OPK_RAW && is.opd[3].raw == cu1 &&
+                           is.opd[3].rows == 2);
+                    assert(is.opd[4].handle == sw.slots && is.opd[4].offset == exp_r0 * Sdsa::kTopk &&
+                           is.opd[4].rows == 256);
+                    assert(is.opd[5].handle == sw.length && is.opd[5].offset == exp_r0 &&
+                           is.opd[5].rows == 256);
+                    ++sl_cnt;
+                }
+                if (is.op == sdsa.op_attn_sh_oq) {
+                    saw_sh_attn = true;
+                    assert(is.n == 1024);
+                    assert(is.opd[2].handle == sw.slots &&
+                           is.opd[2].offset == (int64_t)rank * 1024 * Sdsa::kTopk &&
+                           is.opd[2].rows == 1024);
+                    assert(is.opd[3].handle == sw.length &&
+                           is.opd[3].offset == (int64_t)rank * 1024 &&
+                           is.opd[3].rows == 1024);
+                }
+            }
+            assert(sc_cnt == 4 && sl_cnt == 4 && fill_cnt == 0 && add_cnt == 0 && saw_sh_attn);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+
+        /* 1b) T=1024, S=1, 16K live_cols -> single 256-row slice at [rank*256, (rank+1)*256). */
+        {
+            kvb[0].block_table_pitch = 1024;
+            kvb[1].block_table_pitch = 1024;
+            int32_t cu1[2] = { 0, 1024 };
+            RadBatch batch{};
+            batch.n_tok = 1024; batch.n_seq = 1;
+            batch.positions = pos.data(); batch.cu_seqlens = cu1;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            assert(c.step_fail.empty());
+            int sc_cnt = 0, sl_cnt = 0;
+            const int64_t exp_r0 = (int64_t)rank * 256;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "dsa_token_score") {
+                    assert(is.n == 256 && is.opd[5].raw == pos.data() + exp_r0);
+                    ++sc_cnt;
+                }
+                if (ro->op == "dsa_token_select") {
+                    assert(is.n == 256 && is.opd[4].offset == exp_r0 * Sdsa::kTopk &&
+                           is.opd[5].offset == exp_r0);
+                    ++sl_cnt;
+                }
+            }
+            assert(sc_cnt == 1 && sl_cnt == 1);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+
+        /* 1c) T=4096, S=2, cu={0, 1500, 4096}, 64K live_cols -> exact simulated cu_part rebase. */
+        {
+            const Sdsa::RowShard rs = sdsa.plan_row_shard(4096, 2);
+            assert(rs.active && rs.shard_dsa);
+            kvb[0].block_table_pitch = 4096;
+            kvb[1].block_table_pitch = 4096;
+            int32_t cu2[3] = { 0, 1500, 4096 };
+            RadBatch batch{};
+            batch.n_tok = 4096; batch.n_seq = 2;
+            batch.positions = pos.data(); batch.cu_seqlens = cu2;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            assert(c.step_fail.empty());
+            int32_t cu_step_sim = 0;
+            std::vector<int32_t> cu_part_sim(3, 0);
+            bool cu_part_valid = false;
+            int sc_cnt = 0, sl_cnt = 0;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "fill" && is.opd.size() >= 1 && is.opd[0].kind == RAD_OPK_BUF &&
+                    is.opd[0].handle == sw.cu_step) {
+                    cu_step_sim = (int32_t)op_param_f(*ro, "value");
+                } else if (ro->op == "add" && is.opd.size() >= 3 && is.opd[2].kind == RAD_OPK_BUF &&
+                           is.opd[2].handle == sw.cu_part) {
+                    assert(is.n == 3);
+                    const bool from_raw = (is.opd[0].kind == RAD_OPK_RAW);
+                    if (from_raw) assert(is.opd[0].raw == cu2);
+                    else          assert(is.opd[0].handle == sw.cu_part && cu_part_valid);
+                    for (int s = 0; s < 3; ++s)
+                        cu_part_sim[s] = (from_raw ? cu2[s] : cu_part_sim[s]) + cu_step_sim;
+                    cu_part_valid = true;
+                } else if (ro->op == "dsa_token_score") {
+                    const int64_t exp_r0 = (int64_t)rank * 1024 + (int64_t)sc_cnt * 256;
+                    assert(is.n == 256 && is.opd[5].raw == pos.data() + exp_r0);
+                    const bool uses_part = (is.opd[6].kind == RAD_OPK_BUF);
+                    if (uses_part) assert(is.opd[6].handle == sw.cu_part && cu_part_valid);
+                    else           assert(is.opd[6].kind == RAD_OPK_RAW && is.opd[6].raw == cu2);
+                    for (int s = 0; s < 3; ++s) {
+                        const int32_t got = uses_part ? cu_part_sim[s] : cu2[s];
+                        assert(got == cu2[s] - (int32_t)exp_r0);
+                    }
+                    ++sc_cnt;
+                } else if (ro->op == "dsa_token_select") {
+                    const int64_t exp_r0 = (int64_t)rank * 1024 + (int64_t)sl_cnt * 256;
+                    assert(is.n == 256 && is.opd[2].raw == pos.data() + exp_r0);
+                    const bool uses_part = (is.opd[3].kind == RAD_OPK_BUF);
+                    if (uses_part) assert(is.opd[3].handle == sw.cu_part && cu_part_valid);
+                    else           assert(is.opd[3].kind == RAD_OPK_RAW && is.opd[3].raw == cu2);
+                    for (int s = 0; s < 3; ++s) {
+                        const int32_t got = uses_part ? cu_part_sim[s] : cu2[s];
+                        assert(got == cu2[s] - (int32_t)exp_r0);
+                    }
+                    ++sl_cnt;
+                }
+            }
+            assert(sc_cnt == 4 && sl_cnt == 4);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+
+        /* 1d) T=1024, S=2, 16K live_cols -> single slice per rank, rank 0 raw cu, rank 1..3 rebased. */
+        {
+            kvb[0].block_table_pitch = 1024;
+            kvb[1].block_table_pitch = 1024;
+            int32_t cu2[3] = { 0, 300, 1024 };
+            RadBatch batch{};
+            batch.n_tok = 1024; batch.n_seq = 2;
+            batch.positions = pos.data(); batch.cu_seqlens = cu2;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            assert(c.step_fail.empty());
+            int32_t cu_step_sim = 0;
+            std::vector<int32_t> cu_part_sim(3, 0);
+            bool cu_part_valid = false;
+            int sc_cnt = 0, fill_cnt = 0;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "fill" && is.opd.size() >= 1 && is.opd[0].kind == RAD_OPK_BUF &&
+                    is.opd[0].handle == sw.cu_step) {
+                    cu_step_sim = (int32_t)op_param_f(*ro, "value");
+                    ++fill_cnt;
+                } else if (ro->op == "add" && is.opd.size() >= 3 && is.opd[2].kind == RAD_OPK_BUF &&
+                           is.opd[2].handle == sw.cu_part) {
+                    const bool from_raw = (is.opd[0].kind == RAD_OPK_RAW);
+                    if (from_raw) assert(is.opd[0].raw == cu2);
+                    else          assert(is.opd[0].handle == sw.cu_part && cu_part_valid);
+                    for (int s = 0; s < 3; ++s)
+                        cu_part_sim[s] = (from_raw ? cu2[s] : cu_part_sim[s]) + cu_step_sim;
+                    cu_part_valid = true;
+                } else if (ro->op == "dsa_token_score") {
+                    const int64_t exp_r0 = (int64_t)rank * 256;
+                    const bool uses_part = (is.opd[6].kind == RAD_OPK_BUF);
+                    assert(uses_part == (rank > 0));
+                    if (uses_part) assert(is.opd[6].handle == sw.cu_part && cu_part_valid);
+                    else           assert(is.opd[6].kind == RAD_OPK_RAW && is.opd[6].raw == cu2);
+                    for (int s = 0; s < 3; ++s) {
+                        const int32_t got = uses_part ? cu_part_sim[s] : cu2[s];
+                        assert(got == cu2[s] - (int32_t)exp_r0);
+                    }
+                    ++sc_cnt;
+                }
+            }
+            assert(sc_cnt == 1 && (fill_cnt == 0) == (rank == 0));
+            assert(report_lint(lint_step(b, { &c })) == 0);
+        }
+    }
+
+    /* 2. Non-divisible / unaligned T and RADIANCE_NEMO_SHARD_DSA=0 fallback on TP4. */
+    {
+        RadBuilder b{};
+        Sdsa::Wire sw{};
+        Sdsa sdsa{};
+        Sdsa::Caches caches{};
+        build_sdsa(4, 1, 5632, 32, 8, 8, b, sw, sdsa, caches);
+
+        RadKVGroupBatch kvb[2] = {};
+        kvb[0].group = caches.core;  kvb[0].slot_mapping = slots_map.data(); kvb[0].block_table = bt.data(); kvb[0].block_table_pitch = 4096;
+        kvb[1].group = caches.index; kvb[1].slot_mapping = slots_map.data(); kvb[1].block_table = bt.data(); kvb[1].block_table_pitch = 4096;
+
+        /* 2a) T=513 (not divisible by 4): neither Step 5 nor Step 6 shards. */
+        {
+            const Sdsa::RowShard rs = sdsa.plan_row_shard(513, 1);
+            assert(!rs.active && !rs.shard_dsa && rs.r0 == 0 && rs.rn == 513);
+            int32_t cu1[2] = { 0, 513 };
+            RadBatch batch{};
+            batch.n_tok = 513; batch.n_seq = 1;
+            batch.positions = pos.data(); batch.cu_seqlens = cu1;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            int64_t tot_rows = 0;
+            for (const auto& is : c.issues)
+                if (b.op_of(is.op)->op == "dsa_token_score") tot_rows += is.n;
+            assert(tot_rows == 513 && report_lint(lint_step(b, { &c })) == 0);
+        }
+
+        /* 2b) T=516 (divisible by 4, base_stride=129 unaligned to 64):
+         * S == 1 shards Step 5 cleanly (129 rows); S == 2 safely falls back to full 516 rows. */
+        {
+            const Sdsa::RowShard rs1 = sdsa.plan_row_shard(516, 1);
+            assert(rs1.active && rs1.shard_dsa && rs1.r0 == 129 && rs1.rn == 129);
+            int32_t cu1[2] = { 0, 516 };
+            RadBatch b1{};
+            b1.n_tok = 516; b1.n_seq = 1; b1.positions = pos.data(); b1.cu_seqlens = cu1;
+            b1.kv = kvb; b1.n_kv_groups = 2;
+            RadCtx c1{ &b, &b1 };
+            sdsa.step(&c1, &b1);
+            int64_t tot1 = 0;
+            for (const auto& is : c1.issues) {
+                if (b.op_of(is.op)->op == "dsa_token_score") {
+                    assert(is.opd[5].raw == pos.data() + 129);
+                    tot1 += is.n;
+                }
+            }
+            assert(tot1 == 129 && report_lint(lint_step(b, { &c1 })) == 0);
+
+            const Sdsa::RowShard rs2 = sdsa.plan_row_shard(516, 2);
+            assert(rs2.active && !rs2.shard_dsa);
+            int32_t cu2[3] = { 0, 250, 516 };
+            RadBatch b2{};
+            b2.n_tok = 516; b2.n_seq = 2; b2.positions = pos.data(); b2.cu_seqlens = cu2;
+            b2.kv = kvb; b2.n_kv_groups = 2;
+            RadCtx c2{ &b, &b2 };
+            sdsa.step(&c2, &b2);
+            int64_t tot2 = 0;
+            bool saw_sh = false;
+            for (const auto& is : c2.issues) {
+                if (b.op_of(is.op)->op == "dsa_token_score") tot2 += is.n;
+                if (is.op == sdsa.op_attn_sh_oq) saw_sh = true;
+            }
+            assert(tot2 == 516 && saw_sh && report_lint(lint_step(b, { &c2 })) == 0);
+        }
+
+        /* 2c) Below threshold T=256 < 512: unsharded. */
+        {
+            const Sdsa::RowShard rs = sdsa.plan_row_shard(256, 1);
+            assert(!rs.active && !rs.shard_dsa && rs.r0 == 0 && rs.rn == 256);
+        }
+
+        /* 2d) RADIANCE_NEMO_SHARD_DSA=0 disables Step 5 sharding while Step 6 still row-shards. */
+        {
+            setenv("RADIANCE_NEMO_SHARD_DSA", "0", 1);
+            assert(!Sdsa::want_shard_dsa());
+            const Sdsa::RowShard rs = sdsa.plan_row_shard(4096, 1);
+            assert(rs.active && !rs.shard_dsa);
+            int32_t cu1[2] = { 0, 4096 };
+            RadBatch batch{};
+            batch.n_tok = 4096; batch.n_seq = 1;
+            batch.positions = pos.data(); batch.cu_seqlens = cu1;
+            batch.kv = kvb; batch.n_kv_groups = 2;
+            RadCtx c{ &b, &batch };
+            sdsa.step(&c, &batch);
+            int sc_cnt = 0;
+            int64_t tot_rows = 0;
+            bool saw_q = false, saw_sh = false, saw_o = false;
+            for (const auto& is : c.issues) {
+                const auto* ro = b.op_of(is.op);
+                if (ro->op == "dsa_token_score") {
+                    assert(is.opd[5].raw == pos.data() + tot_rows);
+                    tot_rows += is.n;
+                    ++sc_cnt;
+                }
+                if (ro->op == "sdsa_tp_q_exchange") saw_q = true;
+                if (is.op == sdsa.op_attn_sh_oq) saw_sh = true;
+                if (ro->op == "sdsa_tp_o_exchange_i8g") saw_o = true;
+            }
+            assert(sc_cnt == 16 && tot_rows == 4096 && saw_q && saw_sh && saw_o);
+            assert(report_lint(lint_step(b, { &c })) == 0);
+            unsetenv("RADIANCE_NEMO_SHARD_DSA");
+            assert(Sdsa::want_shard_dsa());
+        }
+    }
+
+    /* 3. TP2 odd T=513 (mid=256 aligned) vs odd T=515 (mid=257 unaligned). */
+    for (int rank : { 0, 1 }) {
+        RadBuilder b{};
+        Sdsa::Wire sw{};
+        Sdsa sdsa{};
+        Sdsa::Caches caches{};
+        build_sdsa(2, rank, 3072, 16, 4, 8, b, sw, sdsa, caches);
+
+        const Sdsa::RowShard r513_s1 = sdsa.plan_row_shard(513, 1);
+        const Sdsa::RowShard r513_s2 = sdsa.plan_row_shard(513, 2);
+        assert(r513_s1.active && r513_s1.shard_dsa && r513_s2.active && r513_s2.shard_dsa);
+        assert(r513_s1.r0 == (rank == 0 ? 0 : 256) && r513_s1.rn == (rank == 0 ? 256 : 257));
+
+        const Sdsa::RowShard r515_s1 = sdsa.plan_row_shard(515, 1);
+        const Sdsa::RowShard r515_s2 = sdsa.plan_row_shard(515, 2);
+        assert(r515_s1.active && r515_s1.shard_dsa);
+        assert(r515_s2.active && !r515_s2.shard_dsa);
+
+        RadKVGroupBatch kvb[2] = {};
+        kvb[0].group = caches.core;  kvb[0].slot_mapping = slots_map.data(); kvb[0].block_table = bt.data(); kvb[0].block_table_pitch = 1024;
+        kvb[1].group = caches.index; kvb[1].slot_mapping = slots_map.data(); kvb[1].block_table = bt.data(); kvb[1].block_table_pitch = 1024;
+        int32_t cu2[3] = { 0, 200, 513 };
+        RadBatch batch{};
+        batch.n_tok = 513; batch.n_seq = 2;
+        batch.positions = pos.data(); batch.cu_seqlens = cu2;
+        batch.kv = kvb; batch.n_kv_groups = 2;
+        RadCtx c{ &b, &batch };
+        sdsa.step(&c, &batch);
+        int64_t tot_rows = 0;
+        for (const auto& is : c.issues)
+            if (b.op_of(is.op)->op == "dsa_token_score") tot_rows += is.n;
+        assert(tot_rows == (rank == 0 ? 256 : 257));
+        assert(c.step_fail.empty() && report_lint(lint_step(b, { &c })) == 0);
+    }
+
+    /* 4. declare() op/buffer graph invariance under RADIANCE_NEMO_SHARD_DSA=0 vs 1. */
+    {
+        RadBuilder b0{}, b1{};
+        Sdsa::Wire sw0{}, sw1{};
+        Sdsa s0{}, s1{};
+        Sdsa::Caches c0{}, c1{};
+        setenv("RADIANCE_NEMO_SHARD_DSA", "0", 1);
+        build_sdsa(4, 2, 5632, 32, 8, 8, b0, sw0, s0, c0);
+        setenv("RADIANCE_NEMO_SHARD_DSA", "1", 1);
+        build_sdsa(4, 2, 5632, 32, 8, 8, b1, sw1, s1, c1);
+        unsetenv("RADIANCE_NEMO_SHARD_DSA");
+        assert(b0.ops.size() == b1.ops.size());
+        assert(op_names(b0) == op_names(b1));
+        assert(b0.bufs.size() == b1.bufs.size());
+    }
+
+    std::printf("  -> Sdsa TP4/TP2 sharded Step 5 (S==1, S>1 cu_part rebase, odd T, RADIANCE_NEMO_SHARD_DSA=0, declare invariance) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4393,6 +4823,7 @@ int main() {
     test_no_router_row_split_and_calib_dne_guard();
     test_wide_write_pre_add_u2_prefill_wiring();
     test_gdp_fused22_declaration_gating();
+    test_sdsa_sharded_step5_and_env_guard();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

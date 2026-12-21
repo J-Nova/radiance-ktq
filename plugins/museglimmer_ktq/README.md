@@ -4,7 +4,7 @@
 
 Output plugin: `architectures/museglimmer_ktq.so` (Plugin ABI 52, Radiance `v2.11.0`).
 
-This plugin provides KTQ (`mad` codebook) support for the Meta Muse Glimmer 1.0 and 1.5 30B dense family. It registers `("museglimmer", "ktq")` and legacy `("museglimmer", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`, so it never shadows stock `museglimmer.so`.
+This plugin provides KTQ (`mad` codebook) support for the Meta Muse Glimmer 1.0 and 1.5 30B dense family. It registers `("museglimmer", "ktq")` with `RAD_ARCH_CLAIM_NO_IMPORTS`, so it never shadows stock `museglimmer.so`.
 
 - **Tier 2:** Meta Muse Glimmer 1.5 30B and Muse Glimmer 1.0 30B (`52` layers, `hidden_size=6656`, `intermediate_size=19968`, `vocab_size=202048`, `32` Q heads / `2` KV heads x `128`, repeating `[sliding(2048, RoPE 500k), sliding, sliding, full(NoPE)]`, gated attention, Gemma-2 double centered norms, BF16 vision tower, and official DFlash-2 drafter).
 

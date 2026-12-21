@@ -1038,6 +1038,8 @@ static int parse_f32_resid_opt(const RadModelMeta* meta, const char** src_out) {
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    if (!b || !meta || !ctx) return RAD_E_INVAL;
+    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, QWEN4_KTQ_ARCH_ID));
     KtqActScope act_scope(meta, QWEN4_KTQ_ARCH_ID);
     const int slot = rad_build_slot(ctx);
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
@@ -1664,6 +1666,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, "token_embd.weight", "model.language_model.embed_tokens.weight"));
         RadEncoding te{};
         const bool known = weight_enc(b, "token_embd.weight", &te);
+        if (known)
+            RAD_ARCH_TRY(ktq_refuse_retired_encoding(&te, QWEN4_KTQ_ARCH_ID, "token_embd.weight"));
         if (known && KtqHostTable::probe(te, g.n_vocab_all, g.n_embd)) {
             RAD_ARCH_TRY(m.tok_host.declare_weights(
                 b, nm, "token_embd.weight", "token_embd", g.n_vocab_all, g.n_embd, te));
@@ -1681,6 +1685,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, "output.weight", lm_src));
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, "output.weight", &lm_enc);
+        if (lm_known)
+            RAD_ARCH_TRY(ktq_refuse_retired_encoding(&lm_enc, QWEN4_KTQ_ARCH_ID, "output.weight"));
         if (lm_known && ktq_i8_encoding(lm_enc)) {
             std::fprintf(stderr, "radiance: %s: 'output.weight' is a rotated int8 weight; "
                                  "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n",

@@ -11,8 +11,7 @@ Validated model recipes live in [`plugins/ktquant/recipes/`](recipes/README.md).
 ## Registered Quantizers
 
 - `rad_quant_at(0)`: `ktqi` (canonical quantizer name).
-- `rad_quant_at(1)`: `exl3i` (legacy compatibility alias).
-- `rad_quant_at(2)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
+- `rad_quant_at(1)`: `ktq_hpack` (per-row lossless canonical Huffman packer for host lookup tables).
 
 Recipe syntax:
 

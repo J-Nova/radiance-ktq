@@ -2,7 +2,7 @@
 
 Output plugin: `architectures/nemotronh_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-KTQ architecture plugin (`mad` codebook) for Nemotron-H (`nemotron_h_omni` / `nemotron_h_puzzle`, Tier 4 WIP -> Tier 3). Registers `("nemotronh", "ktq")` and legacy `("nemotronh", "exl3")`.
+KTQ architecture plugin (`mad` codebook) for Nemotron-H (`nemotron_h_omni` / `nemotron_h_puzzle`, Tier 4 WIP -> Tier 3). Registers `("nemotronh", "ktq")`.
 
 ## Architecture
 

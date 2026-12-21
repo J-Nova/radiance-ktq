@@ -16,7 +16,6 @@
  *     stay RAD_SHARD_NONE.
  *   - Both gated (`KTQI_OP_MOE_GU`, default silu or explicit `glu` e.g. "gelu_tanh",
  *     optional `limit > 0`) and ungated (`KTQI_OP_MOE_UP`, `act = "relu2"`).
- *   - Dual-read compatibility for legacy "exl3i" expert containers until r0.9.0 (issue #71).
  */
 #ifndef KTQI_MOE_BANK_H
 #define KTQI_MOE_BANK_H
@@ -84,6 +83,13 @@ struct KtqiMoeBank {
                              "experts with a ktqi recipe\n",
                              diag_tag, name.c_str());
                 return RAD_E_DTYPE;
+            }
+            if (ktqi_encoding_is_retired(&enc)) {
+                std::fprintf(stderr,
+                             "radiance: %s: '%s' uses legacy 'exl3i' encoding which is no longer "
+                             "supported; re-convert the model to KTQ ('ktqi') with rad-convert\n",
+                             diag_tag, name.c_str());
+                return RAD_E_FORMAT;
             }
             int em = 0, ecb = 0, st = 0, r16 = 0;
             int64_t er = 0, ec = 0;

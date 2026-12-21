@@ -180,16 +180,16 @@ void layout_hook() {
               RAD_E_DTYPE, "layout: another rate");
     check(embed_ktqi_layout(pc.data(), (int)pc.size(), EMBED_KTQI_RECORD, &e, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_SHAPE, "layout: a codebook other than mad is refused (the parse names none)");
-    {   /* a mad encoding lays out under codebook=mad (as stored), including legacy exl3i dual-read */
+    {   /* a mad encoding lays out under codebook=mad (as stored); retired legacy exl3i is refused */
         RadEncoding em{};
         check(ktqi_encoding_make(64, KTQI_CB_MAD, 0, 1024, 256, &em) == RAD_OK, "mad encoding");
         auto pmad = params(64, "mad", 0);
         check(embed_ktqi_layout(pmad.data(), (int)pmad.size(), EMBED_KTQI_RECORD, &em, sel_rec, nullptr, 0, nullptr) ==
               RAD_E_UNSUPPORTED, "layout: codebook=mad on a mad encoding (as stored)");
         RadEncoding em_leg = em;
-        rad_enc_copy_str(em_leg.scheme, KTQI_LEGACY_SCHEME);
+        rad_enc_copy_str(em_leg.scheme, "exl3i");
         check(embed_ktqi_layout(pmad.data(), (int)pmad.size(), EMBED_KTQI_RECORD, &em_leg, sel_rec, nullptr, 0, nullptr) ==
-              RAD_E_UNSUPPORTED, "layout: legacy exl3i dual-read encoding (as stored)");
+              RAD_E_DTYPE, "layout: retired legacy exl3i encoding refused");
     }
     RadEncoding st{};
     check(ktqi_encoding_make(64, KTQI_CB_MAD, 1, 1024, 256, &st) == RAD_OK, "stacked encoding");

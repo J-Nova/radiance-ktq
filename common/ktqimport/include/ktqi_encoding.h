@@ -2,16 +2,17 @@
  * SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
  * SPDX-FileCopyrightText: Copyright 2026 Hero422
  * SPDX-FileCopyrightText: Copyright 2026 keptn42 */
-/* ktqi_encoding.h -- KTQ weight encoding, "ktqi" (with dual-read compatibility for legacy "exl3i" containers
- * until r0.9.0, issue #71): the trellis at any rate K = m / 16 (m even, 2..128: fractional rates, 1/8 steps,
- * sub-1 K), in its one codebook, mad. A transform that names any other codebook is refused. Header-only C.
+/* ktqi_encoding.h -- KTQ weight encoding, "ktqi": the trellis at any rate K = m / 16 (m even, 2..128:
+ * fractional rates, 1/8 steps, sub-1 K), in its one codebook, mad. A transform that names any other codebook
+ * is refused. Retired legacy "exl3i" containers are explicitly refused with a migration diagnostic.
+ * Header-only C.
  *
  * Why not a TILED plane of the trellis: a whole-bit encoding keeps one K-bit symbol a weight in a uK plane, which
  * needs a whole number of bits a weight. At a fractional rate, position i of a tile takes D(i) = KA or KA + 1 bits,
  * and under the 1/8-step patterns the 16 positions a weight row owns in a tile do not even sum to the same count on
  * every row, so no core dtype and block makes a TILED plane of it. The record does: exllamav3's own tile stream.
  *
- *   scheme     "ktqi"                         (legacy "exl3i" accepted on read until r0.9.0, issue #71)
+ *   scheme     "ktqi"                         (retired legacy "exl3i" is refused with RAD_E_FORMAT)
  *   transform  "<codebook>/h128/k<rate>"      "mad/h128/k2.625", "mad/h128/k0.5": the codebook (mad: IQR's computed
  *                                              code on the int8 grid; version 4: a reader older than that refuses
  *                                              it), the rotation (Hadamard block 128, both sides), the rate in
@@ -62,20 +63,18 @@ extern "C" {
 #define KTQI_ENCODING_VERSION 4   /* 3: the R16 row order (transform suffix /r16); 4: codebook mad */
 #define KTQI_ROWS_R16_SUFFIX "/r16"
 #define KTQI_SCHEME "ktqi"
-/* Legacy EXL3 dual-read compatibility scheme alias (removed in r0.9.0, issue #71). */
-#define KTQI_LEGACY_SCHEME "exl3i"
 
 enum { KTQI_PLANE_CODES = 0, KTQI_PLANE_RECORD = 1, KTQI_PLANE_SUH = 2, KTQI_PLANE_SVH = 3,
        KTQI_PLANE_SUH1 = 4 };
 
-/* True when encoding `e` uses the legacy "exl3i" scheme alias (removed in r0.9.0, issue #71). */
-static inline int ktqi_encoding_is_legacy(const RadEncoding* e) {
-    return e && rad_enc_is(e, KTQI_LEGACY_SCHEME);
+/* True when encoding `e` uses the retired pre-KTQ "exl3i" scheme (explicitly refused at load). */
+static inline int ktqi_encoding_is_retired(const RadEncoding* e) {
+    return e && rad_enc_is(e, "exl3i");
 }
 
-/* True when encoding `e` uses the canonical "ktqi" scheme or the legacy "exl3i" read alias. */
+/* True when encoding `e` uses the canonical "ktqi" scheme. */
 static inline int ktqi_encoding_is(const RadEncoding* e) {
-    return e && (rad_enc_is(e, KTQI_SCHEME) || rad_enc_is(e, KTQI_LEGACY_SCHEME));
+    return e && rad_enc_is(e, KTQI_SCHEME);
 }
 
 /* Words of the record a 16-row table row holds for `cols` input features at rate m / 16. */
@@ -116,9 +115,10 @@ static inline int ktqi_encoding_make_r16(int m, int cb, int stacked, int64_t row
     return RAD_OK;
 }
 
-/* Read one back: accepts canonical "ktqi" and legacy "exl3i" (removed in r0.9.0, issue #71).
- * RAD_E_UNSUPPORTED when the scheme is neither ktqi nor exl3i (a decoder answers that and the core asks the next);
- * RAD_E_FORMAT when it says ktqi/exl3i but is not exactly what ktqi_encoding_make writes for some rate, codebook,
+/* Read one back: accepts canonical "ktqi" only.
+ * RAD_E_FORMAT with a migration diagnostic when the scheme is the retired "exl3i" format;
+ * RAD_E_UNSUPPORTED when the scheme is any other encoding (a decoder answers that and the core asks the next);
+ * RAD_E_FORMAT when it says ktqi but is not exactly what ktqi_encoding_make writes for some rate, codebook,
  * stacking and shape; RAD_OK with the fields filled (any pointer may be null). */
 static inline int ktqi_encoding_read_r16(const RadEncoding* e, int* m, int* cb, int* stacked, int64_t* rows,
                                          int64_t* cols, int* r16) {
@@ -129,7 +129,14 @@ static inline int ktqi_encoding_read_r16(const RadEncoding* e, int* m, int* cb, 
     int64_t r, cl;
     size_t n;
     const size_t ns = strlen(KTQI_ROWS_R16_SUFFIX);
-    if (!e || !ktqi_encoding_is(e)) return RAD_E_UNSUPPORTED;
+    if (!e) return RAD_E_UNSUPPORTED;
+    if (ktqi_encoding_is_retired(e)) {
+        fprintf(stderr,
+                "radiance: ktqi: legacy 'exl3i' tensor encoding is no longer supported; "
+                "re-convert the model to KTQ ('ktqi') with rad-convert\n");
+        return RAD_E_FORMAT;
+    }
+    if (!ktqi_encoding_is(e)) return RAD_E_UNSUPPORTED;
     if (e->n_planes < 4 || e->n_planes > 5) return RAD_E_FORMAT;
     memcpy(buf, e->transform, RAD_ENC_STR);
     buf[RAD_ENC_STR - 1] = 0;
@@ -148,7 +155,6 @@ static inline int ktqi_encoding_read_r16(const RadEncoding* e, int* m, int* cb, 
     r = e->plane[KTQI_PLANE_RECORD].extent[0] * 16;
     if (c < 0 || mm < 0 || (o ? ktqi_encoding_make_r16(mm, c, s, r, cl, &want) : ktqi_encoding_make(mm, c, s, r, cl, &want)) != RAD_OK)
         return RAD_E_FORMAT;
-    if (ktqi_encoding_is_legacy(e)) rad_enc_copy_str(want.scheme, KTQI_LEGACY_SCHEME);
     if (!rad_enc_equal(e, &want))
         return RAD_E_FORMAT;
     if (m) *m = mm;
