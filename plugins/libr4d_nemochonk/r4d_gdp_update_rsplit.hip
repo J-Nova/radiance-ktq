@@ -130,7 +130,7 @@ static bool want_gdp_fuse_replay() {
 
 static bool gdp_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return e && e[0] == '1' && !e[1];
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 static int gdp_vs_pref() {

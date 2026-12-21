@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 keptn42
 # SPDX-FileCopyrightText: Copyright 2026 Nunze
-# radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.11.0 (plugin ABI 52).
+# radiance-ktq -- standalone out-of-tree KTQ plugins for Radiance v2.12.0 (plugin ABI 52).
 #
-# Builds against an installed Radiance v2.11.0 SDK prefix without access to the engine source tree:
+# Builds against an installed Radiance v2.12.0 SDK prefix without access to the engine source tree:
 #
 #   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/radiance-install
 #   cmake --build build -j

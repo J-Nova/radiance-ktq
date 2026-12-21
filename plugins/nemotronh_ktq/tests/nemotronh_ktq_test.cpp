@@ -1986,7 +1986,7 @@ void test_issue_256_arn_i8v_dng_span_p2() {
         assert(rad_fake::count_issued(opspf, "add") == 40); /* 40 MoE shared-arm op_join adds, 0 residual/final adds */
         assert(rad_fake::count_issued(opspf, "add_rmsnorm") == 0);
         assert(rad_fake::count_issued(opspf, "gather_rows") == 0);
-        assert(rad_fake::count_issued(opspf, "all_gather") == 40); /* 40 MoE router all_gather, 0 lm_head */
+        assert(rad_fake::count_issued(opspf, "all_gather") == 80); /* 40 MoE layers x 2 row-split router all_gathers (ids + weights), 0 lm_head */
     }
 
     /* 3. TP2 coexistence with a8g128:

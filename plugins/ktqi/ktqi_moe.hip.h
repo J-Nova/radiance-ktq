@@ -58,7 +58,7 @@ static inline bool ktqi_chain_unbounded() {
   int v = cached.load(std::memory_order_relaxed);
   if (v < 0) {
     const char* s = getenv("RADIANCE_CHAIN_UNBOUNDED");
-    v = (s && s[0] == '1' && !s[1]) ? 1 : 0;
+    v = (s && s[0] == '0' && !s[1]) ? 0 : 1;
     cached.store(v, std::memory_order_relaxed);
   }
   return v != 0;

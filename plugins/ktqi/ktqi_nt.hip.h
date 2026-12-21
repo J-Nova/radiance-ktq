@@ -929,9 +929,9 @@ static unsigned ktqi_prep_chain_blocks() {
   int v = cached.load(std::memory_order_relaxed);
   if (v < 0) {
     const char* u = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    // Unbounded chain (Radiance >= 2.12 / #1486): 0 disables the 32-block cap.
-    // Stock Radiance 2.11: 32 blocks * 8 waves = 256 waves (fits 384-wave chain_room).
-    v = (u && u[0] == '1' && !u[1]) ? 0 : 32;
+    // Unbounded chain (Radiance >= 2.12 / #1486): default ON (0 disables the 32-block cap).
+    // Explicit RADIANCE_CHAIN_UNBOUNDED=0 restores the legacy 32-block (256-wave) cap.
+    v = (u && u[0] == '0' && !u[1]) ? 32 : 0;
     if (const char* s = std::getenv("KTQI_PREP_CHAIN_BLOCKS")) {
       char* end = nullptr;
       const long p = std::strtol(s, &end, 10);

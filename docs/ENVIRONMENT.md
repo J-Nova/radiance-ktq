@@ -13,7 +13,7 @@ For standard engine loader variables (`RADIANCE_HOME`, `RADIANCE_KERNELS`, `ROCR
 
 ## Plugin ABI 52 Per-Model Options (`plugin-options:` in `ktqi.so`)
 
-Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
+Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`plugin-options:`). `ktqi.so` exports five MoE options (`rad_plugin_option_count` / `rad_plugin_option_at` in `plugins/ktqi/rows.c`). Leaving an option at `auto` falls back to its environment variable.
 
 | Option | Type | Default | Values | Env Fallback | Stability | Description |
 |---|---|---|---|---|---|---|
@@ -162,7 +162,7 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
 | `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` (`r4d_ar_entry.hip`) and `libr4d_deepseek41` (`r4d_ar8_mhc.hip`) all-reduce kernels. |
-| `RADIANCE_CHAIN_UNBOUNDED` | `0` | `0`, `1` | Tuning | Lift 384-wave AQL `chain_room()` grid caps across `ktqi` and `libr4d_*` delta kernel plugins when running on engines with unbounded chaining. |
+| `RADIANCE_CHAIN_UNBOUNDED` | `1` | `0`, `1` | Tuning | Lift legacy 384-wave AQL `chain_room()` grid caps across `ktqi` and `libr4d_*` delta kernel plugins (default `1` on Radiance `v2.12.0`+; set `0` to restore the 384-wave cap). |
 | `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill` and `libr4d_deepseek41` for A/B debugging (`r4d_rows.cpp`). |
 | `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 

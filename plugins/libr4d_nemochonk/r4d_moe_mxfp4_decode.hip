@@ -61,7 +61,7 @@ constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 stock v
 
 inline bool mx_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return e && e[0] == '1' && !e[1];
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 inline int mx_env_ch_wgs() {

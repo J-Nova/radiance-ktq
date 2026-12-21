@@ -19,5 +19,5 @@ Place `libr4d_deepseek41` ahead of stock `libr4d` in `server.kernels:` (see [`ex
 
 - Refuses non-gfx12 GPUs cleanly in `rad_plugin_open()` via KFD topology check (`RAD_E_UNSUPPORTED`).
 - All 9 overridden stock op schemas match Radiance ABI 52 (`rad-schemas`: 0 disagree).
-- Caps chained grids to the 384-wave `chain_room()` budget by default on Radiance v2.11.0; set `RADIANCE_CHAIN_UNBOUNDED=1` to lift those caps on engines with unbounded chaining.
+- Enables unbounded GPU kernel chaining by default on Radiance v2.12.0 (`RADIANCE_CHAIN_UNBOUNDED=1`); set `RADIANCE_CHAIN_UNBOUNDED=0` to restore the legacy 384-wave `chain_room()` cap.
 - Verified with `libr4d_deepseek41_claim_test` (host ABI/schema/KFD test), `libr4d_deepseek41_gpu_test` (RDNA 4 single-GPU + 8-rank multi-thread host-mailbox test), `tools/spill_audit_oot.py --check --check-scratch --check-waterfall`, and `tools/chain_scalar_audit_oot.py --check`.

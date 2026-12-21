@@ -791,7 +791,7 @@ std::map<int, SrgCtrBlock> g_srg_blocks;
 
 inline bool router_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return e && e[0] == '1' && !e[1];
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 }  /* namespace */

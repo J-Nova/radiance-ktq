@@ -86,8 +86,8 @@ static inline int r4d_trace_on(void) {
 static inline bool r4d_chain_unbounded(void) {
     static const bool on = [] {
         const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-        return e && *e && std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
-               std::strcmp(e, "false") != 0;
+        return !(e && *e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+                             std::strcmp(e, "false") == 0));
     }();
     return on;
 }

@@ -656,7 +656,7 @@ std::map<int, BsgCtrBlock> g_bsg_blocks;
 
 inline bool bsg_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return e && e[0] == '1' && !e[1];
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 }  /* namespace */

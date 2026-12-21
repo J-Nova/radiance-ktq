@@ -324,7 +324,7 @@ uint32_t nemo_overlap_blocks() {
 bool nemo_chain_unbounded() {
     static const bool on = []() {
         const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-        return e && e[0] == '1' && e[1] == '\0';
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     return on;
 }

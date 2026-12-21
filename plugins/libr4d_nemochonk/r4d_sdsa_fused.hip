@@ -42,7 +42,7 @@ constexpr float kE4m3Max = 448.0f;
 
 bool sdsa_chain_unbounded() {
     const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-    return e && e[0] == '1' && !e[1];
+    return !(e && e[0] == '0' && !e[1]);
 }
 
 typedef __bf16 sdsa_v2bf __attribute__((ext_vector_type(2)));

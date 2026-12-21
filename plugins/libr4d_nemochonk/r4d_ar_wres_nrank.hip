@@ -79,7 +79,7 @@ inline long seq_words(long nbw) { return 2L * nbw + 32L; }
 inline bool arn_chain_unbounded() {
     static const bool on = []() {
         const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
-        return e && e[0] == '1' && e[1] == '\0';
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     return on;
 }
