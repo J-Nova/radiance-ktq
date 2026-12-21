@@ -1177,8 +1177,10 @@ struct Sdsa {
         qkv.step(ctx, w.in, w.qkv, T);
         if (use_dense_prep) {
             /* Replace kv_store_fp8ds + idx_wkw + sdsa_idx_k_store_gate with one chained launch.
-             * Refresh contiguous S-row slots/length below via op_dense_slots from seqused so
-             * proposal-row semantics stay exact even when positions differ from seqused - 1. */
+             * Because step_history_pruned always has T > S, op_dense_prep writes T token rows into
+             * w.slots[0..T-1] using batch->positions, whereas mqa_attn_sparse below reads S
+             * contiguous proposal rows (one per sequence at seqused[s] - 1). We MUST still invoke
+             * op_dense_slots over (pos_s, cu_s) below to pack the S proposal rows cleanly. */
             RAD_ISSUE_N(ctx, op_dense_prep, T,
                         bcol(w.qkv, local_q, 2 * kHeadDim, T),
                         praw(cb->slot_mapping, RAD_I32, T), kv_cache(caches.core, layer),
@@ -1231,6 +1233,8 @@ struct Sdsa {
         const RadOperand pos_s = brows(pos_pruned, S);
         const RadOperand cu_s  = brows(w.cu_part, S + 1);
         if (dense_bypass) {
+            /* Always rebuild S contiguous proposal rows from pos_s/cu_s even when use_dense_prep
+             * ran above: op_dense_prep populated T (> S) token rows rather than S sequence rows. */
             RAD_ISSUE_N(ctx, op_dense_slots, S,
                         praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
                         pos_s, cu_s, brows(w.slots, S), brows(w.length, S));

@@ -109,6 +109,7 @@ struct GdpQ {
     rad_op     op_ab = 0, op_conv = 0, op_clamp_a = 0, op_update = 0, op_update_fused22 = 0,
                op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_post_i8 = 0, op_ar = 0;
+    int64_t    f22_min_seqs = 1;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
 
@@ -360,34 +361,52 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     if (!op_ab || !op_conv || !op_update || !op_chunk) return RAD_E_INVAL;
     /* Optional 22-operand fused gdp_update: folds [a|b] projection, 4-tap causal conv + SiLU,
      * anchor/per_candidate recurrence, Mamba-2 gated RMSNorm (bf16 rounded once), and FWHT128
-     * per-128 int8 quantisation into one launch on decode/verify steps (group=128, head_k=128,
-     * head_v=64, conv_width=4, even H, per-seq len <= 48). Uses decay-bounded
-     * nemo_gdp_update_rsplit when bounded_decay is active and stock gdp_update otherwise. */
+     * int8 quantisation (group in {128, 256}) into one launch on decode/verify steps (head_k=128,
+     * head_v=64, conv_width=4, even H, per-seq len <= 48). Prefers OOT nemo_gdp_update_rsplit
+     * whenever libr4d_nemochonk is loaded (omitting decay_lower_bound when !bounded_decay, with
+     * runtime group inferred from o_scale shape); falls back to stock gdp_update only for
+     * !bounded_decay with group=128. */
     op_update_fused22 = 0;
+    f22_min_seqs = 1;
+    if (const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS")) {
+        const long long v = std::atoll(e);
+        if (v >= 1 && v <= 1024) f22_min_seqs = (int64_t)v;
+    }
     const char* env_f22 = std::getenv("RADIANCE_NEMO_GDP_FUSED22");
     const bool want_f22 = !(env_f22 && env_f22[0] == '0' && !env_f22[1]);
     const bool f22_shape_ok =
         want_f22 && op_post_i8 && w.h.x && w.o.q8_fed && w.o.q8_rot && w.o.q8 && w.o.s8 &&
-        w.o.g8 == 128 && cfg.head_k == 128 && cfg.head_v == 64 && cfg.conv_width == 4 &&
-        (H % 2) == 0 && (zd % 128) == 0 && g.n_embd >= 8 && (g.n_embd & 7) == 0 &&
-        (!g.dtype || !std::strcmp(g.dtype, "bf16"));
+        (w.o.g8 == 128 || w.o.g8 == 256) && cfg.head_k == 128 && cfg.head_v == 64 &&
+        cfg.conv_width == 4 && (H % 2) == 0 && (zd % w.o.g8) == 0 && g.n_embd >= 8 &&
+        (g.n_embd & 7) == 0 && (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     if (f22_shape_ok) {
         rad_op h22 = 0;
-        if (bounded_decay) {
-            if (has_rsplit) {
-                h22 = RAD_OP_OPT(
-                    b, "nemo_gdp_update_rsplit",
-                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
-                               RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
-                               RAD_INT("householder", n), RAD_F64("scale", scale),
-                               RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
-                               RAD_STR("dtype", "bf16"),
-                               RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
-                               RAD_F64("norm_eps", cfg.norm_eps),
-                               RAD_F64("decay_lower_bound", cfg.decay_lower_bound)),
-                    RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
-            }
-        } else if (rad_op_declared(b, "gdp_update")) {
+        if (has_rsplit) {
+            h22 = bounded_decay
+                ? RAD_OP_OPT(
+                      b, "nemo_gdp_update_rsplit",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                 RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
+                                 RAD_INT("householder", n), RAD_F64("scale", scale),
+                                 RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
+                                 RAD_STR("dtype", "bf16"),
+                                 RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                 RAD_F64("norm_eps", cfg.norm_eps),
+                                 RAD_F64("decay_lower_bound", cfg.decay_lower_bound)),
+                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain))
+                : RAD_OP_OPT(
+                      b, "nemo_gdp_update_rsplit",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
+                                 RAD_INT("head_k", cfg.head_k), RAD_INT("head_v", cfg.head_v),
+                                 RAD_INT("householder", n), RAD_F64("scale", scale),
+                                 RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"),
+                                 RAD_STR("dtype", "bf16"),
+                                 RAD_STR("state_form", g.max_spec > 0 ? "anchor" : "per_candidate"),
+                                 RAD_F64("norm_eps", cfg.norm_eps)),
+                      RAD_WEIGHTS(w_a_log, w_dt_bias, w_conv, w_ab, w_gain));
+        }
+        if ((!h22 || !rad_op_resolved(b, h22)) && !bounded_decay && w.o.g8 == 128 &&
+            rad_op_declared(b, "gdp_update")) {
             h22 = RAD_OP_OPT(
                 b, "gdp_update",
                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H),
@@ -431,14 +450,9 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    int64_t min_f22_seqs = 1;
-    if (const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_MIN_SEQS")) {
-        const long long v = std::atoll(e);
-        if (v >= 1 && v <= 1024) min_f22_seqs = (int64_t)v;
-    }
     const int32_t qd_len = (batch->phase == RAD_PHASE_MIXED) ? batch->max_q_len_decode
                                                              : batch->max_q_len;
-    const bool use_fused22 = op_update_fused22 && D >= min_f22_seqs &&
+    const bool use_fused22 = op_update_fused22 && D >= f22_min_seqs &&
                              (qd_len > 0 ? qd_len <= 48 : DT <= 48);
     if (!use_fused22 || D < S)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));

@@ -708,10 +708,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.want_mtp = rad_ctx_draft_head(ctx) != 0;
     m.mtp_shortcut_moe = m.want_mtp && has(meta, "mtp.shortcut_moe") && !off(meta, "mtp.shortcut_moe");
-    /* Default draft_vocab_parts to 2 on TP1/TP2 (Nano compat) and max(8, world) on TP4/TP8 so
-     * exact logit_rerank stays enabled when container metadata omits mtp.draft_vocab_parts. */
-    m.draft_vocab_parts = rad_meta_geti(meta, "mtp.draft_vocab_parts",
-                                        world > 2 ? (int64_t)std::max(8, world) : 2);
+    /* Default omitted mtp.draft_vocab_parts to 2 so TP1/TP2 keep working on legacy --parts 2
+     * shortlists while TP4/TP8 fail closed (parts_ok == false) unless .rad metadata explicitly
+     * records a compatible part count (mtp.draft_vocab_parts >= world). */
+    m.draft_vocab_parts = rad_meta_geti(meta, "mtp.draft_vocab_parts", 2);
     if (m.want_mtp) {
         if (s.n_mtp == 0) {
             fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the checkpoint "
