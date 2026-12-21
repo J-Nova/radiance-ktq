@@ -58,10 +58,21 @@ struct DsaScoreFastArgs {
     int64_t qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int     rows, cols, seqs, pages, bs, window, row0, kiter;
     float   norm;
+    uint32_t _pad;
 };
+static_assert(sizeof(DsaScoreFastArgs) == 208 && (sizeof(DsaScoreFastArgs) % 8) == 0,
+              "DsaScoreFastArgs tail padding must be explicit");
 
 __device__ __forceinline__ dsa_f8v dsa_fp8_mma(dsa_i2v a, dsa_i2v b, dsa_f8v c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+/* Prevent ROCm 7.2+ LLVM from sinking WMMA instructions into divergent EXEC masks. */
+__device__ __forceinline__ dsa_f8v dsa_wmma_exec_guard(dsa_f8v v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(v));
+#endif
+    return v;
 }
 
 __device__ __forceinline__ dsa_f8v dsa_acc_zero() {
@@ -71,8 +82,14 @@ __device__ __forceinline__ dsa_f8v dsa_acc_zero() {
     return z;
 }
 
+struct __attribute__((packed, aligned(4))) DsaU128A4 {
+    r4d_u32x4 v;
+};
+static_assert(sizeof(DsaU128A4) == 16 && alignof(DsaU128A4) == 4, "DsaU128A4 must be 16B align 4");
+
+/* gfx1201 global_load_b128 requires only 4-byte alignment (kIdxBytes = 132 has 132 % 4 == 0). */
 __device__ __forceinline__ r4d_u32x4 dsa_ldg16(const uint8_t* p) {
-    return *(const __attribute__((address_space(1))) r4d_u32x4*)p;
+    return ((const __attribute__((address_space(1))) DsaU128A4*)p)->v;
 }
 
 __device__ __forceinline__ float dsa_ldg_f32(const void* p) {
@@ -274,8 +291,8 @@ void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
     const uint32_t kb_we1 = kb_we0 + 32u * 128u;
     const uint32_t kb_wo1 = kb_wo0 + 32u * 128u;
 
-    const bool bs16_vec16 = BS16_FAST && (((uintptr_t)a.cache & 15u) == 0u) &&
-                            ((a.kp & 15) == 0) && ((a.kt & 15) == 0);
+    const bool bs16_vec16 = BS16_FAST && (((uintptr_t)a.cache & 3u) == 0u) &&
+                            ((a.kp & 3) == 0) && ((a.kt & 3) == 0);
     const int64_t k_off_row = (int64_t)(key_b & 15) * a.kt + (int64_t)d_16;
     const int pg_i0 = key_b >> 4;       /* 0 or 1 */
     const int pg_i1 = pg_i0 + 2;        /* 2 or 3 */
@@ -454,6 +471,8 @@ void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
                         for (int tile = 0; tile < kFRgW; ++tile)
                             acc[tile] = dsa_fp8_mma(af[tile][2 * k2 + 1], b_hi, acc[tile]);
                     }
+#pragma unroll
+                    for (int tile = 0; tile < kFRgW; ++tile) acc[tile] = dsa_wmma_exec_guard(acc[tile]);
                     const float sc = scales[key_tile * 16 + col];
                     store_wave_subtile(t0, key_tile, seq, acc, sc, pg_cur[key_tile]);
                 }
@@ -538,6 +557,8 @@ void dsa_token_score_fast_kernel(DsaScoreFastArgs a) {
                     for (int tile = 0; tile < kFRgW; ++tile)
                         acc[tile] = dsa_fp8_mma(af[tile][2 * k2 + 1], b_hi, acc[tile]);
                 }
+#pragma unroll
+                for (int tile = 0; tile < kFRgW; ++tile) acc[tile] = dsa_wmma_exec_guard(acc[tile]);
                 const float sc = scales[key_tile * 16 + col];
                 store_wave_subtile(t0, key_tile, seq, acc, sc, pg_ok);
             }
@@ -664,16 +685,39 @@ int dsa_token_score_launch(const RadArgs* a, RadStream s, long want_h) {
     const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
     const unsigned gy_launch = r4d_cliff_rows((uint32_t)gy, gx, (uint32_t)kFWaves);
 
-    const DsaScoreFastArgs args{
-        (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
-        (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
-        (const int32_t*)cu.data, (float*)out.data,
-        (int64_t)q.stride[0], (int64_t)q.stride[1], (int64_t)qs.stride[0], (int64_t)qs.stride[1],
-        (int64_t)gate.stride[0], (int64_t)gate.stride[1], (int64_t)cache.stride[0], (int64_t)cache.stride[2],
-        (int64_t)bt.stride[0], (int64_t)bt.stride[1], (int64_t)cu.stride[0], (int64_t)pos.stride[0],
-        (int64_t)out_stride, (int)rows, (int)out_cols, (int)bt.shape[0], (int)cache.shape[0],
-        (int)bs, (int)win, (int)row0, kiter, 1.0f / std::sqrt((float)(h * n))
-    };
+    DsaScoreFastArgs args{};
+    std::memset(&args, 0, sizeof(args));
+    args.q      = (const uint8_t*)q.data;
+    args.qs     = (const float*)qs.data;
+    args.gate   = (const float*)gate.data;
+    args.cache  = (const uint8_t*)cache.data;
+    args.bt     = (const int32_t*)bt.data;
+    args.pos    = (const int32_t*)pos.data;
+    args.cu     = (const int32_t*)cu.data;
+    args.out    = (float*)out.data;
+    args.qr     = (int64_t)q.stride[0];
+    args.qh     = (int64_t)q.stride[1];
+    args.qsr    = (int64_t)qs.stride[0];
+    args.qsc    = (int64_t)qs.stride[1];
+    args.gr     = (int64_t)gate.stride[0];
+    args.gc     = (int64_t)gate.stride[1];
+    args.kp     = (int64_t)cache.stride[0];
+    args.kt     = (int64_t)cache.stride[2];
+    args.btr    = (int64_t)bt.stride[0];
+    args.btc    = (int64_t)bt.stride[1];
+    args.cur    = (int64_t)cu.stride[0];
+    args.pos_s  = (int64_t)pos.stride[0];
+    args.op     = (int64_t)out_stride;
+    args.rows   = (int)rows;
+    args.cols   = (int)out_cols;
+    args.seqs   = (int)bt.shape[0];
+    args.pages  = (int)cache.shape[0];
+    args.bs     = (int)bs;
+    args.window = (int)win;
+    args.row0   = (int)row0;
+    args.kiter  = kiter;
+    args.norm   = 1.0f / std::sqrt((float)(h * n));
+    args._pad   = 0u;
     const bool bs16_fast = (bs == 16) && (((uintptr_t)cache.data & 3u) == 0u) &&
                            ((cache.stride[0] & 3) == 0) && ((cache.stride[2] & 3) == 0);
     if (h == 8) {

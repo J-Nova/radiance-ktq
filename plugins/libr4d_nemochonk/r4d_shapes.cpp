@@ -246,7 +246,9 @@ extern "C" int r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand
     const int64_t hv = H * V;
     const int64_t conv_dim = H * K + H * n * K + H * n * V;
     const bool fused = has_param(p, n_p, "norm_eps");
-    const bool has_oq = fused && ((hv % 128) == 0);
+    const int64_t og = pi(p, n_p, "group", 128);
+    if (og != 128 && og != 256) return RAD_E_UNSUPPORTED;
+    const bool has_oq = fused && ((hv % og) == 0);
     const RadOpdDesc l[22] = {
         opd((uint32_t)RAD_BF16, M, H, K),
         opd((uint32_t)RAD_BF16, M, H, n, K),
@@ -269,7 +271,7 @@ extern "C" int r4d_shape_nemo_gdp_update(const RadParam* p, int n_p, int operand
         fused ? opd((uint32_t)RAD_BF16, M, hv)          : opd_absent(),
         fused ? opd((uint32_t)RAD_F32,  hv)             : opd_absent(),
         has_oq ? opd((uint32_t)RAD_I8,  M, hv)          : opd_absent(),
-        has_oq ? opd((uint32_t)RAD_F32, M, hv / 128)    : opd_absent(),
+        has_oq ? opd((uint32_t)RAD_F32, M, hv / og)     : opd_absent(),
     };
     return pick(out, operand, l, 22);
 }
@@ -858,7 +860,7 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_kpar2(const RadParam* p, int n_p,
     const bool tall_ok = (g == 128) &&
                          ((N == 3072 && (K == 384 || K == 768)) ||
                           (N == 5632 && (K == 384 || K == 640)));
-    if (M > 8 && !tall_ok)
+    if (M > 16 && !tall_ok)
         return RAD_E_UNSUPPORTED;
     if (dt && std::strcmp(dt, "i8a8h") != 0) return RAD_E_UNSUPPORTED;
     const int64_t kb = K / g;
@@ -882,9 +884,10 @@ extern "C" int r4d_shape_nemo_gemm_i8a8_relu2_had_i8g(const RadParam* p, int n_p
     const int64_t g     = pi(p, n_p, "group", 128);
     const int64_t out_g = pi(p, n_p, "out_group", (N % g == 0) ? g : 128);
     const char* dt      = ps(p, n_p, "dtype");
-    const bool ok_nano  = (K == 3072 && (N == 2048 || N == 6144));
+    const bool ok_nano  = (K == 3072 && (N == 1024 || N == 2048 || N == 3072 ||
+                                         N == 4096 || N == 6144 || N == 12288));
     const bool ok_flash = (K == 5632 && (N == 896 || N == 1792 || N == 2816 || N == 5632));
-    if (M < 1 || M > 8 || (!ok_nano && !ok_flash) ||
+    if (M < 1 || M > 16 || (!ok_nano && !ok_flash) ||
         (g != 128 && g != 256) || (K % g) != 0 ||
         (out_g != 128 && out_g != 256) || (N % out_g) != 0)
         return RAD_E_UNSUPPORTED;

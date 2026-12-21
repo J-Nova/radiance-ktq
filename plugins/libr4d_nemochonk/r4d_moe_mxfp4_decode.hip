@@ -20,6 +20,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -55,20 +56,40 @@ constexpr int      kMxMaxSlots     = 1024; /* max M * top_k routed slots (M=32, 
 constexpr int      kMxPersistent4  = 256;  /* 4 WGs/CU = 16 waves/CU (M <= 16, K <= 768) */
 constexpr int      kMxPersistent3  = 192;  /* 3 WGs/CU (M = 5..16, K <= 1024) */
 constexpr int      kMxPersistent2  = 128;  /* 2 WGs/CU (M = 17..32, K <= 768, 30 KiB packed E4M3 LDS) */
-constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 v2.11.0 chain_room (M == 1) */
+constexpr int      kMxPersistent1  = 64;   /* 1 WG/CU (M = 17..32, K > 768, LDS-limited) */
+constexpr int      kMxPersistentCh = 64;   /* 1 WG/CU = 256 waves <= 384 stock v2.11.0 chain_room (M == 1) */
 
-inline int mx_pick_wgs(long M, int max_wgs) {
-    static const int env_wgs = [] {
-        const char* e = std::getenv("RADIANCE_NEMO_MXFP4_WGS");
-        return (e && *e) ? std::atoi(e) : 0;
-    }();
+inline bool mx_chain_unbounded() {
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return e && e[0] == '1' && !e[1];
+}
+
+inline int mx_env_ch_wgs() {
+    const char* e = std::getenv("RADIANCE_NEMO_MX_CH_WGS");
+    if (!e || !*e) return 0;
+    const int v = std::atoi(e);
+    return (v == 64 || v == 96 || v == 256) ? v : 0;
+}
+
+inline int mx_pick_wgs(long M, bool ch, int max_wgs) {
+    const char* e = std::getenv("RADIANCE_NEMO_MXFP4_WGS");
+    const int env_wgs = (e && *e) ? std::atoi(e) : 0;
     if (env_wgs > 0) return std::min(env_wgs, max_wgs);
+    if (ch) {
+        const int ch_wgs = mx_env_ch_wgs();
+        if (ch_wgs > 0) return std::min(ch_wgs, max_wgs);
+        if (mx_chain_unbounded()) return max_wgs;
+    }
+    /* On stock v2.11.0 (384-wave chain_room), keep M >= 2 at full max_wgs (unchained):
+     * silicon A/B showed 96-WG chained throttles M=3..5 by +28..+36% (+22..31 us/layer). */
     if (M == 1) return std::min(kMxPersistentCh, max_wgs);
     return max_wgs;
 }
 
 inline bool mx_chain_ok(bool asked, int wgs) {
-    return asked && wgs > 0 && (wgs * 4 <= 384);
+    if (!asked || wgs <= 0) return false;
+    if (mx_chain_unbounded()) return true;
+    return (wgs * 4 <= 384);
 }
 
 /* Exact IEEE FP16 high-byte LUT for OCP E2M1 magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
@@ -729,7 +750,7 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
     const hipStream_t st = (hipStream_t)s;
 #define MX_UP_EMIT(MM_, MK_, WGB_, PK_, MAXG_)                                                     \
     do {                                                                                           \
-        const int gw_ = mx_pick_wgs(M, (MAXG_));                                                   \
+        const int gw_ = mx_pick_wgs(M, ch, (MAXG_));                                               \
         if (mx_chain_ok(ch, gw_))                                                                  \
             return R4D_EMIT(st, (moe_mxfp4_up_relu2_fp8_kernel<MM_, MK_, WGB_, PK_, r4dchain>),    \
                             dim3((unsigned)gw_), dim3(128), 0,                                     \
@@ -753,14 +774,14 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_up_relu2_fp8(const RadArgs* a, RadStream s
         if (M <= 4)  MX_UP_EMIT(4,  1024, 4, false, kMxPersistent4);
         if (M <= 8)  MX_UP_EMIT(8,  1024, 3, false, kMxPersistent3);
         if (M <= 16) MX_UP_EMIT(16, 1024, 3, true,  kMxPersistent3);
-        MX_UP_EMIT(32, 1024, 1, true, kMxPersistentCh);
+        MX_UP_EMIT(32, 1024, 1, true, kMxPersistent1);
     }
     /* Flash-422B (K=1536): packed E4M3 + E8M0 u8 scales keep M<=8 <= 16 KiB (4 WGs/CU),
      * M<=16 <= 28.3 KiB (2 WGs/CU), and M<=32 <= 53.0 KiB (1 WG/CU). */
     if (M <= 4)  MX_UP_EMIT(4,  kMxMaxKUp, 4, true, kMxPersistent4);
     if (M <= 8)  MX_UP_EMIT(8,  kMxMaxKUp, 4, true, kMxPersistent4);
     if (M <= 16) MX_UP_EMIT(16, kMxMaxKUp, 2, true, kMxPersistent2);
-    MX_UP_EMIT(32, kMxMaxKUp, 1, true, kMxPersistentCh);
+    MX_UP_EMIT(32, kMxMaxKUp, 1, true, kMxPersistent1);
 #undef MX_UP_EMIT
 }
 
@@ -826,7 +847,7 @@ extern "C" int r4d_rad_nemo_moe_mxfp4_down_decode(const RadArgs* a, RadStream s)
     m.zero_skip = zskip;
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
-    const int gw = mx_pick_wgs(m.M, kMxPersistent4);
+    const int gw = mx_pick_wgs(m.M, ch, kMxPersistent4);
     const hipStream_t st = (hipStream_t)s;
 #define MX_DN_EMIT(CH_)                                                                            \
     R4D_EMIT(st, (moe_mxfp4_down_decode_kernel<CH_>),                                              \

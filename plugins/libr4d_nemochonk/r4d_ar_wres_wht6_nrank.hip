@@ -3,9 +3,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance libr4d/r4d_ar_oneshot_2rank_wht6.h and libr4d_nemochonk/r4d_ar_wres_wht6.hip, modified for Flash-422B TP4/TP8.
 /* r4d_ar_wres_wht6_nrank.hip: Row-partitioned 2-shot WHT6 (6-bit Walsh-Hadamard rotated)
- * TP4/TP8 all-reduce + wide-residual write + 1-port / 2-port RMSNorm/FWHT128/i8g or final
- * WideReadout RMSNorm for NemoChonk-Flash-422B prefill (n = 5632, world_size in {4, 8},
- * group in {128, 256}).
+ * TP4/TP8 all-reduce + wide-residual write + 1-port / 2-port RMSNorm/FWHT128/i8g, final
+ * WideReadout RMSNorm, and latent ar_rmsnorm_had_quant_i8g for NemoChonk Nano (n = 3072,
+ * n_lat = 768) and Flash-422B (n = 5632, n_lat = 1536), world_size in {4, 8}, group in {128, 256}.
  *
  * Protocol (row-partitioned, handles arbitrary M and avoids 44 % 8 != 0):
  *   - Chunk M into slices of C rows fitting inside slot_bytes (P1 + P2 separated inside slot).
@@ -42,29 +42,27 @@ namespace {
 constexpr int      kMaxStreams    = 8;
 constexpr int      kMaxPeers      = 7;
 constexpr int      kArMaxBlocks   = 64;
-constexpr int      kN             = 5632;
 constexpr int      kWht6Group     = 64;
 constexpr int      kWht6Bits      = 6;
 constexpr int      kWht6Epl       = 8;
 constexpr int      kWht6Lpg       = 8;                  /* 64 / 8 */
 constexpr int      kWht6Gpw       = 4;                  /* 32 * 8 / 64 */
-constexpr int      kWht6GrpRow    = kN / kWht6Group;    /* 88 */
-constexpr int      kWht6Waves     = 22;                 /* 22 * 256 = 5632 */
-constexpr uint32_t kWht6Thr       = 704u;               /* kWht6Waves * 32 */
-constexpr uint32_t kWht6MaxBlks   = 32u;                /* 32 * 22 = 704 waves (deadlock-safe) */
-constexpr long     kPairPayBytes  = (long)kWht6Waves * 96L * 4L;   /* 8448 B/pair (% 16 == 0) */
-constexpr long     kPairScBytes   = (long)kWht6GrpRow * 2L * 2L;   /* 352 B/pair (% 16 == 0) */
-constexpr long     kPairTotBytes  = kPairPayBytes + kPairScBytes;  /* 8800 B/pair (4400 B/row) */
+constexpr uint32_t kWht6MaxBlks   = 32u;                /* <= 32 blocks (deadlock-safe) */
+constexpr uint32_t kLatWht6MaxBlks = 32u;
 constexpr long     kNtSBytes      = 24L * 1024L * 1024L;
 
-constexpr int      kLatN            = 1536;
-constexpr int      kLatWht6GrpRow   = kLatN / kWht6Group;            /* 24 */
-constexpr int      kLatWht6Waves    = 6;                             /* 6 * 256 = 1536 */
-constexpr uint32_t kLatWht6Thr      = 192u;                          /* kLatWht6Waves * 32 */
-constexpr uint32_t kLatWht6MaxBlks  = 32u;                           /* 32 * 6 = 192 <= 384 waves */
-constexpr long     kLatPairPayBytes = (long)kLatWht6Waves * 96L * 4L;/* 2304 B/pair (% 16 == 0) */
-constexpr long     kLatPairScBytes  = (long)kLatWht6GrpRow * 2L * 2L;/* 96 B/pair (% 16 == 0) */
-constexpr long     kLatPairTotBytes = kLatPairPayBytes + kLatPairScBytes; /* 2400 B/pair */
+constexpr long w6n_pair_pay_bytes(int n) { return (long)(n / 256) * 96L * 4L; }
+constexpr long w6n_pair_sc_bytes(int n)  { return (long)(n / kWht6Group) * 2L * 2L; }
+constexpr long w6n_pair_tot_bytes(int n) { return w6n_pair_pay_bytes(n) + w6n_pair_sc_bytes(n); }
+
+static_assert((w6n_pair_pay_bytes(3072) % 16L) == 0L && (w6n_pair_sc_bytes(3072) % 16L) == 0L,
+              "n=3072 WHT6 pair layout must be 16B aligned");
+static_assert((w6n_pair_pay_bytes(5632) % 16L) == 0L && (w6n_pair_sc_bytes(5632) % 16L) == 0L,
+              "n=5632 WHT6 pair layout must be 16B aligned");
+static_assert((w6n_pair_pay_bytes(768) % 16L) == 0L && (w6n_pair_sc_bytes(768) % 16L) == 0L,
+              "n_lat=768 WHT6 pair layout must be 16B aligned");
+static_assert((w6n_pair_pay_bytes(1536) % 16L) == 0L && (w6n_pair_sc_bytes(1536) % 16L) == 0L,
+              "n_lat=1536 WHT6 pair layout must be 16B aligned");
 
 #ifndef RAD_LINK_ENDED
 #define RAD_LINK_ENDED 1
@@ -73,6 +71,14 @@ constexpr long     kLatPairTotBytes = kLatPairPayBytes + kLatPairScBytes; /* 240
 static long w6n_link_gate(const RadArgs* a) {
     long long g = 0;
     return rad_args_geti(a, "link_gate", &g) ? (long)g : 0L;
+}
+
+static bool w6n_chain_unbounded() {
+    static const bool on = []() {
+        const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
 }
 
 static uint32_t w6n_overlap_blocks() {
@@ -126,16 +132,16 @@ __device__ __forceinline__ void w6n_store_u4(void* p, r4d_u32x4 v, int nt) {
     if (nt) __builtin_nontemporal_store(v, reinterpret_cast<r4d_u32x4*>(p));
     else    *reinterpret_cast<r4d_u32x4*>(p) = v;
 }
-__device__ __forceinline__ uint4 w6n_fold2_bf16(uint4 a, uint4 b) {
-    const uint32_t wa[4] = { a.x, a.y, a.z, a.w };
-    const uint32_t wb[4] = { b.x, b.y, b.z, b.w };
-    uint32_t o[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        o[q] = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(wa[q]) + bf16w_lo(wb[q])),
-                            bf16_hi_rne_nan(bf16w_hi(wa[q]) + bf16w_hi(wb[q])));
-    }
-    return make_uint4(o[0], o[1], o[2], o[3]);
+__device__ __forceinline__ void w6n_fold2_bf16_s(
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3, uint4 b) {
+    a0 = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(a0) + bf16w_lo(b.x)),
+                      bf16_hi_rne_nan(bf16w_hi(a0) + bf16w_hi(b.x)));
+    a1 = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(a1) + bf16w_lo(b.y)),
+                      bf16_hi_rne_nan(bf16w_hi(a1) + bf16w_hi(b.y)));
+    a2 = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(a2) + bf16w_lo(b.z)),
+                      bf16_hi_rne_nan(bf16w_hi(a2) + bf16w_hi(b.z)));
+    a3 = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(a3) + bf16w_lo(b.w)),
+                      bf16_hi_rne_nan(bf16w_hi(a3) + bf16w_hi(b.w)));
 }
 __device__ __forceinline__ float w6n_wave_sum_f(float v) {
     v = r4d_dpp_xor_add<0x161>(v);
@@ -222,116 +228,7 @@ __device__ __forceinline__ void w6n_row_slice(uint32_t C, int world, int r,
     rn = base + ((uint32_t)r < rem ? 1u : 0u);
 }
 
-/* Orthonormal 64-wide WHT over 8 lanes x 8 elems/lane (no FMA contraction). */
-template <int M>
-__device__ __forceinline__ void w6n_xstage(float (&v)[kWht6Epl], int lig) {
-#pragma clang fp contract(off)
-    const unsigned int sm = (lig & M) ? 0x80000000u : 0u;
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) {
-        const float o = r4d_xor_lane<M>(v[i]);
-        v[i] = __int_as_float(__float_as_int(v[i]) ^ sm) + o;
-    }
-}
-__device__ __forceinline__ void w6n_wht64(float (&v)[kWht6Epl], int lig) {
-#pragma clang fp contract(off)
-#pragma unroll
-    for (int h = 1; h < kWht6Epl; h <<= 1) {
-#pragma unroll
-        for (int i = 0; i < kWht6Epl; ++i) {
-            if ((i & h) == 0) {
-                const float x = v[i], y = v[i ^ h];
-                v[i]     = x + y;
-                v[i ^ h] = x - y;
-            }
-        }
-    }
-    w6n_xstage<1>(v, lig);
-    w6n_xstage<2>(v, lig);
-    w6n_xstage<4>(v, lig);
-    const float nrm = rsqrtf((float)kWht6Group);
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) v[i] *= nrm;
-}
-
-__device__ __forceinline__ uint16_t w6n_quant_wht_row(
-    const float (&v)[kWht6Epl], bool write_sc, int g, int lig, int t_slot,
-    uint16_t* sc_out, uint32_t (&acc)[3]) {
-    float a = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) a = fmaxf(a, fabsf(v[i]));
-    a = fmaxf(a, r4d_xor_lane<1>(a));
-    a = fmaxf(a, r4d_xor_lane<2>(a));
-    a = fmaxf(a, r4d_xor_lane<4>(a));
-    constexpr int qmin = -(1 << (kWht6Bits - 1));
-    constexpr int qmax = (1 << (kWht6Bits - 1)) - 1;
-    float sc = (a > 0.0f) ? w6n_bf16_round_scale(a * (1.0f / (float)qmax)) : 1.0f;
-    if (!(sc > 0.0f)) sc = 1.0f;
-    const uint16_t sc16 = (uint16_t)(__float_as_uint(sc) >> 16);
-    if (write_sc && lig == 0) sc_out[g] = sc16;
-    const float inv = 1.0f / sc;
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) {
-        const int q = min(max((int)rintf(v[i] * inv), qmin), qmax) - qmin;
-        const unsigned int sym = (unsigned int)q;
-        const int bit = (t_slot * kWht6Epl + i) * kWht6Bits;
-        const int wi  = bit >> 5;
-        const int bo  = bit & 31;
-        acc[wi] |= sym << bo;
-        if (bo + kWht6Bits > 32) acc[wi + 1] |= sym >> (32 - bo);
-    }
-    return sc16;
-}
-
-__device__ __forceinline__ void w6n_quant_pack_bf16_row(
-    const uint4 u_word, bool live_row, int g, int lig, int t_slot,
-    uint16_t* sc_out, uint32_t (&acc)[3]) {
-    const uint32_t wa[4] = { u_word.x, u_word.y, u_word.z, u_word.w };
-    float v[kWht6Epl];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        v[2 * q]     = w6n_bf_f32((uint16_t)wa[q]);
-        v[2 * q + 1] = w6n_bf_f32((uint16_t)(wa[q] >> 16));
-    }
-    w6n_wht64(v, lig);
-    (void)w6n_quant_wht_row(v, live_row, g, lig, t_slot, sc_out, acc);
-}
-
-__device__ __forceinline__ void w6n_unpack_accum(
-    const uint32_t (&pac)[3], float psc, int t_slot, float (&acc)[kWht6Epl]) {
-#pragma clang fp contract(off)
-    constexpr int qmin = -(1 << (kWht6Bits - 1));
-    constexpr unsigned int kMask = (1u << kWht6Bits) - 1u;
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) {
-        const int bit = (t_slot * kWht6Epl + i) * kWht6Bits;
-        const int wi  = bit >> 5;
-        const int bo  = bit & 31;
-        unsigned int ps = pac[wi] >> bo;
-        if (bo + kWht6Bits > 32) ps |= pac[wi + 1] << (32 - bo);
-        acc[i] += (float)((int)(ps & kMask) + qmin) * psc;
-    }
-}
-
-__device__ __forceinline__ void w6n_unpack_inv_bf16(
-    const uint32_t (&pac)[3], float psc, int lig, int t_slot, float (&v)[kWht6Epl]) {
-#pragma clang fp contract(off)
-    constexpr int qmin = -(1 << (kWht6Bits - 1));
-    constexpr unsigned int kMask = (1u << kWht6Bits) - 1u;
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) {
-        const int bit = (t_slot * kWht6Epl + i) * kWht6Bits;
-        const int wi  = bit >> 5;
-        const int bo  = bit & 31;
-        unsigned int ps = pac[wi] >> bo;
-        if (bo + kWht6Bits > 32) ps |= pac[wi + 1] << (32 - bo);
-        v[i] = (float)((int)(ps & kMask) + qmin) * psc;
-    }
-    w6n_wht64(v, lig);
-#pragma unroll
-    for (int i = 0; i < kWht6Epl; ++i) v[i] = w6n_rnd_bf16(v[i]);
-}
-
+/* Scalarized orthonormal 64-wide WHT over 8 lanes x 8 elems/lane (no FMA contraction). */
 template <int M>
 __device__ __forceinline__ void w6n_xstage_s(
     float& v0, float& v1, float& v2, float& v3,
@@ -597,36 +494,43 @@ __device__ __forceinline__ void w6n_add_u2_if_post(
     }
 }
 
+template <int N_DIM>
 __device__ __forceinline__ void w6n_push_shard(
     const uint16_t* u, const uint16_t* u2, long u_ld, long u2_ld, int reduce_u2,
     uint32_t row_base, uint32_t dn, uint32_t rp0, uint32_t rp1,
     int wave, int lane, int lig, int gw, uint32_t c0,
     uint32_t* dst_pay, uint16_t* dst_sc) {
-    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    constexpr int kGrpRow = N_DIM / kWht6Group;
+    constexpr int kWaves  = N_DIM / 256;
     for (uint32_t rp = rp0; rp < rp1; ++rp) {
         const uint32_t lr0 = rp * 2u;
         const uint32_t lr1 = lr0 + 1u;
         const bool has1 = (lr1 < dn);
-        uint32_t acc[3] = { 0u, 0u, 0u };
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u;
 
-        uint4 uv0 = *(const uint4*)(u + (long)(row_base + lr0) * u_ld + c0);
+        const uint4 uv0 = *(const uint4*)(u + (long)(row_base + lr0) * u_ld + c0);
+        uint32_t u0_0 = uv0.x, u0_1 = uv0.y, u0_2 = uv0.z, u0_3 = uv0.w;
         if (u2 && reduce_u2)
-            uv0 = w6n_fold2_bf16(uv0, *(const uint4*)(u2 + (long)(row_base + lr0) * u2_ld + c0));
-        const int g0 = (int)(lr0 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
-        w6n_quant_pack_bf16_row(uv0, true, g0, lig, 0, dst_sc, acc);
+            w6n_fold2_bf16_s(u0_0, u0_1, u0_2, u0_3,
+                             *(const uint4*)(u2 + (long)(row_base + lr0) * u2_ld + c0));
+        const int g0 = (int)(lr0 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+        w6n_quant_pack_bf16_row_s<0>(u0_0, u0_1, u0_2, u0_3, true, g0, lig, dst_sc, a0, a1, a2);
 
-        uint4 uv1 = z4;
+        uint32_t u1_0 = 0u, u1_1 = 0u, u1_2 = 0u, u1_3 = 0u;
         if (has1) {
-            uv1 = *(const uint4*)(u + (long)(row_base + lr1) * u_ld + c0);
+            const uint4 uv1 = *(const uint4*)(u + (long)(row_base + lr1) * u_ld + c0);
+            u1_0 = uv1.x; u1_1 = uv1.y; u1_2 = uv1.z; u1_3 = uv1.w;
             if (u2 && reduce_u2)
-                uv1 = w6n_fold2_bf16(uv1, *(const uint4*)(u2 + (long)(row_base + lr1) * u2_ld + c0));
+                w6n_fold2_bf16_s(u1_0, u1_1, u1_2, u1_3,
+                                 *(const uint4*)(u2 + (long)(row_base + lr1) * u2_ld + c0));
         }
-        const int g1 = has1 ? (int)(lr1 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
-        w6n_quant_pack_bf16_row(uv1, has1, g1, lig, 1, dst_sc, acc);
+        const int g1 = has1 ? (int)(lr1 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
+        w6n_quant_pack_bf16_row_s<1>(u1_0, u1_1, u1_2, u1_3, has1, g1, lig, dst_sc, a0, a1, a2);
 
-        const long pbase = ((long)rp * kWht6Waves + wave) * 96L + lane;
-#pragma unroll
-        for (int wi = 0; wi < 3; ++wi) dst_pay[pbase + (long)wi * 32L] = acc[wi];
+        const long pbase = ((long)rp * kWaves + wave) * 96L + lane;
+        dst_pay[pbase + 0L]  = a0;
+        dst_pay[pbase + 32L] = a1;
+        dst_pay[pbase + 64L] = a2;
     }
 }
 
@@ -675,20 +579,29 @@ struct W6NrankKargs {
     unsigned int    nbw;
     int             rank;
 };
+static_assert(sizeof(W6NrankKargs) == 288 && (sizeof(W6NrankKargs) % 8) == 0,
+              "W6NrankKargs tail padding must be explicit");
 static_assert(sizeof(W6NrankKargs) < 992, "W6NrankKargs exceeds RAD_CHAIN_KARG_OFF");
 
-/* Shared 2-shot WHT6 kernel for 1-port / 2-port read or final readout (READOUT=true). */
-template <int WS, int PORTS, int SUB, int FIXED_NS, bool READOUT>
-__global__ __launch_bounds__(kWht6Thr)
+/* Shared 2-shot WHT6 kernel for 1-port / 2-port read or final readout (READOUT=true),
+ * parameterized over N_DIM in {3072, 5632} and WS in {4, 8}. */
+template <int N_DIM, int WS, int PORTS, int SUB, int FIXED_NS, bool READOUT>
+__global__ __launch_bounds__((N_DIM / 256) * 32)
 void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
+    static_assert(N_DIM == 3072 || N_DIM == 5632, "N_DIM must be 3072 or 5632");
+    constexpr int  kGrpRow  = N_DIM / kWht6Group;
+    constexpr int  kWaves   = N_DIM / 256;
+    constexpr long kPairPay = w6n_pair_pay_bytes(N_DIM);
+    constexpr long kPairSc  = w6n_pair_sc_bytes(N_DIM);
+
     w6n_link_wake<WS>(a0.ptab);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gword;
     __shared__ float s_beta[kMaxStreams], s_gamma[kMaxStreams];
     __shared__ float s_f1[kMaxStreams], s_f2[kMaxStreams];
-    __shared__ float s_ss1[2][kWht6Waves];
-    __shared__ float s_ss2[2][kWht6Waves];
+    __shared__ float s_ss1[2][kWaves];
+    __shared__ float s_ss2[2][kWaves];
 
     const uint32_t bk   = blockIdx.x;
     const uint32_t nb   = gridDim.x;
@@ -710,11 +623,10 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
     }
 
     uint32_t par = 0u;
-    auto process_row = [&](uint32_t row, const float (&uv_in)[kWht6Epl]) {
+    auto process_row = [&](uint32_t row, float u0, float u1, float u2, float u3,
+                           float u4, float u5, float u6, float u7) {
         const W6NrankKargs* const kr = w6n_karg_reload<W6NrankKargs>();
-        float uv[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) uv[j] = uv_in[j];
+        float uv[8] = { u0, u1, u2, u3, u4, u5, u6, u7 };
         w6n_add_u2_if_post(uv, kr->u2, row, c0, (long)kr->u2_ld, kr->reduce_u2);
 
         uint16_t* const srow = kr->S + (long)row * (long)kr->s_ld;
@@ -723,7 +635,7 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
         float a2[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 
         auto step_stream = [&](int s) {
-            uint16_t* const sp = srow + (long)s * kN + c0;
+            uint16_t* const sp = srow + (long)s * N_DIM + c0;
             const r4d_u32x4 sw = w6n_load_u4(sp, use_nt);
             const float gm = s_gamma[s], bt = s_beta[s], f1 = s_f1[s];
             const float f2 = (!READOUT && PORTS == 2) ? s_f2[s] : 0.0f;
@@ -777,14 +689,14 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
         const W6NrankKargs* const ke = w6n_karg_reload<W6NrankKargs>();
         float t1 = 0.0f, t2 = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWht6Waves; ++w) {
+        for (int w = 0; w < kWaves; ++w) {
             t1 += s_ss1[par][w];
             if constexpr (!READOUT && PORTS == 2) t2 += s_ss2[par][w];
         }
         const float4 g1_0 = *(const float4*)(ke->w1_g + c0);
         const float4 g1_1 = *(const float4*)(ke->w1_g + c0 + 4u);
         if constexpr (READOUT) {
-            const float rs = rsqrtf(t1 * (1.0f / (float)kN) + ke->eps);
+            const float rs = rsqrtf(t1 * (1.0f / (float)N_DIM) + ke->eps);
             const float gw_v[8] = { g1_0.x, g1_0.y, g1_0.z, g1_0.w, g1_1.x, g1_1.y, g1_1.z, g1_1.w };
             uint16_t ob[8];
 #pragma unroll
@@ -795,13 +707,13 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                 (uint32_t)ob[4] | ((uint32_t)ob[5] << 16),
                 (uint32_t)ob[6] | ((uint32_t)ob[7] << 16));
         } else {
-            const float rs1 = rsqrtf(t1 * (1.0f / (float)kN) + ke->eps);
+            const float rs1 = rsqrtf(t1 * (1.0f / (float)N_DIM) + ke->eps);
             w6n_emit_port_g<SUB>(rd1, rs1, g1_0, g1_1, ke->q8_1, ke->s8_1, ke->x_1, row, tid, wave, lane,
                                  (long)ke->q1_ld, (long)ke->sc1_ld, (long)ke->x1_ld);
             if constexpr (PORTS == 2) {
                 const float4 g2_0 = *(const float4*)(ke->w2_g + c0);
                 const float4 g2_1 = *(const float4*)(ke->w2_g + c0 + 4u);
-                const float rs2 = rsqrtf(t2 * (1.0f / (float)kN) + ke->eps);
+                const float rs2 = rsqrtf(t2 * (1.0f / (float)N_DIM) + ke->eps);
                 w6n_emit_port_g<SUB>(rd2, rs2, g2_0, g2_1, ke->q8_2, ke->s8_2, ke->x_2, row, tid, wave, lane,
                                      (long)ke->q2_ld, (long)ke->sc2_ld, (long)ke->x2_ld);
             }
@@ -816,8 +728,8 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
         const uint32_t C       = min(chunk_step, M_tot - c_base);
         const uint32_t max_dn  = (C + (uint32_t)WS - 1u) / (uint32_t)WS;
         const uint32_t s_pairs = (max_dn + 1u) >> 1;
-        const long p1_sc_off   = (long)s_pairs * kPairPayBytes;
-        const long p2_off      = p1_sc_off + (long)s_pairs * kPairScBytes;
+        const long p1_sc_off   = (long)s_pairs * kPairPay;
+        const long p2_off      = p1_sc_off + (long)s_pairs * kPairSc;
         const long p2_sc_off   = p2_off + p1_sc_off;
 
         w6n_seq_take2(kp1->seq_ctrs, kp1->nbw, s_seq, s_slot);
@@ -834,11 +746,11 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
         const uint32_t my_rp0 = (uint32_t)(((uint64_t)bk * my_np) / nb);
         const uint32_t my_rp1 = (uint32_t)(((uint64_t)(bk + 1u) * my_np) / nb);
         if (my_rp0 < my_rp1) {
-            w6n_push_shard(kp1->u, kp1->u2, (long)kp1->u_ld, (long)kp1->u2_ld, kp1->reduce_u2,
-                           c_base + my_r0, my_dn, my_rp0, my_rp1,
-                           wave, lane, lig, gw, c0,
-                           reinterpret_cast<uint32_t*>(loc_base),
-                           reinterpret_cast<uint16_t*>(loc_base + p1_sc_off));
+            w6n_push_shard<N_DIM>(kp1->u, kp1->u2, (long)kp1->u_ld, (long)kp1->u2_ld, kp1->reduce_u2,
+                                  c_base + my_r0, my_dn, my_rp0, my_rp1,
+                                  wave, lane, lig, gw, c0,
+                                  reinterpret_cast<uint32_t*>(loc_base),
+                                  reinterpret_cast<uint16_t*>(loc_base + p1_sc_off));
         }
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
@@ -850,11 +762,11 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
             const uint32_t d_rp1 = (uint32_t)(((uint64_t)(bk + 1u) * d_np) / nb);
             if (d_rp0 < d_rp1) {
                 char* const dst_base = reinterpret_cast<char*>(kp1->ptab->scratch[p]) + peer_byte_off;
-                w6n_push_shard(kp1->u, kp1->u2, (long)kp1->u_ld, (long)kp1->u2_ld, kp1->reduce_u2,
-                               c_base + d_r0, d_dn, d_rp0, d_rp1,
-                               wave, lane, lig, gw, c0,
-                               reinterpret_cast<uint32_t*>(dst_base),
-                               reinterpret_cast<uint16_t*>(dst_base + p1_sc_off));
+                w6n_push_shard<N_DIM>(kp1->u, kp1->u2, (long)kp1->u_ld, (long)kp1->u2_ld, kp1->reduce_u2,
+                                      c_base + d_r0, d_dn, d_rp0, d_rp1,
+                                      wave, lane, lig, gw, c0,
+                                      reinterpret_cast<uint32_t*>(dst_base),
+                                      reinterpret_cast<uint16_t*>(dst_base + p1_sc_off));
             }
         }
 
@@ -872,40 +784,49 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
             const uint32_t lr0 = rp * 2u;
             const uint32_t lr1 = lr0 + 1u;
             const bool has1 = (lr1 < my_dn);
-            const long pbase = ((long)rp * kWht6Waves + wave) * 96L + lane;
-            const int g0 = (int)(lr0 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
-            const int g1 = has1 ? (int)(lr1 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
+            const long pbase = ((long)rp * kWaves + wave) * 96L + lane;
+            const int g0 = (int)(lr0 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+            const int g1 = has1 ? (int)(lr1 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
 
-            float acc0[kWht6Epl] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
-            float acc1[kWht6Epl] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+            float a0_0 = 0.f, a0_1 = 0.f, a0_2 = 0.f, a0_3 = 0.f;
+            float a0_4 = 0.f, a0_5 = 0.f, a0_6 = 0.f, a0_7 = 0.f;
+            float a1_0 = 0.f, a1_1 = 0.f, a1_2 = 0.f, a1_3 = 0.f;
+            float a1_4 = 0.f, a1_5 = 0.f, a1_6 = 0.f, a1_7 = 0.f;
 #pragma unroll 1
             for (int r = 0; r < WS; ++r) {
                 const char* const sbase = (r == kp2->rank) ? lb2 : (msb2 + (size_t)r * sb2);
                 const uint32_t* const spay = reinterpret_cast<const uint32_t*>(sbase);
                 const uint16_t* const ssc  = reinterpret_cast<const uint16_t*>(sbase + p1_sc_off);
-                uint32_t pk[3];
-#pragma unroll
-                for (int wi = 0; wi < 3; ++wi) pk[wi] = spay[pbase + (long)wi * 32L];
-                const float sc0 = __uint_as_float((uint32_t)ssc[g0] << 16);
-                w6n_unpack_accum(pk, sc0, 0, acc0);
+                const uint32_t pk0 = spay[pbase + 0L];
+                const uint32_t pk1 = spay[pbase + 32L];
+                const uint32_t pk2 = spay[pbase + 64L];
+                w6n_unpack_accum_s<0>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g0] << 16),
+                                      a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7);
                 if (has1) {
-                    const float sc1 = __uint_as_float((uint32_t)ssc[g1] << 16);
-                    w6n_unpack_accum(pk, sc1, 1, acc1);
+                    w6n_unpack_accum_s<1>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g1] << 16),
+                                          a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7);
                 }
             }
 
-            uint32_t p2_acc[3] = { 0u, 0u, 0u };
-            uint16_t sc16_0 = 0u, sc16_1 = 0u;
-            sc16_0 = w6n_quant_wht_row(acc0, false, g0, lig, 0, nullptr, p2_acc);
-            if (has1) sc16_1 = w6n_quant_wht_row(acc1, false, g1, lig, 1, nullptr, p2_acc);
+            uint32_t p2_0 = 0u, p2_1 = 0u, p2_2 = 0u;
+            const uint16_t sc16_0 = w6n_quant_wht_row_s<0>(
+                a0_0, a0_1, a0_2, a0_3, a0_4, a0_5, a0_6, a0_7,
+                false, g0, lig, nullptr, p2_0, p2_1, p2_2);
+            uint16_t sc16_1 = 0u;
+            if (has1) {
+                sc16_1 = w6n_quant_wht_row_s<1>(
+                    a1_0, a1_1, a1_2, a1_3, a1_4, a1_5, a1_6, a1_7,
+                    false, g1, lig, nullptr, p2_0, p2_1, p2_2);
+            }
 
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p) {
                 char* const dst_base = reinterpret_cast<char*>(kp2->ptab->scratch[p]) + pbo2;
                 uint32_t* const dpay = reinterpret_cast<uint32_t*>(dst_base + p2_off);
                 uint16_t* const dsc  = reinterpret_cast<uint16_t*>(dst_base + p2_sc_off);
-#pragma unroll
-                for (int wi = 0; wi < 3; ++wi) dpay[pbase + (long)wi * 32L] = p2_acc[wi];
+                dpay[pbase + 0L]  = p2_0;
+                dpay[pbase + 32L] = p2_1;
+                dpay[pbase + 64L] = p2_2;
                 if (lig == 0) {
                     dsc[g0] = sc16_0;
                     if (has1) dsc[g1] = sc16_1;
@@ -913,13 +834,14 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
             }
 
             /* Overlap own rows' inverse WHT64 + wres_write + read with Phase-2 PCIe drain. */
-            float uv0[kWht6Epl];
-            w6n_unpack_inv_bf16(p2_acc, __uint_as_float((uint32_t)sc16_0 << 16), lig, 0, uv0);
-            process_row(c_base + my_r0 + lr0, uv0);
+            float u0, u1, u2, u3, u4, u5, u6, u7;
+            w6n_unpack_inv_bf16_s<0>(p2_0, p2_1, p2_2, __uint_as_float((uint32_t)sc16_0 << 16),
+                                     lig, u0, u1, u2, u3, u4, u5, u6, u7);
+            process_row(c_base + my_r0 + lr0, u0, u1, u2, u3, u4, u5, u6, u7);
             if (has1) {
-                float uv1[kWht6Epl];
-                w6n_unpack_inv_bf16(p2_acc, __uint_as_float((uint32_t)sc16_1 << 16), lig, 1, uv1);
-                process_row(c_base + my_r0 + lr1, uv1);
+                w6n_unpack_inv_bf16_s<1>(p2_0, p2_1, p2_2, __uint_as_float((uint32_t)sc16_1 << 16),
+                                         lig, u0, u1, u2, u3, u4, u5, u6, u7);
+                process_row(c_base + my_r0 + lr1, u0, u1, u2, u3, u4, u5, u6, u7);
             }
         }
 
@@ -946,19 +868,20 @@ void ar_nrank_wres_write_read_wht6_kernel(W6NrankKargs a0) {
                 const uint32_t lr0 = rp * 2u;
                 const uint32_t lr1 = lr0 + 1u;
                 const bool has1 = (lr1 < o_dn);
-                const long pbase = ((long)rp * kWht6Waves + wave) * 96L + lane;
-                uint32_t pk[3];
-#pragma unroll
-                for (int wi = 0; wi < 3; ++wi) pk[wi] = spay[pbase + (long)wi * 32L];
-                const int g0 = (int)(lr0 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
-                float uv0[kWht6Epl];
-                w6n_unpack_inv_bf16(pk, __uint_as_float((uint32_t)ssc[g0] << 16), lig, 0, uv0);
-                process_row(c_base + o_r0 + lr0, uv0);
+                const long pbase = ((long)rp * kWaves + wave) * 96L + lane;
+                const uint32_t pk0 = spay[pbase + 0L];
+                const uint32_t pk1 = spay[pbase + 32L];
+                const uint32_t pk2 = spay[pbase + 64L];
+                const int g0 = (int)(lr0 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+                float u0, u1, u2, u3, u4, u5, u6, u7;
+                w6n_unpack_inv_bf16_s<0>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g0] << 16),
+                                         lig, u0, u1, u2, u3, u4, u5, u6, u7);
+                process_row(c_base + o_r0 + lr0, u0, u1, u2, u3, u4, u5, u6, u7);
                 if (has1) {
-                    const int g1 = (int)(lr1 * (uint32_t)kWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
-                    float uv1[kWht6Epl];
-                    w6n_unpack_inv_bf16(pk, __uint_as_float((uint32_t)ssc[g1] << 16), lig, 1, uv1);
-                    process_row(c_base + o_r0 + lr1, uv1);
+                    const int g1 = (int)(lr1 * (uint32_t)kGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+                    w6n_unpack_inv_bf16_s<1>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g1] << 16),
+                                             lig, u0, u1, u2, u3, u4, u5, u6, u7);
+                    process_row(c_base + o_r0 + lr1, u0, u1, u2, u3, u4, u5, u6, u7);
                 }
             }
         }
@@ -1020,10 +943,12 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
     const int red_u2 = (int)(r4d_geti_or(a, "reduce_u2", 0) != 0);
 
-    if (M < 1 || M > 65535 || n != kN || ns < 1 || ns > kMaxStreams || (grp != 128 && grp != 256))
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams ||
+        (grp != 128 && grp != 256))
         return R4D_NO(RAD_E_SHAPE);
-    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * kPairTotBytes),
-                                            h.loc_slot_bytes / kPairTotBytes);
+    const long pair_tot = w6n_pair_tot_bytes((int)n);
+    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * pair_tot),
+                                            h.loc_slot_bytes / pair_tot);
     if (max_s_pairs < 1L) return R4D_NO(RAD_E_STATE);
     const uint32_t max_chunk_rows = (uint32_t)(max_s_pairs * 2L * (long)h.world);
 
@@ -1075,7 +1000,7 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
         (ports == 2 && w6n_coef_ok(tr2, ns, &r2_bf16, &r2_st) != RAD_OK))
         return R4D_NO(RAD_E_SHAPE);
 
-    const int use_nt_s     = ((long)M * (long)ns * (long)kN * 2L >= kNtSBytes) ? 1 : 0;
+    const int use_nt_s     = ((long)M * (long)ns * n * 2L >= kNtSBytes) ? 1 : 0;
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
     uint32_t max_nb        = std::min<uint32_t>(kWht6MaxBlks, (uint32_t)h.max_blocks);
@@ -1090,44 +1015,51 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
 
-    const W6NrankKargs ka{
-        (const uint16_t*)tu->data, u2ptr, twl->data, trl->data, (uint16_t*)ts->data,
-        tr1->data, (const float*)tw1->data,
-        (ports == 2) ? tr2->data : nullptr,
-        (ports == 2) ? (const float*)tw2->data : nullptr,
-        (int8_t*)tq1->data, (float*)tc1->data, x1ptr,
-        (ports == 2) ? (int8_t*)tq2->data : nullptr,
-        (ports == 2) ? (float*)tc2->data : nullptr, x2ptr,
-        pt, (char*)h.my_scratch, (char*)h.loc_pack, h.my_flags, h.seq_ctrs,
-        lg_ptr, gc_ptr,
-        (uint32_t)M, ns, use_nt_s, max_chunk_rows,
-        (uint32_t)tu->stride[0], (uint32_t)u2_ld, (uint32_t)ts->stride[0],
-        (uint32_t)tq1->stride[0], (uint32_t)tc1->stride[0], (uint32_t)x1_ld,
-        (ports == 2) ? (uint32_t)tq2->stride[0] : 0u,
-        (ports == 2) ? (uint32_t)tc2->stride[0] : 0u, (uint32_t)x2_ld,
-        w_bf16, r_bf16, r1_bf16, r2_bf16,
-        (uint32_t)w_st, (uint32_t)r_st, (uint32_t)r1_st, (uint32_t)r2_st,
-        mf, eps, red_u2,
-        (uint32_t)h.slot_bytes, (uint32_t)h.loc_slot_bytes, cap_nbw, h.rank
-    };
+    W6NrankKargs ka{};
+    std::memset(&ka, 0, sizeof(ka));
+    ka.u = (const uint16_t*)tu->data; ka.u2 = u2ptr; ka.wl = twl->data; ka.rl = trl->data;
+    ka.S = (uint16_t*)ts->data; ka.r1_l = tr1->data; ka.w1_g = (const float*)tw1->data;
+    ka.r2_l = (ports == 2) ? tr2->data : nullptr;
+    ka.w2_g = (ports == 2) ? (const float*)tw2->data : nullptr;
+    ka.q8_1 = (int8_t*)tq1->data; ka.s8_1 = (float*)tc1->data; ka.x_1 = x1ptr;
+    ka.q8_2 = (ports == 2) ? (int8_t*)tq2->data : nullptr;
+    ka.s8_2 = (ports == 2) ? (float*)tc2->data : nullptr; ka.x_2 = x2ptr;
+    ka.ptab = pt; ka.my_scratch = (char*)h.my_scratch; ka.loc_pack = (char*)h.loc_pack;
+    ka.my_flags = h.my_flags; ka.seq_ctrs = h.seq_ctrs;
+    ka.link_gate = lg_ptr; ka.gate_ctr = gc_ptr;
+    ka.M = (uint32_t)M; ka.ns = ns; ka.use_nt_s = use_nt_s; ka.max_chunk_rows = max_chunk_rows;
+    ka.u_ld = (uint32_t)tu->stride[0]; ka.u2_ld = (uint32_t)u2_ld; ka.s_ld = (uint32_t)ts->stride[0];
+    ka.q1_ld = (uint32_t)tq1->stride[0]; ka.sc1_ld = (uint32_t)tc1->stride[0]; ka.x1_ld = (uint32_t)x1_ld;
+    ka.q2_ld = (ports == 2) ? (uint32_t)tq2->stride[0] : 0u;
+    ka.sc2_ld = (ports == 2) ? (uint32_t)tc2->stride[0] : 0u; ka.x2_ld = (uint32_t)x2_ld;
+    ka.w_bf16 = w_bf16; ka.r_bf16 = r_bf16; ka.r1_bf16 = r1_bf16; ka.r2_bf16 = r2_bf16;
+    ka.w_st = (uint32_t)w_st; ka.r_st = (uint32_t)r_st; ka.r1_st = (uint32_t)r1_st; ka.r2_st = (uint32_t)r2_st;
+    ka.mf = mf; ka.eps = eps; ka.reduce_u2 = red_u2;
+    ka.slot_bytes = (uint32_t)h.slot_bytes; ka.loc_slot_bytes = (uint32_t)h.loc_slot_bytes;
+    ka.nbw = cap_nbw; ka.rank = h.rank;
 
     int rc = RAD_OK;
-#define W6N_EMIT(WS_, P_, SUB_, FNS_) \
-    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<WS_, P_, SUB_, FNS_, false>), \
-                  dim3(nblk), dim3(kWht6Thr), 0, ka)
+#define W6N_EMIT(ND_, WS_, P_, SUB_, FNS_) \
+    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, P_, SUB_, FNS_, false>), \
+                  dim3(nblk), dim3((uint32_t)((ND_) / 256 * 32)), 0, ka)
 
-#define W6N_DISPATCH(WS_) do { \
+#define W6N_DISPATCH(ND_, WS_) do { \
     if (ns == 3) { \
-        if (ports == 2) { if (grp == 256) W6N_EMIT(WS_, 2, 2, 3); else W6N_EMIT(WS_, 2, 1, 3); } \
-        else            { if (grp == 256) W6N_EMIT(WS_, 1, 2, 3); else W6N_EMIT(WS_, 1, 1, 3); } \
+        if (ports == 2) { if (grp == 256) W6N_EMIT(ND_, WS_, 2, 2, 3); else W6N_EMIT(ND_, WS_, 2, 1, 3); } \
+        else            { if (grp == 256) W6N_EMIT(ND_, WS_, 1, 2, 3); else W6N_EMIT(ND_, WS_, 1, 1, 3); } \
     } else { \
-        if (ports == 2) { if (grp == 256) W6N_EMIT(WS_, 2, 2, 0); else W6N_EMIT(WS_, 2, 1, 0); } \
-        else            { if (grp == 256) W6N_EMIT(WS_, 1, 2, 0); else W6N_EMIT(WS_, 1, 1, 0); } \
+        if (ports == 2) { if (grp == 256) W6N_EMIT(ND_, WS_, 2, 2, 0); else W6N_EMIT(ND_, WS_, 2, 1, 0); } \
+        else            { if (grp == 256) W6N_EMIT(ND_, WS_, 1, 2, 0); else W6N_EMIT(ND_, WS_, 1, 1, 0); } \
     } \
 } while (0)
 
-    if (h.world == 4) W6N_DISPATCH(4);
-    else              W6N_DISPATCH(8);
+    if (n == 3072) {
+        if (h.world == 4) W6N_DISPATCH(3072, 4);
+        else              W6N_DISPATCH(3072, 8);
+    } else {
+        if (h.world == 4) W6N_DISPATCH(5632, 4);
+        else              W6N_DISPATCH(5632, 8);
+    }
 #undef W6N_DISPATCH
 #undef W6N_EMIT
     if (rc != RAD_OK) return rc;
@@ -1173,9 +1105,11 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
     const float eps = (float)r4d_getf(a, "eps", 1e-5);
     const int red_u2 = (int)(r4d_geti_or(a, "reduce_u2", 0) != 0);
 
-    if (M < 1 || M > 65535 || n != kN || ns < 1 || ns > kMaxStreams) return R4D_NO(RAD_E_SHAPE);
-    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * kPairTotBytes),
-                                            h.loc_slot_bytes / kPairTotBytes);
+    if (M < 1 || M > 65535 || (n != 3072 && n != 5632) || ns < 1 || ns > kMaxStreams)
+        return R4D_NO(RAD_E_SHAPE);
+    const long pair_tot = w6n_pair_tot_bytes((int)n);
+    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * pair_tot),
+                                            h.loc_slot_bytes / pair_tot);
     if (max_s_pairs < 1L) return R4D_NO(RAD_E_STATE);
     const uint32_t max_chunk_rows = (uint32_t)(max_s_pairs * 2L * (long)h.world);
 
@@ -1206,7 +1140,7 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
         w6n_coef_ok(tro, ns, &ro_bf16, &ro_st) != RAD_OK)
         return R4D_NO(RAD_E_SHAPE);
 
-    const int use_nt_s     = ((long)M * (long)ns * (long)kN * 2L >= kNtSBytes) ? 1 : 0;
+    const int use_nt_s     = ((long)M * (long)ns * n * 2L >= kNtSBytes) ? 1 : 0;
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
     uint32_t max_nb        = std::min<uint32_t>(kWht6MaxBlks, (uint32_t)h.max_blocks);
@@ -1221,42 +1155,52 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
 
-    const W6NrankKargs ka{
-        (const uint16_t*)tu->data, u2ptr, twl->data, trl->data, (uint16_t*)ts->data,
-        tro->data, (const float*)two->data, nullptr, nullptr,
-        nullptr, nullptr, (uint16_t*)ty->data, nullptr, nullptr, nullptr,
-        pt, (char*)h.my_scratch, (char*)h.loc_pack, h.my_flags, h.seq_ctrs,
-        lg_ptr, gc_ptr,
-        (uint32_t)M, ns, use_nt_s, max_chunk_rows,
-        (uint32_t)tu->stride[0], (uint32_t)u2_ld, (uint32_t)ts->stride[0],
-        0u, 0u, (uint32_t)ty->stride[0], 0u, 0u, 0u,
-        w_bf16, r_bf16, ro_bf16, 0,
-        (uint32_t)w_st, (uint32_t)r_st, (uint32_t)ro_st, 1u,
-        mf, eps, red_u2,
-        (uint32_t)h.slot_bytes, (uint32_t)h.loc_slot_bytes, cap_nbw, h.rank
-    };
+    W6NrankKargs ka{};
+    std::memset(&ka, 0, sizeof(ka));
+    ka.u = (const uint16_t*)tu->data; ka.u2 = u2ptr; ka.wl = twl->data; ka.rl = trl->data;
+    ka.S = (uint16_t*)ts->data; ka.r1_l = tro->data; ka.w1_g = (const float*)two->data;
+    ka.x_1 = (uint16_t*)ty->data;
+    ka.ptab = pt; ka.my_scratch = (char*)h.my_scratch; ka.loc_pack = (char*)h.loc_pack;
+    ka.my_flags = h.my_flags; ka.seq_ctrs = h.seq_ctrs;
+    ka.link_gate = lg_ptr; ka.gate_ctr = gc_ptr;
+    ka.M = (uint32_t)M; ka.ns = ns; ka.use_nt_s = use_nt_s; ka.max_chunk_rows = max_chunk_rows;
+    ka.u_ld = (uint32_t)tu->stride[0]; ka.u2_ld = (uint32_t)u2_ld; ka.s_ld = (uint32_t)ts->stride[0];
+    ka.x1_ld = (uint32_t)ty->stride[0];
+    ka.w_bf16 = w_bf16; ka.r_bf16 = r_bf16; ka.r1_bf16 = ro_bf16;
+    ka.w_st = (uint32_t)w_st; ka.r_st = (uint32_t)r_st; ka.r1_st = (uint32_t)ro_st; ka.r2_st = 1u;
+    ka.mf = mf; ka.eps = eps; ka.reduce_u2 = red_u2;
+    ka.slot_bytes = (uint32_t)h.slot_bytes; ka.loc_slot_bytes = (uint32_t)h.loc_slot_bytes;
+    ka.nbw = cap_nbw; ka.rank = h.rank;
 
     int rc = RAD_OK;
-#define W6N_RO_EMIT(WS_, FNS_) \
-    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<WS_, 1, 2, FNS_, true>), \
-                  dim3(nblk), dim3(kWht6Thr), 0, ka)
+#define W6N_RO_EMIT(ND_, WS_, FNS_) \
+    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, 1, 2, FNS_, true>), \
+                  dim3(nblk), dim3((uint32_t)((ND_) / 256 * 32)), 0, ka)
 
-    if (h.world == 4) { if (ns == 3) W6N_RO_EMIT(4, 3); else W6N_RO_EMIT(4, 0); }
-    else              { if (ns == 3) W6N_RO_EMIT(8, 3); else W6N_RO_EMIT(8, 0); }
+    if (n == 3072) {
+        if (h.world == 4) { if (ns == 3) W6N_RO_EMIT(3072, 4, 3); else W6N_RO_EMIT(3072, 4, 0); }
+        else              { if (ns == 3) W6N_RO_EMIT(3072, 8, 3); else W6N_RO_EMIT(3072, 8, 0); }
+    } else {
+        if (h.world == 4) { if (ns == 3) W6N_RO_EMIT(5632, 4, 3); else W6N_RO_EMIT(5632, 4, 0); }
+        else              { if (ns == 3) W6N_RO_EMIT(5632, 8, 3); else W6N_RO_EMIT(5632, 8, 0); }
+    }
 #undef W6N_RO_EMIT
     if (rc != RAD_OK) return rc;
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
-/* =========================== TP4 WHT6 ar_rmsnorm_had_quant_i8g (wire=6, n=1536, group 128/256) */
+/* ======================== TP4/TP8 WHT6 ar_rmsnorm_had_quant_i8g (wire=6, n in {768, 1536}) */
 
 namespace {
 
+template <int N_LAT>
 __device__ __forceinline__ void w6n_lat_push_shard(
     const uint16_t* x, long x_ld,
     uint32_t row_base, uint32_t dn, uint32_t rp0, uint32_t rp1,
     int wave, int lane, int lig, int gw, uint32_t c0,
     uint32_t* dst_pay, uint16_t* dst_sc) {
+    constexpr int kLatGrpRow = N_LAT / kWht6Group;
+    constexpr int kLatWaves  = N_LAT / 256;
     for (uint32_t rp = rp0; rp < rp1; ++rp) {
         const uint32_t lr0 = rp * 2u;
         const uint32_t lr1 = lr0 + 1u;
@@ -1264,7 +1208,7 @@ __device__ __forceinline__ void w6n_lat_push_shard(
         uint32_t a0 = 0u, a1 = 0u, a2 = 0u;
 
         const uint4 uv0 = *(const uint4*)(x + (long)(row_base + lr0) * x_ld + c0);
-        const int g0 = (int)(lr0 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+        const int g0 = (int)(lr0 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
         w6n_quant_pack_bf16_row_s<0>(uv0.x, uv0.y, uv0.z, uv0.w, true, g0, lig, dst_sc, a0, a1, a2);
 
         uint32_t u1_0 = 0u, u1_1 = 0u, u1_2 = 0u, u1_3 = 0u;
@@ -1272,10 +1216,10 @@ __device__ __forceinline__ void w6n_lat_push_shard(
             const uint4 uv1 = *(const uint4*)(x + (long)(row_base + lr1) * x_ld + c0);
             u1_0 = uv1.x; u1_1 = uv1.y; u1_2 = uv1.z; u1_3 = uv1.w;
         }
-        const int g1 = has1 ? (int)(lr1 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
+        const int g1 = has1 ? (int)(lr1 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
         w6n_quant_pack_bf16_row_s<1>(u1_0, u1_1, u1_2, u1_3, has1, g1, lig, dst_sc, a0, a1, a2);
 
-        const long pbase = ((long)rp * kLatWht6Waves + wave) * 96L + lane;
+        const long pbase = ((long)rp * kLatWaves + wave) * 96L + lane;
         dst_pay[pbase + 0L]  = a0;
         dst_pay[pbase + 32L] = a1;
         dst_pay[pbase + 64L] = a2;
@@ -1303,18 +1247,22 @@ struct W6LatRmsKargs {
     uint32_t         slot_bytes, loc_slot_bytes;
     unsigned int     nbw;
     int              rank;
+    uint32_t         _pad;
 };
+static_assert(sizeof(W6LatRmsKargs) == 160 && (sizeof(W6LatRmsKargs) % 8) == 0,
+              "W6LatRmsKargs tail padding must be explicit");
 static_assert(sizeof(W6LatRmsKargs) < 992, "W6LatRmsKargs exceeds RAD_CHAIN_KARG_OFF");
 
 /* Scalarized row epilogue: write x, optional residual add, RMSNorm, FWHT128, and i8g emit
  * without stack-backed arrays (keeps .private_segment_fixed_size == 0). */
-template <bool WF32, int SUB>
+template <int N_LAT, bool WF32, int SUB>
 static __device__ __forceinline__ uint32_t w6n_process_lat_row(
     uint32_t row,
     float u0, float u1, float u2, float u3,
     float u4, float u5, float u6, float u7,
     uint32_t tid, int wave, int lane, uint32_t c0,
-    float (&s_ss)[2][kLatWht6Waves], uint32_t par) {
+    float (&s_ss)[2][N_LAT / 256], uint32_t par) {
+    constexpr int kLatWaves = N_LAT / 256;
     const W6LatRmsKargs* const kr = w6n_karg_reload<W6LatRmsKargs>();
     *(uint4*)(kr->x + (size_t)row * (size_t)kr->x_ld + c0) = make_uint4(
         (uint32_t)w6n_rne_bf16(u0) | ((uint32_t)w6n_rne_bf16(u1) << 16),
@@ -1358,8 +1306,8 @@ static __device__ __forceinline__ uint32_t w6n_process_lat_row(
     const W6LatRmsKargs* const ke = w6n_karg_reload<W6LatRmsKargs>();
     float tot = 0.0f;
 #pragma unroll
-    for (int w = 0; w < kLatWht6Waves; ++w) tot += s_ss[par][w];
-    const float rs = rsqrtf(tot * (1.0f / (float)kLatN) + ke->eps);
+    for (int w = 0; w < kLatWaves; ++w) tot += s_ss[par][w];
+    const float rs = rsqrtf(tot * (1.0f / (float)N_LAT) + ke->eps);
 
     float4 g0, g1;
     const float wadd = ke->wadd;
@@ -1385,15 +1333,21 @@ static __device__ __forceinline__ uint32_t w6n_process_lat_row(
     return par ^ 1u;
 }
 
-template <int WS, bool WF32, int SUB, class CH>
-__global__ __launch_bounds__(kLatWht6Thr)
+template <int N_LAT, int WS, bool WF32, int SUB, class CH>
+__global__ __launch_bounds__((N_LAT / 256) * 32)
 void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
+    static_assert(N_LAT == 768 || N_LAT == 1536, "N_LAT must be 768 or 1536");
+    constexpr int  kLatGrpRow  = N_LAT / kWht6Group;
+    constexpr int  kLatWaves   = N_LAT / 256;
+    constexpr long kLatPairPay = w6n_pair_pay_bytes(N_LAT);
+    constexpr long kLatPairSc  = w6n_pair_sc_bytes(N_LAT);
+
     if constexpr (CH::on) r4d_chain_wait();
     w6n_link_wake<WS>(a0.ptab);
 
     __shared__ unsigned int s_seq, s_slot;
     __shared__ long long    s_gword;
-    __shared__ float        s_ss[2][kLatWht6Waves];
+    __shared__ float        s_ss[2][kLatWaves];
 
     const uint32_t bk   = blockIdx.x;
     const uint32_t nb   = gridDim.x;
@@ -1413,8 +1367,8 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
         const uint32_t C       = min(chunk_step, M_tot - c_base);
         const uint32_t max_dn  = (C + (uint32_t)WS - 1u) / (uint32_t)WS;
         const uint32_t s_pairs = (max_dn + 1u) >> 1;
-        const long p1_sc_off   = (long)s_pairs * kLatPairPayBytes;
-        const long p2_off      = p1_sc_off + (long)s_pairs * kLatPairScBytes;
+        const long p1_sc_off   = (long)s_pairs * kLatPairPay;
+        const long p2_off      = p1_sc_off + (long)s_pairs * kLatPairSc;
         const long p2_sc_off   = p2_off + p1_sc_off;
 
         w6n_seq_take2(kp1->seq_ctrs, kp1->nbw, s_seq, s_slot);
@@ -1430,11 +1384,11 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
         const uint32_t my_rp0 = (uint32_t)(((uint64_t)bk * my_np) / nb);
         const uint32_t my_rp1 = (uint32_t)(((uint64_t)(bk + 1u) * my_np) / nb);
         if (my_rp0 < my_rp1) {
-            w6n_lat_push_shard(kp1->x, (long)kp1->x_ld,
-                               c_base + my_r0, my_dn, my_rp0, my_rp1,
-                               wave, lane, lig, gw, c0,
-                               reinterpret_cast<uint32_t*>(loc_base),
-                               reinterpret_cast<uint16_t*>(loc_base + p1_sc_off));
+            w6n_lat_push_shard<N_LAT>(kp1->x, (long)kp1->x_ld,
+                                      c_base + my_r0, my_dn, my_rp0, my_rp1,
+                                      wave, lane, lig, gw, c0,
+                                      reinterpret_cast<uint32_t*>(loc_base),
+                                      reinterpret_cast<uint16_t*>(loc_base + p1_sc_off));
         }
 #pragma unroll 1
         for (int p = 0; p < WS - 1; ++p) {
@@ -1446,11 +1400,11 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
             const uint32_t d_rp1 = (uint32_t)(((uint64_t)(bk + 1u) * d_np) / nb);
             if (d_rp0 < d_rp1) {
                 char* const dst_base = reinterpret_cast<char*>(kp1->ptab->scratch[p]) + peer_byte_off;
-                w6n_lat_push_shard(kp1->x, (long)kp1->x_ld,
-                                   c_base + d_r0, d_dn, d_rp0, d_rp1,
-                                   wave, lane, lig, gw, c0,
-                                   reinterpret_cast<uint32_t*>(dst_base),
-                                   reinterpret_cast<uint16_t*>(dst_base + p1_sc_off));
+                w6n_lat_push_shard<N_LAT>(kp1->x, (long)kp1->x_ld,
+                                          c_base + d_r0, d_dn, d_rp0, d_rp1,
+                                          wave, lane, lig, gw, c0,
+                                          reinterpret_cast<uint32_t*>(dst_base),
+                                          reinterpret_cast<uint16_t*>(dst_base + p1_sc_off));
             }
         }
 
@@ -1466,9 +1420,9 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
             const uint32_t lr0 = rp * 2u;
             const uint32_t lr1 = lr0 + 1u;
             const bool has1 = (lr1 < my_dn);
-            const long pbase = ((long)rp * kLatWht6Waves + wave) * 96L + lane;
-            const int g0 = (int)(lr0 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
-            const int g1 = has1 ? (int)(lr1 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
+            const long pbase = ((long)rp * kLatWaves + wave) * 96L + lane;
+            const int g0 = (int)(lr0 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+            const int g1 = has1 ? (int)(lr1 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw)) : 0;
 
             float a0_0 = 0.f, a0_1 = 0.f, a0_2 = 0.f, a0_3 = 0.f;
             float a0_4 = 0.f, a0_5 = 0.f, a0_6 = 0.f, a0_7 = 0.f;
@@ -1518,15 +1472,15 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
             float u0, u1, u2, u3, u4, u5, u6, u7;
             w6n_unpack_inv_bf16_s<0>(p2_0, p2_1, p2_2, __uint_as_float((uint32_t)sc16_0 << 16),
                                      lig, u0, u1, u2, u3, u4, u5, u6, u7);
-            par = w6n_process_lat_row<WF32, SUB>(c_base + my_r0 + lr0,
-                                                 u0, u1, u2, u3, u4, u5, u6, u7,
-                                                 tid, wave, lane, c0, s_ss, par);
+            par = w6n_process_lat_row<N_LAT, WF32, SUB>(c_base + my_r0 + lr0,
+                                                        u0, u1, u2, u3, u4, u5, u6, u7,
+                                                        tid, wave, lane, c0, s_ss, par);
             if (has1) {
                 w6n_unpack_inv_bf16_s<1>(p2_0, p2_1, p2_2, __uint_as_float((uint32_t)sc16_1 << 16),
                                          lig, u0, u1, u2, u3, u4, u5, u6, u7);
-                par = w6n_process_lat_row<WF32, SUB>(c_base + my_r0 + lr1,
-                                                     u0, u1, u2, u3, u4, u5, u6, u7,
-                                                     tid, wave, lane, c0, s_ss, par);
+                par = w6n_process_lat_row<N_LAT, WF32, SUB>(c_base + my_r0 + lr1,
+                                                            u0, u1, u2, u3, u4, u5, u6, u7,
+                                                            tid, wave, lane, c0, s_ss, par);
             }
         }
 
@@ -1552,24 +1506,24 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
                 const uint32_t lr0 = rp * 2u;
                 const uint32_t lr1 = lr0 + 1u;
                 const bool has1 = (lr1 < o_dn);
-                const long pbase = ((long)rp * kLatWht6Waves + wave) * 96L + lane;
+                const long pbase = ((long)rp * kLatWaves + wave) * 96L + lane;
                 const uint32_t pk0 = spay[pbase + 0L];
                 const uint32_t pk1 = spay[pbase + 32L];
                 const uint32_t pk2 = spay[pbase + 64L];
-                const int g0 = (int)(lr0 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+                const int g0 = (int)(lr0 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
                 float u0, u1, u2, u3, u4, u5, u6, u7;
                 w6n_unpack_inv_bf16_s<0>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g0] << 16),
                                          lig, u0, u1, u2, u3, u4, u5, u6, u7);
-                par = w6n_process_lat_row<WF32, SUB>(c_base + o_r0 + lr0,
-                                                     u0, u1, u2, u3, u4, u5, u6, u7,
-                                                     tid, wave, lane, c0, s_ss, par);
+                par = w6n_process_lat_row<N_LAT, WF32, SUB>(c_base + o_r0 + lr0,
+                                                            u0, u1, u2, u3, u4, u5, u6, u7,
+                                                            tid, wave, lane, c0, s_ss, par);
                 if (has1) {
-                    const int g1 = (int)(lr1 * (uint32_t)kLatWht6GrpRow + (uint32_t)(wave * kWht6Gpw + gw));
+                    const int g1 = (int)(lr1 * (uint32_t)kLatGrpRow + (uint32_t)(wave * kWht6Gpw + gw));
                     w6n_unpack_inv_bf16_s<1>(pk0, pk1, pk2, __uint_as_float((uint32_t)ssc[g1] << 16),
                                              lig, u0, u1, u2, u3, u4, u5, u6, u7);
-                    par = w6n_process_lat_row<WF32, SUB>(c_base + o_r0 + lr1,
-                                                         u0, u1, u2, u3, u4, u5, u6, u7,
-                                                         tid, wave, lane, c0, s_ss, par);
+                    par = w6n_process_lat_row<N_LAT, WF32, SUB>(c_base + o_r0 + lr1,
+                                                                u0, u1, u2, u3, u4, u5, u6, u7,
+                                                                tid, wave, lane, c0, s_ss, par);
                 }
             }
         }
@@ -1584,7 +1538,7 @@ void ar_nrank_rmsnorm_had_quant_wht6_kernel(W6LatRmsKargs a0) {
 extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadStream s) {
     NemoArNrankWht6Handles h{};
     if (r4d_nemo_ar_nrank_wht6_access(a->instance, &h) != RAD_OK) return R4D_NO(RAD_E_STATE);
-    if (h.world != 4) return R4D_NO(RAD_E_SHAPE);
+    if (h.world != 4 && h.world != 8) return R4D_NO(RAD_E_SHAPE);
     if (!a || a->n_t < 5) return R4D_NO(RAD_E_INVAL);
 
     const RadTensor* tx  = r4d_opt(a, 0);
@@ -1606,16 +1560,17 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     if (r4d_geti_or(a, "wire", 6) != 6) return R4D_NO(RAD_E_UNSUPPORTED);
     if (r4d_geti_or(a, "world_size", h.world) != h.world) return R4D_NO(RAD_E_SHAPE);
     if (const char* dt = r4d_gets(a, "dtype"))
-        if (std::strcmp(dt, "bf16") != 0) return R4D_NO(RAD_E_DTYPE);
+        if (*dt && std::strcmp(dt, "bf16") != 0) return R4D_NO(RAD_E_DTYPE);
 
-    const long n     = (long)r4d_geti_or(a, "n", (long)kLatN);
+    const long n     = (long)r4d_geti_or(a, "n", (long)tx->shape[1]);
     const long grp   = (long)r4d_geti_or(a, "group", 128);
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
-    if (n != (long)kLatN || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
+    if ((n != 768 && n != 1536) || (grp != 128 && grp != 256)) return R4D_NO(RAD_E_SHAPE);
 
-    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * kLatPairTotBytes),
-                                            h.loc_slot_bytes / kLatPairTotBytes);
+    const long lat_pair_tot = w6n_pair_tot_bytes((int)n);
+    const long max_s_pairs = std::min<long>(h.slot_bytes / (2L * lat_pair_tot),
+                                            h.loc_slot_bytes / lat_pair_tot);
     if (max_s_pairs < 1L) return R4D_NO(RAD_E_STATE);
     const uint32_t max_chunk_rows = (uint32_t)(max_s_pairs * 2L * (long)h.world);
 
@@ -1649,6 +1604,7 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
         ob_ld = (uint32_t)tob->stride[0];
     }
 
+    const uint32_t lat_waves = (uint32_t)(n / 256);
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
     uint32_t max_nb        = std::min<uint32_t>(kLatWht6MaxBlks, (uint32_t)h.max_blocks);
@@ -1656,7 +1612,8 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     const long first_c     = std::min<long>(M, (long)max_chunk_rows);
     const long first_np    = (((first_c + h.world - 1) / h.world) + 1) / 2;
     const uint32_t nblk    = std::min<uint32_t>(max_nb, std::max<uint32_t>(1u, (uint32_t)first_np));
-    const bool ch          = (r4d_geti_or(a, "chain", 0) != 0) && (nblk * (uint32_t)kLatWht6Waves <= 384u);
+    const bool ch          = (r4d_geti_or(a, "chain", 0) != 0) &&
+                             (w6n_chain_unbounded() || (nblk * lat_waves <= 384u));
     const bool wf32        = (tw->dtype == RAD_F32);
     const hipStream_t st   = (hipStream_t)s;
     const W6PeerTab* const pt = reinterpret_cast<const W6PeerTab*>(h.peer_tab);
@@ -1665,29 +1622,44 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     long long* const lg_ptr    = early ? reinterpret_cast<long long*>(early) : nullptr;
     unsigned int* const gc_ptr = early ? (h.seq_ctrs + 2u * cap_nbw) : nullptr;
 
-    const W6LatRmsKargs ka{
-        (uint16_t*)tx->data, res_ptr, tw->data, (int8_t*)tq->data, (float*)ts8->data, ob_ptr,
-        pt, (char*)h.my_scratch, (char*)h.loc_pack, h.my_flags, h.seq_ctrs,
-        lg_ptr, gc_ptr,
-        (uint32_t)M, max_chunk_rows,
-        (uint32_t)tx->stride[0], res_ld, (uint32_t)tq->stride[0], (uint32_t)ts8->stride[0], ob_ld,
-        eps, wadd, (uint32_t)h.slot_bytes, (uint32_t)h.loc_slot_bytes, cap_nbw, h.rank
-    };
+    W6LatRmsKargs ka{};
+    std::memset(&ka, 0, sizeof(ka));
+    ka.x = (uint16_t*)tx->data; ka.res = res_ptr; ka.w = tw->data;
+    ka.q8 = (int8_t*)tq->data; ka.s8 = (float*)ts8->data; ka.ob = ob_ptr;
+    ka.ptab = pt; ka.my_scratch = (char*)h.my_scratch; ka.loc_pack = (char*)h.loc_pack;
+    ka.my_flags = h.my_flags; ka.seq_ctrs = h.seq_ctrs;
+    ka.link_gate = lg_ptr; ka.gate_ctr = gc_ptr;
+    ka.M = (uint32_t)M; ka.max_chunk_rows = max_chunk_rows;
+    ka.x_ld = (uint32_t)tx->stride[0]; ka.res_ld = res_ld;
+    ka.q_ld = (uint32_t)tq->stride[0]; ka.sc_ld = (uint32_t)ts8->stride[0]; ka.ob_ld = ob_ld;
+    ka.eps = eps; ka.wadd = wadd;
+    ka.slot_bytes = (uint32_t)h.slot_bytes; ka.loc_slot_bytes = (uint32_t)h.loc_slot_bytes;
+    ka.nbw = cap_nbw; ka.rank = h.rank; ka._pad = 0u;
 
     int rc = RAD_OK;
-#define W6L_EMIT(WF_, SUB_, CH_) \
-    rc = R4D_EMIT(st, (ar_nrank_rmsnorm_had_quant_wht6_kernel<4, WF_, SUB_, CH_>), \
-                  dim3(nblk), dim3(kLatWht6Thr), 0, ka)
-#define W6L_C(WF_, SUB_) \
-    do { if (ch) W6L_EMIT(WF_, SUB_, r4dchain); \
-         else    W6L_EMIT(WF_, SUB_, R4dUnchained); } while (0)
-    if (wf32) {
-        if (grp == 256) W6L_C(true, 2);
-        else            W6L_C(true, 1);
+#define W6L_EMIT(NL_, WS_, WF_, SUB_, CH_) \
+    rc = R4D_EMIT(st, (ar_nrank_rmsnorm_had_quant_wht6_kernel<NL_, WS_, WF_, SUB_, CH_>), \
+                  dim3(nblk), dim3((uint32_t)((NL_) / 256 * 32)), 0, ka)
+#define W6L_C(NL_, WS_, WF_, SUB_) \
+    do { if (ch) W6L_EMIT(NL_, WS_, WF_, SUB_, r4dchain); \
+         else    W6L_EMIT(NL_, WS_, WF_, SUB_, R4dUnchained); } while (0)
+#define W6L_DISPATCH(NL_, WS_) do { \
+    if (wf32) { \
+        if (grp == 256) W6L_C(NL_, WS_, true, 2); \
+        else            W6L_C(NL_, WS_, true, 1); \
+    } else { \
+        if (grp == 256) W6L_C(NL_, WS_, false, 2); \
+        else            W6L_C(NL_, WS_, false, 1); \
+    } \
+} while (0)
+    if (n == 768) {
+        if (h.world == 4) W6L_DISPATCH(768, 4);
+        else              W6L_DISPATCH(768, 8);
     } else {
-        if (grp == 256) W6L_C(false, 2);
-        else            W6L_C(false, 1);
+        if (h.world == 4) W6L_DISPATCH(1536, 4);
+        else              W6L_DISPATCH(1536, 8);
     }
+#undef W6L_DISPATCH
 #undef W6L_C
 #undef W6L_EMIT
     if (rc != RAD_OK) return rc;

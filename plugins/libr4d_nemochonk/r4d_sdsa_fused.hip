@@ -262,7 +262,7 @@ void sdsa_idx_k_store_gate_kernel(
             d[k] = v[k] - mean;
             vv = fmaf(d[k], d[k], vv);
         }
-        const float inv_std = 1.0f / sqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + eps);
+        const float inv_std = rsqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + eps);
 
         /* Exact bit-parity with layernorm(-> bf16) followed by dsa_quant(bf16 -> e4m3). */
         float qv[4];
@@ -358,7 +358,7 @@ void layernorm_had_quant_i8g_kernel(
         float vtot = 0.0f;
 #pragma unroll
         for (int q = 0; q < kWaves; ++q) vtot += s_var[q];
-        const float inv = 1.0f / sqrtf(vtot * kInvDim + eps);
+        const float inv = rsqrtf(vtot * kInvDim + eps);
 
         uint16_t ob[8];
 #pragma unroll
@@ -553,7 +553,7 @@ void sdsa_dense_prep_kernel(SdsaPrepArgs p) {
                     d[k] = v[k] - mean;
                     vv = fmaf(d[k], d[k], vv);
                 }
-                const float inv_std = 1.0f / sqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + p.eps);
+                const float inv_std = rsqrtf(s_wave_sum_f(vv) * (1.0f / 128.0f) + p.eps);
 
                 float qv[4];
                 float amax = 0.0f;

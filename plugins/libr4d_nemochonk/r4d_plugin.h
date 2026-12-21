@@ -61,6 +61,7 @@ int  r4d_rad_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadArgs* a, RadStrea
 int  r4d_shape_nemo_ar_moe_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int  r4d_rad_nemo_ar_wres_write_read_moe_gather_i8g(const RadArgs* a, RadStream s);
 int  r4d_shape_nemo_ar_wres_write_read_moe_gather_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int  r4d_rad_nemo_ar_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* Shared NemoArInst accessor for WHT6 prefill wide-residual collectives. */
 struct NemoArWht6Handles {
@@ -81,6 +82,7 @@ int  r4d_nemo_ar_wht6_access(void* inst, struct NemoArWht6Handles* out);
 int  r4d_rad_nemo_ar_wres_write_read_wht6_i8g(const RadArgs* a, RadStream s);
 int  r4d_rad_nemo_ar_wres_write_read2_wht6_i8g(const RadArgs* a, RadStream s);
 int  r4d_rad_nemo_ar_wres_write_readout_wht6_rmsnorm(const RadArgs* a, RadStream s);
+int  r4d_rad_nemo_ar_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadStream s);
 
 /* Prefill override for dsa_token_score (h=4, 8-wave). */
 int  r4d_rad_nemo_dsa_token_score_h4(const RadArgs* a, RadStream s);
@@ -174,22 +176,24 @@ static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long 
         return 1;
     }
 
-    if (group == 128) {
-        if (!allow_ext) return 0;
-        if (K < 1024 || K > 12288 || (K % 128) != 0) return 0;
-        if (N == 768) {
-            const long long ngrp = K / 128;
-            const int grid = 64;
-            const int kw = ((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3);
-            if (out_np)   *out_np   = 1;
-            if (out_kw)   *out_kw   = kw;
-            if (out_grid) *out_grid = grid;
-            return 1;
-        }
-    } else {
-        if (!allow_iq8r) return 0;
-        if (K < 1024 || K > 12288 || (K % 256) != 0) return 0;
+    if (group == 128 && !allow_ext) return 0;
+    if (group == 256 && !allow_iq8r) return 0;
+
+    /* Clamp grid to N / 16 so narrow shapes (512, 768, 896) launch zero idle blocks. */
+    if (N == 512 || N == 768 || N == 896) {
+        const long long kmin = (group == 128) ? 384 : 1024;
+        if (K < kmin || K > 12288 || (K % group) != 0) return 0;
+        const long long ngrp = K / group;
+        const int grid = (int)(N / 16);
+        const int kw = ((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3);
+        if (grid * kw > 384 || ngrp < (long long)kw) return 0;
+        if (out_np)   *out_np   = 1;
+        if (out_kw)   *out_kw   = kw;
+        if (out_grid) *out_grid = grid;
+        return 1;
     }
+
+    if (K < 1024 || K > 12288 || (K % group) != 0) return 0;
 
     int np = 0;
     if (N >= 2048 && N <= 3072 && (N % 32) == 0)        np = 1;
@@ -200,7 +204,8 @@ static inline int r4d_nemo_i8_kpar2_pick_ex(long long N, long long K, long long 
     else return 0;
 
     const long long ngrp = K / group;
-    const int grid = (pref == 64) ? 64 : 128;
+    int grid = (pref == 64) ? 64 : 128;
+    if (grid > (int)(N / 16)) grid = (int)(N / 16);
     const int kw = (grid == 128)
         ? 3
         : (((ngrp % 6) == 0) ? 6 : (((ngrp % 4) == 0) ? 4 : 3));
@@ -249,7 +254,7 @@ int r4d_shape_nemo_mtp_join_norm_had_quant_i8g(const RadParam* p, int n_p, int o
 int r4d_shape_nemo_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                             RadOpdDesc* out);
 
-/* TP4 fused ar_rmsnorm_had_quant_i8g (wire=0 exact / wire=6 WHT6, n=1536, overlap=0/1). */
+/* TP4/TP8 fused ar_rmsnorm_had_quant_i8g (wire=0 exact / wire=6 WHT6, n in {768, 1536}, overlap=0/1). */
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a, RadStream s);
 

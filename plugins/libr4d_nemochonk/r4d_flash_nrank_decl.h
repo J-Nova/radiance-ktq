@@ -132,13 +132,21 @@ int r4d_rad_nemo_sdsa_tp_o_exchange_i8g(const RadArgs* a, RadStream s);
 int r4d_rad_nemo_mtp_ar_nrank_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* 10. r4d_rad_nemo_mtp_ar_nrank_join_norm_had_quant_i8g
- *     (RadOp: "mtp_ar_join_norm_had_quant_i8g", sequential MTP shortcut_moe=0, n=5632)
- *     Params: world_size(4|8), M(1..64), n(5632), group(128|256), eps(f64), dtype("bf16")
+ *     (RadOp: "mtp_ar_join_norm_had_quant_i8g", sequential MTP shortcut_moe=0, n in {3072, 5632})
+ *     Params: world_size(4|8), M(1..64), n(3072|5632), group(128|256), eps(f64), dtype("bf16")
  *     Operands: 0:x0(IN,BF16[M_src,n]), 1:br(IN,BF16[M_src,n]), 2:ids(IN,opt,I32[M]),
  *               3:fn(W,F32[n]), 4:r1(OUT,BF16[M,n]), 5:fq8(OUT,I8[M,n]),
  *               6:fs8(OUT,F32[M,n/g]), 7:fx(OUT,opt,BF16[M,n])
  */
 int r4d_rad_nemo_mtp_ar_nrank_join_norm_had_quant_i8g(const RadArgs* a, RadStream s);
+
+/* 10b. r4d_rad_nemo_mtp_ar_nrank_join_dual_norm_had_quant_i8g
+ *      (RadOp: "mtp_ar_join_dual_norm_had_quant_i8g", shortcut MTP shortcut_moe=1, n in {3072, 5632})
+ *      Params: world_size(4|8), M(1..64), n(3072|5632), group(128|256), eps(f64), dtype("bf16")
+ *      Operands: 0:x0, 1:br, 2:ids(opt), 3:fn(W), 4:sn(W), 5:r1, 6:fq8, 7:fs8, 8:fx(opt),
+ *                9:rq8, 10:rs8, 11:rx(opt)
+ */
+int r4d_rad_nemo_mtp_ar_nrank_join_dual_norm_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* 11. r4d_rad_nemo_mtp_ar_nrank_add2_rmsnorm_quant_i8
  *     (RadOp: "mtp_ar_add2_rmsnorm_quant_i8", world_size 4|8, n=5632, group=128)

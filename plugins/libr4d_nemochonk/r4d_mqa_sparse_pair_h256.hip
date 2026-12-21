@@ -22,6 +22,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "r4d_args.h"
@@ -1016,6 +1017,283 @@ void nemo_mqa_sparse_h32_bq2_h256_kernel(const MqaArgs a) {
                       r_tok, valid_pair, pair, half, lane, c, h);
 }
 
+/* ============================================================================
+ * Kernel 5: H=16 BQ=2 Split-D=128 Sparse MQA Prefill (Nano TP1, M >= 2)
+ * ============================================================================ */
+
+/* One 16-key split-D=128 step for H=16 (1 M-tile of 16 heads per wave, 2 halves per query row).
+ * Waves with my_mask == 0 skip all memory/WMMA work and still execute both WG barriers. */
+__device__ __forceinline__ void mqa_step_16keys_fp8_h16(
+    const MqaArgs& a, int my_sl, uint32_t my_mask,
+    const uint32_t (&sq)[8][4][32],
+    float (&s_qk)[2][2][8][32],
+    v8f (&acc)[8], float& m_ref, float& l_i,
+    int pair, int half, int lane, int c, int h)
+{
+    v8f s_h = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    float v_sc = 0.0f;
+
+    if (my_mask != 0u) {
+        const uint8_t* kptr = a.kv + (size_t)(my_sl >> 4) * (size_t)a.kv_p
+                            + (size_t)(my_sl & 15) * (size_t)a.kv_t;
+        const float4 sc4  = *(const float4*)(kptr + 2 * kD);
+        const float  k_sc = (half == 0) ? sc4.x : sc4.y;
+        v_sc              = (half == 0) ? sc4.z : sc4.w;
+
+        const uint8_t* kptr_h = kptr + 128 * half;
+        uint2 k_pre[2];
+        k_pre[0] = *(const uint2*)(kptr_h + 8 * h);
+        k_pre[1] = *(const uint2*)(kptr_h + 16 + 8 * h);
+#pragma unroll
+        for (int g = 0; g < 8; g += 2) {
+            uint2 k_nxt[2];
+            if (g + 2 < 8) {
+                k_nxt[0] = *(const uint2*)(kptr_h + 16 * (g + 2) + 8 * h);
+                k_nxt[1] = *(const uint2*)(kptr_h + 16 * (g + 3) + 8 * h);
+            }
+            const v8bf kf0 = fp8x8_to_v8bf(k_pre[0]);
+            const v8bf kf1 = fp8x8_to_v8bf(k_pre[1]);
+            const v8bf q0  = mqa_load_q_lds_h128(sq, g + 0, lane);
+            const v8bf q1  = mqa_load_q_lds_h128(sq, g + 1, lane);
+            sched_barrier();
+            s_h = DT16<0>::wmma(kf0, q0, s_h);
+            s_h = DT16<0>::wmma(kf1, q1, s_h);
+            if (g + 2 < 8) { k_pre[0] = k_nxt[0]; k_pre[1] = k_nxt[1]; }
+        }
+        /* Materialize QK WMMAs before scaling and LDS publish (PR #1501 sink guard). */
+        s_h = wmma_exec_guard(s_h);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float ks = bperm_f(8 * h + e, k_sc);
+            s_h[e] *= ks;
+            s_qk[pair][half][e][lane] = s_h[e];
+        }
+    }
+
+    lds_barrier();
+
+    if (my_mask != 0u) {
+        const uint32_t half_mask = (h == 0) ? (my_mask & 0xFFu) : ((my_mask >> 8) & 0xFFu);
+        const int other = half ^ 1;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const bool ok = ((half_mask >> e) & 1u) != 0u;
+            const float sc = (s_h[e] + s_qk[pair][other][e][lane]) * a.sscale;
+            s_h[e] = ok ? sc : -INFINITY;
+        }
+
+        /* Online log2 softmax for the 16 heads of this query row. */
+        float smax = s_h[0];
+#pragma unroll
+        for (int e = 1; e < 8; ++e) smax = fmaxf(smax, s_h[e]);
+        if (wave_any(smax > m_ref)) {
+            const float rmax  = fmaxf(smax, swap16_fi(smax));
+            const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+            const float alpha = ex2(m_ref - mnew);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+            l_i *= alpha;
+            m_ref = mnew;
+        }
+
+        /* Pack P * sV_half using this half's V scale (sc4.z or sc4.w). */
+        uint32_t pw[4];
+        float lsum = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int e0 = 2 * q, e1 = 2 * q + 1;
+            const bool ok0 = ((half_mask >> e0) & 1u) != 0u;
+            const bool ok1 = ((half_mask >> e1) & 1u) != 0u;
+            const float vs0 = bperm_f(8 * h + e0, v_sc);
+            const float vs1 = bperm_f(8 * h + e1, v_sc);
+            const float p0 = ok0 ? ex2(s_h[e0] - m_ref) : 0.0f;
+            const float p1 = ok1 ? ex2(s_h[e1] - m_ref) : 0.0f;
+            lsum += p0 + p1;
+            pw[q] = DT16<0>::pk(ok0 ? (p0 * vs0) : 0.0f, ok1 ? (p1 * vs1) : 0.0f);
+        }
+        l_i += lsum;
+        const v8bf pf = DT16<0>::mk(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
+
+        /* PV: 4x global_load_tr_b128 for this 128-dim half (2-ahead double buffering). */
+        const int v_sl = __builtin_amdgcn_ds_bpermute((8 * h + (c & 7)) << 2, my_sl);
+        const uint8_t* vptr = a.kv + (size_t)(v_sl >> 4) * (size_t)a.kv_p
+                            + (size_t)(v_sl & 15) * (size_t)a.kv_t
+                            + kD + 128 * half + ((c & 8) ? 16 : 0);
+
+        v8s tr0 = load_tr_b128(vptr);
+        v8s tr1 = load_tr_b128(vptr + 32);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const v8s tr_cur = (g & 1) ? tr1 : tr0;
+            if (g + 2 < 4) {
+                if (g & 1) tr1 = load_tr_b128(vptr + 32 * (g + 2));
+                else       tr0 = load_tr_b128(vptr + 32 * (g + 2));
+            }
+            const v8bf ve = unpack_vtr_fp8_half<false>(tr_cur);
+            const v8bf vo = unpack_vtr_fp8_half<true>(tr_cur);
+            sched_barrier();
+            acc[2 * g + 0] = DT16<0>::wmma(ve, pf, acc[2 * g + 0]);
+            acc[2 * g + 1] = DT16<0>::wmma(vo, pf, acc[2 * g + 1]);
+        }
+    }
+
+    lds_barrier();
+}
+
+__global__ __launch_bounds__(128)
+void nemo_mqa_sparse_h16_bq2_h256_kernel(const MqaArgs a) {
+    /* 20 KiB total LDS (main: 16 KiB Q + 4 KiB QK; ep: 17,424 B output transpose + g256 amax). */
+    alignas(16) __shared__ union {
+        struct {
+            uint32_t s_q[4][8][4][32];
+            float    s_qk[2][2][8][32];
+        } main;
+        struct {
+            uint32_t s_out[4][16 * 68];
+            float    s_amax[2][2];
+        } ep;
+    } smem;
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int c    = lane & 15;
+    const int h    = lane >> 4;
+    const int pair = warp >> 1;  /* 0: r0, 1: r1 */
+    const int half = warp & 1;   /* 0: dims 0..127, 1: dims 128..255 */
+
+    const int r0 = 2 * (int)blockIdx.x;
+    const int r1 = r0 + 1;
+    if (r0 >= a.rows) return;
+    const bool has1       = (r1 < a.rows);
+    const int  r_tok      = (pair == 0) ? r0 : r1;
+    const bool valid_pair = (pair == 0) ? true : has1;
+
+    const int raw0 = __builtin_amdgcn_readfirstlane(a.len[(long)r0 * a.ln_s]);
+    const int raw1 = has1 ? __builtin_amdgcn_readfirstlane(a.len[(long)r1 * a.ln_s]) : 0;
+    const int len0 = min(max(raw0, 0), a.max_sel);
+    const int len1 = min(max(raw1, 0), a.max_sel);
+
+    if (valid_pair) {
+        const uint16_t* const q_base = a.q + (long)r_tok * a.q_r + 128 * half;
+        mqa_stage_q_lds_h128(smem.main.s_q[warp], q_base + (long)c * a.q_h, lane, h);
+    }
+
+    v8f acc[8];
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    float m_ref = -3.0e38f;
+    float l_i   = 0.0f;
+
+    if (len0 > 0 || len1 > 0) {
+        const int32_t* sl0 = a.slots + (long)r0 * a.sl_r;
+        const int32_t* sl1 = has1 ? (a.slots + (long)r1 * a.sl_r) : sl0;
+
+        int i0 = 0, i1 = 0;
+        int base0 = 0, base1 = 0;
+        int w0 = load_slot_clamped(sl0, a.sl_c, lane, len0);
+        int w1 = has1 ? load_slot_clamped(sl1, a.sl_c, lane, len1) : -2;
+
+        while (i0 < len0 || i1 < len1) {
+            if (i0 - base0 >= 16 && i0 < len0) {
+                base0 = i0;
+                w0 = load_slot_clamped(sl0, a.sl_c, base0 + lane, len0);
+            }
+            if (i1 - base1 >= 16 && i1 < len1) {
+                base1 = i1;
+                w1 = load_slot_clamped(sl1, a.sl_c, base1 + lane, len1);
+            }
+
+            int my_sl = 0;
+            uint32_t mask0 = 0u, mask1 = 0u;
+            const int off0_s = i0 - base0;
+            const int off1_s = i1 - base1;
+            const bool aligned_fast =
+                has1 && off0_s == 0 && off1_s == 0 && (i0 + 16 <= len0) && (i1 + 16 <= len1);
+            if (aligned_fast && __all(lane >= 16 || w0 == w1)) {
+                const int sl_c = __builtin_amdgcn_ds_bpermute(c << 2, w0);
+                const bool ok_c = (sl_c >= 0 && sl_c < a.max_slots);
+                const uint32_t vmask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
+                my_sl = ok_c ? sl_c : 0;
+                mask0 = vmask;
+                mask1 = vmask;
+                i0 += 16;
+                i1 += 16;
+            } else {
+#pragma nounroll
+                for (int k = 0; k < 16; ++k) {
+                    int picked = -1;
+                    bool b0 = false, b1 = false;
+                    if (i0 < len0 && i1 < len1) {
+                        const int off0 = i0 - base0;
+                        const int off1 = i1 - base1;
+                        const int p0 = __builtin_amdgcn_readlane(w0, off0);
+                        const int p1 = __builtin_amdgcn_readlane(w1, off1);
+                        if (p0 == p1) {
+                            picked = p0; b0 = true; b1 = true;
+                            ++i0; ++i1;
+                        } else {
+                            const uint32_t hit1 = (uint32_t)__ballot(
+                                lane > off1 && (base1 + lane) < len1 && w1 == p0);
+                            const uint32_t hit0 = (uint32_t)__ballot(
+                                lane > off0 && (base0 + lane) < len0 && w0 == p1);
+                            const int d1 = hit1 ? (__ffs((int)hit1) - 1 - off1) : 64;
+                            const int d0 = hit0 ? (__ffs((int)hit0) - 1 - off0) : 64;
+                            if ((d1 < 64 && d1 <= d0) || (d1 == 64 && d0 == 64 && i0 > i1)) {
+                                picked = p1; b1 = true; ++i1;
+                            } else {
+                                picked = p0; b0 = true; ++i0;
+                            }
+                        }
+                    } else if (i0 < len0) {
+                        picked = __builtin_amdgcn_readlane(w0, i0 - base0);
+                        b0 = true; ++i0;
+                    } else if (i1 < len1) {
+                        picked = __builtin_amdgcn_readlane(w1, i1 - base1);
+                        b1 = true; ++i1;
+                    }
+                    const bool ok = (picked >= 0 && picked < a.max_slots);
+                    if (c == k) my_sl = ok ? picked : 0;
+                    if (ok && b0) mask0 |= (1u << k);
+                    if (ok && b1) mask1 |= (1u << k);
+                    if (i0 - base0 >= 16 && i0 < len0) {
+                        base0 = i0;
+                        w0 = load_slot_clamped(sl0, a.sl_c, base0 + lane, len0);
+                    }
+                    if (i1 - base1 >= 16 && i1 < len1) {
+                        base1 = i1;
+                        w1 = load_slot_clamped(sl1, a.sl_c, base1 + lane, len1);
+                    }
+                }
+            }
+
+            const uint32_t my_mask =
+                (uint32_t)__builtin_amdgcn_readfirstlane((int)((pair == 0) ? mask0 : mask1));
+            mqa_step_16keys_fp8_h16(a, my_sl, my_mask,
+                                    smem.main.s_q[warp], smem.main.s_qk,
+                                    acc, m_ref, l_i,
+                                    pair, half, lane, c, h);
+        }
+    }
+
+    sched_barrier();
+    /* Keep all 8 PV WMMA accumulators materialized under full EXEC before union reuse / store. */
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
+    lds_barrier();
+    mqa_store_tile_h32(a, acc, l_i, smem.ep.s_out[warp], smem.ep.s_amax,
+                       r_tok, valid_pair, pair, half, 0, lane, c, h);
+}
+
+bool mqa_h16_bq2_on() {
+    /* Silicon A/B on gfx1201 showed barrier-free BQ=1 beats split-D BQ=2 by 2.85x..3.46x
+     * at H=16 (16 heads already fill all 16 WMMA M-rows). Keep BQ=2 opt-in via env. */
+    const char* e = std::getenv("RADIANCE_NEMO_MQA_H16_BQ2");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
 bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
     if (!t || t->dtype != RAD_BF16 || t->shape[0] < rows) return false;
     if (t->rank == 3) {
@@ -1162,6 +1440,9 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
     } else if (heads == 32) {
         const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
+    } else if (heads == 16 && M >= 2 && mqa_h16_bq2_on()) {
+        const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
+        hipLaunchKernelGGL(nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
     } else {
         const dim3 grid((unsigned)((M + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_bq1_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);

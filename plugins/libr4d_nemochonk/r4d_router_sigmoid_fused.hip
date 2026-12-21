@@ -789,6 +789,11 @@ struct SrgInst {
 std::mutex g_srg_mu;
 std::map<int, SrgCtrBlock> g_srg_blocks;
 
+inline bool router_chain_unbounded() {
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return e && e[0] == '1' && !e[1];
+}
+
 }  /* namespace */
 
 extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter_init(
@@ -1032,7 +1037,8 @@ extern "C" int r4d_rad_nemo_router_sigmoid_gemm_topk_scatter(const RadArgs* a, R
         return RAD_OK;
     }
 
-    const bool ch_wmma = chain && ((unsigned)grid.x * (unsigned)grid.y * nw <= 384u);
+    const bool ch_wmma = chain && (router_chain_unbounded() ||
+                                   ((unsigned)grid.x * (unsigned)grid.y * nw <= 384u));
 #define NEMO_SRG_E(OWN, NWV, WF, CH_)                                                           \
     emit_rc = R4D_EMIT(stream, (router_sigmoid_gemm_topk_scatter_kernel<OWN, NWV, WF, CH_>),    \
                        grid, dim3((NWV) * kWave), lds,                                          \
@@ -1100,7 +1106,7 @@ extern "C" int r4d_rad_nemo_router_sigmoid_topk(const RadArgs* a, RadStream stre
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     long long wgs = (M + 3) / 4;
     if (wgs > 16384) wgs = 16384;
-    if (ch && wgs > 96) wgs = 96; /* 96 * 4 waves = 384 <= 384 co-residency cap */
+    if (ch && !router_chain_unbounded() && wgs > 96) wgs = 96; /* 96 * 4 = 384 stock cap */
     const dim3 grid((unsigned)wgs);
     const hipStream_t st = (hipStream_t)stream;
 
