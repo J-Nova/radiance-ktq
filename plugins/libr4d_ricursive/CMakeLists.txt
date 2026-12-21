@@ -83,7 +83,6 @@ endif()
 if(R4D_BUILD_HIP)
   set(R4D_UNITS
     r4d_attn_paged_gqa10
-    r4d_dflash_conv_t4_g16_bf16
     r4d_dflash_conv_fused
     r4d_valres
     r4d_swiglu_clamped

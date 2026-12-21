@@ -51,28 +51,27 @@ void claims(const std::string& so) {
         const int rc = opn_fn();
         check(rc == RAD_OK || rc == RAD_E_UNSUPPORTED, "rad_plugin_open returns RAD_OK or RAD_E_UNSUPPORTED");
     }
-    check(sc_fn != nullptr && sc_fn() == 6, "rad_kernel_schema_count == 6");
-    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(5) != nullptr && sa_fn(6) == nullptr,
+    check(sc_fn != nullptr && sc_fn() == 5, "rad_kernel_schema_count == 5");
+    check(sa_fn != nullptr && sa_fn(0) != nullptr && sa_fn(4) != nullptr && sa_fn(5) == nullptr,
           "rad_kernel_schema_at bounds");
-    check(kc_fn != nullptr && kc_fn() == 8, "rad_kernel_count == 8");
-    if (ka_fn && kc_fn && kc_fn() == 8) {
+    check(kc_fn != nullptr && kc_fn() == 7, "rad_kernel_count == 7");
+    if (ka_fn && kc_fn && kc_fn() == 7) {
         struct WantRow {
             const char* name;
             const char* op;
             bool has_scratch;
             bool has_shape;
         };
-        const WantRow want[8] = {
+        const WantRow want[7] = {
             { "attn_window_h128_gqa10_bf16kv",        "attn_paged",                true,  true  },
             { "attn_window_h128_gqa10_i8kv",          "attn_paged",                true,  true  },
             { "attn_qrow_h128_gqa10_bf16kv",          "attn_paged_qrow",           true,  false },
             { "attn_qrow_h128_gqa10_i8kv",            "attn_paged_qrow",           true,  false },
-            { "dflash_conv_t4_g16_bf16",              "dflash_conv",               false, true  },
             { "valres_lerp_bf16",                     "valres_lerp",               false, true  },
             { "swiglu_clamped_bf16",                  "swiglu_clamped",            false, true  },
             { "dflash_conv_quant_fp8_t4_g16_bf16",    "dflash_conv_quant_fp8",     false, true  },
         };
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const RadKernelInfo* k = ka_fn(i);
             check(k != nullptr && k->name != nullptr && k->op != nullptr &&
                   std::strcmp(k->name, want[i].name) == 0 &&
@@ -91,8 +90,8 @@ void claims(const std::string& so) {
             check(col_fn != nullptr && col_fn(i) == 0, "rad_kernel_collective row == 0");
         }
     }
-    check(con_fn != nullptr && con_fn(-1) == 0 && con_fn(8) == 0, "rad_kernel_concurrent bounds");
-    check(chn_fn != nullptr && chn_fn(-1) == 0 && chn_fn(8) == 0, "rad_kernel_chain bounds");
+    check(con_fn != nullptr && con_fn(-1) == 0 && con_fn(7) == 0, "rad_kernel_concurrent bounds");
+    check(chn_fn != nullptr && chn_fn(-1) == 0 && chn_fn(7) == 0, "rad_kernel_chain bounds");
     check(col_fn != nullptr && col_fn(0) == 0, "rad_kernel_collective == 0");
     dlclose(h);
 }

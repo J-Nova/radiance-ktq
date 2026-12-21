@@ -16,10 +16,8 @@
 
 /* Priority levels matching Radiance selector rules. */
 enum {
-    R4D_PRIO_ATTN_DECODE  = 70,
-    R4D_PRIO_ATTN_PREFILL = 60,
-    R4D_PRIO_ATTN_WINDOW  = 50,
-    R4D_PRIO_ONLY         = 50,
+    R4D_PRIO_ATTN_WINDOW = 50,
+    R4D_PRIO_ONLY        = 50,
 };
 
 extern "C" {
@@ -28,9 +26,6 @@ extern "C" {
 int     r4d_rad_attn_window_h128_gqa10_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa10_i8(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*);
-
-/* DFlash2 4-tap grouped dynamic depthwise convolution (r4d_dflash_conv_t4_g16_bf16.hip). */
-int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream);
 
 /* Fused DFlash2 4-tap grouped depthwise conv + FP8 quant (r4d_dflash_conv_fused.hip). */
 int     r4d_rad_dflash_conv_quant_fp8(const RadArgs*, RadStream);
@@ -43,7 +38,6 @@ int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream);
 
 /* Shape hooks (r4d_shapes.cpp). */
 int     r4d_shape_attn_paged(const RadParam*, int, int, RadOpdDesc*);
-int     r4d_shape_dflash_conv(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_dflash_conv_quant_fp8(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_valres_lerp(const RadParam*, int, int, RadOpdDesc*);
 int     r4d_shape_swiglu_clamped(const RadParam*, int, int, RadOpdDesc*);

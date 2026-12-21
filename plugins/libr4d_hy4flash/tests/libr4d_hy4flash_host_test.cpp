@@ -43,15 +43,8 @@ int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream)           { return 
 int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream)           { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_ln_init(const RadParam*, int, int, int, void**)     { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_ln_host_init(const RadParam*, int, int, int, void**){ return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_hc_wide_init(const RadParam*, int, int, int, void**){ return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int, int, void**) {
-    return RAD_E_UNSUPPORTED;
-}
 void    r4d_rad_ar_fini(void*)                                         {}
 int     r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs*, RadStream)     { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream) {
-    return RAD_E_UNSUPPORTED;
-}
 }
 
 namespace {
@@ -142,11 +135,7 @@ TEST(exact_delta_schema_and_row_set) {
         "quant_act_fp8_grp",
         "had_quant_act_fp8",
         "ar_rmsnorm_ihc_junction",
-        "ar_rmsnorm_ihc_junction_4rank",
-        "ar_rmsnorm_ihc_junction_4rank_lane",
         "ar_rmsnorm_ihc_junction_host",
-        "ar_rmsnorm_ihc_junction_4rank_host",
-        "ar_rmsnorm_ihc_junction_4rank_lane_host",
     };
 
     CHECK_EQ(rad_kernel_count(), (int)kExpectedRows.size());
@@ -203,6 +192,12 @@ TEST(zero_stock_band_overlap) {
             CHECK(str_has_token(gc->sval, "16"));
             CHECK(str_has_token(gc->sval, "64"));
         }
+        /* ar_rmsnorm_ihc_junction serves world_size=2 only (4-rank is served by stock libr4d.so). */
+        if (std::strcmp(k->op, "ar_rmsnorm_ihc_junction") == 0) {
+            const RadConstraint* ws = find_constraint(k, "world_size");
+            REQUIRE(ws != nullptr && ws->op == RAD_C_EQ);
+            CHECK_EQ(ws->ival, 2LL);
+        }
     }
 }
 
@@ -233,11 +228,11 @@ TEST(chaining_collective_and_concurrency_flags) {
             CHECK_EQ(p2p->ival, is_host ? 0 : 1);
         }
     }
-    CHECK_EQ(n_chained, 15);
-    CHECK_EQ(n_coll, 6);
+    CHECK_EQ(n_chained, 11);
+    CHECK_EQ(n_coll, 2);
 }
 
-TEST(tuned_cfg_defaults_and_ar_fence_threshold) {
+TEST(tuned_cfg_defaults_and_overrides) {
     R4dArCfg ar{};
     r4d_cfg_ar(nullptr, &ar);
     CHECK_EQ(ar.nblocks, 0);
@@ -246,22 +241,14 @@ TEST(tuned_cfg_defaults_and_ar_fence_threshold) {
     CHECK_EQ(ar.acq, 0);
     CHECK_EQ(ar.pub, 1);
 
-    /* 4-rank collective >= 131072 elements forces drain=1. */
-    RadTensor t{};
-    t.rank = 2;
-    t.shape[0] = 64;
-    t.shape[1] = 2048;
-    t.stride[0] = 2048;
-    t.stride[1] = 1;
-    RadParam ps[] = { RAD_INT("world_size", 4) };
+    /* Explicit tunable overrides propagate through r4d_cfg_ar. */
+    RadParam ps[] = { RAD_INT("drain", 1), RAD_INT("acq", 1) };
     RadArgs a{};
-    a.t = &t;
-    a.n_t = 1;
     a.p = ps;
-    a.n_p = 1;
-    a.world_size = 4;
+    a.n_p = 2;
     r4d_cfg_ar(&a, &ar);
     CHECK_EQ(ar.drain, 1);
+    CHECK_EQ(ar.acq, 1);
 
     R4dTopkCfg tk{};
     r4d_cfg_topk(nullptr, &tk);

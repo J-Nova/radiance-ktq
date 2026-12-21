@@ -5,7 +5,6 @@
 /* libr4d_ricursive_host_test.cpp -- host unit tests for libr4d_ricursive schemas, rows,
  * shape hooks, and FP32 reference arithmetic (builds and runs without ROCm). */
 #include "r4d_args.h"
-#include "r4d_dflash_conv_body.h"
 #include "r4d_plugin.h"
 #include "rad_abi_layout.h"
 #include "rad_test.h"
@@ -43,7 +42,6 @@ int     r4d_rad_attn_window_h128_gqa10_i8(const RadArgs*, RadStream)   { return 
 int64_t r4d_rad_attn_window_h128_gqa10_scratch(const RadArgs*) {
     return 192LL * 40 * (128 + 4) * 4 + 128LL * 2 * 4;
 }
-int     r4d_rad_dflash_conv_t4(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_dflash_conv_quant_fp8(const RadArgs*, RadStream)       { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_valres_lerp(const RadArgs*, RadStream)                 { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_swiglu_clamped(const RadArgs*, RadStream)              { return RAD_E_UNSUPPORTED; }
@@ -119,32 +117,6 @@ void valres_lerp_host_ref(const uint16_t* vr, const uint16_t* nm,
     }
 }
 
-void dflash_conv_t4_g16_host_ref(const uint16_t* x, const uint16_t* delta,
-                                  const uint16_t* base, uint16_t* out,
-                                  int T, int H, int dpitch, int NG, int block_size) {
-    constexpr int TAPS = 4;
-    constexpr int GROUP = 16;
-    const int mask = block_size - 1;
-    for (int t = 0; t < T; ++t) {
-        for (int h = 0; h < H; ++h) {
-            const int g = h / GROUP;
-            const float d0 = bf16_to_f32_ref(delta[(size_t)t * dpitch + g]);
-            const float b0 = bf16_to_f32_ref(base[h]);
-            const float x0 = bf16_to_f32_ref(x[(size_t)t * H + h]);
-            float acc = (b0 + d0) * x0;
-            for (int tap = 1; tap < TAPS; ++tap) {
-                if ((t & mask) >= tap) {
-                    const float bt = bf16_to_f32_ref(base[(size_t)tap * H + h]);
-                    const float dt = bf16_to_f32_ref(delta[(size_t)t * dpitch + (size_t)tap * NG + g]);
-                    const float xt = bf16_to_f32_ref(x[(size_t)(t - tap) * H + h]);
-                    acc += (bt + dt) * xt;
-                }
-            }
-            out[(size_t)t * H + h] = f32_to_bf16_rtne_ref(acc);
-        }
-    }
-}
-
 }  /* namespace */
 
 TEST(exports_match_abi_and_plugin_info) {
@@ -162,17 +134,17 @@ TEST(exports_match_abi_and_plugin_info) {
 }
 
 TEST(schemas_match_ricursive_ops) {
-    CHECK_EQ(rad_kernel_schema_count(), 6);
+    CHECK_EQ(rad_kernel_schema_count(), 5);
 
     const RadOpSchema* ap   = find_schema("attn_paged");
     const RadOpSchema* aq   = find_schema("attn_paged_qrow");
-    const RadOpSchema* dc   = find_schema("dflash_conv");
     const RadOpSchema* vl   = find_schema("valres_lerp");
     const RadOpSchema* sc   = find_schema("swiglu_clamped");
     const RadOpSchema* dffp = find_schema("dflash_conv_quant_fp8");
-    REQUIRE(ap != nullptr && aq != nullptr && dc != nullptr && vl != nullptr && sc != nullptr &&
+    REQUIRE(ap != nullptr && aq != nullptr && vl != nullptr && sc != nullptr &&
             dffp != nullptr);
-    /* Retired ops now served natively by stock Radiance v2.9.0 libr4d.so. */
+    /* Retired ops now served natively by stock Radiance v2.11.0 libr4d.so / libgeneric.so. */
+    CHECK(find_schema("dflash_conv") == nullptr);
     CHECK(find_schema("dflash_conv_had_quant_i8g") == nullptr);
     CHECK(find_schema("dflash_conv_add_rmsnorm") == nullptr);
 
@@ -198,14 +170,6 @@ TEST(schemas_match_ricursive_ops) {
     CHECK_EQ(ap->operands[5].optional, 1);
     CHECK_EQ(ap->operands[6].optional, 1);
     CHECK_EQ(ap->operands[7].role, (int)RAD_OPD_OUT);
-
-    /* dflash_conv matches stock 7-param, 4-operand contract. */
-    CHECK_EQ(dc->n_params, 7);
-    CHECK_EQ(dc->n_operands, 4);
-    CHECK(std::strcmp(dc->params[2].key, "taps") == 0);
-    CHECK(std::strcmp(dc->params[3].key, "group_size") == 0);
-    CHECK_EQ(dc->operands[2].role, (int)RAD_OPD_WEIGHT);
-    CHECK_EQ(dc->operands[3].role, (int)RAD_OPD_OUT);
 
     /* valres_lerp has 3 params and 4 operands. */
     CHECK_EQ(vl->n_params, 3);
@@ -253,18 +217,17 @@ TEST(schemas_match_ricursive_ops) {
 }
 
 TEST(kernel_rows_and_constraints_are_valid) {
-    CHECK_EQ(rad_kernel_count(), 8);
-    const char* expected_names[8] = {
+    CHECK_EQ(rad_kernel_count(), 7);
+    const char* expected_names[7] = {
         "attn_window_h128_gqa10_bf16kv",
         "attn_window_h128_gqa10_i8kv",
         "attn_qrow_h128_gqa10_bf16kv",
         "attn_qrow_h128_gqa10_i8kv",
-        "dflash_conv_t4_g16_bf16",
         "valres_lerp_bf16",
         "swiglu_clamped_bf16",
         "dflash_conv_quant_fp8_t4_g16_bf16",
     };
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 7; ++i) {
         const RadKernelInfo* k = find_kernel(expected_names[i]);
         REQUIRE(k != nullptr);
         CHECK_EQ(k->domain, (int)RAD_DOMAIN_DEVICE);
@@ -293,18 +256,12 @@ TEST(kernel_rows_and_constraints_are_valid) {
     CHECK(std::strcmp(find_constraint(abf, "kv_dtype")->sval, "bf16") == 0);
     CHECK(std::strcmp(find_constraint(ai8, "kv_dtype")->sval, "i8") == 0);
 
-    const RadKernelInfo* dc = find_kernel("dflash_conv_t4_g16_bf16");
-    REQUIRE(dc != nullptr);
-    CHECK_EQ(find_constraint(dc, "taps")->ival, 4LL);
-    CHECK_EQ(find_constraint(dc, "group_size")->ival, 16LL);
-    CHECK_EQ(find_constraint(dc, "hidden_size")->op, (int)RAD_C_DIV);
-    CHECK_EQ(find_constraint(dc, "hidden_size")->ival, 128LL);
-
     const RadKernelInfo* dffp = find_kernel("dflash_conv_quant_fp8_t4_g16_bf16");
     REQUIRE(dffp != nullptr);
     CHECK_EQ(find_constraint(dffp, "taps")->ival, 4LL);
     CHECK_EQ(find_constraint(dffp, "group_size")->ival, 16LL);
     CHECK_EQ(find_constraint(dffp, "group")->ival, 128LL);
+    CHECK(find_kernel("dflash_conv_t4_g16_bf16") == nullptr);
     CHECK(find_kernel("dflash_conv_had_quant_i8g_t4_g16_bf16") == nullptr);
     CHECK(find_kernel("dflash_conv_add_rmsnorm_t4_g16_bf16") == nullptr);
 }
@@ -351,28 +308,6 @@ TEST(opd_shape_covers_bf16_i8_dflash_and_valres) {
     CHECK_EQ(d.idx_const, 20LL);
     CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, -1, &d), RAD_E_SHAPE);
     CHECK_EQ(r4d_shape_attn_paged(ap_no_ctx, 7, 8, &d), RAD_E_SHAPE);
-
-    /* dflash_conv with taps=4, group_size=16, H=5120, NG=320. */
-    RadParam dc_p[] = {
-        p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4),
-        p_int("group_size", 16), p_int("NG", 320), p_int("block_size", 16), p_str("dtype", "bf16"),
-    };
-    CHECK_EQ(r4d_shape_dflash_conv(dc_p, 7, 1, &d), RAD_OK);
-    CHECK_EQ(d.rank, 4u);
-    CHECK_EQ(d.shape[0], 16LL);
-    CHECK_EQ(d.shape[1], 2LL);
-    CHECK_EQ(d.shape[2], 4LL);
-    CHECK_EQ(d.shape[3], 320LL);
-    CHECK_EQ(r4d_shape_dflash_conv(dc_p, 7, 2, &d), RAD_OK);
-    CHECK_EQ(d.rank, 2u);
-    CHECK_EQ(d.shape[0], 4LL);
-    CHECK_EQ(d.shape[1], 5120LL);
-
-    RadParam dc_bad[] = {
-        p_int("T", 16), p_int("hidden_size", 5120), p_int("taps", 4),
-        p_int("group_size", 16), p_int("NG", 319), p_int("block_size", 16), p_str("dtype", "bf16"),
-    };
-    CHECK_EQ(r4d_shape_dflash_conv(dc_bad, 7, 0, &d), RAD_E_UNSUPPORTED);
 
     /* valres_lerp: [M, hidden], [M, hidden], [1], [M, hidden]. */
     RadParam vl_p[] = { p_int("M", 4), p_int("hidden", 5120), p_str("dtype", "bf16") };
@@ -473,52 +408,6 @@ TEST(valres_lerp_reference_matches_fp32_rtne_math) {
     }
 }
 
-TEST(dflash_conv_t4_g16_reference_matches_block_mask) {
-    constexpr int T = 18;
-    constexpr int H = 128;
-    constexpr int TAPS = 4;
-    constexpr int GROUP = 16;
-    constexpr int NG = H / GROUP;
-    constexpr int B = 16;
-    const int dpitch = 2 * TAPS * NG;
-
-    std::vector<uint16_t> x((size_t)T * H), delta((size_t)T * dpitch, 0), base((size_t)TAPS * H), out((size_t)T * H, 0);
-    for (int t = 0; t < T; ++t) {
-        for (int h = 0; h < H; ++h) {
-            x[(size_t)t * H + h] = f32_to_bf16_rtne_ref((float)(t + 1) * 0.125f + (float)(h % 7) * 0.25f);
-        }
-        for (int tap = 0; tap < TAPS; ++tap) {
-            for (int g = 0; g < NG; ++g) {
-                delta[(size_t)t * dpitch + (size_t)tap * NG + g] =
-                    f32_to_bf16_rtne_ref(0.0625f * (float)(tap + 1));
-            }
-        }
-    }
-    for (int tap = 0; tap < TAPS; ++tap) {
-        for (int h = 0; h < H; ++h) {
-            base[(size_t)tap * H + h] = f32_to_bf16_rtne_ref(0.5f / (float)(tap + 1));
-        }
-    }
-
-    dflash_conv_t4_g16_host_ref(x.data(), delta.data(), base.data(), out.data(), T, H, dpitch, NG, B);
-
-    /* At t = 16 (start of block 1), taps >= 1 must be masked out: only tap 0 contributes. */
-    const float b0 = bf16_to_f32_ref(base[0]);
-    const float d0 = bf16_to_f32_ref(delta[16 * dpitch]);
-    const float x16 = bf16_to_f32_ref(x[16 * H]);
-    CHECK_EQ(out[16 * H], f32_to_bf16_rtne_ref((b0 + d0) * x16));
-
-    /* At t = 3 (inside block 0), all 4 taps (0, 1, 2, 3) contribute. */
-    float sum3 = 0.0f;
-    for (int tap = 0; tap < TAPS; ++tap) {
-        const float bt = bf16_to_f32_ref(base[(size_t)tap * H]);
-        const float dt = bf16_to_f32_ref(delta[(size_t)3 * dpitch + (size_t)tap * NG]);
-        const float xt = bf16_to_f32_ref(x[(size_t)(3 - tap) * H]);
-        sum3 += (bt + dt) * xt;
-    }
-    CHECK_EQ(out[3 * H], f32_to_bf16_rtne_ref(sum3));
-}
-
 TEST(r4d_rows_pitch_enforces_rank3_contiguity) {
     auto mk3 = [](int64_t d0, int64_t d1, int64_t d2, int64_t s0, int64_t s1, int64_t s2) {
         RadTensor t{};
@@ -545,20 +434,8 @@ TEST(r4d_rows_pitch_enforces_rank3_contiguity) {
     CHECK_EQ(r4d_rows_pitch(&noncontig, 128, &rows), -1LL);
 }
 
-TEST(r4d_f2bf_preserves_nans_and_kfd_topology_parses_non_decimal_lines) {
-    /* 1. All 7 NaN bit patterns must quiet to BF16 NaN (exponent 0x7f80, non-zero mantissa). */
-    const uint32_t nan_bits[] = {
-        0x7fffffffu, 0x7fff8000u, 0xffffffffu, 0xffff8000u,
-        0x7f800001u, 0x7f807fffu, 0x7f808000u,
-    };
-    for (uint32_t u : nan_bits) {
-        float f = 0.0f;
-        std::memcpy(&f, &u, sizeof(f));
-        const uint16_t bf = r4d_f2bf(f);
-        CHECK((bf & 0x7fffu) > 0x7f80u);
-    }
-
-    /* 2. Synthetic KFD topology directories with non-decimal lines before gfx_target_version. */
+TEST(kfd_topology_parses_non_decimal_lines) {
+    /* Synthetic KFD topology directories with non-decimal lines before gfx_target_version. */
     auto run_kfd_case = [](const char* props) -> int {
         char tmpl[] = "/tmp/r4d_kfd_XXXXXX";
         char* dir = mkdtemp(tmpl);

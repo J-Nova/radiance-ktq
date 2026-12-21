@@ -14,11 +14,10 @@
 #include <cmath>
 
 namespace {
-/* I8: the Hadamard stays f32 (no bf16 boundary), symmetric int8 codes at an f32 scale amax / 127
- * (libref's ref_dsa_query_i8). */
-template <bool I8>
-__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
-                                 long sp, int rows) {
+/* INT8 index query quantization: Hadamard in f32, symmetric int8 codes at f32 scale amax / 127
+ * (matches libref ref_dsa_query_i8). */
+__global__ void dsa_query_i8_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
+                                    long sp, int rows) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -28,21 +27,14 @@ __global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, lo
     float am = 1e-4f;
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
-        v[d] = I8 ? v[d] * 0.08838834764831845f
-                  : bf16_to_f32(f32_to_bf16(v[d] * 0.08838834764831845f));
+        v[d] = v[d] * 0.08838834764831845f;
         am = fmaxf(am, fabsf(v[d]));
     }
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) am = fmaxf(am, __shfl_xor(am, mask, 32));
-    float sc;
-    if (I8) {
-        sc = am * (1.0f / 127.0f);
-    } else {
-        const uint32_t bits = __float_as_uint(am * (1.0f / 448.0f));
-        sc = __uint_as_float((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0));
-    }
+    const float sc = am * (1.0f / 127.0f);
     if (!lane) scale[(long)r * sp] = sc;
-    const uint32_t packed = q8_pack4<I8>(v[0], v[1], v[2], v[3], 1.0f / sc);
+    const uint32_t packed = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
     uint8_t* dst = q + (long)r * qp + lane * 4;
     if (((uintptr_t)dst & 3) == 0)
         *(uint32_t*)dst = packed;
@@ -71,7 +63,7 @@ int query_i8_body(const RadArgs* a, RadStream stream) {
         s.shape[1] != 1 || x.stride[1] != 1 || q.stride[1] != 1 || s.stride[1] != 1 ||
         x.stride[0] < 128 || q.stride[0] < 128 || s.stride[0] < 1)
         return RAD_E_SHAPE;
-    return R4D_EMIT(stream, (dsa_query_kernel<true>), dim3((x.shape[0] + 3) / 4), dim3(128), 0,
+    return R4D_EMIT(stream, dsa_query_i8_kernel, dim3((x.shape[0] + 3) / 4), dim3(128), 0,
                     (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
                     q.stride[0], s.stride[0], (int)x.shape[0]);
 }
@@ -192,9 +184,10 @@ int score_body(const RadArgs* a, RadStream stream) {
     const auto &bt = a->t[5], &cu = a->t[6], &nc = a->t[7], &o = a->t[8];
     const RadTensor* cu_part = rad_arg_in(a, 9);
     const long long part = r4d_geti_or(a, "row_part", -1);
-    /* 32 heads (GLM) or 16 (Hy4-flash); the rows say which they serve. */
+    /* 16 heads (FP8 or INT8) or 32 heads (INT8 only; 32-head FP8 is served by stock libr4d.so). */
     const long long H = r4d_geti_or(a, "heads", 0);
     if (H != 16 && H != 32) return RAD_E_SHAPE;
+    if (!i8 && H != 16) return RAD_E_UNSUPPORTED;
     if (q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && g.rank == 2 &&
         q.shape[0] == g.shape[0] * H && qs.shape[0] == q.shape[0]) {
         q.rank = 3;
@@ -262,7 +255,7 @@ int score_body(const RadArgs* a, RadStream stream) {
         if (rc != RAD_OK) return rc;
     }
 #define SCORE(NT) (i8 ? (H == 16 ? SCORE1(NT, 1, true) : SCORE1(NT, 2, true))                      \
-                      : (H == 16 ? SCORE1(NT, 1, false) : SCORE1(NT, 2, false)))
+                      : SCORE1(NT, 1, false))
 #define SCORE1(NT, NW, I8_)                                                                        \
     R4D_EMIT(stream, (dsa_score_kernel<NT, NW, I8_>), dim3((m.blocks + 16 * NT - 1) / (16 * NT), m.rows), \
              dim3(32 * NW), 0, (const uint8_t*)q.data, (const float*)qs.data, (const float*)g.data,     \

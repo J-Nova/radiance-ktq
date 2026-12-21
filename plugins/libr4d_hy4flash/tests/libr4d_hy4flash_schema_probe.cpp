@@ -18,13 +18,6 @@ int     r4d_rad_quant_act_fp8_grp(const RadArgs*, RadStream)            { return
 int     r4d_rad_had_quant_act_fp8(const RadArgs*, RadStream)            { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_ln_init(const RadParam*, int, int, int, void**)      { return RAD_E_UNSUPPORTED; }
 int     r4d_rad_ar_ln_host_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_hc_wide_init(const RadParam*, int, int, int, void**) { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_hc_wide_host_init(const RadParam*, int, int, int, void**) {
-    return RAD_E_UNSUPPORTED;
-}
 void    r4d_rad_ar_fini(void*)                                          {}
 int     r4d_rad_ar_rmsnorm_ihc_junction(const RadArgs*, RadStream)      { return RAD_E_UNSUPPORTED; }
-int     r4d_rad_ar_rmsnorm_ihc_junction_4rank(const RadArgs*, RadStream) {
-    return RAD_E_UNSUPPORTED;
-}
 }

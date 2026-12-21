@@ -3,41 +3,25 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from Code000-211/RadianceHy4Flash and StillDeadcode/radiance (v2.9.0), modified for KTQ.
-// r4d_ar_ihc_junction.hip -- ar_rmsnorm_ihc_junction: the exact all-reduce of a block's output with
-// Hy4-flash's iHC junction (rmsnorm_ihc_junction, r4d_ihc.h's junction_row) as its epilogue, at two
-// ranks and at four (WP16.2). Byte-identical to `[add_bf16 ->] all_reduce (exact) ->
-// rmsnorm_ihc_junction`, which is itself the five unfused ops' bytes.
+// r4d_ar_ihc_junction.hip -- 2-rank ar_rmsnorm_ihc_junction: exact all-reduce of a block's output
+// with Hy4-flash's iHC junction (rmsnorm_ihc_junction, r4d_ihc.h's junction_row) as its epilogue
+// (4-rank is served natively by stock Radiance v2.11.0 libr4d.so). Byte-identical to `[add_bf16 ->]
+// all_reduce (exact) -> rmsnorm_ihc_junction`.
 //
-//   * A block owns whole rows (the junction's norms close over a row), the partition of
-//     ar_rmsnorm_quant_i8 (r4d_rmsnorm_quant_i8.hip), whose transport this copies: at two ranks the
-//     one-shot's per-block handshake, the double-buffered slot, the device-resident sequence and the
-//     push check (r4d_ar_seq.h), so the instance (r4d_rad_ar_ln_init's, keyed {M_hi * n}) is shared
-//     with the standalone all_reduce of the same bound; at four the wide family's one-shot
-//     (r4d_ar_wide.h), as ar_rmsnorm_quant_i8_4rank and ar_hc_write_4rank ride it.
-//   * With `b` (the MoE join) each block first forms its rows' a = bf16(a + b) and stores it, as
-//     add_bf16 does, and that is the message.
-//   * The fold is the standalone exact all-reduce's arithmetic: two ranks, the f32 sum of the two
-//     bf16 values rounded once as (__hip_bfloat16) rounds (r4d_ar_oneshot_2rank_exact.hip's vadd);
-//     four ranks, fp32 from 0.0f in ascending rank, one rounding (fold_word8, as the four-rank
-//     one-shot's ar_vsum). The sum is stored back into `a` (the all-reduce is in place) and the
-//     junction then reads it.
-//   * The exact wire's coded push (two ranks, P2P, from the fused writes' 512 KiB floor, rows of
-//     whole 256 values): r4d_ar_arc2.h's slot layout over r4d_ar_arc.h's lossless chunk codec,
-//     about 12.1 bits a value on the link, ported with flint-perf affd49b0 (where it carries
-//     ar_rmsnorm_had_quant_i8g's exact wire). The peer decodes the very bf16 words the plain push
-//     would have carried and folds them in the same arithmetic, so every output is the plain
-//     wire's byte for byte. The norms and the calibration read the sum, so the lossy (rotated)
-//     wire is never taken here.
+//   * A block owns whole rows (or wave splits at M <= kSplitRows): one-shot per-block handshake,
+//     double-buffered slot, device-resident sequence, and push check (r4d_ar_seq.h).
+//   * With `b` (the MoE join) each block first forms its rows' a = bf16(a + b) and stores it.
+//   * The fold is the exact two-rank f32 sum rounded once as (__hip_bfloat16) rounds.
+//   * The exact wire's coded push (P2P, >= 512 KiB, n % 256 == 0) uses r4d_ar_arc2.h's lossless
+//     chunk codec (~12.1 bits per bf16 value), producing bit-identical outputs to the raw push.
 //
-// The fold reads every source of a word before it stores it, by the thread that pushed it; no peer
-// reads this rank's `a`, so in place is safe. 512 threads a block; LDS n bf16 + about 1 KiB.
+// 512 threads a block; LDS n bf16 + about 1 KiB.
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
 #include <type_traits>
 #include "r4d_chain.h"
 #include "r4d_ar_seq.h"
-#include "r4d_ar_wide.h"
 #include "r4d_ar_arc.h"
 #include "r4d_ar_arc2.h"
 #include "r4d_ihc.h"
@@ -77,29 +61,6 @@ __device__ __forceinline__ int4 arij_fold2(const int4 a, const int4 b) {
         o[k] = bf16_pack_hi(bf16_hi_rne_nan(bf16w_lo(wa[k]) + bf16w_lo(wb[k])),
                             bf16_hi_rne_nan(bf16w_hi(wa[k]) + bf16w_hi(wb[k])));
     return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
-}
-
-// The four-rank fold of a word (fold_word8, r4d_rmsnorm_quant_i8.hip): fp32 from 0.0f, the sources
-// in ascending rank, one rounding through bf16_hi_rne_nan.
-template <int WS>
-__device__ __forceinline__ int4 arij_foldN(const int4* const* src4, size_t k) {
-    int4 v[WS];
-#pragma unroll
-    for (int r = 0; r < WS; ++r) v[r] = src4[r][k];
-    float acc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-#pragma unroll
-    for (int r = 0; r < WS; ++r) {
-        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
-    }
-    int4 a;
-    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
-    return a;
 }
 
 // add_bf16's word: bf16(f32(a) + f32(b)).
@@ -260,56 +221,6 @@ __global__ __launch_bounds__(kThreads) void ar_ihc_junction_2rank_kernel(
     if (CH::on) r4d_chain_done();
 }
 
-// ---- four ranks: the wide family's exact one-shot (r4d_ar_oneshot_Nrank_exact.hip), as
-// ar_rmsnorm_quant_i8_wide_kernel rides it, with the junction as its epilogue.
-// R4DArWidePeers<int4, 3> carries no padding (checked in r4d_ar_wide.h), so it is passed directly
-// by value without an intermediate local copy.
-template <int HC, bool POST, bool TAIL, bool ADD, class CH>
-__global__ __launch_bounds__(kThreads) void ar_ihc_junction_4rank_kernel(
-    R4D_ARIJ_ROWPARAMS, R4DArWidePeers<int4, 3> peers, const int4* __restrict__ my_base,
-    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs, int slot_stride16,
-    int rank, int drain, int acq, int pub) {
-    constexpr int WS = 4, NPEERS = WS - 1;
-    if (CH::on) r4d_chain_wait();
-    R4D_DYN_LDS(uint4, jbuf);
-    __shared__ JuncLds<HC, POST> L;
-    __shared__ unsigned int s_seq, s_slot;
-    const int bk = (int)blockIdx.x, nb = (int)gridDim.x, tid = (int)threadIdx.x;
-    const int r0 = (int)(((long)bk * M) / nb), r1 = (int)(((long)(bk + 1) * M) / nb);
-    const int wpr = (int)(r.n >> 3);
-    const int k0 = r0 * wpr, k1 = r1 * wpr;
-    int4* const a4 = (int4*)a;
-
-    r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
-    const unsigned int s = s_seq;
-    const int parity = (int)s_slot;
-    int4* ps[NPEERS];
-#pragma unroll
-    for (int p = 0; p < NPEERS; ++p)
-        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
-    for (int k = k0 + tid; k < k1; k += kThreads) {
-        int4 v = a4[k];
-        if (ADD) {
-            const int row = k / wpr, q = k - row * wpr;
-            v = arij_add(v, b + (size_t)row * bp + 8 * q);
-            a4[k] = v;
-        }
-#pragma unroll
-        for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
-    }
-    r4d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * s, drain, acq, pub);
-
-    const int4* src4[WS];
-#pragma unroll
-    for (int q = 0; q < WS; ++q)
-        src4[q] = q == rank ? (const int4*)a4
-                            : my_base + ((size_t)parity * WS + q) * (size_t)slot_stride16;
-    for (int k = k0 + tid; k < k1; k += kThreads) a4[k] = arij_foldN<WS>(src4, (size_t)k);
-    __syncthreads();
-    arij_rows<HC, POST, TAIL>(L, (uint16_t*)jbuf, a, r, r0, r1, pp, hp, xnp, yp, xp);
-    if (CH::on) r4d_chain_done();
-}
-
 // A block count off the full-card cliff (r4d_cliff_rows): one block fewer where the grid's waves
 // would land on it. Blocks own whole rows by an even split, so the bytes do not depend on the count,
 // and every rank derives the same count from the same M.
@@ -383,77 +294,5 @@ extern "C" int r4d_ar_ihc_junction_2rank(long peer_scratch, long my_scratch, lon
 #undef R4D_ARIJ2_C
 #undef R4D_ARIJ2_S
 #undef R4D_ARIJ2_K
-    return rc == RAD_OK ? 0 : -4;
-}
-
-// The four-rank launch: r4d_ar_rmsnorm_quant_i8_4rank's IPC arguments and checks, one-shot only.
-extern "C" int r4d_ar_ihc_junction_4rank(long peer_scratch0, long peer_scratch1,
-                                         long peer_scratch2, long peer_flags0, long peer_flags1,
-                                         long peer_flags2, long my_scratch, long my_flags,
-                                         long seq_ctrs, long slot_stride16, const void* jv,
-                                         int rank, long stream, int nblocks, int drain, int acq,
-                                         int pub, int chain) {
-    constexpr int WS = 4, NPEERS = WS - 1;
-    const R4dIhcJunction& j = *(const R4dIhcJunction*)jv;
-    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
-    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
-    if (!my_scratch || !my_flags || !seq_ctrs) return -1;
-    if (rank < 0 || rank >= WS) return -1;
-    if (j.ap != (long long)j.r.n) return -2;
-    if ((long)j.M * j.r.n / 8 > slot_stride16) return -7;
-    const int M = (int)j.M;
-    R4DArWidePeers<int4, NPEERS> peers;
-    std::memset(&peers, 0, sizeof peers);
-    for (int i = 0; i < NPEERS; ++i) {
-        if (!ps[i] || !pf[i]) return -1;
-        peers.scratch[i] = (int4*)ps[i];
-        peers.flags[i] = (unsigned int*)pf[i];
-        peers.rank[i] = i < rank ? i : i + 1;
-    }
-    int nb = nblocks < 1 ? 1 : nblocks;
-    if (nb > M) nb = M;
-    if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
-    nb = arij_off_cliff(nb);
-    try {
-        const long slot_bytes = 2L * WS * slot_stride16 * 16;
-        const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
-        r4d_ar_check_extent(my_scratch, slot_bytes, "ar_rmsnorm_ihc_junction", "my_scratch");
-        r4d_ar_check_extent(my_flags, flag_bytes, "ar_rmsnorm_ihc_junction", "my_flags");
-        r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
-                            "ar_rmsnorm_ihc_junction", "seq_ctrs");
-        for (int i = 0; i < NPEERS; ++i) {
-            r4d_ar_check_extent(ps[i], slot_bytes, "ar_rmsnorm_ihc_junction", "peer scratch");
-            r4d_ar_check_extent(pf[i], flag_bytes, "ar_rmsnorm_ihc_junction", "peer flags");
-        }
-    } catch (...) {
-        return -8;
-    }
-    const bool ch = chain != 0;
-    const bool add = j.b != nullptr;
-    const uint32_t lds = j.r.n * 2u;
-#define R4D_ARIJ4_K(HC_, PO_, TA_, AD_, CH_)                                                       \
-    R4D_EMIT((RadStream)stream, (ar_ihc_junction_4rank_kernel<HC_, PO_, TA_, AD_, CH_>),          \
-             dim3((uint32_t)nb), dim3(kThreads), lds, j.a, j.b, j.r, (uint64_t)j.bp,               \
-             (uint64_t)j.pp, (uint64_t)j.hp, (uint64_t)j.xnp, (uint64_t)j.yp, (uint64_t)j.xp,       \
-             (int64_t)M, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,     \
-             (int)slot_stride16, rank, drain, acq, pub)
-#define R4D_ARIJ4_C(HC_, PO_, TA_, AD_)                                                            \
-    (ch ? R4D_ARIJ4_K(HC_, PO_, TA_, AD_, r4dchain) : R4D_ARIJ4_K(HC_, PO_, TA_, AD_, R4dUnchained))
-#define R4D_ARIJ4_A(HC_, PO_, TA_)                                                                 \
-    (add ? R4D_ARIJ4_C(HC_, PO_, TA_, true) : R4D_ARIJ4_C(HC_, PO_, TA_, false))
-#define R4D_ARIJ4_HC(HC_)                                                                          \
-    rc = !j.tail ? R4D_ARIJ4_A(HC_, false, false)                                                  \
-                 : j.post ? R4D_ARIJ4_A(HC_, true, true) : R4D_ARIJ4_A(HC_, false, true)
-    int rc;
-    switch (j.hc) {
-        case 2: R4D_ARIJ4_HC(2); break;
-        case 4: R4D_ARIJ4_HC(4); break;
-        case 8: R4D_ARIJ4_HC(8); break;
-        default: return -5;
-    }
-#undef R4D_ARIJ4_HC
-#undef R4D_ARIJ4_A
-#undef R4D_ARIJ4_C
-#undef R4D_ARIJ4_K
     return rc == RAD_OK ? 0 : -4;
 }

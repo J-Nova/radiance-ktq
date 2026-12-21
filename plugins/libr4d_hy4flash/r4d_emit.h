@@ -9,7 +9,7 @@
 // slot's bytes without conversion, so a `long long` passed for a `uint32_t` parameter would fill a
 // four-byte slot with eight bytes and corrupt every later argument. r4d_emit takes the kernel
 // typed, converts every argument to its declared parameter type, and checks the arity at compile
-// time. It also traces each dispatch under RAD_R4D_TRACE and feeds r4d_record_dispatches (r4d.h).
+// time. It also traces each dispatch under RAD_R4D_TRACE.
 
 #ifndef R4D_EMIT_H
 #define R4D_EMIT_H
@@ -22,12 +22,6 @@
 
 #include "rad_abi.h"
 #include "r4d_args.h"
-
-/* r4d_record_dispatches' log (r4d_rows.cpp): while `r4d_dispatch_log` is set, each launch appends
- * its function and counts it in `r4d_dispatch_n`, which may run past `r4d_dispatch_cap`. */
-extern const void** r4d_dispatch_log;
-extern int          r4d_dispatch_cap;
-extern int          r4d_dispatch_n;
 
 /* `func` is the kernel's host stub; for a template, the instantiation's own symbol. */
 template <class... P, class... A>
@@ -44,10 +38,6 @@ inline int r4d_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     }, vals);
     params[sizeof...(P)] = nullptr;
 
-    if (r4d_dispatch_log) {
-        if (r4d_dispatch_n < r4d_dispatch_cap) r4d_dispatch_log[r4d_dispatch_n] = func;
-        ++r4d_dispatch_n;
-    }
     /* Trace the dispatch before submitting it: a fault inside the driver leaves only this frame,
      * with the geometry in reused registers and the kernel a stub address. An `emit` with no
      * `ret` after it is the faulting dispatch; flushed because the fault may be next. Each line is

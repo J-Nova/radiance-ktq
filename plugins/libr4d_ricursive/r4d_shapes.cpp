@@ -96,25 +96,6 @@ extern "C" int r4d_shape_attn_paged(const RadParam* p, int n_p, int operand, Rad
     R4D_PICK(l);
 }
 
-/* dflash_conv: x [T, H], delta [T, 2, taps, NG], base [taps, H], out [T, H]. */
-extern "C" int r4d_shape_dflash_conv(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
-    const int64_t T    = pi(p, n_p, "T");
-    const int64_t H    = pi(p, n_p, "hidden_size");
-    const int64_t taps = pi(p, n_p, "taps");
-    const int64_t NG   = pi(p, n_p, "NG");
-    const int64_t grp  = pi(p, n_p, "group_size");
-    const uint32_t D   = dt_act(p, n_p, "dtype");
-    if (T <= 0 || H <= 0 || grp <= 0 || NG <= 0 || taps <= 0) return RAD_E_UNSUPPORTED;
-    if (H % (grp * 8) || NG != H / grp) return RAD_E_UNSUPPORTED;
-    const RadOpdDesc l[] = {
-        opd(D, T, H),
-        opd(D, T, 2, taps, NG),
-        opd(D, taps, H),
-        opd(D, T, H),
-    };
-    R4D_PICK(l);
-}
-
 /* dflash_conv_quant_fp8: x [T, H], delta [T, taps*NG], base [taps, H], q [T, H] f8e4m3,
  * scale [T, H/group] f32. */
 extern "C" int r4d_shape_dflash_conv_quant_fp8(const RadParam* p, int n_p, int operand,

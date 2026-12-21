@@ -47,7 +47,6 @@
 // data; a smaller RC shortens stage 1's chain at a risk that falls fast with the chunk count (at
 // R=32, RC=8 and 64 chunks it takes nine of the 32 in one sixty-fourth of the row). A caller that
 // rescores exactly then loses a candidate, not correctness.
-#include "r4d.h"
 #include "r4d_emit.h"
 #include "r4d_args.h"
 #include "r4d_common.h"
@@ -125,12 +124,7 @@ __device__ __forceinline__ unsigned long long tk_round(unsigned long long* t) {
   return m;
 }
 
-// One element of the row as stage 1 ranks it. A bf16 plane is read as is. An f32 plane (the
-// cast_row_topk op: a head's f32 logits) is rounded here exactly as `cast` f32 -> bf16 rounds it
-// (r4d_encoder_bf16.hip's narrow_bf16_kernel calls this same f32_to_bf16, NaN included), so the
-// keys, and so every selection and every reported value, are those of the bf16 plane the cast
-// would have written. The cast's launch and its plane are what this saves.
-__device__ __forceinline__ unsigned short tk_bf(unsigned short v) { return v; }
+// An f32 plane (cast_row_topk) is rounded to bf16 on read via f32_to_bf16.
 __device__ __forceinline__ unsigned short tk_bf(float v) { return f32_to_bf16(v); }
 
 // The R winners of row m over its n stage-1 survivors at P, written by one wave (`lane` 0..31).
@@ -207,9 +201,9 @@ struct R4dTopkOut {
 // the row's NCH * RC candidates, exactly as stage 2's kernel would (the same function on the same
 // keys), so the outputs are the two-launch form's bytes. The waves of a row are spread over blocks
 // that share nothing, so the arrival is a wave's, not a block's: no barrier is added.
-template <int PT, class XT, int PT2>
-__device__ __forceinline__ void r4d_rowtopk_stage1_body(
-    const XT* __restrict__ Y, unsigned long long* __restrict__ P,
+template <int PT, int PT2>
+__device__ __forceinline__ void r4d_rowtopk_f32_stage1_body(
+    const float* __restrict__ Y, unsigned long long* __restrict__ P,
     int N, int RC, int NCH, int CH, const R4dTopkOut& o) {
   // WPB independent waves per block, each on its own chunk, sharing nothing. Grouping them only
   // matters because 32-thread blocks exhaust the CU's workgroup slots before its wave slots.
@@ -225,16 +219,8 @@ __device__ __forceinline__ void r4d_rowtopk_stage1_body(
 #pragma unroll
   for (int q = 0; q < PT; q++) t[q] = 0ull;
 
-  const XT* row = Y + (size_t)m * N;
-  // A lane takes every 32nd group of eight columns, whatever the element: eight bf16 are one
-  // 16-byte load, eight f32 two. The slices, and so what a lane's list of PT can hold, are the
-  // same for both planes. The wave moves 512 (1024) contiguous bytes per issue. U groups are
-  // loaded before the first is consumed, since the insert chain would otherwise put a memory
-  // latency between consecutive loads: UNROLL for bf16, half that for f32, so a lane has the same
-  // UNROLL 16-byte loads in flight either way (and an f32 instance keeps its bf16 twin's waves a
-  // SIMD; at PT 2 a full UNROLL of f32 groups costs four). How many groups a pass takes does not
-  // change which lane reads a group, so not what a lane's list holds.
-  constexpr int NV = (int)sizeof(XT) / 2;   // 16-byte loads a group of eight
+  const float* row = Y + (size_t)m * N;
+  constexpr int NV = 2;   // 16-byte loads per group of eight f32 values
   constexpr int U = R4D_TOPK_UNROLL / NV;
   const int v0 = c0 >> 3, v1 = c1 >> 3;
   const int step = R4D_TOPK_WAVE * U;
@@ -245,39 +231,23 @@ __device__ __forceinline__ void r4d_rowtopk_stage1_body(
     for (int u = 0; u < U; u++)
 #pragma unroll
       for (int h = 0; h < NV; h++)
-        p[u][h] = *(r4d_tk_gv4)(row + (size_t)(v + u * R4D_TOPK_WAVE) * 8 + h * (8 / NV));
+        p[u][h] = *(r4d_tk_gv4)(row + (size_t)(v + u * R4D_TOPK_WAVE) * 8 + h * 4);
 #pragma unroll
     for (int u = 0; u < U; u++) {
       const unsigned base = (unsigned)((v + u * R4D_TOPK_WAVE) * 8);
-      if constexpr (NV == 1) {
 #pragma unroll
-        for (int e = 0; e < 4; e++) {
-          tk_insert<PT>(t, tk_key((unsigned short)(p[u][0][e] & 0xFFFFu), base + 2 * e));
-          tk_insert<PT>(t, tk_key((unsigned short)(p[u][0][e] >> 16), base + 2 * e + 1));
-        }
-      } else {
-#pragma unroll
-        for (int e = 0; e < 8; e++)
-          tk_insert<PT>(t, tk_key(tk_bf(__uint_as_float(p[u][e >> 2][e & 3])), base + e));
-      }
+      for (int e = 0; e < 8; e++)
+        tk_insert<PT>(t, tk_key(tk_bf(__uint_as_float(p[u][e >> 2][e & 3])), base + e));
     }
   }
   for (; v < v1; v += R4D_TOPK_WAVE) {
     u4v_tk p[NV];
 #pragma unroll
-    for (int h = 0; h < NV; h++) p[h] = *(r4d_tk_gv4)(row + (size_t)v * 8 + h * (8 / NV));
+    for (int h = 0; h < NV; h++) p[h] = *(r4d_tk_gv4)(row + (size_t)v * 8 + h * 4);
     const unsigned base = (unsigned)(v * 8);
-    if constexpr (NV == 1) {
 #pragma unroll
-      for (int e = 0; e < 4; e++) {
-        tk_insert<PT>(t, tk_key((unsigned short)(p[0][e] & 0xFFFFu), base + 2 * e));
-        tk_insert<PT>(t, tk_key((unsigned short)(p[0][e] >> 16), base + 2 * e + 1));
-      }
-    } else {
-#pragma unroll
-      for (int e = 0; e < 8; e++)
-        tk_insert<PT>(t, tk_key(tk_bf(__uint_as_float(p[e >> 2][e & 3])), base + e));
-    }
+    for (int e = 0; e < 8; e++)
+      tk_insert<PT>(t, tk_key(tk_bf(__uint_as_float(p[e >> 2][e & 3])), base + e));
   }
   for (int i = (v1 << 3) + lane; i < c1; i += R4D_TOPK_WAVE) {
     tk_insert<PT>(t, tk_key(tk_bf(row[i]), (unsigned)i));
@@ -302,48 +272,34 @@ __device__ __forceinline__ void r4d_rowtopk_stage1_body(
     r4d_rowtopk_stage2_row<PT2>(P, o.OV, o.OI, o.OP, o.off, o.R, NCH * RC, m, lane);
   }
 }
-template <int PT>
-__global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4d_rowtopk_stage1_kernel(
-    const unsigned short* __restrict__ Y, unsigned long long* __restrict__ P,
-    int N, int RC, int NCH, int CH) {
-    r4d_rowtopk_stage1_body<PT, unsigned short, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
-}
-template <int PT>
-__global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4dchain_rowtopk_stage1(
-    const unsigned short* __restrict__ Y, unsigned long long* __restrict__ P,
-    int N, int RC, int NCH, int CH) {
-    r4d_chain_wait_vec();
-    r4d_rowtopk_stage1_body<PT, unsigned short, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
-    r4d_chain_done();
-}
 // Stage 1 over an f32 plane, for the two-launch path (R > 16, or no counter block).
 template <int PT>
 __global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4d_rowtopk_f32_stage1_kernel(
     const float* __restrict__ Y, unsigned long long* __restrict__ P,
     int N, int RC, int NCH, int CH) {
-    r4d_rowtopk_stage1_body<PT, float, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
+    r4d_rowtopk_f32_stage1_body<PT, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
 }
 template <int PT>
 __global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4dchain_rowtopk_f32_stage1(
     const float* __restrict__ Y, unsigned long long* __restrict__ P,
     int N, int RC, int NCH, int CH) {
     r4d_chain_wait_vec();
-    r4d_rowtopk_stage1_body<PT, float, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
+    r4d_rowtopk_f32_stage1_body<PT, 0>(Y, P, N, RC, NCH, CH, R4dTopkOut{});
     r4d_chain_done();
 }
 // The fused form: both stages in one launch (PT2 8 or 16, see rowtopk_sharded_emit).
-template <int PT, int PT2, class XT>
+template <int PT, int PT2>
 __global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4d_rowtopk_fused_kernel(
-    const XT* __restrict__ Y, unsigned long long* __restrict__ P,
+    const float* __restrict__ Y, unsigned long long* __restrict__ P,
     int N, int RC, int NCH, int CH, R4dTopkOut o) {
-    r4d_rowtopk_stage1_body<PT, XT, PT2>(Y, P, N, RC, NCH, CH, o);
+    r4d_rowtopk_f32_stage1_body<PT, PT2>(Y, P, N, RC, NCH, CH, o);
 }
-template <int PT, int PT2, class XT>
+template <int PT, int PT2>
 __global__ __launch_bounds__(R4D_TOPK_WAVE * R4D_TOPK_WPB) void r4dchain_rowtopk_fused(
-    const XT* __restrict__ Y, unsigned long long* __restrict__ P,
+    const float* __restrict__ Y, unsigned long long* __restrict__ P,
     int N, int RC, int NCH, int CH, R4dTopkOut o) {
     r4d_chain_wait_vec();
-    r4d_rowtopk_stage1_body<PT, XT, PT2>(Y, P, N, RC, NCH, CH, o);
+    r4d_rowtopk_f32_stage1_body<PT, PT2>(Y, P, N, RC, NCH, CH, o);
     r4d_chain_done();
 }
 
@@ -371,7 +327,7 @@ static int rowtopk_chunk_width(int N, int NCH) {
   return CH < 8 ? 8 : CH;
 }
 
-int r4d_rowtopk_bf16_chunks(int N, int NCH) {
+static int r4d_rowtopk_bf16_chunks(int N, int NCH) {
   const int CH = rowtopk_chunk_width(N, NCH);
   return (N + CH - 1) / CH;
 }
@@ -396,7 +352,7 @@ static unsigned* rowtopk_ctr(RadStream stream, long outv) {
 // VGPRs) keeps its own launch.
 static int rowtopk_sharded_emit(long y, long partial, long outv, long outi, long outp,
                                 int M, int N, int R, int RC, int NCH, int PT1, int off,
-                                RadStream stream, bool chain, bool f32) {
+                                RadStream stream, bool chain) {
   int emit_rc = RAD_OK;
   // R <= PT2 is what makes stage 2 exact for any candidates; a real limit, so checked, not
   // clamped.
@@ -411,12 +367,11 @@ static int rowtopk_sharded_emit(long y, long partial, long outv, long outi, long
   unsigned* const ctr = (R <= 16 && M <= kTopkMaxCtr) ? rowtopk_ctr(stream, outv) : nullptr;
   if (ctr) {
     const R4dTopkOut o{ (float*)outv, (int*)outi, (float*)outp, ctr, off, R };
-#define R4D_TK_F(PT, PT2, XT) R4D_EMIT(stream, (chain ? r4dchain_rowtopk_fused<PT, PT2, XT>       \
-                                                     : r4d_rowtopk_fused_kernel<PT, PT2, XT>),     \
-                                       g1, b1, 0, (const XT*)y, (unsigned long long*)partial, N,   \
-                                       RC, nch, CH, o)
-#define R4D_TK_F2(PT, XT) (R <= 8 ? R4D_TK_F(PT, 8, XT) : R4D_TK_F(PT, 16, XT))
-#define R4D_TK_FX(PT) (f32 ? R4D_TK_F2(PT, float) : R4D_TK_F2(PT, unsigned short))
+#define R4D_TK_F(PT, PT2) R4D_EMIT(stream, (chain ? r4dchain_rowtopk_fused<PT, PT2>                \
+                                                  : r4d_rowtopk_fused_kernel<PT, PT2>),            \
+                                   g1, b1, 0, (const float*)y, (unsigned long long*)partial, N,    \
+                                   RC, nch, CH, o)
+#define R4D_TK_FX(PT) (R <= 8 ? R4D_TK_F(PT, 8) : R4D_TK_F(PT, 16))
     switch (PT1) {
       case 2: return R4D_TK_FX(2);
       case 4: return R4D_TK_FX(4);
@@ -424,15 +379,12 @@ static int rowtopk_sharded_emit(long y, long partial, long outv, long outi, long
       default: return R4D_TK_FX(16);
     }
 #undef R4D_TK_FX
-#undef R4D_TK_F2
 #undef R4D_TK_F
   }
 
-#define R4D_TK_S1(PT) emit_rc = f32                                                              \
-    ? R4D_EMIT(stream, (chain ? r4dchain_rowtopk_f32_stage1<PT> : r4d_rowtopk_f32_stage1_kernel<PT>),\
-               g1, b1, 0, (const float*)y, (unsigned long long*)partial, N, RC, nch, CH)        \
-    : R4D_EMIT(stream, (chain ? r4dchain_rowtopk_stage1<PT> : r4d_rowtopk_stage1_kernel<PT>),   \
-               g1, b1, 0, (const unsigned short*)y, (unsigned long long*)partial, N, RC, nch, CH)
+#define R4D_TK_S1(PT) emit_rc = R4D_EMIT(                                                          \
+    stream, (chain ? r4dchain_rowtopk_f32_stage1<PT> : r4d_rowtopk_f32_stage1_kernel<PT>),         \
+    g1, b1, 0, (const float*)y, (unsigned long long*)partial, N, RC, nch, CH)
   switch (PT1) {
     case 2: R4D_TK_S1(2); break;
     case 4: R4D_TK_S1(4); break;
@@ -506,26 +458,21 @@ extern "C" int64_t r4d_rad_rowtopk_scratch(const RadArgs* a) {
     return (int64_t)M * nch * RC * (int64_t)sizeof(unsigned long long);
 }
 
-/* row_topk over a bf16 plane, and cast_row_topk over an f32 one: the same op on the plane `cast`
- * f32 -> bf16 would write, rounded as the plane is read (tk_bf), so the cast's launch and its
- * plane go. */
-static int rad_rowtopk(const RadArgs* a, RadStream stream, bool f32) {
+/* cast_row_topk over an f32 plane rounded to bf16 on read (tk_bf). */
+extern "C" int r4d_rad_cast_rowtopk(const RadArgs* a, RadStream stream) {
     const RadTensor *x, *idx, *val;
     long long M, N, R;
     int RC, NCH, PT1;
     int rc = topk_params(a, &x, &idx, &val, &M, &N, &R, &RC, &NCH, &PT1);
     if (rc != RAD_OK) return rc;
     if (!x || !idx || !val) return R4D_NO(RAD_E_INVAL);
-    if (f32 && x->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if (x->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(idx) || !r4d_contig(val)) return R4D_NO(RAD_E_STRIDE);
 
     const int nch = r4d_rowtopk_bf16_chunks((int)N, NCH);
     const int64_t need = (int64_t)M * nch * RC * (int64_t)sizeof(unsigned long long);
     if (!a->scratch || a->scratch_bytes < need) return R4D_NO(RAD_E_SCRATCH);
 
-    /* The vocab-parallel form; both halves optional. `vocab_off` shifts the reported columns to
-     * global ids, and `pairs` is the [M, R, 2] plane an all_gather moves. Absent and zero is the
-     * single-rank launch, bit for bit. */
     const RadTensor* pairs = r4d_opt(a, T_PAIRS);
     const long long off = r4d_geti_or(a, "vocab_off", 0);
     if (off < 0) return R4D_NO(RAD_E_SHAPE);
@@ -534,13 +481,9 @@ static int rad_rowtopk(const RadArgs* a, RadStream stream, bool f32) {
         if (r4d_numel(pairs) < M * R * 2) return R4D_NO(RAD_E_SHAPE);
     }
 
-    /* The chained forms at decode heights, where the row resolved with `chain`. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rowtopk_sharded_emit(r4d_addr(x), (long)(uintptr_t)a->scratch, r4d_addr(val),
                                 r4d_addr(idx), pairs ? r4d_addr(pairs) : 0,
-                                (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch, f32);
-}
-extern "C" int r4d_rad_cast_rowtopk(const RadArgs* a, RadStream stream) {
-    return rad_rowtopk(a, stream, true);
+                                (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);
 }
 

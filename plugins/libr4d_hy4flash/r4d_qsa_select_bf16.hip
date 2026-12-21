@@ -22,7 +22,6 @@
 //
 // Returns a RAD status rather than throwing, for the reason given in r4d_gemm_fp8a8.hip.
 
-#include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_emit.h"
@@ -780,393 +779,7 @@ __global__ __launch_bounds__(kThreads) void qsa_select_wide_kernel(
     }
 }
 
-/* Form override for tests: 0 = automatic, 1 = single-workgroup kernel, 2 = wide kernel. Does not
- * affect the split path. */
-static int g_qsa_select_form = 0;
-
-/* ===================================================== the split path, for a decode-shaped launch
- *
- * One workgroup per query leaves most of the GPU idle at decode (1 + n_spec workgroups, each
- * walking the whole block list five times; ~257 us per layer per step at 200K context).
- *
- * A chunk's local top-k contains every global top-k member of that chunk, so the block list can
- * be split exactly: if a block were in the global top-k but not its chunk's, k blocks of the chunk
- * would outrank it, hence k blocks globally. This needs the same total order on both sides: key
- * descending, then block index ascending, as the emit builds by prefix count.
- *
- * So up to kParWMax chunks per query find their local top-k in LDS, and one workgroup per query
- * merges the candidates and emits. Chunk lists are block-ordered and concatenated in chunk order,
- * so the tie rule needs no sort. The merge is not split further: its input is already small, and
- * splitting it would need a global prefix (two more kernels and dispatch gaps) for ~4% of the cost.
- *
- * Above kParM query rows the grid is wide enough and the single-workgroup kernel runs. */
-constexpr int kParM    = 32;      /* query rows the split path serves; a prefill chunk is wider */
-constexpr int kParWMax = 16;      /* chunks a query, and what the scratch is sized for */
-constexpr int kParCap  = 8192;    /* keys a chunk may stage: 32 KiB, the same budget as above */
-/* Set in a chunk's count when the chunk had more than topk live keys: the merge then knows the
- * whole list has more than topk, which the candidate count alone cannot tell at exactly topk. */
-constexpr int32_t kParOver = 1 << 30;
-
-/* The merge runs one workgroup per query (four at the decode shape), so its only parallelism is
- * within the workgroup: 1024 threads give eight waves per SIMD instead of two at 256, enough to
- * hide LDS and global latency (24 VGPRs, so occupancy is not the limit). The bin scan stays at
- * 256 threads. */
-constexpr int kMergeThreads = 1024;
-/* The local pass has many more workgroups (a query's chunks times the query rows), so a narrower
- * block -- except where the grid is small enough to sit on the card at once: up to
- * kLocalWideGrid workgroups (four verify rows over as many as kParWMax chunks) the wide block
- * hides the same latencies as the merge's. At 95K tokens of context, one sequence under the draft
- * head, the twelve local launches of a verify pass take 105 us wide against 126 (and 209 at 256
- * threads). */
-constexpr int kLocalThreads = 512, kLocalWideThreads = 1024;
-constexpr int kLocalWideGrid = 64;
-static_assert(kParCap / kLocalThreads <= 32 && kLdsCap / kMergeThreads <= 32,
-              "a thread's run of keys is a 32-bit mask (run_take)");
-
-/* Chunks for a block list of nb (at most kParWMax). Both kernels index the scratch at the fixed
- * kParWMax stride, so they agree regardless of this value. */
-static inline int par_chunks(long long nb) {
-    long long w = (nb + 4095) / 4096;
-    if (w < 1) w = 1;
-    if (w > kParWMax) w = kParWMax;
-    return (int)w;
-}
-
-/* The threshold over keys staged in LDS: the same four-digit radix and suffix scan as the
- * single-workgroup kernel, so split and unsplit selections are bit-identical.
- *
- * `every_at_want`: `want` or fewer live keys are all taken (T = 0), as the single-workgroup
- * kernel takes topk or fewer. The local pass sets it. The merge does not: its candidates can be
- * exactly the top-k of a longer list, whose ties still go last, and it never has fewer.
- *
- * Templated on the workgroup width (the merge is wider than the bin count). Above 256 threads the
- * surplus skips the bin scan; guards wrap the work, never a __syncthreads(). */
-template <int NT>
-__device__ __forceinline__ void radix_thresh(const uint32_t* __restrict__ key, int n,
-                                             uint32_t want, bool every_at_want, uint32_t* hist,
-                                             uint32_t* suf, uint32_t* wt, uint32_t* sh_T,
-                                             uint32_t* sh_need) {
-    const int t = (int)threadIdx.x;
-    uint32_t fixed = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = t; i < kBins; i += NT) hist[i] = 0;
-        __syncthreads();
-        const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
-        for (int b = t; b < n; b += NT) {
-            const uint32_t k = key[b];
-            if (k != 0u && (k & mask) == (fixed & mask))
-                atomicAdd(&hist[(k >> shift) & 255u], 1u);
-        }
-        __syncthreads();
-        bin_suffix<NT>(hist, suf, wt);
-        if (t == 0) { *sh_T = fixed; *sh_need = want - suf[0]; }
-        __syncthreads();
-        if (t < kBins) {
-            const uint32_t after = (t + 1 < kBins) ? suf[t + 1] : 0u;
-            if (suf[t] >= want && after < want) {
-                *sh_T    = fixed | ((uint32_t)t << shift);
-                *sh_need = want - after;
-            }
-        }
-        __syncthreads();
-        /* Only the first digit counts every live key (see the single-workgroup kernel). */
-        if (every_at_want && shift == 24 && suf[0] <= want) {
-            if (t == 0) { *sh_T = 0u; *sh_need = 0u; }
-            __syncthreads();
-            break;
-        }
-        fixed = *sh_T;
-        want  = *sh_need;
-    }
-}
-
-/* The qualifying set by prefix count.
- *
- * The merge must reproduce the single-workgroup kernel's table exactly (entries above the
- * threshold first, ties last): the attention sums pages in table order and float addition is not
- * associative. The local pass instead writes in block order, since the merge's tie rule reads it
- * that way. Slots come from workgroup prefix counts, never from scheduling.
- *
- * A thread owns `run` consecutive keys of the list in LDS (threads in order, so block order holds)
- * and classes them into bit masks; three workgroup prefixes over the per-thread counts then place
- * every key, two barriers each whatever the list's length (a prefix per NT keys of the list costs
- * five barriers a round, eight rounds for a chunk). `run` is at most 32. */
-struct RunTake {
-    uint32_t hi, eq, take;             /* bit j: this thread's key j is above the threshold, a tie
-                                        * at it, taken */
-    uint32_t rank_eq;                  /* ties ahead of this thread's first key */
-    uint32_t slot_hi, slot_take;       /* above-threshold and taken keys ahead of it */
-    uint32_t n_hi, n_take;             /* the workgroup's totals */
-};
-
-/* The exclusive workgroup prefix of a per-thread count, and the total. */
-template <int NT>
-__device__ __forceinline__ uint32_t run_prefix(uint32_t mine, uint32_t* wsum, int lane, int wave,
-                                               uint32_t* total) {
-    constexpr int NW = NT / kWave;
-    const uint32_t inc = r4d_wave_prefix_u32(mine, lane);
-    if (lane == kWave - 1) wsum[wave] = inc;
-    __syncthreads();
-    uint32_t before, tot;
-    counts_before<NW>(wsum, lane, wave, &before, &tot);
-    __syncthreads();
-    *total = tot;
-    return before + inc - mine;
-}
-
-/* `all`: below the top-k, everything live is in. Else keys above `T` are in and the first `need`
- * ties at `T` in list order. */
-template <int NT>
-__device__ __forceinline__ RunTake run_take(const uint32_t* __restrict__ key, int n, int run,
-                                            uint32_t T, uint32_t need, bool all, uint32_t* wsum,
-                                            int lane, int wave) {
-    RunTake r{};
-    const int i0 = (int)threadIdx.x * run;
-    for (int j = 0; j < run; ++j) {
-        const uint32_t k = i0 + j < n ? key[i0 + j] : 0u;
-        if (k != 0u && (all || k > T)) r.hi |= 1u << j;
-        if (k != 0u && !all && k == T) r.eq |= 1u << j;
-    }
-    uint32_t n_eq = 0;
-    r.rank_eq = run_prefix<NT>((uint32_t)__builtin_popcount(r.eq), wsum, lane, wave, &n_eq);
-    /* The ties this thread may take: the first `need - rank_eq` of its own. */
-    uint32_t left = r.rank_eq < need ? need - r.rank_eq : 0u, eq_take = 0u;
-    for (int j = 0; j < run && left > 0u; ++j)
-        if ((r.eq >> j) & 1u) { eq_take |= 1u << j; --left; }
-    r.take = r.hi | eq_take;
-    r.slot_hi   = run_prefix<NT>((uint32_t)__builtin_popcount(r.hi),   wsum, lane, wave, &r.n_hi);
-    r.slot_take = run_prefix<NT>((uint32_t)__builtin_popcount(r.take), wsum, lane, wave, &r.n_take);
-    return r;
-}
-
-/* ---- pass one: every chunk's own top-k, as (key, block index) in block order. */
-#define QSA_LOCAL_PARAMS                                                                        \
-    const float* __restrict__ score, const int32_t* __restrict__ bt,                            \
-    const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,                            \
-    const int32_t* __restrict__ cu,                                                             \
-    uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,              \
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int ownq
-template <bool Signed, int LT>
-__device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
-
-    __shared__ uint32_t hist[kBins], suf[kBins], wsum[LT / kWave];
-    __shared__ uint32_t sh_T, sh_need;
-    __shared__ int      sh_seq;
-    R4D_DYN_LDS(uint32_t, sh_key);
-
-    const int m = (int)blockIdx.y, c = (int)blockIdx.x;
-    const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
-
-    if (t == 0) { sh_seq = 0; cc[(size_t)m * kParWMax + c] = 0; }
-    __syncthreads();
-    for (int i = t; i < nseq; i += LT)
-        if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
-    const int seq = sh_seq;
-    const int p   = pos ? pos[m] : 0;
-    const int own = (p + 1 - ownq) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
-
-    const int lo = c * chunk;
-    if (lo >= n) return;
-    const int hi = (lo + chunk) < n ? (lo + chunk) : n;
-    const int cn = hi - lo;
-
-    const float*   sc = score + (size_t)m * s_ld;
-    const int32_t* tb = bt    + (size_t)seq * t_ld;
-    /* A thread's scores and pages (every LT-th of the chunk) are all loaded before the first key
-     * is staged: one round trip instead of one a key. */
-    {
-        constexpr int kPre = kParCap / LT;
-        float   sv[kPre];
-        int32_t pv[kPre];
-#pragma unroll
-        for (int u = 0; u < kPre; ++u) {
-            const int i = t + u * LT;
-            sv[u] = 0.0f; pv[u] = -1;
-            if (i < cn) { sv[u] = sc[lo + i]; pv[u] = tb[lo + i]; }
-        }
-#pragma unroll
-        for (int u = 0; u < kPre; ++u) {
-            const int i = t + u * LT;
-            if (i < cn) sh_key[i] = keyof<Signed>(sv[u], pv[u]);
-        }
-    }
-    __syncthreads();
-
-    const bool all = cn <= topk;
-    uint32_t T = 0u, need = 0u;
-    if (!all) {
-        radix_thresh<LT>(sh_key, cn, (uint32_t)topk, true, hist, suf, wsum, &sh_T, &sh_need);
-        T = sh_T; need = sh_need;
-    }
-    /* A threshold means more than topk live keys here, so more than topk in the whole list. */
-    const bool over = !all && T != 0u;
-
-    /* In block order: the merge breaks ties by block index. */
-    uint32_t* dk = ck + (size_t)(m * kParWMax + c) * topk;
-    int32_t*  di = ci + (size_t)(m * kParWMax + c) * topk;
-    const int run = (cn + LT - 1) / LT;
-    const RunTake r = run_take<LT>(sh_key, cn, run, T, need, all, wsum, lane, wave);
-    for (int j = 0; j < run; ++j) {
-        if (!((r.take >> j) & 1u)) continue;
-        const uint32_t slot = r.slot_take + (uint32_t)__builtin_popcount(r.take & ((1u << j) - 1u));
-        if (slot >= (uint32_t)topk) continue;
-        const int i = t * run + j;
-        dk[slot] = sh_key[i];
-        /* Store the page, not the block index: resolving it here spreads the dependent load
-         * over many workgroups instead of the merge's few. The merge breaks ties by list
-         * position (block-ordered), never by index. A taken candidate has k != 0, so its
-         * page is live. */
-        di[slot] = tb[lo + i];
-    }
-    if (t == 0) cc[(size_t)m * kParWMax + c] =
-        (int32_t)(r.n_take < (uint32_t)topk ? r.n_take : (uint32_t)topk) | (over ? kParOver : 0);
-}
-/* The kernel around the body, whose blocks return where their chunk is empty: CH `r4dchain` is the
- * chained form (r4d_chain.h). */
-template <bool Signed, int LT, class CH>
-__global__ __launch_bounds__(LT) void qsa_local_kernel(QSA_LOCAL_PARAMS) {
-    if (CH::on) r4d_chain_wait();
-    qsa_local_body<Signed, LT>(score, bt, nc, pos, cu, ck, ci, cc, nb, topk, ratio, nseq, s_ld,
-                               t_ld, chunk, ownq);
-    if (CH::on) r4d_chain_done();
-}
-#undef QSA_LOCAL_PARAMS
-
-/* ---- pass two: merge the chunk lists and emit the page-id table. */
-template <bool Signed, class CH>
-__global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
-    const uint32_t* __restrict__ ck, const int32_t* __restrict__ ci,
-    const int32_t* __restrict__ cc, const int32_t* __restrict__ bt,
-    const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu,
-    int32_t* __restrict__ sel, int32_t* __restrict__ nsel, int32_t* __restrict__ seqused,
-    int nb, int topk, int ratio, int nseq, int t_ld, int o_ld, int nchunk, int ownq, int tw) {
-    /* CH `r4dchain` is the chained form (r4d_chain.h): no block or thread returns before the end. */
-    if (CH::on) r4d_chain_wait();
-
-    constexpr int NT = kMergeThreads;
-    __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
-    __shared__ uint32_t sh_T, sh_need, sh_tot, sh_over;
-    __shared__ int      sh_seq, sh_off[kParWMax + 1];
-    R4D_DYN_LDS(uint32_t, sh_key);
-
-    const int m = (int)blockIdx.x;
-    const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
-
-    if (t == 0) sh_seq = 0;
-    __syncthreads();
-    for (int i = t; i < nseq; i += NT)
-        if (m >= cu[i] && m < cu[i + 1]) sh_seq = i;
-    __syncthreads();
-    const int seq = sh_seq;
-    const int p   = pos ? pos[m] : 0;
-    const int own = (p + 1 - ownq) / ratio;
-    int n = nc[seq] < nb ? nc[seq] : nb;
-    if (own < n) n = own;
-
-    /* Chunk offsets: the first wave loads a chunk's count a lane and takes their prefix, one
-     * round trip for all of them (nchunk <= kParWMax lanes). */
-    {
-        const int32_t  v   = t < nchunk ? cc[(size_t)m * kParWMax + t] : 0;
-        const uint32_t cnt = (uint32_t)(v & ~kParOver);
-        const uint32_t inc = r4d_wave_prefix_u32(cnt, lane);
-        const unsigned long long ov = __ballot(t < nchunk && (v & kParOver) != 0);
-        if (t < nchunk) sh_off[t] = (int)(inc - cnt);
-        if (t == nchunk - 1) { sh_off[nchunk] = (int)inc; sh_tot = inc; }
-        if (t == 0) sh_over = ov != 0ull ? 1u : 0u;
-    }
-    __syncthreads();
-    const int tot = (int)sh_tot;
-
-    /* The candidates into LDS in list order. A thread's keys (every NT-th of the list) are all
-     * loaded before the first is stored: one round trip, where a pass per chunk made one for each
-     * of the nchunk lists. */
-    {
-        constexpr int kPre = kLdsCap / NT;
-        uint32_t kv[kPre];
-#pragma unroll
-        for (int u = 0; u < kPre; ++u) {
-            const int i = t + u * NT;
-            kv[u] = 0u;
-            if (i < tot) {
-                int c = nchunk - 1;
-                while (c > 0 && sh_off[c] > i) --c;
-                kv[u] = ck[(size_t)(m * kParWMax + c) * topk + (i - sh_off[c])];
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < kPre; ++u) {
-            const int i = t + u * NT;
-            if (i < tot) sh_key[i] = kv[u];
-        }
-    }
-    __syncthreads();
-
-    /* Everything, in block order, exactly when the single-workgroup kernel takes everything: at
-     * most topk blocks, or topk or fewer live. With no chunk over topk the candidates are every
-     * live key, so their count is the live count; a chunk over topk means more than topk live,
-     * and then exactly topk candidates are the top-k, whose ties go last. */
-    const bool all = n <= topk || (!sh_over && tot <= topk);
-    uint32_t T = 0u, need = 0u;
-    if (!all) {
-        radix_thresh<NT>(sh_key, tot, (uint32_t)topk, false, hist, suf, wsum, &sh_T, &sh_need);
-        T = sh_T; need = sh_need;
-    }
-
-    const int32_t* tb = bt  + (size_t)seq * t_ld;
-    int32_t*       ou = sel + (size_t)m * o_ld;
-    const int run = (tot + NT - 1) / NT;
-    const RunTake r = run_take<NT>(sh_key, tot, run, T, need, all, wsum, lane, wave);
-    for (int j = 0; j < run; ++j) {
-        if (!((r.take >> j) & 1u)) continue;
-        const int i = t * run + j;
-        /* The candidate's chunk, from the offsets. */
-        int c = nchunk - 1;
-        while (c > 0 && sh_off[c] > i) --c;
-        /* Already a page (resolved by the local pass); tb is still needed for the partial
-         * page. */
-        const int32_t page = ci[(size_t)(m * kParWMax + c) * topk + (i - sh_off[c])];
-        /* The single-workgroup kernel's layout: above the threshold first, ties last. */
-        const uint32_t below = (1u << j) - 1u;
-        if ((r.hi >> j) & 1u) {
-            const uint32_t slot = r.slot_hi + (uint32_t)__builtin_popcount(r.hi & below);
-            if (slot < (uint32_t)topk) ou[slot] = page;
-        } else {
-            ou[(uint32_t)topk - need + r.rank_eq + (uint32_t)__builtin_popcount(r.eq & below)] = page;
-        }
-    }
-    const uint32_t n_hi = r.n_hi;
-
-    /* The partial page, appended last, as in the single-workgroup kernel. */
-    if (t == 0) {
-        /* Use n, not the candidate count, as the single-workgroup kernel does: above topk the
-         * table is full (ties fill it), and the merged count can fall short, which would let the
-         * padding loop overwrite ties with -1. The exception is the same as there: topk or
-         * fewer live blocks, all of them emitted. */
-        uint32_t out = all ? n_hi : (uint32_t)topk;
-        const int32_t part = ownq ? (p / ratio < tw ? tb[p / ratio] : -1)
-                                     : (n < nb && (p + 1) % ratio != 0) ? tb[n] : -1;
-        if (part >= 0) ou[out++] = part;
-        for (uint32_t i = out; i < (uint32_t)(topk + 1); ++i) ou[i] = -1;
-        nsel[m] = (int32_t)out;
-        const int32_t su = (int32_t)((out == 0) ? 0
-                                   : (out - 1) * (uint32_t)ratio + (uint32_t)(p % ratio) + 1u);
-        seqused[m] = su;
-    }
-    if (CH::on) r4d_chain_done();
-}
 }  // namespace
-
-/* Split-path scratch, sized from topk alone so declare (parameters only) and issue agree: two
- * candidate planes and a count per (query, chunk) at the fixed kParM x kParWMax stride (2.1 MiB
- * at topk 512). */
-static inline int64_t par_scratch_bytes(long long topk) {
-    if (topk <= 0) return 0;
-    return (int64_t)kParM * kParWMax * topk * 8 + (int64_t)kParM * kParWMax * 4;
-}
 
 //   score [M][nb]        f32, `s_ld` elements a row (0 = nb); M is query rows
 //   bt    [nseq][nb]     i32, `t_ld` elements a row (0 = nb); page ids, -1 = absent
@@ -1180,54 +793,15 @@ template <bool Signed>
 static int r4d_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long cu, long sel,
                                    long nsel, long seqused, int M, int nb, int topk, int ratio,
                                    int nseq, int s_ld, int t_ld, int o_ld, int ownq, int tw,
-                                   void* scratch, long long scratch_bytes, RadStream stream,
-                                   bool chain) {
+                                   RadStream stream, bool chain) {
     if (!score || !bt || !nc || !cu || !sel || !nsel || !seqused) return R4D_NO(RAD_E_INVAL);
     if (M <= 0 || nb <= 0 || topk <= 0 || ratio <= 0 || nseq <= 0) return R4D_NO(RAD_E_SHAPE);
     if (!s_ld) s_ld = nb;
     if (!t_ld) t_ld = nb;
     if (!o_ld) o_ld = topk + 1;
 
-    /* The split path for decode-shaped launches when chunks and candidate lists fit LDS and
-     * scratch was given. The choice never changes the result. */
-    const int   nchunk = par_chunks(nb);
-    const int   chunk  = (int)((nb + nchunk - 1) / nchunk);
-    const int   lds    = lds_cap_of();
-    const bool  split  = M <= kParM && nchunk > 1 && scratch != nullptr &&
-                         scratch_bytes >= par_scratch_bytes(topk) &&
-                         chunk <= kParCap && chunk <= lds && nchunk * topk <= lds;
-    if (split) {
-        uint32_t* ck = (uint32_t*)scratch;
-        int32_t*  ci = (int32_t*)(ck + (size_t)kParM * kParWMax * topk);
-        int32_t*  cc = ci + (size_t)kParM * kParWMax * topk;
-        /* Each form named at its own launch, as below. */
-#define R4D_QLOC(LT_, CH_)                                                                      \
-        R4D_EMIT(stream, (qsa_local_kernel<Signed, LT_, CH_>),                                  \
-                 dim3((unsigned)nchunk, (unsigned)M), dim3(LT_),                                \
-                 (size_t)chunk * sizeof(uint32_t),                                              \
-                 (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
-                 (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nb, topk,                 \
-                 ratio, nseq, s_ld, t_ld, chunk, ownq)
-#define R4D_QMRG(CH_)                                                                           \
-        R4D_EMIT(stream, (qsa_merge_kernel<Signed, CH_>), dim3((unsigned)M),                    \
-                 dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),                 \
-                 (const uint32_t*)ck, (const int32_t*)ci, (const int32_t*)cc,                   \
-                 (const int32_t*)bt, (const int32_t*)nc, (const int32_t*)pos,                   \
-                 (const int32_t*)cu, (int32_t*)sel, (int32_t*)nsel, (int32_t*)seqused,          \
-                 nb, topk, ratio, nseq, t_ld, o_ld, nchunk, ownq, tw)
-        const bool wide = (long)M * nchunk <= kLocalWideGrid;
-        const int  rc = wide ? (chain ? R4D_QLOC(kLocalWideThreads, r4dchain)
-                                      : R4D_QLOC(kLocalWideThreads, R4dUnchained))
-                             : (chain ? R4D_QLOC(kLocalThreads, r4dchain)
-                                      : R4D_QLOC(kLocalThreads, R4dUnchained));
-        if (rc != RAD_OK) return rc;
-        return chain ? R4D_QMRG(r4dchain) : R4D_QMRG(R4dUnchained);
-#undef R4D_QLOC
-#undef R4D_QMRG
-    }
-
     /* A wide launch (prefill chunk, key cache off) takes the wide kernel. */
-    if (g_qsa_select_form == 2 || (g_qsa_select_form == 0 && M > kCacheMaxM)) {
+    if (M > kCacheMaxM) {
         return R4D_EMIT(stream, qsa_select_wide_kernel<Signed>, dim3((unsigned)M),
                         dim3(kThreads), 0,
                         (const float*)score, (const int32_t*)bt, (const int32_t*)nc,
@@ -1237,9 +811,8 @@ static int r4d_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
     }
 
     /* Never more than the table width. */
-    int cap = (M <= kCacheMaxM) ? lds_cap_of() : 0;
+    int cap = lds_cap_of();
     if (cap > nb) cap = nb;
-    /* Each form named at its own launch: a test reads the kernel a launch site names. */
 #define R4D_QSEL(CH_)                                                                           \
     R4D_EMIT(stream, (qsa_select_kernel<Signed, CH_>), dim3((unsigned)M), dim3(kThreads),       \
              (size_t)cap * sizeof(uint32_t), (const float*)score, (const int32_t*)bt,           \
@@ -1248,13 +821,6 @@ static int r4d_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
     const int rc = chain ? R4D_QSEL(r4dchain) : R4D_QSEL(R4dUnchained);
 #undef R4D_QSEL
     return rc;
-}
-
-extern "C" void r4d_qsa_select_pin_form(int form) { g_qsa_select_form = form; }
-
-/* Split-path scratch, called at declare (parameters only), so it depends on topk alone. */
-extern "C" int64_t r4d_rad_qsa_select_scratch(const RadArgs* a) {
-    return par_scratch_bytes(r4d_geti_or(a, "topk", 0));
 }
 
 // ============================================================== the plugin ABI entry point
@@ -1283,7 +849,6 @@ extern "C" int r4d_rad_qsa_select(const RadArgs* a, RadStream stream) {
      * bt[pos / ratio] is read when it lies inside the table's width `tw`. */
     const long long own = r4d_geti_or(a, "own", 0);
     if (own != 0 && own != 1) return R4D_NO(RAD_E_INVAL);
-    /* nb = min of the two widths, as in r4d_qsa_score_bf16.hip. */
     const long long M = sc->shape[0];
     const long long nb = bt->shape[1] < sc->shape[1] ? bt->shape[1] : sc->shape[1];
     if (M < 1 || nb < 1) return R4D_NO(RAD_E_SHAPE);
@@ -1297,12 +862,11 @@ extern "C" int r4d_rad_qsa_select(const RadArgs* a, RadStream stream) {
     if (r4d_numel(po) < M || r4d_numel(su) < M) return R4D_NO(RAD_E_SHAPE);
     const long long sp = r4d_row_pitch(sc), tp = r4d_row_pitch(bt), op = r4d_row_pitch(se);
     if (sp < 0 || tp < 0 || op < 0) return R4D_NO(RAD_E_STRIDE);
-    /* Scratch is optional: without enough, the non-split kernels run. */
     auto* const emit = sgn ? r4d_qsa_select_bf16_emit<true> : r4d_qsa_select_bf16_emit<false>;
     return emit(r4d_addr(sc), r4d_addr(bt), r4d_addr(nc), r4d_addr(po),
                 r4d_addr(cu), r4d_addr(se), r4d_addr(ns), r4d_addr(su),
                 (int)M, (int)nb, (int)topk, (int)ratio, (int)nseq,
-                (int)sp, (int)tp, (int)op, (int)own, (int)bt->shape[1], a->scratch, a->scratch_bytes,
-                stream, r4d_geti_or(a, "chain", 0) != 0 && M <= kCacheMaxM && g_qsa_select_form != 2);
+                (int)sp, (int)tp, (int)op, (int)own, (int)bt->shape[1],
+                stream, r4d_geti_or(a, "chain", 0) != 0 && M <= kCacheMaxM);
 }
 

@@ -19,7 +19,7 @@ namespace r4d {
 
 /* Which row's blocks: rows keep blocks of different sizes and protocols for the same output, so
  * each has its own. */
-enum class Keyed : int { SplitFp8 = 1, GdnConv, MxDecode, M2xDecode, MxGemv, RowTopk };
+enum class Keyed : int { RowTopk = 1 };
 
 /* The zeroed block of `bytes` for (row, owner, out), made on first use. `owner` is the stream for
  * a row whose launches overlap across streams, or null for one block per device. Null when it
@@ -29,10 +29,5 @@ enum class Keyed : int { SplitFp8 = 1, GdnConv, MxDecode, M2xDecode, MxGemv, Row
  * parallelism the card can be inside an all-reduce whose other half the peer rank has yet to issue;
  * if the peer's first launch then waited on this lock, neither rank would advance. */
 unsigned* keyed_block(Keyed row, const void* owner, const void* out, size_t bytes);
-
-/* State a row keeps under keys of its own, released when the memory [lo, hi) is freed. */
-using FreedFn = void (*)(const char* lo, const char* hi);
-/* Registers `f`; returns 0, so a file can register from a static initialiser. */
-int on_freed(FreedFn f);
 
 }  // namespace r4d
