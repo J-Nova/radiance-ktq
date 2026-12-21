@@ -1351,6 +1351,9 @@ static void test_qwen4_suite() {
     check_ha8("Q4 h_a8 auto pre W256 K2048 m72 tok20", make_case(72,  256, 2048, 256, 8, 20, 1, 1, 2, 16, 2), "auto", "prefill", true);
     check_ha8("Q4 h_a8 auto up W1024 K256 m64 dec",    make_case(64, 1024,  256,  32, 4,  4, 1, 1, 2, 16, 2, true, true), "auto", "decode", true);
     check_ha8("Q4 h_a8 auto up W384 K256 m64 dec",     make_case(64,  384,  256,  32, 4,  4, 1, 1, 2, 16, 2, true, true), "auto", "decode", true);
+    // Nano-95B TP2 ungated ReLU2 shape (W=2048, K=768): prefill-only H_A8=1 bit-exact parity.
+    check_ha8("Nano h_a8 auto up W2048 K768 m48 dec",  make_case(48, 2048,  768,  32, 4,  4, 1, 1, 2, 16, 2, true, true), "auto", "decode", true);
+    check_ha8("Nano h_a8 auto up W2048 K768 m48 pre",  make_case(48, 2048,  768,  32, 8, 64, 1, 1, 2, 16, 2, true, true), "auto", "prefill", true);
 
     std::printf("Q Qwen4 suite: %ld cases (%ld rows), %ld chain=0==chain=1, %ld KS checks, %ld h_a8 bit-exact checks; "
                 "worst rel_rms h %.3g pair %.3g\n",

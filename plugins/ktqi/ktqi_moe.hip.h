@@ -37,6 +37,7 @@
 // WMMA a 16 k in ascending order from zero, epilogue_block. gate_up: EPI 1 (MATS 2); down: EPI 2 with EPIC.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <atomic>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,17 @@
 #ifndef KTQR4D_NT
 #define KTQR4D_NT 1
 #endif
+
+static inline bool ktqi_chain_unbounded() {
+  static std::atomic<int> cached{-1};
+  int v = cached.load(std::memory_order_relaxed);
+  if (v < 0) {
+    const char* s = getenv("RADIANCE_CHAIN_UNBOUNDED");
+    v = (s && s[0] == '1' && !s[1]) ? 1 : 0;
+    cached.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
 
 static_assert(sizeof(KtqiMoe) <= RAD_CHAIN_KARG_OFF, "KtqiMoe must fit before RAD_CHAIN_KARG_OFF");
 static_assert(sizeof(KtqiMoe) <= 512, "KtqiMoe + implicit kernargs must fit in 768 B AQL slot");
@@ -876,6 +888,7 @@ extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream) {
       (decode && up && rot && a->moe_mode == KTQI_MOE_MODE_AUTO && g.T > KTQI_MOE_DOT_ROWS);
   const bool need_prep = !skip_prep && (can_dot || use_i8 || rot);
   const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
+  const bool chain_unbounded = use_chain && ktqi_chain_unbounded();
   if (decode && !need_prep && !acc_gather) return RAD_OK;
   KtqiMoe q = *a;
   void* args[] = {&q};
@@ -893,13 +906,14 @@ extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream) {
       if (zero_wgs > 64u) zero_wgs = 64u;
     }
     const unsigned u_wgs = 1u + zero_wgs;
-    const void* uf = (use_chain && u_wgs <= 48u) ? (const void*)ktqi_moe_units_kernel<r4dchain>
-                                                 : (const void*)ktqi_moe_units_kernel<R4dUnchained>;
+    const void* uf = (use_chain && (chain_unbounded || u_wgs <= 48u))
+                         ? (const void*)ktqi_moe_units_kernel<r4dchain>
+                         : (const void*)ktqi_moe_units_kernel<R4dUnchained>;
     if (hipLaunchKernel(uf, dim3(u_wgs), dim3(256), args, 0, st) != hipSuccess) return RAD_E_DEVICE;
   }
   if (need_prep) {
     const unsigned prep_wgs = ktqi_cliff_rows((unsigned)a->max_units, 1u, 8u);
-    const bool prep_chain = use_chain && prep_wgs <= 48u;
+    const bool prep_chain = use_chain && (chain_unbounded || prep_wgs <= 48u);
     const void* pf = decode ? moe_prep_pick<true>(gate_up, up, rot, can_dot, use_i8, prep_chain)
                             : moe_prep_pick<false>(gate_up, up, rot, can_dot, use_i8, prep_chain);
     const size_t smem = decode ? (size_t)(256 / WAVE32 + 4) * sizeof(int) : 0u;
@@ -2630,10 +2644,13 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const dim3 grid1(gx1, pad_gy(gx1), 1u);
   const dim3 grid_dn(gxdn, pad_gy(gxdn), 1u);
   const dim3 grid_ks(gx1, pad_gy(gx1 * gzks), gzks);
+  const bool chain_unbounded = use_chain && ktqi_chain_unbounded();
   auto chain_fits = [&](const dim3& gr, uint32_t wv, size_t lds_b) -> bool {
+    if (!use_chain) return false;
+    if (chain_unbounded) return true;
     const uint64_t blks = (uint64_t)gr.x * gr.y * gr.z;
     const uint64_t max_b = lds_b > 32768u ? 64ull : 128ull;
-    return use_chain && blks <= max_b && blks * (uint64_t)wv <= 384ull;
+    return blks <= max_b && blks * (uint64_t)wv <= 384ull;
   };
   if (is_auto) {
     if (decode) {
