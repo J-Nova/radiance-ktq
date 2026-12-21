@@ -168,28 +168,29 @@ __global__ __launch_bounds__(128) void ds41_moe_mxfp4_decode_kernel(
     const int tid = (int)threadIdx.x;
     const int wave = tid >> 5, lane = tid & 31;
     const int n_act = mx_compact_experts(off, m.experts, m.T, s_exp, s_r0, s_r1, s_wcnt);
-    const int n_tiles = (m.N + 3) >> 2;
-    const int total_jobs = n_act * n_tiles;
-    const int pw = m.N / m.parts;
+    const uint32_t u_n_tiles    = (uint32_t)((m.N + 3) >> 2);
+    const uint32_t u_total_jobs = (uint32_t)n_act * u_n_tiles;
+    const uint32_t u_N          = (uint32_t)m.N;
+    const uint32_t u_pw         = (uint32_t)(m.N / m.parts);
 
-    for (int job = (int)blockIdx.x; job < total_jobs; job += (int)gridDim.x) {
-        const int ai = job / n_tiles;
-        const int col = (job - ai * n_tiles) * 4 + wave;
-        if (col >= m.N) continue;
+    for (uint32_t job = blockIdx.x; job < u_total_jobs; job += gridDim.x) {
+        const uint32_t ai = job / u_n_tiles;
+        const uint32_t col = (job - ai * u_n_tiles) * 4u + (uint32_t)wave;
+        if (col >= u_N) continue;
         const int e   = (int)s_exp[ai];
         const int r0  = (int)s_r0[ai];
         const int r1  = (int)s_r1[ai];
         const int cls = e & 1;
-        const int cw  = m.n[cls] / m.parts;
-        const int part = col / pw, within = col - part * pw;
+        const uint32_t cw = (uint32_t)(m.n[cls] / m.parts);
+        const uint32_t part = col / u_pw, within = col - part * u_pw;
         const bool wvalid = within < cw;
-        const int wn = part * cw + within;
+        const uint32_t wn = part * cw + within;
         const int kc = m.k[cls];
         const int n_grp = kc >> 5;
         const uint8_t* we = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
         const uint8_t* se = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
-        const uint8_t* wbase = we + (long)wn * m.wrow[cls];
-        const uint8_t* sbase = se + (long)wn * m.srow[cls];
+        const uint8_t* wbase = we + (size_t)wn * (size_t)(uint32_t)m.wrow[cls];
+        const uint8_t* sbase = se + (size_t)wn * (size_t)(uint32_t)m.srow[cls];
 
         int rs = r0;
         for (; rs + 1 < r1; rs += 2) {
@@ -292,13 +293,14 @@ __global__ __launch_bounds__(128) void ds41_moe_mxfp4_decode_kernel(
         const int hi0 = max(lo0, min(m.T, mx_vload_i32(off + m.experts)));
         const int tail_n = lo0 + (m.T - hi0);
         if (tail_n > 0) {
-            const long total_z = (long)tail_n * m.N;
-            const long stride_z = (long)gridDim.x * blockDim.x;
-            for (long idx = (long)blockIdx.x * blockDim.x + tid; idx < total_z; idx += stride_z) {
-                const int rz = (int)(idx / m.N);
-                const int cz = (int)(idx - (long)rz * m.N);
-                const int rr = rz < lo0 ? rz : (hi0 + (rz - lo0));
-                y[(long)rr * m.yr + cz] = 0u;
+            const uint64_t total_z = (uint64_t)(uint32_t)tail_n * (uint64_t)u_N;
+            const uint64_t stride_z = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+            for (uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)(uint32_t)tid;
+                 idx < total_z; idx += stride_z) {
+                const uint32_t rz = (uint32_t)(idx / (uint64_t)u_N);
+                const uint32_t cz = (uint32_t)(idx - (uint64_t)rz * (uint64_t)u_N);
+                const uint32_t rr = rz < (uint32_t)lo0 ? rz : ((uint32_t)hi0 + (rz - (uint32_t)lo0));
+                y[(size_t)rr * (size_t)m.yr + (size_t)cz] = 0u;
             }
         }
     }
@@ -338,7 +340,8 @@ __global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
     if constexpr (CH::on) r4d_chain_wait();
     const int lane = (int)(threadIdx.x & 31u), wave = (int)(threadIdx.x >> 5);
     const int nw = (int)(blockDim.x >> 5);
-    for (long r = (long)blockIdx.x; r < rows; r += (long)gridDim.x) {
+    const uint64_t u_rows = rows > 0 ? (uint64_t)rows : 0ull;
+    for (uint64_t r = (uint64_t)blockIdx.x; r < u_rows; r += (uint64_t)gridDim.x) {
         for (int kb = wave; kb < nkb; kb += nw) {
             const int c0 = kb * 128 + lane * 4;
             float v[4], m = 0.0f;
@@ -347,10 +350,13 @@ __global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
                 const int c = c0 + j;
                 v[j] = 0.0f;
                 if (c < n) {
-                    const float g = fminf(bf16_to_f32(gu[r * gp + c]), limit);
-                    const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + c]), -limit), limit);
+                    const float g = fminf(bf16_to_f32(gu[r * (uint64_t)gp + (uint64_t)(uint32_t)c]), limit);
+                    const float u = fminf(
+                        fmaxf(bf16_to_f32(gu[r * (uint64_t)gp + (uint64_t)(uint32_t)n + (uint64_t)(uint32_t)c]),
+                              -limit),
+                        limit);
                     const uint16_t h = f32_to_bf16((g / (1.0f + expf(-g))) * u);
-                    if (y) y[r * yp + c] = h;
+                    if (y) y[r * (uint64_t)yp + (uint64_t)(uint32_t)c] = h;
                     v[j] = bf16_to_f32(h);
                 }
             }
@@ -358,10 +364,10 @@ __global__ __launch_bounds__(256) void ds41_swiglu_clamped_quant_kernel(
             for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(v[j]));
             m = r4d_wave_max(m);
             const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
-            if (lane == 0) s[r * sp + kb] = sc;
+            if (lane == 0) s[r * (uint64_t)sp + (uint64_t)(uint32_t)kb] = sc;
             const float inv = 1.0f / sc;
             const uint32_t pk = ds41_fp8_pack4(v[0], v[1], v[2], v[3], inv);
-            if (c0 < n) __builtin_memcpy(q + r * qp + c0, &pk, 4);
+            if (c0 < n) __builtin_memcpy(q + r * (uint64_t)qp + (uint64_t)(uint32_t)c0, &pk, 4);
         }
     }
     if constexpr (CH::on) r4d_chain_done();
@@ -451,10 +457,11 @@ extern "C" int r4d_rad_ds41_moe_mxfp4_decode(const RadArgs* a, RadStream stream)
     m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
 
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T / tk);
+    const bool ch_cap = chain && !r4d_ds41_chain_unbounded();
     const void* w1p = (ne > 1 && w[1]) ? w[1]->data : nullptr;
     const void* s1p = (ne > 1 && sc[1]) ? sc[1]->data : nullptr;
 
-    const unsigned grid_x = chain ? (unsigned)kMxPersistentChain : (unsigned)kMxPersistent;
+    const unsigned grid_x = ch_cap ? (unsigned)kMxPersistentChain : (unsigned)kMxPersistent;
 
 #define DS41_MX_GO(AG, SA)                                                                         \
     return R4D_CH_EMIT(chain, stream, (ds41_moe_mxfp4_decode_kernel<AG, SA, CH>),                  \
@@ -501,10 +508,12 @@ extern "C" int r4d_rad_ds41_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
     const unsigned waves = thr / 32u;
     /* Cap chained grid to <= 256 waves (<= 384 chain_room() budget) and <= 128 blocks; grid-stride
-     * row loop covers arbitrary rows (including > 65535 prefill batches). */
+     * row loop covers arbitrary rows (including > 65535 prefill batches). Lift on
+     * RADIANCE_CHAIN_UNBOUNDED=1. */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && rows <= 256LL;
+    const bool ch_cap = chain && !r4d_ds41_chain_unbounded();
     const unsigned chain_cap = (256u / waves) < 128u ? (256u / waves) : 128u;
-    const unsigned grid_x = chain
+    const unsigned grid_x = ch_cap
         ? (unsigned)(rows < (long long)chain_cap ? rows : (long long)chain_cap)
         : (unsigned)(rows < 65535LL ? rows : 65535LL);
     return R4D_CH_EMIT(chain, stream, (ds41_swiglu_clamped_quant_kernel<CH>),

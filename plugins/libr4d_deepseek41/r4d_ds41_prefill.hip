@@ -134,19 +134,22 @@ template <class CH>
 __global__ __launch_bounds__(256) void ds41_rope_rt_vec_kernel(
     uint16_t* x, long xp, int n, long rows, PfRope r, int fmt, int sc) {
     if constexpr (CH::on) r4d_chain_wait();
-    const long tid = (long)blockIdx.x * 256 + (long)threadIdx.x;
-    const long col0 = tid * 8;
-    const bool in = col0 < n;
-    const int hh = (int)(col0 / r.hd), d0 = (int)(col0 - (long)hh * r.hd - r.off);
+    const uint64_t tid = (uint64_t)blockIdx.x * 256ull + (uint64_t)threadIdx.x;
+    const uint64_t col0 = tid * 8ull;
+    const bool in = col0 < (uint64_t)(uint32_t)n;
+    const uint32_t u_hd = (uint32_t)r.hd;
+    const uint32_t hh = (uint32_t)(col0 / (uint64_t)u_hd);
+    const int d0 = (int)(col0 - (uint64_t)hh * (uint64_t)u_hd) - r.off;
     const bool rot = in && d0 >= 0 && d0 < 2 * r.half;
-    for (long g = blockIdx.y; g * 8 < rows; g += gridDim.y) {
-        const long m0 = g * 8;
+    const uint64_t u_rows = rows > 0 ? (uint64_t)rows : 0ull;
+    for (uint64_t g = (uint64_t)blockIdx.y; g * 8ull < u_rows; g += (uint64_t)gridDim.y) {
+        const uint64_t m0 = g * 8ull;
 #pragma unroll 1
-        for (int rr = 0; rr < 8; ++rr) {
-            const long m = m0 + rr;
-            if (m >= rows) break;
-            uint16_t* row = x + m * xp;
-            const long p = (long)r.pos[m * r.ps];
+        for (uint32_t rr = 0u; rr < 8u; ++rr) {
+            const uint64_t m = m0 + (uint64_t)rr;
+            if (m >= u_rows) break;
+            uint16_t* row = x + m * (uint64_t)xp;
+            const long p = (long)r.pos[(long)m * r.ps];
             if (in) {
                 const uint4 raw = *reinterpret_cast<const uint4*>(row + col0);
                 const uint16_t h[8] = {
@@ -199,18 +202,21 @@ template <class CH>
 __global__ __launch_bounds__(256) void ds41_rope_rt_scalar32_kernel(
     uint16_t* x, long xp, int n, long rows, PfRope r, int fmt, int sc) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int col = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    const bool in = col < n;
-    const int hh = col / r.hd, d = col - hh * r.hd - r.off;
+    const uint32_t col = blockIdx.x * 256u + threadIdx.x;
+    const bool in = col < (uint32_t)n;
+    const uint32_t u_hd = (uint32_t)r.hd;
+    const uint32_t hh = col / u_hd;
+    const int d = (int)(col - hh * u_hd) - r.off;
     const bool rot = in && d >= 0 && d < 2 * r.half;
     const int i = d >> 1;
     const bool is_a = (d & 1) == 0;
-    for (long m = blockIdx.y; m < rows; m += gridDim.y) {
-        uint16_t* row = x + m * xp;
+    const uint64_t u_rows = rows > 0 ? (uint64_t)rows : 0ull;
+    for (uint64_t m = (uint64_t)blockIdx.y; m < u_rows; m += (uint64_t)gridDim.y) {
+        uint16_t* row = x + m * (uint64_t)xp;
         const uint32_t h = in ? (uint32_t)row[col] : 0u;
         const uint32_t hp = r4d_xor_lane_u32<1>(h);
         float v = bf16_to_f32((uint16_t)h);
-        const long p = (long)r.pos[m * r.ps];
+        const long p = (long)r.pos[(long)m * r.ps];
         if (rot && p >= 0 && p < r.tab_rows) {
             const float c = r.cs[p * r.cp + (long)i * r.cst];
             const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];

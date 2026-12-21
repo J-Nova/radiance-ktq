@@ -11,7 +11,6 @@
 #   RADIANCE_DS41_ETP=1        (4-class _mod4 ETP for KTQ routed experts, 512 -> 64/card)
 #   RADIANCE_DS41_E2=1         (shard Engram KV projection rows across 8 ranks)
 #   RADIANCE_DS41_CHAIN=1      (chain shared stock libr4d DS41 rows)
-#   KTQI_MOE_H_A8=1            (chained Hadamard-rotated INT8 activation MoE decode)
 #   RADIANCE_DS41_AR8_TAIL=4   (2-shot ring-pipelined AR8 mHC tail from M >= 4; optional A/B)
 #
 # Optional fusions default ON in deepseek41_ktq (set =0 to A/B against unfused):

@@ -73,14 +73,18 @@ __global__ __launch_bounds__(kPairWaves * 32) void q8w_pair_kernel(
     const int nq = K >> 7;
     const v8f zero = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
-    for (int t = (int)blockIdx.x; t < total_tiles; t += (int)gridDim.x) {
-        const int by = t / n_tiles;
-        const int bx = t - by * n_tiles;
-        const bool is_b = bx >= na_tiles;
-        const int tile = is_b ? (bx - na_tiles) : bx;
-        const int n = tile * 16 + c;
-        const int m0 = by * 16;
-        const int Mp = (M_total - m0 < 16) ? (M_total - m0) : 16;
+    const uint32_t u_total_tiles = (uint32_t)total_tiles;
+    const uint32_t u_n_tiles     = (uint32_t)n_tiles;
+    const uint32_t u_na_tiles    = (uint32_t)na_tiles;
+    const uint32_t u_M_total     = (uint32_t)M_total;
+    for (uint32_t t = blockIdx.x; t < u_total_tiles; t += gridDim.x) {
+        const uint32_t by = t / u_n_tiles;
+        const uint32_t bx = t - by * u_n_tiles;
+        const bool is_b = bx >= u_na_tiles;
+        const uint32_t tile = is_b ? (bx - u_na_tiles) : bx;
+        const uint32_t n = tile * 16u + (uint32_t)c;
+        const uint32_t m0 = by * 16u;
+        const int Mp = (u_M_total - m0 < 16u) ? (int)(u_M_total - m0) : 16;
         const __hip_bfloat16* __restrict__ x = x_all + (size_t)m0 * (size_t)x_ld;
         const uint8_t* __restrict__ W = is_b ? WB : WA;
         __hip_bfloat16* __restrict__ y = is_b ? (yb_all + (size_t)m0 * (size_t)yb_ld)
@@ -172,7 +176,7 @@ __global__ __launch_bounds__(kPairWaves * 32) void q8w_pair_kernel(
             for (int w = 0; w < kPairWaves; ++w) sum += sP[w][r][cc];
             y[(size_t)r * (size_t)y_ld + (size_t)tile * 16u + (size_t)cc] = __float2bfloat16(sum);
         }
-        if (t + (int)gridDim.x < total_tiles) __syncthreads();
+        if (gridDim.x < u_total_tiles - t) __syncthreads();
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -229,9 +233,11 @@ extern "C" int r4d_rad_ds41_gemm_nt_ggml_pair(const RadArgs* a, RadStream stream
     const int total_tiles = n_tiles * m_tiles;
     const dim3 block(kPairWaves * 32);
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool ch_cap = chain && !r4d_ds41_chain_unbounded();
     /* Cap chained grid to 32 blocks x 8 waves = 256 waves (<= 384 chain_room() budget on 64-CU
-     * gfx1201, leaving 128 waves headroom for adjacent chained kernels). */
-    const unsigned grid_x = (chain && total_tiles > 32) ? 32u : (unsigned)total_tiles;
+     * gfx1201, leaving 128 waves headroom for adjacent chained kernels); lift on
+     * RADIANCE_CHAIN_UNBOUNDED=1. */
+    const unsigned grid_x = (ch_cap && total_tiles > 32) ? 32u : (unsigned)total_tiles;
     const dim3 grid(grid_x);
 
 #define DS41_Q8P_GO(MR)                                                                            \

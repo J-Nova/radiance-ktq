@@ -65,10 +65,10 @@ __device__ __forceinline__ unsigned long long walk_wave_max(unsigned long long k
 
 template <bool STAGED, bool HAS_MM, class CH>
 __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
-    const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
-    const unsigned long long* __restrict__ prev, long ppitch, int world,
+    const float* __restrict__ logits, uint32_t lpitch, const int* __restrict__ anchor, uint32_t astride,
+    const unsigned long long* __restrict__ prev, uint32_t ppitch, int world,
     const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ,
-    unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
+    unsigned long long* __restrict__ keys, uint32_t kpitch, int* __restrict__ tokens, uint32_t tpitch,
     int S, int step, int steps, int R, int V, int N, int voff, int succ_voff,
     const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt) {
     if constexpr (CH::on) r4d_chain_wait();
@@ -80,7 +80,7 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
-    const int stride_j = (int)gridDim.x * kWalkThreads;
+    const uint32_t uN = N > 0 ? (uint32_t)N : 0u;
 
     if constexpr (HAS_MM) {
         /* Stage mm_r/mm_t in LDS once so 8 uniform floats + 4 args stay out of SGPRs across STAGED. */
@@ -120,15 +120,15 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
 #pragma unroll
         for (int sl = 0; sl < kWalkSeqs; ++sl) best_k[sl] = 0ull;
 
-        for (int base = (int)blockIdx.x * kWalkThreads; base < N; base += stride_j) {
-            const int j = base + tid;
-            const bool live = j < N;
+        for (uint32_t base = blockIdx.x * (uint32_t)kWalkThreads; base < uN; ) {
+            const uint32_t j = base + (uint32_t)tid;
+            const bool live = j < uN;
             float acc[kWalkSeqs];
 #pragma unroll
             for (int sl = 0; sl < kWalkSeqs; ++sl) acc[sl] = 0.0f;
 
             if constexpr (STAGED) {
-                const int nrows = N - base < kWalkThreads ? N - base : kWalkThreads;
+                const uint32_t nrows = uN - base < (uint32_t)kWalkThreads ? (uN - base) : (uint32_t)kWalkThreads;
                 const int nch = (R + kStageElems - 1) / kStageElems;
                 r4d_u32x4 pre[kStagePieces];
                 auto load = [&](int c) {
@@ -137,8 +137,11 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
                     for (int p = 0; p < kStagePieces; ++p) {
                         const int q = p * kWalkThreads + tid, row = q >> 3, c4 = q & 7;
                         r4d_u32x4 z = { 0u, 0u, 0u, 0u };
-                        if (row < nrows && c4 < n4)
-                            z = *(const r4d_u32x4*)(succ + (long)(succ_voff + base + row) * R + c * kStageElems + c4 * 8);
+                        if ((uint32_t)row < nrows && c4 < n4)
+                            z = *(const r4d_u32x4*)(
+                                succ + (size_t)((uint32_t)succ_voff + base + (uint32_t)row) *
+                                           (size_t)(uint32_t)R +
+                                (size_t)(c * kStageElems + c4 * 8));
                         pre[p] = z;
                     }
                 };
@@ -173,7 +176,8 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
                     }
                 }
             } else if (live) {
-                const uint16_t* __restrict__ w = succ + (long)(succ_voff + j) * R;
+                const uint16_t* __restrict__ w =
+                    succ + (size_t)((uint32_t)succ_voff + j) * (size_t)(uint32_t)R;
 #pragma unroll 4
                 for (int r0 = 0; r0 < R; r0 += 8) {
                     WalkV8 v;
@@ -196,7 +200,10 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
 #pragma unroll
                 for (int sl = 0; sl < kWalkSeqs; ++sl) {
                     if (sl < ng) {
-                        float v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl];
+                        float v =
+                            logits[(size_t)(uint32_t)((g0 + sl) * steps + step) * (size_t)lpitch +
+                                   (size_t)j] +
+                            acc[sl];
                         if constexpr (HAS_MM) {
                             const float d0 = fmaxf(0.0f, smm[0] - v);
                             const float d1 = fmaxf(0.0f, v - smm[1]);
@@ -204,10 +211,13 @@ __global__ __launch_bounds__(kWalkThreads) void ds41_dspark_walk_step_kernel(
                             const float d3 = fmaxf(0.0f, v - smm[3]);
                             v = v + smm[4] * d0 + smm[5] * d1 + smm[6] * d2 * d2 + smm[7] * d3 * d3;
                         }
-                        best_k[sl] = walk_umax(best_k[sl], walk_key(v, voff + j));
+                        best_k[sl] = walk_umax(best_k[sl], walk_key(v, voff + (int)j));
                     }
                 }
             }
+            const uint32_t sj = gridDim.x * (uint32_t)kWalkThreads;
+            if (sj >= uN - base) break;
+            base += sj;
         }
 
 #pragma unroll
@@ -301,17 +311,24 @@ extern "C" int r4d_rad_ds41_dspark_walk_step(const RadArgs* a, RadStream stream)
     const bool staged = form == 1 && R <= kStageMaxRank;
     const bool has_mm = mm_r != nullptr && step < steps;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(S);
+    const bool ch_cap = chain && !r4d_ds41_chain_unbounded();
     /* Cap chained grid to 64 blocks (256 waves <= 384 chain_room() limit on 64-CU gfx1201); the
-     * column-block grid-stride loop covers any vocab shard N (TP8=16160 .. TP1=129280). */
-    const unsigned blocks = (chain && raw_blocks > 64u) ? 64u : raw_blocks;
+     * column-block grid-stride loop covers any vocab shard N (TP8=16160 .. TP1=129280). Lift on
+     * RADIANCE_CHAIN_UNBOUNDED=1. */
+    const unsigned blocks = (ch_cap && raw_blocks > 64u) ? 64u : raw_blocks;
+
+    if ((uint64_t)lpitch > UINT32_MAX || (uint64_t)astride > UINT32_MAX ||
+        (uint64_t)ppitch > UINT32_MAX || (uint64_t)kpitch > UINT32_MAX ||
+        (uint64_t)tpitch > UINT32_MAX)
+        return R4D_NO(RAD_E_SHAPE);
 
 #define DS41_WALK_GO(ST, MM)                                                                       \
     return R4D_CH_EMIT(chain, stream, (ds41_dspark_walk_step_kernel<ST, MM, CH>),                  \
                        dim3(blocks), dim3(kWalkThreads), 0,                                        \
-                       lg, (long)lpitch, (const int*)anchor->data, (long)astride,                  \
-                       pv, (long)ppitch, (int)world,                                               \
+                       lg, (uint32_t)lpitch, (const int*)anchor->data, (uint32_t)astride,          \
+                       pv, (uint32_t)ppitch, (int)world,                                           \
                        (const uint16_t*)pred->data, (const uint16_t*)succ->data,                   \
-                       ks, (long)kpitch, (int*)tokens->data, (long)tpitch,                         \
+                       ks, (uint32_t)kpitch, (int*)tokens->data, (uint32_t)tpitch,                 \
                        (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,                      \
                        (int)voff, succ_voff,                                                       \
                        mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,                       \

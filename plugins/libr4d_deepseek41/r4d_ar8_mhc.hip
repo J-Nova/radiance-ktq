@@ -6,8 +6,8 @@
  * DeepSeek-V4.1 TP8 on RDNA 4 (gfx12xx):
  *   1. `all_reduce` (world_size=8, exact=1, bf16/fp16/fp32): 1-shot & ring-pipelined 2-shot, chained.
  *   2. `all_gather` (world_size=8, bf16/fp16/f32/i32/i8/u8/fp8_e4m3): contiguous & row-interleaved, chained.
- *   3. `ar_mhc_post_collapse_rmsnorm` (world_size=8, wire=0, M=1..32): 1-shot wide + 2-shot tail, chained.
- *   4. `ar_gather_mhc_post_collapse_rmsnorm` (world_size=8, wire=0, M=1..32): 14-operand MoE gather +
+ *   3. `ar_mhc_post_collapse_rmsnorm` (world_size=8, wire=0, M=1..64): 1-shot wide + 2-shot tail, chained.
+ *   4. `ar_gather_mhc_post_collapse_rmsnorm` (world_size=8, wire=0, M=1..64): 14-operand MoE gather +
  *      shared fold + 8-rank exact AR + mHC post + collapse + rmsnorm (1-shot & 2-shot tail), chained.
  *
  * Every reduction folds ranks 0..7 in ascending rank order in FP32 from 0.0f with one rounding at
@@ -404,32 +404,33 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_kernel(
     int n16, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    const int w = (n16 + nb - 1) / nb;
-    const int start = b * w;
-    int end = start + w;
-    if (end > n16) end = n16;
+    const unsigned int u_n16 = (unsigned int)n16;
+    const unsigned int w = (u_n16 + nb - 1u) / nb;
+    const unsigned int start = b * w;
+    unsigned int end = start + w;
+    if (end > u_n16) end = u_n16;
 
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride16;
-    for (int k = start + tid; k < end; k += nt) {
+    for (unsigned int k = start + tid; k < end; k += nt) {
         const int4 v = in4[k];
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[k] = v;
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, nb, tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
-    for (int k = start + tid; k < end; k += nt)
+    for (unsigned int k = start + tid; k < end; k += nt)
         out4[k] = r4d_ar8_vsum_base<kWs, T, LANES>(my_slot, (size_t)slot_stride16, in4, rank, (size_t)k);
 
     if constexpr (CH::on) r4d_chain_done();
@@ -443,22 +444,23 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_elem_kernel(
     int nelem, int slot_stride_e, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    const int w = (nelem + nb - 1) / nb;
-    const int start = b * w;
-    int end = start + w;
-    if (end > nelem) end = nelem;
+    const unsigned int u_nelem = (unsigned int)nelem;
+    const unsigned int w = (u_nelem + nb - 1u) / nb;
+    const unsigned int start = b * w;
+    unsigned int end = start + w;
+    if (end > u_nelem) end = u_nelem;
 
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride_e;
-    for (int k = start + tid; k < end; k += nt) {
+    for (unsigned int k = start + tid; k < end; k += nt) {
         const T v = in_t[k];
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p)
@@ -466,10 +468,10 @@ __global__ __launch_bounds__(1024) void ds41_ar8_oneshot_elem_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, nb, tid);
 
     const T* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride_e;
-    for (int k = start + tid; k < end; k += nt) {
+    for (unsigned int k = start + tid; k < end; k += nt) {
         float acc = 0.0f;
 #pragma unroll 1
         for (int r = 0; r < kWs; ++r) {
@@ -492,24 +494,24 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
     int n16, int slot_stride16, int rank, int drain, int acq, int pub, int pieces,
     long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot, (unsigned int)pieces);
     const unsigned int v0 = 2u * s_seq - 1u;
     const int parity = (int)s_slot;
 
     const int base = n16 / kWs, rem = n16 % kWs;
-    const int sh_max = base + (rem ? 1 : 0);
+    const unsigned int u_sh_max = (unsigned int)(base + (rem ? 1 : 0));
 #define DS41_SH_OFF(o) ((o) * base + ((o) < rem ? (o) : rem))
 #define DS41_SH_LEN(o) (base + ((o) < rem ? 1 : 0))
 
-    const int w = (sh_max + nb - 1) / nb;
-    const int w0 = b * w;
-    int w1 = w0 + w;
-    if (w1 > sh_max) w1 = sh_max;
-    const int pw = (w + pieces - 1) / pieces;
+    const unsigned int w = (u_sh_max + nb - 1u) / nb;
+    const unsigned int w0 = b * w;
+    unsigned int w1 = w0 + w;
+    if (w1 > u_sh_max) w1 = u_sh_max;
+    const unsigned int pw = (w + (unsigned int)pieces - 1u) / (unsigned int)pieces;
 
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride16;
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
@@ -517,39 +519,45 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
     int4* const my_out = out4 + (size_t)DS41_SH_OFF(rank);
 
     auto push1 = [&](int j) {
-        const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
+        const unsigned int p0 = w0 + (unsigned int)j * pw;
+        const unsigned int p1 = p0 + pw < w1 ? p0 + pw : w1;
 #pragma unroll 1
         for (int i = 0; i < kNPeers; ++i) {
             const int p = (i + rank) % kNPeers;
             const int owner = ptab->rank[p];
             const int4* s1 = in4 + (size_t)DS41_SH_OFF(owner);
             int4* dst = ptab->scratch[p] + peer_off;
-            const int lim = p1 < DS41_SH_LEN(owner) ? p1 : DS41_SH_LEN(owner);
-            for (int k = p0 + tid; k < lim; k += nt) dst[k] = s1[k];
+            const unsigned int o_len = (unsigned int)DS41_SH_LEN(owner);
+            const unsigned int lim = p1 < o_len ? p1 : o_len;
+            for (unsigned int k = p0 + tid; k < lim; k += nt) dst[k] = s1[k];
         }
     };
 
     auto reduce2 = [&](int j) {
-        const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
-        const int my_lim = p1 < DS41_SH_LEN(rank) ? p1 : DS41_SH_LEN(rank);
-        for (int k = p0 + tid; k < my_lim; k += nt) {
+        const unsigned int p0 = w0 + (unsigned int)j * pw;
+        const unsigned int p1 = p0 + pw < w1 ? p0 + pw : w1;
+        const unsigned int r_len = (unsigned int)DS41_SH_LEN(rank);
+        const unsigned int my_lim = p1 < r_len ? p1 : r_len;
+        for (unsigned int k = p0 + tid; k < my_lim; k += nt) {
             const int4 o = r4d_ar8_vsum_base<kWs, T, LANES>(my_slot, (size_t)slot_stride16,
                                                             self_in, rank, (size_t)k);
             my_out[k] = o;
 #pragma unroll 1
-            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[sh_max + k] = o;
+            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[u_sh_max + k] = o;
         }
     };
 
     auto assemble = [&](int j) {
-        const int p0 = w0 + j * pw, p1 = p0 + pw < w1 ? p0 + pw : w1;
+        const unsigned int p0 = w0 + (unsigned int)j * pw;
+        const unsigned int p1 = p0 + pw < w1 ? p0 + pw : w1;
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) {
             const int owner = ptab->rank[p];
-            const int4* srcB = my_slot + (size_t)owner * (size_t)slot_stride16 + sh_max;
+            const int4* srcB = my_slot + (size_t)owner * (size_t)slot_stride16 + u_sh_max;
             int4* dst = out4 + (size_t)DS41_SH_OFF(owner);
-            const int lim = p1 < DS41_SH_LEN(owner) ? p1 : DS41_SH_LEN(owner);
-            for (int k = p0 + tid; k < lim; k += nt) dst[k] = srcB[k];
+            const unsigned int o_len = (unsigned int)DS41_SH_LEN(owner);
+            const unsigned int lim = p1 < o_len ? p1 : o_len;
+            for (unsigned int k = p0 + tid; k < lim; k += nt) dst[k] = srcB[k];
         }
     };
 
@@ -562,7 +570,7 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
         if (j > 0) assemble(j - 1);
         r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, v0 + 1u + (unsigned int)j, drain, acq, pub);
     }
-    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, nb, tid);
     assemble(pieces - 1);
 #undef DS41_SH_OFF
 #undef DS41_SH_LEN
@@ -571,17 +579,20 @@ __global__ __launch_bounds__(1024) void ds41_ar8_twoshot_kernel(
 
 /* ================================================================ 2. all_gather (8-rank) */
 
-__device__ __forceinline__ int ag8_dst(int k, int row16, int n16, int who, int dp16) {
-    if (row16 <= 0) return who * (dp16 > 0 ? dp16 : n16) + k;
-    if (row16 >= n16) return who * n16 + k;
-    const int m = k / row16, c = k - m * row16;
-    return m * dp16 + who * row16 + c;
+__device__ __forceinline__ size_t ag8_dst(unsigned int k, int row16, int n16, int who, int dp16) {
+    if (row16 <= 0)
+        return (size_t)(unsigned int)who * (size_t)(unsigned int)(dp16 > 0 ? dp16 : n16) + (size_t)k;
+    if (row16 >= n16) return (size_t)(unsigned int)who * (size_t)(unsigned int)n16 + (size_t)k;
+    const unsigned int r16 = (unsigned int)row16;
+    const unsigned int m = k / r16, c = k - m * r16;
+    return (size_t)m * (size_t)(unsigned int)dp16 + (size_t)(unsigned int)who * (size_t)r16 + (size_t)c;
 }
 
-__device__ __forceinline__ int ag8_src(int k, int row16, int n16, int sp16) {
-    if (row16 <= 0 || row16 >= n16 || sp16 == row16) return k;
-    const int m = k / row16, c = k - m * row16;
-    return m * sp16 + c;
+__device__ __forceinline__ size_t ag8_src(unsigned int k, int row16, int n16, int sp16) {
+    if (row16 <= 0 || row16 >= n16 || sp16 == row16) return (size_t)k;
+    const unsigned int r16 = (unsigned int)row16;
+    const unsigned int m = k / r16, c = k - m * r16;
+    return (size_t)m * (size_t)(unsigned int)sp16 + (size_t)c;
 }
 
 template <class CH>
@@ -592,37 +603,38 @@ __global__ __launch_bounds__(1024) void ds41_ag8_kernel(
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16,
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    const int w = (n16 + nb - 1) / nb;
-    const int start = b * w;
-    int end = start + w;
-    if (end > n16) end = n16;
+    const unsigned int u_n16 = (unsigned int)n16;
+    const unsigned int w = (u_n16 + nb - 1u) / nb;
+    const unsigned int start = b * w;
+    unsigned int end = start + w;
+    if (end > u_n16) end = u_n16;
 
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride16;
-    for (int k = start + tid; k < end; k += nt) {
+    for (unsigned int k = start + tid; k < end; k += nt) {
         const int4 v = in4[ag8_src(k, row16, n16, sp16)];
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[k] = v;
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, nb, tid);
 
     const int4* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride16;
-    for (int k = start + tid; k < end; k += nt) {
-        const int k0 = ag8_src(k, row16, n16, sp16);
+    for (unsigned int k = start + tid; k < end; k += nt) {
+        const size_t k0 = ag8_src(k, row16, n16, sp16);
 #pragma unroll 1
         for (int r = 0; r < kWs; ++r) {
             const int4* sp = (r == rank) ? in4 : (my_slot + (size_t)r * (size_t)slot_stride16);
-            out4[ag8_dst(k, row16, n16, r, dp16)] = sp[r == rank ? k0 : k];
+            out4[ag8_dst(k, row16, n16, r, dp16)] = sp[r == rank ? k0 : (size_t)k];
         }
     }
     if constexpr (CH::on) r4d_chain_done();
@@ -636,22 +648,23 @@ __global__ __launch_bounds__(1024) void ds41_ag8_elem_kernel(
     int nelem, int slot_stride_e, int rank, int row_e, int dp_e, int sp_e,
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
     if constexpr (CH::on) r4d_chain_wait();
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
     __shared__ unsigned int s_seq, s_slot;
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
     const unsigned int s = s_seq;
     const int parity = (int)s_slot;
 
-    const int w = (nelem + nb - 1) / nb;
-    const int start = b * w;
-    int end = start + w;
-    if (end > nelem) end = nelem;
+    const unsigned int u_nelem = (unsigned int)nelem;
+    const unsigned int w = (u_nelem + nb - 1u) / nb;
+    const unsigned int start = b * w;
+    unsigned int end = start + w;
+    if (end > u_nelem) end = u_nelem;
 
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * (size_t)slot_stride_e;
-    for (int k = start + tid; k < end; k += nt) {
+    for (unsigned int k = start + tid; k < end; k += nt) {
         const E v = in_e[ag8_src(k, row_e, nelem, sp_e)];
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p)
@@ -659,15 +672,15 @@ __global__ __launch_bounds__(1024) void ds41_ag8_elem_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    r4d_ar8_link_landed(gate, gate_word, gate_ctr, nb, tid);
 
     const E* const my_slot = my_base + (size_t)parity * kWs * (size_t)slot_stride_e;
-    for (int k = start + tid; k < end; k += nt) {
-        const int k0 = ag8_src(k, row_e, nelem, sp_e);
+    for (unsigned int k = start + tid; k < end; k += nt) {
+        const size_t k0 = ag8_src(k, row_e, nelem, sp_e);
 #pragma unroll 1
         for (int r = 0; r < kWs; ++r) {
             const E* sp = (r == rank) ? in_e : (my_slot + (size_t)r * (size_t)slot_stride_e);
-            out_e[ag8_dst(k, row_e, nelem, r, dp_e)] = sp[r == rank ? k0 : k];
+            out_e[ag8_dst(k, row_e, nelem, r, dp_e)] = sp[r == rank ? k0 : (size_t)k];
         }
     }
     if constexpr (CH::on) r4d_chain_done();
@@ -718,10 +731,11 @@ __global__ __launch_bounds__(THR) void ds41_ar8_mhc_pcn_wide_kernel(DS41_PCN8_DE
     extern __shared__ __attribute__((aligned(16))) uint16_t x_lds[];
     __shared__ Ds41PcnLds pcn_lds;
     __shared__ unsigned int s_seq, s_slot;
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
     const uint32_t tid = threadIdx.x;
     const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
-    const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
+    const unsigned int uM = (unsigned int)M;
+    const unsigned int r0 = (b * uM) / nb, r1 = ((b + 1u) * uM) / nb;
 
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(ptab->seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -730,22 +744,22 @@ __global__ __launch_bounds__(THR) void ds41_ar8_mhc_pcn_wide_kernel(DS41_PCN8_DE
 
     const size_t slot_stride16 = (size_t)ptab->slot_stride16;
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * slot_stride16;
-    const int wpr = (int)(n >> 3);
+    const unsigned int wpr = n >> 3;
     const int4* const in4 = (const int4*)x;
-    for (int k = r0 * wpr + (int)tid; k < r1 * wpr; k += (int)THR) {
+    for (unsigned int k = r0 * wpr + tid; k < r1 * wpr; k += THR) {
         const int4 v = in4[k];
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[k] = v;
     }
 
     r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, (unsigned int)nb, tid);
+    r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, nb, tid);
 
     const int4* const my_slot = ptab->my_base + (size_t)parity * kWs * slot_stride16;
     int4* const lds4 = (int4*)x_lds;
-    for (int row = r0; row < r1; ++row) {
+    for (unsigned int row = r0; row < r1; ++row) {
         int4* const xr4 = (int4*)(x + (size_t)row * n);
-        for (int k = (int)tid; k < wpr; k += (int)THR) {
+        for (unsigned int k = tid; k < wpr; k += THR) {
             const int4 o = r4d_ar8_vsum_base<kWs, __hip_bfloat16, 8>(
                 my_slot, slot_stride16, in4, rank, (size_t)row * (size_t)wpr + (size_t)k);
             xr4[k] = o;
@@ -753,11 +767,14 @@ __global__ __launch_bounds__(THR) void ds41_ar8_mhc_pcn_wide_kernel(DS41_PCN8_DE
         }
         lds_barrier();
         ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
-            x_lds, h + (long)row * hp, post + (long)row * ptp, comb + (long)row * cbp,
-            out + (long)row * op, pre + (long)row * pp, pst,
+            x_lds, h + (size_t)row * (size_t)(unsigned int)hp,
+            post + (size_t)row * (size_t)(unsigned int)ptp,
+            comb + (size_t)row * (size_t)(unsigned int)cbp,
+            out + (size_t)row * (size_t)(unsigned int)op,
+            pre + (size_t)row * (size_t)(unsigned int)pp, pst,
             xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
             n, hc, eps, wadd, mult, pcn_lds);
-        if (row + 1 < r1) __syncthreads();
+        if (row + 1u < r1) __syncthreads();
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -771,24 +788,25 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(DS41_PCN8_D
     constexpr uint32_t THR = 1024;
     __shared__ Ds41PcnLds pcn_lds;
     __shared__ unsigned int s_seq, s_slot;
-    const int b = (int)blockIdx.x, ep = (int)gridDim.x - nbt, tid = (int)threadIdx.x, nt = (int)THR;
+    const unsigned int b = blockIdx.x, u_nbt = (unsigned int)nbt;
+    const unsigned int ep = gridDim.x - u_nbt, tid = threadIdx.x, nt = THR;
 
     r4d_ar8_seq_take_nbt(ptab->seq_ctrs, R4D_AR8_MAX_BLOCKS, nbt, s_seq, s_slot);
 
-    if (b < nbt) {
-        const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    if (b < u_nbt) {
+        const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
         const int n16 = (int)(((long)M * n) >> 3);
         const int base = n16 / kWs, rem = n16 % kWs;
-        const int sh_max = base + (rem ? 1 : 0);
+        const unsigned int u_sh_max = (unsigned int)(base + (rem ? 1 : 0));
 #define DS41_T_OFF(o) ((o) * base + ((o) < rem ? (o) : rem))
 #define DS41_T_LEN(o) (base + ((o) < rem ? 1 : 0))
-        const int wd = (sh_max + nbt - 1) / nbt;
-        const int w0 = b * wd;
-        int w1 = w0 + wd;
-        if (w1 > sh_max) w1 = sh_max;
+        const unsigned int wd = (u_sh_max + u_nbt - 1u) / u_nbt;
+        const unsigned int w0 = b * wd;
+        unsigned int w1 = w0 + wd;
+        if (w1 > u_sh_max) w1 = u_sh_max;
 
         const size_t slot_stride16 = (size_t)ptab->slot_stride16;
         const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * slot_stride16;
@@ -800,62 +818,69 @@ __global__ __launch_bounds__(1024) void ds41_ar8_mhc_pcn_tail_kernel(DS41_PCN8_D
             const int owner = ptab->rank[p];
             const int4* src1 = x4 + (size_t)DS41_T_OFF(owner);
             int4* dst = ptab->scratch[p] + peer_off;
-            const int lim = w1 < DS41_T_LEN(owner) ? w1 : DS41_T_LEN(owner);
-            for (int k = w0 + tid; k < lim; k += nt) dst[k] = src1[k];
+            const unsigned int o_len = (unsigned int)DS41_T_LEN(owner);
+            const unsigned int lim = w1 < o_len ? w1 : o_len;
+            for (unsigned int k = w0 + tid; k < lim; k += nt) dst[k] = src1[k];
         }
         r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
 
         int4* const my_out = x4 + (size_t)DS41_T_OFF(rank);
-        const int my_lim = w1 < DS41_T_LEN(rank) ? w1 : DS41_T_LEN(rank);
-        for (int k = w0 + tid; k < my_lim; k += nt) {
+        const unsigned int r_len = (unsigned int)DS41_T_LEN(rank);
+        const unsigned int my_lim = w1 < r_len ? w1 : r_len;
+        for (unsigned int k = w0 + tid; k < my_lim; k += nt) {
             const int4 o = r4d_ar8_vsum_base<kWs, __hip_bfloat16, 8>(
                 my_slot, slot_stride16, my_out, rank, (size_t)k);
             my_out[k] = o;
 #pragma unroll 1
-            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[sh_max + k] = o;
+            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[u_sh_max + k] = o;
         }
         r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s, drain, acq, pub);
-        r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, (unsigned int)nbt, (unsigned int)tid);
+        r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, u_nbt, tid);
 
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) {
             const int owner = ptab->rank[p];
-            const int4* srcB = my_slot + (size_t)owner * slot_stride16 + sh_max;
+            const int4* srcB = my_slot + (size_t)owner * slot_stride16 + u_sh_max;
             int4* dst = x4 + (size_t)DS41_T_OFF(owner);
-            const int lim = w1 < DS41_T_LEN(owner) ? w1 : DS41_T_LEN(owner);
-            for (int k = w0 + tid; k < lim; k += nt) dst[k] = srcB[k];
+            const unsigned int o_len = (unsigned int)DS41_T_LEN(owner);
+            const unsigned int lim = w1 < o_len ? w1 : o_len;
+            for (unsigned int k = w0 + tid; k < lim; k += nt) dst[k] = srcB[k];
         }
 #undef DS41_T_OFF
 #undef DS41_T_LEN
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0u) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             __hip_atomic_fetch_add(&ptab->tail[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     } else {
-        if (tid == 0) {
+        if (tid == 0u) {
             unsigned long long z = 0;
             while (__hip_atomic_load(&ptab->tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
-                   (unsigned int)nbt) {
+                   u_nbt) {
                 __builtin_amdgcn_s_sleep(1);
                 if (++z > R4D_AR8_SPIN_MAX) __builtin_trap();
             }
         }
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        for (int row = b - nbt; row < M; row += ep) {
+        const unsigned int uM = (unsigned int)M;
+        for (unsigned int row = b - u_nbt; row < uM; row += ep) {
             ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
-                x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
-                comb + (long)row * cbp, out + (long)row * op, pre + (long)row * pp, pst,
+                x + (size_t)row * n, h + (size_t)row * (size_t)(unsigned int)hp,
+                post + (size_t)row * (size_t)(unsigned int)ptp,
+                comb + (size_t)row * (size_t)(unsigned int)cbp,
+                out + (size_t)row * (size_t)(unsigned int)op,
+                pre + (size_t)row * (size_t)(unsigned int)pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
                 n, hc, eps, wadd, mult, pcn_lds);
-            if (row + ep < M) __syncthreads();
+            if (row + ep < uM) __syncthreads();
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0u) {
             const unsigned int prev =
                 __hip_atomic_fetch_add(&ptab->tail[1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-            if (prev + 1u == (unsigned int)ep) {
+            if (prev + 1u == ep) {
                 __hip_atomic_store(&ptab->tail[0], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(&ptab->tail[1], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
@@ -886,23 +911,25 @@ struct Ds41GatherArgs {
 
 __device__ __forceinline__ int4 ds41_gather_word(
     const Ds41GatherArgs& G, const int* __restrict__ s_i, const float* __restrict__ s_w,
-    const float* __restrict__ s_g, int row, int r_loc, int i0) {
-    const int K = G.top_k();
+    const float* __restrict__ s_g, unsigned int row, unsigned int r_loc, unsigned int i0) {
+    const unsigned int K = (unsigned int)G.top_k();
     float acc[8];
 #pragma unroll
     for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 
-    constexpr int kU = 4;
-    for (int j0 = 0; j0 < K; j0 += kU) {
+    constexpr unsigned int kU = 4u;
+    for (unsigned int j0 = 0u; j0 < K; j0 += kU) {
         int4 v[kU];
         int  ii[kU];
 #pragma unroll
-        for (int u = 0; u < kU; ++u) {
+        for (unsigned int u = 0u; u < kU; ++u) {
             ii[u] = (j0 + u < K) ? s_i[r_loc * K + j0 + u] : -1;
-            v[u]  = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+            v[u]  = *reinterpret_cast<const int4*>(
+                G.ye + (size_t)(unsigned int)(ii[u] < 0 ? 0 : ii[u]) * (size_t)(unsigned int)G.ye_ld +
+                (size_t)i0);
         }
 #pragma unroll
-        for (int u = 0; u < kU; ++u) {
+        for (unsigned int u = 0u; u < kU; ++u) {
             if (ii[u] < 0) continue;
             const float wj = s_w[r_loc * K + j0 + u];
             const uint16_t* ve = reinterpret_cast<const uint16_t*>(&v[u]);
@@ -917,7 +944,8 @@ __device__ __forceinline__ int4 ds41_gather_word(
         for (int e = 0; e < 8; ++e) oe[e] = ds_bf16_rne(acc[e]);
     } else {
         const float gate = s_g[r_loc];
-        const int4 sh4 = *reinterpret_cast<const int4*>(G.sh + (long)row * G.sh_ld + i0);
+        const int4 sh4 = *reinterpret_cast<const int4*>(
+            G.sh + (size_t)row * (size_t)(unsigned int)G.sh_ld + (size_t)i0);
         const uint16_t* shp = reinterpret_cast<const uint16_t*>(&sh4);
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -930,29 +958,32 @@ __device__ __forceinline__ int4 ds41_gather_word(
 }
 
 __device__ __forceinline__ void ds41_build_gather_lds(
-    const Ds41GatherArgs& G, int row_lo, int nrow, int* s_i, float* s_w, float* s_g) {
-    const int tid = (int)threadIdx.x, nt = (int)blockDim.x;
-    const int K = G.top_k();
-    for (int i = tid; i < nrow * K; i += nt) s_i[i] = -1;
+    const Ds41GatherArgs& G, unsigned int row_lo, unsigned int nrow,
+    int* s_i, float* s_w, float* s_g) {
+    const unsigned int tid = threadIdx.x, nt = blockDim.x;
+    const unsigned int K = (unsigned int)G.top_k();
+    for (unsigned int i = tid; i < nrow * K; i += nt) s_i[i] = -1;
     lds_barrier();
-    const int lo = row_lo * K, hi = (row_lo + nrow) * K;
-    const int total_t = G.T();
-    for (int i = tid; i < total_t; i += nt) {
+    const int lo = (int)(row_lo * K), hi = (int)((row_lo + nrow) * K);
+    const unsigned int total_t = (unsigned int)G.T();
+    for (unsigned int i = tid; i < total_t; i += nt) {
         const int f = G.sorted[i];
-        if (f >= lo && f < hi) s_i[f - lo] = i;
+        if (f >= lo && f < hi) s_i[f - lo] = (int)i;
     }
-    const int is_ew32 = G.ew_f32(), ewld = G.ew_ld();
-    for (int i = tid; i < nrow * K; i += nt) {
-        const int rr = row_lo + i / K, jj = i % K;
-        s_w[i] = is_ew32 ? ((const float*)G.ew)[(long)rr * ewld + jj]
-                         : bf16_to_f32(((const uint16_t*)G.ew)[(long)rr * ewld + jj]);
+    const int is_ew32 = G.ew_f32();
+    const size_t ewld = (size_t)(unsigned int)G.ew_ld();
+    for (unsigned int i = tid; i < nrow * K; i += nt) {
+        const unsigned int rr = row_lo + i / K, jj = i % K;
+        s_w[i] = is_ew32 ? ((const float*)G.ew)[(size_t)rr * ewld + (size_t)jj]
+                         : bf16_to_f32(((const uint16_t*)G.ew)[(size_t)rr * ewld + (size_t)jj]);
     }
     if (G.sh) {
-        const int is_sg32 = G.sg_f32(), do_sig = G.sig(), sgld = G.sg_ld();
-        for (int r = tid; r < nrow; r += nt) {
-            const int rr = row_lo + r;
-            const float v0 = is_sg32 ? ((const float*)G.sg)[(long)rr * sgld]
-                                     : bf16_to_f32(((const uint16_t*)G.sg)[(long)rr * sgld]);
+        const int is_sg32 = G.sg_f32(), do_sig = G.sig();
+        const size_t sgld = (size_t)(unsigned int)G.sg_ld();
+        for (unsigned int r = tid; r < nrow; r += nt) {
+            const unsigned int rr = row_lo + r;
+            const float v0 = is_sg32 ? ((const float*)G.sg)[(size_t)rr * sgld]
+                                     : bf16_to_f32(((const uint16_t*)G.sg)[(size_t)rr * sgld]);
             s_g[r] = do_sig ? (1.0f / (1.0f + expf(-v0))) : v0;
         }
     }
@@ -974,10 +1005,11 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
     __shared__ float s_g[kOneShotGatherRows];
     __shared__ unsigned int s_seq, s_slot;
 
-    const int b = (int)blockIdx.x, nb = (int)gridDim.x;
+    const unsigned int b = blockIdx.x, nb = gridDim.x;
     const uint32_t tid = threadIdx.x;
     const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
-    const int r0 = (int)(((long)b * M) / nb), r1 = (int)(((long)(b + 1) * M) / nb);
+    const unsigned int uM = (unsigned int)M;
+    const unsigned int r0 = (b * uM) / nb, r1 = ((b + 1u) * uM) / nb;
 
     r4d_ar8_link_wake<kWs>(ptab);
     r4d_ar8_seq_take(ptab->seq_ctrs, R4D_AR8_MAX_BLOCKS, s_seq, s_slot);
@@ -986,15 +1018,17 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
 
     const size_t slot_stride16 = (size_t)ptab->slot_stride16;
     const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * slot_stride16;
-    const int wpr = (int)(n >> 3);
+    const unsigned int wpr = n >> 3;
     int4* const x4 = (int4*)x;
     /* Chunk rows in slices of <= kOneShotGatherRows so s_i/s_w/s_g never overflow even when nb is
      * capped by R4D_AR_MAX_BLOCKS or WGP count. */
-    for (int rc0 = r0; rc0 < r1; rc0 += kOneShotGatherRows) {
-        const int rc1 = (rc0 + kOneShotGatherRows < r1) ? (rc0 + kOneShotGatherRows) : r1;
+    for (unsigned int rc0 = r0; rc0 < r1; rc0 += (unsigned int)kOneShotGatherRows) {
+        const unsigned int rc1 = (rc0 + (unsigned int)kOneShotGatherRows < r1)
+                                     ? (rc0 + (unsigned int)kOneShotGatherRows)
+                                     : r1;
         ds41_build_gather_lds(G, rc0, rc1 - rc0, s_i, s_w, s_g);
-        for (int k = rc0 * wpr + (int)tid; k < rc1 * wpr; k += (int)THR) {
-            const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        for (unsigned int k = rc0 * wpr + tid; k < rc1 * wpr; k += THR) {
+            const unsigned int row = k / wpr, i0 = (k - row * wpr) * 8u;
             const int4 gw = ds41_gather_word(G, s_i, s_w, s_g, row, row - rc0, i0);
             x4[k] = gw;
 #pragma unroll 1
@@ -1004,13 +1038,13 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
     }
 
     r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s, drain, acq, pub);
-    r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, (unsigned int)nb, tid);
+    r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, nb, tid);
 
     const int4* const my_slot = ptab->my_base + (size_t)parity * kWs * slot_stride16;
     int4* const lds4 = (int4*)x_lds;
-    for (int row = r0; row < r1; ++row) {
+    for (unsigned int row = r0; row < r1; ++row) {
         int4* const xr4 = (int4*)(x + (size_t)row * n);
-        for (int k = (int)tid; k < wpr; k += (int)THR) {
+        for (unsigned int k = tid; k < wpr; k += THR) {
             const int4 o = r4d_ar8_vsum_base<kWs, __hip_bfloat16, 8>(
                 my_slot, slot_stride16, x4, rank, (size_t)row * (size_t)wpr + (size_t)k);
             xr4[k] = o;
@@ -1018,11 +1052,14 @@ __global__ __launch_bounds__(THR) void ds41_ar8_gather_mhc_pcn_wide_kernel(
         }
         lds_barrier();
         ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
-            x_lds, h + (long)row * hp, post + (long)row * ptp, comb + (long)row * cbp,
-            out + (long)row * op, pre + (long)row * pp, pst,
+            x_lds, h + (size_t)row * (size_t)(unsigned int)hp,
+            post + (size_t)row * (size_t)(unsigned int)ptp,
+            comb + (size_t)row * (size_t)(unsigned int)cbp,
+            out + (size_t)row * (size_t)(unsigned int)op,
+            pre + (size_t)row * (size_t)(unsigned int)pp, pst,
             xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
             n, hc, eps, wadd, mult, pcn_lds);
-        if (row + 1 < r1) __syncthreads();
+        if (row + 1u < r1) __syncthreads();
     }
     if constexpr (CH::on) r4d_chain_done();
 }
@@ -1039,27 +1076,28 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
     __shared__ float s_g[64];
     __shared__ unsigned int s_seq, s_slot;
 
-    const int b = (int)blockIdx.x, ep = (int)gridDim.x - nbt, tid = (int)threadIdx.x, nt = (int)THR;
+    const unsigned int b = blockIdx.x, u_nbt = (unsigned int)nbt;
+    const unsigned int ep = gridDim.x - u_nbt, tid = threadIdx.x, nt = THR;
     r4d_ar8_seq_take_nbt(ptab->seq_ctrs, R4D_AR8_MAX_BLOCKS, nbt, s_seq, s_slot);
 
-    if (b < nbt) {
-        const unsigned int gate_word = r4d_ar8_link_word(gate, (unsigned int)tid);
+    if (b < u_nbt) {
+        const unsigned int gate_word = r4d_ar8_link_word(gate, tid);
         const int drain = (int)(ar_ctrl & 0xfu), acq = (int)((ar_ctrl >> 4) & 0xfu),
                   pub = (int)((ar_ctrl >> 8) & 0xfu), rank = (int)((ar_ctrl >> 16) & 0xffu);
-        ds41_build_gather_lds(G, 0, M, s_i, s_w, s_g);
+        ds41_build_gather_lds(G, 0u, (unsigned int)M, s_i, s_w, s_g);
         const unsigned int s = s_seq;
         const int parity = (int)s_slot;
         int4* const x4 = (int4*)x;
-        const int wpr = (int)(n >> 3);
+        const unsigned int wpr = n >> 3;
         const int n16 = (int)(((long)M * n) >> 3);
         const int base = n16 / kWs, rem = n16 % kWs;
-        const int sh_max = base + (rem ? 1 : 0);
+        const unsigned int u_sh_max = (unsigned int)(base + (rem ? 1 : 0));
 #define DS41_GT_OFF(o) ((o) * base + ((o) < rem ? (o) : rem))
 #define DS41_GT_LEN(o) (base + ((o) < rem ? 1 : 0))
-        const int wd = (sh_max + nbt - 1) / nbt;
-        const int w0 = b * wd;
-        int w1 = w0 + wd;
-        if (w1 > sh_max) w1 = sh_max;
+        const unsigned int wd = (u_sh_max + u_nbt - 1u) / u_nbt;
+        const unsigned int w0 = b * wd;
+        unsigned int w1 = w0 + wd;
+        if (w1 > u_sh_max) w1 = u_sh_max;
 
         const size_t slot_stride16 = (size_t)ptab->slot_stride16;
         const size_t peer_off = ((size_t)parity * kWs + (size_t)rank) * slot_stride16;
@@ -1070,59 +1108,63 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
         for (int i = 0; i < kNPeers; ++i) {
             const int p = (i + rank) % kNPeers;
             const int owner = ptab->rank[p];
-            const int ooff = DS41_GT_OFF(owner);
+            const unsigned int ooff = (unsigned int)DS41_GT_OFF(owner);
             int4* dst = ptab->scratch[p] + peer_off;
-            const int lim = w1 < DS41_GT_LEN(owner) ? w1 : DS41_GT_LEN(owner);
-            for (int k = w0 + tid; k < lim; k += nt) {
-                const int gk = ooff + k;
-                const int row = gk / wpr, i0 = (gk - row * wpr) * 8;
+            const unsigned int o_len = (unsigned int)DS41_GT_LEN(owner);
+            const unsigned int lim = w1 < o_len ? w1 : o_len;
+            for (unsigned int k = w0 + tid; k < lim; k += nt) {
+                const unsigned int gk = ooff + k;
+                const unsigned int row = gk / wpr, i0 = (gk - row * wpr) * 8u;
                 dst[k] = ds41_gather_word(G, s_i, s_w, s_g, row, row, i0);
             }
         }
         /* Gather own shard into x4 before handshake so reduce2 reads x4 directly. */
         {
-            const int roff = DS41_GT_OFF(rank);
-            const int my_lim = w1 < DS41_GT_LEN(rank) ? w1 : DS41_GT_LEN(rank);
-            for (int k = w0 + tid; k < my_lim; k += nt) {
-                const int gk = roff + k;
-                const int row = gk / wpr, i0 = (gk - row * wpr) * 8;
+            const unsigned int roff = (unsigned int)DS41_GT_OFF(rank);
+            const unsigned int r_len = (unsigned int)DS41_GT_LEN(rank);
+            const unsigned int my_lim = w1 < r_len ? w1 : r_len;
+            for (unsigned int k = w0 + tid; k < my_lim; k += nt) {
+                const unsigned int gk = roff + k;
+                const unsigned int row = gk / wpr, i0 = (gk - row * wpr) * 8u;
                 x4[gk] = ds41_gather_word(G, s_i, s_w, s_g, row, row, i0);
             }
         }
         r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s - 1u, drain, acq, pub);
 
         int4* const my_out = x4 + (size_t)DS41_GT_OFF(rank);
-        const int my_lim = w1 < DS41_GT_LEN(rank) ? w1 : DS41_GT_LEN(rank);
-        for (int k = w0 + tid; k < my_lim; k += nt) {
+        const unsigned int r_len = (unsigned int)DS41_GT_LEN(rank);
+        const unsigned int my_lim = w1 < r_len ? w1 : r_len;
+        for (unsigned int k = w0 + tid; k < my_lim; k += nt) {
             const int4 o = r4d_ar8_vsum_base<kWs, __hip_bfloat16, 8>(
                 my_slot, slot_stride16, my_out, rank, (size_t)k);
             my_out[k] = o;
 #pragma unroll 1
-            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[sh_max + k] = o;
+            for (int p = 0; p < kNPeers; ++p) (ptab->scratch[p] + peer_off)[u_sh_max + k] = o;
         }
         r4d_ar8_handshake<kWs>(ptab, ptab->my_flags, b, rank, 2u * s, drain, acq, pub);
-        r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, (unsigned int)nbt, (unsigned int)tid);
+        r4d_ar8_link_landed(gate, gate_word, ptab->gate_ctr, u_nbt, tid);
 
 #pragma unroll 1
         for (int p = 0; p < kNPeers; ++p) {
             const int owner = ptab->rank[p];
-            const int4* srcB = my_slot + (size_t)owner * slot_stride16 + sh_max;
+            const int4* srcB = my_slot + (size_t)owner * slot_stride16 + u_sh_max;
             int4* dst = x4 + (size_t)DS41_GT_OFF(owner);
-            const int lim = w1 < DS41_GT_LEN(owner) ? w1 : DS41_GT_LEN(owner);
-            for (int k = w0 + tid; k < lim; k += nt) dst[k] = srcB[k];
+            const unsigned int o_len = (unsigned int)DS41_GT_LEN(owner);
+            const unsigned int lim = w1 < o_len ? w1 : o_len;
+            for (unsigned int k = w0 + tid; k < lim; k += nt) dst[k] = srcB[k];
         }
 #undef DS41_GT_OFF
 #undef DS41_GT_LEN
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0u) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
             __hip_atomic_fetch_add(&ptab->tail[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     } else {
-        if (tid == 0) {
+        if (tid == 0u) {
             unsigned long long z = 0;
             while (__hip_atomic_load(&ptab->tail[0], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <
-                   (unsigned int)nbt) {
+                   u_nbt) {
                 __builtin_amdgcn_s_sleep(1);
                 if (++z > R4D_AR8_SPIN_MAX) __builtin_trap();
             }
@@ -1131,19 +1173,23 @@ __global__ __launch_bounds__(1024) void ds41_ar8_gather_mhc_pcn_tail_kernel(
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         const int hc = (int)((ar_ctrl >> 24) & 0xffu);
         DS41_UNPACK_PCN_ST(pcn_st0, pcn_st1);
-        for (int row = b - nbt; row < M; row += ep) {
+        const unsigned int uM = (unsigned int)M;
+        for (unsigned int row = b - u_nbt; row < uM; row += ep) {
             ds41_ar_mhc_pcn_row<WF32, THR, HCM>(
-                x + (size_t)row * n, h + (long)row * hp, post + (long)row * ptp,
-                comb + (long)row * cbp, out + (long)row * op, pre + (long)row * pp, pst,
+                x + (size_t)row * n, h + (size_t)row * (size_t)(unsigned int)hp,
+                post + (size_t)row * (size_t)(unsigned int)ptp,
+                comb + (size_t)row * (size_t)(unsigned int)cbp,
+                out + (size_t)row * (size_t)(unsigned int)op,
+                pre + (size_t)row * (size_t)(unsigned int)pp, pst,
                 xc ? xc + (size_t)row * xc_ld : nullptr, w, y + (size_t)row * y_ld,
                 n, hc, eps, wadd, mult, pcn_lds);
-            if (row + ep < M) __syncthreads();
+            if (row + ep < uM) __syncthreads();
         }
         __syncthreads();
-        if (tid == 0) {
+        if (tid == 0u) {
             const unsigned int prev =
                 __hip_atomic_fetch_add(&ptab->tail[1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-            if (prev + 1u == (unsigned int)ep) {
+            if (prev + 1u == ep) {
                 __hip_atomic_store(&ptab->tail[0], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 __hip_atomic_store(&ptab->tail[1], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             }
@@ -1719,7 +1765,7 @@ extern "C" int r4d_rad_ds41_ar8_mhc_pcn(const RadArgs* a, RadStream stream) {
     const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
     int tail_cap = max_blk;
     if (in->host && tail_cap > 4) tail_cap = 4;
-    if (chain && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
+    if (chain && !r4d_ds41_chain_unbounded() && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
     if (tail_cap > 24) tail_cap = 24;
 
     if (M > tail_min && M <= 64 && 2L * sh_max <= in->slot16 && tail_cap >= 2) {
@@ -1908,7 +1954,7 @@ extern "C" int r4d_rad_ds41_ar8_gather_mhc_pcn(const RadArgs* a, RadStream strea
     const int max_blk = ds41_ar8_max_blocks() < wgp_cap ? ds41_ar8_max_blocks() : wgp_cap;
     int tail_cap = max_blk;
     if (in->host && tail_cap > 4) tail_cap = 4;
-    if (chain && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
+    if (chain && !r4d_ds41_chain_unbounded() && tail_cap > 12) tail_cap = 12; /* 12 x 32 waves = 384 fits AQL chain_room() */
     if (tail_cap > 24) tail_cap = 24;
 
     if (M > tail_min && M <= 64 && 2L * sh_max <= in->slot16 && tail_cap >= 2) {

@@ -94,7 +94,7 @@ __device__ __forceinline__ void r4d_ar8_link_wake(const Ds41Ar8PeerTab* __restri
     if (threadIdx.x != 0) return;
 #pragma unroll 1
     for (int p = 0; p < WS - 1; ++p)
-        r4d_ar8_store_sys_rlx(&ptab->flags[p][(size_t)WS * R4D_AR8_MAX_BLOCKS], blockIdx.x);
+        r4d_ar8_store_sys_rlx(&ptab->flags[p][(size_t)WS * R4D_AR8_MAX_BLOCKS], 1u);
 }
 
 /* ABI 52 collective early link-gate release (rad_kernel_collective() == 2):
@@ -120,27 +120,30 @@ __device__ __forceinline__ void r4d_ar8_link_landed(long long* gate, unsigned in
 
 template <int WS>
 __device__ __forceinline__ void r4d_ar8_handshake(const Ds41Ar8PeerTab* __restrict__ ptab,
-                                                  unsigned int* __restrict__ my_flags, int b,
-                                                  int rank, unsigned int val, int drain, int acq,
-                                                  int pub) {
+                                                  unsigned int* __restrict__ my_flags,
+                                                  unsigned int b, int rank, unsigned int val,
+                                                  int drain, int acq, int pub) {
     r4d_ar8_drain(drain);
     __syncthreads();
-    const int tid = threadIdx.x;
-    if (tid == 0) {
+    const unsigned int tid = threadIdx.x;
+    if (tid == 0u) {
         if (drain == 2) __threadfence_system();
         if (pub) {
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p)
-                r4d_ar8_store_sys_rlx(&ptab->flags[p][(size_t)b * WS + rank], val);
+                r4d_ar8_store_sys_rlx(
+                    &ptab->flags[p][(size_t)b * (size_t)WS + (size_t)(unsigned int)rank], val);
         } else {
 #pragma unroll 1
             for (int p = 0; p < WS - 1; ++p)
-                r4d_ar8_store_sys_rel(&ptab->flags[p][(size_t)b * WS + rank], val);
+                r4d_ar8_store_sys_rel(
+                    &ptab->flags[p][(size_t)b * (size_t)WS + (size_t)(unsigned int)rank], val);
         }
     }
-    if (tid < WS - 1) {
-        const unsigned int* f = &my_flags[(size_t)b * WS + ptab->rank[tid]];
+    if (tid < (unsigned int)(WS - 1)) {
+        const unsigned int* f =
+            &my_flags[(size_t)b * (size_t)WS + (size_t)(unsigned int)ptab->rank[tid]];
         unsigned long long z = 0;
         while ((int)(r4d_ar8_load_sys_rlx(f) - val) < 0) {
             __builtin_amdgcn_s_sleep(2);

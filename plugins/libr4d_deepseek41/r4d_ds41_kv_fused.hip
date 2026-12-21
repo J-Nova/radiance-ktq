@@ -349,18 +349,21 @@ extern "C" int r4d_rad_ds41_rmsnorm_rope_rt_kv_store(const RadArgs* a, RadStream
     r.sign = inv ? -1.0f : 1.0f;
 
     const bool want_chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+    const bool unb = want_chain && r4d_ds41_chain_unbounded();
     int thr = r4d_act_threads((int)M, (int)n);
     /* Avoid idle threads at n <= 1024 and stay within AQL chain_room() (<= 384 waves) on decode/
-     * verify heights M = 13..32 by stepping down workgroup size instead of overflowing 384 waves. */
+     * verify heights M = 13..32 by stepping down workgroup size instead of overflowing 384 waves
+     * (lifted when RADIANCE_CHAIN_UNBOUNDED=1). */
     if (n <= 1024 && M > 12) thr = 256;
-    if (want_chain && (long long)M * (long long)(thr / 32) > 384LL) {
+    if (want_chain && !unb && (long long)M * (long long)(thr / 32) > 384LL) {
         if ((long long)M * 16LL <= 384LL) thr = 512;
         else if ((long long)M * 8LL <= 384LL) thr = 256;
     }
     const uint32_t lds_bytes = (uint32_t)((size_t)n * sizeof(uint16_t));
     const uint32_t grid_m = r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(thr / kKvWave));
-    const bool chain = want_chain && ((long long)grid_m * (long long)(thr / kKvWave) <= 384LL) &&
-                       grid_m <= 128u;
+    const bool chain = want_chain &&
+                       (unb || (((long long)grid_m * (long long)(thr / kKvWave) <= 384LL) &&
+                                grid_m <= 128u));
 
 #define DS41_KVF_GO(WF, T)                                                                         \
     return R4D_CH_EMIT(chain, stream, (norm_rope_rt_store_kernel<WF, T, CH>),                      \

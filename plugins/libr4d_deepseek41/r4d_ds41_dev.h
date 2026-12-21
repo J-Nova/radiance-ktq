@@ -4,9 +4,17 @@
 #ifndef R4D_DS41_DEV_H
 #define R4D_DS41_DEV_H
 
+#include <cstdlib>
+
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "../../common/r4d_chain.h"
+
+/* Lift 384-wave AQL chain_room() grid caps when running on engines with unbounded chaining. */
+static inline bool r4d_ds41_chain_unbounded() {
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return e && e[0] == '1' && !e[1];
+}
 
 /* RNE float -> BF16 with quieted NaNs (matches rad_f32_to_bf16). */
 __device__ __forceinline__ uint16_t ds_bf16_rne(float f) {

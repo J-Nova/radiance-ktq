@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
-/* r4d_shapes.cpp -- operand shape hooks for libr4d_deepseek41 (pure host C++, ABI 51). */
+/* r4d_shapes.cpp -- operand shape hooks for libr4d_deepseek41 (pure host C++, ABI 52). */
 
 #include "r4d_plugin.h"
 #include "rad_kv_fp8.h"
