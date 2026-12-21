@@ -482,7 +482,8 @@ int ktqi_nt_launch(const RadArgs* a, RadStream s) {
             if (!q.g.xr || a->scratch_bytes < region_bytes(step, K)) return RAD_E_SCRATCH;
             for (int64_t r0 = 0; r0 < total_T; r0 += step) {
                 const int64_t tc = total_T - r0 < step ? total_T - r0 : step;
-                KtqiGemm sq = q;
+                KtqiGemm sq;
+                memcpy(&sq, &q, sizeof sq);
                 sq.g.x = (const char*)q.g.x + r0 * x_row_bytes;
                 sq.g.y = (char*)q.g.y + r0 * y_row_bytes;
                 sq.g.T = (int32_t)tc;

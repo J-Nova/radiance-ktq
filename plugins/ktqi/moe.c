@@ -640,7 +640,7 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
         int64_t min_cols = g.K;
         for (int c = 0; c < n_class; ++c)
             if (g.K_q[c] < min_cols) min_cols = g.K_q[c];
-        const int allow_wide_rw = !(chain && M_est <= 64);
+        const int allow_wide_rw = !(chain && M_est <= KTQI_CHAIN_MAX_M);
         if (!gate_up && !is_up && min_cols >= 768 && opt.bm128_mult > 0 && g.n_expert > 0 &&
             T >= (int64_t)opt.bm128_mult * g.n_expert && allow_wide_rw) {
             rw = ktqi_moe_rw_i8_bm128();
@@ -689,11 +689,14 @@ static int fill(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
+    /* Enable SSUH only for large prefill (M > KTQI_CHAIN_MAX_M) so graph-captured decode/verify
+     * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
     q->ew_f32 = (tok_in && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
+                 M_est > KTQI_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
-    q->ew_pitch = (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED);
+    q->ew_pitch = q->ew_f32 ? (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED) : 0;
     q->ew = NULL;
     d->x = x->data;
     d->y = y->data;
@@ -1067,7 +1070,7 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     const int can_dot = mode == KTQI_MOE_MODE_AUTO || mode == KTQI_MOE_MODE_DOT;
     const int chain = rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
     const int64_t M_est = (T + g.top_k - 1) / g.top_k;
-    const int allow_wide_rw = !(chain && M_est <= 64);
+    const int allow_wide_rw = !(chain && M_est <= KTQI_CHAIN_MAX_M);
     if (is_prefill && mode == KTQI_MOE_MODE_I8 && opt.i8_wide_mult > 0 &&
         T >= (int64_t)opt.i8_wide_mult * g.n_expert) {
         rw = ktqi_moe_rw_i8(0);
@@ -1120,11 +1123,14 @@ static int fill_rk(const RadArgs* a, int op, KtqiMoe* q) {
     q->inv_k = g.top_k > 1 ? (uint32_t)(((1ull << 32) + (uint32_t)g.top_k - 1u) / (uint32_t)g.top_k) : 0u;
     q->moe_mode = mode;
     q->h_a8 = down_h_a8;
+    /* Enable SSUH only for large prefill (M > KTQI_CHAIN_MAX_M) so graph-captured decode/verify
+     * passes never observe ssuh_gen mutations at byte 504 or cold/warm launch-count changes. */
     q->ew_f32 = (is_up && opt.shared_suh && mode == KTQI_MOE_MODE_I8 && rw != 16 &&
+                 M_est > KTQI_CHAIN_MAX_M &&
                  (int64_t)xrows * KTQI_A8_ROW_BYTES(g.K) <= reg_b)
                     ? 1
                     : 0;
-    q->ew_pitch = (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED);
+    q->ew_pitch = q->ew_f32 ? (int32_t)__atomic_load_n(&g_moe_ssuh_gen, __ATOMIC_RELAXED) : 0;
     q->ew = NULL;
     d->x = x->data;
     d->y = y->data;

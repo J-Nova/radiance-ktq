@@ -38,6 +38,7 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <atomic>
+#include <cstring>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -985,10 +986,12 @@ extern "C" int ktqi_moe_units_prep_go_ssuh(const KtqiMoe* a, void* stream) {
       (decode && (gate_up || up) && a->moe_mode == KTQI_MOE_MODE_F16) ||
       (decode && up && rot && a->moe_mode == KTQI_MOE_MODE_AUTO && g.T > KTQI_MOE_DOT_ROWS);
   const bool need_prep = !skip_prep && (can_dot || use_i8 || rot);
-  const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
+  const int64_t m_est = ((int64_t)g.T + g.top_k - 1) / g.top_k;
+  const bool use_chain = a->chain != 0 && m_est <= KTQI_CHAIN_MAX_M;
   const bool chain_unbounded = use_chain && ktqi_chain_unbounded();
   if (decode && !need_prep && !acc_gather) return RAD_OK;
-  KtqiMoe q = *a;
+  KtqiMoe q;
+  std::memcpy(&q, a, sizeof q);
   void* args[] = {&q};
   const hipStream_t st = (hipStream_t)stream;
   if (!decode || acc_gather) {
@@ -1155,7 +1158,8 @@ ktqi_moe_acc_finalize_w32_kernel(KtqiMoeFinalize f) {
 
 extern "C" int ktqi_launch_moe_finalize(const KtqiMoeFinalize* f, void* stream) {
   if (!f || f->M < 1 || f->N < 128 || (f->N % 128) != 0) return RAD_E_SHAPE;
-  KtqiMoeFinalize q = *f;
+  KtqiMoeFinalize q;
+  std::memcpy(&q, f, sizeof q);
   void* args[] = {&q};
   if (f->N >= 256 && f->N < 2048) {
     if (f->M >= 512) {
@@ -2701,7 +2705,8 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   const bool is_i8 = a->moe_mode == KTQI_MOE_MODE_I8;
   const bool can_dot = is_auto || is_dot;
   const bool use_i8 = is_auto || is_i8;
-  const bool use_chain = a->chain != 0 && (((int64_t)g.T + g.top_k - 1) / g.top_k <= KTQI_CHAIN_MAX_M);
+  const int64_t m_est = ((int64_t)g.T + g.top_k - 1) / g.top_k;
+  const bool use_chain = a->chain != 0 && m_est <= KTQI_CHAIN_MAX_M;
   if (gate_up && up) return RAD_E_INVAL;
   if ((gate_up || up) && !a->rot) return RAD_E_INVAL;
   const int mats = gate_up ? 2 : 1;
@@ -2739,12 +2744,17 @@ static int ktqi_moe_launch_t(const KtqiMoe* a, void* stream) {
   }
   const bool use_cbg2 = cbg2_ok;
   const bool rk_compact = is_rk && !decode && is_i8;
-  KtqiMoe q = *a;
+  KtqiMoe q;
+  std::memcpy(&q, a, sizeof q);
   if (rk_compact) q.q.g.rk.cb_step = use_cbg2 ? 2 : 1;
   unsigned* ssuh_host = nullptr;
-  if (is_i8 && !decode && (gate_up || up) && ktqi_moe_shared_suh(&q)) {
+  if (is_i8 && !decode && m_est > KTQI_CHAIN_MAX_M && (gate_up || up) && ktqi_moe_shared_suh(&q)) {
     const void* ssuh_key = is_rk ? g.rk.up_blob[0] : g.cls[0].suh;
     if (ssuh_key) q.ew = (const void*)ktqi_moe_ssuh_slot_for_shared(stream, ssuh_key, &ssuh_host);
+  }
+  if (!ktqi_moe_acc_gather(&q) && !q.ew) {
+    q.ew_f32 = 0;
+    q.ew_pitch = 0;
   }
   const int hst = ktqi_moe_ssuh_flag(&q) ? ktqi_moe_ssuh_host_query(ssuh_host, q) : 0;
   const int prc = ktqi_moe_units_prep_go_ssuh(&q, stream);

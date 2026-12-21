@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <atomic>
 
@@ -850,7 +851,8 @@ __global__ void __launch_bounds__(256) ktqi_nt_prep8_kernel(Ktqr4dDenseGemm p) {
 }
 
 extern "C" int ktqi_nt_prep8_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream) {
-  Ktqr4dDenseGemm arg = *p;
+  Ktqr4dDenseGemm arg;
+  std::memcpy(&arg, p, sizeof arg);
   void* args[] = {&arg};
   const void* fn = chain ? (const void*)ktqi_nt_prep8_kernel<r4dchain> : (const void*)ktqi_nt_prep8_kernel<R4dUnchained>;
   return hipLaunchKernel(fn, dim3(blocks), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -966,7 +968,8 @@ extern "C" int ktqi_launch_nt_prep(const KtqiPrepArgs* a, void* stream) {
     if (cap > 0 && nb > cap) nb = cap;
   }
   nb = ktqi_cliff_rows(nb, 1u, 8u);
-  KtqiPrepArgs arg = *a;
+  KtqiPrepArgs arg;
+  std::memcpy(&arg, a, sizeof arg);
   void* args[] = {&arg};
   return hipLaunchKernel(fn, dim3(nb), dim3(256), args, 0, (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1138,7 +1141,8 @@ extern "C" void ktqi_nt_freed(const void* base, int64_t bytes) {
 }
 
 extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int chain, void* stream) {
-  Ktqr4dDenseGemm arg = *p;
+  Ktqr4dDenseGemm arg;
+  std::memcpy(&arg, p, sizeof arg);
   void* args[] = {&arg};
   const void* fn = chain ? (const void*)ktqi_nt_prep_kernel<KTQI_DEV_CB_MAD, r4dchain>
                          : (const void*)ktqi_nt_prep_kernel<KTQI_DEV_CB_MAD, R4dUnchained>;
@@ -1147,7 +1151,8 @@ extern "C" int ktqi_nt_prep_go(const Ktqr4dDenseGemm* p, unsigned blocks, int ch
 }
 
 extern "C" int ktqi_t2_gemm_go(const KtqiGemm* q, unsigned grid, void* stream) {
-  KtqiGemm arg = *q;
+  KtqiGemm arg;
+  std::memcpy(&arg, q, sizeof arg);
   void* qargs[] = {&arg};
   return hipLaunchKernel((const void*)ktqi_gemm_t2_kernel<KTQI_DEV_CB_MAD>, dim3(grid), dim3(256), qargs, (size_t)32768,
                          (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
@@ -1293,7 +1298,8 @@ static int ktqi_launch_t(const KtqiGemm* qa, int npw, void* stream) {
   if (wv * sk * WAVE32 * rg > (int)KTQR4D_NT_LB) return RAD_E_SHAPE;
   if (!a->xr) return RAD_E_INVAL;   // the GSCR region (the row's scratch hook) or external ktqi_nt_prep plane
   if (qa->xr_ext && npw != 2) return RAD_E_SHAPE;
-  KtqiGemm q = *qa;
+  KtqiGemm q;
+  std::memcpy(&q, qa, sizeof q);
   q.g.sk = sk;
   Ktqr4dDenseGemm& p = q.g;
   void* args[] = {&p};    // the prep and T2 GEMM kernels: the same block
