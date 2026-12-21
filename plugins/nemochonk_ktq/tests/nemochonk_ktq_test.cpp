@@ -2181,8 +2181,8 @@ void test_prefill_overlap_gating() {
     cfg.rows = 1024;
     assert(NemoChonkMoe::configure_tp(s, 2, 0, true, &cfg) == RAD_OK);
 
-    /* Default (RADIANCE_NEMO_PREFILL_OVERLAP unset/0): zero rad_buf_concurrent registrations. */
-    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+    /* Explicit opt-out (RADIANCE_NEMO_PREFILL_OVERLAP=0): zero rad_buf_concurrent registrations. */
+    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "0", 1);
     assert(!NemoChonkMoe::want_prefill_overlap());
     {
         RadBuilder b{};
@@ -2192,9 +2192,10 @@ void test_prefill_overlap_gating() {
         assert(b.concurrent.empty());
     }
 
-    /* Opt-in (RADIANCE_NEMO_PREFILL_OVERLAP=1): lane-1 window + concurrent buffers + overlap at T > 64,
-     * single-lane decode at T <= 64. */
+    /* Explicit opt-in (=1) and default (unset): both enable prefill overlap. */
     setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+    assert(NemoChonkMoe::want_prefill_overlap());
+    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
     assert(NemoChonkMoe::want_prefill_overlap());
     {
         RadBuilder b{};
@@ -2325,7 +2326,7 @@ void test_prefill_overlap_gating() {
         assert(report_lint(lint_step(b, { &c })) == 0);
     }
     unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
-    std::printf("  -> prefill overlap gating (default=0 zero concurrent; =1 dual-lane window + lint_step) OK\n");
+    std::printf("  -> prefill overlap gating (default=1 dual-lane window + lint_step; =0 zero concurrent) OK\n");
 }
 
 void test_flash422b_ragged_tp1_tp4_tp8() {
@@ -2786,8 +2787,8 @@ void test_flash422b_t_invariance_sweep() {
         for (bool wire_exact : { true, false }) {
             for (bool mtp_on : { false, true }) {
                 for (int ov : { 0, 1 }) {
-                    if (ov) setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
-                    else    unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+                    if (ov) unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+                    else    setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "0", 1);
 
                     auto run_decl = [&](int64_t T, RadBuilder& b) {
                         Flash422bMetaFixture::fill_encs(b, mtp_on);
@@ -3606,9 +3607,11 @@ void test_no_router_row_split_and_calib_dne_guard() {
     unsetenv("RADIANCE_NEMO_MTP_SHARD_EH");
     unsetenv("RADIANCE_NEMO_SHARD_SHARED");
 
-    /* 1. RADIANCE_NEMO_PREFILL_OVERLAP=0 leaves no_router_row_split unset. */
+    /* 1. Explicit opt-out (RADIANCE_NEMO_PREFILL_OVERLAP=0) disables dual_lane,
+     * leaves no_router_row_split unset, and registers zero concurrent buffers or lane-1 ops. */
     {
         setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "0", 1);
+        assert(!NemoChonkMoe::want_prefill_overlap());
         RadBuilder b{};
         Flash422bMetaFixture::fill_encs(b, false);
         RadBuildCtx ctx{};
@@ -3619,10 +3622,14 @@ void test_no_router_row_split_and_calib_dne_guard() {
         ctx.max_seqs = 8;
         ctx.max_spec = 0;
         ctx.kv_dtype = RAD_F8E4M3;
+        ctx.tp_wire_lossy = 1;
         assert(nemochonk_ktq::declare(&b, &fx.meta, &ctx) == RAD_OK);
         const auto& m = *nemochonk_ktq::models[0];
         assert(!m.dual_lane);
         assert(!m.moe_cfg.no_router_row_split);
+        assert(b.concurrent.empty());
+        assert(b.lane1_w0 < 0 && b.lane1_w1 < 0);
+        for (const auto& o : b.ops) assert(op_param_i(o, "overlap", 0) == 0);
         bool saw_moe = false;
         for (const auto& lay : m.layers) {
             if (lay.bl.ffn != 'E') continue;
@@ -3633,10 +3640,11 @@ void test_no_router_row_split_and_calib_dne_guard() {
         assert(saw_moe);
     }
 
-    /* 2. RADIANCE_NEMO_PREFILL_OVERLAP=1 sets no_router_row_split and runs T=1024 overlap step
-     * without issuing any all_gather inside GlmRouter. */
+    /* 2. Default (RADIANCE_NEMO_PREFILL_OVERLAP unset) enables dual_lane and no_router_row_split,
+     * running T=1024 overlap step without issuing any all_gather inside GlmRouter. */
     {
-        setenv("RADIANCE_NEMO_PREFILL_OVERLAP", "1", 1);
+        unsetenv("RADIANCE_NEMO_PREFILL_OVERLAP");
+        assert(NemoChonkMoe::want_prefill_overlap());
         RadBuilder b{};
         Flash422bMetaFixture::fill_encs(b, false);
         RadBuildCtx ctx{};
@@ -3652,6 +3660,8 @@ void test_no_router_row_split_and_calib_dne_guard() {
         const auto& m = *nemochonk_ktq::models[0];
         assert(m.dual_lane);
         assert(m.moe_cfg.no_router_row_split);
+        assert(!b.concurrent.empty());
+        assert(b.lane1_w0 >= 0 && b.lane1_w1 >= b.lane1_w0);
         bool saw_moe = false;
         for (const auto& lay : m.layers) {
             if (lay.bl.ffn != 'E') continue;

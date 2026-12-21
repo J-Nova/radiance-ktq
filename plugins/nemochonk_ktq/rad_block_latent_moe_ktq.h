@@ -396,7 +396,7 @@ struct NemoChonkMoe {
     }
     static bool want_prefill_overlap() {
         const char* e = std::getenv("RADIANCE_NEMO_PREFILL_OVERLAP");
-        return e && e[0] == '1' && !e[1];
+        return !(e && e[0] == '0' && !e[1]);
     }
     static bool want_shard_fc2() {
         const char* e = std::getenv("RADIANCE_NEMO_SHARD_FC2");
@@ -578,8 +578,8 @@ struct NemoChonkMoe {
                                        i8, !i8, g8));
         if (want_prefill_overlap() && g.world > 1) {
             /* Exclude shared-arm scratch from routed-arm buffer aliasing so SideOps can overlap.
-             * Only register concurrent buffers when prefill overlap is enabled so default runs
-             * open zero lane-1 scratch regions or second AQL queues. */
+             * Skip concurrent buffer registration when RADIANCE_NEMO_PREFILL_OVERLAP=0 so opt-out
+             * runs open zero lane-1 scratch regions or second AQL queues. */
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sup));
             RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.x));
             if (w->sff.q8) RAD_ARCH_TRY(rad_buf_concurrent(b, w->sff.q8));
