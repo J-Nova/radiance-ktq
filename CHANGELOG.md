@@ -2,6 +2,34 @@
 
 All notable changes to `radiance-ktq` are documented in this file.
 
+## ktq-2.12.0-r0.7.4 (2026-12-21)
+
+> **Drop-in upgrade for `stilldeadcode/radiance:2.12.0` (Plugin ABI 52):** Targets unmodified `stilldeadcode/radiance:2.12.0` (Plugin ABI 52). Upgrade Radiance to `2.12.0`, replace your plugin folder or tarball, and restart. Both current KTQ-v1 models and existing legacy EXL3-V3 `.rad` models (such as Hy4-flash) continue to load unchanged; no model re-conversion and no YAML changes are required.
+
+### Highlights
+
+- **Restored legacy EXL3-V3 model compatibility on Radiance 2.12.0:** Reverts the premature breaking cutover from `r0.7.3` so existing pre-KTQ `.rad` models (including Hy4-flash, Ornith-1.5-9B, and Nemotron-3.5-Bolt-E4B) continue to load unchanged throughout the `0.7.x` line alongside all current KTQ-v1 models.
+- **Keeps all Radiance 2.12.0 and `r0.7.3` improvements intact:** Includes full Radiance `2.12.0` support across all 22 plugins, unbounded GPU chaining enabled by default, resolved Muse-Glimmer-1.5 chat-template framing, NemoChonk-Flash-422B TP4/TP8 support with automatic dead-neuron compaction, DeepSeek-V4.1-Flash RDNA 4 kernels, and all `r0.7.3` stability and speed fixes.
+
+### Fixed
+
+- **Restore legacy `exl3` / `exl3i` / `exl3.act.*` dual-read compatibility for `0.7.x` (PR #447, Ref #71):**
+  - Reverted PR #433 (`27c6686`) across all 12 architecture plugins (`qwen35_ktq`, `qwen4_ktq`, `gemma4_ktq`, `bailing_ktq`, `nemotronh_ktq`, `nemotron35_embed_ktq`, `nemotron35_decision_ktq`, `ricursive_ktq`, `deepseek41_ktq`, `museglimmer_ktq`, `nemochonk_ktq`, `hyv4flash`), `common/ktqimport/`, `common/ktq_arch/`, `ktqi.so` (`EXL3I_MOE_MODE` / `EXL3I_MOE_FORM` fallbacks), `ktqquant.so` (`ktqi`, `exl3i`, `ktq_hpack`), and `tools/ktq_recipe_check.py` / `tools/validate_ci_configs.py`.
+  - Deferred the breaking legacy cutover (Issue #71) to `r0.8.0` so remaining pre-KTQ models can be migrated to KTQ-v1 ahead of a planned minor release.
+
+### Verified
+
+- **Full `-DCMAKE_BUILD_TYPE=Release` verification against unmodified stock Radiance `v2.12.0` SDK (Plugin ABI 52, `gfx1201`):**
+  - `384/384` targets built cleanly (`22/22` shipped OOT plugins, `0` HIP kernel changes vs `r0.7.3`), `52/52` host unit and ABI 52 dual-claim tests PASS (`99/99` Python tool tests with `-W error::ResourceWarning`), `22/22` packaged OOT plugins verified via `readelf -p .comment`, stock `stilldeadcode/radiance:2.12.0` `rad-info --plugins` (`22` OOT plugins loaded, stock retained, canonical `ktq` + legacy `exl3` claims active, `ktqquant`: `ktqi exl3i ktq_hpack`) and `rad-schemas` (`434` shared ops, `0` disagree across all `9` OOT kernel libraries and stock `v2.12.0`), `chain_scalar_audit_oot.py --check` (`2,012` chained kernels, `0` violations), `spill_audit_oot.py --check --check-scratch --check-waterfall` (`3,876` pure-OOT kernels `0/0/0` + `212` `libr4d_hy4flash` `0` VGPR/`0` scratch), `radisa_audit_oot.py --strict` (`66` ELF objects, `4,280` kernels + `132` functions, `14,937,805/14,937,805` instructions `100.0%`, `0` errors, `0` warnings, `0` incomplete), `tools/validate_ci_configs.py`, `tools/bump_radiance_version.py --check`, and `tools/lint_repo.py --privacy` (`0` errors) PASS.
+- **Clang and GCC host CI (`-DKTQ_BUILD_HIP=OFF` against Radiance `v2.12.0` ABI 52):** Full host build, CTest suite, `rad-schemas` probe (`0` disagree across all `9/9` OOT kernel probes), isolated per-plugin matrix (`16` plugins), and automated ELF `.comment` check PASS on Codeberg CI.
+- **Docker smoke (`tools/smoke_docker_oot.sh --tarball` on unmodified `stilldeadcode/radiance:2.12.0`):** verified on `radiance-ktq-ktq-2.12.0-r0.7.4-linux-x86_64-gfx1201.tar.gz` (`bind-tarball` and `overlay-tarball`, default uid and `--user 1000:1000`, `22` OOT plugins active, stock retained, `434` shared ops `0` disagree, `plugin-manifest.json` validated).
+
+### Contributors
+- [@keptn42](https://codeberg.org/keptn42): Reverted PR #433 to restore full legacy `exl3`/`exl3i` compatibility across `0.7.x` (PR #447), deferred Issue #71 to `r0.8.0`, and verified and packaged `ktq-2.12.0-r0.7.4`.
+
+Full contributors list: [CONTRIBUTORS.md](CONTRIBUTORS.md)
+Full Changelog: https://codeberg.org/keptn42/radiance-ktq/compare/ktq-2.12.0-r0.7.3...ktq-2.12.0-r0.7.4
+
 ## ktq-2.12.0-r0.7.3 (2026-12-21)
 
 > **Upgrade to `stilldeadcode/radiance:2.12.0` (Plugin ABI 52) + final legacy `exl3` cutover:** Targets unmodified `stilldeadcode/radiance:2.12.0` (Plugin ABI 52). Upgrade Radiance to `2.12.0`, replace your plugin folder or tarball, and restart. All current KTQ-v1 `.rad` models continue to load unchanged. Retired pre-KTQ `exl3` containers are no longer accepted and must be re-converted to KTQ with `rad-convert`.
