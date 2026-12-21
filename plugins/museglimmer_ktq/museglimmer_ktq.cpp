@@ -288,7 +288,7 @@ struct Layer {
     rad_op op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_kv = 0, op_qkrk = 0, op_attn = 0, op_attn_gate = 0;
     rad_op op_attn_tree = 0, op_attn_gate_tree = 0;
-    rad_op op_sig = 0, op_mul = 0, op_sigmul = 0;
+    rad_op op_sig = 0, op_mul = 0, op_sigmul = 0, op_act_mul = 0;
     rad_op op_o = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0, op_post_add = 0, op_sw_attn_ffn = 0;
     rad_op op_ar_post = 0, op_ar_sw_attn_ffn = 0;
@@ -498,6 +498,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_full, head_off, g.n_head_kv_all));
     }
 
+    /* Probe trunk ffn_down encodings at TP > 1 before sizing activation buffers: hybrid IQ8R
+     * trunks (group=256) on TP4 where n_ff_all / world is not a multiple of 256 (for example
+     * 19968 / 4 = 4992) use an uneven block-aligned split [ff_lo, ff_hi). Map each ffn_down once
+     * here so rad-convert sees the container encoding and never duplicates the name map. */
+    const char* const pre = "model.language_model.layers";
+    int64_t ff_lo = 0, ff_hi = 0;
+    bool ff_down_mapped = false;
+    if (g.world > 1) {
+        int64_t ff_align = 0;
+        for (int l = 0; l < g.n_layer; ++l) {
+            const char* wn_dn = nm.f("blk.%d.ffn_down.weight", l);
+            RAD_ARCH_TRY(map_copy(b, wn_dn, nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
+            RadEncoding e{};
+            if (rad_weight_encoding(b, wn_dn, &e, nullptr, nullptr) == RAD_OK) {
+                if (ktq_i8_encoding(e)) {
+                    const int64_t wg = linear_w8h_group(e);
+                    if (wg > ff_align) ff_align = wg;
+                } else if (ktqi_encoding_is(&e) && ff_align < 128) {
+                    ff_align = 128;
+                }
+            }
+        }
+        ff_down_mapped = true;
+        if (ff_align == 0 && (g.n_ff % 128) != 0) ff_align = 128;
+        if (ff_align > 0 && (g.n_ff_all % ff_align) == 0 && (g.n_ff % ff_align) != 0 &&
+            g.n_ff_all >= (int64_t)g.world * ff_align) {
+            const int64_t blocks     = g.n_ff_all / ff_align;
+            const int64_t base       = blocks / g.world;
+            const int64_t rem        = blocks % g.world;
+            const int64_t my_blocks  = base + (g.rank < rem ? 1 : 0);
+            const int64_t off_blocks = (int64_t)g.rank * base + std::min<int64_t>(g.rank, rem);
+            ff_lo  = off_blocks * ff_align;
+            ff_hi  = (off_blocks + my_blocks) * ff_align;
+            g.n_ff = ff_hi - ff_lo;
+            m.g_rope.n_ff = g.n_ff;
+        }
+    }
+
     /* Trunk activation buffers. */
     m.b_x    = decl_b(b, nm.f("x"),         g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h    = decl_b(b, nm.f("h"),         g.act_dtype, {g.max_tok, g.n_embd});
@@ -656,7 +694,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool have_attn_gate_tree = tree_want && fuse_attn_gate &&
                                      rad_op_declared(b, "muse_attn_paged_gate_tree");
 
-    const char* const pre = "model.language_model.layers";
     m.layers.resize((size_t)g.n_layer);
 
     for (int l = 0; l < g.n_layer; ++l) {
@@ -703,7 +740,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, wn_o,    nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, l)));
         RAD_ARCH_TRY(map_concat(b, wn_gu, { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, l),
                                             nm.ckpt("%s.%d.mlp.up_proj.weight", pre, l) }));
-        RAD_ARCH_TRY(map_copy(b, wn_dn,   nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
+        if (!ff_down_mapped)
+            RAD_ARCH_TRY(map_copy(b, wn_dn,   nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
 
         const bool kv_spanned = g.world > g.n_head_kv_all;
         const int64_t kv_span_lo  = kv_spanned ? g.kv_off : 0;
@@ -933,6 +971,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (os && rad_op_resolved(b, os))
                 lay.op_sigmul = rw(b, os, {m.b_attn, m.b_gate}, {m.b_attn});
         }
+        if (!lay.op_sigmul && rad_op_declared(b, "act_mul")) {
+            const rad_op oa = RAD_OP_OPT(b, "act_mul",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                                    RAD_STR("act", "sigmoid"),
+                                                    RAD_STR("dtype", g.dtype)),
+                                         RAD_NOWEIGHTS);
+            if (oa && rad_op_resolved(b, oa))
+                lay.op_act_mul = rw(b, oa, {m.b_gate, m.b_attn}, {m.b_attn});
+        }
         if (!lay.op_attn || !lay.op_kv || !lay.op_sig || !lay.op_mul) return RAD_E_INVAL;
 
         RAD_ARCH_TRY(decl_ktq_weight(b, wn_o, g.n_embd, q_dim, RAD_SHARD_COL, wg, 0, nullptr,
@@ -985,8 +1032,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Feed-forward (SwiGLU with Gemma-2 double centered norms). */
         const int64_t gu_parts[2] = { g.n_ff, g.n_ff };
-        RAD_ARCH_TRY(decl_ktq_weight(b, wn_gu, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, wg, 2,
-                                     gu_parts, &lay.wgu, g.world));
+        if (ff_hi > 0) {
+            RAD_ARCH_TRY(decl_ktq_weight_span(b, wn_gu, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, wg, 2,
+                                              gu_parts, &lay.wgu, g.world, ff_lo, ff_hi, g.n_ff_all));
+        } else {
+            RAD_ARCH_TRY(decl_ktq_weight(b, wn_gu, 2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, wg, 2,
+                                         gu_parts, &lay.wgu, g.world));
+        }
         lay.op_fnorm = rw(b, RAD_OP(b, "rmsnorm",
                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                                RAD_F64("eps", g.eps), RAD_F64("wadd", 1.0),
@@ -1008,8 +1060,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         {m.b_gu}, {m.b_ffn});
         if (!lay.op_gu || !lay.op_act) return RAD_E_INVAL;
 
-        RAD_ARCH_TRY(decl_ktq_weight(b, wn_dn, g.n_embd, g.n_ff, RAD_SHARD_COL, wg, 0, nullptr,
-                                     &lay.wdown, g.world));
+        if (ff_hi > 0) {
+            RAD_ARCH_TRY(decl_ktq_weight_span(b, wn_dn, g.n_embd, g.n_ff, RAD_SHARD_COL, wg, 0,
+                                              nullptr, &lay.wdown, g.world, ff_lo, ff_hi, g.n_ff_all));
+        } else {
+            RAD_ARCH_TRY(decl_ktq_weight(b, wn_dn, g.n_embd, g.n_ff, RAD_SHARD_COL, wg, 0, nullptr,
+                                         &lay.wdown, g.world));
+        }
         RAD_ARCH_TRY(lay.i8_down.declare(b, nm.f("blk.%d.ffn_down_in", l), g.max_tok, g.n_ff,
                                          m.b_ffn, { &lay.wdown }));
         RAD_ARCH_TRY(lay.aq_down.declare(b, g.max_tok, g.n_ff, "silu_mul", 0.0, 0.0, g.act_dtype,
@@ -1473,6 +1530,11 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
                             brow_slice(m.b_attn, r0, n, q_dim),
                             brow_slice(m.b_gate, r0, n, q_dim),
                             brow_slice(m.b_attn, r0, n, q_dim));
+            } else if (l.op_act_mul) {
+                RAD_ISSUE_N(c, l.op_act_mul, n,
+                            brow_slice(m.b_gate, r0, n, q_dim),
+                            brow_slice(m.b_attn, r0, n, q_dim),
+                            brow_slice(m.b_attn, r0, n, q_dim));
             } else {
                 RAD_ISSUE_N(c, l.op_sig, n * m.g.n_head,
                             brow_slice(m.b_gate, r0, n, q_dim),
@@ -1792,6 +1854,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 if (l.op_sigmul) {
                     RAD_ISSUE_N(c, l.op_sigmul, R,
                                 brows(m.b_attn, R), brows(m.b_gate, R), brows(m.b_attn, R));
+                } else if (l.op_act_mul) {
+                    RAD_ISSUE_N(c, l.op_act_mul, R,
+                                brows(m.b_gate, R), brows(m.b_attn, R), brows(m.b_attn, R));
                 } else {
                     RAD_ISSUE_N(c, l.op_sig, R * m.g.n_head, brows(m.b_gate, R), brows(m.b_gate, R));
                     RAD_ISSUE_N(c, l.op_mul, R, brows(m.b_attn, R), brows(m.b_gate, R),
@@ -1982,8 +2047,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 0;
     if (MuseTowerKTQ::present(meta)) {
         const int64_t vcr = MuseTowerKTQ::compression_ratio(meta);
-        const int64_t pool = muse_vcr_pool_factor(vcr);
-        out->enc_merge = pool > 0 ? 4 * vcr : 4;
+        out->enc_merge = (vcr == 4) ? 16 : 4;
     }
     if (muse_draft_is_dflash2(meta)) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 16);

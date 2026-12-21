@@ -70,12 +70,34 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
         if (source && w.name == source) {
             if (shape) { shape[0] = w.rows; shape[1] = w.cols; }
             if (rank) *rank = 2;
-            if (w.i8) {
+            if (w.i8 == 1) {
                 rad_enc_clear(out);
                 rad_enc_copy_str(out->scheme, "affine");
                 rad_enc_copy_str(out->transform, "fwht128");
                 rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
                 rad_enc_add_plane(out, "scale", RAD_BF16, 1, 128);
+                return RAD_OK;
+            }
+            if (w.i8 == 2) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "affine");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_I8, 1, 1);
+                rad_enc_add_plane(out, "scale", RAD_U8, 1, 256);
+                rad_enc_add_plane(out, "scale.1", RAD_BF16, 1, 0);
+                return RAD_OK;
+            }
+            if (w.i8 == 3) {
+                rad_enc_clear(out);
+                rad_enc_copy_str(out->scheme, "trellis");
+                rad_enc_copy_str(out->transform, "fwht128");
+                rad_enc_add_plane(out, "codes", RAD_U5, 1, 1);
+                const int tp = rad_enc_add_table(out, "trellis", RAD_I8, 256, 1);
+                out->plane[tp].block[0] = 1;
+                out->plane[tp].block[1] = 1;
+                rad_enc_add_table(out, "trellis.mad", RAD_U32, 1, 4);
+                rad_enc_add_plane(out, "scale", RAD_F32, 1, 0);
+                rad_enc_add_plane(out, "scale.col", RAD_F32, 0, 128);
                 return RAD_OK;
             }
             return w.r16 ? ktqi_encoding_make_r16(w.m, w.cb, w.stacked, w.rows, w.cols, out)
@@ -180,15 +202,14 @@ MetaKV with_dflash2(MetaKV k) {
     return k;
 }
 
-void add_dflash2_i8_weights() {
-    const int64_t qd = kHeads * kHd;
+void add_dflash2_i8_weights(int i8_kind = 1, int64_t df_ff = 512, int64_t heads = kHeads) {
+    const int64_t qd = heads * kHd;
     const int64_t kvd = kKvAll * kHd;
-    const int64_t df_ff = 512;
-    g_weights.push_back({ "dflash.fc.weight", 0, 0, 0, kEmbd, 2 * kEmbd, 0, 1 });
+    g_weights.push_back({ "dflash.fc.weight", 0, 0, 0, kEmbd, 2 * kEmbd, 0, i8_kind });
     for (int l = 0; l < 2; ++l) {
         auto add = [&](const char* suf, int stacked, int64_t r, int64_t c) {
             g_weights.push_back({ "dflash.blk." + std::to_string(l) + "." + suf + ".weight",
-                                  0, 0, stacked, r, c, 0, 1 });
+                                  0, 0, stacked, r, c, 0, i8_kind });
         };
         add("attn_q",      0, qd,        kEmbd);
         add("attn_k",      0, kvd,       kEmbd);
@@ -1056,6 +1077,7 @@ void test_optimize_to_death_paths() {
         RadBuilder b;
         RadBuildCtx ctx = build_ctx(0, 2);
         ctx.max_tok = 1024;
+        ctx.max_spec = 15;
         ctx.tp_wire_lossy = 0;
         assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
         assert(count_op(b, "ktqi_nt_prep") == kLayers);
@@ -1080,6 +1102,462 @@ void test_optimize_to_death_paths() {
     std::printf("  -> OK\n");
 }
 
+void test_vcr_boundaries_and_probe_clamp() {
+    std::printf("[TEST] #1433 VCR overflow-free boundaries, processor fallback, probe clamp, shape_probe...\n");
+    /* Direct helper boundary checks (including non-squares near 2^32 and INT64_MAX). */
+    assert(museglimmer_ktq::muse_vcr_pool_factor(-4) == 0);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(0) == 0);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(1) == 1);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(2) == 0);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(4) == 2);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(9) == 3);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(4294967300LL) == 0);
+    assert(museglimmer_ktq::muse_vcr_pool_factor(9223372036854775807LL) == 0);
+
+    fill_ktq_trunk(48);
+    RadBuildCtx cv = build_ctx(0, 1);
+    cv.max_enc_patches = 64;
+
+    /* Explicit vision_config.video_compression_ratio="0" must be rejected (never fall back to
+     * processor.video_processor.video_compression_ratio or 1). */
+    {
+        MetaKV bad = with_vision(muse_meta(), 1);
+        bad.set("vision_config.video_compression_ratio", "0")
+           .set("processor.video_processor.video_compression_ratio", "4");
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, bad.meta(), &cv) == RAD_E_INVAL);
+    }
+    struct VcrCase { const char* val; int want_rc; };
+    const VcrCase bad_cases[] = {
+        { "0",                   RAD_E_INVAL },
+        { "2",                   RAD_E_INVAL },
+        { "9",                   RAD_E_UNSUPPORTED },
+        { "4294967300",          RAD_E_INVAL },
+        { "9223372036854775807", RAD_E_INVAL },
+    };
+    for (const VcrCase& tc : bad_cases) {
+        MetaKV bad = with_vision(muse_meta(), 1);
+        bad.set("vision_config.video_compression_ratio", tc.val);
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, bad.meta(), &cv) == tc.want_rc);
+    }
+
+    /* Fallback to processor.video_processor.video_compression_ratio = 4 when vision_config omits it. */
+    {
+        MetaKV fb = with_vision(muse_meta(), 1);
+        fb.drop("vision_config.video_compression_ratio")
+          .set("processor.video_processor.video_compression_ratio", "4");
+        RadArchProbe pr{};
+        assert(museglimmer_ktq::probe(fb.meta(), &pr) == RAD_OK && pr.enc_merge == 16);
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, fb.meta(), &cv) == RAD_OK);
+        assert(count_op(b, "pool_cols") == 1 && count_op(b, "pixtral_merge") == 2);
+    }
+
+    /* probe() enc_merge clamp: vcr=4 -> 16; all other values (including huge squares) -> 4. */
+    struct ProbeCase { const char* val; int64_t want_merge; };
+    const ProbeCase pcases[] = {
+        { "1",                   4 },
+        { "4",                  16 },
+        { "9",                   4 },
+        { "10000",               4 },
+        { "0",                   4 },
+        { "9223372036854775807", 4 },
+    };
+    for (const ProbeCase& pc : pcases) {
+        MetaKV mk = with_vision(muse_meta(), 1);
+        mk.set("vision_config.video_compression_ratio", pc.val);
+        RadArchProbe pr{};
+        assert(museglimmer_ktq::probe(mk.meta(), &pr) == RAD_OK);
+        assert(pr.enc_merge == pc.want_merge);
+    }
+
+    /* shape_probe with max_tok=4 < 16 on vcr=4 must clamp P up to vmm=16 and succeed. */
+    {
+        MetaKV mk = with_vision(muse_meta(), 4);
+        RadBuildCtx csp = build_ctx(0, 1);
+        csp.shape_probe = 1;
+        csp.max_tok = 4;
+        csp.max_enc_patches = 64;
+        RadBuilder b;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &csp) == RAD_OK);
+        assert(count_op(b, "pool_cols") == 1);
+    }
+    std::printf("  -> OK\n");
+}
+
+void test_tp4_uneven_ffn_and_rowf_two_scale() {
+    std::printf("[TEST] #1445 TP4 uneven IQ8R FFN split (DFlash-2 + hybrid trunk) & rowf two_scale...\n");
+
+    /* 1. DFlash-2 TP4 uneven IQ8R (group=256, draft.intermediate_size=19968 -> 5120/5120/4864/4864). */
+    {
+        const int64_t df_ff = 19968;
+        const int64_t want_lo[4] = { 0, 5120, 10240, 15104 };
+        const int64_t want_hi[4] = { 5120, 10240, 15104, 19968 };
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.m.n_head = 32;
+        mk.set("draft.intermediate_size", "19968")
+          .set("draft.num_attention_heads", "32");
+        for (int rank = 0; rank < 4; ++rank) {
+            fill_ktq_trunk(48);
+            /* Resize trunk q/gate/o to match n_head=32. */
+            for (auto& w : g_weights) {
+                if (w.name.find(".attn_q.") != std::string::npos ||
+                    w.name.find(".attn_gate.") != std::string::npos)
+                    w.rows = 32 * kHd;
+                if (w.name.find(".attn_output.") != std::string::npos)
+                    w.cols = 32 * kHd;
+            }
+            add_dflash2_i8_weights(2, df_ff, 32);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const int64_t want_w = want_hi[rank] - want_lo[rank];
+            const RecBuf* bgu = find_b(b, "df_gate_up");
+            const RecBuf* bff = find_b(b, "df_ffn");
+            assert(bgu && bgu->d.shape[1] == 2 * want_w);
+            assert(bff && bff->d.shape[1] == want_w);
+            const RecWeight* wgu  = find_w(b, "dflash.blk.0.ffn_gate_up.weight");
+            const RecWeight* wgus = find_w(b, "dflash.blk.0.ffn_gate_up.scale");
+            const RecWeight* wdn  = find_w(b, "dflash.blk.0.ffn_down.weight");
+            const RecWeight* wdns = find_w(b, "dflash.blk.0.ffn_down.scale");
+            assert(wgu  && wgu->span_set  && wgu->span_lo  == want_lo[rank] && wgu->span_hi  == want_hi[rank]);
+            assert(wgus && wgus->span_set && wgus->span_lo == want_lo[rank] && wgus->span_hi == want_hi[rank]);
+            assert(wdn  && wdn->span_set  && wdn->span_lo  == want_lo[rank] && wdn->span_hi  == want_hi[rank]);
+            assert(wdns && wdns->span_set && wdns->span_lo == want_lo[rank] && wdns->span_hi == want_hi[rank]);
+        }
+    }
+
+    /* 2. DFlash-2 TP4 uneven linear_w8h_rowf (scale,scale.col, group=128, draft.intermediate_size=1280
+     * -> 384/384/256/256): two_scale must be true so scale view uses element span, not span/128. */
+    {
+        const int64_t df_ff = 1280;
+        const int64_t want_lo[4] = { 0, 384, 768, 1024 };
+        const int64_t want_hi[4] = { 384, 768, 1024, 1280 };
+        MetaKV mk = with_dflash2(muse_meta());
+        mk.set("draft.intermediate_size", "1280");
+        for (int rank = 0; rank < 4; ++rank) {
+            fill_ktq_trunk(48);
+            add_dflash2_i8_weights(3, df_ff, kHeads);
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+            const RecWeight* wdn  = find_w(b, "dflash.blk.0.ffn_down.weight");
+            const RecWeight* wdns = find_w(b, "dflash.blk.0.ffn_down.scale");
+            assert(wdn  && wdn->span_set  && wdn->span_lo  == want_lo[rank] && wdn->span_hi  == want_hi[rank]);
+            assert(wdns && wdns->d.planes && std::strcmp(wdns->d.planes, "scale,scale.col") == 0);
+            assert(wdns->span_set && wdns->span_lo == want_lo[rank] && wdns->span_hi == want_hi[rank]);
+        }
+    }
+
+    /* 3. Trunk hybrid KTQ + IQ8R + BF16 TP4 uneven FFN split (n_ff_all=19968 -> 5120/5120/4864/4864). */
+    {
+        const int64_t trunk_ff = 19968;
+        const int64_t want_lo[4] = { 0, 5120, 10240, 15104 };
+        const int64_t want_hi[4] = { 5120, 10240, 15104, 19968 };
+        MetaKV mk = muse_meta();
+        mk.m.n_ff = trunk_ff;
+        mk.m.n_head = 32;
+
+        for (int rank = 0; rank < 4; ++rank) {
+            g_weights.clear();
+            const int64_t qd = 32 * kHd, kvd = kKvAll * kHd;
+            for (int l = 0; l < kLayers; ++l) {
+                auto add = [&](const char* suf, int stacked, int64_t r, int64_t c, int i8k) {
+                    g_weights.push_back({ "blk." + std::to_string(l) + "." + suf + ".weight",
+                                          48, KTQI_CB_MAD, stacked, r, c, 0, i8k });
+                };
+                add("attn_q",      0, qd,          kEmbd, 0);
+                add("attn_gate",   0, qd,          kEmbd, 0);
+                add("attn_k",      0, kvd,         kEmbd, 0);
+                add("attn_v",      0, kvd,         kEmbd, 0);
+                add("attn_output", 0, kEmbd,       qd,    0);
+                if (l == 0) {
+                    /* Layer 0 MLP: IQ8R (group=256). */
+                    add("ffn_gate_up", 1, 2 * trunk_ff, kEmbd,    2);
+                    add("ffn_down",    0, kEmbd,        trunk_ff, 2);
+                } else if (l == 1) {
+                    /* Layer 1 MLP: plain BF16 fallback (omitted from g_weights). */
+                } else {
+                    /* Layers 2..7 MLP: KTQ trellis. */
+                    add("ffn_gate_up", 1, 2 * trunk_ff, kEmbd,    0);
+                    add("ffn_down",    0, kEmbd,        trunk_ff, 0);
+                }
+            }
+            RadBuilder b;
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_spec = 15;
+            assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+
+            const int64_t want_w = want_hi[rank] - want_lo[rank];
+            const RecBuf* bgu = find_b(b, "gate_up");
+            const RecBuf* bff = find_b(b, "ffn");
+            assert(bgu && bgu->d.shape[1] == 2 * want_w);
+            assert(bff && bff->d.shape[1] == want_w);
+
+            /* Verify each blk.%d.ffn_down.weight is mapped ONCE (critical for rad-convert). */
+            for (int l = 0; l < kLayers; ++l) {
+                const std::string dn = "blk." + std::to_string(l) + ".ffn_down.weight";
+                int n_map = 0;
+                for (const auto& mp : b.maps)
+                    if (mp.declared == dn) ++n_map;
+                assert(n_map == 1);
+            }
+
+            /* Layer 0 (IQ8R): row-part span on gate_up + element span on down & down.scale. */
+            const RecWeight* w0gu  = find_w(b, "blk.0.ffn_gate_up.weight");
+            const RecWeight* w0gus = find_w(b, "blk.0.ffn_gate_up.scale");
+            const RecWeight* w0dn  = find_w(b, "blk.0.ffn_down.weight");
+            const RecWeight* w0dns = find_w(b, "blk.0.ffn_down.scale");
+            assert(w0gu  && w0gu->n_part_spans == 2 && w0gu->part_lo[0] == want_lo[rank] &&
+                   w0gu->part_hi[0] == want_hi[rank] && w0gu->part_total[0] == trunk_ff &&
+                   w0gu->part_lo[1] == want_lo[rank] && w0gu->part_hi[1] == want_hi[rank]);
+            assert(w0gus && w0gus->n_part_spans == 2 && w0gus->part_lo[0] == want_lo[rank] &&
+                   w0gus->part_hi[0] == want_hi[rank]);
+            assert(w0dn  && w0dn->span_set  && w0dn->span_lo  == want_lo[rank] && w0dn->span_hi  == want_hi[rank]);
+            assert(w0dns && w0dns->span_set && w0dns->span_lo == want_lo[rank] && w0dns->span_hi == want_hi[rank]);
+
+            /* Layer 1 (BF16): row-part span on gate_up + col span on down. */
+            const RecWeight* w1gu = find_w(b, "blk.1.ffn_gate_up.weight");
+            const RecWeight* w1dn = find_w(b, "blk.1.ffn_down.weight");
+            assert(w1gu && w1gu->n_part_spans == 2 && w1gu->part_lo[0] == want_lo[rank] &&
+                   w1gu->part_hi[0] == want_hi[rank]);
+            assert(w1dn && w1dn->span_set && w1dn->span_lo == want_lo[rank] && w1dn->span_hi == want_hi[rank]);
+
+            /* Layer 2 (KTQ): 16-row record part spans + svh part spans + suh col span. */
+            const RecWeight* w2rec = find_w(b, "blk.2.ffn_gate_up.weight.record");
+            const RecWeight* w2svh = find_w(b, "blk.2.ffn_gate_up.weight.svh");
+            const RecWeight* w2suh = find_w(b, "blk.2.ffn_down.weight.suh");
+            assert(w2rec && w2rec->n_part_spans == 2 && w2rec->part_lo[0] == want_lo[rank] / 16 &&
+                   w2rec->part_hi[0] == want_hi[rank] / 16);
+            assert(w2svh && w2svh->n_part_spans == 2 && w2svh->part_lo[0] == want_lo[rank] &&
+                   w2svh->part_hi[0] == want_hi[rank]);
+            assert(w2suh && w2suh->span_set && w2suh->span_lo == want_lo[rank] && w2suh->span_hi == want_hi[rank]);
+
+            if (rank == 0 || rank == 2) {
+                for (int T : { 1, 16, 128 }) {
+                    auto pk = (T >= 128) ? kit(b, {}, { T }) : kit(b, { T }, {});
+                    auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, rank, 4);
+                    assert(passes.size() == 1 && passes[0]->step_fail.empty());
+                    assert(report_lint(lint_step(b, view(passes))) == 0);
+                }
+            }
+        }
+
+        /* Pure KTQ trunk with n_ff=19968 on TP4 (4992 % 128 == 0): stays on even decl_ktq_weight. */
+        g_weights.clear();
+        const int64_t qd = 32 * kHd, kvd = kKvAll * kHd;
+        for (int l = 0; l < kLayers; ++l) {
+            auto add = [&](const char* suf, int stacked, int64_t r, int64_t c) {
+                g_weights.push_back({ "blk." + std::to_string(l) + "." + suf + ".weight",
+                                      48, KTQI_CB_MAD, stacked, r, c, 0, 0 });
+            };
+            add("attn_q",      0, qd,           kEmbd);
+            add("attn_gate",   0, qd,           kEmbd);
+            add("attn_k",      0, kvd,          kEmbd);
+            add("attn_v",      0, kvd,          kEmbd);
+            add("attn_output", 0, kEmbd,        qd);
+            add("ffn_gate_up", 1, 2 * trunk_ff, kEmbd);
+            add("ffn_down",    0, kEmbd,        trunk_ff);
+        }
+        RadBuilder beven;
+        RadBuildCtx ceven = build_ctx(0, 4);
+        assert(museglimmer_ktq::declare(&beven, mk.meta(), &ceven) == RAD_OK);
+        const RecWeight* we_suh = find_w(beven, "blk.0.ffn_down.weight.suh");
+        const RecWeight* we_rec = find_w(beven, "blk.0.ffn_gate_up.weight.record");
+        assert(we_suh && !we_suh->span_set);
+        assert(we_rec && we_rec->n_part_spans == 0);
+    }
+    std::printf("  -> OK\n");
+}
+
+void test_mixed_iq8r_bf16_attn_and_act_mul_fallback() {
+    std::printf("[TEST] #1545 mixed IQ8R+BF16 attention groups & #1517 stock act_mul middle fallback...\n");
+
+    auto build_mixed_attn_trunk = [&](bool bf16_kv, bool bf16_q, int i8k) {
+        g_weights.clear();
+        const int64_t qd = 32 * kHd, kvd = kKvAll * kHd;
+        for (int l = 0; l < kLayers; ++l) {
+            const bool mix_layer = (l == 0 || l == kLayers - 1);
+            auto add = [&](const char* suf, int stacked, int64_t r, int64_t c, int k) {
+                g_weights.push_back({ "blk." + std::to_string(l) + "." + suf + ".weight",
+                                      48, KTQI_CB_MAD, stacked, r, c, 0, k });
+            };
+            if (mix_layer) {
+                if (!bf16_q)  add("attn_q",    0, qd,  kEmbd, i8k);
+                add("attn_gate",               0, qd,  kEmbd, i8k);
+                if (!bf16_kv) add("attn_k",    0, kvd, kEmbd, i8k);
+                if (!bf16_kv) add("attn_v",    0, kvd, kEmbd, i8k);
+            } else {
+                add("attn_q",    0, qd,  kEmbd, 0);
+                add("attn_gate", 0, qd,  kEmbd, 0);
+                add("attn_k",    0, kvd, kEmbd, 0);
+                add("attn_v",    0, kvd, kEmbd, 0);
+            }
+            add("attn_output", 0, kEmbd,  qd,    0);
+            add("ffn_gate_up", 1, 2*kFf,  kEmbd, 0);
+            add("ffn_down",    0, kEmbd,  kFf,   0);
+        }
+    };
+
+    /* 1. BF16 k/v + IQ8R (group=256) q/gate across TP1, TP2 (overlap + FV-A3), and TP4. */
+    for (int world : { 1, 2, 4 }) {
+        build_mixed_attn_trunk(/*bf16_kv=*/true, /*bf16_q=*/false, /*i8k=*/2);
+        MetaKV mk = muse_meta();
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "had_quant_act_i8g") == 2);
+        assert(count_op(b, "gemm_nt_q") == 4);  /* 2 mixed layers * (q + gate) */
+        assert(count_op(b, "gemm_nt") == 4);    /* 2 mixed layers * (k + v) */
+        for (const auto& op : b.ops) {
+            if (op.op == "had_quant_act_i8g") assert(param_i(op, "group", -1) == 256);
+        }
+        for (int T : { 1, 16, 200, 1024 }) {
+            auto pk = (T >= 200) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+        /* FV-A3 mid-chunk prefill (n_out == 0) at T=200 and T=1024 (TP overlap). */
+        for (int T : { 200, 1024 }) {
+            auto pk = kit(b, {}, { T });
+            pk->b.n_out = 0;
+            pk->b.out_ids = nullptr;
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+    }
+
+    /* 2. BF16 q + IQ8R (group=256) gate/k/v across TP1 and TP2 (overlap + FV-A3). */
+    for (int world : { 1, 2 }) {
+        build_mixed_attn_trunk(/*bf16_kv=*/false, /*bf16_q=*/true, /*i8k=*/2);
+        MetaKV mk = muse_meta();
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "had_quant_act_i8g") == 2);
+        assert(count_op(b, "gemm_nt_q") == 6);  /* 2 mixed layers * (gate + k + v) */
+        assert(count_op(b, "gemm_nt") == 2);    /* 2 mixed layers * q */
+        for (int T : { 1, 16, 200, 1024 }) {
+            auto pk = (T >= 200) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, world);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+        }
+        auto pk0 = kit(b, {}, { 1024 });
+        pk0->b.n_out = 0;
+        pk0->b.out_ids = nullptr;
+        auto passes0 = run_passes(b, museglimmer_ktq::step, { pk0.get() }, 0, world);
+        assert(passes0.size() == 1 && passes0[0]->step_fail.empty());
+        assert(report_lint(lint_step(b, view(passes0))) == 0);
+    }
+
+    /* 3. Refusals preserved: IQ8R + KTQ in same attention group -> RAD_E_FORMAT;
+     * mismatched i8 group sizes (128 vs 256) beside BF16 -> RAD_E_FORMAT. */
+    {
+        fill_ktq_trunk(48);
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight") w.i8 = 2;
+        }
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
+    }
+    {
+        build_mixed_attn_trunk(/*bf16_kv=*/true, /*bf16_q=*/false, /*i8k=*/2);
+        for (auto& w : g_weights) {
+            if (w.name == "blk.0.attn_q.weight") w.i8 = 1;  /* group 128 vs gate group 256 */
+        }
+        MetaKV mk = muse_meta();
+        mk.m.n_head = 32;
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_E_FORMAT);
+    }
+
+    /* 4. #1517 Stock act_mul (act="sigmoid") middle fallback when libr4d_museglimmer is absent. */
+    {
+        fill_ktq_trunk(48);
+        MetaKV mk = muse_meta();
+        RadBuilder b;
+        b.undeclared.insert("muse_sigmoid_mul");
+        b.undeclared.insert("muse_attn_paged_gate");
+        RadBuildCtx ctx = build_ctx(0, 2);
+        ctx.max_tok = 1024;
+        ctx.max_spec = 15;
+        ctx.tp_wire_lossy = 0;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        assert(count_op(b, "muse_sigmoid_mul") == 0);
+        assert(count_op(b, "act_mul") == kLayers);
+
+        const rad_buf h_gate = (rad_buf)(find_b(b, "attn_gate") - b.bufs.data() + 1);
+        const rad_buf h_attn = (rad_buf)(find_b(b, "attn_out")  - b.bufs.data() + 1);
+        for (const auto& op : b.ops) {
+            if (op.op != "act_mul") continue;
+            assert(op.optional);
+            assert(param_s(op, "act") == "sigmoid");
+            assert(param_s(op, "dtype") == "bf16");
+            assert(param_i(op, "n", -1) == (kHeads / 2) * kHd);
+            assert(op.reads.size() == 2 && op.reads[0] == h_gate && op.reads[1] == h_attn);
+            assert(op.writes.size() == 1 && op.writes[0] == h_attn);
+        }
+
+        /* T=16 (step path) and T=1024 (trunk_overlap path): act_mul runs with (gate, attn -> attn). */
+        for (int T : { 16, 1024 }) {
+            auto pk = (T >= 1024) ? kit(b, {}, { T }) : kit(b, { T }, {});
+            auto passes = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 2);
+            assert(passes.size() == 1 && passes[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(passes))) == 0);
+            const int n_am = count_issued(b, *passes[0], "act_mul");
+            assert(n_am == (T == 16 ? kLayers : 2 * (kLayers - 1) + 1));
+            assert(count_issued(b, *passes[0], "muse_sigmoid_mul") == 0);
+            assert(count_issued(b, *passes[0], "sigmoid") == 0);
+            assert(count_issued(b, *passes[0], "mul") == 0);
+            for (const auto& is : passes[0]->issues) {
+                const RecOp* ro = b.op_of(is.op);
+                if (!ro || ro->op != "act_mul") continue;
+                assert(is.opd.size() == 3);
+                assert(is.opd[0].kind == RAD_OPK_BUF && is.opd[0].handle == h_gate);
+                assert(is.opd[1].kind == RAD_OPK_BUF && is.opd[1].handle == h_attn);
+                assert(is.opd[2].kind == RAD_OPK_BUF && is.opd[2].handle == h_attn);
+            }
+        }
+
+        /* Both muse_sigmoid_mul and act_mul absent -> falls back cleanly to sigmoid + mul. */
+        RadBuilder b_sep;
+        b_sep.undeclared.insert("muse_sigmoid_mul");
+        b_sep.undeclared.insert("muse_attn_paged_gate");
+        b_sep.undeclared.insert("act_mul");
+        RadBuildCtx c1 = build_ctx(0, 1);
+        c1.max_spec = 15;
+        assert(museglimmer_ktq::declare(&b_sep, mk.meta(), &c1) == RAD_OK);
+        assert(count_op(b_sep, "muse_sigmoid_mul") == 0);
+        assert(count_op(b_sep, "act_mul") == 0);
+        auto pk16 = kit(b_sep, { 16 }, {});
+        auto p16 = run_passes(b_sep, museglimmer_ktq::step, { pk16.get() }, 0, 1);
+        assert(p16.size() == 1 && p16[0]->step_fail.empty());
+        assert(report_lint(lint_step(b_sep, view(p16))) == 0);
+        assert(count_issued(b_sep, *p16[0], "act_mul") == 0);
+        assert(count_issued(b_sep, *p16[0], "sigmoid") == kLayers);
+        assert(count_issued(b_sep, *p16[0], "mul") == kLayers);
+    }
+
+    std::printf("  -> OK\n");
+}
+
 }  /* namespace */
 
 int main() {
@@ -1094,6 +1572,9 @@ int main() {
     test_mixed_bf16_kv_attention_group();
     test_multi_instance_and_refusals();
     test_optimize_to_death_paths();
+    test_vcr_boundaries_and_probe_clamp();
+    test_tp4_uneven_ffn_and_rowf_two_scale();
+    test_mixed_iq8r_bf16_attn_and_act_mul_fallback();
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

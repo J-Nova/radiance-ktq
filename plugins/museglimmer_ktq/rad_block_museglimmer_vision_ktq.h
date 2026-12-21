@@ -33,9 +33,11 @@ namespace museglimmer_ktq {
 using namespace rad::arch;
 
 inline int64_t muse_vcr_pool_factor(int64_t vcr) {
-    if (vcr <= 0) return 0;
-    const int64_t p = (int64_t)std::llround(std::sqrt((double)vcr));
-    return p > 0 && p * p == vcr ? p : 0;
+    if (vcr < 1) return 0;
+    int64_t vp = (int64_t)std::sqrt((double)vcr);
+    while (vp > 0 && vp > vcr / vp) --vp;
+    while (vp + 1 <= vcr / (vp + 1)) ++vp;
+    return (vp >= 1 && vcr % vp == 0 && vcr / vp == vp) ? vp : 0;
 }
 
 struct MuseVisionActKTQ {
@@ -215,9 +217,9 @@ struct MuseTowerKTQ {
     }
 
     static int64_t compression_ratio(const RadModelMeta* m) {
-        const int64_t v = rad_meta_geti(m, "vision_config.video_compression_ratio", 0);
-        if (v != 0) return v;
-        return rad_meta_geti(m, "processor.video_processor.video_compression_ratio", 1);
+        return rad_meta_geti(m, "vision_config.video_compression_ratio",
+                             rad_meta_geti(m, "processor.video_processor.video_compression_ratio",
+                                           1));
     }
 
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
@@ -577,9 +579,10 @@ inline int MuseTowerKTQ::declare(RadBuilder* b, const RadModelMeta* m, const Rad
 inline void MuseTowerKTQ::step(RadCtx* c, const RadBatch* batch) const {
     const int64_t Pn = batch->enc_n_patch, S = batch->enc_n_seg;
     const int64_t mm = merge * merge;
-    /* Radiance v2.11.0+ passes the exact per-pass mask (RAD_MM_IMAGE or RAD_MM_VIDEO). Older
-     * runtimes pass encoder.modalities (RAD_MM_IMAGE | RAD_MM_VIDEO) on every vision pass.
-     * Apply compressed video pooling only when batch->enc == RAD_MM_VIDEO. */
+    /* Radiance v2.11.0 still sets encoder.modalities = RAD_MM_IMAGE | RAD_MM_VIDEO and passes
+     * that combined mask on image passes; upstream PR #1433 splits per-pass modalities in the next
+     * release. Keep compressed video pooling restricted to batch->enc == RAD_MM_VIDEO on v2.11.0
+     * so Muse 1.5 still images continue using the 2x2 merge path. */
     const bool vpool = video_pool > 1 && batch->enc == RAD_MM_VIDEO;
     const int64_t row_div = vpool ? (mm * video_compression_ratio) : mm;
     if (!on || Pn <= 0 || Pn > P || Pn % row_div || S <= 0 || !batch->enc_coord || !batch->enc_cu ||

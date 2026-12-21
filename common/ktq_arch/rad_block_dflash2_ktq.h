@@ -692,7 +692,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                 return RAD_E_INVAL;
             RadEncoding dne{};
             const bool two_scale = weight_enc(b, nm.f("%s.weight", dn_base), &dne) &&
-                                   rad_enc_plane(&dne, "scale.1") != nullptr;
+                                   (linear_w8h_scale2(dne) || linear_w8h_rowf(dne) ||
+                                    linear_is_iq8r(dne));
             RAD_ARCH_TRY(rad_weight_shard_span(b, w_dn[i].w, cfg.ff_lo, cfg.ff_hi));
             RAD_ARCH_TRY(rad_weight_shard_span(b, w_dn[i].s,
                                                two_scale ? cfg.ff_lo : cfg.ff_lo / w_dn[i].g8,

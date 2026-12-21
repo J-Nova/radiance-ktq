@@ -960,14 +960,14 @@ struct KtqNtPrep {
     }
 };
 
-/* The int8 activation pair of a shared-input group whose weights are stock rotated-int8 (KtqDenseWeight::is_i8): one
+/* The int8 activation pair of a shared-input group with stock rotated-int8 weights (KtqDenseWeight::is_i8): one
  * had_quant_act_i8g over the group's bf16 input `x` (the 128-wide Hadamard, then int8 with an f32 scale a (row, group)),
- * written once for every member, as stock LinearQ reads a fed pair (rad_linear.h ActQ::q8_fed / q8_rot). A group is
- * int8 as a whole or not at all: its members share one input and one quantiser, so a group mixing int8 with ktqi or
- * bf16 members is refused by name (the allocation switches q / k / v, GDN qkv / z / ab together). Its producer writes
- * the bf16 input as for a bf16 weight (the group's KtqAq site is off: its consumers are not ktqi A8 weights). */
+ * written once for all int8 members, as stock LinearQ reads a fed pair (rad_linear.h ActQ::q8_fed / q8_rot). Plain bf16
+ * siblings may share the group and read `x` directly, while mixing int8 with ktqi members in one group is refused by
+ * name and all int8 members must share one scale group. Its producer writes the bf16 input as for a bf16 weight (the
+ * group's KtqAq site is off: its consumers are not ktqi A8 weights). */
 struct KtqI8In {
-    rad_op  op_q = 0;   /* 0: the group is not int8 */
+    rad_op  op_q = 0;   /* 0: the group has no int8 member */
     rad_buf x = 0, q8 = 0, s8 = 0;
     int64_t K = 0, group = 0;
 
@@ -976,17 +976,21 @@ struct KtqI8In {
                 std::initializer_list<KtqDenseWeight*> ws) {
         *this = KtqI8In{};
         const KtqDenseWeight* i8w = nullptr;
-        const KtqDenseWeight* other = nullptr;
-        for (const KtqDenseWeight* w : ws) (w->is_i8 ? i8w : other) = w;
+        const KtqDenseWeight* ktqw = nullptr;
+        for (const KtqDenseWeight* w : ws) {
+            if (!w) continue;
+            if (w->is_i8) i8w = w;
+            else if (w->is_ktq || w->is_ktqi) ktqw = w;
+        }
         if (!i8w) return RAD_OK;
-        if (other) {
+        if (ktqw) {
             std::fprintf(stderr, "radiance: %s: %s: a shared-input group is int8 as a whole or not at all: '%s' is int8 "
-                                 "and a sibling is %s\n", ktq_log_tag(), site, i8w->name,
-                         other->is_ktq ? "a ktqi weight" : "bf16");
+                                 "and a sibling is a ktqi weight\n", ktq_log_tag(), site, i8w->name);
             return RAD_E_FORMAT;
         }
         const int64_t wg = i8w->i8_group;
         for (const KtqDenseWeight* w : ws) {
+            if (!w || !w->is_i8) continue;
             if (w->i8_group != wg) {
                 std::fprintf(stderr, "radiance: %s: %s: the group's int8 weights keep one scale a %lld and a %lld of K; "
                                      "they read one activation pair\n", ktq_log_tag(), site, (long long)wg,
@@ -1005,7 +1009,9 @@ struct KtqI8In {
             return RAD_E_UNSUPPORTED;
         }
         op_q = o; x = x_buf; K = K_in; group = wg;
-        for (KtqDenseWeight* w : ws) { w->i8_q8 = q8; w->i8_s8 = s8; }
+        for (KtqDenseWeight* w : ws) {
+            if (w && w->is_i8) { w->i8_q8 = q8; w->i8_s8 = s8; }
+        }
         return RAD_OK;
     }
 
