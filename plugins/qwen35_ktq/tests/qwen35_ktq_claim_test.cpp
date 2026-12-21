@@ -106,17 +106,20 @@ int main(int argc, char** argv) {
     if (claims_fn) {
         int n = 0;
         const RadArchClaim* cl = claims_fn(&n);
-        check(cl != nullptr && n == 4, "rad_arch_claims count == 4 (ktq + legacy exl3)");
-        if (cl && n == 4) {
-            const char* want_id[4] = { "qwen35", "qwen35moe", "qwen35", "qwen35moe" };
-            const char* want_q[4]  = { "ktq",    "ktq",       "exl3",   "exl3"      };
-            for (int i = 0; i < 4; ++i) {
+        check(cl != nullptr && n == 2, "rad_arch_claims count == 2 (ktq only)");
+        if (cl && n == 2) {
+            const char* want_id[2] = { "qwen35", "qwen35moe" };
+            for (int i = 0; i < 2; ++i) {
                 check(cl[i].arch_id && std::string(cl[i].arch_id) == want_id[i] &&
-                      cl[i].quant && std::string(cl[i].quant) == want_q[i] &&
+                      cl[i].quant && std::string(cl[i].quant) == "ktq" &&
                       (cl[i].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
-                      "claim matches expected (arch_id, ktq|exl3, NO_IMPORTS)");
+                      "claim matches expected (arch_id, ktq, NO_IMPORTS)");
             }
         }
+        bool has_exl3 = false;
+        for (int i = 0; cl && i < n; ++i)
+            if (cl[i].quant && std::string(cl[i].quant) == "exl3") has_exl3 = true;
+        check(!has_exl3, "zero legacy exl3 claims exported");
     }
 
     check(probe_fn != nullptr, "rad_arch_probe");

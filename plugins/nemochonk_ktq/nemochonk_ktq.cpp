@@ -685,6 +685,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
+    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "nemochonk_ktq"));
     const int world = ctx->world_size ? ctx->world_size : 1;
     auto& slot = ctx->shape_probe ? probe_model : models[rad_build_slot(ctx)];
     slot = std::make_unique<Model>();
@@ -1294,13 +1295,12 @@ RAD_ARCH_PROBE(nemochonk_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 /* The reply grammar: [THINK] reasoning and [TOOL_CALLS] calls (chat.h). */
 RAD_ARCH_CHAT_FORMAT(nemochonk_ktq)
-/* Claim KTQ (and legacy container tag) for NemoChonk (`mistrallarge5` arch_id). */
+/* Claim KTQ for NemoChonk (`mistrallarge5` arch_id). */
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     nemochonk_ktq,
     "nemochonk_ktq",
     "0.1.0",
     "NemoChonk (Mistral Large 5 KTQ): GDP linear attention, DSA sparse MQA, "
     "shortcut latent KTQ MoE, 3-stream wide residual, Pixtral vision",
-    { "mistrallarge5", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
-    { "mistrallarge5", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+    { "mistrallarge5", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif

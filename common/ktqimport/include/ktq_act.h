@@ -10,7 +10,7 @@
  * every mode its kernels offer.
  *
  *   key    "ktq.act.<weight name>"            e.g. ktq.act.blk.12.ffn_gate_up.weight
- *          "exl3.act.<weight name>"           legacy read-only compatibility alias (removed in r0.9.0, issue #71)
+ *          (retired "exl3.act.*" keys are explicitly refused so legacy containers never degrade to f16)
  *   value  "f16"     the activation as is (f16 / bf16), the f16 WMMA rows       (also: the key absent)
  *          "a8t"     int8, one scale a token row
  *          "a8g<N>"  int8, one scale a token row and N inputs, N a multiple of 128 (a8g128: the measured one)
@@ -33,8 +33,6 @@ extern "C" {
 #endif
 
 #define KTQ_ACT_KEY_PREFIX "ktq.act."
-/* Legacy EXL3 dual-read compatibility alias (removed in r0.9.0, issue #71). */
-#define KTQ_ACT_LEGACY_KEY_PREFIX "exl3.act."
 enum { KTQ_ACT_STR = 16 };   /* the longest canonical value, "a8g" + digits, with room */
 
 enum { KTQ_ACT_F16 = 0, KTQ_ACT_A8T = 1, KTQ_ACT_A8G = 2 };
@@ -77,10 +75,10 @@ static inline int ktq_act_key(const char* weight, char* buf, size_t n) {
     return k > 0 && (size_t)k < n ? 0 : -1;
 }
 
-/* Legacy EXL3 metadata key of a weight for dual-read compatibility (removed in r0.9.0, issue #71). */
-static inline int ktq_act_legacy_key(const char* weight, char* buf, size_t n) {
-    const int k = snprintf(buf, n, KTQ_ACT_LEGACY_KEY_PREFIX "%s", weight ? weight : "");
-    return k > 0 && (size_t)k < n ? 0 : -1;
+/* True when `key` uses the retired pre-KTQ "exl3.act." prefix (explicitly refused at load so
+ * legacy metadata never silently falls back to f16). */
+static inline int ktq_act_is_retired_key(const char* key) {
+    return key && strncmp(key, "exl3.act.", 9) == 0;
 }
 
 #ifdef __cplusplus

@@ -2,11 +2,11 @@
 
 Output plugin: `architectures/qwen4_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `ktq` claims and legacy `exl3` compatibility claims:
+Multi-claim KTQ architecture plugin for the Qwen 4 family. Registers canonical `ktq` claims:
 
-- `("qwen4moe", "ktq")` / `("qwen4moe", "exl3")`: `model_type: "qwen4_moe"` (`Qwen/Qwen4-35B-A3B`, Tier 1 First Citizen).
-- `("qwen4exp", "ktq")` / `("qwen4exp", "exl3")`: `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118, Tier 4 WIP).
-- `("qwen4", "ktq")` / `("qwen4", "exl3")`: `model_type: "qwen4"` (Qwen4 dense, Tier 4 WIP).
+- `("qwen4moe", "ktq")`: `model_type: "qwen4_moe"` (`Qwen/Qwen4-35B-A3B`, Tier 1 First Citizen).
+- `("qwen4exp", "ktq")`: `model_type: "qwen4_exp"` (Qwen3.8-Flash-Next and Qwen4-35B-A3B-1118, Tier 4 WIP).
+- `("qwen4", "ktq")`: `model_type: "qwen4"` (Qwen4 dense, Tier 4 WIP).
 
 ## Architecture Coverage
 

@@ -4,7 +4,7 @@
 
 Output plugin: `architectures/nemochonk_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-KTQ architecture plugin (`mad` codebook plus native OCP MXFP4 routed experts) for Mistral Large 5 (`mistrallarge5` arch ID, NemoChonk-Nano-95B-A7B-Preview). Registers `("mistrallarge5", "ktq")` and legacy `("mistrallarge5", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS` so stock `mistrallarge5.so` remains unaffected.
+KTQ architecture plugin (`mad` codebook plus native OCP MXFP4 routed experts) for Mistral Large 5 (`mistrallarge5` arch ID, NemoChonk-Nano-95B-A7B-Preview). Registers `("mistrallarge5", "ktq")` with `RAD_ARCH_CLAIM_NO_IMPORTS` so stock `mistrallarge5.so` remains unaffected.
 
 ## Capabilities
 

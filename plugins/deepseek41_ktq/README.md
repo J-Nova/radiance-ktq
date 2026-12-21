@@ -2,7 +2,7 @@
 
 Out-of-tree DeepSeek-V4.1-Flash KTQ architecture plugin (`deepseek41_ktq.so`) for Radiance v2.11.0 (ABI 52).
 
-Claims `("deepseek41", "ktq")` and legacy `("deepseek41", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS` so stock `deepseek41.so` is never shadowed under `RADIANCE_HOME=/plugins:/opt/radiance/share/radiance`.
+Claims `("deepseek41", "ktq")` with `RAD_ARCH_CLAIM_NO_IMPORTS` so stock `deepseek41.so` is never shadowed under `RADIANCE_HOME=/plugins:/opt/radiance/share/radiance`.
 
 ## Highlights
 

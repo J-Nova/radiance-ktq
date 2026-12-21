@@ -1,7 +1,7 @@
 # radiance-ktq
 
 Out-of-tree **KTQ** (**Knapsack Trellis Quant**, `mad` codebook in 1/8-bit steps) plugins for unmodified stock [Radiance](https://codeberg.org/StillDeadcode/radiance) on AMD RDNA 4 (`gfx12`) GPUs.
-`main` targets stock Radiance **`v2.11.0`** (**Plugin ABI 52**) with zero core patches, BF16 multimodal towers, speculative decoding, and GPU kernel chaining (legacy EXL3-V3 `.rad` containers load unchanged).
+`main` targets stock Radiance **`v2.11.0`** (**Plugin ABI 52**) with zero core patches, BF16 multimodal towers, speculative decoding, and GPU kernel chaining.
 See [Releases](https://codeberg.org/keptn42/radiance-ktq/releases) for prebuilt `gfx1201` tarballs matching each Radiance version.
 
 ## Quick Start

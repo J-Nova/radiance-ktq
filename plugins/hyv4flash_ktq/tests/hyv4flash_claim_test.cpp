@@ -170,18 +170,19 @@ void claims(const std::string& so) {
     check(claims_fn != nullptr, "rad_arch_claims exported");
     int n_claims = 0;
     const RadArchClaim* arr = claims_fn ? claims_fn(&n_claims) : nullptr;
-    check(arr != nullptr && n_claims == 3, "rad_arch_claims returns 3 claims");
-    if (arr && n_claims == 3) {
+    check(arr != nullptr && n_claims == 2, "rad_arch_claims returns 2 claims (unquantised + ktq)");
+    if (arr && n_claims == 2) {
         check(std::string(arr[0].arch_id) == "hyv4flash" && std::string(arr[0].quant) == "" &&
                   arr[0].flags == 0,
               "claim[0]: (hyv4flash, \"\", flags=0)");
         check(std::string(arr[1].arch_id) == "hyv4flash" && std::string(arr[1].quant) == "ktq" &&
                   (arr[1].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
               "claim[1]: (hyv4flash, \"ktq\", RAD_ARCH_CLAIM_NO_IMPORTS)");
-        check(std::string(arr[2].arch_id) == "hyv4flash" && std::string(arr[2].quant) == "exl3" &&
-                  (arr[2].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
-              "claim[2]: (hyv4flash, \"exl3\", RAD_ARCH_CLAIM_NO_IMPORTS)");
     }
+    bool has_exl3 = false;
+    for (int i = 0; arr && i < n_claims; ++i)
+        if (arr[i].quant && std::string(arr[i].quant) == "exl3") has_exl3 = true;
+    check(!has_exl3, "zero legacy exl3 claims exported");
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_plugin_info") != nullptr, "rad_plugin_info");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");

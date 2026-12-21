@@ -630,6 +630,7 @@ static int mtp_ffn_width_ok(RadBuilder* b, const Geom& g, int l, const MlpKTQ::S
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
+    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, QWEN35_KTQ_TAG));
     const int slot = rad_build_slot(ctx);
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
@@ -1150,6 +1151,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         RadEncoding te{};
         const bool known = weight_enc(b, nm.f("token_embd.weight"), &te);
+        if (known) RAD_ARCH_TRY(ktq_refuse_retired_encoding(&te, QWEN35_KTQ_TAG, "token_embd.weight"));
         if (known && rad_enc_is(&te, "affine") &&
             rad_enc_find(&te, "table") >= 0 && rad_enc_fwht(&te) == 128) {
             const int ic = rad_enc_find(&te, "codes");

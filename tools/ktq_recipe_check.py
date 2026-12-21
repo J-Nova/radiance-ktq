@@ -1034,8 +1034,8 @@ def ckpt_globs(pattern, layout="qwen35", mtp_layer=None):
 
 
 VALID_ARCHES = ("auto", "qwen35", "ling", "nemotronh", "ricursive", "gemma4", "hy4", "museglimmer", "qwen4", "qwen4moe", "qwen4exp")
-KTQI_QUANTIZERS = ("ktqi", "exl3i")  # exl3i is legacy dual-compat alias until r0.9.0 (#71)
-KNOWN_QUANTIZERS = ("ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
+KTQI_QUANTIZERS = ("ktqi",)
+KNOWN_QUANTIZERS = ("ktqi", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy")
 VALID_KTQI_OPTS = {"src", "codebook", "rate", "rows", "strict_stamp"}
 VALID_KTQ_HPACK_OPTS = {"payload", "scale", "group", "ratio"}
 VALID_KTQ_HPACK_PAYLOADS = ("i8", "fp8_e4m3", "fp8", "bf16")
@@ -1044,7 +1044,6 @@ VALID_KTQ_HPACK_SCALES = ("bf16", "f32")
 # m even in [2, 128], formatted with "%g" (0.125 .. 8 in 1/8 steps; "4" ok, "4.0" refused).
 VALID_KTQI_RATES = frozenset("%g" % (m / 16.0) for m in range(2, 129, 2))
 ACT_KEY_PREFIX = "ktq.act."
-ACT_LEGACY_KEY_PREFIX = "exl3.act."
 LAYOUT_KTQ_STEMS = {
     "qwen35":      KTQ_STEMS,
     "gemma4":      KTQ_STEMS_GEMMA4,
@@ -1088,9 +1087,7 @@ def resolve_ktq_act(weight_name, act_map):
     """Resolve effective activation mode matching ktq_act_of() precedence in ktq_dense_op.h."""
     for key in (
         ACT_KEY_PREFIX + weight_name,
-        ACT_LEGACY_KEY_PREFIX + weight_name,
         ACT_KEY_PREFIX + "*",
-        ACT_LEGACY_KEY_PREFIX + "*",
     ):
         if key in act_map:
             return act_map[key]
@@ -1110,15 +1107,17 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
         if "=" not in raw:
             sys.exit("invalid --act-set %r (expected ktq.act.<weight>=<mode>)" % raw)
         key, val = raw.split("=", 1)
-        if key.startswith(ACT_KEY_PREFIX):
-            target = key[len(ACT_KEY_PREFIX):]
-        elif key.startswith(ACT_LEGACY_KEY_PREFIX):
-            target = key[len(ACT_LEGACY_KEY_PREFIX):]
-        else:
+        if key.startswith("exl3.act."):
             sys.exit(
-                "invalid --act-set key %r (expected prefix %r or %r)"
-                % (key, ACT_KEY_PREFIX, ACT_LEGACY_KEY_PREFIX)
+                "legacy --act-set key %r is no longer supported; migrate to 'ktq.act.*' and re-convert with rad-convert"
+                % key
             )
+        if not key.startswith(ACT_KEY_PREFIX):
+            sys.exit(
+                "invalid --act-set key %r (expected prefix %r)"
+                % (key, ACT_KEY_PREFIX)
+            )
+        target = key[len(ACT_KEY_PREFIX):]
         if not target:
             sys.exit("invalid --act-set key %r (empty tensor name)" % key)
         if target != "*" and "*" in target:
@@ -1167,12 +1166,12 @@ def validate_act_overrides(act_sets, layout="auto", level_names=None):
 
     wildcard = resolve_ktq_act("__wildcard_probe__", act_map)
     f16_overrides = sorted(
-        k[len(ACT_KEY_PREFIX):] if k.startswith(ACT_KEY_PREFIX) else k[len(ACT_LEGACY_KEY_PREFIX):]
+        k[len(ACT_KEY_PREFIX):]
         for k, v in act_map.items()
         if not k.endswith(".*") and v == "f16"
     )
     a8_overrides = sorted(
-        k[len(ACT_KEY_PREFIX):] if k.startswith(ACT_KEY_PREFIX) else k[len(ACT_LEGACY_KEY_PREFIX):]
+        k[len(ACT_KEY_PREFIX):]
         for k, v in act_map.items()
         if not k.endswith(".*") and v != "f16"
     )
@@ -1240,6 +1239,12 @@ def validate_recipe_file(path):
     """Parse and statically validate syntax, quantizers, and ktqi/ktq_hpack options in a recipe file."""
     rules = parse_recipe(path)
     for no, _pattern, quant, opts in rules:
+        if quant == "exl3i":
+            sys.exit(
+                "%s:%d: legacy quantizer 'exl3i' is no longer supported; "
+                "migrate recipe rules to 'ktqi' and re-convert with rad-convert"
+                % (path, no)
+            )
         if quant not in KNOWN_QUANTIZERS:
             sys.exit("%s:%d: unknown quantizer %r" % (path, no, quant))
         if quant in KTQI_QUANTIZERS:
@@ -1384,6 +1389,12 @@ def main(argv):
         print("level:      %s (%d tensors)" % (level, len(level_names)))
         print("checkpoint: %s (%d tensors)" % (ckpt, len(ckpt_names)))
     for no, pattern, quant, opts in rules:
+        if quant == "exl3i":
+            sys.exit(
+                "%s:%d: legacy quantizer 'exl3i' is no longer supported; "
+                "migrate recipe rules to 'ktqi' and re-convert with rad-convert"
+                % (recipe, no)
+            )
         if quant in KTQI_QUANTIZERS:
             validate_ktqi_opts(recipe, no, opts)
             globs, names, taken, which = ktq_globs(pattern, layout, mtp_layer), level_names, taken_level, "level"
