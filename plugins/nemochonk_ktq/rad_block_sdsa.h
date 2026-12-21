@@ -791,7 +791,7 @@ struct Sdsa {
                                 RAD_SHARD_COL, wg, { nm.ckpt("%s.wo.weight", ckpt) }, w.attn,
                                 w.out));
         if (g.world > 1 && cfg.reduce_out) {
-            op_ar = decl_all_reduce(b, g, w.out);
+            op_ar = WideResid::decl_stock_ar(b, g, w.out);
             if (!op_ar) return RAD_E_INVAL;
         }
         caches = *out_caches;

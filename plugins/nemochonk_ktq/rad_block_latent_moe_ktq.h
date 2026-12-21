@@ -202,7 +202,7 @@ struct NemoChonkRelu2Mlp {
                                   do_shard ? RAD_SHARD_COL : RAD_SHARD_NONE, grp,
                                   { src_down }, ff, out));
         if (do_shard && own_reduce) {
-            op_ar = decl_all_reduce(b, g, out);
+            op_ar = WideResid::decl_stock_ar(b, g, out);
             if (!op_ar) return RAD_E_INVAL;
         }
         return RAD_OK;
@@ -750,11 +750,11 @@ struct NemoChonkMoe {
             op_lat_ar = 0;
             op_lat_ar_ov = 0;
             if (g.world > 1) {
-                op_lat_ar = decl_all_reduce(b, g, w.lat.x, s.latent, g.max_tok, g.dtype);
+                op_lat_ar = WideResid::decl_stock_ar(b, g, w.lat.x, s.latent, g.max_tok, g.dtype);
                 if (!op_lat_ar) return RAD_E_INVAL;
                 if (want_prefill_overlap())
-                    op_lat_ar_ov = decl_all_reduce_overlap(b, g, w.lat.x, s.latent,
-                                                           g.max_tok, g.dtype, 1);
+                    op_lat_ar_ov = WideResid::decl_stock_ar_overlap(b, g, w.lat.x, s.latent,
+                                                                    g.max_tok, g.dtype, 1);
             }
             Geom gn = g;
             gn.n_embd = s.latent;
@@ -976,7 +976,7 @@ struct NemoChonkMoe {
             RAD_ARCH_TRY(fc2.declare(b, nm, g, fc2_base, s.embd, k_loc, RAD_SHARD_COL, grp,
                                      { fc2_src }, w.ln, w.out));
             if (fc2_own_reduce || cfg.combine) {
-                op_fc2_ar = decl_all_reduce(b, g, w.out);
+                op_fc2_ar = WideResid::decl_stock_ar(b, g, w.out);
                 if (!op_fc2_ar) return RAD_E_INVAL;
             }
         } else {

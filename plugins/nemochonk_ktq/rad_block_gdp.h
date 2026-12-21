@@ -426,7 +426,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
-        op_ar = decl_all_reduce(b, g, w.out);
+        op_ar = WideResid::decl_stock_ar(b, g, w.out);
         if (!op_ar) return RAD_E_INVAL;
     }
     return RAD_OK;

@@ -317,7 +317,7 @@ static rad_op reduce(RadBuilder* b, const Geom& g, rad_buf x, bool exact = false
                         RAD_PARAMS(RAD_INT("world_size", g.world),
                                    RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
                                    RAD_STR("dtype", g.dtype),
-                                   RAD_INT("exact", exact ? 1 : g.wire_exact),
+                                   RAD_INT("exact", exact ? 1 : WideResid::stock_ar_exact(g)),
                                    RAD_INT("min_bytes", g.wire_min_bytes)),
                         RAD_NOWEIGHTS),
               { x }, { x });

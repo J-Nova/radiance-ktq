@@ -1455,7 +1455,7 @@ void test_flash422b_declare_tp4_tp8() {
         }
 
         int n_clamp_a = 0, n_nemo_chunk = 0, n_logit_topk = 0, n_logit_scatter = 0, n_logit_fused = 0;
-        int n_ln_hq_5632 = 0, n_ar_ln4 = 0;
+        int n_ln_hq_5632 = 0, n_ar_ln4 = 0, n_stock_ar_lossy = 0, n_ar_wht6_decl = 0, n_ar_ln6_decl = 0;
         for (const auto& o : b.ops) {
             if (o.op == "nemo_gdp_clamp_a") ++n_clamp_a;
             if (o.op == "nemo_gdp_chunk") {
@@ -1479,6 +1479,16 @@ void test_flash422b_declare_tp4_tp8() {
             if (o.op == "ar_rmsnorm_had_quant_i8g" && op_param_i(o, "world_size") == 4 &&
                 op_param_i(o, "wire") == 0 && op_param_i(o, "group") == 128)
                 ++n_ar_ln4;
+            if (o.op == "all_reduce" && op_param_i(o, "exact") == 0)
+                ++n_stock_ar_lossy;
+            if ((o.op == "ar_wres_write_read_wht6_had_quant_i8g" ||
+                 o.op == "ar_wres_write_read2_wht6_had_quant_i8g" ||
+                 o.op == "ar_wres_write_readout_wht6_rmsnorm") &&
+                op_param_i(o, "world_size") == world)
+                ++n_ar_wht6_decl;
+            if (o.op == "ar_rmsnorm_had_quant_i8g" && op_param_i(o, "world_size") == world &&
+                op_param_i(o, "wire") == 6)
+                ++n_ar_ln6_decl;
         }
         assert(n_clamp_a == 0);
         assert(n_nemo_chunk == 40);
@@ -1487,6 +1497,13 @@ void test_flash422b_declare_tp4_tp8() {
         assert(n_logit_fused == 37);
         assert(n_ln_hq_5632 == 13); /* 12 trunk SDSA + 1 MTP SDSA */
         if (world == 4 && wire_exact) assert(n_ar_ln4 >= 36);
+        /* Stock libr4d all_reduce rejects exact=0 at world_size=8; TP8 --tp-wire wht6 must keep
+         * all stock all_reduce fallbacks exact=1 while declaring OOT world_size=8 WHT6 kernels. */
+        if (world == 8) assert(n_stock_ar_lossy == 0);
+        if (!wire_exact) {
+            assert(n_ar_wht6_decl >= 92);
+            assert(n_ar_ln6_decl >= 36);
+        }
 
         /* Native bounded-decay prefill (nemo_gdp_chunk, zero clamp_a) and decode fused22
          * (nemo_gdp_update_rsplit on TP4 H=10 gdp_i8; disabled on BF16 gdp_out and TP8 H=5 odd). */
@@ -1591,13 +1608,28 @@ void test_flash422b_declare_tp4_tp8() {
                 assert(n_f22_iss == 40 && n_conv_iss == 0);
             }
             if (T == 1024) {
-                int n_chunk_iss = 0, n_clamp_iss = 0;
+                int n_chunk_iss = 0, n_clamp_iss = 0, n_wht6_iss = 0, n_ln6_iss = 0, n_ar_iss = 0;
                 for (const auto& is : sc.issues) {
-                    const std::string& on = b.op_of(is.op)->op;
+                    const auto* op = b.op_of(is.op);
+                    const std::string& on = op->op;
                     if (on == "nemo_gdp_chunk") ++n_chunk_iss;
                     if (on == "nemo_gdp_clamp_a") ++n_clamp_iss;
+                    if (on == "ar_wres_write_read_wht6_had_quant_i8g" ||
+                        on == "ar_wres_write_read2_wht6_had_quant_i8g" ||
+                        on == "ar_wres_write_readout_wht6_rmsnorm")
+                        ++n_wht6_iss;
+                    if (on == "ar_rmsnorm_had_quant_i8g" && op_param_i(*op, "wire") == 6)
+                        ++n_ln6_iss;
+                    if (on == "all_reduce") ++n_ar_iss;
                 }
                 assert(n_chunk_iss == 40 && n_clamp_iss == 0);
+                if (!wire_exact && (world == 4 || world == 8)) {
+                    assert(n_wht6_iss >= 92);
+                    assert(n_ln6_iss == 36);
+                    /* Only the vocab-sharded embedding exact all_reduce runs; all 92 trunk and
+                     * 36 latent prefill collectives stay on fused OOT WHT6 kernels. */
+                    assert(n_ar_iss == 1);
+                }
             }
             if (world == 8 && T == 16) {
                 int n_oneshot_wres = 0, n_local_wres = 0, n_ar = 0, n_lat_ar = 0;

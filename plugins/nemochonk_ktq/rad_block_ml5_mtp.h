@@ -292,7 +292,7 @@ struct Ml5Mtp {
             }
         }
         if (eh_sharded) {
-            op_x0_ar = decl_all_reduce(b, g, x0);
+            op_x0_ar = WideResid::decl_stock_ar(b, g, x0);
             if (!op_x0_ar) return RAD_E_INVAL;
             if (want_mtp_fuse() && want_mtp_ar_fuse() && world_ok(g.world) && n_ok(E) &&
                 w.act.q8_fed && w.act.q8_rot && w.act.q8 && w.act.s8 &&

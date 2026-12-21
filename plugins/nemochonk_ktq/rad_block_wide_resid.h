@@ -36,6 +36,40 @@ struct WideResid {
     }
     static bool n_ok(int64_t n) { return n == 3072 || n == 5632; }
     static bool world_ok(int w) { return w == 2 || w == 4 || w == 8; }
+    /* Stock libr4d all_reduce supports lossy wire (exact=0) only for world_size in {2, 3, 4, 6}.
+     * On world_size == 8 (or > 6), declare stock all_reduce fallbacks with exact=1 so --tp-wire
+     * wht6 loads cleanly while OOT fused WHT6 collectives (ar_wres_write_read*_wht6_* and
+     * ar_rmsnorm_had_quant_i8g wire=6) still run on all prefill sublayers. */
+    static bool stock_ar_lossy_ok(int w) { return w == 2 || w == 3 || w == 4 || w == 6; }
+    static int  stock_ar_exact(const Geom& g) {
+        return (g.wire_exact || !stock_ar_lossy_ok(g.world)) ? 1 : 0;
+    }
+    static rad_op decl_stock_ar(RadBuilder* b, const Geom& g, rad_buf x,
+                                int64_t n, int64_t rows, const char* dtype) {
+        return rw(b, RAD_OP(b, "all_reduce",
+                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                       RAD_RANGE("numel", n, rows * n),
+                                       RAD_STR("dtype", dtype),
+                                       RAD_INT("exact", stock_ar_exact(g)),
+                                       RAD_INT("min_bytes", g.wire_min_bytes)),
+                            RAD_NOWEIGHTS),
+                  { x }, { x });
+    }
+    static rad_op decl_stock_ar(RadBuilder* b, const Geom& g, rad_buf x) {
+        return decl_stock_ar(b, g, x, g.n_embd, g.max_tok, g.dtype);
+    }
+    static rad_op decl_stock_ar_overlap(RadBuilder* b, const Geom& g, rad_buf x,
+                                        int64_t n, int64_t rows, const char* dtype, int overlap) {
+        return rw(b, RAD_OP(b, "all_reduce",
+                            RAD_PARAMS(RAD_INT("world_size", g.world),
+                                       RAD_RANGE("numel", n, rows * n),
+                                       RAD_STR("dtype", dtype),
+                                       RAD_INT("exact", stock_ar_exact(g)),
+                                       RAD_INT("min_bytes", g.wire_min_bytes),
+                                       RAD_INT("overlap", overlap)),
+                            RAD_NOWEIGHTS),
+                  { x }, { x });
+    }
     /* 8-rank one-shot P2P AR crosses over to stock two-shot AR + local single-pass wres_write_read
      * around 24K elements on 8x RDNA 4 PCIe hosts; override via RADIANCE_NEMO_TP8_ONESHOT_MAX_ELEMS. */
     static int64_t tp8_oneshot_max_elems() {
@@ -462,7 +496,7 @@ struct WideWrite {
                 rad_op_writes(b, h, wrs, nwrs);
                 op_ar_write_read_pf = h;
                 if (!op_ar_fallback) {
-                    op_ar_fallback = decl_all_reduce(b, g, u);
+                    op_ar_fallback = WideResid::decl_stock_ar(b, g, u);
                     if (!op_ar_fallback) return RAD_E_INVAL;
                 }
                 fused_read = true;
@@ -562,16 +596,16 @@ struct WideWrite {
                     ar_write_max_rows = cap;
                 }
             }
-            op_ar_fallback = decl_all_reduce(b, g, u);
+            op_ar_fallback = WideResid::decl_stock_ar(b, g, u);
             if (!op_ar_fallback)
                 return RAD_E_INVAL;
         } else if (fuse_ar && g.world > 1 && !op_ar_fallback && !wht6_full) {
-            op_ar_fallback = decl_all_reduce(b, g, u);
+            op_ar_fallback = WideResid::decl_stock_ar(b, g, u);
             if (!op_ar_fallback)
                 return RAD_E_INVAL;
         }
         if (ar_overlap && op_ar_fallback && g.world > 1)
-            op_ar_fallback_ov = decl_all_reduce_overlap(b, g, u, g.n_embd, g.max_tok, g.dtype, 1);
+            op_ar_fallback_ov = WideResid::decl_stock_ar_overlap(b, g, u, g.n_embd, g.max_tok, g.dtype, 1);
         /* When both partial branches u and u2 require all-reduce on prefill (T > 64), add u2 into
          * u locally before one all_reduce(u) instead of running two separate BF16 all-reduces. */
         const bool pre_add_u2 = (op_ar_fallback != 0 && red_u2);
