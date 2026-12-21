@@ -1,0 +1,44 @@
+# DeepSeek-V4.1-Flash KTQ-v1 on 8x RDNA 4 32 GiB (TP8 Fast Serving Profile)
+#
+# Complete model configuration:
+#   - BF16 Vision tower + Engram host/VRAM tables + DSpark native MXFP4 drafter (block size 5).
+#   - Places libr4d_deepseek41 ahead of stock libr4d so 8-rank chained P2P collectives, fused
+#     ar_gather_mhc_post_collapse_rmsnorm, Q8_0 paired q_a+kv_g WMMA, fused window KV store,
+#     streamed 8-key FP8 index_score, register-held top-512 index_topk, chained DSpark walk,
+#     chained MXFP4 MoE decode, and vectorized prefill kernels activate automatically.
+#
+# Recommended environment variables for TP8 on 8x R9700:
+#   RADIANCE_DS41_ETP=1        (4-class _mod4 ETP for KTQ routed experts, 512 -> 64/card)
+#   RADIANCE_DS41_E2=1         (shard Engram KV projection rows across 8 ranks)
+#   RADIANCE_DS41_CHAIN=1      (chain shared stock libr4d DS41 rows)
+#   RADIANCE_DS41_AR8_TAIL=4   (2-shot ring-pipelined AR8 mHC tail from M >= 4; optional A/B)
+#
+# Optional fusions default ON in deepseek41_ktq (set =0 to A/B against unfused):
+#   RADIANCE_DS41_AR8, RADIANCE_DS41_ARGATHER, RADIANCE_DS41_ATTN_PCN,
+#   RADIANCE_DS41_ROUTER1, RADIANCE_DS41_GQ, RADIANCE_DS41_K1
+
+server:
+  host: "127.0.0.1"
+  port: 8080
+  kernels: "libr4d_deepseek41,libr4d,libgeneric,libavx,ktqi,spechub"
+
+memory:
+  gpu-headroom-mib: 96
+
+models:
+  deepseek-v4.1-flash-tp8:
+    model: /rad/deepseek-v4.1-flash-ktq-v1.rad
+    tp: 8
+    p2p: on
+    tp-wire: exact
+    placement: all_vram
+    kv-cache-dtype: fp8
+    vision-tower-placement: vram
+    num-speculative-tokens: 5
+    dspark-walk: on
+    checkpoint-draft-window: true
+    max-model-len: 262144
+    max-num-seqs: 8
+    max-num-batched-tokens: 4096
+    temp: 1.0
+    top-p: 0.95

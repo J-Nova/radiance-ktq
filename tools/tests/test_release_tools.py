@@ -21,6 +21,7 @@ EXPECTED_PLUGINS = [
     "kernels/libr4d_qwen4moe.so",
     "kernels/libr4d_qwen4_prefill.so",
     "kernels/libr4d_bailing.so",
+    "kernels/libr4d_deepseek41.so",
     "kernels/libr4d_museglimmer.so",
     "kernels/libr4d_nemochonk.so",
     "quantizers/ktqquant.so",

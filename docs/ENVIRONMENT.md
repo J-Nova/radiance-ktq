@@ -123,6 +123,7 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `RADIANCE_DS41_CHAIN` | `0` | `0`, `1` | Tuning | Read by stock `libr4d` to enable chaining on shared DeepSeek-V4.1 kernel rows (`deepseek41_ktq` always sets `RAD_CHAIN_ALWAYS`). |
 | `RADIANCE_DS41_GQ`, `RADIANCE_DS41_K1`, `RADIANCE_DS41_SH_FIRST`, `RADIANCE_DS41_ENGRAM_SPLIT`, `RADIANCE_DS41_IDX_SPLIT`, `RADIANCE_DS41_OVERLAP`, `RADIANCE_DS41_E2`, `RADIANCE_DS41_NOFILL`, `RADIANCE_DS41_ROUTER1`, `RADIANCE_DS41_RTAB` | auto | `0`, `1`, int | Tuning | Fine-grained scheduling, Engram split, indexer split, router/route-table, and overlap toggles in `deepseek41_ktq.cpp`. |
 | `RADIANCE_DS41_AR8`, `RADIANCE_DS41_AR8_TAIL`, `RADIANCE_DS41_ATTN_PCN`, `RADIANCE_DS41_ARGATHER` | auto | `0`, `1`, int | Tuning | Optional 8-rank collective fusion toggles for companion kernel plugins. |
+| `RADIANCE_DS41_DSPARK_WALK_FORM` | `1` (rank `<= 256`), `0` (rank `> 256`) | `0`, `1` | Tuning | Select DSpark Markov walk kernel layout (`0` direct per-thread loads, `1` coalesced LDS staging in `libr4d_deepseek41` / `libr4d`). |
 
 ## NemoChonk-Nano Architecture and Delta Kernels (`nemochonk_ktq.so`, `libr4d_nemochonk.so`)
 
@@ -156,12 +157,13 @@ Radiance `v2.11.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 | `RADIANCE_MUSE_DRAFT_TREE` | `0` | `0`, `1` | Supported | Opt-in lossless 16-node DFlash-2 tree verification (`RadArchProbe::tree_pays = 1`, `museglimmer_ktq.cpp`). |
 | `R4D_MUSE_ATTN_WMMA`, `R4D_MUSE_ATTN_BUDGET` | `1`, auto | `0`/`1`, int | Tuning | Toggle RDNA 4 `v_wmma_f32_16x16x16` GQA=16 attention and split-KV workgroup budget in `libr4d_museglimmer.so`. |
 
-## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
+## RDNA 4 Delta Kernel Plugins (`libr4d_bailing`, `libr4d_deepseek41`, `libr4d_hy4flash`, `libr4d_museglimmer`, `libr4d_nemochonk`, `libr4d_qwen4moe`, `libr4d_qwen4_prefill`, `libr4d_ricursive`)
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` all-reduce (`r4d_ar_entry.hip`). |
-| `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill` for A/B debugging (`r4d_rows.cpp`). |
+| `R4D_AR_MAX_BLOCKS` | auto | integer | Tuning | Cap workgroup blocks used by `libr4d_hy4flash` (`r4d_ar_entry.hip`) and `libr4d_deepseek41` (`r4d_ar8_mhc.hip`) all-reduce kernels. |
+| `RADIANCE_CHAIN_UNBOUNDED` | `0` | `0`, `1` | Tuning | Lift 384-wave AQL `chain_room()` grid caps across `ktqi` and `libr4d_*` delta kernel plugins when running on engines with unbounded chaining. |
+| `RADIANCE_R4D_CHAIN_SKIP` | unset | non-empty | Debug / Test | Disable kernel chaining export in `libr4d_qwen4_prefill` and `libr4d_deepseek41` for A/B debugging (`r4d_rows.cpp`). |
 | `RAD_R4D_TRACE` | `0` | `0`, `1` | Debug / Test | Trace delta kernel dispatches across `libr4d_*` delta kernel plugins (`r4d_args.h`). |
 
 ## See Also

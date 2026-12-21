@@ -141,8 +141,9 @@ static void test_probe() {
     assert(deepseek41::probe(meta, &p) == RAD_OK);
     assert(p.shape_probe_ok == 1);
     assert(p.chain_pays == RAD_CHAIN_ALWAYS);
+    assert(p.ckpt_snap_ok == 1);
     assert(p.draft_depth == 5);
-    std::printf("  -> probe() OK (shape_probe_ok=1, chain_pays=%d, draft_depth=%d)\n",
+    std::printf("  -> probe() OK (shape_probe_ok=1, chain_pays=%d, ckpt_snap_ok=1, draft_depth=%d)\n",
                 p.chain_pays, p.draft_depth);
 }
 
@@ -516,6 +517,203 @@ static void test_mixed_trunk_ktq_mxfp4_and_tp8_allgather_f32() {
     assert(!fc.issues.empty());
     assert(fc.step_fail.empty());
     std::printf("  -> mixed per-layer KTQ + trunk MXFP4 + TP8 f32 all_gather OK\n");
+}
+
+static int count_issued(const RadCtx& fc, const char* op_name) {
+    int n = 0;
+    for (const auto& is : fc.issues) {
+        if (is.op > 0 && is.op <= fc.b->ops.size() && fc.b->ops[is.op - 1].op == op_name) ++n;
+    }
+    return n;
+}
+
+static void test_tp8_all_fusions_and_dspark_fast() {
+    unsetenv("RADIANCE_DS41_AR8");
+    unsetenv("RADIANCE_DS41_ATTN_PCN");
+    unsetenv("RADIANCE_DS41_ARGATHER");
+    unsetenv("RADIANCE_DS41_ROUTER1");
+    unsetenv("RADIANCE_DS41_GQ");
+    unsetenv("RADIANCE_DS41_K1");
+    unsetenv("RADIANCE_DS41_DSPARK_WALK_FORM");
+    setenv("RADIANCE_DS41_ETP", "1", 1);
+    setenv("RADIANCE_DS41_E2", "1", 1);
+
+    /* 3 trunk layers (ratios 0, 2, 2, Engram at L1) + 2 DSpark stages (block=5, dspark_walk=1)
+     * with q8_0 dense weights, KTQ trunk experts, MXFP4 DSpark experts, and world=8 (o_groups=8). */
+    MetaPack mp = make_meta(true);
+    mp.m.n_layers = 3;
+    mp.kv("deepseek41.block_count", "3");
+    mp.kv("deepseek41.attention.output_group_count", "8");
+    mp.kv("deepseek41.attention.compress_ratios", "0,2,2");
+    mp.kv("deepseek41.attention.kv_source_layers", "1");
+    mp.kv("deepseek41.attention.indexer.source_layers", "1");
+    mp.kv("deepseek41.nextn_predict_layers", "2");
+    mp.kv("deepseek41.dspark.target_layers", "0,2");
+    const RadModelMeta* meta = mp.build();
+
+    RadEncoding ktq_gu{}, ktq_dn{};
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 1, 2 * kFFExp, kEmbd, &ktq_gu) == RAD_OK);
+    assert(ktqi_encoding_make(48, KTQI_CB_MAD, 0, kEmbd, kFFExp, &ktq_dn) == RAD_OK);
+    const RadEncoding mxfp4 = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const RadEncoding q8_0  = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+
+    RadBuilder fb{};
+    fb.kv_block = 2;
+    fb.encs = {
+        { "blk.0.ffn_gate_up_exps.", ktq_gu }, { "blk.0.ffn_down_exps.", ktq_dn },
+        { "blk.1.ffn_gate_up_exps.", ktq_gu }, { "blk.1.ffn_down_exps.", ktq_dn },
+        { "blk.2.ffn_gate_up_exps.", ktq_gu }, { "blk.2.ffn_down_exps.", ktq_dn },
+        { "blk.3.ffn_gate_up_exps.", mxfp4 },  { "blk.3.ffn_down_exps.", mxfp4 },
+        { "blk.4.ffn_gate_up_exps.", mxfp4 },  { "blk.4.ffn_down_exps.", mxfp4 },
+        { "attn_q_a.weight", q8_0 },
+        { "attn_kv.weight",  q8_0 },
+        { "engram_kv.weight", q8_0 },
+    };
+
+    RadBuildCtx bctx{};
+    bctx.slot_base = 24;
+    bctx.rank = 0;
+    bctx.world_size = 8;
+    bctx.max_tok = 96;
+    bctx.max_seqs = 8;
+    bctx.max_ctx = 512;
+    bctx.max_spec = 8; /* max_spec > blk (5): relaxed per upstream PR #1432 */
+    bctx.dspark_walk = 1;
+
+    assert(deepseek41::declare(&fb, meta, &bctx) == RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[24].get();
+    assert(m != nullptr && m->dsp.on);
+    assert(fb.drafter.depth == 5);
+    assert(m->dsp.wform == 1);
+    assert(m->dsp.shared_one != 0);
+    assert(m->ar_pcn_fin != 0 && m->ar_gpcn_fin != 0);
+    assert(m->dsp.ar_pcn_fin != 0 && m->dsp.ar_gpcn_fin != 0);
+    assert(m->layers[0].kv_fs != 0 && m->layers[1].kv_fs != 0 && m->layers[2].kv_fs != 0);
+    assert(m->layers[1].comp_w != 0 && fb.weights[m->layers[1].comp_w - 1].d.dtype == RAD_BF16);
+    assert(has_op(fb, "ar_mhc_post_collapse_rmsnorm"));
+    assert(has_op(fb, "ar_gather_mhc_post_collapse_rmsnorm"));
+    assert(has_op(fb, "router_scored_topk_scatter"));
+    assert(has_op(fb, "gemm_nt_ggml_pair"));
+    assert(has_op(fb, "rmsnorm_rope_roundtrip_kv_store"));
+    assert(has_op(fb, "swiglu_clamped_quant_fp8"));
+
+    /* Verify comp_w c_gemm declares w_dtype="bf16" and k_f/l_f read comp_bpos. */
+    bool found_comp_bf16 = false;
+    for (const auto& o : fb.ops) {
+        if (o.op == "gemm_nt_f32") {
+            for (const auto& rp : o.p)
+                if (rp.key == "w_dtype" && rp.sval == "bf16") found_comp_bf16 = true;
+        }
+    }
+    assert(found_comp_bf16);
+    const RecOp& kf = fb.ops[m->layers[1].k_f - 1];
+    bool kf_reads_bpos = false;
+    for (rad_buf rb : kf.reads) if (rb == m->bpos) kf_reads_bpos = true;
+    assert(kf_reads_bpos);
+
+    /* Run decode T=6, boundary T=64 (fused AR taken), and T=80 (unfused AR fallback). */
+    std::vector<int32_t> tok(96, 1), pos(96), seq(96, 0), out_ids(96), slots(96), bt(32);
+    for (int i = 0; i < 96; ++i) { pos[i] = i; out_ids[i] = i; slots[i] = i; }
+    for (int i = 0; i < 32; ++i) bt[i] = i;
+    int32_t st_idx[8] = { 0 };
+    int32_t cu[2] = { 0, 6 }, q_len[1] = { 6 }, ctx_len[1] = { 6 };
+    std::vector<RadKVGroupBatch> kvs(fb.kv_groups.size());
+    for (size_t i = 0; i < fb.kv_groups.size(); ++i) {
+        kvs[i].group = (rad_kvgroup)(i + 1);
+        kvs[i].slot_mapping = slots.data();
+        kvs[i].block_table = bt.data();
+        kvs[i].block_table_pitch = 32;
+        kvs[i].seqused = ctx_len;
+        kvs[i].state_index = st_idx;
+        kvs[i].state_index_pitch = 1;
+        kvs[i].block_size = 16;
+        kvs[i].max_blocks = 32;
+    }
+
+    RadBatch b{};
+    b.n_seq = 1; b.token_ids = tok.data(); b.positions = pos.data(); b.seq_ids = seq.data();
+    b.cu_seqlens = cu; b.q_lens = q_len; b.ctx_lens = ctx_len; b.out_ids = out_ids.data();
+    b.n_kv_groups = (int)kvs.size(); b.kv = kvs.data();
+
+    for (int64_t T : { 6, 48, 64, 80 }) {
+        RadCtx fc{}; fc.b = &fb; fc.slot_base = 24; fc.rank = 0; fc.world = 8;
+        cu[1] = (int32_t)T; q_len[0] = (int32_t)T; ctx_len[0] = (int32_t)T;
+        b.n_tok = T; b.max_q_len = T; b.max_ctx_len = T; b.n_out = 1;
+        b.phase = T <= 64 ? RAD_PHASE_DECODE : RAD_PHASE_PREFILL; b.draft_pass = 0;
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        if (T <= 48) {
+            assert(count_issued(fc, "gemm_nt_ggml_pair") == 3);
+            assert(count_issued(fc, "rmsnorm_rope_roundtrip_kv_store") == 3);
+            assert(count_issued(fc, "router_scored_topk_scatter") == 3);
+        }
+        if (T <= 64) {
+            assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 2); /* L1->L2 + L2->final */
+            assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 3);        /* 3 attn_pcn_f */
+        } else {
+            assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 0);
+            assert(count_issued(fc, "all_reduce") >= 6);
+        }
+    }
+
+    /* Run DSpark context pass (T=6) and query pass (T=5, S=1) verifying ALL DSpark fusions! */
+    {
+        RadCtx fc{}; fc.b = &fb; fc.slot_base = 24; fc.rank = 0; fc.world = 8;
+        cu[1] = 6; q_len[0] = 6; ctx_len[0] = 6; b.n_tok = 6; b.max_q_len = 6; b.max_ctx_len = 6;
+        b.n_out = 0; b.phase = RAD_PHASE_DECODE; b.draft_pass = -1;
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        assert(count_issued(fc, "rmsnorm_rope_roundtrip_kv_store") == 2);
+    }
+    {
+        RadCtx fc{}; fc.b = &fb; fc.slot_base = 24; fc.rank = 0; fc.world = 8;
+        cu[1] = 5; q_len[0] = 5; ctx_len[0] = 11; b.n_tok = 5; b.max_q_len = 5; b.max_ctx_len = 11;
+        b.n_out = 5; b.phase = RAD_PHASE_DECODE; b.draft_pass = 1;
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        assert(count_issued(fc, "gemm_nt_ggml_pair") == 2);
+        assert(count_issued(fc, "rmsnorm_rope_roundtrip_kv_store") == 2);
+        assert(count_issued(fc, "ar_mhc_post_collapse_rmsnorm") == 2);        /* 2 DSpark attn_pcn_f */
+        assert(count_issued(fc, "ar_gather_mhc_post_collapse_rmsnorm") == 2); /* S0->S1 + S1->final */
+        assert(count_issued(fc, "router_scored_topk_scatter") == 2);
+        assert(count_issued(fc, "swiglu_clamped_quant_fp8") == 2);
+        assert(count_issued(fc, "dspark_walk_step") == 6);
+    }
+
+    /* Verify ckpt_cut splits Engram ngram_ids and compressor tail store with rad_ckpt_snap(). */
+    {
+        RadCtx fc{}; fc.b = &fb; fc.slot_base = 24; fc.rank = 0; fc.world = 8;
+        int32_t ckpt_cu[3] = { 0, 12, 20 };
+        cu[1] = 20; q_len[0] = 20; ctx_len[0] = 20; b.n_tok = 20; b.max_q_len = 20; b.max_ctx_len = 20;
+        b.n_out = 1; b.phase = RAD_PHASE_PREFILL; b.draft_pass = 0;
+        b.ckpt_cut = 12; b.ckpt_cu = ckpt_cu;
+        deepseek41::step(&fc, &b);
+        assert(fc.step_fail.empty());
+        assert(fc.snaps.size() == 2); /* 1 Engram tok group + 1 compressor tail group */
+    }
+
+    /* Verify attention-zero rank omits rotary tables (PR #1369) and shape_probe shrinks index_score (PR #1368). */
+    {
+        RadBuilder zb{}; zb.kv_block = 2; zb.encs = fb.encs;
+        MetaPack zmp = make_meta(true);
+        /* Replace existing KV key in-place so gi() reads the updated value. */
+        auto set_kv = [&](const char* k, const char* v) {
+            for (size_t i = 0; i < zmp.keys.size(); ++i) {
+                if (zmp.keys[i] == k) { zmp.vals[i] = v; return; }
+            }
+            zmp.kv(k, v);
+        };
+        /* o_groups = 4 on world_size = 8 -> aw = 4, ranks 4..7 are attention-zero (m.zero = true). */
+        set_kv("deepseek41.attention.output_group_count", "4");
+        RadBuildCtx zc{}; zc.slot_base = 24; zc.rank = 4; zc.world_size = 8;
+        zc.max_tok = 32; zc.max_seqs = 4; zc.max_ctx = 256; zc.max_spec = 5;
+        zc.dspark_walk = 1;
+        assert(deepseek41::declare(&zb, zmp.build(), &zc) == RAD_OK);
+        const deepseek41::Model* zm = deepseek41::models[28].get();
+        assert(zm && zm->zero && zm->cs_a == 0 && zm->cs_b == 0 && zm->rope_a == 0 && zm->dsp.q_tab == 0);
+    }
+    std::printf("  -> TP8 all fusions (trunk + DSpark) + comp_w BF16 + ckpt_cut + attn_zero + walk form=1 OK\n");
 }
 
 static void test_iqr_dense_optional_walk_and_vision_groups() {
@@ -1167,9 +1365,10 @@ static void test_bpos_liveness_idx_range_shape_probe_and_v211_parity() {
     assert(has_range_numel(m->layers[0].i_keep_g));
     assert(has_range_numel(m->layers[0].i_sel_g));
 
-    /* 5. DSpark stock v2.11.0 fusions (cn_a, kv_f, o_f, cn_f, d_kv_f, cn_fin) declared. */
+    /* 5. DSpark fusions (cn_a, kv_f, o_f, pcn_f/cn_f, d_kv_f, pcn_fin/cn_fin) declared. */
     assert(m->dsp.st[0].cn_a != 0 && m->dsp.st[0].kv_f != 0 && m->dsp.st[0].o_f != 0 &&
-           m->dsp.st[0].cn_f != 0 && m->dsp.st[0].d_kv_f != 0 && m->dsp.cn_fin != 0);
+           (m->dsp.st[0].pcn_f != 0 || m->dsp.st[0].cn_f != 0) &&
+           m->dsp.st[0].d_kv_f != 0 && (m->dsp.pcn_fin != 0 || m->dsp.cn_fin != 0));
 
     /* 6. shape_probe at max_tok=256 preserves op count and shrinks index_sel_rank. */
     RadBuilder pb{};
@@ -1245,6 +1444,7 @@ int main() {
     test_tp8_mod4_etp_and_dspark();
     test_multi_instance_trims_pcn3_and_draft_head_off();
     test_mixed_trunk_ktq_mxfp4_and_tp8_allgather_f32();
+    test_tp8_all_fusions_and_dspark_fast();
     test_iqr_dense_optional_walk_and_vision_groups();
     test_iqr_iq8r_head_o_a_and_encoding_guards();
     test_uneven_tp8_ktq_and_iq8r_shared_experts();

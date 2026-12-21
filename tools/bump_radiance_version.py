@@ -60,6 +60,13 @@ def _file_rules(ver: str, abi: int) -> list[tuple[str, list[tuple[str, str]]]]:
             ],
         ),
         (
+            "plugins/libr4d_deepseek41/CMakeLists.txt",
+            [
+                (r"(?m)^(\s*find_package\(radiance )\d+( REQUIRED\))$", rf"\g<1>{abi}\g<2>"),
+                (r"(\(ABI )\d+(\)\.)", rf"\g<1>{abi}\g<2>"),
+            ],
+        ),
+        (
             "plugins/libr4d_hy4flash/CMakeLists.txt",
             [
                 (r"(?m)^(\s*find_package\(radiance )\d+( REQUIRED\))$", rf"\g<1>{abi}\g<2>"),
