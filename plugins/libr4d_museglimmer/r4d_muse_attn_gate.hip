@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Deadcode and the radiance contributors
 // SPDX-FileCopyrightText: Copyright 2026 keptn42
 // Derived from StillDeadcode/radiance libr4d/r4d_attn_paged_window.hip (v2.11.0), extended for
-// Muse Glimmer gated attention, 16-node DFlash-2 tree verification, TP4 gqa=8, and DFlash-2 gqa=4.
+// Muse Glimmer gated attention, 16-node DFlash-2 tree verification, and TP4 gqa=8.
 /* r4d_muse_attn_gate.hip -- chained split-KV paged attention for Meta Muse Glimmer 1.0 / 1.5
  * (head_dim=128, block_size=16, bf16 and i8 KV caches, wave32 / gfx1201):
  *
@@ -15,13 +15,12 @@
  *   3. attn_paged_qrow_tree      (gqa=16, gqa=8; causal=1, window >= 0, q_len <= 64):
  *      Stock-schema tree verify attention without output gate (used when fused gate is disabled
  *      or aq_o quantises the attention output).
- *   4. attn_paged                (gqa=4; causal=0|1, window >= 1, q_len <= 16):
- *      Chained windowed decode/verify for DFlash-2's 5 draft layers (closes the remaining 5
- *      unchained attention drains per step).
+ *   4. attn_paged                (gqa=16, gqa=8; causal=1, window >= 0, q_len <= 32):
+ *      Chained split-KV + WMMA decode/verify fallback when aq_o disables fused attention gate.
  *
  * Split-KV budget stays inside v2.11.0 chain_room() (<= 48 blocks / <= 384 waves; static LDS is
- * ~16.7 KiB on BF16 KV and ~8.7 KiB on i8 KV, fitting 3+ WGs per 64 KiB CU) on chained launches
- * so consecutive ops run with zero hardware barrier drains.
+ * ~16.7 KiB on BF16 KV and ~8.7 KiB on i8 KV, fitting 3+ WGs per 64 KiB CU) by default, and lifts
+ * to kWPartBudgetUnbound (128 blocks / 1024 waves) when RADIANCE_CHAIN_UNBOUNDED=1.
  */
 #include <hip/hip_runtime.h>
 
@@ -56,13 +55,17 @@ constexpr int kMaxSplit    = 64;
  *   - 1 wave owns 16 query rows (= 1 pos x 16 heads at GQA=16, or 2 pos x 8 heads at GQA=8)
  *   - 8 waves (256 threads) own kWR=128 rows (= 8 pos at GQA=16, 16 pos at GQA=8 -> 4x less KV I/O)
  *   - Static LDS = 4352 (s_k) + 6144 (s_vt) + 64 (s_sc) + 296 (meta/tpar) = 10.6 KiB <= 16 KiB
- *   - kWPartBudget = 48 blocks (<= 384 waves, chain_room()-legal) matches kPartBudget * kR rows! */
-constexpr int kWR          = 128;
-constexpr int kWBK         = 16;           /* 1 paged block of 16 keys per tile */
-constexpr int kWKS         = kHD * 2 + 16; /* 272 bytes per key row in s_k (16B aligned) */
-constexpr int kWVS         = 48;           /* 48 bytes per dim row in s_vt (16 keys f16 + pad) */
-constexpr int kWPartBudget = kPartBudget / (kWR / kR);  /* 48 blocks */
+ *   - kWPartBudget = 48 blocks (<= 384 waves, chain_room()-legal) matches kPartBudget * kR rows;
+ *     lifts to kWPartBudgetUnbound = 128 blocks (1024 waves) when RADIANCE_CHAIN_UNBOUNDED=1. */
+constexpr int kWR                 = 128;
+constexpr int kWBK                = 16;           /* 1 paged block of 16 keys per tile */
+constexpr int kWKS                = kHD * 2 + 16; /* 272 bytes per key row in s_k (16B aligned) */
+constexpr int kWVS                = 48;           /* 48 bytes per dim row in s_vt (16 keys f16 + pad) */
+constexpr int kWPartBudget        = kPartBudget / (kWR / kR);  /* 48 blocks */
+constexpr int kWPartBudgetUnbound = 128;          /* 128 blocks = 1024 waves on 64-CU gfx1201 */
 static_assert(kWPartBudget * kWR == kPartBudget * kR, "WMMA partial budget must fit part_bytes");
+static_assert(kWPartBudgetUnbound * kWR >= kPartBudget * kR,
+              "Unbounded WMMA partial budget must cover scalar partial budget");
 static_assert(kWKS % 16 == 0 && kWVS % 16 == 0, "16-byte aligned LDS rows");
 
 typedef short    muse_v8s __attribute__((ext_vector_type(8)));
@@ -279,7 +282,7 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
 
 template <int GQA, int KV8, bool TREE, bool GATED>
 __device__ __forceinline__ void attn_body(MuseAttnArgs A) {
-    constexpr int BQ        = kR / GQA;               /* 2 (gqa16), 4 (gqa8), 8 (gqa4) */
+    constexpr int BQ        = kR / GQA;               /* 2 (gqa16), 4 (gqa8) */
     constexpr int ESZ       = KV8 ? 1 : 2;
     constexpr int TAIL      = KV8 ? 4 : 0;
     constexpr int KEY_BYTES = 2 * kHD * ESZ + TAIL;   /* 512 (bf16) or 260 (i8) */
@@ -1050,10 +1053,13 @@ static bool head_view(const RadTensor* t, int64_t heads, int64_t hd,
     return false;
 }
 
-static constexpr int64_t part_bytes() {
-    return (int64_t)kPartBudget * kR * (kHD + 4) * (int64_t)sizeof(float);
+static inline int active_wpart_budget() {
+    return r4d_chain_unbounded() ? kWPartBudgetUnbound : kWPartBudget;
 }
-static constexpr int64_t scratch_need() {
+static inline int64_t part_bytes() {
+    return (int64_t)active_wpart_budget() * kWR * (kHD + 4) * (int64_t)sizeof(float);
+}
+static inline int64_t scratch_need() {
     return part_bytes() + (int64_t)kTinfoMax * 2 * (int64_t)sizeof(int);
 }
 
@@ -1189,9 +1195,10 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
         ((wmma_mode == 2) ||
          (wmma_mode == 1 && (qmax_est >= 5 || (window == 0 && span_est >= 2048))));
 
+    const bool unbounded = r4d_chain_unbounded();
     const int bq_use = use_wmma ? kWBQ_G : BQ;
     const int bk_use = use_wmma ? kWBK : kBK;
-    const int part_cap = use_wmma ? kWPartBudget : kPartBudget;
+    const int part_cap = use_wmma ? active_wpart_budget() : kPartBudget;
 
     int64_t nt = 0, tps = 0, qlen_u = 0;
     if (!cu) {
@@ -1207,14 +1214,15 @@ static int launch_muse_attn(const RadArgs* a, RadStream stream) {
     if (nt > 0x7fffffff) return R4D_NO(RAD_E_SHAPE);
 
     /* Keep chained split-KV launches inside v2.11.0 chain_room() (<= 384 waves / <= 128 blocks
-     * on 64-CU gfx1201): 32 blocks (256 waves) for sliding window chains with 0 barrier directly
+     * on 64-CU gfx1201) by default: 32 blocks (256 waves) for sliding window chains directly
      * behind 16-block muse_qk_norm_rope_kv (128 + 256 = 384 waves); 48 blocks (384 waves) for
-     * full attention saturates 48..64 CUs while remaining chain_room()-legal. */
+     * full attention. When RADIANCE_CHAIN_UNBOUNDED=1, lift the cap to part_cap (128 WMMA blocks /
+     * 192 scalar blocks), bounded by scratch_need() and kMaxSplit. */
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     int budget = env_attn_budget();
     if (budget <= 0) {
-        if (chain) budget = (window > 0) ? 32 : 48;
-        else       budget = part_cap;
+        if (chain && !unbounded) budget = (window > 0) ? 32 : 48;
+        else                     budget = part_cap;
     }
     if (budget > part_cap) budget = part_cap;
 
@@ -1349,12 +1357,4 @@ extern "C" int r4d_rad_muse_attn_paged_gqa8_bf16(const RadArgs* a, RadStream s) 
 }
 extern "C" int r4d_rad_muse_attn_paged_gqa8_i8(const RadArgs* a, RadStream s) {
     return muse_attn::launch_muse_attn<8, 1, false, false>(a, s);
-}
-
-/* Stock-schema attn_paged (chained windowed decode/verify for DFlash-2 gqa=4). */
-extern "C" int r4d_rad_muse_attn_paged_gqa4w_bf16(const RadArgs* a, RadStream s) {
-    return muse_attn::launch_muse_attn<4, 0, false, false>(a, s);
-}
-extern "C" int r4d_rad_muse_attn_paged_gqa4w_i8(const RadArgs* a, RadStream s) {
-    return muse_attn::launch_muse_attn<4, 1, false, false>(a, s);
 }

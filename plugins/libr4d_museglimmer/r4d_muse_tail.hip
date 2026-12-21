@@ -457,8 +457,9 @@ extern "C" int r4d_rad_muse_logit_softcap(const RadArgs* a, RadStream stream) {
     const float cap = (float)r4d_getf(a, "cap", 0.0);
     if (!(cap > 0.0f) || !std::isfinite(cap)) return R4D_NO(RAD_E_INVAL);
     const float inv_cap = 1.0f / cap;
-    const bool  chain   = r4d_geti_or(a, "chain", 0) != 0;
-    const uint32_t max_blk = chain ? muse_tail::kSoftcapChainBl : muse_tail::kSoftcapPlainBl;
+    const bool     chain   = r4d_geti_or(a, "chain", 0) != 0;
+    const uint32_t max_blk = (chain && !r4d_chain_unbounded())
+        ? muse_tail::kSoftcapChainBl : muse_tail::kSoftcapPlainBl;
 
     const bool ptr16 = rad_ptr_aligned(tx->data, 16) && rad_ptr_aligned(ty->data, 16);
     const bool contig = (x_ld == n) && (y_ld == n);
@@ -527,7 +528,7 @@ extern "C" int r4d_rad_muse_logits_gemm_softcap(const RadArgs* a, RadStream stre
 
     const uint32_t ntiles = (uint32_t)((n_vocab + 15LL) / 16LL);
     const uint32_t nblk0  = (ntiles + muse_tail::kTailWaves - 1u) / muse_tail::kTailWaves;
-    const uint32_t nblk   = chain
+    const uint32_t nblk   = (chain && !r4d_chain_unbounded())
         ? (nblk0 < muse_tail::kLogitsChainBl ? nblk0 : muse_tail::kLogitsChainBl)
         : r4d_cliff_rows(nblk0, 1u, muse_tail::kTailWaves);
     const int      mt     = (int)((M + 15LL) / 16LL);
@@ -583,12 +584,14 @@ extern "C" int r4d_rad_muse_logit_rerank_bf16(const RadArgs* a, RadStream stream
         return R4D_NO(RAD_E_SHAPE);
     if (top && r4d_numel(top) < M * R * 2LL) return R4D_NO(RAD_E_SHAPE);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
-    const bool vec8  = ((K & 7LL) == 0LL) &&
-                       rad_ptr_aligned(tx->data, 16) && rad_ptr_aligned(tw->data, 16);
-    const uint32_t wpb  = (R <= 8 || (chain && M > 20)) ? 8u : muse_tail::kRerankMaxWpb;
+    const bool chain     = r4d_geti_or(a, "chain", 0) != 0;
+    const bool unbounded = r4d_chain_unbounded();
+    const bool vec8      = ((K & 7LL) == 0LL) &&
+                           rad_ptr_aligned(tx->data, 16) && rad_ptr_aligned(tw->data, 16);
+    const uint32_t wpb  = (R <= 8 || (chain && !unbounded && M > 20)) ? 8u : muse_tail::kRerankMaxWpb;
     uint32_t       nblk = (uint32_t)M;
-    if (chain && nblk > muse_tail::kRerankChainMaxB) nblk = muse_tail::kRerankChainMaxB;
+    if (chain && !unbounded && nblk > muse_tail::kRerankChainMaxB)
+        nblk = muse_tail::kRerankChainMaxB;
 
 #define EMIT_RR(V8_, CH_)                                                                      \
     R4D_EMIT(stream, (muse_tail::muse_logit_rerank_bf16_kernel<V8_, CH_>),                     \

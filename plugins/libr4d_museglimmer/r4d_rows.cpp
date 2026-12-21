@@ -12,7 +12,7 @@
  *   - muse_attn_paged_gate:      chained split-KV attention + fused sigmoid gate (gqa=16/8)
  *   - muse_attn_paged_gate_tree: chained split-KV tree verify attention + fused sigmoid gate
  *   - attn_paged_qrow_tree:      chained split-KV tree verify attention (exact stock ABI 52 schema)
- *   - attn_paged:                chained windowed decode/verify for DFlash-2 gqa=4 (exact stock ABI 52 schema)
+ *   - attn_paged:                chained split-KV + WMMA decode/verify for gqa=16/8 (stock ABI 52)
  *   - muse_ar_post_norm_add:     TP2/TP4 collective AR + post-norm + residual add (P2P + _host)
  *   - muse_ar_sandwich_norm:     TP2/TP4 collective AR + post-norm + add + pre-norm (P2P + _host)
  *   - logit_rerank:              chained BF16 DFlash-2 candidate rescoring (plain BF16 head only)
@@ -391,14 +391,24 @@ static const RadConstraint cMuseAttnTreeGqa8I8[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
-static const RadConstraint cMuseAttnGqa4wBf16[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
-    C_EQ("block_size", 16), C_GE("causal", 0), C_LE("causal", 1), C_GE("window", 1),
+static const RadConstraint cMuseAttnPagedGqa16FullBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
 };
-static const RadConstraint cMuseAttnGqa4wI8[] = {
-    C_GE("q_len", 1), C_LE("q_len", 16), C_EQ("head_dim", 128), C_EQ("gqa", 4),
-    C_EQ("block_size", 16), C_GE("causal", 0), C_LE("causal", 1), C_GE("window", 1),
+static const RadConstraint cMuseAttnPagedGqa16FullI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_EQ("window", 0),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cMuseAttnPagedGqa16WinBf16[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
+    C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+static const RadConstraint cMuseAttnPagedGqa16WinI8[] = {
+    C_GE("q_len", 1), C_LE("q_len", 32), C_EQ("head_dim", 128), C_EQ("gqa", 16),
+    C_EQ("block_size", 16), C_EQ("causal", 1), C_GE("window", 1),
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
 
@@ -618,22 +628,41 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_rad_muse_attn_qrow_tree_gqa8_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_qrow_tree, nullptr, nullptr, 0 },
-    /* 17..20: Stock-schema attn_paged chained split-KV + WMMA override (gqa=16/8 under a8g128 aq_o) */
+    /* 17..22: Stock-schema attn_paged chained split-KV + WMMA overrides (gqa=16 split by
+     * window=0 vs window>=1 for independent bump-time A/B; gqa=8 TP4 verify below prio 70). */
     { "muse_attn_paged_h128_gqa16_bf16", "attn_paged", "attn",
-      "Chained split-KV + WMMA paged causal attention (head_dim=128, gqa=16, bf16 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, bf16 KV",
+      "Chained split-KV + WMMA full-context causal attention (head_dim=128, gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 1..32, bf16 KV",
       "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
-      ROW(cMuseAttnGateGqa16Bf16), NOTUNE,
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA16_FULL,
+      ROW(cMuseAttnPagedGqa16FullBf16), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_bf16,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     { "muse_attn_paged_h128_gqa16_i8", "attn_paged", "attn",
-      "Chained split-KV + WMMA paged causal attention (head_dim=128, gqa=16, i8 KV)",
-      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 0, q_len 1..32, i8 KV",
+      "Chained split-KV + WMMA full-context causal attention (head_dim=128, gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window=0, q_len 1..32, i8 KV",
       "Eliminates stock unchained/unsplit fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA16_FULL,
+      ROW(cMuseAttnPagedGqa16FullI8), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_i8,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa16w_bf16", "attn_paged", "attn",
+      "Chained split-KV + WMMA windowed causal attention (head_dim=128, gqa=16, bf16 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 1, q_len 1..32, bf16 KV",
+      "Eliminates stock unchained/unsplit sliding fallback when aq_o disables fused attention gate",
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
-      ROW(cMuseAttnGateGqa16I8), NOTUNE,
+      ROW(cMuseAttnPagedGqa16WinBf16), NOTUNE,
+      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_bf16,
+      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
+      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
+    { "muse_attn_paged_h128_gqa16w_i8", "attn_paged", "attn",
+      "Chained split-KV + WMMA windowed causal attention (head_dim=128, gqa=16, i8 KV)",
+      "head_dim=128, gqa=16, block_size=16, causal=1, window >= 1, q_len 1..32, i8 KV",
+      "Eliminates stock unchained/unsplit sliding fallback when aq_o disables fused attention gate",
+      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
+      ROW(cMuseAttnPagedGqa16WinI8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa16_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
@@ -653,25 +682,6 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN_GQA8,
       ROW(cMuseAttnGateGqa8I8), NOTUNE,
       nullptr, nullptr, r4d_rad_muse_attn_paged_gqa8_i8,
-      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
-      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
-    /* 21..22: Stock-schema attn_paged chained override for DFlash-2 gqa=4 sliding window */
-    { "muse_attn_paged_h128_gqa4w_bf16", "attn_paged", "attn",
-      "Chained split-KV windowed paged attention for DFlash-2 (head_dim=128, gqa=4, bf16 KV)",
-      "head_dim=128, gqa=4, block_size=16, causal=0|1, window >= 1, q_len 1..16, bf16 KV",
-      "Closes the 5 DFlash-2 unchained attention drains omitted from stock kChained[]",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
-      ROW(cMuseAttnGqa4wBf16), NOTUNE,
-      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4w_bf16,
-      r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
-      r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
-    { "muse_attn_paged_h128_gqa4w_i8", "attn_paged", "attn",
-      "Chained split-KV windowed paged attention for DFlash-2 (head_dim=128, gqa=4, i8 KV)",
-      "head_dim=128, gqa=4, block_size=16, causal=0|1, window >= 1, q_len 1..16, i8 KV",
-      "Closes the 5 DFlash-2 unchained attention drains omitted from stock kChained[]",
-      RAD_DOMAIN_DEVICE, R4D_PRIO_MUSE_ATTN,
-      ROW(cMuseAttnGqa4wI8), NOTUNE,
-      nullptr, nullptr, r4d_rad_muse_attn_paged_gqa4w_i8,
       r4d_rad_muse_attn_paged_gate_scratch, nullptr, nullptr,
       r4d_shape_muse_attn_paged, nullptr, nullptr, 0 },
     /* 23..24: Output tail (chained float4 logit_softcap + fused WMMA BF16 lm_head + softcap) */

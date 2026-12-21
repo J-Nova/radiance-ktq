@@ -1048,9 +1048,11 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 128,   0, 1, 1, 1, 0, 0 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 2, 1, 16, 512,   0, 1, 1, 1, 0, 2 },
         { "muse_attn_paged_gate_h128_gqa16_i8",        16, 1, 4, 16, 192,  64, 1, 1, 1, 0, 2 },
-        /* Non-gated stock attn_paged overrides (gqa=16 WMMA + scalar, gqa=8 TP4 scalar + WMMA). */
-        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 16, 128,  64, 1, 0, 0, 0, 2 },
+        /* Non-gated stock attn_paged overrides (gqa=16 full/window + gqa=8 TP4 scalar/WMMA). */
+        { "muse_attn_paged_h128_gqa16_bf16",           16, 1, 1, 16, 128,   0, 1, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa16_i8",             16, 2, 1, 16, 128,   0, 1, 1, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16w_bf16",          16, 1, 1, 16, 128,  64, 1, 0, 0, 0, 2 },
+        { "muse_attn_paged_h128_gqa16w_i8",            16, 2, 1, 16, 128,  64, 1, 1, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 0 },
         { "muse_attn_paged_h128_gqa8_bf16",             8, 1, 1, 16,  96,  64, 1, 0, 0, 0, 2 },
         { "muse_attn_paged_h128_gqa8_i8",               8, 1, 1, 16, 128,   0, 1, 1, 0, 0, 0 },
@@ -1070,9 +1072,6 @@ void test_attn_kernels(void* dl) {
         { "muse_attn_paged_gate_tree_h128_gqa8_i8",     8, 1, 1, 17,  81,   0, 1, 1, 1, 1, 2 },
         { "muse_attn_qrow_tree_h128_gqa16_bf16",       16, 1, 1, 17,  81,  64, 1, 0, 0, 1, 2 },
         { "muse_attn_qrow_tree_h128_gqa8_bf16",         8, 1, 1, 17,  81,  64, 1, 0, 0, 1, 2 },
-        /* DFlash-2 gqa=4 sliding window. */
-        { "muse_attn_paged_h128_gqa4w_bf16",            4, 2, 1, 16,  96,  64, 0, 0, 0, 0, 0 },
-        { "muse_attn_paged_h128_gqa4w_i8",              4, 2, 1, 16,  96,  64, 0, 1, 0, 0, 0 },
     };
     constexpr int hd = 128, bs = 16;
 

@@ -17,7 +17,8 @@
  *       * M <= 4: one-shot (1 PCIe RTT, 3x wire) with RTT x-prefetch.
  *       * M >= 5: per-row two-shot (2 PCIe RTTs, 1.5x wire, zero cross-block sync, zero LDS),
  *         halving PCIe traffic at DFlash-2 verify (M=16) and c=8 (M=128).
- *   - Persistent grid capped at kArMaxBlocks=32 (256 waves <= chain_room()) for M = 1..128.
+ *   - Persistent grid capped at kArMaxBlocks=32 (256 waves <= chain_room()) by default, or
+ *     kArMaxBlocksUnbound=128 (1024 waves, 1 block/row) when RADIANCE_CHAIN_UNBOUNDED=1.
  *   - Supports both fine-grained P2P BAR VRAM (RAD_FACT_P2P=1, releasing link_gate early with
  *     RAD_LINK_ENDED) and coherent pinned host-mailbox fallback (RAD_FACT_P2P=0 _host twins).
  * Must compile with -ffp-contract=off so all ranks produce bit-identical sums.
@@ -48,8 +49,9 @@
 
 namespace {
 
-constexpr int      kArMaxM         = 128;
-constexpr int      kArMaxBlocks    = 32;  /* 32 * 8 = 256 waves <= v2.11.0 chain_room() */
+constexpr int      kArMaxM             = 128;
+constexpr int      kArMaxBlocks        = 32;   /* 32 * 8 = 256 waves <= v2.11.0 chain_room() */
+constexpr int      kArMaxBlocksUnbound = 128;  /* 128 * 8 = 1024 waves (= kArMaxM, 1 block/row) */
 constexpr int      kMaxArPeers     = 3;
 constexpr int      kAr4TwoShotMinM = 5;   /* TP4: one-shot M<=4, two-shot 1.5x wire M>=5 */
 constexpr long     kWakeBytes      = 64;
@@ -251,7 +253,7 @@ int build_inst(MuseArInst* in, long long group, int world, int rank,
     in->max_numel  = (long)max_numel;
     in->slot_bytes = align16((long)max_numel * 2L);
     in->slot16     = in->slot_bytes / 16L;
-    in->max_blocks = kArMaxBlocks;
+    in->max_blocks = r4d_chain_unbounded() ? kArMaxBlocksUnbound : kArMaxBlocks;
 
     Rendezvous& rv = rv_for(RvKey{ group, world, max_numel, host });
     MuseRvGuard guard(rv, rank);
