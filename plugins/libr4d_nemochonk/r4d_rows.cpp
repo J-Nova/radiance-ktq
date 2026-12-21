@@ -1887,9 +1887,9 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_mqa_sparse_h256, nullptr, nullptr, 0 },
     /* 3b */
     { "nemo_mqa_attn_sparse_h32_bq2_h256_fp8ds", "nemo_mqa_attn_sparse", "attn",
-      "Per-wave LDS BQ=2 paired-row sparse MQA prefill with load_tr_b128 FP8 V (M >= 33, heads=32)",
+      "Per-wave LDS BQ=1 (16 KiB, 0 barriers, BQ=2 fallback) sparse MQA prefill (M >= 33, heads=32)",
       "M >= 33, heads=32, head_dim=256, block_size=16, bf16 Q/out, fp8_ds KV",
-      "Exact FP8 E4M3->BF16 QK and PV via v_wmma_f32_16x16x16_bf16 across 2 waves per token pair",
+      "Exact FP8->BF16 WMMA attention (BQ=1 default via RADIANCE_NEMO_MQA_H32_BQ1, BQ=2 fallback)",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,
       ROW(cMqaSparsePairH256_32), NOTUNE,
       nullptr, nullptr, r4d_rad_nemo_mqa_sparse_pair_h256, nullptr,
@@ -2677,7 +2677,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, r4d_shape_nemo_mqa_sparse_stock_h256, nullptr, nullptr, 0 },
     /* 74b */
     { "nemo_mqa_attn_sparse_stock_h32_bq2_h256_fp8ds", "mqa_attn_sparse", "attn",
-      "Per-wave LDS BQ=2 sparse MQA prefill with optional fused Hadamard-128 o_q/o_scale (heads=32)",
+      "Per-wave LDS BQ=1 (16 KiB, 0 barriers, BQ=2 fallback) sparse MQA + fused o_q (heads=32)",
       "M >= 33, heads=32, head_dim=256, block_size=16, bf16 Q/out, fp8_ds KV",
       "Exact FP8->BF16 WMMA attention + optional bit-exact had_quant_act_i8g epilogue",
       RAD_DOMAIN_DEVICE, R4D_PRIO_NEMOCHONK,

@@ -45,7 +45,7 @@ constexpr int      kMaxStreams      = 8;
 constexpr int      kMaxPeers        = 7;
 constexpr int      kArMaxBlocks     = 64;
 constexpr long     kWakeBytes       = 64;
-constexpr long long kSlotCapBytes   = 4LL << 20; /* 4 MiB/slot -> 64 MiB max standing scratch/rank on TP8 */
+constexpr long long kSlotCapBytes   = 10LL << 20; /* 10 MiB/slot default -> 1-chunk 4K WHT6 on TP4 (4760 rows) */
 constexpr long     kMinWht6Slot        = 17600L; /* 2 * (8448 + 352) bytes (1 pair/rank, n=5632) */
 constexpr long     kMinWht6NanoSlot    = 9600L;  /* 2 * (4608 + 192) bytes (1 pair/rank, n=3072) */
 constexpr long     kMinWht6LatSlot     = 4800L;  /* 2 * (2304 + 96)  bytes (1 pair/rank, n=1536) */
@@ -82,6 +82,14 @@ inline bool arn_chain_unbounded() {
         return e && e[0] == '1' && e[1] == '\0';
     }();
     return on;
+}
+
+inline long long arn_slot_cap_bytes() {
+    if (const char* e = std::getenv("RADIANCE_NEMO_AR_SLOT_MIB")) {
+        const long long mb = std::atoll(e);
+        if (mb >= 1 && mb <= 64) return mb << 20;
+    }
+    return kSlotCapBytes;
 }
 
 inline int arn_max_blocks_cfg() {
@@ -2370,7 +2378,7 @@ int init_ar_nrank(const RadParam* p, int n_p, int rank, int world_size,
     }
     if (max_numel <= 0) return RAD_E_UNSUPPORTED;
 
-    long slot_bytes = align16((long)std::min<long long>(max_numel * 2LL, kSlotCapBytes));
+    long slot_bytes = align16((long)std::min<long long>(max_numel * 2LL, arn_slot_cap_bytes()));
     if (pgeti_hi(p, n_p, "wire", 0) == 6) {
         const long min_w6 = (n >= 5632) ? kMinWht6Slot :
                             (n >= 3072) ? kMinWht6NanoSlot :

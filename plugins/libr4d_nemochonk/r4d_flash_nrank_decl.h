@@ -25,7 +25,7 @@ struct NemoArNrankWht6Handles {
     int           rank;
     int           world;          /* 4 or 8 */
     long          max_numel;
-    long          slot_bytes;     /* per-rank per-ping-pong-slot bytes (<= 4 MiB cap) */
+    long          slot_bytes;     /* per-rank per-ping-pong-slot bytes (<= 10 MiB default cap) */
     long          loc_slot_bytes; /* per-ping-pong-slot bytes for loc_pack */
     int           max_blocks;     /* 64 (or R4D_AR_MAX_BLOCKS clamp) */
     int           host;           /* 1 = host-pinned coherent mailbox, 0 = fine-grained P2P */

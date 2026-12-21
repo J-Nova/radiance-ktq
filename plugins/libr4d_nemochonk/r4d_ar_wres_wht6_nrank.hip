@@ -25,6 +25,7 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -47,8 +48,8 @@ constexpr int      kWht6Bits      = 6;
 constexpr int      kWht6Epl       = 8;
 constexpr int      kWht6Lpg       = 8;                  /* 64 / 8 */
 constexpr int      kWht6Gpw       = 4;                  /* 32 * 8 / 64 */
-constexpr uint32_t kWht6MaxBlks   = 32u;                /* <= 32 blocks (deadlock-safe) */
-constexpr uint32_t kLatWht6MaxBlks = 32u;
+constexpr uint32_t kWht6MaxBlks    = 64u;               /* up to 64 CUs, clamped by co-residency */
+constexpr uint32_t kLatWht6MaxBlks = 64u;               /* 64 * 6w = 384 <= stock chain cap */
 constexpr long     kNtSBytes      = 24L * 1024L * 1024L;
 
 constexpr long w6n_pair_pay_bytes(int n) { return (long)(n / 256) * 96L * 4L; }
@@ -79,6 +80,62 @@ static bool w6n_chain_unbounded() {
         return e && e[0] == '1' && e[1] == '\0';
     }();
     return on;
+}
+
+static uint32_t w6n_max_blocks_cfg(uint32_t dflt) {
+    if (const char* e = std::getenv("RADIANCE_NEMO_WHT6_MAX_BLKS")) {
+        const int n = std::atoi(e);
+        if (n >= 1 && n <= kArMaxBlocks) return (uint32_t)n;
+    }
+    return dflt;
+}
+
+/* Query exact GPU co-resident block capacity so cooperative w6n_handshake never deadlocks
+ * on smaller CU counts or if a specialization exceeds 120 VGPRs/wave on gfx12xx.
+ * KTAG gives each kernel specialization its own lock-free per-device cache. */
+template <int KTAG, class KernelFn>
+static uint32_t w6n_coresident_cap(KernelFn fn, int block_threads) {
+    constexpr int kMaxDev = 16;
+    static std::atomic<uint32_t> cache[kMaxDev];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return 32u;
+    if (dev >= 0 && dev < kMaxDev) {
+        const uint32_t hit = cache[dev].load(std::memory_order_relaxed);
+        if (hit > 0u) return hit;
+    }
+    uint32_t cap = 32u;
+    int num_cus = 0;
+    hipDeviceProp_t prop{};
+    hipFuncAttributes attr{};
+    if (hipDeviceGetAttribute(&num_cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+        num_cus > 0 &&
+        hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(fn)) == hipSuccess) {
+        const int waves_blk = (block_threads + 31) / 32;
+        if (std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 && attr.numRegs > 0 && waves_blk > 0) {
+            const int alloc_vgpr = ((attr.numRegs + 23) / 24) * 24;
+            const int w_simd     = std::min(16, 1536 / alloc_vgpr);
+            const int w_wgp      = 4 * w_simd;
+            const int b_vgpr_wgp = w_wgp / waves_blk;
+            const size_t lds_a   = (attr.sharedSizeBytes + 255u) & ~size_t(255u);
+            const int b_lds_wgp  = lds_a > 0 ? (int)((2u * 65536u) / lds_a) : 32;
+            const int b_wgp      = std::min(b_vgpr_wgp, std::min(b_lds_wgp, 32));
+            const int wgps       = std::max(1, num_cus / 2);
+            const int tot        = wgps * b_wgp;
+            if (tot > 0) cap = (uint32_t)tot;
+        } else {
+            int occ = 0;
+            if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, fn, block_threads, 0) == hipSuccess &&
+                occ > 0) {
+                cap = (uint32_t)(occ * num_cus);
+            }
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    if (cap < 1u) cap = 1u;
+    if (dev >= 0 && dev < kMaxDev) cache[dev].store(cap, std::memory_order_relaxed);
+    return cap;
 }
 
 static uint32_t w6n_overlap_blocks() {
@@ -1003,7 +1060,7 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
     const int use_nt_s     = ((long)M * (long)ns * n * 2L >= kNtSBytes) ? 1 : 0;
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
-    uint32_t max_nb        = std::min<uint32_t>(kWht6MaxBlks, (uint32_t)h.max_blocks);
+    uint32_t max_nb        = std::min<uint32_t>(w6n_max_blocks_cfg(kWht6MaxBlks), (uint32_t)h.max_blocks);
     if (overlap && max_nb > w6n_overlap_blocks()) max_nb = w6n_overlap_blocks();
     const long first_c     = std::min<long>(M, (long)max_chunk_rows);
     const long first_np    = (((first_c + h.world - 1) / h.world) + 1) / 2;
@@ -1039,9 +1096,19 @@ int w6n_launch_read_impl(const RadArgs* a, RadStream s, int ports) {
     ka.nbw = cap_nbw; ka.rank = h.rank;
 
     int rc = RAD_OK;
-#define W6N_EMIT(ND_, WS_, P_, SUB_, FNS_) \
-    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, P_, SUB_, FNS_, false>), \
-                  dim3(nblk), dim3((uint32_t)((ND_) / 256 * 32)), 0, ka)
+#define W6N_EMIT(ND_, WS_, P_, SUB_, FNS_)                                                       \
+    do {                                                                                         \
+        constexpr uint32_t kThr_ = (uint32_t)((ND_) / 256 * 32);                                 \
+        constexpr int kTag_ = (((ND_) == 5632) ? 1 : 0) | ((((WS_) == 8) ? 1 : 0) << 1) |        \
+                              (((P_) - 1) << 2) | (((SUB_) - 1) << 3) |                          \
+                              ((((FNS_) != 0) ? 1 : 0) << 4);                                    \
+        const uint32_t k_nb = std::min<uint32_t>(                                                \
+            nblk, w6n_coresident_cap<kTag_>(                                                     \
+                      ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, P_, SUB_, FNS_, false>,     \
+                      (int)kThr_));                                                              \
+        rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, P_, SUB_, FNS_, false>), \
+                      dim3(k_nb), dim3(kThr_), 0, ka);                                           \
+    } while (0)
 
 #define W6N_DISPATCH(ND_, WS_) do { \
     if (ns == 3) { \
@@ -1143,7 +1210,7 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
     const int use_nt_s     = ((long)M * (long)ns * n * 2L >= kNtSBytes) ? 1 : 0;
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
-    uint32_t max_nb        = std::min<uint32_t>(kWht6MaxBlks, (uint32_t)h.max_blocks);
+    uint32_t max_nb        = std::min<uint32_t>(w6n_max_blocks_cfg(kWht6MaxBlks), (uint32_t)h.max_blocks);
     if (overlap && max_nb > w6n_overlap_blocks()) max_nb = w6n_overlap_blocks();
     const long first_c     = std::min<long>(M, (long)max_chunk_rows);
     const long first_np    = (((first_c + h.world - 1) / h.world) + 1) / 2;
@@ -1173,9 +1240,18 @@ extern "C" int r4d_rad_nemo_ar_nrank_wres_write_readout_wht6_rmsnorm(const RadAr
     ka.nbw = cap_nbw; ka.rank = h.rank;
 
     int rc = RAD_OK;
-#define W6N_RO_EMIT(ND_, WS_, FNS_) \
-    rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, 1, 2, FNS_, true>), \
-                  dim3(nblk), dim3((uint32_t)((ND_) / 256 * 32)), 0, ka)
+#define W6N_RO_EMIT(ND_, WS_, FNS_)                                                              \
+    do {                                                                                         \
+        constexpr uint32_t kThr_ = (uint32_t)((ND_) / 256 * 32);                                 \
+        constexpr int kTag_ = 64 + ((((ND_) == 5632) ? 1 : 0) | ((((WS_) == 8) ? 1 : 0) << 1) |  \
+                                    ((((FNS_) != 0) ? 1 : 0) << 2));                             \
+        const uint32_t k_nb = std::min<uint32_t>(                                                \
+            nblk, w6n_coresident_cap<kTag_>(                                                     \
+                      ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, 1, 2, FNS_, true>,          \
+                      (int)kThr_));                                                              \
+        rc = R4D_EMIT(st, (ar_nrank_wres_write_read_wht6_kernel<ND_, WS_, 1, 2, FNS_, true>),    \
+                      dim3(k_nb), dim3(kThr_), 0, ka);                                           \
+    } while (0)
 
     if (n == 3072) {
         if (h.world == 4) { if (ns == 3) W6N_RO_EMIT(3072, 4, 3); else W6N_RO_EMIT(3072, 4, 0); }
@@ -1607,7 +1683,7 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     const uint32_t lat_waves = (uint32_t)(n / 256);
     const int overlap      = (r4d_geti_or(a, "overlap", 0) != 0) ? 1 : 0;
     const uint32_t cap_nbw = (uint32_t)kArMaxBlocks;
-    uint32_t max_nb        = std::min<uint32_t>(kLatWht6MaxBlks, (uint32_t)h.max_blocks);
+    uint32_t max_nb        = std::min<uint32_t>(w6n_max_blocks_cfg(kLatWht6MaxBlks), (uint32_t)h.max_blocks);
     if (overlap && max_nb > w6n_overlap_blocks()) max_nb = w6n_overlap_blocks();
     const long first_c     = std::min<long>(M, (long)max_chunk_rows);
     const long first_np    = (((first_c + h.world - 1) / h.world) + 1) / 2;
@@ -1637,9 +1713,19 @@ extern "C" int r4d_rad_nemo_ar_nrank_rmsnorm_had_quant_wht6_i8g(const RadArgs* a
     ka.nbw = cap_nbw; ka.rank = h.rank; ka._pad = 0u;
 
     int rc = RAD_OK;
-#define W6L_EMIT(NL_, WS_, WF_, SUB_, CH_) \
-    rc = R4D_EMIT(st, (ar_nrank_rmsnorm_had_quant_wht6_kernel<NL_, WS_, WF_, SUB_, CH_>), \
-                  dim3(nblk), dim3((uint32_t)((NL_) / 256 * 32)), 0, ka)
+#define W6L_EMIT(NL_, WS_, WF_, SUB_, CH_)                                                       \
+    do {                                                                                         \
+        constexpr uint32_t kThr_ = (uint32_t)((NL_) / 256 * 32);                                 \
+        constexpr int kTag_ = 128 + ((((NL_) == 1536) ? 1 : 0) | ((((WS_) == 8) ? 1 : 0) << 1) | \
+                                     ((WF_) ? 4 : 0) | (((SUB_) - 1) << 3) |                     \
+                                     ((CH_::on) ? 16 : 0));                                      \
+        const uint32_t k_nb = std::min<uint32_t>(                                                \
+            nblk, w6n_coresident_cap<kTag_>(                                                     \
+                      ar_nrank_rmsnorm_had_quant_wht6_kernel<NL_, WS_, WF_, SUB_, CH_>,          \
+                      (int)kThr_));                                                              \
+        rc = R4D_EMIT(st, (ar_nrank_rmsnorm_had_quant_wht6_kernel<NL_, WS_, WF_, SUB_, CH_>),    \
+                      dim3(k_nb), dim3(kThr_), 0, ka);                                           \
+    } while (0)
 #define W6L_C(NL_, WS_, WF_, SUB_) \
     do { if (ch) W6L_EMIT(NL_, WS_, WF_, SUB_, r4dchain); \
          else    W6L_EMIT(NL_, WS_, WF_, SUB_, R4dUnchained); } while (0)

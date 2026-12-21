@@ -139,7 +139,18 @@ static int gdp_vs_pref() {
         const int v = std::atoi(e);
         if (v == 1 || v == 4 || v == 8) return v;
     }
-    return 0; /* auto: VS=1 default (silicon A/B: beats VS=4/8 by 15..22% on M>=3 and H=6) */
+    return 0; /* auto */
+}
+
+static int gdp_fused22_vsplit_pref() {
+    const char* e = std::getenv("RADIANCE_NEMO_GDP_FUSED22_VSPLIT");
+    if (e && *e) {
+        if (e[0] == '0' && !e[1]) return 0;
+        const int v = std::atoi(e);
+        if (v == 4 || v == 8) return v;
+        if (v == 1) return 1;
+    }
+    return 1; /* default ON for Flash-422B (H*4*N <= 64 with decay_lb or K_in >= 4096) */
 }
 
 static int gdp_dec_wgs_pref() {
@@ -4071,7 +4082,20 @@ extern "C" int r4d_rad_nemo_gdp_update_rsplit(const RadArgs* a, RadStream s) {
         const bool ch_unb = gdp_chain_unbounded();
 
         const int vs_env = gdp_vs_pref();
-        const int vs = (vs_env == 4 || vs_env == 8) ? vs_env : 1;
+        int vs = 1;
+        if (vs_env == 1 || vs_env == 4 || vs_env == 8) {
+            vs = vs_env;
+        } else {
+            const int vsp = gdp_fused22_vsplit_pref();
+            if (vsp == 4 || vsp == 8) {
+                if (T <= 48) vs = vsp;
+            } else if (vsp == 1 && T <= 48 && nh_tot <= 16 && (nh_tot * 4 <= 64) &&
+                       (fg.has_decay_lb || K_in >= 4096)) {
+                /* Flash-422B TP4 (H=10, N=1 -> 40 WGs x 4w = 160 <= 384) and TP8 (H=5 -> 20 WGs).
+                 * Preserves VS=1 default on Nano (H in {6,12}, K_in=3072, no decay_lb). */
+                vs = 4;
+            }
+        }
         (void)M_eff;
         if (vs > 1) {
             if (nh_tot >= (1LL << 31)) return R4D_NO(RAD_E_SHAPE);

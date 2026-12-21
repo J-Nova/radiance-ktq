@@ -10,7 +10,8 @@
  *      - heads=8  (TP2): BQ=2 pairs 2 consecutive query rows x 8 heads = 16 Q rows/wave.
  *      - heads=4  (TP4): BQ=4 packs 4 consecutive query rows x 4 heads = 16 Q rows/wave.
  *      - heads=16 (TP1): BQ=1 packs 1 query row x 16 heads = 16 Q rows/wave.
- *      - heads=32 (hg=1): BQ=2 4-wave split-D=128 WG (2 M-tiles of 16 heads/wave, 40 KiB LDS).
+ *      - heads=32 (hg=1): BQ=1 2-wave/WG barrier-free (16 heads/wave, 16 KiB LDS -> 4 WGs/CU)
+ *        default via RADIANCE_NEMO_MQA_H32_BQ1=1, with BQ=2 split-D=128 fallback (=0).
  *   3. Inline wave32 lockstep slot merge deduplicates shared top-k slots across paired query rows
  *      in registers, with a fast path when 16 consecutive slots match.
  *   4. Hardware global_load_tr_b128 reads FP8 E4M3 V directly into transposed WMMA A-fragments
@@ -1287,6 +1288,113 @@ void nemo_mqa_sparse_h16_bq2_h256_kernel(const MqaArgs a) {
                        r_tok, valid_pair, pair, half, 0, lane, c, h);
 }
 
+/* Write normalized BF16 output for one 16-head slice of a single query row (r0, heads
+ * h_base..h_base+15) directly from WMMA accumulators, and when o_q/o_scale are bound, reuse
+ * dead per-wave s_q LDS (zero __syncthreads()) for Hadamard-128 + symmetric int8 quantization.
+ * Uses unsigned uint32_t row index widened via size_t (zero-extend, no s_ashr_i32 on ttmp9). */
+__device__ __forceinline__ void mqa_store_out_h32_bq1(
+    const MqaArgs& a, v8f (&acc)[16], float l_i,
+    uint32_t (&sq)[16][4][32], uint32_t r0, int h_base, int lane, int c, int h)
+{
+    sched_barrier();
+    /* Keep all 16 PV WMMA accumulators materialized under full EXEC before divergent store masks
+     * (upstream PR #1501 sink guard). */
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) acc[dt] = wmma_exec_guard(acc[dt]);
+    const float lt  = l_i + swap16_fi(l_i);
+    const float inv = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
+    const size_t r0_z = (size_t)r0;
+    uint16_t* const op    = a.out + r0_z * (size_t)a.o_r + (size_t)(h_base + c) * (size_t)a.o_h;
+    uint32_t* const s_out = &sq[0][0][0];
+    const bool emit_oq    = (a.oq != nullptr);
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const v8f ae = acc[2 * p + 0];
+        const v8f ao = acc[2 * p + 1];
+        const uint4 w0 = make_uint4(
+            DT16<0>::pk(ae[0] * inv, ao[0] * inv),
+            DT16<0>::pk(ae[1] * inv, ao[1] * inv),
+            DT16<0>::pk(ae[2] * inv, ao[2] * inv),
+            DT16<0>::pk(ae[3] * inv, ao[3] * inv));
+        const uint4 w1 = make_uint4(
+            DT16<0>::pk(ae[4] * inv, ao[4] * inv),
+            DT16<0>::pk(ae[5] * inv, ao[5] * inv),
+            DT16<0>::pk(ae[6] * inv, ao[6] * inv),
+            DT16<0>::pk(ae[7] * inv, ao[7] * inv));
+        const int d_sub = 32 * p + 16 * h;
+        *(uint4*)(op + d_sub + 0) = w0;
+        *(uint4*)(op + d_sub + 8) = w1;
+        if (emit_oq) {
+            uint32_t* sd = s_out + c * 128 + (d_sub >> 1);
+            *(uint4*)(sd + 0) = w0;
+            *(uint4*)(sd + 4) = w1;
+        }
+        sched_barrier();
+    }
+    if (!emit_oq) return;
+    /* All 16 heads stay inside one wave32; drain this wave's LDS stores without a WG barrier. */
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    int8_t* const oq_row = a.oq + r0_z * (size_t)a.oq_r;
+    float*  const os_row = a.os + r0_z * (size_t)a.os_r;
+    for (int row = 0; row < 16; ++row) {
+        const uint32_t* rb = s_out + row * 128;
+        const uint2 u0 = *(const uint2*)(rb + lane * 2);
+        const uint2 u1 = *(const uint2*)(rb + 64 + lane * 2);
+        float v0[4] = { bf16w_lo(u0.x), bf16w_hi(u0.x), bf16w_lo(u0.y), bf16w_hi(u0.y) };
+        float v1[4] = { bf16w_lo(u1.x), bf16w_hi(u1.x), bf16w_lo(u1.y), bf16w_hi(u1.y) };
+        mqa_emit_had_i8g_head(v0, v1, lane, h_base + row, oq_row, os_row, a.oq_g);
+    }
+}
+
+/* ============================================================================
+ * Kernel 6: H=32 BQ=1 Barrier-Free High-Occupancy Sparse MQA Prefill
+ * (1 query row/WG, 2 waves/WG x 16 heads/wave, 16,384 B LDS -> 4 WGs/CU = 8 waves/CU)
+ * ============================================================================ */
+__global__ __launch_bounds__(64)
+void nemo_mqa_sparse_h32_bq1_h256_kernel(const MqaArgs a) {
+    __shared__ alignas(16) uint32_t s_q[2][16][4][32]; /* 16,384 B exact */
+    const uint32_t r0 = blockIdx.x;
+    if (r0 >= (uint32_t)a.rows) return;
+
+    const int tid    = (int)threadIdx.x;
+    const int lane   = tid & 31;
+    const int warp   = __builtin_amdgcn_readfirstlane(tid >> 5); /* 0: heads 0..15, 1: heads 16..31 */
+    const int c      = lane & 15;
+    const int h      = lane >> 4;
+    const int h_base = warp * 16;
+    const size_t r0_z = (size_t)r0;
+
+    const int len0 =
+        min(max(__builtin_amdgcn_readfirstlane(a.len[r0_z * (size_t)a.ln_s]), 0), a.max_sel);
+
+    mqa_stage_q_lds(s_q[warp],
+                    a.q + r0_z * (size_t)a.q_r + (size_t)(h_base + c) * (size_t)a.q_h, lane, h);
+
+    v8f acc[16];
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) acc[dt] = (v8f){ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    float m_ref = -3.0e38f;
+    float l_i   = 0.0f;
+
+    const int32_t* const sl0 = a.slots + r0_z * (size_t)a.sl_r;
+    for (int k0 = 0; k0 < len0; k0 += 16) {
+        const int raw_sl = load_slot_clamped(sl0, a.sl_c, k0 + c, len0);
+        const bool ok_c  = (raw_sl >= 0 && raw_sl < a.max_slots);
+        const uint32_t my_mask = (uint32_t)(__ballot(lane < 16 && ok_c) & 0xFFFFu);
+        const int my_sl = ok_c ? raw_sl : 0;
+        mqa_step_16keys_fp8(a, my_sl, my_mask, s_q[warp], acc, m_ref, l_i, lane, c, h);
+    }
+
+    mqa_store_out_h32_bq1(a, acc, l_i, s_q[warp], r0, h_base, lane, c, h);
+}
+
+bool mqa_h32_bq1_on() {
+    /* Barrier-free 16 KiB LDS BQ=1 default (4 WGs/CU, 2 waves/WG share KV in L1);
+     * RADIANCE_NEMO_MQA_H32_BQ1=0 falls back to split-D BQ=2 for A/B benching. */
+    const char* e = std::getenv("RADIANCE_NEMO_MQA_H32_BQ1");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
+
 bool mqa_h16_bq2_on() {
     /* Silicon A/B on gfx1201 showed barrier-free BQ=1 beats split-D BQ=2 by 2.85x..3.46x
      * at H=16 (16 heads already fill all 16 WMMA M-rows). Keep BQ=2 opt-in via env. */
@@ -1438,8 +1546,13 @@ extern "C" int r4d_rad_nemo_mqa_sparse_pair_h256(const RadArgs* a, RadStream s) 
         const dim3 grid((unsigned)((quads + kWavesPerWg - 1) / kWavesPerWg), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_bq4_h256_kernel, grid, dim3(kWavesPerWg * 32), 0, st, m);
     } else if (heads == 32) {
-        const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
-        hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
+        if (mqa_h32_bq1_on()) {
+            const dim3 grid((unsigned)M, 1u, 1u);
+            hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq1_h256_kernel, grid, dim3(64u), 0, st, m);
+        } else {
+            const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
+            hipLaunchKernelGGL(nemo_mqa_sparse_h32_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
+        }
     } else if (heads == 16 && M >= 2 && mqa_h16_bq2_on()) {
         const dim3 grid((unsigned)((M + 1) / 2), 1u, 1u);
         hipLaunchKernelGGL(nemo_mqa_sparse_h16_bq2_h256_kernel, grid, dim3(128u), 0, st, m);
