@@ -660,7 +660,7 @@ static const char* const k_opt_ksn_vals[]  = { "auto", "1", "2", "4", "8" };
 
 static const RadOptionSpec k_options[] = {
     { "moe-h-a8", RAD_OPT_ENUM, "auto", k_opt_h_a8_vals, 3,
-      "fuse a8g128 into MoE gate_up/up h_rot=1 epilogue (auto follows KTQI_MOE_H_A8)" },
+      "fuse a8g128 into MoE I8 prefill h_rot=1 epilogue (auto follows KTQI_MOE_H_A8, default on)" },
     { "moe-mode", RAD_OPT_ENUM, "auto", k_opt_mode_vals, 4,
       "MoE matmul backend override (auto follows KTQI_MOE_MODE)" },
     { "moe-i8-wide-mult", RAD_OPT_INT, "16", NULL, 0,

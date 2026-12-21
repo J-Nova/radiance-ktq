@@ -48,12 +48,12 @@
  * gather does it). gate_up's and up's `a` is f16 or bf16, one row a TOKEN; down's h is f16, one row a sorted row;
  * gate_up writes f16 [T, N / 2], up writes f16 [T, N], down writes bf16 [T, N].
  *
- * EXPERIMENTAL OFF-CONTRACT MODE (KTQI_MOE_H_A8=1, default 0): When KTQI_MOE_H_A8=1 is set in the environment and
- * ktqi runs in KTQI_MOE_MODE_AUTO or KTQI_MOE_MODE_I8 with h_rot = 1, ktqi_moe_gate_up and ktqi_moe_up write compact
- * quantized a8g128 + MAD byte-sum bias data (int8 aq, f32 sa scales, and i32 MAD biases) in-place into h instead of
- * f16 so ktqi_moe_down skips moe_prep in both dot_run and i8 WMMA paths. This mode is process-coupled between
- * ktqi_moe_gate_up/up and ktqi_moe_down in the same process (both must observe the same env var and mode). Other h
- * readers (such as host references ref_moe_ktqi_* or f16 dumps) are incompatible with KTQI_MOE_H_A8=1.
+ * FUSED PREFILL A8 INTERMEDIATE (KTQI_MOE_H_A8=1, default 1; set KTQI_MOE_H_A8=0 or YAML moe-h-a8: off to disable):
+ * On I8 prefill (rw > 16 and producer resolves to KTQI_MOE_MODE_I8) with h_rot = 1, ktqi_moe_gate_up, ktqi_moe_up, and
+ * ktqi_moe_up_ragged write compact quantized a8g128 data (int8 aq[W_e] + f32 sa[W_e/128], 1.03125 * W_e <= 2 * W_e bytes)
+ * in-place into h so ktqi_moe_down, ktqi_moe_down_gather, ktqi_moe_down_ragged, and ktqi_moe_down_ragged_gather skip
+ * moe_prep. Decode (rw == 16) always keeps fp16 h. Callers that inspect prefill h as fp16 (such as host references
+ * ref_moe_ktqi_* or fp16 dumps) must set KTQI_MOE_H_A8=0.
  *
  * Both sides check KTQI_MOE_IFACE_VERSION; bump it on any change below. */
 #ifndef KTQI_MOE_ABI_H
