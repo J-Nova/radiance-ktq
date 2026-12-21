@@ -4,7 +4,7 @@
 // Derived from StillDeadcode/radiance arch/bailing_hybrid and kernels/libr4d (v2.9.0), modified for KTQ.
 /* bailing_ktq.cpp -- Ling-3.0 / LingSante (bailing_hybrid) KTQ architecture plugin.
  *
- * Implements Plugin ABI 52 for ("bailinghybrid", "ktq"):
+ * Implements Plugin ABI 52 for ("bailinghybrid", "ktq") and legacy ("bailinghybrid", "exl3"):
  *   - 42-layer hybrid trunk: 35 Kimi Delta Attention (KDA) layers and 7 dense MLA layers
  *     (groups of 6 by default). Layers 0..dense_layers-1 run dense SwiGLU MLP (MlpKTQ).
  *     Routed layers dense_layers..n_layer-1 run MoeQKTQ (KTQ routed experts with GlmRouter
@@ -166,13 +166,11 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
 
 static int check_not_ktqi(RadBuilder* b, const char* name) {
     RadEncoding enc{};
-    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK) {
-        RAD_ARCH_TRY(ktq_refuse_retired_encoding(&enc, "bailing_ktq", name));
-        if (ktqi_encoding_is(&enc)) {
-            fprintf(stderr, "radiance: bailing_ktq: '%s' must remain BF16/F32 (unaligned or MLA "
-                            "state projection), not KTQ\n", name);
-            return RAD_E_DTYPE;
-        }
+    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
+        ktqi_encoding_is(&enc)) {
+        fprintf(stderr, "radiance: bailing_ktq: '%s' must remain BF16/F32 (unaligned or MLA "
+                        "state projection), not KTQ\n", name);
+        return RAD_E_DTYPE;
     }
     return RAD_OK;
 }
@@ -1466,7 +1464,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
-    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, "bailing_ktq"));
+    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
+        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
+    }
     const int slot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS))
         return RAD_E_INVAL;
@@ -1786,14 +1786,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy_alt(b, nm.f("token_embd.weight"), nm.ckpt("model.word_embeddings.weight"),
                                   nm.ckpt("token_embd.weight")));
         RadEncoding te{};
-        const bool tok_known = weight_enc(b, nm.f("token_embd.weight"), &te);
-        if (tok_known) RAD_ARCH_TRY(ktq_refuse_retired_encoding(&te, "bailing_ktq", "token_embd.weight"));
-        if (tok_known && rad_enc_is(&te, "affine") &&
+        if (weight_enc(b, nm.f("token_embd.weight"), &te) && rad_enc_is(&te, "affine") &&
             rad_enc_find(&te, "table") >= 0 && rad_enc_fwht(&te) == 128) {
             const int ic = rad_enc_find(&te, "codes");
             m.tok_bits = ic >= 0 ? (int)rad_dtype_bits(te.plane[ic].dtype) : 0;
             if (m.tok_bits < 1 || m.tok_bits > 8) return RAD_E_DTYPE;
-        } else if (tok_known && ktqi_encoding_is(&te)) {
+        } else if (weight_enc(b, nm.f("token_embd.weight"), &te) && ktqi_encoding_is(&te)) {
             int st = 0;
             int64_t er = 0, ec = 0;
             if (ktqi_encoding_read_r16(&te, &m.tok_m, &m.tok_cb, &st, &er, &ec, &m.tok_r16) != RAD_OK ||
@@ -2437,7 +2435,8 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "bailing_ktq",
     "0.2.0",
     "Ling-3.0 / LingSante (bailing_hybrid): KDA, dense MLA, KTQ MoE",
-    {"bailinghybrid", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"bailinghybrid", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"bailinghybrid", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(bailing_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 #endif

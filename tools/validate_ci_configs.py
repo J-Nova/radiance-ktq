@@ -6,7 +6,7 @@
 Validates:
 1. examples/**/*.yaml and examples/**/*.yml against stock Radiance v2.12.0 allowed YAML keys.
 2. .forgejo/workflows/*.yml YAML syntax.
-3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi option validity.
+3. plugins/ktquant/recipes/*.recipe rule syntax, quantizers, and ktqi (plus legacy exl3i) option validity.
 """
 
 import glob
@@ -257,7 +257,7 @@ ALLOWED_MODEL_KEYS = {
     "weight-sidecar", "weights-disk-tier", "xtc-probability", "xtc-threshold",
 }
 
-KNOWN_QUANTIZERS = {"ktqi", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy"}
+KNOWN_QUANTIZERS = {"ktqi", "exl3i", "ktq_hpack", "rtn", "cast", "gptq", "awq", "copy"}
 KNOWN_DELTA_KERNELS = frozenset({
     "libr4d_bailing", "libr4d_deepseek41", "libr4d_hy4flash", "libr4d_museglimmer", "libr4d_nemochonk",
     "libr4d_qwen4_prefill", "libr4d_qwen4moe", "libr4d_ricursive",
@@ -399,12 +399,7 @@ def validate_recipe_file(path: Path) -> list[str]:
             errors.append(f"{path}:{no}: expected 'pattern quantizer [key=value ...]'")
             continue
         quant = fields[1]
-        if quant == "exl3i":
-            errors.append(
-                f"{path}:{no}: legacy quantizer 'exl3i' is no longer supported; "
-                "migrate recipe rules to 'ktqi' and re-convert with rad-convert"
-            )
-        elif quant not in KNOWN_QUANTIZERS:
+        if quant not in KNOWN_QUANTIZERS:
             errors.append(f"{path}:{no}: unknown quantizer {quant!r}")
         opts: dict[str, str] = {}
         for tok in fields[2:]:
@@ -413,7 +408,7 @@ def validate_recipe_file(path: Path) -> list[str]:
                 continue
             k, v = tok.split("=", 1)
             opts[k] = v
-        if quant == "ktqi":
+        if quant in ("ktqi", "exl3i"):
             if not opts.get("src"):
                 errors.append(f"{path}:{no}: {quant} rule requires non-empty src=")
             if opts.get("codebook") != "mad":

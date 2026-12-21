@@ -120,7 +120,6 @@ struct MuseEmbed {
         RadEncoding te{};
         if (rad_weight_encoding(b, src, &te, nullptr, nullptr) == RAD_OK &&
             !(rad_enc_is(&te, "plain") && te.n_planes == 1 && te.plane[0].dtype == RAD_BF16)) {
-            RAD_ARCH_TRY(ktq_refuse_retired_encoding(&te, "museglimmer_ktq", src));
             int er_m = 0, er_cb = 0, er_stk = 0, er_r16 = 0;
             int64_t er_rows = 0, er_cols = 0;
             if (KtqHostTable::probe(te, g.n_vocab_all, g.n_embd, &host_table)) {
@@ -363,7 +362,6 @@ static Model g_model[MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, "museglimmer_ktq"));
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
@@ -514,7 +512,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(map_copy(b, wn_dn, nm.ckpt("%s.%d.mlp.down_proj.weight", pre, l)));
             RadEncoding e{};
             if (rad_weight_encoding(b, wn_dn, &e, nullptr, nullptr) == RAD_OK) {
-                RAD_ARCH_TRY(ktq_refuse_retired_encoding(&e, "museglimmer_ktq", wn_dn));
                 if (ktq_i8_encoding(e)) {
                     const int64_t wg = linear_w8h_group(e);
                     if (wg > ff_align) ff_align = wg;
@@ -614,8 +611,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadEncoding he{};
         const bool have_he =
             rad_weight_encoding(b, nm.f("output.weight"), &he, nullptr, nullptr) == RAD_OK;
-        if (have_he)
-            RAD_ARCH_TRY(ktq_refuse_retired_encoding(&he, "museglimmer_ktq", nm.f("output.weight")));
         if (have_he && ktqi_encoding_is(&he))
             head_is_ktqi = true;
         head_plain_bf16 = !have_he ||
@@ -2083,6 +2078,7 @@ RAD_ARCH_PLUGIN_CLAIMS(museglimmer_ktq, "0.1.0",
                        "gated attention with sliding RoPE and full NoPE layers, Gemma-2 double "
                        "norms, BF16 vision tower with video compression support, and DFlash2 / "
                        "DFlash1 drafter)",
-                       { "museglimmer", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+                       { "museglimmer", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "museglimmer", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 RAD_ARCH_CHAT_FORMAT(museglimmer_ktq)
 #endif

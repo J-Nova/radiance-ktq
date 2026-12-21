@@ -37,8 +37,8 @@ Radiance `v2.12.0` (Plugin ABI 52) supports per-model plugin options in YAML (`p
 
 | Variable | Default | Values | Stability | Description |
 |---|---|---|---|---|
-| `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c`. Prefer YAML `plugin-options: moe-mode:`. |
-| `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks. |
+| `KTQI_MOE_MODE` | `auto` | `auto`, `f16`, `i8`, `dot` | Tuning | Override MoE dispatch backend in `plugins/ktqi/moe.c` (legacy alias: `EXL3I_MOE_MODE`). Prefer YAML `plugin-options: moe-mode:`. |
+| `KTQI_MOE_FORM` | auto | `decode`, `prefill` | Tuning | Force MoE decode (`rw=16`) or prefill multi-tile unit form for tests and benchmarks (legacy alias: `EXL3I_MOE_FORM`). |
 | `KTQI_MOE_I8_WIDE` | `1` | `0`, `1` | Tuning | Enable wider `rw=64` row tiles for prefill INT8 MoE units (`0` disables). Prefer YAML `plugin-options: moe-i8-wide-mult:`. |
 | `KTQI_MOE_BM128_MULT` | `64` (when `i8_wide=1`) | `0..1024` | Tuning | Enable `rw=128` (`BM=128`) prefill INT8 tiles for `down`/`down_gather`/`down_ragged`/`down_ragged_gather` when `K >= 768` and `T >= mult * n_expert` (`0` disables). |
 | `KTQI_MOE_UP_RW` | `64` | `64`, `96`, `128` | Tuning | Override MoE prefill `up` / `up_ragged` row tile height in `plugins/ktqi/moe.c` (`64` default; `96` and `128` opt-in). |

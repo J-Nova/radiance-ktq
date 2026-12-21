@@ -66,7 +66,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "qwen4_ktq"));
+    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
+        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
+    }
     const int v = pick(meta);
     if (v < 0) return RAD_E_UNSUPPORTED;
     const int slot = rad_build_slot(ctx);
@@ -137,7 +139,10 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "Qwen4 (qwen4exp, qwen4moe, qwen4) KTQ architecture plugin: hybrid Gated DeltaNet / QSA, HyperConn, PLE, and KTQ MoE/MLP",
     {"qwen4exp", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
     {"qwen4moe", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
-    {"qwen4",    "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"qwen4",    "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"qwen4exp", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"qwen4moe", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"qwen4",    "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(qwen4_dispatch)
 RAD_ARCH_MULTI_INSTANCE()
 

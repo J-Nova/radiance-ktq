@@ -1,6 +1,6 @@
 # `ktqquant` Conversion Recipes
 
-This directory holds validated `rad-convert` recipes for converting KTQ (`mad` codebook) quantization levels (including `exllamav3` / `rad-exl3-mix` level directories with `"quant_method": "exl3"`) into Radiance `.rad` containers using `plugins/ktquant` (`ktqquant.so`).
+This directory holds validated `rad-convert` recipes for converting KTQ / EXL3-V3 (`mad` codebook) quantization levels into Radiance `.rad` containers using `plugins/ktquant` (`ktqquant.so`).
 
 ## Standard Conversion Workflow
 

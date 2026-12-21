@@ -2,7 +2,7 @@
 
 Output plugin: `architectures/gemma4_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. Registers `("gemma4", "ktq")`:
+KTQ architecture plugin (`mad` codebook) for the Gemma 4 and MedGemma 2 family. Registers canonical `("gemma4", "ktq")` and legacy `("gemma4", "exl3")`:
 
 - **Tier 1 (First Citizen):** Gemma 4 `31B`, `12B`, `E4B`, and Nemotron 3.5 Bolt `E4B`.
 - **Tier 2 (Second Lane):** Gemma 4 `26B-A4B` MoE, MedGemma 2 (`26B-A4B`, `E4B`), and Gemma 4 `E2B`.

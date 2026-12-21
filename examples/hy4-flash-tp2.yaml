@@ -1,4 +1,4 @@
-# Tencent Hy4-flash KTQ-v1 on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.11.0.
+# Tencent Hy4-flash KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 (32 GiB VRAM each) with stock Radiance v2.11.0.
 # Run with:
 #   RADIANCE_HOME=/path/to/oot-plugins:/opt/radiance/share/radiance radiance --config examples/hy4-flash-tp2.yaml
 #
@@ -19,7 +19,7 @@ memory:
 
 models:
   hy4-flash-ktq:
-    model: /path/to/hy4-flash-ktq-v1-m350.rad
+    model: /path/to/hy4-flash-exl3-v3-m350.rad
     tp: 2
     p2p: on
     tp-wire: wht6

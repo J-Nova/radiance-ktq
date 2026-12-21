@@ -2,7 +2,7 @@
 
 Out-of-tree **Nemotron-3.5-Decision-8B** (`NemotronForDecision`, `model_type: "ministral3"`, `is_causal: false`) KTQ architecture plugin (`nemotron35_decision_ktq.so`) for unmodified stock Radiance `v2.11.0` (Plugin ABI 52).
 
-Claims `("ministral3", "ktq")` with `RAD_ARCH_CLAIM_NO_IMPORTS`. It shares the 34-layer bidirectional Ministral-3 KTQ backbone ([`rad_block_ministral3_ktq.h`](../../common/ktq_arch/rad_block_ministral3_ktq.h)) with [`nemotron35_embed_ktq`](../nemotron35_embed_ktq/README.md).
+Claims `("ministral3", "ktq")` and `("ministral3", "exl3")` with `RAD_ARCH_CLAIM_NO_IMPORTS`. It shares the 34-layer bidirectional Ministral-3 KTQ backbone ([`rad_block_ministral3_ktq.h`](../../common/ktq_arch/rad_block_ministral3_ktq.h)) with [`nemotron35_embed_ktq`](../nemotron35_embed_ktq/README.md).
 
 ## Highlights
 

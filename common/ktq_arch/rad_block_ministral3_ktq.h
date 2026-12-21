@@ -114,7 +114,6 @@ struct Ministral3TrunkKTQ {
         const int rc = rad_weight_encoding(b, name, &enc, nullptr, nullptr);
         if (rc == RAD_E_NOTFOUND) return RAD_OK;
         if (rc < 0) return rc;
-        RAD_ARCH_TRY(ktq_refuse_retired_encoding(&enc, plugin_name, name));
         if (rad_enc_equal(&enc, &plain)) return RAD_OK;
         std::fprintf(stderr, "radiance: %s requires BF16 weight '%s'\n", plugin_name, name);
         return RAD_E_UNSUPPORTED;

@@ -1,4 +1,4 @@
-# Qwen/Qwen4-35B-A3B KTQ-v1 on 2x RDNA 4 32 GiB (TP2, 1M context)
+# Qwen/Qwen4-35B-A3B KTQ-v1 (and legacy EXL3-V3) on 2x RDNA 4 32 GiB (TP2, 1M context)
 # with unmodified stock Radiance v2.11.0 and radiance-ktq (ktq-2.11.0-r0.7.0+).
 #
 # Lossless default profile (BF16 Hyper-Connections, f32 GDN state, exact TP2 wire):

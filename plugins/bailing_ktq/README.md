@@ -2,7 +2,7 @@
 
 Output plugin: `architectures/bailing_ktq.so` (Plugin ABI 52, stock Radiance `v2.11.0`).
 
-KTQ architecture plugin (`mad` codebook) for inclusionAI Bailing / Ling hybrid MoE models (`BailingMoeV3` / `bailinghybrid`, Tier 2 Second Lane). Registers `("bailinghybrid", "ktq")`:
+KTQ architecture plugin (`mad` codebook) for inclusionAI Bailing / Ling hybrid MoE models (`BailingMoeV3` / `bailinghybrid`, Tier 2 Second Lane). Registers canonical `("bailinghybrid", "ktq")` and legacy `("bailinghybrid", "exl3")`:
 
 | Model | Context | Vision / Video Tower | Native 1-Layer MTP (`blk.42`) |
 |---|---|---|---|

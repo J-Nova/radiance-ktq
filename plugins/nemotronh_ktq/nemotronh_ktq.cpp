@@ -104,12 +104,10 @@ static double nh_getf(const RadModelMeta* m, const char* key, double fallback) {
 
 static int check_not_ktqi(RadBuilder* b, const char* name) {
     RadEncoding enc{};
-    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK) {
-        RAD_ARCH_TRY(ktq_refuse_retired_encoding(&enc, "nemotronh_ktq", name));
-        if (ktqi_encoding_is(&enc)) {
-            fprintf(stderr, "radiance: nemotronh_ktq: '%s' must remain BF16/F32, not ktqi\n", name);
-            return RAD_E_DTYPE;
-        }
+    if (rad_weight_encoding(b, name, &enc, nullptr, nullptr) == RAD_OK &&
+        ktqi_encoding_is(&enc)) {
+        fprintf(stderr, "radiance: nemotronh_ktq: '%s' must remain BF16/F32, not ktqi\n", name);
+        return RAD_E_DTYPE;
     }
     return RAD_OK;
 }
@@ -1176,7 +1174,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
-    RAD_ARCH_TRY(ktq_refuse_legacy_meta(meta, "nemotronh_ktq"));
+    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
+        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
+    }
     const int slot = rad_build_slot(ctx);
     if (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)) return RAD_E_INVAL;
 
@@ -1783,7 +1783,8 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "nemotronh_ktq",
     "0.2.0",
     "Nemotron-H (nemotron_h_omni/puzzle): Mamba-2, latent relu2 MoE, NoPE attention (KTQ)",
-    {"nemotronh", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"nemotronh", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"nemotronh", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_PROBE(nemotronh_ktq)
 RAD_ARCH_MULTI_INSTANCE()
 #endif

@@ -140,17 +140,17 @@ void claims(const std::string& so) {
     if (claims_fn) {
         int n = 0;
         const RadArchClaim* cl = claims_fn(&n);
-        check(cl != nullptr && n == 1, "rad_arch_claims count == 1 (ktq only)");
-        if (cl && n == 1) {
+        check(cl != nullptr && n == 2, "rad_arch_claims count == 2 (ktq + legacy exl3)");
+        if (cl && n == 2) {
             check(cl[0].arch_id && std::string(cl[0].arch_id) == "museglimmer" &&
                   cl[0].quant && std::string(cl[0].quant) == "ktq" &&
                   (cl[0].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
                   "claim[0] == (museglimmer, ktq, NO_IMPORTS)");
+            check(cl[1].arch_id && std::string(cl[1].arch_id) == "museglimmer" &&
+                  cl[1].quant && std::string(cl[1].quant) == "exl3" &&
+                  (cl[1].flags & RAD_ARCH_CLAIM_NO_IMPORTS) != 0,
+                  "claim[1] == (museglimmer, exl3, NO_IMPORTS)");
         }
-        bool has_exl3 = false;
-        for (int i = 0; cl && i < n; ++i)
-            if (cl[i].quant && std::string(cl[i].quant) == "exl3") has_exl3 = true;
-        check(!has_exl3, "zero legacy exl3 claims exported");
     }
     check(mi_fn != nullptr && mi_fn() == 1, "rad_arch_multi_instance == 1");
     check(dlsym(h, "rad_arch_declare") != nullptr, "rad_arch_declare");

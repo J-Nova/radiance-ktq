@@ -1807,7 +1807,7 @@ void test_m1_quant_and_src_hardening() {
               "ktqi m1: stamp_num rejects leading whitespace");
     }
 
-    /* 2b. Upstream quantizer input compat: quant_method "exl3" in config.json is accepted identically to "ktq" */
+    /* 2b. Dual-compat: legacy quant_method "exl3" in config.json is accepted identically to "ktq" */
     {
         std::string dir_leg = make_dir_raw(
             "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"num_hidden_layers\": 1 }",
@@ -1818,9 +1818,8 @@ void test_m1_quant_and_src_hardening() {
         Opts ol = base(dir_leg);
         ol.s("codebook", "mad");
         RadEncoding el{};
-        check(enc_i("output.weight", 128, 128, ol, &el) == RAD_OK &&
-              std::strcmp(el.scheme, KTQI_SCHEME) == 0,
-              "ktqi input compat: quant_method='exl3' in config.json accepted and emits ktqi");
+        check(enc_i("output.weight", 128, 128, ol, &el) == RAD_OK,
+              "ktqi dual-compat: legacy quant_method='exl3' in config.json accepted");
     }
 
     /* 3. ktq_src: reject "", ".", ".." in weight_map, and reject 2D/0D .npy shapes */
@@ -2155,29 +2154,45 @@ int main(int argc, char** argv) {
     check(ver() == RAD_ABI_VERSION, "the plugin's ABI matches this radiance");
     const RadPluginInfo* pi = inf();
     check(pi && pi->kind == RAD_PLUGIN_QUANT && !std::strcmp(pi->name, "ktqquant"), "it is the quant plugin");
-    check(nq() == 2, "two quantiser entries (ktqi + ktq_hpack; no legacy exl3i alias)");
+    check(nq() == 3, "three quantiser entries (ktqi + legacy exl3i alias + ktq_hpack)");
     QI = at(0);
     check(QI && !std::strcmp(QI->name, "ktqi") && QI->decode, "rad_quant_at(0) is ktqi, with a decoder");
-    const RadQuantizerInfo* q_hp = at(1);
+    const RadQuantizerInfo* q_leg = at(1);
+    check(q_leg && !std::strcmp(q_leg->name, "exl3i") && q_leg->decode == QI->decode &&
+              q_leg->encoding && q_leg->quantize && q_leg->row_block == QI->row_block,
+          "rad_quant_at(1) is legacy exl3i alias forwarding to ktqi");
+    const RadQuantizerInfo* q_hp = at(2);
     check(q_hp && !std::strcmp(q_hp->name, "ktq_hpack") && q_hp->decode,
-          "rad_quant_at(1) is ktq_hpack, with a decoder");
-    check(at(2) == nullptr, "no third quantiser");
+          "rad_quant_at(2) is ktq_hpack, with a decoder");
+    check(at(3) == nullptr, "no fourth quantiser");
     {
-        /* Cutover decode check: decode_i accepts canonical "ktqi" and refuses retired legacy "exl3i" */
-        RadEncoding e_ktq{}, e_leg{};
-        check(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 128, 128, &e_ktq) == RAD_OK, "make ktqi enc");
-        e_leg = e_ktq;
-        rad_enc_copy_str(e_leg.scheme, "exl3i");
+        /* Dual-read decode check: decode_i accepts legacy "exl3i" scheme identically to "ktqi" */
+        RadEncoding e_leg{};
+        check(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 128, 128, &e_leg) == RAD_OK, "make dual-read enc");
+        rad_enc_copy_str(e_leg.scheme, KTQI_LEGACY_SCHEME);
         std::vector<uint32_t> rec((size_t)(128 / 16 * ktqi_row_words(128, 48)), 0x13572468u);
         std::vector<uint16_t> suh(128, 0x3C00), svh(128, 0x3C00);
         const void* planes[4] = { nullptr, rec.data(), suh.data(), svh.data() };
         std::vector<float> out_k(128 * 128, 0.0f), out_l(128 * 128, 0.0f);
+        RadEncoding e_ktq{};
+        check(ktqi_encoding_make(48, KTQI_CB_MAD, 0, 128, 128, &e_ktq) == RAD_OK, "make ktqi enc");
         check(QI->decode(&e_ktq, nullptr, planes, 0, 128, out_k.data()) == RAD_OK, "decode ktqi");
-        check(QI->decode(&e_leg, nullptr, planes, 0, 128, out_l.data()) == RAD_E_FORMAT,
-              "decode refuses retired legacy exl3i with RAD_E_FORMAT");
+        check(QI->decode(&e_leg, nullptr, planes, 0, 128, out_l.data()) == RAD_OK, "decode legacy exl3i");
+        check(out_k == out_l, "decode legacy exl3i matches ktqi bit for bit");
     }
 
     test_ktqi();
+    {
+        /* Legacy exl3i alias forwards encoding/quantize identically to ktqi (with one-shot notice). */
+        Opts op = base(DIRI);
+        op.s("codebook", "mad");
+        RadQuantWeight qw = weight("blk.0.ffn_down.weight", 128, 256);
+        RadEncoding e_ktq{}, e_leg{};
+        check(QI->encoding(op.data(), op.n(), &qw, &e_ktq) == RAD_OK &&
+              q_leg->encoding(op.data(), op.n(), &qw, &e_leg) == RAD_OK &&
+              std::memcmp(&e_ktq, &e_leg, sizeof e_ktq) == 0,
+              "legacy exl3i alias encoding matches ktqi");
+    }
     test_ktqi_mad();
     test_ktqi_moe();
     test_ktqi_moe_gemma4();

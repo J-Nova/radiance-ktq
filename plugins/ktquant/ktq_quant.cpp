@@ -537,6 +537,8 @@ struct OptsI {
 };
 
 const char kNameI[] = "ktqi";
+/* Legacy EXL3 recipe keyword alias (removed in r0.9.0, issue #71). */
+const char kLegacyNameI[] = "exl3i";
 const RadQuantOption kOptionsI[] = {
     {"src", RAD_P_STR, nullptr,
      "the level directory the planes are imported from: ourq.py's output (or any exllamav3 "
@@ -1159,6 +1161,26 @@ int decode_i(const RadEncoding* e, const RadQuantWeight* w, const void* const* p
     }
 }
 
+void warn_legacy_exl3i_alias() {
+    static int warned = 0;
+    if (__atomic_exchange_n(&warned, 1, __ATOMIC_RELAXED) == 0) {
+        std::fprintf(stderr,
+                     "radiance: ktqquant: deprecation notice: recipe quantizer alias 'exl3i' is "
+                     "deprecated and will be removed in r0.9.0; migrate recipes to 'ktqi'\n");
+    }
+}
+
+int encoding_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
+    warn_legacy_exl3i_alias();
+    return encoding_i(o, n_o, w, out);
+}
+
+int quantize_legacy_i(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
+                      int64_t row0, int64_t rows, void* const* planes) {
+    warn_legacy_exl3i_alias();
+    return quantize_i(o, n_o, w, src, row0, rows, planes);
+}
+
 /* ------------------------------------------------------------------ ktq_hpack quantiser */
 const char kNameHpack[] = KTQ_HPACK_SCHEME;
 
@@ -1362,9 +1384,16 @@ const RadQuantizerInfo kQuant[] = {
     {
         kNameI,
         "imports KTQ trellises (any rate in 1/8 steps, mad) from src=DIR (an exllamav3-layout "
-        "level directory) into the ktqi encoding; decodes ktqi for the oracle",
+        "level directory) into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
         kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
         encoding_i, row_block, quantize_i, decode_i,
+    },
+    {
+        kLegacyNameI,
+        "deprecated recipe alias for ktqi (removed in r0.9.0): imports trellises from src=DIR "
+        "into the ktqi encoding; decodes ktqi and legacy exl3i for the oracle",
+        kOptionsI, (int)(sizeof kOptionsI / sizeof kOptionsI[0]),
+        encoding_legacy_i, row_block, quantize_legacy_i, decode_i,
     },
     {
         kNameHpack,

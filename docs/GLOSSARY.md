@@ -5,7 +5,7 @@ Definitions of quantization, kernel, and architecture terms used in `radiance-kt
 ## Quantization Format and Tooling
 
 - **KTQ (Knapsack Trellis Quant):** Trellis quantization format using 128-point Hadamard rotations, 16x16 trellis tiles, the computed `mad` codebook, 1/8-bit fractional rates, and knapsack dynamic-programming bitrate allocation. `ktq-v1` identifies the current `mad` wire format.
-- **EXL3-V3:** Former name for `ktq-v1` (`exl3i` / `exl3quant` before `r0.6.0`). Legacy `.rad` containers with `exl3` / `exl3i` tags or `exl3.act.*` metadata are refused at load; re-convert from level directories (`quant_method` `"exl3"` or `"ktq"`) with `rad-convert` using `ktqi` recipes.
+- **EXL3-V3:** Former name for `ktq-v1` (`exl3i` / `exl3quant` before `r0.6.0`). Existing `.rad` containers with `exl3i` tags load transparently in `ktqi` and `ktqquant`.
 - **`mad` codebook:** Computed 16-bit trellis state hash (`ktqi_mad_hash`) decoded in ALU registers with zero lookup tables, designed for RDNA 4 (`gfx12`) WMMA and `sudot4`.
 - **K-notation (`K2.5`, `K4.125`, `K6.5`):** Trellis rate in bits per weight (`bpw`) in 1/8-bit steps (`m / 16`, even `m` in `2..128`). Mixed-precision DP tiers use `m`-tiers (for example `m464` = `4.64 bpw` average routed expert rate).
 - **`ourq` / `rxq`:** Quantizer driver and scale-polish library in `Hero422/radiance-ktq-research` (LDLQ + Viterbi trellis encoding, Gram capture, scale refits, and knapsack mixing).

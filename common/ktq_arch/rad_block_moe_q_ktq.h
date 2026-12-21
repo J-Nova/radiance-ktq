@@ -344,7 +344,7 @@ struct MoeQKTQ {
          * reads it against the rotated int8 activations (dtype `i8a8h`, libr4d's moe_gemm_iqr).
          * Set with `expert_rot`. */
         int     expert_iqr   = 0;
-        /* KTQ trellis experts (the `ktqi` encoding of common/ktqimport: gate_up stacked with suh.1, down
+        /* KTQ trellis experts (the `ktqi` encoding (and legacy `exl3i` until r0.9.0) of common/ktqimport: gate_up stacked with suh.1, down
          * plain; what ktqquant write for a trunk weight): whole experts like bf16, read by
          * moe_ktq_gate_up / moe_ktq_down (common/ktqimport/include/ktqi_moe_abi.h), which take the bf16
          * activation and do the rotations and silu(gate) * up (with swiglu_limit) themselves. The rate and the
@@ -726,7 +726,7 @@ struct MoeQKTQ {
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 rotated int8, 11 the rotated
      * computed trellis under one f32 scale a row (an IQR weight an expert), 12 the codebook's
      * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads,
-     * 15 KTQ trellis records (the ktqi encoding); RAD_E_DTYPE otherwise. */
+     * 15 KTQ trellis records (the ktqi encoding, plus legacy exl3i until r0.9.0); RAD_E_DTYPE otherwise. */
     static int format_of(const RadEncoding& e);
     /* format_of's numbers as the grouped GEMMs' dtype strings against an E4M3 activation, and
      * against an int8 one (null: the format has no such row). Int8 experts read int8 only. 13,
@@ -1104,8 +1104,6 @@ inline int MoeQKTQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Confi
         RadEncoding e{};
         f = 0;
         const bool known = weight_enc(b, guw, &e);
-        if (known && ktqi_encoding_is_retired(&e))
-            return ktq_refuse_retired_encoding(&e, "ktq", guw);
         if (known && (f = format_of(e)) < 0) {
             char en[256];
             rad_enc_format(&e, en, sizeof en);
@@ -1379,10 +1377,6 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 int fe[2];
                 const char* names[2];
                 fmt_of(e, enc, fe, names);
-                for (int i = 0; i < 2; ++i) {
-                    if (ktqi_encoding_is_retired(&enc[i]))
-                        return ktq_refuse_retired_encoding(&enc[i], "ktq", names[i]);
-                }
                 for (int i = 0; i < 2; ++i) {
                     Serve& s = (i ? srv_dn : srv_gu)[(size_t)e];
                     s.f = fe[i];
@@ -2653,7 +2647,6 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         RadEncoding sh_dn_enc{}, sh_gu_enc{};
         const bool sh_dn_known = weight_enc(b, down_wn, &sh_dn_enc);
-        if (sh_dn_known) RAD_ARCH_TRY(ktq_refuse_retired_encoding(&sh_dn_enc, "ktq", down_wn));
         sh_dn_ktq = sh_dn_known &&
                     (ktqi_encoding_is(&sh_dn_enc) ||
                      (!w.sff.cq() && !w.sff.cs() && ktq_i8_encoding(sh_dn_enc)));
@@ -2697,9 +2690,7 @@ inline int MoeQKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             RAD_ARCH_TRY(map_linear(b, gu_wn, { shared_gate, shared_up }));
             sh_gate_up.mapped = true;
         }
-        const bool sh_gu_known = weight_enc(b, gu_wn, &sh_gu_enc);
-        if (sh_gu_known) RAD_ARCH_TRY(ktq_refuse_retired_encoding(&sh_gu_enc, "ktq", gu_wn));
-        sh_gu_ktq = sh_gu_known &&
+        sh_gu_ktq = weight_enc(b, gu_wn, &sh_gu_enc) &&
                     (ktqi_encoding_is(&sh_gu_enc) ||
                      (!w.h.cq() && !w.h.cs() && ktq_i8_encoding(sh_gu_enc)));
         const int64_t sh_lo  = c.shared_hi > 0 ? c.shared_lo : 0;

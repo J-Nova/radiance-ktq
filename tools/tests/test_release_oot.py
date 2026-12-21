@@ -96,25 +96,18 @@ class TestReleasePipelineAndCiConfig(unittest.TestCase):
             finally:
                 validate_ci_configs.yaml = saved_yaml
 
-    def test_validate_recipe_rejects_bad_ktqi_and_retired_exl3i_quantizer(self) -> None:
+    def test_validate_recipe_rejects_bad_ktqi_and_legacy_exl3i_options(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            bad = Path(tmp) / "bad_ktqi.recipe"
-            bad.write_text(
-                "blk.*.attn_k.weight ktqi src=lvl codebook=wrong rate=4.1 rows=bad\n",
-                encoding="utf-8",
-            )
-            errs = validate_ci_configs.validate_recipe_file(bad)
-            self.assertTrue(any("codebook=mad" in e for e in errs), errs)
-            self.assertTrue(any("rate=" in e for e in errs), errs)
-            self.assertTrue(any("rows=" in e for e in errs), errs)
-
-            legacy = Path(tmp) / "legacy_exl3i.recipe"
-            legacy.write_text(
-                "blk.*.attn_k.weight exl3i src=lvl codebook=mad rate=4\n",
-                encoding="utf-8",
-            )
-            errs_leg = validate_ci_configs.validate_recipe_file(legacy)
-            self.assertTrue(any("exl3i" in e and "ktqi" in e and "rad-convert" in e for e in errs_leg), errs_leg)
+            for kw in ("ktqi", "exl3i"):
+                bad = Path(tmp) / f"bad_{kw}.recipe"
+                bad.write_text(
+                    f"blk.*.attn_k.weight {kw} src=lvl codebook=wrong rate=4.1 rows=bad\n",
+                    encoding="utf-8",
+                )
+                errs = validate_ci_configs.validate_recipe_file(bad)
+                self.assertTrue(any("codebook=mad" in e for e in errs), errs)
+                self.assertTrue(any("rate=" in e for e in errs), errs)
+                self.assertTrue(any("rows=" in e for e in errs), errs)
 
             # Sub-1 canonical rates are accepted; non-canonical spellings such as 4.0 are rejected.
             good_rates = Path(tmp) / "good_rates.recipe"

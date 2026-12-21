@@ -262,7 +262,6 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
     int np = 0;
     for (int64_t p : row_parts) if (np < RAD_MAX_ROW_PARTS) parts[np++] = p;
 
-    if (known) RAD_ARCH_TRY(rad::ktq::ktq_refuse_retired_encoding(&enc, "gemma4_ktq", wn));
     if (known && ktqi_encoding_is(&enc)) {
         /* N or K is this rank's share at tensor parallelism above 1: the helper declares the share at
          * the rank's extents (the loader cuts the record and its scales, or a replicated span when
@@ -1967,8 +1966,6 @@ int G4TokTable::declare(RadBuilder* b, Names& nm, const Geom& g, const char* ste
             bits = 0;
             return RAD_E_FORMAT;
         }
-    } else if (known && ktqi_encoding_is_retired(&te)) {
-        return rad::ktq::ktq_refuse_retired_encoding(&te, "gemma4_ktq", stem);
     } else if (known && ktqi_encoding_is(&te)) {
         int st = 0;
         int64_t er = 0, ec = 0;
@@ -2513,9 +2510,6 @@ int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, cons
     {
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, nm.f("mtp.output.weight"), &lm_enc);
-        if (lm_known)
-            RAD_ARCH_TRY(rad::ktq::ktq_refuse_retired_encoding(&lm_enc, "gemma4_ktq",
-                                                               nm.f("mtp.output.weight")));
         if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
             fprintf(stderr, "radiance: gemma4_ktq: 'mtp.output.weight' is a rotated int8 weight; "
                             "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
@@ -3759,7 +3753,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    RAD_ARCH_TRY(rad::ktq::ktq_refuse_legacy_meta(meta, "gemma4_ktq"));
+    if (meta->quant && std::strcmp(meta->quant, "exl3") == 0) {
+        rad_note(b, "deprecated legacy quant='exl3' container claim; migrate to quant='ktq' (exl3 compat removed in r0.9.0)");
+    }
     const int slot = rad_build_slot(ctx);
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || (!ctx->shape_probe && (slot < 0 || slot >= MAX_SLOTS)))
         return RAD_E_INVAL;
@@ -4006,9 +4002,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   nm.ckpt("model.language_model.embed_tokens.weight")));
         RadEncoding lm_enc{};
         const bool lm_known = weight_enc(b, nm.f("output.weight"), &lm_enc);
-        if (lm_known)
-            RAD_ARCH_TRY(rad::ktq::ktq_refuse_retired_encoding(&lm_enc, "gemma4_ktq",
-                                                               nm.f("output.weight")));
         if (lm_known && rad::ktq::ktq_i8_encoding(lm_enc)) {
             fprintf(stderr, "radiance: gemma4_ktq: 'output.weight' is a rotated int8 weight; "
                             "the head is served as a ktqi, bf16, or plain int8/fp8 weight\n");
@@ -5456,7 +5449,8 @@ RAD_ARCH_PLUGIN_CLAIMS_NAMED(
     "sliding-window and proportional-RoPE global attention over a plain RMSNorm stream "
     "with GELU feed-forward, per-layer scalar scaling and soft-capped logits; the rest "
     "as gemma4_bf16",
-    {"gemma4", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0})
+    {"gemma4", "ktq",  RAD_ARCH_CLAIM_NO_IMPORTS, 0},
+    {"gemma4", "exl3", RAD_ARCH_CLAIM_NO_IMPORTS, 0})
 RAD_ARCH_CHAT_FORMAT(gemma4_ktq)
 RAD_ARCH_PROBE(gemma4_ktq)
 RAD_ARCH_MULTI_INSTANCE()
