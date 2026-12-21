@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -38,6 +39,11 @@
 namespace {
 
 constexpr float kE4m3Max = 448.0f;
+
+bool sdsa_chain_unbounded() {
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return e && e[0] == '1' && !e[1];
+}
 
 typedef __bf16 sdsa_v2bf __attribute__((ext_vector_type(2)));
 
@@ -882,9 +888,10 @@ extern "C" int r4d_rad_nemo_layernorm_had_quant_i8g(const RadArgs* a, RadStream 
 
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch_cap = ch && !sdsa_chain_unbounded();
     const uint32_t waves = (uint32_t)(n / 256);
-    const dim3 grid(ch ? std::min<uint32_t>((uint32_t)M, 384u / waves)
-                       : r4d_cliff_rows((uint32_t)M, 1u, waves));
+    const dim3 grid(ch_cap ? std::min<uint32_t>((uint32_t)M, 384u / waves)
+                           : (ch ? (uint32_t)M : r4d_cliff_rows((uint32_t)M, 1u, waves)));
     const dim3 blk(waves * 32u);
     const hipStream_t st = (hipStream_t)s;
 

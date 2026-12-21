@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 #include "r4d_args.h"
 #include "../../common/r4d_chain.h"
@@ -39,6 +40,11 @@ constexpr uint32_t kMtpThreads      = 384u; /* 12 wave32s x 8 elems/thread = 307
 constexpr int      kMtpWaves        = 12;
 constexpr uint32_t kMtpFlashN       = 5632u;
 constexpr int      kMtpFlashWaves   = 22; /* 22 wave32s x 8 elems/thread = 5632 */
+
+bool mtp_chain_unbounded() {
+    const char* e = std::getenv("RADIANCE_CHAIN_UNBOUNDED");
+    return e && e[0] == '1' && !e[1];
+}
 
 __device__ __forceinline__ uint16_t mtp_rne_bf16(float f) {
     return (uint16_t)(bf16_hi_rne_nan(f) >> 16);
@@ -512,10 +518,11 @@ extern "C" int r4d_rad_nemo_mtp_enorm_hnorm_had_quant_i8g(const RadArgs* a, RadS
         return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch_cap = ch && !mtp_chain_unbounded();
     const hipStream_t st = (hipStream_t)s;
 #define MTP_EH_EMIT(N_, W_, SUB_, CH_) \
     R4D_EMIT(st, (mtp_enorm_hnorm_had_quant_i8g_kernel<N_, W_, SUB_, CH_>), \
-             dim3(2u, ch ? std::min<uint32_t>((uint32_t)M, 192u / (uint32_t)(W_)) : (uint32_t)M), \
+             dim3(2u, ch_cap ? std::min<uint32_t>((uint32_t)M, 192u / (uint32_t)(W_)) : (uint32_t)M), \
              dim3((unsigned)((W_) * 32)), 0, \
              (const uint16_t*)temb->data, (const uint16_t*)thid->data, \
              (const float*)ten->data, (const float*)thn->data, \
@@ -605,10 +612,11 @@ extern "C" int r4d_rad_nemo_mtp_join_dual_norm_had_quant_i8g(const RadArgs* a, R
     if (ids_p && (r4d_numel(tids) < M || !r4d_contig(tids))) return R4D_NO(RAD_E_SHAPE);
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch_cap = ch && !mtp_chain_unbounded();
     const hipStream_t st = (hipStream_t)s;
 #define MTP_JN_EMIT(SUB_, CH_) \
     R4D_EMIT(st, (mtp_join_dual_norm_had_quant_i8g_kernel<SUB_, CH_>), \
-             dim3(ch ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)kMtpWaves) : (uint32_t)M), \
+             dim3(ch_cap ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)kMtpWaves) : (uint32_t)M), \
              dim3(kMtpThreads), 0, \
              (const uint16_t*)tx0->data, (const uint16_t*)tbr->data, ids_p, \
              (const float*)tfn->data, (const float*)tsn->data, \
@@ -680,10 +688,11 @@ extern "C" int r4d_rad_nemo_mtp_join_norm_had_quant_i8g(const RadArgs* a, RadStr
     }
 
     const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch_cap = ch && !mtp_chain_unbounded();
     const hipStream_t st = (hipStream_t)s;
 #define MTP_JN1_EMIT(N_, W_, SUB_, CH_) \
     R4D_EMIT(st, (mtp_join_norm_had_quant_i8g_kernel<N_, W_, SUB_, CH_>), \
-             dim3(ch ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)(W_)) : (uint32_t)M), \
+             dim3(ch_cap ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)(W_)) : (uint32_t)M), \
              dim3((unsigned)((W_) * 32)), 0, \
              (const uint16_t*)tx0->data, (const uint16_t*)tbr->data, ids_p, \
              (const float*)tfn->data, (uint16_t*)tr1->data, \
@@ -759,11 +768,12 @@ extern "C" int r4d_rad_nemo_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
 
     const bool wf32 = (tw->dtype == RAD_F32);
     const bool ch   = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch_cap = ch && !mtp_chain_unbounded();
     const hipStream_t st = (hipStream_t)s;
 
 #define RMSHQ_EMIT(N_, W_, WF_, SUB_, CH_) \
     R4D_EMIT(st, (nemo_rmsnorm_had_quant_i8g_kernel<N_, W_, WF_, SUB_, CH_>), \
-             dim3(ch ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)(W_)) : (uint32_t)M), \
+             dim3(ch_cap ? std::min<uint32_t>((uint32_t)M, 384u / (uint32_t)(W_)) : (uint32_t)M), \
              dim3((unsigned)((W_) * 32)), 0, \
              (const uint16_t*)tx->data, r_p, tw->data, \
              (int8_t*)tq->data, (float*)ts->data, xo_p, (uint32_t)M, \
